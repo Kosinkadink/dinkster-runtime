@@ -1,0 +1,70 @@
+{
+  "cutlass_pruned_lora8_vs_pytorch": {
+    "video": {
+      "cosine_sim": 0.884476,
+      "sqnr_db": 6.42,
+      "psnr_01_db": 14.98,
+      "mean_abs_diff": 0.106286
+    },
+    "audio": {
+      "cosine_sim": 0.869398,
+      "sqnr_db": 5.14,
+      "psnr_01_db": 18.19,
+      "mean_abs_diff": 0.089735
+    }
+  },
+  "bf16_easycache_rust_vs_pytorch": {
+    "video": {
+      "cosine_sim": 0.970653,
+      "sqnr_db": 12.26,
+      "psnr_01_db": 24.69,
+      "mean_abs_diff": 0.033467
+    },
+    "audio": {
+      "cosine_sim": 0.987354,
+      "sqnr_db": 15.95,
+      "psnr_01_db": 29.71,
+      "mean_abs_diff": 0.022698
+    }
+  },
+  "bf16_20step_cache_quality_vs_nocache": {
+    "easycache_video": {
+      "cosine_sim": 0.964536,
+      "sqnr_db": 11.54,
+      "psnr_01_db": 23.76,
+      "mean_abs_diff": 0.037178
+    },
+    "easycache_audio": {
+      "cosine_sim": 0.932732,
+      "sqnr_db": 8.17,
+      "psnr_01_db": 20.07,
+      "mean_abs_diff": 0.078126
+    },
+    "lazycache_video": {
+      "cosine_sim": 0.965938,
+      "sqnr_db": 11.74,
+      "psnr_01_db": 23.96,
+      "mean_abs_diff": 0.035382
+    },
+    "lazycache_audio": {
+      "cosine_sim": 0.930677,
+      "sqnr_db": 7.99,
+      "psnr_01_db": 19.89,
+      "mean_abs_diff": 0.076152
+    }
+  },
+  "free_wins_stack_rust_vs_pytorch": {
+    "video": {
+      "cosine_sim": 0.879085,
+      "sqnr_db": 6.03,
+      "psnr_01_db": 17.83,
+      "mean_abs_diff": 0.089733
+    },
+    "audio": {
+      "cosine_sim": 0.924446,
+      "sqnr_db": 7.71,
+      "psnr_01_db": 27.64,
+      "mean_abs_diff": 0.029412
+    }
+  }
+}

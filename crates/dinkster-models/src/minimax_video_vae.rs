@@ -87,6 +87,8 @@ fn pack_deinterleaved_qkv(st: &SafetensorsFile, prefix: &str, b: &mut impl BlobS
             }
             let scale_off = b.push_pod(&psc);
             let bias_off = b.push_pod(&pb);
+            let pb_f16: Vec<f16> = pb.iter().map(|&v| f16::from_f32(v)).collect();
+            let bias_out_off = b.push_pod(&pb_f16);
             Ok(LinearSpec {
                 out_features: out_n,
                 in_features: in_k,
@@ -96,6 +98,7 @@ fn pack_deinterleaved_qkv(st: &SafetensorsFile, prefix: &str, b: &mut impl BlobS
                     scale_off,
                     scale_is_scalar: false,
                     bias_f32_off: Some(bias_off),
+                    bias_out_off: Some(bias_out_off),
                 },
             })
         }
@@ -582,10 +585,10 @@ pub fn decode_minimax_video_vae(
     let num_resident_blocks = streamer.num_resident();
 
     let scratch = LinearScratch {
-        q_act_i8: unsafe { ws.ptr_offset(off_qi8) as *mut i8 },
-        row_scales: unsafe { ws.ptr_offset(off_rsc) as *mut f32 },
-        c_i32: unsafe { ws.ptr_offset(off_ci32) as *mut i32 },
-        act_buf: unsafe { ws.ptr_offset(off_act) },
+        q_act_i8: ws.ptr_offset(off_qi8) as *mut i8,
+        row_scales: ws.ptr_offset(off_rsc) as *mut f32,
+        c_i32: ws.ptr_offset(off_ci32) as *mut i32,
+        act_buf: ws.ptr_offset(off_act),
     };
 
     // Host output buffer `[out_frames, out_h, out_w, 3]` (`movedim(1, -1)`)

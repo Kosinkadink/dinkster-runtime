@@ -1,13 +1,16 @@
-//! `dinkster-cli`: End-to-End Parity Verifier & 8 GB -> 96 GB VRAM Benchmark Runner for `dinkster-infer-rs`.
+//! `dinkster-cli`: End-to-End Parity Verifier & 8 GB -> 96 GB VRAM Benchmark Runner for `dinkster-runtime`.
 
-use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
 use dinkster_hal::{ComputeBackend, CudaBackend};
 use dinkster_models::{
     minimax_audio_vae::decode_minimax_audio_vae,
-    minimax_h3::sample_minimax_h3,
+    minimax_h3::{sample_minimax_h3_with_options, H3SampleOptions},
     minimax_video_vae::decode_minimax_video_vae,
     qwen3_vl::{encode_qwen3vl_tokens, MiniMaxTokenizer},
+};
+use dinkster_nn::runtime_ext::{
+    AttentionConfig, DenseAttentionKind, SinkConditioning, SolSparseConfig, StepCacheConfig, StepCacheKind,
 };
 use dinkster_safetensors::SafetensorsFile;
 use serde::Serialize;
@@ -33,8 +36,83 @@ const OFFICIAL_PROMPT: &str = concat!(
 const DEFAULT_LANE: &str = "/mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206";
 const DEFAULT_MODELS: &str = "/home/kosin/Dinkster/Models";
 
+#[derive(Args, Clone, Debug)]
+struct RuntimeOpts {
+    /// Attention backend: `flash` | `ck_int8` | `sol_flash` | `sol_ck_int8`
+    #[arg(long, default_value = "flash")]
+    attn_mode: String,
+    #[arg(long, default_value_t = 1.0)]
+    sol_tau: f32,
+    #[arg(long, default_value_t = 0.0)]
+    sol_topk: f32,
+    #[arg(long, default_value = "0,1")]
+    sol_dense_blocks: String,
+    #[arg(long, default_value_t = 0.0)]
+    sol_start: f32,
+    #[arg(long, default_value_t = 1.0)]
+    sol_end: f32,
+    /// Step cache mode (orthogonal to BF16 / INT8 / attention): `none` | `easy` | `lazy`
+    #[arg(long, default_value = "none")]
+    cache_mode: String,
+    #[arg(long, default_value_t = 0.20)]
+    cache_threshold: f64,
+    #[arg(long, default_value_t = 0.15)]
+    cache_start: f64,
+    #[arg(long, default_value_t = 0.95)]
+    cache_end: f64,
+}
+
+impl RuntimeOpts {
+    fn to_h3_options(&self) -> Result<H3SampleOptions> {
+        let (dense, use_sol) = match self.attn_mode.as_str() {
+            "flash" | "sdpa" => (DenseAttentionKind::FlashBf16, false),
+            "ck_int8" | "comfy_kitchen_int8" => (DenseAttentionKind::ComfyKitchenInt8, false),
+            "sol_flash" | "sol_sdpa" => (DenseAttentionKind::FlashBf16, true),
+            "sol_ck_int8" | "sol_comfy_kitchen_int8" => (DenseAttentionKind::ComfyKitchenInt8, true),
+            other => bail!("Unknown --attn-mode `{other}` (expected flash|ck_int8|sol_flash|sol_ck_int8)"),
+        };
+        let sol_sparse = if use_sol {
+            Some(SolSparseConfig {
+                tau: self.sol_tau,
+                topk_ratio: self.sol_topk,
+                start_percent: self.sol_start,
+                end_percent: self.sol_end,
+                min_tokens: 1024,
+                dense_blocks: SolSparseConfig::parse_dense_blocks(&self.sol_dense_blocks),
+                sink_conditioning: SinkConditioning::ExactKvAndRows,
+                extra_tokens: 0,
+                tail_mode: 1,
+            })
+        } else {
+            None
+        };
+        let step_cache = match self.cache_mode.as_str() {
+            "none" => None,
+            "easy" | "easycache" => Some(StepCacheConfig {
+                kind: StepCacheKind::EasyCache,
+                reuse_threshold: self.cache_threshold,
+                start_percent: self.cache_start,
+                end_percent: self.cache_end,
+                subsample_factor: 8,
+            }),
+            "lazy" | "lazycache" => Some(StepCacheConfig {
+                kind: StepCacheKind::LazyCache,
+                reuse_threshold: self.cache_threshold,
+                start_percent: self.cache_start,
+                end_percent: self.cache_end,
+                subsample_factor: 8,
+            }),
+            other => bail!("Unknown --cache-mode `{other}` (expected none|easy|lazy)"),
+        };
+        Ok(H3SampleOptions {
+            attn: AttentionConfig { dense, sol_sparse },
+            step_cache,
+        })
+    }
+}
+
 #[derive(Parser)]
-#[command(name = "dinkster-cli", about = "Next-gen Rust inference engine for MiniMax H3")]
+#[command(name = "dinkster-cli", about = "Next-gen Rust runtime for MiniMax H3 (`dinkster-runtime`)")]
 struct Cli {
     #[command(subcommand)]
     cmd: Commands,
@@ -46,6 +124,8 @@ enum Commands {
     VerifyParity {
         #[arg(long, default_value_t = 48.0)]
         budget_gib: f64,
+        #[arg(long, default_value = "int8")]
+        clip_variant: String,
         #[arg(long, default_value = "pruned_int8")]
         dit_variant: String,
         #[arg(long)]
@@ -58,11 +138,15 @@ enum Commands {
         out_json: Option<PathBuf>,
         #[arg(long)]
         dump_raw_dir: Option<PathBuf>,
+        #[command(flatten)]
+        rt: RuntimeOpts,
     },
     /// Runs a single isolated benchmark worker process under a hard VRAM budget.
     BenchWorker {
         #[arg(long)]
         budget_gib: f64,
+        #[arg(long, default_value = "int8")]
+        clip_variant: String,
         #[arg(long, default_value = "pruned_int8")]
         dit_variant: String,
         #[arg(long, default_value = "fp16")]
@@ -71,10 +155,24 @@ enum Commands {
         use_lora: bool,
         #[arg(long, default_value_t = 8)]
         steps: usize,
+        #[arg(long, default_value_t = 17)]
+        vid_t: usize,
+        #[arg(long, default_value_t = 30)]
+        lat_h: usize,
+        #[arg(long, default_value_t = 52)]
+        lat_w: usize,
+        #[arg(long, default_value_t = 93)]
+        aud_t: usize,
         #[arg(long)]
         golden_noise_path: PathBuf,
         #[arg(long)]
         out_json: PathBuf,
+        #[arg(long)]
+        dump_raw_dir: Option<PathBuf>,
+        #[arg(long)]
+        skip_vae: bool,
+        #[command(flatten)]
+        rt: RuntimeOpts,
     },
     /// Orchestrates fresh subprocesses across the full 96 GiB -> 8 GiB VRAM matrix.
     BenchSweep {
@@ -220,8 +318,11 @@ impl NvmlPoller {
 struct ModelPaths {
     tokenizer_json: PathBuf,
     clip_int8: PathBuf,
+    clip_bf16: PathBuf,
     dit_pruned_int8: PathBuf,
     dit_full_int8: PathBuf,
+    dit_pruned_bf16: PathBuf,
+    dit_full_bf16: PathBuf,
     lora_8step: PathBuf,
     video_vae_fp16: PathBuf,
     video_vae_int8: PathBuf,
@@ -230,31 +331,85 @@ struct ModelPaths {
 
 impl ModelPaths {
     fn resolve() -> Self {
-        let lane = Path::new(DEFAULT_LANE);
+        let repo_tok = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("assets/tokenizer/tokenizer.json"))
+            .unwrap_or_else(|| Path::new(DEFAULT_LANE).join("dinkster-runtime/assets/tokenizer/tokenizer.json"));
+        let tokenizer_json = if repo_tok.exists() {
+            repo_tok
+        } else {
+            Path::new(DEFAULT_LANE).join("dinkster-runtime/assets/tokenizer/tokenizer.json")
+        };
         let m = Path::new(DEFAULT_MODELS);
         Self {
-            tokenizer_json: lane.join("dinkster-infer-rs/assets/tokenizer/tokenizer.json"),
+            tokenizer_json,
             clip_int8: m.join("text_encoders/data--model-artifacts/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
+            clip_bf16: m.join("text_encoders/research-data3/qwen3vl_32b_minimax_h3_bf16.safetensors"),
             dit_pruned_int8: m.join("diffusion_models/ComfyUI2/minimax_h3_fl2va_pruned_int8_convrot.safetensors"),
             dit_full_int8: m.join("diffusion_models/minimax_h3_fl2va_int8_convrot.safetensors"),
+            dit_pruned_bf16: m.join("diffusion_models/research-data3/minimax_h3_fl2va_pruned_bf16.safetensors"),
+            dit_full_bf16: m.join("diffusion_models/minimax_h3_fl2va_bf16.safetensors"),
             lora_8step: m.join("loras/ComfyUI2/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"),
             video_vae_fp16: m.join("vae/minimax_h3_video_vae_fp16.safetensors"),
             video_vae_int8: m.join("vae/research-data3/minimax_h3_video_vae_int8_convrot.safetensors"),
             audio_vae_fp32: m.join("vae/minimax_h3_audio_vae_fp32.safetensors"),
         }
     }
+
+    fn clip_ckpt(&self, variant: &str) -> Result<&Path> {
+        match variant {
+            "int8" => Ok(&self.clip_int8),
+            "bf16" => Ok(&self.clip_bf16),
+            other => bail!("Unknown --clip-variant `{other}` (expected int8|bf16)"),
+        }
+    }
+
+    fn dit_ckpt(&self, variant: &str) -> Result<&Path> {
+        match variant {
+            "pruned_int8" => Ok(&self.dit_pruned_int8),
+            "full_int8" => Ok(&self.dit_full_int8),
+            "pruned_bf16" => Ok(&self.dit_pruned_bf16),
+            "full_bf16" => Ok(&self.dit_full_bf16),
+            other => bail!("Unknown --dit-variant `{other}` (expected pruned_int8|full_int8|pruned_bf16|full_bf16)"),
+        }
+    }
 }
 
+fn deterministic_noise(golden: &SafetensorsFile, key: &str, target_len: usize) -> Result<Vec<f32>> {
+    let base = golden.read_f32_vec(key)?;
+    if base.len() == target_len {
+        return Ok(base);
+    }
+    if base.len() > target_len {
+        return Ok(base[..target_len].to_vec());
+    }
+    // Tile with deterministic sign flip per cycle if larger shape requested
+    let mut out = Vec::with_capacity(target_len);
+    let mut cycle = 0usize;
+    while out.len() < target_len {
+        let sign = if cycle % 2 == 0 { 1.0f32 } else { -1.0f32 };
+        let take = (target_len - out.len()).min(base.len());
+        out.extend(base[..take].iter().map(|&v| v * sign));
+        cycle += 1;
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_verify_parity(
     budget_gib: f64,
+    clip_variant: &str,
     dit_variant: &str,
     use_lora: bool,
     steps: usize,
     golden_path: &Path,
     out_json: Option<&Path>,
     dump_raw_dir: Option<&Path>,
+    rt: &RuntimeOpts,
 ) -> Result<()> {
     let paths = ModelPaths::resolve();
+    let h3_opts = rt.to_h3_options()?;
     let golden = SafetensorsFile::open(golden_path)?;
 
     let budget_bytes = (budget_gib * (1024.0 * 1024.0 * 1024.0)) as usize;
@@ -269,20 +424,17 @@ fn run_verify_parity(
     println!("[Parity 1/6] Tokenizer exact_match = {tokens_exact} (len={})", tok_ids.len());
 
     // 2. Qwen3-VL-32B check
-    let qwen_out = encode_qwen3vl_tokens(&backend, &paths.clip_int8, &tok_ids, &tok_tags)?;
+    let clip_ckpt = paths.clip_ckpt(clip_variant)?;
+    let qwen_out = encode_qwen3vl_tokens(&backend, clip_ckpt, &tok_ids, &tok_tags)?;
     let g_qwen = golden.read_f32_vec("qwen_hidden_states")?;
     let m_qwen = compute_metrics(&qwen_out.hidden_states, &g_qwen);
     println!(
-        "[Parity 2/6] Qwen3-VL-32B: cos={:.6}, sqnr={:.2} dB, max_abs={:.5}",
+        "[Parity 2/6] Qwen3-VL-32B ({clip_variant}): cos={:.6}, sqnr={:.2} dB, max_abs={:.5}",
         m_qwen.cosine_sim, m_qwen.sqnr_db, m_qwen.max_abs_diff
     );
 
     // 3. Isolated DiT check (from golden Qwen hidden states + golden noise)
-    let dit_ckpt = if dit_variant == "full_int8" {
-        &paths.dit_full_int8
-    } else {
-        &paths.dit_pruned_int8
-    };
+    let dit_ckpt = paths.dit_ckpt(dit_variant)?;
     let lora_opt = if use_lora {
         Some(paths.lora_8step.as_path())
     } else {
@@ -302,7 +454,7 @@ fn run_verify_parity(
     let lat_w = 52usize;
     let aud_t = 93usize;
 
-    let dit_iso = sample_minimax_h3(
+    let dit_iso = sample_minimax_h3_with_options(
         &backend,
         dit_ckpt,
         lora_opt,
@@ -316,6 +468,7 @@ fn run_verify_parity(
         lat_w,
         aud_t,
         steps,
+        &h3_opts,
     )?;
 
     let m_sigmas = compute_metrics(&dit_iso.sigmas, &g_sigmas);
@@ -324,7 +477,8 @@ fn run_verify_parity(
     let m_final_v = compute_metrics(&dit_iso.final_video_latent, &g_final_v);
     let m_final_a = compute_metrics(&dit_iso.final_audio_latent, &g_final_a);
     println!(
-        "[Parity 3/6] Isolated DiT ({dit_variant}, lora={use_lora}):\n  sigmas max_abs={:.2e}\n  step0_v: cos={:.6}, sqnr={:.2} dB\n  step0_a: cos={:.6}, sqnr={:.2} dB\n  final_v: cos={:.6}, sqnr={:.2} dB\n  final_a: cos={:.6}, sqnr={:.2} dB",
+        "[Parity 3/6] Isolated DiT ({dit_variant}, lora={use_lora}, attn={}, cache={}):\n  sigmas max_abs={:.2e}\n  step0_v: cos={:.6}, sqnr={:.2} dB\n  step0_a: cos={:.6}, sqnr={:.2} dB\n  final_v: cos={:.6}, sqnr={:.2} dB\n  final_a: cos={:.6}, sqnr={:.2} dB",
+        rt.attn_mode, rt.cache_mode,
         m_sigmas.max_abs_diff,
         m_step0_v.cosine_sim, m_step0_v.sqnr_db,
         m_step0_a.cosine_sim, m_step0_a.sqnr_db,
@@ -351,7 +505,7 @@ fn run_verify_parity(
     );
 
     // 6. Full End-to-End Chained check (Rust Qwen -> Rust DiT -> Rust Video VAE -> Rust Audio VAE)
-    let dit_e2e = sample_minimax_h3(
+    let dit_e2e = sample_minimax_h3_with_options(
         &backend,
         dit_ckpt,
         lora_opt,
@@ -365,6 +519,7 @@ fn run_verify_parity(
         lat_w,
         aud_t,
         steps,
+        &h3_opts,
     )?;
     let vvae_e2e = decode_minimax_video_vae(
         &backend,
@@ -388,10 +543,22 @@ fn run_verify_parity(
         m_e2e_audio.cosine_sim, m_e2e_audio.sqnr_db
     );
 
+    let cache_json = dit_e2e.cache_stats.as_ref().map(|cs| {
+        json!({
+            "total_steps": cs.total_steps,
+            "total_steps_skipped": cs.total_steps_skipped,
+            "skipped_step_indices": cs.skipped_step_indices,
+        })
+    });
+
     let report = json!({
+        "clip_variant": clip_variant,
         "dit_variant": dit_variant,
         "use_lora": use_lora,
         "steps": steps,
+        "attn_mode": rt.attn_mode,
+        "cache_mode": rt.cache_mode,
+        "cache_stats": cache_json,
         "tokens_exact_match": tokens_exact,
         "qwen_hidden_states": m_qwen,
         "isolated_dit": {
@@ -446,32 +613,37 @@ fn round2_mib(bytes: usize) -> f64 {
     ((bytes as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_bench_worker(
     budget_gib: f64,
+    clip_variant: &str,
     dit_variant: &str,
     vae_variant: &str,
     use_lora: bool,
     steps: usize,
+    vid_t: usize,
+    lat_h: usize,
+    lat_w: usize,
+    aud_t: usize,
     golden_noise_path: &Path,
     out_json: &Path,
+    dump_raw_dir: Option<&Path>,
+    skip_vae: bool,
+    rt: &RuntimeOpts,
 ) -> Result<()> {
     let paths = ModelPaths::resolve();
+    let h3_opts = rt.to_h3_options()?;
     let gpu_uuid = std::env::var("CUDA_VISIBLE_DEVICES").unwrap_or_default();
     let budget_bytes = (budget_gib * (1024.0 * 1024.0 * 1024.0)) as usize;
 
     // Load deterministic reference noise on CPU before timing so noise matches PyTorch baseline bit-for-bit
     let g_st = SafetensorsFile::open(golden_noise_path)?;
-    let noise_v = g_st.read_f32_vec("noise_video")?;
-    let noise_a = g_st.read_f32_vec("noise_audio")?;
+    let noise_v = deterministic_noise(&g_st, "noise_video", 24 * vid_t * lat_h * lat_w)?;
+    let noise_a = deterministic_noise(&g_st, "noise_audio", 64 * aud_t)?;
     drop(g_st);
 
     let backend = CudaBackend::new(budget_bytes)?;
     let poller = NvmlPoller::start(&backend);
-
-    let vid_t = 17usize;
-    let lat_h = 30usize;
-    let lat_w = 52usize;
-    let aud_t = 93usize;
 
     let run_res = (|| -> Result<serde_json::Value> {
         // Stage 1: Qwen3-VL-32B Text Encode
@@ -480,7 +652,8 @@ fn run_bench_worker(
         let t0 = Instant::now();
         let tok = MiniMaxTokenizer::from_file(&paths.tokenizer_json)?;
         let (tok_ids, tok_tags) = tok.encode_t2va(OFFICIAL_PROMPT)?;
-        let qwen_out = encode_qwen3vl_tokens(&backend, &paths.clip_int8, &tok_ids, &tok_tags)?;
+        let clip_ckpt = paths.clip_ckpt(clip_variant)?;
+        let qwen_out = encode_qwen3vl_tokens(&backend, clip_ckpt, &tok_ids, &tok_tags)?;
         let t_clip = t0.elapsed().as_secs_f64();
         let clip_nvml = poller.read_stage_peak();
         let clip_vmm = backend.peak_vram_bytes();
@@ -488,17 +661,13 @@ fn run_bench_worker(
         // Stage 2: MiniMax H3 DiT Sampling
         poller.reset_stage();
         backend.reset_peak_stats();
-        let dit_ckpt = if dit_variant == "full_int8" {
-            &paths.dit_full_int8
-        } else {
-            &paths.dit_pruned_int8
-        };
+        let dit_ckpt = paths.dit_ckpt(dit_variant)?;
         let lora_opt = if use_lora {
             Some(paths.lora_8step.as_path())
         } else {
             None
         };
-        let dit_res = sample_minimax_h3(
+        let dit_res = sample_minimax_h3_with_options(
             &backend,
             dit_ckpt,
             lora_opt,
@@ -512,52 +681,126 @@ fn run_bench_worker(
             lat_w,
             aud_t,
             steps,
+            &h3_opts,
         )?;
         let dit_nvml = poller.read_stage_peak();
         let dit_vmm = backend.peak_vram_bytes();
 
-        // Stage 3: Video VAE Decode
-        poller.reset_stage();
-        backend.reset_peak_stats();
-        let t0 = Instant::now();
-        let vvae_ckpt = if vae_variant == "int8" {
-            &paths.video_vae_int8
-        } else {
-            &paths.video_vae_fp16
-        };
-        let vvae_res = decode_minimax_video_vae(
-            &backend,
-            vvae_ckpt,
-            &dit_res.final_video_latent,
-            vid_t,
-            lat_h,
-            lat_w,
-        )?;
-        let t_vvae = t0.elapsed().as_secs_f64();
-        let vvae_nvml = poller.read_stage_peak();
-        let vvae_vmm = backend.peak_vram_bytes();
+        let (t_vvae, vvae_nvml, vvae_vmm, vvae_shape, vvae_res_blocks, t_avae, avae_nvml, avae_vmm, avae_shape) =
+            if skip_vae {
+                (0.0, 0, 0, [0usize; 5], 0, 0.0, 0, 0, [0usize; 3])
+            } else {
+                // Stage 3: Video VAE Decode
+                poller.reset_stage();
+                backend.reset_peak_stats();
+                let t0 = Instant::now();
+                let vvae_ckpt = if vae_variant == "int8" {
+                    &paths.video_vae_int8
+                } else {
+                    &paths.video_vae_fp16
+                };
+                let vvae_res = decode_minimax_video_vae(
+                    &backend,
+                    vvae_ckpt,
+                    &dit_res.final_video_latent,
+                    vid_t,
+                    lat_h,
+                    lat_w,
+                )?;
+                let t_vvae = t0.elapsed().as_secs_f64();
+                let vvae_nvml = poller.read_stage_peak();
+                let vvae_vmm = backend.peak_vram_bytes();
 
-        // Stage 4: Audio VAE Decode
-        poller.reset_stage();
-        backend.reset_peak_stats();
-        let t0 = Instant::now();
-        let avae_res = decode_minimax_audio_vae(
-            &backend,
-            &paths.audio_vae_fp32,
-            &dit_res.final_audio_latent,
-            aud_t,
-        )?;
-        let t_avae = t0.elapsed().as_secs_f64();
-        let avae_nvml = poller.read_stage_peak();
-        let avae_vmm = backend.peak_vram_bytes();
+                // Stage 4: Audio VAE Decode
+                poller.reset_stage();
+                backend.reset_peak_stats();
+                let t0 = Instant::now();
+                let avae_res = decode_minimax_audio_vae(
+                    &backend,
+                    &paths.audio_vae_fp32,
+                    &dit_res.final_audio_latent,
+                    aud_t,
+                )?;
+                let t_avae = t0.elapsed().as_secs_f64();
+                let avae_nvml = poller.read_stage_peak();
+                let avae_vmm = backend.peak_vram_bytes();
 
+                if let Some(dd) = dump_raw_dir {
+                    std::fs::create_dir_all(dd)?;
+                    let write_f32 = |p: PathBuf, s: &[f32]| -> Result<()> {
+                        let bytes = unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) };
+                        std::fs::write(p, bytes)?;
+                        Ok(())
+                    };
+                    write_f32(dd.join("rust_e2e_frames.f32"), &vvae_res.frames)?;
+                    write_f32(dd.join("rust_e2e_audio.f32"), &avae_res.waveform)?;
+                    write_f32(dd.join("rust_final_vlat.f32"), &dit_res.final_video_latent)?;
+                    write_f32(dd.join("rust_final_alat.f32"), &dit_res.final_audio_latent)?;
+                    let meta = json!({
+                        "video_shape": vvae_res.shape,
+                        "audio_shape": avae_res.shape,
+                    });
+                    std::fs::write(dd.join("shapes.json"), serde_json::to_string_pretty(&meta)? + "\n")?;
+                }
+
+                (
+                    t_vvae,
+                    vvae_nvml,
+                    vvae_vmm,
+                    vvae_res.shape,
+                    vvae_res.num_resident_blocks,
+                    t_avae,
+                    avae_nvml,
+                    avae_vmm,
+                    avae_res.shape,
+                )
+            };
+
+        if skip_vae {
+            if let Some(dd) = dump_raw_dir {
+                std::fs::create_dir_all(dd)?;
+                let write_f32 = |p: PathBuf, s: &[f32]| -> Result<()> {
+                    let bytes = unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) };
+                    std::fs::write(p, bytes)?;
+                    Ok(())
+                };
+                write_f32(dd.join("rust_final_vlat.f32"), &dit_res.final_video_latent)?;
+                write_f32(dd.join("rust_final_alat.f32"), &dit_res.final_audio_latent)?;
+            }
+        }
+
+        let skipped_set: std::collections::BTreeSet<usize> = dit_res
+            .cache_stats
+            .as_ref()
+            .map(|c| c.skipped_step_indices.iter().copied().collect())
+            .unwrap_or_default();
+        let computed_warm: Vec<f64> = dit_res
+            .step_times_s
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx > 0 && !skipped_set.contains(idx))
+            .map(|(_, &t)| t)
+            .collect();
         let warm_steps = if dit_res.step_times_s.len() > 1 {
             &dit_res.step_times_s[1..]
         } else {
             &dit_res.step_times_s[..]
         };
         let warm_mean = warm_steps.iter().sum::<f64>() / warm_steps.len().max(1) as f64;
+        let computed_warm_mean = if computed_warm.is_empty() {
+            warm_mean
+        } else {
+            computed_warm.iter().sum::<f64>() / computed_warm.len() as f64
+        };
         let total_wall = t_clip + dit_res.load_s + dit_res.sample_wall_s + t_vvae + t_avae;
+
+        let cache_json = dit_res.cache_stats.as_ref().map(|cs| {
+            json!({
+                "total_steps": cs.total_steps,
+                "total_steps_skipped": cs.total_steps_skipped,
+                "skipped_step_indices": cs.skipped_step_indices,
+            })
+        });
 
         Ok(json!({
             "total_wall_s": round4(total_wall),
@@ -572,21 +815,23 @@ fn run_bench_worker(
                     "sample_wall_s": round4(dit_res.sample_wall_s),
                     "step0_s": round4(dit_res.step_times_s[0]),
                     "warm_step_mean_s": round4(warm_mean),
+                    "computed_warm_step_mean_s": round4(computed_warm_mean),
                     "step_times_s": dit_res.step_times_s.iter().map(|&x| round4(x)).collect::<Vec<_>>(),
                     "num_resident_blocks": dit_res.num_resident_blocks,
+                    "cache_stats": cache_json,
                     "peak_nvml_delta_mib": round2_mib(dit_nvml),
                     "vmm_peak_mib": round2_mib(dit_vmm),
                 },
                 "video_vae_decode": {
                     "wall_s": round4(t_vvae),
-                    "output_shape": vvae_res.shape,
-                    "num_resident_blocks": vvae_res.num_resident_blocks,
+                    "output_shape": vvae_shape,
+                    "num_resident_blocks": vvae_res_blocks,
                     "peak_nvml_delta_mib": round2_mib(vvae_nvml),
                     "vmm_peak_mib": round2_mib(vvae_vmm),
                 },
                 "audio_vae_decode": {
                     "wall_s": round4(t_avae),
-                    "output_shape": avae_res.shape,
+                    "output_shape": avae_shape,
                     "peak_nvml_delta_mib": round2_mib(avae_nvml),
                     "vmm_peak_mib": round2_mib(avae_vmm),
                 },
@@ -599,26 +844,33 @@ fn run_bench_worker(
     let final_json = match run_res {
         Ok(mut val) => {
             let obj = val.as_object_mut().unwrap();
-            obj.insert("engine".into(), json!("dinkster-infer-rs"));
+            obj.insert("engine".into(), json!("dinkster-runtime"));
             obj.insert("status".into(), json!("ok"));
             obj.insert("budget_gib".into(), json!(budget_gib));
             obj.insert("budget_bytes".into(), json!(budget_bytes));
             obj.insert("gpu_uuid".into(), json!(gpu_uuid));
+            obj.insert("clip_variant".into(), json!(clip_variant));
             obj.insert("dit_variant".into(), json!(dit_variant));
             obj.insert("vae_variant".into(), json!(vae_variant));
             obj.insert("use_lora".into(), json!(use_lora));
             obj.insert("steps".into(), json!(steps));
+            obj.insert("attn_mode".into(), json!(rt.attn_mode));
+            obj.insert("cache_mode".into(), json!(rt.cache_mode));
+            obj.insert("latent_shape".into(), json!([vid_t, lat_h, lat_w, aud_t]));
             obj.insert("overall_peak_nvml_delta_mib".into(), json!(round2_mib(overall_nvml)));
             val
         }
         Err(e) => json!({
-            "engine": "dinkster-infer-rs",
+            "engine": "dinkster-runtime",
             "status": "error",
             "budget_gib": budget_gib,
+            "clip_variant": clip_variant,
             "dit_variant": dit_variant,
             "vae_variant": vae_variant,
             "use_lora": use_lora,
             "steps": steps,
+            "attn_mode": rt.attn_mode,
+            "cache_mode": rt.cache_mode,
             "error": format!("{e:#}"),
             "overall_peak_nvml_delta_mib": round2_mib(overall_nvml),
         }),
@@ -645,7 +897,7 @@ fn run_bench_sweep(out_dir: &Path) -> Result<()> {
     // 1. Official 8-step LoRA + Pruned INT8 DiT + FP16 Video VAE across 96 -> 8 GiB
     for &budget in &[96.0f64, 48.0, 24.0, 16.0, 12.0, 8.0] {
         let out_json = out_dir.join(format!("pruned_int8_lora8_fp16vae_{}gib.json", budget as u32));
-        println!("=== [dinkster-infer-rs] pruned_int8 + 8step LoRA + FP16 VAE @ {budget} GiB ===");
+        println!("=== [dinkster-runtime] pruned_int8 + 8step LoRA + FP16 VAE @ {budget} GiB ===");
         let status = Command::new(&self_exe)
             .args([
                 "bench-worker",
@@ -677,7 +929,7 @@ fn run_bench_sweep(out_dir: &Path) -> Result<()> {
     // 2. Unpruned 32 GB INT8 DiT across 96, 24, 12, 8 GiB (4 steps, no LoRA, FP16 Video VAE)
     for &budget in &[96.0f64, 24.0, 12.0, 8.0] {
         let out_json = out_dir.join(format!("full_int8_nolora_fp16vae_{}gib.json", budget as u32));
-        println!("=== [dinkster-infer-rs] full_int8 (32GB) @ {budget} GiB ===");
+        println!("=== [dinkster-runtime] full_int8 (32GB) @ {budget} GiB ===");
         let status = Command::new(&self_exe)
             .args([
                 "bench-worker",
@@ -708,7 +960,7 @@ fn run_bench_sweep(out_dir: &Path) -> Result<()> {
     // 3. Bonus: Ultra-low-VRAM 8 GiB run with INT8 ConvRot Video VAE (`minimax_h3_video_vae_int8_convrot.safetensors`)
     {
         let out_json = out_dir.join("pruned_int8_lora8_int8vae_8gib.json");
-        println!("=== [dinkster-infer-rs] pruned_int8 + 8step LoRA + INT8 Video VAE @ 8 GiB ===");
+        println!("=== [dinkster-runtime] pruned_int8 + 8step LoRA + INT8 Video VAE @ 8 GiB ===");
         let _ = Command::new(&self_exe)
             .args([
                 "bench-worker",
@@ -737,7 +989,7 @@ fn run_bench_sweep(out_dir: &Path) -> Result<()> {
         out_dir.join("summary.json"),
         serde_json::to_string_pretty(&summary)? + "\n",
     )?;
-    println!("=== ALL dinkster-infer-rs BENCHMARK RUNS COMPLETE ===");
+    println!("=== ALL dinkster-runtime BENCHMARK RUNS COMPLETE ===");
     Ok(())
 }
 
@@ -746,37 +998,57 @@ fn main() -> Result<()> {
     match cli.cmd {
         Commands::VerifyParity {
             budget_gib,
+            clip_variant,
             dit_variant,
             use_lora,
             steps,
             golden_path,
             out_json,
             dump_raw_dir,
+            rt,
         } => run_verify_parity(
             budget_gib,
+            &clip_variant,
             &dit_variant,
             use_lora,
             steps,
             &golden_path,
             out_json.as_deref(),
             dump_raw_dir.as_deref(),
+            &rt,
         ),
         Commands::BenchWorker {
             budget_gib,
+            clip_variant,
             dit_variant,
             vae_variant,
             use_lora,
             steps,
+            vid_t,
+            lat_h,
+            lat_w,
+            aud_t,
             golden_noise_path,
             out_json,
+            dump_raw_dir,
+            skip_vae,
+            rt,
         } => run_bench_worker(
             budget_gib,
+            &clip_variant,
             &dit_variant,
             &vae_variant,
             use_lora,
             steps,
+            vid_t,
+            lat_h,
+            lat_w,
+            aud_t,
             &golden_noise_path,
             &out_json,
+            dump_raw_dir.as_deref(),
+            skip_vae,
+            &rt,
         ),
         Commands::BenchSweep { out_dir } => run_bench_sweep(&out_dir),
     }

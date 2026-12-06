@@ -334,6 +334,7 @@ dependencies = [
  "clap",
  "dinkster-hal",
  "dinkster-models",
+ "dinkster-nn",
  "dinkster-safetensors",
  "serde",
  "serde_json",

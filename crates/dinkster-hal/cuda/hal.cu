@@ -4,7 +4,15 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cublasLt.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dxgi1_4.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,7 +26,7 @@ struct PlanKey {
     int64_t m;
     int64_t n;
     int64_t k;
-    int dtype_code; // 0=f32, 1=f16, 2=bf16, 3=int8_s32, 4=fp8_bf16
+    int dtype_code; // 0=f32, 1=f16, 2=bf16, 3=int8_s32, 4=fp8_bf16, 5=bf16_f32
     int has_bias;
     bool operator==(const PlanKey& o) const {
         return m == o.m && n == o.n && k == o.k && dtype_code == o.dtype_code && has_bias == o.has_bias;
@@ -55,6 +63,14 @@ using NvmlGetByUuidFn = int (*)(const char*, void**);
 using NvmlGetByIdxFn = int (*)(unsigned int, void**);
 using NvmlGetMemFn = int (*)(void*, NvmlMemInfo*);
 
+static void* load_dyn_symbol(void* lib, const char* sym) {
+#ifdef _WIN32
+    return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(lib), sym));
+#else
+    return dlsym(lib, sym);
+#endif
+}
+
 } // namespace
 
 struct DkCudaContext {
@@ -63,8 +79,12 @@ struct DkCudaContext {
     cudaStream_t compute_stream;
     cudaStream_t dma_stream;
     cublasLtHandle_t lt_handle;
+
     void* lt_workspace;
     size_t lt_workspace_bytes;
+    size_t lt_workspace_mapped;
+    uint64_t lt_workspace_handle;
+
     size_t vmm_granularity;
 
     size_t budget_bytes;
@@ -77,25 +97,36 @@ struct DkCudaContext {
     NvmlGetMemFn nvml_get_mem;
     size_t nvml_baseline_used;
 
+#ifdef _WIN32
+    IDXGIAdapter3* dxgi_adapter3;
+#endif
+
     std::mutex mu;
     std::unordered_map<PlanKey, CachedGemmPlan, PlanKeyHash> plans;
 };
 
 extern "C" {
 
+int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* out_mapped, uint64_t* out_handle);
+int dk_vmm_free(DkCudaContext* ctx, void* ptr, size_t mapped_bytes, uint64_t handle);
+
 int dk_cuda_init(size_t budget_bytes, DkCudaContext** out_ctx) {
     if (!out_ctx) return -1;
 
     // Probe NVML before CUDA context touches the device so baseline_used is exact!
+#ifdef _WIN32
+    void* nvml_lib = reinterpret_cast<void*>(LoadLibraryA("nvml.dll"));
+#else
     void* nvml_lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
+#endif
     void* nvml_dev = nullptr;
     NvmlGetMemFn nvml_get_mem = nullptr;
     size_t nvml_base = 0;
     if (nvml_lib) {
-        auto fn_init = reinterpret_cast<NvmlInitFn>(dlsym(nvml_lib, "nvmlInit_v2"));
-        auto fn_uuid = reinterpret_cast<NvmlGetByUuidFn>(dlsym(nvml_lib, "nvmlDeviceGetHandleByUUID"));
-        auto fn_idx = reinterpret_cast<NvmlGetByIdxFn>(dlsym(nvml_lib, "nvmlDeviceGetHandleByIndex_v2"));
-        nvml_get_mem = reinterpret_cast<NvmlGetMemFn>(dlsym(nvml_lib, "nvmlDeviceGetMemoryInfo"));
+        auto fn_init = reinterpret_cast<NvmlInitFn>(load_dyn_symbol(nvml_lib, "nvmlInit_v2"));
+        auto fn_uuid = reinterpret_cast<NvmlGetByUuidFn>(load_dyn_symbol(nvml_lib, "nvmlDeviceGetHandleByUUID"));
+        auto fn_idx = reinterpret_cast<NvmlGetByIdxFn>(load_dyn_symbol(nvml_lib, "nvmlDeviceGetHandleByIndex_v2"));
+        nvml_get_mem = reinterpret_cast<NvmlGetMemFn>(load_dyn_symbol(nvml_lib, "nvmlDeviceGetMemoryInfo"));
         if (fn_init && nvml_get_mem && fn_init() == 0) {
             const char* vis = getenv("CUDA_VISIBLE_DEVICES");
             if (vis && strncmp(vis, "GPU-", 4) == 0 && fn_uuid) {
@@ -138,13 +169,47 @@ int dk_cuda_init(size_t budget_bytes, DkCudaContext** out_ctx) {
     ctx->nvml_dev = nvml_dev;
     ctx->nvml_get_mem = nvml_get_mem;
     ctx->nvml_baseline_used = nvml_base;
+    ctx->lt_workspace = nullptr;
+    ctx->lt_workspace_bytes = 32ULL << 20;
+    ctx->lt_workspace_mapped = 0;
+    ctx->lt_workspace_handle = 0;
+#ifdef _WIN32
+    ctx->dxgi_adapter3 = nullptr;
+    {
+        char cuda_luid[8] = {0};
+        unsigned int node_mask = 0;
+        if (cuDeviceGetLuid(cuda_luid, &node_mask, cu_dev) == CUDA_SUCCESS) {
+            IDXGIFactory1* factory = nullptr;
+            if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory) {
+                IDXGIAdapter1* adapter1 = nullptr;
+                for (UINT idx = 0; factory->EnumAdapters1(idx, &adapter1) != DXGI_ERROR_NOT_FOUND; ++idx) {
+                    DXGI_ADAPTER_DESC1 desc{};
+                    if (SUCCEEDED(adapter1->GetDesc1(&desc)) && memcmp(&desc.AdapterLuid, cuda_luid, 8) == 0) {
+                        adapter1->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&ctx->dxgi_adapter3));
+                        adapter1->Release();
+                        break;
+                    }
+                    adapter1->Release();
+                }
+                factory->Release();
+            }
+        }
+        // Clamp budget_bytes to Windows WDDM Local segment budget minus safety margin so we NEVER spill to Shared GPU Memory!
+        if (ctx->dxgi_adapter3) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO local_info{};
+            if (SUCCEEDED(ctx->dxgi_adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local_info))) {
+                size_t wddm_safe = (local_info.Budget > (256ULL << 20)) ? (size_t)(local_info.Budget - (256ULL << 20)) : (size_t)local_info.Budget;
+                if (wddm_safe > 0 && wddm_safe < budget_bytes) {
+                    budget_bytes = wddm_safe;
+                }
+            }
+        }
+    }
+#endif
 
     if (cudaStreamCreateWithFlags(&ctx->compute_stream, cudaStreamNonBlocking) != cudaSuccess) return -6;
     if (cudaStreamCreateWithFlags(&ctx->dma_stream, cudaStreamNonBlocking) != cudaSuccess) return -7;
     if (cublasLtCreate(&ctx->lt_handle) != CUBLAS_STATUS_SUCCESS) return -8;
-
-    ctx->lt_workspace_bytes = 32ULL << 20; // 32 MiB persistent cuBLASLt workspace
-    if (cudaMalloc(&ctx->lt_workspace, ctx->lt_workspace_bytes) != cudaSuccess) return -9;
 
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -178,6 +243,12 @@ int dk_cuda_init(size_t budget_bytes, DkCudaContext** out_ctx) {
         return -10;
     }
 
+    // Allocate persistent 32 MiB cuBLASLt workspace via VMM (zero `cudaMalloc` calls in the entire runtime!)
+    if (dk_vmm_alloc(ctx, ctx->lt_workspace_bytes, &ctx->lt_workspace, &ctx->lt_workspace_mapped, &ctx->lt_workspace_handle) != 0) {
+        delete ctx;
+        return -9;
+    }
+
     *out_ctx = ctx;
     return 0;
 }
@@ -191,11 +262,18 @@ void dk_cuda_destroy(DkCudaContext* ctx) {
         if (kv.second.b_desc) cublasLtMatrixLayoutDestroy(kv.second.b_desc);
         if (kv.second.c_desc) cublasLtMatrixLayoutDestroy(kv.second.c_desc);
     }
-    if (ctx->lt_workspace) cudaFree(ctx->lt_workspace);
+    if (ctx->lt_workspace) {
+        dk_vmm_free(ctx, ctx->lt_workspace, ctx->lt_workspace_mapped, ctx->lt_workspace_handle);
+    }
     if (ctx->lt_handle) cublasLtDestroy(ctx->lt_handle);
     if (ctx->compute_stream) cudaStreamDestroy(ctx->compute_stream);
     if (ctx->dma_stream) cudaStreamDestroy(ctx->dma_stream);
+#ifdef _WIN32
+    if (ctx->dxgi_adapter3) ctx->dxgi_adapter3->Release();
+    if (ctx->nvml_lib) FreeLibrary(reinterpret_cast<HMODULE>(ctx->nvml_lib));
+#else
     if (ctx->nvml_lib) dlclose(ctx->nvml_lib);
+#endif
     delete ctx;
 }
 
@@ -204,6 +282,35 @@ size_t dk_cuda_nvml_delta_bytes(DkCudaContext* ctx) {
     NvmlMemInfo info{};
     if (ctx->nvml_get_mem(ctx->nvml_dev, &info) != 0) return ctx->allocated_bytes;
     return (info.used > ctx->nvml_baseline_used) ? (size_t)(info.used - ctx->nvml_baseline_used) : 0;
+}
+
+void dk_cuda_wddm_pressure(
+    DkCudaContext* ctx,
+    size_t* out_local_budget,
+    size_t* out_local_usage,
+    size_t* out_nonlocal_usage
+) {
+    if (!ctx) {
+        if (out_local_budget) *out_local_budget = 0;
+        if (out_local_usage) *out_local_usage = 0;
+        if (out_nonlocal_usage) *out_nonlocal_usage = 0;
+        return;
+    }
+#ifdef _WIN32
+    if (ctx->dxgi_adapter3) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO local_info{};
+        DXGI_QUERY_VIDEO_MEMORY_INFO nonlocal_info{};
+        bool ok_l = SUCCEEDED(ctx->dxgi_adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local_info));
+        bool ok_nl = SUCCEEDED(ctx->dxgi_adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal_info));
+        if (out_local_budget) *out_local_budget = ok_l ? (size_t)local_info.Budget : ctx->budget_bytes;
+        if (out_local_usage) *out_local_usage = ok_l ? (size_t)local_info.CurrentUsage : ctx->allocated_bytes;
+        if (out_nonlocal_usage) *out_nonlocal_usage = ok_nl ? (size_t)nonlocal_info.CurrentUsage : 0;
+        return;
+    }
+#endif
+    if (out_local_budget) *out_local_budget = ctx->budget_bytes;
+    if (out_local_usage) *out_local_usage = dk_cuda_nvml_delta_bytes(ctx);
+    if (out_nonlocal_usage) *out_nonlocal_usage = 0;
 }
 
 size_t dk_cuda_allocated_bytes(DkCudaContext* ctx) {
@@ -236,6 +343,21 @@ int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* o
     if (req_bytes == 0) req_bytes = 256;
     size_t gran = ctx->vmm_granularity;
     size_t aligned = ((req_bytes + gran - 1) / gran) * gran;
+
+#ifdef _WIN32
+    // Guard against dynamic WDDM budget shrink before calling cuMemCreate!
+    if (ctx->dxgi_adapter3) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO local_info{};
+        DXGI_QUERY_VIDEO_MEMORY_INFO nonlocal_info{};
+        if (SUCCEEDED(ctx->dxgi_adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local_info)) &&
+            SUCCEEDED(ctx->dxgi_adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal_info))) {
+            if (nonlocal_info.CurrentUsage > (8ULL << 20) ||
+                local_info.CurrentUsage + aligned + (64ULL << 20) > local_info.Budget) {
+                return -105; // Prevent Windows WDDM Shared GPU Memory spillover!
+            }
+        }
+    }
+#endif
 
     {
         std::lock_guard<std::mutex> lk(ctx->mu);
@@ -367,9 +489,13 @@ int dk_graph_begin_capture(DkCudaContext* ctx) {
 
 int dk_graph_end_capture(DkCudaContext* ctx, void** out_exec) {
     cudaGraph_t graph = nullptr;
-    if (cudaStreamEndCapture(ctx->compute_stream, &graph) != cudaSuccess || !graph) return -1;
+    if (cudaStreamEndCapture(ctx->compute_stream, &graph) != cudaSuccess || !graph) {
+        (void)cudaGetLastError();
+        return -1;
+    }
     cudaGraphExec_t exec = nullptr;
     if (cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess) {
+        (void)cudaGetLastError();
         cudaGraphDestroy(graph);
         return -2;
     }

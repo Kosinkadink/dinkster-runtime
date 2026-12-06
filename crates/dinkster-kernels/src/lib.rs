@@ -18,8 +18,234 @@ pub enum EpilogueMode {
     AddResidual = 3,
 }
 
+#[cfg(not(dk_no_cuda))]
 #[allow(improper_ctypes)]
 extern "C" {
+    pub fn cutlass_int8_selected_config(m: i64, n: i64, k: i64) -> i32;
+    pub fn dk_set_cutlass_workspace(ptr: *mut c_void, cap: usize);
+    pub fn launch_cutlass_int8_dequant(
+        a: *const c_void,
+        b: *const c_void,
+        xs: *const c_void,
+        ws: *const c_void,
+        bias: *const c_void,
+        d: *mut c_void,
+        m: i64,
+        n: i64,
+        k: i64,
+        out_dtype_code: i32,
+        stream: *mut c_void,
+    ) -> bool;
+    pub fn launch_cutlass_int8_dequant_residual(
+        a: *const c_void,
+        b: *const c_void,
+        xs: *const c_void,
+        ws: *const c_void,
+        bias: *const c_void,
+        rscale: *const c_void,
+        resid: *const c_void,
+        d: *mut c_void,
+        m: i64,
+        n: i64,
+        k: i64,
+        out_dtype_code: i32,
+        stream: *mut c_void,
+    ) -> bool;
+
+    pub fn launch_quantize_int8_rowwise_convrot64_kernel(
+        input: *const c_void,
+        output: *mut c_void,
+        scales: *mut c_void,
+        num_rows: i64,
+        num_cols: i64,
+        group_size: i32,
+        input_dtype_code: i32,
+        stochastic: bool,
+        act_code: i32,
+        seed: u64,
+        act_weight: *const c_void,
+        act_eps: f32,
+        stream: *mut c_void,
+    );
+
+    pub fn launch_quant_qk_per_thread_int8(
+        q: *const c_void,
+        q_int8: *mut c_void,
+        q_scale: *mut c_void,
+        k: *const c_void,
+        k_int8: *mut c_void,
+        k_scale: *mut c_void,
+        b: i32,
+        h_q: i32,
+        lq: i32,
+        h_kv: i32,
+        lk: i32,
+        c: i32,
+        blkq: i32,
+        warpq: i32,
+        blkk: i32,
+        warpk: i32,
+        q_stride_b: i64,
+        q_stride_h: i64,
+        q_stride_n: i64,
+        k_stride_b: i64,
+        k_stride_h: i64,
+        k_stride_n: i64,
+        input_dtype_code: i32,
+        anchor_indices: *mut c_void,
+        stream: *mut c_void,
+    );
+    pub fn launch_quant_v_int8_kernel(
+        v: *const c_void,
+        out: *mut c_void,
+        scale: *mut c_void,
+        b: i32,
+        h: i32,
+        n: i32,
+        d: i32,
+        padded_n: i32,
+        sb: i64,
+        sh: i64,
+        sn: i64,
+        input_dtype_code: i32,
+        stream: *mut c_void,
+    );
+    pub fn launch_sage_attn_kernel(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        o: *mut c_void,
+        q_scale: *const c_void,
+        k_scale: *const c_void,
+        v_scale: *const c_void,
+        mask: *const c_void,
+        mask_stride_b: i64,
+        mask_stride_h: i64,
+        mask_stride_q: i64,
+        mask_stride_k: i64,
+        mask_dtype_code: i32,
+        cta_k: i32,
+        b: i32,
+        lq: i32,
+        lk: i32,
+        h_q: i32,
+        h_kv: i32,
+        d: i32,
+        q_st_bz: i64,
+        q_st_n: i32,
+        q_st_h: i64,
+        k_st_bz: i64,
+        k_st_n: i32,
+        k_st_h: i64,
+        v_st_bz: i64,
+        v_st_h: i64,
+        v_st_d: i32,
+        o_st_bz: i64,
+        o_st_n: i32,
+        o_st_h: i64,
+        sm_scale: f32,
+        output_dtype_code: i32,
+        stream: *mut c_void,
+        mask_tile_bias: *const f32,
+    );
+
+    pub fn sol_attn_plan(
+        batch: i32,
+        seq_len: i32,
+        key_len: i32,
+        num_heads: i32,
+        n_tok: i32,
+        out: *mut i64,
+        cap: i32,
+    ) -> i32;
+    pub fn sol_producer_begin(
+        workspace: *mut c_void,
+        batch: i32,
+        seq_len: i32,
+        num_heads: i32,
+        n_tok: i32,
+        stream: *mut c_void,
+    );
+    pub fn sol_producer_chunk(
+        workspace: *mut c_void,
+        qkv: *const c_void,
+        fab: *const c_void,
+        qw: *const c_void,
+        kw: *const c_void,
+        kmean: *const c_void,
+        vscale: *const c_void,
+        blen: *const c_void,
+        rope_eps: f32,
+        rot_dim: i32,
+        split_half: bool,
+        t0: i32,
+        m: i32,
+        batch: i32,
+        seq_len: i32,
+        num_heads: i32,
+        n_tok: i32,
+        stream: *mut c_void,
+        staging: *mut c_void,
+    );
+    pub fn launch_sol_attn_core(
+        workspace: *mut c_void,
+        out: *mut c_void,
+        vscale: *const c_void,
+        kmean_next: *mut c_void,
+        vamax_out: *mut c_void,
+        blen: *const c_void,
+        tail: i32,
+        batch: i32,
+        seq_len: i32,
+        num_heads: i32,
+        tau: f32,
+        scale: f32,
+        sink_start: i32,
+        sink_end: i32,
+        sink_q_start: i32,
+        sink_q_end: i32,
+        n_tok: i32,
+        stream: *mut c_void,
+        order: *const c_void,
+        topk_count: i32,
+    );
+    pub fn launch_sol_attn(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+        workspace: *mut c_void,
+        batch: i32,
+        seq_len: i32,
+        key_len: i32,
+        num_heads: i32,
+        head_dim: i32,
+        elem: i32,
+        tau: f32,
+        scale: f32,
+        key_bias: *const c_void,
+        blen: *const c_void,
+        tail: i32,
+        sink_start: i32,
+        sink_end: i32,
+        sink_q_start: i32,
+        sink_q_end: i32,
+        q_offset: i32,
+        qs_b: i64,
+        qs_t: i64,
+        qs_h: i64,
+        ks_b: i64,
+        ks_t: i64,
+        ks_h: i64,
+        vs_b: i64,
+        vs_t: i64,
+        vs_h: i64,
+        n_tok: i32,
+        stream: *mut c_void,
+        order: *const c_void,
+        topk_count: i32,
+    );
+
     pub fn dk_cast_f32_to_bf16(src: *const f32, dst: *mut c_void, n: i64, stream: *mut c_void);
     pub fn dk_cast_bf16_to_f32(src: *const c_void, dst: *mut f32, n: i64, stream: *mut c_void);
     pub fn dk_cast_f32_to_f16(src: *const f32, dst: *mut c_void, n: i64, stream: *mut c_void);
@@ -488,3 +714,278 @@ pub unsafe fn flash_attn_f16_checked(
     }
     Ok(())
 }
+
+/// Computes the 256-byte-aligned scratch buffer byte size required by `ck_int8_sdpa_strided`.
+pub fn ck_int8_sdpa_scratch_bytes(
+    b: usize,
+    h_q: usize,
+    lq: usize,
+    h_kv: usize,
+    lk: usize,
+    head_dim: usize,
+) -> usize {
+    let align256 = |x: usize| (x + 255) & !255;
+    let cta_k = if head_dim >= 128 && lk > 1024 { 128 } else { 64 };
+    let padded_lk = ((lk + cta_k - 1) / cta_k) * cta_k;
+    let q_scales_per_block = if head_dim == 256 { 64 } else { 32 };
+
+    let mut off = 0usize;
+    off = align256(off + b * h_q * lq * head_dim); // q_int8
+    off = align256(off + b * h_kv * lk * head_dim); // k_int8
+    off = align256(off + b * h_kv * head_dim * padded_lk); // v_int8
+    off = align256(off + b * h_q * ((lq + 127) / 128) * q_scales_per_block * 4); // q_scale
+    off = align256(off + b * h_kv * ((lk + cta_k - 1) / cta_k) * 4 * 4); // k_scale
+    off = align256(off + b * h_kv * head_dim * 4); // v_scale
+    off = align256(off + b * h_kv * 4); // anchor_indices
+    off
+}
+
+/// Runs `comfy_kitchen_int8` attention directly from strided `(q, k, v)` into strided `out`
+/// using a caller-owned VMM `scratch` buffer (zero heap/CUDA allocations, 100% `CUgraph` safe!).
+#[cfg(not(dk_no_cuda))]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn ck_int8_sdpa_strided(
+    q: *const c_void,
+    q_stride_b: usize,
+    q_stride_s: usize,
+    q_stride_h: usize,
+    k: *const c_void,
+    k_stride_b: usize,
+    k_stride_s: usize,
+    k_stride_h: usize,
+    v: *const c_void,
+    v_stride_b: usize,
+    v_stride_s: usize,
+    v_stride_h: usize,
+    out: *mut c_void,
+    o_stride_b: usize,
+    o_stride_s: usize,
+    o_stride_h: usize,
+    scratch: *mut u8,
+    b: usize,
+    lq: usize,
+    lk: usize,
+    h_q: usize,
+    h_kv: usize,
+    head_dim: usize,
+    dtype_code: i32, // 1 = FP16, 2 = BF16
+    stream: *mut c_void,
+) {
+    let align256 = |x: usize| (x + 255) & !255;
+    let cta_k = if head_dim >= 128 && lk > 1024 { 128 } else { 64 };
+    let padded_lk = ((lk + cta_k - 1) / cta_k) * cta_k;
+    let q_scales_per_block = if head_dim == 256 { 64 } else { 32 };
+    let warpq = if head_dim == 256 { 16 } else { 32 };
+
+    let off_qi = 0usize;
+    let off_ki = align256(off_qi + b * h_q * lq * head_dim);
+    let off_vi = align256(off_ki + b * h_kv * lk * head_dim);
+    let off_qs = align256(off_vi + b * h_kv * head_dim * padded_lk);
+    let off_ks = align256(off_qs + b * h_q * ((lq + 127) / 128) * q_scales_per_block * 4);
+    let off_vs = align256(off_ks + b * h_kv * ((lk + cta_k - 1) / cta_k) * 4 * 4);
+    let off_anc = align256(off_vs + b * h_kv * head_dim * 4);
+
+    let q_int8 = scratch.add(off_qi) as *mut c_void;
+    let k_int8 = scratch.add(off_ki) as *mut c_void;
+    let v_int8 = scratch.add(off_vi) as *mut c_void;
+    let q_scale = scratch.add(off_qs) as *mut c_void;
+    let k_scale = scratch.add(off_ks) as *mut c_void;
+    let v_scale = scratch.add(off_vs) as *mut c_void;
+    let anchor = scratch.add(off_anc) as *mut c_void;
+
+    launch_quant_qk_per_thread_int8(
+        q,
+        q_int8,
+        q_scale,
+        k,
+        k_int8,
+        k_scale,
+        b as i32,
+        h_q as i32,
+        lq as i32,
+        h_kv as i32,
+        lk as i32,
+        head_dim as i32,
+        128,
+        warpq,
+        cta_k as i32,
+        cta_k as i32,
+        q_stride_b as i64,
+        q_stride_h as i64,
+        q_stride_s as i64,
+        k_stride_b as i64,
+        k_stride_h as i64,
+        k_stride_s as i64,
+        dtype_code,
+        anchor,
+        stream,
+    );
+
+    launch_quant_v_int8_kernel(
+        v,
+        v_int8,
+        v_scale,
+        b as i32,
+        h_kv as i32,
+        lk as i32,
+        head_dim as i32,
+        padded_lk as i32,
+        v_stride_b as i64,
+        v_stride_h as i64,
+        v_stride_s as i64,
+        dtype_code,
+        stream,
+    );
+
+    let qi_st_h = (lq * head_dim) as i64;
+    let qi_st_bz = (h_q as i64) * qi_st_h;
+    let ki_st_h = (lk * head_dim) as i64;
+    let ki_st_bz = (h_kv as i64) * ki_st_h;
+    let v_st_d = padded_lk as i32;
+    let v_st_h = (head_dim * padded_lk) as i64;
+    let v_st_bz = (h_kv as i64) * v_st_h;
+    let sm_scale = 1.0f32 / (head_dim as f32).sqrt();
+
+    launch_sage_attn_kernel(
+        q_int8,
+        k_int8,
+        v_int8,
+        out,
+        q_scale,
+        k_scale,
+        v_scale,
+        std::ptr::null(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        cta_k as i32,
+        b as i32,
+        lq as i32,
+        lk as i32,
+        h_q as i32,
+        h_kv as i32,
+        head_dim as i32,
+        qi_st_bz,
+        head_dim as i32,
+        qi_st_h,
+        ki_st_bz,
+        head_dim as i32,
+        ki_st_h,
+        v_st_bz,
+        v_st_h,
+        v_st_d,
+        o_stride_b as i64,
+        o_stride_s as i32,
+        o_stride_h as i64,
+        sm_scale,
+        dtype_code,
+        stream,
+        std::ptr::null(),
+    );
+}
+
+/// Queries `sol_attn_plan` to return `(workspace_total_bytes, stage_bytes)`.
+#[cfg(not(dk_no_cuda))]
+pub fn sol_attn_workspace_bytes(
+    batch: usize,
+    seq_len: usize,
+    key_len: usize,
+    num_heads: usize,
+    n_tok: usize,
+) -> (usize, usize) {
+    let mut vals = [0i64; 64];
+    let n = unsafe {
+        sol_attn_plan(
+            batch as i32,
+            seq_len as i32,
+            key_len as i32,
+            num_heads as i32,
+            n_tok as i32,
+            vals.as_mut_ptr(),
+            vals.len() as i32,
+        )
+    } as usize;
+    assert!(n >= 2 && n <= vals.len(), "sol_attn_plan unexpected count {n}");
+    let stage = vals[n - 2] as usize;
+    let total = vals[n - 1] as usize;
+    (((total + 255) & !255), ((stage + 255) & !255))
+}
+
+#[cfg(not(dk_no_cuda))]
+pub fn has_cutlass_int8() -> bool {
+    unsafe { cutlass_int8_selected_config(128, 256, 256) >= 0 }
+}
+
+#[cfg(dk_no_cuda)]
+pub fn has_cutlass_int8() -> bool {
+    false
+}
+
+#[cfg(dk_no_cuda)]
+mod cpu_stubs {
+    use super::*;
+    macro_rules! unimpl_cuda {
+        ($($name:ident ( $($arg:ident : $ty:ty),* $(,)? ) $(-> $ret:ty)? ;)*) => {
+            $(
+                #[allow(clippy::too_many_arguments, unused_variables)]
+                pub unsafe fn $name($($arg: $ty),*) $(-> $ret)? {
+                    panic!("CUDA kernel {} called on a build compiled without CUDA Toolkit", stringify!($name))
+                }
+            )*
+        };
+    }
+    unimpl_cuda! {
+        dk_set_cutlass_workspace(ptr: *mut c_void, cap: usize);
+        launch_cutlass_int8_dequant(a: *const c_void, b: *const c_void, xs: *const c_void, ws: *const c_void, bias: *const c_void, d: *mut c_void, m: i64, n: i64, k: i64, out_dtype_code: i32, stream: *mut c_void) -> bool;
+        launch_cutlass_int8_dequant_residual(a: *const c_void, b: *const c_void, xs: *const c_void, ws: *const c_void, bias: *const c_void, rscale: *const c_void, resid: *const c_void, d: *mut c_void, m: i64, n: i64, k: i64, out_dtype_code: i32, stream: *mut c_void) -> bool;
+        launch_quantize_int8_rowwise_convrot64_kernel(input: *const c_void, output: *mut c_void, scales: *mut c_void, num_rows: i64, num_cols: i64, group_size: i32, input_dtype_code: i32, stochastic: bool, act_code: i32, seed: u64, act_weight: *const c_void, act_eps: f32, stream: *mut c_void);
+        launch_sol_attn(q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void, workspace: *mut c_void, batch: i32, seq_len: i32, key_len: i32, num_heads: i32, head_dim: i32, elem: i32, tau: f32, scale: f32, key_bias: *const c_void, blen: *const c_void, tail: i32, sink_start: i32, sink_end: i32, sink_q_start: i32, sink_q_end: i32, q_offset: i32, qs_b: i64, qs_t: i64, qs_h: i64, ks_b: i64, ks_t: i64, ks_h: i64, vs_b: i64, vs_t: i64, vs_h: i64, n_tok: i32, stream: *mut c_void, order: *const c_void, topk_count: i32);
+        dk_cast_f32_to_bf16(src: *const f32, dst: *mut c_void, n: i64, stream: *mut c_void);
+        dk_cast_bf16_to_f32(src: *const c_void, dst: *mut f32, n: i64, stream: *mut c_void);
+        dk_cast_f32_to_f16(src: *const f32, dst: *mut c_void, n: i64, stream: *mut c_void);
+        dk_cast_f16_to_f32(src: *const c_void, dst: *mut f32, n: i64, stream: *mut c_void);
+        dk_cast_f16_to_bf16(src: *const c_void, dst: *mut c_void, n: i64, stream: *mut c_void);
+        dk_transpose_to_f32(src: *const c_void, dst: *mut f32, rows: i64, cols: i64, dtype_code: i32, stream: *mut c_void);
+        dk_transpose_to_bf16(src: *const c_void, dst: *mut c_void, rows: i64, cols: i64, dtype_code: i32, stream: *mut c_void);
+        dk_silu_f32(x: *const f32, y: *mut f32, n: i64, stream: *mut c_void);
+        dk_silu_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
+        dk_swiglu_bf16(x: *const c_void, out: *mut c_void, rows: i64, half_dim: i64, stream: *mut c_void);
+        dk_swiglu_f16(x: *const c_void, out: *mut c_void, rows: i64, half_dim: i64, stream: *mut c_void);
+        dk_add_inplace_bf16(dst: *mut c_void, src: *const c_void, n: i64, stream: *mut c_void);
+        dk_add_inplace_f16(dst: *mut c_void, src: *const c_void, n: i64, stream: *mut c_void);
+        dk_add_inplace_f32(dst: *mut f32, src: *const f32, n: i64, stream: *mut c_void);
+        dk_gated_residual_segmented_bf16(x: *mut c_void, branch: *const c_void, gate_table: *const f32, seg_ids: *const i32, rows: i64, dim: i64, stream: *mut c_void);
+        dk_scaled_residual_f16(x: *mut c_void, branch: *const c_void, scale: *const f32, rows: i64, dim: i64, stream: *mut c_void);
+        dk_rms_norm_bf16(x: *const c_void, w_bf16: *const c_void, out: *mut c_void, rows: i64, dim: i64, eps: f32, add_one: i32, stream: *mut c_void);
+        dk_rms_norm_f16(x: *const c_void, w_f16: *const c_void, out: *mut c_void, rows: i64, dim: i64, eps: f32, add_one: i32, stream: *mut c_void);
+        dk_layer_norm_f16(x: *const c_void, w_f16: *const c_void, b_f16: *const c_void, out: *mut c_void, rows: i64, dim: i64, eps: f32, stream: *mut c_void);
+        dk_layer_norm_f32(x: *const f32, w: *const f32, b: *const f32, out: *mut f32, rows: i64, dim: i64, eps: f32, stream: *mut c_void);
+        dk_rms_adaln_segmented_bf16(x: *const c_void, norm_w_bf16: *const c_void, shift_table: *const f32, scale_table: *const f32, seg_ids: *const i32, out: *mut c_void, rows: i64, dim: i64, eps: f32, out_is_f32: i32, stream: *mut c_void);
+        dk_qk_rms_rope_split_half_bf16(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void);
+        dk_qk_rms_rope_split_half_f16(q_base: *mut c_void, q_stride_s: i64, k_base: *mut c_void, k_stride_s: i64, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, seq_len: i64, h_q: i32, h_k: i32, head_dim: i32, rot_dim: i32, eps: f32, add_one: i32, stream: *mut c_void);
+        dk_flash_attn_bf16(q: *const c_void, q_stride_b: i64, q_stride_s: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, out: *mut c_void, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, stream: *mut c_void) -> i32;
+        dk_flash_attn_f16(q: *const c_void, q_stride_b: i64, q_stride_s: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, out: *mut c_void, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, stream: *mut c_void) -> i32;
+        dk_sdpa_f32(q: *const f32, k: *const f32, v: *const f32, out: *mut f32, b: i32, h: i32, s: i32, dh: i32, is_causal: i32, stream: *mut c_void);
+        dk_hadamard_quant_int8_bf16(x_bf16: *const c_void, rms_w_bf16: *const c_void, q_out: *mut i8, row_scales: *mut f32, m: i64, k: i64, group_size: i32, act_mode: i32, rms_eps: f32, stream: *mut c_void);
+        dk_hadamard_quant_int8_f16(x_f16: *const c_void, rms_w_f16: *const c_void, q_out: *mut i8, row_scales: *mut f32, m: i64, k: i64, group_size: i32, act_mode: i32, rms_eps: f32, stream: *mut c_void);
+        dk_int8_dequant_epilogue_bf16(c_i32: *const i32, row_scales: *const f32, w_scales: *const f32, w_scale_is_scalar: i32, bias_f32: *const f32, residual: *const c_void, gate_or_scale: *const f32, seg_ids: *const i32, out: *mut c_void, m: i64, n: i64, epilogue_mode: i32, stream: *mut c_void);
+        dk_int8_dequant_epilogue_f16(c_i32: *const i32, row_scales: *const f32, w_scales: *const f32, w_scale_is_scalar: i32, bias_f32: *const f32, residual: *const c_void, gate_or_scale: *const f32, seg_ids: *const i32, out: *mut c_void, m: i64, n: i64, epilogue_mode: i32, stream: *mut c_void);
+        dk_int8_embedding_gather_bf16(weight: *const i8, w_scales: *const f32, w_scale_is_scalar: i32, token_ids: *const i64, out_bf16: *mut c_void, num_tokens: i64, dim: i64, stream: *mut c_void);
+        dk_dequant_convrot_i8_to_f32(q_weight: *const i8, w_scales: *const f32, w_scale_is_scalar: i32, out_f32: *mut f32, n: i64, k: i64, group_size: i32, stream: *mut c_void);
+        dk_rotate_quant_f32_to_i8(w_f32: *const f32, q_out: *mut i8, w_scales: *mut f32, n: i64, k: i64, group_size: i32, sr_seed: u64, stream: *mut c_void);
+        dk_conv1d_f32(x: *const f32, weight: *const f32, bias: *const f32, out: *mut f32, b: i32, cin: i32, lin: i32, cout: i32, lout: i32, k: i32, stride: i32, pad_left: i32, dilation: i32, groups: i32, pad_mode: i32, stream: *mut c_void);
+        dk_conv_transpose1d_f32(x: *const f32, weight: *const f32, bias: *const f32, out: *mut f32, b: i32, cin: i32, lin: i32, cout: i32, lout: i32, k: i32, stride: i32, pad: i32, groups: i32, scale_mul: f32, stream: *mut c_void);
+        dk_snake_f32(x: *const f32, alpha: *const f32, beta: *const f32, out: *mut f32, b: i32, c: i32, l: i32, is_log: i32, stream: *mut c_void);
+        dk_upsample1d_kaiser2x12_f32(x: *const f32, filter12: *const f32, out: *mut f32, b: i32, c: i32, lin: i32, stream: *mut c_void);
+        dk_clamp_scale_f32(x: *mut f32, scale: f32, lo: f32, hi: f32, n: i64, stream: *mut c_void);
+        dk_conv3d_f16(x: *const c_void, weight: *const c_void, bias: *const c_void, out: *mut c_void, b: i32, cin: i32, tin: i32, hin: i32, win: i32, cout: i32, tout: i32, hout: i32, wout: i32, kt: i32, kh: i32, kw: i32, st: i32, sh: i32, sw: i32, front_pad_t: i32, pad_h_top: i32, pad_w_left: i32, reflect_spatial: i32, stream: *mut c_void);
+        ck_int8_sdpa_strided(q: *const c_void, q_stride_b: usize, q_stride_s: usize, q_stride_h: usize, k: *const c_void, k_stride_b: usize, k_stride_s: usize, k_stride_h: usize, v: *const c_void, v_stride_b: usize, v_stride_s: usize, v_stride_h: usize, out: *mut c_void, o_stride_b: usize, o_stride_s: usize, o_stride_h: usize, scratch: *mut u8, b: usize, lq: usize, lk: usize, h_q: usize, h_kv: usize, head_dim: usize, dtype_code: i32, stream: *mut c_void);
+    }
+    pub fn sol_attn_workspace_bytes(_batch: usize, _seq_len: usize, _key_len: usize, _num_heads: usize, _n_tok: usize) -> (usize, usize) {
+        (0, 0)
+    }
+}
+#[cfg(dk_no_cuda)]
+pub use cpu_stubs::*;

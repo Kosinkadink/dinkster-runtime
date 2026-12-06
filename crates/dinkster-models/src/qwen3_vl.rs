@@ -20,7 +20,6 @@ use dinkster_nn::{
 };
 use dinkster_safetensors::{QuantSpec, SafetensorsFile};
 use half::bf16;
-use rayon::prelude::*;
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
@@ -219,7 +218,11 @@ pub fn encode_qwen3vl_tokens(
         })
     }
 
-    let block_cap = 468 << 20;
+    let qwen_is_int8 = matches!(
+        st.module_quant_spec("model.layers.0.mlp.gate_proj")?,
+        QuantSpec::Int8Tensorwise { .. }
+    );
+    let block_cap = if qwen_is_int8 { 468 << 20 } else { 912 << 20 };
     let (specs, mut streamer) = BlockStreamer::build_streaming(
         backend,
         NUM_LAYERS,
@@ -241,10 +244,10 @@ pub fn encode_qwen3vl_tokens(
     prewarm_linear(backend, &specs[0].down_proj, seq_len)?;
 
     let scratch = LinearScratch {
-        q_act_i8: unsafe { ws.ptr_offset(off_qi8) as *mut i8 },
-        row_scales: unsafe { ws.ptr_offset(off_row_sc) as *mut f32 },
-        c_i32: unsafe { ws.ptr_offset(off_ci32) as *mut i32 },
-        act_buf: unsafe { ws.ptr_offset(off_act_buf) },
+        q_act_i8: ws.ptr_offset(off_qi8) as *mut i8,
+        row_scales: ws.ptr_offset(off_row_sc) as *mut f32,
+        c_i32: ws.ptr_offset(off_ci32) as *mut i32,
+        act_buf: ws.ptr_offset(off_act_buf),
     };
 
     // 4. Execute all 50 layers (single-shot forward -> `graph_sig = None` avoids 50x graph instantiate overhead)

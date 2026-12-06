@@ -9,6 +9,7 @@ anyhow.workspace = true
 clap.workspace = true
 dinkster-hal = { path = "../dinkster-hal" }
 dinkster-models = { path = "../dinkster-models" }
+dinkster-nn = { path = "../dinkster-nn" }
 dinkster-safetensors = { path = "../dinkster-safetensors" }
 serde.workspace = true
 serde_json.workspace = true

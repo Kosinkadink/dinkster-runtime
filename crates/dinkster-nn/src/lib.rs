@@ -4,14 +4,17 @@
 //! - `ScheduleHoister` (Hoists schedule-only subgraphs like `adaln_proj` out of the denoising loop)
 //! - `SequenceTiler` (Auto-tiles pointwise MLPs along sequence length to cap peak activation VRAM)
 
+pub mod runtime_ext;
+
 use anyhow::{bail, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, CudaGraph, DType, GpuEvent, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
     dk_cast_bf16_to_f32, dk_cast_f16_to_bf16, dk_cast_f16_to_f32, dk_cast_f32_to_bf16,
     dk_dequant_convrot_i8_to_f32, dk_gated_residual_segmented_bf16, dk_hadamard_quant_int8_bf16,
     dk_hadamard_quant_int8_f16, dk_int8_dequant_epilogue_bf16, dk_int8_dequant_epilogue_f16,
-    dk_rotate_quant_f32_to_i8, dk_scaled_residual_f16, dk_transpose_to_bf16, dk_transpose_to_f32,
-    EpilogueMode, InputAct,
+    dk_rotate_quant_f32_to_i8, dk_scaled_residual_f16, dk_set_cutlass_workspace,
+    dk_transpose_to_bf16, dk_transpose_to_f32, launch_cutlass_int8_dequant,
+    launch_quantize_int8_rowwise_convrot64_kernel, EpilogueMode, InputAct,
 };
 use dinkster_safetensors::{deterministic_layer_seed, LoraArchive, LoraPair, QuantSpec, SafetensorsFile};
 use half::bf16;
@@ -173,6 +176,7 @@ pub enum LinearEncoding {
         scale_off: usize,
         scale_is_scalar: bool,
         bias_f32_off: Option<usize>,
+        bias_out_off: Option<usize>,
     },
     Dense {
         dtype: DType,
@@ -781,10 +785,9 @@ pub fn pack_linear_to_vmm_at(
             let w_off = align256(*cur_pos);
             *cur_pos = w_off + out_features * in_features;
             let scale_off = align256(*cur_pos);
-            let scale_is_scalar;
+            let scale_is_scalar = false;
+            *cur_pos = scale_off + out_features * 4;
             if let Some(pair) = &lora_pair {
-                scale_is_scalar = false;
-                *cur_pos = scale_off + out_features * 4;
                 merger.merge_int8_convrot_to_vmm(
                     prefix,
                     raw_q,
@@ -798,19 +801,39 @@ pub fn pack_linear_to_vmm_at(
                     block_base_off + scale_off,
                 )?;
             } else {
-                scale_is_scalar = raw_sc.len() == 1;
-                *cur_pos = scale_off + raw_sc.len() * 4;
                 merger.upload_small_to_vmm(dst_vmm, block_base_off + w_off, raw_q)?;
-                merger.upload_small_to_vmm(dst_vmm, block_base_off + scale_off, bytemuck::cast_slice(&raw_sc))?;
+                if raw_sc.len() == 1 {
+                    let expanded = vec![raw_sc[0]; out_features];
+                    merger.upload_small_to_vmm(dst_vmm, block_base_off + scale_off, bytemuck::cast_slice(&expanded))?;
+                } else {
+                    merger.upload_small_to_vmm(dst_vmm, block_base_off + scale_off, bytemuck::cast_slice(&raw_sc))?;
+                }
             }
-            let bias_f32_off = if has_bias {
+            let (bias_f32_off, bias_out_off) = if has_bias {
                 let b = st.read_f32_vec(&bias_key)?;
                 let boff = align256(*cur_pos);
                 *cur_pos = boff + b.len() * 4;
                 merger.upload_small_to_vmm(dst_vmm, block_base_off + boff, bytemuck::cast_slice(&b))?;
-                Some(boff)
+                let out_boff = match compute_dtype {
+                    DType::BF16 => {
+                        let bb = st.read_bf16_bytes(&bias_key)?;
+                        let o = align256(*cur_pos);
+                        *cur_pos = o + bb.len();
+                        merger.upload_small_to_vmm(dst_vmm, block_base_off + o, &bb)?;
+                        Some(o)
+                    }
+                    DType::F16 => {
+                        let bb = st.read_f16_bytes(&bias_key)?;
+                        let o = align256(*cur_pos);
+                        *cur_pos = o + bb.len();
+                        merger.upload_small_to_vmm(dst_vmm, block_base_off + o, &bb)?;
+                        Some(o)
+                    }
+                    _ => None,
+                };
+                (Some(boff), out_boff)
             } else {
-                None
+                (None, None)
             };
             Ok(LinearSpec {
                 out_features,
@@ -821,6 +844,7 @@ pub fn pack_linear_to_vmm_at(
                     scale_off,
                     scale_is_scalar,
                     bias_f32_off,
+                    bias_out_off,
                 },
             })
         }
@@ -913,13 +937,23 @@ pub fn pack_linear(
                 par_copy_bytes(dst_q, raw_q);
                 (off, raw_sc)
             };
-            let scale_is_scalar = scales.len() == 1;
-            let scale_off = builder.push_pod(&scales);
-            let bias_f32_off = if has_bias {
-                let b = st.read_f32_vec(&bias_key)?;
-                Some(builder.push_pod(&b))
+            let full_scales: std::borrow::Cow<'_, [f32]> = if scales.len() == 1 {
+                std::borrow::Cow::Owned(vec![scales[0]; out_features])
             } else {
-                None
+                std::borrow::Cow::Borrowed(&scales)
+            };
+            let scale_off = builder.push_pod(&full_scales);
+            let (bias_f32_off, bias_out_off) = if has_bias {
+                let b = st.read_f32_vec(&bias_key)?;
+                let bf32 = builder.push_pod(&b);
+                let bout = match compute_dtype {
+                    DType::BF16 => Some(builder.push_aligned(&st.read_bf16_bytes(&bias_key)?)),
+                    DType::F16 => Some(builder.push_aligned(&st.read_f16_bytes(&bias_key)?)),
+                    _ => None,
+                };
+                (Some(bf32), bout)
+            } else {
+                (None, None)
             };
             Ok(LinearSpec {
                 out_features,
@@ -928,8 +962,9 @@ pub fn pack_linear(
                     group_size: convrot_groupsize,
                     w_off,
                     scale_off,
-                    scale_is_scalar,
+                    scale_is_scalar: false,
                     bias_f32_off,
+                    bias_out_off,
                 },
             })
         }
@@ -1058,10 +1093,22 @@ pub fn pack_combined_linears(
                 }
             }
             let scale_off = builder.push_pod(&all_sc);
-            let bias_f32_off = if any_bias {
-                Some(builder.push_pod(&all_bias))
+            let (bias_f32_off, bias_out_off) = if any_bias {
+                let bf32 = builder.push_pod(&all_bias);
+                let bout = match compute_dtype {
+                    DType::BF16 => {
+                        let bb: Vec<bf16> = all_bias.iter().map(|&x| bf16::from_f32(x)).collect();
+                        Some(builder.push_pod(&bb))
+                    }
+                    DType::F16 => {
+                        let bb: Vec<half::f16> = all_bias.iter().map(|&x| half::f16::from_f32(x)).collect();
+                        Some(builder.push_pod(&bb))
+                    }
+                    _ => None,
+                };
+                (Some(bf32), bout)
             } else {
-                None
+                (None, None)
             };
             Ok(LinearSpec {
                 out_features: total_out,
@@ -1072,6 +1119,7 @@ pub fn pack_combined_linears(
                     scale_off,
                     scale_is_scalar: false,
                     bias_f32_off,
+                    bias_out_off,
                 },
             })
         }
@@ -1174,6 +1222,41 @@ pub fn prewarm_linear(backend: &CudaBackend, spec: &LinearSpec, m: usize) -> Res
     }
 }
 
+/// Pre-warms both cuBLASLt plans AND dynamic shared-memory kernel attributes (`convrot64`, CUTLASS `int8_dequant`)
+/// outside CUDA Graph capture so step 0 captures 100% of blocks without `cudaFuncSetAttribute` mid-capture.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn prewarm_linear_exec(
+    backend: &CudaBackend,
+    spec: &LinearSpec,
+    blob_gpu_base: *const c_void,
+    dummy_x: *const c_void,
+    m: usize,
+    act_dtype: DType,
+    input_act: InputAct,
+    dummy_rms_w: *const c_void,
+    dummy_out: *mut c_void,
+    scratch: &LinearScratch,
+) -> Result<()> {
+    prewarm_linear(backend, spec, m)?;
+    exec_linear(
+        backend,
+        spec,
+        blob_gpu_base,
+        dummy_x,
+        m,
+        act_dtype,
+        input_act,
+        dummy_rms_w,
+        1e-6,
+        EpilogueMode::None,
+        std::ptr::null_mut(),
+        std::ptr::null(),
+        std::ptr::null(),
+        dummy_out,
+        scratch,
+    )
+}
+
 /// Executes any `LinearSpec` (INT8 ConvRot OR Dense BF16/FP16/FP32) with fused input activation
 /// (`None`, `SwiGlu`, `RmsNorm`) and fused residual epilogue (`None`, `SegmentedGate`, `ChannelScale`, `AddResidual`).
 #[allow(clippy::too_many_arguments)]
@@ -1206,42 +1289,177 @@ pub unsafe fn exec_linear(
             scale_off,
             scale_is_scalar,
             bias_f32_off,
+            bias_out_off,
         } => {
-            match act_dtype {
-                DType::BF16 => {
-                    dk_hadamard_quant_int8_bf16(
-                        x,
-                        rms_w_ptr,
-                        scratch.q_act_i8,
-                        scratch.row_scales,
-                        m as i64,
-                        k as i64,
-                        *group_size as i32,
-                        input_act as i32,
-                        rms_eps,
-                        stream,
-                    );
+            if *group_size == 256 && k % 256 == 0 && k <= 16384 && (act_dtype == DType::BF16 || act_dtype == DType::F16) {
+                let ck_act = match input_act {
+                    InputAct::None => 0,
+                    InputAct::SwiGlu => 2,
+                    InputAct::RmsNorm => 3,
+                };
+                launch_quantize_int8_rowwise_convrot64_kernel(
+                    x,
+                    scratch.q_act_i8 as *mut c_void,
+                    scratch.row_scales as *mut c_void,
+                    m as i64,
+                    k as i64,
+                    256,
+                    act_dtype.gemm_code(),
+                    false,
+                    ck_act,
+                    0,
+                    rms_w_ptr,
+                    rms_eps,
+                    stream,
+                );
+            } else {
+                match act_dtype {
+                    DType::BF16 => {
+                        dk_hadamard_quant_int8_bf16(
+                            x,
+                            rms_w_ptr,
+                            scratch.q_act_i8,
+                            scratch.row_scales,
+                            m as i64,
+                            k as i64,
+                            *group_size as i32,
+                            input_act as i32,
+                            rms_eps,
+                            stream,
+                        );
+                    }
+                    DType::F16 => {
+                        dk_hadamard_quant_int8_f16(
+                            x,
+                            rms_w_ptr,
+                            scratch.q_act_i8,
+                            scratch.row_scales,
+                            m as i64,
+                            k as i64,
+                            *group_size as i32,
+                            input_act as i32,
+                            rms_eps,
+                            stream,
+                        );
+                    }
+                    other => bail!("Int8ConvRot unsupported activation dtype {other:?}"),
                 }
-                DType::F16 => {
-                    dk_hadamard_quant_int8_f16(
-                        x,
-                        rms_w_ptr,
-                        scratch.q_act_i8,
-                        scratch.row_scales,
-                        m as i64,
-                        k as i64,
-                        *group_size as i32,
-                        input_act as i32,
-                        rms_eps,
-                        stream,
-                    );
+            }
+
+            let w_i8_ptr = base_u8.add(*w_off) as *const c_void;
+            let w_sc_ptr = base_u8.add(*scale_off) as *const f32;
+
+            // Fast path: CUTLASS Fused INT8 Dequant GEMM (zero 703 MiB int32 DRAM write/read!)
+            if !*scale_is_scalar && (act_dtype == DType::BF16 || act_dtype == DType::F16) {
+                dk_set_cutlass_workspace(scratch.c_i32 as *mut c_void, 32 << 20);
+                let out_code = act_dtype.gemm_code();
+                let bias_out_ptr = bias_out_off
+                    .map(|o| base_u8.add(o) as *const c_void)
+                    .unwrap_or(std::ptr::null());
+
+                match epilogue {
+                    EpilogueMode::None => {
+                        if launch_cutlass_int8_dequant(
+                            scratch.q_act_i8 as *const c_void,
+                            w_i8_ptr,
+                            scratch.row_scales as *const c_void,
+                            w_sc_ptr as *const c_void,
+                            bias_out_ptr,
+                            out,
+                            m as i64,
+                            n as i64,
+                            k as i64,
+                            out_code,
+                            stream,
+                        ) {
+                            return Ok(());
+                        }
+                    }
+                    EpilogueMode::SegmentedGate if act_dtype == DType::BF16 => {
+                        let epi_tmp = scratch.act_buf;
+                        if launch_cutlass_int8_dequant(
+                            scratch.q_act_i8 as *const c_void,
+                            w_i8_ptr,
+                            scratch.row_scales as *const c_void,
+                            w_sc_ptr as *const c_void,
+                            bias_out_ptr,
+                            epi_tmp,
+                            m as i64,
+                            n as i64,
+                            k as i64,
+                            out_code,
+                            stream,
+                        ) {
+                            if out != residual_in_out {
+                                dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * 2, stream)?;
+                            }
+                            dk_gated_residual_segmented_bf16(
+                                out,
+                                epi_tmp,
+                                gate_or_scale,
+                                seg_ids,
+                                m as i64,
+                                n as i64,
+                                stream,
+                            );
+                            return Ok(());
+                        }
+                    }
+                    EpilogueMode::ChannelScale if act_dtype == DType::F16 => {
+                        let epi_tmp = scratch.act_buf;
+                        if launch_cutlass_int8_dequant(
+                            scratch.q_act_i8 as *const c_void,
+                            w_i8_ptr,
+                            scratch.row_scales as *const c_void,
+                            w_sc_ptr as *const c_void,
+                            bias_out_ptr,
+                            epi_tmp,
+                            m as i64,
+                            n as i64,
+                            k as i64,
+                            out_code,
+                            stream,
+                        ) {
+                            if out != residual_in_out {
+                                dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * 2, stream)?;
+                            }
+                            dk_scaled_residual_f16(out, epi_tmp, gate_or_scale, m as i64, n as i64, stream);
+                            return Ok(());
+                        }
+                    }
+                    EpilogueMode::AddResidual => {
+                        let epi_tmp = scratch.act_buf;
+                        if launch_cutlass_int8_dequant(
+                            scratch.q_act_i8 as *const c_void,
+                            w_i8_ptr,
+                            scratch.row_scales as *const c_void,
+                            w_sc_ptr as *const c_void,
+                            bias_out_ptr,
+                            epi_tmp,
+                            m as i64,
+                            n as i64,
+                            k as i64,
+                            out_code,
+                            stream,
+                        ) {
+                            if out != residual_in_out {
+                                dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * 2, stream)?;
+                            }
+                            match act_dtype {
+                                DType::BF16 => dinkster_kernels::dk_add_inplace_bf16(out, epi_tmp, (m * n) as i64, stream),
+                                DType::F16 => dinkster_kernels::dk_add_inplace_f16(out, epi_tmp, (m * n) as i64, stream),
+                                _ => unreachable!(),
+                            }
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
                 }
-                other => bail!("Int8ConvRot unsupported activation dtype {other:?}"),
             }
 
             backend.gemm_s8_s32_raw(
                 scratch.q_act_i8,
-                base_u8.add(*w_off) as *const i8,
+                w_i8_ptr as *const i8,
                 scratch.c_i32,
                 m,
                 n,
@@ -1251,7 +1469,6 @@ pub unsafe fn exec_linear(
             let bias_ptr = bias_f32_off
                 .map(|o| base_u8.add(o) as *const f32)
                 .unwrap_or(std::ptr::null());
-            let w_sc_ptr = base_u8.add(*scale_off) as *const f32;
 
             match act_dtype {
                 DType::BF16 => {
@@ -1770,6 +1987,120 @@ impl BlockStreamer {
         self.num_blocks
     }
 
+    /// Returns any mapped GPU block/slot pointer (`>= max_block_aligned` bytes) for prewarming kernels.
+    pub fn any_block_or_slot_ptr(&self) -> Option<*const c_void> {
+        if self.num_resident > 0 {
+            Some(self.resident_storage.block_ptr(0))
+        } else {
+            self.stream_slots.as_ref().map(|s| s[0].as_ptr())
+        }
+    }
+
+    /// Windows WDDM Anti-Spillover Governor: if another desktop app shrinks our WDDM `Local` budget or causes
+    /// `NonLocal` (Shared GPU Memory) spillover mid-run, demotes resident `VmmAllocation` blocks back to host
+    /// `offloaded_blobs` and unmaps physical VRAM (`cuMemUnmap` + `cuMemRelease`) before PCIe thrashing occurs!
+    pub fn govern_wddm_spillover(&mut self, headroom_bytes: usize) -> Result<usize> {
+        let pressure = self.backend.query_wddm_pressure();
+        if !pressure.is_pressured(headroom_bytes) || self.num_resident == 0 {
+            return Ok(0);
+        }
+        self.backend.sync_all()?;
+        self.invalidate_graphs();
+
+        let mut demoted = 0usize;
+        match &mut self.resident_storage {
+            ResidentStorage::Blocks(blocks) => {
+                let max_raw = blocks.iter().map(|v| v.len_bytes()).max().unwrap_or(256);
+                let max_aligned = blocks.iter().map(|v| v.mapped_bytes()).max().unwrap_or(2 << 20);
+                if self.stream_slots.is_none() {
+                    // Demote at least 2 blocks first so we have VRAM room for the 2 streaming slots!
+                    let mut rescued = Vec::new();
+                    while let Some(vmm) = blocks.pop() {
+                        let host_copy = vmm.download_vec::<u8>(0, vmm.len_bytes())?;
+                        drop(vmm);
+                        self.num_resident -= 1;
+                        demoted += 1;
+                        rescued.push(host_copy);
+                        if rescued.len() >= 2 && !self.backend.query_wddm_pressure().is_pressured(headroom_bytes + 2 * max_aligned) {
+                            break;
+                        }
+                    }
+                    rescued.reverse();
+                    rescued.append(&mut self.offloaded_blobs);
+                    self.offloaded_blobs = rescued;
+                    self.stream_slots = Some([
+                        VmmAllocation::alloc(&self.backend, max_aligned)?,
+                        VmmAllocation::alloc(&self.backend, max_aligned)?,
+                    ]);
+                    self.host_slots = Some([
+                        PinnedHostBuffer::alloc(max_raw)?,
+                        PinnedHostBuffer::alloc(max_raw)?,
+                    ]);
+                } else {
+                    let mut rescued = Vec::new();
+                    while self.backend.query_wddm_pressure().is_pressured(headroom_bytes) {
+                        let Some(vmm) = blocks.pop() else { break; };
+                        let host_copy = vmm.download_vec::<u8>(0, vmm.len_bytes())?;
+                        drop(vmm);
+                        self.num_resident -= 1;
+                        demoted += 1;
+                        rescued.push(host_copy);
+                    }
+                    rescued.reverse();
+                    rescued.append(&mut self.offloaded_blobs);
+                    self.offloaded_blobs = rescued;
+                }
+            }
+            ResidentStorage::Arena {
+                arena,
+                arena_count,
+                stride,
+                extra,
+            } => {
+                // First demote individual `extra` blocks; if still pressured, demote the contiguous `arena`.
+                let mut rescued = Vec::new();
+                while self.backend.query_wddm_pressure().is_pressured(headroom_bytes) {
+                    if let Some(vmm) = extra.pop() {
+                        let host_copy = vmm.download_vec::<u8>(0, vmm.len_bytes())?;
+                        drop(vmm);
+                        self.num_resident -= 1;
+                        demoted += 1;
+                        rescued.push(host_copy);
+                    } else if let Some(ar) = arena.take() {
+                        for idx in (0..*arena_count).rev() {
+                            let host_copy = ar.download_vec::<u8>(idx * *stride, *stride)?;
+                            rescued.push(host_copy);
+                            demoted += 1;
+                        }
+                        drop(ar);
+                        *arena_count = 0;
+                        self.num_resident = 0;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                if !rescued.is_empty() {
+                    rescued.reverse();
+                    let max_len = rescued.iter().map(|b| b.len()).max().unwrap_or(*stride);
+                    rescued.append(&mut self.offloaded_blobs);
+                    self.offloaded_blobs = rescued;
+                    if self.stream_slots.is_none() {
+                        self.stream_slots = Some([
+                            VmmAllocation::alloc(&self.backend, *stride)?,
+                            VmmAllocation::alloc(&self.backend, *stride)?,
+                        ]);
+                        self.host_slots = Some([
+                            PinnedHostBuffer::alloc(max_len)?,
+                            PinnedHostBuffer::alloc(max_len)?,
+                        ]);
+                    }
+                }
+            }
+        }
+        Ok(demoted)
+    }
+
     pub fn invalidate_graphs(&mut self) {
         for g in &mut self.graphs {
             *g = None;
@@ -1787,6 +2118,9 @@ impl BlockStreamer {
     where
         F: FnMut(usize, *const c_void, &CudaBackend) -> Result<()>,
     {
+        if cfg!(windows) {
+            let _ = self.govern_wddm_spillover(32 << 20)?;
+        }
         let use_graphs = graph_sig.is_some();
         if use_graphs && self.graphs_captured_sig != graph_sig {
             self.invalidate_graphs();
@@ -1815,10 +2149,18 @@ impl BlockStreamer {
                     self.backend.launch_graph(g)?;
                 } else {
                     self.backend.begin_graph_capture()?;
-                    run_block(i, ptr, &self.backend)?;
-                    let g = self.backend.end_graph_capture()?;
-                    self.backend.launch_graph(&g)?;
-                    self.graphs[i] = Some(g);
+                    let run_res = run_block(i, ptr, &self.backend);
+                    let cap_res = self.backend.end_graph_capture();
+                    run_res?;
+                    match cap_res {
+                        Ok(g) => {
+                            self.backend.launch_graph(&g)?;
+                            self.graphs[i] = Some(g);
+                        }
+                        Err(_) => {
+                            run_block(i, ptr, &self.backend)?;
+                        }
+                    }
                 }
             } else {
                 run_block(i, ptr, &self.backend)?;
@@ -1840,10 +2182,18 @@ impl BlockStreamer {
                         self.backend.launch_graph(g)?;
                     } else {
                         self.backend.begin_graph_capture()?;
-                        run_block(i, ptr, &self.backend)?;
-                        let g = self.backend.end_graph_capture()?;
-                        self.backend.launch_graph(&g)?;
-                        self.graphs[i] = Some(g);
+                        let run_res = run_block(i, ptr, &self.backend);
+                        let cap_res = self.backend.end_graph_capture();
+                        run_res?;
+                        match cap_res {
+                            Ok(g) => {
+                                self.backend.launch_graph(&g)?;
+                                self.graphs[i] = Some(g);
+                            }
+                            Err(_) => {
+                                run_block(i, ptr, &self.backend)?;
+                            }
+                        }
                     }
                 } else {
                     run_block(i, ptr, &self.backend)?;

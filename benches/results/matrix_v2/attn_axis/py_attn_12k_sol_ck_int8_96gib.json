@@ -1,0 +1,47 @@
+{
+  "engine": "dinkster-inference",
+  "budget_gib": 96.0,
+  "budget_bytes": 103079215104,
+  "gpu_uuid": "GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d",
+  "aimdo_initialized": true,
+  "torch_version": "2.15.0+cu132",
+  "clip_variant": "int8",
+  "dit_variant": "pruned_int8",
+  "vae_variant": "fp16",
+  "use_lora": false,
+  "steps": 4,
+  "attn_mode": "sol_ck_int8",
+  "cache_mode": "none",
+  "latent_shape": [
+    33,
+    30,
+    52,
+    181
+  ],
+  "stages": {
+    "text_encode": {
+      "wall_s": 3.7818,
+      "peak_nvml_delta_mib": 27518.0,
+      "torch_max_alloc_mib": 27090.31
+    },
+    "dit_sample": {
+      "load_s": 0.0861,
+      "sample_wall_s": 6.7678,
+      "step0_s": 3.6668,
+      "warm_step_mean_s": 1.0335,
+      "computed_warm_step_mean_s": 1.0335,
+      "step_times_s": [
+        3.6668,
+        1.0238,
+        1.0509,
+        1.0258
+      ],
+      "cache_stats": null,
+      "peak_nvml_delta_mib": 37874.0,
+      "torch_max_alloc_mib": 36583.03
+    }
+  },
+  "status": "ok",
+  "total_wall_s": 10.6356,
+  "overall_peak_nvml_delta_mib": 37874.0
+}

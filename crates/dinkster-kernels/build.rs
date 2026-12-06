@@ -1,40 +1,174 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+
+fn find_cuda_root() -> Option<PathBuf> {
+    if std::env::var("DK_FORCE_NO_CUDA").as_deref() == Ok("1") {
+        return None;
+    }
+    if let Ok(env_p) = std::env::var("CUDA_PATH").or_else(|_| std::env::var("CUDA_HOME")) {
+        let p = PathBuf::from(env_p);
+        if p.join("bin/nvcc").exists() || p.join("bin/nvcc.exe").exists() {
+            return Some(p);
+        }
+    }
+    for cand in ["/usr/local/cuda-12.9", "/usr/local/cuda"] {
+        let p = PathBuf::from(cand);
+        if p.join("bin/nvcc").exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_cutlass_include() -> Option<PathBuf> {
+    if let Ok(env_p) = std::env::var("CUTLASS_INCLUDE_DIR") {
+        let p = PathBuf::from(env_p);
+        if p.join("cutlass/version.h").exists() {
+            return Some(p);
+        }
+    }
+    for cand in [
+        "third_party/cutlass/include",
+        "/home/kosin/comfy-vibe-station/.amp/in/issue-484-h3-receipt/flash-attention/csrc/cutlass/include",
+        "/home/kosin/SageAttention3/csrc/cutlass/include",
+    ] {
+        let p = PathBuf::from(cand);
+        if p.join("cutlass/version.h").exists() {
+            return Some(p);
+        }
+    }
+    None
+}
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(dk_no_cuda)");
     println!("cargo:rerun-if-changed=cuda/kernels.cu");
+    println!("cargo:rerun-if-changed=cuda/ck");
+    println!("cargo:rerun-if-env-changed=CUDA_PATH");
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
+    println!("cargo:rerun-if-env-changed=CUTLASS_INCLUDE_DIR");
+    println!("cargo:rerun-if-env-changed=DK_CUDA_ARCH");
 
-    let cuda_root = PathBuf::from("/usr/local/cuda-12.9");
-    let nvcc = cuda_root.join("bin/nvcc");
+    let Some(cuda_root) = find_cuda_root() else {
+        println!("cargo:warning=CUDA Toolkit (nvcc) not found; building dinkster-kernels with CPU stubs");
+        println!("cargo:rustc-cfg=dk_no_cuda");
+        return;
+    };
+
+    let nvcc_bin = if cfg!(windows) { "bin/nvcc.exe" } else { "bin/nvcc" };
+    let nvcc = cuda_root.join(nvcc_bin);
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let obj_path = out_dir.join("kernels.o");
-    let lib_path = out_dir.join("libdk_kernels_cuda.a");
+    let cutlass_inc = find_cutlass_include();
+    let arch = std::env::var("DK_CUDA_ARCH").unwrap_or_else(|_| "sm_120".to_string());
 
-    let status = Command::new(&nvcc)
-        .args([
-            "-O3",
-            "-std=c++17",
-            "-arch=sm_120",
-            "--expt-relaxed-constexpr",
-            "-Xcompiler",
-            "-fPIC",
-            "-I",
-            cuda_root.join("include").to_str().unwrap(),
-            "-c",
-            "cuda/kernels.cu",
-            "-o",
-            obj_path.to_str().unwrap(),
-        ])
-        .status()
-        .expect("Failed to execute nvcc");
-    assert!(status.success(), "nvcc failed compiling kernels.cu");
+    let sources: &[(&str, &str)] = &[
+        ("kernels", "cuda/kernels.cu"),
+        ("ck_cutlass_int8", "cuda/ck/ops/cutlass_gemm_int8.cu"),
+        ("ck_int8_linear", "cuda/ck/ops/int8_linear.cu"),
+        ("ck_quant_qk_int8", "cuda/ck/sage_attention/quant_qk_int8.cu"),
+        ("ck_quant_v_int8", "cuda/ck/sage_attention/quant_v_int8.cu"),
+        ("ck_sage_launcher", "cuda/ck/sage_attention/sage_attn_launcher.cu"),
+        ("ck_sol_attn", "cuda/ck/sage_attention/sol_attn.cu"),
+        ("ck_sol_preprocess", "cuda/ck/sage_attention/sol_attn_preprocess.cu"),
+        ("ck_sol_producer", "cuda/ck/sage_attention/sol_attn_producer.cu"),
+        ("ck_sol_vtranspose", "cuda/ck/sage_attention/sol_attn_vtranspose.cu"),
+        ("ck_sol_route", "cuda/ck/sage_attention/sol_attn_route.cu"),
+        ("ck_sol_exact", "cuda/ck/sage_attention/sol_attn_exact.cu"),
+        ("ck_sol_token", "cuda/ck/sage_attention/sol_attn_token.cu"),
+    ];
 
-    let status = Command::new("ar")
-        .args(["crus", lib_path.to_str().unwrap(), obj_path.to_str().unwrap()])
-        .status()
-        .expect("Failed to execute ar");
-    assert!(status.success(), "ar failed archiving libdk_kernels_cuda.a");
+    let obj_ext = if cfg!(windows) { "obj" } else { "o" };
+    let mut obj_paths = Vec::with_capacity(sources.len());
+    for (stem, _) in sources {
+        obj_paths.push(out_dir.join(format!("{stem}.{obj_ext}")));
+    }
+
+    // Compile all CUDA translation units in parallel across host cores!
+    thread::scope(|s| {
+        let mut handles = Vec::with_capacity(sources.len());
+        for ((stem, src), obj_path) in sources.iter().zip(obj_paths.iter()) {
+            let nvcc = nvcc.clone();
+            let cuda_inc = cuda_root.join("include");
+            let cutlass_inc = cutlass_inc.clone();
+            let arch = arch.clone();
+            handles.push(s.spawn(move || {
+                if let (Ok(om), Ok(sm)) = (
+                    std::fs::metadata(&obj_path).and_then(|m| m.modified()),
+                    std::fs::metadata(src).and_then(|m| m.modified()),
+                ) {
+                    if om >= sm {
+                        return;
+                    }
+                }
+                let mut cmd = Command::new(&nvcc);
+                cmd.args([
+                    "-O3",
+                    "-DNDEBUG",
+                    "-std=c++20",
+                    &format!("-arch={arch}"),
+                    "-U__CUDA_NO_HALF_OPERATORS__",
+                    "-U__CUDA_NO_HALF_CONVERSIONS__",
+                    "-U__CUDA_NO_BFLOAT16_OPERATORS__",
+                    "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+                    "-U__CUDA_NO_BFLOAT162_OPERATORS__",
+                    "-U__CUDA_NO_BFLOAT162_CONVERSIONS__",
+                    "--expt-relaxed-constexpr",
+                    "--expt-extended-lambda",
+                    "--use_fast_math",
+                ]);
+                if cfg!(windows) {
+                    cmd.args(["-Xcompiler=/Zc:preprocessor", "--diag-suppress=177"]);
+                } else {
+                    cmd.args(["-Xcompiler", "-fPIC"]);
+                }
+                cmd.arg("-I").arg(&cuda_inc);
+                cmd.arg("-I").arg(Path::new("cuda/ck"));
+                cmd.arg("-I").arg(Path::new("cuda/ck/ops"));
+                cmd.arg("-I").arg(Path::new("cuda/ck/sage_attention"));
+                if let Some(ref ci) = cutlass_inc {
+                    cmd.arg("-DCOMFY_HAVE_CUTLASS");
+                    cmd.arg("-I").arg(ci);
+                }
+                cmd.arg("-c").arg(src).arg("-o").arg(obj_path);
+                let out = cmd.output().unwrap_or_else(|e| panic!("Failed to invoke nvcc on {src}: {e}"));
+                if !out.status.success() {
+                    panic!(
+                        "nvcc failed compiling {stem} ({src}):\nstdout:\n{}\nstderr:\n{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("nvcc worker thread panicked");
+        }
+    });
+
+    if cfg!(windows) {
+        let lib_path = out_dir.join("dk_kernels_cuda.lib");
+        let mut cmd = Command::new("lib.exe");
+        cmd.arg(format!("/OUT:{}", lib_path.display()));
+        for obj in &obj_paths {
+            cmd.arg(obj);
+        }
+        let status = cmd.status().expect("Failed to execute lib.exe");
+        assert!(status.success(), "lib.exe failed archiving dk_kernels_cuda.lib");
+    } else {
+        let lib_path = out_dir.join("libdk_kernels_cuda.a");
+        let mut cmd = Command::new("ar");
+        cmd.arg("crus").arg(&lib_path);
+        for obj in &obj_paths {
+            cmd.arg(obj);
+        }
+        let status = cmd.status().expect("Failed to execute ar");
+        assert!(status.success(), "ar failed archiving libdk_kernels_cuda.a");
+    }
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=dk_kernels_cuda");
+    if !cfg!(windows) {
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+    }
 }

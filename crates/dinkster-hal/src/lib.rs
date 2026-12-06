@@ -61,15 +61,38 @@ pub trait ComputeBackend: Send + Sync {
     fn sync_all(&self) -> Result<()>;
 }
 
+/// Windows WDDM (`IDXGIAdapter3`) Local vs NonLocal (Shared GPU Memory) pressure telemetry.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WddmMemoryPressure {
+    pub local_budget_bytes: usize,
+    pub local_usage_bytes: usize,
+    pub nonlocal_spill_bytes: usize,
+}
+
+impl WddmMemoryPressure {
+    #[inline]
+    pub fn is_pressured(&self, headroom_bytes: usize) -> bool {
+        self.nonlocal_spill_bytes > (8 << 20)
+            || (self.local_budget_bytes > 0 && self.local_usage_bytes.saturating_add(headroom_bytes) > self.local_budget_bytes)
+    }
+}
+
 #[repr(C)]
 struct RawCudaCtx {
     _opaque: [u8; 0],
 }
 
+#[cfg(not(dk_no_cuda))]
 extern "C" {
     fn dk_cuda_init(budget_bytes: usize, out_ctx: *mut *mut RawCudaCtx) -> i32;
     fn dk_cuda_destroy(ctx: *mut RawCudaCtx);
     fn dk_cuda_nvml_delta_bytes(ctx: *mut RawCudaCtx) -> usize;
+    fn dk_cuda_wddm_pressure(
+        ctx: *mut RawCudaCtx,
+        out_local_budget: *mut usize,
+        out_local_usage: *mut usize,
+        out_nonlocal_usage: *mut usize,
+    );
     fn dk_cuda_allocated_bytes(ctx: *mut RawCudaCtx) -> usize;
     fn dk_cuda_peak_bytes(ctx: *mut RawCudaCtx) -> usize;
     fn dk_cuda_budget_bytes(ctx: *mut RawCudaCtx) -> usize;
@@ -146,6 +169,81 @@ extern "C" {
     ) -> i32;
 }
 
+#[cfg(dk_no_cuda)]
+mod cpu_stubs {
+    use super::RawCudaCtx;
+    use std::alloc::{alloc_zeroed, dealloc, Layout};
+    use std::ffi::c_void;
+
+    pub unsafe fn dk_cuda_init(_budget_bytes: usize, out_ctx: *mut *mut RawCudaCtx) -> i32 {
+        if !out_ctx.is_null() {
+            *out_ctx = std::ptr::null_mut();
+        }
+        -1
+    }
+    pub unsafe fn dk_cuda_destroy(_ctx: *mut RawCudaCtx) {}
+    pub unsafe fn dk_cuda_nvml_delta_bytes(_ctx: *mut RawCudaCtx) -> usize { 0 }
+    pub unsafe fn dk_cuda_wddm_pressure(_ctx: *mut RawCudaCtx, lb: *mut usize, lu: *mut usize, nlu: *mut usize) {
+        if !lb.is_null() { *lb = 0; }
+        if !lu.is_null() { *lu = 0; }
+        if !nlu.is_null() { *nlu = 0; }
+    }
+    pub unsafe fn dk_cuda_allocated_bytes(_ctx: *mut RawCudaCtx) -> usize { 0 }
+    pub unsafe fn dk_cuda_peak_bytes(_ctx: *mut RawCudaCtx) -> usize { 0 }
+    pub unsafe fn dk_cuda_budget_bytes(_ctx: *mut RawCudaCtx) -> usize { 0 }
+    pub unsafe fn dk_cuda_vmm_granularity(_ctx: *mut RawCudaCtx) -> usize { 2 << 20 }
+    pub unsafe fn dk_cuda_reset_peak(_ctx: *mut RawCudaCtx) {}
+    pub unsafe fn dk_cuda_compute_stream(_ctx: *mut RawCudaCtx) -> *mut c_void { std::ptr::null_mut() }
+    pub unsafe fn dk_cuda_dma_stream(_ctx: *mut RawCudaCtx) -> *mut c_void { std::ptr::null_mut() }
+    pub unsafe fn dk_vmm_alloc(_ctx: *mut RawCudaCtx, _req: usize, _p: *mut *mut c_void, _m: *mut usize, _h: *mut u64) -> i32 { -1 }
+    pub unsafe fn dk_vmm_free(_ctx: *mut RawCudaCtx, _p: *mut c_void, _m: usize, _h: u64) -> i32 { 0 }
+
+    pub unsafe fn dk_host_alloc_pinned(bytes: usize, out_ptr: *mut *mut c_void) -> i32 {
+        let total = bytes.max(64) + 256;
+        let Ok(layout) = Layout::from_size_align(total, 256) else { return -1; };
+        let base = alloc_zeroed(layout);
+        if base.is_null() {
+            return -1;
+        }
+        *(base as *mut usize) = total;
+        *out_ptr = base.add(256) as *mut c_void;
+        0
+    }
+    pub unsafe fn dk_host_free_pinned(ptr: *mut c_void) {
+        if ptr.is_null() {
+            return;
+        }
+        let base = (ptr as *mut u8).sub(256);
+        let total = *(base as *const usize);
+        if let Ok(layout) = Layout::from_size_align(total, 256) {
+            dealloc(base, layout);
+        }
+    }
+
+    pub unsafe fn dk_memcpy_h2d_async(_d: *mut c_void, _s: *const c_void, _b: usize, _st: *mut c_void) -> i32 { -1 }
+    pub unsafe fn dk_memcpy_d2h_async(_d: *mut c_void, _s: *const c_void, _b: usize, _st: *mut c_void) -> i32 { -1 }
+    pub unsafe fn dk_memcpy_d2d_async(_d: *mut c_void, _s: *const c_void, _b: usize, _st: *mut c_void) -> i32 { -1 }
+    pub unsafe fn dk_memset_async(_d: *mut c_void, _v: i32, _b: usize, _st: *mut c_void) -> i32 { -1 }
+    pub unsafe fn dk_stream_sync(_st: *mut c_void) -> i32 { -1 }
+    pub unsafe fn dk_event_create(_ev: *mut *mut c_void) -> i32 { -1 }
+    pub unsafe fn dk_event_destroy(_ev: *mut c_void) {}
+    pub unsafe fn dk_event_record(_ev: *mut c_void, _st: *mut c_void) -> i32 { -1 }
+    pub unsafe fn dk_stream_wait_event(_st: *mut c_void, _ev: *mut c_void) -> i32 { -1 }
+    pub unsafe fn dk_event_sync(_ev: *mut c_void) -> i32 { -1 }
+    pub unsafe fn dk_graph_begin_capture(_ctx: *mut RawCudaCtx) -> i32 { -1 }
+    pub unsafe fn dk_graph_end_capture(_ctx: *mut RawCudaCtx, _ex: *mut *mut c_void) -> i32 { -1 }
+    pub unsafe fn dk_graph_launch(_ctx: *mut RawCudaCtx, _ex: *mut c_void) -> i32 { -1 }
+    pub unsafe fn dk_graph_destroy(_ex: *mut c_void) {}
+    pub unsafe fn dk_gemm_prewarm(_ctx: *mut RawCudaCtx, _m: i64, _n: i64, _k: i64, _dt: i32, _hb: i32) -> i32 { -1 }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_gemm_float(_ctx: *mut RawCudaCtx, _a: *const c_void, _b: *const c_void, _bi: *const c_void, _c: *mut c_void, _m: i64, _n: i64, _k: i64, _dt: i32, _al: f32, _be: f32) -> i32 { -1 }
+    pub unsafe fn dk_gemm_s8_s32(_ctx: *mut RawCudaCtx, _a: *const i8, _b: *const i8, _c: *mut i32, _m: i64, _n: i64, _k: i64) -> i32 { -1 }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_gemm_fp8_bf16(_ctx: *mut RawCudaCtx, _a: *const c_void, _b: *const c_void, _sa: *const f32, _sb: *const f32, _bi: *const c_void, _c: *mut c_void, _m: i64, _n: i64, _k: i64, _al: f32, _be: f32) -> i32 { -1 }
+}
+#[cfg(dk_no_cuda)]
+use cpu_stubs::*;
+
 pub struct CudaBackend {
     raw: NonNull<RawCudaCtx>,
 }
@@ -178,6 +276,19 @@ impl CudaBackend {
     #[inline]
     pub fn vmm_granularity(&self) -> usize {
         unsafe { dk_cuda_vmm_granularity(self.raw.as_ptr()) }
+    }
+
+    #[inline]
+    pub fn query_wddm_pressure(&self) -> WddmMemoryPressure {
+        let (mut lb, mut lu, mut nlu) = (0usize, 0usize, 0usize);
+        unsafe {
+            dk_cuda_wddm_pressure(self.raw.as_ptr(), &mut lb, &mut lu, &mut nlu);
+        }
+        WddmMemoryPressure {
+            local_budget_bytes: lb,
+            local_usage_bytes: lu,
+            nonlocal_spill_bytes: nlu,
+        }
     }
 
     pub fn sync_compute(&self) -> Result<()> {

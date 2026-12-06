@@ -1,0 +1,98 @@
+{
+  "attn_mode": "flash",
+  "cache_mode": "none",
+  "cache_stats": null,
+  "clip_variant": "int8",
+  "dit_variant": "pruned_int8",
+  "end_to_end_chained": {
+    "decoded_audio_waveform": {
+      "cosine_sim": 0.8693975707104225,
+      "max_abs_diff": 0.7848436534404755,
+      "mean_abs_diff": 0.08973545149677664,
+      "psnr_01_db": 18.19045378487669,
+      "sqnr_db": 5.141622635208705
+    },
+    "decoded_video_frames": {
+      "cosine_sim": 0.8844756177042685,
+      "max_abs_diff": 1.0,
+      "mean_abs_diff": 0.10628578841909067,
+      "psnr_01_db": 14.97612896662286,
+      "sqnr_db": 6.424256418196307
+    },
+    "final_audio_latent": {
+      "cosine_sim": 0.9373964265716065,
+      "max_abs_diff": 1.4397562444210052,
+      "mean_abs_diff": 0.15383275523356954,
+      "psnr_01_db": 13.342541128430279,
+      "sqnr_db": 8.811056339525415
+    },
+    "final_video_latent": {
+      "cosine_sim": 0.7823064409064457,
+      "max_abs_diff": 5.3506019115448,
+      "mean_abs_diff": 0.4611660007626321,
+      "psnr_01_db": 3.876320363443039,
+      "sqnr_db": 3.613501967022126
+    }
+  },
+  "isolated_audio_vae_fp32": {
+    "cosine_sim": 0.9999998207585993,
+    "max_abs_diff": 0.002103269100189209,
+    "mean_abs_diff": 0.00008850853387256721,
+    "psnr_01_db": 77.49557671825201,
+    "sqnr_db": 64.44674556858403
+  },
+  "isolated_dit": {
+    "final_audio_latent": {
+      "cosine_sim": 0.9876494951259195,
+      "max_abs_diff": 0.6395760178565979,
+      "mean_abs_diff": 0.06914755591604126,
+      "psnr_01_db": 20.578319378358838,
+      "sqnr_db": 16.046834589453972
+    },
+    "final_video_latent": {
+      "cosine_sim": 0.8962420088963884,
+      "max_abs_diff": 5.153812050819397,
+      "mean_abs_diff": 0.2980618443322433,
+      "psnr_01_db": 7.121418574419306,
+      "sqnr_db": 6.858600177998393
+    },
+    "sigmas": {
+      "cosine_sim": 1.0,
+      "max_abs_diff": 0.0,
+      "mean_abs_diff": 0.0,
+      "psnr_01_db": 999.0,
+      "sqnr_db": 999.0
+    },
+    "step0_denoised_audio": {
+      "cosine_sim": 0.9966031883614693,
+      "max_abs_diff": 0.4231276512145996,
+      "mean_abs_diff": 0.06778146561406682,
+      "psnr_01_db": 21.158993723583016,
+      "sqnr_db": 20.90575472104849
+    },
+    "step0_denoised_video": {
+      "cosine_sim": 0.9976859887739019,
+      "max_abs_diff": 0.5506589710712433,
+      "mean_abs_diff": 0.04812791282682946,
+      "psnr_01_db": 23.884344810301727,
+      "sqnr_db": 23.33896799754962
+    }
+  },
+  "isolated_video_vae_fp16": {
+    "cosine_sim": 0.9999997510154655,
+    "max_abs_diff": 0.03986537456512451,
+    "mean_abs_diff": 0.00017507470097176633,
+    "psnr_01_db": 71.45717061847743,
+    "sqnr_db": 62.905298070050875
+  },
+  "qwen_hidden_states": {
+    "cosine_sim": 0.999951728386574,
+    "max_abs_diff": 431.5927734375,
+    "mean_abs_diff": 0.051860189668029,
+    "psnr_01_db": 5.076974108660133,
+    "sqnr_db": 31.421607258689775
+  },
+  "steps": 8,
+  "tokens_exact_match": true,
+  "use_lora": true
+}
