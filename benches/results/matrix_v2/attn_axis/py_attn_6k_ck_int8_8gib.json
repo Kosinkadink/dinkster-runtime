@@ -1,0 +1,73 @@
+{
+  "engine": "dinkster-inference",
+  "budget_gib": 8.0,
+  "budget_bytes": 8589934592,
+  "gpu_uuid": "GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d",
+  "aimdo_initialized": true,
+  "torch_version": "2.15.0+cu132",
+  "clip_variant": "int8",
+  "dit_variant": "pruned_int8",
+  "vae_variant": "fp16",
+  "use_lora": true,
+  "steps": 8,
+  "attn_mode": "ck_int8",
+  "cache_mode": "none",
+  "latent_shape": [
+    17,
+    30,
+    52,
+    93
+  ],
+  "stages": {
+    "text_encode": {
+      "wall_s": 12.8089,
+      "peak_nvml_delta_mib": 4642.0,
+      "torch_max_alloc_mib": 4134.03
+    },
+    "dit_sample": {
+      "load_s": 0.1261,
+      "sample_wall_s": 23.0151,
+      "step0_s": 10.7378,
+      "warm_step_mean_s": 1.7538,
+      "computed_warm_step_mean_s": 1.7538,
+      "step_times_s": [
+        10.7378,
+        1.7631,
+        1.7738,
+        1.7487,
+        1.7473,
+        1.7474,
+        1.7523,
+        1.7442
+      ],
+      "cache_stats": null,
+      "peak_nvml_delta_mib": 6778.0,
+      "torch_max_alloc_mib": 5723.61
+    },
+    "video_vae_decode": {
+      "wall_s": 3.1381,
+      "output_shape": [
+        1,
+        56,
+        480,
+        832,
+        3
+      ],
+      "peak_nvml_delta_mib": 6872.0,
+      "torch_max_alloc_mib": 6352.2
+    },
+    "audio_vae_decode": {
+      "wall_s": 0.2873,
+      "output_shape": [
+        1,
+        74400,
+        2
+      ],
+      "peak_nvml_delta_mib": 4098.0,
+      "torch_max_alloc_mib": 3816.41
+    }
+  },
+  "status": "ok",
+  "total_wall_s": 39.3754,
+  "overall_peak_nvml_delta_mib": 6872.0
+}
