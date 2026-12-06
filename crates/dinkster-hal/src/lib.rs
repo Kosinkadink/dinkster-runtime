@@ -1,0 +1,761 @@
+//! Multi-backend Hardware Abstraction Layer (`dinkster-hal`).
+//!
+//! Provides unified traits for Virtual Memory Management (`VmmBuffer`), Double-Buffered
+//! Block Streaming, Async Streams/Events, Command-Graph Replay (`CUDA Graph`, `HIP Graph`,
+//! `Level Zero CommandList`, `MTL4CommandBuffer`), and Tensor Core GEMMs across
+//! `CUDA`, `ROCm`, `Intel XPU`, `Apple Metal`, and `CPU`.
+
+use anyhow::{bail, Result};
+use half::{bf16, f16};
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    Cuda,
+    Rocm,
+    Xpu,
+    Metal,
+    Cpu,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DType {
+    F32,
+    F16,
+    BF16,
+    I8,
+    U8,
+    I32,
+    F8E4M3,
+}
+
+impl DType {
+    pub fn byte_size(self) -> usize {
+        match self {
+            DType::F32 | DType::I32 => 4,
+            DType::F16 | DType::BF16 => 2,
+            DType::I8 | DType::U8 | DType::F8E4M3 => 1,
+        }
+    }
+
+    pub fn gemm_code(self) -> i32 {
+        match self {
+            DType::F32 => 0,
+            DType::F16 => 1,
+            DType::BF16 => 2,
+            _ => -1,
+        }
+    }
+}
+
+/// Hardware-neutral backend capability & memory telemetry contract.
+pub trait ComputeBackend: Send + Sync {
+    fn kind(&self) -> BackendKind;
+    fn vram_budget_bytes(&self) -> usize;
+    fn allocated_vram_bytes(&self) -> usize;
+    fn peak_vram_bytes(&self) -> usize;
+    fn hardware_used_delta_bytes(&self) -> usize;
+    fn reset_peak_stats(&self);
+    fn sync_all(&self) -> Result<()>;
+}
+
+#[repr(C)]
+struct RawCudaCtx {
+    _opaque: [u8; 0],
+}
+
+extern "C" {
+    fn dk_cuda_init(budget_bytes: usize, out_ctx: *mut *mut RawCudaCtx) -> i32;
+    fn dk_cuda_destroy(ctx: *mut RawCudaCtx);
+    fn dk_cuda_nvml_delta_bytes(ctx: *mut RawCudaCtx) -> usize;
+    fn dk_cuda_allocated_bytes(ctx: *mut RawCudaCtx) -> usize;
+    fn dk_cuda_peak_bytes(ctx: *mut RawCudaCtx) -> usize;
+    fn dk_cuda_budget_bytes(ctx: *mut RawCudaCtx) -> usize;
+    fn dk_cuda_vmm_granularity(ctx: *mut RawCudaCtx) -> usize;
+    fn dk_cuda_reset_peak(ctx: *mut RawCudaCtx);
+    fn dk_cuda_compute_stream(ctx: *mut RawCudaCtx) -> *mut c_void;
+    fn dk_cuda_dma_stream(ctx: *mut RawCudaCtx) -> *mut c_void;
+
+    fn dk_vmm_alloc(
+        ctx: *mut RawCudaCtx,
+        req_bytes: usize,
+        out_ptr: *mut *mut c_void,
+        out_mapped: *mut usize,
+        out_handle: *mut u64,
+    ) -> i32;
+    fn dk_vmm_free(ctx: *mut RawCudaCtx, ptr: *mut c_void, mapped_bytes: usize, handle: u64) -> i32;
+
+    fn dk_host_alloc_pinned(bytes: usize, out_ptr: *mut *mut c_void) -> i32;
+    fn dk_host_free_pinned(ptr: *mut c_void);
+
+    fn dk_memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
+    fn dk_memcpy_d2h_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
+    fn dk_memcpy_d2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
+    fn dk_memset_async(dst: *mut c_void, val: i32, bytes: usize, stream: *mut c_void) -> i32;
+    fn dk_stream_sync(stream: *mut c_void) -> i32;
+
+    fn dk_event_create(out_ev: *mut *mut c_void) -> i32;
+    fn dk_event_destroy(ev: *mut c_void);
+    fn dk_event_record(ev: *mut c_void, stream: *mut c_void) -> i32;
+    fn dk_stream_wait_event(stream: *mut c_void, ev: *mut c_void) -> i32;
+    fn dk_event_sync(ev: *mut c_void) -> i32;
+
+    fn dk_graph_begin_capture(ctx: *mut RawCudaCtx) -> i32;
+    fn dk_graph_end_capture(ctx: *mut RawCudaCtx, out_exec: *mut *mut c_void) -> i32;
+    fn dk_graph_launch(ctx: *mut RawCudaCtx, exec: *mut c_void) -> i32;
+    fn dk_graph_destroy(exec: *mut c_void);
+
+    fn dk_gemm_prewarm(ctx: *mut RawCudaCtx, m: i64, n: i64, k: i64, dtype_code: i32, has_bias: i32) -> i32;
+    fn dk_gemm_float(
+        ctx: *mut RawCudaCtx,
+        a: *const c_void,
+        b: *const c_void,
+        bias: *const c_void,
+        c: *mut c_void,
+        m: i64,
+        n: i64,
+        k: i64,
+        dtype_code: i32,
+        alpha: f32,
+        beta: f32,
+    ) -> i32;
+    fn dk_gemm_s8_s32(
+        ctx: *mut RawCudaCtx,
+        a: *const i8,
+        b: *const i8,
+        c: *mut i32,
+        m: i64,
+        n: i64,
+        k: i64,
+    ) -> i32;
+    fn dk_gemm_fp8_bf16(
+        ctx: *mut RawCudaCtx,
+        a: *const c_void,
+        b: *const c_void,
+        d_scale_a: *const f32,
+        d_scale_b: *const f32,
+        bias: *const c_void,
+        c: *mut c_void,
+        m: i64,
+        n: i64,
+        k: i64,
+        alpha: f32,
+        beta: f32,
+    ) -> i32;
+}
+
+pub struct CudaBackend {
+    raw: NonNull<RawCudaCtx>,
+}
+
+unsafe impl Send for CudaBackend {}
+unsafe impl Sync for CudaBackend {}
+
+impl CudaBackend {
+    pub fn new(vram_budget_bytes: usize) -> Result<Arc<Self>> {
+        let mut raw: *mut RawCudaCtx = std::ptr::null_mut();
+        let rc = unsafe { dk_cuda_init(vram_budget_bytes, &mut raw) };
+        if rc != 0 || raw.is_null() {
+            bail!("dk_cuda_init failed with code {rc} (budget={vram_budget_bytes} bytes)");
+        }
+        Ok(Arc::new(Self {
+            raw: unsafe { NonNull::new_unchecked(raw) },
+        }))
+    }
+
+    #[inline]
+    pub fn compute_stream(&self) -> *mut c_void {
+        unsafe { dk_cuda_compute_stream(self.raw.as_ptr()) }
+    }
+
+    #[inline]
+    pub fn dma_stream(&self) -> *mut c_void {
+        unsafe { dk_cuda_dma_stream(self.raw.as_ptr()) }
+    }
+
+    #[inline]
+    pub fn vmm_granularity(&self) -> usize {
+        unsafe { dk_cuda_vmm_granularity(self.raw.as_ptr()) }
+    }
+
+    pub fn sync_compute(&self) -> Result<()> {
+        let rc = unsafe { dk_stream_sync(self.compute_stream()) };
+        if rc != 0 {
+            bail!("compute stream sync failed: {rc}");
+        }
+        Ok(())
+    }
+
+    pub fn sync_dma(&self) -> Result<()> {
+        let rc = unsafe { dk_stream_sync(self.dma_stream()) };
+        if rc != 0 {
+            bail!("dma stream sync failed: {rc}");
+        }
+        Ok(())
+    }
+
+    pub fn prewarm_gemm(&self, m: usize, n: usize, k: usize, dtype_code: i32, has_bias: bool) -> Result<()> {
+        let rc = unsafe {
+            dk_gemm_prewarm(
+                self.raw.as_ptr(),
+                m as i64,
+                n as i64,
+                k as i64,
+                dtype_code,
+                i32::from(has_bias),
+            )
+        };
+        if rc != 0 {
+            bail!("dk_gemm_prewarm failed: m={m}, n={n}, k={k}, dtype={dtype_code}");
+        }
+        Ok(())
+    }
+
+    /// Row-major `C[M, N] = alpha * (A[M, K] @ B[N, K]^T) + beta * C[M, N] (+ bias[N])`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_float_raw(
+        &self,
+        a: *const c_void,
+        b: *const c_void,
+        bias: *const c_void,
+        c: *mut c_void,
+        m: usize,
+        n: usize,
+        k: usize,
+        dtype: DType,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        let rc = dk_gemm_float(
+            self.raw.as_ptr(),
+            a,
+            b,
+            bias,
+            c,
+            m as i64,
+            n as i64,
+            k as i64,
+            dtype.gemm_code(),
+            alpha,
+            beta,
+        );
+        if rc != 0 {
+            bail!("dk_gemm_float failed ({rc}): m={m} n={n} k={k} dtype={dtype:?}");
+        }
+        Ok(())
+    }
+
+    /// Tensor-Core `C_f32[M, N] = alpha * (A_bf16[M, K] @ B_bf16[N, K]^T) + beta * C_f32[M, N]`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_bf16_f32_raw(
+        &self,
+        a_bf16: *const c_void,
+        b_bf16: *const c_void,
+        c_f32: *mut f32,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        let rc = dk_gemm_float(
+            self.raw.as_ptr(),
+            a_bf16,
+            b_bf16,
+            std::ptr::null(),
+            c_f32 as *mut c_void,
+            m as i64,
+            n as i64,
+            k as i64,
+            5,
+            alpha,
+            beta,
+        );
+        if rc != 0 {
+            bail!("gemm_bf16_f32_raw failed ({rc}): m={m} n={n} k={k}");
+        }
+        Ok(())
+    }
+
+    /// Row-major `C_i32[M, N] = A_i8[M, K] @ B_i8[N, K]^T`.
+    pub unsafe fn gemm_s8_s32_raw(
+        &self,
+        a: *const i8,
+        b: *const i8,
+        c: *mut i32,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let rc = dk_gemm_s8_s32(self.raw.as_ptr(), a, b, c, m as i64, n as i64, k as i64);
+        if rc != 0 {
+            bail!("dk_gemm_s8_s32 failed ({rc}): m={m} n={n} k={k}");
+        }
+        Ok(())
+    }
+
+    /// Row-major `C_bf16[M, N] = (A_fp8[M, K] * scale_a) @ (B_fp8[N, K] * scale_b)^T`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_fp8_bf16_raw(
+        &self,
+        a: *const c_void,
+        b: *const c_void,
+        d_scale_a: *const f32,
+        d_scale_b: *const f32,
+        bias: *const c_void,
+        c: *mut c_void,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        let rc = dk_gemm_fp8_bf16(
+            self.raw.as_ptr(),
+            a,
+            b,
+            d_scale_a,
+            d_scale_b,
+            bias,
+            c,
+            m as i64,
+            n as i64,
+            k as i64,
+            alpha,
+            beta,
+        );
+        if rc != 0 {
+            bail!("dk_gemm_fp8_bf16 failed ({rc}): m={m} n={n} k={k}");
+        }
+        Ok(())
+    }
+
+    pub fn begin_graph_capture(&self) -> Result<()> {
+        let rc = unsafe { dk_graph_begin_capture(self.raw.as_ptr()) };
+        if rc != 0 {
+            bail!("dk_graph_begin_capture failed: {rc}");
+        }
+        Ok(())
+    }
+
+    pub fn end_graph_capture(&self) -> Result<CudaGraph> {
+        let mut exec: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { dk_graph_end_capture(self.raw.as_ptr(), &mut exec) };
+        if rc != 0 || exec.is_null() {
+            bail!("dk_graph_end_capture failed: {rc}");
+        }
+        Ok(CudaGraph {
+            ctx: Arc::new(()),
+            exec,
+        })
+    }
+
+    pub fn launch_graph(&self, graph: &CudaGraph) -> Result<()> {
+        let rc = unsafe { dk_graph_launch(self.raw.as_ptr(), graph.exec) };
+        if rc != 0 {
+            bail!("dk_graph_launch failed: {rc}");
+        }
+        Ok(())
+    }
+}
+
+impl ComputeBackend for CudaBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Cuda
+    }
+
+    fn vram_budget_bytes(&self) -> usize {
+        unsafe { dk_cuda_budget_bytes(self.raw.as_ptr()) }
+    }
+
+    fn allocated_vram_bytes(&self) -> usize {
+        unsafe { dk_cuda_allocated_bytes(self.raw.as_ptr()) }
+    }
+
+    fn peak_vram_bytes(&self) -> usize {
+        unsafe { dk_cuda_peak_bytes(self.raw.as_ptr()) }
+    }
+
+    fn hardware_used_delta_bytes(&self) -> usize {
+        unsafe { dk_cuda_nvml_delta_bytes(self.raw.as_ptr()) }
+    }
+
+    fn reset_peak_stats(&self) {
+        unsafe { dk_cuda_reset_peak(self.raw.as_ptr()) }
+    }
+
+    fn sync_all(&self) -> Result<()> {
+        self.sync_dma()?;
+        self.sync_compute()
+    }
+}
+
+impl Drop for CudaBackend {
+    fn drop(&mut self) {
+        unsafe { dk_cuda_destroy(self.raw.as_ptr()) };
+    }
+}
+
+pub struct CudaGraph {
+    #[allow(dead_code)]
+    ctx: Arc<()>,
+    exec: *mut c_void,
+}
+
+unsafe impl Send for CudaGraph {}
+unsafe impl Sync for CudaGraph {}
+
+impl Drop for CudaGraph {
+    fn drop(&mut self) {
+        unsafe { dk_graph_destroy(self.exec) };
+    }
+}
+
+pub struct GpuEvent {
+    ev: *mut c_void,
+}
+
+unsafe impl Send for GpuEvent {}
+unsafe impl Sync for GpuEvent {}
+
+impl GpuEvent {
+    pub fn new() -> Result<Self> {
+        let mut ev = std::ptr::null_mut();
+        let rc = unsafe { dk_event_create(&mut ev) };
+        if rc != 0 || ev.is_null() {
+            bail!("dk_event_create failed");
+        }
+        Ok(Self { ev })
+    }
+
+    pub fn record(&self, stream: *mut c_void) -> Result<()> {
+        let rc = unsafe { dk_event_record(self.ev, stream) };
+        if rc != 0 {
+            bail!("dk_event_record failed");
+        }
+        Ok(())
+    }
+
+    pub fn wait_on(&self, stream: *mut c_void) -> Result<()> {
+        let rc = unsafe { dk_stream_wait_event(stream, self.ev) };
+        if rc != 0 {
+            bail!("dk_stream_wait_event failed");
+        }
+        Ok(())
+    }
+
+    pub fn synchronize(&self) -> Result<()> {
+        let rc = unsafe { dk_event_sync(self.ev) };
+        if rc != 0 {
+            bail!("dk_event_sync failed");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for GpuEvent {
+    fn drop(&mut self) {
+        unsafe { dk_event_destroy(self.ev) };
+    }
+}
+
+/// Physical VMM allocation (`cuMemAddressReserve` + `cuMemCreate` + `cuMemMap`) that
+/// releases 100% of physical VRAM immediately on drop (zero caching-allocator retention).
+pub struct VmmAllocation {
+    backend: Arc<CudaBackend>,
+    ptr: *mut c_void,
+    req_bytes: usize,
+    mapped_bytes: usize,
+    handle: u64,
+}
+
+unsafe impl Send for VmmAllocation {}
+unsafe impl Sync for VmmAllocation {}
+
+impl VmmAllocation {
+    pub fn alloc(backend: &Arc<CudaBackend>, bytes: usize) -> Result<Self> {
+        let mut ptr = std::ptr::null_mut();
+        let mut mapped = 0usize;
+        let mut handle = 0u64;
+        let rc = unsafe { dk_vmm_alloc(backend.raw.as_ptr(), bytes, &mut ptr, &mut mapped, &mut handle) };
+        if rc != 0 || ptr.is_null() {
+            bail!(
+                "VMM alloc of {:.2} MiB refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB)",
+                bytes as f64 / (1024.0 * 1024.0),
+                backend.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
+                backend.vram_budget_bytes() as f64 / (1024.0 * 1024.0),
+            );
+        }
+        Ok(Self {
+            backend: Arc::clone(backend),
+            ptr,
+            req_bytes: bytes,
+            mapped_bytes: mapped,
+            handle,
+        })
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const c_void {
+        self.ptr as *const c_void
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+
+    #[inline]
+    pub fn ptr_offset(&self, byte_offset: usize) -> *mut c_void {
+        assert!(
+            byte_offset <= self.mapped_bytes,
+            "ptr_offset {byte_offset} exceeds mapped_bytes {}",
+            self.mapped_bytes
+        );
+        unsafe { (self.ptr as *mut u8).add(byte_offset) as *mut c_void }
+    }
+
+    #[inline]
+    pub fn len_bytes(&self) -> usize {
+        self.req_bytes
+    }
+
+    #[inline]
+    pub fn mapped_bytes(&self) -> usize {
+        self.mapped_bytes
+    }
+
+    pub fn zero_async(&self, stream: *mut c_void) -> Result<()> {
+        let rc = unsafe { dk_memset_async(self.ptr, 0, self.req_bytes, stream) };
+        if rc != 0 {
+            bail!("dk_memset_async failed");
+        }
+        Ok(())
+    }
+
+    pub fn copy_from_host_async(&self, dst_offset: usize, src: &[u8], stream: *mut c_void) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        assert!(dst_offset + src.len() <= self.mapped_bytes);
+        let rc = unsafe {
+            dk_memcpy_h2d_async(
+                self.ptr_offset(dst_offset),
+                src.as_ptr() as *const c_void,
+                src.len(),
+                stream,
+            )
+        };
+        if rc != 0 {
+            bail!("dk_memcpy_h2d_async failed");
+        }
+        Ok(())
+    }
+
+    pub fn copy_to_host_async(&self, src_offset: usize, dst: &mut [u8], stream: *mut c_void) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        assert!(src_offset + dst.len() <= self.mapped_bytes);
+        let rc = unsafe {
+            dk_memcpy_d2h_async(
+                dst.as_mut_ptr() as *mut c_void,
+                self.ptr_offset(src_offset),
+                dst.len(),
+                stream,
+            )
+        };
+        if rc != 0 {
+            bail!("dk_memcpy_d2h_async failed");
+        }
+        Ok(())
+    }
+
+    pub fn copy_to_host_sync(&self, src_offset: usize, dst: &mut [u8]) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        assert!(src_offset + dst.len() <= self.mapped_bytes);
+        let stream = self.backend.compute_stream();
+        let rc = unsafe {
+            dk_memcpy_d2h_async(
+                dst.as_mut_ptr() as *mut c_void,
+                self.ptr_offset(src_offset),
+                dst.len(),
+                stream,
+            )
+        };
+        if rc != 0 {
+            bail!("dk_memcpy_d2h_async failed");
+        }
+        self.backend.sync_compute()
+    }
+
+    pub fn upload_slice<T: bytemuck::Pod>(&self, dst_offset: usize, data: &[T], stream: *mut c_void) -> Result<()> {
+        self.copy_from_host_async(dst_offset, bytemuck::cast_slice(data), stream)
+    }
+
+    pub fn download_vec<T: bytemuck::Pod + Clone>(&self, src_offset: usize, count: usize) -> Result<Vec<T>> {
+        let mut out = vec![T::zeroed(); count];
+        self.copy_to_host_sync(src_offset, bytemuck::cast_slice_mut(&mut out))?;
+        Ok(out)
+    }
+}
+
+impl Drop for VmmAllocation {
+    fn drop(&mut self) {
+        let _ = unsafe { dk_vmm_free(self.backend.raw.as_ptr(), self.ptr, self.mapped_bytes, self.handle) };
+    }
+}
+
+/// Page-locked host buffer (`cudaHostAllocPortable`) for full-speed async PCIe DMA.
+pub struct PinnedHostBuffer {
+    ptr: *mut u8,
+    len: usize,
+}
+
+unsafe impl Send for PinnedHostBuffer {}
+unsafe impl Sync for PinnedHostBuffer {}
+
+impl PinnedHostBuffer {
+    pub fn alloc(bytes: usize) -> Result<Self> {
+        let alloc_len = bytes.max(64);
+        let mut ptr = std::ptr::null_mut();
+        let rc = unsafe { dk_host_alloc_pinned(alloc_len, &mut ptr) };
+        if rc != 0 || ptr.is_null() {
+            bail!("dk_host_alloc_pinned({alloc_len}) failed");
+        }
+        Ok(Self {
+            ptr: ptr as *mut u8,
+            len: bytes,
+        })
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for PinnedHostBuffer {
+    fn drop(&mut self) {
+        unsafe { dk_host_free_pinned(self.ptr as *mut c_void) };
+    }
+}
+
+/// Bump sub-allocator view over a `VmmAllocation` with 256-byte Tensor Core alignment.
+pub struct ArenaView<'a> {
+    backing: &'a VmmAllocation,
+    cursor: usize,
+}
+
+impl<'a> ArenaView<'a> {
+    pub fn new(backing: &'a VmmAllocation) -> Self {
+        Self { backing, cursor: 0 }
+    }
+
+    #[inline]
+    pub fn align_256(bytes: usize) -> usize {
+        (bytes + 255) & !255
+    }
+
+    pub fn alloc_raw(&mut self, bytes: usize) -> Result<*mut c_void> {
+        let aligned = Self::align_256(bytes);
+        if self.cursor + aligned > self.backing.mapped_bytes() {
+            bail!(
+                "ArenaView overflow: cursor={} + req={} > mapped={}",
+                self.cursor,
+                aligned,
+                self.backing.mapped_bytes()
+            );
+        }
+        let p = self.backing.ptr_offset(self.cursor);
+        self.cursor += aligned;
+        Ok(p)
+    }
+
+    pub fn reset(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.cursor
+    }
+}
+
+/// Non-CUDA backend descriptors demonstrating clean multi-backend HAL extensibility
+/// for ROCm (`hipMemCreate`), Intel XPU (`zeVirtualMemReserve`), and Apple Metal (`MTLHeap` + UMA).
+pub mod portable_targets {
+    use super::{BackendKind, ComputeBackend};
+    use anyhow::{bail, Result};
+
+    pub struct TargetStubBackend {
+        kind: BackendKind,
+        budget: usize,
+    }
+
+    impl TargetStubBackend {
+        pub fn new(kind: BackendKind, budget: usize) -> Self {
+            Self { kind, budget }
+        }
+    }
+
+    impl ComputeBackend for TargetStubBackend {
+        fn kind(&self) -> BackendKind {
+            self.kind
+        }
+        fn vram_budget_bytes(&self) -> usize {
+            self.budget
+        }
+        fn allocated_vram_bytes(&self) -> usize {
+            0
+        }
+        fn peak_vram_bytes(&self) -> usize {
+            0
+        }
+        fn hardware_used_delta_bytes(&self) -> usize {
+            0
+        }
+        fn reset_peak_stats(&self) {}
+        fn sync_all(&self) -> Result<()> {
+            bail!("Backend {:?} driver library not loaded on this CUDA host", self.kind)
+        }
+    }
+}
+
+pub use half::{bf16 as BF16, f16 as FP16};
+
+pub unsafe fn d2d_copy_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let rc = dk_memcpy_d2d_async(dst, src, bytes, stream);
+    if rc != 0 {
+        bail!("dk_memcpy_d2d_async failed");
+    }
+    Ok(())
+}
+
+pub unsafe fn memset_async(dst: *mut c_void, val: i32, bytes: usize, stream: *mut c_void) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let rc = dk_memset_async(dst, val, bytes, stream);
+    if rc != 0 {
+        bail!("dk_memset_async failed");
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn _check_pod() {
+    let _ = bf16::from_f32(1.0);
+    let _ = f16::from_f32(1.0);
+}

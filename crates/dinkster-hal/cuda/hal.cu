@@ -1,0 +1,546 @@
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <cublasLt.h>
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unordered_map>
+#include <mutex>
+
+namespace {
+
+struct PlanKey {
+    int64_t m;
+    int64_t n;
+    int64_t k;
+    int dtype_code; // 0=f32, 1=f16, 2=bf16, 3=int8_s32, 4=fp8_bf16
+    int has_bias;
+    bool operator==(const PlanKey& o) const {
+        return m == o.m && n == o.n && k == o.k && dtype_code == o.dtype_code && has_bias == o.has_bias;
+    }
+};
+
+struct PlanKeyHash {
+    size_t operator()(const PlanKey& k) const {
+        size_t h = (size_t)k.m * 1315423911ULL;
+        h ^= (size_t)k.n * 2654435761ULL + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= (size_t)k.k * 2246822519ULL + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= (size_t)(k.dtype_code * 31 + k.has_bias);
+        return h;
+    }
+};
+
+struct CachedGemmPlan {
+    cublasLtMatmulDesc_t op_desc = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr;
+    cublasLtMatrixLayout_t b_desc = nullptr;
+    cublasLtMatrixLayout_t c_desc = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    bool valid = false;
+};
+
+struct NvmlMemInfo {
+    unsigned long long total;
+    unsigned long long free;
+    unsigned long long used;
+};
+
+using NvmlInitFn = int (*)();
+using NvmlGetByUuidFn = int (*)(const char*, void**);
+using NvmlGetByIdxFn = int (*)(unsigned int, void**);
+using NvmlGetMemFn = int (*)(void*, NvmlMemInfo*);
+
+} // namespace
+
+struct DkCudaContext {
+    CUdevice cu_dev;
+    CUcontext cu_ctx;
+    cudaStream_t compute_stream;
+    cudaStream_t dma_stream;
+    cublasLtHandle_t lt_handle;
+    void* lt_workspace;
+    size_t lt_workspace_bytes;
+    size_t vmm_granularity;
+
+    size_t budget_bytes;
+    size_t context_overhead_bytes;
+    size_t allocated_bytes;
+    size_t peak_allocated_bytes;
+
+    void* nvml_lib;
+    void* nvml_dev;
+    NvmlGetMemFn nvml_get_mem;
+    size_t nvml_baseline_used;
+
+    std::mutex mu;
+    std::unordered_map<PlanKey, CachedGemmPlan, PlanKeyHash> plans;
+};
+
+extern "C" {
+
+int dk_cuda_init(size_t budget_bytes, DkCudaContext** out_ctx) {
+    if (!out_ctx) return -1;
+
+    // Probe NVML before CUDA context touches the device so baseline_used is exact!
+    void* nvml_lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
+    void* nvml_dev = nullptr;
+    NvmlGetMemFn nvml_get_mem = nullptr;
+    size_t nvml_base = 0;
+    if (nvml_lib) {
+        auto fn_init = reinterpret_cast<NvmlInitFn>(dlsym(nvml_lib, "nvmlInit_v2"));
+        auto fn_uuid = reinterpret_cast<NvmlGetByUuidFn>(dlsym(nvml_lib, "nvmlDeviceGetHandleByUUID"));
+        auto fn_idx = reinterpret_cast<NvmlGetByIdxFn>(dlsym(nvml_lib, "nvmlDeviceGetHandleByIndex_v2"));
+        nvml_get_mem = reinterpret_cast<NvmlGetMemFn>(dlsym(nvml_lib, "nvmlDeviceGetMemoryInfo"));
+        if (fn_init && nvml_get_mem && fn_init() == 0) {
+            const char* vis = getenv("CUDA_VISIBLE_DEVICES");
+            if (vis && strncmp(vis, "GPU-", 4) == 0 && fn_uuid) {
+                char uuid_buf[128] = {0};
+                const char* comma = strchr(vis, ',');
+                size_t len = comma ? (size_t)(comma - vis) : strlen(vis);
+                if (len < sizeof(uuid_buf)) {
+                    memcpy(uuid_buf, vis, len);
+                    fn_uuid(uuid_buf, &nvml_dev);
+                }
+            }
+            if (!nvml_dev && fn_idx) {
+                fn_idx(0, &nvml_dev);
+            }
+            if (nvml_dev) {
+                NvmlMemInfo info{};
+                if (nvml_get_mem(nvml_dev, &info) == 0) {
+                    nvml_base = (size_t)info.used;
+                }
+            }
+        }
+    }
+
+    if (cuInit(0) != CUDA_SUCCESS) return -2;
+    if (cudaSetDevice(0) != cudaSuccess) return -3;
+    cudaFree(nullptr); // force primary context initialization
+
+    CUdevice cu_dev = 0;
+    CUcontext cu_ctx = nullptr;
+    if (cuDeviceGet(&cu_dev, 0) != CUDA_SUCCESS) return -4;
+    if (cuCtxGetCurrent(&cu_ctx) != CUDA_SUCCESS || !cu_ctx) {
+        if (cuDevicePrimaryCtxRetain(&cu_ctx, cu_dev) != CUDA_SUCCESS) return -5;
+        cuCtxSetCurrent(cu_ctx);
+    }
+
+    auto* ctx = new DkCudaContext();
+    ctx->cu_dev = cu_dev;
+    ctx->cu_ctx = cu_ctx;
+    ctx->nvml_lib = nvml_lib;
+    ctx->nvml_dev = nvml_dev;
+    ctx->nvml_get_mem = nvml_get_mem;
+    ctx->nvml_baseline_used = nvml_base;
+
+    if (cudaStreamCreateWithFlags(&ctx->compute_stream, cudaStreamNonBlocking) != cudaSuccess) return -6;
+    if (cudaStreamCreateWithFlags(&ctx->dma_stream, cudaStreamNonBlocking) != cudaSuccess) return -7;
+    if (cublasLtCreate(&ctx->lt_handle) != CUBLAS_STATUS_SUCCESS) return -8;
+
+    ctx->lt_workspace_bytes = 32ULL << 20; // 32 MiB persistent cuBLASLt workspace
+    if (cudaMalloc(&ctx->lt_workspace, ctx->lt_workspace_bytes) != cudaSuccess) return -9;
+
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = (int)cu_dev;
+    size_t gran = 2ULL << 20;
+    if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS && gran > 0) {
+        ctx->vmm_granularity = gran;
+    } else {
+        ctx->vmm_granularity = 2ULL << 20;
+    }
+
+    size_t cur_nvml = nvml_base;
+    if (ctx->nvml_dev && ctx->nvml_get_mem) {
+        NvmlMemInfo info{};
+        if (ctx->nvml_get_mem(ctx->nvml_dev, &info) == 0) {
+            cur_nvml = (size_t)info.used;
+        }
+    }
+    size_t measured_ctx = (cur_nvml > nvml_base) ? (cur_nvml - nvml_base) : (320ULL << 20);
+    // Reserve extra cushion for CUDA driver page-tables/module lazy loading under tight VRAM budgets
+    // so external NVML delta never creeps above `budget_bytes`.
+    size_t driver_cushion = (budget_bytes <= (24ULL << 30)) ? (224ULL << 20) : (64ULL << 20);
+    ctx->context_overhead_bytes = measured_ctx + driver_cushion;
+    ctx->budget_bytes = budget_bytes;
+    ctx->allocated_bytes = ctx->context_overhead_bytes;
+    ctx->peak_allocated_bytes = ctx->allocated_bytes;
+
+    if (ctx->allocated_bytes > ctx->budget_bytes) {
+        delete ctx;
+        return -10;
+    }
+
+    *out_ctx = ctx;
+    return 0;
+}
+
+void dk_cuda_destroy(DkCudaContext* ctx) {
+    if (!ctx) return;
+    cudaDeviceSynchronize();
+    for (auto& kv : ctx->plans) {
+        if (kv.second.op_desc) cublasLtMatmulDescDestroy(kv.second.op_desc);
+        if (kv.second.a_desc) cublasLtMatrixLayoutDestroy(kv.second.a_desc);
+        if (kv.second.b_desc) cublasLtMatrixLayoutDestroy(kv.second.b_desc);
+        if (kv.second.c_desc) cublasLtMatrixLayoutDestroy(kv.second.c_desc);
+    }
+    if (ctx->lt_workspace) cudaFree(ctx->lt_workspace);
+    if (ctx->lt_handle) cublasLtDestroy(ctx->lt_handle);
+    if (ctx->compute_stream) cudaStreamDestroy(ctx->compute_stream);
+    if (ctx->dma_stream) cudaStreamDestroy(ctx->dma_stream);
+    if (ctx->nvml_lib) dlclose(ctx->nvml_lib);
+    delete ctx;
+}
+
+size_t dk_cuda_nvml_delta_bytes(DkCudaContext* ctx) {
+    if (!ctx || !ctx->nvml_dev || !ctx->nvml_get_mem) return ctx ? ctx->allocated_bytes : 0;
+    NvmlMemInfo info{};
+    if (ctx->nvml_get_mem(ctx->nvml_dev, &info) != 0) return ctx->allocated_bytes;
+    return (info.used > ctx->nvml_baseline_used) ? (size_t)(info.used - ctx->nvml_baseline_used) : 0;
+}
+
+size_t dk_cuda_allocated_bytes(DkCudaContext* ctx) {
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    return ctx->allocated_bytes;
+}
+
+size_t dk_cuda_peak_bytes(DkCudaContext* ctx) {
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    return ctx->peak_allocated_bytes;
+}
+
+size_t dk_cuda_budget_bytes(DkCudaContext* ctx) {
+    return ctx->budget_bytes;
+}
+
+size_t dk_cuda_vmm_granularity(DkCudaContext* ctx) {
+    return ctx->vmm_granularity;
+}
+
+void dk_cuda_reset_peak(DkCudaContext* ctx) {
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    ctx->peak_allocated_bytes = ctx->allocated_bytes;
+}
+
+void* dk_cuda_compute_stream(DkCudaContext* ctx) { return reinterpret_cast<void*>(ctx->compute_stream); }
+void* dk_cuda_dma_stream(DkCudaContext* ctx) { return reinterpret_cast<void*>(ctx->dma_stream); }
+
+int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* out_mapped, uint64_t* out_handle) {
+    if (req_bytes == 0) req_bytes = 256;
+    size_t gran = ctx->vmm_granularity;
+    size_t aligned = ((req_bytes + gran - 1) / gran) * gran;
+
+    {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        if (ctx->allocated_bytes + aligned > ctx->budget_bytes) {
+            return -100; // Hard VRAM budget exceeded!
+        }
+        ctx->allocated_bytes += aligned;
+        if (ctx->allocated_bytes > ctx->peak_allocated_bytes) {
+            ctx->peak_allocated_bytes = ctx->allocated_bytes;
+        }
+    }
+
+    CUdeviceptr dptr = 0;
+    if (cuMemAddressReserve(&dptr, aligned, gran, 0, 0) != CUDA_SUCCESS) {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        ctx->allocated_bytes -= aligned;
+        return -101;
+    }
+
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = (int)ctx->cu_dev;
+
+    CUmemGenericAllocationHandle handle = 0;
+    if (cuMemCreate(&handle, aligned, &prop, 0) != CUDA_SUCCESS) {
+        cuMemAddressFree(dptr, aligned);
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        ctx->allocated_bytes -= aligned;
+        return -102;
+    }
+
+    if (cuMemMap(dptr, aligned, 0, handle, 0) != CUDA_SUCCESS) {
+        cuMemRelease(handle);
+        cuMemAddressFree(dptr, aligned);
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        ctx->allocated_bytes -= aligned;
+        return -103;
+    }
+
+    CUmemAccessDesc access{};
+    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access.location.id = (int)ctx->cu_dev;
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (cuMemSetAccess(dptr, aligned, &access, 1) != CUDA_SUCCESS) {
+        cuMemUnmap(dptr, aligned);
+        cuMemRelease(handle);
+        cuMemAddressFree(dptr, aligned);
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        ctx->allocated_bytes -= aligned;
+        return -104;
+    }
+
+    *out_ptr = reinterpret_cast<void*>(dptr);
+    *out_mapped = aligned;
+    *out_handle = (uint64_t)handle;
+    return 0;
+}
+
+int dk_vmm_free(DkCudaContext* ctx, void* ptr, size_t mapped_bytes, uint64_t handle) {
+    if (!ctx || !ptr || mapped_bytes == 0) return 0;
+    CUdeviceptr dptr = reinterpret_cast<CUdeviceptr>(ptr);
+    cuMemUnmap(dptr, mapped_bytes);
+    cuMemRelease((CUmemGenericAllocationHandle)handle);
+    cuMemAddressFree(dptr, mapped_bytes);
+
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    if (ctx->allocated_bytes >= mapped_bytes) {
+        ctx->allocated_bytes -= mapped_bytes;
+    }
+    return 0;
+}
+
+int dk_host_alloc_pinned(size_t bytes, void** out_ptr) {
+    if (cudaHostAlloc(out_ptr, bytes, cudaHostAllocPortable) != cudaSuccess) return -1;
+    return 0;
+}
+
+void dk_host_free_pinned(void* ptr) {
+    if (ptr) cudaFreeHost(ptr);
+}
+
+int dk_memcpy_h2d_async(void* dst, const void* src, size_t bytes, void* stream) {
+    return (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess) ? 0 : -1;
+}
+
+int dk_memcpy_d2h_async(void* dst, const void* src, size_t bytes, void* stream) {
+    return (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess) ? 0 : -1;
+}
+
+int dk_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream) {
+    return (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess) ? 0 : -1;
+}
+
+int dk_memset_async(void* dst, int val, size_t bytes, void* stream) {
+    return (cudaMemsetAsync(dst, val, bytes, reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess) ? 0 : -1;
+}
+
+int dk_stream_sync(void* stream) {
+    return (cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess) ? 0 : -1;
+}
+
+int dk_event_create(void** out_ev) {
+    cudaEvent_t ev = nullptr;
+    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) return -1;
+    *out_ev = reinterpret_cast<void*>(ev);
+    return 0;
+}
+
+void dk_event_destroy(void* ev) {
+    if (ev) cudaEventDestroy(reinterpret_cast<cudaEvent_t>(ev));
+}
+
+int dk_event_record(void* ev, void* stream) {
+    return (cudaEventRecord(reinterpret_cast<cudaEvent_t>(ev), reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess) ? 0 : -1;
+}
+
+int dk_stream_wait_event(void* stream, void* ev) {
+    return (cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(stream), reinterpret_cast<cudaEvent_t>(ev), 0) == cudaSuccess) ? 0 : -1;
+}
+
+int dk_event_sync(void* ev) {
+    return (cudaEventSynchronize(reinterpret_cast<cudaEvent_t>(ev)) == cudaSuccess) ? 0 : -1;
+}
+
+int dk_graph_begin_capture(DkCudaContext* ctx) {
+    return (cudaStreamBeginCapture(ctx->compute_stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) ? 0 : -1;
+}
+
+int dk_graph_end_capture(DkCudaContext* ctx, void** out_exec) {
+    cudaGraph_t graph = nullptr;
+    if (cudaStreamEndCapture(ctx->compute_stream, &graph) != cudaSuccess || !graph) return -1;
+    cudaGraphExec_t exec = nullptr;
+    if (cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess) {
+        cudaGraphDestroy(graph);
+        return -2;
+    }
+    cudaGraphDestroy(graph);
+    *out_exec = reinterpret_cast<void*>(exec);
+    return 0;
+}
+
+int dk_graph_launch(DkCudaContext* ctx, void* exec) {
+    return (cudaGraphLaunch(reinterpret_cast<cudaGraphExec_t>(exec), ctx->compute_stream) == cudaSuccess) ? 0 : -1;
+}
+
+void dk_graph_destroy(void* exec) {
+    if (exec) cudaGraphExecDestroy(reinterpret_cast<cudaGraphExec_t>(exec));
+}
+
+static CachedGemmPlan* get_or_create_plan(
+    DkCudaContext* ctx,
+    int64_t M, int64_t N, int64_t K,
+    int dtype_code, int has_bias
+) {
+    PlanKey key{M, N, K, dtype_code, has_bias};
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    auto it = ctx->plans.find(key);
+    if (it != ctx->plans.end()) {
+        return it->second.valid ? &it->second : nullptr;
+    }
+
+    CachedGemmPlan plan{};
+    cudaDataType_t a_type, b_type, c_type, scale_type;
+    cublasComputeType_t comp_type;
+
+    if (dtype_code == 0) { // FP32
+        a_type = b_type = c_type = scale_type = CUDA_R_32F;
+        comp_type = CUBLAS_COMPUTE_32F;
+    } else if (dtype_code == 1) { // FP16
+        a_type = b_type = c_type = CUDA_R_16F;
+        scale_type = CUDA_R_32F;
+        comp_type = CUBLAS_COMPUTE_32F;
+    } else if (dtype_code == 2) { // BF16
+        a_type = b_type = c_type = CUDA_R_16BF;
+        scale_type = CUDA_R_32F;
+        comp_type = CUBLAS_COMPUTE_32F;
+    } else if (dtype_code == 3) { // INT8 -> INT32
+        a_type = b_type = CUDA_R_8I;
+        c_type = scale_type = CUDA_R_32I;
+        comp_type = CUBLAS_COMPUTE_32I;
+    } else if (dtype_code == 4) { // FP8 E4M3 -> BF16
+        a_type = b_type = CUDA_R_8F_E4M3;
+        c_type = CUDA_R_16BF;
+        scale_type = CUDA_R_32F;
+        comp_type = CUBLAS_COMPUTE_32F;
+    } else if (dtype_code == 5) { // BF16 x BF16 -> FP32 Tensor Core accumulate!
+        a_type = b_type = CUDA_R_16BF;
+        c_type = scale_type = CUDA_R_32F;
+        comp_type = CUBLAS_COMPUTE_32F;
+    } else {
+        return nullptr;
+    }
+
+    if (cublasLtMatmulDescCreate(&plan.op_desc, comp_type, scale_type) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    cublasOperation_t trans_a = CUBLAS_OP_T; // B_row[N, K] viewed col-major [K, N]^T -> [N, K]
+    cublasOperation_t trans_b = CUBLAS_OP_N; // A_row[M, K] viewed col-major [K, M]
+    cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
+    cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
+
+    if (has_bias && dtype_code != 3) {
+        cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BIAS;
+        cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
+        cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &c_type, sizeof(c_type));
+    }
+
+    // Column-major C_col[N, M] = (B_col[K, N])^T @ A_col[K, M]
+    if (cublasLtMatrixLayoutCreate(&plan.a_desc, a_type, K, N, K) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    if (cublasLtMatrixLayoutCreate(&plan.b_desc, b_type, K, M, K) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    if (cublasLtMatrixLayoutCreate(&plan.c_desc, c_type, N, M, N) != CUBLAS_STATUS_SUCCESS) return nullptr;
+
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulPreferenceCreate(&pref);
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ctx->lt_workspace_bytes, sizeof(ctx->lt_workspace_bytes));
+
+    cublasLtMatmulHeuristicResult_t heur{};
+    int returned = 0;
+    cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
+        ctx->lt_handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+        pref, 1, &heur, &returned
+    );
+    cublasLtMatmulPreferenceDestroy(pref);
+    if (st != CUBLAS_STATUS_SUCCESS || returned == 0) {
+        cublasLtMatmulDescDestroy(plan.op_desc);
+        cublasLtMatrixLayoutDestroy(plan.a_desc);
+        cublasLtMatrixLayoutDestroy(plan.b_desc);
+        cublasLtMatrixLayoutDestroy(plan.c_desc);
+        return nullptr;
+    }
+
+    plan.algo = heur.algo;
+    plan.valid = true;
+    auto res = ctx->plans.emplace(key, plan);
+    return &res.first->second;
+}
+
+// Pre-warm plan outside CUDA graph capture if desired
+int dk_gemm_prewarm(DkCudaContext* ctx, int64_t M, int64_t N, int64_t K, int dtype_code, int has_bias) {
+    return get_or_create_plan(ctx, M, N, K, dtype_code, has_bias) ? 0 : -1;
+}
+
+// C[M, N] = alpha * (A[M, K] @ B[N, K]^T) + beta * C[M, N] (+ bias[N])
+int dk_gemm_float(
+    DkCudaContext* ctx,
+    const void* A, const void* B, const void* bias, void* C,
+    int64_t M, int64_t N, int64_t K,
+    int dtype_code, float alpha, float beta
+) {
+    CachedGemmPlan* p = get_or_create_plan(ctx, M, N, K, dtype_code, bias != nullptr ? 1 : 0);
+    if (!p) return -1;
+    if (bias != nullptr) {
+        cublasLtMatmulDescSetAttribute(p->op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
+    }
+    cublasStatus_t st = cublasLtMatmul(
+        ctx->lt_handle, p->op_desc,
+        &alpha, B, p->a_desc, A, p->b_desc,
+        &beta, C, p->c_desc, C, p->c_desc,
+        &p->algo, ctx->lt_workspace, ctx->lt_workspace_bytes, ctx->compute_stream
+    );
+    return (st == CUBLAS_STATUS_SUCCESS) ? 0 : (int)st;
+}
+
+// C_i32[M, N] = A_i8[M, K] @ B_i8[N, K]^T
+int dk_gemm_s8_s32(
+    DkCudaContext* ctx,
+    const int8_t* A, const int8_t* B, int32_t* C,
+    int64_t M, int64_t N, int64_t K
+) {
+    CachedGemmPlan* p = get_or_create_plan(ctx, M, N, K, 3, 0);
+    if (!p) return -1;
+    int32_t alpha = 1;
+    int32_t beta = 0;
+    cublasStatus_t st = cublasLtMatmul(
+        ctx->lt_handle, p->op_desc,
+        &alpha, B, p->a_desc, A, p->b_desc,
+        &beta, C, p->c_desc, C, p->c_desc,
+        &p->algo, ctx->lt_workspace, ctx->lt_workspace_bytes, ctx->compute_stream
+    );
+    return (st == CUBLAS_STATUS_SUCCESS) ? 0 : (int)st;
+}
+
+// C_bf16[M, N] = (A_fp8[M, K] * scale_a) @ (B_fp8[N, K] * scale_b)^T
+int dk_gemm_fp8_bf16(
+    DkCudaContext* ctx,
+    const void* A, const void* B,
+    const float* d_scale_a, const float* d_scale_b,
+    const void* bias, void* C,
+    int64_t M, int64_t N, int64_t K,
+    float alpha, float beta
+) {
+    CachedGemmPlan* p = get_or_create_plan(ctx, M, N, K, 4, bias != nullptr ? 1 : 0);
+    if (!p) return -1;
+    // Note: in col-major, op A is B_weight (d_scale_b), op B is A_act (d_scale_a)!
+    cublasLtMatmulDescSetAttribute(p->op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_scale_b, sizeof(d_scale_b));
+    cublasLtMatmulDescSetAttribute(p->op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_scale_a, sizeof(d_scale_a));
+    if (bias != nullptr) {
+        cublasLtMatmulDescSetAttribute(p->op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
+    }
+    cublasStatus_t st = cublasLtMatmul(
+        ctx->lt_handle, p->op_desc,
+        &alpha, B, p->a_desc, A, p->b_desc,
+        &beta, C, p->c_desc, C, p->c_desc,
+        &p->algo, ctx->lt_workspace, ctx->lt_workspace_bytes, ctx->compute_stream
+    );
+    return (st == CUBLAS_STATUS_SUCCESS) ? 0 : (int)st;
+}
+
+} // extern "C"

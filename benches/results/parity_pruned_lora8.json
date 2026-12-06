@@ -1,0 +1,94 @@
+{
+  "dit_variant": "pruned_int8",
+  "end_to_end_chained": {
+    "decoded_audio_waveform": {
+      "cosine_sim": 0.969380325038887,
+      "max_abs_diff": 0.5142783373594284,
+      "mean_abs_diff": 0.04737819928809365,
+      "psnr_01_db": 23.805340550610218,
+      "sqnr_db": 10.756509400942235
+    },
+    "decoded_video_frames": {
+      "cosine_sim": 0.944182152823115,
+      "max_abs_diff": 1.0,
+      "mean_abs_diff": 0.06576781319180909,
+      "psnr_01_db": 18.067027317873123,
+      "sqnr_db": 9.515154769446571
+    },
+    "final_audio_latent": {
+      "cosine_sim": 0.9885891573982689,
+      "max_abs_diff": 0.7150100395083427,
+      "mean_abs_diff": 0.06765874847589794,
+      "psnr_01_db": 20.697747491775683,
+      "sqnr_db": 16.166262702870817
+    },
+    "final_video_latent": {
+      "cosine_sim": 0.8882354439322478,
+      "max_abs_diff": 5.157302379608154,
+      "mean_abs_diff": 0.30994473511018716,
+      "psnr_01_db": 6.789604864834984,
+      "sqnr_db": 6.5267864684140715
+    }
+  },
+  "isolated_audio_vae_fp32": {
+    "cosine_sim": 0.9999998201798149,
+    "max_abs_diff": 0.0021020323038101196,
+    "mean_abs_diff": 0.00008860574623978227,
+    "psnr_01_db": 77.48135622377697,
+    "sqnr_db": 64.43252507410898
+  },
+  "isolated_dit": {
+    "final_audio_latent": {
+      "cosine_sim": 0.9694030920367515,
+      "max_abs_diff": 0.9789631366729736,
+      "mean_abs_diff": 0.10737812365769842,
+      "psnr_01_db": 16.59185736155716,
+      "sqnr_db": 12.060372572652296
+    },
+    "final_video_latent": {
+      "cosine_sim": 0.8608918834141961,
+      "max_abs_diff": 5.168764114379883,
+      "mean_abs_diff": 0.35391936856580325,
+      "psnr_01_db": 5.811378324328742,
+      "sqnr_db": 5.54855992790783
+    },
+    "sigmas": {
+      "cosine_sim": 1.0,
+      "max_abs_diff": 0.0,
+      "mean_abs_diff": 0.0,
+      "psnr_01_db": 999.0,
+      "sqnr_db": 999.0
+    },
+    "step0_denoised_audio": {
+      "cosine_sim": 0.9975387000680901,
+      "max_abs_diff": 0.4739534854888916,
+      "mean_abs_diff": 0.05866225768035273,
+      "psnr_01_db": 22.61721104233589,
+      "sqnr_db": 22.363972039801364
+    },
+    "step0_denoised_video": {
+      "cosine_sim": 0.9965190689960454,
+      "max_abs_diff": 0.6476983353495598,
+      "mean_abs_diff": 0.058850287582770944,
+      "psnr_01_db": 22.12558395263988,
+      "sqnr_db": 21.58020713988777
+    }
+  },
+  "isolated_video_vae_fp16": {
+    "cosine_sim": 0.9999997515862984,
+    "max_abs_diff": 0.037677884101867676,
+    "mean_abs_diff": 0.00017504664427465304,
+    "psnr_01_db": 71.46674979823459,
+    "sqnr_db": 62.914877249808036
+  },
+  "qwen_hidden_states": {
+    "cosine_sim": 0.9999514315491658,
+    "max_abs_diff": 431.5927734375,
+    "mean_abs_diff": 0.052453972724497505,
+    "psnr_01_db": 5.072881359040446,
+    "sqnr_db": 31.417514509070088
+  },
+  "steps": 8,
+  "tokens_exact_match": true,
+  "use_lora": true
+}

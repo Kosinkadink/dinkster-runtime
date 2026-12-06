@@ -1,0 +1,406 @@
+//! MiniMax H3 32 kHz Stereo Audio VAE Decoder (`MiniMaxH3AudioVAE` + `BigVGAN`).
+//!
+//! Architectural highlights:
+//! - Dead-subgraph elimination: skips `encoder.*`, `pre_block.*`, `mean_proj.*`, `logs_proj.*` during `decode`.
+//! - Fused `dk_upsample1d_kaiser2x12_f32` + `dk_snake_f32` + replicate-padded `dk_conv1d_f32` anti-aliased SnakeBeta.
+//! - Processes both stereo channels in parallel (`B = 2`) with `< 350 MiB` total VRAM!
+
+use anyhow::Result;
+use dinkster_hal::{ComputeBackend, CudaBackend, VmmAllocation};
+use dinkster_kernels::{
+    dk_add_inplace_f32, dk_clamp_scale_f32, dk_conv1d_f32, dk_conv_transpose1d_f32, dk_snake_f32,
+    dk_upsample1d_kaiser2x12_f32,
+};
+use dinkster_nn::BlobBuilder;
+use dinkster_safetensors::SafetensorsFile;
+use std::path::Path;
+use std::sync::Arc;
+
+const LATENT_CHANNELS: usize = 32;
+const STEREO_CHANNELS: usize = 2;
+const LATENT_DIM: usize = 2048;
+const INITIAL_CH: usize = 1024;
+const UPSAMPLE_RATES: [usize; 7] = [5, 5, 2, 2, 2, 2, 2];
+const UPSAMPLE_KERNELS: [usize; 7] = [9, 9, 4, 4, 4, 4, 4];
+const RES_KERNELS: [usize; 3] = [3, 7, 11];
+const RES_DILATIONS: [usize; 3] = [1, 3, 5];
+
+struct SnakeActSpec {
+    alpha_off: usize,
+    beta_off: usize,
+    up_filter_off: usize,
+    down_filter_off: usize, // expanded [ch, 1, 12]
+}
+
+struct AmpBlockSpec {
+    k: usize,
+    convs1: [(usize, usize); 3], // (w_off, b_off)
+    convs2: [(usize, usize); 3],
+    acts1: [SnakeActSpec; 3],
+    acts2: [SnakeActSpec; 3],
+}
+
+fn pack_snake_act(st: &SafetensorsFile, pfx: &str, ch: usize, b: &mut BlobBuilder) -> Result<SnakeActSpec> {
+    let alpha_off = b.push_pod(&st.read_f32_vec(&format!("{pfx}.act.alpha"))?);
+    let beta_off = b.push_pod(&st.read_f32_vec(&format!("{pfx}.act.beta"))?);
+    let up_filter_off = b.push_pod(&st.read_f32_vec(&format!("{pfx}.upsample.filter"))?);
+    let down_12 = st.read_f32_vec(&format!("{pfx}.downsample.lowpass.filter"))?;
+    let mut down_exp = Vec::with_capacity(ch * 12);
+    for _ in 0..ch {
+        down_exp.extend_from_slice(&down_12);
+    }
+    let down_filter_off = b.push_pod(&down_exp);
+    Ok(SnakeActSpec {
+        alpha_off,
+        beta_off,
+        up_filter_off,
+        down_filter_off,
+    })
+}
+
+unsafe fn exec_snake_act(
+    x: *const f32,
+    out: *mut f32,
+    tmp_2x: *mut f32,
+    act: &SnakeActSpec,
+    blob_base: *const u8,
+    ch: usize,
+    lin: usize,
+    stream: *mut std::ffi::c_void,
+) {
+    let up_f = blob_base.add(act.up_filter_off) as *const f32;
+    let alpha = blob_base.add(act.alpha_off) as *const f32;
+    let beta = blob_base.add(act.beta_off) as *const f32;
+    let down_f = blob_base.add(act.down_filter_off) as *const f32;
+
+    dk_upsample1d_kaiser2x12_f32(x, up_f, tmp_2x, STEREO_CHANNELS as i32, ch as i32, lin as i32, stream);
+    dk_snake_f32(
+        tmp_2x,
+        alpha,
+        beta,
+        tmp_2x,
+        STEREO_CHANNELS as i32,
+        ch as i32,
+        (2 * lin) as i32,
+        1,
+        stream,
+    );
+    dk_conv1d_f32(
+        tmp_2x,
+        down_f,
+        std::ptr::null(),
+        out,
+        STEREO_CHANNELS as i32,
+        ch as i32,
+        (2 * lin) as i32,
+        ch as i32,
+        lin as i32,
+        12,
+        2,
+        5, // pad_left = 12 // 2 - 1 = 5
+        1,
+        ch as i32,
+        1, // replicate pad!
+        stream,
+    );
+}
+
+pub struct AudioVaeDecodeResult {
+    pub waveform: Vec<f32>, // [1, L_samples, 2] matching `sd.VAE.decode`
+    pub shape: [usize; 3],
+}
+
+pub fn decode_minimax_audio_vae(
+    backend: &Arc<CudaBackend>,
+    vae_ckpt: impl AsRef<Path>,
+    latent: &[f32], // [1, 32, 2, t_aud]
+    t_aud: usize,
+) -> Result<AudioVaeDecodeResult> {
+    let st = SafetensorsFile::open(vae_ckpt.as_ref())?;
+    let l_mean = st.read_f32_vec("latents_mean")?;
+    let l_std = st.read_f32_vec("latents_std")?;
+
+    // Permute `[1, 32, 2, t_aud]` -> `[2, 32, t_aud]` and denormalize `z * std + mean`
+    let mut z_in = vec![0.0f32; STEREO_CHANNELS * LATENT_CHANNELS * t_aud];
+    for s in 0..STEREO_CHANNELS {
+        for c in 0..LATENT_CHANNELS {
+            let m = l_mean[c];
+            let sd = l_std[c];
+            for t in 0..t_aud {
+                let v = latent[(c * STEREO_CHANNELS + s) * t_aud + t];
+                z_in[(s * LATENT_CHANNELS + c) * t_aud + t] = v * sd + m;
+            }
+        }
+    }
+
+    // Pack decoder-only weights (~115 MB!)
+    let mut b = BlobBuilder::with_capacity(128 << 20);
+    let dec_in_w = b.push_pod(&st.read_f32_vec("dec_in_proj.weight")?);
+    let dec_in_b = b.push_pod(&st.read_f32_vec("dec_in_proj.bias")?);
+    let conv_pre_w = b.push_pod(&st.read_f32_vec("decoder.conv_pre.weight")?);
+    let conv_pre_b = b.push_pod(&st.read_f32_vec("decoder.conv_pre.bias")?);
+
+    let mut ups = Vec::with_capacity(7);
+    let mut resblocks = Vec::with_capacity(21);
+    for i in 0..7 {
+        let uw = b.push_pod(&st.read_f32_vec(&format!("decoder.ups.{i}.0.weight"))?);
+        let ub = b.push_pod(&st.read_f32_vec(&format!("decoder.ups.{i}.0.bias"))?);
+        ups.push((uw, ub));
+
+        let ch = INITIAL_CH >> (i + 1);
+        for (j, &rk) in RES_KERNELS.iter().enumerate() {
+            let r_idx = i * 3 + j;
+            let rpfx = format!("decoder.resblocks.{r_idx}");
+            let mut convs1 = [(0usize, 0usize); 3];
+            let mut convs2 = [(0usize, 0usize); 3];
+            for d_i in 0..3 {
+                convs1[d_i] = (
+                    b.push_pod(&st.read_f32_vec(&format!("{rpfx}.convs1.{d_i}.weight"))?),
+                    b.push_pod(&st.read_f32_vec(&format!("{rpfx}.convs1.{d_i}.bias"))?),
+                );
+                convs2[d_i] = (
+                    b.push_pod(&st.read_f32_vec(&format!("{rpfx}.convs2.{d_i}.weight"))?),
+                    b.push_pod(&st.read_f32_vec(&format!("{rpfx}.convs2.{d_i}.bias"))?),
+                );
+            }
+            let acts1 = [
+                pack_snake_act(&st, &format!("{rpfx}.activations.0"), ch, &mut b)?,
+                pack_snake_act(&st, &format!("{rpfx}.activations.2"), ch, &mut b)?,
+                pack_snake_act(&st, &format!("{rpfx}.activations.4"), ch, &mut b)?,
+            ];
+            let acts2 = [
+                pack_snake_act(&st, &format!("{rpfx}.activations.1"), ch, &mut b)?,
+                pack_snake_act(&st, &format!("{rpfx}.activations.3"), ch, &mut b)?,
+                pack_snake_act(&st, &format!("{rpfx}.activations.5"), ch, &mut b)?,
+            ];
+            resblocks.push(AmpBlockSpec {
+                k: rk,
+                convs1,
+                convs2,
+                acts1,
+                acts2,
+            });
+        }
+    }
+
+    let final_ch = INITIAL_CH >> 7; // 8
+    let act_post = pack_snake_act(&st, "decoder.activation_post", final_ch, &mut b)?;
+    let conv_post_w = b.push_pod(&st.read_f32_vec("decoder.conv_post.weight")?);
+    let blob_vec = b.finish_vec();
+
+    let blob_gpu = VmmAllocation::alloc(backend, blob_vec.len())?;
+    let stream = backend.compute_stream();
+    blob_gpu.copy_from_host_async(0, &blob_vec, stream)?;
+
+    // Max activation size across stages:
+    // Stage 1: ch=256, L=25*t_aud -> 2x upsample = 2 * 256 * 50 * t_aud floats (`9.5 MB` at t_aud=93!)
+    // Final:   ch=8,   L=800*t_aud -> 2x upsample = 2 * 8 * 1600 * t_aud floats (`9.5 MB` at t_aud=93!)
+    let max_elems_1x = STEREO_CHANNELS * (2048 * t_aud).max(512 * 5 * t_aud).max(256 * 25 * t_aud).max(8 * 800 * t_aud);
+    let max_elems_2x = 2 * max_elems_1x;
+    let align = |x: usize| (x + 255) & !255;
+
+    let off_x = 0usize;
+    let off_xs = align(off_x + max_elems_1x * 4);
+    let off_cur = align(off_xs + max_elems_1x * 4);
+    let off_xt = align(off_cur + max_elems_1x * 4);
+    let off_tmp = align(off_xt + max_elems_1x * 4);
+    let off_tmp2x = align(off_tmp + max_elems_1x * 4);
+    let total_ws = align(off_tmp2x + max_elems_2x * 4);
+
+    let ws = VmmAllocation::alloc(backend, total_ws)?;
+    ws.upload_slice(off_x, &z_in, stream)?;
+
+    let out_len = t_aud * 800;
+    let stereo_planar = unsafe {
+        let base_u8 = blob_gpu.as_ptr() as *const u8;
+        let x_ptr = ws.ptr_offset(off_x) as *mut f32;
+        let xs_ptr = ws.ptr_offset(off_xs) as *mut f32;
+        let cur_ptr = ws.ptr_offset(off_cur) as *mut f32;
+        let xt_ptr = ws.ptr_offset(off_xt) as *mut f32;
+        let tmp_ptr = ws.ptr_offset(off_tmp) as *mut f32;
+        let tmp2x_ptr = ws.ptr_offset(off_tmp2x) as *mut f32;
+
+        // `dec_in_proj` [2, 32, t_aud] -> `tmp_ptr` [2, 2048, t_aud]
+        dk_conv1d_f32(
+            x_ptr,
+            base_u8.add(dec_in_w) as *const f32,
+            base_u8.add(dec_in_b) as *const f32,
+            tmp_ptr,
+            STEREO_CHANNELS as i32,
+            LATENT_CHANNELS as i32,
+            t_aud as i32,
+            LATENT_DIM as i32,
+            t_aud as i32,
+            1,
+            1,
+            0,
+            1,
+            1,
+            0,
+            stream,
+        );
+
+        // `conv_pre` [2, 2048, t_aud] -> `x_ptr` [2, 1024, t_aud]
+        dk_conv1d_f32(
+            tmp_ptr,
+            base_u8.add(conv_pre_w) as *const f32,
+            base_u8.add(conv_pre_b) as *const f32,
+            x_ptr,
+            STEREO_CHANNELS as i32,
+            LATENT_DIM as i32,
+            t_aud as i32,
+            INITIAL_CH as i32,
+            t_aud as i32,
+            7,
+            1,
+            3,
+            1,
+            1,
+            0,
+            stream,
+        );
+
+        let mut cur_ch = INITIAL_CH;
+        let mut cur_l = t_aud;
+
+        for i in 0..7 {
+            let u = UPSAMPLE_RATES[i];
+            let k = UPSAMPLE_KERNELS[i];
+            let next_ch = cur_ch / 2;
+            let next_l = cur_l * u;
+            let (uw, ub) = ups[i];
+
+            dk_conv_transpose1d_f32(
+                x_ptr,
+                base_u8.add(uw) as *const f32,
+                base_u8.add(ub) as *const f32,
+                tmp_ptr,
+                STEREO_CHANNELS as i32,
+                cur_ch as i32,
+                cur_l as i32,
+                next_ch as i32,
+                next_l as i32,
+                k as i32,
+                u as i32,
+                ((k - u) / 2) as i32,
+                1,
+                1.0,
+                stream,
+            );
+            dinkster_hal::d2d_copy_async(
+                x_ptr as *mut _,
+                tmp_ptr as *const _,
+                STEREO_CHANNELS * next_ch * next_l * 4,
+                stream,
+            )?;
+
+            cur_ch = next_ch;
+            cur_l = next_l;
+            let stage_elems = STEREO_CHANNELS * cur_ch * cur_l;
+
+            for j in 0..3 {
+                let rb = &resblocks[i * 3 + j];
+                dinkster_hal::d2d_copy_async(cur_ptr as *mut _, x_ptr as *const _, stage_elems * 4, stream)?;
+
+                for d_i in 0..3 {
+                    let dil = RES_DILATIONS[d_i];
+                    let pad1 = (rb.k * dil - dil) / 2;
+                    let pad2 = (rb.k - 1) / 2;
+
+                    exec_snake_act(cur_ptr, xt_ptr, tmp2x_ptr, &rb.acts1[d_i], base_u8, cur_ch, cur_l, stream);
+                    let (c1w, c1b) = rb.convs1[d_i];
+                    dk_conv1d_f32(
+                        xt_ptr,
+                        base_u8.add(c1w) as *const f32,
+                        base_u8.add(c1b) as *const f32,
+                        tmp_ptr,
+                        STEREO_CHANNELS as i32,
+                        cur_ch as i32,
+                        cur_l as i32,
+                        cur_ch as i32,
+                        cur_l as i32,
+                        rb.k as i32,
+                        1,
+                        pad1 as i32,
+                        dil as i32,
+                        1,
+                        0,
+                        stream,
+                    );
+
+                    exec_snake_act(tmp_ptr, xt_ptr, tmp2x_ptr, &rb.acts2[d_i], base_u8, cur_ch, cur_l, stream);
+                    let (c2w, c2b) = rb.convs2[d_i];
+                    dk_conv1d_f32(
+                        xt_ptr,
+                        base_u8.add(c2w) as *const f32,
+                        base_u8.add(c2b) as *const f32,
+                        tmp_ptr,
+                        STEREO_CHANNELS as i32,
+                        cur_ch as i32,
+                        cur_l as i32,
+                        cur_ch as i32,
+                        cur_l as i32,
+                        rb.k as i32,
+                        1,
+                        pad2 as i32,
+                        1,
+                        1,
+                        0,
+                        stream,
+                    );
+
+                    dk_add_inplace_f32(cur_ptr, tmp_ptr, stage_elems as i64, stream);
+                }
+
+                if j == 0 {
+                    dinkster_hal::d2d_copy_async(xs_ptr as *mut _, cur_ptr as *const _, stage_elems * 4, stream)?;
+                } else {
+                    dk_add_inplace_f32(xs_ptr, cur_ptr, stage_elems as i64, stream);
+                }
+            }
+
+            dk_clamp_scale_f32(xs_ptr, 1.0 / 3.0, -1e30, 1e30, stage_elems as i64, stream);
+            dinkster_hal::d2d_copy_async(x_ptr as *mut _, xs_ptr as *const _, stage_elems * 4, stream)?;
+        }
+
+        // `activation_post` + `conv_post` (`bias = null`) + clamp `[-1, 1]`
+        exec_snake_act(x_ptr, xt_ptr, tmp2x_ptr, &act_post, base_u8, final_ch, cur_l, stream);
+        dk_conv1d_f32(
+            xt_ptr,
+            base_u8.add(conv_post_w) as *const f32,
+            std::ptr::null(),
+            x_ptr,
+            STEREO_CHANNELS as i32,
+            final_ch as i32,
+            cur_l as i32,
+            1,
+            cur_l as i32,
+            7,
+            1,
+            3,
+            1,
+            1,
+            0,
+            stream,
+        );
+        dk_clamp_scale_f32(x_ptr, 1.0, -1.0, 1.0, (STEREO_CHANNELS * cur_l) as i64, stream);
+
+        ws.download_vec::<f32>(off_x, STEREO_CHANNELS * out_len)?
+    };
+
+    drop(ws);
+    drop(blob_gpu);
+    backend.sync_all()?;
+
+    // Interleave `[2, out_len]` -> `[1, out_len, 2]` (`movedim(1, -1)`)
+    let mut waveform = vec![0.0f32; out_len * STEREO_CHANNELS];
+    for t in 0..out_len {
+        waveform[t * 2] = stereo_planar[t];
+        waveform[t * 2 + 1] = stereo_planar[out_len + t];
+    }
+
+    Ok(AudioVaeDecodeResult {
+        waveform,
+        shape: [1, out_len, STEREO_CHANNELS],
+    })
+}

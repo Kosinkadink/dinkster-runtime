@@ -1,0 +1,10 @@
+/target/
+**/*.rs.bk
+*.safetensors
+*.gguf
+*.mp4
+*.wav
+*.f32
+*.npy
+__pycache__/
+.DS_Store
