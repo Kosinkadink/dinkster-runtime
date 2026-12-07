@@ -511,6 +511,103 @@ def _get_ffi() -> ctypes.CDLL:
     _bind_stage1_ffi("flux", True)
     _bind_stage1_ffi("wan", True)
 
+    # Multi-GPU Workgroup & LLM TP/PP bindings
+    lib.dk_cuda_visible_device_count.argtypes = []
+    lib.dk_cuda_visible_device_count.restype = ctypes.c_size_t
+
+    lib.dk_backend_create_on_device.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+    lib.dk_backend_create_on_device.restype = ctypes.c_void_p
+
+    lib.dk_mgpu_llm_engine_create.argtypes = [
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+    ]
+    lib.dk_mgpu_llm_engine_create.restype = ctypes.c_void_p
+    lib.dk_mgpu_llm_engine_destroy.argtypes = [ctypes.c_void_p]
+    lib.dk_mgpu_llm_engine_destroy.restype = None
+    lib.dk_mgpu_llm_generate.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.c_size_t,
+        ctypes.c_float,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.dk_mgpu_llm_generate.restype = ctypes.c_int32
+
+    lib.dk_mgpu_flux_engine_create.argtypes = [ctypes.c_size_t, ctypes.c_size_t, ctypes.c_char_p]
+    lib.dk_mgpu_flux_engine_create.restype = ctypes.c_void_p
+    lib.dk_mgpu_flux_engine_destroy.argtypes = [ctypes.c_void_p]
+    lib.dk_mgpu_flux_engine_destroy.restype = None
+    lib.dk_mgpu_flux_set_window_plan.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.dk_mgpu_flux_set_window_plan.restype = ctypes.c_int32
+    lib.dk_mgpu_flux_forward_f32.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_float,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_float,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_float,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+    ]
+    lib.dk_mgpu_flux_forward_f32.restype = ctypes.c_int32
+
+    lib.dk_mgpu_wan_engine_create.argtypes = [ctypes.c_size_t, ctypes.c_size_t, ctypes.c_char_p]
+    lib.dk_mgpu_wan_engine_create.restype = ctypes.c_void_p
+    lib.dk_mgpu_wan_engine_destroy.argtypes = [ctypes.c_void_p]
+    lib.dk_mgpu_wan_engine_destroy.restype = None
+    lib.dk_mgpu_wan_set_window_plan.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.dk_mgpu_wan_set_window_plan.restype = ctypes.c_int32
+    lib.dk_mgpu_wan_forward_f32.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_float,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_float,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+    ]
+    lib.dk_mgpu_wan_forward_f32.restype = ctypes.c_int32
+
     _LIB_CACHE = lib
     return lib
 
@@ -3156,3 +3253,300 @@ def load_dinkster_model(
         animatediff_path=animatediff_path,
         animatediff_config=animatediff_config,
     )
+
+
+def cuda_visible_device_count() -> int:
+    """Returns the number of visible CUDA GPUs discovered by `dinkster-hal`."""
+    return int(_get_ffi().dk_cuda_visible_device_count())
+
+
+class DinksterMultiGpuLlmEngine:
+    """Multi-GPU LLM / VLM Engine supporting `tp` (Tensor Parallel) and `pp` (Pipeline Parallel)."""
+
+    def __init__(
+        self,
+        checkpoint_path: str | Path,
+        *,
+        num_gpus: int = 2,
+        per_gpu_budget_gib: float = 24.0,
+        mode: str = "tp",
+        max_seq_len: int = 2048,
+        max_prefill_len: int = 1024,
+    ) -> None:
+        self._lib = _get_ffi()
+        self.num_gpus = int(num_gpus)
+        self.mode = str(mode)
+        budget_b = int(float(per_gpu_budget_gib) * (1024**3))
+        self._handle = self._lib.dk_mgpu_llm_engine_create(
+            self.num_gpus,
+            budget_b,
+            self.mode.encode("utf-8"),
+            str(checkpoint_path).encode("utf-8"),
+            int(max_seq_len),
+            int(max_prefill_len),
+        )
+        if not self._handle:
+            _raise_last_err(self._lib, "dk_mgpu_llm_engine_create")
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.dk_mgpu_llm_engine_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def generate(
+        self,
+        prompt_ids: list[int],
+        *,
+        max_new_tokens: int = 256,
+        do_sample: bool = False,
+        temperature: float = 1.0,
+        top_k: int = 50,
+        top_p: float = 0.9,
+        seed: int = 42,
+    ) -> dict[str, Any]:
+        p_arr = (ctypes.c_int32 * len(prompt_ids))(*[int(t) for t in prompt_ids])
+        out_arr = (ctypes.c_int32 * int(max_new_tokens))()
+        out_n = ctypes.c_size_t(0)
+        metrics = (ctypes.c_double * 6)()
+        rc = self._lib.dk_mgpu_llm_generate(
+            self._handle,
+            p_arr,
+            len(prompt_ids),
+            int(max_new_tokens),
+            1 if do_sample else 0,
+            float(temperature),
+            int(top_k),
+            float(top_p),
+            ctypes.c_uint64(int(seed)),
+            out_arr,
+            ctypes.byref(out_n),
+            metrics,
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_mgpu_llm_generate")
+        n = int(out_n.value)
+        return {
+            "generated_ids": [int(out_arr[i]) for i in range(n)],
+            "prefill_ms": float(metrics[0]),
+            "decode_ms": float(metrics[1]),
+            "total_gen_ms": float(metrics[2]),
+            "prefill_tok_per_s": float(metrics[3]),
+            "decode_tok_per_s": float(metrics[4]),
+            "effective_gb_per_s": float(metrics[5]),
+        }
+
+
+class DinksterMultiGpuFluxEngine:
+    """Multi-GPU Flux MMDiT Engine supporting `guidance`, `window` (MultiDiffusion), and `sequence` (Ulysses)."""
+
+    def __init__(
+        self,
+        checkpoint_path: str | Path,
+        *,
+        num_gpus: int = 2,
+        per_gpu_budget_gib: float = 24.0,
+    ) -> None:
+        self._lib = _get_ffi()
+        self.num_gpus = int(num_gpus)
+        budget_b = int(float(per_gpu_budget_gib) * (1024**3))
+        self._handle = self._lib.dk_mgpu_flux_engine_create(
+            self.num_gpus,
+            budget_b,
+            str(checkpoint_path).encode("utf-8"),
+        )
+        if not self._handle:
+            _raise_last_err(self._lib, "dk_mgpu_flux_engine_create")
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.dk_mgpu_flux_engine_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def set_window_plan(self, layers: list[dict[str, Any]]) -> None:
+        rc = self._lib.dk_mgpu_flux_set_window_plan(
+            self._handle,
+            json.dumps(layers).encode("utf-8"),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_mgpu_flux_set_window_plan")
+
+    def forward(
+        self,
+        x: Any,
+        timestep: float,
+        pos_context: Any,
+        *,
+        pos_y: Any | None = None,
+        neg_context: Any | None = None,
+        neg_y: Any | None = None,
+        cfg_scale: float = 1.0,
+        guidance: float | None = 3.5,
+        step_idx: int = 0,
+        mode: str = "auto",
+    ) -> Any:
+        import torch
+
+        orig_dev, orig_dt = x.device, x.dtype
+        x_f32 = x.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        b, c, h, w = x_f32.shape
+        p_ctx = pos_context.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        if p_ctx.ndim == 2:
+            p_ctx = p_ctx.unsqueeze(0)
+        pos_s_txt = int(p_ctx.shape[1])
+
+        p_y_cpu = (
+            pos_y.detach().to(device="cpu", dtype=torch.float32).contiguous()
+            if pos_y is not None
+            else None
+        )
+        n_ctx = (
+            neg_context.detach().to(device="cpu", dtype=torch.float32).contiguous()
+            if neg_context is not None
+            else None
+        )
+        if n_ctx is not None and n_ctx.ndim == 2:
+            n_ctx = n_ctx.unsqueeze(0)
+        neg_s_txt = int(n_ctx.shape[1]) if n_ctx is not None else 0
+        n_y_cpu = (
+            neg_y.detach().to(device="cpu", dtype=torch.float32).contiguous()
+            if neg_y is not None
+            else None
+        )
+        out_f32 = torch.empty_like(x_f32)
+
+        rc = self._lib.dk_mgpu_flux_forward_f32(
+            self._handle,
+            str(mode).encode("utf-8"),
+            ctypes.cast(x_f32.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            x_f32.numel(),
+            float(timestep),
+            int(step_idx),
+            ctypes.cast(p_ctx.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            p_ctx.numel(),
+            pos_s_txt,
+            ctypes.cast(p_y_cpu.data_ptr(), ctypes.POINTER(ctypes.c_float))
+            if p_y_cpu is not None
+            else ctypes.POINTER(ctypes.c_float)(),
+            p_y_cpu.numel() if p_y_cpu is not None else 0,
+            float(guidance or 0.0),
+            1 if guidance is not None else 0,
+            ctypes.cast(n_ctx.data_ptr(), ctypes.POINTER(ctypes.c_float))
+            if n_ctx is not None
+            else ctypes.POINTER(ctypes.c_float)(),
+            n_ctx.numel() if n_ctx is not None else 0,
+            neg_s_txt,
+            ctypes.cast(n_y_cpu.data_ptr(), ctypes.POINTER(ctypes.c_float))
+            if n_y_cpu is not None
+            else ctypes.POINTER(ctypes.c_float)(),
+            n_y_cpu.numel() if n_y_cpu is not None else 0,
+            float(cfg_scale),
+            int(b),
+            int(h),
+            int(w),
+            ctypes.cast(out_f32.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            out_f32.numel(),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_mgpu_flux_forward_f32")
+        return out_f32.to(device=orig_dev, dtype=orig_dt)
+
+
+class DinksterMultiGpuWanEngine:
+    """Multi-GPU Wan 2.1 / 2.2 DiT Engine supporting `guidance` (split-CFG) and `window` scatter-gather."""
+
+    def __init__(
+        self,
+        checkpoint_path: str | Path,
+        *,
+        num_gpus: int = 2,
+        per_gpu_budget_gib: float = 24.0,
+    ) -> None:
+        self._lib = _get_ffi()
+        self.num_gpus = int(num_gpus)
+        budget_b = int(float(per_gpu_budget_gib) * (1024**3))
+        self._handle = self._lib.dk_mgpu_wan_engine_create(
+            self.num_gpus,
+            budget_b,
+            str(checkpoint_path).encode("utf-8"),
+        )
+        if not self._handle:
+            _raise_last_err(self._lib, "dk_mgpu_wan_engine_create")
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.dk_mgpu_wan_engine_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def set_window_plan(self, layers: list[dict[str, Any]]) -> None:
+        rc = self._lib.dk_mgpu_wan_set_window_plan(
+            self._handle,
+            json.dumps(layers).encode("utf-8"),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_mgpu_wan_set_window_plan")
+
+    def forward(
+        self,
+        x: Any,
+        timestep: float,
+        pos_context: Any,
+        *,
+        neg_context: Any | None = None,
+        cfg_scale: float = 5.0,
+        step_idx: int = 0,
+        mode: str = "auto",
+    ) -> Any:
+        import torch
+
+        orig_dev, orig_dt = x.device, x.dtype
+        x_f32 = x.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        b, c, f_len, h, w = x_f32.shape
+        p_ctx = pos_context.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        if p_ctx.ndim == 2:
+            p_ctx = p_ctx.unsqueeze(0)
+        pos_s_txt = int(p_ctx.shape[1])
+        n_ctx = (
+            neg_context.detach().to(device="cpu", dtype=torch.float32).contiguous()
+            if neg_context is not None
+            else None
+        )
+        if n_ctx is not None and n_ctx.ndim == 2:
+            n_ctx = n_ctx.unsqueeze(0)
+        neg_s_txt = int(n_ctx.shape[1]) if n_ctx is not None else 0
+        out_f32 = torch.empty_like(x_f32)
+
+        rc = self._lib.dk_mgpu_wan_forward_f32(
+            self._handle,
+            str(mode).encode("utf-8"),
+            ctypes.cast(x_f32.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            x_f32.numel(),
+            float(timestep),
+            int(step_idx),
+            ctypes.cast(p_ctx.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            p_ctx.numel(),
+            pos_s_txt,
+            ctypes.cast(n_ctx.data_ptr(), ctypes.POINTER(ctypes.c_float))
+            if n_ctx is not None
+            else ctypes.POINTER(ctypes.c_float)(),
+            n_ctx.numel() if n_ctx is not None else 0,
+            neg_s_txt,
+            float(cfg_scale),
+            int(b),
+            int(f_len),
+            int(h),
+            int(w),
+            ctypes.cast(out_f32.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            out_f32.numel(),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_mgpu_wan_forward_f32")
+        return out_f32.to(device=orig_dev, dtype=orig_dt)

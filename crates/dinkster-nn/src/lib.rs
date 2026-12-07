@@ -1194,6 +1194,245 @@ pub fn pack_combined_linears(
     }
 }
 
+/// Column-sharded (`out_features / world_size` per sibling) variant of `pack_combined_linears`
+/// for Multi-GPU Tensor Parallelism (`TP=2/4`), slicing each sibling (`q_proj`, `k_proj`, `v_proj`
+/// or `gate_proj`, `up_proj`) into rank `rank`'s contiguous head/channel slice before fusing!
+pub fn pack_combined_linears_col_sharded(
+    st: &SafetensorsFile,
+    prefixes: &[&str],
+    rank: usize,
+    world_size: usize,
+    compute_dtype: DType,
+    builder: &mut impl BlobSink,
+) -> Result<LinearSpec> {
+    if world_size <= 1 {
+        return pack_combined_linears(st, prefixes, compute_dtype, builder);
+    }
+    assert!(!prefixes.is_empty() && rank < world_size);
+    let first_spec = st.module_quant_spec(prefixes[0])?;
+    let in_features = st.meta(&format!("{}.weight", prefixes[0]))?.shape[1];
+    let any_bias = prefixes.iter().any(|p| st.contains(&format!("{p}.bias")));
+
+    match first_spec {
+        QuantSpec::Int8Tensorwise { convrot_groupsize } => {
+            let mut total_local_out = 0usize;
+            for &p in prefixes {
+                let out_n = st.meta(&format!("{p}.weight"))?.shape[0];
+                if out_n % world_size != 0 {
+                    bail!("TP column shard: `{p}` out_features={out_n} not divisible by world_size={world_size}");
+                }
+                total_local_out += out_n / world_size;
+            }
+            let (w_off, dst_w) = builder.alloc_aligned_slice(total_local_out * in_features);
+            let mut all_sc = Vec::with_capacity(total_local_out);
+            let mut all_bias = Vec::new();
+            let mut cur_w = 0usize;
+
+            for &p in prefixes {
+                let out_n = st.meta(&format!("{p}.weight"))?.shape[0];
+                let local_n = out_n / world_size;
+                let row_start = rank * local_n;
+                let byte_start = row_start * in_features;
+                let byte_len = local_n * in_features;
+                let w_slice = &st.bytes(&format!("{p}.weight"))?[byte_start..byte_start + byte_len];
+                par_copy_bytes(&mut dst_w[cur_w..cur_w + byte_len], w_slice);
+                cur_w += byte_len;
+
+                let sc = st.read_f32_vec(&format!("{p}.weight_scale"))?;
+                if sc.len() == 1 {
+                    all_sc.extend(std::iter::repeat(sc[0]).take(local_n));
+                } else {
+                    all_sc.extend_from_slice(&sc[row_start..row_start + local_n]);
+                }
+                if any_bias {
+                    let bk = format!("{p}.bias");
+                    if st.contains(&bk) {
+                        let bvec = st.read_f32_vec(&bk)?;
+                        all_bias.extend_from_slice(&bvec[row_start..row_start + local_n]);
+                    } else {
+                        all_bias.extend(std::iter::repeat(0.0f32).take(local_n));
+                    }
+                }
+            }
+            let scale_off = builder.push_pod(&all_sc);
+            let (bias_f32_off, bias_out_off) = if any_bias {
+                let bf32 = builder.push_pod(&all_bias);
+                let bout = if compute_dtype == DType::BF16 {
+                    let bb: Vec<bf16> = all_bias.iter().map(|&x| bf16::from_f32(x)).collect();
+                    Some(builder.push_pod(&bb))
+                } else {
+                    None
+                };
+                (Some(bf32), bout)
+            } else {
+                (None, None)
+            };
+            Ok(LinearSpec {
+                out_features: total_local_out,
+                in_features,
+                encoding: LinearEncoding::Int8ConvRot {
+                    group_size: convrot_groupsize,
+                    w_off,
+                    scale_off,
+                    scale_is_scalar: false,
+                    bias_f32_off,
+                    bias_out_off,
+                },
+            })
+        }
+        _ => {
+            let mut total_local_out = 0usize;
+            for &p in prefixes {
+                let out_n = st.meta(&format!("{p}.weight"))?.shape[0];
+                if out_n % world_size != 0 {
+                    bail!("TP column shard: `{p}` out_features={out_n} not divisible by world_size={world_size}");
+                }
+                total_local_out += out_n / world_size;
+            }
+            let (w_off, dst_w) = builder.alloc_aligned_slice(total_local_out * in_features * 2);
+            let mut cur_w = 0usize;
+            let mut all_b = Vec::new();
+            for &p in prefixes {
+                let out_n = st.meta(&format!("{p}.weight"))?.shape[0];
+                let local_n = out_n / world_size;
+                let row_start = rank * local_n;
+                let full_bf16 = st.read_bf16_bytes(&format!("{p}.weight"))?;
+                let byte_start = row_start * in_features * 2;
+                let byte_len = local_n * in_features * 2;
+                par_copy_bytes(&mut dst_w[cur_w..cur_w + byte_len], &full_bf16[byte_start..byte_start + byte_len]);
+                cur_w += byte_len;
+                if any_bias {
+                    let bk = format!("{p}.bias");
+                    if st.contains(&bk) {
+                        let bb = st.read_bf16_bytes(&bk)?;
+                        all_b.extend_from_slice(&bb[row_start * 2..(row_start + local_n) * 2]);
+                    } else {
+                        all_b.resize(all_b.len() + local_n * 2, 0);
+                    }
+                }
+            }
+            let bias_off = if any_bias {
+                Some(builder.push_aligned(&all_b))
+            } else {
+                None
+            };
+            Ok(LinearSpec {
+                out_features: total_local_out,
+                in_features,
+                encoding: LinearEncoding::Dense {
+                    dtype: DType::BF16,
+                    w_off,
+                    bias_off,
+                },
+            })
+        }
+    }
+}
+
+/// Row-sharded (`in_features / world_size`) linear packer for Multi-GPU Tensor Parallelism (`o_proj`, `down_proj`).
+/// Preserves bias ONLY on `rank == 0` so post-GEMM `AllReduce` sum matches the single-GPU result identically!
+pub fn pack_linear_row_sharded(
+    st: &SafetensorsFile,
+    prefix: &str,
+    rank: usize,
+    world_size: usize,
+    compute_dtype: DType,
+    builder: &mut impl BlobSink,
+) -> Result<LinearSpec> {
+    if world_size <= 1 {
+        return pack_linear(st, prefix, compute_dtype, None, builder);
+    }
+    assert!(rank < world_size);
+    let w_meta = st.meta(&format!("{prefix}.weight"))?;
+    let out_features = w_meta.shape[0];
+    let in_features = w_meta.shape[1];
+    if in_features % world_size != 0 {
+        bail!("TP row shard: `{prefix}` in_features={in_features} not divisible by world_size={world_size}");
+    }
+    let local_k = in_features / world_size;
+    let k_start = rank * local_k;
+    let bias_key = format!("{prefix}.bias");
+    let has_bias = rank == 0 && st.contains(&bias_key);
+
+    match st.module_quant_spec(prefix)? {
+        QuantSpec::Int8Tensorwise { convrot_groupsize } => {
+            if convrot_groupsize > 0 && local_k % convrot_groupsize != 0 {
+                bail!(
+                    "TP row shard: `{prefix}` local_k={local_k} not divisible by convrot_groupsize={convrot_groupsize}"
+                );
+            }
+            let raw_q = st.bytes(&format!("{prefix}.weight"))?;
+            let (w_off, dst_q) = builder.alloc_aligned_slice(out_features * local_k);
+            dst_q
+                .par_chunks_mut(local_k)
+                .enumerate()
+                .for_each(|(row, dst_row)| {
+                    let src_off = row * in_features + k_start;
+                    dst_row.copy_from_slice(&raw_q[src_off..src_off + local_k]);
+                });
+            let raw_sc = st.read_f32_vec(&format!("{prefix}.weight_scale"))?;
+            let full_scales: std::borrow::Cow<'_, [f32]> = if raw_sc.len() == 1 {
+                std::borrow::Cow::Owned(vec![raw_sc[0]; out_features])
+            } else {
+                std::borrow::Cow::Borrowed(&raw_sc)
+            };
+            let scale_off = builder.push_pod(&full_scales);
+            let (bias_f32_off, bias_out_off) = if has_bias {
+                let b = st.read_f32_vec(&bias_key)?;
+                let bf32 = builder.push_pod(&b);
+                let bout = if compute_dtype == DType::BF16 {
+                    Some(builder.push_aligned(&st.read_bf16_bytes(&bias_key)?))
+                } else {
+                    None
+                };
+                (Some(bf32), bout)
+            } else {
+                (None, None)
+            };
+            Ok(LinearSpec {
+                out_features,
+                in_features: local_k,
+                encoding: LinearEncoding::Int8ConvRot {
+                    group_size: convrot_groupsize,
+                    w_off,
+                    scale_off,
+                    scale_is_scalar: false,
+                    bias_f32_off,
+                    bias_out_off,
+                },
+            })
+        }
+        _ => {
+            let full_bf16 = st.read_bf16_bytes(&format!("{prefix}.weight"))?;
+            let (w_off, dst_bf16) = builder.alloc_aligned_slice(out_features * local_k * 2);
+            let row_b = local_k * 2;
+            let full_row_b = in_features * 2;
+            let k_start_b = k_start * 2;
+            dst_bf16
+                .par_chunks_mut(row_b)
+                .enumerate()
+                .for_each(|(row, dst_row)| {
+                    let src_off = row * full_row_b + k_start_b;
+                    dst_row.copy_from_slice(&full_bf16[src_off..src_off + row_b]);
+                });
+            let bias_off = if has_bias {
+                Some(builder.push_aligned(&st.read_bf16_bytes(&bias_key)?))
+            } else {
+                None
+            };
+            Ok(LinearSpec {
+                out_features,
+                in_features: local_k,
+                encoding: LinearEncoding::Dense {
+                    dtype: DType::BF16,
+                    w_off,
+                    bias_off,
+                },
+            })
+        }
+    }
+}
+
 fn fp8_e4m3_to_f32(b: u8) -> f32 {
     let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
     let exp = ((b >> 3) & 0x0F) as i32;

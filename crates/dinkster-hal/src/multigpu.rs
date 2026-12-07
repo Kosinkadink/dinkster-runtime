@@ -1,0 +1,345 @@
+//! Multi-GPU Communication Clique (`dinkster-hal::multigpu`).
+//!
+//! Unifies:
+//! 1. Direct CUDA VMM Peer-to-Peer (`cuCtxEnablePeerAccess` + `cuMemSetAccess`) across `2..=8` GPUs.
+//! 2. Coherent `MappedPortableBuffer` (`cudaHostAllocPortable | cudaHostAllocMapped`) system-atomic
+//!    barrier flags + 8-slot ring buffers so multi-GPU `AllReduce` and token `Broadcast` capture
+//!    natively inside whole-model `CUgraph`s on both Linux and Windows (`0` `libnccl.so` dependency!).
+//! 3. High-bandwidth P2P / pinned-staging transfers for DiT `Guidance` (split-CFG), `Window`
+//!    scatter-gather (with `58b51618`-style rank failure propagation), and `Ulysses` `AllToAll`.
+
+use crate::{d2d_copy_async, d2d_peer_copy_async, CudaBackend, MappedPortableBuffer, PinnedHostBuffer, VmmAllocation};
+use anyhow::{bail, Result};
+use std::ffi::c_void;
+use std::sync::Arc;
+
+pub const MAX_WORKGROUP_RANKS: usize = 8;
+pub const MGPU_RING_SLOTS: usize = 8;
+pub const MGPU_FLAG_STRIDE_U64: usize = 16; // 128-byte cache-line isolation per rank
+
+/// Shared communication clique across `world_size` (`1..=8`) GPU ranks in one Rust process.
+pub struct MultiGpuCommClique {
+    backends: Vec<Arc<CudaBackend>>,
+    all_p2p: bool,
+    /// Shared coherent mapped host flags:
+    /// - `[0 .. 128)`: `ready_flags` (`8 * 16` `u64`s) for `1cta` AllReduce
+    /// - `[128 .. 256)`: `ack_flags` (`8 * 16` `u64`s) for `1cta` AllReduce
+    /// - `[256 .. 384)`: `barrier_ready_flags` (`8 * 16` `u64`s) for multi-CTA barrier
+    /// - `[384 .. 392)`: `tok_ready_flag` (`u64`)
+    /// - `[392 .. 408)`: `tok_ring` (`8` `i32`s)
+    /// - `[408 .. 424)`: `rank_failure_flags` (`8` `u32`s, `0` = healthy, `1` = rank failed)
+    ctrl_mapped: MappedPortableBuffer,
+    /// Per-rank local GPU sequence counters (`[0]=allreduce_seq, [1]=barrier_seq, [2]=tok_seq`).
+    rank_seq_vmms: Vec<VmmAllocation>,
+    /// 8-slot small-message AllReduce ring per rank (`MGPU_RING_SLOTS * small_ring_elems * 2` bytes).
+    /// Backed by peer-mapped `VmmAllocation`s when `all_p2p` is true, or `MappedPortableBuffer`s otherwise!
+    p2p_rings: Option<Vec<VmmAllocation>>,
+    mapped_rings: Option<Vec<MappedPortableBuffer>>,
+    ring_ptrs_dev: Vec<*mut c_void>,
+    small_ring_stride_elems: usize,
+    /// Large collective scratch buffer per rank (used for prefill AllReduce, Ulysses AllToAll, Guidance/Window gather).
+    large_p2p_vmms: Option<Vec<VmmAllocation>>,
+    large_mapped: Option<Vec<MappedPortableBuffer>>,
+    large_ptrs_dev: Vec<*mut c_void>,
+    large_cap_bytes: usize,
+}
+
+unsafe impl Send for MultiGpuCommClique {}
+unsafe impl Sync for MultiGpuCommClique {}
+
+impl MultiGpuCommClique {
+    /// Initializes a Multi-GPU communication clique over `backends` (`1..=8` GPUs).
+    /// - `small_ring_elems`: max BF16 elements per `1-CTA` `CUgraph`-capturable AllReduce (e.g. `16384`).
+    /// - `large_cap_bytes`: per-rank high-bandwidth P2P buffer capacity for Ulysses `AllToAll` / Window gather (e.g. `64 MiB`).
+    pub fn new(
+        backends: Vec<Arc<CudaBackend>>,
+        small_ring_elems: usize,
+        large_cap_bytes: usize,
+    ) -> Result<Arc<Self>> {
+        let world_size = backends.len();
+        if world_size == 0 || world_size > MAX_WORKGROUP_RANKS {
+            bail!("MultiGpuCommClique requires 1..={MAX_WORKGROUP_RANKS} GPUs, got {world_size}");
+        }
+        let all_p2p = CudaBackend::enable_p2p_clique(&backends)?;
+        let ctrl_mapped = MappedPortableBuffer::alloc(8192)?;
+        ctrl_mapped.zero_host();
+
+        let small_stride = ((small_ring_elems.max(1024) + 127) & !127).min(32768);
+        let small_bytes = MGPU_RING_SLOTS * small_stride * 2;
+        let large_bytes = ((large_cap_bytes.max(1 << 20)) + 4095) & !4095;
+
+        let mut rank_seq_vmms = Vec::with_capacity(world_size);
+        for be in &backends {
+            be.bind_thread();
+            let seq_vmm = VmmAllocation::alloc(be, 4096)?;
+            seq_vmm.zero_async(be.compute_stream())?;
+            be.sync_compute()?;
+            rank_seq_vmms.push(seq_vmm);
+        }
+
+        let (p2p_rings, mapped_rings, ring_ptrs_dev) = if all_p2p {
+            let mut vmms = Vec::with_capacity(world_size);
+            let mut ptrs = Vec::with_capacity(world_size);
+            for be in &backends {
+                be.bind_thread();
+                let v = VmmAllocation::alloc(be, small_bytes)?;
+                v.zero_async(be.compute_stream())?;
+                v.grant_peer_access()?;
+                be.sync_compute()?;
+                ptrs.push(v.as_mut_ptr());
+                vmms.push(v);
+            }
+            (Some(vmms), None, ptrs)
+        } else {
+            let mut bufs = Vec::with_capacity(world_size);
+            let mut ptrs = Vec::with_capacity(world_size);
+            for _ in 0..world_size {
+                let m = MappedPortableBuffer::alloc(small_bytes)?;
+                m.zero_host();
+                ptrs.push(m.dev_ptr());
+                bufs.push(m);
+            }
+            (None, Some(bufs), ptrs)
+        };
+
+        let (large_p2p_vmms, large_mapped, large_ptrs_dev) = if all_p2p {
+            let mut vmms = Vec::with_capacity(world_size);
+            let mut ptrs = Vec::with_capacity(world_size);
+            for be in &backends {
+                be.bind_thread();
+                let v = VmmAllocation::alloc(be, large_bytes)?;
+                v.zero_async(be.compute_stream())?;
+                v.grant_peer_access()?;
+                be.sync_compute()?;
+                ptrs.push(v.as_mut_ptr());
+                vmms.push(v);
+            }
+            (Some(vmms), None, ptrs)
+        } else {
+            let mut bufs = Vec::with_capacity(world_size);
+            let mut ptrs = Vec::with_capacity(world_size);
+            for _ in 0..world_size {
+                let m = MappedPortableBuffer::alloc(large_bytes)?;
+                m.zero_host();
+                ptrs.push(m.dev_ptr());
+                bufs.push(m);
+            }
+            (None, Some(bufs), ptrs)
+        };
+
+        Ok(Arc::new(Self {
+            backends,
+            all_p2p,
+            ctrl_mapped,
+            rank_seq_vmms,
+            p2p_rings,
+            mapped_rings,
+            ring_ptrs_dev,
+            small_ring_stride_elems: small_stride,
+            large_p2p_vmms,
+            large_mapped,
+            large_ptrs_dev,
+            large_cap_bytes: large_bytes,
+        }))
+    }
+
+    /// Creates a clique over the first `num_gpus` visible CUDA devices, each with `per_gpu_budget_bytes`.
+    pub fn from_visible_devices(num_gpus: usize, per_gpu_budget_bytes: usize, large_cap_bytes: usize) -> Result<Arc<Self>> {
+        let avail = CudaBackend::device_count();
+        if avail < num_gpus {
+            bail!("Requested {num_gpus} GPUs, but only {avail} CUDA device(s) are visible");
+        }
+        let mut backends = Vec::with_capacity(num_gpus);
+        for ord in 0..num_gpus {
+            backends.push(CudaBackend::new_on_device(ord, per_gpu_budget_bytes)?);
+        }
+        Self::new(backends, 16384, large_cap_bytes)
+    }
+
+    #[inline]
+    pub fn world_size(&self) -> usize {
+        self.backends.len()
+    }
+
+    #[inline]
+    pub fn has_direct_p2p(&self) -> bool {
+        self.all_p2p
+    }
+
+    #[inline]
+    pub fn backend(&self, rank: usize) -> &Arc<CudaBackend> {
+        &self.backends[rank]
+    }
+
+    #[inline]
+    pub fn backends(&self) -> &[Arc<CudaBackend>] {
+        &self.backends
+    }
+
+    #[inline]
+    pub fn small_ring_stride_elems(&self) -> usize {
+        self.small_ring_stride_elems
+    }
+
+    #[inline]
+    pub fn large_cap_bytes(&self) -> usize {
+        self.large_cap_bytes
+    }
+
+    #[inline]
+    pub fn ring_ptrs_dev(&self) -> &[*mut c_void] {
+        &self.ring_ptrs_dev
+    }
+
+    #[inline]
+    pub fn large_ptrs_dev(&self) -> &[*mut c_void] {
+        &self.large_ptrs_dev
+    }
+
+    #[inline]
+    pub fn large_rank_ptr(&self, rank: usize) -> *mut c_void {
+        self.large_ptrs_dev[rank]
+    }
+
+    /// Resets all GPU/host sequence counters and failure flags (call when all streams are idle!).
+    pub fn reset_sequences_sync(&self) -> Result<()> {
+        for be in &self.backends {
+            be.bind_thread();
+            be.sync_compute()?;
+        }
+        self.ctrl_mapped.zero_host();
+        for (r, be) in self.backends.iter().enumerate() {
+            be.bind_thread();
+            self.rank_seq_vmms[r].zero_async(be.compute_stream())?;
+            be.sync_compute()?;
+        }
+        let _ = (&self.p2p_rings, &self.mapped_rings, &self.large_p2p_vmms, &self.large_mapped);
+        Ok(())
+    }
+
+    /// Marks rank `rank` as failed (`status = 1`) in slot-0 failure metadata (matching `58b51618` contract).
+    pub fn mark_rank_failed(&self, rank: usize) {
+        if rank < MAX_WORKGROUP_RANKS {
+            unsafe {
+                let flags = (self.ctrl_mapped.host_ptr() as *mut u64).add(408) as *mut u32;
+                std::ptr::write_volatile(flags.add(rank), 1u32);
+            }
+        }
+    }
+
+    /// Checks whether any rank flagged a failure.
+    pub fn any_rank_failed(&self) -> bool {
+        unsafe {
+            let flags = (self.ctrl_mapped.host_ptr() as *const u64).add(408) as *const u32;
+            for r in 0..self.backends.len() {
+                if std::ptr::read_volatile(flags.add(r)) != 0 {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    /// Raw device pointers `(local_allreduce_seq, ready_flags, ack_flags)` for `dk_mgpu_allreduce_1cta_bf16`.
+    #[inline]
+    pub fn allreduce_1cta_ptrs(&self, rank: usize) -> (*mut u64, *mut u64, *mut u64) {
+        unsafe {
+            let seq = self.rank_seq_vmms[rank].as_mut_ptr() as *mut u64;
+            let base = self.ctrl_mapped.dev_ptr() as *mut u64;
+            (seq, base, base.add(128))
+        }
+    }
+
+    /// Raw device pointers `(local_barrier_seq, barrier_ready_flags)` for `dk_mgpu_system_barrier`.
+    #[inline]
+    pub fn barrier_ptrs(&self, rank: usize) -> (*mut u64, *mut u64) {
+        unsafe {
+            let seq = (self.rank_seq_vmms[rank].as_mut_ptr() as *mut u64).add(8);
+            let base = (self.ctrl_mapped.dev_ptr() as *mut u64).add(256);
+            (seq, base)
+        }
+    }
+
+    /// Raw device pointers `(local_tok_seq, tok_ready_flag, tok_ring_i32)` for `dk_mgpu_bcast_sampled_token`.
+    #[inline]
+    pub fn token_bcast_ptrs(&self, rank: usize) -> (*mut u64, *mut u64, *mut i32) {
+        unsafe {
+            let seq = (self.rank_seq_vmms[rank].as_mut_ptr() as *mut u64).add(16);
+            let base_u64 = self.ctrl_mapped.dev_ptr() as *mut u64;
+            let tok_ready = base_u64.add(384);
+            let tok_ring = base_u64.add(392) as *mut i32;
+            (seq, tok_ready, tok_ring)
+        }
+    }
+
+    /// Transfers `bytes` asynchronously from `(src_ptr, src_rank)` to `(dst_ptr, dst_rank)` on `stream`,
+    /// using direct `cuMemcpyPeerAsync` when P2P is active or a pinned host bounce buffer otherwise!
+    pub unsafe fn copy_between_ranks(
+        &self,
+        dst_ptr: *mut c_void,
+        dst_rank: usize,
+        src_ptr: *const c_void,
+        src_rank: usize,
+        bytes: usize,
+        bounce: Option<&mut PinnedHostBuffer>,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if dst_rank == src_rank {
+            let be = &self.backends[dst_rank];
+            be.bind_thread();
+            d2d_copy_async(dst_ptr, src_ptr, bytes, be.compute_stream())?;
+            return Ok(());
+        }
+        if self.all_p2p {
+            let dst_be = &self.backends[dst_rank];
+            let src_be = &self.backends[src_rank];
+            src_be.bind_thread();
+            src_be.sync_compute()?;
+            dst_be.bind_thread();
+            d2d_peer_copy_async(
+                dst_ptr,
+                dst_be,
+                src_ptr,
+                src_be,
+                bytes,
+                dst_be.compute_stream(),
+            )?;
+            return Ok(());
+        }
+        let mut owned_bounce;
+        let pbuf: &mut PinnedHostBuffer = match bounce {
+            Some(b) if b.as_slice().len() >= bytes => b,
+            _ => {
+                owned_bounce = PinnedHostBuffer::alloc(bytes)?;
+                &mut owned_bounce
+            }
+        };
+        let src_be = &self.backends[src_rank];
+        src_be.bind_thread();
+        let rc1 = super::dk_memcpy_d2h_async(
+            pbuf.as_mut_ptr() as *mut c_void,
+            src_ptr,
+            bytes,
+            src_be.compute_stream(),
+        );
+        if rc1 != 0 {
+            bail!("copy_between_ranks D2H failed");
+        }
+        src_be.sync_compute()?;
+
+        let dst_be = &self.backends[dst_rank];
+        dst_be.bind_thread();
+        let rc2 = super::dk_memcpy_h2d_async(
+            dst_ptr,
+            pbuf.as_slice().as_ptr() as *const c_void,
+            bytes,
+            dst_be.compute_stream(),
+        );
+        if rc2 != 0 {
+            bail!("copy_between_ranks H2D failed");
+        }
+        dst_be.sync_compute()
+    }
+}

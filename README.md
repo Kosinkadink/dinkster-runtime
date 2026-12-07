@@ -144,6 +144,21 @@ Benchmarked head-to-head against latest `Comfy-Org/ComfyUI` (`237920d`, `torch 2
 | `Flux.1-dev` (12B BF16) | `22,534.0 MiB` | `0 bytes` | `9.73 ms` | `863.8 ms` (`26.1 GB/s`) | `cos = 1.0`, `max_abs_diff = 0.0` |
 | `SD1.5 + AnimateDiff v2` (`mm` tracked!) | `3,848.0 MiB` | `0 bytes` | `7.37 ms` | `138.8 ms` (`27.7 GB/s`) | `cos = 1.0`, `max_abs_diff = 0.0` |
 
+### 10. Native Rust Multi-GPU Workgroup Scaling & Bit-Exact Parity (`v7` on `2x RTX PRO 6000 Blackwell` over PCIe)
+
+Zero-NCCL P2P `cuMemEnablePeerAccess` + multi-device VMM `cuMemSetAccess` + `CUgraph`-capturable 1-CTA P2P `AllReduce`, `AllToAll` Ulysses sequence parallelism, deadlock-free failure-propagating `PersistentDiffusionWorkgroup`, and whole-model / per-stage `CUgraph` `Qwen3MultiGpuEngine` (`TP` & `PP`):
+
+| Workload & Parallelism Mode | 1-GPU Baseline | 2-GPU (`2x RTX PRO 6000` PCIe) | Scaling / Throughput | Numerical Parity vs 1-GPU |
+| :--- | :---: | :---: | :---: | :---: |
+| `Wan 2.2` 14B `Window` (4-window temporal context scatter-gather) | `0.909s / step` | `0.481s / step` | `1.89x` | `cos = 1.000000`, `max_abs_diff = 1.19e-7` (`150.8 dB` SQNR) |
+| `Wan 2.2` 14B `Guidance` (Split-CFG `CFG=5.0`, per-rank hoisted `(K_ctx, V_ctx)`) | `1.354s / step` | `0.719s / step` | `1.88x` | `cos = 1.000000`, `max_abs_diff = 0.0` (bit-exact) |
+| `Flux.1-dev` `2048x2048` `Window` (4-tile `1024x1024` MultiDiffusion) | `1.095s / step` | `0.590s / step` | `1.85x` | `cos = 1.000000`, `max_abs_diff = 1.19e-7` (`149.1 dB` SQNR) |
+| `Flux.1-dev` `2048x2048` `Sequence` (`Ulysses SP=2` P2P `AllToAll`, `16,640` tok) | `1.154s / step` | `0.962s / step` | `1.20x` (PCIe) | `cos = 0.999975`, `42.95 dB` SQNR (`49.58 dB` PSNR) |
+| `Qwen3-8B` `BF16` (`16.4 GiB`) `TP=2` (per-rank whole-model `CUgraph` + 1-CTA P2P `AllReduce`) | `95.0 tok/s` (`1,556.6 GB/s`) | `130.6 tok/s` (`2,139.4 GB/s`) | `1.37x` (PCIe) | `256 / 256` greedy tokens bit-exact |
+| `Qwen3-8B` `BF16` (`16.4 GiB`) `PP=2` (`10.0 GiB/GPU` budget - exceeds 1-GPU cap!) | `95.0 tok/s` (at `48 GiB`) | `94.8 tok/s` (`18L + 18L` `CUgraph`s) | `99.8%` of full-res speed | `256 / 256` greedy tokens bit-exact (`100%`) |
+| `Qwen3-VL-8B` `INT8 ConvRot` (`8.2 GiB`) `TP=2` (whole-model `CUgraph` + 1-CTA P2P `AllReduce`) | `155.2 tok/s` (`1,271.7 GB/s`) | `198.1 tok/s` (`1,622.7 GB/s`) | `1.28x` (Py FFI: `201.3 tok/s`) | `256 / 256` greedy tokens bit-exact |
+| `Qwen3-VL-8B` `INT8 ConvRot` (`8.2 GiB`) `PP=2` (`6.0 GiB/GPU` budget - exceeds 1-GPU cap!) | `155.2 tok/s` (at `48 GiB`) | `154.7 tok/s` (`18L + 18L` `CUgraph`s) | `99.7%` of full-res speed | `256 / 256` greedy tokens bit-exact (`100%`) |
+
 Raw benchmark and parity JSON records are stored in `benches/results/`.
 
 ## Building & Running

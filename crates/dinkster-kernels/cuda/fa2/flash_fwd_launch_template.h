@@ -4,6 +4,7 @@
 
 #pragma once
 #include "namespace_config.h"
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 
@@ -61,13 +62,16 @@ DEFINE_FLASH_FORWARD_KERNEL(flash_fwd_splitkv_combine_kernel, int kBlockM, int L
 
 template<auto Kernel>
 inline void ensure_max_dynamic_smem(size_t smem_size, cudaStream_t stream) {
-    static bool attr_done = false;
-    if (!attr_done) {
+    static std::atomic<uint32_t> attr_done_mask{0};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const uint32_t bit = 1u << (dev & 31);
+    if ((attr_done_mask.load(std::memory_order_relaxed) & bit) == 0) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
             C10_CUDA_CHECK(cudaFuncSetAttribute(
                 Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-            attr_done = true;
+            attr_done_mask.fetch_or(bit, std::memory_order_relaxed);
         }
     }
 }

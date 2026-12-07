@@ -1035,6 +1035,8 @@ impl<'a> CFGGuider<'a> {
     }
 }
 
+pub mod multigpu;
+
 #[cfg(test)]
 mod tests {
     use super::*;

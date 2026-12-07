@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unordered_map>
+#include <vector>
 #include <mutex>
 
 namespace {
@@ -75,8 +76,10 @@ static void* load_dyn_symbol(void* lib, const char* sym) {
 } // namespace
 
 struct DkCudaContext {
+    int device_ordinal;
     CUdevice cu_dev;
     CUcontext cu_ctx;
+    std::vector<CUdevice> peer_devs;
     cudaStream_t compute_stream;
     cudaStream_t dma_stream;
     cublasLtHandle_t lt_handle;
@@ -106,13 +109,38 @@ struct DkCudaContext {
     std::unordered_map<PlanKey, CachedGemmPlan, PlanKeyHash> plans;
 };
 
+static thread_local CUcontext g_tls_bound_ctx = nullptr;
+
+static inline void bind_ctx(DkCudaContext* ctx) {
+    if (ctx && g_tls_bound_ctx != ctx->cu_ctx) {
+        cudaSetDevice(ctx->device_ordinal);
+        cuCtxSetCurrent(ctx->cu_ctx);
+        g_tls_bound_ctx = ctx->cu_ctx;
+    }
+}
+
 extern "C" {
 
 int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* out_mapped, uint64_t* out_handle);
 int dk_vmm_free(DkCudaContext* ctx, void* ptr, size_t mapped_bytes, uint64_t handle);
 
-int dk_cuda_init(size_t budget_bytes, DkCudaContext** out_ctx) {
-    if (!out_ctx) return -1;
+int dk_cuda_device_count() {
+    if (cuInit(0) != CUDA_SUCCESS) return 0;
+    int count = 0;
+    if (cuDeviceGetCount(&count) != CUDA_SUCCESS || count < 0) return 0;
+    return count;
+}
+
+void dk_cuda_bind_thread(DkCudaContext* ctx) {
+    bind_ctx(ctx);
+}
+
+int dk_cuda_device_ordinal(DkCudaContext* ctx) {
+    return ctx ? ctx->device_ordinal : 0;
+}
+
+int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext** out_ctx) {
+    if (!out_ctx || device_ordinal < 0) return -1;
 
     // Probe NVML before CUDA context touches the device so baseline_used is exact!
 #ifdef _WIN32
@@ -130,17 +158,36 @@ int dk_cuda_init(size_t budget_bytes, DkCudaContext** out_ctx) {
         nvml_get_mem = reinterpret_cast<NvmlGetMemFn>(load_dyn_symbol(nvml_lib, "nvmlDeviceGetMemoryInfo"));
         if (fn_init && nvml_get_mem && fn_init() == 0) {
             const char* vis = getenv("CUDA_VISIBLE_DEVICES");
-            if (vis && strncmp(vis, "GPU-", 4) == 0 && fn_uuid) {
-                char uuid_buf[128] = {0};
-                const char* comma = strchr(vis, ',');
-                size_t len = comma ? (size_t)(comma - vis) : strlen(vis);
-                if (len < sizeof(uuid_buf)) {
-                    memcpy(uuid_buf, vis, len);
-                    fn_uuid(uuid_buf, &nvml_dev);
+            if (vis && *vis) {
+                // Advance to the `device_ordinal`-th comma-separated token in CUDA_VISIBLE_DEVICES
+                const char* cur = vis;
+                int tok_idx = 0;
+                while (*cur && tok_idx < device_ordinal) {
+                    const char* c = strchr(cur, ',');
+                    if (!c) { cur = nullptr; break; }
+                    cur = c + 1;
+                    ++tok_idx;
+                }
+                if (cur && *cur) {
+                    const char* comma = strchr(cur, ',');
+                    size_t len = comma ? (size_t)(comma - cur) : strlen(cur);
+                    char tok_buf[128] = {0};
+                    if (len > 0 && len < sizeof(tok_buf)) {
+                        memcpy(tok_buf, cur, len);
+                        if (strncmp(tok_buf, "GPU-", 4) == 0 && fn_uuid) {
+                            fn_uuid(tok_buf, &nvml_dev);
+                        } else if (fn_idx) {
+                            char* endp = nullptr;
+                            long idx_val = strtol(tok_buf, &endp, 10);
+                            if (endp && *endp == '\0' && idx_val >= 0) {
+                                fn_idx((unsigned int)idx_val, &nvml_dev);
+                            }
+                        }
+                    }
                 }
             }
             if (!nvml_dev && fn_idx) {
-                fn_idx(0, &nvml_dev);
+                fn_idx((unsigned int)device_ordinal, &nvml_dev);
             }
             if (nvml_dev) {
                 NvmlMemInfo info{};
@@ -152,18 +199,20 @@ int dk_cuda_init(size_t budget_bytes, DkCudaContext** out_ctx) {
     }
 
     if (cuInit(0) != CUDA_SUCCESS) return -2;
-    if (cudaSetDevice(0) != cudaSuccess) return -3;
-    cudaFree(nullptr); // force primary context initialization
+    int dev_count = 0;
+    if (cuDeviceGetCount(&dev_count) != CUDA_SUCCESS || device_ordinal >= dev_count) return -3;
+    if (cudaSetDevice(device_ordinal) != cudaSuccess) return -3;
+    cudaFree(nullptr); // force primary context initialization on `device_ordinal`
 
     CUdevice cu_dev = 0;
     CUcontext cu_ctx = nullptr;
-    if (cuDeviceGet(&cu_dev, 0) != CUDA_SUCCESS) return -4;
-    if (cuCtxGetCurrent(&cu_ctx) != CUDA_SUCCESS || !cu_ctx) {
-        if (cuDevicePrimaryCtxRetain(&cu_ctx, cu_dev) != CUDA_SUCCESS) return -5;
-        cuCtxSetCurrent(cu_ctx);
-    }
+    if (cuDeviceGet(&cu_dev, device_ordinal) != CUDA_SUCCESS) return -4;
+    if (cuDevicePrimaryCtxRetain(&cu_ctx, cu_dev) != CUDA_SUCCESS || !cu_ctx) return -5;
+    cuCtxSetCurrent(cu_ctx);
+    g_tls_bound_ctx = cu_ctx;
 
     auto* ctx = new DkCudaContext();
+    ctx->device_ordinal = device_ordinal;
     ctx->cu_dev = cu_dev;
     ctx->cu_ctx = cu_ctx;
     ctx->nvml_lib = nvml_lib;
@@ -254,9 +303,15 @@ int dk_cuda_init(size_t budget_bytes, DkCudaContext** out_ctx) {
     return 0;
 }
 
+int dk_cuda_init(size_t budget_bytes, DkCudaContext** out_ctx) {
+    return dk_cuda_init_device(0, budget_bytes, out_ctx);
+}
+
 void dk_cuda_destroy(DkCudaContext* ctx) {
     if (!ctx) return;
-    cudaDeviceSynchronize();
+    bind_ctx(ctx);
+    cudaStreamSynchronize(ctx->compute_stream);
+    cudaStreamSynchronize(ctx->dma_stream);
     for (auto& kv : ctx->plans) {
         if (kv.second.op_desc) cublasLtMatmulDescDestroy(kv.second.op_desc);
         if (kv.second.a_desc) cublasLtMatrixLayoutDestroy(kv.second.a_desc);
@@ -269,6 +324,8 @@ void dk_cuda_destroy(DkCudaContext* ctx) {
     if (ctx->lt_handle) cublasLtDestroy(ctx->lt_handle);
     if (ctx->compute_stream) cudaStreamDestroy(ctx->compute_stream);
     if (ctx->dma_stream) cudaStreamDestroy(ctx->dma_stream);
+    if (g_tls_bound_ctx == ctx->cu_ctx) g_tls_bound_ctx = nullptr;
+    cuDevicePrimaryCtxRelease(ctx->cu_dev);
 #ifdef _WIN32
     if (ctx->dxgi_adapter3) ctx->dxgi_adapter3->Release();
     if (ctx->nvml_lib) FreeLibrary(reinterpret_cast<HMODULE>(ctx->nvml_lib));
@@ -287,6 +344,7 @@ size_t dk_cuda_nvml_delta_bytes(DkCudaContext* ctx) {
 
 size_t dk_cuda_free_hw_bytes(DkCudaContext* ctx) {
     if (!ctx) return 0;
+    bind_ctx(ctx);
     size_t free_b = 0;
     size_t total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
@@ -352,6 +410,8 @@ void* dk_cuda_compute_stream(DkCudaContext* ctx) { return reinterpret_cast<void*
 void* dk_cuda_dma_stream(DkCudaContext* ctx) { return reinterpret_cast<void*>(ctx->dma_stream); }
 
 int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* out_mapped, uint64_t* out_handle) {
+    if (!ctx) return -1;
+    bind_ctx(ctx);
     if (req_bytes == 0) req_bytes = 256;
     size_t gran = ctx->vmm_granularity;
     size_t aligned = ((req_bytes + gran - 1) / gran) * gran;
@@ -410,17 +470,33 @@ int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* o
         return -103;
     }
 
-    CUmemAccessDesc access{};
-    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    access.location.id = (int)ctx->cu_dev;
-    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    if (cuMemSetAccess(dptr, aligned, &access, 1) != CUDA_SUCCESS) {
-        cuMemUnmap(dptr, aligned);
-        cuMemRelease(handle);
-        cuMemAddressFree(dptr, aligned);
+    std::vector<CUmemAccessDesc> access_list;
+    {
         std::lock_guard<std::mutex> lk(ctx->mu);
-        ctx->allocated_bytes -= aligned;
-        return -104;
+        access_list.reserve(1 + ctx->peer_devs.size());
+        CUmemAccessDesc self_acc{};
+        self_acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        self_acc.location.id = (int)ctx->cu_dev;
+        self_acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        access_list.push_back(self_acc);
+        for (CUdevice pdev : ctx->peer_devs) {
+            CUmemAccessDesc p_acc{};
+            p_acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+            p_acc.location.id = (int)pdev;
+            p_acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            access_list.push_back(p_acc);
+        }
+    }
+    if (cuMemSetAccess(dptr, aligned, access_list.data(), access_list.size()) != CUDA_SUCCESS) {
+        // Fallback to owner-only access if a peer topology denied VMM peer mapping
+        if (cuMemSetAccess(dptr, aligned, access_list.data(), 1) != CUDA_SUCCESS) {
+            cuMemUnmap(dptr, aligned);
+            cuMemRelease(handle);
+            cuMemAddressFree(dptr, aligned);
+            std::lock_guard<std::mutex> lk(ctx->mu);
+            ctx->allocated_bytes -= aligned;
+            return -104;
+        }
     }
 
     *out_ptr = reinterpret_cast<void*>(dptr);
@@ -431,6 +507,7 @@ int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* o
 
 int dk_vmm_free(DkCudaContext* ctx, void* ptr, size_t mapped_bytes, uint64_t handle) {
     if (!ctx || !ptr || mapped_bytes == 0) return 0;
+    bind_ctx(ctx);
     CUdeviceptr dptr = reinterpret_cast<CUdeviceptr>(ptr);
     cuMemUnmap(dptr, mapped_bytes);
     cuMemRelease((CUmemGenericAllocationHandle)handle);
@@ -440,6 +517,100 @@ int dk_vmm_free(DkCudaContext* ctx, void* ptr, size_t mapped_bytes, uint64_t han
     if (ctx->allocated_bytes >= mapped_bytes) {
         ctx->allocated_bytes -= mapped_bytes;
     }
+    return 0;
+}
+
+int dk_cuda_enable_p2p_clique(DkCudaContext** ctxs, int num_ctxs, int* out_all_p2p) {
+    if (out_all_p2p) *out_all_p2p = (num_ctxs <= 1) ? 1 : 0;
+    if (!ctxs || num_ctxs <= 0) return -1;
+    if (num_ctxs == 1) return 0;
+
+    bool all_ok = true;
+    for (int i = 0; i < num_ctxs; ++i) {
+        if (!ctxs[i]) return -1;
+        bind_ctx(ctxs[i]);
+        std::vector<CUdevice> peers;
+        for (int j = 0; j < num_ctxs; ++j) {
+            if (i == j || !ctxs[j]) continue;
+            if (ctxs[i]->cu_dev == ctxs[j]->cu_dev) {
+                continue;
+            }
+            int can_access = 0;
+            if (cuDeviceCanAccessPeer(&can_access, ctxs[i]->cu_dev, ctxs[j]->cu_dev) == CUDA_SUCCESS && can_access) {
+                CUresult pe = cuCtxEnablePeerAccess(ctxs[j]->cu_ctx, 0);
+                if (pe == CUDA_SUCCESS || pe == CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED) {
+                    peers.push_back(ctxs[j]->cu_dev);
+                } else {
+                    all_ok = false;
+                }
+            } else {
+                all_ok = false;
+            }
+        }
+        std::lock_guard<std::mutex> lk(ctxs[i]->mu);
+        ctxs[i]->peer_devs = peers;
+    }
+    if (out_all_p2p) *out_all_p2p = all_ok ? 1 : 0;
+    return 0;
+}
+
+int dk_vmm_grant_peers(DkCudaContext* ctx, void* ptr, size_t mapped_bytes) {
+    if (!ctx || !ptr || mapped_bytes == 0) return 0;
+    bind_ctx(ctx);
+    std::vector<CUmemAccessDesc> access_list;
+    {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        if (ctx->peer_devs.empty()) return 0;
+        access_list.reserve(1 + ctx->peer_devs.size());
+        CUmemAccessDesc self_acc{};
+        self_acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        self_acc.location.id = (int)ctx->cu_dev;
+        self_acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        access_list.push_back(self_acc);
+        for (CUdevice pdev : ctx->peer_devs) {
+            CUmemAccessDesc p_acc{};
+            p_acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+            p_acc.location.id = (int)pdev;
+            p_acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            access_list.push_back(p_acc);
+        }
+    }
+    return (cuMemSetAccess(reinterpret_cast<CUdeviceptr>(ptr), mapped_bytes, access_list.data(), access_list.size()) == CUDA_SUCCESS) ? 0 : -1;
+}
+
+int dk_memcpy_peer_async(
+    void* dst, DkCudaContext* dst_ctx,
+    const void* src, DkCudaContext* src_ctx,
+    size_t bytes, void* stream
+) {
+    if (!dst_ctx || !src_ctx) return -1;
+    if (bytes == 0) return 0;
+    CUresult rc = cuMemcpyPeerAsync(
+        reinterpret_cast<CUdeviceptr>(dst), dst_ctx->cu_ctx,
+        reinterpret_cast<CUdeviceptr>(src), src_ctx->cu_ctx,
+        bytes,
+        reinterpret_cast<CUstream>(stream)
+    );
+    return (rc == CUDA_SUCCESS) ? 0 : -1;
+}
+
+int dk_host_alloc_mapped_portable(size_t bytes, void** out_host_ptr, void** out_dev_ptr) {
+    if (!out_host_ptr || !out_dev_ptr) return -1;
+    size_t req = (bytes > 0) ? bytes : 4096;
+    void* hp = nullptr;
+    if (cudaHostAlloc(&hp, req, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess || !hp) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+    memset(hp, 0, req);
+    void* dp = nullptr;
+    if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || !dp) {
+        cudaFreeHost(hp);
+        (void)cudaGetLastError();
+        return -2;
+    }
+    *out_host_ptr = hp;
+    *out_dev_ptr = dp;
     return 0;
 }
 
@@ -543,11 +714,21 @@ int dk_event_sync(void* ev) {
     return (cudaEventSynchronize(reinterpret_cast<cudaEvent_t>(ev)) == cudaSuccess) ? 0 : -1;
 }
 
+int dk_event_create_on_ctx(DkCudaContext* ctx, void** out_ev) {
+    if (ctx) bind_ctx(ctx);
+    cudaEvent_t ev = nullptr;
+    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) return -1;
+    *out_ev = reinterpret_cast<void*>(ev);
+    return 0;
+}
+
 int dk_graph_begin_capture(DkCudaContext* ctx) {
+    bind_ctx(ctx);
     return (cudaStreamBeginCapture(ctx->compute_stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) ? 0 : -1;
 }
 
 int dk_graph_end_capture(DkCudaContext* ctx, void** out_exec) {
+    bind_ctx(ctx);
     cudaGraph_t graph = nullptr;
     if (cudaStreamEndCapture(ctx->compute_stream, &graph) != cudaSuccess || !graph) {
         (void)cudaGetLastError();
@@ -565,6 +746,7 @@ int dk_graph_end_capture(DkCudaContext* ctx, void** out_exec) {
 }
 
 int dk_graph_launch(DkCudaContext* ctx, void* exec) {
+    bind_ctx(ctx);
     return (cudaGraphLaunch(reinterpret_cast<cudaGraphExec_t>(exec), ctx->compute_stream) == cudaSuccess) ? 0 : -1;
 }
 
@@ -578,6 +760,7 @@ static CachedGemmPlan* get_or_create_plan(
     int dtype_code, int has_bias
 ) {
     PlanKey key{M, N, K, dtype_code, has_bias};
+    bind_ctx(ctx);
     std::lock_guard<std::mutex> lk(ctx->mu);
     auto it = ctx->plans.find(key);
     if (it != ctx->plans.end()) {

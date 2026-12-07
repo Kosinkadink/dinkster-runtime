@@ -48,14 +48,17 @@ void launch_impl(int8_t *q, int8_t *k, int8_t *v, DTypeOut *o, float *q_scale,
       DTypeOut, ComputeUnit::kCudaCore, mask_mode, false, true, false, false,
       fuse_fp32_probabilities, Offset>;
 
-  static int max_smem_set = 0;
+  static int max_smem_set[16] = {0};
+  int dev = 0;
+  cudaGetDevice(&dev);
+  const int dslot = dev & 15;
   cudaError_t error = cudaSuccess;
-  if (static_cast<int>(smem_max) > max_smem_set) {
+  if (static_cast<int>(smem_max) > max_smem_set[dslot]) {
     error = cudaFuncSetAttribute(
         kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(smem_max));
     if (error == cudaSuccess) {
-      max_smem_set = static_cast<int>(smem_max);
+      max_smem_set[dslot] = static_cast<int>(smem_max);
     }
   }
   if (error != cudaSuccess) {

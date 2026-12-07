@@ -336,6 +336,7 @@ dependencies = [
  "dinkster-models",
  "dinkster-nn",
  "dinkster-safetensors",
+ "dinkster-samplers",
  "serde",
  "serde_json",
 ]
@@ -348,6 +349,7 @@ dependencies = [
  "dinkster-hal",
  "dinkster-models",
  "dinkster-nn",
+ "dinkster-samplers",
  "serde",
  "serde_json",
 ]

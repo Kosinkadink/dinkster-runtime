@@ -9,8 +9,8 @@ use anyhow::{bail, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent};
 use dinkster_models::{
     autoencoder_kl::AutoencoderKlEngine,
-    flux::FluxEngine,
-    llm::{LlmLoadOptions, LlmSamplingParams, Qwen3LlmModel},
+    flux::{FluxConditioning, FluxEngine, FluxMultiGpuEngine},
+    llm::{LlmLoadOptions, LlmParallelMode, LlmSamplingParams, Qwen3LlmModel, Qwen3MultiGpuEngine},
     ltx2::{preprocess_ltx2_text_embeds, Ltx2AvModel},
     minimax_h3::{
         refine_minimax_h3_text_embeds, H3Conditioning, H3Keyframe, H3RefBlock, H3RefKind,
@@ -20,8 +20,9 @@ use dinkster_models::{
         AnimateDiffConfig, AnimateDiffContextOptions, AnimateDiffFuseMethod, AnimateDiffSchedule,
         ConvUNetEngine,
     },
-    wan::WanEngine,
+    wan::{WanConditioning, WanEngine, WanMultiGpuEngine},
 };
+use dinkster_samplers::multigpu::MultiGpuDiffusionMode;
 use dinkster_nn::{
     adapter_hooks::{
         AdapterHookSpec, ConditioningScope, HookKeyframe, HookKeyframeGroup,
@@ -2182,3 +2183,404 @@ impl_window_plan_ffi!(
     dk_wan_set_window_plan,
     dk_wan_clear_window_plan
 );
+
+// ============================================================================
+// Multi-GPU C-ABI Entry Points (`dk_device_count`, `dk_mgpu_{llm,flux,wan}_*`)
+// ============================================================================
+
+pub struct DkMgpuLlmHandle {
+    pub engine: Qwen3MultiGpuEngine,
+}
+
+pub struct DkMgpuFluxHandle {
+    pub engine: FluxMultiGpuEngine,
+    pub window_layers: Vec<WindowPlanLayer>,
+}
+
+pub struct DkMgpuWanHandle {
+    pub engine: WanMultiGpuEngine,
+    pub window_layers: Vec<WindowPlanLayer>,
+}
+
+#[no_mangle]
+pub extern "C" fn dk_cuda_visible_device_count() -> usize {
+    CudaBackend::device_count()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_backend_create_on_device(
+    device_ordinal: usize,
+    budget_bytes: usize,
+) -> *mut DkBackendHandle {
+    match CudaBackend::new_on_device(device_ordinal, budget_bytes) {
+        Ok(backend) => Box::into_raw(Box::new(DkBackendHandle { backend })),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_llm_engine_create(
+    num_gpus: usize,
+    per_gpu_budget_bytes: usize,
+    mode_cstr: *const c_char,
+    ckpt_path: *const c_char,
+    max_seq_len: usize,
+    max_prefill_len: usize,
+) -> *mut DkMgpuLlmHandle {
+    let res = (|| -> Result<DkMgpuLlmHandle> {
+        let mode_s = if mode_cstr.is_null() {
+            "tp"
+        } else {
+            cstr_to_str(mode_cstr)?
+        };
+        let path_s = cstr_to_str(ckpt_path)?;
+        let opts = LlmLoadOptions {
+            max_seq_len: max_seq_len.max(256),
+            max_prefill_len: max_prefill_len.max(64),
+            ..Default::default()
+        };
+        let engine = Qwen3MultiGpuEngine::load(
+            num_gpus,
+            per_gpu_budget_bytes,
+            LlmParallelMode::parse(mode_s),
+            path_s,
+            &opts,
+        )?;
+        Ok(DkMgpuLlmHandle { engine })
+    })();
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_llm_engine_destroy(h: *mut DkMgpuLlmHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_llm_generate(
+    h: *mut DkMgpuLlmHandle,
+    prompt_ids_ptr: *const i32,
+    prompt_len: usize,
+    max_new_tokens: usize,
+    do_sample: i32,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+    out_ids_ptr: *mut i32,
+    out_gen_len: *mut usize,
+    out_metrics_f64: *mut f64, // [6]: [prefill_ms, decode_ms, total_ms, prefill_tps, decode_tps, eff_gbps]
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() || prompt_ids_ptr.is_null() || out_ids_ptr.is_null() {
+            bail!("Null pointer in dk_mgpu_llm_generate");
+        }
+        let prompt = std::slice::from_raw_parts(prompt_ids_ptr, prompt_len);
+        let samp = LlmSamplingParams {
+            max_new_tokens,
+            do_sample: do_sample != 0,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            stop_tokens: Vec::new(),
+            truncate_at_eos: false,
+        };
+        let r = (*h).engine.generate(prompt, &samp)?;
+        let copy_n = r.generated_ids.len().min(max_new_tokens);
+        std::ptr::copy_nonoverlapping(r.generated_ids.as_ptr(), out_ids_ptr, copy_n);
+        if !out_gen_len.is_null() {
+            *out_gen_len = copy_n;
+        }
+        if !out_metrics_f64.is_null() {
+            let m = std::slice::from_raw_parts_mut(out_metrics_f64, 6);
+            m[0] = r.prefill_ms;
+            m[1] = r.decode_ms;
+            m[2] = r.total_gen_ms;
+            m[3] = r.prefill_tok_per_s;
+            m[4] = r.decode_tok_per_s;
+            m[5] = r.effective_gb_per_s;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_flux_engine_create(
+    num_gpus: usize,
+    per_gpu_budget_bytes: usize,
+    ckpt_path: *const c_char,
+) -> *mut DkMgpuFluxHandle {
+    let res = (|| -> Result<DkMgpuFluxHandle> {
+        let path_s = cstr_to_str(ckpt_path)?;
+        let engine = FluxMultiGpuEngine::load(num_gpus, per_gpu_budget_bytes, path_s)?;
+        Ok(DkMgpuFluxHandle {
+            engine,
+            window_layers: Vec::new(),
+        })
+    })();
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_flux_engine_destroy(h: *mut DkMgpuFluxHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_flux_set_window_plan(
+    h: *mut DkMgpuFluxHandle,
+    plan_json: *const c_char,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null Flux multi-GPU handle");
+        }
+        let layers = parse_ffi_window_plan(plan_json)?;
+        (*h).window_layers = layers.clone();
+        (*h).engine.set_window_plan_layers(layers)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_flux_forward_f32(
+    h: *mut DkMgpuFluxHandle,
+    mode_cstr: *const c_char,
+    x_ptr: *const f32,
+    x_len: usize,
+    timestep: f32,
+    step_idx: usize,
+    pos_ctx_ptr: *const f32,
+    pos_ctx_len: usize,
+    pos_s_txt: usize,
+    pos_y_ptr: *const f32,
+    pos_y_len: usize,
+    guidance_val: f32,
+    has_guidance: i32,
+    neg_ctx_ptr: *const f32,
+    neg_ctx_len: usize,
+    neg_s_txt: usize,
+    neg_y_ptr: *const f32,
+    neg_y_len: usize,
+    cfg_scale: f32,
+    b: usize,
+    h_orig: usize,
+    w_orig: usize,
+    out_ptr: *mut f32,
+    out_len: usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() || x_ptr.is_null() || pos_ctx_ptr.is_null() || out_ptr.is_null() {
+            bail!("Null pointer in dk_mgpu_flux_forward_f32");
+        }
+        let mode_s = if mode_cstr.is_null() {
+            "auto"
+        } else {
+            cstr_to_str(mode_cstr)?
+        };
+        let x = std::slice::from_raw_parts(x_ptr, x_len);
+        let p_ctx = std::slice::from_raw_parts(pos_ctx_ptr, pos_ctx_len);
+        let p_y = if !pos_y_ptr.is_null() && pos_y_len > 0 {
+            Some(std::slice::from_raw_parts(pos_y_ptr, pos_y_len))
+        } else {
+            None
+        };
+        let g_opt = if has_guidance != 0 {
+            Some(guidance_val)
+        } else {
+            None
+        };
+        let pos_cond = FluxConditioning::from_f32(p_ctx, pos_s_txt, p_y, g_opt);
+        let neg_cond = if !neg_ctx_ptr.is_null() && neg_ctx_len > 0 {
+            let n_ctx = std::slice::from_raw_parts(neg_ctx_ptr, neg_ctx_len);
+            let n_y = if !neg_y_ptr.is_null() && neg_y_len > 0 {
+                Some(std::slice::from_raw_parts(neg_y_ptr, neg_y_len))
+            } else {
+                None
+            };
+            Some(FluxConditioning::from_f32(n_ctx, neg_s_txt, n_y, g_opt))
+        } else {
+            None
+        };
+
+        let out = (*h).engine.forward_step_f32(
+            MultiGpuDiffusionMode::parse(mode_s),
+            x,
+            timestep,
+            step_idx,
+            &pos_cond,
+            neg_cond.as_ref(),
+            cfg_scale,
+            &(*h).window_layers,
+            b,
+            h_orig,
+            w_orig,
+        )?;
+        if out.len() != out_len {
+            bail!("dk_mgpu_flux_forward_f32 output len {} != expected {out_len}", out.len());
+        }
+        std::ptr::copy_nonoverlapping(out.as_ptr(), out_ptr, out_len);
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_wan_engine_create(
+    num_gpus: usize,
+    per_gpu_budget_bytes: usize,
+    ckpt_path: *const c_char,
+) -> *mut DkMgpuWanHandle {
+    let res = (|| -> Result<DkMgpuWanHandle> {
+        let path_s = cstr_to_str(ckpt_path)?;
+        let engine = WanMultiGpuEngine::load(num_gpus, per_gpu_budget_bytes, path_s)?;
+        Ok(DkMgpuWanHandle {
+            engine,
+            window_layers: Vec::new(),
+        })
+    })();
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_wan_engine_destroy(h: *mut DkMgpuWanHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_wan_set_window_plan(
+    h: *mut DkMgpuWanHandle,
+    plan_json: *const c_char,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null Wan multi-GPU handle");
+        }
+        (*h).window_layers = parse_ffi_window_plan(plan_json)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_mgpu_wan_forward_f32(
+    h: *mut DkMgpuWanHandle,
+    mode_cstr: *const c_char,
+    x_ptr: *const f32,
+    x_len: usize,
+    timestep: f32,
+    step_idx: usize,
+    pos_ctx_ptr: *const f32,
+    pos_ctx_len: usize,
+    pos_s_txt: usize,
+    neg_ctx_ptr: *const f32,
+    neg_ctx_len: usize,
+    neg_s_txt: usize,
+    cfg_scale: f32,
+    b: usize,
+    f_orig: usize,
+    h_orig: usize,
+    w_orig: usize,
+    out_ptr: *mut f32,
+    out_len: usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() || x_ptr.is_null() || pos_ctx_ptr.is_null() || out_ptr.is_null() {
+            bail!("Null pointer in dk_mgpu_wan_forward_f32");
+        }
+        let mode_s = if mode_cstr.is_null() {
+            "auto"
+        } else {
+            cstr_to_str(mode_cstr)?
+        };
+        let x = std::slice::from_raw_parts(x_ptr, x_len);
+        let p_ctx = std::slice::from_raw_parts(pos_ctx_ptr, pos_ctx_len);
+        let pos_cond = WanConditioning::from_f32(p_ctx, 1, pos_s_txt, None, 0);
+        let neg_cond = if !neg_ctx_ptr.is_null() && neg_ctx_len > 0 {
+            let n_ctx = std::slice::from_raw_parts(neg_ctx_ptr, neg_ctx_len);
+            Some(WanConditioning::from_f32(n_ctx, 1, neg_s_txt, None, 0))
+        } else {
+            None
+        };
+        let out = (*h).engine.forward_step_f32(
+            MultiGpuDiffusionMode::parse(mode_s),
+            x,
+            timestep,
+            step_idx,
+            &pos_cond,
+            neg_cond.as_ref(),
+            cfg_scale,
+            &(*h).window_layers,
+            b,
+            f_orig,
+            h_orig,
+            w_orig,
+        )?;
+        if out.len() != out_len {
+            bail!("dk_mgpu_wan_forward_f32 output len {} != expected {out_len}", out.len());
+        }
+        std::ptr::copy_nonoverlapping(out.as_ptr(), out_ptr, out_len);
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}

@@ -1250,6 +1250,73 @@ extern "C" {
         dtype_code: i32,
         stream: *mut c_void,
     );
+    pub fn dk_mgpu_allreduce_1cta_bf16(
+        local_src: *const c_void,
+        residual_bf16: *const c_void,
+        out_bf16: *mut c_void,
+        ring_bases_host: *const *mut c_void,
+        local_seq_dev: *mut u64,
+        ready_flags_dev: *mut u64,
+        ack_flags_dev: *mut u64,
+        rank: i32,
+        world_size: i32,
+        slot_stride_elems: i32,
+        count: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_mgpu_system_barrier(
+        local_seq_dev: *mut u64,
+        ready_flags_dev: *mut u64,
+        rank: i32,
+        world_size: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_mgpu_reduce_peers_bf16(
+        peer_srcs_host: *const *mut c_void,
+        residual_bf16: *const c_void,
+        out_bf16: *mut c_void,
+        world_size: i32,
+        count: i64,
+        stream: *mut c_void,
+    );
+    pub fn dk_mgpu_bcast_sampled_token(
+        cur_tok_dev: *mut i32,
+        gen_ids_dev: *mut i32,
+        step_idx_dev: *mut i32,
+        cache_pos_dev: *mut i32,
+        tok_ring_dev: *mut i32,
+        local_tok_seq_dev: *mut u64,
+        tok_ready_flag_dev: *mut u64,
+        rank: i32,
+        max_steps: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_ulysses_scatter_seq_to_heads_p2p_bf16(
+        src_bf16: *const c_void,
+        src_b_stride: i64,
+        src_s_stride: i64,
+        peer_recv_bufs_host: *const *mut c_void,
+        rank: i32,
+        world_size: i32,
+        b_count: i32,
+        s_local: i32,
+        h_local: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_ulysses_scatter_heads_to_seq_p2p_bf16(
+        local_attn_bf16: *const c_void,
+        peer_out_bufs_host: *const *mut c_void,
+        dst_b_stride: i64,
+        dst_s_stride: i64,
+        rank: i32,
+        world_size: i32,
+        b_count: i32,
+        s_local: i32,
+        h_local: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1779,6 +1846,12 @@ mod cpu_stubs {
         dk_window_gather_nd(src: *const c_void, t_idxs: *const i32, h_idxs: *const i32, w_idxs: *const i32, dst: *mut c_void, outer: i32, full_t: i32, mid_c: i32, full_h: i32, full_w: i32, sub_t: i32, sub_h: i32, sub_w: i32, dtype_code: i32, stream: *mut c_void);
         dk_window_scatter_add_nd_f32(sub_src: *const c_void, t_idxs: *const i32, h_idxs: *const i32, w_idxs: *const i32, t_weights: *const f32, h_weights: *const f32, w_weights: *const f32, acc_val_f32: *mut f32, acc_w_f32: *mut f32, outer: i32, full_t: i32, mid_c: i32, full_h: i32, full_w: i32, sub_t: i32, sub_t_raw: i32, t_skip_front: i32, sub_h: i32, sub_w: i32, dtype_code: i32, stream: *mut c_void);
         dk_window_finalize_nd(acc_val_f32: *const f32, acc_w_f32: *const f32, dst: *mut c_void, outer: i32, full_t: i32, mid_c: i32, full_h: i32, full_w: i32, dtype_code: i32, stream: *mut c_void);
+        dk_mgpu_allreduce_1cta_bf16(local_src: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, ring_bases_host: *const *mut c_void, local_seq_dev: *mut u64, ready_flags_dev: *mut u64, ack_flags_dev: *mut u64, rank: i32, world_size: i32, slot_stride_elems: i32, count: i32, stream: *mut c_void);
+        dk_mgpu_system_barrier(local_seq_dev: *mut u64, ready_flags_dev: *mut u64, rank: i32, world_size: i32, stream: *mut c_void);
+        dk_mgpu_reduce_peers_bf16(peer_srcs_host: *const *mut c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, world_size: i32, count: i64, stream: *mut c_void);
+        dk_mgpu_bcast_sampled_token(cur_tok_dev: *mut i32, gen_ids_dev: *mut i32, step_idx_dev: *mut i32, cache_pos_dev: *mut i32, tok_ring_dev: *mut i32, local_tok_seq_dev: *mut u64, tok_ready_flag_dev: *mut u64, rank: i32, max_steps: i32, stream: *mut c_void);
+        dk_ulysses_scatter_seq_to_heads_p2p_bf16(src_bf16: *const c_void, src_b_stride: i64, src_s_stride: i64, peer_recv_bufs_host: *const *mut c_void, rank: i32, world_size: i32, b_count: i32, s_local: i32, h_local: i32, head_dim: i32, stream: *mut c_void);
+        dk_ulysses_scatter_heads_to_seq_p2p_bf16(local_attn_bf16: *const c_void, peer_out_bufs_host: *const *mut c_void, dst_b_stride: i64, dst_s_stride: i64, rank: i32, world_size: i32, b_count: i32, s_local: i32, h_local: i32, head_dim: i32, stream: *mut c_void);
         ck_int8_sdpa_strided(q: *const c_void, q_stride_b: usize, q_stride_s: usize, q_stride_h: usize, k: *const c_void, k_stride_b: usize, k_stride_s: usize, k_stride_h: usize, v: *const c_void, v_stride_b: usize, v_stride_s: usize, v_stride_h: usize, out: *mut c_void, o_stride_b: usize, o_stride_s: usize, o_stride_h: usize, scratch: *mut u8, b: usize, lq: usize, lk: usize, h_q: usize, h_kv: usize, head_dim: usize, dtype_code: i32, stream: *mut c_void);
     }
     pub fn sol_attn_workspace_bytes(_batch: usize, _seq_len: usize, _key_len: usize, _num_heads: usize, _n_tok: usize) -> (usize, usize) {

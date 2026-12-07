@@ -3205,14 +3205,17 @@ void dk_bf16_gemv_fused(
     const size_t smem_bytes = ((size_t)K * sizeof(__nv_bfloat16) + 15) & ~size_t(15);
     cudaStream_t cu_s = (cudaStream_t)stream;
 
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int dslot = dev & 15;
     auto launch = [&](auto kernel, auto tag) {
         (void)tag;
-        static size_t max_smem = 48 * 1024;
-        if (smem_bytes > max_smem) {
+        static size_t max_smem[16] = {0};
+        if (smem_bytes > 48 * 1024 && smem_bytes > max_smem[dslot]) {
             cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
             if (cudaStreamIsCapturing(cu_s, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
                 cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes);
-                max_smem = smem_bytes;
+                max_smem[dslot] = smem_bytes;
             }
         }
         kernel<<<blocks, WARPS * 32, smem_bytes, cu_s>>>(
@@ -5207,6 +5210,388 @@ void dk_window_finalize_nd(
             acc_val_f32, acc_w_f32, (float*)dst, outer, full_t, mid_c, full_h, full_w
         );
     }
+}
+
+} // extern "C"
+
+// ============================================================================
+// Multi-GPU P2P & Mapped-Memory Collectives (`CUgraph`-Capturable) + Ulysses AllToAll
+// ============================================================================
+
+namespace {
+
+constexpr int MGPU_RING_SLOTS = 8;
+constexpr int MGPU_FLAG_STRIDE = 16; // 16 * 8 = 128-byte cache-line isolation per rank
+
+struct MgpuPeerPtrs8 {
+    void* p[8];
+};
+
+// Single-CTA (`512` threads) `CUgraph`-capturable AllReduce-Sum (+ optional Residual) for `count <= 32768` BF16 elements!
+// Copies `local_src[0..count]` into `ring_bases[rank][slot]`, executes a system-scope acquire/release barrier
+// with 8-slot backpressure, and reduces `ring_bases[0..world_size][slot]` (+ `residual_bf16`) -> `out_bf16`.
+__global__ void mgpu_allreduce_1cta_bf16_kernel(
+    const __nv_bfloat16* __restrict__ local_src,
+    const __nv_bfloat16* __restrict__ residual_bf16,
+    __nv_bfloat16* __restrict__ out_bf16,
+    MgpuPeerPtrs8 ring_bases,
+    uint64_t* __restrict__ local_seq_dev,
+    volatile uint64_t* __restrict__ ready_flags,
+    volatile uint64_t* __restrict__ ack_flags,
+    int rank,
+    int world_size,
+    int slot_stride_elems,
+    int count
+) {
+    __shared__ uint64_t s_seq;
+    __shared__ int s_slot;
+
+    if (threadIdx.x == 0) {
+        uint64_t seq = (*local_seq_dev) + 1ULL;
+        *local_seq_dev = seq;
+        // Wait if any peer is still reading this ring slot from 8 steps ago
+        if (seq > (uint64_t)MGPU_RING_SLOTS) {
+            uint64_t need_ack = seq - (uint64_t)MGPU_RING_SLOTS;
+            for (int p = 0; p < world_size; ++p) {
+                while (ack_flags[p * MGPU_FLAG_STRIDE] < need_ack) {
+                    __nanosleep(32);
+                }
+            }
+        }
+        s_seq = seq;
+        s_slot = (int)(seq & (uint64_t)(MGPU_RING_SLOTS - 1));
+    }
+    __syncthreads();
+
+    const int slot = s_slot;
+    const size_t slot_off = (size_t)slot * (size_t)slot_stride_elems;
+    __nv_bfloat16* my_ring = reinterpret_cast<__nv_bfloat16*>(ring_bases.p[rank]) + slot_off;
+
+    // Vectorized copy of `local_src` into `my_ring`
+    const int vec_n = count >> 3; // 8x bf16 per uint4
+    const uint4* src_u4 = reinterpret_cast<const uint4*>(local_src);
+    uint4* dst_u4 = reinterpret_cast<uint4*>(my_ring);
+    for (int vi = threadIdx.x; vi < vec_n; vi += blockDim.x) {
+        dst_u4[vi] = src_u4[vi];
+    }
+    for (int i = (vec_n << 3) + threadIdx.x; i < count; i += blockDim.x) {
+        my_ring[i] = local_src[i];
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        const uint64_t seq = s_seq;
+        ready_flags[rank * MGPU_FLAG_STRIDE] = seq;
+        for (int p = 0; p < world_size; ++p) {
+            while (ready_flags[p * MGPU_FLAG_STRIDE] < seq) {
+                __nanosleep(32);
+            }
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+
+    // Sum across all `world_size` ranks in FP32 + optional `residual_bf16`
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        float acc = residual_bf16 ? __bfloat162float(residual_bf16[i]) : 0.0f;
+        for (int p = 0; p < world_size; ++p) {
+            const __nv_bfloat16* pr = reinterpret_cast<const __nv_bfloat16*>(ring_bases.p[p]) + slot_off;
+            acc += __bfloat162float(pr[i]);
+        }
+        out_bf16[i] = __float2bfloat16(acc);
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        ack_flags[rank * MGPU_FLAG_STRIDE] = s_seq;
+    }
+}
+
+// Standalone system-fence cross-GPU barrier (`1 CTA, 1 thread`, `CUgraph`-capturable) for multi-CTA collectives!
+__global__ void mgpu_system_barrier_kernel(
+    uint64_t* __restrict__ local_seq_dev,
+    volatile uint64_t* __restrict__ ready_flags,
+    int rank,
+    int world_size
+) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        __threadfence_system();
+        uint64_t seq = (*local_seq_dev) + 1ULL;
+        *local_seq_dev = seq;
+        ready_flags[rank * MGPU_FLAG_STRIDE] = seq;
+        for (int p = 0; p < world_size; ++p) {
+            while (ready_flags[p * MGPU_FLAG_STRIDE] < seq) {
+                __nanosleep(32);
+            }
+        }
+        __threadfence_system();
+    }
+}
+
+// Multi-CTA elementwise FP32 AllReduce sum across `world_size` peer/mapped buffers (+ optional `residual_bf16`).
+__global__ void mgpu_reduce_peers_bf16_kernel(
+    MgpuPeerPtrs8 peer_srcs,
+    const __nv_bfloat16* __restrict__ residual_bf16,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int world_size,
+    int64_t count
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    float acc = residual_bf16 ? __bfloat162float(residual_bf16[idx]) : 0.0f;
+    for (int p = 0; p < world_size; ++p) {
+        const __nv_bfloat16* src = reinterpret_cast<const __nv_bfloat16*>(peer_srcs.p[p]);
+        acc += __bfloat162float(src[idx]);
+    }
+    out_bf16[idx] = __float2bfloat16(acc);
+}
+
+// `CUgraph`-capturable TP token broadcast: Rank 0 publishes `*cur_tok_dev` into `tok_ring[slot]`;
+// Ranks `1..world_size-1` wait and update `*cur_tok_dev`, `gen_ids_dev[*step_idx_dev]`, `*step_idx_dev`, and `*cache_pos_dev`!
+__global__ void mgpu_bcast_sampled_token_kernel(
+    int32_t* __restrict__ cur_tok_dev,
+    int32_t* __restrict__ gen_ids_dev,
+    int32_t* __restrict__ step_idx_dev,
+    int32_t* __restrict__ cache_pos_dev,
+    volatile int32_t* __restrict__ tok_ring,
+    uint64_t* __restrict__ local_tok_seq_dev,
+    volatile uint64_t* __restrict__ tok_ready_flag,
+    int rank,
+    int max_steps
+) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    uint64_t seq = (*local_tok_seq_dev) + 1ULL;
+    *local_tok_seq_dev = seq;
+    int slot = (int)(seq & (uint64_t)(MGPU_RING_SLOTS - 1));
+    if (rank == 0) {
+        tok_ring[slot] = *cur_tok_dev;
+        __threadfence_system();
+        *tok_ready_flag = seq;
+    } else {
+        while (*tok_ready_flag < seq) {
+            __nanosleep(32);
+        }
+        __threadfence_system();
+        int32_t chosen = tok_ring[slot];
+        *cur_tok_dev = chosen;
+        int32_t step = *step_idx_dev;
+        if (step >= 0 && step < max_steps) {
+            gen_ids_dev[step] = chosen;
+        }
+        *step_idx_dev = step + 1;
+        *cache_pos_dev = *cache_pos_dev + 1;
+    }
+}
+
+// Ulysses Forward AllToAll P2P Scatter:
+// Reads local `[B, S_local, H_total, D]` (with optional input `src_s_stride` e.g. `3 * H_total * D` directly from fused QKV!)
+// and writes each head partition `p in 0..P` directly into peer `p`'s receive buffer `[B, S_total, H_local, D]`
+// at `s_dst = rank * S_local + s_local`! Zero intermediate transpose buffers!
+__global__ void ulysses_scatter_seq_to_heads_p2p_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src_bf16,
+    int64_t src_b_stride,
+    int64_t src_s_stride,
+    MgpuPeerPtrs8 peer_recv_bufs,
+    int rank,
+    int world_size,
+    int b_count,
+    int s_local,
+    int h_local,
+    int head_dim
+) {
+    const int h_total = world_size * h_local;
+    const int s_total = world_size * s_local;
+    const int hd_local = h_local * head_dim;
+    const int64_t total = (int64_t)b_count * s_local * h_total * head_dim;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int d = (int)(idx % head_dim);
+    int64_t t1 = idx / head_dim;
+    int h = (int)(t1 % h_total);
+    int64_t t2 = t1 / h_total;
+    int sl = (int)(t2 % s_local);
+    int b = (int)(t2 / s_local);
+
+    int dst_peer = h / h_local;
+    int hl = h % h_local;
+    int s_global = rank * s_local + sl;
+
+    const int64_t src_off = (int64_t)b * src_b_stride + (int64_t)sl * src_s_stride + (int64_t)h * head_dim + d;
+    const int64_t dst_off = (((int64_t)b * s_total + s_global) * hd_local) + (int64_t)hl * head_dim + d;
+    __nv_bfloat16* peer_dst = reinterpret_cast<__nv_bfloat16*>(peer_recv_bufs.p[dst_peer]);
+    peer_dst[dst_off] = src_bf16[src_off];
+}
+
+// Ulysses Reverse AllToAll P2P Scatter:
+// Reads local attention output `[B, S_total, H_local, D]` and scatters each sequence slice `p in 0..P`
+// directly into peer `p`'s output buffer `[B, S_local, H_total, D]` at `h_dst = rank * H_local + h_local`!
+__global__ void ulysses_scatter_heads_to_seq_p2p_bf16_kernel(
+    const __nv_bfloat16* __restrict__ local_attn_bf16,
+    MgpuPeerPtrs8 peer_out_bufs,
+    int64_t dst_b_stride,
+    int64_t dst_s_stride,
+    int rank,
+    int world_size,
+    int b_count,
+    int s_local,
+    int h_local,
+    int head_dim
+) {
+    const int s_total = world_size * s_local;
+    const int hd_local = h_local * head_dim;
+    const int64_t total = (int64_t)b_count * s_total * hd_local;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int d = (int)(idx % head_dim);
+    int64_t t1 = idx / head_dim;
+    int hl = (int)(t1 % h_local);
+    int64_t t2 = t1 / h_local;
+    int sg = (int)(t2 % s_total);
+    int b = (int)(t2 / s_total);
+
+    int dst_peer = sg / s_local;
+    int sl = sg % s_local;
+    int h_global = rank * h_local + hl;
+
+    const int64_t dst_off = (int64_t)b * dst_b_stride + (int64_t)sl * dst_s_stride + (int64_t)h_global * head_dim + d;
+    __nv_bfloat16* peer_dst = reinterpret_cast<__nv_bfloat16*>(peer_out_bufs.p[dst_peer]);
+    peer_dst[dst_off] = local_attn_bf16[idx];
+}
+
+} // namespace
+
+extern "C" {
+
+void dk_mgpu_allreduce_1cta_bf16(
+    const void* local_src,
+    const void* residual_bf16,
+    void* out_bf16,
+    void* const* ring_bases_host,
+    uint64_t* local_seq_dev,
+    uint64_t* ready_flags_dev,
+    uint64_t* ack_flags_dev,
+    int rank,
+    int world_size,
+    int slot_stride_elems,
+    int count,
+    void* stream
+) {
+    if (count <= 0 || world_size <= 0 || world_size > 8) return;
+    MgpuPeerPtrs8 ptrs{};
+    for (int i = 0; i < world_size; ++i) ptrs.p[i] = ring_bases_host[i];
+    mgpu_allreduce_1cta_bf16_kernel<<<1, 512, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)local_src,
+        (const __nv_bfloat16*)residual_bf16,
+        (__nv_bfloat16*)out_bf16,
+        ptrs,
+        local_seq_dev,
+        ready_flags_dev,
+        ack_flags_dev,
+        rank,
+        world_size,
+        slot_stride_elems,
+        count
+    );
+}
+
+void dk_mgpu_system_barrier(
+    uint64_t* local_seq_dev,
+    uint64_t* ready_flags_dev,
+    int rank,
+    int world_size,
+    void* stream
+) {
+    if (world_size <= 1) return;
+    mgpu_system_barrier_kernel<<<1, 32, 0, (cudaStream_t)stream>>>(
+        local_seq_dev, ready_flags_dev, rank, world_size
+    );
+}
+
+void dk_mgpu_reduce_peers_bf16(
+    void* const* peer_srcs_host,
+    const void* residual_bf16,
+    void* out_bf16,
+    int world_size,
+    int64_t count,
+    void* stream
+) {
+    if (count <= 0 || world_size <= 0 || world_size > 8) return;
+    MgpuPeerPtrs8 ptrs{};
+    for (int i = 0; i < world_size; ++i) ptrs.p[i] = peer_srcs_host[i];
+    unsigned int blocks = (unsigned int)((count + 255) / 256);
+    mgpu_reduce_peers_bf16_kernel<<<blocks, 256, 0, (cudaStream_t)stream>>>(
+        ptrs, (const __nv_bfloat16*)residual_bf16, (__nv_bfloat16*)out_bf16, world_size, count
+    );
+}
+
+void dk_mgpu_bcast_sampled_token(
+    int32_t* cur_tok_dev,
+    int32_t* gen_ids_dev,
+    int32_t* step_idx_dev,
+    int32_t* cache_pos_dev,
+    int32_t* tok_ring_dev,
+    uint64_t* local_tok_seq_dev,
+    uint64_t* tok_ready_flag_dev,
+    int rank,
+    int max_steps,
+    void* stream
+) {
+    mgpu_bcast_sampled_token_kernel<<<1, 32, 0, (cudaStream_t)stream>>>(
+        cur_tok_dev, gen_ids_dev, step_idx_dev, cache_pos_dev,
+        tok_ring_dev, local_tok_seq_dev, tok_ready_flag_dev, rank, max_steps
+    );
+}
+
+void dk_ulysses_scatter_seq_to_heads_p2p_bf16(
+    const void* src_bf16,
+    int64_t src_b_stride,
+    int64_t src_s_stride,
+    void* const* peer_recv_bufs_host,
+    int rank,
+    int world_size,
+    int b_count,
+    int s_local,
+    int h_local,
+    int head_dim,
+    void* stream
+) {
+    int64_t total = (int64_t)b_count * s_local * (world_size * h_local) * head_dim;
+    if (total <= 0 || world_size <= 0 || world_size > 8) return;
+    MgpuPeerPtrs8 ptrs{};
+    for (int i = 0; i < world_size; ++i) ptrs.p[i] = peer_recv_bufs_host[i];
+    unsigned int blocks = (unsigned int)((total + 255) / 256);
+    ulysses_scatter_seq_to_heads_p2p_bf16_kernel<<<blocks, 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)src_bf16, src_b_stride, src_s_stride, ptrs,
+        rank, world_size, b_count, s_local, h_local, head_dim
+    );
+}
+
+void dk_ulysses_scatter_heads_to_seq_p2p_bf16(
+    const void* local_attn_bf16,
+    void* const* peer_out_bufs_host,
+    int64_t dst_b_stride,
+    int64_t dst_s_stride,
+    int rank,
+    int world_size,
+    int b_count,
+    int s_local,
+    int h_local,
+    int head_dim,
+    void* stream
+) {
+    int64_t total = (int64_t)b_count * (world_size * s_local) * h_local * head_dim;
+    if (total <= 0 || world_size <= 0 || world_size > 8) return;
+    MgpuPeerPtrs8 ptrs{};
+    for (int i = 0; i < world_size; ++i) ptrs.p[i] = peer_out_bufs_host[i];
+    unsigned int blocks = (unsigned int)((total + 255) / 256);
+    ulysses_scatter_heads_to_seq_p2p_bf16_kernel<<<blocks, 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)local_attn_bf16, ptrs, dst_b_stride, dst_s_stride,
+        rank, world_size, b_count, s_local, h_local, head_dim
+    );
 }
 
 } // extern "C"

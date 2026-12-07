@@ -2571,18 +2571,24 @@ void launch_quantize_int8_rowwise_convrot64_kernel(
                 const int groups_in_flight = kBt / 64;
                 const size_t smem_bytes =
                     (static_cast<size_t>(num_cols) + groups_in_flight * 2 * comfy::kConvRotGroup) * sizeof(float);
-                static int max_smem_set = 0;
-                if (static_cast<int>(smem_bytes) > max_smem_set) {
-                    cudaError_t attr_err = cudaFuncSetAttribute(
-                        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                        static_cast<int>(smem_bytes));
-                    if (attr_err != cudaSuccess) {
-                        throw std::runtime_error(
-                            std::string("convrot64 fused kernel shared memory request (") +
-                            std::to_string(smem_bytes) + " bytes) failed: " +
-                            cudaGetErrorString(attr_err));
+                static int max_smem_set[16] = {0};
+                int dev = 0;
+                cudaGetDevice(&dev);
+                const int dslot = dev & 15;
+                if (static_cast<int>(smem_bytes) > max_smem_set[dslot]) {
+                    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+                        cudaError_t attr_err = cudaFuncSetAttribute(
+                            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                            static_cast<int>(smem_bytes));
+                        if (attr_err != cudaSuccess) {
+                            throw std::runtime_error(
+                                std::string("convrot64 fused kernel shared memory request (") +
+                                std::to_string(smem_bytes) + " bytes) failed: " +
+                                cudaGetErrorString(attr_err));
+                        }
+                        max_smem_set[dslot] = static_cast<int>(smem_bytes);
                     }
-                    max_smem_set = static_cast<int>(smem_bytes);
                 }
                 kernel<<<static_cast<unsigned int>(num_rows), kBt, smem_bytes, stream>>>(
                     static_cast<const InputType*>(input),
@@ -2933,8 +2939,11 @@ void launch_int8_gemv_convrot_fused_kernel(
             // Distinct `act_tag` per activation template so each specialization tracks its own `max_smem_set` (CUgraph-safe!).
             auto launch = [&](auto kernel, auto act_tag) {
                 (void)act_tag;
-                static int max_smem_set = 48 * 1024;
-                if (static_cast<int>(smem_bytes) > max_smem_set) {
+                static int max_smem_set[16] = {0};
+                int dev = 0;
+                cudaGetDevice(&dev);
+                const int dslot = dev & 15;
+                if (static_cast<int>(smem_bytes) > 48 * 1024 && static_cast<int>(smem_bytes) > max_smem_set[dslot]) {
                     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
                     if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
                         cudaError_t attr_err = cudaFuncSetAttribute(
@@ -2944,7 +2953,7 @@ void launch_int8_gemv_convrot_fused_kernel(
                                 std::string("int8 fused convrot GEMV shared memory request (") +
                                 std::to_string(smem_bytes) + " bytes) failed: " + cudaGetErrorString(attr_err));
                         }
-                        max_smem_set = static_cast<int>(smem_bytes);
+                        max_smem_set[dslot] = static_cast<int>(smem_bytes);
                     }
                 }
                 kernel<<<blocks, comfy::kFusedGemvThreads, smem_bytes, stream>>>(

@@ -5,8 +5,8 @@ use clap::{Args, Parser, Subcommand};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
 use dinkster_models::{
     autoencoder_kl::AutoencoderKlEngine,
-    flux::FluxEngine,
-    llm::{LlmLoadOptions, LlmSamplingParams, Qwen3LlmModel},
+    flux::{FluxConditioning, FluxEngine, FluxMultiGpuEngine},
+    llm::{LlmLoadOptions, LlmParallelMode, LlmSamplingParams, Qwen3LlmModel, Qwen3MultiGpuEngine},
     ltx2::{sample_ltx2_av_with_options, Ltx2SampleOptions},
     minimax_audio_vae::decode_minimax_audio_vae,
     minimax_h3::{sample_minimax_h3_with_options, H3SampleOptions},
@@ -16,8 +16,10 @@ use dinkster_models::{
         AnimateDiffConfig, AnimateDiffContextOptions, AnimateDiffFuseMethod, AnimateDiffSchedule,
         ConvUNetEngine,
     },
-    wan::WanEngine,
+    wan::{WanConditioning, WanEngine, WanMultiGpuEngine},
 };
+use dinkster_nn::window_plan::WindowPlanLayer;
+use dinkster_samplers::multigpu::MultiGpuDiffusionMode;
 use dinkster_nn::runtime_ext::{
     AttentionConfig, ContextFuseKind, ContextScheduleKind, ContextWindowConfig, DenseAttentionKind,
     SinkConditioning, SolSparseConfig, StepCacheConfig, StepCacheKind,
@@ -341,6 +343,23 @@ enum Commands {
         lat_w: usize,
         #[arg(long, default_value_t = 256)]
         s_txt: usize,
+        #[arg(long)]
+        out_json: PathBuf,
+    },
+    /// Runs the 1-GPU vs 2-GPU Multi-GPU scaling & numerical parity suite (`LLM TP/PP`, `Flux Window & Ulysses`, `Wan Guidance & Window`).
+    BenchMultigpu {
+        #[arg(long, default_value_t = 2)]
+        num_gpus: usize,
+        #[arg(long, default_value_t = 48.0)]
+        per_gpu_budget_gib: f64,
+        #[arg(long)]
+        llm_bf16_ckpt: Option<PathBuf>,
+        #[arg(long)]
+        llm_int8_ckpt: Option<PathBuf>,
+        #[arg(long)]
+        flux_ckpt: Option<PathBuf>,
+        #[arg(long)]
+        wan_ckpt: Option<PathBuf>,
         #[arg(long)]
         out_json: PathBuf,
     },
@@ -2063,5 +2082,540 @@ fn main() -> Result<()> {
             s_txt,
             &out_json,
         ),
+        Commands::BenchMultigpu {
+            num_gpus,
+            per_gpu_budget_gib,
+            llm_bf16_ckpt,
+            llm_int8_ckpt,
+            flux_ckpt,
+            wan_ckpt,
+            out_json,
+        } => run_bench_multigpu(
+            num_gpus,
+            per_gpu_budget_gib,
+            llm_bf16_ckpt.as_deref(),
+            llm_int8_ckpt.as_deref(),
+            flux_ckpt.as_deref(),
+            wan_ckpt.as_deref(),
+            &out_json,
+        ),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bench_multigpu(
+    num_gpus: usize,
+    per_gpu_budget_gib: f64,
+    llm_bf16_ckpt: Option<&Path>,
+    llm_int8_ckpt: Option<&Path>,
+    flux_ckpt: Option<&Path>,
+    wan_ckpt: Option<&Path>,
+    out_json: &Path,
+) -> Result<()> {
+    let visible = CudaBackend::device_count();
+    if visible < num_gpus {
+        bail!("bench-multigpu requires {num_gpus} visible GPUs, got {visible}");
+    }
+    let budget_bytes = (per_gpu_budget_gib * (1024.0 * 1024.0 * 1024.0)) as usize;
+    let models_dir = Path::new(DEFAULT_MODELS);
+
+    let bf16_llm_p = llm_bf16_ckpt
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| models_dir.join("text_encoders/qwen_3_8b.safetensors"));
+    let int8_llm_p = llm_int8_ckpt
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| models_dir.join("text_encoders/qwen3vl_8b_int8_convrot.safetensors"));
+    let flux_p = flux_ckpt
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| models_dir.join("diffusion_models/flux1-dev.safetensors"));
+    let wan_p = wan_ckpt.map(Path::to_path_buf).unwrap_or_else(|| {
+        let p14 = models_dir.join("diffusion_models/wan2.2_t2v_high_noise_14B_fp16.safetensors");
+        if p14.exists() {
+            p14
+        } else {
+            models_dir.join("diffusion_models/wan2.2_ti2v_5B_fp16.safetensors")
+        }
+    });
+
+    let mut report = serde_json::Map::new();
+    report.insert("visible_gpus".into(), json!(visible));
+    report.insert("num_gpus".into(), json!(num_gpus));
+    report.insert("per_gpu_budget_gib".into(), json!(per_gpu_budget_gib));
+
+    // Deterministic synthetic helper
+    let det_f32 = |n: usize, seed: u64, scale: f32| -> Vec<f32> {
+        let mut s = seed ^ 0x9e37_79b9_7f4a_7c15u64;
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let u = ((s & 0x00FF_FFFF) as f32) / 16_777_215.0;
+            v.push((u * 2.0 - 1.0) * scale);
+        }
+        v
+    };
+
+    // ========================================================================
+    // 1. LLM Tensor Parallel (`TP=2`) & Pipeline Parallel (`PP=2`) vs `1 GPU`
+    // ========================================================================
+    let mut llm_results = serde_json::Map::new();
+    for (tag, ckpt) in [("qwen3_8b_bf16", &bf16_llm_p), ("qwen3vl_8b_int8", &int8_llm_p)] {
+        if !ckpt.exists() {
+            continue;
+        }
+        println!("[bench-multigpu] Running LLM {tag} ({}) ...", ckpt.display());
+        let opts = LlmLoadOptions {
+            max_seq_len: 1024,
+            max_prefill_len: 256,
+            ..Default::default()
+        };
+        let prompt: Vec<i32> = (0..128).map(|i| 100 + ((i * 17) % 4000) as i32).collect();
+        let samp = LlmSamplingParams {
+            max_new_tokens: 256,
+            do_sample: false,
+            ..Default::default()
+        };
+
+        // 1a. 1-GPU baseline
+        let (r1_tps, r1_gbps, r1_prefill_ms, r1_ids) = {
+            let be0 = CudaBackend::new_on_device(0, budget_bytes)?;
+            let mut m1 = Qwen3LlmModel::load(&be0, ckpt, &opts)?;
+            let _ = m1.generate(&prompt, &samp)?; // warmup + CUgraph capture
+            let r1 = m1.generate(&prompt, &samp)?;
+            let r2 = m1.generate(&prompt, &samp)?;
+            let best_tps = r1.decode_tok_per_s.max(r2.decode_tok_per_s);
+            let best_gbps = r1.effective_gb_per_s.max(r2.effective_gb_per_s);
+            (best_tps, best_gbps, r2.prefill_ms, r2.generated_ids)
+        };
+
+        // 1b. Multi-GPU Tensor Parallel (`TP = num_gpus`)
+        let (tp_tps, tp_gbps, tp_prefill_ms, tp_graph, tp_ids, tp_load_s) = {
+            let mut mtp = Qwen3MultiGpuEngine::load(
+                num_gpus,
+                budget_bytes,
+                LlmParallelMode::TensorParallel,
+                ckpt,
+                &opts,
+            )?;
+            let _ = mtp.generate(&prompt, &samp)?; // warmup + per-rank CUgraph capture
+            let r1 = mtp.generate(&prompt, &samp)?;
+            let r2 = mtp.generate(&prompt, &samp)?;
+            (
+                r1.decode_tok_per_s.max(r2.decode_tok_per_s),
+                r1.effective_gb_per_s.max(r2.effective_gb_per_s),
+                r2.prefill_ms,
+                r2.whole_model_cuda_graph,
+                r2.generated_ids,
+                mtp.load_seconds(),
+            )
+        };
+
+        // 1c. Multi-GPU Pipeline Parallel (`PP = num_gpus`) under tight half-model VRAM budget!
+        let pp_tight_budget = if tag.contains("bf16") {
+            10usize << 30 // 10 GiB/GPU fits 16 GB BF16 8B model 100% resident across 2 GPUs!
+        } else {
+            6usize << 30 // 6 GiB/GPU fits 8.5 GB INT8 8B model 100% resident across 2 GPUs!
+        };
+        let (pp_tps, pp_prefill_ms, pp_graph, pp_ids, pp_res_layers) = {
+            let mut mpp = Qwen3MultiGpuEngine::load(
+                num_gpus,
+                pp_tight_budget,
+                LlmParallelMode::PipelineParallel,
+                ckpt,
+                &opts,
+            )?;
+            let _ = mpp.generate(&prompt, &samp)?;
+            let r2 = mpp.generate(&prompt, &samp)?;
+            (
+                r2.decode_tok_per_s,
+                r2.prefill_ms,
+                r2.whole_model_cuda_graph,
+                r2.generated_ids,
+                r2.num_resident_layers,
+            )
+        };
+
+        let tp_exact_prefix = r1_ids
+            .iter()
+            .zip(tp_ids.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let pp_exact_match = r1_ids == pp_ids;
+        println!(
+            "  [{tag}] 1-GPU: {r1_tps:.1} tok/s ({r1_gbps:.1} GB/s) | TP={num_gpus}: {tp_tps:.1} tok/s ({tp_gbps:.1} GB/s, {:.2}x, exact_prefix={tp_exact_prefix}/256) | PP={num_gpus} ({:.1} GiB/GPU): {pp_tps:.1} tok/s (exact_match={pp_exact_match})",
+            tp_tps / r1_tps,
+            pp_tight_budget as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
+
+        llm_results.insert(
+            tag.into(),
+            json!({
+                "single_gpu_decode_tok_per_s": r1_tps,
+                "single_gpu_effective_gb_per_s": r1_gbps,
+                "single_gpu_prefill_ms": r1_prefill_ms,
+                "tp_num_gpus": num_gpus,
+                "tp_load_s": tp_load_s,
+                "tp_decode_tok_per_s": tp_tps,
+                "tp_effective_gb_per_s": tp_gbps,
+                "tp_prefill_ms": tp_prefill_ms,
+                "tp_decode_speedup": tp_tps / r1_tps,
+                "tp_prefill_speedup": r1_prefill_ms / tp_prefill_ms,
+                "tp_whole_model_cuda_graph": tp_graph,
+                "tp_greedy_exact_prefix_tokens": tp_exact_prefix,
+                "pp_num_gpus": num_gpus,
+                "pp_per_gpu_budget_gib": pp_tight_budget as f64 / (1024.0 * 1024.0 * 1024.0),
+                "pp_decode_tok_per_s": pp_tps,
+                "pp_prefill_ms": pp_prefill_ms,
+                "pp_whole_stage_cuda_graph": pp_graph,
+                "pp_total_resident_layers": pp_res_layers,
+                "pp_greedy_exact_100pct_match": pp_exact_match,
+            }),
+        );
+    }
+    report.insert("llm".into(), serde_json::Value::Object(llm_results));
+
+    // ========================================================================
+    // 2. Flux.1-dev 2048x2048 (`256x256` latent):
+    //    (a) `Window` Mode (4-tile MultiDiffusion scatter-gather across 2 GPUs vs 1 GPU)
+    //    (b) `Sequence` Mode (Ulysses 2-rank P2P `AllToAll` untiled 16,640-token global attention vs 1 GPU!)
+    // ========================================================================
+    if flux_p.exists() {
+        println!(
+            "[bench-multigpu] Running Flux.1-dev 2048x2048 Window & Ulysses Sequence ({}) ...",
+            flux_p.display()
+        );
+        let h_lat = 256usize;
+        let w_lat = 256usize;
+        let s_txt = 256usize;
+        let x_in = det_f32(16 * h_lat * w_lat, 101, 1.0);
+        let ctx_f32 = det_f32(s_txt * 4096, 202, 0.25);
+        let y_f32 = det_f32(768, 303, 0.25);
+        let tile_layer = WindowPlanLayer::spatial_multidiffusion(
+            144,
+            144,
+            32,
+            32,
+            ContextFuseKind::Pyramid,
+        );
+
+        let (s1_win_s, s1_win_out, s1_global_s, s1_global_out) = {
+            let be0 = CudaBackend::new_on_device(0, budget_bytes)?;
+            let mut f1 = FluxEngine::load(&be0, &flux_p)?;
+
+            // Single-GPU 2048x2048 4-tile MultiDiffusion
+            f1.set_window_plan_layers(vec![tile_layer.clone()]);
+            let _ = f1.forward_host_f32(
+                &x_in,
+                &[0.75],
+                &ctx_f32,
+                s_txt,
+                Some(&y_f32),
+                Some(&[3.5]),
+                1,
+                h_lat,
+                w_lat,
+            )?;
+            let tw0 = Instant::now();
+            let w_out = f1.forward_host_f32(
+                &x_in,
+                &[0.75],
+                &ctx_f32,
+                s_txt,
+                Some(&y_f32),
+                Some(&[3.5]),
+                1,
+                h_lat,
+                w_lat,
+            )?;
+            let win_s = tw0.elapsed().as_secs_f64();
+
+            // Single-GPU 2048x2048 UNTIlED global 16,640-token attention!
+            f1.clear_window_plan();
+            let _ = f1.forward_host_f32(
+                &x_in,
+                &[0.75],
+                &ctx_f32,
+                s_txt,
+                Some(&y_f32),
+                Some(&[3.5]),
+                1,
+                h_lat,
+                w_lat,
+            )?;
+            let tg0 = Instant::now();
+            let g_out = f1.forward_host_f32(
+                &x_in,
+                &[0.75],
+                &ctx_f32,
+                s_txt,
+                Some(&y_f32),
+                Some(&[3.5]),
+                1,
+                h_lat,
+                w_lat,
+            )?;
+            let glob_s = tg0.elapsed().as_secs_f64();
+            (win_s, w_out, glob_s, g_out)
+        };
+
+        let f_mgpu = FluxMultiGpuEngine::load(num_gpus, budget_bytes, &flux_p)?;
+        let pos_cond = FluxConditioning::from_f32(&ctx_f32, s_txt, Some(&y_f32), Some(3.5));
+
+        // 2-GPU `Window` MultiDiffusion
+        let _ = f_mgpu.forward_step_f32(
+            MultiGpuDiffusionMode::Window,
+            &x_in,
+            0.75,
+            0,
+            &pos_cond,
+            None,
+            1.0,
+            std::slice::from_ref(&tile_layer),
+            1,
+            h_lat,
+            w_lat,
+        )?;
+        let tmw0 = Instant::now();
+        let mgpu_win_out = f_mgpu.forward_step_f32(
+            MultiGpuDiffusionMode::Window,
+            &x_in,
+            0.75,
+            0,
+            &pos_cond,
+            None,
+            1.0,
+            std::slice::from_ref(&tile_layer),
+            1,
+            h_lat,
+            w_lat,
+        )?;
+        let mgpu_win_s = tmw0.elapsed().as_secs_f64();
+        let win_metrics = compute_metrics(&s1_win_out, &mgpu_win_out);
+
+        // 2-GPU `Sequence` (Ulysses P2P AllToAll untiled 16,640-token global attention!)
+        let _ = f_mgpu.forward_step_f32(
+            MultiGpuDiffusionMode::Sequence,
+            &x_in,
+            0.75,
+            0,
+            &pos_cond,
+            None,
+            1.0,
+            &[],
+            1,
+            h_lat,
+            w_lat,
+        )?;
+        let tmu0 = Instant::now();
+        let mgpu_uly_out = f_mgpu.forward_step_f32(
+            MultiGpuDiffusionMode::Sequence,
+            &x_in,
+            0.75,
+            0,
+            &pos_cond,
+            None,
+            1.0,
+            &[],
+            1,
+            h_lat,
+            w_lat,
+        )?;
+        let mgpu_uly_s = tmu0.elapsed().as_secs_f64();
+        let uly_metrics = compute_metrics(&s1_global_out, &mgpu_uly_out);
+        drop(f_mgpu);
+
+        println!(
+            "  [flux1_dev_2048] Window (4-tile): 1-GPU={s1_win_s:.3}s -> {num_gpus}-GPU={mgpu_win_s:.3}s ({:.2}x, cos={:.6}, max_diff={:.6}) | Ulysses SP={num_gpus} (16,640 tok): 1-GPU={s1_global_s:.3}s -> {num_gpus}-GPU={mgpu_uly_s:.3}s ({:.2}x, cos={:.6})",
+            s1_win_s / mgpu_win_s,
+            win_metrics.cosine_sim,
+            win_metrics.max_abs_diff,
+            s1_global_s / mgpu_uly_s,
+            uly_metrics.cosine_sim,
+        );
+
+        report.insert(
+            "flux_2048".into(),
+            json!({
+                "load_s": 0.0,
+                "window_single_gpu_step_s": s1_win_s,
+                "window_mgpu_step_s": mgpu_win_s,
+                "window_speedup": s1_win_s / mgpu_win_s,
+                "window_parity": win_metrics,
+                "ulysses_single_gpu_step_s": s1_global_s,
+                "ulysses_mgpu_step_s": mgpu_uly_s,
+                "ulysses_speedup": s1_global_s / mgpu_uly_s,
+                "ulysses_parity": uly_metrics,
+            }),
+        );
+    }
+
+    // ========================================================================
+    // 3. Wan 2.2 14B `Guidance` (Split-CFG `CFG = 5.0`) & `Window` (4 temporal windows)
+    // ========================================================================
+    if wan_p.exists() {
+        println!(
+            "[bench-multigpu] Running Wan 2.2 Guidance & Window ({}) ...",
+            wan_p.display()
+        );
+        let f_lat = 5usize;
+        let h_lat = 60usize;
+        let w_lat = 104usize; // 480p (832x480) 17-frame clip (`5 x 60 x 104` -> `7,800` tokens!)
+        let s_txt = 256usize;
+        let cfg_scale = 5.0f32;
+
+        let (in_dim, text_dim, s1_cfg_s, s1_cfg_out, s1_win_s, s1_win_out, win_layer, x_win) = {
+            let be0 = CudaBackend::new_on_device(0, budget_bytes)?;
+            let mut w1 = WanEngine::load(&be0, &wan_p)?;
+            let in_c = w1.in_dim();
+            let td = w1.text_dim();
+            let x_g = det_f32(in_c * f_lat * h_lat * w_lat, 404, 1.0);
+            let p_ctx = det_f32(s_txt * td, 505, 0.25);
+            let n_ctx = det_f32(s_txt * td, 606, 0.25);
+
+            // Warmup single-GPU sequential CFG (`pos` then `neg`, matching ComfyUI `CFG=5.0`!)
+            let _ = w1.forward_host_f32(&x_g, &[750.0], &p_ctx, 1, s_txt, 1, f_lat, h_lat, w_lat)?;
+            let _ = w1.forward_host_f32(&x_g, &[750.0], &n_ctx, 1, s_txt, 1, f_lat, h_lat, w_lat)?;
+            let tc0 = Instant::now();
+            let mut vp =
+                w1.forward_host_f32(&x_g, &[750.0], &p_ctx, 1, s_txt, 1, f_lat, h_lat, w_lat)?;
+            let vn =
+                w1.forward_host_f32(&x_g, &[750.0], &n_ctx, 1, s_txt, 1, f_lat, h_lat, w_lat)?;
+            for (p, &u) in vp.iter_mut().zip(vn.iter()) {
+                *p = u + cfg_scale * (*p - u);
+            }
+            let cfg_s = tc0.elapsed().as_secs_f64();
+
+            // Single-GPU Temporal Context Windows (`f_win = 13` latents, `len = 5, overlap = 2` -> 4 windows at 32x32!)
+            let f_w = 13usize;
+            let hw_w = 48usize;
+            let x_w = det_f32(in_c * f_w * hw_w * hw_w, 707, 1.0);
+            let wl = WindowPlanLayer::Temporal {
+                config: ContextWindowConfig {
+                    schedule: ContextScheduleKind::from_name("standard_static")?,
+                    fuse_method: ContextFuseKind::Pyramid,
+                    context_length: 5,
+                    context_overlap: 2,
+                    context_stride: 1,
+                    closed_loop: false,
+                    causal_window_fix: false,
+                },
+                warmup: Default::default(),
+                retain_indices: Vec::new(),
+            };
+            w1.set_window_plan_layers(vec![wl.clone()]);
+            let _ = w1.forward_host_f32(&x_w, &[750.0], &p_ctx, 1, s_txt, 1, f_w, hw_w, hw_w)?;
+            let tw0 = Instant::now();
+            let wo = w1.forward_host_f32(&x_w, &[750.0], &p_ctx, 1, s_txt, 1, f_w, hw_w, hw_w)?;
+            let win_s = tw0.elapsed().as_secs_f64();
+            (in_c, td, cfg_s, vp, win_s, wo, wl, x_w)
+        };
+
+        let x_g = det_f32(in_dim * f_lat * h_lat * w_lat, 404, 1.0);
+        let p_ctx = det_f32(s_txt * text_dim, 505, 0.25);
+        let n_ctx = det_f32(s_txt * text_dim, 606, 0.25);
+        let pos_cond = WanConditioning::from_f32(&p_ctx, 1, s_txt, None, 0);
+        let neg_cond = WanConditioning::from_f32(&n_ctx, 1, s_txt, None, 0);
+
+        let w_mgpu = WanMultiGpuEngine::load(num_gpus, budget_bytes, &wan_p)?;
+
+        // 2-GPU `Guidance` (Split-CFG)
+        let _ = w_mgpu.forward_step_f32(
+            MultiGpuDiffusionMode::Guidance,
+            &x_g,
+            750.0,
+            0,
+            &pos_cond,
+            Some(&neg_cond),
+            cfg_scale,
+            &[],
+            1,
+            f_lat,
+            h_lat,
+            w_lat,
+        )?;
+        let tmg0 = Instant::now();
+        let mgpu_cfg_out = w_mgpu.forward_step_f32(
+            MultiGpuDiffusionMode::Guidance,
+            &x_g,
+            750.0,
+            0,
+            &pos_cond,
+            Some(&neg_cond),
+            cfg_scale,
+            &[],
+            1,
+            f_lat,
+            h_lat,
+            w_lat,
+        )?;
+        let mgpu_cfg_s = tmg0.elapsed().as_secs_f64();
+        let cfg_metrics = compute_metrics(&s1_cfg_out, &mgpu_cfg_out);
+
+        // 2-GPU `Window` (4 temporal windows scattered across 2 GPUs)
+        let _ = w_mgpu.forward_step_f32(
+            MultiGpuDiffusionMode::Window,
+            &x_win,
+            750.0,
+            0,
+            &pos_cond,
+            None,
+            1.0,
+            std::slice::from_ref(&win_layer),
+            1,
+            13,
+            48,
+            48,
+        )?;
+        let tmw0 = Instant::now();
+        let mgpu_win_out = w_mgpu.forward_step_f32(
+            MultiGpuDiffusionMode::Window,
+            &x_win,
+            750.0,
+            0,
+            &pos_cond,
+            None,
+            1.0,
+            std::slice::from_ref(&win_layer),
+            1,
+            13,
+            48,
+            48,
+        )?;
+        let mgpu_win_s = tmw0.elapsed().as_secs_f64();
+        let win_metrics = compute_metrics(&s1_win_out, &mgpu_win_out);
+
+        println!(
+            "  [wan22] Guidance (CFG=5): 1-GPU={s1_cfg_s:.3}s -> {num_gpus}-GPU={mgpu_cfg_s:.3}s ({:.2}x, cos={:.6}, max_diff={:.6}) | Window (4w): 1-GPU={s1_win_s:.3}s -> {num_gpus}-GPU={mgpu_win_s:.3}s ({:.2}x, cos={:.6}, max_diff={:.6})",
+            s1_cfg_s / mgpu_cfg_s,
+            cfg_metrics.cosine_sim,
+            cfg_metrics.max_abs_diff,
+            s1_win_s / mgpu_win_s,
+            win_metrics.cosine_sim,
+            win_metrics.max_abs_diff,
+        );
+
+        report.insert(
+            "wan".into(),
+            json!({
+                "checkpoint": wan_p.display().to_string(),
+                "load_s": w_mgpu.load_seconds(),
+                "guidance_single_gpu_step_s": s1_cfg_s,
+                "guidance_mgpu_step_s": mgpu_cfg_s,
+                "guidance_speedup": s1_cfg_s / mgpu_cfg_s,
+                "guidance_parity": cfg_metrics,
+                "window_single_gpu_step_s": s1_win_s,
+                "window_mgpu_step_s": mgpu_win_s,
+                "window_speedup": s1_win_s / mgpu_win_s,
+                "window_parity": win_metrics,
+            }),
+        );
+    }
+
+    if let Some(parent) = out_json.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(out_json, serde_json::to_string_pretty(&report)?)?;
+    println!("[bench-multigpu] Saved summary to {}", out_json.display());
+    Ok(())
 }

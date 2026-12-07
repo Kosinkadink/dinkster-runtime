@@ -84,7 +84,23 @@ struct RawCudaCtx {
 
 #[cfg(not(dk_no_cuda))]
 extern "C" {
+    fn dk_cuda_device_count() -> i32;
+    fn dk_cuda_bind_thread(ctx: *mut RawCudaCtx);
+    fn dk_cuda_device_ordinal(ctx: *mut RawCudaCtx) -> i32;
     fn dk_cuda_init(budget_bytes: usize, out_ctx: *mut *mut RawCudaCtx) -> i32;
+    fn dk_cuda_init_device(device_ordinal: i32, budget_bytes: usize, out_ctx: *mut *mut RawCudaCtx) -> i32;
+    fn dk_cuda_enable_p2p_clique(ctxs: *const *mut RawCudaCtx, num_ctxs: i32, out_all_p2p: *mut i32) -> i32;
+    fn dk_vmm_grant_peers(ctx: *mut RawCudaCtx, ptr: *mut c_void, mapped_bytes: usize) -> i32;
+    fn dk_memcpy_peer_async(
+        dst: *mut c_void,
+        dst_ctx: *mut RawCudaCtx,
+        src: *const c_void,
+        src_ctx: *mut RawCudaCtx,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    fn dk_host_alloc_mapped_portable(bytes: usize, out_host_ptr: *mut *mut c_void, out_dev_ptr: *mut *mut c_void) -> i32;
+    fn dk_event_create_on_ctx(ctx: *mut RawCudaCtx, out_ev: *mut *mut c_void) -> i32;
     fn dk_cuda_destroy(ctx: *mut RawCudaCtx);
     fn dk_cuda_nvml_delta_bytes(ctx: *mut RawCudaCtx) -> usize;
     fn dk_cuda_wddm_pressure(
@@ -188,12 +204,37 @@ mod cpu_stubs {
     use std::alloc::{alloc_zeroed, dealloc, Layout};
     use std::ffi::c_void;
 
+    pub unsafe fn dk_cuda_device_count() -> i32 { 0 }
+    pub unsafe fn dk_cuda_bind_thread(_ctx: *mut RawCudaCtx) {}
+    pub unsafe fn dk_cuda_device_ordinal(_ctx: *mut RawCudaCtx) -> i32 { 0 }
     pub unsafe fn dk_cuda_init(_budget_bytes: usize, out_ctx: *mut *mut RawCudaCtx) -> i32 {
         if !out_ctx.is_null() {
             *out_ctx = std::ptr::null_mut();
         }
         -1
     }
+    pub unsafe fn dk_cuda_init_device(_ord: i32, _budget_bytes: usize, out_ctx: *mut *mut RawCudaCtx) -> i32 {
+        if !out_ctx.is_null() {
+            *out_ctx = std::ptr::null_mut();
+        }
+        -1
+    }
+    pub unsafe fn dk_cuda_enable_p2p_clique(_ctxs: *const *mut RawCudaCtx, _n: i32, out_p2p: *mut i32) -> i32 {
+        if !out_p2p.is_null() {
+            *out_p2p = 0;
+        }
+        0
+    }
+    pub unsafe fn dk_vmm_grant_peers(_ctx: *mut RawCudaCtx, _p: *mut c_void, _m: usize) -> i32 { 0 }
+    pub unsafe fn dk_memcpy_peer_async(_d: *mut c_void, _dc: *mut RawCudaCtx, _s: *const c_void, _sc: *mut RawCudaCtx, _b: usize, _st: *mut c_void) -> i32 { -1 }
+    pub unsafe fn dk_host_alloc_mapped_portable(bytes: usize, out_h: *mut *mut c_void, out_d: *mut *mut c_void) -> i32 {
+        let rc = dk_host_alloc_pinned(bytes, out_h);
+        if rc == 0 && !out_d.is_null() {
+            *out_d = *out_h;
+        }
+        rc
+    }
+    pub unsafe fn dk_event_create_on_ctx(_ctx: *mut RawCudaCtx, _ev: *mut *mut c_void) -> i32 { -1 }
     pub unsafe fn dk_cuda_destroy(_ctx: *mut RawCudaCtx) {}
     pub unsafe fn dk_cuda_nvml_delta_bytes(_ctx: *mut RawCudaCtx) -> usize { 0 }
     pub unsafe fn dk_cuda_wddm_pressure(_ctx: *mut RawCudaCtx, lb: *mut usize, lu: *mut usize, nlu: *mut usize) {
@@ -280,15 +321,53 @@ unsafe impl Send for CudaBackend {}
 unsafe impl Sync for CudaBackend {}
 
 impl CudaBackend {
+    pub fn device_count() -> usize {
+        let n = unsafe { dk_cuda_device_count() };
+        n.max(0) as usize
+    }
+
     pub fn new(vram_budget_bytes: usize) -> Result<Arc<Self>> {
+        Self::new_on_device(0, vram_budget_bytes)
+    }
+
+    pub fn new_on_device(device_ordinal: usize, vram_budget_bytes: usize) -> Result<Arc<Self>> {
         let mut raw: *mut RawCudaCtx = std::ptr::null_mut();
-        let rc = unsafe { dk_cuda_init(vram_budget_bytes, &mut raw) };
+        let rc = unsafe { dk_cuda_init_device(device_ordinal as i32, vram_budget_bytes, &mut raw) };
         if rc != 0 || raw.is_null() {
-            bail!("dk_cuda_init failed with code {rc} (budget={vram_budget_bytes} bytes)");
+            bail!(
+                "dk_cuda_init_device failed with code {rc} (device={device_ordinal}, budget={vram_budget_bytes} bytes)"
+            );
         }
         Ok(Arc::new(Self {
             raw: unsafe { NonNull::new_unchecked(raw) },
         }))
+    }
+
+    #[inline]
+    pub fn bind_thread(&self) {
+        unsafe { dk_cuda_bind_thread(self.raw.as_ptr()) };
+    }
+
+    #[inline]
+    pub fn device_ordinal(&self) -> usize {
+        unsafe { dk_cuda_device_ordinal(self.raw.as_ptr()).max(0) as usize }
+    }
+
+    /// Enables peer-to-peer (`cuCtxEnablePeerAccess` + automatic VMM `cuMemSetAccess`) across a workgroup of GPUs.
+    /// Returns `Ok(true)` when full direct P2P access is active across every pair `(i, j)`.
+    pub fn enable_p2p_clique(backends: &[Arc<Self>]) -> Result<bool> {
+        if backends.len() <= 1 {
+            return Ok(true);
+        }
+        let raw_ptrs: Vec<*mut RawCudaCtx> = backends.iter().map(|b| b.raw.as_ptr()).collect();
+        let mut all_p2p = 0i32;
+        let rc = unsafe {
+            dk_cuda_enable_p2p_clique(raw_ptrs.as_ptr(), raw_ptrs.len() as i32, &mut all_p2p)
+        };
+        if rc != 0 {
+            bail!("dk_cuda_enable_p2p_clique failed: {rc}");
+        }
+        Ok(all_p2p != 0)
     }
 
     #[inline]
@@ -574,6 +653,15 @@ impl GpuEvent {
         Ok(Self { ev })
     }
 
+    pub fn new_on(backend: &CudaBackend) -> Result<Self> {
+        let mut ev = std::ptr::null_mut();
+        let rc = unsafe { dk_event_create_on_ctx(backend.raw.as_ptr(), &mut ev) };
+        if rc != 0 || ev.is_null() {
+            bail!("dk_event_create_on_ctx failed on device {}", backend.device_ordinal());
+        }
+        Ok(Self { ev })
+    }
+
     pub fn record(&self, stream: *mut c_void) -> Result<()> {
         let rc = unsafe { dk_event_record(self.ev, stream) };
         if rc != 0 {
@@ -749,6 +837,20 @@ impl VmmAllocation {
     #[inline]
     pub fn is_unmapped(&self) -> bool {
         self.ptr.is_null() || self.mapped_bytes == 0
+    }
+
+    /// Grants `CU_MEM_ACCESS_FLAGS_PROT_READWRITE` to all peer devices registered in `self.backend`'s P2P clique.
+    pub fn grant_peer_access(&self) -> Result<()> {
+        if self.is_unmapped() {
+            return Ok(());
+        }
+        let rc = unsafe {
+            dk_vmm_grant_peers(self.backend.raw.as_ptr(), self.ptr, self.mapped_bytes)
+        };
+        if rc != 0 {
+            bail!("dk_vmm_grant_peers failed");
+        }
+        Ok(())
     }
 
     /// Unmaps physical VMM pages in place (`0` bytes residual VMM), returning freed mapped bytes.
@@ -1015,6 +1117,89 @@ pub unsafe fn memset_async(dst: *mut c_void, val: i32, bytes: usize, stream: *mu
     }
     Ok(())
 }
+
+pub unsafe fn d2d_peer_copy_async(
+    dst: *mut c_void,
+    dst_backend: &CudaBackend,
+    src: *const c_void,
+    src_backend: &CudaBackend,
+    bytes: usize,
+    stream: *mut c_void,
+) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let rc = dk_memcpy_peer_async(
+        dst,
+        dst_backend.raw.as_ptr(),
+        src,
+        src_backend.raw.as_ptr(),
+        bytes,
+        stream,
+    );
+    if rc != 0 {
+        bail!("dk_memcpy_peer_async failed");
+    }
+    Ok(())
+}
+
+/// Coherent portable zero-copy host buffer (`cudaHostAllocPortable | cudaHostAllocMapped`)
+/// addressable simultaneously by the CPU AND all CUDA GPUs (including inside captured `CUgraph`s!).
+pub struct MappedPortableBuffer {
+    host_ptr: *mut u8,
+    dev_ptr: *mut c_void,
+    len: usize,
+}
+
+unsafe impl Send for MappedPortableBuffer {}
+unsafe impl Sync for MappedPortableBuffer {}
+
+impl MappedPortableBuffer {
+    pub fn alloc(bytes: usize) -> Result<Self> {
+        let req = bytes.max(256);
+        let mut hp = std::ptr::null_mut();
+        let mut dp = std::ptr::null_mut();
+        let rc = unsafe { dk_host_alloc_mapped_portable(req, &mut hp, &mut dp) };
+        if rc != 0 || hp.is_null() || dp.is_null() {
+            bail!("dk_host_alloc_mapped_portable({req}) failed (rc={rc})");
+        }
+        Ok(Self {
+            host_ptr: hp as *mut u8,
+            dev_ptr: dp,
+            len: req,
+        })
+    }
+
+    #[inline]
+    pub fn host_ptr(&self) -> *mut u8 {
+        self.host_ptr
+    }
+
+    #[inline]
+    pub fn dev_ptr(&self) -> *mut c_void {
+        self.dev_ptr
+    }
+
+    #[inline]
+    pub fn len_bytes(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn zero_host(&self) {
+        unsafe { std::ptr::write_bytes(self.host_ptr, 0, self.len) };
+    }
+}
+
+impl Drop for MappedPortableBuffer {
+    fn drop(&mut self) {
+        if !self.host_ptr.is_null() {
+            unsafe { dk_host_free_pinned(self.host_ptr as *mut c_void) };
+        }
+    }
+}
+
+pub mod multigpu;
 
 #[allow(dead_code)]
 fn _check_pod() {
