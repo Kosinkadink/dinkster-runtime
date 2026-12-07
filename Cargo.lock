@@ -331,12 +331,16 @@ name = "dinkster-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "clap",
  "dinkster-hal",
+ "dinkster-kernels",
  "dinkster-models",
  "dinkster-nn",
  "dinkster-safetensors",
  "dinkster-samplers",
+ "half",
+ "rayon",
  "serde",
  "serde_json",
 ]

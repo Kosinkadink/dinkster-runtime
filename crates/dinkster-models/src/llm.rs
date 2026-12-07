@@ -25,15 +25,16 @@ use dinkster_hal::{
 };
 use dinkster_kernels::{
     dk_fa2_splitkv_decode, dk_fa2_splitkv_scratch_bytes, dk_gqa_decode_fallback_bf16,
-    dk_kv_cache_write_prefill_bf16, dk_llm_embed_gather_bf16, dk_llm_sample_token_bf16,
-    dk_mgpu_allreduce_1cta_bf16, dk_mgpu_bcast_sampled_token, dk_mgpu_reduce_peers_bf16,
-    dk_mgpu_system_barrier, dk_qk_rms_rope_decode_bf16, dk_qk_rms_rope_split_half_bf16,
-    flash_attn_bf16_checked, EpilogueMode, InputAct,
+    dk_kv_cache_write_prefill_bf16, dk_llm_embed_gather_bf16, dk_llm_embed_gather_fp8_bf16,
+    dk_llm_sample_token_bf16, dk_mgpu_allreduce_1cta_bf16, dk_mgpu_bcast_sampled_token,
+    dk_mgpu_reduce_peers_bf16, dk_mgpu_system_barrier, dk_qk_rms_rope_decode_bf16,
+    dk_qk_rms_rope_split_half_bf16, flash_attn_bf16_checked, EpilogueMode, InputAct,
 };
 use dinkster_nn::{
-    exec_linear, exec_linear_gemv_m1, pack_combined_linears, pack_combined_linears_col_sharded,
-    pack_linear, pack_linear_row_sharded, prewarm_linear, prewarm_linear_exec, BlobBuilder,
-    BlobSink, BlockStreamer, LinearEncoding, LinearScratch, LinearSpec, SliceBlobWriter,
+    estimate_packed_linear_bytes, exec_linear, exec_linear_gemv_m1, pack_combined_linears,
+    pack_combined_linears_col_sharded, pack_linear, pack_linear_row_sharded, prewarm_linear,
+    prewarm_linear_exec, BlobBuilder, BlobSink, BlockStreamer, LinearEncoding, LinearScratch,
+    LinearSpec, SliceBlobWriter,
 };
 use dinkster_safetensors::{QuantSpec, SafetensorsFile};
 use std::ffi::c_void;
@@ -141,8 +142,99 @@ struct EmbedTableSpec {
     scale_off: Option<usize>,
     scale_is_scalar: bool,
     is_int8: bool,
+    is_fp8: bool,
     convrot_group_size: usize,
     final_norm_off: usize,
+}
+
+impl EmbedTableSpec {
+    fn from_linear(lin_sp: &LinearSpec, final_norm_off: usize) -> Result<Self> {
+        match &lin_sp.encoding {
+            LinearEncoding::Dense { w_off, .. } => Ok(Self {
+                w_off: *w_off,
+                scale_off: None,
+                scale_is_scalar: false,
+                is_int8: false,
+                is_fp8: false,
+                convrot_group_size: 0,
+                final_norm_off,
+            }),
+            LinearEncoding::Int8ConvRot {
+                group_size,
+                w_off,
+                scale_off,
+                scale_is_scalar,
+                ..
+            } => Ok(Self {
+                w_off: *w_off,
+                scale_off: Some(*scale_off),
+                scale_is_scalar: *scale_is_scalar,
+                is_int8: true,
+                is_fp8: false,
+                convrot_group_size: *group_size,
+                final_norm_off,
+            }),
+            LinearEncoding::Fp8E4M3 {
+                w_off,
+                w_scale_f32_off,
+                w_scale_is_scalar,
+                ..
+            } => Ok(Self {
+                w_off: *w_off,
+                scale_off: Some(*w_scale_f32_off),
+                scale_is_scalar: *w_scale_is_scalar,
+                is_int8: false,
+                is_fp8: true,
+                convrot_group_size: 0,
+                final_norm_off,
+            }),
+            other => bail!("Unsupported embed_tokens quantization encoding: {other:?}"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_gather(
+        &self,
+        emb_base: *const u8,
+        token_ids_dev: *const i32,
+        out_bf16: *mut c_void,
+        num_tokens: usize,
+        vocab_size: usize,
+        hidden_size: usize,
+        stream: *mut c_void,
+    ) {
+        let sc_ptr = self
+            .scale_off
+            .map(|o| emb_base.add(o) as *const f32)
+            .unwrap_or(std::ptr::null());
+        if self.is_fp8 {
+            dk_llm_embed_gather_fp8_bf16(
+                emb_base.add(self.w_off),
+                sc_ptr,
+                i32::from(self.scale_is_scalar),
+                token_ids_dev,
+                out_bf16,
+                num_tokens as i32,
+                vocab_size as i32,
+                hidden_size as i32,
+                stream,
+            );
+        } else {
+            dk_llm_embed_gather_bf16(
+                emb_base.add(self.w_off) as *const c_void,
+                sc_ptr,
+                i32::from(self.scale_is_scalar),
+                i32::from(self.is_int8),
+                self.convrot_group_size as i32,
+                token_ids_dev,
+                out_bf16,
+                num_tokens as i32,
+                vocab_size as i32,
+                hidden_size as i32,
+                stream,
+            );
+        }
+    }
 }
 
 struct LlmWorkspaceLayout {
@@ -202,10 +294,10 @@ impl LlmWorkspaceLayout {
         let off_logits = align(off_gate_up + max_prefill * gate_up_dim * 2);
         let off_splitkv = align(off_logits + cfg.vocab_size * 2);
         let off_qi8 = align(off_splitkv + splitkv_bytes);
-        let off_rsc = align(off_qi8 + max_prefill * max_k);
-        let off_ci32 = align(off_rsc + max_prefill * 4);
-        let off_act = align(off_ci32 + (32 << 20).max(max_n * 4));
-        let off_tp_part = align(off_act + max_prefill * gate_up_dim * 2 + 4096);
+        let off_rsc = align(off_qi8 + max_prefill * max_k + 4096);
+        let off_ci32 = align(off_rsc + max_prefill * 4 + 4096);
+        let off_act = align(off_ci32 + (48 << 20).max(max_prefill * max_n * 4));
+        let off_tp_part = align(off_act + max_prefill * (3 * max_k + gate_up_dim) * 2 + 4096);
         let total_bytes = align(off_tp_part + cfg.hidden_size * 2 + 4096);
 
         Self {
@@ -240,6 +332,8 @@ impl LlmWorkspaceLayout {
 fn detect_llm_arch(st: &SafetensorsFile, opts: &LlmLoadOptions) -> Result<LlmArchConfig> {
     let key_prefix = if st.contains("model.embed_tokens.weight") {
         "model.".to_string()
+    } else if st.contains("model.language_model.embed_tokens.weight") {
+        "model.language_model.".to_string()
     } else if st.contains("language_model.model.embed_tokens.weight") {
         "language_model.model.".to_string()
     } else if st.contains("embed_tokens.weight") {
@@ -248,9 +342,7 @@ fn detect_llm_arch(st: &SafetensorsFile, opts: &LlmLoadOptions) -> Result<LlmArc
         bail!("Could not find `embed_tokens.weight` in {}", st.path().display());
     };
 
-    let embed_meta = st.meta(&format!("{key_prefix}embed_tokens.weight"))?;
-    let vocab_size = embed_meta.shape[0];
-    let hidden_size = embed_meta.shape[1];
+    let (vocab_size, hidden_size) = st.linear_logical_shape(&format!("{key_prefix}embed_tokens"))?;
 
     let mut num_layers = 0usize;
     while st.contains(&format!("{key_prefix}layers.{num_layers}.self_attn.q_proj.weight")) {
@@ -260,10 +352,9 @@ fn detect_llm_arch(st: &SafetensorsFile, opts: &LlmLoadOptions) -> Result<LlmArc
         bail!("Found 0 transformer layers under `{key_prefix}layers.*`");
     }
 
-    let q_meta = st.meta(&format!("{key_prefix}layers.0.self_attn.q_proj.weight"))?;
-    let k_meta = st.meta(&format!("{key_prefix}layers.0.self_attn.k_proj.weight"))?;
-    let gate_meta = st.meta(&format!("{key_prefix}layers.0.mlp.gate_proj.weight"))?;
-    let intermediate_size = gate_meta.shape[0];
+    let (q_out_dim, _) = st.linear_logical_shape(&format!("{key_prefix}layers.0.self_attn.q_proj"))?;
+    let (k_out_dim, _) = st.linear_logical_shape(&format!("{key_prefix}layers.0.self_attn.k_proj"))?;
+    let (intermediate_size, _) = st.linear_logical_shape(&format!("{key_prefix}layers.0.mlp.gate_proj"))?;
 
     let qn_key = format!("{key_prefix}layers.0.self_attn.q_norm.weight");
     let has_qk_norm = st.contains(&qn_key);
@@ -272,15 +363,15 @@ fn detect_llm_arch(st: &SafetensorsFile, opts: &LlmLoadOptions) -> Result<LlmArc
     } else {
         128
     };
-    let num_q_heads = q_meta.shape[0] / head_dim;
-    let num_kv_heads = k_meta.shape[0] / head_dim;
+    let num_q_heads = q_out_dim / head_dim;
+    let num_kv_heads = k_out_dim / head_dim;
 
     let lm_head_exists = st.contains("lm_head.weight") || st.contains(&format!("{key_prefix}lm_head.weight"));
     let tie_word_embeddings = !lm_head_exists;
 
     let is_int8_blocks = matches!(
         st.module_quant_spec(&format!("{key_prefix}layers.0.self_attn.q_proj"))?,
-        QuantSpec::Int8Tensorwise { .. }
+        QuantSpec::Int8Tensorwise { .. } | QuantSpec::Float8E4M3 { .. }
     );
 
     let has_visual = st.contains("model.visual.patch_embed.proj.weight")
@@ -290,21 +381,20 @@ fn detect_llm_arch(st: &SafetensorsFile, opts: &LlmLoadOptions) -> Result<LlmArc
         .unwrap_or(if has_visual { 5_000_000.0 } else { 1_000_000.0 });
     let rms_norm_eps = opts.rms_norm_eps_override.unwrap_or(1e-6);
 
-    // Compute exact active LLM parameter bytes (excluding any vision encoder weights in VLM checkpoints!)
-    let elem_b = if is_int8_blocks { 1usize } else { 2usize };
-    let q_dim = num_q_heads * head_dim;
-    let kv_dim = num_kv_heads * head_dim;
-    let per_layer_bytes = ((q_dim + 2 * kv_dim) * hidden_size
-        + hidden_size * q_dim
-        + 2 * intermediate_size * hidden_size
-        + hidden_size * intermediate_size)
-        * elem_b
-        + (2 * hidden_size + 2 * head_dim) * 2;
-    let embed_elem_b = match st.module_quant_spec(&format!("{key_prefix}embed_tokens"))? {
-        QuantSpec::Int8Tensorwise { .. } => 1usize,
-        _ => 2usize,
-    };
-    let embed_bytes = vocab_size * hidden_size * embed_elem_b;
+    // Compute exact active LLM parameter bytes across BF16, FP8, INT8, W4A8, NVFP4, and SVDQuant!
+    let mut layer_weight_sum = 0usize;
+    for li in 0..num_layers {
+        let lp = format!("{key_prefix}layers.{li}");
+        layer_weight_sum += estimate_packed_linear_bytes(st, &format!("{lp}.self_attn.q_proj"), DType::BF16)?
+            + estimate_packed_linear_bytes(st, &format!("{lp}.self_attn.k_proj"), DType::BF16)?
+            + estimate_packed_linear_bytes(st, &format!("{lp}.self_attn.v_proj"), DType::BF16)?
+            + estimate_packed_linear_bytes(st, &format!("{lp}.self_attn.o_proj"), DType::BF16)?
+            + estimate_packed_linear_bytes(st, &format!("{lp}.mlp.gate_proj"), DType::BF16)?
+            + estimate_packed_linear_bytes(st, &format!("{lp}.mlp.up_proj"), DType::BF16)?
+            + estimate_packed_linear_bytes(st, &format!("{lp}.mlp.down_proj"), DType::BF16)?
+            + (2 * hidden_size + 2 * head_dim) * 2;
+    }
+    let embed_bytes = estimate_packed_linear_bytes(st, &format!("{key_prefix}embed_tokens"), DType::BF16)?;
     let lm_head_bytes = if tie_word_embeddings {
         0
     } else {
@@ -313,13 +403,9 @@ fn detect_llm_arch(st: &SafetensorsFile, opts: &LlmLoadOptions) -> Result<LlmArc
         } else {
             format!("{key_prefix}lm_head")
         };
-        let lh_b = match st.module_quant_spec(&lh_pfx)? {
-            QuantSpec::Int8Tensorwise { .. } => 1usize,
-            _ => 2usize,
-        };
-        vocab_size * hidden_size * lh_b
+        estimate_packed_linear_bytes(st, &lh_pfx, DType::BF16)?
     };
-    let model_weight_bytes = num_layers * per_layer_bytes + embed_bytes + lm_head_bytes;
+    let model_weight_bytes = layer_weight_sum + embed_bytes + lm_head_bytes;
 
     Ok(LlmArchConfig {
         key_prefix,
@@ -447,12 +533,7 @@ impl Qwen3LlmModel {
         let embed_pfx = format!("{}embed_tokens", cfg.key_prefix);
         let final_norm_bytes = st.read_bf16_bytes(&format!("{}norm.weight", cfg.key_prefix))?;
         let (embed_gpu, embed_spec, tied_lm_spec) = {
-            let is_i8 = matches!(st.module_quant_spec(&embed_pfx)?, QuantSpec::Int8Tensorwise { .. });
-            let cap = if is_i8 {
-                cfg.vocab_size * cfg.hidden_size + cfg.vocab_size * 4 + (2 << 20)
-            } else {
-                cfg.vocab_size * cfg.hidden_size * 2 + (2 << 20)
-            };
+            let cap = estimate_packed_linear_bytes(&st, &embed_pfx, DType::BF16)? + (2 << 20);
             let mut pinned = PinnedHostBuffer::alloc(cap)?;
             let mut sw = SliceBlobWriter::new(pinned.as_mut_slice());
             let lin_sp = pack_linear(&st, &embed_pfx, DType::BF16, None, &mut sw)?;
@@ -462,30 +543,7 @@ impl Qwen3LlmModel {
             vmm.copy_from_host_async(0, &pinned.as_slice()[..used], backend.compute_stream())?;
             backend.sync_compute()?;
 
-            let esp = match &lin_sp.encoding {
-                LinearEncoding::Dense { w_off, .. } => EmbedTableSpec {
-                    w_off: *w_off,
-                    scale_off: None,
-                    scale_is_scalar: false,
-                    is_int8: false,
-                    convrot_group_size: 0,
-                    final_norm_off,
-                },
-                LinearEncoding::Int8ConvRot {
-                    group_size,
-                    w_off,
-                    scale_off,
-                    scale_is_scalar,
-                    ..
-                } => EmbedTableSpec {
-                    w_off: *w_off,
-                    scale_off: Some(*scale_off),
-                    scale_is_scalar: *scale_is_scalar,
-                    is_int8: true,
-                    convrot_group_size: *group_size,
-                    final_norm_off,
-                },
-            };
+            let esp = EmbedTableSpec::from_linear(&lin_sp, final_norm_off)?;
             (vmm, esp, lin_sp)
         };
 
@@ -498,12 +556,7 @@ impl Qwen3LlmModel {
             } else {
                 format!("{}lm_head", cfg.key_prefix)
             };
-            let is_i8 = matches!(st.module_quant_spec(&lh_pfx)?, QuantSpec::Int8Tensorwise { .. });
-            let cap = if is_i8 {
-                cfg.vocab_size * cfg.hidden_size + cfg.vocab_size * 4 + (2 << 20)
-            } else {
-                cfg.vocab_size * cfg.hidden_size * 2 + (2 << 20)
-            };
+            let cap = estimate_packed_linear_bytes(&st, &lh_pfx, DType::BF16)? + (2 << 20);
             let mut pinned = PinnedHostBuffer::alloc(cap)?;
             let mut sw = SliceBlobWriter::new(pinned.as_mut_slice());
             let sp = pack_linear(&st, &lh_pfx, DType::BF16, None, &mut sw)?;
@@ -528,24 +581,27 @@ impl Qwen3LlmModel {
         ws.upload_slice(wsl.off_cos, &cos_tab, backend.compute_stream())?;
         ws.upload_slice(wsl.off_sin, &sin_tab, backend.compute_stream())?;
 
-        // 4. Stream-pack all `num_layers` Transformer blocks into VMM (or hybrid VMM + pinned DMA under tight 8 GiB budgets!)
-        let q_dim = cfg.num_q_heads * cfg.head_dim;
-        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
-        let raw_layer_params = (q_dim + 2 * kv_dim) * cfg.hidden_size
-            + cfg.hidden_size * q_dim
-            + 2 * cfg.intermediate_size * cfg.hidden_size
-            + cfg.hidden_size * cfg.intermediate_size;
-        let elem_b = if cfg.is_int8_blocks { 1usize } else { 2usize };
-        let block_cap = ((raw_layer_params * elem_b + (4 << 20)) + ((2 << 20) - 1)) & !((2 << 20) - 1);
+        // 4. Stream-pack all `num_layers` Transformer blocks into VMM using exact per-layer quantized byte bounds!
+        let mut block_caps = Vec::with_capacity(cfg.num_layers);
+        for bi in 0..cfg.num_layers {
+            let lp = format!("{}layers.{bi}", cfg.key_prefix);
+            let lb = estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.q_proj"), DType::BF16)?
+                + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.k_proj"), DType::BF16)?
+                + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.v_proj"), DType::BF16)?
+                + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.o_proj"), DType::BF16)?
+                + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.gate_proj"), DType::BF16)?
+                + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.up_proj"), DType::BF16)?
+                + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.down_proj"), DType::BF16)?;
+            block_caps.push(lb + (2 << 20));
+        }
 
-        let (specs, streamer) = BlockStreamer::build_streaming(
+        let (specs, streamer) = BlockStreamer::build_streaming_with_caps(
             backend,
-            cfg.num_layers,
-            block_cap,
+            &block_caps,
             16 << 20,
             |bi, sw| pack_llm_block(&st, &cfg, bi, sw),
             |bi| {
-                let mut b = BlobBuilder::from_vec(vec![0u8; block_cap]);
+                let mut b = BlobBuilder::with_capacity(block_caps[bi]);
                 let sp = pack_llm_block(&st, &cfg, bi, &mut b)?;
                 Ok((sp, b.finish_vec()))
             },
@@ -876,23 +932,13 @@ impl Qwen3LlmModel {
     }
 
     unsafe fn emit_embed_cur_token(&self, token_ids_dev: *const i32, num_tokens: usize) {
-        let emb_base = self.embed_gpu.as_ptr() as *const u8;
-        let sc_ptr = self
-            .embed_spec
-            .scale_off
-            .map(|o| emb_base.add(o) as *const f32)
-            .unwrap_or(std::ptr::null());
-        dk_llm_embed_gather_bf16(
-            emb_base.add(self.embed_spec.w_off) as *const c_void,
-            sc_ptr,
-            i32::from(self.embed_spec.scale_is_scalar),
-            i32::from(self.embed_spec.is_int8),
-            self.embed_spec.convrot_group_size as i32,
+        self.embed_spec.launch_gather(
+            self.embed_gpu.as_ptr() as *const u8,
             token_ids_dev,
             self.ws.ptr_offset(self.wsl.off_h),
-            num_tokens as i32,
-            self.cfg.vocab_size as i32,
-            self.cfg.hidden_size as i32,
+            num_tokens,
+            self.cfg.vocab_size,
+            self.cfg.hidden_size,
             self.backend.compute_stream(),
         );
     }
@@ -1349,6 +1395,348 @@ impl Qwen3LlmModel {
             num_resident_layers: self.num_resident_layers(),
         })
     }
+
+    /// Runs a single prefill pass over `prefix_ids` (e.g. a VLM / upsampler system template) and snapshots
+    /// all layers' `[prefix_len, num_kv_heads * head_dim]` `BF16` KV cache so subsequent calls via
+    /// `generate_with_prefix_kv` only prefill `suffix_ids`!
+    pub fn capture_prefix_kv(&mut self, prefix_ids: &[i32]) -> Result<LlmPrefixKvSnapshot> {
+        if prefix_ids.is_empty() {
+            bail!("prefix_ids must contain at least 1 token");
+        }
+        let p_len = prefix_ids.len();
+        if p_len > self.wsl.max_prefill {
+            bail!("prefix length {p_len} exceeds max_prefill_len {}", self.wsl.max_prefill);
+        }
+        let stream = self.backend.compute_stream();
+        self.ws.upload_slice(self.wsl.off_prompt_ids, prefix_ids, stream)?;
+        unsafe {
+            self.emit_embed_cur_token(self.ws.ptr_offset(self.wsl.off_prompt_ids) as *const i32, p_len);
+        }
+        let cfg_ref = &self.cfg;
+        let specs_ref = &self.specs;
+        let ws_ref = &self.ws;
+        let wsl_ref = &self.wsl;
+        let kv_ref = &self.kv_cache_gpu;
+        let kv_stride_elems = self.layer_kv_stride_elems;
+        let q_dim = cfg_ref.num_q_heads * cfg_ref.head_dim;
+        let kv_dim = cfg_ref.num_kv_heads * cfg_ref.head_dim;
+        let qkv_dim = q_dim + 2 * kv_dim;
+
+        self.streamer.run_all(None, |bi, blob_ptr, be| unsafe {
+            let sp = &specs_ref[bi];
+            let s_ptr = be.compute_stream();
+            let base_u8 = blob_ptr as *const u8;
+            let h_ptr = ws_ref.ptr_offset(wsl_ref.off_h);
+            let qkv_ptr = ws_ref.ptr_offset(wsl_ref.off_qkv);
+            let attn_ptr = ws_ref.ptr_offset(wsl_ref.off_attn);
+            let gate_up_ptr = ws_ref.ptr_offset(wsl_ref.off_gate_up);
+            let sc = LinearScratch {
+                q_act_i8: ws_ref.ptr_offset(wsl_ref.off_qi8) as *mut i8,
+                row_scales: ws_ref.ptr_offset(wsl_ref.off_rsc) as *mut f32,
+                c_i32: ws_ref.ptr_offset(wsl_ref.off_ci32) as *mut i32,
+                act_buf: ws_ref.ptr_offset(wsl_ref.off_act),
+            };
+            exec_linear(
+                be, &sp.qkv, blob_ptr, h_ptr, p_len, DType::BF16,
+                InputAct::RmsNorm, base_u8.add(sp.in_norm_off) as *const c_void, cfg_ref.rms_norm_eps,
+                EpilogueMode::None, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(),
+                qkv_ptr, &sc,
+            )?;
+            let q_ptr = qkv_ptr;
+            let k_ptr = (qkv_ptr as *mut u8).add(q_dim * 2) as *mut c_void;
+            let v_ptr = (qkv_ptr as *const u8).add((q_dim + kv_dim) * 2) as *const c_void;
+            let qn_ptr = sp.q_norm_off.map(|o| base_u8.add(o) as *const c_void).unwrap_or(std::ptr::null());
+            let kn_ptr = sp.k_norm_off.map(|o| base_u8.add(o) as *const c_void).unwrap_or(std::ptr::null());
+            dk_qk_rms_rope_split_half_bf16(
+                q_ptr, qkv_dim as i64, k_ptr, qkv_dim as i64, qn_ptr, kn_ptr,
+                ws_ref.ptr_offset(wsl_ref.off_cos) as *const f32,
+                ws_ref.ptr_offset(wsl_ref.off_sin) as *const f32,
+                p_len as i64, cfg_ref.num_q_heads as i32, cfg_ref.num_kv_heads as i32,
+                cfg_ref.head_dim as i32, cfg_ref.head_dim as i32, cfg_ref.rms_norm_eps, 0, s_ptr,
+            );
+            let layer_bytes = 2 * kv_stride_elems * 2;
+            let kc_ptr = kv_ref.ptr_offset(bi * layer_bytes);
+            let vc_ptr = kv_ref.ptr_offset(bi * layer_bytes + kv_stride_elems * 2);
+            dk_kv_cache_write_prefill_bf16(
+                k_ptr, v_ptr, qkv_dim as i64, kc_ptr, vc_ptr, 0, p_len as i32, kv_dim as i32, s_ptr,
+            );
+            flash_attn_bf16_checked(
+                q_ptr, p_len * qkv_dim, qkv_dim, k_ptr, p_len * qkv_dim, qkv_dim, v_ptr, p_len * qkv_dim, qkv_dim,
+                attn_ptr, 1, p_len, p_len, cfg_ref.num_q_heads, cfg_ref.num_kv_heads, cfg_ref.head_dim, true, s_ptr,
+            )?;
+            exec_linear(
+                be, &sp.o_proj, blob_ptr, attn_ptr, p_len, DType::BF16,
+                InputAct::None, std::ptr::null(), 0.0, EpilogueMode::AddResidual, h_ptr,
+                std::ptr::null(), std::ptr::null(), h_ptr, &sc,
+            )?;
+            exec_linear(
+                be, &sp.gate_up, blob_ptr, h_ptr, p_len, DType::BF16,
+                InputAct::RmsNorm, base_u8.add(sp.post_norm_off) as *const c_void, cfg_ref.rms_norm_eps,
+                EpilogueMode::None, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(),
+                gate_up_ptr, &sc,
+            )?;
+            exec_linear(
+                be, &sp.down_proj, blob_ptr, gate_up_ptr, p_len, DType::BF16,
+                InputAct::SwiGlu, std::ptr::null(), 0.0, EpilogueMode::AddResidual, h_ptr,
+                std::ptr::null(), std::ptr::null(), h_ptr, &sc,
+            )
+        })?;
+        self.backend.sync_compute()?;
+
+        let slice_bytes = p_len * kv_dim * 2;
+        let layer_bytes = 2 * kv_stride_elems * 2;
+        let mut layer_kv = Vec::with_capacity(self.cfg.num_layers);
+        for bi in 0..self.cfg.num_layers {
+            let k_vec = self.kv_cache_gpu.download_vec::<u8>(bi * layer_bytes, slice_bytes)?;
+            let v_vec = self.kv_cache_gpu.download_vec::<u8>(bi * layer_bytes + kv_stride_elems * 2, slice_bytes)?;
+            layer_kv.push((k_vec, v_vec));
+        }
+        Ok(LlmPrefixKvSnapshot {
+            prefix_ids: prefix_ids.to_vec(),
+            kv_dim,
+            layer_kv,
+        })
+    }
+
+    /// Restores `snap`'s prefix KV cache onto GPU, prefills ONLY `suffix_ids`, and generates `sampling.max_new_tokens`!
+    pub fn generate_with_prefix_kv(
+        &mut self,
+        snap: &LlmPrefixKvSnapshot,
+        suffix_ids: &[i32],
+        sampling: &LlmSamplingParams,
+    ) -> Result<LlmGenerateResult> {
+        if suffix_ids.is_empty() {
+            bail!("suffix_ids must contain at least 1 token");
+        }
+        if snap.layer_kv.len() != self.cfg.num_layers {
+            bail!("Prefix KV snapshot layer count {} != model layers {}", snap.layer_kv.len(), self.cfg.num_layers);
+        }
+        let prefix_len = snap.prefix_ids.len();
+        let s_len = suffix_ids.len();
+        let total_p_len = prefix_len + s_len;
+        let max_new = sampling.max_new_tokens;
+        if s_len > self.wsl.max_prefill {
+            bail!("suffix length {s_len} exceeds max_prefill_len {}", self.wsl.max_prefill);
+        }
+        if total_p_len + max_new > self.wsl.max_seq_len {
+            bail!("prefix+suffix ({total_p_len}) + max_new ({max_new}) exceeds max_seq_len ({})", self.wsl.max_seq_len);
+        }
+
+        let stream = self.backend.compute_stream();
+        let scratch = self.scratch();
+        let q_dim = self.cfg.num_q_heads * self.cfg.head_dim;
+        let kv_dim = self.cfg.num_kv_heads * self.cfg.head_dim;
+        let qkv_dim = q_dim + 2 * kv_dim;
+
+        // Ensure whole-model decode CUgraph is ready before timing
+        let resident_ptrs = self.streamer.all_resident_ptrs();
+        let whole_model_graph = resident_ptrs.is_some();
+        let g_key = (
+            sampling.do_sample,
+            sampling.temperature.to_bits(),
+            sampling.top_k,
+            sampling.top_p.to_bits(),
+        );
+        if let Some(ref ptrs) = resident_ptrs {
+            if self.cached_decode_graph.as_ref().map(|(k, _)| *k) != Some(g_key) {
+                self.backend.sync_all()?;
+                self.backend.begin_graph_capture()?;
+                unsafe {
+                    self.emit_embed_cur_token(self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32, 1);
+                    for (bi, &blob_ptr) in ptrs.iter().enumerate() {
+                        let (kc, vc) = self.layer_kv_ptrs(bi);
+                        Self::exec_one_decode_layer(
+                            &self.backend, &self.cfg, &self.specs[bi], blob_ptr, kc, vc,
+                            self.wsl.max_seq_len, &self.ws, &self.wsl, &scratch,
+                        )?;
+                    }
+                    self.emit_lm_head_and_sample(self.ws.ptr_offset(self.wsl.off_h), sampling, &scratch)?;
+                }
+                let graph = self.backend.end_graph_capture()?;
+                self.cached_decode_graph = Some((g_key, graph));
+            }
+        }
+
+        let layer_bytes = 2 * self.layer_kv_stride_elems * 2;
+        for (bi, (k_bytes, v_bytes)) in snap.layer_kv.iter().enumerate() {
+            self.kv_cache_gpu.copy_from_host_async(bi * layer_bytes, k_bytes, stream)?;
+            self.kv_cache_gpu.copy_from_host_async(bi * layer_bytes + self.layer_kv_stride_elems * 2, v_bytes, stream)?;
+        }
+        self.backend.sync_all()?;
+
+        let t_wall0 = Instant::now();
+        self.ev_prefill_start.record(stream)?;
+        self.ws.upload_slice(self.wsl.off_prompt_ids, suffix_ids, stream)?;
+        let init_step_idx = [0i32];
+        let init_cache_pos = [(total_p_len as i32) - 1];
+        let init_rng = [sampling.seed ^ 0x9e37_79b9_7f4a_7c15u64];
+        self.ws.upload_slice(self.wsl.off_step_idx, &init_step_idx, stream)?;
+        self.ws.upload_slice(self.wsl.off_cache_pos, &init_cache_pos, stream)?;
+        self.ws.upload_slice(self.wsl.off_rng_state, &init_rng, stream)?;
+        unsafe {
+            self.emit_embed_cur_token(self.ws.ptr_offset(self.wsl.off_prompt_ids) as *const i32, s_len);
+        }
+
+        let cfg_ref = &self.cfg;
+        let specs_ref = &self.specs;
+        let ws_ref = &self.ws;
+        let wsl_ref = &self.wsl;
+        let kv_ref = &self.kv_cache_gpu;
+        let kv_stride_elems = self.layer_kv_stride_elems;
+        let rope_pair_off = prefix_len * (cfg_ref.head_dim / 2);
+
+        self.streamer.run_all(None, |bi, blob_ptr, be| unsafe {
+            let sp = &specs_ref[bi];
+            let s_ptr = be.compute_stream();
+            let base_u8 = blob_ptr as *const u8;
+            let h_ptr = ws_ref.ptr_offset(wsl_ref.off_h);
+            let qkv_ptr = ws_ref.ptr_offset(wsl_ref.off_qkv);
+            let attn_ptr = ws_ref.ptr_offset(wsl_ref.off_attn);
+            let gate_up_ptr = ws_ref.ptr_offset(wsl_ref.off_gate_up);
+            let sc = LinearScratch {
+                q_act_i8: ws_ref.ptr_offset(wsl_ref.off_qi8) as *mut i8,
+                row_scales: ws_ref.ptr_offset(wsl_ref.off_rsc) as *mut f32,
+                c_i32: ws_ref.ptr_offset(wsl_ref.off_ci32) as *mut i32,
+                act_buf: ws_ref.ptr_offset(wsl_ref.off_act),
+            };
+            exec_linear(
+                be, &sp.qkv, blob_ptr, h_ptr, s_len, DType::BF16,
+                InputAct::RmsNorm, base_u8.add(sp.in_norm_off) as *const c_void, cfg_ref.rms_norm_eps,
+                EpilogueMode::None, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(),
+                qkv_ptr, &sc,
+            )?;
+            let q_ptr = qkv_ptr;
+            let k_ptr = (qkv_ptr as *mut u8).add(q_dim * 2) as *mut c_void;
+            let v_ptr = (qkv_ptr as *const u8).add((q_dim + kv_dim) * 2) as *const c_void;
+            let qn_ptr = sp.q_norm_off.map(|o| base_u8.add(o) as *const c_void).unwrap_or(std::ptr::null());
+            let kn_ptr = sp.k_norm_off.map(|o| base_u8.add(o) as *const c_void).unwrap_or(std::ptr::null());
+            dk_qk_rms_rope_split_half_bf16(
+                q_ptr, qkv_dim as i64, k_ptr, qkv_dim as i64, qn_ptr, kn_ptr,
+                (ws_ref.ptr_offset(wsl_ref.off_cos) as *const f32).add(rope_pair_off),
+                (ws_ref.ptr_offset(wsl_ref.off_sin) as *const f32).add(rope_pair_off),
+                s_len as i64, cfg_ref.num_q_heads as i32, cfg_ref.num_kv_heads as i32,
+                cfg_ref.head_dim as i32, cfg_ref.head_dim as i32, cfg_ref.rms_norm_eps, 0, s_ptr,
+            );
+            let kc_ptr = kv_ref.ptr_offset(bi * layer_bytes);
+            let vc_ptr = kv_ref.ptr_offset(bi * layer_bytes + kv_stride_elems * 2);
+            dk_kv_cache_write_prefill_bf16(
+                k_ptr, v_ptr, qkv_dim as i64, kc_ptr, vc_ptr, prefix_len as i32, s_len as i32, kv_dim as i32, s_ptr,
+            );
+            flash_attn_bf16_checked(
+                q_ptr, s_len * qkv_dim, qkv_dim,
+                kc_ptr, total_p_len * kv_dim, kv_dim,
+                vc_ptr, total_p_len * kv_dim, kv_dim,
+                attn_ptr, 1, s_len, total_p_len, cfg_ref.num_q_heads, cfg_ref.num_kv_heads, cfg_ref.head_dim, true, s_ptr,
+            )?;
+            exec_linear(
+                be, &sp.o_proj, blob_ptr, attn_ptr, s_len, DType::BF16,
+                InputAct::None, std::ptr::null(), 0.0, EpilogueMode::AddResidual, h_ptr,
+                std::ptr::null(), std::ptr::null(), h_ptr, &sc,
+            )?;
+            exec_linear(
+                be, &sp.gate_up, blob_ptr, h_ptr, s_len, DType::BF16,
+                InputAct::RmsNorm, base_u8.add(sp.post_norm_off) as *const c_void, cfg_ref.rms_norm_eps,
+                EpilogueMode::None, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(),
+                gate_up_ptr, &sc,
+            )?;
+            exec_linear(
+                be, &sp.down_proj, blob_ptr, gate_up_ptr, s_len, DType::BF16,
+                InputAct::SwiGlu, std::ptr::null(), 0.0, EpilogueMode::AddResidual, h_ptr,
+                std::ptr::null(), std::ptr::null(), h_ptr, &sc,
+            )
+        })?;
+
+        unsafe {
+            let last_h = (self.ws.ptr_offset(self.wsl.off_h) as *const u8)
+                .add((s_len - 1) * self.cfg.hidden_size * 2) as *const c_void;
+            self.emit_lm_head_and_sample(last_h, sampling, &scratch)?;
+        }
+        self.ev_prefill_end.record(stream)?;
+        self.ev_prefill_end.synchronize()?;
+        let prefill_ms = t_wall0.elapsed().as_secs_f64() * 1000.0;
+
+        let decode_steps = max_new.saturating_sub(1);
+        let t_dec0 = Instant::now();
+        if decode_steps > 0 {
+            if let Some((_, ref graph)) = self.cached_decode_graph {
+                for _ in 0..decode_steps {
+                    self.backend.launch_graph(graph)?;
+                }
+            } else {
+                let max_seq = self.wsl.max_seq_len;
+                for _ in 0..decode_steps {
+                    unsafe {
+                        self.emit_embed_cur_token(self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32, 1);
+                    }
+                    let cfg_r = &self.cfg;
+                    let sp_r = &self.specs;
+                    let ws_r = &self.ws;
+                    let wsl_r = &self.wsl;
+                    let kv_r = &self.kv_cache_gpu;
+                    let kv_se = self.layer_kv_stride_elems;
+                    self.streamer.run_all(Some(0xDEC0_DE01), |bi, blob_ptr, be| unsafe {
+                        let kc = kv_r.ptr_offset(bi * layer_bytes);
+                        let vc = kv_r.ptr_offset(bi * layer_bytes + kv_se * 2);
+                        let sc = LinearScratch {
+                            q_act_i8: ws_r.ptr_offset(wsl_r.off_qi8) as *mut i8,
+                            row_scales: ws_r.ptr_offset(wsl_r.off_rsc) as *mut f32,
+                            c_i32: ws_r.ptr_offset(wsl_r.off_ci32) as *mut i32,
+                            act_buf: ws_r.ptr_offset(wsl_r.off_act),
+                        };
+                        Self::exec_one_decode_layer(be, cfg_r, &sp_r[bi], blob_ptr, kc, vc, max_seq, ws_r, wsl_r, &sc)
+                    })?;
+                    unsafe {
+                        self.emit_lm_head_and_sample(self.ws.ptr_offset(self.wsl.off_h), sampling, &scratch)?;
+                    }
+                }
+            }
+        }
+        self.ev_decode_end.record(stream)?;
+        self.ev_decode_end.synchronize()?;
+        let decode_ms = t_dec0.elapsed().as_secs_f64() * 1000.0;
+        let total_gen_ms = t_wall0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut gen_ids = self.ws.download_vec::<i32>(self.wsl.off_gen_ids, max_new)?;
+        if sampling.truncate_at_eos && !sampling.stop_tokens.is_empty() {
+            if let Some(pos) = gen_ids.iter().position(|t| sampling.stop_tokens.contains(t)) {
+                gen_ids.truncate(pos + 1);
+            }
+        }
+        let prefill_tok_per_s = if prefill_ms > 0.0 { (s_len as f64) / (prefill_ms / 1000.0) } else { 0.0 };
+        let (decode_tok_per_s, decode_ms_per_tok) = if decode_steps > 0 && decode_ms > 0.0 {
+            ((decode_steps as f64) / (decode_ms / 1000.0), decode_ms / (decode_steps as f64))
+        } else {
+            (0.0, 0.0)
+        };
+        let effective_gb_per_s = if decode_ms_per_tok > 0.0 {
+            (self.cfg.model_weight_bytes as f64 / 1e9) / (decode_ms_per_tok / 1000.0)
+        } else {
+            0.0
+        };
+        Ok(LlmGenerateResult {
+            generated_tokens: gen_ids.len(),
+            generated_ids: gen_ids,
+            prompt_tokens: s_len,
+            load_s: self.load_s,
+            prefill_ms,
+            decode_ms,
+            total_gen_ms,
+            prefill_tok_per_s,
+            decode_tok_per_s,
+            decode_ms_per_tok,
+            model_weight_bytes: self.cfg.model_weight_bytes,
+            effective_gb_per_s,
+            whole_model_cuda_graph: whole_model_graph,
+            num_resident_layers: self.num_resident_layers(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LlmPrefixKvSnapshot {
+    pub prefix_ids: Vec<i32>,
+    pub kv_dim: usize,
+    pub layer_kv: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 // ============================================================================
@@ -1464,12 +1852,7 @@ fn load_embed_and_lm_head_on_rank(
     let mut final_norm_off_on_embed = 0usize;
 
     let embed_part = if need_embed || (need_lm_head && cfg.tie_word_embeddings) {
-        let is_i8 = matches!(st.module_quant_spec(&embed_pfx)?, QuantSpec::Int8Tensorwise { .. });
-        let cap = if is_i8 {
-            cfg.vocab_size * cfg.hidden_size + cfg.vocab_size * 4 + (2 << 20)
-        } else {
-            cfg.vocab_size * cfg.hidden_size * 2 + (2 << 20)
-        };
+        let cap = estimate_packed_linear_bytes(st, &embed_pfx, DType::BF16)? + (2 << 20);
         let mut pinned = PinnedHostBuffer::alloc(cap)?;
         let mut sw = SliceBlobWriter::new(pinned.as_mut_slice());
         let lin_sp = pack_linear(st, &embed_pfx, DType::BF16, None, &mut sw)?;
@@ -1478,30 +1861,7 @@ fn load_embed_and_lm_head_on_rank(
         let vmm = VmmAllocation::alloc(backend, used)?;
         vmm.copy_from_host_async(0, &pinned.as_slice()[..used], backend.compute_stream())?;
         backend.sync_compute()?;
-        let esp = match &lin_sp.encoding {
-            LinearEncoding::Dense { w_off, .. } => EmbedTableSpec {
-                w_off: *w_off,
-                scale_off: None,
-                scale_is_scalar: false,
-                is_int8: false,
-                convrot_group_size: 0,
-                final_norm_off: fn_off,
-            },
-            LinearEncoding::Int8ConvRot {
-                group_size,
-                w_off,
-                scale_off,
-                scale_is_scalar,
-                ..
-            } => EmbedTableSpec {
-                w_off: *w_off,
-                scale_off: Some(*scale_off),
-                scale_is_scalar: *scale_is_scalar,
-                is_int8: true,
-                convrot_group_size: *group_size,
-                final_norm_off: fn_off,
-            },
-        };
+        let esp = EmbedTableSpec::from_linear(&lin_sp, fn_off)?;
         final_norm_off_on_embed = fn_off;
         tied_spec_opt = Some(lin_sp);
         Some((vmm, esp))
@@ -1518,12 +1878,7 @@ fn load_embed_and_lm_head_on_rank(
             } else {
                 format!("{}lm_head", cfg.key_prefix)
             };
-            let is_i8 = matches!(st.module_quant_spec(&lh_pfx)?, QuantSpec::Int8Tensorwise { .. });
-            let cap = if is_i8 {
-                cfg.vocab_size * cfg.hidden_size + cfg.vocab_size * 4 + (2 << 20)
-            } else {
-                cfg.vocab_size * cfg.hidden_size * 2 + (2 << 20)
-            };
+            let cap = estimate_packed_linear_bytes(st, &lh_pfx, DType::BF16)? + (2 << 20);
             let mut pinned = PinnedHostBuffer::alloc(cap)?;
             let mut sw = SliceBlobWriter::new(pinned.as_mut_slice());
             let sp = pack_linear(st, &lh_pfx, DType::BF16, None, &mut sw)?;
@@ -1582,23 +1937,13 @@ impl TpRankWorkerState {
     }
 
     unsafe fn emit_embed(&self, token_ids_dev: *const i32, num_tokens: usize) {
-        let emb_base = self.embed_gpu.as_ptr() as *const u8;
-        let sc_ptr = self
-            .embed_spec
-            .scale_off
-            .map(|o| emb_base.add(o) as *const f32)
-            .unwrap_or(std::ptr::null());
-        dk_llm_embed_gather_bf16(
-            emb_base.add(self.embed_spec.w_off) as *const c_void,
-            sc_ptr,
-            i32::from(self.embed_spec.scale_is_scalar),
-            i32::from(self.embed_spec.is_int8),
-            self.embed_spec.convrot_group_size as i32,
+        self.embed_spec.launch_gather(
+            self.embed_gpu.as_ptr() as *const u8,
             token_ids_dev,
             self.ws.ptr_offset(self.wsl.off_h),
-            num_tokens as i32,
-            self.local_cfg.vocab_size as i32,
-            self.local_cfg.hidden_size as i32,
+            num_tokens,
+            self.local_cfg.vocab_size,
+            self.local_cfg.hidden_size,
             self.backend.compute_stream(),
         );
     }
@@ -2449,19 +2794,22 @@ impl Qwen3MultiGpuEngine {
 
                                 let q_dim = local_cfg.num_q_heads * local_cfg.head_dim;
                                 let kv_dim = local_cfg.num_kv_heads * local_cfg.head_dim;
-                                let raw_layer_params = (q_dim + 2 * kv_dim) * local_cfg.hidden_size
-                                    + local_cfg.hidden_size * q_dim
-                                    + 2 * local_cfg.intermediate_size * local_cfg.hidden_size
-                                    + local_cfg.hidden_size * local_cfg.intermediate_size;
-                                let elem_b = if local_cfg.is_int8_blocks { 1usize } else { 2usize };
-                                let block_cap = ((raw_layer_params * elem_b + (4 << 20))
-                                    + ((2 << 20) - 1))
-                                    & !((2 << 20) - 1);
+                                let mut block_caps = Vec::with_capacity(local_cfg.num_layers);
+                                for bi in 0..local_cfg.num_layers {
+                                    let lp = format!("{}layers.{bi}", cfg_clone.key_prefix);
+                                    let full_lb = estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.q_proj"), DType::BF16)?
+                                        + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.k_proj"), DType::BF16)?
+                                        + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.v_proj"), DType::BF16)?
+                                        + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.o_proj"), DType::BF16)?
+                                        + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.gate_proj"), DType::BF16)?
+                                        + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.up_proj"), DType::BF16)?
+                                        + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.down_proj"), DType::BF16)?;
+                                    block_caps.push(full_lb / num_gpus + (3 << 20));
+                                }
 
-                                let (specs, streamer) = BlockStreamer::build_streaming(
+                                let (specs, streamer) = BlockStreamer::build_streaming_with_caps(
                                     &be,
-                                    local_cfg.num_layers,
-                                    block_cap,
+                                    &block_caps,
                                     16 << 20,
                                     |bi, sw| {
                                         pack_llm_block_tp(
@@ -2469,7 +2817,7 @@ impl Qwen3MultiGpuEngine {
                                         )
                                     },
                                     |bi| {
-                                        let mut b = BlobBuilder::from_vec(vec![0u8; block_cap]);
+                                        let mut b = BlobBuilder::with_capacity(block_caps[bi]);
                                         let sp = pack_llm_block_tp(
                                             &st, &cfg_clone, bi, rank, num_gpus, &mut b,
                                         )?;
@@ -2748,23 +3096,26 @@ impl Qwen3MultiGpuEngine {
 
                             let q_dim = cfg_c.num_q_heads * cfg_c.head_dim;
                             let kv_dim = cfg_c.num_kv_heads * cfg_c.head_dim;
-                            let raw_layer_params = (q_dim + 2 * kv_dim) * cfg_c.hidden_size
-                                + cfg_c.hidden_size * q_dim
-                                + 2 * cfg_c.intermediate_size * cfg_c.hidden_size
-                                + cfg_c.hidden_size * cfg_c.intermediate_size;
-                            let elem_b = if cfg_c.is_int8_blocks { 1usize } else { 2usize };
-                            let block_cap = ((raw_layer_params * elem_b + (4 << 20))
-                                + ((2 << 20) - 1))
-                                & !((2 << 20) - 1);
+                            let mut block_caps = Vec::with_capacity(l_cnt);
+                            for local_bi in 0..l_cnt {
+                                let lp = format!("{}layers.{}", cfg_c.key_prefix, l_start + local_bi);
+                                let lb = estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.q_proj"), DType::BF16)?
+                                    + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.k_proj"), DType::BF16)?
+                                    + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.v_proj"), DType::BF16)?
+                                    + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.o_proj"), DType::BF16)?
+                                    + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.gate_proj"), DType::BF16)?
+                                    + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.up_proj"), DType::BF16)?
+                                    + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.down_proj"), DType::BF16)?;
+                                block_caps.push(lb + (2 << 20));
+                            }
 
-                            let (specs, streamer) = BlockStreamer::build_streaming(
+                            let (specs, streamer) = BlockStreamer::build_streaming_with_caps(
                                 &be,
-                                l_cnt,
-                                block_cap,
+                                &block_caps,
                                 16 << 20,
                                 |local_bi, sw| pack_llm_block(&st, &cfg_c, l_start + local_bi, sw),
                                 |local_bi| {
-                                    let mut b = BlobBuilder::from_vec(vec![0u8; block_cap]);
+                                    let mut b = BlobBuilder::with_capacity(block_caps[local_bi]);
                                     let sp =
                                         pack_llm_block(&st, &cfg_c, l_start + local_bi, &mut b)?;
                                     Ok((sp, b.finish_vec()))
@@ -3075,21 +3426,13 @@ impl Qwen3MultiGpuEngine {
                         unsafe {
                             let emb_base = st0.embed_gpu.as_ref().unwrap().as_ptr() as *const u8;
                             let esp = st0.embed_spec.as_ref().unwrap();
-                            let sc_ptr = esp
-                                .scale_off
-                                .map(|o| emb_base.add(o) as *const f32)
-                                .unwrap_or(std::ptr::null());
-                            dk_llm_embed_gather_bf16(
-                                emb_base.add(esp.w_off) as *const c_void,
-                                sc_ptr,
-                                i32::from(esp.scale_is_scalar),
-                                i32::from(esp.is_int8),
-                                esp.convrot_group_size as i32,
+                            esp.launch_gather(
+                                emb_base,
                                 st0.ws.ptr_offset(st0.wsl.off_prompt_ids) as *const i32,
                                 st0.ws.ptr_offset(st0.wsl.off_h),
-                                p_len as i32,
-                                st0.cfg.vocab_size as i32,
-                                st0.cfg.hidden_size as i32,
+                                p_len,
+                                st0.cfg.vocab_size,
+                                st0.cfg.hidden_size,
                                 s0,
                             );
                         }
@@ -3381,21 +3724,13 @@ impl Qwen3MultiGpuEngine {
                             unsafe {
                                 let emb_base = st0.embed_gpu.as_ref().unwrap().as_ptr() as *const u8;
                                 let esp = st0.embed_spec.as_ref().unwrap();
-                                let sc_ptr = esp
-                                    .scale_off
-                                    .map(|o| emb_base.add(o) as *const f32)
-                                    .unwrap_or(std::ptr::null());
-                                dk_llm_embed_gather_bf16(
-                                    emb_base.add(esp.w_off) as *const c_void,
-                                    sc_ptr,
-                                    i32::from(esp.scale_is_scalar),
-                                    i32::from(esp.is_int8),
-                                    esp.convrot_group_size as i32,
+                                esp.launch_gather(
+                                    emb_base,
                                     st0.ws.ptr_offset(st0.wsl.off_cur_tok) as *const i32,
                                     st0.ws.ptr_offset(st0.wsl.off_h),
                                     1,
-                                    st0.cfg.vocab_size as i32,
-                                    st0.cfg.hidden_size as i32,
+                                    st0.cfg.vocab_size,
+                                    st0.cfg.hidden_size,
                                     s0,
                                 );
                             }

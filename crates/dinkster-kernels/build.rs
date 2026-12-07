@@ -44,6 +44,7 @@ fn find_cutlass_include() -> Option<PathBuf> {
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(dk_no_cuda)");
     println!("cargo:rerun-if-changed=cuda/kernels.cu");
+    println!("cargo:rerun-if-changed=cuda/quant4.cu");
     println!("cargo:rerun-if-changed=cuda/ck");
     println!("cargo:rerun-if-changed=cuda/fa2");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -65,6 +66,7 @@ fn main() {
 
     let sources: &[(&str, &str)] = &[
         ("kernels", "cuda/kernels.cu"),
+        ("quant4", "cuda/quant4.cu"),
         ("fa2_api", "cuda/fa2/fa2_api.cu"),
         ("fa2_fwd_hdim64", "cuda/fa2/fa2_fwd_hdim64.cu"),
         ("fa2_fwd_hdim96", "cuda/fa2/fa2_fwd_hdim96.cu"),
@@ -139,7 +141,6 @@ fn main() {
                     "-O3",
                     "-DNDEBUG",
                     "-std=c++20",
-                    &format!("-arch={arch}"),
                     "-U__CUDA_NO_HALF_OPERATORS__",
                     "-U__CUDA_NO_HALF_CONVERSIONS__",
                     "-U__CUDA_NO_BFLOAT16_OPERATORS__",
@@ -150,6 +151,14 @@ fn main() {
                     "--expt-extended-lambda",
                     "--use_fast_math",
                 ]);
+                if *stem == "quant4" && arch == "sm_120" {
+                    cmd.args([
+                        "-gencode=arch=compute_120a,code=sm_120a",
+                        "-DDK_HAVE_SM120A_FP4=1",
+                    ]);
+                } else {
+                    cmd.arg(&format!("-arch={arch}"));
+                }
                 if cfg!(windows) {
                     cmd.args(["-Xcompiler=/Zc:preprocessor", "--diag-suppress=177"]);
                 } else {

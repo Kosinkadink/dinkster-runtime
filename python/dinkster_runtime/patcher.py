@@ -608,6 +608,79 @@ def _get_ffi() -> ctypes.CDLL:
     ]
     lib.dk_mgpu_wan_forward_f32.restype = ctypes.c_int32
 
+    lib.dk_flux_set_pv_skip_eps.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_float]
+    lib.dk_flux_set_pv_skip_eps.restype = ctypes.c_int32
+    lib.dk_flux_read_pv_skip_stats.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.dk_flux_read_pv_skip_stats.restype = ctypes.c_int32
+
+    lib.dk_wan_set_pv_skip_eps.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_float]
+    lib.dk_wan_set_pv_skip_eps.restype = ctypes.c_int32
+    lib.dk_wan_read_pv_skip_stats.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.dk_wan_read_pv_skip_stats.restype = ctypes.c_int32
+
+    lib.dk_minimax_image_vae_decode_f32.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+    ]
+    lib.dk_minimax_image_vae_decode_f32.restype = ctypes.c_int32
+
+    lib.dk_qwen3vl_encoder_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.dk_qwen3vl_encoder_create.restype = ctypes.c_void_p
+    lib.dk_qwen3vl_encoder_destroy.argtypes = [ctypes.c_void_p]
+    lib.dk_qwen3vl_encoder_destroy.restype = None
+    lib.dk_qwen3vl_encoder_hidden_size.argtypes = [ctypes.c_void_p]
+    lib.dk_qwen3vl_encoder_hidden_size.restype = ctypes.c_size_t
+    lib.dk_qwen3vl_encoder_encode.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+    ]
+    lib.dk_qwen3vl_encoder_encode.restype = ctypes.c_int32
+    lib.dk_qwen3vl_encoder_cache_prefix.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_size_t,
+    ]
+    lib.dk_qwen3vl_encoder_cache_prefix.restype = ctypes.c_void_p
+    lib.dk_qwen3vl_prefix_destroy.argtypes = [ctypes.c_void_p]
+    lib.dk_qwen3vl_prefix_destroy.restype = None
+    lib.dk_qwen3vl_encoder_encode_with_prefix.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+    ]
+    lib.dk_qwen3vl_encoder_encode_with_prefix.restype = ctypes.c_int32
+    lib.dk_qwen3vl_park_to_host.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+    lib.dk_qwen3vl_park_to_host.restype = ctypes.c_int32
+    lib.dk_qwen3vl_resume_on_gpu.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.dk_qwen3vl_resume_on_gpu.restype = ctypes.c_int32
+
     _LIB_CACHE = lib
     return lib
 
@@ -1952,6 +2025,29 @@ class DinksterFluxEngine(_DinksterUnifiedEngineMixin):
         res = out_dev.to(device=orig_dev, dtype=orig_dt) if (orig_dev != exec_dev or orig_dt != out_dev.dtype) else out_dev
         return res.unsqueeze(2) if squeeze_t else res
 
+    def set_pv_skip_eps(self, eps: float | None) -> None:
+        self._ensure_loaded()
+        rc = self._lib.dk_flux_set_pv_skip_eps(
+            self._handle,
+            1 if eps is not None else 0,
+            float(eps or 0.0),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_flux_set_pv_skip_eps")
+
+    def read_pv_skip_stats(self) -> tuple[int, int]:
+        self._ensure_loaded()
+        sk = ctypes.c_uint64(0)
+        tot = ctypes.c_uint64(0)
+        rc = self._lib.dk_flux_read_pv_skip_stats(
+            self._handle,
+            ctypes.byref(sk),
+            ctypes.byref(tot),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_flux_read_pv_skip_stats")
+        return int(sk.value), int(tot.value)
+
 
 class DinksterWanEngine(_DinksterUnifiedEngineMixin):
     """Unified Cross-Attention Video DiT Engine (`Wan 2.1` & `Wan 2.2` `1.3B` / `5B TI2V` / `14B` T2V & I2V)."""
@@ -2075,6 +2171,29 @@ class DinksterWanEngine(_DinksterUnifiedEngineMixin):
         if orig_dev != exec_dev or orig_dt != out_dev.dtype:
             return out_dev.to(device=orig_dev, dtype=orig_dt)
         return out_dev
+
+    def set_pv_skip_eps(self, eps: float | None) -> None:
+        self._ensure_loaded()
+        rc = self._lib.dk_wan_set_pv_skip_eps(
+            self._handle,
+            1 if eps is not None else 0,
+            float(eps or 0.0),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_wan_set_pv_skip_eps")
+
+    def read_pv_skip_stats(self) -> tuple[int, int]:
+        self._ensure_loaded()
+        sk = ctypes.c_uint64(0)
+        tot = ctypes.c_uint64(0)
+        rc = self._lib.dk_wan_read_pv_skip_stats(
+            self._handle,
+            ctypes.byref(sk),
+            ctypes.byref(tot),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_wan_read_pv_skip_stats")
+        return int(sk.value), int(tot.value)
 
 
 def _resolve_host_modules(model_patcher: Any) -> tuple[Any, Any, Any]:
@@ -3550,3 +3669,161 @@ class DinksterMultiGpuWanEngine:
         if rc != 0:
             _raise_last_err(self._lib, "dk_mgpu_wan_forward_f32")
         return out_f32.to(device=orig_dev, dtype=orig_dt)
+
+
+def decode_minimax_image_vae(
+    backend: DinksterBackend,
+    checkpoint_path: str | Path,
+    latent: Any,
+) -> Any:
+    """Decodes `[C=24, H, W]` or `[1, 24, H, W]` or `[1, 24, 1, H, W]` latent via MiniMaxH3ImageVAE / PH3ImageVAE."""
+    import torch
+
+    lib = _get_ffi()
+    lat = latent.detach().to(device="cpu", dtype=torch.float32)
+    if lat.ndim == 5:
+        lat = lat[0, :, 0]
+    elif lat.ndim == 4:
+        lat = lat[0]
+    lat = lat.contiguous()
+    _, lat_h, lat_w = lat.shape
+    out_rgb = torch.empty((1, lat_h * 16, lat_w * 16, 3), dtype=torch.float32)
+    rc = lib.dk_minimax_image_vae_decode_f32(
+        backend._handle,
+        str(checkpoint_path).encode("utf-8"),
+        ctypes.cast(lat.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+        lat.numel(),
+        int(lat_h),
+        int(lat_w),
+        ctypes.cast(out_rgb.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+        out_rgb.numel(),
+    )
+    if rc != 0:
+        _raise_last_err(lib, "dk_minimax_image_vae_decode_f32")
+    return out_rgb
+
+
+class DinksterQwen3VlPrefixCache:
+    """Opaque device-resident prefix KV cache handle for `DinksterQwen3VlEncoder`."""
+
+    def __init__(self, lib: ctypes.CDLL, handle: int, prefix_len: int) -> None:
+        self._lib = lib
+        self._handle: int | None = handle
+        self.prefix_len = prefix_len
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.dk_qwen3vl_prefix_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class DinksterQwen3VlEncoder:
+    """Native 4-bit / 8-bit / BF16 Qwen3-VL encoder with `< 30 ms` persistent prefix KV caching & VMM stage parking."""
+
+    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
+        self._lib = _get_ffi()
+        self.backend = backend
+        self._handle = self._lib.dk_qwen3vl_encoder_create(
+            backend._handle,
+            str(checkpoint_path).encode("utf-8"),
+        )
+        if not self._handle:
+            _raise_last_err(self._lib, "dk_qwen3vl_encoder_create")
+        self.hidden_size = int(self._lib.dk_qwen3vl_encoder_hidden_size(self._handle))
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.dk_qwen3vl_encoder_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def encode(self, token_ids: list[int], modality_tags: list[int] | None = None) -> Any:
+        import torch
+
+        n = len(token_ids)
+        tags = modality_tags if modality_tags is not None else [1] * n
+        ids_t = torch.tensor(token_ids, dtype=torch.int64).contiguous()
+        tags_t = torch.tensor(tags, dtype=torch.int64).contiguous()
+        out = torch.empty((n, self.hidden_size), dtype=torch.float32)
+        rc = self._lib.dk_qwen3vl_encoder_encode(
+            self._handle,
+            ctypes.cast(ids_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
+            ctypes.cast(tags_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
+            n,
+            ctypes.cast(out.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            out.numel(),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_qwen3vl_encoder_encode")
+        return out
+
+    def cache_prefix(
+        self,
+        prefix_ids: list[int],
+        prefix_tags: list[int] | None = None,
+    ) -> DinksterQwen3VlPrefixCache:
+        import torch
+
+        n = len(prefix_ids)
+        tags = prefix_tags if prefix_tags is not None else [1] * n
+        ids_t = torch.tensor(prefix_ids, dtype=torch.int64).contiguous()
+        tags_t = torch.tensor(tags, dtype=torch.int64).contiguous()
+        ph = self._lib.dk_qwen3vl_encoder_cache_prefix(
+            self._handle,
+            ctypes.cast(ids_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
+            ctypes.cast(tags_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
+            n,
+        )
+        if not ph:
+            _raise_last_err(self._lib, "dk_qwen3vl_encoder_cache_prefix")
+        return DinksterQwen3VlPrefixCache(self._lib, ph, n)
+
+    def encode_with_prefix(
+        self,
+        prefix: DinksterQwen3VlPrefixCache,
+        suffix_ids: list[int],
+        suffix_tags: list[int] | None = None,
+    ) -> Any:
+        import torch
+
+        sn = len(suffix_ids)
+        total_n = prefix.prefix_len + sn
+        tags = suffix_tags if suffix_tags is not None else [1] * sn
+        ids_t = torch.tensor(suffix_ids, dtype=torch.int64).contiguous()
+        tags_t = torch.tensor(tags, dtype=torch.int64).contiguous()
+        out = torch.empty((total_n, self.hidden_size), dtype=torch.float32)
+        rc = self._lib.dk_qwen3vl_encoder_encode_with_prefix(
+            self._handle,
+            prefix._handle,
+            ctypes.cast(ids_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
+            ctypes.cast(tags_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
+            sn,
+            ctypes.cast(out.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            out.numel(),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_qwen3vl_encoder_encode_with_prefix")
+        return out
+
+    def park_to_host(self) -> int:
+        freed = ctypes.c_size_t(0)
+        rc = self._lib.dk_qwen3vl_park_to_host(self._handle, ctypes.byref(freed))
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_qwen3vl_park_to_host")
+        return int(freed.value)
+
+    def resume_on_gpu(self, headroom_bytes: int = 0) -> int:
+        mapped = ctypes.c_size_t(0)
+        rc = self._lib.dk_qwen3vl_resume_on_gpu(
+            self._handle,
+            int(headroom_bytes),
+            ctypes.byref(mapped),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_qwen3vl_resume_on_gpu")
+        return int(mapped.value)

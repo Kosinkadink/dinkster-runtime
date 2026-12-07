@@ -16,6 +16,8 @@ use dinkster_models::{
         refine_minimax_h3_text_embeds, H3Conditioning, H3Keyframe, H3RefBlock, H3RefKind,
         MiniMaxH3Model,
     },
+    minimax_video_vae::decode_minimax_image_vae,
+    qwen3_vl::{Qwen3VlEncoder, Qwen3VlPrefixCache},
     unet::{
         AnimateDiffConfig, AnimateDiffContextOptions, AnimateDiffFuseMethod, AnimateDiffSchedule,
         ConvUNetEngine,
@@ -2574,6 +2576,348 @@ pub unsafe extern "C" fn dk_mgpu_wan_forward_f32(
             bail!("dk_mgpu_wan_forward_f32 output len {} != expected {out_len}", out.len());
         }
         std::ptr::copy_nonoverlapping(out.as_ptr(), out_ptr, out_len);
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+// ============================================================================
+// Stage 3 C-ABI Entry Points (`FP8 PV-Skip`, `MiniMax Image 2D VAE`, `4-bit Qwen3-VL + Prefix Cache`)
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_set_pv_skip_eps(
+    h: *mut DkFluxEngineHandle,
+    enable: i32,
+    eps: f32,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkFluxEngineHandle");
+        }
+        (*h).engine
+            .set_pv_skip_eps(if enable != 0 { Some(eps) } else { None })?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_read_pv_skip_stats(
+    h: *const DkFluxEngineHandle,
+    out_skipped: *mut u64,
+    out_total: *mut u64,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkFluxEngineHandle");
+        }
+        let (sk, tot) = (*h).engine.read_pv_skip_stats()?;
+        if !out_skipped.is_null() {
+            *out_skipped = sk;
+        }
+        if !out_total.is_null() {
+            *out_total = tot;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_wan_set_pv_skip_eps(
+    h: *mut DkWanEngineHandle,
+    enable: i32,
+    eps: f32,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkWanEngineHandle");
+        }
+        (*h).engine
+            .set_pv_skip_eps(if enable != 0 { Some(eps) } else { None })?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_wan_read_pv_skip_stats(
+    h: *const DkWanEngineHandle,
+    out_skipped: *mut u64,
+    out_total: *mut u64,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkWanEngineHandle");
+        }
+        let (sk, tot) = (*h).engine.read_pv_skip_stats()?;
+        if !out_skipped.is_null() {
+            *out_skipped = sk;
+        }
+        if !out_total.is_null() {
+            *out_total = tot;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_image_vae_decode_f32(
+    backend_h: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+    latent_chw_ptr: *const f32,
+    latent_len: usize,
+    lat_h: usize,
+    lat_w: usize,
+    out_rgb_hwc_ptr: *mut f32,
+    out_rgb_len: usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if backend_h.is_null() || latent_chw_ptr.is_null() || out_rgb_hwc_ptr.is_null() {
+            bail!("Null pointer in dk_minimax_image_vae_decode_f32");
+        }
+        let ckpt = cstr_to_str(ckpt_path)?;
+        let lat = std::slice::from_raw_parts(latent_chw_ptr, latent_len);
+        let dec = decode_minimax_image_vae(&(*backend_h).backend, ckpt, lat, lat_h, lat_w)?;
+        if dec.frames.len() != out_rgb_len {
+            bail!(
+                "dk_minimax_image_vae_decode_f32 output len {} != expected {out_rgb_len}",
+                dec.frames.len()
+            );
+        }
+        std::ptr::copy_nonoverlapping(dec.frames.as_ptr(), out_rgb_hwc_ptr, out_rgb_len);
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+pub struct DkQwen3VlEncoderHandle {
+    pub engine: Qwen3VlEncoder,
+}
+
+pub struct DkQwen3VlPrefixHandle {
+    pub cache: Qwen3VlPrefixCache,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_encoder_create(
+    backend_h: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+) -> *mut DkQwen3VlEncoderHandle {
+    let res = (|| -> Result<DkQwen3VlEncoderHandle> {
+        if backend_h.is_null() {
+            bail!("Null DkBackendHandle");
+        }
+        let ckpt = cstr_to_str(ckpt_path)?;
+        let engine = Qwen3VlEncoder::load(&(*backend_h).backend, ckpt)?;
+        Ok(DkQwen3VlEncoderHandle { engine })
+    })();
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_encoder_destroy(h: *mut DkQwen3VlEncoderHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_encoder_hidden_size(h: *const DkQwen3VlEncoderHandle) -> usize {
+    if h.is_null() {
+        return 0;
+    }
+    (*h).engine.arch().hidden_size
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_encoder_encode(
+    h: *mut DkQwen3VlEncoderHandle,
+    token_ids_ptr: *const i64,
+    modality_tags_ptr: *const i64,
+    seq_len: usize,
+    out_hidden_f32_ptr: *mut f32,
+    out_len: usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() || token_ids_ptr.is_null() || modality_tags_ptr.is_null() || out_hidden_f32_ptr.is_null() {
+            bail!("Null pointer in dk_qwen3vl_encoder_encode");
+        }
+        let ids = std::slice::from_raw_parts(token_ids_ptr, seq_len);
+        let tags = std::slice::from_raw_parts(modality_tags_ptr, seq_len);
+        let enc = (*h).engine.encode(ids, tags)?;
+        if enc.hidden_states.len() != out_len {
+            bail!(
+                "dk_qwen3vl_encoder_encode output len {} != expected {out_len}",
+                enc.hidden_states.len()
+            );
+        }
+        std::ptr::copy_nonoverlapping(enc.hidden_states.as_ptr(), out_hidden_f32_ptr, out_len);
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_encoder_cache_prefix(
+    h: *mut DkQwen3VlEncoderHandle,
+    prefix_ids_ptr: *const i64,
+    prefix_tags_ptr: *const i64,
+    prefix_len: usize,
+) -> *mut DkQwen3VlPrefixHandle {
+    let res = (|| -> Result<DkQwen3VlPrefixHandle> {
+        if h.is_null() || prefix_ids_ptr.is_null() || prefix_tags_ptr.is_null() {
+            bail!("Null pointer in dk_qwen3vl_encoder_cache_prefix");
+        }
+        let ids = std::slice::from_raw_parts(prefix_ids_ptr, prefix_len);
+        let tags = std::slice::from_raw_parts(prefix_tags_ptr, prefix_len);
+        let cache = (*h).engine.cache_prefix(ids, tags)?;
+        Ok(DkQwen3VlPrefixHandle { cache })
+    })();
+    match res {
+        Ok(p) => Box::into_raw(Box::new(p)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_prefix_destroy(p: *mut DkQwen3VlPrefixHandle) {
+    if !p.is_null() {
+        drop(Box::from_raw(p));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_with_prefix(
+    h: *mut DkQwen3VlEncoderHandle,
+    prefix_h: *const DkQwen3VlPrefixHandle,
+    suffix_ids_ptr: *const i64,
+    suffix_tags_ptr: *const i64,
+    suffix_len: usize,
+    out_hidden_f32_ptr: *mut f32,
+    out_len: usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null()
+            || prefix_h.is_null()
+            || suffix_ids_ptr.is_null()
+            || suffix_tags_ptr.is_null()
+            || out_hidden_f32_ptr.is_null()
+        {
+            bail!("Null pointer in dk_qwen3vl_encoder_encode_with_prefix");
+        }
+        let ids = std::slice::from_raw_parts(suffix_ids_ptr, suffix_len);
+        let tags = std::slice::from_raw_parts(suffix_tags_ptr, suffix_len);
+        let enc = (*h).engine.encode_with_prefix(&(*prefix_h).cache, ids, tags)?;
+        if enc.hidden_states.len() != out_len {
+            bail!(
+                "dk_qwen3vl_encoder_encode_with_prefix output len {} != expected {out_len}",
+                enc.hidden_states.len()
+            );
+        }
+        std::ptr::copy_nonoverlapping(enc.hidden_states.as_ptr(), out_hidden_f32_ptr, out_len);
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_park_to_host(
+    h: *mut DkQwen3VlEncoderHandle,
+    out_freed_bytes: *mut usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkQwen3VlEncoderHandle");
+        }
+        let freed = (*h).engine.park_to_host()?;
+        if !out_freed_bytes.is_null() {
+            *out_freed_bytes = freed;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_resume_on_gpu(
+    h: *mut DkQwen3VlEncoderHandle,
+    headroom_bytes: usize,
+    out_mapped_bytes: *mut usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkQwen3VlEncoderHandle");
+        }
+        let mapped = (*h).engine.resume_on_gpu(headroom_bytes)?;
+        if !out_mapped_bytes.is_null() {
+            *out_mapped_bytes = mapped;
+        }
         Ok(())
     })();
     match res {

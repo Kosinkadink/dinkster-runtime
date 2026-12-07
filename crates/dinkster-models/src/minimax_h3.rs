@@ -17,13 +17,13 @@ use dinkster_kernels::{
     ck_int8_sdpa_scratch_bytes, ck_int8_sdpa_strided, dk_cast_f32_to_bf16,
     dk_gated_residual_segmented_bf16, dk_h3_pack_audio_to_f32, dk_h3_patchify_video_to_f32,
     dk_h3_unpack_neg_audio_from_f32, dk_h3_unpatchify_neg_video_from_f32,
-    dk_qk_rms_rope_split_half_bf16, dk_rms_adaln_segmented_bf16, dk_rms_norm_bf16, dk_silu_f32,
-    dk_swiglu_bf16, flash_attn_bf16_checked, has_cutlass_int8, launch_sol_attn,
-    sol_attn_workspace_bytes, EpilogueMode, InputAct,
+    dk_pdd_head_combine_f32, dk_qk_rms_rope_split_half_bf16, dk_rms_adaln_segmented_bf16,
+    dk_rms_norm_bf16, dk_silu_f32, dk_swiglu_bf16, flash_attn_bf16_checked, has_cutlass_int8,
+    launch_sol_attn, sol_attn_workspace_bytes, EpilogueMode, InputAct,
 };
 use dinkster_nn::{
     adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc},
-    exec_linear,
+    estimate_packed_linear_bytes, exec_linear,
     orchestrator::{park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage},
     pack_linear, pack_linear_to_vmm_at, prewarm_linear, prewarm_linear_exec,
     runtime_ext::{
@@ -103,6 +103,84 @@ pub fn simple_scheduler_sigmas(steps: usize) -> Vec<f32> {
     }
     sigs.push(0.0);
     sigs
+}
+
+/// Exact `samplers.simple_scheduler(MiniMaxH3ImageModelSampling(pdd_sigmas), steps)`.
+pub fn pdd_simple_scheduler_sigmas(pdd_sigmas_desc: &[f32], steps: usize) -> Vec<f32> {
+    if pdd_sigmas_desc.len() < 2 || steps == 0 {
+        return simple_scheduler_sigmas(steps.max(1));
+    }
+    let mut asc: Vec<f32> = pdd_sigmas_desc.to_vec();
+    asc.reverse(); // ascending from 0.0 to 1.0
+    let n = asc.len() - 1;
+    let timesteps = 1000usize;
+    let mut table = Vec::with_capacity(timesteps);
+    for i in 1..=timesteps {
+        let pos = ((i as f32) / (timesteps as f32)).clamp(0.0, 1.0) * (n as f32);
+        let idx = (pos.floor() as usize).min(n - 1);
+        let frac = pos - (idx as f32);
+        table.push(asc[idx] + frac * (asc[idx + 1] - asc[idx]));
+    }
+    let ss = timesteps as f64 / steps as f64;
+    let mut sigs = Vec::with_capacity(steps + 1);
+    for x in 0..steps {
+        let idx = timesteps - (1 + (x as f64 * ss) as usize);
+        sigs.push(table[idx]);
+    }
+    sigs.push(0.0);
+    sigs
+}
+
+/// Parses `{"transformer": {"pdd_sigmas": [...]}}` from a MiniMax-H3-Image `.safetensors` header.
+pub fn parse_h3_pdd_sigmas(st: &SafetensorsFile) -> Option<Vec<f32>> {
+    let cfg_str = st.metadata_str("config")?;
+    let v: serde_json::Value = serde_json::from_str(cfg_str).ok()?;
+    let arr = v
+        .get("transformer")
+        .and_then(|t| t.get("pdd_sigmas"))
+        .or_else(|| v.get("pdd_sigmas"))?
+        .as_array()?;
+    let sigs: Vec<f32> = arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+    if sigs.len() >= 2 {
+        Some(sigs)
+    } else {
+        None
+    }
+}
+
+fn compute_pdd_head_weights8(pdd_steps: usize, grid: &[f32], sample_sigmas: &[f32], sigma: f32) -> [f32; 8] {
+    let mut w8 = [0.0f32; 8];
+    w8[0] = 1.0;
+    if pdd_steps <= 1 || grid.len() < pdd_steps + 1 || sample_sigmas.is_empty() {
+        return w8;
+    }
+    let i = sample_sigmas
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| ((*a - sigma).abs()).total_cmp(&((*b - sigma).abs())))
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    let sigma_next = sample_sigmas[(i + 1).min(sample_sigmas.len() - 1)];
+    let nearest = |s: f32| -> usize {
+        (0..=pdd_steps)
+            .min_by(|&a, &b| ((grid[a] - s).abs()).total_cmp(&((grid[b] - s).abs())))
+            .unwrap_or(0)
+    };
+    let start = nearest(sigma).min(pdd_steps - 1);
+    let stop = nearest(sigma_next).max(start + 1).min(pdd_steps);
+    let mut dt_sum = 0.0f32;
+    for k in start..stop {
+        dt_sum += grid[k] - grid[k + 1];
+    }
+    if dt_sum > 1e-8 {
+        let first = start.max(1);
+        for k in first..stop {
+            if k < 8 {
+                w8[k] = (grid[k] - grid[k + 1]) / dt_sum;
+            }
+        }
+    }
+    w8
 }
 
 // ============================================================================
@@ -300,6 +378,8 @@ pub struct H3SampleOptions {
     pub context_windows: Option<ContextWindowConfig>,
     /// Upstream ComfyUI `CORE-761` (`4fecde5`) sequential window warmup + joint finish.
     pub sequential_warmup: SequentialWarmupConfig,
+    /// Optional N-D `CompositeWindowPlan` spatial tiling layers (e.g. `WindowPlanLayer::SpatialTile2D` for `16.82+ MP` stills on low-VRAM cards).
+    pub spatial_window_layers: Vec<WindowPlanLayer>,
 }
 
 pub struct DitSampleResult {
@@ -859,8 +939,11 @@ fn build_step_seg_ids_and_unique_t(
         }
     }
 
-    // Collect sorted `unique_t` using exact f32 total_cmp
-    let mut t_set: Vec<f32> = vec![t_v, t_a];
+    // Collect sorted `unique_t` from active segments only (avoids evaluating unused audio AdaLN row on MiniMax-H3-Image!)
+    let mut t_set: Vec<f32> = Vec::with_capacity(geo.segments.len() + 4);
+    if geo.segments.is_empty() {
+        t_set.push(t_v);
+    }
     for &(_, _, k) in &geo.segments {
         t_set.push(seg_t[k as usize]);
     }
@@ -1753,6 +1836,7 @@ struct WorkspaceLayout {
     off_io_f32: usize,
     off_hook_mid: usize,
     max_embed_rows: usize,
+    max_out_proj_dim: usize,
     total_ws: usize,
 }
 
@@ -1763,6 +1847,7 @@ impl WorkspaceLayout {
         max_embed_rows: usize,
         max_t_slots: usize,
         max_hook_rank: usize,
+        max_out_proj_dim: usize,
         attn_cfg: &AttentionConfig,
     ) -> Self {
         let align = |x: usize| (x + 255) & !255;
@@ -1813,8 +1898,9 @@ impl WorkspaceLayout {
                     .max(cap_s_len * HIDDEN_SIZE * 2)
                 + 4096,
         );
-        let io_f32_bytes = (max_embed_rows * HIDDEN_SIZE * 4).max(max_embed_rows * VIDEO_PATCH_DIM * 4);
-        let off_hook_mid = align(off_io_f32 + io_f32_bytes + (max_embed_rows * VIDEO_PATCH_DIM * 4));
+        let out_p_dim = max_out_proj_dim.max(VIDEO_PATCH_DIM);
+        let io_f32_bytes = (max_embed_rows * HIDDEN_SIZE * 4).max(max_embed_rows * out_p_dim * 4);
+        let off_hook_mid = align(off_io_f32 + io_f32_bytes + (max_embed_rows * out_p_dim * 4));
         let total_ws = align(off_hook_mid + cap_s_len * hook_rank * 2);
 
         Self {
@@ -1839,6 +1925,7 @@ impl WorkspaceLayout {
             off_io_f32,
             off_hook_mid,
             max_embed_rows,
+            max_out_proj_dim: out_p_dim,
             total_ws,
         }
     }
@@ -1934,10 +2021,11 @@ pub struct MiniMaxH3Cond<'a> {
     pub aud_t: usize,
     pub conditioning: &'a H3Conditioning,
     pub context_windows: Option<&'a ContextWindowConfig>,
+    pub spatial_window_layers: &'a [WindowPlanLayer],
     pub attn: &'a AttentionConfig,
 }
 
-/// Pure 50-layer MiniMax H3 Joint Audio-Video DiT velocity predictor, cleanly decoupled from
+/// Pure 50-layer MiniMax H3 Joint Audio-Video & MiniMax-H3-Image DiT velocity predictor, cleanly decoupled from
 /// `dinkster_samplers::CFGGuider`, schedulers, and `EasyCache`/`LazyCache`.
 pub struct MiniMaxH3Model {
     backend: Arc<CudaBackend>,
@@ -1950,10 +2038,13 @@ pub struct MiniMaxH3Model {
     head_mirror: Option<(PinnedHostBuffer, usize)>,
     parked: bool,
     v_patch_spec: LinearSpec,
-    a_patch_spec: LinearSpec,
+    a_patch_spec: Option<LinearSpec>,
     final_norm_off: usize,
     v_out_spec: LinearSpec,
-    a_out_spec: LinearSpec,
+    a_out_spec: Option<LinearSpec>,
+    pdd_steps: usize,
+    pdd_sigmas: Option<Vec<f32>>,
+    active_sample_sigmas: Option<Vec<f32>>,
     specs: Vec<DitBlockSpec>,
     streamer: BlockStreamer,
     hook_targets: Vec<LayerTargetDesc>,
@@ -2034,12 +2125,22 @@ impl MiniMaxH3Model {
             adaln.prehoist(backend, t_vals)?;
         }
 
-        let mut head_builder = BlobBuilder::with_capacity(8 << 20);
+        let mut head_builder = BlobBuilder::with_capacity(16 << 20);
         let v_patch_spec = pack_linear(st, "video_patch_proj", DType::F32, None, &mut head_builder)?;
-        let a_patch_spec = pack_linear(st, "audio_patch_proj", DType::F32, None, &mut head_builder)?;
+        let a_patch_spec = if st.contains("audio_patch_proj.weight") {
+            Some(pack_linear(st, "audio_patch_proj", DType::F32, None, &mut head_builder)?)
+        } else {
+            None
+        };
         let final_norm_off = head_builder.push_aligned(&st.read_bf16_bytes("final_layer.norm.weight")?);
         let v_out_spec = pack_linear(st, "final_layer.video_out", DType::F32, None, &mut head_builder)?;
-        let a_out_spec = pack_linear(st, "final_layer.audio_out", DType::F32, None, &mut head_builder)?;
+        let a_out_spec = if st.contains("final_layer.audio_out.weight") {
+            Some(pack_linear(st, "final_layer.audio_out", DType::F32, None, &mut head_builder)?)
+        } else {
+            None
+        };
+        let pdd_steps = (v_out_spec.out_features / VIDEO_PATCH_DIM).max(1);
+        let pdd_sigmas = parse_h3_pdd_sigmas(st);
         let head_blob = head_builder.finish_vec();
         let head_gpu = VmmAllocation::alloc(backend, head_blob.len())?;
         head_gpu.copy_from_host_async(0, &head_blob, backend.compute_stream())?;
@@ -2051,15 +2152,16 @@ impl MiniMaxH3Model {
             init_max_embed_rows.max(1024),
             init_max_t_slots.max(4),
             256,
+            v_out_spec.out_features,
             attn_cfg,
         );
         let ws = VmmAllocation::alloc(backend, wsl.total_ws)?;
 
-        let block_is_int8 = matches!(
-            st.module_quant_spec("blocks.0.mlp.fc1")?,
-            dinkster_safetensors::QuantSpec::Int8Tensorwise { .. }
-        );
-        let dit_block_cap = if block_is_int8 { 388 << 20 } else { 768 << 20 };
+        let est_b0 = estimate_packed_linear_bytes(st, "blocks.0.attn.qkv_proj", DType::BF16)?
+            + estimate_packed_linear_bytes(st, "blocks.0.attn.out_proj", DType::BF16)?
+            + estimate_packed_linear_bytes(st, "blocks.0.mlp.fc1", DType::BF16)?
+            + estimate_packed_linear_bytes(st, "blocks.0.mlp.fc2", DType::BF16)?;
+        let dit_block_cap = ((est_b0 + (4 << 20)) + ((2 << 20) - 1)) & !((2 << 20) - 1);
         let headroom = (32 << 20) + extra_vmm_headroom_bytes;
 
         fn pack_dit_sink(
@@ -2238,6 +2340,9 @@ impl MiniMaxH3Model {
             final_norm_off,
             v_out_spec,
             a_out_spec,
+            pdd_steps,
+            pdd_sigmas,
+            active_sample_sigmas: None,
             specs,
             streamer,
             hook_targets,
@@ -2257,6 +2362,50 @@ impl MiniMaxH3Model {
 
     pub fn num_resident_blocks(&self) -> usize {
         self.streamer.num_resident()
+    }
+
+    pub fn is_image_model(&self) -> bool {
+        self.a_patch_spec.is_none()
+    }
+
+    pub fn pdd_steps(&self) -> usize {
+        self.pdd_steps
+    }
+
+    pub fn pdd_sigmas(&self) -> Option<&[f32]> {
+        self.pdd_sigmas.as_deref()
+    }
+
+    pub fn set_sample_sigmas(&mut self, sigmas: &[f32]) {
+        self.active_sample_sigmas = Some(sigmas.to_vec());
+    }
+
+    pub fn default_sigmas(&self, steps: usize) -> Vec<f32> {
+        if let Some(ref grid) = self.pdd_sigmas {
+            pdd_simple_scheduler_sigmas(grid, steps)
+        } else {
+            simple_scheduler_sigmas(steps)
+        }
+    }
+
+    fn pdd_weights8_for_sigma(&self, sigma: f32) -> [f32; 8] {
+        if self.pdd_steps <= 1 {
+            let mut w = [0.0f32; 8];
+            w[0] = 1.0;
+            return w;
+        }
+        let default_grid: Vec<f32>;
+        let grid: &[f32] = if let Some(ref g) = self.pdd_sigmas {
+            g.as_slice()
+        } else {
+            default_grid = simple_scheduler_sigmas(self.pdd_steps);
+            default_grid.as_slice()
+        };
+        let sample_sigs: &[f32] = self
+            .active_sample_sigmas
+            .as_deref()
+            .unwrap_or(grid);
+        compute_pdd_head_weights8(self.pdd_steps, grid, sample_sigs, sigma)
     }
 
     pub fn load_seconds(&self) -> f64 {
@@ -2415,7 +2564,15 @@ impl MiniMaxH3Model {
         let new_e = embed_rows.max(self.wsl.max_embed_rows).max(1024);
         let new_t = t_slots.max(self.wsl.max_t_slots).max(4);
         let new_hr = req_hook_rank.max(self.wsl.max_hook_rank).max(256);
-        let new_wsl = WorkspaceLayout::plan(&self.backend, new_s, new_e, new_t, new_hr, attn_cfg);
+        let new_wsl = WorkspaceLayout::plan(
+            &self.backend,
+            new_s,
+            new_e,
+            new_t,
+            new_hr,
+            self.v_out_spec.out_features,
+            attn_cfg,
+        );
         // Unmap old `ws` BEFORE allocating larger `ws` so VMM never spikes!
         let _ = self.ws.unmap();
         self.ws = VmmAllocation::alloc(&self.backend, new_wsl.total_ws)?;
@@ -2556,11 +2713,15 @@ impl MiniMaxH3Model {
         }
         prewarm_linear(&self.backend, &self.v_patch_spec, geo.total_video_embed_rows)?;
         if geo.total_audio_embed_rows > 0 {
-            prewarm_linear(&self.backend, &self.a_patch_spec, geo.total_audio_embed_rows)?;
+            if let Some(ref ap) = self.a_patch_spec {
+                prewarm_linear(&self.backend, ap, geo.total_audio_embed_rows)?;
+            }
         }
         prewarm_linear(&self.backend, &self.v_out_spec, geo.target_video_rows)?;
         if geo.target_audio_rows > 0 {
-            prewarm_linear(&self.backend, &self.a_out_spec, geo.target_audio_rows)?;
+            if let Some(ref ao) = self.a_out_spec {
+                prewarm_linear(&self.backend, ao, geo.target_audio_rows)?;
+            }
         }
         self.backend.sync_compute()?;
         self.prewarmed_s_lens.push(s_len);
@@ -2603,6 +2764,10 @@ impl MiniMaxH3Model {
 
         // 2. Project all audio rows (`cond_audio_rows` + `target_audio_rows`) and scatter to contiguous audio segments!
         if geo.total_audio_embed_rows > 0 {
+            let ap = self
+                .a_patch_spec
+                .as_ref()
+                .context("Audio tokens provided to MiniMax-H3-Image checkpoint without audio_patch_proj")?;
             let mut all_a = Vec::with_capacity(geo.total_audio_embed_rows * AUDIO_CHANNELS);
             all_a.extend_from_slice(&geo.cond_audio_rows);
             if aud_t > 0 {
@@ -2612,7 +2777,7 @@ impl MiniMaxH3Model {
             unsafe {
                 exec_linear(
                     &self.backend,
-                    &self.a_patch_spec,
+                    ap,
                     self.head_gpu.as_ptr(),
                     self.ws.ptr_offset(off_patch_in),
                     geo.total_audio_embed_rows,
@@ -3091,6 +3256,7 @@ impl MiniMaxH3Model {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_final_layer_and_unpatch(
         &self,
         geo: &PackedGeometry,
@@ -3102,6 +3268,7 @@ impl MiniMaxH3Model {
         orig_h: usize,
         orig_w: usize,
         aud_t: usize,
+        sigma: f32,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let stream = self.backend.compute_stream();
         let scratch = LinearScratch {
@@ -3151,40 +3318,60 @@ impl MiniMaxH3Model {
                 self.ws.ptr_offset(out_proj_buf),
                 &scratch,
             )?;
-            let vr = self.ws.download_vec::<f32>(out_proj_buf, geo.target_video_rows * VIDEO_PATCH_DIM)?;
-
-            let ar = if geo.target_audio_rows > 0 {
-                dk_rms_adaln_segmented_bf16(
-                    (src_h_ptr as *const u8).add(geo.target_audio_start * HIDDEN_SIZE * 2) as *const c_void,
-                    head_base_u8.add(self.final_norm_off) as *const c_void,
-                    f_shift,
-                    f_scale,
-                    a_seg_ptr,
-                    self.ws.ptr_offset(self.wsl.off_io_f32),
-                    geo.target_audio_rows as i64,
-                    HIDDEN_SIZE as i64,
-                    NORM_EPS,
-                    1,
+            let vr = if self.pdd_steps > 1 {
+                let w8 = self.pdd_weights8_for_sigma(sigma);
+                dk_pdd_head_combine_f32(
+                    self.ws.ptr_offset(out_proj_buf) as *const f32,
+                    self.ws.ptr_offset(self.wsl.off_io_f32) as *mut f32,
+                    geo.target_video_rows as i64,
+                    self.pdd_steps as i32,
+                    VIDEO_PATCH_DIM as i32,
+                    w8.as_ptr(),
                     stream,
                 );
-                exec_linear(
-                    &self.backend,
-                    &self.a_out_spec,
-                    self.head_gpu.as_ptr(),
-                    self.ws.ptr_offset(self.wsl.off_io_f32),
-                    geo.target_audio_rows,
-                    DType::F32,
-                    InputAct::None,
-                    std::ptr::null(),
-                    0.0,
-                    EpilogueMode::None,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    self.ws.ptr_offset(out_proj_buf),
-                    &scratch,
-                )?;
-                self.ws.download_vec::<f32>(out_proj_buf, geo.target_audio_rows * AUDIO_CHANNELS)?
+                self.ws
+                    .download_vec::<f32>(self.wsl.off_io_f32, geo.target_video_rows * VIDEO_PATCH_DIM)?
+            } else {
+                self.ws
+                    .download_vec::<f32>(out_proj_buf, geo.target_video_rows * VIDEO_PATCH_DIM)?
+            };
+
+            let ar = if geo.target_audio_rows > 0 {
+                if let Some(ref ao) = self.a_out_spec {
+                    dk_rms_adaln_segmented_bf16(
+                        (src_h_ptr as *const u8).add(geo.target_audio_start * HIDDEN_SIZE * 2) as *const c_void,
+                        head_base_u8.add(self.final_norm_off) as *const c_void,
+                        f_shift,
+                        f_scale,
+                        a_seg_ptr,
+                        self.ws.ptr_offset(self.wsl.off_io_f32),
+                        geo.target_audio_rows as i64,
+                        HIDDEN_SIZE as i64,
+                        NORM_EPS,
+                        1,
+                        stream,
+                    );
+                    exec_linear(
+                        &self.backend,
+                        ao,
+                        self.head_gpu.as_ptr(),
+                        self.ws.ptr_offset(self.wsl.off_io_f32),
+                        geo.target_audio_rows,
+                        DType::F32,
+                        InputAct::None,
+                        std::ptr::null(),
+                        0.0,
+                        EpilogueMode::None,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        self.ws.ptr_offset(out_proj_buf),
+                        &scratch,
+                    )?;
+                    self.ws.download_vec::<f32>(out_proj_buf, geo.target_audio_rows * AUDIO_CHANNELS)?
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
             };
@@ -3242,6 +3429,10 @@ impl MiniMaxH3Model {
         )?;
 
         if geo.total_audio_embed_rows > 0 {
+            let ap = self
+                .a_patch_spec
+                .as_ref()
+                .context("Audio tokens provided to MiniMax-H3-Image checkpoint without audio_patch_proj")?;
             if !geo.cond_audio_rows.is_empty() {
                 self.ws.upload_slice(off_patch_in, &geo.cond_audio_rows, stream)?;
             }
@@ -3256,7 +3447,7 @@ impl MiniMaxH3Model {
             }
             exec_linear(
                 &self.backend,
-                &self.a_patch_spec,
+                ap,
                 self.head_gpu.as_ptr(),
                 self.ws.ptr_offset(off_patch_in),
                 geo.total_audio_embed_rows,
@@ -3343,6 +3534,7 @@ impl MiniMaxH3Model {
         orig_h: usize,
         orig_w: usize,
         aud_t: usize,
+        sigma: f32,
         out_vx_dev: *mut c_void,
         out_ax_dev: *mut c_void,
         out_dtype: DType,
@@ -3394,8 +3586,23 @@ impl MiniMaxH3Model {
             self.ws.ptr_offset(out_proj_buf),
             &scratch,
         )?;
+        let unpatch_src_f32 = if self.pdd_steps > 1 {
+            let w8 = self.pdd_weights8_for_sigma(sigma);
+            dk_pdd_head_combine_f32(
+                self.ws.ptr_offset(out_proj_buf) as *const f32,
+                self.ws.ptr_offset(self.wsl.off_io_f32) as *mut f32,
+                geo.target_video_rows as i64,
+                self.pdd_steps as i32,
+                VIDEO_PATCH_DIM as i32,
+                w8.as_ptr(),
+                stream,
+            );
+            self.ws.ptr_offset(self.wsl.off_io_f32) as *const f32
+        } else {
+            self.ws.ptr_offset(out_proj_buf) as *const f32
+        };
         dk_h3_unpatchify_neg_video_from_f32(
-            self.ws.ptr_offset(out_proj_buf) as *const f32,
+            unpatch_src_f32,
             out_vx_dev,
             vid_t as i32,
             orig_h as i32,
@@ -3405,43 +3612,45 @@ impl MiniMaxH3Model {
         );
 
         if geo.target_audio_rows > 0 && aud_t > 0 && !out_ax_dev.is_null() {
-            dk_rms_adaln_segmented_bf16(
-                (src_h_ptr as *const u8).add(geo.target_audio_start * HIDDEN_SIZE * 2) as *const c_void,
-                head_base_u8.add(self.final_norm_off) as *const c_void,
-                f_shift,
-                f_scale,
-                a_seg_ptr,
-                self.ws.ptr_offset(self.wsl.off_io_f32),
-                geo.target_audio_rows as i64,
-                HIDDEN_SIZE as i64,
-                NORM_EPS,
-                1,
-                stream,
-            );
-            exec_linear(
-                &self.backend,
-                &self.a_out_spec,
-                self.head_gpu.as_ptr(),
-                self.ws.ptr_offset(self.wsl.off_io_f32),
-                geo.target_audio_rows,
-                DType::F32,
-                InputAct::None,
-                std::ptr::null(),
-                0.0,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                self.ws.ptr_offset(out_proj_buf),
-                &scratch,
-            )?;
-            dk_h3_unpack_neg_audio_from_f32(
-                self.ws.ptr_offset(out_proj_buf) as *const f32,
-                out_ax_dev,
-                aud_t as i32,
-                out_dtype.gemm_code(),
-                stream,
-            );
+            if let Some(ref ao) = self.a_out_spec {
+                dk_rms_adaln_segmented_bf16(
+                    (src_h_ptr as *const u8).add(geo.target_audio_start * HIDDEN_SIZE * 2) as *const c_void,
+                    head_base_u8.add(self.final_norm_off) as *const c_void,
+                    f_shift,
+                    f_scale,
+                    a_seg_ptr,
+                    self.ws.ptr_offset(self.wsl.off_io_f32),
+                    geo.target_audio_rows as i64,
+                    HIDDEN_SIZE as i64,
+                    NORM_EPS,
+                    1,
+                    stream,
+                );
+                exec_linear(
+                    &self.backend,
+                    ao,
+                    self.head_gpu.as_ptr(),
+                    self.ws.ptr_offset(self.wsl.off_io_f32),
+                    geo.target_audio_rows,
+                    DType::F32,
+                    InputAct::None,
+                    std::ptr::null(),
+                    0.0,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    self.ws.ptr_offset(out_proj_buf),
+                    &scratch,
+                )?;
+                dk_h3_unpack_neg_audio_from_f32(
+                    self.ws.ptr_offset(out_proj_buf) as *const f32,
+                    out_ax_dev,
+                    aud_t as i32,
+                    out_dtype.gemm_code(),
+                    stream,
+                );
+            }
         }
         Ok(())
     }
@@ -3602,6 +3811,7 @@ impl MiniMaxH3Model {
                 orig_h,
                 orig_w,
                 aud_t,
+                sigma,
                 out_vx_dev,
                 out_ax_dev,
                 out_dtype,
@@ -4102,6 +4312,7 @@ impl MiniMaxH3Model {
                 orig_h,
                 orig_w,
                 w.audio_indices.len(),
+                sigma,
             )?;
             win_v_outs.push(vv);
             win_a_outs.push(va);
@@ -4141,6 +4352,7 @@ impl MiniMaxH3Model {
             rt.reset_schedules();
         }
         self.active_sample_max_sigma = sigmas.first().copied();
+        self.active_sample_sigmas = Some(sigmas.to_vec());
 
         let cond = MiniMaxH3Cond {
             refined_text_bf16,
@@ -4151,6 +4363,7 @@ impl MiniMaxH3Model {
             aud_t,
             conditioning: &options.conditioning,
             context_windows: options.context_windows.as_ref(),
+            spatial_window_layers: &options.spatial_window_layers,
             attn: &options.attn,
         };
         let geo = LatentGeometry {
@@ -4165,10 +4378,14 @@ impl MiniMaxH3Model {
         let guider = CFGGuider {
             cfg_scale: 1.0,
             sampler: SamplerKind::ResMultistep,
-            secondary_mapping: SecondaryStreamMapping::ShiftedCarry {
-                primary_shift: SHIFT_VIDEO,
-                secondary_shift: SHIFT_AUDIO,
-                latent_scale: AUDIO_SCALE,
+            secondary_mapping: if aud_t == 0 || self.is_image_model() {
+                SecondaryStreamMapping::Identity
+            } else {
+                SecondaryStreamMapping::ShiftedCarry {
+                    primary_shift: SHIFT_VIDEO,
+                    secondary_shift: SHIFT_AUDIO,
+                    latent_scale: AUDIO_SCALE,
+                }
             },
             step_cache: options.step_cache.clone(),
             cache_shift_hint: SHIFT_VIDEO as f64,
@@ -4371,6 +4588,7 @@ impl MiniMaxH3Model {
             guider.sample(self, &cond, None, noise_video, noise_audio, sigmas, &geo)
         };
         self.active_sample_max_sigma = None;
+        self.active_sample_sigmas = None;
         let gres = gres_res?;
         let _ = dk_silu_f32;
         self.backend.sync_all()?;
@@ -4449,6 +4667,38 @@ impl DiffusionVelocityModel for MiniMaxH3Model {
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         if let Some(max_s) = self.active_sample_max_sigma {
             let _ = self.update_hook_step_scales(sigma, max_s, 1, None)?;
+        }
+        if !cond.spatial_window_layers.is_empty() {
+            let plan = CompositeWindowPlan::compile(
+                FamilyMediaDescriptor::flux_mmdit(),
+                Canonical5DShape::bcthw(1, VIDEO_CHANNELS, cond.vid_t, cond.lat_h, cond.lat_w),
+                0,
+                cond.spatial_window_layers.to_vec(),
+            )?;
+            let wins = plan.windows_for_step(step_idx)?;
+            if wins.len() > 1 {
+                let mut sub_outs = Vec::with_capacity(wins.len());
+                for w in &wins {
+                    let sub_v = plan.gather_cpu_f32(x_primary, w)?;
+                    let (vv, _) = self.forward_raw_velocity(
+                        cond.refined_text_bf16,
+                        cond.token_tags,
+                        &sub_v,
+                        &[],
+                        w.eval_t_indices.len(),
+                        w.h_indices.len(),
+                        w.w_indices.len(),
+                        0,
+                        sigma,
+                        cond.conditioning,
+                        cond.attn,
+                    )?;
+                    sub_outs.push(vv);
+                }
+                let refs: Vec<&[f32]> = sub_outs.iter().map(|v| v.as_slice()).collect();
+                let fused = plan.fuse_cpu_f32(&wins, &refs)?;
+                return Ok((fused, Vec::new()));
+            }
         }
         if let Some(cw_cfg) = cond.context_windows {
             self.forward_windowed_velocity(
@@ -4540,12 +4790,17 @@ pub fn sample_minimax_h3_with_options(
     options: &H3SampleOptions,
 ) -> Result<DitSampleResult> {
     let t_total0 = Instant::now();
-    let sigmas = simple_scheduler_sigmas(steps);
     let text_len = token_tags.len();
 
-    // 1. Open `.safetensors` (+ optional LoRA) ONCE and run hoisted `condition_proj + token_refiner` BEFORE `BlockStreamer` allocates VRAM!
+    // 1. Open `.safetensors` (+ optional LoRA) ONCE, detect PDD schedule if `MiniMax-H3-Image`,
+    //    and run hoisted `condition_proj + token_refiner` BEFORE `BlockStreamer` allocates VRAM!
     let ckpt_buf = dit_ckpt.as_ref().to_path_buf();
     let st = SafetensorsFile::open(&ckpt_buf)?;
+    let sigmas = if let Some(pdd_grid) = parse_h3_pdd_sigmas(&st) {
+        pdd_simple_scheduler_sigmas(&pdd_grid, steps)
+    } else {
+        simple_scheduler_sigmas(steps)
+    };
     let lora_archive = if let Some(lp) = lora_ckpt {
         Some(LoraArchive::open(lp, lora_strength)?)
     } else {
@@ -4558,8 +4813,22 @@ pub fn sample_minimax_h3_with_options(
         run_hoisted_token_refiner(backend, &st, None, qwen_hidden, text_len)?
     };
 
-    // 2. Compute exact initial workspace bounds & pre-hoist `t_vals` (so unpruned 32 GB checkpoints drop 13 GiB!).
+    // 2. Compute exact initial workspace bounds (sizing to a single tile when `spatial_window_layers` is active!)
     let dummy_inv = [1.0f32; 16];
+    let (eff_h, eff_w) = if !options.spatial_window_layers.is_empty() {
+        let plan = CompositeWindowPlan::compile(
+            FamilyMediaDescriptor::flux_mmdit(),
+            Canonical5DShape::bcthw(1, VIDEO_CHANNELS, vid_t, lat_h, lat_w),
+            0,
+            options.spatial_window_layers.clone(),
+        )?;
+        let ws0 = plan.windows_for_step(0)?;
+        let mh = ws0.iter().map(|w| w.h_indices.len()).max().unwrap_or(lat_h);
+        let mw = ws0.iter().map(|w| w.w_indices.len()).max().unwrap_or(lat_w);
+        (mh, mw)
+    } else {
+        (lat_h, lat_w)
+    };
     let (init_s_len, init_embed_rows, extra_win_vmm) = if let Some(ref cw) = options.context_windows {
         if ContextWindowScheduler::should_use_context(cw, vid_t) {
             let wins = ContextWindowScheduler::prepare_multimodal_windows(
@@ -4576,8 +4845,8 @@ pub fn sample_minimax_h3_with_options(
                 let g = build_general_packed_geometry(
                     text_len,
                     w.eval_video_indices.len(),
-                    lat_h,
-                    lat_w,
+                    eff_h,
+                    eff_w,
                     w.audio_indices.len(),
                     &wc,
                     &dummy_inv,
@@ -4594,11 +4863,11 @@ pub fn sample_minimax_h3_with_options(
             };
             (ms, me, win_bytes)
         } else {
-            let g = build_general_packed_geometry(text_len, vid_t, lat_h, lat_w, aud_t, &options.conditioning, &dummy_inv);
+            let g = build_general_packed_geometry(text_len, vid_t, eff_h, eff_w, aud_t, &options.conditioning, &dummy_inv);
             (g.seq_len, g.total_video_embed_rows.max(g.total_audio_embed_rows), 0)
         }
     } else {
-        let g = build_general_packed_geometry(text_len, vid_t, lat_h, lat_w, aud_t, &options.conditioning, &dummy_inv);
+        let g = build_general_packed_geometry(text_len, vid_t, eff_h, eff_w, aud_t, &options.conditioning, &dummy_inv);
         (g.seq_len, g.total_video_embed_rows.max(g.total_audio_embed_rows), 0)
     };
 
@@ -4667,8 +4936,8 @@ pub fn sample_minimax_h3_with_options(
             Some(build_general_packed_geometry(
                 text_len,
                 vid_t,
-                lat_h,
-                lat_w,
+                eff_h,
+                eff_w,
                 aud_t,
                 &options.conditioning,
                 &engine.inv_freq,
@@ -4678,8 +4947,8 @@ pub fn sample_minimax_h3_with_options(
         Some(build_general_packed_geometry(
             text_len,
             vid_t,
-            lat_h,
-            lat_w,
+            eff_h,
+            eff_w,
             aud_t,
             &options.conditioning,
             &engine.inv_freq,

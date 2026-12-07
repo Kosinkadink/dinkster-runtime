@@ -1,5 +1,8 @@
 //! `dinkster-cli`: End-to-End Parity Verifier & 8 GB -> 96 GB VRAM Benchmark Runner for `dinkster-runtime`.
 
+mod bench_stage3;
+mod quantize;
+
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
@@ -144,6 +147,7 @@ impl RuntimeOpts {
             conditioning: Default::default(),
             context_windows,
             sequential_warmup: Default::default(),
+            spatial_window_layers: Vec::new(),
         })
     }
 
@@ -363,6 +367,32 @@ enum Commands {
         #[arg(long)]
         out_json: PathBuf,
     },
+    /// GPU-accelerated offline 4-bit (`nvfp4` / `w4a8`) + `SVDQuant` (`--svd-rank 32`) checkpoint quantizer.
+    Quantize {
+        #[arg(long, default_value_t = 32.0)]
+        budget_gib: f64,
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value = "nvfp4")]
+        format: String,
+        #[arg(long, default_value_t = 0)]
+        svd_rank: usize,
+        #[arg(long, default_value_t = 0.5)]
+        smooth_alpha: f32,
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+    },
+    /// Runs the full Stage 3 real-checkpoint benchmark & parity verification suite (`NVFP4`, `W4A8`, `SVDQuant`, `PV-Skip`, `MiniMax-H3-Image 16.84 MP` + `2D VAE`, 4-bit `Qwen3-VL` + Prefix KV Cache).
+    BenchStage3 {
+        #[arg(long, default_value = DEFAULT_MODELS)]
+        models_dir: PathBuf,
+        #[arg(long, default_value = "/mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206/scratch_quant")]
+        scratch_dir: PathBuf,
+        #[arg(long)]
+        out_json: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -370,6 +400,7 @@ struct TensorMetrics {
     cosine_sim: f64,
     sqnr_db: f64,
     psnr_01_db: f64,
+    peak_psnr_db: f64,
     max_abs_diff: f64,
     mean_abs_diff: f64,
 }
@@ -382,10 +413,18 @@ fn compute_metrics(a: &[f32], b: &[f32]) -> TensorMetrics {
     let mut err_sq = 0.0f64;
     let mut max_abs = 0.0f64;
     let mut sum_abs = 0.0f64;
+    let mut min_ref = f64::INFINITY;
+    let mut max_ref = f64::NEG_INFINITY;
 
     for (&va, &vb) in a.iter().zip(b.iter()) {
         let fa = va as f64;
         let fb = vb as f64;
+        if fa < min_ref {
+            min_ref = fa;
+        }
+        if fa > max_ref {
+            max_ref = fa;
+        }
         let d = (fa - fb).abs();
         dot += fa * fb;
         na += fa * fa;
@@ -414,11 +453,18 @@ fn compute_metrics(a: &[f32], b: &[f32]) -> TensorMetrics {
     } else {
         999.0
     };
+    let span = if max_ref > min_ref { (max_ref - min_ref).max(1.0) } else { 1.0 };
+    let peak_psnr_db = if mse > 0.0 {
+        10.0 * ((span * span) / mse).log10()
+    } else {
+        999.0
+    };
 
     TensorMetrics {
         cosine_sim,
         sqnr_db,
         psnr_01_db,
+        peak_psnr_db,
         max_abs_diff: max_abs,
         mean_abs_diff: sum_abs / n,
     }
@@ -2099,6 +2145,28 @@ fn main() -> Result<()> {
             wan_ckpt.as_deref(),
             &out_json,
         ),
+        Commands::Quantize {
+            budget_gib,
+            input,
+            output,
+            format,
+            svd_rank,
+            smooth_alpha,
+            out_json,
+        } => quantize::run_quantize_cli(
+            budget_gib,
+            &input,
+            &output,
+            &format,
+            svd_rank,
+            smooth_alpha,
+            out_json.as_deref(),
+        ),
+        Commands::BenchStage3 {
+            models_dir,
+            scratch_dir,
+            out_json,
+        } => bench_stage3::run_bench_stage3(&models_dir, &scratch_dir, &out_json),
     }
 }
 

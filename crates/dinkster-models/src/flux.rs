@@ -10,11 +10,12 @@ use dinkster_hal::{
     VmmAllocation,
 };
 use dinkster_kernels::{
-    dk_copy_2d_strided_bf16, dk_flux_mlp_act_strided_bf16, dk_gated_residual_adaln_bf16,
-    dk_layernorm_adaln_bf16, dk_mgpu_system_barrier, dk_patchify_3d_to_bf16, dk_rms_norm_bf16,
-    dk_rms_rope_2x2_strided_bf16, dk_silu_bf16, dk_ulysses_scatter_heads_to_seq_p2p_bf16,
-    dk_ulysses_scatter_seq_to_heads_p2p_bf16, dk_unpatchify_3d_from_bf16,
-    flash_attn_bf16_checked, flash_attn_bf16_strided_out_checked, EpilogueMode, InputAct,
+    dk_copy_2d_strided_bf16, dk_flux_mlp_act_strided_bf16, dk_fp8_pvskip_attn_bf16,
+    dk_gated_residual_adaln_bf16, dk_layernorm_adaln_bf16, dk_mgpu_system_barrier,
+    dk_patchify_3d_to_bf16, dk_rms_norm_bf16, dk_rms_rope_2x2_strided_bf16, dk_silu_bf16,
+    dk_ulysses_scatter_heads_to_seq_p2p_bf16, dk_ulysses_scatter_seq_to_heads_p2p_bf16,
+    dk_unpatchify_3d_from_bf16, flash_attn_bf16_checked, flash_attn_bf16_strided_out_checked,
+    EpilogueMode, InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
 use dinkster_nn::orchestrator::{
@@ -25,8 +26,8 @@ use dinkster_nn::window_plan::{
     WindowPlanLayer,
 };
 use dinkster_nn::{
-    exec_linear, pack_combined_linears, pack_linear, par_copy_bytes, BlobBuilder, BlobSink,
-    BlockStreamer, LinearEncoding, LinearScratch, LinearSpec, SliceBlobWriter,
+    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, par_copy_bytes,
+    BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec, SliceBlobWriter,
 };
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
@@ -419,6 +420,8 @@ pub struct FluxEngine {
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
     warmed_sigs: HashSet<u64>,
+    pv_skip_eps: Option<f32>,
+    pv_skip_counts_vmm: Option<VmmAllocation>,
 }
 
 impl FluxEngine {
@@ -537,38 +540,43 @@ impl FluxEngine {
             bail!("Flux checkpoint has 0 double/single blocks");
         }
 
-        // Exact per-block byte capacities from checkpoint tensor metadata (eliminates SingleStreamBlock VMM over-padding!)
-        let est_double_bytes = if depth_double > 0 {
-            let mod_elems = if global_modulation { 0 } else { 12 * hidden_size * hidden_size };
-            let attn_elems = 8 * hidden_size * hidden_size;
-            let mlp_elems = if yak_mlp {
-                let gu = st.meta(&format!("{pfx}double_blocks.0.img_mlp.gate_proj.weight"))?;
-                let dn = st.meta(&format!("{pfx}double_blocks.0.img_mlp.down_proj.weight"))?;
-                2 * (2 * gu.shape[0] * gu.shape[1] + dn.shape[0] * dn.shape[1])
+        // Exact per-block byte capacities across Dense BF16, FP8, INT8 ConvRot, W4A8, NVFP4, and SVDQuant!
+        let est_flux_mlp_bytes = |mlp_pfx: &str| -> Result<usize> {
+            if yak_mlp {
+                Ok(estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.up_proj"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.gate_proj"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.down_proj"), DType::BF16)?)
             } else {
-                let f1 = st.meta(&format!("{pfx}double_blocks.0.img_mlp.0.weight"))?;
-                let f2 = st.meta(&format!("{pfx}double_blocks.0.img_mlp.2.weight"))?;
-                2 * (f1.shape[0] * f1.shape[1] + f2.shape[0] * f2.shape[1])
-            };
-            (mod_elems + attn_elems + mlp_elems) * 2 + (4 << 20)
-        } else {
-            4 << 20
-        };
-        let est_single_bytes = if depth_single > 0 {
-            let mod_elems = if global_modulation { 0 } else { 3 * hidden_size * hidden_size };
-            let l1 = st.meta(&format!("{pfx}single_blocks.0.linear1.weight"))?;
-            let l2 = st.meta(&format!("{pfx}single_blocks.0.linear2.weight"))?;
-            (mod_elems + l1.shape[0] * l1.shape[1] + l2.shape[0] * l2.shape[1]) * 2 + (4 << 20)
-        } else {
-            4 << 20
+                Ok(estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.0"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.2"), DType::BF16)?)
+            }
         };
         let mut block_caps = Vec::with_capacity(total_blocks);
         for idx in 0..total_blocks {
-            block_caps.push(if idx < depth_double {
-                est_double_bytes
+            let cap_b = if idx < depth_double {
+                let bp = format!("{pfx}double_blocks.{idx}");
+                let mut sum = estimate_packed_linear_bytes(st, &format!("{bp}.img_attn.qkv"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.img_attn.proj"), DType::BF16)?
+                    + est_flux_mlp_bytes(&format!("{bp}.img_mlp"))?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.txt_attn.qkv"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.txt_attn.proj"), DType::BF16)?
+                    + est_flux_mlp_bytes(&format!("{bp}.txt_mlp"))?;
+                if !global_modulation {
+                    sum += estimate_packed_linear_bytes(st, &format!("{bp}.img_mod.lin"), DType::BF16)?
+                        + estimate_packed_linear_bytes(st, &format!("{bp}.txt_mod.lin"), DType::BF16)?;
+                }
+                sum + (2 << 20)
             } else {
-                est_single_bytes
-            });
+                let si = idx - depth_double;
+                let bp = format!("{pfx}single_blocks.{si}");
+                let mut sum = estimate_packed_linear_bytes(st, &format!("{bp}.linear1"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.linear2"), DType::BF16)?;
+                if !global_modulation {
+                    sum += estimate_packed_linear_bytes(st, &format!("{bp}.modulation.lin"), DType::BF16)?;
+                }
+                sum + (2 << 20)
+            };
+            block_caps.push(cap_b);
         }
         // Reserve activation headroom (1.25 GiB if budget >= 4 GiB, else 25% of budget)
         let headroom = (1280 << 20).min(backend.vram_budget_bytes() / 3);
@@ -602,11 +610,7 @@ impl FluxEngine {
                 }
             },
             |idx| {
-                let cap_hint = if idx < depth_double {
-                    est_double_bytes
-                } else {
-                    est_single_bytes
-                };
+                let cap_hint = block_caps[idx];
                 let mut b = BlobBuilder::with_capacity(cap_hint);
                 let sp = if idx < depth_double {
                     FluxBlockSpec::Double(pack_double_block(
@@ -636,33 +640,48 @@ impl FluxEngine {
 
         let mut max_mlp_in_dim = hidden_size * 4;
         let mut max_mlp_hidden_dim = hidden_size * 4;
-        let mut has_int8 = false;
-        let check_int8 = |ls: &LinearSpec| matches!(ls.encoding, LinearEncoding::Int8ConvRot { .. });
+        let mut has_int8 = img_in.needs_quant_scratch()
+            || txt_in.needs_quant_scratch()
+            || final_adaln.needs_quant_scratch()
+            || final_linear.needs_quant_scratch();
+        let check_q = |ls: &LinearSpec| ls.needs_quant_scratch();
         for blk in &blocks {
             match blk {
                 FluxBlockSpec::Double(db) => {
-                    has_int8 |= check_int8(&db.img_qkv) || check_int8(&db.img_proj);
-                    match &db.img_mlp {
-                        FluxMlpSpec::Standard {
-                            fc1,
-                            mlp_hidden_dim,
-                            ..
-                        } => {
-                            max_mlp_in_dim = max_mlp_in_dim.max(fc1.out_features);
-                            max_mlp_hidden_dim = max_mlp_hidden_dim.max(*mlp_hidden_dim);
-                        }
-                        FluxMlpSpec::Yak {
-                            gate_up,
-                            mlp_hidden_dim,
-                            ..
-                        } => {
-                            max_mlp_in_dim = max_mlp_in_dim.max(gate_up.out_features);
-                            max_mlp_hidden_dim = max_mlp_hidden_dim.max(*mlp_hidden_dim);
+                    has_int8 |= check_q(&db.img_qkv)
+                        || check_q(&db.img_proj)
+                        || check_q(&db.txt_qkv)
+                        || check_q(&db.txt_proj)
+                        || db.img_mod.as_ref().map(check_q).unwrap_or(false)
+                        || db.txt_mod.as_ref().map(check_q).unwrap_or(false);
+                    for mlp in [&db.img_mlp, &db.txt_mlp] {
+                        match mlp {
+                            FluxMlpSpec::Standard {
+                                fc1,
+                                fc2,
+                                mlp_hidden_dim,
+                                ..
+                            } => {
+                                has_int8 |= check_q(fc1) || check_q(fc2);
+                                max_mlp_in_dim = max_mlp_in_dim.max(fc1.out_features);
+                                max_mlp_hidden_dim = max_mlp_hidden_dim.max(*mlp_hidden_dim);
+                            }
+                            FluxMlpSpec::Yak {
+                                gate_up,
+                                down,
+                                mlp_hidden_dim,
+                            } => {
+                                has_int8 |= check_q(gate_up) || check_q(down);
+                                max_mlp_in_dim = max_mlp_in_dim.max(gate_up.out_features);
+                                max_mlp_hidden_dim = max_mlp_hidden_dim.max(*mlp_hidden_dim);
+                            }
                         }
                     }
                 }
                 FluxBlockSpec::Single(sb) => {
-                    has_int8 |= check_int8(&sb.linear1) || check_int8(&sb.linear2);
+                    has_int8 |= check_q(&sb.linear1)
+                        || check_q(&sb.linear2)
+                        || sb.modulation.as_ref().map(check_q).unwrap_or(false);
                     max_mlp_in_dim = max_mlp_in_dim.max(sb.linear1.out_features.saturating_sub(3 * hidden_size));
                     max_mlp_hidden_dim = max_mlp_hidden_dim.max(sb.mlp_hidden_dim);
                 }
@@ -998,7 +1017,40 @@ impl FluxEngine {
             scratch_vmm: None,
             scratch_cap: 0,
             warmed_sigs: HashSet::new(),
+            pv_skip_eps: None,
+            pv_skip_counts_vmm: None,
         })
+    }
+
+    pub fn set_pv_skip_eps(&mut self, eps: Option<f32>) -> Result<()> {
+        if self.pv_skip_eps != eps {
+            self.pv_skip_eps = eps;
+            self.warmed_sigs.clear();
+            self.streamer.invalidate_graphs();
+        }
+        if eps.is_some() && self.pv_skip_counts_vmm.is_none() {
+            let v = VmmAllocation::alloc(&self.backend, 4096)?;
+            v.zero_async(self.backend.compute_stream())?;
+            self.pv_skip_counts_vmm = Some(v);
+        }
+        Ok(())
+    }
+
+    pub fn reset_pv_skip_stats(&self) -> Result<()> {
+        if let Some(ref v) = self.pv_skip_counts_vmm {
+            v.zero_async(self.backend.compute_stream())?;
+        }
+        Ok(())
+    }
+
+    pub fn read_pv_skip_stats(&self) -> Result<(u64, u64)> {
+        if let Some(ref v) = self.pv_skip_counts_vmm {
+            self.backend.sync_compute()?;
+            let c = v.download_vec::<u64>(0, 2)?;
+            Ok((c[0], c[1]))
+        } else {
+            Ok((0, 0))
+        }
     }
 
     pub fn in_channels(&self) -> usize {
@@ -1528,7 +1580,8 @@ impl FluxEngine {
         cur += align(b * 3 * d * 2);
 
         let off_norm_buf = cur;
-        cur += align(max_rows * d * 2);
+        let norm_buf_bytes = align((max_rows + 128 * b) * d * 2 + max_rows * (d / 8) + b * d * 16 + 65536);
+        cur += norm_buf_bytes;
         let off_lin1_out = cur; // [max_rows, 3*d + max_mlp_in_dim] (also serves as qkv / mlp_fc1!)
         cur += align(max_rows * lin1_width * 2);
         let off_cat_buf = cur; // [max_rows, d + max_mlp_hidden_dim] (also serves as attn_out / mlp_act!)
@@ -1542,17 +1595,21 @@ impl FluxEngine {
         let off_proj_out = cur;
         cur += align(max_rows * self.final_linear.out_features.max(d) * 2);
 
-        // `LinearScratch` (allocated compactly when BF16, full INT8 workspace if `has_int8`!)
+        // `LinearScratch` (allocated compactly when BF16, full quantized/SVD workspace if `has_int8`!)
         let max_k = lin2_in_width.max(self.context_in_dim);
         let max_n = lin1_width;
         let off_q_i8 = cur;
-        cur += if self.has_int8 { align(max_rows * max_k) } else { 4096 };
+        cur += if self.has_int8 { align(max_rows * max_k + 4096) } else { 4096 };
         let off_row_sc = cur;
-        cur += if self.has_int8 { align(max_rows * 4) } else { 4096 };
+        cur += if self.has_int8 { align(max_rows * 4 + 4096) } else { 4096 };
         let off_c_i32 = cur;
-        cur += if self.has_int8 { align((max_rows * max_n * 4).max(32 << 20)) } else { 4096 };
+        cur += if self.has_int8 { align((max_rows * max_n * 4).max(48 << 20)) } else { 4096 };
         let off_act_buf = cur;
-        cur += align(max_rows * max_k.max(d) * 2);
+        cur += if self.has_int8 {
+            align(max_rows * (3 * max_k + max_n).max(2 * d) * 2)
+        } else {
+            align(max_rows * max_k.max(d) * 2)
+        };
         let off_hook_mid = cur;
         cur += self
             .hook_rt
@@ -1907,6 +1964,12 @@ impl FluxEngine {
         let joint_k_ptr = s_base.add(off_joint_k);
         let joint_v_ptr = s_base.add(off_joint_v);
         let proj_out_ptr = s_base.add(off_proj_out) as *mut c_void;
+        let pv_skip_eps = self.pv_skip_eps;
+        let (pv_skip_cnt_ptr, pv_tot_cnt_ptr) = if let Some(ref v) = self.pv_skip_counts_vmm {
+            (v.ptr_offset(0) as *mut u64, v.ptr_offset(8) as *mut u64)
+        } else {
+            (std::ptr::null_mut(), std::ptr::null_mut())
+        };
 
         self.streamer.run_all(graph_sig, |block_idx, blk_gpu_ptr, be| {
             let b_stream = be.compute_stream();
@@ -2229,27 +2292,63 @@ impl FluxEngine {
                         b_stream,
                     );
 
-                    // 1c. Joint CuTe FlashAttention-2 `[B, S_txt + S_img, H, head_dim]`!
-                    flash_attn_bf16_checked(
-                        joint_q_ptr as *const c_void,
-                        s_tot * d,
-                        d,
-                        joint_k_ptr as *const c_void,
-                        s_tot * d,
-                        d,
-                        joint_v_ptr as *const c_void,
-                        s_tot * d,
-                        d,
-                        cat_buf_ptr as *mut c_void,
-                        b,
-                        s_tot,
-                        s_tot,
-                        num_heads,
-                        num_heads,
-                        head_dim,
-                        false,
-                        b_stream,
-                    )?;
+                    // 1c. Joint CuTe FlashAttention-2 (or FP8 QK^T + PV-Skip Sparse Attention) `[B, S_txt + S_img, H, head_dim]`!
+                    let mut ran_pv = false;
+                    if let Some(eps) = pv_skip_eps {
+                        ran_pv = dk_fp8_pvskip_attn_bf16(
+                            joint_q_ptr as *const c_void,
+                            (s_tot * d) as i64,
+                            d as i64,
+                            head_dim as i64,
+                            joint_k_ptr as *const c_void,
+                            (s_tot * d) as i64,
+                            d as i64,
+                            head_dim as i64,
+                            joint_v_ptr as *const c_void,
+                            (s_tot * d) as i64,
+                            d as i64,
+                            head_dim as i64,
+                            cat_buf_ptr as *mut c_void,
+                            (s_tot * d) as i64,
+                            d as i64,
+                            head_dim as i64,
+                            norm_buf_ptr,
+                            (b * s_tot + 128 * b) * d * 2 + b * s_tot * (d / 8) + b * d * 16 + 65536,
+                            b as i32,
+                            s_tot as i32,
+                            s_tot as i32,
+                            num_heads as i32,
+                            num_heads as i32,
+                            head_dim as i32,
+                            0,
+                            eps,
+                            pv_skip_cnt_ptr,
+                            pv_tot_cnt_ptr,
+                            b_stream,
+                        );
+                    }
+                    if !ran_pv {
+                        flash_attn_bf16_checked(
+                            joint_q_ptr as *const c_void,
+                            s_tot * d,
+                            d,
+                            joint_k_ptr as *const c_void,
+                            s_tot * d,
+                            d,
+                            joint_v_ptr as *const c_void,
+                            s_tot * d,
+                            d,
+                            cat_buf_ptr as *mut c_void,
+                            b,
+                            s_tot,
+                            s_tot,
+                            num_heads,
+                            num_heads,
+                            head_dim,
+                            false,
+                            b_stream,
+                        )?;
+                    }
 
                     // 1d. Split `txt_attn` & `img_attn` (zero-copy pointers when `b == 1`!) -> proj + gated residual
                     let (txt_attn_src, img_attn_src) = if b == 1 {
@@ -2617,28 +2716,64 @@ impl FluxEngine {
 
                     // CuTe FA2 reads `V` strided directly from `lin1_out + 2*d` AND writes `attn`
                     // strided directly into `cat_buf[:, :, 0..d]` (ZERO `torch.split` AND ZERO `torch.cat`!)
-                    flash_attn_bf16_strided_out_checked(
-                        joint_q_ptr as *const c_void,
-                        s_tot * d,
-                        d,
-                        joint_k_ptr as *const c_void,
-                        s_tot * d,
-                        d,
-                        lin1_out_ptr.add(2 * d * 2) as *const c_void,
-                        l1_b_stride,
-                        l1_s_stride,
-                        cat_buf_ptr as *mut c_void,
-                        cat_b_stride,
-                        cat_s_stride,
-                        b,
-                        s_tot,
-                        s_tot,
-                        num_heads,
-                        num_heads,
-                        head_dim,
-                        false,
-                        b_stream,
-                    )?;
+                    let mut ran_pv = false;
+                    if let Some(eps) = pv_skip_eps {
+                        ran_pv = dk_fp8_pvskip_attn_bf16(
+                            joint_q_ptr as *const c_void,
+                            (s_tot * d) as i64,
+                            d as i64,
+                            head_dim as i64,
+                            joint_k_ptr as *const c_void,
+                            (s_tot * d) as i64,
+                            d as i64,
+                            head_dim as i64,
+                            lin1_out_ptr.add(2 * d * 2) as *const c_void,
+                            l1_b_stride as i64,
+                            l1_s_stride as i64,
+                            head_dim as i64,
+                            cat_buf_ptr as *mut c_void,
+                            cat_b_stride as i64,
+                            cat_s_stride as i64,
+                            head_dim as i64,
+                            norm_buf_ptr,
+                            (b * s_tot + 128 * b) * d * 2 + b * s_tot * (d / 8) + b * d * 16 + 65536,
+                            b as i32,
+                            s_tot as i32,
+                            s_tot as i32,
+                            num_heads as i32,
+                            num_heads as i32,
+                            head_dim as i32,
+                            0,
+                            eps,
+                            pv_skip_cnt_ptr,
+                            pv_tot_cnt_ptr,
+                            b_stream,
+                        );
+                    }
+                    if !ran_pv {
+                        flash_attn_bf16_strided_out_checked(
+                            joint_q_ptr as *const c_void,
+                            s_tot * d,
+                            d,
+                            joint_k_ptr as *const c_void,
+                            s_tot * d,
+                            d,
+                            lin1_out_ptr.add(2 * d * 2) as *const c_void,
+                            l1_b_stride,
+                            l1_s_stride,
+                            cat_buf_ptr as *mut c_void,
+                            cat_b_stride,
+                            cat_s_stride,
+                            b,
+                            s_tot,
+                            s_tot,
+                            num_heads,
+                            num_heads,
+                            head_dim,
+                            false,
+                            b_stream,
+                        )?;
+                    }
 
                     // Strided MLP activation reads `lin1_out + 3*d` and writes directly into `cat_buf[:, :, d..d+mlp_hidden]`!
                     dk_flux_mlp_act_strided_bf16(
@@ -3194,7 +3329,8 @@ impl FluxEngine {
         let off_mod_single = cur;
         cur += align(b * 3 * d * 2);
         let off_norm_buf = cur;
-        cur += align(max_rows * d * 2);
+        let norm_buf_bytes = align((max_rows + 128 * b) * d * 2 + max_rows * (d / 8) + b * d * 16 + 65536);
+        cur += norm_buf_bytes;
         let off_lin1_out = cur;
         cur += align(max_rows * lin1_width * 2);
         let off_cat_buf = cur;
@@ -3211,17 +3347,21 @@ impl FluxEngine {
         let max_k = lin2_in_width.max(self.context_in_dim);
         let max_n = lin1_width;
         let off_q_i8 = cur;
-        cur += if self.has_int8 { align(max_rows * max_k) } else { 4096 };
+        cur += if self.has_int8 { align(max_rows * max_k + 4096) } else { 4096 };
         let off_row_sc = cur;
-        cur += if self.has_int8 { align(max_rows * 4) } else { 4096 };
+        cur += if self.has_int8 { align(max_rows * 4 + 4096) } else { 4096 };
         let off_c_i32 = cur;
         cur += if self.has_int8 {
-            align((max_rows * max_n * 4).max(32 << 20))
+            align((max_rows * max_n * 4).max(48 << 20))
         } else {
             4096
         };
         let off_act_buf = cur;
-        cur += align(max_rows * max_k.max(d) * 2);
+        cur += if self.has_int8 {
+            align(max_rows * (3 * max_k + max_n).max(2 * d) * 2)
+        } else {
+            align(max_rows * max_k.max(d) * 2)
+        };
         let off_hook_mid = cur;
         cur += self
             .hook_rt

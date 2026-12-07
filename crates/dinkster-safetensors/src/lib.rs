@@ -40,12 +40,24 @@ pub struct ComfyQuantConfig {
     pub convrot: bool,
     #[serde(default = "default_convrot_group")]
     pub convrot_groupsize: usize,
+    #[serde(default = "default_w4_group")]
+    pub group_size: usize,
     #[serde(default)]
     pub full_precision_matrix_mult: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct QuantizationMetadataRoot {
+    #[serde(default)]
+    layers: HashMap<String, ComfyQuantConfig>,
+}
+
 fn default_convrot_group() -> usize {
     256
+}
+
+fn default_w4_group() -> usize {
+    16
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +69,14 @@ pub enum QuantSpec {
     Float8E4M3 {
         full_precision_mm: bool,
     },
+    NvFp4 {
+        full_precision_mm: bool,
+    },
+    AsymW4A8Int8 {
+        group_size: usize,
+        convrot_groupsize: usize,
+        bits: usize,
+    },
 }
 
 pub type WeightArchive = SafetensorsFile;
@@ -66,6 +86,7 @@ pub struct SafetensorsFile {
     mmap: Mmap,
     header_offset: usize,
     metadata: HashMap<String, String>,
+    layer_quant_map: HashMap<String, ComfyQuantConfig>,
     tensors: HashMap<String, TensorMeta>,
     owned_tensors: HashMap<String, Vec<u8>>,
 }
@@ -89,6 +110,7 @@ impl SafetensorsFile {
                 mmap,
                 header_offset: 0,
                 metadata,
+                layer_quant_map: HashMap::new(),
                 tensors,
                 owned_tensors,
             });
@@ -155,11 +177,19 @@ impl SafetensorsFile {
             );
         }
 
+        let mut layer_quant_map = HashMap::new();
+        if let Some(qm_str) = metadata.get("_quantization_metadata") {
+            if let Ok(parsed) = serde_json::from_str::<QuantizationMetadataRoot>(qm_str) {
+                layer_quant_map = parsed.layers;
+            }
+        }
+
         Ok(Self {
             path,
             mmap,
             header_offset,
             metadata,
+            layer_quant_map,
             tensors,
             owned_tensors: HashMap::new(),
         })
@@ -171,6 +201,12 @@ impl SafetensorsFile {
 
     pub fn metadata_str(&self, key: &str) -> Option<&str> {
         self.metadata.get(key).map(String::as_str)
+    }
+
+    pub fn metadata_entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.metadata
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
     }
 
     pub fn path(&self) -> &Path {
@@ -452,23 +488,94 @@ impl SafetensorsFile {
 
     pub fn module_quant_spec(&self, prefix: &str) -> Result<QuantSpec> {
         let q_key = format!("{prefix}.comfy_quant");
-        if self.contains(&q_key) {
+        let cfg_opt: Option<ComfyQuantConfig> = if self.contains(&q_key) {
             let raw = self.bytes(&q_key)?;
-            let cfg: ComfyQuantConfig = serde_json::from_slice(raw)
-                .with_context(|| format!("Invalid comfy_quant JSON at {q_key}"))?;
-            match cfg.format.as_str() {
+            Some(
+                serde_json::from_slice(raw)
+                    .with_context(|| format!("Invalid comfy_quant JSON at {q_key}"))?,
+            )
+        } else if let Some(c) = self.layer_quant_map.get(prefix) {
+            Some(c.clone())
+        } else {
+            let stripped = prefix
+                .strip_prefix("model.diffusion_model.")
+                .or_else(|| prefix.strip_prefix("diffusion_model."))
+                .or_else(|| prefix.strip_prefix("model."));
+            stripped.and_then(|s| self.layer_quant_map.get(s).cloned())
+        };
+
+        if let Some(cfg) = cfg_opt {
+            return match cfg.format.as_str() {
                 "int8_tensorwise" => Ok(QuantSpec::Int8Tensorwise {
                     convrot_groupsize: if cfg.convrot { cfg.convrot_groupsize } else { 0 },
                 }),
                 "float8_e4m3fn" => Ok(QuantSpec::Float8E4M3 {
                     full_precision_mm: cfg.full_precision_matrix_mult,
                 }),
-                other => bail!("Unsupported comfy_quant format '{other}' at {q_key}"),
-            }
-        } else {
-            let w_meta = self.meta(&format!("{prefix}.weight"))?;
-            Ok(QuantSpec::Unquantized(w_meta.dtype))
+                "nvfp4" => Ok(QuantSpec::NvFp4 {
+                    full_precision_mm: cfg.full_precision_matrix_mult,
+                }),
+                "asym_w4a8_int8" | "w4a8_int8" | "w6a8_int8" | "w5a8_int8" | "w3a8_int8" => {
+                    let w_meta = self.meta(&format!("{prefix}.weight"))?;
+                    let s_rel_meta = self.meta(&format!("{prefix}.weight_s_rel"))?;
+                    let k = s_rel_meta.shape[1] * cfg.group_size;
+                    let bits = if k > 0 { (w_meta.shape[1] * 8) / k } else { 4 };
+                    Ok(QuantSpec::AsymW4A8Int8 {
+                        group_size: cfg.group_size,
+                        convrot_groupsize: if cfg.convrot || cfg.convrot_groupsize > 0 {
+                            cfg.convrot_groupsize.max(256)
+                        } else {
+                            256
+                        },
+                        bits,
+                    })
+                }
+                other => bail!("Unsupported comfy_quant format '{other}' at {prefix}"),
+            };
         }
+
+        // Tensor-signature fallback when neither `.comfy_quant` nor `_quantization_metadata` is present
+        let w_meta = self.meta(&format!("{prefix}.weight"))?;
+        if self.contains(&format!("{prefix}.weight_scale_2")) && self.contains(&format!("{prefix}.weight_scale")) {
+            return Ok(QuantSpec::NvFp4 {
+                full_precision_mm: false,
+            });
+        }
+        if self.contains(&format!("{prefix}.weight_s_rel")) && self.contains(&format!("{prefix}.weight_s_channel")) {
+            let s_rel_meta = self.meta(&format!("{prefix}.weight_s_rel"))?;
+            let k = s_rel_meta.shape[1] * 16;
+            let bits = if k > 0 { (w_meta.shape[1] * 8) / k } else { 4 };
+            return Ok(QuantSpec::AsymW4A8Int8 {
+                group_size: 16,
+                convrot_groupsize: 256,
+                bits,
+            });
+        }
+        if w_meta.dtype == DType::F8E4M3 && self.contains(&format!("{prefix}.weight_scale")) {
+            return Ok(QuantSpec::Float8E4M3 {
+                full_precision_mm: false,
+            });
+        }
+        Ok(QuantSpec::Unquantized(w_meta.dtype))
+    }
+
+    /// Returns the logical `(out_features, in_features)` of a linear module at `prefix`,
+    /// automatically expanding packed sub-byte formats (`NVFP4`, `AsymW4A8Int8`).
+    pub fn linear_logical_shape(&self, prefix: &str) -> Result<(usize, usize)> {
+        let w_meta = self.meta(&format!("{prefix}.weight"))?;
+        let out_features = w_meta.shape[0];
+        let in_features = match self.module_quant_spec(prefix)? {
+            QuantSpec::NvFp4 { .. } => w_meta.shape[1] * 2,
+            QuantSpec::AsymW4A8Int8 { group_size, bits, .. } => {
+                if let Ok(sr) = self.meta(&format!("{prefix}.weight_s_rel")) {
+                    sr.shape[1] * group_size
+                } else {
+                    (w_meta.shape[1] * 8) / bits.max(1)
+                }
+            }
+            _ => w_meta.shape[1],
+        };
+        Ok((out_features, in_features))
     }
 }
 
@@ -653,6 +760,120 @@ impl LoraArchive {
         }
         Ok(None)
     }
+}
+
+/// Unswizzles cuBLAS `SWIZZLE_32_4_4` (`to_blocked`) block scales `[RoundUp(N, 128), RoundUp(K_blocks, 4)]`
+/// back to dense row-major `[N, K_blocks]` (`1 byte` `UE4M3` per 16 weights).
+pub fn unswizzle_nvfp4_block_scales(blocked: &[u8], num_rows: usize, num_cols: usize) -> Vec<u8> {
+    let n_col_blocks = (num_cols + 3) / 4;
+    let mut out = vec![0u8; num_rows * num_cols];
+    out.par_chunks_mut(num_cols)
+        .enumerate()
+        .for_each(|(r, dst_row)| {
+            let rb = r / 128;
+            let rem = r % 128;
+            let d4 = rem / 32;
+            let d3 = rem % 32;
+            for c in 0..num_cols {
+                let cbg = c / 4;
+                let d5 = c % 4;
+                let sw_off = ((rb * n_col_blocks + cbg) * 32 + d3) * 16 + d4 * 4 + d5;
+                dst_row[c] = blocked[sw_off];
+            }
+        });
+    out
+}
+
+/// Swizzles dense row-major `[num_rows, num_cols]` block scales into cuBLAS `SWIZZLE_32_4_4`
+/// (`[RoundUp(num_rows, 128), RoundUp(num_cols, 4)]`) for ComfyUI-compatible `.safetensors` export.
+pub fn swizzle_nvfp4_block_scales(unswizzled: &[u8], num_rows: usize, num_cols: usize) -> (Vec<u8>, [usize; 2]) {
+    let n_row_blocks = (num_rows + 127) / 128;
+    let n_col_blocks = (num_cols + 3) / 4;
+    let padded_rows = n_row_blocks * 128;
+    let padded_cols = n_col_blocks * 4;
+    let mut out = vec![0u8; padded_rows * padded_cols];
+    for r in 0..num_rows {
+        let rb = r / 128;
+        let rem = r % 128;
+        let d4 = rem / 32;
+        let d3 = rem % 32;
+        let src_row = &unswizzled[r * num_cols..(r + 1) * num_cols];
+        for c in 0..num_cols {
+            let cbg = c / 4;
+            let d5 = c % 4;
+            let sw_off = ((rb * n_col_blocks + cbg) * 32 + d3) * 16 + d4 * 4 + d5;
+            out[sw_off] = src_row[c];
+        }
+    }
+    (out, [padded_rows, padded_cols])
+}
+
+/// Swaps high and low nibbles of every byte (`hi_first <-> lo_first`) into `dst` in parallel.
+pub fn swap_nibbles_into(src: &[u8], dst: &mut [u8]) {
+    assert_eq!(src.len(), dst.len());
+    if src.len() >= (512 << 10) {
+        dst.par_chunks_mut(262144)
+            .zip(src.par_chunks(262144))
+            .for_each(|(d, s)| {
+                for (o, &b) in d.iter_mut().zip(s.iter()) {
+                    *o = (b << 4) | (b >> 4);
+                }
+            });
+    } else {
+        for (o, &b) in dst.iter_mut().zip(src.iter()) {
+            *o = (b << 4) | (b >> 4);
+        }
+    }
+}
+
+pub struct RawSafetensorEntry<'a> {
+    pub name: &'a str,
+    pub dtype: &'a str, // "F32", "BF16", "F16", "U8", "I8", "F8_E4M3"
+    pub shape: &'a [usize],
+    pub data: &'a [u8],
+}
+
+pub fn write_raw_safetensors(
+    path: impl AsRef<Path>,
+    metadata: &[(&str, &str)],
+    tensors: &[RawSafetensorEntry<'_>],
+) -> Result<()> {
+    let mut header_map = serde_json::Map::new();
+    if !metadata.is_empty() {
+        let mut meta_obj = serde_json::Map::new();
+        for &(k, v) in metadata {
+            meta_obj.insert(k.to_string(), Value::String(v.to_string()));
+        }
+        header_map.insert("__metadata__".to_string(), Value::Object(meta_obj));
+    }
+    let mut offset = 0usize;
+    for t in tensors {
+        let byte_len = t.data.len();
+        let mut entry = serde_json::Map::new();
+        entry.insert("dtype".to_string(), Value::String(t.dtype.to_string()));
+        entry.insert(
+            "shape".to_string(),
+            Value::Array(t.shape.iter().map(|&s| Value::from(s as u64)).collect()),
+        );
+        entry.insert(
+            "data_offsets".to_string(),
+            Value::Array(vec![Value::from(offset as u64), Value::from((offset + byte_len) as u64)]),
+        );
+        header_map.insert(t.name.to_string(), Value::Object(entry));
+        offset += byte_len;
+    }
+    let mut hdr_bytes = serde_json::to_vec(&Value::Object(header_map))?;
+    while hdr_bytes.len() % 8 != 0 {
+        hdr_bytes.push(b' ');
+    }
+    let mut f = std::io::BufWriter::with_capacity(8 << 20, File::create(path)?);
+    f.write_all(&(hdr_bytes.len() as u64).to_le_bytes())?;
+    f.write_all(&hdr_bytes)?;
+    for t in tensors {
+        f.write_all(t.data)?;
+    }
+    f.flush()?;
+    Ok(())
 }
 
 pub fn write_f32_safetensors(path: impl AsRef<Path>, tensors: &[(&str, &[usize], &[f32])]) -> Result<()> {

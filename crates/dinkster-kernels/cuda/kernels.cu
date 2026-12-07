@@ -615,7 +615,8 @@ __global__ void __launch_bounds__(128, 2) flash_attn_wmma_kernel(
     float l_prev[2] = {0.0f, 0.0f};
     float scale_log2 = scale * 1.4426950408889634f; // M_LOG2E for 1-cycle SFU exp2f!
 
-    int max_kv = is_causal ? min(Skv, block_q0 + BR) : Skv;
+    const int causal_shift = (Skv > Sq) ? (Skv - Sq) : 0;
+    int max_kv = is_causal ? min(Skv, block_q0 + BR + causal_shift) : Skv;
     if (max_kv <= 0) return;
 
     // Async prefetch K[0] into k_smem
@@ -669,10 +670,10 @@ __global__ void __launch_bounds__(128, 2) flash_attn_wmma_kernel(
             int col0 = kv0 + nt * 8 + qd * 2;
             int col1 = col0 + 1;
 
-            bool v00 = (col0 < Skv) && (!is_causal || col0 <= q_row0);
-            bool v01 = (col1 < Skv) && (!is_causal || col1 <= q_row0);
-            bool v10 = (col0 < Skv) && (!is_causal || col0 <= q_row1);
-            bool v11 = (col1 < Skv) && (!is_causal || col1 <= q_row1);
+            bool v00 = (col0 < Skv) && (!is_causal || col0 <= q_row0 + causal_shift);
+            bool v01 = (col1 < Skv) && (!is_causal || col1 <= q_row0 + causal_shift);
+            bool v10 = (col0 < Skv) && (!is_causal || col0 <= q_row1 + causal_shift);
+            bool v11 = (col1 < Skv) && (!is_causal || col1 <= q_row1 + causal_shift);
 
             s_acc[nt][0] = v00 ? (s_acc[nt][0] * scale_log2) : -1e30f;
             s_acc[nt][1] = v01 ? (s_acc[nt][1] * scale_log2) : -1e30f;

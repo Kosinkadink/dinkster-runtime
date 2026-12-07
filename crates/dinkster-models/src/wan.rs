@@ -9,10 +9,10 @@ use crate::flux::{build_comfy_embed_nd_2x2_f32, build_flux_timestep_embedding_bf
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
-    dk_add_inplace_bf16, dk_flux_mlp_act_strided_bf16, dk_gated_residual_adaln_bf16,
-    dk_gelu_exact_bf16, dk_layernorm_adaln_bf16, dk_patchify_3d_to_bf16,
-    dk_rms_rope_2x2_strided_bf16, dk_silu_bf16, dk_unpatchify_3d_from_bf16,
-    flash_attn_bf16_strided_out_checked, EpilogueMode, InputAct,
+    dk_add_inplace_bf16, dk_flux_mlp_act_strided_bf16, dk_fp8_pvskip_attn_bf16,
+    dk_gated_residual_adaln_bf16, dk_gelu_exact_bf16, dk_layernorm_adaln_bf16,
+    dk_patchify_3d_to_bf16, dk_rms_rope_2x2_strided_bf16, dk_silu_bf16,
+    dk_unpatchify_3d_from_bf16, flash_attn_bf16_strided_out_checked, EpilogueMode, InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
 use dinkster_nn::orchestrator::{
@@ -23,8 +23,9 @@ use dinkster_nn::window_plan::{
     WindowPlanLayer,
 };
 use dinkster_nn::{
-    exec_linear, pack_combined_linears, pack_linear, par_copy_bytes, BlobBuilder, BlobSink,
-    BlockStreamer, LinearEncoding, LinearScratch, LinearSpec, SliceBlobWriter,
+    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, par_copy_bytes,
+    BlobBuilder, BlobSink, BlockStreamer, LinearEncoding, LinearScratch, LinearSpec,
+    SliceBlobWriter,
 };
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
@@ -305,6 +306,8 @@ pub struct WanEngine {
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
     warmed_sigs: HashSet<u64>,
+    pv_skip_eps: Option<f32>,
+    pv_skip_counts_vmm: Option<VmmAllocation>,
 }
 
 impl WanEngine {
@@ -441,30 +444,60 @@ impl WanEngine {
         if num_layers == 0 {
             bail!("Wan checkpoint contains 0 blocks");
         }
-        let ffn_dim = st.meta(&format!("{pfx}blocks.0.ffn.0.weight"))?.shape[0];
+        let ffn_dim = st.linear_logical_shape(&format!("{pfx}blocks.0.ffn.0"))?.0;
 
-        // Tight upper bound per WanAttentionBlock (`(8 or 10)*dim^2 + 2*dim*ffn_dim` BF16 + 6 MiB alignment margin)
-        let attn_linears = if is_i2v { 10 } else { 8 };
-        let est_blk_bytes = ((attn_linears * dim * dim + 2 * dim * ffn_dim) * 2) + (6 << 20);
+        // Exact per-block byte capacities across Dense BF16, FP8, INT8 ConvRot, W4A8, NVFP4, and SVDQuant!
+        let mut block_caps = Vec::with_capacity(num_layers);
+        for idx in 0..num_layers {
+            let bp = format!("{pfx}blocks.{idx}");
+            let mut sum = estimate_packed_linear_bytes(st, &format!("{bp}.self_attn.q"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{bp}.self_attn.k"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{bp}.self_attn.v"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{bp}.self_attn.o"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.q"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.k"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.v"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.o"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{bp}.ffn.0"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{bp}.ffn.2"), DType::BF16)?;
+            if st.contains(&format!("{bp}.cross_attn.k_img.weight")) {
+                sum += estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.k_img"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.v_img"), DType::BF16)?;
+            }
+            block_caps.push(sum + (3 << 20));
+        }
         let headroom = (1280 << 20).min(backend.vram_budget_bytes() / 3);
 
-        let (blocks, streamer) = BlockStreamer::build_streaming(
+        let (blocks, streamer) = BlockStreamer::build_streaming_with_caps(
             backend,
-            num_layers,
-            est_blk_bytes,
+            &block_caps,
             headroom,
             |idx, writer: &mut SliceBlobWriter<'_>| pack_wan_block(st, pfx, idx, writer),
             |idx| {
-                let mut b = BlobBuilder::with_capacity(est_blk_bytes);
+                let mut b = BlobBuilder::with_capacity(block_caps[idx]);
                 let sp = pack_wan_block(st, pfx, idx, &mut b)?;
                 Ok((sp, b.finish_vec()))
             },
         )?;
 
-        let mut has_int8 = false;
+        let mut has_int8 = patch_embedding.needs_quant_scratch()
+            || text_emb_0.needs_quant_scratch()
+            || text_emb_2.needs_quant_scratch()
+            || time_emb_0.needs_quant_scratch()
+            || time_emb_2.needs_quant_scratch()
+            || time_proj_1.needs_quant_scratch()
+            || head_linear.needs_quant_scratch();
         for blk in &blocks {
-            if matches!(blk.self_qkv.encoding, LinearEncoding::Int8ConvRot { .. })
-                || matches!(blk.ffn_0.encoding, LinearEncoding::Int8ConvRot { .. })
+            if blk.self_qkv.needs_quant_scratch()
+                || blk.self_o.needs_quant_scratch()
+                || blk.cross_q.needs_quant_scratch()
+                || blk.cross_k.needs_quant_scratch()
+                || blk.cross_v.needs_quant_scratch()
+                || blk.cross_o.needs_quant_scratch()
+                || blk.ffn_0.needs_quant_scratch()
+                || blk.ffn_2.needs_quant_scratch()
+                || blk.cross_k_img.as_ref().map(|x| x.needs_quant_scratch()).unwrap_or(false)
+                || blk.cross_v_img.as_ref().map(|x| x.needs_quant_scratch()).unwrap_or(false)
             {
                 has_int8 = true;
                 break;
@@ -670,7 +703,40 @@ impl WanEngine {
             scratch_vmm: None,
             scratch_cap: 0,
             warmed_sigs: HashSet::new(),
+            pv_skip_eps: None,
+            pv_skip_counts_vmm: None,
         })
+    }
+
+    pub fn set_pv_skip_eps(&mut self, eps: Option<f32>) -> Result<()> {
+        if self.pv_skip_eps != eps {
+            self.pv_skip_eps = eps;
+            self.warmed_sigs.clear();
+            self.streamer.invalidate_graphs();
+        }
+        if eps.is_some() && self.pv_skip_counts_vmm.is_none() {
+            let v = VmmAllocation::alloc(&self.backend, 4096)?;
+            v.zero_async(self.backend.compute_stream())?;
+            self.pv_skip_counts_vmm = Some(v);
+        }
+        Ok(())
+    }
+
+    pub fn reset_pv_skip_stats(&self) -> Result<()> {
+        if let Some(ref v) = self.pv_skip_counts_vmm {
+            v.zero_async(self.backend.compute_stream())?;
+        }
+        Ok(())
+    }
+
+    pub fn read_pv_skip_stats(&self) -> Result<(u64, u64)> {
+        if let Some(ref v) = self.pv_skip_counts_vmm {
+            self.backend.sync_compute()?;
+            let c = v.download_vec::<u64>(0, 2)?;
+            Ok((c[0], c[1]))
+        } else {
+            Ok((0, 0))
+        }
     }
 
     pub fn in_dim(&self) -> usize {
@@ -1577,7 +1643,8 @@ impl WanEngine {
         cur += align(b * mod_s * 6 * d * 2);
 
         let off_norm_buf = cur;
-        cur += align(max_rows * d.max(1280) * 2);
+        let norm_d = d.max(1280);
+        cur += align((max_rows + 128 * b) * norm_d * 2 + max_rows * (norm_d / 8) + b * norm_d * 16 + 65536);
         let off_qkv_or_ff = cur; // [max_rows, max(3*d, ffn_dim)]
         cur += align(max_rows * (3 * d).max(self.ffn_dim) * 2);
         let off_q_buf = cur;
@@ -1592,13 +1659,17 @@ impl WanEngine {
         let max_k = self.ffn_dim.max(self.text_dim).max(d);
         let max_n = (3 * d).max(self.ffn_dim).max(6 * d);
         let off_q_i8 = cur;
-        cur += if self.has_int8 { align(max_rows * max_k) } else { 4096 };
+        cur += if self.has_int8 { align(max_rows * max_k + 4096) } else { 4096 };
         let off_row_sc = cur;
-        cur += if self.has_int8 { align(max_rows * 4) } else { 4096 };
+        cur += if self.has_int8 { align(max_rows * 4 + 4096) } else { 4096 };
         let off_c_i32 = cur;
-        cur += if self.has_int8 { align((max_rows * max_n * 4).max(32 << 20)) } else { 4096 };
+        cur += if self.has_int8 { align((max_rows * max_n * 4).max(48 << 20)) } else { 4096 };
         let off_act_buf = cur;
-        cur += align(max_rows * max_k * 2);
+        cur += if self.has_int8 {
+            align(max_rows * (3 * max_k + max_n).max(2 * d) * 2)
+        } else {
+            align(max_rows * max_k * 2)
+        };
         let off_hook_mid = cur;
         cur += self
             .hook_rt
@@ -1834,6 +1905,12 @@ impl WanEngine {
         let k_buf_ptr = s_base.add(off_k_buf) as *mut c_void;
         let v_stream_ptr = s_base.add(off_v_stream) as *mut c_void;
         let attn_out_ptr = s_base.add(off_attn_out) as *mut c_void;
+        let pv_skip_eps = self.pv_skip_eps;
+        let (pv_skip_cnt_ptr, pv_tot_cnt_ptr) = if let Some(ref v) = self.pv_skip_counts_vmm {
+            (v.ptr_offset(0) as *mut u64, v.ptr_offset(8) as *mut u64)
+        } else {
+            (std::ptr::null_mut(), std::ptr::null_mut())
+        };
 
         let e0_s_stride = if mod_s > 1 { (6 * d) as i64 } else { 0 };
         let e0_b_stride = (mod_s * 6 * d) as i64;
@@ -1935,29 +2012,65 @@ impl WanEngine {
                 WAN_EPS,
                 b_stream,
             );
-            // CuTe FA2 reads `V` strided directly from `qkv_ff_ptr + 2*d` (`v_stride_s = 3*d`)!
-            flash_attn_bf16_strided_out_checked(
-                q_buf_ptr,
-                s_vid * d,
-                d,
-                k_buf_ptr,
-                s_vid * d,
-                d,
-                qkv_ff_ptr.add(2 * d * 2) as *const c_void,
-                qkv_b_stride,
-                qkv_s_stride,
-                attn_out_ptr,
-                s_vid * d,
-                d,
-                b,
-                s_vid,
-                s_vid,
-                num_heads,
-                num_heads,
-                head_dim,
-                false,
-                b_stream,
-            )?;
+            // CuTe FA2 (or FP8 QK^T + PV-Skip Sparse Attention) reads `V` strided directly from `qkv_ff_ptr + 2*d` (`v_stride_s = 3*d`)!
+            let mut ran_pv = false;
+            if let Some(eps) = pv_skip_eps {
+                ran_pv = dk_fp8_pvskip_attn_bf16(
+                    q_buf_ptr,
+                    (s_vid * d) as i64,
+                    d as i64,
+                    head_dim as i64,
+                    k_buf_ptr,
+                    (s_vid * d) as i64,
+                    d as i64,
+                    head_dim as i64,
+                    qkv_ff_ptr.add(2 * d * 2) as *const c_void,
+                    qkv_b_stride as i64,
+                    qkv_s_stride as i64,
+                    head_dim as i64,
+                    attn_out_ptr,
+                    (s_vid * d) as i64,
+                    d as i64,
+                    head_dim as i64,
+                    norm_buf_ptr,
+                    (b * s_vid + 128 * b) * d * 2 + b * s_vid * (d / 8) + b * d * 16 + 65536,
+                    b as i32,
+                    s_vid as i32,
+                    s_vid as i32,
+                    num_heads as i32,
+                    num_heads as i32,
+                    head_dim as i32,
+                    0,
+                    eps,
+                    pv_skip_cnt_ptr,
+                    pv_tot_cnt_ptr,
+                    b_stream,
+                );
+            }
+            if !ran_pv {
+                flash_attn_bf16_strided_out_checked(
+                    q_buf_ptr,
+                    s_vid * d,
+                    d,
+                    k_buf_ptr,
+                    s_vid * d,
+                    d,
+                    qkv_ff_ptr.add(2 * d * 2) as *const c_void,
+                    qkv_b_stride,
+                    qkv_s_stride,
+                    attn_out_ptr,
+                    s_vid * d,
+                    d,
+                    b,
+                    s_vid,
+                    s_vid,
+                    num_heads,
+                    num_heads,
+                    head_dim,
+                    false,
+                    b_stream,
+                )?;
+            }
             exec_linear(
                 be,
                 &blk.self_o,

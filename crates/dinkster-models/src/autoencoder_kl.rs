@@ -127,7 +127,7 @@ pub fn pack_conv2d_nhwc_bf16(
         off
     } else {
         let src_bf16_bytes = st.read_bf16_bytes(&w_key)?;
-        let src_u16: &[u16] = bytemuck::cast_slice(&src_bf16_bytes);
+        let src_raw: &[u8] = &src_bf16_bytes;
         let k_area = kh * kw;
         let row_elems = k_area * c_in;
         let (off, dst_bytes) = builder.alloc_aligned_slice(c_out * row_elems * 2);
@@ -136,13 +136,15 @@ pub fn pack_conv2d_nhwc_bf16(
             .par_chunks_mut(row_elems)
             .enumerate()
             .for_each(|(co, dst_row)| {
-                let src_co = &src_u16[co * row_elems..(co + 1) * row_elems];
+                let src_co = &src_raw[co * row_elems * 2..(co + 1) * row_elems * 2];
                 for ci in 0..c_in {
-                    let src_ci = &src_co[ci * k_area..(ci + 1) * k_area];
+                    let src_ci = &src_co[ci * k_area * 2..(ci + 1) * k_area * 2];
                     for r in 0..kh {
                         for s in 0..kw {
                             let k_idx = r * kw + s;
-                            dst_row[k_idx * c_in + ci] = src_ci[k_idx];
+                            let b0 = src_ci[k_idx * 2];
+                            let b1 = src_ci[k_idx * 2 + 1];
+                            dst_row[k_idx * c_in + ci] = u16::from_le_bytes([b0, b1]);
                         }
                     }
                 }

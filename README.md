@@ -159,6 +159,22 @@ Zero-NCCL P2P `cuMemEnablePeerAccess` + multi-device VMM `cuMemSetAccess` + `CUg
 | `Qwen3-VL-8B` `INT8 ConvRot` (`8.2 GiB`) `TP=2` (whole-model `CUgraph` + 1-CTA P2P `AllReduce`) | `155.2 tok/s` (`1,271.7 GB/s`) | `198.1 tok/s` (`1,622.7 GB/s`) | `1.28x` (Py FFI: `201.3 tok/s`) | `256 / 256` greedy tokens bit-exact |
 | `Qwen3-VL-8B` `INT8 ConvRot` (`8.2 GiB`) `PP=2` (`6.0 GiB/GPU` budget - exceeds 1-GPU cap!) | `155.2 tok/s` (at `48 GiB`) | `154.7 tok/s` (`18L + 18L` `CUgraph`s) | `99.7%` of full-res speed | `256 / 256` greedy tokens bit-exact (`100%`) |
 
+### 11. Universal 4-Bit `NVFP4` / `W4A8` + `SVDQuant`, `FP8 PV-Skip`, 4-Bit `Qwen3-VL`, & `16.84 MP` `MiniMax-H3-Image` (`v8` on `RTX PRO 6000 Blackwell`)
+
+Universal 4-bit `exec_linear` (`Blackwell sm_120a NVFP4 m16n8k64` + `NVFP4-AWQ W4A16 MMA` + `AsymW4A8Int8` with Circulant `H_4` Hadamard-256 + rank-32 `SVDQuant` residual branch + `FP8 E4M3`), built-in `dinkster-cli quantize`, SageAttention2 `FP8 QK^T + FP8 PV + Dual-Level PV-Skip` (`REG:168, STACK:0`), persistent `Qwen3-VL` prefix KV caching, and native `16.84 MP` `MiniMax-H3-Image` + `2D Image VAE`:
+
+| Workload & Engine | Baseline / Footprint | `dinkster-runtime` (`v8`) | Speedup / Compression | Numerical Parity |
+| :--- | :---: | :---: | :---: | :---: |
+| `Flux.1-dev` 12B `NVFP4` (`1024x1024` step) | `BF16`: `217.42 ms` (`22.97 GiB` VMM) | `204.20 ms` (`10.18 GiB` VMM, `57/57` resident in `12 GiB`) | `1.06x` faster, `2.26x` smaller | `cos = 0.99603`, `40.36 dB` peak PSNR |
+| `Flux.1-dev` `2048x2048` (`16,640` tok) `FP8 + PV-Skip` | Dense `CuTe FA2`: `1,152.66 ms` | `1,145.28 ms` (`10.7%` PV tiles skipped) | `1.01x` vs dense `CuTe FA2` | `cos = 0.99980`, `54.26 dB` peak PSNR (`34.01 dB` SQNR) |
+| `Flux.2-dev` 32B `NVFP4` inside `24.0 GiB` VRAM budget | `BF16` (`~60 GiB`, requires PCIe streaming) | `56/56` blocks `100%` resident (`22.96 GiB` VMM, `962.53 ms/step`) | Zero PCIe streaming in `24 GiB` | Official `comfy_quant` `nvfp4` |
+| `Wan 2.2 TI2V-5B` `dinkster-cli quantize` (`NVFP4` / `W4A8 + SVDQuant-32`) | `FP16`: `9.31 GiB` file (`9.58 GiB` VMM, `37.04 ms`) | `NVFP4`: `2.74 GiB` (`37.85 ms`, quantized in `8.04s`); `W4A8+SVD32`: `2.90 GiB` (`3.41 GiB` VMM) | `3.21x - 3.39x` compression (`30/30` in `4 GiB`) | `NVFP4`: `40.07 dB` PSNR; `W4A8+SVD32`: `45.44 dB` peak PSNR (`25.72 dB` SQNR) |
+| `Wan 2.2 T2V-14B` `dinkster-cli quantize` (`NVFP4`, 400 layers in `21.0s`) | `FP16`: `26.61 GiB` file (`27.00 GiB` VMM, `103.95 ms`) | `7.80 GiB` file (`8.55 GiB` VMM, `91.95 ms/step`, `40/40` in `10 GiB`) | `1.13x` faster, `3.41x` smaller | `cos = 0.995+` |
+| `Qwen3-VL-32B` `NVFP4-AWQ` Prompt Encode + Prefix KV Cache (`24 GiB`) | `INT8` (`32 GiB`, PCIe streamed in `24 GiB`) | `50/50` resident in `12.99 GiB` VMM: `249.42 ms` full -> `86.94 ms` prefix-cached | `2.87x` prefix speedup (`< 0.09s`!) | `cos = 0.99976` vs INT8; prefix `cos = 1.000000` (`64.2 dB` SQNR) |
+| `Qwen3-VL-8B` `NVFP4` Whole-Model `CUgraph` Decode (`12 GiB`) | `36/36` layers `100%` resident | `241.2 tok/s` (`4.15 ms/tok`, `1,244.4 GB/s`) | `128 / 128` exact prefix-KV tokens | Bit-exact prefix-cached continuation |
+| `Qwen3-VL-4B` `W4A8` Whole-Model `CUgraph` Decode (`12 GiB`) | Offline quantized in `5.67s` (`8.27 -> 3.00 GiB`) | `302.1 tok/s` (`3.31 ms/tok`, `853.9 GB/s`) | `2.75x` smaller, `128 / 128` exact tokens | Bit-exact prefix-cached continuation |
+| `MiniMax-H3-Image` `1024x1024` & `16.84 MP` (`4160x4048`, 6-step `PDD`) + `2D VAE` | `1024x1024` & `16.84 MP` (`260x253` latent) | `1024x1024`: `0.529s` DiT + `0.338s` 2D-VAE (`0.867s` total); `16.84 MP`: `12.172s` DiT + `1.118s` 2D-VAE (`13.290s` total in `21.35 GiB`) | Native single-pass `16.84 MP` in `< 22 GiB` | Seam-free `MiniMaxH3ImageVAE` (`FP16`) & `PH3ImageVAE` (`INT8`: `0.465s`) |
+
 Raw benchmark and parity JSON records are stored in `benches/results/`.
 
 ## Building & Running

@@ -12,16 +12,22 @@ pub mod window_plan;
 use anyhow::{bail, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, CudaGraph, DType, GpuEvent, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
-    dk_bf16_gemv_fused, dk_cast_bf16_to_f32, dk_cast_f16_to_bf16, dk_cast_f16_to_f32,
-    dk_cast_f32_to_bf16, dk_dequant_convrot_i8_to_f32, dk_gated_residual_segmented_bf16,
+    dk_apply_prequant_or_smooth, dk_bf16_gemv_fused, dk_cast_bf16_to_f32, dk_cast_f16_to_bf16,
+    dk_cast_f16_to_f32, dk_cast_f32_to_bf16, dk_copy_2d_strided_bf16, dk_dequant_convrot_i8_to_f32,
+    dk_fp8_dequant_tile, dk_fp8_gemv_fused_bf16, dk_fp8_quant_act, dk_gated_residual_segmented_bf16,
     dk_hadamard_quant_int8_bf16, dk_hadamard_quant_int8_f16, dk_int8_dequant_epilogue_bf16,
-    dk_int8_dequant_epilogue_f16, dk_int8_gemv_convrot_fused, dk_rotate_quant_f32_to_i8,
-    dk_scaled_residual_f16, dk_set_cutlass_workspace, dk_transpose_to_bf16, dk_transpose_to_f32,
-    dk_uniform_gated_residual_bf16, launch_cutlass_int8_dequant,
-    launch_cutlass_int8_dequant_residual, launch_quantize_int8_rowwise_convrot64_kernel,
-    EpilogueMode, InputAct,
+    dk_int8_dequant_epilogue_f16, dk_int8_gemv_convrot_fused, dk_nvfp4_dequant_tile, dk_nvfp4_gemm,
+    dk_nvfp4_gemv_fused_bf16, dk_nvfp4_quant_act, dk_nvfp4_w4a16_mma_gemm, dk_rotate_quant_f32_to_i8,
+    dk_scaled_residual_f16,
+    dk_set_cutlass_workspace, dk_svd_residual_m1_bf16, dk_transpose_to_bf16, dk_transpose_to_f32,
+    dk_uniform_gated_residual_bf16, dk_w4a8_gemv_i8act_bf16, dk_w4a8_mma_gemm,
+    dk_w4a8_unpack_i8_tile, launch_cutlass_int8_dequant, launch_cutlass_int8_dequant_residual,
+    launch_quantize_int8_rowwise_convrot64_kernel, EpilogueMode, InputAct,
 };
-use dinkster_safetensors::{deterministic_layer_seed, LoraArchive, LoraPair, QuantSpec, SafetensorsFile};
+use dinkster_safetensors::{
+    deterministic_layer_seed, swap_nibbles_into, unswizzle_nvfp4_block_scales, LoraArchive,
+    LoraPair, QuantSpec, SafetensorsFile,
+};
 use half::bf16;
 use rayon::prelude::*;
 use std::ffi::c_void;
@@ -174,6 +180,29 @@ impl BlobBuilder {
 }
 
 #[derive(Debug, Clone)]
+pub struct SvdResidualSpec {
+    pub rank: usize,
+    pub down_bf16_off: usize,      // [rank, in_features] BF16
+    pub up_bf16_off: usize,        // [out_features, rank] BF16
+    pub smooth_off: Option<usize>, // [in_features] BF16/FP16
+}
+
+impl SvdResidualSpec {
+    pub fn relocate(&mut self, delta: usize) {
+        self.down_bf16_off += delta;
+        self.up_bf16_off += delta;
+        if let Some(s) = &mut self.smooth_off {
+            *s += delta;
+        }
+    }
+}
+
+pub const DEFAULT_W4A8_CODEBOOK16: [f32; 16] = [
+    -0.980602, -0.794529, -0.638165, -0.500986, -0.377321, -0.263187, -0.155210, -0.050720,
+    0.052541, 0.156985, 0.265284, 0.379533, 0.502636, 0.638953, 0.794876, 0.980671,
+];
+
+#[derive(Debug, Clone)]
 pub enum LinearEncoding {
     Int8ConvRot {
         group_size: usize,
@@ -188,6 +217,36 @@ pub enum LinearEncoding {
         w_off: usize,
         bias_off: Option<usize>,
     },
+    Fp8E4M3 {
+        w_off: usize,
+        w_scale_f32_off: usize,
+        w_scale_is_scalar: bool,
+        input_scale_f32_off: Option<usize>,
+        bias_f32_off: Option<usize>,
+        bias_out_off: Option<usize>,
+        full_precision_mm: bool,
+    },
+    NvFp4 {
+        w_fp4_off: usize,
+        sfb_ue4m3_off: usize,
+        w_scale2_f32_off: usize,
+        pre_quant_scale_off: Option<usize>,
+        bias_f32_off: Option<usize>,
+        bias_out_off: Option<usize>,
+        full_precision_mm: bool,
+        svd: Option<SvdResidualSpec>,
+    },
+    W4A8ConvRot {
+        group_size: usize,
+        convrot_groupsize: usize,
+        w_q4_off: usize,
+        s_rel_e4m3_off: usize,
+        s_channel_f32_off: usize,
+        codebook16_f32_off: usize,
+        bias_f32_off: Option<usize>,
+        bias_out_off: Option<usize>,
+        svd: Option<SvdResidualSpec>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +254,240 @@ pub struct LinearSpec {
     pub out_features: usize,
     pub in_features: usize,
     pub encoding: LinearEncoding,
+}
+
+impl LinearSpec {
+    #[inline]
+    pub fn needs_quant_scratch(&self) -> bool {
+        !matches!(self.encoding, LinearEncoding::Dense { .. })
+    }
+
+    pub fn relocate_offsets(&mut self, delta: usize) {
+        match &mut self.encoding {
+            LinearEncoding::Int8ConvRot {
+                w_off,
+                scale_off,
+                bias_f32_off,
+                bias_out_off,
+                ..
+            } => {
+                *w_off += delta;
+                *scale_off += delta;
+                if let Some(b) = bias_f32_off {
+                    *b += delta;
+                }
+                if let Some(b) = bias_out_off {
+                    *b += delta;
+                }
+            }
+            LinearEncoding::Dense { w_off, bias_off, .. } => {
+                *w_off += delta;
+                if let Some(b) = bias_off {
+                    *b += delta;
+                }
+            }
+            LinearEncoding::Fp8E4M3 {
+                w_off,
+                w_scale_f32_off,
+                input_scale_f32_off,
+                bias_f32_off,
+                bias_out_off,
+                ..
+            } => {
+                *w_off += delta;
+                *w_scale_f32_off += delta;
+                if let Some(s) = input_scale_f32_off {
+                    *s += delta;
+                }
+                if let Some(b) = bias_f32_off {
+                    *b += delta;
+                }
+                if let Some(b) = bias_out_off {
+                    *b += delta;
+                }
+            }
+            LinearEncoding::NvFp4 {
+                w_fp4_off,
+                sfb_ue4m3_off,
+                w_scale2_f32_off,
+                pre_quant_scale_off,
+                bias_f32_off,
+                bias_out_off,
+                svd,
+                ..
+            } => {
+                *w_fp4_off += delta;
+                *sfb_ue4m3_off += delta;
+                *w_scale2_f32_off += delta;
+                if let Some(p) = pre_quant_scale_off {
+                    *p += delta;
+                }
+                if let Some(b) = bias_f32_off {
+                    *b += delta;
+                }
+                if let Some(b) = bias_out_off {
+                    *b += delta;
+                }
+                if let Some(sv) = svd {
+                    sv.relocate(delta);
+                }
+            }
+            LinearEncoding::W4A8ConvRot {
+                w_q4_off,
+                s_rel_e4m3_off,
+                s_channel_f32_off,
+                codebook16_f32_off,
+                bias_f32_off,
+                bias_out_off,
+                svd,
+                ..
+            } => {
+                *w_q4_off += delta;
+                *s_rel_e4m3_off += delta;
+                *s_channel_f32_off += delta;
+                *codebook16_f32_off += delta;
+                if let Some(b) = bias_f32_off {
+                    *b += delta;
+                }
+                if let Some(b) = bias_out_off {
+                    *b += delta;
+                }
+                if let Some(sv) = svd {
+                    sv.relocate(delta);
+                }
+            }
+        }
+    }
+}
+
+/// Estimates the 256-byte-aligned packed byte footprint of `prefix` inside a `BlobSink`,
+/// enabling tight VMM reservation for `NVFP4`, `W4A8`, `FP8`, `INT8`, and `BF16` models!
+pub fn estimate_packed_linear_bytes(
+    st: &SafetensorsFile,
+    prefix: &str,
+    compute_dtype: DType,
+) -> Result<usize> {
+    let align = |x: usize| (x + 255) & !255;
+    let (n, k) = st.linear_logical_shape(prefix)?;
+    let mut total = match st.module_quant_spec(prefix)? {
+        QuantSpec::NvFp4 { .. } => {
+            let mut b = align(n * (k / 2)) + align(n * (k / 16)) + align(n * 4);
+            if st.contains(&format!("{prefix}.pre_quant_scale")) {
+                b += align(k * 2);
+            }
+            b
+        }
+        QuantSpec::AsymW4A8Int8 { group_size, .. } => {
+            align(n * (k / 2)) + align(n * (k / group_size.max(1))) + align(n * 4) + 256
+        }
+        QuantSpec::Float8E4M3 { .. } => align(n * k) + align(n * 4) + 256,
+        QuantSpec::Int8Tensorwise { .. } => align(n * k) + align(n * 4),
+        QuantSpec::Unquantized(_) => align(n * k * compute_dtype.byte_size()),
+    };
+    if st.contains(&format!("{prefix}.bias")) {
+        total += align(n * 4) + align(n * 2);
+    }
+    for dk in ["svd_down", "proj_down"] {
+        let key = format!("{prefix}.{dk}");
+        if st.contains(&key) {
+            let m = st.meta(&key)?;
+            let r = if m.shape[0] == k { m.shape[1] } else { m.shape[0] };
+            total += align(r * k * 2) + align(n * r * 2) + align(k * 2);
+            break;
+        }
+    }
+    Ok(total + 512)
+}
+
+fn bf16_vec_from_le_bytes(raw: &[u8]) -> Vec<bf16> {
+    raw.chunks_exact(2)
+        .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])))
+        .collect()
+}
+
+fn read_optional_svd_residual(
+    st: &SafetensorsFile,
+    prefix: &str,
+    out_features: usize,
+    in_features: usize,
+    compute_dtype: DType,
+    builder: &mut impl BlobSink,
+) -> Result<Option<SvdResidualSpec>> {
+    let (down_key, up_key) = if st.contains(&format!("{prefix}.svd_down")) && st.contains(&format!("{prefix}.svd_up")) {
+        (format!("{prefix}.svd_down"), format!("{prefix}.svd_up"))
+    } else if st.contains(&format!("{prefix}.proj_down")) && st.contains(&format!("{prefix}.proj_up")) {
+        (format!("{prefix}.proj_down"), format!("{prefix}.proj_up"))
+    } else {
+        return Ok(None);
+    };
+
+    let dm = st.meta(&down_key)?;
+    let um = st.meta(&up_key)?;
+    if dm.shape.len() != 2 || um.shape.len() != 2 {
+        bail!("SVDQuant residual tensors at {prefix} must be 2D");
+    }
+
+    // Normalize `down` to `[rank, in_features]` BF16
+    let (rank, down_bf16): (usize, Vec<bf16>) = if dm.shape[1] == in_features {
+        let r = dm.shape[0];
+        let raw = st.read_bf16_bytes(&down_key)?;
+        (r, bf16_vec_from_le_bytes(&raw))
+    } else if dm.shape[0] == in_features {
+        let r = dm.shape[1];
+        let fv = st.read_f32_vec(&down_key)?;
+        let mut tr = vec![bf16::ZERO; r * in_features];
+        for k_i in 0..in_features {
+            for r_i in 0..r {
+                tr[r_i * in_features + k_i] = bf16::from_f32(fv[k_i * r + r_i]);
+            }
+        }
+        (r, tr)
+    } else {
+        bail!("SVDQuant down shape {:?} incompatible with in_features={in_features}", dm.shape);
+    };
+
+    // Normalize `up` to `[out_features, rank]` BF16
+    let up_bf16: Vec<bf16> = if um.shape[0] == out_features && um.shape[1] == rank {
+        let raw = st.read_bf16_bytes(&up_key)?;
+        bf16_vec_from_le_bytes(&raw)
+    } else if um.shape[1] == out_features && um.shape[0] == rank {
+        let fv = st.read_f32_vec(&up_key)?;
+        let mut tr = vec![bf16::ZERO; out_features * rank];
+        for r_i in 0..rank {
+            for n_i in 0..out_features {
+                tr[n_i * rank + r_i] = bf16::from_f32(fv[r_i * out_features + n_i]);
+            }
+        }
+        tr
+    } else {
+        bail!("SVDQuant up shape {:?} incompatible with ({out_features}, {rank})", um.shape);
+    };
+
+    let down_bf16_off = builder.push_pod(&down_bf16);
+    let up_bf16_off = builder.push_pod(&up_bf16);
+
+    let smooth_key = if st.contains(&format!("{prefix}.svd_smooth")) {
+        Some(format!("{prefix}.svd_smooth"))
+    } else if st.contains(&format!("{prefix}.smooth_factor")) {
+        Some(format!("{prefix}.smooth_factor"))
+    } else {
+        None
+    };
+    let smooth_off = if let Some(sk) = smooth_key {
+        match compute_dtype {
+            DType::F16 => Some(builder.push_aligned(&st.read_f16_bytes(&sk)?)),
+            _ => Some(builder.push_aligned(&st.read_bf16_bytes(&sk)?)),
+        }
+    } else {
+        None
+    };
+
+    Ok(Some(SvdResidualSpec {
+        rank,
+        down_bf16_off,
+        up_bf16_off,
+        smooth_off,
+    }))
 }
 
 struct LoraPinnedState {
@@ -775,9 +1068,7 @@ pub fn pack_linear_to_vmm_at(
     cur_pos: &mut usize,
 ) -> Result<LinearSpec> {
     let align256 = |p: usize| (p + 255) & !255;
-    let w_meta = st.meta(&format!("{prefix}.weight"))?;
-    let out_features = w_meta.shape[0];
-    let in_features = w_meta.shape[1];
+    let (out_features, in_features) = st.linear_logical_shape(prefix)?;
     let bias_key = format!("{prefix}.bias");
     let has_bias = st.contains(&bias_key);
     let (la, merger) = lora;
@@ -882,18 +1173,14 @@ pub fn pack_linear_to_vmm_at(
             })
         }
         _ => {
-            let mut tmp = BlobBuilder::with_capacity(out_features * in_features * 2 + 4096);
+            let cap = estimate_packed_linear_bytes(st, prefix, compute_dtype)?;
+            let mut tmp = BlobBuilder::with_capacity(cap);
             let mut sp = pack_linear(st, prefix, compute_dtype, Some(lora), &mut tmp)?;
             let bytes = tmp.finish_vec();
             let rel_off = align256(*cur_pos);
             *cur_pos = rel_off + bytes.len();
             merger.upload_small_to_vmm(dst_vmm, block_base_off + rel_off, &bytes)?;
-            if let LinearEncoding::Dense { w_off, bias_off, .. } = &mut sp.encoding {
-                *w_off += rel_off;
-                if let Some(bo) = bias_off {
-                    *bo += rel_off;
-                }
-            }
+            sp.relocate_offsets(rel_off);
             Ok(sp)
         }
     }
@@ -907,9 +1194,7 @@ pub fn pack_linear(
     lora: Option<(&LoraArchive, &GpuLoraMerger)>,
     builder: &mut impl BlobSink,
 ) -> Result<LinearSpec> {
-    let w_meta = st.meta(&format!("{prefix}.weight"))?;
-    let out_features = w_meta.shape[0];
-    let in_features = w_meta.shape[1];
+    let (out_features, in_features) = st.linear_logical_shape(prefix)?;
     let bias_key = format!("{prefix}.bias");
     let has_bias = st.contains(&bias_key);
 
@@ -1025,47 +1310,497 @@ pub fn pack_linear(
                 },
             })
         }
-        QuantSpec::Float8E4M3 { .. } => {
-            // Transcode FP8 weight * weight_scale cleanly to BF16/Int8ConvRot if needed
+        QuantSpec::Float8E4M3 { full_precision_mm } => {
             let raw_fp8 = st.bytes(&format!("{prefix}.weight"))?;
-            let w_scale = st.read_f32_vec(&format!("{prefix}.weight_scale"))?[0];
-            let mut bf = Vec::with_capacity(raw_fp8.len());
-            for &byte in raw_fp8 {
-                bf.push(bf16::from_f32(fp8_e4m3_to_f32(byte) * w_scale));
-            }
-            let w_off = builder.push_pod(&bf);
-            let bias_off = if has_bias {
-                Some(builder.push_aligned(&st.read_bf16_bytes(&bias_key)?))
+            let w_off = builder.push_aligned(raw_fp8);
+            let w_sc_vec = st.read_f32_vec(&format!("{prefix}.weight_scale"))?;
+            let w_scale_is_scalar = w_sc_vec.len() == 1;
+            let w_scale_f32_off = builder.push_pod(&w_sc_vec);
+            let in_sc_key = format!("{prefix}.input_scale");
+            let input_scale_f32_off = if st.contains(&in_sc_key) {
+                let isc = st.read_f32_vec(&in_sc_key)?;
+                Some(builder.push_pod(&isc[..1]))
             } else {
                 None
+            };
+            let (bias_f32_off, bias_out_off) = if has_bias {
+                let bf32 = builder.push_pod(&st.read_f32_vec(&bias_key)?);
+                let bout = match compute_dtype {
+                    DType::F16 => Some(builder.push_aligned(&st.read_f16_bytes(&bias_key)?)),
+                    _ => Some(builder.push_aligned(&st.read_bf16_bytes(&bias_key)?)),
+                };
+                (Some(bf32), bout)
+            } else {
+                (None, None)
             };
             Ok(LinearSpec {
                 out_features,
                 in_features,
-                encoding: LinearEncoding::Dense {
-                    dtype: DType::BF16,
+                encoding: LinearEncoding::Fp8E4M3 {
                     w_off,
-                    bias_off,
+                    w_scale_f32_off,
+                    w_scale_is_scalar,
+                    input_scale_f32_off,
+                    bias_f32_off,
+                    bias_out_off,
+                    full_precision_mm,
+                },
+            })
+        }
+        QuantSpec::NvFp4 { full_precision_mm } => {
+            let raw_q = st.bytes(&format!("{prefix}.weight"))?;
+            let (w_fp4_off, dst_q) = builder.alloc_aligned_slice(raw_q.len());
+            // Convert ComfyUI `hi_first` -> hardware `lo_first` once at load time!
+            swap_nibbles_into(raw_q, dst_q);
+
+            let raw_bs = st.bytes(&format!("{prefix}.weight_scale"))?;
+            let unsw_bs = unswizzle_nvfp4_block_scales(raw_bs, out_features, in_features / 16);
+            let sfb_ue4m3_off = builder.push_aligned(&unsw_bs);
+
+            let ts2 = st.read_f32_vec(&format!("{prefix}.weight_scale_2"))?[0];
+            let w_scale2_vec = vec![ts2; out_features];
+            let w_scale2_f32_off = builder.push_pod(&w_scale2_vec);
+
+            let pqs_key = format!("{prefix}.pre_quant_scale");
+            let pre_quant_scale_off = if st.contains(&pqs_key) {
+                match compute_dtype {
+                    DType::F16 => Some(builder.push_aligned(&st.read_f16_bytes(&pqs_key)?)),
+                    _ => Some(builder.push_aligned(&st.read_bf16_bytes(&pqs_key)?)),
+                }
+            } else {
+                None
+            };
+
+            let (bias_f32_off, bias_out_off) = if has_bias {
+                let bf32 = builder.push_pod(&st.read_f32_vec(&bias_key)?);
+                let bout = match compute_dtype {
+                    DType::F16 => Some(builder.push_aligned(&st.read_f16_bytes(&bias_key)?)),
+                    _ => Some(builder.push_aligned(&st.read_bf16_bytes(&bias_key)?)),
+                };
+                (Some(bf32), bout)
+            } else {
+                (None, None)
+            };
+
+            let svd = read_optional_svd_residual(st, prefix, out_features, in_features, compute_dtype, builder)?;
+            Ok(LinearSpec {
+                out_features,
+                in_features,
+                encoding: LinearEncoding::NvFp4 {
+                    w_fp4_off,
+                    sfb_ue4m3_off,
+                    w_scale2_f32_off,
+                    pre_quant_scale_off,
+                    bias_f32_off,
+                    bias_out_off,
+                    full_precision_mm,
+                    svd,
+                },
+            })
+        }
+        QuantSpec::AsymW4A8Int8 {
+            group_size,
+            convrot_groupsize,
+            bits,
+        } => {
+            if bits != 4 {
+                bail!("AsymW4A8Int8 currently supports 4-bit weights, got {bits}-bit at {prefix}");
+            }
+            let raw_q = st.bytes(&format!("{prefix}.weight"))?;
+            let w_q4_off = builder.push_aligned(raw_q);
+            let raw_s_rel = st.bytes(&format!("{prefix}.weight_s_rel"))?;
+            let s_rel_e4m3_off = builder.push_aligned(raw_s_rel);
+            let s_chan = st.read_f32_vec(&format!("{prefix}.weight_s_channel"))?;
+            let s_channel_f32_off = builder.push_pod(&s_chan);
+            let cb_key = format!("{prefix}.weight_codebook");
+            let cb_vec = if st.contains(&cb_key) {
+                st.read_f32_vec(&cb_key)?
+            } else {
+                DEFAULT_W4A8_CODEBOOK16.to_vec()
+            };
+            let codebook16_f32_off = builder.push_pod(&cb_vec);
+
+            let (bias_f32_off, bias_out_off) = if has_bias {
+                let bf32 = builder.push_pod(&st.read_f32_vec(&bias_key)?);
+                let bout = match compute_dtype {
+                    DType::F16 => Some(builder.push_aligned(&st.read_f16_bytes(&bias_key)?)),
+                    _ => Some(builder.push_aligned(&st.read_bf16_bytes(&bias_key)?)),
+                };
+                (Some(bf32), bout)
+            } else {
+                (None, None)
+            };
+
+            let svd = read_optional_svd_residual(st, prefix, out_features, in_features, compute_dtype, builder)?;
+            Ok(LinearSpec {
+                out_features,
+                in_features,
+                encoding: LinearEncoding::W4A8ConvRot {
+                    group_size,
+                    convrot_groupsize,
+                    w_q4_off,
+                    s_rel_e4m3_off,
+                    s_channel_f32_off,
+                    codebook16_f32_off,
+                    bias_f32_off,
+                    bias_out_off,
+                    svd,
                 },
             })
         }
     }
 }
 
+fn pack_combined_svd_residuals(
+    st: &SafetensorsFile,
+    prefixes: &[&str],
+    in_features: usize,
+    total_out: usize,
+    compute_dtype: DType,
+    builder: &mut impl BlobSink,
+) -> Result<Option<SvdResidualSpec>> {
+    let any_svd = prefixes.iter().any(|p| {
+        st.contains(&format!("{p}.svd_down")) || st.contains(&format!("{p}.proj_down"))
+    });
+    if !any_svd {
+        return Ok(None);
+    }
+
+    let mut downs: Vec<(usize, Vec<bf16>)> = Vec::with_capacity(prefixes.len());
+    let mut ups: Vec<(usize, usize, Vec<bf16>)> = Vec::with_capacity(prefixes.len());
+    let mut total_rank = 0usize;
+    let mut first_smooth_key: Option<String> = None;
+
+    for &p in prefixes {
+        let (out_n, _) = st.linear_logical_shape(p)?;
+        let dk_opt = if st.contains(&format!("{p}.svd_down")) {
+            Some((format!("{p}.svd_down"), format!("{p}.svd_up")))
+        } else if st.contains(&format!("{p}.proj_down")) {
+            Some((format!("{p}.proj_down"), format!("{p}.proj_up")))
+        } else {
+            None
+        };
+        if first_smooth_key.is_none() {
+            if st.contains(&format!("{p}.svd_smooth")) {
+                first_smooth_key = Some(format!("{p}.svd_smooth"));
+            } else if st.contains(&format!("{p}.smooth_factor")) {
+                first_smooth_key = Some(format!("{p}.smooth_factor"));
+            }
+        }
+        if let Some((dk, uk)) = dk_opt {
+            let dm = st.meta(&dk)?;
+            let (r, d_vec) = if dm.shape[1] == in_features {
+                let r = dm.shape[0];
+                let raw = st.read_bf16_bytes(&dk)?;
+                (r, bf16_vec_from_le_bytes(&raw))
+            } else {
+                let r = dm.shape[1];
+                let fv = st.read_f32_vec(&dk)?;
+                let mut tr = vec![bf16::ZERO; r * in_features];
+                for ki in 0..in_features {
+                    for ri in 0..r {
+                        tr[ri * in_features + ki] = bf16::from_f32(fv[ki * r + ri]);
+                    }
+                }
+                (r, tr)
+            };
+            let um = st.meta(&uk)?;
+            let u_vec = if um.shape[0] == out_n && um.shape[1] == r {
+                let raw = st.read_bf16_bytes(&uk)?;
+                bf16_vec_from_le_bytes(&raw)
+            } else {
+                let fv = st.read_f32_vec(&uk)?;
+                let mut tr = vec![bf16::ZERO; out_n * r];
+                for ri in 0..r {
+                    for ni in 0..out_n {
+                        tr[ni * r + ri] = bf16::from_f32(fv[ri * out_n + ni]);
+                    }
+                }
+                tr
+            };
+            total_rank += r;
+            downs.push((r, d_vec));
+            ups.push((out_n, r, u_vec));
+        } else {
+            downs.push((0, Vec::new()));
+            ups.push((out_n, 0, Vec::new()));
+        }
+    }
+
+    if total_rank == 0 {
+        return Ok(None);
+    }
+
+    let mut down_cat = Vec::with_capacity(total_rank * in_features);
+    for (_, dv) in &downs {
+        down_cat.extend_from_slice(dv);
+    }
+    let mut up_blk = vec![bf16::ZERO; total_out * total_rank];
+    let mut row_cursor = 0usize;
+    let mut col_cursor = 0usize;
+    for (out_n, r, uv) in &ups {
+        for ni in 0..*out_n {
+            for ri in 0..*r {
+                up_blk[(row_cursor + ni) * total_rank + (col_cursor + ri)] = uv[ni * *r + ri];
+            }
+        }
+        row_cursor += *out_n;
+        col_cursor += *r;
+    }
+
+    let down_bf16_off = builder.push_pod(&down_cat);
+    let up_bf16_off = builder.push_pod(&up_blk);
+    let smooth_off = if let Some(sk) = first_smooth_key {
+        match compute_dtype {
+            DType::F16 => Some(builder.push_aligned(&st.read_f16_bytes(&sk)?)),
+            _ => Some(builder.push_aligned(&st.read_bf16_bytes(&sk)?)),
+        }
+    } else {
+        None
+    };
+
+    Ok(Some(SvdResidualSpec {
+        rank: total_rank,
+        down_bf16_off,
+        up_bf16_off,
+        smooth_off,
+    }))
+}
+
 /// Automatically concatenates sibling Linears (e.g. `[q_proj, k_proj, v_proj]` or `[gate_proj, up_proj]`)
-/// into a single fused `LinearSpec` across BOTH `Int8ConvRot` and `Dense` dtypes!
-pub fn pack_combined_linears(
+/// into a single fused `LinearSpec` across `NvFp4`, `AsymW4A8Int8`, `Float8E4M3`, `Int8ConvRot`, and `Dense`!
+pub fn pack_combined_linears<S: BlobSink>(
     st: &SafetensorsFile,
     prefixes: &[&str],
     compute_dtype: DType,
-    builder: &mut impl BlobSink,
+    builder: &mut S,
 ) -> Result<LinearSpec> {
     assert!(!prefixes.is_empty());
     let first_spec = st.module_quant_spec(prefixes[0])?;
-    let in_features = st.meta(&format!("{}.weight", prefixes[0]))?.shape[1];
+    let (_, in_features) = st.linear_logical_shape(prefixes[0])?;
     let any_bias = prefixes.iter().any(|p| st.contains(&format!("{p}.bias")));
 
+    let pack_opt_biases = |total_out: usize, builder: &mut S| -> Result<(Option<usize>, Option<usize>)> {
+        if !any_bias {
+            return Ok((None, None));
+        }
+        let mut all_bias = Vec::with_capacity(total_out);
+        for &p in prefixes {
+            let (out_n, _) = st.linear_logical_shape(p)?;
+            let bk = format!("{p}.bias");
+            if st.contains(&bk) {
+                all_bias.extend_from_slice(&st.read_f32_vec(&bk)?);
+            } else {
+                all_bias.extend(std::iter::repeat(0.0f32).take(out_n));
+            }
+        }
+        let bf32 = builder.push_pod(&all_bias);
+        let bout = match compute_dtype {
+            DType::F16 => {
+                let bb: Vec<half::f16> = all_bias.iter().map(|&x| half::f16::from_f32(x)).collect();
+                Some(builder.push_pod(&bb))
+            }
+            _ => {
+                let bb: Vec<bf16> = all_bias.iter().map(|&x| bf16::from_f32(x)).collect();
+                Some(builder.push_pod(&bb))
+            }
+        };
+        Ok((Some(bf32), bout))
+    };
+
     match first_spec {
+        QuantSpec::NvFp4 { full_precision_mm }
+            if prefixes
+                .iter()
+                .all(|p| matches!(st.module_quant_spec(p), Ok(QuantSpec::NvFp4 { .. }))) =>
+        {
+            let mut total_out = 0usize;
+            let mut full_prec = full_precision_mm;
+            for &p in prefixes {
+                let (out_n, _) = st.linear_logical_shape(p)?;
+                total_out += out_n;
+                if let QuantSpec::NvFp4 { full_precision_mm: fp } = st.module_quant_spec(p)? {
+                    full_prec |= fp;
+                }
+            }
+            let k_half = in_features / 2;
+            let k_blks = in_features / 16;
+            let w_fp4_off = {
+                let (off, dst_w) = builder.alloc_aligned_slice(total_out * k_half);
+                let mut cur_row = 0usize;
+                for &p in prefixes {
+                    let (out_n, _) = st.linear_logical_shape(p)?;
+                    let raw_q = st.bytes(&format!("{p}.weight"))?;
+                    swap_nibbles_into(raw_q, &mut dst_w[cur_row * k_half..(cur_row + out_n) * k_half]);
+                    cur_row += out_n;
+                }
+                off
+            };
+            let mut all_s2 = Vec::with_capacity(total_out);
+            let sfb_ue4m3_off = {
+                let (off, dst_sf) = builder.alloc_aligned_slice(total_out * k_blks);
+                let mut cur_row = 0usize;
+                for &p in prefixes {
+                    let (out_n, _) = st.linear_logical_shape(p)?;
+                    let raw_bs = st.bytes(&format!("{p}.weight_scale"))?;
+                    let unsw = unswizzle_nvfp4_block_scales(raw_bs, out_n, k_blks);
+                    par_copy_bytes(&mut dst_sf[cur_row * k_blks..(cur_row + out_n) * k_blks], &unsw);
+                    let ts2 = st.read_f32_vec(&format!("{p}.weight_scale_2"))?[0];
+                    all_s2.extend(std::iter::repeat(ts2).take(out_n));
+                    cur_row += out_n;
+                }
+                off
+            };
+            let w_scale2_f32_off = builder.push_pod(&all_s2);
+            let pqs_key = format!("{}.pre_quant_scale", prefixes[0]);
+            let pre_quant_scale_off = if st.contains(&pqs_key) {
+                match compute_dtype {
+                    DType::F16 => Some(builder.push_aligned(&st.read_f16_bytes(&pqs_key)?)),
+                    _ => Some(builder.push_aligned(&st.read_bf16_bytes(&pqs_key)?)),
+                }
+            } else {
+                None
+            };
+            let (bias_f32_off, bias_out_off) = pack_opt_biases(total_out, builder)?;
+            let svd = pack_combined_svd_residuals(st, prefixes, in_features, total_out, compute_dtype, builder)?;
+            Ok(LinearSpec {
+                out_features: total_out,
+                in_features,
+                encoding: LinearEncoding::NvFp4 {
+                    w_fp4_off,
+                    sfb_ue4m3_off,
+                    w_scale2_f32_off,
+                    pre_quant_scale_off,
+                    bias_f32_off,
+                    bias_out_off,
+                    full_precision_mm: full_prec,
+                    svd,
+                },
+            })
+        }
+        QuantSpec::AsymW4A8Int8 {
+            group_size,
+            convrot_groupsize,
+            bits: 4,
+        } if prefixes
+            .iter()
+            .all(|p| matches!(st.module_quant_spec(p), Ok(QuantSpec::AsymW4A8Int8 { bits: 4, .. }))) =>
+        {
+            let mut total_out = 0usize;
+            for &p in prefixes {
+                total_out += st.linear_logical_shape(p)?.0;
+            }
+            let k_half = in_features / 2;
+            let n_groups = in_features / group_size;
+            let w_q4_off = {
+                let (off, dst_w) = builder.alloc_aligned_slice(total_out * k_half);
+                let mut cur_row = 0usize;
+                for &p in prefixes {
+                    let (out_n, _) = st.linear_logical_shape(p)?;
+                    par_copy_bytes(
+                        &mut dst_w[cur_row * k_half..(cur_row + out_n) * k_half],
+                        st.bytes(&format!("{p}.weight"))?,
+                    );
+                    cur_row += out_n;
+                }
+                off
+            };
+            let mut all_s_chan = Vec::with_capacity(total_out);
+            let s_rel_e4m3_off = {
+                let (off, dst_sr) = builder.alloc_aligned_slice(total_out * n_groups);
+                let mut cur_row = 0usize;
+                for &p in prefixes {
+                    let (out_n, _) = st.linear_logical_shape(p)?;
+                    par_copy_bytes(
+                        &mut dst_sr[cur_row * n_groups..(cur_row + out_n) * n_groups],
+                        st.bytes(&format!("{p}.weight_s_rel"))?,
+                    );
+                    all_s_chan.extend_from_slice(&st.read_f32_vec(&format!("{p}.weight_s_channel"))?);
+                    cur_row += out_n;
+                }
+                off
+            };
+            let s_channel_f32_off = builder.push_pod(&all_s_chan);
+            let cb_key = format!("{}.weight_codebook", prefixes[0]);
+            let cb_vec = if st.contains(&cb_key) {
+                st.read_f32_vec(&cb_key)?
+            } else {
+                DEFAULT_W4A8_CODEBOOK16.to_vec()
+            };
+            let codebook16_f32_off = builder.push_pod(&cb_vec);
+            let (bias_f32_off, bias_out_off) = pack_opt_biases(total_out, builder)?;
+            let svd = pack_combined_svd_residuals(st, prefixes, in_features, total_out, compute_dtype, builder)?;
+            Ok(LinearSpec {
+                out_features: total_out,
+                in_features,
+                encoding: LinearEncoding::W4A8ConvRot {
+                    group_size,
+                    convrot_groupsize,
+                    w_q4_off,
+                    s_rel_e4m3_off,
+                    s_channel_f32_off,
+                    codebook16_f32_off,
+                    bias_f32_off,
+                    bias_out_off,
+                    svd,
+                },
+            })
+        }
+        QuantSpec::Float8E4M3 { full_precision_mm }
+            if prefixes
+                .iter()
+                .all(|p| matches!(st.module_quant_spec(p), Ok(QuantSpec::Float8E4M3 { .. }))) =>
+        {
+            let mut total_out = 0usize;
+            for &p in prefixes {
+                total_out += st.linear_logical_shape(p)?.0;
+            }
+            let (w_off, dst_w) = builder.alloc_aligned_slice(total_out * in_features);
+            let mut all_sc = Vec::with_capacity(total_out);
+            let mut cur_row = 0usize;
+            for &p in prefixes {
+                let (out_n, _) = st.linear_logical_shape(p)?;
+                par_copy_bytes(
+                    &mut dst_w[cur_row * in_features..(cur_row + out_n) * in_features],
+                    st.bytes(&format!("{p}.weight"))?,
+                );
+                let sc = st.read_f32_vec(&format!("{p}.weight_scale"))?;
+                if sc.len() == 1 {
+                    all_sc.extend(std::iter::repeat(sc[0]).take(out_n));
+                } else {
+                    all_sc.extend_from_slice(&sc);
+                }
+                cur_row += out_n;
+            }
+            let first_val = all_sc[0];
+            let all_equal = all_sc.iter().all(|&v| (v - first_val).abs() <= 1e-12);
+            let (w_scale_f32_off, w_scale_is_scalar) = if all_equal {
+                (builder.push_pod(&[first_val]), true)
+            } else {
+                (builder.push_pod(&all_sc), false)
+            };
+            let in_sc_key = format!("{}.input_scale", prefixes[0]);
+            let input_scale_f32_off = if st.contains(&in_sc_key) {
+                let isc = st.read_f32_vec(&in_sc_key)?;
+                Some(builder.push_pod(&isc[..1]))
+            } else {
+                None
+            };
+            let (bias_f32_off, bias_out_off) = pack_opt_biases(total_out, builder)?;
+            Ok(LinearSpec {
+                out_features: total_out,
+                in_features,
+                encoding: LinearEncoding::Fp8E4M3 {
+                    w_off,
+                    w_scale_f32_off,
+                    w_scale_is_scalar,
+                    input_scale_f32_off,
+                    bias_f32_off,
+                    bias_out_off,
+                    full_precision_mm,
+                },
+            })
+        }
         QuantSpec::Int8Tensorwise { convrot_groupsize } => {
             let mut total_out = 0usize;
             let mut total_w_bytes = 0usize;
@@ -1210,10 +1945,96 @@ pub fn pack_combined_linears_col_sharded(
     }
     assert!(!prefixes.is_empty() && rank < world_size);
     let first_spec = st.module_quant_spec(prefixes[0])?;
-    let in_features = st.meta(&format!("{}.weight", prefixes[0]))?.shape[1];
+    let (_, in_features) = st.linear_logical_shape(prefixes[0])?;
     let any_bias = prefixes.iter().any(|p| st.contains(&format!("{p}.bias")));
 
     match first_spec {
+        QuantSpec::NvFp4 { full_precision_mm }
+            if prefixes
+                .iter()
+                .all(|p| matches!(st.module_quant_spec(p), Ok(QuantSpec::NvFp4 { .. }))) =>
+        {
+            let mut total_local_out = 0usize;
+            for &p in prefixes {
+                let (out_n, _) = st.linear_logical_shape(p)?;
+                if out_n % world_size != 0 {
+                    bail!("TP column shard: `{p}` out_features={out_n} not divisible by world_size={world_size}");
+                }
+                total_local_out += out_n / world_size;
+            }
+            let k_half = in_features / 2;
+            let k_blks = in_features / 16;
+            let w_fp4_off = {
+                let (off, dst_w) = builder.alloc_aligned_slice(total_local_out * k_half);
+                let mut cur_row = 0usize;
+                for &p in prefixes {
+                    let (out_n, _) = st.linear_logical_shape(p)?;
+                    let local_n = out_n / world_size;
+                    let row_start = rank * local_n;
+                    let raw_q = &st.bytes(&format!("{p}.weight"))?[row_start * k_half..(row_start + local_n) * k_half];
+                    swap_nibbles_into(raw_q, &mut dst_w[cur_row * k_half..(cur_row + local_n) * k_half]);
+                    cur_row += local_n;
+                }
+                off
+            };
+            let mut all_s2 = Vec::with_capacity(total_local_out);
+            let mut all_bias = Vec::new();
+            let sfb_ue4m3_off = {
+                let (off, dst_sf) = builder.alloc_aligned_slice(total_local_out * k_blks);
+                let mut cur_row = 0usize;
+                for &p in prefixes {
+                    let (out_n, _) = st.linear_logical_shape(p)?;
+                    let local_n = out_n / world_size;
+                    let row_start = rank * local_n;
+                    let unsw = unswizzle_nvfp4_block_scales(st.bytes(&format!("{p}.weight_scale"))?, out_n, k_blks);
+                    par_copy_bytes(
+                        &mut dst_sf[cur_row * k_blks..(cur_row + local_n) * k_blks],
+                        &unsw[row_start * k_blks..(row_start + local_n) * k_blks],
+                    );
+                    let ts2 = st.read_f32_vec(&format!("{p}.weight_scale_2"))?[0];
+                    all_s2.extend(std::iter::repeat(ts2).take(local_n));
+                    if any_bias {
+                        let bk = format!("{p}.bias");
+                        if st.contains(&bk) {
+                            let bv = st.read_f32_vec(&bk)?;
+                            all_bias.extend_from_slice(&bv[row_start..row_start + local_n]);
+                        } else {
+                            all_bias.extend(std::iter::repeat(0.0f32).take(local_n));
+                        }
+                    }
+                    cur_row += local_n;
+                }
+                off
+            };
+            let w_scale2_f32_off = builder.push_pod(&all_s2);
+            let pqs_key = format!("{}.pre_quant_scale", prefixes[0]);
+            let pre_quant_scale_off = if st.contains(&pqs_key) {
+                Some(builder.push_aligned(&st.read_bf16_bytes(&pqs_key)?))
+            } else {
+                None
+            };
+            let (bias_f32_off, bias_out_off) = if any_bias {
+                let bf32 = builder.push_pod(&all_bias);
+                let bb: Vec<bf16> = all_bias.iter().map(|&x| bf16::from_f32(x)).collect();
+                (Some(bf32), Some(builder.push_pod(&bb)))
+            } else {
+                (None, None)
+            };
+            Ok(LinearSpec {
+                out_features: total_local_out,
+                in_features,
+                encoding: LinearEncoding::NvFp4 {
+                    w_fp4_off,
+                    sfb_ue4m3_off,
+                    w_scale2_f32_off,
+                    pre_quant_scale_off,
+                    bias_f32_off,
+                    bias_out_off,
+                    full_precision_mm,
+                    svd: None,
+                },
+            })
+        }
         QuantSpec::Int8Tensorwise { convrot_groupsize } => {
             let mut total_local_out = 0usize;
             for &p in prefixes {
@@ -1343,9 +2164,7 @@ pub fn pack_linear_row_sharded(
         return pack_linear(st, prefix, compute_dtype, None, builder);
     }
     assert!(rank < world_size);
-    let w_meta = st.meta(&format!("{prefix}.weight"))?;
-    let out_features = w_meta.shape[0];
-    let in_features = w_meta.shape[1];
+    let (out_features, in_features) = st.linear_logical_shape(prefix)?;
     if in_features % world_size != 0 {
         bail!("TP row shard: `{prefix}` in_features={in_features} not divisible by world_size={world_size}");
     }
@@ -1355,6 +2174,71 @@ pub fn pack_linear_row_sharded(
     let has_bias = rank == 0 && st.contains(&bias_key);
 
     match st.module_quant_spec(prefix)? {
+        QuantSpec::NvFp4 { full_precision_mm } => {
+            if local_k % 64 != 0 {
+                bail!("TP row shard: `{prefix}` NVFP4 local_k={local_k} must be divisible by 64");
+            }
+            let full_k_half = in_features / 2;
+            let local_k_half = local_k / 2;
+            let k_start_half = k_start / 2;
+            let raw_q = st.bytes(&format!("{prefix}.weight"))?;
+            let (w_fp4_off, dst_q) = builder.alloc_aligned_slice(out_features * local_k_half);
+            dst_q
+                .par_chunks_mut(local_k_half)
+                .enumerate()
+                .for_each(|(row, dst_row)| {
+                    let src_off = row * full_k_half + k_start_half;
+                    for (o, &b) in dst_row.iter_mut().zip(&raw_q[src_off..src_off + local_k_half]) {
+                        *o = (b << 4) | (b >> 4);
+                    }
+                });
+
+            let full_k_blks = in_features / 16;
+            let local_k_blks = local_k / 16;
+            let k_start_blks = k_start / 16;
+            let unsw = unswizzle_nvfp4_block_scales(st.bytes(&format!("{prefix}.weight_scale"))?, out_features, full_k_blks);
+            let (sfb_ue4m3_off, dst_sf) = builder.alloc_aligned_slice(out_features * local_k_blks);
+            dst_sf
+                .par_chunks_mut(local_k_blks)
+                .enumerate()
+                .for_each(|(row, dst_row)| {
+                    let src_off = row * full_k_blks + k_start_blks;
+                    dst_row.copy_from_slice(&unsw[src_off..src_off + local_k_blks]);
+                });
+
+            let ts2 = st.read_f32_vec(&format!("{prefix}.weight_scale_2"))?[0];
+            let w_scale2_f32_off = builder.push_pod(&vec![ts2; out_features]);
+
+            let pqs_key = format!("{prefix}.pre_quant_scale");
+            let pre_quant_scale_off = if st.contains(&pqs_key) {
+                let pqs_bf = st.read_bf16_bytes(&pqs_key)?;
+                Some(builder.push_aligned(&pqs_bf[k_start * 2..(k_start + local_k) * 2]))
+            } else {
+                None
+            };
+
+            let (bias_f32_off, bias_out_off) = if has_bias {
+                let bf32 = builder.push_pod(&st.read_f32_vec(&bias_key)?);
+                let bout = Some(builder.push_aligned(&st.read_bf16_bytes(&bias_key)?));
+                (Some(bf32), bout)
+            } else {
+                (None, None)
+            };
+            Ok(LinearSpec {
+                out_features,
+                in_features: local_k,
+                encoding: LinearEncoding::NvFp4 {
+                    w_fp4_off,
+                    sfb_ue4m3_off,
+                    w_scale2_f32_off,
+                    pre_quant_scale_off,
+                    bias_f32_off,
+                    bias_out_off,
+                    full_precision_mm,
+                    svd: None,
+                },
+            })
+        }
         QuantSpec::Int8Tensorwise { convrot_groupsize } => {
             if convrot_groupsize > 0 && local_k % convrot_groupsize != 0 {
                 bail!(
@@ -1460,13 +2344,176 @@ pub fn prewarm_linear(backend: &CudaBackend, spec: &LinearSpec, m: usize) -> Res
         return Ok(());
     }
     match &spec.encoding {
-        LinearEncoding::Int8ConvRot { .. } => {
+        LinearEncoding::Int8ConvRot { .. } | LinearEncoding::W4A8ConvRot { .. } => {
             backend.prewarm_gemm(m, spec.out_features, spec.in_features, 3, false)
         }
         LinearEncoding::Dense { dtype, bias_off, .. } => {
             backend.prewarm_gemm(m, spec.out_features, spec.in_features, dtype.gemm_code(), bias_off.is_some())
         }
+        LinearEncoding::Fp8E4M3 {
+            w_scale_is_scalar,
+            bias_out_off,
+            full_precision_mm,
+            ..
+        } => {
+            if *w_scale_is_scalar && !*full_precision_mm {
+                let _ = backend.prewarm_gemm(m, spec.out_features, spec.in_features, 4, bias_out_off.is_some());
+            } else {
+                let _ = backend.prewarm_gemm(m, spec.out_features, spec.in_features, DType::BF16.gemm_code(), bias_out_off.is_some());
+            }
+            Ok(())
+        }
+        LinearEncoding::NvFp4 { svd, .. } => {
+            if let Some(sv) = svd {
+                let _ = backend.prewarm_gemm(m, sv.rank, spec.in_features, DType::BF16.gemm_code(), false);
+                let _ = backend.prewarm_gemm(m, spec.out_features, sv.rank, DType::BF16.gemm_code(), false);
+            }
+            Ok(())
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_dense_input_act_into(
+    x: *const c_void,
+    m: usize,
+    k: usize,
+    act_dtype: DType,
+    input_act: InputAct,
+    rms_w_ptr: *const c_void,
+    rms_eps: f32,
+    dst_buf: *mut c_void,
+    stream: *mut c_void,
+) -> Result<(*const c_void, usize)> {
+    let elem_sz = act_dtype.byte_size();
+    match input_act {
+        InputAct::None => Ok((x, 0)),
+        InputAct::SwiGlu => {
+            match act_dtype {
+                DType::BF16 => dinkster_kernels::dk_swiglu_bf16(x, dst_buf, m as i64, k as i64, stream),
+                DType::F16 => dinkster_kernels::dk_swiglu_f16(x, dst_buf, m as i64, k as i64, stream),
+                _ => bail!("SwiGLU requires BF16 or FP16"),
+            }
+            Ok((dst_buf as *const c_void, (m * k * elem_sz + 255) & !255))
+        }
+        InputAct::GeluTanh => {
+            match act_dtype {
+                DType::BF16 => dinkster_kernels::dk_gelu_tanh_bf16(x, dst_buf, (m * k) as i64, stream),
+                DType::F16 => dinkster_kernels::dk_gelu_tanh_f16(x, dst_buf, (m * k) as i64, stream),
+                _ => bail!("GeluTanh requires BF16 or FP16"),
+            }
+            Ok((dst_buf as *const c_void, (m * k * elem_sz + 255) & !255))
+        }
+        InputAct::RmsNorm => {
+            match act_dtype {
+                DType::BF16 => dinkster_kernels::dk_rms_norm_bf16(x, rms_w_ptr, dst_buf, m as i64, k as i64, rms_eps, 0, stream),
+                DType::F16 => dinkster_kernels::dk_rms_norm_f16(x, rms_w_ptr, dst_buf, m as i64, k as i64, rms_eps, 0, stream),
+                _ => bail!("RMSNorm requires BF16 or FP16"),
+            }
+            Ok((dst_buf as *const c_void, (m * k * elem_sz + 255) & !255))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn apply_post_gemm_epilogue(
+    epi_src: *const c_void,
+    m: usize,
+    n: usize,
+    act_dtype: DType,
+    epilogue: EpilogueMode,
+    residual_in_out: *mut c_void,
+    gate_or_scale: *const f32,
+    seg_ids: *const i32,
+    out: *mut c_void,
+    stream: *mut c_void,
+) -> Result<()> {
+    let elem_sz = act_dtype.byte_size();
+    match epilogue {
+        EpilogueMode::None => {
+            if out as *const c_void != epi_src {
+                dinkster_hal::d2d_copy_async(out, epi_src, m * n * elem_sz, stream)?;
+            }
+            Ok(())
+        }
+        EpilogueMode::AddResidual => {
+            if out != residual_in_out {
+                dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * elem_sz, stream)?;
+            }
+            match act_dtype {
+                DType::BF16 => dinkster_kernels::dk_add_inplace_bf16(out, epi_src, (m * n) as i64, stream),
+                DType::F16 => dinkster_kernels::dk_add_inplace_f16(out, epi_src, (m * n) as i64, stream),
+                DType::F32 => dinkster_kernels::dk_add_inplace_f32(out as *mut f32, epi_src as *const f32, (m * n) as i64, stream),
+                _ => bail!("Unsupported epilogue dtype {act_dtype:?}"),
+            }
+            Ok(())
+        }
+        EpilogueMode::SegmentedGate => {
+            if out != residual_in_out {
+                dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * elem_sz, stream)?;
+            }
+            dk_gated_residual_segmented_bf16(out, epi_src, gate_or_scale, seg_ids, m as i64, n as i64, stream);
+            Ok(())
+        }
+        EpilogueMode::UniformGateBf16 => {
+            if out != residual_in_out {
+                dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * elem_sz, stream)?;
+            }
+            dk_uniform_gated_residual_bf16(out, epi_src, gate_or_scale as *const c_void, m as i64, n as i64, stream);
+            Ok(())
+        }
+        EpilogueMode::ChannelScale => {
+            if out != residual_in_out {
+                dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * elem_sz, stream)?;
+            }
+            dk_scaled_residual_f16(out, epi_src, gate_or_scale, m as i64, n as i64, stream);
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn accumulate_svd_residual_gemm(
+    backend: &CudaBackend,
+    svd: &SvdResidualSpec,
+    base_u8: *const u8,
+    x_act: *const c_void,
+    m: usize,
+    n: usize,
+    k: usize,
+    act_dtype: DType,
+    mid_scratch: *mut c_void,
+    y_inout: *mut c_void,
+) -> Result<()> {
+    if act_dtype != DType::BF16 {
+        bail!("SVDQuant residual GEMM requires BF16 activations, got {act_dtype:?}");
+    }
+    let down_ptr = base_u8.add(svd.down_bf16_off) as *const c_void;
+    let up_ptr = base_u8.add(svd.up_bf16_off) as *const c_void;
+    backend.gemm_float_raw(
+        x_act,
+        down_ptr,
+        std::ptr::null(),
+        mid_scratch,
+        m,
+        svd.rank,
+        k,
+        DType::BF16,
+        1.0,
+        0.0,
+    )?;
+    backend.gemm_float_raw(
+        mid_scratch as *const c_void,
+        up_ptr,
+        std::ptr::null(),
+        y_inout,
+        m,
+        n,
+        svd.rank,
+        DType::BF16,
+        1.0,
+        1.0,
+    )
 }
 
 /// Pre-warms both cuBLASLt plans AND dynamic shared-memory kernel attributes (`convrot64`, CUTLASS `int8_dequant`)
@@ -1861,6 +2908,657 @@ pub unsafe fn exec_linear(
                 }
             }
         }
+        LinearEncoding::Fp8E4M3 {
+            w_off,
+            w_scale_f32_off,
+            w_scale_is_scalar,
+            input_scale_f32_off,
+            bias_out_off,
+            full_precision_mm,
+            ..
+        } => {
+            let w_ptr = base_u8.add(*w_off);
+            let w_sc_ptr = base_u8.add(*w_scale_f32_off) as *const f32;
+            let b_out_ptr = bias_out_off
+                .map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null());
+
+            if !*full_precision_mm && *w_scale_is_scalar && act_dtype == DType::BF16 {
+                let ck_act = match input_act {
+                    InputAct::None => 0,
+                    InputAct::GeluTanh => 1,
+                    InputAct::SwiGlu => 2,
+                    InputAct::RmsNorm => 3,
+                };
+                let d_in_sc = input_scale_f32_off
+                    .map(|o| base_u8.add(o) as *const f32)
+                    .unwrap_or(std::ptr::null());
+                dk_fp8_quant_act(
+                    x,
+                    act_dtype.gemm_code(),
+                    ck_act,
+                    rms_w_ptr,
+                    rms_eps,
+                    d_in_sc,
+                    scratch.act_buf,
+                    scratch.q_act_i8 as *mut u8,
+                    scratch.row_scales,
+                    m as i64,
+                    k as i64,
+                    stream,
+                );
+                let d_scale_a = if !d_in_sc.is_null() {
+                    d_in_sc
+                } else {
+                    scratch.row_scales as *const f32
+                };
+                let gemm_dst = if epilogue == EpilogueMode::None { out } else { scratch.act_buf };
+                if backend
+                    .gemm_fp8_bf16_raw(
+                        scratch.q_act_i8 as *const c_void,
+                        w_ptr as *const c_void,
+                        d_scale_a,
+                        w_sc_ptr,
+                        b_out_ptr,
+                        gemm_dst,
+                        m,
+                        n,
+                        k,
+                        1.0,
+                        0.0,
+                    )
+                    .is_ok()
+                {
+                    return apply_post_gemm_epilogue(
+                        gemm_dst as *const c_void,
+                        m,
+                        n,
+                        act_dtype,
+                        epilogue,
+                        residual_in_out,
+                        gate_or_scale,
+                        seg_ids,
+                        out,
+                        stream,
+                    );
+                }
+            }
+
+            // L2-tiled FP8 -> BF16/FP16 dequant + cuBLASLt fallback
+            let (x_eff, act_used) = eval_dense_input_act_into(
+                x, m, k, act_dtype, input_act, rms_w_ptr, rms_eps, scratch.act_buf, stream,
+            )?;
+            let elem_sz = act_dtype.byte_size();
+            let epi_dst = if epilogue == EpilogueMode::None {
+                out
+            } else {
+                (scratch.act_buf as *mut u8).add(act_used) as *mut c_void
+            };
+            let max_tile_bytes = 24usize << 20;
+            let tile_n = ((max_tile_bytes / (k * elem_sz).max(1)).max(64)).min(n);
+            if tile_n == n {
+                dk_fp8_dequant_tile(
+                    w_ptr,
+                    w_sc_ptr,
+                    i32::from(*w_scale_is_scalar),
+                    scratch.c_i32 as *mut c_void,
+                    act_dtype.gemm_code(),
+                    0,
+                    n as i64,
+                    k as i64,
+                    stream,
+                );
+                backend.gemm_float_raw(
+                    x_eff,
+                    scratch.c_i32 as *const c_void,
+                    b_out_ptr,
+                    epi_dst,
+                    m,
+                    n,
+                    k,
+                    act_dtype,
+                    1.0,
+                    0.0,
+                )?;
+            } else {
+                let tile_w_buf = scratch.c_i32 as *mut c_void;
+                let tile_out_off = (tile_n * k * elem_sz + 255) & !255;
+                let tile_out_buf = (scratch.c_i32 as *mut u8).add(tile_out_off) as *mut c_void;
+                let mut r0 = 0usize;
+                while r0 < n {
+                    let rn = (n - r0).min(tile_n);
+                    dk_fp8_dequant_tile(
+                        w_ptr,
+                        w_sc_ptr,
+                        i32::from(*w_scale_is_scalar),
+                        tile_w_buf,
+                        act_dtype.gemm_code(),
+                        r0 as i64,
+                        rn as i64,
+                        k as i64,
+                        stream,
+                    );
+                    let b_tile = if b_out_ptr.is_null() {
+                        std::ptr::null()
+                    } else {
+                        (b_out_ptr as *const u8).add(r0 * elem_sz) as *const c_void
+                    };
+                    backend.gemm_float_raw(
+                        x_eff, tile_w_buf as *const c_void, b_tile, tile_out_buf, m, rn, k, act_dtype, 1.0, 0.0,
+                    )?;
+                    dk_copy_2d_strided_bf16(
+                        tile_out_buf as *const c_void,
+                        (m * rn) as i64,
+                        rn as i64,
+                        (epi_dst as *mut u8).add(r0 * elem_sz) as *mut c_void,
+                        (m * n) as i64,
+                        n as i64,
+                        1,
+                        m as i32,
+                        rn as i32,
+                        stream,
+                    );
+                    r0 += rn;
+                }
+            }
+            apply_post_gemm_epilogue(
+                epi_dst as *const c_void, m, n, act_dtype, epilogue, residual_in_out, gate_or_scale, seg_ids, out, stream,
+            )
+        }
+        LinearEncoding::NvFp4 {
+            w_fp4_off,
+            sfb_ue4m3_off,
+            w_scale2_f32_off,
+            pre_quant_scale_off,
+            bias_f32_off,
+            bias_out_off,
+            full_precision_mm,
+            svd,
+        } => {
+            let w_fp4_ptr = base_u8.add(*w_fp4_off);
+            let sfb_ptr = base_u8.add(*sfb_ue4m3_off);
+            let w_s2_ptr = base_u8.add(*w_scale2_f32_off) as *const f32;
+            let pqs_ptr = pre_quant_scale_off
+                .map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null());
+            let smooth_ptr = svd
+                .as_ref()
+                .and_then(|sv| sv.smooth_off)
+                .map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null());
+            let b_f32_ptr = bias_f32_off
+                .map(|o| base_u8.add(o) as *const f32)
+                .unwrap_or(std::ptr::null());
+            let b_out_ptr = bias_out_off
+                .map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null());
+
+            // Fast path: Native Blackwell sm_120a NVFP4 x NVFP4 Tensor Core GEMM!
+            if !*full_precision_mm && (k & 63) == 0 && (act_dtype == DType::BF16 || act_dtype == DType::F16) {
+                let ck_act = match input_act {
+                    InputAct::None => 0,
+                    InputAct::GeluTanh => 1,
+                    InputAct::SwiGlu => 2,
+                    InputAct::RmsNorm => 3,
+                };
+                let m_pad = (m + 63) & !63;
+                let align = |v: usize| (v + 255) & !255;
+                let q_bytes = align(m_pad * (k / 2));
+                let sfa_bytes = align(m_pad * (k / 16));
+                // For m < 256 use c_i32 (>= 32 MiB); for m >= 256 use q_act_i8 (0.57 * m_pad * k < m * k)!
+                let pack_base = if m < 256 {
+                    scratch.c_i32 as *mut u8
+                } else {
+                    scratch.q_act_i8 as *mut u8
+                };
+                let q_fp4_act = pack_base;
+                let sfa_act = pack_base.add(q_bytes);
+                let act_s2 = pack_base.add(q_bytes + sfa_bytes) as *mut f32;
+
+                let x_act_save = if svd.is_some() {
+                    scratch.act_buf
+                } else {
+                    std::ptr::null_mut()
+                };
+
+                dk_nvfp4_quant_act(
+                    x,
+                    act_dtype.gemm_code(),
+                    ck_act,
+                    rms_w_ptr,
+                    rms_eps,
+                    pqs_ptr,
+                    smooth_ptr,
+                    x_act_save,
+                    q_fp4_act,
+                    sfa_act,
+                    act_s2,
+                    m as i64,
+                    m_pad as i64,
+                    k as i64,
+                    stream,
+                );
+
+                if let Some(sv) = svd {
+                    let elem_sz = act_dtype.byte_size();
+                    let epi_dst = if epilogue == EpilogueMode::None {
+                        out
+                    } else {
+                        let off = align(m * k * elem_sz);
+                        (scratch.act_buf as *mut u8).add(off) as *mut c_void
+                    };
+                    if dk_nvfp4_gemm(
+                        q_fp4_act,
+                        w_fp4_ptr,
+                        sfa_act,
+                        sfb_ptr,
+                        act_s2,
+                        w_s2_ptr,
+                        b_f32_ptr,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        epi_dst,
+                        act_dtype.gemm_code(),
+                        m as i64,
+                        m_pad as i64,
+                        n as i64,
+                        k as i64,
+                        EpilogueMode::None as i32,
+                        stream,
+                    ) {
+                        accumulate_svd_residual_gemm(
+                            backend,
+                            sv,
+                            base_u8,
+                            x_act_save as *const c_void,
+                            m,
+                            n,
+                            k,
+                            act_dtype,
+                            scratch.c_i32 as *mut c_void,
+                            epi_dst,
+                        )?;
+                        return apply_post_gemm_epilogue(
+                            epi_dst as *const c_void,
+                            m,
+                            n,
+                            act_dtype,
+                            epilogue,
+                            residual_in_out,
+                            gate_or_scale,
+                            seg_ids,
+                            out,
+                            stream,
+                        );
+                    }
+                } else if dk_nvfp4_gemm(
+                    q_fp4_act,
+                    w_fp4_ptr,
+                    sfa_act,
+                    sfb_ptr,
+                    act_s2,
+                    w_s2_ptr,
+                    b_f32_ptr,
+                    residual_in_out as *const c_void,
+                    gate_or_scale,
+                    seg_ids,
+                    out,
+                    act_dtype.gemm_code(),
+                    m as i64,
+                    m_pad as i64,
+                    n as i64,
+                    k as i64,
+                    epilogue as i32,
+                    stream,
+                ) {
+                    return Ok(());
+                }
+            }
+
+            // Weight-only AWQ (`full_precision_mm == true`) or pre-Blackwell L2-tiled dequant + cuBLASLt GEMM!
+            let (x_raw_act, mut act_used) = eval_dense_input_act_into(
+                x, m, k, act_dtype, input_act, rms_w_ptr, rms_eps, scratch.act_buf, stream,
+            )?;
+            let elem_sz = act_dtype.byte_size();
+            let x_for_svd = if !pqs_ptr.is_null() {
+                let pqs_buf = (scratch.act_buf as *mut u8).add(act_used) as *mut c_void;
+                act_used += (m * k * elem_sz + 255) & !255;
+                dk_apply_prequant_or_smooth(
+                    x_raw_act,
+                    pqs_ptr,
+                    std::ptr::null(),
+                    pqs_buf,
+                    act_dtype.gemm_code(),
+                    m as i64,
+                    k as i64,
+                    stream,
+                );
+                pqs_buf as *const c_void
+            } else {
+                x_raw_act
+            };
+            let x_for_main = if !smooth_ptr.is_null() {
+                let sm_buf = (scratch.act_buf as *mut u8).add(act_used) as *mut c_void;
+                act_used += (m * k * elem_sz + 255) & !255;
+                dk_apply_prequant_or_smooth(
+                    x_for_svd,
+                    std::ptr::null(),
+                    smooth_ptr,
+                    sm_buf,
+                    act_dtype.gemm_code(),
+                    m as i64,
+                    k as i64,
+                    stream,
+                );
+                sm_buf as *const c_void
+            } else {
+                x_for_svd
+            };
+
+            let epi_dst = if epilogue == EpilogueMode::None {
+                out
+            } else {
+                (scratch.act_buf as *mut u8).add(act_used) as *mut c_void
+            };
+
+            // Fast W4A16 Tensor-Core MMA (`M <= 64`): reads 4-bit weights ONCE directly from HBM (`0` global BF16 tile writes)!
+            let ran_w4a16 = if m <= 64 && (act_dtype == DType::BF16 || act_dtype == DType::F16) {
+                dk_nvfp4_w4a16_mma_gemm(
+                    x_for_main,
+                    w_fp4_ptr,
+                    sfb_ptr,
+                    w_s2_ptr,
+                    b_f32_ptr,
+                    epi_dst,
+                    act_dtype.gemm_code(),
+                    m as i64,
+                    n as i64,
+                    k as i64,
+                    stream,
+                )
+            } else {
+                false
+            };
+
+            let max_tile_bytes = 24usize << 20;
+            let tile_n = (((max_tile_bytes / (k * elem_sz).max(1)) & !15).max(64)).min(n);
+            if ran_w4a16 {
+                // Handled directly by fused W4A16 MMA!
+            } else if tile_n == n {
+                dk_nvfp4_dequant_tile(
+                    w_fp4_ptr,
+                    sfb_ptr,
+                    w_s2_ptr,
+                    scratch.c_i32 as *mut c_void,
+                    act_dtype.gemm_code(),
+                    0,
+                    n as i64,
+                    k as i64,
+                    stream,
+                );
+                backend.gemm_float_raw(
+                    x_for_main,
+                    scratch.c_i32 as *const c_void,
+                    b_out_ptr,
+                    epi_dst,
+                    m,
+                    n,
+                    k,
+                    act_dtype,
+                    1.0,
+                    0.0,
+                )?;
+            } else {
+                let tile_w_buf = scratch.c_i32 as *mut c_void;
+                let tile_out_off = (tile_n * k * elem_sz + 255) & !255;
+                let tile_out_buf = (scratch.c_i32 as *mut u8).add(tile_out_off) as *mut c_void;
+                let mut r0 = 0usize;
+                while r0 < n {
+                    let rn = (n - r0).min(tile_n);
+                    dk_nvfp4_dequant_tile(
+                        w_fp4_ptr,
+                        sfb_ptr,
+                        w_s2_ptr,
+                        tile_w_buf,
+                        act_dtype.gemm_code(),
+                        r0 as i64,
+                        rn as i64,
+                        k as i64,
+                        stream,
+                    );
+                    let b_tile = if b_out_ptr.is_null() {
+                        std::ptr::null()
+                    } else {
+                        (b_out_ptr as *const u8).add(r0 * elem_sz) as *const c_void
+                    };
+                    backend.gemm_float_raw(
+                        x_for_main, tile_w_buf as *const c_void, b_tile, tile_out_buf, m, rn, k, act_dtype, 1.0, 0.0,
+                    )?;
+                    dk_copy_2d_strided_bf16(
+                        tile_out_buf as *const c_void,
+                        (m * rn) as i64,
+                        rn as i64,
+                        (epi_dst as *mut u8).add(r0 * elem_sz) as *mut c_void,
+                        (m * n) as i64,
+                        n as i64,
+                        1,
+                        m as i32,
+                        rn as i32,
+                        stream,
+                    );
+                    r0 += rn;
+                }
+            }
+
+            if let Some(sv) = svd {
+                accumulate_svd_residual_gemm(
+                    backend,
+                    sv,
+                    base_u8,
+                    x_for_svd,
+                    m,
+                    n,
+                    k,
+                    act_dtype,
+                    scratch.c_i32 as *mut c_void,
+                    epi_dst,
+                )?;
+            }
+            apply_post_gemm_epilogue(
+                epi_dst as *const c_void, m, n, act_dtype, epilogue, residual_in_out, gate_or_scale, seg_ids, out, stream,
+            )
+        }
+        LinearEncoding::W4A8ConvRot {
+            group_size,
+            convrot_groupsize,
+            w_q4_off,
+            s_rel_e4m3_off,
+            s_channel_f32_off,
+            codebook16_f32_off,
+            bias_f32_off,
+            bias_out_off,
+            svd,
+        } => {
+            let mut act_used = 0usize;
+            let elem_sz = act_dtype.byte_size();
+            let (x_for_convrot, convrot_act, x_for_svd) = if let Some(sv) = svd {
+                let (xa, used) = eval_dense_input_act_into(
+                    x, m, k, act_dtype, input_act, rms_w_ptr, rms_eps, scratch.act_buf, stream,
+                )?;
+                act_used = used;
+                if let Some(sm_off) = sv.smooth_off {
+                    let sm_buf = (scratch.act_buf as *mut u8).add(act_used) as *mut c_void;
+                    act_used += (m * k * elem_sz + 255) & !255;
+                    dk_apply_prequant_or_smooth(
+                        xa,
+                        std::ptr::null(),
+                        base_u8.add(sm_off) as *const c_void,
+                        sm_buf,
+                        act_dtype.gemm_code(),
+                        m as i64,
+                        k as i64,
+                        stream,
+                    );
+                    (sm_buf as *const c_void, InputAct::None, xa)
+                } else {
+                    (xa, InputAct::None, xa)
+                }
+            } else {
+                (x, input_act, std::ptr::null())
+            };
+
+            if *convrot_groupsize == 256 && k % 256 == 0 && k <= 16384 && (act_dtype == DType::BF16 || act_dtype == DType::F16) {
+                let ck_act = match convrot_act {
+                    InputAct::None => 0,
+                    InputAct::GeluTanh => 1,
+                    InputAct::SwiGlu => 2,
+                    InputAct::RmsNorm => 3,
+                };
+                launch_quantize_int8_rowwise_convrot64_kernel(
+                    x_for_convrot,
+                    scratch.q_act_i8 as *mut c_void,
+                    scratch.row_scales as *mut c_void,
+                    m as i64,
+                    k as i64,
+                    256,
+                    act_dtype.gemm_code(),
+                    false,
+                    ck_act,
+                    0,
+                    rms_w_ptr,
+                    rms_eps,
+                    stream,
+                );
+            } else {
+                match act_dtype {
+                    DType::BF16 => dk_hadamard_quant_int8_bf16(
+                        x_for_convrot, rms_w_ptr, scratch.q_act_i8, scratch.row_scales,
+                        m as i64, k as i64, *convrot_groupsize as i32, convrot_act as i32, rms_eps, stream,
+                    ),
+                    DType::F16 => dk_hadamard_quant_int8_f16(
+                        x_for_convrot, rms_w_ptr, scratch.q_act_i8, scratch.row_scales,
+                        m as i64, k as i64, *convrot_groupsize as i32, convrot_act as i32, rms_eps, stream,
+                    ),
+                    other => bail!("W4A8ConvRot unsupported activation dtype {other:?}"),
+                }
+            }
+
+            let w_q4_ptr = base_u8.add(*w_q4_off);
+            let s_rel_ptr = base_u8.add(*s_rel_e4m3_off);
+            let s_chan_ptr = base_u8.add(*s_channel_f32_off) as *const f32;
+            let cb_ptr = base_u8.add(*codebook16_f32_off) as *const f32;
+            let b_f32_ptr = bias_f32_off
+                .map(|o| base_u8.add(o) as *const f32)
+                .unwrap_or(std::ptr::null());
+            let b_out_ptr = bias_out_off
+                .map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null());
+
+            // Fast path 1 (M <= 128 or large N*K): on-the-fly W4 -> smem INT8 + m16n8k32.s32.s8.s8.s32 Tensor Core MMA!
+            if (m <= 128 || n * k > (24 << 20)) && *group_size == 16 && (k & 31) == 0 {
+                if let Some(sv) = svd {
+                    let epi_dst = if epilogue == EpilogueMode::None {
+                        out
+                    } else {
+                        (scratch.act_buf as *mut u8).add(act_used) as *mut c_void
+                    };
+                    if dk_w4a8_mma_gemm(
+                        scratch.q_act_i8,
+                        scratch.row_scales,
+                        w_q4_ptr,
+                        s_rel_ptr,
+                        s_chan_ptr,
+                        cb_ptr,
+                        b_f32_ptr,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        epi_dst,
+                        act_dtype.gemm_code(),
+                        m as i64,
+                        n as i64,
+                        k as i64,
+                        *group_size as i32,
+                        EpilogueMode::None as i32,
+                        stream,
+                    ) {
+                        accumulate_svd_residual_gemm(
+                            backend, sv, base_u8, x_for_svd, m, n, k, act_dtype, scratch.c_i32 as *mut c_void, epi_dst,
+                        )?;
+                        return apply_post_gemm_epilogue(
+                            epi_dst as *const c_void, m, n, act_dtype, epilogue, residual_in_out, gate_or_scale, seg_ids, out, stream,
+                        );
+                    }
+                } else if dk_w4a8_mma_gemm(
+                    scratch.q_act_i8,
+                    scratch.row_scales,
+                    w_q4_ptr,
+                    s_rel_ptr,
+                    s_chan_ptr,
+                    cb_ptr,
+                    b_f32_ptr,
+                    residual_in_out as *const c_void,
+                    gate_or_scale,
+                    seg_ids,
+                    out,
+                    act_dtype.gemm_code(),
+                    m as i64,
+                    n as i64,
+                    k as i64,
+                    *group_size as i32,
+                    epilogue as i32,
+                    stream,
+                ) {
+                    return Ok(());
+                }
+            }
+
+            // Fast path 2 (M > 128, N*K <= 24 MiB): unpack W4 -> L2-resident INT8 + CUTLASS INT8 Tensor Core GEMM!
+            let unpack_i8_ptr = scratch.c_i32 as *mut i8;
+            let cutlass_ws_ptr = (scratch.c_i32 as *mut u8).add((n * k + 255) & !255) as *mut c_void;
+            dk_w4a8_unpack_i8_tile(
+                w_q4_ptr,
+                s_rel_ptr,
+                cb_ptr,
+                unpack_i8_ptr,
+                0,
+                n as i64,
+                k as i64,
+                *group_size as i32,
+                stream,
+            );
+            dk_set_cutlass_workspace(cutlass_ws_ptr, 8 << 20);
+            let epi_dst = if epilogue == EpilogueMode::None {
+                out
+            } else {
+                (scratch.act_buf as *mut u8).add(act_used) as *mut c_void
+            };
+            if launch_cutlass_int8_dequant(
+                scratch.q_act_i8 as *const c_void,
+                unpack_i8_ptr as *const c_void,
+                scratch.row_scales as *const c_void,
+                s_chan_ptr as *const c_void,
+                b_out_ptr,
+                epi_dst,
+                m as i64,
+                n as i64,
+                k as i64,
+                act_dtype.gemm_code(),
+                stream,
+            ) {
+                if let Some(sv) = svd {
+                    accumulate_svd_residual_gemm(
+                        backend, sv, base_u8, x_for_svd, m, n, k, act_dtype, cutlass_ws_ptr, epi_dst,
+                    )?;
+                }
+                return apply_post_gemm_epilogue(
+                    epi_dst as *const c_void, m, n, act_dtype, epilogue, residual_in_out, gate_or_scale, seg_ids, out, stream,
+                );
+            }
+
+            bail!("W4A8ConvRot execution failed for M={m}, N={n}, K={k}, group_size={group_size}")
+        }
     }
 }
 
@@ -1975,6 +3673,155 @@ pub unsafe fn exec_linear_gemv_m1(
                 out_bf16,
                 scratch,
             )
+        }
+        LinearEncoding::NvFp4 {
+            w_fp4_off,
+            sfb_ue4m3_off,
+            w_scale2_f32_off,
+            pre_quant_scale_off,
+            bias_out_off,
+            svd,
+            ..
+        } => {
+            let act_mode = match input_act {
+                InputAct::None => 0,
+                InputAct::SwiGlu => 1,
+                InputAct::RmsNorm => 2,
+                InputAct::GeluTanh => 3,
+            };
+            let pqs_ptr = pre_quant_scale_off
+                .map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null());
+            let smooth_ptr = svd
+                .as_ref()
+                .and_then(|sv| sv.smooth_off)
+                .map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null());
+            let b_ptr = bias_out_off
+                .map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null());
+            let x_act_save = if svd.is_some() {
+                scratch.act_buf
+            } else {
+                std::ptr::null_mut()
+            };
+            dk_nvfp4_gemv_fused_bf16(
+                x_bf16,
+                rms_w_ptr,
+                rms_eps,
+                pqs_ptr,
+                smooth_ptr,
+                x_act_save,
+                base_u8.add(*w_fp4_off),
+                base_u8.add(*sfb_ue4m3_off),
+                base_u8.add(*w_scale2_f32_off) as *const f32,
+                b_ptr,
+                residual_bf16 as *const c_void,
+                out_bf16,
+                n as i32,
+                k as i32,
+                act_mode,
+                stream,
+            );
+            if let Some(sv) = svd {
+                dk_svd_residual_m1_bf16(
+                    x_act_save as *const c_void,
+                    base_u8.add(sv.down_bf16_off) as *const c_void,
+                    base_u8.add(sv.up_bf16_off) as *const c_void,
+                    scratch.row_scales,
+                    out_bf16,
+                    n as i32,
+                    k as i32,
+                    sv.rank as i32,
+                    stream,
+                );
+            }
+            Ok(())
+        }
+        LinearEncoding::Fp8E4M3 {
+            w_off,
+            w_scale_f32_off,
+            w_scale_is_scalar,
+            bias_out_off,
+            ..
+        } => {
+            let act_mode = match input_act {
+                InputAct::None => 0,
+                InputAct::SwiGlu => 1,
+                InputAct::RmsNorm => 2,
+                InputAct::GeluTanh => 3,
+            };
+            let b_ptr = bias_out_off
+                .map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null());
+            dk_fp8_gemv_fused_bf16(
+                x_bf16,
+                rms_w_ptr,
+                rms_eps,
+                base_u8.add(*w_off),
+                base_u8.add(*w_scale_f32_off) as *const f32,
+                i32::from(*w_scale_is_scalar),
+                b_ptr,
+                residual_bf16 as *const c_void,
+                out_bf16,
+                n as i32,
+                k as i32,
+                act_mode,
+                stream,
+            );
+            Ok(())
+        }
+        LinearEncoding::W4A8ConvRot {
+            group_size,
+            convrot_groupsize,
+            w_q4_off,
+            s_rel_e4m3_off,
+            s_channel_f32_off,
+            codebook16_f32_off,
+            bias_out_off,
+            svd,
+            ..
+        } if *convrot_groupsize == 256 && k % 256 == 0 && svd.is_none() => {
+            let ck_act = match input_act {
+                InputAct::None => 0,
+                InputAct::GeluTanh => 1,
+                InputAct::SwiGlu => 2,
+                InputAct::RmsNorm => 3,
+            };
+            launch_quantize_int8_rowwise_convrot64_kernel(
+                x_bf16,
+                scratch.q_act_i8 as *mut c_void,
+                scratch.row_scales as *mut c_void,
+                1,
+                k as i64,
+                256,
+                DType::BF16.gemm_code(),
+                false,
+                ck_act,
+                0,
+                rms_w_ptr,
+                rms_eps,
+                stream,
+            );
+            let b_ptr = bias_out_off
+                .map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null());
+            dk_w4a8_gemv_i8act_bf16(
+                scratch.q_act_i8,
+                scratch.row_scales,
+                base_u8.add(*w_q4_off),
+                base_u8.add(*s_rel_e4m3_off),
+                base_u8.add(*s_channel_f32_off) as *const f32,
+                base_u8.add(*codebook16_f32_off) as *const f32,
+                b_ptr,
+                residual_bf16 as *const c_void,
+                out_bf16,
+                n as i32,
+                k as i32,
+                *group_size as i32,
+                stream,
+            );
+            Ok(())
         }
         _ => {
             let epi = if residual_bf16.is_null() {
