@@ -1,0 +1,14 @@
+{
+  "case": "flux2_dev_32b_1024_8s",
+  "mode": "comfy_py",
+  "budget_gib": 96.0,
+  "gpu_uuid": "GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d",
+  "status": "ok",
+  "load_s": 11.1084,
+  "denoise_s": 6.74,
+  "warm_step_ms": 789.83,
+  "total_wall_s": 17.8743,
+  "resident_blocks": -1,
+  "nvml_peak_delta_mib": 62788.0,
+  "torch_peak_alloc_mib": 62258.76
+}

@@ -413,6 +413,7 @@ dependencies = [
  "dinkster-hal",
  "half",
  "memmap2",
+ "rayon",
  "serde",
  "serde_json",
 ]

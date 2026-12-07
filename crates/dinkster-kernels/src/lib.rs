@@ -891,6 +891,381 @@ extern "C" {
         reflect_spatial: i32,
         stream: *mut c_void,
     );
+
+    pub fn dk_rms_rope_2x2_strided_bf16(
+        src_bf16: *const c_void,
+        src_b_stride: i64,
+        src_s_stride: i64,
+        rms_w_bf16: *const c_void,
+        freqs_2x2: *const f32,
+        freqs_b: i32,
+        rot_pairs: i32,
+        dst_bf16: *mut c_void,
+        dst_b_stride: i64,
+        dst_s_stride: i64,
+        b_count: i32,
+        s_count: i32,
+        heads: i32,
+        head_dim: i32,
+        norm_mode: i32,
+        eps: f32,
+        stream: *mut c_void,
+    );
+    pub fn dk_layernorm_adaln_bf16(
+        x_bf16: *const c_void,
+        norm_w_bf16: *const c_void,
+        norm_b_bf16: *const c_void,
+        shift_bf16: *const c_void,
+        shift_b_stride: i64,
+        shift_s_stride: i64,
+        scale_bf16: *const c_void,
+        scale_b_stride: i64,
+        scale_s_stride: i64,
+        base_shift_bf16: *const c_void,
+        base_scale_bf16: *const c_void,
+        mod_s: i32,
+        out_bf16: *mut c_void,
+        b_count: i32,
+        s_count: i32,
+        dim: i32,
+        eps: f32,
+        stream: *mut c_void,
+    );
+    pub fn dk_gated_residual_adaln_bf16(
+        x_bf16: *mut c_void,
+        branch_bf16: *const c_void,
+        branch_b_stride: i64,
+        branch_s_stride: i64,
+        gate_bf16: *const c_void,
+        gate_b_stride: i64,
+        gate_s_stride: i64,
+        base_gate_bf16: *const c_void,
+        mod_s: i32,
+        b_count: i32,
+        s_count: i32,
+        dim: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_flux_mlp_act_strided_bf16(
+        src_bf16: *const c_void,
+        src_row_stride: i64,
+        dst_bf16: *mut c_void,
+        dst_row_stride: i64,
+        rows: i64,
+        mlp_hidden_dim: i32,
+        act_type: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_copy_2d_strided_bf16(
+        src_bf16: *const c_void,
+        src_b_stride: i64,
+        src_s_stride: i64,
+        dst_bf16: *mut c_void,
+        dst_b_stride: i64,
+        dst_s_stride: i64,
+        b_count: i32,
+        s_count: i32,
+        cols: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_nchw_to_nhwc_bf16(
+        src: *const c_void,
+        dst_bf16: *mut c_void,
+        n: i32,
+        c: i32,
+        hw: i32,
+        in_dtype_code: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_nhwc_bf16_to_nchw(
+        src_bf16: *const c_void,
+        dst: *mut c_void,
+        n: i32,
+        c: i32,
+        hw: i32,
+        out_dtype_code: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_groupnorm_silu_nhwc_bf16(
+        x_bf16: *const c_void,
+        w_f32: *const f32,
+        b_f32: *const f32,
+        out_bf16: *mut c_void,
+        n: i32,
+        hw: i32,
+        c: i32,
+        num_groups: i32,
+        eps: f32,
+        apply_silu: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_im2col_2d_slice_nhwc_bf16(
+        x_bf16: *const c_void,
+        col_bf16: *mut c_void,
+        row_offset: i64,
+        row_count: i64,
+        h_in: i32,
+        w_in: i32,
+        c_in: i32,
+        h_out: i32,
+        w_out: i32,
+        kh: i32,
+        kw: i32,
+        stride_h: i32,
+        stride_w: i32,
+        pad_top: i32,
+        pad_left: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_im2col_2d_nhwc_bf16(
+        x_bf16: *const c_void,
+        col_bf16: *mut c_void,
+        n: i32,
+        h_in: i32,
+        w_in: i32,
+        c_in: i32,
+        h_out: i32,
+        w_out: i32,
+        kh: i32,
+        kw: i32,
+        stride_h: i32,
+        stride_w: i32,
+        pad_top: i32,
+        pad_left: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_bias_add_residual_bf16(
+        y_bf16: *mut c_void,
+        bias_f32: *const f32,
+        resid_bf16: *const c_void,
+        rows: i64,
+        cols: i32,
+        resid_scale: f32,
+        stream: *mut c_void,
+    );
+    pub fn dk_add_emb_nhwc_bf16(
+        h_bf16: *mut c_void,
+        emb_bf16: *const c_void,
+        n: i32,
+        n_emb: i32,
+        hw: i32,
+        c: i32,
+        is_scale_shift: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_upsample2x_nearest_nhwc_bf16(
+        src_bf16: *const c_void,
+        dst_bf16: *mut c_void,
+        n: i32,
+        h_in: i32,
+        w_in: i32,
+        c: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_avgpool2x_nhwc_bf16(
+        src_bf16: *const c_void,
+        dst_bf16: *mut c_void,
+        n: i32,
+        h_in: i32,
+        w_in: i32,
+        c: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_concat_last_dim_bf16(
+        a_bf16: *const c_void,
+        c_a: i32,
+        b_bf16: *const c_void,
+        c_b: i32,
+        out_bf16: *mut c_void,
+        rows: i64,
+        stream: *mut c_void,
+    );
+    pub fn dk_geglu_bf16(
+        proj_bf16: *const c_void,
+        out_bf16: *mut c_void,
+        rows: i64,
+        dim: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_gelu_exact_bf16(
+        x_bf16: *const c_void,
+        out_bf16: *mut c_void,
+        n: i64,
+        stream: *mut c_void,
+    );
+    pub fn dk_scale_bf16(
+        x_bf16: *mut c_void,
+        scale: f32,
+        n: i64,
+        stream: *mut c_void,
+    );
+    pub fn dk_ad_bfsc_to_bsfc_pe_bf16(
+        src_bf16: *const c_void,
+        pe_f32: *const f32,
+        dst_bf16: *mut c_void,
+        b_cond: i32,
+        f: i32,
+        s: i32,
+        c: i32,
+        pe_len: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_ad_bsfc_to_bfsc_bf16(
+        src_bf16: *const c_void,
+        dst_bf16: *mut c_void,
+        b_cond: i32,
+        f: i32,
+        s: i32,
+        c: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_ad_gather_window_bf16(
+        src_bfsc_bf16: *const c_void,
+        sub_idxs_dev: *const i32,
+        dst_sub_bf16: *mut c_void,
+        b_cond: i32,
+        full_f: i32,
+        sub_f: i32,
+        s_c: i64,
+        stream: *mut c_void,
+    );
+    pub fn dk_ad_scatter_add_window_f32(
+        sub_bfsc_bf16: *const c_void,
+        sub_idxs_dev: *const i32,
+        weights_f32: *const f32,
+        acc_val_f32: *mut f32,
+        acc_w_f32: *mut f32,
+        b_cond: i32,
+        full_f: i32,
+        sub_f: i32,
+        s_c: i64,
+        stream: *mut c_void,
+    );
+    pub fn dk_ad_finalize_window_bf16(
+        acc_val_f32: *const f32,
+        acc_w_f32: *const f32,
+        dst_bfsc_bf16: *mut c_void,
+        b_cond: i32,
+        full_f: i32,
+        s_c: i64,
+        stream: *mut c_void,
+    );
+    pub fn dk_softmax_rows_bf16(
+        x_bf16: *mut c_void,
+        rows: i32,
+        cols: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_patchify_3d_to_bf16(
+        src: *const c_void,
+        dst_bf16: *mut c_void,
+        b_count: i32,
+        c_in: i32,
+        f_in: i32,
+        h_in: i32,
+        w_in: i32,
+        pt: i32,
+        ph: i32,
+        pw: i32,
+        in_dtype_code: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_unpatchify_3d_from_bf16(
+        src_bf16: *const c_void,
+        src_b_stride: i64,
+        dst: *mut c_void,
+        b_count: i32,
+        c_out: i32,
+        f_out: i32,
+        h_out: i32,
+        w_out: i32,
+        pt: i32,
+        ph: i32,
+        pw: i32,
+        c_innermost: i32,
+        out_dtype_code: i32,
+        stream: *mut c_void,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn flash_attn_bf16_strided_out_checked(
+    q: *const c_void,
+    q_stride_b: usize,
+    q_stride_s: usize,
+    k: *const c_void,
+    k_stride_b: usize,
+    k_stride_s: usize,
+    v: *const c_void,
+    v_stride_b: usize,
+    v_stride_s: usize,
+    out: *mut c_void,
+    o_stride_b: usize,
+    o_stride_s: usize,
+    b: usize,
+    sq: usize,
+    skv: usize,
+    hq: usize,
+    hkv: usize,
+    head_dim: usize,
+    is_causal: bool,
+    stream: *mut c_void,
+) -> Result<()> {
+    if dk_fa2_fwd(
+        q,
+        q_stride_b as i64,
+        q_stride_s as i64,
+        head_dim as i64,
+        k,
+        k_stride_b as i64,
+        k_stride_s as i64,
+        head_dim as i64,
+        v,
+        v_stride_b as i64,
+        v_stride_s as i64,
+        head_dim as i64,
+        out,
+        o_stride_b as i64,
+        o_stride_s as i64,
+        head_dim as i64,
+        b as i32,
+        sq as i32,
+        skv as i32,
+        hq as i32,
+        hkv as i32,
+        head_dim as i32,
+        1,
+        i32::from(is_causal),
+        stream,
+    ) {
+        return Ok(());
+    }
+    if o_stride_s == hq * head_dim && o_stride_b == sq * hq * head_dim {
+        let rc = dk_flash_attn_bf16(
+            q,
+            q_stride_b as i64,
+            q_stride_s as i64,
+            k,
+            k_stride_b as i64,
+            k_stride_s as i64,
+            v,
+            v_stride_b as i64,
+            v_stride_s as i64,
+            out,
+            b as i32,
+            sq as i32,
+            skv as i32,
+            hq as i32,
+            hkv as i32,
+            head_dim as i32,
+            i32::from(is_causal),
+            stream,
+        );
+        if rc == 0 {
+            return Ok(());
+        }
+    }
+    bail!("flash_attn_bf16_strided_out_checked unsupported head_dim={head_dim} or output stride");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -914,30 +1289,30 @@ pub unsafe fn flash_attn_bf16_checked(
     is_causal: bool,
     stream: *mut c_void,
 ) -> Result<()> {
-    let rc = dk_flash_attn_bf16(
+    let o_stride_s = hq * head_dim;
+    let o_stride_b = sq * o_stride_s;
+    flash_attn_bf16_strided_out_checked(
         q,
-        q_stride_b as i64,
-        q_stride_s as i64,
+        q_stride_b,
+        q_stride_s,
         k,
-        k_stride_b as i64,
-        k_stride_s as i64,
+        k_stride_b,
+        k_stride_s,
         v,
-        v_stride_b as i64,
-        v_stride_s as i64,
+        v_stride_b,
+        v_stride_s,
         out,
-        b as i32,
-        sq as i32,
-        skv as i32,
-        hq as i32,
-        hkv as i32,
-        head_dim as i32,
-        i32::from(is_causal),
+        o_stride_b,
+        o_stride_s,
+        b,
+        sq,
+        skv,
+        hq,
+        hkv,
+        head_dim,
+        is_causal,
         stream,
-    );
-    if rc != 0 {
-        bail!("dk_flash_attn_bf16 unsupported head_dim={head_dim}");
-    }
-    Ok(())
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -961,6 +1336,37 @@ pub unsafe fn flash_attn_f16_checked(
     is_causal: bool,
     stream: *mut c_void,
 ) -> Result<()> {
+    let o_stride_s = hq * head_dim;
+    let o_stride_b = sq * o_stride_s;
+    if dk_fa2_fwd(
+        q,
+        q_stride_b as i64,
+        q_stride_s as i64,
+        head_dim as i64,
+        k,
+        k_stride_b as i64,
+        k_stride_s as i64,
+        head_dim as i64,
+        v,
+        v_stride_b as i64,
+        v_stride_s as i64,
+        head_dim as i64,
+        out,
+        o_stride_b as i64,
+        o_stride_s as i64,
+        head_dim as i64,
+        b as i32,
+        sq as i32,
+        skv as i32,
+        hq as i32,
+        hkv as i32,
+        head_dim as i32,
+        0,
+        i32::from(is_causal),
+        stream,
+    ) {
+        return Ok(());
+    }
     let rc = dk_flash_attn_f16(
         q,
         q_stride_b as i64,
@@ -1279,6 +1685,32 @@ mod cpu_stubs {
         dk_upsample1d_kaiser2x12_f32(x: *const f32, filter12: *const f32, out: *mut f32, b: i32, c: i32, lin: i32, stream: *mut c_void);
         dk_clamp_scale_f32(x: *mut f32, scale: f32, lo: f32, hi: f32, n: i64, stream: *mut c_void);
         dk_conv3d_f16(x: *const c_void, weight: *const c_void, bias: *const c_void, out: *mut c_void, b: i32, cin: i32, tin: i32, hin: i32, win: i32, cout: i32, tout: i32, hout: i32, wout: i32, kt: i32, kh: i32, kw: i32, st: i32, sh: i32, sw: i32, front_pad_t: i32, pad_h_top: i32, pad_w_left: i32, reflect_spatial: i32, stream: *mut c_void);
+        dk_rms_rope_2x2_strided_bf16(src_bf16: *const c_void, src_b_stride: i64, src_s_stride: i64, rms_w_bf16: *const c_void, freqs_2x2: *const f32, freqs_b: i32, rot_pairs: i32, dst_bf16: *mut c_void, dst_b_stride: i64, dst_s_stride: i64, b_count: i32, s_count: i32, heads: i32, head_dim: i32, norm_mode: i32, eps: f32, stream: *mut c_void);
+        dk_layernorm_adaln_bf16(x_bf16: *const c_void, norm_w_bf16: *const c_void, norm_b_bf16: *const c_void, shift_bf16: *const c_void, shift_b_stride: i64, shift_s_stride: i64, scale_bf16: *const c_void, scale_b_stride: i64, scale_s_stride: i64, base_shift_bf16: *const c_void, base_scale_bf16: *const c_void, mod_s: i32, out_bf16: *mut c_void, b_count: i32, s_count: i32, dim: i32, eps: f32, stream: *mut c_void);
+        dk_gated_residual_adaln_bf16(x_bf16: *mut c_void, branch_bf16: *const c_void, branch_b_stride: i64, branch_s_stride: i64, gate_bf16: *const c_void, gate_b_stride: i64, gate_s_stride: i64, base_gate_bf16: *const c_void, mod_s: i32, b_count: i32, s_count: i32, dim: i32, stream: *mut c_void);
+        dk_flux_mlp_act_strided_bf16(src_bf16: *const c_void, src_row_stride: i64, dst_bf16: *mut c_void, dst_row_stride: i64, rows: i64, mlp_hidden_dim: i32, act_type: i32, stream: *mut c_void);
+        dk_copy_2d_strided_bf16(src_bf16: *const c_void, src_b_stride: i64, src_s_stride: i64, dst_bf16: *mut c_void, dst_b_stride: i64, dst_s_stride: i64, b_count: i32, s_count: i32, cols: i32, stream: *mut c_void);
+        dk_nchw_to_nhwc_bf16(src: *const c_void, dst_bf16: *mut c_void, n: i32, c: i32, hw: i32, in_dtype_code: i32, stream: *mut c_void);
+        dk_nhwc_bf16_to_nchw(src_bf16: *const c_void, dst: *mut c_void, n: i32, c: i32, hw: i32, out_dtype_code: i32, stream: *mut c_void);
+        dk_groupnorm_silu_nhwc_bf16(x_bf16: *const c_void, w_f32: *const f32, b_f32: *const f32, out_bf16: *mut c_void, n: i32, hw: i32, c: i32, num_groups: i32, eps: f32, apply_silu: i32, stream: *mut c_void);
+        dk_im2col_2d_slice_nhwc_bf16(x_bf16: *const c_void, col_bf16: *mut c_void, row_offset: i64, row_count: i64, h_in: i32, w_in: i32, c_in: i32, h_out: i32, w_out: i32, kh: i32, kw: i32, stride_h: i32, stride_w: i32, pad_top: i32, pad_left: i32, stream: *mut c_void);
+        dk_im2col_2d_nhwc_bf16(x_bf16: *const c_void, col_bf16: *mut c_void, n: i32, h_in: i32, w_in: i32, c_in: i32, h_out: i32, w_out: i32, kh: i32, kw: i32, stride_h: i32, stride_w: i32, pad_top: i32, pad_left: i32, stream: *mut c_void);
+        dk_bias_add_residual_bf16(y_bf16: *mut c_void, bias_f32: *const f32, resid_bf16: *const c_void, rows: i64, cols: i32, resid_scale: f32, stream: *mut c_void);
+        dk_add_emb_nhwc_bf16(h_bf16: *mut c_void, emb_bf16: *const c_void, n: i32, n_emb: i32, hw: i32, c: i32, is_scale_shift: i32, stream: *mut c_void);
+        dk_upsample2x_nearest_nhwc_bf16(src_bf16: *const c_void, dst_bf16: *mut c_void, n: i32, h_in: i32, w_in: i32, c: i32, stream: *mut c_void);
+        dk_avgpool2x_nhwc_bf16(src_bf16: *const c_void, dst_bf16: *mut c_void, n: i32, h_in: i32, w_in: i32, c: i32, stream: *mut c_void);
+        dk_concat_last_dim_bf16(a_bf16: *const c_void, c_a: i32, b_bf16: *const c_void, c_b: i32, out_bf16: *mut c_void, rows: i64, stream: *mut c_void);
+        dk_geglu_bf16(proj_bf16: *const c_void, out_bf16: *mut c_void, rows: i64, dim: i32, stream: *mut c_void);
+        dk_gelu_exact_bf16(x_bf16: *const c_void, out_bf16: *mut c_void, n: i64, stream: *mut c_void);
+        dk_scale_bf16(x_bf16: *mut c_void, scale: f32, n: i64, stream: *mut c_void);
+        dk_ad_bfsc_to_bsfc_pe_bf16(src_bf16: *const c_void, pe_f32: *const f32, dst_bf16: *mut c_void, b_cond: i32, f: i32, s: i32, c: i32, pe_len: i32, stream: *mut c_void);
+        dk_ad_bsfc_to_bfsc_bf16(src_bf16: *const c_void, dst_bf16: *mut c_void, b_cond: i32, f: i32, s: i32, c: i32, stream: *mut c_void);
+        dk_ad_gather_window_bf16(src_bfsc_bf16: *const c_void, sub_idxs_dev: *const i32, dst_sub_bf16: *mut c_void, b_cond: i32, full_f: i32, sub_f: i32, s_c: i64, stream: *mut c_void);
+        dk_ad_scatter_add_window_f32(sub_bfsc_bf16: *const c_void, sub_idxs_dev: *const i32, weights_f32: *const f32, acc_val_f32: *mut f32, acc_w_f32: *mut f32, b_cond: i32, full_f: i32, sub_f: i32, s_c: i64, stream: *mut c_void);
+        dk_ad_finalize_window_bf16(acc_val_f32: *const f32, acc_w_f32: *const f32, dst_bfsc_bf16: *mut c_void, b_cond: i32, full_f: i32, s_c: i64, stream: *mut c_void);
+        dk_softmax_rows_bf16(x_bf16: *mut c_void, rows: i32, cols: i32, stream: *mut c_void);
+        dk_patchify_3d_to_bf16(src: *const c_void, dst_bf16: *mut c_void, b_count: i32, c_in: i32, f_in: i32, h_in: i32, w_in: i32, pt: i32, ph: i32, pw: i32, in_dtype_code: i32, stream: *mut c_void);
+        dk_unpatchify_3d_from_bf16(src_bf16: *const c_void, src_b_stride: i64, dst: *mut c_void, b_count: i32, c_out: i32, f_out: i32, h_out: i32, w_out: i32, pt: i32, ph: i32, pw: i32, c_innermost: i32, out_dtype_code: i32, stream: *mut c_void);
         ck_int8_sdpa_strided(q: *const c_void, q_stride_b: usize, q_stride_s: usize, q_stride_h: usize, k: *const c_void, k_stride_b: usize, k_stride_s: usize, k_stride_h: usize, v: *const c_void, v_stride_b: usize, v_stride_s: usize, v_stride_h: usize, out: *mut c_void, o_stride_b: usize, o_stride_s: usize, o_stride_h: usize, scratch: *mut u8, b: usize, lq: usize, lk: usize, h_q: usize, h_kv: usize, head_dim: usize, dtype_code: i32, stream: *mut c_void);
     }
     pub fn sol_attn_workspace_bytes(_batch: usize, _seq_len: usize, _key_len: usize, _num_heads: usize, _n_tok: usize) -> (usize, usize) {

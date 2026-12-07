@@ -1,0 +1,19 @@
+{
+  "batch_b": 2,
+  "budget_gib": 96.0,
+  "engine": "dinkster-runtime",
+  "family": "wan",
+  "lat_f": 5,
+  "lat_h": 30,
+  "lat_w": 52,
+  "load_s": 3.5397,
+  "num_resident_blocks": 40,
+  "overall_peak_nvml_delta_mib": 28912.06,
+  "peak_vmm_mib": 28972.06,
+  "s_txt": 256,
+  "status": "ok",
+  "steps": 6,
+  "total_blocks": 40,
+  "total_denoise_s": 1.9057,
+  "warm_step_ms": 297.2077
+}

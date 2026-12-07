@@ -10,5 +10,6 @@ bytemuck.workspace = true
 dinkster-hal = { path = "../dinkster-hal" }
 half.workspace = true
 memmap2.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

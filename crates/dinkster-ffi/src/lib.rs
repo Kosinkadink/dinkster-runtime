@@ -6,14 +6,21 @@
 //! `dinkster-runtime` across any Python 3.10+ interpreter via zero-dependency `ctypes`.
 
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent};
 use dinkster_models::{
+    autoencoder_kl::AutoencoderKlEngine,
+    flux::FluxEngine,
     llm::{LlmLoadOptions, LlmSamplingParams, Qwen3LlmModel},
     ltx2::{preprocess_ltx2_text_embeds, Ltx2AvModel},
     minimax_h3::{
         refine_minimax_h3_text_embeds, H3Conditioning, H3Keyframe, H3RefBlock, H3RefKind,
         MiniMaxH3Model,
     },
+    unet::{
+        AnimateDiffConfig, AnimateDiffContextOptions, AnimateDiffFuseMethod, AnimateDiffSchedule,
+        ConvUNetEngine,
+    },
+    wan::WanEngine,
 };
 use dinkster_nn::runtime_ext::{
     AttentionConfig, ContextFuseKind, ContextScheduleKind, ContextWindowConfig, DenseAttentionKind,
@@ -58,6 +65,54 @@ pub struct DkLtx2EngineHandle {
 
 pub struct DkLlmEngineHandle {
     pub engine: Qwen3LlmModel,
+}
+
+pub struct DkUnetEngineHandle {
+    pub backend: Arc<CudaBackend>,
+    pub engine: ConvUNetEngine,
+    pub ext_in_ev: GpuEvent,
+    pub ext_out_ev: GpuEvent,
+}
+
+pub struct DkVaeEngineHandle {
+    pub backend: Arc<CudaBackend>,
+    pub engine: AutoencoderKlEngine,
+    pub ext_in_ev: GpuEvent,
+    pub ext_out_ev: GpuEvent,
+}
+
+pub struct DkFluxEngineHandle {
+    pub backend: Arc<CudaBackend>,
+    pub engine: FluxEngine,
+    pub ext_in_ev: GpuEvent,
+    pub ext_out_ev: GpuEvent,
+}
+
+pub struct DkWanEngineHandle {
+    pub backend: Arc<CudaBackend>,
+    pub engine: WanEngine,
+    pub ext_in_ev: GpuEvent,
+    pub ext_out_ev: GpuEvent,
+}
+
+unsafe fn sync_stream_in(backend: &CudaBackend, ev: &GpuEvent, caller_stream: *mut c_void) -> Result<()> {
+    let stream = backend.compute_stream();
+    if !caller_stream.is_null() && caller_stream != stream {
+        ev.record(caller_stream)?;
+        ev.wait_on(stream)?;
+    }
+    Ok(())
+}
+
+unsafe fn sync_stream_out(backend: &CudaBackend, ev: &GpuEvent, caller_stream: *mut c_void) -> Result<()> {
+    let stream = backend.compute_stream();
+    if !caller_stream.is_null() && caller_stream != stream {
+        ev.record(stream)?;
+        ev.wait_on(caller_stream)?;
+    } else if caller_stream.is_null() {
+        backend.sync_compute()?;
+    }
+    Ok(())
 }
 
 fn dtype_from_ffi_code(code: i32) -> Result<DType> {
@@ -1132,6 +1187,532 @@ pub unsafe extern "C" fn dk_llm_generate(
             ];
             std::ptr::copy_nonoverlapping(m.as_ptr(), out_metrics_f64_8, 8);
         }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+// ============================================================================
+// ConvUNet (`SD1.5`, `SD2.x`, `SDXL`, `SDXL-Refiner`) + Native `AnimateDiff`
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_unet_engine_create(
+    backend_h: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+) -> *mut DkUnetEngineHandle {
+    let res = (|| -> Result<DkUnetEngineHandle> {
+        if backend_h.is_null() {
+            bail!("Null DkBackendHandle");
+        }
+        let backend = Arc::clone(&(*backend_h).backend);
+        let ckpt = cstr_to_str(ckpt_path)?;
+        let engine = ConvUNetEngine::load(&backend, ckpt)?;
+        Ok(DkUnetEngineHandle {
+            backend,
+            engine,
+            ext_in_ev: GpuEvent::new()?,
+            ext_out_ev: GpuEvent::new()?,
+        })
+    })();
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_unet_engine_destroy(h: *mut DkUnetEngineHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_unet_reset_step_state(h: *mut DkUnetEngineHandle) {
+    if !h.is_null() {
+        (*h).engine.reset_step_state();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_unet_detach_animatediff(h: *mut DkUnetEngineHandle) {
+    if !h.is_null() {
+        (*h).engine.detach_animatediff();
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dk_unet_attach_animatediff(
+    h: *mut DkUnetEngineHandle,
+    mm_path: *const c_char,
+    video_frames: usize,
+    effect_multival: f32,
+    scale_multival: f32,
+    context_length: usize,
+    context_stride: usize,
+    context_overlap: usize,
+    schedule_str: *const c_char,
+    fuse_str: *const c_char,
+    closed_loop: i32,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkUnetEngineHandle");
+        }
+        let mm = cstr_to_str(mm_path)?;
+        let context_options = if context_length > 0 {
+            let sched_s = if schedule_str.is_null() {
+                "uniform_standard"
+            } else {
+                cstr_to_str(schedule_str)?
+            };
+            let fuse_s = if fuse_str.is_null() {
+                "pyramid"
+            } else {
+                cstr_to_str(fuse_str)?
+            };
+            let schedule = match sched_s {
+                "uniform_looped" | "looped_uniform" => AnimateDiffSchedule::UniformLooped,
+                "static_standard" | "standard_static" => AnimateDiffSchedule::StaticStandard,
+                "batched" => AnimateDiffSchedule::Batched,
+                _ => AnimateDiffSchedule::UniformStandard,
+            };
+            let fuse_method = match fuse_s {
+                "flat" => AnimateDiffFuseMethod::Flat,
+                "overlap-linear" | "overlap_linear" | "linear" => AnimateDiffFuseMethod::OverlapLinear,
+                _ => AnimateDiffFuseMethod::Pyramid,
+            };
+            Some(AnimateDiffContextOptions {
+                context_length,
+                context_stride: context_stride.max(1),
+                context_overlap,
+                schedule,
+                fuse_method,
+                closed_loop: closed_loop != 0,
+            })
+        } else {
+            None
+        };
+        let cfg = AnimateDiffConfig {
+            video_frames: video_frames.max(1),
+            effect_multival,
+            scale_multival,
+            context_options,
+        };
+        (*h).engine.attach_animatediff(mm, cfg)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dk_unet_forward_device(
+    h: *mut DkUnetEngineHandle,
+    x_dev_ptr: *const c_void,
+    in_dtype_code: i32,
+    timesteps_ptr: *const f32,
+    timesteps_len: usize,
+    ctx_bf16_dev_ptr: *const c_void,
+    b_ctx: usize,
+    l_ctx: usize,
+    ctx_fp: u64,
+    y_adm_bf16_dev_ptr: *const c_void,
+    out_dev_ptr: *mut c_void,
+    out_dtype_code: i32,
+    n: usize,
+    h_in: usize,
+    w_in: usize,
+    cuda_stream: *mut c_void,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null()
+            || x_dev_ptr.is_null()
+            || timesteps_ptr.is_null()
+            || timesteps_len == 0
+            || ctx_bf16_dev_ptr.is_null()
+            || out_dev_ptr.is_null()
+        {
+            bail!("Null pointer passed to dk_unet_forward_device");
+        }
+        let in_dt = dtype_from_ffi_code(in_dtype_code)?;
+        let out_dt = dtype_from_ffi_code(out_dtype_code)?;
+        let ts = std::slice::from_raw_parts(timesteps_ptr, timesteps_len);
+        let handle = &mut *h;
+
+        sync_stream_in(&handle.backend, &handle.ext_in_ev, cuda_stream)?;
+        handle.engine.forward_device(
+            x_dev_ptr,
+            in_dt,
+            ts,
+            ctx_bf16_dev_ptr,
+            b_ctx,
+            l_ctx,
+            ctx_fp,
+            y_adm_bf16_dev_ptr,
+            out_dev_ptr,
+            out_dt,
+            n,
+            h_in,
+            w_in,
+        )?;
+        sync_stream_out(&handle.backend, &handle.ext_out_ev, cuda_stream)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+// ============================================================================
+// AutoencoderKL 2D VAE (`SD1.5`, `SDXL`, `Flux.1`)
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_vae_engine_create(
+    backend_h: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+) -> *mut DkVaeEngineHandle {
+    let res = (|| -> Result<DkVaeEngineHandle> {
+        if backend_h.is_null() {
+            bail!("Null DkBackendHandle");
+        }
+        let backend = Arc::clone(&(*backend_h).backend);
+        let ckpt = cstr_to_str(ckpt_path)?;
+        let engine = AutoencoderKlEngine::load(&backend, ckpt)?;
+        Ok(DkVaeEngineHandle {
+            backend,
+            engine,
+            ext_in_ev: GpuEvent::new()?,
+            ext_out_ev: GpuEvent::new()?,
+        })
+    })();
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_vae_engine_destroy(h: *mut DkVaeEngineHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_vae_z_channels(h: *const DkVaeEngineHandle) -> usize {
+    if h.is_null() {
+        return 0;
+    }
+    (*h).engine.z_channels()
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dk_vae_decode_device(
+    h: *mut DkVaeEngineHandle,
+    z_dev_ptr: *const c_void,
+    z_dtype_code: i32,
+    out_dev_ptr: *mut c_void,
+    out_dtype_code: i32,
+    n: usize,
+    h_lat: usize,
+    w_lat: usize,
+    cuda_stream: *mut c_void,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() || z_dev_ptr.is_null() || out_dev_ptr.is_null() {
+            bail!("Null pointer passed to dk_vae_decode_device");
+        }
+        let z_dt = dtype_from_ffi_code(z_dtype_code)?;
+        let out_dt = dtype_from_ffi_code(out_dtype_code)?;
+        let handle = &mut *h;
+
+        sync_stream_in(&handle.backend, &handle.ext_in_ev, cuda_stream)?;
+        handle
+            .engine
+            .decode_device(z_dev_ptr, z_dt, out_dev_ptr, out_dt, n, h_lat, w_lat)?;
+        sync_stream_out(&handle.backend, &handle.ext_out_ev, cuda_stream)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_vae_encode_host_f32(
+    h: *mut DkVaeEngineHandle,
+    img_nchw_ptr: *const f32,
+    n: usize,
+    h_img: usize,
+    w_img: usize,
+    out_lat_ptr: *mut f32,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() || img_nchw_ptr.is_null() || out_lat_ptr.is_null() {
+            bail!("Null pointer passed to dk_vae_encode_host_f32");
+        }
+        let img = std::slice::from_raw_parts(img_nchw_ptr, n * 3 * h_img * w_img);
+        let lat = (*h).engine.encode_nchw_f32(img, n, h_img, w_img)?;
+        std::ptr::copy_nonoverlapping(lat.as_ptr(), out_lat_ptr, lat.len());
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+// ============================================================================
+// Flux MMDiT (`Flux.1-dev`, `Flux.1-schnell`, `Flux.2-Klein`)
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_engine_create(
+    backend_h: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+) -> *mut DkFluxEngineHandle {
+    let res = (|| -> Result<DkFluxEngineHandle> {
+        if backend_h.is_null() {
+            bail!("Null DkBackendHandle");
+        }
+        let backend = Arc::clone(&(*backend_h).backend);
+        let ckpt = cstr_to_str(ckpt_path)?;
+        let engine = FluxEngine::load(&backend, ckpt)?;
+        Ok(DkFluxEngineHandle {
+            backend,
+            engine,
+            ext_in_ev: GpuEvent::new()?,
+            ext_out_ev: GpuEvent::new()?,
+        })
+    })();
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_engine_destroy(h: *mut DkFluxEngineHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_flux_engine_num_resident(h: *const DkFluxEngineHandle) -> usize {
+    if h.is_null() {
+        return 0;
+    }
+    (*h).engine.num_resident_blocks()
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dk_flux_forward_device(
+    h: *mut DkFluxEngineHandle,
+    x_dev_ptr: *const c_void,
+    in_dtype_code: i32,
+    timesteps_ptr: *const f32,
+    timesteps_len: usize,
+    ctx_bf16_dev_ptr: *const c_void,
+    s_txt: usize,
+    y_bf16_dev_ptr: *const c_void,
+    guidance_ptr: *const f32,
+    guidance_len: usize,
+    out_dev_ptr: *mut c_void,
+    out_dtype_code: i32,
+    b: usize,
+    h_orig: usize,
+    w_orig: usize,
+    cuda_stream: *mut c_void,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null()
+            || x_dev_ptr.is_null()
+            || timesteps_ptr.is_null()
+            || timesteps_len == 0
+            || ctx_bf16_dev_ptr.is_null()
+            || out_dev_ptr.is_null()
+        {
+            bail!("Null pointer passed to dk_flux_forward_device");
+        }
+        let in_dt = dtype_from_ffi_code(in_dtype_code)?;
+        let out_dt = dtype_from_ffi_code(out_dtype_code)?;
+        let ts = std::slice::from_raw_parts(timesteps_ptr, timesteps_len);
+        let g_opt = if !guidance_ptr.is_null() && guidance_len > 0 {
+            Some(std::slice::from_raw_parts(guidance_ptr, guidance_len))
+        } else {
+            None
+        };
+        let handle = &mut *h;
+
+        sync_stream_in(&handle.backend, &handle.ext_in_ev, cuda_stream)?;
+        handle.engine.forward_device(
+            x_dev_ptr,
+            in_dt,
+            ts,
+            ctx_bf16_dev_ptr,
+            s_txt,
+            y_bf16_dev_ptr,
+            g_opt,
+            out_dev_ptr,
+            out_dt,
+            b,
+            h_orig,
+            w_orig,
+        )?;
+        sync_stream_out(&handle.backend, &handle.ext_out_ev, cuda_stream)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+// ============================================================================
+// Wan 2.1 / 2.2 Cross-Attn DiT (`1.3B`, `5B TI2V`, `14B` T2V & I2V)
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_wan_engine_create(
+    backend_h: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+) -> *mut DkWanEngineHandle {
+    let res = (|| -> Result<DkWanEngineHandle> {
+        if backend_h.is_null() {
+            bail!("Null DkBackendHandle");
+        }
+        let backend = Arc::clone(&(*backend_h).backend);
+        let ckpt = cstr_to_str(ckpt_path)?;
+        let engine = WanEngine::load(&backend, ckpt)?;
+        Ok(DkWanEngineHandle {
+            backend,
+            engine,
+            ext_in_ev: GpuEvent::new()?,
+            ext_out_ev: GpuEvent::new()?,
+        })
+    })();
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_wan_engine_destroy(h: *mut DkWanEngineHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_wan_engine_num_resident(h: *const DkWanEngineHandle) -> usize {
+    if h.is_null() {
+        return 0;
+    }
+    (*h).engine.num_resident_blocks()
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dk_wan_forward_device(
+    h: *mut DkWanEngineHandle,
+    x_dev_ptr: *const c_void,
+    in_dtype_code: i32,
+    timesteps_ptr: *const f32,
+    timesteps_len: usize,
+    ctx_bf16_dev_ptr: *const c_void,
+    b_ctx: usize,
+    s_txt: usize,
+    ctx_fp: u64,
+    clip_fea_bf16_dev_ptr: *const c_void,
+    s_clip: usize,
+    out_dev_ptr: *mut c_void,
+    out_dtype_code: i32,
+    b: usize,
+    f_orig: usize,
+    h_orig: usize,
+    w_orig: usize,
+    cuda_stream: *mut c_void,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null()
+            || x_dev_ptr.is_null()
+            || timesteps_ptr.is_null()
+            || timesteps_len == 0
+            || ctx_bf16_dev_ptr.is_null()
+            || out_dev_ptr.is_null()
+        {
+            bail!("Null pointer passed to dk_wan_forward_device");
+        }
+        let in_dt = dtype_from_ffi_code(in_dtype_code)?;
+        let out_dt = dtype_from_ffi_code(out_dtype_code)?;
+        let ts = std::slice::from_raw_parts(timesteps_ptr, timesteps_len);
+        let handle = &mut *h;
+
+        sync_stream_in(&handle.backend, &handle.ext_in_ev, cuda_stream)?;
+        handle.engine.forward_device(
+            x_dev_ptr,
+            in_dt,
+            ts,
+            ctx_bf16_dev_ptr,
+            b_ctx,
+            s_txt,
+            ctx_fp,
+            clip_fea_bf16_dev_ptr,
+            s_clip,
+            out_dev_ptr,
+            out_dt,
+            b,
+            f_orig,
+            h_orig,
+            w_orig,
+        )?;
+        sync_stream_out(&handle.backend, &handle.ext_out_ev, cuda_stream)?;
         Ok(())
     })();
     match res {

@@ -94,6 +94,7 @@ extern "C" {
         out_nonlocal_usage: *mut usize,
     );
     fn dk_cuda_allocated_bytes(ctx: *mut RawCudaCtx) -> usize;
+    fn dk_cuda_free_hw_bytes(ctx: *mut RawCudaCtx) -> usize;
     fn dk_cuda_peak_bytes(ctx: *mut RawCudaCtx) -> usize;
     fn dk_cuda_budget_bytes(ctx: *mut RawCudaCtx) -> usize;
     fn dk_cuda_vmm_granularity(ctx: *mut RawCudaCtx) -> usize;
@@ -112,6 +113,9 @@ extern "C" {
 
     fn dk_host_alloc_pinned(bytes: usize, out_ptr: *mut *mut c_void) -> i32;
     fn dk_host_free_pinned(ptr: *mut c_void);
+    fn dk_host_alloc_huge_unpinned(bytes: usize, out_ptr: *mut *mut c_void, out_mapped: *mut usize) -> i32;
+    fn dk_host_register_pinned(ptr: *mut c_void, mapped_bytes: usize) -> i32;
+    fn dk_host_free_huge(ptr: *mut c_void, mapped_bytes: usize, is_registered: i32);
 
     fn dk_memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
     fn dk_memcpy_d2h_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
@@ -198,6 +202,7 @@ mod cpu_stubs {
         if !nlu.is_null() { *nlu = 0; }
     }
     pub unsafe fn dk_cuda_allocated_bytes(_ctx: *mut RawCudaCtx) -> usize { 0 }
+    pub unsafe fn dk_cuda_free_hw_bytes(_ctx: *mut RawCudaCtx) -> usize { 0 }
     pub unsafe fn dk_cuda_peak_bytes(_ctx: *mut RawCudaCtx) -> usize { 0 }
     pub unsafe fn dk_cuda_budget_bytes(_ctx: *mut RawCudaCtx) -> usize { 0 }
     pub unsafe fn dk_cuda_vmm_granularity(_ctx: *mut RawCudaCtx) -> usize { 2 << 20 }
@@ -227,6 +232,19 @@ mod cpu_stubs {
         if let Ok(layout) = Layout::from_size_align(total, 256) {
             dealloc(base, layout);
         }
+    }
+    pub unsafe fn dk_host_alloc_huge_unpinned(bytes: usize, out_ptr: *mut *mut c_void, out_mapped: *mut usize) -> i32 {
+        let rc = dk_host_alloc_pinned(bytes, out_ptr);
+        if rc == 0 && !out_mapped.is_null() {
+            *out_mapped = bytes.max(64);
+        }
+        rc
+    }
+    pub unsafe fn dk_host_register_pinned(_ptr: *mut c_void, _mapped_bytes: usize) -> i32 {
+        0
+    }
+    pub unsafe fn dk_host_free_huge(ptr: *mut c_void, _mapped_bytes: usize, _is_registered: i32) {
+        dk_host_free_pinned(ptr);
     }
 
     pub unsafe fn dk_memcpy_h2d_async(_d: *mut c_void, _s: *const c_void, _b: usize, _st: *mut c_void) -> i32 { -1 }
@@ -286,6 +304,11 @@ impl CudaBackend {
     #[inline]
     pub fn vmm_granularity(&self) -> usize {
         unsafe { dk_cuda_vmm_granularity(self.raw.as_ptr()) }
+    }
+
+    #[inline]
+    pub fn free_hardware_vram_bytes(&self) -> usize {
+        unsafe { dk_cuda_free_hw_bytes(self.raw.as_ptr()) }
     }
 
     #[inline]
@@ -731,10 +754,17 @@ impl Drop for VmmAllocation {
     }
 }
 
-/// Page-locked host buffer (`cudaHostAllocPortable`) for full-speed async PCIe DMA.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PinnedBacking {
+    CudaHostAlloc,
+    HugeMmap { mapped_bytes: usize, registered: bool },
+}
+
+/// Page-locked host buffer (`cudaHostAllocPortable` or 2 MiB `MADV_HUGEPAGE` + `cudaHostRegisterPortable`) for full-speed async PCIe DMA.
 pub struct PinnedHostBuffer {
     ptr: *mut u8,
     len: usize,
+    backing: PinnedBacking,
 }
 
 unsafe impl Send for PinnedHostBuffer {}
@@ -751,7 +781,50 @@ impl PinnedHostBuffer {
         Ok(Self {
             ptr: ptr as *mut u8,
             len: bytes,
+            backing: PinnedBacking::CudaHostAlloc,
         })
+    }
+
+    /// Reserves a 2 MiB `MADV_HUGEPAGE` anonymous host region without faulting or pinning yet,
+    /// so Rayon threads can fault 2 MiB pages in parallel while writing weights before `register_cuda()`!
+    pub fn alloc_huge_unpinned(bytes: usize) -> Result<Self> {
+        let mut ptr = std::ptr::null_mut();
+        let mut mapped = 0usize;
+        let rc = unsafe { dk_host_alloc_huge_unpinned(bytes.max(4096), &mut ptr, &mut mapped) };
+        if rc != 0 || ptr.is_null() || mapped == 0 {
+            bail!("dk_host_alloc_huge_unpinned({bytes}) failed");
+        }
+        Ok(Self {
+            ptr: ptr as *mut u8,
+            len: bytes,
+            backing: PinnedBacking::HugeMmap {
+                mapped_bytes: mapped,
+                registered: false,
+            },
+        })
+    }
+
+    /// Registers an `alloc_huge_unpinned` buffer with CUDA (`cudaHostRegisterPortable`) after parallel population.
+    pub fn register_cuda(&mut self) -> Result<()> {
+        if let PinnedBacking::HugeMmap {
+            mapped_bytes,
+            registered,
+        } = &mut self.backing
+        {
+            if !*registered {
+                let rc = unsafe { dk_host_register_pinned(self.ptr as *mut c_void, *mapped_bytes) };
+                if rc != 0 {
+                    bail!("dk_host_register_pinned({mapped_bytes}) failed");
+                }
+                *registered = true;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
     }
 
     #[inline]
@@ -767,7 +840,23 @@ impl PinnedHostBuffer {
 
 impl Drop for PinnedHostBuffer {
     fn drop(&mut self) {
-        unsafe { dk_host_free_pinned(self.ptr as *mut c_void) };
+        match self.backing {
+            PinnedBacking::CudaHostAlloc => {
+                unsafe { dk_host_free_pinned(self.ptr as *mut c_void) };
+            }
+            PinnedBacking::HugeMmap {
+                mapped_bytes,
+                registered,
+            } => {
+                unsafe {
+                    dk_host_free_huge(
+                        self.ptr as *mut c_void,
+                        mapped_bytes,
+                        if registered { 1 } else { 0 },
+                    )
+                };
+            }
+        }
     }
 }
 

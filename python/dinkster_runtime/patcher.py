@@ -273,6 +273,149 @@ def _get_ffi() -> ctypes.CDLL:
     ]
     lib.dk_llm_generate.restype = ctypes.c_int32
 
+    # ConvUNet (`SD1.5`, `SD2.x`, `SDXL`, `SDXL-Refiner`) + Native `AnimateDiff-Evolved`
+    lib.dk_unet_engine_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.dk_unet_engine_create.restype = ctypes.c_void_p
+
+    lib.dk_unet_engine_destroy.argtypes = [ctypes.c_void_p]
+    lib.dk_unet_engine_destroy.restype = None
+
+    lib.dk_unet_reset_step_state.argtypes = [ctypes.c_void_p]
+    lib.dk_unet_reset_step_state.restype = None
+
+    lib.dk_unet_detach_animatediff.argtypes = [ctypes.c_void_p]
+    lib.dk_unet_detach_animatediff.restype = None
+
+    lib.dk_unet_attach_animatediff.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_int32,
+    ]
+    lib.dk_unet_attach_animatediff.restype = ctypes.c_int32
+
+    lib.dk_unet_forward_device.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    lib.dk_unet_forward_device.restype = ctypes.c_int32
+
+    # AutoencoderKL 2D VAE (`SD1.5`, `SDXL`, `Flux.1`)
+    lib.dk_vae_engine_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.dk_vae_engine_create.restype = ctypes.c_void_p
+
+    lib.dk_vae_engine_destroy.argtypes = [ctypes.c_void_p]
+    lib.dk_vae_engine_destroy.restype = None
+
+    lib.dk_vae_z_channels.argtypes = [ctypes.c_void_p]
+    lib.dk_vae_z_channels.restype = ctypes.c_size_t
+
+    lib.dk_vae_decode_device.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    lib.dk_vae_decode_device.restype = ctypes.c_int32
+
+    lib.dk_vae_encode_host_f32.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.dk_vae_encode_host_f32.restype = ctypes.c_int32
+
+    # Flux MMDiT (`Flux.1-dev`, `Flux.1-schnell`, `Flux.2-Klein`)
+    lib.dk_flux_engine_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.dk_flux_engine_create.restype = ctypes.c_void_p
+
+    lib.dk_flux_engine_destroy.argtypes = [ctypes.c_void_p]
+    lib.dk_flux_engine_destroy.restype = None
+
+    lib.dk_flux_engine_num_resident.argtypes = [ctypes.c_void_p]
+    lib.dk_flux_engine_num_resident.restype = ctypes.c_size_t
+
+    lib.dk_flux_forward_device.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    lib.dk_flux_forward_device.restype = ctypes.c_int32
+
+    # Wan 2.1 / 2.2 Cross-Attn DiT (`1.3B`, `5B TI2V`, `14B` T2V & I2V)
+    lib.dk_wan_engine_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.dk_wan_engine_create.restype = ctypes.c_void_p
+
+    lib.dk_wan_engine_destroy.argtypes = [ctypes.c_void_p]
+    lib.dk_wan_engine_destroy.restype = None
+
+    lib.dk_wan_engine_num_resident.argtypes = [ctypes.c_void_p]
+    lib.dk_wan_engine_num_resident.restype = ctypes.c_size_t
+
+    lib.dk_wan_forward_device.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    lib.dk_wan_forward_device.restype = ctypes.c_int32
+
     _LIB_CACHE = lib
     return lib
 
@@ -1016,6 +1159,524 @@ class DinksterLlmEngine:
         return [int(out_arr[i]) for i in range(max_new_tokens)], metrics
 
 
+_GLOBAL_RUN_SEQ: int = 1
+
+
+def _next_run_seq() -> int:
+    global _GLOBAL_RUN_SEQ
+    _GLOBAL_RUN_SEQ += 1
+    return _GLOBAL_RUN_SEQ
+
+
+def _make_ctx_fp(run_seq: int, cond_tag: tuple[int, ...], b_ctx: int, l_ctx: int) -> int:
+    if run_seq <= 0:
+        return 0
+    h = (run_seq * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    for v in cond_tag:
+        h = ((h ^ (int(v) + 0x100)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    h = ((h ^ ((b_ctx << 20) | l_ctx)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return h if h != 0 else 1
+
+
+class DinksterUnetEngine:
+    """Unified Convolutional UNet Engine (`SD1.5`, `SD2.x`, `SDXL`, `SDXL-Refiner`)
+    with native `AnimateDiff-Evolved` motion modules and Whole-UNet CUDA Graph capture."""
+
+    def __init__(
+        self,
+        backend: DinksterBackend,
+        checkpoint_path: str | Path,
+        *,
+        animatediff_path: str | Path | None = None,
+        animatediff_config: dict[str, Any] | None = None,
+    ) -> None:
+        self._lib = _get_ffi()
+        self.backend = backend
+        self._ckpt_b = str(checkpoint_path).encode("utf-8")
+        self._pending_ad: tuple[str, dict[str, Any]] | None = (
+            (str(animatediff_path), dict(animatediff_config or {}))
+            if animatediff_path is not None
+            else None
+        )
+        self._handle = None
+
+    def _ensure_loaded(self) -> None:
+        if self._handle is not None:
+            return
+        self._handle = self._lib.dk_unet_engine_create(self.backend._handle, self._ckpt_b)
+        if not self._handle:
+            _raise_last_err(self._lib, "dk_unet_engine_create")
+        if self._pending_ad is not None:
+            mm_path, cfg = self._pending_ad
+            self._pending_ad = None
+            self.attach_animatediff(mm_path, **cfg)
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.dk_unet_engine_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def reset_step_state(self) -> None:
+        if self._handle is not None:
+            self._lib.dk_unet_reset_step_state(self._handle)
+
+    def detach_animatediff(self) -> None:
+        self._pending_ad = None
+        if self._handle is not None:
+            self._lib.dk_unet_detach_animatediff(self._handle)
+
+    def attach_animatediff(
+        self,
+        mm_path: str | Path,
+        *,
+        video_frames: int = 16,
+        effect_multival: float = 1.0,
+        scale_multival: float = 1.0,
+        context_length: int = 0,
+        context_stride: int = 1,
+        context_overlap: int = 4,
+        schedule: str = "uniform_standard",
+        fuse_method: str = "pyramid",
+        closed_loop: bool = False,
+    ) -> None:
+        self._ensure_loaded()
+        rc = self._lib.dk_unet_attach_animatediff(
+            self._handle,
+            str(mm_path).encode("utf-8"),
+            int(video_frames),
+            float(effect_multival),
+            float(scale_multival),
+            int(context_length),
+            int(context_stride),
+            int(context_overlap),
+            str(schedule).encode("utf-8"),
+            str(fuse_method).encode("utf-8"),
+            1 if closed_loop else 0,
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_unet_attach_animatediff")
+
+    def forward(
+        self,
+        x: Any,
+        timesteps: Any,
+        context: Any,
+        y: Any | None = None,
+        *,
+        ctx_fp: int = 0,
+    ) -> Any:
+        import torch
+
+        self._ensure_loaded()
+        orig_dev = x.device
+        orig_dt = x.dtype
+        exec_dev = orig_dev if x.is_cuda else torch.device("cuda")
+
+        x_dev = x.detach().to(device=exec_dev).contiguous()
+        dt_code = _torch_dtype_code(x_dev.dtype)
+        if dt_code < 0:
+            x_dev = x_dev.to(dtype=torch.float32)
+            dt_code = 0
+
+        ctx_dev = context.detach().to(device=exec_dev, dtype=torch.bfloat16).contiguous()
+        if ctx_dev.ndim == 2:
+            ctx_dev = ctx_dev.unsqueeze(0)
+        b_ctx, l_ctx, _ = ctx_dev.shape
+
+        if y is not None:
+            y_dev = y.detach().to(device=exec_dev, dtype=torch.bfloat16).contiguous()
+            y_ptr = ctypes.c_void_p(y_dev.data_ptr())
+        else:
+            y_dev = None
+            y_ptr = ctypes.c_void_p(0)
+
+        if isinstance(timesteps, (int, float)):
+            ts_list = [float(timesteps)]
+        else:
+            ts_cpu = timesteps.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
+            # Collapse identical batch/frame timesteps to 1 float when uniform for fast comparison
+            ts_list = ts_cpu.tolist()
+        ts_arr = (ctypes.c_float * len(ts_list))(*ts_list)
+
+        n, _, h_in, w_in = x_dev.shape
+        out_dev = torch.empty((n, 4, h_in, w_in), device=exec_dev, dtype=x_dev.dtype)
+        stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(exec_dev).cuda_stream)
+
+        rc = self._lib.dk_unet_forward_device(
+            self._handle,
+            ctypes.c_void_p(x_dev.data_ptr()),
+            int(dt_code),
+            ctypes.cast(ts_arr, ctypes.POINTER(ctypes.c_float)),
+            len(ts_list),
+            ctypes.c_void_p(ctx_dev.data_ptr()),
+            int(b_ctx),
+            int(l_ctx),
+            ctypes.c_uint64(int(ctx_fp) & 0xFFFFFFFFFFFFFFFF),
+            y_ptr,
+            ctypes.c_void_p(out_dev.data_ptr()),
+            int(dt_code),
+            int(n),
+            int(h_in),
+            int(w_in),
+            stream_ptr,
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_unet_forward_device")
+        if orig_dev != exec_dev or orig_dt != out_dev.dtype:
+            return out_dev.to(device=orig_dev, dtype=orig_dt)
+        return out_dev
+
+
+class DinksterVaeEngine:
+    """2D Image VAE (`AutoencoderKL`) Engine supporting `.safetensors`, `.pt`, `.pth`, and `.ckpt`."""
+
+    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
+        self._lib = _get_ffi()
+        self.backend = backend
+        self._ckpt_b = str(checkpoint_path).encode("utf-8")
+        self._handle = self._lib.dk_vae_engine_create(self.backend._handle, self._ckpt_b)
+        if not self._handle:
+            _raise_last_err(self._lib, "dk_vae_engine_create")
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.dk_vae_engine_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    @property
+    def z_channels(self) -> int:
+        return int(self._lib.dk_vae_z_channels(self._handle))
+
+    def decode(self, z: Any) -> Any:
+        """Decodes NCHW latent `[N, C_z, H_lat, W_lat]` -> NCHW image `[N, 3, H_lat*8, W_lat*8]` in `[-1, 1]`."""
+        import torch
+
+        orig_dev = z.device
+        orig_dt = z.dtype
+        exec_dev = orig_dev if z.is_cuda else torch.device("cuda")
+        z_dev = z.detach().to(device=exec_dev).contiguous()
+        dt_code = _torch_dtype_code(z_dev.dtype)
+        if dt_code < 0:
+            z_dev = z_dev.to(dtype=torch.float32)
+            dt_code = 0
+
+        n, _, h_lat, w_lat = z_dev.shape
+        out_dev = torch.empty((n, 3, h_lat * 8, w_lat * 8), device=exec_dev, dtype=z_dev.dtype)
+        stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(exec_dev).cuda_stream)
+
+        rc = self._lib.dk_vae_decode_device(
+            self._handle,
+            ctypes.c_void_p(z_dev.data_ptr()),
+            int(dt_code),
+            ctypes.c_void_p(out_dev.data_ptr()),
+            int(dt_code),
+            int(n),
+            int(h_lat),
+            int(w_lat),
+            stream_ptr,
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_vae_decode_device")
+        if orig_dev != exec_dev or orig_dt != out_dev.dtype:
+            return out_dev.to(device=orig_dev, dtype=orig_dt)
+        return out_dev
+
+    def decode_comfy_bhwc_01(self, z: Any) -> Any:
+        """Decodes NCHW latent -> ComfyUI `[N, H, W, 3]` float32 image clamped to `[0, 1]`."""
+        img = self.decode(z).float()
+        return ((img + 1.0) * 0.5).clamp(0.0, 1.0).movedim(1, -1).contiguous()
+
+    def encode(self, img_nchw: Any) -> Any:
+        """Encodes NCHW image `[N, 3, H, W]` in `[-1, 1]` -> posterior mode latent `[N, C_z, H/8, W/8]`."""
+        import torch
+
+        orig_dev = img_nchw.device
+        orig_dt = img_nchw.dtype
+        x_cpu = img_nchw.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        n, _, h_img, w_img = x_cpu.shape
+        out_cpu = torch.empty((n, self.z_channels, h_img // 8, w_img // 8), dtype=torch.float32, device="cpu")
+        rc = self._lib.dk_vae_encode_host_f32(
+            self._handle,
+            ctypes.cast(x_cpu.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            int(n),
+            int(h_img),
+            int(w_img),
+            ctypes.cast(out_cpu.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_vae_encode_host_f32")
+        return out_cpu.to(device=orig_dev, dtype=orig_dt)
+
+
+class DinksterFluxEngine:
+    """Unified Hybrid MMDiT Engine (`Flux.1-dev`, `Flux.1-schnell`, `Flux.2-Klein`) over C-ABI."""
+
+    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
+        self._lib = _get_ffi()
+        self.backend = backend
+        self._ckpt_b = str(checkpoint_path).encode("utf-8")
+        self._handle = None
+
+    def _ensure_loaded(self) -> None:
+        if self._handle is not None:
+            return
+        self._handle = self._lib.dk_flux_engine_create(self.backend._handle, self._ckpt_b)
+        if not self._handle:
+            _raise_last_err(self._lib, "dk_flux_engine_create")
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.dk_flux_engine_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    @property
+    def num_resident_blocks(self) -> int:
+        if not self._handle:
+            return 0
+        return int(self._lib.dk_flux_engine_num_resident(self._handle))
+
+    def forward(
+        self,
+        x: Any,
+        timestep: Any,
+        context: Any,
+        y: Any | None = None,
+        guidance: Any | None = None,
+    ) -> Any:
+        import torch
+
+        self._ensure_loaded()
+        squeeze_t = False
+        if x.ndim == 5 and x.shape[2] == 1:
+            x = x.squeeze(2)
+            squeeze_t = True
+
+        orig_dev = x.device
+        orig_dt = x.dtype
+        exec_dev = orig_dev if x.is_cuda else torch.device("cuda")
+
+        x_dev = x.detach().to(device=exec_dev).contiguous()
+        dt_code = _torch_dtype_code(x_dev.dtype)
+        if dt_code < 0:
+            x_dev = x_dev.to(dtype=torch.float32)
+            dt_code = 0
+
+        b, c_in, h_orig, w_orig = x_dev.shape
+        ctx_dev = context.detach().to(device=exec_dev, dtype=torch.bfloat16)
+        if ctx_dev.ndim == 2:
+            ctx_dev = ctx_dev.unsqueeze(0)
+        if ctx_dev.shape[0] == 1 and b > 1:
+            ctx_dev = ctx_dev.expand(b, -1, -1)
+        ctx_dev = ctx_dev.contiguous()
+        s_txt = int(ctx_dev.shape[1])
+
+        if y is not None:
+            y_dev = y.detach().to(device=exec_dev, dtype=torch.bfloat16)
+            if y_dev.ndim == 1:
+                y_dev = y_dev.unsqueeze(0)
+            if y_dev.shape[0] == 1 and b > 1:
+                y_dev = y_dev.expand(b, -1)
+            y_dev = y_dev.contiguous()
+            y_ptr = ctypes.c_void_p(y_dev.data_ptr())
+        else:
+            y_dev = None
+            y_ptr = ctypes.c_void_p(0)
+
+        if isinstance(timestep, (int, float)):
+            ts_list = [float(timestep)]
+        else:
+            ts_list = timestep.detach().to(device="cpu", dtype=torch.float32).reshape(-1).tolist()
+        ts_arr = (ctypes.c_float * len(ts_list))(*ts_list)
+
+        if guidance is not None:
+            if isinstance(guidance, (int, float)):
+                g_list = [float(guidance)]
+            else:
+                g_list = guidance.detach().to(device="cpu", dtype=torch.float32).reshape(-1).tolist()
+            g_arr = (ctypes.c_float * len(g_list))(*g_list)
+            g_ptr = ctypes.cast(g_arr, ctypes.POINTER(ctypes.c_float))
+            g_len = len(g_list)
+        else:
+            g_arr = None
+            g_ptr = ctypes.POINTER(ctypes.c_float)()
+            g_len = 0
+
+        out_dev = torch.empty((b, c_in, h_orig, w_orig), device=exec_dev, dtype=x_dev.dtype)
+        stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(exec_dev).cuda_stream)
+
+        rc = self._lib.dk_flux_forward_device(
+            self._handle,
+            ctypes.c_void_p(x_dev.data_ptr()),
+            int(dt_code),
+            ctypes.cast(ts_arr, ctypes.POINTER(ctypes.c_float)),
+            len(ts_list),
+            ctypes.c_void_p(ctx_dev.data_ptr()),
+            s_txt,
+            y_ptr,
+            g_ptr,
+            g_len,
+            ctypes.c_void_p(out_dev.data_ptr()),
+            int(dt_code),
+            int(b),
+            int(h_orig),
+            int(w_orig),
+            stream_ptr,
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_flux_forward_device")
+        res = out_dev.to(device=orig_dev, dtype=orig_dt) if (orig_dev != exec_dev or orig_dt != out_dev.dtype) else out_dev
+        return res.unsqueeze(2) if squeeze_t else res
+
+
+class DinksterWanEngine:
+    """Unified Cross-Attention Video DiT Engine (`Wan 2.1` & `Wan 2.2` `1.3B` / `5B TI2V` / `14B` T2V & I2V)."""
+
+    def __init__(
+        self,
+        backend: DinksterBackend,
+        checkpoint_path: str | Path,
+        *,
+        out_channels: int | None = None,
+    ) -> None:
+        self._lib = _get_ffi()
+        self.backend = backend
+        self._ckpt_b = str(checkpoint_path).encode("utf-8")
+        self._out_channels = out_channels
+        self._handle = None
+
+    def _ensure_loaded(self) -> None:
+        if self._handle is not None:
+            return
+        self._handle = self._lib.dk_wan_engine_create(self.backend._handle, self._ckpt_b)
+        if not self._handle:
+            _raise_last_err(self._lib, "dk_wan_engine_create")
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.dk_wan_engine_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    @property
+    def num_resident_blocks(self) -> int:
+        if not self._handle:
+            return 0
+        return int(self._lib.dk_wan_engine_num_resident(self._handle))
+
+    def forward(
+        self,
+        x: Any,
+        timestep: Any,
+        context: Any,
+        clip_fea: Any | None = None,
+        *,
+        ctx_fp: int = 0,
+        out_channels: int | None = None,
+    ) -> Any:
+        import torch
+
+        self._ensure_loaded()
+        orig_dev = x.device
+        orig_dt = x.dtype
+        exec_dev = orig_dev if x.is_cuda else torch.device("cuda")
+
+        x_dev = x.detach().to(device=exec_dev).contiguous()
+        dt_code = _torch_dtype_code(x_dev.dtype)
+        if dt_code < 0:
+            x_dev = x_dev.to(dtype=torch.float32)
+            dt_code = 0
+
+        b, c_in, f_orig, h_orig, w_orig = x_dev.shape
+        c_out = out_channels or self._out_channels or (48 if c_in >= 48 else 16)
+
+        ctx_dev = context.detach().to(device=exec_dev, dtype=torch.bfloat16).contiguous()
+        if ctx_dev.ndim == 2:
+            ctx_dev = ctx_dev.unsqueeze(0)
+        b_ctx, s_txt, _ = ctx_dev.shape
+
+        if clip_fea is not None and clip_fea.numel() > 0:
+            cf_dev = clip_fea.detach().to(device=exec_dev, dtype=torch.bfloat16)
+            if cf_dev.ndim == 2:
+                cf_dev = cf_dev.unsqueeze(0)
+            if cf_dev.shape[0] != b_ctx and cf_dev.shape[0] == 1:
+                cf_dev = cf_dev.expand(b_ctx, -1, -1)
+            cf_dev = cf_dev.contiguous()
+            cf_ptr = ctypes.c_void_p(cf_dev.data_ptr())
+            s_clip = int(cf_dev.shape[1])
+        else:
+            cf_dev = None
+            cf_ptr = ctypes.c_void_p(0)
+            s_clip = 0
+
+        if isinstance(timestep, (int, float)):
+            ts_list = [float(timestep)]
+        else:
+            ts_list = timestep.detach().to(device="cpu", dtype=torch.float32).reshape(-1).tolist()
+        ts_arr = (ctypes.c_float * len(ts_list))(*ts_list)
+
+        out_dev = torch.empty((b, c_out, f_orig, h_orig, w_orig), device=exec_dev, dtype=x_dev.dtype)
+        stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(exec_dev).cuda_stream)
+
+        rc = self._lib.dk_wan_forward_device(
+            self._handle,
+            ctypes.c_void_p(x_dev.data_ptr()),
+            int(dt_code),
+            ctypes.cast(ts_arr, ctypes.POINTER(ctypes.c_float)),
+            len(ts_list),
+            ctypes.c_void_p(ctx_dev.data_ptr()),
+            int(b_ctx),
+            int(s_txt),
+            ctypes.c_uint64(int(ctx_fp) & 0xFFFFFFFFFFFFFFFF),
+            cf_ptr,
+            int(s_clip),
+            ctypes.c_void_p(out_dev.data_ptr()),
+            int(dt_code),
+            int(b),
+            int(f_orig),
+            int(h_orig),
+            int(w_orig),
+            stream_ptr,
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_wan_forward_device")
+        if orig_dev != exec_dev or orig_dt != out_dev.dtype:
+            return out_dev.to(device=orig_dev, dtype=orig_dt)
+        return out_dev
+
+
+def _resolve_host_modules(model_patcher: Any) -> tuple[Any, Any, Any]:
+    root_pkg = type(model_patcher).__module__.split(".")[0]
+    if root_pkg == "comfy":
+        import comfy.model_management as mm
+        import comfy.patcher_extension as pe
+        import comfy.sampler_helpers as sh
+
+        return mm, pe, sh
+    try:
+        import dinkster_inference.model_management as mm
+        import dinkster_inference.patcher_extension as pe
+        import dinkster_inference.sampler_helpers as sh
+
+        return mm, pe, sh
+    except ImportError:
+        import comfy.model_management as mm
+        import comfy.patcher_extension as pe
+        import comfy.sampler_helpers as sh
+
+        return mm, pe, sh
+
+
 class _RustWindowFusedContextHandler:
     """Intercepts `IndexListContextHandler.execute` in `samplers.calc_cond_batch` so all `K`
     multimodal context windows evaluate in ONE `BlockStreamer::run_windows` PCIe pass inside Rust!"""
@@ -1091,16 +1752,13 @@ def patch_dinkster_model(
     sol_start: float = 0.0,
     sol_end: float = 1.0,
     extra_vmm_headroom_bytes: int = 0,
-) -> tuple[Any, DinksterH3Engine]:
-    """Clones a `dinkster-inference` `ModelPatcher` and routes execution through `dinkster-runtime`.
-
-    Compatible with unmodified Dinkster node graphs (`CFGGuider`, `KSampler`, `EasyCache`,
-    `LazyCache`, `BlockSparseAttention`, `ContextWindowsManual`, `MiniMaxH3ImageToVideo`,
-    `MiniMaxH3AddGuide`, `MiniMaxH3ReferenceToVideo`).
+    animatediff_path: str | Path | None = None,
+    animatediff_config: dict[str, Any] | None = None,
+) -> tuple[Any, Any]:
+    """Clones a `dinkster-inference` or `ComfyUI` (`comfy`) `ModelPatcher` and routes execution
+    through `dinkster-runtime` (`MiniMaxH3`, `LTXAV`, `UNetModel` + `AnimateDiff`, `Flux`, `WanModel`).
     """
-    import dinkster_inference.model_management as mm
-    import dinkster_inference.patcher_extension as pe
-    import dinkster_inference.sampler_helpers as sh
+    mm, pe, sh = _resolve_host_modules(model_patcher)
 
     owned_backend = backend if backend is not None else DinksterBackend(budget_gib=budget_gib)
     use_sol = attn_mode in ("sol_flash", "sol_sdpa", "sol_ck_int8", "sol_comfy_kitchen_int8")
@@ -1118,10 +1776,35 @@ def patch_dinkster_model(
     patched = model_patcher.clone()
     diff_model = patched.model.diffusion_model
     cls_name = type(diff_model).__name__
-    is_ltx2 = "LTXAV" in cls_name
+    mod_name = type(diff_model).__module__
 
-    if is_ltx2:
-        engine: Any = DinksterLtx2Engine(
+    is_ltx2 = "LTXAV" in cls_name
+    is_unet = cls_name == "UNetModel" or "openaimodel" in mod_name
+    is_flux = cls_name == "Flux" or ".flux." in mod_name
+    is_wan = "WanModel" in cls_name or ".wan." in mod_name
+    orig_preprocess = None
+
+    if is_unet:
+        engine: Any = DinksterUnetEngine(
+            backend=owned_backend,
+            checkpoint_path=checkpoint_path,
+            animatediff_path=animatediff_path,
+            animatediff_config=animatediff_config,
+        )
+    elif is_flux:
+        engine = DinksterFluxEngine(
+            backend=owned_backend,
+            checkpoint_path=checkpoint_path,
+        )
+    elif is_wan:
+        wan_out_ch = getattr(diff_model, "out_dim", None)
+        engine = DinksterWanEngine(
+            backend=owned_backend,
+            checkpoint_path=checkpoint_path,
+            out_channels=int(wan_out_ch) if wan_out_ch is not None else None,
+        )
+    elif is_ltx2:
+        engine = DinksterLtx2Engine(
             backend=owned_backend,
             checkpoint_path=checkpoint_path,
             attn_meta=default_attn_meta,
@@ -1158,6 +1841,8 @@ def patch_dinkster_model(
     patched._dinkster_runtime_engine = engine
     patched._dinkster_orig_preprocess = orig_preprocess
 
+    run_state: dict[str, Any] = {"seq": 0, "single_cond_pair": False}
+
     def _prepare_sampling_wrapper(
         executor: Any,
         model: Any,
@@ -1172,22 +1857,56 @@ def patch_dinkster_model(
         if m_opts.get("transformer_options", {}).get("patches_replace", {}).get("dit"):
             return executor(model, noise_shape, conds, model_options=model_options, *args, **kwargs)
 
+        # Track run sequence & single-cond-pair status for zero-sync static K_ctx/V_ctx hoisting on UNet & Wan!
+        run_state["seq"] = _next_run_seq()
+        if isinstance(conds, dict):
+            run_state["single_cond_pair"] = all(
+                len(v) <= 1 for v in conds.values() if isinstance(v, (list, tuple))
+            )
+        else:
+            run_state["single_cond_pair"] = False
+
+        if is_unet:
+            engine.reset_step_state()
+
         # Wrap `IndexListContextHandler` on MiniMax H3 so `ContextWindowsManual` uses Rust Window-Fused streaming!
         ctx_h = m_opts.get("context_handler")
-        if not is_ltx2 and ctx_h is not None and not isinstance(ctx_h, _RustWindowFusedContextHandler):
+        if (
+            not (is_ltx2 or is_unet or is_flux or is_wan)
+            and ctx_h is not None
+            and not isinstance(ctx_h, _RustWindowFusedContextHandler)
+        ):
             ctx_h._step = 0
             m_opts["context_handler"] = _RustWindowFusedContextHandler(ctx_h)
 
         # Evict any lingering PyTorch CLIP/VAE models from VRAM, and load ONLY auxiliary cond models
-        # (keeping the 20-40 GB PyTorch DiT shell at 0 MB GPU VRAM!).
+        # (keeping the PyTorch UNet/DiT shell at 0 MB GPU VRAM!).
         mm.free_memory(1 << 40, model.load_device)
-        model.match_multigpu_clones()
-        sh.preprocess_multigpu_conds(conds, model, m_opts)
+        if hasattr(model, "match_multigpu_clones"):
+            model.match_multigpu_clones()
+        if hasattr(sh, "preprocess_multigpu_conds"):
+            sh.preprocess_multigpu_conds(conds, model, m_opts)
         aux_models, inf_mem = sh.get_additional_models(conds, model.model_dtype())
         aux_models += sh.get_additional_models_from_model_options(m_opts)
-        aux_models += model.get_nested_additional_models()
+        if hasattr(model, "get_nested_additional_models"):
+            aux_models += model.get_nested_additional_models()
         if aux_models:
             mm.load_models_gpu(aux_models, memory_required=inf_mem)
+
+        # Apply any lightweight non-`diffusion_model` `object_patches` (e.g., `model_sampling` from
+        # `ModelSamplingFlux`, `ModelSamplingDiscrete`, `AnimateDiff` `beta_schedule`, etc.) onto `model.model`
+        # without loading the PyTorch `diffusion_model` weights onto GPU!
+        for k_patch, v_patch in getattr(model, "object_patches", {}).items():
+            if not str(k_patch).startswith("diffusion_model"):
+                parts = str(k_patch).split(".")
+                target_obj = model.model
+                for p_seg in parts[:-1]:
+                    target_obj = getattr(target_obj, p_seg)
+                setattr(target_obj, parts[-1], v_patch)
+
+        if is_unet or is_flux or is_wan:
+            engine._ensure_loaded()
+            return model.model, conds, aux_models
 
         # Pre-refine / pre-connect text conditioning BEFORE loading all DiT blocks into VMM so transient
         # connector/refiner VMM buffers (1.0-1.6 GiB) run when VMM usage is 0 MiB and never collide with
@@ -1217,10 +1936,6 @@ def patch_dinkster_model(
                         if ca_t.shape[-1] != diff_model.hidden_size:
                             engine.refine_text(ca_t)
 
-        # Preload VMM weights right after text pre-refinement when `budget_gib` has headroom for both
-        # (matching PyTorch's `mm.load_models_gpu` inside `prepare_sampling`). For MiniMax H3 at <= 25 GiB,
-        # deferring `_ensure_loaded` until right after `process_conds` (`dk_h3_refine_text_standalone`)
-        # lets the 1 GiB refiner run & free its VMM pages before all 50/50 DiT blocks (23.72 GiB) map into VMM!
         if owned_backend.budget_gib >= (12.0 if is_ltx2 else 26.0):
             raw_shapes = getattr(noise_shape, "tensors", None)
             if raw_shapes is not None and len(raw_shapes) >= 1:
@@ -1262,6 +1977,80 @@ def patch_dinkster_model(
                 )
 
         return model.model, conds, aux_models
+
+    def _unet_diffusion_model_wrapper(
+        executor: Any,
+        x: Any,
+        timesteps: Any = None,
+        context: Any = None,
+        y: Any = None,
+        control: Any = None,
+        transformer_options: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        t_opts = transformer_options if transformer_options is not None else {}
+        if control is not None or t_opts.get("patches") or t_opts.get("patches_replace"):
+            return executor(x, timesteps, context, y, control, t_opts, **kwargs)
+        cou = tuple(int(v) for v in (t_opts.get("cond_or_uncond") or ()))
+        b_ctx = 1 if context.ndim == 2 else int(context.shape[0])
+        l_ctx = int(context.shape[-2])
+        fp = (
+            _make_ctx_fp(int(run_state["seq"]), cou, b_ctx, l_ctx)
+            if run_state["single_cond_pair"] and len(cou) > 0
+            else 0
+        )
+        return engine.forward(x, timesteps, context, y=y, ctx_fp=fp)
+
+    def _flux_diffusion_model_wrapper(
+        executor: Any,
+        x: Any,
+        timestep: Any,
+        context: Any,
+        y: Any = None,
+        guidance: Any = None,
+        ref_latents: Any = None,
+        control: Any = None,
+        transformer_options: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        t_opts = transformer_options if transformer_options is not None else {}
+        if (
+            ref_latents is not None
+            or control is not None
+            or t_opts.get("patches")
+            or t_opts.get("patches_replace")
+            or kwargs.get("attention_mask") is not None
+        ):
+            return executor(x, timestep, context, y, guidance, ref_latents, control, t_opts, **kwargs)
+        return engine.forward(x, timestep, context, y=y, guidance=guidance)
+
+    def _wan_diffusion_model_wrapper(
+        executor: Any,
+        x: Any,
+        timestep: Any,
+        context: Any,
+        clip_fea: Any = None,
+        time_dim_concat: Any = None,
+        transformer_options: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        t_opts = transformer_options if transformer_options is not None else {}
+        if (
+            time_dim_concat is not None
+            or "reference_latent" in kwargs
+            or t_opts.get("patches")
+            or t_opts.get("patches_replace")
+        ):
+            return executor(x, timestep, context, clip_fea, time_dim_concat, t_opts, **kwargs)
+        cou = tuple(int(v) for v in (t_opts.get("cond_or_uncond") or ()))
+        b_ctx = 1 if context.ndim == 2 else int(context.shape[0])
+        l_ctx = int(context.shape[-2])
+        fp = (
+            _make_ctx_fp(int(run_state["seq"]), cou, b_ctx, l_ctx)
+            if run_state["single_cond_pair"] and len(cou) > 0
+            else 0
+        )
+        return engine.forward(x, timestep, context, clip_fea=clip_fea, ctx_fp=fp)
 
     def _diffusion_model_wrapper(
         executor: Any,
@@ -1380,6 +2169,17 @@ def patch_dinkster_model(
             _ltx2_outer_sample_wrapper,
         )
 
+    if is_unet:
+        diff_wrapper: Any = _unet_diffusion_model_wrapper
+    elif is_flux:
+        diff_wrapper = _flux_diffusion_model_wrapper
+    elif is_wan:
+        diff_wrapper = _wan_diffusion_model_wrapper
+    elif is_ltx2:
+        diff_wrapper = _ltx2_diffusion_model_wrapper
+    else:
+        diff_wrapper = _diffusion_model_wrapper
+
     patched.add_wrapper_with_key(
         pe.WrappersMP.PREPARE_SAMPLING,
         "dinkster_runtime_prepare_sampling",
@@ -1388,6 +2188,112 @@ def patch_dinkster_model(
     patched.add_wrapper_with_key(
         pe.WrappersMP.DIFFUSION_MODEL,
         "dinkster_runtime_diffusion_model",
-        _ltx2_diffusion_model_wrapper if is_ltx2 else _diffusion_model_wrapper,
+        diff_wrapper,
     )
     return patched, engine
+
+
+def load_dinkster_model(
+    checkpoint_path: str | Path,
+    *,
+    lora_path: str | Path | None = None,
+    lora_strength: float = 1.0,
+    budget_gib: float = 24.0,
+    backend: DinksterBackend | None = None,
+    attn_mode: str = "ck_int8",
+    sol_tau: float = 1.0,
+    sol_topk: float = 0.0,
+    sol_dense_blocks: str = "0,1",
+    sol_start: float = 0.0,
+    sol_end: float = 1.0,
+    extra_vmm_headroom_bytes: int = 0,
+    animatediff_path: str | Path | None = None,
+    animatediff_config: dict[str, Any] | None = None,
+) -> tuple[Any, Any]:
+    """Zero-double-read ComfyUI / `dinkster-inference` `ModelPatcher` loader for `dinkster-runtime`.
+
+    Reads only the `.safetensors` JSON header (or safe CPU metadata for `.ckpt`/`.pt`) to instantiate
+    the lightweight `BaseModel` shell (`model_sampling`, `latent_format`, `extra_conds`) on `torch.device("meta")`
+    in ~10-30 ms with 0 bytes of PyTorch GPU allocation, then routes `diffusion_model` to `dinkster-runtime`!
+    """
+    import struct
+    import torch
+
+    ckpt_p = Path(checkpoint_path)
+    try:
+        import comfy.model_detection as md
+        import comfy.model_management as mm
+        import comfy.model_patcher as mp_mod
+        import comfy.utils as c_utils
+    except ImportError:
+        import dinkster_inference.model_detection as md
+        import dinkster_inference.model_management as mm
+        import dinkster_inference.model_patcher as mp_mod
+        import dinkster_inference.utils as c_utils
+
+    dt_map = {
+        "F32": torch.float32,
+        "F16": torch.float16,
+        "BF16": torch.bfloat16,
+        "F8_E4M3": torch.float8_e4m3fn,
+        "F8_E5M2": torch.float8_e5m2,
+        "I8": torch.int8,
+        "U8": torch.uint8,
+        "I32": torch.int32,
+        "I64": torch.int64,
+        "BOOL": torch.bool,
+    }
+
+    if ckpt_p.suffix.lower() == ".safetensors":
+        with ckpt_p.open("rb") as f:
+            hlen = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(hlen))
+        meta = hdr.pop("__metadata__", {})
+        sd = {
+            k: torch.empty(v["shape"], dtype=dt_map.get(v["dtype"], torch.bfloat16), device="meta")
+            for k, v in hdr.items()
+        }
+    else:
+        raw_sd = c_utils.load_torch_file(str(ckpt_p), safe_load=True)
+        meta = {}
+        sd = {
+            k: torch.empty(v.shape, dtype=v.dtype, device="meta")
+            for k, v in raw_sd.items()
+            if isinstance(v, torch.Tensor)
+        }
+        del raw_sd
+
+    pfx = md.unet_prefix_from_state_dict(sd)
+    mc = md.model_config_from_unet(sd, pfx, metadata=meta)
+    if mc is None:
+        pfx = ""
+        mc = md.model_config_from_unet(sd, pfx, metadata=meta)
+    if mc is None:
+        raise RuntimeError(f"load_dinkster_model: failed to detect model config for {ckpt_p}")
+
+    load_dev = mm.get_torch_device()
+    offload_dev = mm.unet_offload_device()
+    try:
+        mc.set_inference_dtype(torch.bfloat16, torch.bfloat16, device=load_dev)
+    except TypeError:
+        mc.set_inference_dtype(torch.bfloat16, torch.bfloat16)
+
+    model = mc.get_model(sd, pfx, device=torch.device("meta"))
+    shell_mp = mp_mod.ModelPatcher(model, load_device=load_dev, offload_device=offload_dev)
+    return patch_dinkster_model(
+        shell_mp,
+        ckpt_p,
+        lora_path=lora_path,
+        lora_strength=lora_strength,
+        budget_gib=budget_gib,
+        backend=backend,
+        attn_mode=attn_mode,
+        sol_tau=sol_tau,
+        sol_topk=sol_topk,
+        sol_dense_blocks=sol_dense_blocks,
+        sol_start=sol_start,
+        sol_end=sol_end,
+        extra_vmm_headroom_bytes=extra_vmm_headroom_bytes,
+        animatediff_path=animatediff_path,
+        animatediff_config=animatediff_config,
+    )

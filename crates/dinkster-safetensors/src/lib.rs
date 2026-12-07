@@ -1,9 +1,12 @@
-//! Zero-copy `.safetensors` mmap reader/writer + `<prefix>.comfy_quant` & LoRA parser.
+//! Zero-copy `.safetensors` & safe weights-only PyTorch `.ckpt`/`.pt`/`.pth` mmap reader/writer + `<prefix>.comfy_quant` & LoRA parser.
+
+mod ckpt;
 
 use anyhow::{bail, Context, Result};
 use dinkster_hal::DType;
 use half::{bf16, f16};
 use memmap2::{Mmap, MmapOptions};
+use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -56,12 +59,15 @@ pub enum QuantSpec {
     },
 }
 
+pub type WeightArchive = SafetensorsFile;
+
 pub struct SafetensorsFile {
     path: PathBuf,
     mmap: Mmap,
     header_offset: usize,
     metadata: HashMap<String, String>,
     tensors: HashMap<String, TensorMeta>,
+    owned_tensors: HashMap<String, Vec<u8>>,
 }
 
 impl SafetensorsFile {
@@ -70,8 +76,24 @@ impl SafetensorsFile {
         let file = File::open(&path).with_context(|| format!("Failed to open {}", path.display()))?;
         let mmap = unsafe { MmapOptions::new().map(&file)? };
         if mmap.len() < 8 {
-            bail!("Safetensors file too small: {}", path.display());
+            bail!("Weight archive file too small: {}", path.display());
         }
+
+        // Safe zero-code-execution PyTorch `.ckpt` / `.pt` / `.pth` ZIP archive detection (`PK\x03\x04`)
+        if mmap.len() >= 4 && mmap[0..4] == [0x50, 0x4b, 0x03, 0x04] {
+            let (tensors, owned_tensors) = ckpt::parse_pytorch_zip_ckpt(&path, &mmap)?;
+            let mut metadata = HashMap::new();
+            metadata.insert("__format__".to_string(), "pytorch_zip_ckpt".to_string());
+            return Ok(Self {
+                path,
+                mmap,
+                header_offset: 0,
+                metadata,
+                tensors,
+                owned_tensors,
+            });
+        }
+
         let hdr_len = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
         let header_offset = 8 + hdr_len;
         if mmap.len() < header_offset {
@@ -139,7 +161,12 @@ impl SafetensorsFile {
             header_offset,
             metadata,
             tensors,
+            owned_tensors: HashMap::new(),
         })
+    }
+
+    pub fn is_pytorch_ckpt(&self) -> bool {
+        self.metadata.get("__format__").map(String::as_str) == Some("pytorch_zip_ckpt")
     }
 
     pub fn metadata_str(&self, key: &str) -> Option<&str> {
@@ -165,44 +192,201 @@ impl SafetensorsFile {
     }
 
     pub fn bytes(&self, name: &str) -> Result<&[u8]> {
+        if let Some(owned) = self.owned_tensors.get(name) {
+            return Ok(owned.as_slice());
+        }
         let m = self.meta(name)?;
         Ok(&self.mmap[self.header_offset + m.data_start..self.header_offset + m.data_end])
     }
 
-    /// Reads any floating or integer tensor on CPU and converts to `Vec<f32>`.
+    /// Reads any floating or integer tensor on CPU and converts to `Vec<f32>` (unaligned-safe & Rayon-parallel for large tensors).
     pub fn read_f32_vec(&self, name: &str) -> Result<Vec<f32>> {
         let m = self.meta(name)?;
         let raw = self.bytes(name)?;
+        const PAR_MIN_BYTES: usize = 512 << 10;
         let out = match m.dtype {
-            DType::F32 => bytemuck::cast_slice::<u8, f32>(raw).to_vec(),
-            DType::F16 => bytemuck::cast_slice::<u8, f16>(raw)
-                .iter()
-                .map(|x| x.to_f32())
-                .collect(),
-            DType::BF16 => bytemuck::cast_slice::<u8, bf16>(raw)
-                .iter()
-                .map(|x| x.to_f32())
-                .collect(),
+            DType::F32 => {
+                let n = raw.len() / 4;
+                let mut dst = vec![0.0f32; n];
+                if raw.len() >= PAR_MIN_BYTES {
+                    dst.par_chunks_mut(65536)
+                        .zip(raw.par_chunks(65536 * 4))
+                        .for_each(|(d, s)| {
+                            for (o, c) in d.iter_mut().zip(s.chunks_exact(4)) {
+                                *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                            }
+                        });
+                } else {
+                    for (o, c) in dst.iter_mut().zip(raw.chunks_exact(4)) {
+                        *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    }
+                }
+                dst
+            }
+            DType::F16 => {
+                let n = raw.len() / 2;
+                let mut dst = vec![0.0f32; n];
+                if raw.len() >= PAR_MIN_BYTES {
+                    dst.par_chunks_mut(65536)
+                        .zip(raw.par_chunks(65536 * 2))
+                        .for_each(|(d, s)| {
+                            for (o, c) in d.iter_mut().zip(s.chunks_exact(2)) {
+                                *o = f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32();
+                            }
+                        });
+                } else {
+                    for (o, c) in dst.iter_mut().zip(raw.chunks_exact(2)) {
+                        *o = f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32();
+                    }
+                }
+                dst
+            }
+            DType::BF16 => {
+                let n = raw.len() / 2;
+                let mut dst = vec![0.0f32; n];
+                if raw.len() >= PAR_MIN_BYTES {
+                    dst.par_chunks_mut(65536)
+                        .zip(raw.par_chunks(65536 * 2))
+                        .for_each(|(d, s)| {
+                            for (o, c) in d.iter_mut().zip(s.chunks_exact(2)) {
+                                *o = bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32();
+                            }
+                        });
+                } else {
+                    for (o, c) in dst.iter_mut().zip(raw.chunks_exact(2)) {
+                        *o = bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32();
+                    }
+                }
+                dst
+            }
             DType::I8 => raw.iter().map(|&b| (b as i8) as f32).collect(),
             other => bail!("Cannot convert {name} ({other:?}) directly to f32 vec"),
         };
         Ok(out)
     }
 
+    pub fn bf16_byte_len(&self, name: &str) -> Result<usize> {
+        let m = self.meta(name)?;
+        let raw_len = self.bytes(name)?.len();
+        match m.dtype {
+            DType::BF16 | DType::F16 => Ok(raw_len),
+            DType::F32 => Ok(raw_len / 2),
+            other => bail!("Cannot convert {name} ({other:?}) to bf16"),
+        }
+    }
+
+    /// Writes `BF16` bytes directly into `dst` from the memory-mapped archive in one parallel Rayon pass
+    /// (`0` intermediate `Vec<u8>` heap allocations and `0` extra OS page faults for `F16`/`F32` checkpoints!).
+    pub fn write_bf16_into(&self, name: &str, dst: &mut [u8]) -> Result<()> {
+        let m = self.meta(name)?;
+        let raw = self.bytes(name)?;
+        const PAR_MIN_BYTES: usize = 256 << 10;
+        match m.dtype {
+            DType::BF16 => {
+                if dst.len() != raw.len() {
+                    bail!("write_bf16_into {name}: dst len {} != {}", dst.len(), raw.len());
+                }
+                if raw.len() >= PAR_MIN_BYTES {
+                    dst.par_chunks_mut(262144)
+                        .zip(raw.par_chunks(262144))
+                        .for_each(|(d, s)| d.copy_from_slice(s));
+                } else {
+                    dst.copy_from_slice(raw);
+                }
+                Ok(())
+            }
+            DType::F16 => {
+                if dst.len() != raw.len() {
+                    bail!("write_bf16_into {name}: dst len {} != {}", dst.len(), raw.len());
+                }
+                if raw.len() >= PAR_MIN_BYTES {
+                    dst.par_chunks_mut(131072)
+                        .zip(raw.par_chunks(131072))
+                        .for_each(|(d, s)| {
+                            for (dc, sc) in d.chunks_exact_mut(2).zip(s.chunks_exact(2)) {
+                                let hv = f16::from_bits(u16::from_le_bytes([sc[0], sc[1]]));
+                                dc.copy_from_slice(&bf16::from_f32(hv.to_f32()).to_bits().to_le_bytes());
+                            }
+                        });
+                } else {
+                    for (dc, sc) in dst.chunks_exact_mut(2).zip(raw.chunks_exact(2)) {
+                        let hv = f16::from_bits(u16::from_le_bytes([sc[0], sc[1]]));
+                        dc.copy_from_slice(&bf16::from_f32(hv.to_f32()).to_bits().to_le_bytes());
+                    }
+                }
+                Ok(())
+            }
+            DType::F32 => {
+                let n = raw.len() / 4;
+                if dst.len() != n * 2 {
+                    bail!("write_bf16_into {name}: dst len {} != {}", dst.len(), n * 2);
+                }
+                if raw.len() >= PAR_MIN_BYTES {
+                    dst.par_chunks_mut(65536 * 2)
+                        .zip(raw.par_chunks(65536 * 4))
+                        .for_each(|(d, s)| {
+                            for (dc, sc) in d.chunks_exact_mut(2).zip(s.chunks_exact(4)) {
+                                let fv = f32::from_le_bytes([sc[0], sc[1], sc[2], sc[3]]);
+                                dc.copy_from_slice(&bf16::from_f32(fv).to_bits().to_le_bytes());
+                            }
+                        });
+                } else {
+                    for (dc, sc) in dst.chunks_exact_mut(2).zip(raw.chunks_exact(4)) {
+                        let fv = f32::from_le_bytes([sc[0], sc[1], sc[2], sc[3]]);
+                        dc.copy_from_slice(&bf16::from_f32(fv).to_bits().to_le_bytes());
+                    }
+                }
+                Ok(())
+            }
+            other => bail!("Cannot convert {name} ({other:?}) to bf16"),
+        }
+    }
+
     pub fn read_bf16_bytes(&self, name: &str) -> Result<std::borrow::Cow<'_, [u8]>> {
         let m = self.meta(name)?;
         let raw = self.bytes(name)?;
+        const PAR_MIN_BYTES: usize = 512 << 10;
         match m.dtype {
             DType::BF16 => Ok(std::borrow::Cow::Borrowed(raw)),
             DType::F32 => {
-                let f = bytemuck::cast_slice::<u8, f32>(raw);
-                let b: Vec<bf16> = f.iter().map(|&x| bf16::from_f32(x)).collect();
-                Ok(std::borrow::Cow::Owned(bytemuck::cast_slice(&b).to_vec()))
+                let n = raw.len() / 4;
+                let mut out = vec![0u8; n * 2];
+                if raw.len() >= PAR_MIN_BYTES {
+                    out.par_chunks_mut(65536 * 2)
+                        .zip(raw.par_chunks(65536 * 4))
+                        .for_each(|(d, s)| {
+                            for (dc, sc) in d.chunks_exact_mut(2).zip(s.chunks_exact(4)) {
+                                let fv = f32::from_le_bytes([sc[0], sc[1], sc[2], sc[3]]);
+                                dc.copy_from_slice(&bf16::from_f32(fv).to_bits().to_le_bytes());
+                            }
+                        });
+                } else {
+                    for (dc, sc) in out.chunks_exact_mut(2).zip(raw.chunks_exact(4)) {
+                        let fv = f32::from_le_bytes([sc[0], sc[1], sc[2], sc[3]]);
+                        dc.copy_from_slice(&bf16::from_f32(fv).to_bits().to_le_bytes());
+                    }
+                }
+                Ok(std::borrow::Cow::Owned(out))
             }
             DType::F16 => {
-                let f = bytemuck::cast_slice::<u8, f16>(raw);
-                let b: Vec<bf16> = f.iter().map(|x| bf16::from_f32(x.to_f32())).collect();
-                Ok(std::borrow::Cow::Owned(bytemuck::cast_slice(&b).to_vec()))
+                let n = raw.len() / 2;
+                let mut out = vec![0u8; n * 2];
+                if raw.len() >= PAR_MIN_BYTES {
+                    out.par_chunks_mut(65536 * 2)
+                        .zip(raw.par_chunks(65536 * 2))
+                        .for_each(|(d, s)| {
+                            for (dc, sc) in d.chunks_exact_mut(2).zip(s.chunks_exact(2)) {
+                                let hv = f16::from_bits(u16::from_le_bytes([sc[0], sc[1]]));
+                                dc.copy_from_slice(&bf16::from_f32(hv.to_f32()).to_bits().to_le_bytes());
+                            }
+                        });
+                } else {
+                    for (dc, sc) in out.chunks_exact_mut(2).zip(raw.chunks_exact(2)) {
+                        let hv = f16::from_bits(u16::from_le_bytes([sc[0], sc[1]]));
+                        dc.copy_from_slice(&bf16::from_f32(hv.to_f32()).to_bits().to_le_bytes());
+                    }
+                }
+                Ok(std::borrow::Cow::Owned(out))
             }
             other => bail!("Cannot convert {name} ({other:?}) to bf16"),
         }
@@ -211,17 +395,48 @@ impl SafetensorsFile {
     pub fn read_f16_bytes(&self, name: &str) -> Result<std::borrow::Cow<'_, [u8]>> {
         let m = self.meta(name)?;
         let raw = self.bytes(name)?;
+        const PAR_MIN_BYTES: usize = 512 << 10;
         match m.dtype {
             DType::F16 => Ok(std::borrow::Cow::Borrowed(raw)),
             DType::F32 => {
-                let f = bytemuck::cast_slice::<u8, f32>(raw);
-                let h: Vec<f16> = f.iter().map(|&x| f16::from_f32(x)).collect();
-                Ok(std::borrow::Cow::Owned(bytemuck::cast_slice(&h).to_vec()))
+                let n = raw.len() / 4;
+                let mut out = vec![0u8; n * 2];
+                if raw.len() >= PAR_MIN_BYTES {
+                    out.par_chunks_mut(65536 * 2)
+                        .zip(raw.par_chunks(65536 * 4))
+                        .for_each(|(d, s)| {
+                            for (dc, sc) in d.chunks_exact_mut(2).zip(s.chunks_exact(4)) {
+                                let fv = f32::from_le_bytes([sc[0], sc[1], sc[2], sc[3]]);
+                                dc.copy_from_slice(&f16::from_f32(fv).to_bits().to_le_bytes());
+                            }
+                        });
+                } else {
+                    for (dc, sc) in out.chunks_exact_mut(2).zip(raw.chunks_exact(4)) {
+                        let fv = f32::from_le_bytes([sc[0], sc[1], sc[2], sc[3]]);
+                        dc.copy_from_slice(&f16::from_f32(fv).to_bits().to_le_bytes());
+                    }
+                }
+                Ok(std::borrow::Cow::Owned(out))
             }
             DType::BF16 => {
-                let b = bytemuck::cast_slice::<u8, bf16>(raw);
-                let h: Vec<f16> = b.iter().map(|x| f16::from_f32(x.to_f32())).collect();
-                Ok(std::borrow::Cow::Owned(bytemuck::cast_slice(&h).to_vec()))
+                let n = raw.len() / 2;
+                let mut out = vec![0u8; n * 2];
+                if raw.len() >= PAR_MIN_BYTES {
+                    out.par_chunks_mut(65536 * 2)
+                        .zip(raw.par_chunks(65536 * 2))
+                        .for_each(|(d, s)| {
+                            for (dc, sc) in d.chunks_exact_mut(2).zip(s.chunks_exact(2)) {
+                                let bv = bf16::from_bits(u16::from_le_bytes([sc[0], sc[1]]));
+                                dc.copy_from_slice(&f16::from_f32(bv.to_f32()).to_bits().to_le_bytes());
+                            }
+                        });
+                } else {
+                    for (dc, sc) in out.chunks_exact_mut(2).zip(raw.chunks_exact(2)) {
+                        let bv = bf16::from_bits(u16::from_le_bytes([sc[0], sc[1]]));
+                        dc.copy_from_slice(&f16::from_f32(bv.to_f32()).to_bits().to_le_bytes());
+                    }
+                }
+                Ok(std::borrow::Cow::Owned(out))
             }
             other => bail!("Cannot convert {name} ({other:?}) to f16"),
         }
@@ -229,7 +444,10 @@ impl SafetensorsFile {
 
     pub fn read_i64_vec(&self, name: &str) -> Result<Vec<i64>> {
         let raw = self.bytes(name)?;
-        Ok(bytemuck::cast_slice::<u8, i64>(raw).to_vec())
+        Ok(raw
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .collect())
     }
 
     pub fn module_quant_spec(&self, prefix: &str) -> Result<QuantSpec> {
@@ -383,4 +601,137 @@ pub fn deterministic_layer_seed(key: &str) -> u64 {
         }
     }
     (crc ^ 0xFFFF_FFFF) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_minimal_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let lh_off = out.len() as u32;
+            let nb = name.as_bytes();
+            let sz = data.len() as u32;
+            // Local file header
+            out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // method 0 = STORED
+            out.extend_from_slice(&0u16.to_le_bytes()); // mtime
+            out.extend_from_slice(&0u16.to_le_bytes()); // mdate
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc32
+            out.extend_from_slice(&sz.to_le_bytes()); // comp_size
+            out.extend_from_slice(&sz.to_le_bytes()); // uncomp_size
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra_len
+            out.extend_from_slice(nb);
+            out.extend_from_slice(data);
+
+            // Central directory header
+            cd.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // STORED
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&sz.to_le_bytes());
+            cd.extend_from_slice(&sz.to_le_bytes());
+            cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // extra
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk
+            cd.extend_from_slice(&0u16.to_le_bytes()); // iattr
+            cd.extend_from_slice(&0u32.to_le_bytes()); // eattr
+            cd.extend_from_slice(&lh_off.to_le_bytes());
+            cd.extend_from_slice(nb);
+        }
+        let cd_off = out.len() as u32;
+        let cd_sz = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        // EOCD
+        out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_sz.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn test_safe_pytorch_ckpt_zip_roundtrip_and_real_files() {
+        // Synthetic protocol-2 pickle: {"state_dict": {"layer.weight": _rebuild_tensor_v2(FloatStorage("0", 6), 0, (2, 3), (3, 1), False, {})}}
+        let mut pkl = Vec::new();
+        pkl.extend_from_slice(&[0x80, 0x02, 0x7d]); // PROTO 2, EMPTY_DICT
+        pkl.extend_from_slice(&[0x8c, 0x0a]);
+        pkl.extend_from_slice(b"state_dict");
+        pkl.push(0x7d); // inner EMPTY_DICT
+        pkl.extend_from_slice(&[0x8c, 0x0c]);
+        pkl.extend_from_slice(b"layer.weight");
+        pkl.push(0x63);
+        pkl.extend_from_slice(b"torch._utils\n_rebuild_tensor_v2\n");
+        pkl.push(0x28); // MARK for _rebuild_tensor_v2 args
+        pkl.push(0x28); // MARK for storage tuple
+        pkl.extend_from_slice(&[0x8c, 0x07]);
+        pkl.extend_from_slice(b"storage");
+        pkl.push(0x63);
+        pkl.extend_from_slice(b"torch\nFloatStorage\n");
+        pkl.extend_from_slice(&[0x8c, 0x01, b'0']);
+        pkl.extend_from_slice(&[0x8c, 0x03, b'c', b'p', b'u']);
+        pkl.extend_from_slice(&[0x4b, 6]); // numel = 6
+        pkl.extend_from_slice(&[0x74, 0x51]); // TUPLE, BINPERSID
+        pkl.extend_from_slice(&[0x4b, 0]); // offset = 0
+        pkl.extend_from_slice(&[0x4b, 2, 0x4b, 3, 0x86]); // shape (2, 3)
+        pkl.extend_from_slice(&[0x4b, 3, 0x4b, 1, 0x86]); // stride (3, 1)
+        pkl.push(0x89); // NEWFALSE
+        pkl.push(0x7d); // EMPTY_DICT
+        pkl.extend_from_slice(&[0x74, 0x52]); // TUPLE, REDUCE -> Tensor
+        pkl.push(0x73); // SETITEM on inner dict
+        pkl.push(0x73); // SETITEM on outer dict
+        pkl.push(0x2e); // STOP
+
+        let vals = [1.5f32, -2.25, 3.0, 4.125, -5.5, 6.75];
+        let mut raw_f32 = Vec::with_capacity(24);
+        for v in vals {
+            raw_f32.extend_from_slice(&v.to_le_bytes());
+        }
+        // Use an odd-length filename ("a/data/0", 8 bytes -> 30+8=38 mod 4 == 2!) to test unaligned f32 mmap reads!
+        let zip_bytes = build_minimal_stored_zip(&[("a/data.pkl", &pkl), ("a/data/0", &raw_f32)]);
+        let tmp = std::env::temp_dir().join(format!("dinkster_ckpt_test_{}.ckpt", std::process::id()));
+        std::fs::write(&tmp, &zip_bytes).unwrap();
+
+        let st = SafetensorsFile::open(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(st.is_pytorch_ckpt());
+        assert!(st.contains("layer.weight"));
+        assert_eq!(st.meta("layer.weight").unwrap().shape, vec![2, 3]);
+        assert_eq!(st.read_f32_vec("layer.weight").unwrap(), vals);
+
+        // If local `.ckpt` / `.pth` / `.pt` files exist, verify zero-copy parsing on real checkpoints!
+        for real_p in [
+            "/home/kosin/Dinkster/Models/checkpoints/Anything-V3.0-pruned.ckpt",
+            "/home/kosin/Dinkster/Models/animatediff_models/ComfyUIOld/mm_sd_v15_v2.ckpt",
+            "/home/kosin/Dinkster/Models/animatediff_models/ComfyUIOld/v3_sd15_mm.ckpt",
+            "/home/kosin/Dinkster/Models/animatediff_models/ComfyUIOld/mm_sdxl_v10_beta.ckpt",
+            "/home/kosin/Dinkster/Models/animatediff_models/ComfyUIOld/hotshotxl_mm_v1.pth",
+            "/home/kosin/Dinkster/Models/vae/final-pruned.vae.pt",
+        ] {
+            let p = Path::new(real_p);
+            if p.exists() {
+                let arch = SafetensorsFile::open(p).unwrap();
+                assert!(arch.is_pytorch_ckpt());
+                let count = arch.tensor_names().count();
+                assert!(count > 50, "expected >50 tensors in {real_p}, got {count}");
+                let first_key = arch.tensor_names().next().unwrap().to_string();
+                let v = arch.read_f32_vec(&first_key).unwrap();
+                assert!(!v.is_empty() && v[0].is_finite(), "non-finite value in {real_p}:{first_key}");
+            }
+        }
+    }
 }

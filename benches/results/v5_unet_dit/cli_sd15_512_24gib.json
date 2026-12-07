@@ -1,0 +1,16 @@
+{
+  "budget_gib": 24.0,
+  "eff_batch_n": 2,
+  "engine": "dinkster-runtime",
+  "family": "unet",
+  "lat_h": 64,
+  "lat_w": 64,
+  "load_s": 0.8847,
+  "overall_peak_nvml_delta_mib": 3122.06,
+  "peak_vmm_mib": 3344.06,
+  "status": "ok",
+  "steps": 20,
+  "total_denoise_s": 0.4368,
+  "vae_decode_ms": 32.9146,
+  "warm_step_ms": 12.9554
+}

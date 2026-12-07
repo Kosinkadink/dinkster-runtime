@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <mma.h>
 #include <cmath>
 #include <cstdint>
 #include <algorithm>
@@ -40,6 +42,221 @@ inline int choose_splitkv_splits(int batch_nheads_mblocks, int max_k_blocks, int
         }
     }
     return 1;
+}
+
+template<int D_PAD, int S_PAD, int NWARPS>
+struct __align__(16) ShortSeqWarpSmem {
+    union {
+        __nv_bfloat16 q[S_PAD * D_PAD];
+        float s[S_PAD * S_PAD];
+    } u;
+    __nv_bfloat16 b[S_PAD * D_PAD];
+    __nv_bfloat16 p[S_PAD * S_PAD];
+};
+
+template<int D_PAD, int S_PAD, int NWARPS>
+__global__ void __launch_bounds__(NWARPS * 32) fa2_short_seq_wmma_bf16_kernel(
+    const __nv_bfloat16* __restrict__ q,
+    int64_t q_stride_b,
+    int64_t q_stride_s,
+    int64_t q_stride_h,
+    const __nv_bfloat16* __restrict__ k,
+    int64_t k_stride_b,
+    int64_t k_stride_s,
+    int64_t k_stride_h,
+    const __nv_bfloat16* __restrict__ v,
+    int64_t v_stride_b,
+    int64_t v_stride_s,
+    int64_t v_stride_h,
+    __nv_bfloat16* __restrict__ out,
+    int64_t o_stride_b,
+    int64_t o_stride_s,
+    int64_t o_stride_h,
+    int b,
+    int sq,
+    int skv,
+    int hq,
+    int h_h_k_ratio,
+    int head_dim,
+    float scale
+) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    using namespace nvcuda;
+    __shared__ ShortSeqWarpSmem<D_PAD, S_PAD, NWARPS> smem[NWARPS];
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int64_t head_idx = int64_t(blockIdx.x) * NWARPS + warp_id;
+    if (head_idx >= int64_t(b) * int64_t(hq)) {
+        return;
+    }
+
+    auto& ws = smem[warp_id];
+    const int bidb = int(head_idx / hq);
+    const int bidh = int(head_idx - int64_t(bidb) * hq);
+    const int bidh_kv = bidh / h_h_k_ratio;
+
+    const __nv_bfloat16* gQ = q + int64_t(bidb) * q_stride_b + int64_t(bidh) * q_stride_h;
+    const __nv_bfloat16* gK = k + int64_t(bidb) * k_stride_b + int64_t(bidh_kv) * k_stride_h;
+    const __nv_bfloat16* gV = v + int64_t(bidb) * v_stride_b + int64_t(bidh_kv) * v_stride_h;
+    __nv_bfloat16* gO = out + int64_t(bidb) * o_stride_b + int64_t(bidh) * o_stride_h;
+
+    const __nv_bfloat16 zero_bf16 = __float2bfloat16(0.0f);
+    for (int idx = lane; idx < S_PAD * D_PAD; idx += 32) {
+        const int r = idx / D_PAD;
+        const int c = idx - r * D_PAD;
+        ws.u.q[idx] = (r < sq && c < head_dim) ? gQ[int64_t(r) * q_stride_s + c] : zero_bf16;
+        ws.b[idx]   = (r < skv && c < head_dim) ? gK[int64_t(r) * k_stride_s + c] : zero_bf16;
+    }
+    __syncwarp();
+
+    constexpr int M_TILES = S_PAD / 16;
+    constexpr int N_TILES = S_PAD / 16;
+    constexpr int K_TILES = D_PAD / 16;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_s[M_TILES][N_TILES];
+    #pragma unroll
+    for (int mi = 0; mi < M_TILES; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < N_TILES; ++ni) {
+            wmma::fill_fragment(acc_s[mi][ni], 0.0f);
+        }
+    }
+
+    #pragma unroll
+    for (int kd = 0; kd < K_TILES; ++kd) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> frag_q[M_TILES];
+        #pragma unroll
+        for (int mi = 0; mi < M_TILES; ++mi) {
+            wmma::load_matrix_sync(frag_q[mi], ws.u.q + (mi * 16) * D_PAD + kd * 16, D_PAD);
+        }
+        #pragma unroll
+        for (int ni = 0; ni < N_TILES; ++ni) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> frag_kt;
+            wmma::load_matrix_sync(frag_kt, ws.b + (ni * 16) * D_PAD + kd * 16, D_PAD);
+            #pragma unroll
+            for (int mi = 0; mi < M_TILES; ++mi) {
+                wmma::mma_sync(acc_s[mi][ni], frag_q[mi], frag_kt, acc_s[mi][ni]);
+            }
+        }
+    }
+    __syncwarp();
+
+    #pragma unroll
+    for (int mi = 0; mi < M_TILES; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < N_TILES; ++ni) {
+            wmma::store_matrix_sync(ws.u.s + (mi * 16) * S_PAD + ni * 16, acc_s[mi][ni], S_PAD, wmma::mem_row_major);
+        }
+    }
+    for (int idx = lane; idx < S_PAD * D_PAD; idx += 32) {
+        const int r = idx / D_PAD;
+        const int c = idx - r * D_PAD;
+        ws.b[idx] = (r < skv && c < head_dim) ? gV[int64_t(r) * v_stride_s + c] : zero_bf16;
+    }
+    __syncwarp();
+
+    constexpr int HALF_COLS = S_PAD / 2;
+    const int sub = lane & 1;
+    #pragma unroll
+    for (int r_base = 0; r_base < S_PAD; r_base += 16) {
+        const int r = r_base + (lane >> 1);
+        float vals[HALF_COLS];
+        float m_local = -INFINITY;
+        #pragma unroll
+        for (int j = 0; j < HALF_COLS; ++j) {
+            const int c = sub * HALF_COLS + j;
+            const float v_raw = (r < sq && c < skv) ? (ws.u.s[r * S_PAD + c] * scale) : -INFINITY;
+            vals[j] = v_raw;
+            m_local = fmaxf(m_local, v_raw);
+        }
+        const float m_row = fmaxf(m_local, __shfl_xor_sync(0xffffffff, m_local, 1));
+        float sum_local = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < HALF_COLS; ++j) {
+            const int c = sub * HALF_COLS + j;
+            const float e_val = (r < sq && c < skv) ? __expf(vals[j] - m_row) : 0.0f;
+            vals[j] = e_val;
+            sum_local += e_val;
+        }
+        const float sum_row = sum_local + __shfl_xor_sync(0xffffffff, sum_local, 1);
+        const float inv_sum = (sum_row > 0.0f) ? (1.0f / sum_row) : 0.0f;
+        #pragma unroll
+        for (int j = 0; j < HALF_COLS; ++j) {
+            const int c = sub * HALF_COLS + j;
+            ws.p[r * S_PAD + c] = (r < sq) ? __float2bfloat16(vals[j] * inv_sum) : zero_bf16;
+        }
+    }
+    __syncwarp();
+
+    for (int mi = 0; mi < M_TILES; ++mi) {
+        if (mi * 16 >= sq) {
+            break;
+        }
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> frag_p[N_TILES];
+        #pragma unroll
+        for (int ni = 0; ni < N_TILES; ++ni) {
+            wmma::load_matrix_sync(frag_p[ni], ws.p + (mi * 16) * S_PAD + ni * 16, S_PAD);
+        }
+        for (int di = 0; di < K_TILES; ++di) {
+            if (di * 16 >= head_dim) {
+                break;
+            }
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_o;
+            wmma::fill_fragment(acc_o, 0.0f);
+            #pragma unroll
+            for (int ni = 0; ni < N_TILES; ++ni) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> frag_v;
+                wmma::load_matrix_sync(frag_v, ws.b + (ni * 16) * D_PAD + di * 16, D_PAD);
+                wmma::mma_sync(acc_o, frag_p[ni], frag_v, acc_o);
+            }
+            wmma::store_matrix_sync(ws.u.s, acc_o, 16, wmma::mem_row_major);
+            __syncwarp();
+            for (int idx = lane; idx < 256; idx += 32) {
+                const int r = idx >> 4;
+                const int c = idx & 15;
+                const int gr = mi * 16 + r;
+                const int gc = di * 16 + c;
+                if (gr < sq && gc < head_dim) {
+                    gO[int64_t(gr) * o_stride_s + gc] = __float2bfloat16(ws.u.s[idx]);
+                }
+            }
+            __syncwarp();
+        }
+    }
+#endif
+}
+
+template<int D_PAD>
+inline void launch_short_seq_bf16_by_s(
+    const void* q, int64_t q_stride_b, int64_t q_stride_s, int64_t q_stride_h,
+    const void* k, int64_t k_stride_b, int64_t k_stride_s, int64_t k_stride_h,
+    const void* v, int64_t v_stride_b, int64_t v_stride_s, int64_t v_stride_h,
+    void* out, int64_t o_stride_b, int64_t o_stride_s, int64_t o_stride_h,
+    int b, int sq, int skv, int hq, int h_h_k_ratio, int head_dim, float scale, cudaStream_t stream
+) {
+    const int64_t total_heads = int64_t(b) * int64_t(hq);
+    if (sq <= 16 && skv <= 16) {
+        constexpr int NWARPS = 4;
+        const unsigned int blocks = static_cast<unsigned int>((total_heads + NWARPS - 1) / NWARPS);
+        fa2_short_seq_wmma_bf16_kernel<D_PAD, 16, NWARPS><<<blocks, NWARPS * 32, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(q), q_stride_b, q_stride_s, q_stride_h,
+            reinterpret_cast<const __nv_bfloat16*>(k), k_stride_b, k_stride_s, k_stride_h,
+            reinterpret_cast<const __nv_bfloat16*>(v), v_stride_b, v_stride_s, v_stride_h,
+            reinterpret_cast<__nv_bfloat16*>(out), o_stride_b, o_stride_s, o_stride_h,
+            b, sq, skv, hq, h_h_k_ratio, head_dim, scale
+        );
+    } else {
+        constexpr int NWARPS = 2;
+        const unsigned int blocks = static_cast<unsigned int>((total_heads + NWARPS - 1) / NWARPS);
+        fa2_short_seq_wmma_bf16_kernel<D_PAD, 32, NWARPS><<<blocks, NWARPS * 32, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(q), q_stride_b, q_stride_s, q_stride_h,
+            reinterpret_cast<const __nv_bfloat16*>(k), k_stride_b, k_stride_s, k_stride_h,
+            reinterpret_cast<const __nv_bfloat16*>(v), v_stride_b, v_stride_s, v_stride_h,
+            reinterpret_cast<__nv_bfloat16*>(out), o_stride_b, o_stride_s, o_stride_h,
+            b, sq, skv, hq, h_h_k_ratio, head_dim, scale
+        );
+    }
 }
 
 } // namespace
@@ -85,7 +302,7 @@ bool dk_fa2_fwd(
     void* stream
 ) {
 #ifdef COMFY_HAVE_CUTLASS
-    if ((head_dim != 64 && head_dim != 128) || b <= 0 || sq <= 0 || skv <= 0 || hq <= 0 || hkv <= 0 || (hq % hkv) != 0) {
+    if (head_dim <= 0 || head_dim > 192 || (head_dim % 8) != 0 || b <= 0 || sq <= 0 || skv <= 0 || hq <= 0 || hkv <= 0 || (hq % hkv) != 0) {
         return false;
     }
     auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
@@ -94,12 +311,60 @@ bool dk_fa2_fwd(
         return false;
     }
 
+    // Fast 1-warp-per-head Tensor Core WMMA path for short-sequence batched attention
+    // (e.g. AnimateDiff 16/24/32-frame temporal attention where 128x128 FA2 tiles waste 98%+ compute!).
+    if (is_bf16 != 0 && is_causal == 0 && sq <= 32 && skv <= 32 && head_dim <= 160 && (int64_t(b) * int64_t(hq)) >= 64) {
+        const float scale = 1.0f / std::sqrt(float(head_dim));
+        const int ratio = hq / hkv;
+        cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+        if (head_dim <= 48) {
+            launch_short_seq_bf16_by_s<48>(
+                q, q_stride_b, q_stride_s, q_stride_h,
+                k, k_stride_b, k_stride_s, k_stride_h,
+                v, v_stride_b, v_stride_s, v_stride_h,
+                out, o_stride_b, o_stride_s, o_stride_h,
+                b, sq, skv, hq, ratio, head_dim, scale, cu_stream
+            );
+        } else if (head_dim <= 64) {
+            launch_short_seq_bf16_by_s<64>(
+                q, q_stride_b, q_stride_s, q_stride_h,
+                k, k_stride_b, k_stride_s, k_stride_h,
+                v, v_stride_b, v_stride_s, v_stride_h,
+                out, o_stride_b, o_stride_s, o_stride_h,
+                b, sq, skv, hq, ratio, head_dim, scale, cu_stream
+            );
+        } else if (head_dim <= 80) {
+            launch_short_seq_bf16_by_s<80>(
+                q, q_stride_b, q_stride_s, q_stride_h,
+                k, k_stride_b, k_stride_s, k_stride_h,
+                v, v_stride_b, v_stride_s, v_stride_h,
+                out, o_stride_b, o_stride_s, o_stride_h,
+                b, sq, skv, hq, ratio, head_dim, scale, cu_stream
+            );
+        } else if (head_dim <= 128) {
+            launch_short_seq_bf16_by_s<128>(
+                q, q_stride_b, q_stride_s, q_stride_h,
+                k, k_stride_b, k_stride_s, k_stride_h,
+                v, v_stride_b, v_stride_s, v_stride_h,
+                out, o_stride_b, o_stride_s, o_stride_h,
+                b, sq, skv, hq, ratio, head_dim, scale, cu_stream
+            );
+        } else {
+            launch_short_seq_bf16_by_s<160>(
+                q, q_stride_b, q_stride_s, q_stride_h,
+                k, k_stride_b, k_stride_s, k_stride_h,
+                v, v_stride_b, v_stride_s, v_stride_h,
+                out, o_stride_b, o_stride_s, o_stride_h,
+                b, sq, skv, hq, ratio, head_dim, scale, cu_stream
+            );
+        }
+        return true;
+    }
+
+    const int d_rounded = (head_dim <= 64) ? 64 : ((head_dim <= 96) ? 96 : ((head_dim <= 128) ? 128 : 192));
+
     dk_fa2::Flash_fwd_params params = {};
     params.is_bf16 = (is_bf16 != 0);
-    params.q_ptr = const_cast<void*>(q);
-    params.k_ptr = const_cast<void*>(k);
-    params.v_ptr = const_cast<void*>(v);
-    params.o_ptr = out;
 
     params.q_batch_stride = q_stride_b;
     params.q_row_stride = q_stride_s;
@@ -117,7 +382,6 @@ bool dk_fa2_fwd(
     params.o_row_stride = o_stride_s;
     params.o_head_stride = o_stride_h;
 
-    params.b = b;
     params.h = hq;
     params.h_k = hkv;
     params.h_h_k_ratio = hq / hkv;
@@ -126,7 +390,7 @@ bool dk_fa2_fwd(
     params.seqlen_q_rounded = round_up_mult(sq, 128);
     params.seqlen_k_rounded = round_up_mult(skv, 128);
     params.d = head_dim;
-    params.d_rounded = head_dim;
+    params.d_rounded = d_rounded;
 
     const float scale = 1.0f / std::sqrt(float(head_dim));
     params.scale_softmax = scale;
@@ -145,39 +409,81 @@ bool dk_fa2_fwd(
     params.num_splits = 1;
 
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
-    if (head_dim == 64) {
-        if (params.is_bf16) {
-            if (params.is_causal) {
-                dk_fa2::run_mha_fwd_<cutlass::bfloat16_t, 64, true>(params, cu_stream);
+    // Chunk batch dimension by <= 32768 so CUDA gridDim.y (max 65535) never overflows
+    // on high-res temporal attention (e.g. AnimateDiff B_cfg * H * W > 65535).
+    constexpr int kMaxGridBatch = 32768;
+    const uint8_t* q_bytes = reinterpret_cast<const uint8_t*>(q);
+    const uint8_t* k_bytes = reinterpret_cast<const uint8_t*>(k);
+    const uint8_t* v_bytes = reinterpret_cast<const uint8_t*>(v);
+    uint8_t* o_bytes = reinterpret_cast<uint8_t*>(out);
+    for (int b0 = 0; b0 < b; b0 += kMaxGridBatch) {
+        const int cur_b = std::min(kMaxGridBatch, b - b0);
+        params.b = cur_b;
+        params.q_ptr = const_cast<uint8_t*>(q_bytes + int64_t(b0) * q_stride_b * 2);
+        params.k_ptr = const_cast<uint8_t*>(k_bytes + int64_t(b0) * k_stride_b * 2);
+        params.v_ptr = const_cast<uint8_t*>(v_bytes + int64_t(b0) * v_stride_b * 2);
+        params.o_ptr = o_bytes + int64_t(b0) * o_stride_b * 2;
+        if (d_rounded == 64) {
+            if (params.is_bf16) {
+                if (params.is_causal) {
+                    dk_fa2::run_mha_fwd_<cutlass::bfloat16_t, 64, true>(params, cu_stream);
+                } else {
+                    dk_fa2::run_mha_fwd_<cutlass::bfloat16_t, 64, false>(params, cu_stream);
+                }
             } else {
-                dk_fa2::run_mha_fwd_<cutlass::bfloat16_t, 64, false>(params, cu_stream);
+                if (params.is_causal) {
+                    dk_fa2::run_mha_fwd_<cutlass::half_t, 64, true>(params, cu_stream);
+                } else {
+                    dk_fa2::run_mha_fwd_<cutlass::half_t, 64, false>(params, cu_stream);
+                }
+            }
+        } else if (d_rounded == 96) {
+            if (params.is_bf16) {
+                if (params.is_causal) {
+                    dk_fa2::run_mha_fwd_<cutlass::bfloat16_t, 96, true>(params, cu_stream);
+                } else {
+                    dk_fa2::run_mha_fwd_<cutlass::bfloat16_t, 96, false>(params, cu_stream);
+                }
+            } else {
+                if (params.is_causal) {
+                    dk_fa2::run_mha_fwd_<cutlass::half_t, 96, true>(params, cu_stream);
+                } else {
+                    dk_fa2::run_mha_fwd_<cutlass::half_t, 96, false>(params, cu_stream);
+                }
+            }
+        } else if (d_rounded == 128) {
+            if (params.is_bf16) {
+                if (params.is_causal) {
+                    dk_fa2::run_mha_fwd_<cutlass::bfloat16_t, 128, true>(params, cu_stream);
+                } else {
+                    dk_fa2::run_mha_fwd_<cutlass::bfloat16_t, 128, false>(params, cu_stream);
+                }
+            } else {
+                if (params.is_causal) {
+                    dk_fa2::run_mha_fwd_<cutlass::half_t, 128, true>(params, cu_stream);
+                } else {
+                    dk_fa2::run_mha_fwd_<cutlass::half_t, 128, false>(params, cu_stream);
+                }
+            }
+        } else if (d_rounded == 192) {
+            if (params.is_bf16) {
+                if (params.is_causal) {
+                    dk_fa2::run_mha_fwd_<cutlass::bfloat16_t, 192, true>(params, cu_stream);
+                } else {
+                    dk_fa2::run_mha_fwd_<cutlass::bfloat16_t, 192, false>(params, cu_stream);
+                }
+            } else {
+                if (params.is_causal) {
+                    dk_fa2::run_mha_fwd_<cutlass::half_t, 192, true>(params, cu_stream);
+                } else {
+                    dk_fa2::run_mha_fwd_<cutlass::half_t, 192, false>(params, cu_stream);
+                }
             }
         } else {
-            if (params.is_causal) {
-                dk_fa2::run_mha_fwd_<cutlass::half_t, 64, true>(params, cu_stream);
-            } else {
-                dk_fa2::run_mha_fwd_<cutlass::half_t, 64, false>(params, cu_stream);
-            }
+            return false;
         }
-        return true;
     }
-    if (head_dim == 128) {
-        if (params.is_bf16) {
-            if (params.is_causal) {
-                dk_fa2::run_mha_fwd_<cutlass::bfloat16_t, 128, true>(params, cu_stream);
-            } else {
-                dk_fa2::run_mha_fwd_<cutlass::bfloat16_t, 128, false>(params, cu_stream);
-            }
-        } else {
-            if (params.is_causal) {
-                dk_fa2::run_mha_fwd_<cutlass::half_t, 128, true>(params, cu_stream);
-            } else {
-                dk_fa2::run_mha_fwd_<cutlass::half_t, 128, false>(params, cu_stream);
-            }
-        }
-        return true;
-    }
-    return false;
+    return true;
 #else
     (void)q; (void)q_stride_b; (void)q_stride_s; (void)q_stride_h;
     (void)k; (void)k_stride_b; (void)k_stride_s; (void)k_stride_h;

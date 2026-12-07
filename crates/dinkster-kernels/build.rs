@@ -67,7 +67,9 @@ fn main() {
         ("kernels", "cuda/kernels.cu"),
         ("fa2_api", "cuda/fa2/fa2_api.cu"),
         ("fa2_fwd_hdim64", "cuda/fa2/fa2_fwd_hdim64.cu"),
+        ("fa2_fwd_hdim96", "cuda/fa2/fa2_fwd_hdim96.cu"),
         ("fa2_fwd_hdim128", "cuda/fa2/fa2_fwd_hdim128.cu"),
+        ("fa2_fwd_hdim192", "cuda/fa2/fa2_fwd_hdim192.cu"),
         ("fa2_splitkv", "cuda/fa2/fa2_splitkv.cu"),
         ("ck_cutlass_int8", "cuda/ck/ops/cutlass_gemm_int8.cu"),
         ("ck_int8_linear", "cuda/ck/ops/int8_linear.cu"),
@@ -89,6 +91,27 @@ fn main() {
         obj_paths.push(out_dir.join(format!("{stem}.{obj_ext}")));
     }
 
+    let newest_header_mtime = {
+        let mut newest = std::time::SystemTime::UNIX_EPOCH;
+        for dir in ["cuda/fa2", "cuda/ck", "cuda/ck/ops", "cuda/ck/sage_attention"] {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("h")
+                        || p.extension().and_then(|s| s.to_str()) == Some("cuh")
+                    {
+                        if let Ok(m) = ent.metadata().and_then(|m| m.modified()) {
+                            if m > newest {
+                                newest = m;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        newest
+    };
+
     // Compile all CUDA translation units in parallel across host cores!
     thread::scope(|s| {
         let mut handles = Vec::with_capacity(sources.len());
@@ -102,7 +125,12 @@ fn main() {
                     std::fs::metadata(&obj_path).and_then(|m| m.modified()),
                     std::fs::metadata(src).and_then(|m| m.modified()),
                 ) {
-                    if om >= sm {
+                    let dep_m = if src.starts_with("cuda/fa2/") || src.starts_with("cuda/ck/") {
+                        sm.max(newest_header_mtime)
+                    } else {
+                        sm
+                    };
+                    if om >= dep_m {
                         return;
                     }
                 }

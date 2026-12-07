@@ -1,0 +1,18 @@
+{
+  "batch_b": 1,
+  "budget_gib": 96.0,
+  "engine": "dinkster-runtime",
+  "family": "flux",
+  "lat_h": 64,
+  "lat_w": 64,
+  "load_s": 7.598,
+  "num_resident_blocks": 56,
+  "overall_peak_nvml_delta_mib": 63666.06,
+  "peak_vmm_mib": 63722.06,
+  "s_txt": 512,
+  "status": "ok",
+  "steps": 8,
+  "total_blocks": 56,
+  "total_denoise_s": 6.5628,
+  "warm_step_ms": 803.4788
+}

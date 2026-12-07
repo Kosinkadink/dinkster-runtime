@@ -2,14 +2,21 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use dinkster_hal::{ComputeBackend, CudaBackend};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
 use dinkster_models::{
+    autoencoder_kl::AutoencoderKlEngine,
+    flux::FluxEngine,
     llm::{LlmLoadOptions, LlmSamplingParams, Qwen3LlmModel},
     ltx2::{sample_ltx2_av_with_options, Ltx2SampleOptions},
     minimax_audio_vae::decode_minimax_audio_vae,
     minimax_h3::{sample_minimax_h3_with_options, H3SampleOptions},
     minimax_video_vae::decode_minimax_video_vae,
     qwen3_vl::{encode_qwen3vl_tokens, MiniMaxTokenizer},
+    unet::{
+        AnimateDiffConfig, AnimateDiffContextOptions, AnimateDiffFuseMethod, AnimateDiffSchedule,
+        ConvUNetEngine,
+    },
+    wan::WanEngine,
 };
 use dinkster_nn::runtime_ext::{
     AttentionConfig, ContextFuseKind, ContextScheduleKind, ContextWindowConfig, DenseAttentionKind,
@@ -266,6 +273,73 @@ enum Commands {
         top_p: f32,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        #[arg(long)]
+        out_json: PathBuf,
+    },
+    /// Runs an isolated pure-Rust ConvUNet (`SD1.5` / `SDXL` + optional `AnimateDiff` + `AutoencoderKL`) benchmark.
+    BenchUnet {
+        #[arg(long, default_value_t = 24.0)]
+        budget_gib: f64,
+        #[arg(long)]
+        ckpt_path: PathBuf,
+        #[arg(long)]
+        vae_path: Option<PathBuf>,
+        #[arg(long)]
+        animatediff_path: Option<PathBuf>,
+        #[arg(long, default_value_t = 16)]
+        video_frames: usize,
+        #[arg(long, default_value_t = 0)]
+        ad_context_length: usize,
+        #[arg(long, default_value_t = 4)]
+        ad_context_overlap: usize,
+        #[arg(long, default_value_t = 20)]
+        steps: usize,
+        #[arg(long, default_value_t = 2)]
+        batch_n: usize,
+        #[arg(long, default_value_t = 64)]
+        lat_h: usize,
+        #[arg(long, default_value_t = 64)]
+        lat_w: usize,
+        #[arg(long)]
+        out_json: PathBuf,
+    },
+    /// Runs an isolated pure-Rust Flux MMDiT (`Flux.1-dev` / `Flux.1-schnell` / `Flux.2-Klein`) benchmark.
+    BenchFlux {
+        #[arg(long, default_value_t = 24.0)]
+        budget_gib: f64,
+        #[arg(long)]
+        ckpt_path: PathBuf,
+        #[arg(long, default_value_t = 4)]
+        steps: usize,
+        #[arg(long, default_value_t = 1)]
+        batch_b: usize,
+        #[arg(long, default_value_t = 128)]
+        lat_h: usize,
+        #[arg(long, default_value_t = 128)]
+        lat_w: usize,
+        #[arg(long, default_value_t = 256)]
+        s_txt: usize,
+        #[arg(long)]
+        out_json: PathBuf,
+    },
+    /// Runs an isolated pure-Rust Wan 2.1 / 2.2 Cross-Attn DiT benchmark.
+    BenchWan {
+        #[arg(long, default_value_t = 24.0)]
+        budget_gib: f64,
+        #[arg(long)]
+        ckpt_path: PathBuf,
+        #[arg(long, default_value_t = 8)]
+        steps: usize,
+        #[arg(long, default_value_t = 2)]
+        batch_b: usize,
+        #[arg(long, default_value_t = 5)]
+        lat_f: usize,
+        #[arg(long, default_value_t = 32)]
+        lat_h: usize,
+        #[arg(long, default_value_t = 32)]
+        lat_w: usize,
+        #[arg(long, default_value_t = 256)]
+        s_txt: usize,
         #[arg(long)]
         out_json: PathBuf,
     },
@@ -1436,6 +1510,390 @@ fn run_bench_llm(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_bench_unet(
+    budget_gib: f64,
+    ckpt_path: &Path,
+    vae_path: Option<&Path>,
+    animatediff_path: Option<&Path>,
+    video_frames: usize,
+    ad_context_length: usize,
+    ad_context_overlap: usize,
+    steps: usize,
+    batch_n: usize,
+    lat_h: usize,
+    lat_w: usize,
+    out_json: &Path,
+) -> Result<()> {
+    let budget_bytes = (budget_gib * (1024.0 * 1024.0 * 1024.0)) as usize;
+    let backend = CudaBackend::new(budget_bytes)?;
+    let poller = NvmlPoller::start(&backend);
+
+    let run_res = (|| -> Result<serde_json::Value> {
+        let t_load0 = Instant::now();
+        let mut engine = ConvUNetEngine::load(&backend, ckpt_path)?;
+        if let Some(ad_p) = animatediff_path {
+            let ctx_opts = if ad_context_length > 0 {
+                Some(AnimateDiffContextOptions {
+                    context_length: ad_context_length,
+                    context_stride: 1,
+                    context_overlap: ad_context_overlap,
+                    schedule: AnimateDiffSchedule::UniformStandard,
+                    fuse_method: AnimateDiffFuseMethod::Pyramid,
+                    closed_loop: false,
+                })
+            } else {
+                None
+            };
+            engine.attach_animatediff(
+                ad_p,
+                AnimateDiffConfig {
+                    video_frames,
+                    effect_multival: 1.0,
+                    scale_multival: 1.0,
+                    context_options: ctx_opts,
+                },
+            )?;
+        }
+        let load_s = t_load0.elapsed().as_secs_f64();
+
+        let eff_n = if animatediff_path.is_some() {
+            batch_n * video_frames
+        } else {
+            batch_n
+        };
+        let b_ctx = batch_n;
+        let l_ctx = 77usize;
+        let ctx_dim = engine.context_dim();
+        let stream = backend.compute_stream();
+
+        let x_vmm = VmmAllocation::alloc(&backend, eff_n * engine.in_channels() * lat_h * lat_w * 2)?;
+        let out_vmm = VmmAllocation::alloc(&backend, eff_n * engine.out_channels() * lat_h * lat_w * 2)?;
+        let ctx_vmm = VmmAllocation::alloc(&backend, b_ctx * l_ctx * ctx_dim * 2)?;
+        let y_vmm_opt = if let Some(adm_ch) = engine.adm_in_channels() {
+            Some(VmmAllocation::alloc(&backend, b_ctx * adm_ch * 2)?)
+        } else {
+            None
+        };
+        let y_ptr = y_vmm_opt
+            .as_ref()
+            .map(|v| v.as_ptr())
+            .unwrap_or(std::ptr::null());
+
+        let mut step_ms = Vec::with_capacity(steps);
+        for si in 0..steps {
+            let ts = [999.0f32 * (1.0 - (si as f32) / (steps.max(1) as f32))];
+            let t0 = Instant::now();
+            unsafe {
+                engine.forward_device(
+                    x_vmm.as_ptr(),
+                    DType::BF16,
+                    &ts,
+                    ctx_vmm.as_ptr(),
+                    b_ctx,
+                    l_ctx,
+                    0x1234_5678_9ABC_DEF0,
+                    y_ptr,
+                    out_vmm.ptr_offset(0),
+                    DType::BF16,
+                    eff_n,
+                    lat_h,
+                    lat_w,
+                )?;
+            }
+            backend.sync_compute()?;
+            step_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let total_denoise_s: f64 = step_ms.iter().sum::<f64>() / 1000.0;
+        let warm_slice = if step_ms.len() > 2 { &step_ms[2..] } else { &step_ms[..] };
+        let warm_step_ms = warm_slice.iter().sum::<f64>() / (warm_slice.len().max(1) as f64);
+
+        let vae_decode_ms = if let Some(vp) = vae_path {
+            let mut vae = AutoencoderKlEngine::load(&backend, vp)?;
+            let dec_n = if animatediff_path.is_some() { video_frames } else { 1 };
+            let img_vmm = VmmAllocation::alloc(&backend, dec_n * 3 * (lat_h * 8) * (lat_w * 8) * 2)?;
+            // 1 warmup + 1 timed
+            vae.decode_device(out_vmm.as_ptr(), DType::BF16, img_vmm.ptr_offset(0), DType::BF16, dec_n, lat_h, lat_w)?;
+            backend.sync_compute()?;
+            let tv0 = Instant::now();
+            vae.decode_device(out_vmm.as_ptr(), DType::BF16, img_vmm.ptr_offset(0), DType::BF16, dec_n, lat_h, lat_w)?;
+            let _ = stream;
+            backend.sync_compute()?;
+            tv0.elapsed().as_secs_f64() * 1000.0
+        } else {
+            0.0
+        };
+
+        Ok(json!({
+            "engine": "dinkster-runtime",
+            "family": if animatediff_path.is_some() { "unet_animatediff" } else { "unet" },
+            "load_s": round4(load_s),
+            "steps": steps,
+            "eff_batch_n": eff_n,
+            "lat_h": lat_h,
+            "lat_w": lat_w,
+            "total_denoise_s": round4(total_denoise_s),
+            "warm_step_ms": round4(warm_step_ms),
+            "vae_decode_ms": round4(vae_decode_ms),
+            "peak_vmm_mib": round2_mib(backend.peak_vram_bytes()),
+        }))
+    })();
+
+    let overall_nvml = poller.finish();
+    let final_json = match run_res {
+        Ok(mut v) => {
+            v["status"] = json!("ok");
+            v["budget_gib"] = json!(budget_gib);
+            v["overall_peak_nvml_delta_mib"] = json!(round2_mib(overall_nvml));
+            v
+        }
+        Err(e) => json!({
+            "engine": "dinkster-runtime",
+            "status": "error",
+            "budget_gib": budget_gib,
+            "error": format!("{e:#}"),
+            "overall_peak_nvml_delta_mib": round2_mib(overall_nvml),
+        }),
+    };
+    if let Some(p) = out_json.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    std::fs::write(out_json, serde_json::to_string_pretty(&final_json)? + "\n")?;
+    println!(
+        "[bench-unet] status={} load={:.3}s denoise={:.3}s warm={:.2}ms/step vae={:.2}ms nvml_peak={:.1}MiB",
+        final_json["status"],
+        final_json["load_s"].as_f64().unwrap_or(0.0),
+        final_json["total_denoise_s"].as_f64().unwrap_or(0.0),
+        final_json["warm_step_ms"].as_f64().unwrap_or(0.0),
+        final_json["vae_decode_ms"].as_f64().unwrap_or(0.0),
+        final_json["overall_peak_nvml_delta_mib"].as_f64().unwrap_or(0.0),
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bench_flux(
+    budget_gib: f64,
+    ckpt_path: &Path,
+    steps: usize,
+    batch_b: usize,
+    lat_h: usize,
+    lat_w: usize,
+    s_txt: usize,
+    out_json: &Path,
+) -> Result<()> {
+    let budget_bytes = (budget_gib * (1024.0 * 1024.0 * 1024.0)) as usize;
+    let backend = CudaBackend::new(budget_bytes)?;
+    let poller = NvmlPoller::start(&backend);
+
+    let run_res = (|| -> Result<serde_json::Value> {
+        let t_load0 = Instant::now();
+        let mut engine = FluxEngine::load(&backend, ckpt_path)?;
+        let load_s = t_load0.elapsed().as_secs_f64();
+
+        let x_vmm = VmmAllocation::alloc(&backend, batch_b * engine.in_channels() * lat_h * lat_w * 2)?;
+        let out_vmm = VmmAllocation::alloc(&backend, batch_b * engine.out_channels() * lat_h * lat_w * 2)?;
+        let ctx_vmm = VmmAllocation::alloc(&backend, batch_b * s_txt * engine.context_in_dim() * 2)?;
+        let y_vmm_opt = engine
+            .vec_in_dim()
+            .map(|vd| VmmAllocation::alloc(&backend, batch_b * vd * 2))
+            .transpose()?;
+        let y_ptr = y_vmm_opt
+            .as_ref()
+            .map(|v| v.as_ptr())
+            .unwrap_or(std::ptr::null());
+        let g_arr = [3.5f32];
+        let g_opt = if engine.has_guidance_embed() {
+            Some(&g_arr[..])
+        } else {
+            None
+        };
+
+        let mut step_ms = Vec::with_capacity(steps);
+        for si in 0..steps {
+            let ts = [1.0f32 - (si as f32) / (steps.max(1) as f32)];
+            let t0 = Instant::now();
+            unsafe {
+                engine.forward_device(
+                    x_vmm.as_ptr(),
+                    DType::BF16,
+                    &ts,
+                    ctx_vmm.as_ptr(),
+                    s_txt,
+                    y_ptr,
+                    g_opt,
+                    out_vmm.ptr_offset(0),
+                    DType::BF16,
+                    batch_b,
+                    lat_h,
+                    lat_w,
+                )?;
+            }
+            backend.sync_compute()?;
+            step_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let total_denoise_s: f64 = step_ms.iter().sum::<f64>() / 1000.0;
+        let warm_slice = if step_ms.len() > 1 { &step_ms[1..] } else { &step_ms[..] };
+        let warm_step_ms = warm_slice.iter().sum::<f64>() / (warm_slice.len().max(1) as f64);
+
+        Ok(json!({
+            "engine": "dinkster-runtime",
+            "family": "flux",
+            "load_s": round4(load_s),
+            "num_resident_blocks": engine.num_resident_blocks(),
+            "total_blocks": engine.total_blocks(),
+            "steps": steps,
+            "batch_b": batch_b,
+            "lat_h": lat_h,
+            "lat_w": lat_w,
+            "s_txt": s_txt,
+            "total_denoise_s": round4(total_denoise_s),
+            "warm_step_ms": round4(warm_step_ms),
+            "peak_vmm_mib": round2_mib(backend.peak_vram_bytes()),
+        }))
+    })();
+
+    let overall_nvml = poller.finish();
+    let final_json = match run_res {
+        Ok(mut v) => {
+            v["status"] = json!("ok");
+            v["budget_gib"] = json!(budget_gib);
+            v["overall_peak_nvml_delta_mib"] = json!(round2_mib(overall_nvml));
+            v
+        }
+        Err(e) => json!({
+            "engine": "dinkster-runtime",
+            "status": "error",
+            "budget_gib": budget_gib,
+            "error": format!("{e:#}"),
+            "overall_peak_nvml_delta_mib": round2_mib(overall_nvml),
+        }),
+    };
+    if let Some(p) = out_json.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    std::fs::write(out_json, serde_json::to_string_pretty(&final_json)? + "\n")?;
+    println!(
+        "[bench-flux] status={} budget={}GiB resident={}/{} load={:.3}s denoise={:.3}s warm={:.2}ms/step nvml_peak={:.1}MiB",
+        final_json["status"],
+        budget_gib,
+        final_json["num_resident_blocks"].as_u64().unwrap_or(0),
+        final_json["total_blocks"].as_u64().unwrap_or(0),
+        final_json["load_s"].as_f64().unwrap_or(0.0),
+        final_json["total_denoise_s"].as_f64().unwrap_or(0.0),
+        final_json["warm_step_ms"].as_f64().unwrap_or(0.0),
+        final_json["overall_peak_nvml_delta_mib"].as_f64().unwrap_or(0.0),
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bench_wan(
+    budget_gib: f64,
+    ckpt_path: &Path,
+    steps: usize,
+    batch_b: usize,
+    lat_f: usize,
+    lat_h: usize,
+    lat_w: usize,
+    s_txt: usize,
+    out_json: &Path,
+) -> Result<()> {
+    let budget_bytes = (budget_gib * (1024.0 * 1024.0 * 1024.0)) as usize;
+    let backend = CudaBackend::new(budget_bytes)?;
+    let poller = NvmlPoller::start(&backend);
+
+    let run_res = (|| -> Result<serde_json::Value> {
+        let t_load0 = Instant::now();
+        let mut engine = WanEngine::load(&backend, ckpt_path)?;
+        let load_s = t_load0.elapsed().as_secs_f64();
+
+        let x_vmm = VmmAllocation::alloc(&backend, batch_b * engine.in_dim() * lat_f * lat_h * lat_w * 2)?;
+        let out_vmm = VmmAllocation::alloc(&backend, batch_b * engine.out_dim() * lat_f * lat_h * lat_w * 2)?;
+        let ctx_vmm = VmmAllocation::alloc(&backend, batch_b * s_txt * engine.text_dim() * 2)?;
+
+        let mut step_ms = Vec::with_capacity(steps);
+        for si in 0..steps {
+            let ts = [1000.0f32 * (1.0 - (si as f32) / (steps.max(1) as f32))];
+            let t0 = Instant::now();
+            unsafe {
+                engine.forward_device(
+                    x_vmm.as_ptr(),
+                    DType::BF16,
+                    &ts,
+                    ctx_vmm.as_ptr(),
+                    batch_b,
+                    s_txt,
+                    0xCAFE_BABE_1234_5678,
+                    std::ptr::null(),
+                    0,
+                    out_vmm.ptr_offset(0),
+                    DType::BF16,
+                    batch_b,
+                    lat_f,
+                    lat_h,
+                    lat_w,
+                )?;
+            }
+            backend.sync_compute()?;
+            step_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let total_denoise_s: f64 = step_ms.iter().sum::<f64>() / 1000.0;
+        let warm_slice = if step_ms.len() > 1 { &step_ms[1..] } else { &step_ms[..] };
+        let warm_step_ms = warm_slice.iter().sum::<f64>() / (warm_slice.len().max(1) as f64);
+
+        Ok(json!({
+            "engine": "dinkster-runtime",
+            "family": "wan",
+            "load_s": round4(load_s),
+            "num_resident_blocks": engine.num_resident_blocks(),
+            "total_blocks": engine.num_layers(),
+            "steps": steps,
+            "batch_b": batch_b,
+            "lat_f": lat_f,
+            "lat_h": lat_h,
+            "lat_w": lat_w,
+            "s_txt": s_txt,
+            "total_denoise_s": round4(total_denoise_s),
+            "warm_step_ms": round4(warm_step_ms),
+            "peak_vmm_mib": round2_mib(backend.peak_vram_bytes()),
+        }))
+    })();
+
+    let overall_nvml = poller.finish();
+    let final_json = match run_res {
+        Ok(mut v) => {
+            v["status"] = json!("ok");
+            v["budget_gib"] = json!(budget_gib);
+            v["overall_peak_nvml_delta_mib"] = json!(round2_mib(overall_nvml));
+            v
+        }
+        Err(e) => json!({
+            "engine": "dinkster-runtime",
+            "status": "error",
+            "budget_gib": budget_gib,
+            "error": format!("{e:#}"),
+            "overall_peak_nvml_delta_mib": round2_mib(overall_nvml),
+        }),
+    };
+    if let Some(p) = out_json.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    std::fs::write(out_json, serde_json::to_string_pretty(&final_json)? + "\n")?;
+    println!(
+        "[bench-wan] status={} budget={}GiB resident={}/{} load={:.3}s denoise={:.3}s warm={:.2}ms/step nvml_peak={:.1}MiB",
+        final_json["status"],
+        budget_gib,
+        final_json["num_resident_blocks"].as_u64().unwrap_or(0),
+        final_json["total_blocks"].as_u64().unwrap_or(0),
+        final_json["load_s"].as_f64().unwrap_or(0.0),
+        final_json["total_denoise_s"].as_f64().unwrap_or(0.0),
+        final_json["warm_step_ms"].as_f64().unwrap_or(0.0),
+        final_json["overall_peak_nvml_delta_mib"].as_f64().unwrap_or(0.0),
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
@@ -1544,6 +2002,64 @@ fn main() -> Result<()> {
             top_k,
             top_p,
             seed,
+            &out_json,
+        ),
+        Commands::BenchUnet {
+            budget_gib,
+            ckpt_path,
+            vae_path,
+            animatediff_path,
+            video_frames,
+            ad_context_length,
+            ad_context_overlap,
+            steps,
+            batch_n,
+            lat_h,
+            lat_w,
+            out_json,
+        } => run_bench_unet(
+            budget_gib,
+            &ckpt_path,
+            vae_path.as_deref(),
+            animatediff_path.as_deref(),
+            video_frames,
+            ad_context_length,
+            ad_context_overlap,
+            steps,
+            batch_n,
+            lat_h,
+            lat_w,
+            &out_json,
+        ),
+        Commands::BenchFlux {
+            budget_gib,
+            ckpt_path,
+            steps,
+            batch_b,
+            lat_h,
+            lat_w,
+            s_txt,
+            out_json,
+        } => run_bench_flux(budget_gib, &ckpt_path, steps, batch_b, lat_h, lat_w, s_txt, &out_json),
+        Commands::BenchWan {
+            budget_gib,
+            ckpt_path,
+            steps,
+            batch_b,
+            lat_f,
+            lat_h,
+            lat_w,
+            s_txt,
+            out_json,
+        } => run_bench_wan(
+            budget_gib,
+            &ckpt_path,
+            steps,
+            batch_b,
+            lat_f,
+            lat_h,
+            lat_w,
+            s_txt,
             &out_json,
         ),
     }

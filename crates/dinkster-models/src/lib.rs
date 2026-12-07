@@ -6,9 +6,13 @@
 //! - `minimax_video_vae`: MiniMax H3 3D ViT Video VAE Decoder (36-layer + Batched Tile Decoding + BlockStreamer CudaGraphs)
 //! - `minimax_audio_vae`: MiniMax H3 32kHz Stereo Audio VAE Decoder (BigVGAN + Fused Kaiser-Sinc SnakeBeta)
 
+pub mod autoencoder_kl;
+pub mod flux;
 pub mod llm;
 pub mod ltx2;
 pub mod minimax_audio_vae;
 pub mod minimax_h3;
 pub mod minimax_video_vae;
 pub mod qwen3_vl;
+pub mod unet;
+pub mod wan;

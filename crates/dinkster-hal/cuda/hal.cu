@@ -12,6 +12,7 @@
 #include <dxgi1_4.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
 #endif
 #include <stdint.h>
 #include <stdio.h>
@@ -284,6 +285,17 @@ size_t dk_cuda_nvml_delta_bytes(DkCudaContext* ctx) {
     return (info.used > ctx->nvml_baseline_used) ? (size_t)(info.used - ctx->nvml_baseline_used) : 0;
 }
 
+size_t dk_cuda_free_hw_bytes(DkCudaContext* ctx) {
+    if (!ctx) return 0;
+    size_t free_b = 0;
+    size_t total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        size_t safety = 128ULL << 20;
+        return (free_b > safety) ? (free_b - safety) : 0;
+    }
+    return ctx->budget_bytes;
+}
+
 void dk_cuda_wddm_pressure(
     DkCudaContext* ctx,
     size_t* out_local_budget,
@@ -438,6 +450,47 @@ int dk_host_alloc_pinned(size_t bytes, void** out_ptr) {
 
 void dk_host_free_pinned(void* ptr) {
     if (ptr) cudaFreeHost(ptr);
+}
+
+int dk_host_alloc_huge_unpinned(size_t bytes, void** out_ptr, size_t* out_mapped) {
+    const size_t huge_align = 2ULL << 20;
+    size_t req = (bytes > 0) ? bytes : 4096;
+    size_t mapped = (req + huge_align - 1) & ~(huge_align - 1);
+#ifdef _WIN32
+    void* p = VirtualAlloc(nullptr, mapped, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!p) return -1;
+#else
+    void* p = mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED || !p) return -1;
+#ifdef MADV_HUGEPAGE
+    madvise(p, mapped, MADV_HUGEPAGE);
+#endif
+#endif
+    *out_ptr = p;
+    *out_mapped = mapped;
+    return 0;
+}
+
+int dk_host_register_pinned(void* ptr, size_t mapped_bytes) {
+    if (!ptr || mapped_bytes == 0) return -1;
+    if (cudaHostRegister(ptr, mapped_bytes, cudaHostRegisterPortable) != cudaSuccess) {
+        cudaGetLastError();
+        return -1;
+    }
+    return 0;
+}
+
+void dk_host_free_huge(void* ptr, size_t mapped_bytes, int is_registered) {
+    if (!ptr || mapped_bytes == 0) return;
+    if (is_registered) {
+        cudaHostUnregister(ptr);
+        cudaGetLastError();
+    }
+#ifdef _WIN32
+    VirtualFree(ptr, 0, MEM_RELEASE);
+#else
+    munmap(ptr, mapped_bytes);
+#endif
 }
 
 int dk_memcpy_h2d_async(void* dst, const void* src, size_t bytes, void* stream) {

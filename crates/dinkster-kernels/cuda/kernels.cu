@@ -3355,3 +3355,1511 @@ void dk_llm_sample_token_bf16(
 }
 
 } // extern "C"
+
+// ============================================================================
+// 9. Unified ComfyUI [B, S, D/2, 2, 2] RoPE + Flux/Wan AdaLN + ConvUNet/VAE/AnimateDiff
+// ============================================================================
+
+namespace {
+
+__device__ __forceinline__ float gelu_exact_f(float x) {
+    return 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f));
+}
+
+__device__ __forceinline__ float warp_allreduce_sum(float val) {
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        val += __shfl_xor_sync(0xffffffffu, val, mask);
+    }
+    return val;
+}
+
+__device__ __forceinline__ float block_reduce_sum_512(float val, float* smem_16) {
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    val = warp_reduce_sum(val);
+    if (lane == 0) smem_16[wid] = val;
+    __syncthreads();
+    val = (threadIdx.x < 16) ? smem_16[lane] : 0.0f;
+    if (wid == 0) val = warp_reduce_sum(val);
+    if (threadIdx.x == 0) smem_16[0] = val;
+    __syncthreads();
+    return smem_16[0];
+}
+
+// Per-head RMSNorm(head_dim) + ComfyUI [freqs_b, S, rot_pairs, 2, 2] RoPE (1 warp per (row, head))
+__global__ void rms_rope_2x2_per_head_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    int64_t src_b_stride,
+    int64_t src_s_stride,
+    const __nv_bfloat16* __restrict__ rms_w,
+    const float* __restrict__ freqs_2x2,
+    int freqs_b,
+    int rot_pairs,
+    __nv_bfloat16* __restrict__ dst,
+    int64_t dst_b_stride,
+    int64_t dst_s_stride,
+    int s_count,
+    int head_dim,
+    float eps
+) {
+    int row = (int)blockIdx.x; // 0 .. b_count * s_count
+    int h = (int)blockIdx.y;
+    int lane = (int)threadIdx.x; // 0 .. 31
+
+    int b = row / s_count;
+    int s = row - b * s_count;
+    const __nv_bfloat16* row_in = src + (int64_t)b * src_b_stride + (int64_t)s * src_s_stride + (int64_t)h * head_dim;
+    __nv_bfloat16* row_out = dst + (int64_t)b * dst_b_stride + (int64_t)s * dst_s_stride + (int64_t)h * head_dim;
+
+    float sum_sq = 0.0f;
+    for (int d = lane; d < head_dim; d += 32) {
+        float v = to_f32(row_in[d]);
+        sum_sq += v * v;
+    }
+    sum_sq = warp_allreduce_sum(sum_sq);
+    float inv_rms = rsqrtf(sum_sq / (float)head_dim + eps);
+
+    int pairs = head_dim >> 1;
+    int fb = (freqs_b <= 1) ? 0 : (b % freqs_b);
+    const float4* f_row = (freqs_2x2 != nullptr)
+        ? (reinterpret_cast<const float4*>(freqs_2x2) + ((int64_t)fb * s_count + s) * rot_pairs)
+        : nullptr;
+
+    for (int p = lane; p < pairs; p += 32) {
+        int d0 = p << 1;
+        int d1 = d0 + 1;
+        float x0 = to_f32(row_in[d0]) * inv_rms;
+        float x1 = to_f32(row_in[d1]) * inv_rms;
+        if (rms_w != nullptr) {
+            x0 *= to_f32(rms_w[d0]);
+            x1 *= to_f32(rms_w[d1]);
+        }
+        float y0 = x0;
+        float y1 = x1;
+        if (f_row != nullptr && p < rot_pairs) {
+            float4 f = f_row[p];
+            y0 = f.x * x0 + f.y * x1;
+            y1 = f.z * x0 + f.w * x1;
+        }
+        row_out[d0] = from_f32<__nv_bfloat16>(y0);
+        row_out[d1] = from_f32<__nv_bfloat16>(y1);
+    }
+}
+
+// Full-inner RMSNorm(heads * head_dim) or no-norm + ComfyUI [freqs_b, S, rot_pairs, 2, 2] RoPE (256 threads per row)
+__global__ void __launch_bounds__(256) rms_rope_2x2_full_or_none_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    int64_t src_b_stride,
+    int64_t src_s_stride,
+    const __nv_bfloat16* __restrict__ rms_w,
+    const float* __restrict__ freqs_2x2,
+    int freqs_b,
+    int rot_pairs,
+    __nv_bfloat16* __restrict__ dst,
+    int64_t dst_b_stride,
+    int64_t dst_s_stride,
+    int s_count,
+    int heads,
+    int head_dim,
+    int do_full_rms,
+    float eps
+) {
+    __shared__ float smem_red[8];
+    int row = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    int b = row / s_count;
+    int s = row - b * s_count;
+    int dim = heads * head_dim;
+
+    const __nv_bfloat16* row_in = src + (int64_t)b * src_b_stride + (int64_t)s * src_s_stride;
+    __nv_bfloat16* row_out = dst + (int64_t)b * dst_b_stride + (int64_t)s * dst_s_stride;
+
+    float inv_rms = 1.0f;
+    if (do_full_rms != 0) {
+        float sum_sq = 0.0f;
+        for (int d = tid; d < dim; d += 256) {
+            float v = to_f32(row_in[d]);
+            sum_sq += v * v;
+        }
+        sum_sq = block_reduce_sum_256(sum_sq, smem_red);
+        inv_rms = rsqrtf(sum_sq / (float)dim + eps);
+    }
+
+    int total_pairs = dim >> 1;
+    int pairs_per_head = head_dim >> 1;
+    int fb = (freqs_b <= 1) ? 0 : (b % freqs_b);
+    const float4* f_row = (freqs_2x2 != nullptr)
+        ? (reinterpret_cast<const float4*>(freqs_2x2) + ((int64_t)fb * s_count + s) * rot_pairs)
+        : nullptr;
+
+    for (int gp = tid; gp < total_pairs; gp += 256) {
+        int d0 = gp << 1;
+        int d1 = d0 + 1;
+        int p = gp % pairs_per_head;
+        float x0 = to_f32(row_in[d0]);
+        float x1 = to_f32(row_in[d1]);
+        if (do_full_rms != 0) {
+            x0 *= inv_rms;
+            x1 *= inv_rms;
+            if (rms_w != nullptr) {
+                x0 *= to_f32(rms_w[d0]);
+                x1 *= to_f32(rms_w[d1]);
+            }
+        }
+        float y0 = x0;
+        float y1 = x1;
+        if (f_row != nullptr && p < rot_pairs) {
+            float4 f = f_row[p];
+            y0 = f.x * x0 + f.y * x1;
+            y1 = f.z * x0 + f.w * x1;
+        }
+        row_out[d0] = from_f32<__nv_bfloat16>(y0);
+        row_out[d1] = from_f32<__nv_bfloat16>(y1);
+    }
+}
+
+// Fused LayerNorm(dim, eps, optional affine) + AdaLN modulation `y = norm(x) * (1 + scale + base_scale) + (shift + base_shift)`
+__global__ void __launch_bounds__(256) layernorm_adaln_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ norm_w,
+    const __nv_bfloat16* __restrict__ norm_b,
+    const __nv_bfloat16* __restrict__ shift,
+    int64_t shift_b_stride,
+    int64_t shift_s_stride,
+    const __nv_bfloat16* __restrict__ scale,
+    int64_t scale_b_stride,
+    int64_t scale_s_stride,
+    const __nv_bfloat16* __restrict__ base_shift,
+    const __nv_bfloat16* __restrict__ base_scale,
+    int mod_s,
+    __nv_bfloat16* __restrict__ out,
+    int s_count,
+    int dim,
+    float eps
+) {
+    __shared__ float smem_red[8];
+    int row = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    int b = row / s_count;
+    int s = row - b * s_count;
+
+    const __nv_bfloat16* x_row = x + (int64_t)row * dim;
+    __nv_bfloat16* out_row = out + (int64_t)row * dim;
+
+    float sum = 0.0f;
+    for (int c = tid; c < dim; c += 256) {
+        sum += to_f32(x_row[c]);
+    }
+    float mean = block_reduce_sum_256(sum, smem_red) / (float)dim;
+
+    float var_sum = 0.0f;
+    for (int c = tid; c < dim; c += 256) {
+        float diff = to_f32(x_row[c]) - mean;
+        var_sum += diff * diff;
+    }
+    float inv_std = rsqrtf(block_reduce_sum_256(var_sum, smem_red) / (float)dim + eps);
+
+    int ms = (mod_s <= 1) ? 0 : (s % mod_s);
+    const __nv_bfloat16* sh_row = (shift != nullptr) ? (shift + (int64_t)b * shift_b_stride + (int64_t)ms * shift_s_stride) : nullptr;
+    const __nv_bfloat16* sc_row = (scale != nullptr) ? (scale + (int64_t)b * scale_b_stride + (int64_t)ms * scale_s_stride) : nullptr;
+    const bool has_mod = (sh_row != nullptr) || (sc_row != nullptr) || (base_shift != nullptr) || (base_scale != nullptr);
+
+    for (int c = tid; c < dim; c += 256) {
+        float y = (to_f32(x_row[c]) - mean) * inv_std;
+        if (norm_w != nullptr) {
+            y *= to_f32(norm_w[c]);
+        }
+        if (norm_b != nullptr) {
+            y += to_f32(norm_b[c]);
+        }
+        if (has_mod) {
+            float sc = ((sc_row != nullptr) ? to_f32(sc_row[c]) : 0.0f)
+                     + ((base_scale != nullptr) ? to_f32(base_scale[c]) : 0.0f);
+            float sh = ((sh_row != nullptr) ? to_f32(sh_row[c]) : 0.0f)
+                     + ((base_shift != nullptr) ? to_f32(base_shift[c]) : 0.0f);
+            y = fmaf(y, 1.0f + sc, sh);
+        }
+        out_row[c] = from_f32<__nv_bfloat16>(y);
+    }
+}
+
+// Fused gated residual `x[b, s, c] += branch[b, s, c] * (gate[b, ms, c] + base_gate[c])`
+__global__ void gated_residual_adaln_bf16_kernel(
+    __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ branch,
+    int64_t branch_b_stride,
+    int64_t branch_s_stride,
+    const __nv_bfloat16* __restrict__ gate,
+    int64_t gate_b_stride,
+    int64_t gate_s_stride,
+    const __nv_bfloat16* __restrict__ base_gate,
+    int mod_s,
+    int b_count,
+    int s_count,
+    int dim
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)b_count * s_count * dim;
+    if (idx >= total) return;
+
+    int c = (int)(idx % dim);
+    int64_t row = idx / dim;
+    int b = (int)(row / s_count);
+    int s = (int)(row - (int64_t)b * s_count);
+    int ms = (mod_s <= 1) ? 0 : (s % mod_s);
+
+    float br = to_f32(branch[(int64_t)b * branch_b_stride + (int64_t)s * branch_s_stride + c]);
+    float g = 1.0f;
+    if (gate != nullptr || base_gate != nullptr) {
+        g = ((gate != nullptr) ? to_f32(gate[(int64_t)b * gate_b_stride + (int64_t)ms * gate_s_stride + c]) : 0.0f)
+          + ((base_gate != nullptr) ? to_f32(base_gate[c]) : 0.0f);
+    }
+    x[idx] = from_f32<__nv_bfloat16>(fmaf(br, g, to_f32(x[idx])));
+}
+
+// Strided Flux SingleStreamBlock MLP activation writing directly into `cat_buf[:, D .. D + mlp_hidden_dim]`
+__global__ void flux_mlp_act_strided_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    int64_t src_row_stride,
+    __nv_bfloat16* __restrict__ dst,
+    int64_t dst_row_stride,
+    int64_t rows,
+    int mlp_hidden_dim,
+    int act_type
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = rows * mlp_hidden_dim;
+    if (idx >= total) return;
+
+    int64_t r = idx / mlp_hidden_dim;
+    int c = (int)(idx - r * mlp_hidden_dim);
+    const __nv_bfloat16* s_row = src + r * src_row_stride;
+    float y;
+    if (act_type == 1) {
+        // SiLUActivation (Flux.2): x1, x2 = x.chunk(2, dim=-1); silu(x1) * x2
+        float x1 = to_f32(s_row[c]);
+        float x2 = to_f32(s_row[c + mlp_hidden_dim]);
+        y = silu_f(x1) * x2;
+    } else if (act_type == 2) {
+        // YakMLP: silu(x2) * x1
+        float x1 = to_f32(s_row[c]);
+        float x2 = to_f32(s_row[c + mlp_hidden_dim]);
+        y = silu_f(x2) * x1;
+    } else {
+        // GELU(approximate="tanh") (Flux.1)
+        y = gelu_tanh_f(to_f32(s_row[c]));
+    }
+    dst[r * dst_row_stride + c] = from_f32<__nv_bfloat16>(y);
+}
+
+// Strided 2D/3D BF16 copy `[b_count, s_count, cols]` for zero-alloc joint-attention scatter/gather
+__global__ void copy_2d_strided_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    int64_t src_b_stride,
+    int64_t src_s_stride,
+    __nv_bfloat16* __restrict__ dst,
+    int64_t dst_b_stride,
+    int64_t dst_s_stride,
+    int b_count,
+    int s_count,
+    int cols
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)b_count * s_count * cols;
+    if (idx >= total) return;
+    int c = (int)(idx % cols);
+    int64_t row = idx / cols;
+    int b = (int)(row / s_count);
+    int s = (int)(row - (int64_t)b * s_count);
+    dst[(int64_t)b * dst_b_stride + (int64_t)s * dst_s_stride + c] =
+        src[(int64_t)b * src_b_stride + (int64_t)s * src_s_stride + c];
+}
+
+// Boundary NCHW -> NHWC BF16
+template <typename SrcT>
+__global__ void nchw_to_nhwc_bf16_kernel(
+    const SrcT* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int n,
+    int c,
+    int hw
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)n * hw * c;
+    if (idx >= total) return;
+    int ch = (int)(idx % c);
+    int64_t rem = idx / c;
+    int sp = (int)(rem % hw);
+    int b = (int)(rem / hw);
+    dst[idx] = from_f32<__nv_bfloat16>(to_f32<SrcT>(src[((int64_t)b * c + ch) * hw + sp]));
+}
+
+// Boundary NHWC BF16 -> NCHW (F32/BF16/F16)
+template <typename DstT>
+__global__ void nhwc_bf16_to_nchw_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    DstT* __restrict__ dst,
+    int n,
+    int c,
+    int hw
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)n * c * hw;
+    if (idx >= total) return;
+    int sp = (int)(idx % hw);
+    int64_t rem = idx / hw;
+    int ch = (int)(rem % c);
+    int b = (int)(rem / c);
+    dst[idx] = from_f32<DstT>(to_f32(src[((int64_t)b * hw + sp) * c + ch]));
+}
+
+// NHWC GroupNorm(num_groups, eps) + optional SiLU (FP32 internal mean/var + FP32 affine weight/bias)
+template <int BLOCK_THREADS>
+__global__ void __launch_bounds__(BLOCK_THREADS) groupnorm_silu_nhwc_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const float* __restrict__ w_f32,
+    const float* __restrict__ b_f32,
+    __nv_bfloat16* __restrict__ out,
+    int hw,
+    int c,
+    int num_groups,
+    float eps,
+    int apply_silu
+) {
+    __shared__ float smem_red[16];
+    int ng = (int)blockIdx.x; // 0 .. n * num_groups
+    int b = ng / num_groups;
+    int g = ng - b * num_groups;
+    int tid = (int)threadIdx.x;
+
+    int c_per_g = c / num_groups;
+    int c_start = g * c_per_g;
+    int64_t group_elems = (int64_t)hw * c_per_g;
+    const __nv_bfloat16* x_b = x + (int64_t)b * hw * c + c_start;
+    __nv_bfloat16* out_b = out + (int64_t)b * hw * c + c_start;
+
+    double local_sum = 0.0;
+    double local_sq = 0.0;
+    for (int64_t i = tid; i < group_elems; i += BLOCK_THREADS) {
+        int64_t sp = i / c_per_g;
+        int gc = (int)(i - sp * c_per_g);
+        double v = (double)to_f32(x_b[sp * c + gc]);
+        local_sum += v;
+        local_sq += v * v;
+    }
+
+    float sum_f = (BLOCK_THREADS == 512)
+        ? block_reduce_sum_512((float)local_sum, smem_red)
+        : block_reduce_sum_256((float)local_sum, smem_red);
+    float mean = sum_f / (float)group_elems;
+
+    float sq_f = (BLOCK_THREADS == 512)
+        ? block_reduce_sum_512((float)local_sq, smem_red)
+        : block_reduce_sum_256((float)local_sq, smem_red);
+    float var = fmaxf(0.0f, sq_f / (float)group_elems - mean * mean);
+    float inv_std = rsqrtf(var + eps);
+
+    for (int64_t i = tid; i < group_elems; i += BLOCK_THREADS) {
+        int64_t sp = i / c_per_g;
+        int gc = (int)(i - sp * c_per_g);
+        int ch = c_start + gc;
+        float v = (to_f32(x_b[sp * c + gc]) - mean) * inv_std;
+        if (w_f32 != nullptr) v *= w_f32[ch];
+        if (b_f32 != nullptr) v += b_f32[ch];
+        if (apply_silu != 0) v = silu_f(v);
+        out_b[sp * c + gc] = from_f32<__nv_bfloat16>(v);
+    }
+}
+
+// NHWC 2D im2col (`x`: [N, H_in, W_in, C_in] -> `col`: [row_count, kH * kW * C_in] starting at `row_offset`)
+// Vectorized 128-bit `uint4` (8 BF16 elements) fast path when `c_in % 8 == 0`!
+__global__ void im2col_2d_nhwc_bf16_vec8_kernel(
+    const uint4* __restrict__ x_v8,
+    uint4* __restrict__ col_v8,
+    int64_t row_offset,
+    int64_t row_count,
+    int h_in,
+    int w_in,
+    int c_v8,
+    int h_out,
+    int w_out,
+    int kh,
+    int kw,
+    int stride_h,
+    int stride_w,
+    int pad_top,
+    int pad_left
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int k_area = kh * kw;
+    int col_width_v8 = k_area * c_v8;
+    int64_t total = row_count * col_width_v8;
+    if (idx >= total) return;
+
+    int cv = (int)(idx % c_v8);
+    int64_t rem1 = idx / c_v8;
+    int k_idx = (int)(rem1 % k_area);
+    int64_t out_pix = row_offset + (rem1 / k_area);
+
+    int ow = (int)(out_pix % w_out);
+    int64_t rem2 = out_pix / w_out;
+    int oh = (int)(rem2 % h_out);
+    int b = (int)(rem2 / h_out);
+
+    int r = k_idx / kw;
+    int s = k_idx - r * kw;
+    int ih = oh * stride_h - pad_top + r;
+    int iw = ow * stride_w - pad_left + s;
+
+    uint4 val = make_uint4(0u, 0u, 0u, 0u);
+    if ((unsigned)ih < (unsigned)h_in && (unsigned)iw < (unsigned)w_in) {
+        int64_t in_off = (((int64_t)b * h_in + ih) * w_in + iw) * c_v8 + cv;
+        val = x_v8[in_off];
+    }
+    col_v8[idx] = val;
+}
+
+__global__ void im2col_2d_nhwc_bf16_scalar_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ col,
+    int64_t row_offset,
+    int64_t row_count,
+    int h_in,
+    int w_in,
+    int c_in,
+    int h_out,
+    int w_out,
+    int kh,
+    int kw,
+    int stride_h,
+    int stride_w,
+    int pad_top,
+    int pad_left
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int k_area = kh * kw;
+    int col_width = k_area * c_in;
+    int64_t total = row_count * col_width;
+    if (idx >= total) return;
+
+    int ch = (int)(idx % c_in);
+    int64_t rem1 = idx / c_in;
+    int k_idx = (int)(rem1 % k_area);
+    int64_t out_pix = row_offset + (rem1 / k_area);
+
+    int ow = (int)(out_pix % w_out);
+    int64_t rem2 = out_pix / w_out;
+    int oh = (int)(rem2 % h_out);
+    int b = (int)(rem2 / h_out);
+
+    int r = k_idx / kw;
+    int s = k_idx - r * kw;
+    int ih = oh * stride_h - pad_top + r;
+    int iw = ow * stride_w - pad_left + s;
+
+    __nv_bfloat16 val = from_f32<__nv_bfloat16>(0.0f);
+    if ((unsigned)ih < (unsigned)h_in && (unsigned)iw < (unsigned)w_in) {
+        val = x[(((int64_t)b * h_in + ih) * w_in + iw) * c_in + ch];
+    }
+    col[idx] = val;
+}
+
+// Fused conv/linear bias + scaled residual add: `y[r, c] = y[r, c] + bias[c] + resid_scale * resid[r, c]`
+__global__ void bias_add_residual_bf16_kernel(
+    __nv_bfloat16* __restrict__ y,
+    const float* __restrict__ bias_f32,
+    const __nv_bfloat16* __restrict__ resid,
+    int64_t rows,
+    int cols,
+    float resid_scale
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = rows * cols;
+    if (idx >= total) return;
+    int c = (int)(idx % cols);
+    float v = to_f32(y[idx]);
+    if (bias_f32 != nullptr) v += bias_f32[c];
+    if (resid != nullptr) v = fmaf(resid_scale, to_f32(resid[idx]), v);
+    y[idx] = from_f32<__nv_bfloat16>(v);
+}
+
+// Broadcast timestep/ADM embedding `[n_emb, C]` (or `[n_emb, 2*C]` if `is_scale_shift != 0`) into NHWC `[n, hw, c]`
+__global__ void add_emb_nhwc_bf16_kernel(
+    __nv_bfloat16* __restrict__ h,
+    const __nv_bfloat16* __restrict__ emb,
+    int n,
+    int n_emb,
+    int hw,
+    int c,
+    int is_scale_shift
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)n * hw * c;
+    if (idx >= total) return;
+
+    int ch = (int)(idx % c);
+    int b = (int)((idx / c) / hw);
+    int eb = (n_emb <= 1) ? 0 : ((n_emb == n) ? b : ((b * n_emb) / n));
+
+    float hv = to_f32(h[idx]);
+    if (is_scale_shift != 0) {
+        float sc = to_f32(emb[(int64_t)eb * (2 * c) + ch]);
+        float sh = to_f32(emb[(int64_t)eb * (2 * c) + c + ch]);
+        h[idx] = from_f32<__nv_bfloat16>(silu_f(fmaf(hv, 1.0f + sc, sh)));
+    } else {
+        float ev = to_f32(emb[(int64_t)eb * c + ch]);
+        h[idx] = from_f32<__nv_bfloat16>(hv + ev);
+    }
+}
+
+// 2x Nearest-Neighbor Spatial Upsample in NHWC: `[n, h_in, w_in, c] -> [n, 2*h_in, 2*w_in, c]`
+__global__ void upsample2x_nearest_nhwc_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int n,
+    int h_in,
+    int w_in,
+    int c
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int h_out = h_in * 2;
+    int w_out = w_in * 2;
+    int64_t total = (int64_t)n * h_out * w_out * c;
+    if (idx >= total) return;
+
+    int ch = (int)(idx % c);
+    int64_t rem1 = idx / c;
+    int ow = (int)(rem1 % w_out);
+    int64_t rem2 = rem1 / w_out;
+    int oh = (int)(rem2 % h_out);
+    int b = (int)(rem2 / h_out);
+
+    dst[idx] = src[(((int64_t)b * h_in + (oh >> 1)) * w_in + (ow >> 1)) * c + ch];
+}
+
+// 2x Average-Pool Spatial Downsample in NHWC: `[n, h_in, w_in, c] -> [n, h_in/2, w_in/2, c]`
+__global__ void avgpool2x_nhwc_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int n,
+    int h_in,
+    int w_in,
+    int c
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int h_out = h_in >> 1;
+    int w_out = w_in >> 1;
+    int64_t total = (int64_t)n * h_out * w_out * c;
+    if (idx >= total) return;
+
+    int ch = (int)(idx % c);
+    int64_t rem1 = idx / c;
+    int ow = (int)(rem1 % w_out);
+    int64_t rem2 = rem1 / w_out;
+    int oh = (int)(rem2 % h_out);
+    int b = (int)(rem2 / h_out);
+
+    int ih = oh << 1;
+    int iw = ow << 1;
+    float s00 = to_f32(src[(((int64_t)b * h_in + ih) * w_in + iw) * c + ch]);
+    float s01 = to_f32(src[(((int64_t)b * h_in + ih) * w_in + (iw + 1)) * c + ch]);
+    float s10 = to_f32(src[(((int64_t)b * h_in + (ih + 1)) * w_in + iw) * c + ch]);
+    float s11 = to_f32(src[(((int64_t)b * h_in + (ih + 1)) * w_in + (iw + 1)) * c + ch]);
+    dst[idx] = from_f32<__nv_bfloat16>(0.25f * ((s00 + s01) + (s10 + s11)));
+}
+
+// Concatenate along last dimension in NHWC: `[rows, c_a] + [rows, c_b] -> [rows, c_a + c_b]`
+__global__ void concat_last_dim_bf16_kernel(
+    const __nv_bfloat16* __restrict__ a,
+    int c_a,
+    const __nv_bfloat16* __restrict__ b,
+    int c_b,
+    __nv_bfloat16* __restrict__ out,
+    int64_t rows
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int c_tot = c_a + c_b;
+    int64_t total = rows * c_tot;
+    if (idx >= total) return;
+    int64_t r = idx / c_tot;
+    int c = (int)(idx - r * c_tot);
+    out[idx] = (c < c_a) ? a[r * c_a + c] : b[r * c_b + (c - c_a)];
+}
+
+// Exact GEGLU (`comfy/ldm/modules/attention.py:GEGLU`): `x, gate = proj.chunk(2, dim=-1); x * F.gelu(gate)`
+__global__ void geglu_bf16_kernel(
+    const __nv_bfloat16* __restrict__ proj,
+    __nv_bfloat16* __restrict__ out,
+    int64_t rows,
+    int dim
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = rows * dim;
+    if (idx >= total) return;
+    int64_t r = idx / dim;
+    int c = (int)(idx - r * dim);
+    const __nv_bfloat16* p_row = proj + r * (2 * dim);
+    float x = to_f32(p_row[c]);
+    float g = to_f32(p_row[c + dim]);
+    out[idx] = from_f32<__nv_bfloat16>(x * gelu_exact_f(g));
+}
+
+__global__ void gelu_exact_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ out,
+    int64_t n
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        out[idx] = from_f32<__nv_bfloat16>(gelu_exact_f(to_f32(x[idx])));
+    }
+}
+
+__global__ void scale_bf16_kernel(
+    __nv_bfloat16* __restrict__ x,
+    float scale,
+    int64_t n
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        x[idx] = from_f32<__nv_bfloat16>(to_f32(x[idx]) * scale);
+    }
+}
+
+// AnimateDiff-Evolved `(B_cond * F, S, C)` -> `(B_cond * S, F, C)` + optional temporal PositionalEncoding `pe_f32[f, c]`
+__global__ void ad_bfsc_to_bsfc_pe_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    const float* __restrict__ pe_f32,
+    __nv_bfloat16* __restrict__ dst,
+    int b_cond,
+    int f,
+    int s,
+    int c,
+    int pe_len
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)b_cond * s * f * c;
+    if (idx >= total) return;
+
+    int ch = (int)(idx % c);
+    int64_t rem1 = idx / c;
+    int fr = (int)(rem1 % f);
+    int64_t rem2 = rem1 / f;
+    int sp = (int)(rem2 % s);
+    int b = (int)(rem2 / s);
+
+    float v = to_f32(src[(((int64_t)b * f + fr) * s + sp) * c + ch]);
+    if (pe_f32 != nullptr && fr < pe_len) {
+        v += pe_f32[(int64_t)fr * c + ch];
+    }
+    dst[idx] = from_f32<__nv_bfloat16>(v);
+}
+
+// AnimateDiff-Evolved `(B_cond * S, F, C)` -> `(B_cond * F, S, C)`
+__global__ void ad_bsfc_to_bfsc_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int b_cond,
+    int f,
+    int s,
+    int c
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)b_cond * f * s * c;
+    if (idx >= total) return;
+
+    int ch = (int)(idx % c);
+    int64_t rem1 = idx / c;
+    int sp = (int)(rem1 % s);
+    int64_t rem2 = rem1 / s;
+    int fr = (int)(rem2 % f);
+    int b = (int)(rem2 / f);
+
+    dst[idx] = src[(((int64_t)b * s + sp) * f + fr) * c + ch];
+}
+
+// Sliding temporal context-window gather/scatter/finalize for AnimateDiff-Evolved (`ContextOptions`)
+__global__ void ad_gather_window_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src_bfsc,
+    const int32_t* __restrict__ sub_idxs,
+    __nv_bfloat16* __restrict__ dst_sub,
+    int b_cond,
+    int full_f,
+    int sub_f,
+    int64_t s_c
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)b_cond * sub_f * s_c;
+    if (idx >= total) return;
+
+    int64_t sc_idx = idx % s_c;
+    int64_t rem = idx / s_c;
+    int sf = (int)(rem % sub_f);
+    int b = (int)(rem / sub_f);
+    int ff = sub_idxs[sf];
+    dst_sub[idx] = src_bfsc[((int64_t)b * full_f + ff) * s_c + sc_idx];
+}
+
+__global__ void ad_scatter_add_window_f32_kernel(
+    const __nv_bfloat16* __restrict__ sub_bfsc,
+    const int32_t* __restrict__ sub_idxs,
+    const float* __restrict__ weights_f32,
+    float* __restrict__ acc_val_f32,
+    float* __restrict__ acc_w_f32,
+    int b_cond,
+    int full_f,
+    int sub_f,
+    int64_t s_c
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)b_cond * sub_f * s_c;
+    if (idx >= total) return;
+
+    int64_t sc_idx = idx % s_c;
+    int64_t rem = idx / s_c;
+    int sf = (int)(rem % sub_f);
+    int b = (int)(rem / sub_f);
+    int ff = sub_idxs[sf];
+    float w = weights_f32[sf];
+    int64_t dst_off = ((int64_t)b * full_f + ff) * s_c + sc_idx;
+    atomicAdd(&acc_val_f32[dst_off], to_f32(sub_bfsc[idx]) * w);
+    if (b == 0 && sc_idx == 0) {
+        atomicAdd(&acc_w_f32[ff], w);
+    }
+}
+
+__global__ void ad_finalize_window_bf16_kernel(
+    const float* __restrict__ acc_val_f32,
+    const float* __restrict__ acc_w_f32,
+    __nv_bfloat16* __restrict__ dst_bfsc,
+    int b_cond,
+    int full_f,
+    int64_t s_c
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)b_cond * full_f * s_c;
+    if (idx >= total) return;
+
+    int ff = (int)((idx / s_c) % full_f);
+    float w = fmaxf(acc_w_f32[ff], 1e-12f);
+    dst_bfsc[idx] = from_f32<__nv_bfloat16>(acc_val_f32[idx] / w);
+}
+
+__global__ void __launch_bounds__(256) softmax_rows_bf16_kernel(
+    __nv_bfloat16* __restrict__ x,
+    int cols
+) {
+    __shared__ float smem_red[8];
+    int row = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    __nv_bfloat16* r_ptr = x + (int64_t)row * cols;
+
+    float local_max = -1e30f;
+    for (int c = tid; c < cols; c += 256) {
+        local_max = fmaxf(local_max, to_f32(r_ptr[c]));
+    }
+    float row_max = block_reduce_max_256(local_max, smem_red);
+
+    float local_sum = 0.0f;
+    for (int c = tid; c < cols; c += 256) {
+        local_sum += expf(to_f32(r_ptr[c]) - row_max);
+    }
+    float inv_sum = 1.0f / fmaxf(block_reduce_sum_256(local_sum, smem_red), 1e-20f);
+
+    for (int c = tid; c < cols; c += 256) {
+        float p = expf(to_f32(r_ptr[c]) - row_max) * inv_sum;
+        r_ptr[c] = from_f32<__nv_bfloat16>(p);
+    }
+}
+
+// 3D/2D Patchify `[B, C, F, H, W]` (pad-by-edge/replicate like `comfy.ldm.common_dit.pad_to_patch_size`)
+// -> `[B, F_p * H_p * W_p, C * pt * ph * pw]` (`(c, qt, qh, qw)` order, matching `Flux` rearrange & `Wan` Conv3d!)
+template <typename SrcT>
+__global__ void patchify_3d_to_bf16_kernel(
+    const SrcT* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int b_count,
+    int c_in,
+    int f_in,
+    int h_in,
+    int w_in,
+    int f_p,
+    int h_p,
+    int w_p,
+    int pt,
+    int ph,
+    int pw
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int patch_vol = pt * ph * pw;
+    int feat_dim = c_in * patch_vol;
+    int num_tok = f_p * h_p * w_p;
+    int64_t total = (int64_t)b_count * num_tok * feat_dim;
+    if (idx >= total) return;
+
+    int feat = (int)(idx % feat_dim);
+    int64_t rem1 = idx / feat_dim;
+    int tok = (int)(rem1 % num_tok);
+    int b = (int)(rem1 / num_tok);
+
+    int c = feat / patch_vol;
+    int pv = feat - c * patch_vol;
+    int qw = pv % pw;
+    int qth = pv / pw;
+    int qh = qth % ph;
+    int qt = qth / ph;
+
+    int wp = tok % w_p;
+    int fhp = tok / w_p;
+    int hp = fhp % h_p;
+    int fp = fhp / h_p;
+
+    // `pad_to_patch_size` uses circular/edge pad; clamping to `[0, dim_in - 1]` / circular matches exact dims (divisible in 99.9%, circular when odd):
+    int fi = (fp * pt + qt) % f_in;
+    int hi = (hp * ph + qh) % h_in;
+    int wi = (wp * pw + qw) % w_in;
+
+    int64_t src_off = ((((int64_t)b * c_in + c) * f_in + fi) * h_in + hi) * w_in + wi;
+    dst[idx] = from_f32<__nv_bfloat16>(to_f32<SrcT>(src[src_off]));
+}
+
+// 3D/2D Unpatchify `[B, tok_stride_b, feat_dim]` -> `[B, C, F_out, H_out, W_out]`
+// `c_innermost == 0`: `(c, qt, qh, qw)` (Flux)
+// `c_innermost == 1`: `(qt, qh, qw, c)` (Wan `einsum('bfhwpqrc->bcfphqwr')`)
+template <typename DstT>
+__global__ void unpatchify_3d_from_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    int64_t src_b_stride,
+    DstT* __restrict__ dst,
+    int b_count,
+    int c_out,
+    int f_out,
+    int h_out,
+    int w_out,
+    int h_p,
+    int w_p,
+    int pt,
+    int ph,
+    int pw,
+    int c_innermost
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)b_count * c_out * f_out * h_out * w_out;
+    if (idx >= total) return;
+
+    int wi = (int)(idx % w_out);
+    int64_t r1 = idx / w_out;
+    int hi = (int)(r1 % h_out);
+    int64_t r2 = r1 / h_out;
+    int fi = (int)(r2 % f_out);
+    int64_t r3 = r2 / f_out;
+    int c = (int)(r3 % c_out);
+    int b = (int)(r3 / c_out);
+
+    int fp = fi / pt;
+    int qt = fi - fp * pt;
+    int hp = hi / ph;
+    int qh = hi - hp * ph;
+    int wp = wi / pw;
+    int qw = wi - wp * pw;
+
+    int tok = (fp * h_p + hp) * w_p + wp;
+    int patch_vol = pt * ph * pw;
+    int feat_dim = c_out * patch_vol;
+    int pv = (qt * ph + qh) * pw + qw;
+    int feat = (c_innermost != 0) ? (pv * c_out + c) : (c * patch_vol + pv);
+
+    float v = to_f32(src[(int64_t)b * src_b_stride + (int64_t)tok * feat_dim + feat]);
+    dst[idx] = from_f32<DstT>(v);
+}
+
+} // namespace
+
+extern "C" {
+
+void dk_rms_rope_2x2_strided_bf16(
+    const void* src_bf16,
+    int64_t src_b_stride,
+    int64_t src_s_stride,
+    const void* rms_w_bf16,
+    const float* freqs_2x2,
+    int freqs_b,
+    int rot_pairs,
+    void* dst_bf16,
+    int64_t dst_b_stride,
+    int64_t dst_s_stride,
+    int b_count,
+    int s_count,
+    int heads,
+    int head_dim,
+    int norm_mode,
+    float eps,
+    void* stream
+) {
+    int rows = b_count * s_count;
+    if (rows <= 0 || heads <= 0 || head_dim <= 0) return;
+    cudaStream_t cu_s = (cudaStream_t)stream;
+    if (norm_mode == 1) {
+        dim3 grid((unsigned int)rows, (unsigned int)heads);
+        rms_rope_2x2_per_head_bf16_kernel<<<grid, 32, 0, cu_s>>>(
+            (const __nv_bfloat16*)src_bf16, src_b_stride, src_s_stride,
+            (const __nv_bfloat16*)rms_w_bf16, freqs_2x2, freqs_b, rot_pairs,
+            (__nv_bfloat16*)dst_bf16, dst_b_stride, dst_s_stride,
+            s_count, head_dim, eps
+        );
+    } else {
+        rms_rope_2x2_full_or_none_bf16_kernel<<<(unsigned int)rows, 256, 0, cu_s>>>(
+            (const __nv_bfloat16*)src_bf16, src_b_stride, src_s_stride,
+            (const __nv_bfloat16*)rms_w_bf16, freqs_2x2, freqs_b, rot_pairs,
+            (__nv_bfloat16*)dst_bf16, dst_b_stride, dst_s_stride,
+            s_count, heads, head_dim, (norm_mode == 2) ? 1 : 0, eps
+        );
+    }
+}
+
+void dk_layernorm_adaln_bf16(
+    const void* x_bf16,
+    const void* norm_w_bf16,
+    const void* norm_b_bf16,
+    const void* shift_bf16,
+    int64_t shift_b_stride,
+    int64_t shift_s_stride,
+    const void* scale_bf16,
+    int64_t scale_b_stride,
+    int64_t scale_s_stride,
+    const void* base_shift_bf16,
+    const void* base_scale_bf16,
+    int mod_s,
+    void* out_bf16,
+    int b_count,
+    int s_count,
+    int dim,
+    float eps,
+    void* stream
+) {
+    int rows = b_count * s_count;
+    if (rows <= 0 || dim <= 0) return;
+    layernorm_adaln_bf16_kernel<<<(unsigned int)rows, 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)x_bf16,
+        (const __nv_bfloat16*)norm_w_bf16,
+        (const __nv_bfloat16*)norm_b_bf16,
+        (const __nv_bfloat16*)shift_bf16, shift_b_stride, shift_s_stride,
+        (const __nv_bfloat16*)scale_bf16, scale_b_stride, scale_s_stride,
+        (const __nv_bfloat16*)base_shift_bf16,
+        (const __nv_bfloat16*)base_scale_bf16,
+        mod_s,
+        (__nv_bfloat16*)out_bf16,
+        s_count, dim, eps
+    );
+}
+
+void dk_gated_residual_adaln_bf16(
+    void* x_bf16,
+    const void* branch_bf16,
+    int64_t branch_b_stride,
+    int64_t branch_s_stride,
+    const void* gate_bf16,
+    int64_t gate_b_stride,
+    int64_t gate_s_stride,
+    const void* base_gate_bf16,
+    int mod_s,
+    int b_count,
+    int s_count,
+    int dim,
+    void* stream
+) {
+    int64_t total = (int64_t)b_count * s_count * dim;
+    if (total <= 0) return;
+    gated_residual_adaln_bf16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (__nv_bfloat16*)x_bf16,
+        (const __nv_bfloat16*)branch_bf16, branch_b_stride, branch_s_stride,
+        (const __nv_bfloat16*)gate_bf16, gate_b_stride, gate_s_stride,
+        (const __nv_bfloat16*)base_gate_bf16,
+        mod_s, b_count, s_count, dim
+    );
+}
+
+void dk_flux_mlp_act_strided_bf16(
+    const void* src_bf16,
+    int64_t src_row_stride,
+    void* dst_bf16,
+    int64_t dst_row_stride,
+    int64_t rows,
+    int mlp_hidden_dim,
+    int act_type,
+    void* stream
+) {
+    int64_t total = rows * mlp_hidden_dim;
+    if (total <= 0) return;
+    flux_mlp_act_strided_bf16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)src_bf16, src_row_stride,
+        (__nv_bfloat16*)dst_bf16, dst_row_stride,
+        rows, mlp_hidden_dim, act_type
+    );
+}
+
+void dk_copy_2d_strided_bf16(
+    const void* src_bf16,
+    int64_t src_b_stride,
+    int64_t src_s_stride,
+    void* dst_bf16,
+    int64_t dst_b_stride,
+    int64_t dst_s_stride,
+    int b_count,
+    int s_count,
+    int cols,
+    void* stream
+) {
+    int64_t total = (int64_t)b_count * s_count * cols;
+    if (total <= 0) return;
+    copy_2d_strided_bf16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)src_bf16, src_b_stride, src_s_stride,
+        (__nv_bfloat16*)dst_bf16, dst_b_stride, dst_s_stride,
+        b_count, s_count, cols
+    );
+}
+
+void dk_nchw_to_nhwc_bf16(
+    const void* src,
+    void* dst_bf16,
+    int n,
+    int c,
+    int hw,
+    int in_dtype_code,
+    void* stream
+) {
+    int64_t total = (int64_t)n * c * hw;
+    if (total <= 0) return;
+    unsigned int blocks = (unsigned int)((total + 255) / 256);
+    cudaStream_t cu_s = (cudaStream_t)stream;
+    if (in_dtype_code == 1) {
+        nchw_to_nhwc_bf16_kernel<__nv_bfloat16><<<blocks, 256, 0, cu_s>>>(
+            (const __nv_bfloat16*)src, (__nv_bfloat16*)dst_bf16, n, c, hw
+        );
+    } else if (in_dtype_code == 2) {
+        nchw_to_nhwc_bf16_kernel<__half><<<blocks, 256, 0, cu_s>>>(
+            (const __half*)src, (__nv_bfloat16*)dst_bf16, n, c, hw
+        );
+    } else {
+        nchw_to_nhwc_bf16_kernel<float><<<blocks, 256, 0, cu_s>>>(
+            (const float*)src, (__nv_bfloat16*)dst_bf16, n, c, hw
+        );
+    }
+}
+
+void dk_nhwc_bf16_to_nchw(
+    const void* src_bf16,
+    void* dst,
+    int n,
+    int c,
+    int hw,
+    int out_dtype_code,
+    void* stream
+) {
+    int64_t total = (int64_t)n * c * hw;
+    if (total <= 0) return;
+    unsigned int blocks = (unsigned int)((total + 255) / 256);
+    cudaStream_t cu_s = (cudaStream_t)stream;
+    if (out_dtype_code == 1) {
+        nhwc_bf16_to_nchw_kernel<__nv_bfloat16><<<blocks, 256, 0, cu_s>>>(
+            (const __nv_bfloat16*)src_bf16, (__nv_bfloat16*)dst, n, c, hw
+        );
+    } else if (out_dtype_code == 2) {
+        nhwc_bf16_to_nchw_kernel<__half><<<blocks, 256, 0, cu_s>>>(
+            (const __nv_bfloat16*)src_bf16, (__half*)dst, n, c, hw
+        );
+    } else {
+        nhwc_bf16_to_nchw_kernel<float><<<blocks, 256, 0, cu_s>>>(
+            (const __nv_bfloat16*)src_bf16, (float*)dst, n, c, hw
+        );
+    }
+}
+
+void dk_groupnorm_silu_nhwc_bf16(
+    const void* x_bf16,
+    const float* w_f32,
+    const float* b_f32,
+    void* out_bf16,
+    int n,
+    int hw,
+    int c,
+    int num_groups,
+    float eps,
+    int apply_silu,
+    void* stream
+) {
+    int total_groups = n * num_groups;
+    if (total_groups <= 0 || hw <= 0 || c <= 0) return;
+    cudaStream_t cu_s = (cudaStream_t)stream;
+    if (hw >= 8192) {
+        groupnorm_silu_nhwc_bf16_kernel<512><<<(unsigned int)total_groups, 512, 0, cu_s>>>(
+            (const __nv_bfloat16*)x_bf16, w_f32, b_f32, (__nv_bfloat16*)out_bf16,
+            hw, c, num_groups, eps, apply_silu
+        );
+    } else {
+        groupnorm_silu_nhwc_bf16_kernel<256><<<(unsigned int)total_groups, 256, 0, cu_s>>>(
+            (const __nv_bfloat16*)x_bf16, w_f32, b_f32, (__nv_bfloat16*)out_bf16,
+            hw, c, num_groups, eps, apply_silu
+        );
+    }
+}
+
+void dk_im2col_2d_slice_nhwc_bf16(
+    const void* x_bf16,
+    void* col_bf16,
+    int64_t row_offset,
+    int64_t row_count,
+    int h_in,
+    int w_in,
+    int c_in,
+    int h_out,
+    int w_out,
+    int kh,
+    int kw,
+    int stride_h,
+    int stride_w,
+    int pad_top,
+    int pad_left,
+    void* stream
+) {
+    if (row_count <= 0 || h_out <= 0 || w_out <= 0 || c_in <= 0 || kh <= 0 || kw <= 0) return;
+    cudaStream_t cu_s = (cudaStream_t)stream;
+    if ((c_in % 8) == 0 && ((uintptr_t)x_bf16 % 16) == 0 && ((uintptr_t)col_bf16 % 16) == 0) {
+        int c_v8 = c_in >> 3;
+        int64_t total_v8 = row_count * kh * kw * c_v8;
+        im2col_2d_nhwc_bf16_vec8_kernel<<<(unsigned int)((total_v8 + 255) / 256), 256, 0, cu_s>>>(
+            (const uint4*)x_bf16, (uint4*)col_bf16,
+            row_offset, row_count, h_in, w_in, c_v8, h_out, w_out, kh, kw, stride_h, stride_w, pad_top, pad_left
+        );
+    } else {
+        int64_t total = row_count * kh * kw * c_in;
+        im2col_2d_nhwc_bf16_scalar_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, cu_s>>>(
+            (const __nv_bfloat16*)x_bf16, (__nv_bfloat16*)col_bf16,
+            row_offset, row_count, h_in, w_in, c_in, h_out, w_out, kh, kw, stride_h, stride_w, pad_top, pad_left
+        );
+    }
+}
+
+void dk_im2col_2d_nhwc_bf16(
+    const void* x_bf16,
+    void* col_bf16,
+    int n,
+    int h_in,
+    int w_in,
+    int c_in,
+    int h_out,
+    int w_out,
+    int kh,
+    int kw,
+    int stride_h,
+    int stride_w,
+    int pad_top,
+    int pad_left,
+    void* stream
+) {
+    dk_im2col_2d_slice_nhwc_bf16(
+        x_bf16, col_bf16, 0, (int64_t)n * h_out * w_out,
+        h_in, w_in, c_in, h_out, w_out, kh, kw, stride_h, stride_w, pad_top, pad_left, stream
+    );
+}
+
+void dk_bias_add_residual_bf16(
+    void* y_bf16,
+    const float* bias_f32,
+    const void* resid_bf16,
+    int64_t rows,
+    int cols,
+    float resid_scale,
+    void* stream
+) {
+    int64_t total = rows * cols;
+    if (total <= 0) return;
+    bias_add_residual_bf16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (__nv_bfloat16*)y_bf16, bias_f32, (const __nv_bfloat16*)resid_bf16, rows, cols, resid_scale
+    );
+}
+
+void dk_add_emb_nhwc_bf16(
+    void* h_bf16,
+    const void* emb_bf16,
+    int n,
+    int n_emb,
+    int hw,
+    int c,
+    int is_scale_shift,
+    void* stream
+) {
+    int64_t total = (int64_t)n * hw * c;
+    if (total <= 0) return;
+    add_emb_nhwc_bf16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (__nv_bfloat16*)h_bf16, (const __nv_bfloat16*)emb_bf16, n, n_emb, hw, c, is_scale_shift
+    );
+}
+
+void dk_upsample2x_nearest_nhwc_bf16(
+    const void* src_bf16,
+    void* dst_bf16,
+    int n,
+    int h_in,
+    int w_in,
+    int c,
+    void* stream
+) {
+    int64_t total = (int64_t)n * (h_in * 2) * (w_in * 2) * c;
+    if (total <= 0) return;
+    upsample2x_nearest_nhwc_bf16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)src_bf16, (__nv_bfloat16*)dst_bf16, n, h_in, w_in, c
+    );
+}
+
+void dk_avgpool2x_nhwc_bf16(
+    const void* src_bf16,
+    void* dst_bf16,
+    int n,
+    int h_in,
+    int w_in,
+    int c,
+    void* stream
+) {
+    int64_t total = (int64_t)n * (h_in >> 1) * (w_in >> 1) * c;
+    if (total <= 0) return;
+    avgpool2x_nhwc_bf16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)src_bf16, (__nv_bfloat16*)dst_bf16, n, h_in, w_in, c
+    );
+}
+
+void dk_concat_last_dim_bf16(
+    const void* a_bf16,
+    int c_a,
+    const void* b_bf16,
+    int c_b,
+    void* out_bf16,
+    int64_t rows,
+    void* stream
+) {
+    int64_t total = rows * (c_a + c_b);
+    if (total <= 0) return;
+    concat_last_dim_bf16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)a_bf16, c_a, (const __nv_bfloat16*)b_bf16, c_b, (__nv_bfloat16*)out_bf16, rows
+    );
+}
+
+void dk_geglu_bf16(
+    const void* proj_bf16,
+    void* out_bf16,
+    int64_t rows,
+    int dim,
+    void* stream
+) {
+    int64_t total = rows * dim;
+    if (total <= 0) return;
+    geglu_bf16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)proj_bf16, (__nv_bfloat16*)out_bf16, rows, dim
+    );
+}
+
+void dk_gelu_exact_bf16(
+    const void* x_bf16,
+    void* out_bf16,
+    int64_t n,
+    void* stream
+) {
+    if (n <= 0) return;
+    gelu_exact_bf16_kernel<<<(unsigned int)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)x_bf16, (__nv_bfloat16*)out_bf16, n
+    );
+}
+
+void dk_scale_bf16(
+    void* x_bf16,
+    float scale,
+    int64_t n,
+    void* stream
+) {
+    if (n <= 0) return;
+    scale_bf16_kernel<<<(unsigned int)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (__nv_bfloat16*)x_bf16, scale, n
+    );
+}
+
+void dk_ad_bfsc_to_bsfc_pe_bf16(
+    const void* src_bf16,
+    const float* pe_f32,
+    void* dst_bf16,
+    int b_cond,
+    int f,
+    int s,
+    int c,
+    int pe_len,
+    void* stream
+) {
+    int64_t total = (int64_t)b_cond * f * s * c;
+    if (total <= 0) return;
+    ad_bfsc_to_bsfc_pe_bf16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)src_bf16, pe_f32, (__nv_bfloat16*)dst_bf16, b_cond, f, s, c, pe_len
+    );
+}
+
+void dk_ad_bsfc_to_bfsc_bf16(
+    const void* src_bf16,
+    void* dst_bf16,
+    int b_cond,
+    int f,
+    int s,
+    int c,
+    void* stream
+) {
+    int64_t total = (int64_t)b_cond * f * s * c;
+    if (total <= 0) return;
+    ad_bsfc_to_bfsc_bf16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)src_bf16, (__nv_bfloat16*)dst_bf16, b_cond, f, s, c
+    );
+}
+
+void dk_ad_gather_window_bf16(
+    const void* src_bfsc_bf16,
+    const int32_t* sub_idxs_dev,
+    void* dst_sub_bf16,
+    int b_cond,
+    int full_f,
+    int sub_f,
+    int64_t s_c,
+    void* stream
+) {
+    int64_t total = (int64_t)b_cond * sub_f * s_c;
+    if (total <= 0) return;
+    ad_gather_window_bf16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)src_bfsc_bf16, sub_idxs_dev, (__nv_bfloat16*)dst_sub_bf16,
+        b_cond, full_f, sub_f, s_c
+    );
+}
+
+void dk_ad_scatter_add_window_f32(
+    const void* sub_bfsc_bf16,
+    const int32_t* sub_idxs_dev,
+    const float* weights_f32,
+    float* acc_val_f32,
+    float* acc_w_f32,
+    int b_cond,
+    int full_f,
+    int sub_f,
+    int64_t s_c,
+    void* stream
+) {
+    int64_t total = (int64_t)b_cond * sub_f * s_c;
+    if (total <= 0) return;
+    ad_scatter_add_window_f32_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)sub_bfsc_bf16, sub_idxs_dev, weights_f32, acc_val_f32, acc_w_f32,
+        b_cond, full_f, sub_f, s_c
+    );
+}
+
+void dk_ad_finalize_window_bf16(
+    const float* acc_val_f32,
+    const float* acc_w_f32,
+    void* dst_bfsc_bf16,
+    int b_cond,
+    int full_f,
+    int64_t s_c,
+    void* stream
+) {
+    int64_t total = (int64_t)b_cond * full_f * s_c;
+    if (total <= 0) return;
+    ad_finalize_window_bf16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        acc_val_f32, acc_w_f32, (__nv_bfloat16*)dst_bfsc_bf16, b_cond, full_f, s_c
+    );
+}
+
+void dk_softmax_rows_bf16(
+    void* x_bf16,
+    int rows,
+    int cols,
+    void* stream
+) {
+    if (rows <= 0 || cols <= 0) return;
+    softmax_rows_bf16_kernel<<<(unsigned int)rows, 256, 0, (cudaStream_t)stream>>>(
+        (__nv_bfloat16*)x_bf16, cols
+    );
+}
+
+void dk_patchify_3d_to_bf16(
+    const void* src,
+    void* dst_bf16,
+    int b_count,
+    int c_in,
+    int f_in,
+    int h_in,
+    int w_in,
+    int pt,
+    int ph,
+    int pw,
+    int in_dtype_code,
+    void* stream
+) {
+    int f_p = (f_in + pt - 1) / pt;
+    int h_p = (h_in + ph - 1) / ph;
+    int w_p = (w_in + pw - 1) / pw;
+    int64_t total = (int64_t)b_count * f_p * h_p * w_p * c_in * pt * ph * pw;
+    if (total <= 0) return;
+    unsigned int blocks = (unsigned int)((total + 255) / 256);
+    cudaStream_t cu_s = (cudaStream_t)stream;
+    if (in_dtype_code == 1) {
+        patchify_3d_to_bf16_kernel<__nv_bfloat16><<<blocks, 256, 0, cu_s>>>(
+            (const __nv_bfloat16*)src, (__nv_bfloat16*)dst_bf16,
+            b_count, c_in, f_in, h_in, w_in, f_p, h_p, w_p, pt, ph, pw
+        );
+    } else if (in_dtype_code == 2) {
+        patchify_3d_to_bf16_kernel<__half><<<blocks, 256, 0, cu_s>>>(
+            (const __half*)src, (__nv_bfloat16*)dst_bf16,
+            b_count, c_in, f_in, h_in, w_in, f_p, h_p, w_p, pt, ph, pw
+        );
+    } else {
+        patchify_3d_to_bf16_kernel<float><<<blocks, 256, 0, cu_s>>>(
+            (const float*)src, (__nv_bfloat16*)dst_bf16,
+            b_count, c_in, f_in, h_in, w_in, f_p, h_p, w_p, pt, ph, pw
+        );
+    }
+}
+
+void dk_unpatchify_3d_from_bf16(
+    const void* src_bf16,
+    int64_t src_b_stride,
+    void* dst,
+    int b_count,
+    int c_out,
+    int f_out,
+    int h_out,
+    int w_out,
+    int pt,
+    int ph,
+    int pw,
+    int c_innermost,
+    int out_dtype_code,
+    void* stream
+) {
+    int h_p = (h_out + ph - 1) / ph;
+    int w_p = (w_out + pw - 1) / pw;
+    int64_t total = (int64_t)b_count * c_out * f_out * h_out * w_out;
+    if (total <= 0) return;
+    unsigned int blocks = (unsigned int)((total + 255) / 256);
+    cudaStream_t cu_s = (cudaStream_t)stream;
+    if (out_dtype_code == 1) {
+        unpatchify_3d_from_bf16_kernel<__nv_bfloat16><<<blocks, 256, 0, cu_s>>>(
+            (const __nv_bfloat16*)src_bf16, src_b_stride, (__nv_bfloat16*)dst,
+            b_count, c_out, f_out, h_out, w_out, h_p, w_p, pt, ph, pw, c_innermost
+        );
+    } else if (out_dtype_code == 2) {
+        unpatchify_3d_from_bf16_kernel<__half><<<blocks, 256, 0, cu_s>>>(
+            (const __nv_bfloat16*)src_bf16, src_b_stride, (__half*)dst,
+            b_count, c_out, f_out, f_out == 0 ? 0 : h_out, w_out, h_p, w_p, pt, ph, pw, c_innermost
+        );
+    } else {
+        unpatchify_3d_from_bf16_kernel<float><<<blocks, 256, 0, cu_s>>>(
+            (const __nv_bfloat16*)src_bf16, src_b_stride, (float*)dst,
+            b_count, c_out, f_out, h_out, w_out, h_p, w_p, pt, ph, pw, c_innermost
+        );
+    }
+}
+
+} // extern "C"

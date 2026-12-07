@@ -1,0 +1,266 @@
+{
+  "autoencoder_kl": {
+    "sd15_vae_safetensors": {
+      "decode": {
+        "cosine_sim": 0.999783,
+        "sqnr_db": 33.62,
+        "psnr_01_db": 50.83,
+        "max_abs_diff": 0.060059,
+        "mean_abs_diff": 0.001953
+      },
+      "encode": {
+        "cosine_sim": 0.999934,
+        "sqnr_db": 38.78,
+        "psnr_01_db": 27.14,
+        "max_abs_diff": 0.90625,
+        "mean_abs_diff": 0.022698
+      }
+    },
+    "sd15_vae_legacy_pt": {
+      "decode": {
+        "cosine_sim": 0.999509,
+        "sqnr_db": 30.08,
+        "psnr_01_db": 47.91,
+        "max_abs_diff": 0.080078,
+        "mean_abs_diff": 0.002518
+      },
+      "encode": {
+        "cosine_sim": 0.999936,
+        "sqnr_db": 38.94,
+        "psnr_01_db": 25.97,
+        "max_abs_diff": 1.0,
+        "mean_abs_diff": 0.026065
+      }
+    },
+    "sdxl_vae_safetensors": {
+      "decode": {
+        "cosine_sim": 0.999783,
+        "sqnr_db": 33.62,
+        "psnr_01_db": 54.01,
+        "max_abs_diff": 0.038574,
+        "mean_abs_diff": 0.00129
+      },
+      "encode": {
+        "cosine_sim": 0.993371,
+        "sqnr_db": 18.11,
+        "psnr_01_db": 4.23,
+        "max_abs_diff": 10.859375,
+        "mean_abs_diff": 0.275826
+      }
+    },
+    "anything_v3_embedded_ckpt_vae": {
+      "decode": {
+        "cosine_sim": 0.999565,
+        "sqnr_db": 30.59,
+        "psnr_01_db": 49.22,
+        "max_abs_diff": 0.091797,
+        "mean_abs_diff": 0.002199
+      }
+    }
+  },
+  "sd15_unet": {
+    "sd15_safetensors": {
+      "single_step": {
+        "cosine_sim": 0.999996,
+        "sqnr_db": 50.83,
+        "psnr_01_db": 50.8,
+        "max_abs_diff": 0.019531,
+        "mean_abs_diff": 0.001983
+      },
+      "e2e_20step_cfg7": {
+        "cosine_sim": 0.988761,
+        "sqnr_db": 16.47,
+        "psnr_01_db": 5.44,
+        "max_abs_diff": 5.167199,
+        "mean_abs_diff": 0.33626
+      }
+    },
+    "anything_v3_legacy_ckpt": {
+      "single_step": {
+        "cosine_sim": 0.999996,
+        "sqnr_db": 50.79,
+        "psnr_01_db": 50.78,
+        "max_abs_diff": 0.017578,
+        "mean_abs_diff": 0.002026
+      },
+      "e2e_20step_cfg7": {
+        "cosine_sim": 0.998163,
+        "sqnr_db": 24.35,
+        "psnr_01_db": 11.36,
+        "max_abs_diff": 2.98447,
+        "mean_abs_diff": 0.180548
+      }
+    }
+  },
+  "animatediff_evolved": {
+    "ad_v2_16f": {
+      "single_step_cfg7": {
+        "cosine_sim": 0.99982,
+        "sqnr_db": 34.43,
+        "psnr_01_db": -1.37,
+        "max_abs_diff": 9.411591,
+        "mean_abs_diff": 0.687062
+      },
+      "e2e_8step_cfg7": {
+        "cosine_sim": 0.97417,
+        "sqnr_db": 12.82,
+        "psnr_01_db": 1.82,
+        "max_abs_diff": 13.934697,
+        "mean_abs_diff": 0.586251
+      }
+    },
+    "ad_v3_16f": {
+      "single_step_cfg7": {
+        "cosine_sim": 0.999808,
+        "sqnr_db": 34.15,
+        "psnr_01_db": -1.67,
+        "max_abs_diff": 10.45726,
+        "mean_abs_diff": 0.781083
+      },
+      "e2e_8step_cfg7": {
+        "cosine_sim": 0.987009,
+        "sqnr_db": 15.74,
+        "psnr_01_db": 4.3,
+        "max_abs_diff": 8.3635,
+        "mean_abs_diff": 0.445039
+      }
+    },
+    "ad_v2_24f_sliding_ctx16_ov4_pyramid": {
+      "single_step_cfg7": {
+        "cosine_sim": 0.999825,
+        "sqnr_db": 34.57,
+        "psnr_01_db": -1.22,
+        "max_abs_diff": 10.606659,
+        "mean_abs_diff": 0.711989
+      },
+      "e2e_8step_cfg7": {
+        "cosine_sim": 0.97075,
+        "sqnr_db": 12.34,
+        "psnr_01_db": -0.34,
+        "max_abs_diff": 10.715325,
+        "mean_abs_diff": 0.749243
+      }
+    },
+    "ad_v2_24f_full": {
+      "single_step_cfg7": {
+        "cosine_sim": 0.999829,
+        "sqnr_db": 34.67,
+        "psnr_01_db": -1.16,
+        "max_abs_diff": 9.560913,
+        "mean_abs_diff": 0.719885
+      },
+      "e2e_8step_cfg7": {
+        "cosine_sim": 0.986398,
+        "sqnr_db": 15.57,
+        "psnr_01_db": 3.36,
+        "max_abs_diff": 11.164351,
+        "mean_abs_diff": 0.461443
+      }
+    }
+  },
+  "sdxl_unet": {
+    "single_step": {
+      "cosine_sim": 0.999995,
+      "sqnr_db": 50.37,
+      "psnr_01_db": 50.4,
+      "max_abs_diff": 0.019531,
+      "mean_abs_diff": 0.002112
+    },
+    "e2e_12step_cfg7": {
+      "cosine_sim": 0.998832,
+      "sqnr_db": 26.23,
+      "psnr_01_db": 14.54,
+      "max_abs_diff": 5.170303,
+      "mean_abs_diff": 0.123606
+    },
+    "hotshotxl_pth_finite": true
+  },
+  "flux_mmdit": {
+    "flux1_schnell": {
+      "single_step": {
+        "cosine_sim": 0.999992,
+        "sqnr_db": 47.77,
+        "psnr_01_db": 16.92,
+        "max_abs_diff": 1.0,
+        "mean_abs_diff": 0.094576
+      },
+      "e2e_4step": {
+        "cosine_sim": 0.999997,
+        "sqnr_db": 52.64,
+        "psnr_01_db": 13.94,
+        "max_abs_diff": 1.384659,
+        "mean_abs_diff": 0.149769
+      }
+    },
+    "flux1_dev": {
+      "single_step": {
+        "cosine_sim": 0.999988,
+        "sqnr_db": 46.03,
+        "psnr_01_db": 16.75,
+        "max_abs_diff": 1.0,
+        "mean_abs_diff": 0.100669
+      }
+    },
+    "flux2_klein_4b": {
+      "single_step": {
+        "cosine_sim": 0.999783,
+        "sqnr_db": 33.62,
+        "psnr_01_db": 37.51,
+        "max_abs_diff": 0.074219,
+        "mean_abs_diff": 0.010493
+      }
+    },
+    "flux2_dev_32b": {
+      "single_step": {
+        "cosine_sim": 0.999918,
+        "sqnr_db": 37.87,
+        "psnr_01_db": 41.92,
+        "max_abs_diff": 0.035156,
+        "mean_abs_diff": 0.006265
+      }
+    }
+  },
+  "wan_dit": {
+    "wan22_ti2v_5b": {
+      "single_step_uniform": {
+        "cosine_sim": 0.999817,
+        "sqnr_db": 34.37,
+        "psnr_01_db": 32.27,
+        "max_abs_diff": 0.119141,
+        "mean_abs_diff": 0.019385
+      },
+      "single_step_per_frame_ti2v": {
+        "cosine_sim": 0.999809,
+        "sqnr_db": 34.16,
+        "psnr_01_db": 32.14,
+        "max_abs_diff": 0.246094,
+        "mean_abs_diff": 0.019348
+      },
+      "e2e_6step_cfg5": {
+        "cosine_sim": 0.986373,
+        "sqnr_db": 15.58,
+        "psnr_01_db": 18.18,
+        "max_abs_diff": 1.115462,
+        "mean_abs_diff": 0.091675
+      }
+    },
+    "wan22_t2v_14b": {
+      "single_step": {
+        "cosine_sim": 0.999792,
+        "sqnr_db": 33.78,
+        "psnr_01_db": 32.48,
+        "max_abs_diff": 0.099609,
+        "mean_abs_diff": 0.018921
+      }
+    },
+    "wan21_t2v_14b": {
+      "single_step": {
+        "cosine_sim": 0.999871,
+        "sqnr_db": 35.9,
+        "psnr_01_db": 34.18,
+        "max_abs_diff": 0.087402,
+        "mean_abs_diff": 0.01553
+      }
+    }
+  }
+}

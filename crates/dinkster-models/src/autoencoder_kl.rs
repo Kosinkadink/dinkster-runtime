@@ -1,0 +1,1425 @@
+//! 2D Image VAE (`AutoencoderKL`) Encoder & Decoder (`SD1.5`, `SDXL`, `Flux.1`)
+//! Supports `.safetensors`, `.pt`, `.pth`, and embedded `first_stage_model.*` inside `.ckpt` archives.
+//! Runs entirely in NHWC `BF16` with FP32 GroupNorm accumulation, vectorized `uint4` `im2col` +
+//! `cuBLASLt` Tensor-Core GEMMs, and tiled Tensor-Core `Dh=512` `AttnBlock` (zero OOM at any resolution).
+
+use anyhow::{bail, Context, Result};
+use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_kernels::{
+    dk_add_inplace_bf16, dk_bias_add_residual_bf16, dk_groupnorm_silu_nhwc_bf16,
+    dk_im2col_2d_slice_nhwc_bf16, dk_nchw_to_nhwc_bf16, dk_nhwc_bf16_to_nchw, dk_softmax_rows_bf16,
+    dk_transpose_to_bf16, dk_upsample2x_nearest_nhwc_bf16,
+};
+
+/// 48 MiB L2-resident `im2col` tile cap (stays inside 96 MiB GPU L2 cache and eliminates multi-GiB HBM workspaces!).
+pub const IM2COL_TILE_CAP_BYTES: usize = 48 << 20;
+use dinkster_nn::{par_copy_bytes, BlobBuilder, BlobSink};
+use dinkster_safetensors::SafetensorsFile;
+use half::bf16;
+use rayon::prelude::*;
+use std::ffi::c_void;
+use std::path::Path;
+use std::sync::Arc;
+
+const VAE_GN_GROUPS: usize = 32;
+const VAE_GN_EPS: f32 = 1e-6;
+
+#[derive(Debug, Clone)]
+pub struct Conv2dNhwcSpec {
+    pub c_in: usize,
+    pub c_out: usize,
+    pub kh: usize,
+    pub kw: usize,
+    pub w_bf16_off: usize,
+    pub bias_f32_off: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupNormSpec {
+    pub channels: usize,
+    pub num_groups: usize,
+    pub eps: f32,
+    pub w_f32_off: usize,
+    pub b_f32_off: usize,
+}
+
+#[derive(Debug, Clone)]
+struct VaeResBlockSpec {
+    norm1: GroupNormSpec,
+    conv1: Conv2dNhwcSpec,
+    norm2: GroupNormSpec,
+    conv2: Conv2dNhwcSpec,
+    shortcut: Option<Conv2dNhwcSpec>,
+}
+
+#[derive(Debug, Clone)]
+struct VaeAttnSpec {
+    norm: GroupNormSpec,
+    q: Conv2dNhwcSpec,
+    k: Conv2dNhwcSpec,
+    v: Conv2dNhwcSpec,
+    proj_out: Conv2dNhwcSpec,
+}
+
+#[derive(Debug, Clone)]
+struct VaeDownStage {
+    blocks: Vec<VaeResBlockSpec>,
+    attns: Vec<VaeAttnSpec>,
+    downsample: Option<Conv2dNhwcSpec>,
+}
+
+#[derive(Debug, Clone)]
+struct VaeUpStage {
+    blocks: Vec<VaeResBlockSpec>,
+    attns: Vec<VaeAttnSpec>,
+    upsample: Option<Conv2dNhwcSpec>,
+}
+
+#[derive(Debug, Clone)]
+struct VaeDecoderSpec {
+    z_channels: usize,
+    out_ch: usize,
+    post_quant_conv: Option<Conv2dNhwcSpec>,
+    conv_in: Conv2dNhwcSpec,
+    mid_block1: VaeResBlockSpec,
+    mid_attn1: VaeAttnSpec,
+    mid_block2: VaeResBlockSpec,
+    /// Ordered in execution order (`i_level = num_resolutions-1` down to `0`).
+    up_stages: Vec<VaeUpStage>,
+    norm_out: GroupNormSpec,
+    conv_out: Conv2dNhwcSpec,
+}
+
+#[derive(Debug, Clone)]
+struct VaeEncoderSpec {
+    in_channels: usize,
+    z_channels: usize,
+    double_z_channels: usize,
+    conv_in: Conv2dNhwcSpec,
+    down_stages: Vec<VaeDownStage>,
+    mid_block1: VaeResBlockSpec,
+    mid_attn1: VaeAttnSpec,
+    mid_block2: VaeResBlockSpec,
+    norm_out: GroupNormSpec,
+    conv_out: Conv2dNhwcSpec,
+    quant_conv: Option<Conv2dNhwcSpec>,
+}
+
+/// Packs a PyTorch Conv2d `[C_out, C_in, kH, kW]` (or Linear/1x1 `[C_out, C_in]`) into NHWC filter order
+/// `[C_out, kH * kW * C_in]` in `BF16` + optional `F32` bias.
+pub fn pack_conv2d_nhwc_bf16(
+    st: &SafetensorsFile,
+    prefix: &str,
+    builder: &mut impl BlobSink,
+) -> Result<Conv2dNhwcSpec> {
+    let w_key = format!("{prefix}.weight");
+    let meta = st.meta(&w_key)?;
+    let (c_out, c_in, kh, kw) = match meta.shape.as_slice() {
+        [co, ci, h, w] => (*co, *ci, *h, *w),
+        [co, ci] => (*co, *ci, 1usize, 1usize),
+        other => bail!("Unexpected Conv2d weight shape for {w_key}: {other:?}"),
+    };
+
+    let w_off = if kh == 1 && kw == 1 {
+        let len = st.bf16_byte_len(&w_key)?;
+        let (off, dst) = builder.alloc_aligned_slice(len);
+        st.write_bf16_into(&w_key, dst)?;
+        off
+    } else {
+        let src_bf16_bytes = st.read_bf16_bytes(&w_key)?;
+        let src_u16: &[u16] = bytemuck::cast_slice(&src_bf16_bytes);
+        let k_area = kh * kw;
+        let row_elems = k_area * c_in;
+        let (off, dst_bytes) = builder.alloc_aligned_slice(c_out * row_elems * 2);
+        let dst_u16: &mut [u16] = bytemuck::cast_slice_mut(dst_bytes);
+        dst_u16
+            .par_chunks_mut(row_elems)
+            .enumerate()
+            .for_each(|(co, dst_row)| {
+                let src_co = &src_u16[co * row_elems..(co + 1) * row_elems];
+                for ci in 0..c_in {
+                    let src_ci = &src_co[ci * k_area..(ci + 1) * k_area];
+                    for r in 0..kh {
+                        for s in 0..kw {
+                            let k_idx = r * kw + s;
+                            dst_row[k_idx * c_in + ci] = src_ci[k_idx];
+                        }
+                    }
+                }
+            });
+        off
+    };
+
+    let b_key = format!("{prefix}.bias");
+    let bias_f32_off = if st.contains(&b_key) {
+        let b_f32 = st.read_f32_vec(&b_key)?;
+        Some(builder.push_pod(&b_f32))
+    } else {
+        None
+    };
+
+    Ok(Conv2dNhwcSpec {
+        c_in,
+        c_out,
+        kh,
+        kw,
+        w_bf16_off: w_off,
+        bias_f32_off,
+    })
+}
+
+pub fn pack_groupnorm_f32(
+    st: &SafetensorsFile,
+    prefix: &str,
+    num_groups: usize,
+    eps: f32,
+    builder: &mut impl BlobSink,
+) -> Result<GroupNormSpec> {
+    let w = st.read_f32_vec(&format!("{prefix}.weight"))?;
+    let b = st.read_f32_vec(&format!("{prefix}.bias"))?;
+    let channels = w.len();
+    if channels % num_groups != 0 {
+        bail!("GroupNorm {prefix}: channels {channels} not divisible by {num_groups}");
+    }
+    let w_f32_off = builder.push_pod(&w);
+    let b_f32_off = builder.push_pod(&b);
+    Ok(GroupNormSpec {
+        channels,
+        num_groups,
+        eps,
+        w_f32_off,
+        b_f32_off,
+    })
+}
+
+fn pack_vae_resblock(
+    st: &SafetensorsFile,
+    prefix: &str,
+    builder: &mut impl BlobSink,
+) -> Result<VaeResBlockSpec> {
+    let norm1 = pack_groupnorm_f32(st, &format!("{prefix}.norm1"), VAE_GN_GROUPS, VAE_GN_EPS, builder)?;
+    let conv1 = pack_conv2d_nhwc_bf16(st, &format!("{prefix}.conv1"), builder)?;
+    let norm2 = pack_groupnorm_f32(st, &format!("{prefix}.norm2"), VAE_GN_GROUPS, VAE_GN_EPS, builder)?;
+    let conv2 = pack_conv2d_nhwc_bf16(st, &format!("{prefix}.conv2"), builder)?;
+    let shortcut = if st.contains(&format!("{prefix}.nin_shortcut.weight")) {
+        Some(pack_conv2d_nhwc_bf16(st, &format!("{prefix}.nin_shortcut"), builder)?)
+    } else if st.contains(&format!("{prefix}.conv_shortcut.weight")) {
+        Some(pack_conv2d_nhwc_bf16(st, &format!("{prefix}.conv_shortcut"), builder)?)
+    } else {
+        None
+    };
+    Ok(VaeResBlockSpec {
+        norm1,
+        conv1,
+        norm2,
+        conv2,
+        shortcut,
+    })
+}
+
+fn pack_vae_attn(
+    st: &SafetensorsFile,
+    prefix: &str,
+    builder: &mut impl BlobSink,
+) -> Result<VaeAttnSpec> {
+    Ok(VaeAttnSpec {
+        norm: pack_groupnorm_f32(st, &format!("{prefix}.norm"), VAE_GN_GROUPS, VAE_GN_EPS, builder)?,
+        q: pack_conv2d_nhwc_bf16(st, &format!("{prefix}.q"), builder)?,
+        k: pack_conv2d_nhwc_bf16(st, &format!("{prefix}.k"), builder)?,
+        v: pack_conv2d_nhwc_bf16(st, &format!("{prefix}.v"), builder)?,
+        proj_out: pack_conv2d_nhwc_bf16(st, &format!("{prefix}.proj_out"), builder)?,
+    })
+}
+
+fn detect_vae_prefix(st: &SafetensorsFile) -> Result<&'static str> {
+    if st.contains("decoder.conv_in.weight") {
+        Ok("")
+    } else if st.contains("first_stage_model.decoder.conv_in.weight") {
+        Ok("first_stage_model.")
+    } else {
+        bail!("Checkpoint does not contain AutoencoderKL decoder.conv_in.weight")
+    }
+}
+
+/// Executes any `Conv2dNhwcSpec` (`1x1` direct GEMM or `kH x kW` vectorized `im2col` + `cuBLASLt` GEMM)
+/// with optional bias + scaled residual addition (`out = conv(x) + bias + resid_scale * resid`).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn exec_conv2d_nhwc_bf16(
+    backend: &CudaBackend,
+    spec: &Conv2dNhwcSpec,
+    blob_base: *const u8,
+    x_bf16: *const c_void,
+    im2col_buf: *mut c_void,
+    out_bf16: *mut c_void,
+    resid_bf16: *const c_void,
+    resid_scale: f32,
+    n: usize,
+    h_in: usize,
+    w_in: usize,
+    h_out: usize,
+    w_out: usize,
+    stride_h: usize,
+    stride_w: usize,
+    pad_top: i32,
+    pad_left: i32,
+) -> Result<()> {
+    let stream = backend.compute_stream();
+    let m = n * h_out * w_out;
+    let k = spec.kh * spec.kw * spec.c_in;
+    let inplace_resid = !resid_bf16.is_null() && resid_bf16 == (out_bf16 as *const c_void);
+    let gemm_beta = if inplace_resid { resid_scale } else { 0.0 };
+    let w_ptr = blob_base.add(spec.w_bf16_off) as *const c_void;
+
+    if spec.kh == 1 && spec.kw == 1 && stride_h == 1 && stride_w == 1 && pad_top == 0 && pad_left == 0 {
+        backend.gemm_float_raw(
+            x_bf16,
+            w_ptr,
+            std::ptr::null(),
+            out_bf16,
+            m,
+            spec.c_out,
+            k,
+            DType::BF16,
+            1.0,
+            gemm_beta,
+        )?;
+    } else {
+        let max_tile_rows = ((IM2COL_TILE_CAP_BYTES / (k * 2).max(1)).max(256) & !255)
+            .min(m)
+            .max(1);
+        let mut row_off = 0usize;
+        while row_off < m {
+            let take = (m - row_off).min(max_tile_rows);
+            dk_im2col_2d_slice_nhwc_bf16(
+                x_bf16,
+                im2col_buf,
+                row_off as i64,
+                take as i64,
+                h_in as i32,
+                w_in as i32,
+                spec.c_in as i32,
+                h_out as i32,
+                w_out as i32,
+                spec.kh as i32,
+                spec.kw as i32,
+                stride_h as i32,
+                stride_w as i32,
+                pad_top,
+                pad_left,
+                stream,
+            );
+            let out_tile = (out_bf16 as *mut u8).add(row_off * spec.c_out * 2) as *mut c_void;
+            backend.gemm_float_raw(
+                im2col_buf as *const c_void,
+                w_ptr,
+                std::ptr::null(),
+                out_tile,
+                take,
+                spec.c_out,
+                k,
+                DType::BF16,
+                1.0,
+                gemm_beta,
+            )?;
+            row_off += take;
+        }
+    }
+
+    let post_resid = if inplace_resid {
+        std::ptr::null()
+    } else {
+        resid_bf16
+    };
+    if spec.bias_f32_off.is_some() || !post_resid.is_null() {
+        let b_ptr = spec
+            .bias_f32_off
+            .map(|o| blob_base.add(o) as *const f32)
+            .unwrap_or(std::ptr::null());
+        dk_bias_add_residual_bf16(
+            out_bf16,
+            b_ptr,
+            post_resid,
+            m as i64,
+            spec.c_out as i32,
+            resid_scale,
+            stream,
+        );
+    }
+    Ok(())
+}
+
+pub unsafe fn exec_groupnorm_nhwc_bf16(
+    backend: &CudaBackend,
+    spec: &GroupNormSpec,
+    blob_base: *const u8,
+    x_bf16: *const c_void,
+    out_bf16: *mut c_void,
+    n: usize,
+    hw: usize,
+    apply_silu: bool,
+) {
+    dk_groupnorm_silu_nhwc_bf16(
+        x_bf16,
+        blob_base.add(spec.w_f32_off) as *const f32,
+        blob_base.add(spec.b_f32_off) as *const f32,
+        out_bf16,
+        n as i32,
+        hw as i32,
+        spec.channels as i32,
+        spec.num_groups as i32,
+        spec.eps,
+        i32::from(apply_silu),
+        backend.compute_stream(),
+    );
+}
+
+pub struct AutoencoderKlEngine {
+    backend: Arc<CudaBackend>,
+    weights_vmm: VmmAllocation,
+    decoder: VaeDecoderSpec,
+    encoder: Option<VaeEncoderSpec>,
+    scratch_vmm: Option<VmmAllocation>,
+    scratch_cap: usize,
+}
+
+impl AutoencoderKlEngine {
+    pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
+        let st = SafetensorsFile::open(ckpt_path.as_ref())
+            .with_context(|| format!("Failed to open AutoencoderKL weights {:?}", ckpt_path.as_ref()))?;
+        Self::from_archive(backend, &st)
+    }
+
+    pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
+        let pfx = detect_vae_prefix(st)?;
+        let mut builder = BlobBuilder::with_capacity(192 << 20);
+
+        let post_quant_conv = if st.contains(&format!("{pfx}post_quant_conv.weight")) {
+            Some(pack_conv2d_nhwc_bf16(st, &format!("{pfx}post_quant_conv"), &mut builder)?)
+        } else {
+            None
+        };
+        let dec_conv_in = pack_conv2d_nhwc_bf16(st, &format!("{pfx}decoder.conv_in"), &mut builder)?;
+        let z_channels = dec_conv_in.c_in;
+
+        let dec_mid_b1 = pack_vae_resblock(st, &format!("{pfx}decoder.mid.block_1"), &mut builder)?;
+        let dec_mid_a1 = pack_vae_attn(st, &format!("{pfx}decoder.mid.attn_1"), &mut builder)?;
+        let dec_mid_b2 = pack_vae_resblock(st, &format!("{pfx}decoder.mid.block_2"), &mut builder)?;
+
+        let mut num_levels = 0usize;
+        while st.contains(&format!("{pfx}decoder.up.{num_levels}.block.0.conv1.weight")) {
+            num_levels += 1;
+        }
+        if num_levels == 0 {
+            bail!("AutoencoderKL: no decoder.up stages found");
+        }
+
+        let mut up_stages = Vec::with_capacity(num_levels);
+        for lvl in (0..num_levels).rev() {
+            let mut blocks = Vec::new();
+            let mut attns = Vec::new();
+            let mut bi = 0usize;
+            while st.contains(&format!("{pfx}decoder.up.{lvl}.block.{bi}.conv1.weight")) {
+                blocks.push(pack_vae_resblock(
+                    st,
+                    &format!("{pfx}decoder.up.{lvl}.block.{bi}"),
+                    &mut builder,
+                )?);
+                if st.contains(&format!("{pfx}decoder.up.{lvl}.attn.{bi}.q.weight")) {
+                    attns.push(pack_vae_attn(
+                        st,
+                        &format!("{pfx}decoder.up.{lvl}.attn.{bi}"),
+                        &mut builder,
+                    )?);
+                }
+                bi += 1;
+            }
+            let upsample = if st.contains(&format!("{pfx}decoder.up.{lvl}.upsample.conv.weight")) {
+                Some(pack_conv2d_nhwc_bf16(
+                    st,
+                    &format!("{pfx}decoder.up.{lvl}.upsample.conv"),
+                    &mut builder,
+                )?)
+            } else {
+                None
+            };
+            up_stages.push(VaeUpStage {
+                blocks,
+                attns,
+                upsample,
+            });
+        }
+
+        let dec_norm_out = pack_groupnorm_f32(
+            st,
+            &format!("{pfx}decoder.norm_out"),
+            VAE_GN_GROUPS,
+            VAE_GN_EPS,
+            &mut builder,
+        )?;
+        let dec_conv_out = pack_conv2d_nhwc_bf16(st, &format!("{pfx}decoder.conv_out"), &mut builder)?;
+        let out_ch = dec_conv_out.c_out;
+
+        let decoder = VaeDecoderSpec {
+            z_channels,
+            out_ch,
+            post_quant_conv,
+            conv_in: dec_conv_in,
+            mid_block1: dec_mid_b1,
+            mid_attn1: dec_mid_a1,
+            mid_block2: dec_mid_b2,
+            up_stages,
+            norm_out: dec_norm_out,
+            conv_out: dec_conv_out,
+        };
+
+        let encoder = if st.contains(&format!("{pfx}encoder.conv_in.weight")) {
+            let enc_conv_in = pack_conv2d_nhwc_bf16(st, &format!("{pfx}encoder.conv_in"), &mut builder)?;
+            let in_channels = enc_conv_in.c_in;
+            let mut down_stages = Vec::with_capacity(num_levels);
+            for lvl in 0..num_levels {
+                let mut blocks = Vec::new();
+                let mut attns = Vec::new();
+                let mut bi = 0usize;
+                while st.contains(&format!("{pfx}encoder.down.{lvl}.block.{bi}.conv1.weight")) {
+                    blocks.push(pack_vae_resblock(
+                        st,
+                        &format!("{pfx}encoder.down.{lvl}.block.{bi}"),
+                        &mut builder,
+                    )?);
+                    if st.contains(&format!("{pfx}encoder.down.{lvl}.attn.{bi}.q.weight")) {
+                        attns.push(pack_vae_attn(
+                            st,
+                            &format!("{pfx}encoder.down.{lvl}.attn.{bi}"),
+                            &mut builder,
+                        )?);
+                    }
+                    bi += 1;
+                }
+                let downsample = if st.contains(&format!("{pfx}encoder.down.{lvl}.downsample.conv.weight")) {
+                    Some(pack_conv2d_nhwc_bf16(
+                        st,
+                        &format!("{pfx}encoder.down.{lvl}.downsample.conv"),
+                        &mut builder,
+                    )?)
+                } else {
+                    None
+                };
+                down_stages.push(VaeDownStage {
+                    blocks,
+                    attns,
+                    downsample,
+                });
+            }
+            let enc_mid_b1 = pack_vae_resblock(st, &format!("{pfx}encoder.mid.block_1"), &mut builder)?;
+            let enc_mid_a1 = pack_vae_attn(st, &format!("{pfx}encoder.mid.attn_1"), &mut builder)?;
+            let enc_mid_b2 = pack_vae_resblock(st, &format!("{pfx}encoder.mid.block_2"), &mut builder)?;
+            let enc_norm_out = pack_groupnorm_f32(
+                st,
+                &format!("{pfx}encoder.norm_out"),
+                VAE_GN_GROUPS,
+                VAE_GN_EPS,
+                &mut builder,
+            )?;
+            let enc_conv_out = pack_conv2d_nhwc_bf16(st, &format!("{pfx}encoder.conv_out"), &mut builder)?;
+            let double_z_channels = enc_conv_out.c_out;
+            let quant_conv = if st.contains(&format!("{pfx}quant_conv.weight")) {
+                Some(pack_conv2d_nhwc_bf16(st, &format!("{pfx}quant_conv"), &mut builder)?)
+            } else {
+                None
+            };
+            Some(VaeEncoderSpec {
+                in_channels,
+                z_channels,
+                double_z_channels,
+                conv_in: enc_conv_in,
+                down_stages,
+                mid_block1: enc_mid_b1,
+                mid_attn1: enc_mid_a1,
+                mid_block2: enc_mid_b2,
+                norm_out: enc_norm_out,
+                conv_out: enc_conv_out,
+                quant_conv,
+            })
+        } else {
+            None
+        };
+
+        let blob_vec = builder.finish_vec();
+        let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len())?;
+        let chunk_cap = blob_vec.len().min(32 << 20).max(4096);
+        let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
+        let stream = backend.compute_stream();
+        let mut off = 0usize;
+        while off < blob_vec.len() {
+            let take = (blob_vec.len() - off).min(chunk_cap);
+            par_copy_bytes(&mut pinned.as_mut_slice()[..take], &blob_vec[off..off + take]);
+            weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
+            backend.sync_compute()?;
+            off += take;
+        }
+
+        Ok(Self {
+            backend: Arc::clone(backend),
+            weights_vmm,
+            decoder,
+            encoder,
+            scratch_vmm: None,
+            scratch_cap: 0,
+        })
+    }
+
+    pub fn z_channels(&self) -> usize {
+        self.decoder.z_channels
+    }
+
+    pub fn out_channels(&self) -> usize {
+        self.decoder.out_ch
+    }
+
+    fn ensure_scratch(&mut self, needed: usize) -> Result<*mut u8> {
+        let aligned = (needed + 4095) & !4095;
+        if self.scratch_cap < aligned {
+            self.scratch_vmm = None;
+            let alloc = VmmAllocation::alloc(&self.backend, aligned)?;
+            self.scratch_cap = aligned;
+            self.scratch_vmm = Some(alloc);
+        }
+        Ok(self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn exec_resblock(
+        backend: &CudaBackend,
+        blk: &VaeResBlockSpec,
+        w_base: *const u8,
+        x_in: *const c_void,
+        tmp_a: *mut c_void,
+        tmp_b: *mut c_void,
+        im2col: *mut c_void,
+        out: *mut c_void,
+        n: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<()> {
+        let hw = h * w;
+        exec_groupnorm_nhwc_bf16(backend, &blk.norm1, w_base, x_in, tmp_a, n, hw, true);
+        exec_conv2d_nhwc_bf16(
+            backend,
+            &blk.conv1,
+            w_base,
+            tmp_a,
+            im2col,
+            tmp_b,
+            std::ptr::null(),
+            0.0,
+            n,
+            h,
+            w,
+            h,
+            w,
+            1,
+            1,
+            1,
+            1,
+        )?;
+        exec_groupnorm_nhwc_bf16(backend, &blk.norm2, w_base, tmp_b, tmp_a, n, hw, true);
+        if let Some(sc) = &blk.shortcut {
+            exec_conv2d_nhwc_bf16(
+                backend,
+                sc,
+                w_base,
+                x_in,
+                im2col,
+                tmp_b,
+                std::ptr::null(),
+                0.0,
+                n,
+                h,
+                w,
+                h,
+                w,
+                1,
+                1,
+                (sc.kh / 2) as i32,
+                (sc.kw / 2) as i32,
+            )?;
+            exec_conv2d_nhwc_bf16(
+                backend,
+                &blk.conv2,
+                w_base,
+                tmp_a,
+                im2col,
+                out,
+                tmp_b,
+                1.0,
+                n,
+                h,
+                w,
+                h,
+                w,
+                1,
+                1,
+                1,
+                1,
+            )?;
+        } else {
+            exec_conv2d_nhwc_bf16(
+                backend,
+                &blk.conv2,
+                w_base,
+                tmp_a,
+                im2col,
+                out,
+                x_in,
+                1.0,
+                n,
+                h,
+                w,
+                h,
+                w,
+                1,
+                1,
+                1,
+                1,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn exec_attn(
+        backend: &CudaBackend,
+        attn: &VaeAttnSpec,
+        w_base: *const u8,
+        x_in_out: *mut c_void,
+        norm_buf: *mut c_void,
+        q_buf: *mut c_void,
+        k_buf: *mut c_void,
+        vt_buf: *mut c_void,
+        scores_buf: *mut c_void,
+        n: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<()> {
+        let s = h * w;
+        let c = attn.q.c_out;
+        let stream = backend.compute_stream();
+
+        exec_groupnorm_nhwc_bf16(backend, &attn.norm, w_base, x_in_out, norm_buf, n, s, false);
+        exec_conv2d_nhwc_bf16(
+            backend,
+            &attn.q,
+            w_base,
+            norm_buf,
+            std::ptr::null_mut(),
+            q_buf,
+            std::ptr::null(),
+            0.0,
+            n,
+            h,
+            w,
+            h,
+            w,
+            1,
+            1,
+            0,
+            0,
+        )?;
+        exec_conv2d_nhwc_bf16(
+            backend,
+            &attn.k,
+            w_base,
+            norm_buf,
+            std::ptr::null_mut(),
+            k_buf,
+            std::ptr::null(),
+            0.0,
+            n,
+            h,
+            w,
+            h,
+            w,
+            1,
+            1,
+            0,
+            0,
+        )?;
+        // Put V temporarily in `norm_buf` (`[n, s, c]`)
+        exec_conv2d_nhwc_bf16(
+            backend,
+            &attn.v,
+            w_base,
+            norm_buf,
+            std::ptr::null_mut(),
+             scores_buf, // safe temp >= n*s*c*2
+            std::ptr::null(),
+            0.0,
+            n,
+            h,
+            w,
+            h,
+            w,
+            1,
+            1,
+            0,
+            0,
+        )?;
+        let scale = (c as f32).powf(-0.5);
+        let q_tile_max = 1024usize;
+        let q_u8 = q_buf as *const u8;
+        let k_u8 = k_buf as *const u8;
+        let v_u8 = scores_buf as *const u8;
+        let attn_out_u8 = norm_buf as *mut u8;
+        // Scores tile follows V inside scores_buf
+        let v_total_bytes = ((n * s * c * 2) + 255) & !255;
+        let tile_scores_ptr = (scores_buf as *mut u8).add(v_total_bytes) as *mut c_void;
+
+        for b in 0..n {
+            let b_off = b * s * c * 2;
+            // Transpose V[b] [s, c] -> Vt [c, s] for coalesced Tensor-Core `probs @ V`
+            dk_transpose_to_bf16(
+                v_u8.add(b_off) as *const c_void,
+                vt_buf,
+                s as i64,
+                c as i64,
+                DType::BF16.gemm_code(),
+                stream,
+            );
+            let mut q0 = 0usize;
+            while q0 < s {
+                let bq = (s - q0).min(q_tile_max);
+                let q_tile = q_u8.add(b_off + q0 * c * 2) as *const c_void;
+                let out_tile = attn_out_u8.add(b_off + q0 * c * 2) as *mut c_void;
+                backend.gemm_float_raw(
+                    q_tile,
+                    k_u8.add(b_off) as *const c_void,
+                    std::ptr::null(),
+                    tile_scores_ptr,
+                    bq,
+                    s,
+                    c,
+                    DType::BF16,
+                    scale,
+                    0.0,
+                )?;
+                dk_softmax_rows_bf16(tile_scores_ptr, bq as i32, s as i32, stream);
+                backend.gemm_float_raw(
+                    tile_scores_ptr,
+                    vt_buf,
+                    std::ptr::null(),
+                    out_tile,
+                    bq,
+                    c,
+                    s,
+                    DType::BF16,
+                    1.0,
+                    0.0,
+                )?;
+                q0 += bq;
+            }
+        }
+
+        exec_conv2d_nhwc_bf16(
+            backend,
+            &attn.proj_out,
+            w_base,
+            norm_buf,
+            std::ptr::null_mut(),
+            q_buf,
+            std::ptr::null(),
+            0.0,
+            n,
+            h,
+            w,
+            h,
+            w,
+            1,
+            1,
+            0,
+            0,
+        )?;
+        dk_add_inplace_bf16(x_in_out, q_buf, (n * s * c) as i64, stream);
+        Ok(())
+    }
+
+    /// Decodes GPU device-resident NCHW latent `z_dev` (`[n, z_channels, h_lat, w_lat]`) directly into
+    /// GPU device-resident NCHW image `out_dev` (`[n, out_ch, h_lat * 8, w_lat * 8]`, values in `[-1, 1]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_device(
+        &mut self,
+        z_dev: *const c_void,
+        z_dtype: DType,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        n: usize,
+        h_lat: usize,
+        w_lat: usize,
+    ) -> Result<()> {
+        let num_up = self.decoder.up_stages.len().saturating_sub(1);
+        let scale = 1usize << num_up;
+        let max_h = h_lat * scale;
+        let max_w = w_lat * scale;
+        let max_hw = max_h * max_w;
+        let lat_hw = h_lat * w_lat;
+        let align = |x: usize| (x + 255) & !255;
+
+        // Upper-bound activation & L2-tiled im2col sizes across levels (C=512 at H_lat..4*H_lat, C=256->128 at 8*H_lat!)
+        let max_act_elems = (n * max_hw * 256).max(n * (max_hw / 4).max(lat_hw) * 512);
+        let act_bytes = align(max_act_elems * 2);
+        let max_conv1_elems = (n * max_hw * 128).max(n * (max_hw / 4).max(lat_hw) * 512);
+        let tmp2_act_bytes = align(max_conv1_elems * 2);
+        let im2col_bytes = align(IM2COL_TILE_CAP_BYTES + 4096).max(align(n * lat_hw * 512 * 2));
+        let attn_scores_bytes = align(n * lat_hw * 512 * 2) + align(1024 * lat_hw.max(1) * 2);
+        let vt_bytes = align(lat_hw * 512 * 2);
+
+        let off_cur = 0usize;
+        let off_nxt = off_cur + act_bytes;
+        let off_tmp1 = off_nxt + act_bytes;
+        let off_tmp2 = off_tmp1 + act_bytes;
+        let off_im2col = off_tmp2 + tmp2_act_bytes.max(attn_scores_bytes + vt_bytes);
+        let total_scratch = off_im2col + im2col_bytes;
+
+        let s_base = self.ensure_scratch(total_scratch)?;
+        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let backend = Arc::clone(&self.backend);
+        let stream = backend.compute_stream();
+
+        unsafe {
+            let mut cur = s_base.add(off_cur) as *mut c_void;
+            let mut nxt = s_base.add(off_nxt) as *mut c_void;
+            let tmp1 = s_base.add(off_tmp1) as *mut c_void;
+            let tmp2 = s_base.add(off_tmp2) as *mut c_void;
+            let im2col = s_base.add(off_im2col) as *mut c_void;
+
+            let in_code = match z_dtype {
+                DType::BF16 => 1,
+                DType::F16 => 2,
+                _ => 0,
+            };
+            dk_nchw_to_nhwc_bf16(
+                z_dev,
+                cur,
+                n as i32,
+                self.decoder.z_channels as i32,
+                lat_hw as i32,
+                in_code,
+                stream,
+            );
+
+            if let Some(pqc) = &self.decoder.post_quant_conv {
+                exec_conv2d_nhwc_bf16(
+                    &backend,
+                    pqc,
+                    w_base,
+                    cur,
+                    im2col,
+                    nxt,
+                    std::ptr::null(),
+                    0.0,
+                    n,
+                    h_lat,
+                    w_lat,
+                    h_lat,
+                    w_lat,
+                    1,
+                    1,
+                    0,
+                    0,
+                )?;
+                std::mem::swap(&mut cur, &mut nxt);
+            }
+
+            exec_conv2d_nhwc_bf16(
+                &backend,
+                &self.decoder.conv_in,
+                w_base,
+                cur,
+                im2col,
+                nxt,
+                std::ptr::null(),
+                0.0,
+                n,
+                h_lat,
+                w_lat,
+                h_lat,
+                w_lat,
+                1,
+                1,
+                1,
+                1,
+            )?;
+            std::mem::swap(&mut cur, &mut nxt);
+
+            Self::exec_resblock(
+                &backend,
+                &self.decoder.mid_block1,
+                w_base,
+                cur,
+                tmp1,
+                tmp2,
+                im2col,
+                nxt,
+                n,
+                h_lat,
+                w_lat,
+            )?;
+            std::mem::swap(&mut cur, &mut nxt);
+
+            let vt_ptr = s_base.add(off_tmp2) as *mut c_void;
+            let sc_ptr = s_base.add(off_tmp2 + vt_bytes) as *mut c_void;
+            Self::exec_attn(
+                &backend,
+                &self.decoder.mid_attn1,
+                w_base,
+                cur,
+                nxt,
+                tmp1,
+                im2col,
+                vt_ptr,
+                sc_ptr,
+                n,
+                h_lat,
+                w_lat,
+            )?;
+
+            Self::exec_resblock(
+                &backend,
+                &self.decoder.mid_block2,
+                w_base,
+                cur,
+                tmp1,
+                tmp2,
+                im2col,
+                nxt,
+                n,
+                h_lat,
+                w_lat,
+            )?;
+            std::mem::swap(&mut cur, &mut nxt);
+
+            let mut cur_h = h_lat;
+            let mut cur_w = w_lat;
+            let stages = self.decoder.up_stages.clone();
+            for stg in &stages {
+                for (bi, blk) in stg.blocks.iter().enumerate() {
+                    Self::exec_resblock(
+                        &backend,
+                        blk,
+                        w_base,
+                        cur,
+                        tmp1,
+                        tmp2,
+                        im2col,
+                        nxt,
+                        n,
+                        cur_h,
+                        cur_w,
+                    )?;
+                    std::mem::swap(&mut cur, &mut nxt);
+                    if let Some(at) = stg.attns.get(bi) {
+                        Self::exec_attn(
+                            &backend,
+                            at,
+                            w_base,
+                            cur,
+                            nxt,
+                            tmp1,
+                            im2col,
+                            vt_ptr,
+                            sc_ptr,
+                            n,
+                            cur_h,
+                            cur_w,
+                        )?;
+                    }
+                }
+                if let Some(up_conv) = &stg.upsample {
+                    dk_upsample2x_nearest_nhwc_bf16(
+                        cur,
+                        nxt,
+                        n as i32,
+                        cur_h as i32,
+                        cur_w as i32,
+                        up_conv.c_in as i32,
+                        stream,
+                    );
+                    cur_h *= 2;
+                    cur_w *= 2;
+                    exec_conv2d_nhwc_bf16(
+                        &backend,
+                        up_conv,
+                        w_base,
+                        nxt,
+                        im2col,
+                        cur,
+                        std::ptr::null(),
+                        0.0,
+                        n,
+                        cur_h,
+                        cur_w,
+                        cur_h,
+                        cur_w,
+                        1,
+                        1,
+                        1,
+                        1,
+                    )?;
+                }
+            }
+
+            exec_groupnorm_nhwc_bf16(
+                &backend,
+                &self.decoder.norm_out,
+                w_base,
+                cur,
+                nxt,
+                n,
+                cur_h * cur_w,
+                true,
+            );
+            exec_conv2d_nhwc_bf16(
+                &backend,
+                &self.decoder.conv_out,
+                w_base,
+                nxt,
+                im2col,
+                cur,
+                std::ptr::null(),
+                0.0,
+                n,
+                cur_h,
+                cur_w,
+                cur_h,
+                cur_w,
+                1,
+                1,
+                1,
+                1,
+            )?;
+
+            let out_code = match out_dtype {
+                DType::BF16 => 1,
+                DType::F16 => 2,
+                _ => 0,
+            };
+            dk_nhwc_bf16_to_nchw(
+                cur,
+                out_dev,
+                n as i32,
+                self.decoder.out_ch as i32,
+                (cur_h * cur_w) as i32,
+                out_code,
+                stream,
+            );
+        }
+        Ok(())
+    }
+
+    /// Decodes host `z_nchw` (`[n, z_channels, h_lat, w_lat]`, unscaled `first_stage_model` space)
+    /// into host NCHW `F32` `[n, out_ch, h_lat * 8, w_lat * 8]` in `[-1, 1]`.
+    pub fn decode_nchw_f32(
+        &mut self,
+        z_nchw: &[f32],
+        n: usize,
+        h_lat: usize,
+        w_lat: usize,
+    ) -> Result<Vec<f32>> {
+        let z_ch = self.decoder.z_channels;
+        if z_nchw.len() != n * z_ch * h_lat * w_lat {
+            bail!(
+                "AutoencoderKL::decode_nchw_f32 expected {} floats, got {}",
+                n * z_ch * h_lat * w_lat,
+                z_nchw.len()
+            );
+        }
+        let scale = 1usize << self.decoder.up_stages.len().saturating_sub(1);
+        let out_elems = n * self.decoder.out_ch * (h_lat * scale) * (w_lat * scale);
+
+        let z_vmm = VmmAllocation::alloc(&self.backend, z_nchw.len() * 4)?;
+        let out_vmm = VmmAllocation::alloc(&self.backend, out_elems * 4)?;
+        let stream = self.backend.compute_stream();
+        z_vmm.copy_from_host_async(0, bytemuck::cast_slice(z_nchw), stream)?;
+        self.decode_device(
+            z_vmm.as_ptr(),
+            DType::F32,
+            out_vmm.ptr_offset(0),
+            DType::F32,
+            n,
+            h_lat,
+            w_lat,
+        )?;
+        let mut out = vec![0.0f32; out_elems];
+        out_vmm.copy_to_host_async(0, bytemuck::cast_slice_mut(&mut out), stream)?;
+        self.backend.sync_compute()?;
+        Ok(out)
+    }
+
+    /// Encodes host NCHW image `img_nchw` (`[n, 3, h_img, w_img]` in `[-1, 1]`) into posterior mode
+    /// (`mean`, `[n, z_channels, h_img / 8, w_img / 8]`) matching ComfyUI `VAE.encode`.
+    pub fn encode_nchw_f32(
+        &mut self,
+        img_nchw: &[f32],
+        n: usize,
+        h_img: usize,
+        w_img: usize,
+    ) -> Result<Vec<f32>> {
+        let Some(enc) = self.encoder.clone() else {
+            bail!("AutoencoderKL archive does not contain encoder weights");
+        };
+        if img_nchw.len() != n * enc.in_channels * h_img * w_img {
+            bail!(
+                "AutoencoderKL::encode_nchw_f32 expected {} floats, got {}",
+                n * enc.in_channels * h_img * w_img,
+                img_nchw.len()
+            );
+        }
+        let max_hw = h_img * w_img;
+        let num_down = enc.down_stages.len().saturating_sub(1);
+        let h_lat = h_img >> num_down;
+        let w_lat = w_img >> num_down;
+        let lat_hw = h_lat * w_lat;
+        let align = |x: usize| (x + 255) & !255;
+
+        let max_act_elems = (n * max_hw * 256).max(n * (max_hw / 4).max(lat_hw) * 512);
+        let act_bytes = align(max_act_elems * 2);
+        let im2col_bytes = align(IM2COL_TILE_CAP_BYTES + 4096).max(align(n * lat_hw * 512 * 2));
+        let vt_bytes = align(lat_hw * 512 * 2);
+        let attn_scores_bytes = align(n * lat_hw * 512 * 2) + align(1024 * lat_hw.max(1) * 2);
+
+        let off_cur = 0usize;
+        let off_nxt = off_cur + act_bytes;
+        let off_tmp1 = off_nxt + act_bytes;
+        let off_tmp2 = off_tmp1 + act_bytes;
+        let off_im2col = off_tmp2 + act_bytes.max(vt_bytes + attn_scores_bytes);
+        let total_scratch = off_im2col + im2col_bytes;
+
+        let s_base = self.ensure_scratch(total_scratch)?;
+        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let backend = Arc::clone(&self.backend);
+        let stream = backend.compute_stream();
+
+        let in_vmm = VmmAllocation::alloc(&backend, img_nchw.len() * 4)?;
+        let out_vmm = VmmAllocation::alloc(&backend, n * enc.double_z_channels * lat_hw * 4)?;
+        in_vmm.copy_from_host_async(0, bytemuck::cast_slice(img_nchw), stream)?;
+
+        unsafe {
+            let mut cur = s_base.add(off_cur) as *mut c_void;
+            let mut nxt = s_base.add(off_nxt) as *mut c_void;
+            let tmp1 = s_base.add(off_tmp1) as *mut c_void;
+            let tmp2 = s_base.add(off_tmp2) as *mut c_void;
+            let im2col = s_base.add(off_im2col) as *mut c_void;
+            let vt_ptr = s_base.add(off_tmp2) as *mut c_void;
+            let sc_ptr = s_base.add(off_tmp2 + vt_bytes) as *mut c_void;
+
+            dk_nchw_to_nhwc_bf16(
+                in_vmm.as_ptr(),
+                cur,
+                n as i32,
+                enc.in_channels as i32,
+                max_hw as i32,
+                0,
+                stream,
+            );
+            exec_conv2d_nhwc_bf16(
+                &backend,
+                &enc.conv_in,
+                w_base,
+                cur,
+                im2col,
+                nxt,
+                std::ptr::null(),
+                0.0,
+                n,
+                h_img,
+                w_img,
+                h_img,
+                w_img,
+                1,
+                1,
+                1,
+                1,
+            )?;
+            std::mem::swap(&mut cur, &mut nxt);
+
+            let mut cur_h = h_img;
+            let mut cur_w = w_img;
+            for stg in &enc.down_stages {
+                for (bi, blk) in stg.blocks.iter().enumerate() {
+                    Self::exec_resblock(
+                        &backend,
+                        blk,
+                        w_base,
+                        cur,
+                        tmp1,
+                        tmp2,
+                        im2col,
+                        nxt,
+                        n,
+                        cur_h,
+                        cur_w,
+                    )?;
+                    std::mem::swap(&mut cur, &mut nxt);
+                    if let Some(at) = stg.attns.get(bi) {
+                        Self::exec_attn(
+                            &backend,
+                            at,
+                            w_base,
+                            cur,
+                            nxt,
+                            tmp1,
+                            im2col,
+                            vt_ptr,
+                            sc_ptr,
+                            n,
+                            cur_h,
+                            cur_w,
+                        )?;
+                    }
+                }
+                if let Some(ds_conv) = &stg.downsample {
+                    let next_h = cur_h / 2;
+                    let next_w = cur_w / 2;
+                    // AutoencoderKL asymmetric pad=(0, 1, 0, 1) -> pad_top=0, pad_left=0!
+                    exec_conv2d_nhwc_bf16(
+                        &backend,
+                        ds_conv,
+                        w_base,
+                        cur,
+                        im2col,
+                        nxt,
+                        std::ptr::null(),
+                        0.0,
+                        n,
+                        cur_h,
+                        cur_w,
+                        next_h,
+                        next_w,
+                        2,
+                        2,
+                        0,
+                        0,
+                    )?;
+                    std::mem::swap(&mut cur, &mut nxt);
+                    cur_h = next_h;
+                    cur_w = next_w;
+                }
+            }
+
+            Self::exec_resblock(
+                &backend,
+                &enc.mid_block1,
+                w_base,
+                cur,
+                tmp1,
+                tmp2,
+                im2col,
+                nxt,
+                n,
+                cur_h,
+                cur_w,
+            )?;
+            std::mem::swap(&mut cur, &mut nxt);
+
+            Self::exec_attn(
+                &backend,
+                &enc.mid_attn1,
+                w_base,
+                cur,
+                nxt,
+                tmp1,
+                im2col,
+                vt_ptr,
+                sc_ptr,
+                n,
+                cur_h,
+                cur_w,
+            )?;
+
+            Self::exec_resblock(
+                &backend,
+                &enc.mid_block2,
+                w_base,
+                cur,
+                tmp1,
+                tmp2,
+                im2col,
+                nxt,
+                n,
+                cur_h,
+                cur_w,
+            )?;
+            std::mem::swap(&mut cur, &mut nxt);
+
+            exec_groupnorm_nhwc_bf16(&backend, &enc.norm_out, w_base, cur, nxt, n, lat_hw, true);
+            exec_conv2d_nhwc_bf16(
+                &backend,
+                &enc.conv_out,
+                w_base,
+                nxt,
+                im2col,
+                cur,
+                std::ptr::null(),
+                0.0,
+                n,
+                cur_h,
+                cur_w,
+                cur_h,
+                cur_w,
+                1,
+                1,
+                1,
+                1,
+            )?;
+
+            if let Some(qc) = &enc.quant_conv {
+                exec_conv2d_nhwc_bf16(
+                    &backend,
+                    qc,
+                    w_base,
+                    cur,
+                    im2col,
+                    nxt,
+                    std::ptr::null(),
+                    0.0,
+                    n,
+                    cur_h,
+                    cur_w,
+                    cur_h,
+                    cur_w,
+                    1,
+                    1,
+                    0,
+                    0,
+                )?;
+                std::mem::swap(&mut cur, &mut nxt);
+            }
+
+            dk_nhwc_bf16_to_nchw(
+                cur,
+                out_vmm.ptr_offset(0),
+                n as i32,
+                enc.double_z_channels as i32,
+                lat_hw as i32,
+                0,
+                stream,
+            );
+        }
+
+        let mut full_moments = vec![0.0f32; n * enc.double_z_channels * lat_hw];
+        out_vmm.copy_to_host_async(0, bytemuck::cast_slice_mut(&mut full_moments), stream)?;
+        backend.sync_compute()?;
+
+        // Posterior mode = first `z_channels` of `[mean, logvar]` per batch item
+        let mut mean_out = Vec::with_capacity(n * enc.z_channels * lat_hw);
+        for b in 0..n {
+            let b_start = b * enc.double_z_channels * lat_hw;
+            mean_out.extend_from_slice(&full_moments[b_start..b_start + enc.z_channels * lat_hw]);
+        }
+        Ok(mean_out)
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_bf16_linked() -> bf16 {
+    bf16::from_f32(0.0)
+}
