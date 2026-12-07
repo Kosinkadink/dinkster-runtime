@@ -1,0 +1,16 @@
+[package]
+name = "dinkster-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+dinkster-hal = { path = "../dinkster-hal" }
+dinkster-nn = { path = "../dinkster-nn" }
+dinkster-models = { path = "../dinkster-models" }
+serde.workspace = true
+serde_json.workspace = true

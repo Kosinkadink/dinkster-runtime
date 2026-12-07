@@ -116,6 +116,15 @@ extern "C" {
     fn dk_memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
     fn dk_memcpy_d2h_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
     fn dk_memcpy_d2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
+    fn dk_memcpy_2d_d2d_async(
+        dst: *mut c_void,
+        dpitch: usize,
+        src: *const c_void,
+        spitch: usize,
+        width_bytes: usize,
+        height_rows: usize,
+        stream: *mut c_void,
+    ) -> i32;
     fn dk_memset_async(dst: *mut c_void, val: i32, bytes: usize, stream: *mut c_void) -> i32;
     fn dk_stream_sync(stream: *mut c_void) -> i32;
 
@@ -223,6 +232,7 @@ mod cpu_stubs {
     pub unsafe fn dk_memcpy_h2d_async(_d: *mut c_void, _s: *const c_void, _b: usize, _st: *mut c_void) -> i32 { -1 }
     pub unsafe fn dk_memcpy_d2h_async(_d: *mut c_void, _s: *const c_void, _b: usize, _st: *mut c_void) -> i32 { -1 }
     pub unsafe fn dk_memcpy_d2d_async(_d: *mut c_void, _s: *const c_void, _b: usize, _st: *mut c_void) -> i32 { -1 }
+    pub unsafe fn dk_memcpy_2d_d2d_async(_d: *mut c_void, _dp: usize, _s: *const c_void, _sp: usize, _w: usize, _h: usize, _st: *mut c_void) -> i32 { -1 }
     pub unsafe fn dk_memset_async(_d: *mut c_void, _v: i32, _b: usize, _st: *mut c_void) -> i32 { -1 }
     pub unsafe fn dk_stream_sync(_st: *mut c_void) -> i32 { -1 }
     pub unsafe fn dk_event_create(_ev: *mut *mut c_void) -> i32 { -1 }
@@ -850,6 +860,25 @@ pub unsafe fn d2d_copy_async(dst: *mut c_void, src: *const c_void, bytes: usize,
     let rc = dk_memcpy_d2d_async(dst, src, bytes, stream);
     if rc != 0 {
         bail!("dk_memcpy_d2d_async failed");
+    }
+    Ok(())
+}
+
+pub unsafe fn d2d_copy_2d_async(
+    dst: *mut c_void,
+    dpitch: usize,
+    src: *const c_void,
+    spitch: usize,
+    width_bytes: usize,
+    height_rows: usize,
+    stream: *mut c_void,
+) -> Result<()> {
+    if width_bytes == 0 || height_rows == 0 {
+        return Ok(());
+    }
+    let rc = dk_memcpy_2d_d2d_async(dst, dpitch, src, spitch, width_bytes, height_rows, stream);
+    if rc != 0 {
+        bail!("dk_memcpy_2d_d2d_async failed");
     }
     Ok(())
 }

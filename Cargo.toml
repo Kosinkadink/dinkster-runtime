@@ -6,6 +6,7 @@ members = [
     "crates/dinkster-safetensors",
     "crates/dinkster-nn",
     "crates/dinkster-models",
+    "crates/dinkster-ffi",
     "crates/dinkster-cli",
 ]
 

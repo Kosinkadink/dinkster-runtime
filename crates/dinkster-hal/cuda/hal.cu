@@ -452,6 +452,13 @@ int dk_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream) 
     return (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess) ? 0 : -1;
 }
 
+int dk_memcpy_2d_d2d_async(
+    void* dst, size_t dpitch, const void* src, size_t spitch,
+    size_t width_bytes, size_t height_rows, void* stream
+) {
+    return (cudaMemcpy2DAsync(dst, dpitch, src, spitch, width_bytes, height_rows, cudaMemcpyDeviceToDevice, reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess) ? 0 : -1;
+}
+
 int dk_memset_async(void* dst, int val, size_t bytes, void* stream) {
     return (cudaMemsetAsync(dst, val, bytes, reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess) ? 0 : -1;
 }

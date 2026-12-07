@@ -60,6 +60,7 @@ pub struct SafetensorsFile {
     path: PathBuf,
     mmap: Mmap,
     header_offset: usize,
+    metadata: HashMap<String, String>,
     tensors: HashMap<String, TensorMeta>,
 }
 
@@ -79,9 +80,17 @@ impl SafetensorsFile {
         let raw_json: HashMap<String, Value> = serde_json::from_slice(&mmap[8..header_offset])
             .with_context(|| format!("Invalid safetensors header JSON in {}", path.display()))?;
 
+        let mut metadata = HashMap::new();
         let mut tensors = HashMap::with_capacity(raw_json.len());
         for (name, val) in raw_json {
             if name == "__metadata__" {
+                if let Some(obj) = val.as_object() {
+                    for (mk, mv) in obj {
+                        if let Some(ms) = mv.as_str() {
+                            metadata.insert(mk.clone(), ms.to_string());
+                        }
+                    }
+                }
                 continue;
             }
             let dtype_str = val
@@ -128,8 +137,13 @@ impl SafetensorsFile {
             path,
             mmap,
             header_offset,
+            metadata,
             tensors,
         })
+    }
+
+    pub fn metadata_str(&self, key: &str) -> Option<&str> {
+        self.metadata.get(key).map(String::as_str)
     }
 
     pub fn path(&self) -> &Path {
@@ -265,9 +279,17 @@ impl LoraArchive {
         })
     }
 
-    /// Looks up a ComfyUI LoRA pair for `module_prefix` (tries both `diffusion_model.<prefix>` and `<prefix>`).
+    /// Looks up a ComfyUI LoRA pair for `module_prefix` (tries `diffusion_model.<prefix>`, `model.diffusion_model.<prefix>`, and `<prefix>`).
     pub fn get_pair(&self, module_prefix: &str) -> Result<Option<LoraPair<'_>>> {
-        for cand in [format!("diffusion_model.{module_prefix}"), module_prefix.to_string()] {
+        let bare = module_prefix
+            .strip_prefix("model.diffusion_model.")
+            .or_else(|| module_prefix.strip_prefix("diffusion_model."))
+            .unwrap_or(module_prefix);
+        for cand in [
+            format!("diffusion_model.{bare}"),
+            format!("model.diffusion_model.{bare}"),
+            bare.to_string(),
+        ] {
             let a_key = if self.st.contains(&format!("{cand}.lora_A.weight")) {
                 Some((
                     format!("{cand}.lora_A.weight"),
@@ -344,11 +366,11 @@ pub fn write_f32_safetensors(path: impl AsRef<Path>, tensors: &[(&str, &[usize],
 
 /// Exact CRC32 seed matching `dinkster_inference/utils.py:string_to_seed("diffusion_model.{key}.weight")`.
 pub fn deterministic_layer_seed(key: &str) -> u64 {
-    let full = if key.starts_with("diffusion_model.") {
-        format!("{key}.weight")
-    } else {
-        format!("diffusion_model.{key}.weight")
-    };
+    let bare = key
+        .strip_prefix("model.diffusion_model.")
+        .or_else(|| key.strip_prefix("diffusion_model."))
+        .unwrap_or(key);
+    let full = format!("diffusion_model.{bare}.weight");
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in full.as_bytes() {
         crc ^= b as u32;

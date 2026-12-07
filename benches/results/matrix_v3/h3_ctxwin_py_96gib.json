@@ -1,0 +1,31 @@
+{
+  "suite": "h3_context_windows",
+  "engine": "python",
+  "budget_gib": 96.0,
+  "vid_t": 33,
+  "aud_t": 181,
+  "context_length": 17,
+  "context_overlap": 8,
+  "steps": 8,
+  "attn_mode": "ck_int8",
+  "load_s": 0.2621,
+  "sample_wall_s": 16.556,
+  "step0_s": 4.6417,
+  "warm_step_mean_s": 1.7018,
+  "step_times_s": [
+    4.6417,
+    1.6991,
+    1.7249,
+    1.6915,
+    1.6945,
+    1.6985,
+    1.7009,
+    1.7035
+  ],
+  "torch_dit_max_alloc_mib": 20805.22,
+  "rust_vmm_peak_mib": 0.0,
+  "dit_peak_nvml_delta_mib": 21758.0,
+  "overall_peak_nvml_delta_mib": 21758.0,
+  "num_resident_blocks": -1,
+  "parity": {}
+}

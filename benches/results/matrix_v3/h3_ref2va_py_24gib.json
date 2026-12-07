@@ -1,0 +1,25 @@
+{
+  "suite": "h3_modes_and_bridge",
+  "mode": "ref2va",
+  "engine": "python",
+  "budget_gib": 24.0,
+  "budget_bytes": 25769803776,
+  "steps": 4,
+  "attn_mode": "ck_int8",
+  "shell_init_s": 0.2647,
+  "sample_wall_s": 4.9336,
+  "step0_s": 3.2004,
+  "warm_step_mean_s": 0.5772,
+  "step_times_s": [
+    3.2004,
+    0.5741,
+    0.5811,
+    0.5764
+  ],
+  "torch_dit_max_alloc_mib": 20785.16,
+  "rust_vmm_peak_mib": 0.0,
+  "dit_peak_nvml_delta_mib": 21400.0,
+  "overall_peak_nvml_delta_mib": 21400.0,
+  "num_resident_blocks": -1,
+  "parity": {}
+}

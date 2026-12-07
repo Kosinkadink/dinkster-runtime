@@ -162,6 +162,86 @@ __global__ void scaled_residual_kernel(
     }
 }
 
+// out[m, d] = x[m, d] * (1 + scale[seg[m], d]) + shift[seg[m], d] (without RMSNorm)
+template <typename T>
+__global__ void scale_shift_segmented_kernel(
+    const T* __restrict__ x,
+    const float* __restrict__ shift_table,
+    const float* __restrict__ scale_table,
+    const int32_t* __restrict__ seg_ids,
+    T* __restrict__ out,
+    int64_t rows,
+    int64_t dim
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = rows * dim;
+    if (idx < total) {
+        int64_t m = idx / dim;
+        int64_t d = idx % dim;
+        int32_t seg = seg_ids ? seg_ids[m] : 0;
+        float xv = to_f32<T>(x[idx]);
+        float sc = to_f32<T>(from_f32<T>(scale_table[(int64_t)seg * dim + d]));
+        float sh = to_f32<T>(from_f32<T>(shift_table[(int64_t)seg * dim + d]));
+        float m1 = to_f32<T>(from_f32<T>(xv * (1.0f + sc)));
+        out[idx] = from_f32<T>(m1 + sh);
+    }
+}
+
+// out[r, h, d] *= 2.0f * sigmoid(gate_logits[r, h])
+template <typename T>
+__global__ void apply_head_sigmoid_gate_kernel(
+    T* __restrict__ out,
+    const T* __restrict__ gate_logits,
+    int64_t rows,
+    int heads,
+    int head_dim
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t inner = (int64_t)heads * head_dim;
+    int64_t total = rows * inner;
+    if (idx < total) {
+        int64_t r = idx / inner;
+        int h = (int)((idx % inner) / head_dim);
+        float gl = to_f32<T>(gate_logits[r * heads + h]);
+        float gate = to_f32<T>(from_f32<T>(2.0f / (1.0f + expf(-gl))));
+        out[idx] = from_f32<T>(to_f32<T>(out[idx]) * gate);
+    }
+}
+
+// Per-head RoPE: x [rows, heads, head_dim], cos/sin [rows, heads, head_dim / 2]
+template <typename T>
+__global__ void rope_per_head_inplace_kernel(
+    T* __restrict__ x,
+    const float* __restrict__ cos_table,
+    const float* __restrict__ sin_table,
+    int64_t rows,
+    int heads,
+    int head_dim,
+    int split_pe
+) {
+    int pairs = head_dim / 2;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total_pairs = rows * (int64_t)heads * pairs;
+    if (idx < total_pairs) {
+        int p = (int)(idx % pairs);
+        int64_t rh = idx / pairs;
+        T* head_ptr = x + rh * head_dim;
+        float c = cos_table[idx];
+        float s = sin_table[idx];
+        if (split_pe) {
+            float x0 = to_f32<T>(head_ptr[p]);
+            float x1 = to_f32<T>(head_ptr[p + pairs]);
+            head_ptr[p] = from_f32<T>(c * x0 - s * x1);
+            head_ptr[p + pairs] = from_f32<T>(s * x0 + c * x1);
+        } else {
+            float x0 = to_f32<T>(head_ptr[2 * p]);
+            float x1 = to_f32<T>(head_ptr[2 * p + 1]);
+            head_ptr[2 * p] = from_f32<T>(c * x0 - s * x1);
+            head_ptr[2 * p + 1] = from_f32<T>(s * x0 + c * x1);
+        }
+    }
+}
+
 // ============================================================================
 // 2. Fused RMSNorm, LayerNorm, and Segmented RMS-AdaLN
 // ============================================================================
@@ -841,6 +921,8 @@ __global__ void __launch_bounds__(BLOCK_THREADS) hadamard_quant_convrot256_warp_
                     float gate = to_f32<T>(x_row[col]);
                     float up = to_f32<T>(x_row[K + col]);
                     val = to_f32<T>(from_f32<T>(silu_f(gate) * up));
+                } else if (act_mode == 3) {
+                    val = to_f32<T>(from_f32<T>(gelu_tanh_f(to_f32<T>(x_row[col]))));
                 } else {
                     float rw = rms_weight ? to_f32<W>(rms_weight[col]) : 1.0f;
                     val = to_f32<T>(from_f32<T>(to_f32<T>(x_row[col]) * inv_rms * rw));
@@ -971,6 +1053,7 @@ __global__ void __launch_bounds__(256) hadamard_quant_int8_rowwise_fallback_kern
         if (col < K) {
             if (act_mode == 0) v = to_f32<T>(x_row[col]);
             else if (act_mode == 1) v = silu_f(to_f32<T>(x_row[col])) * to_f32<T>(x_row[K + col]);
+            else if (act_mode == 3) v = gelu_tanh_f(to_f32<T>(x_row[col]));
             else v = to_f32<T>(from_f32<T>(to_f32<T>(x_row[col]) * inv_rms * (rms_weight ? to_f32<W>(rms_weight[col]) : 1.0f)));
             v = to_f32<T>(from_f32<T>(v));
         }
@@ -1004,6 +1087,7 @@ __global__ void __launch_bounds__(256) hadamard_quant_int8_rowwise_fallback_kern
         if (col < K) {
             if (act_mode == 0) v = to_f32<T>(x_row[col]);
             else if (act_mode == 1) v = silu_f(to_f32<T>(x_row[col])) * to_f32<T>(x_row[K + col]);
+            else if (act_mode == 3) v = gelu_tanh_f(to_f32<T>(x_row[col]));
             else v = to_f32<T>(from_f32<T>(to_f32<T>(x_row[col]) * inv_rms * (rms_weight ? to_f32<W>(rms_weight[col]) : 1.0f)));
             v = to_f32<T>(from_f32<T>(v));
         }
@@ -1725,6 +1809,48 @@ void dk_silu_bf16(const void* x, void* y, int64_t n, void* stream) {
     silu_kernel<__nv_bfloat16><<<(n + 255) / 256, 256, 0, (cudaStream_t)stream>>>((const __nv_bfloat16*)x, (__nv_bfloat16*)y, n);
 }
 
+void dk_gelu_tanh_bf16(const void* x, void* y, int64_t n, void* stream) {
+    if (n <= 0) return;
+    gelu_tanh_kernel<__nv_bfloat16><<<(n + 255) / 256, 256, 0, (cudaStream_t)stream>>>((const __nv_bfloat16*)x, (__nv_bfloat16*)y, n);
+}
+
+void dk_gelu_tanh_f16(const void* x, void* y, int64_t n, void* stream) {
+    if (n <= 0) return;
+    gelu_tanh_kernel<__half><<<(n + 255) / 256, 256, 0, (cudaStream_t)stream>>>((const __half*)x, (__half*)y, n);
+}
+
+void dk_scale_shift_segmented_bf16(
+    const void* x, const float* shift_table, const float* scale_table, const int32_t* seg_ids,
+    void* out, int64_t rows, int64_t dim, void* stream
+) {
+    int64_t total = rows * dim;
+    if (total <= 0) return;
+    scale_shift_segmented_kernel<__nv_bfloat16><<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)x, shift_table, scale_table, seg_ids, (__nv_bfloat16*)out, rows, dim
+    );
+}
+
+void dk_apply_head_sigmoid_gate_bf16(
+    void* out, const void* gate_logits, int64_t rows, int heads, int head_dim, void* stream
+) {
+    int64_t total = rows * (int64_t)heads * head_dim;
+    if (total <= 0) return;
+    apply_head_sigmoid_gate_kernel<__nv_bfloat16><<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        (__nv_bfloat16*)out, (const __nv_bfloat16*)gate_logits, rows, heads, head_dim
+    );
+}
+
+void dk_rope_per_head_bf16(
+    void* x, const float* cos_table, const float* sin_table,
+    int64_t rows, int heads, int head_dim, int split_pe, void* stream
+) {
+    int64_t total_pairs = rows * (int64_t)heads * (head_dim / 2);
+    if (total_pairs <= 0) return;
+    rope_per_head_inplace_kernel<__nv_bfloat16><<<(total_pairs + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        (__nv_bfloat16*)x, cos_table, sin_table, rows, heads, head_dim, split_pe
+    );
+}
+
 void dk_swiglu_bf16(const void* x, void* out, int64_t rows, int64_t half_dim, void* stream) {
     int64_t total = rows * half_dim;
     if (total <= 0) return;
@@ -1782,6 +1908,13 @@ void dk_rms_norm_f16(const void* x, const void* w_f16, void* out, int64_t rows, 
     if (rows <= 0) return;
     rms_norm_kernel<__half, __half><<<rows, 256, 0, (cudaStream_t)stream>>>(
         (const __half*)x, (const __half*)w_f16, (__half*)out, dim, eps, add_one
+    );
+}
+
+void dk_layer_norm_bf16(const void* x, const void* w_bf16, const void* b_bf16, void* out, int64_t rows, int64_t dim, float eps, void* stream) {
+    if (rows <= 0) return;
+    layer_norm_kernel<__nv_bfloat16, __nv_bfloat16><<<rows, 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)x, (const __nv_bfloat16*)w_bf16, (const __nv_bfloat16*)b_bf16, (__nv_bfloat16*)out, dim, eps
     );
 }
 

@@ -341,6 +341,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dinkster-ffi"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dinkster-hal",
+ "dinkster-models",
+ "dinkster-nn",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dinkster-hal"
 version = "0.1.0"
 dependencies = [

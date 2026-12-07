@@ -4,13 +4,15 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use dinkster_hal::{ComputeBackend, CudaBackend};
 use dinkster_models::{
+    ltx2::{sample_ltx2_av_with_options, Ltx2SampleOptions},
     minimax_audio_vae::decode_minimax_audio_vae,
     minimax_h3::{sample_minimax_h3_with_options, H3SampleOptions},
     minimax_video_vae::decode_minimax_video_vae,
     qwen3_vl::{encode_qwen3vl_tokens, MiniMaxTokenizer},
 };
 use dinkster_nn::runtime_ext::{
-    AttentionConfig, DenseAttentionKind, SinkConditioning, SolSparseConfig, StepCacheConfig, StepCacheKind,
+    AttentionConfig, ContextFuseKind, ContextScheduleKind, ContextWindowConfig, DenseAttentionKind,
+    SinkConditioning, SolSparseConfig, StepCacheConfig, StepCacheKind,
 };
 use dinkster_safetensors::SafetensorsFile;
 use serde::Serialize;
@@ -60,6 +62,15 @@ struct RuntimeOpts {
     cache_start: f64,
     #[arg(long, default_value_t = 0.95)]
     cache_end: f64,
+    /// Optional context window length in latent frames (`0` = disabled)
+    #[arg(long, default_value_t = 0)]
+    context_length: usize,
+    #[arg(long, default_value_t = 5)]
+    context_overlap: usize,
+    #[arg(long, default_value = "standard_static")]
+    context_schedule: String,
+    #[arg(long, default_value = "pyramid")]
+    context_fuse: String,
 }
 
 impl RuntimeOpts {
@@ -104,9 +115,35 @@ impl RuntimeOpts {
             }),
             other => bail!("Unknown --cache-mode `{other}` (expected none|easy|lazy)"),
         };
+        let context_windows = if self.context_length > 0 {
+            Some(ContextWindowConfig {
+                schedule: ContextScheduleKind::from_name(&self.context_schedule)?,
+                fuse_method: ContextFuseKind::from_name(&self.context_fuse)?,
+                context_length: self.context_length,
+                context_overlap: self.context_overlap,
+                context_stride: 1,
+                closed_loop: false,
+                causal_window_fix: true,
+            })
+        } else {
+            None
+        };
         Ok(H3SampleOptions {
             attn: AttentionConfig { dense, sol_sparse },
             step_cache,
+            conditioning: Default::default(),
+            context_windows,
+        })
+    }
+
+    fn to_ltx2_options(&self, frame_rate: f32) -> Result<Ltx2SampleOptions> {
+        let h3 = self.to_h3_options()?;
+        Ok(Ltx2SampleOptions {
+            attn: h3.attn,
+            step_cache: h3.step_cache,
+            context_windows: h3.context_windows,
+            frame_rate,
+            custom_sigmas: None,
         })
     }
 }
@@ -178,6 +215,31 @@ enum Commands {
     BenchSweep {
         #[arg(long)]
         out_dir: PathBuf,
+    },
+    /// Runs an isolated LTX-2.5 22B AV benchmark & optional golden parity check under a hard VRAM budget.
+    BenchLtx2 {
+        #[arg(long)]
+        budget_gib: f64,
+        #[arg(long)]
+        ckpt_path: Option<PathBuf>,
+        #[arg(long)]
+        inputs_path: PathBuf,
+        #[arg(long, default_value_t = 8)]
+        steps: usize,
+        #[arg(long, default_value_t = 17)]
+        vid_f: usize,
+        #[arg(long, default_value_t = 16)]
+        vid_h: usize,
+        #[arg(long, default_value_t = 24)]
+        vid_w: usize,
+        #[arg(long, default_value_t = 136)]
+        aud_t: usize,
+        #[arg(long, default_value_t = 25.0)]
+        frame_rate: f32,
+        #[arg(long)]
+        out_json: PathBuf,
+        #[command(flatten)]
+        rt: RuntimeOpts,
     },
 }
 
@@ -320,6 +382,7 @@ struct ModelPaths {
     clip_int8: PathBuf,
     clip_bf16: PathBuf,
     dit_pruned_int8: PathBuf,
+    dit_ref2va_pruned_int8: PathBuf,
     dit_full_int8: PathBuf,
     dit_pruned_bf16: PathBuf,
     dit_full_bf16: PathBuf,
@@ -347,6 +410,7 @@ impl ModelPaths {
             clip_int8: m.join("text_encoders/data--model-artifacts/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
             clip_bf16: m.join("text_encoders/research-data3/qwen3vl_32b_minimax_h3_bf16.safetensors"),
             dit_pruned_int8: m.join("diffusion_models/ComfyUI2/minimax_h3_fl2va_pruned_int8_convrot.safetensors"),
+            dit_ref2va_pruned_int8: m.join("diffusion_models/research-data3/minimax_h3_ref2va_pruned_int8_convrot.safetensors"),
             dit_full_int8: m.join("diffusion_models/minimax_h3_fl2va_int8_convrot.safetensors"),
             dit_pruned_bf16: m.join("diffusion_models/research-data3/minimax_h3_fl2va_pruned_bf16.safetensors"),
             dit_full_bf16: m.join("diffusion_models/minimax_h3_fl2va_bf16.safetensors"),
@@ -368,10 +432,11 @@ impl ModelPaths {
     fn dit_ckpt(&self, variant: &str) -> Result<&Path> {
         match variant {
             "pruned_int8" => Ok(&self.dit_pruned_int8),
+            "ref2va_pruned_int8" => Ok(&self.dit_ref2va_pruned_int8),
             "full_int8" => Ok(&self.dit_full_int8),
             "pruned_bf16" => Ok(&self.dit_pruned_bf16),
             "full_bf16" => Ok(&self.dit_full_bf16),
-            other => bail!("Unknown --dit-variant `{other}` (expected pruned_int8|full_int8|pruned_bf16|full_bf16)"),
+            other => bail!("Unknown --dit-variant `{other}` (expected pruned_int8|ref2va_pruned_int8|full_int8|pruned_bf16|full_bf16)"),
         }
     }
 }
@@ -993,6 +1058,201 @@ fn run_bench_sweep(out_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_bench_ltx2(
+    budget_gib: f64,
+    ckpt_path: Option<&Path>,
+    inputs_path: &Path,
+    steps: usize,
+    vid_f: usize,
+    vid_h: usize,
+    vid_w: usize,
+    aud_t: usize,
+    frame_rate: f32,
+    out_json: &Path,
+    rt: &RuntimeOpts,
+) -> Result<()> {
+    let default_ckpt = Path::new(DEFAULT_MODELS)
+        .join("diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors");
+    let ckpt = ckpt_path.unwrap_or(&default_ckpt);
+    let mut ltx_opts = rt.to_ltx2_options(frame_rate)?;
+
+    let inp = SafetensorsFile::open(inputs_path)?;
+    let (ctx_f32, ctx_tok, already_proc) = if inp.contains("raw_context") {
+        let m = inp.meta("raw_context")?;
+        let t = if m.shape.len() == 3 { m.shape[1] } else { m.shape[0] };
+        (inp.read_f32_vec("raw_context")?, t, false)
+    } else {
+        let m = inp.meta("processed_context")?;
+        let t = if m.shape.len() == 3 { m.shape[1] } else { m.shape[0] };
+        (inp.read_f32_vec("processed_context")?, t, true)
+    };
+    if inp.contains("sigmas") {
+        ltx_opts.custom_sigmas = Some(inp.read_f32_vec("sigmas")?);
+    }
+    let noise_v = deterministic_noise(&inp, "noise_video", 128 * vid_f * vid_h * vid_w)?;
+    let noise_a = deterministic_noise(&inp, "noise_audio", 128 * aud_t)?;
+    let ref_step0_v = if inp.contains("step0_denoised_video") {
+        Some(inp.read_f32_vec("step0_denoised_video")?)
+    } else {
+        None
+    };
+    let ref_step0_a = if inp.contains("step0_denoised_audio") {
+        Some(inp.read_f32_vec("step0_denoised_audio")?)
+    } else {
+        None
+    };
+    let ref_final_v = if inp.contains("final_video_latent") {
+        Some(inp.read_f32_vec("final_video_latent")?)
+    } else {
+        None
+    };
+    let ref_final_a = if inp.contains("final_audio_latent") {
+        Some(inp.read_f32_vec("final_audio_latent")?)
+    } else {
+        None
+    };
+    drop(inp);
+
+    let gpu_uuid = std::env::var("CUDA_VISIBLE_DEVICES").unwrap_or_default();
+    let budget_bytes = (budget_gib * (1024.0 * 1024.0 * 1024.0)) as usize;
+    let backend = CudaBackend::new(budget_bytes)?;
+    let poller = NvmlPoller::start(&backend);
+
+    let run_res = (|| -> Result<serde_json::Value> {
+        poller.reset_stage();
+        backend.reset_peak_stats();
+        let res = sample_ltx2_av_with_options(
+            &backend,
+            ckpt,
+            &ctx_f32,
+            ctx_tok,
+            already_proc,
+            &noise_v,
+            &noise_a,
+            vid_f,
+            vid_h,
+            vid_w,
+            aud_t,
+            steps,
+            &ltx_opts,
+        )?;
+        let dit_nvml = poller.read_stage_peak();
+        let dit_vmm = backend.peak_vram_bytes();
+
+        let skipped_set: std::collections::BTreeSet<usize> = res
+            .cache_stats
+            .as_ref()
+            .map(|c| c.skipped_step_indices.iter().copied().collect())
+            .unwrap_or_default();
+        let computed_warm: Vec<f64> = res
+            .step_times_s
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx > 0 && !skipped_set.contains(idx))
+            .map(|(_, &t)| t)
+            .collect();
+        let warm_steps = if res.step_times_s.len() > 1 {
+            &res.step_times_s[1..]
+        } else {
+            &res.step_times_s[..]
+        };
+        let warm_mean = warm_steps.iter().sum::<f64>() / warm_steps.len().max(1) as f64;
+        let computed_warm_mean = if computed_warm.is_empty() {
+            warm_mean
+        } else {
+            computed_warm.iter().sum::<f64>() / computed_warm.len() as f64
+        };
+
+        let mut parity = serde_json::Map::new();
+        if let Some(ref rv) = ref_step0_v {
+            if rv.len() == res.step0_denoised_video.len() {
+                parity.insert("step0_video".into(), serde_json::to_value(compute_metrics(&res.step0_denoised_video, rv))?);
+            }
+        }
+        if let Some(ref ra) = ref_step0_a {
+            if ra.len() == res.step0_denoised_audio.len() {
+                parity.insert("step0_audio".into(), serde_json::to_value(compute_metrics(&res.step0_denoised_audio, ra))?);
+            }
+        }
+        if let Some(ref rv) = ref_final_v {
+            if rv.len() == res.final_video_latent.len() {
+                parity.insert("final_video".into(), serde_json::to_value(compute_metrics(&res.final_video_latent, rv))?);
+            }
+        }
+        if let Some(ref ra) = ref_final_a {
+            if ra.len() == res.final_audio_latent.len() {
+                parity.insert("final_audio".into(), serde_json::to_value(compute_metrics(&res.final_audio_latent, ra))?);
+            }
+        }
+
+        let cache_json = res.cache_stats.as_ref().map(|cs| {
+            json!({
+                "total_steps": cs.total_steps,
+                "total_steps_skipped": cs.total_steps_skipped,
+                "skipped_step_indices": cs.skipped_step_indices,
+            })
+        });
+
+        Ok(json!({
+            "total_wall_s": round4(res.load_s + res.sample_wall_s),
+            "parity": parity,
+            "stages": {
+                "dit_sample": {
+                    "load_s": round4(res.load_s),
+                    "sample_wall_s": round4(res.sample_wall_s),
+                    "step0_s": round4(res.step_times_s[0]),
+                    "warm_step_mean_s": round4(warm_mean),
+                    "computed_warm_step_mean_s": round4(computed_warm_mean),
+                    "step_times_s": res.step_times_s.iter().map(|&x| round4(x)).collect::<Vec<_>>(),
+                    "num_resident_blocks": res.num_resident_blocks,
+                    "cache_stats": cache_json,
+                    "peak_nvml_delta_mib": round2_mib(dit_nvml),
+                    "vmm_peak_mib": round2_mib(dit_vmm),
+                }
+            }
+        }))
+    })();
+
+    let overall_nvml = poller.finish();
+    let final_json = match run_res {
+        Ok(mut val) => {
+            let obj = val.as_object_mut().unwrap();
+            obj.insert("engine".into(), json!("dinkster-runtime"));
+            obj.insert("model".into(), json!("ltx-2.5-22b-av"));
+            obj.insert("status".into(), json!("ok"));
+            obj.insert("budget_gib".into(), json!(budget_gib));
+            obj.insert("budget_bytes".into(), json!(budget_bytes));
+            obj.insert("gpu_uuid".into(), json!(gpu_uuid));
+            obj.insert("steps".into(), json!(steps));
+            obj.insert("attn_mode".into(), json!(rt.attn_mode));
+            obj.insert("cache_mode".into(), json!(rt.cache_mode));
+            obj.insert("latent_shape".into(), json!([vid_f, vid_h, vid_w, aud_t]));
+            obj.insert("overall_peak_nvml_delta_mib".into(), json!(round2_mib(overall_nvml)));
+            val
+        }
+        Err(e) => json!({
+            "engine": "dinkster-runtime",
+            "model": "ltx-2.5-22b-av",
+            "status": "error",
+            "budget_gib": budget_gib,
+            "steps": steps,
+            "attn_mode": rt.attn_mode,
+            "cache_mode": rt.cache_mode,
+            "error": format!("{e:#}"),
+            "overall_peak_nvml_delta_mib": round2_mib(overall_nvml),
+        }),
+    };
+
+    if let Some(parent) = out_json.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let txt = serde_json::to_string_pretty(&final_json)? + "\n";
+    std::fs::write(out_json, &txt)?;
+    println!("{txt}");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
@@ -1051,5 +1311,30 @@ fn main() -> Result<()> {
             &rt,
         ),
         Commands::BenchSweep { out_dir } => run_bench_sweep(&out_dir),
+        Commands::BenchLtx2 {
+            budget_gib,
+            ckpt_path,
+            inputs_path,
+            steps,
+            vid_f,
+            vid_h,
+            vid_w,
+            aud_t,
+            frame_rate,
+            out_json,
+            rt,
+        } => run_bench_ltx2(
+            budget_gib,
+            ckpt_path.as_deref(),
+            &inputs_path,
+            steps,
+            vid_f,
+            vid_h,
+            vid_w,
+            aud_t,
+            frame_rate,
+            &out_json,
+            &rt,
+        ),
     }
 }

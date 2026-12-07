@@ -2551,34 +2551,8 @@ void launch_quantize_int8_rowwise_convrot64_kernel(
         return;
 #endif
 
+    try {
     DISPATCH_FP_DTYPE(input_dtype_code, InputType, [&] {
-        auto launch = [&](auto kernel, int block_threads) {
-            const int groups_in_flight = block_threads / 64;
-            const size_t smem_bytes =
-                (static_cast<size_t>(num_cols) + groups_in_flight * 2 * comfy::kConvRotGroup) * sizeof(float);
-            static int max_smem_set = 0;
-            if (static_cast<int>(smem_bytes) > max_smem_set) {
-                cudaError_t attr_err = cudaFuncSetAttribute(
-                    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                    static_cast<int>(smem_bytes));
-                if (attr_err != cudaSuccess) {
-                    throw std::runtime_error(
-                        std::string("convrot64 fused kernel shared memory request (") +
-                        std::to_string(smem_bytes) + " bytes) failed: " +
-                        cudaGetErrorString(attr_err));
-                }
-                max_smem_set = static_cast<int>(smem_bytes);
-            }
-            kernel<<<static_cast<unsigned int>(num_rows), block_threads, smem_bytes, stream>>>(
-                static_cast<const InputType*>(input),
-                static_cast<int8_t*>(output),
-                static_cast<float*>(scales),
-                static_cast<int>(num_cols),
-                seed,
-                static_cast<const InputType*>(act_weight),
-                act_eps);
-        };
-
         // one block per row: smaller blocks keep more rows in flight, wide
         // blocks only pay off for deep rows (measured on sm_120)
         const int block_threads = (num_rows == 1) ? 512
@@ -2589,23 +2563,52 @@ void launch_quantize_int8_rowwise_convrot64_kernel(
                                 : 1024;
 
         DISPATCH_BOOL(stochastic, kStoch, [&] {
+            auto launch = [&](auto kernel, auto bt_tag, auto act_tag_v) {
+                (void)act_tag_v;
+                constexpr int kBt = decltype(bt_tag)::value;
+                const int groups_in_flight = kBt / 64;
+                const size_t smem_bytes =
+                    (static_cast<size_t>(num_cols) + groups_in_flight * 2 * comfy::kConvRotGroup) * sizeof(float);
+                static int max_smem_set = 0;
+                if (static_cast<int>(smem_bytes) > max_smem_set) {
+                    cudaError_t attr_err = cudaFuncSetAttribute(
+                        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        static_cast<int>(smem_bytes));
+                    if (attr_err != cudaSuccess) {
+                        throw std::runtime_error(
+                            std::string("convrot64 fused kernel shared memory request (") +
+                            std::to_string(smem_bytes) + " bytes) failed: " +
+                            cudaGetErrorString(attr_err));
+                    }
+                    max_smem_set = static_cast<int>(smem_bytes);
+                }
+                kernel<<<static_cast<unsigned int>(num_rows), kBt, smem_bytes, stream>>>(
+                    static_cast<const InputType*>(input),
+                    static_cast<int8_t*>(output),
+                    static_cast<float*>(scales),
+                    static_cast<int>(num_cols),
+                    seed,
+                    static_cast<const InputType*>(act_weight),
+                    act_eps);
+            };
+
             auto launch_act = [&](auto act_tag, int bt) {
                 constexpr int kAct = decltype(act_tag)::value;
                 switch (bt) {
                     case 64:
-                        launch(comfy::quantize_int8_rowwise_convrot64_kernel<InputType, 64, kStoch, kAct>, 64);
+                        launch(comfy::quantize_int8_rowwise_convrot64_kernel<InputType, 64, kStoch, kAct>, std::integral_constant<int, 64>{}, act_tag);
                         break;
                     case 128:
-                        launch(comfy::quantize_int8_rowwise_convrot64_kernel<InputType, 128, kStoch, kAct>, 128);
+                        launch(comfy::quantize_int8_rowwise_convrot64_kernel<InputType, 128, kStoch, kAct>, std::integral_constant<int, 128>{}, act_tag);
                         break;
                     case 256:
-                        launch(comfy::quantize_int8_rowwise_convrot64_kernel<InputType, 256, kStoch, kAct>, 256);
+                        launch(comfy::quantize_int8_rowwise_convrot64_kernel<InputType, 256, kStoch, kAct>, std::integral_constant<int, 256>{}, act_tag);
                         break;
                     case 512:
-                        launch(comfy::quantize_int8_rowwise_convrot64_kernel<InputType, 512, kStoch, kAct>, 512);
+                        launch(comfy::quantize_int8_rowwise_convrot64_kernel<InputType, 512, kStoch, kAct>, std::integral_constant<int, 512>{}, act_tag);
                         break;
                     default:
-                        launch(comfy::quantize_int8_rowwise_convrot64_kernel<InputType, 1024, kStoch, kAct>, 1024);
+                        launch(comfy::quantize_int8_rowwise_convrot64_kernel<InputType, 1024, kStoch, kAct>, std::integral_constant<int, 1024>{}, act_tag);
                         break;
                 }
             };
@@ -2632,6 +2635,11 @@ void launch_quantize_int8_rowwise_convrot64_kernel(
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         throw std::runtime_error(std::string("CUDA INT8 rowwise convrot64 quantization failed: ") + cudaGetErrorString(err));
+    }
+    } catch (const std::exception& e) {
+        fprintf(stderr, "[dinkster-kernels] launch_quantize_int8_rowwise_convrot64_kernel error: %s\n", e.what());
+        fflush(stderr);
+        std::abort();
     }
 }
 

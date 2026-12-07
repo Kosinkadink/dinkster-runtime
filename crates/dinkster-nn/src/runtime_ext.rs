@@ -662,6 +662,523 @@ pub trait TrainableBlock: Send + Sync {
     }
 }
 
+// ============================================================================
+// 5. Multimodal Context Window Scheduler & Fusion (`dinkster_inference/context_windows.py`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextScheduleKind {
+    StandardStatic,
+    StandardUniform,
+    LoopedUniform,
+    Batched,
+}
+
+impl ContextScheduleKind {
+    pub fn from_name(s: &str) -> anyhow::Result<Self> {
+        match s {
+            "standard_static" | "static_standard" => Ok(Self::StandardStatic),
+            "standard_uniform" | "uniform_standard" => Ok(Self::StandardUniform),
+            "looped_uniform" | "uniform_looped" => Ok(Self::LoopedUniform),
+            "batched" => Ok(Self::Batched),
+            other => anyhow::bail!("Unknown context_schedule '{other}'"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextFuseKind {
+    Pyramid,
+    OverlapLinear,
+    Flat,
+    Relative,
+}
+
+impl ContextFuseKind {
+    pub fn from_name(s: &str) -> anyhow::Result<Self> {
+        match s {
+            "pyramid" => Ok(Self::Pyramid),
+            "overlap-linear" | "overlap_linear" => Ok(Self::OverlapLinear),
+            "flat" => Ok(Self::Flat),
+            "relative" => Ok(Self::Relative),
+            other => anyhow::bail!("Unknown fuse_method '{other}'"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextWindowConfig {
+    pub schedule: ContextScheduleKind,
+    pub fuse_method: ContextFuseKind,
+    pub context_length: usize,
+    pub context_overlap: usize,
+    pub context_stride: usize,
+    pub closed_loop: bool,
+    pub causal_window_fix: bool,
+}
+
+impl Default for ContextWindowConfig {
+    fn default() -> Self {
+        Self {
+            schedule: ContextScheduleKind::StandardStatic,
+            fuse_method: ContextFuseKind::Pyramid,
+            context_length: 17,
+            context_overlap: 5,
+            context_stride: 1,
+            closed_loop: false,
+            causal_window_fix: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedMultimodalWindow {
+    /// Output primary frame indices `[W_v]` (without causal anchor).
+    pub video_indices: Vec<usize>,
+    /// Input primary frame indices fed to the DiT (`[causal_anchor] + video_indices` if `causal_anchor.is_some()`).
+    pub eval_video_indices: Vec<usize>,
+    /// Optional prepended frame `video_indices[0] - 1` stripped from DiT output before fusion (`causal_window_fix`).
+    pub causal_anchor: Option<usize>,
+    /// Secondary (audio) frame indices `[W_a]` derived via `map_context_window_to_modalities`.
+    pub audio_indices: Vec<usize>,
+    pub audio_overlap: usize,
+}
+
+/// Exact 64-bit bit-reversal fraction matching `dinkster_inference.context_windows.ordered_halving`.
+#[inline]
+pub fn ordered_halving(step: usize) -> f64 {
+    let rev = (step as u64).reverse_bits();
+    (rev as f64) / 18446744073709551616.0 // 2^64
+}
+
+#[inline]
+fn round_ties_even_f64(x: f64) -> isize {
+    // Python `round(float)` uses round-half-to-even!
+    let fl = x.floor();
+    let diff = x - fl;
+    if diff < 0.5 {
+        fl as isize
+    } else if diff > 0.5 {
+        (fl + 1.0) as isize
+    } else {
+        let i = fl as isize;
+        if i % 2 == 0 {
+            i
+        } else {
+            i + 1
+        }
+    }
+}
+
+fn does_window_roll_over(window: &[usize], num_frames: usize) -> Option<usize> {
+    let mut prev: isize = -1;
+    for (i, &val) in window.iter().enumerate() {
+        let v = (val % num_frames) as isize;
+        if v < prev {
+            return Some(i);
+        }
+        prev = v;
+    }
+    None
+}
+
+fn shift_window_to_end(window: &mut [usize], num_frames: usize) {
+    if window.is_empty() {
+        return;
+    }
+    let start_val = window[0];
+    for x in window.iter_mut() {
+        *x = ((*x + num_frames) - (start_val % num_frames)) % num_frames;
+    }
+    let end_val = window[window.len() - 1];
+    let end_delta = num_frames - end_val - 1;
+    for x in window.iter_mut() {
+        *x += end_delta;
+    }
+}
+
+pub struct ContextWindowScheduler;
+
+impl ContextWindowScheduler {
+    pub fn should_use_context(cfg: &ContextWindowConfig, total_frames: usize) -> bool {
+        total_frames > cfg.context_length
+    }
+
+    /// Generates primary modality window index lists for `step_idx` (`0-based`) matching `context_windows.py`.
+    pub fn create_windows(cfg: &ContextWindowConfig, num_frames: usize, step_idx: usize) -> Vec<Vec<usize>> {
+        if num_frames <= cfg.context_length {
+            if cfg.schedule == ContextScheduleKind::LoopedUniform && num_frames == cfg.context_length {
+                // `create_windows_uniform_looped` checks `num_frames < context_length`
+            } else {
+                return vec![(0..num_frames).collect()];
+            }
+        }
+        match cfg.schedule {
+            ContextScheduleKind::StandardStatic => {
+                let delta = cfg.context_length.saturating_sub(cfg.context_overlap).max(1);
+                let mut windows = Vec::new();
+                let mut start_idx = 0usize;
+                while start_idx < num_frames {
+                    let ending = start_idx + cfg.context_length;
+                    if ending >= num_frames {
+                        let final_start = num_frames - cfg.context_length;
+                        windows.push((final_start..final_start + cfg.context_length).collect());
+                        break;
+                    }
+                    windows.push((start_idx..ending).collect());
+                    start_idx += delta;
+                }
+                windows
+            }
+            ContextScheduleKind::Batched => {
+                let mut windows = Vec::new();
+                let mut start_idx = 0usize;
+                while start_idx < num_frames {
+                    let end = (start_idx + cfg.context_length).min(num_frames);
+                    windows.push((start_idx..end).collect());
+                    start_idx += cfg.context_length.max(1);
+                }
+                windows
+            }
+            ContextScheduleKind::LoopedUniform => {
+                if num_frames < cfg.context_length {
+                    return vec![(0..num_frames).collect()];
+                }
+                let max_stride = ((num_frames as f64 / cfg.context_length as f64).log2().ceil() as usize) + 1;
+                let stride_limit = cfg.context_stride.min(max_stride);
+                let oh = ordered_halving(step_idx);
+                let mut windows = Vec::new();
+                for s_pow in 0..stride_limit {
+                    let context_step = 1usize << s_pow;
+                    let pad = round_ties_even_f64((num_frames as f64) * oh).max(0) as usize;
+                    let j_start = ((oh * (context_step as f64)) as usize) + pad;
+                    let j_end = if cfg.closed_loop {
+                        num_frames + pad
+                    } else {
+                        (num_frames + pad).saturating_sub(cfg.context_overlap)
+                    };
+                    let step_by = (cfg.context_length * context_step)
+                        .saturating_sub(cfg.context_overlap)
+                        .max(1);
+                    let mut j = j_start;
+                    while j < j_end {
+                        let w: Vec<usize> = (0..cfg.context_length)
+                            .map(|k| (j + k * context_step) % num_frames)
+                            .collect();
+                        windows.push(w);
+                        j += step_by;
+                    }
+                }
+                windows
+            }
+            ContextScheduleKind::StandardUniform => {
+                let max_stride = ((num_frames as f64 / cfg.context_length as f64).log2().ceil() as usize) + 1;
+                let stride_limit = cfg.context_stride.min(max_stride);
+                let oh = ordered_halving(step_idx);
+                let mut windows = Vec::new();
+                for s_pow in 0..stride_limit {
+                    let context_step = 1usize << s_pow;
+                    let pad = round_ties_even_f64((num_frames as f64) * oh).max(0) as usize;
+                    let j_start = ((oh * (context_step as f64)) as usize) + pad;
+                    let j_end = (num_frames + pad).saturating_sub(cfg.context_overlap);
+                    let step_by = (cfg.context_length * context_step)
+                        .saturating_sub(cfg.context_overlap)
+                        .max(1);
+                    let mut j = j_start;
+                    while j < j_end {
+                        let w: Vec<usize> = (0..cfg.context_length)
+                            .map(|k| (j + k * context_step) % num_frames)
+                            .collect();
+                        windows.push(w);
+                        j += step_by;
+                    }
+                }
+                let mut delete_idxs = Vec::new();
+                let mut win_i = 0usize;
+                while win_i < windows.len() {
+                    if let Some(roll_idx) = does_window_roll_over(&windows[win_i], num_frames) {
+                        let roll_val = windows[win_i][roll_idx];
+                        shift_window_to_end(&mut windows[win_i], num_frames);
+                        let next_i = (win_i + 1) % windows.len();
+                        if !windows[next_i].contains(&roll_val) && roll_val + cfg.context_length <= num_frames {
+                            windows.insert(win_i + 1, (roll_val..roll_val + cfg.context_length).collect());
+                        }
+                    }
+                    for pre_i in 0..win_i {
+                        if windows[win_i] == windows[pre_i] {
+                            delete_idxs.push(win_i);
+                            break;
+                        }
+                    }
+                    win_i += 1;
+                }
+                for &idx in delete_idxs.iter().rev() {
+                    windows.remove(idx);
+                }
+                windows
+            }
+        }
+    }
+
+    /// Maps MiniMax H3 video window indices (`FRAME_PER_TOKEN = (1, 4, 4, 4, 4)`) to audio latent indices,
+    /// matching `MiniMaxH3Model.map_context_window_to_modalities` (`model_base.py:2384-2392`).
+    pub fn map_h3_window_to_audio(video_indices: &[usize], vid_total: usize, aud_total: usize) -> Vec<usize> {
+        if vid_total == 0 || aud_total == 0 {
+            return Vec::new();
+        }
+        const FPT: [usize; 5] = [1, 4, 4, 4, 4];
+        let mut starts = Vec::with_capacity(vid_total + 1);
+        starts.push(0usize);
+        let mut acc = 0usize;
+        for k in 0..vid_total {
+            acc += FPT[k % 5];
+            starts.push(acc);
+        }
+        let total_px = *starts.last().unwrap() as f64;
+        let edges: Vec<usize> = starts
+            .iter()
+            .map(|&s| round_ties_even_f64((s as f64) * (aud_total as f64) / total_px).clamp(0, aud_total as isize) as usize)
+            .collect();
+        let mut aud_idx = Vec::new();
+        for &k in video_indices {
+            if k < vid_total {
+                for a in edges[k]..edges[k + 1] {
+                    aud_idx.push(a);
+                }
+            }
+        }
+        aud_idx
+    }
+
+    /// Maps proportional multimodal window indices (e.g. LTX-2.5 video -> audio) via rounded linear edges.
+    pub fn map_proportional_window_to_audio(video_indices: &[usize], vid_total: usize, aud_total: usize) -> Vec<usize> {
+        if vid_total == 0 || aud_total == 0 {
+            return Vec::new();
+        }
+        let edges: Vec<usize> = (0..=vid_total)
+            .map(|k| round_ties_even_f64((k as f64) * (aud_total as f64) / (vid_total as f64)).clamp(0, aud_total as isize) as usize)
+            .collect();
+        let mut aud_idx = Vec::new();
+        for &k in video_indices {
+            if k < vid_total {
+                for a in edges[k]..edges[k + 1] {
+                    aud_idx.push(a);
+                }
+            }
+        }
+        aud_idx
+    }
+
+    /// Prepares all multimodal windows for `step_idx`, applying `causal_window_fix` and audio index mapping.
+    pub fn prepare_multimodal_windows<MapFn>(
+        cfg: &ContextWindowConfig,
+        vid_total: usize,
+        aud_total: usize,
+        step_idx: usize,
+        map_audio: MapFn,
+    ) -> Vec<PreparedMultimodalWindow>
+    where
+        MapFn: Fn(&[usize], usize, usize) -> Vec<usize>,
+    {
+        let raw_windows = Self::create_windows(cfg, vid_total, step_idx);
+        let ratio = if vid_total > 0 {
+            (aud_total as f64) / (vid_total as f64)
+        } else {
+            1.0
+        };
+        let audio_overlap = round_ties_even_f64((cfg.context_overlap as f64) * ratio).max(0) as usize;
+        raw_windows
+            .into_iter()
+            .map(|video_indices| {
+                let causal_anchor = if cfg.causal_window_fix && !video_indices.is_empty() && video_indices[0] > 0 {
+                    Some(video_indices[0] - 1)
+                } else {
+                    None
+                };
+                let mut eval_video_indices = Vec::with_capacity(video_indices.len() + usize::from(causal_anchor.is_some()));
+                if let Some(anc) = causal_anchor {
+                    eval_video_indices.push(anc);
+                }
+                eval_video_indices.extend_from_slice(&video_indices);
+                let audio_indices = map_audio(&video_indices, vid_total, aud_total);
+                PreparedMultimodalWindow {
+                    video_indices,
+                    eval_video_indices,
+                    causal_anchor,
+                    audio_indices,
+                    audio_overlap,
+                }
+            })
+            .collect()
+    }
+
+    /// Computes per-frame fusion weights matching `create_weights_{flat,pyramid,overlap_linear}` in `context_windows.py`.
+    pub fn compute_weights(
+        fuse_method: ContextFuseKind,
+        idxs: &[usize],
+        full_length: usize,
+        context_overlap: usize,
+    ) -> Vec<f32> {
+        let length = idxs.len();
+        if length == 0 {
+            return Vec::new();
+        }
+        match fuse_method {
+            ContextFuseKind::Flat => vec![1.0f32; length],
+            ContextFuseKind::Pyramid | ContextFuseKind::Relative => {
+                if length % 2 == 0 {
+                    let max_w = length / 2;
+                    let mut w = Vec::with_capacity(length);
+                    for i in 1..=max_w {
+                        w.push(i as f32);
+                    }
+                    for i in (1..=max_w).rev() {
+                        w.push(i as f32);
+                    }
+                    w
+                } else {
+                    let max_w = (length + 1) / 2;
+                    let mut w = Vec::with_capacity(length);
+                    for i in 1..max_w {
+                        w.push(i as f32);
+                    }
+                    w.push(max_w as f32);
+                    for i in (1..max_w).rev() {
+                        w.push(i as f32);
+                    }
+                    w
+                }
+            }
+            ContextFuseKind::OverlapLinear => {
+                let mut w = vec![1.0f32; length];
+                let ov = context_overlap.min(length);
+                if ov > 0 {
+                    let min_i = *idxs.iter().min().unwrap();
+                    let max_i = *idxs.iter().max().unwrap();
+                    if min_i > 0 {
+                        if ov == 1 {
+                            w[0] = 1e-37;
+                        } else {
+                            for k in 0..ov {
+                                w[k] = 1e-37 + (1.0 - 1e-37) * (k as f32) / ((ov - 1) as f32);
+                            }
+                        }
+                    }
+                    if max_i + 1 < full_length {
+                        if ov == 1 {
+                            w[length - 1] = 1e-37;
+                        } else {
+                            for k in 0..ov {
+                                w[length - ov + k] = 1.0 + (1e-37 - 1.0) * (k as f32) / ((ov - 1) as f32);
+                            }
+                        }
+                    }
+                }
+                w
+            }
+        }
+    }
+
+    /// Slices `[1, C, T_full, H, W]` along `dim = 2` (`T`) at `indices` into `[1, C, indices.len(), H, W]`.
+    pub fn slice_5d_temporal(src: &[f32], c: usize, t_full: usize, hw: usize, indices: &[usize]) -> Vec<f32> {
+        let wt = indices.len();
+        let mut out = vec![0.0f32; c * wt * hw];
+        for ci in 0..c {
+            for (wi, &ti) in indices.iter().enumerate() {
+                let src_off = (ci * t_full + ti) * hw;
+                let dst_off = (ci * wt + wi) * hw;
+                out[dst_off..dst_off + hw].copy_from_slice(&src[src_off..src_off + hw]);
+            }
+        }
+        out
+    }
+
+    /// Slices `[1, C, M, T_full]` along `dim = 3` (`T`, e.g. H3 audio `[1, 32, 2, aud_t]`) at `indices`.
+    pub fn slice_4d_last(src: &[f32], cm: usize, t_full: usize, indices: &[usize]) -> Vec<f32> {
+        let wt = indices.len();
+        let mut out = vec![0.0f32; cm * wt];
+        for r in 0..cm {
+            let src_row = r * t_full;
+            let dst_row = r * wt;
+            for (wi, &ti) in indices.iter().enumerate() {
+                out[dst_row + wi] = src[src_row + ti];
+            }
+        }
+        out
+    }
+
+    /// Fuses per-window `[1, C, W_t, H, W]` outputs (stripping `skip_front` causal anchor frames if `> 0`)
+    /// into `[1, C, T_full, H, W]` matching `combine_context_window_results` + `conds_final / counts_final`.
+    pub fn fuse_5d_temporal(
+        fuse_method: ContextFuseKind,
+        c: usize,
+        t_full: usize,
+        hw: usize,
+        context_overlap: usize,
+        window_outputs: &[(&[usize], usize, &[f32])], // (video_indices, skip_front_frames, raw_out)
+    ) -> Vec<f32> {
+        let mut accum = vec![0.0f32; c * t_full * hw];
+        let mut counts = vec![0.0f32; t_full];
+        for &(idxs, skip_front, raw_out) in window_outputs {
+            let raw_t = idxs.len() + skip_front;
+            let weights = Self::compute_weights(fuse_method, idxs, t_full, context_overlap);
+            for (wi, &ti) in idxs.iter().enumerate() {
+                let w = weights[wi];
+                counts[ti] += w;
+                let src_wi = wi + skip_front;
+                for ci in 0..c {
+                    let src_off = (ci * raw_t + src_wi) * hw;
+                    let dst_off = (ci * t_full + ti) * hw;
+                    for p in 0..hw {
+                        accum[dst_off + p] += raw_out[src_off + p] * w;
+                    }
+                }
+            }
+        }
+        for ci in 0..c {
+            for ti in 0..t_full {
+                let inv = if counts[ti] > 0.0 { 1.0 / counts[ti] } else { 0.0 };
+                let dst_off = (ci * t_full + ti) * hw;
+                for p in 0..hw {
+                    accum[dst_off + p] *= inv;
+                }
+            }
+        }
+        accum
+    }
+
+    /// Fuses per-window `[1, C, M, W_a]` outputs along the last axis into `[1, C, M, T_full]`.
+    pub fn fuse_4d_last(
+        fuse_method: ContextFuseKind,
+        cm: usize,
+        t_full: usize,
+        context_overlap: usize,
+        window_outputs: &[(&[usize], &[f32])],
+    ) -> Vec<f32> {
+        let mut accum = vec![0.0f32; cm * t_full];
+        let mut counts = vec![0.0f32; t_full];
+        for &(idxs, raw_out) in window_outputs {
+            let wt = idxs.len();
+            let weights = Self::compute_weights(fuse_method, idxs, t_full, context_overlap);
+            for (wi, &ti) in idxs.iter().enumerate() {
+                let w = weights[wi];
+                counts[ti] += w;
+                for r in 0..cm {
+                    accum[r * t_full + ti] += raw_out[r * wt + wi] * w;
+                }
+            }
+        }
+        for r in 0..cm {
+            let row = r * t_full;
+            for ti in 0..t_full {
+                let inv = if counts[ti] > 0.0 { 1.0 / counts[ti] } else { 0.0 };
+                accum[row + ti] *= inv;
+            }
+        }
+        accum
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -753,6 +1270,68 @@ mod tests {
             assert!(rt.stats.total_steps_skipped >= 4, "{kind:?} should skip smooth middle steps");
             assert!(!rt.stats.skipped_step_indices.contains(&0));
             assert!(!rt.stats.skipped_step_indices.contains(&19));
+        }
+    }
+
+    #[test]
+    fn test_context_windows_schedules_and_multimodal_fusion() {
+        assert!((ordered_halving(0) - 0.0).abs() < 1e-12);
+        assert!((ordered_halving(1) - 0.5).abs() < 1e-12);
+        assert!((ordered_halving(2) - 0.25).abs() < 1e-12);
+        assert!((ordered_halving(3) - 0.75).abs() < 1e-12);
+
+        let cfg = ContextWindowConfig {
+            schedule: ContextScheduleKind::StandardStatic,
+            fuse_method: ContextFuseKind::Pyramid,
+            context_length: 17,
+            context_overlap: 5,
+            context_stride: 1,
+            closed_loop: false,
+            causal_window_fix: true,
+        };
+        let wins = ContextWindowScheduler::prepare_multimodal_windows(
+            &cfg,
+            37,
+            204,
+            0,
+            ContextWindowScheduler::map_h3_window_to_audio,
+        );
+        // 0..17, 12..29, 20..37 (final shifted to end)
+        assert_eq!(wins.len(), 3);
+        assert_eq!(wins[0].video_indices, (0..17).collect::<Vec<_>>());
+        assert_eq!(wins[0].causal_anchor, None);
+        assert_eq!(wins[0].eval_video_indices.len(), 17);
+        assert_eq!(wins[1].video_indices, (12..29).collect::<Vec<_>>());
+        assert_eq!(wins[1].causal_anchor, Some(11));
+        assert_eq!(wins[1].eval_video_indices.len(), 18);
+        assert_eq!(wins[2].video_indices, (20..37).collect::<Vec<_>>());
+        assert_eq!(wins[2].causal_anchor, Some(19));
+
+        // Every audio frame 0..204 must be covered across the 3 windows!
+        let mut covered_aud = vec![false; 204];
+        for w in &wins {
+            for &ai in &w.audio_indices {
+                covered_aud[ai] = true;
+            }
+        }
+        assert!(covered_aud.iter().all(|&b| b));
+
+        // Verify exact identity reconstruction under Pyramid & OverlapLinear fusion!
+        let orig_v: Vec<f32> = (0..(2 * 37 * 3)).map(|i| (i as f32) * 0.125).collect();
+        for fm in [ContextFuseKind::Pyramid, ContextFuseKind::OverlapLinear, ContextFuseKind::Flat] {
+            let sliced: Vec<Vec<f32>> = wins
+                .iter()
+                .map(|w| ContextWindowScheduler::slice_5d_temporal(&orig_v, 2, 37, 3, &w.eval_video_indices))
+                .collect();
+            let refs: Vec<(&[usize], usize, &[f32])> = wins
+                .iter()
+                .zip(sliced.iter())
+                .map(|(w, s)| (w.video_indices.as_slice(), usize::from(w.causal_anchor.is_some()), s.as_slice()))
+                .collect();
+            let fused = ContextWindowScheduler::fuse_5d_temporal(fm, 2, 37, 3, 5, &refs);
+            for (a, b) in orig_v.iter().zip(fused.iter()) {
+                assert!((a - b).abs() < 1e-5, "fusion mismatch for {fm:?}: {a} vs {b}");
+            }
         }
     }
 }

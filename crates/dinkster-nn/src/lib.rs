@@ -1294,6 +1294,7 @@ pub unsafe fn exec_linear(
             if *group_size == 256 && k % 256 == 0 && k <= 16384 && (act_dtype == DType::BF16 || act_dtype == DType::F16) {
                 let ck_act = match input_act {
                     InputAct::None => 0,
+                    InputAct::GeluTanh => 1,
                     InputAct::SwiGlu => 2,
                     InputAct::RmsNorm => 3,
                 };
@@ -1520,6 +1521,14 @@ pub unsafe fn exec_linear(
                     }
                     scratch.act_buf as *const c_void
                 }
+                InputAct::GeluTanh => {
+                    match *dtype {
+                        DType::BF16 => dinkster_kernels::dk_gelu_tanh_bf16(x, scratch.act_buf, (m * k) as i64, stream),
+                        DType::F16 => dinkster_kernels::dk_gelu_tanh_f16(x, scratch.act_buf, (m * k) as i64, stream),
+                        _ => bail!("GeluTanh dense requires BF16 or FP16"),
+                    }
+                    scratch.act_buf as *const c_void
+                }
                 InputAct::RmsNorm => {
                     match *dtype {
                         DType::BF16 => dinkster_kernels::dk_rms_norm_bf16(x, rms_w_ptr, scratch.act_buf, m as i64, k as i64, rms_eps, 0, stream),
@@ -1612,7 +1621,30 @@ impl ResidentStorage {
     }
 }
 
-/// Hybrid VMM-Resident + Double-Buffered Async DMA Block Streamer with Universal `CUgraph` Replay.
+const MAX_GRAPH_BUCKETS: usize = 8;
+
+struct GraphBucket {
+    sig: u64,
+    last_used: u64,
+    graphs: Vec<Option<CudaGraph>>,
+}
+
+impl GraphBucket {
+    fn new(sig: u64, tick: u64, num_blocks: usize) -> Self {
+        let mut graphs = Vec::with_capacity(num_blocks);
+        for _ in 0..num_blocks {
+            graphs.push(None);
+        }
+        Self {
+            sig,
+            last_used: tick,
+            graphs,
+        }
+    }
+}
+
+/// Hybrid VMM-Resident + Double-Buffered Async DMA Block Streamer with Multi-Bucket `CUgraph` Replay
+/// and Window-Fused Multimodal Context Window Streaming (`run_windows`).
 pub struct BlockStreamer {
     backend: Arc<CudaBackend>,
     num_blocks: usize,
@@ -1623,8 +1655,8 @@ pub struct BlockStreamer {
     offloaded_blobs: Vec<Vec<u8>>, // [num_blocks - num_resident]
     dma_done: [GpuEvent; 2],
     compute_done: [GpuEvent; 2],
-    graphs: Vec<Option<CudaGraph>>,
-    graphs_captured_sig: Option<u64>,
+    graph_buckets: Vec<GraphBucket>,
+    graph_tick: u64,
 }
 
 impl BlockStreamer {
@@ -1733,11 +1765,6 @@ impl BlockStreamer {
             None
         };
 
-        let mut graphs = Vec::with_capacity(num_blocks);
-        for _ in 0..num_blocks {
-            graphs.push(None);
-        }
-
         Ok((
             specs,
             Self {
@@ -1755,8 +1782,8 @@ impl BlockStreamer {
                 offloaded_blobs,
                 dma_done,
                 compute_done,
-                graphs,
-                graphs_captured_sig: None,
+                graph_buckets: Vec::new(),
+                graph_tick: 0,
             },
         ))
     }
@@ -1780,10 +1807,6 @@ impl BlockStreamer {
         let compute_done = [GpuEvent::new()?, GpuEvent::new()?];
 
         if tail_blobs.is_empty() {
-            let mut graphs = Vec::with_capacity(num_blocks);
-            for _ in 0..num_blocks {
-                graphs.push(None);
-            }
             return Ok(Self {
                 backend: Arc::clone(backend),
                 num_blocks,
@@ -1799,8 +1822,8 @@ impl BlockStreamer {
                 offloaded_blobs: Vec::new(),
                 dma_done,
                 compute_done,
-                graphs,
-                graphs_captured_sig: None,
+                graph_buckets: Vec::new(),
+                graph_tick: 0,
             });
         }
 
@@ -1849,11 +1872,6 @@ impl BlockStreamer {
             (stream_slots, Some(ping_pong))
         };
 
-        let mut graphs = Vec::with_capacity(num_blocks);
-        for _ in 0..num_blocks {
-            graphs.push(None);
-        }
-
         Ok(Self {
             backend: Arc::clone(backend),
             num_blocks,
@@ -1869,8 +1887,8 @@ impl BlockStreamer {
             offloaded_blobs: tail_blobs,
             dma_done,
             compute_done,
-            graphs,
-            graphs_captured_sig: None,
+            graph_buckets: Vec::new(),
+            graph_tick: 0,
         })
     }
 
@@ -1959,11 +1977,6 @@ impl BlockStreamer {
             None
         };
 
-        let mut graphs = Vec::with_capacity(num_blocks);
-        for _ in 0..num_blocks {
-            graphs.push(None);
-        }
-
         Ok(Self {
             backend: Arc::clone(backend),
             num_blocks,
@@ -1974,8 +1987,8 @@ impl BlockStreamer {
             offloaded_blobs: host_blobs,
             dma_done,
             compute_done,
-            graphs,
-            graphs_captured_sig: None,
+            graph_buckets: Vec::new(),
+            graph_tick: 0,
         })
     }
 
@@ -2102,14 +2115,75 @@ impl BlockStreamer {
     }
 
     pub fn invalidate_graphs(&mut self) {
-        for g in &mut self.graphs {
-            *g = None;
+        self.graph_buckets.clear();
+        self.graph_tick = 0;
+    }
+
+    pub fn cached_graph_bucket_count(&self) -> usize {
+        self.graph_buckets.len()
+    }
+
+    fn ensure_graph_bucket(&mut self, sig: u64) -> usize {
+        self.graph_tick = self.graph_tick.wrapping_add(1);
+        let tick = self.graph_tick;
+        if let Some(pos) = self.graph_buckets.iter().position(|b| b.sig == sig) {
+            self.graph_buckets[pos].last_used = tick;
+            return pos;
         }
-        self.graphs_captured_sig = None;
+        if self.graph_buckets.len() >= MAX_GRAPH_BUCKETS {
+            let lru_pos = self
+                .graph_buckets
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, b)| b.last_used)
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            self.graph_buckets[lru_pos] = GraphBucket::new(sig, tick, self.num_blocks);
+            return lru_pos;
+        }
+        let pos = self.graph_buckets.len();
+        self.graph_buckets.push(GraphBucket::new(sig, tick, self.num_blocks));
+        pos
+    }
+
+    #[inline]
+    fn exec_block_maybe_graphed<F>(
+        backend: &CudaBackend,
+        graph_buckets: &mut [GraphBucket],
+        bucket_idx: Option<usize>,
+        block_idx: usize,
+        ptr: *const c_void,
+        run_block: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, *const c_void, &CudaBackend) -> Result<()>,
+    {
+        if let Some(b_idx) = bucket_idx {
+            if let Some(g) = &graph_buckets[b_idx].graphs[block_idx] {
+                backend.launch_graph(g)?;
+            } else {
+                backend.begin_graph_capture()?;
+                let run_res = run_block(block_idx, ptr, backend);
+                let cap_res = backend.end_graph_capture();
+                run_res?;
+                match cap_res {
+                    Ok(g) => {
+                        backend.launch_graph(&g)?;
+                        graph_buckets[b_idx].graphs[block_idx] = Some(g);
+                    }
+                    Err(_) => {
+                        run_block(block_idx, ptr, backend)?;
+                    }
+                }
+            }
+        } else {
+            run_block(block_idx, ptr, backend)?;
+        }
+        Ok(())
     }
 
     /// Executes all `0..num_blocks` in order, overlapping `dma_stream` lookahead into `slot[0..1]`
-    /// with resident block execution `0..num_resident` AND replaying per-block `CudaGraph`s!
+    /// with resident block execution `0..num_resident` AND replaying multi-bucket `CudaGraph`s!
     pub fn run_all<F>(
         &mut self,
         graph_sig: Option<u64>,
@@ -2121,10 +2195,7 @@ impl BlockStreamer {
         if cfg!(windows) {
             let _ = self.govern_wddm_spillover(32 << 20)?;
         }
-        let use_graphs = graph_sig.is_some();
-        if use_graphs && self.graphs_captured_sig != graph_sig {
-            self.invalidate_graphs();
-        }
+        let bucket_idx = graph_sig.map(|sig| self.ensure_graph_bucket(sig));
 
         let dma_stream = self.backend.dma_stream();
         let compute_stream = self.backend.compute_stream();
@@ -2144,27 +2215,14 @@ impl BlockStreamer {
         // 1. Resident blocks `0..num_resident`
         for i in 0..self.num_resident {
             let ptr = self.resident_storage.block_ptr(i);
-            if use_graphs {
-                if let Some(g) = &self.graphs[i] {
-                    self.backend.launch_graph(g)?;
-                } else {
-                    self.backend.begin_graph_capture()?;
-                    let run_res = run_block(i, ptr, &self.backend);
-                    let cap_res = self.backend.end_graph_capture();
-                    run_res?;
-                    match cap_res {
-                        Ok(g) => {
-                            self.backend.launch_graph(&g)?;
-                            self.graphs[i] = Some(g);
-                        }
-                        Err(_) => {
-                            run_block(i, ptr, &self.backend)?;
-                        }
-                    }
-                }
-            } else {
-                run_block(i, ptr, &self.backend)?;
-            }
+            Self::exec_block_maybe_graphed(
+                &self.backend,
+                &mut self.graph_buckets,
+                bucket_idx,
+                i,
+                ptr,
+                &mut run_block,
+            )?;
         }
 
         // 2. Double-buffered streamed blocks `num_resident..num_blocks`
@@ -2177,27 +2235,14 @@ impl BlockStreamer {
                 // Wait on GPU for this slot's H2D DMA to complete
                 self.dma_done[parity].wait_on(compute_stream)?;
 
-                if use_graphs {
-                    if let Some(g) = &self.graphs[i] {
-                        self.backend.launch_graph(g)?;
-                    } else {
-                        self.backend.begin_graph_capture()?;
-                        let run_res = run_block(i, ptr, &self.backend);
-                        let cap_res = self.backend.end_graph_capture();
-                        run_res?;
-                        match cap_res {
-                            Ok(g) => {
-                                self.backend.launch_graph(&g)?;
-                                self.graphs[i] = Some(g);
-                            }
-                            Err(_) => {
-                                run_block(i, ptr, &self.backend)?;
-                            }
-                        }
-                    }
-                } else {
-                    run_block(i, ptr, &self.backend)?;
-                }
+                Self::exec_block_maybe_graphed(
+                    &self.backend,
+                    &mut self.graph_buckets,
+                    bucket_idx,
+                    i,
+                    ptr,
+                    &mut run_block,
+                )?;
 
                 // Signal compute done on this GPU slot and overlap host staging + PCIe DMA for `s_idx + 2`!
                 self.compute_done[parity].record(compute_stream)?;
@@ -2214,8 +2259,98 @@ impl BlockStreamer {
             }
         }
 
-        if use_graphs && self.graphs_captured_sig.is_none() {
-            self.graphs_captured_sig = graph_sig;
+        Ok(())
+    }
+
+    /// Window-Fused Multimodal Context Window Execution (`run_windows`):
+    /// Evaluates `K = window_sigs.len()` active context windows in a SINGLE `0..num_blocks` pass!
+    /// Each offloaded block `num_resident..num_blocks` is DMA-transferred over PCIe ONCE per step
+    /// instead of `K` times per step, while multi-bucket `CUgraph`s replay per `(window, shape)`!
+    pub fn run_windows<F>(
+        &mut self,
+        window_sigs: &[Option<u64>],
+        mut run_block_for_window: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, usize, *const c_void, &CudaBackend) -> Result<()>,
+    {
+        if window_sigs.is_empty() {
+            return Ok(());
+        }
+        if window_sigs.len() == 1 {
+            return self.run_all(window_sigs[0], |bi, ptr, be| run_block_for_window(0, bi, ptr, be));
+        }
+
+        if cfg!(windows) {
+            let _ = self.govern_wddm_spillover(32 << 20)?;
+        }
+
+        let bucket_indices: Vec<Option<usize>> = window_sigs
+            .iter()
+            .map(|opt| opt.map(|sig| self.ensure_graph_bucket(sig)))
+            .collect();
+
+        let dma_stream = self.backend.dma_stream();
+        let compute_stream = self.backend.compute_stream();
+        let num_streamed = self.num_blocks - self.num_resident;
+
+        if let (Some(slots), Some(h_slots)) = (&self.stream_slots, &mut self.host_slots) {
+            for prefetch_idx in 0..num_streamed.min(2) {
+                let src = &self.offloaded_blobs[prefetch_idx];
+                par_copy_bytes(&mut h_slots[prefetch_idx].as_mut_slice()[..src.len()], src);
+                slots[prefetch_idx].copy_from_host_async(0, &h_slots[prefetch_idx].as_slice()[..src.len()], dma_stream)?;
+                self.dma_done[prefetch_idx].record(dma_stream)?;
+            }
+        }
+
+        // 1. Resident blocks `0..num_resident` across all `K` windows
+        for i in 0..self.num_resident {
+            let ptr = self.resident_storage.block_ptr(i);
+            for (w, &b_idx) in bucket_indices.iter().enumerate() {
+                let mut cb = |bi: usize, p: *const c_void, be: &CudaBackend| run_block_for_window(w, bi, p, be);
+                Self::exec_block_maybe_graphed(
+                    &self.backend,
+                    &mut self.graph_buckets,
+                    b_idx,
+                    i,
+                    ptr,
+                    &mut cb,
+                )?;
+            }
+        }
+
+        // 2. Streamed blocks `num_resident..num_blocks`: 1 PCIe transfer -> `K` window evaluations!
+        if let (Some(slots), Some(h_slots)) = (&self.stream_slots, &mut self.host_slots) {
+            for s_idx in 0..num_streamed {
+                let i = self.num_resident + s_idx;
+                let parity = s_idx % 2;
+                let ptr = slots[parity].as_ptr();
+
+                self.dma_done[parity].wait_on(compute_stream)?;
+
+                for (w, &b_idx) in bucket_indices.iter().enumerate() {
+                    let mut cb = |bi: usize, p: *const c_void, be: &CudaBackend| run_block_for_window(w, bi, p, be);
+                    Self::exec_block_maybe_graphed(
+                        &self.backend,
+                        &mut self.graph_buckets,
+                        b_idx,
+                        i,
+                        ptr,
+                        &mut cb,
+                    )?;
+                }
+
+                self.compute_done[parity].record(compute_stream)?;
+                if s_idx + 2 < num_streamed {
+                    self.dma_done[parity].synchronize()?;
+                    let next_src = &self.offloaded_blobs[s_idx + 2];
+                    par_copy_bytes(&mut h_slots[parity].as_mut_slice()[..next_src.len()], next_src);
+
+                    self.compute_done[parity].wait_on(dma_stream)?;
+                    slots[parity].copy_from_host_async(0, &h_slots[parity].as_slice()[..next_src.len()], dma_stream)?;
+                    self.dma_done[parity].record(dma_stream)?;
+                }
+            }
         }
 
         Ok(())

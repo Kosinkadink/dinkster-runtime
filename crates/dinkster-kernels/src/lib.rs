@@ -8,6 +8,7 @@ pub enum InputAct {
     None = 0,
     SwiGlu = 1,
     RmsNorm = 2,
+    GeluTanh = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,6 +271,36 @@ extern "C" {
 
     pub fn dk_silu_f32(x: *const f32, y: *mut f32, n: i64, stream: *mut c_void);
     pub fn dk_silu_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
+    pub fn dk_gelu_tanh_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
+    pub fn dk_gelu_tanh_f16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
+    pub fn dk_scale_shift_segmented_bf16(
+        x: *const c_void,
+        shift_table: *const f32,
+        scale_table: *const f32,
+        seg_ids: *const i32,
+        out: *mut c_void,
+        rows: i64,
+        dim: i64,
+        stream: *mut c_void,
+    );
+    pub fn dk_apply_head_sigmoid_gate_bf16(
+        out: *mut c_void,
+        gate_logits: *const c_void,
+        rows: i64,
+        heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_rope_per_head_bf16(
+        x: *mut c_void,
+        cos_table: *const f32,
+        sin_table: *const f32,
+        rows: i64,
+        heads: i32,
+        head_dim: i32,
+        split_pe: i32,
+        stream: *mut c_void,
+    );
     pub fn dk_swiglu_bf16(x: *const c_void, out: *mut c_void, rows: i64, half_dim: i64, stream: *mut c_void);
     pub fn dk_swiglu_f16(x: *const c_void, out: *mut c_void, rows: i64, half_dim: i64, stream: *mut c_void);
 
@@ -313,6 +344,16 @@ extern "C" {
         dim: i64,
         eps: f32,
         add_one: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_layer_norm_bf16(
+        x: *const c_void,
+        w_bf16: *const c_void,
+        b_bf16: *const c_void,
+        out: *mut c_void,
+        rows: i64,
+        dim: i64,
+        eps: f32,
         stream: *mut c_void,
     );
     pub fn dk_layer_norm_f16(
@@ -951,6 +992,11 @@ mod cpu_stubs {
         dk_transpose_to_bf16(src: *const c_void, dst: *mut c_void, rows: i64, cols: i64, dtype_code: i32, stream: *mut c_void);
         dk_silu_f32(x: *const f32, y: *mut f32, n: i64, stream: *mut c_void);
         dk_silu_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
+        dk_gelu_tanh_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
+        dk_gelu_tanh_f16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
+        dk_scale_shift_segmented_bf16(x: *const c_void, shift_table: *const f32, scale_table: *const f32, seg_ids: *const i32, out: *mut c_void, rows: i64, dim: i64, stream: *mut c_void);
+        dk_apply_head_sigmoid_gate_bf16(out: *mut c_void, gate_logits: *const c_void, rows: i64, heads: i32, head_dim: i32, stream: *mut c_void);
+        dk_rope_per_head_bf16(x: *mut c_void, cos_table: *const f32, sin_table: *const f32, rows: i64, heads: i32, head_dim: i32, split_pe: i32, stream: *mut c_void);
         dk_swiglu_bf16(x: *const c_void, out: *mut c_void, rows: i64, half_dim: i64, stream: *mut c_void);
         dk_swiglu_f16(x: *const c_void, out: *mut c_void, rows: i64, half_dim: i64, stream: *mut c_void);
         dk_add_inplace_bf16(dst: *mut c_void, src: *const c_void, n: i64, stream: *mut c_void);
@@ -960,6 +1006,7 @@ mod cpu_stubs {
         dk_scaled_residual_f16(x: *mut c_void, branch: *const c_void, scale: *const f32, rows: i64, dim: i64, stream: *mut c_void);
         dk_rms_norm_bf16(x: *const c_void, w_bf16: *const c_void, out: *mut c_void, rows: i64, dim: i64, eps: f32, add_one: i32, stream: *mut c_void);
         dk_rms_norm_f16(x: *const c_void, w_f16: *const c_void, out: *mut c_void, rows: i64, dim: i64, eps: f32, add_one: i32, stream: *mut c_void);
+        dk_layer_norm_bf16(x: *const c_void, w_bf16: *const c_void, b_bf16: *const c_void, out: *mut c_void, rows: i64, dim: i64, eps: f32, stream: *mut c_void);
         dk_layer_norm_f16(x: *const c_void, w_f16: *const c_void, b_f16: *const c_void, out: *mut c_void, rows: i64, dim: i64, eps: f32, stream: *mut c_void);
         dk_layer_norm_f32(x: *const f32, w: *const f32, b: *const f32, out: *mut f32, rows: i64, dim: i64, eps: f32, stream: *mut c_void);
         dk_rms_adaln_segmented_bf16(x: *const c_void, norm_w_bf16: *const c_void, shift_table: *const f32, scale_table: *const f32, seg_ids: *const i32, out: *mut c_void, rows: i64, dim: i64, eps: f32, out_is_f32: i32, stream: *mut c_void);
