@@ -1,0 +1,2896 @@
+//! Native Causal 3D Video VAE Engine (`WanVaeEngine`: `Wan 2.1 VAE` `z=16` & `Wan 2.2 VAE` `z=48`)
+//!
+//! Full-parity native Rust/CUDA causal 3D encoder & decoder for both `Wan 2.1` (`comfy/ldm/wan/vae.py`,
+//! `z_dim = 16, patch_size = 1`) and `Wan 2.2` (`comfy/ldm/wan/vae2_2.py`, `z_dim = 48, patch_size = 2`).
+//! Executes entirely in `[T, H, W, C]` (`T`-outermost `NTHWC` `BF16`) on GPU:
+//! - Zero 5D `rearrange('b c t h w -> (b t) c h w')` transposes across 2D `Resample` and `AttentionBlock`s
+//! - Zero `torch.cat([zeros, cache_x, x], dim=2)` HBM allocations via `dk_wan_causal_im2col_3d_slice_bf16`
+//!   (48 MiB L2-resident tiled `im2col` + `cuBLASLt` Tensor-Core GEMM)
+//! - Exact `CACHE_T = 2` temporal chunk streaming (`O(1)` memory for arbitrarily long 81+ frame videos)
+//! - `ParkableStage` integration for `VramOrchestrator`.
+
+use crate::autoencoder_kl::{
+    exec_conv2d_nhwc_bf16, pack_conv2d_nhwc_bf16, Conv2dNhwcSpec, IM2COL_TILE_CAP_BYTES,
+};
+use anyhow::{bail, Context, Result};
+use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_kernels::{
+    dk_bias_add_residual_bf16, dk_softmax_rows_bf16, dk_transpose_to_bf16,
+    dk_upsample2x_nearest_nhwc_bf16, dk_wan_avg_down_3d_bf16, dk_wan_causal_im2col_3d_slice_bf16,
+    dk_wan_dup_up_3d_bf16, dk_wan_ncthw_to_nthwc_patchify_bf16, dk_wan_nthwc_unpatchify_to_ncthw,
+    dk_wan_rms_norm_nthwc_bf16, dk_wan_time_upsample2x_interleave_bf16,
+};
+use dinkster_nn::orchestrator::{
+    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
+};
+use dinkster_nn::{par_copy_bytes, BlobBuilder, BlobSink};
+use dinkster_safetensors::SafetensorsFile;
+use rayon::prelude::*;
+use std::ffi::c_void;
+use std::path::Path;
+use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+struct CausalConv3dSpec {
+    c_in: usize,
+    c_out: usize,
+    kt: usize,
+    kh: usize,
+    kw: usize,
+    w_bf16_off: usize, // [c_out, kt * kh * kw * c_in] BF16 (`c_in` innermost!)
+    bias_f32_off: Option<usize>,
+}
+
+fn pack_causal_conv3d_bf16(
+    st: &SafetensorsFile,
+    prefix: &str,
+    builder: &mut impl BlobSink,
+) -> Result<CausalConv3dSpec> {
+    let w_key = format!("{prefix}.weight");
+    let meta = st.meta(&w_key)?;
+    if meta.shape.len() != 5 {
+        bail!("Expected 5D CausalConv3d weight at {w_key}, got {:?}", meta.shape);
+    }
+    let c_out = meta.shape[0];
+    let c_in = meta.shape[1];
+    let kt = meta.shape[2];
+    let kh = meta.shape[3];
+    let kw = meta.shape[4];
+    let k_vol = kt * kh * kw;
+    let k_col = k_vol * c_in;
+
+    let raw_bf16 = st.read_bf16_bytes(&w_key)?;
+    let w_bf16_off = if k_vol == 1 {
+        let (off, dst) = builder.alloc_aligned_slice(raw_bf16.len());
+        par_copy_bytes(dst, &raw_bf16);
+        off
+    } else {
+        // Permute `[c_out, c_in, kt, kh, kw]` -> `[c_out, kt, kh, kw, c_in]`
+        let (off, dst_bytes) = builder.alloc_aligned_slice(c_out * k_col * 2);
+        let dst_u16: &mut [u16] = bytemuck::cast_slice_mut(dst_bytes);
+        dst_u16
+            .par_chunks_mut(k_col)
+            .enumerate()
+            .for_each(|(co, dst_row)| {
+                let src_co = &raw_bf16[co * k_col * 2..(co + 1) * k_col * 2];
+                for ci in 0..c_in {
+                    let src_ci = &src_co[ci * k_vol * 2..(ci + 1) * k_vol * 2];
+                    for kv in 0..k_vol {
+                        let b0 = src_ci[kv * 2];
+                        let b1 = src_ci[kv * 2 + 1];
+                        dst_row[kv * c_in + ci] = u16::from_le_bytes([b0, b1]);
+                    }
+                }
+            });
+        off
+    };
+
+    let b_key = format!("{prefix}.bias");
+    let bias_f32_off = if st.contains(&b_key) {
+        Some(builder.push_pod(&st.read_f32_vec(&b_key)?))
+    } else {
+        None
+    };
+
+    Ok(CausalConv3dSpec {
+        c_in,
+        c_out,
+        kt,
+        kh,
+        kw,
+        w_bf16_off,
+        bias_f32_off,
+    })
+}
+
+fn pack_rms_gamma_f32(
+    st: &SafetensorsFile,
+    prefix: &str,
+    builder: &mut impl BlobSink,
+) -> Result<(usize, usize)> {
+    let g_key = format!("{prefix}.gamma");
+    let g_vec = st.read_f32_vec(&g_key)?;
+    let channels = g_vec.len();
+    let off = builder.push_pod(&g_vec);
+    Ok((off, channels))
+}
+
+#[derive(Debug, Clone)]
+struct WanVaeResBlockSpec {
+    in_dim: usize,
+    out_dim: usize,
+    norm1_gamma_f32_off: usize,
+    conv1: CausalConv3dSpec,
+    norm2_gamma_f32_off: usize,
+    conv2: CausalConv3dSpec,
+    shortcut: Option<CausalConv3dSpec>,
+}
+
+fn pack_wan_vae_resblock(
+    st: &SafetensorsFile,
+    prefix: &str,
+    builder: &mut impl BlobSink,
+) -> Result<WanVaeResBlockSpec> {
+    let (norm1_gamma_f32_off, in_dim) =
+        pack_rms_gamma_f32(st, &format!("{prefix}.residual.0"), builder)?;
+    let conv1 = pack_causal_conv3d_bf16(st, &format!("{prefix}.residual.2"), builder)?;
+    let (norm2_gamma_f32_off, out_dim) =
+        pack_rms_gamma_f32(st, &format!("{prefix}.residual.3"), builder)?;
+    let conv2 = pack_causal_conv3d_bf16(st, &format!("{prefix}.residual.6"), builder)?;
+    let sc_key = format!("{prefix}.shortcut.weight");
+    let shortcut = if st.contains(&sc_key) {
+        Some(pack_causal_conv3d_bf16(st, &format!("{prefix}.shortcut"), builder)?)
+    } else {
+        None
+    };
+    Ok(WanVaeResBlockSpec {
+        in_dim,
+        out_dim,
+        norm1_gamma_f32_off,
+        conv1,
+        norm2_gamma_f32_off,
+        conv2,
+        shortcut,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct WanVaeAttnSpec {
+    dim: usize,
+    norm_gamma_f32_off: usize,
+    q: Conv2dNhwcSpec,
+    k: Conv2dNhwcSpec,
+    v: Conv2dNhwcSpec,
+    proj: Conv2dNhwcSpec,
+}
+
+fn pack_wan_vae_attn(
+    st: &SafetensorsFile,
+    prefix: &str,
+    builder: &mut impl BlobSink,
+) -> Result<WanVaeAttnSpec> {
+    let (norm_gamma_f32_off, dim) = pack_rms_gamma_f32(st, &format!("{prefix}.norm"), builder)?;
+    let qkv_w_key = format!("{prefix}.to_qkv.weight");
+    let qkv_meta = st.meta(&qkv_w_key)?;
+    if qkv_meta.shape != [3 * dim, dim, 1, 1] {
+        bail!(
+            "Unexpected WanVAE AttentionBlock to_qkv shape {:?} (expected [{}, {dim}, 1, 1])",
+            qkv_meta.shape,
+            3 * dim
+        );
+    }
+    let raw_w = st.read_bf16_bytes(&qkv_w_key)?;
+    let part_w_bytes = dim * dim * 2;
+    let q_w_off = builder.push_aligned(&raw_w[0..part_w_bytes]);
+    let k_w_off = builder.push_aligned(&raw_w[part_w_bytes..2 * part_w_bytes]);
+    let v_w_off = builder.push_aligned(&raw_w[2 * part_w_bytes..3 * part_w_bytes]);
+
+    let qkv_b_key = format!("{prefix}.to_qkv.bias");
+    let (q_b_off, k_b_off, v_b_off) = if st.contains(&qkv_b_key) {
+        let bv = st.read_f32_vec(&qkv_b_key)?;
+        (
+            Some(builder.push_pod(&bv[0..dim])),
+            Some(builder.push_pod(&bv[dim..2 * dim])),
+            Some(builder.push_pod(&bv[2 * dim..3 * dim])),
+        )
+    } else {
+        (None, None, None)
+    };
+
+    let q = Conv2dNhwcSpec {
+        c_in: dim,
+        c_out: dim,
+        kh: 1,
+        kw: 1,
+        w_bf16_off: q_w_off,
+        bias_f32_off: q_b_off,
+    };
+    let k = Conv2dNhwcSpec {
+        c_in: dim,
+        c_out: dim,
+        kh: 1,
+        kw: 1,
+        w_bf16_off: k_w_off,
+        bias_f32_off: k_b_off,
+    };
+    let v = Conv2dNhwcSpec {
+        c_in: dim,
+        c_out: dim,
+        kh: 1,
+        kw: 1,
+        w_bf16_off: v_w_off,
+        bias_f32_off: v_b_off,
+    };
+    let proj = pack_conv2d_nhwc_bf16(st, &format!("{prefix}.proj"), builder)?;
+
+    Ok(WanVaeAttnSpec {
+        dim,
+        norm_gamma_f32_off,
+        q,
+        k,
+        v,
+        proj,
+    })
+}
+
+#[derive(Debug, Clone)]
+struct WanVaeResampleSpec {
+    conv2d: Conv2dNhwcSpec,
+    time_conv: Option<CausalConv3dSpec>,
+    is_up: bool,
+}
+
+fn pack_wan_vae_resample(
+    st: &SafetensorsFile,
+    prefix: &str,
+    is_up: bool,
+    builder: &mut impl BlobSink,
+) -> Result<WanVaeResampleSpec> {
+    let conv2d = pack_conv2d_nhwc_bf16(st, &format!("{prefix}.resample.1"), builder)?;
+    let tc_key = format!("{prefix}.time_conv.weight");
+    let time_conv = if st.contains(&tc_key) {
+        Some(pack_causal_conv3d_bf16(st, &format!("{prefix}.time_conv"), builder)?)
+    } else {
+        None
+    };
+    Ok(WanVaeResampleSpec {
+        conv2d,
+        time_conv,
+        is_up,
+    })
+}
+
+#[derive(Debug, Clone)]
+enum Wan21OpSpec {
+    Res(WanVaeResBlockSpec),
+    Attn(WanVaeAttnSpec),
+    Resample(WanVaeResampleSpec),
+}
+
+#[derive(Debug, Clone)]
+struct Wan22UpBlockSpec {
+    in_dim: usize,
+    out_dim: usize,
+    res_blocks: Vec<WanVaeResBlockSpec>,
+    resample: Option<WanVaeResampleSpec>,
+    dup_up: Option<(usize, usize)>, // (factor_t, factor_s)
+}
+
+#[derive(Debug, Clone)]
+struct Wan22DownBlockSpec {
+    in_dim: usize,
+    out_dim: usize,
+    res_blocks: Vec<WanVaeResBlockSpec>,
+    resample: Option<WanVaeResampleSpec>,
+    avg_down: (usize, usize), // (factor_t, factor_s)
+}
+
+#[derive(Debug, Clone)]
+enum WanDecoderStages {
+    Wan21(Vec<Wan21OpSpec>),
+    Wan22(Vec<Wan22UpBlockSpec>),
+}
+
+#[derive(Debug, Clone)]
+enum WanEncoderStages {
+    Wan21(Vec<Wan21OpSpec>),
+    Wan22(Vec<Wan22DownBlockSpec>),
+}
+
+#[derive(Debug, Clone)]
+struct WanDecoderSpec {
+    conv1: CausalConv3dSpec,
+    mid_res0: WanVaeResBlockSpec,
+    mid_attn: WanVaeAttnSpec,
+    mid_res2: WanVaeResBlockSpec,
+    stages: WanDecoderStages,
+    head_gamma_f32_off: usize,
+    head_conv: CausalConv3dSpec,
+    max_channels: usize,
+    num_cache_slots: usize,
+}
+
+#[derive(Debug, Clone)]
+struct WanEncoderSpec {
+    conv1: CausalConv3dSpec,
+    stages: WanEncoderStages,
+    mid_res0: WanVaeResBlockSpec,
+    mid_attn: WanVaeAttnSpec,
+    mid_res2: WanVaeResBlockSpec,
+    head_gamma_f32_off: usize,
+    head_conv: CausalConv3dSpec,
+    max_channels: usize,
+    num_cache_slots: usize,
+}
+
+struct GpuCausalCacheSlot {
+    bufs: [VmmAllocation; 2],
+    active: usize,
+    t_len: usize,
+    is_rep: bool,
+    // Optional 1-frame deferred buffer for `Wan 2.1` encoder `downsample3d`
+    deferred: Option<VmmAllocation>,
+    has_deferred: bool,
+}
+
+impl GpuCausalCacheSlot {
+    fn alloc(backend: &Arc<CudaBackend>, max_two_frame_bytes: usize, with_deferred: bool) -> Result<Self> {
+        let cap = max_two_frame_bytes.max(4096);
+        let b0 = VmmAllocation::alloc(backend, cap)?;
+        let b1 = VmmAllocation::alloc(backend, cap)?;
+        let deferred = if with_deferred {
+            Some(VmmAllocation::alloc(backend, (cap / 2).max(4096))?)
+        } else {
+            None
+        };
+        Ok(Self {
+            bufs: [b0, b1],
+            active: 0,
+            t_len: 0,
+            is_rep: false,
+            deferred,
+            has_deferred: false,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.active = 0;
+        self.t_len = 0;
+        self.is_rep = false;
+        self.has_deferred = false;
+    }
+
+    fn mapped_bytes(&self) -> usize {
+        self.bufs[0].mapped_bytes()
+            + self.bufs[1].mapped_bytes()
+            + self.deferred.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+    }
+
+    fn cur_ptr(&self) -> *const c_void {
+        if self.t_len == 0 {
+            std::ptr::null()
+        } else {
+            self.bufs[self.active].as_ptr()
+        }
+    }
+}
+
+pub struct WanVaeEngine {
+    backend: Arc<CudaBackend>,
+    weights_vmm: VmmAllocation,
+    weights_mirror: Option<(PinnedHostBuffer, usize)>,
+    parked: bool,
+
+    is_wan22: bool,
+    z_dim: usize,
+    image_channels: usize,
+    patch_size: usize,
+
+    conv1: CausalConv3dSpec, // [2 * z_dim, 2 * z_dim, 1, 1, 1]
+    conv2: CausalConv3dSpec, // [z_dim, z_dim, 1, 1, 1]
+    decoder: WanDecoderSpec,
+    encoder: Option<WanEncoderSpec>,
+
+    scratch_vmm: Option<VmmAllocation>,
+    scratch_cap: usize,
+    dec_caches: Vec<GpuCausalCacheSlot>,
+    dec_cache_cap: usize,
+    enc_caches: Vec<GpuCausalCacheSlot>,
+    enc_cache_cap: usize,
+}
+
+impl WanVaeEngine {
+    pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
+        let st = SafetensorsFile::open(ckpt_path.as_ref()).with_context(|| {
+            format!("Failed to open WanVAE checkpoint {:?}", ckpt_path.as_ref())
+        })?;
+        Self::from_archive(backend, &st)
+    }
+
+    pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
+        let pfx = if st.contains("decoder.conv1.weight") {
+            ""
+        } else if st.contains("vae.decoder.conv1.weight") {
+            "vae."
+        } else {
+            bail!("Checkpoint does not match Wan 2.1 / 2.2 3D VAE (missing decoder.conv1.weight)")
+        };
+
+        let is_wan22 = st.contains(&format!("{pfx}decoder.upsamples.0.upsamples.0.residual.2.weight"));
+        let mut builder = BlobBuilder::with_capacity(256 << 20);
+
+        let conv1 = pack_causal_conv3d_bf16(st, &format!("{pfx}conv1"), &mut builder)?;
+        let conv2 = pack_causal_conv3d_bf16(st, &format!("{pfx}conv2"), &mut builder)?;
+        let z_dim = conv2.c_in;
+
+        // Pack Decoder
+        let dec_conv1 = pack_causal_conv3d_bf16(st, &format!("{pfx}decoder.conv1"), &mut builder)?;
+        let dec_mid_res0 =
+            pack_wan_vae_resblock(st, &format!("{pfx}decoder.middle.0"), &mut builder)?;
+        let dec_mid_attn =
+            pack_wan_vae_attn(st, &format!("{pfx}decoder.middle.1"), &mut builder)?;
+        let dec_mid_res2 =
+            pack_wan_vae_resblock(st, &format!("{pfx}decoder.middle.2"), &mut builder)?;
+        let mut dec_max_ch = dec_conv1.c_out;
+        let mut dec_cache_slots = 1 + 2 + 2 + 1; // conv1 + mid_res0(2) + mid_res2(2) + head_conv(1)
+
+        let dec_stages = if is_wan22 {
+            let mut stages = Vec::new();
+            let mut bi = 0usize;
+            while st.contains(&format!(
+                "{pfx}decoder.upsamples.{bi}.upsamples.0.residual.2.weight"
+            )) {
+                let mut res_blocks = Vec::new();
+                let mut si = 0usize;
+                while st.contains(&format!(
+                    "{pfx}decoder.upsamples.{bi}.upsamples.{si}.residual.2.weight"
+                )) {
+                    let rb = pack_wan_vae_resblock(
+                        st,
+                        &format!("{pfx}decoder.upsamples.{bi}.upsamples.{si}"),
+                        &mut builder,
+                    )?;
+                    dec_max_ch = dec_max_ch.max(rb.in_dim).max(rb.out_dim);
+                    dec_cache_slots += 2;
+                    res_blocks.push(rb);
+                    si += 1;
+                }
+                let rs_pfx = format!("{pfx}decoder.upsamples.{bi}.upsamples.{si}");
+                let resample = if st.contains(&format!("{rs_pfx}.resample.1.weight")) {
+                    let rs = pack_wan_vae_resample(st, &rs_pfx, true, &mut builder)?;
+                    dec_max_ch = dec_max_ch.max(rs.conv2d.c_in).max(rs.conv2d.c_out);
+                    if rs.time_conv.is_some() {
+                        dec_cache_slots += 1;
+                    }
+                    Some(rs)
+                } else {
+                    None
+                };
+                let in_dim = res_blocks[0].in_dim;
+                let out_dim = resample
+                    .as_ref()
+                    .map(|r| r.conv2d.c_out)
+                    .unwrap_or_else(|| res_blocks.last().unwrap().out_dim);
+                let dup_up = resample.as_ref().map(|r| {
+                    let ft = if r.time_conv.is_some() { 2 } else { 1 };
+                    (ft, 2usize)
+                });
+                stages.push(Wan22UpBlockSpec {
+                    in_dim,
+                    out_dim,
+                    res_blocks,
+                    resample,
+                    dup_up,
+                });
+                bi += 1;
+            }
+            WanDecoderStages::Wan22(stages)
+        } else {
+            let mut ops = Vec::new();
+            let mut li = 0usize;
+            loop {
+                let lp = format!("{pfx}decoder.upsamples.{li}");
+                if st.contains(&format!("{lp}.residual.2.weight")) {
+                    let rb = pack_wan_vae_resblock(st, &lp, &mut builder)?;
+                    dec_max_ch = dec_max_ch.max(rb.in_dim).max(rb.out_dim);
+                    dec_cache_slots += 2;
+                    ops.push(Wan21OpSpec::Res(rb));
+                } else if st.contains(&format!("{lp}.to_qkv.weight")) {
+                    let ab = pack_wan_vae_attn(st, &lp, &mut builder)?;
+                    dec_max_ch = dec_max_ch.max(ab.dim);
+                    ops.push(Wan21OpSpec::Attn(ab));
+                } else if st.contains(&format!("{lp}.resample.1.weight")) {
+                    let rs = pack_wan_vae_resample(st, &lp, true, &mut builder)?;
+                    dec_max_ch = dec_max_ch.max(rs.conv2d.c_in).max(rs.conv2d.c_out);
+                    if rs.time_conv.is_some() {
+                        dec_cache_slots += 1;
+                    }
+                    ops.push(Wan21OpSpec::Resample(rs));
+                } else {
+                    break;
+                }
+                li += 1;
+            }
+            WanDecoderStages::Wan21(ops)
+        };
+
+        let (dec_head_gamma, _) =
+            pack_rms_gamma_f32(st, &format!("{pfx}decoder.head.0"), &mut builder)?;
+        let dec_head_conv =
+            pack_causal_conv3d_bf16(st, &format!("{pfx}decoder.head.2"), &mut builder)?;
+        let patch_size = if is_wan22 { 2usize } else { 1usize };
+        let image_channels = dec_head_conv.c_out / (patch_size * patch_size);
+
+        let decoder = WanDecoderSpec {
+            conv1: dec_conv1,
+            mid_res0: dec_mid_res0,
+            mid_attn: dec_mid_attn,
+            mid_res2: dec_mid_res2,
+            stages: dec_stages,
+            head_gamma_f32_off: dec_head_gamma,
+            head_conv: dec_head_conv,
+            max_channels: dec_max_ch,
+            num_cache_slots: dec_cache_slots + 4,
+        };
+
+        // Pack Optional Encoder
+        let encoder = if st.contains(&format!("{pfx}encoder.conv1.weight")) {
+            let enc_conv1 =
+                pack_causal_conv3d_bf16(st, &format!("{pfx}encoder.conv1"), &mut builder)?;
+            let mut enc_max_ch = enc_conv1.c_out;
+            let mut enc_cache_slots = 1 + 2 + 2 + 1;
+
+            let enc_stages = if is_wan22 {
+                let mut stages = Vec::new();
+                let mut bi = 0usize;
+                while st.contains(&format!(
+                    "{pfx}encoder.downsamples.{bi}.downsamples.0.residual.2.weight"
+                )) {
+                    let mut res_blocks = Vec::new();
+                    let mut si = 0usize;
+                    while st.contains(&format!(
+                        "{pfx}encoder.downsamples.{bi}.downsamples.{si}.residual.2.weight"
+                    )) {
+                        let rb = pack_wan_vae_resblock(
+                            st,
+                            &format!("{pfx}encoder.downsamples.{bi}.downsamples.{si}"),
+                            &mut builder,
+                        )?;
+                        enc_max_ch = enc_max_ch.max(rb.in_dim).max(rb.out_dim);
+                        enc_cache_slots += 2;
+                        res_blocks.push(rb);
+                        si += 1;
+                    }
+                    let rs_pfx = format!("{pfx}encoder.downsamples.{bi}.downsamples.{si}");
+                    let resample = if st.contains(&format!("{rs_pfx}.resample.1.weight")) {
+                        let rs = pack_wan_vae_resample(st, &rs_pfx, false, &mut builder)?;
+                        enc_max_ch = enc_max_ch.max(rs.conv2d.c_in).max(rs.conv2d.c_out);
+                        if rs.time_conv.is_some() {
+                            enc_cache_slots += 1;
+                        }
+                        Some(rs)
+                    } else {
+                        None
+                    };
+                    let in_dim = res_blocks[0].in_dim;
+                    let out_dim = res_blocks.last().unwrap().out_dim;
+                    let avg_down = match &resample {
+                        Some(r) => (if r.time_conv.is_some() { 2 } else { 1 }, 2),
+                        None => (1, 1),
+                    };
+                    stages.push(Wan22DownBlockSpec {
+                        in_dim,
+                        out_dim,
+                        res_blocks,
+                        resample,
+                        avg_down,
+                    });
+                    bi += 1;
+                }
+                WanEncoderStages::Wan22(stages)
+            } else {
+                let mut ops = Vec::new();
+                let mut li = 0usize;
+                loop {
+                    let lp = format!("{pfx}encoder.downsamples.{li}");
+                    if st.contains(&format!("{lp}.residual.2.weight")) {
+                        let rb = pack_wan_vae_resblock(st, &lp, &mut builder)?;
+                        enc_max_ch = enc_max_ch.max(rb.in_dim).max(rb.out_dim);
+                        enc_cache_slots += 2;
+                        ops.push(Wan21OpSpec::Res(rb));
+                    } else if st.contains(&format!("{lp}.to_qkv.weight")) {
+                        let ab = pack_wan_vae_attn(st, &lp, &mut builder)?;
+                        enc_max_ch = enc_max_ch.max(ab.dim);
+                        ops.push(Wan21OpSpec::Attn(ab));
+                    } else if st.contains(&format!("{lp}.resample.1.weight")) {
+                        let rs = pack_wan_vae_resample(st, &lp, false, &mut builder)?;
+                        enc_max_ch = enc_max_ch.max(rs.conv2d.c_in).max(rs.conv2d.c_out);
+                        if rs.time_conv.is_some() {
+                            enc_cache_slots += 2; // slot + deferred
+                        }
+                        ops.push(Wan21OpSpec::Resample(rs));
+                    } else {
+                        break;
+                    }
+                    li += 1;
+                }
+                WanEncoderStages::Wan21(ops)
+            };
+
+            let enc_mid_res0 =
+                pack_wan_vae_resblock(st, &format!("{pfx}encoder.middle.0"), &mut builder)?;
+            let enc_mid_attn =
+                pack_wan_vae_attn(st, &format!("{pfx}encoder.middle.1"), &mut builder)?;
+            let enc_mid_res2 =
+                pack_wan_vae_resblock(st, &format!("{pfx}encoder.middle.2"), &mut builder)?;
+            enc_max_ch = enc_max_ch.max(enc_mid_res0.out_dim);
+            let (enc_head_gamma, _) =
+                pack_rms_gamma_f32(st, &format!("{pfx}encoder.head.0"), &mut builder)?;
+            let enc_head_conv =
+                pack_causal_conv3d_bf16(st, &format!("{pfx}encoder.head.2"), &mut builder)?;
+
+            Some(WanEncoderSpec {
+                conv1: enc_conv1,
+                stages: enc_stages,
+                mid_res0: enc_mid_res0,
+                mid_attn: enc_mid_attn,
+                mid_res2: enc_mid_res2,
+                head_gamma_f32_off: enc_head_gamma,
+                head_conv: enc_head_conv,
+                max_channels: enc_max_ch,
+                num_cache_slots: enc_cache_slots + 4,
+            })
+        } else {
+            None
+        };
+
+        let blob = builder.finish_vec();
+        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        {
+            let chunk_cap = blob.len().min(32 << 20).max(4096);
+            let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
+            let stream = backend.compute_stream();
+            let mut off = 0usize;
+            while off < blob.len() {
+                let take = (blob.len() - off).min(chunk_cap);
+                par_copy_bytes(&mut pinned.as_mut_slice()[..take], &blob[off..off + take]);
+                weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
+                backend.sync_compute()?;
+                off += take;
+            }
+        }
+
+        Ok(Self {
+            backend: Arc::clone(backend),
+            weights_vmm,
+            weights_mirror: None,
+            parked: false,
+            is_wan22,
+            z_dim,
+            image_channels,
+            patch_size,
+            conv1,
+            conv2,
+            decoder,
+            encoder,
+            scratch_vmm: None,
+            scratch_cap: 0,
+            dec_caches: Vec::new(),
+            dec_cache_cap: 0,
+            enc_caches: Vec::new(),
+            enc_cache_cap: 0,
+        })
+    }
+
+    pub fn is_wan22(&self) -> bool {
+        self.is_wan22
+    }
+
+    pub fn z_dim(&self) -> usize {
+        self.z_dim
+    }
+
+    pub fn image_channels(&self) -> usize {
+        self.image_channels
+    }
+
+    pub fn patch_size(&self) -> usize {
+        self.patch_size
+    }
+
+    pub fn spatial_scale_factor(&self) -> usize {
+        8 * self.patch_size
+    }
+
+    pub fn mapped_vmm_bytes(&self) -> usize {
+        self.weights_vmm.mapped_bytes()
+            + self
+                .scratch_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
+            + self.dec_caches.iter().map(|c| c.mapped_bytes()).sum::<usize>()
+            + self.enc_caches.iter().map(|c| c.mapped_bytes()).sum::<usize>()
+    }
+
+    fn ensure_dec_caches(&mut self, max_two_frame_bytes: usize) -> Result<()> {
+        let count = self.decoder.num_cache_slots;
+        if self.dec_caches.len() != count || self.dec_cache_cap < max_two_frame_bytes {
+            if !self.dec_caches.is_empty() {
+                self.backend.sync_compute()?;
+            }
+            self.dec_caches.clear();
+            for _ in 0..count {
+                self.dec_caches.push(GpuCausalCacheSlot::alloc(
+                    &self.backend,
+                    max_two_frame_bytes,
+                    false,
+                )?);
+            }
+            self.dec_cache_cap = max_two_frame_bytes;
+        } else {
+            for slot in &mut self.dec_caches {
+                slot.reset();
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_enc_caches(&mut self, count: usize, max_two_frame_bytes: usize, with_deferred: bool) -> Result<()> {
+        if self.enc_caches.len() != count || self.enc_cache_cap < max_two_frame_bytes {
+            if !self.enc_caches.is_empty() {
+                self.backend.sync_compute()?;
+            }
+            self.enc_caches.clear();
+            for _ in 0..count {
+                self.enc_caches.push(GpuCausalCacheSlot::alloc(
+                    &self.backend,
+                    max_two_frame_bytes,
+                    with_deferred,
+                )?);
+            }
+            self.enc_cache_cap = max_two_frame_bytes;
+        } else {
+            for slot in &mut self.enc_caches {
+                slot.reset();
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_scratch(&mut self, needed: usize) -> Result<*mut u8> {
+        let aligned = (needed + 4095) & !4095;
+        if self.scratch_cap < aligned || self.scratch_vmm.is_none() {
+            if self.scratch_vmm.is_some() {
+                self.backend.sync_compute()?;
+            }
+            self.scratch_vmm = None;
+            self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, aligned)?);
+            self.scratch_cap = aligned;
+        }
+        Ok(self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn exec_causal_conv3d_raw(
+        backend: &CudaBackend,
+        spec: &CausalConv3dSpec,
+        w_base: *const u8,
+        x_ptr: *const c_void,
+        t_x: usize,
+        cache_ptr: *const c_void,
+        t_cache: usize,
+        t_pad_zeros: usize,
+        im2col_buf: *mut c_void,
+        out_ptr: *mut c_void,
+        resid_ptr: *const c_void,
+        resid_scale: f32,
+        h_in: usize,
+        w_in: usize,
+        t_out: usize,
+        h_out: usize,
+        w_out: usize,
+        st: usize,
+        sh: usize,
+        sw: usize,
+        pad_h: i32,
+        pad_w: i32,
+    ) -> Result<()> {
+        let stream = backend.compute_stream();
+        let m = t_out * h_out * w_out;
+        let k = spec.kt * spec.kh * spec.kw * spec.c_in;
+        let w_ptr = w_base.add(spec.w_bf16_off) as *const c_void;
+        let inplace_resid = !resid_ptr.is_null() && resid_ptr == (out_ptr as *const c_void);
+        let gemm_beta = if inplace_resid { resid_scale } else { 0.0 };
+
+        if spec.kt == 1
+            && spec.kh == 1
+            && spec.kw == 1
+            && st == 1
+            && sh == 1
+            && sw == 1
+            && pad_h == 0
+            && pad_w == 0
+            && t_cache == 0
+            && t_pad_zeros == 0
+        {
+            backend.gemm_float_raw(
+                x_ptr,
+                w_ptr,
+                std::ptr::null(),
+                out_ptr,
+                m,
+                spec.c_out,
+                k,
+                DType::BF16,
+                1.0,
+                gemm_beta,
+            )?;
+        } else {
+            let max_tile_rows = ((IM2COL_TILE_CAP_BYTES / (k * 2).max(1)).max(256) & !255)
+                .min(m)
+                .max(1);
+            let mut row_off = 0usize;
+            while row_off < m {
+                let take = (m - row_off).min(max_tile_rows);
+                dk_wan_causal_im2col_3d_slice_bf16(
+                    x_ptr,
+                    t_x as i32,
+                    cache_ptr,
+                    t_cache as i32,
+                    im2col_buf,
+                    row_off as i64,
+                    take as i64,
+                    t_pad_zeros as i32,
+                    h_in as i32,
+                    w_in as i32,
+                    spec.c_in as i32,
+                    t_out as i32,
+                    h_out as i32,
+                    w_out as i32,
+                    spec.kt as i32,
+                    spec.kh as i32,
+                    spec.kw as i32,
+                    st as i32,
+                    sh as i32,
+                    sw as i32,
+                    pad_h,
+                    pad_w,
+                    stream,
+                );
+                let out_tile = (out_ptr as *mut u8).add(row_off * spec.c_out * 2) as *mut c_void;
+                backend.gemm_float_raw(
+                    im2col_buf as *const c_void,
+                    w_ptr,
+                    std::ptr::null(),
+                    out_tile,
+                    take,
+                    spec.c_out,
+                    k,
+                    DType::BF16,
+                    1.0,
+                    gemm_beta,
+                )?;
+                row_off += take;
+            }
+        }
+
+        let post_resid = if inplace_resid {
+            std::ptr::null()
+        } else {
+            resid_ptr
+        };
+        if spec.bias_f32_off.is_some() || !post_resid.is_null() {
+            let b_ptr = spec
+                .bias_f32_off
+                .map(|o| w_base.add(o) as *const f32)
+                .unwrap_or(std::ptr::null());
+            dk_bias_add_residual_bf16(
+                out_ptr,
+                b_ptr,
+                post_resid,
+                m as i64,
+                spec.c_out as i32,
+                resid_scale,
+                stream,
+            );
+        }
+        Ok(())
+    }
+
+    /// Runs a standard `CausalConv3d(kt=3, padding=(2, pad_hw, pad_hw))` with `CACHE_T = 2` slot update.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn exec_cached_conv3d(
+        backend: &CudaBackend,
+        spec: &CausalConv3dSpec,
+        w_base: *const u8,
+        x_ptr: *const c_void,
+        t_x: usize,
+        h: usize,
+        w: usize,
+        im2col_buf: *mut c_void,
+        out_ptr: *mut c_void,
+        resid_ptr: *const c_void,
+        resid_scale: f32,
+        caches: Option<&mut [GpuCausalCacheSlot]>,
+        cache_idx: &mut usize,
+        is_wan22: bool,
+    ) -> Result<()> {
+        let stream = backend.compute_stream();
+        let pad_t_total = 2 * (spec.kt / 2); // 2 for kt=3, 0 for kt=1
+        let pad_h = (spec.kh / 2) as i32;
+        let pad_w = (spec.kw / 2) as i32;
+
+        let (c_ptr, c_len, pad_zeros) = if let Some(slots) = caches {
+            let idx = *cache_idx;
+            *cache_idx += 1;
+            let slot = &mut slots[idx];
+            let prev_ptr = slot.cur_ptr();
+            let prev_len = slot.t_len;
+            let pz = pad_t_total.saturating_sub(prev_len);
+
+            // Stage next cache into `slot.bufs[1 - slot.active]` BEFORE `x_ptr` can be reused!
+            if pad_t_total > 0 {
+                let next_act = 1 - slot.active;
+                let frame_bytes = h * w * spec.c_in * 2;
+                let take_x = t_x.min(2);
+                let x_tail = (x_ptr as *const u8).add((t_x - take_x) * frame_bytes) as *const c_void;
+                let next_len = if is_wan22 && take_x < 2 && prev_len > 0 {
+                    // Prepend last frame of previous cache (`vae2_2.py:184-193`)
+                    let prev_last = (prev_ptr as *const u8)
+                        .add((prev_len - 1) * frame_bytes)
+                        as *const c_void;
+                    dinkster_hal::d2d_copy_async(
+                        slot.bufs[next_act].ptr_offset(0),
+                        prev_last,
+                        frame_bytes,
+                        stream,
+                    )?;
+                    dinkster_hal::d2d_copy_async(
+                        slot.bufs[next_act].ptr_offset(frame_bytes),
+                        x_tail,
+                        frame_bytes,
+                        stream,
+                    )?;
+                    2usize
+                } else {
+                    dinkster_hal::d2d_copy_async(
+                        slot.bufs[next_act].ptr_offset(0),
+                        x_tail,
+                        take_x * frame_bytes,
+                        stream,
+                    )?;
+                    take_x
+                };
+                slot.active = next_act;
+                slot.t_len = next_len;
+                slot.is_rep = false;
+            }
+            (prev_ptr, prev_len, pz)
+        } else {
+            (std::ptr::null(), 0, pad_t_total)
+        };
+
+        Self::exec_causal_conv3d_raw(
+            backend,
+            spec,
+            w_base,
+            x_ptr,
+            t_x,
+            c_ptr,
+            c_len,
+            pad_zeros,
+            im2col_buf,
+            out_ptr,
+            resid_ptr,
+            resid_scale,
+            h,
+            w,
+            t_x,
+            h,
+            w,
+            1,
+            1,
+            1,
+            pad_h,
+            pad_w,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn exec_resblock(
+        backend: &CudaBackend,
+        rb: &WanVaeResBlockSpec,
+        w_base: *const u8,
+        x_in: *const c_void,
+        tmp_a: *mut c_void,
+        tmp_b: *mut c_void,
+        im2col_buf: *mut c_void,
+        out_ptr: *mut c_void,
+        t_x: usize,
+        h: usize,
+        w: usize,
+        mut caches: Option<&mut [GpuCausalCacheSlot]>,
+        cache_idx: &mut usize,
+        is_wan22: bool,
+    ) -> Result<()> {
+        let stream = backend.compute_stream();
+        let rows = (t_x * h * w) as i64;
+        dk_wan_rms_norm_nthwc_bf16(
+            x_in,
+            w_base.add(rb.norm1_gamma_f32_off) as *const f32,
+            tmp_a,
+            rows,
+            rb.in_dim as i32,
+            1, // fused SiLU!
+            stream,
+        );
+        Self::exec_cached_conv3d(
+            backend,
+            &rb.conv1,
+            w_base,
+            tmp_a,
+            t_x,
+            h,
+            w,
+            im2col_buf,
+            tmp_b,
+            std::ptr::null(),
+            0.0,
+            caches.as_deref_mut(),
+            cache_idx,
+            is_wan22,
+        )?;
+        dk_wan_rms_norm_nthwc_bf16(
+            tmp_b,
+            w_base.add(rb.norm2_gamma_f32_off) as *const f32,
+            tmp_a,
+            rows,
+            rb.out_dim as i32,
+            1,
+            stream,
+        );
+        if let Some(ref sc) = rb.shortcut {
+            // `shortcut` is 1x1x1 CausalConv3d (no temporal cache consumed in `vae.py:181`!)
+            Self::exec_causal_conv3d_raw(
+                backend,
+                sc,
+                w_base,
+                x_in,
+                t_x,
+                std::ptr::null(),
+                0,
+                0,
+                im2col_buf,
+                tmp_b,
+                std::ptr::null(),
+                0.0,
+                h,
+                w,
+                t_x,
+                h,
+                w,
+                1,
+                1,
+                1,
+                0,
+                0,
+            )?;
+            Self::exec_cached_conv3d(
+                backend,
+                &rb.conv2,
+                w_base,
+                tmp_a,
+                t_x,
+                h,
+                w,
+                im2col_buf,
+                out_ptr,
+                tmp_b,
+                1.0,
+                caches,
+                cache_idx,
+                is_wan22,
+            )?;
+        } else {
+            Self::exec_cached_conv3d(
+                backend,
+                &rb.conv2,
+                w_base,
+                tmp_a,
+                t_x,
+                h,
+                w,
+                im2col_buf,
+                out_ptr,
+                x_in,
+                1.0,
+                caches,
+                cache_idx,
+                is_wan22,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn exec_attn(
+        backend: &CudaBackend,
+        attn: &WanVaeAttnSpec,
+        w_base: *const u8,
+        x_in_out: *mut c_void,
+        norm_buf: *mut c_void,
+        q_buf: *mut c_void,
+        k_buf: *mut c_void,
+        vt_buf: *mut c_void,
+        scores_buf: *mut c_void,
+        t_x: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<()> {
+        let s = h * w;
+        let c = attn.dim;
+        let stream = backend.compute_stream();
+
+        dk_wan_rms_norm_nthwc_bf16(
+            x_in_out,
+            w_base.add(attn.norm_gamma_f32_off) as *const f32,
+            norm_buf,
+            (t_x * s) as i64,
+            c as i32,
+            0,
+            stream,
+        );
+        exec_conv2d_nhwc_bf16(
+            backend,
+            &attn.q,
+            w_base,
+            norm_buf,
+            std::ptr::null_mut(),
+            q_buf,
+            std::ptr::null(),
+            0.0,
+            t_x,
+            h,
+            w,
+            h,
+            w,
+            1,
+            1,
+            0,
+            0,
+        )?;
+        exec_conv2d_nhwc_bf16(
+            backend,
+            &attn.k,
+            w_base,
+            norm_buf,
+            std::ptr::null_mut(),
+            k_buf,
+            std::ptr::null(),
+            0.0,
+            t_x,
+            h,
+            w,
+            h,
+            w,
+            1,
+            1,
+            0,
+            0,
+        )?;
+        exec_conv2d_nhwc_bf16(
+            backend,
+            &attn.v,
+            w_base,
+            norm_buf,
+            std::ptr::null_mut(),
+            scores_buf,
+            std::ptr::null(),
+            0.0,
+            t_x,
+            h,
+            w,
+            h,
+            w,
+            1,
+            1,
+            0,
+            0,
+        )?;
+
+        let scale = (c as f32).powf(-0.5);
+        let q_tile_max = 1024usize;
+        let q_u8 = q_buf as *const u8;
+        let k_u8 = k_buf as *const u8;
+        let v_u8 = scores_buf as *const u8;
+        let attn_out_u8 = norm_buf as *mut u8;
+        let v_total_bytes = ((t_x * s * c * 2) + 255) & !255;
+        let tile_scores_ptr = (scores_buf as *mut u8).add(v_total_bytes) as *mut c_void;
+
+        for ti in 0..t_x {
+            let b_off = ti * s * c * 2;
+            dk_transpose_to_bf16(
+                v_u8.add(b_off) as *const c_void,
+                vt_buf,
+                s as i64,
+                c as i64,
+                DType::BF16.gemm_code(),
+                stream,
+            );
+            let mut q0 = 0usize;
+            while q0 < s {
+                let bq = (s - q0).min(q_tile_max);
+                let q_tile = q_u8.add(b_off + q0 * c * 2) as *const c_void;
+                let out_tile = attn_out_u8.add(b_off + q0 * c * 2) as *mut c_void;
+                backend.gemm_float_raw(
+                    q_tile,
+                    k_u8.add(b_off) as *const c_void,
+                    std::ptr::null(),
+                    tile_scores_ptr,
+                    bq,
+                    s,
+                    c,
+                    DType::BF16,
+                    scale,
+                    0.0,
+                )?;
+                dk_softmax_rows_bf16(tile_scores_ptr, bq as i32, s as i32, stream);
+                backend.gemm_float_raw(
+                    tile_scores_ptr,
+                    vt_buf,
+                    std::ptr::null(),
+                    out_tile,
+                    bq,
+                    c,
+                    s,
+                    DType::BF16,
+                    1.0,
+                    0.0,
+                )?;
+                q0 += bq;
+            }
+        }
+
+        exec_conv2d_nhwc_bf16(
+            backend,
+            &attn.proj,
+            w_base,
+            norm_buf,
+            std::ptr::null_mut(),
+            x_in_out,
+            x_in_out,
+            1.0,
+            t_x,
+            h,
+            w,
+            h,
+            w,
+            1,
+            1,
+            0,
+            0,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn exec_resample_up(
+        backend: &CudaBackend,
+        rs: &WanVaeResampleSpec,
+        w_base: *const u8,
+        x_in: *const c_void,
+        tmp_a: *mut c_void,
+        tmp_b: *mut c_void,
+        im2col_buf: *mut c_void,
+        out_ptr: *mut c_void,
+        t_in: usize,
+        h_in: usize,
+        w_in: usize,
+        caches: Option<&mut [GpuCausalCacheSlot]>,
+        cache_idx: &mut usize,
+        is_wan22: bool,
+    ) -> Result<(usize, usize, usize)> {
+        let stream = backend.compute_stream();
+        let c_in = rs.conv2d.c_in;
+        let mut cur_ptr = x_in;
+        let mut cur_t = t_in;
+
+        if let (Some(ref tc), Some(slots)) = (&rs.time_conv, caches) {
+            let idx = *cache_idx;
+            *cache_idx += 1;
+            let slot = &mut slots[idx];
+            if !slot.is_rep && slot.t_len == 0 {
+                slot.is_rep = true;
+                slot.t_len = 0;
+            } else {
+                let prev_is_rep = slot.is_rep;
+                let prev_ptr = slot.cur_ptr();
+                let prev_len = slot.t_len;
+                let frame_bytes = h_in * w_in * c_in * 2;
+
+                // Prepare next 2-frame cache in `slot.bufs[1 - slot.active]`
+                let next_act = 1 - slot.active;
+                let take_x = t_in.min(2);
+                let x_tail = (x_in as *const u8).add((t_in - take_x) * frame_bytes) as *const c_void;
+                let next_len = if is_wan22 && take_x < 2 {
+                    if prev_is_rep {
+                        // `torch.cat([torch.zeros_like(cache_x), cache_x], dim=2)` (`vae2_2.py:80-88`)
+                        dinkster_hal::memset_async(
+                            slot.bufs[next_act].ptr_offset(0),
+                            0,
+                            frame_bytes,
+                            stream,
+                        )?;
+                    } else if prev_len > 0 {
+                        let prev_last = (prev_ptr as *const u8)
+                            .add((prev_len - 1) * frame_bytes)
+                            as *const c_void;
+                        dinkster_hal::d2d_copy_async(
+                            slot.bufs[next_act].ptr_offset(0),
+                            prev_last,
+                            frame_bytes,
+                            stream,
+                        )?;
+                    }
+                    dinkster_hal::d2d_copy_async(
+                        slot.bufs[next_act].ptr_offset(frame_bytes),
+                        x_tail,
+                        frame_bytes,
+                        stream,
+                    )?;
+                    2usize
+                } else {
+                    dinkster_hal::d2d_copy_async(
+                        slot.bufs[next_act].ptr_offset(0),
+                        x_tail,
+                        take_x * frame_bytes,
+                        stream,
+                    )?;
+                    take_x
+                };
+
+                let (tc_cache_ptr, tc_cache_len, tc_pad_zeros) = if prev_is_rep {
+                    (std::ptr::null(), 0, 2)
+                } else {
+                    (prev_ptr, prev_len, 2usize.saturating_sub(prev_len))
+                };
+                Self::exec_causal_conv3d_raw(
+                    backend,
+                    tc,
+                    w_base,
+                    x_in,
+                    t_in,
+                    tc_cache_ptr,
+                    tc_cache_len,
+                    tc_pad_zeros,
+                    im2col_buf,
+                    tmp_a,
+                    std::ptr::null(),
+                    0.0,
+                    h_in,
+                    w_in,
+                    t_in,
+                    h_in,
+                    w_in,
+                    1,
+                    1,
+                    1,
+                    0,
+                    0,
+                )?;
+                slot.active = next_act;
+                slot.t_len = next_len;
+                slot.is_rep = false;
+
+                dk_wan_time_upsample2x_interleave_bf16(
+                    tmp_a,
+                    tmp_b,
+                    1,
+                    t_in as i32,
+                    (h_in * w_in) as i32,
+                    c_in as i32,
+                    stream,
+                );
+                cur_ptr = tmp_b as *const c_void;
+                cur_t = t_in * 2;
+            }
+        }
+
+        let h_out = h_in * 2;
+        let w_out = w_in * 2;
+        dk_upsample2x_nearest_nhwc_bf16(
+            cur_ptr,
+            tmp_a,
+            cur_t as i32,
+            h_in as i32,
+            w_in as i32,
+            c_in as i32,
+            stream,
+        );
+        exec_conv2d_nhwc_bf16(
+            backend,
+            &rs.conv2d,
+            w_base,
+            tmp_a,
+            im2col_buf,
+            out_ptr,
+            std::ptr::null(),
+            0.0,
+            cur_t,
+            h_out,
+            w_out,
+            h_out,
+            w_out,
+            1,
+            1,
+            1,
+            1,
+        )?;
+        Ok((cur_t, h_out, w_out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn exec_resample_down(
+        backend: &CudaBackend,
+        rs: &WanVaeResampleSpec,
+        w_base: *const u8,
+        x_in: *const c_void,
+        tmp_a: *mut c_void,
+        im2col_buf: *mut c_void,
+        out_ptr: *mut c_void,
+        t_in: usize,
+        h_in: usize,
+        w_in: usize,
+        caches: Option<&mut [GpuCausalCacheSlot]>,
+        cache_idx: &mut usize,
+        is_wan22: bool,
+        final_chunk: bool,
+    ) -> Result<Option<(usize, usize, usize)>> {
+        let stream = backend.compute_stream();
+        let h_out = h_in / 2;
+        let w_out = w_in / 2;
+        let c = rs.conv2d.c_out;
+
+        // 2D `ZeroPad2d((0, 1, 0, 1))` + `Conv2d(k=3, stride=2, pad=0)` -> `pad_top=0, pad_left=0, h_out=h_in/2, w_out=w_in/2`!
+        let spatial_dst = if rs.time_conv.is_some() && caches.is_some() {
+            tmp_a
+        } else {
+            out_ptr
+        };
+        exec_conv2d_nhwc_bf16(
+            backend,
+            &rs.conv2d,
+            w_base,
+            x_in,
+            im2col_buf,
+            spatial_dst,
+            std::ptr::null(),
+            0.0,
+            t_in,
+            h_in,
+            w_in,
+            h_out,
+            w_out,
+            2,
+            2,
+            0,
+            0,
+        )?;
+
+        if let (Some(ref tc), Some(slots)) = (&rs.time_conv, caches) {
+            let idx = *cache_idx;
+            *cache_idx += 1;
+            let slot = &mut slots[idx];
+            let frame_bytes = h_out * w_out * c * 2;
+            if slot.t_len == 0 {
+                let last_ptr =
+                    (spatial_dst as *const u8).add((t_in - 1) * frame_bytes) as *const c_void;
+                dinkster_hal::d2d_copy_async(
+                    slot.bufs[slot.active].ptr_offset(0),
+                    last_ptr,
+                    frame_bytes,
+                    stream,
+                )?;
+                slot.t_len = 1;
+                dinkster_hal::d2d_copy_async(out_ptr, spatial_dst, t_in * frame_bytes, stream)?;
+                Ok(Some((t_in, h_out, w_out)))
+            } else {
+                let prev_ptr = slot.cur_ptr();
+                let next_act = 1 - slot.active;
+                let last_ptr =
+                    (spatial_dst as *const u8).add((t_in - 1) * frame_bytes) as *const c_void;
+                dinkster_hal::d2d_copy_async(
+                    slot.bufs[next_act].ptr_offset(0),
+                    last_ptr,
+                    frame_bytes,
+                    stream,
+                )?;
+                let tc_t_out = (1 + t_in - 3) / 2 + 1;
+                let has_def = !is_wan22 && slot.has_deferred;
+                let conv_dst = if has_def {
+                    (out_ptr as *mut u8).add(frame_bytes) as *mut c_void
+                } else {
+                    out_ptr
+                };
+                Self::exec_causal_conv3d_raw(
+                    backend,
+                    tc,
+                    w_base,
+                    spatial_dst,
+                    t_in,
+                    prev_ptr,
+                    1,
+                    0,
+                    im2col_buf,
+                    conv_dst,
+                    std::ptr::null(),
+                    0.0,
+                    h_out,
+                    w_out,
+                    tc_t_out,
+                    h_out,
+                    w_out,
+                    2,
+                    1,
+                    1,
+                    0,
+                    0,
+                )?;
+                slot.active = next_act;
+                slot.t_len = 1;
+
+                let mut total_t = tc_t_out;
+                if has_def {
+                    let def_vmm = slot.deferred.as_ref().unwrap();
+                    dinkster_hal::d2d_copy_async(out_ptr, def_vmm.as_ptr(), frame_bytes, stream)?;
+                    slot.has_deferred = false;
+                    total_t += 1;
+                }
+                if !is_wan22 && total_t == 1 && !final_chunk {
+                    let def_vmm = slot.deferred.as_ref().unwrap();
+                    dinkster_hal::d2d_copy_async(
+                        def_vmm.ptr_offset(0),
+                        out_ptr,
+                        frame_bytes,
+                        stream,
+                    )?;
+                    slot.has_deferred = true;
+                    return Ok(None);
+                }
+                Ok(Some((total_t, h_out, w_out)))
+            }
+        } else {
+            Ok(Some((t_in, h_out, w_out)))
+        }
+    }
+
+    /// Recursive `Wan 2.1` `run_up` (`vae.py:363-398`), splitting `t_cur > 2` after `upsample3d` in 2-frame sub-chunks!
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_wan21_up_recursive(
+        backend: &CudaBackend,
+        ops: &[Wan21OpSpec],
+        head_gamma_off: usize,
+        head_conv: &CausalConv3dSpec,
+        w_base: *const u8,
+        layer_idx: usize,
+        x_in_ptr: *const c_void,
+        t_cur: usize,
+        h_cur: usize,
+        w_cur: usize,
+        buf_pool_base: *mut u8,
+        per_level_buf_bytes: usize,
+        depth: usize,
+        parity: usize,
+        tmp_a: *mut c_void,
+        tmp_b: *mut c_void,
+        q_buf: *mut c_void,
+        k_buf: *mut c_void,
+        vt_buf: *mut c_void,
+        scores_buf: *mut c_void,
+        im2col_buf: *mut c_void,
+        mut caches: Option<&mut [GpuCausalCacheSlot]>,
+        mut cache_idx: usize,
+        out_video_nthwc_base: *mut u8,
+        out_frame_cursor: &mut usize,
+        full_h: usize,
+        full_w: usize,
+        out_c: usize,
+    ) -> Result<()> {
+        let stream = backend.compute_stream();
+        if layer_idx >= ops.len() {
+            dk_wan_rms_norm_nthwc_bf16(
+                x_in_ptr,
+                w_base.add(head_gamma_off) as *const f32,
+                tmp_a,
+                (t_cur * h_cur * w_cur) as i64,
+                head_conv.c_in as i32,
+                1,
+                stream,
+            );
+            let dst_frame_off = (*out_frame_cursor) * full_h * full_w * out_c * 2;
+            let dst_ptr = out_video_nthwc_base.add(dst_frame_off) as *mut c_void;
+            Self::exec_cached_conv3d(
+                backend,
+                head_conv,
+                w_base,
+                tmp_a,
+                t_cur,
+                h_cur,
+                w_cur,
+                im2col_buf,
+                dst_ptr,
+                std::ptr::null(),
+                0.0,
+                caches,
+                &mut cache_idx,
+                false,
+            )?;
+            *out_frame_cursor += t_cur;
+            return Ok(());
+        }
+
+        let slot_idx = 2 * depth + (parity & 1);
+        let level_out = buf_pool_base.add(slot_idx * per_level_buf_bytes) as *mut c_void;
+        match &ops[layer_idx] {
+            Wan21OpSpec::Res(rb) => {
+                Self::exec_resblock(
+                    backend,
+                    rb,
+                    w_base,
+                    x_in_ptr,
+                    tmp_a,
+                    tmp_b,
+                    im2col_buf,
+                    level_out,
+                    t_cur,
+                    h_cur,
+                    w_cur,
+                    caches.as_deref_mut(),
+                    &mut cache_idx,
+                    false,
+                )?;
+                Self::run_wan21_up_recursive(
+                    backend,
+                    ops,
+                    head_gamma_off,
+                    head_conv,
+                    w_base,
+                    layer_idx + 1,
+                    level_out,
+                    t_cur,
+                    h_cur,
+                    w_cur,
+                    buf_pool_base,
+                    per_level_buf_bytes,
+                    depth,
+                    parity ^ 1,
+                    tmp_a,
+                    tmp_b,
+                    q_buf,
+                    k_buf,
+                    vt_buf,
+                    scores_buf,
+                    im2col_buf,
+                    caches,
+                    cache_idx,
+                    out_video_nthwc_base,
+                    out_frame_cursor,
+                    full_h,
+                    full_w,
+                    out_c,
+                )
+            }
+            Wan21OpSpec::Attn(ab) => {
+                dinkster_hal::d2d_copy_async(
+                    level_out,
+                    x_in_ptr,
+                    t_cur * h_cur * w_cur * ab.dim * 2,
+                    stream,
+                )?;
+                Self::exec_attn(
+                    backend,
+                    ab,
+                    w_base,
+                    level_out,
+                    tmp_a,
+                    q_buf,
+                    k_buf,
+                    vt_buf,
+                    scores_buf,
+                    t_cur,
+                    h_cur,
+                    w_cur,
+                )?;
+                Self::run_wan21_up_recursive(
+                    backend,
+                    ops,
+                    head_gamma_off,
+                    head_conv,
+                    w_base,
+                    layer_idx + 1,
+                    level_out,
+                    t_cur,
+                    h_cur,
+                    w_cur,
+                    buf_pool_base,
+                    per_level_buf_bytes,
+                    depth,
+                    parity ^ 1,
+                    tmp_a,
+                    tmp_b,
+                    q_buf,
+                    k_buf,
+                    vt_buf,
+                    scores_buf,
+                    im2col_buf,
+                    caches,
+                    cache_idx,
+                    out_video_nthwc_base,
+                    out_frame_cursor,
+                    full_h,
+                    full_w,
+                    out_c,
+                )
+            }
+            Wan21OpSpec::Resample(rs) => {
+                let (next_t, next_h, next_w) = Self::exec_resample_up(
+                    backend,
+                    rs,
+                    w_base,
+                    x_in_ptr,
+                    tmp_a,
+                    tmp_b,
+                    im2col_buf,
+                    level_out,
+                    t_cur,
+                    h_cur,
+                    w_cur,
+                    caches.as_deref_mut(),
+                    &mut cache_idx,
+                    false,
+                )?;
+                if rs.time_conv.is_some() && next_t > 2 {
+                    let frame_bytes = next_h * next_w * rs.conv2d.c_out * 2;
+                    let mut fi = 0usize;
+                    while fi < next_t {
+                        let sub_t = (next_t - fi).min(2);
+                        let sub_ptr =
+                            (level_out as *const u8).add(fi * frame_bytes) as *const c_void;
+                        Self::run_wan21_up_recursive(
+                            backend,
+                            ops,
+                            head_gamma_off,
+                            head_conv,
+                            w_base,
+                            layer_idx + 1,
+                            sub_ptr,
+                            sub_t,
+                            next_h,
+                            next_w,
+                            buf_pool_base,
+                            per_level_buf_bytes,
+                            depth + 1,
+                            0,
+                            tmp_a,
+                            tmp_b,
+                            q_buf,
+                            k_buf,
+                            vt_buf,
+                            scores_buf,
+                            im2col_buf,
+                            caches.as_deref_mut(),
+                            cache_idx, // `feat_idx.copy()` in `vae.py:390`!
+                            out_video_nthwc_base,
+                            out_frame_cursor,
+                            full_h,
+                            full_w,
+                            out_c,
+                        )?;
+                        fi += 2;
+                    }
+                    Ok(())
+                } else {
+                    Self::run_wan21_up_recursive(
+                        backend,
+                        ops,
+                        head_gamma_off,
+                        head_conv,
+                        w_base,
+                        layer_idx + 1,
+                        level_out,
+                        next_t,
+                        next_h,
+                        next_w,
+                        buf_pool_base,
+                        per_level_buf_bytes,
+                        depth,
+                        parity ^ 1,
+                        tmp_a,
+                        tmp_b,
+                        q_buf,
+                        k_buf,
+                        vt_buf,
+                        scores_buf,
+                        im2col_buf,
+                        caches,
+                        cache_idx,
+                        out_video_nthwc_base,
+                        out_frame_cursor,
+                        full_h,
+                        full_w,
+                        out_c,
+                    )
+                }
+            }
+        }
+    }
+
+    /// Decodes 5D video latents `[b, z_dim, t_lat, h_lat, w_lat]` (`in_dtype`) into RGB video
+    /// `[b, 3, t_vid, h_vid, w_vid]` (`out_dtype`), where `t_vid = 1 + 4 * (t_lat - 1)`,
+    /// `h_vid = h_lat * 8 * patch_size`, `w_vid = w_lat * 8 * patch_size`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn decode_device(
+        &mut self,
+        z_dev: *const c_void,
+        in_dtype: DType,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        b: usize,
+        t_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+    ) -> Result<()> {
+        if self.parked {
+            self.resume_on_gpu(256 << 20)?;
+        }
+        if b == 0 || t_lat == 0 || h_lat == 0 || w_lat == 0 {
+            bail!("WanVaeEngine::decode_device requires non-zero dimensions");
+        }
+
+        let t_vid = if t_lat == 1 { 1 } else { 1 + 4 * (t_lat - 1) };
+        let h_dec = h_lat * 8;
+        let w_dec = w_lat * 8;
+        let p = self.patch_size;
+        let h_vid = h_dec * p;
+        let w_vid = w_dec * p;
+        let dec_out_c = self.decoder.head_conv.c_out; // 3 for Wan 2.1, 12 for Wan 2.2
+        let max_ch = self.decoder.max_channels;
+
+        // Worst-case 4-frame chunk spatial*channel activation elements
+        let max_chunk_elems = (4 * h_dec * w_dec * max_ch)
+            .max(t_lat * h_lat * w_lat * self.z_dim);
+        let mid_s = h_lat * w_lat;
+        let mid_c = self.decoder.mid_attn.dim;
+        let align = |v: usize| (v + 255) & !255;
+
+        let mut cur = 0usize;
+        let off_z_nthwc = cur;
+        cur += align(t_lat * h_lat * w_lat * self.z_dim * 2);
+        let off_z_conv2 = cur;
+        cur += align(t_lat * h_lat * w_lat * self.z_dim * 2);
+        let off_vid_nthwc = cur;
+        cur += align(t_vid * h_dec * w_dec * dec_out_c * 2);
+
+        let per_level_bytes = align(max_chunk_elems * 2);
+        let off_buf_pool = cur;
+        cur += 8 * per_level_bytes; // up to 4 recursion levels x 2 ping-pong slots
+        let off_mid_buf = cur;
+        cur += per_level_bytes;
+        let off_tmp_a = cur;
+        cur += per_level_bytes;
+        let off_tmp_b = cur;
+        cur += per_level_bytes;
+
+        let off_q = cur;
+        cur += align(2 * mid_s * mid_c * 2);
+        let off_k = cur;
+        cur += align(2 * mid_s * mid_c * 2);
+        let off_vt = cur;
+        cur += align(mid_s * mid_c * 2);
+        let off_scores = cur;
+        cur += align(2 * mid_s * mid_c * 2) + align(1024 * mid_s.max(64) * 2);
+        let off_im2col = cur;
+        cur += align(IM2COL_TILE_CAP_BYTES);
+
+        let s_base = self.ensure_scratch(cur)?;
+        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let stream = self.backend.compute_stream();
+
+        let in_code = match in_dtype {
+            DType::BF16 => 1,
+            DType::F16 => 2,
+            _ => 0,
+        };
+        let out_code = match out_dtype {
+            DType::BF16 => 1,
+            DType::F16 => 2,
+            _ => 0,
+        };
+        let z_batch_bytes = self.z_dim * t_lat * h_lat * w_lat * in_dtype.byte_size();
+        let out_batch_bytes = self.image_channels * t_vid * h_vid * w_vid * out_dtype.byte_size();
+
+        let max_two_frame_cache_bytes = align(2 * h_dec * w_dec * max_ch * 2);
+
+        for bi in 0..b {
+            let z_bi_dev = (z_dev as *const u8).add(bi * z_batch_bytes) as *const c_void;
+            let out_bi_dev = (out_dev as *mut u8).add(bi * out_batch_bytes) as *mut c_void;
+
+            // 1. `[1, z_dim, t_lat, h_lat, w_lat]` -> `[t_lat, h_lat, w_lat, z_dim]` BF16 -> `self.conv2`
+            dk_wan_ncthw_to_nthwc_patchify_bf16(
+                z_bi_dev,
+                s_base.add(off_z_nthwc) as *mut c_void,
+                1,
+                self.z_dim as i32,
+                t_lat as i32,
+                h_lat as i32,
+                w_lat as i32,
+                1,
+                in_code,
+                stream,
+            );
+            Self::exec_causal_conv3d_raw(
+                &self.backend,
+                &self.conv2,
+                w_base,
+                s_base.add(off_z_nthwc) as *const c_void,
+                t_lat,
+                std::ptr::null(),
+                0,
+                0,
+                s_base.add(off_im2col) as *mut c_void,
+                s_base.add(off_z_conv2) as *mut c_void,
+                std::ptr::null(),
+                0.0,
+                h_lat,
+                w_lat,
+                t_lat,
+                h_lat,
+                w_lat,
+                1,
+                1,
+                1,
+                0,
+                0,
+            )?;
+
+            if self.is_wan22 {
+                // `vae2_2.py:749-770`: `iter_ = t_lat` (1 latent frame per iteration, `first_chunk = (i == 0)`)
+                self.ensure_dec_caches(max_two_frame_cache_bytes)?;
+                let backend = Arc::clone(&self.backend);
+                let caches = &mut self.dec_caches[..];
+                let stages = match &self.decoder.stages {
+                    WanDecoderStages::Wan22(s) => s.clone(),
+                    _ => unreachable!(),
+                };
+                let dec_conv1 = self.decoder.conv1.clone();
+                let dec_mid0 = self.decoder.mid_res0.clone();
+                let dec_mida = self.decoder.mid_attn.clone();
+                let dec_mid2 = self.decoder.mid_res2.clone();
+                let dec_hg = self.decoder.head_gamma_f32_off;
+                let dec_hc = self.decoder.head_conv.clone();
+
+                let mut out_frame_cursor = 0usize;
+                let z_frame_bytes = h_lat * w_lat * self.z_dim * 2;
+                let buf0 = s_base.add(off_buf_pool) as *mut c_void;
+                let buf1 = s_base.add(off_buf_pool + per_level_bytes) as *mut c_void;
+                let buf_stage_in = s_base.add(off_buf_pool + 2 * per_level_bytes) as *mut c_void;
+                let tmp_a = s_base.add(off_tmp_a) as *mut c_void;
+                let tmp_b = s_base.add(off_tmp_b) as *mut c_void;
+                let im2col = s_base.add(off_im2col) as *mut c_void;
+
+                for i in 0..t_lat {
+                    let first_chunk = i == 0;
+                    let mut c_idx = 0usize;
+                    let x_chunk = s_base.add(off_z_conv2 + i * z_frame_bytes) as *const c_void;
+                    let mut cur_t = 1usize;
+                    let mut cur_h = h_lat;
+                    let mut cur_w = w_lat;
+
+                    Self::exec_cached_conv3d(
+                        &backend,
+                        &dec_conv1,
+                        w_base,
+                        x_chunk,
+                        cur_t,
+                        cur_h,
+                        cur_w,
+                        im2col,
+                        buf0,
+                        std::ptr::null(),
+                        0.0,
+                        Some(&mut *caches),
+                        &mut c_idx,
+                        true,
+                    )?;
+                    Self::exec_resblock(
+                        &backend,
+                        &dec_mid0,
+                        w_base,
+                        buf0,
+                        tmp_a,
+                        tmp_b,
+                        im2col,
+                        buf1,
+                        cur_t,
+                        cur_h,
+                        cur_w,
+                        Some(&mut *caches),
+                        &mut c_idx,
+                        true,
+                    )?;
+                    Self::exec_attn(
+                        &backend,
+                        &dec_mida,
+                        w_base,
+                        buf1,
+                        tmp_a,
+                        s_base.add(off_q) as *mut c_void,
+                        s_base.add(off_k) as *mut c_void,
+                        s_base.add(off_vt) as *mut c_void,
+                        s_base.add(off_scores) as *mut c_void,
+                        cur_t,
+                        cur_h,
+                        cur_w,
+                    )?;
+                    Self::exec_resblock(
+                        &backend,
+                        &dec_mid2,
+                        w_base,
+                        buf1,
+                        tmp_a,
+                        tmp_b,
+                        im2col,
+                        buf0,
+                        cur_t,
+                        cur_h,
+                        cur_w,
+                        Some(&mut *caches),
+                        &mut c_idx,
+                        true,
+                    )?;
+
+                    let mut cur_in = buf0;
+                    let mut cur_out = buf1;
+                    for stg in &stages {
+                        let stg_in_t = cur_t;
+                        let stg_in_h = cur_h;
+                        let stg_in_w = cur_w;
+                        if stg.dup_up.is_some() {
+                            dinkster_hal::d2d_copy_async(
+                                buf_stage_in,
+                                cur_in,
+                                stg_in_t * stg_in_h * stg_in_w * stg.in_dim * 2,
+                                stream,
+                            )?;
+                        }
+                        for rb in &stg.res_blocks {
+                            Self::exec_resblock(
+                                &backend,
+                                rb,
+                                w_base,
+                                cur_in,
+                                tmp_a,
+                                tmp_b,
+                                im2col,
+                                cur_out,
+                                cur_t,
+                                cur_h,
+                                cur_w,
+                                Some(&mut *caches),
+                                &mut c_idx,
+                                true,
+                            )?;
+                            std::mem::swap(&mut cur_in, &mut cur_out);
+                        }
+                        if let Some(ref rs) = stg.resample {
+                            let (nt, nh, nw) = Self::exec_resample_up(
+                                &backend,
+                                rs,
+                                w_base,
+                                cur_in,
+                                tmp_a,
+                                tmp_b,
+                                im2col,
+                                cur_out,
+                                cur_t,
+                                cur_h,
+                                cur_w,
+                                Some(&mut *caches),
+                                &mut c_idx,
+                                true,
+                            )?;
+                            std::mem::swap(&mut cur_in, &mut cur_out);
+                            cur_t = nt;
+                            cur_h = nh;
+                            cur_w = nw;
+                        }
+                        if let Some((ft, fs)) = stg.dup_up {
+                            dk_wan_dup_up_3d_bf16(
+                                buf_stage_in,
+                                cur_in,
+                                1,
+                                stg_in_t as i32,
+                                stg_in_h as i32,
+                                stg_in_w as i32,
+                                stg.in_dim as i32,
+                                stg.out_dim as i32,
+                                ft as i32,
+                                fs as i32,
+                                i32::from(first_chunk),
+                                1, // add_to_dst = 1!
+                                stream,
+                            );
+                        }
+                    }
+
+                    dk_wan_rms_norm_nthwc_bf16(
+                        cur_in,
+                        w_base.add(dec_hg) as *const f32,
+                        tmp_a,
+                        (cur_t * cur_h * cur_w) as i64,
+                        dec_hc.c_in as i32,
+                        1,
+                        stream,
+                    );
+                    let dst_off = out_frame_cursor * h_dec * w_dec * dec_out_c * 2;
+                    Self::exec_cached_conv3d(
+                        &backend,
+                        &dec_hc,
+                        w_base,
+                        tmp_a,
+                        cur_t,
+                        cur_h,
+                        cur_w,
+                        im2col,
+                        s_base.add(off_vid_nthwc + dst_off) as *mut c_void,
+                        std::ptr::null(),
+                        0.0,
+                        Some(&mut *caches),
+                        &mut c_idx,
+                        true,
+                    )?;
+                    out_frame_cursor += cur_t;
+                }
+            } else {
+                // `vae.py:491-511`: `iter_ = 1 + (t_lat - 1).div_ceil(2)` (chunk 0: 1 frame, chunks 1..: up to 2 frames)
+                let iter_count = if t_lat <= 1 {
+                    1
+                } else {
+                    1 + (t_lat - 1).div_ceil(2)
+                };
+                if iter_count > 1 {
+                    self.ensure_dec_caches(max_two_frame_cache_bytes)?;
+                }
+                let backend = Arc::clone(&self.backend);
+                let ops = match &self.decoder.stages {
+                    WanDecoderStages::Wan21(o) => o.clone(),
+                    _ => unreachable!(),
+                };
+                let dec_conv1 = self.decoder.conv1.clone();
+                let dec_mid0 = self.decoder.mid_res0.clone();
+                let dec_mida = self.decoder.mid_attn.clone();
+                let dec_mid2 = self.decoder.mid_res2.clone();
+                let dec_hg = self.decoder.head_gamma_f32_off;
+                let dec_hc = self.decoder.head_conv.clone();
+                let mut caches_opt: Option<&mut [GpuCausalCacheSlot]> = if iter_count > 1 {
+                    Some(&mut self.dec_caches[..])
+                } else {
+                    None
+                };
+
+                let mut out_frame_cursor = 0usize;
+                let z_frame_bytes = h_lat * w_lat * self.z_dim * 2;
+                let mid_buf0 = s_base.add(off_mid_buf) as *mut c_void;
+                let tmp_a = s_base.add(off_tmp_a) as *mut c_void;
+                let tmp_b = s_base.add(off_tmp_b) as *mut c_void;
+                let im2col = s_base.add(off_im2col) as *mut c_void;
+
+                for i in 0..iter_count {
+                    let (f_start, f_end) = if i == 0 {
+                        (0, 1)
+                    } else {
+                        let s = 1 + 2 * (i - 1);
+                        (s, (s + 2).min(t_lat))
+                    };
+                    if f_start >= f_end {
+                        break;
+                    }
+                    let chunk_t = f_end - f_start;
+                    let x_chunk =
+                        s_base.add(off_z_conv2 + f_start * z_frame_bytes) as *const c_void;
+                    let mut c_idx = 0usize;
+
+                    Self::exec_cached_conv3d(
+                        &backend,
+                        &dec_conv1,
+                        w_base,
+                        x_chunk,
+                        chunk_t,
+                        h_lat,
+                        w_lat,
+                        im2col,
+                        mid_buf0,
+                        std::ptr::null(),
+                        0.0,
+                        caches_opt.as_deref_mut(),
+                        &mut c_idx,
+                        false,
+                    )?;
+                    Self::exec_resblock(
+                        &backend,
+                        &dec_mid0,
+                        w_base,
+                        mid_buf0,
+                        tmp_a,
+                        tmp_b,
+                        im2col,
+                        s_base.add(off_buf_pool) as *mut c_void,
+                        chunk_t,
+                        h_lat,
+                        w_lat,
+                        caches_opt.as_deref_mut(),
+                        &mut c_idx,
+                        false,
+                    )?;
+                    Self::exec_attn(
+                        &backend,
+                        &dec_mida,
+                        w_base,
+                        s_base.add(off_buf_pool) as *mut c_void,
+                        tmp_a,
+                        s_base.add(off_q) as *mut c_void,
+                        s_base.add(off_k) as *mut c_void,
+                        s_base.add(off_vt) as *mut c_void,
+                        s_base.add(off_scores) as *mut c_void,
+                        chunk_t,
+                        h_lat,
+                        w_lat,
+                    )?;
+                    Self::exec_resblock(
+                        &backend,
+                        &dec_mid2,
+                        w_base,
+                        s_base.add(off_buf_pool) as *const c_void,
+                        tmp_a,
+                        tmp_b,
+                        im2col,
+                        mid_buf0,
+                        chunk_t,
+                        h_lat,
+                        w_lat,
+                        caches_opt.as_deref_mut(),
+                        &mut c_idx,
+                        false,
+                    )?;
+
+                    Self::run_wan21_up_recursive(
+                        &backend,
+                        &ops,
+                        dec_hg,
+                        &dec_hc,
+                        w_base,
+                        0,
+                        mid_buf0,
+                        chunk_t,
+                        h_lat,
+                        w_lat,
+                        s_base.add(off_buf_pool),
+                        per_level_bytes,
+                        0,
+                        0,
+                        tmp_a,
+                        tmp_b,
+                        s_base.add(off_q) as *mut c_void,
+                        s_base.add(off_k) as *mut c_void,
+                        s_base.add(off_vt) as *mut c_void,
+                        s_base.add(off_scores) as *mut c_void,
+                        im2col,
+                        caches_opt.as_deref_mut(),
+                        c_idx,
+                        s_base.add(off_vid_nthwc),
+                        &mut out_frame_cursor,
+                        h_dec,
+                        w_dec,
+                        dec_out_c,
+                    )?;
+                }
+            }
+
+            // Unpatchify `[1, t_vid, h_dec, w_dec, dec_out_c]` -> `[1, 3, t_vid, h_vid, w_vid]`!
+            dk_wan_nthwc_unpatchify_to_ncthw(
+                s_base.add(off_vid_nthwc) as *const c_void,
+                out_bi_dev,
+                1,
+                self.image_channels as i32,
+                t_vid as i32,
+                h_dec as i32,
+                w_dec as i32,
+                p as i32,
+                out_code,
+                stream,
+            );
+        }
+        Ok(())
+    }
+
+    /// Encodes 5D RGB video `[b, 3, t_vid, h_vid, w_vid]` (`in_dtype`, `t_vid = 4*N + 1`) into
+    /// posterior mean `mu` `[b, z_dim, t_lat, h_lat, w_lat]` (`out_dtype`), where `t_lat = 1 + (t_vid - 1) / 4`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn encode_device(
+        &mut self,
+        x_dev: *const c_void,
+        in_dtype: DType,
+        out_mu_dev: *mut c_void,
+        out_dtype: DType,
+        b: usize,
+        t_vid_raw: usize,
+        h_vid: usize,
+        w_vid: usize,
+    ) -> Result<()> {
+        if self.parked {
+            self.resume_on_gpu(256 << 20)?;
+        }
+        let enc = self
+            .encoder
+            .as_ref()
+            .context("WanVAE checkpoint does not include encoder weights")?
+            .clone();
+        let p = self.patch_size;
+        if h_vid % (8 * p) != 0 || w_vid % (8 * p) != 0 {
+            bail!(
+                "WanVaeEngine::encode_device requires h_vid ({h_vid}), w_vid ({w_vid}) divisible by {}",
+                8 * p
+            );
+        }
+        let t_vid = 1 + ((t_vid_raw.saturating_sub(1)) / 4) * 4;
+        let t_lat = 1 + (t_vid - 1) / 4;
+        let h_p = h_vid / p;
+        let w_p = w_vid / p;
+        let h_lat = h_p / 8;
+        let w_lat = w_p / 8;
+        let enc_in_c = self.image_channels * p * p;
+        let max_ch = enc.max_channels;
+        let mid_s = h_lat * w_lat;
+        let mid_c = enc.mid_attn.dim;
+
+        let max_chunk_t = if self.is_wan22 { 4 } else { 2 };
+        let max_chunk_elems = (max_chunk_t * h_p * w_p * max_ch)
+            .max(t_lat * h_lat * w_lat * (2 * self.z_dim));
+        let align = |v: usize| (v + 255) & !255;
+
+        let mut cur = 0usize;
+        let off_in_nthwc = cur;
+        cur += align(t_vid * h_p * w_p * enc_in_c * 2);
+        let off_enc_out = cur;
+        cur += align(t_lat * h_lat * w_lat * (2 * self.z_dim) * 2);
+        let off_conv1_out = cur;
+        cur += align(t_lat * h_lat * w_lat * (2 * self.z_dim) * 2);
+        let off_mu_nthwc = cur;
+        cur += align(t_lat * h_lat * w_lat * self.z_dim * 2);
+
+        let per_buf = align(max_chunk_elems * 2);
+        let off_buf0 = cur;
+        cur += per_buf;
+        let off_buf1 = cur;
+        cur += per_buf;
+        let off_buf_copy = cur;
+        cur += per_buf;
+        let off_tmp_a = cur;
+        cur += per_buf;
+        let off_tmp_b = cur;
+        cur += per_buf;
+
+        let off_q = cur;
+        cur += align(4 * mid_s * mid_c * 2);
+        let off_k = cur;
+        cur += align(4 * mid_s * mid_c * 2);
+        let off_vt = cur;
+        cur += align(mid_s * mid_c * 2);
+        let off_scores = cur;
+        cur += align(4 * mid_s * mid_c * 2) + align(1024 * mid_s.max(64) * 2);
+        let off_im2col = cur;
+        cur += align(IM2COL_TILE_CAP_BYTES);
+
+        let s_base = self.ensure_scratch(cur)?;
+        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let stream = self.backend.compute_stream();
+
+        let in_code = match in_dtype {
+            DType::BF16 => 1,
+            DType::F16 => 2,
+            _ => 0,
+        };
+        let out_code = match out_dtype {
+            DType::BF16 => 1,
+            DType::F16 => 2,
+            _ => 0,
+        };
+        let x_batch_bytes = self.image_channels * t_vid_raw * h_vid * w_vid * in_dtype.byte_size();
+        let mu_batch_bytes = self.z_dim * t_lat * h_lat * w_lat * out_dtype.byte_size();
+        let max_two_frame_cache_bytes = align(2 * h_p * w_p * max_ch * 2);
+
+        for bi in 0..b {
+            let x_bi_dev = (x_dev as *const u8).add(bi * x_batch_bytes) as *const c_void;
+            let mu_bi_dev = (out_mu_dev as *mut u8).add(bi * mu_batch_bytes) as *mut c_void;
+
+            //Note: if `t_vid < t_vid_raw`, `wan_ncthw_to_nthwc_patchify_bf16` only works when channel stride in `src` has `t_vid_raw` frames!
+            //When `t_vid == t_vid_raw` (standard `4N + 1`), patchify directly!
+            if t_vid != t_vid_raw {
+                bail!("WanVaeEngine::encode_device expects t_vid = 4*N + 1 (got {t_vid_raw})");
+            }
+            dk_wan_ncthw_to_nthwc_patchify_bf16(
+                x_bi_dev,
+                s_base.add(off_in_nthwc) as *mut c_void,
+                1,
+                self.image_channels as i32,
+                t_vid as i32,
+                h_vid as i32,
+                w_vid as i32,
+                p as i32,
+                in_code,
+                stream,
+            );
+
+            let chunk_step = if self.is_wan22 { 4usize } else { 2usize };
+            let iter_count = 1 + (t_vid - 1) / chunk_step;
+            let use_caches = self.is_wan22 || iter_count > 1;
+            let is_wan22 = self.is_wan22;
+            let z_dim = self.z_dim;
+            if use_caches {
+                self.ensure_enc_caches(enc.num_cache_slots, max_two_frame_cache_bytes, !is_wan22)?;
+            }
+            let backend = Arc::clone(&self.backend);
+            let mut caches_opt: Option<&mut [GpuCausalCacheSlot]> = if use_caches {
+                Some(&mut self.enc_caches[..])
+            } else {
+                None
+            };
+
+            let in_frame_bytes = h_p * w_p * enc_in_c * 2;
+            let enc_out_frame_bytes = h_lat * w_lat * (2 * z_dim) * 2;
+            let mut lat_cursor = 0usize;
+
+            let buf0 = s_base.add(off_buf0) as *mut c_void;
+            let buf1 = s_base.add(off_buf1) as *mut c_void;
+            let buf_copy = s_base.add(off_buf_copy) as *mut c_void;
+            let tmp_a = s_base.add(off_tmp_a) as *mut c_void;
+            let tmp_b = s_base.add(off_tmp_b) as *mut c_void;
+            let im2col = s_base.add(off_im2col) as *mut c_void;
+
+            for i in 0..iter_count {
+                let (f_start, f_end) = if i == 0 {
+                    (0, 1)
+                } else {
+                    let s = 1 + chunk_step * (i - 1);
+                    (s, s + chunk_step)
+                };
+                let mut cur_t = f_end - f_start;
+                let mut cur_h = h_p;
+                let mut cur_w = w_p;
+                let x_chunk = s_base.add(off_in_nthwc + f_start * in_frame_bytes) as *const c_void;
+                let mut c_idx = 0usize;
+                let final_chunk = i + 1 == iter_count;
+
+                Self::exec_cached_conv3d(
+                    &backend,
+                    &enc.conv1,
+                    w_base,
+                    x_chunk,
+                    cur_t,
+                    cur_h,
+                    cur_w,
+                    im2col,
+                    buf0,
+                    std::ptr::null(),
+                    0.0,
+                    caches_opt.as_deref_mut(),
+                    &mut c_idx,
+                    is_wan22,
+                )?;
+
+                let mut cur_in = buf0;
+                let mut cur_out = buf1;
+                let mut deferred_abort = false;
+
+                match &enc.stages {
+                    WanEncoderStages::Wan22(stages) => {
+                        for stg in stages {
+                            let stg_in_t = cur_t;
+                            let stg_in_h = cur_h;
+                            let stg_in_w = cur_w;
+                            dinkster_hal::d2d_copy_async(
+                                buf_copy,
+                                cur_in,
+                                stg_in_t * stg_in_h * stg_in_w * stg.in_dim * 2,
+                                stream,
+                            )?;
+                            for rb in &stg.res_blocks {
+                                Self::exec_resblock(
+                                    &backend,
+                                    rb,
+                                    w_base,
+                                    cur_in,
+                                    tmp_a,
+                                    tmp_b,
+                                    im2col,
+                                    cur_out,
+                                    cur_t,
+                                    cur_h,
+                                    cur_w,
+                                    caches_opt.as_deref_mut(),
+                                    &mut c_idx,
+                                    true,
+                                )?;
+                                std::mem::swap(&mut cur_in, &mut cur_out);
+                            }
+                            if let Some(ref rs) = stg.resample {
+                                let (nt, nh, nw) = Self::exec_resample_down(
+                                    &backend,
+                                    rs,
+                                    w_base,
+                                    cur_in,
+                                    tmp_a,
+                                    im2col,
+                                    cur_out,
+                                    cur_t,
+                                    cur_h,
+                                    cur_w,
+                                    caches_opt.as_deref_mut(),
+                                    &mut c_idx,
+                                    true,
+                                    final_chunk,
+                                )?
+                                .unwrap();
+                                std::mem::swap(&mut cur_in, &mut cur_out);
+                                cur_t = nt;
+                                cur_h = nh;
+                                cur_w = nw;
+                            }
+                            dk_wan_avg_down_3d_bf16(
+                                buf_copy,
+                                cur_in,
+                                1,
+                                stg_in_t as i32,
+                                stg_in_h as i32,
+                                stg_in_w as i32,
+                                stg.in_dim as i32,
+                                stg.out_dim as i32,
+                                stg.avg_down.0 as i32,
+                                stg.avg_down.1 as i32,
+                                1, // add_to_dst = 1!
+                                stream,
+                            );
+                        }
+                    }
+                    WanEncoderStages::Wan21(ops) => {
+                        for op in ops {
+                            match op {
+                                Wan21OpSpec::Res(rb) => {
+                                    Self::exec_resblock(
+                                        &backend,
+                                        rb,
+                                        w_base,
+                                        cur_in,
+                                        tmp_a,
+                                        tmp_b,
+                                        im2col,
+                                        cur_out,
+                                        cur_t,
+                                        cur_h,
+                                        cur_w,
+                                        caches_opt.as_deref_mut(),
+                                        &mut c_idx,
+                                        false,
+                                    )?;
+                                    std::mem::swap(&mut cur_in, &mut cur_out);
+                                }
+                                Wan21OpSpec::Attn(ab) => {
+                                    Self::exec_attn(
+                                        &backend,
+                                        ab,
+                                        w_base,
+                                        cur_in,
+                                        tmp_a,
+                                        s_base.add(off_q) as *mut c_void,
+                                        s_base.add(off_k) as *mut c_void,
+                                        s_base.add(off_vt) as *mut c_void,
+                                        s_base.add(off_scores) as *mut c_void,
+                                        cur_t,
+                                        cur_h,
+                                        cur_w,
+                                    )?;
+                                }
+                                Wan21OpSpec::Resample(rs) => {
+                                    if let Some((nt, nh, nw)) = Self::exec_resample_down(
+                                        &backend,
+                                        rs,
+                                        w_base,
+                                        cur_in,
+                                        tmp_a,
+                                        im2col,
+                                        cur_out,
+                                        cur_t,
+                                        cur_h,
+                                        cur_w,
+                                        caches_opt.as_deref_mut(),
+                                        &mut c_idx,
+                                        false,
+                                        final_chunk,
+                                    )? {
+                                        std::mem::swap(&mut cur_in, &mut cur_out);
+                                        cur_t = nt;
+                                        cur_h = nh;
+                                        cur_w = nw;
+                                    } else {
+                                        deferred_abort = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if deferred_abort {
+                    continue;
+                }
+
+                // Middle + Head
+                Self::exec_resblock(
+                    &backend,
+                    &enc.mid_res0,
+                    w_base,
+                    cur_in,
+                    tmp_a,
+                    tmp_b,
+                    im2col,
+                    cur_out,
+                    cur_t,
+                    cur_h,
+                    cur_w,
+                    caches_opt.as_deref_mut(),
+                    &mut c_idx,
+                    is_wan22,
+                )?;
+                std::mem::swap(&mut cur_in, &mut cur_out);
+                Self::exec_attn(
+                    &backend,
+                    &enc.mid_attn,
+                    w_base,
+                    cur_in,
+                    tmp_a,
+                    s_base.add(off_q) as *mut c_void,
+                    s_base.add(off_k) as *mut c_void,
+                    s_base.add(off_vt) as *mut c_void,
+                    s_base.add(off_scores) as *mut c_void,
+                    cur_t,
+                    cur_h,
+                    cur_w,
+                )?;
+                Self::exec_resblock(
+                    &backend,
+                    &enc.mid_res2,
+                    w_base,
+                    cur_in,
+                    tmp_a,
+                    tmp_b,
+                    im2col,
+                    cur_out,
+                    cur_t,
+                    cur_h,
+                    cur_w,
+                    caches_opt.as_deref_mut(),
+                    &mut c_idx,
+                    is_wan22,
+                )?;
+                std::mem::swap(&mut cur_in, &mut cur_out);
+
+                dk_wan_rms_norm_nthwc_bf16(
+                    cur_in,
+                    w_base.add(enc.head_gamma_f32_off) as *const f32,
+                    tmp_a,
+                    (cur_t * cur_h * cur_w) as i64,
+                    enc.head_conv.c_in as i32,
+                    1,
+                    stream,
+                );
+                Self::exec_cached_conv3d(
+                    &backend,
+                    &enc.head_conv,
+                    w_base,
+                    tmp_a,
+                    cur_t,
+                    cur_h,
+                    cur_w,
+                    im2col,
+                    s_base.add(off_enc_out + lat_cursor * enc_out_frame_bytes) as *mut c_void,
+                    std::ptr::null(),
+                    0.0,
+                    caches_opt.as_deref_mut(),
+                    &mut c_idx,
+                    is_wan22,
+                )?;
+                lat_cursor += cur_t;
+            }
+
+            // `mu, log_var = self.conv1(out).chunk(2, dim=1)` -> extract `mu` (`0..z_dim`)!
+            Self::exec_causal_conv3d_raw(
+                &self.backend,
+                &self.conv1,
+                w_base,
+                s_base.add(off_enc_out) as *const c_void,
+                t_lat,
+                std::ptr::null(),
+                0,
+                0,
+                im2col,
+                s_base.add(off_conv1_out) as *mut c_void,
+                std::ptr::null(),
+                0.0,
+                h_lat,
+                w_lat,
+                t_lat,
+                h_lat,
+                w_lat,
+                1,
+                1,
+                1,
+                0,
+                0,
+            )?;
+            let total_lat_voxels = t_lat * h_lat * w_lat;
+            dinkster_kernels::dk_copy_2d_strided_bf16(
+                s_base.add(off_conv1_out) as *const c_void,
+                (total_lat_voxels * 2 * self.z_dim) as i64,
+                (2 * self.z_dim) as i64,
+                s_base.add(off_mu_nthwc) as *mut c_void,
+                (total_lat_voxels * self.z_dim) as i64,
+                self.z_dim as i64,
+                1,
+                total_lat_voxels as i32,
+                self.z_dim as i32,
+                stream,
+            );
+            dk_wan_nthwc_unpatchify_to_ncthw(
+                s_base.add(off_mu_nthwc) as *const c_void,
+                mu_bi_dev,
+                1,
+                self.z_dim as i32,
+                t_lat as i32,
+                h_lat as i32,
+                w_lat as i32,
+                1,
+                out_code,
+                stream,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn decode_host_f32(
+        &mut self,
+        z_bcthw: &[f32],
+        b: usize,
+        t_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+    ) -> Result<Vec<f32>> {
+        let expected = b * self.z_dim * t_lat * h_lat * w_lat;
+        if z_bcthw.len() != expected {
+            bail!("z len {} != expected {}", z_bcthw.len(), expected);
+        }
+        let t_vid = if t_lat == 1 { 1 } else { 1 + 4 * (t_lat - 1) };
+        let h_vid = h_lat * 8 * self.patch_size;
+        let w_vid = w_lat * 8 * self.patch_size;
+        let out_elems = b * self.image_channels * t_vid * h_vid * w_vid;
+
+        let stream = self.backend.compute_stream();
+        let z_vmm = VmmAllocation::alloc(&self.backend, (expected * 4).max(256))?;
+        z_vmm.copy_from_host_async(0, bytemuck::cast_slice(z_bcthw), stream)?;
+        let out_vmm = VmmAllocation::alloc(&self.backend, (out_elems * 4).max(256))?;
+        unsafe {
+            self.decode_device(
+                z_vmm.as_ptr(),
+                DType::F32,
+                out_vmm.ptr_offset(0),
+                DType::F32,
+                b,
+                t_lat,
+                h_lat,
+                w_lat,
+            )?;
+        }
+        self.backend.sync_compute()?;
+        out_vmm.download_vec::<f32>(0, out_elems)
+    }
+
+    pub fn encode_host_f32(
+        &mut self,
+        x_bcthw: &[f32],
+        b: usize,
+        t_vid: usize,
+        h_vid: usize,
+        w_vid: usize,
+    ) -> Result<Vec<f32>> {
+        let expected = b * self.image_channels * t_vid * h_vid * w_vid;
+        if x_bcthw.len() != expected {
+            bail!("x len {} != expected {}", x_bcthw.len(), expected);
+        }
+        let t_eff = 1 + ((t_vid.saturating_sub(1)) / 4) * 4;
+        let t_lat = 1 + (t_eff - 1) / 4;
+        let h_lat = h_vid / (8 * self.patch_size);
+        let w_lat = w_vid / (8 * self.patch_size);
+        let out_elems = b * self.z_dim * t_lat * h_lat * w_lat;
+
+        let stream = self.backend.compute_stream();
+        let x_vmm = VmmAllocation::alloc(&self.backend, (expected * 4).max(256))?;
+        x_vmm.copy_from_host_async(0, bytemuck::cast_slice(x_bcthw), stream)?;
+        let out_vmm = VmmAllocation::alloc(&self.backend, (out_elems * 4).max(256))?;
+        unsafe {
+            self.encode_device(
+                x_vmm.as_ptr(),
+                DType::F32,
+                out_vmm.ptr_offset(0),
+                DType::F32,
+                b,
+                t_vid,
+                h_vid,
+                w_vid,
+            )?;
+        }
+        self.backend.sync_compute()?;
+        out_vmm.download_vec::<f32>(0, out_elems)
+    }
+
+    pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
+        ExactFootprint::new(
+            "wan_vae",
+            self.weights_vmm.len_bytes(),
+            scratch_estimate_bytes,
+            Vec::new(),
+        )
+    }
+}
+
+impl ParkableStage for WanVaeEngine {
+    fn stage_name(&self) -> &str {
+        "wan_vae"
+    }
+
+    fn is_parked(&self) -> bool {
+        self.parked
+    }
+
+    fn park_to_host(&mut self) -> Result<usize> {
+        if self.parked {
+            return Ok(0);
+        }
+        self.backend.sync_compute()?;
+        let mut freed = 0usize;
+        if let Some(v) = self.scratch_vmm.take() {
+            freed += v.mapped_bytes();
+        }
+        self.scratch_cap = 0;
+        for c in self.dec_caches.drain(..) {
+            freed += c.mapped_bytes();
+        }
+        self.dec_cache_cap = 0;
+        for c in self.enc_caches.drain(..) {
+            freed += c.mapped_bytes();
+        }
+        self.enc_cache_cap = 0;
+        freed += park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
+        self.parked = true;
+        Ok(freed)
+    }
+
+    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
+        if !self.parked {
+            return Ok(self.mapped_vmm_bytes());
+        }
+        let mapped =
+            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
+        self.parked = false;
+        Ok(mapped)
+    }
+}

@@ -296,6 +296,7 @@ impl SafetensorsFile {
                 dst
             }
             DType::I8 => raw.iter().map(|&b| (b as i8) as f32).collect(),
+            DType::F8E4M3 => raw.iter().map(|&b| fp8_e4m3fn_to_f32(b)).collect(),
             other => bail!("Cannot convert {name} ({other:?}) directly to f32 vec"),
         };
         Ok(out)
@@ -307,6 +308,7 @@ impl SafetensorsFile {
         match m.dtype {
             DType::BF16 | DType::F16 => Ok(raw_len),
             DType::F32 => Ok(raw_len / 2),
+            DType::F8E4M3 => Ok(raw_len * 2),
             other => bail!("Cannot convert {name} ({other:?}) to bf16"),
         }
     }
@@ -374,6 +376,31 @@ impl SafetensorsFile {
                 }
                 Ok(())
             }
+            DType::F8E4M3 => {
+                if dst.len() != raw.len() * 2 {
+                    bail!(
+                        "write_bf16_into {name}: dst len {} != {}",
+                        dst.len(),
+                        raw.len() * 2
+                    );
+                }
+                if raw.len() >= PAR_MIN_BYTES {
+                    dst.par_chunks_mut(65536 * 2)
+                        .zip(raw.par_chunks(65536))
+                        .for_each(|(d, s)| {
+                            for (dc, &sb) in d.chunks_exact_mut(2).zip(s.iter()) {
+                                let fv = fp8_e4m3fn_to_f32(sb);
+                                dc.copy_from_slice(&bf16::from_f32(fv).to_bits().to_le_bytes());
+                            }
+                        });
+                } else {
+                    for (dc, &sb) in dst.chunks_exact_mut(2).zip(raw.iter()) {
+                        let fv = fp8_e4m3fn_to_f32(sb);
+                        dc.copy_from_slice(&bf16::from_f32(fv).to_bits().to_le_bytes());
+                    }
+                }
+                Ok(())
+            }
             other => bail!("Cannot convert {name} ({other:?}) to bf16"),
         }
     }
@@ -421,6 +448,14 @@ impl SafetensorsFile {
                         let hv = f16::from_bits(u16::from_le_bytes([sc[0], sc[1]]));
                         dc.copy_from_slice(&bf16::from_f32(hv.to_f32()).to_bits().to_le_bytes());
                     }
+                }
+                Ok(std::borrow::Cow::Owned(out))
+            }
+            DType::F8E4M3 => {
+                let mut out = vec![0u8; raw.len() * 2];
+                for (dc, &sb) in out.chunks_exact_mut(2).zip(raw.iter()) {
+                    let fv = fp8_e4m3fn_to_f32(sb);
+                    dc.copy_from_slice(&bf16::from_f32(fv).to_bits().to_le_bytes());
                 }
                 Ok(std::borrow::Cow::Owned(out))
             }
@@ -551,7 +586,10 @@ impl SafetensorsFile {
                 bits,
             });
         }
-        if w_meta.dtype == DType::F8E4M3 && self.contains(&format!("{prefix}.weight_scale")) {
+        if w_meta.dtype == DType::F8E4M3
+            && (self.contains(&format!("{prefix}.weight_scale"))
+                || (w_meta.shape.len() == 2 && w_meta.shape[0] % 16 == 0 && w_meta.shape[1] % 16 == 0))
+        {
             return Ok(QuantSpec::Float8E4M3 {
                 full_precision_mm: false,
             });
@@ -1058,5 +1096,20 @@ mod tests {
                 assert!(!v.is_empty() && v[0].is_finite(), "non-finite value in {real_p}:{first_key}");
             }
         }
+    }
+}
+
+#[inline]
+pub fn fp8_e4m3fn_to_f32(b: u8) -> f32 {
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = ((b >> 3) & 0x0F) as i32;
+    let mant = (b & 0x07) as u32;
+    if exp == 15 && mant == 7 {
+        0.0f32 // NaN -> 0.0 (matching `torch.nan_to_num(x)`)
+    } else if exp == 0 {
+        sign * (mant as f32) * (1.0f32 / 512.0f32) // 2^-6 * (mant / 8)
+    } else {
+        let val = (1.0f32 + (mant as f32) * 0.125f32) * 2.0f32.powi(exp - 7);
+        sign * val
     }
 }

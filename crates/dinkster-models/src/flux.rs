@@ -12,10 +12,10 @@ use dinkster_hal::{
 use dinkster_kernels::{
     dk_copy_2d_strided_bf16, dk_flux_mlp_act_strided_bf16, dk_fp8_pvskip_attn_bf16,
     dk_gated_residual_adaln_bf16, dk_layernorm_adaln_bf16, dk_mgpu_system_barrier,
-    dk_patchify_3d_to_bf16, dk_rms_norm_bf16, dk_rms_rope_2x2_strided_bf16, dk_silu_bf16,
-    dk_ulysses_scatter_heads_to_seq_p2p_bf16, dk_ulysses_scatter_seq_to_heads_p2p_bf16,
-    dk_unpatchify_3d_from_bf16, flash_attn_bf16_checked, flash_attn_bf16_strided_out_checked,
-    EpilogueMode, InputAct,
+    dk_patchify_3d_to_bf16, dk_rms_norm_bf16, dk_rms_rope_2x2_strided_bf16, dk_scaled_add_bf16,
+    dk_silu_bf16, dk_ulysses_scatter_heads_to_seq_p2p_bf16,
+    dk_ulysses_scatter_seq_to_heads_p2p_bf16, dk_unpatchify_3d_from_bf16, flash_attn_bf16_checked,
+    flash_attn_bf16_strided_out_checked, EpilogueMode, InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
 use dinkster_nn::orchestrator::{
@@ -135,6 +135,16 @@ fn pack_rmsnorm_weight_bf16(
 struct MlpEmbedderSpec {
     in_layer: LinearSpec,
     out_layer: LinearSpec,
+}
+
+const CHROMA_MOD_INDEX_LEN: usize = 344;
+
+#[derive(Debug, Clone)]
+struct ChromaApproximatorSpec {
+    in_proj: LinearSpec,                   // [hidden_dim, 64]
+    layers: Vec<(usize, MlpEmbedderSpec)>, // (rms_norm_off, MLPEmbedder(hidden_dim -> hidden_dim))
+    out_proj: LinearSpec,                  // [hidden_size, hidden_dim]
+    approx_hidden_dim: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -348,8 +358,8 @@ enum BlockHookIds {
 struct StemHeadHookIds {
     img_in: usize,
     txt_in: usize,
-    time_in_0: usize,
-    time_in_2: usize,
+    time_in_0: Option<usize>,
+    time_in_2: Option<usize>,
     guidance_in_0: Option<usize>,
     guidance_in_2: Option<usize>,
     vector_in_0: Option<usize>,
@@ -357,7 +367,7 @@ struct StemHeadHookIds {
     global_d_img: Option<usize>,
     global_d_txt: Option<usize>,
     global_s: Option<usize>,
-    final_adaln: usize,
+    final_adaln: Option<usize>,
     final_linear: usize,
 }
 
@@ -376,6 +386,7 @@ pub struct FluxEngine {
     vec_in_dim: Option<usize>,
     guidance_embed: bool,
     global_modulation: bool,
+    is_chroma: bool,
     axes_dim: Vec<usize>,
     theta: f64,
     txt_ids_dims: Vec<usize>,
@@ -388,13 +399,14 @@ pub struct FluxEngine {
     img_in: LinearSpec,
     txt_norm_off: Option<usize>,
     txt_in: LinearSpec,
-    time_in: MlpEmbedderSpec,
+    time_in: Option<MlpEmbedderSpec>,
     vector_in: Option<MlpEmbedderSpec>,
     guidance_in: Option<MlpEmbedderSpec>,
+    chroma_approx: Option<ChromaApproximatorSpec>,
     global_double_mod_img: Option<LinearSpec>,
     global_double_mod_txt: Option<LinearSpec>,
     global_single_mod: Option<LinearSpec>,
-    final_adaln: LinearSpec,
+    final_adaln: Option<LinearSpec>,
     final_linear: LinearSpec,
 
     blocks: Vec<FluxBlockSpec>,
@@ -422,6 +434,9 @@ pub struct FluxEngine {
     warmed_sigs: HashSet<u64>,
     pv_skip_eps: Option<f32>,
     pv_skip_counts_vmm: Option<VmmAllocation>,
+    /// Optional per-block ControlNet device residual slots `(bf16_dev_addr, strength)`
+    control_double_slots: Vec<Option<(usize, f32)>>,
+    control_single_slots: Vec<Option<(usize, f32)>>,
 }
 
 impl FluxEngine {
@@ -434,6 +449,8 @@ impl FluxEngine {
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
         let pfx = detect_flux_prefix(st)?;
         let is_flux2 = st.contains(&format!("{pfx}double_stream_modulation_img.lin.weight"));
+        let is_chroma = st.contains(&format!("{pfx}distilled_guidance_layer.in_proj.weight"));
+        let no_block_mod = is_flux2 || is_chroma;
 
         let (axes_dim, theta, patch_size, global_modulation, mlp_silu_act, txt_ids_dims) = if is_flux2 {
             (vec![32usize, 32, 32, 32], 2000.0, 1usize, true, true, vec![3usize])
@@ -464,9 +481,82 @@ impl FluxEngine {
         let txt_in = pack_linear(st, &format!("{pfx}txt_in"), DType::BF16, None, &mut stem_builder)?;
         let context_in_dim = txt_in.in_features;
 
-        let time_in = MlpEmbedderSpec {
-            in_layer: pack_linear(st, &format!("{pfx}time_in.in_layer"), DType::BF16, None, &mut stem_builder)?,
-            out_layer: pack_linear(st, &format!("{pfx}time_in.out_layer"), DType::BF16, None, &mut stem_builder)?,
+        let (time_in, chroma_approx) = if is_chroma {
+            let in_proj = pack_linear(
+                st,
+                &format!("{pfx}distilled_guidance_layer.in_proj"),
+                DType::BF16,
+                None,
+                &mut stem_builder,
+            )?;
+            let approx_hidden_dim = in_proj.out_features;
+            let mut layers = Vec::new();
+            let mut li = 0usize;
+            while st.contains(&format!("{pfx}distilled_guidance_layer.layers.{li}.in_layer.weight")) {
+                let norm_off = pack_rmsnorm_weight_bf16(
+                    st,
+                    &format!("{pfx}distilled_guidance_layer.norms.{li}"),
+                    &mut stem_builder,
+                )?;
+                let il = pack_linear(
+                    st,
+                    &format!("{pfx}distilled_guidance_layer.layers.{li}.in_layer"),
+                    DType::BF16,
+                    None,
+                    &mut stem_builder,
+                )?;
+                let ol = pack_linear(
+                    st,
+                    &format!("{pfx}distilled_guidance_layer.layers.{li}.out_layer"),
+                    DType::BF16,
+                    None,
+                    &mut stem_builder,
+                )?;
+                layers.push((
+                    norm_off,
+                    MlpEmbedderSpec {
+                        in_layer: il,
+                        out_layer: ol,
+                    },
+                ));
+                li += 1;
+            }
+            let out_proj = pack_linear(
+                st,
+                &format!("{pfx}distilled_guidance_layer.out_proj"),
+                DType::BF16,
+                None,
+                &mut stem_builder,
+            )?;
+            (
+                None,
+                Some(ChromaApproximatorSpec {
+                    in_proj,
+                    layers,
+                    out_proj,
+                    approx_hidden_dim,
+                }),
+            )
+        } else {
+            (
+                Some(MlpEmbedderSpec {
+                    in_layer: pack_linear(
+                        st,
+                        &format!("{pfx}time_in.in_layer"),
+                        DType::BF16,
+                        None,
+                        &mut stem_builder,
+                    )?,
+                    out_layer: pack_linear(
+                        st,
+                        &format!("{pfx}time_in.out_layer"),
+                        DType::BF16,
+                        None,
+                        &mut stem_builder,
+                    )?,
+                }),
+                None,
+            )
         };
         let (vec_in_dim, vector_in) = if st.contains(&format!("{pfx}vector_in.in_layer.weight")) {
             let il = pack_linear(st, &format!("{pfx}vector_in.in_layer"), DType::BF16, None, &mut stem_builder)?;
@@ -475,8 +565,8 @@ impl FluxEngine {
         } else {
             (None, None)
         };
-        let guidance_embed = st.contains(&format!("{pfx}guidance_in.in_layer.weight"));
-        let guidance_in = if guidance_embed {
+        let guidance_embed = is_chroma || st.contains(&format!("{pfx}guidance_in.in_layer.weight"));
+        let guidance_in = if st.contains(&format!("{pfx}guidance_in.in_layer.weight")) {
             Some(MlpEmbedderSpec {
                 in_layer: pack_linear(st, &format!("{pfx}guidance_in.in_layer"), DType::BF16, None, &mut stem_builder)?,
                 out_layer: pack_linear(st, &format!("{pfx}guidance_in.out_layer"), DType::BF16, None, &mut stem_builder)?,
@@ -495,13 +585,17 @@ impl FluxEngine {
             (None, None, None)
         };
 
-        let final_adaln = pack_linear(
-            st,
-            &format!("{pfx}final_layer.adaLN_modulation.1"),
-            DType::BF16,
-            None,
-            &mut stem_builder,
-        )?;
+        let final_adaln = if is_chroma {
+            None
+        } else {
+            Some(pack_linear(
+                st,
+                &format!("{pfx}final_layer.adaLN_modulation.1"),
+                DType::BF16,
+                None,
+                &mut stem_builder,
+            )?)
+        };
         let final_linear = pack_linear(
             st,
             &format!("{pfx}final_layer.linear"),
@@ -561,7 +655,7 @@ impl FluxEngine {
                     + estimate_packed_linear_bytes(st, &format!("{bp}.txt_attn.qkv"), DType::BF16)?
                     + estimate_packed_linear_bytes(st, &format!("{bp}.txt_attn.proj"), DType::BF16)?
                     + est_flux_mlp_bytes(&format!("{bp}.txt_mlp"))?;
-                if !global_modulation {
+                if !no_block_mod {
                     sum += estimate_packed_linear_bytes(st, &format!("{bp}.img_mod.lin"), DType::BF16)?
                         + estimate_packed_linear_bytes(st, &format!("{bp}.txt_mod.lin"), DType::BF16)?;
                 }
@@ -571,7 +665,7 @@ impl FluxEngine {
                 let bp = format!("{pfx}single_blocks.{si}");
                 let mut sum = estimate_packed_linear_bytes(st, &format!("{bp}.linear1"), DType::BF16)?
                     + estimate_packed_linear_bytes(st, &format!("{bp}.linear2"), DType::BF16)?;
-                if !global_modulation {
+                if !no_block_mod {
                     sum += estimate_packed_linear_bytes(st, &format!("{bp}.modulation.lin"), DType::BF16)?;
                 }
                 sum + (2 << 20)
@@ -591,7 +685,7 @@ impl FluxEngine {
                         st,
                         pfx,
                         idx,
-                        global_modulation,
+                        no_block_mod,
                         mlp_silu_act,
                         yak_mlp,
                         writer,
@@ -602,7 +696,7 @@ impl FluxEngine {
                         pfx,
                         idx - depth_double,
                         hidden_size,
-                        global_modulation,
+                        no_block_mod,
                         mlp_silu_act,
                         yak_mlp,
                         writer,
@@ -617,7 +711,7 @@ impl FluxEngine {
                         st,
                         pfx,
                         idx,
-                        global_modulation,
+                        no_block_mod,
                         mlp_silu_act,
                         yak_mlp,
                         &mut b,
@@ -628,7 +722,7 @@ impl FluxEngine {
                         pfx,
                         idx - depth_double,
                         hidden_size,
-                        global_modulation,
+                        no_block_mod,
                         mlp_silu_act,
                         yak_mlp,
                         &mut b,
@@ -642,7 +736,17 @@ impl FluxEngine {
         let mut max_mlp_hidden_dim = hidden_size * 4;
         let mut has_int8 = img_in.needs_quant_scratch()
             || txt_in.needs_quant_scratch()
-            || final_adaln.needs_quant_scratch()
+            || final_adaln.as_ref().map(|f| f.needs_quant_scratch()).unwrap_or(false)
+            || chroma_approx
+                .as_ref()
+                .map(|ca| {
+                    ca.in_proj.needs_quant_scratch()
+                        || ca.out_proj.needs_quant_scratch()
+                        || ca.layers.iter().any(|(_, m)| {
+                            m.in_layer.needs_quant_scratch() || m.out_layer.needs_quant_scratch()
+                        })
+                })
+                .unwrap_or(false)
             || final_linear.needs_quant_scratch();
         let check_q = |ls: &LinearSpec| ls.needs_quant_scratch();
         for blk in &blocks {
@@ -704,8 +808,12 @@ impl FluxEngine {
         let stem_hook_ids = StemHeadHookIds {
             img_in: push_single("img_in".into(), "img_in|pos_embed.proj".into(), &img_in),
             txt_in: push_single("txt_in".into(), "txt_in|context_embedder".into(), &txt_in),
-            time_in_0: push_single("time_in.0".into(), "time_in.in_layer".into(), &time_in.in_layer),
-            time_in_2: push_single("time_in.2".into(), "time_in.out_layer".into(), &time_in.out_layer),
+            time_in_0: time_in
+                .as_ref()
+                .map(|t| push_single("time_in.0".into(), "time_in.in_layer".into(), &t.in_layer)),
+            time_in_2: time_in
+                .as_ref()
+                .map(|t| push_single("time_in.2".into(), "time_in.out_layer".into(), &t.out_layer)),
             guidance_in_0: guidance_in.as_ref().map(|g| {
                 push_single("guidance_in.0".into(), "guidance_in.in_layer".into(), &g.in_layer)
             }),
@@ -735,11 +843,13 @@ impl FluxEngine {
             global_s: global_single_mod.as_ref().map(|g| {
                 push_single("g_s".into(), "single_stream_modulation.lin".into(), g)
             }),
-            final_adaln: push_single(
-                "final_adaln".into(),
-                "final_layer.adaLN_modulation.1|norm_out.linear".into(),
-                &final_adaln,
-            ),
+            final_adaln: final_adaln.as_ref().map(|fa| {
+                push_single(
+                    "final_adaln".into(),
+                    "final_layer.adaLN_modulation.1|norm_out.linear".into(),
+                    fa,
+                )
+            }),
             final_linear: push_single(
                 "final_linear".into(),
                 "final_layer.linear|proj_out".into(),
@@ -980,6 +1090,7 @@ impl FluxEngine {
             vec_in_dim,
             guidance_embed,
             global_modulation,
+            is_chroma,
             axes_dim,
             theta,
             txt_ids_dims,
@@ -994,6 +1105,7 @@ impl FluxEngine {
             time_in,
             vector_in,
             guidance_in,
+            chroma_approx,
             global_double_mod_img,
             global_double_mod_txt,
             global_single_mod,
@@ -1019,7 +1131,48 @@ impl FluxEngine {
             warmed_sigs: HashSet::new(),
             pv_skip_eps: None,
             pv_skip_counts_vmm: None,
+            control_double_slots: Vec::new(),
+            control_single_slots: Vec::new(),
         })
+    }
+
+    pub fn is_chroma(&self) -> bool {
+        self.is_chroma
+    }
+
+    pub fn depth_double(&self) -> usize {
+        self.depth_double
+    }
+
+    pub fn depth_single(&self) -> usize {
+        self.depth_single
+    }
+
+    /// Attaches zero-copy device ControlNet residual pointers `(bf16_dev_ptr, strength)` for double & single blocks.
+    pub fn set_control_residual_slots(
+        &mut self,
+        double_slots: Vec<Option<(*const c_void, f32)>>,
+        single_slots: Vec<Option<(*const c_void, f32)>>,
+    ) {
+        self.control_double_slots = double_slots
+            .into_iter()
+            .map(|o| o.map(|(p, s)| (p as usize, s)))
+            .collect();
+        self.control_single_slots = single_slots
+            .into_iter()
+            .map(|o| o.map(|(p, s)| (p as usize, s)))
+            .collect();
+        self.warmed_sigs.clear();
+        self.streamer.invalidate_graphs();
+    }
+
+    pub fn clear_control_residual_slots(&mut self) {
+        if !self.control_double_slots.is_empty() || !self.control_single_slots.is_empty() {
+            self.control_double_slots.clear();
+            self.control_single_slots.clear();
+            self.warmed_sigs.clear();
+            self.streamer.invalidate_graphs();
+        }
     }
 
     pub fn set_pv_skip_eps(&mut self, eps: Option<f32>) -> Result<()> {
@@ -1375,6 +1528,107 @@ impl FluxEngine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_chroma_approximator(
+        backend: &CudaBackend,
+        approx: &ChromaApproximatorSpec,
+        stem_base: *const c_void,
+        scratch_vmm: &VmmAllocation,
+        off_chroma_in: usize,
+        chroma_h1: *mut c_void,
+        chroma_h2: *mut c_void,
+        chroma_h3: *mut c_void,
+        chroma_mod_out: *mut c_void,
+        timesteps_host: &[f32],
+        guidance_host: Option<&[f32]>,
+        b: usize,
+        lscratch: &LinearScratch,
+    ) -> Result<()> {
+        let stream = backend.compute_stream();
+        let rows = b * CHROMA_MOD_INDEX_LEN;
+        let mod_idx_vals: Vec<f32> = (0..CHROMA_MOD_INDEX_LEN).map(|i| i as f32).collect();
+        let mod_idx_bf16 = build_flux_timestep_embedding_bf16(&mod_idx_vals, 32, 1000.0);
+        let mut in_vec = Vec::with_capacity(rows * 64);
+        for bi in 0..b {
+            let t_val = timesteps_host[bi.min(timesteps_host.len() - 1)];
+            let g_val = guidance_host
+                .and_then(|g| if g.is_empty() { None } else { Some(g[bi.min(g.len() - 1)]) })
+                .unwrap_or(0.0);
+            let dt = build_flux_timestep_embedding_bf16(&[t_val], 16, 1000.0);
+            let dg = build_flux_timestep_embedding_bf16(&[g_val], 16, 1000.0);
+            for mi in 0..CHROMA_MOD_INDEX_LEN {
+                in_vec.extend_from_slice(&dt);
+                in_vec.extend_from_slice(&dg);
+                in_vec.extend_from_slice(&mod_idx_bf16[mi * 32..(mi + 1) * 32]);
+            }
+        }
+        scratch_vmm.copy_from_host_async(off_chroma_in, bytemuck::cast_slice(&in_vec), stream)?;
+        let chroma_in_ptr = scratch_vmm.ptr_offset(off_chroma_in) as *const c_void;
+
+        exec_linear(
+            backend,
+            &approx.in_proj,
+            stem_base,
+            chroma_in_ptr,
+            rows,
+            DType::BF16,
+            InputAct::None,
+            std::ptr::null(),
+            1e-6,
+            EpilogueMode::None,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            chroma_h1,
+            lscratch,
+        )?;
+        let ah = approx.approx_hidden_dim;
+        for &(rms_off, ref mlp) in &approx.layers {
+            dk_rms_norm_bf16(
+                chroma_h1,
+                (stem_base as *const u8).add(rms_off) as *const c_void,
+                chroma_h2,
+                rows as i64,
+                ah as i64,
+                FLUX_QK_RMS_EPS,
+                0,
+                stream,
+            );
+            Self::run_mlp_embedder(
+                backend,
+                mlp,
+                stem_base,
+                chroma_h2,
+                chroma_h3,
+                chroma_h1,
+                true,
+                rows,
+                lscratch,
+                None,
+                (None, None),
+                std::ptr::null_mut(),
+            )?;
+        }
+        exec_linear(
+            backend,
+            &approx.out_proj,
+            stem_base,
+            chroma_h1,
+            rows,
+            DType::BF16,
+            InputAct::None,
+            std::ptr::null(),
+            1e-6,
+            EpilogueMode::None,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            chroma_mod_out,
+            lscratch,
+        )?;
+        Ok(())
+    }
+
     /// Zero-copy GPU device-pointer forward pass for `Flux.1-dev`, `Flux.1-schnell`, and `Flux.2-Klein`.
     /// Automatically dispatches GPU-native 2D Spatial MultiDiffusion / wrap-around seamless tiling when
     /// `CompositeWindowPlan` layers are configured (`O(1)` single-tile VRAM + global `(y, x)` RoPE!).
@@ -1578,6 +1832,41 @@ impl FluxEngine {
         cur += align(b * 6 * d * 2);
         let off_mod_single = cur;
         cur += align(b * 3 * d * 2);
+        let approx_hd = self
+            .chroma_approx
+            .as_ref()
+            .map(|a| a.approx_hidden_dim)
+            .unwrap_or(0);
+        let off_chroma_mod = cur;
+        cur += if self.is_chroma {
+            align(b * CHROMA_MOD_INDEX_LEN * d * 2)
+        } else {
+            0
+        };
+        let off_chroma_in = cur;
+        cur += if self.is_chroma {
+            align(b * CHROMA_MOD_INDEX_LEN * 64 * 2)
+        } else {
+            0
+        };
+        let off_chroma_h1 = cur;
+        cur += if self.is_chroma {
+            align(b * CHROMA_MOD_INDEX_LEN * approx_hd * 2)
+        } else {
+            0
+        };
+        let off_chroma_h2 = cur;
+        cur += if self.is_chroma {
+            align(b * CHROMA_MOD_INDEX_LEN * approx_hd * 2)
+        } else {
+            0
+        };
+        let off_chroma_h3 = cur;
+        cur += if self.is_chroma {
+            align(b * CHROMA_MOD_INDEX_LEN * approx_hd * 2)
+        } else {
+            0
+        };
 
         let off_norm_buf = cur;
         let norm_buf_bytes = align((max_rows + 128 * b) * d * 2 + max_rows * (d / 8) + b * d * 16 + 65536);
@@ -1738,96 +2027,114 @@ impl FluxEngine {
             )?;
         }
 
-        // 3. `vec = time_in(t_sin) + guidance_in(g_sin) + vector_in(y)` -> `silu_vec = silu(vec)`
-        let mut t_vec = Vec::with_capacity(b);
-        for bi in 0..b {
-            t_vec.push(timesteps_host[bi.min(timesteps_host.len() - 1)]);
-        }
-        let t_sin_bf16 = build_flux_timestep_embedding_bf16(&t_vec, 256, 1000.0);
-        self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
-            off_t_sin,
-            bytemuck::cast_slice(&t_sin_bf16),
-            stream,
-        )?;
-        Self::run_mlp_embedder(
-            &self.backend,
-            &self.time_in,
-            stem_base,
-            s_base.add(off_t_sin) as *const c_void,
-            s_base.add(off_silu_vec) as *mut c_void,
-            s_base.add(off_vec) as *mut c_void,
-            false,
-            b,
-            &lscratch,
-            self.hook_rt.as_ref(),
-            (Some(self.stem_hook_ids.time_in_0), Some(self.stem_hook_ids.time_in_2)),
-            hook_mid_ptr,
-        )?;
+        // 3. `vec = time_in(t_sin) + guidance_in(g_sin) + vector_in(y)` -> `silu_vec = silu(vec)` (or Chroma `Approximator`!)
+        if let Some(ref approx) = self.chroma_approx {
+            Self::run_chroma_approximator(
+                &self.backend,
+                approx,
+                stem_base,
+                self.scratch_vmm.as_ref().unwrap(),
+                off_chroma_in,
+                s_base.add(off_chroma_h1) as *mut c_void,
+                s_base.add(off_chroma_h2) as *mut c_void,
+                s_base.add(off_chroma_h3) as *mut c_void,
+                s_base.add(off_chroma_mod) as *mut c_void,
+                timesteps_host,
+                guidance_host,
+                b,
+                &lscratch,
+            )?;
+        } else if let Some(ref ti_spec) = self.time_in {
+            let mut t_vec = Vec::with_capacity(b);
+            for bi in 0..b {
+                t_vec.push(timesteps_host[bi.min(timesteps_host.len() - 1)]);
+            }
+            let t_sin_bf16 = build_flux_timestep_embedding_bf16(&t_vec, 256, 1000.0);
+            self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                off_t_sin,
+                bytemuck::cast_slice(&t_sin_bf16),
+                stream,
+            )?;
+            Self::run_mlp_embedder(
+                &self.backend,
+                ti_spec,
+                stem_base,
+                s_base.add(off_t_sin) as *const c_void,
+                s_base.add(off_silu_vec) as *mut c_void,
+                s_base.add(off_vec) as *mut c_void,
+                false,
+                b,
+                &lscratch,
+                self.hook_rt.as_ref(),
+                (self.stem_hook_ids.time_in_0, self.stem_hook_ids.time_in_2),
+                hook_mid_ptr,
+            )?;
 
-        if let (Some(g_spec), Some(g_slice)) = (&self.guidance_in, guidance_host) {
-            if !g_slice.is_empty() {
-                let mut gv = Vec::with_capacity(b);
-                for bi in 0..b {
-                    gv.push(g_slice[bi.min(g_slice.len() - 1)]);
+            if let (Some(g_spec), Some(g_slice)) = (&self.guidance_in, guidance_host) {
+                if !g_slice.is_empty() {
+                    let mut gv = Vec::with_capacity(b);
+                    for bi in 0..b {
+                        gv.push(g_slice[bi.min(g_slice.len() - 1)]);
+                    }
+                    let g_sin_bf16 = build_flux_timestep_embedding_bf16(&gv, 256, 1000.0);
+                    self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                        off_g_sin,
+                        bytemuck::cast_slice(&g_sin_bf16),
+                        stream,
+                    )?;
+                    Self::run_mlp_embedder(
+                        &self.backend,
+                        g_spec,
+                        stem_base,
+                        s_base.add(off_g_sin) as *const c_void,
+                        s_base.add(off_silu_vec) as *mut c_void,
+                        s_base.add(off_vec) as *mut c_void,
+                        true,
+                        b,
+                        &lscratch,
+                        self.hook_rt.as_ref(),
+                        (self.stem_hook_ids.guidance_in_0, self.stem_hook_ids.guidance_in_2),
+                        hook_mid_ptr,
+                    )?;
                 }
-                let g_sin_bf16 = build_flux_timestep_embedding_bf16(&gv, 256, 1000.0);
-                self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
-                    off_g_sin,
-                    bytemuck::cast_slice(&g_sin_bf16),
-                    stream,
-                )?;
+            }
+
+            if let (Some(v_spec), Some(v_dim)) = (&self.vector_in, self.vec_in_dim) {
+                let y_eff = if y_bf16_dev.is_null() {
+                    dinkster_hal::memset_async(
+                        s_base.add(off_y_zero) as *mut c_void,
+                        0,
+                        b * v_dim * 2,
+                        stream,
+                    )?;
+                    s_base.add(off_y_zero) as *const c_void
+                } else {
+                    y_bf16_dev
+                };
                 Self::run_mlp_embedder(
                     &self.backend,
-                    g_spec,
+                    v_spec,
                     stem_base,
-                    s_base.add(off_g_sin) as *const c_void,
+                    y_eff,
                     s_base.add(off_silu_vec) as *mut c_void,
                     s_base.add(off_vec) as *mut c_void,
                     true,
                     b,
                     &lscratch,
                     self.hook_rt.as_ref(),
-                    (self.stem_hook_ids.guidance_in_0, self.stem_hook_ids.guidance_in_2),
+                    (self.stem_hook_ids.vector_in_0, self.stem_hook_ids.vector_in_2),
                     hook_mid_ptr,
                 )?;
             }
-        }
 
-        if let (Some(v_spec), Some(v_dim)) = (&self.vector_in, self.vec_in_dim) {
-            let y_eff = if y_bf16_dev.is_null() {
-                dinkster_hal::memset_async(
-                    s_base.add(off_y_zero) as *mut c_void,
-                    0,
-                    b * v_dim * 2,
-                    stream,
-                )?;
-                s_base.add(off_y_zero) as *const c_void
-            } else {
-                y_bf16_dev
-            };
-            Self::run_mlp_embedder(
-                &self.backend,
-                v_spec,
-                stem_base,
-                y_eff,
+            // Precompute `silu(vec)` ONCE for all blocks + `final_layer`!
+            dk_silu_bf16(
+                s_base.add(off_vec) as *const c_void,
                 s_base.add(off_silu_vec) as *mut c_void,
-                s_base.add(off_vec) as *mut c_void,
-                true,
-                b,
-                &lscratch,
-                self.hook_rt.as_ref(),
-                (self.stem_hook_ids.vector_in_0, self.stem_hook_ids.vector_in_2),
-                hook_mid_ptr,
-            )?;
+                (b * d) as i64,
+                stream,
+            );
         }
-
-        // Precompute `silu(vec)` ONCE for all 57 blocks + `final_layer`!
-        dk_silu_bf16(
-            s_base.add(off_vec) as *const c_void,
-            s_base.add(off_silu_vec) as *mut c_void,
-            (b * d) as i64,
-            stream,
-        );
 
         // If `global_modulation` (Flux.2), compute shared modulations once outside the block loop!
         if self.global_modulation {
@@ -1932,12 +2239,14 @@ impl FluxEngine {
             .as_ref()
             .map(|h| h.active_hook_bitmask() & 0xFFFF)
             .unwrap_or(0);
+        let has_ctrl = self.control_double_slots.iter().any(|s| s.is_some())
+            || self.control_single_slots.iter().any(|s| s.is_some());
         let sig = (hook_mask << 48)
             | ((b as u64) << 44)
             | ((s_txt as u64) << 28)
             | ((h_len as u64) << 14)
             | (w_len as u64);
-        let graph_sig = if self.warmed_sigs.contains(&sig) {
+        let graph_sig = if !has_ctrl && self.warmed_sigs.contains(&sig) {
             Some(sig)
         } else {
             None
@@ -1947,6 +2256,11 @@ impl FluxEngine {
         let block_hooks_ref = &self.block_hook_ids;
         let hook_rt_ref = self.hook_rt.as_ref();
         let depth_double = self.depth_double;
+        let depth_single = self.depth_single;
+        let is_chroma = self.is_chroma;
+        let chroma_mod_ptr = s_base.add(off_chroma_mod);
+        let ctrl_double_ref = &self.control_double_slots;
+        let ctrl_single_ref = &self.control_single_slots;
         let num_heads = self.num_heads;
         let head_dim = self.head_dim;
         let pe_txt_ptr = pe_ptr;
@@ -2068,21 +2382,35 @@ impl FluxEngine {
                         }
                     }
 
-                    // `mod` layout per batch item: `[shift1, scale1, gate1, shift2, scale2, gate2]` (stride = `6 * d`)
-                    let mod6_b_stride = (6 * d) as i64;
-                    let img_sh1 = mod_img_ptr as *const c_void;
-                    let img_sc1 = mod_img_ptr.add(d * 2) as *const c_void;
-                    let img_gt1 = mod_img_ptr.add(2 * d * 2) as *const c_void;
-                    let img_sh2 = mod_img_ptr.add(3 * d * 2) as *const c_void;
-                    let img_sc2 = mod_img_ptr.add(4 * d * 2) as *const c_void;
-                    let img_gt2 = mod_img_ptr.add(5 * d * 2) as *const c_void;
+                    // `mod` layout per batch item: `[shift1, scale1, gate1, shift2, scale2, gate2]`
+                    let (mod6_b_stride, img_mod_base, txt_mod_base) = if is_chroma {
+                        let di_off = (3 * depth_single + 6 * block_idx) * d * 2;
+                        let dt_off = (3 * depth_single + 6 * depth_double + 6 * block_idx) * d * 2;
+                        (
+                            (CHROMA_MOD_INDEX_LEN * d) as i64,
+                            chroma_mod_ptr.add(di_off) as *const u8,
+                            chroma_mod_ptr.add(dt_off) as *const u8,
+                        )
+                    } else {
+                        (
+                            (6 * d) as i64,
+                            mod_img_ptr as *const u8,
+                            mod_txt_ptr as *const u8,
+                        )
+                    };
+                    let img_sh1 = img_mod_base as *const c_void;
+                    let img_sc1 = img_mod_base.add(d * 2) as *const c_void;
+                    let img_gt1 = img_mod_base.add(2 * d * 2) as *const c_void;
+                    let img_sh2 = img_mod_base.add(3 * d * 2) as *const c_void;
+                    let img_sc2 = img_mod_base.add(4 * d * 2) as *const c_void;
+                    let img_gt2 = img_mod_base.add(5 * d * 2) as *const c_void;
 
-                    let txt_sh1 = mod_txt_ptr as *const c_void;
-                    let txt_sc1 = mod_txt_ptr.add(d * 2) as *const c_void;
-                    let txt_gt1 = mod_txt_ptr.add(2 * d * 2) as *const c_void;
-                    let txt_sh2 = mod_txt_ptr.add(3 * d * 2) as *const c_void;
-                    let txt_sc2 = mod_txt_ptr.add(4 * d * 2) as *const c_void;
-                    let txt_gt2 = mod_txt_ptr.add(5 * d * 2) as *const c_void;
+                    let txt_sh1 = txt_mod_base as *const c_void;
+                    let txt_sc1 = txt_mod_base.add(d * 2) as *const c_void;
+                    let txt_gt1 = txt_mod_base.add(2 * d * 2) as *const c_void;
+                    let txt_sh2 = txt_mod_base.add(3 * d * 2) as *const c_void;
+                    let txt_sc2 = txt_mod_base.add(4 * d * 2) as *const c_void;
+                    let txt_gt2 = txt_mod_base.add(5 * d * 2) as *const c_void;
 
                     // 1a. Image QKV -> scatter directly into `joint_{q,k,v}[:, s_txt..s_tot]`!
                     dk_layernorm_adaln_bf16(
@@ -2579,6 +2907,17 @@ impl FluxEngine {
                         d as i32,
                         b_stream,
                     );
+                    if let Some(Some((res_addr, scale))) = ctrl_double_ref.get(block_idx) {
+                        if *res_addr != 0 && scale.abs() > 1e-12 {
+                            dk_scaled_add_bf16(
+                                img_buf,
+                                (*res_addr) as *const c_void,
+                                *scale,
+                                (b * s_img * d) as i64,
+                                b_stream,
+                            );
+                        }
+                    }
                     Ok(())
                 }
                 (FluxBlockSpec::Single(sb), BlockHookIds::Single(sh)) => {
@@ -2613,10 +2952,18 @@ impl FluxEngine {
                             )?;
                         }
                     }
-                    let mod3_b_stride = (3 * d) as i64;
-                    let s_sh = mod_single_ptr as *const c_void;
-                    let s_sc = mod_single_ptr.add(d * 2) as *const c_void;
-                    let s_gt = mod_single_ptr.add(2 * d * 2) as *const c_void;
+                    let single_idx = block_idx - depth_double;
+                    let (mod3_b_stride, s_mod_base) = if is_chroma {
+                        (
+                            (CHROMA_MOD_INDEX_LEN * d) as i64,
+                            chroma_mod_ptr.add(3 * single_idx * d * 2) as *const u8,
+                        )
+                    } else {
+                        ((3 * d) as i64, mod_single_ptr as *const u8)
+                    };
+                    let s_sh = s_mod_base as *const c_void;
+                    let s_sc = s_mod_base.add(d * 2) as *const c_void;
+                    let s_gt = s_mod_base.add(2 * d * 2) as *const c_void;
 
                     dk_layernorm_adaln_bf16(
                         joint_x_ptr,
@@ -2831,13 +3178,34 @@ impl FluxEngine {
                         d as i32,
                         b_stream,
                     );
+                    if let Some(Some((res_addr, scale))) = ctrl_single_ref.get(single_idx) {
+                        if *res_addr != 0 && scale.abs() > 1e-12 {
+                            for bi in 0..b {
+                                let dst_p = (joint_x_ptr as *mut u8)
+                                    .add((bi * s_tot + s_txt) * d * 2)
+                                    as *mut c_void;
+                                let src_p = ((*res_addr) as *const u8)
+                                    .add(bi * s_img * d * 2)
+                                    as *const c_void;
+                                dk_scaled_add_bf16(
+                                    dst_p,
+                                    src_p,
+                                    *scale,
+                                    (s_img * d) as i64,
+                                    b_stream,
+                                );
+                            }
+                        }
+                    }
                     Ok(())
                 }
                 _ => unreachable!(),
             }
         })?;
 
-        self.warmed_sigs.insert(sig);
+        if !has_ctrl {
+            self.warmed_sigs.insert(sig);
+        }
 
         // 5. Extract `img = joint_x[:, s_txt:, :]` -> `final_layer` -> `unpatchify`!
         let final_img_src = if b == 1 {
@@ -2858,45 +3226,59 @@ impl FluxEngine {
             s_base.add(off_img_sep) as *const c_void
         };
 
-        // `final_layer`: `shift, scale = adaLN_modulation(silu(vec)).chunk(2, dim=-1)`
-        exec_linear(
-            &self.backend,
-            &self.final_adaln,
-            stem_base,
-            silu_vec_ptr,
-            b,
-            DType::BF16,
-            InputAct::None,
-            std::ptr::null(),
-            1e-6,
-            EpilogueMode::None,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-            mod_single_ptr as *mut c_void,
-            &lscratch,
-        )?;
-        if let Some(ref rt) = self.hook_rt {
-            rt.exec_site_idx_bf16(
-                self.stem_hook_ids.final_adaln,
+        // `final_layer`: `shift, scale = adaLN_modulation(silu(vec)).chunk(2, dim=-1)` (or Chroma `mod_vectors[:, -2:, :]`)
+        let (final_sh, final_sc, final_b_stride) = if let Some(ref fa_spec) = self.final_adaln {
+            exec_linear(
+                &self.backend,
+                fa_spec,
+                stem_base,
                 silu_vec_ptr,
-                mod_single_ptr as *mut c_void,
-                hook_mid_ptr,
                 b,
-                1,
+                DType::BF16,
+                InputAct::None,
                 std::ptr::null(),
-                false,
+                1e-6,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                mod_single_ptr as *mut c_void,
+                &lscratch,
             )?;
-        }
+            if let (Some(ref rt), Some(fa_hid)) = (&self.hook_rt, self.stem_hook_ids.final_adaln) {
+                rt.exec_site_idx_bf16(
+                    fa_hid,
+                    silu_vec_ptr,
+                    mod_single_ptr as *mut c_void,
+                    hook_mid_ptr,
+                    b,
+                    1,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
+            (
+                mod_single_ptr as *const c_void,
+                mod_single_ptr.add(d * 2) as *const c_void,
+                (2 * d) as i64,
+            )
+        } else {
+            let f_off = (CHROMA_MOD_INDEX_LEN - 2) * d * 2;
+            (
+                chroma_mod_ptr.add(f_off) as *const c_void,
+                chroma_mod_ptr.add(f_off + d * 2) as *const c_void,
+                (CHROMA_MOD_INDEX_LEN * d) as i64,
+            )
+        };
         dk_layernorm_adaln_bf16(
             final_img_src,
             std::ptr::null(),
             std::ptr::null(),
-            mod_single_ptr as *const c_void,
-            (2 * d) as i64,
+            final_sh,
+            final_b_stride,
             0,
-            mod_single_ptr.add(d * 2) as *const c_void,
-            (2 * d) as i64,
+            final_sc,
+            final_b_stride,
             0,
             std::ptr::null(),
             std::ptr::null(),
@@ -3328,6 +3710,41 @@ impl FluxEngine {
         cur += align(b * 6 * d * 2);
         let off_mod_single = cur;
         cur += align(b * 3 * d * 2);
+        let approx_hd = self
+            .chroma_approx
+            .as_ref()
+            .map(|a| a.approx_hidden_dim)
+            .unwrap_or(0);
+        let off_chroma_mod = cur;
+        cur += if self.is_chroma {
+            align(b * CHROMA_MOD_INDEX_LEN * d * 2)
+        } else {
+            0
+        };
+        let off_chroma_in = cur;
+        cur += if self.is_chroma {
+            align(b * CHROMA_MOD_INDEX_LEN * 64 * 2)
+        } else {
+            0
+        };
+        let off_chroma_h1 = cur;
+        cur += if self.is_chroma {
+            align(b * CHROMA_MOD_INDEX_LEN * approx_hd * 2)
+        } else {
+            0
+        };
+        let off_chroma_h2 = cur;
+        cur += if self.is_chroma {
+            align(b * CHROMA_MOD_INDEX_LEN * approx_hd * 2)
+        } else {
+            0
+        };
+        let off_chroma_h3 = cur;
+        cur += if self.is_chroma {
+            align(b * CHROMA_MOD_INDEX_LEN * approx_hd * 2)
+        } else {
+            0
+        };
         let off_norm_buf = cur;
         let norm_buf_bytes = align((max_rows + 128 * b) * d * 2 + max_rows * (d / 8) + b * d * 16 + 65536);
         cur += norm_buf_bytes;
@@ -3462,94 +3879,112 @@ impl FluxEngine {
             &lscratch,
         )?;
 
-        let mut t_vec = Vec::with_capacity(b);
-        for bi in 0..b {
-            t_vec.push(timesteps_host[bi.min(timesteps_host.len() - 1)]);
-        }
-        let t_sin_bf16 = build_flux_timestep_embedding_bf16(&t_vec, 256, 1000.0);
-        self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
-            off_t_sin,
-            bytemuck::cast_slice(&t_sin_bf16),
-            stream,
-        )?;
-        Self::run_mlp_embedder(
-            &self.backend,
-            &self.time_in,
-            stem_base,
-            s_base.add(off_t_sin) as *const c_void,
-            s_base.add(off_silu_vec) as *mut c_void,
-            s_base.add(off_vec) as *mut c_void,
-            false,
-            b,
-            &lscratch,
-            self.hook_rt.as_ref(),
-            (Some(self.stem_hook_ids.time_in_0), Some(self.stem_hook_ids.time_in_2)),
-            hook_mid_ptr,
-        )?;
+        if let Some(ref approx) = self.chroma_approx {
+            Self::run_chroma_approximator(
+                &self.backend,
+                approx,
+                stem_base,
+                self.scratch_vmm.as_ref().unwrap(),
+                off_chroma_in,
+                s_base.add(off_chroma_h1) as *mut c_void,
+                s_base.add(off_chroma_h2) as *mut c_void,
+                s_base.add(off_chroma_h3) as *mut c_void,
+                s_base.add(off_chroma_mod) as *mut c_void,
+                timesteps_host,
+                guidance_host,
+                b,
+                &lscratch,
+            )?;
+        } else if let Some(ref ti_spec) = self.time_in {
+            let mut t_vec = Vec::with_capacity(b);
+            for bi in 0..b {
+                t_vec.push(timesteps_host[bi.min(timesteps_host.len() - 1)]);
+            }
+            let t_sin_bf16 = build_flux_timestep_embedding_bf16(&t_vec, 256, 1000.0);
+            self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                off_t_sin,
+                bytemuck::cast_slice(&t_sin_bf16),
+                stream,
+            )?;
+            Self::run_mlp_embedder(
+                &self.backend,
+                ti_spec,
+                stem_base,
+                s_base.add(off_t_sin) as *const c_void,
+                s_base.add(off_silu_vec) as *mut c_void,
+                s_base.add(off_vec) as *mut c_void,
+                false,
+                b,
+                &lscratch,
+                self.hook_rt.as_ref(),
+                (self.stem_hook_ids.time_in_0, self.stem_hook_ids.time_in_2),
+                hook_mid_ptr,
+            )?;
 
-        if let (Some(g_spec), Some(g_slice)) = (&self.guidance_in, guidance_host) {
-            if !g_slice.is_empty() {
-                let mut gv = Vec::with_capacity(b);
-                for bi in 0..b {
-                    gv.push(g_slice[bi.min(g_slice.len() - 1)]);
+            if let (Some(g_spec), Some(g_slice)) = (&self.guidance_in, guidance_host) {
+                if !g_slice.is_empty() {
+                    let mut gv = Vec::with_capacity(b);
+                    for bi in 0..b {
+                        gv.push(g_slice[bi.min(g_slice.len() - 1)]);
+                    }
+                    let g_sin_bf16 = build_flux_timestep_embedding_bf16(&gv, 256, 1000.0);
+                    self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                        off_g_sin,
+                        bytemuck::cast_slice(&g_sin_bf16),
+                        stream,
+                    )?;
+                    Self::run_mlp_embedder(
+                        &self.backend,
+                        g_spec,
+                        stem_base,
+                        s_base.add(off_g_sin) as *const c_void,
+                        s_base.add(off_silu_vec) as *mut c_void,
+                        s_base.add(off_vec) as *mut c_void,
+                        true,
+                        b,
+                        &lscratch,
+                        self.hook_rt.as_ref(),
+                        (self.stem_hook_ids.guidance_in_0, self.stem_hook_ids.guidance_in_2),
+                        hook_mid_ptr,
+                    )?;
                 }
-                let g_sin_bf16 = build_flux_timestep_embedding_bf16(&gv, 256, 1000.0);
-                self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
-                    off_g_sin,
-                    bytemuck::cast_slice(&g_sin_bf16),
-                    stream,
-                )?;
+            }
+
+            if let (Some(v_spec), Some(v_dim)) = (&self.vector_in, self.vec_in_dim) {
+                let y_eff = if y_bf16_dev.is_null() {
+                    dinkster_hal::memset_async(
+                        s_base.add(off_y_zero) as *mut c_void,
+                        0,
+                        b * v_dim * 2,
+                        stream,
+                    )?;
+                    s_base.add(off_y_zero) as *const c_void
+                } else {
+                    y_bf16_dev
+                };
                 Self::run_mlp_embedder(
                     &self.backend,
-                    g_spec,
+                    v_spec,
                     stem_base,
-                    s_base.add(off_g_sin) as *const c_void,
+                    y_eff,
                     s_base.add(off_silu_vec) as *mut c_void,
                     s_base.add(off_vec) as *mut c_void,
                     true,
                     b,
                     &lscratch,
                     self.hook_rt.as_ref(),
-                    (self.stem_hook_ids.guidance_in_0, self.stem_hook_ids.guidance_in_2),
+                    (self.stem_hook_ids.vector_in_0, self.stem_hook_ids.vector_in_2),
                     hook_mid_ptr,
                 )?;
             }
-        }
 
-        if let (Some(v_spec), Some(v_dim)) = (&self.vector_in, self.vec_in_dim) {
-            let y_eff = if y_bf16_dev.is_null() {
-                dinkster_hal::memset_async(
-                    s_base.add(off_y_zero) as *mut c_void,
-                    0,
-                    b * v_dim * 2,
-                    stream,
-                )?;
-                s_base.add(off_y_zero) as *const c_void
-            } else {
-                y_bf16_dev
-            };
-            Self::run_mlp_embedder(
-                &self.backend,
-                v_spec,
-                stem_base,
-                y_eff,
+            dk_silu_bf16(
+                s_base.add(off_vec) as *const c_void,
                 s_base.add(off_silu_vec) as *mut c_void,
-                s_base.add(off_vec) as *mut c_void,
-                true,
-                b,
-                &lscratch,
-                self.hook_rt.as_ref(),
-                (self.stem_hook_ids.vector_in_0, self.stem_hook_ids.vector_in_2),
-                hook_mid_ptr,
-            )?;
+                (b * d) as i64,
+                stream,
+            );
         }
-
-        dk_silu_bf16(
-            s_base.add(off_vec) as *const c_void,
-            s_base.add(off_silu_vec) as *mut c_void,
-            (b * d) as i64,
-            stream,
-        );
 
         if self.global_modulation {
             if let Some(gm_i) = &self.global_double_mod_img {
@@ -3627,6 +4062,9 @@ impl FluxEngine {
         let block_hooks_ref = &self.block_hook_ids;
         let hook_rt_ref = self.hook_rt.as_ref();
         let depth_double = self.depth_double;
+        let depth_single = self.depth_single;
+        let is_chroma = self.is_chroma;
+        let chroma_mod_ptr = s_base.add(off_chroma_mod);
         let num_heads = self.num_heads;
         let head_dim = self.head_dim;
         let pe_txt_ptr = pe_ptr;
@@ -3717,20 +4155,34 @@ impl FluxEngine {
                         )?;
                     }
 
-                    let mod6_b_stride = (6 * d) as i64;
-                    let img_sh1 = mod_img_ptr as *const c_void;
-                    let img_sc1 = mod_img_ptr.add(d * 2) as *const c_void;
-                    let img_gt1 = mod_img_ptr.add(2 * d * 2) as *const c_void;
-                    let img_sh2 = mod_img_ptr.add(3 * d * 2) as *const c_void;
-                    let img_sc2 = mod_img_ptr.add(4 * d * 2) as *const c_void;
-                    let img_gt2 = mod_img_ptr.add(5 * d * 2) as *const c_void;
+                    let (mod6_b_stride, img_mod_base, txt_mod_base) = if is_chroma {
+                        let di_off = (3 * depth_single + 6 * block_idx) * d * 2;
+                        let dt_off = (3 * depth_single + 6 * depth_double + 6 * block_idx) * d * 2;
+                        (
+                            (CHROMA_MOD_INDEX_LEN * d) as i64,
+                            chroma_mod_ptr.add(di_off) as *const u8,
+                            chroma_mod_ptr.add(dt_off) as *const u8,
+                        )
+                    } else {
+                        (
+                            (6 * d) as i64,
+                            mod_img_ptr as *const u8,
+                            mod_txt_ptr as *const u8,
+                        )
+                    };
+                    let img_sh1 = img_mod_base as *const c_void;
+                    let img_sc1 = img_mod_base.add(d * 2) as *const c_void;
+                    let img_gt1 = img_mod_base.add(2 * d * 2) as *const c_void;
+                    let img_sh2 = img_mod_base.add(3 * d * 2) as *const c_void;
+                    let img_sc2 = img_mod_base.add(4 * d * 2) as *const c_void;
+                    let img_gt2 = img_mod_base.add(5 * d * 2) as *const c_void;
 
-                    let txt_sh1 = mod_txt_ptr as *const c_void;
-                    let txt_sc1 = mod_txt_ptr.add(d * 2) as *const c_void;
-                    let txt_gt1 = mod_txt_ptr.add(2 * d * 2) as *const c_void;
-                    let txt_sh2 = mod_txt_ptr.add(3 * d * 2) as *const c_void;
-                    let txt_sc2 = mod_txt_ptr.add(4 * d * 2) as *const c_void;
-                    let txt_gt2 = mod_txt_ptr.add(5 * d * 2) as *const c_void;
+                    let txt_sh1 = txt_mod_base as *const c_void;
+                    let txt_sc1 = txt_mod_base.add(d * 2) as *const c_void;
+                    let txt_gt1 = txt_mod_base.add(2 * d * 2) as *const c_void;
+                    let txt_sh2 = txt_mod_base.add(3 * d * 2) as *const c_void;
+                    let txt_sc2 = txt_mod_base.add(4 * d * 2) as *const c_void;
+                    let txt_gt2 = txt_mod_base.add(5 * d * 2) as *const c_void;
 
                     dk_layernorm_adaln_bf16(
                         img_buf,
@@ -4229,10 +4681,18 @@ impl FluxEngine {
                             &lscratch,
                         )?;
                     }
-                    let mod3_b_stride = (3 * d) as i64;
-                    let s_sh = mod_single_ptr as *const c_void;
-                    let s_sc = mod_single_ptr.add(d * 2) as *const c_void;
-                    let s_gt = mod_single_ptr.add(2 * d * 2) as *const c_void;
+                    let single_idx = block_idx - depth_double;
+                    let (mod3_b_stride, s_mod_base) = if is_chroma {
+                        (
+                            (CHROMA_MOD_INDEX_LEN * d) as i64,
+                            chroma_mod_ptr.add(3 * single_idx * d * 2) as *const u8,
+                        )
+                    } else {
+                        ((3 * d) as i64, mod_single_ptr as *const u8)
+                    };
+                    let s_sh = s_mod_base as *const c_void;
+                    let s_sc = s_mod_base.add(d * 2) as *const c_void;
+                    let s_gt = s_mod_base.add(2 * d * 2) as *const c_void;
 
                     dk_layernorm_adaln_bf16(
                         joint_x_ptr,
@@ -4485,32 +4945,46 @@ impl FluxEngine {
             s_base.add(off_img_sep) as *const c_void
         };
 
-        exec_linear(
-            &self.backend,
-            &self.final_adaln,
-            stem_base,
-            silu_vec_ptr,
-            b,
-            DType::BF16,
-            InputAct::None,
-            std::ptr::null(),
-            1e-6,
-            EpilogueMode::None,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-            mod_single_ptr as *mut c_void,
-            &lscratch,
-        )?;
+        let (final_sh, final_sc, final_b_stride) = if let Some(ref fa_spec) = self.final_adaln {
+            exec_linear(
+                &self.backend,
+                fa_spec,
+                stem_base,
+                silu_vec_ptr,
+                b,
+                DType::BF16,
+                InputAct::None,
+                std::ptr::null(),
+                1e-6,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                mod_single_ptr as *mut c_void,
+                &lscratch,
+            )?;
+            (
+                mod_single_ptr as *const c_void,
+                mod_single_ptr.add(d * 2) as *const c_void,
+                (2 * d) as i64,
+            )
+        } else {
+            let f_off = (CHROMA_MOD_INDEX_LEN - 2) * d * 2;
+            (
+                chroma_mod_ptr.add(f_off) as *const c_void,
+                chroma_mod_ptr.add(f_off + d * 2) as *const c_void,
+                (CHROMA_MOD_INDEX_LEN * d) as i64,
+            )
+        };
         dk_layernorm_adaln_bf16(
             final_img_src,
             std::ptr::null(),
             std::ptr::null(),
-            mod_single_ptr as *const c_void,
-            (2 * d) as i64,
+            final_sh,
+            final_b_stride,
             0,
-            mod_single_ptr.add(d * 2) as *const c_void,
-            (2 * d) as i64,
+            final_sc,
+            final_b_stride,
             0,
             std::ptr::null(),
             std::ptr::null(),

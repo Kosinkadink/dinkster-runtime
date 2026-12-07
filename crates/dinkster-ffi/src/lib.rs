@@ -17,12 +17,16 @@ use dinkster_models::{
         MiniMaxH3Model,
     },
     minimax_video_vae::decode_minimax_image_vae,
+    nextdit::NextDiTEngine,
     qwen3_vl::{Qwen3VlEncoder, Qwen3VlPrefixCache},
+    qwen_image::QwenImageEngine,
+    text_encoders::{ClipTextEngine, T5EncoderEngine},
     unet::{
         AnimateDiffConfig, AnimateDiffContextOptions, AnimateDiffFuseMethod, AnimateDiffSchedule,
         ConvUNetEngine,
     },
     wan::{WanConditioning, WanEngine, WanMultiGpuEngine},
+    wan_vae::WanVaeEngine,
 };
 use dinkster_samplers::multigpu::MultiGpuDiffusionMode;
 use dinkster_nn::{
@@ -2913,6 +2917,770 @@ pub unsafe extern "C" fn dk_qwen3vl_resume_on_gpu(
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkQwen3VlEncoderHandle");
+        }
+        let mapped = (*h).engine.resume_on_gpu(headroom_bytes)?;
+        if !out_mapped_bytes.is_null() {
+            *out_mapped_bytes = mapped;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+// ============================================================================
+// NextDiT (`Z-Image`, `Lumina2`, `OmniGen2`), `Qwen-Image`, `WanVAE`, `CLIP-L/G`, `T5`/`UMT5` C-ABI
+// ============================================================================
+
+pub struct DkNextDiTEngineHandle {
+    pub backend: Arc<CudaBackend>,
+    pub engine: NextDiTEngine,
+    pub ext_in_ev: GpuEvent,
+    pub ext_out_ev: GpuEvent,
+}
+
+pub struct DkQwenImageEngineHandle {
+    pub backend: Arc<CudaBackend>,
+    pub engine: QwenImageEngine,
+    pub ext_in_ev: GpuEvent,
+    pub ext_out_ev: GpuEvent,
+}
+
+pub struct DkWanVaeEngineHandle {
+    pub backend: Arc<CudaBackend>,
+    pub engine: WanVaeEngine,
+    pub ext_in_ev: GpuEvent,
+    pub ext_out_ev: GpuEvent,
+}
+
+pub struct DkClipTextEngineHandle {
+    pub engine: ClipTextEngine,
+}
+
+pub struct DkT5EncoderEngineHandle {
+    pub engine: T5EncoderEngine,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_nextdit_engine_create(
+    bh: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+) -> *mut DkNextDiTEngineHandle {
+    let res = (|| -> Result<DkNextDiTEngineHandle> {
+        if bh.is_null() {
+            bail!("Null DkBackendHandle");
+        }
+        let backend = Arc::clone(&(*bh).backend);
+        let engine = NextDiTEngine::load(&backend, cstr_to_str(ckpt_path)?)?;
+        let ext_in_ev = GpuEvent::new_on(&backend)?;
+        let ext_out_ev = GpuEvent::new_on(&backend)?;
+        Ok(DkNextDiTEngineHandle {
+            backend,
+            engine,
+            ext_in_ev,
+            ext_out_ev,
+        })
+    })();
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_nextdit_engine_destroy(h: *mut DkNextDiTEngineHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_nextdit_forward_device(
+    h: *mut DkNextDiTEngineHandle,
+    x_dev: *const c_void,
+    b: usize,
+    c: usize,
+    lat_h: usize,
+    lat_w: usize,
+    x_dtype_code: i32,
+    timesteps_ptr: *const f32,
+    timesteps_len: usize,
+    ctx_bf16_dev: *const c_void,
+    b_ctx: usize,
+    s_cap: usize,
+    out_dev: *mut c_void,
+    out_dtype_code: i32,
+    caller_stream: *mut c_void,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null()
+            || x_dev.is_null()
+            || timesteps_ptr.is_null()
+            || ctx_bf16_dev.is_null()
+            || out_dev.is_null()
+        {
+            bail!("Null pointer in dk_nextdit_forward_device");
+        }
+        let handle = &mut *h;
+        let x_dt = dtype_from_ffi_code(x_dtype_code)?;
+        let out_dt = dtype_from_ffi_code(out_dtype_code)?;
+        let ts = std::slice::from_raw_parts(timesteps_ptr, timesteps_len);
+        sync_stream_in(&handle.backend, &handle.ext_in_ev, caller_stream)?;
+        handle.engine.forward_device(
+            x_dev,
+            b,
+            c,
+            lat_h,
+            lat_w,
+            x_dt,
+            ts,
+            ctx_bf16_dev,
+            b_ctx,
+            s_cap,
+            out_dev,
+            out_dt,
+        )?;
+        sync_stream_out(&handle.backend, &handle.ext_out_ev, caller_stream)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_nextdit_park_to_host(
+    h: *mut DkNextDiTEngineHandle,
+    out_freed_bytes: *mut usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkNextDiTEngineHandle");
+        }
+        let freed = (*h).engine.park_to_host()?;
+        if !out_freed_bytes.is_null() {
+            *out_freed_bytes = freed;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_nextdit_resume_on_gpu(
+    h: *mut DkNextDiTEngineHandle,
+    headroom_bytes: usize,
+    out_mapped_bytes: *mut usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkNextDiTEngineHandle");
+        }
+        let mapped = (*h).engine.resume_on_gpu(headroom_bytes)?;
+        if !out_mapped_bytes.is_null() {
+            *out_mapped_bytes = mapped;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen_image_engine_create(
+    bh: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+) -> *mut DkQwenImageEngineHandle {
+    let res = (|| -> Result<DkQwenImageEngineHandle> {
+        if bh.is_null() {
+            bail!("Null DkBackendHandle");
+        }
+        let backend = Arc::clone(&(*bh).backend);
+        let engine = QwenImageEngine::load(&backend, cstr_to_str(ckpt_path)?)?;
+        let ext_in_ev = GpuEvent::new_on(&backend)?;
+        let ext_out_ev = GpuEvent::new_on(&backend)?;
+        Ok(DkQwenImageEngineHandle {
+            backend,
+            engine,
+            ext_in_ev,
+            ext_out_ev,
+        })
+    })();
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen_image_engine_destroy(h: *mut DkQwenImageEngineHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen_image_forward_device(
+    h: *mut DkQwenImageEngineHandle,
+    x_dev: *const c_void,
+    x_dtype_code: i32,
+    timesteps_ptr: *const f32,
+    timesteps_len: usize,
+    ctx_bf16_dev: *const c_void,
+    s_txt: usize,
+    out_dev: *mut c_void,
+    out_dtype_code: i32,
+    b: usize,
+    lat_h: usize,
+    lat_w: usize,
+    caller_stream: *mut c_void,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null()
+            || x_dev.is_null()
+            || timesteps_ptr.is_null()
+            || ctx_bf16_dev.is_null()
+            || out_dev.is_null()
+        {
+            bail!("Null pointer in dk_qwen_image_forward_device");
+        }
+        let handle = &mut *h;
+        let x_dt = dtype_from_ffi_code(x_dtype_code)?;
+        let out_dt = dtype_from_ffi_code(out_dtype_code)?;
+        let ts = std::slice::from_raw_parts(timesteps_ptr, timesteps_len);
+        sync_stream_in(&handle.backend, &handle.ext_in_ev, caller_stream)?;
+        handle.engine.forward_device(
+            x_dev,
+            x_dt,
+            ts,
+            ctx_bf16_dev,
+            s_txt,
+            out_dev,
+            out_dt,
+            b,
+            lat_h,
+            lat_w,
+        )?;
+        sync_stream_out(&handle.backend, &handle.ext_out_ev, caller_stream)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen_image_park_to_host(
+    h: *mut DkQwenImageEngineHandle,
+    out_freed_bytes: *mut usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkQwenImageEngineHandle");
+        }
+        let freed = (*h).engine.park_to_host()?;
+        if !out_freed_bytes.is_null() {
+            *out_freed_bytes = freed;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen_image_resume_on_gpu(
+    h: *mut DkQwenImageEngineHandle,
+    headroom_bytes: usize,
+    out_mapped_bytes: *mut usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkQwenImageEngineHandle");
+        }
+        let mapped = (*h).engine.resume_on_gpu(headroom_bytes)?;
+        if !out_mapped_bytes.is_null() {
+            *out_mapped_bytes = mapped;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_wan_vae_engine_create(
+    bh: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+) -> *mut DkWanVaeEngineHandle {
+    let res = (|| -> Result<DkWanVaeEngineHandle> {
+        if bh.is_null() {
+            bail!("Null DkBackendHandle");
+        }
+        let backend = Arc::clone(&(*bh).backend);
+        let engine = WanVaeEngine::load(&backend, cstr_to_str(ckpt_path)?)?;
+        let ext_in_ev = GpuEvent::new_on(&backend)?;
+        let ext_out_ev = GpuEvent::new_on(&backend)?;
+        Ok(DkWanVaeEngineHandle {
+            backend,
+            engine,
+            ext_in_ev,
+            ext_out_ev,
+        })
+    })();
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_wan_vae_engine_destroy(h: *mut DkWanVaeEngineHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_wan_vae_z_dim(h: *const DkWanVaeEngineHandle) -> usize {
+    if h.is_null() {
+        0
+    } else {
+        (*h).engine.z_dim()
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_wan_vae_patch_size(h: *const DkWanVaeEngineHandle) -> usize {
+    if h.is_null() {
+        0
+    } else {
+        (*h).engine.patch_size()
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_wan_vae_decode_device(
+    h: *mut DkWanVaeEngineHandle,
+    z_dev: *const c_void,
+    in_dtype_code: i32,
+    out_dev: *mut c_void,
+    out_dtype_code: i32,
+    b: usize,
+    t_lat: usize,
+    h_lat: usize,
+    w_lat: usize,
+    caller_stream: *mut c_void,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() || z_dev.is_null() || out_dev.is_null() {
+            bail!("Null pointer in dk_wan_vae_decode_device");
+        }
+        let handle = &mut *h;
+        let in_dt = dtype_from_ffi_code(in_dtype_code)?;
+        let out_dt = dtype_from_ffi_code(out_dtype_code)?;
+        sync_stream_in(&handle.backend, &handle.ext_in_ev, caller_stream)?;
+        handle
+            .engine
+            .decode_device(z_dev, in_dt, out_dev, out_dt, b, t_lat, h_lat, w_lat)?;
+        sync_stream_out(&handle.backend, &handle.ext_out_ev, caller_stream)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_wan_vae_encode_device(
+    h: *mut DkWanVaeEngineHandle,
+    x_dev: *const c_void,
+    in_dtype_code: i32,
+    out_mu_dev: *mut c_void,
+    out_dtype_code: i32,
+    b: usize,
+    t_vid: usize,
+    h_vid: usize,
+    w_vid: usize,
+    caller_stream: *mut c_void,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() || x_dev.is_null() || out_mu_dev.is_null() {
+            bail!("Null pointer in dk_wan_vae_encode_device");
+        }
+        let handle = &mut *h;
+        let in_dt = dtype_from_ffi_code(in_dtype_code)?;
+        let out_dt = dtype_from_ffi_code(out_dtype_code)?;
+        sync_stream_in(&handle.backend, &handle.ext_in_ev, caller_stream)?;
+        handle
+            .engine
+            .encode_device(x_dev, in_dt, out_mu_dev, out_dt, b, t_vid, h_vid, w_vid)?;
+        sync_stream_out(&handle.backend, &handle.ext_out_ev, caller_stream)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_wan_vae_park_to_host(
+    h: *mut DkWanVaeEngineHandle,
+    out_freed_bytes: *mut usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkWanVaeEngineHandle");
+        }
+        let freed = (*h).engine.park_to_host()?;
+        if !out_freed_bytes.is_null() {
+            *out_freed_bytes = freed;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_wan_vae_resume_on_gpu(
+    h: *mut DkWanVaeEngineHandle,
+    headroom_bytes: usize,
+    out_mapped_bytes: *mut usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkWanVaeEngineHandle");
+        }
+        let mapped = (*h).engine.resume_on_gpu(headroom_bytes)?;
+        if !out_mapped_bytes.is_null() {
+            *out_mapped_bytes = mapped;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_clip_text_engine_create(
+    bh: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+) -> *mut DkClipTextEngineHandle {
+    let res = (|| -> Result<DkClipTextEngineHandle> {
+        if bh.is_null() {
+            bail!("Null DkBackendHandle");
+        }
+        let engine = ClipTextEngine::load(&(*bh).backend, cstr_to_str(ckpt_path)?)?;
+        Ok(DkClipTextEngineHandle { engine })
+    })();
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_clip_text_engine_destroy(h: *mut DkClipTextEngineHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_clip_text_hidden_size(h: *const DkClipTextEngineHandle) -> usize {
+    if h.is_null() {
+        0
+    } else {
+        (*h).engine.hidden_size()
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_clip_text_has_projection(h: *const DkClipTextEngineHandle) -> i32 {
+    if h.is_null() {
+        0
+    } else {
+        i32::from((*h).engine.has_text_projection())
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_clip_text_encode_ids(
+    h: *mut DkClipTextEngineHandle,
+    token_ids_ptr: *const u32,
+    batch_size: usize,
+    seq_len: usize,
+    out_final_f32: *mut f32,
+    out_penult_f32: *mut f32,
+    out_pooled_f32: *mut f32,
+    out_proj_pooled_f32: *mut f32,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() || token_ids_ptr.is_null() {
+            bail!("Null pointer in dk_clip_text_encode_ids");
+        }
+        let ids = std::slice::from_raw_parts(token_ids_ptr, batch_size * seq_len);
+        let out = (*h).engine.encode_ids(ids, batch_size, seq_len)?;
+        if !out_final_f32.is_null() {
+            std::ptr::copy_nonoverlapping(
+                out.final_hidden_f32.as_ptr(),
+                out_final_f32,
+                out.final_hidden_f32.len(),
+            );
+        }
+        if !out_penult_f32.is_null() {
+            std::ptr::copy_nonoverlapping(
+                out.penultimate_hidden_f32.as_ptr(),
+                out_penult_f32,
+                out.penultimate_hidden_f32.len(),
+            );
+        }
+        if !out_pooled_f32.is_null() {
+            std::ptr::copy_nonoverlapping(
+                out.pooled_f32.as_ptr(),
+                out_pooled_f32,
+                out.pooled_f32.len(),
+            );
+        }
+        if !out_proj_pooled_f32.is_null() {
+            if let Some(ref pp) = out.projected_pooled_f32 {
+                std::ptr::copy_nonoverlapping(pp.as_ptr(), out_proj_pooled_f32, pp.len());
+            }
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_clip_text_park_to_host(
+    h: *mut DkClipTextEngineHandle,
+    out_freed_bytes: *mut usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkClipTextEngineHandle");
+        }
+        let freed = (*h).engine.park_to_host()?;
+        if !out_freed_bytes.is_null() {
+            *out_freed_bytes = freed;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_clip_text_resume_on_gpu(
+    h: *mut DkClipTextEngineHandle,
+    headroom_bytes: usize,
+    out_mapped_bytes: *mut usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkClipTextEngineHandle");
+        }
+        let mapped = (*h).engine.resume_on_gpu(headroom_bytes)?;
+        if !out_mapped_bytes.is_null() {
+            *out_mapped_bytes = mapped;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_t5_encoder_create(
+    bh: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+) -> *mut DkT5EncoderEngineHandle {
+    let res = (|| -> Result<DkT5EncoderEngineHandle> {
+        if bh.is_null() {
+            bail!("Null DkBackendHandle");
+        }
+        let engine = T5EncoderEngine::open(&(*bh).backend, cstr_to_str(ckpt_path)?)?;
+        Ok(DkT5EncoderEngineHandle { engine })
+    })();
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_t5_encoder_destroy(h: *mut DkT5EncoderEngineHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_t5_encoder_hidden_size(h: *const DkT5EncoderEngineHandle) -> usize {
+    if h.is_null() {
+        0
+    } else {
+        (*h).engine.hidden_size()
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_t5_encoder_is_umt5(h: *const DkT5EncoderEngineHandle) -> i32 {
+    if h.is_null() {
+        0
+    } else {
+        i32::from((*h).engine.is_umt5())
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_t5_encoder_encode_ids(
+    h: *mut DkT5EncoderEngineHandle,
+    token_ids_ptr: *const u32,
+    batch_size: usize,
+    seq_len: usize,
+    out_hidden_f32: *mut f32,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() || token_ids_ptr.is_null() || out_hidden_f32.is_null() {
+            bail!("Null pointer in dk_t5_encoder_encode_ids");
+        }
+        let ids = std::slice::from_raw_parts(token_ids_ptr, batch_size * seq_len);
+        let out = (*h).engine.encode_ids(ids, batch_size, seq_len)?;
+        std::ptr::copy_nonoverlapping(
+            out.hidden_states_f32.as_ptr(),
+            out_hidden_f32,
+            out.hidden_states_f32.len(),
+        );
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_t5_encoder_park_to_host(
+    h: *mut DkT5EncoderEngineHandle,
+    out_freed_bytes: *mut usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkT5EncoderEngineHandle");
+        }
+        let freed = (*h).engine.park_to_host()?;
+        if !out_freed_bytes.is_null() {
+            *out_freed_bytes = freed;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_t5_encoder_resume_on_gpu(
+    h: *mut DkT5EncoderEngineHandle,
+    headroom_bytes: usize,
+    out_mapped_bytes: *mut usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkT5EncoderEngineHandle");
         }
         let mapped = (*h).engine.resume_on_gpu(headroom_bytes)?;
         if !out_mapped_bytes.is_null() {

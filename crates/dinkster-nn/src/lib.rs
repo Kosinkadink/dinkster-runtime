@@ -1313,7 +1313,12 @@ pub fn pack_linear(
         QuantSpec::Float8E4M3 { full_precision_mm } => {
             let raw_fp8 = st.bytes(&format!("{prefix}.weight"))?;
             let w_off = builder.push_aligned(raw_fp8);
-            let w_sc_vec = st.read_f32_vec(&format!("{prefix}.weight_scale"))?;
+            let w_sc_key = format!("{prefix}.weight_scale");
+            let w_sc_vec = if st.contains(&w_sc_key) {
+                st.read_f32_vec(&w_sc_key)?
+            } else {
+                vec![1.0f32]
+            };
             let w_scale_is_scalar = w_sc_vec.len() == 1;
             let w_scale_f32_off = builder.push_pod(&w_sc_vec);
             let in_sc_key = format!("{prefix}.input_scale");
@@ -1764,7 +1769,12 @@ pub fn pack_combined_linears<S: BlobSink>(
                     &mut dst_w[cur_row * in_features..(cur_row + out_n) * in_features],
                     st.bytes(&format!("{p}.weight"))?,
                 );
-                let sc = st.read_f32_vec(&format!("{p}.weight_scale"))?;
+                let w_sc_key = format!("{p}.weight_scale");
+                let sc = if st.contains(&w_sc_key) {
+                    st.read_f32_vec(&w_sc_key)?
+                } else {
+                    vec![1.0f32]
+                };
                 if sc.len() == 1 {
                     all_sc.extend(std::iter::repeat(sc[0]).take(out_n));
                 } else {
@@ -1819,7 +1829,12 @@ pub fn pack_combined_linears<S: BlobSink>(
                 let w_slice = st.bytes(&format!("{p}.weight"))?;
                 par_copy_bytes(&mut dst_w[cur_w..cur_w + w_slice.len()], w_slice);
                 cur_w += w_slice.len();
-                let sc = st.read_f32_vec(&format!("{p}.weight_scale"))?;
+                let w_sc_key = format!("{p}.weight_scale");
+                let sc = if st.contains(&w_sc_key) {
+                    st.read_f32_vec(&w_sc_key)?
+                } else {
+                    vec![1.0f32]
+                };
                 if sc.len() == 1 {
                     all_sc.extend(std::iter::repeat(sc[0]).take(out_n));
                 } else {
@@ -2059,7 +2074,12 @@ pub fn pack_combined_linears_col_sharded(
                 par_copy_bytes(&mut dst_w[cur_w..cur_w + byte_len], w_slice);
                 cur_w += byte_len;
 
-                let sc = st.read_f32_vec(&format!("{p}.weight_scale"))?;
+                let w_sc_key = format!("{p}.weight_scale");
+                let sc = if st.contains(&w_sc_key) {
+                    st.read_f32_vec(&w_sc_key)?
+                } else {
+                    vec![1.0f32]
+                };
                 if sc.len() == 1 {
                     all_sc.extend(std::iter::repeat(sc[0]).take(local_n));
                 } else {
@@ -3893,6 +3913,8 @@ const MAX_GRAPH_BUCKETS: usize = 8;
 struct GraphBucket {
     sig: u64,
     last_used: u64,
+    resident_prefix_graph: Option<(usize, CudaGraph)>,
+    resident_prefix_failed: bool,
     graphs: Vec<Option<CudaGraph>>,
 }
 
@@ -3905,6 +3927,8 @@ impl GraphBucket {
         Self {
             sig,
             last_used: tick,
+            resident_prefix_graph: None,
+            resident_prefix_failed: false,
             graphs,
         }
     }
@@ -5004,17 +5028,57 @@ impl BlockStreamer {
             }
         }
 
-        // 1. Resident blocks `0..num_resident`
-        for i in 0..self.num_resident {
-            let ptr = self.resident_storage.block_ptr(i);
-            Self::exec_block_maybe_graphed(
-                &self.backend,
-                &mut self.graph_buckets,
-                bucket_idx,
-                i,
-                ptr,
-                &mut run_block,
-            )?;
+        // 1. Resident blocks `0..num_resident`: capture & replay as ONE single whole-prefix `CudaGraph`
+        //    so cross-block SM tail warps overlap continuously with zero per-block `cuGraphLaunch` barriers!
+        if self.num_resident > 0 {
+            let mut ran_whole_prefix = false;
+            if let Some(b_idx) = bucket_idx {
+                if let Some((cap_n, ref g)) = self.graph_buckets[b_idx].resident_prefix_graph {
+                    if cap_n == self.num_resident {
+                        self.backend.launch_graph(g)?;
+                        ran_whole_prefix = true;
+                    } else {
+                        self.graph_buckets[b_idx].resident_prefix_graph = None;
+                    }
+                }
+                if !ran_whole_prefix && !self.graph_buckets[b_idx].resident_prefix_failed {
+                    self.backend.begin_graph_capture()?;
+                    let mut run_res = Ok(());
+                    for i in 0..self.num_resident {
+                        let ptr = self.resident_storage.block_ptr(i);
+                        if let Err(e) = run_block(i, ptr, &self.backend) {
+                            run_res = Err(e);
+                            break;
+                        }
+                    }
+                    let cap_res = self.backend.end_graph_capture();
+                    run_res?;
+                    match cap_res {
+                        Ok(g) => {
+                            self.backend.launch_graph(&g)?;
+                            self.graph_buckets[b_idx].resident_prefix_graph =
+                                Some((self.num_resident, g));
+                            ran_whole_prefix = true;
+                        }
+                        Err(_) => {
+                            self.graph_buckets[b_idx].resident_prefix_failed = true;
+                        }
+                    }
+                }
+            }
+            if !ran_whole_prefix {
+                for i in 0..self.num_resident {
+                    let ptr = self.resident_storage.block_ptr(i);
+                    Self::exec_block_maybe_graphed(
+                        &self.backend,
+                        &mut self.graph_buckets,
+                        bucket_idx,
+                        i,
+                        ptr,
+                        &mut run_block,
+                    )?;
+                }
+            }
         }
 
         // 2. Multi-slot async DMA streamed blocks `num_resident..num_blocks`

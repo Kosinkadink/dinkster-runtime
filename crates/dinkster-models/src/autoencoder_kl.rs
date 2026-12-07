@@ -13,6 +13,9 @@ use dinkster_kernels::{
 
 /// 48 MiB L2-resident `im2col` tile cap (stays inside 96 MiB GPU L2 cache and eliminates multi-GiB HBM workspaces!).
 pub const IM2COL_TILE_CAP_BYTES: usize = 48 << 20;
+use dinkster_nn::orchestrator::{
+    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
+};
 use dinkster_nn::{par_copy_bytes, BlobBuilder, BlobSink};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
@@ -542,6 +545,8 @@ pub unsafe fn exec_groupnorm_nhwc_bf16(
 pub struct AutoencoderKlEngine {
     backend: Arc<CudaBackend>,
     weights_vmm: VmmAllocation,
+    weights_mirror: Option<(PinnedHostBuffer, usize)>,
+    parked: bool,
     decoder: VaeDecoderSpec,
     encoder: Option<VaeEncoderSpec>,
     scratch_vmm: Option<VmmAllocation>,
@@ -727,6 +732,8 @@ impl AutoencoderKlEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
+            weights_mirror: None,
+            parked: false,
             decoder,
             encoder,
             scratch_vmm: None,
@@ -743,6 +750,9 @@ impl AutoencoderKlEngine {
     }
 
     fn ensure_scratch(&mut self, needed: usize) -> Result<*mut u8> {
+        if self.parked {
+            self.resume_on_gpu(0)?;
+        }
         let aligned = (needed + 4095) & !4095;
         if self.scratch_cap < aligned {
             self.scratch_vmm = None;
@@ -1582,6 +1592,48 @@ impl AutoencoderKlEngine {
             mean_out.extend_from_slice(&full_moments[b_start..b_start + enc.z_channels * lat_hw]);
         }
         Ok(mean_out)
+    }
+
+    pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
+        ExactFootprint::new(
+            "autoencoder_kl_vae",
+            self.weights_vmm.len_bytes(),
+            scratch_estimate_bytes.max(self.scratch_cap),
+            Vec::new(),
+        )
+    }
+}
+
+impl ParkableStage for AutoencoderKlEngine {
+    fn stage_name(&self) -> &str {
+        "autoencoder_kl_vae"
+    }
+
+    fn is_parked(&self) -> bool {
+        self.parked
+    }
+
+    fn park_to_host(&mut self) -> Result<usize> {
+        if self.parked {
+            return Ok(0);
+        }
+        let mut freed = 0usize;
+        if let Some(ws) = self.scratch_vmm.take() {
+            freed += ws.mapped_bytes();
+            self.scratch_cap = 0;
+        }
+        freed += park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
+        self.parked = true;
+        Ok(freed)
+    }
+
+    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
+        if !self.parked {
+            return Ok(self.weights_vmm.mapped_bytes());
+        }
+        let mapped = resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
+        self.parked = false;
+        Ok(mapped)
     }
 }
 

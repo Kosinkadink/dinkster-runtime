@@ -681,6 +681,163 @@ def _get_ffi() -> ctypes.CDLL:
     ]
     lib.dk_qwen3vl_resume_on_gpu.restype = ctypes.c_int32
 
+    # NextDiT (`Z-Image`, `Lumina2`, `OmniGen2`), `Qwen-Image`, `WanVAE`, `CLIP-L/G`, `T5`/`UMT5`
+    lib.dk_nextdit_engine_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.dk_nextdit_engine_create.restype = ctypes.c_void_p
+    lib.dk_nextdit_engine_destroy.argtypes = [ctypes.c_void_p]
+    lib.dk_nextdit_engine_destroy.restype = None
+    lib.dk_nextdit_forward_device.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+    ]
+    lib.dk_nextdit_forward_device.restype = ctypes.c_int32
+    lib.dk_nextdit_park_to_host.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+    lib.dk_nextdit_park_to_host.restype = ctypes.c_int32
+    lib.dk_nextdit_resume_on_gpu.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.dk_nextdit_resume_on_gpu.restype = ctypes.c_int32
+
+    lib.dk_qwen_image_engine_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.dk_qwen_image_engine_create.restype = ctypes.c_void_p
+    lib.dk_qwen_image_engine_destroy.argtypes = [ctypes.c_void_p]
+    lib.dk_qwen_image_engine_destroy.restype = None
+    lib.dk_qwen_image_forward_device.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    lib.dk_qwen_image_forward_device.restype = ctypes.c_int32
+    lib.dk_qwen_image_park_to_host.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+    lib.dk_qwen_image_park_to_host.restype = ctypes.c_int32
+    lib.dk_qwen_image_resume_on_gpu.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.dk_qwen_image_resume_on_gpu.restype = ctypes.c_int32
+
+    lib.dk_wan_vae_engine_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.dk_wan_vae_engine_create.restype = ctypes.c_void_p
+    lib.dk_wan_vae_engine_destroy.argtypes = [ctypes.c_void_p]
+    lib.dk_wan_vae_engine_destroy.restype = None
+    lib.dk_wan_vae_z_dim.argtypes = [ctypes.c_void_p]
+    lib.dk_wan_vae_z_dim.restype = ctypes.c_size_t
+    lib.dk_wan_vae_patch_size.argtypes = [ctypes.c_void_p]
+    lib.dk_wan_vae_patch_size.restype = ctypes.c_size_t
+    lib.dk_wan_vae_decode_device.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    lib.dk_wan_vae_decode_device.restype = ctypes.c_int32
+    lib.dk_wan_vae_encode_device.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    lib.dk_wan_vae_encode_device.restype = ctypes.c_int32
+    lib.dk_wan_vae_park_to_host.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+    lib.dk_wan_vae_park_to_host.restype = ctypes.c_int32
+    lib.dk_wan_vae_resume_on_gpu.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.dk_wan_vae_resume_on_gpu.restype = ctypes.c_int32
+
+    lib.dk_clip_text_engine_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.dk_clip_text_engine_create.restype = ctypes.c_void_p
+    lib.dk_clip_text_engine_destroy.argtypes = [ctypes.c_void_p]
+    lib.dk_clip_text_engine_destroy.restype = None
+    lib.dk_clip_text_hidden_size.argtypes = [ctypes.c_void_p]
+    lib.dk_clip_text_hidden_size.restype = ctypes.c_size_t
+    lib.dk_clip_text_has_projection.argtypes = [ctypes.c_void_p]
+    lib.dk_clip_text_has_projection.restype = ctypes.c_int32
+    lib.dk_clip_text_encode_ids.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.dk_clip_text_encode_ids.restype = ctypes.c_int32
+    lib.dk_clip_text_park_to_host.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+    lib.dk_clip_text_park_to_host.restype = ctypes.c_int32
+    lib.dk_clip_text_resume_on_gpu.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.dk_clip_text_resume_on_gpu.restype = ctypes.c_int32
+
+    lib.dk_t5_encoder_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.dk_t5_encoder_create.restype = ctypes.c_void_p
+    lib.dk_t5_encoder_destroy.argtypes = [ctypes.c_void_p]
+    lib.dk_t5_encoder_destroy.restype = None
+    lib.dk_t5_encoder_hidden_size.argtypes = [ctypes.c_void_p]
+    lib.dk_t5_encoder_hidden_size.restype = ctypes.c_size_t
+    lib.dk_t5_encoder_is_umt5.argtypes = [ctypes.c_void_p]
+    lib.dk_t5_encoder_is_umt5.restype = ctypes.c_int32
+    lib.dk_t5_encoder_encode_ids.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.dk_t5_encoder_encode_ids.restype = ctypes.c_int32
+    lib.dk_t5_encoder_park_to_host.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+    lib.dk_t5_encoder_park_to_host.restype = ctypes.c_int32
+    lib.dk_t5_encoder_resume_on_gpu.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.dk_t5_encoder_resume_on_gpu.restype = ctypes.c_int32
+
     _LIB_CACHE = lib
     return lib
 
@@ -3826,4 +3983,358 @@ class DinksterQwen3VlEncoder:
         )
         if rc != 0:
             _raise_last_err(self._lib, "dk_qwen3vl_resume_on_gpu")
+        return int(mapped.value)
+
+
+class DinksterNextDiTEngine:
+    """Native NextDiT (`Z-Image`, `Lumina2`, `OmniGen2`) GPU engine."""
+
+    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
+        self._lib = _get_ffi()
+        self.backend = backend
+        self._handle = self._lib.dk_nextdit_engine_create(
+            backend._handle,
+            str(checkpoint_path).encode("utf-8"),
+        )
+        if not self._handle:
+            _raise_last_err(self._lib, "dk_nextdit_engine_create")
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.dk_nextdit_engine_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def forward(self, x: Any, timesteps: Any, context: Any) -> Any:
+        import torch
+
+        x_c = x.contiguous()
+        t_c = timesteps.detach().to(device="cpu", dtype=torch.float32).contiguous().view(-1)
+        ctx_bf16 = context.to(device=x_c.device, dtype=torch.bfloat16).contiguous()
+        out = torch.empty_like(x_c)
+        stream_ptr = torch.cuda.current_stream(x_c.device).cuda_stream
+        b, c, h, w = x_c.shape
+        b_ctx, s_cap, _ = ctx_bf16.shape
+        rc = self._lib.dk_nextdit_forward_device(
+            self._handle,
+            ctypes.c_void_p(x_c.data_ptr()),
+            b,
+            c,
+            h,
+            w,
+            _torch_dtype_code(x_c.dtype),
+            ctypes.cast(t_c.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            t_c.numel(),
+            ctypes.c_void_p(ctx_bf16.data_ptr()),
+            b_ctx,
+            s_cap,
+            ctypes.c_void_p(out.data_ptr()),
+            _torch_dtype_code(out.dtype),
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_nextdit_forward_device")
+        return out
+
+    def park_to_host(self) -> int:
+        freed = ctypes.c_size_t(0)
+        rc = self._lib.dk_nextdit_park_to_host(self._handle, ctypes.byref(freed))
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_nextdit_park_to_host")
+        return int(freed.value)
+
+    def resume_on_gpu(self, headroom_bytes: int = 0) -> int:
+        mapped = ctypes.c_size_t(0)
+        rc = self._lib.dk_nextdit_resume_on_gpu(self._handle, int(headroom_bytes), ctypes.byref(mapped))
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_nextdit_resume_on_gpu")
+        return int(mapped.value)
+
+
+class DinksterQwenImageEngine:
+    """Native `Qwen-Image` MMDiT GPU engine (`BF16`, `FP8`, `INT8`, `W4A8`, `NVFP4`, `SVDQuant`)."""
+
+    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
+        self._lib = _get_ffi()
+        self.backend = backend
+        self._handle = self._lib.dk_qwen_image_engine_create(
+            backend._handle,
+            str(checkpoint_path).encode("utf-8"),
+        )
+        if not self._handle:
+            _raise_last_err(self._lib, "dk_qwen_image_engine_create")
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.dk_qwen_image_engine_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def forward(self, x: Any, timesteps: Any, context: Any) -> Any:
+        import torch
+
+        squeezed = False
+        if x.ndim == 5 and x.shape[2] == 1:
+            x_4d = x.squeeze(2).contiguous()
+            squeezed = True
+        else:
+            x_4d = x.contiguous()
+        t_c = timesteps.detach().to(device="cpu", dtype=torch.float32).contiguous().view(-1)
+        ctx_bf16 = context.to(device=x_4d.device, dtype=torch.bfloat16).contiguous()
+        out = torch.empty_like(x_4d)
+        stream_ptr = torch.cuda.current_stream(x_4d.device).cuda_stream
+        b, _, h, w = x_4d.shape
+        _, s_txt, _ = ctx_bf16.shape
+        rc = self._lib.dk_qwen_image_forward_device(
+            self._handle,
+            ctypes.c_void_p(x_4d.data_ptr()),
+            _torch_dtype_code(x_4d.dtype),
+            ctypes.cast(t_c.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            t_c.numel(),
+            ctypes.c_void_p(ctx_bf16.data_ptr()),
+            s_txt,
+            ctypes.c_void_p(out.data_ptr()),
+            _torch_dtype_code(out.dtype),
+            b,
+            h,
+            w,
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_qwen_image_forward_device")
+        return out.unsqueeze(2) if squeezed else out
+
+    def park_to_host(self) -> int:
+        freed = ctypes.c_size_t(0)
+        rc = self._lib.dk_qwen_image_park_to_host(self._handle, ctypes.byref(freed))
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_qwen_image_park_to_host")
+        return int(freed.value)
+
+    def resume_on_gpu(self, headroom_bytes: int = 0) -> int:
+        mapped = ctypes.c_size_t(0)
+        rc = self._lib.dk_qwen_image_resume_on_gpu(self._handle, int(headroom_bytes), ctypes.byref(mapped))
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_qwen_image_resume_on_gpu")
+        return int(mapped.value)
+
+
+class DinksterWanVaeEngine:
+    """Native causal 3D `Wan 2.1 VAE` (`z=16`) & `Wan 2.2 VAE` (`z=48, patch_size=2`) GPU encoder/decoder."""
+
+    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
+        self._lib = _get_ffi()
+        self.backend = backend
+        self._handle = self._lib.dk_wan_vae_engine_create(
+            backend._handle,
+            str(checkpoint_path).encode("utf-8"),
+        )
+        if not self._handle:
+            _raise_last_err(self._lib, "dk_wan_vae_engine_create")
+        self.z_dim = int(self._lib.dk_wan_vae_z_dim(self._handle))
+        self.patch_size = int(self._lib.dk_wan_vae_patch_size(self._handle))
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.dk_wan_vae_engine_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def decode(self, z: Any) -> Any:
+        import torch
+
+        z_c = z.contiguous()
+        b, _, t_lat, h_lat, w_lat = z_c.shape
+        t_vid = 1 if t_lat == 1 else 1 + 4 * (t_lat - 1)
+        h_vid = h_lat * 8 * self.patch_size
+        w_vid = w_lat * 8 * self.patch_size
+        out = torch.empty((b, 3, t_vid, h_vid, w_vid), device=z_c.device, dtype=z_c.dtype)
+        stream_ptr = torch.cuda.current_stream(z_c.device).cuda_stream
+        rc = self._lib.dk_wan_vae_decode_device(
+            self._handle,
+            ctypes.c_void_p(z_c.data_ptr()),
+            _torch_dtype_code(z_c.dtype),
+            ctypes.c_void_p(out.data_ptr()),
+            _torch_dtype_code(out.dtype),
+            b,
+            t_lat,
+            h_lat,
+            w_lat,
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_wan_vae_decode_device")
+        return out
+
+    def encode(self, video: Any) -> Any:
+        import torch
+
+        v_c = video.contiguous()
+        b, _, t_vid, h_vid, w_vid = v_c.shape
+        t_lat = 1 + (t_vid - 1) // 4
+        h_lat = h_vid // (8 * self.patch_size)
+        w_lat = w_vid // (8 * self.patch_size)
+        out = torch.empty((b, self.z_dim, t_lat, h_lat, w_lat), device=v_c.device, dtype=v_c.dtype)
+        stream_ptr = torch.cuda.current_stream(v_c.device).cuda_stream
+        rc = self._lib.dk_wan_vae_encode_device(
+            self._handle,
+            ctypes.c_void_p(v_c.data_ptr()),
+            _torch_dtype_code(v_c.dtype),
+            ctypes.c_void_p(out.data_ptr()),
+            _torch_dtype_code(out.dtype),
+            b,
+            t_vid,
+            h_vid,
+            w_vid,
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_wan_vae_encode_device")
+        return out
+
+    def park_to_host(self) -> int:
+        freed = ctypes.c_size_t(0)
+        rc = self._lib.dk_wan_vae_park_to_host(self._handle, ctypes.byref(freed))
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_wan_vae_park_to_host")
+        return int(freed.value)
+
+    def resume_on_gpu(self, headroom_bytes: int = 0) -> int:
+        mapped = ctypes.c_size_t(0)
+        rc = self._lib.dk_wan_vae_resume_on_gpu(self._handle, int(headroom_bytes), ctypes.byref(mapped))
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_wan_vae_resume_on_gpu")
+        return int(mapped.value)
+
+
+class DinksterClipTextEngine:
+    """Native `CLIP-L` / `CLIP-G` GPU text encoder."""
+
+    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
+        self._lib = _get_ffi()
+        self.backend = backend
+        self._handle = self._lib.dk_clip_text_engine_create(
+            backend._handle,
+            str(checkpoint_path).encode("utf-8"),
+        )
+        if not self._handle:
+            _raise_last_err(self._lib, "dk_clip_text_engine_create")
+        self.hidden_size = int(self._lib.dk_clip_text_hidden_size(self._handle))
+        self.has_projection = bool(self._lib.dk_clip_text_has_projection(self._handle))
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.dk_clip_text_engine_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def encode_ids(self, token_ids_2d: Any) -> dict[str, Any]:
+        import torch
+
+        ids = torch.as_tensor(token_ids_2d, dtype=torch.int32).cpu().contiguous()
+        if ids.ndim == 1:
+            ids = ids.unsqueeze(0)
+        b, s = ids.shape
+        final_h = torch.empty((b, s, self.hidden_size), dtype=torch.float32)
+        penult_h = torch.empty((b, s, self.hidden_size), dtype=torch.float32)
+        pooled = torch.empty((b, self.hidden_size), dtype=torch.float32)
+        proj = torch.empty((b, self.hidden_size), dtype=torch.float32) if self.has_projection else None
+        rc = self._lib.dk_clip_text_encode_ids(
+            self._handle,
+            ctypes.cast(ids.data_ptr(), ctypes.POINTER(ctypes.c_uint32)),
+            b,
+            s,
+            ctypes.cast(final_h.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            ctypes.cast(penult_h.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            ctypes.cast(pooled.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            ctypes.cast(proj.data_ptr(), ctypes.POINTER(ctypes.c_float))
+            if proj is not None
+            else ctypes.POINTER(ctypes.c_float)(),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_clip_text_encode_ids")
+        return {
+            "final_hidden": final_h,
+            "penultimate_hidden": penult_h,
+            "pooled": pooled,
+            "projected_pooled": proj,
+        }
+
+    def park_to_host(self) -> int:
+        freed = ctypes.c_size_t(0)
+        rc = self._lib.dk_clip_text_park_to_host(self._handle, ctypes.byref(freed))
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_clip_text_park_to_host")
+        return int(freed.value)
+
+    def resume_on_gpu(self, headroom_bytes: int = 0) -> int:
+        mapped = ctypes.c_size_t(0)
+        rc = self._lib.dk_clip_text_resume_on_gpu(self._handle, int(headroom_bytes), ctypes.byref(mapped))
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_clip_text_resume_on_gpu")
+        return int(mapped.value)
+
+
+class DinksterT5EncoderEngine:
+    """Native `T5-XXL` / `UMT5-XXL` GPU text encoder."""
+
+    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
+        self._lib = _get_ffi()
+        self.backend = backend
+        self._handle = self._lib.dk_t5_encoder_create(
+            backend._handle,
+            str(checkpoint_path).encode("utf-8"),
+        )
+        if not self._handle:
+            _raise_last_err(self._lib, "dk_t5_encoder_create")
+        self.hidden_size = int(self._lib.dk_t5_encoder_hidden_size(self._handle))
+        self.is_umt5 = bool(self._lib.dk_t5_encoder_is_umt5(self._handle))
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.dk_t5_encoder_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def encode_ids(self, token_ids_2d: Any) -> Any:
+        import torch
+
+        ids = torch.as_tensor(token_ids_2d, dtype=torch.int32).cpu().contiguous()
+        if ids.ndim == 1:
+            ids = ids.unsqueeze(0)
+        b, s = ids.shape
+        out = torch.empty((b, s, self.hidden_size), dtype=torch.float32)
+        rc = self._lib.dk_t5_encoder_encode_ids(
+            self._handle,
+            ctypes.cast(ids.data_ptr(), ctypes.POINTER(ctypes.c_uint32)),
+            b,
+            s,
+            ctypes.cast(out.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_t5_encoder_encode_ids")
+        return out
+
+    def park_to_host(self) -> int:
+        freed = ctypes.c_size_t(0)
+        rc = self._lib.dk_t5_encoder_park_to_host(self._handle, ctypes.byref(freed))
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_t5_encoder_park_to_host")
+        return int(freed.value)
+
+    def resume_on_gpu(self, headroom_bytes: int = 0) -> int:
+        mapped = ctypes.c_size_t(0)
+        rc = self._lib.dk_t5_encoder_resume_on_gpu(self._handle, int(headroom_bytes), ctypes.byref(mapped))
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_t5_encoder_resume_on_gpu")
         return int(mapped.value)

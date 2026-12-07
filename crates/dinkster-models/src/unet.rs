@@ -22,7 +22,7 @@ use dinkster_kernels::{
     dk_ad_bfsc_to_bsfc_pe_bf16, dk_ad_bsfc_to_bfsc_bf16, dk_ad_gather_window_bf16,
     dk_add_emb_nhwc_bf16, dk_add_inplace_bf16, dk_avgpool2x_nhwc_bf16, dk_bias_add_residual_bf16,
     dk_concat_last_dim_bf16, dk_fa2_fwd, dk_geglu_bf16, dk_layernorm_adaln_bf16,
-    dk_nchw_to_nhwc_bf16, dk_nhwc_bf16_to_nchw, dk_scale_bf16, dk_silu_bf16,
+    dk_nchw_to_nhwc_bf16, dk_nhwc_bf16_to_nchw, dk_scale_bf16, dk_scaled_add_bf16, dk_silu_bf16,
     dk_upsample2x_nearest_nhwc_bf16, flash_attn_bf16_checked,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
@@ -877,6 +877,10 @@ pub struct ConvUNetEngine {
     animatediff: Option<LoadedAnimateDiff>,
     ad_generation: u64,
 
+    // Zero-copy ControlNet NHWC BF16 device residual slots (`(dev_addr, scale)`)
+    control_middle_slot: Option<(usize, f32)>,
+    control_output_slots: Vec<Option<(usize, f32)>>,
+
     // Scratch & Whole-Model CUDA Graph cache
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
@@ -1276,6 +1280,8 @@ impl ConvUNetEngine {
             cached_l_ctx: 0,
             animatediff: None,
             ad_generation: 0,
+            control_middle_slot: None,
+            control_output_slots: Vec::new(),
             scratch_vmm: None,
             scratch_cap: 0,
             window_vmm: None,
@@ -1429,6 +1435,39 @@ impl ConvUNetEngine {
         self.animatediff = None;
         self.ad_generation += 1;
         self.graphs.clear();
+    }
+
+    /// Attaches zero-copy NHWC `BF16` ControlNet residual slots (`middle` and `output[0..num_input_blocks]`,
+    /// where `output[i]` corresponds to `zero_convs[i]` aligned with `input_blocks[i]`).
+    pub fn set_control_residual_slots(
+        &mut self,
+        middle_slot: Option<(*const c_void, f32)>,
+        output_slots: &[Option<(*const c_void, f32)>],
+    ) {
+        self.control_middle_slot = middle_slot.and_then(|(p, s)| {
+            if p.is_null() || s == 0.0 {
+                None
+            } else {
+                Some((p as usize, s))
+            }
+        });
+        self.control_output_slots = output_slots
+            .iter()
+            .map(|opt| {
+                opt.and_then(|(p, s)| {
+                    if p.is_null() || s == 0.0 {
+                        None
+                    } else {
+                        Some((p as usize, s))
+                    }
+                })
+            })
+            .collect();
+    }
+
+    pub fn clear_control_residual_slots(&mut self) {
+        self.control_middle_slot = None;
+        self.control_output_slots.clear();
     }
 
     /// Attaches a native `AnimateDiff-Evolved` motion module (`.ckpt`, `.pth`, `.pt`, or `.safetensors`)
@@ -3015,8 +3054,30 @@ impl ConvUNetEngine {
             .map(|r| r.c_out)
             .unwrap_or(self.middle_block.resblock1.c_out);
 
+        if let Some((ctrl_mid_addr, ctrl_mid_scale)) = self.control_middle_slot {
+            dk_scaled_add_bf16(
+                mid_cur,
+                ctrl_mid_addr as *const c_void,
+                ctrl_mid_scale,
+                (n * cur_h * cur_w * cur_c) as i64,
+                stream,
+            );
+        }
+
         for ob in &self.output_blocks {
-            let skip_ptr = s_base.add(hs_offsets[ob.skip_idx]) as *const c_void;
+            let skip_mut_ptr = s_base.add(hs_offsets[ob.skip_idx]) as *mut c_void;
+            if let Some(Some((ctrl_out_addr, ctrl_out_scale))) =
+                self.control_output_slots.get(ob.skip_idx)
+            {
+                dk_scaled_add_bf16(
+                    skip_mut_ptr,
+                    *ctrl_out_addr as *const c_void,
+                    *ctrl_out_scale,
+                    (n * cur_h * cur_w * ob.skip_c) as i64,
+                    stream,
+                );
+            }
+            let skip_ptr = skip_mut_ptr as *const c_void;
             dk_concat_last_dim_bf16(
                 mid_cur,
                 cur_c as i32,
@@ -3442,7 +3503,31 @@ impl ConvUNetEngine {
             hook_mask,
         };
 
-        if let Some(graph) = self.graphs.get(&gkey) {
+        let has_control = self.control_middle_slot.is_some()
+            || self.control_output_slots.iter().any(|s| s.is_some());
+
+        if has_control {
+            self.run_core_nhwc_body(
+                s_base,
+                off_in_nhwc,
+                off_out_nhwc,
+                off_t_sin_bf16,
+                off_y_adm_bf16,
+                &hs_offsets,
+                off_work,
+                off_im2col,
+                off_emb_a,
+                off_emb_b,
+                off_hook_mid,
+                n,
+                n_t,
+                h_in,
+                w_in,
+                b_ctx,
+                l_ctx,
+                video_frames,
+            )?;
+        } else if let Some(graph) = self.graphs.get(&gkey) {
             self.backend.launch_graph(graph)?;
         } else {
             // 1st pass: warm cuBLASLt & kernels eagerly, then capture Whole-UNet `CudaGraph`!
@@ -3943,6 +4028,1380 @@ impl ParkableStage for ConvUNetEngine {
         if let Some(ref mut ad) = self.animatediff {
             mapped += resume_vmm_from_mirror(&self.backend, &mut ad.weights_vmm, &ad.weights_mirror)?;
         }
+        self.parked = false;
+        Ok(mapped)
+    }
+}
+
+// ============================================================================
+// Unified ConvUNet ControlNet Runner (`SD1.5`, `SD2.x`, `SDXL`, CompVis & Diffusers)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct UnetControlResidualSlots {
+    pub middle_bf16_ptr: *const c_void,
+    pub middle_shape_nhwc: [usize; 4],
+    pub output_bf16_ptrs: Vec<*const c_void>,
+    pub output_shapes_nhwc: Vec<[usize; 4]>,
+}
+
+impl UnetControlResidualSlots {
+    /// Builds `(middle_slot, output_slots)` ready for `ConvUNetEngine::set_control_residual_slots`
+    /// with uniform `strength`.
+    pub fn to_engine_slots(
+        &self,
+        strength: f32,
+    ) -> (Option<(*const c_void, f32)>, Vec<Option<(*const c_void, f32)>>) {
+        let mid = Some((self.middle_bf16_ptr, strength));
+        let outs = self
+            .output_bf16_ptrs
+            .iter()
+            .map(|&p| Some((p, strength)))
+            .collect();
+        (mid, outs)
+    }
+}
+
+fn pack_diffusers_resblock(
+    st: &SafetensorsFile,
+    prefix: &str,
+    hook_targets: &mut Vec<LayerTargetDesc>,
+    builder: &mut impl BlobSink,
+) -> Result<UnetResBlockSpec> {
+    let in_norm = pack_groupnorm_f32(
+        st,
+        &format!("{prefix}.norm1"),
+        UNET_GN_GROUPS,
+        RESBLOCK_GN_EPS,
+        builder,
+    )?;
+    let in_conv = pack_conv2d_nhwc_bf16(st, &format!("{prefix}.conv1"), builder)?;
+    let hook_in_conv = hook_targets.len();
+    hook_targets.push(LayerTargetDesc::single(
+        format!("{prefix}.conv1"),
+        format!("{prefix}.conv1"),
+        in_conv.kh * in_conv.kw * in_conv.c_in,
+        in_conv.c_out,
+        in_conv.kh * in_conv.kw > 1,
+    ));
+    let emb_proj = pack_dense_mat(st, &format!("{prefix}.time_emb_proj"), builder)?;
+    let hook_emb_proj = hook_targets.len();
+    hook_targets.push(LayerTargetDesc::single(
+        format!("{prefix}.time_emb_proj"),
+        format!("{prefix}.time_emb_proj"),
+        emb_proj.in_features,
+        emb_proj.out_features,
+        false,
+    ));
+    let out_norm = pack_groupnorm_f32(
+        st,
+        &format!("{prefix}.norm2"),
+        UNET_GN_GROUPS,
+        RESBLOCK_GN_EPS,
+        builder,
+    )?;
+    let out_conv = pack_conv2d_nhwc_bf16(st, &format!("{prefix}.conv2"), builder)?;
+    let hook_out_conv = hook_targets.len();
+    hook_targets.push(LayerTargetDesc::single(
+        format!("{prefix}.conv2"),
+        format!("{prefix}.conv2"),
+        out_conv.kh * out_conv.kw * out_conv.c_in,
+        out_conv.c_out,
+        out_conv.kh * out_conv.kw > 1,
+    ));
+    let (skip_conv, hook_skip_conv) = if st.contains(&format!("{prefix}.conv_shortcut.weight")) {
+        let sc = pack_conv2d_nhwc_bf16(st, &format!("{prefix}.conv_shortcut"), builder)?;
+        let hid = hook_targets.len();
+        hook_targets.push(LayerTargetDesc::single(
+            format!("{prefix}.conv_shortcut"),
+            format!("{prefix}.conv_shortcut"),
+            sc.kh * sc.kw * sc.c_in,
+            sc.c_out,
+            sc.kh * sc.kw > 1,
+        ));
+        (Some(sc), Some(hid))
+    } else {
+        (None, None)
+    };
+    let c_in = in_conv.c_in;
+    let c_out = out_conv.c_out;
+    let use_scale_shift_norm = emb_proj.out_features == 2 * c_out;
+    Ok(UnetResBlockSpec {
+        c_in,
+        c_out,
+        use_scale_shift_norm,
+        in_norm,
+        in_conv,
+        hook_in_conv,
+        emb_proj,
+        hook_emb_proj,
+        out_norm,
+        out_conv,
+        hook_out_conv,
+        skip_conv,
+        hook_skip_conv,
+    })
+}
+
+pub struct UnetControlNetEngine {
+    backend: Arc<CudaBackend>,
+    weights_vmm: VmmAllocation,
+    weights_mirror: Option<(PinnedHostBuffer, usize)>,
+    parked: bool,
+    in_channels: usize,
+    hint_channels: usize,
+    model_channels: usize,
+    time_embed_dim: usize,
+    adm_in_channels: Option<usize>,
+    max_context_dim: usize,
+    time_embed_0: DenseMatSpec,
+    time_embed_2: DenseMatSpec,
+    label_emb_0: Option<DenseMatSpec>,
+    label_emb_2: Option<DenseMatSpec>,
+    hint_convs: Vec<(Conv2dNhwcSpec, usize, bool)>, // (conv, stride, apply_silu_after)
+    input_blocks: Vec<InputBlockSpec>,
+    zero_convs: Vec<Conv2dNhwcSpec>,
+    middle_block: MiddleBlockSpec,
+    middle_block_out: Conv2dNhwcSpec,
+    ctx_kv_slots: Vec<usize>,
+    ctx_kv_vmm: Option<VmmAllocation>,
+    ctx_kv_cap: usize,
+    ctx_kv_offsets: Vec<(usize, usize)>,
+    cached_ctx_fingerprint: u64,
+    cached_b_ctx: usize,
+    cached_l_ctx: usize,
+    residuals_vmm: Option<VmmAllocation>,
+    residuals_cap: usize,
+    scratch_vmm: Option<VmmAllocation>,
+    scratch_cap: usize,
+}
+
+impl UnetControlNetEngine {
+    pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
+        let st = SafetensorsFile::open(ckpt_path.as_ref()).with_context(|| {
+            format!("Failed to open UNet ControlNet {:?}", ckpt_path.as_ref())
+        })?;
+        Self::from_archive(backend, &st)
+    }
+
+    pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
+        let is_diffusers = st.contains("controlnet_cond_embedding.conv_in.weight")
+            && st.contains("controlnet_down_blocks.0.weight");
+
+        let mut builder = BlobBuilder::with_capacity(256 << 20);
+        let mut dummy_hooks = Vec::new();
+        let mut ctx_kv_counter = 0usize;
+        let mut max_context_dim = 768usize;
+        let mut ctx_kv_slots = Vec::new();
+
+        let (
+            time_embed_0,
+            time_embed_2,
+            adm_in_channels,
+            label_emb_0,
+            label_emb_2,
+            hint_convs,
+            input_blocks,
+            zero_convs,
+            middle_block,
+            middle_block_out,
+        ) = if is_diffusers {
+            let t0 = pack_dense_mat(st, "time_embedding.linear_1", &mut builder)?;
+            let t2 = pack_dense_mat(st, "time_embedding.linear_2", &mut builder)?;
+            let (adm_c, l0, l2) = if st.contains("add_embedding.linear_1.weight") {
+                let a0 = pack_dense_mat(st, "add_embedding.linear_1", &mut builder)?;
+                let a2 = pack_dense_mat(st, "add_embedding.linear_2", &mut builder)?;
+                (Some(a0.in_features), Some(a0), Some(a2))
+            } else {
+                (None, None, None)
+            };
+
+            let mut hc = Vec::with_capacity(8);
+            hc.push((
+                pack_conv2d_nhwc_bf16(st, "controlnet_cond_embedding.conv_in", &mut builder)?,
+                1,
+                true,
+            ));
+            let mut bi = 0usize;
+            while st.contains(&format!("controlnet_cond_embedding.blocks.{bi}.weight")) {
+                let stride = if bi % 2 == 1 { 2 } else { 1 };
+                hc.push((
+                    pack_conv2d_nhwc_bf16(
+                        st,
+                        &format!("controlnet_cond_embedding.blocks.{bi}"),
+                        &mut builder,
+                    )?,
+                    stride,
+                    true,
+                ));
+                bi += 1;
+            }
+            hc.push((
+                pack_conv2d_nhwc_bf16(st, "controlnet_cond_embedding.conv_out", &mut builder)?,
+                1,
+                false,
+            ));
+
+            let stem = pack_conv2d_nhwc_bf16(st, "conv_in", &mut builder)?;
+            let mut ibs = vec![InputBlockSpec {
+                c_out: stem.c_out,
+                ds_factor: 1,
+                kind: InputBlockKind::ConvStem(stem, 0),
+            }];
+            let mut cur_ds = 1usize;
+            let mut dl = 0usize;
+            while st.contains(&format!("down_blocks.{dl}.resnets.0.conv1.weight")) {
+                let mut ri = 0usize;
+                while st.contains(&format!("down_blocks.{dl}.resnets.{ri}.conv1.weight")) {
+                    let rb_pfx = format!("down_blocks.{dl}.resnets.{ri}");
+                    let rb = pack_diffusers_resblock(st, &rb_pfx, &mut dummy_hooks, &mut builder)?;
+                    let cur_ch = rb.c_out;
+                    let tr_pfx = format!("down_blocks.{dl}.attentions.{ri}");
+                    let tr = if st.contains(&format!("{tr_pfx}.norm.weight")) {
+                        let sp = pack_spatial_transformer(
+                            st,
+                            &tr_pfx,
+                            &tr_pfx,
+                            &tr_pfx,
+                            &mut ctx_kv_counter,
+                            &mut max_context_dim,
+                            &mut dummy_hooks,
+                            &mut builder,
+                        )?;
+                        for b in &sp.blocks {
+                            ctx_kv_slots.push(b.dim);
+                        }
+                        Some(sp)
+                    } else {
+                        None
+                    };
+                    ibs.push(InputBlockSpec {
+                        c_out: cur_ch,
+                        ds_factor: cur_ds,
+                        kind: InputBlockKind::Stage {
+                            resblock: rb,
+                            transformer: tr,
+                            ad_slot: None,
+                        },
+                    });
+                    ri += 1;
+                }
+                let ds_pfx = format!("down_blocks.{dl}.downsamplers.0.conv");
+                if st.contains(&format!("{ds_pfx}.weight")) {
+                    let ds_conv = pack_conv2d_nhwc_bf16(st, &ds_pfx, &mut builder)?;
+                    cur_ds *= 2;
+                    ibs.push(InputBlockSpec {
+                        c_out: ds_conv.c_out,
+                        ds_factor: cur_ds,
+                        kind: InputBlockKind::DownsampleConv(ds_conv, 0),
+                    });
+                }
+                dl += 1;
+            }
+
+            let mut zcs = Vec::with_capacity(ibs.len());
+            for zi in 0..ibs.len() {
+                zcs.push(pack_conv2d_nhwc_bf16(
+                    st,
+                    &format!("controlnet_down_blocks.{zi}"),
+                    &mut builder,
+                )?);
+            }
+
+            let mid_rb1 =
+                pack_diffusers_resblock(st, "mid_block.resnets.0", &mut dummy_hooks, &mut builder)?;
+            let mid_tr = if st.contains("mid_block.attentions.0.norm.weight") {
+                let sp = pack_spatial_transformer(
+                    st,
+                    "mid_block.attentions.0",
+                    "mid_block.attentions.0",
+                    "mid_block.attentions.0",
+                    &mut ctx_kv_counter,
+                    &mut max_context_dim,
+                    &mut dummy_hooks,
+                    &mut builder,
+                )?;
+                for b in &sp.blocks {
+                    ctx_kv_slots.push(b.dim);
+                }
+                Some(sp)
+            } else {
+                None
+            };
+            let mid_rb2 = if st.contains("mid_block.resnets.1.conv1.weight") {
+                Some(pack_diffusers_resblock(
+                    st,
+                    "mid_block.resnets.1",
+                    &mut dummy_hooks,
+                    &mut builder,
+                )?)
+            } else {
+                None
+            };
+            let mid = MiddleBlockSpec {
+                resblock1: mid_rb1,
+                transformer: mid_tr,
+                ad_slot: None,
+                resblock2: mid_rb2,
+            };
+            let mid_out = pack_conv2d_nhwc_bf16(st, "controlnet_mid_block", &mut builder)?;
+            (t0, t2, adm_c, l0, l2, hc, ibs, zcs, mid, mid_out)
+        } else {
+            let pfx = ["control_model.", "model.control_model.", ""]
+                .into_iter()
+                .find(|p| st.contains(&format!("{p}input_blocks.0.0.weight")))
+                .with_context(|| {
+                    format!(
+                        "Could not find ControlNet `input_blocks.0.0.weight` in {}",
+                        st.path().display()
+                    )
+                })?;
+
+            let t0 = pack_dense_mat(st, &format!("{pfx}time_embed.0"), &mut builder)?;
+            let t2 = pack_dense_mat(st, &format!("{pfx}time_embed.2"), &mut builder)?;
+            let (adm_c, l0, l2) = if st.contains(&format!("{pfx}label_emb.0.0.weight")) {
+                let a0 = pack_dense_mat(st, &format!("{pfx}label_emb.0.0"), &mut builder)?;
+                let a2 = pack_dense_mat(st, &format!("{pfx}label_emb.0.2"), &mut builder)?;
+                (Some(a0.in_features), Some(a0), Some(a2))
+            } else {
+                (None, None, None)
+            };
+
+            let mut hc = Vec::with_capacity(8);
+            let hint_indices = [0usize, 2, 4, 6, 8, 10, 12, 14];
+            let hint_strides = [1usize, 1, 2, 1, 2, 1, 2, 1];
+            for (pos, (&hi, &hs)) in hint_indices.iter().zip(hint_strides.iter()).enumerate() {
+                let hk = format!("{pfx}input_hint_block.{hi}");
+                if st.contains(&format!("{hk}.weight")) {
+                    let apply_silu = pos + 1 < hint_indices.len();
+                    hc.push((pack_conv2d_nhwc_bf16(st, &hk, &mut builder)?, hs, apply_silu));
+                }
+            }
+            if hc.is_empty() {
+                bail!("ControlNet missing `input_hint_block` layers");
+            }
+
+            let stem = pack_conv2d_nhwc_bf16(st, &format!("{pfx}input_blocks.0.0"), &mut builder)?;
+            let mut ibs = vec![InputBlockSpec {
+                c_out: stem.c_out,
+                ds_factor: 1,
+                kind: InputBlockKind::ConvStem(stem, 0),
+            }];
+            let mut cur_ds = 1usize;
+            let mut ib_idx = 1usize;
+            while st.contains(&format!("{pfx}zero_convs.{ib_idx}.0.weight")) {
+                if st.contains(&format!("{pfx}input_blocks.{ib_idx}.0.op.weight")) {
+                    let ds_conv = pack_conv2d_nhwc_bf16(
+                        st,
+                        &format!("{pfx}input_blocks.{ib_idx}.0.op"),
+                        &mut builder,
+                    )?;
+                    cur_ds *= 2;
+                    ibs.push(InputBlockSpec {
+                        c_out: ds_conv.c_out,
+                        ds_factor: cur_ds,
+                        kind: InputBlockKind::DownsampleConv(ds_conv, 0),
+                    });
+                } else if st.contains(&format!("{pfx}input_blocks.{ib_idx}.0.in_layers.2.weight")) {
+                    let ldm_rb = format!("input_blocks.{ib_idx}.0");
+                    let rb = pack_unet_resblock(
+                        st,
+                        &format!("{pfx}{ldm_rb}"),
+                        &ldm_rb,
+                        &ldm_rb,
+                        &mut dummy_hooks,
+                        &mut builder,
+                    )?;
+                    let cur_ch = rb.c_out;
+                    let tr = if st.contains(&format!("{pfx}input_blocks.{ib_idx}.1.norm.weight")) {
+                        let ldm_tr = format!("input_blocks.{ib_idx}.1");
+                        let sp = pack_spatial_transformer(
+                            st,
+                            &format!("{pfx}{ldm_tr}"),
+                            &ldm_tr,
+                            &ldm_tr,
+                            &mut ctx_kv_counter,
+                            &mut max_context_dim,
+                            &mut dummy_hooks,
+                            &mut builder,
+                        )?;
+                        for b in &sp.blocks {
+                            ctx_kv_slots.push(b.dim);
+                        }
+                        Some(sp)
+                    } else {
+                        None
+                    };
+                    ibs.push(InputBlockSpec {
+                        c_out: cur_ch,
+                        ds_factor: cur_ds,
+                        kind: InputBlockKind::Stage {
+                            resblock: rb,
+                            transformer: tr,
+                            ad_slot: None,
+                        },
+                    });
+                } else {
+                    let prev_ch = ibs.last().unwrap().c_out;
+                    cur_ds *= 2;
+                    ibs.push(InputBlockSpec {
+                        c_out: prev_ch,
+                        ds_factor: cur_ds,
+                        kind: InputBlockKind::DownsampleAvgPool { channels: prev_ch },
+                    });
+                }
+                ib_idx += 1;
+            }
+
+            let mut zcs = Vec::with_capacity(ibs.len());
+            for zi in 0..ibs.len() {
+                zcs.push(pack_conv2d_nhwc_bf16(
+                    st,
+                    &format!("{pfx}zero_convs.{zi}.0"),
+                    &mut builder,
+                )?);
+            }
+
+            let mid_rb1 = pack_unet_resblock(
+                st,
+                &format!("{pfx}middle_block.0"),
+                "middle_block.0",
+                "middle_block.0",
+                &mut dummy_hooks,
+                &mut builder,
+            )?;
+            let (mid_tr, mid_rb2) = if st.contains(&format!("{pfx}middle_block.1.norm.weight")) {
+                let sp = pack_spatial_transformer(
+                    st,
+                    &format!("{pfx}middle_block.1"),
+                    "middle_block.1",
+                    "middle_block.1",
+                    &mut ctx_kv_counter,
+                    &mut max_context_dim,
+                    &mut dummy_hooks,
+                    &mut builder,
+                )?;
+                for b in &sp.blocks {
+                    ctx_kv_slots.push(b.dim);
+                }
+                let rb2 = if st.contains(&format!("{pfx}middle_block.2.in_layers.2.weight")) {
+                    Some(pack_unet_resblock(
+                        st,
+                        &format!("{pfx}middle_block.2"),
+                        "middle_block.2",
+                        "middle_block.2",
+                        &mut dummy_hooks,
+                        &mut builder,
+                    )?)
+                } else {
+                    None
+                };
+                (Some(sp), rb2)
+            } else if st.contains(&format!("{pfx}middle_block.1.in_layers.2.weight")) {
+                let rb2 = pack_unet_resblock(
+                    st,
+                    &format!("{pfx}middle_block.1"),
+                    "middle_block.1",
+                    "middle_block.1",
+                    &mut dummy_hooks,
+                    &mut builder,
+                )?;
+                (None, Some(rb2))
+            } else {
+                (None, None)
+            };
+            let mid = MiddleBlockSpec {
+                resblock1: mid_rb1,
+                transformer: mid_tr,
+                ad_slot: None,
+                resblock2: mid_rb2,
+            };
+            let mid_out = pack_conv2d_nhwc_bf16(
+                st,
+                &format!("{pfx}middle_block_out.0"),
+                &mut builder,
+            )?;
+            (t0, t2, adm_c, l0, l2, hc, ibs, zcs, mid, mid_out)
+        };
+
+        let in_channels = match &input_blocks[0].kind {
+            InputBlockKind::ConvStem(s, _) => s.c_in,
+            _ => 4,
+        };
+        let hint_channels = hint_convs[0].0.c_in;
+        let model_channels = time_embed_0.in_features;
+        let time_embed_dim = time_embed_0.out_features;
+
+        let blob_vec = builder.finish_vec();
+        let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len().max(4096))?;
+        let chunk_cap = blob_vec.len().min(64 << 20).max(4096);
+        let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
+        let stream = backend.compute_stream();
+        let mut off = 0usize;
+        while off < blob_vec.len() {
+            let take = (blob_vec.len() - off).min(chunk_cap);
+            par_copy_bytes(&mut pinned.as_mut_slice()[..take], &blob_vec[off..off + take]);
+            weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
+            backend.sync_compute()?;
+            off += take;
+        }
+
+        Ok(Self {
+            backend: Arc::clone(backend),
+            weights_vmm,
+            weights_mirror: None,
+            parked: false,
+            in_channels,
+            hint_channels,
+            model_channels,
+            time_embed_dim,
+            adm_in_channels,
+            max_context_dim,
+            time_embed_0,
+            time_embed_2,
+            label_emb_0,
+            label_emb_2,
+            hint_convs,
+            input_blocks,
+            zero_convs,
+            middle_block,
+            middle_block_out,
+            ctx_kv_slots,
+            ctx_kv_vmm: None,
+            ctx_kv_cap: 0,
+            ctx_kv_offsets: Vec::new(),
+            cached_ctx_fingerprint: 0,
+            cached_b_ctx: 0,
+            cached_l_ctx: 0,
+            residuals_vmm: None,
+            residuals_cap: 0,
+            scratch_vmm: None,
+            scratch_cap: 0,
+        })
+    }
+
+    pub fn in_channels(&self) -> usize {
+        self.in_channels
+    }
+
+    pub fn hint_channels(&self) -> usize {
+        self.hint_channels
+    }
+
+    pub fn context_dim(&self) -> usize {
+        self.max_context_dim
+    }
+
+    pub fn adm_in_channels(&self) -> Option<usize> {
+        self.adm_in_channels
+    }
+
+    pub fn num_output_residuals(&self) -> usize {
+        self.zero_convs.len()
+    }
+
+    pub fn mapped_vmm_bytes(&self) -> usize {
+        self.weights_vmm.mapped_bytes()
+            + self.ctx_kv_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self
+                .residuals_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
+            + self
+                .scratch_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
+    }
+
+    unsafe fn ensure_hoisted_context_kv(
+        &mut self,
+        context_bf16_dev: *const c_void,
+        b_ctx: usize,
+        l_ctx: usize,
+        ctx_fingerprint: u64,
+    ) -> Result<()> {
+        if self.cached_ctx_fingerprint == ctx_fingerprint
+            && ctx_fingerprint != 0
+            && self.cached_b_ctx == b_ctx
+            && self.cached_l_ctx == l_ctx
+            && self.ctx_kv_vmm.is_some()
+        {
+            return Ok(());
+        }
+        let align = |x: usize| (x + 255) & !255;
+        let rows = b_ctx * l_ctx;
+        let mut total_bytes = 0usize;
+        let mut offsets = Vec::with_capacity(self.ctx_kv_slots.len());
+        for &dim in &self.ctx_kv_slots {
+            let seg = align(rows * dim * 2);
+            let k_off = total_bytes;
+            let v_off = k_off + seg;
+            total_bytes = v_off + seg;
+            offsets.push((k_off, v_off));
+        }
+        let needed = total_bytes.max(4096);
+        if self.ctx_kv_cap < needed {
+            if self.ctx_kv_vmm.is_some() {
+                self.backend.sync_compute()?;
+            }
+            self.ctx_kv_vmm = None;
+            self.ctx_kv_vmm = Some(VmmAllocation::alloc(&self.backend, needed)?);
+            self.ctx_kv_cap = needed;
+        }
+        let kv_base = self.ctx_kv_vmm.as_ref().unwrap().as_ptr() as *mut u8;
+        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let backend = &self.backend;
+        let project_st = |st_spec: &SpatialTransformerSpec| -> Result<()> {
+            for blk in &st_spec.blocks {
+                let (k_off, v_off) = offsets[blk.ctx_kv_slot];
+                exec_dense_mat_bf16(
+                    backend,
+                    &blk.attn2_k,
+                    w_base,
+                    context_bf16_dev,
+                    kv_base.add(k_off) as *mut c_void,
+                    std::ptr::null(),
+                    0.0,
+                    rows,
+                )?;
+                exec_dense_mat_bf16(
+                    backend,
+                    &blk.attn2_v,
+                    w_base,
+                    context_bf16_dev,
+                    kv_base.add(v_off) as *mut c_void,
+                    std::ptr::null(),
+                    0.0,
+                    rows,
+                )?;
+            }
+            Ok(())
+        };
+        for ib in &self.input_blocks {
+            if let InputBlockKind::Stage {
+                transformer: Some(tr),
+                ..
+            } = &ib.kind
+            {
+                project_st(tr)?;
+            }
+        }
+        if let Some(tr) = &self.middle_block.transformer {
+            project_st(tr)?;
+        }
+        self.ctx_kv_offsets = offsets;
+        self.cached_ctx_fingerprint = ctx_fingerprint;
+        self.cached_b_ctx = b_ctx;
+        self.cached_l_ctx = l_ctx;
+        Ok(())
+    }
+
+    /// Runs the ControlNet on GPU device pointers (`x_dev` NCHW `[N, C, H, W]`, `hint_dev` NCHW `[N_hint, 3, H*8, W*8]`)
+    /// and returns zero-copy device residual pointers ready for `ConvUNetEngine::set_control_residual_slots`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn forward_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        hint_dev: *const c_void,
+        hint_dtype: DType,
+        n_hint: usize,
+        h_hint: usize,
+        w_hint: usize,
+        timesteps_host: &[f32],
+        context_bf16_dev: *const c_void,
+        b_ctx: usize,
+        l_ctx: usize,
+        ctx_fingerprint: u64,
+        y_adm_bf16_dev: *const c_void,
+        n: usize,
+        h_in: usize,
+        w_in: usize,
+    ) -> Result<UnetControlResidualSlots> {
+        if self.parked {
+            self.resume_on_gpu(0)?;
+        }
+        if h_hint != h_in * 8 || w_hint != w_in * 8 {
+            bail!(
+                "UnetControlNetEngine: expected 8x spatial hint {}x{}, got {}x{}",
+                h_in * 8,
+                w_in * 8,
+                h_hint,
+                w_hint
+            );
+        }
+        if n_hint != n && n_hint != 1 {
+            bail!("UnetControlNetEngine: n_hint ({n_hint}) must equal n ({n}) or 1");
+        }
+        self.ensure_hoisted_context_kv(context_bf16_dev, b_ctx, l_ctx, ctx_fingerprint)?;
+
+        let align = |x: usize| (x + 255) & !255;
+        let hw0 = h_in * w_in;
+        let n_t = timesteps_host.len().max(1);
+
+        let mut res_cursor = 0usize;
+        let mut out_res_offs = Vec::with_capacity(self.zero_convs.len());
+        let mut out_shapes = Vec::with_capacity(self.zero_convs.len());
+        let mut sim_h = h_in;
+        let mut sim_w = w_in;
+        let mut max_feat_bytes = align(n * h_hint * w_hint * 32 * 2);
+        let mut max_im2col_bytes = align(
+            (n_hint * h_hint * w_hint * 9 * 16 * 2).min(IM2COL_TILE_CAP_BYTES + 4096),
+        );
+        let mut max_ff_proj_bytes = 4096usize;
+        let mut max_geglu_bytes = 4096usize;
+
+        for (hc, _, _) in &self.hint_convs {
+            let hw_h = h_hint * w_hint;
+            max_feat_bytes = max_feat_bytes.max(align(n_hint * hw_h * hc.c_out.max(hc.c_in) * 2));
+        }
+
+        for (ib, zc) in self.input_blocks.iter().zip(self.zero_convs.iter()) {
+            match &ib.kind {
+                InputBlockKind::ConvStem(stem, _) => {
+                    max_im2col_bytes = max_im2col_bytes.max(align(n * hw0 * 9 * stem.c_in * 2));
+                }
+                InputBlockKind::DownsampleConv(ds, _) => {
+                    let next_h = (sim_h + 1) / 2;
+                    let next_w = (sim_w + 1) / 2;
+                    max_im2col_bytes =
+                        max_im2col_bytes.max(align(n * next_h * next_w * 9 * ds.c_in * 2));
+                    sim_h = next_h;
+                    sim_w = next_w;
+                }
+                InputBlockKind::DownsampleAvgPool { .. } => {
+                    sim_h /= 2;
+                    sim_w /= 2;
+                }
+                InputBlockKind::Stage {
+                    resblock,
+                    transformer,
+                    ..
+                } => {
+                    let hw = sim_h * sim_w;
+                    let c_max = resblock.c_in.max(resblock.c_out);
+                    max_feat_bytes = max_feat_bytes.max(align(n * hw * c_max * 2));
+                    max_im2col_bytes = max_im2col_bytes.max(align(n * hw * 9 * c_max * 2));
+                    if let Some(tr) = transformer {
+                        max_feat_bytes =
+                            max_feat_bytes.max(align(n * hw * tr.inner_dim.max(tr.c_in) * 2));
+                        for blk in &tr.blocks {
+                            max_ff_proj_bytes = max_ff_proj_bytes
+                                .max(align(n * hw * (3 * blk.dim).max(2 * blk.ff_dim) * 2));
+                            max_geglu_bytes =
+                                max_geglu_bytes.max(align(n * hw * blk.dim.max(blk.ff_dim) * 2));
+                        }
+                    }
+                }
+            }
+            let bytes = align(n * sim_h * sim_w * zc.c_out * 2);
+            out_res_offs.push(res_cursor);
+            out_shapes.push([n, sim_h, sim_w, zc.c_out]);
+            res_cursor += bytes;
+            max_feat_bytes = max_feat_bytes.max(bytes);
+        }
+
+        let mid_hw = sim_h * sim_w;
+        let mid_c = self.middle_block_out.c_out;
+        {
+            let c1 = self
+                .middle_block
+                .resblock1
+                .c_in
+                .max(self.middle_block.resblock1.c_out);
+            max_feat_bytes = max_feat_bytes.max(align(n * mid_hw * c1.max(mid_c) * 2));
+            max_im2col_bytes = max_im2col_bytes.max(align(n * mid_hw * 9 * c1.max(mid_c) * 2));
+            if let Some(tr) = &self.middle_block.transformer {
+                for blk in &tr.blocks {
+                    max_ff_proj_bytes = max_ff_proj_bytes
+                        .max(align(n * mid_hw * (3 * blk.dim).max(2 * blk.ff_dim) * 2));
+                    max_geglu_bytes =
+                        max_geglu_bytes.max(align(n * mid_hw * blk.dim.max(blk.ff_dim) * 2));
+                }
+            }
+        }
+        max_im2col_bytes = max_im2col_bytes.min(align(IM2COL_TILE_CAP_BYTES + 4096));
+
+        let mid_res_off = res_cursor;
+        let mid_shape = [n, sim_h, sim_w, mid_c];
+        res_cursor += align(n * mid_hw * mid_c * 2);
+
+        if self.residuals_cap < res_cursor {
+            self.residuals_vmm = None;
+            self.residuals_vmm = Some(VmmAllocation::alloc(&self.backend, res_cursor.max(4096))?);
+            self.residuals_cap = res_cursor.max(4096);
+        }
+
+        let mut sc_cursor = 0usize;
+        let off_in_nhwc = sc_cursor;
+        sc_cursor += align(n * hw0 * self.in_channels * 2);
+        let off_t_sin = sc_cursor;
+        sc_cursor += align(n_t * self.model_channels * 2);
+        let off_emb_a = sc_cursor;
+        sc_cursor += align(n_t * (self.time_embed_dim * 2) * 2);
+        let off_emb_b = sc_cursor;
+        sc_cursor += align(n_t * (self.time_embed_dim * 2) * 2);
+        let off_guided_hint = sc_cursor;
+        sc_cursor += align(n * hw0 * self.model_channels * 2);
+        let mut off_work = [0usize; 6];
+        for slot in off_work.iter_mut().take(4) {
+            *slot = sc_cursor;
+            sc_cursor += max_feat_bytes;
+        }
+        off_work[4] = sc_cursor;
+        sc_cursor += max_ff_proj_bytes;
+        off_work[5] = sc_cursor;
+        sc_cursor += max_geglu_bytes;
+        let off_im2col = sc_cursor;
+        sc_cursor += max_im2col_bytes;
+
+        if self.scratch_cap < sc_cursor {
+            self.scratch_vmm = None;
+            self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, sc_cursor.max(4096))?);
+            self.scratch_cap = sc_cursor.max(4096);
+        }
+
+        let s_base = self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8;
+        let r_base = self.residuals_vmm.as_ref().unwrap().as_ptr() as *mut u8;
+        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let kv_base = self
+            .ctx_kv_vmm
+            .as_ref()
+            .map(|v| v.as_ptr() as *const u8)
+            .unwrap_or(std::ptr::null());
+        let stream = self.backend.compute_stream();
+        let backend = &self.backend;
+
+        let t_sin_host = build_unet_timestep_embedding_bf16(timesteps_host, self.model_channels);
+        self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+            off_t_sin,
+            bytemuck::cast_slice(&t_sin_host),
+            stream,
+        )?;
+
+        let in_code = match x_dtype {
+            DType::BF16 => 1,
+            DType::F16 => 2,
+            _ => 0,
+        };
+        dk_nchw_to_nhwc_bf16(
+            x_dev,
+            s_base.add(off_in_nhwc) as *mut c_void,
+            n as i32,
+            self.in_channels as i32,
+            hw0 as i32,
+            in_code,
+            stream,
+        );
+
+        let work0 = s_base.add(off_work[0]) as *mut c_void;
+        let work1 = s_base.add(off_work[1]) as *mut c_void;
+        let work2 = s_base.add(off_work[2]) as *mut c_void;
+        let work3 = s_base.add(off_work[3]) as *mut c_void;
+        let work4 = s_base.add(off_work[4]) as *mut c_void;
+        let work5 = s_base.add(off_work[5]) as *mut c_void;
+        let im2col = s_base.add(off_im2col) as *mut c_void;
+        let emb_a = s_base.add(off_emb_a) as *mut c_void;
+        let emb_b = s_base.add(off_emb_b) as *mut c_void;
+
+        // 1. `input_hint_block`: NCHW hint -> NHWC `work0`, then 8 Conv2d (+ SiLU) -> `guided_hint` `[n, h_in, w_in, model_channels]`
+        let hint_code = match hint_dtype {
+            DType::BF16 => 1,
+            DType::F16 => 2,
+            _ => 0,
+        };
+        dk_nchw_to_nhwc_bf16(
+            hint_dev,
+            work0,
+            n_hint as i32,
+            self.hint_channels as i32,
+            (h_hint * w_hint) as i32,
+            hint_code,
+            stream,
+        );
+        let mut h_cur = h_hint;
+        let mut w_cur = w_hint;
+        let mut hint_cur = work0;
+        let mut hint_alt = work1;
+        for (idx, (hc, stride, apply_silu)) in self.hint_convs.iter().enumerate() {
+            let next_h = if *stride == 2 { (h_cur + 1) / 2 } else { h_cur };
+            let next_w = if *stride == 2 { (w_cur + 1) / 2 } else { w_cur };
+            let dst = if idx + 1 == self.hint_convs.len() && n_hint == n {
+                s_base.add(off_guided_hint) as *mut c_void
+            } else {
+                hint_alt
+            };
+            exec_conv2d_nhwc_bf16(
+                backend,
+                hc,
+                w_base,
+                hint_cur,
+                im2col,
+                dst,
+                std::ptr::null(),
+                0.0,
+                n_hint,
+                h_cur,
+                w_cur,
+                next_h,
+                next_w,
+                *stride,
+                *stride,
+                1,
+                1,
+            )?;
+            if *apply_silu {
+                dk_silu_bf16(dst, dst, (n_hint * next_h * next_w * hc.c_out) as i64, stream);
+            }
+            h_cur = next_h;
+            w_cur = next_w;
+            if idx + 1 < self.hint_convs.len() {
+                std::mem::swap(&mut hint_cur, &mut hint_alt);
+            } else if n_hint == 1 && n > 1 {
+                let single_bytes = hw0 * self.model_channels * 2;
+                for bi in 0..n {
+                    dinkster_hal::d2d_copy_async(
+                        s_base.add(off_guided_hint + bi * single_bytes) as *mut c_void,
+                        dst,
+                        single_bytes,
+                        stream,
+                    )?;
+                }
+            }
+        }
+
+        // 2. Timestep (+ optional SDXL `label_emb`) -> `silu_emb`
+        exec_dense_mat_bf16(
+            backend,
+            &self.time_embed_0,
+            w_base,
+            s_base.add(off_t_sin) as *const c_void,
+            emb_a,
+            std::ptr::null(),
+            0.0,
+            n_t,
+        )?;
+        dk_silu_bf16(emb_a, emb_a, (n_t * self.time_embed_dim) as i64, stream);
+        exec_dense_mat_bf16(
+            backend,
+            &self.time_embed_2,
+            w_base,
+            emb_a,
+            emb_b,
+            std::ptr::null(),
+            0.0,
+            n_t,
+        )?;
+        if let (Some(l0), Some(l2)) = (&self.label_emb_0, &self.label_emb_2) {
+            if !y_adm_bf16_dev.is_null() {
+                exec_dense_mat_bf16(
+                    backend,
+                    l0,
+                    w_base,
+                    y_adm_bf16_dev,
+                    emb_a,
+                    std::ptr::null(),
+                    0.0,
+                    n_t,
+                )?;
+                dk_silu_bf16(emb_a, emb_a, (n_t * self.time_embed_dim) as i64, stream);
+                exec_dense_mat_bf16(backend, l2, w_base, emb_a, emb_b, emb_b, 1.0, n_t)?;
+            }
+        }
+        dk_silu_bf16(emb_b, emb_a, (n_t * self.time_embed_dim) as i64, stream);
+        let silu_emb = emb_a as *const c_void;
+
+        // 3. `input_blocks` + `guided_hint` (at `id == 0`) + `zero_convs[id]` -> `residuals_vmm[out_res_offs[id]]`
+        let mut feat_cur = work0;
+        let mut feat_alt = work1;
+        let mut cur_h = h_in;
+        let mut cur_w = w_in;
+        for (id, (ib, zc)) in self.input_blocks.iter().zip(self.zero_convs.iter()).enumerate() {
+            let src_ptr = if id == 0 {
+                s_base.add(off_in_nhwc) as *const c_void
+            } else {
+                feat_cur as *const c_void
+            };
+            match &ib.kind {
+                InputBlockKind::ConvStem(stem, _) => {
+                    exec_conv2d_nhwc_bf16(
+                        backend,
+                        stem,
+                        w_base,
+                        src_ptr,
+                        im2col,
+                        feat_cur,
+                        s_base.add(off_guided_hint) as *const c_void,
+                        1.0,
+                        n,
+                        cur_h,
+                        cur_w,
+                        cur_h,
+                        cur_w,
+                        1,
+                        1,
+                        1,
+                        1,
+                    )?;
+                }
+                InputBlockKind::DownsampleConv(ds_conv, _) => {
+                    let next_h = (cur_h + 1) / 2;
+                    let next_w = (cur_w + 1) / 2;
+                    exec_conv2d_nhwc_bf16(
+                        backend,
+                        ds_conv,
+                        w_base,
+                        src_ptr,
+                        im2col,
+                        feat_alt,
+                        std::ptr::null(),
+                        0.0,
+                        n,
+                        cur_h,
+                        cur_w,
+                        next_h,
+                        next_w,
+                        2,
+                        2,
+                        1,
+                        1,
+                    )?;
+                    std::mem::swap(&mut feat_cur, &mut feat_alt);
+                    cur_h = next_h;
+                    cur_w = next_w;
+                }
+                InputBlockKind::DownsampleAvgPool { channels } => {
+                    dk_avgpool2x_nhwc_bf16(
+                        src_ptr,
+                        feat_alt,
+                        n as i32,
+                        cur_h as i32,
+                        cur_w as i32,
+                        *channels as i32,
+                        stream,
+                    );
+                    std::mem::swap(&mut feat_cur, &mut feat_alt);
+                    cur_h /= 2;
+                    cur_w /= 2;
+                }
+                InputBlockKind::Stage {
+                    resblock,
+                    transformer,
+                    ..
+                } => {
+                    ConvUNetEngine::exec_unet_resblock(
+                        backend,
+                        resblock,
+                        w_base,
+                        src_ptr,
+                        silu_emb,
+                        n_t,
+                        emb_b,
+                        work2,
+                        work3,
+                        im2col,
+                        feat_alt,
+                        n,
+                        cur_h,
+                        cur_w,
+                        n,
+                        None,
+                        std::ptr::null_mut(),
+                    )?;
+                    std::mem::swap(&mut feat_cur, &mut feat_alt);
+                    if let Some(tr) = transformer {
+                        ConvUNetEngine::exec_spatial_transformer(
+                            backend,
+                            tr,
+                            w_base,
+                            kv_base,
+                            &self.ctx_kv_offsets,
+                            b_ctx,
+                            l_ctx,
+                            feat_cur,
+                            work2,
+                            work3,
+                            work4,
+                            work5,
+                            feat_alt,
+                            n,
+                            cur_h,
+                            cur_w,
+                            n,
+                            None,
+                            std::ptr::null_mut(),
+                        )?;
+                        std::mem::swap(&mut feat_cur, &mut feat_alt);
+                    }
+                }
+            }
+
+            let zc_dst = r_base.add(out_res_offs[id]) as *mut c_void;
+            exec_conv2d_nhwc_bf16(
+                backend,
+                zc,
+                w_base,
+                feat_cur,
+                std::ptr::null_mut(),
+                zc_dst,
+                std::ptr::null(),
+                0.0,
+                n,
+                cur_h,
+                cur_w,
+                cur_h,
+                cur_w,
+                1,
+                1,
+                0,
+                0,
+            )?;
+        }
+
+        // 4. `middle_block` + `middle_block_out` -> `r_base + mid_res_off`
+        ConvUNetEngine::exec_unet_resblock(
+            backend,
+            &self.middle_block.resblock1,
+            w_base,
+            feat_cur,
+            silu_emb,
+            n_t,
+            emb_b,
+            work2,
+            work3,
+            im2col,
+            feat_alt,
+            n,
+            cur_h,
+            cur_w,
+            n,
+            None,
+            std::ptr::null_mut(),
+        )?;
+        std::mem::swap(&mut feat_cur, &mut feat_alt);
+        if let Some(tr) = &self.middle_block.transformer {
+            ConvUNetEngine::exec_spatial_transformer(
+                backend,
+                tr,
+                w_base,
+                kv_base,
+                &self.ctx_kv_offsets,
+                b_ctx,
+                l_ctx,
+                feat_cur,
+                work2,
+                work3,
+                work4,
+                work5,
+                feat_alt,
+                n,
+                cur_h,
+                cur_w,
+                n,
+                None,
+                std::ptr::null_mut(),
+            )?;
+            std::mem::swap(&mut feat_cur, &mut feat_alt);
+        }
+        if let Some(rb2) = &self.middle_block.resblock2 {
+            ConvUNetEngine::exec_unet_resblock(
+                backend,
+                rb2,
+                w_base,
+                feat_cur,
+                silu_emb,
+                n_t,
+                emb_b,
+                work2,
+                work3,
+                im2col,
+                feat_alt,
+                n,
+                cur_h,
+                cur_w,
+                n,
+                None,
+                std::ptr::null_mut(),
+            )?;
+            std::mem::swap(&mut feat_cur, &mut feat_alt);
+        }
+        let mid_dst = r_base.add(mid_res_off) as *mut c_void;
+        exec_conv2d_nhwc_bf16(
+            backend,
+            &self.middle_block_out,
+            w_base,
+            feat_cur,
+            std::ptr::null_mut(),
+            mid_dst,
+            std::ptr::null(),
+            0.0,
+            n,
+            cur_h,
+            cur_w,
+            cur_h,
+            cur_w,
+            1,
+            1,
+            0,
+            0,
+        )?;
+
+        let output_bf16_ptrs = out_res_offs
+            .iter()
+            .map(|&off| r_base.add(off) as *const c_void)
+            .collect();
+        Ok(UnetControlResidualSlots {
+            middle_bf16_ptr: mid_dst as *const c_void,
+            middle_shape_nhwc: mid_shape,
+            output_bf16_ptrs,
+            output_shapes_nhwc: out_shapes,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_and_run_unet_host_f32(
+        &mut self,
+        unet: &mut ConvUNetEngine,
+        strength: f32,
+        x_nchw_f32: &[f32],
+        hint_nchw_f32: &[f32],
+        n_hint: usize,
+        timesteps: &[f32],
+        context_f32: &[f32],
+        b_ctx: usize,
+        l_ctx: usize,
+        y_adm_f32: Option<&[f32]>,
+        n: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<Vec<f32>> {
+        let stream = self.backend.compute_stream();
+        let x_vmm = VmmAllocation::alloc(&self.backend, (x_nchw_f32.len() * 4).max(4096))?;
+        x_vmm.copy_from_host_async(0, bytemuck::cast_slice(x_nchw_f32), stream)?;
+        let h_vmm = VmmAllocation::alloc(&self.backend, (hint_nchw_f32.len() * 4).max(4096))?;
+        h_vmm.copy_from_host_async(0, bytemuck::cast_slice(hint_nchw_f32), stream)?;
+
+        let mut ctx_bf16 = vec![0u8; context_f32.len() * 2];
+        for (dc, &fv) in ctx_bf16.chunks_exact_mut(2).zip(context_f32.iter()) {
+            dc.copy_from_slice(&bf16::from_f32(fv).to_bits().to_le_bytes());
+        }
+        let ctx_vmm = VmmAllocation::alloc(&self.backend, ctx_bf16.len().max(4096))?;
+        ctx_vmm.copy_from_host_async(0, &ctx_bf16, stream)?;
+
+        let y_vmm_opt = if let Some(yf) = y_adm_f32 {
+            let mut yb = vec![0u8; yf.len() * 2];
+            for (dc, &fv) in yb.chunks_exact_mut(2).zip(yf.iter()) {
+                dc.copy_from_slice(&bf16::from_f32(fv).to_bits().to_le_bytes());
+            }
+            let yv = VmmAllocation::alloc(&self.backend, yb.len().max(4096))?;
+            yv.copy_from_host_async(0, &yb, stream)?;
+            Some(yv)
+        } else {
+            None
+        };
+        let y_ptr = y_vmm_opt
+            .as_ref()
+            .map(|v| v.ptr_offset(0) as *const c_void)
+            .unwrap_or(std::ptr::null());
+
+        let out_elems = n * unet.out_channels() * h * w;
+        let out_vmm = VmmAllocation::alloc(&self.backend, (out_elems * 4).max(4096))?;
+
+        unsafe {
+            let slots = self.forward_device(
+                x_vmm.ptr_offset(0),
+                DType::F32,
+                h_vmm.ptr_offset(0),
+                DType::F32,
+                n_hint,
+                h * 8,
+                w * 8,
+                timesteps,
+                ctx_vmm.ptr_offset(0),
+                b_ctx,
+                l_ctx,
+                0,
+                y_ptr,
+                n,
+                h,
+                w,
+            )?;
+            let (mid_slot, out_slots) = slots.to_engine_slots(strength);
+            unet.set_control_residual_slots(mid_slot, &out_slots);
+            let run_res = unet.forward_device(
+                x_vmm.ptr_offset(0),
+                DType::F32,
+                timesteps,
+                ctx_vmm.ptr_offset(0),
+                b_ctx,
+                l_ctx,
+                0,
+                y_ptr,
+                out_vmm.ptr_offset(0),
+                DType::F32,
+                n,
+                h,
+                w,
+            );
+            unet.clear_control_residual_slots();
+            run_res?;
+        }
+
+        let mut out = vec![0.0f32; out_elems];
+        out_vmm.copy_to_host_async(0, bytemuck::cast_slice_mut(&mut out), stream)?;
+        self.backend.sync_compute()?;
+        Ok(out)
+    }
+
+    pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
+        ExactFootprint::new(
+            "unet_controlnet",
+            self.weights_vmm.len_bytes(),
+            scratch_estimate_bytes.max(self.scratch_cap + self.residuals_cap),
+            Vec::new(),
+        )
+    }
+}
+
+impl ParkableStage for UnetControlNetEngine {
+    fn stage_name(&self) -> &str {
+        "unet_controlnet"
+    }
+
+    fn is_parked(&self) -> bool {
+        self.parked
+    }
+
+    fn park_to_host(&mut self) -> Result<usize> {
+        if self.parked {
+            return Ok(0);
+        }
+        let mut freed = 0usize;
+        if let Some(v) = self.scratch_vmm.take() {
+            freed += v.mapped_bytes();
+        }
+        self.scratch_cap = 0;
+        if let Some(v) = self.residuals_vmm.take() {
+            freed += v.mapped_bytes();
+        }
+        self.residuals_cap = 0;
+        if let Some(v) = self.ctx_kv_vmm.take() {
+            freed += v.mapped_bytes();
+        }
+        self.ctx_kv_cap = 0;
+        self.cached_ctx_fingerprint = 0;
+        freed += park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
+        self.parked = true;
+        Ok(freed)
+    }
+
+    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
+        if !self.parked {
+            return Ok(self.mapped_vmm_bytes());
+        }
+        let mapped = resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
         self.parked = false;
         Ok(mapped)
     }

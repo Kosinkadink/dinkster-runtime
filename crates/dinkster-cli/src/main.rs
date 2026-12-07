@@ -1,5 +1,6 @@
 //! `dinkster-cli`: End-to-End Parity Verifier & 8 GB -> 96 GB VRAM Benchmark Runner for `dinkster-runtime`.
 
+mod bench_models;
 mod bench_stage3;
 mod quantize;
 
@@ -390,6 +391,17 @@ enum Commands {
         models_dir: PathBuf,
         #[arg(long, default_value = "/mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206/scratch_quant")]
         scratch_dir: PathBuf,
+        #[arg(long)]
+        out_json: PathBuf,
+    },
+    /// Runs the full real-checkpoint parity & latency suite across `CLIP-L/G`, `T5-XXL`, `UMT5-XXL`, `NextDiT` (`Z-Image`, `OmniGen2`), `Chroma`, `Qwen-Image FP8`, `Wan VACE`, `Wan 2.1/2.2 3D VAE`, `ControlNet`s, and pure-Rust prompt-to-pixels.
+    BenchModels {
+        #[arg(long, default_value = DEFAULT_MODELS)]
+        models_dir: PathBuf,
+        #[arg(long)]
+        comfy_ref_dir: Option<PathBuf>,
+        #[arg(long)]
+        only: Option<String>,
         #[arg(long)]
         out_json: PathBuf,
     },
@@ -2167,6 +2179,17 @@ fn main() -> Result<()> {
             scratch_dir,
             out_json,
         } => bench_stage3::run_bench_stage3(&models_dir, &scratch_dir, &out_json),
+        Commands::BenchModels {
+            models_dir,
+            comfy_ref_dir,
+            only,
+            out_json,
+        } => bench_models::run_bench_models(
+            &models_dir,
+            comfy_ref_dir.as_deref(),
+            only.as_deref(),
+            &out_json,
+        ),
     }
 }
 

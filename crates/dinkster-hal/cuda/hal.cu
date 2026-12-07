@@ -220,7 +220,7 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
     ctx->nvml_get_mem = nvml_get_mem;
     ctx->nvml_baseline_used = nvml_base;
     ctx->lt_workspace = nullptr;
-    ctx->lt_workspace_bytes = 32ULL << 20;
+    ctx->lt_workspace_bytes = (budget_bytes >= (4ULL << 30)) ? (64ULL << 20) : (32ULL << 20);
     ctx->lt_workspace_mapped = 0;
     ctx->lt_workspace_handle = 0;
 #ifdef _WIN32
@@ -665,15 +665,33 @@ void dk_host_free_huge(void* ptr, size_t mapped_bytes, int is_registered) {
 }
 
 int dk_memcpy_h2d_async(void* dst, const void* src, size_t bytes, void* stream) {
-    return (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess) ? 0 : -1;
+    if (bytes == 0) return 0;
+    cudaError_t err = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, reinterpret_cast<cudaStream_t>(stream));
+    if (err != cudaSuccess) {
+        fprintf(stderr, "[dinkster-hal] dk_memcpy_h2d_async(%zu B) failed: %s (%s)\n", bytes, cudaGetErrorName(err), cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
 }
 
 int dk_memcpy_d2h_async(void* dst, const void* src, size_t bytes, void* stream) {
-    return (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess) ? 0 : -1;
+    if (bytes == 0) return 0;
+    cudaError_t err = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, reinterpret_cast<cudaStream_t>(stream));
+    if (err != cudaSuccess) {
+        fprintf(stderr, "[dinkster-hal] dk_memcpy_d2h_async(%zu B) failed: %s (%s)\n", bytes, cudaGetErrorName(err), cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
 }
 
 int dk_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream) {
-    return (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess) ? 0 : -1;
+    if (bytes == 0 || dst == src) return 0;
+    cudaError_t err = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, reinterpret_cast<cudaStream_t>(stream));
+    if (err != cudaSuccess) {
+        fprintf(stderr, "[dinkster-hal] dk_memcpy_d2d_async(%zu B) failed: %s (%s)\n", bytes, cudaGetErrorName(err), cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
 }
 
 int dk_memcpy_2d_d2d_async(

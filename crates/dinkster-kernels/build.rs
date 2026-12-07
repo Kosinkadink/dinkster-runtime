@@ -45,6 +45,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(dk_no_cuda)");
     println!("cargo:rerun-if-changed=cuda/kernels.cu");
     println!("cargo:rerun-if-changed=cuda/quant4.cu");
+    println!("cargo:rerun-if-changed=cuda/vae3d_dit_te.cu");
     println!("cargo:rerun-if-changed=cuda/ck");
     println!("cargo:rerun-if-changed=cuda/fa2");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
@@ -67,6 +68,7 @@ fn main() {
     let sources: &[(&str, &str)] = &[
         ("kernels", "cuda/kernels.cu"),
         ("quant4", "cuda/quant4.cu"),
+        ("vae3d_dit_te", "cuda/vae3d_dit_te.cu"),
         ("fa2_api", "cuda/fa2/fa2_api.cu"),
         ("fa2_fwd_hdim64", "cuda/fa2/fa2_fwd_hdim64.cu"),
         ("fa2_fwd_hdim96", "cuda/fa2/fa2_fwd_hdim96.cu"),

@@ -1575,6 +1575,199 @@ extern "C" {
         host_weights8: *const f32,
         stream: *mut c_void,
     );
+    pub fn dk_patchify_3d_ex_to_bf16(
+        src: *const c_void,
+        dst_bf16: *mut c_void,
+        b_count: i32,
+        c_in: i32,
+        f_in: i32,
+        h_in: i32,
+        w_in: i32,
+        pt: i32,
+        ph: i32,
+        pw: i32,
+        c_innermost: i32,
+        in_dtype_code: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_negate_inplace_any(dst: *mut c_void, n: i64, dtype_code: i32, stream: *mut c_void);
+    pub fn dk_scaled_add_bf16(
+        dst: *mut c_void,
+        src: *const c_void,
+        scale: f32,
+        n: i64,
+        stream: *mut c_void,
+    );
+    pub fn dk_rms_modulate_bf16(
+        x_bf16: *const c_void,
+        rms_w_bf16: *const c_void,
+        scale_bf16: *const c_void,
+        scale_b_stride: i64,
+        out_bf16: *mut c_void,
+        b_count: i32,
+        s_count: i32,
+        dim: i32,
+        eps: f32,
+        stream: *mut c_void,
+    );
+    pub fn dk_rms_tanh_gated_residual_bf16(
+        x_bf16: *mut c_void,
+        branch_bf16: *const c_void,
+        rms_w_bf16: *const c_void,
+        gate_bf16: *const c_void,
+        gate_b_stride: i64,
+        b_count: i32,
+        s_count: i32,
+        dim: i32,
+        eps: f32,
+        stream: *mut c_void,
+    );
+    pub fn dk_wan_rms_norm_nthwc_bf16(
+        x_bf16: *const c_void,
+        gamma_f32: *const f32,
+        out_bf16: *mut c_void,
+        rows: i64,
+        c: i32,
+        apply_silu: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_wan_causal_im2col_3d_slice_bf16(
+        x_bf16: *const c_void,
+        t_x: i32,
+        cache_bf16: *const c_void,
+        t_cache: i32,
+        col_bf16: *mut c_void,
+        row_offset: i64,
+        row_count: i64,
+        t_pad_zeros: i32,
+        h_in: i32,
+        w_in: i32,
+        c_in: i32,
+        t_out: i32,
+        h_out: i32,
+        w_out: i32,
+        kt: i32,
+        kh: i32,
+        kw: i32,
+        st: i32,
+        sh: i32,
+        sw: i32,
+        pad_h_top: i32,
+        pad_w_left: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_wan_time_upsample2x_interleave_bf16(
+        src_bf16: *const c_void,
+        dst_bf16: *mut c_void,
+        b_count: i32,
+        t_in: i32,
+        hw: i32,
+        c: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_wan_avg_down_3d_bf16(
+        src_bf16: *const c_void,
+        dst_bf16: *mut c_void,
+        b_count: i32,
+        t_in: i32,
+        h_in: i32,
+        w_in: i32,
+        c_in: i32,
+        c_out: i32,
+        factor_t: i32,
+        factor_s: i32,
+        add_to_dst: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_wan_dup_up_3d_bf16(
+        src_bf16: *const c_void,
+        dst_bf16: *mut c_void,
+        b_count: i32,
+        t_in: i32,
+        h_in: i32,
+        w_in: i32,
+        c_in: i32,
+        c_out: i32,
+        factor_t: i32,
+        factor_s: i32,
+        first_chunk: i32,
+        add_to_dst: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_wan_ncthw_to_nthwc_patchify_bf16(
+        src: *const c_void,
+        dst_bf16: *mut c_void,
+        b_count: i32,
+        c_in: i32,
+        t_len: i32,
+        h_in: i32,
+        w_in: i32,
+        patch_size: i32,
+        in_dtype_code: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_wan_nthwc_unpatchify_to_ncthw(
+        src_bf16: *const c_void,
+        dst: *mut c_void,
+        b_count: i32,
+        c_out: i32,
+        t_len: i32,
+        h_p: i32,
+        w_p: i32,
+        patch_size: i32,
+        out_dtype_code: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_quick_gelu_bf16(
+        x_bf16: *const c_void,
+        out_bf16: *mut c_void,
+        n: i64,
+        stream: *mut c_void,
+    );
+    pub fn dk_geglu_split_bf16(
+        wi0_wi1_bf16: *const c_void,
+        out_bf16: *mut c_void,
+        rows: i64,
+        ff_dim: i32,
+        act_mode: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_masked_biased_sdpa_bf16(
+        q_bf16: *const c_void,
+        q_s_stride: i64,
+        k_bf16: *const c_void,
+        k_s_stride: i64,
+        v_bf16: *const c_void,
+        v_s_stride: i64,
+        bias_f32: *const f32,
+        bias_heads: i32,
+        valid_lens_dev: *const i32,
+        out_bf16: *mut c_void,
+        b_count: i32,
+        s_len: i32,
+        heads: i32,
+        head_dim: i32,
+        sm_scale: f32,
+        is_causal: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_t5_rel_pos_bias_f32(
+        rel_table_f32: *const f32,
+        out_bias_f32: *mut f32,
+        s_len: i32,
+        heads: i32,
+        num_buckets: i32,
+        max_distance: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_zero_masked_tail_bf16(
+        x_bf16: *mut c_void,
+        valid_lens_dev: *const i32,
+        b_count: i32,
+        s_len: i32,
+        dim: i32,
+        stream: *mut c_void,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2129,6 +2322,23 @@ mod cpu_stubs {
         dk_quantize_f32_to_nvfp4_hi_first(w_f32: *const f32, per_tensor_scale: f32, q_hi_first_out: *mut u8, scale_unsw_out: *mut u8, n: i64, k: i64, stream: *mut c_void);
         dk_quantize_f32_to_w4a8_convrot256(w_f32: *const f32, codebook16: *const f32, q_w4_out: *mut u8, s_rel_e4m3_out: *mut u8, s_channel_out: *mut f32, w_rot_scratch: *mut f32, n: i64, k: i64, stream: *mut c_void);
         dk_pdd_head_combine_f32(raw_pdd: *const f32, out_f32: *mut f32, rows: i64, pdd_steps: i32, patch_dim: i32, host_weights8: *const f32, stream: *mut c_void);
+        dk_patchify_3d_ex_to_bf16(src: *const c_void, dst_bf16: *mut c_void, b_count: i32, c_in: i32, f_in: i32, h_in: i32, w_in: i32, pt: i32, ph: i32, pw: i32, c_innermost: i32, in_dtype_code: i32, stream: *mut c_void);
+        dk_negate_inplace_any(dst: *mut c_void, n: i64, dtype_code: i32, stream: *mut c_void);
+        dk_scaled_add_bf16(dst: *mut c_void, src: *const c_void, scale: f32, n: i64, stream: *mut c_void);
+        dk_rms_modulate_bf16(x_bf16: *const c_void, rms_w_bf16: *const c_void, scale_bf16: *const c_void, scale_b_stride: i64, out_bf16: *mut c_void, b_count: i32, s_count: i32, dim: i32, eps: f32, stream: *mut c_void);
+        dk_rms_tanh_gated_residual_bf16(x_bf16: *mut c_void, branch_bf16: *const c_void, rms_w_bf16: *const c_void, gate_bf16: *const c_void, gate_b_stride: i64, b_count: i32, s_count: i32, dim: i32, eps: f32, stream: *mut c_void);
+        dk_wan_rms_norm_nthwc_bf16(x_bf16: *const c_void, gamma_f32: *const f32, out_bf16: *mut c_void, rows: i64, c: i32, apply_silu: i32, stream: *mut c_void);
+        dk_wan_causal_im2col_3d_slice_bf16(x_bf16: *const c_void, t_x: i32, cache_bf16: *const c_void, t_cache: i32, col_bf16: *mut c_void, row_offset: i64, row_count: i64, t_pad_zeros: i32, h_in: i32, w_in: i32, c_in: i32, t_out: i32, h_out: i32, w_out: i32, kt: i32, kh: i32, kw: i32, st: i32, sh: i32, sw: i32, pad_h_top: i32, pad_w_left: i32, stream: *mut c_void);
+        dk_wan_time_upsample2x_interleave_bf16(src_bf16: *const c_void, dst_bf16: *mut c_void, b_count: i32, t_in: i32, hw: i32, c: i32, stream: *mut c_void);
+        dk_wan_avg_down_3d_bf16(src_bf16: *const c_void, dst_bf16: *mut c_void, b_count: i32, t_in: i32, h_in: i32, w_in: i32, c_in: i32, c_out: i32, factor_t: i32, factor_s: i32, add_to_dst: i32, stream: *mut c_void);
+        dk_wan_dup_up_3d_bf16(src_bf16: *const c_void, dst_bf16: *mut c_void, b_count: i32, t_in: i32, h_in: i32, w_in: i32, c_in: i32, c_out: i32, factor_t: i32, factor_s: i32, first_chunk: i32, add_to_dst: i32, stream: *mut c_void);
+        dk_wan_ncthw_to_nthwc_patchify_bf16(src: *const c_void, dst_bf16: *mut c_void, b_count: i32, c_in: i32, t_len: i32, h_in: i32, w_in: i32, patch_size: i32, in_dtype_code: i32, stream: *mut c_void);
+        dk_wan_nthwc_unpatchify_to_ncthw(src_bf16: *const c_void, dst: *mut c_void, b_count: i32, c_out: i32, t_len: i32, h_p: i32, w_p: i32, patch_size: i32, out_dtype_code: i32, stream: *mut c_void);
+        dk_quick_gelu_bf16(x_bf16: *const c_void, out_bf16: *mut c_void, n: i64, stream: *mut c_void);
+        dk_geglu_split_bf16(wi0_wi1_bf16: *const c_void, out_bf16: *mut c_void, rows: i64, ff_dim: i32, act_mode: i32, stream: *mut c_void);
+        dk_masked_biased_sdpa_bf16(q_bf16: *const c_void, q_s_stride: i64, k_bf16: *const c_void, k_s_stride: i64, v_bf16: *const c_void, v_s_stride: i64, bias_f32: *const f32, bias_heads: i32, valid_lens_dev: *const i32, out_bf16: *mut c_void, b_count: i32, s_len: i32, heads: i32, head_dim: i32, sm_scale: f32, is_causal: i32, stream: *mut c_void);
+        dk_t5_rel_pos_bias_f32(rel_table_f32: *const f32, out_bias_f32: *mut f32, s_len: i32, heads: i32, num_buckets: i32, max_distance: i32, stream: *mut c_void);
+        dk_zero_masked_tail_bf16(x_bf16: *mut c_void, valid_lens_dev: *const i32, b_count: i32, s_len: i32, dim: i32, stream: *mut c_void);
     }
     pub fn sol_attn_workspace_bytes(_batch: usize, _seq_len: usize, _key_len: usize, _num_heads: usize, _n_tok: usize) -> (usize, usize) {
         (0, 0)

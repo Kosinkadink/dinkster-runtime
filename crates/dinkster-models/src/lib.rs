@@ -7,12 +7,17 @@
 //! - `minimax_audio_vae`: MiniMax H3 32kHz Stereo Audio VAE Decoder (BigVGAN + Fused Kaiser-Sinc SnakeBeta)
 
 pub mod autoencoder_kl;
+pub mod controlnet;
 pub mod flux;
 pub mod llm;
 pub mod ltx2;
 pub mod minimax_audio_vae;
 pub mod minimax_h3;
 pub mod minimax_video_vae;
+pub mod nextdit;
 pub mod qwen3_vl;
+pub mod qwen_image;
+pub mod text_encoders;
 pub mod unet;
 pub mod wan;
+pub mod wan_vae;
