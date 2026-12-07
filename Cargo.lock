@@ -383,6 +383,7 @@ dependencies = [
  "dinkster-kernels",
  "dinkster-nn",
  "dinkster-safetensors",
+ "dinkster-samplers",
  "half",
  "rayon",
  "serde",
@@ -414,6 +415,14 @@ dependencies = [
  "memmap2",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "dinkster-samplers"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dinkster-nn",
 ]
 
 [[package]]

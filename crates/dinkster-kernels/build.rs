@@ -45,6 +45,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(dk_no_cuda)");
     println!("cargo:rerun-if-changed=cuda/kernels.cu");
     println!("cargo:rerun-if-changed=cuda/ck");
+    println!("cargo:rerun-if-changed=cuda/fa2");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUTLASS_INCLUDE_DIR");
@@ -64,6 +65,10 @@ fn main() {
 
     let sources: &[(&str, &str)] = &[
         ("kernels", "cuda/kernels.cu"),
+        ("fa2_api", "cuda/fa2/fa2_api.cu"),
+        ("fa2_fwd_hdim64", "cuda/fa2/fa2_fwd_hdim64.cu"),
+        ("fa2_fwd_hdim128", "cuda/fa2/fa2_fwd_hdim128.cu"),
+        ("fa2_splitkv", "cuda/fa2/fa2_splitkv.cu"),
         ("ck_cutlass_int8", "cuda/ck/ops/cutlass_gemm_int8.cu"),
         ("ck_int8_linear", "cuda/ck/ops/int8_linear.cu"),
         ("ck_quant_qk_int8", "cuda/ck/sage_attention/quant_qk_int8.cu"),
@@ -123,6 +128,7 @@ fn main() {
                     cmd.args(["-Xcompiler", "-fPIC"]);
                 }
                 cmd.arg("-I").arg(&cuda_inc);
+                cmd.arg("-I").arg(Path::new("cuda/fa2"));
                 cmd.arg("-I").arg(Path::new("cuda/ck"));
                 cmd.arg("-I").arg(Path::new("cuda/ck/ops"));
                 cmd.arg("-I").arg(Path::new("cuda/ck/sage_attention"));

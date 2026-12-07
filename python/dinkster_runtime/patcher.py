@@ -133,6 +133,32 @@ def _get_ffi() -> ctypes.CDLL:
     ]
     lib.dk_h3_forward_velocity.restype = ctypes.c_int32
 
+    lib.dk_h3_forward_velocity_device.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_float,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_float)),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+    ]
+    lib.dk_h3_forward_velocity_device.restype = ctypes.c_int32
+
     lib.dk_ltx2_engine_create.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -148,6 +174,13 @@ def _get_ffi() -> ctypes.CDLL:
 
     lib.dk_ltx2_engine_num_resident.argtypes = [ctypes.c_void_p]
     lib.dk_ltx2_engine_num_resident.restype = ctypes.c_size_t
+
+    lib.dk_ltx2_prehoist_sigmas.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+    ]
+    lib.dk_ltx2_prehoist_sigmas.restype = ctypes.c_int32
 
     lib.dk_ltx2_preprocess_text.argtypes = [
         ctypes.c_void_p,
@@ -190,6 +223,56 @@ def _get_ffi() -> ctypes.CDLL:
     ]
     lib.dk_ltx2_forward_velocity.restype = ctypes.c_int32
 
+    lib.dk_ltx2_forward_velocity_device.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+    ]
+    lib.dk_ltx2_forward_velocity_device.restype = ctypes.c_int32
+
+    lib.dk_llm_engine_create.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_float,
+    ]
+    lib.dk_llm_engine_create.restype = ctypes.c_void_p
+
+    lib.dk_llm_engine_destroy.argtypes = [ctypes.c_void_p]
+    lib.dk_llm_engine_destroy.restype = None
+
+    lib.dk_llm_generate.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.c_size_t,
+        ctypes.c_float,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.dk_llm_generate.restype = ctypes.c_int32
+
     _LIB_CACHE = lib
     return lib
 
@@ -198,6 +281,18 @@ def _raise_last_err(lib: ctypes.CDLL, context: str) -> None:
     raw = lib.dk_last_error_message()
     msg = raw.decode("utf-8", errors="replace") if raw else "unknown error"
     raise RuntimeError(f"dinkster-runtime ({context}): {msg}")
+
+
+def _torch_dtype_code(dt: Any) -> int:
+    import torch
+
+    if dt == torch.float32:
+        return 0
+    if dt == torch.float16:
+        return 1
+    if dt == torch.bfloat16:
+        return 2
+    return -1
 
 
 class DinksterBackend:
@@ -259,6 +354,9 @@ class DinksterH3Engine:
         self._prehoist_ts = list(prehoist_ts) if prehoist_ts else None
         self._extra_vmm_headroom_bytes = int(extra_vmm_headroom_bytes)
         self._handle = None
+        self._cached_ctx_entry: tuple[Any, Any, int] | None = None
+        self._cached_tags_entry: tuple[Any, Any] | None = None
+        self._refined_text_cache: tuple[Any, Any] | None = None
 
     def _ensure_loaded(
         self,
@@ -321,9 +419,18 @@ class DinksterH3Engine:
     def refine_text(self, qwen_hidden_torch: Any) -> Any:
         import torch
 
-        t_cpu = qwen_hidden_torch.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        t_bf16 = qwen_hidden_torch.detach().to(device="cpu", dtype=torch.bfloat16)
+        t_cpu = t_bf16.to(dtype=torch.float32).contiguous()
         if t_cpu.ndim == 3:
             t_cpu = t_cpu[0]
+        flat = t_bf16.reshape(-1).view(torch.uint16)
+        n_el = int(flat.numel())
+        head_b = flat[: min(16, n_el)].numpy().tobytes()
+        tail_b = flat[max(0, n_el - 16) :].numpy().tobytes()
+        cache_key = (tuple(t_cpu.shape), head_b, tail_b)
+        if self._refined_text_cache is not None and self._refined_text_cache[0] == cache_key:
+            return self._refined_text_cache[1].to(device=qwen_hidden_torch.device)
+
         text_len = int(t_cpu.shape[0])
         out_u8 = torch.empty((text_len * 5376 * 2,), dtype=torch.uint8, device="cpu")
         if self._handle is None:
@@ -347,8 +454,9 @@ class DinksterH3Engine:
             )
             if rc != 0:
                 _raise_last_err(self._lib, "dk_h3_refine_text")
-        refined = out_u8.view(torch.bfloat16).reshape(1, text_len, 5376)
-        return refined.to(device=qwen_hidden_torch.device)
+        refined_cpu = out_u8.view(torch.bfloat16).reshape(1, text_len, 5376)
+        self._refined_text_cache = (cache_key, refined_cpu)
+        return refined_cpu.to(device=qwen_hidden_torch.device)
 
     def forward_velocity(
         self,
@@ -370,28 +478,31 @@ class DinksterH3Engine:
         vid_dtype = video_x.dtype
         aud_dtype = audio_x.dtype if audio_x is not None else vid_dtype
 
-        ctx_cpu = context_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
-        if ctx_cpu.ndim == 3:
-            ctx_cpu = ctx_cpu[0]
-        text_len = int(ctx_cpu.shape[0])
-        ctx_u8 = ctx_cpu.view(torch.uint8).reshape(-1)
+        ctx_id = (int(context_bf16.data_ptr()), tuple(context_bf16.shape))
+        if self._cached_ctx_entry is not None and self._cached_ctx_entry[0] == ctx_id:
+            _, ctx_u8, text_len = self._cached_ctx_entry
+        else:
+            ctx_cpu = context_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+            if ctx_cpu.ndim == 3:
+                ctx_cpu = ctx_cpu[0]
+            text_len = int(ctx_cpu.shape[0])
+            ctx_u8 = ctx_cpu.view(torch.uint8).reshape(-1)
+            self._cached_ctx_entry = (ctx_id, ctx_u8, text_len)
 
         tags_t = payload.get("text_token_tags")
         if tags_t is not None:
-            tags_cpu = tags_t.detach().to(device="cpu", dtype=torch.int64).reshape(-1).contiguous()
+            t_id = (int(tags_t.data_ptr()), int(tags_t.numel()))
+            if self._cached_tags_entry is not None and self._cached_tags_entry[0] == t_id:
+                tags_cpu = self._cached_tags_entry[1]
+            else:
+                tags_cpu = tags_t.detach().to(device="cpu", dtype=torch.int64).reshape(-1).contiguous()
+                self._cached_tags_entry = (t_id, tags_cpu)
         else:
             tags_cpu = torch.ones((text_len,), dtype=torch.int64, device="cpu")
 
-        vx_cpu = video_x.detach().to(device="cpu", dtype=torch.float32).contiguous()
-        _, _, vid_t, orig_h, orig_w = vx_cpu.shape
-        if audio_x is not None and audio_x.numel() > 0:
-            ax_cpu = audio_x.detach().to(device="cpu", dtype=torch.float32).contiguous()
-            aud_t = int(ax_cpu.shape[-1])
-            ax_ptr = ctypes.cast(ax_cpu.data_ptr(), ctypes.POINTER(ctypes.c_float))
-        else:
-            ax_cpu = None
-            aud_t = 0
-            ax_ptr = ctypes.POINTER(ctypes.c_float)()
+        _, _, vid_t, orig_h, orig_w = video_x.shape
+        has_audio = audio_x is not None and audio_x.numel() > 0
+        aud_t = int(audio_x.shape[-1]) if has_audio else 0
 
         # Gather conditioning tensor buffers without copying into JSON
         held_tensors: list[Any] = []
@@ -478,14 +589,6 @@ class DinksterH3Engine:
             c_ptrs = ctypes.POINTER(ctypes.POINTER(ctypes.c_float))()
             c_lens = ctypes.POINTER(ctypes.c_size_t)()
 
-        out_v = torch.empty_like(vx_cpu)
-        out_a = torch.empty_like(ax_cpu) if ax_cpu is not None else None
-        out_a_ptr = (
-            ctypes.cast(out_a.data_ptr(), ctypes.POINTER(ctypes.c_float))
-            if out_a is not None
-            else ctypes.POINTER(ctypes.c_float)()
-        )
-
         cond_b = json.dumps(cond_meta).encode("utf-8")
         attn_b = json.dumps(attn_meta).encode("utf-8")
         win_b = json.dumps(window_meta).encode("utf-8") if window_meta else None
@@ -498,6 +601,68 @@ class DinksterH3Engine:
             req_t_slots=max(8, 4 + 2 * (len(kf_descs) + len(ref_descs))),
             window_meta=window_meta,
             vid_t=int(vid_t),
+        )
+
+        # Zero-Copy GPU Device-Pointer fast path whenever `video_x` is on CUDA and non-windowed!
+        dt_code = _torch_dtype_code(vid_dtype)
+        if video_x.is_cuda and window_meta is None and dt_code >= 0:
+            vx_dev = video_x.detach().contiguous()
+            out_v_dev = torch.empty_like(vx_dev)
+            if has_audio:
+                ax_dev = audio_x.detach().to(device=dev, dtype=vid_dtype).contiguous()
+                out_a_dev = torch.empty_like(ax_dev)
+                ax_dev_ptr = ctypes.c_void_p(ax_dev.data_ptr())
+                out_a_dev_ptr = ctypes.c_void_p(out_a_dev.data_ptr())
+            else:
+                out_a_dev = None
+                ax_dev_ptr = ctypes.c_void_p(0)
+                out_a_dev_ptr = ctypes.c_void_p(0)
+            stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+
+            rc = self._lib.dk_h3_forward_velocity_device(
+                self._handle,
+                ctypes.cast(ctx_u8.data_ptr(), ctypes.POINTER(ctypes.c_uint8)),
+                int(ctx_u8.numel()),
+                ctypes.cast(tags_cpu.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
+                text_len,
+                ctypes.c_void_p(vx_dev.data_ptr()),
+                ax_dev_ptr,
+                int(dt_code),
+                int(vid_t),
+                int(orig_h),
+                int(orig_w),
+                int(aud_t),
+                float(sigma),
+                cond_b,
+                c_ptrs,
+                c_lens,
+                num_bufs,
+                attn_b,
+                ctypes.c_void_p(out_v_dev.data_ptr()),
+                out_a_dev_ptr,
+                int(dt_code),
+                stream_ptr,
+            )
+            if rc != 0:
+                _raise_last_err(self._lib, "dk_h3_forward_velocity_device")
+            if out_a_dev is not None:
+                return [out_v_dev, out_a_dev.to(dtype=aud_dtype) if aud_dtype != vid_dtype else out_a_dev]
+            return [out_v_dev]
+
+        vx_cpu = video_x.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        if has_audio:
+            ax_cpu = audio_x.detach().to(device="cpu", dtype=torch.float32).contiguous()
+            ax_ptr = ctypes.cast(ax_cpu.data_ptr(), ctypes.POINTER(ctypes.c_float))
+        else:
+            ax_cpu = None
+            ax_ptr = ctypes.POINTER(ctypes.c_float)()
+
+        out_v = torch.empty_like(vx_cpu)
+        out_a = torch.empty_like(ax_cpu) if ax_cpu is not None else None
+        out_a_ptr = (
+            ctypes.cast(out_a.data_ptr(), ctypes.POINTER(ctypes.c_float))
+            if out_a is not None
+            else ctypes.POINTER(ctypes.c_float)()
         )
 
         rc = self._lib.dk_h3_forward_velocity(
@@ -553,9 +718,26 @@ class DinksterLtx2Engine:
         self._init_ctx_tok = int(init_ctx_tok)
         self._attn_meta = dict(attn_meta or {})
         self._handle = None
+        self._cached_ctx_entry: tuple[Any, Any, Any, int] | None = None
+        self._preproc_text_cache: tuple[Any, Any] | None = None
+        self._pending_sigmas: list[float] | None = None
+
+    def prehoist_sigmas(self, sigmas: list[float]) -> None:
+        self._pending_sigmas = [float(s) for s in sigmas if float(s) > 0.0]
+        if self._handle is not None and self._pending_sigmas:
+            arr_t = ctypes.c_float * len(self._pending_sigmas)
+            s_arr = arr_t(*self._pending_sigmas)
+            self._lib.dk_ltx2_prehoist_sigmas(
+                self._handle,
+                ctypes.cast(s_arr, ctypes.POINTER(ctypes.c_float)),
+                len(self._pending_sigmas),
+            )
+            self._pending_sigmas = None
 
     def _ensure_loaded(self, req_v_tok: int = 0, req_a_tok: int = 0, req_ctx_tok: int = 0) -> None:
         if self._handle is not None:
+            if self._pending_sigmas:
+                self.prehoist_sigmas(self._pending_sigmas)
             return
         attn_b = json.dumps(self._attn_meta).encode("utf-8")
         self._handle = self._lib.dk_ltx2_engine_create(
@@ -568,6 +750,8 @@ class DinksterLtx2Engine:
         )
         if not self._handle:
             _raise_last_err(self._lib, "dk_ltx2_engine_create")
+        if self._pending_sigmas:
+            self.prehoist_sigmas(self._pending_sigmas)
 
     def close(self) -> None:
         if getattr(self, "_handle", None):
@@ -590,6 +774,14 @@ class DinksterLtx2Engine:
         c_cpu = context_torch.detach().to(device="cpu", dtype=torch.float32).contiguous()
         if c_cpu.ndim == 3:
             c_cpu = c_cpu[0]
+        flat = c_cpu.reshape(-1)
+        n_el = int(flat.numel())
+        head_b = flat[: min(16, n_el)].numpy().tobytes()
+        tail_b = flat[max(0, n_el - 16) :].numpy().tobytes()
+        cache_key = (tuple(c_cpu.shape), head_b, tail_b)
+        if self._preproc_text_cache is not None and self._preproc_text_cache[0] == cache_key:
+            return self._preproc_text_cache[1].to(device=context_torch.device)
+
         t_in = int(c_cpu.shape[0])
         s_conn = math.ceil(max(1024, t_in) / 128) * 128
         out_v_u8 = torch.empty((s_conn * 4096 * 2,), dtype=torch.uint8, device="cpu")
@@ -620,7 +812,9 @@ class DinksterLtx2Engine:
                 _raise_last_err(self._lib, "dk_ltx2_preprocess_text")
         v_bf16 = out_v_u8.view(torch.bfloat16).reshape(1, s_conn, 4096)
         a_bf16 = out_a_u8.view(torch.bfloat16).reshape(1, s_conn, 2048)
-        return torch.cat((v_bf16, a_bf16), dim=-1).to(device=context_torch.device)
+        cat_cpu = torch.cat((v_bf16, a_bf16), dim=-1)
+        self._preproc_text_cache = (cache_key, cat_cpu)
+        return cat_cpu.to(device=context_torch.device)
 
     def forward_velocity(
         self,
@@ -638,23 +832,78 @@ class DinksterLtx2Engine:
         vid_dtype = video_x.dtype
         aud_dtype = audio_x.dtype if audio_x is not None else vid_dtype
 
-        ctx_cpu = context_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
-        if ctx_cpu.ndim == 3:
-            ctx_cpu = ctx_cpu[0]
-        ctx_tok = int(ctx_cpu.shape[0])
-        v_ctx_u8 = ctx_cpu[:, :4096].contiguous().view(torch.uint8).reshape(-1)
-        a_ctx_u8 = ctx_cpu[:, 4096:6144].contiguous().view(torch.uint8).reshape(-1)
+        ctx_id = (int(context_bf16.data_ptr()), tuple(context_bf16.shape))
+        if self._cached_ctx_entry is not None and self._cached_ctx_entry[0] == ctx_id:
+            _, v_ctx_u8, a_ctx_u8, ctx_tok = self._cached_ctx_entry
+        else:
+            ctx_cpu = context_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+            if ctx_cpu.ndim == 3:
+                ctx_cpu = ctx_cpu[0]
+            ctx_tok = int(ctx_cpu.shape[0])
+            v_ctx_u8 = ctx_cpu[:, :4096].contiguous().view(torch.uint8).reshape(-1)
+            a_ctx_u8 = ctx_cpu[:, 4096:6144].contiguous().view(torch.uint8).reshape(-1)
+            self._cached_ctx_entry = (ctx_id, v_ctx_u8, a_ctx_u8, ctx_tok)
+
+        _, _, vid_f, vid_h, vid_w = video_x.shape
+        has_audio = audio_x is not None and audio_x.numel() > 0
+        aud_t = int(audio_x.shape[2]) if has_audio else 0
+
+        attn_b = json.dumps(attn_meta).encode("utf-8")
+        self._ensure_loaded(
+            req_v_tok=int(vid_f * vid_h * vid_w),
+            req_a_tok=int(aud_t),
+            req_ctx_tok=int(ctx_tok),
+        )
+
+        # Zero-Copy GPU Device-Pointer fast path!
+        dt_code = _torch_dtype_code(vid_dtype)
+        if video_x.is_cuda and dt_code >= 0:
+            vx_dev = video_x.detach().contiguous()
+            out_v_dev = torch.empty_like(vx_dev)
+            if has_audio:
+                ax_dev = audio_x.detach().to(device=dev, dtype=vid_dtype).contiguous()
+                out_a_dev = torch.empty_like(ax_dev)
+                ax_dev_ptr = ctypes.c_void_p(ax_dev.data_ptr())
+                out_a_dev_ptr = ctypes.c_void_p(out_a_dev.data_ptr())
+            else:
+                out_a_dev = None
+                ax_dev_ptr = ctypes.c_void_p(0)
+                out_a_dev_ptr = ctypes.c_void_p(0)
+            stream_ptr = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+
+            rc = self._lib.dk_ltx2_forward_velocity_device(
+                self._handle,
+                ctypes.cast(v_ctx_u8.data_ptr(), ctypes.POINTER(ctypes.c_uint8)),
+                ctypes.cast(a_ctx_u8.data_ptr(), ctypes.POINTER(ctypes.c_uint8)),
+                ctx_tok,
+                ctypes.c_void_p(vx_dev.data_ptr()),
+                ax_dev_ptr,
+                int(dt_code),
+                int(vid_f),
+                int(vid_h),
+                int(vid_w),
+                int(aud_t),
+                float(v_sigma),
+                float(a_sigma),
+                float(frame_rate),
+                attn_b,
+                ctypes.c_void_p(out_v_dev.data_ptr()),
+                out_a_dev_ptr,
+                int(dt_code),
+                stream_ptr,
+            )
+            if rc != 0:
+                _raise_last_err(self._lib, "dk_ltx2_forward_velocity_device")
+            if out_a_dev is not None:
+                return [out_v_dev, out_a_dev.to(dtype=aud_dtype) if aud_dtype != vid_dtype else out_a_dev]
+            return out_v_dev
 
         vx_cpu = video_x.detach().to(device="cpu", dtype=torch.float32).contiguous()
-        _, _, vid_f, vid_h, vid_w = vx_cpu.shape
-
-        if audio_x is not None and audio_x.numel() > 0:
+        if has_audio:
             ax_cpu = audio_x.detach().to(device="cpu", dtype=torch.float32).contiguous()
-            aud_t = int(ax_cpu.shape[2])
             ax_ptr = ctypes.cast(ax_cpu.data_ptr(), ctypes.POINTER(ctypes.c_float))
         else:
             ax_cpu = None
-            aud_t = 0
             ax_ptr = ctypes.POINTER(ctypes.c_float)()
 
         out_v = torch.empty_like(vx_cpu)
@@ -663,12 +912,6 @@ class DinksterLtx2Engine:
             ctypes.cast(out_a.data_ptr(), ctypes.POINTER(ctypes.c_float))
             if out_a is not None
             else ctypes.POINTER(ctypes.c_float)()
-        )
-        attn_b = json.dumps(attn_meta).encode("utf-8")
-        self._ensure_loaded(
-            req_v_tok=int(vid_f * vid_h * vid_w),
-            req_a_tok=int(aud_t),
-            req_ctx_tok=int(ctx_tok),
         )
 
         rc = self._lib.dk_ltx2_forward_velocity(
@@ -696,6 +939,81 @@ class DinksterLtx2Engine:
         if out_a is not None:
             return [res_v, out_a.to(device=dev, dtype=aud_dtype)]
         return res_v
+
+
+class DinksterLlmEngine:
+    """SOTA Autoregressive LLM / VLM Decode Engine wrapping `Qwen3LlmModel` over C-ABI."""
+
+    def __init__(
+        self,
+        backend: DinksterBackend,
+        checkpoint_path: str | Path,
+        max_seq_len: int = 2048,
+        max_prefill_len: int = 1024,
+        rope_theta_override: float = 0.0,
+    ) -> None:
+        self._lib = _get_ffi()
+        self.backend = backend
+        self._ckpt_b = str(checkpoint_path).encode("utf-8")
+        self._handle = self._lib.dk_llm_engine_create(
+            self.backend._handle,
+            self._ckpt_b,
+            int(max_seq_len),
+            int(max_prefill_len),
+            float(rope_theta_override),
+        )
+        if not self._handle:
+            _raise_last_err(self._lib, "dk_llm_engine_create")
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.dk_llm_engine_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def generate(
+        self,
+        prompt_ids: list[int],
+        *,
+        max_new_tokens: int = 256,
+        do_sample: bool = False,
+        temperature: float = 1.0,
+        top_k: int = 50,
+        top_p: float = 0.9,
+        seed: int = 42,
+    ) -> tuple[list[int], dict[str, Any]]:
+        p_len = len(prompt_ids)
+        p_arr = (ctypes.c_int32 * p_len)(*(int(x) for x in prompt_ids))
+        out_arr = (ctypes.c_int32 * max_new_tokens)()
+        m_arr = (ctypes.c_double * 8)()
+        rc = self._lib.dk_llm_generate(
+            self._handle,
+            ctypes.cast(p_arr, ctypes.POINTER(ctypes.c_int32)),
+            p_len,
+            int(max_new_tokens),
+            1 if do_sample else 0,
+            float(temperature),
+            int(top_k),
+            float(top_p),
+            int(seed),
+            ctypes.cast(out_arr, ctypes.POINTER(ctypes.c_int32)),
+            ctypes.cast(m_arr, ctypes.POINTER(ctypes.c_double)),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_llm_generate")
+        metrics = {
+            "load_s": float(m_arr[0]),
+            "prefill_ms": float(m_arr[1]),
+            "decode_ms": float(m_arr[2]),
+            "prefill_tok_per_s": float(m_arr[3]),
+            "decode_tok_per_s": float(m_arr[4]),
+            "decode_ms_per_tok": float(m_arr[5]),
+            "effective_gb_per_s": float(m_arr[6]),
+            "whole_model_cuda_graph": bool(m_arr[7] > 0.5),
+        }
+        return [int(out_arr[i]) for i in range(max_new_tokens)], metrics
 
 
 class _RustWindowFusedContextHandler:
@@ -870,6 +1188,79 @@ def patch_dinkster_model(
         aux_models += model.get_nested_additional_models()
         if aux_models:
             mm.load_models_gpu(aux_models, memory_required=inf_mem)
+
+        # Pre-refine / pre-connect text conditioning BEFORE loading all DiT blocks into VMM so transient
+        # connector/refiner VMM buffers (1.0-1.6 GiB) run when VMM usage is 0 MiB and never collide with
+        # full 50/50 or 48/48 DiT block residency under a 24 GiB budget!
+        if isinstance(conds, dict):
+            for cond_list in conds.values():
+                if not isinstance(cond_list, (list, tuple)):
+                    continue
+                for c_item in cond_list:
+                    if not isinstance(c_item, dict):
+                        continue
+                    ca_t = c_item.get("cross_attn")
+                    if ca_t is None and "model_conds" in c_item:
+                        mc_ca = c_item["model_conds"].get("c_crossattn")
+                        if mc_ca is not None:
+                            ca_t = getattr(mc_ca, "cond", None)
+                    if ca_t is None or not hasattr(ca_t, "shape"):
+                        continue
+                    if is_ltx2:
+                        unproc = bool(c_item.get("unprocessed_ltxav_embeds", False))
+                        if unproc or ca_t.shape[-1] not in (
+                            diff_model.cross_attention_dim + diff_model.audio_cross_attention_dim,
+                            diff_model.caption_channels * 2,
+                        ):
+                            engine.preprocess_text(ca_t)
+                    else:
+                        if ca_t.shape[-1] != diff_model.hidden_size:
+                            engine.refine_text(ca_t)
+
+        # Preload VMM weights right after text pre-refinement when `budget_gib` has headroom for both
+        # (matching PyTorch's `mm.load_models_gpu` inside `prepare_sampling`). For MiniMax H3 at <= 25 GiB,
+        # deferring `_ensure_loaded` until right after `process_conds` (`dk_h3_refine_text_standalone`)
+        # lets the 1 GiB refiner run & free its VMM pages before all 50/50 DiT blocks (23.72 GiB) map into VMM!
+        if owned_backend.budget_gib >= (12.0 if is_ltx2 else 26.0):
+            raw_shapes = getattr(noise_shape, "tensors", None)
+            if raw_shapes is not None and len(raw_shapes) >= 1:
+                s0 = raw_shapes[0]
+                v_sh = tuple(s0.shape) if hasattr(s0, "shape") else tuple(s0)
+                s1 = raw_shapes[1] if len(raw_shapes) > 1 else None
+                a_sh = (tuple(s1.shape) if hasattr(s1, "shape") else tuple(s1)) if s1 is not None else ()
+            elif isinstance(noise_shape, (tuple, list)):
+                v_sh = tuple(noise_shape)
+                a_sh = ()
+            else:
+                v_sh = ()
+                a_sh = ()
+
+            if is_ltx2:
+                v_tok = int(v_sh[2] * v_sh[3] * v_sh[4]) if len(v_sh) >= 5 else 4320
+                a_tok = int(a_sh[2]) if len(a_sh) >= 3 else 128
+                engine._ensure_loaded(req_v_tok=v_tok, req_a_tok=a_tok, req_ctx_tok=1024)
+            else:
+                vt = int(v_sh[2]) if len(v_sh) >= 5 else 31
+                oh = int(v_sh[3]) if len(v_sh) >= 5 else 45
+                ow = int(v_sh[4]) if len(v_sh) >= 5 else 80
+                at = int(a_sh[-1]) if len(a_sh) >= 1 else 250
+                wm = None
+                cur_ch = m_opts.get("context_handler")
+                if cur_ch is not None and hasattr(cur_ch, "context_length"):
+                    wm = {
+                        "context_length": int(cur_ch.context_length),
+                        "context_overlap": int(cur_ch.context_overlap),
+                    }
+                eff_t = min(vt, wm["context_length"] + 1) if wm else vt
+                est_s = ((eff_t * ((oh + 1) // 2) * ((ow + 1) // 2) + at + 8192 + 127) // 128) * 128
+                engine._ensure_loaded(
+                    req_s_len=est_s,
+                    req_embed_rows=est_s,
+                    req_t_slots=12,
+                    window_meta=wm,
+                    vid_t=vt,
+                )
+
         return model.model, conds, aux_models
 
     def _diffusion_model_wrapper(
@@ -966,6 +1357,27 @@ def patch_dinkster_model(
             a_sigma=a_sigma,
             frame_rate=float(frame_rate),
             attn_meta=attn_meta,
+        )
+
+    if is_ltx2:
+        def _ltx2_outer_sample_wrapper(
+            executor: Any,
+            noise: Any,
+            latent_image: Any,
+            sampler: Any,
+            sigmas: Any,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            if sigmas is not None and hasattr(sigmas, "detach"):
+                s_list = [float(x) for x in sigmas.detach().cpu().reshape(-1).tolist() if float(x) > 0.0]
+                engine.prehoist_sigmas(s_list)
+            return executor(noise, latent_image, sampler, sigmas, *args, **kwargs)
+
+        patched.add_wrapper_with_key(
+            pe.WrappersMP.OUTER_SAMPLE,
+            "dinkster_runtime_outer_sample",
+            _ltx2_outer_sample_wrapper,
         )
 
     patched.add_wrapper_with_key(

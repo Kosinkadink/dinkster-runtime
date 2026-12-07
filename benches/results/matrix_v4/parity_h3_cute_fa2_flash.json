@@ -1,0 +1,98 @@
+{
+  "attn_mode": "flash",
+  "cache_mode": "none",
+  "cache_stats": null,
+  "clip_variant": "int8",
+  "dit_variant": "pruned_int8",
+  "end_to_end_chained": {
+    "decoded_audio_waveform": {
+      "cosine_sim": 0.8930681863715425,
+      "max_abs_diff": 0.69692812114954,
+      "mean_abs_diff": 0.07728064469911076,
+      "psnr_01_db": 19.3216641628557,
+      "sqnr_db": 6.272833013187715
+    },
+    "decoded_video_frames": {
+      "cosine_sim": 0.8984761683849106,
+      "max_abs_diff": 0.9928183555603027,
+      "mean_abs_diff": 0.0956768809453085,
+      "psnr_01_db": 15.569953412291808,
+      "sqnr_db": 7.018080863865257
+    },
+    "final_audio_latent": {
+      "cosine_sim": 0.955960408397976,
+      "max_abs_diff": 1.160683512687683,
+      "mean_abs_diff": 0.130550476521196,
+      "psnr_01_db": 14.929182695920808,
+      "sqnr_db": 10.397697907015944
+    },
+    "final_video_latent": {
+      "cosine_sim": 0.8100376230279549,
+      "max_abs_diff": 5.155463695526123,
+      "mean_abs_diff": 0.42384492299678295,
+      "psnr_01_db": 4.491240799365835,
+      "sqnr_db": 4.228422402944924
+    }
+  },
+  "isolated_audio_vae_fp32": {
+    "cosine_sim": 0.9999998207585993,
+    "max_abs_diff": 0.002103269100189209,
+    "mean_abs_diff": 0.00008850853387256721,
+    "psnr_01_db": 77.49557671825201,
+    "sqnr_db": 64.44674556858403
+  },
+  "isolated_dit": {
+    "final_audio_latent": {
+      "cosine_sim": 0.9662225545946439,
+      "max_abs_diff": 1.0039359405636787,
+      "mean_abs_diff": 0.10853344739429772,
+      "psnr_01_db": 16.19318983513046,
+      "sqnr_db": 11.661705046225592
+    },
+    "final_video_latent": {
+      "cosine_sim": 0.720503331794486,
+      "max_abs_diff": 6.873487949371338,
+      "mean_abs_diff": 0.5357153284166124,
+      "psnr_01_db": 2.7950458439077175,
+      "sqnr_db": 2.532227447486805
+    },
+    "sigmas": {
+      "cosine_sim": 1.0,
+      "max_abs_diff": 0.0,
+      "mean_abs_diff": 0.0,
+      "psnr_01_db": 999.0,
+      "sqnr_db": 999.0
+    },
+    "step0_denoised_audio": {
+      "cosine_sim": 0.9966803814915977,
+      "max_abs_diff": 0.41762232780456543,
+      "mean_abs_diff": 0.06506347300651263,
+      "psnr_01_db": 21.17168646874047,
+      "sqnr_db": 20.918447466205947
+    },
+    "step0_denoised_video": {
+      "cosine_sim": 0.9970351884440325,
+      "max_abs_diff": 0.4757262170314789,
+      "mean_abs_diff": 0.05550279785954607,
+      "psnr_01_db": 22.81333178500903,
+      "sqnr_db": 22.267954972256923
+    }
+  },
+  "isolated_video_vae_fp16": {
+    "cosine_sim": 0.9999997508184062,
+    "max_abs_diff": 0.038771629333496094,
+    "mean_abs_diff": 0.00017514842582095388,
+    "psnr_01_db": 71.45207088003825,
+    "sqnr_db": 62.90019833161169
+  },
+  "qwen_hidden_states": {
+    "cosine_sim": 0.9999514257465884,
+    "max_abs_diff": 431.5927734375,
+    "mean_abs_diff": 0.052314612741046734,
+    "psnr_01_db": 5.073863151470604,
+    "sqnr_db": 31.418496301500248
+  },
+  "steps": 8,
+  "tokens_exact_match": true,
+  "use_lora": true
+}

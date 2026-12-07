@@ -101,17 +101,39 @@ fn gather_embeddings_bf16(st: &SafetensorsFile, token_ids: &[i64]) -> Result<Vec
                 out[i * row_bytes..(i + 1) * row_bytes].copy_from_slice(src);
             }
         }
-        QuantSpec::Int8Tensorwise { .. } => {
+        QuantSpec::Int8Tensorwise { convrot_groupsize } => {
             let raw_q = st.bytes("model.embed_tokens.weight")?;
             let scales = st.read_f32_vec("model.embed_tokens.weight_scale")?;
             let scalar = scales.len() == 1;
             let dst_bf16 = bytemuck::cast_slice_mut::<u8, bf16>(&mut out);
+            let mut grp = [0.0f32; 256];
+            let mut nxt = [0.0f32; 256];
             for (i, &tok) in token_ids.iter().enumerate() {
                 let idx = tok as usize;
                 let sc = if scalar { scales[0] } else { scales[idx] };
                 let row_q = &raw_q[idx * HIDDEN_SIZE..(idx + 1) * HIDDEN_SIZE];
-                for d in 0..HIDDEN_SIZE {
-                    dst_bf16[i * HIDDEN_SIZE + d] = bf16::from_f32((row_q[d] as i8 as f32) * sc);
+                if convrot_groupsize == 256 && HIDDEN_SIZE % 256 == 0 {
+                    for g in 0..(HIDDEN_SIZE / 256) {
+                        for t in 0..256 {
+                            grp[t] = (row_q[g * 256 + t] as i8 as f32) * sc;
+                        }
+                        for stride in [1usize, 4, 16, 64] {
+                            for t in 0..256 {
+                                let q = (t / stride) & 3;
+                                let base = t - q * stride;
+                                nxt[t] = (grp[base] + grp[base + stride] + grp[base + 2 * stride] + grp[base + 3 * stride])
+                                    - 2.0 * grp[base + (3 - q) * stride];
+                            }
+                            grp = nxt;
+                        }
+                        for t in 0..256 {
+                            dst_bf16[i * HIDDEN_SIZE + g * 256 + t] = bf16::from_f32(grp[t] * 0.0625);
+                        }
+                    }
+                } else {
+                    for d in 0..HIDDEN_SIZE {
+                        dst_bf16[i * HIDDEN_SIZE + d] = bf16::from_f32((row_q[d] as i8 as f32) * sc);
+                    }
                 }
             }
         }

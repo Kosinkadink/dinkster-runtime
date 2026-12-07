@@ -1,0 +1,58 @@
+{
+  "suite": "h3_modes_and_bridge",
+  "mode": "fl2va_guide",
+  "engine": "rust_bridge",
+  "budget_gib": 96.0,
+  "budget_bytes": 103079215104,
+  "steps": 8,
+  "attn_mode": "ck_int8",
+  "shell_init_s": 0.3389,
+  "sample_wall_s": 8.663,
+  "step0_s": 3.8902,
+  "warm_step_mean_s": 0.6816,
+  "step_times_s": [
+    3.8902,
+    0.674,
+    0.7134,
+    0.6753,
+    0.6761,
+    0.6761,
+    0.6776,
+    0.6784
+  ],
+  "torch_dit_max_alloc_mib": 28.6,
+  "rust_vmm_peak_mib": 29178.0,
+  "dit_peak_nvml_delta_mib": 29258.0,
+  "overall_peak_nvml_delta_mib": 29258.0,
+  "num_resident_blocks": 50,
+  "parity": {
+    "step0_video": {
+      "cosine_sim": 0.989516,
+      "sqnr_db": 16.77,
+      "psnr_01_db": 16.48,
+      "max_abs_diff": 3.016602,
+      "mean_abs_diff": 0.0927
+    },
+    "step0_audio": {
+      "cosine_sim": 0.995259,
+      "sqnr_db": 20.23,
+      "psnr_01_db": 18.63,
+      "max_abs_diff": 0.59375,
+      "mean_abs_diff": 0.093373
+    },
+    "final_video": {
+      "cosine_sim": 0.958644,
+      "sqnr_db": 10.83,
+      "psnr_01_db": 10.52,
+      "max_abs_diff": 5.471717,
+      "mean_abs_diff": 0.165528
+    },
+    "final_audio": {
+      "cosine_sim": 0.987033,
+      "sqnr_db": 15.88,
+      "psnr_01_db": 19.81,
+      "max_abs_diff": 0.894741,
+      "mean_abs_diff": 0.067356
+    }
+  }
+}

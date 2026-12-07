@@ -1,0 +1,46 @@
+{
+  "suite": "h3_context_windows",
+  "engine": "rust_bridge",
+  "budget_gib": 24.0,
+  "vid_t": 33,
+  "aud_t": 181,
+  "context_length": 17,
+  "context_overlap": 8,
+  "steps": 8,
+  "attn_mode": "ck_int8",
+  "load_s": 0.3531,
+  "sample_wall_s": 17.6051,
+  "step0_s": 4.977,
+  "warm_step_mean_s": 1.8038,
+  "step_times_s": [
+    4.977,
+    1.795,
+    1.836,
+    1.7943,
+    1.7966,
+    1.799,
+    1.8012,
+    1.8043
+  ],
+  "torch_dit_max_alloc_mib": 56.42,
+  "rust_vmm_peak_mib": 22936.0,
+  "dit_peak_nvml_delta_mib": 22876.0,
+  "overall_peak_nvml_delta_mib": 22876.0,
+  "num_resident_blocks": 50,
+  "parity": {
+    "final_video": {
+      "cosine_sim": 0.889268,
+      "sqnr_db": 6.56,
+      "psnr_01_db": 6.67,
+      "max_abs_diff": 4.837242,
+      "mean_abs_diff": 0.329707
+    },
+    "final_audio": {
+      "cosine_sim": 0.972138,
+      "sqnr_db": 12.53,
+      "psnr_01_db": 16.47,
+      "max_abs_diff": 1.122788,
+      "mean_abs_diff": 0.105255
+    }
+  }
+}

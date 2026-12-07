@@ -5,6 +5,7 @@ members = [
     "crates/dinkster-kernels",
     "crates/dinkster-safetensors",
     "crates/dinkster-nn",
+    "crates/dinkster-samplers",
     "crates/dinkster-models",
     "crates/dinkster-ffi",
     "crates/dinkster-cli",

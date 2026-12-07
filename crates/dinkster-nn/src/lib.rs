@@ -9,12 +9,14 @@ pub mod runtime_ext;
 use anyhow::{bail, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, CudaGraph, DType, GpuEvent, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
-    dk_cast_bf16_to_f32, dk_cast_f16_to_bf16, dk_cast_f16_to_f32, dk_cast_f32_to_bf16,
-    dk_dequant_convrot_i8_to_f32, dk_gated_residual_segmented_bf16, dk_hadamard_quant_int8_bf16,
-    dk_hadamard_quant_int8_f16, dk_int8_dequant_epilogue_bf16, dk_int8_dequant_epilogue_f16,
-    dk_rotate_quant_f32_to_i8, dk_scaled_residual_f16, dk_set_cutlass_workspace,
-    dk_transpose_to_bf16, dk_transpose_to_f32, launch_cutlass_int8_dequant,
-    launch_quantize_int8_rowwise_convrot64_kernel, EpilogueMode, InputAct,
+    dk_bf16_gemv_fused, dk_cast_bf16_to_f32, dk_cast_f16_to_bf16, dk_cast_f16_to_f32,
+    dk_cast_f32_to_bf16, dk_dequant_convrot_i8_to_f32, dk_gated_residual_segmented_bf16,
+    dk_hadamard_quant_int8_bf16, dk_hadamard_quant_int8_f16, dk_int8_dequant_epilogue_bf16,
+    dk_int8_dequant_epilogue_f16, dk_int8_gemv_convrot_fused, dk_rotate_quant_f32_to_i8,
+    dk_scaled_residual_f16, dk_set_cutlass_workspace, dk_transpose_to_bf16, dk_transpose_to_f32,
+    dk_uniform_gated_residual_bf16, launch_cutlass_int8_dequant,
+    launch_cutlass_int8_dequant_residual, launch_quantize_int8_rowwise_convrot64_kernel,
+    EpilogueMode, InputAct,
 };
 use dinkster_safetensors::{deterministic_layer_seed, LoraArchive, LoraPair, QuantSpec, SafetensorsFile};
 use half::bf16;
@@ -22,12 +24,12 @@ use rayon::prelude::*;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
-/// Copies `src` into `dst` across CPU memory channels in parallel when large (>= 16 MiB).
+/// Copies `src` into `dst` across CPU memory channels in parallel when >= 2 MiB.
 #[inline]
 pub fn par_copy_bytes(dst: &mut [u8], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
-    const CHUNK: usize = 8 << 20;
-    if src.len() >= (16 << 20) {
+    const CHUNK: usize = 1 << 20;
+    if src.len() >= (2 << 20) {
         dst.par_chunks_mut(CHUNK)
             .zip(src.par_chunks(CHUNK))
             .for_each(|(d, s)| d.copy_from_slice(s));
@@ -1428,6 +1430,25 @@ pub unsafe fn exec_linear(
                             return Ok(());
                         }
                     }
+                    EpilogueMode::UniformGateBf16 if act_dtype == DType::BF16 => {
+                        if launch_cutlass_int8_dequant_residual(
+                            scratch.q_act_i8 as *const c_void,
+                            w_i8_ptr,
+                            scratch.row_scales as *const c_void,
+                            w_sc_ptr as *const c_void,
+                            bias_out_ptr,
+                            gate_or_scale as *const c_void,
+                            residual_in_out as *const c_void,
+                            out,
+                            m as i64,
+                            n as i64,
+                            k as i64,
+                            out_code,
+                            stream,
+                        ) {
+                            return Ok(());
+                        }
+                    }
                     EpilogueMode::AddResidual => {
                         let epi_tmp = scratch.act_buf;
                         if launch_cutlass_int8_dequant(
@@ -1577,6 +1598,14 @@ pub unsafe fn exec_linear(
                     dk_gated_residual_segmented_bf16(out, epi_tmp, gate_or_scale, seg_ids, m as i64, n as i64, stream);
                     Ok(())
                 }
+                EpilogueMode::UniformGateBf16 => {
+                    backend.gemm_float_raw(x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 1.0, 0.0)?;
+                    if out != residual_in_out {
+                        dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * dtype.byte_size(), stream)?;
+                    }
+                    dk_uniform_gated_residual_bf16(out, epi_tmp, gate_or_scale as *const c_void, m as i64, n as i64, stream);
+                    Ok(())
+                }
                 EpilogueMode::ChannelScale => {
                     backend.gemm_float_raw(x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 1.0, 0.0)?;
                     if out != residual_in_out {
@@ -1586,6 +1615,145 @@ pub unsafe fn exec_linear(
                     Ok(())
                 }
             }
+        }
+    }
+}
+
+/// Bandwidth-optimal fused `M = 1` GEMV dispatcher for autoregressive LLM token decode (`CUgraph`-capturable!).
+/// Fuses `InputAct::{None, SwiGlu, RmsNorm, GeluTanh}` + `BF16` (`dk_bf16_gemv_fused`) or `INT8 ConvRot`
+/// (`dk_int8_gemv_convrot_fused`) + optional `AddResidual` into ONE single kernel launch!
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn exec_linear_gemv_m1(
+    backend: &CudaBackend,
+    spec: &LinearSpec,
+    blob_gpu_base: *const c_void,
+    x_bf16: *const c_void,
+    input_act: InputAct,
+    rms_w_ptr: *const c_void,
+    rms_eps: f32,
+    residual_bf16: *mut c_void, // pass non-null for `out = residual + linear(x)`
+    out_bf16: *mut c_void,
+    scratch: &LinearScratch,
+) -> Result<()> {
+    let stream = backend.compute_stream();
+    let n = spec.out_features;
+    let k = spec.in_features;
+    let base_u8 = blob_gpu_base as *const u8;
+
+    match &spec.encoding {
+        LinearEncoding::Dense {
+            dtype: DType::BF16,
+            w_off,
+            bias_off,
+        } => {
+            let act_mode = match input_act {
+                InputAct::None => 0,
+                InputAct::SwiGlu => 1,
+                InputAct::RmsNorm => 2,
+                InputAct::GeluTanh => 3,
+            };
+            let b_ptr = bias_off
+                .map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null());
+            dk_bf16_gemv_fused(
+                x_bf16,
+                rms_w_ptr,
+                rms_eps,
+                base_u8.add(*w_off) as *const c_void,
+                b_ptr,
+                residual_bf16 as *const c_void,
+                out_bf16,
+                n as i32,
+                k as i32,
+                act_mode,
+                stream,
+            );
+            Ok(())
+        }
+        LinearEncoding::Int8ConvRot {
+            group_size,
+            w_off,
+            scale_off,
+            scale_is_scalar,
+            bias_out_off,
+            ..
+        } if *group_size == 256 && k % 256 == 0 => {
+            let ck_act = match input_act {
+                InputAct::None => 0,
+                InputAct::GeluTanh => 1,
+                InputAct::SwiGlu => 2,
+                InputAct::RmsNorm => 3,
+            };
+            let b_ptr = bias_out_off
+                .map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null());
+            let scale_cnt = if *scale_is_scalar { 1i64 } else { n as i64 };
+            if dk_int8_gemv_convrot_fused(
+                x_bf16,
+                DType::BF16.gemm_code(),
+                ck_act,
+                rms_w_ptr,
+                rms_eps,
+                base_u8.add(*w_off) as *const c_void,
+                base_u8.add(*scale_off) as *const c_void,
+                b_ptr,
+                bias_out_off.is_some(),
+                out_bf16,
+                DType::BF16.gemm_code(),
+                n as i64,
+                k as i64,
+                scale_cnt,
+                residual_bf16 as *const c_void,
+                stream,
+            ) {
+                return Ok(());
+            }
+            let epi = if residual_bf16.is_null() {
+                EpilogueMode::None
+            } else {
+                EpilogueMode::AddResidual
+            };
+            exec_linear(
+                backend,
+                spec,
+                blob_gpu_base,
+                x_bf16,
+                1,
+                DType::BF16,
+                input_act,
+                rms_w_ptr,
+                rms_eps,
+                epi,
+                residual_bf16,
+                std::ptr::null(),
+                std::ptr::null(),
+                out_bf16,
+                scratch,
+            )
+        }
+        _ => {
+            let epi = if residual_bf16.is_null() {
+                EpilogueMode::None
+            } else {
+                EpilogueMode::AddResidual
+            };
+            exec_linear(
+                backend,
+                spec,
+                blob_gpu_base,
+                x_bf16,
+                1,
+                DType::BF16,
+                input_act,
+                rms_w_ptr,
+                rms_eps,
+                epi,
+                residual_bf16,
+                std::ptr::null(),
+                std::ptr::null(),
+                out_bf16,
+                scratch,
+            )
         }
     }
 }
@@ -1998,6 +2166,17 @@ impl BlockStreamer {
 
     pub fn num_blocks(&self) -> usize {
         self.num_blocks
+    }
+
+    /// When all `num_blocks` reside in VMM (`num_resident == num_blocks`), returns their fixed VMM
+    /// device pointers so whole-model execution (e.g. 36-layer autoregressive LLM decode) can be
+    /// captured into ONE single `CudaGraph`!
+    pub fn all_resident_ptrs(&self) -> Option<Vec<*const c_void>> {
+        if self.num_resident == self.num_blocks {
+            Some((0..self.num_blocks).map(|i| self.resident_storage.block_ptr(i)).collect())
+        } else {
+            None
+        }
     }
 
     /// Returns any mapped GPU block/slot pointer (`>= max_block_aligned` bytes) for prewarming kernels.

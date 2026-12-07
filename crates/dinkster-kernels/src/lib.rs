@@ -17,6 +17,7 @@ pub enum EpilogueMode {
     SegmentedGate = 1,
     ChannelScale = 2,
     AddResidual = 3,
+    UniformGateBf16 = 4,
 }
 
 #[cfg(not(dk_no_cuda))]
@@ -268,6 +269,82 @@ extern "C" {
         dtype_code: i32,
         stream: *mut c_void,
     );
+    pub fn dk_transpose_from_bf16(
+        src_bf16: *const c_void,
+        dst: *mut c_void,
+        rows: i64,
+        cols: i64,
+        out_dtype_code: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_strided_rms_split_rope_bf16(
+        src: *const c_void,
+        src_stride: i64,
+        rms_w_bf16: *const c_void,
+        cos_table: *const f32,
+        sin_table: *const f32,
+        dst: *mut c_void,
+        rows: i64,
+        dim: i64,
+        heads: i32,
+        head_dim: i32,
+        eps: f32,
+        stream: *mut c_void,
+    );
+    pub fn dk_uniform_gated_residual_bf16(
+        x: *mut c_void,
+        branch: *const c_void,
+        gate_bf16: *const c_void,
+        rows: i64,
+        dim: i64,
+        stream: *mut c_void,
+    );
+    pub fn dk_ltx_audio_patchify_to_bf16(
+        src: *const c_void,
+        dst_bf16: *mut c_void,
+        aud_t: i64,
+        in_dtype_code: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_ltx_audio_unpatchify_from_bf16(
+        src_bf16: *const c_void,
+        dst: *mut c_void,
+        aud_t: i64,
+        out_dtype_code: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_h3_patchify_video_to_f32(
+        src: *const c_void,
+        dst_f32: *mut f32,
+        vid_t: i32,
+        orig_h: i32,
+        orig_w: i32,
+        in_dtype_code: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_h3_unpatchify_neg_video_from_f32(
+        src_f32: *const f32,
+        dst: *mut c_void,
+        vid_t: i32,
+        orig_h: i32,
+        orig_w: i32,
+        out_dtype_code: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_h3_pack_audio_to_f32(
+        src: *const c_void,
+        dst_f32: *mut f32,
+        aud_t: i32,
+        in_dtype_code: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_h3_unpack_neg_audio_from_f32(
+        src_f32: *const f32,
+        dst: *mut c_void,
+        aud_t: i32,
+        out_dtype_code: i32,
+        stream: *mut c_void,
+    );
 
     pub fn dk_silu_f32(x: *const f32, y: *mut f32, n: i64, stream: *mut c_void);
     pub fn dk_silu_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
@@ -480,6 +557,160 @@ extern "C" {
         s: i32,
         dh: i32,
         is_causal: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_has_cute_fa2() -> bool;
+    pub fn dk_fa2_fwd(
+        q: *const c_void,
+        q_stride_b: i64,
+        q_stride_s: i64,
+        q_stride_h: i64,
+        k: *const c_void,
+        k_stride_b: i64,
+        k_stride_s: i64,
+        k_stride_h: i64,
+        v: *const c_void,
+        v_stride_b: i64,
+        v_stride_s: i64,
+        v_stride_h: i64,
+        out: *mut c_void,
+        o_stride_b: i64,
+        o_stride_s: i64,
+        o_stride_h: i64,
+        b: i32,
+        sq: i32,
+        skv: i32,
+        hq: i32,
+        hkv: i32,
+        head_dim: i32,
+        is_bf16: i32,
+        is_causal: i32,
+        stream: *mut c_void,
+    ) -> bool;
+    pub fn dk_fa2_splitkv_scratch_bytes(b: i32, hq: i32, head_dim: i32, max_splits: i32) -> usize;
+    pub fn dk_fa2_splitkv_decode(
+        q: *const c_void,
+        k_cache: *mut c_void,
+        v_cache: *mut c_void,
+        kv_stride_b: i64,
+        kv_stride_s: i64,
+        kv_stride_h: i64,
+        k_new: *const c_void,
+        v_new: *const c_void,
+        knew_stride_b: i64,
+        knew_stride_s: i64,
+        knew_stride_h: i64,
+        cache_pos_dev: *const i32,
+        out: *mut c_void,
+        splitkv_scratch: *mut c_void,
+        b: i32,
+        max_kv_len: i32,
+        hq: i32,
+        hkv: i32,
+        head_dim: i32,
+        num_splits_override: i32,
+        is_bf16: i32,
+        stream: *mut c_void,
+    ) -> bool;
+    pub fn dk_int8_gemv_convrot_fused(
+        input: *const c_void,
+        input_dtype_code: i32,
+        act_code: i32,
+        act_weight: *const c_void,
+        act_eps: f32,
+        weight: *const c_void,
+        weight_scales: *const c_void,
+        bias: *const c_void,
+        has_bias: bool,
+        output: *mut c_void,
+        output_dtype_code: i32,
+        n: i64,
+        k: i64,
+        weight_scale_size: i64,
+        residual: *const c_void,
+        stream: *mut c_void,
+    ) -> bool;
+    pub fn dk_bf16_gemv_fused(
+        x_bf16: *const c_void,
+        rms_w_bf16: *const c_void,
+        rms_eps: f32,
+        weight_bf16: *const c_void,
+        bias_bf16: *const c_void,
+        residual_bf16: *const c_void,
+        out_bf16: *mut c_void,
+        n: i32,
+        k: i32,
+        act_mode: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_llm_embed_gather_bf16(
+        weight: *const c_void,
+        w_scales: *const f32,
+        w_scale_is_scalar: i32,
+        is_int8: i32,
+        convrot_group_size: i32,
+        token_ids_dev: *const i32,
+        out_bf16: *mut c_void,
+        num_tokens: i32,
+        vocab_size: i32,
+        dim: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_qk_rms_rope_decode_bf16(
+        q_ptr: *mut c_void,
+        k_ptr: *mut c_void,
+        q_norm_w: *const c_void,
+        k_norm_w: *const c_void,
+        cos_table: *const f32,
+        sin_table: *const f32,
+        cache_pos_dev: *const i32,
+        h_q: i32,
+        h_k: i32,
+        head_dim: i32,
+        max_seq_len: i32,
+        eps: f32,
+        add_one: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_kv_cache_write_prefill_bf16(
+        k_src: *const c_void,
+        v_src: *const c_void,
+        src_row_stride: i64,
+        k_cache: *mut c_void,
+        v_cache: *mut c_void,
+        start_pos: i32,
+        seq_len: i32,
+        kv_width: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_gqa_decode_fallback_bf16(
+        q: *const c_void,
+        k_cache: *mut c_void,
+        v_cache: *mut c_void,
+        k_new: *const c_void,
+        v_new: *const c_void,
+        cache_pos_dev: *const i32,
+        out: *mut c_void,
+        max_kv_len: i32,
+        hq: i32,
+        hkv: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_llm_sample_token_bf16(
+        logits_bf16: *const c_void,
+        sampler_scratch_dev: *mut c_void,
+        cur_tok_dev: *mut i32,
+        gen_ids_dev: *mut i32,
+        step_idx_dev: *mut i32,
+        cache_pos_dev: *mut i32,
+        rng_state_dev: *mut u64,
+        vocab_size: i32,
+        max_steps: i32,
+        do_sample: i32,
+        temperature: f32,
+        top_k: i32,
+        top_p: f32,
         stream: *mut c_void,
     );
 
@@ -990,6 +1221,15 @@ mod cpu_stubs {
         dk_cast_f16_to_bf16(src: *const c_void, dst: *mut c_void, n: i64, stream: *mut c_void);
         dk_transpose_to_f32(src: *const c_void, dst: *mut f32, rows: i64, cols: i64, dtype_code: i32, stream: *mut c_void);
         dk_transpose_to_bf16(src: *const c_void, dst: *mut c_void, rows: i64, cols: i64, dtype_code: i32, stream: *mut c_void);
+        dk_transpose_from_bf16(src_bf16: *const c_void, dst: *mut c_void, rows: i64, cols: i64, out_dtype_code: i32, stream: *mut c_void);
+        dk_strided_rms_split_rope_bf16(src: *const c_void, src_stride: i64, rms_w_bf16: *const c_void, cos_table: *const f32, sin_table: *const f32, dst: *mut c_void, rows: i64, dim: i64, heads: i32, head_dim: i32, eps: f32, stream: *mut c_void);
+        dk_uniform_gated_residual_bf16(x: *mut c_void, branch: *const c_void, gate_bf16: *const c_void, rows: i64, dim: i64, stream: *mut c_void);
+        dk_ltx_audio_patchify_to_bf16(src: *const c_void, dst_bf16: *mut c_void, aud_t: i64, in_dtype_code: i32, stream: *mut c_void);
+        dk_ltx_audio_unpatchify_from_bf16(src_bf16: *const c_void, dst: *mut c_void, aud_t: i64, out_dtype_code: i32, stream: *mut c_void);
+        dk_h3_patchify_video_to_f32(src: *const c_void, dst_f32: *mut f32, vid_t: i32, orig_h: i32, orig_w: i32, in_dtype_code: i32, stream: *mut c_void);
+        dk_h3_unpatchify_neg_video_from_f32(src_f32: *const f32, dst: *mut c_void, vid_t: i32, orig_h: i32, orig_w: i32, out_dtype_code: i32, stream: *mut c_void);
+        dk_h3_pack_audio_to_f32(src: *const c_void, dst_f32: *mut f32, aud_t: i32, in_dtype_code: i32, stream: *mut c_void);
+        dk_h3_unpack_neg_audio_from_f32(src_f32: *const f32, dst: *mut c_void, aud_t: i32, out_dtype_code: i32, stream: *mut c_void);
         dk_silu_f32(x: *const f32, y: *mut f32, n: i64, stream: *mut c_void);
         dk_silu_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
         dk_gelu_tanh_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
@@ -1015,6 +1255,17 @@ mod cpu_stubs {
         dk_flash_attn_bf16(q: *const c_void, q_stride_b: i64, q_stride_s: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, out: *mut c_void, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, stream: *mut c_void) -> i32;
         dk_flash_attn_f16(q: *const c_void, q_stride_b: i64, q_stride_s: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, out: *mut c_void, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, stream: *mut c_void) -> i32;
         dk_sdpa_f32(q: *const f32, k: *const f32, v: *const f32, out: *mut f32, b: i32, h: i32, s: i32, dh: i32, is_causal: i32, stream: *mut c_void);
+        dk_has_cute_fa2() -> bool;
+        dk_fa2_fwd(q: *const c_void, q_stride_b: i64, q_stride_s: i64, q_stride_h: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, k_stride_h: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, v_stride_h: i64, out: *mut c_void, o_stride_b: i64, o_stride_s: i64, o_stride_h: i64, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_bf16: i32, is_causal: i32, stream: *mut c_void) -> bool;
+        dk_fa2_splitkv_scratch_bytes(b: i32, hq: i32, head_dim: i32, max_splits: i32) -> usize;
+        dk_fa2_splitkv_decode(q: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void, kv_stride_b: i64, kv_stride_s: i64, kv_stride_h: i64, k_new: *const c_void, v_new: *const c_void, knew_stride_b: i64, knew_stride_s: i64, knew_stride_h: i64, cache_pos_dev: *const i32, out: *mut c_void, splitkv_scratch: *mut c_void, b: i32, max_kv_len: i32, hq: i32, hkv: i32, head_dim: i32, num_splits_override: i32, is_bf16: i32, stream: *mut c_void) -> bool;
+        dk_int8_gemv_convrot_fused(input: *const c_void, input_dtype_code: i32, act_code: i32, act_weight: *const c_void, act_eps: f32, weight: *const c_void, weight_scales: *const c_void, bias: *const c_void, has_bias: bool, output: *mut c_void, output_dtype_code: i32, n: i64, k: i64, weight_scale_size: i64, residual: *const c_void, stream: *mut c_void) -> bool;
+        dk_bf16_gemv_fused(x_bf16: *const c_void, rms_w_bf16: *const c_void, rms_eps: f32, weight_bf16: *const c_void, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, act_mode: i32, stream: *mut c_void);
+        dk_llm_embed_gather_bf16(weight: *const c_void, w_scales: *const f32, w_scale_is_scalar: i32, is_int8: i32, convrot_group_size: i32, token_ids_dev: *const i32, out_bf16: *mut c_void, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void);
+        dk_qk_rms_rope_decode_bf16(q_ptr: *mut c_void, k_ptr: *mut c_void, q_norm_w: *const c_void, k_norm_w: *const c_void, cos_table: *const f32, sin_table: *const f32, cache_pos_dev: *const i32, h_q: i32, h_k: i32, head_dim: i32, max_seq_len: i32, eps: f32, add_one: i32, stream: *mut c_void);
+        dk_kv_cache_write_prefill_bf16(k_src: *const c_void, v_src: *const c_void, src_row_stride: i64, k_cache: *mut c_void, v_cache: *mut c_void, start_pos: i32, seq_len: i32, kv_width: i32, stream: *mut c_void);
+        dk_gqa_decode_fallback_bf16(q: *const c_void, k_cache: *mut c_void, v_cache: *mut c_void, k_new: *const c_void, v_new: *const c_void, cache_pos_dev: *const i32, out: *mut c_void, max_kv_len: i32, hq: i32, hkv: i32, head_dim: i32, stream: *mut c_void);
+        dk_llm_sample_token_bf16(logits_bf16: *const c_void, sampler_scratch_dev: *mut c_void, cur_tok_dev: *mut i32, gen_ids_dev: *mut i32, step_idx_dev: *mut i32, cache_pos_dev: *mut i32, rng_state_dev: *mut u64, vocab_size: i32, max_steps: i32, do_sample: i32, temperature: f32, top_k: i32, top_p: f32, stream: *mut c_void);
         dk_hadamard_quant_int8_bf16(x_bf16: *const c_void, rms_w_bf16: *const c_void, q_out: *mut i8, row_scales: *mut f32, m: i64, k: i64, group_size: i32, act_mode: i32, rms_eps: f32, stream: *mut c_void);
         dk_hadamard_quant_int8_f16(x_f16: *const c_void, rms_w_f16: *const c_void, q_out: *mut i8, row_scales: *mut f32, m: i64, k: i64, group_size: i32, act_mode: i32, rms_eps: f32, stream: *mut c_void);
         dk_int8_dequant_epilogue_bf16(c_i32: *const i32, row_scales: *const f32, w_scales: *const f32, w_scale_is_scalar: i32, bias_f32: *const f32, residual: *const c_void, gate_or_scale: *const f32, seg_ids: *const i32, out: *mut c_void, m: i64, n: i64, epilogue_mode: i32, stream: *mut c_void);

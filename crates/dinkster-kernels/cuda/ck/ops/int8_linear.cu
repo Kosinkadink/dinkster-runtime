@@ -1070,7 +1070,8 @@ __global__ void int8_gemv_dequant_warp_kernel(
         }
         if (residual != nullptr) {
             const float linear = to_float(from_float<OutputType>(value));
-            value = to_float(residual[n]) + to_float(residual_scale[n]) * linear;
+            const float r_sc = (residual_scale != nullptr) ? to_float(residual_scale[n]) : 1.0f;
+            value = to_float(residual[n]) + r_sc * linear;
         }
         output[n] = from_float<OutputType>(value);
     }
@@ -1831,7 +1832,8 @@ __global__ void __launch_bounds__(kFusedGemvThreads) int8_gemv_convrot_fused_ker
                 }
                 if (residual != nullptr) {
                     const float linear = to_float(from_float<OutputType>(value));
-                    value = to_float(residual[n]) + to_float(residual_scale[n]) * linear;
+                    const float r_sc = (residual_scale != nullptr) ? to_float(residual_scale[n]) : 1.0f;
+                    value = to_float(residual[n]) + r_sc * linear;
                 }
                 output[n] = from_float<OutputType>(value);
             }
@@ -2904,12 +2906,16 @@ void launch_int8_gemv_convrot_fused_kernel(
         throw std::runtime_error("int8 fused convrot GEMV expects the bias in the output dtype");
     }
 
-    int device = 0;
-    int sm_count = 0;
-    if (cudaGetDevice(&device) != cudaSuccess
-        || cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
-        throw std::runtime_error("int8 fused convrot GEMV: failed to query SM count");
+    static int cached_sm_count = 0;
+    if (cached_sm_count <= 0) {
+        int device = 0;
+        int sm_c = 128;
+        if (cudaGetDevice(&device) == cudaSuccess) {
+            cudaDeviceGetAttribute(&sm_c, cudaDevAttrMultiProcessorCount, device);
+        }
+        cached_sm_count = (sm_c > 0) ? sm_c : 128;
     }
+    const int sm_count = cached_sm_count;
     // Every block repeats the quantizer prologue, so cap the blocks per SM and let
     // each walk more column groups instead (2 measured best on sm_120 for the
     // 2048..12288 x 2048..6144 decode shapes).
@@ -2924,14 +2930,22 @@ void launch_int8_gemv_convrot_fused_kernel(
 
     DISPATCH_FP_DTYPE(input_dtype_code, InputType, [&] {
         DISPATCH_FP_DTYPE(output_dtype_code, OutputType, [&] {
-            // the M=1 binding hands the bias over in the output dtype
-            auto launch = [&](auto kernel) {
-                cudaError_t attr_err = cudaFuncSetAttribute(
-                    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes));
-                if (attr_err != cudaSuccess) {
-                    throw std::runtime_error(
-                        std::string("int8 fused convrot GEMV shared memory request (") +
-                        std::to_string(smem_bytes) + " bytes) failed: " + cudaGetErrorString(attr_err));
+            // Distinct `act_tag` per activation template so each specialization tracks its own `max_smem_set` (CUgraph-safe!).
+            auto launch = [&](auto kernel, auto act_tag) {
+                (void)act_tag;
+                static int max_smem_set = 48 * 1024;
+                if (static_cast<int>(smem_bytes) > max_smem_set) {
+                    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+                        cudaError_t attr_err = cudaFuncSetAttribute(
+                            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes));
+                        if (attr_err != cudaSuccess) {
+                            throw std::runtime_error(
+                                std::string("int8 fused convrot GEMV shared memory request (") +
+                                std::to_string(smem_bytes) + " bytes) failed: " + cudaGetErrorString(attr_err));
+                        }
+                        max_smem_set = static_cast<int>(smem_bytes);
+                    }
                 }
                 kernel<<<blocks, comfy::kFusedGemvThreads, smem_bytes, stream>>>(
                     static_cast<const InputType*>(input),
@@ -2950,19 +2964,19 @@ void launch_int8_gemv_convrot_fused_kernel(
             };
             switch (act_code) {
                 case comfy::kActGeluTanh:
-                    launch(comfy::int8_gemv_convrot_fused_kernel<InputType, OutputType, OutputType, comfy::kActGeluTanh>);
+                    launch(comfy::int8_gemv_convrot_fused_kernel<InputType, OutputType, OutputType, comfy::kActGeluTanh>, std::integral_constant<int, 1>{});
                     break;
                 case comfy::kActSwiGLU:
-                    launch(comfy::int8_gemv_convrot_fused_kernel<InputType, OutputType, OutputType, comfy::kActSwiGLU>);
+                    launch(comfy::int8_gemv_convrot_fused_kernel<InputType, OutputType, OutputType, comfy::kActSwiGLU>, std::integral_constant<int, 2>{});
                     break;
                 case comfy::kActRmsNorm:
-                    launch(comfy::int8_gemv_convrot_fused_kernel<InputType, OutputType, OutputType, comfy::kActRmsNorm>);
+                    launch(comfy::int8_gemv_convrot_fused_kernel<InputType, OutputType, OutputType, comfy::kActRmsNorm>, std::integral_constant<int, 3>{});
                     break;
                 case comfy::kActSiTU:
-                    launch(comfy::int8_gemv_convrot_fused_kernel<InputType, OutputType, OutputType, comfy::kActSiTU>);
+                    launch(comfy::int8_gemv_convrot_fused_kernel<InputType, OutputType, OutputType, comfy::kActSiTU>, std::integral_constant<int, 4>{});
                     break;
                 default:
-                    launch(comfy::int8_gemv_convrot_fused_kernel<InputType, OutputType, OutputType, comfy::kActNone>);
+                    launch(comfy::int8_gemv_convrot_fused_kernel<InputType, OutputType, OutputType, comfy::kActNone>, std::integral_constant<int, 0>{});
                     break;
             }
         });
@@ -2971,6 +2985,36 @@ void launch_int8_gemv_convrot_fused_kernel(
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         throw std::runtime_error(std::string("CUDA INT8 fused convrot GEMV failed: ") + cudaGetErrorString(err));
+    }
+}
+
+bool dk_int8_gemv_convrot_fused(
+    const void* input,
+    int input_dtype_code,
+    int act_code,
+    const void* act_weight,
+    float act_eps,
+    const void* weight,
+    const void* weight_scales,
+    const void* bias,
+    bool has_bias,
+    void* output,
+    int output_dtype_code,
+    int64_t N,
+    int64_t K,
+    int64_t weight_scale_size,
+    const void* residual,
+    void* stream
+) {
+    try {
+        launch_int8_gemv_convrot_fused_kernel(
+            input, input_dtype_code, act_code, act_weight, act_eps,
+            weight, weight_scales, bias, has_bias, output_dtype_code,
+            output, output_dtype_code, N, K, weight_scale_size,
+            residual, nullptr, static_cast<cudaStream_t>(stream));
+        return true;
+    } catch (...) {
+        return false;
     }
 }
 

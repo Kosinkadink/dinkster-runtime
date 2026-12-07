@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use dinkster_hal::{ComputeBackend, CudaBackend};
 use dinkster_models::{
+    llm::{LlmLoadOptions, LlmSamplingParams, Qwen3LlmModel},
     ltx2::{sample_ltx2_av_with_options, Ltx2SampleOptions},
     minimax_audio_vae::decode_minimax_audio_vae,
     minimax_h3::{sample_minimax_h3_with_options, H3SampleOptions},
@@ -240,6 +241,33 @@ enum Commands {
         out_json: PathBuf,
         #[command(flatten)]
         rt: RuntimeOpts,
+    },
+    /// Runs an isolated Autoregressive LLM / VLM decode benchmark under a hard VRAM budget.
+    BenchLlm {
+        #[arg(long)]
+        budget_gib: f64,
+        #[arg(long)]
+        ckpt_path: PathBuf,
+        #[arg(long, default_value_t = 128)]
+        prompt_len: usize,
+        #[arg(long)]
+        prompt_ids_json: Option<PathBuf>,
+        #[arg(long, default_value_t = 256)]
+        max_new_tokens: usize,
+        #[arg(long, default_value_t = 2048)]
+        max_seq_len: usize,
+        #[arg(long)]
+        do_sample: bool,
+        #[arg(long, default_value_t = 0.7)]
+        temperature: f32,
+        #[arg(long, default_value_t = 50)]
+        top_k: usize,
+        #[arg(long, default_value_t = 0.9)]
+        top_p: f32,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long)]
+        out_json: PathBuf,
     },
 }
 
@@ -1253,6 +1281,161 @@ fn run_bench_ltx2(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_bench_llm(
+    budget_gib: f64,
+    ckpt_path: &Path,
+    prompt_len: usize,
+    prompt_ids_json: Option<&Path>,
+    max_new_tokens: usize,
+    max_seq_len: usize,
+    do_sample: bool,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+    out_json: &Path,
+) -> Result<()> {
+    let prompt_ids: Vec<i32> = if let Some(p) = prompt_ids_json {
+        serde_json::from_str(&std::fs::read_to_string(p)?)
+            .context("Failed to parse --prompt-ids-json as Vec<i32>")?
+    } else {
+        let paths = ModelPaths::resolve();
+        let tok = MiniMaxTokenizer::from_file(&paths.tokenizer_json)?;
+        let (ids, _) = tok.encode_t2va(OFFICIAL_PROMPT)?;
+        let mut v: Vec<i32> = ids.into_iter().map(|x| x as i32).collect();
+        while v.len() < prompt_len {
+            let ext = v.clone();
+            v.extend(ext);
+        }
+        v.truncate(prompt_len);
+        v
+    };
+
+    let gpu_uuid = std::env::var("CUDA_VISIBLE_DEVICES").unwrap_or_default();
+    let budget_bytes = (budget_gib * (1024.0 * 1024.0 * 1024.0)) as usize;
+    let backend = CudaBackend::new(budget_bytes)?;
+    let poller = NvmlPoller::start(&backend);
+
+    let run_res = (|| -> Result<serde_json::Value> {
+        poller.reset_stage();
+        backend.reset_peak_stats();
+        let opts = LlmLoadOptions {
+            max_seq_len: max_seq_len.max(prompt_ids.len() + max_new_tokens + 16),
+            max_prefill_len: prompt_ids.len().max(128),
+            rope_theta_override: None,
+            rms_norm_eps_override: None,
+        };
+        let mut engine = Qwen3LlmModel::load(&backend, ckpt_path, &opts)?;
+
+        // Warmup run (captures CUgraph and warms instruction / L2 caches)
+        let warm_sp = LlmSamplingParams {
+            max_new_tokens: 16.min(max_new_tokens.max(2)),
+            do_sample,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            stop_tokens: Vec::new(),
+            truncate_at_eos: false,
+        };
+        let _ = engine.generate(&prompt_ids, &warm_sp)?;
+
+        // Timed run
+        let sp = LlmSamplingParams {
+            max_new_tokens,
+            do_sample,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            stop_tokens: Vec::new(),
+            truncate_at_eos: false,
+        };
+        let res = engine.generate(&prompt_ids, &sp)?;
+        let stage_nvml = poller.read_stage_peak();
+        let vmm_peak = backend.peak_vram_bytes();
+        let cfg = engine.config().clone();
+
+        Ok(json!({
+            "ckpt_path": ckpt_path.to_string_lossy(),
+            "arch": {
+                "vocab_size": cfg.vocab_size,
+                "hidden_size": cfg.hidden_size,
+                "intermediate_size": cfg.intermediate_size,
+                "num_layers": cfg.num_layers,
+                "num_q_heads": cfg.num_q_heads,
+                "num_kv_heads": cfg.num_kv_heads,
+                "head_dim": cfg.head_dim,
+                "is_int8_blocks": cfg.is_int8_blocks,
+                "tie_word_embeddings": cfg.tie_word_embeddings,
+                "rope_theta": cfg.rope_theta,
+                "model_weight_bytes": cfg.model_weight_bytes,
+            },
+            "prompt_tokens": res.prompt_tokens,
+            "generated_tokens": res.generated_tokens,
+            "do_sample": do_sample,
+            "load_s": round4(res.load_s),
+            "prefill_ms": round4(res.prefill_ms),
+            "decode_ms": round4(res.decode_ms),
+            "total_gen_ms": round4(res.total_gen_ms),
+            "prefill_tok_per_s": round4(res.prefill_tok_per_s),
+            "decode_tok_per_s": round4(res.decode_tok_per_s),
+            "decode_ms_per_tok": round4(res.decode_ms_per_tok),
+            "effective_gb_per_s": round4(res.effective_gb_per_s),
+            "hbm_bandwidth_util_pct": round4((res.effective_gb_per_s / 1792.0) * 100.0),
+            "whole_model_cuda_graph": res.whole_model_cuda_graph,
+            "num_resident_layers": res.num_resident_layers,
+            "peak_nvml_delta_mib": round2_mib(stage_nvml),
+            "vmm_peak_mib": round2_mib(vmm_peak),
+            "generated_ids": res.generated_ids,
+        }))
+    })();
+
+    let overall_nvml = poller.finish();
+    let final_json = match run_res {
+        Ok(mut val) => {
+            let obj = val.as_object_mut().unwrap();
+            obj.insert("engine".into(), json!("dinkster-runtime"));
+            obj.insert("status".into(), json!("ok"));
+            obj.insert("budget_gib".into(), json!(budget_gib));
+            obj.insert("budget_bytes".into(), json!(budget_bytes));
+            obj.insert("gpu_uuid".into(), json!(gpu_uuid));
+            obj.insert("overall_peak_nvml_delta_mib".into(), json!(round2_mib(overall_nvml)));
+            val
+        }
+        Err(e) => json!({
+            "engine": "dinkster-runtime",
+            "status": "error",
+            "budget_gib": budget_gib,
+            "ckpt_path": ckpt_path.to_string_lossy(),
+            "error": format!("{e:#}"),
+            "overall_peak_nvml_delta_mib": round2_mib(overall_nvml),
+        }),
+    };
+
+    if let Some(parent) = out_json.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let txt = serde_json::to_string_pretty(&final_json)? + "\n";
+    std::fs::write(out_json, &txt)?;
+    println!(
+        "[bench-llm] status={} budget={}GiB load={:.2}s prefill={:.2}ms ({:.1} tok/s) decode={:.2}ms ({:.1} tok/s, {:.3} ms/tok, {:.1} GB/s) whole_graph={} nvml_peak={:.1}MiB",
+        final_json["status"],
+        budget_gib,
+        final_json["load_s"].as_f64().unwrap_or(0.0),
+        final_json["prefill_ms"].as_f64().unwrap_or(0.0),
+        final_json["prefill_tok_per_s"].as_f64().unwrap_or(0.0),
+        final_json["decode_ms"].as_f64().unwrap_or(0.0),
+        final_json["decode_tok_per_s"].as_f64().unwrap_or(0.0),
+        final_json["decode_ms_per_tok"].as_f64().unwrap_or(0.0),
+        final_json["effective_gb_per_s"].as_f64().unwrap_or(0.0),
+        final_json["whole_model_cuda_graph"].as_bool().unwrap_or(false),
+        final_json["overall_peak_nvml_delta_mib"].as_f64().unwrap_or(0.0),
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
@@ -1335,6 +1518,33 @@ fn main() -> Result<()> {
             frame_rate,
             &out_json,
             &rt,
+        ),
+        Commands::BenchLlm {
+            budget_gib,
+            ckpt_path,
+            prompt_len,
+            prompt_ids_json,
+            max_new_tokens,
+            max_seq_len,
+            do_sample,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            out_json,
+        } => run_bench_llm(
+            budget_gib,
+            &ckpt_path,
+            prompt_len,
+            prompt_ids_json.as_deref(),
+            max_new_tokens,
+            max_seq_len,
+            do_sample,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            &out_json,
         ),
     }
 }

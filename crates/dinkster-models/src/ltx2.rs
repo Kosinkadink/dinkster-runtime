@@ -4,23 +4,26 @@
 //! and Multimodal `ContextWindowScheduler` with Window-Fused `BlockStreamer::run_windows`).
 
 use anyhow::{Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
     ck_int8_sdpa_scratch_bytes, ck_int8_sdpa_strided, dk_add_inplace_bf16,
-    dk_apply_head_sigmoid_gate_bf16, dk_cast_bf16_to_f32, dk_cast_f32_to_bf16,
-    dk_layer_norm_bf16, dk_rms_adaln_segmented_bf16, dk_rms_norm_bf16, dk_rope_per_head_bf16,
-    dk_scale_shift_segmented_bf16, dk_silu_bf16, flash_attn_bf16_checked, has_cutlass_int8,
-    EpilogueMode, InputAct,
+    dk_apply_head_sigmoid_gate_bf16, dk_cast_f32_to_bf16, dk_layer_norm_bf16,
+    dk_ltx_audio_patchify_to_bf16, dk_ltx_audio_unpatchify_from_bf16,
+    dk_rms_adaln_segmented_bf16, dk_rms_norm_bf16, dk_scale_shift_segmented_bf16,
+    dk_silu_bf16, dk_strided_rms_split_rope_bf16, dk_transpose_from_bf16,
+    dk_transpose_to_bf16, flash_attn_bf16_checked, has_cutlass_int8, EpilogueMode, InputAct,
 };
 use dinkster_nn::{
     exec_linear, pack_combined_linears, pack_linear, prewarm_linear, prewarm_linear_exec,
     runtime_ext::{
-        AttentionConfig, ContextWindowConfig, DenseAttentionKind,
-        StepCacheConfig, StepCacheKind, StepCacheRuntime, StepCacheStats,
+        AttentionConfig, ContextWindowConfig, DenseAttentionKind, StepCacheConfig, StepCacheStats,
     },
     BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec,
 };
 use dinkster_safetensors::SafetensorsFile;
+use dinkster_samplers::{
+    CFGGuider, DiffusionVelocityModel, LatentGeometry, SamplerKind, SecondaryStreamMapping,
+};
 use half::bf16;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -268,13 +271,13 @@ fn run_single_connector(
     let frac: Vec<f32> = (0..s_conn).map(|i| (i as f32) / 4096.0).collect();
     let (cos_tab, sin_tab) = build_split_rope_cos_sin(&frac, s_conn, 1, dim);
 
-    let est_cap = if dim == 4096 { 1344 << 20 } else { 448 << 20 };
-    let mut bb = BlobBuilder::with_capacity(est_cap);
+    let est_cap = if dim == 4096 { 1664 << 20 } else { 512 << 20 };
+    let mut b = BlobBuilder::with_capacity(est_cap);
     let mut layers = Vec::with_capacity(CONN_LAYERS);
     for i in 0..CONN_LAYERS {
         let bp = format!("{conn_pfx}.transformer_1d_blocks.{i}");
-        let qn = bb.push_aligned(&st.read_bf16_bytes(&format!("{bp}.attn1.q_norm.weight"))?);
-        let kn = bb.push_aligned(&st.read_bf16_bytes(&format!("{bp}.attn1.k_norm.weight"))?);
+        let qn = b.push_aligned(&st.read_bf16_bytes(&format!("{bp}.attn1.q_norm.weight"))?);
+        let kn = b.push_aligned(&st.read_bf16_bytes(&format!("{bp}.attn1.k_norm.weight"))?);
         let qkv = pack_combined_linears(
             st,
             &[
@@ -283,19 +286,38 @@ fn run_single_connector(
                 &format!("{bp}.attn1.to_v"),
             ],
             DType::BF16,
-            &mut bb,
+            &mut b,
         )?;
-        let gate = pack_linear(st, &format!("{bp}.attn1.to_gate_logits"), DType::BF16, None, &mut bb)?;
-        let out_p = pack_linear(st, &format!("{bp}.attn1.to_out.0"), DType::BF16, None, &mut bb)?;
-        let ff0 = pack_linear(st, &format!("{bp}.ff.net.0.proj"), DType::BF16, None, &mut bb)?;
-        let ff2 = pack_linear(st, &format!("{bp}.ff.net.2"), DType::BF16, None, &mut bb)?;
+        let gate = pack_linear(st, &format!("{bp}.attn1.to_gate_logits"), DType::BF16, None, &mut b)?;
+        let out_p = pack_linear(st, &format!("{bp}.attn1.to_out.0"), DType::BF16, None, &mut b)?;
+        let ff0 = pack_linear(st, &format!("{bp}.ff.net.0.proj"), DType::BF16, None, &mut b)?;
+        let ff2 = pack_linear(st, &format!("{bp}.ff.net.2"), DType::BF16, None, &mut b)?;
         layers.push((qn, kn, qkv, gate, out_p, ff0, ff2));
     }
-    let blob_vec = bb.finish_vec();
-    let blob_gpu = VmmAllocation::alloc(backend, blob_vec.len())?;
+    let blob_vec = b.finish_vec();
+    let blob_len = blob_vec.len();
+    let blob_gpu = VmmAllocation::alloc(backend, blob_len)?;
     let stream = backend.compute_stream();
-    blob_gpu.copy_from_host_async(0, &blob_vec, stream)?;
+    // Double-buffered 64 MiB pinned DMA upload avoids 2+ GiB `cudaHostAlloc` kernel page-pinning latency!
+    const DMA_CHUNK: usize = 64 << 20;
+    let mut pin_slots = [
+        PinnedHostBuffer::alloc(DMA_CHUNK.min(blob_len.max(256)))?,
+        PinnedHostBuffer::alloc(DMA_CHUNK.min(blob_len.max(256)))?,
+    ];
+    let evs = [GpuEvent::new()?, GpuEvent::new()?];
+    let mut in_flight = [false, false];
+    for (ci, chunk) in blob_vec.chunks(DMA_CHUNK).enumerate() {
+        let p = ci & 1;
+        if in_flight[p] {
+            evs[p].synchronize()?;
+        }
+        dinkster_nn::par_copy_bytes(&mut pin_slots[p].as_mut_slice()[..chunk.len()], chunk);
+        blob_gpu.copy_from_host_async(ci * DMA_CHUNK, &pin_slots[p].as_slice()[..chunk.len()], stream)?;
+        evs[p].record(stream)?;
+        in_flight[p] = true;
+    }
     backend.sync_compute()?;
+    drop(pin_slots);
     drop(blob_vec);
 
     let align = |x: usize| (x + 255) & !255;
@@ -359,32 +381,35 @@ fn run_single_connector(
             let k_contig = (q_contig as *mut u8).add(s_conn * dim * 2) as *mut c_void;
             let v_contig = (k_contig as *mut u8).add(s_conn * dim * 2) as *mut c_void;
             let qkv_u8 = ws.ptr_offset(off_qkv) as *const u8;
-            dinkster_hal::d2d_copy_2d_async(q_contig, dim * 2, qkv_u8 as *const c_void, 3 * dim * 2, dim * 2, s_conn, stream)?;
-            dinkster_hal::d2d_copy_2d_async(k_contig, dim * 2, qkv_u8.add(dim * 2) as *const c_void, 3 * dim * 2, dim * 2, s_conn, stream)?;
-            dinkster_hal::d2d_copy_2d_async(v_contig, dim * 2, qkv_u8.add(2 * dim * 2) as *const c_void, 3 * dim * 2, dim * 2, s_conn, stream)?;
-
-            dk_rms_norm_bf16(q_contig, base_u8.add(*qn) as *const c_void, q_contig, s_conn as i64, dim as i64, QK_NORM_EPS, 0, stream);
-            dk_rms_norm_bf16(k_contig, base_u8.add(*kn) as *const c_void, k_contig, s_conn as i64, dim as i64, QK_NORM_EPS, 0, stream);
-            dk_rope_per_head_bf16(
+            dk_strided_rms_split_rope_bf16(
+                qkv_u8 as *const c_void,
+                (3 * dim) as i64,
+                base_u8.add(*qn) as *const c_void,
+                ws.ptr_offset(off_cos) as *const f32,
+                ws.ptr_offset(off_sin) as *const f32,
                 q_contig,
-                ws.ptr_offset(off_cos) as *const f32,
-                ws.ptr_offset(off_sin) as *const f32,
                 s_conn as i64,
+                dim as i64,
                 heads as i32,
                 d_head as i32,
-                1,
+                QK_NORM_EPS,
                 stream,
             );
-            dk_rope_per_head_bf16(
+            dk_strided_rms_split_rope_bf16(
+                qkv_u8.add(dim * 2) as *const c_void,
+                (3 * dim) as i64,
+                base_u8.add(*kn) as *const c_void,
+                ws.ptr_offset(off_cos) as *const f32,
+                ws.ptr_offset(off_sin) as *const f32,
                 k_contig,
-                ws.ptr_offset(off_cos) as *const f32,
-                ws.ptr_offset(off_sin) as *const f32,
                 s_conn as i64,
+                dim as i64,
                 heads as i32,
                 d_head as i32,
-                1,
+                QK_NORM_EPS,
                 stream,
             );
+            dinkster_hal::d2d_copy_2d_async(v_contig, dim * 2, qkv_u8.add(2 * dim * 2) as *const c_void, 3 * dim * 2, dim * 2, s_conn, stream)?;
 
             flash_attn_bf16_checked(
                 q_contig,
@@ -516,15 +541,13 @@ fn run_single_connector(
     Ok((out_bytes, s_conn))
 }
 
-/// Runs `video_embeddings_connector` and `audio_embeddings_connector` once on GPU and frees all connector VRAM!
-pub fn preprocess_ltx2_text_embeds(
+pub fn preprocess_ltx2_text_embeds_from_st(
     backend: &Arc<CudaBackend>,
-    ckpt_path: impl AsRef<Path>,
+    st: &SafetensorsFile,
     raw_context_f32: &[f32], // [t_in, 6144] (`4096` video + `2048` audio)
     t_in: usize,
 ) -> Result<(Vec<u8>, Vec<u8>, usize)> {
-    let st = SafetensorsFile::open(ckpt_path.as_ref())?;
-    let pfx = detect_key_prefix(&st);
+    let pfx = detect_key_prefix(st);
 
     let mut v_in = Vec::with_capacity(t_in * LTX2_V_DIM);
     let mut a_in = Vec::with_capacity(t_in * LTX2_A_DIM);
@@ -541,7 +564,7 @@ pub fn preprocess_ltx2_text_embeds(
 
     let (v_bytes, s_v) = run_single_connector(
         backend,
-        &st,
+        st,
         &format!("{pfx}video_embeddings_connector"),
         &v_in,
         t_in,
@@ -551,7 +574,7 @@ pub fn preprocess_ltx2_text_embeds(
     )?;
     let (a_bytes, s_a) = run_single_connector(
         backend,
-        &st,
+        st,
         &format!("{pfx}audio_embeddings_connector"),
         &a_in,
         t_in,
@@ -561,6 +584,17 @@ pub fn preprocess_ltx2_text_embeds(
     )?;
     debug_assert_eq!(s_v, s_a);
     Ok((v_bytes, a_bytes, s_v))
+}
+
+/// Runs `video_embeddings_connector` and `audio_embeddings_connector` once on GPU and frees all connector VRAM!
+pub fn preprocess_ltx2_text_embeds(
+    backend: &Arc<CudaBackend>,
+    ckpt_path: impl AsRef<Path>,
+    raw_context_f32: &[f32], // [t_in, 6144] (`4096` video + `2048` audio)
+    t_in: usize,
+) -> Result<(Vec<u8>, Vec<u8>, usize)> {
+    let st = SafetensorsFile::open(ckpt_path.as_ref())?;
+    preprocess_ltx2_text_embeds_from_st(backend, &st, raw_context_f32, t_in)
 }
 
 // ============================================================================
@@ -734,46 +768,72 @@ impl Ltx2AdaBank {
         }
     }
 
+    fn eval_pair(&self, v_sigma: f32, a_sigma: f32) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let v_ts_in = v_sigma * 1000.0;
+        let a_ts_in = a_sigma * 1000.0;
+
+        let (v_ts, v_emb) = self.v_main.eval_scalar(v_ts_in);
+        let (v_pts, _) = self.v_prompt.eval_scalar(v_ts_in);
+        let (a_ts, a_emb) = self.a_main.eval_scalar(a_ts_in);
+        let (a_pts, _) = self.a_prompt.eval_scalar(a_ts_in);
+        let (ca_v, _) = self.ca_v_ss.eval_scalar(v_ts_in);
+        let (ca_a, _) = self.ca_a_ss.eval_scalar(a_ts_in);
+        let (ca_a2v_g, _) = self.ca_a2v_g.eval_scalar(a_ts_in);
+        let (ca_v2a_g, _) = self.ca_v2a_g.eval_scalar(v_ts_in);
+
+        let mut all_blk = vec![0.0f32; LTX2_NUM_LAYERS * BLK_TOTAL_MOD_FLOATS];
+        for (bi, bt) in self.blocks.iter().enumerate() {
+            let dst = &mut all_blk[bi * BLK_TOTAL_MOD_FLOATS..(bi + 1) * BLK_TOTAL_MOD_FLOATS];
+            let (dv, da) = dst.split_at_mut(BLK_V_MOD_FLOATS);
+
+            Self::add_bf16(&mut dv[0..9 * LTX2_V_DIM], &bt.v_ss, &v_ts);
+            Self::add_bf16(&mut dv[9 * LTX2_V_DIM..11 * LTX2_V_DIM], &bt.v_prompt_ss, &v_pts);
+            Self::add_bf16(&mut dv[11 * LTX2_V_DIM..15 * LTX2_V_DIM], &bt.ca_v_ss[0..4 * LTX2_V_DIM], &ca_v);
+            Self::add_bf16(&mut dv[15 * LTX2_V_DIM..16 * LTX2_V_DIM], &bt.ca_v_ss[4 * LTX2_V_DIM..], &ca_a2v_g);
+
+            Self::add_bf16(&mut da[0..9 * LTX2_A_DIM], &bt.a_ss, &a_ts);
+            Self::add_bf16(&mut da[9 * LTX2_A_DIM..11 * LTX2_A_DIM], &bt.a_prompt_ss, &a_pts);
+            Self::add_bf16(&mut da[11 * LTX2_A_DIM..15 * LTX2_A_DIM], &bt.ca_a_ss[0..4 * LTX2_A_DIM], &ca_a);
+            Self::add_bf16(&mut da[15 * LTX2_A_DIM..16 * LTX2_A_DIM], &bt.ca_a_ss[4 * LTX2_A_DIM..], &ca_v2a_g);
+        }
+
+        let mut v_final = vec![0.0f32; 2 * LTX2_V_DIM];
+        Self::add_bf16(&mut v_final[0..LTX2_V_DIM], &self.out_v_ss[0..LTX2_V_DIM], &v_emb);
+        Self::add_bf16(&mut v_final[LTX2_V_DIM..2 * LTX2_V_DIM], &self.out_v_ss[LTX2_V_DIM..], &v_emb);
+
+        let mut a_final = vec![0.0f32; 2 * LTX2_A_DIM];
+        Self::add_bf16(&mut a_final[0..LTX2_A_DIM], &self.out_a_ss[0..LTX2_A_DIM], &a_emb);
+        Self::add_bf16(&mut a_final[LTX2_A_DIM..2 * LTX2_A_DIM], &self.out_a_ss[LTX2_A_DIM..], &a_emb);
+        (all_blk, v_final, a_final)
+    }
+
+    fn prehoist_sigmas(&mut self, sigmas: &[f32]) {
+        let mut todo = Vec::new();
+        for &s in sigmas {
+            if s > 0.0 {
+                let key = (s.to_bits(), s.to_bits());
+                if !self.cache.contains_key(&key) && !todo.contains(&(key, s)) {
+                    todo.push((key, s));
+                }
+            }
+        }
+        if todo.is_empty() {
+            return;
+        }
+        let evaluated: Vec<((u32, u32), (Vec<f32>, Vec<f32>, Vec<f32>))> = todo
+            .into_par_iter()
+            .map(|(key, s)| (key, self.eval_pair(s, s)))
+            .collect();
+        for (key, val) in evaluated {
+            self.cache.insert(key, val);
+        }
+    }
+
     fn eval_or_get(&mut self, v_sigma: f32, a_sigma: f32) -> &(Vec<f32>, Vec<f32>, Vec<f32>) {
         let key = (v_sigma.to_bits(), a_sigma.to_bits());
         if !self.cache.contains_key(&key) {
-            let v_ts_in = v_sigma * 1000.0;
-            let a_ts_in = a_sigma * 1000.0;
-
-            let (v_ts, v_emb) = self.v_main.eval_scalar(v_ts_in);
-            let (v_pts, _) = self.v_prompt.eval_scalar(v_ts_in);
-            let (a_ts, a_emb) = self.a_main.eval_scalar(a_ts_in);
-            let (a_pts, _) = self.a_prompt.eval_scalar(a_ts_in);
-            let (ca_v, _) = self.ca_v_ss.eval_scalar(v_ts_in);
-            let (ca_a, _) = self.ca_a_ss.eval_scalar(a_ts_in);
-            let (ca_a2v_g, _) = self.ca_a2v_g.eval_scalar(a_ts_in);
-            let (ca_v2a_g, _) = self.ca_v2a_g.eval_scalar(v_ts_in);
-
-            let mut all_blk = vec![0.0f32; LTX2_NUM_LAYERS * BLK_TOTAL_MOD_FLOATS];
-            for (bi, bt) in self.blocks.iter().enumerate() {
-                let dst = &mut all_blk[bi * BLK_TOTAL_MOD_FLOATS..(bi + 1) * BLK_TOTAL_MOD_FLOATS];
-                let (dv, da) = dst.split_at_mut(BLK_V_MOD_FLOATS);
-
-                Self::add_bf16(&mut dv[0..9 * LTX2_V_DIM], &bt.v_ss, &v_ts);
-                Self::add_bf16(&mut dv[9 * LTX2_V_DIM..11 * LTX2_V_DIM], &bt.v_prompt_ss, &v_pts);
-                Self::add_bf16(&mut dv[11 * LTX2_V_DIM..15 * LTX2_V_DIM], &bt.ca_v_ss[0..4 * LTX2_V_DIM], &ca_v);
-                Self::add_bf16(&mut dv[15 * LTX2_V_DIM..16 * LTX2_V_DIM], &bt.ca_v_ss[4 * LTX2_V_DIM..], &ca_a2v_g);
-
-                Self::add_bf16(&mut da[0..9 * LTX2_A_DIM], &bt.a_ss, &a_ts);
-                Self::add_bf16(&mut da[9 * LTX2_A_DIM..11 * LTX2_A_DIM], &bt.a_prompt_ss, &a_pts);
-                Self::add_bf16(&mut da[11 * LTX2_A_DIM..15 * LTX2_A_DIM], &bt.ca_a_ss[0..4 * LTX2_A_DIM], &ca_a);
-                Self::add_bf16(&mut da[15 * LTX2_A_DIM..16 * LTX2_A_DIM], &bt.ca_a_ss[4 * LTX2_A_DIM..], &ca_v2a_g);
-            }
-
-            let mut v_final = vec![0.0f32; 2 * LTX2_V_DIM];
-            Self::add_bf16(&mut v_final[0..LTX2_V_DIM], &self.out_v_ss[0..LTX2_V_DIM], &v_emb);
-            Self::add_bf16(&mut v_final[LTX2_V_DIM..2 * LTX2_V_DIM], &self.out_v_ss[LTX2_V_DIM..], &v_emb);
-
-            let mut a_final = vec![0.0f32; 2 * LTX2_A_DIM];
-            Self::add_bf16(&mut a_final[0..LTX2_A_DIM], &self.out_a_ss[0..LTX2_A_DIM], &a_emb);
-            Self::add_bf16(&mut a_final[LTX2_A_DIM..2 * LTX2_A_DIM], &self.out_a_ss[LTX2_A_DIM..], &a_emb);
-
-            self.cache.insert(key, (all_blk, v_final, a_final));
+            let val = self.eval_pair(v_sigma, a_sigma);
+            self.cache.insert(key, val);
         }
         &self.cache[&key]
     }
@@ -903,6 +963,7 @@ struct Ltx2Workspace {
     off_ac_pe_cos: usize,
     off_ac_pe_sin: usize,
     off_step_mods: usize,
+    off_step_mods_bf16: usize,
     off_qi8: usize,
     off_rsc: usize,
     off_ci32: usize,
@@ -951,7 +1012,8 @@ impl Ltx2Workspace {
         let off_ac_pe_cos = align(off_vc_pe_sin + cap_v * (LTX2_A_DIM / 2) * 4);
         let off_ac_pe_sin = align(off_ac_pe_cos + cap_a * (LTX2_A_DIM / 2) * 4);
         let off_step_mods = align(off_ac_pe_sin + cap_a * (LTX2_A_DIM / 2) * 4);
-        let off_qi8 = align(off_step_mods + (LTX2_NUM_LAYERS * BLK_TOTAL_MOD_FLOATS + 8 * LTX2_V_DIM) * 4);
+        let off_step_mods_bf16 = align(off_step_mods + (LTX2_NUM_LAYERS * BLK_TOTAL_MOD_FLOATS + 8 * LTX2_V_DIM) * 4);
+        let off_qi8 = align(off_step_mods_bf16 + LTX2_NUM_LAYERS * BLK_TOTAL_MOD_FLOATS * 2);
         let off_rsc = align(off_qi8 + max_tok * LTX2_V_FF);
         let off_ci32 = align(off_rsc + max_tok * 4);
         let off_act = align(off_ci32 + shared_scratch);
@@ -986,6 +1048,7 @@ impl Ltx2Workspace {
             off_ac_pe_cos,
             off_ac_pe_sin,
             off_step_mods,
+            off_step_mods_bf16,
             off_qi8,
             off_rsc,
             off_ci32,
@@ -1018,7 +1081,36 @@ pub struct Ltx2SampleResult {
     pub cache_stats: Option<StepCacheStats>,
 }
 
-pub struct Ltx2AvEngine {
+/// Pure single-step conditioning payload passed into `Ltx2AvModel` via `DiffusionVelocityModel` / `CFGGuider`.
+pub struct Ltx2Cond<'a> {
+    pub v_ctx_bf16: &'a [u8],
+    pub a_ctx_bf16: &'a [u8],
+    pub ctx_tok: usize,
+    pub vid_f: usize,
+    pub vid_h: usize,
+    pub vid_w: usize,
+    pub aud_t: usize,
+    pub frame_rate: f32,
+    pub attn: AttentionConfig,
+}
+
+fn hash_ctx_pair(v: &[u8], a: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let step_v = (v.len() / 64).max(1);
+    for &b in v.iter().step_by(step_v) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    let step_a = (a.len() / 64).max(1);
+    for &b in a.iter().step_by(step_a) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h ^ ((v.len() as u64) << 32) ^ (a.len() as u64)
+}
+
+/// Pure 48-layer `LTXAVModel` diffusion velocity operator, cleanly separated from `CFGGuider` & samplers.
+pub struct Ltx2AvModel {
     backend: Arc<CudaBackend>,
     ckpt_path: PathBuf,
     ada_bank: Ltx2AdaBank,
@@ -1034,10 +1126,16 @@ pub struct Ltx2AvEngine {
     wsl: Ltx2Workspace,
     prewarmed_shapes: Vec<(usize, usize, usize)>,
     cached_rope_key: Option<(usize, usize, usize, usize, u32)>,
+    cached_ctx_key: Option<(u64, usize)>,
+    ext_in_ev: GpuEvent,
+    ext_out_ev: GpuEvent,
     load_s: f64,
 }
 
-impl Ltx2AvEngine {
+/// Backwards-compatible alias preserving `Ltx2AvEngine` callers.
+pub type Ltx2AvEngine = Ltx2AvModel;
+
+impl Ltx2AvModel {
     pub fn load(
         backend: &Arc<CudaBackend>,
         ckpt_path: impl AsRef<Path>,
@@ -1049,15 +1147,29 @@ impl Ltx2AvEngine {
         let t0 = Instant::now();
         let path_buf = ckpt_path.as_ref().to_path_buf();
         let st = SafetensorsFile::open(&path_buf)?;
-        let key_pfx = detect_key_prefix(&st);
+        Self::load_from_st(backend, &st, path_buf, init_v_tok, init_a_tok, init_ctx_tok, attn_cfg, t0)
+    }
 
-        let ada_bank = Ltx2AdaBank::load(&st, key_pfx)?;
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_st(
+        backend: &Arc<CudaBackend>,
+        st: &SafetensorsFile,
+        path_buf: PathBuf,
+        init_v_tok: usize,
+        init_a_tok: usize,
+        init_ctx_tok: usize,
+        attn_cfg: &AttentionConfig,
+        t0: Instant,
+    ) -> Result<Self> {
+        let key_pfx = detect_key_prefix(st);
+
+        let ada_bank = Ltx2AdaBank::load(st, key_pfx)?;
 
         let mut hb = BlobBuilder::with_capacity(8 << 20);
-        let v_patch_proj = pack_linear(&st, &format!("{key_pfx}patchify_proj"), DType::BF16, None, &mut hb)?;
-        let a_patch_proj = pack_linear(&st, &format!("{key_pfx}audio_patchify_proj"), DType::BF16, None, &mut hb)?;
-        let v_proj_out = pack_linear(&st, &format!("{key_pfx}proj_out"), DType::BF16, None, &mut hb)?;
-        let a_proj_out = pack_linear(&st, &format!("{key_pfx}audio_proj_out"), DType::BF16, None, &mut hb)?;
+        let v_patch_proj = pack_linear(st, &format!("{key_pfx}patchify_proj"), DType::BF16, None, &mut hb)?;
+        let a_patch_proj = pack_linear(st, &format!("{key_pfx}audio_patchify_proj"), DType::BF16, None, &mut hb)?;
+        let v_proj_out = pack_linear(st, &format!("{key_pfx}proj_out"), DType::BF16, None, &mut hb)?;
+        let a_proj_out = pack_linear(st, &format!("{key_pfx}audio_proj_out"), DType::BF16, None, &mut hb)?;
         let kf_key = format!("{key_pfx}keyframes_abs_pos_embedding");
         let kf_abs_pos_off = if st.contains(&kf_key) {
             Some(hb.push_aligned(&st.read_bf16_bytes(&kf_key)?))
@@ -1075,8 +1187,6 @@ impl Ltx2AvEngine {
             attn_cfg,
         );
         let ws = VmmAllocation::alloc(backend, wsl.total_bytes)?;
-        // `off_zero_seg` stays all-zero `i32` (`seg_ids[m] == 0`) so `dk_rms_adaln_segmented_bf16`
-        // and `EpilogueMode::SegmentedGate` broadcast `[1, D]` modulations with ZERO expansion!
         unsafe {
             dinkster_hal::memset_async(
                 ws.ptr_offset(wsl.off_zero_seg),
@@ -1097,14 +1207,17 @@ impl Ltx2AvEngine {
             LTX2_NUM_LAYERS,
             block_cap,
             32 << 20,
-            |bi, sw| pack_ltx2_block(&st, key_pfx, bi, sw),
+            |bi, sw| pack_ltx2_block(st, key_pfx, bi, sw),
             |bi| {
                 let mut b = BlobBuilder::from_vec(vec![0u8; block_cap]);
-                let sp = pack_ltx2_block(&st, key_pfx, bi, &mut b)?;
+                let sp = pack_ltx2_block(st, key_pfx, bi, &mut b)?;
                 Ok((sp, b.finish_vec()))
             },
         )
         .context("Failed to stream-build LTX-2.5 22B AV blocks")?;
+
+        let ext_in_ev = GpuEvent::new()?;
+        let ext_out_ev = GpuEvent::new()?;
 
         backend.sync_all()?;
         let load_s = t0.elapsed().as_secs_f64();
@@ -1125,6 +1238,9 @@ impl Ltx2AvEngine {
             wsl,
             prewarmed_shapes: Vec::new(),
             cached_rope_key: None,
+            cached_ctx_key: None,
+            ext_in_ev,
+            ext_out_ev,
             load_s,
         })
     }
@@ -1135,6 +1251,10 @@ impl Ltx2AvEngine {
 
     pub fn load_seconds(&self) -> f64 {
         self.load_s
+    }
+
+    pub fn prehoist_sigmas(&mut self, sigmas: &[f32]) {
+        self.ada_bank.prehoist_sigmas(sigmas);
     }
 
     pub fn preprocess_text(&self, raw_context_f32: &[f32], t_in: usize) -> Result<(Vec<u8>, Vec<u8>, usize)> {
@@ -1149,6 +1269,7 @@ impl Ltx2AvEngine {
         self.streamer.invalidate_graphs();
         self.prewarmed_shapes.clear();
         self.cached_rope_key = None;
+        self.cached_ctx_key = None;
         let new_wsl = Ltx2Workspace::plan(
             v_tok.max(self.wsl.cap_v),
             a_tok.max(self.wsl.cap_a),
@@ -1189,7 +1310,13 @@ impl Ltx2AvEngine {
                     self.wsl.off_zero_seg,
                     self.backend.compute_stream(),
                 )?;
-                // Prewarm all distinct (M, N, K) shapes in BasicAVTransformerBlock outside CUgraph capture!
+                dinkster_hal::memset_async(
+                    self.ws.ptr_offset(self.wsl.off_step_mods_bf16),
+                    0,
+                    LTX2_NUM_LAYERS * BLK_TOTAL_MOD_FLOATS * 2,
+                    self.backend.compute_stream(),
+                )?;
+                // Prewarm both `EpilogueMode::None` AND `EpilogueMode::UniformGateBf16` CUTLASS kernels outside CUgraph capture!
                 for (lin, m, act) in [
                     (&sp.v_attn1.qkv, v_tok, InputAct::None),
                     (&sp.v_attn1.gate, v_tok, InputAct::None),
@@ -1219,6 +1346,32 @@ impl Ltx2AvEngine {
                         m,
                         DType::BF16,
                         act,
+                        std::ptr::null(),
+                        self.ws.ptr_offset(self.wsl.off_attn_out),
+                        &scratch,
+                    )?;
+                }
+                let dummy_gate_bf16 = self.ws.ptr_offset(self.wsl.off_step_mods_bf16) as *const f32;
+                for (lin, m, act) in [
+                    (&sp.v_attn1.out, v_tok, InputAct::None),
+                    (&sp.a2v_attn.out, v_tok, InputAct::None),
+                    (&sp.v_ff2, v_tok, InputAct::GeluTanh),
+                    (&sp.a_attn1.out, a_tok.max(1), InputAct::None),
+                    (&sp.a_ff2, a_tok.max(1), InputAct::GeluTanh),
+                ] {
+                    exec_linear(
+                        &self.backend,
+                        lin,
+                        dummy_blob,
+                        self.ws.ptr_offset(self.wsl.off_qkv_or_ff),
+                        m,
+                        DType::BF16,
+                        act,
+                        std::ptr::null(),
+                        0.0,
+                        EpilogueMode::UniformGateBf16,
+                        self.ws.ptr_offset(self.wsl.off_attn_out),
+                        dummy_gate_bf16,
                         std::ptr::null(),
                         self.ws.ptr_offset(self.wsl.off_attn_out),
                         &scratch,
@@ -1254,6 +1407,29 @@ impl Ltx2AvEngine {
                             self.backend.compute_stream(),
                         );
                     }
+                } else {
+                    for hd in [128usize, 64] {
+                        let _ = flash_attn_bf16_checked(
+                            self.ws.ptr_offset(self.wsl.off_q),
+                            128 * 32 * hd,
+                            32 * hd,
+                            self.ws.ptr_offset(self.wsl.off_k),
+                            128 * 32 * hd,
+                            32 * hd,
+                            self.ws.ptr_offset(self.wsl.off_v),
+                            128 * 32 * hd,
+                            32 * hd,
+                            self.ws.ptr_offset(self.wsl.off_attn_out),
+                            1,
+                            128,
+                            128,
+                            32,
+                            32,
+                            hd,
+                            false,
+                            self.backend.compute_stream(),
+                        );
+                    }
                 }
             }
         }
@@ -1283,7 +1459,6 @@ impl Ltx2AvEngine {
         stream: *mut c_void,
     ) -> Result<()> {
         let inner = heads * d_head;
-        // Note: `comfy_kitchen_int8` requires `lk >= 64`; for tiny audio sequences `< 64`, FlashBf16 is exact & faster!
         if attn_cfg.dense == DenseAttentionKind::ComfyKitchenInt8 && lq >= 64 && lk >= 64 {
             ck_int8_sdpa_strided(
                 q_ptr,
@@ -1349,8 +1524,7 @@ impl Ltx2AvEngine {
         cos_ptr: *const f32,
         sin_ptr: *const f32,
         residual_dst: *mut c_void,
-        gate_ada_ptr: *const f32,
-        zero_seg_ptr: *const i32,
+        gate_ada_bf16_ptr: *const u16,
         ws: &VmmAllocation,
         wsl: &Ltx2Workspace,
         attn_cfg: &AttentionConfig,
@@ -1383,19 +1557,40 @@ impl Ltx2AvEngine {
             &scratch,
         )?;
 
-        // 2D strided copy `[m_tok, 3 * inner]` -> contiguous `q`, `k`, `v` via `cudaMemcpy2DAsync` (1 CUDA API call per tensor, CUgraph-capturable!)
+        // Fused strided `[m_tok, 3 * inner]` -> full-width `RMSNorm` + `Split-RoPE` -> contiguous `q`, `k` + 1 async 2D copy for `v`!
         let q_ptr = ws.ptr_offset(wsl.off_q);
         let k_ptr = ws.ptr_offset(wsl.off_k);
         let v_ptr = ws.ptr_offset(wsl.off_v);
         let qkv_u8 = ws.ptr_offset(wsl.off_qkv_or_ff) as *const u8;
-        dinkster_hal::d2d_copy_2d_async(q_ptr, inner * 2, qkv_u8 as *const c_void, 3 * inner * 2, inner * 2, m_tok, stream)?;
-        dinkster_hal::d2d_copy_2d_async(k_ptr, inner * 2, qkv_u8.add(inner * 2) as *const c_void, 3 * inner * 2, inner * 2, m_tok, stream)?;
+        dk_strided_rms_split_rope_bf16(
+            qkv_u8 as *const c_void,
+            (3 * inner) as i64,
+            base_u8.add(sa.qn_off) as *const c_void,
+            cos_ptr,
+            sin_ptr,
+            q_ptr,
+            m_tok as i64,
+            inner as i64,
+            heads as i32,
+            d_head as i32,
+            QK_NORM_EPS,
+            stream,
+        );
+        dk_strided_rms_split_rope_bf16(
+            qkv_u8.add(inner * 2) as *const c_void,
+            (3 * inner) as i64,
+            base_u8.add(sa.kn_off) as *const c_void,
+            cos_ptr,
+            sin_ptr,
+            k_ptr,
+            m_tok as i64,
+            inner as i64,
+            heads as i32,
+            d_head as i32,
+            QK_NORM_EPS,
+            stream,
+        );
         dinkster_hal::d2d_copy_2d_async(v_ptr, inner * 2, qkv_u8.add(2 * inner * 2) as *const c_void, 3 * inner * 2, inner * 2, m_tok, stream)?;
-
-        dk_rms_norm_bf16(q_ptr, base_u8.add(sa.qn_off) as *const c_void, q_ptr, m_tok as i64, inner as i64, QK_NORM_EPS, 0, stream);
-        dk_rms_norm_bf16(k_ptr, base_u8.add(sa.kn_off) as *const c_void, k_ptr, m_tok as i64, inner as i64, QK_NORM_EPS, 0, stream);
-        dk_rope_per_head_bf16(q_ptr, cos_ptr, sin_ptr, m_tok as i64, heads as i32, d_head as i32, 1, stream);
-        dk_rope_per_head_bf16(k_ptr, cos_ptr, sin_ptr, m_tok as i64, heads as i32, d_head as i32, 1, stream);
 
         let attn_out = ws.ptr_offset(wsl.off_attn_out);
         Self::run_sdpa_or_ck(
@@ -1442,10 +1637,10 @@ impl Ltx2AvEngine {
             InputAct::None,
             std::ptr::null(),
             0.0,
-            EpilogueMode::SegmentedGate,
+            EpilogueMode::UniformGateBf16,
             residual_dst,
-            gate_ada_ptr,
-            zero_seg_ptr,
+            gate_ada_bf16_ptr as *const f32,
+            std::ptr::null(),
             residual_dst,
             &scratch,
         )
@@ -1465,8 +1660,7 @@ impl Ltx2AvEngine {
         q_cos_sin: Option<(*const f32, *const f32)>,
         k_cos_sin: Option<(*const f32, *const f32)>,
         residual_dst: *mut c_void,
-        gate_ada_ptr: *const f32,
-        zero_seg_ptr: *const i32,
+        gate_ada_bf16_ptr: *const u16,
         ws: &VmmAllocation,
         wsl: &Ltx2Workspace,
         attn_cfg: &AttentionConfig,
@@ -1521,18 +1715,37 @@ impl Ltx2AvEngine {
         )?;
 
         let kv_u8 = ws.ptr_offset(wsl.off_qkv_or_ff) as *const u8;
-        dinkster_hal::d2d_copy_2d_async(k_ptr, inner * 2, kv_u8 as *const c_void, 2 * inner * 2, inner * 2, lk, stream)?;
+        let (qc, qs) = q_cos_sin.unwrap_or((std::ptr::null(), std::ptr::null()));
+        let (kc, ks) = k_cos_sin.unwrap_or((std::ptr::null(), std::ptr::null()));
+        dk_strided_rms_split_rope_bf16(
+            q_ptr,
+            inner as i64,
+            base_u8.add(ca.qn_off) as *const c_void,
+            qc,
+            qs,
+            q_ptr,
+            lq as i64,
+            inner as i64,
+            heads as i32,
+            d_head as i32,
+            QK_NORM_EPS,
+            stream,
+        );
+        dk_strided_rms_split_rope_bf16(
+            kv_u8 as *const c_void,
+            (2 * inner) as i64,
+            base_u8.add(ca.kn_off) as *const c_void,
+            kc,
+            ks,
+            k_ptr,
+            lk as i64,
+            inner as i64,
+            heads as i32,
+            d_head as i32,
+            QK_NORM_EPS,
+            stream,
+        );
         dinkster_hal::d2d_copy_2d_async(v_ptr, inner * 2, kv_u8.add(inner * 2) as *const c_void, 2 * inner * 2, inner * 2, lk, stream)?;
-
-        dk_rms_norm_bf16(q_ptr, base_u8.add(ca.qn_off) as *const c_void, q_ptr, lq as i64, inner as i64, QK_NORM_EPS, 0, stream);
-        dk_rms_norm_bf16(k_ptr, base_u8.add(ca.kn_off) as *const c_void, k_ptr, lk as i64, inner as i64, QK_NORM_EPS, 0, stream);
-
-        if let Some((qc, qs)) = q_cos_sin {
-            dk_rope_per_head_bf16(q_ptr, qc, qs, lq as i64, heads as i32, d_head as i32, 1, stream);
-        }
-        if let Some((kc, ks)) = k_cos_sin {
-            dk_rope_per_head_bf16(k_ptr, kc, ks, lk as i64, heads as i32, d_head as i32, 1, stream);
-        }
 
         let attn_out = ws.ptr_offset(wsl.off_attn_out);
         Self::run_sdpa_or_ck(
@@ -1579,43 +1792,32 @@ impl Ltx2AvEngine {
             InputAct::None,
             std::ptr::null(),
             0.0,
-            EpilogueMode::SegmentedGate,
+            EpilogueMode::UniformGateBf16,
             residual_dst,
-            gate_ada_ptr,
-            zero_seg_ptr,
+            gate_ada_bf16_ptr as *const f32,
+            std::ptr::null(),
             residual_dst,
             &scratch,
         )
     }
 
-    /// Evaluates one full 48-layer `LTXAVModel._forward` step (`(vx, ax) -> (vel_v, vel_a)`).
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_velocity(
+    fn prepare_step_tables(
         &mut self,
         v_ctx_bf16: &[u8],
         a_ctx_bf16: &[u8],
         ctx_tok: usize,
-        vx_f32: &[f32], // [1, 128, vid_f, vid_h, vid_w]
-        ax_f32: &[f32], // [1, 8, aud_t, 16]
         vid_f: usize,
         vid_h: usize,
         vid_w: usize,
         aud_t: usize,
         v_sigma: f32,
         a_sigma: f32,
-        frame_rate: f32,
-        attn_cfg: &AttentionConfig,
-    ) -> Result<(Vec<f32>, Vec<f32>)> {
-        let v_tok = vid_f * vid_h * vid_w;
-        let a_tok = aud_t;
-        let fps = if frame_rate > 0.0 { frame_rate } else { 25.0 };
-
-        self.ensure_capacity(v_tok, a_tok, ctx_tok, attn_cfg)?;
-        self.ensure_prewarmed(v_tok, a_tok, ctx_tok, attn_cfg)?;
-
+        fps: f32,
+    ) -> Result<(usize, usize)> {
         let stream = self.backend.compute_stream();
+        let a_tok = aud_t;
 
-        // Cache RoPE tables on GPU whenever `(vid_f, vid_h, vid_w, aud_t, fps)` stays constant across steps!
         let rope_key = (vid_f, vid_h, vid_w, aud_t, fps.to_bits());
         if self.cached_rope_key != Some(rope_key) {
             let ((vc, vs), (vcc, vcs)) = build_video_3d_and_cross_rope(vid_f, vid_h, vid_w, fps);
@@ -1633,9 +1835,13 @@ impl Ltx2AvEngine {
             self.cached_rope_key = Some(rope_key);
         }
 
-        // Upload context & step AdaLN tables
-        self.ws.copy_from_host_async(self.wsl.off_v_ctx, v_ctx_bf16, stream)?;
-        self.ws.copy_from_host_async(self.wsl.off_a_ctx, a_ctx_bf16, stream)?;
+        let ctx_key = (hash_ctx_pair(v_ctx_bf16, a_ctx_bf16), ctx_tok);
+        if self.cached_ctx_key != Some(ctx_key) {
+            self.ws.copy_from_host_async(self.wsl.off_v_ctx, v_ctx_bf16, stream)?;
+            self.ws.copy_from_host_async(self.wsl.off_a_ctx, a_ctx_bf16, stream)?;
+            self.cached_ctx_key = Some(ctx_key);
+        }
+
         let (blk_mods, v_final_ss, a_final_ss) = {
             let (bm, vf, af) = self.ada_bank.eval_or_get(v_sigma, a_sigma);
             (bm.clone(), vf.clone(), af.clone())
@@ -1645,7 +1851,30 @@ impl Ltx2AvEngine {
         self.ws.upload_slice(self.wsl.off_step_mods, &blk_mods, stream)?;
         self.ws.upload_slice(off_v_fin, &v_final_ss, stream)?;
         self.ws.upload_slice(off_a_fin, &a_final_ss, stream)?;
+        unsafe {
+            dk_cast_f32_to_bf16(
+                self.ws.ptr_offset(self.wsl.off_step_mods) as *const f32,
+                self.ws.ptr_offset(self.wsl.off_step_mods_bf16),
+                (LTX2_NUM_LAYERS * BLK_TOTAL_MOD_FLOATS) as i64,
+                stream,
+            );
+        }
+        Ok((off_v_fin, off_a_fin))
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_core_from_patched_act(
+        &mut self,
+        v_tok: usize,
+        vid_h: usize,
+        vid_w: usize,
+        a_tok: usize,
+        ctx_tok: usize,
+        off_v_fin: usize,
+        off_a_fin: usize,
+        attn_cfg: &AttentionConfig,
+    ) -> Result<()> {
+        let stream = self.backend.compute_stream();
         let scratch = LinearScratch {
             q_act_i8: self.ws.ptr_offset(self.wsl.off_qi8) as *mut i8,
             row_scales: self.ws.ptr_offset(self.wsl.off_rsc) as *mut f32,
@@ -1653,16 +1882,8 @@ impl Ltx2AvEngine {
             act_buf: self.ws.ptr_offset(self.wsl.off_act),
         };
 
-        // Patchify & project video `[v_tok, 128]` -> `off_vx` `[v_tok, 4096]` + frame-0 `keyframes_abs_pos_embedding`!
-        let v_patched = patchify_ltx_video(vx_f32, vid_f, vid_h, vid_w);
-        self.ws.upload_slice(self.wsl.off_io_f32, &v_patched, stream)?;
+        // `off_act` holds `[v_tok, 128]` BF16 video patches and `off_norm_a` holds `[a_tok, 128]` BF16 audio patches
         unsafe {
-            dk_cast_f32_to_bf16(
-                self.ws.ptr_offset(self.wsl.off_io_f32) as *const f32,
-                self.ws.ptr_offset(self.wsl.off_act),
-                (v_tok * LTX2_V_IN_CH) as i64,
-                stream,
-            );
             exec_linear(
                 &self.backend,
                 &self.v_patch_proj,
@@ -1681,7 +1902,6 @@ impl Ltx2AvEngine {
                 &scratch,
             )?;
             if let Some(kf_off) = self.kf_abs_pos_off {
-                // Add `[1, 4096]` `keyframes_abs_pos_embedding` to frame 0 (`0 .. vid_h * vid_w`)!
                 let kf_ptr = (self.head_gpu.as_ptr() as *const u8).add(kf_off) as *const c_void;
                 let frame0_toks = vid_h * vid_w;
                 for r in 0..frame0_toks {
@@ -1693,23 +1913,12 @@ impl Ltx2AvEngine {
                     );
                 }
             }
-        }
-
-        if a_tok > 0 {
-            let a_patched = patchify_ltx_audio(ax_f32, a_tok);
-            self.ws.upload_slice(self.wsl.off_io_f32, &a_patched, stream)?;
-            unsafe {
-                dk_cast_f32_to_bf16(
-                    self.ws.ptr_offset(self.wsl.off_io_f32) as *const f32,
-                    self.ws.ptr_offset(self.wsl.off_act),
-                    (a_tok * LTX2_A_IN_CH) as i64,
-                    stream,
-                );
+            if a_tok > 0 {
                 exec_linear(
                     &self.backend,
                     &self.a_patch_proj,
                     self.head_gpu.as_ptr(),
-                    self.ws.ptr_offset(self.wsl.off_act),
+                    self.ws.ptr_offset(self.wsl.off_norm_a),
                     a_tok,
                     DType::BF16,
                     InputAct::None,
@@ -1749,8 +1958,10 @@ impl Ltx2AvEngine {
 
             let v_mods = (ws.ptr_offset(wsl.off_step_mods) as *const f32).add(bi * BLK_TOTAL_MOD_FLOATS);
             let a_mods = v_mods.add(BLK_V_MOD_FLOATS);
+            let v_mods_bf16 = (ws.ptr_offset(wsl.off_step_mods_bf16) as *const u16).add(bi * BLK_TOTAL_MOD_FLOATS);
+            let a_mods_bf16 = v_mods_bf16.add(BLK_V_MOD_FLOATS);
 
-            // 1. Video Self-Attention (`v_mods[0]=shift_msa, [1]=scale_msa, [2]=gate_msa`) + Text Cross-Attention (`[6..9]`, `[9..11]`)
+            // 1. Video Self-Attention + Text Cross-Attention
             dk_rms_adaln_segmented_bf16(
                 vx_ptr,
                 std::ptr::null(),
@@ -1775,8 +1986,7 @@ impl Ltx2AvEngine {
                 ws.ptr_offset(wsl.off_v_pe_cos) as *const f32,
                 ws.ptr_offset(wsl.off_v_pe_sin) as *const f32,
                 vx_ptr,
-                v_mods.add(2 * LTX2_V_DIM),
-                zero_seg,
+                v_mods_bf16.add(2 * LTX2_V_DIM),
                 ws,
                 wsl,
                 attn_cfg,
@@ -1818,8 +2028,7 @@ impl Ltx2AvEngine {
                 None,
                 None,
                 vx_ptr,
-                v_mods.add(8 * LTX2_V_DIM),
-                zero_seg,
+                v_mods_bf16.add(8 * LTX2_V_DIM),
                 ws,
                 wsl,
                 attn_cfg,
@@ -1851,8 +2060,7 @@ impl Ltx2AvEngine {
                     ws.ptr_offset(wsl.off_a_pe_cos) as *const f32,
                     ws.ptr_offset(wsl.off_a_pe_sin) as *const f32,
                     ax_ptr,
-                    a_mods.add(2 * LTX2_A_DIM),
-                    zero_seg,
+                    a_mods_bf16.add(2 * LTX2_A_DIM),
                     ws,
                     wsl,
                     attn_cfg,
@@ -1894,23 +2102,21 @@ impl Ltx2AvEngine {
                     None,
                     None,
                     ax_ptr,
-                    a_mods.add(8 * LTX2_A_DIM),
-                    zero_seg,
+                    a_mods_bf16.add(8 * LTX2_A_DIM),
                     ws,
                     wsl,
                     attn_cfg,
                 )?;
 
-                // 3. Bidirectional Audio <-> Video Cross-Attention (`ax_norm3` computed BEFORE `a2v`, reused in `v2a`!)
-                //    Remember: in `scale_shift_table_a2v_ca_*` (`av_model.py:319-344`), `[11]=SCALE_a2v, [12]=SHIFT_a2v, [13]=SCALE_v2a, [14]=SHIFT_v2a, [15]=gate`!
+                // 3. Bidirectional Audio <-> Video Cross-Attention
                 dk_rms_norm_bf16(ax_ptr, std::ptr::null(), ax_norm3, a_tok as i64, LTX2_A_DIM as i64, STD_NORM_EPS, 0, s_ptr);
 
-                // 3a. Audio -> Video (`Q = vx_scaled`, `KV = ax_scaled`)
+                // 3a. Audio -> Video
                 dk_rms_adaln_segmented_bf16(
                     vx_ptr,
                     std::ptr::null(),
-                    v_mods.add(12 * LTX2_V_DIM), // shift_a2v_v
-                    v_mods.add(11 * LTX2_V_DIM), // scale_a2v_v
+                    v_mods.add(12 * LTX2_V_DIM),
+                    v_mods.add(11 * LTX2_V_DIM),
                     zero_seg,
                     norm_v,
                     v_tok as i64,
@@ -1921,8 +2127,8 @@ impl Ltx2AvEngine {
                 );
                 dk_scale_shift_segmented_bf16(
                     ax_norm3,
-                    a_mods.add(12 * LTX2_A_DIM), // shift_a2v_a
-                    a_mods.add(11 * LTX2_A_DIM), // scale_a2v_a
+                    a_mods.add(12 * LTX2_A_DIM),
+                    a_mods.add(11 * LTX2_A_DIM),
                     zero_seg,
                     norm_a,
                     a_tok as i64,
@@ -1948,18 +2154,17 @@ impl Ltx2AvEngine {
                         ws.ptr_offset(wsl.off_ac_pe_sin) as *const f32,
                     )),
                     vx_ptr,
-                    v_mods.add(15 * LTX2_V_DIM), // gate_out_a2v
-                    zero_seg,
+                    v_mods_bf16.add(15 * LTX2_V_DIM),
                     ws,
                     wsl,
                     attn_cfg,
                 )?;
 
-                // 3b. Video -> Audio (`Q = ax_scaled` from `ax_norm3`, `KV = vx_scaled` from updated `vx`!)
+                // 3b. Video -> Audio
                 dk_scale_shift_segmented_bf16(
                     ax_norm3,
-                    a_mods.add(14 * LTX2_A_DIM), // shift_v2a_a
-                    a_mods.add(13 * LTX2_A_DIM), // scale_v2a_a
+                    a_mods.add(14 * LTX2_A_DIM),
+                    a_mods.add(13 * LTX2_A_DIM),
                     zero_seg,
                     norm_a,
                     a_tok as i64,
@@ -1969,8 +2174,8 @@ impl Ltx2AvEngine {
                 dk_rms_adaln_segmented_bf16(
                     vx_ptr,
                     std::ptr::null(),
-                    v_mods.add(14 * LTX2_V_DIM), // shift_v2a_v
-                    v_mods.add(13 * LTX2_V_DIM), // scale_v2a_v
+                    v_mods.add(14 * LTX2_V_DIM),
+                    v_mods.add(13 * LTX2_V_DIM),
                     zero_seg,
                     norm_v,
                     v_tok as i64,
@@ -1998,15 +2203,14 @@ impl Ltx2AvEngine {
                         ws.ptr_offset(wsl.off_vc_pe_sin) as *const f32,
                     )),
                     ax_ptr,
-                    a_mods.add(15 * LTX2_A_DIM), // gate_out_v2a
-                    zero_seg,
+                    a_mods_bf16.add(15 * LTX2_A_DIM),
                     ws,
                     wsl,
                     attn_cfg,
                 )?;
             }
 
-            // 4. Video FeedForward (`v_mods[3]=shift_mlp, [4]=scale_mlp, [5]=gate_mlp` + fused `InputAct::GeluTanh`!)
+            // 4. Video FeedForward (`InputAct::GeluTanh` + `EpilogueMode::UniformGateBf16`)
             dk_rms_adaln_segmented_bf16(
                 vx_ptr,
                 std::ptr::null(),
@@ -2047,10 +2251,10 @@ impl Ltx2AvEngine {
                 InputAct::GeluTanh,
                 std::ptr::null(),
                 0.0,
-                EpilogueMode::SegmentedGate,
+                EpilogueMode::UniformGateBf16,
                 vx_ptr,
-                v_mods.add(5 * LTX2_V_DIM),
-                zero_seg,
+                v_mods_bf16.add(5 * LTX2_V_DIM) as *const f32,
+                std::ptr::null(),
                 vx_ptr,
                 &blk_sc,
             )?;
@@ -2097,10 +2301,10 @@ impl Ltx2AvEngine {
                     InputAct::GeluTanh,
                     std::ptr::null(),
                     0.0,
-                    EpilogueMode::SegmentedGate,
+                    EpilogueMode::UniformGateBf16,
                     ax_ptr,
-                    a_mods.add(5 * LTX2_A_DIM),
-                    zero_seg,
+                    a_mods_bf16.add(5 * LTX2_A_DIM) as *const f32,
+                    std::ptr::null(),
                     ax_ptr,
                     &blk_sc,
                 )?;
@@ -2109,8 +2313,8 @@ impl Ltx2AvEngine {
             Ok(())
         })?;
 
-        // Final Output LayerNorm + Scale-Shift + `proj_out` / `audio_proj_out`
-        let (v_rows, a_rows) = unsafe {
+        // Final Output LayerNorm + Scale-Shift + `proj_out` -> `off_act` (`[v_tok, 128]` BF16) and `audio_proj_out` -> `off_norm_a` (`[a_tok, 128]` BF16)
+        unsafe {
             let zero_seg = self.ws.ptr_offset(self.wsl.off_zero_seg) as *const i32;
             let vf_ptr = self.ws.ptr_offset(off_v_fin) as *const f32;
             dk_layer_norm_bf16(
@@ -2150,32 +2354,25 @@ impl Ltx2AvEngine {
                 self.ws.ptr_offset(self.wsl.off_act),
                 &scratch,
             )?;
-            dk_cast_bf16_to_f32(
-                self.ws.ptr_offset(self.wsl.off_act),
-                self.ws.ptr_offset(self.wsl.off_io_f32) as *mut f32,
-                (v_tok * LTX2_V_IN_CH) as i64,
-                stream,
-            );
-            let vr = self.ws.download_vec::<f32>(self.wsl.off_io_f32, v_tok * LTX2_V_IN_CH)?;
 
-            let ar = if a_tok > 0 {
+            if a_tok > 0 {
                 let af_ptr = self.ws.ptr_offset(off_a_fin) as *const f32;
                 dk_layer_norm_bf16(
                     self.ws.ptr_offset(self.wsl.off_ax),
                     std::ptr::null(),
                     std::ptr::null(),
-                    self.ws.ptr_offset(self.wsl.off_norm_a),
+                    self.ws.ptr_offset(self.wsl.off_ax_norm3),
                     a_tok as i64,
                     LTX2_A_DIM as i64,
                     STD_NORM_EPS,
                     stream,
                 );
                 dk_scale_shift_segmented_bf16(
-                    self.ws.ptr_offset(self.wsl.off_norm_a),
+                    self.ws.ptr_offset(self.wsl.off_ax_norm3),
                     af_ptr,
                     af_ptr.add(LTX2_A_DIM),
                     zero_seg,
-                    self.ws.ptr_offset(self.wsl.off_norm_a),
+                    self.ws.ptr_offset(self.wsl.off_ax_norm3),
                     a_tok as i64,
                     LTX2_A_DIM as i64,
                     stream,
@@ -2184,7 +2381,7 @@ impl Ltx2AvEngine {
                     &self.backend,
                     &self.a_proj_out,
                     self.head_gpu.as_ptr(),
-                    self.ws.ptr_offset(self.wsl.off_norm_a),
+                    self.ws.ptr_offset(self.wsl.off_ax_norm3),
                     a_tok,
                     DType::BF16,
                     InputAct::None,
@@ -2194,33 +2391,191 @@ impl Ltx2AvEngine {
                     std::ptr::null_mut(),
                     std::ptr::null(),
                     std::ptr::null(),
-                    self.ws.ptr_offset(self.wsl.off_act),
+                    self.ws.ptr_offset(self.wsl.off_norm_a),
                     &scratch,
                 )?;
-                dk_cast_bf16_to_f32(
-                    self.ws.ptr_offset(self.wsl.off_act),
-                    self.ws.ptr_offset(self.wsl.off_io_f32) as *mut f32,
-                    (a_tok * LTX2_A_IN_CH) as i64,
+            }
+        }
+        let _ = dk_silu_bf16;
+        Ok(())
+    }
+
+    /// Zero-copy GPU-to-GPU velocity evaluation directly from/to external CUDA device pointers
+    /// (e.g. PyTorch `tensor.data_ptr()` on `torch.cuda.current_stream()`), eliminating all PCIe bounces!
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn forward_velocity_device(
+        &mut self,
+        v_ctx_bf16: &[u8],
+        a_ctx_bf16: &[u8],
+        ctx_tok: usize,
+        vx_dev: *const c_void, // [1, 128, vid_f, vid_h, vid_w] on GPU
+        ax_dev: *const c_void, // [1, 8, aud_t, 16] on GPU (may be null when aud_t == 0)
+        in_dtype: DType,
+        out_vx_dev: *mut c_void,
+        out_ax_dev: *mut c_void,
+        out_dtype: DType,
+        vid_f: usize,
+        vid_h: usize,
+        vid_w: usize,
+        aud_t: usize,
+        v_sigma: f32,
+        a_sigma: f32,
+        frame_rate: f32,
+        attn_cfg: &AttentionConfig,
+        caller_stream: *mut c_void,
+    ) -> Result<()> {
+        let v_tok = vid_f * vid_h * vid_w;
+        let a_tok = aud_t;
+        let fps = if frame_rate > 0.0 { frame_rate } else { 25.0 };
+
+        self.ensure_capacity(v_tok, a_tok, ctx_tok, attn_cfg)?;
+        self.ensure_prewarmed(v_tok, a_tok, ctx_tok, attn_cfg)?;
+
+        let stream = self.backend.compute_stream();
+        if !caller_stream.is_null() && caller_stream != stream {
+            self.ext_in_ev.record(caller_stream)?;
+            self.ext_in_ev.wait_on(stream)?;
+        }
+
+        let (off_v_fin, off_a_fin) = self.prepare_step_tables(
+            v_ctx_bf16, a_ctx_bf16, ctx_tok, vid_f, vid_h, vid_w, aud_t, v_sigma, a_sigma, fps,
+        )?;
+
+        dk_transpose_to_bf16(
+            vx_dev,
+            self.ws.ptr_offset(self.wsl.off_act),
+            LTX2_V_IN_CH as i64,
+            v_tok as i64,
+            in_dtype.gemm_code(),
+            stream,
+        );
+        if a_tok > 0 && !ax_dev.is_null() {
+            dk_ltx_audio_patchify_to_bf16(
+                ax_dev,
+                self.ws.ptr_offset(self.wsl.off_norm_a),
+                a_tok as i64,
+                in_dtype.gemm_code(),
+                stream,
+            );
+        }
+
+        self.run_core_from_patched_act(v_tok, vid_h, vid_w, a_tok, ctx_tok, off_v_fin, off_a_fin, attn_cfg)?;
+
+        dk_transpose_from_bf16(
+            self.ws.ptr_offset(self.wsl.off_act),
+            out_vx_dev,
+            v_tok as i64,
+            LTX2_V_IN_CH as i64,
+            out_dtype.gemm_code(),
+            stream,
+        );
+        if a_tok > 0 && !out_ax_dev.is_null() {
+            dk_ltx_audio_unpatchify_from_bf16(
+                self.ws.ptr_offset(self.wsl.off_norm_a),
+                out_ax_dev,
+                a_tok as i64,
+                out_dtype.gemm_code(),
+                stream,
+            );
+        }
+
+        if !caller_stream.is_null() && caller_stream != stream {
+            self.ext_out_ev.record(stream)?;
+            self.ext_out_ev.wait_on(caller_stream)?;
+        } else if caller_stream.is_null() {
+            self.backend.sync_compute()?;
+        }
+        Ok(())
+    }
+
+    /// Evaluates one full 48-layer `LTXAVModel._forward` step (`(vx, ax) -> (vel_v, vel_a)`),
+    /// performing video/audio patchify & unpatchify 100% on GPU!
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_velocity(
+        &mut self,
+        v_ctx_bf16: &[u8],
+        a_ctx_bf16: &[u8],
+        ctx_tok: usize,
+        vx_f32: &[f32], // [1, 128, vid_f, vid_h, vid_w]
+        ax_f32: &[f32], // [1, 8, aud_t, 16]
+        vid_f: usize,
+        vid_h: usize,
+        vid_w: usize,
+        aud_t: usize,
+        v_sigma: f32,
+        a_sigma: f32,
+        frame_rate: f32,
+        attn_cfg: &AttentionConfig,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let v_tok = vid_f * vid_h * vid_w;
+        let a_tok = aud_t;
+        let fps = if frame_rate > 0.0 { frame_rate } else { 25.0 };
+
+        self.ensure_capacity(v_tok, a_tok, ctx_tok, attn_cfg)?;
+        self.ensure_prewarmed(v_tok, a_tok, ctx_tok, attn_cfg)?;
+
+        let stream = self.backend.compute_stream();
+        let (off_v_fin, off_a_fin) = self.prepare_step_tables(
+            v_ctx_bf16, a_ctx_bf16, ctx_tok, vid_f, vid_h, vid_w, aud_t, v_sigma, a_sigma, fps,
+        )?;
+
+        self.ws.upload_slice(self.wsl.off_io_f32, vx_f32, stream)?;
+        unsafe {
+            dk_transpose_to_bf16(
+                self.ws.ptr_offset(self.wsl.off_io_f32),
+                self.ws.ptr_offset(self.wsl.off_act),
+                LTX2_V_IN_CH as i64,
+                v_tok as i64,
+                DType::F32.gemm_code(),
+                stream,
+            );
+        }
+        if a_tok > 0 {
+            self.ws.upload_slice(self.wsl.off_io_f32, ax_f32, stream)?;
+            unsafe {
+                dk_ltx_audio_patchify_to_bf16(
+                    self.ws.ptr_offset(self.wsl.off_io_f32),
+                    self.ws.ptr_offset(self.wsl.off_norm_a),
+                    a_tok as i64,
+                    DType::F32.gemm_code(),
                     stream,
                 );
-                self.ws.download_vec::<f32>(self.wsl.off_io_f32, a_tok * LTX2_A_IN_CH)?
-            } else {
-                Vec::new()
-            };
-            (vr, ar)
-        };
+            }
+        }
 
-        let _ = dk_silu_bf16;
-        let vel_v = unpatchify_ltx_video(&v_rows, vid_f, vid_h, vid_w);
+        self.run_core_from_patched_act(v_tok, vid_h, vid_w, a_tok, ctx_tok, off_v_fin, off_a_fin, attn_cfg)?;
+
+        unsafe {
+            dk_transpose_from_bf16(
+                self.ws.ptr_offset(self.wsl.off_act),
+                self.ws.ptr_offset(self.wsl.off_io_f32),
+                v_tok as i64,
+                LTX2_V_IN_CH as i64,
+                DType::F32.gemm_code(),
+                stream,
+            );
+        }
+        let vel_v = self.ws.download_vec::<f32>(self.wsl.off_io_f32, v_tok * LTX2_V_IN_CH)?;
+
         let vel_a = if a_tok > 0 {
-            unpatchify_ltx_audio(&a_rows, a_tok)
+            unsafe {
+                dk_ltx_audio_unpatchify_from_bf16(
+                    self.ws.ptr_offset(self.wsl.off_norm_a),
+                    self.ws.ptr_offset(self.wsl.off_io_f32),
+                    a_tok as i64,
+                    DType::F32.gemm_code(),
+                    stream,
+                );
+            }
+            self.ws.download_vec::<f32>(self.wsl.off_io_f32, a_tok * LTX2_A_IN_CH)?
         } else {
             Vec::new()
         };
+        let _ = (patchify_ltx_video, unpatchify_ltx_video, patchify_ltx_audio, unpatchify_ltx_audio);
         Ok((vel_v, vel_a))
     }
 
-    /// Runs Euler flow-matching sampling over `sigmas` (`CONST`: `denoised = x - sigma * vel`, `x += vel * dt`)!
+    /// Runs Euler flow-matching sampling over `sigmas` via the model-agnostic `dinkster_samplers::CFGGuider`!
     #[allow(clippy::too_many_arguments)]
     pub fn sample_euler(
         &mut self,
@@ -2236,135 +2591,86 @@ impl Ltx2AvEngine {
         sigmas: &[f32],
         options: &Ltx2SampleOptions,
     ) -> Result<Ltx2SampleResult> {
-        let steps = sigmas.len().saturating_sub(1);
-        let mut x_v: Vec<f32> = noise_video.iter().map(|&n| sigmas[0] * n).collect();
-        let mut x_a: Vec<f32> = noise_audio.iter().map(|&n| sigmas[0] * n).collect();
-        let mut step0_v = Vec::new();
-        let mut step0_a = Vec::new();
-        let mut step_times_s = Vec::with_capacity(steps);
-
-        let mut cache_rt = options
-            .step_cache
-            .as_ref()
-            .map(|cfg| StepCacheRuntime::new(cfg.clone(), 2.05, steps));
-
-        let t_samp0 = Instant::now();
-        for step_idx in 0..steps {
-            let ts0 = Instant::now();
-            let sigma = sigmas[step_idx];
-            let sigma_next = sigmas[step_idx + 1];
-            let dt = sigma_next - sigma;
-
-            let mut lazy_pend = None;
-            let mut cached_den = None;
-            if let Some(ref mut crt) = cache_rt {
-                if crt.kind() == StepCacheKind::LazyCache {
-                    let sub_f = options.step_cache.as_ref().unwrap().subsample_factor;
-                    let x_sub = StepCacheRuntime::subsample_packed_flat(&x_v, &x_a, sub_f);
-                    match crt.check_skip_or_prepare(step_idx, sigma, &x_v, &x_a, &x_sub) {
-                        Ok(pair) => cached_den = Some(pair),
-                        Err(pend) => lazy_pend = Some((pend, x_sub)),
-                    }
-                }
-            }
-
-            let (den_v, den_a) = if let Some(pair) = cached_den {
-                pair
-            } else {
-                let mut easy_pend = None;
-                let mut cached_vel = None;
-                if let Some(ref mut crt) = cache_rt {
-                    if crt.kind() == StepCacheKind::EasyCache {
-                        let sub_f = options.step_cache.as_ref().unwrap().subsample_factor;
-                        let x_sub = StepCacheRuntime::subsample_spatial_5d(
-                            &x_v,
-                            LTX2_V_IN_CH,
-                            vid_f,
-                            vid_h,
-                            vid_w,
-                            sub_f,
-                        );
-                        match crt.check_skip_or_prepare(step_idx, sigma, &x_v, &x_a, &x_sub) {
-                            Ok(vp) => cached_vel = Some(vp),
-                            Err(pend) => easy_pend = Some((pend, x_sub)),
-                        }
-                    }
-                }
-
-                let (vel_v, vel_a) = if let Some(vp) = cached_vel {
-                    vp
-                } else {
-                    let (vv, va) = self.forward_velocity(
-                        v_ctx_bf16,
-                        a_ctx_bf16,
-                        ctx_tok,
-                        &x_v,
-                        &x_a,
-                        vid_f,
-                        vid_h,
-                        vid_w,
-                        aud_t,
-                        sigma,
-                        sigma,
-                        options.frame_rate,
-                        &options.attn,
-                    )?;
-                    if let (Some(ref mut crt), Some((pend, x_sub))) = (&mut cache_rt, easy_pend) {
-                        let sub_f = options.step_cache.as_ref().unwrap().subsample_factor;
-                        let out_sub = StepCacheRuntime::subsample_spatial_5d(
-                            &vv,
-                            LTX2_V_IN_CH,
-                            vid_f,
-                            vid_h,
-                            vid_w,
-                            sub_f,
-                        );
-                        crt.observe_step_output(sigma, pend, &x_v, &x_a, x_sub, &vv, &va, out_sub);
-                    }
-                    (vv, va)
-                };
-
-                let dv: Vec<f32> = x_v.iter().zip(vel_v.iter()).map(|(&x, &v)| x - sigma * v).collect();
-                let da: Vec<f32> = x_a.iter().zip(vel_a.iter()).map(|(&x, &v)| x - sigma * v).collect();
-                (dv, da)
-            };
-
-            if let (Some(ref mut crt), Some((pend, x_sub))) = (&mut cache_rt, lazy_pend) {
-                let sub_f = options.step_cache.as_ref().unwrap().subsample_factor;
-                let out_sub = StepCacheRuntime::subsample_packed_flat(&den_v, &den_a, sub_f);
-                crt.observe_step_output(sigma, pend, &x_v, &x_a, x_sub, &den_v, &den_a, out_sub);
-            }
-
-            if step_idx == 0 {
-                step0_v = den_v.clone();
-                step0_a = den_a.clone();
-            }
-
-            let inv_s = 1.0 / sigma.max(1e-6);
-            for i in 0..x_v.len() {
-                x_v[i] += (x_v[i] - den_v[i]) * inv_s * dt;
-            }
-            for i in 0..x_a.len() {
-                x_a[i] += (x_a[i] - den_a[i]) * inv_s * dt;
-            }
-            step_times_s.push(ts0.elapsed().as_secs_f64());
-        }
-
-        let sample_wall_s = t_samp0.elapsed().as_secs_f64();
+        let cond = Ltx2Cond {
+            v_ctx_bf16,
+            a_ctx_bf16,
+            ctx_tok,
+            vid_f,
+            vid_h,
+            vid_w,
+            aud_t,
+            frame_rate: options.frame_rate,
+            attn: options.attn.clone(),
+        };
+        let geo = LatentGeometry {
+            primary_channels: LTX2_V_IN_CH,
+            vid_f,
+            vid_h,
+            vid_w,
+            secondary_channels: LTX2_A_CH,
+            secondary_spatial_per_t: LTX2_A_FREQ,
+            aud_t,
+        };
+        let guider = CFGGuider {
+            cfg_scale: 1.0,
+            sampler: SamplerKind::Euler,
+            secondary_mapping: SecondaryStreamMapping::Identity,
+            step_cache: options.step_cache.clone(),
+            cache_shift_hint: 2.05,
+            denoise_mask: None,
+            secondary_denoise_mask: None,
+        };
+        let gres = guider.sample(self, &cond, None, noise_video, noise_audio, sigmas, &geo)?;
         self.backend.sync_all()?;
-
         Ok(Ltx2SampleResult {
-            sigmas: sigmas.to_vec(),
-            step0_denoised_video: step0_v,
-            step0_denoised_audio: step0_a,
-            final_video_latent: x_v,
-            final_audio_latent: x_a,
-            load_s: self.load_s,
-            sample_wall_s,
-            step_times_s,
-            num_resident_blocks: self.num_resident_blocks(),
-            cache_stats: cache_rt.map(|c| c.stats),
+            sigmas: gres.sigmas,
+            step0_denoised_video: gres.step0_denoised_video,
+            step0_denoised_audio: gres.step0_denoised_audio,
+            final_video_latent: gres.final_video_latent,
+            final_audio_latent: gres.final_audio_latent,
+            load_s: gres.load_s,
+            sample_wall_s: gres.sample_wall_s,
+            step_times_s: gres.step_times_s,
+            num_resident_blocks: gres.num_resident_blocks,
+            cache_stats: gres.cache_stats,
         })
+    }
+}
+
+impl DiffusionVelocityModel for Ltx2AvModel {
+    type Cond<'a> = Ltx2Cond<'a>;
+
+    fn num_resident_blocks(&self) -> usize {
+        Ltx2AvModel::num_resident_blocks(self)
+    }
+
+    fn load_seconds(&self) -> f64 {
+        Ltx2AvModel::load_seconds(self)
+    }
+
+    fn forward_step_velocity(
+        &mut self,
+        x_primary: &[f32],
+        x_secondary: &[f32],
+        sigma: f32,
+        _step_idx: usize,
+        cond: &Self::Cond<'_>,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.forward_velocity(
+            cond.v_ctx_bf16,
+            cond.a_ctx_bf16,
+            cond.ctx_tok,
+            x_primary,
+            x_secondary,
+            cond.vid_f,
+            cond.vid_h,
+            cond.vid_w,
+            cond.aud_t,
+            sigma,
+            sigma,
+            cond.frame_rate,
+            &cond.attn,
+        )
     }
 }
 
@@ -2396,16 +2702,19 @@ pub fn sample_ltx2_av_with_options(
             }
         });
 
+    let path_buf = ckpt_path.as_ref().to_path_buf();
+    let st = SafetensorsFile::open(&path_buf)?;
+
     let (v_ctx_bf16, a_ctx_bf16, ctx_tok) = if ctx_is_already_processed {
         let mut vb = Vec::with_capacity(ctx_in_tokens * LTX2_V_DIM);
         let mut ab = Vec::with_capacity(ctx_in_tokens * LTX2_A_DIM);
-        let st = LTX2_V_DIM + LTX2_A_DIM;
+        let stride = LTX2_V_DIM + LTX2_A_DIM;
         for t in 0..ctx_in_tokens {
-            let row = &raw_or_processed_ctx_f32[t * st..(t + 1) * st];
+            let row = &raw_or_processed_ctx_f32[t * stride..(t + 1) * stride];
             for &x in &row[0..LTX2_V_DIM] {
                 vb.push(bf16::from_f32(x));
             }
-            for &x in &row[LTX2_V_DIM..st] {
+            for &x in &row[LTX2_V_DIM..stride] {
                 ab.push(bf16::from_f32(x));
             }
         }
@@ -2415,19 +2724,17 @@ pub fn sample_ltx2_av_with_options(
             ctx_in_tokens,
         )
     } else {
-        preprocess_ltx2_text_embeds(backend, ckpt_path.as_ref(), raw_or_processed_ctx_f32, ctx_in_tokens)?
+        preprocess_ltx2_text_embeds_from_st(backend, &st, raw_or_processed_ctx_f32, ctx_in_tokens)?
     };
 
     let v_tok = vid_f * vid_h * vid_w;
-    let mut engine = Ltx2AvEngine::load(backend, ckpt_path.as_ref(), v_tok, aud_t, ctx_tok, &options.attn)?;
-    // Pre-hoist all schedule sigmas + prewarm kernels before starting sampling stopwatch!
-    for &s in &sigmas[..sigmas.len().saturating_sub(1)] {
-        let _ = engine.ada_bank.eval_or_get(s, s);
-    }
-    engine.ensure_prewarmed(v_tok, aud_t, ctx_tok, &options.attn)?;
+    let mut model = Ltx2AvModel::load_from_st(backend, &st, path_buf, v_tok, aud_t, ctx_tok, &options.attn, t_total0)?;
+    drop(st);
+    model.prehoist_sigmas(&sigmas);
+    model.ensure_prewarmed(v_tok, aud_t, ctx_tok, &options.attn)?;
     let total_load_s = t_total0.elapsed().as_secs_f64();
 
-    let mut res = engine.sample_euler(
+    let mut res = model.sample_euler(
         &v_ctx_bf16,
         &a_ctx_bf16,
         ctx_tok,

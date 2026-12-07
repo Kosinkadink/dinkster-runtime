@@ -1,0 +1,46 @@
+{
+  "suite": "h3_context_windows",
+  "engine": "python",
+  "budget_gib": 96.0,
+  "vid_t": 33,
+  "aud_t": 181,
+  "context_length": 17,
+  "context_overlap": 8,
+  "steps": 8,
+  "attn_mode": "ck_int8",
+  "load_s": 0.2974,
+  "sample_wall_s": 17.1215,
+  "step0_s": 4.9328,
+  "warm_step_mean_s": 1.741,
+  "step_times_s": [
+    4.9328,
+    1.7294,
+    1.7624,
+    1.7365,
+    1.7408,
+    1.7366,
+    1.7406,
+    1.7408
+  ],
+  "torch_dit_max_alloc_mib": 20805.22,
+  "rust_vmm_peak_mib": 0.0,
+  "dit_peak_nvml_delta_mib": 21758.0,
+  "overall_peak_nvml_delta_mib": 21758.0,
+  "num_resident_blocks": -1,
+  "parity": {
+    "final_video": {
+      "cosine_sim": 1.0,
+      "sqnr_db": 999.0,
+      "psnr_01_db": 999.0,
+      "max_abs_diff": 0.0,
+      "mean_abs_diff": 0.0
+    },
+    "final_audio": {
+      "cosine_sim": 1.0,
+      "sqnr_db": 999.0,
+      "psnr_01_db": 999.0,
+      "max_abs_diff": 0.0,
+      "mean_abs_diff": 0.0
+    }
+  }
+}

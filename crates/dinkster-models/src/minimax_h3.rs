@@ -15,20 +15,24 @@ use anyhow::{bail, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
     ck_int8_sdpa_scratch_bytes, ck_int8_sdpa_strided, dk_cast_f32_to_bf16,
-    dk_qk_rms_rope_split_half_bf16, dk_rms_adaln_segmented_bf16, dk_rms_norm_bf16, dk_silu_f32,
-    flash_attn_bf16_checked, has_cutlass_int8, launch_sol_attn, sol_attn_workspace_bytes,
-    EpilogueMode, InputAct,
+    dk_h3_pack_audio_to_f32, dk_h3_patchify_video_to_f32, dk_h3_unpack_neg_audio_from_f32,
+    dk_h3_unpatchify_neg_video_from_f32, dk_qk_rms_rope_split_half_bf16,
+    dk_rms_adaln_segmented_bf16, dk_rms_norm_bf16, dk_silu_f32, flash_attn_bf16_checked,
+    has_cutlass_int8, launch_sol_attn, sol_attn_workspace_bytes, EpilogueMode, InputAct,
 };
 use dinkster_nn::{
     exec_linear, pack_linear, pack_linear_to_vmm_at, prewarm_linear, prewarm_linear_exec,
     runtime_ext::{
         percent_to_sigma_shifted, AttentionConfig, ContextWindowConfig, ContextWindowScheduler,
         DenseAttentionKind, PreparedMultimodalWindow, SegmentKind, SequenceLayout, SequenceSegment,
-        StepCacheConfig, StepCacheKind, StepCacheRuntime, StepCacheStats,
+        StepCacheConfig, StepCacheStats,
     },
     BlobBuilder, BlobSink, BlockStreamer, GpuLoraMerger, LinearScratch, LinearSpec, SliceBlobWriter,
 };
 use dinkster_safetensors::{LoraArchive, SafetensorsFile};
+use dinkster_samplers::{
+    CFGGuider, DiffusionVelocityModel, LatentGeometry, SamplerKind, SecondaryStreamMapping,
+};
 use half::bf16;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -1827,9 +1831,92 @@ enum WindowStateStorage {
     },
 }
 
-/// Persistent loaded MiniMax H3 engine supporting both single-step `forward_velocity` (for Python `CFGGuider` /
-/// `KSampler` workflow bridge) AND full-loop `sample` (with `EasyCache`, `LazyCache`, and Window-Fused `ContextWindows`).
-pub struct MiniMaxH3Engine {
+fn h3_cond_fingerprint(
+    text_len: usize,
+    vid_t: usize,
+    orig_h: usize,
+    orig_w: usize,
+    aud_t: usize,
+    cond: &H3Conditioning,
+) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |acc: &mut u64, v: u64| {
+        *acc ^= v;
+        *acc = acc.wrapping_mul(0x1000_0000_01b3);
+    };
+    mix(&mut h, text_len as u64);
+    mix(&mut h, vid_t as u64);
+    mix(&mut h, orig_h as u64);
+    mix(&mut h, orig_w as u64);
+    mix(&mut h, aud_t as u64);
+    mix(&mut h, cond.seed);
+    mix(&mut h, cond.visual_cond_noise_aug.to_bits() as u64);
+    mix(&mut h, cond.audio_cond_noise_aug.to_bits() as u64);
+    mix(&mut h, cond.keyframes.len() as u64);
+    for kf in &cond.keyframes {
+        mix(&mut h, kf.resolved_frame_index.to_bits());
+        mix(&mut h, ((kf.vt as u64) << 32) | ((kf.lat_h as u64) << 16) | (kf.lat_w as u64));
+        mix(&mut h, kf.rt as u64);
+        if let Some(ref vl) = kf.video_latent {
+            mix(&mut h, vl.len() as u64);
+            if !vl.is_empty() {
+                mix(&mut h, (vl[0].to_bits() as u64) << 32 | (vl[vl.len() / 2].to_bits() as u64));
+            }
+        }
+        if let Some(ref al) = kf.audio_latent {
+            mix(&mut h, al.len() as u64);
+            if !al.is_empty() {
+                mix(&mut h, al[0].to_bits() as u64);
+            }
+        }
+    }
+    mix(&mut h, cond.refs.len() as u64);
+    for r in &cond.refs {
+        mix(&mut h, r.kind as u64);
+        mix(&mut h, ((r.latent_t as u64) << 32) | ((r.latent_h as u64) << 16) | (r.latent_w as u64));
+        mix(&mut h, r.ref_audio_t as u64);
+        if let Some(ref vl) = r.video_latent {
+            mix(&mut h, vl.len() as u64);
+            if !vl.is_empty() {
+                mix(&mut h, vl[0].to_bits() as u64);
+            }
+        }
+        if let Some(ref al) = r.audio_latent {
+            mix(&mut h, al.len() as u64);
+            if !al.is_empty() {
+                mix(&mut h, al[0].to_bits() as u64);
+            }
+        }
+    }
+    mix(&mut h, ((cond.denoise_mask_h as u64) << 16) | (cond.denoise_mask_w as u64));
+    if let Some(ref dm) = cond.denoise_mask {
+        mix(&mut h, dm.len() as u64);
+        if !dm.is_empty() {
+            mix(&mut h, (dm[0].to_bits() as u64) << 32 | (dm[dm.len() - 1].to_bits() as u64));
+        }
+    }
+    if let Some(ref adm) = cond.audio_denoise_mask {
+        mix(&mut h, adm.len() as u64);
+    }
+    h
+}
+
+/// Pure single-step conditioning payload passed into `MiniMaxH3Model` via `DiffusionVelocityModel` / `CFGGuider`.
+pub struct MiniMaxH3Cond<'a> {
+    pub refined_text_bf16: &'a [u8],
+    pub token_tags: &'a [i64],
+    pub vid_t: usize,
+    pub lat_h: usize,
+    pub lat_w: usize,
+    pub aud_t: usize,
+    pub conditioning: &'a H3Conditioning,
+    pub context_windows: Option<&'a ContextWindowConfig>,
+    pub attn: &'a AttentionConfig,
+}
+
+/// Pure 50-layer MiniMax H3 Joint Audio-Video DiT velocity predictor, cleanly decoupled from
+/// `dinkster_samplers::CFGGuider`, schedulers, and `EasyCache`/`LazyCache`.
+pub struct MiniMaxH3Model {
     backend: Arc<CudaBackend>,
     ckpt_path: PathBuf,
     lora_path: Option<PathBuf>,
@@ -1848,11 +1935,19 @@ pub struct MiniMaxH3Engine {
     wsl: WorkspaceLayout,
     win_storage: Option<WindowStateStorage>,
     prewarmed_s_lens: Vec<usize>,
+    cached_geo: Option<(u64, PackedGeometry)>,
+    cached_rope_uploaded_key: Option<u64>,
+    ext_in_ev: GpuEvent,
+    ext_out_ev: GpuEvent,
     load_s: f64,
 }
 
-impl MiniMaxH3Engine {
+/// Backwards-compatible alias preserving `MiniMaxH3Engine` callers.
+pub type MiniMaxH3Engine = MiniMaxH3Model;
+
+impl MiniMaxH3Model {
     /// Loads a MiniMax H3 checkpoint (+ optional LoRA), reserving workspace for up to `init_cap_s_len` tokens.
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         backend: &Arc<CudaBackend>,
         dit_ckpt: impl AsRef<Path>,
@@ -1873,18 +1968,50 @@ impl MiniMaxH3Engine {
         } else {
             None
         };
+        Self::load_from_st(
+            backend,
+            &st,
+            ckpt_path,
+            lora_ckpt,
+            lora_archive.as_ref(),
+            lora_strength,
+            init_cap_s_len,
+            init_max_embed_rows,
+            init_max_t_slots,
+            attn_cfg,
+            prehoist_t_vals,
+            extra_vmm_headroom_bytes,
+            t_load0,
+        )
+    }
 
-        let mut adaln = AdalnBackend::from_safetensors(&st)?;
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_st(
+        backend: &Arc<CudaBackend>,
+        st: &SafetensorsFile,
+        ckpt_path: PathBuf,
+        lora_ckpt: Option<&Path>,
+        lora_archive: Option<&LoraArchive>,
+        lora_strength: f32,
+        init_cap_s_len: usize,
+        init_max_embed_rows: usize,
+        init_max_t_slots: usize,
+        attn_cfg: &AttentionConfig,
+        prehoist_t_vals: Option<&[f32]>,
+        extra_vmm_headroom_bytes: usize,
+        t_load0: Instant,
+    ) -> Result<Self> {
+        let mut adaln = AdalnBackend::from_safetensors(st)?;
         if let Some(t_vals) = prehoist_t_vals {
             adaln.prehoist(backend, t_vals)?;
         }
 
         let mut head_builder = BlobBuilder::with_capacity(8 << 20);
-        let v_patch_spec = pack_linear(&st, "video_patch_proj", DType::F32, None, &mut head_builder)?;
-        let a_patch_spec = pack_linear(&st, "audio_patch_proj", DType::F32, None, &mut head_builder)?;
+        let v_patch_spec = pack_linear(st, "video_patch_proj", DType::F32, None, &mut head_builder)?;
+        let a_patch_spec = pack_linear(st, "audio_patch_proj", DType::F32, None, &mut head_builder)?;
         let final_norm_off = head_builder.push_aligned(&st.read_bf16_bytes("final_layer.norm.weight")?);
-        let v_out_spec = pack_linear(&st, "final_layer.video_out", DType::F32, None, &mut head_builder)?;
-        let a_out_spec = pack_linear(&st, "final_layer.audio_out", DType::F32, None, &mut head_builder)?;
+        let v_out_spec = pack_linear(st, "final_layer.video_out", DType::F32, None, &mut head_builder)?;
+        let a_out_spec = pack_linear(st, "final_layer.audio_out", DType::F32, None, &mut head_builder)?;
         let head_blob = head_builder.finish_vec();
         let head_gpu = VmmAllocation::alloc(backend, head_blob.len())?;
         head_gpu.copy_from_host_async(0, &head_blob, backend.compute_stream())?;
@@ -1935,7 +2062,7 @@ impl MiniMaxH3Engine {
             })
         }
 
-        let (specs, streamer) = if let Some(ref la) = lora_archive {
+        let (specs, streamer) = if let Some(la) = lora_archive {
             let mg = GpuLoraMerger::new(backend, 1024 << 20)?;
             let gran = backend.vmm_granularity();
             let align_vmm = |b: usize| ((b.max(256) + gran - 1) / gran) * gran;
@@ -1969,10 +2096,10 @@ impl MiniMaxH3Engine {
                 let mut pos = norms_vec.len();
                 norms_stage = BlobBuilder::from_vec(norms_vec);
 
-                let qkv_proj = pack_linear_to_vmm_at(&st, &format!("{pfx}.attn.qkv_proj"), DType::BF16, (la, &mg), arena_ref, blk_base, &mut pos)?;
-                let out_proj = pack_linear_to_vmm_at(&st, &format!("{pfx}.attn.out_proj"), DType::BF16, (la, &mg), arena_ref, blk_base, &mut pos)?;
-                let fc1 = pack_linear_to_vmm_at(&st, &format!("{pfx}.mlp.fc1"), DType::BF16, (la, &mg), arena_ref, blk_base, &mut pos)?;
-                let fc2 = pack_linear_to_vmm_at(&st, &format!("{pfx}.mlp.fc2"), DType::BF16, (la, &mg), arena_ref, blk_base, &mut pos)?;
+                let qkv_proj = pack_linear_to_vmm_at(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16, (la, &mg), arena_ref, blk_base, &mut pos)?;
+                let out_proj = pack_linear_to_vmm_at(st, &format!("{pfx}.attn.out_proj"), DType::BF16, (la, &mg), arena_ref, blk_base, &mut pos)?;
+                let fc1 = pack_linear_to_vmm_at(st, &format!("{pfx}.mlp.fc1"), DType::BF16, (la, &mg), arena_ref, blk_base, &mut pos)?;
+                let fc2 = pack_linear_to_vmm_at(st, &format!("{pfx}.mlp.fc2"), DType::BF16, (la, &mg), arena_ref, blk_base, &mut pos)?;
 
                 specs.push(DitBlockSpec {
                     norm1_off,
@@ -1995,7 +2122,7 @@ impl MiniMaxH3Engine {
                     .collect();
                 for (idx, mut b) in tail_builders.into_iter().enumerate() {
                     let bi = num_gpu_direct + idx;
-                    let sp = pack_dit_sink(&st, bi, Some((la, &mg)), &mut b)?;
+                    let sp = pack_dit_sink(st, bi, Some((la, &mg)), &mut b)?;
                     specs.push(sp);
                     tail_blobs.push(b.finish_vec());
                 }
@@ -2019,15 +2146,18 @@ impl MiniMaxH3Engine {
                 NUM_LAYERS,
                 dit_block_cap,
                 headroom,
-                |i, sw| pack_dit_sink(&st, i, None, sw),
+                |i, sw| pack_dit_sink(st, i, None, sw),
                 |i| {
                     let mut b = BlobBuilder::from_vec(vec![0u8; dit_block_cap]);
-                    let sp = pack_dit_sink(&st, i, None, &mut b)?;
+                    let sp = pack_dit_sink(st, i, None, &mut b)?;
                     Ok((sp, b.finish_vec()))
                 },
             )
             .context("Failed to stream-build MiniMax H3 DiT blocks")?
         };
+
+        let ext_in_ev = GpuEvent::new()?;
+        let ext_out_ev = GpuEvent::new()?;
 
         backend.sync_all()?;
         let load_s = t_load0.elapsed().as_secs_f64();
@@ -2051,6 +2181,10 @@ impl MiniMaxH3Engine {
             wsl,
             win_storage: None,
             prewarmed_s_lens: Vec::new(),
+            cached_geo: None,
+            cached_rope_uploaded_key: None,
+            ext_in_ev,
+            ext_out_ev,
             load_s,
         })
     }
@@ -2091,6 +2225,7 @@ impl MiniMaxH3Engine {
         self.backend.sync_all()?;
         self.streamer.invalidate_graphs();
         self.prewarmed_s_lens.clear();
+        self.cached_rope_uploaded_key = None;
         let new_s = s_len.max(self.wsl.cap_s_len);
         let new_e = embed_rows.max(self.wsl.max_embed_rows);
         let new_t = t_slots.max(self.wsl.max_t_slots);
@@ -2203,6 +2338,31 @@ impl MiniMaxH3Engine {
                         NUM_HEADS,
                         HEAD_DIM,
                         2,
+                        self.backend.compute_stream(),
+                    );
+                } else {
+                    let q_ptr = self.ws.ptr_offset(self.wsl.off_qkv);
+                    let k_ptr = (q_ptr as *mut u8).add(ATTN_INNER * 2) as *mut c_void;
+                    let v_ptr = (q_ptr as *const u8).add(2 * ATTN_INNER * 2) as *mut c_void;
+                    let pw_s = s_len.min(128);
+                    let _ = flash_attn_bf16_checked(
+                        q_ptr,
+                        pw_s * QKV_DIM,
+                        QKV_DIM,
+                        k_ptr,
+                        pw_s * QKV_DIM,
+                        QKV_DIM,
+                        v_ptr,
+                        pw_s * QKV_DIM,
+                        QKV_DIM,
+                        self.ws.ptr_offset(self.wsl.off_attn),
+                        1,
+                        pw_s,
+                        pw_s,
+                        NUM_HEADS,
+                        NUM_HEADS,
+                        HEAD_DIM,
+                        false,
                         self.backend.compute_stream(),
                     );
                 }
@@ -2740,8 +2900,411 @@ impl MiniMaxH3Engine {
         Ok((vv, va))
     }
 
+    /// GPU-native embed & pack from device pointers `vx_dev` (`[24, vid_t, orig_h, orig_w]`) and `ax_dev` (`[32, 2, aud_t]`)!
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn embed_and_pack_into_device(
+        &self,
+        geo: &PackedGeometry,
+        refined_text_bf16: &[u8],
+        vx_dev: *const c_void,
+        vid_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+        ax_dev: *const c_void,
+        aud_t: usize,
+        in_dtype: DType,
+        dst_h_ptr: *mut c_void,
+    ) -> Result<()> {
+        let stream = self.backend.compute_stream();
+        let scratch = LinearScratch {
+            q_act_i8: self.ws.ptr_offset(self.wsl.off_qi8) as *mut i8,
+            row_scales: self.ws.ptr_offset(self.wsl.off_rsc) as *mut f32,
+            c_i32: self.ws.ptr_offset(self.wsl.off_ci32) as *mut i32,
+            act_buf: self.ws.ptr_offset(self.wsl.off_act),
+        };
+        let off_patch_in = self.wsl.off_io_f32 + self.wsl.max_embed_rows * HIDDEN_SIZE * 4;
+
+        self.ws
+            .copy_from_host_async(self.wsl.off_io_f32, refined_text_bf16, stream)?;
+        dinkster_hal::d2d_copy_async(
+            dst_h_ptr,
+            self.ws.ptr_offset(self.wsl.off_io_f32),
+            refined_text_bf16.len(),
+            stream,
+        )?;
+
+        if geo.total_audio_embed_rows > 0 {
+            if !geo.cond_audio_rows.is_empty() {
+                self.ws.upload_slice(off_patch_in, &geo.cond_audio_rows, stream)?;
+            }
+            if aud_t > 0 && !ax_dev.is_null() {
+                dk_h3_pack_audio_to_f32(
+                    ax_dev,
+                    (self.ws.ptr_offset(off_patch_in) as *mut f32).add(geo.cond_audio_rows.len()),
+                    aud_t as i32,
+                    in_dtype.gemm_code(),
+                    stream,
+                );
+            }
+            exec_linear(
+                &self.backend,
+                &self.a_patch_spec,
+                self.head_gpu.as_ptr(),
+                self.ws.ptr_offset(off_patch_in),
+                geo.total_audio_embed_rows,
+                DType::F32,
+                InputAct::None,
+                std::ptr::null(),
+                0.0,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                self.ws.ptr_offset(self.wsl.off_io_f32),
+                &scratch,
+            )?;
+            let mut aoff = 0usize;
+            for &(a, b, k) in &geo.segments {
+                if matches!(k, H3SegKind::CondAudio | H3SegKind::RefAudio | H3SegKind::Audio) {
+                    let n = b - a;
+                    dk_cast_f32_to_bf16(
+                        (self.ws.ptr_offset(self.wsl.off_io_f32) as *const f32).add(aoff * HIDDEN_SIZE),
+                        (dst_h_ptr as *mut u8).add(a * HIDDEN_SIZE * 2) as *mut c_void,
+                        (n * HIDDEN_SIZE) as i64,
+                        stream,
+                    );
+                    aoff += n;
+                }
+            }
+        }
+
+        if !geo.cond_video_rows.is_empty() {
+            self.ws.upload_slice(off_patch_in, &geo.cond_video_rows, stream)?;
+        }
+        dk_h3_patchify_video_to_f32(
+            vx_dev,
+            (self.ws.ptr_offset(off_patch_in) as *mut f32).add(geo.cond_video_rows.len()),
+            vid_t as i32,
+            orig_h as i32,
+            orig_w as i32,
+            in_dtype.gemm_code(),
+            stream,
+        );
+        exec_linear(
+            &self.backend,
+            &self.v_patch_spec,
+            self.head_gpu.as_ptr(),
+            self.ws.ptr_offset(off_patch_in),
+            geo.total_video_embed_rows,
+            DType::F32,
+            InputAct::None,
+            std::ptr::null(),
+            0.0,
+            EpilogueMode::None,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            self.ws.ptr_offset(self.wsl.off_io_f32),
+            &scratch,
+        )?;
+        let mut voff = 0usize;
+        for &(a, b, k) in &geo.segments {
+            if matches!(k, H3SegKind::Cond | H3SegKind::RefImg | H3SegKind::Video) {
+                let n = b - a;
+                dk_cast_f32_to_bf16(
+                    (self.ws.ptr_offset(self.wsl.off_io_f32) as *const f32).add(voff * HIDDEN_SIZE),
+                    (dst_h_ptr as *mut u8).add(a * HIDDEN_SIZE * 2) as *mut c_void,
+                    (n * HIDDEN_SIZE) as i64,
+                    stream,
+                );
+                voff += n;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_final_layer_to_device(
+        &self,
+        geo: &PackedGeometry,
+        src_h_ptr: *const c_void,
+        final_mods: &[f32],
+        final_seg_ids: &[i32],
+        num_t_slots: usize,
+        vid_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+        aud_t: usize,
+        out_vx_dev: *mut c_void,
+        out_ax_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        let stream = self.backend.compute_stream();
+        let scratch = LinearScratch {
+            q_act_i8: self.ws.ptr_offset(self.wsl.off_qi8) as *mut i8,
+            row_scales: self.ws.ptr_offset(self.wsl.off_rsc) as *mut f32,
+            c_i32: self.ws.ptr_offset(self.wsl.off_ci32) as *mut i32,
+            act_buf: self.ws.ptr_offset(self.wsl.off_act),
+        };
+        self.ws.upload_slice(self.wsl.off_final_mods, final_mods, stream)?;
+        self.ws.upload_slice(self.wsl.off_final_seg, final_seg_ids, stream)?;
+
+        let head_base_u8 = self.head_gpu.as_ptr() as *const u8;
+        let f_shift = self.ws.ptr_offset(self.wsl.off_final_mods) as *const f32;
+        let f_scale = f_shift.add(num_t_slots * HIDDEN_SIZE);
+        let v_seg_ptr = self.ws.ptr_offset(self.wsl.off_final_seg) as *const i32;
+        let a_seg_ptr = v_seg_ptr.add(geo.target_video_rows);
+        let out_proj_buf = self.wsl.off_io_f32 + self.wsl.max_embed_rows * HIDDEN_SIZE * 4;
+
+        dk_rms_adaln_segmented_bf16(
+            (src_h_ptr as *const u8).add(geo.target_video_start * HIDDEN_SIZE * 2) as *const c_void,
+            head_base_u8.add(self.final_norm_off) as *const c_void,
+            f_shift,
+            f_scale,
+            v_seg_ptr,
+            self.ws.ptr_offset(self.wsl.off_io_f32),
+            geo.target_video_rows as i64,
+            HIDDEN_SIZE as i64,
+            NORM_EPS,
+            1,
+            stream,
+        );
+        exec_linear(
+            &self.backend,
+            &self.v_out_spec,
+            self.head_gpu.as_ptr(),
+            self.ws.ptr_offset(self.wsl.off_io_f32),
+            geo.target_video_rows,
+            DType::F32,
+            InputAct::None,
+            std::ptr::null(),
+            0.0,
+            EpilogueMode::None,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            self.ws.ptr_offset(out_proj_buf),
+            &scratch,
+        )?;
+        dk_h3_unpatchify_neg_video_from_f32(
+            self.ws.ptr_offset(out_proj_buf) as *const f32,
+            out_vx_dev,
+            vid_t as i32,
+            orig_h as i32,
+            orig_w as i32,
+            out_dtype.gemm_code(),
+            stream,
+        );
+
+        if geo.target_audio_rows > 0 && aud_t > 0 && !out_ax_dev.is_null() {
+            dk_rms_adaln_segmented_bf16(
+                (src_h_ptr as *const u8).add(geo.target_audio_start * HIDDEN_SIZE * 2) as *const c_void,
+                head_base_u8.add(self.final_norm_off) as *const c_void,
+                f_shift,
+                f_scale,
+                a_seg_ptr,
+                self.ws.ptr_offset(self.wsl.off_io_f32),
+                geo.target_audio_rows as i64,
+                HIDDEN_SIZE as i64,
+                NORM_EPS,
+                1,
+                stream,
+            );
+            exec_linear(
+                &self.backend,
+                &self.a_out_spec,
+                self.head_gpu.as_ptr(),
+                self.ws.ptr_offset(self.wsl.off_io_f32),
+                geo.target_audio_rows,
+                DType::F32,
+                InputAct::None,
+                std::ptr::null(),
+                0.0,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                self.ws.ptr_offset(out_proj_buf),
+                &scratch,
+            )?;
+            dk_h3_unpack_neg_audio_from_f32(
+                self.ws.ptr_offset(out_proj_buf) as *const f32,
+                out_ax_dev,
+                aud_t as i32,
+                out_dtype.gemm_code(),
+                stream,
+            );
+        }
+        Ok(())
+    }
+
+    /// Zero-copy GPU-to-GPU single-step velocity evaluation directly on external CUDA device pointers!
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn forward_raw_velocity_device(
+        &mut self,
+        refined_text_bf16: &[u8],
+        token_tags: &[i64],
+        vx_dev: *const c_void, // [1, 24, vid_t, orig_h, orig_w] on GPU
+        ax_dev: *const c_void, // [1, 32, 2, aud_t] on GPU
+        in_dtype: DType,
+        out_vx_dev: *mut c_void,
+        out_ax_dev: *mut c_void,
+        out_dtype: DType,
+        vid_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+        aud_t: usize,
+        sigma: f32,
+        cond: &H3Conditioning,
+        attn_cfg: &AttentionConfig,
+        caller_stream: *mut c_void,
+    ) -> Result<()> {
+        let text_len = token_tags.len();
+        let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond);
+        if self.cached_geo.as_ref().map(|(k, _)| *k) != Some(gkey) {
+            let g = build_general_packed_geometry(text_len, vid_t, orig_h, orig_w, aud_t, cond, &self.inv_freq);
+            self.cached_geo = Some((gkey, g));
+            self.cached_rope_uploaded_key = None;
+        }
+        let (seq_len, max_embed, unique_t, seg_ids, final_seg_ids) = {
+            let geo = &self.cached_geo.as_ref().unwrap().1;
+            let sigma_v = sigma.max(1e-6);
+            let sigma_a = time_shift_sigma(sigma_v, SHIFT_VIDEO, SHIFT_AUDIO);
+            let (ut, sids, fsids) = build_step_seg_ids_and_unique_t(
+                geo,
+                token_tags,
+                sigma_v,
+                sigma_a,
+                cond.visual_cond_noise_aug,
+                cond.audio_cond_noise_aug,
+            );
+            (
+                geo.seq_len,
+                geo.total_video_embed_rows.max(geo.total_audio_embed_rows),
+                ut,
+                sids,
+                fsids,
+            )
+        };
+
+        self.ensure_workspace_capacity(seq_len, max_embed, unique_t.len(), attn_cfg)?;
+        {
+            let geo_clone_check = self.prewarmed_s_lens.contains(&seq_len);
+            if !geo_clone_check {
+                let (_, g) = self.cached_geo.take().unwrap();
+                self.ensure_prewarmed(&g, attn_cfg)?;
+                self.cached_geo = Some((gkey, g));
+            }
+        }
+
+        let stream = self.backend.compute_stream();
+        if !caller_stream.is_null() && caller_stream != stream {
+            self.ext_in_ev.record(caller_stream)?;
+            self.ext_in_ev.wait_on(stream)?;
+        }
+
+        let (block_mods, final_mods) = self.adaln.eval_step_mods(&self.backend, &unique_t)?;
+        self.ws.upload_slice(self.wsl.off_seg_ids, &seg_ids, stream)?;
+        if self.cached_rope_uploaded_key != Some(gkey) {
+            let geo = &self.cached_geo.as_ref().unwrap().1;
+            self.ws.upload_slice(self.wsl.off_cos, &geo.cos_tab, stream)?;
+            self.ws.upload_slice(self.wsl.off_sin, &geo.sin_tab, stream)?;
+            self.cached_rope_uploaded_key = Some(gkey);
+        }
+        self.ws.upload_slice(self.wsl.off_step_mods, &block_mods, stream)?;
+
+        {
+            let geo = &self.cached_geo.as_ref().unwrap().1;
+            self.embed_and_pack_into_device(
+                geo,
+                refined_text_bf16,
+                vx_dev,
+                vid_t,
+                orig_h,
+                orig_w,
+                ax_dev,
+                aud_t,
+                in_dtype,
+                self.ws.ptr_offset(self.wsl.off_h),
+            )?;
+        }
+
+        let (sol_sigma_start, sol_sigma_end) = if let Some(ref sol) = attn_cfg.sol_sparse {
+            (
+                percent_to_sigma_shifted(SHIFT_VIDEO as f64, sol.start_percent as f64),
+                percent_to_sigma_shifted(SHIFT_VIDEO as f64, sol.end_percent as f64),
+            )
+        } else {
+            (0.0, 1.0)
+        };
+        let step_in_sol = attn_cfg
+            .sol_sparse
+            .as_ref()
+            .map(|sol| sigma <= sol_sigma_start + 1e-6 && sigma >= sol_sigma_end - 1e-6 && seq_len >= sol.min_tokens)
+            .unwrap_or(false);
+        let num_mod_segs = 3 * unique_t.len();
+        let graph_sig = Some(
+            ((seq_len as u64) << 16)
+                | ((num_mod_segs as u64) << 2)
+                | u64::from(step_in_sol),
+        );
+
+        let specs = &self.specs;
+        let wsl = &self.wsl;
+        let ws = &self.ws;
+        let layout_ref = &self.cached_geo.as_ref().unwrap().1.layout;
+        self.streamer.run_all(graph_sig, |bi, blob_ptr, be| unsafe {
+            Self::exec_one_block_on_state(
+                specs,
+                wsl,
+                ws,
+                bi,
+                blob_ptr,
+                be,
+                ws.ptr_offset(wsl.off_h),
+                ws.ptr_offset(wsl.off_seg_ids) as *const i32,
+                ws.ptr_offset(wsl.off_cos) as *const f32,
+                ws.ptr_offset(wsl.off_sin) as *const f32,
+                ws.ptr_offset(wsl.off_step_mods) as *const f32,
+                num_mod_segs,
+                seq_len,
+                sigma,
+                sol_sigma_start,
+                sol_sigma_end,
+                layout_ref,
+                attn_cfg,
+            )
+        })?;
+
+        {
+            let geo = &self.cached_geo.as_ref().unwrap().1;
+            self.run_final_layer_to_device(
+                geo,
+                self.ws.ptr_offset(self.wsl.off_h),
+                &final_mods,
+                &final_seg_ids,
+                unique_t.len(),
+                vid_t,
+                orig_h,
+                orig_w,
+                aud_t,
+                out_vx_dev,
+                out_ax_dev,
+                out_dtype,
+            )?;
+        }
+
+        if !caller_stream.is_null() && caller_stream != stream {
+            self.ext_out_ev.record(stream)?;
+            self.ext_out_ev.wait_on(caller_stream)?;
+        } else if caller_stream.is_null() {
+            self.backend.sync_compute()?;
+        }
+        Ok(())
+    }
+
     /// Evaluates a single `_forward` velocity prediction `(vel_v, vel_a_raw)` on stream-native `(video_x, audio_carried)`!
-    /// (Directly callable by Python `MiniMaxH3Model._forward` wrapper for `CFGGuider`, custom samplers, etc.)
+    /// Uses cached `PackedGeometry` + GPU-resident patchify/unpatchify!
     #[allow(clippy::too_many_arguments)]
     pub fn forward_raw_velocity(
         &mut self,
@@ -2757,99 +3320,73 @@ impl MiniMaxH3Engine {
         cond: &H3Conditioning,
         attn_cfg: &AttentionConfig,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let v_elems = VIDEO_CHANNELS * vid_t * orig_h * orig_w;
+        let a_elems = AUDIO_CHANNELS * 2 * aud_t;
+        let align256 = |x: usize| (x + 255) & !255;
+
+        // Ensure capacity before staging raw input latents into `off_act`!
         let text_len = token_tags.len();
-        let geo = build_general_packed_geometry(text_len, vid_t, orig_h, orig_w, aud_t, cond, &self.inv_freq);
-        let sigma_v = sigma.max(1e-6);
-        let sigma_a = time_shift_sigma(sigma_v, SHIFT_VIDEO, SHIFT_AUDIO);
-        let (unique_t, seg_ids, final_seg_ids) = build_step_seg_ids_and_unique_t(
-            &geo,
-            token_tags,
-            sigma_v,
-            sigma_a,
-            cond.visual_cond_noise_aug,
-            cond.audio_cond_noise_aug,
-        );
-
-        let max_embed = geo.total_video_embed_rows.max(geo.total_audio_embed_rows);
-        self.ensure_workspace_capacity(geo.seq_len, max_embed, unique_t.len(), attn_cfg)?;
-        self.ensure_prewarmed(&geo, attn_cfg)?;
-
-        let (block_mods, final_mods) = self.adaln.eval_step_mods(&self.backend, &unique_t)?;
-        let stream = self.backend.compute_stream();
-        self.ws.upload_slice(self.wsl.off_seg_ids, &seg_ids, stream)?;
-        self.ws.upload_slice(self.wsl.off_cos, &geo.cos_tab, stream)?;
-        self.ws.upload_slice(self.wsl.off_sin, &geo.sin_tab, stream)?;
-        self.ws.upload_slice(self.wsl.off_step_mods, &block_mods, stream)?;
-
-        self.embed_and_pack_into(
-            &geo,
-            refined_text_bf16,
-            video_x,
-            vid_t,
-            orig_h,
-            orig_w,
-            audio_carried,
-            aud_t,
-            self.ws.ptr_offset(self.wsl.off_h),
-        )?;
-
-        let (sol_sigma_start, sol_sigma_end) = if let Some(ref sol) = attn_cfg.sol_sparse {
-            (
-                percent_to_sigma_shifted(SHIFT_VIDEO as f64, sol.start_percent as f64),
-                percent_to_sigma_shifted(SHIFT_VIDEO as f64, sol.end_percent as f64),
-            )
-        } else {
-            (0.0, 1.0)
+        let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond);
+        if self.cached_geo.as_ref().map(|(k, _)| *k) != Some(gkey) {
+            let g = build_general_packed_geometry(text_len, vid_t, orig_h, orig_w, aud_t, cond, &self.inv_freq);
+            self.cached_geo = Some((gkey, g));
+            self.cached_rope_uploaded_key = None;
+        }
+        let (seq_len, max_embed) = {
+            let g = &self.cached_geo.as_ref().unwrap().1;
+            (g.seq_len, g.total_video_embed_rows.max(g.total_audio_embed_rows))
         };
-        let step_in_sol = attn_cfg
-            .sol_sparse
-            .as_ref()
-            .map(|sol| sigma <= sol_sigma_start + 1e-6 && sigma >= sol_sigma_end - 1e-6 && geo.seq_len >= sol.min_tokens)
-            .unwrap_or(false);
-        let num_mod_segs = 3 * unique_t.len();
-        let graph_sig = Some(
-            ((geo.seq_len as u64) << 16)
-                | ((num_mod_segs as u64) << 2)
-                | u64::from(step_in_sol),
-        );
+        self.ensure_workspace_capacity(seq_len, max_embed, 4, attn_cfg)?;
+        {
+            if !self.prewarmed_s_lens.contains(&seq_len) {
+                let (_, g) = self.cached_geo.take().unwrap();
+                self.ensure_prewarmed(&g, attn_cfg)?;
+                self.cached_geo = Some((gkey, g));
+            }
+        }
 
-        let specs = &self.specs;
-        let wsl = &self.wsl;
-        let ws = &self.ws;
-        self.streamer.run_all(graph_sig, |bi, blob_ptr, be| unsafe {
-            Self::exec_one_block_on_state(
-                specs,
-                wsl,
-                ws,
-                bi,
-                blob_ptr,
-                be,
-                ws.ptr_offset(wsl.off_h),
-                ws.ptr_offset(wsl.off_seg_ids) as *const i32,
-                ws.ptr_offset(wsl.off_cos) as *const f32,
-                ws.ptr_offset(wsl.off_sin) as *const f32,
-                ws.ptr_offset(wsl.off_step_mods) as *const f32,
-                num_mod_segs,
-                geo.seq_len,
+        let stream = self.backend.compute_stream();
+        let off_v_stage = self.wsl.off_act;
+        let off_a_stage = align256(off_v_stage + v_elems * 4);
+        self.ws.upload_slice(off_v_stage, video_x, stream)?;
+        if a_elems > 0 {
+            self.ws.upload_slice(off_a_stage, audio_carried, stream)?;
+        }
+        let vx_dev = self.ws.ptr_offset(off_v_stage);
+        let ax_dev = if a_elems > 0 {
+            self.ws.ptr_offset(off_a_stage)
+        } else {
+            std::ptr::null_mut()
+        };
+
+        unsafe {
+            self.forward_raw_velocity_device(
+                refined_text_bf16,
+                token_tags,
+                vx_dev,
+                ax_dev,
+                DType::F32,
+                vx_dev,
+                ax_dev,
+                DType::F32,
+                vid_t,
+                orig_h,
+                orig_w,
+                aud_t,
                 sigma,
-                sol_sigma_start,
-                sol_sigma_end,
-                &geo.layout,
+                cond,
                 attn_cfg,
-            )
-        })?;
-
-        self.run_final_layer_and_unpatch(
-            &geo,
-            self.ws.ptr_offset(self.wsl.off_h),
-            &final_mods,
-            &final_seg_ids,
-            unique_t.len(),
-            vid_t,
-            orig_h,
-            orig_w,
-            aud_t,
-        )
+                stream,
+            )?;
+        }
+        let vv = self.ws.download_vec::<f32>(off_v_stage, v_elems)?;
+        let va = if a_elems > 0 {
+            self.ws.download_vec::<f32>(off_a_stage, a_elems)?
+        } else {
+            Vec::new()
+        };
+        let _ = (unpatchify_video_cropped, unpack_audio);
+        Ok((vv, va))
     }
 
     /// Evaluates ALL `K` active Multimodal Context Windows for `step_idx` in a **SINGLE `0..50` `BlockStreamer::run_windows` pass**!
@@ -3270,7 +3807,7 @@ impl MiniMaxH3Engine {
         Ok((fused_v, fused_a))
     }
 
-    /// Runs full `res_multistep` denoising over `sigmas` on this loaded engine!
+    /// Runs full `res_multistep` denoising over `sigmas` via `dinkster_samplers::CFGGuider`!
     #[allow(clippy::too_many_arguments)]
     pub fn sample_with_refined_text(
         &mut self,
@@ -3285,235 +3822,108 @@ impl MiniMaxH3Engine {
         sigmas: &[f32],
         options: &H3SampleOptions,
     ) -> Result<DitSampleResult> {
-        let steps = sigmas.len().saturating_sub(1);
-        let mut x_v: Vec<f32> = noise_video.iter().map(|&n| sigmas[0] * n).collect();
-        let mut x_a: Vec<f32> = noise_audio.iter().map(|&n| sigmas[0] * n).collect();
-        let mut old_denoised_v: Option<Vec<f32>> = None;
-        let mut old_denoised_a: Option<Vec<f32>> = None;
-        let mut old_sigma_down: f32 = 0.0;
-        let mut step0_denoised_video = Vec::new();
-        let mut step0_denoised_audio = Vec::new();
-        let mut step_times_s = Vec::with_capacity(steps);
-
-        let mut step_cache_rt = options
-            .step_cache
-            .as_ref()
-            .map(|cfg| StepCacheRuntime::new(cfg.clone(), SHIFT_VIDEO as f64, steps));
-
-        let t_samp0 = Instant::now();
-        for step_idx in 0..steps {
-            let t_step0 = Instant::now();
-            let sigma = sigmas[step_idx];
-            let sigma_next = sigmas[step_idx + 1];
-
-            let sigma_v = sigma.max(1e-6);
-            let sigma_a = time_shift_sigma(sigma_v, SHIFT_VIDEO, SHIFT_AUDIO);
-            let carry = sigma_a / sigma_v;
-            let c_mul = 1.0 + (AUDIO_SCALE - 1.0) * sigma_a;
-
-            let mut lazy_pending: Option<(Option<f64>, Vec<f32>)> = None;
-            let mut cached_denoised: Option<(Vec<f32>, Vec<f32>)> = None;
-            if let Some(ref mut crt) = step_cache_rt {
-                if crt.kind() == StepCacheKind::LazyCache {
-                    let sub_f = options.step_cache.as_ref().unwrap().subsample_factor;
-                    let x_sub = StepCacheRuntime::subsample_packed_flat(&x_v, &x_a, sub_f);
-                    match crt.check_skip_or_prepare(step_idx, sigma, &x_v, &x_a, &x_sub) {
-                        Ok(den_pair) => cached_denoised = Some(den_pair),
-                        Err(pend_ic) => lazy_pending = Some((pend_ic, x_sub)),
-                    }
-                }
-            }
-
-            let (denoised_v, denoised_a) = if let Some(pair) = cached_denoised {
-                pair
-            } else {
-                let audio_carried: Vec<f32> = x_a.iter().map(|&v| v * carry).collect();
-
-                let mut easy_pending: Option<(Option<f64>, Vec<f32>)> = None;
-                let mut cached_vel: Option<(Vec<f32>, Vec<f32>)> = None;
-                if let Some(ref mut crt) = step_cache_rt {
-                    if crt.kind() == StepCacheKind::EasyCache {
-                        let sub_f = options.step_cache.as_ref().unwrap().subsample_factor;
-                        let x_sub = StepCacheRuntime::subsample_spatial_5d(
-                            &x_v,
-                            VIDEO_CHANNELS,
-                            vid_t,
-                            lat_h,
-                            lat_w,
-                            sub_f,
-                        );
-                        match crt.check_skip_or_prepare(step_idx, sigma, &x_v, &audio_carried, &x_sub) {
-                            Ok(vel_pair) => cached_vel = Some(vel_pair),
-                            Err(pend_ic) => easy_pending = Some((pend_ic, x_sub)),
-                        }
-                    }
-                }
-
-                let (mut vel_v, mut vel_a_raw) = if let Some(vpair) = cached_vel {
-                    vpair
-                } else {
-                    let (vv, va) = if let Some(ref cw_cfg) = options.context_windows {
-                        self.forward_windowed_velocity(
-                            refined_text_bf16,
-                            token_tags,
-                            &x_v,
-                            &audio_carried,
-                            vid_t,
-                            lat_h,
-                            lat_w,
-                            aud_t,
-                            sigma,
-                            step_idx,
-                            &options.conditioning,
-                            cw_cfg,
-                            &options.attn,
-                        )?
-                    } else {
-                        self.forward_raw_velocity(
-                            refined_text_bf16,
-                            token_tags,
-                            &x_v,
-                            &audio_carried,
-                            vid_t,
-                            lat_h,
-                            lat_w,
-                            aud_t,
-                            sigma,
-                            &options.conditioning,
-                            &options.attn,
-                        )?
-                    };
-
-                    if let (Some(ref mut crt), Some((pend_ic, x_sub))) = (&mut step_cache_rt, easy_pending) {
-                        let sub_f = options.step_cache.as_ref().unwrap().subsample_factor;
-                        let out_sub = StepCacheRuntime::subsample_spatial_5d(
-                            &vv,
-                            VIDEO_CHANNELS,
-                            vid_t,
-                            lat_h,
-                            lat_w,
-                            sub_f,
-                        );
-                        crt.observe_step_output(sigma, pend_ic, &x_v, &audio_carried, x_sub, &vv, &va, out_sub);
-                    }
-                    (vv, va)
-                };
-
-                // Apply mask velocity scaling outside `_forward` / `EasyCache` (`minimax/model.py:705-709`)
-                if let Some(ref dm) = options.conditioning.denoise_mask {
-                    let plane = vid_t * lat_h * lat_w;
-                    if dm.len() == plane {
-                        for c in 0..VIDEO_CHANNELS {
-                            for p in 0..plane {
-                                vel_v[c * plane + p] *= dm[p];
-                            }
-                        }
-                    }
-                }
-                if let Some(ref adm) = options.conditioning.audio_denoise_mask {
-                    if adm.len() == 2 * aud_t {
-                        for c in 0..AUDIO_CHANNELS {
-                            for ch_t in 0..(2 * aud_t) {
-                                vel_a_raw[c * 2 * aud_t + ch_t] *= adm[ch_t];
-                            }
-                        }
-                    } else if adm.len() == aud_t {
-                        for c in 0..AUDIO_CHANNELS {
-                            for ch in 0..2 {
-                                for t in 0..aud_t {
-                                    vel_a_raw[(c * 2 + ch) * aud_t + t] *= adm[t];
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let mut dv = vec![0.0f32; x_v.len()];
-                for i in 0..x_v.len() {
-                    dv[i] = x_v[i] - sigma * vel_v[i];
-                }
-                let mut da = vec![0.0f32; x_a.len()];
-                for i in 0..x_a.len() {
-                    let vel_a = (1.0 - AUDIO_SCALE) * audio_carried[i] + c_mul * vel_a_raw[i];
-                    da[i] = x_a[i] - sigma * vel_a;
-                }
-                (dv, da)
-            };
-
-            if let (Some(ref mut crt), Some((pend_ic, x_sub))) = (&mut step_cache_rt, lazy_pending) {
-                let sub_f = options.step_cache.as_ref().unwrap().subsample_factor;
-                let out_sub = StepCacheRuntime::subsample_packed_flat(&denoised_v, &denoised_a, sub_f);
-                crt.observe_step_output(sigma, pend_ic, &x_v, &x_a, x_sub, &denoised_v, &denoised_a, out_sub);
-            }
-
-            if step_idx == 0 {
-                step0_denoised_video = denoised_v.clone();
-                step0_denoised_audio = denoised_a.clone();
-            }
-
-            // Exact `res_multistep` (`eta = 0.0`, `cfg_pp = false`) ODE step
-            let sigma_down = sigma_next;
-            if sigma_down == 0.0 || old_denoised_v.is_none() {
-                let dt = sigma_down - sigma;
-                let inv_s = 1.0 / sigma;
-                for i in 0..x_v.len() {
-                    x_v[i] += (x_v[i] - denoised_v[i]) * inv_s * dt;
-                }
-                for i in 0..x_a.len() {
-                    x_a[i] += (x_a[i] - denoised_a[i]) * inv_s * dt;
-                }
-            } else {
-                let t = -(sigma as f64).ln();
-                let t_old = -(old_sigma_down as f64).ln();
-                let t_next = -(sigma_down as f64).ln();
-                let t_prev = -(sigmas[step_idx - 1] as f64).ln();
-                let h = t_next - t;
-                let c2 = (t_prev - t_old) / h;
-                let neg_h = -h;
-                let phi1 = neg_h.exp_m1() / neg_h;
-                let phi2 = (phi1 - 1.0) / neg_h;
-                let b1_raw = phi1 - phi2 / c2;
-                let b2_raw = phi2 / c2;
-                let b1 = if b1_raw.is_nan() { 0.0 } else { b1_raw } as f32;
-                let b2 = if b2_raw.is_nan() { 0.0 } else { b2_raw } as f32;
-                let sigma_h = (-h).exp() as f32;
-                let h_f = h as f32;
-
-                let odv = old_denoised_v.as_ref().unwrap();
-                let oda = old_denoised_a.as_ref().unwrap();
-                for i in 0..x_v.len() {
-                    x_v[i] = sigma_h * x_v[i] + h_f * (b1 * denoised_v[i] + b2 * odv[i]);
-                }
-                for i in 0..x_a.len() {
-                    x_a[i] = sigma_h * x_a[i] + h_f * (b1 * denoised_a[i] + b2 * oda[i]);
-                }
-            }
-
-            old_denoised_v = Some(denoised_v);
-            old_denoised_a = Some(denoised_a);
-            old_sigma_down = sigma_down;
-            step_times_s.push(t_step0.elapsed().as_secs_f64());
-        }
-
-        let sample_wall_s = t_samp0.elapsed().as_secs_f64();
-        for a in &mut x_a {
-            *a /= AUDIO_SCALE;
-        }
+        let cond = MiniMaxH3Cond {
+            refined_text_bf16,
+            token_tags,
+            vid_t,
+            lat_h,
+            lat_w,
+            aud_t,
+            conditioning: &options.conditioning,
+            context_windows: options.context_windows.as_ref(),
+            attn: &options.attn,
+        };
+        let geo = LatentGeometry {
+            primary_channels: VIDEO_CHANNELS,
+            vid_f: vid_t,
+            vid_h: lat_h,
+            vid_w: lat_w,
+            secondary_channels: AUDIO_CHANNELS,
+            secondary_spatial_per_t: 2,
+            aud_t,
+        };
+        let guider = CFGGuider {
+            cfg_scale: 1.0,
+            sampler: SamplerKind::ResMultistep,
+            secondary_mapping: SecondaryStreamMapping::ShiftedCarry {
+                primary_shift: SHIFT_VIDEO,
+                secondary_shift: SHIFT_AUDIO,
+                latent_scale: AUDIO_SCALE,
+            },
+            step_cache: options.step_cache.clone(),
+            cache_shift_hint: SHIFT_VIDEO as f64,
+            denoise_mask: options.conditioning.denoise_mask.as_deref(),
+            secondary_denoise_mask: options.conditioning.audio_denoise_mask.as_deref(),
+        };
+        let gres = guider.sample(self, &cond, None, noise_video, noise_audio, sigmas, &geo)?;
         let _ = dk_silu_f32;
         self.backend.sync_all()?;
 
         Ok(DitSampleResult {
-            sigmas: sigmas.to_vec(),
-            step0_denoised_video,
-            step0_denoised_audio,
-            final_video_latent: x_v,
-            final_audio_latent: x_a,
-            load_s: self.load_s,
-            sample_wall_s,
-            step_times_s,
-            num_resident_blocks: self.num_resident_blocks(),
-            cache_stats: step_cache_rt.map(|c| c.stats),
+            sigmas: gres.sigmas,
+            step0_denoised_video: gres.step0_denoised_video,
+            step0_denoised_audio: gres.step0_denoised_audio,
+            final_video_latent: gres.final_video_latent,
+            final_audio_latent: gres.final_audio_latent,
+            load_s: gres.load_s,
+            sample_wall_s: gres.sample_wall_s,
+            step_times_s: gres.step_times_s,
+            num_resident_blocks: gres.num_resident_blocks,
+            cache_stats: gres.cache_stats,
         })
+    }
+}
+
+impl DiffusionVelocityModel for MiniMaxH3Model {
+    type Cond<'a> = MiniMaxH3Cond<'a>;
+
+    fn num_resident_blocks(&self) -> usize {
+        MiniMaxH3Model::num_resident_blocks(self)
+    }
+
+    fn load_seconds(&self) -> f64 {
+        MiniMaxH3Model::load_seconds(self)
+    }
+
+    fn forward_step_velocity(
+        &mut self,
+        x_primary: &[f32],
+        x_secondary: &[f32],
+        sigma: f32,
+        step_idx: usize,
+        cond: &Self::Cond<'_>,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if let Some(cw_cfg) = cond.context_windows {
+            self.forward_windowed_velocity(
+                cond.refined_text_bf16,
+                cond.token_tags,
+                x_primary,
+                x_secondary,
+                cond.vid_t,
+                cond.lat_h,
+                cond.lat_w,
+                cond.aud_t,
+                sigma,
+                step_idx,
+                cond.conditioning,
+                cw_cfg,
+                cond.attn,
+            )
+        } else {
+            self.forward_raw_velocity(
+                cond.refined_text_bf16,
+                cond.token_tags,
+                x_primary,
+                x_secondary,
+                cond.vid_t,
+                cond.lat_h,
+                cond.lat_w,
+                cond.aud_t,
+                sigma,
+                cond.conditioning,
+                cond.attn,
+            )
+        }
     }
 }
 
@@ -3576,16 +3986,19 @@ pub fn sample_minimax_h3_with_options(
     let sigmas = simple_scheduler_sigmas(steps);
     let text_len = token_tags.len();
 
-    // 1. Run hoisted `condition_proj + token_refiner` BEFORE `BlockStreamer` allocates VRAM!
-    let refined_text_bf16 = {
-        let st = SafetensorsFile::open(dit_ckpt.as_ref())?;
-        if let Some(lp) = lora_ckpt {
-            let la = LoraArchive::open(lp, lora_strength)?;
-            let mg = GpuLoraMerger::new(backend, 1024 << 20)?;
-            run_hoisted_token_refiner(backend, &st, Some((&la, &mg)), qwen_hidden, text_len)?
-        } else {
-            run_hoisted_token_refiner(backend, &st, None, qwen_hidden, text_len)?
-        }
+    // 1. Open `.safetensors` (+ optional LoRA) ONCE and run hoisted `condition_proj + token_refiner` BEFORE `BlockStreamer` allocates VRAM!
+    let ckpt_buf = dit_ckpt.as_ref().to_path_buf();
+    let st = SafetensorsFile::open(&ckpt_buf)?;
+    let lora_archive = if let Some(lp) = lora_ckpt {
+        Some(LoraArchive::open(lp, lora_strength)?)
+    } else {
+        None
+    };
+    let refined_text_bf16 = if let Some(ref la) = lora_archive {
+        let mg = GpuLoraMerger::new(backend, 1024 << 20)?;
+        run_hoisted_token_refiner(backend, &st, Some((la, &mg)), qwen_hidden, text_len)?
+    } else {
+        run_hoisted_token_refiner(backend, &st, None, qwen_hidden, text_len)?
     };
 
     // 2. Compute exact initial workspace bounds & pre-hoist `t_vals` (so unpruned 32 GB checkpoints drop 13 GiB!).
@@ -3652,10 +4065,12 @@ pub fn sample_minimax_h3_with_options(
         }
     }
 
-    let mut engine = MiniMaxH3Engine::load(
+    let mut engine = MiniMaxH3Model::load_from_st(
         backend,
-        dit_ckpt,
+        &st,
+        ckpt_buf,
         lora_ckpt,
+        lora_archive.as_ref(),
         lora_strength,
         init_s_len,
         init_embed_rows,
@@ -3663,7 +4078,9 @@ pub fn sample_minimax_h3_with_options(
         &options.attn,
         Some(&prehoist_ts),
         extra_win_vmm,
+        t_total0,
     )?;
+    drop(st);
 
     // Prewarm initial geometry BEFORE starting sampling stopwatch so `load_s` includes all setup!
     let full_geo = if let Some(ref cw) = options.context_windows {

@@ -1,0 +1,72 @@
+{
+  "attn_mode": "flash",
+  "budget_bytes": 103079215104,
+  "budget_gib": 96.0,
+  "cache_mode": "none",
+  "engine": "dinkster-runtime",
+  "gpu_uuid": "GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d",
+  "latent_shape": [
+    17,
+    16,
+    24,
+    136
+  ],
+  "model": "ltx-2.5-22b-av",
+  "overall_peak_nvml_delta_mib": 21704.06,
+  "parity": {
+    "final_audio": {
+      "cosine_sim": 0.9988807151416312,
+      "max_abs_diff": 1.136557161808014,
+      "mean_abs_diff": 0.020610439086714692,
+      "psnr_01_db": 28.5064387835719,
+      "sqnr_db": 26.500944306216816
+    },
+    "final_video": {
+      "cosine_sim": 0.9757885160006943,
+      "max_abs_diff": 2.6379730105400085,
+      "mean_abs_diff": 0.1328071007547194,
+      "psnr_01_db": 14.273497182203556,
+      "sqnr_db": 13.157833212245249
+    },
+    "step0_audio": {
+      "cosine_sim": 0.9995094367792182,
+      "max_abs_diff": 0.0625,
+      "mean_abs_diff": 0.010518145025156734,
+      "psnr_01_db": 37.24264549477921,
+      "sqnr_db": 30.054032285208642
+    },
+    "step0_video": {
+      "cosine_sim": 0.9968284070005302,
+      "max_abs_diff": 0.6484375,
+      "mean_abs_diff": 0.03737714082861325,
+      "psnr_01_db": 25.835870807405584,
+      "sqnr_db": 21.98381765236431
+    }
+  },
+  "stages": {
+    "dit_sample": {
+      "cache_stats": null,
+      "computed_warm_step_mean_s": 0.4193,
+      "load_s": 3.8349,
+      "num_resident_blocks": 48,
+      "peak_nvml_delta_mib": 21704.06,
+      "sample_wall_s": 3.712,
+      "step0_s": 0.7767,
+      "step_times_s": [
+        0.7767,
+        0.4212,
+        0.4182,
+        0.4189,
+        0.4193,
+        0.4193,
+        0.4192,
+        0.4192
+      ],
+      "vmm_peak_mib": 21690.06,
+      "warm_step_mean_s": 0.4193
+    }
+  },
+  "status": "ok",
+  "steps": 8,
+  "total_wall_s": 7.547
+}

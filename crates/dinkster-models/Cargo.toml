@@ -11,6 +11,7 @@ dinkster-hal = { path = "../dinkster-hal" }
 dinkster-kernels = { path = "../dinkster-kernels" }
 dinkster-nn = { path = "../dinkster-nn" }
 dinkster-safetensors = { path = "../dinkster-safetensors" }
+dinkster-samplers = { path = "../dinkster-samplers" }
 half.workspace = true
 rayon.workspace = true
 serde.workspace = true

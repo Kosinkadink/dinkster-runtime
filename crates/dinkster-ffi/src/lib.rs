@@ -6,10 +6,14 @@
 //! `dinkster-runtime` across any Python 3.10+ interpreter via zero-dependency `ctypes`.
 
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType};
 use dinkster_models::{
-    ltx2::{preprocess_ltx2_text_embeds, Ltx2AvEngine},
-    minimax_h3::{refine_minimax_h3_text_embeds, H3Conditioning, H3Keyframe, H3RefBlock, H3RefKind, MiniMaxH3Engine},
+    llm::{LlmLoadOptions, LlmSamplingParams, Qwen3LlmModel},
+    ltx2::{preprocess_ltx2_text_embeds, Ltx2AvModel},
+    minimax_h3::{
+        refine_minimax_h3_text_embeds, H3Conditioning, H3Keyframe, H3RefBlock, H3RefKind,
+        MiniMaxH3Model,
+    },
 };
 use dinkster_nn::runtime_ext::{
     AttentionConfig, ContextFuseKind, ContextScheduleKind, ContextWindowConfig, DenseAttentionKind,
@@ -17,7 +21,7 @@ use dinkster_nn::runtime_ext::{
 };
 use serde::Deserialize;
 use std::cell::RefCell;
-use std::ffi::{CStr, CString};
+use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
 use std::path::Path;
 use std::sync::Arc;
@@ -45,11 +49,24 @@ pub struct DkBackendHandle {
 }
 
 pub struct DkH3EngineHandle {
-    pub engine: MiniMaxH3Engine,
+    pub engine: MiniMaxH3Model,
 }
 
 pub struct DkLtx2EngineHandle {
-    pub engine: Ltx2AvEngine,
+    pub engine: Ltx2AvModel,
+}
+
+pub struct DkLlmEngineHandle {
+    pub engine: Qwen3LlmModel,
+}
+
+fn dtype_from_ffi_code(code: i32) -> Result<DType> {
+    match code {
+        0 => Ok(DType::F32),
+        1 => Ok(DType::F16),
+        2 => Ok(DType::BF16),
+        other => bail!("Unsupported FFI dtype_code {other} (expected 0=F32, 1=F16, 2=BF16)"),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -338,7 +355,7 @@ pub unsafe extern "C" fn dk_h3_engine_create(
         } else {
             None
         };
-        let engine = MiniMaxH3Engine::load(
+        let engine = MiniMaxH3Model::load(
             backend,
             ckpt,
             lora_opt,
@@ -618,6 +635,132 @@ pub unsafe extern "C" fn dk_h3_forward_velocity(
 }
 
 #[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dk_h3_forward_velocity_device(
+    h: *mut DkH3EngineHandle,
+    refined_bf16_ptr: *const u8,
+    refined_bytes_len: usize,
+    token_tags_ptr: *const i64,
+    text_len: usize,
+    vx_dev_ptr: *const c_void,
+    ax_dev_ptr: *const c_void,
+    in_dtype_code: i32,
+    vid_t: usize,
+    orig_h: usize,
+    orig_w: usize,
+    aud_t: usize,
+    sigma: f32,
+    cond_json: *const c_char,
+    buf_ptrs: *const *const f32,
+    buf_lens: *const usize,
+    num_bufs: usize,
+    attn_json: *const c_char,
+    out_vel_v_dev_ptr: *mut c_void,
+    out_vel_a_dev_ptr: *mut c_void,
+    out_dtype_code: i32,
+    cuda_stream: *mut c_void,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null()
+            || refined_bf16_ptr.is_null()
+            || token_tags_ptr.is_null()
+            || vx_dev_ptr.is_null()
+            || out_vel_v_dev_ptr.is_null()
+        {
+            bail!("Null pointer passed to dk_h3_forward_velocity_device");
+        }
+        let refined = std::slice::from_raw_parts(refined_bf16_ptr, refined_bytes_len);
+        let tags = std::slice::from_raw_parts(token_tags_ptr, text_len);
+        let in_dt = dtype_from_ffi_code(in_dtype_code)?;
+        let out_dt = dtype_from_ffi_code(out_dtype_code)?;
+
+        let cond = if cond_json.is_null() {
+            H3Conditioning::default()
+        } else {
+            let cs = cstr_to_str(cond_json)?;
+            if cs.is_empty() {
+                H3Conditioning::default()
+            } else {
+                let cm: FfiCondMeta = serde_json::from_str(cs).context("Invalid cond_json")?;
+                let mut keyframes = Vec::with_capacity(cm.keyframes.len());
+                for kd in cm.keyframes {
+                    keyframes.push(H3Keyframe {
+                        resolved_frame_index: kd.resolved_frame_index,
+                        video_latent: read_buf_opt(kd.video_buf, buf_ptrs, buf_lens, num_bufs)?,
+                        vt: kd.vt,
+                        lat_h: kd.lat_h,
+                        lat_w: kd.lat_w,
+                        audio_latent: read_buf_opt(kd.audio_buf, buf_ptrs, buf_lens, num_bufs)?,
+                        rt: kd.rt,
+                    });
+                }
+                let mut refs = Vec::with_capacity(cm.refs.len());
+                for rd in cm.refs {
+                    refs.push(H3RefBlock {
+                        kind: H3RefKind::from_name(&rd.kind)?,
+                        video_latent: read_buf_opt(rd.video_buf, buf_ptrs, buf_lens, num_bufs)?,
+                        latent_t: rd.latent_t,
+                        latent_h: rd.latent_h,
+                        latent_w: rd.latent_w,
+                        audio_latent: read_buf_opt(rd.audio_buf, buf_ptrs, buf_lens, num_bufs)?,
+                        ref_audio_t: rd.ref_audio_t,
+                    });
+                }
+                H3Conditioning {
+                    keyframes,
+                    refs,
+                    visual_cond_noise_aug: cm.visual_cond_noise_aug,
+                    audio_cond_noise_aug: cm.audio_cond_noise_aug,
+                    seed: cm.seed,
+                    denoise_mask: read_buf_opt(cm.denoise_mask_buf, buf_ptrs, buf_lens, num_bufs)?,
+                    denoise_mask_h: cm.denoise_mask_h,
+                    denoise_mask_w: cm.denoise_mask_w,
+                    audio_denoise_mask: read_buf_opt(cm.audio_denoise_mask_buf, buf_ptrs, buf_lens, num_bufs)?,
+                }
+            }
+        };
+
+        let attn_cfg = if attn_json.is_null() {
+            AttentionConfig::default()
+        } else {
+            let js = cstr_to_str(attn_json)?;
+            if js.is_empty() {
+                AttentionConfig::default()
+            } else {
+                serde_json::from_str::<FfiAttnMeta>(js)?.to_config()?
+            }
+        };
+
+        (*h).engine.forward_raw_velocity_device(
+            refined,
+            tags,
+            vx_dev_ptr,
+            ax_dev_ptr,
+            in_dt,
+            out_vel_v_dev_ptr,
+            out_vel_a_dev_ptr,
+            out_dt,
+            vid_t,
+            orig_h,
+            orig_w,
+            aud_t,
+            sigma,
+            &cond,
+            &attn_cfg,
+            cuda_stream,
+        )
+    })();
+
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn dk_ltx2_engine_create(
     backend_h: *const DkBackendHandle,
     ckpt_path: *const c_char,
@@ -642,7 +785,7 @@ pub unsafe extern "C" fn dk_ltx2_engine_create(
                 serde_json::from_str::<FfiAttnMeta>(js)?.to_config()?
             }
         };
-        let engine = Ltx2AvEngine::load(backend, ckpt, init_v_tok, init_a_tok, init_ctx_tok, &attn_cfg)?;
+        let engine = Ltx2AvModel::load(backend, ckpt, init_v_tok, init_a_tok, init_ctx_tok, &attn_cfg)?;
         Ok(DkLtx2EngineHandle { engine })
     })();
     match res {
@@ -667,6 +810,20 @@ pub unsafe extern "C" fn dk_ltx2_engine_num_resident(h: *const DkLtx2EngineHandl
         return 0;
     }
     (*h).engine.num_resident_blocks()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_ltx2_prehoist_sigmas(
+    h: *mut DkLtx2EngineHandle,
+    sigmas_ptr: *const f32,
+    sigmas_len: usize,
+) -> i32 {
+    if h.is_null() || sigmas_ptr.is_null() || sigmas_len == 0 {
+        return 0;
+    }
+    let sigmas = std::slice::from_raw_parts(sigmas_ptr, sigmas_len);
+    (*h).engine.prehoist_sigmas(sigmas);
+    0
 }
 
 #[no_mangle]
@@ -797,6 +954,183 @@ pub unsafe extern "C" fn dk_ltx2_forward_velocity(
         std::ptr::copy_nonoverlapping(vv.as_ptr(), out_vel_v_ptr, vv.len());
         if aud_t > 0 && !out_vel_a_ptr.is_null() {
             std::ptr::copy_nonoverlapping(va.as_ptr(), out_vel_a_ptr, va.len());
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dk_ltx2_forward_velocity_device(
+    h: *mut DkLtx2EngineHandle,
+    v_ctx_bf16_ptr: *const u8,
+    a_ctx_bf16_ptr: *const u8,
+    ctx_tok: usize,
+    vx_dev_ptr: *const c_void,
+    ax_dev_ptr: *const c_void,
+    in_dtype_code: i32,
+    vid_f: usize,
+    vid_h: usize,
+    vid_w: usize,
+    aud_t: usize,
+    v_sigma: f32,
+    a_sigma: f32,
+    frame_rate: f32,
+    attn_json: *const c_char,
+    out_vel_v_dev_ptr: *mut c_void,
+    out_vel_a_dev_ptr: *mut c_void,
+    out_dtype_code: i32,
+    cuda_stream: *mut c_void,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null()
+            || v_ctx_bf16_ptr.is_null()
+            || vx_dev_ptr.is_null()
+            || out_vel_v_dev_ptr.is_null()
+        {
+            bail!("Null pointer passed to dk_ltx2_forward_velocity_device");
+        }
+        let v_ctx = std::slice::from_raw_parts(v_ctx_bf16_ptr, ctx_tok * 4096 * 2);
+        let a_ctx = if !a_ctx_bf16_ptr.is_null() {
+            std::slice::from_raw_parts(a_ctx_bf16_ptr, ctx_tok * 2048 * 2)
+        } else {
+            &[]
+        };
+        let in_dt = dtype_from_ffi_code(in_dtype_code)?;
+        let out_dt = dtype_from_ffi_code(out_dtype_code)?;
+        let attn_cfg = if attn_json.is_null() {
+            AttentionConfig::default()
+        } else {
+            let js = cstr_to_str(attn_json)?;
+            if js.is_empty() {
+                AttentionConfig::default()
+            } else {
+                serde_json::from_str::<FfiAttnMeta>(js)?.to_config()?
+            }
+        };
+        (*h).engine.forward_velocity_device(
+            v_ctx,
+            a_ctx,
+            ctx_tok,
+            vx_dev_ptr,
+            ax_dev_ptr,
+            in_dt,
+            out_vel_v_dev_ptr,
+            out_vel_a_dev_ptr,
+            out_dt,
+            vid_f,
+            vid_h,
+            vid_w,
+            aud_t,
+            v_sigma,
+            a_sigma,
+            frame_rate,
+            &attn_cfg,
+            cuda_stream,
+        )
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_llm_engine_create(
+    backend_h: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+    max_seq_len: usize,
+    max_prefill_len: usize,
+    rope_theta_override: f32,
+) -> *mut DkLlmEngineHandle {
+    let res = (|| -> Result<DkLlmEngineHandle> {
+        if backend_h.is_null() {
+            bail!("Null DkBackendHandle");
+        }
+        let ckpt = cstr_to_str(ckpt_path)?;
+        let opts = LlmLoadOptions {
+            max_seq_len: max_seq_len.max(256),
+            max_prefill_len: max_prefill_len.max(64),
+            rope_theta_override: if rope_theta_override > 0.0 {
+                Some(rope_theta_override)
+            } else {
+                None
+            },
+            rms_norm_eps_override: None,
+        };
+        let engine = Qwen3LlmModel::load(&(*backend_h).backend, ckpt, &opts)?;
+        Ok(DkLlmEngineHandle { engine })
+    })();
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_llm_engine_destroy(h: *mut DkLlmEngineHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dk_llm_generate(
+    h: *mut DkLlmEngineHandle,
+    prompt_ids_ptr: *const i32,
+    prompt_len: usize,
+    max_new_tokens: usize,
+    do_sample: i32,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+    out_gen_ids_ptr: *mut i32,
+    out_metrics_f64_8: *mut f64, // [load_s, prefill_ms, decode_ms, prefill_tok_s, decode_tok_s, ms_per_tok, eff_gb_s, whole_graph_flag]
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() || prompt_ids_ptr.is_null() || out_gen_ids_ptr.is_null() {
+            bail!("Null pointer passed to dk_llm_generate");
+        }
+        let prompt = std::slice::from_raw_parts(prompt_ids_ptr, prompt_len);
+        let sp = LlmSamplingParams {
+            max_new_tokens,
+            do_sample: do_sample != 0,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            stop_tokens: Vec::new(),
+            truncate_at_eos: false,
+        };
+        let r = (*h).engine.generate(prompt, &sp)?;
+        std::ptr::copy_nonoverlapping(r.generated_ids.as_ptr(), out_gen_ids_ptr, r.generated_ids.len());
+        if !out_metrics_f64_8.is_null() {
+            let m = [
+                r.load_s,
+                r.prefill_ms,
+                r.decode_ms,
+                r.prefill_tok_per_s,
+                r.decode_tok_per_s,
+                r.decode_ms_per_tok,
+                r.effective_gb_per_s,
+                if r.whole_model_cuda_graph { 1.0 } else { 0.0 },
+            ];
+            std::ptr::copy_nonoverlapping(m.as_ptr(), out_metrics_f64_8, 8);
         }
         Ok(())
     })();

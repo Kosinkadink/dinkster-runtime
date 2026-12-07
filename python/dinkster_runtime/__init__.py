@@ -3,6 +3,7 @@
 from .patcher import (
     DinksterBackend,
     DinksterH3Engine,
+    DinksterLlmEngine,
     DinksterLtx2Engine,
     patch_dinkster_model,
 )
@@ -10,6 +11,7 @@ from .patcher import (
 __all__ = [
     "DinksterBackend",
     "DinksterH3Engine",
+    "DinksterLlmEngine",
     "DinksterLtx2Engine",
     "patch_dinkster_model",
 ]
