@@ -1,0 +1,19 @@
+{
+  "benchmark": "flux1_dev_scheduled_lora_8step_ease_in_out",
+  "comfy_wall_s": 18.39,
+  "dinkster_wall_s": 0.535,
+  "speedup_vs_comfy": 34.37,
+  "matched_hook_sites": 304,
+  "single_step_parity": {
+    "cosine_sim": 0.999992,
+    "sqnr_db": 48.18,
+    "max_abs_diff": 0.707535,
+    "mean_abs_diff": 0.188735
+  },
+  "parity": {
+    "cosine_sim": 0.994044,
+    "sqnr_db": 15.67,
+    "max_abs_diff": 1.66238,
+    "mean_abs_diff": 0.487377
+  }
+}

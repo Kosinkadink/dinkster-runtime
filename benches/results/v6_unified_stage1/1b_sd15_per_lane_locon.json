@@ -1,0 +1,19 @@
+{
+  "benchmark": "sd15_278layer_3x3_locon_per_cond_lane_cfg_12step",
+  "comfy_wall_s": 2.0784,
+  "dinkster_wall_s": 0.216,
+  "speedup_vs_comfy": 9.62,
+  "matched_hook_sites": 246,
+  "single_step_parity": {
+    "cosine_sim": 0.999963,
+    "sqnr_db": 41.27,
+    "max_abs_diff": 3.329559,
+    "mean_abs_diff": 0.342514
+  },
+  "parity": {
+    "cosine_sim": 0.994839,
+    "sqnr_db": 19.87,
+    "max_abs_diff": 29.434928,
+    "mean_abs_diff": 0.491204
+  }
+}

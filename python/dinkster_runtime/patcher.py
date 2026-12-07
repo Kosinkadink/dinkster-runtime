@@ -5,14 +5,32 @@ to execute directly on `dinkster-runtime` with zero PyTorch DiT VRAM residency."
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import json
 import os
 import sys
+import tempfile
+import weakref
 from pathlib import Path
 from typing import Any
 
 _LIB_CACHE: ctypes.CDLL | None = None
+_DINKSTER_HOOK_REF_PATHS: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
+_HOOK_TEMP_SAFETENSORS_CACHE: dict[int, str] = {}
+_HOOK_TEMP_FILES_TO_CLEAN: list[str] = []
+
+
+def _cleanup_temp_hook_files() -> None:
+    for p in _HOOK_TEMP_FILES_TO_CLEAN:
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+
+atexit.register(_cleanup_temp_hook_files)
 
 
 def _find_ffi_library() -> Path:
@@ -62,6 +80,9 @@ def _get_ffi() -> ctypes.CDLL:
     lib.dk_backend_peak_vram_bytes.argtypes = [ctypes.c_void_p]
     lib.dk_backend_peak_vram_bytes.restype = ctypes.c_size_t
 
+    lib.dk_backend_allocated_vram_bytes.argtypes = [ctypes.c_void_p]
+    lib.dk_backend_allocated_vram_bytes.restype = ctypes.c_size_t
+
     lib.dk_backend_hardware_delta_bytes.argtypes = [ctypes.c_void_p]
     lib.dk_backend_hardware_delta_bytes.restype = ctypes.c_size_t
 
@@ -88,6 +109,13 @@ def _get_ffi() -> ctypes.CDLL:
 
     lib.dk_h3_engine_num_resident.argtypes = [ctypes.c_void_p]
     lib.dk_h3_engine_num_resident.restype = ctypes.c_size_t
+
+    lib.dk_h3_prehoist_sigmas.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+    ]
+    lib.dk_h3_prehoist_sigmas.restype = ctypes.c_int32
 
     lib.dk_h3_refine_text.argtypes = [
         ctypes.c_void_p,
@@ -416,6 +444,73 @@ def _get_ffi() -> ctypes.CDLL:
     ]
     lib.dk_wan_forward_device.restype = ctypes.c_int32
 
+    def _bind_stage1_ffi(pfx: str, has_window_plan: bool) -> None:
+        fn_attach = getattr(lib, f"dk_{pfx}_attach_adapter_hooks")
+        fn_attach.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t)]
+        fn_attach.restype = ctypes.c_int32
+
+        fn_clear = getattr(lib, f"dk_{pfx}_clear_adapter_hooks")
+        fn_clear.argtypes = [ctypes.c_void_p]
+        fn_clear.restype = None
+
+        fn_reset = getattr(lib, f"dk_{pfx}_reset_hook_schedules")
+        fn_reset.argtypes = [ctypes.c_void_p]
+        fn_reset.restype = None
+
+        fn_upd = getattr(lib, f"dk_{pfx}_update_hook_step_scales")
+        fn_upd.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        fn_upd.restype = ctypes.c_int32
+
+        fn_exp = getattr(lib, f"dk_{pfx}_set_explicit_hook_strengths")
+        fn_exp.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        fn_exp.restype = ctypes.c_int32
+
+        fn_mapped = getattr(lib, f"dk_{pfx}_mapped_vmm_bytes")
+        fn_mapped.argtypes = [ctypes.c_void_p]
+        fn_mapped.restype = ctypes.c_size_t
+
+        fn_parked = getattr(lib, f"dk_{pfx}_is_parked")
+        fn_parked.argtypes = [ctypes.c_void_p]
+        fn_parked.restype = ctypes.c_int32
+
+        fn_park = getattr(lib, f"dk_{pfx}_park_to_host")
+        fn_park.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+        fn_park.restype = ctypes.c_int32
+
+        fn_resume = getattr(lib, f"dk_{pfx}_resume_on_gpu")
+        fn_resume.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+        fn_resume.restype = ctypes.c_int32
+
+        if has_window_plan:
+            fn_swp = getattr(lib, f"dk_{pfx}_set_window_plan")
+            fn_swp.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            fn_swp.restype = ctypes.c_int32
+
+            fn_cwp = getattr(lib, f"dk_{pfx}_clear_window_plan")
+            fn_cwp.argtypes = [ctypes.c_void_p]
+            fn_cwp.restype = None
+
+    _bind_stage1_ffi("h3", False)
+    _bind_stage1_ffi("unet", True)
+    _bind_stage1_ffi("flux", True)
+    _bind_stage1_ffi("wan", True)
+
     _LIB_CACHE = lib
     return lib
 
@@ -462,6 +557,10 @@ class DinksterBackend:
         return int(self._lib.dk_backend_peak_vram_bytes(self._handle))
 
     @property
+    def allocated_vmm_bytes(self) -> int:
+        return int(self._lib.dk_backend_allocated_vram_bytes(self._handle))
+
+    @property
     def hardware_delta_bytes(self) -> int:
         return int(self._lib.dk_backend_hardware_delta_bytes(self._handle))
 
@@ -469,8 +568,187 @@ class DinksterBackend:
         self._lib.dk_backend_reset_peak_stats(self._handle)
 
 
-class DinksterH3Engine:
+class _DinksterUnifiedEngineMixin:
+    """Shared C-ABI mixin for zero-recalc `AdapterHookRuntime`, N-D `CompositeWindowPlan`,
+    and zero-fragmentation `VramOrchestrator` stage parking/resuming."""
+
+    _ffi_prefix: str = ""
+    _supports_window_plan: bool = False
+
+    def _init_unified_state(self) -> None:
+        self._pending_adapter_hooks: list[dict[str, Any]] | None = None
+        self._pending_window_plan: dict[str, Any] | None = None
+        self._last_matched_hook_sites: int = 0
+
+    def _apply_pending_unified_state(self) -> None:
+        if getattr(self, "_pending_window_plan", None) is not None and self._supports_window_plan:
+            plan = self._pending_window_plan
+            self._pending_window_plan = None
+            self.set_window_plan(plan)
+        if getattr(self, "_pending_adapter_hooks", None) is not None:
+            hooks = self._pending_adapter_hooks
+            self._pending_adapter_hooks = None
+            self.attach_adapter_hooks(hooks)
+
+    def _ensure_resumed_for_forward(self) -> None:
+        if getattr(self, "_handle", None) is not None and self.is_parked:
+            self.resume_on_gpu()
+
+    def attach_adapter_hooks(self, hooks: list[dict[str, Any]]) -> int:
+        if not hooks:
+            self.clear_adapter_hooks()
+            return 0
+        if getattr(self, "_handle", None) is None:
+            self._pending_adapter_hooks = list(hooks)
+            return 0
+        js_b = json.dumps(hooks).encode("utf-8")
+        matched = ctypes.c_size_t(0)
+        fn = getattr(self._lib, f"dk_{self._ffi_prefix}_attach_adapter_hooks")
+        rc = fn(self._handle, js_b, ctypes.byref(matched))
+        if rc != 0:
+            _raise_last_err(self._lib, f"dk_{self._ffi_prefix}_attach_adapter_hooks")
+        self._last_matched_hook_sites = int(matched.value)
+        return self._last_matched_hook_sites
+
+    def clear_adapter_hooks(self) -> None:
+        self._pending_adapter_hooks = None
+        self._last_matched_hook_sites = 0
+        if getattr(self, "_handle", None) is not None:
+            getattr(self._lib, f"dk_{self._ffi_prefix}_clear_adapter_hooks")(self._handle)
+
+    def reset_hook_schedules(self) -> None:
+        if getattr(self, "_handle", None) is not None:
+            getattr(self._lib, f"dk_{self._ffi_prefix}_reset_hook_schedules")(self._handle)
+
+    def update_hook_step_scales(
+        self,
+        curr_sigma: float,
+        max_sigma: float,
+        b_lanes: int = 1,
+        lane_mult_overrides: list[float] | None = None,
+    ) -> int:
+        if getattr(self, "_handle", None) is None:
+            return 0
+        if lane_mult_overrides:
+            ov_arr = (ctypes.c_float * len(lane_mult_overrides))(*(float(v) for v in lane_mult_overrides))
+            ov_ptr = ctypes.cast(ov_arr, ctypes.POINTER(ctypes.c_float))
+            ov_len = len(lane_mult_overrides)
+        else:
+            ov_arr = None
+            ov_ptr = ctypes.POINTER(ctypes.c_float)()
+            ov_len = 0
+        out_mask = ctypes.c_uint64(0)
+        fn = getattr(self._lib, f"dk_{self._ffi_prefix}_update_hook_step_scales")
+        rc = fn(
+            self._handle,
+            float(curr_sigma),
+            float(max_sigma),
+            int(b_lanes),
+            ov_ptr,
+            ov_len,
+            ctypes.byref(out_mask),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, f"dk_{self._ffi_prefix}_update_hook_step_scales")
+        return int(out_mask.value)
+
+    def set_explicit_hook_strengths(
+        self,
+        strengths: list[float],
+        b_lanes: int = 1,
+        lane_mult_overrides: list[float] | None = None,
+    ) -> int:
+        if getattr(self, "_handle", None) is None:
+            return 0
+        if strengths:
+            s_arr = (ctypes.c_float * len(strengths))(*(float(v) for v in strengths))
+            s_ptr = ctypes.cast(s_arr, ctypes.POINTER(ctypes.c_float))
+            s_len = len(strengths)
+        else:
+            s_arr = None
+            s_ptr = ctypes.POINTER(ctypes.c_float)()
+            s_len = 0
+        if lane_mult_overrides:
+            ov_arr = (ctypes.c_float * len(lane_mult_overrides))(*(float(v) for v in lane_mult_overrides))
+            ov_ptr = ctypes.cast(ov_arr, ctypes.POINTER(ctypes.c_float))
+            ov_len = len(lane_mult_overrides)
+        else:
+            ov_arr = None
+            ov_ptr = ctypes.POINTER(ctypes.c_float)()
+            ov_len = 0
+        out_mask = ctypes.c_uint64(0)
+        fn = getattr(self._lib, f"dk_{self._ffi_prefix}_set_explicit_hook_strengths")
+        rc = fn(
+            self._handle,
+            s_ptr,
+            s_len,
+            int(b_lanes),
+            ov_ptr,
+            ov_len,
+            ctypes.byref(out_mask),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, f"dk_{self._ffi_prefix}_set_explicit_hook_strengths")
+        return int(out_mask.value)
+
+    def set_window_plan(self, plan: dict[str, Any]) -> None:
+        if not self._supports_window_plan:
+            raise RuntimeError(f"{type(self).__name__} uses window_meta per forward call")
+        if not plan:
+            self.clear_window_plan()
+            return
+        if getattr(self, "_handle", None) is None:
+            self._pending_window_plan = dict(plan)
+            return
+        js_b = json.dumps(plan).encode("utf-8")
+        fn = getattr(self._lib, f"dk_{self._ffi_prefix}_set_window_plan")
+        rc = fn(self._handle, js_b)
+        if rc != 0:
+            _raise_last_err(self._lib, f"dk_{self._ffi_prefix}_set_window_plan")
+
+    def clear_window_plan(self) -> None:
+        self._pending_window_plan = None
+        if self._supports_window_plan and getattr(self, "_handle", None) is not None:
+            getattr(self._lib, f"dk_{self._ffi_prefix}_clear_window_plan")(self._handle)
+
+    @property
+    def mapped_vmm_bytes(self) -> int:
+        if getattr(self, "_handle", None) is None:
+            return 0
+        return int(getattr(self._lib, f"dk_{self._ffi_prefix}_mapped_vmm_bytes")(self._handle))
+
+    @property
+    def is_parked(self) -> bool:
+        if getattr(self, "_handle", None) is None:
+            return False
+        return bool(getattr(self._lib, f"dk_{self._ffi_prefix}_is_parked")(self._handle) != 0)
+
+    def park_to_host(self) -> int:
+        if getattr(self, "_handle", None) is None:
+            return 0
+        freed = ctypes.c_size_t(0)
+        fn = getattr(self._lib, f"dk_{self._ffi_prefix}_park_to_host")
+        rc = fn(self._handle, ctypes.byref(freed))
+        if rc != 0:
+            _raise_last_err(self._lib, f"dk_{self._ffi_prefix}_park_to_host")
+        return int(freed.value)
+
+    def resume_on_gpu(self, headroom_bytes: int = 0) -> int:
+        if getattr(self, "_handle", None) is None:
+            return 0
+        mapped = ctypes.c_size_t(0)
+        fn = getattr(self._lib, f"dk_{self._ffi_prefix}_resume_on_gpu")
+        rc = fn(self._handle, int(headroom_bytes), ctypes.byref(mapped))
+        if rc != 0:
+            _raise_last_err(self._lib, f"dk_{self._ffi_prefix}_resume_on_gpu")
+        return int(mapped.value)
+
+
+class DinksterH3Engine(_DinksterUnifiedEngineMixin):
     """Persistent MiniMax H3 engine wrapping `MiniMaxH3Engine` over C-ABI."""
+
+    _ffi_prefix = "h3"
+    _supports_window_plan = False
 
     def __init__(
         self,
@@ -497,9 +775,10 @@ class DinksterH3Engine:
         self._prehoist_ts = list(prehoist_ts) if prehoist_ts else None
         self._extra_vmm_headroom_bytes = int(extra_vmm_headroom_bytes)
         self._handle = None
-        self._cached_ctx_entry: tuple[Any, Any, int] | None = None
-        self._cached_tags_entry: tuple[Any, Any] | None = None
-        self._refined_text_cache: tuple[Any, Any] | None = None
+        self._cached_ctx_entry: dict[Any, tuple[Any, int]] = {}
+        self._cached_tags_entry: dict[Any, Any] = {}
+        self._refined_text_cache: dict[Any, Any] = {}
+        self._init_unified_state()
 
     def _ensure_loaded(
         self,
@@ -544,6 +823,7 @@ class DinksterH3Engine:
         )
         if not self._handle:
             _raise_last_err(self._lib, "dk_h3_engine_create")
+        self._apply_pending_unified_state()
 
     def close(self) -> None:
         if getattr(self, "_handle", None):
@@ -559,6 +839,24 @@ class DinksterH3Engine:
             return 0
         return int(self._lib.dk_h3_engine_num_resident(self._handle))
 
+    def prehoist_sigmas(self, sigmas: list[float]) -> None:
+        if not sigmas:
+            return
+        vals = sorted({round(float(v), 7) for v in sigmas})
+        if self._handle is None:
+            cur = set(self._prehoist_ts or [])
+            cur.update(vals)
+            self._prehoist_ts = sorted(cur)
+            return
+        arr = (ctypes.c_float * len(vals))(*vals)
+        rc = self._lib.dk_h3_prehoist_sigmas(
+            self._handle,
+            ctypes.cast(arr, ctypes.POINTER(ctypes.c_float)),
+            len(vals),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_h3_prehoist_sigmas")
+
     def refine_text(self, qwen_hidden_torch: Any) -> Any:
         import torch
 
@@ -571,8 +869,8 @@ class DinksterH3Engine:
         head_b = flat[: min(16, n_el)].numpy().tobytes()
         tail_b = flat[max(0, n_el - 16) :].numpy().tobytes()
         cache_key = (tuple(t_cpu.shape), head_b, tail_b)
-        if self._refined_text_cache is not None and self._refined_text_cache[0] == cache_key:
-            return self._refined_text_cache[1].to(device=qwen_hidden_torch.device)
+        if cache_key in self._refined_text_cache:
+            return self._refined_text_cache[cache_key].to(device=qwen_hidden_torch.device)
 
         text_len = int(t_cpu.shape[0])
         out_u8 = torch.empty((text_len * 5376 * 2,), dtype=torch.uint8, device="cpu")
@@ -598,7 +896,9 @@ class DinksterH3Engine:
             if rc != 0:
                 _raise_last_err(self._lib, "dk_h3_refine_text")
         refined_cpu = out_u8.view(torch.bfloat16).reshape(1, text_len, 5376)
-        self._refined_text_cache = (cache_key, refined_cpu)
+        if len(self._refined_text_cache) >= 16:
+            self._refined_text_cache.pop(next(iter(self._refined_text_cache)))
+        self._refined_text_cache[cache_key] = refined_cpu
         return refined_cpu.to(device=qwen_hidden_torch.device)
 
     def forward_velocity(
@@ -622,24 +922,28 @@ class DinksterH3Engine:
         aud_dtype = audio_x.dtype if audio_x is not None else vid_dtype
 
         ctx_id = (int(context_bf16.data_ptr()), tuple(context_bf16.shape))
-        if self._cached_ctx_entry is not None and self._cached_ctx_entry[0] == ctx_id:
-            _, ctx_u8, text_len = self._cached_ctx_entry
+        if ctx_id in self._cached_ctx_entry:
+            ctx_u8, text_len = self._cached_ctx_entry[ctx_id]
         else:
             ctx_cpu = context_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
             if ctx_cpu.ndim == 3:
                 ctx_cpu = ctx_cpu[0]
             text_len = int(ctx_cpu.shape[0])
             ctx_u8 = ctx_cpu.view(torch.uint8).reshape(-1)
-            self._cached_ctx_entry = (ctx_id, ctx_u8, text_len)
+            if len(self._cached_ctx_entry) >= 16:
+                self._cached_ctx_entry.pop(next(iter(self._cached_ctx_entry)))
+            self._cached_ctx_entry[ctx_id] = (ctx_u8, text_len)
 
         tags_t = payload.get("text_token_tags")
         if tags_t is not None:
             t_id = (int(tags_t.data_ptr()), int(tags_t.numel()))
-            if self._cached_tags_entry is not None and self._cached_tags_entry[0] == t_id:
-                tags_cpu = self._cached_tags_entry[1]
+            if t_id in self._cached_tags_entry:
+                tags_cpu = self._cached_tags_entry[t_id]
             else:
                 tags_cpu = tags_t.detach().to(device="cpu", dtype=torch.int64).reshape(-1).contiguous()
-                self._cached_tags_entry = (t_id, tags_cpu)
+                if len(self._cached_tags_entry) >= 16:
+                    self._cached_tags_entry.pop(next(iter(self._cached_tags_entry)))
+                self._cached_tags_entry[t_id] = tags_cpu
         else:
             tags_cpu = torch.ones((text_len,), dtype=torch.int64, device="cpu")
 
@@ -745,6 +1049,7 @@ class DinksterH3Engine:
             window_meta=window_meta,
             vid_t=int(vid_t),
         )
+        self._ensure_resumed_for_forward()
 
         # Zero-Copy GPU Device-Pointer fast path whenever `video_x` is on CUDA and non-windowed!
         dt_code = _torch_dtype_code(vid_dtype)
@@ -862,7 +1167,7 @@ class DinksterLtx2Engine:
         self._attn_meta = dict(attn_meta or {})
         self._handle = None
         self._cached_ctx_entry: tuple[Any, Any, Any, int] | None = None
-        self._preproc_text_cache: tuple[Any, Any] | None = None
+        self._preproc_text_cache: dict[Any, Any] = {}
         self._pending_sigmas: list[float] | None = None
 
     def prehoist_sigmas(self, sigmas: list[float]) -> None:
@@ -922,8 +1227,8 @@ class DinksterLtx2Engine:
         head_b = flat[: min(16, n_el)].numpy().tobytes()
         tail_b = flat[max(0, n_el - 16) :].numpy().tobytes()
         cache_key = (tuple(c_cpu.shape), head_b, tail_b)
-        if self._preproc_text_cache is not None and self._preproc_text_cache[0] == cache_key:
-            return self._preproc_text_cache[1].to(device=context_torch.device)
+        if cache_key in self._preproc_text_cache:
+            return self._preproc_text_cache[cache_key].to(device=context_torch.device)
 
         t_in = int(c_cpu.shape[0])
         s_conn = math.ceil(max(1024, t_in) / 128) * 128
@@ -956,7 +1261,9 @@ class DinksterLtx2Engine:
         v_bf16 = out_v_u8.view(torch.bfloat16).reshape(1, s_conn, 4096)
         a_bf16 = out_a_u8.view(torch.bfloat16).reshape(1, s_conn, 2048)
         cat_cpu = torch.cat((v_bf16, a_bf16), dim=-1)
-        self._preproc_text_cache = (cache_key, cat_cpu)
+        if len(self._preproc_text_cache) >= 16:
+            self._preproc_text_cache.pop(next(iter(self._preproc_text_cache)))
+        self._preproc_text_cache[cache_key] = cat_cpu
         return cat_cpu.to(device=context_torch.device)
 
     def forward_velocity(
@@ -1178,9 +1485,12 @@ def _make_ctx_fp(run_seq: int, cond_tag: tuple[int, ...], b_ctx: int, l_ctx: int
     return h if h != 0 else 1
 
 
-class DinksterUnetEngine:
+class DinksterUnetEngine(_DinksterUnifiedEngineMixin):
     """Unified Convolutional UNet Engine (`SD1.5`, `SD2.x`, `SDXL`, `SDXL-Refiner`)
     with native `AnimateDiff-Evolved` motion modules and Whole-UNet CUDA Graph capture."""
+
+    _ffi_prefix = "unet"
+    _supports_window_plan = True
 
     def __init__(
         self,
@@ -1199,6 +1509,7 @@ class DinksterUnetEngine:
             else None
         )
         self._handle = None
+        self._init_unified_state()
 
     def _ensure_loaded(self) -> None:
         if self._handle is not None:
@@ -1210,6 +1521,7 @@ class DinksterUnetEngine:
             mm_path, cfg = self._pending_ad
             self._pending_ad = None
             self.attach_animatediff(mm_path, **cfg)
+        self._apply_pending_unified_state()
 
     def close(self) -> None:
         if getattr(self, "_handle", None):
@@ -1271,6 +1583,7 @@ class DinksterUnetEngine:
         import torch
 
         self._ensure_loaded()
+        self._ensure_resumed_for_forward()
         orig_dev = x.device
         orig_dt = x.dtype
         exec_dev = orig_dev if x.is_cuda else torch.device("cuda")
@@ -1414,14 +1727,18 @@ class DinksterVaeEngine:
         return out_cpu.to(device=orig_dev, dtype=orig_dt)
 
 
-class DinksterFluxEngine:
+class DinksterFluxEngine(_DinksterUnifiedEngineMixin):
     """Unified Hybrid MMDiT Engine (`Flux.1-dev`, `Flux.1-schnell`, `Flux.2-Klein`) over C-ABI."""
+
+    _ffi_prefix = "flux"
+    _supports_window_plan = True
 
     def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
         self._lib = _get_ffi()
         self.backend = backend
         self._ckpt_b = str(checkpoint_path).encode("utf-8")
         self._handle = None
+        self._init_unified_state()
 
     def _ensure_loaded(self) -> None:
         if self._handle is not None:
@@ -1429,6 +1746,7 @@ class DinksterFluxEngine:
         self._handle = self._lib.dk_flux_engine_create(self.backend._handle, self._ckpt_b)
         if not self._handle:
             _raise_last_err(self._lib, "dk_flux_engine_create")
+        self._apply_pending_unified_state()
 
     def close(self) -> None:
         if getattr(self, "_handle", None):
@@ -1455,6 +1773,7 @@ class DinksterFluxEngine:
         import torch
 
         self._ensure_loaded()
+        self._ensure_resumed_for_forward()
         squeeze_t = False
         if x.ndim == 5 and x.shape[2] == 1:
             x = x.squeeze(2)
@@ -1537,8 +1856,11 @@ class DinksterFluxEngine:
         return res.unsqueeze(2) if squeeze_t else res
 
 
-class DinksterWanEngine:
+class DinksterWanEngine(_DinksterUnifiedEngineMixin):
     """Unified Cross-Attention Video DiT Engine (`Wan 2.1` & `Wan 2.2` `1.3B` / `5B TI2V` / `14B` T2V & I2V)."""
+
+    _ffi_prefix = "wan"
+    _supports_window_plan = True
 
     def __init__(
         self,
@@ -1552,6 +1874,7 @@ class DinksterWanEngine:
         self._ckpt_b = str(checkpoint_path).encode("utf-8")
         self._out_channels = out_channels
         self._handle = None
+        self._init_unified_state()
 
     def _ensure_loaded(self) -> None:
         if self._handle is not None:
@@ -1559,6 +1882,7 @@ class DinksterWanEngine:
         self._handle = self._lib.dk_wan_engine_create(self.backend._handle, self._ckpt_b)
         if not self._handle:
             _raise_last_err(self._lib, "dk_wan_engine_create")
+        self._apply_pending_unified_state()
 
     def close(self) -> None:
         if getattr(self, "_handle", None):
@@ -1587,6 +1911,7 @@ class DinksterWanEngine:
         import torch
 
         self._ensure_loaded()
+        self._ensure_resumed_for_forward()
         orig_dev = x.device
         orig_dt = x.dtype
         exec_dev = orig_dev if x.is_cuda else torch.device("cuda")
@@ -1704,7 +2029,13 @@ class _RustWindowFusedContextHandler:
         if t_opts.get("patches_replace", {}).get("dit"):
             return self._inner.execute(calc_cond_batch_outer, model, conds, x_in, timestep, model_options)
 
-        step_idx = int(getattr(self._inner, "_step", 0))
+        if "sample_sigmas" in t_opts and hasattr(self._inner, "set_step"):
+            self._inner.set_step(timestep, model_options)
+            step_idx = int(getattr(self._inner, "_step", 0))
+            auto_inc = False
+        else:
+            step_idx = int(getattr(self._inner, "_step", 0))
+            auto_inc = True
         win_meta = {
             "schedule": str(self._inner.context_schedule.name),
             "fuse_method": str(self._inner.fuse_method.name),
@@ -1719,7 +2050,232 @@ class _RustWindowFusedContextHandler:
             return calc_cond_batch_outer(model, conds, x_in, timestep, model_options)
         finally:
             t_opts.pop("_dinkster_window_meta", None)
-            self._inner._step = step_idx + 1
+            if auto_inc:
+                self._inner._step = step_idx + 1
+
+
+class _RustGpuNativeWindowContextHandler:
+    """Intercepts `IndexListContextHandler.execute` for GPU-native `CompositeWindowPlan` engines
+    (`WanEngine`, `ConvUNetEngine`) so all `K` windows + `FP32` accumulate-then-normalize fusion
+    execute directly on GPU inside Rust with zero Python slicing/concatenation overhead."""
+
+    def __init__(self, inner_handler: Any) -> None:
+        self._inner = inner_handler
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def should_use_context(self, model: Any, conds: Any, x_in: Any, timestep: Any, model_options: dict[str, Any]) -> bool:
+        return bool(self._inner.should_use_context(model, conds, x_in, timestep, model_options))
+
+    def execute(
+        self,
+        calc_cond_batch_outer: Any,
+        model: Any,
+        conds: Any,
+        x_in: Any,
+        timestep: Any,
+        model_options: dict[str, Any],
+    ) -> Any:
+        t_opts = model_options.setdefault("transformer_options", {})
+        if (
+            t_opts.get("patches")
+            or t_opts.get("patches_replace")
+            or getattr(self._inner, "split_conds_to_windows", False)
+            or getattr(self._inner, "cond_retain_index_list", None)
+            or getattr(self._inner, "latent_retain_index_list", None)
+        ):
+            return self._inner.execute(calc_cond_batch_outer, model, conds, x_in, timestep, model_options)
+        return calc_cond_batch_outer(model, conds, x_in, timestep, model_options)
+
+
+def create_dinkster_lora_hook(
+    lora_path: str | Path,
+    strength_model: float = 1.0,
+    strength_clip: float = 0.0,
+    keyframes: Any = None,
+) -> Any:
+    """Creates a ComfyUI `HookGroup` containing a `WeightHook` backed directly by `lora_path` on disk.
+    Avoids loading LoRA tensors into Python RAM when `strength_clip == 0` while remaining 100% compatible
+    with `comfy.hooks.set_hooks_for_conditioning`, `HookKeyframeGroup`, and `ConditioningSetProperties`."""
+    try:
+        import comfy.hooks as c_hooks
+        import comfy.utils as c_utils
+    except ImportError:
+        import dinkster_inference.hooks as c_hooks
+        import dinkster_inference.utils as c_utils
+
+    p_str = str(lora_path)
+    hook_group = c_hooks.HookGroup()
+    hook = c_hooks.WeightHook(strength_model=float(strength_model), strength_clip=float(strength_clip))
+    hook._dinkster_lora_path = p_str
+    _DINKSTER_HOOK_REF_PATHS[hook.hook_ref] = p_str
+    if abs(float(strength_clip)) > 1e-8:
+        hook.weights = c_utils.load_torch_file(p_str, safe_load=True)
+    else:
+        hook.weights = {}
+    if keyframes is not None:
+        hook.hook_keyframe = keyframes
+    hook_group.add(hook)
+    return hook_group
+
+
+def apply_dinkster_spatial_tiling(
+    model_patcher: Any,
+    *,
+    tile_h: int = 0,
+    tile_w: int = 0,
+    overlap_h: int = 16,
+    overlap_w: int = 16,
+    wrap_h: bool = False,
+    wrap_w: bool = False,
+    fuse_method: str = "pyramid",
+) -> Any:
+    """Clones a Dinkster `ModelPatcher` and configures GPU-native 2D Spatial MultiDiffusion / seamless
+    wrap-around tiling (`CompositeWindowPlan`) in latent units (`tile_h=128` -> `1024px` tile)."""
+    cloned = model_patcher.clone()
+    cloned.model_options = dict(cloned.model_options)
+    if tile_h > 0 or tile_w > 0:
+        cloned.model_options["_dinkster_spatial_window"] = {
+            "tile_h": int(tile_h),
+            "tile_w": int(tile_w),
+            "overlap_h": int(overlap_h),
+            "overlap_w": int(overlap_w),
+            "wrap_h": bool(wrap_h),
+            "wrap_w": bool(wrap_w),
+            "spatial_fuse_method": str(fuse_method),
+        }
+    else:
+        cloned.model_options.pop("_dinkster_spatial_window", None)
+    return cloned
+
+
+def _serialize_tensors_to_cached_safetensors(cache_key: int, tensors_dict: dict[str, Any]) -> str:
+    cached = _HOOK_TEMP_SAFETENSORS_CACHE.get(cache_key)
+    if cached is not None and os.path.exists(cached):
+        return cached
+    import safetensors.torch
+    import torch
+
+    clean: dict[str, Any] = {}
+    for k, v in tensors_dict.items():
+        if isinstance(v, torch.Tensor):
+            clean[str(k)] = v.detach().to(device="cpu").contiguous()
+    if not clean:
+        raise RuntimeError("WeightHook / LoRA adapter had no tensor weights to compile")
+    fd, tmp_path = tempfile.mkstemp(prefix="dinkster_hook_", suffix=".safetensors")
+    os.close(fd)
+    safetensors.torch.save_file(clean, tmp_path)
+    _HOOK_TEMP_SAFETENSORS_CACHE[cache_key] = tmp_path
+    _HOOK_TEMP_FILES_TO_CLEAN.append(tmp_path)
+    return tmp_path
+
+
+def _resolve_weight_hook_safetensors_path(hook: Any) -> str | None:
+    direct = getattr(hook, "_dinkster_lora_path", None)
+    if direct and os.path.exists(str(direct)):
+        return str(direct)
+    href = getattr(hook, "hook_ref", None)
+    if href is not None:
+        ref_path = _DINKSTER_HOOK_REF_PATHS.get(href)
+        if ref_path and os.path.exists(ref_path):
+            return ref_path
+    weights = getattr(hook, "weights", None)
+    if not isinstance(weights, dict) or not weights:
+        return None
+    import torch
+
+    first_val = next(iter(weights.values()))
+    cache_key = id(getattr(hook, "hook_ref", hook))
+    if isinstance(first_val, torch.Tensor):
+        return _serialize_tensors_to_cached_safetensors(cache_key, weights)
+    # Already-parsed LoRA adapter dict (`{target_weight_key: LoRAAdapter}`)
+    rebuilt: dict[str, Any] = {}
+    for target_k, patch_data in weights.items():
+        w_tup = getattr(patch_data, "weights", None)
+        if isinstance(w_tup, (tuple, list)) and len(w_tup) >= 2:
+            up_t, down_t = w_tup[0], w_tup[1]
+            alpha_v = w_tup[2] if len(w_tup) > 2 else None
+            base_k = str(target_k)[:-7] if str(target_k).endswith(".weight") else str(target_k)
+            if isinstance(up_t, torch.Tensor) and isinstance(down_t, torch.Tensor):
+                rebuilt[f"{base_k}.lora_up.weight"] = up_t
+                rebuilt[f"{base_k}.lora_down.weight"] = down_t
+                if alpha_v is not None:
+                    rebuilt[f"{base_k}.alpha"] = (
+                        alpha_v.detach().cpu()
+                        if isinstance(alpha_v, torch.Tensor)
+                        else torch.tensor(float(alpha_v), dtype=torch.float32)
+                    )
+    if rebuilt:
+        return _serialize_tensors_to_cached_safetensors(cache_key, rebuilt)
+    return None
+
+
+def _extract_patcher_static_adapters(model_patcher: Any) -> list[tuple[str, float]]:
+    """Extracts static `LoraLoader` (`model.patches`) or `LoraLoaderBypass` (`model.injections['bypass_lora']`)
+    attached onto a meta `ModelPatcher` so they execute natively via `AdapterHookRuntime`!"""
+    import torch
+
+    out: list[tuple[str, float]] = []
+    # 1. `model.patches` (`add_patches` from `LoraLoader`)
+    patches = getattr(model_patcher, "patches", None)
+    if isinstance(patches, dict) and patches:
+        grouped: dict[float, dict[str, Any]] = {}
+        for target_k, plist in patches.items():
+            base_k = str(target_k)[:-7] if str(target_k).endswith(".weight") else str(target_k)
+            for entry in plist:
+                if not isinstance(entry, (tuple, list)) or len(entry) < 2:
+                    continue
+                strength = float(entry[0]) * float(entry[2] if len(entry) > 2 else 1.0)
+                adapter = entry[1]
+                w_tup = getattr(adapter, "weights", None)
+                if isinstance(w_tup, (tuple, list)) and len(w_tup) >= 2:
+                    up_t, down_t = w_tup[0], w_tup[1]
+                    alpha_v = w_tup[2] if len(w_tup) > 2 else None
+                    if isinstance(up_t, torch.Tensor) and isinstance(down_t, torch.Tensor):
+                        bucket = grouped.setdefault(round(strength, 6), {})
+                        bucket[f"{base_k}.lora_up.weight"] = up_t
+                        bucket[f"{base_k}.lora_down.weight"] = down_t
+                        if alpha_v is not None:
+                            bucket[f"{base_k}.alpha"] = (
+                                alpha_v.detach().cpu()
+                                if isinstance(alpha_v, torch.Tensor)
+                                else torch.tensor(float(alpha_v), dtype=torch.float32)
+                            )
+        for strength_val, tdict in grouped.items():
+            ckey = hash((id(getattr(model_patcher, "patches_uuid", model_patcher)), strength_val, len(tdict)))
+            out.append((_serialize_tensors_to_cached_safetensors(ckey, tdict), float(strength_val)))
+
+    # 2. `model.injections['bypass_lora']` (`load_bypass_lora_for_models`)
+    injs = getattr(model_patcher, "injections", {}).get("bypass_lora") or []
+    for inj in injs:
+        fn_inj = getattr(inj, "inject", None)
+        closure = getattr(fn_inj, "__closure__", None) or ()
+        for cell in closure:
+            mgr = cell.cell_contents
+            adapters_map = getattr(mgr, "adapters", None)
+            if isinstance(adapters_map, dict) and adapters_map:
+                grouped_b: dict[float, dict[str, Any]] = {}
+                for target_k, (adapter, strength) in adapters_map.items():
+                    base_k = str(target_k)[:-7] if str(target_k).endswith(".weight") else str(target_k)
+                    w_tup = getattr(adapter, "weights", None)
+                    if isinstance(w_tup, (tuple, list)) and len(w_tup) >= 2:
+                        up_t, down_t = w_tup[0], w_tup[1]
+                        alpha_v = w_tup[2] if len(w_tup) > 2 else None
+                        if isinstance(up_t, torch.Tensor) and isinstance(down_t, torch.Tensor):
+                            bucket = grouped_b.setdefault(round(float(strength), 6), {})
+                            bucket[f"{base_k}.lora_up.weight"] = up_t
+                            bucket[f"{base_k}.lora_down.weight"] = down_t
+                            if alpha_v is not None:
+                                bucket[f"{base_k}.alpha"] = (
+                                    alpha_v.detach().cpu()
+                                    if isinstance(alpha_v, torch.Tensor)
+                                    else torch.tensor(float(alpha_v), dtype=torch.float32)
+                                )
+                for strength_val, tdict in grouped_b.items():
+                    ckey = hash((id(mgr), strength_val, len(tdict)))
+                    out.append((_serialize_tensors_to_cached_safetensors(ckey, tdict), float(strength_val)))
+    return out
 
 
 def _extract_attn_meta(default_attn_meta: dict[str, Any], transformer_options: dict[str, Any]) -> dict[str, Any]:
@@ -1841,7 +2397,223 @@ def patch_dinkster_model(
     patched._dinkster_runtime_engine = engine
     patched._dinkster_orig_preprocess = orig_preprocess
 
-    run_state: dict[str, Any] = {"seq": 0, "single_cond_pair": False}
+    supports_unified_hooks = not is_ltx2
+    supports_gpu_window_plan = is_unet or is_flux or is_wan
+    hook_state: dict[str, Any] = {
+        "static_entries": [],   # list[(path, strength)]
+        "weight_hooks": [],     # list[(WeightHook, path)]
+        "compiled_sig": None,
+        "fused_lane_active": False,
+    }
+
+    def _sync_compiled_hooks_if_needed() -> None:
+        if not supports_unified_hooks:
+            return
+        specs: list[dict[str, Any]] = []
+        sig_items: list[tuple[str, float]] = []
+        for lp, sm in hook_state["static_entries"]:
+            specs.append({"path": lp, "strength_model": float(sm)})
+            sig_items.append((lp, float(sm)))
+        for wh, lp in hook_state["weight_hooks"]:
+            # Base scale is 1.0 in Rust; exact per-step/per-lane `wh.strength_model` is uploaded via `set_explicit_hook_strengths`!
+            specs.append({"path": lp, "strength_model": 1.0})
+            sig_items.append((lp, 1.0))
+        sig = tuple(sig_items)
+        if sig != hook_state["compiled_sig"]:
+            if specs:
+                engine.attach_adapter_hooks(specs)
+            elif hook_state["compiled_sig"]:
+                engine.clear_adapter_hooks()
+            hook_state["compiled_sig"] = sig
+
+    def _install_patcher_hook_overrides(mp: Any) -> None:
+        mp._dinkster_runtime_engine = engine
+        if not supports_unified_hooks:
+            return
+
+        def _dk_register_all_hook_patches(
+            hooks: Any,
+            target_dict: dict[str, Any],
+            model_options: dict[str, Any] | None = None,
+            registered: Any = None,
+        ) -> None:
+            try:
+                import comfy.hooks as c_hooks
+            except ImportError:
+                import dinkster_inference.hooks as c_hooks
+
+            hook_state["static_entries"] = _extract_patcher_static_adapters(mp)
+            wh_list: list[tuple[Any, str]] = []
+            if hooks is not None:
+                for hook in hooks.get_type(c_hooks.EnumHookType.Weight):
+                    if model_options is not None and registered is not None:
+                        if not hook.should_register(mp, model_options, target_dict, registered):
+                            continue
+                    lp = _resolve_weight_hook_safetensors_path(hook)
+                    if lp is not None:
+                        hook.initialize_timesteps(mp.model)
+                        wh_list.append((hook, lp))
+                        if registered is not None:
+                            registered.add(hook)
+            hook_state["weight_hooks"] = wh_list
+            _sync_compiled_hooks_if_needed()
+
+        def _dk_prepare_hook_patches_current_keyframe(
+            t: Any,
+            hook_group: Any,
+            model_options: dict[str, Any] | None = None,
+        ) -> None:
+            if hook_group is None:
+                return
+            curr_t = float(t[0].item() if hasattr(t[0], "item") else t[0])
+            t_opts = model_options.get("transformer_options", {}) if model_options else {}
+            for hook in hook_group.hooks:
+                hook.hook_keyframe.prepare_current_keyframe(curr_t=curr_t, transformer_options=t_opts)
+
+        def _dk_apply_hooks(hooks: Any, force_apply: bool = False) -> dict[str, Any]:
+            try:
+                import comfy.hooks as c_hooks
+            except ImportError:
+                import dinkster_inference.hooks as c_hooks
+
+            if not hook_state["fused_lane_active"] and hook_state["compiled_sig"]:
+                strengths: list[float] = [float(sm) for (_, sm) in hook_state["static_entries"]]
+                for wh, _ in hook_state["weight_hooks"]:
+                    if hooks is not None and wh in hooks.hooks:
+                        strengths.append(float(wh.strength_model))
+                    else:
+                        strengths.append(0.0)
+                engine.set_explicit_hook_strengths(strengths, b_lanes=1)
+            return c_hooks.create_transformer_options_from_hooks(mp, hooks, {})
+
+        def _dk_unpatch_hooks(whitelist_keys_set: Any = None) -> None:
+            if hook_state["compiled_sig"] and hook_state["weight_hooks"]:
+                base_only = [float(sm) for (_, sm) in hook_state["static_entries"]] + [
+                    0.0 for _ in hook_state["weight_hooks"]
+                ]
+                engine.set_explicit_hook_strengths(base_only, b_lanes=2)
+            return None
+
+        mp.register_all_hook_patches = _dk_register_all_hook_patches
+        mp.prepare_hook_patches_current_keyframe = _dk_prepare_hook_patches_current_keyframe
+        mp.apply_hooks = _dk_apply_hooks
+        mp.unpatch_hooks = _dk_unpatch_hooks
+
+    _install_patcher_hook_overrides(patched)
+    if hasattr(pe, "CallbacksMP") and hasattr(pe.CallbacksMP, "ON_CLONE"):
+        patched.add_callback_with_key(
+            pe.CallbacksMP.ON_CLONE,
+            "dinkster_runtime_on_clone",
+            lambda _orig, cloned: _install_patcher_hook_overrides(cloned),
+        )
+
+    run_state: dict[str, Any] = {"seq": 0, "single_cond_pair": False, "uniform_frame_ctx": False}
+
+    def _calc_cond_batch_fused_lanes_wrapper(
+        executor: Any,
+        model_base: Any,
+        conds: list[Any],
+        x_in: Any,
+        timestep: Any,
+        model_options: dict[str, Any],
+    ) -> Any:
+        """Fuses `[cond, uncond]` into a SINGLE `B=2` GPU forward pass with per-lane `AdapterHookRuntime`
+        scales (`[b_lanes=2, num_adapters]`) whenever positive & negative differ ONLY by `WeightHook`s!"""
+        if (
+            not (is_unet or is_flux or is_wan)
+            or not hook_state["weight_hooks"]
+            or "multigpu_clones" in model_options
+            or len(conds) != 2
+            or not conds[0]
+            or not conds[1]
+            or len(conds[0]) != 1
+            or len(conds[1]) != 1
+        ):
+            return executor(model_base, conds, x_in, timestep, model_options)
+
+        c0, c1 = conds[0][0], conds[1][0]
+        if "default" in c0 or "default" in c1:
+            return executor(model_base, conds, x_in, timestep, model_options)
+
+        try:
+            import comfy.hooks as c_hooks
+            import comfy.samplers as c_samp
+        except ImportError:
+            import dinkster_inference.hooks as c_hooks
+            import dinkster_inference.samplers as c_samp
+
+        p0 = c_samp.get_area_and_mult(c0, x_in, timestep)
+        p1 = c_samp.get_area_and_mult(c1, x_in, timestep)
+        if p0 is None or p1 is None or p0.hooks == p1.hooks:
+            return executor(model_base, conds, x_in, timestep, model_options)
+        import torch
+
+        if (
+            p0.area is not None
+            or p1.area is not None
+            or p0.control is not None
+            or p1.control is not None
+            or p0.patches is not None
+            or p1.patches is not None
+            or torch.is_tensor(p0.mult)
+            or torch.is_tensor(p1.mult)
+        ):
+            return executor(model_base, conds, x_in, timestep, model_options)
+        # Ensure no non-Weight hooks (`TransformerOptionsHook`) differ between lanes
+        for hg in (p0.hooks, p1.hooks):
+            if hg is not None and hg.get_type(c_hooks.EnumHookType.TransformerOptions):
+                return executor(model_base, conds, x_in, timestep, model_options)
+
+        p0_no_hook = p0._replace(hooks=None)
+        p1_no_hook = p1._replace(hooks=None)
+        if not c_samp.can_concat_cond(p0_no_hook, p1_no_hook):
+            return executor(model_base, conds, x_in, timestep, model_options)
+
+        mp_cur = getattr(model_base, "current_patcher", patched)
+        if p0.hooks is not None:
+            mp_cur.prepare_hook_patches_current_keyframe(timestep, p0.hooks, model_options)
+        if p1.hooks is not None:
+            mp_cur.prepare_hook_patches_current_keyframe(timestep, p1.hooks, model_options)
+        if hasattr(mp_cur, "prepare_state"):
+            mp_cur.prepare_state(timestep, model_options)
+
+        n_static = len(hook_state["static_entries"])
+        n_wh = len(hook_state["weight_hooks"])
+        n_tot = n_static + n_wh
+        base_ones = [1.0] * n_tot
+        lane_mults: list[float] = []
+        for p_lane in (p0, p1):
+            for _, sm in hook_state["static_entries"]:
+                lane_mults.append(float(sm))
+            for wh, _ in hook_state["weight_hooks"]:
+                if p_lane.hooks is not None and wh in p_lane.hooks.hooks:
+                    lane_mults.append(float(wh.strength_model))
+                else:
+                    lane_mults.append(0.0)
+        engine.set_explicit_hook_strengths(base_ones, b_lanes=2, lane_mult_overrides=lane_mults)
+
+        input_x = torch.cat([p0.input_x, p1.input_x])
+        c_cat = c_samp.cond_cat([p0.conditioning, p1.conditioning])
+        timestep_2 = torch.cat([timestep, timestep])
+        t_opts = dict(model_options.get("transformer_options", {}))
+        t_opts["cond_or_uncond"] = [0, 1]
+        t_opts["uuids"] = [p0.uuid, p1.uuid]
+        t_opts["sigmas"] = timestep
+        c_cat["transformer_options"] = t_opts
+
+        hook_state["fused_lane_active"] = True
+        try:
+            if "model_function_wrapper" in model_options:
+                out_chunks = model_options["model_function_wrapper"](
+                    model_base.apply_model,
+                    {"input": input_x, "timestep": timestep_2, "c": c_cat, "cond_or_uncond": [0, 1]},
+                ).chunk(2)
+            else:
+                out_chunks = model_base.apply_model(input_x, timestep_2, **c_cat).chunk(2)
+        finally:
+            hook_state["fused_lane_active"] = False
+
+        return [out_chunks[0], out_chunks[1]]
 
     def _prepare_sampling_wrapper(
         executor: Any,
@@ -1857,22 +2629,78 @@ def patch_dinkster_model(
         if m_opts.get("transformer_options", {}).get("patches_replace", {}).get("dit"):
             return executor(model, noise_shape, conds, model_options=model_options, *args, **kwargs)
 
+        # Ensure static `LoraLoader` / `LoraLoaderBypass` patches are compiled even if no per-cond `WeightHook` was present!
+        if supports_unified_hooks and not hook_state["weight_hooks"]:
+            static_ad = _extract_patcher_static_adapters(model)
+            if static_ad != hook_state["static_entries"]:
+                hook_state["static_entries"] = static_ad
+                _sync_compiled_hooks_if_needed()
+                if static_ad:
+                    engine.set_explicit_hook_strengths([float(sm) for (_, sm) in static_ad], b_lanes=2)
+
         # Track run sequence & single-cond-pair status for zero-sync static K_ctx/V_ctx hoisting on UNet & Wan!
         run_state["seq"] = _next_run_seq()
         if isinstance(conds, dict):
             run_state["single_cond_pair"] = all(
                 len(v) <= 1 for v in conds.values() if isinstance(v, (list, tuple))
             )
+            uniform_ctx = True
+            for cond_list in conds.values():
+                if not isinstance(cond_list, (list, tuple)):
+                    continue
+                for c_item in cond_list:
+                    if not isinstance(c_item, dict):
+                        continue
+                    ca_t = c_item.get("cross_attn")
+                    if ca_t is None and "model_conds" in c_item:
+                        mc_ca = c_item["model_conds"].get("c_crossattn")
+                        if mc_ca is not None:
+                            ca_t = getattr(mc_ca, "cond", None)
+                    if ca_t is not None and hasattr(ca_t, "shape") and len(ca_t.shape) >= 3 and int(ca_t.shape[0]) > 1:
+                        uniform_ctx = False
+            run_state["uniform_frame_ctx"] = uniform_ctx
         else:
             run_state["single_cond_pair"] = False
+            run_state["uniform_frame_ctx"] = False
 
         if is_unet:
             engine.reset_step_state()
 
-        # Wrap `IndexListContextHandler` on MiniMax H3 so `ContextWindowsManual` uses Rust Window-Fused streaming!
+        # Configure GPU-native `CompositeWindowPlan` on `UNet`/`Flux`/`Wan`, or Window-Fused streaming on `MiniMax H3`!
         ctx_h = m_opts.get("context_handler")
-        if (
-            not (is_ltx2 or is_unet or is_flux or is_wan)
+        spatial_win = m_opts.get("_dinkster_spatial_window") or model.model_options.get("_dinkster_spatial_window")
+        if supports_gpu_window_plan:
+            plan_spec: dict[str, Any] = {}
+            if spatial_win:
+                plan_spec.update(spatial_win)
+            inner_ch = ctx_h._inner if isinstance(ctx_h, _RustGpuNativeWindowContextHandler) else ctx_h
+            can_fuse_gpu_temporal = (
+                inner_ch is not None
+                and hasattr(inner_ch, "context_length")
+                and int(getattr(inner_ch, "sequential_steps", 0)) == 0
+                and not getattr(inner_ch, "split_conds_to_windows", False)
+                and not getattr(inner_ch, "cond_retain_index_list", None)
+                and not getattr(inner_ch, "latent_retain_index_list", None)
+                and (is_wan or is_unet)
+            )
+            if can_fuse_gpu_temporal:
+                plan_spec["temporal"] = {
+                    "schedule": str(inner_ch.context_schedule.name),
+                    "fuse_method": str(inner_ch.fuse_method.name),
+                    "context_length": int(inner_ch.context_length),
+                    "context_overlap": int(inner_ch.context_overlap),
+                    "context_stride": int(inner_ch.context_stride),
+                    "closed_loop": bool(inner_ch.closed_loop),
+                    "causal_window_fix": bool(getattr(inner_ch, "causal_window_fix", False)),
+                }
+                if not isinstance(ctx_h, _RustGpuNativeWindowContextHandler):
+                    m_opts["context_handler"] = _RustGpuNativeWindowContextHandler(inner_ch)
+            if plan_spec:
+                engine.set_window_plan(plan_spec)
+            else:
+                engine.clear_window_plan()
+        elif (
+            not is_ltx2
             and ctx_h is not None
             and not isinstance(ctx_h, _RustWindowFusedContextHandler)
         ):
@@ -1992,6 +2820,21 @@ def patch_dinkster_model(
         if control is not None or t_opts.get("patches") or t_opts.get("patches_replace"):
             return executor(x, timesteps, context, y, control, t_opts, **kwargs)
         cou = tuple(int(v) for v in (t_opts.get("cond_or_uncond") or ()))
+        # Collapse ComfyUI's frame-repeated `[B_cond * F, L, D]` context back to `[B_cond, L, D]`
+        # whenever each conditioning lane has a uniform (`shape[0] == 1`) text embedding, enabling
+        # 100% static `K_ctx/V_ctx` hoisting + zero-copy `k_stride_b = 0` broadcast across all windows!
+        if (
+            run_state["single_cond_pair"]
+            and run_state["uniform_frame_ctx"]
+            and context is not None
+            and context.ndim == 3
+            and x.shape[0] == context.shape[0]
+        ):
+            n_lanes = len(cou)
+            if n_lanes == 2 and context.shape[0] > 2 and context.shape[0] % 2 == 0:
+                context = context[:: context.shape[0] // 2]
+            elif n_lanes == 1 and context.shape[0] > 1:
+                context = context[:1]
         b_ctx = 1 if context.ndim == 2 else int(context.shape[0])
         l_ctx = int(context.shape[-2])
         fp = (
@@ -2077,6 +2920,16 @@ def patch_dinkster_model(
             )
 
         sigma = float(timestep.flatten()[0].item()) / 1000.0
+        sample_sigs = t_opts.get("sample_sigmas")
+        if sample_sigs is not None and hasattr(sample_sigs, "detach"):
+            raw_s = [float(v) for v in sample_sigs.detach().cpu().reshape(-1).tolist() if float(v) > 0.0]
+            # Normalize whether `sample_sigmas` is `[0..1]` or `[0..1000]` and include `0.0` + `cond_noise_aug`
+            norm_s = [v / 1000.0 if v > 1.5 else v for v in raw_s] + [0.0, 0.999, 1.0, sigma]
+            sig_key = tuple(round(v, 6) for v in norm_s)
+            if run_state.get("last_h3_prehoist") != sig_key:
+                run_state["last_h3_prehoist"] = sig_key
+                engine.prehoist_sigmas(norm_s)
+
         win_pair = t_opts.get("_dinkster_window_meta")
         if win_pair is not None:
             win_meta, step_idx = win_pair
@@ -2185,6 +3038,12 @@ def patch_dinkster_model(
         "dinkster_runtime_prepare_sampling",
         _prepare_sampling_wrapper,
     )
+    if is_unet or is_flux or is_wan:
+        patched.add_wrapper_with_key(
+            pe.WrappersMP.CALC_COND_BATCH,
+            "dinkster_runtime_calc_cond_batch",
+            _calc_cond_batch_fused_lanes_wrapper,
+        )
     patched.add_wrapper_with_key(
         pe.WrappersMP.DIFFUSION_MODEL,
         "dinkster_runtime_diffusion_model",

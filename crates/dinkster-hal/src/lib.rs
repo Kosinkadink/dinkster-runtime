@@ -746,11 +746,44 @@ impl VmmAllocation {
         self.copy_to_host_sync(src_offset, bytemuck::cast_slice_mut(&mut out))?;
         Ok(out)
     }
+    #[inline]
+    pub fn is_unmapped(&self) -> bool {
+        self.ptr.is_null() || self.mapped_bytes == 0
+    }
+
+    /// Unmaps physical VMM pages in place (`0` bytes residual VMM), returning freed mapped bytes.
+    pub fn unmap(&mut self) -> usize {
+        if self.ptr.is_null() || self.mapped_bytes == 0 {
+            return 0;
+        }
+        let freed = self.mapped_bytes;
+        let _ = unsafe {
+            dk_vmm_free(
+                self.backend.raw.as_ptr(),
+                self.ptr,
+                self.mapped_bytes,
+                self.handle,
+            )
+        };
+        self.ptr = std::ptr::null_mut();
+        self.mapped_bytes = 0;
+        self.handle = 0;
+        freed
+    }
 }
 
 impl Drop for VmmAllocation {
     fn drop(&mut self) {
-        let _ = unsafe { dk_vmm_free(self.backend.raw.as_ptr(), self.ptr, self.mapped_bytes, self.handle) };
+        if !self.ptr.is_null() && self.mapped_bytes > 0 {
+            let _ = unsafe {
+                dk_vmm_free(
+                    self.backend.raw.as_ptr(),
+                    self.ptr,
+                    self.mapped_bytes,
+                    self.handle,
+                )
+            };
+        }
     }
 }
 

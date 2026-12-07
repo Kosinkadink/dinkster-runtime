@@ -1186,6 +1186,70 @@ extern "C" {
         out_dtype_code: i32,
         stream: *mut c_void,
     );
+    pub fn dk_scale_bypass_lora_lanes_bf16(
+        mid_bf16: *mut c_void,
+        d_hook_scales: *const f32,
+        adapter_ids: *const i32,
+        spatial_mask: *const f32,
+        b_lanes: i32,
+        s_tokens: i32,
+        rank_sum: i32,
+        num_adapters: i32,
+        mask_has_lane_dim: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_window_gather_nd(
+        src: *const c_void,
+        t_idxs: *const i32,
+        h_idxs: *const i32,
+        w_idxs: *const i32,
+        dst: *mut c_void,
+        outer: i32,
+        full_t: i32,
+        mid_c: i32,
+        full_h: i32,
+        full_w: i32,
+        sub_t: i32,
+        sub_h: i32,
+        sub_w: i32,
+        dtype_code: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_window_scatter_add_nd_f32(
+        sub_src: *const c_void,
+        t_idxs: *const i32,
+        h_idxs: *const i32,
+        w_idxs: *const i32,
+        t_weights: *const f32,
+        h_weights: *const f32,
+        w_weights: *const f32,
+        acc_val_f32: *mut f32,
+        acc_w_f32: *mut f32,
+        outer: i32,
+        full_t: i32,
+        mid_c: i32,
+        full_h: i32,
+        full_w: i32,
+        sub_t: i32,
+        sub_t_raw: i32,
+        t_skip_front: i32,
+        sub_h: i32,
+        sub_w: i32,
+        dtype_code: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_window_finalize_nd(
+        acc_val_f32: *const f32,
+        acc_w_f32: *const f32,
+        dst: *mut c_void,
+        outer: i32,
+        full_t: i32,
+        mid_c: i32,
+        full_h: i32,
+        full_w: i32,
+        dtype_code: i32,
+        stream: *mut c_void,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1711,6 +1775,10 @@ mod cpu_stubs {
         dk_softmax_rows_bf16(x_bf16: *mut c_void, rows: i32, cols: i32, stream: *mut c_void);
         dk_patchify_3d_to_bf16(src: *const c_void, dst_bf16: *mut c_void, b_count: i32, c_in: i32, f_in: i32, h_in: i32, w_in: i32, pt: i32, ph: i32, pw: i32, in_dtype_code: i32, stream: *mut c_void);
         dk_unpatchify_3d_from_bf16(src_bf16: *const c_void, src_b_stride: i64, dst: *mut c_void, b_count: i32, c_out: i32, f_out: i32, h_out: i32, w_out: i32, pt: i32, ph: i32, pw: i32, c_innermost: i32, out_dtype_code: i32, stream: *mut c_void);
+        dk_scale_bypass_lora_lanes_bf16(mid_bf16: *mut c_void, d_hook_scales: *const f32, adapter_ids: *const i32, spatial_mask: *const f32, b_lanes: i32, s_tokens: i32, rank_sum: i32, num_adapters: i32, mask_has_lane_dim: i32, stream: *mut c_void);
+        dk_window_gather_nd(src: *const c_void, t_idxs: *const i32, h_idxs: *const i32, w_idxs: *const i32, dst: *mut c_void, outer: i32, full_t: i32, mid_c: i32, full_h: i32, full_w: i32, sub_t: i32, sub_h: i32, sub_w: i32, dtype_code: i32, stream: *mut c_void);
+        dk_window_scatter_add_nd_f32(sub_src: *const c_void, t_idxs: *const i32, h_idxs: *const i32, w_idxs: *const i32, t_weights: *const f32, h_weights: *const f32, w_weights: *const f32, acc_val_f32: *mut f32, acc_w_f32: *mut f32, outer: i32, full_t: i32, mid_c: i32, full_h: i32, full_w: i32, sub_t: i32, sub_t_raw: i32, t_skip_front: i32, sub_h: i32, sub_w: i32, dtype_code: i32, stream: *mut c_void);
+        dk_window_finalize_nd(acc_val_f32: *const f32, acc_w_f32: *const f32, dst: *mut c_void, outer: i32, full_t: i32, mid_c: i32, full_h: i32, full_w: i32, dtype_code: i32, stream: *mut c_void);
         ck_int8_sdpa_strided(q: *const c_void, q_stride_b: usize, q_stride_s: usize, q_stride_h: usize, k: *const c_void, k_stride_b: usize, k_stride_s: usize, k_stride_h: usize, v: *const c_void, v_stride_b: usize, v_stride_s: usize, v_stride_h: usize, out: *mut c_void, o_stride_b: usize, o_stride_s: usize, o_stride_h: usize, scratch: *mut u8, b: usize, lq: usize, lk: usize, h_q: usize, h_kv: usize, head_dim: usize, dtype_code: i32, stream: *mut c_void);
     }
     pub fn sol_attn_workspace_bytes(_batch: usize, _seq_len: usize, _key_len: usize, _num_heads: usize, _n_tok: usize) -> (usize, usize) {

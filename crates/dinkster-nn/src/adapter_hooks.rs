@@ -1,0 +1,858 @@
+//! Unified Zero-Recalculation Scheduled & Conditioning-Scoped Adapter Hook Runtime
+//! (`dinkster-nn::adapter_hooks`).
+//!
+//! Unifies ComfyUI's `comfy/hooks.py` (`WeightHook`, `HookKeyframe`, `HookKeyframeGroup`,
+//! `InterpolationMethod`, per-conditioning `HookGroup` scoping) with `comfy/weight_adapter/bypass.py`:
+//! - Unscheduled global adapters on `BF16`/`INT8` can still fold at load time (`0` runtime FLOPs).
+//! - Any adapter with a `HookKeyframeGroup` schedule, per-conditioning-lane `ConditioningScope`,
+//!   spatial/temporal mask, hot-swap flag, or 4-bit base model compiles into a fused VMM low-rank
+//!   bypass table (`ExactFootprint`-tracked).
+//! - Per-step / per-window strength updates write a tiny `[b_lanes, num_adapters]` float table via
+//!   async H2D DMA (`< 2 us`), keeping per-block & whole-model `CUgraph`s 100% valid across smooth
+//!   keyframe ramps while batching different per-lane `HookGroup`s in ONE forward pass!
+
+use crate::orchestrator::ExactFootprint;
+use crate::BlobBuilder;
+use anyhow::{bail, Result};
+use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_kernels::dk_scale_bypass_lora_lanes_bf16;
+use dinkster_safetensors::LoraArchive;
+use half::bf16;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub const MAX_HOOK_LANES: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookInterpolation {
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+}
+
+impl HookInterpolation {
+    pub fn from_name(s: &str) -> Result<Self> {
+        match s {
+            "linear" => Ok(Self::Linear),
+            "ease_in" => Ok(Self::EaseIn),
+            "ease_out" => Ok(Self::EaseOut),
+            "ease_in_out" => Ok(Self::EaseInOut),
+            other => bail!("Unrecognized hook interpolation method '{other}'"),
+        }
+    }
+
+    /// Exact match to `comfy.hooks.InterpolationMethod.get_weights`.
+    pub fn get_weights(self, num_from: f32, num_to: f32, length: usize, reverse: bool) -> Vec<f32> {
+        if length == 0 {
+            return Vec::new();
+        }
+        if length == 1 {
+            return vec![if reverse { num_to } else { num_from }];
+        }
+        let diff = (num_to - num_from) as f64;
+        let base = num_from as f64;
+        let denom = (length - 1) as f64;
+        let mut out = Vec::with_capacity(length);
+        for i in 0..length {
+            let t = (i as f64) / denom;
+            let v = match self {
+                Self::Linear => base + diff * t,
+                Self::EaseIn => base + diff * (t * t),
+                Self::EaseOut => {
+                    let u = 1.0 - t;
+                    base + diff * (1.0 - u * u)
+                }
+                Self::EaseInOut => base + diff * ((1.0 - (t * std::f64::consts::PI).cos()) * 0.5),
+            };
+            out.push(v as f32);
+        }
+        if reverse {
+            out.reverse();
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HookKeyframe {
+    pub strength: f32,
+    pub start_percent: f32,
+    pub start_t: f32,
+    pub guarantee_steps: usize,
+}
+
+impl HookKeyframe {
+    pub fn new(strength: f32, start_percent: f32, guarantee_steps: usize) -> Self {
+        Self {
+            strength,
+            start_percent,
+            start_t: 999_999_999.0,
+            guarantee_steps,
+        }
+    }
+
+    #[inline]
+    pub fn effective_guarantee_steps(&self, max_sigma: f32) -> usize {
+        if self.start_t > max_sigma + 1e-6 {
+            0
+        } else {
+            self.guarantee_steps
+        }
+    }
+}
+
+/// Step-stateful keyframe schedule matching `comfy.hooks.HookKeyframeGroup` (`prepare_current_keyframe`).
+#[derive(Debug, Clone, Default)]
+pub struct HookKeyframeGroup {
+    pub keyframes: Vec<HookKeyframe>,
+    current_index: usize,
+    current_used_steps: usize,
+    current_strength: Option<f32>,
+    curr_t: f32,
+}
+
+impl HookKeyframeGroup {
+    pub fn new() -> Self {
+        Self {
+            keyframes: Vec::new(),
+            current_index: 0,
+            current_used_steps: 0,
+            current_strength: None,
+            curr_t: -1.0,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keyframes.is_empty()
+    }
+
+    pub fn add(&mut self, kf: HookKeyframe) {
+        self.keyframes.push(kf);
+        // Stable sort by `start_percent` matching `get_sorted_list_via_attr` in `comfy/hooks.py`.
+        self.keyframes
+            .sort_by(|a, b| a.start_percent.partial_cmp(&b.start_percent).unwrap_or(std::cmp::Ordering::Equal));
+        self.reset();
+    }
+
+    /// Matches ComfyUI's `CreateHookKeyframesInterpolated` node (`guarantee_steps = 1` on first, `0` on rest).
+    pub fn add_interpolated(
+        &mut self,
+        strength_start: f32,
+        strength_end: f32,
+        interpolation: HookInterpolation,
+        start_percent: f32,
+        end_percent: f32,
+        keyframes_count: usize,
+    ) {
+        let cnt = keyframes_count.max(2);
+        let percents = HookInterpolation::Linear.get_weights(start_percent, end_percent, cnt, false);
+        let strengths = interpolation.get_weights(strength_start, strength_end, cnt, false);
+        for (i, (&p, &s)) in percents.iter().zip(strengths.iter()).enumerate() {
+            let g = if i == 0 { 1 } else { 0 };
+            self.add(HookKeyframe::new(s, p, g));
+        }
+    }
+
+    /// Matches ComfyUI's `CreateHookKeyframesFromFloats` node.
+    pub fn add_from_floats(&mut self, strengths: &[f32], start_percent: f32, end_percent: f32) {
+        if strengths.is_empty() {
+            return;
+        }
+        let percents =
+            HookInterpolation::Linear.get_weights(start_percent, end_percent, strengths.len(), false);
+        for (i, (&p, &s)) in percents.iter().zip(strengths.iter()).enumerate() {
+            let g = if i == 0 { 1 } else { 0 };
+            self.add(HookKeyframe::new(s, p, g));
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.current_index = 0;
+        self.current_used_steps = 0;
+        self.current_strength = self.keyframes.first().map(|k| k.strength);
+        self.curr_t = -1.0;
+    }
+
+    /// Initializes `start_t` for every keyframe using the model's `percent_to_sigma` mapping.
+    pub fn initialize_timesteps<F>(&mut self, mut percent_to_sigma: F)
+    where
+        F: FnMut(f32) -> f32,
+    {
+        for kf in &mut self.keyframes {
+            kf.start_t = percent_to_sigma(kf.start_percent);
+        }
+        self.reset();
+    }
+
+    #[inline]
+    pub fn current_strength(&self) -> f32 {
+        if self.keyframes.is_empty() {
+            1.0
+        } else {
+            self.keyframes
+                .get(self.current_index)
+                .map(|k| k.strength)
+                .unwrap_or(1.0)
+        }
+    }
+
+    /// Advances keyframe state at `curr_sigma` (`curr_t`), matching `HookKeyframeGroup.prepare_current_keyframe`.
+    /// Repeating the same `curr_sigma` (e.g. across multiple context windows or multi-step substeps) is idempotent!
+    pub fn prepare_current_keyframe(&mut self, curr_sigma: f32, max_sigma: f32) -> bool {
+        if self.keyframes.is_empty() {
+            return false;
+        }
+        if (curr_sigma - self.curr_t).abs() <= 1e-7 {
+            return false;
+        }
+        let prev_index = self.current_index;
+        let prev_strength = self.current_strength;
+        let cur_guar = self.keyframes[self.current_index].effective_guarantee_steps(max_sigma);
+        if self.current_used_steps >= cur_guar && self.current_index + 1 < self.keyframes.len() {
+            for i in (self.current_index + 1)..self.keyframes.len() {
+                let eval_c = &self.keyframes[i];
+                if eval_c.start_t + 1e-6 >= curr_sigma {
+                    self.current_index = i;
+                    self.current_strength = Some(eval_c.strength);
+                    self.current_used_steps = 0;
+                    if eval_c.effective_guarantee_steps(max_sigma) > 0 {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.current_used_steps += 1;
+        self.curr_t = curr_sigma;
+        prev_index != self.current_index && prev_strength != self.current_strength
+    }
+}
+
+/// Conditioning-lane scope matching ComfyUI's `EnumHookScope` (`AllConditioning` vs `HookedOnly` per CFG/regional lane).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConditioningScope {
+    /// Applies to every conditioning lane (`pos`, `neg`, and any regional lanes).
+    AllConditioning,
+    /// Bitmask of active batch lanes (`bit l == 1` enables the hook on conditioning lane `l`).
+    /// For example, `0b01` applies the LoRA hook ONLY to positive conditioning (`lane 0`) while
+    /// keeping negative conditioning (`lane 1`) unhooked inside the SAME batched forward pass!
+    LaneBitmask(u64),
+}
+
+impl ConditioningScope {
+    #[inline]
+    pub fn applies_to_lane(self, lane_idx: usize) -> bool {
+        match self {
+            Self::AllConditioning => true,
+            Self::LaneBitmask(mask) => {
+                if lane_idx >= 64 {
+                    false
+                } else {
+                    ((mask >> lane_idx) & 1) != 0
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AdapterHookSpec {
+    pub path: PathBuf,
+    pub strength_model: f32,
+    pub keyframes: HookKeyframeGroup,
+    pub scope: ConditioningScope,
+    pub force_bypass: bool,
+}
+
+impl AdapterHookSpec {
+    pub fn new_bypass(path: impl Into<PathBuf>, strength_model: f32) -> Self {
+        Self {
+            path: path.into(),
+            strength_model,
+            keyframes: HookKeyframeGroup::new(),
+            scope: ConditioningScope::AllConditioning,
+            force_bypass: true,
+        }
+    }
+
+    pub fn with_keyframes(mut self, kf: HookKeyframeGroup) -> Self {
+        self.keyframes = kf;
+        self
+    }
+
+    pub fn with_scope(mut self, scope: ConditioningScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    pub fn requires_dynamic_bypass(&self) -> bool {
+        self.force_bypass
+            || !self.keyframes.is_empty()
+            || self.scope != ConditioningScope::AllConditioning
+    }
+}
+
+/// Target layer descriptor registered by a model engine when compiling `AdapterHookRuntime`.
+#[derive(Debug, Clone)]
+pub struct LayerTargetDesc {
+    /// Logical site ID used at execution time (e.g. `"blk.0.img_qkv"` or `"in.1.attn1.to_q"`).
+    pub site_id: String,
+    /// One or more checkpoint module prefixes composing this linear/conv site.
+    /// Single linear/conv: `vec![("double_blocks.0.img_mlp.0", out_features)]`.
+    /// Sibling-fused QKV: `vec![("...to_q", q_dim), ("...to_k", k_dim), ("...to_v", v_dim)]`.
+    pub sub_modules: Vec<(String, usize)>,
+    pub in_features: usize,
+    /// True when this site is a `Conv2d` with `kh * kw > 1` using NHWC `[kh, kw, c_in]` `im2col`.
+    pub is_nhwc_spatial_conv: bool,
+}
+
+impl LayerTargetDesc {
+    pub fn single(
+        site_id: impl Into<String>,
+        module_prefix: impl Into<String>,
+        in_features: usize,
+        out_features: usize,
+        is_nhwc_spatial_conv: bool,
+    ) -> Self {
+        Self {
+            site_id: site_id.into(),
+            sub_modules: vec![(module_prefix.into(), out_features)],
+            in_features,
+            is_nhwc_spatial_conv,
+        }
+    }
+
+    pub fn fused_siblings(
+        site_id: impl Into<String>,
+        sub_modules: Vec<(String, usize)>,
+        in_features: usize,
+    ) -> Self {
+        Self {
+            site_id: site_id.into(),
+            sub_modules,
+            in_features,
+            is_nhwc_spatial_conv: false,
+        }
+    }
+
+    pub fn total_out_features(&self) -> usize {
+        self.sub_modules.iter().map(|(_, o)| *o).sum()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledBypassSite {
+    pub in_features: usize,
+    pub out_features: usize,
+    pub rank_sum: usize,
+    pub a_cat_off: usize,       // BF16 [rank_sum, in_features]
+    pub b_cat_off: usize,       // BF16 [out_features, rank_sum]
+    pub adapter_ids_off: usize, // i32  [rank_sum] -> k in 0..num_adapters
+    pub adapter_mask: u64,      // bitmask of adapter indices present on this site
+}
+
+const SCALES_RING_SLOTS: usize = 256;
+
+/// GPU-resident fused Bypass Adapter Hook Runtime.
+pub struct AdapterHookRuntime {
+    backend: Arc<CudaBackend>,
+    hooks: Vec<AdapterHookSpec>,
+    weights_vmm: VmmAllocation,
+    scales_vmm: VmmAllocation, // f32 [MAX_HOOK_LANES, num_adapters] (fixed device address for CUgraph!)
+    scales_pinned: PinnedHostBuffer, // 256-slot host ring buffer so async step updates never race DMA!
+    scales_slot_bytes: usize,
+    scales_ring_idx: usize,
+    sites: HashMap<String, CompiledBypassSite>,
+    indexed_sites: Vec<Option<CompiledBypassSite>>,
+    max_rank_sum: usize,
+    active_bitmask: u64,
+    active_b_lanes: usize,
+}
+
+impl AdapterHookRuntime {
+    /// Compiles `hooks` against `targets`, packing all low-rank `(A_cat, B_cat, adapter_ids)` matrices
+    /// into one contiguous `VmmAllocation` (`0` ghost allocations!).
+    pub fn compile(
+        backend: &Arc<CudaBackend>,
+        hooks: Vec<AdapterHookSpec>,
+        targets: &[LayerTargetDesc],
+    ) -> Result<Option<Self>> {
+        if hooks.is_empty() {
+            return Ok(None);
+        }
+        if hooks.len() > 64 {
+            bail!("AdapterHookRuntime supports up to 64 simultaneous dynamic adapter hooks, got {}", hooks.len());
+        }
+        let archives: Vec<LoraArchive> = hooks
+            .iter()
+            .map(|h| LoraArchive::open(&h.path, 1.0))
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut builder = BlobBuilder::with_capacity(16 << 20);
+        let mut sites = HashMap::with_capacity(targets.len());
+        let mut indexed_sites = Vec::with_capacity(targets.len());
+        let mut max_rank_sum = 0usize;
+
+        for tgt in targets {
+            let total_out = tgt.total_out_features();
+            let in_f = tgt.in_features;
+
+            // Collect `(adapter_k, sub_out_offset, sub_out_len, rank, a_bf16, b_bf16)`
+            let mut pieces: Vec<(usize, usize, usize, usize, Vec<bf16>, Vec<bf16>)> = Vec::new();
+            let mut rank_sum = 0usize;
+            let mut adapter_mask = 0u64;
+
+            for (k, arch) in archives.iter().enumerate() {
+                let mut sub_off = 0usize;
+                for (mod_pfx, sub_out) in &tgt.sub_modules {
+                    if let Some(pair) = arch.get_pair(mod_pfx)? {
+                        if pair.in_features == in_f && pair.out_features == *sub_out && pair.rank > 0 {
+                            let (a_bf16, b_bf16) =
+                                pair.to_bf16_ab_alpha_folded(tgt.is_nhwc_spatial_conv)?;
+                            rank_sum += pair.rank;
+                            adapter_mask |= 1u64 << k;
+                            pieces.push((k, sub_off, *sub_out, pair.rank, a_bf16, b_bf16));
+                        }
+                    }
+                    sub_off += *sub_out;
+                }
+            }
+
+            if pieces.is_empty() || rank_sum == 0 {
+                indexed_sites.push(None);
+                continue;
+            }
+            max_rank_sum = max_rank_sum.max(rank_sum);
+
+            // Stack `A_cat` `[rank_sum, in_f]` row-wise, `B_cat` `[total_out, rank_sum]` block-diagonally,
+            // and `adapter_ids` `[rank_sum]`.
+            let mut a_cat = Vec::with_capacity(rank_sum * in_f);
+            let mut b_cat = vec![bf16::ZERO; total_out * rank_sum];
+            let mut adapter_ids = Vec::with_capacity(rank_sum);
+
+            let mut cur_r = 0usize;
+            for (k, sub_off, sub_out, r_p, a_p, b_p) in pieces {
+                a_cat.extend_from_slice(&a_p);
+                for _ in 0..r_p {
+                    adapter_ids.push(k as i32);
+                }
+                for out_row in 0..sub_out {
+                    let dst_row = &mut b_cat[(sub_off + out_row) * rank_sum..][cur_r..cur_r + r_p];
+                    let src_row = &b_p[out_row * r_p..(out_row + 1) * r_p];
+                    dst_row.copy_from_slice(src_row);
+                }
+                cur_r += r_p;
+            }
+
+            let a_cat_off = builder.push_pod(&a_cat);
+            let b_cat_off = builder.push_pod(&b_cat);
+            let adapter_ids_off = builder.push_pod(&adapter_ids);
+
+            let compiled = CompiledBypassSite {
+                in_features: in_f,
+                out_features: total_out,
+                rank_sum,
+                a_cat_off,
+                b_cat_off,
+                adapter_ids_off,
+                adapter_mask,
+            };
+            indexed_sites.push(Some(compiled.clone()));
+            sites.insert(tgt.site_id.clone(), compiled);
+        }
+
+        if sites.is_empty() {
+            return Ok(None);
+        }
+
+        let blob_vec = builder.finish_vec();
+        let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len())?;
+        let mut stage_pin = PinnedHostBuffer::alloc(blob_vec.len())?;
+        crate::par_copy_bytes(&mut stage_pin.as_mut_slice()[..blob_vec.len()], &blob_vec);
+        weights_vmm.copy_from_host_async(0, &stage_pin.as_slice()[..blob_vec.len()], backend.dma_stream())?;
+        backend.sync_dma()?;
+        drop(stage_pin);
+
+        let scale_elems = MAX_HOOK_LANES * hooks.len();
+        let scale_bytes = (scale_elems * std::mem::size_of::<f32>()).max(256);
+        let scales_slot_bytes = (scale_bytes + 63) & !63;
+        let scales_vmm = VmmAllocation::alloc(backend, scales_slot_bytes)?;
+        let scales_pinned = PinnedHostBuffer::alloc(scales_slot_bytes * SCALES_RING_SLOTS)?;
+
+        let mut rt = Self {
+            backend: Arc::clone(backend),
+            hooks,
+            weights_vmm,
+            scales_vmm,
+            scales_pinned,
+            scales_slot_bytes,
+            scales_ring_idx: 0,
+            sites,
+            indexed_sites,
+            max_rank_sum,
+            active_bitmask: 0,
+            active_b_lanes: 1,
+        };
+        // Default initial scales before step 0
+        rt.upload_scales_for_lanes(2, None)?;
+        Ok(Some(rt))
+    }
+
+    pub fn num_adapters(&self) -> usize {
+        self.hooks.len()
+    }
+
+    pub fn max_rank_sum(&self) -> usize {
+        self.max_rank_sum
+    }
+
+    /// Required scratch bytes `[max_rows, max_rank_sum]` (`BF16`) for `exec_site_bf16`.
+    pub fn scratch_bytes_for_rows(&self, max_rows: usize) -> usize {
+        (max_rows * self.max_rank_sum * 2 + 255) & !255
+    }
+
+    pub fn exact_footprint(&self, max_rows: usize) -> ExactFootprint {
+        ExactFootprint::new(
+            "adapter_hook_runtime",
+            self.weights_vmm.mapped_bytes() + self.scales_vmm.mapped_bytes(),
+            self.scratch_bytes_for_rows(max_rows),
+            Vec::new(),
+        )
+    }
+
+    /// Bitmask of adapters with `|effective_scale| > 1e-8` on at least one active lane.
+    /// Included in `CUgraph` bucket signatures so `0.0`-strength steps skip bypass GEMMs cleanly,
+    /// while smooth non-zero keyframe transitions share the exact same `CUgraph` bucket!
+    #[inline]
+    pub fn active_hook_bitmask(&self) -> u64 {
+        self.active_bitmask
+    }
+
+    pub fn initialize_schedules<F>(&mut self, mut percent_to_sigma: F)
+    where
+        F: FnMut(f32) -> f32,
+    {
+        for h in &mut self.hooks {
+            h.keyframes.initialize_timesteps(&mut percent_to_sigma);
+        }
+    }
+
+    pub fn reset_schedules(&mut self) {
+        for h in &mut self.hooks {
+            h.keyframes.reset();
+        }
+    }
+
+    /// Advances all `HookKeyframeGroup` schedules for `curr_sigma` and uploads `[b_lanes, num_adapters]`
+    /// scales to `scales_vmm` on `compute_stream` (`< 2 us` 64-byte async H2D copy, zero host stall!).
+    /// `lane_mult_overrides` optionally provides explicit `[b_lanes * num_adapters]` multipliers from
+    /// Python `ModelPatcher` per-conditioning `HookGroup`s.
+    pub fn update_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        for h in &mut self.hooks {
+            let _ = h.keyframes.prepare_current_keyframe(curr_sigma, max_sigma);
+        }
+        self.upload_scales_for_lanes(b_lanes, lane_mult_overrides)
+    }
+
+    /// Sets explicit per-adapter strengths (and optional per-lane overrides) without advancing step counters.
+    pub fn set_explicit_strengths(
+        &mut self,
+        strengths: &[f32],
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        for (h, &s) in self.hooks.iter_mut().zip(strengths.iter()) {
+            h.strength_model = s;
+        }
+        self.upload_scales_for_lanes(b_lanes, lane_mult_overrides)
+    }
+
+    fn upload_scales_for_lanes(
+        &mut self,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        let lanes = b_lanes.clamp(1, MAX_HOOK_LANES);
+        let na = self.hooks.len();
+        let copy_bytes = lanes * na * 4;
+        if self.scales_ring_idx >= SCALES_RING_SLOTS {
+            self.backend.sync_compute()?;
+            self.scales_ring_idx = 0;
+        }
+        let slot_off = self.scales_ring_idx * self.scales_slot_bytes;
+        self.scales_ring_idx += 1;
+
+        let dst_f32: &mut [f32] = bytemuck::cast_slice_mut(
+            &mut self.scales_pinned.as_mut_slice()[slot_off..slot_off + copy_bytes],
+        );
+        let mut bitmask = 0u64;
+
+        for lane in 0..lanes {
+            for (k, h) in self.hooks.iter().enumerate() {
+                let scope_mult = if h.scope.applies_to_lane(lane) { 1.0f32 } else { 0.0f32 };
+                let ov_mult = lane_mult_overrides
+                    .and_then(|ov| ov.get(lane * na + k).copied())
+                    .unwrap_or(1.0f32);
+                let eff = h.strength_model * h.keyframes.current_strength() * scope_mult * ov_mult;
+                dst_f32[lane * na + k] = eff;
+                if eff.abs() > 1e-8 {
+                    bitmask |= 1u64 << k;
+                }
+            }
+        }
+
+        self.scales_vmm.copy_from_host_async(
+            0,
+            &self.scales_pinned.as_slice()[slot_off..slot_off + copy_bytes],
+            self.backend.compute_stream(),
+        )?;
+        self.active_bitmask = bitmask;
+        self.active_b_lanes = lanes;
+        Ok(bitmask)
+    }
+
+    pub fn num_matched_sites(&self) -> usize {
+        self.sites.len()
+    }
+
+    #[inline]
+    pub fn has_active_site_idx(&self, site_idx: usize) -> bool {
+        if self.active_bitmask == 0 {
+            return false;
+        }
+        self.indexed_sites
+            .get(site_idx)
+            .and_then(|s| s.as_ref())
+            .map(|s| (s.adapter_mask & self.active_bitmask) != 0)
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn has_active_site(&self, site_id: &str) -> bool {
+        if self.active_bitmask == 0 {
+            return false;
+        }
+        self.sites
+            .get(site_id)
+            .map(|s| (s.adapter_mask & self.active_bitmask) != 0)
+            .unwrap_or(false)
+    }
+
+    unsafe fn exec_compiled_site_bf16(
+        &self,
+        site: &CompiledBypassSite,
+        x_bf16: *const c_void,
+        y_bf16: *mut c_void,
+        mid_scratch_bf16: *mut c_void,
+        b_lanes: usize,
+        lane_offset: usize,
+        s_tokens: usize,
+        spatial_mask_f32: *const f32,
+        mask_has_lane_dim: bool,
+    ) -> Result<()> {
+        if (site.adapter_mask & self.active_bitmask) == 0 {
+            return Ok(());
+        }
+        let m = b_lanes * s_tokens;
+        let base_u8 = self.weights_vmm.as_ptr() as *const u8;
+        let a_ptr = base_u8.add(site.a_cat_off) as *const c_void;
+        let b_ptr = base_u8.add(site.b_cat_off) as *const c_void;
+        let ids_ptr = base_u8.add(site.adapter_ids_off) as *const i32;
+
+        self.backend.gemm_float_raw(
+            x_bf16,
+            a_ptr,
+            std::ptr::null(),
+            mid_scratch_bf16,
+            m,
+            site.rank_sum,
+            site.in_features,
+            DType::BF16,
+            1.0,
+            0.0,
+        )?;
+
+        let scales_ptr = (self.scales_vmm.as_ptr() as *const f32).add(lane_offset * self.hooks.len());
+        dk_scale_bypass_lora_lanes_bf16(
+            mid_scratch_bf16,
+            scales_ptr,
+            ids_ptr,
+            spatial_mask_f32,
+            b_lanes as i32,
+            s_tokens as i32,
+            site.rank_sum as i32,
+            self.hooks.len() as i32,
+            i32::from(mask_has_lane_dim),
+            self.backend.compute_stream(),
+        );
+
+        self.backend.gemm_float_raw(
+            mid_scratch_bf16,
+            b_ptr,
+            std::ptr::null(),
+            y_bf16,
+            m,
+            site.out_features,
+            site.rank_sum,
+            DType::BF16,
+            1.0,
+            1.0,
+        )
+    }
+
+    /// Zero-alloc `O(1)` indexed bypass LoRA execution with an explicit `lane_offset` (used when tiling `im2col` within a lane).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn exec_site_idx_lane_offset_bf16(
+        &self,
+        site_idx: usize,
+        x_bf16: *const c_void,
+        y_bf16: *mut c_void,
+        mid_scratch_bf16: *mut c_void,
+        b_lanes: usize,
+        lane_offset: usize,
+        s_tokens: usize,
+        spatial_mask_f32: *const f32,
+        mask_has_lane_dim: bool,
+    ) -> Result<()> {
+        if self.active_bitmask == 0 || b_lanes == 0 || s_tokens == 0 {
+            return Ok(());
+        }
+        let Some(Some(site)) = self.indexed_sites.get(site_idx) else {
+            return Ok(());
+        };
+        self.exec_compiled_site_bf16(
+            site,
+            x_bf16,
+            y_bf16,
+            mid_scratch_bf16,
+            b_lanes,
+            lane_offset,
+            s_tokens,
+            spatial_mask_f32,
+            mask_has_lane_dim,
+        )
+    }
+
+    /// Zero-alloc `O(1)` indexed bypass LoRA execution (`site_idx` matches index in `targets`).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn exec_site_idx_bf16(
+        &self,
+        site_idx: usize,
+        x_bf16: *const c_void,
+        y_bf16: *mut c_void,
+        mid_scratch_bf16: *mut c_void,
+        b_lanes: usize,
+        s_tokens: usize,
+        spatial_mask_f32: *const f32,
+        mask_has_lane_dim: bool,
+    ) -> Result<()> {
+        self.exec_site_idx_lane_offset_bf16(
+            site_idx,
+            x_bf16,
+            y_bf16,
+            mid_scratch_bf16,
+            b_lanes,
+            0,
+            s_tokens,
+            spatial_mask_f32,
+            mask_has_lane_dim,
+        )
+    }
+
+    /// Executes the fused bypass LoRA branch `Y += sum_k scale[lane, k] * (X @ A_k^T) @ B_k^T`
+    /// in-place on `y_bf16` (`[b_lanes * s_tokens, out_features]`).
+    /// Safe to capture inside `CudaGraph`!
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn exec_site_bf16(
+        &self,
+        site_id: &str,
+        x_bf16: *const c_void,
+        y_bf16: *mut c_void,
+        mid_scratch_bf16: *mut c_void,
+        b_lanes: usize,
+        s_tokens: usize,
+        spatial_mask_f32: *const f32,
+        mask_has_lane_dim: bool,
+    ) -> Result<()> {
+        if self.active_bitmask == 0 || b_lanes == 0 || s_tokens == 0 {
+            return Ok(());
+        }
+        let Some(site) = self.sites.get(site_id) else {
+            return Ok(());
+        };
+        self.exec_compiled_site_bf16(
+            site,
+            x_bf16,
+            y_bf16,
+            mid_scratch_bf16,
+            b_lanes,
+            0,
+            s_tokens,
+            spatial_mask_f32,
+            mask_has_lane_dim,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hook_keyframe_group_comfy_parity_and_idempotence() {
+        let mut kfg = HookKeyframeGroup::new();
+        // Interpolate 5 keyframes from strength 1.0 -> 0.0 across percent 0.0 -> 1.0
+        kfg.add_interpolated(1.0, 0.0, HookInterpolation::Linear, 0.0, 1.0, 5);
+        assert_eq!(kfg.keyframes.len(), 5);
+        // Simple linear sigma schedule: percent p -> sigma = 1.0 - p
+        kfg.initialize_timesteps(|p| 1.0 - p);
+
+        // Step 0: sigma = 1.0 (max_sigma = 1.0). Keyframe 0 has guarantee_steps = 1 -> strength = 1.0
+        let _ = kfg.prepare_current_keyframe(1.0, 1.0);
+        assert!((kfg.current_strength() - 1.0).abs() < 1e-6);
+
+        // Calling again at the SAME sigma (e.g. second context window!) must be idempotent!
+        let changed_same = kfg.prepare_current_keyframe(1.0, 1.0);
+        assert!(!changed_same);
+        assert!((kfg.current_strength() - 1.0).abs() < 1e-6);
+
+        // Step 1: sigma = 0.70 (past start_percent=0.25 -> start_t=0.75) -> advances to kf[1] (0.75)
+        let changed_1 = kfg.prepare_current_keyframe(0.70, 1.0);
+        assert!(changed_1);
+        assert!((kfg.current_strength() - 0.75).abs() < 1e-6);
+
+        // Step 2: sigma = 0.20 (jumps past 0.50 and 0.75 since guarantee_steps == 0 on interpolated tail!) -> kf[3] (0.25)
+        let changed_2 = kfg.prepare_current_keyframe(0.20, 1.0);
+        assert!(changed_2);
+        assert!((kfg.current_strength() - 0.25).abs() < 1e-6);
+
+        // Step 3: sigma = 0.0 -> kf[4] (0.0)
+        let changed_3 = kfg.prepare_current_keyframe(0.0, 1.0);
+        assert!(changed_3);
+        assert!((kfg.current_strength() - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_ease_in_out_and_conditioning_scope_lanes() {
+        let w = HookInterpolation::EaseInOut.get_weights(0.0, 2.0, 3, false);
+        assert!((w[0] - 0.0).abs() < 1e-6);
+        assert!((w[1] - 1.0).abs() < 1e-6);
+        assert!((w[2] - 2.0).abs() < 1e-6);
+
+        let pos_only = ConditioningScope::LaneBitmask(0b01);
+        assert!(pos_only.applies_to_lane(0));
+        assert!(!pos_only.applies_to_lane(1));
+    }
+}

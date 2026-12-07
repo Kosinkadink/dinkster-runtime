@@ -9,7 +9,56 @@
 
 use anyhow::{bail, Result};
 use dinkster_nn::runtime_ext::{StepCacheConfig, StepCacheKind, StepCacheRuntime, StepCacheStats};
+use dinkster_nn::window_plan::{
+    compute_core761_sequential_window_mask, CompositeWindowPlan, JointWindow,
+};
 use std::time::Instant;
+
+/// Optional per-window carry payload passed during `CORE-761` sequential warmup (`sequential_steps > 0`).
+pub struct SequentialWindowCarry<'a> {
+    /// 1D temporal mask (`1.0` = denoise, `0.0` = hold previous window's clean `x0`) of length `win.t_indices.len()`.
+    pub primary_mask_1d: Option<&'a [f32]>,
+    /// 1D secondary temporal mask (`1.0` = denoise, `0.0` = hold) of length `win.secondary_t_indices.len()`.
+    pub secondary_mask_1d: Option<&'a [f32]>,
+    /// Window-sliced clean (`x0`) primary latent from earlier windows (same shape as `x_win_primary`).
+    pub clean_primary: &'a [f32],
+    /// Window-sliced initial noise for primary latent (same shape as `x_win_primary`).
+    pub noise_primary: &'a [f32],
+    /// Window-sliced clean (`x0`, scaled if `ShiftedCarry`) secondary latent from earlier windows.
+    pub clean_secondary: &'a [f32],
+}
+
+/// Evaluates a single `JointWindow` of a `CompositeWindowPlan` (for both positive and negative CFG branches).
+pub trait WindowedVelocityEvaluator {
+    fn num_resident_blocks(&self) -> usize;
+    fn load_seconds(&self) -> f64;
+    fn has_negative_cond(&self) -> bool;
+
+    fn forward_window_velocity(
+        &mut self,
+        x_win_primary: &[f32],
+        x_win_secondary: &[f32],
+        sigma: f32,
+        step_idx: usize,
+        is_negative: bool,
+        window: &JointWindow,
+        warmup_carry: Option<&SequentialWindowCarry<'_>>,
+    ) -> Result<(Vec<f32>, Vec<f32>)>;
+
+    /// Optional fast-path override for evaluating all joint windows of `step_idx` in a single
+    /// block-fused PCIe pass (e.g. `MiniMaxH3Model::forward_windowed_velocity` during the
+    /// joint finish phase after `CORE-761` sequential warmup).
+    fn forward_joint_windows_override(
+        &mut self,
+        _x_primary: &[f32],
+        _x_secondary: &[f32],
+        _sigma: f32,
+        _step_idx: usize,
+        _is_negative: bool,
+    ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+        Ok(None)
+    }
+}
 
 /// Pure single-step diffusion / flow-matching velocity operator, completely decoupled from
 /// schedulers, ODE/SDE integrators, `CFGGuider`, and `EasyCache`/`LazyCache`.
@@ -263,9 +312,28 @@ impl<'a> CFGGuider<'a> {
         if sigmas.len() < 2 {
             bail!("sigmas schedule must have at least 2 entries");
         }
+        let init_v: Vec<f32> = noise_primary.iter().map(|&n| sigmas[0] * n).collect();
+        let init_a: Vec<f32> = noise_secondary.iter().map(|&n| sigmas[0] * n).collect();
+        self.sample_from_state(model, positive, negative, init_v, init_a, sigmas, geo, 0, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_from_state<'c, M: DiffusionVelocityModel>(
+        &self,
+        model: &mut M,
+        positive: &M::Cond<'c>,
+        negative: Option<&M::Cond<'c>>,
+        mut x_v: Vec<f32>,
+        mut x_a: Vec<f32>,
+        sigmas: &[f32],
+        geo: &LatentGeometry,
+        step_idx_offset: usize,
+        apply_final_unscale: bool,
+    ) -> Result<GuiderSampleResult> {
+        if sigmas.len() < 2 {
+            bail!("sigmas schedule must have at least 2 entries");
+        }
         let steps = sigmas.len() - 1;
-        let mut x_v: Vec<f32> = noise_primary.iter().map(|&n| sigmas[0] * n).collect();
-        let mut x_a: Vec<f32> = noise_secondary.iter().map(|&n| sigmas[0] * n).collect();
 
         let mut step_cache_rt = self
             .step_cache
@@ -345,7 +413,7 @@ impl<'a> CFGGuider<'a> {
                         &x_v,
                         &sec_in,
                         sigma,
-                        step_idx,
+                        step_idx + step_idx_offset,
                         positive,
                         negative,
                     )?;
@@ -423,7 +491,7 @@ impl<'a> CFGGuider<'a> {
                             &xv_2,
                             &xa_2,
                             sigma_next,
-                            step_idx,
+                            step_idx + step_idx_offset,
                             positive,
                             negative,
                         )?;
@@ -518,9 +586,11 @@ impl<'a> CFGGuider<'a> {
         }
 
         let sample_wall_s = t_samp0.elapsed().as_secs_f64();
-        if let SecondaryStreamMapping::ShiftedCarry { latent_scale, .. } = self.secondary_mapping {
-            for a in &mut x_a {
-                *a /= latent_scale;
+        if apply_final_unscale {
+            if let SecondaryStreamMapping::ShiftedCarry { latent_scale, .. } = self.secondary_mapping {
+                for a in &mut x_a {
+                    *a /= latent_scale;
+                }
             }
         }
 
@@ -536,6 +606,432 @@ impl<'a> CFGGuider<'a> {
             num_resident_blocks: model.num_resident_blocks(),
             cache_stats: step_cache_rt.map(|c| c.stats),
         })
+    }
+
+    /// Generalized N-D `CompositeWindowPlan` sampler supporting:
+    /// 1. Within-step N-D joint window evaluation (`Temporal`, `Spatial2D` MultiDiffusion, `Temporal x Spatial2D`,
+    ///    and seamless wrap-around tiling) with duplicate-occurrence-safe `FP32` accumulate-then-normalize.
+    /// 2. Upstream ComfyUI `CORE-761` (`4fecde5`) `sequential_steps` + `sequential_carry` window-by-window warmup
+    ///    followed by joint multi-window finish!
+    pub fn sample_windowed<E: WindowedVelocityEvaluator>(
+        &self,
+        eval: &mut E,
+        plan: &CompositeWindowPlan,
+        noise_primary: &[f32],
+        noise_secondary: &[f32],
+        sigmas: &[f32],
+        geo: &LatentGeometry,
+    ) -> Result<GuiderSampleResult> {
+        if sigmas.len() < 2 {
+            bail!("sigmas schedule must have at least 2 entries");
+        }
+        let total_steps = sigmas.len() - 1;
+        let sh = plan.primary_shape;
+        if noise_primary.len() != sh.total_elems() {
+            bail!(
+                "sample_windowed: noise_primary len {} != plan.primary_shape.total_elems() {}",
+                noise_primary.len(),
+                sh.total_elems()
+            );
+        }
+        let sec_outer = geo.secondary_channels * geo.secondary_spatial_per_t;
+
+        struct JointPlanModel<'m, E: WindowedVelocityEvaluator> {
+            eval: &'m mut E,
+            plan: &'m CompositeWindowPlan,
+            sec_outer: usize,
+        }
+        impl<'m, E: WindowedVelocityEvaluator> DiffusionVelocityModel for JointPlanModel<'m, E> {
+            type Cond<'a> = bool; // false = positive, true = negative
+            fn num_resident_blocks(&self) -> usize {
+                self.eval.num_resident_blocks()
+            }
+            fn load_seconds(&self) -> f64 {
+                self.eval.load_seconds()
+            }
+            fn forward_step_velocity(
+                &mut self,
+                x_primary: &[f32],
+                x_secondary: &[f32],
+                sigma: f32,
+                step_idx: usize,
+                is_neg: &Self::Cond<'_>,
+            ) -> Result<(Vec<f32>, Vec<f32>)> {
+                if let Some(res) = self.eval.forward_joint_windows_override(
+                    x_primary,
+                    x_secondary,
+                    sigma,
+                    step_idx,
+                    *is_neg,
+                )? {
+                    return Ok(res);
+                }
+                let windows = self.plan.windows_for_step(step_idx)?;
+                let mut p_outs: Vec<Vec<f32>> = Vec::with_capacity(windows.len());
+                let mut s_outs: Vec<Vec<f32>> = Vec::with_capacity(windows.len());
+                for jw in &windows {
+                    let sub_p = self.plan.gather_cpu_f32(x_primary, jw)?;
+                    let sub_s = self
+                        .plan
+                        .gather_secondary_cpu_f32(x_secondary, self.sec_outer, jw)?;
+                    let (vp, vs) = self.eval.forward_window_velocity(
+                        &sub_p, &sub_s, sigma, step_idx, *is_neg, jw, None,
+                    )?;
+                    p_outs.push(vp);
+                    s_outs.push(vs);
+                }
+                let p_refs: Vec<&[f32]> = p_outs.iter().map(|v| v.as_slice()).collect();
+                let fused_p = self.plan.fuse_cpu_f32(&windows, &p_refs)?;
+                let fused_s = if self.plan.secondary_t_extent > 0 && !x_secondary.is_empty() {
+                    let s_refs: Vec<&[f32]> = s_outs.iter().map(|v| v.as_slice()).collect();
+                    self.plan
+                        .fuse_secondary_cpu_f32(self.sec_outer, &windows, &s_refs)?
+                } else {
+                    Vec::new()
+                };
+                Ok((fused_p, fused_s))
+            }
+        }
+
+        let warmup_cfg = plan.warmup_config();
+        let warm_steps = warmup_cfg.sequential_steps.min(total_steps);
+        let has_neg = eval.has_negative_cond() && (self.cfg_scale - 1.0).abs() > 1e-6;
+        let neg_flag = true;
+        let pos_flag = false;
+
+        if warm_steps == 0 {
+            let mut jm = JointPlanModel {
+                eval,
+                plan,
+                sec_outer,
+            };
+            return self.sample(
+                &mut jm,
+                &pos_flag,
+                if has_neg { Some(&neg_flag) } else { None },
+                noise_primary,
+                noise_secondary,
+                sigmas,
+                geo,
+            );
+        }
+
+        // CORE-761 (`4fecde5`) Window-by-Window Sequential Warmup on `sigmas[0 ..= warm_steps]`!
+        let t_all = Instant::now();
+        let carry_lat = warmup_cfg.sequential_carry;
+        let windows = plan.windows_for_step(0)?;
+        let warm_sigmas = &sigmas[..=warm_steps];
+
+        let mut clean_p = vec![0.0f32; noise_primary.len()];
+        let mut clean_s = vec![0.0f32; noise_secondary.len()];
+        let mut state_p = vec![0.0f32; noise_primary.len()];
+        let mut state_s = vec![0.0f32; noise_secondary.len()];
+        let mut step0_p = vec![0.0f32; noise_primary.len()];
+        let mut step0_s = vec![0.0f32; noise_secondary.len()];
+        let mut owned_p = 0usize;
+        let mut owned_s = 0usize;
+        let mut all_step_times = Vec::new();
+
+        for jw in &windows {
+            let (p_mask, next_owned_p, (loc_p, cnt_p)) = compute_core761_sequential_window_mask(
+                &jw.t_indices,
+                owned_p,
+                carry_lat,
+                true,
+            );
+            let (s_mask, next_owned_s, (loc_s, cnt_s)) = compute_core761_sequential_window_mask(
+                &jw.secondary_t_indices,
+                owned_s,
+                0,
+                false,
+            );
+
+            let sub_noise_p = plan.gather_cpu_f32(noise_primary, jw)?;
+            let sub_clean_p = plan.gather_cpu_f32(&clean_p, jw)?;
+            let sub_noise_s = plan.gather_secondary_cpu_f32(noise_secondary, sec_outer, jw)?;
+            let sub_clean_s = plan.gather_secondary_cpu_f32(&clean_s, sec_outer, jw)?;
+
+            let sub_t = jw.t_indices.len();
+            let sub_h = jw.h_indices.len();
+            let sub_w = jw.w_indices.len();
+            let sub_sec_t = jw.secondary_t_indices.len();
+
+            // Flow initial state at `warm_sigmas[0]` blending held rows toward `sub_clean`:
+            // `x(sigma0) = sigma0 * noise + (1 - sigma0) * clean` on held rows (and `sigma0 * noise` on free rows).
+            let s0 = warm_sigmas[0];
+            let mut init_p = vec![0.0f32; sub_noise_p.len()];
+            for o in 0..sh.outer {
+                for ti in 0..sub_t {
+                    let m = p_mask.as_ref().map(|v| v[ti]).unwrap_or(1.0);
+                    for mc in 0..sh.mid_c {
+                        for hw in 0..(sub_h * sub_w) {
+                            let idx = (((o * sub_t + ti) * sh.mid_c + mc) * (sub_h * sub_w)) + hw;
+                            let base_c = if m < 0.5 { sub_clean_p[idx] } else { 0.0 };
+                            init_p[idx] = s0 * sub_noise_p[idx] + (1.0 - s0) * base_c;
+                        }
+                    }
+                }
+            }
+            let mut init_s = vec![0.0f32; sub_noise_s.len()];
+            for o in 0..sec_outer {
+                for ti in 0..sub_sec_t {
+                    let m = s_mask.as_ref().map(|v| v[ti]).unwrap_or(1.0);
+                    let idx = o * sub_sec_t + ti;
+                    let base_c = if m < 0.5 { sub_clean_s[idx] } else { 0.0 };
+                    init_s[idx] = s0 * sub_noise_s[idx] + (1.0 - s0) * base_c;
+                }
+            }
+
+            struct SingleWarmWindowModel<'m, E: WindowedVelocityEvaluator> {
+                eval: &'m mut E,
+                jw: &'m JointWindow,
+                p_mask: Option<&'m [f32]>,
+                s_mask: Option<&'m [f32]>,
+                clean_p: &'m [f32],
+                noise_p: &'m [f32],
+                clean_s: &'m [f32],
+                outer: usize,
+                mid_c: usize,
+                sub_t: usize,
+                sub_hw: usize,
+                sec_outer: usize,
+                sub_sec_t: usize,
+                sec_map: SecondaryStreamMapping,
+            }
+            impl<'m, E: WindowedVelocityEvaluator> DiffusionVelocityModel for SingleWarmWindowModel<'m, E> {
+                type Cond<'a> = bool;
+                fn num_resident_blocks(&self) -> usize {
+                    self.eval.num_resident_blocks()
+                }
+                fn load_seconds(&self) -> f64 {
+                    self.eval.load_seconds()
+                }
+                fn forward_step_velocity(
+                    &mut self,
+                    x_p: &[f32],
+                    x_s: &[f32],
+                    sigma: f32,
+                    step_idx: usize,
+                    is_neg: &Self::Cond<'_>,
+                ) -> Result<(Vec<f32>, Vec<f32>)> {
+                    let carry = SequentialWindowCarry {
+                        primary_mask_1d: self.p_mask,
+                        secondary_mask_1d: self.s_mask,
+                        clean_primary: self.clean_p,
+                        noise_primary: self.noise_p,
+                        clean_secondary: self.clean_s,
+                    };
+                    let (mut vp, mut vs) = self.eval.forward_window_velocity(
+                        x_p,
+                        x_s,
+                        sigma,
+                        step_idx,
+                        *is_neg,
+                        self.jw,
+                        Some(&carry),
+                    )?;
+                    let inv_s = 1.0 / sigma.max(1e-6);
+                    // Anchor held (`mask == 0`) rows so their denoised `x0 = x - sigma * v` equals `clean`!
+                    if let Some(pm) = self.p_mask {
+                        for o in 0..self.outer {
+                            for (ti, &m) in pm.iter().enumerate() {
+                                if m < 0.5 {
+                                    for mc in 0..self.mid_c {
+                                        for hw in 0..self.sub_hw {
+                                            let idx = (((o * self.sub_t + ti) * self.mid_c + mc)
+                                                * self.sub_hw)
+                                                + hw;
+                                            vp[idx] = (x_p[idx] - self.clean_p[idx]) * inv_s;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(sm) = self.s_mask {
+                        for o in 0..self.sec_outer {
+                            for (ti, &m) in sm.iter().enumerate() {
+                                if m < 0.5 {
+                                    let idx = o * self.sub_sec_t + ti;
+                                    match self.sec_map {
+                                        SecondaryStreamMapping::Identity => {
+                                            vs[idx] = (x_s[idx] - self.clean_s[idx]) * inv_s;
+                                        }
+                                        SecondaryStreamMapping::ShiftedCarry {
+                                            primary_shift,
+                                            secondary_shift,
+                                            latent_scale,
+                                        } => {
+                                            let s_c = sigma.max(1e-6);
+                                            let sa = time_shift_sigma(
+                                                s_c,
+                                                primary_shift,
+                                                secondary_shift,
+                                            );
+                                            let xa = x_s[idx] * (s_c / sa.max(1e-6));
+                                            let c_mul = (1.0 + (latent_scale - 1.0) * sa).max(1e-6);
+                                            let target_va = (xa - self.clean_s[idx]) * inv_s;
+                                            vs[idx] = (target_va - (1.0 - latent_scale) * x_s[idx])
+                                                / c_mul;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok((vp, vs))
+                }
+            }
+
+            let sub_geo = LatentGeometry {
+                primary_channels: geo.primary_channels,
+                vid_f: sub_t,
+                vid_h: sub_h,
+                vid_w: sub_w,
+                secondary_channels: geo.secondary_channels,
+                secondary_spatial_per_t: geo.secondary_spatial_per_t,
+                aud_t: sub_sec_t,
+            };
+            // Warmup runs without EasyCache/LazyCache (each window is a fresh sub-trajectory)
+            let warm_guider = CFGGuider {
+                cfg_scale: self.cfg_scale,
+                sampler: self.sampler,
+                secondary_mapping: self.secondary_mapping,
+                step_cache: None,
+                cache_shift_hint: self.cache_shift_hint,
+                denoise_mask: None,
+                secondary_denoise_mask: None,
+            };
+            let mut wm = SingleWarmWindowModel {
+                eval,
+                jw,
+                p_mask: p_mask.as_deref(),
+                s_mask: s_mask.as_deref(),
+                clean_p: &sub_clean_p,
+                noise_p: &sub_noise_p,
+                clean_s: &sub_clean_s,
+                outer: sh.outer,
+                mid_c: sh.mid_c,
+                sub_t,
+                sub_hw: sub_h * sub_w,
+                sec_outer,
+                sub_sec_t,
+                sec_map: self.secondary_mapping,
+            };
+            let w_res = warm_guider.sample_from_state(
+                &mut wm,
+                &pos_flag,
+                if has_neg { Some(&neg_flag) } else { None },
+                init_p,
+                init_s,
+                warm_sigmas,
+                &sub_geo,
+                0,
+                false, // keep scaled state if ShiftedCarry until final unscale!
+            )?;
+            all_step_times.extend_from_slice(&w_res.step_times_s);
+
+            // Estimate latest `clean` (`x0`) at end of warmup for next window's carry:
+            // If `warm_sigmas.last() == 0.0`, `final_video_latent` IS `x0`; otherwise approximate `x0`
+            // by projecting `x(s_end) - s_end * noise` (`(x(s_end) - s_end * noise) / (1 - s_end)`).
+            let s_end = *warm_sigmas.last().unwrap();
+            let one_m_s = (1.0 - s_end).max(1e-4);
+            for o in 0..sh.outer {
+                for (ti, &ft) in jw.t_indices.iter().enumerate() {
+                    for mc in 0..sh.mid_c {
+                        for (hi, &fh) in jw.h_indices.iter().enumerate() {
+                            for (wi, &fw) in jw.w_indices.iter().enumerate() {
+                                let src_i =
+                                    ((((o * sub_t + ti) * sh.mid_c + mc) * sub_h + hi) * sub_w)
+                                        + wi;
+                                let dst_i = ((((o * sh.full_t + ft) * sh.mid_c + mc) * sh.full_h
+                                    + fh)
+                                    * sh.full_w)
+                                    + fw;
+                                let est_x0 = if s_end == 0.0 {
+                                    w_res.final_video_latent[src_i]
+                                } else {
+                                    (w_res.final_video_latent[src_i] - s_end * sub_noise_p[src_i])
+                                        / one_m_s
+                                };
+                                clean_p[dst_i] = est_x0;
+                                if ti >= loc_p && ti < loc_p + cnt_p {
+                                    state_p[dst_i] = w_res.final_video_latent[src_i];
+                                    step0_p[dst_i] = w_res.step0_denoised_video[src_i];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for o in 0..sec_outer {
+                for (ti, &ft) in jw.secondary_t_indices.iter().enumerate() {
+                    let src_i = o * sub_sec_t + ti;
+                    let dst_i = o * plan.secondary_t_extent + ft;
+                    let est_a0 = if s_end == 0.0 {
+                        w_res.final_audio_latent[src_i]
+                    } else {
+                        (w_res.final_audio_latent[src_i] - s_end * sub_noise_s[src_i]) / one_m_s
+                    };
+                    clean_s[dst_i] = est_a0;
+                    if ti >= loc_s && ti < loc_s + cnt_s {
+                        state_s[dst_i] = w_res.final_audio_latent[src_i];
+                        step0_s[dst_i] = w_res.step0_denoised_audio[src_i];
+                    }
+                }
+            }
+
+            owned_p = next_owned_p;
+            owned_s = next_owned_s;
+        }
+
+        if warm_steps >= total_steps {
+            if let SecondaryStreamMapping::ShiftedCarry { latent_scale, .. } =
+                self.secondary_mapping
+            {
+                for a in &mut state_s {
+                    *a /= latent_scale;
+                }
+            }
+            return Ok(GuiderSampleResult {
+                sigmas: sigmas.to_vec(),
+                step0_denoised_video: step0_p,
+                step0_denoised_audio: step0_s,
+                final_video_latent: state_p,
+                final_audio_latent: state_s,
+                load_s: eval.load_seconds(),
+                sample_wall_s: t_all.elapsed().as_secs_f64(),
+                step_times_s: all_step_times,
+                num_resident_blocks: eval.num_resident_blocks(),
+                cache_stats: None,
+            });
+        }
+
+        // Joint Finish across all windows on `sigmas[warm_steps ..]` starting from `(state_p, state_s)`!
+        let joint_sigmas = &sigmas[warm_steps..];
+        let mut jm = JointPlanModel {
+            eval,
+            plan,
+            sec_outer,
+        };
+        let mut fin = self.sample_from_state(
+            &mut jm,
+            &pos_flag,
+            if has_neg { Some(&neg_flag) } else { None },
+            state_p,
+            state_s,
+            joint_sigmas,
+            geo,
+            warm_steps,
+            true,
+        )?;
+        fin.sigmas = sigmas.to_vec();
+        fin.step0_denoised_video = step0_p;
+        fin.step0_denoised_audio = step0_s;
+        all_step_times.extend_from_slice(&fin.step_times_s);
+        fin.step_times_s = all_step_times;
+        fin.sample_wall_s = t_all.elapsed().as_secs_f64();
+        Ok(fin)
     }
 }
 
@@ -595,6 +1091,137 @@ mod tests {
         }
         for &a in &res.final_audio_latent {
             assert!((a - 2.5).abs() < 1e-4, "expected 2.5, got {a}");
+        }
+    }
+
+    #[test]
+    fn test_sample_windowed_nd_multidiffusion_and_core761_sequential_warmup() {
+        use dinkster_nn::runtime_ext::ContextFuseKind;
+        use dinkster_nn::window_plan::{
+            Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, WindowPlanLayer,
+        };
+
+        struct ToyWindowEval {
+            calls: usize,
+        }
+        impl WindowedVelocityEvaluator for ToyWindowEval {
+            fn num_resident_blocks(&self) -> usize {
+                1
+            }
+            fn load_seconds(&self) -> f64 {
+                0.01
+            }
+            fn has_negative_cond(&self) -> bool {
+                true
+            }
+            fn forward_window_velocity(
+                &mut self,
+                x_win_primary: &[f32],
+                x_win_secondary: &[f32],
+                sigma: f32,
+                _step_idx: usize,
+                is_negative: bool,
+                _window: &JointWindow,
+                _warmup_carry: Option<&SequentialWindowCarry<'_>>,
+            ) -> Result<(Vec<f32>, Vec<f32>)> {
+                self.calls += 1;
+                let target = if is_negative { 1.0f32 } else { 3.0f32 };
+                let inv_s = 1.0 / sigma.max(1e-6);
+                Ok((
+                    x_win_primary.iter().map(|&v| (v - target) * inv_s).collect(),
+                    x_win_secondary
+                        .iter()
+                        .map(|&v| (v - target * 0.5) * inv_s)
+                        .collect(),
+                ))
+            }
+        }
+
+        // 1. 2D Spatial MultiDiffusion (`8x8` tiled by `6x6` overlap `4` -> 4 tiles) converges to exact CFG=2 target 5.0!
+        let spatial_plan = CompositeWindowPlan::compile(
+            FamilyMediaDescriptor::flux_mmdit(),
+            Canonical5DShape::bchw(1, 2, 8, 8),
+            0,
+            vec![WindowPlanLayer::spatial_multidiffusion(
+                6,
+                6,
+                4,
+                4,
+                ContextFuseKind::Pyramid,
+            )],
+        )
+        .unwrap();
+        let sigmas = flow_simple_scheduler_sigmas(6, 1.0);
+        let geo2d = LatentGeometry {
+            primary_channels: 2,
+            vid_f: 1,
+            vid_h: 8,
+            vid_w: 8,
+            secondary_channels: 0,
+            secondary_spatial_per_t: 0,
+            aud_t: 0,
+        };
+        let guider = CFGGuider {
+            cfg_scale: 2.0,
+            sampler: SamplerKind::Euler,
+            ..Default::default()
+        };
+        let mut ev1 = ToyWindowEval { calls: 0 };
+        let res2d = guider
+            .sample_windowed(
+                &mut ev1,
+                &spatial_plan,
+                &vec![0.5f32; 2 * 8 * 8],
+                &[],
+                &sigmas,
+                &geo2d,
+            )
+            .unwrap();
+        assert_eq!(ev1.calls, 6 * 4 * 2); // 6 steps * 4 spatial tiles * 2 CFG branches
+        for &v in &res2d.final_video_latent {
+            assert!((v - 5.0).abs() < 1e-4, "expected 5.0, got {v}");
+        }
+
+        // 2. CORE-761 MiniMax-H3 chunk-aligned (17n+5 -> 5n+2) sequential warmup (3 steps) + joint finish (3 steps)!
+        // Total video_latent_t = 17 (real frames = 56), audio_t = 92; window = 39 real frames (12 lat), overlap = 22 (7 lat), carry = 5 (2 lat)
+        let h3_plan = CompositeWindowPlan::compile(
+            FamilyMediaDescriptor::minimax_h3_av(),
+            Canonical5DShape::bcthw(1, 2, 17, 2, 2),
+            92,
+            vec![WindowPlanLayer::minimax_h3_real_frames(
+                39,
+                22,
+                ContextFuseKind::Pyramid,
+                3,
+                5,
+            )],
+        )
+        .unwrap();
+        let geo_h3 = LatentGeometry {
+            primary_channels: 2,
+            vid_f: 17,
+            vid_h: 2,
+            vid_w: 2,
+            secondary_channels: 2,
+            secondary_spatial_per_t: 1,
+            aud_t: 92,
+        };
+        let mut ev2 = ToyWindowEval { calls: 0 };
+        let res_h3 = guider
+            .sample_windowed(
+                &mut ev2,
+                &h3_plan,
+                &vec![-0.25f32; 2 * 17 * 2 * 2],
+                &vec![0.75f32; 2 * 92],
+                &sigmas,
+                &geo_h3,
+            )
+            .unwrap();
+        for &v in &res_h3.final_video_latent {
+            assert!((v - 5.0).abs() < 1e-3, "CORE-761 video expected 5.0, got {v}");
+        }
+        for &a in &res_h3.final_audio_latent {
+            assert!((a - 2.5).abs() < 1e-3, "CORE-761 audio expected 2.5, got {a}");
         }
     }
 }

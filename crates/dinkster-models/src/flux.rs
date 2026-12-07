@@ -12,6 +12,14 @@ use dinkster_kernels::{
     dk_rms_rope_2x2_strided_bf16, dk_silu_bf16, dk_unpatchify_3d_from_bf16,
     flash_attn_bf16_checked, flash_attn_bf16_strided_out_checked, EpilogueMode, InputAct,
 };
+use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
+use dinkster_nn::orchestrator::{
+    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
+};
+use dinkster_nn::window_plan::{
+    Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
+    WindowPlanLayer,
+};
 use dinkster_nn::{
     exec_linear, pack_combined_linears, pack_linear, par_copy_bytes, BlobBuilder, BlobSink,
     BlockStreamer, LinearEncoding, LinearScratch, LinearSpec, SliceBlobWriter,
@@ -304,9 +312,55 @@ fn pack_single_block(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DoubleHookIds {
+    img_mod: Option<usize>,
+    txt_mod: Option<usize>,
+    img_qkv: usize,
+    img_proj: usize,
+    img_mlp_0: usize,
+    img_mlp_2: usize,
+    txt_qkv: usize,
+    txt_proj: usize,
+    txt_mlp_0: usize,
+    txt_mlp_2: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SingleHookIds {
+    modulation: Option<usize>,
+    linear1: usize,
+    linear2: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BlockHookIds {
+    Double(DoubleHookIds),
+    Single(SingleHookIds),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StemHeadHookIds {
+    img_in: usize,
+    txt_in: usize,
+    time_in_0: usize,
+    time_in_2: usize,
+    guidance_in_0: Option<usize>,
+    guidance_in_2: Option<usize>,
+    vector_in_0: Option<usize>,
+    vector_in_2: Option<usize>,
+    global_d_img: Option<usize>,
+    global_d_txt: Option<usize>,
+    global_s: Option<usize>,
+    final_adaln: usize,
+    final_linear: usize,
+}
+
 pub struct FluxEngine {
     backend: Arc<CudaBackend>,
     stem_head_vmm: VmmAllocation,
+    stem_head_mirror: Option<(PinnedHostBuffer, usize)>,
+    parked: bool,
     in_channels: usize,
     out_channels: usize,
     patch_size: usize,
@@ -341,9 +395,22 @@ pub struct FluxEngine {
     blocks: Vec<FluxBlockSpec>,
     streamer: BlockStreamer,
 
-    // Cached RoPE table on GPU for `(h_len, w_len, s_txt)`
+    hook_targets: Vec<LayerTargetDesc>,
+    stem_hook_ids: StemHeadHookIds,
+    block_hook_ids: Vec<BlockHookIds>,
+    hook_rt: Option<AdapterHookRuntime>,
+
+    window_layers: Vec<WindowPlanLayer>,
+    window_ws: Option<GpuWindowMergeWorkspace>,
+    window_sub_vmm: Option<VmmAllocation>,
+    window_sub_cap: usize,
+    window_step_idx: usize,
+    window_last_t: Option<f32>,
+
+    // Cached RoPE table on GPU for `(h_len, w_len, s_txt, y_off_bits, x_off_bits)` (growth-only capacity!)
     pe_vmm: Option<VmmAllocation>,
-    pe_key: (usize, usize, usize),
+    pe_cap_bytes: usize,
+    pe_key: (usize, usize, usize, u32, u32),
 
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
@@ -598,9 +665,288 @@ impl FluxEngine {
             }
         }
 
+        // Build deterministic O(1) indexed hook targets for every linear layer in stem/head + all blocks!
+        let mut hook_targets = Vec::with_capacity(16 + blocks.len() * 10);
+        let mut push_single = |site: String, pfx: String, sp: &LinearSpec| -> usize {
+            let idx = hook_targets.len();
+            hook_targets.push(LayerTargetDesc::single(
+                site,
+                pfx,
+                sp.in_features,
+                sp.out_features,
+                false,
+            ));
+            idx
+        };
+        let stem_hook_ids = StemHeadHookIds {
+            img_in: push_single("img_in".into(), "img_in|pos_embed.proj".into(), &img_in),
+            txt_in: push_single("txt_in".into(), "txt_in|context_embedder".into(), &txt_in),
+            time_in_0: push_single("time_in.0".into(), "time_in.in_layer".into(), &time_in.in_layer),
+            time_in_2: push_single("time_in.2".into(), "time_in.out_layer".into(), &time_in.out_layer),
+            guidance_in_0: guidance_in.as_ref().map(|g| {
+                push_single("guidance_in.0".into(), "guidance_in.in_layer".into(), &g.in_layer)
+            }),
+            guidance_in_2: guidance_in.as_ref().map(|g| {
+                push_single("guidance_in.2".into(), "guidance_in.out_layer".into(), &g.out_layer)
+            }),
+            vector_in_0: vector_in.as_ref().map(|v| {
+                push_single("vector_in.0".into(), "vector_in.in_layer".into(), &v.in_layer)
+            }),
+            vector_in_2: vector_in.as_ref().map(|v| {
+                push_single("vector_in.2".into(), "vector_in.out_layer".into(), &v.out_layer)
+            }),
+            global_d_img: global_double_mod_img.as_ref().map(|g| {
+                push_single(
+                    "g_d_img".into(),
+                    "double_stream_modulation_img.lin".into(),
+                    g,
+                )
+            }),
+            global_d_txt: global_double_mod_txt.as_ref().map(|g| {
+                push_single(
+                    "g_d_txt".into(),
+                    "double_stream_modulation_txt.lin".into(),
+                    g,
+                )
+            }),
+            global_s: global_single_mod.as_ref().map(|g| {
+                push_single("g_s".into(), "single_stream_modulation.lin".into(), g)
+            }),
+            final_adaln: push_single(
+                "final_adaln".into(),
+                "final_layer.adaLN_modulation.1|norm_out.linear".into(),
+                &final_adaln,
+            ),
+            final_linear: push_single(
+                "final_linear".into(),
+                "final_layer.linear|proj_out".into(),
+                &final_linear,
+            ),
+        };
+
+        let mut block_hook_ids = Vec::with_capacity(blocks.len());
+        for (bi, blk) in blocks.iter().enumerate() {
+            match blk {
+                FluxBlockSpec::Double(db) => {
+                    let i = bi;
+                    let img_mod = db.img_mod.as_ref().map(|m| {
+                        let idx = hook_targets.len();
+                        hook_targets.push(LayerTargetDesc::single(
+                            format!("db.{i}.img_mod"),
+                            format!("double_blocks.{i}.img_mod.lin"),
+                            m.in_features,
+                            m.out_features,
+                            false,
+                        ));
+                        idx
+                    });
+                    let txt_mod = db.txt_mod.as_ref().map(|m| {
+                        let idx = hook_targets.len();
+                        hook_targets.push(LayerTargetDesc::single(
+                            format!("db.{i}.txt_mod"),
+                            format!("double_blocks.{i}.txt_mod.lin"),
+                            m.in_features,
+                            m.out_features,
+                            false,
+                        ));
+                        idx
+                    });
+                    let img_qkv = {
+                        let idx = hook_targets.len();
+                        hook_targets.push(LayerTargetDesc::single(
+                            format!("db.{i}.img_qkv"),
+                            format!("double_blocks.{i}.img_attn.qkv|double_blocks.{i}.processor.qkv_lora1"),
+                            db.img_qkv.in_features,
+                            db.img_qkv.out_features,
+                            false,
+                        ));
+                        idx
+                    };
+                    let img_proj = {
+                        let idx = hook_targets.len();
+                        hook_targets.push(LayerTargetDesc::single(
+                            format!("db.{i}.img_proj"),
+                            format!("double_blocks.{i}.img_attn.proj|double_blocks.{i}.processor.proj_lora1"),
+                            db.img_proj.in_features,
+                            db.img_proj.out_features,
+                            false,
+                        ));
+                        idx
+                    };
+                    let (img_mlp_0, img_mlp_2) = match &db.img_mlp {
+                        FluxMlpSpec::Standard { fc1, fc2, .. } => {
+                            let i0 = hook_targets.len();
+                            hook_targets.push(LayerTargetDesc::single(
+                                format!("db.{i}.img_mlp.0"),
+                                format!("double_blocks.{i}.img_mlp.0"),
+                                fc1.in_features,
+                                fc1.out_features,
+                                false,
+                            ));
+                            let i2 = hook_targets.len();
+                            hook_targets.push(LayerTargetDesc::single(
+                                format!("db.{i}.img_mlp.2"),
+                                format!("double_blocks.{i}.img_mlp.2"),
+                                fc2.in_features,
+                                fc2.out_features,
+                                false,
+                            ));
+                            (i0, i2)
+                        }
+                        FluxMlpSpec::Yak {
+                            gate_up,
+                            down,
+                            mlp_hidden_dim,
+                        } => {
+                            let i0 = hook_targets.len();
+                            hook_targets.push(LayerTargetDesc::fused_siblings(
+                                format!("db.{i}.img_mlp.gu"),
+                                vec![
+                                    (format!("double_blocks.{i}.img_mlp.up_proj"), *mlp_hidden_dim),
+                                    (format!("double_blocks.{i}.img_mlp.gate_proj"), *mlp_hidden_dim),
+                                ],
+                                gate_up.in_features,
+                            ));
+                            let i2 = hook_targets.len();
+                            hook_targets.push(LayerTargetDesc::single(
+                                format!("db.{i}.img_mlp.down"),
+                                format!("double_blocks.{i}.img_mlp.down_proj"),
+                                down.in_features,
+                                down.out_features,
+                                false,
+                            ));
+                            (i0, i2)
+                        }
+                    };
+                    let txt_qkv = {
+                        let idx = hook_targets.len();
+                        hook_targets.push(LayerTargetDesc::single(
+                            format!("db.{i}.txt_qkv"),
+                            format!("double_blocks.{i}.txt_attn.qkv|double_blocks.{i}.processor.qkv_lora2"),
+                            db.txt_qkv.in_features,
+                            db.txt_qkv.out_features,
+                            false,
+                        ));
+                        idx
+                    };
+                    let txt_proj = {
+                        let idx = hook_targets.len();
+                        hook_targets.push(LayerTargetDesc::single(
+                            format!("db.{i}.txt_proj"),
+                            format!("double_blocks.{i}.txt_attn.proj|double_blocks.{i}.processor.proj_lora2"),
+                            db.txt_proj.in_features,
+                            db.txt_proj.out_features,
+                            false,
+                        ));
+                        idx
+                    };
+                    let (txt_mlp_0, txt_mlp_2) = match &db.txt_mlp {
+                        FluxMlpSpec::Standard { fc1, fc2, .. } => {
+                            let i0 = hook_targets.len();
+                            hook_targets.push(LayerTargetDesc::single(
+                                format!("db.{i}.txt_mlp.0"),
+                                format!("double_blocks.{i}.txt_mlp.0"),
+                                fc1.in_features,
+                                fc1.out_features,
+                                false,
+                            ));
+                            let i2 = hook_targets.len();
+                            hook_targets.push(LayerTargetDesc::single(
+                                format!("db.{i}.txt_mlp.2"),
+                                format!("double_blocks.{i}.txt_mlp.2"),
+                                fc2.in_features,
+                                fc2.out_features,
+                                false,
+                            ));
+                            (i0, i2)
+                        }
+                        FluxMlpSpec::Yak {
+                            gate_up,
+                            down,
+                            mlp_hidden_dim,
+                        } => {
+                            let i0 = hook_targets.len();
+                            hook_targets.push(LayerTargetDesc::fused_siblings(
+                                format!("db.{i}.txt_mlp.gu"),
+                                vec![
+                                    (format!("double_blocks.{i}.txt_mlp.up_proj"), *mlp_hidden_dim),
+                                    (format!("double_blocks.{i}.txt_mlp.gate_proj"), *mlp_hidden_dim),
+                                ],
+                                gate_up.in_features,
+                            ));
+                            let i2 = hook_targets.len();
+                            hook_targets.push(LayerTargetDesc::single(
+                                format!("db.{i}.txt_mlp.down"),
+                                format!("double_blocks.{i}.txt_mlp.down_proj"),
+                                down.in_features,
+                                down.out_features,
+                                false,
+                            ));
+                            (i0, i2)
+                        }
+                    };
+                    block_hook_ids.push(BlockHookIds::Double(DoubleHookIds {
+                        img_mod,
+                        txt_mod,
+                        img_qkv,
+                        img_proj,
+                        img_mlp_0,
+                        img_mlp_2,
+                        txt_qkv,
+                        txt_proj,
+                        txt_mlp_0,
+                        txt_mlp_2,
+                    }));
+                }
+                FluxBlockSpec::Single(sb) => {
+                    let si = bi - depth_double;
+                    let modulation = sb.modulation.as_ref().map(|m| {
+                        let idx = hook_targets.len();
+                        hook_targets.push(LayerTargetDesc::single(
+                            format!("sb.{si}.mod"),
+                            format!("single_blocks.{si}.modulation.lin"),
+                            m.in_features,
+                            m.out_features,
+                            false,
+                        ));
+                        idx
+                    });
+                    let linear1 = {
+                        let idx = hook_targets.len();
+                        hook_targets.push(LayerTargetDesc::single(
+                            format!("sb.{si}.lin1"),
+                            format!("single_blocks.{si}.linear1"),
+                            sb.linear1.in_features,
+                            sb.linear1.out_features,
+                            false,
+                        ));
+                        idx
+                    };
+                    let linear2 = {
+                        let idx = hook_targets.len();
+                        hook_targets.push(LayerTargetDesc::single(
+                            format!("sb.{si}.lin2"),
+                            format!("single_blocks.{si}.linear2"),
+                            sb.linear2.in_features,
+                            sb.linear2.out_features,
+                            false,
+                        ));
+                        idx
+                    };
+                    block_hook_ids.push(BlockHookIds::Single(SingleHookIds {
+                        modulation,
+                        linear1,
+                        linear2,
+                    }));
+                }
+            }
+        }
+
         Ok(Self {
             backend: Arc::clone(backend),
             stem_head_vmm,
+            stem_head_mirror: None,
+            parked: false,
             in_channels,
             out_channels,
             patch_size,
@@ -632,8 +978,19 @@ impl FluxEngine {
             final_linear,
             blocks,
             streamer,
+            hook_targets,
+            stem_hook_ids,
+            block_hook_ids,
+            hook_rt: None,
+            window_layers: Vec::new(),
+            window_ws: None,
+            window_sub_vmm: None,
+            window_sub_cap: 0,
+            window_step_idx: 0,
+            window_last_t: None,
             pe_vmm: None,
-            pe_key: (0, 0, 0),
+            pe_cap_bytes: 0,
+            pe_key: (0, 0, 0, 0, 0),
             scratch_vmm: None,
             scratch_cap: 0,
             warmed_sigs: HashSet::new(),
@@ -672,8 +1029,125 @@ impl FluxEngine {
         self.depth_double + self.depth_single
     }
 
-    fn ensure_pe_table(&mut self, h_len: usize, w_len: usize, s_txt: usize) -> Result<*const f32> {
-        if self.pe_key == (h_len, w_len, s_txt) && self.pe_vmm.is_some() {
+    pub fn mapped_vmm_bytes(&self) -> usize {
+        self.stem_head_vmm.mapped_bytes()
+            + self.streamer.mapped_vmm_bytes()
+            + self.pe_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self
+                .scratch_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
+            + self
+                .window_ws
+                .as_ref()
+                .map(|w| w.mapped_vmm_bytes())
+                .unwrap_or(0)
+            + self
+                .window_sub_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
+            + self
+                .hook_rt
+                .as_ref()
+                .map(|h| h.exact_footprint(0).fixed_resident_bytes)
+                .unwrap_or(0)
+    }
+
+    /// Compiles and attaches zero-recalc dynamic/scheduled/conditioning-scoped LoRA hooks (`AdapterHookRuntime`).
+    pub fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        if self.hook_rt.is_some() {
+            self.backend.sync_compute()?;
+        }
+        self.warmed_sigs.clear();
+        self.streamer.invalidate_graphs();
+        self.hook_rt = None;
+        self.hook_rt = AdapterHookRuntime::compile(&self.backend, hooks, &self.hook_targets)?;
+        Ok(self
+            .hook_rt
+            .as_ref()
+            .map(|h| h.num_matched_sites())
+            .unwrap_or(0))
+    }
+
+    pub fn clear_adapter_hooks(&mut self) {
+        if self.hook_rt.is_some() {
+            let _ = self.backend.sync_compute();
+            self.hook_rt = None;
+            self.warmed_sigs.clear();
+            self.streamer.invalidate_graphs();
+        }
+    }
+
+    pub fn update_hook_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        if let Some(ref mut rt) = self.hook_rt {
+            rt.update_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
+        } else {
+            Ok(0)
+        }
+    }
+
+    pub fn set_explicit_hook_strengths(
+        &mut self,
+        strengths: &[f32],
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        if let Some(ref mut rt) = self.hook_rt {
+            rt.set_explicit_strengths(strengths, b_lanes, lane_mult_overrides)
+        } else {
+            Ok(0)
+        }
+    }
+
+    pub fn reset_hook_schedules(&mut self) {
+        if let Some(ref mut rt) = self.hook_rt {
+            rt.reset_schedules();
+        }
+    }
+
+    /// Configures 2D Spatial MultiDiffusion / wrap-around seamless tiling on `FluxEngine`!
+    pub fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>) {
+        self.window_layers = layers;
+        self.window_step_idx = 0;
+        self.window_last_t = None;
+    }
+
+    pub fn clear_window_plan(&mut self) {
+        if self.window_ws.is_some() || self.window_sub_vmm.is_some() {
+            let _ = self.backend.sync_compute();
+        }
+        self.window_layers.clear();
+        self.window_ws = None;
+        self.window_sub_vmm = None;
+        self.window_sub_cap = 0;
+        self.window_step_idx = 0;
+        self.window_last_t = None;
+    }
+
+    fn ensure_pe_table(
+        &mut self,
+        h_len: usize,
+        w_len: usize,
+        s_txt: usize,
+        y_patch_off: f32,
+        x_patch_off: f32,
+    ) -> Result<*const f32> {
+        let full_key = (
+            h_len,
+            w_len,
+            s_txt,
+            y_patch_off.to_bits(),
+            x_patch_off.to_bits(),
+        );
+        if self.pe_key == full_key && self.pe_vmm.is_some() {
             return Ok(self.pe_vmm.as_ref().unwrap().as_ptr() as *const f32);
         }
         let n_axes = self.axes_dim.len();
@@ -689,33 +1163,52 @@ impl FluxEngine {
                 }
             }
         }
-        // 2. `img_ids`: axis 0 = 0, axis 1 = `0 .. h_len-1`, axis 2 = `0 .. w_len-1` (`flux/model.py:338-342`)
+        // 2. `img_ids`: axis 0 = 0, axis 1 = `y_patch_off + hp`, axis 2 = `x_patch_off + wp`
+        //    (gives global 2D spatial RoPE coherence across MultiDiffusion tiles!)
         for hp in 0..h_len {
             for wp in 0..w_len {
                 let row = s_txt + hp * w_len + wp;
                 if n_axes > 1 {
-                    ids[row * n_axes + 1] = hp as f32;
+                    ids[row * n_axes + 1] = y_patch_off + (hp as f32);
                 }
                 if n_axes > 2 {
-                    ids[row * n_axes + 2] = wp as f32;
+                    ids[row * n_axes + 2] = x_patch_off + (wp as f32);
                 }
             }
         }
 
         let pe_f32 = build_comfy_embed_nd_2x2_f32(&ids, s_tot, &self.axes_dim, self.theta);
-        let vmm = VmmAllocation::alloc(&self.backend, pe_f32.len() * 4)?;
-        vmm.copy_from_host_async(0, bytemuck::cast_slice(&pe_f32), self.backend.compute_stream())?;
-        self.backend.sync_compute()?;
-        let ptr = vmm.as_ptr() as *const f32;
-        self.pe_vmm = Some(vmm);
-        self.pe_key = (h_len, w_len, s_txt);
+        let needed_bytes = (pe_f32.len() * 4).max(256);
+        // Growth-only `pe_vmm` so `pe_ptr` keeps the exact same device address across Spatial MultiDiffusion tiles!
+        if self.pe_cap_bytes < needed_bytes || self.pe_vmm.is_none() {
+            if self.pe_vmm.is_some() {
+                self.backend.sync_compute()?;
+            }
+            self.warmed_sigs.clear();
+            self.streamer.invalidate_graphs();
+            self.pe_vmm = None;
+            self.pe_vmm = Some(VmmAllocation::alloc(&self.backend, needed_bytes)?);
+            self.pe_cap_bytes = needed_bytes;
+        }
+        let vmm_ref = self.pe_vmm.as_ref().unwrap();
+        vmm_ref.copy_from_host_async(
+            0,
+            bytemuck::cast_slice(&pe_f32),
+            self.backend.compute_stream(),
+        )?;
+        let ptr = vmm_ref.as_ptr() as *const f32;
+        self.pe_key = full_key;
         Ok(ptr)
     }
 
     fn ensure_scratch(&mut self, needed: usize) -> Result<*mut u8> {
         let aligned = (needed + 4095) & !4095;
         if self.scratch_cap < aligned {
+            if self.scratch_vmm.is_some() {
+                self.backend.sync_compute()?;
+            }
             self.warmed_sigs.clear();
+            self.streamer.invalidate_graphs();
             self.scratch_vmm = None;
             let alloc = VmmAllocation::alloc(&self.backend, aligned)?;
             self.scratch_cap = aligned;
@@ -724,6 +1217,7 @@ impl FluxEngine {
         Ok(self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8)
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn run_mlp_embedder(
         backend: &CudaBackend,
         spec: &MlpEmbedderSpec,
@@ -734,6 +1228,9 @@ impl FluxEngine {
         add_to_out: bool,
         b: usize,
         lscratch: &LinearScratch,
+        hook_rt: Option<&AdapterHookRuntime>,
+        hook_ids: (Option<usize>, Option<usize>),
+        hook_mid: *mut c_void,
     ) -> Result<()> {
         exec_linear(
             backend,
@@ -752,6 +1249,18 @@ impl FluxEngine {
             tmp_bf16,
             lscratch,
         )?;
+        if let (Some(rt), Some(hid0)) = (hook_rt, hook_ids.0) {
+            rt.exec_site_idx_bf16(
+                hid0,
+                in_bf16,
+                tmp_bf16,
+                hook_mid,
+                b,
+                1,
+                std::ptr::null(),
+                false,
+            )?;
+        }
         dk_silu_bf16(
             tmp_bf16,
             tmp_bf16,
@@ -782,16 +1291,25 @@ impl FluxEngine {
             std::ptr::null(),
             out_bf16,
             lscratch,
-        )
+        )?;
+        if let (Some(rt), Some(hid2)) = (hook_rt, hook_ids.1) {
+            rt.exec_site_idx_bf16(
+                hid2,
+                tmp_bf16,
+                out_bf16,
+                hook_mid,
+                b,
+                1,
+                std::ptr::null(),
+                false,
+            )?;
+        }
+        Ok(())
     }
 
     /// Zero-copy GPU device-pointer forward pass for `Flux.1-dev`, `Flux.1-schnell`, and `Flux.2-Klein`.
-    /// - `x_dev`: `[b, in_channels, h_orig, w_orig]` in `x_dtype`
-    /// - `timesteps_host`: `[b]` (`ModelSamplingFlux` `sigma` in `[0..1]`)
-    /// - `context_bf16_dev`: `[b, s_txt, context_in_dim]` (`BF16`)
-    /// - `y_bf16_dev`: optional `[b, vec_in_dim]` (`BF16`, null if unused -> zeroed automatically!)
-    /// - `guidance_host`: optional `[b]` (e.g. `&[3.5]` for `Flux.1-dev`, `None` for `Flux.1-schnell`)
-    /// - `out_dev`: `[b, out_channels, h_orig, w_orig]` in `out_dtype`
+    /// Automatically dispatches GPU-native 2D Spatial MultiDiffusion / wrap-around seamless tiling when
+    /// `CompositeWindowPlan` layers are configured (`O(1)` single-tile VRAM + global `(y, x)` RoPE!).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn forward_device(
         &mut self,
@@ -808,6 +1326,148 @@ impl FluxEngine {
         h_orig: usize,
         w_orig: usize,
     ) -> Result<()> {
+        if self.parked {
+            self.resume_on_gpu(512 << 20)?;
+        }
+        if !self.window_layers.is_empty() {
+            let in_shape = Canonical5DShape::bchw(b, self.in_channels, h_orig, w_orig);
+            let out_shape = Canonical5DShape::bchw(b, self.out_channels, h_orig, w_orig);
+            let plan = CompositeWindowPlan::compile(
+                FamilyMediaDescriptor::flux_mmdit(),
+                out_shape,
+                0,
+                self.window_layers.clone(),
+            )?;
+            if plan.is_active() {
+                let (_, max_th, max_tw) = plan.max_window_dims();
+                let in_eb = match x_dtype {
+                    DType::BF16 | DType::F16 => 2,
+                    _ => 4,
+                };
+                let align = |v: usize| (v + 255) & !255;
+                let off_sub_in = 0usize;
+                let off_sub_out = align(b * self.in_channels * max_th * max_tw * in_eb);
+                let sub_needed = off_sub_out + align(b * self.out_channels * max_th * max_tw * 2);
+                if self.window_sub_cap < sub_needed || self.window_sub_vmm.is_none() {
+                    if self.window_sub_vmm.is_some() {
+                        self.backend.sync_compute()?;
+                    }
+                    self.window_sub_vmm = None;
+                    self.window_sub_vmm = Some(VmmAllocation::alloc(&self.backend, sub_needed)?);
+                    self.window_sub_cap = sub_needed;
+                }
+                let need_ws = self
+                    .window_ws
+                    .as_ref()
+                    .map(|w| w.shape() != out_shape)
+                    .unwrap_or(true);
+                if need_ws {
+                    if self.window_ws.is_some() {
+                        self.backend.sync_compute()?;
+                    }
+                    self.window_ws = None;
+                    self.window_ws = Some(GpuWindowMergeWorkspace::alloc(&self.backend, out_shape)?);
+                }
+                let t0 = timesteps_host.first().copied().unwrap_or(0.0);
+                let step_i = match self.window_last_t {
+                    None => {
+                        self.window_step_idx = 0;
+                        self.window_last_t = Some(t0);
+                        0
+                    }
+                    Some(prev_t) if t0 > prev_t + 1e-5 => {
+                        self.window_step_idx = 0;
+                        self.window_last_t = Some(t0);
+                        0
+                    }
+                    Some(prev_t) if (t0 - prev_t).abs() <= 1e-5 => self.window_step_idx,
+                    Some(_) => {
+                        self.window_step_idx = self.window_step_idx.wrapping_add(1);
+                        self.window_last_t = Some(t0);
+                        self.window_step_idx
+                    }
+                };
+                let windows = plan.windows_for_step(step_i)?;
+                self.window_ws.as_ref().unwrap().reset_accumulators()?;
+                let sub_base = self.window_sub_vmm.as_ref().unwrap().as_ptr() as *mut u8;
+                let p = self.patch_size;
+
+                for jw in &windows {
+                    let sub_h = jw.h_indices.len();
+                    let sub_w = jw.w_indices.len();
+                    let sub_in_ptr = sub_base.add(off_sub_in) as *mut c_void;
+                    let sub_out_ptr = sub_base.add(off_sub_out) as *mut c_void;
+                    self.window_ws
+                        .as_mut()
+                        .unwrap()
+                        .gather_joint_window_shaped(in_shape, jw, x_dev, sub_in_ptr, x_dtype)?;
+
+                    let y_off = (jw.h_indices.first().copied().unwrap_or(0) / p) as f32;
+                    let x_off = (jw.w_indices.first().copied().unwrap_or(0) / p) as f32;
+                    self.forward_single_tile_device(
+                        sub_in_ptr,
+                        x_dtype,
+                        timesteps_host,
+                        context_bf16_dev,
+                        s_txt,
+                        y_bf16_dev,
+                        guidance_host,
+                        sub_out_ptr,
+                        DType::BF16,
+                        b,
+                        sub_h,
+                        sub_w,
+                        y_off,
+                        x_off,
+                    )?;
+                    self.window_ws
+                        .as_mut()
+                        .unwrap()
+                        .scatter_add_joint_window(jw, sub_out_ptr, 0, DType::BF16)?;
+                }
+                self.window_ws
+                    .as_ref()
+                    .unwrap()
+                    .finalize_into(out_dev, out_dtype)?;
+                return Ok(());
+            }
+        }
+        self.forward_single_tile_device(
+            x_dev,
+            x_dtype,
+            timesteps_host,
+            context_bf16_dev,
+            s_txt,
+            y_bf16_dev,
+            guidance_host,
+            out_dev,
+            out_dtype,
+            b,
+            h_orig,
+            w_orig,
+            0.0,
+            0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn forward_single_tile_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        timesteps_host: &[f32],
+        context_bf16_dev: *const c_void,
+        s_txt: usize,
+        y_bf16_dev: *const c_void,
+        guidance_host: Option<&[f32]>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        b: usize,
+        h_orig: usize,
+        w_orig: usize,
+        y_patch_off: f32,
+        x_patch_off: f32,
+    ) -> Result<()> {
         let p = self.patch_size;
         let h_len = (h_orig + (p / 2)) / p;
         let w_len = (w_orig + (p / 2)) / p;
@@ -816,7 +1476,7 @@ impl FluxEngine {
         let d = self.hidden_size;
         let rot_pairs = self.head_dim / 2;
 
-        let pe_ptr = self.ensure_pe_table(h_len, w_len, s_txt)?;
+        let pe_ptr = self.ensure_pe_table(h_len, w_len, s_txt, y_patch_off, x_patch_off)?;
         let align = |v: usize| (v + 255) & !255;
 
         let max_rows = b * s_tot;
@@ -877,10 +1537,17 @@ impl FluxEngine {
         cur += if self.has_int8 { align((max_rows * max_n * 4).max(32 << 20)) } else { 4096 };
         let off_act_buf = cur;
         cur += align(max_rows * max_k.max(d) * 2);
+        let off_hook_mid = cur;
+        cur += self
+            .hook_rt
+            .as_ref()
+            .map(|h| h.scratch_bytes_for_rows(max_rows))
+            .unwrap_or(4096);
 
         let s_base = self.ensure_scratch(cur)?;
         let stem_base = self.stem_head_vmm.as_ptr();
         let stream = self.backend.compute_stream();
+        let hook_mid_ptr = s_base.add(off_hook_mid) as *mut c_void;
 
         let lscratch = LinearScratch {
             q_act_i8: s_base.add(off_q_i8) as *mut i8,
@@ -939,6 +1606,18 @@ impl FluxEngine {
             img_buf,
             &lscratch,
         )?;
+        if let Some(ref rt) = self.hook_rt {
+            rt.exec_site_idx_bf16(
+                self.stem_hook_ids.img_in,
+                s_base.add(off_patch_in) as *const c_void,
+                img_buf,
+                hook_mid_ptr,
+                b,
+                s_img,
+                std::ptr::null(),
+                false,
+            )?;
+        }
 
         // 2. `txt_norm` (optional) + `txt_in`
         let txt_src = if let Some(tn_off) = self.txt_norm_off {
@@ -973,6 +1652,18 @@ impl FluxEngine {
             txt_buf,
             &lscratch,
         )?;
+        if let Some(ref rt) = self.hook_rt {
+            rt.exec_site_idx_bf16(
+                self.stem_hook_ids.txt_in,
+                txt_src,
+                txt_buf,
+                hook_mid_ptr,
+                b,
+                s_txt,
+                std::ptr::null(),
+                false,
+            )?;
+        }
 
         // 3. `vec = time_in(t_sin) + guidance_in(g_sin) + vector_in(y)` -> `silu_vec = silu(vec)`
         let mut t_vec = Vec::with_capacity(b);
@@ -995,6 +1686,9 @@ impl FluxEngine {
             false,
             b,
             &lscratch,
+            self.hook_rt.as_ref(),
+            (Some(self.stem_hook_ids.time_in_0), Some(self.stem_hook_ids.time_in_2)),
+            hook_mid_ptr,
         )?;
 
         if let (Some(g_spec), Some(g_slice)) = (&self.guidance_in, guidance_host) {
@@ -1019,6 +1713,9 @@ impl FluxEngine {
                     true,
                     b,
                     &lscratch,
+                    self.hook_rt.as_ref(),
+                    (self.stem_hook_ids.guidance_in_0, self.stem_hook_ids.guidance_in_2),
+                    hook_mid_ptr,
                 )?;
             }
         }
@@ -1045,6 +1742,9 @@ impl FluxEngine {
                 true,
                 b,
                 &lscratch,
+                self.hook_rt.as_ref(),
+                (self.stem_hook_ids.vector_in_0, self.stem_hook_ids.vector_in_2),
+                hook_mid_ptr,
             )?;
         }
 
@@ -1076,6 +1776,18 @@ impl FluxEngine {
                     s_base.add(off_mod_img) as *mut c_void,
                     &lscratch,
                 )?;
+                if let (Some(ref rt), Some(hid)) = (&self.hook_rt, self.stem_hook_ids.global_d_img) {
+                    rt.exec_site_idx_bf16(
+                        hid,
+                        s_base.add(off_silu_vec) as *const c_void,
+                        s_base.add(off_mod_img) as *mut c_void,
+                        hook_mid_ptr,
+                        b,
+                        1,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
             }
             if let Some(gm_t) = &self.global_double_mod_txt {
                 exec_linear(
@@ -1095,6 +1807,18 @@ impl FluxEngine {
                     s_base.add(off_mod_txt) as *mut c_void,
                     &lscratch,
                 )?;
+                if let (Some(ref rt), Some(hid)) = (&self.hook_rt, self.stem_hook_ids.global_d_txt) {
+                    rt.exec_site_idx_bf16(
+                        hid,
+                        s_base.add(off_silu_vec) as *const c_void,
+                        s_base.add(off_mod_txt) as *mut c_void,
+                        hook_mid_ptr,
+                        b,
+                        1,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
             }
             if let Some(gm_s) = &self.global_single_mod {
                 exec_linear(
@@ -1114,11 +1838,29 @@ impl FluxEngine {
                     s_base.add(off_mod_single) as *mut c_void,
                     &lscratch,
                 )?;
+                if let (Some(ref rt), Some(hid)) = (&self.hook_rt, self.stem_hook_ids.global_s) {
+                    rt.exec_site_idx_bf16(
+                        hid,
+                        s_base.add(off_silu_vec) as *const c_void,
+                        s_base.add(off_mod_single) as *mut c_void,
+                        hook_mid_ptr,
+                        b,
+                        1,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
             }
         }
 
         // 4. Stream / Replay all `depth_double + depth_single` blocks on `BlockStreamer`!
-        let sig = ((b as u64) << 44)
+        let hook_mask = self
+            .hook_rt
+            .as_ref()
+            .map(|h| h.active_hook_bitmask() & 0xFFFF)
+            .unwrap_or(0);
+        let sig = (hook_mask << 48)
+            | ((b as u64) << 44)
             | ((s_txt as u64) << 28)
             | ((h_len as u64) << 14)
             | (w_len as u64);
@@ -1129,6 +1871,8 @@ impl FluxEngine {
         };
 
         let blocks_ref = &self.blocks;
+        let block_hooks_ref = &self.block_hook_ids;
+        let hook_rt_ref = self.hook_rt.as_ref();
         let depth_double = self.depth_double;
         let num_heads = self.num_heads;
         let head_dim = self.head_dim;
@@ -1180,8 +1924,8 @@ impl FluxEngine {
                 );
             }
 
-            match &blocks_ref[block_idx] {
-                FluxBlockSpec::Double(db) => {
+            match (&blocks_ref[block_idx], &block_hooks_ref[block_idx]) {
+                (FluxBlockSpec::Double(db), BlockHookIds::Double(dh)) => {
                     if let Some(im_spec) = &db.img_mod {
                         exec_linear(
                             be,
@@ -1200,6 +1944,18 @@ impl FluxEngine {
                             mod_img_ptr as *mut c_void,
                             &lscratch,
                         )?;
+                        if let (Some(rt), Some(hid)) = (hook_rt_ref, dh.img_mod) {
+                            rt.exec_site_idx_bf16(
+                                hid,
+                                silu_vec_ptr,
+                                mod_img_ptr as *mut c_void,
+                                hook_mid_ptr,
+                                b,
+                                1,
+                                std::ptr::null(),
+                                false,
+                            )?;
+                        }
                     }
                     if let Some(tm_spec) = &db.txt_mod {
                         exec_linear(
@@ -1219,6 +1975,18 @@ impl FluxEngine {
                             mod_txt_ptr as *mut c_void,
                             &lscratch,
                         )?;
+                        if let (Some(rt), Some(hid)) = (hook_rt_ref, dh.txt_mod) {
+                            rt.exec_site_idx_bf16(
+                                hid,
+                                silu_vec_ptr,
+                                mod_txt_ptr as *mut c_void,
+                                hook_mid_ptr,
+                                b,
+                                1,
+                                std::ptr::null(),
+                                false,
+                            )?;
+                        }
                     }
 
                     // `mod` layout per batch item: `[shift1, scale1, gate1, shift2, scale2, gate2]` (stride = `6 * d`)
@@ -1275,6 +2043,18 @@ impl FluxEngine {
                         lin1_out_ptr as *mut c_void,
                         &lscratch,
                     )?;
+                    if let Some(rt) = hook_rt_ref {
+                        rt.exec_site_idx_bf16(
+                            dh.img_qkv,
+                            norm_buf_ptr,
+                            lin1_out_ptr as *mut c_void,
+                            hook_mid_ptr,
+                            b,
+                            s_img,
+                            std::ptr::null(),
+                            false,
+                        )?;
+                    }
                     let qkv_s_stride = (3 * d) as i64;
                     let img_qkv_b_stride = (s_img * 3 * d) as i64;
                     let joint_b_stride = (s_tot * d) as i64;
@@ -1369,6 +2149,18 @@ impl FluxEngine {
                         lin1_out_ptr as *mut c_void,
                         &lscratch,
                     )?;
+                    if let Some(rt) = hook_rt_ref {
+                        rt.exec_site_idx_bf16(
+                            dh.txt_qkv,
+                            norm_buf_ptr,
+                            lin1_out_ptr as *mut c_void,
+                            hook_mid_ptr,
+                            b,
+                            s_txt,
+                            std::ptr::null(),
+                            false,
+                        )?;
+                    }
                     let txt_qkv_b_stride = (s_txt * 3 * d) as i64;
                     dk_rms_rope_2x2_strided_bf16(
                         lin1_out_ptr as *const c_void,
@@ -1496,6 +2288,18 @@ impl FluxEngine {
                         proj_out_ptr,
                         &lscratch,
                     )?;
+                    if let Some(rt) = hook_rt_ref {
+                        rt.exec_site_idx_bf16(
+                            dh.img_proj,
+                            img_attn_src,
+                            proj_out_ptr,
+                            hook_mid_ptr,
+                            b,
+                            s_img,
+                            std::ptr::null(),
+                            false,
+                        )?;
+                    }
                     dk_gated_residual_adaln_bf16(
                         img_buf,
                         proj_out_ptr,
@@ -1529,6 +2333,18 @@ impl FluxEngine {
                         proj_out_ptr,
                         &lscratch,
                     )?;
+                    if let Some(rt) = hook_rt_ref {
+                        rt.exec_site_idx_bf16(
+                            dh.txt_proj,
+                            txt_attn_src,
+                            proj_out_ptr,
+                            hook_mid_ptr,
+                            b,
+                            s_txt,
+                            std::ptr::null(),
+                            false,
+                        )?;
+                    }
                     dk_gated_residual_adaln_bf16(
                         txt_buf,
                         proj_out_ptr,
@@ -1574,8 +2390,12 @@ impl FluxEngine {
                         lin1_out_ptr as *mut c_void,
                         cat_buf_ptr as *mut c_void,
                         proj_out_ptr,
-                        b * s_img,
+                        b,
+                        s_img,
                         &lscratch,
+                        hook_rt_ref,
+                        (dh.img_mlp_0, dh.img_mlp_2),
+                        hook_mid_ptr,
                     )?;
                     dk_gated_residual_adaln_bf16(
                         img_buf,
@@ -1622,8 +2442,12 @@ impl FluxEngine {
                         lin1_out_ptr as *mut c_void,
                         cat_buf_ptr as *mut c_void,
                         proj_out_ptr,
-                        b * s_txt,
+                        b,
+                        s_txt,
                         &lscratch,
+                        hook_rt_ref,
+                        (dh.txt_mlp_0, dh.txt_mlp_2),
+                        hook_mid_ptr,
                     )?;
                     dk_gated_residual_adaln_bf16(
                         txt_buf,
@@ -1642,7 +2466,7 @@ impl FluxEngine {
                     );
                     Ok(())
                 }
-                FluxBlockSpec::Single(sb) => {
+                (FluxBlockSpec::Single(sb), BlockHookIds::Single(sh)) => {
                     if let Some(sm_spec) = &sb.modulation {
                         exec_linear(
                             be,
@@ -1661,6 +2485,18 @@ impl FluxEngine {
                             mod_single_ptr as *mut c_void,
                             &lscratch,
                         )?;
+                        if let (Some(rt), Some(hid)) = (hook_rt_ref, sh.modulation) {
+                            rt.exec_site_idx_bf16(
+                                hid,
+                                silu_vec_ptr,
+                                mod_single_ptr as *mut c_void,
+                                hook_mid_ptr,
+                                b,
+                                1,
+                                std::ptr::null(),
+                                false,
+                            )?;
+                        }
                     }
                     let mod3_b_stride = (3 * d) as i64;
                     let s_sh = mod_single_ptr as *const c_void;
@@ -1706,6 +2542,18 @@ impl FluxEngine {
                         lin1_out_ptr as *mut c_void,
                         &lscratch,
                     )?;
+                    if let Some(rt) = hook_rt_ref {
+                        rt.exec_site_idx_bf16(
+                            sh.linear1,
+                            norm_buf_ptr,
+                            lin1_out_ptr as *mut c_void,
+                            hook_mid_ptr,
+                            b,
+                            s_tot,
+                            std::ptr::null(),
+                            false,
+                        )?;
+                    }
                     let l1_s_stride = sb.linear1.out_features;
                     let l1_b_stride = s_tot * l1_s_stride;
                     let cat_s_stride = d + sb.mlp_hidden_dim;
@@ -1805,6 +2653,18 @@ impl FluxEngine {
                         proj_out_ptr,
                         &lscratch,
                     )?;
+                    if let Some(rt) = hook_rt_ref {
+                        rt.exec_site_idx_bf16(
+                            sh.linear2,
+                            cat_buf_ptr as *const c_void,
+                            proj_out_ptr,
+                            hook_mid_ptr,
+                            b,
+                            s_tot,
+                            std::ptr::null(),
+                            false,
+                        )?;
+                    }
                     dk_gated_residual_adaln_bf16(
                         joint_x_ptr,
                         proj_out_ptr,
@@ -1822,6 +2682,7 @@ impl FluxEngine {
                     );
                     Ok(())
                 }
+                _ => unreachable!(),
             }
         })?;
 
@@ -1864,6 +2725,18 @@ impl FluxEngine {
             mod_single_ptr as *mut c_void,
             &lscratch,
         )?;
+        if let Some(ref rt) = self.hook_rt {
+            rt.exec_site_idx_bf16(
+                self.stem_hook_ids.final_adaln,
+                silu_vec_ptr,
+                mod_single_ptr as *mut c_void,
+                hook_mid_ptr,
+                b,
+                1,
+                std::ptr::null(),
+                false,
+            )?;
+        }
         dk_layernorm_adaln_bf16(
             final_img_src,
             std::ptr::null(),
@@ -1901,6 +2774,18 @@ impl FluxEngine {
             proj_out_ptr,
             &lscratch,
         )?;
+        if let Some(ref rt) = self.hook_rt {
+            rt.exec_site_idx_bf16(
+                self.stem_hook_ids.final_linear,
+                norm_buf_ptr,
+                proj_out_ptr,
+                hook_mid_ptr,
+                b,
+                s_img,
+                std::ptr::null(),
+                false,
+            )?;
+        }
 
         let out_code = match out_dtype {
             DType::BF16 => 1,
@@ -1935,9 +2820,14 @@ impl FluxEngine {
         fc1_buf: *mut c_void,
         act_mid_buf: *mut c_void,
         out_buf: *mut c_void,
-        rows: usize,
+        b_lanes: usize,
+        s_tok: usize,
         lscratch: &LinearScratch,
+        hook_rt: Option<&AdapterHookRuntime>,
+        hook_ids: (usize, usize),
+        hook_mid: *mut c_void,
     ) -> Result<()> {
+        let rows = b_lanes * s_tok;
         match mlp {
             FluxMlpSpec::Standard {
                 fc1,
@@ -1962,7 +2852,22 @@ impl FluxEngine {
                     fc1_buf,
                     lscratch,
                 )?;
-                if *act_type == 0 {
+                if let Some(rt) = hook_rt {
+                    rt.exec_site_idx_bf16(
+                        hook_ids.0,
+                        x_in,
+                        fc1_buf,
+                        hook_mid,
+                        b_lanes,
+                        s_tok,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
+                let fc2_hook_active = hook_rt
+                    .map(|rt| rt.has_active_site_idx(hook_ids.1))
+                    .unwrap_or(false);
+                if *act_type == 0 && !fc2_hook_active {
                     // Fused InputAct::GeluTanh directly inside `exec_linear` (incl. INT8 convrot64!)
                     exec_linear(
                         be,
@@ -2008,7 +2913,20 @@ impl FluxEngine {
                         std::ptr::null(),
                         out_buf,
                         lscratch,
-                    )
+                    )?;
+                    if let Some(rt) = hook_rt {
+                        rt.exec_site_idx_bf16(
+                            hook_ids.1,
+                            act_mid_buf,
+                            out_buf,
+                            hook_mid,
+                            b_lanes,
+                            s_tok,
+                            std::ptr::null(),
+                            false,
+                        )?;
+                    }
+                    Ok(())
                 }
             }
             FluxMlpSpec::Yak {
@@ -2033,6 +2951,18 @@ impl FluxEngine {
                     fc1_buf,
                     lscratch,
                 )?;
+                if let Some(rt) = hook_rt {
+                    rt.exec_site_idx_bf16(
+                        hook_ids.0,
+                        x_in,
+                        fc1_buf,
+                        hook_mid,
+                        b_lanes,
+                        s_tok,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
                 dk_flux_mlp_act_strided_bf16(
                     fc1_buf,
                     gate_up.out_features as i64,
@@ -2059,7 +2989,20 @@ impl FluxEngine {
                     std::ptr::null(),
                     out_buf,
                     lscratch,
-                )
+                )?;
+                if let Some(rt) = hook_rt {
+                    rt.exec_site_idx_bf16(
+                        hook_ids.1,
+                        act_mid_buf,
+                        out_buf,
+                        hook_mid,
+                        b_lanes,
+                        s_tok,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
+                Ok(())
             }
         }
     }
@@ -2123,5 +3066,64 @@ impl FluxEngine {
         out_vmm.copy_to_host_async(0, bytemuck::cast_slice_mut(&mut out), stream)?;
         self.backend.sync_compute()?;
         Ok(out)
+    }
+
+    pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
+        ExactFootprint::new(
+            "flux_engine",
+            self.stem_head_vmm.len_bytes(),
+            scratch_estimate_bytes,
+            self.streamer.block_caps_bytes().to_vec(),
+        )
+    }
+}
+
+impl ParkableStage for FluxEngine {
+    fn stage_name(&self) -> &str {
+        "flux_engine"
+    }
+
+    fn is_parked(&self) -> bool {
+        self.parked
+    }
+
+    fn park_to_host(&mut self) -> Result<usize> {
+        if self.parked {
+            return Ok(0);
+        }
+        self.backend.sync_compute()?;
+        let mut freed = 0usize;
+        self.warmed_sigs.clear();
+        if let Some(v) = self.scratch_vmm.take() {
+            freed += v.mapped_bytes();
+        }
+        self.scratch_cap = 0;
+        if let Some(v) = self.pe_vmm.take() {
+            freed += v.mapped_bytes();
+        }
+        self.pe_cap_bytes = 0;
+        self.pe_key = (0, 0, 0, 0, 0);
+        if let Some(w) = self.window_ws.take() {
+            freed += w.mapped_vmm_bytes();
+        }
+        if let Some(v) = self.window_sub_vmm.take() {
+            freed += v.mapped_bytes();
+        }
+        self.window_sub_cap = 0;
+        freed += park_vmm_with_mirror(&self.backend, &mut self.stem_head_vmm, &mut self.stem_head_mirror)?;
+        freed += self.streamer.park_to_pinned_host()?;
+        self.parked = true;
+        Ok(freed)
+    }
+
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        if !self.parked {
+            return Ok(self.mapped_vmm_bytes());
+        }
+        let mut mapped = 0usize;
+        mapped += resume_vmm_from_mirror(&self.backend, &mut self.stem_head_vmm, &self.stem_head_mirror)?;
+        mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
+        self.parked = false;
+        Ok(mapped)
     }
 }

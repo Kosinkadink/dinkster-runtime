@@ -9,6 +9,8 @@ from .patcher import (
     DinksterUnetEngine,
     DinksterVaeEngine,
     DinksterWanEngine,
+    apply_dinkster_spatial_tiling,
+    create_dinkster_lora_hook,
     load_dinkster_model,
     patch_dinkster_model,
 )
@@ -22,6 +24,8 @@ __all__ = [
     "DinksterUnetEngine",
     "DinksterVaeEngine",
     "DinksterWanEngine",
+    "apply_dinkster_spatial_tiling",
+    "create_dinkster_lora_hook",
     "load_dinkster_model",
     "patch_dinkster_model",
 ]

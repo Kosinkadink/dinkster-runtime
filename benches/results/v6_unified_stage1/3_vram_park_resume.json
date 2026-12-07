@@ -1,0 +1,29 @@
+{
+  "budget_gib": 24.0,
+  "flux1_dev": {
+    "active_mapped_mib": 22534.0,
+    "freed_on_park_mib": 22534.0,
+    "parked_residual_vmm_bytes": 0,
+    "first_park_ms": 1917.229,
+    "repeat_unmap_park_ms": 9.7262,
+    "pcie_dma_resume_ms": 863.849,
+    "resume_parity": {
+      "cosine_sim": 1.0,
+      "sqnr_db": 999.0,
+      "max_abs_diff": 0.0,
+      "mean_abs_diff": 0.0
+    }
+  },
+  "unet_plus_animatediff_mm": {
+    "active_mapped_mib": 3848.0,
+    "parked_residual_vmm_bytes": 0,
+    "repeat_unmap_park_ms": 7.3727,
+    "pcie_dma_resume_ms": 138.794,
+    "resume_parity": {
+      "cosine_sim": 1.0,
+      "sqnr_db": 999.0,
+      "max_abs_diff": 0.0,
+      "mean_abs_diff": 0.0
+    }
+  }
+}

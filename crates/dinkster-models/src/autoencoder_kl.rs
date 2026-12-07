@@ -244,6 +244,7 @@ fn detect_vae_prefix(st: &SafetensorsFile) -> Result<&'static str> {
 /// Executes any `Conv2dNhwcSpec` (`1x1` direct GEMM or `kH x kW` vectorized `im2col` + `cuBLASLt` GEMM)
 /// with optional bias + scaled residual addition (`out = conv(x) + bias + resid_scale * resid`).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn exec_conv2d_nhwc_bf16(
     backend: &CudaBackend,
     spec: &Conv2dNhwcSpec,
@@ -262,6 +263,49 @@ pub unsafe fn exec_conv2d_nhwc_bf16(
     stride_w: usize,
     pad_top: i32,
     pad_left: i32,
+) -> Result<()> {
+    exec_conv2d_nhwc_bf16_hooked(
+        backend,
+        spec,
+        blob_base,
+        x_bf16,
+        im2col_buf,
+        out_bf16,
+        resid_bf16,
+        resid_scale,
+        n,
+        h_in,
+        w_in,
+        h_out,
+        w_out,
+        stride_h,
+        stride_w,
+        pad_top,
+        pad_left,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn exec_conv2d_nhwc_bf16_hooked(
+    backend: &CudaBackend,
+    spec: &Conv2dNhwcSpec,
+    blob_base: *const u8,
+    x_bf16: *const c_void,
+    im2col_buf: *mut c_void,
+    out_bf16: *mut c_void,
+    resid_bf16: *const c_void,
+    resid_scale: f32,
+    n: usize,
+    h_in: usize,
+    w_in: usize,
+    h_out: usize,
+    w_out: usize,
+    stride_h: usize,
+    stride_w: usize,
+    pad_top: i32,
+    pad_left: i32,
+    hook: Option<(&dinkster_nn::adapter_hooks::AdapterHookRuntime, usize, *mut c_void, usize)>,
 ) -> Result<()> {
     let stream = backend.compute_stream();
     let m = n * h_out * w_out;
@@ -283,45 +327,165 @@ pub unsafe fn exec_conv2d_nhwc_bf16(
             1.0,
             gemm_beta,
         )?;
+        if let Some((rt, site_idx, hook_mid, b_lanes)) = hook {
+            let bl = b_lanes.max(1).min(m.max(1));
+            rt.exec_site_idx_bf16(
+                site_idx,
+                x_bf16,
+                out_bf16,
+                hook_mid,
+                bl,
+                m / bl,
+                std::ptr::null(),
+                false,
+            )?;
+        }
     } else {
         let max_tile_rows = ((IM2COL_TILE_CAP_BYTES / (k * 2).max(1)).max(256) & !255)
             .min(m)
             .max(1);
-        let mut row_off = 0usize;
-        while row_off < m {
-            let take = (m - row_off).min(max_tile_rows);
-            dk_im2col_2d_slice_nhwc_bf16(
-                x_bf16,
-                im2col_buf,
-                row_off as i64,
-                take as i64,
-                h_in as i32,
-                w_in as i32,
-                spec.c_in as i32,
-                h_out as i32,
-                w_out as i32,
-                spec.kh as i32,
-                spec.kw as i32,
-                stride_h as i32,
-                stride_w as i32,
-                pad_top,
-                pad_left,
-                stream,
-            );
-            let out_tile = (out_bf16 as *mut u8).add(row_off * spec.c_out * 2) as *mut c_void;
-            backend.gemm_float_raw(
-                im2col_buf as *const c_void,
-                w_ptr,
-                std::ptr::null(),
-                out_tile,
-                take,
-                spec.c_out,
-                k,
-                DType::BF16,
-                1.0,
-                gemm_beta,
-            )?;
-            row_off += take;
+        let active_hook = hook.and_then(|(rt, sid, hm, bl)| {
+            if rt.has_active_site_idx(sid) {
+                Some((rt, sid, hm, bl.max(1).min(m.max(1))))
+            } else {
+                None
+            }
+        });
+
+        if let Some((rt, site_idx, hook_mid, bl)) = active_hook {
+            if max_tile_rows >= m {
+                dk_im2col_2d_slice_nhwc_bf16(
+                    x_bf16,
+                    im2col_buf,
+                    0,
+                    m as i64,
+                    h_in as i32,
+                    w_in as i32,
+                    spec.c_in as i32,
+                    h_out as i32,
+                    w_out as i32,
+                    spec.kh as i32,
+                    spec.kw as i32,
+                    stride_h as i32,
+                    stride_w as i32,
+                    pad_top,
+                    pad_left,
+                    stream,
+                );
+                backend.gemm_float_raw(
+                    im2col_buf as *const c_void,
+                    w_ptr,
+                    std::ptr::null(),
+                    out_bf16,
+                    m,
+                    spec.c_out,
+                    k,
+                    DType::BF16,
+                    1.0,
+                    gemm_beta,
+                )?;
+                rt.exec_site_idx_bf16(
+                    site_idx,
+                    im2col_buf as *const c_void,
+                    out_bf16,
+                    hook_mid,
+                    bl,
+                    m / bl,
+                    std::ptr::null(),
+                    false,
+                )?;
+            } else {
+                let lane_rows = m / bl;
+                for lane in 0..bl {
+                    let lane_base = lane * lane_rows;
+                    let mut in_lane = 0usize;
+                    while in_lane < lane_rows {
+                        let take = (lane_rows - in_lane).min(max_tile_rows);
+                        let row_off = lane_base + in_lane;
+                        dk_im2col_2d_slice_nhwc_bf16(
+                            x_bf16,
+                            im2col_buf,
+                            row_off as i64,
+                            take as i64,
+                            h_in as i32,
+                            w_in as i32,
+                            spec.c_in as i32,
+                            h_out as i32,
+                            w_out as i32,
+                            spec.kh as i32,
+                            spec.kw as i32,
+                            stride_h as i32,
+                            stride_w as i32,
+                            pad_top,
+                            pad_left,
+                            stream,
+                        );
+                        let out_tile =
+                            (out_bf16 as *mut u8).add(row_off * spec.c_out * 2) as *mut c_void;
+                        backend.gemm_float_raw(
+                            im2col_buf as *const c_void,
+                            w_ptr,
+                            std::ptr::null(),
+                            out_tile,
+                            take,
+                            spec.c_out,
+                            k,
+                            DType::BF16,
+                            1.0,
+                            gemm_beta,
+                        )?;
+                        rt.exec_site_idx_lane_offset_bf16(
+                            site_idx,
+                            im2col_buf as *const c_void,
+                            out_tile,
+                            hook_mid,
+                            1,
+                            lane,
+                            take,
+                            std::ptr::null(),
+                            false,
+                        )?;
+                        in_lane += take;
+                    }
+                }
+            }
+        } else {
+            let mut row_off = 0usize;
+            while row_off < m {
+                let take = (m - row_off).min(max_tile_rows);
+                dk_im2col_2d_slice_nhwc_bf16(
+                    x_bf16,
+                    im2col_buf,
+                    row_off as i64,
+                    take as i64,
+                    h_in as i32,
+                    w_in as i32,
+                    spec.c_in as i32,
+                    h_out as i32,
+                    w_out as i32,
+                    spec.kh as i32,
+                    spec.kw as i32,
+                    stride_h as i32,
+                    stride_w as i32,
+                    pad_top,
+                    pad_left,
+                    stream,
+                );
+                let out_tile = (out_bf16 as *mut u8).add(row_off * spec.c_out * 2) as *mut c_void;
+                backend.gemm_float_raw(
+                    im2col_buf as *const c_void,
+                    w_ptr,
+                    std::ptr::null(),
+                    out_tile,
+                    take,
+                    spec.c_out,
+                    k,
+                    DType::BF16,
+                    1.0,
+                    gemm_beta,
+                )?;
+                row_off += take;
+            }
         }
     }
 

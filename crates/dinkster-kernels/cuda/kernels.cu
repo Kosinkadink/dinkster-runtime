@@ -4863,3 +4863,350 @@ void dk_unpatchify_3d_from_bf16(
 }
 
 } // extern "C"
+
+namespace {
+
+// In-place per-lane, per-adapter, optional spatial/temporal-masked intermediate rank scaling
+// for CUgraph-safe scheduled & conditioning-scoped Bypass LoRAs (`mid_bf16`: `[b_lanes, s_tokens, rank_sum]`).
+__global__ void scale_bypass_lora_lanes_bf16_kernel(
+    __nv_bfloat16* __restrict__ mid_bf16,
+    const float* __restrict__ d_hook_scales, // [b_lanes, num_adapters]
+    const int32_t* __restrict__ adapter_ids, // [rank_sum] -> k in 0..num_adapters
+    const float* __restrict__ spatial_mask,  // optional: [s_tokens] or [b_lanes, s_tokens]
+    int b_lanes,
+    int s_tokens,
+    int rank_sum,
+    int num_adapters,
+    int mask_has_lane_dim
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)b_lanes * s_tokens * rank_sum;
+    if (idx >= total) return;
+
+    int r = (int)(idx % rank_sum);
+    int64_t ls = idx / rank_sum;
+    int s = (int)(ls % s_tokens);
+    int lane = (int)(ls / s_tokens);
+
+    int k = adapter_ids[r];
+    float sc = d_hook_scales[lane * num_adapters + k];
+    if (spatial_mask != nullptr) {
+        int64_t m_idx = mask_has_lane_dim ? ((int64_t)lane * s_tokens + s) : (int64_t)s;
+        sc *= spatial_mask[m_idx];
+    }
+    float v = __bfloat162float(mid_bf16[idx]) * sc;
+    mid_bf16[idx] = __float2bfloat16(v);
+}
+
+template <typename T>
+__device__ __forceinline__ float ld_elem_as_f32(const T* p, int64_t i);
+
+template <>
+__device__ __forceinline__ float ld_elem_as_f32<float>(const float* p, int64_t i) {
+    return p[i];
+}
+template <>
+__device__ __forceinline__ float ld_elem_as_f32<__nv_bfloat16>(const __nv_bfloat16* p, int64_t i) {
+    return __bfloat162float(p[i]);
+}
+template <>
+__device__ __forceinline__ float ld_elem_as_f32<__half>(const __half* p, int64_t i) {
+    return __half2float(p[i]);
+}
+
+template <typename T>
+__device__ __forceinline__ void st_f32_as_elem(T* p, int64_t i, float v);
+
+template <>
+__device__ __forceinline__ void st_f32_as_elem<float>(float* p, int64_t i, float v) {
+    p[i] = v;
+}
+template <>
+__device__ __forceinline__ void st_f32_as_elem<__nv_bfloat16>(__nv_bfloat16* p, int64_t i, float v) {
+    p[i] = __float2bfloat16(v);
+}
+template <>
+__device__ __forceinline__ void st_f32_as_elem<__half>(__half* p, int64_t i, float v) {
+    p[i] = __float2half(v);
+}
+
+// Canonical 5D `[outer, T, mid_c, H, W]` N-D window gather (supports contiguous, looped, wrapped, and duplicate indices).
+template <typename T>
+__global__ void window_gather_nd_kernel(
+    const T* __restrict__ src,
+    const int32_t* __restrict__ t_idxs,
+    const int32_t* __restrict__ h_idxs,
+    const int32_t* __restrict__ w_idxs,
+    T* __restrict__ dst,
+    int outer,
+    int full_t,
+    int mid_c,
+    int full_h,
+    int full_w,
+    int sub_t,
+    int sub_h,
+    int sub_w
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t sub_hw = (int64_t)sub_h * sub_w;
+    int64_t sub_mhw = (int64_t)mid_c * sub_hw;
+    int64_t sub_tmhw = (int64_t)sub_t * sub_mhw;
+    int64_t total = (int64_t)outer * sub_tmhw;
+    if (idx >= total) return;
+
+    int wi = (int)(idx % sub_w);
+    int64_t q1 = idx / sub_w;
+    int hi = (int)(q1 % sub_h);
+    int64_t q2 = q1 / sub_h;
+    int mc = (int)(q2 % mid_c);
+    int64_t q3 = q2 / mid_c;
+    int ti = (int)(q3 % sub_t);
+    int o = (int)(q3 / sub_t);
+
+    int ft = (t_idxs != nullptr) ? t_idxs[ti] : ti;
+    int fh = (h_idxs != nullptr) ? h_idxs[hi] : hi;
+    int fw = (w_idxs != nullptr) ? w_idxs[wi] : wi;
+
+    int64_t src_idx = (((((int64_t)o * full_t + ft) * mid_c + mc) * full_h + fh) * full_w) + fw;
+    dst[idx] = src[src_idx];
+}
+
+// Per-occurrence atomic FP32 scatter-accumulate across N-D `(T, H, W)` windows, stripping `t_skip_front`
+// causal anchor rows and any trailing guide rows (`sub_t_raw >= t_skip_front + sub_t`).
+// Using `atomicAdd` guarantees duplicate indices within a single looped/wrapped window NEVER drop occurrences!
+template <typename T>
+__global__ void window_scatter_add_nd_f32_kernel(
+    const T* __restrict__ sub_src,
+    const int32_t* __restrict__ t_idxs,
+    const int32_t* __restrict__ h_idxs,
+    const int32_t* __restrict__ w_idxs,
+    const float* __restrict__ t_weights,
+    const float* __restrict__ h_weights,
+    const float* __restrict__ w_weights,
+    float* __restrict__ acc_val_f32,
+    float* __restrict__ acc_w_f32,
+    int outer,
+    int full_t,
+    int mid_c,
+    int full_h,
+    int full_w,
+    int sub_t,
+    int sub_t_raw,
+    int t_skip_front,
+    int sub_h,
+    int sub_w
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t sub_hw = (int64_t)sub_h * sub_w;
+    int64_t sub_mhw = (int64_t)mid_c * sub_hw;
+    int64_t sub_tmhw = (int64_t)sub_t * sub_mhw;
+    int64_t total = (int64_t)outer * sub_tmhw;
+    if (idx >= total) return;
+
+    int wi = (int)(idx % sub_w);
+    int64_t q1 = idx / sub_w;
+    int hi = (int)(q1 % sub_h);
+    int64_t q2 = q1 / sub_h;
+    int mc = (int)(q2 % mid_c);
+    int64_t q3 = q2 / mid_c;
+    int ti = (int)(q3 % sub_t);
+    int o = (int)(q3 / sub_t);
+
+    int ft = (t_idxs != nullptr) ? t_idxs[ti] : ti;
+    int fh = (h_idxs != nullptr) ? h_idxs[hi] : hi;
+    int fw = (w_idxs != nullptr) ? w_idxs[wi] : wi;
+
+    float wt = (t_weights != nullptr) ? t_weights[ti] : 1.0f;
+    float wh = (h_weights != nullptr) ? h_weights[hi] : 1.0f;
+    float ww = (w_weights != nullptr) ? w_weights[wi] : 1.0f;
+    float w_prod = (wt * wh) * ww;
+
+    int raw_ti = ti + t_skip_front;
+    int64_t src_idx = (((((int64_t)o * sub_t_raw + raw_ti) * mid_c + mc) * sub_h + hi) * sub_w) + wi;
+    float val = ld_elem_as_f32<T>(sub_src, src_idx);
+
+    int64_t dst_idx = (((((int64_t)o * full_t + ft) * mid_c + mc) * full_h + fh) * full_w) + fw;
+    atomicAdd(&acc_val_f32[dst_idx], val * w_prod);
+    if (o == 0 && mc == 0) {
+        int64_t w_idx = (((int64_t)ft * full_h + fh) * full_w) + fw;
+        atomicAdd(&acc_w_f32[w_idx], w_prod);
+    }
+}
+
+template <typename T>
+__global__ void window_finalize_nd_kernel(
+    const float* __restrict__ acc_val_f32,
+    const float* __restrict__ acc_w_f32,
+    T* __restrict__ dst,
+    int outer,
+    int full_t,
+    int mid_c,
+    int full_h,
+    int full_w
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)outer * full_t * mid_c * full_h * full_w;
+    if (idx >= total) return;
+
+    int fw = (int)(idx % full_w);
+    int64_t q1 = idx / full_w;
+    int fh = (int)(q1 % full_h);
+    int64_t q2 = q1 / full_h;
+    int64_t q3 = q2 / mid_c;
+    int ft = (int)(q3 % full_t);
+
+    int64_t w_idx = (((int64_t)ft * full_h + fh) * full_w) + fw;
+    float denom = acc_w_f32[w_idx];
+    float norm = (denom > 0.0f) ? (acc_val_f32[idx] / denom) : 0.0f;
+    st_f32_as_elem<T>(dst, idx, norm);
+}
+
+} // namespace
+
+extern "C" {
+
+void dk_scale_bypass_lora_lanes_bf16(
+    void* mid_bf16,
+    const float* d_hook_scales,
+    const int32_t* adapter_ids,
+    const float* spatial_mask,
+    int b_lanes,
+    int s_tokens,
+    int rank_sum,
+    int num_adapters,
+    int mask_has_lane_dim,
+    void* stream
+) {
+    int64_t total = (int64_t)b_lanes * s_tokens * rank_sum;
+    if (total <= 0) return;
+    unsigned int blocks = (unsigned int)((total + 255) / 256);
+    scale_bypass_lora_lanes_bf16_kernel<<<blocks, 256, 0, (cudaStream_t)stream>>>(
+        (__nv_bfloat16*)mid_bf16,
+        d_hook_scales,
+        adapter_ids,
+        spatial_mask,
+        b_lanes,
+        s_tokens,
+        rank_sum,
+        num_adapters,
+        mask_has_lane_dim
+    );
+}
+
+// `dtype_code`: 0 = F32, 1 = BF16, 2 = F16
+void dk_window_gather_nd(
+    const void* src,
+    const int32_t* t_idxs,
+    const int32_t* h_idxs,
+    const int32_t* w_idxs,
+    void* dst,
+    int outer,
+    int full_t,
+    int mid_c,
+    int full_h,
+    int full_w,
+    int sub_t,
+    int sub_h,
+    int sub_w,
+    int dtype_code,
+    void* stream
+) {
+    int64_t total = (int64_t)outer * sub_t * mid_c * sub_h * sub_w;
+    if (total <= 0) return;
+    unsigned int blocks = (unsigned int)((total + 255) / 256);
+    cudaStream_t cu_s = (cudaStream_t)stream;
+    if (dtype_code == 1) {
+        window_gather_nd_kernel<__nv_bfloat16><<<blocks, 256, 0, cu_s>>>(
+            (const __nv_bfloat16*)src, t_idxs, h_idxs, w_idxs, (__nv_bfloat16*)dst,
+            outer, full_t, mid_c, full_h, full_w, sub_t, sub_h, sub_w
+        );
+    } else if (dtype_code == 2) {
+        window_gather_nd_kernel<__half><<<blocks, 256, 0, cu_s>>>(
+            (const __half*)src, t_idxs, h_idxs, w_idxs, (__half*)dst,
+            outer, full_t, mid_c, full_h, full_w, sub_t, sub_h, sub_w
+        );
+    } else {
+        window_gather_nd_kernel<float><<<blocks, 256, 0, cu_s>>>(
+            (const float*)src, t_idxs, h_idxs, w_idxs, (float*)dst,
+            outer, full_t, mid_c, full_h, full_w, sub_t, sub_h, sub_w
+        );
+    }
+}
+
+void dk_window_scatter_add_nd_f32(
+    const void* sub_src,
+    const int32_t* t_idxs,
+    const int32_t* h_idxs,
+    const int32_t* w_idxs,
+    const float* t_weights,
+    const float* h_weights,
+    const float* w_weights,
+    float* acc_val_f32,
+    float* acc_w_f32,
+    int outer,
+    int full_t,
+    int mid_c,
+    int full_h,
+    int full_w,
+    int sub_t,
+    int sub_t_raw,
+    int t_skip_front,
+    int sub_h,
+    int sub_w,
+    int dtype_code,
+    void* stream
+) {
+    int64_t total = (int64_t)outer * sub_t * mid_c * sub_h * sub_w;
+    if (total <= 0) return;
+    unsigned int blocks = (unsigned int)((total + 255) / 256);
+    cudaStream_t cu_s = (cudaStream_t)stream;
+    if (dtype_code == 1) {
+        window_scatter_add_nd_f32_kernel<__nv_bfloat16><<<blocks, 256, 0, cu_s>>>(
+            (const __nv_bfloat16*)sub_src, t_idxs, h_idxs, w_idxs, t_weights, h_weights, w_weights,
+            acc_val_f32, acc_w_f32, outer, full_t, mid_c, full_h, full_w, sub_t, sub_t_raw, t_skip_front, sub_h, sub_w
+        );
+    } else if (dtype_code == 2) {
+        window_scatter_add_nd_f32_kernel<__half><<<blocks, 256, 0, cu_s>>>(
+            (const __half*)sub_src, t_idxs, h_idxs, w_idxs, t_weights, h_weights, w_weights,
+            acc_val_f32, acc_w_f32, outer, full_t, mid_c, full_h, full_w, sub_t, sub_t_raw, t_skip_front, sub_h, sub_w
+        );
+    } else {
+        window_scatter_add_nd_f32_kernel<float><<<blocks, 256, 0, cu_s>>>(
+            (const float*)sub_src, t_idxs, h_idxs, w_idxs, t_weights, h_weights, w_weights,
+            acc_val_f32, acc_w_f32, outer, full_t, mid_c, full_h, full_w, sub_t, sub_t_raw, t_skip_front, sub_h, sub_w
+        );
+    }
+}
+
+void dk_window_finalize_nd(
+    const float* acc_val_f32,
+    const float* acc_w_f32,
+    void* dst,
+    int outer,
+    int full_t,
+    int mid_c,
+    int full_h,
+    int full_w,
+    int dtype_code,
+    void* stream
+) {
+    int64_t total = (int64_t)outer * full_t * mid_c * full_h * full_w;
+    if (total <= 0) return;
+    unsigned int blocks = (unsigned int)((total + 255) / 256);
+    cudaStream_t cu_s = (cudaStream_t)stream;
+    if (dtype_code == 1) {
+        window_finalize_nd_kernel<__nv_bfloat16><<<blocks, 256, 0, cu_s>>>(
+            acc_val_f32, acc_w_f32, (__nv_bfloat16*)dst, outer, full_t, mid_c, full_h, full_w
+        );
+    } else if (dtype_code == 2) {
+        window_finalize_nd_kernel<__half><<<blocks, 256, 0, cu_s>>>(
+            acc_val_f32, acc_w_f32, (__half*)dst, outer, full_t, mid_c, full_h, full_w
+        );
+    } else {
+        window_finalize_nd_kernel<float><<<blocks, 256, 0, cu_s>>>(
+            acc_val_f32, acc_w_f32, (float*)dst, outer, full_t, mid_c, full_h, full_w
+        );
+    }
+}
+
+} // extern "C"

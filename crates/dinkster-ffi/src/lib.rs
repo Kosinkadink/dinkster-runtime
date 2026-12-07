@@ -22,15 +22,22 @@ use dinkster_models::{
     },
     wan::WanEngine,
 };
-use dinkster_nn::runtime_ext::{
-    AttentionConfig, ContextFuseKind, ContextScheduleKind, ContextWindowConfig, DenseAttentionKind,
-    SinkConditioning, SolSparseConfig,
+use dinkster_nn::{
+    adapter_hooks::{
+        AdapterHookSpec, ConditioningScope, HookKeyframe, HookKeyframeGroup,
+    },
+    orchestrator::ParkableStage,
+    runtime_ext::{
+        AttentionConfig, ContextFuseKind, ContextScheduleKind, ContextWindowConfig,
+        DenseAttentionKind, SinkConditioning, SolSparseConfig,
+    },
+    window_plan::{SequentialWarmupConfig, WindowPlanLayer},
 };
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 thread_local! {
@@ -293,6 +300,124 @@ impl FfiWindowMeta {
     }
 }
 
+fn default_one_usize() -> usize {
+    1
+}
+
+fn default_pyramid_str() -> String {
+    "pyramid".to_string()
+}
+
+#[derive(Deserialize)]
+struct FfiHookKeyframeDesc {
+    #[serde(default = "default_one_f32")]
+    strength: f32,
+    #[serde(default)]
+    start_percent: f32,
+    #[serde(default)]
+    start_t: Option<f32>,
+    #[serde(default = "default_one_usize")]
+    guarantee_steps: usize,
+}
+
+#[derive(Deserialize)]
+struct FfiAdapterHookDesc {
+    path: String,
+    #[serde(default = "default_one_f32")]
+    strength_model: f32,
+    #[serde(default)]
+    scope_bitmask: Option<u64>,
+    #[serde(default)]
+    keyframes: Vec<FfiHookKeyframeDesc>,
+}
+
+fn parse_ffi_adapter_hooks(json_cstr: *const c_char) -> Result<Vec<AdapterHookSpec>> {
+    let js = unsafe { cstr_to_str(json_cstr)? };
+    if js.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let raw: Vec<FfiAdapterHookDesc> =
+        serde_json::from_str(js).context("Invalid adapter hooks JSON")?;
+    let mut out = Vec::with_capacity(raw.len());
+    for d in raw {
+        let mut kfg = HookKeyframeGroup::new();
+        for k in d.keyframes {
+            let mut hk = HookKeyframe::new(k.strength, k.start_percent, k.guarantee_steps);
+            if let Some(st) = k.start_t {
+                hk.start_t = st;
+            }
+            kfg.add(hk);
+        }
+        let scope = match d.scope_bitmask {
+            None => ConditioningScope::AllConditioning,
+            Some(mask) => ConditioningScope::LaneBitmask(mask),
+        };
+        out.push(
+            AdapterHookSpec::new_bypass(PathBuf::from(d.path), d.strength_model)
+                .with_keyframes(kfg)
+                .with_scope(scope),
+        );
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize, Default)]
+struct FfiWindowPlanSpec {
+    #[serde(default)]
+    temporal: Option<FfiWindowMeta>,
+    #[serde(default)]
+    sequential_steps: usize,
+    #[serde(default)]
+    sequential_carry: usize,
+    #[serde(default)]
+    retain_indices: Vec<usize>,
+    #[serde(default)]
+    tile_h: usize,
+    #[serde(default)]
+    tile_w: usize,
+    #[serde(default)]
+    overlap_h: usize,
+    #[serde(default)]
+    overlap_w: usize,
+    #[serde(default)]
+    wrap_h: bool,
+    #[serde(default)]
+    wrap_w: bool,
+    #[serde(default = "default_pyramid_str")]
+    spatial_fuse_method: String,
+}
+
+fn parse_ffi_window_plan(json_cstr: *const c_char) -> Result<Vec<WindowPlanLayer>> {
+    let js = unsafe { cstr_to_str(json_cstr)? };
+    if js.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let spec: FfiWindowPlanSpec = serde_json::from_str(js).context("Invalid window plan JSON")?;
+    let mut layers = Vec::new();
+    if let Some(ref tm) = spec.temporal {
+        layers.push(WindowPlanLayer::Temporal {
+            config: tm.to_config()?,
+            warmup: SequentialWarmupConfig {
+                sequential_steps: spec.sequential_steps,
+                sequential_carry: spec.sequential_carry,
+            },
+            retain_indices: spec.retain_indices,
+        });
+    }
+    if spec.tile_h > 0 || spec.tile_w > 0 {
+        layers.push(WindowPlanLayer::Spatial2D {
+            tile_h: spec.tile_h,
+            tile_w: spec.tile_w,
+            overlap_h: spec.overlap_h,
+            overlap_w: spec.overlap_w,
+            wrap_h: spec.wrap_h,
+            wrap_w: spec.wrap_w,
+            fuse_method: ContextFuseKind::from_name(&spec.spatial_fuse_method)?,
+        });
+    }
+    Ok(layers)
+}
+
 unsafe fn read_buf_opt(
     idx: isize,
     buf_ptrs: *const *const f32,
@@ -346,6 +471,14 @@ pub unsafe extern "C" fn dk_backend_peak_vram_bytes(h: *const DkBackendHandle) -
         return 0;
     }
     (*h).backend.peak_vram_bytes()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_backend_allocated_vram_bytes(h: *const DkBackendHandle) -> usize {
+    if h.is_null() {
+        return 0;
+    }
+    (*h).backend.allocated_vram_bytes()
 }
 
 #[no_mangle]
@@ -447,6 +580,31 @@ pub unsafe extern "C" fn dk_h3_engine_num_resident(h: *const DkH3EngineHandle) -
         return 0;
     }
     (*h).engine.num_resident_blocks()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_prehoist_sigmas(
+    h: *mut DkH3EngineHandle,
+    ts_ptr: *const f32,
+    ts_len: usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkH3EngineHandle");
+        }
+        if ts_ptr.is_null() || ts_len == 0 {
+            return Ok(());
+        }
+        let ts = std::slice::from_raw_parts(ts_ptr, ts_len);
+        (*h).engine.prehoist_timesteps(ts)
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
 }
 
 #[no_mangle]
@@ -1723,3 +1881,304 @@ pub unsafe extern "C" fn dk_wan_forward_device(
         }
     }
 }
+
+// ============================================================================
+// Unified Zero-Recalc Scheduled Adapter Hooks, N-D Window Plans & Stage Parking
+// ============================================================================
+
+macro_rules! impl_common_hooks_and_park_ffi {
+    (
+        $handle_ty:ty,
+        $fn_attach:ident,
+        $fn_clear:ident,
+        $fn_reset:ident,
+        $fn_update_step:ident,
+        $fn_set_explicit:ident,
+        $fn_mapped_bytes:ident,
+        $fn_is_parked:ident,
+        $fn_park:ident,
+        $fn_resume:ident
+    ) => {
+        #[no_mangle]
+        pub unsafe extern "C" fn $fn_attach(
+            h: *mut $handle_ty,
+            hooks_json: *const c_char,
+            out_matched_sites: *mut usize,
+        ) -> i32 {
+            let res = (|| -> Result<()> {
+                if h.is_null() {
+                    bail!("Null engine handle");
+                }
+                let specs = parse_ffi_adapter_hooks(hooks_json)?;
+                let matched = (*h).engine.attach_adapter_hooks(specs)?;
+                if !out_matched_sites.is_null() {
+                    *out_matched_sites = matched;
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => 0,
+                Err(e) => {
+                    set_err(&e);
+                    -1
+                }
+            }
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn $fn_clear(h: *mut $handle_ty) {
+            if !h.is_null() {
+                (*h).engine.clear_adapter_hooks();
+            }
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn $fn_reset(h: *mut $handle_ty) {
+            if !h.is_null() {
+                (*h).engine.reset_hook_schedules();
+            }
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn $fn_update_step(
+            h: *mut $handle_ty,
+            curr_sigma: f32,
+            max_sigma: f32,
+            b_lanes: usize,
+            lane_mults_ptr: *const f32,
+            lane_mults_len: usize,
+            out_bitmask: *mut u64,
+        ) -> i32 {
+            let res = (|| -> Result<()> {
+                if h.is_null() {
+                    bail!("Null engine handle");
+                }
+                let ov = if !lane_mults_ptr.is_null() && lane_mults_len > 0 {
+                    Some(std::slice::from_raw_parts(lane_mults_ptr, lane_mults_len))
+                } else {
+                    None
+                };
+                let mask = (*h)
+                    .engine
+                    .update_hook_step_scales(curr_sigma, max_sigma, b_lanes, ov)?;
+                if !out_bitmask.is_null() {
+                    *out_bitmask = mask;
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => 0,
+                Err(e) => {
+                    set_err(&e);
+                    -1
+                }
+            }
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn $fn_set_explicit(
+            h: *mut $handle_ty,
+            strengths_ptr: *const f32,
+            strengths_len: usize,
+            b_lanes: usize,
+            lane_mults_ptr: *const f32,
+            lane_mults_len: usize,
+            out_bitmask: *mut u64,
+        ) -> i32 {
+            let res = (|| -> Result<()> {
+                if h.is_null() {
+                    bail!("Null engine handle");
+                }
+                let strengths = if !strengths_ptr.is_null() && strengths_len > 0 {
+                    std::slice::from_raw_parts(strengths_ptr, strengths_len)
+                } else {
+                    &[]
+                };
+                let ov = if !lane_mults_ptr.is_null() && lane_mults_len > 0 {
+                    Some(std::slice::from_raw_parts(lane_mults_ptr, lane_mults_len))
+                } else {
+                    None
+                };
+                let mask = (*h)
+                    .engine
+                    .set_explicit_hook_strengths(strengths, b_lanes, ov)?;
+                if !out_bitmask.is_null() {
+                    *out_bitmask = mask;
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => 0,
+                Err(e) => {
+                    set_err(&e);
+                    -1
+                }
+            }
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn $fn_mapped_bytes(h: *const $handle_ty) -> usize {
+            if h.is_null() {
+                return 0;
+            }
+            (*h).engine.mapped_vmm_bytes()
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn $fn_is_parked(h: *const $handle_ty) -> i32 {
+            if h.is_null() {
+                return 0;
+            }
+            i32::from((*h).engine.is_parked())
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn $fn_park(
+            h: *mut $handle_ty,
+            out_freed_bytes: *mut usize,
+        ) -> i32 {
+            let res = (|| -> Result<()> {
+                if h.is_null() {
+                    bail!("Null engine handle");
+                }
+                let freed = (*h).engine.park_to_host()?;
+                if !out_freed_bytes.is_null() {
+                    *out_freed_bytes = freed;
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => 0,
+                Err(e) => {
+                    set_err(&e);
+                    -1
+                }
+            }
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn $fn_resume(
+            h: *mut $handle_ty,
+            headroom_bytes: usize,
+            out_mapped_bytes: *mut usize,
+        ) -> i32 {
+            let res = (|| -> Result<()> {
+                if h.is_null() {
+                    bail!("Null engine handle");
+                }
+                let mapped = (*h).engine.resume_on_gpu(headroom_bytes)?;
+                if !out_mapped_bytes.is_null() {
+                    *out_mapped_bytes = mapped;
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => 0,
+                Err(e) => {
+                    set_err(&e);
+                    -1
+                }
+            }
+        }
+    };
+}
+
+macro_rules! impl_window_plan_ffi {
+    ($handle_ty:ty, $fn_set_plan:ident, $fn_clear_plan:ident) => {
+        #[no_mangle]
+        pub unsafe extern "C" fn $fn_set_plan(
+            h: *mut $handle_ty,
+            plan_json: *const c_char,
+        ) -> i32 {
+            let res = (|| -> Result<()> {
+                if h.is_null() {
+                    bail!("Null engine handle");
+                }
+                let layers = parse_ffi_window_plan(plan_json)?;
+                (*h).engine.set_window_plan_layers(layers);
+                Ok(())
+            })();
+            match res {
+                Ok(()) => 0,
+                Err(e) => {
+                    set_err(&e);
+                    -1
+                }
+            }
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn $fn_clear_plan(h: *mut $handle_ty) {
+            if !h.is_null() {
+                (*h).engine.clear_window_plan();
+            }
+        }
+    };
+}
+
+impl_common_hooks_and_park_ffi!(
+    DkH3EngineHandle,
+    dk_h3_attach_adapter_hooks,
+    dk_h3_clear_adapter_hooks,
+    dk_h3_reset_hook_schedules,
+    dk_h3_update_hook_step_scales,
+    dk_h3_set_explicit_hook_strengths,
+    dk_h3_mapped_vmm_bytes,
+    dk_h3_is_parked,
+    dk_h3_park_to_host,
+    dk_h3_resume_on_gpu
+);
+
+impl_common_hooks_and_park_ffi!(
+    DkUnetEngineHandle,
+    dk_unet_attach_adapter_hooks,
+    dk_unet_clear_adapter_hooks,
+    dk_unet_reset_hook_schedules,
+    dk_unet_update_hook_step_scales,
+    dk_unet_set_explicit_hook_strengths,
+    dk_unet_mapped_vmm_bytes,
+    dk_unet_is_parked,
+    dk_unet_park_to_host,
+    dk_unet_resume_on_gpu
+);
+impl_window_plan_ffi!(
+    DkUnetEngineHandle,
+    dk_unet_set_window_plan,
+    dk_unet_clear_window_plan
+);
+
+impl_common_hooks_and_park_ffi!(
+    DkFluxEngineHandle,
+    dk_flux_attach_adapter_hooks,
+    dk_flux_clear_adapter_hooks,
+    dk_flux_reset_hook_schedules,
+    dk_flux_update_hook_step_scales,
+    dk_flux_set_explicit_hook_strengths,
+    dk_flux_mapped_vmm_bytes,
+    dk_flux_is_parked,
+    dk_flux_park_to_host,
+    dk_flux_resume_on_gpu
+);
+impl_window_plan_ffi!(
+    DkFluxEngineHandle,
+    dk_flux_set_window_plan,
+    dk_flux_clear_window_plan
+);
+
+impl_common_hooks_and_park_ffi!(
+    DkWanEngineHandle,
+    dk_wan_attach_adapter_hooks,
+    dk_wan_clear_adapter_hooks,
+    dk_wan_reset_hook_schedules,
+    dk_wan_update_hook_step_scales,
+    dk_wan_set_explicit_hook_strengths,
+    dk_wan_mapped_vmm_bytes,
+    dk_wan_is_parked,
+    dk_wan_park_to_host,
+    dk_wan_resume_on_gpu
+);
+impl_window_plan_ffi!(
+    DkWanEngineHandle,
+    dk_wan_set_window_plan,
+    dk_wan_clear_window_plan
+);

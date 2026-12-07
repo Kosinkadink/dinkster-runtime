@@ -476,12 +476,72 @@ impl SafetensorsFile {
 pub struct LoraPair<'a> {
     pub lora_a_bytes: &'a [u8],
     pub lora_a_dtype: DType,
+    pub lora_a_shape: Vec<usize>,
     pub lora_b_bytes: &'a [u8],
     pub lora_b_dtype: DType,
+    pub lora_b_shape: Vec<usize>,
     pub rank: usize,
     pub in_features: usize,
     pub out_features: usize,
+    pub alpha: f32,
     pub scale: f32, // strength * (alpha / rank)
+}
+
+fn decode_any_float_to_f32(bytes: &[u8], dtype: DType) -> Result<Vec<f32>> {
+    match dtype {
+        DType::F32 => Ok(bytemuck::cast_slice::<u8, f32>(bytes).to_vec()),
+        DType::BF16 => {
+            let s: &[u16] = bytemuck::cast_slice(bytes);
+            Ok(s.iter().map(|&u| bf16::from_bits(u).to_f32()).collect())
+        }
+        DType::F16 => {
+            let s: &[u16] = bytemuck::cast_slice(bytes);
+            Ok(s.iter().map(|&u| f16::from_bits(u).to_f32()).collect())
+        }
+        other => bail!("Unsupported LoRA float dtype {other:?}"),
+    }
+}
+
+impl<'a> LoraPair<'a> {
+    /// Converts `(lora_A, lora_B)` to `(Vec<bf16> [rank, in_features], Vec<bf16> [out_features, rank])`
+    /// with `alpha / rank` folded into `lora_A` (so runtime dynamic hook scale is simply `strength * kf_mult`).
+    /// When `nhwc_conv_permute` is true and `lora_a_shape == [rank, c_in, kh, kw]` (`kh*kw > 1`),
+    /// permutes `lora_A` to `[rank, kh, kw, c_in]` to match `ConvUNetEngine`'s NHWC `im2col` column order!
+    pub fn to_bf16_ab_alpha_folded(&self, nhwc_conv_permute: bool) -> Result<(Vec<bf16>, Vec<bf16>)> {
+        let a_f32 = decode_any_float_to_f32(self.lora_a_bytes, self.lora_a_dtype)?;
+        let b_f32 = decode_any_float_to_f32(self.lora_b_bytes, self.lora_b_dtype)?;
+        let alpha_over_r = if self.rank > 0 {
+            self.alpha / (self.rank as f32)
+        } else {
+            1.0
+        };
+
+        let a_bf16 = if nhwc_conv_permute && self.lora_a_shape.len() == 4 && (self.lora_a_shape[2] * self.lora_a_shape[3]) > 1 {
+            let r = self.lora_a_shape[0];
+            let ci = self.lora_a_shape[1];
+            let k_area = self.lora_a_shape[2] * self.lora_a_shape[3];
+            let row_len = ci * k_area;
+            let mut out = vec![bf16::ZERO; r * row_len];
+            for ri in 0..r {
+                let src_r = &a_f32[ri * row_len..(ri + 1) * row_len];
+                let dst_r = &mut out[ri * row_len..(ri + 1) * row_len];
+                for c in 0..ci {
+                    for k in 0..k_area {
+                        dst_r[k * ci + c] = bf16::from_f32(src_r[c * k_area + k] * alpha_over_r);
+                    }
+                }
+            }
+            out
+        } else {
+            a_f32
+                .into_iter()
+                .map(|v| bf16::from_f32(v * alpha_over_r))
+                .collect()
+        };
+
+        let b_bf16: Vec<bf16> = b_f32.into_iter().map(bf16::from_f32).collect();
+        Ok((a_bf16, b_bf16))
+    }
 }
 
 pub struct LoraArchive {
@@ -497,54 +557,98 @@ impl LoraArchive {
         })
     }
 
-    /// Looks up a ComfyUI LoRA pair for `module_prefix` (tries `diffusion_model.<prefix>`, `model.diffusion_model.<prefix>`, and `<prefix>`).
-    pub fn get_pair(&self, module_prefix: &str) -> Result<Option<LoraPair<'_>>> {
-        let bare = module_prefix
-            .strip_prefix("model.diffusion_model.")
-            .or_else(|| module_prefix.strip_prefix("diffusion_model."))
-            .unwrap_or(module_prefix);
-        for cand in [
-            format!("diffusion_model.{bare}"),
-            format!("model.diffusion_model.{bare}"),
-            bare.to_string(),
-        ] {
-            let a_key = if self.st.contains(&format!("{cand}.lora_A.weight")) {
-                Some((
-                    format!("{cand}.lora_A.weight"),
-                    format!("{cand}.lora_B.weight"),
-                    format!("{cand}.alpha"),
-                ))
-            } else if self.st.contains(&format!("{cand}.lora_down.weight")) {
-                Some((
-                    format!("{cand}.lora_down.weight"),
-                    format!("{cand}.lora_up.weight"),
-                    format!("{cand}.alpha"),
-                ))
-            } else {
-                None
-            };
+    pub fn strength(&self) -> f32 {
+        self.strength
+    }
 
-            if let Some((ak, bk, alphak)) = a_key {
-                let am = self.st.meta(&ak)?;
-                let bm = self.st.meta(&bk)?;
-                let rank = am.shape[0];
-                let in_features = am.shape[1];
-                let out_features = bm.shape[0];
-                let alpha = if self.st.contains(&alphak) {
-                    self.st.read_f32_vec(&alphak)?[0]
+    /// Looks up a ComfyUI / Kohya / LyCORIS / Diffusers / XLabs LoRA pair for `module_prefix`
+    /// (supports `|`-separated aliases such as `"input_blocks.1.1.proj_in|down_blocks.0.attentions.0.proj_in"`).
+    pub fn get_pair(&self, module_prefix: &str) -> Result<Option<LoraPair<'_>>> {
+        for raw_alias in module_prefix.split('|') {
+            let alias = raw_alias.trim();
+            if alias.is_empty() {
+                continue;
+            }
+            let bare = alias
+                .strip_prefix("model.diffusion_model.")
+                .or_else(|| alias.strip_prefix("diffusion_model."))
+                .or_else(|| alias.strip_prefix("transformer."))
+                .unwrap_or(alias);
+            let under = bare.replace('.', "_");
+            let kohya = format!("lora_unet_{under}");
+            let lycoris = format!("lycoris_{under}");
+            for cand in [
+                format!("diffusion_model.{bare}"),
+                format!("model.diffusion_model.{bare}"),
+                format!("transformer.{bare}"),
+                format!("unet.{bare}"),
+                bare.to_string(),
+                kohya,
+                lycoris,
+            ] {
+                let a_key = if self.st.contains(&format!("{cand}.lora_A.weight")) {
+                    Some((
+                        format!("{cand}.lora_A.weight"),
+                        format!("{cand}.lora_B.weight"),
+                        format!("{cand}.alpha"),
+                    ))
+                } else if self.st.contains(&format!("{cand}.lora_down.weight")) {
+                    Some((
+                        format!("{cand}.lora_down.weight"),
+                        format!("{cand}.lora_up.weight"),
+                        format!("{cand}.alpha"),
+                    ))
+                } else if self.st.contains(&format!("{cand}.lora.down.weight")) {
+                    Some((
+                        format!("{cand}.lora.down.weight"),
+                        format!("{cand}.lora.up.weight"),
+                        format!("{cand}.alpha"),
+                    ))
+                } else if self.st.contains(&format!("{cand}.down.weight")) {
+                    Some((
+                        format!("{cand}.down.weight"),
+                        format!("{cand}.up.weight"),
+                        format!("{cand}.alpha"),
+                    ))
                 } else {
-                    rank as f32
+                    None
                 };
-                return Ok(Some(LoraPair {
-                    lora_a_bytes: self.st.bytes(&ak)?,
-                    lora_a_dtype: am.dtype,
-                    lora_b_bytes: self.st.bytes(&bk)?,
-                    lora_b_dtype: bm.dtype,
-                    rank,
-                    in_features,
-                    out_features,
-                    scale: self.strength * (alpha / rank as f32),
-                }));
+
+                if let Some((ak, bk, alphak)) = a_key {
+                    let am = self.st.meta(&ak)?;
+                    let bm = self.st.meta(&bk)?;
+                    if am.shape.len() < 2 || bm.shape.len() < 2 {
+                        continue;
+                    }
+                    // Ignore spatial `kh*kw > 1` on `lora_up` (LoCon conv-up) for linear bypass unless `1x1`
+                    if bm.shape.len() == 4 && (bm.shape[2] * bm.shape[3]) > 1 {
+                        continue;
+                    }
+                    let rank = am.shape[0];
+                    let in_features: usize = am.shape[1..].iter().product();
+                    let out_features = bm.shape[0];
+                    if bm.shape[1] != rank {
+                        continue;
+                    }
+                    let alpha = if self.st.contains(&alphak) {
+                        self.st.read_f32_vec(&alphak)?[0]
+                    } else {
+                        rank as f32
+                    };
+                    return Ok(Some(LoraPair {
+                        lora_a_bytes: self.st.bytes(&ak)?,
+                        lora_a_dtype: am.dtype,
+                        lora_a_shape: am.shape.clone(),
+                        lora_b_bytes: self.st.bytes(&bk)?,
+                        lora_b_dtype: bm.dtype,
+                        lora_b_shape: bm.shape.clone(),
+                        rank,
+                        in_features,
+                        out_features,
+                        alpha,
+                        scale: self.strength * (alpha / rank as f32),
+                    }));
+                }
             }
         }
         Ok(None)

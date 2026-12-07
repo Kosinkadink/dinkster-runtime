@@ -1,0 +1,19 @@
+{
+  "benchmark": "wan22_14b_scheduled_lightning_high_to_low_4step",
+  "comfy_wall_s": 20.2856,
+  "dinkster_wall_s": 0.6612,
+  "speedup_vs_comfy": 30.68,
+  "matched_hook_sites": 320,
+  "single_step_parity": {
+    "cosine_sim": 1.0,
+    "sqnr_db": 66.77,
+    "max_abs_diff": 0.132042,
+    "mean_abs_diff": 0.019186
+  },
+  "parity": {
+    "cosine_sim": 0.999953,
+    "sqnr_db": 40.23,
+    "max_abs_diff": 0.123652,
+    "mean_abs_diff": 0.016192
+  }
+}

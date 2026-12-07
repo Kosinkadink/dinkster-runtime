@@ -141,6 +141,7 @@ impl RuntimeOpts {
             step_cache,
             conditioning: Default::default(),
             context_windows,
+            sequential_warmup: Default::default(),
         })
     }
 

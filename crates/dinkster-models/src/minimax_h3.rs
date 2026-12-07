@@ -15,23 +15,32 @@ use anyhow::{bail, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
     ck_int8_sdpa_scratch_bytes, ck_int8_sdpa_strided, dk_cast_f32_to_bf16,
-    dk_h3_pack_audio_to_f32, dk_h3_patchify_video_to_f32, dk_h3_unpack_neg_audio_from_f32,
-    dk_h3_unpatchify_neg_video_from_f32, dk_qk_rms_rope_split_half_bf16,
-    dk_rms_adaln_segmented_bf16, dk_rms_norm_bf16, dk_silu_f32, flash_attn_bf16_checked,
-    has_cutlass_int8, launch_sol_attn, sol_attn_workspace_bytes, EpilogueMode, InputAct,
+    dk_gated_residual_segmented_bf16, dk_h3_pack_audio_to_f32, dk_h3_patchify_video_to_f32,
+    dk_h3_unpack_neg_audio_from_f32, dk_h3_unpatchify_neg_video_from_f32,
+    dk_qk_rms_rope_split_half_bf16, dk_rms_adaln_segmented_bf16, dk_rms_norm_bf16, dk_silu_f32,
+    dk_swiglu_bf16, flash_attn_bf16_checked, has_cutlass_int8, launch_sol_attn,
+    sol_attn_workspace_bytes, EpilogueMode, InputAct,
 };
 use dinkster_nn::{
-    exec_linear, pack_linear, pack_linear_to_vmm_at, prewarm_linear, prewarm_linear_exec,
+    adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc},
+    exec_linear,
+    orchestrator::{park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage},
+    pack_linear, pack_linear_to_vmm_at, prewarm_linear, prewarm_linear_exec,
     runtime_ext::{
         percent_to_sigma_shifted, AttentionConfig, ContextWindowConfig, ContextWindowScheduler,
         DenseAttentionKind, PreparedMultimodalWindow, SegmentKind, SequenceLayout, SequenceSegment,
         StepCacheConfig, StepCacheStats,
+    },
+    window_plan::{
+        Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, JointWindow,
+        SequentialWarmupConfig, WindowPlanLayer,
     },
     BlobBuilder, BlobSink, BlockStreamer, GpuLoraMerger, LinearScratch, LinearSpec, SliceBlobWriter,
 };
 use dinkster_safetensors::{LoraArchive, SafetensorsFile};
 use dinkster_samplers::{
     CFGGuider, DiffusionVelocityModel, LatentGeometry, SamplerKind, SecondaryStreamMapping,
+    SequentialWindowCarry, WindowedVelocityEvaluator,
 };
 use half::bf16;
 use rayon::prelude::*;
@@ -289,6 +298,8 @@ pub struct H3SampleOptions {
     pub step_cache: Option<StepCacheConfig>,
     pub conditioning: H3Conditioning,
     pub context_windows: Option<ContextWindowConfig>,
+    /// Upstream ComfyUI `CORE-761` (`4fecde5`) sequential window warmup + joint finish.
+    pub sequential_warmup: SequentialWarmupConfig,
 }
 
 pub struct DitSampleResult {
@@ -1101,6 +1112,11 @@ struct DitBlockSpec {
     fc2: LinearSpec,
 }
 
+#[inline]
+fn adaln_t_key(t: f32) -> u32 {
+    (t.clamp(-1.0, 2.0) * 1_000_000.0).round() as i32 as u32
+}
+
 enum AdalnBackend {
     /// Curve-pruned checkpoints (`adaln_t_table` [1025, 8]): ~154 MiB in host RAM, evaluates ANY `unique_t` in <1.5 ms!
     Curve {
@@ -1159,10 +1175,10 @@ impl AdalnBackend {
         let mut missing: Vec<f32> = t_vals
             .iter()
             .copied()
-            .filter(|t| !cache.contains_key(&t.to_bits()))
+            .filter(|&t| !cache.contains_key(&adaln_t_key(t)))
             .collect();
-        missing.sort_by(|a, b| a.total_cmp(b));
-        missing.dedup_by(|a, b| a.to_bits() == b.to_bits());
+        missing.sort_by(|a, b| adaln_t_key(*a).cmp(&adaln_t_key(*b)));
+        missing.dedup_by(|a, b| adaln_t_key(*a) == adaln_t_key(*b));
         if missing.is_empty() {
             return Ok(());
         }
@@ -1346,7 +1362,7 @@ impl AdalnBackend {
 
         for (r, &tv) in missing.iter().enumerate() {
             let fvec = fraw[r * fout_dim..(r + 1) * fout_dim].to_vec();
-            cache.insert(tv.to_bits(), (std::mem::take(&mut per_row_blocks[r]), fvec));
+            cache.insert(adaln_t_key(tv), (std::mem::take(&mut per_row_blocks[r]), fvec));
         }
         Ok(())
     }
@@ -1439,7 +1455,7 @@ impl AdalnBackend {
                 let Self::Unpruned { cache, .. } = self else { unreachable!() };
                 let out_dim = 18 * HIDDEN_SIZE;
                 for (t_slot, &tv) in unique_t.iter().enumerate() {
-                    let (b_raw, f_raw) = &cache[&tv.to_bits()];
+                    let (b_raw, f_raw) = &cache[&adaln_t_key(tv)];
                     for bi in 0..NUM_LAYERS {
                         let dst_blk = &mut block_mods[bi * block_mod_stride..(bi + 1) * block_mod_stride];
                         let src_row = &b_raw[bi * out_dim..(bi + 1) * out_dim];
@@ -1718,6 +1734,7 @@ fn run_hoisted_token_refiner(
 struct WorkspaceLayout {
     cap_s_len: usize,
     max_t_slots: usize,
+    max_hook_rank: usize,
     mlp_tile_m: usize,
     off_h: usize,
     off_norm: usize,
@@ -1734,6 +1751,7 @@ struct WorkspaceLayout {
     off_ci32: usize,
     off_act: usize,
     off_io_f32: usize,
+    off_hook_mid: usize,
     max_embed_rows: usize,
     total_ws: usize,
 }
@@ -1744,9 +1762,11 @@ impl WorkspaceLayout {
         cap_s_len: usize,
         max_embed_rows: usize,
         max_t_slots: usize,
+        max_hook_rank: usize,
         attn_cfg: &AttentionConfig,
     ) -> Self {
         let align = |x: usize| (x + 255) & !255;
+        let hook_rank = max_hook_rank.max(64);
         let budget_gib = backend.vram_budget_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
         let mlp_tile_m = if budget_gib >= 11.0 {
             cap_s_len
@@ -1794,11 +1814,13 @@ impl WorkspaceLayout {
                 + 4096,
         );
         let io_f32_bytes = (max_embed_rows * HIDDEN_SIZE * 4).max(max_embed_rows * VIDEO_PATCH_DIM * 4);
-        let total_ws = align(off_io_f32 + io_f32_bytes + (max_embed_rows * VIDEO_PATCH_DIM * 4));
+        let off_hook_mid = align(off_io_f32 + io_f32_bytes + (max_embed_rows * VIDEO_PATCH_DIM * 4));
+        let total_ws = align(off_hook_mid + cap_s_len * hook_rank * 2);
 
         Self {
             cap_s_len,
             max_t_slots,
+            max_hook_rank: hook_rank,
             mlp_tile_m,
             off_h,
             off_norm,
@@ -1815,6 +1837,7 @@ impl WorkspaceLayout {
             off_ci32,
             off_act,
             off_io_f32,
+            off_hook_mid,
             max_embed_rows,
             total_ws,
         }
@@ -1924,6 +1947,8 @@ pub struct MiniMaxH3Model {
     inv_freq: Vec<f32>,
     adaln: AdalnBackend,
     head_gpu: VmmAllocation,
+    head_mirror: Option<(PinnedHostBuffer, usize)>,
+    parked: bool,
     v_patch_spec: LinearSpec,
     a_patch_spec: LinearSpec,
     final_norm_off: usize,
@@ -1931,6 +1956,9 @@ pub struct MiniMaxH3Model {
     a_out_spec: LinearSpec,
     specs: Vec<DitBlockSpec>,
     streamer: BlockStreamer,
+    hook_targets: Vec<LayerTargetDesc>,
+    hook_rt: Option<AdapterHookRuntime>,
+    active_sample_max_sigma: Option<f32>,
     ws: VmmAllocation,
     wsl: WorkspaceLayout,
     win_storage: Option<WindowStateStorage>,
@@ -2022,6 +2050,7 @@ impl MiniMaxH3Model {
             init_cap_s_len.max(1024),
             init_max_embed_rows.max(1024),
             init_max_t_slots.max(4),
+            256,
             attn_cfg,
         );
         let ws = VmmAllocation::alloc(backend, wsl.total_ws)?;
@@ -2156,6 +2185,38 @@ impl MiniMaxH3Model {
             .context("Failed to stream-build MiniMax H3 DiT blocks")?
         };
 
+        let mut hook_targets = Vec::with_capacity(NUM_LAYERS * 4);
+        for bi in 0..NUM_LAYERS {
+            hook_targets.push(LayerTargetDesc::single(
+                format!("blk.{bi}.qkv_proj"),
+                format!("blocks.{bi}.attn.qkv_proj"),
+                HIDDEN_SIZE,
+                QKV_DIM,
+                false,
+            ));
+            hook_targets.push(LayerTargetDesc::single(
+                format!("blk.{bi}.out_proj"),
+                format!("blocks.{bi}.attn.out_proj"),
+                ATTN_INNER,
+                HIDDEN_SIZE,
+                false,
+            ));
+            hook_targets.push(LayerTargetDesc::single(
+                format!("blk.{bi}.fc1"),
+                format!("blocks.{bi}.mlp.fc1"),
+                HIDDEN_SIZE,
+                FFN_FC1_OUT,
+                false,
+            ));
+            hook_targets.push(LayerTargetDesc::single(
+                format!("blk.{bi}.fc2"),
+                format!("blocks.{bi}.mlp.fc2"),
+                FFN_HIDDEN,
+                HIDDEN_SIZE,
+                false,
+            ));
+        }
+
         let ext_in_ev = GpuEvent::new()?;
         let ext_out_ev = GpuEvent::new()?;
 
@@ -2170,6 +2231,8 @@ impl MiniMaxH3Model {
             inv_freq,
             adaln,
             head_gpu,
+            head_mirror: None,
+            parked: false,
             v_patch_spec,
             a_patch_spec,
             final_norm_off,
@@ -2177,6 +2240,9 @@ impl MiniMaxH3Model {
             a_out_spec,
             specs,
             streamer,
+            hook_targets,
+            hook_rt: None,
+            active_sample_max_sigma: None,
             ws,
             wsl,
             win_storage: None,
@@ -2197,6 +2263,88 @@ impl MiniMaxH3Model {
         self.load_s
     }
 
+    pub fn mapped_vmm_bytes(&self) -> usize {
+        let win_bytes = match &self.win_storage {
+            Some(WindowStateStorage::Vmm { buf, .. }) => buf.mapped_bytes(),
+            _ => 0,
+        };
+        let hook_bytes = self
+            .hook_rt
+            .as_ref()
+            .map(|h| h.exact_footprint(0).fixed_resident_bytes)
+            .unwrap_or(0);
+        self.head_gpu.mapped_bytes()
+            + self.streamer.mapped_vmm_bytes()
+            + self.ws.mapped_bytes()
+            + win_bytes
+            + hook_bytes
+    }
+
+    pub fn exact_footprint(&self, scratch_override_bytes: Option<usize>) -> ExactFootprint {
+        let hook_bytes = self
+            .hook_rt
+            .as_ref()
+            .map(|h| h.exact_footprint(0).fixed_resident_bytes)
+            .unwrap_or(0);
+        ExactFootprint::new(
+            "minimax_h3_engine",
+            self.head_gpu.len_bytes() + hook_bytes,
+            scratch_override_bytes.unwrap_or(self.wsl.total_ws),
+            self.streamer.block_caps_bytes().to_vec(),
+        )
+    }
+
+    /// Compiles and attaches zero-recalc dynamic/scheduled/conditioning-scoped LoRA hooks (`AdapterHookRuntime`).
+    pub fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.streamer.invalidate_graphs();
+        self.hook_rt = AdapterHookRuntime::compile(&self.backend, hooks, &self.hook_targets)?;
+        Ok(self
+            .hook_rt
+            .as_ref()
+            .map(|h| h.num_matched_sites())
+            .unwrap_or(0))
+    }
+
+    pub fn clear_adapter_hooks(&mut self) {
+        if self.hook_rt.is_some() {
+            self.hook_rt = None;
+            self.streamer.invalidate_graphs();
+        }
+    }
+
+    pub fn update_hook_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        if let Some(ref mut rt) = self.hook_rt {
+            rt.update_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
+        } else {
+            Ok(0)
+        }
+    }
+
+    pub fn set_explicit_hook_strengths(
+        &mut self,
+        strengths: &[f32],
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        if let Some(ref mut rt) = self.hook_rt {
+            rt.set_explicit_strengths(strengths, b_lanes, lane_mult_overrides)
+        } else {
+            Ok(0)
+        }
+    }
+
+    pub fn reset_hook_schedules(&mut self) {
+        if let Some(ref mut rt) = self.hook_rt {
+            rt.reset_schedules();
+        }
+    }
+
     /// Runs `condition_proj + token_refiner` on raw `[text_len, 5120]` Qwen3-VL embeddings, returning `[text_len, 5376]` BF16 bytes.
     pub fn refine_text_embeds(&self, qwen_hidden: &[f32], text_len: usize) -> Result<Vec<u8>> {
         refine_minimax_h3_text_embeds(
@@ -2209,6 +2357,36 @@ impl MiniMaxH3Model {
         )
     }
 
+    /// Batch-prehoists all trajectory `t_vals` (`[0, 1]` sigmas + `0.0` held-frame mask) in a single pass.
+    /// Automatically parks/resumes via `ParkableStage` if an unpruned checkpoint needs transient VMM under a tight budget!
+    pub fn prehoist_timesteps(&mut self, t_vals: &[f32]) -> Result<()> {
+        if t_vals.is_empty() || !matches!(self.adaln, AdalnBackend::Unpruned { .. }) {
+            return Ok(());
+        }
+        let need_repack = match &self.adaln {
+            AdalnBackend::Unpruned { cache, .. } => {
+                t_vals.iter().any(|&t| !cache.contains_key(&adaln_t_key(t)))
+            }
+            _ => false,
+        };
+        if !need_repack {
+            return Ok(());
+        }
+        let avail = self
+            .backend
+            .vram_budget_bytes()
+            .saturating_sub(self.backend.allocated_vram_bytes());
+        let temp_park = !self.parked && avail < (1280 << 20);
+        if temp_park {
+            self.park_to_host()?;
+        }
+        let res = self.adaln.prehoist(&self.backend, t_vals);
+        if temp_park {
+            self.resume_on_gpu(0)?;
+        }
+        res
+    }
+
     fn ensure_workspace_capacity(
         &mut self,
         s_len: usize,
@@ -2216,9 +2394,16 @@ impl MiniMaxH3Model {
         t_slots: usize,
         attn_cfg: &AttentionConfig,
     ) -> Result<()> {
-        if s_len <= self.wsl.cap_s_len
+        let req_hook_rank = self
+            .hook_rt
+            .as_ref()
+            .map(|h| h.max_rank_sum())
+            .unwrap_or(64);
+        if !self.ws.is_unmapped()
+            && s_len <= self.wsl.cap_s_len
             && embed_rows <= self.wsl.max_embed_rows
             && t_slots <= self.wsl.max_t_slots
+            && req_hook_rank <= self.wsl.max_hook_rank
         {
             return Ok(());
         }
@@ -2226,12 +2411,13 @@ impl MiniMaxH3Model {
         self.streamer.invalidate_graphs();
         self.prewarmed_s_lens.clear();
         self.cached_rope_uploaded_key = None;
-        let new_s = s_len.max(self.wsl.cap_s_len);
-        let new_e = embed_rows.max(self.wsl.max_embed_rows);
-        let new_t = t_slots.max(self.wsl.max_t_slots);
-        let new_wsl = WorkspaceLayout::plan(&self.backend, new_s, new_e, new_t, attn_cfg);
-        // Drop old `ws` BEFORE allocating larger `ws` so VMM never spikes!
-        self.ws = VmmAllocation::alloc(&self.backend, 256)?;
+        let new_s = s_len.max(self.wsl.cap_s_len).max(1024);
+        let new_e = embed_rows.max(self.wsl.max_embed_rows).max(1024);
+        let new_t = t_slots.max(self.wsl.max_t_slots).max(4);
+        let new_hr = req_hook_rank.max(self.wsl.max_hook_rank).max(256);
+        let new_wsl = WorkspaceLayout::plan(&self.backend, new_s, new_e, new_t, new_hr, attn_cfg);
+        // Unmap old `ws` BEFORE allocating larger `ws` so VMM never spikes!
+        let _ = self.ws.unmap();
         self.ws = VmmAllocation::alloc(&self.backend, new_wsl.total_ws)?;
         self.wsl = new_wsl;
         Ok(())
@@ -2502,6 +2688,7 @@ impl MiniMaxH3Model {
         specs: &[DitBlockSpec],
         wsl: &WorkspaceLayout,
         ws: &VmmAllocation,
+        hook_rt: Option<&AdapterHookRuntime>,
         bi: usize,
         blob_ptr: *const c_void,
         be: &CudaBackend,
@@ -2524,6 +2711,8 @@ impl MiniMaxH3Model {
         let norm_ptr = ws.ptr_offset(wsl.off_norm);
         let qkv_ptr = ws.ptr_offset(wsl.off_qkv);
         let attn_ptr = ws.ptr_offset(wsl.off_attn);
+        let hook_mid_ptr = ws.ptr_offset(wsl.off_hook_mid);
+        let site_base = bi * 4;
         let scratch = LinearScratch {
             q_act_i8: ws.ptr_offset(wsl.off_qi8) as *mut i8,
             row_scales: ws.ptr_offset(wsl.off_rsc) as *mut f32,
@@ -2572,6 +2761,18 @@ impl MiniMaxH3Model {
             qkv_ptr,
             &scratch,
         )?;
+        if let Some(rt) = hook_rt {
+            rt.exec_site_idx_bf16(
+                site_base,
+                norm_ptr,
+                qkv_ptr,
+                hook_mid_ptr,
+                1,
+                s_len,
+                std::ptr::null(),
+                false,
+            )?;
+        }
 
         let q_ptr = qkv_ptr;
         let k_ptr = (q_ptr as *mut u8).add(ATTN_INNER * 2) as *mut c_void;
@@ -2703,23 +2904,67 @@ impl MiniMaxH3Model {
             }
         }
 
-        exec_linear(
-            be,
-            &sp.out_proj,
-            blob_ptr,
-            attn_ptr,
-            s_len,
-            DType::BF16,
-            InputAct::None,
-            std::ptr::null(),
-            0.0,
-            EpilogueMode::SegmentedGate,
-            h_ptr,
-            gate_msa,
-            seg_ptr,
-            h_ptr,
-            &scratch,
-        )?;
+        let out_proj_hooked = hook_rt
+            .map(|rt| rt.has_active_site_idx(site_base + 1))
+            .unwrap_or(false);
+        if out_proj_hooked {
+            exec_linear(
+                be,
+                &sp.out_proj,
+                blob_ptr,
+                attn_ptr,
+                s_len,
+                DType::BF16,
+                InputAct::None,
+                std::ptr::null(),
+                0.0,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                norm_ptr,
+                &scratch,
+            )?;
+            if let Some(rt) = hook_rt {
+                rt.exec_site_idx_bf16(
+                    site_base + 1,
+                    attn_ptr,
+                    norm_ptr,
+                    hook_mid_ptr,
+                    1,
+                    s_len,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
+            dk_gated_residual_segmented_bf16(
+                h_ptr,
+                norm_ptr,
+                gate_msa,
+                seg_ptr,
+                s_len as i64,
+                HIDDEN_SIZE as i64,
+                s_ptr,
+            );
+        } else {
+            exec_linear(
+                be,
+                &sp.out_proj,
+                blob_ptr,
+                attn_ptr,
+                s_len,
+                DType::BF16,
+                InputAct::None,
+                std::ptr::null(),
+                0.0,
+                EpilogueMode::SegmentedGate,
+                h_ptr,
+                gate_msa,
+                seg_ptr,
+                h_ptr,
+                &scratch,
+            )?;
+        }
 
         dk_rms_adaln_segmented_bf16(
             h_ptr,
@@ -2735,6 +2980,9 @@ impl MiniMaxH3Model {
             s_ptr,
         );
 
+        let fc2_hooked = hook_rt
+            .map(|rt| rt.has_active_site_idx(site_base + 3))
+            .unwrap_or(false);
         let mut row0 = 0usize;
         while row0 < s_len {
             let tm = (s_len - row0).min(wsl.mlp_tile_m);
@@ -2759,24 +3007,84 @@ impl MiniMaxH3Model {
                 qkv_ptr,
                 &scratch,
             )?;
+            if let Some(rt) = hook_rt {
+                rt.exec_site_idx_bf16(
+                    site_base + 2,
+                    norm_tile,
+                    qkv_ptr,
+                    hook_mid_ptr,
+                    1,
+                    tm,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
 
-            exec_linear(
-                be,
-                &sp.fc2,
-                blob_ptr,
-                qkv_ptr,
-                tm,
-                DType::BF16,
-                InputAct::SwiGlu,
-                std::ptr::null(),
-                0.0,
-                EpilogueMode::SegmentedGate,
-                h_tile,
-                gate_mlp,
-                seg_tile,
-                h_tile,
-                &scratch,
-            )?;
+            if fc2_hooked {
+                dk_swiglu_bf16(
+                    qkv_ptr,
+                    scratch.act_buf,
+                    tm as i64,
+                    FFN_HIDDEN as i64,
+                    s_ptr,
+                );
+                exec_linear(
+                    be,
+                    &sp.fc2,
+                    blob_ptr,
+                    scratch.act_buf,
+                    tm,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    0.0,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    attn_ptr,
+                    &scratch,
+                )?;
+                if let Some(rt) = hook_rt {
+                    rt.exec_site_idx_bf16(
+                        site_base + 3,
+                        scratch.act_buf,
+                        attn_ptr,
+                        hook_mid_ptr,
+                        1,
+                        tm,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
+                dk_gated_residual_segmented_bf16(
+                    h_tile,
+                    attn_ptr,
+                    gate_mlp,
+                    seg_tile,
+                    tm as i64,
+                    HIDDEN_SIZE as i64,
+                    s_ptr,
+                );
+            } else {
+                exec_linear(
+                    be,
+                    &sp.fc2,
+                    blob_ptr,
+                    qkv_ptr,
+                    tm,
+                    DType::BF16,
+                    InputAct::SwiGlu,
+                    std::ptr::null(),
+                    0.0,
+                    EpilogueMode::SegmentedGate,
+                    h_tile,
+                    gate_mlp,
+                    seg_tile,
+                    h_tile,
+                    &scratch,
+                )?;
+            }
 
             row0 += tm;
         }
@@ -3243,21 +3551,27 @@ impl MiniMaxH3Model {
             .map(|sol| sigma <= sol_sigma_start + 1e-6 && sigma >= sol_sigma_end - 1e-6 && seq_len >= sol.min_tokens)
             .unwrap_or(false);
         let num_mod_segs = 3 * unique_t.len();
+        let hook_mask = self
+            .hook_rt
+            .as_ref()
+            .map(|rt| rt.active_hook_bitmask())
+            .unwrap_or(0);
         let graph_sig = Some(
-            ((seq_len as u64) << 16)
-                | ((num_mod_segs as u64) << 2)
-                | u64::from(step_in_sol),
+            (((seq_len as u64) << 16) | ((num_mod_segs as u64) << 2) | u64::from(step_in_sol))
+                ^ hook_mask.wrapping_mul(0x517C_C1B7_2722_0A95),
         );
 
         let specs = &self.specs;
         let wsl = &self.wsl;
         let ws = &self.ws;
+        let hook_rt_ref = self.hook_rt.as_ref();
         let layout_ref = &self.cached_geo.as_ref().unwrap().1.layout;
         self.streamer.run_all(graph_sig, |bi, blob_ptr, be| unsafe {
             Self::exec_one_block_on_state(
                 specs,
                 wsl,
                 ws,
+                hook_rt_ref,
                 bi,
                 blob_ptr,
                 be,
@@ -3424,13 +3738,34 @@ impl MiniMaxH3Model {
             );
         }
 
-        let windows = ContextWindowScheduler::prepare_multimodal_windows(
-            cw_cfg,
-            vid_t,
+        let plan = CompositeWindowPlan::compile(
+            FamilyMediaDescriptor::minimax_h3_av(),
+            Canonical5DShape::bcthw(1, VIDEO_CHANNELS, vid_t, orig_h, orig_w),
             aud_t,
-            step_idx,
-            ContextWindowScheduler::map_h3_window_to_audio,
-        );
+            vec![WindowPlanLayer::Temporal {
+                config: cw_cfg.clone(),
+                warmup: SequentialWarmupConfig::default(),
+                retain_indices: Vec::new(),
+            }],
+        )?;
+        let joint_windows = plan.windows_for_step(step_idx)?;
+        let windows: Vec<PreparedMultimodalWindow> = joint_windows
+            .iter()
+            .map(|jw| {
+                let causal_anchor = if jw.t_skip_front > 0 {
+                    Some(jw.eval_t_indices[0])
+                } else {
+                    None
+                };
+                PreparedMultimodalWindow {
+                    video_indices: jw.t_indices.clone(),
+                    causal_anchor,
+                    eval_video_indices: jw.eval_t_indices.clone(),
+                    audio_indices: jw.secondary_t_indices.clone(),
+                    audio_overlap: 0,
+                }
+            })
+            .collect();
         let k_wins = windows.len();
         let text_len = token_tags.len();
         let sigma_v = sigma.max(1e-6);
@@ -3632,6 +3967,10 @@ impl MiniMaxH3Model {
         let specs = &self.specs;
         let wsl = &self.wsl;
         let ws = &self.ws;
+        let hook_rt_ref = self.hook_rt.as_ref();
+        let hook_mask = hook_rt_ref
+            .map(|rt| rt.active_hook_bitmask())
+            .unwrap_or(0);
 
         match win_storage.as_mut().unwrap() {
             WindowStateStorage::Vmm {
@@ -3655,6 +3994,7 @@ impl MiniMaxH3Model {
                             .unwrap_or(false);
                         let num_mod_segs = 3 * p.unique_t.len();
                         let sig = (base_addr.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                            ^ hook_mask.wrapping_mul(0x517C_C1B7_2722_0A95)
                             ^ ((wi as u64) << 40)
                             ^ ((p.geo.seq_len as u64) << 16)
                             ^ ((num_mod_segs as u64) << 2)
@@ -3671,6 +4011,7 @@ impl MiniMaxH3Model {
                         specs,
                         wsl,
                         ws,
+                        hook_rt_ref,
                         bi,
                         blob_ptr,
                         be,
@@ -3709,6 +4050,7 @@ impl MiniMaxH3Model {
                         specs,
                         wsl,
                         ws,
+                        hook_rt_ref,
                         bi,
                         blob_ptr,
                         be,
@@ -3765,40 +4107,12 @@ impl MiniMaxH3Model {
             win_a_outs.push(va);
         }
 
-        let v_refs: Vec<(&[usize], usize, &[f32])> = windows
-            .iter()
-            .zip(win_v_outs.iter())
-            .map(|(w, v)| {
-                (
-                    w.video_indices.as_slice(),
-                    usize::from(w.causal_anchor.is_some()),
-                    v.as_slice(),
-                )
-            })
-            .collect();
-        let fused_v = ContextWindowScheduler::fuse_5d_temporal(
-            cw_cfg.fuse_method,
-            VIDEO_CHANNELS,
-            vid_t,
-            hw,
-            cw_cfg.context_overlap,
-            &v_refs,
-        );
+        let v_refs: Vec<&[f32]> = win_v_outs.iter().map(|v| v.as_slice()).collect();
+        let fused_v = plan.fuse_cpu_f32(&joint_windows, &v_refs)?;
 
         let fused_a = if aud_t > 0 {
-            let aud_overlap = windows.first().map(|w| w.audio_overlap).unwrap_or(0);
-            let a_refs: Vec<(&[usize], &[f32])> = windows
-                .iter()
-                .zip(win_a_outs.iter())
-                .map(|(w, a)| (w.audio_indices.as_slice(), a.as_slice()))
-                .collect();
-            ContextWindowScheduler::fuse_4d_last(
-                cw_cfg.fuse_method,
-                AUDIO_CHANNELS * 2,
-                aud_t,
-                aud_overlap,
-                &a_refs,
-            )
+            let a_refs: Vec<&[f32]> = win_a_outs.iter().map(|a| a.as_slice()).collect();
+            plan.fuse_secondary_cpu_f32(AUDIO_CHANNELS * 2, &joint_windows, &a_refs)?
         } else {
             Vec::new()
         };
@@ -3822,6 +4136,12 @@ impl MiniMaxH3Model {
         sigmas: &[f32],
         options: &H3SampleOptions,
     ) -> Result<DitSampleResult> {
+        if let Some(ref mut rt) = self.hook_rt {
+            rt.initialize_schedules(|pct| percent_to_sigma_shifted(SHIFT_VIDEO as f64, pct as f64));
+            rt.reset_schedules();
+        }
+        self.active_sample_max_sigma = sigmas.first().copied();
+
         let cond = MiniMaxH3Cond {
             refined_text_bf16,
             token_tags,
@@ -3855,7 +4175,203 @@ impl MiniMaxH3Model {
             denoise_mask: options.conditioning.denoise_mask.as_deref(),
             secondary_denoise_mask: options.conditioning.audio_denoise_mask.as_deref(),
         };
-        let gres = guider.sample(self, &cond, None, noise_video, noise_audio, sigmas, &geo)?;
+
+        let run_core761_warmup = options.sequential_warmup.sequential_steps > 0
+            && options
+                .context_windows
+                .as_ref()
+                .map(|cw| ContextWindowScheduler::should_use_context(cw, vid_t))
+                .unwrap_or(false);
+
+        let gres_res = if run_core761_warmup {
+            let cw_cfg = options.context_windows.as_ref().unwrap();
+            let plan = CompositeWindowPlan::compile(
+                FamilyMediaDescriptor::minimax_h3_av(),
+                Canonical5DShape::bcthw(1, VIDEO_CHANNELS, vid_t, lat_h, lat_w),
+                aud_t,
+                vec![WindowPlanLayer::Temporal {
+                    config: cw_cfg.clone(),
+                    warmup: options.sequential_warmup,
+                    retain_indices: Vec::new(),
+                }],
+            )?;
+            struct H3WindowedEval<'m, 'c> {
+                model: &'m mut MiniMaxH3Model,
+                cond: &'c MiniMaxH3Cond<'c>,
+                cw_cfg: &'c ContextWindowConfig,
+            }
+            impl<'m, 'c> WindowedVelocityEvaluator for H3WindowedEval<'m, 'c> {
+                fn num_resident_blocks(&self) -> usize {
+                    self.model.num_resident_blocks()
+                }
+                fn load_seconds(&self) -> f64 {
+                    self.model.load_seconds()
+                }
+                fn has_negative_cond(&self) -> bool {
+                    false
+                }
+                fn forward_window_velocity(
+                    &mut self,
+                    x_win_primary: &[f32],
+                    x_win_secondary: &[f32],
+                    sigma: f32,
+                    step_idx: usize,
+                    _is_negative: bool,
+                    window: &JointWindow,
+                    warmup_carry: Option<&SequentialWindowCarry<'_>>,
+                ) -> Result<(Vec<f32>, Vec<f32>)> {
+                    if let Some(max_s) = self.model.active_sample_max_sigma {
+                        if step_idx == 0 {
+                            self.model.reset_hook_schedules();
+                        }
+                        let _ = self.model.update_hook_step_scales(sigma, max_s, 1, None)?;
+                    }
+                    let pw = PreparedMultimodalWindow {
+                        video_indices: window.t_indices.clone(),
+                        causal_anchor: if window.t_skip_front > 0 {
+                            Some(window.eval_t_indices[0])
+                        } else {
+                            None
+                        },
+                        eval_video_indices: window.eval_t_indices.clone(),
+                        audio_indices: window.secondary_t_indices.clone(),
+                        audio_overlap: 0,
+                    };
+                    let mut win_cond = crop_conditioning_for_window(
+                        self.cond.conditioning,
+                        &pw,
+                        self.cond.vid_t,
+                        self.cond.aud_t,
+                    );
+                    let sub_vt = window.eval_t_indices.len();
+                    let sub_at = window.secondary_t_indices.len();
+                    let mut eff_v = x_win_primary.to_vec();
+                    let mut eff_a = x_win_secondary.to_vec();
+
+                    if let Some(carry) = warmup_carry {
+                        // ComfyUI CORE-761 (`comfy/model_base.py:2424-2452`):
+                        // Held carry video frames inject `0.999 * clean_v + 0.001 * noise_v` with `denoise_mask = 0.0`,
+                        // and held carry audio frames inject `(sigma_v / sigma_a) * clean_a_unscaled` with `audio_denoise_mask = 0.0`!
+                        let hw = self.cond.lat_h * self.cond.lat_w;
+                        if let Some(pm) = carry.primary_mask_1d {
+                            for (ti, &m) in pm.iter().enumerate() {
+                                if m < 0.5 && ti < sub_vt {
+                                    for c in 0..VIDEO_CHANNELS {
+                                        let base = (c * sub_vt + ti) * hw;
+                                        for p in 0..hw {
+                                            eff_v[base + p] = VISUAL_COND_TIMESTEP
+                                                * carry.clean_primary[base + p]
+                                                + (1.0 - VISUAL_COND_TIMESTEP)
+                                                    * carry.noise_primary[base + p];
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(ref mut dm) = win_cond.denoise_mask {
+                                let mhw = win_cond.denoise_mask_h * win_cond.denoise_mask_w;
+                                for (ti, &m) in pm.iter().enumerate() {
+                                    if ti < sub_vt {
+                                        for p in 0..mhw {
+                                            dm[ti * mhw + p] *= m;
+                                        }
+                                    }
+                                }
+                            } else {
+                                win_cond.denoise_mask = Some(pm.to_vec());
+                                win_cond.denoise_mask_h = 1;
+                                win_cond.denoise_mask_w = 1;
+                            }
+                        }
+                        if let Some(sm) = carry.secondary_mask_1d {
+                            let s_v = sigma.max(1e-6);
+                            let s_a = time_shift_sigma(s_v, SHIFT_VIDEO, SHIFT_AUDIO).max(1e-6);
+                            // Note: `carry.clean_secondary` inside `sample_windowed` warmup is scaled by `AUDIO_SCALE`,
+                            // while `x_win_secondary` passed to `forward_window_velocity` is `audio_carried = x_a_scaled / AUDIO_SCALE`
+                            // wait: `sample_from_state` passes `audio_carried = x_a * (sigma_a / sigma_v)` into `DiffusionVelocityModel`!
+                            // Let's compute exact carried audio for `x_a_clean_unscaled = carry.clean_secondary / AUDIO_SCALE`:
+                            // In `MiniMaxH3Model._forward`, `audio_carried` is `x_audio_input` directly (not rescaled by `sigma_v/sigma_a`!),
+                            // so `x_audio_input = clean_audio_unscaled` when `audio_denoise_mask == 0`!
+                            let _ = s_a;
+                            for (ti, &m) in sm.iter().enumerate() {
+                                if m < 0.5 && ti < sub_at {
+                                    for ch in 0..(AUDIO_CHANNELS * 2) {
+                                        let idx = ch * sub_at + ti;
+                                        eff_a[idx] = carry.clean_secondary[idx] / AUDIO_SCALE;
+                                    }
+                                }
+                            }
+                            if let Some(ref mut adm) = win_cond.audio_denoise_mask {
+                                if adm.len() == 2 * sub_at {
+                                    for (ti, &m) in sm.iter().enumerate() {
+                                        adm[ti] *= m;
+                                        adm[sub_at + ti] *= m;
+                                    }
+                                } else if adm.len() == sub_at {
+                                    for (ti, &m) in sm.iter().enumerate() {
+                                        adm[ti] *= m;
+                                    }
+                                }
+                            } else {
+                                win_cond.audio_denoise_mask = Some(sm.to_vec());
+                            }
+                        }
+                    }
+
+                    self.model.forward_raw_velocity(
+                        self.cond.refined_text_bf16,
+                        self.cond.token_tags,
+                        &eff_v,
+                        &eff_a,
+                        sub_vt,
+                        self.cond.lat_h,
+                        self.cond.lat_w,
+                        sub_at,
+                        sigma,
+                        &win_cond,
+                        self.cond.attn,
+                    )
+                }
+
+                fn forward_joint_windows_override(
+                    &mut self,
+                    x_primary: &[f32],
+                    x_secondary: &[f32],
+                    sigma: f32,
+                    step_idx: usize,
+                    _is_negative: bool,
+                ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+                    if let Some(max_s) = self.model.active_sample_max_sigma {
+                        let _ = self.model.update_hook_step_scales(sigma, max_s, 1, None)?;
+                    }
+                    let res = self.model.forward_windowed_velocity(
+                        self.cond.refined_text_bf16,
+                        self.cond.token_tags,
+                        x_primary,
+                        x_secondary,
+                        self.cond.vid_t,
+                        self.cond.lat_h,
+                        self.cond.lat_w,
+                        self.cond.aud_t,
+                        sigma,
+                        step_idx,
+                        self.cond.conditioning,
+                        self.cw_cfg,
+                        self.cond.attn,
+                    )?;
+                    Ok(Some(res))
+                }
+            }
+            let mut weval = H3WindowedEval {
+                model: self,
+                cond: &cond,
+                cw_cfg,
+            };
+            guider.sample_windowed(&mut weval, &plan, noise_video, noise_audio, sigmas, &geo)
+        } else {
+            guider.sample(self, &cond, None, noise_video, noise_audio, sigmas, &geo)
+        };
+        self.active_sample_max_sigma = None;
+        let gres = gres_res?;
         let _ = dk_silu_f32;
         self.backend.sync_all()?;
 
@@ -3871,6 +4387,44 @@ impl MiniMaxH3Model {
             num_resident_blocks: gres.num_resident_blocks,
             cache_stats: gres.cache_stats,
         })
+    }
+}
+
+impl ParkableStage for MiniMaxH3Model {
+    fn stage_name(&self) -> &str {
+        "minimax_h3_engine"
+    }
+
+    fn is_parked(&self) -> bool {
+        self.parked
+    }
+
+    fn park_to_host(&mut self) -> Result<usize> {
+        if self.parked {
+            return Ok(0);
+        }
+        let mut freed = 0usize;
+        self.prewarmed_s_lens.clear();
+        self.cached_rope_uploaded_key = None;
+        if let Some(WindowStateStorage::Vmm { buf, .. }) = self.win_storage.take() {
+            freed += buf.mapped_bytes();
+        }
+        freed += self.ws.unmap();
+        freed += park_vmm_with_mirror(&self.backend, &mut self.head_gpu, &mut self.head_mirror)?;
+        freed += self.streamer.park_to_pinned_host()?;
+        self.parked = true;
+        Ok(freed)
+    }
+
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        if !self.parked {
+            return Ok(self.mapped_vmm_bytes());
+        }
+        let mut mapped = 0usize;
+        mapped += resume_vmm_from_mirror(&self.backend, &mut self.head_gpu, &self.head_mirror)?;
+        mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
+        self.parked = false;
+        Ok(mapped)
     }
 }
 
@@ -3893,6 +4447,9 @@ impl DiffusionVelocityModel for MiniMaxH3Model {
         step_idx: usize,
         cond: &Self::Cond<'_>,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if let Some(max_s) = self.active_sample_max_sigma {
+            let _ = self.update_hook_step_scales(sigma, max_s, 1, None)?;
+        }
         if let Some(cw_cfg) = cond.context_windows {
             self.forward_windowed_velocity(
                 cond.refined_text_bf16,

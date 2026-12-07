@@ -1,0 +1,18 @@
+{
+  "comfy_wall_s": 4.8015,
+  "dinkster_wall_s": 4.9791,
+  "speedup_vs_comfy": 0.96,
+  "resident_blocks": 50,
+  "video_parity": {
+    "cosine_sim": 0.982245,
+    "sqnr_db": 14.41,
+    "max_abs_diff": 2.674157,
+    "mean_abs_diff": 0.132961
+  },
+  "audio_parity": {
+    "cosine_sim": 0.995273,
+    "sqnr_db": 20.25,
+    "max_abs_diff": 0.201986,
+    "mean_abs_diff": 0.026796
+  }
+}

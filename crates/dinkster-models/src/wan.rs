@@ -9,9 +9,18 @@ use crate::flux::{build_comfy_embed_nd_2x2_f32, build_flux_timestep_embedding_bf
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
-    dk_add_inplace_bf16, dk_gated_residual_adaln_bf16, dk_gelu_exact_bf16,
-    dk_layernorm_adaln_bf16, dk_patchify_3d_to_bf16, dk_rms_rope_2x2_strided_bf16, dk_silu_bf16,
-    dk_unpatchify_3d_from_bf16, flash_attn_bf16_strided_out_checked, EpilogueMode, InputAct,
+    dk_add_inplace_bf16, dk_flux_mlp_act_strided_bf16, dk_gated_residual_adaln_bf16,
+    dk_gelu_exact_bf16, dk_layernorm_adaln_bf16, dk_patchify_3d_to_bf16,
+    dk_rms_rope_2x2_strided_bf16, dk_silu_bf16, dk_unpatchify_3d_from_bf16,
+    flash_attn_bf16_strided_out_checked, EpilogueMode, InputAct,
+};
+use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
+use dinkster_nn::orchestrator::{
+    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
+};
+use dinkster_nn::window_plan::{
+    Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
+    WindowPlanLayer,
 };
 use dinkster_nn::{
     exec_linear, pack_combined_linears, pack_linear, par_copy_bytes, BlobBuilder, BlobSink,
@@ -212,9 +221,36 @@ fn pack_wan_block(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct WanStemHookIds {
+    patch_emb: usize,
+    text_0: usize,
+    text_2: usize,
+    time_0: usize,
+    time_2: usize,
+    time_proj: usize,
+    head: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WanBlockHookIds {
+    self_qkv: usize,
+    self_o: usize,
+    cross_q: usize,
+    cross_k: usize,
+    cross_v: usize,
+    cross_k_img: Option<usize>,
+    cross_v_img: Option<usize>,
+    cross_o: usize,
+    ffn_0: usize,
+    ffn_2: usize,
+}
+
 pub struct WanEngine {
     backend: Arc<CudaBackend>,
     stem_head_vmm: VmmAllocation,
+    stem_head_mirror: Option<(PinnedHostBuffer, usize)>,
+    parked: bool,
     in_dim: usize,
     out_dim: usize,
     patch_size: (usize, usize, usize),
@@ -240,9 +276,22 @@ pub struct WanEngine {
     blocks: Vec<WanBlockSpec>,
     streamer: BlockStreamer,
 
-    // Cached 3D RoPE `[1, f_p * h_p * w_p, head_dim/2, 2, 2]`
+    hook_targets: Vec<LayerTargetDesc>,
+    stem_hook_ids: WanStemHookIds,
+    block_hook_ids: Vec<WanBlockHookIds>,
+    hook_rt: Option<AdapterHookRuntime>,
+
+    window_layers: Vec<WindowPlanLayer>,
+    window_ws: Option<GpuWindowMergeWorkspace>,
+    window_sub_vmm: Option<VmmAllocation>,
+    window_sub_cap: usize,
+    window_step_idx: usize,
+    window_last_t: Option<f32>,
+
+    // Cached 3D RoPE `[1, f_p * h_p * w_p, head_dim/2, 2, 2]` (growth-only capacity for stable CUgraph ptrs!)
     pe_vmm: Option<VmmAllocation>,
-    pe_grid: (usize, usize, usize),
+    pe_cap_bytes: usize,
+    pe_key: (usize, usize, usize, u32, u32),
 
     // Hoisted static `ctx_emb` (`text_embedding(context)`) + optional per-layer `(K_ctx, V_ctx)` when all resident!
     ctx_cache_vmm: Option<VmmAllocation>,
@@ -422,9 +471,160 @@ impl WanEngine {
             }
         }
 
+        let mut hook_targets = Vec::with_capacity(8 + num_layers * 10);
+        let mut push_single = |site: String, pfx: String, sp: &LinearSpec| -> usize {
+            let idx = hook_targets.len();
+            hook_targets.push(LayerTargetDesc::single(
+                site,
+                pfx,
+                sp.in_features,
+                sp.out_features,
+                false,
+            ));
+            idx
+        };
+        let stem_hook_ids = WanStemHookIds {
+            patch_emb: push_single("patch_emb".into(), "patch_embedding".into(), &patch_embedding),
+            text_0: push_single("text.0".into(), "text_embedding.0".into(), &text_emb_0),
+            text_2: push_single("text.2".into(), "text_embedding.2".into(), &text_emb_2),
+            time_0: push_single("time.0".into(), "time_embedding.0".into(), &time_emb_0),
+            time_2: push_single("time.2".into(), "time_embedding.2".into(), &time_emb_2),
+            time_proj: push_single("time.proj".into(), "time_projection.1".into(), &time_proj_1),
+            head: push_single("head".into(), "head.head".into(), &head_linear),
+        };
+        let mut block_hook_ids = Vec::with_capacity(num_layers);
+        for (li, blk) in blocks.iter().enumerate() {
+            let self_qkv = {
+                let idx = hook_targets.len();
+                hook_targets.push(LayerTargetDesc::fused_siblings(
+                    format!("blk.{li}.self_qkv"),
+                    vec![
+                        (format!("blocks.{li}.self_attn.q"), dim),
+                        (format!("blocks.{li}.self_attn.k"), dim),
+                        (format!("blocks.{li}.self_attn.v"), dim),
+                    ],
+                    dim,
+                ));
+                idx
+            };
+            let self_o = {
+                let idx = hook_targets.len();
+                hook_targets.push(LayerTargetDesc::single(
+                    format!("blk.{li}.self_o"),
+                    format!("blocks.{li}.self_attn.o"),
+                    blk.self_o.in_features,
+                    blk.self_o.out_features,
+                    false,
+                ));
+                idx
+            };
+            let cross_q = {
+                let idx = hook_targets.len();
+                hook_targets.push(LayerTargetDesc::single(
+                    format!("blk.{li}.cross_q"),
+                    format!("blocks.{li}.cross_attn.q"),
+                    blk.cross_q.in_features,
+                    blk.cross_q.out_features,
+                    false,
+                ));
+                idx
+            };
+            let cross_k = {
+                let idx = hook_targets.len();
+                hook_targets.push(LayerTargetDesc::single(
+                    format!("blk.{li}.cross_k"),
+                    format!("blocks.{li}.cross_attn.k"),
+                    blk.cross_k.in_features,
+                    blk.cross_k.out_features,
+                    false,
+                ));
+                idx
+            };
+            let cross_v = {
+                let idx = hook_targets.len();
+                hook_targets.push(LayerTargetDesc::single(
+                    format!("blk.{li}.cross_v"),
+                    format!("blocks.{li}.cross_attn.v"),
+                    blk.cross_v.in_features,
+                    blk.cross_v.out_features,
+                    false,
+                ));
+                idx
+            };
+            let cross_k_img = blk.cross_k_img.as_ref().map(|sp| {
+                let idx = hook_targets.len();
+                hook_targets.push(LayerTargetDesc::single(
+                    format!("blk.{li}.cross_k_img"),
+                    format!("blocks.{li}.cross_attn.k_img"),
+                    sp.in_features,
+                    sp.out_features,
+                    false,
+                ));
+                idx
+            });
+            let cross_v_img = blk.cross_v_img.as_ref().map(|sp| {
+                let idx = hook_targets.len();
+                hook_targets.push(LayerTargetDesc::single(
+                    format!("blk.{li}.cross_v_img"),
+                    format!("blocks.{li}.cross_attn.v_img"),
+                    sp.in_features,
+                    sp.out_features,
+                    false,
+                ));
+                idx
+            });
+            let cross_o = {
+                let idx = hook_targets.len();
+                hook_targets.push(LayerTargetDesc::single(
+                    format!("blk.{li}.cross_o"),
+                    format!("blocks.{li}.cross_attn.o"),
+                    blk.cross_o.in_features,
+                    blk.cross_o.out_features,
+                    false,
+                ));
+                idx
+            };
+            let ffn_0 = {
+                let idx = hook_targets.len();
+                hook_targets.push(LayerTargetDesc::single(
+                    format!("blk.{li}.ffn.0"),
+                    format!("blocks.{li}.ffn.0"),
+                    blk.ffn_0.in_features,
+                    blk.ffn_0.out_features,
+                    false,
+                ));
+                idx
+            };
+            let ffn_2 = {
+                let idx = hook_targets.len();
+                hook_targets.push(LayerTargetDesc::single(
+                    format!("blk.{li}.ffn.2"),
+                    format!("blocks.{li}.ffn.2"),
+                    blk.ffn_2.in_features,
+                    blk.ffn_2.out_features,
+                    false,
+                ));
+                idx
+            };
+            block_hook_ids.push(WanBlockHookIds {
+                self_qkv,
+                self_o,
+                cross_q,
+                cross_k,
+                cross_v,
+                cross_k_img,
+                cross_v_img,
+                cross_o,
+                ffn_0,
+                ffn_2,
+            });
+        }
+
         Ok(Self {
             backend: Arc::clone(backend),
             stem_head_vmm,
+            stem_head_mirror: None,
+            parked: false,
             in_dim,
             out_dim,
             patch_size,
@@ -447,8 +647,19 @@ impl WanEngine {
             head_linear,
             blocks,
             streamer,
+            hook_targets,
+            stem_hook_ids,
+            block_hook_ids,
+            hook_rt: None,
+            window_layers: Vec::new(),
+            window_ws: None,
+            window_sub_vmm: None,
+            window_sub_cap: 0,
+            window_step_idx: 0,
+            window_last_t: None,
             pe_vmm: None,
-            pe_grid: (0, 0, 0),
+            pe_cap_bytes: 0,
+            pe_key: (0, 0, 0, 0, 0),
             ctx_cache_vmm: None,
             ctx_cache_cap: 0,
             cached_ctx_fp: 0,
@@ -490,8 +701,160 @@ impl WanEngine {
         self.is_i2v
     }
 
-    fn ensure_pe_table(&mut self, f_p: usize, h_p: usize, w_p: usize) -> Result<*const f32> {
-        if self.pe_grid == (f_p, h_p, w_p) && self.pe_vmm.is_some() {
+    pub fn mapped_vmm_bytes(&self) -> usize {
+        self.stem_head_vmm.mapped_bytes()
+            + self.streamer.mapped_vmm_bytes()
+            + self.pe_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self
+                .ctx_cache_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
+            + self
+                .scratch_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
+            + self
+                .window_ws
+                .as_ref()
+                .map(|w| w.mapped_vmm_bytes())
+                .unwrap_or(0)
+            + self
+                .window_sub_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
+            + self
+                .hook_rt
+                .as_ref()
+                .map(|h| h.exact_footprint(0).fixed_resident_bytes)
+                .unwrap_or(0)
+    }
+
+    pub fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        if self.hook_rt.is_some() {
+            self.backend.sync_compute()?;
+        }
+        self.warmed_sigs.clear();
+        self.streamer.invalidate_graphs();
+        self.cached_ctx_fp = 0;
+        self.hook_rt = None;
+        self.hook_rt = AdapterHookRuntime::compile(&self.backend, hooks, &self.hook_targets)?;
+        Ok(self
+            .hook_rt
+            .as_ref()
+            .map(|h| h.num_matched_sites())
+            .unwrap_or(0))
+    }
+
+    pub fn clear_adapter_hooks(&mut self) {
+        if self.hook_rt.is_some() {
+            let _ = self.backend.sync_compute();
+            self.hook_rt = None;
+            self.cached_ctx_fp = 0;
+            self.warmed_sigs.clear();
+            self.streamer.invalidate_graphs();
+        }
+    }
+
+    pub fn update_hook_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        if let Some(ref mut rt) = self.hook_rt {
+            rt.update_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
+        } else {
+            Ok(0)
+        }
+    }
+
+    pub fn set_explicit_hook_strengths(
+        &mut self,
+        strengths: &[f32],
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        if let Some(ref mut rt) = self.hook_rt {
+            rt.set_explicit_strengths(strengths, b_lanes, lane_mult_overrides)
+        } else {
+            Ok(0)
+        }
+    }
+
+    pub fn reset_hook_schedules(&mut self) {
+        if let Some(ref mut rt) = self.hook_rt {
+            rt.reset_schedules();
+        }
+    }
+
+    pub fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>) {
+        self.window_layers = layers;
+        self.window_step_idx = 0;
+        self.window_last_t = None;
+    }
+
+    pub fn clear_window_plan(&mut self) {
+        if self.window_ws.is_some() || self.window_sub_vmm.is_some() {
+            let _ = self.backend.sync_compute();
+        }
+        self.window_layers.clear();
+        self.window_ws = None;
+        self.window_sub_vmm = None;
+        self.window_sub_cap = 0;
+        self.window_step_idx = 0;
+        self.window_last_t = None;
+    }
+
+    fn has_active_cross_kv_hooks(&self) -> bool {
+        let Some(ref rt) = self.hook_rt else {
+            return false;
+        };
+        if rt.active_hook_bitmask() == 0 {
+            return false;
+        }
+        if rt.has_active_site_idx(self.stem_hook_ids.text_0)
+            || rt.has_active_site_idx(self.stem_hook_ids.text_2)
+        {
+            return true;
+        }
+        for bh in &self.block_hook_ids {
+            if rt.has_active_site_idx(bh.cross_k)
+                || rt.has_active_site_idx(bh.cross_v)
+                || bh
+                    .cross_k_img
+                    .map(|i| rt.has_active_site_idx(i))
+                    .unwrap_or(false)
+                || bh
+                    .cross_v_img
+                    .map(|i| rt.has_active_site_idx(i))
+                    .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn ensure_pe_table(
+        &mut self,
+        f_p: usize,
+        h_p: usize,
+        w_p: usize,
+        y_patch_off: f32,
+        x_patch_off: f32,
+    ) -> Result<*const f32> {
+        let full_key = (
+            f_p,
+            h_p,
+            w_p,
+            y_patch_off.to_bits(),
+            x_patch_off.to_bits(),
+        );
+        if self.pe_key == full_key && self.pe_vmm.is_some() {
             return Ok(self.pe_vmm.as_ref().unwrap().as_ptr() as *const f32);
         }
         let d = self.head_dim;
@@ -502,25 +865,42 @@ impl WanEngine {
             for hp in 0..h_p {
                 for wp in 0..w_p {
                     ids.push(ft as f32);
-                    ids.push(hp as f32);
-                    ids.push(wp as f32);
+                    ids.push(y_patch_off + (hp as f32));
+                    ids.push(x_patch_off + (wp as f32));
                 }
             }
         }
         let pe_f32 = build_comfy_embed_nd_2x2_f32(&ids, num_tok, &axes_dim, 10000.0);
-        let vmm = VmmAllocation::alloc(&self.backend, pe_f32.len() * 4)?;
-        vmm.copy_from_host_async(0, bytemuck::cast_slice(&pe_f32), self.backend.compute_stream())?;
-        self.backend.sync_compute()?;
-        let ptr = vmm.as_ptr() as *const f32;
-        self.pe_vmm = Some(vmm);
-        self.pe_grid = (f_p, h_p, w_p);
+        let needed_bytes = (pe_f32.len() * 4).max(256);
+        if self.pe_cap_bytes < needed_bytes || self.pe_vmm.is_none() {
+            if self.pe_vmm.is_some() {
+                self.backend.sync_compute()?;
+            }
+            self.warmed_sigs.clear();
+            self.streamer.invalidate_graphs();
+            self.pe_vmm = None;
+            self.pe_vmm = Some(VmmAllocation::alloc(&self.backend, needed_bytes)?);
+            self.pe_cap_bytes = needed_bytes;
+        }
+        let vmm_ref = self.pe_vmm.as_ref().unwrap();
+        vmm_ref.copy_from_host_async(
+            0,
+            bytemuck::cast_slice(&pe_f32),
+            self.backend.compute_stream(),
+        )?;
+        let ptr = vmm_ref.as_ptr() as *const f32;
+        self.pe_key = full_key;
         Ok(ptr)
     }
 
     fn ensure_scratch(&mut self, needed: usize) -> Result<*mut u8> {
         let aligned = (needed + 4095) & !4095;
         if self.scratch_cap < aligned {
+            if self.scratch_vmm.is_some() {
+                self.backend.sync_compute()?;
+            }
             self.warmed_sigs.clear();
+            self.streamer.invalidate_graphs();
             self.scratch_vmm = None;
             let alloc = VmmAllocation::alloc(&self.backend, aligned)?;
             self.scratch_cap = aligned;
@@ -542,9 +922,21 @@ impl WanEngine {
         ctx_fp: u64,
         tmp_buf_a: *mut c_void,
         tmp_buf_b: *mut c_void,
+        hook_mid_ptr: *mut c_void,
         lscratch: &LinearScratch,
     ) -> Result<()> {
-        if self.cached_ctx_fp == ctx_fp
+        let active_cross_hooks = self.has_active_cross_kv_hooks();
+        let active_text_emb_hooks = self
+            .hook_rt
+            .as_ref()
+            .map(|rt| {
+                rt.has_active_site_idx(self.stem_hook_ids.text_0)
+                    || rt.has_active_site_idx(self.stem_hook_ids.text_2)
+            })
+            .unwrap_or(false);
+
+        if !active_cross_hooks
+            && self.cached_ctx_fp == ctx_fp
             && ctx_fp != 0
             && self.cached_b_ctx == b_ctx
             && self.cached_s_txt == s_txt
@@ -553,12 +945,34 @@ impl WanEngine {
         {
             return Ok(());
         }
+        // If only per-block `cross_k`/`cross_v` hooks are active (no `text_embedding` hooks) and `ctx_emb` is already cached,
+        // skip re-running `text_embedding` and simply disable `hoisted_all_kv` so `cross_k`/`cross_v` run dynamically per step!
+        if active_cross_hooks
+            && !active_text_emb_hooks
+            && self.cached_ctx_fp == ctx_fp
+            && ctx_fp != 0
+            && self.cached_b_ctx == b_ctx
+            && self.cached_s_txt == s_txt
+            && self.cached_s_clip == s_clip
+            && self.ctx_cache_vmm.is_some()
+        {
+            if self.hoisted_all_kv {
+                self.hoisted_all_kv = false;
+                self.warmed_sigs.clear();
+                self.streamer.invalidate_graphs();
+            }
+            return Ok(());
+        }
 
         let align = |v: usize| (v + 255) & !255;
         let d = self.dim;
         let txt_bytes = align(b_ctx * s_txt * d * 2);
         let clip_bytes = align(b_ctx * s_clip * d * 2);
-        let res_ptrs_opt = self.streamer.all_resident_ptrs();
+        let res_ptrs_opt = if active_cross_hooks {
+            None
+        } else {
+            self.streamer.all_resident_ptrs()
+        };
         let can_hoist_kv = res_ptrs_opt.is_some();
 
         let per_layer_kv_bytes = if can_hoist_kv {
@@ -568,7 +982,11 @@ impl WanEngine {
         };
         let total_needed = (txt_bytes + clip_bytes + self.num_layers * per_layer_kv_bytes).max(4096);
         if self.ctx_cache_cap < total_needed {
+            if self.ctx_cache_vmm.is_some() {
+                self.backend.sync_compute()?;
+            }
             self.warmed_sigs.clear();
+            self.streamer.invalidate_graphs();
             self.ctx_cache_vmm = None;
             self.ctx_cache_vmm = Some(VmmAllocation::alloc(&self.backend, total_needed)?);
             self.ctx_cache_cap = total_needed;
@@ -596,23 +1014,77 @@ impl WanEngine {
             tmp_buf_a,
             lscratch,
         )?;
-        exec_linear(
-            &self.backend,
-            &self.text_emb_2,
-            stem_base,
-            tmp_buf_a,
-            b_ctx * s_txt,
-            DType::BF16,
-            InputAct::GeluTanh,
-            std::ptr::null(),
-            1e-6,
-            EpilogueMode::None,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-            c_base as *mut c_void,
-            lscratch,
-        )?;
+        if let Some(ref rt) = self.hook_rt {
+            rt.exec_site_idx_bf16(
+                self.stem_hook_ids.text_0,
+                context_bf16_dev,
+                tmp_buf_a,
+                hook_mid_ptr,
+                b_ctx,
+                s_txt,
+                std::ptr::null(),
+                false,
+            )?;
+        }
+        if active_text_emb_hooks {
+            dk_flux_mlp_act_strided_bf16(
+                tmp_buf_a,
+                self.text_emb_0.out_features as i64,
+                tmp_buf_b,
+                self.text_emb_2.in_features as i64,
+                (b_ctx * s_txt) as i64,
+                self.text_emb_2.in_features as i32,
+                0,
+                stream,
+            );
+            exec_linear(
+                &self.backend,
+                &self.text_emb_2,
+                stem_base,
+                tmp_buf_b,
+                b_ctx * s_txt,
+                DType::BF16,
+                InputAct::None,
+                std::ptr::null(),
+                1e-6,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                c_base as *mut c_void,
+                lscratch,
+            )?;
+            if let Some(ref rt) = self.hook_rt {
+                rt.exec_site_idx_bf16(
+                    self.stem_hook_ids.text_2,
+                    tmp_buf_b,
+                    c_base as *mut c_void,
+                    hook_mid_ptr,
+                    b_ctx,
+                    s_txt,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
+        } else {
+            exec_linear(
+                &self.backend,
+                &self.text_emb_2,
+                stem_base,
+                tmp_buf_a,
+                b_ctx * s_txt,
+                DType::BF16,
+                InputAct::GeluTanh,
+                std::ptr::null(),
+                1e-6,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                c_base as *mut c_void,
+                lscratch,
+            )?;
+        }
 
         // 2. Optional `clip_emb = img_emb(clip_fea)` -> `c_base[txt_bytes .. txt_bytes + clip_bytes]`
         if s_clip > 0 && !clip_fea_bf16_dev.is_null() {
@@ -875,6 +1347,181 @@ impl WanEngine {
         h_orig: usize,
         w_orig: usize,
     ) -> Result<()> {
+        if self.parked {
+            self.resume_on_gpu(512 << 20)?;
+        }
+        if !self.window_layers.is_empty() {
+            let in_shape = Canonical5DShape::bcthw(b, self.in_dim, f_orig, h_orig, w_orig);
+            let out_shape = Canonical5DShape::bcthw(b, self.out_dim, f_orig, h_orig, w_orig);
+            let plan = CompositeWindowPlan::compile(
+                FamilyMediaDescriptor::wan_video_dit(),
+                out_shape,
+                0,
+                self.window_layers.clone(),
+            )?;
+            if plan.is_active() {
+                let (max_tf, max_th, max_tw) = plan.max_window_dims();
+                let in_eb = match x_dtype {
+                    DType::BF16 | DType::F16 => 2,
+                    _ => 4,
+                };
+                let align = |v: usize| (v + 255) & !255;
+                let off_sub_in = 0usize;
+                let off_sub_out = align(b * self.in_dim * max_tf * max_th * max_tw * in_eb);
+                let sub_needed =
+                    off_sub_out + align(b * self.out_dim * max_tf * max_th * max_tw * 2);
+                if self.window_sub_cap < sub_needed || self.window_sub_vmm.is_none() {
+                    if self.window_sub_vmm.is_some() {
+                        self.backend.sync_compute()?;
+                    }
+                    self.window_sub_vmm = None;
+                    self.window_sub_vmm = Some(VmmAllocation::alloc(&self.backend, sub_needed)?);
+                    self.window_sub_cap = sub_needed;
+                }
+                let need_ws = self
+                    .window_ws
+                    .as_ref()
+                    .map(|w| w.shape() != out_shape)
+                    .unwrap_or(true);
+                if need_ws {
+                    if self.window_ws.is_some() {
+                        self.backend.sync_compute()?;
+                    }
+                    self.window_ws = None;
+                    self.window_ws = Some(GpuWindowMergeWorkspace::alloc(&self.backend, out_shape)?);
+                }
+                let t0 = timesteps_host.first().copied().unwrap_or(0.0);
+                let step_i = match self.window_last_t {
+                    None => {
+                        self.window_step_idx = 0;
+                        self.window_last_t = Some(t0);
+                        0
+                    }
+                    Some(prev_t) if t0 > prev_t + 1e-4 => {
+                        self.window_step_idx = 0;
+                        self.window_last_t = Some(t0);
+                        0
+                    }
+                    Some(prev_t) if (t0 - prev_t).abs() <= 1e-4 => self.window_step_idx,
+                    Some(_) => {
+                        self.window_step_idx = self.window_step_idx.wrapping_add(1);
+                        self.window_last_t = Some(t0);
+                        self.window_step_idx
+                    }
+                };
+                let windows = plan.windows_for_step(step_i)?;
+                self.window_ws.as_ref().unwrap().reset_accumulators()?;
+                let sub_base = self.window_sub_vmm.as_ref().unwrap().as_ptr() as *mut u8;
+                let (pt, ph, pw) = self.patch_size;
+                let full_fp = f_orig.div_ceil(pt);
+                // Pre-size `pe_vmm` to `max_tf` up front so variable-length causal windows (`6` -> `7`)
+                // never reallocate `pe_vmm` mid-step!
+                let _ = self.ensure_pe_table(
+                    max_tf.div_ceil(pt),
+                    max_th.div_ceil(ph),
+                    max_tw.div_ceil(pw),
+                    0.0,
+                    0.0,
+                )?;
+
+                for jw in &windows {
+                    let sub_f = jw.eval_t_indices.len();
+                    let sub_h = jw.h_indices.len();
+                    let sub_w = jw.w_indices.len();
+                    let sub_in_ptr = sub_base.add(off_sub_in) as *mut c_void;
+                    let sub_out_ptr = sub_base.add(off_sub_out) as *mut c_void;
+                    self.window_ws
+                        .as_mut()
+                        .unwrap()
+                        .gather_joint_window_shaped(in_shape, jw, x_dev, sub_in_ptr, x_dtype)?;
+
+                    let sub_t_host: Vec<f32> = if timesteps_host.len() == b * full_fp && pt == 1 {
+                        let mut tv = Vec::with_capacity(b * sub_f);
+                        for bi in 0..b {
+                            for &fi in &jw.eval_t_indices {
+                                tv.push(timesteps_host[bi * full_fp + fi]);
+                            }
+                        }
+                        tv
+                    } else {
+                        timesteps_host[..b.min(timesteps_host.len())].to_vec()
+                    };
+
+                    let y_off = (jw.h_indices.first().copied().unwrap_or(0) / ph) as f32;
+                    let x_off = (jw.w_indices.first().copied().unwrap_or(0) / pw) as f32;
+                    self.forward_single_window_device(
+                        sub_in_ptr,
+                        x_dtype,
+                        &sub_t_host,
+                        context_bf16_dev,
+                        b_ctx,
+                        s_txt,
+                        ctx_fp,
+                        clip_fea_bf16_dev,
+                        s_clip,
+                        sub_out_ptr,
+                        DType::BF16,
+                        b,
+                        sub_f,
+                        sub_h,
+                        sub_w,
+                        y_off,
+                        x_off,
+                    )?;
+                    self.window_ws
+                        .as_mut()
+                        .unwrap()
+                        .scatter_add_joint_window(jw, sub_out_ptr, 0, DType::BF16)?;
+                }
+                self.window_ws
+                    .as_ref()
+                    .unwrap()
+                    .finalize_into(out_dev, out_dtype)?;
+                return Ok(());
+            }
+        }
+        self.forward_single_window_device(
+            x_dev,
+            x_dtype,
+            timesteps_host,
+            context_bf16_dev,
+            b_ctx,
+            s_txt,
+            ctx_fp,
+            clip_fea_bf16_dev,
+            s_clip,
+            out_dev,
+            out_dtype,
+            b,
+            f_orig,
+            h_orig,
+            w_orig,
+            0.0,
+            0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn forward_single_window_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        timesteps_host: &[f32],
+        context_bf16_dev: *const c_void,
+        b_ctx: usize,
+        s_txt: usize,
+        ctx_fp: u64,
+        clip_fea_bf16_dev: *const c_void,
+        s_clip: usize,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        b: usize,
+        f_orig: usize,
+        h_orig: usize,
+        w_orig: usize,
+        y_patch_off: f32,
+        x_patch_off: f32,
+    ) -> Result<()> {
         let (pt, ph, pw) = self.patch_size;
         let f_p = f_orig.div_ceil(pt);
         let h_p = h_orig.div_ceil(ph);
@@ -883,7 +1530,7 @@ impl WanEngine {
         let d = self.dim;
         let rot_pairs = self.head_dim / 2;
 
-        let pe_ptr = self.ensure_pe_table(f_p, h_p, w_p)?;
+        let pe_ptr = self.ensure_pe_table(f_p, h_p, w_p, y_patch_off, x_patch_off)?;
         let align = |v: usize| (v + 255) & !255;
 
         // `timesteps_host`: `[b]` (`mod_s = 1`), `[b * f_p]` (per-frame -> expand to `s_vid`), or `[b * s_vid]` (per-token)!
@@ -952,8 +1599,15 @@ impl WanEngine {
         cur += if self.has_int8 { align((max_rows * max_n * 4).max(32 << 20)) } else { 4096 };
         let off_act_buf = cur;
         cur += align(max_rows * max_k * 2);
+        let off_hook_mid = cur;
+        cur += self
+            .hook_rt
+            .as_ref()
+            .map(|h| h.scratch_bytes_for_rows(max_rows))
+            .unwrap_or(4096);
 
         let s_base = self.ensure_scratch(cur)?;
+        let hook_mid_ptr = s_base.add(off_hook_mid) as *mut c_void;
         let lscratch = LinearScratch {
             q_act_i8: s_base.add(off_q_i8) as *mut i8,
             row_scales: s_base.add(off_row_sc) as *mut f32,
@@ -961,7 +1615,7 @@ impl WanEngine {
             act_buf: s_base.add(off_act_buf) as *mut c_void,
         };
 
-        // 1. Hoist `text_embedding(context)` (+ all 40 layers' `K_ctx, V_ctx` when resident!)
+        // 1. Hoist `text_embedding(context)` (+ all 40 layers' `K_ctx, V_ctx` when resident & unhooked!)
         self.ensure_hoisted_context(
             context_bf16_dev,
             b_ctx,
@@ -971,6 +1625,7 @@ impl WanEngine {
             ctx_fp,
             s_base.add(off_norm_buf) as *mut c_void,
             s_base.add(off_q_buf) as *mut c_void,
+            hook_mid_ptr,
             &lscratch,
         )?;
 
@@ -1014,6 +1669,18 @@ impl WanEngine {
             s_base.add(off_x) as *mut c_void,
             &lscratch,
         )?;
+        if let Some(ref rt) = self.hook_rt {
+            rt.exec_site_idx_bf16(
+                self.stem_hook_ids.patch_emb,
+                s_base.add(off_patch_in) as *const c_void,
+                s_base.add(off_x) as *mut c_void,
+                hook_mid_ptr,
+                b,
+                s_vid,
+                std::ptr::null(),
+                false,
+            )?;
+        }
 
         // 3. `e = time_embedding(sinusoidal_1d(t))` -> `e0 = time_projection(silu(e))` (`[B, mod_s, 6 * dim]`)
         let t_sin_bf16 = build_flux_timestep_embedding_bf16(&t_expanded, WAN_FREQ_DIM, 1.0);
@@ -1040,6 +1707,18 @@ impl WanEngine {
             s_base.add(off_e_silu) as *mut c_void,
             &lscratch,
         )?;
+        if let Some(ref rt) = self.hook_rt {
+            rt.exec_site_idx_bf16(
+                self.stem_hook_ids.time_0,
+                s_base.add(off_t_sin) as *const c_void,
+                s_base.add(off_e_silu) as *mut c_void,
+                hook_mid_ptr,
+                b,
+                mod_s,
+                std::ptr::null(),
+                false,
+            )?;
+        }
         dk_silu_bf16(
             s_base.add(off_e_silu) as *const c_void,
             s_base.add(off_e_silu) as *mut c_void,
@@ -1063,6 +1742,18 @@ impl WanEngine {
             s_base.add(off_e) as *mut c_void,
             &lscratch,
         )?;
+        if let Some(ref rt) = self.hook_rt {
+            rt.exec_site_idx_bf16(
+                self.stem_hook_ids.time_2,
+                s_base.add(off_e_silu) as *const c_void,
+                s_base.add(off_e) as *mut c_void,
+                hook_mid_ptr,
+                b,
+                mod_s,
+                std::ptr::null(),
+                false,
+            )?;
+        }
         dk_silu_bf16(
             s_base.add(off_e) as *const c_void,
             s_base.add(off_e_silu) as *mut c_void,
@@ -1086,13 +1777,32 @@ impl WanEngine {
             s_base.add(off_e0) as *mut c_void,
             &lscratch,
         )?;
+        if let Some(ref rt) = self.hook_rt {
+            rt.exec_site_idx_bf16(
+                self.stem_hook_ids.time_proj,
+                s_base.add(off_e_silu) as *const c_void,
+                s_base.add(off_e0) as *mut c_void,
+                hook_mid_ptr,
+                b,
+                mod_s,
+                std::ptr::null(),
+                false,
+            )?;
+        }
 
         // 4. Stream / Replay all `num_layers` `WanAttentionBlock`s on `BlockStreamer`!
-        let sig = ((b as u64) << 48)
+        let hook_mask = self
+            .hook_rt
+            .as_ref()
+            .map(|h| h.active_hook_bitmask() & 0xFFF)
+            .unwrap_or(0);
+        let sig = (hook_mask << 52)
+            | ((b as u64) << 48)
             | ((b_ctx as u64) << 44)
             | ((mod_s.min(2) as u64) << 42)
             | ((s_txt as u64) << 28)
             | ((s_vid as u64) << 4)
+            | ((u64::from(self.hoisted_all_kv)) << 1)
             | (u64::from(s_clip > 0));
         let graph_sig = if self.warmed_sigs.contains(&sig) {
             Some(sig)
@@ -1101,6 +1811,8 @@ impl WanEngine {
         };
 
         let blocks_ref = &self.blocks;
+        let block_hooks_ref = &self.block_hook_ids;
+        let hook_rt_ref = self.hook_rt.as_ref();
         let num_heads = self.num_heads;
         let head_dim = self.head_dim;
         let hoisted_all_kv = self.hoisted_all_kv;
@@ -1129,6 +1841,7 @@ impl WanEngine {
         self.streamer.run_all(graph_sig, |li, blk_gpu_ptr, be| {
             let b_stream = be.compute_stream();
             let blk = &blocks_ref[li];
+            let bh = &block_hooks_ref[li];
             let blk_u8 = blk_gpu_ptr as *const u8;
             let base_mod = blk_u8.add(blk.modulation_off);
 
@@ -1170,6 +1883,18 @@ impl WanEngine {
                 qkv_ff_ptr as *mut c_void,
                 &lscratch,
             )?;
+            if let Some(rt) = hook_rt_ref {
+                rt.exec_site_idx_bf16(
+                    bh.self_qkv,
+                    norm_buf_ptr,
+                    qkv_ff_ptr as *mut c_void,
+                    hook_mid_ptr,
+                    b,
+                    s_vid,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
             let qkv_s_stride = 3 * d;
             let qkv_b_stride = s_vid * qkv_s_stride;
             dk_rms_rope_2x2_strided_bf16(
@@ -1250,6 +1975,18 @@ impl WanEngine {
                 norm_buf_ptr,
                 &lscratch,
             )?;
+            if let Some(rt) = hook_rt_ref {
+                rt.exec_site_idx_bf16(
+                    bh.self_o,
+                    attn_out_ptr,
+                    norm_buf_ptr,
+                    hook_mid_ptr,
+                    b,
+                    s_vid,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
             dk_gated_residual_adaln_bf16(
                 x_ptr,
                 norm_buf_ptr,
@@ -1314,6 +2051,18 @@ impl WanEngine {
                 qkv_ff_ptr as *mut c_void,
                 &lscratch,
             )?;
+            if let Some(rt) = hook_rt_ref {
+                rt.exec_site_idx_bf16(
+                    bh.cross_q,
+                    cross_in,
+                    qkv_ff_ptr as *mut c_void,
+                    hook_mid_ptr,
+                    b,
+                    s_vid,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
             dk_rms_rope_2x2_strided_bf16(
                 qkv_ff_ptr as *const c_void,
                 (s_vid * d) as i64,
@@ -1356,6 +2105,18 @@ impl WanEngine {
                     qkv_ff_ptr as *mut c_void,
                     &lscratch,
                 )?;
+                if let Some(rt) = hook_rt_ref {
+                    rt.exec_site_idx_bf16(
+                        bh.cross_k,
+                        ctx_emb_ptr,
+                        qkv_ff_ptr as *mut c_void,
+                        hook_mid_ptr,
+                        b_ctx,
+                        s_txt,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
                 dk_rms_rope_2x2_strided_bf16(
                     qkv_ff_ptr as *const c_void,
                     (s_txt * d) as i64,
@@ -1392,6 +2153,18 @@ impl WanEngine {
                     v_stream_ptr,
                     &lscratch,
                 )?;
+                if let Some(rt) = hook_rt_ref {
+                    rt.exec_site_idx_bf16(
+                        bh.cross_v,
+                        ctx_emb_ptr,
+                        v_stream_ptr,
+                        hook_mid_ptr,
+                        b_ctx,
+                        s_txt,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
                 (k_buf_ptr as *const c_void, v_stream_ptr as *const c_void)
             };
 
@@ -1445,6 +2218,18 @@ impl WanEngine {
                             qkv_ff_ptr as *mut c_void,
                             &lscratch,
                         )?;
+                        if let (Some(rt), Some(hid)) = (hook_rt_ref, bh.cross_k_img) {
+                            rt.exec_site_idx_bf16(
+                                hid,
+                                clip_emb_ptr,
+                                qkv_ff_ptr as *mut c_void,
+                                hook_mid_ptr,
+                                b_ctx,
+                                s_clip,
+                                std::ptr::null(),
+                                false,
+                            )?;
+                        }
                         dk_rms_rope_2x2_strided_bf16(
                             qkv_ff_ptr as *const c_void,
                             (s_clip * d) as i64,
@@ -1481,6 +2266,18 @@ impl WanEngine {
                             v_stream_ptr,
                             &lscratch,
                         )?;
+                        if let (Some(rt), Some(hid)) = (hook_rt_ref, bh.cross_v_img) {
+                            rt.exec_site_idx_bf16(
+                                hid,
+                                clip_emb_ptr,
+                                v_stream_ptr,
+                                hook_mid_ptr,
+                                b_ctx,
+                                s_clip,
+                                std::ptr::null(),
+                                false,
+                            )?;
+                        }
                         (k_buf_ptr as *const c_void, v_stream_ptr as *const c_void)
                     };
                     let clip_b_stride = if b_ctx == 1 && b > 1 { 0 } else { s_clip * d };
@@ -1527,6 +2324,18 @@ impl WanEngine {
                 x_ptr,
                 &lscratch,
             )?;
+            if let Some(rt) = hook_rt_ref {
+                rt.exec_site_idx_bf16(
+                    bh.cross_o,
+                    attn_out_ptr,
+                    x_ptr,
+                    hook_mid_ptr,
+                    b,
+                    s_vid,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
 
             // --- C. FFN (`norm2 + (self.modulation[3..5] + e0[3..5])` -> `ffn.0` -> fused `InputAct::GeluTanh` `ffn.2` -> gated resid) ---
             dk_layernorm_adaln_bf16(
@@ -1566,23 +2375,80 @@ impl WanEngine {
                 qkv_ff_ptr as *mut c_void,
                 &lscratch,
             )?;
-            exec_linear(
-                be,
-                &blk.ffn_2,
-                blk_gpu_ptr,
-                qkv_ff_ptr as *const c_void,
-                b * s_vid,
-                DType::BF16,
-                InputAct::GeluTanh,
-                std::ptr::null(),
-                1e-6,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                norm_buf_ptr,
-                &lscratch,
-            )?;
+            if let Some(rt) = hook_rt_ref {
+                rt.exec_site_idx_bf16(
+                    bh.ffn_0,
+                    norm_buf_ptr,
+                    qkv_ff_ptr as *mut c_void,
+                    hook_mid_ptr,
+                    b,
+                    s_vid,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
+            let ffn2_hook_active = hook_rt_ref
+                .map(|rt| rt.has_active_site_idx(bh.ffn_2))
+                .unwrap_or(false);
+            if ffn2_hook_active {
+                dk_flux_mlp_act_strided_bf16(
+                    qkv_ff_ptr as *const c_void,
+                    blk.ffn_0.out_features as i64,
+                    lscratch.act_buf,
+                    blk.ffn_2.in_features as i64,
+                    (b * s_vid) as i64,
+                    blk.ffn_2.in_features as i32,
+                    0,
+                    b_stream,
+                );
+                exec_linear(
+                    be,
+                    &blk.ffn_2,
+                    blk_gpu_ptr,
+                    lscratch.act_buf,
+                    b * s_vid,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    1e-6,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    norm_buf_ptr,
+                    &lscratch,
+                )?;
+                if let Some(rt) = hook_rt_ref {
+                    rt.exec_site_idx_bf16(
+                        bh.ffn_2,
+                        lscratch.act_buf,
+                        norm_buf_ptr,
+                        hook_mid_ptr,
+                        b,
+                        s_vid,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
+            } else {
+                exec_linear(
+                    be,
+                    &blk.ffn_2,
+                    blk_gpu_ptr,
+                    qkv_ff_ptr as *const c_void,
+                    b * s_vid,
+                    DType::BF16,
+                    InputAct::GeluTanh,
+                    std::ptr::null(),
+                    1e-6,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    norm_buf_ptr,
+                    &lscratch,
+                )?;
+            }
             dk_gated_residual_adaln_bf16(
                 x_ptr,
                 norm_buf_ptr,
@@ -1644,6 +2510,18 @@ impl WanEngine {
             attn_out_ptr,
             &lscratch,
         )?;
+        if let Some(ref rt) = self.hook_rt {
+            rt.exec_site_idx_bf16(
+                self.stem_hook_ids.head,
+                norm_buf_ptr,
+                attn_out_ptr,
+                hook_mid_ptr,
+                b,
+                s_vid,
+                std::ptr::null(),
+                false,
+            )?;
+        }
 
         let out_code = match out_dtype {
             DType::BF16 => 1,
@@ -1724,5 +2602,70 @@ impl WanEngine {
         out_vmm.copy_to_host_async(0, bytemuck::cast_slice_mut(&mut out), stream)?;
         self.backend.sync_compute()?;
         Ok(out)
+    }
+
+    pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
+        ExactFootprint::new(
+            "wan_engine",
+            self.stem_head_vmm.len_bytes(),
+            scratch_estimate_bytes,
+            self.streamer.block_caps_bytes(),
+        )
+    }
+}
+
+impl ParkableStage for WanEngine {
+    fn stage_name(&self) -> &str {
+        "wan_engine"
+    }
+
+    fn is_parked(&self) -> bool {
+        self.parked
+    }
+
+    fn park_to_host(&mut self) -> Result<usize> {
+        if self.parked {
+            return Ok(0);
+        }
+        self.backend.sync_compute()?;
+        let mut freed = 0usize;
+        self.warmed_sigs.clear();
+        if let Some(v) = self.scratch_vmm.take() {
+            freed += v.mapped_bytes();
+        }
+        self.scratch_cap = 0;
+        if let Some(v) = self.pe_vmm.take() {
+            freed += v.mapped_bytes();
+        }
+        self.pe_cap_bytes = 0;
+        self.pe_key = (0, 0, 0, 0, 0);
+        if let Some(v) = self.ctx_cache_vmm.take() {
+            freed += v.mapped_bytes();
+        }
+        self.ctx_cache_cap = 0;
+        self.cached_ctx_fp = 0;
+        self.hoisted_all_kv = false;
+        if let Some(w) = self.window_ws.take() {
+            freed += w.mapped_vmm_bytes();
+        }
+        if let Some(v) = self.window_sub_vmm.take() {
+            freed += v.mapped_bytes();
+        }
+        self.window_sub_cap = 0;
+        freed += park_vmm_with_mirror(&self.backend, &mut self.stem_head_vmm, &mut self.stem_head_mirror)?;
+        freed += self.streamer.park_to_pinned_host()?;
+        self.parked = true;
+        Ok(freed)
+    }
+
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        if !self.parked {
+            return Ok(self.mapped_vmm_bytes());
+        }
+        let mut mapped = 0usize;
+        mapped += resume_vmm_from_mirror(&self.backend, &mut self.stem_head_vmm, &self.stem_head_mirror)?;
+        mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
+        self.parked = false;
+        Ok(mapped)
     }
 }

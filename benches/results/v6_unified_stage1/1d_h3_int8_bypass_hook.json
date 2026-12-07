@@ -1,0 +1,17 @@
+{
+  "benchmark": "minimax_h3_int8_convrot_zero_recalc_bypass_hook",
+  "matched_hook_sites": 200,
+  "per_step_scale_update_ms": 0.04569,
+  "video_parity_vs_merged_int8": {
+    "cosine_sim": 0.98846,
+    "sqnr_db": 16.38,
+    "max_abs_diff": 1.633241,
+    "mean_abs_diff": 0.125434
+  },
+  "audio_parity_vs_merged_int8": {
+    "cosine_sim": 0.99817,
+    "sqnr_db": 24.36,
+    "max_abs_diff": 0.75597,
+    "mean_abs_diff": 0.045676
+  }
+}
