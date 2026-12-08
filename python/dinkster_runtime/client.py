@@ -25,8 +25,29 @@ DKSV_VERSION = 1
 _PREAMBLE_STRUCT = struct.Struct("<4sIIQ")
 
 
+def _auto_configure_cublaslt_env() -> None:
+    if os.environ.get("DK_CUBLASLT_LIB"):
+        return
+    try:
+        import importlib.util
+
+        spec = importlib.util.find_spec("nvidia.cu13")
+        if spec and spec.submodule_search_locations:
+            base = Path(next(iter(spec.submodule_search_locations)))
+            cand_names = ["cublasLt64_13.dll"] if sys.platform == "win32" else ["libcublasLt.so.13"]
+            for sub in ("bin", "lib"):
+                for nm in cand_names:
+                    p = base / sub / nm
+                    if p.exists():
+                        os.environ["DK_CUBLASLT_LIB"] = str(p)
+                        return
+    except Exception:
+        pass
+
+
 def find_dinkster_cli_binary() -> Path:
     """Locates the `dinkster-cli` binary from env, bundled wheel `_bin`, Cargo target, or PATH."""
+    _auto_configure_cublaslt_env()
     pkg_dir = Path(__file__).resolve().parent
     bundled_tok = pkg_dir / "assets" / "tokenizer"
     if bundled_tok.is_dir():

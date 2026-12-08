@@ -2596,6 +2596,37 @@ pub unsafe fn exec_linear(
     let k = spec.in_features;
     let base_u8 = blob_gpu_base as *const u8;
 
+    if m == 1
+        && act_dtype == DType::BF16
+        && (k & 7) == 0
+        && (epilogue == EpilogueMode::None || epilogue == EpilogueMode::AddResidual)
+        && matches!(
+            &spec.encoding,
+            LinearEncoding::Dense {
+                dtype: DType::BF16,
+                ..
+            }
+        )
+    {
+        let res_ptr = if epilogue == EpilogueMode::AddResidual {
+            residual_in_out
+        } else {
+            std::ptr::null_mut()
+        };
+        return exec_linear_gemv_m1(
+            backend,
+            spec,
+            blob_gpu_base,
+            x,
+            input_act,
+            rms_w_ptr,
+            rms_eps,
+            res_ptr,
+            out,
+            scratch,
+        );
+    }
+
     match &spec.encoding {
         LinearEncoding::Int8ConvRot {
             group_size,
@@ -4730,6 +4761,16 @@ impl BlockStreamer {
     pub fn all_resident_ptrs(&self) -> Option<Vec<*const c_void>> {
         if self.num_resident == self.num_blocks {
             Some((0..self.num_blocks).map(|i| self.resident_storage.block_ptr(i)).collect())
+        } else {
+            None
+        }
+    }
+
+    /// Returns block `block_idx`'s fixed VMM device pointer if it resides in `0..num_resident`.
+    #[inline]
+    pub fn resident_block_ptr(&self, block_idx: usize) -> Option<*const c_void> {
+        if block_idx < self.num_resident {
+            Some(self.resident_storage.block_ptr(block_idx))
         } else {
             None
         }

@@ -51,6 +51,10 @@ struct CachedGemmPlan {
     cublasLtMatrixLayout_t b_desc = nullptr;
     cublasLtMatrixLayout_t c_desc = nullptr;
     cublasLtMatmulAlgo_t algo{};
+    cublasLtMatmulAlgo_t candidates[16]{};
+    size_t candidate_ws[16]{};
+    int num_candidates = 0;
+    bool autotuned = false;
     bool valid = false;
 };
 
@@ -73,6 +77,75 @@ static void* load_dyn_symbol(void* lib, const char* sym) {
 #endif
 }
 
+struct LtApi {
+    decltype(&cublasLtCreate) create = &cublasLtCreate;
+    decltype(&cublasLtDestroy) destroy = &cublasLtDestroy;
+    decltype(&cublasLtMatmulDescCreate) desc_create = &cublasLtMatmulDescCreate;
+    decltype(&cublasLtMatmulDescDestroy) desc_destroy = &cublasLtMatmulDescDestroy;
+    decltype(&cublasLtMatmulDescSetAttribute) desc_set_attr = &cublasLtMatmulDescSetAttribute;
+    decltype(&cublasLtMatrixLayoutCreate) layout_create = &cublasLtMatrixLayoutCreate;
+    decltype(&cublasLtMatrixLayoutDestroy) layout_destroy = &cublasLtMatrixLayoutDestroy;
+    decltype(&cublasLtMatmulPreferenceCreate) pref_create = &cublasLtMatmulPreferenceCreate;
+    decltype(&cublasLtMatmulPreferenceDestroy) pref_destroy = &cublasLtMatmulPreferenceDestroy;
+    decltype(&cublasLtMatmulPreferenceSetAttribute) pref_set_attr = &cublasLtMatmulPreferenceSetAttribute;
+    decltype(&cublasLtMatmulAlgoGetHeuristic) get_heuristic = &cublasLtMatmulAlgoGetHeuristic;
+    decltype(&cublasLtMatmul) matmul = &cublasLtMatmul;
+};
+
+static bool try_bind_lt_lib(void* lib, LtApi* out) {
+    if (!lib || !out) return false;
+    LtApi cand{};
+    cand.create = reinterpret_cast<decltype(&cublasLtCreate)>(load_dyn_symbol(lib, "cublasLtCreate"));
+    cand.destroy = reinterpret_cast<decltype(&cublasLtDestroy)>(load_dyn_symbol(lib, "cublasLtDestroy"));
+    cand.desc_create = reinterpret_cast<decltype(&cublasLtMatmulDescCreate)>(load_dyn_symbol(lib, "cublasLtMatmulDescCreate"));
+    cand.desc_destroy = reinterpret_cast<decltype(&cublasLtMatmulDescDestroy)>(load_dyn_symbol(lib, "cublasLtMatmulDescDestroy"));
+    cand.desc_set_attr = reinterpret_cast<decltype(&cublasLtMatmulDescSetAttribute)>(load_dyn_symbol(lib, "cublasLtMatmulDescSetAttribute"));
+    cand.layout_create = reinterpret_cast<decltype(&cublasLtMatrixLayoutCreate)>(load_dyn_symbol(lib, "cublasLtMatrixLayoutCreate"));
+    cand.layout_destroy = reinterpret_cast<decltype(&cublasLtMatrixLayoutDestroy)>(load_dyn_symbol(lib, "cublasLtMatrixLayoutDestroy"));
+    cand.pref_create = reinterpret_cast<decltype(&cublasLtMatmulPreferenceCreate)>(load_dyn_symbol(lib, "cublasLtMatmulPreferenceCreate"));
+    cand.pref_destroy = reinterpret_cast<decltype(&cublasLtMatmulPreferenceDestroy)>(load_dyn_symbol(lib, "cublasLtMatmulPreferenceDestroy"));
+    cand.pref_set_attr = reinterpret_cast<decltype(&cublasLtMatmulPreferenceSetAttribute)>(load_dyn_symbol(lib, "cublasLtMatmulPreferenceSetAttribute"));
+    cand.get_heuristic = reinterpret_cast<decltype(&cublasLtMatmulAlgoGetHeuristic)>(load_dyn_symbol(lib, "cublasLtMatmulAlgoGetHeuristic"));
+    cand.matmul = reinterpret_cast<decltype(&cublasLtMatmul)>(load_dyn_symbol(lib, "cublasLtMatmul"));
+    if (!cand.create || !cand.destroy || !cand.desc_create || !cand.desc_destroy || !cand.desc_set_attr ||
+        !cand.layout_create || !cand.layout_destroy || !cand.pref_create || !cand.pref_destroy ||
+        !cand.pref_set_attr || !cand.get_heuristic || !cand.matmul) {
+        return false;
+    }
+    *out = cand;
+    return true;
+}
+
+static const LtApi& get_lt_api() {
+    static LtApi api{};
+    static std::once_flag once;
+    std::call_once(once, []() {
+        const char* env_lib = getenv("DK_CUBLASLT_LIB");
+#ifdef _WIN32
+        if (env_lib && *env_lib) {
+            if (try_bind_lt_lib(reinterpret_cast<void*>(LoadLibraryA(env_lib)), &api)) return;
+        }
+        if (HMODULE h = GetModuleHandleA("cublasLt64_13.dll")) {
+            if (try_bind_lt_lib(reinterpret_cast<void*>(h), &api)) return;
+        }
+        if (HMODULE h = LoadLibraryA("cublasLt64_13.dll")) {
+            if (try_bind_lt_lib(reinterpret_cast<void*>(h), &api)) return;
+        }
+#else
+        if (env_lib && *env_lib) {
+            if (try_bind_lt_lib(dlopen(env_lib, RTLD_LAZY | RTLD_LOCAL), &api)) return;
+        }
+        if (void* h = dlopen("libcublasLt.so.13", RTLD_LAZY | RTLD_NOLOAD)) {
+            if (try_bind_lt_lib(h, &api)) return;
+        }
+        if (void* h = dlopen("libcublasLt.so.13", RTLD_LAZY | RTLD_LOCAL)) {
+            if (try_bind_lt_lib(h, &api)) return;
+        }
+#endif
+    });
+    return api;
+}
+
 } // namespace
 
 struct DkCudaContext {
@@ -88,6 +161,9 @@ struct DkCudaContext {
     size_t lt_workspace_bytes;
     size_t lt_workspace_mapped;
     uint64_t lt_workspace_handle;
+    cudaEvent_t tune_start;
+    cudaEvent_t tune_stop;
+    bool autotune_enabled;
 
     size_t vmm_granularity;
 
@@ -259,7 +335,16 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
 
     if (cudaStreamCreateWithFlags(&ctx->compute_stream, cudaStreamNonBlocking) != cudaSuccess) return -6;
     if (cudaStreamCreateWithFlags(&ctx->dma_stream, cudaStreamNonBlocking) != cudaSuccess) return -7;
-    if (cublasLtCreate(&ctx->lt_handle) != CUBLAS_STATUS_SUCCESS) return -8;
+    if (get_lt_api().create(&ctx->lt_handle) != CUBLAS_STATUS_SUCCESS) return -8;
+    ctx->tune_start = nullptr;
+    ctx->tune_stop = nullptr;
+    const char* dis_tune = getenv("DK_DISABLE_LT_AUTOTUNE");
+    ctx->autotune_enabled = !(dis_tune && strcmp(dis_tune, "1") == 0);
+    if (ctx->autotune_enabled) {
+        if (cudaEventCreate(&ctx->tune_start) != cudaSuccess || cudaEventCreate(&ctx->tune_stop) != cudaSuccess) {
+            ctx->autotune_enabled = false;
+        }
+    }
 
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -312,16 +397,19 @@ void dk_cuda_destroy(DkCudaContext* ctx) {
     bind_ctx(ctx);
     cudaStreamSynchronize(ctx->compute_stream);
     cudaStreamSynchronize(ctx->dma_stream);
+    const LtApi& lt = get_lt_api();
     for (auto& kv : ctx->plans) {
-        if (kv.second.op_desc) cublasLtMatmulDescDestroy(kv.second.op_desc);
-        if (kv.second.a_desc) cublasLtMatrixLayoutDestroy(kv.second.a_desc);
-        if (kv.second.b_desc) cublasLtMatrixLayoutDestroy(kv.second.b_desc);
-        if (kv.second.c_desc) cublasLtMatrixLayoutDestroy(kv.second.c_desc);
+        if (kv.second.op_desc) lt.desc_destroy(kv.second.op_desc);
+        if (kv.second.a_desc) lt.layout_destroy(kv.second.a_desc);
+        if (kv.second.b_desc) lt.layout_destroy(kv.second.b_desc);
+        if (kv.second.c_desc) lt.layout_destroy(kv.second.c_desc);
     }
+    if (ctx->tune_start) cudaEventDestroy(ctx->tune_start);
+    if (ctx->tune_stop) cudaEventDestroy(ctx->tune_stop);
     if (ctx->lt_workspace) {
         dk_vmm_free(ctx, ctx->lt_workspace, ctx->lt_workspace_mapped, ctx->lt_workspace_handle);
     }
-    if (ctx->lt_handle) cublasLtDestroy(ctx->lt_handle);
+    if (ctx->lt_handle) lt.destroy(ctx->lt_handle);
     if (ctx->compute_stream) cudaStreamDestroy(ctx->compute_stream);
     if (ctx->dma_stream) cudaStreamDestroy(ctx->dma_stream);
     if (g_tls_bound_ctx == ctx->cu_ctx) g_tls_bound_ctx = nullptr;
@@ -817,46 +905,135 @@ static CachedGemmPlan* get_or_create_plan(
         return nullptr;
     }
 
-    if (cublasLtMatmulDescCreate(&plan.op_desc, comp_type, scale_type) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    const LtApi& lt = get_lt_api();
+    if (lt.desc_create(&plan.op_desc, comp_type, scale_type) != CUBLAS_STATUS_SUCCESS) return nullptr;
     cublasOperation_t trans_a = CUBLAS_OP_T; // B_row[N, K] viewed col-major [K, N]^T -> [N, K]
     cublasOperation_t trans_b = CUBLAS_OP_N; // A_row[M, K] viewed col-major [K, M]
-    cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
-    cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
+    lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
+    lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
 
     if (has_bias && dtype_code != 3) {
         cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BIAS;
-        cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
-        cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &c_type, sizeof(c_type));
+        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
+        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &c_type, sizeof(c_type));
     }
 
     // Column-major C_col[N, M] = (B_col[K, N])^T @ A_col[K, M]
-    if (cublasLtMatrixLayoutCreate(&plan.a_desc, a_type, K, N, K) != CUBLAS_STATUS_SUCCESS) return nullptr;
-    if (cublasLtMatrixLayoutCreate(&plan.b_desc, b_type, K, M, K) != CUBLAS_STATUS_SUCCESS) return nullptr;
-    if (cublasLtMatrixLayoutCreate(&plan.c_desc, c_type, N, M, N) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    if (lt.layout_create(&plan.a_desc, a_type, K, N, K) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    if (lt.layout_create(&plan.b_desc, b_type, K, M, K) != CUBLAS_STATUS_SUCCESS) return nullptr;
+    if (lt.layout_create(&plan.c_desc, c_type, N, M, N) != CUBLAS_STATUS_SUCCESS) return nullptr;
 
     cublasLtMatmulPreference_t pref = nullptr;
-    cublasLtMatmulPreferenceCreate(&pref);
-    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ctx->lt_workspace_bytes, sizeof(ctx->lt_workspace_bytes));
+    lt.pref_create(&pref);
+    lt.pref_set_attr(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ctx->lt_workspace_bytes, sizeof(ctx->lt_workspace_bytes));
 
-    cublasLtMatmulHeuristicResult_t heur{};
+    constexpr int kMaxHeur = 16;
+    cublasLtMatmulHeuristicResult_t heur[kMaxHeur]{};
     int returned = 0;
-    cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
+    cublasStatus_t st = lt.get_heuristic(
         ctx->lt_handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-        pref, 1, &heur, &returned
+        pref, kMaxHeur, heur, &returned
     );
-    cublasLtMatmulPreferenceDestroy(pref);
-    if (st != CUBLAS_STATUS_SUCCESS || returned == 0) {
-        cublasLtMatmulDescDestroy(plan.op_desc);
-        cublasLtMatrixLayoutDestroy(plan.a_desc);
-        cublasLtMatrixLayoutDestroy(plan.b_desc);
-        cublasLtMatrixLayoutDestroy(plan.c_desc);
+    lt.pref_destroy(pref);
+    int n_valid = 0;
+    if (st == CUBLAS_STATUS_SUCCESS) {
+        for (int i = 0; i < returned && n_valid < kMaxHeur; ++i) {
+            if (heur[i].state == CUBLAS_STATUS_SUCCESS && heur[i].workspaceSize <= ctx->lt_workspace_bytes) {
+                plan.candidates[n_valid] = heur[i].algo;
+                plan.candidate_ws[n_valid] = heur[i].workspaceSize;
+                ++n_valid;
+            }
+        }
+    }
+    if (n_valid == 0) {
+        lt.desc_destroy(plan.op_desc);
+        lt.layout_destroy(plan.a_desc);
+        lt.layout_destroy(plan.b_desc);
+        lt.layout_destroy(plan.c_desc);
         return nullptr;
     }
 
-    plan.algo = heur.algo;
+    plan.algo = plan.candidates[0];
+    plan.num_candidates = n_valid;
+    const uint64_t mnk = (uint64_t)M * (uint64_t)N * (uint64_t)K;
+    plan.autotuned = (!ctx->autotune_enabled) || (n_valid <= 1) || (M < 16) || (mnk < (64ULL * 128ULL * 128ULL));
     plan.valid = true;
     auto res = ctx->plans.emplace(key, plan);
     return &res.first->second;
+}
+
+static size_t dtype_c_elem_bytes(int dtype_code) {
+    if (dtype_code == 0 || dtype_code == 3 || dtype_code == 5) return 4;
+    return 2;
+}
+
+static void maybe_autotune_plan(
+    DkCudaContext* ctx,
+    CachedGemmPlan* p,
+    const void* alpha_ptr,
+    const void* B,
+    const void* A,
+    const void* beta_zero_ptr,
+    void* C,
+    int64_t M,
+    int64_t N,
+    int dtype_code,
+    bool c_safe_to_overwrite
+) {
+    if (!p || p->autotuned || !ctx->autotune_enabled || p->num_candidates <= 1) return;
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(ctx->compute_stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+        return;
+    }
+
+    void* tune_c = C;
+    size_t ws_cap = ctx->lt_workspace_bytes;
+    if (!c_safe_to_overwrite) {
+        const size_t c_bytes = (size_t)M * (size_t)N * dtype_c_elem_bytes(dtype_code);
+        const size_t half_ws = (ctx->lt_workspace_bytes / 2) & ~size_t(255);
+        if (c_bytes == 0 || c_bytes > half_ws) {
+            p->autotuned = true;
+            return;
+        }
+        tune_c = static_cast<uint8_t*>(ctx->lt_workspace) + half_ws;
+        ws_cap = half_ws;
+    }
+
+    const LtApi& lt = get_lt_api();
+    int best_idx = 0;
+    float best_ms = 1e30f;
+    for (int i = 0; i < p->num_candidates; ++i) {
+        if (p->candidate_ws[i] > ws_cap) continue;
+        if (lt.matmul(
+                ctx->lt_handle, p->op_desc,
+                alpha_ptr, B, p->a_desc, A, p->b_desc,
+                beta_zero_ptr, tune_c, p->c_desc, tune_c, p->c_desc,
+                &p->candidates[i], ctx->lt_workspace, ws_cap, ctx->compute_stream) != CUBLAS_STATUS_SUCCESS) {
+            continue;
+        }
+        cudaEventRecord(ctx->tune_start, ctx->compute_stream);
+        cublasStatus_t s1 = lt.matmul(
+            ctx->lt_handle, p->op_desc,
+            alpha_ptr, B, p->a_desc, A, p->b_desc,
+            beta_zero_ptr, tune_c, p->c_desc, tune_c, p->c_desc,
+            &p->candidates[i], ctx->lt_workspace, ws_cap, ctx->compute_stream);
+        cublasStatus_t s2 = lt.matmul(
+            ctx->lt_handle, p->op_desc,
+            alpha_ptr, B, p->a_desc, A, p->b_desc,
+            beta_zero_ptr, tune_c, p->c_desc, tune_c, p->c_desc,
+            &p->candidates[i], ctx->lt_workspace, ws_cap, ctx->compute_stream);
+        cudaEventRecord(ctx->tune_stop, ctx->compute_stream);
+        if (s1 == CUBLAS_STATUS_SUCCESS && s2 == CUBLAS_STATUS_SUCCESS &&
+            cudaEventSynchronize(ctx->tune_stop) == cudaSuccess) {
+            float ms = 1e30f;
+            if (cudaEventElapsedTime(&ms, ctx->tune_start, ctx->tune_stop) == cudaSuccess && ms < best_ms) {
+                best_ms = ms;
+                best_idx = i;
+            }
+        }
+    }
+    p->algo = p->candidates[best_idx];
+    p->autotuned = true;
 }
 
 // Pre-warm plan outside CUDA graph capture if desired
@@ -873,10 +1050,15 @@ int dk_gemm_float(
 ) {
     CachedGemmPlan* p = get_or_create_plan(ctx, M, N, K, dtype_code, bias != nullptr ? 1 : 0);
     if (!p) return -1;
+    const LtApi& lt = get_lt_api();
     if (bias != nullptr) {
-        cublasLtMatmulDescSetAttribute(p->op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
+        lt.desc_set_attr(p->op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
     }
-    cublasStatus_t st = cublasLtMatmul(
+    if (!p->autotuned) {
+        float zero_f = 0.0f;
+        maybe_autotune_plan(ctx, p, &alpha, B, A, &zero_f, C, M, N, dtype_code, beta == 0.0f && C != A && C != B);
+    }
+    cublasStatus_t st = lt.matmul(
         ctx->lt_handle, p->op_desc,
         &alpha, B, p->a_desc, A, p->b_desc,
         &beta, C, p->c_desc, C, p->c_desc,
@@ -893,9 +1075,13 @@ int dk_gemm_s8_s32(
 ) {
     CachedGemmPlan* p = get_or_create_plan(ctx, M, N, K, 3, 0);
     if (!p) return -1;
+    const LtApi& lt = get_lt_api();
     int32_t alpha = 1;
     int32_t beta = 0;
-    cublasStatus_t st = cublasLtMatmul(
+    if (!p->autotuned) {
+        maybe_autotune_plan(ctx, p, &alpha, B, A, &beta, C, M, N, 3, (const void*)C != (const void*)A && (const void*)C != (const void*)B);
+    }
+    cublasStatus_t st = lt.matmul(
         ctx->lt_handle, p->op_desc,
         &alpha, B, p->a_desc, A, p->b_desc,
         &beta, C, p->c_desc, C, p->c_desc,
@@ -915,13 +1101,18 @@ int dk_gemm_fp8_bf16(
 ) {
     CachedGemmPlan* p = get_or_create_plan(ctx, M, N, K, 4, bias != nullptr ? 1 : 0);
     if (!p) return -1;
+    const LtApi& lt = get_lt_api();
     // Note: in col-major, op A is B_weight (d_scale_b), op B is A_act (d_scale_a)!
-    cublasLtMatmulDescSetAttribute(p->op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_scale_b, sizeof(d_scale_b));
-    cublasLtMatmulDescSetAttribute(p->op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_scale_a, sizeof(d_scale_a));
+    lt.desc_set_attr(p->op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_scale_b, sizeof(d_scale_b));
+    lt.desc_set_attr(p->op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_scale_a, sizeof(d_scale_a));
     if (bias != nullptr) {
-        cublasLtMatmulDescSetAttribute(p->op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
+        lt.desc_set_attr(p->op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
     }
-    cublasStatus_t st = cublasLtMatmul(
+    if (!p->autotuned) {
+        float zero_f = 0.0f;
+        maybe_autotune_plan(ctx, p, &alpha, B, A, &zero_f, C, M, N, 4, beta == 0.0f && C != A && C != B);
+    }
+    cublasStatus_t st = lt.matmul(
         ctx->lt_handle, p->op_desc,
         &alpha, B, p->a_desc, A, p->b_desc,
         &beta, C, p->c_desc, C, p->c_desc,

@@ -827,6 +827,42 @@ impl WanVaeEngine {
                 gemm_beta,
             )?;
         } else {
+            let b_ptr = spec
+                .bias_f32_off
+                .map(|o| w_base.add(o) as *const f32)
+                .unwrap_or(std::ptr::null());
+            if dinkster_kernels::dk_implicit_gemm_conv3d_causal_bf16(
+                x_ptr,
+                1,
+                t_x as i32,
+                cache_ptr,
+                t_cache as i32,
+                t_pad_zeros as i32,
+                w_ptr,
+                b_ptr,
+                resid_ptr,
+                resid_scale,
+                out_ptr,
+                h_in as i32,
+                w_in as i32,
+                spec.c_in as i32,
+                spec.c_out as i32,
+                t_out as i32,
+                h_out as i32,
+                w_out as i32,
+                spec.kt as i32,
+                spec.kh as i32,
+                spec.kw as i32,
+                st as i32,
+                sh as i32,
+                sw as i32,
+                pad_h,
+                pad_w,
+                stream,
+            ) {
+                return Ok(());
+            }
+
             let max_tile_rows = ((IM2COL_TILE_CAP_BYTES / (k * 2).max(1)).max(256) & !255)
                 .min(m)
                 .max(1);

@@ -34,6 +34,9 @@ atexit.register(_cleanup_temp_hook_files)
 
 
 def _find_ffi_library() -> Path:
+    from .client import _auto_configure_cublaslt_env
+
+    _auto_configure_cublaslt_env()
     pkg_dir = Path(__file__).resolve().parent
     bundled_tok = pkg_dir / "assets" / "tokenizer"
     if bundled_tok.is_dir():

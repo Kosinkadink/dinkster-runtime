@@ -46,12 +46,14 @@ inline int choose_splitkv_splits(int batch_nheads_mblocks, int max_k_blocks, int
 
 template<int D_PAD, int S_PAD, int NWARPS>
 struct __align__(16) ShortSeqWarpSmem {
+    static constexpr int D_STRIDE = D_PAD + 8;
+    static constexpr int P_STRIDE = S_PAD + 8;
     union {
-        __nv_bfloat16 q[S_PAD * D_PAD];
+        __nv_bfloat16 q[S_PAD * D_STRIDE];
         float s[S_PAD * S_PAD];
     } u;
-    __nv_bfloat16 b[S_PAD * D_PAD];
-    __nv_bfloat16 p[S_PAD * S_PAD];
+    __nv_bfloat16 b[S_PAD * D_STRIDE];
+    __nv_bfloat16 p[S_PAD * P_STRIDE];
 };
 
 template<int D_PAD, int S_PAD, int NWARPS>
@@ -82,6 +84,9 @@ __global__ void __launch_bounds__(NWARPS * 32) fa2_short_seq_wmma_bf16_kernel(
 ) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     using namespace nvcuda;
+    constexpr int D_STRIDE = ShortSeqWarpSmem<D_PAD, S_PAD, NWARPS>::D_STRIDE;
+    constexpr int P_STRIDE = ShortSeqWarpSmem<D_PAD, S_PAD, NWARPS>::P_STRIDE;
+    constexpr int D_VEC = D_PAD / 8;
     __shared__ ShortSeqWarpSmem<D_PAD, S_PAD, NWARPS> smem[NWARPS];
 
     const int warp_id = threadIdx.x >> 5;
@@ -102,11 +107,30 @@ __global__ void __launch_bounds__(NWARPS * 32) fa2_short_seq_wmma_bf16_kernel(
     __nv_bfloat16* gO = out + int64_t(bidb) * o_stride_b + int64_t(bidh) * o_stride_h;
 
     const __nv_bfloat16 zero_bf16 = __float2bfloat16(0.0f);
-    for (int idx = lane; idx < S_PAD * D_PAD; idx += 32) {
-        const int r = idx / D_PAD;
-        const int c = idx - r * D_PAD;
-        ws.u.q[idx] = (r < sq && c < head_dim) ? gQ[int64_t(r) * q_stride_s + c] : zero_bf16;
-        ws.b[idx]   = (r < skv && c < head_dim) ? gK[int64_t(r) * k_stride_s + c] : zero_bf16;
+    const bool vec16 = ((reinterpret_cast<uintptr_t>(gQ)
+                       | reinterpret_cast<uintptr_t>(gK)
+                       | reinterpret_cast<uintptr_t>(gV)
+                       | reinterpret_cast<uintptr_t>(gO)) & 15u) == 0u
+                    && ((q_stride_s | k_stride_s | v_stride_s | o_stride_s) & 7) == 0;
+
+    if (vec16) {
+        const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+        #pragma unroll
+        for (int v_idx = lane; v_idx < S_PAD * D_VEC; v_idx += 32) {
+            const int r = v_idx / D_VEC;
+            const int c = (v_idx - r * D_VEC) * 8;
+            *reinterpret_cast<uint4*>(&ws.u.q[r * D_STRIDE + c]) =
+                (r < sq && c < head_dim) ? *reinterpret_cast<const uint4*>(&gQ[int64_t(r) * q_stride_s + c]) : zero4;
+            *reinterpret_cast<uint4*>(&ws.b[r * D_STRIDE + c]) =
+                (r < skv && c < head_dim) ? *reinterpret_cast<const uint4*>(&gK[int64_t(r) * k_stride_s + c]) : zero4;
+        }
+    } else {
+        for (int idx = lane; idx < S_PAD * D_PAD; idx += 32) {
+            const int r = idx / D_PAD;
+            const int c = idx - r * D_PAD;
+            ws.u.q[r * D_STRIDE + c] = (r < sq && c < head_dim) ? gQ[int64_t(r) * q_stride_s + c] : zero_bf16;
+            ws.b[r * D_STRIDE + c]   = (r < skv && c < head_dim) ? gK[int64_t(r) * k_stride_s + c] : zero_bf16;
+        }
     }
     __syncwarp();
 
@@ -128,12 +152,12 @@ __global__ void __launch_bounds__(NWARPS * 32) fa2_short_seq_wmma_bf16_kernel(
         wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> frag_q[M_TILES];
         #pragma unroll
         for (int mi = 0; mi < M_TILES; ++mi) {
-            wmma::load_matrix_sync(frag_q[mi], ws.u.q + (mi * 16) * D_PAD + kd * 16, D_PAD);
+            wmma::load_matrix_sync(frag_q[mi], ws.u.q + (mi * 16) * D_STRIDE + kd * 16, D_STRIDE);
         }
         #pragma unroll
         for (int ni = 0; ni < N_TILES; ++ni) {
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> frag_kt;
-            wmma::load_matrix_sync(frag_kt, ws.b + (ni * 16) * D_PAD + kd * 16, D_PAD);
+            wmma::load_matrix_sync(frag_kt, ws.b + (ni * 16) * D_STRIDE + kd * 16, D_STRIDE);
             #pragma unroll
             for (int mi = 0; mi < M_TILES; ++mi) {
                 wmma::mma_sync(acc_s[mi][ni], frag_q[mi], frag_kt, acc_s[mi][ni]);
@@ -149,10 +173,21 @@ __global__ void __launch_bounds__(NWARPS * 32) fa2_short_seq_wmma_bf16_kernel(
             wmma::store_matrix_sync(ws.u.s + (mi * 16) * S_PAD + ni * 16, acc_s[mi][ni], S_PAD, wmma::mem_row_major);
         }
     }
-    for (int idx = lane; idx < S_PAD * D_PAD; idx += 32) {
-        const int r = idx / D_PAD;
-        const int c = idx - r * D_PAD;
-        ws.b[idx] = (r < skv && c < head_dim) ? gV[int64_t(r) * v_stride_s + c] : zero_bf16;
+    if (vec16) {
+        const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+        #pragma unroll
+        for (int v_idx = lane; v_idx < S_PAD * D_VEC; v_idx += 32) {
+            const int r = v_idx / D_VEC;
+            const int c = (v_idx - r * D_VEC) * 8;
+            *reinterpret_cast<uint4*>(&ws.b[r * D_STRIDE + c]) =
+                (r < skv && c < head_dim) ? *reinterpret_cast<const uint4*>(&gV[int64_t(r) * v_stride_s + c]) : zero4;
+        }
+    } else {
+        for (int idx = lane; idx < S_PAD * D_PAD; idx += 32) {
+            const int r = idx / D_PAD;
+            const int c = idx - r * D_PAD;
+            ws.b[r * D_STRIDE + c] = (r < skv && c < head_dim) ? gV[int64_t(r) * v_stride_s + c] : zero_bf16;
+        }
     }
     __syncwarp();
 
@@ -184,7 +219,7 @@ __global__ void __launch_bounds__(NWARPS * 32) fa2_short_seq_wmma_bf16_kernel(
         #pragma unroll
         for (int j = 0; j < HALF_COLS; ++j) {
             const int c = sub * HALF_COLS + j;
-            ws.p[r * S_PAD + c] = (r < sq) ? __float2bfloat16(vals[j] * inv_sum) : zero_bf16;
+            ws.p[r * P_STRIDE + c] = (r < sq) ? __float2bfloat16(vals[j] * inv_sum) : zero_bf16;
         }
     }
     __syncwarp();
@@ -196,7 +231,7 @@ __global__ void __launch_bounds__(NWARPS * 32) fa2_short_seq_wmma_bf16_kernel(
         wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> frag_p[N_TILES];
         #pragma unroll
         for (int ni = 0; ni < N_TILES; ++ni) {
-            wmma::load_matrix_sync(frag_p[ni], ws.p + (mi * 16) * S_PAD + ni * 16, S_PAD);
+            wmma::load_matrix_sync(frag_p[ni], ws.p + (mi * 16) * P_STRIDE + ni * 16, P_STRIDE);
         }
         for (int di = 0; di < K_TILES; ++di) {
             if (di * 16 >= head_dim) {
@@ -207,18 +242,37 @@ __global__ void __launch_bounds__(NWARPS * 32) fa2_short_seq_wmma_bf16_kernel(
             #pragma unroll
             for (int ni = 0; ni < N_TILES; ++ni) {
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> frag_v;
-                wmma::load_matrix_sync(frag_v, ws.b + (ni * 16) * D_PAD + di * 16, D_PAD);
+                wmma::load_matrix_sync(frag_v, ws.b + (ni * 16) * D_STRIDE + di * 16, D_STRIDE);
                 wmma::mma_sync(acc_o, frag_p[ni], frag_v, acc_o);
             }
             wmma::store_matrix_sync(ws.u.s, acc_o, 16, wmma::mem_row_major);
             __syncwarp();
-            for (int idx = lane; idx < 256; idx += 32) {
-                const int r = idx >> 4;
-                const int c = idx & 15;
+            if (vec16) {
+                const int r = lane >> 1;
+                const int c0 = (lane & 1) * 8;
                 const int gr = mi * 16 + r;
-                const int gc = di * 16 + c;
+                const int gc = di * 16 + c0;
                 if (gr < sq && gc < head_dim) {
-                    gO[int64_t(gr) * o_stride_s + gc] = __float2bfloat16(ws.u.s[idx]);
+                    const float* sr = &ws.u.s[r * 16 + c0];
+                    union {
+                        uint4 u;
+                        __nv_bfloat162 b2[4];
+                    } pack;
+                    pack.b2[0] = __floats2bfloat162_rn(sr[0], sr[1]);
+                    pack.b2[1] = __floats2bfloat162_rn(sr[2], sr[3]);
+                    pack.b2[2] = __floats2bfloat162_rn(sr[4], sr[5]);
+                    pack.b2[3] = __floats2bfloat162_rn(sr[6], sr[7]);
+                    *reinterpret_cast<uint4*>(&gO[int64_t(gr) * o_stride_s + gc]) = pack.u;
+                }
+            } else {
+                for (int idx = lane; idx < 256; idx += 32) {
+                    const int r = idx >> 4;
+                    const int c = idx & 15;
+                    const int gr = mi * 16 + r;
+                    const int gc = di * 16 + c;
+                    if (gr < sq && gc < head_dim) {
+                        gO[int64_t(gr) * o_stride_s + gc] = __float2bfloat16(ws.u.s[idx]);
+                    }
                 }
             }
             __syncwarp();

@@ -8,11 +8,12 @@
 
 use crate::flux::{build_comfy_embed_nd_2x2_f32, build_flux_timestep_embedding_bf16};
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend, CudaGraph, DType, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
-    dk_copy_2d_strided_bf16, dk_layernorm_adaln_bf16, dk_negate_inplace_any,
-    dk_patchify_3d_ex_to_bf16, dk_rms_modulate_bf16, dk_rms_norm_bf16,
-    dk_rms_rope_2x2_strided_bf16, dk_rms_tanh_gated_residual_bf16, dk_silu_bf16, dk_swiglu_bf16,
+    dk_copy_2d_strided_bf16, dk_fused_qk_rms_rope_2x2_inplace_bf16, dk_layernorm_adaln_bf16,
+    dk_negate_inplace_any, dk_patchify_3d_ex_to_bf16, dk_rms_modulate_bf16, dk_rms_norm_bf16,
+    dk_rms_rope_2x2_strided_bf16, dk_rms_tanh_gated_residual_bf16,
+    dk_rms_tanh_resid_rms_modulate_bf16, dk_silu_bf16, dk_swiglu_bf16,
     dk_unpatchify_3d_from_bf16, flash_attn_bf16_checked, EpilogueMode, InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
@@ -300,6 +301,23 @@ fn pack_nextdit_block(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NextDiTStepGraphKey {
+    sig: u64,
+    x_ptr: usize,
+    ctx_ptr: usize,
+    out_ptr: usize,
+    b_ctx: usize,
+    s_cap_raw: usize,
+    c: usize,
+    h: usize,
+    w: usize,
+    in_code: i32,
+    out_code: i32,
+    y_off_bits: u32,
+    x_off_bits: u32,
+}
+
 pub struct NextDiTEngine {
     backend: Arc<CudaBackend>,
     variant: NextDiTVariant,
@@ -362,7 +380,10 @@ pub struct NextDiTEngine {
 
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
+    t_pinned: Option<PinnedHostBuffer>,
+    t_ring_idx: usize,
     warmed_sigs: HashSet<u64>,
+    step_graphs: Vec<(NextDiTStepGraphKey, CudaGraph)>,
 }
 
 impl NextDiTEngine {
@@ -817,7 +838,10 @@ impl NextDiTEngine {
             pe_key: (0, 0, 0, 0, 0),
             scratch_vmm: None,
             scratch_cap: 0,
+            t_pinned: None,
+            t_ring_idx: 0,
             warmed_sigs: HashSet::new(),
+            step_graphs: Vec::new(),
         })
     }
 
@@ -884,6 +908,7 @@ impl NextDiTEngine {
             self.backend.sync_compute()?;
         }
         self.warmed_sigs.clear();
+        self.step_graphs.clear();
         self.streamer.invalidate_graphs();
         self.hook_rt = None;
         self.hook_rt = AdapterHookRuntime::compile(&self.backend, hooks, &self.hook_targets)?;
@@ -899,6 +924,7 @@ impl NextDiTEngine {
             let _ = self.backend.sync_compute();
             self.hook_rt = None;
             self.warmed_sigs.clear();
+            self.step_graphs.clear();
             self.streamer.invalidate_graphs();
         }
     }
@@ -1015,6 +1041,7 @@ impl NextDiTEngine {
                 self.backend.sync_compute()?;
             }
             self.warmed_sigs.clear();
+            self.step_graphs.clear();
             self.streamer.invalidate_graphs();
             self.pe_vmm = None;
             self.pe_vmm = Some(VmmAllocation::alloc(&self.backend, needed_bytes)?);
@@ -1039,12 +1066,90 @@ impl NextDiTEngine {
                 self.backend.sync_compute()?;
             }
             self.warmed_sigs.clear();
+            self.step_graphs.clear();
             self.streamer.invalidate_graphs();
             self.scratch_vmm = None;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, aligned)?);
             self.scratch_cap = aligned;
         }
         Ok(self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn exec_block_adaln(
+        backend: &CudaBackend,
+        blk: &NextDiTBlockSpec,
+        blk_hooks: &NextDiTBlockHookIds,
+        hook_rt: Option<&AdapterHookRuntime>,
+        hook_mid: *mut c_void,
+        w_base: *const c_void,
+        b: usize,
+        dim: usize,
+        adaln_raw_bf16: *const c_void,
+        adaln_silu_bf16: *const c_void,
+        mod_dst: *mut c_void,
+        lscratch: &LinearScratch,
+    ) -> Result<(
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        *const c_void,
+        i64,
+    )> {
+        if let Some(ref adaln_spec) = blk.adaln {
+            let ad_in = if blk.adaln_pre_silu {
+                adaln_silu_bf16
+            } else {
+                adaln_raw_bf16
+            };
+            exec_linear(
+                backend,
+                adaln_spec,
+                w_base,
+                ad_in,
+                b,
+                DType::BF16,
+                InputAct::None,
+                std::ptr::null(),
+                1e-6,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                mod_dst,
+                lscratch,
+            )?;
+            if let (Some(rt), Some(hid)) = (hook_rt, blk_hooks.adaln) {
+                rt.exec_site_idx_bf16(
+                    hid,
+                    ad_in,
+                    mod_dst,
+                    hook_mid,
+                    b,
+                    1,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
+            let m_u8 = mod_dst as *const u8;
+            let stride = (4 * dim) as i64;
+            Ok((
+                m_u8 as *const c_void,
+                m_u8.add(dim * 2) as *const c_void,
+                m_u8.add(2 * dim * 2) as *const c_void,
+                m_u8.add(3 * dim * 2) as *const c_void,
+                stride,
+            ))
+        } else {
+            Ok((
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0i64,
+            ))
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1063,13 +1168,16 @@ impl NextDiTEngine {
         n_kv_heads: usize,
         head_dim: usize,
         ffn_dim: usize,
-        adaln_dim: usize,
+        _adaln_dim: usize,
         norm_eps: f32,
         qk_eps: f32,
         pe_ptr: *const f32,
         adaln_raw_bf16: *const c_void,
         adaln_silu_bf16: *const c_void,
-        mod_buf: *mut c_void,
+        cur_mod_buf: *mut c_void,
+        next_mod_buf: *mut c_void,
+        fused_from_prev: bool,
+        fuse_into_next: Option<(&NextDiTBlockSpec, &NextDiTBlockHookIds, *const c_void)>,
         norm_buf: *mut c_void,
         qkv_buf: *mut c_void,
         q_rot_buf: *mut c_void,
@@ -1086,76 +1194,50 @@ impl NextDiTEngine {
         let kv_dim = n_kv_heads * head_dim;
         let qkv_total = q_dim + 2 * kv_dim;
 
-        // 1. Optional AdaLN `[B, 4 * dim]` = `(scale_msa, gate_msa, scale_mlp, gate_mlp)`
-        let (scale_msa_ptr, gate_msa_ptr, scale_mlp_ptr, gate_mlp_ptr, mod_b_stride) =
-            if let Some(ref adaln_spec) = blk.adaln {
-                let ad_in = if blk.adaln_pre_silu {
-                    adaln_silu_bf16
-                } else {
-                    adaln_raw_bf16
-                };
-                exec_linear(
-                    backend,
-                    adaln_spec,
-                    w_base,
-                    ad_in,
-                    b,
-                    DType::BF16,
-                    InputAct::None,
-                    std::ptr::null(),
-                    1e-6,
-                    EpilogueMode::None,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    mod_buf,
-                    lscratch,
-                )?;
-                if let (Some(rt), Some(hid)) = (hook_rt, blk_hooks.adaln) {
-                    rt.exec_site_idx_bf16(
-                        hid,
-                        ad_in,
-                        mod_buf,
-                        hook_mid,
-                        b,
-                        1,
-                        std::ptr::null(),
-                        false,
-                    )?;
-                }
-                let _ = adaln_dim;
-                let m_u8 = mod_buf as *const u8;
-                let stride = (4 * dim) as i64;
+        // 1 & 2. Optional AdaLN `[B, 4 * dim]` + `norm_buf = RMSNorm(x, attn_norm1) * (1 + scale_msa)`
+        //        Skipped when the preceding same-stage block already precomputed `cur_mod_buf` and fused
+        //        `attn_norm1` modulation into its trailing `dk_rms_tanh_resid_rms_modulate_bf16`!
+        let (gate_msa_ptr, scale_mlp_ptr, gate_mlp_ptr, mod_b_stride) = if fused_from_prev {
+            if blk.adaln.is_some() {
+                let m_u8 = cur_mod_buf as *const u8;
                 (
-                    m_u8 as *const c_void,
                     m_u8.add(dim * 2) as *const c_void,
                     m_u8.add(2 * dim * 2) as *const c_void,
                     m_u8.add(3 * dim * 2) as *const c_void,
-                    stride,
+                    (4 * dim) as i64,
                 )
             } else {
-                (
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    0i64,
-                )
-            };
-
-        // 2. `norm_buf = RMSNorm(x, attn_norm1) * (1 + scale_msa)`
-        dk_rms_modulate_bf16(
-            x_buf,
-            w_u8.add(blk.attn_norm1_off) as *const c_void,
-            scale_msa_ptr,
-            mod_b_stride,
-            norm_buf,
-            b as i32,
-            s_len as i32,
-            dim as i32,
-            norm_eps,
-            stream,
-        );
+                (std::ptr::null(), std::ptr::null(), std::ptr::null(), 0i64)
+            }
+        } else {
+            let (scale_msa_ptr, gm_ptr, sm_ptr, gmlp_ptr, stride) = Self::exec_block_adaln(
+                backend,
+                blk,
+                blk_hooks,
+                hook_rt,
+                hook_mid,
+                w_base,
+                b,
+                dim,
+                adaln_raw_bf16,
+                adaln_silu_bf16,
+                cur_mod_buf,
+                lscratch,
+            )?;
+            dk_rms_modulate_bf16(
+                x_buf,
+                w_u8.add(blk.attn_norm1_off) as *const c_void,
+                scale_msa_ptr,
+                stride,
+                norm_buf,
+                b as i32,
+                s_len as i32,
+                dim as i32,
+                norm_eps,
+                stream,
+            );
+            (gm_ptr, sm_ptr, gmlp_ptr, stride)
+        };
 
         // 3. `qkv_buf = QKV(norm_buf)` -> `[B * S, q_dim + 2 * kv_dim]`
         exec_linear(
@@ -1188,71 +1270,115 @@ impl NextDiTEngine {
             )?;
         }
 
-        // 4. Per-head QK RMSNorm + `EmbedND` 2x2 RoPE -> `q_rot_buf [B, S, q_dim]`, `k_rot_buf [B, S, kv_dim]`
+        // 4. Per-head QK RMSNorm + `EmbedND` 2x2 RoPE:
+        //    Fast path (`(head_dim & 7) == 0`): single 4-warp in-place kernel directly inside `qkv_buf`,
+        //    eliminating `q_rot_buf` + `k_rot_buf` HBM writes/reads and halving kernel launches!
         let qkv_b_stride = (s_len * qkv_total) as i64;
         let qkv_s_stride = qkv_total as i64;
         let rot_pairs = (head_dim / 2) as i32;
-        dk_rms_rope_2x2_strided_bf16(
-            qkv_buf,
-            qkv_b_stride,
-            qkv_s_stride,
-            w_u8.add(blk.q_norm_off) as *const c_void,
-            pe_ptr,
-            1,
-            rot_pairs,
-            q_rot_buf,
-            (s_len * q_dim) as i64,
-            q_dim as i64,
-            b as i32,
-            s_len as i32,
-            n_heads as i32,
-            head_dim as i32,
-            1, // per-head RMSNorm(head_dim)
-            qk_eps,
-            stream,
-        );
-        dk_rms_rope_2x2_strided_bf16(
-            (qkv_buf as *const u8).add(q_dim * 2) as *const c_void,
-            qkv_b_stride,
-            qkv_s_stride,
-            w_u8.add(blk.k_norm_off) as *const c_void,
-            pe_ptr,
-            1,
-            rot_pairs,
-            k_rot_buf,
-            (s_len * kv_dim) as i64,
-            kv_dim as i64,
-            b as i32,
-            s_len as i32,
-            n_kv_heads as i32,
-            head_dim as i32,
-            1,
-            qk_eps,
-            stream,
-        );
-
-        // 5. `CuTe FlashAttention-2` (zero-copy strided `V` straight out of `qkv_buf`!)
         let v_ptr = (qkv_buf as *const u8).add((q_dim + kv_dim) * 2) as *const c_void;
-        flash_attn_bf16_checked(
-            q_rot_buf,
-            s_len * q_dim,
-            q_dim,
-            k_rot_buf,
-            s_len * kv_dim,
-            kv_dim,
-            v_ptr,
-            s_len * qkv_total,
-            qkv_total,
-            attn_out_buf,
-            b,
-            s_len,
-            s_len,
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            false,
-            stream,
-        )?;
+        if (head_dim & 7) == 0 {
+            // `Q` normalized+rotated in-place inside `qkv_buf` (read 1x by FA2);
+            // `K` written compactly into `k_rot_buf [B, S, kv_dim]` for dense L2 cache reuse across FA2 query tiles!
+            dk_fused_qk_rms_rope_2x2_inplace_bf16(
+                qkv_buf,
+                qkv_b_stride,
+                qkv_s_stride,
+                q_dim as i32,
+                k_rot_buf,
+                w_u8.add(blk.q_norm_off) as *const c_void,
+                w_u8.add(blk.k_norm_off) as *const c_void,
+                pe_ptr,
+                1,
+                rot_pairs,
+                b as i32,
+                s_len as i32,
+                n_heads as i32,
+                n_kv_heads as i32,
+                head_dim as i32,
+                qk_eps,
+                stream,
+            );
+            flash_attn_bf16_checked(
+                qkv_buf,
+                s_len * qkv_total,
+                qkv_total,
+                k_rot_buf,
+                s_len * kv_dim,
+                kv_dim,
+                v_ptr,
+                s_len * qkv_total,
+                qkv_total,
+                attn_out_buf,
+                b,
+                s_len,
+                s_len,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                false,
+                stream,
+            )?;
+        } else {
+            dk_rms_rope_2x2_strided_bf16(
+                qkv_buf,
+                qkv_b_stride,
+                qkv_s_stride,
+                w_u8.add(blk.q_norm_off) as *const c_void,
+                pe_ptr,
+                1,
+                rot_pairs,
+                q_rot_buf,
+                (s_len * q_dim) as i64,
+                q_dim as i64,
+                b as i32,
+                s_len as i32,
+                n_heads as i32,
+                head_dim as i32,
+                1,
+                qk_eps,
+                stream,
+            );
+            dk_rms_rope_2x2_strided_bf16(
+                (qkv_buf as *const u8).add(q_dim * 2) as *const c_void,
+                qkv_b_stride,
+                qkv_s_stride,
+                w_u8.add(blk.k_norm_off) as *const c_void,
+                pe_ptr,
+                1,
+                rot_pairs,
+                k_rot_buf,
+                (s_len * kv_dim) as i64,
+                kv_dim as i64,
+                b as i32,
+                s_len as i32,
+                n_kv_heads as i32,
+                head_dim as i32,
+                1,
+                qk_eps,
+                stream,
+            );
+            flash_attn_bf16_checked(
+                q_rot_buf,
+                s_len * q_dim,
+                q_dim,
+                k_rot_buf,
+                s_len * kv_dim,
+                kv_dim,
+                v_ptr,
+                s_len * qkv_total,
+                qkv_total,
+                attn_out_buf,
+                b,
+                s_len,
+                s_len,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                false,
+                stream,
+            )?;
+        }
 
         // 6. `norm_buf = attn_out(attn_out_buf)` + `x += tanh(gate_msa) * RMSNorm(norm_buf, attn_norm2)`
         exec_linear(
@@ -1284,22 +1410,13 @@ impl NextDiTEngine {
                 false,
             )?;
         }
-        dk_rms_tanh_gated_residual_bf16(
+        // Fused `x += tanh(gate_msa) * RMSNorm(norm_buf, attn_norm2)` + `norm_buf = RMSNorm(x, ffn_norm1) * (1 + scale_mlp)`!
+        dk_rms_tanh_resid_rms_modulate_bf16(
             x_buf,
             norm_buf,
             w_u8.add(blk.attn_norm2_off) as *const c_void,
             gate_msa_ptr,
             mod_b_stride,
-            b as i32,
-            s_len as i32,
-            dim as i32,
-            norm_eps,
-            stream,
-        );
-
-        // 7. FFN: `norm_buf = RMSNorm(x, ffn_norm1) * (1 + scale_mlp)` -> `[w1; w3]` -> `SwiGLU` -> `w2` -> `x += tanh(gate_mlp) * RMSNorm(ffn_out, ffn_norm2)`
-        dk_rms_modulate_bf16(
-            x_buf,
             w_u8.add(blk.ffn_norm1_off) as *const c_void,
             scale_mlp_ptr,
             mod_b_stride,
@@ -1310,6 +1427,8 @@ impl NextDiTEngine {
             norm_eps,
             stream,
         );
+
+        // 7. FFN: `[w1; w3]` -> `SwiGLU` -> `w2` -> `x += tanh(gate_mlp) * RMSNorm(ffn_out, ffn_norm2)`
         exec_linear(
             backend,
             &blk.ffn_w13,
@@ -1375,18 +1494,52 @@ impl NextDiTEngine {
                 false,
             )?;
         }
-        dk_rms_tanh_gated_residual_bf16(
-            x_buf,
-            norm_buf,
-            w_u8.add(blk.ffn_norm2_off) as *const c_void,
-            gate_mlp_ptr,
-            mod_b_stride,
-            b as i32,
-            s_len as i32,
-            dim as i32,
-            norm_eps,
-            stream,
-        );
+        if let Some((next_blk, next_bh, next_w_base)) = fuse_into_next {
+            let (next_scale_msa, _, _, _, next_stride) = Self::exec_block_adaln(
+                backend,
+                next_blk,
+                next_bh,
+                hook_rt,
+                hook_mid,
+                next_w_base,
+                b,
+                dim,
+                adaln_raw_bf16,
+                adaln_silu_bf16,
+                next_mod_buf,
+                lscratch,
+            )?;
+            let next_w_u8 = next_w_base as *const u8;
+            dk_rms_tanh_resid_rms_modulate_bf16(
+                x_buf,
+                norm_buf,
+                w_u8.add(blk.ffn_norm2_off) as *const c_void,
+                gate_mlp_ptr,
+                mod_b_stride,
+                next_w_u8.add(next_blk.attn_norm1_off) as *const c_void,
+                next_scale_msa,
+                next_stride,
+                norm_buf,
+                b as i32,
+                s_len as i32,
+                dim as i32,
+                norm_eps,
+                stream,
+            );
+        } else {
+            dk_rms_tanh_gated_residual_bf16(
+                x_buf,
+                norm_buf,
+                w_u8.add(blk.ffn_norm2_off) as *const c_void,
+                gate_mlp_ptr,
+                mod_b_stride,
+                b as i32,
+                s_len as i32,
+                dim as i32,
+                norm_eps,
+                stream,
+            );
+        }
         Ok(())
     }
 
@@ -1598,7 +1751,8 @@ impl NextDiTEngine {
         let off_t_hid = next(&mut off, b * self.t_hidden_dim * 2);
         let off_adaln_raw = next(&mut off, b * self.adaln_dim * 2);
         let off_adaln_silu = next(&mut off, b * self.adaln_dim * 2);
-        let off_mod = next(&mut off, b * 4 * dim * 2);
+        let off_mod0 = next(&mut off, b * 4 * dim * 2);
+        let off_mod1 = next(&mut off, b * 4 * dim * 2);
         let off_norm = next(&mut off, max_rows * dim * 2);
         let off_qkv = next(&mut off, max_rows * qkv_total * 2);
         let off_q_rot = next(&mut off, max_rows * q_dim * 2);
@@ -1642,6 +1796,11 @@ impl NextDiTEngine {
                 max_rows * max_k.max(dim) * 2
             },
         );
+        let off_extra_stage = if b > 1 {
+            next(&mut off, b * (s_cap_pad + s_img_pad) * dim * 2)
+        } else {
+            0usize
+        };
         let total_scratch = off;
 
         let base = self.ensure_scratch(total_scratch)?;
@@ -1654,7 +1813,9 @@ impl NextDiTEngine {
         let t_hid_buf = base.add(off_t_hid) as *mut c_void;
         let adaln_raw_buf = base.add(off_adaln_raw) as *mut c_void;
         let adaln_silu_buf = base.add(off_adaln_silu) as *mut c_void;
-        let mod_buf = base.add(off_mod) as *mut c_void;
+        let mod_buf0 = base.add(off_mod0) as *mut c_void;
+        let mod_buf1 = base.add(off_mod1) as *mut c_void;
+        let mod_buf = mod_buf0;
         let norm_buf = base.add(off_norm) as *mut c_void;
         let qkv_buf = base.add(off_qkv) as *mut c_void;
         let q_rot_buf = base.add(off_q_rot) as *mut c_void;
@@ -1676,7 +1837,21 @@ impl NextDiTEngine {
         let stem_base = self.stem_head_vmm.as_ptr();
         let stem_u8 = stem_base as *const u8;
 
+        let in_code = match x_dtype {
+            DType::F32 => 0,
+            DType::BF16 => 1,
+            DType::F16 => 2,
+            other => bail!("Unsupported NextDiT input dtype {other:?}"),
+        };
+        let out_code = match out_dtype {
+            DType::F32 => 0,
+            DType::BF16 => 1,
+            DType::F16 => 2,
+            other => bail!("Unsupported NextDiT output dtype {other:?}"),
+        };
+
         // 1. Timestep embedding: `t_model = (1.0 - timestep) * time_scale` -> `[cos, sin]` 256-dim
+        //    Copied from a 16-slot pinned host ring buffer so consecutive async steps never stall!
         let mut t_scaled = Vec::with_capacity(b);
         for bi in 0..b {
             let ts = if timesteps_host.len() == 1 {
@@ -1687,19 +1862,75 @@ impl NextDiTEngine {
             t_scaled.push(1.0 - ts);
         }
         let t_emb_bf16 = build_flux_timestep_embedding_bf16(&t_scaled, 256, self.time_scale);
-        self.scratch_vmm
+        let t_slot_bytes = (t_emb_bf16.len() * 2 + 255) & !255;
+        let t_ring_need = (16 * t_slot_bytes).max(65536);
+        if self
+            .t_pinned
             .as_ref()
-            .unwrap()
-            .copy_from_host_async(off_t_freq, bytemuck::cast_slice(&t_emb_bf16), stream)?;
-        exec_linear(
-            &self.backend,
-            &self.t_in_0,
-            stem_base,
-            t_freq_buf,
-            b,
-            DType::BF16,
-            InputAct::None,
-            std::ptr::null(),
+            .map(|p| p.as_slice().len() < t_ring_need)
+            .unwrap_or(true)
+        {
+            self.backend.sync_compute()?;
+            self.t_pinned = Some(PinnedHostBuffer::alloc(t_ring_need)?);
+            self.t_ring_idx = 0;
+        }
+        let t_slot_off = (self.t_ring_idx & 15) * t_slot_bytes;
+        self.t_ring_idx = self.t_ring_idx.wrapping_add(1);
+        let t_raw = bytemuck::cast_slice(&t_emb_bf16);
+        let pbuf = self.t_pinned.as_mut().unwrap();
+        pbuf.as_mut_slice()[t_slot_off..t_slot_off + t_raw.len()].copy_from_slice(t_raw);
+        self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+            off_t_freq,
+            &pbuf.as_slice()[t_slot_off..t_slot_off + t_raw.len()],
+            stream,
+        )?;
+
+        let hook_mask = self
+            .hook_rt
+            .as_ref()
+            .map(|rt| rt.active_hook_bitmask())
+            .unwrap_or(0);
+        let sig = ((b as u64) << 48)
+            ^ ((s_cap_pad as u64) << 32)
+            ^ ((s_img_pad as u64) << 16)
+            ^ (hook_mask.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let all_resident = self.streamer.num_resident() == self.blocks.len();
+        let step_key = NextDiTStepGraphKey {
+            sig,
+            x_ptr: x_dev as usize,
+            ctx_ptr: context_bf16_dev as usize,
+            out_ptr: out_dev as usize,
+            b_ctx,
+            s_cap_raw,
+            c,
+            h,
+            w,
+            in_code,
+            out_code,
+            y_off_bits: y_patch_off.to_bits(),
+            x_off_bits: x_patch_off.to_bits(),
+        };
+        if all_resident && self.warmed_sigs.contains(&sig) {
+            if let Some((_, ref g)) = self.step_graphs.iter().find(|(k, _)| *k == step_key) {
+                self.backend.launch_graph(g)?;
+                return Ok(());
+            }
+        }
+        let capturing_whole_step = all_resident && self.warmed_sigs.contains(&sig);
+        if capturing_whole_step {
+            self.backend.begin_graph_capture()?;
+        }
+
+        let step_body_res = (|| -> Result<()> {
+            exec_linear(
+                &self.backend,
+                &self.t_in_0,
+                stem_base,
+                t_freq_buf,
+                b,
+                DType::BF16,
+                InputAct::None,
+                std::ptr::null(),
             1e-6,
             EpilogueMode::None,
             std::ptr::null_mut(),
@@ -1866,12 +2097,6 @@ impl NextDiTEngine {
         }
 
         // 3. Patchify `x_dev` (`c_innermost = 1`) -> `patch_in_buf [b, s_img_raw, patch_dim]` -> `x_embedder` -> `norm_buf` -> assemble `img_seq [b, s_img_pad, dim]`
-        let in_code = match x_dtype {
-            DType::F32 => 0,
-            DType::BF16 => 1,
-            DType::F16 => 2,
-            other => bail!("Unsupported NextDiT input dtype {other:?}"),
-        };
         dk_patchify_3d_ex_to_bf16(
             x_dev,
             patch_in_buf,
@@ -1968,31 +2193,8 @@ impl NextDiTEngine {
             }
             (cap_region, img_region)
         } else {
-            // For `b > 1`, allocate `cap_stage` + `img_stage` at the end of scratch by re-ensuring if needed
-            let extra_stage_bytes = align(b * (s_cap_pad + s_img_pad) * dim * 2);
-            let base2 = self.ensure_scratch(total_scratch + extra_stage_bytes)?;
-            // Rebind pointers if `ensure_scratch` grew `scratch_vmm`
-            if base2 != base {
-                // Re-run via recursive call now that `scratch_cap` is grown!
-                return self.forward_tile_device(
-                    x_dev,
-                    b,
-                    c,
-                    h,
-                    w,
-                    x_dtype,
-                    timesteps_host,
-                    context_bf16_dev,
-                    b_ctx,
-                    s_cap_raw,
-                    y_patch_off,
-                    x_patch_off,
-                    out_dev,
-                    out_dtype,
-                );
-            }
-            let cap_st = base2.add(total_scratch) as *mut c_void;
-            let img_st = base2.add(total_scratch + b * s_cap_pad * dim * 2) as *mut c_void;
+            let cap_st = base.add(off_extra_stage) as *mut c_void;
+            let img_st = base.add(off_extra_stage + b * s_cap_pad * dim * 2) as *mut c_void;
             dinkster_hal::d2d_copy_async(cap_st, joint_buf, b * s_cap_pad * dim * 2, stream)?;
             exec_linear(
                 &self.backend,
@@ -2060,16 +2262,7 @@ impl NextDiTEngine {
             (cap_st, img_st)
         };
 
-        let hook_mask = self
-            .hook_rt
-            .as_ref()
-            .map(|rt| rt.active_hook_bitmask())
-            .unwrap_or(0);
-        let sig = ((b as u64) << 48)
-            ^ ((s_cap_pad as u64) << 32)
-            ^ ((s_img_pad as u64) << 16)
-            ^ (hook_mask.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let graph_sig = if self.warmed_sigs.contains(&sig) {
+        let graph_sig = if !capturing_whole_step && self.warmed_sigs.contains(&sig) {
             Some(sig)
         } else {
             None
@@ -2087,6 +2280,10 @@ impl NextDiTEngine {
         let qk_eps = self.qk_eps;
         let last_refiner_idx = (self.n_ctx_refiner + self.n_noise_refiner).saturating_sub(1);
         let has_refiners = (self.n_ctx_refiner + self.n_noise_refiner) > 0;
+        let res_ptrs: Vec<Option<*const c_void>> = (0..blocks_ref.len())
+            .map(|i| self.streamer.resident_block_ptr(i))
+            .collect();
+        let mod_slots = [mod_buf0, mod_buf1];
 
         self.streamer.run_all(graph_sig, |bi, w_ptr, be| {
             let blk = &blocks_ref[bi];
@@ -2095,6 +2292,18 @@ impl NextDiTEngine {
                 NextDiTStageKind::ContextRefiner => (cap_stage_ptr, s_cap_pad, cap_pe_ptr),
                 NextDiTStageKind::NoiseRefiner => (img_stage_ptr, s_img_pad, noise_pe_ptr),
                 NextDiTStageKind::JointLayer => (joint_buf, s_joint, joint_pe_ptr),
+            };
+            let fused_from_prev = bi > 0
+                && res_ptrs[bi - 1].is_some()
+                && res_ptrs[bi].is_some()
+                && blocks_ref[bi - 1].stage == blk.stage;
+            let fuse_into_next = if bi + 1 < blocks_ref.len()
+                && res_ptrs[bi].is_some()
+                && blocks_ref[bi + 1].stage == blk.stage
+            {
+                res_ptrs[bi + 1].map(|nw| (&blocks_ref[bi + 1], &bhooks_ref[bi + 1], nw))
+            } else {
+                None
             };
             Self::exec_block(
                 be,
@@ -2117,7 +2326,10 @@ impl NextDiTEngine {
                 pe_p,
                 adaln_raw_buf,
                 adaln_silu_buf,
-                mod_buf,
+                mod_slots[bi & 1],
+                mod_slots[(bi + 1) & 1],
+                fused_from_prev,
+                fuse_into_next,
                 norm_buf,
                 qkv_buf,
                 q_rot_buf,
@@ -2259,12 +2471,6 @@ impl NextDiTEngine {
             )?;
         }
 
-        let out_code = match out_dtype {
-            DType::F32 => 0,
-            DType::BF16 => 1,
-            DType::F16 => 2,
-            other => bail!("Unsupported NextDiT output dtype {other:?}"),
-        };
         dk_unpatchify_3d_from_bf16(
             final_out_buf,
             (s_img_raw * patch_dim) as i64,
@@ -2288,6 +2494,41 @@ impl NextDiTEngine {
             out_code,
             stream,
         );
+        Ok(())
+        })();
+
+        if capturing_whole_step {
+            let cap_res = self.backend.end_graph_capture();
+            step_body_res?;
+            if let Ok(g) = cap_res {
+                self.backend.launch_graph(&g)?;
+                if self.step_graphs.len() >= 4 {
+                    self.step_graphs.remove(0);
+                }
+                self.step_graphs.push((step_key, g));
+            } else {
+                // Fallback if stream capture failed for any reason
+                self.warmed_sigs.remove(&sig);
+                return self.forward_tile_device(
+                    x_dev,
+                    b,
+                    c,
+                    h,
+                    w,
+                    x_dtype,
+                    timesteps_host,
+                    context_bf16_dev,
+                    b_ctx,
+                    s_cap_raw,
+                    y_patch_off,
+                    x_patch_off,
+                    out_dev,
+                    out_dtype,
+                );
+            }
+        } else {
+            step_body_res?;
+        }
         Ok(())
     }
 
@@ -2375,6 +2616,9 @@ impl ParkableStage for NextDiTEngine {
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         self.warmed_sigs.clear();
+        self.step_graphs.clear();
+        self.t_pinned = None;
+        self.t_ring_idx = 0;
         if let Some(v) = self.pe_vmm.take() {
             freed += v.mapped_bytes();
         }

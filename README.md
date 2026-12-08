@@ -183,16 +183,16 @@ Universal 4-bit `exec_linear` (`Blackwell sm_120a NVFP4 m16n8k64` + `NVFP4-AWQ W
 | `CLIP-G` (`ClipTokenizer` + `ClipTextEngine`) | `18.30 ms` | `2.38 ms` (`1,774 MiB` VMM) | `7.69x` | `tok_exact = true`, `penult cos = 0.999832`, `proj_pooled cos = 0.999956` |
 | `T5-XXL` (`T5FastTokenizer` + `T5EncoderEngine`, `256` tok) | `58.20 ms` | `20.24 ms` (`9.34 GiB` VMM) | `2.88x` | `tok_exact = true`, `cos = 0.979677` (`FP32` RMSNorm vs `BF16` T5-v1.1) |
 | `UMT5-XXL` (pure-Rust embedded `spiece_model` + `T5EncoderEngine`, `512` tok) | `101.64 ms` | `22.19 ms` (`9.44 GiB` VMM) | `4.58x` (`-2.1 GB` embed VRAM) | `spiece_exact = true`, `cos = 0.997953` (`23.88 dB` SQNR) |
-| `Qwen-Image` 20B `FP8 E4M3` (`512x512`, 1-byte/param Tensor Core) | `120.60 ms` | `53.87 ms` (`19.57 GiB` VMM, `60/60` res) | `2.24x` | `cos = 0.998537` (`21.47 dB` SQNR) |
+| `Qwen-Image` 20B `FP8 E4M3` (`512x512`, 1-byte/param Tensor Core) | `120.41 ms` | `48.59 ms` (`19.57 GiB` VMM, `60/60` res) | `2.48x` | `cos = 0.995753` (`20.72 dB` SQNR) |
 | `Qwen-Image` 20B `FP8` + `InstantX ControlNet-Union` (`strength=0.8`) | `133.40 ms` | `61.71 ms` (zero-copy `ceil(60/5)` slots) | `2.16x` | `cos = 0.998948` (`23.11 dB` SQNR) |
 | `Wan 2.1 VACE 1.3B` (`5x32x32` video + 96-ch VACE hint blocks) | `44.85 ms` | `20.82 ms` | `2.15x` | `cos = 0.999789` (`33.74 dB` SQNR) |
-| `SD1.5 ConvUNet` + `ControlNet v1.1 Scribble` (`512x512`, `strength=0.85`) | `38.77 ms` | `14.84 ms` (NHWC zero-copy skip slots) | `2.61x` | `cos = 0.999994` (`48.90 dB` SQNR) |
+| `SD1.5 ConvUNet` + `ControlNet v1.1 Scribble` (`512x512`, `strength=0.85`) | `33.60 ms` | `10.66 ms` (NHWC zero-copy skip slots) | `3.15x` | `cos = 0.999994` (`49.40 dB` SQNR) |
 | `Flux.1-dev` + `InstantX ControlNet` (`512x512`, `strength=0.75`) | `71.64 ms` | `67.48 ms` (zero-copy double-block slots) | `1.06x` | `cos = 0.999981` (`44.11 dB` SQNR) |
-| `Chroma1-HD` (`FluxEngine` `Approximator` strided `342`-vector modulation) | `55.85 ms` | `56.46 ms` (`17.41 GiB` VMM) | `0.99x` | `cos = 0.999811` (`34.23 dB` SQNR) |
-| `NextDiT` `Z-Image` (`512x512`, `cap_pad_token` / `x_pad_token` `32`-align) | `38.75 ms` | `42.24 ms` (`12.31 GiB` VMM) | `0.92x` | `cos = 0.999722` (`32.52 dB` SQNR) |
-| `NextDiT` `OmniGen2` (`512x512`, dual refiner + joint `[40,40,40]` RoPE) | `28.40 ms` | `30.37 ms` (`7.80 GiB` VMM) | `0.94x` | `cos = 0.999958` (`40.35 dB` SQNR) |
-| `Wan 2.1` Causal 3D `WanVaeEngine` (`z=16`, `9x128x128` RGB video) | `25.93 ms` dec / `17.92 ms` enc | `30.67 ms` dec / `18.04 ms` enc (`NTHWC`) | `O(1)` `CACHE_T=2` chunks | `decode cos = 0.999978`, `encode cos = 0.999990` |
-| `Wan 2.2` Causal 3D `WanVaeEngine` (`z=48`, `patch=2`, `DupUp3D`/`AvgDown3D`) | `25.96 ms` dec / `21.56 ms` enc | `27.57 ms` dec / `8.96 ms` enc (`NTHWC`) | `2.41x` faster encode | `decode cos = 0.999965`, `encode cos = 0.995952` |
+| `Chroma1-HD` (`FluxEngine` `Approximator` strided `342`-vector modulation) | `55.74 ms` | `51.14 ms` (`17.41 GiB` VMM) | `1.09x` | `cos = 0.999903` (`37.13 dB` SQNR) |
+| `NextDiT` `Z-Image` (`512x512`, `cap_pad_token` / `x_pad_token` `32`-align) | `38.84 ms` | `36.18 ms` (`12.31 GiB` VMM) | `1.07x` | `cos = 0.999626` (`31.26 dB` SQNR) |
+| `NextDiT` `OmniGen2` (`512x512`, dual refiner + joint `[40,40,40]` RoPE) | `28.16 ms` | `22.92 ms` (`7.80 GiB` VMM) | `1.23x` | `cos = 0.999835` (`34.56 dB` SQNR) |
+| `Wan 2.1` Causal 3D `WanVaeEngine` (`z=16`, `9x128x128` RGB video) | `25.50 ms` dec / `18.41 ms` enc | `14.85 ms` dec / `7.91 ms` enc (`NTHWC`) | `1.72x` dec / `2.33x` enc | `decode cos = 0.999978`, `encode cos = 0.999992` |
+| `Wan 2.2` Causal 3D `WanVaeEngine` (`z=48`, `patch=2`, `DupUp3D`/`AvgDown3D`) | `26.47 ms` dec / `18.66 ms` enc | `20.15 ms` dec / `5.08 ms` enc (`NTHWC`) | `1.31x` dec / `3.68x` enc | `decode cos = 0.999973`, `encode cos = 0.996638` |
 | Pure-Rust Prompt -> `ClipTextEngine` -> `ConvUNet` (4s CFG) -> `AutoencoderKL` | Multi-stage Python | `102.22 ms` total (`0 B` inactive model VMM) | Zero Python / zero reload | `100%` finite RGB pixels with `ParkableStage` transitions |
 
 ### 13. Persistent `dinkster-cli serve` Daemon (`DKSV` v1), Multi-Arch CUDA Fatbin, & Universal `py3-none-*` Wheel (`v10`)
@@ -207,6 +207,28 @@ Universal 4-bit `exec_linear` (`Blackwell sm_120a NVFP4 m16n8k64` + `NVFP4-AWQ W
 | Persistent `Qwen3-VL-32B NVFP4-AWQ` Prefix KV Cache Across Daemon Requests (`24 GiB` cap) | `376.18 ms` full -> `72.15 ms` prefix hit | `5.21x` speedup across dynamic suffixes, `cos = 0.999998` vs full encode |
 | Multi-Stream `MiniMax-H3` Joint AV RPC (`comfy.LATENT.video` `[24,3,8,8]` + `audio` `[32,2,16]`) | `1,438.82 ms` (auto-parked `13.94 GB` `Qwen3-VL`) | Simultaneous video + audio binary streams in 1 `DKSV` frame |
 | 6-Stage Co-Hosted Residency (`Qwen3-VL` + `H3` + `CLIP` + `UNet` + `2D VAE` + `Wan 3D VAE` in `24 GiB`) | Warm prompt->RGB `173.92 ms`; `Wan 2.1 3D VAE` `26.08 ms` enc / `39.20 ms` dec | `0 B` model VMM between stages & `0 B` residual model VMM after `park_all()` |
+
+### 14. Foundational Shared-Primitive Optimization Pass (`v11` vs Upstream ComfyUI `237920d` on `RTX PRO 6000 Blackwell`)
+
+Engine-wide shared primitives benefiting all current and future UNet, DiT, MMDiT, and 2D/3D VAE architectures (`benches/run_v11_optimization_pass.py`, raw summary in `benches/results/v11_opt_pass/v11_summary.json`):
+- **`dinkster-hal` Top-16 `cuBLASLt` Autotuning + Dynamic CUDA 13 `libcublasLt` Auto-Upgrade**: Benchmarks up to 16 `cublasLtMatmulAlgoGetHeuristic` candidates per `(M, N, K, dtype, bias)` signature on first eager execution before `CudaGraph` capture, and dynamically upgrades to `libcublasLt.so.13` / `cublasLt64_13.dll` whenever present in the host process or Python `nvidia.cu13` environment.
+- **Bandwidth- vs Compute-Aware Zero-`im2col` Tensor Core `mma.m16n8k16` Implicit-GEMM Convolutions (`implicit_conv.cu`)**: Double-buffered `cp.async` implicit-GEMM 2D (`NHWC`) & causal 3D (`NTHWC`) convolution with fused `FP32` bias + residual add eliminates `27x` 3D and large-batch `N=32` video 2D `im2col` HBM spills while keeping L2-resident low-M tiles on Split-K `cuBLASLt`.
+- **4-Warp Fused In-Place & Dual-Stream `QKV` `QK-RMSNorm` + `2x2` RoPE + Inter-Block Residual/Modulate Fusion**: Single-launch `dk_fused_qk_rms_rope_2x2_inplace_bf16`, `dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16` (`6 -> 1` kernel launch per `Flux`/`Chroma`/`Qwen-Image` double-stream block), `smem`-cached `dk_rms_tanh_resid_rms_modulate_bf16` across both mid-block and inter-block `NextDiT` boundaries, whole-step `NextDiT` `CudaGraph` replay, and occupancy-aware `64x64` vs `128x32` `CuTe FlashAttention-2` tile dispatch.
+- **Vectorized `uint4` (`128`-bit) `AnimateDiff` & `ConvUNet` Kernels**: Fused `dk_ad_ln_bfsc_to_bsfc_pe_bf16` + `dk_ad_bsfc_to_bfsc_add_bf16`, bank-conflict-free `uint4` `fa2_short_seq_wmma_bf16_kernel`, 2-HBM-pass `FP64`-accumulated vectorized `GroupNorm`, and `uint4` `upsample2x`/`avgpool2x`/`concat`/`SwiGLU`/`AdaLN`.
+
+| Workload & Real Checkpoint | Before (`v9`/`v6`) | After (`v11` Rust) | ComfyUI (`237920d`) | Speedup (`Before -> After`) | Numerical Parity (`cos`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `Wan 2.1` 3D VAE `decode` (`9x128x128` RGB) | `30.67 ms` | `14.85 ms` | `25.50 ms` | `0.85x -> 1.72x` | `0.999978` |
+| `Wan 2.1` 3D VAE `encode` (`9x128x128` RGB) | `18.04 ms` | `7.91 ms` | `18.41 ms` | `0.99x -> 2.33x` | `0.999992` |
+| `Wan 2.2` 3D VAE `decode` (`patch=2`, `z=48`) | `27.57 ms` | `20.15 ms` | `26.47 ms` | `0.94x -> 1.31x` | `0.999973` |
+| `Wan 2.2` 3D VAE `encode` (`patch=2`, `z=48`) | `8.96 ms` | `5.08 ms` | `18.66 ms` | `2.41x -> 3.68x` | `0.996638` |
+| `NextDiT` `OmniGen2` (`512x512` step) | `30.37 ms` | `22.92 ms` | `28.16 ms` | `0.94x -> 1.23x` | `0.999835` |
+| `NextDiT` `Z-Image` (`512x512` step) | `42.33 ms` | `36.18 ms` | `38.84 ms` | `0.92x -> 1.07x` | `0.999626` |
+| `Chroma1-HD` (`512x512` step) | `56.50 ms` | `51.14 ms` | `55.74 ms` | `0.99x -> 1.09x` | `0.999903` |
+| `AnimateDiff-Evolved v2` (`24f` Looped `384x384`, 6s CFG) | `1.473s` | `1.198s` | `1.251s` | `0.85x -> 1.045x` | `0.999229` (`1-step`) |
+| `AnimateDiff-Evolved v2` (`16f` `512x512` warm CFG step) | `218.90 ms` | `195.99 ms` | `199.59 ms` | `0.92x -> 1.018x` | `0.999755` (`1-step`) |
+| `Qwen-Image` 20B `FP8 E4M3` (`512x512` step) | `53.87 ms` | `48.59 ms` | `120.41 ms` | `2.24x -> 2.48x` | `0.995753` |
+| `SD1.5 ConvUNet` + `ControlNet v1.1` (`512x512` step) | `14.88 ms` | `10.66 ms` | `33.60 ms` | `2.61x -> 3.15x` | `0.999994` |
 
 Raw benchmark and parity JSON records are stored in `benches/results/`.
 

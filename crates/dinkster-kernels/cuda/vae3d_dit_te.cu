@@ -71,7 +71,9 @@ __device__ __forceinline__ float block_reduce_sum_256(float v, float* s_warp) {
         }
     }
     __syncthreads();
-    return s_warp[0];
+    float res = s_warp[0];
+    __syncthreads();
+    return res;
 }
 
 // ============================================================================
@@ -173,7 +175,8 @@ __global__ void rms_modulate_bf16_kernel(
     __nv_bfloat16* o_row = out + (int64_t)row * dim;
     const __nv_bfloat16* sc_row = scale_bf16 ? (scale_bf16 + (int64_t)b * scale_b_stride) : nullptr;
 
-    if ((dim & 7) == 0 && (((uintptr_t)x_row | (uintptr_t)o_row | (uintptr_t)rms_w | (uintptr_t)sc_row) & 15u) == 0) {
+    if (dim <= 8192 && (dim & 7) == 0 && (((uintptr_t)x_row | (uintptr_t)o_row | (uintptr_t)rms_w | (uintptr_t)sc_row) & 15u) == 0) {
+        __shared__ uint4 smem_x[1024];
         int dim_v8 = dim >> 3;
         const uint4* xv = reinterpret_cast<const uint4*>(x_row);
         const uint4* wv = rms_w ? reinterpret_cast<const uint4*>(rms_w) : nullptr;
@@ -183,6 +186,7 @@ __global__ void rms_modulate_bf16_kernel(
         float sq_sum = 0.0f;
         for (int i = threadIdx.x; i < dim_v8; i += 256) {
             uint4 ux = xv[i];
+            smem_x[i] = ux;
             const __nv_bfloat16* px = reinterpret_cast<const __nv_bfloat16*>(&ux);
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
@@ -194,7 +198,7 @@ __global__ void rms_modulate_bf16_kernel(
         float inv_rms = rsqrtf(sq_sum / (float)dim + eps);
 
         for (int i = threadIdx.x; i < dim_v8; i += 256) {
-            uint4 ux = xv[i];
+            uint4 ux = smem_x[i];
             uint4 uw = wv ? wv[i] : make_uint4(0, 0, 0, 0);
             uint4 us = sv ? sv[i] : make_uint4(0, 0, 0, 0);
             const __nv_bfloat16* px = reinterpret_cast<const __nv_bfloat16*>(&ux);

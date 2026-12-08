@@ -19,7 +19,7 @@ use crate::autoencoder_kl::{
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{CudaBackend, CudaGraph, DType, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
-    dk_ad_bfsc_to_bsfc_pe_bf16, dk_ad_bsfc_to_bfsc_bf16, dk_ad_gather_window_bf16,
+    dk_ad_bsfc_to_bfsc_add_bf16, dk_ad_gather_window_bf16, dk_ad_ln_bfsc_to_bsfc_pe_bf16,
     dk_add_emb_nhwc_bf16, dk_add_inplace_bf16, dk_avgpool2x_nhwc_bf16, dk_bias_add_residual_bf16,
     dk_concat_last_dim_bf16, dk_fa2_fwd, dk_geglu_bf16, dk_layernorm_adaln_bf16,
     dk_nchw_to_nhwc_bf16, dk_nhwc_bf16_to_nchw, dk_scale_bf16, dk_scaled_add_bf16, dk_silu_bf16,
@@ -2485,14 +2485,20 @@ impl ConvUNetEngine {
 
         for tb in &tm.blocks {
             for attn in &tb.attns {
-                exec_layernorm_bf16(backend, &attn.norm, ad_w_base, cur_bfsc, tmp_bfsc, rows);
                 let (pe_ptr, pe_len) = match attn.pe_f32_off {
                     Some((off, ml)) => (ad_w_base.add(off) as *const f32, ml as i32),
                     None => (std::ptr::null(), 0),
                 };
-                // `(B_cond * F, S, C) -> (B_cond * S, F, C)` + temporal positional encoding!
-                dk_ad_bfsc_to_bsfc_pe_bf16(
-                    tmp_bfsc,
+                let ln_w = ad_w_base.add(attn.norm.w_bf16_off) as *const c_void;
+                let ln_b = attn
+                    .norm
+                    .b_bf16_off
+                    .map_or(std::ptr::null(), |off| ad_w_base.add(off) as *const c_void);
+                // Vectorized `uint4` fused `LayerNorm + (B_cond * F, S, C) -> (B_cond * S, F, C) + Temporal PE`!
+                dk_ad_ln_bfsc_to_bsfc_pe_bf16(
+                    cur_bfsc,
+                    ln_w,
+                    ln_b,
                     pe_ptr,
                     geglu_buf,
                     b_cond as i32,
@@ -2500,6 +2506,7 @@ impl ConvUNetEngine {
                     s as i32,
                     c as i32,
                     pe_len,
+                    attn.norm.eps,
                     stream,
                 );
                 // Fused `[to_q; to_k; to_v]` GEMM -> strided CuTe FlashAttention-2 (1 GEMM instead of 3!)
@@ -2573,16 +2580,16 @@ impl ConvUNetEngine {
                     0.0,
                     rows,
                 )?;
-                dk_ad_bsfc_to_bfsc_bf16(
+                // Vectorized `uint4` fused `(B_cond * S, F, C) -> (B_cond * F, S, C) + Residual Add`!
+                dk_ad_bsfc_to_bfsc_add_bf16(
                     bsfc_q,
-                    tmp_bfsc,
+                    cur_bfsc,
                     b_cond as i32,
                     f as i32,
                     s as i32,
                     c as i32,
                     stream,
                 );
-                dk_add_inplace_bf16(cur_bfsc, tmp_bfsc, (rows * c) as i64, stream);
             }
 
             // GEGLU FeedForward

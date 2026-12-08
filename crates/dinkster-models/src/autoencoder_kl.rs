@@ -455,6 +455,35 @@ pub unsafe fn exec_conv2d_nhwc_bf16_hooked(
                 }
             }
         } else {
+            let b_ptr = spec
+                .bias_f32_off
+                .map(|o| blob_base.add(o) as *const f32)
+                .unwrap_or(std::ptr::null());
+            if dinkster_kernels::dk_implicit_gemm_conv2d_nhwc_bf16(
+                x_bf16,
+                w_ptr,
+                b_ptr,
+                resid_bf16,
+                resid_scale,
+                out_bf16,
+                n as i32,
+                h_in as i32,
+                w_in as i32,
+                spec.c_in as i32,
+                spec.c_out as i32,
+                h_out as i32,
+                w_out as i32,
+                spec.kh as i32,
+                spec.kw as i32,
+                stride_h as i32,
+                stride_w as i32,
+                pad_top,
+                pad_left,
+                stream,
+            ) {
+                return Ok(());
+            }
+
             let mut row_off = 0usize;
             while row_off < m {
                 let take = (m - row_off).min(max_tile_rows);

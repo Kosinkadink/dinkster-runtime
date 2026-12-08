@@ -11,9 +11,10 @@ use anyhow::{bail, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_copy_2d_strided_bf16, dk_flux_mlp_act_strided_bf16,
-    dk_fp8_pvskip_attn_bf16, dk_gated_residual_adaln_bf16, dk_layernorm_adaln_bf16,
-    dk_patchify_3d_to_bf16, dk_rms_norm_bf16, dk_rms_rope_2x2_strided_bf16, dk_scaled_add_bf16,
-    dk_silu_bf16, dk_unpatchify_3d_from_bf16, flash_attn_bf16_checked, EpilogueMode, InputAct,
+    dk_fp8_pvskip_attn_bf16, dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16,
+    dk_gated_residual_adaln_bf16, dk_layernorm_adaln_bf16, dk_patchify_3d_to_bf16,
+    dk_rms_norm_bf16, dk_scaled_add_bf16, dk_silu_bf16, dk_unpatchify_3d_from_bf16,
+    flash_attn_bf16_checked, EpilogueMode, InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
 use dinkster_nn::orchestrator::{
@@ -1389,7 +1390,10 @@ impl QwenImageEngine {
             let joint_b_stride = (s_tot * d) as i64;
             let img_joint_byte_off = s_txt * d * 2;
 
-            // 4b. Image QKV -> `RMSNorm(head_dim, eps=1e-6)` + 2x2 RoPE into `joint_{q,k,v}[:, s_txt..s_tot]`
+            let txt_qkv_ptr = qkv_out_ptr;
+            let img_qkv_ptr = qkv_out_ptr.add(b * s_txt * 3 * d * 2);
+
+            // 4b. Image QKV + Text QKV -> single 4-warp fused dual-stream QK-RMSNorm + 2x2 RoPE + V joint pack!
             dk_layernorm_adaln_bf16(
                 img_buf,
                 std::ptr::null(),
@@ -1424,14 +1428,14 @@ impl QwenImageEngine {
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 std::ptr::null(),
-                qkv_out_ptr as *mut c_void,
+                img_qkv_ptr as *mut c_void,
                 &lscratch,
             )?;
             if let Some(rt) = hook_rt_ref {
                 rt.exec_site_idx_bf16(
                     bh.img_qkv,
                     norm_buf_ptr,
-                    qkv_out_ptr as *mut c_void,
+                    img_qkv_ptr as *mut c_void,
                     hook_mid_ptr,
                     b,
                     s_img,
@@ -1439,59 +1443,8 @@ impl QwenImageEngine {
                     false,
                 )?;
             }
-            let img_qkv_b_stride = (s_img * 3 * d) as i64;
-            dk_rms_rope_2x2_strided_bf16(
-                qkv_out_ptr as *const c_void,
-                img_qkv_b_stride,
-                qkv_s_stride,
-                blk_u8.add(blk.norm_q_off) as *const c_void,
-                pe_img_ptr,
-                1,
-                rot_pairs as i32,
-                joint_q_ptr.add(img_joint_byte_off) as *mut c_void,
-                joint_b_stride,
-                d as i64,
-                b as i32,
-                s_img as i32,
-                num_heads as i32,
-                head_dim as i32,
-                1,
-                QWEN_IMAGE_EPS,
-                b_stream,
-            );
-            dk_rms_rope_2x2_strided_bf16(
-                qkv_out_ptr.add(d * 2) as *const c_void,
-                img_qkv_b_stride,
-                qkv_s_stride,
-                blk_u8.add(blk.norm_k_off) as *const c_void,
-                pe_img_ptr,
-                1,
-                rot_pairs as i32,
-                joint_k_ptr.add(img_joint_byte_off) as *mut c_void,
-                joint_b_stride,
-                d as i64,
-                b as i32,
-                s_img as i32,
-                num_heads as i32,
-                head_dim as i32,
-                1,
-                QWEN_IMAGE_EPS,
-                b_stream,
-            );
-            dk_copy_2d_strided_bf16(
-                qkv_out_ptr.add(2 * d * 2) as *const c_void,
-                img_qkv_b_stride,
-                qkv_s_stride,
-                joint_v_ptr.add(img_joint_byte_off) as *mut c_void,
-                joint_b_stride,
-                d as i64,
-                b as i32,
-                s_img as i32,
-                d as i32,
-                b_stream,
-            );
 
-            // 4c. Text QKV -> `RMSNorm(head_dim, eps=1e-6)` + 2x2 RoPE into `joint_{q,k,v}[:, 0..s_txt]`
+            // 4c. Text QKV -> fused dual-stream joint pack into `joint_{q,k,v}[:, 0..s_tot]`
             dk_layernorm_adaln_bf16(
                 txt_buf,
                 std::ptr::null(),
@@ -1526,14 +1479,14 @@ impl QwenImageEngine {
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 std::ptr::null(),
-                qkv_out_ptr as *mut c_void,
+                txt_qkv_ptr as *mut c_void,
                 &lscratch,
             )?;
             if let Some(rt) = hook_rt_ref {
                 rt.exec_site_idx_bf16(
                     bh.txt_qkv,
                     norm_buf_ptr,
-                    qkv_out_ptr as *mut c_void,
+                    txt_qkv_ptr as *mut c_void,
                     hook_mid_ptr,
                     b,
                     s_txt,
@@ -1541,55 +1494,33 @@ impl QwenImageEngine {
                     false,
                 )?;
             }
+            let img_qkv_b_stride = (s_img * 3 * d) as i64;
             let txt_qkv_b_stride = (s_txt * 3 * d) as i64;
-            dk_rms_rope_2x2_strided_bf16(
-                qkv_out_ptr as *const c_void,
+            dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16(
+                txt_qkv_ptr as *const c_void,
                 txt_qkv_b_stride,
                 qkv_s_stride,
                 blk_u8.add(blk.norm_added_q_off) as *const c_void,
+                blk_u8.add(blk.norm_added_k_off) as *const c_void,
                 pe_txt_ptr,
+                img_qkv_ptr as *const c_void,
+                img_qkv_b_stride,
+                qkv_s_stride,
+                blk_u8.add(blk.norm_q_off) as *const c_void,
+                blk_u8.add(blk.norm_k_off) as *const c_void,
+                pe_img_ptr,
                 1,
                 rot_pairs as i32,
                 joint_q_ptr as *mut c_void,
-                joint_b_stride,
-                d as i64,
-                b as i32,
-                s_txt as i32,
-                num_heads as i32,
-                head_dim as i32,
-                1,
-                QWEN_IMAGE_EPS,
-                b_stream,
-            );
-            dk_rms_rope_2x2_strided_bf16(
-                qkv_out_ptr.add(d * 2) as *const c_void,
-                txt_qkv_b_stride,
-                qkv_s_stride,
-                blk_u8.add(blk.norm_added_k_off) as *const c_void,
-                pe_txt_ptr,
-                1,
-                rot_pairs as i32,
                 joint_k_ptr as *mut c_void,
-                joint_b_stride,
-                d as i64,
-                b as i32,
-                s_txt as i32,
-                num_heads as i32,
-                head_dim as i32,
-                1,
-                QWEN_IMAGE_EPS,
-                b_stream,
-            );
-            dk_copy_2d_strided_bf16(
-                qkv_out_ptr.add(2 * d * 2) as *const c_void,
-                txt_qkv_b_stride,
-                qkv_s_stride,
                 joint_v_ptr as *mut c_void,
                 joint_b_stride,
-                d as i64,
                 b as i32,
                 s_txt as i32,
-                d as i32,
+                s_img as i32,
+                num_heads as i32,
+                head_dim as i32,
+                QWEN_IMAGE_EPS,
                 b_stream,
             );
 

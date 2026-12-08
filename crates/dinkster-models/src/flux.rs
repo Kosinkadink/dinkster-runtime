@@ -11,6 +11,7 @@ use dinkster_hal::{
 };
 use dinkster_kernels::{
     dk_copy_2d_strided_bf16, dk_flux_mlp_act_strided_bf16, dk_fp8_pvskip_attn_bf16,
+    dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16, dk_fused_qk_rms_rope_2x2_inplace_bf16,
     dk_gated_residual_adaln_bf16, dk_layernorm_adaln_bf16, dk_mgpu_system_barrier,
     dk_patchify_3d_to_bf16, dk_rms_norm_bf16, dk_rms_rope_2x2_strided_bf16, dk_scaled_add_bf16,
     dk_silu_bf16, dk_ulysses_scatter_heads_to_seq_p2p_bf16,
@@ -2433,6 +2434,8 @@ impl FluxEngine {
                         FLUX_LN_EPS,
                         b_stream,
                     );
+                    let txt_qkv_ptr = lin1_out_ptr;
+                    let img_qkv_ptr = lin1_out_ptr.add(b * s_txt * 3 * d * 2);
                     exec_linear(
                         be,
                         &db.img_qkv,
@@ -2447,14 +2450,14 @@ impl FluxEngine {
                         std::ptr::null_mut(),
                         std::ptr::null(),
                         std::ptr::null(),
-                        lin1_out_ptr as *mut c_void,
+                        img_qkv_ptr as *mut c_void,
                         &lscratch,
                     )?;
                     if let Some(rt) = hook_rt_ref {
                         rt.exec_site_idx_bf16(
                             dh.img_qkv,
                             norm_buf_ptr,
-                            lin1_out_ptr as *mut c_void,
+                            img_qkv_ptr as *mut c_void,
                             hook_mid_ptr,
                             b,
                             s_img,
@@ -2462,63 +2465,8 @@ impl FluxEngine {
                             false,
                         )?;
                     }
-                    let qkv_s_stride = (3 * d) as i64;
-                    let img_qkv_b_stride = (s_img * 3 * d) as i64;
-                    let joint_b_stride = (s_tot * d) as i64;
-                    let img_joint_byte_off = s_txt * d * 2;
 
-                    dk_rms_rope_2x2_strided_bf16(
-                        lin1_out_ptr as *const c_void,
-                        img_qkv_b_stride,
-                        qkv_s_stride,
-                        blk_u8.add(db.img_q_norm_off) as *const c_void,
-                        pe_img_ptr,
-                        1,
-                        rot_pairs as i32,
-                        joint_q_ptr.add(img_joint_byte_off) as *mut c_void,
-                        joint_b_stride,
-                        d as i64,
-                        b as i32,
-                        s_img as i32,
-                        num_heads as i32,
-                        head_dim as i32,
-                        1,
-                        FLUX_QK_RMS_EPS,
-                        b_stream,
-                    );
-                    dk_rms_rope_2x2_strided_bf16(
-                        lin1_out_ptr.add(d * 2) as *const c_void,
-                        img_qkv_b_stride,
-                        qkv_s_stride,
-                        blk_u8.add(db.img_k_norm_off) as *const c_void,
-                        pe_img_ptr,
-                        1,
-                        rot_pairs as i32,
-                        joint_k_ptr.add(img_joint_byte_off) as *mut c_void,
-                        joint_b_stride,
-                        d as i64,
-                        b as i32,
-                        s_img as i32,
-                        num_heads as i32,
-                        head_dim as i32,
-                        1,
-                        FLUX_QK_RMS_EPS,
-                        b_stream,
-                    );
-                    dk_copy_2d_strided_bf16(
-                        lin1_out_ptr.add(2 * d * 2) as *const c_void,
-                        img_qkv_b_stride,
-                        qkv_s_stride,
-                        joint_v_ptr.add(img_joint_byte_off) as *mut c_void,
-                        joint_b_stride,
-                        d as i64,
-                        b as i32,
-                        s_img as i32,
-                        d as i32,
-                        b_stream,
-                    );
-
-                    // 1b. Text QKV -> scatter directly into `joint_{q,k,v}[:, 0..s_txt]`!
+                    // 1b. Text QKV + single 4-warp fused dual-stream QK-RMSNorm + 2x2 RoPE + V joint pack!
                     dk_layernorm_adaln_bf16(
                         txt_buf,
                         std::ptr::null(),
@@ -2553,14 +2501,14 @@ impl FluxEngine {
                         std::ptr::null_mut(),
                         std::ptr::null(),
                         std::ptr::null(),
-                        lin1_out_ptr as *mut c_void,
+                        txt_qkv_ptr as *mut c_void,
                         &lscratch,
                     )?;
                     if let Some(rt) = hook_rt_ref {
                         rt.exec_site_idx_bf16(
                             dh.txt_qkv,
                             norm_buf_ptr,
-                            lin1_out_ptr as *mut c_void,
+                            txt_qkv_ptr as *mut c_void,
                             hook_mid_ptr,
                             b,
                             s_txt,
@@ -2568,55 +2516,36 @@ impl FluxEngine {
                             false,
                         )?;
                     }
+                    let qkv_s_stride = (3 * d) as i64;
+                    let img_qkv_b_stride = (s_img * 3 * d) as i64;
                     let txt_qkv_b_stride = (s_txt * 3 * d) as i64;
-                    dk_rms_rope_2x2_strided_bf16(
-                        lin1_out_ptr as *const c_void,
+                    let joint_b_stride = (s_tot * d) as i64;
+                    let img_joint_byte_off = s_txt * d * 2;
+                    dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16(
+                        txt_qkv_ptr as *const c_void,
                         txt_qkv_b_stride,
                         qkv_s_stride,
                         blk_u8.add(db.txt_q_norm_off) as *const c_void,
+                        blk_u8.add(db.txt_k_norm_off) as *const c_void,
                         pe_txt_ptr,
+                        img_qkv_ptr as *const c_void,
+                        img_qkv_b_stride,
+                        qkv_s_stride,
+                        blk_u8.add(db.img_q_norm_off) as *const c_void,
+                        blk_u8.add(db.img_k_norm_off) as *const c_void,
+                        pe_img_ptr,
                         1,
                         rot_pairs as i32,
                         joint_q_ptr as *mut c_void,
-                        joint_b_stride,
-                        d as i64,
-                        b as i32,
-                        s_txt as i32,
-                        num_heads as i32,
-                        head_dim as i32,
-                        1,
-                        FLUX_QK_RMS_EPS,
-                        b_stream,
-                    );
-                    dk_rms_rope_2x2_strided_bf16(
-                        lin1_out_ptr.add(d * 2) as *const c_void,
-                        txt_qkv_b_stride,
-                        qkv_s_stride,
-                        blk_u8.add(db.txt_k_norm_off) as *const c_void,
-                        pe_txt_ptr,
-                        1,
-                        rot_pairs as i32,
                         joint_k_ptr as *mut c_void,
-                        joint_b_stride,
-                        d as i64,
-                        b as i32,
-                        s_txt as i32,
-                        num_heads as i32,
-                        head_dim as i32,
-                        1,
-                        FLUX_QK_RMS_EPS,
-                        b_stream,
-                    );
-                    dk_copy_2d_strided_bf16(
-                        lin1_out_ptr.add(2 * d * 2) as *const c_void,
-                        txt_qkv_b_stride,
-                        qkv_s_stride,
                         joint_v_ptr as *mut c_void,
                         joint_b_stride,
-                        d as i64,
                         b as i32,
                         s_txt as i32,
-                        d as i32,
+                        s_img as i32,
+                        num_heads as i32,
+                        head_dim as i32,
+                        FLUX_QK_RMS_EPS,
                         b_stream,
                     );
 
@@ -3021,58 +2950,97 @@ impl FluxEngine {
                     let cat_s_stride = d + sb.mlp_hidden_dim;
                     let cat_b_stride = s_tot * cat_s_stride;
 
-                    // Strided Q & K RMSNorm + 2x2 RoPE directly from `lin1_out`!
-                    dk_rms_rope_2x2_strided_bf16(
-                        lin1_out_ptr as *const c_void,
-                        l1_b_stride as i64,
-                        l1_s_stride as i64,
-                        blk_u8.add(sb.q_norm_off) as *const c_void,
-                        pe_txt_ptr,
-                        1,
-                        rot_pairs as i32,
-                        joint_q_ptr as *mut c_void,
-                        (s_tot * d) as i64,
-                        d as i64,
-                        b as i32,
-                        s_tot as i32,
-                        num_heads as i32,
-                        head_dim as i32,
-                        1,
-                        FLUX_QK_RMS_EPS,
-                        b_stream,
-                    );
-                    dk_rms_rope_2x2_strided_bf16(
-                        lin1_out_ptr.add(d * 2) as *const c_void,
-                        l1_b_stride as i64,
-                        l1_s_stride as i64,
-                        blk_u8.add(sb.k_norm_off) as *const c_void,
-                        pe_txt_ptr,
-                        1,
-                        rot_pairs as i32,
-                        joint_k_ptr as *mut c_void,
-                        (s_tot * d) as i64,
-                        d as i64,
-                        b as i32,
-                        s_tot as i32,
-                        num_heads as i32,
-                        head_dim as i32,
-                        1,
-                        FLUX_QK_RMS_EPS,
-                        b_stream,
-                    );
+                    // Fused 4-warp Q & K RMSNorm + 2x2 RoPE: `Q` in-place in `lin1_out`, `K` compact in `joint_k_ptr`!
+                    let inplace_ss_qk = (head_dim & 7) == 0 && (l1_s_stride & 7) == 0;
+                    let (ss_q_ptr, ss_k_ptr, ss_q_b_stride, ss_q_s_stride, ss_k_b_stride, ss_k_s_stride) = if inplace_ss_qk {
+                        dk_fused_qk_rms_rope_2x2_inplace_bf16(
+                            lin1_out_ptr as *mut c_void,
+                            l1_b_stride as i64,
+                            l1_s_stride as i64,
+                            d as i32,
+                            joint_k_ptr as *mut c_void,
+                            blk_u8.add(sb.q_norm_off) as *const c_void,
+                            blk_u8.add(sb.k_norm_off) as *const c_void,
+                            pe_txt_ptr,
+                            1,
+                            rot_pairs as i32,
+                            b as i32,
+                            s_tot as i32,
+                            num_heads as i32,
+                            num_heads as i32,
+                            head_dim as i32,
+                            FLUX_QK_RMS_EPS,
+                            b_stream,
+                        );
+                        (
+                            lin1_out_ptr as *const c_void,
+                            joint_k_ptr as *const c_void,
+                            l1_b_stride,
+                            l1_s_stride,
+                            s_tot * d,
+                            d,
+                        )
+                    } else {
+                        dk_rms_rope_2x2_strided_bf16(
+                            lin1_out_ptr as *const c_void,
+                            l1_b_stride as i64,
+                            l1_s_stride as i64,
+                            blk_u8.add(sb.q_norm_off) as *const c_void,
+                            pe_txt_ptr,
+                            1,
+                            rot_pairs as i32,
+                            joint_q_ptr as *mut c_void,
+                            (s_tot * d) as i64,
+                            d as i64,
+                            b as i32,
+                            s_tot as i32,
+                            num_heads as i32,
+                            head_dim as i32,
+                            1,
+                            FLUX_QK_RMS_EPS,
+                            b_stream,
+                        );
+                        dk_rms_rope_2x2_strided_bf16(
+                            lin1_out_ptr.add(d * 2) as *const c_void,
+                            l1_b_stride as i64,
+                            l1_s_stride as i64,
+                            blk_u8.add(sb.k_norm_off) as *const c_void,
+                            pe_txt_ptr,
+                            1,
+                            rot_pairs as i32,
+                            joint_k_ptr as *mut c_void,
+                            (s_tot * d) as i64,
+                            d as i64,
+                            b as i32,
+                            s_tot as i32,
+                            num_heads as i32,
+                            head_dim as i32,
+                            1,
+                            FLUX_QK_RMS_EPS,
+                            b_stream,
+                        );
+                        (
+                            joint_q_ptr as *const c_void,
+                            joint_k_ptr as *const c_void,
+                            s_tot * d,
+                            d,
+                            s_tot * d,
+                            d,
+                        )
+                    };
 
-                    // CuTe FA2 reads `V` strided directly from `lin1_out + 2*d` AND writes `attn`
+                    // CuTe FA2 reads `Q`, `V` strided from `lin1_out`, `K` compact from `joint_k`, AND writes `attn`
                     // strided directly into `cat_buf[:, :, 0..d]` (ZERO `torch.split` AND ZERO `torch.cat`!)
                     let mut ran_pv = false;
                     if let Some(eps) = pv_skip_eps {
                         ran_pv = dk_fp8_pvskip_attn_bf16(
-                            joint_q_ptr as *const c_void,
-                            (s_tot * d) as i64,
-                            d as i64,
+                            ss_q_ptr,
+                            ss_q_b_stride as i64,
+                            ss_q_s_stride as i64,
                             head_dim as i64,
-                            joint_k_ptr as *const c_void,
-                            (s_tot * d) as i64,
-                            d as i64,
+                            ss_k_ptr,
+                            ss_k_b_stride as i64,
+                            ss_k_s_stride as i64,
                             head_dim as i64,
                             lin1_out_ptr.add(2 * d * 2) as *const c_void,
                             l1_b_stride as i64,
@@ -3099,12 +3067,12 @@ impl FluxEngine {
                     }
                     if !ran_pv {
                         flash_attn_bf16_strided_out_checked(
-                            joint_q_ptr as *const c_void,
-                            s_tot * d,
-                            d,
-                            joint_k_ptr as *const c_void,
-                            s_tot * d,
-                            d,
+                            ss_q_ptr,
+                            ss_q_b_stride,
+                            ss_q_s_stride,
+                            ss_k_ptr,
+                            ss_k_b_stride,
+                            ss_k_s_stride,
                             lin1_out_ptr.add(2 * d * 2) as *const c_void,
                             l1_b_stride,
                             l1_s_stride,
