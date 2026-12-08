@@ -26,6 +26,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=DK_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=DK_CUDA_FATBIN");
     println!("cargo:rerun-if-env-changed=DK_FORCE_NO_CUDA");
 
     let Some(cuda_root) = find_cuda_root() else {
@@ -39,26 +40,39 @@ fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let obj_ext = if cfg!(windows) { "obj" } else { "o" };
     let obj_path = out_dir.join(format!("hal.{obj_ext}"));
+    let fatbin = std::env::var("DK_CUDA_FATBIN").as_deref() == Ok("1");
     let arch = std::env::var("DK_CUDA_ARCH").unwrap_or_else(|_| "sm_120".to_string());
+    let stamp_path = out_dir.join("hal_arch.stamp");
+    let desired_stamp = format!("fatbin={fatbin};arch={arch}");
+    let stamp_changed = std::fs::read_to_string(&stamp_path).ok().as_deref() != Some(desired_stamp.as_str());
 
-    let need_compile = match (
-        std::fs::metadata(&obj_path).and_then(|m| m.modified()),
-        std::fs::metadata("cuda/hal.cu").and_then(|m| m.modified()),
-    ) {
-        (Ok(om), Ok(sm)) => om < sm,
-        _ => true,
-    };
+    let need_compile = stamp_changed
+        || match (
+            std::fs::metadata(&obj_path).and_then(|m| m.modified()),
+            std::fs::metadata("cuda/hal.cu").and_then(|m| m.modified()),
+        ) {
+            (Ok(om), Ok(sm)) => om < sm,
+            _ => true,
+        };
 
     if need_compile {
         let mut cmd = Command::new(&nvcc);
-        cmd.args([
-            "-O3",
-            "-DNDEBUG",
-            "-std=c++17",
-            &format!("-arch={arch}"),
-            "-I",
-            cuda_root.join("include").to_str().unwrap(),
-        ]);
+        cmd.args(["-O3", "-DNDEBUG", "-std=c++17"]);
+        if fatbin {
+            cmd.args([
+                "--threads",
+                "0",
+                "-gencode=arch=compute_80,code=sm_80",
+                "-gencode=arch=compute_86,code=sm_86",
+                "-gencode=arch=compute_89,code=sm_89",
+                "-gencode=arch=compute_90,code=sm_90",
+                "-gencode=arch=compute_120,code=sm_120",
+                "-gencode=arch=compute_120,code=compute_120",
+            ]);
+        } else {
+            cmd.arg(format!("-arch={arch}"));
+        }
+        cmd.args(["-I", cuda_root.join("include").to_str().unwrap()]);
         if cfg!(windows) {
             cmd.args(["-Xcompiler=/Zc:preprocessor", "--diag-suppress=177"]);
         } else {
@@ -67,6 +81,7 @@ fn main() {
         cmd.args(["-c", "cuda/hal.cu", "-o", obj_path.to_str().unwrap()]);
         let status = cmd.status().expect("Failed to execute nvcc");
         assert!(status.success(), "nvcc failed compiling hal.cu");
+        std::fs::write(&stamp_path, &desired_stamp).expect("Failed to write hal_arch.stamp");
     }
 
     if cfg!(windows) {

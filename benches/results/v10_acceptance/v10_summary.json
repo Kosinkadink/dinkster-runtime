@@ -1,0 +1,85 @@
+{
+  "packaging_and_fatbin": {
+    "wheel": {
+      "wheel_filename": "dinkster_runtime-0.1.0-py3-none-manylinux_2_28_x86_64.whl",
+      "wheel_size_mib": 133.12,
+      "wheel_tags": [
+        "py3-none-manylinux_2_28_x86_64"
+      ],
+      "verified_record_entries": 13
+    },
+    "dinkster_cli_fatbin": {
+      "embedded_cubin_archs": [
+        "sm_120",
+        "sm_120a",
+        "sm_80",
+        "sm_86",
+        "sm_89",
+        "sm_90"
+      ],
+      "embedded_ptx_count": 29,
+      "elf_object_count": 145
+    },
+    "libdinkster_ffi_fatbin": {
+      "embedded_cubin_archs": [
+        "sm_120",
+        "sm_120a",
+        "sm_80",
+        "sm_86",
+        "sm_89",
+        "sm_90"
+      ],
+      "embedded_ptx_count": 29,
+      "elf_object_count": 145
+    }
+  },
+  "daemon_startup": {
+    "endpoint_scheme": "unix",
+    "cold_boot_ready_ms": 67.04,
+    "cold_boot_under_100ms": true,
+    "ping_rtt_ms": 0.178,
+    "cuda_initialized_at_boot": false
+  },
+  "qwen3vl_persistent_prefix_cache": {
+    "checkpoint": "/home/kosin/Dinkster/Models/text_encoders/research-data3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+    "prefix_cached_tokens": 90,
+    "total_seq_len": 108,
+    "full_encode_ms": 376.182,
+    "prefix_hit_encode_ms": 72.148,
+    "speedup": 5.214,
+    "cosine_sim_vs_full": 0.999998,
+    "request1_prefix_cache_hit": false,
+    "request2_prefix_cache_hit": true
+  },
+  "multistream_minimax_h3_rpc": {
+    "checkpoint": "/home/kosin/Dinkster/Models/diffusion_models/research-data3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+    "parked_qwen3vl_bytes": 13941866496,
+    "exec_ms": 1438.821,
+    "video_stream_shape": [
+      24,
+      3,
+      8,
+      8
+    ],
+    "audio_stream_shape": [
+      32,
+      2,
+      16
+    ],
+    "all_finite": true
+  },
+  "multistage_residency_and_3d_vae": {
+    "cached_stage_count": 6,
+    "baseline_context_vmm_mib": 850.06,
+    "prompt_to_image_cold_ms": 2798.187,
+    "prompt_to_image_warm_resumed_ms": 173.924,
+    "vmm_during_te_mib": 164.0,
+    "vmm_between_stages_bytes": 0,
+    "vmm_during_unet_mib": 1642.0,
+    "vmm_during_vae_mib": 160.0,
+    "wan21_3d_vae_encode_ms": 26.083,
+    "wan21_3d_vae_decode_ms": 39.196,
+    "model_allocated_vmm_bytes_after_park_all": 0,
+    "freed_on_final_park_mib": 4352.0
+  }
+}

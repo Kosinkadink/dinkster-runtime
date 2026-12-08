@@ -1,0 +1,107 @@
+name: Build and Release dinkster-runtime
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  rust-cpu-tests:
+    name: Workspace Unit Tests (CPU Stubs)
+    runs-on: ubuntu-22.04
+    env:
+      DK_FORCE_NO_CUDA: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and test workspace with CPU stubs
+        run: cargo test --release --workspace
+
+  build-linux-cuda-fatbin:
+    name: Linux x86_64 Multi-Arch CUDA Fatbin + py3-none Wheel
+    runs-on: ubuntu-22.04
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    env:
+      DK_CUDA_FATBIN: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CUDA Toolkit 12.9
+        uses: Jimver/cuda-toolkit@v0.2.23
+        with:
+          cuda: "12.9.0"
+          sub-packages: '["nvcc", "cudart", "cublas"]'
+      - name: Fetch CUTLASS headers
+        run: |
+          git clone --depth 1 --branch v3.8.0 https://github.com/NVIDIA/cutlass.git third_party/cutlass
+      - name: Compile multi-arch CUDA fatbin (sm_80..sm_120a + PTX)
+        run: |
+          export CUDA_HOME="${CUDA_PATH}"
+          cargo build --release -p dinkster-ffi -p dinkster-cli
+      - name: Package universal py3-none-manylinux_2_28_x86_64 wheel
+        run: |
+          python scripts/build_wheel.py --out-dir dist --plat-tag manylinux_2_28_x86_64 --no-cargo-build
+          tar -C target/release -czf dist/dinkster-cli-linux-x86_64.tar.gz dinkster-cli libdinkster_ffi.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dinkster-runtime-linux-x86_64
+          path: dist/*
+
+  build-windows-cuda-fatbin:
+    name: Windows x86_64 Multi-Arch CUDA Fatbin + py3-none Wheel
+    runs-on: windows-2022
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    env:
+      DK_CUDA_FATBIN: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CUDA Toolkit 12.9
+        uses: Jimver/cuda-toolkit@v0.2.23
+        with:
+          cuda: "12.9.0"
+          sub-packages: '["nvcc", "cudart", "cublas"]'
+      - name: Fetch CUTLASS headers
+        run: |
+          git clone --depth 1 --branch v3.8.0 https://github.com/NVIDIA/cutlass.git third_party/cutlass
+      - name: Compile multi-arch CUDA fatbin (sm_80..sm_120a + PTX)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cargo build --release -p dinkster-ffi -p dinkster-cli
+      - name: Package universal py3-none-win_amd64 wheel
+        run: |
+          python scripts/build_wheel.py --out-dir dist --plat-tag win_amd64 --no-cargo-build
+          7z a dist/dinkster-cli-windows-x86_64.zip ./target/release/dinkster-cli.exe ./target/release/dinkster_ffi.dll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dinkster-runtime-windows-x86_64
+          path: dist/*
+
+  publish-github-release:
+    name: Publish GitHub Release Assets
+    needs: [rust-cpu-tests, build-linux-cuda-fatbin, build-windows-cuda-fatbin]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

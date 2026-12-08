@@ -1,0 +1,44 @@
+[build-system]
+requires = []
+build-backend = "build_wheel"
+backend-path = ["scripts"]
+
+[project]
+name = "dinkster-runtime"
+version = "0.1.0"
+description = "Native Rust and CUDA unified inference engine for Diffusion (DiT/UNet), 2D/3D VAEs, and 4-bit Multimodal VLMs/LLMs"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Kosinkadink" },
+]
+keywords = [
+    "cuda",
+    "diffusion",
+    "dit",
+    "inference",
+    "llm",
+    "nvfp4",
+    "rust",
+    "unet",
+    "vae",
+    "vlm",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/Kosinkadink/dinkster-runtime"
+Repository = "https://github.com/Kosinkadink/dinkster-runtime"

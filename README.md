@@ -195,13 +195,34 @@ Universal 4-bit `exec_linear` (`Blackwell sm_120a NVFP4 m16n8k64` + `NVFP4-AWQ W
 | `Wan 2.2` Causal 3D `WanVaeEngine` (`z=48`, `patch=2`, `DupUp3D`/`AvgDown3D`) | `25.96 ms` dec / `21.56 ms` enc | `27.57 ms` dec / `8.96 ms` enc (`NTHWC`) | `2.41x` faster encode | `decode cos = 0.999965`, `encode cos = 0.995952` |
 | Pure-Rust Prompt -> `ClipTextEngine` -> `ConvUNet` (4s CFG) -> `AutoencoderKL` | Multi-stage Python | `102.22 ms` total (`0 B` inactive model VMM) | Zero Python / zero reload | `100%` finite RGB pixels with `ParkableStage` transitions |
 
+### 13. Persistent `dinkster-cli serve` Daemon (`DKSV` v1), Multi-Arch CUDA Fatbin, & Universal `py3-none-*` Wheel (`v10`)
+
+- **Binary-Framed Multi-Stream Socket Daemon (`dinkster-cli serve`)**: Listens on Unix domain sockets (`--unix-socket`) or TCP loopback (`--bind`) using the 20-byte `DKSV` v1 framing protocol with typed multi-stream binary tensor payloads (`comfy.LATENT.video` + `comfy.LATENT.audio`, `comfy.IMAGE`, `comfy.CONDITIONING`), content-addressed asset digest caching, automatic `ParkableStage` residency transitions (`park_to_host` / `resume_on_gpu`), and persistent `Qwen3-VL` prefix KV caching across requests.
+- **Multi-Arch CUDA Fatbin (`DK_CUDA_FATBIN=1`) & Universal `py3-none-*` Wheel**: Single binary and PEP 427/517 `py3-none-{manylinux_2_28_x86_64, win_amd64}` wheel (`scripts/build_wheel.py` + `.github/workflows/release.yml`) embedding `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_120`, and `sm_120a` cubin ELFs (`145` ELF objects) + forward-compatible PTX (`29` PTX modules) with zero `libpython` ABI coupling (compatible across Python `3.10+`).
+
+| Acceptance Verification Check (`v10` from Isolated Extracted `py3-none-*` Wheel) | Measured Result | Target / Parity Verification |
+| :--- | :---: | :---: |
+| Universal `py3-none-manylinux_2_28_x86_64.whl` (`dinkster-cli` + `libdinkster_ffi.so` + tokenizers) | `133.12 MiB` (`145` cubin ELFs, `29` PTX) | `sm_80, sm_86, sm_89, sm_90, sm_120, sm_120a` + `13/13` SHA-256 `RECORD` entries verified |
+| `dinkster-cli serve` Cold-Boot to Bound Socket + `--ready-file` + `ping` RTT | `67.04 ms` cold-boot / `0.178 ms` `ping` | `< 100 ms` cold-boot target passed |
+| Persistent `Qwen3-VL-32B NVFP4-AWQ` Prefix KV Cache Across Daemon Requests (`24 GiB` cap) | `376.18 ms` full -> `72.15 ms` prefix hit | `5.21x` speedup across dynamic suffixes, `cos = 0.999998` vs full encode |
+| Multi-Stream `MiniMax-H3` Joint AV RPC (`comfy.LATENT.video` `[24,3,8,8]` + `audio` `[32,2,16]`) | `1,438.82 ms` (auto-parked `13.94 GB` `Qwen3-VL`) | Simultaneous video + audio binary streams in 1 `DKSV` frame |
+| 6-Stage Co-Hosted Residency (`Qwen3-VL` + `H3` + `CLIP` + `UNet` + `2D VAE` + `Wan 3D VAE` in `24 GiB`) | Warm prompt->RGB `173.92 ms`; `Wan 2.1 3D VAE` `26.08 ms` enc / `39.20 ms` dec | `0 B` model VMM between stages & `0 B` residual model VMM after `park_all()` |
+
 Raw benchmark and parity JSON records are stored in `benches/results/`.
 
-## Building & Running
+## Building, Packaging, & Running
 
 ```bash
-cargo build --release -p dinkster-cli
+# Fast single-arch build (defaults to DK_CUDA_ARCH=sm_120) or full multi-arch fatbin (sm_80..sm_120a + PTX):
+cargo build --release --workspace
+DK_CUDA_FATBIN=1 cargo build --release -p dinkster-ffi -p dinkster-cli
 cargo test --release --workspace
+
+# Package universal ABI-stable py3-none-* Python wheel:
+python3 scripts/build_wheel.py --out-dir dist --no-cargo-build
+
+# Launch persistent binary-framed inference daemon:
+./target/release/dinkster-cli serve --unix-socket /tmp/dinkster.sock --budget-gib 24
 
 # Run with stacked comfy_kitchen_int8 + sol_attn + EasyCache on any VRAM budget:
 ./target/release/dinkster-cli bench-worker \

@@ -34,6 +34,11 @@ atexit.register(_cleanup_temp_hook_files)
 
 
 def _find_ffi_library() -> Path:
+    pkg_dir = Path(__file__).resolve().parent
+    bundled_tok = pkg_dir / "assets" / "tokenizer"
+    if bundled_tok.is_dir():
+        os.environ.setdefault("DK_TOKENIZER_DIR", str(bundled_tok))
+
     env_path = os.environ.get("DINKSTER_FFI_LIB")
     if env_path and Path(env_path).exists():
         return Path(env_path)
@@ -42,12 +47,15 @@ def _find_ffi_library() -> Path:
     prefix = "" if sys.platform == "win32" else "lib"
     lib_name = f"{prefix}dinkster_ffi{ext}"
 
-    candidates: list[Path] = []
+    candidates: list[Path] = [
+        pkg_dir / "_bin" / lib_name,
+        pkg_dir / lib_name,
+    ]
     cargo_target = os.environ.get("CARGO_TARGET_DIR")
     if cargo_target:
         candidates.append(Path(cargo_target) / "release" / lib_name)
 
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = pkg_dir.parents[1]
     candidates.append(repo_root / "target" / "release" / lib_name)
     candidates.append(repo_root.parent / "target" / "release" / lib_name)
 

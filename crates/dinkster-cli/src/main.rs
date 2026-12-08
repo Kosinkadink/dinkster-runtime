@@ -3,6 +3,7 @@
 mod bench_models;
 mod bench_stage3;
 mod quantize;
+mod serve;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -405,6 +406,8 @@ enum Commands {
         #[arg(long)]
         out_json: PathBuf,
     },
+    /// Launches the persistent `dinkster-runtime` binary-framed inference daemon over a Unix socket or TCP endpoint.
+    Serve(serve::ServeArgs),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2190,6 +2193,7 @@ fn main() -> Result<()> {
             only.as_deref(),
             &out_json,
         ),
+        Commands::Serve(ref args) => serve::run_serve(args),
     }
 }
 

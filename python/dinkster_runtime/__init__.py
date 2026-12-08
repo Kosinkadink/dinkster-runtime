@@ -1,5 +1,13 @@
-"""Python workflow bridge for `dinkster-runtime` (`libdinkster_ffi`)."""
+"""Python workflow bridge and persistent daemon client for `dinkster-runtime`."""
 
+from .client import (
+    DaemonResponse,
+    DinksterDaemonClient,
+    DinksterDaemonProcess,
+    WireTensor,
+    find_dinkster_cli_binary,
+    spawn_dinkster_daemon,
+)
 from .patcher import (
     DinksterBackend,
     DinksterClipTextEngine,
@@ -27,9 +35,14 @@ from .patcher import (
     patch_dinkster_model,
 )
 
+__version__ = "0.1.0"
+
 __all__ = [
+    "DaemonResponse",
     "DinksterBackend",
     "DinksterClipTextEngine",
+    "DinksterDaemonClient",
+    "DinksterDaemonProcess",
     "DinksterFluxEngine",
     "DinksterH3Engine",
     "DinksterLlmEngine",
@@ -46,10 +59,14 @@ __all__ = [
     "DinksterVaeEngine",
     "DinksterWanEngine",
     "DinksterWanVaeEngine",
+    "WireTensor",
+    "__version__",
     "apply_dinkster_spatial_tiling",
     "create_dinkster_lora_hook",
     "cuda_visible_device_count",
     "decode_minimax_image_vae",
+    "find_dinkster_cli_binary",
     "load_dinkster_model",
     "patch_dinkster_model",
+    "spawn_dinkster_daemon",
 ]

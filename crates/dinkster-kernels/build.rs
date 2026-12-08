@@ -52,6 +52,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUTLASS_INCLUDE_DIR");
     println!("cargo:rerun-if-env-changed=DK_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=DK_CUDA_FATBIN");
+    println!("cargo:rerun-if-env-changed=DK_FORCE_NO_CUDA");
 
     let Some(cuda_root) = find_cuda_root() else {
         println!("cargo:warning=CUDA Toolkit (nvcc) not found; building dinkster-kernels with CPU stubs");
@@ -63,7 +65,9 @@ fn main() {
     let nvcc = cuda_root.join(nvcc_bin);
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let cutlass_inc = find_cutlass_include();
+    let fatbin = std::env::var("DK_CUDA_FATBIN").as_deref() == Ok("1");
     let arch = std::env::var("DK_CUDA_ARCH").unwrap_or_else(|_| "sm_120".to_string());
+    let desired_stamp = format!("fatbin={fatbin};arch={arch}");
 
     let sources: &[(&str, &str)] = &[
         ("kernels", "cuda/kernels.cu"),
@@ -75,6 +79,13 @@ fn main() {
         ("fa2_fwd_hdim128", "cuda/fa2/fa2_fwd_hdim128.cu"),
         ("fa2_fwd_hdim192", "cuda/fa2/fa2_fwd_hdim192.cu"),
         ("fa2_splitkv", "cuda/fa2/fa2_splitkv.cu"),
+        ("fa2_splitkv_bf16_hdim128", "cuda/fa2/fa2_splitkv_bf16_hdim128.cu"),
+        ("fa2_splitkv_fp16_hdim64", "cuda/fa2/fa2_splitkv_fp16_hdim64.cu"),
+        ("fa2_splitkv_fp16_hdim128", "cuda/fa2/fa2_splitkv_fp16_hdim128.cu"),
+        ("fa2_splitkv_align_bf16_hdim64", "cuda/fa2/fa2_splitkv_align_bf16_hdim64.cu"),
+        ("fa2_splitkv_align_bf16_hdim128", "cuda/fa2/fa2_splitkv_align_bf16_hdim128.cu"),
+        ("fa2_splitkv_align_fp16_hdim64", "cuda/fa2/fa2_splitkv_align_fp16_hdim64.cu"),
+        ("fa2_splitkv_align_fp16_hdim128", "cuda/fa2/fa2_splitkv_align_fp16_hdim128.cu"),
         ("ck_cutlass_int8", "cuda/ck/ops/cutlass_gemm_int8.cu"),
         ("ck_int8_linear", "cuda/ck/ops/int8_linear.cu"),
         ("ck_quant_qk_int8", "cuda/ck/sage_attention/quant_qk_int8.cu"),
@@ -124,18 +135,24 @@ fn main() {
             let cuda_inc = cuda_root.join("include");
             let cutlass_inc = cutlass_inc.clone();
             let arch = arch.clone();
+            let obj_stamp_path = out_dir.join(format!("{stem}.stamp"));
+            let desired_stamp = desired_stamp.clone();
             handles.push(s.spawn(move || {
-                if let (Ok(om), Ok(sm)) = (
-                    std::fs::metadata(&obj_path).and_then(|m| m.modified()),
-                    std::fs::metadata(src).and_then(|m| m.modified()),
-                ) {
-                    let dep_m = if src.starts_with("cuda/fa2/") || src.starts_with("cuda/ck/") {
-                        sm.max(newest_header_mtime)
-                    } else {
-                        sm
-                    };
-                    if om >= dep_m {
-                        return;
+                let obj_stamp_ok = std::fs::read_to_string(&obj_stamp_path).ok().as_deref()
+                    == Some(desired_stamp.as_str());
+                if obj_stamp_ok {
+                    if let (Ok(om), Ok(sm)) = (
+                        std::fs::metadata(&obj_path).and_then(|m| m.modified()),
+                        std::fs::metadata(src).and_then(|m| m.modified()),
+                    ) {
+                        let dep_m = if src.starts_with("cuda/fa2/") || src.starts_with("cuda/ck/") {
+                            sm.max(newest_header_mtime)
+                        } else {
+                            sm
+                        };
+                        if om >= dep_m {
+                            return;
+                        }
                     }
                 }
                 let mut cmd = Command::new(&nvcc);
@@ -153,7 +170,28 @@ fn main() {
                     "--expt-extended-lambda",
                     "--use_fast_math",
                 ]);
-                if *stem == "quant4" && arch == "sm_120" {
+                if fatbin {
+                    cmd.args([
+                        "--threads",
+                        "4",
+                        "-gencode=arch=compute_80,code=sm_80",
+                        "-gencode=arch=compute_86,code=sm_86",
+                        "-gencode=arch=compute_89,code=sm_89",
+                        "-gencode=arch=compute_90,code=sm_90",
+                    ]);
+                    if *stem == "quant4" {
+                        cmd.args([
+                            "-gencode=arch=compute_120a,code=sm_120a",
+                            "-gencode=arch=compute_120,code=compute_120",
+                            "-DDK_HAVE_SM120A_FP4=1",
+                        ]);
+                    } else {
+                        cmd.args([
+                            "-gencode=arch=compute_120,code=sm_120",
+                            "-gencode=arch=compute_120,code=compute_120",
+                        ]);
+                    }
+                } else if *stem == "quant4" && arch == "sm_120" {
                     cmd.args([
                         "-gencode=arch=compute_120a,code=sm_120a",
                         "-DDK_HAVE_SM120A_FP4=1",
@@ -184,6 +222,8 @@ fn main() {
                         String::from_utf8_lossy(&out.stderr)
                     );
                 }
+                std::fs::write(&obj_stamp_path, &desired_stamp)
+                    .expect("Failed to write per-object arch stamp");
             }));
         }
         for h in handles {
