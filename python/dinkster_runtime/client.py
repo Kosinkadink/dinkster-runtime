@@ -84,15 +84,109 @@ def find_dinkster_cli_binary() -> Path:
     )
 
 
+_CUDA_DRIVER_LIB: Any = None
+
+
+def _get_cuda_driver_lib() -> Any:
+    global _CUDA_DRIVER_LIB
+    if _CUDA_DRIVER_LIB is not None:
+        return _CUDA_DRIVER_LIB
+    names = ["nvcuda.dll"] if sys.platform == "win32" else ["libcuda.so.1", "libcuda.so"]
+    for nm in names:
+        try:
+            _CUDA_DRIVER_LIB = ctypes.CDLL(nm)
+            return _CUDA_DRIVER_LIB
+        except OSError:
+            continue
+    raise OSError("Could not load CUDA driver library (libcuda.so.1 / nvcuda.dll)")
+
+
 @dataclasses.dataclass
 class WireTensor:
-    """Typed binary tensor carried in a `DKSV` v1 request or response frame."""
+    """Typed binary tensor carried in a `DKSV` v1 request or response frame (in-band or zero-copy `CUDA IPC`)."""
 
     name: str
     shape: tuple[int, ...]
     dtype: str  # "f32" | "bf16" | "f16" | "i64" | "u32" | "u8"
     data: bytes
     stream: str = "default"
+    cuda_ipc_handle_hex: str | None = None
+    ipc_offset_bytes: int = 0
+    _ipc_release_fn: Any = dataclasses.field(default=None, repr=False, compare=False)
+
+    def release_ipc(self) -> None:
+        fn = self._ipc_release_fn
+        if fn is not None:
+            self._ipc_release_fn = None
+            fn()
+
+    @classmethod
+    def from_cuda_ipc(
+        cls,
+        name: str,
+        tensor: Any,
+        *,
+        stream: str = "default",
+        sync_stream: bool = True,
+        allow_fallback: bool = False,
+    ) -> "WireTensor":
+        """Exports a contiguous CUDA `torch.Tensor` via zero-copy 64-byte `CUipcMemHandle` (`0` wire payload bytes)."""
+        import torch
+
+        if not isinstance(tensor, torch.Tensor) or not tensor.is_cuda:
+            if allow_fallback:
+                return cls.from_array(name, tensor, stream=stream)
+            raise ValueError(f"WireTensor.from_cuda_ipc('{name}') requires a CUDA torch.Tensor")
+
+        dt_map = {
+            torch.float32: "f32",
+            torch.bfloat16: "bf16",
+            torch.float16: "f16",
+        }
+        if tensor.dtype not in dt_map:
+            tensor = tensor.to(torch.float32)
+        t = tensor.detach()
+        if not t.is_contiguous():
+            t = t.contiguous()
+        if t.numel() == 0:
+            return cls.from_array(name, t, stream=stream)
+        if sync_stream:
+            torch.cuda.current_stream(t.device).synchronize()
+
+        try:
+            libcuda = _get_cuda_driver_lib()
+            ptr = int(t.data_ptr())
+            base = ctypes.c_uint64(0)
+            alloc_sz = ctypes.c_size_t(0)
+            rc_r = libcuda.cuMemGetAddressRange_v2(
+                ctypes.byref(base), ctypes.byref(alloc_sz), ctypes.c_uint64(ptr)
+            )
+            if rc_r != 0 or base.value == 0:
+                raise RuntimeError(f"cuMemGetAddressRange_v2 failed with CUresult={rc_r}")
+            raw_handle = (ctypes.c_ubyte * 64)()
+            rc_h = libcuda.cuIpcGetMemHandle(ctypes.byref(raw_handle), ctypes.c_uint64(base.value))
+            if rc_h != 0:
+                raise RuntimeError(f"cuIpcGetMemHandle failed with CUresult={rc_h}")
+            handle_hex = bytes(raw_handle).hex()
+            ipc_off = ptr - int(base.value)
+        except Exception:
+            if allow_fallback:
+                return cls.from_array(name, t, stream=stream)
+            raise
+
+        def _release(_keep_alive: Any = t) -> None:
+            return None
+
+        return cls(
+            name=name,
+            shape=tuple(int(d) for d in t.shape),
+            dtype=dt_map[t.dtype],
+            data=b"",
+            stream=stream,
+            cuda_ipc_handle_hex=handle_hex,
+            ipc_offset_bytes=ipc_off,
+            _ipc_release_fn=_release,
+        )
 
     @classmethod
     def from_array(
@@ -194,6 +288,9 @@ class DaemonResponse:
     header: dict[str, Any]
     tensors: dict[str, WireTensor]
     streams: dict[str, WireTensor]
+    ipc_output: Any = None
+    request_payload_bytes: int = 0
+    response_payload_bytes: int = 0
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -262,22 +359,26 @@ class DinksterDaemonClient:
         offset = 0
         for wt in wire_list:
             rem = offset & 7
-            if rem != 0:
+            if rem != 0 and len(wt.data) > 0:
                 pad = 8 - rem
                 payload_chunks.append(b"\x00" * pad)
                 offset += pad
-            descs.append(
-                {
-                    "name": wt.name,
-                    "stream": wt.stream,
-                    "dtype": wt.dtype,
-                    "shape": list(wt.shape),
-                    "byte_offset": offset,
-                    "byte_len": len(wt.data),
-                }
-            )
-            payload_chunks.append(wt.data)
-            offset += len(wt.data)
+            desc_obj: dict[str, Any] = {
+                "name": wt.name,
+                "stream": wt.stream,
+                "dtype": wt.dtype,
+                "shape": list(wt.shape),
+                "byte_offset": offset,
+                "byte_len": len(wt.data),
+            }
+            if wt.cuda_ipc_handle_hex is not None:
+                desc_obj["cuda_ipc_handle_hex"] = wt.cuda_ipc_handle_hex
+                if wt.ipc_offset_bytes != 0:
+                    desc_obj["ipc_offset_bytes"] = int(wt.ipc_offset_bytes)
+            descs.append(desc_obj)
+            if wt.data:
+                payload_chunks.append(wt.data)
+                offset += len(wt.data)
 
         req_hdr = dict(header)
         req_hdr["tensors"] = descs
@@ -295,6 +396,8 @@ class DinksterDaemonClient:
             raise RuntimeError(f"Invalid DKSV response frame preamble: magic={magic!r}, version={ver}")
         resp_hdr = json.loads(_recv_exact(self._sock, resp_hdr_len).decode("utf-8"))
         resp_pay = _recv_exact(self._sock, resp_pay_len)
+        for wt in wire_list:
+            wt.release_ipc()
         if not resp_hdr.get("ok", False):
             raise RuntimeError(f"dinkster-serve error: {resp_hdr.get('error', 'unknown error')}")
 
@@ -312,7 +415,13 @@ class DinksterDaemonClient:
             )
             out_tensors[wt.name] = wt
             out_streams[wt.stream] = wt
-        return DaemonResponse(header=resp_hdr, tensors=out_tensors, streams=out_streams)
+        return DaemonResponse(
+            header=resp_hdr,
+            tensors=out_tensors,
+            streams=out_streams,
+            request_payload_bytes=offset,
+            response_payload_bytes=resp_pay_len,
+        )
 
     def ping(self) -> dict[str, Any]:
         return self.request({"op": "ping"}).header
@@ -375,6 +484,155 @@ class DinksterDaemonClient:
         }
         hdr.update(extra_header)
         return self.request(hdr, tensors)
+
+    def diffusion_step(
+        self,
+        ckpt_path: str | Path,
+        x: Any,
+        context: Any,
+        *,
+        sigma: float | None = None,
+        timesteps: Any | None = None,
+        pooled: Any | None = None,
+        guidance: float | None = None,
+        clip_fea: Any | None = None,
+        vace_context: Any | None = None,
+        vace_strength: float | None = None,
+        adapter_hooks: list[dict[str, Any]] | None = None,
+        window_layers: list[dict[str, Any]] | None = None,
+        zero_copy_cuda_ipc: bool = True,
+        ipc_output: Any | None = None,
+        out_channels: int | None = None,
+        **extra_header: Any,
+    ) -> DaemonResponse:
+        """Model-agnostic single-step evaluator across all diffusion families & quant formats."""
+        hdr: dict[str, Any] = {
+            "op": "diffusion_step",
+            "ckpt_path": str(ckpt_path),
+        }
+        if sigma is not None:
+            hdr["sigma"] = float(sigma)
+        if guidance is not None:
+            hdr["guidance"] = float(guidance)
+        if vace_strength is not None:
+            hdr["vace_strength"] = float(vace_strength)
+        if adapter_hooks is not None:
+            hdr["adapter_hooks"] = adapter_hooks
+        if window_layers is not None:
+            hdr["window_layers"] = window_layers
+
+        def _wrap(name: str, val: Any) -> WireTensor:
+            if isinstance(val, WireTensor):
+                return val
+            if zero_copy_cuda_ipc and type(val).__module__.startswith("torch") and getattr(val, "is_cuda", False):
+                return WireTensor.from_cuda_ipc(name, val, allow_fallback=True)
+            return WireTensor.from_array(name, val)
+
+        wire_list: list[WireTensor] = [_wrap("x", x), _wrap("context", context)]
+        if timesteps is not None:
+            if isinstance(timesteps, (list, tuple)):
+                hdr["timesteps"] = [float(t) for t in timesteps]
+            else:
+                wire_list.append(_wrap("timesteps", timesteps))
+        if pooled is not None:
+            wire_list.append(_wrap("pooled", pooled))
+        if clip_fea is not None:
+            wire_list.append(_wrap("clip_fea", clip_fea))
+        if vace_context is not None:
+            wire_list.append(_wrap("vace_context", vace_context))
+
+        out_tensor = ipc_output
+        if out_tensor is None and zero_copy_cuda_ipc and type(x).__module__.startswith("torch") and getattr(x, "is_cuda", False):
+            import torch
+
+            if not x.is_contiguous():
+                x = x.contiguous()
+            out_shape = list(x.shape)
+            if out_channels is not None and len(out_shape) >= 2:
+                out_shape[1] = int(out_channels)
+            out_dt = x.dtype if x.dtype in (torch.float32, torch.bfloat16, torch.float16) else torch.float32
+            out_tensor = torch.empty(out_shape, dtype=out_dt, device=x.device)
+
+        if out_tensor is not None:
+            wire_list.append(WireTensor.from_cuda_ipc("ipc_output", out_tensor, sync_stream=False))
+
+        hdr.update(extra_header)
+        resp = self.request(hdr, wire_list)
+        resp.ipc_output = out_tensor
+        return resp
+
+    def diffusion_sample(
+        self,
+        ckpt_path: str | Path,
+        x: Any,
+        context: Any,
+        sigmas: list[float] | Any,
+        *,
+        neg_context: Any | None = None,
+        pooled: Any | None = None,
+        neg_pooled: Any | None = None,
+        guidance: float | None = None,
+        cfg: float = 1.0,
+        sampler: str = "euler",
+        num_gpus: int = 1,
+        device_ordinals: list[int] | None = None,
+        mgpu_mode: str = "auto",
+        adapter_hooks: list[dict[str, Any]] | None = None,
+        window_layers: list[dict[str, Any]] | None = None,
+        zero_copy_cuda_ipc: bool = False,
+        ipc_output: Any | None = None,
+        **extra_header: Any,
+    ) -> DaemonResponse:
+        """Model-agnostic 1-GPU or Multi-GPU (`num_gpus >= 2`) multi-step sampler."""
+        hdr: dict[str, Any] = {
+            "op": "diffusion_sample",
+            "ckpt_path": str(ckpt_path),
+            "cfg": float(cfg),
+            "sampler": sampler,
+            "num_gpus": int(num_gpus),
+            "mgpu_mode": mgpu_mode,
+        }
+        if device_ordinals is not None:
+            hdr["device_ordinals"] = [int(o) for o in device_ordinals]
+        if guidance is not None:
+            hdr["guidance"] = float(guidance)
+        if adapter_hooks is not None:
+            hdr["adapter_hooks"] = adapter_hooks
+        if window_layers is not None:
+            hdr["window_layers"] = window_layers
+
+        def _wrap(name: str, val: Any) -> WireTensor:
+            if isinstance(val, WireTensor):
+                return val
+            if zero_copy_cuda_ipc and type(val).__module__.startswith("torch") and getattr(val, "is_cuda", False):
+                return WireTensor.from_cuda_ipc(name, val, allow_fallback=True)
+            return WireTensor.from_array(name, val)
+
+        wire_list: list[WireTensor] = [_wrap("x", x), _wrap("context", context)]
+        if isinstance(sigmas, (list, tuple)):
+            hdr["sigmas"] = [float(s) for s in sigmas]
+        else:
+            wire_list.append(_wrap("sigmas", sigmas))
+        if neg_context is not None:
+            wire_list.append(_wrap("neg_context", neg_context))
+        if pooled is not None:
+            wire_list.append(_wrap("pooled", pooled))
+        if neg_pooled is not None:
+            wire_list.append(_wrap("neg_pooled", neg_pooled))
+
+        out_tensor = ipc_output
+        if out_tensor is None and zero_copy_cuda_ipc and type(x).__module__.startswith("torch") and getattr(x, "is_cuda", False):
+            import torch
+
+            out_dt = x.dtype if x.dtype in (torch.float32, torch.bfloat16, torch.float16) else torch.float32
+            out_tensor = torch.empty_like(x, dtype=out_dt)
+        if out_tensor is not None:
+            wire_list.append(WireTensor.from_cuda_ipc("ipc_output", out_tensor, sync_stream=False))
+
+        hdr.update(extra_header)
+        resp = self.request(hdr, wire_list)
+        resp.ipc_output = out_tensor
+        return resp
 
     def vae_decode(
         self,
@@ -449,6 +707,7 @@ class DinksterDaemonProcess:
         cli_bin: str | Path | None = None,
         startup_timeout_s: float = 10.0,
     ) -> None:
+        _auto_configure_cublaslt_env()
         self.budget_gib = budget_gib
         self.use_tcp = use_tcp or (sys.platform == "win32")
         self.cli_bin = Path(cli_bin) if cli_bin is not None else find_dinkster_cli_binary()

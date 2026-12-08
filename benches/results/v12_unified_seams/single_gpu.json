@@ -1,0 +1,51 @@
+{
+  "cuda_visible_devices": "GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d",
+  "budget_gib": 82.0,
+  "cuda_ipc_and_nextdit_nvfp4": {
+    "family": "nextdit",
+    "request_payload_bytes": 0,
+    "response_payload_bytes": 0,
+    "inband_vs_ipc_cosine": 1.0000044107437134,
+    "inband_vs_ipc_max_abs_diff": 0.0,
+    "bf16_same_slab_slice_cosine": 1.0000044107437134,
+    "bf16_same_slab_slice_max_diff": 0.0,
+    "unique_ipc_handles_for_same_slab": 1,
+    "nvfp4_exec_ms": 38.833121,
+    "nvfp4_ipc_roundtrip_ms": 39.56937603652477,
+    "nvfp4_allocated_vmm_gib": 5.29815673828125,
+    "bf16_allocated_vmm_gib": 12.38409423828125,
+    "nvfp4_vs_bf16_cosine": 0.9550864696502686
+  },
+  "flux1_gguf_q8_0": {
+    "family": "flux1",
+    "cold_load_and_step_ms": 1602.695258,
+    "warm_step_exec_ms": 77.91866999999999,
+    "bf16_warm_step_exec_ms": 52.864777000000004,
+    "gguf_allocated_vmm_gib": 13.04815673828125,
+    "bf16_allocated_vmm_gib": 23.21807861328125,
+    "vmm_savings_ratio": 1.779414447495334,
+    "cosine_vs_bf16": 0.9998505711555481,
+    "max_abs_diff_vs_bf16": 0.1640625
+  },
+  "mixed_quant_and_families": {
+    "chroma_scale_weight_vs_bf16_cosine": 0.9970179200172424,
+    "chroma_scale_weight_vmm_gib": 9.55792236328125,
+    "chroma_fp8mixed_vs_bf16_cosine": 0.9998509883880615,
+    "chroma_fp8mixed_vmm_gib": 9.82745361328125,
+    "chroma_bf16_vmm_gib": 17.63214111328125,
+    "qwen_image_fp8mixed_vs_bf16_cosine": 0.9992888569831848,
+    "qwen_image_fp8mixed_exec_ms": 93.612748,
+    "qwen_image_fp8mixed_vmm_gib": 20.19464111328125,
+    "qwen_image_bf16_vmm_gib": 39.02276611328125,
+    "conv_unet_generic_sample_ms": 1140.483343
+  },
+  "wan22_mxfp8_vs_comfyui": {
+    "family": "wan",
+    "rust_warm_step_ms": 54.50571,
+    "comfyui_warm_step_ms": 106.15131491795182,
+    "speedup_vs_comfyui": 1.9475265053505737,
+    "rust_allocated_vmm_gib": 15.73760986328125,
+    "cosine_vs_comfyui_comfy_kitchen": 0.9988827705383301,
+    "max_abs_diff_vs_comfyui": 0.066436767578125
+  }
+}

@@ -1,6 +1,7 @@
-//! Zero-copy `.safetensors` & safe weights-only PyTorch `.ckpt`/`.pt`/`.pth` mmap reader/writer + `<prefix>.comfy_quant` & LoRA parser.
+//! Zero-copy `.safetensors`, `.gguf` v2/v3, & safe weights-only PyTorch `.ckpt`/`.pt`/`.pth` mmap reader/writer + `<prefix>.comfy_quant` & LoRA parser.
 
 mod ckpt;
+pub mod gguf;
 
 use anyhow::{bail, Context, Result};
 use dinkster_hal::DType;
@@ -42,6 +43,10 @@ pub struct ComfyQuantConfig {
     pub convrot_groupsize: usize,
     #[serde(default = "default_w4_group")]
     pub group_size: usize,
+    #[serde(default = "default_mxfp8_block")]
+    pub block_size: usize,
+    #[serde(default)]
+    pub orig_shape: Option<Vec<usize>>,
     #[serde(default)]
     pub full_precision_matrix_mult: bool,
 }
@@ -60,6 +65,10 @@ fn default_w4_group() -> usize {
     16
 }
 
+fn default_mxfp8_block() -> usize {
+    32
+}
+
 #[derive(Debug, Clone)]
 pub enum QuantSpec {
     Unquantized(DType),
@@ -69,6 +78,11 @@ pub enum QuantSpec {
     Float8E4M3 {
         full_precision_mm: bool,
     },
+    MxFp8 {
+        block_size: usize,
+        full_precision_mm: bool,
+        orig_shape: Option<[usize; 2]>,
+    },
     NvFp4 {
         full_precision_mm: bool,
     },
@@ -76,6 +90,9 @@ pub enum QuantSpec {
         group_size: usize,
         convrot_groupsize: usize,
         bits: usize,
+    },
+    Gguf {
+        ggml_type: u32,
     },
 }
 
@@ -89,6 +106,7 @@ pub struct SafetensorsFile {
     layer_quant_map: HashMap<String, ComfyQuantConfig>,
     tensors: HashMap<String, TensorMeta>,
     owned_tensors: HashMap<String, Vec<u8>>,
+    ggml_types: HashMap<String, u32>,
 }
 
 impl SafetensorsFile {
@@ -98,6 +116,21 @@ impl SafetensorsFile {
         let mmap = unsafe { MmapOptions::new().map(&file)? };
         if mmap.len() < 8 {
             bail!("Weight archive file too small: {}", path.display());
+        }
+
+        // Zero-copy GGUF v2/v3 archive detection (`b"GGUF"`)
+        if mmap.len() >= 4 && &mmap[0..4] == b"GGUF" {
+            let parsed = gguf::parse_gguf_mmap(&path, &mmap)?;
+            return Ok(Self {
+                path,
+                mmap,
+                header_offset: parsed.data_offset,
+                metadata: parsed.metadata,
+                layer_quant_map: HashMap::new(),
+                tensors: parsed.tensors,
+                owned_tensors: HashMap::new(),
+                ggml_types: parsed.ggml_types,
+            });
         }
 
         // Safe zero-code-execution PyTorch `.ckpt` / `.pt` / `.pth` ZIP archive detection (`PK\x03\x04`)
@@ -113,6 +146,7 @@ impl SafetensorsFile {
                 layer_quant_map: HashMap::new(),
                 tensors,
                 owned_tensors,
+                ggml_types: HashMap::new(),
             });
         }
 
@@ -192,11 +226,20 @@ impl SafetensorsFile {
             layer_quant_map,
             tensors,
             owned_tensors: HashMap::new(),
+            ggml_types: HashMap::new(),
         })
     }
 
     pub fn is_pytorch_ckpt(&self) -> bool {
         self.metadata.get("__format__").map(String::as_str) == Some("pytorch_zip_ckpt")
+    }
+
+    pub fn is_gguf(&self) -> bool {
+        self.metadata.get("__format__").map(String::as_str) == Some("gguf")
+    }
+
+    pub fn tensor_ggml_type(&self, name: &str) -> Option<u32> {
+        self.ggml_types.get(name).copied()
     }
 
     pub fn metadata_str(&self, key: &str) -> Option<&str> {
@@ -235,10 +278,13 @@ impl SafetensorsFile {
         Ok(&self.mmap[self.header_offset + m.data_start..self.header_offset + m.data_end])
     }
 
-    /// Reads any floating or integer tensor on CPU and converts to `Vec<f32>` (unaligned-safe & Rayon-parallel for large tensors).
+    /// Reads any floating, integer, or GGUF-quantized tensor on CPU and converts to `Vec<f32>`.
     pub fn read_f32_vec(&self, name: &str) -> Result<Vec<f32>> {
         let m = self.meta(name)?;
         let raw = self.bytes(name)?;
+        if let Some(&gt) = self.ggml_types.get(name) {
+            return gguf::dequantize_gguf_to_f32(gt, raw, m.numel());
+        }
         const PAR_MIN_BYTES: usize = 512 << 10;
         let out = match m.dtype {
             DType::F32 => {
@@ -304,6 +350,9 @@ impl SafetensorsFile {
 
     pub fn bf16_byte_len(&self, name: &str) -> Result<usize> {
         let m = self.meta(name)?;
+        if self.ggml_types.contains_key(name) {
+            return Ok(m.numel() * 2);
+        }
         let raw_len = self.bytes(name)?.len();
         match m.dtype {
             DType::BF16 | DType::F16 => Ok(raw_len),
@@ -318,6 +367,9 @@ impl SafetensorsFile {
     pub fn write_bf16_into(&self, name: &str, dst: &mut [u8]) -> Result<()> {
         let m = self.meta(name)?;
         let raw = self.bytes(name)?;
+        if let Some(&gt) = self.ggml_types.get(name) {
+            return gguf::write_gguf_bf16_into(gt, raw, m.numel(), dst);
+        }
         const PAR_MIN_BYTES: usize = 256 << 10;
         match m.dtype {
             DType::BF16 => {
@@ -408,6 +460,11 @@ impl SafetensorsFile {
     pub fn read_bf16_bytes(&self, name: &str) -> Result<std::borrow::Cow<'_, [u8]>> {
         let m = self.meta(name)?;
         let raw = self.bytes(name)?;
+        if let Some(&gt) = self.ggml_types.get(name) {
+            let mut out = vec![0u8; m.numel() * 2];
+            gguf::write_gguf_bf16_into(gt, raw, m.numel(), &mut out)?;
+            return Ok(std::borrow::Cow::Owned(out));
+        }
         const PAR_MIN_BYTES: usize = 512 << 10;
         match m.dtype {
             DType::BF16 => Ok(std::borrow::Cow::Borrowed(raw)),
@@ -466,6 +523,14 @@ impl SafetensorsFile {
     pub fn read_f16_bytes(&self, name: &str) -> Result<std::borrow::Cow<'_, [u8]>> {
         let m = self.meta(name)?;
         let raw = self.bytes(name)?;
+        if let Some(&gt) = self.ggml_types.get(name) {
+            let f = gguf::dequantize_gguf_to_f32(gt, raw, m.numel())?;
+            let mut out = vec![0u8; f.len() * 2];
+            for (dc, &fv) in out.chunks_exact_mut(2).zip(f.iter()) {
+                dc.copy_from_slice(&f16::from_f32(fv).to_bits().to_le_bytes());
+            }
+            return Ok(std::borrow::Cow::Owned(out));
+        }
         const PAR_MIN_BYTES: usize = 512 << 10;
         match m.dtype {
             DType::F16 => Ok(std::borrow::Cow::Borrowed(raw)),
@@ -522,6 +587,11 @@ impl SafetensorsFile {
     }
 
     pub fn module_quant_spec(&self, prefix: &str) -> Result<QuantSpec> {
+        let w_key = format!("{prefix}.weight");
+        if let Some(&gt) = self.ggml_types.get(&w_key) {
+            return Ok(QuantSpec::Gguf { ggml_type: gt });
+        }
+
         let q_key = format!("{prefix}.comfy_quant");
         let cfg_opt: Option<ComfyQuantConfig> = if self.contains(&q_key) {
             let raw = self.bytes(&q_key)?;
@@ -547,11 +617,25 @@ impl SafetensorsFile {
                 "float8_e4m3fn" => Ok(QuantSpec::Float8E4M3 {
                     full_precision_mm: cfg.full_precision_matrix_mult,
                 }),
+                "mxfp8" => {
+                    let orig_shape = cfg.orig_shape.as_ref().and_then(|v| {
+                        if v.len() == 2 {
+                            Some([v[0], v[1]])
+                        } else {
+                            None
+                        }
+                    });
+                    Ok(QuantSpec::MxFp8 {
+                        block_size: if cfg.block_size > 0 { cfg.block_size } else { 32 },
+                        full_precision_mm: cfg.full_precision_matrix_mult,
+                        orig_shape,
+                    })
+                }
                 "nvfp4" => Ok(QuantSpec::NvFp4 {
                     full_precision_mm: cfg.full_precision_matrix_mult,
                 }),
                 "asym_w4a8_int8" | "w4a8_int8" | "w6a8_int8" | "w5a8_int8" | "w3a8_int8" => {
-                    let w_meta = self.meta(&format!("{prefix}.weight"))?;
+                    let w_meta = self.meta(&w_key)?;
                     let s_rel_meta = self.meta(&format!("{prefix}.weight_s_rel"))?;
                     let k = s_rel_meta.shape[1] * cfg.group_size;
                     let bits = if k > 0 { (w_meta.shape[1] * 8) / k } else { 4 };
@@ -570,7 +654,7 @@ impl SafetensorsFile {
         }
 
         // Tensor-signature fallback when neither `.comfy_quant` nor `_quantization_metadata` is present
-        let w_meta = self.meta(&format!("{prefix}.weight"))?;
+        let w_meta = self.meta(&w_key)?;
         if self.contains(&format!("{prefix}.weight_scale_2")) && self.contains(&format!("{prefix}.weight_scale")) {
             return Ok(QuantSpec::NvFp4 {
                 full_precision_mm: false,
@@ -586,23 +670,41 @@ impl SafetensorsFile {
                 bits,
             });
         }
-        if w_meta.dtype == DType::F8E4M3
-            && (self.contains(&format!("{prefix}.weight_scale"))
-                || (w_meta.shape.len() == 2 && w_meta.shape[0] % 16 == 0 && w_meta.shape[1] % 16 == 0))
-        {
-            return Ok(QuantSpec::Float8E4M3 {
-                full_precision_mm: false,
-            });
+        if w_meta.dtype == DType::F8E4M3 {
+            if let Ok(ws_meta) = self.meta(&format!("{prefix}.weight_scale")) {
+                if ws_meta.dtype == DType::U8 && ws_meta.shape.len() == 2 {
+                    return Ok(QuantSpec::MxFp8 {
+                        block_size: 32,
+                        full_precision_mm: false,
+                        orig_shape: None,
+                    });
+                }
+            }
+            if self.contains(&format!("{prefix}.weight_scale"))
+                || self.contains(&format!("{prefix}.scale_weight"))
+                || (w_meta.shape.len() == 2 && w_meta.shape[0] % 16 == 0 && w_meta.shape[1] % 16 == 0)
+            {
+                return Ok(QuantSpec::Float8E4M3 {
+                    full_precision_mm: false,
+                });
+            }
         }
         Ok(QuantSpec::Unquantized(w_meta.dtype))
     }
 
     /// Returns the logical `(out_features, in_features)` of a linear module at `prefix`,
-    /// automatically expanding packed sub-byte formats (`NVFP4`, `AsymW4A8Int8`).
+    /// automatically expanding packed sub-byte formats (`NVFP4`, `AsymW4A8Int8`) or cropped `MXFP8`.
     pub fn linear_logical_shape(&self, prefix: &str) -> Result<(usize, usize)> {
         let w_meta = self.meta(&format!("{prefix}.weight"))?;
-        let out_features = w_meta.shape[0];
+        let mut out_features = w_meta.shape[0];
         let in_features = match self.module_quant_spec(prefix)? {
+            QuantSpec::MxFp8 {
+                orig_shape: Some([orig_out, orig_in]),
+                ..
+            } => {
+                out_features = orig_out;
+                orig_in
+            }
             QuantSpec::NvFp4 { .. } => w_meta.shape[1] * 2,
             QuantSpec::AsymW4A8Int8 { group_size, bits, .. } => {
                 if let Ok(sr) = self.meta(&format!("{prefix}.weight_s_rel")) {
@@ -1095,6 +1197,112 @@ mod tests {
                 let v = arch.read_f32_vec(&first_key).unwrap();
                 assert!(!v.is_empty() && v[0].is_finite(), "non-finite value in {real_p}:{first_key}");
             }
+        }
+    }
+
+    #[test]
+    fn test_gguf_v3_and_mxfp8_and_scale_weight_archives() {
+        // Build a synthetic GGUF v3 archive containing a 2x32 Q8_0 linear weight (`ne = [32, 2]` -> PyTorch `[2, 32]`)
+        // and a 1D F16 bias (`ne = [2]` -> `[2]`).
+        let mut g = Vec::new();
+        g.extend_from_slice(b"GGUF");
+        g.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        g.extend_from_slice(&2u64.to_le_bytes()); // n_tensors = 2
+        g.extend_from_slice(&1u64.to_le_bytes()); // n_kv = 1
+        // KV: general.architecture = "flux"
+        let k0 = b"general.architecture";
+        g.extend_from_slice(&(k0.len() as u64).to_le_bytes());
+        g.extend_from_slice(k0);
+        g.extend_from_slice(&8u32.to_le_bytes()); // string
+        let v0 = b"flux";
+        g.extend_from_slice(&(v0.len() as u64).to_le_bytes());
+        g.extend_from_slice(v0);
+
+        // Tensor 0: "lin.weight", n_dims=2, ne=[32, 2], type=Q8_0 (8), rel_off=0 (2 * 34 = 68 bytes)
+        let t0 = b"lin.weight";
+        g.extend_from_slice(&(t0.len() as u64).to_le_bytes());
+        g.extend_from_slice(t0);
+        g.extend_from_slice(&2u32.to_le_bytes());
+        g.extend_from_slice(&32u64.to_le_bytes()); // ne[0] = in_features = 32
+        g.extend_from_slice(&2u64.to_le_bytes()); // ne[1] = out_features = 2
+        g.extend_from_slice(&gguf::GGML_TYPE_Q8_0.to_le_bytes());
+        g.extend_from_slice(&0u64.to_le_bytes());
+
+        // Tensor 1: "lin.bias", n_dims=1, ne=[2], type=F16 (1), rel_off=96 (aligned)
+        let t1 = b"lin.bias";
+        g.extend_from_slice(&(t1.len() as u64).to_le_bytes());
+        g.extend_from_slice(t1);
+        g.extend_from_slice(&1u32.to_le_bytes());
+        g.extend_from_slice(&2u64.to_le_bytes());
+        g.extend_from_slice(&gguf::GGML_TYPE_F16.to_le_bytes());
+        g.extend_from_slice(&96u64.to_le_bytes());
+
+        while g.len() % 32 != 0 {
+            g.push(0);
+        }
+        let data_base = g.len();
+        g.resize(data_base + 100, 0);
+        // Row 0 Q8_0: d = 0.5, qs[i] = i as i8 (0..32)
+        let d0 = f16::from_f32(0.5).to_bits().to_le_bytes();
+        g[data_base..data_base + 2].copy_from_slice(&d0);
+        for i in 0..32 {
+            g[data_base + 2 + i] = i as u8;
+        }
+        // Row 1 Q8_0: d = -0.25, qs[i] = (i as i8) - 10
+        let d1 = f16::from_f32(-0.25).to_bits().to_le_bytes();
+        g[data_base + 34..data_base + 36].copy_from_slice(&d1);
+        for i in 0..32 {
+            g[data_base + 36 + i] = ((i as i8) - 10) as u8;
+        }
+        // Bias F16: [1.25, -2.5]
+        g[data_base + 96..data_base + 98].copy_from_slice(&f16::from_f32(1.25).to_bits().to_le_bytes());
+        g[data_base + 98..data_base + 100].copy_from_slice(&f16::from_f32(-2.5).to_bits().to_le_bytes());
+
+        let tmp = std::env::temp_dir().join(format!("dinkster_gguf_test_{}.gguf", std::process::id()));
+        std::fs::write(&tmp, &g).unwrap();
+        let st = SafetensorsFile::open(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert!(st.is_gguf());
+        assert_eq!(st.metadata_str("general.architecture"), Some("flux"));
+        assert_eq!(st.meta("lin.weight").unwrap().shape, vec![2, 32]);
+        assert!(matches!(
+            st.module_quant_spec("lin").unwrap(),
+            QuantSpec::Gguf { ggml_type: gguf::GGML_TYPE_Q8_0 }
+        ));
+        let w_f32 = st.read_f32_vec("lin.weight").unwrap();
+        assert_eq!(w_f32.len(), 64);
+        assert!((w_f32[6] - 3.0).abs() < 1e-5);
+        assert!((w_f32[32] - 2.5).abs() < 1e-5);
+        let b_f32 = st.read_f32_vec("lin.bias").unwrap();
+        assert_eq!(b_f32, vec![1.25, -2.5]);
+
+        // Verify real local GGUF / MXFP8 / Chroma-SVD checkpoints when available
+        let flux_gguf = Path::new("/home/kosin/Dinkster/Models/diffusion_models/flux1-dev-Q8_0.gguf");
+        if flux_gguf.exists() {
+            let arch = SafetensorsFile::open(flux_gguf).unwrap();
+            assert!(arch.is_gguf());
+            assert_eq!(arch.meta("double_blocks.0.img_attn.qkv.weight").unwrap().shape, vec![9216, 3072]);
+            assert!(matches!(
+                arch.module_quant_spec("double_blocks.0.img_attn.qkv").unwrap(),
+                QuantSpec::Gguf { ggml_type: gguf::GGML_TYPE_Q8_0 }
+            ));
+        }
+        let wan_mxfp8 = Path::new("/home/kosin/Dinkster/Models/diffusion_models/Wan22_Bernini_HIGH_mxfp8.safetensors");
+        if wan_mxfp8.exists() {
+            let arch = SafetensorsFile::open(wan_mxfp8).unwrap();
+            assert!(matches!(
+                arch.module_quant_spec("blocks.0.cross_attn.q").unwrap(),
+                QuantSpec::MxFp8 { block_size: 32, .. }
+            ));
+        }
+        let chroma_svd = Path::new("/home/kosin/Dinkster/Models/diffusion_models/Chroma1-HD-fp8_scaled_rev2_learned_topp0.25_k16-2688_svd.safetensors");
+        if chroma_svd.exists() {
+            let arch = SafetensorsFile::open(chroma_svd).unwrap();
+            assert!(matches!(
+                arch.module_quant_spec("double_blocks.0.img_attn.qkv").unwrap(),
+                QuantSpec::Float8E4M3 { .. }
+            ));
         }
     }
 }

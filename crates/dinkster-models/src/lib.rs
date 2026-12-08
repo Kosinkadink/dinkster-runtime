@@ -19,5 +19,6 @@ pub mod qwen3_vl;
 pub mod qwen_image;
 pub mod text_encoders;
 pub mod unet;
+pub mod unified;
 pub mod wan;
 pub mod wan_vae;

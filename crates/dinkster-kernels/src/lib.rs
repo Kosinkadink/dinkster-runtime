@@ -1904,6 +1904,64 @@ extern "C" {
         c: i32,
         stream: *mut c_void,
     );
+    pub fn dk_mxfp8_dequant_tile(
+        w_e4m3: *const u8,
+        scale_e8m0: *const u8,
+        out_tile: *mut c_void,
+        dtype_code: i32,
+        row_offset: i64,
+        row_count: i64,
+        k: i64,
+        stream: *mut c_void,
+    );
+    pub fn dk_mxfp8_quantize_act_swizzled(
+        x_in: *const c_void,
+        dtype_code: i32,
+        act_mode: i32,
+        q_fp8_out: *mut u8,
+        scale_swiz_out: *mut u8,
+        m_rows: i64,
+        k_cols: i64,
+        stream: *mut c_void,
+    );
+    pub fn dk_mxfp8_gemv_fused_bf16(
+        x_bf16: *const c_void,
+        rms_w_bf16: *const c_void,
+        rms_eps: f32,
+        w_e4m3: *const u8,
+        scale_e8m0: *const u8,
+        bias_bf16: *const c_void,
+        residual_bf16: *const c_void,
+        out_bf16: *mut c_void,
+        n: i32,
+        k: i32,
+        act_mode: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_gguf_dequant_tile(
+        raw_blocks: *const u8,
+        ggml_type: u32,
+        out_tile: *mut c_void,
+        dtype_code: i32,
+        row_offset: i64,
+        row_count: i64,
+        k: i64,
+        stream: *mut c_void,
+    ) -> bool;
+    pub fn dk_gguf_gemv_fused_bf16(
+        x_bf16: *const c_void,
+        rms_w_bf16: *const c_void,
+        rms_eps: f32,
+        raw_blocks: *const u8,
+        ggml_type: u32,
+        bias_bf16: *const c_void,
+        residual_bf16: *const c_void,
+        out_bf16: *mut c_void,
+        n: i32,
+        k: i32,
+        act_mode: i32,
+        stream: *mut c_void,
+    ) -> bool;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2482,6 +2540,11 @@ mod cpu_stubs {
         dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16(txt_qkv_bf16: *const c_void, txt_b_stride: i64, txt_s_stride: i64, txt_q_w_bf16: *const c_void, txt_k_w_bf16: *const c_void, pe_txt: *const f32, img_qkv_bf16: *const c_void, img_b_stride: i64, img_s_stride: i64, img_q_w_bf16: *const c_void, img_k_w_bf16: *const c_void, pe_img: *const f32, freqs_b: i32, rot_pairs: i32, joint_q_bf16: *mut c_void, joint_k_bf16: *mut c_void, joint_v_bf16: *mut c_void, joint_b_stride: i64, b_count: i32, s_txt: i32, s_img: i32, num_heads: i32, head_dim: i32, eps: f32, stream: *mut c_void);
         dk_ad_ln_bfsc_to_bsfc_pe_bf16(src_bfsc_bf16: *const c_void, ln_w_bf16: *const c_void, ln_b_bf16: *const c_void, pe_f32: *const f32, dst_bsfc_bf16: *mut c_void, b_cond: i32, f: i32, s: i32, c: i32, pe_len: i32, eps: f32, stream: *mut c_void);
         dk_ad_bsfc_to_bfsc_add_bf16(src_bsfc_bf16: *const c_void, dst_bfsc_bf16: *mut c_void, b_cond: i32, f: i32, s: i32, c: i32, stream: *mut c_void);
+        dk_mxfp8_dequant_tile(w_e4m3: *const u8, scale_e8m0: *const u8, out_tile: *mut c_void, dtype_code: i32, row_offset: i64, row_count: i64, k: i64, stream: *mut c_void);
+        dk_mxfp8_quantize_act_swizzled(x_in: *const c_void, dtype_code: i32, act_mode: i32, q_fp8_out: *mut u8, scale_swiz_out: *mut u8, m_rows: i64, k_cols: i64, stream: *mut c_void);
+        dk_mxfp8_gemv_fused_bf16(x_bf16: *const c_void, rms_w_bf16: *const c_void, rms_eps: f32, w_e4m3: *const u8, scale_e8m0: *const u8, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, act_mode: i32, stream: *mut c_void);
+        dk_gguf_dequant_tile(raw_blocks: *const u8, ggml_type: u32, out_tile: *mut c_void, dtype_code: i32, row_offset: i64, row_count: i64, k: i64, stream: *mut c_void) -> bool;
+        dk_gguf_gemv_fused_bf16(x_bf16: *const c_void, rms_w_bf16: *const c_void, rms_eps: f32, raw_blocks: *const u8, ggml_type: u32, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, act_mode: i32, stream: *mut c_void) -> bool;
     }
     pub fn sol_attn_workspace_bytes(_batch: usize, _seq_len: usize, _key_len: usize, _num_heads: usize, _n_tok: usize) -> (usize, usize) {
         (0, 0)

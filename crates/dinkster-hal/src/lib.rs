@@ -99,6 +99,20 @@ extern "C" {
         bytes: usize,
         stream: *mut c_void,
     ) -> i32;
+    fn dk_ipc_open_handle(
+        ctx: *mut RawCudaCtx,
+        handle_64: *const u8,
+        out_base_ptr: *mut *mut c_void,
+    ) -> i32;
+    fn dk_ipc_close_handle(ctx: *mut RawCudaCtx, base_ptr: *mut c_void) -> i32;
+    fn dk_ipc_alloc_exportable(
+        ctx: *mut RawCudaCtx,
+        req_bytes: usize,
+        out_ptr: *mut *mut c_void,
+        out_aligned_bytes: *mut usize,
+        out_handle_64: *mut u8,
+    ) -> i32;
+    fn dk_ipc_free_exportable(ctx: *mut RawCudaCtx, ptr: *mut c_void, aligned_bytes: usize) -> i32;
     fn dk_host_alloc_mapped_portable(bytes: usize, out_host_ptr: *mut *mut c_void, out_dev_ptr: *mut *mut c_void) -> i32;
     fn dk_event_create_on_ctx(ctx: *mut RawCudaCtx, out_ev: *mut *mut c_void) -> i32;
     fn dk_cuda_destroy(ctx: *mut RawCudaCtx);
@@ -196,6 +210,20 @@ extern "C" {
         alpha: f32,
         beta: f32,
     ) -> i32;
+    fn dk_gemm_mxfp8_bf16(
+        ctx: *mut RawCudaCtx,
+        a: *const c_void,
+        b: *const c_void,
+        d_scale_a_swiz: *const c_void,
+        d_scale_b_swiz: *const c_void,
+        bias: *const c_void,
+        c: *mut c_void,
+        m: i64,
+        n: i64,
+        k: i64,
+        alpha: f32,
+        beta: f32,
+    ) -> i32;
 }
 
 #[cfg(dk_no_cuda)]
@@ -227,6 +255,10 @@ mod cpu_stubs {
     }
     pub unsafe fn dk_vmm_grant_peers(_ctx: *mut RawCudaCtx, _p: *mut c_void, _m: usize) -> i32 { 0 }
     pub unsafe fn dk_memcpy_peer_async(_d: *mut c_void, _dc: *mut RawCudaCtx, _s: *const c_void, _sc: *mut RawCudaCtx, _b: usize, _st: *mut c_void) -> i32 { -1 }
+    pub unsafe fn dk_ipc_open_handle(_ctx: *mut RawCudaCtx, _h: *const u8, _out: *mut *mut c_void) -> i32 { -1 }
+    pub unsafe fn dk_ipc_close_handle(_ctx: *mut RawCudaCtx, _p: *mut c_void) -> i32 { 0 }
+    pub unsafe fn dk_ipc_alloc_exportable(_ctx: *mut RawCudaCtx, _req: usize, _p: *mut *mut c_void, _ab: *mut usize, _h: *mut u8) -> i32 { -1 }
+    pub unsafe fn dk_ipc_free_exportable(_ctx: *mut RawCudaCtx, _p: *mut c_void, _ab: usize) -> i32 { 0 }
     pub unsafe fn dk_host_alloc_mapped_portable(bytes: usize, out_h: *mut *mut c_void, out_d: *mut *mut c_void) -> i32 {
         let rc = dk_host_alloc_pinned(bytes, out_h);
         if rc == 0 && !out_d.is_null() {
@@ -309,6 +341,8 @@ mod cpu_stubs {
     pub unsafe fn dk_gemm_s8_s32(_ctx: *mut RawCudaCtx, _a: *const i8, _b: *const i8, _c: *mut i32, _m: i64, _n: i64, _k: i64) -> i32 { -1 }
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dk_gemm_fp8_bf16(_ctx: *mut RawCudaCtx, _a: *const c_void, _b: *const c_void, _sa: *const f32, _sb: *const f32, _bi: *const c_void, _c: *mut c_void, _m: i64, _n: i64, _k: i64, _al: f32, _be: f32) -> i32 { -1 }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_gemm_mxfp8_bf16(_ctx: *mut RawCudaCtx, _a: *const c_void, _b: *const c_void, _sa: *const c_void, _sb: *const c_void, _bi: *const c_void, _c: *mut c_void, _m: i64, _n: i64, _k: i64, _al: f32, _be: f32) -> i32 { -1 }
 }
 #[cfg(dk_no_cuda)]
 use cpu_stubs::*;
@@ -417,6 +451,28 @@ impl CudaBackend {
             bail!("dma stream sync failed: {rc}");
         }
         Ok(())
+    }
+
+    pub unsafe fn h2d_copy_sync(&self, dst: *mut c_void, src: &[u8]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let rc = dk_memcpy_h2d_async(dst, src.as_ptr() as *const c_void, src.len(), self.compute_stream());
+        if rc != 0 {
+            bail!("dk_memcpy_h2d_async failed ({rc})");
+        }
+        self.sync_compute()
+    }
+
+    pub unsafe fn d2h_copy_sync(&self, dst: &mut [u8], src: *const c_void) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let rc = dk_memcpy_d2h_async(dst.as_mut_ptr() as *mut c_void, src, dst.len(), self.compute_stream());
+        if rc != 0 {
+            bail!("dk_memcpy_d2h_async failed ({rc})");
+        }
+        self.sync_compute()
     }
 
     pub fn prewarm_gemm(&self, m: usize, n: usize, k: usize, dtype_code: i32, has_bias: bool) -> Result<()> {
@@ -551,6 +607,42 @@ impl CudaBackend {
         );
         if rc != 0 {
             bail!("dk_gemm_fp8_bf16 failed ({rc}): m={m} n={n} k={k}");
+        }
+        Ok(())
+    }
+
+    /// Blackwell `MXFP8` (`CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0`) Tensor Core GEMM -> `BF16`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_mxfp8_bf16_raw(
+        &self,
+        a_fp8: *const c_void,
+        b_fp8: *const c_void,
+        d_scale_a_swiz: *const c_void,
+        d_scale_b_swiz: *const c_void,
+        bias: *const c_void,
+        c_bf16: *mut c_void,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        let rc = dk_gemm_mxfp8_bf16(
+            self.raw.as_ptr(),
+            a_fp8,
+            b_fp8,
+            d_scale_a_swiz,
+            d_scale_b_swiz,
+            bias,
+            c_bf16,
+            m as i64,
+            n as i64,
+            k as i64,
+            alpha,
+            beta,
+        );
+        if rc != 0 {
+            bail!("dk_gemm_mxfp8_bf16 unsupported or failed ({rc}): m={m} n={n} k={k}");
         }
         Ok(())
     }
@@ -1201,8 +1293,302 @@ impl Drop for MappedPortableBuffer {
 
 pub mod multigpu;
 
+/// Encodes a 64-byte `cudaIpcMemHandle_t` as a 128-character lowercase ASCII hex string.
+pub fn encode_ipc_handle_hex(handle: &[u8; 64]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(128);
+    for &b in handle {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
+    }
+    String::from_utf8(out).expect("ASCII hex")
+}
+
+/// Decodes a 128-character ASCII hex string into a 64-byte `cudaIpcMemHandle_t`.
+pub fn decode_ipc_handle_hex(hex: &str) -> Result<[u8; 64]> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 128 {
+        bail!(
+            "Expected 128-char hex cudaIpcMemHandle_t, got {} chars",
+            trimmed.len()
+        );
+    }
+    let nibble = |c: u8| -> Result<u8> {
+        match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            b'A'..=b'F' => Ok(c - b'A' + 10),
+            _ => bail!("Invalid hex character '{}' in cudaIpcMemHandle_t", c as char),
+        }
+    };
+    let raw = trimmed.as_bytes();
+    let mut out = [0u8; 64];
+    for i in 0..64 {
+        out[i] = (nibble(raw[2 * i])? << 4) | nibble(raw[2 * i + 1])?;
+    }
+    Ok(out)
+}
+
+/// Scoped zero-copy importer for cross-process `cudaIpcMemHandle_t` allocations (e.g. PyTorch
+/// `storage._share_cuda_()`).
+///
+/// Automatically deduplicates identical 64-byte `cudaIpcMemHandle_t` handles within the scope so
+/// multiple tensors sub-allocated from the same PyTorch `CUDACachingAllocator` segment never trigger
+/// `cudaErrorAlreadyMapped`, and synchronizes + closes all opened handles on `Drop`.
+pub struct CudaIpcScope {
+    backend: Arc<CudaBackend>,
+    opened: Vec<([u8; 64], *mut c_void)>,
+}
+
+unsafe impl Send for CudaIpcScope {}
+
+impl CudaIpcScope {
+    pub fn new(backend: &Arc<CudaBackend>) -> Self {
+        Self {
+            backend: Arc::clone(backend),
+            opened: Vec::new(),
+        }
+    }
+
+    pub fn open_offset_ptr(&mut self, handle: &[u8; 64], offset_bytes: usize) -> Result<*mut c_void> {
+        if let Some(&(_, base_ptr)) = self.opened.iter().find(|(h, _)| h == handle) {
+            return Ok(unsafe { (base_ptr as *mut u8).add(offset_bytes) as *mut c_void });
+        }
+        let mut base_ptr: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { dk_ipc_open_handle(self.backend.raw.as_ptr(), handle.as_ptr(), &mut base_ptr) };
+        if rc != 0 || base_ptr.is_null() {
+            bail!(
+                "cudaIpcOpenMemHandle failed (rc={rc}) on device {}",
+                self.backend.device_ordinal()
+            );
+        }
+        self.opened.push((*handle, base_ptr));
+        Ok(unsafe { (base_ptr as *mut u8).add(offset_bytes) as *mut c_void })
+    }
+
+    pub fn open_hex_offset_ptr(&mut self, handle_hex: &str, offset_bytes: usize) -> Result<*mut c_void> {
+        let h = decode_ipc_handle_hex(handle_hex)?;
+        self.open_offset_ptr(&h, offset_bytes)
+    }
+
+    pub fn unique_open_handles(&self) -> usize {
+        self.opened.len()
+    }
+}
+
+impl Drop for CudaIpcScope {
+    fn drop(&mut self) {
+        if !self.opened.is_empty() {
+            let _ = self.backend.sync_compute();
+            for &(_, base_ptr) in self.opened.iter().rev() {
+                let _ = unsafe { dk_ipc_close_handle(self.backend.raw.as_ptr(), base_ptr) };
+            }
+            self.opened.clear();
+        }
+    }
+}
+
+/// Budget-accounted exportable CUDA device allocation (`cudaMalloc` + `cudaIpcGetMemHandle`)
+/// shareable across OS processes via its 64-byte `cudaIpcMemHandle_t`.
+pub struct CudaIpcExportAllocation {
+    backend: Arc<CudaBackend>,
+    ptr: *mut c_void,
+    req_bytes: usize,
+    aligned_bytes: usize,
+    handle: [u8; 64],
+}
+
+unsafe impl Send for CudaIpcExportAllocation {}
+unsafe impl Sync for CudaIpcExportAllocation {}
+
+impl CudaIpcExportAllocation {
+    pub fn alloc(backend: &Arc<CudaBackend>, req_bytes: usize) -> Result<Self> {
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let mut aligned = 0usize;
+        let mut handle = [0u8; 64];
+        let rc = unsafe {
+            dk_ipc_alloc_exportable(
+                backend.raw.as_ptr(),
+                req_bytes,
+                &mut ptr,
+                &mut aligned,
+                handle.as_mut_ptr(),
+            )
+        };
+        if rc != 0 || ptr.is_null() {
+            bail!("dk_ipc_alloc_exportable({req_bytes}) failed (rc={rc})");
+        }
+        Ok(Self {
+            backend: Arc::clone(backend),
+            ptr,
+            req_bytes,
+            aligned_bytes: aligned,
+            handle,
+        })
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const c_void {
+        self.ptr as *const c_void
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+
+    #[inline]
+    pub fn len_bytes(&self) -> usize {
+        self.req_bytes
+    }
+
+    #[inline]
+    pub fn aligned_bytes(&self) -> usize {
+        self.aligned_bytes
+    }
+
+    #[inline]
+    pub fn ipc_handle(&self) -> &[u8; 64] {
+        &self.handle
+    }
+
+    #[inline]
+    pub fn ipc_handle_hex(&self) -> String {
+        encode_ipc_handle_hex(&self.handle)
+    }
+
+    pub fn copy_from_host_sync(&self, src: &[u8]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        if src.len() > self.aligned_bytes {
+            bail!(
+                "copy_from_host_sync len {} exceeds aligned_bytes {}",
+                src.len(),
+                self.aligned_bytes
+            );
+        }
+        let stream = self.backend.compute_stream();
+        let rc = unsafe {
+            dk_memcpy_h2d_async(self.ptr, src.as_ptr() as *const c_void, src.len(), stream)
+        };
+        if rc != 0 {
+            bail!("dk_memcpy_h2d_async failed on CudaIpcExportAllocation");
+        }
+        self.backend.sync_compute()
+    }
+
+    pub fn copy_to_host_sync(&self, dst: &mut [u8]) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if dst.len() > self.aligned_bytes {
+            bail!(
+                "copy_to_host_sync len {} exceeds aligned_bytes {}",
+                dst.len(),
+                self.aligned_bytes
+            );
+        }
+        let stream = self.backend.compute_stream();
+        let rc = unsafe {
+            dk_memcpy_d2h_async(dst.as_mut_ptr() as *mut c_void, self.ptr, dst.len(), stream)
+        };
+        if rc != 0 {
+            bail!("dk_memcpy_d2h_async failed on CudaIpcExportAllocation");
+        }
+        self.backend.sync_compute()
+    }
+}
+
+impl Drop for CudaIpcExportAllocation {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.aligned_bytes > 0 {
+            let _ = unsafe {
+                dk_ipc_free_exportable(self.backend.raw.as_ptr(), self.ptr, self.aligned_bytes)
+            };
+        }
+    }
+}
+
 #[allow(dead_code)]
 fn _check_pod() {
     let _ = bf16::from_f32(1.0);
     let _ = f16::from_f32(1.0);
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+
+    #[test]
+    fn test_ipc_handle_hex_roundtrip() {
+        let mut h = [0u8; 64];
+        for (i, b) in h.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(17).wrapping_add(0xa5);
+        }
+        let hex = encode_ipc_handle_hex(&h);
+        assert_eq!(hex.len(), 128);
+        let dec = decode_ipc_handle_hex(&hex).unwrap();
+        assert_eq!(dec, h);
+    }
+
+    #[test]
+    fn test_ipc_cross_process_zero_copy() {
+        if let Ok(child_hex) = std::env::var("DK_TEST_IPC_CHILD_HEX") {
+            let off: usize = std::env::var("DK_TEST_IPC_CHILD_OFF")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let be = CudaBackend::new(2 << 30).unwrap();
+            let mut scope = CudaIpcScope::new(&be);
+            // Open same handle twice at two offsets to verify deduplication (`unique_open_handles() == 1`)!
+            let p0 = scope.open_hex_offset_ptr(&child_hex, 0).unwrap();
+            let p1 = scope.open_hex_offset_ptr(&child_hex, off).unwrap();
+            assert_eq!(scope.unique_open_handles(), 1);
+            let mut v0 = [0.0f32; 4];
+            let rc = unsafe {
+                dk_memcpy_d2h_async(
+                    v0.as_mut_ptr() as *mut c_void,
+                    p0,
+                    16,
+                    be.compute_stream(),
+                )
+            };
+            assert_eq!(rc, 0);
+            be.sync_compute().unwrap();
+            let out = [v0[0] * 3.0, v0[1] * 3.0, v0[2] * 3.0, v0[3] * 3.0];
+            let rc2 = unsafe {
+                dk_memcpy_h2d_async(p1, out.as_ptr() as *const c_void, 16, be.compute_stream())
+            };
+            assert_eq!(rc2, 0);
+            be.sync_compute().unwrap();
+            return;
+        }
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new(2 << 30).unwrap();
+        let before = be.allocated_vram_bytes();
+        let exp = CudaIpcExportAllocation::alloc(&be, 4096).unwrap();
+        assert!(be.allocated_vram_bytes() >= before + 4096);
+        let init_vals = [1.5f32, -2.25f32, 4.0f32, 8.5f32];
+        exp.copy_from_host_sync(bytemuck::cast_slice(&init_vals))
+            .unwrap();
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "ipc_tests::test_ipc_cross_process_zero_copy", "--nocapture"])
+            .env("DK_TEST_IPC_CHILD_HEX", exp.ipc_handle_hex())
+            .env("DK_TEST_IPC_CHILD_OFF", "256")
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let mut buf = vec![0u8; 272];
+        exp.copy_to_host_sync(&mut buf).unwrap();
+        let mut res = [0.0f32; 4];
+        res.copy_from_slice(bytemuck::cast_slice(&buf[256..272]));
+        assert_eq!(res, [4.5f32, -6.75f32, 12.0f32, 25.5f32]);
+        drop(exp);
+        assert_eq!(be.allocated_vram_bytes(), before);
+    }
 }

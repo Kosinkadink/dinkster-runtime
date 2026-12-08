@@ -770,8 +770,10 @@ impl ClipTextEngine {
         let off_proj_f32 = align(off_proj_bf16 + batch_size * d * 2);
         let max_k = mlp.max(d);
         let max_n = mlp.max(3 * d);
+        let c_i32_bytes = align((rows * max_n * 4).max(48 << 20));
+        let act_buf_bytes = align(rows * (3 * max_k + max_n) * 2);
         let lin_scratch_bytes =
-            (rows * max_k + rows * 4 + rows * max_n * 4 + rows * max_k * 2) + 65536;
+            align(rows * max_k) + align(rows * 4) + c_i32_bytes + act_buf_bytes + 65536;
         let off_lin_scratch = align(off_proj_f32 + batch_size * d * 4);
         let total_scratch = align(off_lin_scratch + lin_scratch_bytes);
 
@@ -794,7 +796,7 @@ impl ClipTextEngine {
 
         let ls_base = ws.ptr_offset(off_lin_scratch) as *mut u8;
         let c_off = align(rows * max_k) + align(rows * 4);
-        let act_off = c_off + align(rows * max_n * 4);
+        let act_off = c_off + c_i32_bytes;
         let lin_scratch = unsafe {
             LinearScratch {
                 q_act_i8: ls_base as *mut i8,
@@ -2190,8 +2192,10 @@ impl T5EncoderEngine {
         let off_out_f32 = align(off_valid_lens + batch_size * 4);
         let max_k = ff.max(d).max(inner);
         let max_n = (2 * ff).max(3 * inner).max(d);
+        let c_i32_bytes = align((rows * max_n * 4).max(48 << 20));
+        let act_buf_bytes = align(rows * (3 * max_k + max_n) * 2);
         let lin_scratch_bytes =
-            (rows * max_k + rows * 4 + rows * max_n * 4 + rows * max_k * 2) + 65536;
+            align(rows * max_k) + align(rows * 4) + c_i32_bytes + act_buf_bytes + 65536;
         let off_lin_scratch = align(off_out_f32 + rows * d * 4);
         let total_scratch = align(off_lin_scratch + lin_scratch_bytes);
 
@@ -2222,7 +2226,7 @@ impl T5EncoderEngine {
 
         let ls_base = ws.ptr_offset(off_lin_scratch) as *mut u8;
         let c_off = align(rows * max_k) + align(rows * 4);
-        let act_off = c_off + align(rows * max_n * 4);
+        let act_off = c_off + c_i32_bytes;
         let lin_scratch = unsafe {
             LinearScratch {
                 q_act_i8: ls_base as *mut i8,

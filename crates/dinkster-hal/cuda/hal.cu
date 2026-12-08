@@ -46,6 +46,7 @@ struct PlanKeyHash {
 };
 
 struct CachedGemmPlan {
+    PlanKey key{};
     cublasLtMatmulDesc_t op_desc = nullptr;
     cublasLtMatrixLayout_t a_desc = nullptr;
     cublasLtMatrixLayout_t b_desc = nullptr;
@@ -57,6 +58,23 @@ struct CachedGemmPlan {
     bool autotuned = false;
     bool valid = false;
 };
+
+struct GlobalTuneKey {
+    int sm_arch;
+    PlanKey plan;
+    bool operator==(const GlobalTuneKey& o) const {
+        return sm_arch == o.sm_arch && plan == o.plan;
+    }
+};
+
+struct GlobalTuneKeyHash {
+    size_t operator()(const GlobalTuneKey& k) const {
+        return PlanKeyHash{}(k.plan) ^ ((size_t)k.sm_arch * 2654435761ULL);
+    }
+};
+
+static std::mutex g_autotune_mu;
+static std::unordered_map<GlobalTuneKey, int, GlobalTuneKeyHash> g_autotune_winners;
 
 struct NvmlMemInfo {
     unsigned long long total;
@@ -150,6 +168,7 @@ static const LtApi& get_lt_api() {
 
 struct DkCudaContext {
     int device_ordinal;
+    int sm_arch;
     CUdevice cu_dev;
     CUcontext cu_ctx;
     std::vector<CUdevice> peer_devs;
@@ -289,6 +308,10 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
 
     auto* ctx = new DkCudaContext();
     ctx->device_ordinal = device_ordinal;
+    int cc_maj = 0, cc_min = 0;
+    cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, device_ordinal);
+    cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, device_ordinal);
+    ctx->sm_arch = cc_maj * 10 + cc_min;
     ctx->cu_dev = cu_dev;
     ctx->cu_ctx = cu_ctx;
     ctx->nvml_lib = nvml_lib;
@@ -682,6 +705,87 @@ int dk_memcpy_peer_async(
     return (rc == CUDA_SUCCESS) ? 0 : -1;
 }
 
+int dk_ipc_open_handle(DkCudaContext* ctx, const uint8_t* handle_64, void** out_base_ptr) {
+    if (!ctx || !handle_64 || !out_base_ptr) return -1;
+    bind_ctx(ctx);
+    cudaIpcMemHandle_t h{};
+    static_assert(sizeof(cudaIpcMemHandle_t) == 64, "cudaIpcMemHandle_t must be 64 bytes");
+    memcpy(&h, handle_64, 64);
+    void* base = nullptr;
+    cudaError_t err = cudaIpcOpenMemHandle(&base, h, cudaIpcMemLazyEnablePeerAccess);
+    if (err != cudaSuccess || !base) {
+        (void)cudaGetLastError();
+        fprintf(stderr, "[dinkster-hal] cudaIpcOpenMemHandle failed on dev %d: %s (%s)\n",
+                ctx->device_ordinal, cudaGetErrorName(err), cudaGetErrorString(err));
+        return -2;
+    }
+    *out_base_ptr = base;
+    return 0;
+}
+
+int dk_ipc_close_handle(DkCudaContext* ctx, void* base_ptr) {
+    if (!ctx || !base_ptr) return 0;
+    bind_ctx(ctx);
+    cudaError_t err = cudaIpcCloseMemHandle(base_ptr);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+    return 0;
+}
+
+int dk_ipc_alloc_exportable(
+    DkCudaContext* ctx,
+    size_t req_bytes,
+    void** out_ptr,
+    size_t* out_aligned_bytes,
+    uint8_t* out_handle_64
+) {
+    if (!ctx || !out_ptr || !out_aligned_bytes || !out_handle_64) return -1;
+    bind_ctx(ctx);
+    size_t aligned = ((req_bytes > 0 ? req_bytes : 256) + 4095) & ~size_t(4095);
+    {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        if (ctx->allocated_bytes + aligned > ctx->budget_bytes) {
+            return -100;
+        }
+        ctx->allocated_bytes += aligned;
+        if (ctx->allocated_bytes > ctx->peak_allocated_bytes) {
+            ctx->peak_allocated_bytes = ctx->allocated_bytes;
+        }
+    }
+    void* dptr = nullptr;
+    if (cudaMalloc(&dptr, aligned) != cudaSuccess || !dptr) {
+        (void)cudaGetLastError();
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        ctx->allocated_bytes -= aligned;
+        return -101;
+    }
+    cudaIpcMemHandle_t h{};
+    if (cudaIpcGetMemHandle(&h, dptr) != cudaSuccess) {
+        (void)cudaGetLastError();
+        cudaFree(dptr);
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        ctx->allocated_bytes -= aligned;
+        return -102;
+    }
+    memcpy(out_handle_64, &h, 64);
+    *out_ptr = dptr;
+    *out_aligned_bytes = aligned;
+    return 0;
+}
+
+int dk_ipc_free_exportable(DkCudaContext* ctx, void* ptr, size_t aligned_bytes) {
+    if (!ctx || !ptr || aligned_bytes == 0) return 0;
+    bind_ctx(ctx);
+    cudaFree(ptr);
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    if (ctx->allocated_bytes >= aligned_bytes) {
+        ctx->allocated_bytes -= aligned_bytes;
+    }
+    return 0;
+}
+
 int dk_host_alloc_mapped_portable(size_t bytes, void** out_host_ptr, void** out_dev_ptr) {
     if (!out_host_ptr || !out_dev_ptr) return -1;
     size_t req = (bytes > 0) ? bytes : 4096;
@@ -901,6 +1005,11 @@ static CachedGemmPlan* get_or_create_plan(
         a_type = b_type = CUDA_R_16BF;
         c_type = scale_type = CUDA_R_32F;
         comp_type = CUBLAS_COMPUTE_32F;
+    } else if (dtype_code == 6) { // Blackwell MXFP8 (E4M3 x E4M3 with VEC32_UE8M0 block scales) -> BF16
+        a_type = b_type = CUDA_R_8F_E4M3;
+        c_type = CUDA_R_16BF;
+        scale_type = CUDA_R_32F;
+        comp_type = CUBLAS_COMPUTE_32F;
     } else {
         return nullptr;
     }
@@ -911,11 +1020,28 @@ static CachedGemmPlan* get_or_create_plan(
     cublasOperation_t trans_b = CUBLAS_OP_N; // A_row[M, K] viewed col-major [K, M]
     lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
     lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
+    if (dtype_code == 6) {
+        cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        if (lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)) != CUBLAS_STATUS_SUCCESS ||
+            lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)) != CUBLAS_STATUS_SUCCESS) {
+            lt.desc_destroy(plan.op_desc);
+            return nullptr;
+        }
+        const void* dummy_sc = ctx->lt_workspace;
+        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
+        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
+    } else if (dtype_code == 4) {
+        const void* dummy_sc = ctx->lt_workspace;
+        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
+        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_sc, sizeof(dummy_sc));
+    }
 
     if (has_bias && dtype_code != 3) {
         cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BIAS;
+        const void* dummy_b = ctx->lt_workspace;
         lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
         lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &c_type, sizeof(c_type));
+        lt.desc_set_attr(plan.op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &dummy_b, sizeof(dummy_b));
     }
 
     // Column-major C_col[N, M] = (B_col[K, N])^T @ A_col[K, M]
@@ -953,10 +1079,20 @@ static CachedGemmPlan* get_or_create_plan(
         return nullptr;
     }
 
+    plan.key = key;
     plan.algo = plan.candidates[0];
     plan.num_candidates = n_valid;
     const uint64_t mnk = (uint64_t)M * (uint64_t)N * (uint64_t)K;
     plan.autotuned = (!ctx->autotune_enabled) || (n_valid <= 1) || (M < 16) || (mnk < (64ULL * 128ULL * 128ULL));
+    if (!plan.autotuned) {
+        std::lock_guard<std::mutex> glk(g_autotune_mu);
+        auto wit = g_autotune_winners.find(GlobalTuneKey{ctx->sm_arch, key});
+        if (wit != g_autotune_winners.end() && wit->second >= 0 && wit->second < n_valid &&
+            plan.candidate_ws[wit->second] <= ctx->lt_workspace_bytes) {
+            plan.algo = plan.candidates[wit->second];
+            plan.autotuned = true;
+        }
+    }
     plan.valid = true;
     auto res = ctx->plans.emplace(key, plan);
     return &res.first->second;
@@ -983,6 +1119,19 @@ static void maybe_autotune_plan(
     if (!p || p->autotuned || !ctx->autotune_enabled || p->num_candidates <= 1) return;
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(ctx->compute_stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+        return;
+    }
+
+    // Serialize cross-rank autotuning and share the winning heuristic index across identical-arch GPUs:
+    // eliminates concurrent multi-GPU bus contention during micro-timing AND guarantees identical
+    // floating-point Split-K reduction trees across Split-CFG (`cond` / `uncond`) and MultiDiffusion ranks!
+    std::lock_guard<std::mutex> glk(g_autotune_mu);
+    const GlobalTuneKey gkey{ctx->sm_arch, p->key};
+    auto wit = g_autotune_winners.find(gkey);
+    if (wit != g_autotune_winners.end() && wit->second >= 0 && wit->second < p->num_candidates &&
+        p->candidate_ws[wit->second] <= ctx->lt_workspace_bytes) {
+        p->algo = p->candidates[wit->second];
+        p->autotuned = true;
         return;
     }
 
@@ -1034,6 +1183,7 @@ static void maybe_autotune_plan(
     }
     p->algo = p->candidates[best_idx];
     p->autotuned = true;
+    g_autotune_winners[gkey] = best_idx;
 }
 
 // Pre-warm plan outside CUDA graph capture if desired
@@ -1111,6 +1261,37 @@ int dk_gemm_fp8_bf16(
     if (!p->autotuned) {
         float zero_f = 0.0f;
         maybe_autotune_plan(ctx, p, &alpha, B, A, &zero_f, C, M, N, 4, beta == 0.0f && C != A && C != B);
+    }
+    cublasStatus_t st = lt.matmul(
+        ctx->lt_handle, p->op_desc,
+        &alpha, B, p->a_desc, A, p->b_desc,
+        &beta, C, p->c_desc, C, p->c_desc,
+        &p->algo, ctx->lt_workspace, ctx->lt_workspace_bytes, ctx->compute_stream
+    );
+    return (st == CUBLAS_STATUS_SUCCESS) ? 0 : (int)st;
+}
+
+// C_bf16[M, N] = MXFP8_VEC32_UE8M0(A_fp8[M, K], scale_a_swiz) @ MXFP8_VEC32_UE8M0(B_fp8[N, K], scale_b_swiz)^T
+int dk_gemm_mxfp8_bf16(
+    DkCudaContext* ctx,
+    const void* A, const void* B,
+    const void* d_scale_a_swiz, const void* d_scale_b_swiz,
+    const void* bias, void* C,
+    int64_t M, int64_t N, int64_t K,
+    float alpha, float beta
+) {
+    CachedGemmPlan* p = get_or_create_plan(ctx, M, N, K, 6, bias != nullptr ? 1 : 0);
+    if (!p) return -1;
+    const LtApi& lt = get_lt_api();
+    // In col-major C_col[N, M] = B_col[K, N]^T @ A_col[K, M]: op A is B_weight, op B is A_act!
+    lt.desc_set_attr(p->op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_scale_b_swiz, sizeof(d_scale_b_swiz));
+    lt.desc_set_attr(p->op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_scale_a_swiz, sizeof(d_scale_a_swiz));
+    if (bias != nullptr) {
+        lt.desc_set_attr(p->op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
+    }
+    if (!p->autotuned) {
+        float zero_f = 0.0f;
+        maybe_autotune_plan(ctx, p, &alpha, B, A, &zero_f, C, M, N, 6, beta == 0.0f && C != A && C != B);
     }
     cublasStatus_t st = lt.matmul(
         ctx->lt_handle, p->op_desc,

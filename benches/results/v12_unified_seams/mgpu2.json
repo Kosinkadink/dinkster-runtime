@@ -1,0 +1,36 @@
+{
+  "cuda_visible_devices": [
+    "GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d",
+    "GPU-66e690fe-c321-d3f3-5192-17a757c711f5"
+  ],
+  "family": "nextdit",
+  "guidance_split_cfg": {
+    "steps": 4,
+    "latent_shape": [
+      1,
+      16,
+      128,
+      128
+    ],
+    "1gpu_exec_ms": 1191.372255,
+    "2gpu_exec_ms": 629.12657,
+    "speedup_2gpu_vs_1gpu": 1.893692480672053,
+    "cosine_2gpu_vs_1gpu": 1.0000022649765015,
+    "max_abs_diff": 4.76837158203125e-07
+  },
+  "window_spatial_multidiffusion": {
+    "steps": 3,
+    "latent_shape": [
+      1,
+      16,
+      160,
+      160
+    ],
+    "num_tiles": 4,
+    "1gpu_exec_ms": 996.1453260000001,
+    "2gpu_exec_ms": 536.958877,
+    "speedup_2gpu_vs_1gpu": 1.8551612957131538,
+    "cosine_2gpu_vs_1gpu": 0.9999945163726807,
+    "max_abs_diff": 0.1959373950958252
+  }
+}

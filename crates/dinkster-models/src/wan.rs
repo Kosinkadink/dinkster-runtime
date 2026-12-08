@@ -1750,7 +1750,7 @@ impl WanEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn forward_single_window_device(
+    pub unsafe fn forward_single_window_device(
         &mut self,
         x_dev: *const c_void,
         x_dtype: DType,

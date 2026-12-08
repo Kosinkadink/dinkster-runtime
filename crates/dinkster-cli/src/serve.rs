@@ -13,7 +13,7 @@
 
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend, CudaIpcScope, DType, VmmAllocation};
 use dinkster_models::{
     autoencoder_kl::AutoencoderKlEngine,
     flux::FluxEngine,
@@ -24,13 +24,23 @@ use dinkster_models::{
     qwen_image::QwenImageEngine,
     text_encoders::{ClipTextEngine, ClipTokenizer, T5EncoderEngine, T5FastTokenizer},
     unet::ConvUNetEngine,
+    unified::{
+        load_any_diffusion_model, sample_diffusion_model_f32, DiffusionConditioning,
+        DiffusionFamilyKind, DiffusionModel, DiffusionTensorShape, UniversalMultiGpuEngine,
+    },
     wan::WanEngine,
     wan_vae::WanVaeEngine,
 };
 use dinkster_nn::{
+    adapter_hooks::AdapterHookSpec,
     orchestrator::ParkableStage,
-    runtime_ext::{AttentionConfig, DenseAttentionKind},
+    runtime_ext::{
+        AttentionConfig, ContextFuseKind, ContextScheduleKind, ContextWindowConfig,
+        DenseAttentionKind,
+    },
+    window_plan::{SequentialWarmupConfig, WindowPlanLayer},
 };
+use dinkster_samplers::{multigpu::MultiGpuDiffusionMode, SamplerKind};
 use half::{bf16, f16};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -77,6 +87,10 @@ fn default_stream_name() -> String {
     "default".to_string()
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WireTensorDesc {
     pub name: String,
@@ -84,8 +98,14 @@ pub struct WireTensorDesc {
     pub stream: String,
     pub dtype: String,
     pub shape: Vec<usize>,
+    #[serde(default)]
     pub byte_offset: usize,
+    #[serde(default)]
     pub byte_len: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_ipc_handle_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub ipc_offset_bytes: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -124,6 +144,8 @@ impl PayloadBuilder {
             shape,
             byte_offset,
             byte_len: bytes.len(),
+            cuda_ipc_handle_hex: None,
+            ipc_offset_bytes: 0,
         });
     }
 
@@ -190,6 +212,58 @@ impl<'a> PayloadView<'a> {
             .map(|t| (t, &self.data[t.byte_offset..t.byte_offset + t.byte_len]))
     }
 
+    pub fn find_desc(&self, name: &str) -> Option<&'a WireTensorDesc> {
+        self.tensors.iter().find(|t| t.name == name)
+    }
+
+    pub fn require_f32_or_ipc(
+        &self,
+        name: &str,
+        ipc: Option<(&Arc<CudaBackend>, &mut CudaIpcScope)>,
+    ) -> Result<(Vec<usize>, Vec<f32>)> {
+        let (desc, bytes) = self
+            .find(name)
+            .with_context(|| format!("Missing required tensor '{name}' in request payload"))?;
+        if let Some(ref hex) = desc.cuda_ipc_handle_hex {
+            let (be, scope) = ipc.with_context(|| {
+                format!("Tensor '{name}' uses CUDA IPC but no CUDA backend is active")
+            })?;
+            let elem_bytes = wire_dtype_byte_size(&desc.dtype)?;
+            let n_elems: usize = desc.shape.iter().copied().product();
+            let mut raw = vec![0u8; n_elems * elem_bytes];
+            let dptr = scope.open_hex_offset_ptr(hex, desc.ipc_offset_bytes)?;
+            unsafe {
+                be.d2h_copy_sync(&mut raw, dptr as *const std::ffi::c_void)?;
+            }
+            return decode_bytes_to_f32(desc, &raw).map(|v| (desc.shape.clone(), v));
+        }
+        decode_bytes_to_f32(desc, bytes).map(|v| (desc.shape.clone(), v))
+    }
+
+    pub fn optional_f32_or_ipc(
+        &self,
+        name: &str,
+        ipc: Option<(&Arc<CudaBackend>, &mut CudaIpcScope)>,
+    ) -> Result<Option<(Vec<usize>, Vec<f32>)>> {
+        let Some((desc, bytes)) = self.find(name) else {
+            return Ok(None);
+        };
+        if let Some(ref hex) = desc.cuda_ipc_handle_hex {
+            let (be, scope) = ipc.with_context(|| {
+                format!("Tensor '{name}' uses CUDA IPC but no CUDA backend is active")
+            })?;
+            let elem_bytes = wire_dtype_byte_size(&desc.dtype)?;
+            let n_elems: usize = desc.shape.iter().copied().product();
+            let mut raw = vec![0u8; n_elems * elem_bytes];
+            let dptr = scope.open_hex_offset_ptr(hex, desc.ipc_offset_bytes)?;
+            unsafe {
+                be.d2h_copy_sync(&mut raw, dptr as *const std::ffi::c_void)?;
+            }
+            return Ok(Some((desc.shape.clone(), decode_bytes_to_f32(desc, &raw)?)));
+        }
+        Ok(Some((desc.shape.clone(), decode_bytes_to_f32(desc, bytes)?)))
+    }
+
     pub fn find_by_stream(&self, stream: &str) -> Option<(&'a WireTensorDesc, &'a [u8])> {
         self.tensors
             .iter()
@@ -246,6 +320,272 @@ impl<'a> PayloadView<'a> {
         }
         Ok(Some((desc.shape.clone(), out)))
     }
+}
+
+fn wire_dtype_byte_size(dt: &str) -> Result<usize> {
+    match dt {
+        "f32" | "u32" => Ok(4),
+        "bf16" | "f16" => Ok(2),
+        "i64" => Ok(8),
+        "u8" => Ok(1),
+        other => bail!("Unsupported WireTensorDesc dtype '{other}'"),
+    }
+}
+
+fn wire_dtype_to_hal(dt: &str) -> Result<DType> {
+    match dt {
+        "f32" => Ok(DType::F32),
+        "bf16" => Ok(DType::BF16),
+        "f16" => Ok(DType::F16),
+        other => bail!("Unsupported GPU floating dtype '{other}' (expected f32, bf16, or f16)"),
+    }
+}
+
+fn encode_f32_to_wire_bytes(vals: &[f32], dt: &str) -> Result<Vec<u8>> {
+    match dt {
+        "f32" => Ok(bytemuck::cast_slice(vals).to_vec()),
+        "bf16" => {
+            let bf: Vec<bf16> = vals.iter().map(|&v| bf16::from_f32(v)).collect();
+            Ok(bytemuck::cast_slice(&bf).to_vec())
+        }
+        "f16" => {
+            let fp: Vec<f16> = vals.iter().map(|&v| f16::from_f32(v)).collect();
+            Ok(bytemuck::cast_slice(&fp).to_vec())
+        }
+        other => bail!("Unsupported output floating dtype '{other}'"),
+    }
+}
+
+fn parse_adapter_hooks_json(val: &Value) -> Result<Vec<AdapterHookSpec>> {
+    let arr = val
+        .as_array()
+        .context("'adapter_hooks' must be a JSON array of hook objects")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let p = item
+            .get("path")
+            .and_then(|v| v.as_str())
+            .context("Each adapter_hooks entry requires 'path'")?;
+        let strength = item
+            .get("strength_model")
+            .or_else(|| item.get("strength"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0) as f32;
+        let force_bypass = item
+            .get("force_bypass")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut spec = AdapterHookSpec::new_bypass(p, strength);
+        spec.force_bypass = force_bypass;
+        out.push(spec);
+    }
+    Ok(out)
+}
+
+fn parse_fuse_kind(s: Option<&str>) -> Result<ContextFuseKind> {
+    match s.unwrap_or("pyramid") {
+        "pyramid" | "linear" => Ok(ContextFuseKind::Pyramid),
+        "flat" | "uniform" => Ok(ContextFuseKind::Flat),
+        "overlap_linear" | " relative" | "overlap-linear" => Ok(ContextFuseKind::OverlapLinear),
+        other => bail!("Unsupported window fuse method '{other}'"),
+    }
+}
+
+fn parse_window_layers_json(val: &Value) -> Result<Vec<WindowPlanLayer>> {
+    let arr = val
+        .as_array()
+        .context("'window_layers' must be a JSON array of layer objects")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let kind = item
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("spatial_2d");
+        match kind {
+            "spatial_2d" | "spatial" | "multidiffusion" => {
+                let tile_h = item
+                    .get("tile_h")
+                    .and_then(|v| v.as_u64())
+                    .context("spatial_2d window layer requires 'tile_h'")?
+                    as usize;
+                let tile_w = item
+                    .get("tile_w")
+                    .and_then(|v| v.as_u64())
+                    .context("spatial_2d window layer requires 'tile_w'")?
+                    as usize;
+                let overlap_h = item
+                    .get("overlap_h")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or((tile_h / 4) as u64) as usize;
+                let overlap_w = item
+                    .get("overlap_w")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or((tile_w / 4) as u64) as usize;
+                let wrap_h = item.get("wrap_h").and_then(|v| v.as_bool()).unwrap_or(false);
+                let wrap_w = item.get("wrap_w").and_then(|v| v.as_bool()).unwrap_or(false);
+                let fuse_method = parse_fuse_kind(item.get("fuse").and_then(|v| v.as_str()))?;
+                out.push(WindowPlanLayer::Spatial2D {
+                    tile_h,
+                    tile_w,
+                    overlap_h,
+                    overlap_w,
+                    wrap_h,
+                    wrap_w,
+                    fuse_method,
+                });
+            }
+            "temporal" | "context_windows" => {
+                let context_length = item
+                    .get("context_length")
+                    .and_then(|v| v.as_u64())
+                    .context("temporal window layer requires 'context_length'")?
+                    as usize;
+                let context_overlap = item
+                    .get("context_overlap")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or((context_length / 4) as u64)
+                    as usize;
+                let context_stride = item
+                    .get("context_stride")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1) as usize;
+                let closed_loop = item
+                    .get("closed_loop")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let causal_window_fix = item
+                    .get("causal_window_fix")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let schedule = match item
+                    .get("schedule")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("standard_static")
+                {
+                    "standard_static" | "static" => ContextScheduleKind::StandardStatic,
+                    "standard_uniform" | "uniform" => ContextScheduleKind::StandardUniform,
+                    "looped_uniform" => ContextScheduleKind::LoopedUniform,
+                    "batched" => ContextScheduleKind::Batched,
+                    other => bail!("Unsupported temporal context schedule '{other}'"),
+                };
+                let fuse_method = parse_fuse_kind(item.get("fuse").and_then(|v| v.as_str()))?;
+                let sequential_steps = item
+                    .get("sequential_steps")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let sequential_carry = item
+                    .get("sequential_carry")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                out.push(WindowPlanLayer::Temporal {
+                    config: ContextWindowConfig {
+                        schedule,
+                        fuse_method,
+                        context_length,
+                        context_overlap,
+                        context_stride,
+                        closed_loop,
+                        causal_window_fix,
+                    },
+                    warmup: SequentialWarmupConfig {
+                        sequential_steps,
+                        sequential_carry,
+                    },
+                    retain_indices: Vec::new(),
+                });
+            }
+            other => bail!("Unsupported window_layers entry kind '{other}'"),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_sampler_kind_str(s: &str) -> Result<SamplerKind> {
+    match s.to_ascii_lowercase().as_str() {
+        "euler" => Ok(SamplerKind::Euler),
+        "heun" => Ok(SamplerKind::Heun),
+        "res_multistep" | "res-multistep" => Ok(SamplerKind::ResMultistep),
+        "dpmpp_2m" | "dpm++_2m" | "dpmpp2m" => Ok(SamplerKind::Dpmpp2m),
+        other => bail!(
+            "Unsupported sampler '{other}' (expected euler, heun, res_multistep, or dpmpp_2m)"
+        ),
+    }
+}
+
+fn parse_mgpu_mode_str(s: &str) -> Result<MultiGpuDiffusionMode> {
+    match s.to_ascii_lowercase().as_str() {
+        "auto" => Ok(MultiGpuDiffusionMode::Auto),
+        "guidance" | "cfg" => Ok(MultiGpuDiffusionMode::Guidance),
+        "window" | "multidiffusion" | "context_windows" => Ok(MultiGpuDiffusionMode::Window),
+        other => bail!("Unsupported mgpu_mode '{other}' (expected auto, guidance, or window)"),
+    }
+}
+
+fn build_diffusion_cond_from_view(
+    req: &Value,
+    pview: &PayloadView<'_>,
+    be: &Arc<CudaBackend>,
+    ipc_scope: &mut CudaIpcScope,
+    ctx_name: &str,
+    pooled_name: &str,
+) -> Result<Option<DiffusionConditioning>> {
+    let Some((ctx_shape, ctx_f32)) = pview.optional_f32_or_ipc(ctx_name, Some((be, ipc_scope)))?
+    else {
+        return Ok(None);
+    };
+    let (b_ctx, s_txt, txt_dim) = match ctx_shape.as_slice() {
+        &[b, s, d] => (b, s, d),
+        &[s, d] => (1, s, d),
+        other => bail!(
+            "Conditioning '{ctx_name}' expected 2D [S, D] or 3D [B, S, D], got {:?}",
+            other
+        ),
+    };
+    let mut cond = DiffusionConditioning::new(ctx_f32, b_ctx, s_txt, txt_dim);
+    if let Some((_, p_f32)) = pview.optional_f32_or_ipc(pooled_name, Some((be, ipc_scope)))? {
+        cond = cond.with_pooled(p_f32);
+    } else if pooled_name == "pooled" {
+        if let Some((_, y_f32)) = pview.optional_f32_or_ipc("y", Some((be, ipc_scope)))? {
+            cond = cond.with_pooled(y_f32);
+        }
+    }
+    if let Some((cf_shape, cf_f32)) =
+        pview.optional_f32_or_ipc("clip_fea", Some((be, ipc_scope)))?
+    {
+        let s_clip = if cf_shape.len() == 3 {
+            cf_shape[1]
+        } else {
+            cf_shape[0]
+        };
+        cond = cond.with_clip_fea(cf_f32, s_clip);
+    }
+    if let Some(g) = req.get("guidance").and_then(|v| v.as_f64()) {
+        cond = cond.with_guidance(g as f32);
+    } else if let Some((_, g_vec)) =
+        pview.optional_f32_or_ipc("guidance", Some((be, ipc_scope)))?
+    {
+        if let Some(&g0) = g_vec.first() {
+            cond = cond.with_guidance(g0);
+        }
+    }
+    if let Some((_, vc_f32)) =
+        pview.optional_f32_or_ipc("vace_context", Some((be, ipc_scope)))?
+    {
+        let vs = req
+            .get("vace_strength")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .or_else(|| {
+                pview
+                    .optional_f32("vace_scale")
+                    .ok()
+                    .flatten()
+                    .and_then(|(_, s)| s.first().copied())
+            })
+            .unwrap_or(1.0);
+        cond = cond.with_vace(vc_f32, vs);
+    }
+    Ok(Some(cond))
 }
 
 fn decode_bytes_to_f32(desc: &WireTensorDesc, bytes: &[u8]) -> Result<Vec<f32>> {
@@ -491,6 +831,8 @@ struct DaemonState {
     h3_engines: BTreeMap<String, CachedStage<MiniMaxH3Model>>,
     vae2d_engines: BTreeMap<String, CachedStage<AutoencoderKlEngine>>,
     wan_vae_engines: BTreeMap<String, CachedStage<WanVaeEngine>>,
+    unified_diffusion_engines: BTreeMap<String, CachedStage<Box<dyn DiffusionModel>>>,
+    mgpu_diffusion_engines: BTreeMap<String, CachedStage<UniversalMultiGpuEngine>>,
 }
 
 impl DaemonState {
@@ -516,6 +858,8 @@ impl DaemonState {
             h3_engines: BTreeMap::new(),
             vae2d_engines: BTreeMap::new(),
             wan_vae_engines: BTreeMap::new(),
+            unified_diffusion_engines: BTreeMap::new(),
+            mgpu_diffusion_engines: BTreeMap::new(),
         }
     }
 
@@ -641,6 +985,11 @@ impl DaemonState {
                 freed += s.engine.park_to_host()?;
             }
         }
+        for (d, s) in self.unified_diffusion_engines.iter_mut() {
+            if !(keep_kind == "unified_diffusion" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
         Ok(freed)
     }
 
@@ -660,6 +1009,8 @@ impl DaemonState {
         self.h3_engines.clear();
         self.vae2d_engines.clear();
         self.wan_vae_engines.clear();
+        self.unified_diffusion_engines.clear();
+        self.mgpu_diffusion_engines.clear();
     }
 
     fn status_json(&self) -> Value {
@@ -729,6 +1080,29 @@ impl DaemonState {
         }
         for s in self.wan_vae_engines.values() {
             push_info(&mut stages, "wan_vae", &s.digest, &s.path, s.engine.is_parked(), json!({}));
+        }
+        for s in self.unified_diffusion_engines.values() {
+            push_info(
+                &mut stages,
+                "unified_diffusion",
+                &s.digest,
+                &s.path,
+                s.engine.is_parked(),
+                json!({ "family": s.engine.family_name() }),
+            );
+        }
+        for s in self.mgpu_diffusion_engines.values() {
+            push_info(
+                &mut stages,
+                "mgpu_diffusion",
+                &s.digest,
+                &s.path,
+                false,
+                json!({
+                    "family": s.engine.family_kind().as_str(),
+                    "world_size": s.engine.world_size(),
+                }),
+            );
         }
 
         let (cuda_init, alloc_vmm, peak_vmm, hw_delta, hw_free) = if let Some(ref be) = self.backend {
@@ -850,6 +1224,14 @@ impl DaemonState {
             }
             "forward_diffusion" | "denoise_step" => {
                 let hdr = self.handle_forward_diffusion(req, &pview, &mut resp_payload, t_req)?;
+                Ok((hdr, resp_payload, false))
+            }
+            "diffusion_step" => {
+                let hdr = self.handle_diffusion_step(req, &pview, &mut resp_payload, t_req)?;
+                Ok((hdr, resp_payload, false))
+            }
+            "diffusion_sample" => {
+                let hdr = self.handle_diffusion_sample(req, &pview, &mut resp_payload, t_req)?;
                 Ok((hdr, resp_payload, false))
             }
             "vae_decode" => {
@@ -1683,8 +2065,495 @@ impl DaemonState {
                     "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
                 }))
             }
+            "auto" | "unified" => {
+                self.handle_diffusion_step(req, pview, resp_payload, t_req)
+            }
             other => bail!("Unsupported forward_diffusion kind '{other}'"),
         }
+    }
+
+    /// Model-agnostic single-step diffusion / flow-matching evaluator (`op = "diffusion_step"`).
+    ///
+    /// Auto-detects any supported checkpoint family (`Flux.1`, `Flux.2`, `Chroma`, `NextDiT`,
+    /// `Qwen-Image`, `Wan 2.1/2.2/VACE`, `ConvUNet`) and quantization/archive format (`.safetensors`,
+    /// `.ckpt`, `.pt`, `.pth`, `.gguf`, `BF16`, `FP16`, `FP8`, `FP8+SVD`, `MXFP8`, `NVFP4`, `INT8`,
+    /// `GGUF Q4/Q5/Q6/Q8`, and heterogeneous `MixedSiblings`), with zero-copy `CUDA IPC` support
+    /// on both input `x` and preallocated `"ipc_output"`!
+    fn handle_diffusion_step(
+        &mut self,
+        req: &Value,
+        pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+    ) -> Result<Value> {
+        let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let be = self.ensure_backend()?;
+        let freed = self.park_other_stages("unified_diffusion", &digest)?;
+        let cache_hit = self.unified_diffusion_engines.contains_key(&digest);
+        if !cache_hit {
+            let model = load_any_diffusion_model(&be, &canon)?;
+            self.unified_diffusion_engines.insert(
+                digest.clone(),
+                CachedStage {
+                    path: canon.clone(),
+                    digest: digest.clone(),
+                    engine: model,
+                },
+            );
+        } else if let Some(st) = self.unified_diffusion_engines.get_mut(&digest) {
+            if st.engine.is_parked() {
+                st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+            }
+        }
+
+        let mut ipc_scope = CudaIpcScope::new(&be);
+        let cond = build_diffusion_cond_from_view(
+            req,
+            pview,
+            &be,
+            &mut ipc_scope,
+            "context",
+            "pooled",
+        )?
+        .context("Missing required 'context' conditioning tensor in diffusion_step")?;
+
+        let x_desc = pview
+            .find_desc("x")
+            .context("Missing required 'x' latent tensor in diffusion_step")?;
+        let input_was_5d = x_desc.shape.len() == 5;
+        let shape = DiffusionTensorShape::from_dims(&x_desc.shape)?;
+
+        let explicit_ts: Option<Vec<f32>> = if let Some((_, ts_vec)) =
+            pview.optional_f32_or_ipc("timesteps", Some((&be, &mut ipc_scope)))?
+        {
+            Some(ts_vec)
+        } else if let Some(arr) = req.get("timesteps").and_then(|v| v.as_array()) {
+            let mut v = Vec::with_capacity(arr.len());
+            for item in arr {
+                v.push(
+                    item.as_f64()
+                        .context("Non-numeric entry in header 'timesteps'")?
+                        as f32,
+                );
+            }
+            Some(v)
+        } else {
+            None
+        };
+
+        let tile_off = (
+            req.get("tile_y_patch_offset")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32,
+            req.get("tile_x_patch_offset")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32,
+        );
+        let full_hw = match (
+            req.get("full_latent_h").and_then(|v| v.as_u64()),
+            req.get("full_latent_w").and_then(|v| v.as_u64()),
+        ) {
+            (Some(fh), Some(fw)) => Some((fh as usize, fw as usize)),
+            _ => None,
+        };
+
+        let st = self.unified_diffusion_engines.get_mut(&digest).unwrap();
+        if req
+            .get("clear_adapter_hooks")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            st.engine.clear_adapter_hooks();
+        }
+        if let Some(hooks_val) = req.get("adapter_hooks") {
+            let hooks = parse_adapter_hooks_json(hooks_val)?;
+            if hooks.is_empty() {
+                st.engine.clear_adapter_hooks();
+            } else {
+                st.engine.attach_adapter_hooks(hooks)?;
+            }
+        }
+        if let Some(wl_val) = req.get("window_layers") {
+            let layers = parse_window_layers_json(wl_val)?;
+            if layers.is_empty() {
+                st.engine.clear_window_plan();
+            } else {
+                st.engine.set_window_plan_layers(layers);
+            }
+        }
+
+        let family = st.engine.family_kind();
+        let out_c = st.engine.out_channels();
+        let out_shape = DiffusionTensorShape { c: out_c, ..shape };
+        let out_elems = out_shape.numel();
+
+        let sigma_opt = req.get("sigma").and_then(|v| v.as_f64()).map(|v| v as f32);
+        let max_sigma = req
+            .get("max_sigma")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .or(sigma_opt)
+            .unwrap_or(1.0);
+        if let Some(sig) = sigma_opt {
+            let _ = st
+                .engine
+                .update_hook_step_scales(sig, max_sigma, shape.b.max(1), None)?;
+        }
+
+        let (timesteps, unet_cin_scale): (Vec<f32>, Option<f32>) = if let Some(ts) = explicit_ts {
+            (ts, None)
+        } else {
+            let sig = sigma_opt.unwrap_or(1.0);
+            match family {
+                DiffusionFamilyKind::ConvUNet => {
+                    let t = dinkster_models::unified::discrete_eps_sigma_to_timestep(sig);
+                    let c_in = 1.0f32 / (sig * sig + 1.0).sqrt();
+                    (vec![t; (shape.b * shape.f).max(1)], Some(c_in))
+                }
+                DiffusionFamilyKind::Wan => {
+                    let t = if sig <= 1.0001 { sig * 1000.0 } else { sig };
+                    (vec![t; shape.b.max(1)], None)
+                }
+                _ => (vec![sig; shape.b.max(1)], None),
+            }
+        };
+
+        let mut tmp_in_vmm: Option<VmmAllocation> = None;
+        let mut zero_copy_in = false;
+        let (x_ptr, x_dtype) = if x_desc.cuda_ipc_handle_hex.is_some() && unet_cin_scale.is_none() {
+            let hex = x_desc.cuda_ipc_handle_hex.as_ref().unwrap();
+            let ptr = ipc_scope.open_hex_offset_ptr(hex, x_desc.ipc_offset_bytes)?;
+            zero_copy_in = true;
+            (ptr as *const std::ffi::c_void, wire_dtype_to_hal(&x_desc.dtype)?)
+        } else {
+            let (_, mut x_f32) = pview.require_f32_or_ipc("x", Some((&be, &mut ipc_scope)))?;
+            if let Some(c_in) = unet_cin_scale {
+                for v in &mut x_f32 {
+                    *v *= c_in;
+                }
+            }
+            let vmm = VmmAllocation::alloc(&be, (x_f32.len() * 4).max(256))?;
+            vmm.copy_from_host_async(0, bytemuck::cast_slice(&x_f32), be.compute_stream())?;
+            let ptr = vmm.as_ptr();
+            tmp_in_vmm = Some(vmm);
+            (ptr, DType::F32)
+        };
+
+        let ipc_out_desc = pview
+            .find_desc("ipc_output")
+            .filter(|d| d.cuda_ipc_handle_hex.is_some());
+        let mut zero_copy_out = false;
+        let t_exec = Instant::now();
+        if let Some(odesc) = ipc_out_desc {
+            let expected_out: usize = odesc.shape.iter().copied().product();
+            if expected_out != out_elems {
+                bail!(
+                    "ipc_output shape {:?} ({expected_out} elems) != model output shape {:?} ({out_elems} elems)",
+                    odesc.shape,
+                    out_shape.to_vec_dims(!input_was_5d)
+                );
+            }
+            let out_dtype = wire_dtype_to_hal(&odesc.dtype)?;
+            let out_ptr = ipc_scope.open_hex_offset_ptr(
+                odesc.cuda_ipc_handle_hex.as_ref().unwrap(),
+                odesc.ipc_offset_bytes,
+            )?;
+            unsafe {
+                st.engine.forward_raw_device(
+                    x_ptr,
+                    x_dtype,
+                    shape,
+                    &timesteps,
+                    &cond,
+                    tile_off,
+                    full_hw,
+                    out_ptr,
+                    out_dtype,
+                )?;
+            }
+            be.sync_compute()?;
+            zero_copy_out = true;
+        } else {
+            let out_vmm = VmmAllocation::alloc(&be, (out_elems * 4).max(256))?;
+            unsafe {
+                st.engine.forward_raw_device(
+                    x_ptr,
+                    x_dtype,
+                    shape,
+                    &timesteps,
+                    &cond,
+                    tile_off,
+                    full_hw,
+                    out_vmm.ptr_offset(0),
+                    DType::F32,
+                )?;
+            }
+            be.sync_compute()?;
+            let out_f32 = out_vmm.download_vec::<f32>(0, out_elems)?;
+            let stream_tag = if family.is_video_3d() || input_was_5d {
+                "comfy.LATENT.video"
+            } else {
+                "comfy.LATENT"
+            };
+            resp_payload.push_f32(
+                "output",
+                stream_tag,
+                out_shape.to_vec_dims(!input_was_5d),
+                &out_f32,
+            );
+        }
+        let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+        let unique_ipc = ipc_scope.unique_open_handles();
+        drop(tmp_in_vmm);
+        drop(ipc_scope);
+
+        Ok(json!({
+            "ok": true,
+            "op": "diffusion_step",
+            "family": family.as_str(),
+            "asset_digest": digest,
+            "engine_cache_hit": cache_hit,
+            "zero_copy_cuda_ipc_in": zero_copy_in,
+            "zero_copy_cuda_ipc_out": zero_copy_out,
+            "unique_ipc_handles_opened": unique_ipc,
+            "output_shape": out_shape.to_vec_dims(!input_was_5d),
+            "parked_other_bytes": freed,
+            "allocated_vmm_bytes": be.allocated_vram_bytes(),
+            "exec_ms": exec_ms,
+            "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+        }))
+    }
+
+    /// Model-agnostic multi-step sampling (`op = "diffusion_sample"`) across 1 GPU (`CFGGuider`)
+    /// or `2..=8` GPUs (`UniversalMultiGpuEngine` in `auto`, `guidance`, or `window` mode).
+    fn handle_diffusion_sample(
+        &mut self,
+        req: &Value,
+        pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+    ) -> Result<Value> {
+        let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let be = self.ensure_backend()?;
+        let mut ipc_scope = CudaIpcScope::new(&be);
+
+        let pos_cond = build_diffusion_cond_from_view(
+            req,
+            pview,
+            &be,
+            &mut ipc_scope,
+            "context",
+            "pooled",
+        )?
+        .context("Missing required 'context' conditioning tensor in diffusion_sample")?;
+        let neg_cond = build_diffusion_cond_from_view(
+            req,
+            pview,
+            &be,
+            &mut ipc_scope,
+            "neg_context",
+            "neg_pooled",
+        )?;
+
+        let x_name = if pview.find_desc("x").is_some() {
+            "x"
+        } else {
+            "latent"
+        };
+        let (x_dims, init_x) = pview.require_f32_or_ipc(x_name, Some((&be, &mut ipc_scope)))?;
+        let input_was_5d = x_dims.len() == 5;
+        let shape = DiffusionTensorShape::from_dims(&x_dims)?;
+
+        let sigmas: Vec<f32> = if let Some((_, s_vec)) =
+            pview.optional_f32_or_ipc("sigmas", Some((&be, &mut ipc_scope)))?
+        {
+            s_vec
+        } else if let Some(arr) = req.get("sigmas").and_then(|v| v.as_array()) {
+            let mut v = Vec::with_capacity(arr.len());
+            for item in arr {
+                v.push(
+                    item.as_f64()
+                        .context("Non-numeric entry in header 'sigmas'")?
+                        as f32,
+                );
+            }
+            v
+        } else {
+            bail!("diffusion_sample requires 'sigmas' array in header or payload");
+        };
+
+        let sampler = parse_sampler_kind_str(
+            req.get("sampler")
+                .and_then(|v| v.as_str())
+                .unwrap_or("euler"),
+        )?;
+        let cfg_scale = req
+            .get("cfg")
+            .or_else(|| req.get("cfg_scale"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0) as f32;
+        let window_layers = if let Some(wl) = req.get("window_layers") {
+            parse_window_layers_json(wl)?
+        } else {
+            Vec::new()
+        };
+
+        let device_ordinals: Option<Vec<usize>> =
+            if let Some(arr) = req.get("device_ordinals").and_then(|v| v.as_array()) {
+                let mut ords = Vec::with_capacity(arr.len());
+                for item in arr {
+                    ords.push(
+                        item.as_u64()
+                            .context("Non-integer entry in 'device_ordinals'")?
+                            as usize,
+                    );
+                }
+                Some(ords)
+            } else {
+                None
+            };
+        let num_gpus = device_ordinals
+            .as_ref()
+            .map(|o| o.len())
+            .unwrap_or_else(|| {
+                req.get("num_gpus")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1) as usize
+            })
+            .max(1);
+
+        let t_exec = Instant::now();
+        let (family, out_c, cache_hit, freed, sample_res) = if num_gpus >= 2 {
+            let freed = self.park_all()?;
+            let mgpu_mode = parse_mgpu_mode_str(
+                req.get("mgpu_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("auto"),
+            )?;
+            let ords: Vec<usize> = device_ordinals.unwrap_or_else(|| (0..num_gpus).collect());
+            let mgpu_key = format!("{digest}:ords={:?}", ords);
+            let hit = self.mgpu_diffusion_engines.contains_key(&mgpu_key);
+            if !hit {
+                let eng =
+                    UniversalMultiGpuEngine::spawn_on_devices(&ords, self.budget_bytes, &canon)?;
+                self.mgpu_diffusion_engines.insert(
+                    mgpu_key.clone(),
+                    CachedStage {
+                        path: canon.clone(),
+                        digest: digest.clone(),
+                        engine: eng,
+                    },
+                );
+            }
+            let st = self.mgpu_diffusion_engines.get(&mgpu_key).unwrap();
+            let res = st.engine.sample_f32(
+                mgpu_mode,
+                sampler,
+                init_x,
+                shape,
+                &sigmas,
+                &pos_cond,
+                neg_cond.as_ref(),
+                cfg_scale,
+                &window_layers,
+            )?;
+            (
+                st.engine.family_kind(),
+                st.engine.out_channels(),
+                hit,
+                freed,
+                res,
+            )
+        } else {
+            let freed = self.park_other_stages("unified_diffusion", &digest)?;
+            let hit = self.unified_diffusion_engines.contains_key(&digest);
+            if !hit {
+                let model = load_any_diffusion_model(&be, &canon)?;
+                self.unified_diffusion_engines.insert(
+                    digest.clone(),
+                    CachedStage {
+                        path: canon.clone(),
+                        digest: digest.clone(),
+                        engine: model,
+                    },
+                );
+            } else if let Some(st) = self.unified_diffusion_engines.get_mut(&digest) {
+                if st.engine.is_parked() {
+                    st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                }
+            }
+            let st = self.unified_diffusion_engines.get_mut(&digest).unwrap();
+            if let Some(hooks_val) = req.get("adapter_hooks") {
+                let hooks = parse_adapter_hooks_json(hooks_val)?;
+                if hooks.is_empty() {
+                    st.engine.clear_adapter_hooks();
+                } else {
+                    st.engine.attach_adapter_hooks(hooks)?;
+                }
+            }
+            let fam = st.engine.family_kind();
+            let oc = st.engine.out_channels();
+            let res = sample_diffusion_model_f32(
+                st.engine.as_mut(),
+                sampler,
+                init_x,
+                shape,
+                &sigmas,
+                &pos_cond,
+                neg_cond.as_ref(),
+                cfg_scale,
+                &window_layers,
+            )?;
+            (fam, oc, hit, freed, res)
+        };
+        let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+
+        let out_shape = DiffusionTensorShape { c: out_c, ..shape };
+        let out_dims = out_shape.to_vec_dims(!input_was_5d);
+        let mut zero_copy_out = false;
+        if let Some(odesc) = pview
+            .find_desc("ipc_output")
+            .filter(|d| d.cuda_ipc_handle_hex.is_some())
+        {
+            let raw_out = encode_f32_to_wire_bytes(&sample_res.final_video_latent, &odesc.dtype)?;
+            let out_ptr = ipc_scope.open_hex_offset_ptr(
+                odesc.cuda_ipc_handle_hex.as_ref().unwrap(),
+                odesc.ipc_offset_bytes,
+            )?;
+            unsafe {
+                be.h2d_copy_sync(out_ptr, &raw_out)?;
+            }
+            zero_copy_out = true;
+        } else {
+            let stream_tag = if family.is_video_3d() || input_was_5d {
+                "comfy.LATENT.video"
+            } else {
+                "comfy.LATENT"
+            };
+            resp_payload.push_f32(
+                "latent",
+                stream_tag,
+                out_dims.clone(),
+                &sample_res.final_video_latent,
+            );
+        }
+        drop(ipc_scope);
+
+        Ok(json!({
+            "ok": true,
+            "op": "diffusion_sample",
+            "family": family.as_str(),
+            "asset_digest": digest,
+            "num_gpus": num_gpus,
+            "steps": sigmas.len().saturating_sub(1),
+            "engine_cache_hit": cache_hit,
+            "zero_copy_cuda_ipc_out": zero_copy_out,
+            "output_shape": out_dims,
+            "parked_other_bytes": freed,
+            "allocated_vmm_bytes": be.allocated_vram_bytes(),
+            "exec_ms": exec_ms,
+            "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+        }))
     }
 
     fn handle_vae_decode(
@@ -2421,5 +3290,33 @@ mod tests {
         let (shut_resp, _) = read_wire_frame(&mut client).unwrap().unwrap();
         assert_eq!(shut_resp["ok"], true);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_wire_tensor_desc_cuda_ipc_backwards_compat() {
+        let ipc_hex = "a5".repeat(64);
+        let desc = WireTensorDesc {
+            name: "x".to_string(),
+            stream: "comfy.LATENT".to_string(),
+            dtype: "bf16".to_string(),
+            shape: vec![1, 16, 64, 64],
+            byte_offset: 0,
+            byte_len: 0,
+            cuda_ipc_handle_hex: Some(ipc_hex.clone()),
+            ipc_offset_bytes: 4096,
+        };
+        let mut wire = Vec::new();
+        let mut pb = PayloadBuilder::new();
+        pb.tensors.push(desc);
+        write_wire_frame(&mut wire, json!({ "op": "diffusion_step" }), &pb).unwrap();
+
+        let mut cur = Cursor::new(wire);
+        let (hdr, raw_payload) = read_wire_frame(&mut cur).unwrap().unwrap();
+        assert!(raw_payload.is_empty());
+        let descs: Vec<WireTensorDesc> = serde_json::from_value(hdr["tensors"].clone()).unwrap();
+        let view = PayloadView::new(&descs, &raw_payload).unwrap();
+        let d = view.find_desc("x").unwrap();
+        assert_eq!(d.cuda_ipc_handle_hex.as_deref(), Some(ipc_hex.as_str()));
+        assert_eq!(d.ipc_offset_bytes, 4096);
     }
 }
