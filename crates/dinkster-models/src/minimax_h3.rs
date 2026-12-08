@@ -337,6 +337,27 @@ pub struct H3RefBlock {
     /// `[1, 32, 2, ref_audio_t]` normalized reference audio latent.
     pub audio_latent: Option<Vec<f32>>,
     pub ref_audio_t: usize,
+    /// Optional explicit `CodecOPSD` sparse `2x2` patch token indices in `0..(latent_t * (latent_h_pad/2) * (latent_w_pad/2))`.
+    pub keep_token_indices: Option<Vec<usize>>,
+    /// Optional built-in pure-Rust `CodecOPSD` redundancy prune ratio in `(0.0, 0.95]` (e.g. `0.70` drops 70%
+    /// of redundant `RefImg` `2x2` tokens while preserving exact 3D `(t, h, w)` RoPE angles on surviving tokens).
+    pub sparse_prune_ratio: Option<f32>,
+}
+
+impl Default for H3RefBlock {
+    fn default() -> Self {
+        Self {
+            kind: H3RefKind::Image,
+            video_latent: None,
+            latent_t: 1,
+            latent_h: 0,
+            latent_w: 0,
+            audio_latent: None,
+            ref_audio_t: 0,
+            keep_token_indices: None,
+            sparse_prune_ratio: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -589,7 +610,9 @@ fn unpack_audio(rows: &[f32], aud_t: usize) -> Vec<f32> {
     out
 }
 
-/// Exact match to `mask_row_values` in `dinkster_inference/ldm/minimax/model.py:84-93`.
+/// Exact match to `mask_row_values` in `dinkster_inference/ldm/minimax/model.py:84-93` for latent-resolution
+/// `[vid_t, lat_h, lat_w]` masks, AND supports `MVEx` causal `[1, 4, 4, 4, 4]` (`17k + 5`) pixel-resolution
+/// `[real_frames, px_h, px_w]` masks downsampled onto exact `2x2` DiT patch token grids!
 fn pool_video_mask_rows(
     mask: &[f32],
     vid_t: usize,
@@ -598,24 +621,72 @@ fn pool_video_mask_rows(
     lat_h_pad: usize,
     lat_w_pad: usize,
 ) -> Option<Vec<f32>> {
-    if mask_h == 0 || mask_w == 0 {
+    if mask_h == 0 || mask_w == 0 || vid_t == 0 {
         return None;
     }
+    let plane_hw = mask_h * mask_w;
+    if plane_hw == 0 || mask.len() % plane_hw != 0 {
+        return None;
+    }
+    let mask_t = mask.len() / plane_hw;
     let hp = lat_h_pad / 2;
     let wp = lat_w_pad / 2;
+    if hp == 0 || wp == 0 {
+        return None;
+    }
     let mut vals = Vec::with_capacity(vid_t * hp * wp);
-    for t in 0..vid_t {
-        for h in 0..hp {
-            for w in 0..wp {
-                let mut mx = f32::NEG_INFINITY;
-                for p in 0..2 {
-                    for q in 0..2 {
-                        let yh = (2 * h + p).min(mask_h - 1);
-                        let xw = (2 * w + q).min(mask_w - 1);
-                        mx = mx.max(mask[(t * mask_h + yh) * mask_w + xw]);
+    if mask_t == vid_t && mask_h <= lat_h_pad && mask_w <= lat_w_pad {
+        for t in 0..vid_t {
+            for h in 0..hp {
+                for w in 0..wp {
+                    let mut mx = f32::NEG_INFINITY;
+                    for p in 0..2 {
+                        for q in 0..2 {
+                            let yh = (2 * h + p).min(mask_h - 1);
+                            let xw = (2 * w + q).min(mask_w - 1);
+                            mx = mx.max(mask[(t * mask_h + yh) * mask_w + xw]);
+                        }
                     }
+                    vals.push(mx);
                 }
-                vals.push(mx);
+            }
+        }
+    } else {
+        // Pixel-space / causal `17k + 5` -> `5k + 2` `[1, 4, 4, 4, 4]` + `2x2` DiT patch token pooling:
+        for t in 0..vid_t {
+            let (ta, tb) = if mask_t == vid_t {
+                (t, t + 1)
+            } else {
+                let chunk = t / 5;
+                let rem = t % 5;
+                let base = chunk * 17;
+                let (ra, rb) = if rem == 0 {
+                    (0, 1)
+                } else {
+                    (1 + (rem - 1) * 4, 1 + rem * 4)
+                };
+                let a = (base + ra).min(mask_t - 1);
+                (a, (base + rb).max(a + 1).min(mask_t))
+            };
+            for h in 0..hp {
+                let ha = (h * mask_h) / hp;
+                let hb = (((h + 1) * mask_h) / hp).max(ha + 1).min(mask_h);
+                for w in 0..wp {
+                    let wa = (w * mask_w) / wp;
+                    let wb = (((w + 1) * mask_w) / wp).max(wa + 1).min(mask_w);
+                    let mut sum = 0.0f32;
+                    let mut cnt = 0usize;
+                    for ti in ta..tb {
+                        for hi in ha..hb {
+                            let roff = (ti * mask_h + hi) * mask_w;
+                            for wi in wa..wb {
+                                sum += mask[roff + wi];
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    vals.push((sum / (cnt.max(1) as f32)).clamp(0.0, 1.0));
+                }
             }
         }
     }
@@ -624,6 +695,107 @@ fn pool_video_mask_rows(
     } else {
         Some(vals)
     }
+}
+
+/// Pure-Rust `CodecOPSD` sparse reference `2x2`-patch token selector (`HikariDawn/CodecOPSD-H3-Ref2VA` & `H3-Image`).
+/// Scores each `2x2` patch token `r = (t * hp + h) * wp + w` (`VIDEO_PATCH_DIM = 96` floats = `24` channels x `2x2` spatial)
+/// using intra-patch spatial AC detail variance + inter-frame temporal residual energy (with a coarse I-frame spatial
+/// anchor grid on `t == 0`), returning sorted ascending indices in `0..(vt * hp * wp)`.
+pub fn select_codec_opsd_keep_tokens(
+    blk: &H3RefBlock,
+    patch_rows: Option<&[f32]>,
+    vt: usize,
+    hp: usize,
+    wp: usize,
+) -> Option<Vec<usize>> {
+    let frame_rows = hp * wp;
+    let total = vt * frame_rows;
+    if total <= 1 {
+        return None;
+    }
+    if let Some(ref explicit) = blk.keep_token_indices {
+        let mut keep: Vec<usize> = explicit.iter().copied().filter(|&i| i < total).collect();
+        keep.sort_unstable();
+        keep.dedup();
+        if keep.is_empty() {
+            keep.push(0);
+        }
+        if keep.len() >= total {
+            return None;
+        }
+        return Some(keep);
+    }
+    let ratio = blk.sparse_prune_ratio.unwrap_or(0.0);
+    if ratio <= 1e-4 {
+        return None;
+    }
+    let clamped_ratio = ratio.clamp(0.0, 0.95);
+    let keep_k = ((total as f64 * (1.0 - clamped_ratio as f64)).round() as usize).clamp(1, total);
+    if keep_k >= total {
+        return None;
+    }
+    let Some(rows) = patch_rows else {
+        // Deterministic uniform subsampling fallback when geometry is inspected without latent payload:
+        let mut keep: Vec<usize> = (0..keep_k)
+            .map(|i| ((i * total) / keep_k).min(total - 1))
+            .collect();
+        keep.sort_unstable();
+        keep.dedup();
+        return Some(keep);
+    };
+    if rows.len() < total * VIDEO_PATCH_DIM {
+        return None;
+    }
+
+    let mut scored: Vec<(f32, usize)> = Vec::with_capacity(total);
+    for t in 0..vt {
+        for h in 0..hp {
+            for w in 0..wp {
+                let r = (t * hp + h) * wp + w;
+                let cur = &rows[r * VIDEO_PATCH_DIM..(r + 1) * VIDEO_PATCH_DIM];
+                // 1. Spatial 2x2 intra-patch AC detail energy across all 24 channels:
+                let mut spatial_ac = 0.0f32;
+                for c in 0..VIDEO_CHANNELS {
+                    let p00 = cur[c * 4];
+                    let p01 = cur[c * 4 + 1];
+                    let p10 = cur[c * 4 + 2];
+                    let p11 = cur[c * 4 + 3];
+                    let mean = 0.25 * (p00 + p01 + p10 + p11);
+                    spatial_ac += (p00 - mean).abs()
+                        + (p01 - mean).abs()
+                        + (p10 - mean).abs()
+                        + (p11 - mean).abs();
+                }
+                spatial_ac /= (VIDEO_CHANNELS * 4) as f32;
+
+                // 2. Inter-frame motion / P-frame residual SAD vs `t - 1` (or I-frame priority on `t == 0`):
+                let score = if t == 0 {
+                    // Guarantee a sparse 4x4 anchor grid on Frame 0 so global layout/color is always anchored:
+                    let grid_anchor = if (h % 4 == 0) && (w % 4 == 0) { 1.0e4 } else { 0.0 };
+                    grid_anchor + 1.5 * spatial_ac + 0.05
+                } else {
+                    let prev_r = ((t - 1) * hp + h) * wp + w;
+                    let prev = &rows[prev_r * VIDEO_PATCH_DIM..(prev_r + 1) * VIDEO_PATCH_DIM];
+                    let mut sad = 0.0f32;
+                    for k in 0..VIDEO_PATCH_DIM {
+                        sad += (cur[k] - prev[k]).abs();
+                    }
+                    sad /= VIDEO_PATCH_DIM as f32;
+                    sad + 0.35 * spatial_ac
+                };
+                scored.push((score, r));
+            }
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let mut keep: Vec<usize> = scored.into_iter().take(keep_k).map(|(_, idx)| idx).collect();
+    keep.sort_unstable();
+    Some(keep)
 }
 
 fn pool_audio_mask_rows(mask: &[f32], aud_t: usize) -> Option<Vec<f32>> {
@@ -723,16 +895,26 @@ fn build_general_packed_geometry(
             match blk.kind {
                 H3RefKind::Image => {
                     let (r_frame, _, _) = frame_grid(blk.latent_h, blk.latent_w);
-                    let n = r_frame.len();
-                    segments.push((row, row + n, H3SegKind::RefImg));
-                    for &(fh, fw) in &r_frame {
-                        pos.push([ref_cursor, fh, fw]);
+                    let hp = ((blk.latent_h + 1) / 2).max(1);
+                    let wp = ((blk.latent_w + 1) / 2).max(1);
+                    let vt_img = blk.latent_t.max(1);
+                    let mut full_pos = Vec::with_capacity(vt_img * r_frame.len());
+                    for _ in 0..vt_img {
+                        for &(fh, fw) in &r_frame {
+                            full_pos.push([ref_cursor, fh, fw]);
+                        }
                     }
-                    row += n;
-                    ref_cursor += 1.0;
-
-                    if let Some(ref vlat) = blk.video_latent {
-                        let mut r = patchify_video_padded(vlat, blk.latent_t.max(1), blk.latent_h, blk.latent_w);
+                    let raw_rows_opt = blk.video_latent.as_ref().map(|vlat| {
+                        patchify_video_padded(vlat, vt_img, blk.latent_h, blk.latent_w)
+                    });
+                    let keep_opt = select_codec_opsd_keep_tokens(
+                        blk,
+                        raw_rows_opt.as_deref(),
+                        vt_img,
+                        hp,
+                        wp,
+                    );
+                    let full_rows_opt = raw_rows_opt.map(|mut r| {
                         if cond.visual_cond_noise_aug < 1.0 {
                             let aug = cond.visual_cond_noise_aug;
                             let noise = pytorch_cpu_randn_f32(cond.seed, r.len());
@@ -740,8 +922,32 @@ fn build_general_packed_geometry(
                                 *rv = aug * (*rv) + (1.0 - aug) * (*nv);
                             }
                         }
-                        cond_video_rows.extend_from_slice(&r);
+                        r
+                    });
+                    if let Some(keep) = keep_opt {
+                        let nk = keep.len();
+                        segments.push((row, row + nk, H3SegKind::RefImg));
+                        for &idx in &keep {
+                            pos.push(full_pos[idx]);
+                        }
+                        if let Some(ref fr) = full_rows_opt {
+                            for &idx in &keep {
+                                cond_video_rows.extend_from_slice(
+                                    &fr[idx * VIDEO_PATCH_DIM..(idx + 1) * VIDEO_PATCH_DIM],
+                                );
+                            }
+                        }
+                        row += nk;
+                    } else {
+                        let n = full_pos.len();
+                        segments.push((row, row + n, H3SegKind::RefImg));
+                        pos.extend_from_slice(&full_pos);
+                        if let Some(ref fr) = full_rows_opt {
+                            cond_video_rows.extend_from_slice(fr);
+                        }
+                        row += n;
                     }
+                    ref_cursor += 1.0;
                 }
                 H3RefKind::Audio => {
                     let rt = blk.ref_audio_t;
@@ -785,12 +991,18 @@ fn build_general_packed_geometry(
                             cond_audio_rows.extend_from_slice(&r);
                         }
                     }
+                    let hp = ((blk.latent_h + 1) / 2).max(1);
+                    let wp = ((blk.latent_w + 1) / 2).max(1);
                     let nv = vt * r_frame.len();
-                    segments.push((row, row + nv, H3SegKind::RefImg));
-                    push_video_grid(&mut pos, vt, &r_frame, ref_cursor);
-                    row += nv;
-                    if let Some(ref vlat) = blk.video_latent {
-                        let mut r = patchify_video_padded(vlat, vt, blk.latent_h, blk.latent_w);
+                    let mut full_pos = Vec::with_capacity(nv);
+                    push_video_grid(&mut full_pos, vt, &r_frame, ref_cursor);
+                    let raw_rows_opt = blk
+                        .video_latent
+                        .as_ref()
+                        .map(|vlat| patchify_video_padded(vlat, vt, blk.latent_h, blk.latent_w));
+                    let keep_opt =
+                        select_codec_opsd_keep_tokens(blk, raw_rows_opt.as_deref(), vt, hp, wp);
+                    let full_rows_opt = raw_rows_opt.map(|mut r| {
                         if cond.visual_cond_noise_aug < 1.0 {
                             let aug = cond.visual_cond_noise_aug;
                             let noise = pytorch_cpu_randn_f32(cond.seed, r.len());
@@ -798,7 +1010,29 @@ fn build_general_packed_geometry(
                                 *rv = aug * (*rv) + (1.0 - aug) * (*nv);
                             }
                         }
-                        cond_video_rows.extend_from_slice(&r);
+                        r
+                    });
+                    if let Some(keep) = keep_opt {
+                        let nk = keep.len();
+                        segments.push((row, row + nk, H3SegKind::RefImg));
+                        for &idx in &keep {
+                            pos.push(full_pos[idx]);
+                        }
+                        if let Some(ref fr) = full_rows_opt {
+                            for &idx in &keep {
+                                cond_video_rows.extend_from_slice(
+                                    &fr[idx * VIDEO_PATCH_DIM..(idx + 1) * VIDEO_PATCH_DIM],
+                                );
+                            }
+                        }
+                        row += nk;
+                    } else {
+                        segments.push((row, row + nv, H3SegKind::RefImg));
+                        pos.extend_from_slice(&full_pos);
+                        if let Some(ref fr) = full_rows_opt {
+                            cond_video_rows.extend_from_slice(fr);
+                        }
+                        row += nv;
                     }
                     ref_cursor += (rt as f64).max(video_t_spans_sum(vt));
                 }
@@ -1132,6 +1366,20 @@ pub fn crop_conditioning_for_window(
             } else {
                 (None, 0)
             };
+            let remapped_keep = blk.keep_token_indices.as_ref().map(|k_idxs| {
+                let f_rows = ((blk.latent_h + 1) / 2).max(1) * ((blk.latent_w + 1) / 2).max(1);
+                let mut out = Vec::new();
+                for (loc_t, &glob_t) in win.eval_video_indices.iter().enumerate() {
+                    let g0 = glob_t * f_rows;
+                    let g1 = g0 + f_rows;
+                    for &ki in k_idxs {
+                        if ki >= g0 && ki < g1 {
+                            out.push(loc_t * f_rows + (ki - g0));
+                        }
+                    }
+                }
+                out
+            });
             refs.push(H3RefBlock {
                 kind: blk.kind,
                 video_latent: sliced_v,
@@ -1140,6 +1388,8 @@ pub fn crop_conditioning_for_window(
                 latent_w: blk.latent_w,
                 audio_latent: sliced_a,
                 ref_audio_t: new_rt,
+                keep_token_indices: remapped_keep,
+                sparse_prune_ratio: blk.sparse_prune_ratio,
             });
         } else {
             refs.push(blk.clone());
@@ -2031,16 +2281,35 @@ fn h3_cond_fingerprint(
         mix(&mut h, r.kind as u64);
         mix(&mut h, ((r.latent_t as u64) << 32) | ((r.latent_h as u64) << 16) | (r.latent_w as u64));
         mix(&mut h, r.ref_audio_t as u64);
+        match r.sparse_prune_ratio {
+            Some(pr) => {
+                mix(&mut h, 1);
+                mix(&mut h, pr.to_bits() as u64);
+            }
+            None => mix(&mut h, 0),
+        }
+        match &r.keep_token_indices {
+            Some(keep) => {
+                mix(&mut h, (keep.len() as u64) | (1u64 << 62));
+                let step = (keep.len() / 32).max(1);
+                for &idx in keep.iter().step_by(step) {
+                    mix(&mut h, idx as u64);
+                }
+            }
+            None => mix(&mut h, 0),
+        }
         if let Some(ref vl) = r.video_latent {
             mix(&mut h, vl.len() as u64);
-            if !vl.is_empty() {
-                mix(&mut h, vl[0].to_bits() as u64);
+            let step = (vl.len() / 16).max(1);
+            for &v in vl.iter().step_by(step) {
+                mix(&mut h, v.to_bits() as u64);
             }
         }
         if let Some(ref al) = r.audio_latent {
             mix(&mut h, al.len() as u64);
-            if !al.is_empty() {
-                mix(&mut h, al[0].to_bits() as u64);
+            let step = (al.len() / 16).max(1);
+            for &v in al.iter().step_by(step) {
+                mix(&mut h, v.to_bits() as u64);
             }
         }
     }
@@ -2435,8 +2704,16 @@ impl MiniMaxH3Model {
     }
 
     pub unsafe fn set_control_hooks(&mut self, hooks: Vec<*mut dyn MiniMaxH3ControlHook>) {
+        let same = self.control_hooks.len() == hooks.len()
+            && self
+                .control_hooks
+                .iter()
+                .zip(hooks.iter())
+                .all(|(&a, &b)| (a as *const ()) == (b as *const ()));
         self.control_hooks = hooks;
-        self.streamer.invalidate_graphs();
+        if !same {
+            self.streamer.invalidate_graphs();
+        }
     }
 
     pub fn clear_control_hooks(&mut self) {
@@ -2523,6 +2800,7 @@ impl MiniMaxH3Model {
 
     /// Compiles and attaches zero-recalc dynamic/scheduled/conditioning-scoped LoRA hooks (`AdapterHookRuntime`).
     pub fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.prewarmed_s_lens.clear();
         self.streamer.invalidate_graphs();
         self.hook_rt = AdapterHookRuntime::compile(&self.backend, hooks, &self.hook_targets)?;
         Ok(self
@@ -2582,6 +2860,30 @@ impl MiniMaxH3Model {
             qwen_hidden,
             text_len,
         )
+    }
+
+    /// Park-aware `refine_text_embeds`: automatically parks/resumes via `ParkableStage` if free VMM
+    /// headroom is below the transient 2-layer `TokenRefiner` footprint (`~1.7 GiB`), preventing OOM
+    /// under tight consumer 16-24 GiB VRAM budgets!
+    pub fn refine_text_embeds_park_aware(
+        &mut self,
+        qwen_hidden: &[f32],
+        text_len: usize,
+    ) -> Result<Vec<u8>> {
+        let avail = self
+            .backend
+            .vram_budget_bytes()
+            .saturating_sub(self.backend.allocated_vram_bytes());
+        let temp_park = !self.parked && avail < (2048 << 20);
+        if temp_park {
+            self.park_to_host()?;
+        }
+        let res = self.refine_text_embeds(qwen_hidden, text_len);
+        if temp_park {
+            let ws_headroom = self.wsl.total_ws.max(256 << 20);
+            self.resume_on_gpu(ws_headroom)?;
+        }
+        res
     }
 
     /// Batch-prehoists all trajectory `t_vals` (`[0, 1]` sigmas + `0.0` held-frame mask) in a single pass.
@@ -2724,6 +3026,20 @@ impl MiniMaxH3Model {
                         tm,
                         DType::BF16,
                         InputAct::SwiGlu,
+                        std::ptr::null(),
+                        self.ws.ptr_offset(self.wsl.off_norm),
+                        &scratch,
+                    )?;
+                    // Also prewarm `InputAct::None` on `fc2` (`K = 14336`, `90 KiB` dynamic smem) so dynamically
+                    // attaching bypass `adapter_hooks` (`fc2_hooked == true`) never hits default 48 KiB smem inside `CUgraph` capture!
+                    prewarm_linear_exec(
+                        &self.backend,
+                        &self.specs[0].fc2,
+                        dummy_blob,
+                        self.ws.ptr_offset(self.wsl.off_qkv),
+                        tm,
+                        DType::BF16,
+                        InputAct::None,
                         std::ptr::null(),
                         self.ws.ptr_offset(self.wsl.off_norm),
                         &scratch,
@@ -4543,6 +4859,7 @@ impl MiniMaxH3Model {
             cache_shift_hint: SHIFT_VIDEO as f64,
             denoise_mask: options.conditioning.denoise_mask.as_deref(),
             secondary_denoise_mask: options.conditioning.audio_denoise_mask.as_deref(),
+            ..Default::default()
         };
 
         let run_core761_warmup = options.sequential_warmup.sequential_steps > 0
@@ -4560,7 +4877,7 @@ impl MiniMaxH3Model {
                 aud_t,
                 vec![WindowPlanLayer::Temporal {
                     config: cw_cfg.clone(),
-                    warmup: options.sequential_warmup,
+                    warmup: options.sequential_warmup.clone(),
                     retain_indices: Vec::new(),
                 }],
             )?;
@@ -5203,6 +5520,7 @@ mod tests {
                 latent_w: 16,
                 audio_latent: None,
                 ref_audio_t: 0,
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -5264,5 +5582,92 @@ mod tests {
         assert_eq!(c0.keyframes[0].resolved_frame_index, 0.0);
         assert_eq!(c1.keyframes.len(), 0);
         assert_eq!(c2.keyframes.len(), 1);
+    }
+
+    #[test]
+    fn test_codec_opsd_sparse_ref2va_preserves_exact_3d_rope_coordinates() {
+        let inv_freq: Vec<f32> = (0..16)
+            .map(|i| (1.0f64 / 10000.0f64.powf((2 * i) as f64 / 32.0)) as f32)
+            .collect();
+        // 5 latent frames x 8x8 latent (4x4 = 16 patch tokens/frame -> 80 RefImg tokens total):
+        let vt = 5usize;
+        let lh = 8usize;
+        let lw = 8usize;
+        let mut ref_vlat = vec![0.1f32; VIDEO_CHANNELS * vt * lh * lw];
+        // Inject strong motion delta on frame t=3, patch (h=1, w=2) -> token index `3*16 + 1*4 + 2 = 54`!
+        for c in 0..VIDEO_CHANNELS {
+            for p in 0..2 {
+                for q in 0..2 {
+                    let yh = 2 * 1 + p;
+                    let xw = 2 * 2 + q;
+                    ref_vlat[((c * vt + 3) * lh + yh) * lw + xw] = 5.0 + (p as f32) - (q as f32);
+                }
+            }
+        }
+
+        let dense_cond = H3Conditioning {
+            refs: vec![H3RefBlock {
+                kind: H3RefKind::Video,
+                video_latent: Some(ref_vlat.clone()),
+                latent_t: vt,
+                latent_h: lh,
+                latent_w: lw,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let sparse_cond = H3Conditioning {
+            refs: vec![H3RefBlock {
+                kind: H3RefKind::Video,
+                video_latent: Some(ref_vlat),
+                latent_t: vt,
+                latent_h: lh,
+                latent_w: lw,
+                sparse_prune_ratio: Some(0.70), // Prune 70% -> keep 24 of 80 tokens!
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let dense_geo = build_general_packed_geometry(10, 5, 8, 8, 12, &dense_cond, &inv_freq);
+        let sparse_geo = build_general_packed_geometry(10, 5, 8, 8, 12, &sparse_cond, &inv_freq);
+
+        // Dense RefImg = 80 tokens; Sparse RefImg = 24 tokens (56 tokens pruned = 70.0% reduction!)
+        assert_eq!(dense_geo.seq_len - sparse_geo.seq_len, 56);
+        assert_eq!(sparse_geo.cond_video_rows.len(), 24 * VIDEO_PATCH_DIM);
+
+        // Verify high-motion token 54 survived AND its 3D RoPE `cos_tab`/`sin_tab` row in `sparse_geo`
+        // matches `dense_geo` row `10 + 54 = 64` bit-for-bit, AND target video RoPE (`target_cursor`) is unchanged!
+        let rows_dense = patchify_video_padded(
+            dense_cond.refs[0].video_latent.as_ref().unwrap(),
+            vt,
+            lh,
+            lw,
+        );
+        let keep = select_codec_opsd_keep_tokens(&sparse_cond.refs[0], Some(&rows_dense), vt, 4, 4)
+            .expect("expected 70% sparse keep indices");
+        assert_eq!(keep.len(), 24);
+        assert!(keep.contains(&54), "high-motion patch 54 must be retained");
+        for (sparse_pos, &orig_tok) in keep.iter().enumerate() {
+            let d_row = 10 + orig_tok;
+            let s_row = 10 + sparse_pos;
+            assert_eq!(
+                &dense_geo.cos_tab[d_row * ROT_PAIRS..(d_row + 1) * ROT_PAIRS],
+                &sparse_geo.cos_tab[s_row * ROT_PAIRS..(s_row + 1) * ROT_PAIRS],
+                "3D RoPE cos_tab mismatch at sparse_pos={sparse_pos} (orig_tok={orig_tok})"
+            );
+            assert_eq!(
+                &dense_geo.sin_tab[d_row * ROT_PAIRS..(d_row + 1) * ROT_PAIRS],
+                &sparse_geo.sin_tab[s_row * ROT_PAIRS..(s_row + 1) * ROT_PAIRS],
+                "3D RoPE sin_tab mismatch at sparse_pos={sparse_pos} (orig_tok={orig_tok})"
+            );
+        }
+        // Target video RoPE angles must also match bit-for-bit (ref_cursor span preserved!):
+        let d_tv = dense_geo.target_video_start;
+        let s_tv = sparse_geo.target_video_start;
+        assert_eq!(
+            &dense_geo.cos_tab[d_tv * ROT_PAIRS..(d_tv + 1) * ROT_PAIRS],
+            &sparse_geo.cos_tab[s_tv * ROT_PAIRS..(s_tv + 1) * ROT_PAIRS]
+        );
     }
 }

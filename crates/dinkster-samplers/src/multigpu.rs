@@ -14,13 +14,12 @@
 //! - **`MultiGpuDiffusionMode::Auto`**: Selects `Window` when `CompositeWindowPlan::is_active()` has
 //!   `>= P` joint windows, else `Guidance` when `cfg_scale != 1.0` and `neg_cond.is_some()`, else `Sequence` or single-rank.
 
-use crate::{CFGGuider, GuiderSampleResult, LatentGeometry, SamplerKind};
+use crate::{CFGGuider, DiffusionVelocityModel, GuiderSampleResult, LatentGeometry};
 use anyhow::{bail, Context, Result};
 use dinkster_nn::window_plan::{CompositeWindowPlan, JointWindow};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MultiGpuDiffusionMode {
@@ -537,7 +536,9 @@ where
         Ok((v_comb, s_comb))
     }
 
-    /// Runs Multi-GPU Split-CFG (`Guidance` mode) across Rank 0 (`pos_cond`) and Rank 1 (`neg_cond`) simultaneously!
+    /// Runs Multi-GPU Split-CFG (`Guidance` mode) across Rank 0 (`pos_cond`) and Rank 1 (`neg_cond`) simultaneously,
+    /// delegating outer ODE/SDE integration (`Euler`, `Heun`, `Res2s`, `Res2m`, `Res3s`, `Deis2m`, `UniPc`, etc.),
+    /// `StepCacheRuntime`, `DifferentialDiffusion`, `cancel_flag`, and `progress_cb` directly to `CFGGuider`!
     #[allow(clippy::too_many_arguments)]
     pub fn sample_guidance(
         &self,
@@ -555,77 +556,71 @@ where
         if sigmas.len() < 2 {
             bail!("sigmas must contain at least 2 entries");
         }
-        let steps = sigmas.len() - 1;
-        let mut state_p = init_primary;
-        let mut state_s = init_secondary;
-        let mut step0_p = Vec::new();
-        let mut step0_s = Vec::new();
-        let mut step_times = Vec::with_capacity(steps);
-        let mut prev_dp: Option<Vec<f32>> = None;
-        let mut prev_ds: Option<Vec<f32>> = None;
-        let mut prev_sigma: Option<f32> = None;
 
-        let t_all = Instant::now();
-        for step_idx in 0..steps {
-            let t_step = Instant::now();
-            let sigma = sigmas[step_idx];
-            let sigma_next = sigmas[step_idx + 1];
-
-            let (v_comb, s_comb) = self.eval_step_guidance(
-                guider.cfg_scale,
-                pos_cond,
-                neg_cond,
-                &state_p,
-                &state_s,
-                sigma,
-                step_idx,
-                geo,
-            )?;
-
-            let mut den_p = vec![0.0f32; state_p.len()];
-            let mut den_s = vec![0.0f32; state_s.len()];
-            for i in 0..state_p.len() {
-                den_p[i] = state_p[i] - sigma * v_comb[i];
-            }
-            for i in 0..state_s.len() {
-                den_s[i] = state_s[i] - sigma * s_comb[i];
-            }
-            if step_idx == 0 {
-                step0_p = den_p.clone();
-                step0_s = den_s.clone();
-            }
-
-            Self::advance_ode_step(
-                guider.sampler,
-                sigma,
-                sigma_next,
-                &mut state_p,
-                &mut state_s,
-                &den_p,
-                &den_s,
-                &mut prev_dp,
-                &mut prev_ds,
-                &mut prev_sigma,
-            );
-            step_times.push(t_step.elapsed().as_secs_f64());
+        struct GuidanceWorkgroupModel<'w, E: MultiGpuRankEvaluator> {
+            wg: &'w PersistentDiffusionWorkgroup<E>,
+            cfg_scale: f32,
+            pos_cond: &'w E::Cond,
+            neg_cond: &'w E::Cond,
+            geo: LatentGeometry,
         }
 
-        Ok(GuiderSampleResult {
-            sigmas: sigmas.to_vec(),
-            step0_denoised_video: step0_p,
-            step0_denoised_audio: step0_s,
-            final_video_latent: state_p,
-            final_audio_latent: state_s,
-            load_s: self.max_load_s,
-            sample_wall_s: t_all.elapsed().as_secs_f64(),
-            step_times_s: step_times,
-            num_resident_blocks: self.num_resident_min,
-            cache_stats: None,
-        })
+        impl<'w, E: MultiGpuRankEvaluator> DiffusionVelocityModel for GuidanceWorkgroupModel<'w, E> {
+            type Cond<'a> = ();
+
+            fn num_resident_blocks(&self) -> usize {
+                self.wg.num_resident_min
+            }
+
+            fn load_seconds(&self) -> f64 {
+                self.wg.max_load_s
+            }
+
+            fn forward_step_velocity(
+                &mut self,
+                x_primary: &[f32],
+                x_secondary: &[f32],
+                sigma: f32,
+                step_idx: usize,
+                _cond: &Self::Cond<'_>,
+            ) -> Result<(Vec<f32>, Vec<f32>)> {
+                self.wg.eval_step_guidance(
+                    self.cfg_scale,
+                    self.pos_cond,
+                    self.neg_cond,
+                    x_primary,
+                    x_secondary,
+                    sigma,
+                    step_idx,
+                    self.geo,
+                )
+            }
+        }
+
+        let mut precombined = guider.clone_with_cfg_scale(1.0);
+        let mut model = GuidanceWorkgroupModel {
+            wg: self,
+            cfg_scale: guider.cfg_scale,
+            pos_cond,
+            neg_cond,
+            geo,
+        };
+        let _ = &mut precombined;
+        precombined.sample_from_state(
+            &mut model,
+            &(),
+            None,
+            init_primary,
+            init_secondary,
+            sigmas,
+            &geo,
+            0,
+            true,
+        )
     }
 
     /// Runs Multi-GPU Joint-Window Scatter + Single Failure-Aware Packed Gather (`Window` mode, `58b51618` contract)
-    /// across all `P` GPUs, merging in canonical `0..W` `FP32` order!
+    /// across all `P` GPUs, merging in canonical `0..W` `FP32` order via `CFGGuider`!
     #[allow(clippy::too_many_arguments)]
     pub fn sample_window_parallel(
         &self,
@@ -642,138 +637,69 @@ where
             bail!("sigmas must contain at least 2 entries");
         }
         let plan_arc = Arc::new(plan.clone());
-        let steps = sigmas.len() - 1;
 
-        let mut state_p = init_primary;
-        let mut state_s = init_secondary;
-        let mut step0_p = Vec::new();
-        let mut step0_s = Vec::new();
-        let mut step_times = Vec::with_capacity(steps);
-        let mut prev_dp: Option<Vec<f32>> = None;
-        let mut prev_ds: Option<Vec<f32>> = None;
-        let mut prev_sigma: Option<f32> = None;
-
-        let t_all = Instant::now();
-        for step_idx in 0..steps {
-            let t_step = Instant::now();
-            let sigma = sigmas[step_idx];
-            let sigma_next = sigmas[step_idx + 1];
-
-            let (v_comb, s_comb) = self.eval_step_window_parallel(
-                &plan_arc,
-                guider.cfg_scale,
-                pos_cond,
-                neg_cond,
-                &state_p,
-                &state_s,
-                sigma,
-                step_idx,
-                geo,
-            )?;
-
-            let mut den_p = vec![0.0f32; state_p.len()];
-            let mut den_s = vec![0.0f32; state_s.len()];
-            for i in 0..state_p.len() {
-                den_p[i] = state_p[i] - sigma * v_comb[i];
-            }
-            for i in 0..state_s.len() {
-                den_s[i] = state_s[i] - sigma * s_comb[i];
-            }
-            if step_idx == 0 {
-                step0_p = den_p.clone();
-                step0_s = den_s.clone();
-            }
-
-            Self::advance_ode_step(
-                guider.sampler,
-                sigma,
-                sigma_next,
-                &mut state_p,
-                &mut state_s,
-                &den_p,
-                &den_s,
-                &mut prev_dp,
-                &mut prev_ds,
-                &mut prev_sigma,
-            );
-            step_times.push(t_step.elapsed().as_secs_f64());
+        struct WindowWorkgroupModel<'w, E: MultiGpuRankEvaluator> {
+            wg: &'w PersistentDiffusionWorkgroup<E>,
+            plan: Arc<CompositeWindowPlan>,
+            cfg_scale: f32,
+            pos_cond: &'w E::Cond,
+            neg_cond: Option<&'w E::Cond>,
+            geo: LatentGeometry,
         }
 
-        Ok(GuiderSampleResult {
-            sigmas: sigmas.to_vec(),
-            step0_denoised_video: step0_p,
-            step0_denoised_audio: step0_s,
-            final_video_latent: state_p,
-            final_audio_latent: state_s,
-            load_s: self.max_load_s,
-            sample_wall_s: t_all.elapsed().as_secs_f64(),
-            step_times_s: step_times,
-            num_resident_blocks: self.num_resident_min,
-            cache_stats: None,
-        })
-    }
+        impl<'w, E: MultiGpuRankEvaluator> DiffusionVelocityModel for WindowWorkgroupModel<'w, E> {
+            type Cond<'a> = ();
 
-    #[allow(clippy::too_many_arguments)]
-    fn advance_ode_step(
-        sampler: SamplerKind,
-        sigma: f32,
-        sigma_next: f32,
-        state_p: &mut [f32],
-        state_s: &mut [f32],
-        den_p: &[f32],
-        den_s: &[f32],
-        prev_dp: &mut Option<Vec<f32>>,
-        prev_ds: &mut Option<Vec<f32>>,
-        prev_sigma: &mut Option<f32>,
-    ) {
-        if sigma_next == 0.0 {
-            state_p.copy_from_slice(den_p);
-            state_s.copy_from_slice(den_s);
-            return;
-        }
-        let dt = sigma_next - sigma;
-        let dp: Vec<f32> = state_p
-            .iter()
-            .zip(den_p.iter())
-            .map(|(&x, &d0)| (x - d0) / sigma.max(1e-8))
-            .collect();
-        let ds: Vec<f32> = state_s
-            .iter()
-            .zip(den_s.iter())
-            .map(|(&x, &d0)| (x - d0) / sigma.max(1e-8))
-            .collect();
-
-        match (sampler, prev_dp.as_ref(), prev_ds.as_ref(), *prev_sigma) {
-            (
-                SamplerKind::Dpmpp2m | SamplerKind::ResMultistep,
-                Some(p_dp),
-                Some(p_ds),
-                Some(p_sig),
-            ) if p_sig > sigma => {
-                let h = (sigma.max(1e-8) / sigma_next.max(1e-8)).ln();
-                let h_prev = (p_sig.max(1e-8) / sigma.max(1e-8)).ln();
-                let r = (h / h_prev.max(1e-8)).clamp(0.0, 4.0);
-                let c1 = 1.0 + 0.5 * r;
-                let c0 = -0.5 * r;
-                for i in 0..state_p.len() {
-                    state_p[i] += dt * (c1 * dp[i] + c0 * p_dp[i]);
-                }
-                for i in 0..state_s.len() {
-                    state_s[i] += dt * (c1 * ds[i] + c0 * p_ds[i]);
-                }
+            fn num_resident_blocks(&self) -> usize {
+                self.wg.num_resident_min
             }
-            _ => {
-                for i in 0..state_p.len() {
-                    state_p[i] += dt * dp[i];
-                }
-                for i in 0..state_s.len() {
-                    state_s[i] += dt * ds[i];
-                }
+
+            fn load_seconds(&self) -> f64 {
+                self.wg.max_load_s
+            }
+
+            fn forward_step_velocity(
+                &mut self,
+                x_primary: &[f32],
+                x_secondary: &[f32],
+                sigma: f32,
+                step_idx: usize,
+                _cond: &Self::Cond<'_>,
+            ) -> Result<(Vec<f32>, Vec<f32>)> {
+                self.wg.eval_step_window_parallel(
+                    &self.plan,
+                    self.cfg_scale,
+                    self.pos_cond,
+                    self.neg_cond,
+                    x_primary,
+                    x_secondary,
+                    sigma,
+                    step_idx,
+                    self.geo,
+                )
             }
         }
-        *prev_dp = Some(dp);
-        *prev_ds = Some(ds);
-        *prev_sigma = Some(sigma);
+
+        let precombined = guider.clone_with_cfg_scale(1.0);
+        let mut model = WindowWorkgroupModel {
+            wg: self,
+            plan: plan_arc,
+            cfg_scale: guider.cfg_scale,
+            pos_cond,
+            neg_cond,
+            geo,
+        };
+        precombined.sample_from_state(
+            &mut model,
+            &(),
+            None,
+            init_primary,
+            init_secondary,
+            sigmas,
+            &geo,
+            0,
+            true,
+        )
     }
 }
 
@@ -794,6 +720,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SamplerKind;
     use dinkster_nn::runtime_ext::ContextFuseKind;
     use dinkster_nn::window_plan::{Canonical5DShape, FamilyMediaDescriptor, WindowPlanLayer};
 

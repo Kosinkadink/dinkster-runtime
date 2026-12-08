@@ -407,6 +407,7 @@ fn parse_ffi_window_plan(json_cstr: *const c_char) -> Result<Vec<WindowPlanLayer
             warmup: SequentialWarmupConfig {
                 sequential_steps: spec.sequential_steps,
                 sequential_carry: spec.sequential_carry,
+                ..Default::default()
             },
             retain_indices: spec.retain_indices,
         });
@@ -760,6 +761,8 @@ pub unsafe extern "C" fn dk_h3_forward_velocity(
                         latent_w: rd.latent_w,
                         audio_latent: read_buf_opt(rd.audio_buf, buf_ptrs, buf_lens, num_bufs)?,
                         ref_audio_t: rd.ref_audio_t,
+                        keep_token_indices: None,
+                        sparse_prune_ratio: None,
                     });
                 }
                 H3Conditioning {
@@ -924,6 +927,8 @@ pub unsafe extern "C" fn dk_h3_forward_velocity_device(
                         latent_w: rd.latent_w,
                         audio_latent: read_buf_opt(rd.audio_buf, buf_ptrs, buf_lens, num_bufs)?,
                         ref_audio_t: rd.ref_audio_t,
+                        keep_token_indices: None,
+                        sparse_prune_ratio: None,
                     });
                 }
                 H3Conditioning {

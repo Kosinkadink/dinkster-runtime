@@ -15,10 +15,12 @@
 use crate::{
     controlnet::{FluxControlNetEngine, QwenImageControlNetEngine, UnetControlNetEngine},
     dit_control::{
-        NextDiTFunControlEngine, QwenImageDiffSynthBlockWiseEngine, QwenImageFunControlEngine,
-        WanUni3CControlEngine,
+        MiniMaxH3FunControlEngine, NextDiTFunControlEngine, QwenImageDiffSynthBlockWiseEngine,
+        QwenImageFunControlEngine, WanUni3CControlEngine,
     },
     flux::FluxEngine,
+    ltx2::{Ltx2AvModel, LTX2_A_CH, LTX2_A_DIM, LTX2_A_FREQ, LTX2_NUM_LAYERS, LTX2_V_DIM, LTX2_V_IN_CH},
+    minimax_h3::{H3Conditioning, MiniMaxH3ControlHook, MiniMaxH3Model},
     nextdit::{NextDiTControlHook, NextDiTEngine},
     qwen_image::{QwenBlockWiseControlHook, QwenImageEngine},
     structural_concat::{
@@ -36,7 +38,7 @@ use crate::{
     wan::WanEngine,
 };
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{CudaBackend, DType, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
 use dinkster_nn::{
     adapter_hooks::AdapterHookSpec,
     control_slots::{
@@ -44,12 +46,14 @@ use dinkster_nn::{
         ControlSlotEnvelope,
     },
     orchestrator::ParkableStage,
+    runtime_ext::AttentionConfig,
     window_plan::{Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, JointWindow, WindowPlanLayer},
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::{
     multigpu::{MultiGpuDiffusionMode, MultiGpuRankEvaluator, PersistentDiffusionWorkgroup},
     CFGGuider, DiffusionVelocityModel, GuiderSampleResult, LatentGeometry, SamplerKind,
+    SecondaryStreamMapping,
 };
 use half::bf16;
 use std::ffi::c_void;
@@ -66,6 +70,8 @@ pub enum DiffusionFamilyKind {
     QwenImage,
     Wan,
     ConvUNet,
+    MiniMaxH3,
+    Ltx2,
 }
 
 impl DiffusionFamilyKind {
@@ -78,11 +84,13 @@ impl DiffusionFamilyKind {
             Self::QwenImage => "qwen_image",
             Self::Wan => "wan",
             Self::ConvUNet => "conv_unet",
+            Self::MiniMaxH3 => "minimax_h3",
+            Self::Ltx2 => "ltx2",
         }
     }
 
     pub fn is_video_3d(self) -> bool {
-        matches!(self, Self::Wan)
+        matches!(self, Self::Wan | Self::MiniMaxH3 | Self::Ltx2)
     }
 }
 
@@ -133,7 +141,9 @@ impl DiffusionTensorShape {
             DiffusionFamilyKind::ConvUNet if self.f > 1 && self.b == 1 => {
                 Canonical5DShape::fchw(self.f, self.c, self.h, self.w)
             }
-            DiffusionFamilyKind::Wan => {
+            DiffusionFamilyKind::Wan
+            | DiffusionFamilyKind::MiniMaxH3
+            | DiffusionFamilyKind::Ltx2 => {
                 Canonical5DShape::bcthw(self.b, self.c, self.f, self.h, self.w)
             }
             _ => Canonical5DShape::bchw(self.b * self.f, self.c, self.h, self.w),
@@ -149,6 +159,55 @@ impl DiffusionTensorShape {
             secondary_channels: 0,
             secondary_spatial_per_t: 0,
             aud_t: 0,
+        }
+    }
+    pub fn to_dual_latent_geometry(
+        self,
+        out_channels: usize,
+        sec_channels: usize,
+        sec_spatial_per_t: usize,
+        aud_t: usize,
+    ) -> LatentGeometry {
+        LatentGeometry {
+            primary_channels: self.b * out_channels,
+            vid_f: self.f,
+            vid_h: self.h,
+            vid_w: self.w,
+            secondary_channels: if aud_t > 0 { sec_channels } else { 0 },
+            secondary_spatial_per_t: if aud_t > 0 { sec_spatial_per_t } else { 0 },
+            aud_t,
+        }
+    }
+}
+
+/// Optional `MiniMax-H3` (`AV` + `H3-Image`) conditioning extension carried inside `DiffusionConditioning`.
+#[derive(Clone, Debug, Default)]
+pub struct H3UnifiedCondExt {
+    /// Optional pre-refined `[s_txt, 5376]` BF16 bytes (`2 * 5376 * s_txt`). When `None`,
+    /// `UnifiedMiniMaxH3Model` refines `cond.context_f32` (`[s_txt, 5120]`) once and caches it by FNV-1a hash.
+    pub refined_text_bf16: Option<Arc<Vec<u8>>>,
+    /// Optional `[s_txt]` token tags (`1` = text; defaults to `vec![1; s_txt]`).
+    pub token_tags: Option<Arc<Vec<i64>>>,
+    pub h3_cond: H3Conditioning,
+    pub attn: AttentionConfig,
+}
+
+/// Optional `LTX-2.5` (`22B AV` + `Video`) conditioning extension carried inside `DiffusionConditioning`.
+#[derive(Clone, Debug)]
+pub struct Ltx2UnifiedCondExt {
+    /// When `true`, `cond.context_f32` is already `[s_txt, 4096 + 2048]`; when `false` (default),
+    /// `UnifiedLtx2Model` runs the 8-layer text connector once and caches `(v_ctx_bf16, a_ctx_bf16)`.
+    pub ctx_is_already_processed: bool,
+    pub frame_rate: f32,
+    pub attn: AttentionConfig,
+}
+
+impl Default for Ltx2UnifiedCondExt {
+    fn default() -> Self {
+        Self {
+            ctx_is_already_processed: false,
+            frame_rate: 25.0,
+            attn: AttentionConfig::default(),
         }
     }
 }
@@ -171,6 +230,8 @@ pub struct DiffusionConditioning {
     /// `uncond_multiplier`, `IP-Adapter` uncond embeds, and `Reference-Only` `style_fidelity` work identically
     /// across batched `B=2`, sequential `B=1` `CFGGuider`, and Multi-GPU `Guidance`!).
     pub is_uncond_lane: bool,
+    pub h3_ext: Option<Arc<H3UnifiedCondExt>>,
+    pub ltx2_ext: Option<Arc<Ltx2UnifiedCondExt>>,
 }
 
 impl Default for DiffusionConditioning {
@@ -187,6 +248,8 @@ impl Default for DiffusionConditioning {
             vace_context_f32: None,
             vace_strength: 1.0,
             is_uncond_lane: false,
+            h3_ext: None,
+            ltx2_ext: None,
         }
     }
 }
@@ -226,6 +289,16 @@ impl DiffusionConditioning {
 
     pub fn as_uncond_lane(mut self, is_uncond: bool) -> Self {
         self.is_uncond_lane = is_uncond;
+        self
+    }
+
+    pub fn with_h3_ext(mut self, ext: H3UnifiedCondExt) -> Self {
+        self.h3_ext = Some(Arc::new(ext));
+        self
+    }
+
+    pub fn with_ltx2_ext(mut self, ext: Ltx2UnifiedCondExt) -> Self {
+        self.ltx2_ext = Some(Arc::new(ext));
         self
     }
 }
@@ -834,6 +907,20 @@ pub trait DiffusionModel: ParkableStage + Send + 'static {
     fn total_blocks(&self) -> usize;
     fn mapped_vmm_bytes(&self) -> usize;
 
+    fn secondary_channels(&self) -> usize {
+        0
+    }
+    fn secondary_spatial_per_t(&self) -> usize {
+        0
+    }
+    fn secondary_stream_mapping(&self, _aud_t: usize) -> SecondaryStreamMapping {
+        SecondaryStreamMapping::Identity
+    }
+    fn default_cache_shift_hint(&self) -> f64 {
+        1.0
+    }
+    fn set_active_sample_sigmas(&mut self, _sigmas: &[f32]) {}
+
     fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize>;
     fn clear_adapter_hooks(&mut self);
     fn update_hook_step_scales(
@@ -942,6 +1029,31 @@ pub trait DiffusionModel: ParkableStage + Send + 'static {
                 )
             }
         }
+    }
+
+    /// Dual-stream (`primary_video`, `secondary_audio`) normalized velocity evaluator for `CFGGuider`
+    /// and Multi-GPU workgroups. Defaults to single-stream `eval_velocity_host_f32` + empty secondary.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_dual_velocity_host_f32(
+        &mut self,
+        x_primary_f32: &[f32],
+        _x_secondary_f32: &[f32],
+        shape: DiffusionTensorShape,
+        _aud_t: usize,
+        sigma: f32,
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let vp = self.eval_velocity_host_f32(
+            x_primary_f32,
+            shape,
+            sigma,
+            cond,
+            tile_yx_patch_offset,
+            full_spatial_hw,
+        )?;
+        Ok((vp, Vec::new()))
     }
 }
 
@@ -1653,6 +1765,7 @@ impl DiffusionModel for UnifiedFluxModel {
     }
 }
 
+
 struct NextDiTLoadedSlot {
     engine: NextDiTFunControlEngine,
     table: ControlScheduleDeviceTable,
@@ -1967,6 +2080,7 @@ impl DiffusionModel for UnifiedNextDiTModel {
         self.host_io.finish(&self.backend, out_elems)
     }
 }
+
 
 enum QwenLoadedSlot {
     InstantXControlNet {
@@ -2564,6 +2678,7 @@ impl DiffusionModel for UnifiedQwenImageModel {
         self.host_io.finish(&self.backend, out_elems)
     }
 }
+
 
 enum WanLoadedSlot {
     StructuralConcat {
@@ -3335,6 +3450,7 @@ impl DiffusionModel for UnifiedWanModel {
     }
 }
 
+
 enum ConvUnetLoadedSlot {
     UnetControlNet {
         engine: UnetControlNetEngine,
@@ -4085,6 +4201,867 @@ impl DiffusionModel for UnifiedConvUNetModel {
     }
 }
 
+// ============================================================================
+// Unified `MiniMax-H3` (`AV` + `H3-Image`) & `LTX-2.5` (`22B AV` + `Video`)
+// ============================================================================
+
+struct H3FunLoadedSlot {
+    engine: MiniMaxH3FunControlEngine,
+    table: ControlScheduleDeviceTable,
+    envelope: ControlSlotEnvelope,
+    hint_f32: Arc<Vec<f32>>,
+    c_in: usize,
+    prepared_dims: (usize, usize, usize),
+    step_active: bool,
+}
+
+pub struct UnifiedMiniMaxH3Model {
+    backend: Arc<CudaBackend>,
+    engine: MiniMaxH3Model,
+    step_state: ActiveStepState,
+    window_layers: Vec<WindowPlanLayer>,
+    fun_slots: Vec<Box<H3FunLoadedSlot>>,
+    refined_cache: Vec<(u64, usize, Arc<Vec<u8>>)>,
+    host_io: ReusableHostIo,
+}
+
+unsafe impl Send for UnifiedMiniMaxH3Model {}
+
+impl UnifiedMiniMaxH3Model {
+    pub fn new(backend: Arc<CudaBackend>, engine: MiniMaxH3Model) -> Self {
+        Self {
+            backend,
+            engine,
+            step_state: ActiveStepState::new(),
+            window_layers: Vec::new(),
+            fun_slots: Vec::new(),
+            refined_cache: Vec::new(),
+            host_io: ReusableHostIo::default(),
+        }
+    }
+
+    pub fn inner_mut(&mut self) -> &mut MiniMaxH3Model {
+        &mut self.engine
+    }
+
+    pub fn inner(&self) -> &MiniMaxH3Model {
+        &self.engine
+    }
+
+    fn resolve_refined_text_and_tags(
+        &mut self,
+        cond: &DiffusionConditioning,
+    ) -> Result<(Arc<Vec<u8>>, Arc<Vec<i64>>, H3Conditioning, AttentionConfig)> {
+        let (ext_refined, ext_tags, h3_cond, attn) = if let Some(ref ext) = cond.h3_ext {
+            (
+                ext.refined_text_bf16.clone(),
+                ext.token_tags.clone(),
+                ext.h3_cond.clone(),
+                ext.attn.clone(),
+            )
+        } else {
+            (
+                None,
+                None,
+                H3Conditioning::default(),
+                AttentionConfig::default(),
+            )
+        };
+
+        let refined = if let Some(r) = ext_refined {
+            r
+        } else if cond.txt_dim == 5376 && !cond.context_f32.is_empty() {
+            // Pre-refined `[s_txt, 5376]` passed as F32 -> convert to BF16 bytes once & cache:
+            let fp = hash_f32_slice_fast(&cond.context_f32);
+            if let Some((_, _, cached)) = self
+                .refined_cache
+                .iter()
+                .find(|&&(h, st, _)| h == fp && st == cond.s_txt)
+            {
+                Arc::clone(cached)
+            } else {
+                let mut bf = Vec::with_capacity(cond.context_f32.len());
+                for &v in cond.context_f32.iter() {
+                    bf.push(bf16::from_f32(v));
+                }
+                let bytes = Arc::new(bytemuck::cast_slice(&bf).to_vec());
+                if self.refined_cache.len() >= 16 {
+                    self.refined_cache.remove(0);
+                }
+                self.refined_cache
+                    .push((fp, cond.s_txt, Arc::clone(&bytes)));
+                bytes
+            }
+        } else {
+            if cond.s_txt == 0 || cond.context_f32.is_empty() {
+                bail!("MiniMax-H3 requires non-empty Qwen3-VL text context ([s_txt, 5120]) or h3_ext.refined_text_bf16");
+            }
+            let fp = hash_f32_slice_fast(&cond.context_f32);
+            if let Some((_, _, cached)) = self
+                .refined_cache
+                .iter()
+                .find(|&&(h, st, _)| h == fp && st == cond.s_txt)
+            {
+                Arc::clone(cached)
+            } else {
+                let bytes = Arc::new(
+                    self.engine
+                        .refine_text_embeds_park_aware(&cond.context_f32, cond.s_txt)?,
+                );
+                if self.refined_cache.len() >= 16 {
+                    self.refined_cache.remove(0);
+                }
+                self.refined_cache
+                    .push((fp, cond.s_txt, Arc::clone(&bytes)));
+                bytes
+            }
+        };
+
+        let s_tok = (refined.len() / (5376 * 2)).max(cond.s_txt);
+        let tags = match ext_tags {
+            Some(t) if t.len() == s_tok => t,
+            _ => Arc::new(vec![1i64; s_tok]), // `1` = `H3SegKind::Text`!
+        };
+        Ok((refined, tags, h3_cond, attn))
+    }
+
+    fn sync_fun_hooks_for_lane_and_shape(
+        &mut self,
+        is_uncond_lane: bool,
+        vid_t: usize,
+        lat_h: usize,
+        lat_w: usize,
+    ) -> Result<()> {
+        if self.fun_slots.is_empty() {
+            return Ok(());
+        }
+        let pct = self.step_state.percent;
+        let mut active_ptrs: Vec<*mut dyn MiniMaxH3ControlHook> = Vec::new();
+        for slot in self.fun_slots.iter_mut() {
+            let act = upload_slot_schedule_for_step(
+                &slot.envelope,
+                &mut slot.table,
+                pct,
+                1,
+                is_uncond_lane,
+                vid_t.max(1),
+                &self.step_state,
+                slot.engine.num_blocks().max(1),
+                None,
+            )?;
+            slot.step_active = act;
+            if act {
+                if slot.prepared_dims != (vid_t, lat_h, lat_w) {
+                    slot.engine.prepare_control_latent_host_f32(
+                        &slot.hint_f32,
+                        slot.c_in,
+                        vid_t,
+                        lat_h,
+                        lat_w,
+                    )?;
+                    slot.prepared_dims = (vid_t, lat_h, lat_w);
+                }
+                slot.engine.set_active_lane_idx(0);
+                unsafe {
+                    slot.engine
+                        .set_schedule_table(&slot.table as *const ControlScheduleDeviceTable);
+                }
+                active_ptrs.push(&mut slot.engine as *mut dyn MiniMaxH3ControlHook);
+            }
+        }
+        if active_ptrs.is_empty() {
+            self.engine.clear_control_hooks();
+        } else {
+            unsafe {
+                self.engine.set_control_hooks(active_ptrs);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ParkableStage for UnifiedMiniMaxH3Model {
+    fn stage_name(&self) -> &str {
+        "unified_minimax_h3"
+    }
+
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.host_io.clear();
+        let mut freed = 0usize;
+        for s in self.fun_slots.iter_mut() {
+            freed += s.engine.park_to_host()?;
+        }
+        freed += self.engine.park_to_host()?;
+        Ok(freed)
+    }
+
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        let mut mapped = 0usize;
+        for s in self.fun_slots.iter_mut() {
+            mapped += s.engine.resume_on_gpu(0)?;
+        }
+        mapped += self.engine.resume_on_gpu(headroom_bytes)?;
+        Ok(mapped)
+    }
+}
+
+impl DiffusionModel for UnifiedMiniMaxH3Model {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::MiniMaxH3
+    }
+
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        if self.engine.is_image_model() {
+            FamilyMediaDescriptor::flux_mmdit()
+        } else {
+            FamilyMediaDescriptor::minimax_h3_av()
+        }
+    }
+
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+
+    fn in_channels(&self) -> usize {
+        24
+    }
+
+    fn out_channels(&self) -> usize {
+        24
+    }
+
+    fn context_dim(&self) -> usize {
+        5120
+    }
+
+    fn patch_size(&self) -> usize {
+        2
+    }
+
+    fn num_resident_blocks(&self) -> usize {
+        self.engine.num_resident_blocks()
+    }
+
+    fn total_blocks(&self) -> usize {
+        50
+    }
+
+    fn mapped_vmm_bytes(&self) -> usize {
+        let ctrl_vmm: usize = self
+            .fun_slots
+            .iter()
+            .map(|s| s.engine.mapped_vmm_bytes() + s.table.mapped_vmm_bytes())
+            .sum();
+        self.engine.mapped_vmm_bytes() + ctrl_vmm
+    }
+
+    fn secondary_channels(&self) -> usize {
+        if self.engine.is_image_model() {
+            0
+        } else {
+            32
+        }
+    }
+
+    fn secondary_spatial_per_t(&self) -> usize {
+        if self.engine.is_image_model() {
+            0
+        } else {
+            2
+        }
+    }
+
+    fn secondary_stream_mapping(&self, aud_t: usize) -> SecondaryStreamMapping {
+        if aud_t == 0 || self.engine.is_image_model() {
+            SecondaryStreamMapping::Identity
+        } else {
+            SecondaryStreamMapping::ShiftedCarry {
+                primary_shift: crate::minimax_h3::SHIFT_VIDEO,
+                secondary_shift: crate::minimax_h3::SHIFT_AUDIO,
+                latent_scale: crate::minimax_h3::AUDIO_SCALE,
+            }
+        }
+    }
+
+    fn default_cache_shift_hint(&self) -> f64 {
+        crate::minimax_h3::SHIFT_VIDEO as f64
+    }
+
+    fn set_active_sample_sigmas(&mut self, sigmas: &[f32]) {
+        self.engine.set_sample_sigmas(sigmas);
+    }
+
+    fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        let avail = self
+            .backend
+            .vram_budget_bytes()
+            .saturating_sub(self.backend.allocated_vram_bytes());
+        let temp_park = !self.engine.is_parked() && avail < (1024 << 20);
+        if temp_park {
+            self.engine.park_to_host()?;
+        }
+        let res = self.engine.attach_adapter_hooks(hooks);
+        if temp_park {
+            self.engine.resume_on_gpu(512 << 20)?;
+        }
+        res
+    }
+
+    fn clear_adapter_hooks(&mut self) {
+        self.engine.clear_adapter_hooks();
+    }
+
+    fn update_hook_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        self.engine
+            .update_hook_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
+    }
+
+    fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>) {
+        self.window_layers = layers;
+    }
+
+    fn clear_window_plan(&mut self) {
+        self.window_layers.clear();
+    }
+
+    fn attach_control_slots(&mut self, slots: Vec<ControlSlotSpec>) -> Result<usize> {
+        self.clear_control_slots();
+        if slots.is_empty() {
+            return Ok(0);
+        }
+        let needed_vmm = slots.len() * (2560 << 20);
+        let avail = self
+            .backend
+            .vram_budget_bytes()
+            .saturating_sub(self.backend.allocated_vram_bytes());
+        let temp_park = !self.engine.is_parked() && avail < needed_vmm;
+        if temp_park {
+            self.engine.park_to_host()?;
+        }
+        let load_res = (|| -> Result<()> {
+            for spec in slots {
+                let ckpt = spec
+                    .ckpt_path
+                    .as_ref()
+                    .context("MiniMax-H3 Fun ControlNet slot requires 'ckpt_path'")?;
+                let hint = spec
+                    .hint_f32
+                    .clone()
+                    .context("MiniMax-H3 Fun ControlNet slot requires 'hint' latent tensor")?;
+                let c_in = match spec.hint_shape.as_slice() {
+                    &[c, _, _, _] => c,
+                    &[1, c, _, _, _] => c,
+                    other => bail!(
+                        "MiniMax-H3 Fun ControlNet 'hint' expected [C, T, H, W] or [1, C, T, H, W], got {:?}",
+                        other
+                    ),
+                };
+                let fc_eng = MiniMaxH3FunControlEngine::load(&self.backend, ckpt)?;
+                let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
+                self.fun_slots.push(Box::new(H3FunLoadedSlot {
+                    engine: fc_eng,
+                    table,
+                    envelope: spec.envelope,
+                    hint_f32: hint,
+                    c_in,
+                    prepared_dims: (0, 0, 0),
+                    step_active: false,
+                }));
+            }
+            Ok(())
+        })();
+        if temp_park {
+            self.engine.resume_on_gpu(768 << 20)?;
+        }
+        load_res?;
+        Ok(self.fun_slots.len())
+    }
+
+    fn clear_control_slots(&mut self) {
+        self.engine.clear_control_hooks();
+        self.fun_slots.clear();
+    }
+
+    fn update_control_step(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        step_percent_override: Option<f32>,
+        total_frames: Option<usize>,
+        active_t_indices: Option<&[usize]>,
+        y_norm: (f32, f32),
+        x_norm: (f32, f32),
+    ) -> Result<()> {
+        self.step_state.sigma = curr_sigma;
+        self.step_state.max_sigma = max_sigma.max(1e-6);
+        if let Some(p) = step_percent_override {
+            self.step_state.percent = p.clamp(0.0, 1.0);
+            self.step_state.percent_explicit = true;
+        } else {
+            self.step_state.percent =
+                family_sigma_to_percent(DiffusionFamilyKind::MiniMaxH3, curr_sigma, max_sigma);
+            self.step_state.percent_explicit = false;
+        }
+        self.step_state.total_frames = total_frames;
+        self.step_state.active_t_indices = active_t_indices.map(|s| s.to_vec());
+        self.step_state.y_norm = y_norm;
+        self.step_state.x_norm = x_norm;
+        Ok(())
+    }
+
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        _tile_yx_patch_offset: (f32, f32),
+        _full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        if shape.b != 1 || shape.c != 24 {
+            bail!(
+                "UnifiedMiniMaxH3Model expected [1, 24, T, H, W], got [B={}, C={}, F={}, H={}, W={}]",
+                shape.b,
+                shape.c,
+                shape.f,
+                shape.h,
+                shape.w
+            );
+        }
+        let sigma = timesteps.first().copied().unwrap_or(1.0);
+        if !self.step_state.percent_explicit {
+            self.step_state.percent =
+                self.step_state
+                    .effective_percent(DiffusionFamilyKind::MiniMaxH3, timesteps);
+        }
+        let (refined, tags, h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        self.sync_fun_hooks_for_lane_and_shape(cond.is_uncond_lane, shape.f, shape.h, shape.w)?;
+        self.engine.forward_raw_velocity_device(
+            &refined,
+            &tags,
+            x_dev,
+            std::ptr::null(),
+            x_dtype,
+            out_dev,
+            std::ptr::null_mut(),
+            out_dtype,
+            shape.f,
+            shape.h,
+            shape.w,
+            0,
+            sigma,
+            &h3_cond,
+            &attn,
+            self.backend.compute_stream(),
+        )
+    }
+
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let sigma = timesteps.first().copied().unwrap_or(1.0);
+        let (vp, _) = self.eval_dual_velocity_host_f32(
+            x_f32,
+            &[],
+            shape,
+            0,
+            sigma,
+            cond,
+            tile_yx_patch_offset,
+            full_spatial_hw,
+        )?;
+        Ok(vp)
+    }
+
+    fn eval_dual_velocity_host_f32(
+        &mut self,
+        x_primary_f32: &[f32],
+        x_secondary_f32: &[f32],
+        shape: DiffusionTensorShape,
+        aud_t: usize,
+        sigma: f32,
+        cond: &DiffusionConditioning,
+        _tile_yx_patch_offset: (f32, f32),
+        _full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if shape.b != 1 || shape.c != 24 {
+            bail!(
+                "UnifiedMiniMaxH3Model expected [1, 24, T, H, W], got [B={}, C={}, F={}, H={}, W={}]",
+                shape.b,
+                shape.c,
+                shape.f,
+                shape.h,
+                shape.w
+            );
+        }
+        let eff_aud_t = if self.engine.is_image_model() || x_secondary_f32.is_empty() {
+            0
+        } else if aud_t > 0 {
+            aud_t
+        } else {
+            x_secondary_f32.len() / 64
+        };
+        let (refined, tags, mut h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        // Apply optional `Geiru` scheduled `context_noise_aug_range` from active temporal window layer:
+        for wl in &self.window_layers {
+            if let WindowPlanLayer::Temporal { warmup, .. } = wl {
+                h3_cond.visual_cond_noise_aug = warmup
+                    .eval_context_noise_aug(self.step_state.percent, h3_cond.visual_cond_noise_aug);
+                h3_cond.audio_cond_noise_aug = warmup
+                    .eval_context_noise_aug(self.step_state.percent, h3_cond.audio_cond_noise_aug);
+            }
+        }
+        self.sync_fun_hooks_for_lane_and_shape(cond.is_uncond_lane, shape.f, shape.h, shape.w)?;
+        self.engine.forward_raw_velocity(
+            &refined,
+            &tags,
+            x_primary_f32,
+            if eff_aud_t > 0 { x_secondary_f32 } else { &[] },
+            shape.f,
+            shape.h,
+            shape.w,
+            eff_aud_t,
+            sigma,
+            &h3_cond,
+            &attn,
+        )
+    }
+}
+
+pub struct UnifiedLtx2Model {
+    backend: Arc<CudaBackend>,
+    engine: Ltx2AvModel,
+    window_layers: Vec<WindowPlanLayer>,
+    ctx_cache: Vec<(u64, usize, bool, Arc<Vec<u8>>, Arc<Vec<u8>>, usize)>,
+}
+
+unsafe impl Send for UnifiedLtx2Model {}
+
+impl UnifiedLtx2Model {
+    pub fn new(backend: Arc<CudaBackend>, engine: Ltx2AvModel) -> Self {
+        Self {
+            backend,
+            engine,
+            window_layers: Vec::new(),
+            ctx_cache: Vec::new(),
+        }
+    }
+
+    pub fn inner_mut(&mut self) -> &mut Ltx2AvModel {
+        &mut self.engine
+    }
+
+    fn resolve_ltx2_ctx(
+        &mut self,
+        cond: &DiffusionConditioning,
+    ) -> Result<(Arc<Vec<u8>>, Arc<Vec<u8>>, usize, f32, AttentionConfig)> {
+        let (already_proc, fps, attn) = if let Some(ref ext) = cond.ltx2_ext {
+            (
+                ext.ctx_is_already_processed,
+                ext.frame_rate,
+                ext.attn.clone(),
+            )
+        } else {
+            (false, 25.0, AttentionConfig::default())
+        };
+        if cond.s_txt == 0 || cond.context_f32.is_empty() {
+            bail!("LTX-2.5 requires non-empty text context embeddings");
+        }
+        let fp = hash_f32_slice_fast(&cond.context_f32);
+        if let Some((_, _, _, vc, ac, ct)) = self
+            .ctx_cache
+            .iter()
+            .find(|&&(h, st, ap, _, _, _)| h == fp && st == cond.s_txt && ap == already_proc)
+        {
+            return Ok((Arc::clone(vc), Arc::clone(ac), *ct, fps, attn));
+        }
+
+        let (v_bytes, a_bytes, ctx_tok) = if already_proc {
+            let stride = LTX2_V_DIM + LTX2_A_DIM;
+            if cond.context_f32.len() < cond.s_txt * stride {
+                bail!(
+                    "LTX-2.5 pre-processed context len {} < s_txt ({}) * {}",
+                    cond.context_f32.len(),
+                    cond.s_txt,
+                    stride
+                );
+            }
+            let mut vb = Vec::with_capacity(cond.s_txt * LTX2_V_DIM);
+            let mut ab = Vec::with_capacity(cond.s_txt * LTX2_A_DIM);
+            for t in 0..cond.s_txt {
+                let row = &cond.context_f32[t * stride..(t + 1) * stride];
+                for &x in &row[0..LTX2_V_DIM] {
+                    vb.push(bf16::from_f32(x));
+                }
+                for &x in &row[LTX2_V_DIM..stride] {
+                    ab.push(bf16::from_f32(x));
+                }
+            }
+            (
+                bytemuck::cast_slice(&vb).to_vec(),
+                bytemuck::cast_slice(&ab).to_vec(),
+                cond.s_txt,
+            )
+        } else {
+            self.engine
+                .preprocess_text_park_aware(&cond.context_f32, cond.s_txt)?
+        };
+        let vc = Arc::new(v_bytes);
+        let ac = Arc::new(a_bytes);
+        if self.ctx_cache.len() >= 16 {
+            self.ctx_cache.remove(0);
+        }
+        self.ctx_cache.push((
+            fp,
+            cond.s_txt,
+            already_proc,
+            Arc::clone(&vc),
+            Arc::clone(&ac),
+            ctx_tok,
+        ));
+        Ok((vc, ac, ctx_tok, fps, attn))
+    }
+}
+
+impl ParkableStage for UnifiedLtx2Model {
+    fn stage_name(&self) -> &str {
+        "unified_ltx2"
+    }
+
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.engine.park_to_host()
+    }
+
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.engine.resume_on_gpu(headroom_bytes)
+    }
+}
+
+impl DiffusionModel for UnifiedLtx2Model {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::Ltx2
+    }
+
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        FamilyMediaDescriptor::ltx2_av()
+    }
+
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+
+    fn in_channels(&self) -> usize {
+        LTX2_V_IN_CH
+    }
+
+    fn out_channels(&self) -> usize {
+        LTX2_V_IN_CH
+    }
+
+    fn context_dim(&self) -> usize {
+        LTX2_V_DIM + LTX2_A_DIM
+    }
+
+    fn patch_size(&self) -> usize {
+        1
+    }
+
+    fn num_resident_blocks(&self) -> usize {
+        self.engine.num_resident_blocks()
+    }
+
+    fn total_blocks(&self) -> usize {
+        LTX2_NUM_LAYERS
+    }
+
+    fn mapped_vmm_bytes(&self) -> usize {
+        self.engine.mapped_vmm_bytes()
+    }
+
+    fn secondary_channels(&self) -> usize {
+        LTX2_A_CH
+    }
+
+    fn secondary_spatial_per_t(&self) -> usize {
+        LTX2_A_FREQ
+    }
+
+    fn default_cache_shift_hint(&self) -> f64 {
+        2.05
+    }
+
+    fn set_active_sample_sigmas(&mut self, sigmas: &[f32]) {
+        self.engine.prehoist_sigmas(sigmas);
+    }
+
+    fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        if !hooks.is_empty() {
+            bail!("Dynamic bypass LoRA hooks on LTX-2.5 are not yet attached via AdapterHookRuntime");
+        }
+        Ok(0)
+    }
+
+    fn clear_adapter_hooks(&mut self) {}
+
+    fn update_hook_step_scales(
+        &mut self,
+        _curr_sigma: f32,
+        _max_sigma: f32,
+        _b_lanes: usize,
+        _lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        Ok(0)
+    }
+
+    fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>) {
+        self.window_layers = layers;
+    }
+
+    fn clear_window_plan(&mut self) {
+        self.window_layers.clear();
+    }
+
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        _tile_yx_patch_offset: (f32, f32),
+        _full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        if shape.b != 1 || shape.c != LTX2_V_IN_CH {
+            bail!(
+                "UnifiedLtx2Model expected [1, {}, F, H, W], got [B={}, C={}, F={}, H={}, W={}]",
+                LTX2_V_IN_CH,
+                shape.b,
+                shape.c,
+                shape.f,
+                shape.h,
+                shape.w
+            );
+        }
+        let sigma = timesteps.first().copied().unwrap_or(1.0);
+        let (v_ctx, a_ctx, ctx_tok, fps, attn) = self.resolve_ltx2_ctx(cond)?;
+        self.engine.forward_velocity_device(
+            &v_ctx,
+            &a_ctx,
+            ctx_tok,
+            x_dev,
+            std::ptr::null(),
+            x_dtype,
+            out_dev,
+            std::ptr::null_mut(),
+            out_dtype,
+            shape.f,
+            shape.h,
+            shape.w,
+            0,
+            sigma,
+            sigma,
+            fps,
+            &attn,
+            self.backend.compute_stream(),
+        )
+    }
+
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let sigma = timesteps.first().copied().unwrap_or(1.0);
+        let (vp, _) = self.eval_dual_velocity_host_f32(
+            x_f32,
+            &[],
+            shape,
+            0,
+            sigma,
+            cond,
+            tile_yx_patch_offset,
+            full_spatial_hw,
+        )?;
+        Ok(vp)
+    }
+
+    fn eval_dual_velocity_host_f32(
+        &mut self,
+        x_primary_f32: &[f32],
+        x_secondary_f32: &[f32],
+        shape: DiffusionTensorShape,
+        aud_t: usize,
+        sigma: f32,
+        cond: &DiffusionConditioning,
+        _tile_yx_patch_offset: (f32, f32),
+        _full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if shape.b != 1 || shape.c != LTX2_V_IN_CH {
+            bail!(
+                "UnifiedLtx2Model expected [1, {}, F, H, W], got [B={}, C={}, F={}, H={}, W={}]",
+                LTX2_V_IN_CH,
+                shape.b,
+                shape.c,
+                shape.f,
+                shape.h,
+                shape.w
+            );
+        }
+        let eff_aud_t = if x_secondary_f32.is_empty() {
+            0
+        } else if aud_t > 0 {
+            aud_t
+        } else {
+            x_secondary_f32.len() / (LTX2_A_CH * LTX2_A_FREQ)
+        };
+        let (v_ctx, a_ctx, ctx_tok, fps, attn) = self.resolve_ltx2_ctx(cond)?;
+        self.engine.forward_velocity(
+            &v_ctx,
+            &a_ctx,
+            ctx_tok,
+            x_primary_f32,
+            if eff_aud_t > 0 { x_secondary_f32 } else { &[] },
+            shape.f,
+            shape.h,
+            shape.w,
+            eff_aud_t,
+            sigma,
+            sigma,
+            fps,
+            &attn,
+        )
+    }
+}
+
 /// Inspects a `SafetensorsFile` (`.safetensors`, `.ckpt`, `.pt`, `.pth`, or `.gguf`!) and returns
 /// its `DiffusionFamilyKind`.
 pub fn detect_diffusion_family(st: &SafetensorsFile) -> Result<DiffusionFamilyKind> {
@@ -4124,6 +5101,17 @@ pub fn detect_diffusion_family(st: &SafetensorsFile) -> Result<DiffusionFamilyKi
         return Ok(DiffusionFamilyKind::Wan);
     }
 
+    if st.contains("video_patch_proj.weight") && st.contains("final_layer.video_out.weight") {
+        return Ok(DiffusionFamilyKind::MiniMaxH3);
+    }
+
+    if has_any("patchify_proj.weight")
+        && (has_any("audio_patchify_proj.weight")
+            || has_any("adaln_single.emb.timestep_embedder.linear_1.weight"))
+    {
+        return Ok(DiffusionFamilyKind::Ltx2);
+    }
+
     if has_any("input_blocks.0.0.weight") || has_any("down_blocks.0.resnets.0.conv1.weight") {
         return Ok(DiffusionFamilyKind::ConvUNet);
     }
@@ -4161,6 +5149,41 @@ pub fn load_any_diffusion_model_from_archive(
             let eng = ConvUNetEngine::from_archive(backend, st)?;
             Ok(Box::new(UnifiedConvUNetModel::new(Arc::clone(backend), eng)))
         }
+        DiffusionFamilyKind::MiniMaxH3 => {
+            let h3_headroom = (2560 << 20).min(backend.vram_budget_bytes() / 5);
+            let eng = MiniMaxH3Model::load_from_st(
+                backend,
+                st,
+                st.path().to_path_buf(),
+                None,
+                None,
+                1.0,
+                4096,
+                4096,
+                4,
+                &AttentionConfig::default(),
+                None,
+                h3_headroom,
+                Instant::now(),
+            )?;
+            Ok(Box::new(UnifiedMiniMaxH3Model::new(
+                Arc::clone(backend),
+                eng,
+            )))
+        }
+        DiffusionFamilyKind::Ltx2 => {
+            let eng = Ltx2AvModel::load_from_st(
+                backend,
+                st,
+                st.path().to_path_buf(),
+                1024,
+                128,
+                1024,
+                &AttentionConfig::default(),
+                Instant::now(),
+            )?;
+            Ok(Box::new(UnifiedLtx2Model::new(Arc::clone(backend), eng)))
+        }
     }
 }
 
@@ -4177,6 +5200,7 @@ pub fn load_any_diffusion_model(
 struct SingleGpuVelocityAdapter<'m> {
     model: &'m mut dyn DiffusionModel,
     shape: DiffusionTensorShape,
+    aud_t: usize,
     max_sigma: f32,
 }
 
@@ -4194,7 +5218,7 @@ impl<'m> DiffusionVelocityModel for SingleGpuVelocityAdapter<'m> {
     fn forward_step_velocity(
         &mut self,
         x_primary: &[f32],
-        _x_secondary: &[f32],
+        x_secondary: &[f32],
         sigma: f32,
         _step_idx: usize,
         cond: &Self::Cond<'_>,
@@ -4205,7 +5229,6 @@ impl<'m> DiffusionVelocityModel for SingleGpuVelocityAdapter<'m> {
             None
         };
         if let Some(ref ovr) = lane_ovr {
-            // Evaluate 2-lane scope on `AdapterHookRuntime` if needed; default 1-lane otherwise
             let _ = self
                 .model
                 .update_hook_step_scales(sigma, self.max_sigma, 2, Some(ovr))?;
@@ -4226,11 +5249,248 @@ impl<'m> DiffusionVelocityModel for SingleGpuVelocityAdapter<'m> {
             (0.0, 1.0),
             (0.0, 1.0),
         )?;
-        let vel =
-            self.model
-                .eval_velocity_host_f32(x_primary, self.shape, sigma, cond, (0.0, 0.0), None)?;
-        Ok((vel, Vec::new()))
+        self.model.eval_dual_velocity_host_f32(
+            x_primary,
+            x_secondary,
+            self.shape,
+            self.aud_t,
+            sigma,
+            cond,
+            (0.0, 0.0),
+            None,
+        )
     }
+}
+
+/// Model-agnostic 1-GPU multi-step sampling across any single- or dual-stream `DiffusionModel` via `CFGGuider`.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_diffusion_model_dual_f32(
+    model: &mut dyn DiffusionModel,
+    guider_template: &CFGGuider<'_>,
+    init_latent_f32: Vec<f32>,
+    init_secondary_f32: Vec<f32>,
+    shape: DiffusionTensorShape,
+    aud_t: usize,
+    sigmas: &[f32],
+    pos_cond: &DiffusionConditioning,
+    neg_cond: Option<&DiffusionConditioning>,
+    window_layers: &[WindowPlanLayer],
+) -> Result<GuiderSampleResult> {
+    if sigmas.len() < 2 {
+        bail!("sigmas schedule requires at least 2 entries");
+    }
+    model.set_active_sample_sigmas(sigmas);
+    let max_sigma = sigmas[0];
+    let eff_aud_t = if init_secondary_f32.is_empty() { 0 } else { aud_t };
+    let geo = shape.to_dual_latent_geometry(
+        model.out_channels(),
+        model.secondary_channels(),
+        model.secondary_spatial_per_t(),
+        eff_aud_t,
+    );
+    let mut guider = guider_template.clone_with_cfg_scale(guider_template.cfg_scale);
+    guider.secondary_mapping = model.secondary_stream_mapping(eff_aud_t);
+    if (guider.cache_shift_hint - 1.0).abs() < 1e-6 {
+        guider.cache_shift_hint = model.default_cache_shift_hint();
+    }
+
+    let tagged_neg = neg_cond.map(|nc| {
+        let mut c = nc.clone();
+        c.is_uncond_lane = true;
+        c
+    });
+
+    // If `window_layers` requests `CORE-761` / `Geiru` sequential warmup OR windows on `MiniMaxH3`/`Ltx2`,
+    // drive via `CFGGuider::sample_windowed` across `CompositeWindowPlan`!
+    if !window_layers.is_empty() {
+        let out_shape_5d = DiffusionTensorShape {
+            c: model.out_channels(),
+            ..shape
+        }
+        .to_canonical_5d(model.family_kind());
+        let plan = CompositeWindowPlan::compile(
+            model.media_descriptor(),
+            out_shape_5d,
+            eff_aud_t,
+            window_layers.to_vec(),
+        )?;
+        let use_outer_windowed = plan.is_active()
+            && (plan.warmup_config().sequential_steps > 0
+                || matches!(
+                    model.family_kind(),
+                    DiffusionFamilyKind::MiniMaxH3 | DiffusionFamilyKind::Ltx2
+                ));
+        if use_outer_windowed {
+            struct OuterWindowAdapter<'m, 'c> {
+                model: &'m mut dyn DiffusionModel,
+                batch_size: usize,
+                full_frames: usize,
+                full_hw: (usize, usize),
+                max_sigma: f32,
+                pos_cond: &'c DiffusionConditioning,
+                neg_cond: Option<&'c DiffusionConditioning>,
+            }
+            impl<'m, 'c> dinkster_samplers::WindowedVelocityEvaluator for OuterWindowAdapter<'m, 'c> {
+                fn num_resident_blocks(&self) -> usize {
+                    self.model.num_resident_blocks()
+                }
+                fn load_seconds(&self) -> f64 {
+                    0.0
+                }
+                fn has_negative_cond(&self) -> bool {
+                    self.neg_cond.is_some()
+                }
+                fn forward_window_velocity(
+                    &mut self,
+                    x_win_primary: &[f32],
+                    x_win_secondary: &[f32],
+                    sigma: f32,
+                    _step_idx: usize,
+                    is_negative: bool,
+                    window: &JointWindow,
+                    _warmup_carry: Option<&dinkster_samplers::SequentialWindowCarry<'_>>,
+                ) -> Result<(Vec<f32>, Vec<f32>)> {
+                    let cond = if is_negative {
+                        self.neg_cond.unwrap_or(self.pos_cond)
+                    } else {
+                        self.pos_cond
+                    };
+                    let sub_f = window.eval_t_indices.len().max(1);
+                    let sub_h = window.h_indices.len().max(1);
+                    let sub_w = window.w_indices.len().max(1);
+                    let sub_aud_t = window.secondary_t_indices.len();
+                    let p = self.model.patch_size().max(1);
+                    let y0 = window.h_indices.first().copied().unwrap_or(0);
+                    let x0 = window.w_indices.first().copied().unwrap_or(0);
+                    let fh = self.full_hw.0.max(1) as f32;
+                    let fw = self.full_hw.1.max(1) as f32;
+                    let yn = (
+                        (y0 as f32 / fh).clamp(0.0, 1.0),
+                        ((y0 + sub_h) as f32 / fh).clamp(0.0, 1.0),
+                    );
+                    let xn = (
+                        (x0 as f32 / fw).clamp(0.0, 1.0),
+                        ((x0 + sub_w) as f32 / fw).clamp(0.0, 1.0),
+                    );
+                    let lane_ovr = if self.batch_size == 1 && is_negative {
+                        Some([0.0f32, 1.0f32])
+                    } else {
+                        None
+                    };
+                    if let Some(ref ovr) = lane_ovr {
+                        let _ = self.model.update_hook_step_scales(
+                            sigma,
+                            self.max_sigma,
+                            2,
+                            Some(ovr),
+                        )?;
+                    } else {
+                        let _ = self.model.update_hook_step_scales(
+                            sigma,
+                            self.max_sigma,
+                            self.batch_size.max(1),
+                            None,
+                        )?;
+                    }
+                    self.model.update_control_step(
+                        sigma,
+                        self.max_sigma,
+                        None,
+                        Some(self.full_frames),
+                        Some(window.eval_t_indices.as_slice()),
+                        yn,
+                        xn,
+                    )?;
+                    // Crop MiniMax-H3 window keyframes/masks when evaluating temporal sub-window:
+                    let cropped_cond_holder: Option<DiffusionConditioning> =
+                        if let Some(ref ext) = cond.h3_ext {
+                            if sub_f < self.full_frames {
+                                let mut c_ext = (**ext).clone();
+                                if let Some(ref dm) = c_ext.h3_cond.denoise_mask {
+                                    let hw_m = c_ext.h3_cond.denoise_mask_h
+                                        * c_ext.h3_cond.denoise_mask_w;
+                                    if hw_m > 0 && dm.len() == self.full_frames * hw_m {
+                                        let mut sub_dm = Vec::with_capacity(sub_f * hw_m);
+                                        for &ti in &window.eval_t_indices {
+                                            let t_cl = ti.min(self.full_frames - 1);
+                                            sub_dm.extend_from_slice(
+                                                &dm[t_cl * hw_m..(t_cl + 1) * hw_m],
+                                            );
+                                        }
+                                        c_ext.h3_cond.denoise_mask = Some(sub_dm);
+                                    }
+                                }
+                                let mut cc = cond.clone();
+                                cc.h3_ext = Some(Arc::new(c_ext));
+                                Some(cc)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                    let eff_cond = cropped_cond_holder.as_ref().unwrap_or(cond);
+                    let sub_shape = DiffusionTensorShape {
+                        b: self.batch_size,
+                        c: self.model.out_channels(),
+                        f: sub_f,
+                        h: sub_h,
+                        w: sub_w,
+                    };
+                    self.model.eval_dual_velocity_host_f32(
+                        x_win_primary,
+                        x_win_secondary,
+                        sub_shape,
+                        sub_aud_t,
+                        sigma,
+                        eff_cond,
+                        ((y0 / p) as f32, (x0 / p) as f32),
+                        Some(self.full_hw),
+                    )
+                }
+            }
+
+            let inv_s0 = 1.0 / sigmas[0].max(1e-6);
+            let noise_p: Vec<f32> = init_latent_f32.iter().map(|&v| v * inv_s0).collect();
+            let noise_s: Vec<f32> = init_secondary_f32.iter().map(|&v| v * inv_s0).collect();
+            model.set_window_plan_layers(window_layers.to_vec());
+            let mut win_eval = OuterWindowAdapter {
+                model,
+                batch_size: shape.b,
+                full_frames: shape.f.max(1),
+                full_hw: (shape.h, shape.w),
+                max_sigma,
+                pos_cond,
+                neg_cond: tagged_neg.as_ref(),
+            };
+            let res = guider.sample_windowed(&mut win_eval, &plan, &noise_p, &noise_s, sigmas, &geo);
+            model.clear_window_plan();
+            return res;
+        }
+        model.set_window_plan_layers(window_layers.to_vec());
+    }
+
+    let mut adapter = SingleGpuVelocityAdapter {
+        model,
+        shape,
+        aud_t: eff_aud_t,
+        max_sigma,
+    };
+    let res = guider.sample_from_state(
+        &mut adapter,
+        pos_cond,
+        tagged_neg.as_ref(),
+        init_latent_f32,
+        init_secondary_f32,
+        sigmas,
+        &geo,
+        0,
+        true,
+    );
+    if !window_layers.is_empty() {
+        model.clear_window_plan();
+    }
+    res
 }
 
 /// Model-agnostic 1-GPU multi-step sampling across any `DiffusionModel` via `CFGGuider`.
@@ -4246,44 +5506,23 @@ pub fn sample_diffusion_model_f32(
     cfg_scale: f32,
     window_layers: &[WindowPlanLayer],
 ) -> Result<GuiderSampleResult> {
-    if sigmas.len() < 2 {
-        bail!("sigmas schedule requires at least 2 entries");
-    }
-    if !window_layers.is_empty() {
-        model.set_window_plan_layers(window_layers.to_vec());
-    }
-    let max_sigma = sigmas[0];
-    let geo = shape.to_latent_geometry(model.out_channels());
     let guider = CFGGuider {
         cfg_scale,
         sampler,
         ..Default::default()
     };
-    let mut adapter = SingleGpuVelocityAdapter {
+    sample_diffusion_model_dual_f32(
         model,
-        shape,
-        max_sigma,
-    };
-    let tagged_neg = neg_cond.map(|nc| {
-        let mut c = nc.clone();
-        c.is_uncond_lane = true;
-        c
-    });
-    let res = guider.sample_from_state(
-        &mut adapter,
-        pos_cond,
-        tagged_neg.as_ref(),
+        &guider,
         init_latent_f32,
         Vec::new(),
-        sigmas,
-        &geo,
+        shape,
         0,
-        true,
-    );
-    if !window_layers.is_empty() {
-        model.clear_window_plan();
-    }
-    res
+        sigmas,
+        pos_cond,
+        neg_cond,
+        window_layers,
+    )
 }
 
 // ============================================================================
@@ -4384,23 +5623,29 @@ impl MultiGpuRankEvaluator for UniversalDiffusionRank {
             y_norm,
             x_norm,
         )?;
-        let vel = self.model.eval_velocity_host_f32(
+        let (vel_p, vel_s) = self.model.eval_dual_velocity_host_f32(
             primary_x,
+            _secondary_x,
             shape,
+            geo.aud_t,
             sigma,
             &cond.cond,
             tile_off,
             full_hw,
         )?;
-        if vel.len() != out_primary.len() {
+        if vel_p.len() != out_primary.len() {
             bail!(
                 "UniversalDiffusionRank output length mismatch: got {}, expected {}",
-                vel.len(),
+                vel_p.len(),
                 out_primary.len()
             );
         }
-        out_primary.copy_from_slice(&vel);
-        out_secondary.fill(0.0);
+        out_primary.copy_from_slice(&vel_p);
+        if vel_s.len() == out_secondary.len() {
+            out_secondary.copy_from_slice(&vel_s);
+        } else {
+            out_secondary.fill(0.0);
+        }
         Ok(())
     }
 }
@@ -4787,4 +6032,415 @@ impl UniversalMultiGpuEngine {
             }
         }
     }
+}
+
+/// Zero-duplication Multi-GPU Gang Sampling directly across `P` borrowed per-device `DiffusionModel`
+/// instances leased from `DaemonCluster`'s `DeviceSlot` caches!
+///
+/// Enables Scenario 3 (mixed simultaneous Solo 1-GPU + Multi-GPU Gang workflows on the same machine,
+/// followed by instant `0 ms` solo reuse of the hot weights on each GPU with `0` duplicate VRAM!).
+#[allow(clippy::too_many_arguments)]
+pub fn sample_diffusion_gang_borrowed_f32(
+    ranks: &mut [&mut dyn DiffusionModel],
+    mode: MultiGpuDiffusionMode,
+    guider_template: &CFGGuider<'_>,
+    init_latent_f32: Vec<f32>,
+    init_secondary_f32: Vec<f32>,
+    shape: DiffusionTensorShape,
+    aud_t: usize,
+    sigmas: &[f32],
+    pos_cond: &DiffusionConditioning,
+    neg_cond: Option<&DiffusionConditioning>,
+    window_layers: &[WindowPlanLayer],
+) -> Result<GuiderSampleResult> {
+    if ranks.is_empty() {
+        bail!("sample_diffusion_gang_borrowed_f32 requires >= 1 leased GPU model");
+    }
+    if ranks.len() == 1 {
+        return sample_diffusion_model_dual_f32(
+            ranks[0],
+            guider_template,
+            init_latent_f32,
+            init_secondary_f32,
+            shape,
+            aud_t,
+            sigmas,
+            pos_cond,
+            neg_cond,
+            window_layers,
+        );
+    }
+    if sigmas.len() < 2 {
+        bail!("sigmas schedule requires at least 2 entries");
+    }
+
+    for r in ranks.iter_mut() {
+        r.set_active_sample_sigmas(sigmas);
+    }
+
+    let eff_aud_t = if init_secondary_f32.is_empty() { 0 } else { aud_t };
+    let out_channels = ranks[0].out_channels();
+    let sec_channels = ranks[0].secondary_channels();
+    let sec_spatial = ranks[0].secondary_spatial_per_t();
+    let sec_outer = sec_channels * sec_spatial;
+    let family_kind = ranks[0].family_kind();
+    let media_desc = ranks[0].media_descriptor();
+    let patch_size = ranks[0].patch_size().max(1);
+    let num_res_min = ranks
+        .iter()
+        .map(|r| r.num_resident_blocks())
+        .min()
+        .unwrap_or(0);
+
+    let geo = shape.to_dual_latent_geometry(out_channels, sec_channels, sec_spatial, eff_aud_t);
+    let out_shape_5d = DiffusionTensorShape {
+        c: out_channels,
+        ..shape
+    }
+    .to_canonical_5d(family_kind);
+    let plan = CompositeWindowPlan::compile(
+        media_desc,
+        out_shape_5d,
+        eff_aud_t,
+        window_layers.to_vec(),
+    )?;
+    let plan_active = plan.is_active();
+    let max_sigma = sigmas[0];
+    let cfg_scale = guider_template.cfg_scale;
+
+    let tagged_neg = neg_cond.map(|nc| {
+        let mut c = nc.clone();
+        c.is_uncond_lane = true;
+        c
+    });
+
+    let use_guidance = match mode {
+        MultiGpuDiffusionMode::Guidance => {
+            ranks.len() >= 2 && tagged_neg.is_some() && (cfg_scale - 1.0).abs() > 1e-6
+        }
+        MultiGpuDiffusionMode::Auto => {
+            !plan_active
+                && ranks.len() >= 2
+                && tagged_neg.is_some()
+                && (cfg_scale - 1.0).abs() > 1e-6
+        }
+        _ => false,
+    };
+
+    struct BorrowedGangModel<'r, 'm, 'c> {
+        ranks: &'r mut [&'m mut dyn DiffusionModel],
+        plan: CompositeWindowPlan,
+        use_guidance: bool,
+        shape: DiffusionTensorShape,
+        aud_t: usize,
+        sec_outer: usize,
+        patch_size: usize,
+        max_sigma: f32,
+        cfg_scale: f32,
+        pos_cond: &'c DiffusionConditioning,
+        neg_cond: Option<&'c DiffusionConditioning>,
+        num_res_min: usize,
+    }
+
+    impl<'r, 'm, 'c> DiffusionVelocityModel for BorrowedGangModel<'r, 'm, 'c> {
+        type Cond<'a> = ();
+
+        fn num_resident_blocks(&self) -> usize {
+            self.num_res_min
+        }
+
+        fn load_seconds(&self) -> f64 {
+            0.0
+        }
+
+        fn forward_step_velocity(
+            &mut self,
+            x_primary: &[f32],
+            x_secondary: &[f32],
+            sigma: f32,
+            step_idx: usize,
+            _cond: &Self::Cond<'_>,
+        ) -> Result<(Vec<f32>, Vec<f32>)> {
+            let shape = self.shape;
+            let aud_t = self.aud_t;
+            let max_sigma = self.max_sigma;
+            let pos_c = self.pos_cond;
+            let neg_c = self.neg_cond;
+            let cfg_w = self.cfg_scale;
+
+            if self.use_guidance {
+                let (first, rest) = self.ranks.split_at_mut(1);
+                let r_pos: &mut dyn DiffusionModel = first[0];
+                let r_neg: &mut dyn DiffusionModel = rest[0];
+                let neg_ref = neg_c.unwrap();
+
+                let (res_pos, res_neg) = std::thread::scope(|s| {
+                    let h_pos = s.spawn(move || -> Result<(Vec<f32>, Vec<f32>)> {
+                        r_pos.backend().bind_thread();
+                        let _ = r_pos.update_hook_step_scales(
+                            sigma,
+                            max_sigma,
+                            shape.b.max(1),
+                            None,
+                        )?;
+                        r_pos.update_control_step(
+                            sigma,
+                            max_sigma,
+                            None,
+                            Some(shape.f.max(1)),
+                            None,
+                            (0.0, 1.0),
+                            (0.0, 1.0),
+                        )?;
+                        r_pos.eval_dual_velocity_host_f32(
+                            x_primary,
+                            x_secondary,
+                            shape,
+                            aud_t,
+                            sigma,
+                            pos_c,
+                            (0.0, 0.0),
+                            None,
+                        )
+                    });
+                    let h_neg = s.spawn(move || -> Result<(Vec<f32>, Vec<f32>)> {
+                        r_neg.backend().bind_thread();
+                        let ovr = if shape.b == 1 {
+                            Some([0.0f32, 1.0f32])
+                        } else {
+                            None
+                        };
+                        if let Some(ref o) = ovr {
+                            let _ =
+                                r_neg.update_hook_step_scales(sigma, max_sigma, 2, Some(o))?;
+                        } else {
+                            let _ = r_neg.update_hook_step_scales(
+                                sigma,
+                                max_sigma,
+                                shape.b.max(1),
+                                None,
+                            )?;
+                        }
+                        r_neg.update_control_step(
+                            sigma,
+                            max_sigma,
+                            None,
+                            Some(shape.f.max(1)),
+                            None,
+                            (0.0, 1.0),
+                            (0.0, 1.0),
+                        )?;
+                        r_neg.eval_dual_velocity_host_f32(
+                            x_primary,
+                            x_secondary,
+                            shape,
+                            aud_t,
+                            sigma,
+                            neg_ref,
+                            (0.0, 0.0),
+                            None,
+                        )
+                    });
+                    let p = h_pos
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("Guidance rank 0 thread panicked"))?;
+                    let n = h_neg
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("Guidance rank 1 thread panicked"))?;
+                    Ok::<_, anyhow::Error>((p?, n?))
+                })?;
+
+                let ((mut vp, mut vs), (un_p, un_s)) = (res_pos, res_neg);
+                for (c, &u) in vp.iter_mut().zip(un_p.iter()) {
+                    *c = u + cfg_w * (*c - u);
+                }
+                for (c, &u) in vs.iter_mut().zip(un_s.iter()) {
+                    *c = u + cfg_w * (*c - u);
+                }
+                return Ok((vp, vs));
+            }
+
+            // Multi-GPU Joint-Window Scatter + Canonical 0..W Gather across borrowed `self.ranks`:
+            let windows = self.plan.windows_for_step(step_idx)?;
+            let num_wins = windows.len();
+            let p_ranks = self.ranks.len();
+            let plan_ref = &self.plan;
+            let sec_outer = self.sec_outer;
+            let p_sz = self.patch_size;
+
+            let rank_batches: Vec<Vec<(usize, Vec<f32>, Vec<f32>)>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(p_ranks);
+                for (r_idx, r_mod_slot) in self.ranks.iter_mut().enumerate() {
+                    let r_mod: &mut dyn DiffusionModel = *r_mod_slot;
+                    let win_ref = &windows;
+                    handles.push(s.spawn(move || -> Result<Vec<(usize, Vec<f32>, Vec<f32>)>> {
+                        r_mod.backend().bind_thread();
+                        let mut outs = Vec::new();
+                        for (wi, jw) in win_ref.iter().enumerate() {
+                            if wi % p_ranks != r_idx {
+                                continue;
+                            }
+                            let sub_p = plan_ref.gather_cpu_f32(x_primary, jw)?;
+                            let sub_s = if plan_ref.secondary_t_extent > 0 && !x_secondary.is_empty()
+                            {
+                                plan_ref.gather_secondary_cpu_f32(x_secondary, sec_outer, jw)?
+                            } else {
+                                Vec::new()
+                            };
+                            let sub_f = jw.eval_t_indices.len().max(1);
+                            let sub_h = jw.h_indices.len().max(1);
+                            let sub_w = jw.w_indices.len().max(1);
+                            let sub_aud_t = jw.secondary_t_indices.len();
+                            let fhw = (sub_f * sub_h * sub_w).max(1);
+                            let c_act =
+                                (sub_p.len() / (shape.b.max(1) * fhw)).max(r_mod.out_channels());
+                            let sub_shape = DiffusionTensorShape {
+                                b: shape.b,
+                                c: c_act,
+                                f: sub_f,
+                                h: sub_h,
+                                w: sub_w,
+                            };
+                            let y0 = jw.h_indices.first().copied().unwrap_or(0);
+                            let x0 = jw.w_indices.first().copied().unwrap_or(0);
+                            let fh = shape.h.max(1) as f32;
+                            let fw = shape.w.max(1) as f32;
+                            let yn = (
+                                (y0 as f32 / fh).clamp(0.0, 1.0),
+                                ((y0 + sub_h) as f32 / fh).clamp(0.0, 1.0),
+                            );
+                            let xn = (
+                                (x0 as f32 / fw).clamp(0.0, 1.0),
+                                ((x0 + sub_w) as f32 / fw).clamp(0.0, 1.0),
+                            );
+                            let tile_off = ((y0 / p_sz) as f32, (x0 / p_sz) as f32);
+                            let full_hw = if num_wins > 1 {
+                                Some((shape.h, shape.w))
+                            } else {
+                                None
+                            };
+
+                            let _ = r_mod.update_hook_step_scales(
+                                sigma,
+                                max_sigma,
+                                shape.b.max(1),
+                                None,
+                            )?;
+                            r_mod.update_control_step(
+                                sigma,
+                                max_sigma,
+                                None,
+                                Some(shape.f.max(1)),
+                                if num_wins > 1 {
+                                    Some(jw.eval_t_indices.as_slice())
+                                } else {
+                                    None
+                                },
+                                yn,
+                                xn,
+                            )?;
+                            let (mut vp, mut vs) = r_mod.eval_dual_velocity_host_f32(
+                                &sub_p,
+                                &sub_s,
+                                sub_shape,
+                                sub_aud_t,
+                                sigma,
+                                pos_c,
+                                tile_off,
+                                full_hw,
+                            )?;
+                            if let Some(nc) = neg_c {
+                                if (cfg_w - 1.0).abs() > 1e-6 {
+                                    if shape.b == 1 {
+                                        let _ = r_mod.update_hook_step_scales(
+                                            sigma,
+                                            max_sigma,
+                                            2,
+                                            Some(&[0.0f32, 1.0f32]),
+                                        )?;
+                                    }
+                                    let (un_p, un_s) = r_mod.eval_dual_velocity_host_f32(
+                                        &sub_p,
+                                        &sub_s,
+                                        sub_shape,
+                                        sub_aud_t,
+                                        sigma,
+                                        nc,
+                                        tile_off,
+                                        full_hw,
+                                    )?;
+                                    for (c, &u) in vp.iter_mut().zip(un_p.iter()) {
+                                        *c = u + cfg_w * (*c - u);
+                                    }
+                                    for (c, &u) in vs.iter_mut().zip(un_s.iter()) {
+                                        *c = u + cfg_w * (*c - u);
+                                    }
+                                }
+                            }
+                            outs.push((wi, vp, vs));
+                        }
+                        Ok(outs)
+                    }));
+                }
+                let mut gathered = Vec::with_capacity(handles.len());
+                for (ri, h) in handles.into_iter().enumerate() {
+                    let batch = h
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("Window rank {ri} thread panicked"))??;
+                    gathered.push(batch);
+                }
+                Ok::<_, anyhow::Error>(gathered)
+            })?;
+
+            let mut p_slots: Vec<Vec<f32>> = vec![Vec::new(); num_wins];
+            let mut s_slots: Vec<Vec<f32>> = vec![Vec::new(); num_wins];
+            for batch in rank_batches {
+                for (wi, vp, vs) in batch {
+                    p_slots[wi] = vp;
+                    s_slots[wi] = vs;
+                }
+            }
+            let p_refs: Vec<&[f32]> = p_slots.iter().map(|v| v.as_slice()).collect();
+            let fused_p = self.plan.fuse_cpu_f32(&windows, &p_refs)?;
+            let fused_s = if self.plan.secondary_t_extent > 0 && !x_secondary.is_empty() {
+                let s_refs: Vec<&[f32]> = s_slots.iter().map(|v| v.as_slice()).collect();
+                self.plan
+                    .fuse_secondary_cpu_f32(self.sec_outer, &windows, &s_refs)?
+            } else {
+                Vec::new()
+            };
+            Ok((fused_p, fused_s))
+        }
+    }
+
+    let mut precombined = guider_template.clone_with_cfg_scale(1.0);
+    precombined.secondary_mapping = ranks[0].secondary_stream_mapping(eff_aud_t);
+    if (precombined.cache_shift_hint - 1.0).abs() < 1e-6 {
+        precombined.cache_shift_hint = ranks[0].default_cache_shift_hint();
+    }
+    let mut gang_model = BorrowedGangModel {
+        ranks,
+        plan,
+        use_guidance,
+        shape,
+        aud_t: eff_aud_t,
+        sec_outer,
+        patch_size,
+        max_sigma,
+        cfg_scale,
+        pos_cond,
+        neg_cond: tagged_neg.as_ref(),
+        num_res_min,
+    };
+    precombined.sample_from_state(
+        &mut gang_model,
+        &(),
+        None,
+        init_latent_f32,
+        init_secondary_f32,
+        sigmas,
+        &geo,
+        0,
+        true,
+    )
 }

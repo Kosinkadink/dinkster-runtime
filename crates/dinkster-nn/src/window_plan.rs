@@ -183,14 +183,65 @@ pub fn minimax_h3_video_latent_t(real_frames: usize) -> usize {
     }
 }
 
-/// Upstream ComfyUI `CORE-761` (`4fecde5`) Sequential Window Warmup + Joint Finish configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Upstream ComfyUI `CORE-761` (`4fecde5`) Sequential Window Warmup + Joint Finish configuration,
+/// extended with `Geiru` long-video anti-drift primitives (`Keystone`, `Capstone`, `Late Lock`,
+/// and scheduled `Context Noise`).
+#[derive(Debug, Clone, PartialEq)]
 pub struct SequentialWarmupConfig {
     /// First `sequential_steps` steps sampled window-by-window before joint finish (`0` = all steps joint).
     pub sequential_steps: usize,
     /// Primary-stream latent frames at the end of the previous window held fixed (`denoise_mask = 0`)
     /// during sequential warmup (secondary streams hold their entire overlap fixed).
     pub sequential_carry: usize,
+    /// `Geiru` Keystone global pristine anchor latent indices (e.g. `vec![0]` = Frame 0 of Window 0)
+    /// pinned across subsequent sliding/continuation windows.
+    pub keystone_indices: Vec<usize>,
+    /// `Geiru` Capstone structural tail/target anchor latent indices pinned at the tail of non-final windows.
+    pub capstone_indices: Vec<usize>,
+    /// `Geiru` Late Lock activation start percent in `[0.0, 1.0]` (`0.0` = active from step 0; `0.30` = free motion first).
+    pub late_lock_start_percent: f32,
+    /// `Geiru` Late Lock activation end percent in `[0.0, 1.0]` (default `1.0`).
+    pub late_lock_end_percent: f32,
+    /// Optional `Geiru` Context Noise scheduled `(start_aug, end_aug)` conditioning noise augmentation across steps.
+    pub context_noise_aug_range: Option<(f32, f32)>,
+}
+
+impl Default for SequentialWarmupConfig {
+    fn default() -> Self {
+        Self {
+            sequential_steps: 0,
+            sequential_carry: 0,
+            keystone_indices: Vec::new(),
+            capstone_indices: Vec::new(),
+            late_lock_start_percent: 0.0,
+            late_lock_end_percent: 1.0,
+            context_noise_aug_range: None,
+        }
+    }
+}
+
+impl SequentialWarmupConfig {
+    #[inline]
+    pub fn is_pinned_global_t(&self, ft: usize) -> bool {
+        self.keystone_indices.contains(&ft) || self.capstone_indices.contains(&ft)
+    }
+
+    #[inline]
+    pub fn is_late_lock_active(&self, step_percent: f32) -> bool {
+        step_percent + 1e-6 >= self.late_lock_start_percent
+            && step_percent <= self.late_lock_end_percent + 1e-6
+    }
+
+    #[inline]
+    pub fn eval_context_noise_aug(&self, step_percent: f32, default_aug: f32) -> f32 {
+        match self.context_noise_aug_range {
+            Some((a0, a1)) => {
+                let u = step_percent.clamp(0.0, 1.0);
+                (a0 + (a1 - a0) * u).clamp(0.0, 1.0)
+            }
+            None => default_aug,
+        }
+    }
 }
 
 /// Independently contributed window-plan layer (compose via Cartesian product over disjoint `MediaAxis` sets).
@@ -236,6 +287,7 @@ impl WindowPlanLayer {
             warmup: SequentialWarmupConfig {
                 sequential_steps,
                 sequential_carry: carry_lat,
+                ..Default::default()
             },
             retain_indices: Vec::new(),
         }
@@ -426,7 +478,7 @@ impl CompositeWindowPlan {
     pub fn warmup_config(&self) -> SequentialWarmupConfig {
         self.temporal_layer
             .as_ref()
-            .map(|(_, w, _)| *w)
+            .map(|(_, w, _)| w.clone())
             .unwrap_or_default()
     }
 
@@ -474,25 +526,79 @@ impl CompositeWindowPlan {
         let full_w = self.primary_shape.full_w;
 
         let t_specs: Vec<(Vec<usize>, Vec<usize>, usize, Vec<f32>, Vec<usize>, Vec<f32>)> =
-            if let Some((cfg, _, retain)) = &self.temporal_layer {
+            if let Some((cfg, warmup, retain)) = &self.temporal_layer {
                 let raw_t = ContextWindowScheduler::create_windows(cfg, full_t, step_idx);
+                let mut coverage = vec![0usize; full_t.max(1)];
+                for win in &raw_t {
+                    for &ft in win {
+                        if ft < coverage.len() {
+                            coverage[ft] += 1;
+                        }
+                    }
+                }
                 let ratio = if full_t > 0 {
                     (self.secondary_t_extent as f64) / (full_t as f64)
                 } else {
                     1.0
                 };
                 let sec_ov = ((cfg.context_overlap as f64) * ratio).round().max(0.0) as usize;
-                let mut v = Vec::with_capacity(raw_t.len());
-                for mut t_idx in raw_t {
+                let num_raw_wins = raw_t.len();
+                let mut v = Vec::with_capacity(num_raw_wins);
+                for (win_i, mut t_idx) in raw_t.into_iter().enumerate() {
                     if !self.family.temporal_wrappable && has_wrapped_order(&t_idx) {
                         bail!(
                             "Wrapped temporal window generated on non-wrappable family '{}'",
                             self.family.family_name
                         );
                     }
+                    let mut pinned_slot_flags = vec![false; t_idx.len()];
                     for (pos, &r_idx) in retain.iter().enumerate() {
                         if pos < t_idx.len() && r_idx < full_t {
-                            t_idx[pos] = r_idx;
+                            let old = t_idx[pos];
+                            if old == r_idx || coverage[old] > 1 {
+                                if old != r_idx {
+                                    coverage[old] -= 1;
+                                    coverage[r_idx] += 1;
+                                }
+                                t_idx[pos] = r_idx;
+                                pinned_slot_flags[pos] = true;
+                            }
+                        }
+                    }
+                    // `Geiru` Keystone (front global anchors on windows `win_i >= 1`) & Capstone
+                    // (tail structural anchors on non-final windows `win_i + 1 < num_raw_wins`):
+                    // totality-preserving (`coverage[old] > 1`) & constant-window-length (`0` CUgraph miss)!
+                    if win_i >= 1 && !warmup.keystone_indices.is_empty() {
+                        let mut slot = 0usize;
+                        for &ks in &warmup.keystone_indices {
+                            if ks < full_t && !t_idx.contains(&ks) && slot + 2 < t_idx.len() {
+                                let old = t_idx[slot];
+                                if coverage[old] > 1 {
+                                    coverage[old] -= 1;
+                                    coverage[ks] += 1;
+                                    t_idx[slot] = ks;
+                                    pinned_slot_flags[slot] = true;
+                                    slot += 1;
+                                }
+                            }
+                        }
+                    }
+                    if win_i + 1 < num_raw_wins && !warmup.capstone_indices.is_empty() {
+                        let mut back_off = 0usize;
+                        for &cs in warmup.capstone_indices.iter().rev() {
+                            if cs < full_t && !t_idx.contains(&cs) && back_off + 2 < t_idx.len() {
+                                let pos = t_idx.len() - 1 - back_off;
+                                if !pinned_slot_flags[pos] {
+                                    let old = t_idx[pos];
+                                    if coverage[old] > 1 {
+                                        coverage[old] -= 1;
+                                        coverage[cs] += 1;
+                                        t_idx[pos] = cs;
+                                        pinned_slot_flags[pos] = true;
+                                        back_off += 1;
+                                    }
+                                }
+                            }
                         }
                     }
                     let anchor = if cfg.causal_window_fix && !t_idx.is_empty() && t_idx[0] > 0 {
@@ -505,12 +611,19 @@ impl CompositeWindowPlan {
                         eval_t.push(a);
                     }
                     eval_t.extend_from_slice(&t_idx);
-                    // Wrap-seam-aware weights: wrapped windows use Pyramid/Flat cleanly across seam
-                    let tw = if has_wrapped_order(&t_idx) && cfg.fuse_method == ContextFuseKind::OverlapLinear {
+                    // Wrap-seam-aware weights: wrapped windows use Pyramid/Flat cleanly across seam;
+                    // remote pinned Keystone/Capstone conditioning slots contribute low non-zero fusion weight (`0.02`)
+                    // so Window 0 / final window dominate their native frames while every window attends to the anchor!
+                    let mut tw = if has_wrapped_order(&t_idx) && cfg.fuse_method == ContextFuseKind::OverlapLinear {
                         ContextWindowScheduler::compute_weights(ContextFuseKind::Pyramid, &t_idx, full_t, cfg.context_overlap)
                     } else {
                         ContextWindowScheduler::compute_weights(cfg.fuse_method, &t_idx, full_t, cfg.context_overlap)
                     };
+                    for (pos, &is_pin) in pinned_slot_flags.iter().enumerate() {
+                        if is_pin {
+                            tw[pos] = tw[pos].min(0.02).max(1e-3);
+                        }
+                    }
                     let (sec_idx, sec_w) = if self.secondary_t_extent > 0 {
                         let s_idx = match self.family.secondary_temporal_profile {
                             Some(ModalityIndexProfile::MiniMaxH3Chunk5Audio) => {
@@ -1294,5 +1407,57 @@ mod tests {
         let (m1_aud, _, _) = compute_core761_sequential_window_mask(&w1, own1, 2, false);
         let ma = m1_aud.unwrap();
         assert_eq!(&ma[..], &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn test_geiru_keystone_capstone_late_lock_and_context_noise() {
+        let warmup = SequentialWarmupConfig {
+            sequential_steps: 3,
+            sequential_carry: 2,
+            keystone_indices: vec![0],
+            capstone_indices: vec![21],
+            late_lock_start_percent: 0.25,
+            late_lock_end_percent: 1.0,
+            context_noise_aug_range: Some((0.80, 0.98)),
+        };
+        assert!(!warmup.is_late_lock_active(0.10));
+        assert!(warmup.is_late_lock_active(0.30));
+        assert!((warmup.eval_context_noise_aug(0.5, 1.0) - 0.89).abs() < 1e-5);
+
+        // 22 frames, context_length=12, overlap=5 -> 3 windows: [0..12], [7..19], [10..22]
+        let plan = CompositeWindowPlan::compile(
+            FamilyMediaDescriptor::minimax_h3_av(),
+            Canonical5DShape::bcthw(1, 4, 22, 2, 2),
+            120,
+            vec![WindowPlanLayer::Temporal {
+                config: ContextWindowConfig {
+                    schedule: ContextScheduleKind::StandardStatic,
+                    fuse_method: ContextFuseKind::Pyramid,
+                    context_length: 12,
+                    context_overlap: 5,
+                    context_stride: 1,
+                    closed_loop: false,
+                    causal_window_fix: false,
+                },
+                warmup,
+                retain_indices: Vec::new(),
+            }],
+        )
+        .expect("Geiru Keystone + Capstone plan must satisfy totality");
+        let wins = plan.windows_for_step(0).unwrap();
+        assert_eq!(wins.len(), 3);
+        // Window 0 (first, non-final) gets Capstone 21 at tail while keeping length 12!
+        assert_eq!(wins[0].t_indices.len(), 12);
+        assert_eq!(wins[0].t_indices[0], 0);
+        assert_eq!(*wins[0].t_indices.last().unwrap(), 21);
+        // Middle Window 1 gets BOTH Keystone 0 at front AND Capstone 21 at tail while keeping length 12!
+        assert_eq!(wins[1].t_indices.len(), 12);
+        assert_eq!(wins[1].t_indices[0], 0);
+        assert_eq!(*wins[1].t_indices.last().unwrap(), 21);
+        // Final Window 2 gets Keystone 0 at front and keeps native tail 21!
+        assert_eq!(wins[2].t_indices.len(), 12);
+        assert_eq!(wins[2].t_indices[0], 0);
+        assert_eq!(*wins[2].t_indices.last().unwrap(), 21);
+        plan.verify_totality(&wins).unwrap();
     }
 }

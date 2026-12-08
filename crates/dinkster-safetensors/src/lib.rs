@@ -180,8 +180,19 @@ impl SafetensorsFile {
             });
         }
 
-        let hdr_len = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
-        let header_offset = 8 + hdr_len;
+        let hdr_len_u64 = u64::from_le_bytes(mmap[0..8].try_into().unwrap());
+        const MAX_SAFETENSORS_HEADER_BYTES: u64 = 256 * 1024 * 1024;
+        if hdr_len_u64 > MAX_SAFETENSORS_HEADER_BYTES {
+            bail!(
+                "Safetensors header length {} exceeds 256 MiB sanity limit in {}",
+                hdr_len_u64,
+                path.display()
+            );
+        }
+        let hdr_len = hdr_len_u64 as usize;
+        let header_offset = 8usize
+            .checked_add(hdr_len)
+            .with_context(|| format!("Safetensors header offset overflow in {}", path.display()))?;
         if mmap.len() < header_offset {
             bail!("Safetensors header truncated: {}", path.display());
         }
@@ -189,7 +200,8 @@ impl SafetensorsFile {
             .with_context(|| format!("Invalid safetensors header JSON in {}", path.display()))?;
 
         let mut metadata = HashMap::new();
-        let mut tensors = HashMap::with_capacity(raw_json.len());
+        let mut tensors = HashMap::with_capacity(raw_json.len().min(65536));
+        let data_payload_len = mmap.len() - header_offset;
         for (name, val) in raw_json {
             if name == "__metadata__" {
                 if let Some(obj) = val.as_object() {
@@ -216,19 +228,50 @@ impl SafetensorsFile {
                 "I64" => DType::I32, // handled via raw bytes when reading token_ids
                 other => bail!("Unsupported safetensors dtype {other} on tensor {name}"),
             };
-            let shape: Vec<usize> = val
+            let shape_arr = val
                 .get("shape")
                 .and_then(Value::as_array)
-                .with_context(|| format!("Missing shape for {name}"))?
-                .iter()
-                .map(|x| x.as_u64().unwrap() as usize)
-                .collect();
+                .with_context(|| format!("Missing shape for {name}"))?;
+            let mut shape = Vec::with_capacity(shape_arr.len().min(16));
+            let mut numel_check = 1usize;
+            for x in shape_arr {
+                let d_u64 = x
+                    .as_u64()
+                    .with_context(|| format!("Non-unsigned-integer dim in shape for {name}"))?;
+                let d = usize::try_from(d_u64)
+                    .with_context(|| format!("Shape dim overflow for {name}"))?;
+                numel_check = numel_check
+                    .checked_mul(d)
+                    .with_context(|| format!("Shape element product overflow for {name}"))?;
+                shape.push(d);
+            }
+            let _ = numel_check;
             let offsets = val
                 .get("data_offsets")
                 .and_then(Value::as_array)
                 .with_context(|| format!("Missing data_offsets for {name}"))?;
-            let s = offsets[0].as_u64().unwrap() as usize;
-            let e = offsets[1].as_u64().unwrap() as usize;
+            if offsets.len() != 2 {
+                bail!(
+                    "Invalid data_offsets length {} (expected 2) for {name}",
+                    offsets.len()
+                );
+            }
+            let s_u64 = offsets[0]
+                .as_u64()
+                .with_context(|| format!("Invalid start offset for {name}"))?;
+            let e_u64 = offsets[1]
+                .as_u64()
+                .with_context(|| format!("Invalid end offset for {name}"))?;
+            let s = usize::try_from(s_u64)
+                .with_context(|| format!("Start offset overflow for {name}"))?;
+            let e = usize::try_from(e_u64)
+                .with_context(|| format!("End offset overflow for {name}"))?;
+            if s > e || e > data_payload_len {
+                bail!(
+                    "Safetensors tensor '{name}' data_offsets [{s}..{e}] out of bounds (payload_len={data_payload_len}) in {}",
+                    path.display()
+                );
+            }
             tensors.insert(
                 name.clone(),
                 TensorMeta {
@@ -1360,6 +1403,58 @@ mod tests {
                 QuantSpec::Float8E4M3 { .. }
             ));
         }
+    }
+
+    #[test]
+    fn test_corrupt_and_malformed_safetensors_and_gguf_headers_never_panic() {
+        let dir = std::env::temp_dir().join(format!("dk_corrupt_archive_fuzz_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let check_err = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            let res = SafetensorsFile::open(&p);
+            assert!(res.is_err(), "expected clean Err on corrupt archive {name}");
+        };
+
+        // 1. Huge u64::MAX safetensors header length (overflow probe):
+        check_err("overflow_hdr.safetensors", &[0xFF; 16]);
+        // 2. Out-of-bounds `data_offsets`:
+        let bad_off_json = br#"{"w":{"dtype":"F32","shape":[4,4],"data_offsets":[0,999999]}}"#;
+        let mut bad_st = (bad_off_json.len() as u64).to_le_bytes().to_vec();
+        bad_st.extend_from_slice(bad_off_json);
+        bad_st.extend_from_slice(&[0u8; 16]);
+        check_err("oob_offsets.safetensors", &bad_st);
+        // 3. Inverted `data_offsets` `[16, 4]`:
+        let inv_off_json = br#"{"w":{"dtype":"F32","shape":[4],"data_offsets":[16,4]}}"#;
+        let mut inv_st = (inv_off_json.len() as u64).to_le_bytes().to_vec();
+        inv_st.extend_from_slice(inv_off_json);
+        inv_st.extend_from_slice(&[0u8; 32]);
+        check_err("inverted_offsets.safetensors", &inv_st);
+        // 4. Negative / invalid shape entry:
+        let neg_shape_json = br#"{"w":{"dtype":"F32","shape":[-4,4],"data_offsets":[0,16]}}"#;
+        let mut neg_st = (neg_shape_json.len() as u64).to_le_bytes().to_vec();
+        neg_st.extend_from_slice(neg_shape_json);
+        neg_st.extend_from_slice(&[0u8; 16]);
+        check_err("neg_shape.safetensors", &neg_st);
+        // 5. GGUF with `u64::MAX` `n_kv` / `n_tensors` (capacity overflow probe):
+        let mut bad_gguf = Vec::new();
+        bad_gguf.extend_from_slice(b"GGUF");
+        bad_gguf.extend_from_slice(&3u32.to_le_bytes());
+        bad_gguf.extend_from_slice(&u64::MAX.to_le_bytes());
+        bad_gguf.extend_from_slice(&u64::MAX.to_le_bytes());
+        check_err("huge_counts.gguf", &bad_gguf);
+        // 6. Truncated GGUF mid-tensor table:
+        let mut trunc_gguf = Vec::new();
+        trunc_gguf.extend_from_slice(b"GGUF");
+        trunc_gguf.extend_from_slice(&3u32.to_le_bytes());
+        trunc_gguf.extend_from_slice(&2u64.to_le_bytes());
+        trunc_gguf.extend_from_slice(&0u64.to_le_bytes());
+        trunc_gguf.extend_from_slice(&4u64.to_le_bytes());
+        trunc_gguf.extend_from_slice(b"blk0");
+        check_err("truncated.gguf", &trunc_gguf);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

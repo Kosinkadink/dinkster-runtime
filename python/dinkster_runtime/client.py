@@ -291,6 +291,15 @@ class DaemonResponse:
     ipc_output: Any = None
     request_payload_bytes: int = 0
     response_payload_bytes: int = 0
+    progress_events: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+
+
+class DinksterCancelledError(RuntimeError):
+    """Raised when an in-flight DKSV request is aborted via `op='cancel'`."""
+
+    def __init__(self, header: dict[str, Any]) -> None:
+        self.header = header
+        super().__init__(f"Request cancelled: {header.get('error', 'DK_REQUEST_CANCELLED')}")
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -343,6 +352,8 @@ class DinksterDaemonClient:
         self,
         header: dict[str, Any],
         tensors: list[WireTensor] | dict[str, Any] | None = None,
+        *,
+        on_progress: Any | None = None,
     ) -> DaemonResponse:
         wire_list: list[WireTensor] = []
         if isinstance(tensors, dict):
@@ -390,15 +401,28 @@ class DinksterDaemonClient:
             if chunk:
                 self._sock.sendall(chunk)
 
-        resp_pre = _recv_exact(self._sock, _PREAMBLE_STRUCT.size)
-        magic, ver, resp_hdr_len, resp_pay_len = _PREAMBLE_STRUCT.unpack(resp_pre)
-        if magic != DKSV_MAGIC or ver != DKSV_VERSION:
-            raise RuntimeError(f"Invalid DKSV response frame preamble: magic={magic!r}, version={ver}")
-        resp_hdr = json.loads(_recv_exact(self._sock, resp_hdr_len).decode("utf-8"))
-        resp_pay = _recv_exact(self._sock, resp_pay_len)
+        progress_events: list[dict[str, Any]] = []
+        while True:
+            resp_pre = _recv_exact(self._sock, _PREAMBLE_STRUCT.size)
+            magic, ver, resp_hdr_len, resp_pay_len = _PREAMBLE_STRUCT.unpack(resp_pre)
+            if magic != DKSV_MAGIC or ver != DKSV_VERSION:
+                raise RuntimeError(
+                    f"Invalid DKSV response frame preamble: magic={magic!r}, version={ver}"
+                )
+            resp_hdr = json.loads(_recv_exact(self._sock, resp_hdr_len).decode("utf-8"))
+            resp_pay = _recv_exact(self._sock, resp_pay_len)
+            if resp_hdr.get("event") == "progress":
+                progress_events.append(resp_hdr)
+                if on_progress is not None:
+                    on_progress(resp_hdr)
+                continue
+            break
+
         for wt in wire_list:
             wt.release_ipc()
         if not resp_hdr.get("ok", False):
+            if resp_hdr.get("cancelled", False):
+                raise DinksterCancelledError(resp_hdr)
             raise RuntimeError(f"dinkster-serve error: {resp_hdr.get('error', 'unknown error')}")
 
         out_tensors: dict[str, WireTensor] = {}
@@ -421,7 +445,12 @@ class DinksterDaemonClient:
             streams=out_streams,
             request_payload_bytes=offset,
             response_payload_bytes=resp_pay_len,
+            progress_events=progress_events,
         )
+
+    def clone_connection(self, *, timeout: float | None = 300.0) -> "DinksterDaemonClient":
+        """Opens an independent concurrent socket connection to the same daemon cluster."""
+        return DinksterDaemonClient(self.endpoint, timeout=timeout)
 
     def ping(self) -> dict[str, Any]:
         return self.request({"op": "ping"}).header
@@ -429,8 +458,49 @@ class DinksterDaemonClient:
     def status(self) -> dict[str, Any]:
         return self.request({"op": "status"}).header
 
-    def park_all(self) -> dict[str, Any]:
-        return self.request({"op": "park_all"}).header
+    def cancel(self, request_id: str | None = None, *, cancel_all: bool = False) -> dict[str, Any]:
+        hdr: dict[str, Any] = {"op": "cancel"}
+        if cancel_all:
+            hdr["cancel_all"] = True
+        elif request_id is not None:
+            hdr["request_id"] = str(request_id)
+        else:
+            raise ValueError("cancel() requires request_id or cancel_all=True")
+        return self.request(hdr).header
+
+    def park_all(self, *, device: int | None = None) -> dict[str, Any]:
+        hdr: dict[str, Any] = {"op": "park_all"}
+        if device is not None:
+            hdr["device"] = int(device)
+        return self.request(hdr).header
+
+    def park_models(self, *, device: int | None = None) -> dict[str, Any]:
+        hdr: dict[str, Any] = {"op": "park_models"}
+        if device is not None:
+            hdr["device"] = int(device)
+        return self.request(hdr).header
+
+    def unload_models(
+        self,
+        *,
+        device: int | None = None,
+        asset_digest: str | None = None,
+    ) -> dict[str, Any]:
+        hdr: dict[str, Any] = {"op": "unload_models"}
+        if device is not None:
+            hdr["device"] = int(device)
+        if asset_digest is not None:
+            hdr["asset_digest"] = str(asset_digest)
+        return self.request(hdr).header
+
+    def set_vram_budget(self, budget_gib: float, *, device: int | None = None) -> dict[str, Any]:
+        hdr: dict[str, Any] = {"op": "set_vram_budget", "budget_gib": float(budget_gib)}
+        if device is not None:
+            hdr["device"] = int(device)
+        return self.request(hdr).header
+
+    def trim_host_cache(self) -> dict[str, Any]:
+        return self.request({"op": "trim_host_cache"}).header
 
     def evict(self) -> dict[str, Any]:
         return self.request({"op": "evict"}).header
@@ -647,20 +717,39 @@ class DinksterDaemonClient:
         ckpt_path: str | Path,
         x: Any,
         context: Any,
-        sigmas: list[float] | Any,
+        sigmas: list[float] | Any | None = None,
         *,
+        audio_x: Any | None = None,
+        tags: Any | None = None,
+        neg_tags: Any | None = None,
+        h3_refs: list[dict[str, Any]] | None = None,
+        h3_keyframes: list[dict[str, Any]] | None = None,
         neg_context: Any | None = None,
         pooled: Any | None = None,
         neg_pooled: Any | None = None,
         guidance: float | None = None,
         cfg: float = 1.0,
         sampler: str = "euler",
+        scheduler: str | None = None,
+        steps: int | None = None,
+        shift: float | None = None,
+        eta: float | None = None,
+        s_noise: float | None = None,
+        sub_stage_noise: bool | None = None,
+        denoise_mask: Any | None = None,
+        audio_denoise_mask: Any | None = None,
+        orig_clean_latent: Any | None = None,
+        differential_diffusion_softness: float | None = None,
+        device: int | None = None,
         num_gpus: int = 1,
         device_ordinals: list[int] | None = None,
         mgpu_mode: str = "auto",
         adapter_hooks: list[dict[str, Any]] | None = None,
         control_slots: list[dict[str, Any]] | None = None,
         window_layers: list[dict[str, Any]] | None = None,
+        request_id: str | None = None,
+        stream_progress: bool = False,
+        on_progress: Any | None = None,
         zero_copy_cuda_ipc: bool = False,
         ipc_output: Any | None = None,
         **extra_header: Any,
@@ -674,8 +763,28 @@ class DinksterDaemonClient:
             "num_gpus": int(num_gpus),
             "mgpu_mode": mgpu_mode,
         }
+        if device is not None:
+            hdr["device"] = int(device)
         if device_ordinals is not None:
             hdr["device_ordinals"] = [int(o) for o in device_ordinals]
+        if scheduler is not None:
+            hdr["scheduler"] = str(scheduler)
+        if steps is not None:
+            hdr["steps"] = int(steps)
+        if shift is not None:
+            hdr["shift"] = float(shift)
+        if eta is not None:
+            hdr["eta"] = float(eta)
+        if s_noise is not None:
+            hdr["s_noise"] = float(s_noise)
+        if sub_stage_noise is not None:
+            hdr["sub_stage_noise"] = bool(sub_stage_noise)
+        if differential_diffusion_softness is not None:
+            hdr["differential_diffusion_softness"] = float(differential_diffusion_softness)
+        if request_id is not None:
+            hdr["request_id"] = str(request_id)
+        if stream_progress or on_progress is not None:
+            hdr["stream_progress"] = True
         if guidance is not None:
             hdr["guidance"] = float(guidance)
         if adapter_hooks is not None:
@@ -691,10 +800,59 @@ class DinksterDaemonClient:
             return WireTensor.from_array(name, val)
 
         wire_list: list[WireTensor] = [_wrap("x", x), _wrap("context", context)]
-        if isinstance(sigmas, (list, tuple)):
-            hdr["sigmas"] = [float(s) for s in sigmas]
-        else:
-            wire_list.append(_wrap("sigmas", sigmas))
+        if sigmas is not None:
+            if isinstance(sigmas, (list, tuple)):
+                hdr["sigmas"] = [float(s) for s in sigmas]
+            else:
+                wire_list.append(_wrap("sigmas", sigmas))
+        if audio_x is not None:
+            wire_list.append(_wrap("audio_x", audio_x))
+        if tags is not None:
+            wire_list.append(WireTensor.from_array("tags", tags))
+        if neg_tags is not None:
+            wire_list.append(WireTensor.from_array("neg_tags", neg_tags))
+        if h3_refs is not None:
+            json_refs: list[dict[str, Any]] = []
+            for ri, raw_ref in enumerate(h3_refs):
+                rmeta = {
+                    k: (str(v) if isinstance(v, Path) else v)
+                    for k, v in raw_ref.items()
+                    if k not in ("video", "audio")
+                }
+                if raw_ref.get("video") is not None:
+                    v_nm = f"ref_{ri}_video"
+                    wire_list.append(_wrap(v_nm, raw_ref["video"]))
+                    rmeta["video_tensor"] = v_nm
+                if raw_ref.get("audio") is not None:
+                    a_nm = f"ref_{ri}_audio"
+                    wire_list.append(_wrap(a_nm, raw_ref["audio"]))
+                    rmeta["audio_tensor"] = a_nm
+                json_refs.append(rmeta)
+            hdr["h3_refs"] = json_refs
+        if h3_keyframes is not None:
+            json_kfs: list[dict[str, Any]] = []
+            for ki, raw_kf in enumerate(h3_keyframes):
+                kmeta = {
+                    k: (str(v) if isinstance(v, Path) else v)
+                    for k, v in raw_kf.items()
+                    if k not in ("video", "audio")
+                }
+                if raw_kf.get("video") is not None:
+                    v_nm = f"keyframe_{ki}_video"
+                    wire_list.append(_wrap(v_nm, raw_kf["video"]))
+                    kmeta["video_tensor"] = v_nm
+                if raw_kf.get("audio") is not None:
+                    a_nm = f"keyframe_{ki}_audio"
+                    wire_list.append(_wrap(a_nm, raw_kf["audio"]))
+                    kmeta["audio_tensor"] = a_nm
+                json_kfs.append(kmeta)
+            hdr["h3_keyframes"] = json_kfs
+        if denoise_mask is not None:
+            wire_list.append(_wrap("denoise_mask", denoise_mask))
+        if audio_denoise_mask is not None:
+            wire_list.append(_wrap("audio_denoise_mask", audio_denoise_mask))
+        if orig_clean_latent is not None:
+            wire_list.append(_wrap("orig_clean_latent", orig_clean_latent))
         if neg_context is not None:
             wire_list.append(_wrap("neg_context", neg_context))
         if pooled is not None:
@@ -714,7 +872,7 @@ class DinksterDaemonClient:
             wire_list.append(WireTensor.from_cuda_ipc("ipc_output", out_tensor, sync_stream=False))
 
         hdr.update(extra_header)
-        resp = self.request(hdr, wire_list)
+        resp = self.request(hdr, wire_list, on_progress=on_progress)
         resp.ipc_output = out_tensor
         return resp
 
@@ -787,12 +945,14 @@ class DinksterDaemonProcess:
         self,
         *,
         budget_gib: float = 24.0,
+        devices: str | None = None,
         use_tcp: bool = False,
         cli_bin: str | Path | None = None,
         startup_timeout_s: float = 10.0,
     ) -> None:
         _auto_configure_cublaslt_env()
         self.budget_gib = budget_gib
+        self.devices = devices
         self.use_tcp = use_tcp or (sys.platform == "win32")
         self.cli_bin = Path(cli_bin) if cli_bin is not None else find_dinkster_cli_binary()
         self.startup_timeout_s = startup_timeout_s
@@ -815,6 +975,8 @@ class DinksterDaemonProcess:
             "--ready-file",
             str(ready_file),
         ]
+        if self.devices is not None:
+            cmd.extend(["--devices", str(self.devices)])
         if self.use_tcp:
             cmd.extend(["--bind", "127.0.0.1:0"])
         else:
@@ -847,7 +1009,7 @@ class DinksterDaemonProcess:
         self.stop()
         raise TimeoutError(f"dinkster-cli serve did not become ready within {self.startup_timeout_s}s")
 
-    def stop(self) -> None:
+    def stop(self, *, dump_stderr: bool = False) -> None:
         if self.client is not None:
             try:
                 self.client.shutdown()
@@ -862,6 +1024,15 @@ class DinksterDaemonProcess:
                 self.proc.kill()
                 self.proc.wait(timeout=2.0)
             if self.proc.stderr is not None:
+                if dump_stderr:
+                    try:
+                        err_txt = self.proc.stderr.read().decode("utf-8", errors="replace").strip()
+                        if err_txt:
+                            import sys as _sys
+
+                            print(f"[dinkster-serve stderr]\n{err_txt}", file=_sys.stderr)
+                    except Exception:
+                        pass
                 self.proc.stderr.close()
             self.proc = None
         if self._tmpdir is not None:
@@ -872,12 +1043,13 @@ class DinksterDaemonProcess:
         return self.start()
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.stop()
+        self.stop(dump_stderr=exc is not None)
 
 
 def spawn_dinkster_daemon(
     *,
     budget_gib: float = 24.0,
+    devices: str | None = None,
     use_tcp: bool = False,
     cli_bin: str | Path | None = None,
     startup_timeout_s: float = 10.0,
@@ -885,6 +1057,7 @@ def spawn_dinkster_daemon(
     """Creates a managed `DinksterDaemonProcess` context manager (`with spawn_dinkster_daemon(...) as client:`)."""
     return DinksterDaemonProcess(
         budget_gib=budget_gib,
+        devices=devices,
         use_tcp=use_tcp,
         cli_bin=cli_bin,
         startup_timeout_s=startup_timeout_s,

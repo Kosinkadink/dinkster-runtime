@@ -13,12 +13,15 @@
 
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use dinkster_hal::{ComputeBackend, CudaBackend, CudaIpcScope, DType, VmmAllocation};
+use dinkster_hal::{
+    is_cancelled_error, CancelScope, CancelToken, ComputeBackend, CudaBackend, CudaIpcScope, DType,
+    VmmAllocation,
+};
 use dinkster_models::{
     autoencoder_kl::AutoencoderKlEngine,
     dit_control::MiniMaxH3FunControlEngine,
     flux::FluxEngine,
-    minimax_h3::{H3Conditioning, MiniMaxH3ControlHook, MiniMaxH3Model},
+    minimax_h3::{H3Conditioning, H3Keyframe, H3RefBlock, H3RefKind, MiniMaxH3ControlHook, MiniMaxH3Model},
     minimax_video_vae::decode_minimax_image_vae,
     nextdit::NextDiTEngine,
     qwen3_vl::{MiniMaxTokenizer, Qwen3VlEncoder, Qwen3VlPrefixCache},
@@ -26,9 +29,10 @@ use dinkster_models::{
     text_encoders::{ClipTextEngine, ClipTokenizer, T5EncoderEngine, T5FastTokenizer},
     unet::ConvUNetEngine,
     unified::{
-        load_any_diffusion_model, sample_diffusion_model_f32, ControlSlotSpec,
-        DiffusionConditioning, DiffusionFamilyKind, DiffusionModel, DiffusionTensorShape,
-        UniversalMultiGpuEngine,
+        load_any_diffusion_model_from_archive, sample_diffusion_gang_borrowed_f32,
+        sample_diffusion_model_dual_f32, ControlSlotSpec, DiffusionConditioning,
+        DiffusionFamilyKind, DiffusionModel, DiffusionTensorShape, H3UnifiedCondExt,
+        Ltx2UnifiedCondExt, UniversalMultiGpuEngine,
     },
     vision_encoders::{mask_volume_from_opt, VisionEncoderEngine},
     wan::WanEngine,
@@ -47,18 +51,23 @@ use dinkster_nn::{
     },
     window_plan::{SequentialWarmupConfig, WindowPlanLayer},
 };
-use dinkster_samplers::{multigpu::MultiGpuDiffusionMode, SamplerKind};
+use dinkster_safetensors::SafetensorsFile;
+use dinkster_samplers::{
+    multigpu::MultiGpuDiffusionMode, CFGGuider, DifferentialDiffusionConfig, SamplerKind,
+    SamplerProgressEvent, SchedulerKind, SdeOptions,
+};
 use half::{bf16, f16};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Instant, UNIX_EPOCH};
 
 pub const DKSV_MAGIC: [u8; 4] = *b"DKSV";
@@ -76,9 +85,12 @@ pub struct ServeArgs {
     /// TCP `host:port` address to listen on (e.g. `127.0.0.1:17890` or `127.0.0.1:0`).
     #[arg(long)]
     pub bind: Option<String>,
-    /// Hard GPU VMM budget in GiB managed by the daemon's `CudaBackend`.
+    /// Hard GPU VMM budget in GiB managed per GPU `CudaBackend`.
     #[arg(long, default_value_t = 24.0)]
     pub budget_gib: f64,
+    /// Optional comma-separated list of allowed CUDA device ordinals (e.g. `0,1` or `1,2` or `auto`).
+    #[arg(long)]
+    pub devices: Option<String>,
     /// Optional path to atomically write JSON readiness metadata once the socket is bound.
     #[arg(long)]
     pub ready_file: Option<PathBuf>,
@@ -371,8 +383,10 @@ fn parse_adapter_hooks_json(val: &Value) -> Result<Vec<AdapterHookSpec>> {
     for item in arr {
         let p = item
             .get("path")
+            .or_else(|| item.get("lora_path"))
+            .or_else(|| item.get("ckpt_path"))
             .and_then(|v| v.as_str())
-            .context("Each adapter_hooks entry requires 'path'")?;
+            .context("Each adapter_hooks entry requires 'path' (or 'lora_path' / 'ckpt_path')")?;
         let strength = item
             .get("strength_model")
             .or_else(|| item.get("strength"))
@@ -828,6 +842,37 @@ fn parse_window_layers_json(val: &Value) -> Result<Vec<WindowPlanLayer>> {
                     .get("sequential_carry")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
+                let parse_usize_vec = |field: &str| -> Vec<usize> {
+                    item.get(field)
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_u64().map(|n| n as usize))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let keystone_indices = parse_usize_vec("keystone_indices");
+                let capstone_indices = parse_usize_vec("capstone_indices");
+                let retain_indices = parse_usize_vec("retain_indices");
+                let late_lock_start_percent = item
+                    .get("late_lock_start_percent")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0) as f32;
+                let late_lock_end_percent = item
+                    .get("late_lock_end_percent")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0) as f32;
+                let context_noise_aug_range = item
+                    .get("context_noise_aug_range")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| {
+                        if a.len() == 2 {
+                            Some((a[0].as_f64()? as f32, a[1].as_f64()? as f32))
+                        } else {
+                            None
+                        }
+                    });
                 out.push(WindowPlanLayer::Temporal {
                     config: ContextWindowConfig {
                         schedule,
@@ -841,8 +886,13 @@ fn parse_window_layers_json(val: &Value) -> Result<Vec<WindowPlanLayer>> {
                     warmup: SequentialWarmupConfig {
                         sequential_steps,
                         sequential_carry,
+                        keystone_indices,
+                        capstone_indices,
+                        late_lock_start_percent,
+                        late_lock_end_percent,
+                        context_noise_aug_range,
                     },
-                    retain_indices: Vec::new(),
+                    retain_indices,
                 });
             }
             other => bail!("Unsupported window_layers entry kind '{other}'"),
@@ -852,15 +902,8 @@ fn parse_window_layers_json(val: &Value) -> Result<Vec<WindowPlanLayer>> {
 }
 
 fn parse_sampler_kind_str(s: &str) -> Result<SamplerKind> {
-    match s.to_ascii_lowercase().as_str() {
-        "euler" => Ok(SamplerKind::Euler),
-        "heun" => Ok(SamplerKind::Heun),
-        "res_multistep" | "res-multistep" => Ok(SamplerKind::ResMultistep),
-        "dpmpp_2m" | "dpm++_2m" | "dpmpp2m" => Ok(SamplerKind::Dpmpp2m),
-        other => bail!(
-            "Unsupported sampler '{other}' (expected euler, heun, res_multistep, or dpmpp_2m)"
-        ),
-    }
+    let norm = s.trim().replace('-', "_");
+    SamplerKind::from_name(&norm)
 }
 
 fn parse_mgpu_mode_str(s: &str) -> Result<MultiGpuDiffusionMode> {
@@ -869,6 +912,24 @@ fn parse_mgpu_mode_str(s: &str) -> Result<MultiGpuDiffusionMode> {
         "guidance" | "cfg" => Ok(MultiGpuDiffusionMode::Guidance),
         "window" | "multidiffusion" | "context_windows" => Ok(MultiGpuDiffusionMode::Window),
         other => bail!("Unsupported mgpu_mode '{other}' (expected auto, guidance, or window)"),
+    }
+}
+
+fn parse_attn_cfg(req: &Value) -> AttentionConfig {
+    let dense_str = req
+        .get("attn_mode")
+        .or_else(|| req.get("attention_mode"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("flash_bf16");
+    let dense = match dense_str.to_ascii_lowercase().as_str() {
+        "comfy_kitchen_int8" | "ck_int8" | "int8" | "sage_int8" => {
+            DenseAttentionKind::ComfyKitchenInt8
+        }
+        _ => DenseAttentionKind::FlashBf16,
+    };
+    AttentionConfig {
+        dense,
+        sol_sparse: None,
     }
 }
 
@@ -936,6 +997,195 @@ fn build_diffusion_cond_from_view(
             .unwrap_or(1.0);
         cond = cond.with_vace(vc_f32, vs);
     }
+
+    // Optional `MiniMax-H3` (`AV` + `H3-Image` + `CodecOPSD` sparse refs + keyframes) unified extension:
+    let is_neg_prefix = ctx_name.starts_with("neg_");
+    let tags_tensor_name = if is_neg_prefix { "neg_tags" } else { "tags" };
+    let has_h3_fields = req.get("h3").is_some()
+        || req.get("h3_refs").is_some()
+        || req.get("h3_keyframes").is_some()
+        || pview.find_desc(tags_tensor_name).is_some()
+        || pview.find_desc("ref_0_video").is_some()
+        || pview.find_desc("keyframe_0_video").is_some();
+    if has_h3_fields {
+        let mut h3_ext = H3UnifiedCondExt {
+            attn: parse_attn_cfg(req),
+            ..Default::default()
+        };
+        if let Some((_, tags_vec)) = pview.optional_i64(tags_tensor_name)? {
+            h3_ext.token_tags = Some(Arc::new(tags_vec));
+        }
+        let h3_obj = req.get("h3").unwrap_or(req);
+        if let Some(va) = h3_obj.get("visual_cond_noise_aug").and_then(|v| v.as_f64()) {
+            h3_ext.h3_cond.visual_cond_noise_aug = va as f32;
+        }
+        if let Some(aa) = h3_obj.get("audio_cond_noise_aug").and_then(|v| v.as_f64()) {
+            h3_ext.h3_cond.audio_cond_noise_aug = aa as f32;
+        }
+        if let Some(sd) = h3_obj.get("seed").and_then(|v| v.as_u64()) {
+            h3_ext.h3_cond.seed = sd;
+        }
+        if let Some((dm_sh, dm_vec)) =
+            pview.optional_f32_or_ipc("h3_denoise_mask", Some((be, ipc_scope)))?
+        {
+            if dm_sh.len() == 3 {
+                h3_ext.h3_cond.denoise_mask_h = dm_sh[1];
+                h3_ext.h3_cond.denoise_mask_w = dm_sh[2];
+                h3_ext.h3_cond.denoise_mask = Some(dm_vec);
+            }
+        }
+        if let Some((_, adm_vec)) =
+            pview.optional_f32_or_ipc("h3_audio_denoise_mask", Some((be, ipc_scope)))?
+        {
+            h3_ext.h3_cond.audio_denoise_mask = Some(adm_vec);
+        }
+        if let Some(refs_arr) = req
+            .get("h3_refs")
+            .or_else(|| h3_obj.get("refs"))
+            .and_then(|v| v.as_array())
+        {
+            for (ri, ritem) in refs_arr.iter().enumerate() {
+                let kind = H3RefKind::from_name(
+                    ritem
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("video"),
+                )?;
+                let v_name = ritem
+                    .get("video_tensor")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("ref_{ri}_video"));
+                let a_name = ritem
+                    .get("audio_tensor")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("ref_{ri}_audio"));
+                let (v_opt, lt, lh, lw) =
+                    match pview.optional_f32_or_ipc(&v_name, Some((be, ipc_scope)))? {
+                        Some((sh, vec)) => {
+                            let (t, h, w) = match sh.as_slice() {
+                                &[1, 24, t, h, w] | &[24, t, h, w, _] if sh.len() == 5 => (t, h, w),
+                                &[24, t, h, w] => (t, h, w),
+                                &[1, 24, h, w] => (1, h, w),
+                                &[24, h, w] => (1, h, w),
+                                other => bail!(
+                                    "MiniMax-H3 ref '{v_name}' expected [24, T, H, W] or [1, 24, T, H, W], got {:?}",
+                                    other
+                                ),
+                            };
+                            (Some(vec), t, h, w)
+                        }
+                        None => (None, 1, 0, 0),
+                    };
+                let (a_opt, rt) = match pview.optional_f32_or_ipc(&a_name, Some((be, ipc_scope)))? {
+                    Some((sh, vec)) => {
+                        let t = *sh.last().unwrap_or(&0);
+                        (Some(vec), t)
+                    }
+                    None => (None, 0),
+                };
+                let sparse_prune_ratio = ritem
+                    .get("sparse_prune_ratio")
+                    .or_else(|| ritem.get("codec_opsd_prune_ratio"))
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32);
+                let keep_token_indices = ritem
+                    .get("keep_token_indices")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_u64().map(|n| n as usize))
+                            .collect::<Vec<usize>>()
+                    });
+                h3_ext.h3_cond.refs.push(H3RefBlock {
+                    kind,
+                    video_latent: v_opt,
+                    latent_t: lt,
+                    latent_h: lh,
+                    latent_w: lw,
+                    audio_latent: a_opt,
+                    ref_audio_t: rt,
+                    keep_token_indices,
+                    sparse_prune_ratio,
+                });
+            }
+        }
+        if let Some(kfs_arr) = req
+            .get("h3_keyframes")
+            .or_else(|| h3_obj.get("keyframes"))
+            .and_then(|v| v.as_array())
+        {
+            for (ki, kitem) in kfs_arr.iter().enumerate() {
+                let resolved_frame_index = kitem
+                    .get("resolved_frame_index")
+                    .or_else(|| kitem.get("frame_index"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let v_name = kitem
+                    .get("video_tensor")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("keyframe_{ki}_video"));
+                let a_name = kitem
+                    .get("audio_tensor")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("keyframe_{ki}_audio"));
+                let (v_opt, vt, lh, lw) =
+                    match pview.optional_f32_or_ipc(&v_name, Some((be, ipc_scope)))? {
+                        Some((sh, vec)) => {
+                            let (t, h, w) = match sh.as_slice() {
+                                &[1, 24, t, h, w] => (t, h, w),
+                                &[24, t, h, w] => (t, h, w),
+                                &[1, 24, h, w] => (1, h, w),
+                                &[24, h, w] => (1, h, w),
+                                other => bail!(
+                                    "MiniMax-H3 keyframe '{v_name}' expected [24, T, H, W], got {:?}",
+                                    other
+                                ),
+                            };
+                            (Some(vec), t, h, w)
+                        }
+                        None => (None, 0, 0, 0),
+                    };
+                let (a_opt, rt) = match pview.optional_f32_or_ipc(&a_name, Some((be, ipc_scope)))? {
+                    Some((sh, vec)) => (Some(vec), *sh.last().unwrap_or(&0)),
+                    None => (None, 0),
+                };
+                h3_ext.h3_cond.keyframes.push(H3Keyframe {
+                    resolved_frame_index,
+                    video_latent: v_opt,
+                    vt,
+                    lat_h: lh,
+                    lat_w: lw,
+                    audio_latent: a_opt,
+                    rt,
+                });
+            }
+        }
+        cond = cond.with_h3_ext(h3_ext);
+    }
+
+    if req.get("ltx2").is_some()
+        || req.get("frame_rate").is_some()
+        || req.get("ctx_is_already_processed").is_some()
+    {
+        let lobj = req.get("ltx2").unwrap_or(req);
+        let ltx_ext = Ltx2UnifiedCondExt {
+            ctx_is_already_processed: lobj
+                .get("ctx_is_already_processed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            frame_rate: lobj
+                .get("frame_rate")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(25.0) as f32,
+            attn: parse_attn_cfg(req),
+        };
+        cond = cond.with_ltx2_ext(ltx_ext);
+    }
+
     Ok(Some(cond))
 }
 
@@ -1162,11 +1412,50 @@ struct CachedQwen3Vl {
     prefixes: VecDeque<PrefixKvEntry>,
 }
 
+#[derive(Default)]
+struct SharedArchiveRegistry {
+    archives: Mutex<BTreeMap<String, Arc<SafetensorsFile>>>,
+}
+
+impl SharedArchiveRegistry {
+    fn open_or_get(&self, path: &Path, digest: &str) -> Result<Arc<SafetensorsFile>> {
+        if let Some(found) = self.archives.lock().unwrap().get(digest).cloned() {
+            return Ok(found);
+        }
+        let opened = Arc::new(
+            SafetensorsFile::open(path)
+                .with_context(|| format!("Failed to open weight archive {}", path.display()))?,
+        );
+        let mut map = self.archives.lock().unwrap();
+        Ok(map.entry(digest.to_string()).or_insert(opened).clone())
+    }
+
+    fn remove(&self, digest: &str) -> bool {
+        self.archives.lock().unwrap().remove(digest).is_some()
+    }
+
+    fn clear(&self) -> usize {
+        let mut map = self.archives.lock().unwrap();
+        let n = map.len();
+        map.clear();
+        n
+    }
+
+    fn len(&self) -> usize {
+        self.archives.lock().unwrap().len()
+    }
+}
+
 struct DaemonState {
+    device_ordinal: usize,
     started_at: Instant,
     budget_bytes: usize,
+    soft_budget_bytes: usize,
     baseline_context_vmm_bytes: usize,
     qwen_tokenizer_override: Option<PathBuf>,
+    shared_archives: Arc<SharedArchiveRegistry>,
+    lru_clock: u64,
+    lru_ticks: BTreeMap<(String, String), u64>,
     backend: Option<Arc<CudaBackend>>,
     clip_tok: Option<ClipTokenizer>,
     t5_tok: Option<T5FastTokenizer>,
@@ -1191,12 +1480,31 @@ struct DaemonState {
 
 impl DaemonState {
     fn new(budget_gib: f64, qwen_tokenizer_override: Option<PathBuf>) -> Self {
+        Self::new_on_device(
+            0,
+            budget_gib,
+            qwen_tokenizer_override,
+            Arc::new(SharedArchiveRegistry::default()),
+        )
+    }
+
+    fn new_on_device(
+        device_ordinal: usize,
+        budget_gib: f64,
+        qwen_tokenizer_override: Option<PathBuf>,
+        shared_archives: Arc<SharedArchiveRegistry>,
+    ) -> Self {
         let budget_bytes = (budget_gib * 1024.0 * 1024.0 * 1024.0).round() as usize;
         Self {
+            device_ordinal,
             started_at: Instant::now(),
             budget_bytes,
+            soft_budget_bytes: budget_bytes,
             baseline_context_vmm_bytes: 0,
             qwen_tokenizer_override,
+            shared_archives,
+            lru_clock: 0,
+            lru_ticks: BTreeMap::new(),
             backend: None,
             clip_tok: None,
             t5_tok: None,
@@ -1222,19 +1530,26 @@ impl DaemonState {
 
     fn ensure_backend(&mut self) -> Result<Arc<CudaBackend>> {
         if let Some(ref be) = self.backend {
+            be.bind_thread();
             return Ok(Arc::clone(be));
         }
-        let be = CudaBackend::new(self.budget_bytes)?;
+        let be = CudaBackend::new_on_device(self.device_ordinal, self.budget_bytes)?;
+        be.bind_thread();
         self.baseline_context_vmm_bytes = be.allocated_vram_bytes();
         self.backend = Some(Arc::clone(&be));
         Ok(be)
     }
 
-    fn model_vmm_bytes(&self) -> usize {
+    fn allocated_vmm_bytes(&self) -> usize {
         self.backend
             .as_ref()
-            .map(|b| b.allocated_vram_bytes().saturating_sub(self.baseline_context_vmm_bytes))
+            .map(|b| b.allocated_vram_bytes())
             .unwrap_or(0)
+    }
+
+    fn model_vmm_bytes(&self) -> usize {
+        self.allocated_vmm_bytes()
+            .saturating_sub(self.baseline_context_vmm_bytes)
     }
 
     fn ensure_clip_tokenizer(&mut self) -> Result<&ClipTokenizer> {
@@ -1284,8 +1599,8 @@ impl DaemonState {
         Ok(self.minimax_tok.as_ref().unwrap())
     }
 
-    /// Parks every resident stage except `(keep_kind, keep_digest)` to 2 MiB hugepage pinned host RAM.
-    fn park_other_stages(&mut self, keep_kind: &str, keep_digest: &str) -> Result<usize> {
+    /// Unconditionally parks every resident stage except `(keep_kind, keep_digest)` to 2 MiB hugepage host RAM.
+    fn force_park_other_stages(&mut self, keep_kind: &str, keep_digest: &str) -> Result<usize> {
         let mut freed = 0usize;
         for (d, s) in self.clip_engines.iter_mut() {
             if !(keep_kind == "clip" && d == keep_digest) && !s.engine.is_parked() {
@@ -1360,8 +1675,291 @@ impl DaemonState {
         Ok(freed)
     }
 
+    fn is_stage_hot(&self, kind: &str, digest: &str) -> bool {
+        match kind {
+            "clip" => self.clip_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "t5" => self.t5_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "qwen3_vl" => self.qwen3vl_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "unet" => self.unet_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "flux" => self.flux_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "nextdit" => self.nextdit_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "qwen_image" => self.qwen_image_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "wan" => self.wan_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "minimax_h3" => self.h3_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "vae_2d" => self.vae2d_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "wan_vae" => self.wan_vae_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "vision" => self.vision_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "unified_diffusion" => self.unified_diffusion_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    fn list_hot_stages(&self) -> Vec<(String, String, u64)> {
+        let mut out = Vec::new();
+        let mut push_if_hot = |k: &str, d: &str, parked: bool| {
+            if !parked {
+                let tick = self
+                    .lru_ticks
+                    .get(&(k.to_string(), d.to_string()))
+                    .copied()
+                    .unwrap_or(0);
+                out.push((k.to_string(), d.to_string(), tick));
+            }
+        };
+        for (d, s) in &self.clip_engines { push_if_hot("clip", d, s.engine.is_parked()); }
+        for (d, s) in &self.t5_engines { push_if_hot("t5", d, s.engine.is_parked()); }
+        for (d, s) in &self.qwen3vl_engines { push_if_hot("qwen3_vl", d, s.engine.is_parked()); }
+        for (d, s) in &self.unet_engines { push_if_hot("unet", d, s.engine.is_parked()); }
+        for (d, s) in &self.flux_engines { push_if_hot("flux", d, s.engine.is_parked()); }
+        for (d, s) in &self.nextdit_engines { push_if_hot("nextdit", d, s.engine.is_parked()); }
+        for (d, s) in &self.qwen_image_engines { push_if_hot("qwen_image", d, s.engine.is_parked()); }
+        for (d, s) in &self.wan_engines { push_if_hot("wan", d, s.engine.is_parked()); }
+        for (d, s) in &self.h3_engines { push_if_hot("minimax_h3", d, s.engine.is_parked()); }
+        for (d, s) in &self.vae2d_engines { push_if_hot("vae_2d", d, s.engine.is_parked()); }
+        for (d, s) in &self.wan_vae_engines { push_if_hot("wan_vae", d, s.engine.is_parked()); }
+        for (d, s) in &self.vision_engines { push_if_hot("vision", d, s.engine.is_parked()); }
+        for (d, s) in &self.h3_fun_control_engines { push_if_hot("minimax_h3_fun_control", d, s.engine.is_parked()); }
+        for (d, s) in &self.unified_diffusion_engines { push_if_hot("unified_diffusion", d, s.engine.is_parked()); }
+        out.sort_by_key(|x| x.2);
+        out
+    }
+
+    fn park_single_stage(&mut self, kind: &str, digest: &str) -> Result<usize> {
+        match kind {
+            "clip" => if let Some(s) = self.clip_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "t5" => if let Some(s) = self.t5_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "qwen3_vl" => if let Some(s) = self.qwen3vl_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "unet" => if let Some(s) = self.unet_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "flux" => if let Some(s) = self.flux_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "nextdit" => if let Some(s) = self.nextdit_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "qwen_image" => if let Some(s) = self.qwen_image_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "wan" => if let Some(s) = self.wan_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "minimax_h3" => if let Some(s) = self.h3_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "vae_2d" => if let Some(s) = self.vae2d_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "wan_vae" => if let Some(s) = self.wan_vae_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "vision" => if let Some(s) = self.vision_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "minimax_h3_fun_control" => if let Some(s) = self.h3_fun_control_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "unified_diffusion" => if let Some(s) = self.unified_diffusion_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            _ => {}
+        }
+        Ok(0)
+    }
+
+    /// Budget-aware LRU VMM residency (`park_lru_until_fits`):
+    /// Keeps co-resident models mapped in VRAM simultaneously whenever they fit inside `soft_budget_bytes`
+    /// (`0.0 ms` multi-workflow model switching!), parking ONLY the oldest LRU idle stages to 2 MiB hugepage
+    /// mirrors when free VMM headroom is needed!
+    fn park_other_stages(&mut self, keep_kind: &str, keep_digest: &str) -> Result<usize> {
+        if keep_kind.is_empty() {
+            return self.force_park_other_stages("", "");
+        }
+        self.park_lru_for_stage(keep_kind, keep_digest, None)
+    }
+
+    fn park_lru_for_stage(
+        &mut self,
+        keep_kind: &str,
+        keep_digest: &str,
+        ckpt_path_hint: Option<&Path>,
+    ) -> Result<usize> {
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        self.lru_ticks
+            .insert((keep_kind.to_string(), keep_digest.to_string()), self.lru_clock);
+
+        let already_hot = self.is_stage_hot(keep_kind, keep_digest);
+        let mut freed = 0usize;
+        if already_hot {
+            if self.allocated_vmm_bytes() <= self.soft_budget_bytes {
+                return Ok(0);
+            }
+            for (k, d, _) in self.list_hot_stages() {
+                if k == keep_kind && d == keep_digest {
+                    continue;
+                }
+                if self.allocated_vmm_bytes() <= self.soft_budget_bytes {
+                    break;
+                }
+                freed += self.park_single_stage(&k, &d)?;
+            }
+            return Ok(freed);
+        }
+
+        let est_file_bytes = ckpt_path_hint
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len() as usize)
+            .unwrap_or(4 << 30);
+        // Reserve estimated model weight + workspace headroom within `soft_budget_bytes`:
+        let needed = est_file_bytes
+            .saturating_add(DEFAULT_HEADROOM_BYTES * 3)
+            .min(self.soft_budget_bytes);
+        for (k, d, _) in self.list_hot_stages() {
+            if k == keep_kind && d == keep_digest {
+                continue;
+            }
+            if keep_kind == "minimax_h3" && k == "minimax_h3_fun_control" {
+                continue;
+            }
+            let free_soft = self
+                .soft_budget_bytes
+                .saturating_sub(self.allocated_vmm_bytes());
+            if free_soft >= needed {
+                break;
+            }
+            freed += self.park_single_stage(&k, &d)?;
+        }
+        Ok(freed)
+    }
+
+    /// Loads or resumes `unified_diffusion_engines[digest]` using `SharedArchiveRegistry` + budget-aware LRU
+    /// residency, with automatic fallback parking if activation scratch exceeds conservative file-size estimation.
+    fn ensure_unified_diffusion_loaded(
+        &mut self,
+        canon: &Path,
+        digest: &str,
+    ) -> Result<(bool, usize)> {
+        let be = self.ensure_backend()?;
+        let mut freed = self.park_lru_for_stage("unified_diffusion", digest, Some(canon))?;
+        let cache_hit = self.unified_diffusion_engines.contains_key(digest);
+        if !cache_hit {
+            let st_arc = self.shared_archives.open_or_get(canon, digest)?;
+            let model = match load_any_diffusion_model_from_archive(&be, &st_arc) {
+                Ok(m) => m,
+                Err(_first_err) => {
+                    let extra = self.force_park_other_stages("unified_diffusion", digest)?;
+                    if extra > 0 {
+                        freed += extra;
+                        load_any_diffusion_model_from_archive(&be, &st_arc)?
+                    } else {
+                        return Err(_first_err);
+                    }
+                }
+            };
+            self.unified_diffusion_engines.insert(
+                digest.to_string(),
+                CachedStage {
+                    path: canon.to_path_buf(),
+                    digest: digest.to_string(),
+                    engine: model,
+                },
+            );
+        } else if self
+            .unified_diffusion_engines
+            .get(digest)
+            .map(|s| s.engine.is_parked())
+            .unwrap_or(false)
+        {
+            let resume_res = self
+                .unified_diffusion_engines
+                .get_mut(digest)
+                .unwrap()
+                .engine
+                .resume_on_gpu(DEFAULT_HEADROOM_BYTES);
+            if let Err(first_err) = resume_res {
+                let extra = self.force_park_other_stages("unified_diffusion", digest)?;
+                if extra > 0 {
+                    freed += extra;
+                    self.unified_diffusion_engines
+                        .get_mut(digest)
+                        .unwrap()
+                        .engine
+                        .resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                } else {
+                    return Err(first_err);
+                }
+            }
+        }
+        Ok((cache_hit, freed))
+    }
+
     fn park_all(&mut self) -> Result<usize> {
-        self.park_other_stages("", "")
+        self.force_park_other_stages("", "")
+    }
+
+    fn set_soft_budget_bytes(&mut self, new_soft_bytes: usize) -> Result<usize> {
+        self.soft_budget_bytes = new_soft_bytes.min(self.budget_bytes).max(64 << 20);
+        let mut freed = 0usize;
+        for (k, d, _) in self.list_hot_stages() {
+            if self.allocated_vmm_bytes() <= self.soft_budget_bytes {
+                break;
+            }
+            freed += self.park_single_stage(&k, &d)?;
+        }
+        Ok(freed)
+    }
+
+    fn unload_matching(&mut self, filter_digest: Option<&str>) -> usize {
+        let Some(dig) = filter_digest else {
+            let count = self.cached_stage_count();
+            let _ = self.park_all();
+            self.evict_all();
+            self.lru_ticks.clear();
+            return count;
+        };
+        let mut removed = 0usize;
+        if self.clip_engines.remove(dig).is_some() { removed += 1; }
+        if self.t5_engines.remove(dig).is_some() { removed += 1; }
+        if self.qwen3vl_engines.remove(dig).is_some() { removed += 1; }
+        if self.unet_engines.remove(dig).is_some() { removed += 1; }
+        if self.flux_engines.remove(dig).is_some() { removed += 1; }
+        if self.nextdit_engines.remove(dig).is_some() { removed += 1; }
+        if self.qwen_image_engines.remove(dig).is_some() { removed += 1; }
+        if self.wan_engines.remove(dig).is_some() { removed += 1; }
+        if self.h3_engines.remove(dig).is_some() { removed += 1; }
+        if self.vae2d_engines.remove(dig).is_some() { removed += 1; }
+        if self.wan_vae_engines.remove(dig).is_some() { removed += 1; }
+        if self.vision_engines.remove(dig).is_some() { removed += 1; }
+        if self.h3_fun_control_engines.remove(dig).is_some() { removed += 1; }
+        if self.unified_diffusion_engines.remove(dig).is_some() { removed += 1; }
+        self.h3_refined_text_cache.retain(|(d, _), _| d != dig);
+        self.lru_ticks.retain(|(_, d), _| d != dig);
+        removed
+    }
+
+    fn cached_stage_count(&self) -> usize {
+        self.clip_engines.len()
+            + self.t5_engines.len()
+            + self.qwen3vl_engines.len()
+            + self.unet_engines.len()
+            + self.flux_engines.len()
+            + self.nextdit_engines.len()
+            + self.qwen_image_engines.len()
+            + self.wan_engines.len()
+            + self.h3_engines.len()
+            + self.vae2d_engines.len()
+            + self.wan_vae_engines.len()
+            + self.vision_engines.len()
+            + self.h3_fun_control_engines.len()
+            + self.unified_diffusion_engines.len()
+            + self.mgpu_diffusion_engines.len()
+    }
+
+    fn affinity_snapshot(&self) -> (BTreeSet<String>, BTreeSet<String>, usize) {
+        let mut hot = BTreeSet::new();
+        let mut parked = BTreeSet::new();
+        let mut record = |d: &String, is_p: bool| {
+            if is_p {
+                parked.insert(d.clone());
+            } else {
+                hot.insert(d.clone());
+            }
+        };
+        for (d, s) in &self.clip_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.t5_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.qwen3vl_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.unet_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.flux_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.nextdit_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.qwen_image_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.wan_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.h3_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.vae2d_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.wan_vae_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.vision_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.unified_diffusion_engines { record(d, s.engine.is_parked()); }
+        let free_soft = self
+            .soft_budget_bytes
+            .saturating_sub(self.allocated_vmm_bytes());
+        (hot, parked, free_soft)
     }
 
     fn evict_all(&mut self) {
@@ -1509,11 +2107,13 @@ impl DaemonState {
 
         json!({
             "ok": true,
+            "device_ordinal": self.device_ordinal,
             "protocol_version": DKSV_VERSION,
             "pid": std::process::id(),
             "uptime_ms": self.started_at.elapsed().as_secs_f64() * 1000.0,
             "cuda_initialized": cuda_init,
             "budget_bytes": self.budget_bytes,
+            "soft_budget_bytes": self.soft_budget_bytes,
             "baseline_context_vmm_bytes": self.baseline_context_vmm_bytes,
             "allocated_vmm_bytes": alloc_vmm,
             "model_allocated_vmm_bytes": self.model_vmm_bytes(),
@@ -2520,6 +3120,16 @@ impl DaemonState {
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.5) as f32;
 
+                let has_ctrl_req = req
+                    .get("control_slots")
+                    .and_then(|v| v.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false);
+                let h3_headroom = if has_ctrl_req {
+                    (2816 << 20).min(self.budget_bytes / 4)
+                } else {
+                    DEFAULT_HEADROOM_BYTES
+                };
                 let cache_hit = self.h3_engines.contains_key(&digest);
                 if !cache_hit {
                     let est_s = text_len + vid_t * (lat_h / 2).max(1) * (lat_w / 2).max(1) + aud_t + 256;
@@ -2533,7 +3143,7 @@ impl DaemonState {
                         4,
                         &attn_cfg,
                         None,
-                        DEFAULT_HEADROOM_BYTES,
+                        h3_headroom,
                     )?;
                     self.h3_engines.insert(
                         digest.clone(),
@@ -2545,7 +3155,7 @@ impl DaemonState {
                     );
                 } else if let Some(st) = self.h3_engines.get_mut(&digest) {
                     if st.engine.is_parked() {
-                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                        st.engine.resume_on_gpu(h3_headroom)?;
                     }
                 }
 
@@ -2581,6 +3191,18 @@ impl DaemonState {
                             .context("MiniMax-H3 Fun control_slot requires 'hint' tensor")?;
                         let (c_canon, c_dig) = compute_asset_digest(ckpt_p)?;
                         if !self.h3_fun_control_engines.contains_key(&c_dig) {
+                            let avail = be
+                                .vram_budget_bytes()
+                                .saturating_sub(be.allocated_vram_bytes());
+                            let mut parked_h3_for_ctrl = false;
+                            if avail < (2688 << 20) {
+                                if let Some(hst) = self.h3_engines.get_mut(&digest) {
+                                    if !hst.engine.is_parked() {
+                                        hst.engine.park_to_host()?;
+                                        parked_h3_for_ctrl = true;
+                                    }
+                                }
+                            }
                             let fc_eng = MiniMaxH3FunControlEngine::load(&be, &c_canon)?;
                             self.h3_fun_control_engines.insert(
                                 c_dig.clone(),
@@ -2590,9 +3212,31 @@ impl DaemonState {
                                     engine: fc_eng,
                                 },
                             );
+                            if parked_h3_for_ctrl {
+                                if let Some(hst) = self.h3_engines.get_mut(&digest) {
+                                    hst.engine.resume_on_gpu(512 << 20)?;
+                                }
+                            }
                         } else if let Some(cst) = self.h3_fun_control_engines.get_mut(&c_dig) {
                             if cst.engine.is_parked() {
+                                let avail = be
+                                    .vram_budget_bytes()
+                                    .saturating_sub(be.allocated_vram_bytes());
+                                let mut parked_h3_for_ctrl = false;
+                                if avail < (2688 << 20) {
+                                    if let Some(hst) = self.h3_engines.get_mut(&digest) {
+                                        if !hst.engine.is_parked() {
+                                            hst.engine.park_to_host()?;
+                                            parked_h3_for_ctrl = true;
+                                        }
+                                    }
+                                }
                                 cst.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                                if parked_h3_for_ctrl {
+                                    if let Some(hst) = self.h3_engines.get_mut(&digest) {
+                                        hst.engine.resume_on_gpu(512 << 20)?;
+                                    }
+                                }
                             }
                         }
                         let c_in = match spec.hint_shape.as_slice() {
@@ -2689,7 +3333,7 @@ impl DaemonState {
                 let refined_bf16 = if let Some(cached) = self.h3_refined_text_cache.get(&cache_key) {
                     cached.clone()
                 } else {
-                    let r = st.engine.refine_text_embeds(&qwen_hidden, text_len)?;
+                    let r = st.engine.refine_text_embeds_park_aware(&qwen_hidden, text_len)?;
                     if self.h3_refined_text_cache.len() >= 16 {
                         self.h3_refined_text_cache.clear();
                     }
@@ -2760,23 +3404,7 @@ impl DaemonState {
     ) -> Result<Value> {
         let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
         let be = self.ensure_backend()?;
-        let freed = self.park_other_stages("unified_diffusion", &digest)?;
-        let cache_hit = self.unified_diffusion_engines.contains_key(&digest);
-        if !cache_hit {
-            let model = load_any_diffusion_model(&be, &canon)?;
-            self.unified_diffusion_engines.insert(
-                digest.clone(),
-                CachedStage {
-                    path: canon.clone(),
-                    digest: digest.clone(),
-                    engine: model,
-                },
-            );
-        } else if let Some(st) = self.unified_diffusion_engines.get_mut(&digest) {
-            if st.engine.is_parked() {
-                st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
-            }
-        }
+        let (cache_hit, freed) = self.ensure_unified_diffusion_loaded(&canon, &digest)?;
 
         let mut ipc_scope = CudaIpcScope::new(&be);
         let mut cond = build_diffusion_cond_from_view(
@@ -3036,13 +3664,25 @@ impl DaemonState {
     }
 
     /// Model-agnostic multi-step sampling (`op = "diffusion_sample"`) across 1 GPU (`CFGGuider`)
-    /// or `2..=8` GPUs (`UniversalMultiGpuEngine` in `auto`, `guidance`, or `window` mode).
+    /// or `2..=8` GPUs (`UniversalMultiGpuEngine` / `DaemonCluster` gang scheduler in `auto`, `guidance`, or `window` mode).
     fn handle_diffusion_sample(
         &mut self,
         req: &Value,
         pview: &PayloadView<'_>,
         resp_payload: &mut PayloadBuilder,
         t_req: Instant,
+    ) -> Result<Value> {
+        self.handle_diffusion_sample_with_hooks(req, pview, resp_payload, t_req, None, None)
+    }
+
+    fn handle_diffusion_sample_with_hooks(
+        &mut self,
+        req: &Value,
+        pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+        cancel_flag: Option<&AtomicBool>,
+        progress_cb: Option<&(dyn Fn(SamplerProgressEvent) -> Result<()> + Send + Sync)>,
     ) -> Result<Value> {
         let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
         let be = self.ensure_backend()?;
@@ -3075,29 +3715,24 @@ impl DaemonState {
         let input_was_5d = x_dims.len() == 5;
         let shape = DiffusionTensorShape::from_dims(&x_dims)?;
 
-        let sigmas: Vec<f32> = if let Some((_, s_vec)) =
-            pview.optional_f32_or_ipc("sigmas", Some((&be, &mut ipc_scope)))?
-        {
-            s_vec
-        } else if let Some(arr) = req.get("sigmas").and_then(|v| v.as_array()) {
-            let mut v = Vec::with_capacity(arr.len());
-            for item in arr {
-                v.push(
-                    item.as_f64()
-                        .context("Non-numeric entry in header 'sigmas'")?
-                        as f32,
-                );
-            }
-            v
+        let (aud_shape_opt, init_aud) = if pview.find_desc("audio_x").is_some() {
+            let (sh, vec) = pview.require_f32_or_ipc("audio_x", Some((&be, &mut ipc_scope)))?;
+            (Some(sh), vec)
+        } else if pview.find_desc("audio_latent").is_some() {
+            let (sh, vec) =
+                pview.require_f32_or_ipc("audio_latent", Some((&be, &mut ipc_scope)))?;
+            (Some(sh), vec)
         } else {
-            bail!("diffusion_sample requires 'sigmas' array in header or payload");
+            (None, Vec::new())
         };
+        let aud_t = parse_secondary_aud_t(req, aud_shape_opt.as_deref());
 
-        let sampler = parse_sampler_kind_str(
-            req.get("sampler")
-                .and_then(|v| v.as_str())
-                .unwrap_or("euler"),
-        )?;
+        let sigmas = resolve_request_sigmas(req, pview, &be, &mut ipc_scope)?;
+        let sampler_str = req
+            .get("sampler")
+            .and_then(|v| v.as_str())
+            .unwrap_or("euler");
+        let sampler = parse_sampler_kind_str(sampler_str)?;
         let cfg_scale = req
             .get("cfg")
             .or_else(|| req.get("cfg_scale"))
@@ -3109,29 +3744,20 @@ impl DaemonState {
             Vec::new()
         };
 
-        let device_ordinals: Option<Vec<usize>> =
-            if let Some(arr) = req.get("device_ordinals").and_then(|v| v.as_array()) {
-                let mut ords = Vec::with_capacity(arr.len());
-                for item in arr {
-                    ords.push(
-                        item.as_u64()
-                            .context("Non-integer entry in 'device_ordinals'")?
-                            as usize,
-                    );
-                }
-                Some(ords)
-            } else {
-                None
-            };
-        let num_gpus = device_ordinals
-            .as_ref()
-            .map(|o| o.len())
-            .unwrap_or_else(|| {
-                req.get("num_gpus")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(1) as usize
-            })
-            .max(1);
+        let sde_opt = parse_request_sde_options(req, sampler_str);
+        let dm_opt = pview
+            .optional_f32_or_ipc("denoise_mask", Some((&be, &mut ipc_scope)))?
+            .map(|(_, v)| v);
+        let adm_opt = pview
+            .optional_f32_or_ipc("audio_denoise_mask", Some((&be, &mut ipc_scope)))?
+            .map(|(_, v)| v);
+        let orig_clean_opt = pview
+            .optional_f32_or_ipc("orig_clean_latent", Some((&be, &mut ipc_scope)))?
+            .map(|(_, v)| v);
+        let diff_softness = req
+            .get("differential_diffusion_softness")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32);
 
         let parsed_control_slots = if let Some(cs_val) = req.get("control_slots") {
             Some(parse_control_slots_from_request(
@@ -3147,114 +3773,78 @@ impl DaemonState {
             .get("clear_control_slots")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let persist_attachments = req
+            .get("persist_attachments")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let had_req_hooks = req.get("adapter_hooks").is_some();
+        let had_req_slots = parsed_control_slots.is_some();
 
         let t_exec = Instant::now();
-        let (family, out_c, cache_hit, freed, sample_res) = if num_gpus >= 2 {
-            let freed = self.park_all()?;
-            let mgpu_mode = parse_mgpu_mode_str(
-                req.get("mgpu_mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("auto"),
-            )?;
-            let ords: Vec<usize> = device_ordinals.unwrap_or_else(|| (0..num_gpus).collect());
-            let mgpu_key = format!("{digest}:ords={:?}", ords);
-            let hit = self.mgpu_diffusion_engines.contains_key(&mgpu_key);
-            if !hit {
-                let eng =
-                    UniversalMultiGpuEngine::spawn_on_devices(&ords, self.budget_bytes, &canon)?;
-                self.mgpu_diffusion_engines.insert(
-                    mgpu_key.clone(),
-                    CachedStage {
-                        path: canon.clone(),
-                        digest: digest.clone(),
-                        engine: eng,
-                    },
-                );
-            }
-            let st = self.mgpu_diffusion_engines.get(&mgpu_key).unwrap();
-            if let Some(hooks_val) = req.get("adapter_hooks") {
-                let hooks = parse_adapter_hooks_json(hooks_val)?;
+        let (hit, freed) = self.ensure_unified_diffusion_loaded(&canon, &digest)?;
+        let st = self.unified_diffusion_engines.get_mut(&digest).unwrap();
+        if let Some(hooks_val) = req.get("adapter_hooks") {
+            let hooks = parse_adapter_hooks_json(hooks_val)?;
+            if hooks.is_empty() {
+                st.engine.clear_adapter_hooks();
+            } else {
                 st.engine.attach_adapter_hooks(hooks)?;
             }
-            if clear_cs {
-                st.engine.clear_control_slots()?;
-            }
-            if let Some(slots) = parsed_control_slots {
+        }
+        if clear_cs {
+            st.engine.clear_control_slots();
+        }
+        if let Some(slots) = parsed_control_slots {
+            if slots.is_empty() {
+                st.engine.clear_control_slots();
+            } else {
                 st.engine.attach_control_slots(slots)?;
             }
-            let res = st.engine.sample_f32(
-                mgpu_mode,
-                sampler,
-                init_x,
-                shape,
-                &sigmas,
-                &pos_cond,
-                neg_cond.as_ref(),
-                cfg_scale,
-                &window_layers,
-            )?;
-            (
-                st.engine.family_kind(),
-                st.engine.out_channels(),
-                hit,
-                freed,
-                res,
-            )
-        } else {
-            let freed = self.park_other_stages("unified_diffusion", &digest)?;
-            let hit = self.unified_diffusion_engines.contains_key(&digest);
-            if !hit {
-                let model = load_any_diffusion_model(&be, &canon)?;
-                self.unified_diffusion_engines.insert(
-                    digest.clone(),
-                    CachedStage {
-                        path: canon.clone(),
-                        digest: digest.clone(),
-                        engine: model,
-                    },
-                );
-            } else if let Some(st) = self.unified_diffusion_engines.get_mut(&digest) {
-                if st.engine.is_parked() {
-                    st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
-                }
+        }
+        let fam = st.engine.family_kind();
+        let oc = st.engine.out_channels();
+        let diff_cfg = (diff_softness.is_some() || orig_clean_opt.is_some()).then(|| {
+            DifferentialDiffusionConfig {
+                softness: diff_softness.unwrap_or(0.0),
+                orig_clean_primary: orig_clean_opt.as_deref(),
+                orig_clean_secondary: None,
             }
-            let st = self.unified_diffusion_engines.get_mut(&digest).unwrap();
-            if let Some(hooks_val) = req.get("adapter_hooks") {
-                let hooks = parse_adapter_hooks_json(hooks_val)?;
-                if hooks.is_empty() {
-                    st.engine.clear_adapter_hooks();
-                } else {
-                    st.engine.attach_adapter_hooks(hooks)?;
-                }
+        });
+        let guider = CFGGuider {
+            cfg_scale,
+            sampler,
+            denoise_mask: dm_opt.as_deref(),
+            secondary_denoise_mask: adm_opt.as_deref(),
+            sde: sde_opt,
+            differential_diffusion: diff_cfg,
+            cancel_flag,
+            progress_cb,
+            ..Default::default()
+        };
+        let sample_outcome = sample_diffusion_model_dual_f32(
+            st.engine.as_mut(),
+            &guider,
+            init_x,
+            init_aud,
+            shape,
+            aud_t,
+            &sigmas,
+            &pos_cond,
+            neg_cond.as_ref(),
+            &window_layers,
+        );
+        if !persist_attachments {
+            if had_req_hooks {
+                st.engine.clear_adapter_hooks();
             }
-            if clear_cs {
+            if had_req_slots {
                 st.engine.clear_control_slots();
             }
-            if let Some(slots) = parsed_control_slots {
-                if slots.is_empty() {
-                    st.engine.clear_control_slots();
-                } else {
-                    st.engine.attach_control_slots(slots)?;
-                }
-            }
-            let fam = st.engine.family_kind();
-            let oc = st.engine.out_channels();
-            let res = sample_diffusion_model_f32(
-                st.engine.as_mut(),
-                sampler,
-                init_x,
-                shape,
-                &sigmas,
-                &pos_cond,
-                neg_cond.as_ref(),
-                cfg_scale,
-                &window_layers,
-            )?;
-            (fam, oc, hit, freed, res)
-        };
+        }
+        let sample_res = sample_outcome?;
         let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
 
-        let out_shape = DiffusionTensorShape { c: out_c, ..shape };
+        let out_shape = DiffusionTensorShape { c: oc, ..shape };
         let out_dims = out_shape.to_vec_dims(!input_was_5d);
         let mut zero_copy_out = false;
         if let Some(odesc) = pview
@@ -3271,7 +3861,7 @@ impl DaemonState {
             }
             zero_copy_out = true;
         } else {
-            let stream_tag = if family.is_video_3d() || input_was_5d {
+            let stream_tag = if fam.is_video_3d() || input_was_5d {
                 "comfy.LATENT.video"
             } else {
                 "comfy.LATENT"
@@ -3283,16 +3873,33 @@ impl DaemonState {
                 &sample_res.final_video_latent,
             );
         }
+        if !sample_res.final_audio_latent.is_empty() {
+            let out_aud_shape = aud_shape_opt.unwrap_or_else(|| {
+                if fam == DiffusionFamilyKind::MiniMaxH3 {
+                    vec![1, 32, 2, aud_t.max(1)]
+                } else {
+                    vec![1, 8, aud_t.max(1), 16]
+                }
+            });
+            resp_payload.push_f32(
+                "audio_latent",
+                "comfy.LATENT.audio",
+                out_aud_shape,
+                &sample_res.final_audio_latent,
+            );
+        }
         drop(ipc_scope);
 
         Ok(json!({
             "ok": true,
             "op": "diffusion_sample",
-            "family": family.as_str(),
+            "family": fam.as_str(),
             "asset_digest": digest,
-            "num_gpus": num_gpus,
+            "device_ordinal": self.device_ordinal,
+            "devices_used": [self.device_ordinal],
+            "num_gpus": 1,
             "steps": sigmas.len().saturating_sub(1),
-            "engine_cache_hit": cache_hit,
+            "engine_cache_hit": hit,
             "zero_copy_cuda_ipc_out": zero_copy_out,
             "output_shape": out_dims,
             "parked_other_bytes": freed,
@@ -3653,7 +4260,7 @@ impl DaemonState {
         let _ = self.ensure_clip_tokenizer()?;
 
         // Stage 1: CLIP TextEncoder (park all other stages first!)
-        self.park_other_stages("clip", &digest)?;
+        self.force_park_other_stages("clip", &digest)?;
         if !self.clip_engines.contains_key(&digest) {
             let eng = ClipTextEngine::load(&be, &canon)?;
             self.clip_engines.insert(
@@ -3810,6 +4417,1215 @@ impl DaemonState {
     }
 }
 
+fn parse_secondary_aud_t(req: &Value, aud_shape: Option<&[usize]>) -> usize {
+    if let Some(at) = req.get("aud_t").and_then(|v| v.as_u64()) {
+        return at as usize;
+    }
+    let Some(sh) = aud_shape else {
+        return 0;
+    };
+    match sh {
+        // MiniMax-H3 `[32, 2, T]` or `[1, 32, 2, T]`:
+        &[32, 2, t] | &[1, 32, 2, t] => t,
+        // LTX-2.5 `[8, T, 16]` or `[1, 8, T, 16]`:
+        &[8, t, 16] | &[1, 8, t, 16] => t,
+        // 1D packed `[128, T]` or `[1, 128, T]` or `[64, T]`:
+        &[_, t] | &[1, _, t] => t,
+        other => *other.last().unwrap_or(&0),
+    }
+}
+
+fn resolve_request_sigmas(
+    req: &Value,
+    pview: &PayloadView<'_>,
+    be: &Arc<CudaBackend>,
+    ipc_scope: &mut CudaIpcScope,
+) -> Result<Vec<f32>> {
+    if let Some((_, s_vec)) = pview.optional_f32_or_ipc("sigmas", Some((be, ipc_scope)))? {
+        return Ok(s_vec);
+    }
+    if let Some(arr) = req.get("sigmas").and_then(|v| v.as_array()) {
+        let mut v = Vec::with_capacity(arr.len());
+        for item in arr {
+            v.push(
+                item.as_f64()
+                    .context("Non-numeric entry in header 'sigmas'")? as f32,
+            );
+        }
+        return Ok(v);
+    }
+    if req.get("scheduler").is_some() || req.get("steps").is_some() {
+        let sched_name = req
+            .get("scheduler")
+            .and_then(|v| v.as_str())
+            .unwrap_or("simple");
+        let mut sched = SchedulerKind::from_name(sched_name)?;
+        if matches!(sched, SchedulerKind::Beta { .. }) {
+            let a = req
+                .get("beta_alpha")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.6);
+            let b = req.get("beta_beta").and_then(|v| v.as_f64()).unwrap_or(0.6);
+            sched = SchedulerKind::Beta { alpha: a, beta: b };
+        }
+        let steps = req.get("steps").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+        let shift = req.get("shift").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        if let (Some(smin), Some(smax)) = (
+            req.get("sigma_min").and_then(|v| v.as_f64()),
+            req.get("sigma_max").and_then(|v| v.as_f64()),
+        ) {
+            return Ok(sched.build_edm_sigmas(steps, smin, smax));
+        }
+        return Ok(sched.build_flow_sigmas(steps, shift));
+    }
+    bail!("diffusion_sample requires 'sigmas' array or ('scheduler' / 'steps') in header or payload")
+}
+
+fn parse_request_sde_options(req: &Value, sampler_str: &str) -> Option<SdeOptions> {
+    let default_eta = SamplerKind::default_sde_eta(sampler_str);
+    let eta = req
+        .get("eta")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(default_eta);
+    let s_noise = req
+        .get("s_noise")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(1.0);
+    let seed = req.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
+    let sub_stage_noise = req
+        .get("sub_stage_noise")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if eta > 1e-7 || req.get("eta").is_some() || req.get("s_noise").is_some() || sub_stage_noise {
+        Some(SdeOptions {
+            eta,
+            s_noise,
+            seed,
+            sub_stage_noise,
+        })
+    } else {
+        None
+    }
+}
+
+fn parse_devices_arg(devices_opt: Option<&str>) -> Result<Option<Vec<usize>>> {
+    let Some(raw) = devices_opt else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let ord: usize = p
+            .parse()
+            .with_context(|| format!("Invalid device ordinal '{p}' in --devices '{raw}'"))?;
+        if !out.contains(&ord) {
+            out.push(ord);
+        }
+    }
+    if out.is_empty() {
+        bail!("--devices '{raw}' did not specify any valid device ordinals");
+    }
+    out.sort_unstable();
+    Ok(Some(out))
+}
+
+#[derive(Clone, Debug)]
+struct DeviceSlotMeta {
+    busy: bool,
+    hot_digests: BTreeSet<String>,
+    parked_digests: BTreeSet<String>,
+    free_budget_bytes: usize,
+}
+
+/// Concurrent Multi-Workflow & Multi-GPU Daemon Cluster (`DaemonCluster`):
+/// - Concurrent multi-connection `DKSV` socket dispatch (`1` OS thread per client connection).
+/// - Cache-affinity Solo (`1` GPU) & deadlock-free atomic Gang (`2..=8` GPUs) `DeviceScheduler`.
+/// - Zero-silo Multi-GPU sharing: Solo and Multi-GPU Gang workflows execute directly against
+///   each GPU's own `DaemonState::unified_diffusion_engines` cache (`0` duplicate VRAM!).
+/// - Lock-free inter-step & intra-step `CancelToken` / `CancelScope` cancellation + streaming progress frames.
+struct DaemonCluster {
+    started_at: Instant,
+    budget_gib: f64,
+    default_budget_bytes: usize,
+    qwen_tokenizer_override: Option<PathBuf>,
+    explicit_ordinals: Option<Vec<usize>>,
+    shared_archives: Arc<SharedArchiveRegistry>,
+    slots: RwLock<BTreeMap<usize, Mutex<DaemonState>>>,
+    sched: (Mutex<BTreeMap<usize, DeviceSlotMeta>>, Condvar),
+    active_requests: Mutex<BTreeMap<String, Arc<CancelToken>>>,
+    req_seq: AtomicU64,
+    shutdown_flag: AtomicBool,
+}
+
+struct ActiveRequestGuard<'c> {
+    cluster: &'c DaemonCluster,
+    req_id: String,
+}
+
+impl<'c> Drop for ActiveRequestGuard<'c> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.cluster.active_requests.lock() {
+            map.remove(&self.req_id);
+        }
+    }
+}
+
+struct ClusterLeaseGuard<'c> {
+    cluster: &'c DaemonCluster,
+    ordinals: Vec<usize>,
+}
+
+impl<'c> Drop for ClusterLeaseGuard<'c> {
+    fn drop(&mut self) {
+        self.cluster.release_ordinals(&self.ordinals);
+    }
+}
+
+impl DaemonCluster {
+    fn new(
+        budget_gib: f64,
+        qwen_tokenizer_override: Option<PathBuf>,
+        explicit_ordinals: Option<Vec<usize>>,
+    ) -> Self {
+        let default_budget_bytes = (budget_gib * 1024.0 * 1024.0 * 1024.0).round() as usize;
+        let shared_archives = Arc::new(SharedArchiveRegistry::default());
+        let mut init_slots = BTreeMap::new();
+        let mut init_meta = BTreeMap::new();
+        if let Some(ref ords) = explicit_ordinals {
+            for &ord in ords {
+                init_slots.insert(
+                    ord,
+                    Mutex::new(DaemonState::new_on_device(
+                        ord,
+                        budget_gib,
+                        qwen_tokenizer_override.clone(),
+                        Arc::clone(&shared_archives),
+                    )),
+                );
+                init_meta.insert(
+                    ord,
+                    DeviceSlotMeta {
+                        busy: false,
+                        hot_digests: BTreeSet::new(),
+                        parked_digests: BTreeSet::new(),
+                        free_budget_bytes: default_budget_bytes,
+                    },
+                );
+            }
+        }
+        Self {
+            started_at: Instant::now(),
+            budget_gib,
+            default_budget_bytes,
+            qwen_tokenizer_override,
+            explicit_ordinals,
+            shared_archives,
+            slots: RwLock::new(init_slots),
+            sched: (Mutex::new(init_meta), Condvar::new()),
+            active_requests: Mutex::new(BTreeMap::new()),
+            req_seq: AtomicU64::new(1),
+            shutdown_flag: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn is_shutdown(&self) -> bool {
+        self.shutdown_flag.load(Ordering::Acquire)
+    }
+
+    fn ensure_devices_populated(&self) -> Result<()> {
+        if !self.slots.read().unwrap().is_empty() {
+            return Ok(());
+        }
+        let mut w_slots = self.slots.write().unwrap();
+        if !w_slots.is_empty() {
+            return Ok(());
+        }
+        let ords: Vec<usize> = match &self.explicit_ordinals {
+            Some(v) => v.clone(),
+            None => {
+                let n = CudaBackend::device_count().max(1);
+                (0..n).collect()
+            }
+        };
+        let mut meta = self.sched.0.lock().unwrap();
+        for ord in ords {
+            w_slots.insert(
+                ord,
+                Mutex::new(DaemonState::new_on_device(
+                    ord,
+                    self.budget_gib,
+                    self.qwen_tokenizer_override.clone(),
+                    Arc::clone(&self.shared_archives),
+                )),
+            );
+            meta.insert(
+                ord,
+                DeviceSlotMeta {
+                    busy: false,
+                    hot_digests: BTreeSet::new(),
+                    parked_digests: BTreeSet::new(),
+                    free_budget_bytes: self.default_budget_bytes,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn eager_init_all(&self) -> Result<()> {
+        self.ensure_devices_populated()?;
+        let r_slots = self.slots.read().unwrap();
+        for slot_mtx in r_slots.values() {
+            let mut st = slot_mtx.lock().unwrap();
+            let _ = st.ensure_backend()?;
+        }
+        Ok(())
+    }
+
+    fn register_request(&self, req: &Value) -> (String, Arc<CancelToken>, ActiveRequestGuard<'_>) {
+        let req_id = req
+            .get("request_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let seq = self.req_seq.fetch_add(1, Ordering::Relaxed);
+                format!("req-{seq}")
+            });
+        let tok = CancelToken::new();
+        self.active_requests
+            .lock()
+            .unwrap()
+            .insert(req_id.clone(), Arc::clone(&tok));
+        (
+            req_id.clone(),
+            tok,
+            ActiveRequestGuard {
+                cluster: self,
+                req_id,
+            },
+        )
+    }
+
+    fn score_device_affinity(meta: &DeviceSlotMeta, target_digest: Option<&str>) -> u128 {
+        let mut score = meta.free_budget_bytes as u128;
+        if let Some(dig) = target_digest {
+            if meta.hot_digests.contains(dig) {
+                score += 1_000_000_000_000u128;
+            } else if meta.parked_digests.contains(dig) {
+                score += 500_000_000_000u128;
+            }
+        }
+        score
+    }
+
+    fn acquire_solo(
+        &self,
+        preferred_device: Option<usize>,
+        target_digest: Option<&str>,
+    ) -> Result<ClusterLeaseGuard<'_>> {
+        self.ensure_devices_populated()?;
+        let (mtx, cv) = &self.sched;
+        let mut meta_map = mtx.lock().unwrap();
+        if let Some(ord) = preferred_device {
+            if !meta_map.contains_key(&ord) {
+                bail!(
+                    "Requested device ordinal {ord} is not in allowed daemon devices {:?}",
+                    meta_map.keys().collect::<Vec<_>>()
+                );
+            }
+        }
+        loop {
+            if self.is_shutdown() {
+                bail!("Daemon is shutting down");
+            }
+            if let Some(ord) = preferred_device {
+                let entry = meta_map.get_mut(&ord).unwrap();
+                if !entry.busy {
+                    entry.busy = true;
+                    return Ok(ClusterLeaseGuard {
+                        cluster: self,
+                        ordinals: vec![ord],
+                    });
+                }
+            } else {
+                let best = meta_map
+                    .iter()
+                    .filter(|(_, m)| !m.busy)
+                    .max_by_key(|(_, m)| Self::score_device_affinity(m, target_digest))
+                    .map(|(&ord, _)| ord);
+                if let Some(ord) = best {
+                    meta_map.get_mut(&ord).unwrap().busy = true;
+                    return Ok(ClusterLeaseGuard {
+                        cluster: self,
+                        ordinals: vec![ord],
+                    });
+                }
+            }
+            meta_map = cv.wait(meta_map).unwrap();
+        }
+    }
+
+    fn acquire_gang(
+        &self,
+        explicit_ordinals: Option<&[usize]>,
+        num_gpus: usize,
+        target_digest: Option<&str>,
+    ) -> Result<ClusterLeaseGuard<'_>> {
+        self.ensure_devices_populated()?;
+        let (mtx, cv) = &self.sched;
+        let mut meta_map = mtx.lock().unwrap();
+        let req_ords: Option<Vec<usize>> = if let Some(ords) = explicit_ordinals {
+            let mut sorted = ords.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            if sorted.is_empty() {
+                bail!("Empty 'device_ordinals' array");
+            }
+            for &o in &sorted {
+                if !meta_map.contains_key(&o) {
+                    bail!(
+                        "Requested gang device ordinal {o} is not in allowed daemon devices {:?}",
+                        meta_map.keys().collect::<Vec<_>>()
+                    );
+                }
+            }
+            Some(sorted)
+        } else {
+            if num_gpus > meta_map.len() {
+                bail!(
+                    "Requested num_gpus={num_gpus}, but daemon only has {} allowed GPU(s) {:?}",
+                    meta_map.len(),
+                    meta_map.keys().collect::<Vec<_>>()
+                );
+            }
+            None
+        };
+
+        loop {
+            if self.is_shutdown() {
+                bail!("Daemon is shutting down");
+            }
+            if let Some(ref ords) = req_ords {
+                if ords.iter().all(|o| !meta_map[o].busy) {
+                    for &o in ords {
+                        meta_map.get_mut(&o).unwrap().busy = true;
+                    }
+                    return Ok(ClusterLeaseGuard {
+                        cluster: self,
+                        ordinals: ords.clone(),
+                    });
+                }
+            } else {
+                let mut idle: Vec<(usize, u128)> = meta_map
+                    .iter()
+                    .filter(|(_, m)| !m.busy)
+                    .map(|(&o, m)| (o, Self::score_device_affinity(m, target_digest)))
+                    .collect();
+                if idle.len() >= num_gpus {
+                    idle.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    let mut chosen: Vec<usize> =
+                        idle.into_iter().take(num_gpus).map(|(o, _)| o).collect();
+                    chosen.sort_unstable();
+                    for &o in &chosen {
+                        meta_map.get_mut(&o).unwrap().busy = true;
+                    }
+                    return Ok(ClusterLeaseGuard {
+                        cluster: self,
+                        ordinals: chosen,
+                    });
+                }
+            }
+            meta_map = cv.wait(meta_map).unwrap();
+        }
+    }
+
+    fn acquire_all_devices(&self) -> Result<ClusterLeaseGuard<'_>> {
+        if self.slots.read().unwrap().is_empty() {
+            return Ok(ClusterLeaseGuard {
+                cluster: self,
+                ordinals: Vec::new(),
+            });
+        }
+        let all_ords: Vec<usize> = self.slots.read().unwrap().keys().copied().collect();
+        self.acquire_gang(Some(&all_ords), all_ords.len(), None)
+    }
+
+    fn release_ordinals(&self, ordinals: &[usize]) {
+        if ordinals.is_empty() {
+            return;
+        }
+        // Snapshot updated hot/parked digests & free budget on each released slot before notifying waiters:
+        let mut updates = Vec::with_capacity(ordinals.len());
+        {
+            let r_slots = self.slots.read().unwrap();
+            for &ord in ordinals {
+                if let Some(slot_mtx) = r_slots.get(&ord) {
+                    if let Ok(st) = slot_mtx.try_lock() {
+                        updates.push((ord, st.affinity_snapshot()));
+                    }
+                }
+            }
+        }
+        let (mtx, cv) = &self.sched;
+        let mut meta_map = mtx.lock().unwrap();
+        for (ord, (hot, parked, free_b)) in updates {
+            if let Some(m) = meta_map.get_mut(&ord) {
+                m.hot_digests = hot;
+                m.parked_digests = parked;
+                m.free_budget_bytes = free_b;
+            }
+        }
+        for &ord in ordinals {
+            if let Some(m) = meta_map.get_mut(&ord) {
+                m.busy = false;
+            }
+        }
+        cv.notify_all();
+    }
+
+    fn cluster_status_json(&self) -> Value {
+        let r_slots = self.slots.read().unwrap();
+        let meta_map = self.sched.0.lock().unwrap().clone();
+        let active_reqs: Vec<String> = self
+            .active_requests
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+
+        let mut any_cuda_init = false;
+        let mut total_alloc_vmm = 0usize;
+        let mut total_model_vmm = 0usize;
+        let mut max_peak_vmm = 0usize;
+        let mut total_hw_delta = 0usize;
+        let mut total_hw_free = 0usize;
+        let mut total_prefixes = 0usize;
+        let mut all_stages = Vec::new();
+        let mut devices_arr = Vec::new();
+
+        for (&ord, slot_mtx) in r_slots.iter() {
+            let busy = meta_map.get(&ord).map(|m| m.busy).unwrap_or(false);
+            if let Ok(st) = slot_mtx.try_lock() {
+                let sj = st.status_json();
+                let ci = sj["cuda_initialized"].as_bool().unwrap_or(false);
+                any_cuda_init |= ci;
+                total_alloc_vmm += sj["allocated_vmm_bytes"].as_u64().unwrap_or(0) as usize;
+                total_model_vmm += sj["model_allocated_vmm_bytes"].as_u64().unwrap_or(0) as usize;
+                max_peak_vmm =
+                    max_peak_vmm.max(sj["peak_vmm_bytes"].as_u64().unwrap_or(0) as usize);
+                total_hw_delta += sj["hardware_vram_delta_bytes"].as_u64().unwrap_or(0) as usize;
+                total_hw_free += sj["free_hardware_vram_bytes"].as_u64().unwrap_or(0) as usize;
+                total_prefixes +=
+                    sj["qwen3vl_prefix_cache_entries"].as_u64().unwrap_or(0) as usize;
+                if let Some(arr) = sj["stages"].as_array() {
+                    for item in arr {
+                        let mut tagged = item.clone();
+                        if let Some(obj) = tagged.as_object_mut() {
+                            obj.insert("device_ordinal".to_string(), json!(ord));
+                        }
+                        all_stages.push(tagged);
+                    }
+                }
+                devices_arr.push(json!({
+                    "device_ordinal": ord,
+                    "busy": busy,
+                    "status": sj,
+                }));
+            } else {
+                let m = meta_map.get(&ord);
+                devices_arr.push(json!({
+                    "device_ordinal": ord,
+                    "busy": true,
+                    "hot_digests": m.map(|x| &x.hot_digests),
+                    "parked_digests": m.map(|x| &x.parked_digests),
+                }));
+            }
+        }
+
+        json!({
+            "ok": true,
+            "protocol_version": DKSV_VERSION,
+            "pid": std::process::id(),
+            "uptime_ms": self.started_at.elapsed().as_secs_f64() * 1000.0,
+            "cuda_initialized": any_cuda_init,
+            "budget_bytes": self.default_budget_bytes,
+            "allocated_vmm_bytes": total_alloc_vmm,
+            "model_allocated_vmm_bytes": total_model_vmm,
+            "peak_vmm_bytes": max_peak_vmm,
+            "hardware_vram_delta_bytes": total_hw_delta,
+            "free_hardware_vram_bytes": total_hw_free,
+            "shared_archive_mmaps": self.shared_archives.len(),
+            "active_requests": active_reqs,
+            "cached_stage_count": all_stages.len(),
+            "qwen3vl_prefix_cache_entries": total_prefixes,
+            "stages": all_stages,
+            "devices": devices_arr,
+        })
+    }
+
+    fn handle_cluster_request<W: Write + Send>(
+        &self,
+        req: &Value,
+        payload_bytes: &[u8],
+        stream_writer: &Mutex<&mut W>,
+    ) -> Result<(Value, PayloadBuilder, bool)> {
+        let t_req = Instant::now();
+        let op = req
+            .get("op")
+            .and_then(|v| v.as_str())
+            .context("Missing 'op' string in DKSV request header")?;
+        let mut resp_payload = PayloadBuilder::new();
+
+        match op {
+            "ping" => {
+                let any_cuda = self
+                    .slots
+                    .read()
+                    .unwrap()
+                    .values()
+                    .any(|m| m.try_lock().map(|s| s.backend.is_some()).unwrap_or(true));
+                let hdr = json!({
+                    "ok": true,
+                    "op": "ping",
+                    "protocol_version": DKSV_VERSION,
+                    "pid": std::process::id(),
+                    "uptime_ms": self.started_at.elapsed().as_secs_f64() * 1000.0,
+                    "cuda_initialized": any_cuda,
+                });
+                return Ok((hdr, resp_payload, false));
+            }
+            "status" => return Ok((self.cluster_status_json(), resp_payload, false)),
+            "cancel" => {
+                let cancel_all = req
+                    .get("cancel_all")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let map = self.active_requests.lock().unwrap();
+                let mut cancelled_ids = Vec::new();
+                if cancel_all {
+                    for (id, tok) in map.iter() {
+                        tok.cancel();
+                        cancelled_ids.push(id.clone());
+                    }
+                } else if let Some(target_id) = req.get("request_id").and_then(|v| v.as_str()) {
+                    if let Some(tok) = map.get(target_id) {
+                        tok.cancel();
+                        cancelled_ids.push(target_id.to_string());
+                    }
+                } else {
+                    bail!("op='cancel' requires 'request_id' string or 'cancel_all': true");
+                }
+                return Ok((
+                    json!({
+                        "ok": true,
+                        "op": "cancel",
+                        "cancelled_found": !cancelled_ids.is_empty(),
+                        "cancelled_request_ids": cancelled_ids,
+                    }),
+                    resp_payload,
+                    false,
+                ));
+            }
+            "trim_host_cache" => {
+                let trimmed = self.shared_archives.clear();
+                return Ok((
+                    json!({
+                        "ok": true,
+                        "op": "trim_host_cache",
+                        "trimmed_archive_mmaps": trimmed,
+                    }),
+                    resp_payload,
+                    false,
+                ));
+            }
+            "park_all" | "park_models" => {
+                let target_dev = req.get("device").and_then(|v| v.as_u64()).map(|n| n as usize);
+                let lease = match target_dev {
+                    Some(ord) => self.acquire_solo(Some(ord), None)?,
+                    None => self.acquire_all_devices()?,
+                };
+                let mut freed = 0usize;
+                let mut alloc = 0usize;
+                let mut model_alloc = 0usize;
+                {
+                    let r_slots = self.slots.read().unwrap();
+                    for &ord in &lease.ordinals {
+                        let mut st = r_slots[&ord].lock().unwrap();
+                        freed += st.park_all()?;
+                        alloc += st.allocated_vmm_bytes();
+                        model_alloc += st.model_vmm_bytes();
+                    }
+                }
+                drop(lease);
+                return Ok((
+                    json!({
+                        "ok": true,
+                        "op": op,
+                        "freed_vmm_bytes": freed,
+                        "allocated_vmm_bytes": alloc,
+                        "model_allocated_vmm_bytes": model_alloc,
+                        "elapsed_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                    }),
+                    resp_payload,
+                    false,
+                ));
+            }
+            "evict" | "unload_models" => {
+                let target_dev = req.get("device").and_then(|v| v.as_u64()).map(|n| n as usize);
+                let filter_dig = req.get("asset_digest").and_then(|v| v.as_str());
+                let lease = match target_dev {
+                    Some(ord) => self.acquire_solo(Some(ord), None)?,
+                    None => self.acquire_all_devices()?,
+                };
+                let mut unloaded_count = 0usize;
+                let mut alloc = 0usize;
+                {
+                    let r_slots = self.slots.read().unwrap();
+                    for &ord in &lease.ordinals {
+                        let mut st = r_slots[&ord].lock().unwrap();
+                        unloaded_count += st.unload_matching(filter_dig);
+                        alloc += st.allocated_vmm_bytes();
+                    }
+                }
+                if target_dev.is_none() {
+                    if let Some(dig) = filter_dig {
+                        self.shared_archives.remove(dig);
+                    } else {
+                        self.shared_archives.clear();
+                    }
+                }
+                drop(lease);
+                return Ok((
+                    json!({
+                        "ok": true,
+                        "op": op,
+                        "unloaded_stages": unloaded_count,
+                        "allocated_vmm_bytes": alloc,
+                        "elapsed_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                    }),
+                    resp_payload,
+                    false,
+                ));
+            }
+            "set_vram_budget" => {
+                let new_gib = req
+                    .get("budget_gib")
+                    .and_then(|v| v.as_f64())
+                    .context("op='set_vram_budget' requires numeric 'budget_gib'")?;
+                let new_bytes = (new_gib * 1024.0 * 1024.0 * 1024.0).round() as usize;
+                let target_dev = req.get("device").and_then(|v| v.as_u64()).map(|n| n as usize);
+                let lease = match target_dev {
+                    Some(ord) => self.acquire_solo(Some(ord), None)?,
+                    None => {
+                        self.ensure_devices_populated()?;
+                        self.acquire_all_devices()?
+                    }
+                };
+                let mut freed = 0usize;
+                let mut alloc = 0usize;
+                {
+                    let r_slots = self.slots.read().unwrap();
+                    for &ord in &lease.ordinals {
+                        let mut st = r_slots[&ord].lock().unwrap();
+                        freed += st.set_soft_budget_bytes(new_bytes)?;
+                        alloc += st.allocated_vmm_bytes();
+                    }
+                }
+                drop(lease);
+                return Ok((
+                    json!({
+                        "ok": true,
+                        "op": "set_vram_budget",
+                        "soft_budget_bytes": new_bytes,
+                        "freed_vmm_bytes": freed,
+                        "allocated_vmm_bytes": alloc,
+                        "elapsed_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                    }),
+                    resp_payload,
+                    false,
+                ));
+            }
+            "shutdown" => {
+                {
+                    let map = self.active_requests.lock().unwrap();
+                    for tok in map.values() {
+                        tok.cancel();
+                    }
+                }
+                let lease = self.acquire_all_devices()?;
+                {
+                    let r_slots = self.slots.read().unwrap();
+                    for &ord in &lease.ordinals {
+                        let mut st = r_slots[&ord].lock().unwrap();
+                        let _ = st.park_all();
+                        st.evict_all();
+                    }
+                }
+                self.shared_archives.clear();
+                self.shutdown_flag.store(true, Ordering::Release);
+                self.sched.1.notify_all();
+                drop(lease);
+                return Ok((
+                    json!({
+                        "ok": true,
+                        "op": "shutdown",
+                    }),
+                    resp_payload,
+                    true,
+                ));
+            }
+            _ => {}
+        }
+
+        let tensor_descs: Vec<WireTensorDesc> = match req.get("tensors") {
+            Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                .context("Invalid 'tensors' descriptor array in request header")?,
+            _ => Vec::new(),
+        };
+        let pview = PayloadView::new(&tensor_descs, payload_bytes)?;
+        let (req_id, cancel_token, _req_guard) = self.register_request(req);
+
+        let preferred_device = req
+            .get("device")
+            .or_else(|| req.get("device_ordinal"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize);
+        let target_digest_opt = req
+            .get("ckpt_path")
+            .and_then(|v| v.as_str())
+            .and_then(|p| compute_asset_digest(Path::new(p)).ok().map(|(_, d)| d));
+
+        if op == "diffusion_sample" {
+            let hdr = self.handle_cluster_diffusion_sample(
+                req,
+                &pview,
+                &mut resp_payload,
+                t_req,
+                &req_id,
+                &cancel_token,
+                preferred_device,
+                stream_writer,
+            )?;
+            return Ok((hdr, resp_payload, false));
+        }
+
+        // Single-GPU stage ops (`encode_text`, `encode_vision`, `forward_diffusion`, `diffusion_step`, `vae_decode`, `vae_encode`, `pipeline_prompt_to_image`):
+        let lease = self.acquire_solo(preferred_device, target_digest_opt.as_deref())?;
+        let ord = lease.ordinals[0];
+        let mut hdr = {
+            let r_slots = self.slots.read().unwrap();
+            let mut st = r_slots[&ord].lock().unwrap();
+            let be = st.ensure_backend()?;
+            let _cancel_scope = CancelScope::bind(&cancel_token, &[be]);
+            let (h, pb, _) = st.handle_request(req, payload_bytes)?;
+            resp_payload = pb;
+            h
+        };
+        if let Some(obj) = hdr.as_object_mut() {
+            obj.insert("device_ordinal".to_string(), json!(ord));
+            obj.insert("request_id".to_string(), json!(req_id));
+        }
+        Ok((hdr, resp_payload, false))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_cluster_diffusion_sample<W: Write + Send>(
+        &self,
+        req: &Value,
+        pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+        req_id: &str,
+        cancel_token: &Arc<CancelToken>,
+        preferred_device: Option<usize>,
+        stream_writer: &Mutex<&mut W>,
+    ) -> Result<Value> {
+        let (canon, digest) = DaemonState::resolve_ckpt(req, "ckpt_path")?;
+        let explicit_ords: Option<Vec<usize>> = if let Some(arr) = req
+            .get("device_ordinals")
+            .or_else(|| req.get("devices"))
+            .and_then(|v| v.as_array())
+        {
+            let mut ords = Vec::with_capacity(arr.len());
+            for item in arr {
+                ords.push(
+                    item.as_u64()
+                        .context("Non-integer entry in 'device_ordinals'")?
+                        as usize,
+                );
+            }
+            Some(ords)
+        } else {
+            None
+        };
+        let num_gpus = explicit_ords
+            .as_ref()
+            .map(|o| o.len())
+            .unwrap_or_else(|| {
+                req.get("num_gpus")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1) as usize
+            })
+            .max(1);
+
+        let stream_progress = req
+            .get("stream_progress")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let req_id_owned = req_id.to_string();
+        let progress_fn = |ev: SamplerProgressEvent| -> Result<()> {
+            if stream_progress {
+                let empty = PayloadBuilder::new();
+                let frame_hdr = json!({
+                    "ok": true,
+                    "event": "progress",
+                    "request_id": req_id_owned,
+                    "step": ev.step_idx + 1,
+                    "total_steps": ev.total_steps,
+                    "sigma": ev.sigma,
+                    "sigma_next": ev.sigma_next,
+                    "percent": ev.percent,
+                    "step_ms": ev.step_elapsed_s * 1000.0,
+                });
+                let mut w = stream_writer.lock().unwrap();
+                write_wire_frame(*w, frame_hdr, &empty)?;
+                w.flush()?;
+            }
+            Ok(())
+        };
+        let progress_cb_opt: Option<&(dyn Fn(SamplerProgressEvent) -> Result<()> + Send + Sync)> =
+            if stream_progress {
+                Some(&progress_fn)
+            } else {
+                None
+            };
+
+        if num_gpus == 1 && explicit_ords.as_ref().map(|v| v.len() <= 1).unwrap_or(true) {
+            let pref = explicit_ords
+                .as_ref()
+                .and_then(|v| v.first().copied())
+                .or(preferred_device);
+            let lease = self.acquire_solo(pref, Some(&digest))?;
+            let ord = lease.ordinals[0];
+            let r_slots = self.slots.read().unwrap();
+            let mut st = r_slots[&ord].lock().unwrap();
+            let be = st.ensure_backend()?;
+            let _cancel_scope = CancelScope::bind(cancel_token, &[be]);
+            let mut hdr = st.handle_diffusion_sample_with_hooks(
+                req,
+                pview,
+                resp_payload,
+                t_req,
+                Some(cancel_token.flag()),
+                progress_cb_opt,
+            )?;
+            if let Some(obj) = hdr.as_object_mut() {
+                obj.insert("request_id".to_string(), json!(req_id));
+            }
+            return Ok(hdr);
+        }
+
+        // Zero-Silo Multi-GPU Gang Lease (`2..=8` GPUs): drives each leased GPU's own `DaemonState`
+        // `unified_diffusion_engines[digest]` in parallel via `sample_diffusion_gang_borrowed_f32`!
+        let lease = self.acquire_gang(explicit_ords.as_deref(), num_gpus, Some(&digest))?;
+        let leased_ords = lease.ordinals.clone();
+        let r_slots = self.slots.read().unwrap();
+
+        // Lock leased slots in strictly ascending ordinal order (deadlock-free):
+        let mut guards = Vec::with_capacity(leased_ords.len());
+        for &ord in &leased_ords {
+            guards.push(r_slots[&ord].lock().unwrap());
+        }
+
+        let mut backends = Vec::with_capacity(guards.len());
+        for g in guards.iter_mut() {
+            backends.push(g.ensure_backend()?);
+        }
+        let _cancel_scope = CancelScope::bind(cancel_token, &backends);
+
+        // Pre-open shared mmap archive ONCE across all gang GPUs, then load/resume all ranks in parallel!
+        let _ = self.shared_archives.open_or_get(&canon, &digest)?;
+        let load_stats: Vec<(bool, usize)> = {
+            let state_refs: Vec<&mut DaemonState> =
+                guards.iter_mut().map(|g| &mut **g).collect();
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(state_refs.len());
+                let canon_ref = canon.as_path();
+                let dig_ref = digest.as_str();
+                for st in state_refs {
+                    handles.push(
+                        s.spawn(move || st.ensure_unified_diffusion_loaded(canon_ref, dig_ref)),
+                    );
+                }
+                let mut out = Vec::with_capacity(handles.len());
+                for h in handles {
+                    out.push(
+                        h.join()
+                            .map_err(|_| anyhow::anyhow!("Gang rank load thread panicked"))??,
+                    );
+                }
+                Ok::<_, anyhow::Error>(out)
+            })?
+        };
+        let all_cache_hit = load_stats.iter().all(|(hit, _)| *hit);
+        let total_freed: usize = load_stats.iter().map(|(_, f)| *f).sum();
+
+        let be0 = Arc::clone(&backends[0]);
+        be0.bind_thread();
+        let mut ipc_scope = CudaIpcScope::new(&be0);
+
+        let pos_cond = build_diffusion_cond_from_view(
+            req,
+            pview,
+            &be0,
+            &mut ipc_scope,
+            "context",
+            "pooled",
+        )?
+        .context("Missing required 'context' conditioning tensor in diffusion_sample")?;
+        let neg_cond = build_diffusion_cond_from_view(
+            req,
+            pview,
+            &be0,
+            &mut ipc_scope,
+            "neg_context",
+            "neg_pooled",
+        )?;
+
+        let x_name = if pview.find_desc("x").is_some() {
+            "x"
+        } else {
+            "latent"
+        };
+        let (x_dims, init_x) = pview.require_f32_or_ipc(x_name, Some((&be0, &mut ipc_scope)))?;
+        let input_was_5d = x_dims.len() == 5;
+        let shape = DiffusionTensorShape::from_dims(&x_dims)?;
+
+        let (aud_shape_opt, init_aud) = if pview.find_desc("audio_x").is_some() {
+            let (sh, vec) = pview.require_f32_or_ipc("audio_x", Some((&be0, &mut ipc_scope)))?;
+            (Some(sh), vec)
+        } else if pview.find_desc("audio_latent").is_some() {
+            let (sh, vec) =
+                pview.require_f32_or_ipc("audio_latent", Some((&be0, &mut ipc_scope)))?;
+            (Some(sh), vec)
+        } else {
+            (None, Vec::new())
+        };
+        let aud_t = parse_secondary_aud_t(req, aud_shape_opt.as_deref());
+
+        let sigmas = resolve_request_sigmas(req, pview, &be0, &mut ipc_scope)?;
+        let sampler_str = req
+            .get("sampler")
+            .and_then(|v| v.as_str())
+            .unwrap_or("euler");
+        let sampler = parse_sampler_kind_str(sampler_str)?;
+        let cfg_scale = req
+            .get("cfg")
+            .or_else(|| req.get("cfg_scale"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0) as f32;
+        let mgpu_mode = parse_mgpu_mode_str(
+            req.get("mgpu_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto"),
+        )?;
+        let window_layers = if let Some(wl) = req.get("window_layers") {
+            parse_window_layers_json(wl)?
+        } else {
+            Vec::new()
+        };
+        let sde_opt = parse_request_sde_options(req, sampler_str);
+        let dm_opt = pview
+            .optional_f32_or_ipc("denoise_mask", Some((&be0, &mut ipc_scope)))?
+            .map(|(_, v)| v);
+        let adm_opt = pview
+            .optional_f32_or_ipc("audio_denoise_mask", Some((&be0, &mut ipc_scope)))?
+            .map(|(_, v)| v);
+        let orig_clean_opt = pview
+            .optional_f32_or_ipc("orig_clean_latent", Some((&be0, &mut ipc_scope)))?
+            .map(|(_, v)| v);
+        let diff_softness = req
+            .get("differential_diffusion_softness")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32);
+
+        let parsed_hooks = match req.get("adapter_hooks") {
+            Some(hv) => Some(parse_adapter_hooks_json(hv)?),
+            None => None,
+        };
+        let parsed_control_slots = match req.get("control_slots") {
+            Some(cs_val) => Some(parse_control_slots_from_request(
+                cs_val,
+                pview,
+                &be0,
+                &mut ipc_scope,
+            )?),
+            None => None,
+        };
+        let clear_cs = req
+            .get("clear_control_slots")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let persist_attachments = req
+            .get("persist_attachments")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let had_req_hooks = parsed_hooks.is_some();
+        let had_req_slots = parsed_control_slots.is_some();
+
+        let t_exec = Instant::now();
+        let (fam, out_c, sample_res) = {
+            let mut borrowed: Vec<&mut dyn DiffusionModel> = Vec::with_capacity(guards.len());
+            for g in guards.iter_mut() {
+                let st = g.unified_diffusion_engines.get_mut(&digest).unwrap();
+                st.engine.backend().bind_thread();
+                if let Some(ref hooks) = parsed_hooks {
+                    if hooks.is_empty() {
+                        st.engine.clear_adapter_hooks();
+                    } else {
+                        st.engine.attach_adapter_hooks(hooks.clone())?;
+                    }
+                }
+                if clear_cs {
+                    st.engine.clear_control_slots();
+                }
+                if let Some(ref slots) = parsed_control_slots {
+                    if slots.is_empty() {
+                        st.engine.clear_control_slots();
+                    } else {
+                        st.engine.attach_control_slots(slots.clone())?;
+                    }
+                }
+                borrowed.push(st.engine.as_mut());
+            }
+            let fam = borrowed[0].family_kind();
+            let out_c = borrowed[0].out_channels();
+            let diff_cfg = (diff_softness.is_some() || orig_clean_opt.is_some()).then(|| {
+                DifferentialDiffusionConfig {
+                    softness: diff_softness.unwrap_or(0.0),
+                    orig_clean_primary: orig_clean_opt.as_deref(),
+                    orig_clean_secondary: None,
+                }
+            });
+            let guider = CFGGuider {
+                cfg_scale,
+                sampler,
+                denoise_mask: dm_opt.as_deref(),
+                secondary_denoise_mask: adm_opt.as_deref(),
+                sde: sde_opt,
+                differential_diffusion: diff_cfg,
+                cancel_flag: Some(cancel_token.flag()),
+                progress_cb: progress_cb_opt,
+                ..Default::default()
+            };
+            let outcome = sample_diffusion_gang_borrowed_f32(
+                &mut borrowed,
+                mgpu_mode,
+                &guider,
+                init_x,
+                init_aud,
+                shape,
+                aud_t,
+                &sigmas,
+                &pos_cond,
+                neg_cond.as_ref(),
+                &window_layers,
+            );
+            if !persist_attachments {
+                for r in borrowed.iter_mut() {
+                    r.backend().bind_thread();
+                    if had_req_hooks {
+                        r.clear_adapter_hooks();
+                    }
+                    if had_req_slots {
+                        r.clear_control_slots();
+                    }
+                }
+            }
+            (fam, out_c, outcome?)
+        };
+        let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+
+        be0.bind_thread();
+        let out_shape = DiffusionTensorShape { c: out_c, ..shape };
+        let out_dims = out_shape.to_vec_dims(!input_was_5d);
+        let mut zero_copy_out = false;
+        if let Some(odesc) = pview
+            .find_desc("ipc_output")
+            .filter(|d| d.cuda_ipc_handle_hex.is_some())
+        {
+            let raw_out = encode_f32_to_wire_bytes(&sample_res.final_video_latent, &odesc.dtype)?;
+            let out_ptr = ipc_scope.open_hex_offset_ptr(
+                odesc.cuda_ipc_handle_hex.as_ref().unwrap(),
+                odesc.ipc_offset_bytes,
+            )?;
+            unsafe {
+                be0.h2d_copy_sync(out_ptr, &raw_out)?;
+            }
+            zero_copy_out = true;
+        } else {
+            let stream_tag = if fam.is_video_3d() || input_was_5d {
+                "comfy.LATENT.video"
+            } else {
+                "comfy.LATENT"
+            };
+            resp_payload.push_f32(
+                "latent",
+                stream_tag,
+                out_dims.clone(),
+                &sample_res.final_video_latent,
+            );
+        }
+        if !sample_res.final_audio_latent.is_empty() {
+            let out_aud_shape = aud_shape_opt.unwrap_or_else(|| {
+                if fam == DiffusionFamilyKind::MiniMaxH3 {
+                    vec![1, 32, 2, aud_t.max(1)]
+                } else {
+                    vec![1, 8, aud_t.max(1), 16]
+                }
+            });
+            resp_payload.push_f32(
+                "audio_latent",
+                "comfy.LATENT.audio",
+                out_aud_shape,
+                &sample_res.final_audio_latent,
+            );
+        }
+        drop(ipc_scope);
+        let total_vmm: usize = backends.iter().map(|b| b.allocated_vram_bytes()).sum();
+
+        Ok(json!({
+            "ok": true,
+            "op": "diffusion_sample",
+            "request_id": req_id,
+            "family": fam.as_str(),
+            "asset_digest": digest,
+            "devices_used": leased_ords,
+            "num_gpus": leased_ords.len(),
+            "steps": sigmas.len().saturating_sub(1),
+            "engine_cache_hit": all_cache_hit,
+            "zero_copy_cuda_ipc_out": zero_copy_out,
+            "output_shape": out_dims,
+            "parked_other_bytes": total_freed,
+            "allocated_vmm_bytes": total_vmm,
+            "exec_ms": exec_ms,
+            "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+        }))
+    }
+}
+
+#[allow(dead_code)]
 fn serve_stream<S: Read + Write>(mut stream: S, state: &mut DaemonState) -> Result<bool> {
     while let Some((req_hdr, req_payload)) = read_wire_frame(&mut stream)? {
         match state.handle_request(&req_hdr, &req_payload) {
@@ -3820,12 +5636,58 @@ fn serve_stream<S: Read + Write>(mut stream: S, state: &mut DaemonState) -> Resu
                 }
             }
             Err(err) => {
+                let cancelled = is_cancelled_error(&err);
                 let err_hdr = json!({
                     "ok": false,
+                    "cancelled": cancelled,
                     "error": format!("{err:#}"),
                 });
                 let empty = PayloadBuilder::new();
                 write_wire_frame(&mut stream, err_hdr, &empty)?;
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn serve_stream_cluster<S: Read + Write + Send>(
+    mut stream: S,
+    cluster: &DaemonCluster,
+) -> Result<bool> {
+    loop {
+        if cluster.is_shutdown() {
+            return Ok(true);
+        }
+        let Some((req_hdr, req_payload)) = read_wire_frame(&mut stream)? else {
+            break;
+        };
+        let req_id_echo = req_hdr
+            .get("request_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let outcome = {
+            let writer_mtx = Mutex::new(&mut stream);
+            cluster.handle_cluster_request(&req_hdr, &req_payload, &writer_mtx)
+        };
+        match outcome {
+            Ok((resp_hdr, resp_payload, should_shutdown)) => {
+                write_wire_frame(&mut stream, resp_hdr, &resp_payload)?;
+                stream.flush()?;
+                if should_shutdown {
+                    return Ok(true);
+                }
+            }
+            Err(err) => {
+                let cancelled = is_cancelled_error(&err);
+                let err_hdr = json!({
+                    "ok": false,
+                    "cancelled": cancelled,
+                    "request_id": req_id_echo,
+                    "error": format!("{err:#}"),
+                });
+                let empty = PayloadBuilder::new();
+                write_wire_frame(&mut stream, err_hdr, &empty)?;
+                stream.flush()?;
             }
         }
     }
@@ -3858,9 +5720,14 @@ pub fn run_serve(args: &ServeArgs) -> Result<()> {
         bail!("Specify either --unix-socket or --bind, not both");
     }
 
-    let mut state = DaemonState::new(args.budget_gib, args.qwen_tokenizer_override_path());
+    let explicit_ords = parse_devices_arg(args.devices.as_deref())?;
+    let cluster = Arc::new(DaemonCluster::new(
+        args.budget_gib,
+        args.qwen_tokenizer_override_path(),
+        explicit_ords,
+    ));
     if args.eager_cuda_init {
-        let _ = state.ensure_backend()?;
+        cluster.eager_init_all()?;
     }
 
     if let Some(ref sock_path) = args.unix_socket {
@@ -3885,18 +5752,46 @@ pub fn run_serve(args: &ServeArgs) -> Result<()> {
             if let Some(ref rf) = args.ready_file {
                 write_ready_file_atomic(rf, &endpoint)?;
             }
-            println!("[dinkster-serve] Ready on {endpoint} (budget={:.2} GiB)", args.budget_gib);
+            println!(
+                "[dinkster-serve] Ready on {endpoint} (per-GPU budget={:.2} GiB, multi-workflow cluster)",
+                args.budget_gib
+            );
             let _ = std::io::stdout().flush();
 
+            let mut workers = Vec::new();
             for conn in listener.incoming() {
+                if cluster.is_shutdown() {
+                    break;
+                }
                 match conn {
                     Ok(stream) => {
-                        if serve_stream(stream, &mut state)? {
+                        let cl = Arc::clone(&cluster);
+                        let wake_path = sock_path.clone();
+                        workers.push(
+                            std::thread::Builder::new()
+                                .name("dksv-unix-worker".to_string())
+                                .stack_size(16 << 20)
+                                .spawn(move || match serve_stream_cluster(stream, &cl) {
+                                    Ok(true) => {
+                                        let _ = UnixStream::connect(&wake_path);
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => {
+                                        eprintln!("[dinkster-serve] Unix worker error: {e:#}");
+                                    }
+                                })?,
+                        );
+                    }
+                    Err(e) => {
+                        if cluster.is_shutdown() {
                             break;
                         }
+                        eprintln!("[dinkster-serve] Unix accept error: {e}");
                     }
-                    Err(e) => eprintln!("[dinkster-serve] Unix accept error: {e}"),
                 }
+            }
+            for h in workers {
+                let _ = h.join();
             }
             let _ = std::fs::remove_file(sock_path);
             if let Some(ref rf) = args.ready_file {
@@ -3914,19 +5809,46 @@ pub fn run_serve(args: &ServeArgs) -> Result<()> {
         if let Some(ref rf) = args.ready_file {
             write_ready_file_atomic(rf, &endpoint)?;
         }
-        println!("[dinkster-serve] Ready on {endpoint} (budget={:.2} GiB)", args.budget_gib);
+        println!(
+            "[dinkster-serve] Ready on {endpoint} (per-GPU budget={:.2} GiB, multi-workflow cluster)",
+            args.budget_gib
+        );
         let _ = std::io::stdout().flush();
 
+        let mut workers = Vec::new();
         for conn in listener.incoming() {
+            if cluster.is_shutdown() {
+                break;
+            }
             match conn {
                 Ok(stream) => {
                     let _ = stream.set_nodelay(true);
-                    if serve_stream(stream, &mut state)? {
+                    let cl = Arc::clone(&cluster);
+                    workers.push(
+                        std::thread::Builder::new()
+                            .name("dksv-tcp-worker".to_string())
+                            .stack_size(16 << 20)
+                            .spawn(move || match serve_stream_cluster(stream, &cl) {
+                                Ok(true) => {
+                                    let _ = TcpStream::connect(local_addr);
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    eprintln!("[dinkster-serve] TCP worker error: {e:#}");
+                                }
+                            })?,
+                    );
+                }
+                Err(e) => {
+                    if cluster.is_shutdown() {
                         break;
                     }
+                    eprintln!("[dinkster-serve] TCP accept error: {e}");
                 }
-                Err(e) => eprintln!("[dinkster-serve] TCP accept error: {e}"),
             }
+        }
+        for h in workers {
+            let _ = h.join();
         }
         if let Some(ref rf) = args.ready_file {
             let _ = std::fs::remove_file(rf);
@@ -4064,5 +5986,73 @@ mod tests {
         let d = view.find_desc("x").unwrap();
         assert_eq!(d.cuda_ipc_handle_hex.as_deref(), Some(ipc_hex.as_str()));
         assert_eq!(d.ipc_offset_bytes, 4096);
+    }
+
+    #[test]
+    fn test_daemon_cluster_multi_device_scheduler_affinity_and_cancel() {
+        // Pure CPU scheduler & control-plane test (does not initialize CUDA!):
+        let cluster = Arc::new(DaemonCluster::new(8.0, None, Some(vec![1, 2, 3])));
+        let st_json = cluster.cluster_status_json();
+        assert_eq!(st_json["cuda_initialized"], false);
+        assert_eq!(st_json["devices"].as_array().unwrap().len(), 3);
+
+        // Seed hot affinity for `"digest_h3"` on device 2 and `"digest_flux"` on device 3:
+        {
+            let mut meta = cluster.sched.0.lock().unwrap();
+            meta.get_mut(&2)
+                .unwrap()
+                .hot_digests
+                .insert("digest_h3".to_string());
+            meta.get_mut(&3)
+                .unwrap()
+                .hot_digests
+                .insert("digest_flux".to_string());
+        }
+
+        // 1. Solo request for `"digest_flux"` automatically routes to device 3 (hot cache affinity!):
+        let lease_flux = cluster.acquire_solo(None, Some("digest_flux")).unwrap();
+        assert_eq!(lease_flux.ordinals, vec![3]);
+
+        // 2. Simultaneously, a 2-GPU Gang request for `"digest_h3"` atomically acquires idle `[1, 2]`
+        //    without blocking on busy device 3 (Scenario 3!):
+        let lease_gang = cluster.acquire_gang(None, 2, Some("digest_h3")).unwrap();
+        assert_eq!(lease_gang.ordinals, vec![1, 2]);
+
+        // 3. Register an active request ID and cancel it over the control plane while leases are held:
+        let (rid, tok, _rg) = cluster.register_request(&json!({ "request_id": "wf-cancel-42" }));
+        assert_eq!(rid, "wf-cancel-42");
+        assert!(!tok.is_cancelled());
+        let mut sink = Vec::new();
+        let writer_mtx = Mutex::new(&mut sink);
+        let (c_resp, _, _) = cluster
+            .handle_cluster_request(
+                &json!({ "op": "cancel", "request_id": "wf-cancel-42" }),
+                &[],
+                &writer_mtx,
+            )
+            .unwrap();
+        assert_eq!(c_resp["ok"], true);
+        assert_eq!(c_resp["cancelled_found"], true);
+        assert!(tok.is_cancelled());
+
+        // Release gang lease `[1, 2]` while `[3]` stays busy, and verify a solo request for `"digest_h3"`
+        // immediately picks device 2!
+        drop(lease_gang);
+        {
+            // Re-seed meta since DaemonState wasn't backed by CUDA in this CPU-only unit test:
+            cluster
+                .sched
+                .0
+                .lock()
+                .unwrap()
+                .get_mut(&2)
+                .unwrap()
+                .hot_digests
+                .insert("digest_h3".to_string());
+        }
+        let lease_solo_h3 = cluster.acquire_solo(None, Some("digest_h3")).unwrap();
+        assert_eq!(lease_solo_h3.ordinals, vec![2]);
+        drop(lease_solo_h3);
+        drop(lease_flux);
     }
 }

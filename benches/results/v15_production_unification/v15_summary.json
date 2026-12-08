@@ -1,0 +1,115 @@
+{
+  "suite_1_unified_h3_and_ltx2": {
+    "unified_minimax_h3_fun_control_parity": {
+      "family": "minimax_h3",
+      "warm_exec_ms": 50.110824,
+      "cosine": 0.9999997615814209,
+      "max_abs": 0.0,
+      "rmse": 0.0
+    },
+    "unified_minimax_h3_av_dual_sample": {
+      "family": "minimax_h3",
+      "exec_ms": 8432.406805999999,
+      "video_std": 1.3083341121673584,
+      "audio_std": 0.8368694186210632
+    },
+    "unified_ltx25_22b_av_dual_sample": {
+      "family": "ltx2",
+      "exec_ms": 2590.6715560000002,
+      "video_std": 0.8776671886444092,
+      "audio_std": 0.8834015727043152
+    }
+  },
+  "suite_2_minimax_h3_dominance": {
+    "codec_opsd_70pct_sparse_ref2va": {
+      "ref_tokens_dense": 12288,
+      "ref_tokens_sparse_kept": 3686,
+      "dense_4step_ms": 5690.945812,
+      "sparse_4step_ms": 1295.813525,
+      "speedup_x": 4.391793805362543,
+      "cosine": 0.8137068152427673,
+      "max_abs": 2.591291904449463,
+      "rmse": 0.5995771288871765
+    },
+    "geiru_keystone_capstone_late_lock_windows": {
+      "exec_ms": 3578.138798,
+      "video_shape": [
+        1,
+        24,
+        12,
+        8,
+        8
+      ],
+      "audio_shape": [
+        1,
+        32,
+        2,
+        64
+      ]
+    }
+  },
+  "suite_3_res4lyf_and_mvex": {
+    "res4lyf_and_unipc_matrix": {
+      "res_2s_beta57": {
+        "exec_ms": 85.17563,
+        "vs_euler_cosine": 0.8450590372085571
+      },
+      "res_2m_bong_tangent": {
+        "exec_ms": 50.476056,
+        "vs_euler_cosine": 0.49526989459991455
+      },
+      "deis_2m_normal": {
+        "exec_ms": 50.354686,
+        "vs_euler_cosine": 0.9279556274414062
+      },
+      "uni_pc_beta57": {
+        "exec_ms": 50.507716,
+        "vs_euler_cosine": 0.8212080001831055
+      },
+      "res_2s_bongmath_sde": {
+        "exec_ms": 89.378814,
+        "vs_euler_cosine": 0.5522833466529846
+      }
+    },
+    "mvex_soft_differential_diffusion": {
+      "mask0_preserve_max_abs": 0.0,
+      "soft_vs_hard_interior_mae": 0.001113477861508727,
+      "streaming_progress_events_verified": 4
+    }
+  },
+  "suite_4_multiworkflow_multigpu_and_cancel": {
+    "scenario_1_single_gpu_multiworkflow_coresidency": {
+      "co_resident_hot_models_on_gpu0": 2,
+      "sd15_warm_ms": 27.35018,
+      "z_image_warm_ms": 83.416477,
+      "parked_bytes_on_switch": 0
+    },
+    "scenario_2_dual_gpu_concurrent_workflows": {
+      "sequential_sum_ms": 1480.810282,
+      "concurrent_wall_ms": 964.1751169692725,
+      "parallel_speedup_x": 1.535831257142049,
+      "cache_affinity_verified": true
+    },
+    "scenario_3_gang_to_concurrent_solo_zero_silo_reuse": {
+      "gang_2gpu_guidance_res2s_cosine": 0.9999997615814209,
+      "gang_2gpu_exec_ms": 94.713571,
+      "post_gang_concurrent_solo_devices": [
+        0,
+        1
+      ],
+      "post_gang_solo_cache_hits": [
+        true,
+        true
+      ],
+      "total_cached_instances_across_2_gpus": 2
+    },
+    "intra_step_cancel_and_lifecycle": {
+      "intra_step_cancel_unwind_ms": 53.49144898355007,
+      "post_cancel_cugraph_healthy": true,
+      "dynamic_budget_trim_freed_bytes": 12505317376,
+      "final_model_vmm_bytes": 0
+    }
+  },
+  "final_model_allocated_vmm_bytes": 0,
+  "total_wall_s": 76.95777450315654
+}

@@ -2,6 +2,7 @@
 
 from .client import (
     DaemonResponse,
+    DinksterCancelledError,
     DinksterDaemonClient,
     DinksterDaemonProcess,
     WireTensor,
@@ -40,6 +41,7 @@ __version__ = "0.1.0"
 __all__ = [
     "DaemonResponse",
     "DinksterBackend",
+    "DinksterCancelledError",
     "DinksterClipTextEngine",
     "DinksterDaemonClient",
     "DinksterDaemonProcess",

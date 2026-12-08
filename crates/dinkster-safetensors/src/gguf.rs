@@ -145,7 +145,16 @@ impl<'a> Cursor<'a> {
     }
 
     fn string(&mut self) -> Result<String> {
-        let len = self.u64()? as usize;
+        let len_u64 = self.u64()?;
+        let len = usize::try_from(len_u64).context("GGUF string length overflow")?;
+        if len > self.buf.len().saturating_sub(self.pos) {
+            bail!(
+                "GGUF string length {} exceeds remaining buffer {} at offset {}",
+                len,
+                self.buf.len().saturating_sub(self.pos),
+                self.pos
+            );
+        }
         let bytes = self.take(len)?;
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }
@@ -164,7 +173,11 @@ fn read_gguf_value_as_string(cur: &mut Cursor<'_>, vtype: u32) -> Result<Option<
         8 => Ok(Some(cur.string()?)),
         9 => {
             let elem_t = cur.u32()?;
-            let len = cur.u64()? as usize;
+            let len_u64 = cur.u64()?;
+            let len = usize::try_from(len_u64).context("GGUF array length overflow")?;
+            if len > cur.buf.len().saturating_sub(cur.pos) {
+                bail!("GGUF metadata array length {len} exceeds remaining file size");
+            }
             for _ in 0..len {
                 let _ = read_gguf_value_as_string(cur, elem_t)?;
             }
@@ -215,10 +228,26 @@ pub fn parse_gguf_mmap(path: &Path, mmap: &[u8]) -> Result<ParsedGguf> {
             path.display()
         );
     }
-    let n_tensors = cur.u64()? as usize;
-    let n_kv = cur.u64()? as usize;
+    let n_tensors_u64 = cur.u64()?;
+    let n_kv_u64 = cur.u64()?;
+    const MAX_GGUF_HEADER_ITEMS: u64 = 4_000_000;
+    if n_tensors_u64 > MAX_GGUF_HEADER_ITEMS || n_kv_u64 > MAX_GGUF_HEADER_ITEMS {
+        bail!(
+            "GGUF header counts (n_tensors={n_tensors_u64}, n_kv={n_kv_u64}) exceed sanity limit in {}",
+            path.display()
+        );
+    }
+    let n_tensors = n_tensors_u64 as usize;
+    let n_kv = n_kv_u64 as usize;
+    let rem_bytes = cur.buf.len().saturating_sub(cur.pos);
+    if n_tensors > rem_bytes || n_kv > rem_bytes {
+        bail!(
+            "Truncated GGUF header (n_tensors={n_tensors}, n_kv={n_kv}, rem_bytes={rem_bytes}) in {}",
+            path.display()
+        );
+    }
 
-    let mut metadata = HashMap::with_capacity(n_kv + 2);
+    let mut metadata = HashMap::with_capacity(n_kv.min(4096) + 2);
     metadata.insert("__format__".to_string(), "gguf".to_string());
     let mut alignment: usize = 32;
     let mut orig_shapes: HashMap<String, Vec<usize>> = HashMap::new();
@@ -231,10 +260,15 @@ pub fn parse_gguf_mmap(path: &Path, mmap: &[u8]) -> Result<ParsedGguf> {
         let vtype = cur.u32()?;
         if vtype == 9 {
             let elem_t = cur.u32()?;
-            let len = cur.u64()? as usize;
+            let len_u64 = cur.u64()?;
+            let len = usize::try_from(len_u64).context("GGUF array length overflow")?;
+            let rem = cur.buf.len().saturating_sub(cur.pos);
+            if len > rem {
+                bail!("GGUF array '{key}' length {len} exceeds remaining bytes {rem}");
+            }
             if let Some(tname) = key.strip_prefix("comfy.gguf.orig_shape.") {
                 if elem_t == 5 || elem_t == 4 {
-                    let mut dims = Vec::with_capacity(len);
+                    let mut dims = Vec::with_capacity(len.min(16));
                     for _ in 0..len {
                         let d = cur.u32()? as i32;
                         if d > 0 {
@@ -247,21 +281,21 @@ pub fn parse_gguf_mmap(path: &Path, mmap: &[u8]) -> Result<ParsedGguf> {
                     continue;
                 }
             } else if key == "tokenizer.ggml.tokens" && elem_t == 8 {
-                let mut v = Vec::with_capacity(len);
+                let mut v = Vec::with_capacity(len.min(524_288));
                 for _ in 0..len {
                     v.push(cur.string()?);
                 }
                 ggml_tokens = Some(v);
                 continue;
             } else if key == "tokenizer.ggml.scores" && elem_t == 6 {
-                let mut v = Vec::with_capacity(len);
+                let mut v = Vec::with_capacity(len.min(524_288));
                 for _ in 0..len {
                     v.push(cur.f32()?);
                 }
                 ggml_scores = Some(v);
                 continue;
             } else if key == "tokenizer.ggml.token_type" && (elem_t == 5 || elem_t == 4) {
-                let mut v = Vec::with_capacity(len);
+                let mut v = Vec::with_capacity(len.min(524_288));
                 for _ in 0..len {
                     v.push(cur.u32()?);
                 }
@@ -319,16 +353,20 @@ pub fn parse_gguf_mmap(path: &Path, mmap: &[u8]) -> Result<ParsedGguf> {
         byte_len: usize,
     }
 
-    let mut entries = Vec::with_capacity(n_tensors);
+    let mut entries = Vec::with_capacity(n_tensors.min(65536));
     for _ in 0..n_tensors {
         let name = cur.string()?;
         let n_dims = cur.u32()? as usize;
+        if n_dims > 16 {
+            bail!("GGUF tensor '{name}' n_dims={n_dims} exceeds max rank 16");
+        }
         let mut ne = Vec::with_capacity(n_dims);
         for _ in 0..n_dims {
-            ne.push(cur.u64()? as usize);
+            let d = usize::try_from(cur.u64()?).context("GGUF dim overflow")?;
+            ne.push(d);
         }
         let ggml_type = cur.u32()?;
-        let rel_off = cur.u64()? as usize;
+        let rel_off = usize::try_from(cur.u64()?).context("GGUF rel_off overflow")?;
 
         let (blk_elems, blk_bytes) = ggml_type_block_info(ggml_type)
             .with_context(|| format!("Tensor '{name}' in {}", path.display()))?;
@@ -339,11 +377,18 @@ pub fn parse_gguf_mmap(path: &Path, mmap: &[u8]) -> Result<ParsedGguf> {
             );
         }
         let outer_prod: usize = if ne.len() > 1 {
-            ne[1..].iter().copied().product()
+            ne[1..]
+                .iter()
+                .copied()
+                .try_fold(1usize, usize::checked_mul)
+                .with_context(|| format!("GGUF tensor '{name}' outer product overflow"))?
         } else {
             1
         };
-        let byte_len = outer_prod * (inner / blk_elems) * blk_bytes;
+        let byte_len = outer_prod
+            .checked_mul(inner / blk_elems)
+            .and_then(|x| x.checked_mul(blk_bytes))
+            .with_context(|| format!("GGUF tensor '{name}' byte_len overflow"))?;
         let mut shape = if let Some(osh) = orig_shapes.remove(&name) {
             osh
         } else {
@@ -368,16 +413,23 @@ pub fn parse_gguf_mmap(path: &Path, mmap: &[u8]) -> Result<ParsedGguf> {
         });
     }
 
-    let data_offset = (cur.pos + alignment - 1) & !(alignment - 1);
-    let mut tensors = HashMap::with_capacity(n_tensors);
-    let mut ggml_types = HashMap::with_capacity(n_tensors);
+    let data_offset = cur
+        .pos
+        .checked_add(alignment - 1)
+        .map(|x| x & !(alignment - 1))
+        .context("GGUF data_offset alignment overflow")?;
+    let mut tensors = HashMap::with_capacity(n_tensors.min(65536));
+    let mut ggml_types = HashMap::with_capacity(n_tensors.min(65536));
 
     for e in entries {
         let end = e
             .rel_off
             .checked_add(e.byte_len)
             .context("GGUF tensor end overflow")?;
-        if data_offset + end > mmap.len() {
+        let abs_end = data_offset
+            .checked_add(end)
+            .context("GGUF tensor absolute offset overflow")?;
+        if abs_end > mmap.len() {
             bail!(
                 "GGUF tensor '{}' out of bounds ({}..{} > {}) in {}",
                 e.name,

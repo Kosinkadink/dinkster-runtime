@@ -5324,11 +5324,12 @@ impl ResidentStorage {
 }
 
 const MAX_GRAPH_BUCKETS: usize = 8;
+const PREFIX_GRAPH_CHUNK_BLOCKS: usize = 8;
 
 struct GraphBucket {
     sig: u64,
     last_used: u64,
-    resident_prefix_graph: Option<(usize, CudaGraph)>,
+    resident_prefix_chunks: Option<(usize, Vec<CudaGraph>)>,
     resident_prefix_failed: bool,
     graphs: Vec<Option<CudaGraph>>,
 }
@@ -5342,7 +5343,7 @@ impl GraphBucket {
         Self {
             sig,
             last_used: tick,
-            resident_prefix_graph: None,
+            resident_prefix_chunks: None,
             resident_prefix_failed: false,
             graphs,
         }
@@ -6379,6 +6380,7 @@ impl BlockStreamer {
     where
         F: FnMut(usize, *const c_void, &CudaBackend) -> Result<()>,
     {
+        backend.check_cancelled()?;
         if let Some(b_idx) = bucket_idx {
             if let Some(g) = &graph_buckets[b_idx].graphs[block_idx] {
                 backend.launch_graph(g)?;
@@ -6389,10 +6391,12 @@ impl BlockStreamer {
                 run_res?;
                 match cap_res {
                     Ok(g) => {
-                        backend.launch_graph(&g)?;
                         graph_buckets[b_idx].graphs[block_idx] = Some(g);
+                        let g_ref = graph_buckets[b_idx].graphs[block_idx].as_ref().unwrap();
+                        backend.launch_graph(g_ref)?;
                     }
                     Err(_) => {
+                        backend.check_cancelled()?;
                         run_block(block_idx, ptr, backend)?;
                     }
                 }
@@ -6416,6 +6420,7 @@ impl BlockStreamer {
         if self.is_parked() {
             bail!("BlockStreamer is currently parked on host; call resume_from_pinned_host before run_all");
         }
+        self.backend.check_cancelled()?;
         if cfg!(windows) {
             let _ = self.govern_wddm_spillover(32 << 20)?;
         }
@@ -6453,41 +6458,71 @@ impl BlockStreamer {
             }
         }
 
-        // 1. Resident blocks `0..num_resident`: capture & replay as ONE single whole-prefix `CudaGraph`
-        //    so cross-block SM tail warps overlap continuously with zero per-block `cuGraphLaunch` barriers!
+        // 1. Resident blocks `0..num_resident`: capture & replay as chunked 8-block `CudaGraph`s
+        //    so cross-block SM tail warps overlap continuously with `< 15 us` total launch overhead,
+        //    staying well within CUDA 12.9 TMA descriptor limits on 48-layer dual-stream AV models
+        //    while enabling sub-step `check_cancelled()` responsiveness every 8 blocks!
         if self.num_resident > 0 {
             let mut ran_whole_prefix = false;
             if let Some(b_idx) = bucket_idx {
-                if let Some((cap_n, ref g)) = self.graph_buckets[b_idx].resident_prefix_graph {
+                if let Some((cap_n, ref chunks)) = self.graph_buckets[b_idx].resident_prefix_chunks {
                     if cap_n == self.num_resident {
-                        self.backend.launch_graph(g)?;
+                        for cg in chunks {
+                            self.backend.launch_graph(cg)?;
+                        }
                         ran_whole_prefix = true;
                     } else {
-                        self.graph_buckets[b_idx].resident_prefix_graph = None;
+                        self.graph_buckets[b_idx].resident_prefix_chunks = None;
                     }
                 }
                 if !ran_whole_prefix && !self.graph_buckets[b_idx].resident_prefix_failed {
-                    self.backend.begin_graph_capture()?;
-                    let mut run_res = Ok(());
-                    for i in 0..self.num_resident {
-                        let ptr = self.resident_storage.block_ptr(i);
-                        if let Err(e) = run_block(i, ptr, &self.backend) {
-                            run_res = Err(e);
-                            break;
+                    let n_chunks = self.num_resident.div_ceil(PREFIX_GRAPH_CHUNK_BLOCKS);
+                    let mut captured_chunks = Vec::with_capacity(n_chunks);
+                    let mut chunk_failed_at: Option<usize> = None;
+                    for ci in 0..n_chunks {
+                        let c0 = ci * PREFIX_GRAPH_CHUNK_BLOCKS;
+                        let c1 = (c0 + PREFIX_GRAPH_CHUNK_BLOCKS).min(self.num_resident);
+                        self.backend.begin_graph_capture()?;
+                        let mut run_res = Ok(());
+                        for i in c0..c1 {
+                            let ptr = self.resident_storage.block_ptr(i);
+                            if let Err(e) = run_block(i, ptr, &self.backend) {
+                                run_res = Err(e);
+                                break;
+                            }
+                        }
+                        let cap_res = self.backend.end_graph_capture();
+                        run_res?;
+                        match cap_res {
+                            Ok(g) => {
+                                captured_chunks.push(g);
+                                let g_ref = captured_chunks.last().unwrap();
+                                self.backend.launch_graph(g_ref)?;
+                            }
+                            Err(_) => {
+                                chunk_failed_at = Some(c0);
+                                break;
+                            }
                         }
                     }
-                    let cap_res = self.backend.end_graph_capture();
-                    run_res?;
-                    match cap_res {
-                        Ok(g) => {
-                            self.backend.launch_graph(&g)?;
-                            self.graph_buckets[b_idx].resident_prefix_graph =
-                                Some((self.num_resident, g));
-                            ran_whole_prefix = true;
+                    if let Some(rem_start) = chunk_failed_at {
+                        self.graph_buckets[b_idx].resident_prefix_failed = true;
+                        for i in rem_start..self.num_resident {
+                            let ptr = self.resident_storage.block_ptr(i);
+                            Self::exec_block_maybe_graphed(
+                                &self.backend,
+                                &mut self.graph_buckets,
+                                bucket_idx,
+                                i,
+                                ptr,
+                                &mut run_block,
+                            )?;
                         }
-                        Err(_) => {
-                            self.graph_buckets[b_idx].resident_prefix_failed = true;
-                        }
+                        ran_whole_prefix = true;
+                    } else {
+                        self.graph_buckets[b_idx].resident_prefix_chunks =
+                            Some((self.num_resident, captured_chunks));
+                        ran_whole_prefix = true;
                     }
                 }
             }
@@ -6594,6 +6629,7 @@ impl BlockStreamer {
         if self.is_parked() {
             bail!("BlockStreamer is currently parked on host; call resume_from_pinned_host before run_windows");
         }
+        self.backend.check_cancelled()?;
         if window_sigs.is_empty() {
             return Ok(());
         }
