@@ -289,7 +289,15 @@ pub struct LinearSpec {
 impl LinearSpec {
     #[inline]
     pub fn needs_quant_scratch(&self) -> bool {
-        !matches!(self.encoding, LinearEncoding::Dense { .. })
+        match &self.encoding {
+            LinearEncoding::Dense {
+                dtype: DType::BF16 | DType::F16,
+                ..
+            } => false,
+            // `Dense { dtype: DType::F32 }` inside a 16-bit activation stream uses `c_i32` (`[M, N]` f32)
+            // and `act_buf` (`[M, K]` f32) for full IEEE FP32 matmul upcast/downcast!
+            _ => true,
+        }
     }
 
     pub fn relocate_offsets(&mut self, delta: usize) {
@@ -434,8 +442,29 @@ impl LinearSpec {
     }
 }
 
+/// Resolves the execution & storage `DType` for an unquantized linear weight:
+/// - In a mixed-precision checkpoint (`st.has_mixed_non_f32_weights()`), any linear weight
+///   explicitly stored as `DType::F32` is preserved in full `DType::F32` (`4` bytes/param, IEEE `FP32` GEMM),
+///   matching ComfyUI's per-layer `manual_cast` mixed-precision behavior.
+/// - All other unquantized layers (or legacy all-`F32` checkpoints) use `compute_dtype` (`BF16`/`F16`/`F32`).
+#[inline]
+pub fn effective_unquantized_dtype(
+    st: &SafetensorsFile,
+    src_dt: DType,
+    compute_dtype: DType,
+) -> DType {
+    if src_dt == DType::F32 && st.has_mixed_non_f32_weights() {
+        DType::F32
+    } else {
+        match compute_dtype {
+            DType::F32 | DType::F16 | DType::BF16 => compute_dtype,
+            _ => DType::BF16,
+        }
+    }
+}
+
 /// Estimates the 256-byte-aligned packed byte footprint of `prefix` inside a `BlobSink`,
-/// enabling tight VMM reservation for `NVFP4`, `MXFP8`, `GGUF`, `W4A8`, `FP8`, `INT8`, and `BF16` models!
+/// enabling tight VMM reservation for `NVFP4`, `MXFP8`, `GGUF`, `W4A8`, `FP8`, `INT8`, `BF16`, and mixed `FP32` models!
 pub fn estimate_packed_linear_bytes(
     st: &SafetensorsFile,
     prefix: &str,
@@ -473,7 +502,10 @@ pub fn estimate_packed_linear_bytes(
         }
         QuantSpec::Float8E4M3 { .. } => align(n * k) + align(n * 4) + 256,
         QuantSpec::Int8Tensorwise { .. } => align(n * k) + align(n * 4),
-        QuantSpec::Unquantized(_) => align(n * k * compute_dtype.byte_size()),
+        QuantSpec::Unquantized(src_dt) => {
+            let eff_dt = effective_unquantized_dtype(st, src_dt, compute_dtype);
+            align(n * k * eff_dt.byte_size())
+        }
     };
     if st.contains(&format!("{prefix}.bias")) {
         total += align(n * 4) + align(n * 2);
@@ -1232,7 +1264,7 @@ pub fn pack_linear_to_vmm_at(
     match st.module_quant_spec(prefix)? {
         QuantSpec::Int8Tensorwise { convrot_groupsize } => {
             let raw_q = st.bytes(&format!("{prefix}.weight"))?;
-            let raw_sc = st.read_f32_vec(&format!("{prefix}.weight_scale"))?;
+            let raw_sc = read_fp8_weight_scale_vec(st, prefix)?;
             let w_off = align256(*cur_pos);
             *cur_pos = w_off + out_features * in_features;
             let scale_off = align256(*cur_pos);
@@ -1299,7 +1331,9 @@ pub fn pack_linear_to_vmm_at(
                 },
             })
         }
-        QuantSpec::Unquantized(_) if compute_dtype == DType::BF16 => {
+        QuantSpec::Unquantized(src_dt)
+            if effective_unquantized_dtype(st, src_dt, compute_dtype) == DType::BF16 =>
+        {
             let base = st.read_bf16_bytes(&format!("{prefix}.weight"))?;
             let w_off = align256(*cur_pos);
             *cur_pos = w_off + out_features * in_features * 2;
@@ -1362,7 +1396,7 @@ pub fn pack_linear(
     match st.module_quant_spec(prefix)? {
         QuantSpec::Int8Tensorwise { convrot_groupsize } => {
             let raw_q = st.bytes(&format!("{prefix}.weight"))?;
-            let raw_sc = st.read_f32_vec(&format!("{prefix}.weight_scale"))?;
+            let raw_sc = read_fp8_weight_scale_vec(st, prefix)?;
             let (w_off, scales) = if let (Some(pair), Some((_, merger))) = (&lora_pair, lora) {
                 let (off, dst_q) = builder.alloc_aligned_slice(out_features * in_features);
                 let msc = merger.merge_int8_convrot(
@@ -1413,11 +1447,8 @@ pub fn pack_linear(
                 },
             })
         }
-        QuantSpec::Unquantized(_src_dt) => {
-            let target_dt = match compute_dtype {
-                DType::F32 | DType::F16 | DType::BF16 => compute_dtype,
-                _ => DType::BF16,
-            };
+        QuantSpec::Unquantized(src_dt) => {
+            let target_dt = effective_unquantized_dtype(st, src_dt, compute_dtype);
             let w_off = match target_dt {
                 DType::BF16 => {
                     let w_key = format!("{prefix}.weight");
@@ -1440,7 +1471,30 @@ pub fn pack_linear(
                     off
                 }
                 DType::F32 => {
-                    let fv = st.read_f32_vec(&format!("{prefix}.weight"))?;
+                    let mut fv = st.read_f32_vec(&format!("{prefix}.weight"))?;
+                    if let Some(pair) = &lora_pair {
+                        let (a_bf, b_bf) = pair.to_bf16_ab_alpha_folded(false)?;
+                        let r = pair.rank;
+                        let alpha_over_r = if r > 0 && pair.alpha != 0.0 {
+                            pair.alpha / (r as f32)
+                        } else {
+                            1.0
+                        };
+                        let sc = pair.scale / alpha_over_r;
+                        for n_i in 0..out_features {
+                            for r_i in 0..r {
+                                let bv = b_bf[n_i * r + r_i].to_f32() * sc;
+                                if bv == 0.0 {
+                                    continue;
+                                }
+                                let a_row = &a_bf[r_i * in_features..(r_i + 1) * in_features];
+                                let w_row = &mut fv[n_i * in_features..(n_i + 1) * in_features];
+                                for k_i in 0..in_features {
+                                    w_row[k_i] += bv * a_row[k_i].to_f32();
+                                }
+                            }
+                        }
+                    }
                     builder.push_pod(&fv)
                 }
                 _ => unreachable!(),
@@ -1592,7 +1646,7 @@ pub fn pack_linear(
         }
         QuantSpec::Gguf { ggml_type } => {
             let (blk_elems, _) = ggml_type_block_info(ggml_type)?;
-            let gpu_supported = matches!(ggml_type, 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14)
+            let gpu_supported = matches!(ggml_type, 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 20 | 23)
                 && (in_features % blk_elems == 0)
                 && lora_pair.is_none();
             if !gpu_supported {
@@ -2216,7 +2270,7 @@ pub fn pack_combined_linears<S: BlobSink>(
             })
         }
         QuantSpec::Gguf { ggml_type }
-            if matches!(ggml_type, 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14)
+            if matches!(ggml_type, 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 20 | 23)
                 && prefixes.iter().all(|p| {
                     matches!(st.module_quant_spec(p), Ok(QuantSpec::Gguf { ggml_type: gt }) if gt == ggml_type)
                 }) =>
@@ -2331,12 +2385,18 @@ pub fn pack_combined_linears<S: BlobSink>(
                 },
             })
         }
-        QuantSpec::Unquantized(_)
-            if prefixes
-                .iter()
-                .all(|p| matches!(st.module_quant_spec(p), Ok(QuantSpec::Unquantized(_)))) =>
+        QuantSpec::Unquantized(first_src_dt)
+            if prefixes.iter().all(|p| {
+                matches!(
+                    st.module_quant_spec(p),
+                    Ok(QuantSpec::Unquantized(dt))
+                        if effective_unquantized_dtype(st, dt, compute_dtype)
+                            == effective_unquantized_dtype(st, first_src_dt, compute_dtype)
+                )
+            }) =>
         {
-            let elem_sz = compute_dtype.byte_size();
+            let target_dt = effective_unquantized_dtype(st, first_src_dt, compute_dtype);
+            let elem_sz = target_dt.byte_size();
             let mut total_out = 0usize;
             for &p in prefixes {
                 total_out += st.meta(&format!("{p}.weight"))?.shape[0];
@@ -2347,7 +2407,7 @@ pub fn pack_combined_linears<S: BlobSink>(
             for &p in prefixes {
                 let m = st.meta(&format!("{p}.weight"))?;
                 let out_n = m.shape[0];
-                match compute_dtype {
+                match target_dt {
                     DType::BF16 => {
                         let w_key = format!("{p}.weight");
                         let len = st.bf16_byte_len(&w_key)?;
@@ -2370,7 +2430,7 @@ pub fn pack_combined_linears<S: BlobSink>(
                 if any_bias {
                     let bk = format!("{p}.bias");
                     if st.contains(&bk) {
-                        match compute_dtype {
+                        match target_dt {
                             DType::BF16 => all_b.extend_from_slice(&st.read_bf16_bytes(&bk)?),
                             DType::F16 => all_b.extend_from_slice(&st.read_f16_bytes(&bk)?),
                             DType::F32 => all_b.extend_from_slice(bytemuck::cast_slice(&st.read_f32_vec(&bk)?)),
@@ -2390,7 +2450,7 @@ pub fn pack_combined_linears<S: BlobSink>(
                 out_features: total_out,
                 in_features,
                 encoding: LinearEncoding::Dense {
-                    dtype: compute_dtype,
+                    dtype: target_dt,
                     w_off,
                     bias_off,
                 },
@@ -3128,9 +3188,13 @@ pub fn prewarm_linear(backend: &CudaBackend, spec: &LinearSpec, m: usize) -> Res
             Ok(())
         }
         LinearEncoding::Gguf { bias_out_off, .. } => {
-            let max_tile_bytes = 24usize << 20;
-            let tile_n = ((max_tile_bytes / (spec.in_features * 2).max(1)).max(64)).min(spec.out_features);
-            let _ = backend.prewarm_gemm(m, tile_n, spec.in_features, DType::BF16.gemm_code(), bias_out_off.is_some());
+            if spec.out_features * spec.in_features * 2 <= (36usize << 20) {
+                let _ = backend.prewarm_gemm(m, spec.out_features, spec.in_features, DType::BF16.gemm_code(), bias_out_off.is_some());
+            } else {
+                let max_tile_bytes = 24usize << 20;
+                let tile_n = (((max_tile_bytes / (spec.in_features * 2).max(1)) & !15).max(64)).min(spec.out_features);
+                let _ = backend.prewarm_gemm(m, tile_n, spec.in_features, DType::BF16.gemm_code(), bias_out_off.is_some());
+            }
             Ok(())
         }
         LinearEncoding::MixedSiblings { parts } => {
@@ -3631,6 +3695,68 @@ pub unsafe fn exec_linear(
             Ok(())
         }
         LinearEncoding::Dense { dtype, w_off, bias_off } => {
+            let w_ptr = base_u8.add(*w_off) as *const c_void;
+            let b_ptr = bias_off.map(|o| base_u8.add(o) as *const c_void).unwrap_or(std::ptr::null());
+
+            // Mixed-precision per-layer `FP32` compute inside a 16-bit (`BF16`/`FP16`) activation stream
+            // (ComfyUI `manual_cast` mixed-precision semantics: upcast input -> IEEE `FP32` GEMM + `FP32` bias -> downcast output):
+            if *dtype == DType::F32 && act_dtype != DType::F32 {
+                let (x_act, act_used) = eval_dense_input_act_into(
+                    x, m, k, act_dtype, input_act, rms_w_ptr, rms_eps, scratch.act_buf, stream,
+                )?;
+                let x_f32_buf = (scratch.act_buf as *mut u8).add(act_used) as *mut f32;
+                match act_dtype {
+                    DType::BF16 => dinkster_kernels::dk_cast_bf16_to_f32(x_act, x_f32_buf, (m * k) as i64, stream),
+                    DType::F16 => dinkster_kernels::dk_cast_f16_to_f32(x_act, x_f32_buf, (m * k) as i64, stream),
+                    _ => bail!("Unsupported activation dtype {act_dtype:?} for mixed FP32 linear"),
+                }
+                let y_f32_buf = scratch.c_i32 as *mut c_void;
+                backend.gemm_float_raw(
+                    x_f32_buf as *const c_void,
+                    w_ptr,
+                    b_ptr,
+                    y_f32_buf,
+                    m,
+                    n,
+                    k,
+                    DType::F32,
+                    1.0,
+                    0.0,
+                )?;
+                let epi_dst = if epilogue == EpilogueMode::None {
+                    out
+                } else {
+                    scratch.act_buf
+                };
+                match act_dtype {
+                    DType::BF16 => dinkster_kernels::dk_cast_f32_to_bf16(
+                        y_f32_buf as *const f32,
+                        epi_dst,
+                        (m * n) as i64,
+                        stream,
+                    ),
+                    DType::F16 => dinkster_kernels::dk_cast_f32_to_f16(
+                        y_f32_buf as *const f32,
+                        epi_dst,
+                        (m * n) as i64,
+                        stream,
+                    ),
+                    _ => unreachable!(),
+                }
+                return apply_post_gemm_epilogue(
+                    epi_dst as *const c_void,
+                    m,
+                    n,
+                    act_dtype,
+                    epilogue,
+                    residual_in_out,
+                    gate_or_scale,
+                    seg_ids,
+                    out,
+                    stream,
+                );
+            }
+
             let x_eff = match input_act {
                 InputAct::None => x,
                 InputAct::SwiGlu => {
@@ -3659,8 +3785,6 @@ pub unsafe fn exec_linear(
                 }
             };
 
-            let w_ptr = base_u8.add(*w_off) as *const c_void;
-            let b_ptr = bias_off.map(|o| base_u8.add(o) as *const c_void).unwrap_or(std::ptr::null());
             let epi_tmp = if input_act == InputAct::None {
                 scratch.act_buf
             } else {
@@ -4172,7 +4296,12 @@ pub unsafe fn exec_linear(
                 (scratch.act_buf as *mut u8).add(act_used) as *mut c_void
             };
             let max_tile_bytes = 24usize << 20;
-            let tile_n = (((max_tile_bytes / (k * elem_sz).max(1)) & !15).max(64)).min(n);
+            let single_shot = n * k * elem_sz <= (36usize << 20);
+            let tile_n = if single_shot {
+                n
+            } else {
+                (((max_tile_bytes / (k * elem_sz).max(1)) & !15).max(64)).min(n)
+            };
             if tile_n == n {
                 if !dk_gguf_dequant_tile(
                     w_ptr,
@@ -6693,7 +6822,7 @@ mod quant_seams_tests {
         let n = spec.out_features;
         let x_vmm = VmmAllocation::alloc(be, (m * k * 2).max(256)).unwrap();
         let y_vmm = VmmAllocation::alloc(be, (m * n * 2).max(256)).unwrap();
-        let ws_vmm = VmmAllocation::alloc(be, 32 << 20).unwrap();
+        let ws_vmm = VmmAllocation::alloc(be, 64 << 20).unwrap();
         x_vmm
             .copy_from_host_async(0, bytemuck::cast_slice(x_bf16), be.compute_stream())
             .unwrap();
@@ -6703,7 +6832,7 @@ mod quant_seams_tests {
                 q_act_i8: ws_base as *mut i8,
                 row_scales: ws_base.add(1 << 20) as *mut f32,
                 c_i32: ws_base.add(2 << 20) as *mut i32,
-                act_buf: ws_base.add(26 << 20) as *mut c_void,
+                act_buf: ws_base.add(50 << 20) as *mut c_void,
             }
         };
         prewarm_linear(be, spec, m).unwrap();
@@ -6974,6 +7103,304 @@ mod quant_seams_tests {
                 cos_sim(&y_comb, &ref_comb) > 0.9999,
                 "GGUF MixedSiblings M={m} cos={}",
                 cos_sim(&y_comb, &ref_comb)
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new(2 << 30).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("dk_nn_v13_mixed_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Per-layer FP32 compute inside a mixed checkpoint:
+        //    W_f32[0, 0] = 1.0 + 2^-13 (1.0001220703125), W_f32[0, 1] = -1.0.
+        //    In BF16 (7-bit mantissa, 1 ULP at 1.0 = 2^-7 = 0.0078125), 1.0 + 2^-13 rounds to 1.0,
+        //    so (1.0 + 2^-13)*1.0 + (-1.0)*1.0 collapses to 0.0 if downcast to BF16!
+        //    With true IEEE FP32 GEMM compute, y[0] == +2^-13 (~0.00012207, representable in BF16 output!).
+        let (n, k) = (64usize, 256usize);
+        let delta = 1.0f32 / 8192.0f32; // 2^-13 = 0.0001220703125
+        let mut w_f32 = vec![0.0f32; n * k];
+        w_f32[0] = 1.0f32 + delta;
+        w_f32[1] = -1.0f32;
+        for row in 1..n {
+            w_f32[row * k] = 1.0f32 + (row as f32) * delta;
+            w_f32[row * k + 1] = -1.0f32;
+        }
+        let w_bf16: Vec<bf16> = (0..(n * k))
+            .map(|i| bf16::from_f32(((i % 17) as f32 - 8.0) * 0.0625))
+            .collect();
+        let w_fp8 = vec![0x38u8; n * k]; // 1.0 in E4M3
+        let s_fp8 = [0.5f32];
+
+        let mixed_st_path = dir.join("mixed_fp32_bf16_fp8.safetensors");
+        write_safetensors(
+            &mixed_st_path,
+            &[
+                ("f32_lin.weight", "F32", &[n, k], bytemuck::cast_slice(&w_f32)),
+                ("bf16_lin.weight", "BF16", &[n, k], bytemuck::cast_slice(&w_bf16)),
+                ("fp8_lin.weight", "F8_E4M3", &[n, k], &w_fp8),
+                (
+                    "fp8_lin.weight_scale",
+                    "F32",
+                    &[1],
+                    bytemuck::cast_slice(&s_fp8),
+                ),
+            ],
+        );
+
+        let mixed_st = SafetensorsFile::open(&mixed_st_path).unwrap();
+        assert!(mixed_st.has_mixed_non_f32_weights());
+        let mut builder = BlobBuilder::with_capacity(0);
+        let f32_spec =
+            pack_linear(&mixed_st, "f32_lin", DType::BF16, None, &mut builder).unwrap();
+        assert!(
+            matches!(
+                f32_spec.encoding,
+                LinearEncoding::Dense {
+                    dtype: DType::F32,
+                    ..
+                }
+            ),
+            "expected F32 Dense encoding in mixed checkpoint, got {:?}",
+            f32_spec.encoding
+        );
+        assert!(f32_spec.needs_quant_scratch());
+        let comb_mixed_spec = pack_combined_linears(
+            &mixed_st,
+            &["f32_lin", "bf16_lin", "fp8_lin"],
+            DType::BF16,
+            &mut builder,
+        )
+        .unwrap();
+        assert!(matches!(
+            comb_mixed_spec.encoding,
+            LinearEncoding::MixedSiblings { .. }
+        ));
+        let blob = builder.finish_vec();
+        let vmm = VmmAllocation::alloc(&be, blob.len().max(256)).unwrap();
+        vmm.copy_from_host_async(0, &blob, be.compute_stream())
+            .unwrap();
+        be.sync_compute().unwrap();
+
+        for &m in &[1usize, 32usize] {
+            let mut x_bf = vec![bf16::from_f32(1.0); m * k];
+            for mi in 0..m {
+                for ki in 2..k {
+                    x_bf[mi * k + ki] = bf16::from_f32(0.0);
+                }
+            }
+            let y_f32 = run_spec_m(&be, &f32_spec, &vmm, &x_bf, m, k);
+            assert!(
+                (y_f32[0] - delta).abs() < 1e-6,
+                "FP32 mantissa cancellation test failed at M={m}: got {}, expected {}",
+                y_f32[0],
+                delta
+            );
+            let y_comb = run_spec_m(&be, &comb_mixed_spec, &vmm, &x_bf, m, k);
+            assert!(
+                (y_comb[0] - delta).abs() < 1e-6,
+                "MixedSiblings FP32 mantissa test failed at M={m}: got {}, expected {}",
+                y_comb[0],
+                delta
+            );
+        }
+
+        // Also verify legacy all-F32 checkpoint keeps BF16 Tensor Core downcast:
+        let pure_f32_path = dir.join("pure_f32_legacy.safetensors");
+        write_safetensors(
+            &pure_f32_path,
+            &[("lin.weight", "F32", &[n, k], bytemuck::cast_slice(&w_f32))],
+        );
+        let pure_st = SafetensorsFile::open(&pure_f32_path).unwrap();
+        assert!(!pure_st.has_mixed_non_f32_weights());
+        let mut pure_b = BlobBuilder::with_capacity(0);
+        let pure_spec = pack_linear(&pure_st, "lin", DType::BF16, None, &mut pure_b).unwrap();
+        assert!(matches!(
+            pure_spec.encoding,
+            LinearEncoding::Dense {
+                dtype: DType::BF16,
+                ..
+            }
+        ));
+
+        // 2. Unsloth Dynamic 2.0-style GGUF mixing F32 (0), Q2_K (10), Q3_K (11), IQ4_NL (20), IQ4_XS (23)
+        let n_blk256 = (n * k) / 256;
+        let n_blk32 = (n * k) / 32;
+        let d_pos = half::f16::from_f32(0.0625).to_bits().to_le_bytes();
+        let dmin_pos = half::f16::from_f32(0.03125).to_bits().to_le_bytes();
+
+        // Q2_K: 84 bytes per 256 elems
+        let mut q2k_raw = Vec::with_capacity(n_blk256 * 84);
+        for b in 0..n_blk256 {
+            for s in 0..16 {
+                let sc = ((b + s) % 15 + 1) as u8;
+                let mn = ((b * 3 + s * 5) % 12) as u8;
+                q2k_raw.push(sc | (mn << 4));
+            }
+            for q in 0..64 {
+                q2k_raw.push(((b * 7 + q * 13) & 0xFF) as u8);
+            }
+            q2k_raw.extend_from_slice(&d_pos);
+            q2k_raw.extend_from_slice(&dmin_pos);
+        }
+
+        // Q3_K: 110 bytes per 256 elems
+        let mut q3k_raw = Vec::with_capacity(n_blk256 * 110);
+        for b in 0..n_blk256 {
+            for h in 0..32 {
+                q3k_raw.push(((b * 11 + h * 17) & 0xFF) as u8);
+            }
+            for q in 0..64 {
+                q3k_raw.push(((b * 5 + q * 19) & 0xFF) as u8);
+            }
+            for s in 0..12 {
+                q3k_raw.push(((b * 3 + s * 23) & 0xFF) as u8);
+            }
+            q3k_raw.extend_from_slice(&d_pos);
+        }
+
+        // IQ4_NL: 18 bytes per 32 elems
+        let mut iq4nl_raw = Vec::with_capacity(n_blk32 * 18);
+        for b in 0..n_blk32 {
+            iq4nl_raw.extend_from_slice(&d_pos);
+            for j in 0..16 {
+                let lo = ((b + j * 3) & 0x0F) as u8;
+                let hi = ((b * 5 + j * 7) & 0x0F) as u8;
+                iq4nl_raw.push(lo | (hi << 4));
+            }
+        }
+
+        // IQ4_XS: 136 bytes per 256 elems
+        let mut iq4xs_raw = Vec::with_capacity(n_blk256 * 136);
+        for b in 0..n_blk256 {
+            iq4xs_raw.extend_from_slice(&d_pos);
+            let sh: u16 = ((b * 0x1357) & 0xFFFF) as u16;
+            iq4xs_raw.extend_from_slice(&sh.to_le_bytes());
+            for sl in 0..4 {
+                iq4xs_raw.push(((b * 9 + sl * 29) & 0xFF) as u8);
+            }
+            for q in 0..128 {
+                iq4xs_raw.push(((b * 13 + q * 31) & 0xFF) as u8);
+            }
+        }
+
+        let w_gg_f32: Vec<f32> = (0..(n * k))
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.03125 + delta)
+            .collect();
+
+        let dyn_gguf_path = dir.join("unsloth_dynamic_mix.gguf");
+        write_gguf_v3(
+            &dyn_gguf_path,
+            &[
+                (
+                    "f32.weight",
+                    0,
+                    &[k as u64, n as u64],
+                    bytemuck::cast_slice(&w_gg_f32),
+                ),
+                ("q2k.weight", 10, &[k as u64, n as u64], &q2k_raw),
+                ("q3k.weight", 11, &[k as u64, n as u64], &q3k_raw),
+                ("iq4nl.weight", 20, &[k as u64, n as u64], &iq4nl_raw),
+                ("iq4xs.weight", 23, &[k as u64, n as u64], &iq4xs_raw),
+            ],
+        );
+
+        let ref_q2k =
+            dinkster_safetensors::gguf::dequantize_gguf_to_f32(10, &q2k_raw, n * k).unwrap();
+        let ref_q3k =
+            dinkster_safetensors::gguf::dequantize_gguf_to_f32(11, &q3k_raw, n * k).unwrap();
+        let ref_iq4nl =
+            dinkster_safetensors::gguf::dequantize_gguf_to_f32(20, &iq4nl_raw, n * k).unwrap();
+        let ref_iq4xs =
+            dinkster_safetensors::gguf::dequantize_gguf_to_f32(23, &iq4xs_raw, n * k).unwrap();
+
+        let dyn_st = SafetensorsFile::open(&dyn_gguf_path).unwrap();
+        assert!(dyn_st.has_mixed_non_f32_weights());
+        let mut dyn_b = BlobBuilder::with_capacity(0);
+        let s_f32 = pack_linear(&dyn_st, "f32", DType::BF16, None, &mut dyn_b).unwrap();
+        let s_q2k = pack_linear(&dyn_st, "q2k", DType::BF16, None, &mut dyn_b).unwrap();
+        let s_q3k = pack_linear(&dyn_st, "q3k", DType::BF16, None, &mut dyn_b).unwrap();
+        let s_iq4nl = pack_linear(&dyn_st, "iq4nl", DType::BF16, None, &mut dyn_b).unwrap();
+        let s_iq4xs = pack_linear(&dyn_st, "iq4xs", DType::BF16, None, &mut dyn_b).unwrap();
+        let s_comb = pack_combined_linears(
+            &dyn_st,
+            &["f32", "q2k", "q3k", "iq4nl", "iq4xs"],
+            DType::BF16,
+            &mut dyn_b,
+        )
+        .unwrap();
+        assert!(matches!(
+            s_f32.encoding,
+            LinearEncoding::Dense {
+                dtype: DType::F32,
+                ..
+            }
+        ));
+        assert!(matches!(s_comb.encoding, LinearEncoding::MixedSiblings { .. }));
+
+        let dyn_blob = dyn_b.finish_vec();
+        let dyn_vmm = VmmAllocation::alloc(&be, dyn_blob.len().max(256)).unwrap();
+        dyn_vmm
+            .copy_from_host_async(0, &dyn_blob, be.compute_stream())
+            .unwrap();
+        be.sync_compute().unwrap();
+
+        let cases: [(&str, &LinearSpec, &[f32]); 5] = [
+            ("f32", &s_f32, &w_gg_f32),
+            ("q2k", &s_q2k, &ref_q2k),
+            ("q3k", &s_q3k, &ref_q3k),
+            ("iq4nl", &s_iq4nl, &ref_iq4nl),
+            ("iq4xs", &s_iq4xs, &ref_iq4xs),
+        ];
+
+        for &m in &[1usize, 16usize, 32usize] {
+            let x_bf: Vec<bf16> = (0..(m * k))
+                .map(|i| bf16::from_f32(((i % 23) as f32 - 11.0) * 0.08))
+                .collect();
+            for (tag, spec, w_ref) in cases {
+                let y = run_spec_m(&be, spec, &dyn_vmm, &x_bf, m, k);
+                let mut ref_y = vec![0.0f32; m * n];
+                for mi in 0..m {
+                    for ni in 0..n {
+                        let mut acc = 0.0f32;
+                        for ki in 0..k {
+                            acc += x_bf[mi * k + ki].to_f32() * w_ref[ni * k + ki];
+                        }
+                        ref_y[mi * n + ni] = acc;
+                    }
+                }
+                let cs = cos_sim(&y, &ref_y);
+                assert!(
+                    cs > 0.9999,
+                    "Dynamic GGUF {tag} M={m} cos={cs} < 0.9999"
+                );
+            }
+            // Verify 5-way MixedSiblings (F32 + Q2_K + Q3_K + IQ4_NL + IQ4_XS):
+            let y_all = run_spec_m(&be, &s_comb, &dyn_vmm, &x_bf, m, k);
+            let n_tot = 5 * n;
+            let mut ref_all = vec![0.0f32; m * n_tot];
+            for mi in 0..m {
+                for (ci, (_, _, w_ref)) in cases.iter().enumerate() {
+                    for ni in 0..n {
+                        let mut acc = 0.0f32;
+                        for ki in 0..k {
+                            acc += x_bf[mi * k + ki].to_f32() * w_ref[ni * k + ki];
+                        }
+                        ref_all[mi * n_tot + ci * n + ni] = acc;
+                    }
+                }
+            }
+            let cs_all = cos_sim(&y_all, &ref_all);
+            assert!(
+                cs_all > 0.9999,
+                "Dynamic GGUF 5-way MixedSiblings M={m} cos={cs_all} < 0.9999"
             );
         }
 

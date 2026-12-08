@@ -3462,6 +3462,14 @@ __global__ void __launch_bounds__(256) mxfp8_gemv_fused_bf16_kernel(
     }
 }
 
+__device__ __forceinline__ int iq4nl_val_dev(uint32_t idx) {
+    // kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}
+    constexpr int8_t kTab[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
+    return static_cast<int>(kTab[idx & 15u]);
+}
+
 __host__ __device__ __forceinline__ bool gguf_block_info_hd(uint32_t ggml_type, int& blk_elems, int& blk_bytes) {
     switch (ggml_type) {
         case 2u:  blk_elems = 32;  blk_bytes = 18;  return true; // Q4_0
@@ -3469,9 +3477,13 @@ __host__ __device__ __forceinline__ bool gguf_block_info_hd(uint32_t ggml_type, 
         case 6u:  blk_elems = 32;  blk_bytes = 22;  return true; // Q5_0
         case 7u:  blk_elems = 32;  blk_bytes = 24;  return true; // Q5_1
         case 8u:  blk_elems = 32;  blk_bytes = 34;  return true; // Q8_0
+        case 10u: blk_elems = 256; blk_bytes = 84;  return true; // Q2_K
+        case 11u: blk_elems = 256; blk_bytes = 110; return true; // Q3_K
         case 12u: blk_elems = 256; blk_bytes = 144; return true; // Q4_K
         case 13u: blk_elems = 256; blk_bytes = 176; return true; // Q5_K
         case 14u: blk_elems = 256; blk_bytes = 210; return true; // Q6_K
+        case 20u: blk_elems = 32;  blk_bytes = 18;  return true; // IQ4_NL
+        case 23u: blk_elems = 256; blk_bytes = 136; return true; // IQ4_XS
         default:  blk_elems = 0;   blk_bytes = 0;   return false;
     }
 }
@@ -3617,6 +3629,76 @@ __global__ void __launch_bounds__(256) gguf_dequant_tile_kernel(
                 o_b[lane + 32] = from_f32_q4<OutT>(d * static_cast<float>(static_cast<int8_t>(sc_b[is + 2])) * static_cast<float>(q2));
                 o_b[lane + 64] = from_f32_q4<OutT>(d * static_cast<float>(static_cast<int8_t>(sc_b[is + 4])) * static_cast<float>(q3));
                 o_b[lane + 96] = from_f32_q4<OutT>(d * static_cast<float>(static_cast<int8_t>(sc_b[is + 6])) * static_cast<float>(q4));
+            }
+            break;
+        }
+        case 10u: { // Q2_K (256 elems, 84 bytes)
+            const uint8_t* scales = blk;
+            const uint8_t* qs = blk + 16;
+            const float d = half_le_bytes_to_f32(blk[80], blk[81]);
+            const float dmin = half_le_bytes_to_f32(blk[82], blk[83]);
+            const int is_sub = lane >> 4;
+            #pragma unroll
+            for (int nh = 0; nh < 2; ++nh) {
+                const uint8_t qv = qs[nh * 32 + lane];
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const uint8_t sc = scales[nh * 8 + s * 2 + is_sub];
+                    const float dl = d * static_cast<float>(sc & 0x0Fu);
+                    const float ml = dmin * static_cast<float>(sc >> 4);
+                    dst[nh * 128 + s * 32 + lane] =
+                        from_f32_q4<OutT>(dl * static_cast<float>((qv >> (s * 2)) & 3u) - ml);
+                }
+            }
+            break;
+        }
+        case 11u: { // Q3_K (256 elems, 110 bytes)
+            const uint8_t* hmask = blk;
+            const uint8_t* qs = blk + 32;
+            const uint8_t* scales = blk + 96;
+            const float d = half_le_bytes_to_f32(blk[108], blk[109]);
+            const uint8_t hm = hmask[lane];
+            const int is_sub = lane >> 4;
+            #pragma unroll
+            for (int nh = 0; nh < 2; ++nh) {
+                const uint8_t qv = qs[nh * 32 + lane];
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const int is = nh * 8 + s * 2 + is_sub;
+                    const int lsc = (scales[is & 7] >> ((is >> 3) * 4)) & 0x0F;
+                    const int hsc = (scales[8 + (is & 3)] >> ((is >> 2) * 2)) & 0x03;
+                    const int sc_signed = (lsc | (hsc << 4)) - 32;
+                    const int low2 = static_cast<int>((qv >> (s * 2)) & 3u);
+                    const int hi_sub = ((hm >> (nh * 4 + s)) & 1u) ? 0 : 4;
+                    dst[nh * 128 + s * 32 + lane] = from_f32_q4<OutT>(
+                        d * static_cast<float>(sc_signed) * static_cast<float>(low2 - hi_sub)
+                    );
+                }
+            }
+            break;
+        }
+        case 20u: { // IQ4_NL (32 elems, 18 bytes)
+            const float d = half_le_bytes_to_f32(blk[0], blk[1]);
+            const uint8_t b = blk[2 + (lane & 15)];
+            const uint32_t nib = (lane < 16) ? (b & 0x0Fu) : (b >> 4);
+            dst[lane] = from_f32_q4<OutT>(d * static_cast<float>(iq4nl_val_dev(nib)));
+            break;
+        }
+        case 23u: { // IQ4_XS (256 elems, 136 bytes)
+            const float d = half_le_bytes_to_f32(blk[0], blk[1]);
+            const uint16_t scales_h = static_cast<uint16_t>(blk[2]) | (static_cast<uint16_t>(blk[3]) << 8);
+            const uint8_t* scales_l = blk + 4;
+            const uint8_t* qs = blk + 8;
+            const uint32_t sub_half = static_cast<uint32_t>(lane >> 4);
+            const int j = lane & 15;
+            #pragma unroll
+            for (int ib = 0; ib < 8; ++ib) {
+                const int sl = (scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0F;
+                const int sh = (scales_h >> (2 * ib)) & 0x03;
+                const float dl = d * static_cast<float>((sl | (sh << 4)) - 32);
+                const uint8_t qb = qs[ib * 16 + j];
+                const uint32_t nib = (sub_half == 0u) ? (qb & 0x0Fu) : (qb >> 4);
+                dst[ib * 32 + lane] = from_f32_q4<OutT>(dl * static_cast<float>(iq4nl_val_dev(nib)));
             }
             break;
         }
@@ -3805,6 +3887,73 @@ __global__ void __launch_bounds__(256) gguf_gemv_fused_bf16_kernel(
                     acc = fmaf(d * static_cast<float>(static_cast<int8_t>(sc_b[is + 2])) * static_cast<float>(q2), __bfloat162float(x_b[lane + 32]), acc);
                     acc = fmaf(d * static_cast<float>(static_cast<int8_t>(sc_b[is + 4])) * static_cast<float>(q3), __bfloat162float(x_b[lane + 64]), acc);
                     acc = fmaf(d * static_cast<float>(static_cast<int8_t>(sc_b[is + 6])) * static_cast<float>(q4), __bfloat162float(x_b[lane + 96]), acc);
+                }
+                break;
+            }
+            case 10u: {
+                const uint8_t* scales = blk;
+                const uint8_t* qs = blk + 16;
+                const float d = half_le_bytes_to_f32(blk[80], blk[81]);
+                const float dmin = half_le_bytes_to_f32(blk[82], blk[83]);
+                const int is_sub = lane >> 4;
+                #pragma unroll
+                for (int nh = 0; nh < 2; ++nh) {
+                    const uint8_t qv = qs[nh * 32 + lane];
+                    #pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        const uint8_t sc = scales[nh * 8 + s * 2 + is_sub];
+                        const float dl = d * static_cast<float>(sc & 0x0Fu);
+                        const float ml = dmin * static_cast<float>(sc >> 4);
+                        acc = fmaf(dl * static_cast<float>((qv >> (s * 2)) & 3u) - ml, __bfloat162float(xb[nh * 128 + s * 32 + lane]), acc);
+                    }
+                }
+                break;
+            }
+            case 11u: {
+                const uint8_t* hmask = blk;
+                const uint8_t* qs = blk + 32;
+                const uint8_t* scales = blk + 96;
+                const float d = half_le_bytes_to_f32(blk[108], blk[109]);
+                const uint8_t hm = hmask[lane];
+                const int is_sub = lane >> 4;
+                #pragma unroll
+                for (int nh = 0; nh < 2; ++nh) {
+                    const uint8_t qv = qs[nh * 32 + lane];
+                    #pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        const int is = nh * 8 + s * 2 + is_sub;
+                        const int lsc = (scales[is & 7] >> ((is >> 3) * 4)) & 0x0F;
+                        const int hsc = (scales[8 + (is & 3)] >> ((is >> 2) * 2)) & 0x03;
+                        const int sc_signed = (lsc | (hsc << 4)) - 32;
+                        const int low2 = static_cast<int>((qv >> (s * 2)) & 3u);
+                        const int hi_sub = ((hm >> (nh * 4 + s)) & 1u) ? 0 : 4;
+                        acc = fmaf(d * static_cast<float>(sc_signed) * static_cast<float>(low2 - hi_sub), __bfloat162float(xb[nh * 128 + s * 32 + lane]), acc);
+                    }
+                }
+                break;
+            }
+            case 20u: {
+                const float d = half_le_bytes_to_f32(blk[0], blk[1]);
+                const uint8_t b = blk[2 + (lane & 15)];
+                const uint32_t nib = (lane < 16) ? (b & 0x0Fu) : (b >> 4);
+                acc = fmaf(d * static_cast<float>(iq4nl_val_dev(nib)), __bfloat162float(xb[lane]), acc);
+                break;
+            }
+            case 23u: {
+                const float d = half_le_bytes_to_f32(blk[0], blk[1]);
+                const uint16_t scales_h = static_cast<uint16_t>(blk[2]) | (static_cast<uint16_t>(blk[3]) << 8);
+                const uint8_t* scales_l = blk + 4;
+                const uint8_t* qs = blk + 8;
+                const uint32_t sub_half = static_cast<uint32_t>(lane >> 4);
+                const int j = lane & 15;
+                #pragma unroll
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int sl = (scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0F;
+                    const int sh = (scales_h >> (2 * ib)) & 0x03;
+                    const float dl = d * static_cast<float>((sl | (sh << 4)) - 32);
+                    const uint8_t qb = qs[ib * 16 + j];
+                    const uint32_t nib = (sub_half == 0u) ? (qb & 0x0Fu) : (qb >> 4);
+                    acc = fmaf(dl * static_cast<float>(iq4nl_val_dev(nib)), __bfloat162float(xb[ib * 32 + lane]), acc);
                 }
                 break;
             }

@@ -1316,14 +1316,21 @@ impl AdalnBackend {
         let off_qi8 = align(off_out_f32 + m_rows * out_dim * 4);
         let off_rsc = align(off_qi8 + m_rows * t_dim);
         let off_ci32 = align(off_rsc + m_rows * 4);
-        let off_act = align(off_ci32 + (m_rows * out_dim * 4).max(32 << 20));
-        let ws_bytes = align(off_act + m_rows * t_dim * 2);
+        let off_act = align(off_ci32 + (m_rows * out_dim * 4).max(48 << 20));
+        let ws_bytes = align(off_act + m_rows * (3 * t_dim + out_dim) * 2 + 4096);
 
-        let adaln_is_int8 = matches!(
-            st.module_quant_spec("blocks.0.adaln_proj.linear")?,
-            dinkster_safetensors::QuantSpec::Int8Tensorwise { .. }
-        );
-        let adaln_slot_bytes = if adaln_is_int8 { 280 << 20 } else { 544 << 20 };
+        let mut max_adaln_bytes = 0usize;
+        for bi in 0..NUM_LAYERS {
+            let b_est = estimate_packed_linear_bytes(
+                &st,
+                &format!("blocks.{bi}.adaln_proj.linear"),
+                DType::BF16,
+            )?;
+            if b_est > max_adaln_bytes {
+                max_adaln_bytes = b_est;
+            }
+        }
+        let adaln_slot_bytes = ((max_adaln_bytes + (8 << 20)) + ((2 << 20) - 1)) & !((2 << 20) - 1);
 
         let ws = VmmAllocation::alloc(backend, ws_bytes)?;
         let weight_slots = [
@@ -2157,11 +2164,16 @@ impl MiniMaxH3Model {
         );
         let ws = VmmAllocation::alloc(backend, wsl.total_ws)?;
 
-        let est_b0 = estimate_packed_linear_bytes(st, "blocks.0.attn.qkv_proj", DType::BF16)?
-            + estimate_packed_linear_bytes(st, "blocks.0.attn.out_proj", DType::BF16)?
-            + estimate_packed_linear_bytes(st, "blocks.0.mlp.fc1", DType::BF16)?
-            + estimate_packed_linear_bytes(st, "blocks.0.mlp.fc2", DType::BF16)?;
-        let dit_block_cap = ((est_b0 + (4 << 20)) + ((2 << 20) - 1)) & !((2 << 20) - 1);
+        let mut block_caps = Vec::with_capacity(NUM_LAYERS);
+        for bi in 0..NUM_LAYERS {
+            let pfx = format!("blocks.{bi}");
+            let est = estimate_packed_linear_bytes(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{pfx}.attn.out_proj"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc1"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc2"), DType::BF16)?;
+            block_caps.push(((est + (4 << 20)) + ((2 << 20) - 1)) & !((2 << 20) - 1));
+        }
+        let dit_block_cap = block_caps.iter().copied().max().unwrap_or(64 << 20);
         let headroom = (32 << 20) + extra_vmm_headroom_bytes;
 
         fn pack_dit_sink(
@@ -2272,14 +2284,13 @@ impl MiniMaxH3Model {
             )?;
             (specs, streamer)
         } else {
-            BlockStreamer::build_streaming(
+            BlockStreamer::build_streaming_with_caps(
                 backend,
-                NUM_LAYERS,
-                dit_block_cap,
+                &block_caps,
                 headroom,
                 |i, sw| pack_dit_sink(st, i, None, sw),
                 |i| {
-                    let mut b = BlobBuilder::from_vec(vec![0u8; dit_block_cap]);
+                    let mut b = BlobBuilder::with_capacity(block_caps[i]);
                     let sp = pack_dit_sink(st, i, None, &mut b)?;
                     Ok((sp, b.finish_vec()))
                 },

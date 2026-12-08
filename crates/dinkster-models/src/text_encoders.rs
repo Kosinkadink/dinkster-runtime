@@ -1318,8 +1318,22 @@ impl SpieceUnigramTokenizer {
             }
         }
 
+        Self::from_pieces(
+            &pieces,
+            byte_fallback,
+            add_dummy_prefix,
+            remove_extra_whitespaces,
+        )
+    }
+
+    pub fn from_pieces(
+        pieces: &[(String, f32, u32)],
+        byte_fallback: bool,
+        add_dummy_prefix: bool,
+        remove_extra_whitespaces: bool,
+    ) -> Result<Self> {
         if pieces.is_empty() {
-            bail!("SentencePiece ModelProto contained 0 pieces");
+            bail!("SentencePiece vocabulary contained 0 pieces");
         }
 
         let mut trie = vec![SpTrieNode::default()];
@@ -1816,6 +1830,19 @@ impl T5EncoderEngine {
             Some(SpieceUnigramTokenizer::from_proto_bytes(
                 st.bytes("spiece_model")?,
             )?)
+        } else if let Some(pcs) = st.gguf_spiece_vocab() {
+            let add_space = st
+                .metadata_str("tokenizer.ggml.add_space_prefix")
+                .map(|v| v != "false" && v != "0")
+                .unwrap_or(true);
+            let rem_ws = st
+                .metadata_str("tokenizer.ggml.remove_extra_whitespaces")
+                .map(|v| v == "true" || v == "1")
+                .unwrap_or(true);
+            let has_bytes = pcs.iter().filter(|(_, _, pt)| *pt == 6).count() == 256;
+            Some(SpieceUnigramTokenizer::from_pieces(
+                pcs, has_bytes, add_space, rem_ws,
+            )?)
         } else {
             None
         };
@@ -1972,6 +1999,19 @@ impl T5EncoderEngine {
         let raw = self.st.bytes(&self.embed_key)?;
         let row = (tid as usize).min(self.vocab_size - 1);
         let d = self.d_model;
+        if let Some(gt) = self.st.tensor_ggml_type(&self.embed_key) {
+            let (blk_elems, blk_bytes) = dinkster_safetensors::gguf::ggml_type_block_info(gt)?;
+            let row_bytes = (d / blk_elems) * blk_bytes;
+            let row_vals = dinkster_safetensors::gguf::dequantize_gguf_to_f32(
+                gt,
+                &raw[row * row_bytes..(row + 1) * row_bytes],
+                d,
+            )?;
+            for (o, &v) in dst.iter_mut().zip(row_vals.iter()) {
+                *o = if v.is_nan() { 0.0 } else { v };
+            }
+            return Ok(());
+        }
         match m.dtype {
             DType::F16 => {
                 let s = &raw[row * d * 2..(row + 1) * d * 2];

@@ -26,10 +26,16 @@ pub const GGML_TYPE_Q3_K: u32 = 11;
 pub const GGML_TYPE_Q4_K: u32 = 12;
 pub const GGML_TYPE_Q5_K: u32 = 13;
 pub const GGML_TYPE_Q6_K: u32 = 14;
+pub const GGML_TYPE_IQ4_NL: u32 = 20;
+pub const GGML_TYPE_IQ4_XS: u32 = 23;
 pub const GGML_TYPE_I8: u32 = 24;
 pub const GGML_TYPE_I16: u32 = 25;
 pub const GGML_TYPE_I32: u32 = 26;
 pub const GGML_TYPE_BF16: u32 = 30;
+
+const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
 
 /// Returns `(block_elems, block_bytes)` for a supported `ggml_type`.
 pub fn ggml_type_block_info(ggml_type: u32) -> Result<(usize, usize)> {
@@ -50,6 +56,8 @@ pub fn ggml_type_block_info(ggml_type: u32) -> Result<(usize, usize)> {
         GGML_TYPE_Q4_K => Ok((256, 144)),
         GGML_TYPE_Q5_K => Ok((256, 176)),
         GGML_TYPE_Q6_K => Ok((256, 210)),
+        GGML_TYPE_IQ4_NL => Ok((32, 18)),
+        GGML_TYPE_IQ4_XS => Ok((256, 136)),
         other => bail!("Unsupported GGUF ggml_type={other}"),
     }
 }
@@ -67,6 +75,8 @@ pub fn is_quantized_ggml_type(ggml_type: u32) -> bool {
             | GGML_TYPE_Q4_K
             | GGML_TYPE_Q5_K
             | GGML_TYPE_Q6_K
+            | GGML_TYPE_IQ4_NL
+            | GGML_TYPE_IQ4_XS
     )
 }
 
@@ -75,6 +85,7 @@ pub struct ParsedGguf {
     pub metadata: HashMap<String, String>,
     pub tensors: HashMap<String, TensorMeta>,
     pub ggml_types: HashMap<String, u32>,
+    pub spiece_vocab: Option<Vec<(String, f32, u32)>>,
 }
 
 struct Cursor<'a> {
@@ -166,6 +177,31 @@ fn read_gguf_value_as_string(cur: &mut Cursor<'_>, vtype: u32) -> Result<Option<
     }
 }
 
+fn remap_t5_gguf_key(mut k: String) -> String {
+    const T5_SD_MAP: &[(&str, &str)] = &[
+        ("enc.", "encoder."),
+        (".blk.", ".block."),
+        ("token_embd", "shared"),
+        ("output_norm", "final_layer_norm"),
+        ("attn_q", "layer.0.SelfAttention.q"),
+        ("attn_k", "layer.0.SelfAttention.k"),
+        ("attn_v", "layer.0.SelfAttention.v"),
+        ("attn_o", "layer.0.SelfAttention.o"),
+        ("attn_norm", "layer.0.layer_norm"),
+        ("attn_rel_b", "layer.0.SelfAttention.relative_attention_bias"),
+        ("ffn_up", "layer.1.DenseReluDense.wi_1"),
+        ("ffn_down", "layer.1.DenseReluDense.wo"),
+        ("ffn_gate", "layer.1.DenseReluDense.wi_0"),
+        ("ffn_norm", "layer.1.layer_norm"),
+    ];
+    for &(src, dst) in T5_SD_MAP {
+        if k.contains(src) {
+            k = k.replace(src, dst);
+        }
+    }
+    k
+}
+
 pub fn parse_gguf_mmap(path: &Path, mmap: &[u8]) -> Result<ParsedGguf> {
     let mut cur = Cursor::new(mmap);
     let magic = cur.take(4)?;
@@ -185,10 +221,58 @@ pub fn parse_gguf_mmap(path: &Path, mmap: &[u8]) -> Result<ParsedGguf> {
     let mut metadata = HashMap::with_capacity(n_kv + 2);
     metadata.insert("__format__".to_string(), "gguf".to_string());
     let mut alignment: usize = 32;
+    let mut orig_shapes: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut ggml_tokens: Option<Vec<String>> = None;
+    let mut ggml_scores: Option<Vec<f32>> = None;
+    let mut ggml_ttypes: Option<Vec<u32>> = None;
 
     for _ in 0..n_kv {
         let key = cur.string()?;
         let vtype = cur.u32()?;
+        if vtype == 9 {
+            let elem_t = cur.u32()?;
+            let len = cur.u64()? as usize;
+            if let Some(tname) = key.strip_prefix("comfy.gguf.orig_shape.") {
+                if elem_t == 5 || elem_t == 4 {
+                    let mut dims = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        let d = cur.u32()? as i32;
+                        if d > 0 {
+                            dims.push(d as usize);
+                        }
+                    }
+                    if !dims.is_empty() {
+                        orig_shapes.insert(tname.to_string(), dims);
+                    }
+                    continue;
+                }
+            } else if key == "tokenizer.ggml.tokens" && elem_t == 8 {
+                let mut v = Vec::with_capacity(len);
+                for _ in 0..len {
+                    v.push(cur.string()?);
+                }
+                ggml_tokens = Some(v);
+                continue;
+            } else if key == "tokenizer.ggml.scores" && elem_t == 6 {
+                let mut v = Vec::with_capacity(len);
+                for _ in 0..len {
+                    v.push(cur.f32()?);
+                }
+                ggml_scores = Some(v);
+                continue;
+            } else if key == "tokenizer.ggml.token_type" && (elem_t == 5 || elem_t == 4) {
+                let mut v = Vec::with_capacity(len);
+                for _ in 0..len {
+                    v.push(cur.u32()?);
+                }
+                ggml_ttypes = Some(v);
+                continue;
+            }
+            for _ in 0..len {
+                let _ = read_gguf_value_as_string(&mut cur, elem_t)?;
+            }
+            continue;
+        }
         if let Some(val_str) = read_gguf_value_as_string(&mut cur, vtype)? {
             if key == "general.alignment" {
                 if let Ok(a) = val_str.parse::<usize>() {
@@ -200,6 +284,32 @@ pub fn parse_gguf_mmap(path: &Path, mmap: &[u8]) -> Result<ParsedGguf> {
             metadata.insert(key, val_str);
         }
     }
+
+    let is_t5_arch = matches!(
+        metadata.get("general.architecture").map(String::as_str),
+        Some("t5") | Some("t5encoder")
+    );
+    let spiece_vocab = if metadata.get("tokenizer.ggml.model").map(String::as_str) == Some("t5") {
+        if let (Some(toks), Some(scs)) = (ggml_tokens, ggml_scores) {
+            if toks.len() == scs.len() && !toks.is_empty() {
+                let mut pcs = Vec::with_capacity(toks.len());
+                for (i, (tok, sc)) in toks.into_iter().zip(scs.into_iter()).enumerate() {
+                    let pt = ggml_ttypes
+                        .as_ref()
+                        .and_then(|tt| tt.get(i).copied())
+                        .unwrap_or(1);
+                    pcs.push((tok, sc, pt));
+                }
+                Some(pcs)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     struct RawEntry {
         name: String,
@@ -234,10 +344,23 @@ pub fn parse_gguf_mmap(path: &Path, mmap: &[u8]) -> Result<ParsedGguf> {
             1
         };
         let byte_len = outer_prod * (inner / blk_elems) * blk_bytes;
-        let mut shape = ne;
-        shape.reverse();
+        let mut shape = if let Some(osh) = orig_shapes.remove(&name) {
+            osh
+        } else {
+            let mut s = ne;
+            s.reverse();
+            s
+        };
+        if shape.is_empty() {
+            shape.push(1);
+        }
+        let mapped_name = if is_t5_arch {
+            remap_t5_gguf_key(name)
+        } else {
+            name
+        };
         entries.push(RawEntry {
-            name,
+            name: mapped_name,
             shape,
             ggml_type,
             rel_off,
@@ -292,6 +415,7 @@ pub fn parse_gguf_mmap(path: &Path, mmap: &[u8]) -> Result<ParsedGguf> {
         metadata,
         tensors,
         ggml_types,
+        spiece_vocab,
     })
 }
 
@@ -438,6 +562,75 @@ fn dequant_one_block_f32(ggml_type: u32, blk: &[u8], out: &mut [f32]) {
                 }
             }
         }
+        GGML_TYPE_Q2_K => {
+            let scales = &blk[0..16];
+            let qs = &blk[16..80];
+            let d = f16_le(blk[80], blk[81]);
+            let dmin = f16_le(blk[82], blk[83]);
+            for n in 0..2 {
+                let q_b = &qs[n * 32..(n + 1) * 32];
+                for s in 0..4 {
+                    let shift = s * 2;
+                    for l in 0..32 {
+                        let is = n * 8 + s * 2 + (l / 16);
+                        let sc = scales[is];
+                        let dl = d * ((sc & 0x0F) as f32);
+                        let ml = dmin * ((sc >> 4) as f32);
+                        out[n * 128 + s * 32 + l] = dl * (((q_b[l] >> shift) & 3) as f32) - ml;
+                    }
+                }
+            }
+        }
+        GGML_TYPE_Q3_K => {
+            let hmask = &blk[0..32];
+            let qs = &blk[32..96];
+            let scales = &blk[96..108];
+            let d = f16_le(blk[108], blk[109]);
+            for n in 0..2 {
+                let q_b = &qs[n * 32..(n + 1) * 32];
+                for s in 0..4 {
+                    let shift = s * 2;
+                    let hbit = n * 4 + s;
+                    for l in 0..32 {
+                        let is = n * 8 + s * 2 + (l / 16);
+                        let lsc = (scales[is & 7] >> ((is >> 3) * 4)) & 0x0F;
+                        let hsc = (scales[8 + (is & 3)] >> ((is >> 2) * 2)) & 0x03;
+                        let sc_signed = ((lsc | (hsc << 4)) as i32) - 32;
+                        let low2 = ((q_b[l] >> shift) & 3) as i32;
+                        let hi_sub = if ((hmask[l] >> hbit) & 1) != 0 { 0 } else { 4 };
+                        out[n * 128 + s * 32 + l] =
+                            d * (sc_signed as f32) * ((low2 - hi_sub) as f32);
+                    }
+                }
+            }
+        }
+        GGML_TYPE_IQ4_NL => {
+            let d = f16_le(blk[0], blk[1]);
+            for j in 0..16 {
+                let x0 = KVALUES_IQ4NL[(blk[2 + j] & 0x0F) as usize] as f32;
+                let x1 = KVALUES_IQ4NL[(blk[2 + j] >> 4) as usize] as f32;
+                out[j] = d * x0;
+                out[j + 16] = d * x1;
+            }
+        }
+        GGML_TYPE_IQ4_XS => {
+            let d = f16_le(blk[0], blk[1]);
+            let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+            let scales_l = &blk[4..8];
+            let qs = &blk[8..136];
+            for ib in 0..8 {
+                let sl = (scales_l[ib / 2] >> (4 * (ib & 1))) & 0x0F;
+                let sh = ((scales_h >> (2 * ib)) & 0x03) as u8;
+                let ls = ((sl | (sh << 4)) as i32) - 32;
+                let dl = d * (ls as f32);
+                let q_sub = &qs[ib * 16..(ib + 1) * 16];
+                let o_sub = &mut out[ib * 32..(ib + 1) * 32];
+                for j in 0..16 {
+                    o_sub[j] = dl * (KVALUES_IQ4NL[(q_sub[j] & 0x0F) as usize] as f32);
+                    o_sub[j + 16] = dl * (KVALUES_IQ4NL[(q_sub[j] >> 4) as usize] as f32);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -459,9 +652,13 @@ pub fn dequantize_gguf_to_f32(ggml_type: u32, raw: &[u8], numel: usize) -> Resul
             | GGML_TYPE_Q4_1
             | GGML_TYPE_Q5_0
             | GGML_TYPE_Q5_1
+            | GGML_TYPE_Q2_K
+            | GGML_TYPE_Q3_K
             | GGML_TYPE_Q4_K
             | GGML_TYPE_Q5_K
             | GGML_TYPE_Q6_K
+            | GGML_TYPE_IQ4_NL
+            | GGML_TYPE_IQ4_XS
     ) {
         bail!("CPU dequantization not implemented for GGUF ggml_type={ggml_type}");
     }

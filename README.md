@@ -242,6 +242,19 @@ Closing both shared architecture seams (`benches/run_v12_unified_seams.py`, raw 
 | `.scale_weight` `FP8` & `MixedSiblings` (`Chroma1-HD` & `Qwen-Image 20B`) | `BF16`: `17.63 GiB` (`Chroma`) / `39.02 GiB` (`Qwen-Image`) | `Chroma .scale_weight`: `9.56 GiB`; `Chroma fp8mixed`: `9.83 GiB`; `Qwen-Image fp8mixed`: `20.19 GiB` (`93.61 ms`) | `1.79x - 1.93x` VMM savings (`0` `BF16` inflation) | `Chroma`: `cos = 0.997018` / `0.999851`; `Qwen`: `cos = 0.999289` |
 | Blanket 2-GPU `UniversalMultiGpuEngine` (`NextDiT` `Z-Image`, `0` family MGPU code) | 1-GPU: `1,191.37 ms` (`CFG=4`, 4s) / `996.15 ms` (`1280x1280` 4-tile MD, 3s) | 2-GPU `Guidance`: `629.13 ms`; 2-GPU `Window`: `536.96 ms` | `1.89x` (`Guidance`) / `1.86x` (`Window`) | `Guidance`: `cos = 1.000000` (`diff = 4.77e-7`); `Window`: `cos = 0.999995` |
 
+### 16. Universal Per-Layer Mixed Precision, Unsloth Dynamic GGUF (`Q2_K`/`Q3_K`/`IQ4_NL`/`IQ4_XS`), Standalone T5 GGUF, & Head-to-Head `ComfyUI-GGUF` Benchmarks (`v13`)
+
+Universal per-layer mixed-precision execution (`FP32` + `BF16` + `FP16` + `FP8` + `FP8+SVD` + `MXFP8` + `INT8` + `W4A8` + `NVFP4` + `GGUF` inside the same checkpoint and same fused `MixedSiblings`, honoring explicit `F32` layers inside mixed checkpoints with true IEEE `FP32` GEMM compute while keeping legacy pure-`F32` archives on `BF16` Tensor Cores), exact per-block variable-arena (`VarArena`) sizing across 100% of models (`LTX-2.5`, `MiniMax-H3`, `MiniMaxVideoVae`, `LLM`), standalone `T5EncoderEngine` GGUF support (embedded `tokenizer.ggml.*` SentencePiece Unigram vocab + `T5_SD_MAP` + `0`-VRAM on-the-fly row dequantization), and native GPU `Q2_K` / `Q3_K` / `IQ4_NL` / `IQ4_XS` kernels for Unsloth Dynamic 2.0 GGUF (`benches/run_v13_mixed_and_gguf_vs_comfy.py`, raw summary in `benches/results/v13_mixed_and_gguf/v13_summary.json`):
+
+| Workload & Checkpoint (`RTX PRO 6000 Blackwell`) | `city96/ComfyUI-GGUF@1.1.4` / Ref | `dinkster-runtime` (`v13`) | Speedup / Savings | Numerical Parity |
+| :--- | :---: | :---: | :---: | :---: |
+| 8-Encoding Mixed DiT Torture (`FP32+BF16+FP16+FP8+FP8_SVD+MXFP8+INT8+NVFP4` in 1 `NextDiT` ckpt, incl. `[MXFP8, FP8]` & `[FP32, NVFP4]` `MixedSiblings`) | Exact `BF16` reference | `5.77 ms` warm step (`2,195 MiB` VMM) | All 8 formats + `FP32` GEMM in 1 model | `cos = 0.996967` vs `BF16` |
+| Real `flux1-dev-Q8_0.gguf` (`12.7 GB`, `512x512` step) | `126.26 ms` (`ComfyUI-GGUF`) | `82.72 ms` (`84.22 ms` IPC wall) | `1.53x` faster (`1.50x` IPC wall) | `cos = 0.999938` |
+| Real `flux1-dev-Q8_0.gguf` (`12.7 GB`, `1024x1024` step) | `282.36 ms` (`ComfyUI-GGUF`) | `233.62 ms` (`235.19 ms` IPC wall) | `1.21x` faster (`1.20x` IPC wall) | `cos = 0.999895` |
+| Real `umt5-xxl-encoder-Q8_0.gguf` (`6.04 GB`, `[1, 512, 4096]` prompt encode) | `3.79s` cold, `111.71 ms` warm, `7.07 GiB` VRAM (`ComfyUI-GGUF`) | `1.15s` cold, `37.44 ms` warm (`44.08 ms` RPC), `5.53 GiB` VMM (`0` embed VRAM) | `3.30x` cold, `2.98x` warm (`2.53x` RPC), `-1.53 GiB` VRAM | `cos = 0.999658` vs `ComfyUI-GGUF` (`0.999632` vs `FP16`) |
+| Unsloth Dynamic K-Quant Mix `.gguf` (`F32+F16+Q8_0+Q6_K+Q4_K+Q3_K+Q2_K`, `1024x1024`) | `38.48 ms` (`ComfyUI-GGUF` GPU ATen) | `23.26 ms` (`24.90 ms` IPC wall) | `1.65x` faster (`1.55x` IPC wall) | `cos = 0.999963` |
+| Unsloth `UD-Q4_K_XL`-Style Mix `.gguf` (`+ IQ4_XS & IQ4_NL` i-quants, `1024x1024`) | `818.79 ms` (`ComfyUI-GGUF` CPU NumPy fallback) | `23.81 ms` (`25.35 ms` IPC wall, 100% GPU) | `34.38x` faster (`32.30x` IPC wall) | `cos = 0.999965` |
+
 Raw benchmark and parity JSON records are stored in `benches/results/`.
 
 ## Building, Packaging, & Running

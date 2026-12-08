@@ -721,10 +721,20 @@ pub fn decode_minimax_video_vae(
     let max_m = max_tile_batch * max_s_tok;
 
     let align = |x: usize| (x + 255) & !255;
-    let needs_q_scratch = !matches!(
-        st.module_quant_spec("decoder.transformer_blocks.0.ff.w1")?,
-        QuantSpec::Unquantized(_)
-    );
+    let mut needs_q_scratch = false;
+    for i in 0..arch.num_layers {
+        let pfx = format!("decoder.transformer_blocks.{i}");
+        for sub in ["attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2"] {
+            match st.module_quant_spec(&format!("{pfx}.{sub}"))? {
+                QuantSpec::Unquantized(dt) => {
+                    if dt == DType::F32 && st.has_mixed_non_f32_weights() {
+                        needs_q_scratch = true;
+                    }
+                }
+                _ => needs_q_scratch = true,
+            }
+        }
+    }
     let qkv_or_w1 = arch.ffn_w1_out.max(arch.qkv_dim);
     let attn_or_proj = arch.proj_out_dim.max(arch.dim);
     let off_in_f16 = 0usize;

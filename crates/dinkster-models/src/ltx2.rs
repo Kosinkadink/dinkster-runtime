@@ -14,11 +14,12 @@ use dinkster_kernels::{
     dk_transpose_to_bf16, flash_attn_bf16_checked, has_cutlass_int8, EpilogueMode, InputAct,
 };
 use dinkster_nn::{
-    exec_linear, pack_combined_linears, pack_linear, prewarm_linear, prewarm_linear_exec,
+    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, prewarm_linear,
+    prewarm_linear_exec,
     runtime_ext::{
         AttentionConfig, ContextWindowConfig, DenseAttentionKind, StepCacheConfig, StepCacheStats,
     },
-    BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec,
+    BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec, SliceBlobWriter,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::{
@@ -919,6 +920,39 @@ fn pack_cross_attn(st: &SafetensorsFile, pfx: &str, b: &mut impl BlobSink) -> Re
     })
 }
 
+fn estimate_self_attn_bytes(st: &SafetensorsFile, pfx: &str) -> Result<usize> {
+    Ok(estimate_packed_linear_bytes(st, &format!("{pfx}.to_q"), DType::BF16)?
+        + estimate_packed_linear_bytes(st, &format!("{pfx}.to_k"), DType::BF16)?
+        + estimate_packed_linear_bytes(st, &format!("{pfx}.to_v"), DType::BF16)?
+        + estimate_packed_linear_bytes(st, &format!("{pfx}.to_gate_logits"), DType::BF16)?
+        + estimate_packed_linear_bytes(st, &format!("{pfx}.to_out.0"), DType::BF16)?
+        + 65536)
+}
+
+fn estimate_cross_attn_bytes(st: &SafetensorsFile, pfx: &str) -> Result<usize> {
+    Ok(estimate_packed_linear_bytes(st, &format!("{pfx}.to_q"), DType::BF16)?
+        + estimate_packed_linear_bytes(st, &format!("{pfx}.to_k"), DType::BF16)?
+        + estimate_packed_linear_bytes(st, &format!("{pfx}.to_v"), DType::BF16)?
+        + estimate_packed_linear_bytes(st, &format!("{pfx}.to_gate_logits"), DType::BF16)?
+        + estimate_packed_linear_bytes(st, &format!("{pfx}.to_out.0"), DType::BF16)?
+        + 65536)
+}
+
+fn estimate_ltx2_block_bytes(st: &SafetensorsFile, key_pfx: &str, bi: usize) -> Result<usize> {
+    let bp = format!("{key_pfx}transformer_blocks.{bi}");
+    Ok(estimate_self_attn_bytes(st, &format!("{bp}.attn1"))?
+        + estimate_cross_attn_bytes(st, &format!("{bp}.attn2"))?
+        + estimate_self_attn_bytes(st, &format!("{bp}.audio_attn1"))?
+        + estimate_cross_attn_bytes(st, &format!("{bp}.audio_attn2"))?
+        + estimate_cross_attn_bytes(st, &format!("{bp}.audio_to_video_attn"))?
+        + estimate_cross_attn_bytes(st, &format!("{bp}.video_to_audio_attn"))?
+        + estimate_packed_linear_bytes(st, &format!("{bp}.ff.net.0.proj"), DType::BF16)?
+        + estimate_packed_linear_bytes(st, &format!("{bp}.ff.net.2"), DType::BF16)?
+        + estimate_packed_linear_bytes(st, &format!("{bp}.audio_ff.net.0.proj"), DType::BF16)?
+        + estimate_packed_linear_bytes(st, &format!("{bp}.audio_ff.net.2"), DType::BF16)?
+        + (4 << 20))
+}
+
 fn pack_ltx2_block(st: &SafetensorsFile, key_pfx: &str, bi: usize, b: &mut impl BlobSink) -> Result<Ltx2BlockSpec> {
     let bp = format!("{key_pfx}transformer_blocks.{bi}");
     Ok(Ltx2BlockSpec {
@@ -982,9 +1016,9 @@ impl Ltx2Workspace {
             0
         };
         let cutlass_or_i32 = if has_cutlass_int8() {
-            32 << 20
+            48 << 20
         } else {
-            max_tok * LTX2_V_FF * 4
+            (max_tok * LTX2_V_FF * 4).max(48 << 20)
         };
         let shared_scratch = cutlass_or_i32.max(ck_bytes);
 
@@ -1017,7 +1051,7 @@ impl Ltx2Workspace {
         let off_rsc = align(off_qi8 + max_tok * LTX2_V_FF);
         let off_ci32 = align(off_rsc + max_tok * 4);
         let off_act = align(off_ci32 + shared_scratch);
-        let off_io_f32 = align(off_act + max_tok * LTX2_V_FF * 2 + 4096);
+        let off_io_f32 = align(off_act + max_tok * (3 * LTX2_V_FF + LTX2_V_FF) * 2 + 4096);
         let total_bytes = align(off_io_f32 + max_tok * LTX2_V_IN_CH * 4 * 2);
 
         Self {
@@ -1196,20 +1230,18 @@ impl Ltx2AvModel {
             )?;
         }
 
-        let block_is_int8 = matches!(
-            st.module_quant_spec(&format!("{key_pfx}transformer_blocks.0.ff.net.0.proj"))?,
-            dinkster_safetensors::QuantSpec::Int8Tensorwise { .. }
-        );
-        let block_cap = if block_is_int8 { 416 << 20 } else { 832 << 20 };
+        let mut block_caps = Vec::with_capacity(LTX2_NUM_LAYERS);
+        for bi in 0..LTX2_NUM_LAYERS {
+            block_caps.push(estimate_ltx2_block_bytes(st, key_pfx, bi)?);
+        }
 
-        let (specs, streamer) = BlockStreamer::build_streaming(
+        let (specs, streamer) = BlockStreamer::build_streaming_with_caps(
             backend,
-            LTX2_NUM_LAYERS,
-            block_cap,
+            &block_caps,
             32 << 20,
-            |bi, sw| pack_ltx2_block(st, key_pfx, bi, sw),
+            |bi, sw: &mut SliceBlobWriter<'_>| pack_ltx2_block(st, key_pfx, bi, sw),
             |bi| {
-                let mut b = BlobBuilder::from_vec(vec![0u8; block_cap]);
+                let mut b = BlobBuilder::with_capacity(block_caps[bi]);
                 let sp = pack_ltx2_block(st, key_pfx, bi, &mut b)?;
                 Ok((sp, b.finish_vec()))
             },

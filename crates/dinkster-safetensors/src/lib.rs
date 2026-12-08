@@ -107,6 +107,24 @@ pub struct SafetensorsFile {
     tensors: HashMap<String, TensorMeta>,
     owned_tensors: HashMap<String, Vec<u8>>,
     ggml_types: HashMap<String, u32>,
+    gguf_spiece_vocab: Option<Vec<(String, f32, u32)>>,
+    has_non_f32_weights: bool,
+}
+
+fn detect_has_non_f32_weights(
+    layer_quant_map: &HashMap<String, ComfyQuantConfig>,
+    tensors: &HashMap<String, TensorMeta>,
+    ggml_types: &HashMap<String, u32>,
+) -> bool {
+    if !layer_quant_map.is_empty() || !ggml_types.is_empty() {
+        return true;
+    }
+    tensors.iter().any(|(k, m)| {
+        k.ends_with(".comfy_quant")
+            || k.ends_with(".weight_scale")
+            || k.ends_with(".scale_weight")
+            || (k.ends_with(".weight") && m.dtype != DType::F32)
+    })
 }
 
 impl SafetensorsFile {
@@ -121,6 +139,11 @@ impl SafetensorsFile {
         // Zero-copy GGUF v2/v3 archive detection (`b"GGUF"`)
         if mmap.len() >= 4 && &mmap[0..4] == b"GGUF" {
             let parsed = gguf::parse_gguf_mmap(&path, &mmap)?;
+            let has_non_f32_weights = detect_has_non_f32_weights(
+                &HashMap::new(),
+                &parsed.tensors,
+                &parsed.ggml_types,
+            );
             return Ok(Self {
                 path,
                 mmap,
@@ -130,6 +153,8 @@ impl SafetensorsFile {
                 tensors: parsed.tensors,
                 owned_tensors: HashMap::new(),
                 ggml_types: parsed.ggml_types,
+                gguf_spiece_vocab: parsed.spiece_vocab,
+                has_non_f32_weights,
             });
         }
 
@@ -138,15 +163,20 @@ impl SafetensorsFile {
             let (tensors, owned_tensors) = ckpt::parse_pytorch_zip_ckpt(&path, &mmap)?;
             let mut metadata = HashMap::new();
             metadata.insert("__format__".to_string(), "pytorch_zip_ckpt".to_string());
+            let empty_qm = HashMap::new();
+            let empty_gt = HashMap::new();
+            let has_non_f32_weights = detect_has_non_f32_weights(&empty_qm, &tensors, &empty_gt);
             return Ok(Self {
                 path,
                 mmap,
                 header_offset: 0,
                 metadata,
-                layer_quant_map: HashMap::new(),
+                layer_quant_map: empty_qm,
                 tensors,
                 owned_tensors,
-                ggml_types: HashMap::new(),
+                ggml_types: empty_gt,
+                gguf_spiece_vocab: None,
+                has_non_f32_weights,
             });
         }
 
@@ -218,6 +248,9 @@ impl SafetensorsFile {
             }
         }
 
+        let empty_gt = HashMap::new();
+        let has_non_f32_weights = detect_has_non_f32_weights(&layer_quant_map, &tensors, &empty_gt);
+
         Ok(Self {
             path,
             mmap,
@@ -226,8 +259,22 @@ impl SafetensorsFile {
             layer_quant_map,
             tensors,
             owned_tensors: HashMap::new(),
-            ggml_types: HashMap::new(),
+            ggml_types: empty_gt,
+            gguf_spiece_vocab: None,
+            has_non_f32_weights,
         })
+    }
+
+    pub fn gguf_spiece_vocab(&self) -> Option<&[(String, f32, u32)]> {
+        self.gguf_spiece_vocab.as_deref()
+    }
+
+    /// Returns `true` when the archive contains any quantized or sub-FP32 (`BF16`/`FP16`/`FP8`/`INT8`/`NVFP4`/`MXFP8`/`GGUF`)
+    /// weights, indicating that any linear weight explicitly stored as `F32` was intentionally kept in full `FP32`
+    /// precision (ComfyUI `manual_cast` mixed-precision semantics) rather than being a legacy all-`F32` checkpoint.
+    #[inline]
+    pub fn has_mixed_non_f32_weights(&self) -> bool {
+        self.has_non_f32_weights
     }
 
     pub fn is_pytorch_ckpt(&self) -> bool {
@@ -688,6 +735,15 @@ impl SafetensorsFile {
                     full_precision_mm: false,
                 });
             }
+        }
+        if w_meta.dtype == DType::I8
+            && (self.contains(&format!("{prefix}.weight_scale"))
+                || self.contains(&format!("{prefix}.scale_weight"))
+                || w_meta.shape.len() == 2)
+        {
+            return Ok(QuantSpec::Int8Tensorwise {
+                convrot_groupsize: 0,
+            });
         }
         Ok(QuantSpec::Unquantized(w_meta.dtype))
     }

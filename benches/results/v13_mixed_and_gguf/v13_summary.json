@@ -1,0 +1,126 @@
+{
+  "cuda_visible_devices": "GPU-73bdaf24-bdbd-c2ee-7442-08a7f4ab3b9d",
+  "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+  "torch_version": "2.15.0+cu132",
+  "comfyui_gguf_version": "city96/ComfyUI-GGUF@1.1.4",
+  "suite1_mixed_precision_8way_torture": {
+    "family": "nextdit",
+    "format_layer_counts": {
+      "FP32": 6,
+      "BF16": 13,
+      "FP16": 2,
+      "FP8": 2,
+      "FP8_SVD": 1,
+      "MXFP8": 1,
+      "INT8": 2,
+      "NVFP4": 2
+    },
+    "mixed_siblings_pairs_tested": [
+      "layers.0.feed_forward.[w1=MXFP8, w3=FP8]",
+      "layers.1.feed_forward.[w1=FP32, w3=NVFP4]"
+    ],
+    "cold_load_and_step_ms": 810.260145,
+    "warm_step_exec_ms": 5.773141,
+    "mixed_vmm_mib": 2195.3125,
+    "bf16_ref_vmm_mib": 2249.3125,
+    "cosine_vs_bf16_ref": 0.9969666600227356,
+    "max_abs_diff_vs_bf16_ref": 71.0
+  },
+  "suite2_flux1_dev_q8_0_gguf_vs_comfyui_gguf": {
+    "checkpoint": "flux1-dev-Q8_0.gguf",
+    "dinkster_cold_load_and_step_ms": 2041.9864738360047,
+    "comfyui_gguf_cold_load_and_step_ms": 2161.9929450098425,
+    "cold_load_speedup": 1.058769474093723,
+    "res_512x512": {
+      "dinkster_exec_median_ms": 82.718244,
+      "dinkster_ipc_wall_median_ms": 84.21830204315484,
+      "comfyui_gguf_median_ms": 126.26317609101534,
+      "speedup_exec_vs_comfyui_gguf": 1.5264247641791735,
+      "speedup_ipc_wall_vs_comfyui_gguf": 1.4992367814102452,
+      "dinkster_vmm_gib": 13.08917236328125,
+      "comfyui_gguf_peak_vram_gib": 12.15026330947876,
+      "cosine_vs_comfyui_gguf": 0.9999383091926575,
+      "max_abs_diff": 0.0703125
+    },
+    "res_1024x1024": {
+      "dinkster_exec_median_ms": 233.621746,
+      "dinkster_ipc_wall_median_ms": 235.1877389010042,
+      "comfyui_gguf_median_ms": 282.3616159148514,
+      "speedup_exec_vs_comfyui_gguf": 1.2086272821317388,
+      "speedup_ipc_wall_vs_comfyui_gguf": 1.2005796613134827,
+      "dinkster_vmm_gib": 14.08721923828125,
+      "comfyui_gguf_peak_vram_gib": 12.3429856300354,
+      "cosine_vs_comfyui_gguf": 0.9998950362205505,
+      "max_abs_diff": 0.078125
+    }
+  },
+  "suite3_umt5_xxl_q8_0_gguf_vs_comfyui_gguf": {
+    "checkpoint": "umt5-xxl-encoder-Q8_0.gguf",
+    "output_shape": [
+      1,
+      512,
+      4096
+    ],
+    "dinkster_cold_load_and_encode_ms": 1149.524345062673,
+    "comfyui_gguf_cold_load_and_encode_ms": 3788.0836001131684,
+    "cold_load_speedup": 3.295348738270209,
+    "dinkster_exec_median_ms": 37.442116999999996,
+    "dinkster_wall_median_ms": 44.08286605030298,
+    "comfyui_gguf_median_ms": 111.70653090812266,
+    "speedup_exec_vs_comfyui_gguf": 2.983445912209576,
+    "speedup_wall_vs_comfyui_gguf": 2.5340124387705254,
+    "dinkster_vmm_gib": 5.53448486328125,
+    "comfyui_gguf_peak_vram_gib": 7.068317890167236,
+    "vram_savings_ratio_vs_comfyui_gguf": 1.277141064575361,
+    "cosine_vs_comfyui_gguf": 0.9996582865715027,
+    "max_abs_diff_vs_comfyui_gguf": 0.061944782733917236,
+    "cosine_vs_umt5_fp16": 0.9996322989463806,
+    "max_abs_diff_vs_umt5_fp16": 0.087890625
+  },
+  "suite4_unsloth_dynamic_gguf_vs_comfyui_gguf": {
+    "dynamic_kquant_mix": {
+      "qtype_tensor_counts": {
+        "F32": 68,
+        "Q8_0": 4,
+        "Q4_K": 6,
+        "Q3_K": 4,
+        "F16": 8,
+        "Q6_K": 5,
+        "Q2_K": 5
+      },
+      "resolution": "1024x1024 (2 double + 4 single Flux blocks)",
+      "dinkster_exec_median_ms": 23.255632,
+      "dinkster_ipc_wall_median_ms": 24.89831019192934,
+      "comfyui_gguf_median_ms": 38.48024597391486,
+      "speedup_exec_vs_comfyui_gguf": 1.654663522965743,
+      "speedup_ipc_wall_vs_comfyui_gguf": 1.545496287791773,
+      "dinkster_vmm_mib": 3541.3125,
+      "comfyui_gguf_peak_vram_mib": 1913.66259765625,
+      "cosine_vs_comfyui_gguf": 0.9999634027481079,
+      "max_abs_diff": 0.1875
+    },
+    "dynamic_ud_iq4_mix": {
+      "qtype_tensor_counts": {
+        "F32": 68,
+        "Q8_0": 4,
+        "IQ4_XS": 2,
+        "Q3_K": 2,
+        "F16": 8,
+        "Q6_K": 5,
+        "Q2_K": 5,
+        "IQ4_NL": 2,
+        "Q4_K": 4
+      },
+      "resolution": "1024x1024 (2 double + 4 single Flux blocks)",
+      "dinkster_exec_median_ms": 23.814282,
+      "dinkster_ipc_wall_median_ms": 25.34827496856451,
+      "comfyui_gguf_median_ms": 818.7920849304646,
+      "speedup_exec_vs_comfyui_gguf": 34.38239645144307,
+      "speedup_ipc_wall_vs_comfyui_gguf": 32.30168861375711,
+      "dinkster_vmm_mib": 3551.3125,
+      "comfyui_gguf_peak_vram_mib": 1923.66259765625,
+      "cosine_vs_comfyui_gguf": 0.9999646544456482,
+      "max_abs_diff": 0.125
+    }
+  }
+}
