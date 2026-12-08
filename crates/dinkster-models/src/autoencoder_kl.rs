@@ -11,7 +11,7 @@ use dinkster_kernels::{
     dk_transpose_to_bf16, dk_upsample2x_nearest_nhwc_bf16,
 };
 
-/// 48 MiB L2-resident `im2col` tile cap (stays inside 96 MiB GPU L2 cache and eliminates multi-GiB HBM workspaces!).
+/// 48 MiB L2-resident `im2col` tile cap (stays inside 96 MiB GPU L2 cache and eliminates multi-GiB HBM workspaces).
 pub const IM2COL_TILE_CAP_BYTES: usize = 48 << 20;
 use dinkster_nn::orchestrator::{
     park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
@@ -1068,7 +1068,7 @@ impl AutoencoderKlEngine {
         let lat_hw = h_lat * w_lat;
         let align = |x: usize| (x + 255) & !255;
 
-        // Upper-bound activation & L2-tiled im2col sizes across levels (C=512 at H_lat..4*H_lat, C=256->128 at 8*H_lat!)
+        // Upper-bound activation & L2-tiled im2col sizes across levels (C=512 at H_lat..4*H_lat, C=256->128 at 8*H_lat)
         let max_act_elems = (n * max_hw * 256).max(n * (max_hw / 4).max(lat_hw) * 512);
         let act_bytes = align(max_act_elems * 2);
         let max_conv1_elems = (n * max_hw * 128).max(n * (max_hw / 4).max(lat_hw) * 512);

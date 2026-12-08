@@ -1,6 +1,6 @@
-//! Rescued `"MODEL_PATCH"` & DiT ControlNet Engines for `dinkster-runtime` (`v14` Phase 2):
-//!
-//! Unifies ComfyUI's ad-hoc `"MODEL_PATCH"` DiT control networks under the full `ControlSlotEnvelope` /
+//! DiT & Block-Wise ControlNet Engines for `dinkster-runtime`:
+//.
+//! Unifies DiT and `"MODEL_PATCH"` control networks under the `ControlSlotEnvelope` /
 //! `ControlScheduleDeviceTable` modulation system (2D `(Timestep x LatentFrame)` schedules, universal
 //! Soft/Custom per-block weight curves, `PositiveOnly` CFG lane scoping, spatial/temporal soft
 //! `weight_mask`, and multi-slot stacking):
@@ -1054,7 +1054,7 @@ impl QwenImageFunControlEngine {
             &lscratch,
         )?;
 
-        // 2. Patchify `hint` (auto-zero-padding `16 -> 33` channels when needed!) -> `control_img_in` -> `off_c`
+        // 2. Patchify `hint` (auto-zero-padding `16 -> 33` channels when needed) -> `control_img_in` -> `off_c`
         let hint_code = match hint_dtype {
             DType::BF16 => 1,
             DType::F16 => 2,
@@ -1233,7 +1233,7 @@ impl QwenImageFunControlEngine {
             stream,
         );
 
-        // 5. Stream `control_blocks[0..num_blocks]`!
+        // 5. Stream `control_blocks[0..num_blocks]`.
         let blocks_ref = &self.blocks;
         let num_heads = self.num_heads;
         let head_dim = self.head_dim;
@@ -1260,7 +1260,7 @@ impl QwenImageFunControlEngine {
             let blk = &entry.base;
             let blk_u8 = blk_gpu_ptr as *const u8;
 
-            // `if i == 0: c = block.before_proj(c) + hidden_states` (write into `norm_buf_ptr` so input `c_buf` never aliases output!)
+            // `if i == 0: c = block.before_proj(c) + hidden_states` (write into `norm_buf_ptr` so input `c_buf` never aliases output)
             if let Some(ref bp_spec) = entry.before_proj {
                 exec_linear(
                     be,
@@ -2263,7 +2263,7 @@ impl NextDiTFunControlEngine {
 
     /// Encodes `Flux`-normalized latent conditioning `[B, C_in, H_lat, W_lat]` (`16` or `33` channels;
     /// when `apply_flux_process_in == true`, applies `Flux().process_in(z) = (z - 0.1159) * 0.3611` to
-    /// the 16 control channels and optional 16 inpaint channels!) into cached `control_all_x_embedder` tokens!
+    /// the 16 control channels and optional 16 inpaint channels) into cached `control_all_x_embedder` tokens!
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_latent_cond_host_f32(
         &mut self,
@@ -2337,8 +2337,8 @@ impl NextDiTFunControlEngine {
                     }
                 } else if c_ctrl < 33 {
                     // Notice `ZImageControlPatch.encode_latent_cond` (`nodes_model_patch.py:67`):
-                    // when `mask is None` and `inpaint_image is None`, `mask = torch.zeros(...)` (NOT ones!)
-                    // Wait: check `nodes_model_patch.py:63-67`: `mask = torch.ones(...)` ONLY when `inpaint_image is not None`, else `torch.zeros(...)`!
+                    // when `mask is None` and `inpaint_image is None`, `mask = torch.zeros(...)` (NOT ones)
+                    // Wait: check `nodes_model_patch.py:63-67`: `mask = torch.ones(...)` ONLY when `inpaint_image is not None`, else `torch.zeros(...)`.
                     let fill_v = if inpaint_latent_f32.is_some() { 1.0 } else { 0.0 };
                     dst_m.fill(fill_v);
                 }
@@ -2884,7 +2884,7 @@ impl NextDiTControlHook for NextDiTFunControlEngine {
         let (_, off_x_pre, .., total) = self.step_offsets(b_lanes, s_img_raw);
         let s_base = self.ensure_state(total)?;
         let stream = backend.compute_stream();
-        // Stash `img_input[:, :s_img_raw]` (`img_pre_refiner_bf16`) matching `ZImageControlPatch`!
+        // Stash `img_input[:, :s_img_raw]` (`img_pre_refiner_bf16`) matching `ZImageControlPatch`.
         dk_copy_2d_strided_bf16(
             img_pre_refiner_bf16,
             (s_img_pad * self.dim) as i64,
@@ -2924,8 +2924,8 @@ impl NextDiTControlHook for NextDiTFunControlEngine {
 
         if self.broken {
             // `ZImage_Control.forward_noise_refiner_block` (`comfy/ldm/lumina/controlnet.py:143-154`):
-            // - `refiner_idx == 0`: runs `control_layers[0](c, x_pre)` -> injects `skip_0`!
-            // - `refiner_idx > 0`: runs `control_layers[1..N](c, x_pre)` -> keeps `skip` from `i == 1`, updates `c` through `N-1`!
+            // - `refiner_idx == 0`: runs `control_layers[0](c, x_pre)` -> injects `skip_0`.
+            // - `refiner_idx > 0`: runs `control_layers[1..N](c, x_pre)` -> keeps `skip` from `i == 1`, updates `c` through `N-1`.
             if refiner_idx == 0 {
                 self.run_one_control_entry(
                     backend,
@@ -3002,7 +3002,7 @@ impl NextDiTControlHook for NextDiTFunControlEngine {
         let s_base = self.ensure_state(total)?;
         let stream = backend.compute_stream();
         let s_tot = s_cap_pad + s_img_pad;
-        // Stash post-refiner `img_input[:, :s_img_raw]` (`joint_bf16[:, s_cap_pad .. s_cap_pad + s_img_raw]`)!
+        // Stash post-refiner `img_input[:, :s_img_raw]` (`joint_bf16[:, s_cap_pad .. s_cap_pad + s_img_raw]`)
         dk_copy_2d_strided_bf16(
             (joint_bf16 as *const u8).add(s_cap_pad * self.dim * 2) as *const c_void,
             (s_tot * self.dim) as i64,
@@ -3215,7 +3215,6 @@ pub struct MiniMaxH3FunControlEngine {
     aux_specs: Vec<H3FunBlockAuxSpec>,
     injection_layers: Vec<usize>,
     inpaint_post_norm: bool,
-    use_adaln_curves: bool,
     adaln_weights: Vec<(Vec<f32>, Vec<f32>)>, // `num_blocks` x `([96768, 8], [96768])`
 
     ws: VmmAllocation,
@@ -3358,7 +3357,6 @@ impl MiniMaxH3FunControlEngine {
             aux_specs,
             injection_layers,
             inpaint_post_norm,
-            use_adaln_curves,
             adaln_weights,
             ws,
             wsl,
@@ -3622,7 +3620,7 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         let stream = backend.compute_stream();
         let c_ptr = self.c_stream_vmm.as_ref().unwrap().as_ptr() as *mut c_void;
 
-        // 1. `c = h_init.clone()`, then `c[img_pos] = control_proj_in([zeros(cond_img_rows); target_rows])`!
+        // 1. `c = h_init.clone()`, then `c[img_pos] = control_proj_in([zeros(cond_img_rows); target_rows])`.
         dinkster_hal::d2d_copy_async(c_ptr, h_init_bf16, single_seq_bytes, stream)?;
 
         let mut all_img_in = vec![0.0f32; total_img_rows * H3_PATCH_DIM];
@@ -3678,12 +3676,12 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
             );
         }
 
-        // 2. Evaluate and upload 5-block AdaLN modulations into `self.ws[off_step_mods]`!
+        // 2. Evaluate and upload 5-block AdaLN modulations into `self.ws[off_step_mods]`.
         let step_mods = self.eval_control_step_mods(curve_tbl, grid_n, t_dim, unique_t);
         self.ws
             .upload_slice(self.wsl.off_step_mods, &step_mods, stream)?;
 
-        // 3. Stream all `num_blocks` `ControlDiTBlock`s and store `after_proj(c)` in `skips_vmm[bi]`!
+        // 3. Stream all `num_blocks` `ControlDiTBlock`s and store `after_proj(c)` in `skips_vmm[bi]`.
         let specs_ref = &self.specs;
         let aux_ref = &self.aux_specs;
         let wsl_ref = &self.wsl;
@@ -3702,7 +3700,7 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
                 act_buf: ws_ref.ptr_offset(wsl_ref.off_act),
             };
             if let Some(ref bp_spec) = aux.before_proj {
-                // `c = before_proj(c) + h_init` (using `off_norm` as temporary destination before copying back to `c_ptr`!)
+                // `c = before_proj(c) + h_init` (using `off_norm` as temporary destination before copying back to `c_ptr`)
                 let tmp_ptr = ws_ref.ptr_offset(wsl_ref.off_norm);
                 exec_linear(
                     be,
@@ -3834,7 +3832,7 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         }
 
         // 2. Target video rows (`target_video_start .. target_video_start + vid_t * h_tok * w_tok`):
-        //    Full 2D `(LatentFrame x SpatialMask)` modulation via `ControlScheduleDeviceTable`!
+        //    Full 2D `(LatentFrame x SpatialMask)` modulation via `ControlScheduleDeviceTable`.
         let target_rows = vid_t * h_tok * w_tok;
         if target_rows > 0 && target_video_start + target_rows <= seq_len {
             let dst_vid = h_u8.add(target_video_start * H3_HIDDEN * 2) as *mut c_void;
@@ -4053,7 +4051,7 @@ impl WanUni3CControlEngine {
             bail!("Missing Uni3C self_attn.norm_q.weight");
         };
         let norm_q_dim = st.meta(&norm_q_k0)?.shape[0];
-        // Note: `WanSelfAttention` uses `RMSNorm(dim)` across all heads (`norm_q.weight` has shape `[dim]`) with `num_heads = 16` (`uni3c.py:87`)!
+        // Note: `WanSelfAttention` uses `RMSNorm(dim)` across all heads (`norm_q.weight` has shape `[dim]`) with `num_heads = 16` (`uni3c.py:87`)
         let num_heads = if norm_q_dim == dim {
             16usize
         } else {

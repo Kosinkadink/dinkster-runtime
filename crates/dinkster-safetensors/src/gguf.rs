@@ -1,6 +1,6 @@
 //! Zero-copy GGUF v2/v3 memory-mapped archive parser & block dequantizer (`F32`, `F16`, `BF16`,
 //! `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`).
-//!
+//.
 //! GGUF stores tensor dimensions innermost-first (`ne[0] = in_features, ne[1] = out_features`),
 //! which has the exact same row-major byte order in memory as PyTorch/Safetensors `[out_features, in_features]`.
 //! Reversing `ne[0..n_dims]` into `TensorMeta::shape` makes GGUF checkpoints 100% transparent

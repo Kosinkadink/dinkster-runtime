@@ -1,4 +1,4 @@
-// Stage 3 Low-Bit & Sparse-Attention Kernels (`quant4.cu`):
+// Low-Bit Quantization & Sparse-Attention CUDA Kernels (`quant4.cu`):
 // - Blackwell `sm_120a` hardware `NVFP4 x NVFP4` (`SM120_16x8x64_TN_VS` `e2m1.e2m1.f32.ue4m3`) Tensor Core GEMM
 // - Fused `M = 1` `NVFP4`, `W4A8 ConvRot`, and `FP8 E4M3` GEMV kernels (`CUgraph`-capturable)
 // - L2-tiled `NVFP4 -> BF16/FP16` and `W4A8 -> INT8` unpackers + `W4A8` `m16n8k32.s32.s8.s8.s32` MMA GEMM
@@ -529,7 +529,7 @@ __global__ void __launch_bounds__(256) nvfp4_dequant_tile_kernel(
     }
 }
 
-// Fast BM=16, BN=128, BK=64 W4A16 Tensor Core MMA for M <= 16 (prefix-cached VLM suffix & micro-batches!)
+// Fast BM=16, BN=128, BK=64 W4A16 Tensor Core MMA for M <= 16 (prefix-cached VLM suffix & micro-batches)
 template <typename T>
 __global__ void __launch_bounds__(128, 3) nvfp4_w4a16_m16_mma_gemm_kernel(
     const T* __restrict__ A,             // [M, K] (M <= 16)
@@ -664,7 +664,7 @@ __global__ void __launch_bounds__(128, 3) nvfp4_w4a16_m16_mma_gemm_kernel(
 #endif
 }
 
-// Fused W4A16 Tensor-Core MMA GEMM (`1 <= M <= 128`, `NVFP4-AWQ` `full_precision_mm = true` with ZERO global BF16 tile materialization!)
+// Fused W4A16 Tensor-Core MMA GEMM (`1 <= M <= 128`, `NVFP4-AWQ` `full_precision_mm = true` with ZERO global BF16 tile materialization)
 template <typename T>
 __global__ void __launch_bounds__(128, 3) nvfp4_w4a16_mma_gemm_kernel(
     const T* __restrict__ A,             // [M, K]
@@ -1407,7 +1407,7 @@ __global__ void __launch_bounds__(256) w4a8_unpack_i8_tile_kernel(
         *reinterpret_cast<const int4*>(out4);
 }
 
-// On-the-fly W4A8 -> smem INT8 + SM80 `m16n8k32.s32.s8.s8.s32` Tensor Core GEMM (optimal for M = 2..64!)
+// On-the-fly W4A8 -> smem INT8 + SM80 `m16n8k32.s32.s8.s8.s32` Tensor Core GEMM (optimal for M = 2..64)
 template <typename OutT>
 __global__ void __launch_bounds__(128) w4a8_mma_gemm_kernel(
     const int8_t* __restrict__ A_i8,        // [M, K]
@@ -2314,7 +2314,7 @@ __global__ void __launch_bounds__(256) quantize_f32_to_nvfp4_hi_first_kernel(
         *reinterpret_cast<const uint64_t*>(packed);
 }
 
-// Fast Hadamard-256 rotation + ALS Lloyd-Max W4A8 ConvRot quantizer (1 CTA = 256 threads per output row!)
+// Fast Hadamard-256 rotation + ALS Lloyd-Max W4A8 ConvRot quantizer (1 CTA = 256 threads per output row)
 __global__ void __launch_bounds__(256) quantize_f32_to_w4a8_convrot256_kernel(
     const float* __restrict__ w_f32,      // [N, K] (K % 256 == 0)
     const float* __restrict__ codebook16, // [16] sorted Lloyd-Max LUT
@@ -2340,7 +2340,7 @@ __global__ void __launch_bounds__(256) quantize_f32_to_w4a8_convrot256_kernel(
     const float* src_row = w_f32 + row * k;
     float* rot_row = w_rot_scratch + row * k;
 
-    // Step 1: Rotate each 256-element group via normalized Circulant Hadamard-256 (`C_4^{\otimes 4} / 16`, matching `h4_row_dot` in `int8_linear.cu`!)
+    // Step 1: Rotate each 256-element group via normalized Circulant Hadamard-256 (`C_4^{\otimes 4} / 16`, matching `h4_row_dot` in `int8_linear.cu`)
     for (int64_t g256 = 0; g256 < k; g256 += 256) {
         smem_rot[tid] = src_row[g256 + tid];
         __syncthreads();
@@ -4172,7 +4172,7 @@ __global__ void __launch_bounds__(256) mxfp8_quantize_act_swizzled_kernel(
 ) {
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    // Each warp processes one (row m, 4-block tile ct) = up to 128 elements (4 elements per lane)!
+    // Each warp processes one (row m, 4-block tile ct) = up to 128 elements (4 elements per lane)
     const int64_t tile_idx = static_cast<int64_t>(blockIdx.x) * 8 + warp_id;
     const int64_t total_tiles = m_rows * c_tiles;
     if (tile_idx >= total_tiles) return;
@@ -4229,7 +4229,7 @@ __global__ void __launch_bounds__(256) mxfp8_quantize_act_swizzled_kernel(
     }
 
     float amax = fmaxf(fmaxf(fabsf(vals[0]), fabsf(vals[1])), fmaxf(fabsf(vals[2]), fabsf(vals[3])));
-    // Reduce across the 8 lanes belonging to the same 32-element MXFP8 block (`c_in`)!
+    // Reduce across the 8 lanes belonging to the same 32-element MXFP8 block (`c_in`)
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
@@ -4260,7 +4260,7 @@ __global__ void __launch_bounds__(256) mxfp8_quantize_act_swizzled_kernel(
             *reinterpret_cast<const uint32_t*>(fp8_b);
     }
 
-    // Pack all 4 `c_in = 0..3` E8M0 scales into one 32-bit aligned store (auto zero-padding tail `c_in >= kb_count - 4*ct`)!
+    // Pack all 4 `c_in = 0..3` E8M0 scales into one 32-bit aligned store (auto zero-padding tail `c_in >= kb_count - 4*ct`)
     const uint32_t s0 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(e8m0), 0);
     const uint32_t s1 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(e8m0), 8);
     const uint32_t s2 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(e8m0), 16);

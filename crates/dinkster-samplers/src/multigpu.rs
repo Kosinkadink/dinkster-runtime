@@ -1,6 +1,6 @@
 //! Native Rust Multi-GPU Diffusion Workgroup (`dinkster-samplers::multigpu`).
-//!
-//! Upgrades Dinkster's archived `single-job-multigpu` architecture (`58b51618`) directly into Rust:
+//.
+//! Persistent Multi-GPU Diffusion Execution Modes:
 //! - **`MultiGpuDiffusionMode::Guidance` (Split-CFG / Conditioning-Lane Parallelism, `2..=K` GPUs)**:
 //!   Evaluates positive, negative, and regional conditioning lanes simultaneously on independent
 //!   persistent GPU worker threads (`0` inter-process pickle IPC, `0` per-job model eviction).
@@ -62,7 +62,7 @@ pub trait MultiGpuRankEvaluator: Send + 'static {
     }
 
     /// Evaluates `(primary_velocity, secondary_velocity)` for `primary_x` / `secondary_x` on this GPU rank.
-    /// When evaluating a sub-window/tile, `window` provides the exact `JointWindow` (for global `(y, x)` RoPE offsets!).
+    /// When evaluating a sub-window/tile, `window` provides the exact `JointWindow` (for global `(y, x)` RoPE offsets).
     #[allow(clippy::too_many_arguments)]
     fn eval_rank_velocity(
         &mut self,
@@ -538,7 +538,7 @@ where
 
     /// Runs Multi-GPU Split-CFG (`Guidance` mode) across Rank 0 (`pos_cond`) and Rank 1 (`neg_cond`) simultaneously,
     /// delegating outer ODE/SDE integration (`Euler`, `Heun`, `Res2s`, `Res2m`, `Res3s`, `Deis2m`, `UniPc`, etc.),
-    /// `StepCacheRuntime`, `DifferentialDiffusion`, `cancel_flag`, and `progress_cb` directly to `CFGGuider`!
+    /// `StepCacheRuntime`, `DifferentialDiffusion`, `cancel_flag`, and `progress_cb` directly to `CFGGuider`.
     #[allow(clippy::too_many_arguments)]
     pub fn sample_guidance(
         &self,
@@ -620,7 +620,7 @@ where
     }
 
     /// Runs Multi-GPU Joint-Window Scatter + Single Failure-Aware Packed Gather (`Window` mode, `58b51618` contract)
-    /// across all `P` GPUs, merging in canonical `0..W` `FP32` order via `CFGGuider`!
+    /// across all `P` GPUs, merging in canonical `0..W` `FP32` order via `CFGGuider`.
     #[allow(clippy::too_many_arguments)]
     pub fn sample_window_parallel(
         &self,
@@ -789,7 +789,7 @@ mod tests {
             aud_t: 0,
         };
 
-        // 1. Guidance (pos target = 3.0, neg target = 1.0, cfg = 2.0 -> 1 + 2*(3 - 1) = 5.0!)
+        // 1. Guidance (pos target = 3.0, neg target = 1.0, cfg = 2.0 -> 1 + 2*(3 - 1) = 5.0)
         let res_g = wg
             .sample_guidance(
                 &guider,

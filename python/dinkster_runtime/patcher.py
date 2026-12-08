@@ -2664,7 +2664,7 @@ def _extract_patcher_static_adapters(model_patcher: Any) -> list[tuple[str, floa
 
 def _extract_attn_meta(default_attn_meta: dict[str, Any], transformer_options: dict[str, Any]) -> dict[str, Any]:
     meta = dict(default_attn_meta)
-    # Auto-detect `BlockSparseAttention` (`SparseAttnPatch`) if attached to `transformer_options`!
+    # Auto-detect `BlockSparseAttention` (`SparseAttnPatch`) if attached to `transformer_options`.
     attn1_patch = transformer_options.get("patches_replace", {}).get("attn1", {}).get("main")
     if attn1_patch is not None and hasattr(attn1_patch, "tau"):
         meta["use_sol"] = True
@@ -2799,7 +2799,7 @@ def patch_dinkster_model(
             specs.append({"path": lp, "strength_model": float(sm)})
             sig_items.append((lp, float(sm)))
         for wh, lp in hook_state["weight_hooks"]:
-            # Base scale is 1.0 in Rust; exact per-step/per-lane `wh.strength_model` is uploaded via `set_explicit_hook_strengths`!
+            # Base scale is 1.0 in Rust; exact per-step/per-lane `wh.strength_model` is uploaded via `set_explicit_hook_strengths`.
             specs.append({"path": lp, "strength_model": 1.0})
             sig_items.append((lp, 1.0))
         sig = tuple(sig_items)
@@ -3050,7 +3050,7 @@ def patch_dinkster_model(
         if is_unet:
             engine.reset_step_state()
 
-        # Configure GPU-native `CompositeWindowPlan` on `UNet`/`Flux`/`Wan`, or Window-Fused streaming on `MiniMax H3`!
+        # Configure GPU-native `CompositeWindowPlan` on `UNet`/`Flux`/`Wan`, or Window-Fused streaming on `MiniMax H3`.
         ctx_h = m_opts.get("context_handler")
         spatial_win = m_opts.get("_dinkster_spatial_window") or model.model_options.get("_dinkster_spatial_window")
         if supports_gpu_window_plan:
@@ -3092,7 +3092,7 @@ def patch_dinkster_model(
             m_opts["context_handler"] = _RustWindowFusedContextHandler(ctx_h)
 
         # Evict any lingering PyTorch CLIP/VAE models from VRAM, and load ONLY auxiliary cond models
-        # (keeping the PyTorch UNet/DiT shell at 0 MB GPU VRAM!).
+        # (keeping the PyTorch UNet/DiT shell at 0 MB GPU VRAM).
         mm.free_memory(1 << 40, model.load_device)
         if hasattr(model, "match_multigpu_clones"):
             model.match_multigpu_clones()

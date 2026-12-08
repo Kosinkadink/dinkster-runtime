@@ -336,7 +336,7 @@ __global__ void __launch_bounds__(128, 2) implicit_gemm_conv_tc_bf16_kernel(
         __syncthreads();
     }
 
-    // Fused bias + scaled residual epilogue (vectorized __nv_bfloat162 stores when c_out is even!)
+    // Fused bias + scaled residual epilogue (vectorized __nv_bfloat162 stores when c_out is even)
     const int r0 = lane >> 2;
     const int r1 = r0 + 8;
     const int c0 = (lane & 3) * 2;

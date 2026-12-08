@@ -1,0 +1,2385 @@
+//! Unified Video DiT, ConvUNet, and Dual-Stream Audio-Video Adapters (`Wan`, `ConvUNet`, `MiniMax-H3`, `LTX-2.5`).
+
+use super::*;
+
+enum WanLoadedSlot {
+    StructuralConcat {
+        runner: WanStructuralConcatRunner,
+        concat_vmm: Option<VmmAllocation>,
+    },
+    WanVace {
+        vace_context_f32: Arc<Vec<f32>>,
+        table: ControlScheduleDeviceTable,
+        envelope: ControlSlotEnvelope,
+    },
+    WanUni3C {
+        engine: WanUni3CControlEngine,
+        table: ControlScheduleDeviceTable,
+        envelope: ControlSlotEnvelope,
+        render_latent_f32: Vec<f32>,
+        b_ctrl: usize,
+        c_render: usize,
+        f_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+        ctrl_in_vmm: Option<VmmAllocation>,
+    },
+}
+
+pub struct UnifiedWanModel {
+    backend: Arc<CudaBackend>,
+    pub engine: WanEngine,
+    cond_cache: CondDeviceCache,
+    host_io: ReusableHostIo,
+    control_slots: Vec<WanLoadedSlot>,
+    step_state: ActiveStepState,
+}
+
+impl UnifiedWanModel {
+    pub fn new(backend: Arc<CudaBackend>, engine: WanEngine) -> Self {
+        Self {
+            backend,
+            engine,
+            cond_cache: CondDeviceCache::default(),
+            host_io: ReusableHostIo::default(),
+            control_slots: Vec::new(),
+            step_state: ActiveStepState::new(),
+        }
+    }
+}
+
+impl ParkableStage for UnifiedWanModel {
+    fn stage_name(&self) -> &str {
+        self.engine.stage_name()
+    }
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.cond_cache.clear();
+        self.host_io.clear();
+        let mut freed = self.engine.park_to_host()?;
+        for slot in &mut self.control_slots {
+            match slot {
+                WanLoadedSlot::StructuralConcat { concat_vmm, .. } => {
+                    if let Some(v) = concat_vmm.take() {
+                        freed += v.mapped_bytes();
+                    }
+                }
+                WanLoadedSlot::WanUni3C {
+                    engine,
+                    ctrl_in_vmm,
+                    ..
+                } => {
+                    if let Some(v) = ctrl_in_vmm.take() {
+                        freed += v.mapped_bytes();
+                    }
+                    freed += engine.park_to_host()?;
+                }
+                _ => {}
+            }
+        }
+        Ok(freed)
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        let mut mapped = self.engine.resume_on_gpu(headroom_bytes)?;
+        for slot in &mut self.control_slots {
+            if let WanLoadedSlot::WanUni3C { engine, .. } = slot {
+                mapped += engine.resume_on_gpu(headroom_bytes)?;
+            }
+        }
+        Ok(mapped)
+    }
+}
+
+impl DiffusionModel for UnifiedWanModel {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::Wan
+    }
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        let mut md = FamilyMediaDescriptor::wan_video_dit();
+        md.spatial_wrappable = true;
+        md
+    }
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+    fn in_channels(&self) -> usize {
+        self.engine.in_dim()
+    }
+    fn out_channels(&self) -> usize {
+        self.engine.out_dim()
+    }
+    fn context_dim(&self) -> usize {
+        self.engine.text_dim()
+    }
+    fn patch_size(&self) -> usize {
+        2
+    }
+    fn num_resident_blocks(&self) -> usize {
+        self.engine.num_resident_blocks()
+    }
+    fn total_blocks(&self) -> usize {
+        self.engine.num_layers()
+    }
+    fn mapped_vmm_bytes(&self) -> usize {
+        let mut tot = self.engine.mapped_vmm_bytes();
+        for slot in &self.control_slots {
+            match slot {
+                WanLoadedSlot::WanVace { table, .. } => tot += table.mapped_vmm_bytes(),
+                WanLoadedSlot::WanUni3C { engine, table, .. } => {
+                    tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes()
+                }
+                _ => {}
+            }
+        }
+        tot
+    }
+    fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.engine.attach_adapter_hooks(hooks)
+    }
+    fn clear_adapter_hooks(&mut self) {
+        self.engine.clear_adapter_hooks();
+    }
+    fn update_hook_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        self.engine
+            .update_hook_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
+    }
+    fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>) {
+        self.engine.set_window_plan_layers(layers);
+    }
+    fn clear_window_plan(&mut self) {
+        self.engine.clear_window_plan();
+    }
+    fn attach_control_slots(&mut self, slots: Vec<ControlSlotSpec>) -> Result<usize> {
+        self.clear_control_slots();
+        let lat_dim = self.engine.out_dim();
+        let extra_ch = self.engine.in_dim().saturating_sub(lat_dim);
+        for spec in slots {
+            let kind_str = if let Some(ref k) = spec.kind_override {
+                k.to_ascii_lowercase()
+            } else if let Some(ref p) = spec.ckpt_path {
+                let st = SafetensorsFile::open(p)?;
+                detect_control_archive_kind(&st)?.as_str().to_string()
+            } else if self.engine.has_vace() && extra_ch == 0 {
+                "wan_vace".to_string()
+            } else {
+                "structural_concat".to_string()
+            };
+
+            match kind_str.as_str() {
+                "wan_uni3c" | "uni3c" => {
+                    let ckpt = spec
+                        .ckpt_path
+                        .as_ref()
+                        .context("WanUni3C slot requires 'ckpt_path'")?;
+                    let hint = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("WanUni3C slot requires 'hint' render latent tensor")?;
+                    if spec.hint_shape.len() != 5 {
+                        bail!("WanUni3C hint expected 5D [B, C, F, H, W], got {:?}", spec.hint_shape);
+                    }
+                    let (b_c, c_r, f_l, h_l, w_l) = (
+                        spec.hint_shape[0],
+                        spec.hint_shape[1],
+                        spec.hint_shape[2],
+                        spec.hint_shape[3],
+                        spec.hint_shape[4],
+                    );
+                    let mut render_lat = hint.as_ref().clone();
+                    if spec.apply_process_in && c_r == 16 {
+                        wan_process_latent_in_inplace(&mut render_lat, b_c, 16, f_l * h_l * w_l)?;
+                    }
+                    let eng = WanUni3CControlEngine::load(&self.backend, ckpt)?;
+                    let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
+                    self.control_slots.push(WanLoadedSlot::WanUni3C {
+                        engine: eng,
+                        table,
+                        envelope: spec.envelope,
+                        render_latent_f32: render_lat,
+                        b_ctrl: b_c,
+                        c_render: c_r,
+                        f_lat: f_l,
+                        h_lat: h_l,
+                        w_lat: w_l,
+                        ctrl_in_vmm: None,
+                    });
+                }
+                "wan_vace" | "vace" => {
+                    let hint = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("WanVace slot requires 'hint' (96-ch VACE context or 16-ch inactive latent)")?;
+                    if spec.hint_shape.len() != 5 {
+                        bail!("WanVace hint expected 5D [B, C, T, H, W], got {:?}", spec.hint_shape);
+                    }
+                    let (b_v, c_v, t_l, h_l, w_l) = (
+                        spec.hint_shape[0],
+                        spec.hint_shape[1],
+                        spec.hint_shape[2],
+                        spec.hint_shape[3],
+                        spec.hint_shape[4],
+                    );
+                    let vace_ctx = if c_v == 96 && spec.inpaint_f32.is_none() {
+                        Arc::clone(hint)
+                    } else {
+                        let react = spec
+                            .inpaint_f32
+                            .as_ref()
+                            .context("WanVace with 16-ch inactive 'hint' requires 16-ch reactive 'inpaint' latent")?;
+                        let mask_frames = match spec.mask_shape.as_slice() {
+                            &[f, _, _] => f,
+                            &[_, f, _, _] => f,
+                            &[_, _, f, _, _] => f,
+                            _ => 0,
+                        };
+                        let built = build_wan_vace_context_f32(
+                            hint,
+                            react,
+                            spec.apply_process_in,
+                            spec.mask_f32.as_deref().map(|v| v.as_slice()),
+                            mask_frames,
+                            b_v,
+                            t_l,
+                            h_l,
+                            w_l,
+                        )?;
+                        Arc::new(built)
+                    };
+                    let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
+                    self.control_slots.push(WanLoadedSlot::WanVace {
+                        vace_context_f32: vace_ctx,
+                        table,
+                        envelope: spec.envelope,
+                    });
+                }
+                "wan_fun_control" => {
+                    if extra_ch == 0 {
+                        bail!("Wan model in_dim == out_dim (no Fun Control extra channels)");
+                    }
+                    let (b_c, t_l, h_l, w_l) = if spec.hint_shape.len() == 5 {
+                        (spec.hint_shape[0], spec.hint_shape[2], spec.hint_shape[3], spec.hint_shape[4])
+                    } else if spec.inpaint_shape.len() == 5 {
+                        (spec.inpaint_shape[0], spec.inpaint_shape[2], spec.inpaint_shape[3], spec.inpaint_shape[4])
+                    } else {
+                        bail!("wan_fun_control slot requires 5D 'hint' (control_video_latent) or 'inpaint' (start_latent)");
+                    };
+                    let ctrl_opt = spec
+                        .hint_f32
+                        .as_deref()
+                        .map(|v| (v.as_slice(), spec.apply_process_in));
+                    let start_opt = spec.inpaint_f32.as_deref().map(|v| {
+                        let st_t = if spec.inpaint_shape.len() == 5 {
+                            spec.inpaint_shape[2]
+                        } else {
+                            1
+                        };
+                        let spf = if spec.start_pixel_frames > 0 {
+                            spec.start_pixel_frames
+                        } else {
+                            1 + 4 * st_t.saturating_sub(1)
+                        };
+                        (v.as_slice(), st_t, spf, spec.apply_process_in)
+                    });
+                    let runner = WanStructuralConcatRunner::from_fun_control_latents(
+                        lat_dim,
+                        extra_ch,
+                        ctrl_opt,
+                        start_opt,
+                        b_c,
+                        t_l,
+                        h_l,
+                        w_l,
+                        spec.envelope,
+                    )?;
+                    self.control_slots.push(WanLoadedSlot::StructuralConcat {
+                        runner,
+                        concat_vmm: None,
+                    });
+                }
+                "structural_concat" | "wan_structural_concat" | "wan_i2v" | "wan_flf2v"
+                | "wan_inpaint" => {
+                    if extra_ch == 0 {
+                        bail!("Wan model in_dim == out_dim (no structural_concat extra channels)");
+                    }
+                    let hint = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("Wan structural_concat slot requires 5D 'hint' latent tensor")?;
+                    if spec.hint_shape.len() != 5 {
+                        bail!(
+                            "Wan structural_concat hint expected 5D [B, C, T, H, W], got {:?}",
+                            spec.hint_shape
+                        );
+                    }
+                    let (b_c, c_img, t_l, h_l, w_l) = (
+                        spec.hint_shape[0],
+                        spec.hint_shape[1],
+                        spec.hint_shape[2],
+                        spec.hint_shape[3],
+                        spec.hint_shape[4],
+                    );
+                    // Auto-route single `lat_dim` control latent on Fun Control checkpoints (`extra_ch == 2*lat_dim` or `2*lat_dim + 4`)
+                    let runner = if c_img == lat_dim
+                        && (extra_ch == 2 * lat_dim || extra_ch == 2 * lat_dim + 4)
+                    {
+                        let start_opt = spec.inpaint_f32.as_deref().map(|v| {
+                            let st_t = if spec.inpaint_shape.len() == 5 {
+                                spec.inpaint_shape[2]
+                            } else {
+                                1
+                            };
+                            let spf = if spec.start_pixel_frames > 0 {
+                                spec.start_pixel_frames
+                            } else {
+                                1 + 4 * st_t.saturating_sub(1)
+                            };
+                            (v.as_slice(), st_t, spf, spec.apply_process_in)
+                        });
+                        WanStructuralConcatRunner::from_fun_control_latents(
+                            lat_dim,
+                            extra_ch,
+                            Some((hint.as_slice(), spec.apply_process_in)),
+                            start_opt,
+                            b_c,
+                            t_l,
+                            h_l,
+                            w_l,
+                            spec.envelope,
+                        )?
+                    } else {
+                        let synth_mask: Option<Vec<f32>> = if spec.mask_f32.is_none()
+                            && (spec.start_pixel_frames > 0 || spec.end_pixel_frames > 0)
+                        {
+                            Some(build_wan_start_end_subframe_mask_f32(
+                                t_l,
+                                h_l,
+                                w_l,
+                                spec.start_pixel_frames,
+                                spec.end_pixel_frames,
+                                spec.i2v_whole_latent_frame_mask,
+                            ))
+                        } else {
+                            None
+                        };
+                        let mask_pair: Option<(&[f32], usize)> =
+                            if let Some(ref mf) = spec.mask_f32 {
+                                let hw = (h_l * w_l).max(1);
+                                let f_m = mf.len() / hw;
+                                Some((mf.as_slice(), f_m))
+                            } else if let Some(ref sm) = synth_mask {
+                                Some((sm.as_slice(), t_l * 4))
+                            } else {
+                                None
+                            };
+                        let mask_idx = if spec.concat_mask_index > 0 {
+                            spec.concat_mask_index
+                        } else if c_img == 2 * lat_dim && extra_ch == 2 * lat_dim + 4 {
+                            lat_dim
+                        } else {
+                            0
+                        };
+                        WanStructuralConcatRunner::new(
+                            lat_dim,
+                            extra_ch,
+                            hint,
+                            spec.apply_process_in,
+                            b_c,
+                            c_img,
+                            t_l,
+                            h_l,
+                            w_l,
+                            mask_pair,
+                            mask_idx,
+                            spec.envelope,
+                        )?
+                    };
+                    self.control_slots.push(WanLoadedSlot::StructuralConcat {
+                        runner,
+                        concat_vmm: None,
+                    });
+                }
+                other => bail!("Unsupported control_slot kind '{other}' for Wan family"),
+            }
+        }
+        Ok(self.control_slots.len())
+    }
+    fn clear_control_slots(&mut self) {
+        self.engine.clear_control_residual_slots();
+        unsafe {
+            self.engine.set_vace_schedule_tables(Vec::new());
+        }
+        self.control_slots.clear();
+    }
+    fn update_control_step(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        step_percent_override: Option<f32>,
+        total_frames: Option<usize>,
+        active_t_indices: Option<&[usize]>,
+        y_norm: (f32, f32),
+        x_norm: (f32, f32),
+    ) -> Result<()> {
+        self.step_state.sigma = curr_sigma;
+        self.step_state.max_sigma = max_sigma;
+        if let Some(p) = step_percent_override {
+            self.step_state.percent = p.clamp(0.0, 1.0);
+            self.step_state.percent_explicit = true;
+        } else {
+            self.step_state.percent =
+                family_sigma_to_percent(DiffusionFamilyKind::Wan, curr_sigma, max_sigma);
+            self.step_state.percent_explicit = false;
+        }
+        self.step_state.total_frames = total_frames;
+        self.step_state.active_t_indices = active_t_indices.map(|s| s.to_vec());
+        self.step_state.y_norm = y_norm;
+        self.step_state.x_norm = x_norm;
+        Ok(())
+    }
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        if self.engine.is_parked() {
+            self.engine.resume_on_gpu(512 << 20)?;
+        }
+        let b_lanes = shape.b.max(1);
+        let percent = self
+            .step_state
+            .effective_percent(DiffusionFamilyKind::Wan, timesteps);
+        let mut step_ss = self.step_state.clone();
+        if let Some((fh, fw)) = full_spatial_hw {
+            let p = 2usize;
+            let y0 = (tile_yx_patch_offset.0 * (p as f32)) / (fh.max(1) as f32);
+            let x0 = (tile_yx_patch_offset.1 * (p as f32)) / (fw.max(1) as f32);
+            step_ss.y_norm = (
+                y0.clamp(0.0, 1.0),
+                (y0 + (shape.h as f32) / (fh.max(1) as f32)).clamp(0.0, 1.0),
+            );
+            step_ss.x_norm = (
+                x0.clamp(0.0, 1.0),
+                (x0 + (shape.w as f32) / (fw.max(1) as f32)).clamp(0.0, 1.0),
+            );
+        }
+
+        let mut eff_x_dev = x_dev;
+        let mut eff_x_dtype = x_dtype;
+        let mut eff_c = shape.c;
+        let mut eff_cond: Option<DiffusionConditioning> = None;
+        let mut vace_tables: Vec<*const ControlScheduleDeviceTable> = Vec::new();
+        self.engine.clear_control_residual_slots();
+        self.engine.set_vace_schedule_tables(Vec::new());
+
+        let vace_nb = self.engine.vace_layers().max(1);
+        for slot in &mut self.control_slots {
+            match slot {
+                WanLoadedSlot::StructuralConcat { runner, concat_vmm } => {
+                    if eff_c < self.engine.in_dim() {
+                        let x_host = download_device_tensor_to_f32(
+                            &self.backend,
+                            eff_x_dev,
+                            eff_x_dtype,
+                            b_lanes * eff_c * shape.f * shape.h * shape.w,
+                        )?;
+                        let cat_f32 = if b_lanes == 1 && cond.is_uncond_lane {
+                            let default_t: Vec<usize>;
+                            let ts: &[usize] = match step_ss.active_t_indices.as_deref() {
+                                Some(s) if s.len() == shape.f => s,
+                                _ => {
+                                    default_t = (0..shape.f).collect();
+                                    &default_t
+                                }
+                            };
+                            let (lf2, bw, _) = runner.envelope.evaluate_step_grid(
+                                percent,
+                                2,
+                                runner.latent_dims().0,
+                                ts,
+                                1,
+                                None,
+                            );
+                            let mut tmp_r = runner.clone();
+                            // Map uncond lane 1 frame multipliers onto lane 0 for single-lane uncond evaluation
+                            let mut lkf = std::collections::BTreeMap::new();
+                            for (fi, &g_t) in ts.iter().enumerate() {
+                                lkf.insert(g_t as i32, lf2[shape.f + fi] * bw[0]);
+                            }
+                            tmp_r.envelope.strength = 1.0;
+                            tmp_r.envelope.start_percent = 0.0;
+                            tmp_r.envelope.end_percent = 1.0;
+                            tmp_r.envelope.timestep_keyframes = None;
+                            tmp_r.envelope.latent_keyframes = Some(
+                                dinkster_nn::control_slots::ControlLatentKeyframeGroup {
+                                    index_strengths: lkf,
+                                    default_strength: 0.0,
+                                },
+                            );
+                            tmp_r.concat_with_noisy_x(
+                                &x_host,
+                                b_lanes,
+                                eff_c,
+                                shape.f,
+                                shape.h,
+                                shape.w,
+                                percent,
+                                step_ss.active_t_indices.as_deref(),
+                                step_ss.y_norm,
+                                step_ss.x_norm,
+                            )?
+                        } else {
+                            runner.concat_with_noisy_x(
+                                &x_host,
+                                b_lanes,
+                                eff_c,
+                                shape.f,
+                                shape.h,
+                                shape.w,
+                                percent,
+                                step_ss.active_t_indices.as_deref(),
+                                step_ss.y_norm,
+                                step_ss.x_norm,
+                            )?
+                        };
+                        let need = (cat_f32.len() * 4).max(256);
+                        if concat_vmm.as_ref().map(|v| v.mapped_bytes() < need).unwrap_or(true) {
+                            *concat_vmm = Some(VmmAllocation::alloc(&self.backend, need)?);
+                        }
+                        let cv = concat_vmm.as_ref().unwrap();
+                        cv.copy_from_host_async(
+                            0,
+                            bytemuck::cast_slice(&cat_f32),
+                            self.backend.compute_stream(),
+                        )?;
+                        eff_x_dev = cv.as_ptr();
+                        eff_x_dtype = DType::F32;
+                        eff_c += runner.extra_channels();
+                    }
+                }
+                WanLoadedSlot::WanVace {
+                    vace_context_f32,
+                    table,
+                    envelope,
+                } => {
+                    if upload_slot_schedule_for_step(
+                        envelope,
+                        table,
+                        percent,
+                        b_lanes,
+                        cond.is_uncond_lane,
+                        shape.f.max(1),
+                        &step_ss,
+                        vace_nb,
+                        None,
+                    )? {
+                        let mut nc = eff_cond.take().unwrap_or_else(|| cond.clone());
+                        nc.vace_context_f32 = Some(Arc::clone(vace_context_f32));
+                        nc.vace_strength = 1.0;
+                        eff_cond = Some(nc);
+                        vace_tables.push(table as *const ControlScheduleDeviceTable);
+                    }
+                }
+                WanLoadedSlot::WanUni3C {
+                    engine: uni,
+                    table,
+                    envelope,
+                    render_latent_f32,
+                    b_ctrl,
+                    c_render,
+                    f_lat,
+                    h_lat,
+                    w_lat,
+                    ctrl_in_vmm,
+                } => {
+                    if uni.is_parked() {
+                        uni.resume_on_gpu(512 << 20)?;
+                    }
+                    let nb = uni.num_layers().max(1);
+                    if upload_slot_schedule_for_step(
+                        envelope,
+                        table,
+                        percent,
+                        b_lanes,
+                        cond.is_uncond_lane,
+                        shape.f.max(1),
+                        &step_ss,
+                        nb,
+                        None,
+                    )? {
+                        let fhw = shape.f * shape.h * shape.w;
+                        let c_need = uni.in_channels(); // typically 36 = 20 (or 16+4) + 16 render
+                        let x_host = download_device_tensor_to_f32(
+                            &self.backend,
+                            eff_x_dev,
+                            eff_x_dtype,
+                            b_lanes * eff_c * fhw,
+                        )?;
+                        let x_take = c_need.saturating_sub(*c_render).min(eff_c);
+                        let mut packed = vec![0.0f32; b_lanes * c_need * fhw];
+                        for li in 0..b_lanes {
+                            let d_l = li * c_need * fhw;
+                            let s_l = li * eff_c * fhw;
+                            packed[d_l..d_l + x_take * fhw]
+                                .copy_from_slice(&x_host[s_l..s_l + x_take * fhw]);
+                            if *f_lat == shape.f && *h_lat == shape.h && *w_lat == shape.w {
+                                let ri = li % (*b_ctrl).max(1);
+                                let r_take = (*c_render).min(c_need - x_take);
+                                let r_off = ri * (*c_render) * fhw;
+                                let d_r = d_l + (c_need - r_take) * fhw;
+                                packed[d_r..d_r + r_take * fhw]
+                                    .copy_from_slice(&render_latent_f32[r_off..r_off + r_take * fhw]);
+                            }
+                        }
+                        let need = (packed.len() * 4).max(256);
+                        if ctrl_in_vmm.as_ref().map(|v| v.mapped_bytes() < need).unwrap_or(true) {
+                            *ctrl_in_vmm = Some(VmmAllocation::alloc(&self.backend, need)?);
+                        }
+                        let cv = ctrl_in_vmm.as_ref().unwrap();
+                        cv.copy_from_host_async(
+                            0,
+                            bytemuck::cast_slice(&packed),
+                            self.backend.compute_stream(),
+                        )?;
+                        uni.forward_device(
+                            &self.engine,
+                            cv.as_ptr(),
+                            DType::F32,
+                            timesteps,
+                            b_lanes,
+                            shape.f,
+                            shape.h,
+                            shape.w,
+                        )?;
+                        let ops = uni.modulated_ops(table as *const ControlScheduleDeviceTable);
+                        self.engine.add_modulated_control_ops(&ops);
+                    }
+                }
+            }
+        }
+        if !vace_tables.is_empty() {
+            self.engine.set_vace_schedule_tables(vace_tables);
+        }
+
+        let active_cond = eff_cond.as_ref().unwrap_or(cond);
+        let (ctx_ptr, ctx_fp, _, clip_ptr, vace_ptr) =
+            self.cond_cache.ensure_cond(&self.backend, active_cond)?;
+        let b_ctx = active_cond.b_ctx.max(1);
+        let res = if !vace_ptr.is_null() && self.engine.has_vace() {
+            let vace_s = [active_cond.vace_strength];
+            self.engine.forward_vace_device(
+                eff_x_dev,
+                eff_x_dtype,
+                timesteps,
+                ctx_ptr,
+                b_ctx,
+                active_cond.s_txt,
+                ctx_fp,
+                clip_ptr,
+                active_cond.s_clip,
+                vace_ptr,
+                DType::F32,
+                &vace_s,
+                out_dev,
+                out_dtype,
+                shape.b,
+                shape.f,
+                shape.h,
+                shape.w,
+            )
+        } else if tile_yx_patch_offset.0.abs() > 1e-6 || tile_yx_patch_offset.1.abs() > 1e-6 {
+            self.engine.forward_single_window_device(
+                eff_x_dev,
+                eff_x_dtype,
+                timesteps,
+                ctx_ptr,
+                b_ctx,
+                active_cond.s_txt,
+                ctx_fp,
+                clip_ptr,
+                active_cond.s_clip,
+                out_dev,
+                out_dtype,
+                shape.b,
+                shape.f,
+                shape.h,
+                shape.w,
+                tile_yx_patch_offset.0,
+                tile_yx_patch_offset.1,
+            )
+        } else {
+            self.engine.forward_device(
+                eff_x_dev,
+                eff_x_dtype,
+                timesteps,
+                ctx_ptr,
+                b_ctx,
+                active_cond.s_txt,
+                ctx_fp,
+                clip_ptr,
+                active_cond.s_clip,
+                out_dev,
+                out_dtype,
+                shape.b,
+                shape.f,
+                shape.h,
+                shape.w,
+            )
+        };
+        self.engine.clear_control_residual_slots();
+        self.engine.set_vace_schedule_tables(Vec::new());
+        res
+    }
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let out_elems = shape.b * self.engine.out_dim() * shape.f * shape.h * shape.w;
+        let (x_ptr, out_ptr) = self.host_io.prepare(&self.backend, x_f32, out_elems)?;
+        unsafe {
+            self.forward_raw_device(
+                x_ptr,
+                DType::F32,
+                shape,
+                timesteps,
+                cond,
+                tile_yx_patch_offset,
+                full_spatial_hw,
+                out_ptr,
+                DType::F32,
+            )?;
+        }
+        self.host_io.finish(&self.backend, out_elems)
+    }
+}
+
+
+enum ConvUnetLoadedSlot {
+    UnetControlNet {
+        engine: UnetControlNetEngine,
+        table: ControlScheduleDeviceTable,
+        envelope: ControlSlotEnvelope,
+        hint_vmm: VmmAllocation,
+        n_hint: usize,
+        h_hint: usize,
+        w_hint: usize,
+    },
+    T2IAdapter {
+        engine: T2IAdapterEngine,
+        table: ControlScheduleDeviceTable,
+        envelope: ControlSlotEnvelope,
+        hint_nchw_f32: Vec<f32>,
+        n_hint: usize,
+        c_hint: usize,
+        h_hint: usize,
+        w_hint: usize,
+        cached_hw: (usize, usize),
+        cached_slots: Option<T2IAdapterResidualSlots>,
+    },
+    ControlLLLite {
+        engine: ControlLLLiteUnetEngine,
+        table: ControlScheduleDeviceTable,
+        envelope: ControlSlotEnvelope,
+        hint_nchw_f32: Vec<f32>,
+        n_hint: usize,
+        c_hint: usize,
+        h_hint: usize,
+        w_hint: usize,
+        prepared_hw: (usize, usize),
+    },
+    IpAdapter {
+        engine: IpAdapterEngine,
+        table: ControlScheduleDeviceTable,
+        envelope: ControlSlotEnvelope,
+    },
+    ReferenceOnly {
+        engine: ReferenceOnlyEngine,
+        ref_latent_f32: Vec<f32>,
+        b_ref: usize,
+        h_ref: usize,
+        w_ref: usize,
+        apply_process_in: bool,
+        explicit_noise_f32: Option<Vec<f32>>,
+        seed: u64,
+    },
+}
+
+pub struct UnifiedConvUNetModel {
+    backend: Arc<CudaBackend>,
+    pub engine: ConvUNetEngine,
+    cond_cache: CondDeviceCache,
+    host_io: ReusableHostIo,
+    control_slots: Vec<ConvUnetLoadedSlot>,
+    step_state: ActiveStepState,
+}
+
+impl UnifiedConvUNetModel {
+    pub fn new(backend: Arc<CudaBackend>, engine: ConvUNetEngine) -> Self {
+        Self {
+            backend,
+            engine,
+            cond_cache: CondDeviceCache::default(),
+            host_io: ReusableHostIo::default(),
+            control_slots: Vec::new(),
+            step_state: ActiveStepState::new(),
+        }
+    }
+}
+
+impl ParkableStage for UnifiedConvUNetModel {
+    fn stage_name(&self) -> &str {
+        self.engine.stage_name()
+    }
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.cond_cache.clear();
+        self.host_io.clear();
+        let mut freed = self.engine.park_to_host()?;
+        for slot in &mut self.control_slots {
+            match slot {
+                ConvUnetLoadedSlot::UnetControlNet { engine, .. } => {
+                    freed += engine.park_to_host()?;
+                }
+                ConvUnetLoadedSlot::T2IAdapter {
+                    engine,
+                    cached_hw,
+                    cached_slots,
+                    ..
+                } => {
+                    *cached_hw = (0, 0);
+                    *cached_slots = None;
+                    freed += engine.park_to_host()?;
+                }
+                ConvUnetLoadedSlot::ControlLLLite {
+                    engine,
+                    prepared_hw,
+                    ..
+                } => {
+                    *prepared_hw = (0, 0);
+                    freed += engine.park_to_host()?;
+                }
+                ConvUnetLoadedSlot::ReferenceOnly { engine, .. } => {
+                    freed += engine.park_to_host()?;
+                }
+                _ => {}
+            }
+        }
+        Ok(freed)
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        let mut mapped = self.engine.resume_on_gpu(headroom_bytes)?;
+        for slot in &mut self.control_slots {
+            match slot {
+                ConvUnetLoadedSlot::UnetControlNet { engine, .. } => {
+                    mapped += engine.resume_on_gpu(headroom_bytes)?;
+                }
+                ConvUnetLoadedSlot::T2IAdapter { engine, .. } => {
+                    mapped += engine.resume_on_gpu(headroom_bytes)?;
+                }
+                ConvUnetLoadedSlot::ControlLLLite { engine, .. } => {
+                    mapped += engine.resume_on_gpu(headroom_bytes)?;
+                }
+                ConvUnetLoadedSlot::IpAdapter { engine, .. } => {
+                    mapped += engine.resume_on_gpu(headroom_bytes)?;
+                }
+                ConvUnetLoadedSlot::ReferenceOnly { engine, .. } => {
+                    mapped += engine.resume_on_gpu(headroom_bytes)?;
+                }
+            }
+        }
+        Ok(mapped)
+    }
+}
+
+impl DiffusionModel for UnifiedConvUNetModel {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::ConvUNet
+    }
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        FamilyMediaDescriptor::conv_unet_animatediff()
+    }
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+    fn in_channels(&self) -> usize {
+        self.engine.in_channels()
+    }
+    fn out_channels(&self) -> usize {
+        self.engine.out_channels()
+    }
+    fn context_dim(&self) -> usize {
+        self.engine.context_dim()
+    }
+    fn patch_size(&self) -> usize {
+        1
+    }
+    fn num_resident_blocks(&self) -> usize {
+        1
+    }
+    fn total_blocks(&self) -> usize {
+        1
+    }
+    fn mapped_vmm_bytes(&self) -> usize {
+        let mut tot = self.engine.mapped_vmm_bytes();
+        for slot in &self.control_slots {
+            match slot {
+                ConvUnetLoadedSlot::UnetControlNet { engine, table, hint_vmm, .. } => {
+                    tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes() + hint_vmm.mapped_bytes();
+                }
+                ConvUnetLoadedSlot::T2IAdapter { engine, table, .. } => {
+                    tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes();
+                }
+                ConvUnetLoadedSlot::ControlLLLite { engine, table, .. } => {
+                    tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes();
+                }
+                ConvUnetLoadedSlot::IpAdapter { engine, table, .. } => {
+                    tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes();
+                }
+                ConvUnetLoadedSlot::ReferenceOnly { engine, .. } => {
+                    tot += engine.mapped_vmm_bytes();
+                }
+            }
+        }
+        tot
+    }
+    fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.engine.attach_adapter_hooks(hooks)
+    }
+    fn clear_adapter_hooks(&mut self) {
+        self.engine.clear_adapter_hooks();
+    }
+    fn update_hook_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        self.engine
+            .update_hook_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
+    }
+    fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>) {
+        self.engine.set_window_plan_layers(layers);
+    }
+    fn clear_window_plan(&mut self) {
+        self.engine.clear_window_plan();
+    }
+    fn attach_control_slots(&mut self, slots: Vec<ControlSlotSpec>) -> Result<usize> {
+        if self.engine.is_parked() {
+            self.engine.resume_on_gpu(512 << 20)?;
+        }
+        self.clear_control_slots();
+        for spec in slots {
+            let kind_str = if let Some(ref k) = spec.kind_override {
+                k.to_ascii_lowercase()
+            } else if let Some(ref p) = spec.ckpt_path {
+                let st = SafetensorsFile::open(p)?;
+                detect_control_archive_kind(&st)?.as_str().to_string()
+            } else if spec.ref_mode.is_some() {
+                "reference_only".to_string()
+            } else {
+                bail!("ConvUNet control_slot requires 'ckpt_path' or 'kind': 'reference_only'");
+            };
+
+            match kind_str.as_str() {
+                "unet_controlnet" | "controlnet" => {
+                    let ckpt = spec
+                        .ckpt_path
+                        .as_ref()
+                        .context("UnetControlNet slot requires 'ckpt_path'")?;
+                    let hint = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("UnetControlNet slot requires 'hint' image tensor")?;
+                    let (hint_nchw, n_h, _c_h, h_h, w_h) = image_4d_to_nchw(hint, &spec.hint_shape)?;
+                    let mut eng = UnetControlNetEngine::load(&self.backend, ckpt)?;
+                    eng.set_union_control_type(spec.union_control_type);
+                    eng.set_zero_noisy_x(spec.zero_noisy_x);
+                    let hint_vmm =
+                        VmmAllocation::alloc(&self.backend, (hint_nchw.len() * 4).max(256))?;
+                    hint_vmm.copy_from_host_async(
+                        0,
+                        bytemuck::cast_slice(&hint_nchw),
+                        self.backend.compute_stream(),
+                    )?;
+                    self.backend.sync_compute()?;
+                    let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
+                    self.control_slots.push(ConvUnetLoadedSlot::UnetControlNet {
+                        engine: eng,
+                        table,
+                        envelope: spec.envelope,
+                        hint_vmm,
+                        n_hint: n_h,
+                        h_hint: h_h,
+                        w_hint: w_h,
+                    });
+                }
+                "t2i_adapter" | "t2iadapter" => {
+                    let ckpt = spec
+                        .ckpt_path
+                        .as_ref()
+                        .context("T2IAdapter slot requires 'ckpt_path'")?;
+                    let hint = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("T2IAdapter slot requires 'hint' image tensor")?;
+                    let (hint_nchw, n_h, c_h, h_h, w_h) = image_4d_to_nchw(hint, &spec.hint_shape)?;
+                    let eng = T2IAdapterEngine::load(&self.backend, ckpt)?;
+                    let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
+                    self.control_slots.push(ConvUnetLoadedSlot::T2IAdapter {
+                        engine: eng,
+                        table,
+                        envelope: spec.envelope,
+                        hint_nchw_f32: hint_nchw,
+                        n_hint: n_h,
+                        c_hint: c_h,
+                        h_hint: h_h,
+                        w_hint: w_h,
+                        cached_hw: (0, 0),
+                        cached_slots: None,
+                    });
+                }
+                "control_lllite" | "lllite" => {
+                    let ckpt = spec
+                        .ckpt_path
+                        .as_ref()
+                        .context("ControlLLLite slot requires 'ckpt_path'")?;
+                    let hint = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("ControlLLLite slot requires 'hint' image tensor")?;
+                    let (hint_nchw, n_h, c_h, h_h, w_h) = image_4d_to_nchw(hint, &spec.hint_shape)?;
+                    let mut eng = ControlLLLiteUnetEngine::load(&self.backend, ckpt)?;
+                    eng.bind_to_unet(&self.engine);
+                    let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
+                    self.control_slots.push(ConvUnetLoadedSlot::ControlLLLite {
+                        engine: eng,
+                        table,
+                        envelope: spec.envelope,
+                        hint_nchw_f32: hint_nchw,
+                        n_hint: n_h,
+                        c_hint: c_h,
+                        h_hint: h_h,
+                        w_hint: w_h,
+                        prepared_hw: (0, 0),
+                    });
+                }
+                "ip_adapter" | "ipadapter" => {
+                    let ckpt = spec
+                        .ckpt_path
+                        .as_ref()
+                        .context("IpAdapter slot requires 'ckpt_path'")?;
+                    let hint = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("IpAdapter slot requires 'hint' RGB image or CLIP features")?;
+                    let mut eng = IpAdapterEngine::load(&self.backend, ckpt)?;
+                    let (cond_clip, uncond_clip_opt, b_prompt, s_in) =
+                        if let Some(ref vp) = spec.vision_ckpt_path {
+                            let mut ve = VisionEncoderEngine::load(&self.backend, vp)?;
+                            let (nhwc, b_i, h_i, w_i, c_i) =
+                                image_4d_to_nhwc(hint, &spec.hint_shape)?;
+                            let vout = ve.encode_rgb_nhwc_f32(&nhwc, b_i, h_i, w_i, c_i, true)?;
+                            if eng.is_plus() {
+                                let uc = if let Some(ref uh) = spec.uncond_hint_f32 {
+                                    if spec.uncond_hint_shape.len() == 4 {
+                                        let (u_nhwc, ub, uh_i, uw_i, uc_i) =
+                                            image_4d_to_nhwc(uh, &spec.uncond_hint_shape)?;
+                                        ve.encode_rgb_nhwc_f32(&u_nhwc, ub, uh_i, uw_i, uc_i, true)?
+                                            .penultimate_hidden_states
+                                    } else {
+                                        uh.as_ref().clone()
+                                    }
+                                } else {
+                                    // `IP-Adapter-Plus` uncond = black `[1, img_sz, img_sz, 3]` zero image through `CLIPVision`.
+                                    let sz = ve.image_size();
+                                    let black = vec![0.0f32; sz * sz * 3];
+                                    ve.encode_rgb_nhwc_f32(&black, 1, sz, sz, 3, true)?
+                                        .penultimate_hidden_states
+                                };
+                                (
+                                    vout.penultimate_hidden_states,
+                                    Some(uc),
+                                    vout.batch_size,
+                                    vout.seq_len,
+                                )
+                            } else {
+                                let uc = spec.uncond_hint_f32.as_ref().map(|u| u.as_ref().clone());
+                                (vout.image_embeds, uc, vout.batch_size, 1usize)
+                            }
+                        } else {
+                            let (bp, sin) = match spec.hint_shape.as_slice() {
+                                &[b, s, _] => (b, s),
+                                &[b, _] => (b, 1),
+                                other => bail!(
+                                    "IpAdapter pre-encoded 'hint' expected [B, D] or [B, S, D], got {:?}",
+                                    other
+                                ),
+                            };
+                            let uc = spec.uncond_hint_f32.as_ref().map(|u| u.as_ref().clone());
+                            (hint.as_ref().clone(), uc, bp, sin)
+                        };
+                    eng.prepare_for_unet(
+                        &self.engine,
+                        &cond_clip,
+                        uncond_clip_opt.as_deref(),
+                        b_prompt,
+                        s_in,
+                        true,
+                    )?;
+                    let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
+                    self.control_slots.push(ConvUnetLoadedSlot::IpAdapter {
+                        engine: eng,
+                        table,
+                        envelope: spec.envelope,
+                    });
+                }
+                "reference_only" | "reference" => {
+                    let hint = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("ReferenceOnly slot requires 'hint' reference latent [B, 4, H, W]")?;
+                    if spec.hint_shape.len() != 4 {
+                        bail!(
+                            "ReferenceOnly 'hint' expected 4D [B, 4, H, W] latent, got {:?}",
+                            spec.hint_shape
+                        );
+                    }
+                    let mode = ReferenceOnlyMode::from_str_opt(spec.ref_mode.as_deref());
+                    let eng = ReferenceOnlyEngine::new(
+                        &self.backend,
+                        mode,
+                        spec.style_fidelity,
+                        spec.attn_strength,
+                        spec.adain_strength,
+                        spec.envelope,
+                    )?;
+                    self.control_slots.push(ConvUnetLoadedSlot::ReferenceOnly {
+                        engine: eng,
+                        ref_latent_f32: hint.as_ref().clone(),
+                        b_ref: spec.hint_shape[0],
+                        h_ref: spec.hint_shape[2],
+                        w_ref: spec.hint_shape[3],
+                        apply_process_in: spec.apply_process_in,
+                        explicit_noise_f32: spec.inpaint_f32.as_ref().map(|v| v.as_ref().clone()),
+                        seed: spec.seed,
+                    });
+                }
+                other => bail!("Unsupported control_slot kind '{other}' for ConvUNet family"),
+            }
+        }
+        Ok(self.control_slots.len())
+    }
+    fn clear_control_slots(&mut self) {
+        self.engine.clear_control_residual_slots();
+        self.engine.clear_unet_attention_hooks();
+        self.control_slots.clear();
+    }
+    fn update_control_step(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        step_percent_override: Option<f32>,
+        total_frames: Option<usize>,
+        active_t_indices: Option<&[usize]>,
+        y_norm: (f32, f32),
+        x_norm: (f32, f32),
+    ) -> Result<()> {
+        self.step_state.sigma = curr_sigma;
+        self.step_state.max_sigma = max_sigma;
+        if let Some(p) = step_percent_override {
+            self.step_state.percent = p.clamp(0.0, 1.0);
+            self.step_state.percent_explicit = true;
+        } else {
+            self.step_state.percent =
+                family_sigma_to_percent(DiffusionFamilyKind::ConvUNet, curr_sigma, max_sigma);
+            self.step_state.percent_explicit = false;
+        }
+        self.step_state.total_frames = total_frames;
+        self.step_state.active_t_indices = active_t_indices.map(|s| s.to_vec());
+        self.step_state.y_norm = y_norm;
+        self.step_state.x_norm = x_norm;
+        Ok(())
+    }
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        if self.engine.is_parked() {
+            self.engine.resume_on_gpu(512 << 20)?;
+        }
+        let (ctx_ptr, ctx_fp, y_ptr, _, _) = self.cond_cache.ensure_cond(&self.backend, cond)?;
+        let n_batch = shape.b * shape.f;
+        let b_lanes = shape.b.max(1);
+        let sub_f = shape.f.max(1);
+        let percent = self
+            .step_state
+            .effective_percent(DiffusionFamilyKind::ConvUNet, timesteps);
+        let mut step_ss = self.step_state.clone();
+        if let Some((fh, fw)) = full_spatial_hw {
+            let y0 = tile_yx_patch_offset.0 / (fh.max(1) as f32);
+            let x0 = tile_yx_patch_offset.1 / (fw.max(1) as f32);
+            step_ss.y_norm = (
+                y0.clamp(0.0, 1.0),
+                (y0 + (shape.h as f32) / (fh.max(1) as f32)).clamp(0.0, 1.0),
+            );
+            step_ss.x_norm = (
+                x0.clamp(0.0, 1.0),
+                (x0 + (shape.w as f32) / (fw.max(1) as f32)).clamp(0.0, 1.0),
+            );
+        }
+
+        // First run any `ReferenceOnly` Write passes BEFORE attaching residual ops / other attention hooks!
+        for slot in &mut self.control_slots {
+            if let ConvUnetLoadedSlot::ReferenceOnly {
+                engine: ref_eng,
+                ref_latent_f32,
+                b_ref,
+                h_ref,
+                w_ref,
+                apply_process_in,
+                explicit_noise_f32,
+                seed,
+            } = slot
+            {
+                ref_eng.set_single_lane_is_uncond(cond.is_uncond_lane);
+                let cur_sig = if self.step_state.sigma > 0.0 {
+                    self.step_state.sigma
+                } else {
+                    1.0
+                };
+                let reuse_pos_bank = shape.b == 1
+                    && cond.is_uncond_lane
+                    && ref_eng.banked_sigma_bits() == Some(cur_sig.to_bits());
+                if !reuse_pos_bank {
+                    let t0 = timesteps.first().copied().unwrap_or(0.0);
+                    let ts_ref = vec![t0; (*b_ref).max(1)];
+                    let b_ctx_pos = 1usize.min(cond.b_ctx.max(1));
+                    let _ = ref_eng.prepare_step_bank(
+                        &mut self.engine,
+                        ref_latent_f32,
+                        *apply_process_in,
+                        explicit_noise_f32.as_deref(),
+                        *seed,
+                        cur_sig,
+                        percent,
+                        &ts_ref,
+                        ctx_ptr,
+                        b_ctx_pos,
+                        cond.s_txt,
+                        ctx_fp ^ 0x5245_465F_5752_4954,
+                        y_ptr,
+                        *b_ref,
+                        *h_ref,
+                        *w_ref,
+                        b_lanes,
+                    )?;
+                }
+            }
+        }
+
+        self.engine.clear_control_residual_slots();
+        self.engine.clear_unet_attention_hooks();
+        let mut attn_hooks: Vec<*mut dyn UnetAttentionHook> = Vec::new();
+
+        for slot in &mut self.control_slots {
+            match slot {
+                ConvUnetLoadedSlot::UnetControlNet {
+                    engine: cn,
+                    table,
+                    envelope,
+                    hint_vmm,
+                    n_hint,
+                    h_hint,
+                    w_hint,
+                } => {
+                    let num_out = cn.num_output_residuals();
+                    let nb = (num_out + 1).max(1);
+                    if upload_slot_schedule_for_step(
+                        envelope,
+                        table,
+                        percent,
+                        b_lanes,
+                        cond.is_uncond_lane,
+                        sub_f,
+                        &step_ss,
+                        nb,
+                        Some(num_out),
+                    )? {
+                        let res_slots = cn.forward_device(
+                            x_dev,
+                            x_dtype,
+                            hint_vmm.as_ptr(),
+                            DType::F32,
+                            *n_hint,
+                            *h_hint,
+                            *w_hint,
+                            timesteps,
+                            ctx_ptr,
+                            cond.b_ctx.max(1),
+                            cond.s_txt,
+                            ctx_fp,
+                            y_ptr,
+                            n_batch,
+                            shape.h,
+                            shape.w,
+                        )?;
+                        res_slots.attach_modulated_to_unet(&mut self.engine, table);
+                    }
+                }
+                ConvUnetLoadedSlot::T2IAdapter {
+                    engine: t2i,
+                    table,
+                    envelope,
+                    hint_nchw_f32,
+                    n_hint,
+                    c_hint,
+                    h_hint,
+                    w_hint,
+                    cached_hw,
+                    cached_slots,
+                } => {
+                    let nb = t2i.num_modulation_blocks().max(1);
+                    if upload_slot_schedule_for_step(
+                        envelope,
+                        table,
+                        percent,
+                        b_lanes,
+                        cond.is_uncond_lane,
+                        sub_f,
+                        &step_ss,
+                        nb,
+                        None,
+                    )? {
+                        if *cached_hw != (shape.h, shape.w) || cached_slots.is_none() {
+                            let s = t2i.forward_host_hint_f32(
+                                hint_nchw_f32,
+                                *n_hint,
+                                *c_hint,
+                                *h_hint,
+                                *w_hint,
+                                shape.h,
+                                shape.w,
+                            )?;
+                            *cached_hw = (shape.h, shape.w);
+                            *cached_slots = Some(s);
+                        }
+                        cached_slots
+                            .as_ref()
+                            .unwrap()
+                            .attach_modulated_to_unet(&mut self.engine, table);
+                    }
+                }
+                ConvUnetLoadedSlot::ControlLLLite {
+                    engine: lll,
+                    table,
+                    envelope,
+                    hint_nchw_f32,
+                    n_hint,
+                    c_hint,
+                    h_hint,
+                    w_hint,
+                    prepared_hw,
+                } => {
+                    let nb = lll.num_modulation_blocks().max(1);
+                    if upload_slot_schedule_for_step(
+                        envelope,
+                        table,
+                        percent,
+                        b_lanes,
+                        cond.is_uncond_lane,
+                        sub_f,
+                        &step_ss,
+                        nb,
+                        None,
+                    )? {
+                        if *prepared_hw != (shape.h, shape.w) {
+                            lll.prepare_conditioning_f32(
+                                &self.engine,
+                                hint_nchw_f32,
+                                *n_hint,
+                                *c_hint,
+                                *h_hint,
+                                *w_hint,
+                                shape.h,
+                                shape.w,
+                            )?;
+                            *prepared_hw = (shape.h, shape.w);
+                        }
+                        lll.set_schedule_table(table);
+                        attn_hooks.push(lll as *mut dyn UnetAttentionHook);
+                    }
+                }
+                ConvUnetLoadedSlot::IpAdapter {
+                    engine: ipa,
+                    table,
+                    envelope,
+                } => {
+                    if ipa.is_parked() {
+                        ipa.resume_on_gpu(512 << 20)?;
+                    }
+                    let nb = ipa.num_kv_layers().max(1);
+                    if upload_slot_schedule_for_step(
+                        envelope,
+                        table,
+                        percent,
+                        b_lanes,
+                        cond.is_uncond_lane,
+                        sub_f,
+                        &step_ss,
+                        nb,
+                        None,
+                    )? {
+                        ipa.set_single_lane_is_uncond(cond.is_uncond_lane);
+                        ipa.set_schedule_table(table as *const ControlScheduleDeviceTable);
+                        attn_hooks.push(ipa as *mut dyn UnetAttentionHook);
+                    }
+                }
+                ConvUnetLoadedSlot::ReferenceOnly {
+                    engine: ref_eng, ..
+                } => {
+                    ref_eng.set_single_lane_is_uncond(cond.is_uncond_lane);
+                    attn_hooks.push(ref_eng as *mut dyn UnetAttentionHook);
+                }
+            }
+        }
+        if !attn_hooks.is_empty() {
+            self.engine.set_unet_attention_hooks(attn_hooks);
+        }
+
+        let res = self.engine.forward_device(
+            x_dev,
+            x_dtype,
+            timesteps,
+            ctx_ptr,
+            cond.b_ctx.max(1),
+            cond.s_txt,
+            ctx_fp,
+            y_ptr,
+            out_dev,
+            out_dtype,
+            n_batch,
+            shape.h,
+            shape.w,
+        );
+        self.engine.clear_control_residual_slots();
+        self.engine.clear_unet_attention_hooks();
+        res
+    }
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let out_elems = shape.b * shape.f * self.engine.out_channels() * shape.h * shape.w;
+        let (x_ptr, out_ptr) = self.host_io.prepare(&self.backend, x_f32, out_elems)?;
+        unsafe {
+            self.forward_raw_device(
+                x_ptr,
+                DType::F32,
+                shape,
+                timesteps,
+                cond,
+                tile_yx_patch_offset,
+                full_spatial_hw,
+                out_ptr,
+                DType::F32,
+            )?;
+        }
+        self.host_io.finish(&self.backend, out_elems)
+    }
+}
+
+// ============================================================================
+// Unified `MiniMax-H3` (`AV` + `H3-Image`) & `LTX-2.5` (`22B AV` + `Video`)
+// ============================================================================
+
+struct H3FunLoadedSlot {
+    engine: MiniMaxH3FunControlEngine,
+    table: ControlScheduleDeviceTable,
+    envelope: ControlSlotEnvelope,
+    hint_f32: Arc<Vec<f32>>,
+    c_in: usize,
+    prepared_dims: (usize, usize, usize),
+    step_active: bool,
+}
+
+pub struct UnifiedMiniMaxH3Model {
+    backend: Arc<CudaBackend>,
+    engine: MiniMaxH3Model,
+    step_state: ActiveStepState,
+    window_layers: Vec<WindowPlanLayer>,
+    fun_slots: Vec<Box<H3FunLoadedSlot>>,
+    refined_cache: Vec<(u64, usize, Arc<Vec<u8>>)>,
+    host_io: ReusableHostIo,
+}
+
+unsafe impl Send for UnifiedMiniMaxH3Model {}
+
+impl UnifiedMiniMaxH3Model {
+    pub fn new(backend: Arc<CudaBackend>, engine: MiniMaxH3Model) -> Self {
+        Self {
+            backend,
+            engine,
+            step_state: ActiveStepState::new(),
+            window_layers: Vec::new(),
+            fun_slots: Vec::new(),
+            refined_cache: Vec::new(),
+            host_io: ReusableHostIo::default(),
+        }
+    }
+
+    pub fn inner_mut(&mut self) -> &mut MiniMaxH3Model {
+        &mut self.engine
+    }
+
+    pub fn inner(&self) -> &MiniMaxH3Model {
+        &self.engine
+    }
+
+    fn resolve_refined_text_and_tags(
+        &mut self,
+        cond: &DiffusionConditioning,
+    ) -> Result<(Arc<Vec<u8>>, Arc<Vec<i64>>, H3Conditioning, AttentionConfig)> {
+        let (ext_refined, ext_tags, h3_cond, attn) = if let Some(ref ext) = cond.h3_ext {
+            (
+                ext.refined_text_bf16.clone(),
+                ext.token_tags.clone(),
+                ext.h3_cond.clone(),
+                ext.attn.clone(),
+            )
+        } else {
+            (
+                None,
+                None,
+                H3Conditioning::default(),
+                AttentionConfig::default(),
+            )
+        };
+
+        let refined = if let Some(r) = ext_refined {
+            r
+        } else if cond.txt_dim == 5376 && !cond.context_f32.is_empty() {
+            // Pre-refined `[s_txt, 5376]` passed as F32 -> convert to BF16 bytes once & cache:
+            let fp = hash_f32_slice_fast(&cond.context_f32);
+            if let Some((_, _, cached)) = self
+                .refined_cache
+                .iter()
+                .find(|&&(h, st, _)| h == fp && st == cond.s_txt)
+            {
+                Arc::clone(cached)
+            } else {
+                let mut bf = Vec::with_capacity(cond.context_f32.len());
+                for &v in cond.context_f32.iter() {
+                    bf.push(bf16::from_f32(v));
+                }
+                let bytes = Arc::new(bytemuck::cast_slice(&bf).to_vec());
+                if self.refined_cache.len() >= 16 {
+                    self.refined_cache.remove(0);
+                }
+                self.refined_cache
+                    .push((fp, cond.s_txt, Arc::clone(&bytes)));
+                bytes
+            }
+        } else {
+            if cond.s_txt == 0 || cond.context_f32.is_empty() {
+                bail!("MiniMax-H3 requires non-empty Qwen3-VL text context ([s_txt, 5120]) or h3_ext.refined_text_bf16");
+            }
+            let fp = hash_f32_slice_fast(&cond.context_f32);
+            if let Some((_, _, cached)) = self
+                .refined_cache
+                .iter()
+                .find(|&&(h, st, _)| h == fp && st == cond.s_txt)
+            {
+                Arc::clone(cached)
+            } else {
+                let bytes = Arc::new(
+                    self.engine
+                        .refine_text_embeds_park_aware(&cond.context_f32, cond.s_txt)?,
+                );
+                if self.refined_cache.len() >= 16 {
+                    self.refined_cache.remove(0);
+                }
+                self.refined_cache
+                    .push((fp, cond.s_txt, Arc::clone(&bytes)));
+                bytes
+            }
+        };
+
+        let s_tok = (refined.len() / (5376 * 2)).max(cond.s_txt);
+        let tags = match ext_tags {
+            Some(t) if t.len() == s_tok => t,
+            _ => Arc::new(vec![1i64; s_tok]), // `1` = `H3SegKind::Text`!
+        };
+        Ok((refined, tags, h3_cond, attn))
+    }
+
+    fn sync_fun_hooks_for_lane_and_shape(
+        &mut self,
+        is_uncond_lane: bool,
+        vid_t: usize,
+        lat_h: usize,
+        lat_w: usize,
+    ) -> Result<()> {
+        if self.fun_slots.is_empty() {
+            return Ok(());
+        }
+        let pct = self.step_state.percent;
+        let mut active_ptrs: Vec<*mut dyn MiniMaxH3ControlHook> = Vec::new();
+        for slot in self.fun_slots.iter_mut() {
+            let act = upload_slot_schedule_for_step(
+                &slot.envelope,
+                &mut slot.table,
+                pct,
+                1,
+                is_uncond_lane,
+                vid_t.max(1),
+                &self.step_state,
+                slot.engine.num_blocks().max(1),
+                None,
+            )?;
+            slot.step_active = act;
+            if act {
+                if slot.prepared_dims != (vid_t, lat_h, lat_w) {
+                    slot.engine.prepare_control_latent_host_f32(
+                        &slot.hint_f32,
+                        slot.c_in,
+                        vid_t,
+                        lat_h,
+                        lat_w,
+                    )?;
+                    slot.prepared_dims = (vid_t, lat_h, lat_w);
+                }
+                slot.engine.set_active_lane_idx(0);
+                unsafe {
+                    slot.engine
+                        .set_schedule_table(&slot.table as *const ControlScheduleDeviceTable);
+                }
+                active_ptrs.push(&mut slot.engine as *mut dyn MiniMaxH3ControlHook);
+            }
+        }
+        if active_ptrs.is_empty() {
+            self.engine.clear_control_hooks();
+        } else {
+            unsafe {
+                self.engine.set_control_hooks(active_ptrs);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ParkableStage for UnifiedMiniMaxH3Model {
+    fn stage_name(&self) -> &str {
+        "unified_minimax_h3"
+    }
+
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.host_io.clear();
+        let mut freed = 0usize;
+        for s in self.fun_slots.iter_mut() {
+            freed += s.engine.park_to_host()?;
+        }
+        freed += self.engine.park_to_host()?;
+        Ok(freed)
+    }
+
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        let mut mapped = 0usize;
+        for s in self.fun_slots.iter_mut() {
+            mapped += s.engine.resume_on_gpu(0)?;
+        }
+        mapped += self.engine.resume_on_gpu(headroom_bytes)?;
+        Ok(mapped)
+    }
+}
+
+impl DiffusionModel for UnifiedMiniMaxH3Model {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::MiniMaxH3
+    }
+
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        if self.engine.is_image_model() {
+            FamilyMediaDescriptor::flux_mmdit()
+        } else {
+            FamilyMediaDescriptor::minimax_h3_av()
+        }
+    }
+
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+
+    fn in_channels(&self) -> usize {
+        24
+    }
+
+    fn out_channels(&self) -> usize {
+        24
+    }
+
+    fn context_dim(&self) -> usize {
+        5120
+    }
+
+    fn patch_size(&self) -> usize {
+        2
+    }
+
+    fn num_resident_blocks(&self) -> usize {
+        self.engine.num_resident_blocks()
+    }
+
+    fn total_blocks(&self) -> usize {
+        50
+    }
+
+    fn mapped_vmm_bytes(&self) -> usize {
+        let ctrl_vmm: usize = self
+            .fun_slots
+            .iter()
+            .map(|s| s.engine.mapped_vmm_bytes() + s.table.mapped_vmm_bytes())
+            .sum();
+        self.engine.mapped_vmm_bytes() + ctrl_vmm
+    }
+
+    fn secondary_channels(&self) -> usize {
+        if self.engine.is_image_model() {
+            0
+        } else {
+            32
+        }
+    }
+
+    fn secondary_spatial_per_t(&self) -> usize {
+        if self.engine.is_image_model() {
+            0
+        } else {
+            2
+        }
+    }
+
+    fn secondary_stream_mapping(&self, aud_t: usize) -> SecondaryStreamMapping {
+        if aud_t == 0 || self.engine.is_image_model() {
+            SecondaryStreamMapping::Identity
+        } else {
+            SecondaryStreamMapping::ShiftedCarry {
+                primary_shift: crate::minimax_h3::SHIFT_VIDEO,
+                secondary_shift: crate::minimax_h3::SHIFT_AUDIO,
+                latent_scale: crate::minimax_h3::AUDIO_SCALE,
+            }
+        }
+    }
+
+    fn default_cache_shift_hint(&self) -> f64 {
+        crate::minimax_h3::SHIFT_VIDEO as f64
+    }
+
+    fn set_active_sample_sigmas(&mut self, sigmas: &[f32]) {
+        self.engine.set_sample_sigmas(sigmas);
+    }
+
+    fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        let avail = self
+            .backend
+            .vram_budget_bytes()
+            .saturating_sub(self.backend.allocated_vram_bytes());
+        let temp_park = !self.engine.is_parked() && avail < (1024 << 20);
+        if temp_park {
+            self.engine.park_to_host()?;
+        }
+        let res = self.engine.attach_adapter_hooks(hooks);
+        if temp_park {
+            self.engine.resume_on_gpu(512 << 20)?;
+        }
+        res
+    }
+
+    fn clear_adapter_hooks(&mut self) {
+        self.engine.clear_adapter_hooks();
+    }
+
+    fn update_hook_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        self.engine
+            .update_hook_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
+    }
+
+    fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>) {
+        self.window_layers = layers;
+    }
+
+    fn clear_window_plan(&mut self) {
+        self.window_layers.clear();
+    }
+
+    fn attach_control_slots(&mut self, slots: Vec<ControlSlotSpec>) -> Result<usize> {
+        self.clear_control_slots();
+        if slots.is_empty() {
+            return Ok(0);
+        }
+        let needed_vmm = slots.len() * (2560 << 20);
+        let avail = self
+            .backend
+            .vram_budget_bytes()
+            .saturating_sub(self.backend.allocated_vram_bytes());
+        let temp_park = !self.engine.is_parked() && avail < needed_vmm;
+        if temp_park {
+            self.engine.park_to_host()?;
+        }
+        let load_res = (|| -> Result<()> {
+            for spec in slots {
+                let ckpt = spec
+                    .ckpt_path
+                    .as_ref()
+                    .context("MiniMax-H3 Fun ControlNet slot requires 'ckpt_path'")?;
+                let hint = spec
+                    .hint_f32
+                    .clone()
+                    .context("MiniMax-H3 Fun ControlNet slot requires 'hint' latent tensor")?;
+                let c_in = match spec.hint_shape.as_slice() {
+                    &[c, _, _, _] => c,
+                    &[1, c, _, _, _] => c,
+                    other => bail!(
+                        "MiniMax-H3 Fun ControlNet 'hint' expected [C, T, H, W] or [1, C, T, H, W], got {:?}",
+                        other
+                    ),
+                };
+                let fc_eng = MiniMaxH3FunControlEngine::load(&self.backend, ckpt)?;
+                let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
+                self.fun_slots.push(Box::new(H3FunLoadedSlot {
+                    engine: fc_eng,
+                    table,
+                    envelope: spec.envelope,
+                    hint_f32: hint,
+                    c_in,
+                    prepared_dims: (0, 0, 0),
+                    step_active: false,
+                }));
+            }
+            Ok(())
+        })();
+        if temp_park {
+            self.engine.resume_on_gpu(768 << 20)?;
+        }
+        load_res?;
+        Ok(self.fun_slots.len())
+    }
+
+    fn clear_control_slots(&mut self) {
+        self.engine.clear_control_hooks();
+        self.fun_slots.clear();
+    }
+
+    fn update_control_step(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        step_percent_override: Option<f32>,
+        total_frames: Option<usize>,
+        active_t_indices: Option<&[usize]>,
+        y_norm: (f32, f32),
+        x_norm: (f32, f32),
+    ) -> Result<()> {
+        self.step_state.sigma = curr_sigma;
+        self.step_state.max_sigma = max_sigma.max(1e-6);
+        if let Some(p) = step_percent_override {
+            self.step_state.percent = p.clamp(0.0, 1.0);
+            self.step_state.percent_explicit = true;
+        } else {
+            self.step_state.percent =
+                family_sigma_to_percent(DiffusionFamilyKind::MiniMaxH3, curr_sigma, max_sigma);
+            self.step_state.percent_explicit = false;
+        }
+        self.step_state.total_frames = total_frames;
+        self.step_state.active_t_indices = active_t_indices.map(|s| s.to_vec());
+        self.step_state.y_norm = y_norm;
+        self.step_state.x_norm = x_norm;
+        Ok(())
+    }
+
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        _tile_yx_patch_offset: (f32, f32),
+        _full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        if shape.b != 1 || shape.c != 24 {
+            bail!(
+                "UnifiedMiniMaxH3Model expected [1, 24, T, H, W], got [B={}, C={}, F={}, H={}, W={}]",
+                shape.b,
+                shape.c,
+                shape.f,
+                shape.h,
+                shape.w
+            );
+        }
+        let sigma = timesteps.first().copied().unwrap_or(1.0);
+        if !self.step_state.percent_explicit {
+            self.step_state.percent =
+                self.step_state
+                    .effective_percent(DiffusionFamilyKind::MiniMaxH3, timesteps);
+        }
+        let (refined, tags, h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        self.sync_fun_hooks_for_lane_and_shape(cond.is_uncond_lane, shape.f, shape.h, shape.w)?;
+        self.engine.forward_raw_velocity_device(
+            &refined,
+            &tags,
+            x_dev,
+            std::ptr::null(),
+            x_dtype,
+            out_dev,
+            std::ptr::null_mut(),
+            out_dtype,
+            shape.f,
+            shape.h,
+            shape.w,
+            0,
+            sigma,
+            &h3_cond,
+            &attn,
+            self.backend.compute_stream(),
+        )
+    }
+
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let sigma = timesteps.first().copied().unwrap_or(1.0);
+        let (vp, _) = self.eval_dual_velocity_host_f32(
+            x_f32,
+            &[],
+            shape,
+            0,
+            sigma,
+            cond,
+            tile_yx_patch_offset,
+            full_spatial_hw,
+        )?;
+        Ok(vp)
+    }
+
+    fn eval_dual_velocity_host_f32(
+        &mut self,
+        x_primary_f32: &[f32],
+        x_secondary_f32: &[f32],
+        shape: DiffusionTensorShape,
+        aud_t: usize,
+        sigma: f32,
+        cond: &DiffusionConditioning,
+        _tile_yx_patch_offset: (f32, f32),
+        _full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if shape.b != 1 || shape.c != 24 {
+            bail!(
+                "UnifiedMiniMaxH3Model expected [1, 24, T, H, W], got [B={}, C={}, F={}, H={}, W={}]",
+                shape.b,
+                shape.c,
+                shape.f,
+                shape.h,
+                shape.w
+            );
+        }
+        let eff_aud_t = if self.engine.is_image_model() || x_secondary_f32.is_empty() {
+            0
+        } else if aud_t > 0 {
+            aud_t
+        } else {
+            x_secondary_f32.len() / 64
+        };
+        let (refined, tags, mut h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        // Apply optional `Geiru` scheduled `context_noise_aug_range` from active temporal window layer:
+        for wl in &self.window_layers {
+            if let WindowPlanLayer::Temporal { warmup, .. } = wl {
+                h3_cond.visual_cond_noise_aug = warmup
+                    .eval_context_noise_aug(self.step_state.percent, h3_cond.visual_cond_noise_aug);
+                h3_cond.audio_cond_noise_aug = warmup
+                    .eval_context_noise_aug(self.step_state.percent, h3_cond.audio_cond_noise_aug);
+            }
+        }
+        self.sync_fun_hooks_for_lane_and_shape(cond.is_uncond_lane, shape.f, shape.h, shape.w)?;
+        self.engine.forward_raw_velocity(
+            &refined,
+            &tags,
+            x_primary_f32,
+            if eff_aud_t > 0 { x_secondary_f32 } else { &[] },
+            shape.f,
+            shape.h,
+            shape.w,
+            eff_aud_t,
+            sigma,
+            &h3_cond,
+            &attn,
+        )
+    }
+}
+
+pub struct UnifiedLtx2Model {
+    backend: Arc<CudaBackend>,
+    engine: Ltx2AvModel,
+    window_layers: Vec<WindowPlanLayer>,
+    ctx_cache: Vec<(u64, usize, bool, Arc<Vec<u8>>, Arc<Vec<u8>>, usize)>,
+}
+
+unsafe impl Send for UnifiedLtx2Model {}
+
+impl UnifiedLtx2Model {
+    pub fn new(backend: Arc<CudaBackend>, engine: Ltx2AvModel) -> Self {
+        Self {
+            backend,
+            engine,
+            window_layers: Vec::new(),
+            ctx_cache: Vec::new(),
+        }
+    }
+
+    pub fn inner_mut(&mut self) -> &mut Ltx2AvModel {
+        &mut self.engine
+    }
+
+    fn resolve_ltx2_ctx(
+        &mut self,
+        cond: &DiffusionConditioning,
+    ) -> Result<(Arc<Vec<u8>>, Arc<Vec<u8>>, usize, f32, AttentionConfig)> {
+        let (already_proc, fps, attn) = if let Some(ref ext) = cond.ltx2_ext {
+            (
+                ext.ctx_is_already_processed,
+                ext.frame_rate,
+                ext.attn.clone(),
+            )
+        } else {
+            (false, 25.0, AttentionConfig::default())
+        };
+        if cond.s_txt == 0 || cond.context_f32.is_empty() {
+            bail!("LTX-2.5 requires non-empty text context embeddings");
+        }
+        let fp = hash_f32_slice_fast(&cond.context_f32);
+        if let Some((_, _, _, vc, ac, ct)) = self
+            .ctx_cache
+            .iter()
+            .find(|&&(h, st, ap, _, _, _)| h == fp && st == cond.s_txt && ap == already_proc)
+        {
+            return Ok((Arc::clone(vc), Arc::clone(ac), *ct, fps, attn));
+        }
+
+        let (v_bytes, a_bytes, ctx_tok) = if already_proc {
+            let stride = LTX2_V_DIM + LTX2_A_DIM;
+            if cond.context_f32.len() < cond.s_txt * stride {
+                bail!(
+                    "LTX-2.5 pre-processed context len {} < s_txt ({}) * {}",
+                    cond.context_f32.len(),
+                    cond.s_txt,
+                    stride
+                );
+            }
+            let mut vb = Vec::with_capacity(cond.s_txt * LTX2_V_DIM);
+            let mut ab = Vec::with_capacity(cond.s_txt * LTX2_A_DIM);
+            for t in 0..cond.s_txt {
+                let row = &cond.context_f32[t * stride..(t + 1) * stride];
+                for &x in &row[0..LTX2_V_DIM] {
+                    vb.push(bf16::from_f32(x));
+                }
+                for &x in &row[LTX2_V_DIM..stride] {
+                    ab.push(bf16::from_f32(x));
+                }
+            }
+            (
+                bytemuck::cast_slice(&vb).to_vec(),
+                bytemuck::cast_slice(&ab).to_vec(),
+                cond.s_txt,
+            )
+        } else {
+            self.engine
+                .preprocess_text_park_aware(&cond.context_f32, cond.s_txt)?
+        };
+        let vc = Arc::new(v_bytes);
+        let ac = Arc::new(a_bytes);
+        if self.ctx_cache.len() >= 16 {
+            self.ctx_cache.remove(0);
+        }
+        self.ctx_cache.push((
+            fp,
+            cond.s_txt,
+            already_proc,
+            Arc::clone(&vc),
+            Arc::clone(&ac),
+            ctx_tok,
+        ));
+        Ok((vc, ac, ctx_tok, fps, attn))
+    }
+}
+
+impl ParkableStage for UnifiedLtx2Model {
+    fn stage_name(&self) -> &str {
+        "unified_ltx2"
+    }
+
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.engine.park_to_host()
+    }
+
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.engine.resume_on_gpu(headroom_bytes)
+    }
+}
+
+impl DiffusionModel for UnifiedLtx2Model {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::Ltx2
+    }
+
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        FamilyMediaDescriptor::ltx2_av()
+    }
+
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+
+    fn in_channels(&self) -> usize {
+        LTX2_V_IN_CH
+    }
+
+    fn out_channels(&self) -> usize {
+        LTX2_V_IN_CH
+    }
+
+    fn context_dim(&self) -> usize {
+        LTX2_V_DIM + LTX2_A_DIM
+    }
+
+    fn patch_size(&self) -> usize {
+        1
+    }
+
+    fn num_resident_blocks(&self) -> usize {
+        self.engine.num_resident_blocks()
+    }
+
+    fn total_blocks(&self) -> usize {
+        LTX2_NUM_LAYERS
+    }
+
+    fn mapped_vmm_bytes(&self) -> usize {
+        self.engine.mapped_vmm_bytes()
+    }
+
+    fn secondary_channels(&self) -> usize {
+        LTX2_A_CH
+    }
+
+    fn secondary_spatial_per_t(&self) -> usize {
+        LTX2_A_FREQ
+    }
+
+    fn default_cache_shift_hint(&self) -> f64 {
+        2.05
+    }
+
+    fn set_active_sample_sigmas(&mut self, sigmas: &[f32]) {
+        self.engine.prehoist_sigmas(sigmas);
+    }
+
+    fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        if !hooks.is_empty() {
+            bail!("Dynamic bypass LoRA hooks on LTX-2.5 are not yet attached via AdapterHookRuntime");
+        }
+        Ok(0)
+    }
+
+    fn clear_adapter_hooks(&mut self) {}
+
+    fn update_hook_step_scales(
+        &mut self,
+        _curr_sigma: f32,
+        _max_sigma: f32,
+        _b_lanes: usize,
+        _lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        Ok(0)
+    }
+
+    fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>) {
+        self.window_layers = layers;
+    }
+
+    fn clear_window_plan(&mut self) {
+        self.window_layers.clear();
+    }
+
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        _tile_yx_patch_offset: (f32, f32),
+        _full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        if shape.b != 1 || shape.c != LTX2_V_IN_CH {
+            bail!(
+                "UnifiedLtx2Model expected [1, {}, F, H, W], got [B={}, C={}, F={}, H={}, W={}]",
+                LTX2_V_IN_CH,
+                shape.b,
+                shape.c,
+                shape.f,
+                shape.h,
+                shape.w
+            );
+        }
+        let sigma = timesteps.first().copied().unwrap_or(1.0);
+        let (v_ctx, a_ctx, ctx_tok, fps, attn) = self.resolve_ltx2_ctx(cond)?;
+        self.engine.forward_velocity_device(
+            &v_ctx,
+            &a_ctx,
+            ctx_tok,
+            x_dev,
+            std::ptr::null(),
+            x_dtype,
+            out_dev,
+            std::ptr::null_mut(),
+            out_dtype,
+            shape.f,
+            shape.h,
+            shape.w,
+            0,
+            sigma,
+            sigma,
+            fps,
+            &attn,
+            self.backend.compute_stream(),
+        )
+    }
+
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let sigma = timesteps.first().copied().unwrap_or(1.0);
+        let (vp, _) = self.eval_dual_velocity_host_f32(
+            x_f32,
+            &[],
+            shape,
+            0,
+            sigma,
+            cond,
+            tile_yx_patch_offset,
+            full_spatial_hw,
+        )?;
+        Ok(vp)
+    }
+
+    fn eval_dual_velocity_host_f32(
+        &mut self,
+        x_primary_f32: &[f32],
+        x_secondary_f32: &[f32],
+        shape: DiffusionTensorShape,
+        aud_t: usize,
+        sigma: f32,
+        cond: &DiffusionConditioning,
+        _tile_yx_patch_offset: (f32, f32),
+        _full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if shape.b != 1 || shape.c != LTX2_V_IN_CH {
+            bail!(
+                "UnifiedLtx2Model expected [1, {}, F, H, W], got [B={}, C={}, F={}, H={}, W={}]",
+                LTX2_V_IN_CH,
+                shape.b,
+                shape.c,
+                shape.f,
+                shape.h,
+                shape.w
+            );
+        }
+        let eff_aud_t = if x_secondary_f32.is_empty() {
+            0
+        } else if aud_t > 0 {
+            aud_t
+        } else {
+            x_secondary_f32.len() / (LTX2_A_CH * LTX2_A_FREQ)
+        };
+        let (v_ctx, a_ctx, ctx_tok, fps, attn) = self.resolve_ltx2_ctx(cond)?;
+        self.engine.forward_velocity(
+            &v_ctx,
+            &a_ctx,
+            ctx_tok,
+            x_primary_f32,
+            if eff_aud_t > 0 { x_secondary_f32 } else { &[] },
+            shape.f,
+            shape.h,
+            shape.w,
+            eff_aud_t,
+            sigma,
+            sigma,
+            fps,
+            &attn,
+        )
+    }
+}

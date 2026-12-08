@@ -1,5 +1,5 @@
 //! Comprehensive Model, 3D VAE, Text Encoder, & ControlNet Parity and Latency Suite (`dinkster-cli bench-models`).
-//!
+//.
 //! Benchmarks and verifies numerical parity against latest ComfyUI across real checkpoints:
 //! 1. `ClipTokenizer` + `ClipTextEngine` (`CLIP-L` & `CLIP-G` `final_hidden`, `penultimate_hidden`, `pooled`, `projected_pooled`).
 //! 2. `T5FastTokenizer` / embedded `SpieceUnigramTokenizer` + `T5EncoderEngine` (`T5-XXL` & `UMT5-XXL`).
@@ -801,7 +801,7 @@ pub fn run_bench_models(
         let mut unet = ConvUNetEngine::load(&be, &sd15_ckpt)?;
         let mut vae = AutoencoderKlEngine::load(&be, &sd15_ckpt)?;
 
-        // Park UNet and VAE while TextEncoder runs (`0` bytes occupied by inactive stages!)
+        // Park UNet and VAE while TextEncoder runs (`0` bytes occupied by inactive stages)
         unet.park_to_host()?;
         vae.park_to_host()?;
         let vmm_during_te = be.allocated_vram_bytes();

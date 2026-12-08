@@ -3,7 +3,7 @@
 //! ComfyUI's unified `[1, S, D/2, 2, 2]` 3D `EmbedND` (`[44, 42, 42]`, `theta = 10000`) RoPE + full-inner `RMSNorm(dim)`
 //! (`dk_rms_rope_2x2_strided_bf16` with `norm_mode = 2`), fused sibling `self_attn.{q,k,v}` GEMM,
 //! zero-copy strided `V` `CuTe FlashAttention-2`, fused `[1, 6, dim]` `self.modulation + e` AdaLN
-//! (supporting both uniform `[B]` and `Wan 2.2 TI2V` per-token `[B, L]` timesteps!), and hoisted static cross-attention `K/V`.
+//! (supporting both uniform `[B]` and `Wan 2.2 TI2V` per-token `[B, L]` timesteps), and hoisted static cross-attention `K/V`.
 
 use crate::flux::{build_comfy_embed_nd_2x2_f32, build_flux_timestep_embedding_bf16};
 use crate::unet::UnetModulatedResidualOp;
@@ -333,7 +333,7 @@ pub struct WanEngine {
     window_step_idx: usize,
     window_last_t: Option<f32>,
 
-    // Cached 3D RoPE `[1, f_p * h_p * w_p, head_dim/2, 2, 2]` (growth-only capacity for stable CUgraph ptrs!)
+    // Cached 3D RoPE `[1, f_p * h_p * w_p, head_dim/2, 2, 2]` (growth-only capacity for stable CUgraph ptrs)
     pe_vmm: Option<VmmAllocation>,
     pe_cap_bytes: usize,
     pe_key: (usize, usize, usize, u32, u32),
@@ -1538,8 +1538,8 @@ impl WanEngine {
 
     /// Zero-copy GPU device-pointer forward pass for `Wan 2.1` and `Wan 2.2` (`1.3B`, `5B TI2V`, `14B` T2V & I2V).
     /// - `x_dev`: `[b, in_dim, f_orig, h_orig, w_orig]` in `x_dtype`
-    /// - `timesteps_host`: `[b * mod_s]` (`mod_s == 1` for uniform timesteps, or `mod_s == f_p` / `s_vid` for `Wan 2.2 TI2V`!)
-    ///   (Already scaled by `ModelSamplingDiscreteFlow` `multiplier = 1000`, matching `WanModel.forward`!)
+    /// - `timesteps_host`: `[b * mod_s]` (`mod_s == 1` for uniform timesteps, or `mod_s == f_p` / `s_vid` for `Wan 2.2 TI2V`)
+    ///   (Already scaled by `ModelSamplingDiscreteFlow` `multiplier = 1000`, matching `WanModel.forward`)
     /// - `context_bf16_dev`: `[b_ctx, s_txt, text_dim]` (`BF16`, `b_ctx == b` or `b_ctx == 1`)
     /// - `clip_fea_bf16_dev`: optional `[b_ctx, s_clip, 1280]` (`BF16`, null / `s_clip = 0` for T2V / TI2V)
     /// - `out_dev`: `[b, out_dim, f_orig, h_orig, w_orig]` in `out_dtype`
@@ -2560,7 +2560,7 @@ impl WanEngine {
         let pe_ptr = self.ensure_pe_table(f_p, h_p, w_p, y_patch_off, x_patch_off)?;
         let align = |v: usize| (v + 255) & !255;
 
-        // `timesteps_host`: `[b]` (`mod_s = 1`), `[b * f_p]` (per-frame -> expand to `s_vid`), or `[b * s_vid]` (per-token)!
+        // `timesteps_host`: `[b]` (`mod_s = 1`), `[b * f_p]` (per-frame -> expand to `s_vid`), or `[b * s_vid]` (per-token)
         let (t_expanded, mod_s) = if timesteps_host.len() <= b {
             let mut tv = Vec::with_capacity(b);
             for bi in 0..b {
@@ -2661,7 +2661,7 @@ impl WanEngine {
             act_buf: s_base.add(off_act_buf) as *mut c_void,
         };
 
-        // 1. Hoist `text_embedding(context)` (+ all 40 layers' `K_ctx, V_ctx` when resident & unhooked!)
+        // 1. Hoist `text_embedding(context)` (+ all 40 layers' `K_ctx, V_ctx` when resident & unhooked)
         self.ensure_hoisted_context(
             context_bf16_dev,
             b_ctx,
@@ -2894,7 +2894,7 @@ impl WanEngine {
             )?;
         }
 
-        // 4. Stream / Replay all `num_layers` `WanAttentionBlock`s on `BlockStreamer`!
+        // 4. Stream / Replay all `num_layers` `WanAttentionBlock`s on `BlockStreamer`.
         let hook_mask = self
             .hook_rt
             .as_ref()
@@ -3658,7 +3658,7 @@ impl WanMultiGpuEngine {
     }
 
     /// Evaluates one full denoising step across `P` GPUs in `Guidance` (split-CFG), `Window`
-    /// (context-window scatter + slot-0 failure-checked packed gather), or `Auto`!
+    /// (context-window scatter + slot-0 failure-checked packed gather), or `Auto`.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_step_f32(
         &self,

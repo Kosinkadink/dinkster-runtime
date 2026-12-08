@@ -401,7 +401,7 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
         return -10;
     }
 
-    // Allocate persistent 32 MiB cuBLASLt workspace via VMM (zero `cudaMalloc` calls in the entire runtime!)
+    // Allocate persistent 32 MiB cuBLASLt workspace via VMM (zero `cudaMalloc` calls in the entire runtime)
     if (dk_vmm_alloc(ctx, ctx->lt_workspace_bytes, &ctx->lt_workspace, &ctx->lt_workspace_mapped, &ctx->lt_workspace_handle) != 0) {
         delete ctx;
         return -9;
@@ -1252,7 +1252,7 @@ int dk_gemm_fp8_bf16(
     CachedGemmPlan* p = get_or_create_plan(ctx, M, N, K, 4, bias != nullptr ? 1 : 0);
     if (!p) return -1;
     const LtApi& lt = get_lt_api();
-    // Note: in col-major, op A is B_weight (d_scale_b), op B is A_act (d_scale_a)!
+    // Note: in col-major, op A is B_weight (d_scale_b), op B is A_act (d_scale_a)
     lt.desc_set_attr(p->op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_scale_b, sizeof(d_scale_b));
     lt.desc_set_attr(p->op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_scale_a, sizeof(d_scale_a));
     if (bias != nullptr) {

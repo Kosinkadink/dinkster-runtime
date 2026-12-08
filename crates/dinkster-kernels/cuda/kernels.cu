@@ -398,7 +398,7 @@ __global__ void rms_adaln_segmented_kernel(
 // ============================================================================
 // 3. Fused In-Place Strided QK-RMSNorm + Split-Half Partial RoPE
 // ============================================================================
-// Grid: (S, H_q + H_k), Block: 32 (1 warp per head!)
+// Grid: (S, H_q + H_k), Block: 32 (1 warp per head)
 template <typename T, typename W>
 __global__ void qk_rms_rope_split_half_inplace_kernel(
     T* __restrict__ q_base,
@@ -884,7 +884,7 @@ __global__ void sdpa_f32_kernel(
 }
 
 // ============================================================================
-// 5. Warp-Shuffle Register Hadamard ConvRot (Zero LMEM Spills!) & Epilogue
+// 5. Warp-Shuffle Register Hadamard ConvRot (Zero LMEM Spills) & Epilogue
 // ============================================================================
 __device__ __forceinline__ float h4_bfly(int d, float m0, float m1, float m2, float m3) {
     int neg = 3 - d;
@@ -895,7 +895,7 @@ __device__ __forceinline__ float h4_bfly(int d, float m0, float m1, float m2, fl
     return 0.5f * (((y0 + y1) + y2) + y3);
 }
 
-// Fast warp-shuffle kernel for group_size == 256 (covers 100% of Qwen3-VL, MiniMax H3 DiT, and Video VAE!).
+// Fast warp-shuffle kernel for group_size == 256 (covers 100% of Qwen3-VL, MiniMax H3 DiT, and Video VAE).
 // Compile-time `MAX_GROUPS_PER_WARP` keeps `v[MAX_GROUPS_PER_WARP][8]` strictly in hardware registers!
 template <typename T, typename W, int BLOCK_THREADS, int MAX_GROUPS_PER_WARP>
 __global__ void __launch_bounds__(BLOCK_THREADS) hadamard_quant_convrot256_warp_kernel(
@@ -1230,7 +1230,7 @@ __global__ void int8_embedding_gather_kernel(
     }
 }
 
-// Dequantize rotated INT8 weight [N, K] back to unrotated FP32 [N, K]: W = (Q * w_scale) @ H^T (Note H is symmetric: H == H^T!)
+// Dequantize rotated INT8 weight [N, K] back to unrotated FP32 [N, K]: W = (Q * w_scale) @ H^T (Note H is symmetric: H == H^T)
 __global__ void __launch_bounds__(256) dequant_convrot_i8_to_f32_kernel(
     const int8_t* __restrict__ q_weight,
     const float* __restrict__ w_scales,
@@ -1345,7 +1345,7 @@ __global__ void __launch_bounds__(32) dequant_convrot256_i8_to_f32_warp_kernel(
     }
 }
 
-// Exact PCG-32 stochastic rounding matching `comfy_kitchen/backends/cuda/ops/int8_linear.cu` (`InputType = __half` for CUDA LoRA merge!)
+// Exact PCG-32 stochastic rounding matching `comfy_kitchen/backends/cuda/ops/int8_linear.cu` (`InputType = __half` for CUDA LoRA merge)
 __device__ __forceinline__ uint32_t ck_pcg_hash(uint32_t x) {
     uint32_t state = x * 747796405u + 2891336453u;
     uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
@@ -1787,7 +1787,7 @@ __global__ void transpose_cast_kernel(const Src* __restrict__ src, Dst* __restri
     }
 }
 
-// Fused Strided QKV Slice + Full-Width RMSNorm + Optional Split-Half RoPE -> Contiguous `[rows, dim]`!
+// Fused Strided QKV Slice + Full-Width RMSNorm + Optional Split-Half RoPE -> Contiguous `[rows, dim]`.
 // Eliminates 6x `cudaMemcpy2DAsync` + separate RMSNorm + separate RoPE launches in LTX-2.5.
 template <typename T>
 __global__ void __launch_bounds__(256) strided_rms_split_rope_kernel(
@@ -2778,7 +2778,7 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32) bf16_gemv_fused_kernel(
     }
 }
 
-// Gathers `num_tokens` rows from either BF16 `[vocab, dim]` or INT8 `[vocab, dim]` (+ optional ConvRot256 un-rotation!).
+// Gathers `num_tokens` rows from either BF16 `[vocab, dim]` or INT8 `[vocab, dim]` (+ optional ConvRot256 un-rotation).
 // Grid: `dim3(num_tokens, (dim + 255) / 256)`, Block: `256` threads.
 __global__ void __launch_bounds__(256) llm_embed_gather_bf16_kernel(
     const void* __restrict__ weight,
@@ -2834,7 +2834,7 @@ __global__ void __launch_bounds__(256) llm_embed_gather_bf16_kernel(
     }
 }
 
-// Fused `M = 1` QK per-head RMSNorm + Split-Half RoPE reading `*cache_pos_dev` on GPU (100% CUgraph-capturable!).
+// Fused `M = 1` QK per-head RMSNorm + Split-Half RoPE reading `*cache_pos_dev` on GPU (100% CUgraph-capturable).
 // Grid: `dim3(h_q + h_k)`, Block: `32` threads (1 warp per head).
 __global__ void __launch_bounds__(32) qk_rms_rope_decode_bf16_kernel(
     __nv_bfloat16* __restrict__ q_ptr,
@@ -3090,7 +3090,7 @@ __global__ void __launch_bounds__(256) llm_sample_stage1_bf16_kernel(
 
 // Stage 2 of On-Device Token Sampler (`1` CTA x `256` threads over `256` candidates):
 // Supports exact deterministic Greedy Argmax (`do_sample == 0`) OR `Temperature + Top-K + Top-P` nucleus sampling,
-// writes `*cur_tok_dev` & `gen_ids_dev[*step_idx_dev]`, and advances `*step_idx_dev += 1; *cache_pos_dev += 1;`!
+// writes `*cur_tok_dev` & `gen_ids_dev[*step_idx_dev]`, and advances `*step_idx_dev += 1; *cache_pos_dev += 1;`.
 __global__ void __launch_bounds__(256) llm_sample_stage2_kernel(
     const float* __restrict__ cand_vals,   // [256]
     const int32_t* __restrict__ cand_idxs, // [256]
@@ -4002,7 +4002,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) groupnorm_silu_nhwc_bf16_kernel
     const __nv_bfloat16* x_b = x + (int64_t)b * hw * c + c_start;
     __nv_bfloat16* out_b = out + (int64_t)b * hw * c + c_start;
 
-    // Fast 2-HBM-pass vectorized `__nv_bfloat162` path with FP64 reduction (zero 64-bit integer divisions and zero cancellation!)
+    // Fast 2-HBM-pass vectorized `__nv_bfloat162` path with FP64 reduction (zero 64-bit integer divisions and zero cancellation)
     if ((c_per_g & 1) == 0 && (c & 1) == 0 && (((uintptr_t)x_b | (uintptr_t)out_b) & 3u) == 0u &&
         (int64_t)hw * (c_per_g >> 1) < 2147483647LL) {
         const int c_per_g2 = c_per_g >> 1;
@@ -4103,7 +4103,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) groupnorm_silu_nhwc_bf16_kernel
 }
 
 // NHWC 2D im2col (`x`: [N, H_in, W_in, C_in] -> `col`: [row_count, kH * kW * C_in] starting at `row_offset`)
-// Vectorized 128-bit `uint4` (8 BF16 elements) fast path when `c_in % 8 == 0`!
+// Vectorized 128-bit `uint4` (8 BF16 elements) fast path when `c_in % 8 == 0`.
 __global__ void im2col_2d_nhwc_bf16_vec8_kernel(
     const uint4* __restrict__ x_v8,
     uint4* __restrict__ col_v8,
@@ -4687,7 +4687,7 @@ __global__ void __launch_bounds__(256) softmax_rows_bf16_kernel(
 }
 
 // 3D/2D Patchify `[B, C, F, H, W]` (pad-by-edge/replicate like `comfy.ldm.common_dit.pad_to_patch_size`)
-// -> `[B, F_p * H_p * W_p, C * pt * ph * pw]` (`(c, qt, qh, qw)` order, matching `Flux` rearrange & `Wan` Conv3d!)
+// -> `[B, F_p * H_p * W_p, C * pt * ph * pw]` (`(c, qt, qh, qw)` order, matching `Flux` rearrange & `Wan` Conv3d)
 template <typename SrcT>
 __global__ void patchify_3d_to_bf16_kernel(
     const SrcT* __restrict__ src,
@@ -5941,7 +5941,7 @@ __global__ void mgpu_reduce_peers_bf16_kernel(
 }
 
 // `CUgraph`-capturable TP token broadcast: Rank 0 publishes `*cur_tok_dev` into `tok_ring[slot]`;
-// Ranks `1..world_size-1` wait and update `*cur_tok_dev`, `gen_ids_dev[*step_idx_dev]`, `*step_idx_dev`, and `*cache_pos_dev`!
+// Ranks `1..world_size-1` wait and update `*cur_tok_dev`, `gen_ids_dev[*step_idx_dev]`, `*step_idx_dev`, and `*cache_pos_dev`.
 __global__ void mgpu_bcast_sampled_token_kernel(
     int32_t* __restrict__ cur_tok_dev,
     int32_t* __restrict__ gen_ids_dev,
@@ -5978,7 +5978,7 @@ __global__ void mgpu_bcast_sampled_token_kernel(
 }
 
 // Ulysses Forward AllToAll P2P Scatter:
-// Reads local `[B, S_local, H_total, D]` (with optional input `src_s_stride` e.g. `3 * H_total * D` directly from fused QKV!)
+// Reads local `[B, S_local, H_total, D]` (with optional input `src_s_stride` e.g. `3 * H_total * D` directly from fused QKV)
 // and writes each head partition `p in 0..P` directly into peer `p`'s receive buffer `[B, S_total, H_local, D]`
 // at `s_dst = rank * S_local + s_local`! Zero intermediate transpose buffers!
 __global__ void ulysses_scatter_seq_to_heads_p2p_bf16_kernel(
@@ -6019,7 +6019,7 @@ __global__ void ulysses_scatter_seq_to_heads_p2p_bf16_kernel(
 
 // Ulysses Reverse AllToAll P2P Scatter:
 // Reads local attention output `[B, S_total, H_local, D]` and scatters each sequence slice `p in 0..P`
-// directly into peer `p`'s output buffer `[B, S_local, H_total, D]` at `h_dst = rank * H_local + h_local`!
+// directly into peer `p`'s output buffer `[B, S_local, H_total, D]` at `h_dst = rank * H_local + h_local`.
 __global__ void ulysses_scatter_heads_to_seq_p2p_bf16_kernel(
     const __nv_bfloat16* __restrict__ local_attn_bf16,
     MgpuPeerPtrs8 peer_out_bufs,

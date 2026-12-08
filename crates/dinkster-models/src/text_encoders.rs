@@ -1043,7 +1043,7 @@ impl ClipTextEngine {
         }
     }
 
-    /// Encodes a ComfyUI prompt string (supporting multi-77-chunk concatenation and `(word:weight)` emphasis!).
+    /// Encodes a ComfyUI prompt string (supporting multi-77-chunk concatenation and `(word:weight)` emphasis).
     pub fn encode_prompt(
         &mut self,
         tokenizer: &ClipTokenizer,
@@ -1488,7 +1488,7 @@ impl SpieceUnigramTokenizer {
                 }
             }
 
-            // Single-codepoint unknown / byte_fallback transition (always evaluated so unreachable tails remain reachable!)
+            // Single-codepoint unknown / byte_fallback transition (always evaluated so unreachable tails remain reachable)
             let ch_len = norm[pos..].chars().next().unwrap().len_utf8();
             let next_pos = pos + ch_len;
             if !matched_any || !best_score[next_pos].is_finite() {
@@ -1749,6 +1749,10 @@ fn fp8_e4m3_to_f32_clean(b: u8) -> f32 {
 }
 
 impl T5EncoderEngine {
+    pub fn num_layers(&self) -> usize {
+        self.num_layers
+    }
+
     pub fn open(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
         Self::open_with_vram_budget(backend, ckpt_path, usize::MAX)
     }

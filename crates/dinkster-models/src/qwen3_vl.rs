@@ -1,9 +1,9 @@
 //! Qwen3 / Qwen3-VL Text Conditioning Encoder (50-layer MiniMax H3 32B & 36-layer 8B/9B variants).
-//!
+//.
 //! Architectural highlights:
 //! - Supports `BF16`, `FP8 E4M3`, `INT8 ConvRot`, `W4A8 ConvRot`, `NVFP4`, `NVFP4-AWQ` (`pre_quant_scale`),
 //!   and `SVDQuant` checkpoints with exact tight per-layer VMM byte reservation (`~12.0 GiB` for 32B `NVFP4-AWQ`,
-//!   keeping all `50/50` layers 100% resident inside a single `24 GiB` GPU!).
+//!   keeping all `50/50` layers 100% resident inside a single `24 GiB` GPU).
 //! - Direct zero-VRAM CPU mmap gather on `embed_tokens.weight` across `BF16`/`F16`/`F32`, `FP8 E4M3`, and `INT8 ConvRot`.
 //! - Persistent `Qwen3VlEncoder` with `Qwen3VlPrefixCache` (`cache_prefix` + `encode_with_prefix` for sub-30 ms
 //!   prefix-cached prompt conditioning) and `ParkableStage` integration with `VramOrchestrator`.
@@ -367,7 +367,7 @@ pub struct Qwen3VlPrefixCache {
 
 /// Persistent `Qwen3` / `Qwen3-VL` Text Encoder keeping resident 4-bit / 8-bit / BF16 blocks in VMM across prompts,
 /// supporting sub-30 ms system-template prefix KV caching (`cache_prefix` + `encode_with_prefix`), and
-/// participating in `VramOrchestrator` multi-stage `park_to_host()` / `resume_to_gpu()`!
+/// participating in `VramOrchestrator` multi-stage `park_to_host()` / `resume_to_gpu()`.
 pub struct Qwen3VlEncoder {
     backend: Arc<CudaBackend>,
     ckpt_path: PathBuf,

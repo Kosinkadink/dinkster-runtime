@@ -202,7 +202,7 @@ impl SolSparseConfig {
     }
 }
 
-/// Base dense attention kernel (which `SolSparseConfig` also falls back to on ineligible blocks/steps!).
+/// Base dense attention kernel (which `SolSparseConfig` also falls back to on ineligible blocks/steps).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DenseAttentionKind {
     /// Exact BF16/FP16 FlashAttention-2 (`dk_flash_attn_bf16`).
@@ -214,7 +214,7 @@ pub enum DenseAttentionKind {
 #[derive(Debug, Clone)]
 pub struct AttentionConfig {
     pub dense: DenseAttentionKind,
-    /// Optional `sol_attn` sparse layer stacked on top of `self.dense`!
+    /// Optional `sol_attn` sparse layer stacked on top of `self.dense`.
     pub sol_sparse: Option<SolSparseConfig>,
 }
 
@@ -241,7 +241,7 @@ pub fn percent_to_sigma_shifted(shift: f64, percent: f64) -> f32 {
 }
 
 // ============================================================================
-// 3. Orthogonal `EasyCache` & `LazyCache` Step Caches (Works on BF16 & INT8!)
+// 3. Orthogonal `EasyCache` & `LazyCache` Step Caches (Works on BF16 & INT8)
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,7 +292,7 @@ pub struct StepCacheStats {
     pub approx_output_change_rates: Vec<f64>,
 }
 
-/// Stateful runtime evaluator for `EasyCache` and `LazyCache` matching `dinkster_models/cache.py`!
+/// Stateful runtime evaluator for `EasyCache` and `LazyCache` matching `dinkster_models/cache.py`.
 pub struct StepCacheRuntime {
     cfg: StepCacheConfig,
     start_t: f32,
@@ -371,7 +371,7 @@ impl StepCacheRuntime {
         out
     }
 
-    /// Subsamples a flat packed 3D tensor `[1, 1, N]` as `[..., ::S, ::S]` (`LazyCache` on packed AV latents!).
+    /// Subsamples a flat packed 3D tensor `[1, 1, N]` as `[..., ::S, ::S]` (`LazyCache` on packed AV latents).
     pub fn subsample_packed_flat(x_primary: &[f32], x_secondary: &[f32], sub: usize) -> Vec<f32> {
         let total = x_primary.len() + x_secondary.len();
         if sub <= 1 {
@@ -426,7 +426,7 @@ impl StepCacheRuntime {
     }
 
     /// Checks whether the current step `step_idx` at `sigma` should skip the full DiT forward pass!
-    /// If `Some((out_primary, out_secondary))` is returned, the caller skips all 50 DiT blocks (and all PCIe weight streaming!).
+    /// If `Some((out_primary, out_secondary))` is returned, the caller skips all 50 DiT blocks (and all PCIe weight streaming).
     /// Otherwise returns `Option<f64>` (`pending_input_change`) to pass to `observe_step_output` after the DiT runs.
     pub fn check_skip_or_prepare(
         &mut self,
@@ -441,7 +441,7 @@ impl StepCacheRuntime {
         }
         let mut input_change = None;
         if self.should_do_cache(sigma) {
-            // Note: in `dinkster_inference`, `EasyCache` casts `xc` to BF16 before `subsample`!
+            // Note: in `dinkster_inference`, `EasyCache` casts `xc` to BF16 before `subsample`.
             let x_sub_eff: Vec<f32> = if self.cfg.kind == StepCacheKind::EasyCache {
                 x_sub.iter().map(|&v| bf16::from_f32(v).to_f32()).collect()
             } else {
@@ -566,7 +566,7 @@ impl StepCacheRuntime {
 // ============================================================================
 
 /// Trainable low-rank / adapter gradient slot attached to any `LinearSpec` in `BlockIR`
-/// (zero memory or runtime overhead during inference when `None`!).
+/// (zero memory or runtime overhead during inference when `None`).
 pub struct AdapterGradSlot {
     pub rank: usize,
     pub in_features: usize,

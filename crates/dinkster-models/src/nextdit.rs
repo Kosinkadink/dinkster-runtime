@@ -1,5 +1,5 @@
 //! Unified NextDiT Family Engine (`NextDiTEngine`: `Z-Image`, `Lumina2`, `OmniGen2`)
-//!
+//.
 //! Built on `BlockStreamer` (full VMM residency + async PCIe DMA streaming + per-block `CudaGraph`s),
 //! ComfyUI's unified `[num_tokens, head_dim/2, 2, 2]` `EmbedND` RoPE (`dk_rms_rope_2x2_strided_bf16`),
 //! fused `dk_rms_modulate_bf16` + `dk_rms_tanh_gated_residual_bf16`, fused sibling SwiGLU `[w1; w3]` /
@@ -1114,7 +1114,7 @@ impl NextDiTEngine {
         } else {
             // `lumina/model.py:670-728`:
             // Caption tokens `0..s_cap_pad`: `(l + 1.0, 0.0, 0.0)`
-            // Image tokens `0..h_p*w_p`: `(s_cap_pad + 1.0, y_off + hp, x_off + wp)`; extra pad tokens `(0, 0, 0)`!
+            // Image tokens `0..h_p*w_p`: `(s_cap_pad + 1.0, y_off + hp, x_off + wp)`; extra pad tokens `(0, 0, 0)`.
             for l in 0..s_cap_pad {
                 ids[l * 3] = (l as f32) + 1.0;
             }
@@ -1291,7 +1291,7 @@ impl NextDiTEngine {
 
         // 1 & 2. Optional AdaLN `[B, 4 * dim]` + `norm_buf = RMSNorm(x, attn_norm1) * (1 + scale_msa)`
         //        Skipped when the preceding same-stage block already precomputed `cur_mod_buf` and fused
-        //        `attn_norm1` modulation into its trailing `dk_rms_tanh_resid_rms_modulate_bf16`!
+        //        `attn_norm1` modulation into its trailing `dk_rms_tanh_resid_rms_modulate_bf16`.
         let (gate_msa_ptr, scale_mlp_ptr, gate_mlp_ptr, mod_b_stride) = if fused_from_prev {
             if blk.adaln.is_some() {
                 let m_u8 = cur_mod_buf as *const u8;
@@ -1505,7 +1505,7 @@ impl NextDiTEngine {
                 false,
             )?;
         }
-        // Fused `x += tanh(gate_msa) * RMSNorm(norm_buf, attn_norm2)` + `norm_buf = RMSNorm(x, ffn_norm1) * (1 + scale_mlp)`!
+        // Fused `x += tanh(gate_msa) * RMSNorm(norm_buf, attn_norm2)` + `norm_buf = RMSNorm(x, ffn_norm1) * (1 + scale_mlp)`.
         dk_rms_tanh_resid_rms_modulate_bf16(
             x_buf,
             norm_buf,
@@ -2092,9 +2092,9 @@ impl NextDiTEngine {
         // 2. Caption embedding (`RMSNorm(cap_feat_dim)` -> `cap_embedder` -> pad to `s_cap_pad` using `cap_pad_token`)
         // Keep `[B, s_cap_pad, dim]` in `norm_buf` during `context_refiner`, and `[B, s_img_pad, dim]` in `w13_buf` during `noise_refiner`?
         // Careful: `norm_buf` & `w13_buf` are block scratch! Allocate dedicated `cap_seq_buf` and `img_seq_buf`?
-        // Look: for `b == 1`, `[cap (s_cap_pad) | img (s_img_pad)]` are ALREADY contiguous sub-slices of `joint_buf` (`cap_region` and `img_region`)!!
-        // And for `b > 1`, we can refine `cap` in `joint_buf[0 .. b * s_cap_pad * dim]`? Wait: if we refine `cap` in `final_out_buf` (Wait: let's size `off_patch_in` to `b * s_cap_pad.max(s_img_pad) * dim * 2` so `patch_in_buf` holds `cap_seq [B, s_cap_pad, dim]` and `final_out_buf` holds `img_seq [B, s_img_pad, dim]`!).
-        // Even better: when `b == 1` (95% of runs), zero copy is needed (`cap_region` + `img_region` IS `joint_buf`), and when `b > 1`, two `dk_copy_2d_strided_bf16` calls assemble `[B, s_cap_pad + s_img_pad, dim]` into `joint_buf`!
+        // Look: for `b == 1`, `[cap (s_cap_pad) | img (s_img_pad)]` are ALREADY contiguous sub-slices of `joint_buf` (`cap_region` and `img_region`)!.
+        // And for `b > 1`, we can refine `cap` in `joint_buf[0 .. b * s_cap_pad * dim]`? Wait: if we refine `cap` in `final_out_buf` (Wait: let's size `off_patch_in` to `b * s_cap_pad.max(s_img_pad) * dim * 2` so `patch_in_buf` holds `cap_seq [B, s_cap_pad, dim]` and `final_out_buf` holds `img_seq [B, s_img_pad, dim]`).
+        // Even better: when `b == 1` (95% of runs), zero copy is needed (`cap_region` + `img_region` IS `joint_buf`), and when `b > 1`, two `dk_copy_2d_strided_bf16` calls assemble `[B, s_cap_pad + s_img_pad, dim]` into `joint_buf`.
 
         // Let's compute `cap_embedder` into `cap_tmp_buf [b_ctx, s_cap_raw, dim]`:
         if s_cap_raw > 0 {
@@ -2139,13 +2139,13 @@ impl NextDiTEngine {
             }
         }
 
-        // Assemble `cap_seq [b, s_cap_pad, dim]` into `q_rot_buf` (before `context_refiner`, wait: `q_rot_buf` is used inside `exec_block`!).
-        // Let's place `cap_seq` right at the start of `joint_buf` (`[b, s_cap_pad, dim]`) while running `context_refiner`!
+        // Assemble `cap_seq [b, s_cap_pad, dim]` into `q_rot_buf` (before `context_refiner`, wait: `q_rot_buf` is used inside `exec_block`).
+        // Let's place `cap_seq` right at the start of `joint_buf` (`[b, s_cap_pad, dim]`) while running `context_refiner`.
         // Look how clean that is:
-        // Step A: Build `cap_seq [b, s_cap_pad, dim]` in `joint_buf[0 .. b * s_cap_pad * dim]` (broadcasting `b_ctx == 1 -> b` and filling `s_cap_raw..s_cap_pad` with `cap_pad_token`), then run `context_refiner` in-place on `joint_buf`!
-        // Step B: If `b > 1`, strided-scatter `cap_seq [b, s_cap_pad, dim]` to `joint_buf[b, 0..s_cap_pad, dim]` (reverse batch order `bi = b-1 down to 1` or via `norm_buf`!).
+        // Step A: Build `cap_seq [b, s_cap_pad, dim]` in `joint_buf[0 .. b * s_cap_pad * dim]` (broadcasting `b_ctx == 1 -> b` and filling `s_cap_raw..s_cap_pad` with `cap_pad_token`), then run `context_refiner` in-place on `joint_buf`.
+        // Step B: If `b > 1`, strided-scatter `cap_seq [b, s_cap_pad, dim]` to `joint_buf[b, 0..s_cap_pad, dim]` (reverse batch order `bi = b-1 down to 1` or via `norm_buf`).
         if b_ctx == 1 && b == 1 && s_cap_pad == s_cap_raw {
-            // `joint_buf` already holds `[1, s_cap_raw, dim]`!
+            // `joint_buf` already holds `[1, s_cap_raw, dim]`.
         } else {
             // Copy raw `[b_ctx, s_cap_raw, dim]` from `joint_buf` to `norm_buf`, then scatter + pad into `joint_buf [b, s_cap_pad, dim]`
             if s_cap_raw > 0 {
@@ -2210,23 +2210,23 @@ impl NextDiTEngine {
         );
 
         // Run all blocks (`context_refiner` + `noise_refiner` + `joint layers`) in one `BlockStreamer::run_blocks` pass!
-        // Before `noise_refiner` starts (at block `n_ctx_refiner`), we prepare `img_seq`!
+        // Before `noise_refiner` starts (at block `n_ctx_refiner`), we prepare `img_seq`.
         //Wait: `BlockStreamer::run_blocks` runs `bi = 0 .. blocks.len()`.
         // If `b == 1`:
         //   - `cap_seq` lives at `joint_buf[0 .. s_cap_pad * dim]` (`cap_region`).
-        //   - `img_seq` lives at `joint_buf[s_cap_pad * dim .. (s_cap_pad + s_img_pad) * dim]` (`img_region`)!
-        //   - `context_refiner` (`0 .. n_ctx_refiner`) operates in-place on `cap_region` (`s_len = s_cap_pad`)!
-        //   - `noise_refiner` (`n_ctx_refiner .. n_ctx_refiner + n_noise_refiner`) operates in-place on `img_region` (`s_len = s_img_pad`)!
-        //   - `layers` (`n_ctx_refiner + n_noise_refiner .. total`) operates in-place on `joint_buf` (`s_len = s_joint`)!
-        //   ZERO copies between stages when `b == 1`!
+        //   - `img_seq` lives at `joint_buf[s_cap_pad * dim .. (s_cap_pad + s_img_pad) * dim]` (`img_region`)
+        //   - `context_refiner` (`0 .. n_ctx_refiner`) operates in-place on `cap_region` (`s_len = s_cap_pad`)
+        //   - `noise_refiner` (`n_ctx_refiner .. n_ctx_refiner + n_noise_refiner`) operates in-place on `img_region` (`s_len = s_img_pad`)
+        //   - `layers` (`n_ctx_refiner + n_noise_refiner .. total`) operates in-place on `joint_buf` (`s_len = s_joint`)
+        //   ZERO copies between stages when `b == 1`.
         // And what when `b > 1` (e.g. `b == 2` batched CFG)?
-        //   If we allocate a separate `img_stage_buf [b, s_img_pad, dim]` in scratch (only `b * s_img_pad * dim * 2` bytes = ~30 MiB!), then:
-        //   - Before `run_blocks`: `cap_seq [b, s_cap_pad, dim]` is in `cap_stage_buf`, AND `img_seq [b, s_img_pad, dim]` is ALREADY embedded & padded in `img_stage_buf`!
-        //   - Right after the last refiner block (`bi + 1 == n_ctx_refiner + n_noise_refiner`), one tiny `dk_copy_2d_strided_bf16` pair interleaves `cap_stage_buf` + `img_stage_buf` into `joint_buf [b, s_cap_pad + s_img_pad, dim]` (and when `b == 1`, `cap_stage_buf == cap_region` and `img_stage_buf == img_region` so ZERO copy is needed even there!!)!
+        //   If we allocate a separate `img_stage_buf [b, s_img_pad, dim]` in scratch (only `b * s_img_pad * dim * 2` bytes = ~30 MiB), then:
+        //   - Before `run_blocks`: `cap_seq [b, s_cap_pad, dim]` is in `cap_stage_buf`, AND `img_seq [b, s_img_pad, dim]` is ALREADY embedded & padded in `img_stage_buf`.
+        //   - Right after the last refiner block (`bi + 1 == n_ctx_refiner + n_noise_refiner`), one tiny `dk_copy_2d_strided_bf16` pair interleaves `cap_stage_buf` + `img_stage_buf` into `joint_buf [b, s_cap_pad + s_img_pad, dim]` (and when `b == 1`, `cap_stage_buf == cap_region` and `img_stage_buf == img_region` so ZERO copy is needed even there!)
 
         let need_separate_stage = b > 1;
         let (cap_stage_ptr, img_stage_ptr) = if !need_separate_stage {
-            // Embed `x` directly into `img_region`!
+            // Embed `x` directly into `img_region`.
             exec_linear(
                 &self.backend,
                 &self.x_embedder,
@@ -2659,7 +2659,7 @@ impl NextDiTEngine {
             out_code,
             stream,
         );
-        // Both `NextDiT` (`model.py:892`) and `OmniGen2` (`omnigen2.py:467`) return `-img`!
+        // Both `NextDiT` (`model.py:892`) and `OmniGen2` (`omnigen2.py:467`) return `-img`.
         dk_negate_inplace_any(
             out_dev,
             (b * self.out_channels * h * w) as i64,

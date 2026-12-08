@@ -1,5 +1,5 @@
 //! Unified Control & Conditioning Schedule Envelope (`dinkster-nn::control_slots`).
-//!
+//.
 //! Brings `Advanced-ControlNet`'s full 2D `(TimestepKeyframe x LatentKeyframe)` modulation grid,
 //! architecture-agnostic `ControlWeights` (Soft exponential decay, Custom per-block/per-stream
 //! weights, `ScaledSoftMaskedUniversalWeights`), per-CFG-lane scoping (`ConditioningScope` +
@@ -77,7 +77,7 @@ pub fn wan_process_latent_in_inplace(latents: &mut [f32], b: usize, c: usize, th
 ///   On `N` blocks, `weight[i] = base_multiplier^((N - 1 - i))` (when `flip_weights == false`,
 ///   reproducing `SoftControlNetWeightsSD15` `0.825^(12 - i)` on 13-slot SD1.5 UNets where
 ///   `output_0..11` + `middle_0` = 13 slots, while working seamlessly on 57-block `Flux`,
-///   30-block `NextDiT`, 60-block `Qwen-Image`, 40-block `Wan`, and 50-block `MiniMax-H3`!).
+///   30-block `NextDiT`, 60-block `Qwen-Image`, 40-block `Wan`, and 50-block `MiniMax-H3`).
 /// - `CustomBlocks(Vec<f32>)`: Explicit per-block weights (interpolated or broadcast if length differs).
 #[derive(Debug, Clone)]
 pub enum ControlWeightCurve {
@@ -850,9 +850,9 @@ pub fn slice_cond_volume_f32(
 /// - `pixel_or_subframe_mask`: optional `[1 or B, F_pix_or_4T, H_lat, W_lat]` mask where `0.0` = pinned
 ///   frame (e.g. `start_image` / `end_image`) and `1.0` = free to denoise (matching `nodes_wan.py:57,165,229`),
 ///   which `WAN21.concat_cond` inverts (`1.0 - mask` -> `1.0` = pinned, `0.0` = free) and packs into
-///   4 causal sub-frame channels `[B, 4, T_lat, H_lat, W_lat]` inserted at `concat_mask_index`!
+///   4 causal sub-frame channels `[B, 4, T_lat, H_lat, W_lat]` inserted at `concat_mask_index`.
 /// - `step_scale`: from `ControlSlotEnvelope` (`1.0` inside active `[start_percent, end_percent]` window,
-///   smoothly decaying toward neutral `0.0` unconditioned extra channels outside the scheduled window!).
+///   smoothly decaying toward neutral `0.0` unconditioned extra channels outside the scheduled window).
 #[allow(clippy::too_many_arguments)]
 pub fn pack_wan_structural_concat_f32(
     concat_latent_norm: &[f32],
@@ -1313,7 +1313,7 @@ mod tests {
             assert!((packed[(sub * t_lat + 0) * h * w] - 1.0).abs() < 1e-6);
             assert!((packed[(sub * t_lat + 1) * h * w] - 0.0).abs() < 1e-6);
         }
-        // ti=2 (last latent frame): subframes 0..2 unpinned (0.0), subframe 3 pinned (1.0)!
+        // ti=2 (last latent frame): subframes 0..2 unpinned (0.0), subframe 3 pinned (1.0)
         assert!((packed[(2 * t_lat + 2) * h * w] - 0.0).abs() < 1e-6);
         assert!((packed[(3 * t_lat + 2) * h * w] - 1.0).abs() < 1e-6);
 
@@ -1333,7 +1333,7 @@ mod tests {
         let be = CudaBackend::new(2 << 30).unwrap();
         let mut table = ControlScheduleDeviceTable::new(&be, 32 << 10).unwrap();
 
-        // 2 CFG lanes, 2 frames, H=2, W=2, C=16 (triggers uint4 vec8 fast path!)
+        // 2 CFG lanes, 2 frames, H=2, W=2, C=16 (triggers uint4 vec8 fast path)
         let (b_lanes, src_b, f, h, w, c) = (2usize, 1usize, 2usize, 2usize, 2usize, 16usize);
         let mask = ControlMaskVolume::new(
             vec![

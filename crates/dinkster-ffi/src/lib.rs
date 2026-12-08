@@ -1,5 +1,5 @@
 //! C-ABI Bridge (`libdinkster_ffi.so` / `dinkster_ffi.dll`) for `python/dinkster_runtime`.
-//!
+//.
 //! Enables unmodified `dinkster-inference` and `dinkster-nodes` workflows (`CFGGuider`, `KSampler`,
 //! `EasyCache`, `LazyCache`, `BlockSparseAttention`, `ContextWindowsManual`, `MiniMaxH3ImageToVideo`,
 //! `MiniMaxH3AddGuide`, `MiniMaxH3ReferenceToVideo`, and `LTXAVModel`) to execute directly on
@@ -2597,7 +2597,7 @@ pub unsafe extern "C" fn dk_mgpu_wan_forward_f32(
 }
 
 // ============================================================================
-// Stage 3 C-ABI Entry Points (`FP8 PV-Skip`, `MiniMax Image 2D VAE`, `4-bit Qwen3-VL + Prefix Cache`)
+// Low-Bit Quantization, Sparse Attention, & 2D Image VAE C-ABI Entry Points
 // ============================================================================
 
 #[no_mangle]

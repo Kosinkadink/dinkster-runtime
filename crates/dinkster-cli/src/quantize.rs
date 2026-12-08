@@ -1,5 +1,5 @@
 //! GPU-Accelerated Offline 4-Bit + `SVDQuant` Checkpoint Quantizer (`dinkster-cli quantize`).
-//!
+//.
 //! Two-pass zero-RAM-spike streaming architecture:
 //! - Pass 1 (metadata only): scans tensor shapes & names, determines quantized vs verbatim tensors,
 //!   constructs Comfy-compatible `_quantization_metadata` JSON + exact `data_offsets` header, and
@@ -550,7 +550,7 @@ pub fn run_quantize_cli(
     writer.write_all(&(hdr_bytes.len() as u64).to_le_bytes())?;
     writer.write_all(&hdr_bytes)?;
 
-    // Allocate reusable single-layer GPU workspace (`< 1.5 GiB` even for `[51200, 5120]`!)
+    // Allocate reusable single-layer GPU workspace (`< 1.5 GiB` even for `[51200, 5120]`)
     let budget_bytes = ((budget_gib * 1024.0 * 1024.0 * 1024.0) as usize).max(4 << 30);
     let backend = CudaBackend::new(budget_bytes)?;
     let align = |v: usize| (v + 255) & !255;
@@ -639,7 +639,7 @@ pub fn run_quantize_cli(
 
                 ws.upload_slice(off_w, &w_f32, stream)?;
 
-                // 2. Optional GPU Tensor-Core Randomized Subspace Power-Iteration Rank-R `SVDQuant`!
+                // 2. Optional GPU Tensor-Core Randomized Subspace Power-Iteration Rank-R `SVDQuant`.
                 let mut svd_down_bf16 = Vec::new();
                 let mut svd_up_bf16 = Vec::new();
                 if r > 0 {
@@ -814,7 +814,7 @@ pub fn run_quantize_cli(
                     }
                 }
 
-                // 3. Quantize residual `W_s [N, K]` on GPU into `NVFP4` or `W4A8`!
+                // 3. Quantize residual `W_s [N, K]` on GPU into `NVFP4` or `W4A8`.
                 match fmt {
                     QuantFormat::NvFp4 => {
                         let w_res = if r > 0 {

@@ -1,12 +1,12 @@
 //! Generalized N-D Windowed Evaluation & MultiDiffusion Plan (`dinkster-nn::window_plan`).
-//!
+//.
 //! Unifies:
-//! 1. Dinkster's canonical Chapter 9 Windowed Evaluation contract (`MediaAxis::{Temporal, Height, Width}`,
+//! 1. Semantic N-D Windowed Evaluation (`MediaAxis::{Temporal, Height, Width}`,
 //!    disjoint-axis Cartesian layer composition, wrap-around seamless spatial tiling, static totality
-//!    proof, and per-occurrence `FP32` accumulate-then-normalize fixing ComfyUI's duplicate-index drop bug).
-//! 2. Upstream ComfyUI `comfy/context_windows.py` including `CORE-761` (`#17993`, Dec 6, 2026):
-//!    `MiniMaxH3ContextWindowsNode` `17n + 5 -> 5n + 2` AV chunk alignment plus `sequential_steps` and
-//!    `sequential_carry` window-by-window warmup followed by a joint finish.
+//!    verification, and per-occurrence `FP32` accumulate-then-normalize preserving duplicate indices).
+//! 2. Audio-video temporal context windowing (`comfy/context_windows.py`):
+//!    `MiniMaxH3` `17n + 5 -> 5n + 2` AV chunk alignment, `sequential_steps` / `sequential_carry`
+//!    window-by-window warmup followed by a joint finish, and `Geiru` anti-drift anchors.
 //! 3. `AnimateDiff-Evolved`, `Wan 2.1/2.2`, `LTX-2.5 22B`, and `Flux 1/2` + `SDXL` 2D Spatial MultiDiffusion,
 //!    so no model ever re-invents its own sliding window or tiling loop.
 
@@ -183,9 +183,8 @@ pub fn minimax_h3_video_latent_t(real_frames: usize) -> usize {
     }
 }
 
-/// Upstream ComfyUI `CORE-761` (`4fecde5`) Sequential Window Warmup + Joint Finish configuration,
-/// extended with `Geiru` long-video anti-drift primitives (`Keystone`, `Capstone`, `Late Lock`,
-/// and scheduled `Context Noise`).
+/// Sequential window warmup + joint finish configuration, including `Geiru` long-video anti-drift
+/// primitives (`Keystone`, `Capstone`, `Late Lock`, and scheduled `Context Noise`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SequentialWarmupConfig {
     /// First `sequential_steps` steps sampled window-by-window before joint finish (`0` = all steps joint).
@@ -469,7 +468,7 @@ impl CompositeWindowPlan {
             temporal_layer,
             spatial_layer,
         };
-        // Static totality proof at step 0 (and verify positive finite denominator over every coordinate!)
+        // Static totality proof at step 0 (and verify positive finite denominator over every coordinate)
         let step0_windows = plan.windows_for_step(0)?;
         plan.verify_totality(&step0_windows)?;
         Ok(plan)
@@ -500,7 +499,7 @@ impl CompositeWindowPlan {
     }
 
     /// Maximum `(eval_t, sub_h, sub_w)` single-window dimensions across any step, used by
-    /// `VramOrchestrator` so activation scratch is bounded to ONE window (`O(1)` flat VRAM!).
+    /// `VramOrchestrator` so activation scratch is bounded to ONE window (`O(1)` flat VRAM).
     pub fn max_window_dims(&self) -> (usize, usize, usize) {
         let max_t = match &self.temporal_layer {
             Some((cfg, _, _)) => {
@@ -567,7 +566,7 @@ impl CompositeWindowPlan {
                     }
                     // `Geiru` Keystone (front global anchors on windows `win_i >= 1`) & Capstone
                     // (tail structural anchors on non-final windows `win_i + 1 < num_raw_wins`):
-                    // totality-preserving (`coverage[old] > 1`) & constant-window-length (`0` CUgraph miss)!
+                    // totality-preserving (`coverage[old] > 1`) & constant-window-length (`0` CUgraph miss)
                     if win_i >= 1 && !warmup.keystone_indices.is_empty() {
                         let mut slot = 0usize;
                         for &ks in &warmup.keystone_indices {
@@ -725,8 +724,8 @@ impl CompositeWindowPlan {
         Ok(joint)
     }
 
-    /// Static compile-time totality proof (Chapter 9.3): every semantic coordinate `(t, h, w)` must
-    /// receive a strictly positive, finite aggregate occurrence weight!
+    /// Static compile-time totality check: every semantic coordinate `(t, h, w)` must
+    /// receive a strictly positive, finite aggregate occurrence weight.
     pub fn verify_totality(&self, windows: &[JointWindow]) -> Result<()> {
         let ft = self.primary_shape.full_t;
         let fh = self.primary_shape.full_h;
@@ -928,7 +927,7 @@ impl CompositeWindowPlan {
 }
 
 /// Computes per-frame 1D `denoise_mask` (`1.0` = denoise, `0.0` = hold previous window's clean prediction)
-/// for `CORE-761` (`4fecde5`) sequential window warmup (`_sample_windows` lines 703-710 of `context_windows.py`)!
+/// for sequential window warmup (`context_windows.py`).
 ///
 /// Returns `(mask_1d, new_owned_end, copy_range_local_start_and_len)`:
 /// - On `is_primary_stream == true`: holds `min(held, sequential_carry)` frames at the tail of the overlap
@@ -1235,10 +1234,8 @@ mod tests {
 
     #[test]
     fn test_duplicate_index_looped_window_preserves_every_occurrence() {
-        // Exact repro from `docs/comfyui-issues/context-window-duplicate-index-fuse-drops-occurrences.md`:
         // `num_frames = 6, context_step = 2, context_length = 4` yields `[0, 2, 4, 0]` where index `0`
-        // appears TWICE in the same window! PyTorch `full[idx] += to_add` silently drops the first write,
-        // whereas Dinkster Chapter 9.2/9.3 accumulates EVERY ordered occurrence!
+        // appears twice in the same window; per-occurrence accumulation preserves both writes.
         let plan = CompositeWindowPlan::compile(
             FamilyMediaDescriptor::conv_unet_animatediff(),
             Canonical5DShape::bcthw(1, 1, 6, 1, 1),
@@ -1277,7 +1274,7 @@ mod tests {
         plan.verify_totality(&windows).unwrap();
 
         // At index 0: occurrence 0 has value 10.0 * weight 1.0, occurrence 3 has value 20.0 * weight 3.0
-        // True weighted average = (10*1 + 20*3) / (1 + 3) = 70 / 4 = 17.5 (NOT 20.0!).
+        // True weighted average = (10*1 + 20*3) / (1 + 3) = 70 / 4 = 17.5 (NOT 20.0).
         let out0 = [10.0f32, 2.0, 4.0, 20.0];
         let out1 = [1.0f32, 3.0, 5.0];
         let fused = plan
@@ -1330,7 +1327,7 @@ mod tests {
         assert!(bad_wrap.is_err());
 
         // 3. Disjoint Temporal (24 frames, ctx=16, ov=8 -> 2 windows) x Spatial2D (128x128, tile=96, ov=64 -> 2x2=4 tiles)
-        //    compiles cleanly into 2 * 4 = 8 Cartesian JointWindows with flat single-window max dims (16, 96, 96)!
+        //    compiles cleanly into 2 * 4 = 8 Cartesian JointWindows with flat single-window max dims (16, 96, 96)
         let plan = CompositeWindowPlan::compile(
             FamilyMediaDescriptor::conv_unet_animatediff(),
             Canonical5DShape::fchw(24, 4, 128, 128),
@@ -1403,7 +1400,7 @@ mod tests {
         assert_eq!(own2, 16);
         assert_eq!(copy1, (4, 6)); // Newly owns local 4..10 (frames 10..16); frames 6..10 stay owned by Window 0!
 
-        // Secondary (audio) stream holds ENTIRE overlap (0..4)!
+        // Secondary (audio) stream holds ENTIRE overlap (0..4)
         let (m1_aud, _, _) = compute_core761_sequential_window_mask(&w1, own1, 2, false);
         let ma = m1_aud.unwrap();
         assert_eq!(&ma[..], &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);

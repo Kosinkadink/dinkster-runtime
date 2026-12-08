@@ -1,5 +1,5 @@
 //! MiniMax H3 32 kHz Stereo Audio VAE Decoder (`MiniMaxH3AudioVAE` + `BigVGAN`).
-//!
+//.
 //! Architectural highlights:
 //! - Dead-subgraph elimination: skips `encoder.*`, `pre_block.*`, `mean_proj.*`, `logs_proj.*` during `decode`.
 //! - Fused `dk_upsample1d_kaiser2x12_f32` + `dk_snake_f32` + replicate-padded `dk_conv1d_f32` anti-aliased SnakeBeta.
@@ -133,7 +133,7 @@ pub fn decode_minimax_audio_vae(
         }
     }
 
-    // Pack decoder-only weights (~115 MB!)
+    // Pack decoder-only weights (~115 MB)
     let mut b = BlobBuilder::with_capacity(128 << 20);
     let dec_in_w = b.push_pod(&st.read_f32_vec("dec_in_proj.weight")?);
     let dec_in_b = b.push_pod(&st.read_f32_vec("dec_in_proj.bias")?);
@@ -193,8 +193,8 @@ pub fn decode_minimax_audio_vae(
     blob_gpu.copy_from_host_async(0, &blob_vec, stream)?;
 
     // Max activation size across stages:
-    // Stage 1: ch=256, L=25*t_aud -> 2x upsample = 2 * 256 * 50 * t_aud floats (`9.5 MB` at t_aud=93!)
-    // Final:   ch=8,   L=800*t_aud -> 2x upsample = 2 * 8 * 1600 * t_aud floats (`9.5 MB` at t_aud=93!)
+    // Stage 1: ch=256, L=25*t_aud -> 2x upsample = 2 * 256 * 50 * t_aud floats (`9.5 MB` at t_aud=93)
+    // Final:   ch=8,   L=800*t_aud -> 2x upsample = 2 * 8 * 1600 * t_aud floats (`9.5 MB` at t_aud=93)
     let max_elems_1x = STEREO_CHANNELS * (2048 * t_aud).max(512 * 5 * t_aud).max(256 * 25 * t_aud).max(8 * 800 * t_aud);
     let max_elems_2x = 2 * max_elems_1x;
     let align = |x: usize| (x + 255) & !255;

@@ -1,5 +1,5 @@
 //! Native Causal 3D Video VAE Engine (`WanVaeEngine`: `Wan 2.1 VAE` `z=16` & `Wan 2.2 VAE` `z=48`)
-//!
+//.
 //! Full-parity native Rust/CUDA causal 3D encoder & decoder for both `Wan 2.1` (`comfy/ldm/wan/vae.py`,
 //! `z_dim = 16, patch_size = 1`) and `Wan 2.2` (`comfy/ldm/wan/vae2_2.py`, `z_dim = 48, patch_size = 2`).
 //! Executes entirely in `[T, H, W, C]` (`T`-outermost `NTHWC` `BF16`) on GPU:
@@ -237,13 +237,12 @@ fn pack_wan_vae_attn(
 struct WanVaeResampleSpec {
     conv2d: Conv2dNhwcSpec,
     time_conv: Option<CausalConv3dSpec>,
-    is_up: bool,
 }
 
 fn pack_wan_vae_resample(
     st: &SafetensorsFile,
     prefix: &str,
-    is_up: bool,
+    _is_up: bool,
     builder: &mut impl BlobSink,
 ) -> Result<WanVaeResampleSpec> {
     let conv2d = pack_conv2d_nhwc_bf16(st, &format!("{prefix}.resample.1"), builder)?;
@@ -256,7 +255,6 @@ fn pack_wan_vae_resample(
     Ok(WanVaeResampleSpec {
         conv2d,
         time_conv,
-        is_up,
     })
 }
 
@@ -1087,7 +1085,7 @@ impl WanVaeEngine {
             stream,
         );
         if let Some(ref sc) = rb.shortcut {
-            // `shortcut` is 1x1x1 CausalConv3d (no temporal cache consumed in `vae.py:181`!)
+            // `shortcut` is 1x1x1 CausalConv3d (no temporal cache consumed in `vae.py:181`)
             Self::exec_causal_conv3d_raw(
                 backend,
                 sc,
@@ -1488,7 +1486,7 @@ impl WanVaeEngine {
         let w_out = w_in / 2;
         let c = rs.conv2d.c_out;
 
-        // 2D `ZeroPad2d((0, 1, 0, 1))` + `Conv2d(k=3, stride=2, pad=0)` -> `pad_top=0, pad_left=0, h_out=h_in/2, w_out=w_in/2`!
+        // 2D `ZeroPad2d((0, 1, 0, 1))` + `Conv2d(k=3, stride=2, pad=0)` -> `pad_top=0, pad_left=0, h_out=h_in/2, w_out=w_in/2`.
         let spatial_dst = if rs.time_conv.is_some() && caches.is_some() {
             tmp_a
         } else {
@@ -2333,7 +2331,7 @@ impl WanVaeEngine {
                 }
             }
 
-            // Unpatchify `[1, t_vid, h_dec, w_dec, dec_out_c]` -> `[1, 3, t_vid, h_vid, w_vid]`!
+            // Unpatchify `[1, t_vid, h_dec, w_dec, dec_out_c]` -> `[1, 3, t_vid, h_vid, w_vid]`.
             dk_wan_nthwc_unpatchify_to_ncthw(
                 s_base.add(off_vid_nthwc) as *const c_void,
                 out_bi_dev,
@@ -2749,7 +2747,7 @@ impl WanVaeEngine {
                 lat_cursor += cur_t;
             }
 
-            // `mu, log_var = self.conv1(out).chunk(2, dim=1)` -> extract `mu` (`0..z_dim`)!
+            // `mu, log_var = self.conv1(out).chunk(2, dim=1)` -> extract `mu` (`0..z_dim`)
             Self::exec_causal_conv3d_raw(
                 &self.backend,
                 &self.conv1,

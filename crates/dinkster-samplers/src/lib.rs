@@ -1,5 +1,5 @@
 //! Model-Agnostic Samplers, Schedulers, `DiffusionVelocityModel` Trait, and `CFGGuider` (`dinkster-samplers`).
-//!
+//.
 //! Unifies:
 //! 1. Pure single-step velocity predictors (`DiffusionVelocityModel`) across `CONST` rectified-flow,
 //!    `DiscreteFlow`, `DiscreteEPS`, and dual-stream shifted AV (`MiniMax-H3`, `LTX-2.5`).
@@ -22,7 +22,7 @@ use dinkster_nn::window_plan::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-/// Optional per-window carry payload passed during `CORE-761` sequential warmup (`sequential_steps > 0`).
+/// Optional per-window carry payload passed during sequential window warmup (`sequential_steps > 0`).
 pub struct SequentialWindowCarry<'a> {
     /// 1D temporal mask (`1.0` = denoise, `0.0` = hold previous window's clean `x0`) of length `win.t_indices.len()`.
     pub primary_mask_1d: Option<&'a [f32]>,
@@ -55,7 +55,7 @@ pub trait WindowedVelocityEvaluator {
 
     /// Optional fast-path override for evaluating all joint windows of `step_idx` in a single
     /// block-fused PCIe pass (e.g. `MiniMaxH3Model::forward_windowed_velocity` during the
-    /// joint finish phase after `CORE-761` sequential warmup).
+    /// joint finish phase after sequential warmup).
     fn forward_joint_windows_override(
         &mut self,
         _x_primary: &[f32],
@@ -1358,7 +1358,7 @@ impl<'a> CFGGuider<'a> {
             let sigma_next = sigmas[step_idx + 1];
 
             // When DifferentialDiffusion runs without `orig_clean_primary` (pure velocity-masking mode),
-            // apply the smoothstep per-step mask ramp directly to `apply_masks`!
+            // apply the smoothstep per-step mask ramp directly to `apply_masks`.
             let diff_vel_thresh = match self.differential_diffusion {
                 Some(dd) if dd.orig_clean_primary.is_none() => {
                     let th = ((sigma0 - sigma_next) / sigma0.max(1e-6)).clamp(0.0, 1.0);
@@ -1483,7 +1483,7 @@ impl<'a> CFGGuider<'a> {
             }
 
             // UniPC B(h) zero-extra-NFE trapezoidal corrector over previous interval `[t_{n-1}, t_n]`
-            // using `den_n = den(x_pred_n, sigma_n)` before predicting `t_n -> t_{n+1}`!
+            // using `den_n = den(x_pred_n, sigma_n)` before predicting `t_n -> t_{n+1}`.
             if self.sampler == SamplerKind::UniPc {
                 if let (Some(ref pxv), Some(ref pxa), Some(ref pdv), Some(ref pda)) =
                     (&unipc_prev_xv, &unipc_prev_xa, &hist1_den_v, &hist1_den_a)
@@ -2168,8 +2168,8 @@ impl<'a> CFGGuider<'a> {
     /// Generalized N-D `CompositeWindowPlan` sampler supporting:
     /// 1. Within-step N-D joint window evaluation (`Temporal`, `Spatial2D` MultiDiffusion, `Temporal x Spatial2D`,
     ///    and seamless wrap-around tiling) with duplicate-occurrence-safe `FP32` accumulate-then-normalize.
-    /// 2. Upstream ComfyUI `CORE-761` (`4fecde5`) `sequential_steps` + `sequential_carry` window-by-window warmup
-    ///    followed by joint multi-window finish, PLUS `Geiru` `Keystone` / `Capstone` / `Late Lock` persistent global anchors!
+    /// 2. `sequential_steps` + `sequential_carry` window-by-window warmup followed by joint multi-window
+    ///    finish, with `Geiru` `Keystone` / `Capstone` / `Late Lock` persistent global anchors.
     pub fn sample_windowed<E: WindowedVelocityEvaluator>(
         &self,
         eval: &mut E,
@@ -2286,7 +2286,7 @@ impl<'a> CFGGuider<'a> {
             );
         }
 
-        // CORE-761 (`4fecde5`) + `Geiru` (`Keystone` / `Capstone` / `Late Lock`) Window-by-Window Sequential Warmup!
+        // Window-by-window sequential warmup with `Geiru` (`Keystone` / `Capstone` / `Late Lock`) anchors.
         let t_all = Instant::now();
         let carry_lat = warmup_cfg.sequential_carry;
         let windows = plan.windows_for_step(0)?;
@@ -2311,7 +2311,7 @@ impl<'a> CFGGuider<'a> {
                 true,
             );
             // Any pinned `Keystone` / `Capstone` global indices already owned (`ft < owned_p`)
-            // are marked `0.0` (held anchor) inside `p_mask`!
+            // are marked `0.0` (held anchor) inside `p_mask`.
             if owned_p > 0 {
                 let mut mask_vec = p_mask.unwrap_or_else(|| vec![1.0f32; jw.t_indices.len()]);
                 let mut any_held = false;
@@ -2362,7 +2362,7 @@ impl<'a> CFGGuider<'a> {
             let s0 = warm_sigmas[0];
             let mut init_p = vec![0.0f32; sub_noise_p.len()];
             // When `Late Lock` delays anchor locking (`late_lock_start > 0.0`), start from free noise at step 0
-            // and blend anchor pull smoothly once `step_percent` enters `[late_lock_start, late_lock_end]`!
+            // and blend anchor pull smoothly once `step_percent` enters `[late_lock_start, late_lock_end]`.
             let lock_at_s0 = late_lock_start <= 1e-6;
             for o in 0..sh.outer {
                 for ti in 0..sub_t {
@@ -2836,7 +2836,7 @@ mod tests {
             }
         }
 
-        // Verify `bongmath` flow SDE mean preservation (`eta = 1.0, s_noise = 0.0` must still converge to exact 5.0!):
+        // Verify `bongmath` flow SDE mean preservation (`eta = 1.0, s_noise = 0.0` must still converge to exact 5.0):
         let mut m = LinearToyModel;
         let sde_guider = CFGGuider {
             cfg_scale: 2.0,
@@ -3073,10 +3073,10 @@ mod tests {
             )
             .unwrap();
         for &v in &res_h3.final_video_latent {
-            assert!((v - 5.0).abs() < 1e-3, "CORE-761 video expected 5.0, got {v}");
+            assert!((v - 5.0).abs() < 1e-3, "sequential warmup video expected 5.0, got {v}");
         }
         for &a in &res_h3.final_audio_latent {
-            assert!((a - 2.5).abs() < 1e-3, "CORE-761 audio expected 2.5, got {a}");
+            assert!((a - 2.5).abs() < 1e-3, "sequential warmup audio expected 2.5, got {a}");
         }
     }
 }

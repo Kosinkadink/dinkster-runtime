@@ -1,7 +1,7 @@
 //! `dinkster-cli`: End-to-End Parity Verifier & 8 GB -> 96 GB VRAM Benchmark Runner for `dinkster-runtime`.
 
 mod bench_models;
-mod bench_stage3;
+mod bench_quant4;
 mod quantize;
 mod serve;
 
@@ -386,8 +386,9 @@ enum Commands {
         #[arg(long)]
         out_json: Option<PathBuf>,
     },
-    /// Runs the full Stage 3 real-checkpoint benchmark & parity verification suite (`NVFP4`, `W4A8`, `SVDQuant`, `PV-Skip`, `MiniMax-H3-Image 16.84 MP` + `2D VAE`, 4-bit `Qwen3-VL` + Prefix KV Cache).
-    BenchStage3 {
+    /// Runs the low-bit 4-bit quantization, sparse-attention, & 16.84 MP image benchmark suite (`NVFP4`, `W4A8`, `SVDQuant`, `PV-Skip`, `MiniMax-H3-Image` + `2D VAE`, 4-bit `Qwen3-VL` + Prefix KV Cache).
+    #[command(alias = "bench-stage3")]
+    BenchQuant4 {
         #[arg(long, default_value = DEFAULT_MODELS)]
         models_dir: PathBuf,
         #[arg(long, default_value = "/mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206/scratch_quant")]
@@ -2177,11 +2178,11 @@ fn main() -> Result<()> {
             smooth_alpha,
             out_json.as_deref(),
         ),
-        Commands::BenchStage3 {
+        Commands::BenchQuant4 {
             models_dir,
             scratch_dir,
             out_json,
-        } => bench_stage3::run_bench_stage3(&models_dir, &scratch_dir, &out_json),
+        } => bench_quant4::run_bench_quant4(&models_dir, &scratch_dir, &out_json),
         Commands::BenchModels {
             models_dir,
             comfy_ref_dir,
@@ -2373,7 +2374,7 @@ fn run_bench_multigpu(
     // ========================================================================
     // 2. Flux.1-dev 2048x2048 (`256x256` latent):
     //    (a) `Window` Mode (4-tile MultiDiffusion scatter-gather across 2 GPUs vs 1 GPU)
-    //    (b) `Sequence` Mode (Ulysses 2-rank P2P `AllToAll` untiled 16,640-token global attention vs 1 GPU!)
+    //    (b) `Sequence` Mode (Ulysses 2-rank P2P `AllToAll` untiled 16,640-token global attention vs 1 GPU)
     // ========================================================================
     if flux_p.exists() {
         println!(
@@ -2488,7 +2489,7 @@ fn run_bench_multigpu(
         let mgpu_win_s = tmw0.elapsed().as_secs_f64();
         let win_metrics = compute_metrics(&s1_win_out, &mgpu_win_out);
 
-        // 2-GPU `Sequence` (Ulysses P2P AllToAll untiled 16,640-token global attention!)
+        // 2-GPU `Sequence` (Ulysses P2P AllToAll untiled 16,640-token global attention)
         let _ = f_mgpu.forward_step_f32(
             MultiGpuDiffusionMode::Sequence,
             &x_in,
@@ -2568,7 +2569,7 @@ fn run_bench_multigpu(
             let p_ctx = det_f32(s_txt * td, 505, 0.25);
             let n_ctx = det_f32(s_txt * td, 606, 0.25);
 
-            // Warmup single-GPU sequential CFG (`pos` then `neg`, matching ComfyUI `CFG=5.0`!)
+            // Warmup single-GPU sequential CFG (`pos` then `neg`, matching ComfyUI `CFG=5.0`)
             let _ = w1.forward_host_f32(&x_g, &[750.0], &p_ctx, 1, s_txt, 1, f_lat, h_lat, w_lat)?;
             let _ = w1.forward_host_f32(&x_g, &[750.0], &n_ctx, 1, s_txt, 1, f_lat, h_lat, w_lat)?;
             let tc0 = Instant::now();
@@ -2581,7 +2582,7 @@ fn run_bench_multigpu(
             }
             let cfg_s = tc0.elapsed().as_secs_f64();
 
-            // Single-GPU Temporal Context Windows (`f_win = 13` latents, `len = 5, overlap = 2` -> 4 windows at 32x32!)
+            // Single-GPU Temporal Context Windows (`f_win = 13` latents, `len = 5, overlap = 2` -> 4 windows at 32x32)
             let f_w = 13usize;
             let hw_w = 48usize;
             let x_w = det_f32(in_c * f_w * hw_w * hw_w, 707, 1.0);

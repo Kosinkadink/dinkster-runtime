@@ -347,7 +347,7 @@ __global__ void wan_rms_norm_nthwc_bf16_kernel(
 // Zero-copy causal 3D `im2col` slice in `NTHWC` `BF16`:
 // Logical temporal sequence per batch item `b` is `[zeros(t_pad_zeros), cache(t_cache), x(t_x)]`
 // with total virtual input frames `T_virt = t_pad_zeros + t_cache + t_x`.
-// Output `col_bf16` has `row_count` rows of width `K_col = kt * kh * kw * c_in` (`c_in` innermost!),
+// Output `col_bf16` has `row_count` rows of width `K_col = kt * kh * kw * c_in` (`c_in` innermost),
 // matching packed weight `[c_out, kt * kh * kw * c_in]`.
 __global__ void wan_causal_im2col_3d_slice_bf16_kernel(
     const __nv_bfloat16* __restrict__ x_bf16,
@@ -478,7 +478,7 @@ __global__ void wan_avg_down_3d_bf16_kernel(
     int b = (int)(r3 / t_out);
 
     // Matches `x.permute(0, 1, 3, 5, 7, 2, 4, 6)` -> flat channel index `flat_c = co * group_size + g`
-    // maps to `(ci, ft, fsh, fsw)` with `fsw` innermost, then `fsh`, then `ft`, then `ci`!
+    // maps to `(ci, ft, fsh, fsw)` with `fsw` innermost, then `fsh`, then `ft`, then `ci`.
     int fs2 = factor_s * factor_s;
     float sum = 0.0f;
     for (int g = 0; g < group_size; ++g) {
@@ -693,7 +693,7 @@ __global__ void geglu_split_bf16_kernel(
 
 // Exact FP32-accumulated Multi-Head Masked + Biased SDPA for `CLIP` (`is_causal = 1`, `sm_scale = 1/sqrt(D)`)
 // and `T5-XXL`/`UMT5-XXL` (`bias_f32` `[H, S, S]`, `valid_lens` `[B]`, `sm_scale = 1.0`).
-// Supports `q, k, v` either in contiguous `[B, S, H*D]` (`qkv_packed = 0`) OR interleaved `[B, S, 3*H*D]` (`q_s_stride`!).
+// Supports `q, k, v` either in contiguous `[B, S, H*D]` (`qkv_packed = 0`) OR interleaved `[B, S, 3*H*D]` (`q_s_stride`).
 // Grid: `(S, H, B)`, Block: `128` threads (`4` warps, supports any `head_dim <= 128` and any `S <= 2048`).
 __global__ void masked_biased_sdpa_bf16_kernel(
     const __nv_bfloat16* __restrict__ q,

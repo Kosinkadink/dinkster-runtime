@@ -2,7 +2,7 @@
 //! Built on `BlockStreamer` (96 GiB full VMM residency + 24 GiB / 8 GiB async DMA streaming + per-block `CudaGraph`s),
 //! ComfyUI's unified `[B, S, D/2, 2, 2]` `EmbedND` RoPE (`dk_rms_rope_2x2_strided_bf16`),
 //! fused `dk_layernorm_adaln_bf16` + `dk_gated_residual_adaln_bf16`, and zero-copy strided `SingleStreamBlock`
-//! `[attn | mlp_act]` fusion (eliminating 13+ GB of `torch.split` / `torch.cat` HBM traffic per step!).
+//! `[attn | mlp_act]` fusion (eliminating 13+ GB of `torch.split` / `torch.cat` HBM traffic per step).
 
 use crate::unet::UnetModulatedResidualOp;
 use anyhow::{bail, Context, Result};
@@ -44,7 +44,7 @@ const FLUX_QK_RMS_EPS: f32 = f32::EPSILON;
 // ============================================================================
 // Unified ComfyUI `EmbedND` `[num_tokens, D/2, 2, 2]` RoPE Table Builder
 // (`comfy/ldm/flux/math.py:rope` + `comfy/ldm/flux/layers.py:EmbedND`)
-// Shared across `Flux.1`, `Flux.2`, `Chroma`, `Wan 2.1`, and `Wan 2.2`!
+// Shared across `Flux.1`, `Flux.2`, `Chroma`, `Wan 2.1`, and `Wan 2.2`.
 // ============================================================================
 
 pub fn build_comfy_embed_nd_2x2_f32(
@@ -426,7 +426,7 @@ pub struct FluxEngine {
     window_step_idx: usize,
     window_last_t: Option<f32>,
 
-    // Cached RoPE table on GPU for `(h_len, w_len, s_txt, y_off_bits, x_off_bits)` (growth-only capacity!)
+    // Cached RoPE table on GPU for `(h_len, w_len, s_txt, y_off_bits, x_off_bits)` (growth-only capacity)
     pe_vmm: Option<VmmAllocation>,
     pe_cap_bytes: usize,
     pe_key: (usize, usize, usize, u32, u32),
@@ -1390,7 +1390,7 @@ impl FluxEngine {
         }
     }
 
-    /// Configures 2D Spatial MultiDiffusion / wrap-around seamless tiling on `FluxEngine`!
+    /// Configures 2D Spatial MultiDiffusion / wrap-around seamless tiling on `FluxEngine`.
     pub fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>) {
         self.window_layers = layers;
         self.window_step_idx = 0;
@@ -1453,7 +1453,7 @@ impl FluxEngine {
             }
         }
         // 2. `img_ids`: axis 0 = 0, axis 1 = `y_patch_off + hp`, axis 2 = `x_patch_off + wp`
-        //    (gives global 2D spatial RoPE coherence across MultiDiffusion tiles!)
+        //    (gives global 2D spatial RoPE coherence across MultiDiffusion tiles)
         for hp in 0..h_len {
             for wp in 0..w_len {
                 let row = s_txt + hp * w_len + wp;
@@ -1699,7 +1699,7 @@ impl FluxEngine {
 
     /// Zero-copy GPU device-pointer forward pass for `Flux.1-dev`, `Flux.1-schnell`, and `Flux.2-Klein`.
     /// Automatically dispatches GPU-native 2D Spatial MultiDiffusion / wrap-around seamless tiling when
-    /// `CompositeWindowPlan` layers are configured (`O(1)` single-tile VRAM + global `(y, x)` RoPE!).
+    /// `CompositeWindowPlan` layers are configured (`O(1)` single-tile VRAM + global `(y, x)` RoPE).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn forward_device(
         &mut self,
@@ -1961,7 +1961,7 @@ impl FluxEngine {
         let off_proj_out = cur;
         cur += align(max_rows * self.final_linear.out_features.max(d) * 2);
 
-        // `LinearScratch` (allocated compactly when BF16, full quantized/SVD workspace if `has_int8`!)
+        // `LinearScratch` (allocated compactly when BF16, full quantized/SVD workspace if `has_int8`)
         let max_k = lin2_in_width.max(self.context_in_dim);
         let max_n = lin1_width;
         let off_q_i8 = cur;
@@ -1995,7 +1995,7 @@ impl FluxEngine {
             act_buf: s_base.add(off_act_buf) as *mut c_void,
         };
 
-        // 1. Patchify `x_dev` `[B, C_in, 1, H, W]` -> `patch_in` `[B, S_img, C_in * P * P]` -> `img_in`!
+        // 1. Patchify `x_dev` `[B, C_in, 1, H, W]` -> `patch_in` `[B, S_img, C_in * P * P]` -> `img_in`.
         let in_code = match x_dtype {
             DType::BF16 => 1,
             DType::F16 => 2,
@@ -2016,7 +2016,7 @@ impl FluxEngine {
             stream,
         );
 
-        // For `b == 1`, `txt_buf` and `img_buf` live directly inside `joint_x` (`[S_txt; S_img]`, zero transition copy!)
+        // For `b == 1`, `txt_buf` and `img_buf` live directly inside `joint_x` (`[S_txt; S_img]`, zero transition copy)
         let txt_buf = if b == 1 {
             s_base.add(off_joint_x) as *mut c_void
         } else {
@@ -2058,7 +2058,7 @@ impl FluxEngine {
             )?;
         }
 
-        // 2. `txt_norm` (optional) + `txt_in` (+ optional `USO` post-`txt_in` style prefix!)
+        // 2. `txt_norm` (optional) + `txt_in` (+ optional `USO` post-`txt_in` style prefix)
         let txt_src = if let Some(tn_off) = self.txt_norm_off {
             dk_rms_norm_bf16(
                 context_bf16_dev,
@@ -2121,7 +2121,7 @@ impl FluxEngine {
             }
         }
 
-        // 3. `vec = time_in(t_sin) + guidance_in(g_sin) + vector_in(y)` -> `silu_vec = silu(vec)` (or Chroma `Approximator`!)
+        // 3. `vec = time_in(t_sin) + guidance_in(g_sin) + vector_in(y)` -> `silu_vec = silu(vec)` (or Chroma `Approximator`)
         if let Some(ref approx) = self.chroma_approx {
             Self::run_chroma_approximator(
                 &self.backend,
@@ -2221,7 +2221,7 @@ impl FluxEngine {
                 )?;
             }
 
-            // Precompute `silu(vec)` ONCE for all blocks + `final_layer`!
+            // Precompute `silu(vec)` ONCE for all blocks + `final_layer`.
             dk_silu_bf16(
                 s_base.add(off_vec) as *const c_void,
                 s_base.add(off_silu_vec) as *mut c_void,
@@ -2327,7 +2327,7 @@ impl FluxEngine {
             }
         }
 
-        // 4. Stream / Replay all `depth_double + depth_single` blocks on `BlockStreamer`!
+        // 4. Stream / Replay all `depth_double + depth_single` blocks on `BlockStreamer`.
         let hook_mask = self
             .hook_rt
             .as_ref()
@@ -2511,7 +2511,7 @@ impl FluxEngine {
                     let txt_sc2 = txt_mod_base.add(4 * d * 2) as *const c_void;
                     let txt_gt2 = txt_mod_base.add(5 * d * 2) as *const c_void;
 
-                    // 1a. Image QKV -> scatter directly into `joint_{q,k,v}[:, s_txt..s_tot]`!
+                    // 1a. Image QKV -> scatter directly into `joint_{q,k,v}[:, s_txt..s_tot]`.
                     dk_layernorm_adaln_bf16(
                         img_buf,
                         std::ptr::null(),
@@ -2647,7 +2647,7 @@ impl FluxEngine {
                         b_stream,
                     );
 
-                    // 1c. Joint CuTe FlashAttention-2 (or FP8 QK^T + PV-Skip Sparse Attention) `[B, S_txt + S_img, H, head_dim]`!
+                    // 1c. Joint CuTe FlashAttention-2 (or FP8 QK^T + PV-Skip Sparse Attention) `[B, S_txt + S_img, H, head_dim]`.
                     let mut ran_pv = false;
                     if let Some(eps) = pv_skip_eps {
                         ran_pv = dk_fp8_pvskip_attn_bf16(
@@ -2705,7 +2705,7 @@ impl FluxEngine {
                         )?;
                     }
 
-                    // 1d. Split `txt_attn` & `img_attn` (zero-copy pointers when `b == 1`!) -> proj + gated residual
+                    // 1d. Split `txt_attn` & `img_attn` (zero-copy pointers when `b == 1`) -> proj + gated residual
                     let (txt_attn_src, img_attn_src) = if b == 1 {
                         (
                             cat_buf_ptr as *const c_void,
@@ -2740,7 +2740,7 @@ impl FluxEngine {
                     };
 
                     // Image & Text attention projections consume `cat_buf_ptr` FIRST, freeing `cat_buf_ptr` (`[max_rows, d + max_mlp_hidden]`)
-                    // to serve cleanly as `act_mid_buf` for both `img_mlp` and `txt_mlp`!
+                    // to serve cleanly as `act_mid_buf` for both `img_mlp` and `txt_mlp`.
                     exec_linear(
                         be,
                         &db.img_proj,
@@ -3069,7 +3069,7 @@ impl FluxEngine {
                     let cat_s_stride = d + sb.mlp_hidden_dim;
                     let cat_b_stride = s_tot * cat_s_stride;
 
-                    // Fused 4-warp Q & K RMSNorm + 2x2 RoPE: `Q` in-place in `lin1_out`, `K` compact in `joint_k_ptr`!
+                    // Fused 4-warp Q & K RMSNorm + 2x2 RoPE: `Q` in-place in `lin1_out`, `K` compact in `joint_k_ptr`.
                     let inplace_ss_qk = (head_dim & 7) == 0 && (l1_s_stride & 7) == 0;
                     let (ss_q_ptr, ss_k_ptr, ss_q_b_stride, ss_q_s_stride, ss_k_b_stride, ss_k_s_stride) = if inplace_ss_qk {
                         dk_fused_qk_rms_rope_2x2_inplace_bf16(
@@ -3149,7 +3149,7 @@ impl FluxEngine {
                     };
 
                     // CuTe FA2 reads `Q`, `V` strided from `lin1_out`, `K` compact from `joint_k`, AND writes `attn`
-                    // strided directly into `cat_buf[:, :, 0..d]` (ZERO `torch.split` AND ZERO `torch.cat`!)
+                    // strided directly into `cat_buf[:, :, 0..d]` (ZERO `torch.split` AND ZERO `torch.cat`)
                     let mut ran_pv = false;
                     if let Some(eps) = pv_skip_eps {
                         ran_pv = dk_fp8_pvskip_attn_bf16(
@@ -3209,7 +3209,7 @@ impl FluxEngine {
                         )?;
                     }
 
-                    // Strided MLP activation reads `lin1_out + 3*d` and writes directly into `cat_buf[:, :, d..d+mlp_hidden]`!
+                    // Strided MLP activation reads `lin1_out + 3*d` and writes directly into `cat_buf[:, :, d..d+mlp_hidden]`.
                     dk_flux_mlp_act_strided_bf16(
                         lin1_out_ptr.add(3 * d * 2) as *const c_void,
                         l1_s_stride as i64,
@@ -3315,7 +3315,7 @@ impl FluxEngine {
             self.warmed_sigs.insert(sig);
         }
 
-        // 5. Extract `img = joint_x[:, s_txt:, :]` -> `final_layer` -> `unpatchify`!
+        // 5. Extract `img = joint_x[:, s_txt:, :]` -> `final_layer` -> `unpatchify`.
         let final_img_src = if b == 1 {
             s_base.add(off_joint_x + s_txt * d * 2) as *const c_void
         } else {
@@ -3509,7 +3509,7 @@ impl FluxEngine {
                     .map(|rt| rt.has_active_site_idx(hook_ids.1))
                     .unwrap_or(false);
                 if *act_type == 0 && !fc2_hook_active {
-                    // Fused InputAct::GeluTanh directly inside `exec_linear` (incl. INT8 convrot64!)
+                    // Fused InputAct::GeluTanh directly inside `exec_linear` (incl. INT8 convrot64)
                     exec_linear(
                         be,
                         fc2,
@@ -3718,9 +3718,9 @@ impl FluxEngine {
         )
     }
 
-    /// Evaluates Rank `rank` (`0..world_size`) of Ulysses Sequence Parallelism (`(S/P, H, D) <-> (S, H/P, D)` P2P `AllToAll`)!
+    /// Evaluates Rank `rank` (`0..world_size`) of Ulysses Sequence Parallelism (`(S/P, H, D) <-> (S, H/P, D)` P2P `AllToAll`)
     /// Each rank receives its horizontal image band `[B, C_in, h_orig_local, w_orig]` and text slice `[B, s_txt_local, context_in_dim]`,
-    /// runs all GEMMs, MLPs, and AdaLNs on `1 / P` tokens, and performs P2P Ulysses `AllToAll` around `CuTe FlashAttention-2`!
+    /// runs all GEMMs, MLPs, and AdaLNs on `1 / P` tokens, and performs P2P Ulysses `AllToAll` around `CuTe FlashAttention-2`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn forward_ulysses_rank_device(
         &mut self,
@@ -4883,7 +4883,7 @@ impl FluxEngine {
                         b_stream,
                     );
 
-                    // Ulysses Forward AllToAll (reading `V` strided directly from `lin1_out + 2*d`!)
+                    // Ulysses Forward AllToAll (reading `V` strided directly from `lin1_out + 2*d`)
                     dk_ulysses_scatter_seq_to_heads_p2p_bf16(
                         joint_q_ptr as *const c_void,
                         (s_tot * d) as i64,
@@ -5298,7 +5298,7 @@ impl FluxMultiGpuEngine {
         for ord in 0..num_gpus {
             backends.push(CudaBackend::new_on_device(ord, per_gpu_budget_bytes)?);
         }
-        // 384 MiB P2P region per rank (`4 x 96 MiB` regions for zero-copy Ulysses AllToAll up to 16.8 MP!)
+        // 384 MiB P2P region per rank (`4 x 96 MiB` regions for zero-copy Ulysses AllToAll up to 16.8 MP)
         let clique = MultiGpuCommClique::new(backends, 8192, 384 << 20)?;
         let ckpt_buf = ckpt_path.as_ref().to_path_buf();
 
@@ -5338,7 +5338,7 @@ impl FluxMultiGpuEngine {
                         }
                     };
 
-                    // Persistent reusable per-rank I/O VMM buffers (`0` per-step VMM realloc!)
+                    // Persistent reusable per-rank I/O VMM buffers (`0` per-step VMM realloc)
                     let mut io_vmm: Option<VmmAllocation> = None;
                     let mut io_cap = 0usize;
                     let ensure_io =
@@ -5780,7 +5780,7 @@ impl FluxMultiGpuEngine {
 
     /// Evaluates one full denoising forward pass across `P` GPUs in `Guidance` (split-CFG),
     /// `Window` (MultiDiffusion tile scatter + slot-0 failure-checked packed gather),
-    /// `Sequence` (2/4-rank Ulysses `AllToAll` global attention), or `Auto`!
+    /// `Sequence` (2/4-rank Ulysses `AllToAll` global attention), or `Auto`.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_step_f32(
         &self,

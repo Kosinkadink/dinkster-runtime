@@ -1,5 +1,5 @@
-//! Unified Structural Channel-Concat & Causal Sub-Frame Masking (`v14` Phase 3):
-//!
+//! Unified Structural Channel-Concat & Causal Sub-Frame Masking:
+//.
 //! Unifies ComfyUI's family-specific `concat_cond` & `nodes_wan.py` / `model_base.py` structural
 //! conditioning paths into schedule-aware, lane-scoped, window-sliceable `ControlSlotEnvelope` runners:
 //! 1. `WanStructuralConcatRunner`:
@@ -12,7 +12,7 @@
 //! 2. `FluxStructuralConcatRunner`:
 //!    - `Flux.1-Fill` (`16_noisy + 16_cond_norm + 64_unshuffled_8x8_mask = 96` channels),
 //!    - `Flux.1-Depth` / `Flux.1-Canny` (`16_noisy + 16_cond_norm = 32` channels).
-//!
+//.
 //! Both runners honor `ControlSlotEnvelope` (`start_percent`/`end_percent` step cutoff, 2D
 //! `(TimestepKeyframe x LatentKeyframe)` schedules, `ConditioningScope` per-CFG-lane scoping,
 //! spatial/temporal `ControlMaskVolume` soft weighting, and `CompositeWindowPlan` coordinate slicing).
@@ -121,7 +121,7 @@ pub fn build_wan_vace_context_f32(
         wan_process_latent_in_inplace(&mut react, b, 16, thw)?;
     }
 
-    // Build `[64, T_lat, H_lat, W_lat]` unshuffled `8x8` VACE mask (`nearest-exact` temporal downsample from `pixel_mask_frames` -> `t_lat`!)
+    // Build `[64, T_lat, H_lat, W_lat]` unshuffled `8x8` VACE mask (`nearest-exact` temporal downsample from `pixel_mask_frames` -> `t_lat`)
     let mut mask64 = vec![1.0f32; 64 * thw];
     if let Some(pm) = pixel_mask_1_reactive_f32 {
         let h_pix = h_lat * 8;
@@ -194,10 +194,10 @@ impl WanStructuralConcatRunner {
     /// - `extra_channels`: `model.in_dim() - model.out_dim()` (e.g. `20` I2V/FLF2V/Inpaint, `32` Wan 2.1 Fun Control,
     ///   `36` Wan 2.2 14B Fun Control, `52` Wan 2.2 5B Fun Inpaint, `100` Wan 2.2 5B Fun Control).
     /// - `concat_latent_f32`: `[B_cond, C_img, T_lat, H_lat, W_lat]` (`C_img` = `latent_dim` or `2 * latent_dim`).
-    ///   If `apply_wan_process_in == true`, normalizes each `latent_dim` block via `Wan21/22.process_in`!
+    ///   If `apply_wan_process_in == true`, normalizes each `latent_dim` block via `Wan21/22.process_in`.
     /// - `pixel_or_subframe_mask_0_pinned`: optional `[F_mask, H_lat, W_lat]` (`0.0` = pinned, `1.0` = free).
     ///   (When `mask_already_inverted_4ch == true`, `pixel_or_subframe_mask_0_pinned` is `[B_cond or 1, 4, T_lat, H_lat, W_lat]`
-    ///   already in `1.0` = pinned form!)
+    ///   already in `1.0` = pinned form)
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         latent_dim: usize,
@@ -244,7 +244,7 @@ impl WanStructuralConcatRunner {
         }
 
         // `WAN21.concat_cond` (`model_base.py:1717-1723`):
-        // Include 4-channel causal mask when `extra_channels == c_img + 4` (or truncate `c_img` to `extra_channels - 4` if `c_img > extra_channels`)!
+        // Include 4-channel causal mask when `extra_channels == c_img + 4` (or truncate `c_img` to `extra_channels - 4` if `c_img > extra_channels`)
         let (eff_lat, eff_c_img, include_mask) = if extra_channels == c_img {
             (norm_lat, c_img, false)
         } else if extra_channels == c_img + 4 {
@@ -295,7 +295,7 @@ impl WanStructuralConcatRunner {
     /// Convenience constructor for `WanFunControlToVideo` (`2.1`, `extra_channels = 32`) &
     /// `Wan22FunControlToVideo` (`2.2`, `extra_channels = 36` or `100`):
     /// Packs `[control_video_latent (latent_dim), (optional 4ch mask), start_image_latent (latent_dim)]`
-    /// where absent `control_video_latent` or `start_image_latent` defaults to Zero-VAE (`0.0` post-`process_in`)!
+    /// where absent `control_video_latent` or `start_image_latent` defaults to Zero-VAE (`0.0` post-`process_in`)
     #[allow(clippy::too_many_arguments)]
     pub fn from_fun_control_latents(
         latent_dim: usize,
@@ -311,7 +311,7 @@ impl WanStructuralConcatRunner {
         let hw = h_lat * w_lat;
         let thw = t_lat * hw;
         let c2 = 2 * latent_dim;
-        // Post-`process_in`, `Wan21/22().process_in(Wan21/22().process_out(zeros))` == exact `0.0`!
+        // Post-`process_in`, `Wan21/22().process_in(Wan21/22().process_out(zeros))` == exact `0.0`.
         let mut combined_norm = vec![0.0f32; b_cond * c2 * thw];
 
         if let Some((ctrl_raw, needs_norm)) = control_latent_f32 {
@@ -715,7 +715,7 @@ mod tests {
             .unwrap();
         assert_eq!(cat_active.len(), 2 * 52 * thw);
         // Lane 0: channels 0..16 = 0.25 (`x_noisy`), channels 16..32 = 0.0 (`Zero-VAE` control),
-        // channels 32..36 = 4ch causal mask (`1.0` at t=0, `0.0` at t=1,2!), channels 36..52 = normalized start_1f at t=0!
+        // channels 32..36 = 4ch causal mask (`1.0` at t=0, `0.0` at t=1,2), channels 36..52 = normalized start_1f at t=0!
         assert!((cat_active[0] - 0.25).abs() < 1e-6);
         assert!(cat_active[16 * thw].abs() < 1e-6);
         for sub in 0..4 {
@@ -723,13 +723,13 @@ mod tests {
             assert!(cat_active[(32 + sub) * thw + hw].abs() < 1e-6);
         }
         assert!(cat_active[36 * thw] > 0.3);
-        // Lane 1 (`uncond` disabled by `PositiveOnly`): extra channels 16..52 are exact `0.0`!
+        // Lane 1 (`uncond` disabled by `PositiveOnly`): extra channels 16..52 are exact `0.0`.
         let lane1_base = 52 * thw;
         assert!((cat_active[lane1_base] - 0.25).abs() < 1e-6);
         assert!(cat_active[lane1_base + 32 * thw].abs() < 1e-6);
         assert!(cat_active[lane1_base + 36 * thw].abs() < 1e-6);
 
-        // Past `end_percent = 0.6` (`percent = 0.8`): both lanes release extra conditioning cleanly to `0.0`!
+        // Past `end_percent = 0.6` (`percent = 0.8`): both lanes release extra conditioning cleanly to `0.0`.
         let cat_past = runner
             .concat_with_noisy_x(&x_noisy, 2, 16, t_lat, h_lat, w_lat, 0.8, None, (0.0, 1.0), (0.0, 1.0))
             .unwrap();

@@ -1,5 +1,5 @@
 //! Safe, Zero-Code-Execution PyTorch `.ckpt` / `.pt` / `.pth` ZIP + Pickle Tensor Loader.
-//!
+//.
 //! Security guarantee:
 //! - Parses ZIP32/ZIP64 Central Directory records and interprets `data.pkl` via an inert
 //!   pure-Rust stack machine with **zero Python runtime, zero dynamic imports, and zero function execution**.
@@ -530,7 +530,7 @@ fn parse_pytorch_pickle(pkl: &[u8]) -> Result<PklVal> {
                 stack.push(PklVal::Float(s.parse::<f64>().unwrap_or(0.0)));
             }
             0x47 => {
-                // BINFLOAT (f64 BE!)
+                // BINFLOAT (f64 BE)
                 let mut arr = [0u8; 8];
                 arr.copy_from_slice(&pkl[pos..pos + 8]);
                 pos += 8;

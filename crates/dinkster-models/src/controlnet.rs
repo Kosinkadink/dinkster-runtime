@@ -1150,7 +1150,7 @@ impl QwenImageControlNetEngine {
                 b_stream,
             );
 
-            // Project `controlnet_blocks[block_idx](img_buf)` directly into `residuals_vmm[block_idx]`!
+            // Project `controlnet_blocks[block_idx](img_buf)` directly into `residuals_vmm[block_idx]`.
             let res_dst = r_base.add(block_idx * single_res_bytes) as *mut c_void;
             exec_linear(
                 be,
@@ -2378,7 +2378,7 @@ impl FluxControlNetEngine {
             &lscratch,
         )?;
 
-        // 2. `txt = txt_in(context)` (+ optional union mode token prepended at slot 0!)
+        // 2. `txt = txt_in(context)` (+ optional union mode token prepended at slot 0)
         if mode_tok == 0 {
             exec_linear(
                 &self.backend,

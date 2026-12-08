@@ -1,0 +1,3257 @@
+//! Persistent Inference Daemon (`dinkster-cli serve`) for `dinkster-runtime`.
+//.
+//! Provides a lightweight, typed binary framing protocol (`DKSV` v1) over Unix domain sockets
+//! (`--unix-socket`) or TCP loopback (`--bind`) with:
+//! - `< 5 ms` cold-boot to a bound, ready listening socket (`--ready-file` atomic readiness handshake).
+//! - Multi-stream binary tensor payloads (`comfy.LATENT.video` + `comfy.LATENT.audio`, `comfy.IMAGE`,
+//!   `comfy.CONDITIONING`) without base64 or JSON float serialization overhead.
+//! - Content-addressed asset digest engine caching (`canonical_path` + `size` + `mtime` + header prefix).
+//! - Automatic `ParkableStage` multi-stage GPU VMM residency (`park_to_host` / `resume_on_gpu` with `0`
+//!   inactive-stage VRAM fragmentation).
+//! - Persistent `Qwen3-VL` prefix KV cache (`Qwen3VlPrefixCache`) across daemon requests so repeated
+//!   system/template prompts execute incremental continuation in `< 90 ms`.
+
+use anyhow::{bail, Context, Result};
+use clap::Args;
+use dinkster_hal::{
+    is_cancelled_error, CancelScope, CancelToken, ComputeBackend, CudaBackend, CudaIpcScope, DType,
+    VmmAllocation,
+};
+use dinkster_models::{
+    autoencoder_kl::AutoencoderKlEngine,
+    dit_control::MiniMaxH3FunControlEngine,
+    flux::FluxEngine,
+    minimax_h3::{H3Conditioning, H3Keyframe, H3RefBlock, H3RefKind, MiniMaxH3ControlHook, MiniMaxH3Model},
+    minimax_video_vae::decode_minimax_image_vae,
+    nextdit::NextDiTEngine,
+    qwen3_vl::{MiniMaxTokenizer, Qwen3VlEncoder, Qwen3VlPrefixCache},
+    qwen_image::QwenImageEngine,
+    text_encoders::{ClipTextEngine, ClipTokenizer, T5EncoderEngine, T5FastTokenizer},
+    unet::ConvUNetEngine,
+    unified::{
+        load_any_diffusion_model_from_archive, sample_diffusion_gang_borrowed_f32,
+        sample_diffusion_model_dual_f32, ControlSlotSpec, DiffusionConditioning,
+        DiffusionFamilyKind, DiffusionModel, DiffusionTensorShape, H3UnifiedCondExt,
+        Ltx2UnifiedCondExt, UniversalMultiGpuEngine,
+    },
+    vision_encoders::{mask_volume_from_opt, VisionEncoderEngine},
+    wan::WanEngine,
+    wan_vae::WanVaeEngine,
+};
+use dinkster_nn::{
+    adapter_hooks::{AdapterHookSpec, ConditioningScope, HookInterpolation},
+    control_slots::{
+        ControlLatentKeyframeGroup, ControlScheduleDeviceTable, ControlSlotEnvelope,
+        ControlTimestepKeyframe, ControlTimestepKeyframeGroup, ControlWeightCurve, ControlWeights,
+    },
+    orchestrator::ParkableStage,
+    runtime_ext::{
+        AttentionConfig, ContextFuseKind, ContextScheduleKind, ContextWindowConfig,
+        DenseAttentionKind,
+    },
+    window_plan::{SequentialWarmupConfig, WindowPlanLayer},
+};
+use dinkster_safetensors::SafetensorsFile;
+use dinkster_samplers::{
+    multigpu::MultiGpuDiffusionMode, CFGGuider, DifferentialDiffusionConfig, SamplerKind,
+    SamplerProgressEvent, SchedulerKind, SdeOptions,
+};
+use half::{bf16, f16};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Instant, UNIX_EPOCH};
+
+pub const DKSV_MAGIC: [u8; 4] = *b"DKSV";
+pub const DKSV_VERSION: u32 = 1;
+const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024 * 1024;
+const DEFAULT_HEADROOM_BYTES: usize = 256 << 20;
+const MAX_PREFIX_CACHE_ENTRIES: usize = 16;
+
+#[derive(Args, Clone, Debug)]
+pub struct ServeArgs {
+    /// Unix domain socket path to listen on (e.g. `/tmp/dinkster.sock`).
+    #[arg(long)]
+    pub unix_socket: Option<PathBuf>,
+    /// TCP `host:port` address to listen on (e.g. `127.0.0.1:17890` or `127.0.0.1:0`).
+    #[arg(long)]
+    pub bind: Option<String>,
+    /// Hard GPU VMM budget in GiB managed per GPU `CudaBackend`.
+    #[arg(long, default_value_t = 24.0)]
+    pub budget_gib: f64,
+    /// Optional comma-separated list of allowed CUDA device ordinals (e.g. `0,1` or `1,2` or `auto`).
+    #[arg(long)]
+    pub devices: Option<String>,
+    /// Optional path to atomically write JSON readiness metadata once the socket is bound.
+    #[arg(long)]
+    pub ready_file: Option<PathBuf>,
+    /// Optional path to `tokenizer.json` for `Qwen3-VL` text encoding.
+    #[arg(long)]
+    pub qwen_tokenizer_path: Option<PathBuf>,
+    /// Initialize CUDA primary context eagerly before accepting connections (default: lazy on first GPU op for `< 5 ms` socket readiness).
+    #[arg(long)]
+    pub eager_cuda_init: bool,
+}
+
+mod cluster;
+mod wire;
+
+pub use cluster::*;
+pub use wire::*;
+
+struct CachedStage<E> {
+    path: PathBuf,
+    digest: String,
+    engine: E,
+}
+
+struct PrefixKvEntry {
+    key_hash: u64,
+    prefix_ids: Vec<i64>,
+    prefix_tags: Vec<i64>,
+    cache: Qwen3VlPrefixCache,
+}
+
+struct CachedQwen3Vl {
+    path: PathBuf,
+    digest: String,
+    engine: Qwen3VlEncoder,
+    prefixes: VecDeque<PrefixKvEntry>,
+}
+
+#[derive(Default)]
+struct SharedArchiveRegistry {
+    archives: Mutex<BTreeMap<String, Arc<SafetensorsFile>>>,
+}
+
+impl SharedArchiveRegistry {
+    fn open_or_get(&self, path: &Path, digest: &str) -> Result<Arc<SafetensorsFile>> {
+        if let Some(found) = self.archives.lock().unwrap().get(digest).cloned() {
+            return Ok(found);
+        }
+        let opened = Arc::new(
+            SafetensorsFile::open(path)
+                .with_context(|| format!("Failed to open weight archive {}", path.display()))?,
+        );
+        let mut map = self.archives.lock().unwrap();
+        Ok(map.entry(digest.to_string()).or_insert(opened).clone())
+    }
+
+    fn remove(&self, digest: &str) -> bool {
+        self.archives.lock().unwrap().remove(digest).is_some()
+    }
+
+    fn clear(&self) -> usize {
+        let mut map = self.archives.lock().unwrap();
+        let n = map.len();
+        map.clear();
+        n
+    }
+
+    fn len(&self) -> usize {
+        self.archives.lock().unwrap().len()
+    }
+}
+
+struct DaemonState {
+    device_ordinal: usize,
+    started_at: Instant,
+    budget_bytes: usize,
+    soft_budget_bytes: usize,
+    baseline_context_vmm_bytes: usize,
+    qwen_tokenizer_override: Option<PathBuf>,
+    shared_archives: Arc<SharedArchiveRegistry>,
+    lru_clock: u64,
+    lru_ticks: BTreeMap<(String, String), u64>,
+    backend: Option<Arc<CudaBackend>>,
+    clip_tok: Option<ClipTokenizer>,
+    t5_tok: Option<T5FastTokenizer>,
+    minimax_tok: Option<MiniMaxTokenizer>,
+    clip_engines: BTreeMap<String, CachedStage<ClipTextEngine>>,
+    t5_engines: BTreeMap<String, CachedStage<T5EncoderEngine>>,
+    qwen3vl_engines: BTreeMap<String, CachedQwen3Vl>,
+    unet_engines: BTreeMap<String, CachedStage<ConvUNetEngine>>,
+    flux_engines: BTreeMap<String, CachedStage<FluxEngine>>,
+    nextdit_engines: BTreeMap<String, CachedStage<NextDiTEngine>>,
+    qwen_image_engines: BTreeMap<String, CachedStage<QwenImageEngine>>,
+    wan_engines: BTreeMap<String, CachedStage<WanEngine>>,
+    h3_engines: BTreeMap<String, CachedStage<MiniMaxH3Model>>,
+    vae2d_engines: BTreeMap<String, CachedStage<AutoencoderKlEngine>>,
+    wan_vae_engines: BTreeMap<String, CachedStage<WanVaeEngine>>,
+    vision_engines: BTreeMap<String, CachedStage<VisionEncoderEngine>>,
+    h3_fun_control_engines: BTreeMap<String, CachedStage<MiniMaxH3FunControlEngine>>,
+    h3_refined_text_cache: BTreeMap<(String, u64), Vec<u8>>,
+    unified_diffusion_engines: BTreeMap<String, CachedStage<Box<dyn DiffusionModel>>>,
+    mgpu_diffusion_engines: BTreeMap<String, CachedStage<UniversalMultiGpuEngine>>,
+}
+
+impl DaemonState {
+    #[cfg(test)]
+    fn new(budget_gib: f64, qwen_tokenizer_override: Option<PathBuf>) -> Self {
+        Self::new_on_device(
+            0,
+            budget_gib,
+            qwen_tokenizer_override,
+            Arc::new(SharedArchiveRegistry::default()),
+        )
+    }
+
+    fn new_on_device(
+        device_ordinal: usize,
+        budget_gib: f64,
+        qwen_tokenizer_override: Option<PathBuf>,
+        shared_archives: Arc<SharedArchiveRegistry>,
+    ) -> Self {
+        let budget_bytes = (budget_gib * 1024.0 * 1024.0 * 1024.0).round() as usize;
+        Self {
+            device_ordinal,
+            started_at: Instant::now(),
+            budget_bytes,
+            soft_budget_bytes: budget_bytes,
+            baseline_context_vmm_bytes: 0,
+            qwen_tokenizer_override,
+            shared_archives,
+            lru_clock: 0,
+            lru_ticks: BTreeMap::new(),
+            backend: None,
+            clip_tok: None,
+            t5_tok: None,
+            minimax_tok: None,
+            clip_engines: BTreeMap::new(),
+            t5_engines: BTreeMap::new(),
+            qwen3vl_engines: BTreeMap::new(),
+            unet_engines: BTreeMap::new(),
+            flux_engines: BTreeMap::new(),
+            nextdit_engines: BTreeMap::new(),
+            qwen_image_engines: BTreeMap::new(),
+            wan_engines: BTreeMap::new(),
+            h3_engines: BTreeMap::new(),
+            vae2d_engines: BTreeMap::new(),
+            wan_vae_engines: BTreeMap::new(),
+            vision_engines: BTreeMap::new(),
+            h3_fun_control_engines: BTreeMap::new(),
+            h3_refined_text_cache: BTreeMap::new(),
+            unified_diffusion_engines: BTreeMap::new(),
+            mgpu_diffusion_engines: BTreeMap::new(),
+        }
+    }
+
+    fn ensure_backend(&mut self) -> Result<Arc<CudaBackend>> {
+        if let Some(ref be) = self.backend {
+            be.bind_thread();
+            return Ok(Arc::clone(be));
+        }
+        let be = CudaBackend::new_on_device(self.device_ordinal, self.budget_bytes)?;
+        be.bind_thread();
+        self.baseline_context_vmm_bytes = be.allocated_vram_bytes();
+        self.backend = Some(Arc::clone(&be));
+        Ok(be)
+    }
+
+    fn allocated_vmm_bytes(&self) -> usize {
+        self.backend
+            .as_ref()
+            .map(|b| b.allocated_vram_bytes())
+            .unwrap_or(0)
+    }
+
+    fn model_vmm_bytes(&self) -> usize {
+        self.allocated_vmm_bytes()
+            .saturating_sub(self.baseline_context_vmm_bytes)
+    }
+
+    fn ensure_clip_tokenizer(&mut self) -> Result<&ClipTokenizer> {
+        if self.clip_tok.is_none() {
+            self.clip_tok = Some(ClipTokenizer::auto_discover()?);
+        }
+        Ok(self.clip_tok.as_ref().unwrap())
+    }
+
+    fn ensure_t5_tokenizer(&mut self) -> Result<&T5FastTokenizer> {
+        if self.t5_tok.is_none() {
+            self.t5_tok = Some(T5FastTokenizer::auto_discover()?);
+        }
+        Ok(self.t5_tok.as_ref().unwrap())
+    }
+
+    fn ensure_minimax_tokenizer(&mut self) -> Result<&MiniMaxTokenizer> {
+        if self.minimax_tok.is_none() {
+            let candidates: Vec<PathBuf> = if let Some(ref p) = self.qwen_tokenizer_override {
+                vec![p.clone()]
+            } else {
+                let mut v = Vec::new();
+                if let Ok(td) = std::env::var("DK_TOKENIZER_DIR") {
+                    v.push(PathBuf::from(td).join("tokenizer.json"));
+                }
+                v.push(PathBuf::from("assets/tokenizer/tokenizer.json"));
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(dir) = exe.parent() {
+                        v.push(dir.join("assets/tokenizer/tokenizer.json"));
+                        v.push(dir.join("../assets/tokenizer/tokenizer.json"));
+                        v.push(dir.join("../../assets/tokenizer/tokenizer.json"));
+                    }
+                }
+                v
+            };
+            let found = candidates
+                .iter()
+                .find(|p| p.exists())
+                .with_context(|| {
+                    format!(
+                        "Could not locate Qwen3-VL tokenizer.json (searched {:?})",
+                        candidates
+                    )
+                })?;
+            self.minimax_tok = Some(MiniMaxTokenizer::from_file(found)?);
+        }
+        Ok(self.minimax_tok.as_ref().unwrap())
+    }
+
+    /// Unconditionally parks every resident stage except `(keep_kind, keep_digest)` to 2 MiB hugepage host RAM.
+    fn force_park_other_stages(&mut self, keep_kind: &str, keep_digest: &str) -> Result<usize> {
+        let mut freed = 0usize;
+        for (d, s) in self.clip_engines.iter_mut() {
+            if !(keep_kind == "clip" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.t5_engines.iter_mut() {
+            if !(keep_kind == "t5" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.qwen3vl_engines.iter_mut() {
+            if !(keep_kind == "qwen3_vl" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.unet_engines.iter_mut() {
+            if !(keep_kind == "unet" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.flux_engines.iter_mut() {
+            if !(keep_kind == "flux" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.nextdit_engines.iter_mut() {
+            if !(keep_kind == "nextdit" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.qwen_image_engines.iter_mut() {
+            if !(keep_kind == "qwen_image" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.wan_engines.iter_mut() {
+            if !(keep_kind == "wan" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.h3_engines.iter_mut() {
+            if !(keep_kind == "minimax_h3" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.vae2d_engines.iter_mut() {
+            if !(keep_kind == "vae_2d" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.wan_vae_engines.iter_mut() {
+            if !(keep_kind == "wan_vae" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.vision_engines.iter_mut() {
+            if !(keep_kind == "vision" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (_, s) in self.h3_fun_control_engines.iter_mut() {
+            if keep_kind != "minimax_h3" && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.unified_diffusion_engines.iter_mut() {
+            if !(keep_kind == "unified_diffusion" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        Ok(freed)
+    }
+
+    fn is_stage_hot(&self, kind: &str, digest: &str) -> bool {
+        match kind {
+            "clip" => self.clip_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "t5" => self.t5_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "qwen3_vl" => self.qwen3vl_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "unet" => self.unet_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "flux" => self.flux_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "nextdit" => self.nextdit_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "qwen_image" => self.qwen_image_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "wan" => self.wan_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "minimax_h3" => self.h3_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "vae_2d" => self.vae2d_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "wan_vae" => self.wan_vae_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "vision" => self.vision_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "unified_diffusion" => self.unified_diffusion_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    fn list_hot_stages(&self) -> Vec<(String, String, u64)> {
+        let mut out = Vec::new();
+        let mut push_if_hot = |k: &str, d: &str, parked: bool| {
+            if !parked {
+                let tick = self
+                    .lru_ticks
+                    .get(&(k.to_string(), d.to_string()))
+                    .copied()
+                    .unwrap_or(0);
+                out.push((k.to_string(), d.to_string(), tick));
+            }
+        };
+        for (d, s) in &self.clip_engines { push_if_hot("clip", d, s.engine.is_parked()); }
+        for (d, s) in &self.t5_engines { push_if_hot("t5", d, s.engine.is_parked()); }
+        for (d, s) in &self.qwen3vl_engines { push_if_hot("qwen3_vl", d, s.engine.is_parked()); }
+        for (d, s) in &self.unet_engines { push_if_hot("unet", d, s.engine.is_parked()); }
+        for (d, s) in &self.flux_engines { push_if_hot("flux", d, s.engine.is_parked()); }
+        for (d, s) in &self.nextdit_engines { push_if_hot("nextdit", d, s.engine.is_parked()); }
+        for (d, s) in &self.qwen_image_engines { push_if_hot("qwen_image", d, s.engine.is_parked()); }
+        for (d, s) in &self.wan_engines { push_if_hot("wan", d, s.engine.is_parked()); }
+        for (d, s) in &self.h3_engines { push_if_hot("minimax_h3", d, s.engine.is_parked()); }
+        for (d, s) in &self.vae2d_engines { push_if_hot("vae_2d", d, s.engine.is_parked()); }
+        for (d, s) in &self.wan_vae_engines { push_if_hot("wan_vae", d, s.engine.is_parked()); }
+        for (d, s) in &self.vision_engines { push_if_hot("vision", d, s.engine.is_parked()); }
+        for (d, s) in &self.h3_fun_control_engines { push_if_hot("minimax_h3_fun_control", d, s.engine.is_parked()); }
+        for (d, s) in &self.unified_diffusion_engines { push_if_hot("unified_diffusion", d, s.engine.is_parked()); }
+        out.sort_by_key(|x| x.2);
+        out
+    }
+
+    fn park_single_stage(&mut self, kind: &str, digest: &str) -> Result<usize> {
+        match kind {
+            "clip" => if let Some(s) = self.clip_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "t5" => if let Some(s) = self.t5_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "qwen3_vl" => if let Some(s) = self.qwen3vl_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "unet" => if let Some(s) = self.unet_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "flux" => if let Some(s) = self.flux_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "nextdit" => if let Some(s) = self.nextdit_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "qwen_image" => if let Some(s) = self.qwen_image_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "wan" => if let Some(s) = self.wan_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "minimax_h3" => if let Some(s) = self.h3_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "vae_2d" => if let Some(s) = self.vae2d_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "wan_vae" => if let Some(s) = self.wan_vae_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "vision" => if let Some(s) = self.vision_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "minimax_h3_fun_control" => if let Some(s) = self.h3_fun_control_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "unified_diffusion" => if let Some(s) = self.unified_diffusion_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            _ => {}
+        }
+        Ok(0)
+    }
+
+    /// Budget-aware LRU VMM residency (`park_lru_until_fits`):
+    /// Keeps co-resident models mapped in VRAM simultaneously whenever they fit inside `soft_budget_bytes`
+    /// (`0.0 ms` multi-workflow model switching), parking ONLY the oldest LRU idle stages to 2 MiB hugepage
+    /// mirrors when free VMM headroom is needed!
+    fn park_other_stages(&mut self, keep_kind: &str, keep_digest: &str) -> Result<usize> {
+        if keep_kind.is_empty() {
+            return self.force_park_other_stages("", "");
+        }
+        self.park_lru_for_stage(keep_kind, keep_digest, None)
+    }
+
+    fn park_lru_for_stage(
+        &mut self,
+        keep_kind: &str,
+        keep_digest: &str,
+        ckpt_path_hint: Option<&Path>,
+    ) -> Result<usize> {
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        self.lru_ticks
+            .insert((keep_kind.to_string(), keep_digest.to_string()), self.lru_clock);
+
+        let already_hot = self.is_stage_hot(keep_kind, keep_digest);
+        let mut freed = 0usize;
+        if already_hot {
+            if self.allocated_vmm_bytes() <= self.soft_budget_bytes {
+                return Ok(0);
+            }
+            for (k, d, _) in self.list_hot_stages() {
+                if k == keep_kind && d == keep_digest {
+                    continue;
+                }
+                if self.allocated_vmm_bytes() <= self.soft_budget_bytes {
+                    break;
+                }
+                freed += self.park_single_stage(&k, &d)?;
+            }
+            return Ok(freed);
+        }
+
+        let est_file_bytes = ckpt_path_hint
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len() as usize)
+            .unwrap_or(4 << 30);
+        // Reserve estimated model weight + workspace headroom within `soft_budget_bytes`:
+        let needed = est_file_bytes
+            .saturating_add(DEFAULT_HEADROOM_BYTES * 3)
+            .min(self.soft_budget_bytes);
+        for (k, d, _) in self.list_hot_stages() {
+            if k == keep_kind && d == keep_digest {
+                continue;
+            }
+            if keep_kind == "minimax_h3" && k == "minimax_h3_fun_control" {
+                continue;
+            }
+            let free_soft = self
+                .soft_budget_bytes
+                .saturating_sub(self.allocated_vmm_bytes());
+            if free_soft >= needed {
+                break;
+            }
+            freed += self.park_single_stage(&k, &d)?;
+        }
+        Ok(freed)
+    }
+
+    /// Loads or resumes `unified_diffusion_engines[digest]` using `SharedArchiveRegistry` + budget-aware LRU
+    /// residency, with automatic fallback parking if activation scratch exceeds conservative file-size estimation.
+    fn ensure_unified_diffusion_loaded(
+        &mut self,
+        canon: &Path,
+        digest: &str,
+    ) -> Result<(bool, usize)> {
+        let be = self.ensure_backend()?;
+        let mut freed = self.park_lru_for_stage("unified_diffusion", digest, Some(canon))?;
+        let cache_hit = self.unified_diffusion_engines.contains_key(digest);
+        if !cache_hit {
+            let st_arc = self.shared_archives.open_or_get(canon, digest)?;
+            let model = match load_any_diffusion_model_from_archive(&be, &st_arc) {
+                Ok(m) => m,
+                Err(_first_err) => {
+                    let extra = self.force_park_other_stages("unified_diffusion", digest)?;
+                    if extra > 0 {
+                        freed += extra;
+                        load_any_diffusion_model_from_archive(&be, &st_arc)?
+                    } else {
+                        return Err(_first_err);
+                    }
+                }
+            };
+            self.unified_diffusion_engines.insert(
+                digest.to_string(),
+                CachedStage {
+                    path: canon.to_path_buf(),
+                    digest: digest.to_string(),
+                    engine: model,
+                },
+            );
+        } else if self
+            .unified_diffusion_engines
+            .get(digest)
+            .map(|s| s.engine.is_parked())
+            .unwrap_or(false)
+        {
+            let resume_res = self
+                .unified_diffusion_engines
+                .get_mut(digest)
+                .unwrap()
+                .engine
+                .resume_on_gpu(DEFAULT_HEADROOM_BYTES);
+            if let Err(first_err) = resume_res {
+                let extra = self.force_park_other_stages("unified_diffusion", digest)?;
+                if extra > 0 {
+                    freed += extra;
+                    self.unified_diffusion_engines
+                        .get_mut(digest)
+                        .unwrap()
+                        .engine
+                        .resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                } else {
+                    return Err(first_err);
+                }
+            }
+        }
+        Ok((cache_hit, freed))
+    }
+
+    fn park_all(&mut self) -> Result<usize> {
+        self.force_park_other_stages("", "")
+    }
+
+    fn set_soft_budget_bytes(&mut self, new_soft_bytes: usize) -> Result<usize> {
+        self.soft_budget_bytes = new_soft_bytes.min(self.budget_bytes).max(64 << 20);
+        let mut freed = 0usize;
+        for (k, d, _) in self.list_hot_stages() {
+            if self.allocated_vmm_bytes() <= self.soft_budget_bytes {
+                break;
+            }
+            freed += self.park_single_stage(&k, &d)?;
+        }
+        Ok(freed)
+    }
+
+    fn unload_matching(&mut self, filter_digest: Option<&str>) -> usize {
+        let Some(dig) = filter_digest else {
+            let count = self.cached_stage_count();
+            let _ = self.park_all();
+            self.evict_all();
+            self.lru_ticks.clear();
+            return count;
+        };
+        let mut removed = 0usize;
+        if self.clip_engines.remove(dig).is_some() { removed += 1; }
+        if self.t5_engines.remove(dig).is_some() { removed += 1; }
+        if self.qwen3vl_engines.remove(dig).is_some() { removed += 1; }
+        if self.unet_engines.remove(dig).is_some() { removed += 1; }
+        if self.flux_engines.remove(dig).is_some() { removed += 1; }
+        if self.nextdit_engines.remove(dig).is_some() { removed += 1; }
+        if self.qwen_image_engines.remove(dig).is_some() { removed += 1; }
+        if self.wan_engines.remove(dig).is_some() { removed += 1; }
+        if self.h3_engines.remove(dig).is_some() { removed += 1; }
+        if self.vae2d_engines.remove(dig).is_some() { removed += 1; }
+        if self.wan_vae_engines.remove(dig).is_some() { removed += 1; }
+        if self.vision_engines.remove(dig).is_some() { removed += 1; }
+        if self.h3_fun_control_engines.remove(dig).is_some() { removed += 1; }
+        if self.unified_diffusion_engines.remove(dig).is_some() { removed += 1; }
+        self.h3_refined_text_cache.retain(|(d, _), _| d != dig);
+        self.lru_ticks.retain(|(_, d), _| d != dig);
+        removed
+    }
+
+    fn cached_stage_count(&self) -> usize {
+        self.clip_engines.len()
+            + self.t5_engines.len()
+            + self.qwen3vl_engines.len()
+            + self.unet_engines.len()
+            + self.flux_engines.len()
+            + self.nextdit_engines.len()
+            + self.qwen_image_engines.len()
+            + self.wan_engines.len()
+            + self.h3_engines.len()
+            + self.vae2d_engines.len()
+            + self.wan_vae_engines.len()
+            + self.vision_engines.len()
+            + self.h3_fun_control_engines.len()
+            + self.unified_diffusion_engines.len()
+            + self.mgpu_diffusion_engines.len()
+    }
+
+    fn affinity_snapshot(&self) -> (BTreeSet<String>, BTreeSet<String>, usize) {
+        let mut hot = BTreeSet::new();
+        let mut parked = BTreeSet::new();
+        let mut record = |d: &String, is_p: bool| {
+            if is_p {
+                parked.insert(d.clone());
+            } else {
+                hot.insert(d.clone());
+            }
+        };
+        for (d, s) in &self.clip_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.t5_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.qwen3vl_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.unet_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.flux_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.nextdit_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.qwen_image_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.wan_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.h3_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.vae2d_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.wan_vae_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.vision_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.unified_diffusion_engines { record(d, s.engine.is_parked()); }
+        let free_soft = self
+            .soft_budget_bytes
+            .saturating_sub(self.allocated_vmm_bytes());
+        (hot, parked, free_soft)
+    }
+
+    fn evict_all(&mut self) {
+        self.clip_engines.clear();
+        self.t5_engines.clear();
+        self.qwen3vl_engines.clear();
+        self.unet_engines.clear();
+        self.flux_engines.clear();
+        self.nextdit_engines.clear();
+        self.qwen_image_engines.clear();
+        self.wan_engines.clear();
+        self.h3_engines.clear();
+        self.vae2d_engines.clear();
+        self.wan_vae_engines.clear();
+        self.vision_engines.clear();
+        self.h3_fun_control_engines.clear();
+        self.h3_refined_text_cache.clear();
+        self.unified_diffusion_engines.clear();
+        self.mgpu_diffusion_engines.clear();
+    }
+
+    fn status_json(&self) -> Value {
+        let mut stages = Vec::new();
+        let push_info =
+            |out: &mut Vec<Value>, kind: &str, digest: &str, path: &Path, is_parked: bool, extra: Value| {
+                out.push(json!({
+                    "kind": kind,
+                    "asset_digest": digest,
+                    "path": path.display().to_string(),
+                    "is_parked": is_parked,
+                    "meta": extra,
+                }));
+            };
+        for s in self.clip_engines.values() {
+            push_info(&mut stages, "clip", &s.digest, &s.path, s.engine.is_parked(), json!({}));
+        }
+        for s in self.t5_engines.values() {
+            push_info(&mut stages, "t5", &s.digest, &s.path, s.engine.is_parked(), json!({}));
+        }
+        let mut total_prefix_entries = 0usize;
+        for s in self.qwen3vl_engines.values() {
+            total_prefix_entries += s.prefixes.len();
+            push_info(
+                &mut stages,
+                "qwen3_vl",
+                &s.digest,
+                &s.path,
+                s.engine.is_parked(),
+                json!({ "cached_prefixes": s.prefixes.len() }),
+            );
+        }
+        for s in self.unet_engines.values() {
+            push_info(&mut stages, "unet", &s.digest, &s.path, s.engine.is_parked(), json!({}));
+        }
+        for s in self.flux_engines.values() {
+            push_info(&mut stages, "flux", &s.digest, &s.path, s.engine.is_parked(), json!({}));
+        }
+        for s in self.nextdit_engines.values() {
+            push_info(&mut stages, "nextdit", &s.digest, &s.path, s.engine.is_parked(), json!({}));
+        }
+        for s in self.qwen_image_engines.values() {
+            push_info(
+                &mut stages,
+                "qwen_image",
+                &s.digest,
+                &s.path,
+                s.engine.is_parked(),
+                json!({}),
+            );
+        }
+        for s in self.wan_engines.values() {
+            push_info(&mut stages, "wan", &s.digest, &s.path, s.engine.is_parked(), json!({}));
+        }
+        for s in self.h3_engines.values() {
+            push_info(
+                &mut stages,
+                "minimax_h3",
+                &s.digest,
+                &s.path,
+                s.engine.is_parked(),
+                json!({}),
+            );
+        }
+        for s in self.vae2d_engines.values() {
+            push_info(&mut stages, "vae_2d", &s.digest, &s.path, s.engine.is_parked(), json!({}));
+        }
+        for s in self.wan_vae_engines.values() {
+            push_info(&mut stages, "wan_vae", &s.digest, &s.path, s.engine.is_parked(), json!({}));
+        }
+        for s in self.vision_engines.values() {
+            push_info(
+                &mut stages,
+                "vision",
+                &s.digest,
+                &s.path,
+                s.engine.is_parked(),
+                json!({ "arch": s.engine.arch().as_str() }),
+            );
+        }
+        for s in self.h3_fun_control_engines.values() {
+            push_info(
+                &mut stages,
+                "minimax_h3_fun_control",
+                &s.digest,
+                &s.path,
+                s.engine.is_parked(),
+                json!({}),
+            );
+        }
+        for s in self.unified_diffusion_engines.values() {
+            push_info(
+                &mut stages,
+                "unified_diffusion",
+                &s.digest,
+                &s.path,
+                s.engine.is_parked(),
+                json!({ "family": s.engine.family_name() }),
+            );
+        }
+        for s in self.mgpu_diffusion_engines.values() {
+            push_info(
+                &mut stages,
+                "mgpu_diffusion",
+                &s.digest,
+                &s.path,
+                false,
+                json!({
+                    "family": s.engine.family_kind().as_str(),
+                    "world_size": s.engine.world_size(),
+                }),
+            );
+        }
+
+        let (cuda_init, alloc_vmm, peak_vmm, hw_delta, hw_free) = if let Some(ref be) = self.backend {
+            (
+                true,
+                be.allocated_vram_bytes(),
+                be.peak_vram_bytes(),
+                be.hardware_used_delta_bytes(),
+                be.free_hardware_vram_bytes(),
+            )
+        } else {
+            (false, 0, 0, 0, 0)
+        };
+
+        json!({
+            "ok": true,
+            "device_ordinal": self.device_ordinal,
+            "protocol_version": DKSV_VERSION,
+            "pid": std::process::id(),
+            "uptime_ms": self.started_at.elapsed().as_secs_f64() * 1000.0,
+            "cuda_initialized": cuda_init,
+            "budget_bytes": self.budget_bytes,
+            "soft_budget_bytes": self.soft_budget_bytes,
+            "baseline_context_vmm_bytes": self.baseline_context_vmm_bytes,
+            "allocated_vmm_bytes": alloc_vmm,
+            "model_allocated_vmm_bytes": self.model_vmm_bytes(),
+            "peak_vmm_bytes": peak_vmm,
+            "hardware_vram_delta_bytes": hw_delta,
+            "free_hardware_vram_bytes": hw_free,
+            "cached_stage_count": stages.len(),
+            "qwen3vl_prefix_cache_entries": total_prefix_entries,
+            "stages": stages,
+        })
+    }
+
+    fn handle_request(
+        &mut self,
+        req: &Value,
+        payload_bytes: &[u8],
+    ) -> Result<(Value, PayloadBuilder, bool)> {
+        let t_req = Instant::now();
+        let op = req
+            .get("op")
+            .and_then(|v| v.as_str())
+            .context("Missing 'op' string in DKSV request header")?;
+        let tensor_descs: Vec<WireTensorDesc> = match req.get("tensors") {
+            Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                .context("Invalid 'tensors' descriptor array in request header")?,
+            _ => Vec::new(),
+        };
+        let pview = PayloadView::new(&tensor_descs, payload_bytes)?;
+        let mut resp_payload = PayloadBuilder::new();
+
+        match op {
+            "ping" => {
+                let hdr = json!({
+                    "ok": true,
+                    "op": "ping",
+                    "protocol_version": DKSV_VERSION,
+                    "pid": std::process::id(),
+                    "uptime_ms": self.started_at.elapsed().as_secs_f64() * 1000.0,
+                    "cuda_initialized": self.backend.is_some(),
+                });
+                Ok((hdr, resp_payload, false))
+            }
+            "status" => Ok((self.status_json(), resp_payload, false)),
+            "park_all" => {
+                let freed = self.park_all()?;
+                let alloc = self
+                    .backend
+                    .as_ref()
+                    .map(|b| b.allocated_vram_bytes())
+                    .unwrap_or(0);
+                Ok((
+                    json!({
+                        "ok": true,
+                        "op": "park_all",
+                        "freed_vmm_bytes": freed,
+                        "allocated_vmm_bytes": alloc,
+                        "model_allocated_vmm_bytes": self.model_vmm_bytes(),
+                        "elapsed_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                    }),
+                    resp_payload,
+                    false,
+                ))
+            }
+            "evict" => {
+                let _ = self.park_all();
+                self.evict_all();
+                let alloc = self
+                    .backend
+                    .as_ref()
+                    .map(|b| b.allocated_vram_bytes())
+                    .unwrap_or(0);
+                Ok((
+                    json!({
+                        "ok": true,
+                        "op": "evict",
+                        "allocated_vmm_bytes": alloc,
+                        "elapsed_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                    }),
+                    resp_payload,
+                    false,
+                ))
+            }
+            "shutdown" => {
+                let _ = self.park_all();
+                self.evict_all();
+                Ok((
+                    json!({
+                        "ok": true,
+                        "op": "shutdown",
+                    }),
+                    resp_payload,
+                    true,
+                ))
+            }
+            "encode_text" => {
+                let hdr = self.handle_encode_text(req, &pview, &mut resp_payload, t_req)?;
+                Ok((hdr, resp_payload, false))
+            }
+            "encode_vision" => {
+                let hdr = self.handle_encode_vision(req, &pview, &mut resp_payload, t_req)?;
+                Ok((hdr, resp_payload, false))
+            }
+            "forward_diffusion" | "denoise_step" => {
+                let hdr = self.handle_forward_diffusion(req, &pview, &mut resp_payload, t_req)?;
+                Ok((hdr, resp_payload, false))
+            }
+            "diffusion_step" => {
+                let hdr = self.handle_diffusion_step(req, &pview, &mut resp_payload, t_req)?;
+                Ok((hdr, resp_payload, false))
+            }
+            "diffusion_sample" => {
+                let hdr = self.handle_diffusion_sample(req, &pview, &mut resp_payload, t_req)?;
+                Ok((hdr, resp_payload, false))
+            }
+            "vae_decode" => {
+                let hdr = self.handle_vae_decode(req, &pview, &mut resp_payload, t_req)?;
+                Ok((hdr, resp_payload, false))
+            }
+            "vae_encode" => {
+                let hdr = self.handle_vae_encode(req, &pview, &mut resp_payload, t_req)?;
+                Ok((hdr, resp_payload, false))
+            }
+            "pipeline_prompt_to_image" => {
+                let hdr =
+                    self.handle_pipeline_prompt_to_image(req, &pview, &mut resp_payload, t_req)?;
+                Ok((hdr, resp_payload, false))
+            }
+            other => bail!("Unknown DKSV daemon op '{other}'"),
+        }
+    }
+
+    fn resolve_ckpt(req: &Value, field: &str) -> Result<(PathBuf, String)> {
+        let raw = req
+            .get(field)
+            .and_then(|v| v.as_str())
+            .with_context(|| format!("Missing required '{field}' path in request header"))?;
+        let (canon, digest) = compute_asset_digest(Path::new(raw))?;
+        if let Some(exp) = req.get("expected_asset_digest").and_then(|v| v.as_str()) {
+            if !exp.is_empty() && exp != digest {
+                bail!(
+                    "Asset digest mismatch for '{}': expected {exp}, on-disk {digest}",
+                    canon.display()
+                );
+            }
+        }
+        Ok((canon, digest))
+    }
+
+    fn handle_encode_text(
+        &mut self,
+        req: &Value,
+        pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+    ) -> Result<Value> {
+        let kind = req
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("clip");
+        let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let be = self.ensure_backend()?;
+
+        match kind {
+            "clip" => {
+                let freed = self.park_other_stages("clip", &digest)?;
+                let cache_hit = self.clip_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = ClipTextEngine::load(&be, &canon)?;
+                    self.clip_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.clip_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+
+                let t_exec = Instant::now();
+                let out = if let Some((shape, ids)) = pview.optional_u32("token_ids")? {
+                    if shape.len() != 2 {
+                        bail!("CLIP token_ids expected 2D [B, S], got {:?}", shape);
+                    }
+                    let st = self.clip_engines.get_mut(&digest).unwrap();
+                    st.engine.encode_ids(&ids, shape[0], shape[1])?
+                } else {
+                    let prompt = req
+                        .get("prompt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let pad_with_eos = req
+                        .get("pad_with_eos")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let _ = self.ensure_clip_tokenizer()?;
+                    let tok = self.clip_tok.as_ref().unwrap();
+                    let st = self.clip_engines.get_mut(&digest).unwrap();
+                    st.engine.encode_prompt(tok, prompt, pad_with_eos)?
+                };
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                let b = out.batch_size;
+                let s = out.seq_len;
+                let d = out.hidden_size;
+                resp_payload.push_f32(
+                    "final_hidden",
+                    "comfy.CONDITIONING",
+                    vec![b, s, d],
+                    &out.final_hidden_f32,
+                );
+                resp_payload.push_f32(
+                    "penultimate_hidden",
+                    "comfy.CONDITIONING",
+                    vec![b, s, d],
+                    &out.penultimate_hidden_f32,
+                );
+                resp_payload.push_f32(
+                    "pooled",
+                    "comfy.CONDITIONING",
+                    vec![b, d],
+                    &out.pooled_f32,
+                );
+                if let Some(ref pp) = out.projected_pooled_f32 {
+                    let pd = pp.len() / b.max(1);
+                    resp_payload.push_f32(
+                        "projected_pooled",
+                        "comfy.CONDITIONING",
+                        vec![b, pd],
+                        pp,
+                    );
+                }
+                Ok(json!({
+                    "ok": true,
+                    "op": "encode_text",
+                    "kind": "clip",
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "t5" | "umt5" => {
+                let freed = self.park_other_stages("t5", &digest)?;
+                let cache_hit = self.t5_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = T5EncoderEngine::open(&be, &canon)?;
+                    self.t5_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.t5_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+
+                let t_exec = Instant::now();
+                let out = if let Some((shape, ids)) = pview.optional_u32("token_ids")? {
+                    if shape.len() != 2 {
+                        bail!("T5 token_ids expected 2D [B, S], got {:?}", shape);
+                    }
+                    let st = self.t5_engines.get_mut(&digest).unwrap();
+                    st.engine.encode_ids(&ids, shape[0], shape[1])?
+                } else {
+                    let prompt = req
+                        .get("prompt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let has_embedded_spiece = self
+                        .t5_engines
+                        .get(&digest)
+                        .unwrap()
+                        .engine
+                        .embedded_spiece()
+                        .is_some();
+                    let min_len = req
+                        .get("min_length")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize)
+                        .unwrap_or(if has_embedded_spiece { 512 } else { 256 });
+                    let ids: Vec<u32> = if has_embedded_spiece {
+                        let st = self.t5_engines.get(&digest).unwrap();
+                        let (w, _) = st
+                            .engine
+                            .embedded_spiece()
+                            .unwrap()
+                            .tokenize_comfy(prompt, min_len);
+                        w.into_iter().map(|(id, _)| id).collect()
+                    } else {
+                        let tok = self.ensure_t5_tokenizer()?;
+                        let (w, _) = tok.tokenize_comfy(prompt, min_len)?;
+                        w.into_iter().map(|(id, _)| id).collect()
+                    };
+                    let seq_len = ids.len();
+                    let st = self.t5_engines.get_mut(&digest).unwrap();
+                    st.engine.encode_ids(&ids, 1, seq_len)?
+                };
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32(
+                    "hidden_states",
+                    "comfy.CONDITIONING",
+                    vec![out.batch_size, out.seq_len, out.hidden_size],
+                    &out.hidden_states_f32,
+                );
+                Ok(json!({
+                    "ok": true,
+                    "op": "encode_text",
+                    "kind": kind,
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "qwen3_vl" => {
+                let freed = self.park_other_stages("qwen3_vl", &digest)?;
+                let cache_hit = self.qwen3vl_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = Qwen3VlEncoder::load(&be, &canon)?;
+                    self.qwen3vl_engines.insert(
+                        digest.clone(),
+                        CachedQwen3Vl {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                            prefixes: VecDeque::new(),
+                        },
+                    );
+                } else if let Some(st) = self.qwen3vl_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+
+                // Resolve token IDs + modality tags either from explicit payload tensors or prompt strings.
+                let (ids, tags, prefix_split_opt): (Vec<i64>, Vec<i64>, Option<usize>) =
+                    if let Some((_, p_ids)) = pview.optional_i64("token_ids")? {
+                        let p_tags = pview
+                            .optional_i64("modality_tags")?
+                            .map(|(_, t)| t)
+                            .unwrap_or_else(|| vec![0i64; p_ids.len()]);
+                        let split = req
+                            .get("prefix_token_len")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as usize);
+                        (p_ids, p_tags, split)
+                    } else if let Some(prefix_prompt) =
+                        req.get("prefix_prompt").and_then(|v| v.as_str())
+                    {
+                        let suffix_prompt = req
+                            .get("prompt")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let full_prompt = format!("{prefix_prompt}{suffix_prompt}");
+                        let tok = self.ensure_minimax_tokenizer()?;
+                        let (p_ids_only, _) = tok.encode_t2va(prefix_prompt)?;
+                        let (full_ids, full_tags) = tok.encode_t2va(&full_prompt)?;
+                        // Exact common token prefix length between prefix-only and full prompt
+                        let common = full_ids
+                            .iter()
+                            .zip(p_ids_only.iter())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        let split = if common > 0 && common < full_ids.len() {
+                            Some(common)
+                        } else {
+                            None
+                        };
+                        (full_ids, full_tags, split)
+                    } else {
+                        let prompt = req
+                            .get("prompt")
+                            .and_then(|v| v.as_str())
+                            .context("Qwen3-VL encode_text requires 'prompt' or 'token_ids'")?;
+                        let tok = self.ensure_minimax_tokenizer()?;
+                        let (full_ids, full_tags) = tok.encode_t2va(prompt)?;
+                        let split = req
+                            .get("prefix_token_len")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as usize);
+                        (full_ids, full_tags, split)
+                    };
+
+                let st = self.qwen3vl_engines.get_mut(&digest).unwrap();
+                let d_model = st.engine.arch().hidden_size;
+                let t_exec = Instant::now();
+                let mut prefix_cache_hit = false;
+                let mut prefix_cached_tokens = 0usize;
+
+                let hidden_states = if let Some(split_at) =
+                    prefix_split_opt.filter(|&k| k > 0 && k < ids.len())
+                {
+                    let pfx_ids = &ids[..split_at];
+                    let pfx_tags = &tags[..split_at];
+                    let sfx_ids = &ids[split_at..];
+                    let sfx_tags = &tags[split_at..];
+                    let h = hash_token_prefix(pfx_ids, pfx_tags);
+                    prefix_cached_tokens = split_at;
+
+                    if let Some(pos) = st.prefixes.iter().position(|e| {
+                        e.key_hash == h && e.prefix_ids == pfx_ids && e.prefix_tags == pfx_tags
+                    }) {
+                        prefix_cache_hit = true;
+                        let out = st
+                            .engine
+                            .encode_with_prefix(&st.prefixes[pos].cache, sfx_ids, sfx_tags)?;
+                        out.hidden_states
+                    } else {
+                        let cache = st.engine.cache_prefix(pfx_ids, pfx_tags)?;
+                        let out = st.engine.encode_with_prefix(&cache, sfx_ids, sfx_tags)?;
+                        if st.prefixes.len() >= MAX_PREFIX_CACHE_ENTRIES {
+                            st.prefixes.pop_front();
+                        }
+                        st.prefixes.push_back(PrefixKvEntry {
+                            key_hash: h,
+                            prefix_ids: pfx_ids.to_vec(),
+                            prefix_tags: pfx_tags.to_vec(),
+                            cache,
+                        });
+                        out.hidden_states
+                    }
+                } else {
+                    st.engine.encode(&ids, &tags)?.hidden_states
+                };
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                let seq_len = ids.len();
+                resp_payload.push_f32(
+                    "hidden_states",
+                    "comfy.CONDITIONING",
+                    vec![seq_len, d_model],
+                    &hidden_states,
+                );
+                resp_payload.push_i64("token_ids", "comfy.CONDITIONING", vec![seq_len], &ids);
+                resp_payload.push_i64(
+                    "modality_tags",
+                    "comfy.CONDITIONING",
+                    vec![seq_len],
+                    &tags,
+                );
+
+                Ok(json!({
+                    "ok": true,
+                    "op": "encode_text",
+                    "kind": "qwen3_vl",
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "prefix_cache_hit": prefix_cache_hit,
+                    "prefix_cached_tokens": prefix_cached_tokens,
+                    "seq_len": seq_len,
+                    "hidden_size": d_model,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            other => bail!("Unsupported encode_text kind '{other}'"),
+        }
+    }
+
+    fn handle_encode_vision(
+        &mut self,
+        req: &Value,
+        pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+    ) -> Result<Value> {
+        let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let be = self.ensure_backend()?;
+        let freed = self.park_other_stages("vision", &digest)?;
+        let cache_hit = self.vision_engines.contains_key(&digest);
+        if !cache_hit {
+            let eng = VisionEncoderEngine::load(&be, &canon)?;
+            self.vision_engines.insert(
+                digest.clone(),
+                CachedStage {
+                    path: canon.clone(),
+                    digest: digest.clone(),
+                    engine: eng,
+                },
+            );
+        } else if let Some(st) = self.vision_engines.get_mut(&digest) {
+            if st.engine.is_parked() {
+                st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+            }
+        }
+
+        let mut ipc_scope = CudaIpcScope::new(&be);
+        let crop_center = req
+            .get("crop_center")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let t_exec = Instant::now();
+        let (arch_str, out) = if let Some((pv_shape, pv_f32)) =
+            pview.optional_f32_or_ipc("pixel_values", Some((&be, &mut ipc_scope)))?
+        {
+            if pv_shape.len() != 4 || pv_shape[1] != 3 {
+                bail!(
+                    "encode_vision 'pixel_values' expected 4D [B, 3, H, W], got {:?}",
+                    pv_shape
+                );
+            }
+            let st = self.vision_engines.get_mut(&digest).unwrap();
+            let arch = st.engine.arch().as_str();
+            let res = st
+                .engine
+                .encode_preprocessed_nchw_f32(&pv_f32, pv_shape[0])?;
+            (arch, res)
+        } else {
+            let (im_shape, im_f32) =
+                pview.require_f32_or_ipc("image", Some((&be, &mut ipc_scope)))?;
+            if im_shape.len() != 4 {
+                bail!(
+                    "encode_vision 'image' expected 4D [B, H, W, C] or [B, C, H, W], got {:?}",
+                    im_shape
+                );
+            }
+            let (nhwc, b_i, h_i, w_i, c_i) =
+                if im_shape[1] <= 4 && im_shape[2] > 8 && im_shape[3] > 8 {
+                    let (b, c, h, w) = (im_shape[0], im_shape[1], im_shape[2], im_shape[3]);
+                    let hw = h * w;
+                    let mut tr = vec![0.0f32; im_f32.len()];
+                    for bi in 0..b {
+                        for p in 0..hw {
+                            for ci in 0..c {
+                                tr[(bi * hw + p) * c + ci] = im_f32[(bi * c + ci) * hw + p];
+                            }
+                        }
+                    }
+                    (tr, b, h, w, c)
+                } else {
+                    (im_f32, im_shape[0], im_shape[1], im_shape[2], im_shape[3])
+                };
+            let st = self.vision_engines.get_mut(&digest).unwrap();
+            let arch = st.engine.arch().as_str();
+            let res = st
+                .engine
+                .encode_rgb_nhwc_f32(&nhwc, b_i, h_i, w_i, c_i, crop_center)?;
+            (arch, res)
+        };
+        let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+        drop(ipc_scope);
+
+        let b = out.batch_size;
+        let s = out.seq_len;
+        let d = out.hidden_size;
+        resp_payload.push_f32(
+            "last_hidden_state",
+            "comfy.CLIP_VISION_OUTPUT",
+            vec![b, s, d],
+            &out.last_hidden_state,
+        );
+        resp_payload.push_f32(
+            "penultimate_hidden_states",
+            "comfy.CLIP_VISION_OUTPUT",
+            vec![b, s, d],
+            &out.penultimate_hidden_states,
+        );
+        let emb_dim = out.image_embeds.len() / b.max(1);
+        resp_payload.push_f32(
+            "image_embeds",
+            "comfy.CLIP_VISION_OUTPUT",
+            vec![b, emb_dim],
+            &out.image_embeds,
+        );
+        if let Some([ref low, ref mid, ref high]) = out.uso_hidden_states {
+            resp_payload.push_f32("uso_low", "comfy.CLIP_VISION_OUTPUT", vec![b, s, d], low);
+            resp_payload.push_f32("uso_mid", "comfy.CLIP_VISION_OUTPUT", vec![b, s, d], mid);
+            resp_payload.push_f32("uso_high", "comfy.CLIP_VISION_OUTPUT", vec![b, s, d], high);
+        }
+
+        Ok(json!({
+            "ok": true,
+            "op": "encode_vision",
+            "arch": arch_str,
+            "asset_digest": digest,
+            "engine_cache_hit": cache_hit,
+            "batch_size": b,
+            "seq_len": s,
+            "hidden_size": d,
+            "proj_dim": out.proj_dim,
+            "has_uso_layers": out.uso_hidden_states.is_some(),
+            "parked_other_bytes": freed,
+            "allocated_vmm_bytes": be.allocated_vram_bytes(),
+            "exec_ms": exec_ms,
+            "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+        }))
+    }
+
+    fn handle_forward_diffusion(
+        &mut self,
+        req: &Value,
+        pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+    ) -> Result<Value> {
+        let kind = req
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .context("Missing 'kind' in forward_diffusion request")?;
+        let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let be = self.ensure_backend()?;
+
+        match kind {
+            "unet" => {
+                let freed = self.park_other_stages("unet", &digest)?;
+                let cache_hit = self.unet_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = ConvUNetEngine::load(&be, &canon)?;
+                    self.unet_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.unet_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (x_shape, x) = pview.require_f32("x")?;
+                if x_shape.len() != 4 {
+                    bail!("UNet 'x' expected 4D [B, C, H, W], got {:?}", x_shape);
+                }
+                let (ctx_shape, ctx) = pview.require_f32("context")?;
+                if ctx_shape.len() != 3 {
+                    bail!("UNet 'context' expected 3D [B_ctx, S, D], got {:?}", ctx_shape);
+                }
+                let (_, ts) = pview.require_f32("timesteps")?;
+                let y_opt = pview.optional_f32("y")?.map(|(_, v)| v);
+                let t_exec = Instant::now();
+                let st = self.unet_engines.get_mut(&digest).unwrap();
+                let out = st.engine.forward_host_f32(
+                    &x,
+                    &ts,
+                    &ctx,
+                    ctx_shape[0],
+                    ctx_shape[1],
+                    y_opt.as_deref(),
+                    x_shape[0],
+                    x_shape[2],
+                    x_shape[3],
+                )?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32("output", "comfy.LATENT", x_shape, &out);
+                Ok(json!({
+                    "ok": true,
+                    "op": "forward_diffusion",
+                    "kind": "unet",
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "qwen_image" => {
+                let freed = self.park_other_stages("qwen_image", &digest)?;
+                let cache_hit = self.qwen_image_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = QwenImageEngine::load(&be, &canon)?;
+                    self.qwen_image_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.qwen_image_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (x_shape, x) = pview.require_f32("x")?;
+                if x_shape.len() != 4 {
+                    bail!("QwenImage 'x' expected 4D [B, C, H, W], got {:?}", x_shape);
+                }
+                let (ctx_shape, ctx) = pview.require_f32("context")?;
+                let s_txt = if ctx_shape.len() == 3 {
+                    ctx_shape[1]
+                } else {
+                    ctx_shape[0]
+                };
+                let (_, ts) = pview.require_f32("timesteps")?;
+                let t_exec = Instant::now();
+                let st = self.qwen_image_engines.get_mut(&digest).unwrap();
+                let out = st.engine.forward_host_f32(
+                    &x,
+                    &ts,
+                    &ctx,
+                    s_txt,
+                    x_shape[0],
+                    x_shape[2],
+                    x_shape[3],
+                )?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32("output", "comfy.LATENT", x_shape, &out);
+                Ok(json!({
+                    "ok": true,
+                    "op": "forward_diffusion",
+                    "kind": "qwen_image",
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "flux" => {
+                let freed = self.park_other_stages("flux", &digest)?;
+                let cache_hit = self.flux_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = FluxEngine::load(&be, &canon)?;
+                    self.flux_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.flux_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (x_shape, x) = pview.require_f32("x")?;
+                if x_shape.len() != 4 {
+                    bail!("Flux 'x' expected 4D [B, C, H, W], got {:?}", x_shape);
+                }
+                let (ctx_shape, ctx) = pview.require_f32("context")?;
+                let s_txt = if ctx_shape.len() == 3 {
+                    ctx_shape[1]
+                } else {
+                    ctx_shape[0]
+                };
+                let (_, ts) = pview.require_f32("timesteps")?;
+                let guidance = pview.optional_f32("guidance")?.map(|(_, g)| g);
+                let y_opt = pview.optional_f32("y")?.map(|(_, y)| y);
+
+                let stream = be.compute_stream();
+                let x_bf16: Vec<bf16> = x.iter().map(|&v| bf16::from_f32(v)).collect();
+                let ctx_bf16: Vec<bf16> = ctx.iter().map(|&v| bf16::from_f32(v)).collect();
+                let x_vmm = VmmAllocation::alloc(&be, x_bf16.len() * 2)?;
+                let ctx_vmm = VmmAllocation::alloc(&be, ctx_bf16.len() * 2)?;
+                let out_vmm = VmmAllocation::alloc(&be, x.len() * 4)?;
+                x_vmm.copy_from_host_async(0, bytemuck::cast_slice(&x_bf16), stream)?;
+                ctx_vmm.copy_from_host_async(0, bytemuck::cast_slice(&ctx_bf16), stream)?;
+                let y_vmm = if let Some(ref y) = y_opt {
+                    let y_bf16: Vec<bf16> = y.iter().map(|&v| bf16::from_f32(v)).collect();
+                    let buf = VmmAllocation::alloc(&be, y_bf16.len() * 2)?;
+                    buf.copy_from_host_async(0, bytemuck::cast_slice(&y_bf16), stream)?;
+                    Some(buf)
+                } else {
+                    None
+                };
+
+                let t_exec = Instant::now();
+                let st = self.flux_engines.get_mut(&digest).unwrap();
+                unsafe {
+                    st.engine.forward_device(
+                        x_vmm.as_ptr(),
+                        DType::BF16,
+                        &ts,
+                        ctx_vmm.as_ptr(),
+                        s_txt,
+                        y_vmm.as_ref().map(|b| b.as_ptr()).unwrap_or(std::ptr::null()),
+                        guidance.as_deref(),
+                        out_vmm.ptr_offset(0),
+                        DType::F32,
+                        x_shape[0],
+                        x_shape[2],
+                        x_shape[3],
+                    )?;
+                }
+                be.sync_compute()?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                let out = out_vmm.download_vec::<f32>(0, x.len())?;
+                resp_payload.push_f32("output", "comfy.LATENT", x_shape, &out);
+                Ok(json!({
+                    "ok": true,
+                    "op": "forward_diffusion",
+                    "kind": "flux",
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "nextdit" => {
+                let freed = self.park_other_stages("nextdit", &digest)?;
+                let cache_hit = self.nextdit_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = NextDiTEngine::load(&be, &canon)?;
+                    self.nextdit_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.nextdit_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (x_shape, x) = pview.require_f32("x")?;
+                if x_shape.len() != 4 {
+                    bail!("NextDiT 'x' expected 4D [B, C, H, W], got {:?}", x_shape);
+                }
+                let (ctx_shape, ctx) = pview.require_f32("context")?;
+                let (b_ctx, s_cap) = if ctx_shape.len() == 3 {
+                    (ctx_shape[0], ctx_shape[1])
+                } else {
+                    (1, ctx_shape[0])
+                };
+                let (_, ts) = pview.require_f32("timesteps")?;
+                let stream = be.compute_stream();
+                let x_bf16: Vec<bf16> = x.iter().map(|&v| bf16::from_f32(v)).collect();
+                let ctx_bf16: Vec<bf16> = ctx.iter().map(|&v| bf16::from_f32(v)).collect();
+                let x_vmm = VmmAllocation::alloc(&be, x_bf16.len() * 2)?;
+                let ctx_vmm = VmmAllocation::alloc(&be, ctx_bf16.len() * 2)?;
+                let out_vmm = VmmAllocation::alloc(&be, x.len() * 4)?;
+                x_vmm.copy_from_host_async(0, bytemuck::cast_slice(&x_bf16), stream)?;
+                ctx_vmm.copy_from_host_async(0, bytemuck::cast_slice(&ctx_bf16), stream)?;
+
+                let t_exec = Instant::now();
+                let st = self.nextdit_engines.get_mut(&digest).unwrap();
+                unsafe {
+                    st.engine.forward_device(
+                        x_vmm.as_ptr(),
+                        x_shape[0],
+                        x_shape[1],
+                        x_shape[2],
+                        x_shape[3],
+                        DType::BF16,
+                        &ts,
+                        ctx_vmm.as_ptr(),
+                        b_ctx,
+                        s_cap,
+                        out_vmm.ptr_offset(0),
+                        DType::F32,
+                    )?;
+                }
+                be.sync_compute()?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                let out = out_vmm.download_vec::<f32>(0, x.len())?;
+                resp_payload.push_f32("output", "comfy.LATENT", x_shape, &out);
+                Ok(json!({
+                    "ok": true,
+                    "op": "forward_diffusion",
+                    "kind": "nextdit",
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "wan" | "wan_vace" => {
+                let freed = self.park_other_stages("wan", &digest)?;
+                let cache_hit = self.wan_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = WanEngine::load(&be, &canon)?;
+                    self.wan_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.wan_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (x_shape, x) = pview.require_f32("x")?;
+                if x_shape.len() != 5 {
+                    bail!("Wan 'x' expected 5D [B, C, F, H, W], got {:?}", x_shape);
+                }
+                let (ctx_shape, ctx) = pview.require_f32("context")?;
+                let (b_ctx, s_txt) = if ctx_shape.len() == 3 {
+                    (ctx_shape[0], ctx_shape[1])
+                } else {
+                    (1, ctx_shape[0])
+                };
+                let (_, ts) = pview.require_f32("timesteps")?;
+                let t_exec = Instant::now();
+                let st = self.wan_engines.get_mut(&digest).unwrap();
+                let out_c = st.engine.out_dim();
+                let out = if let Some((_, vctx)) = pview.optional_f32("vace_context")? {
+                    let vscale = pview
+                        .optional_f32("vace_scale")?
+                        .map(|(_, s)| s)
+                        .unwrap_or_else(|| vec![1.0f32]);
+                    st.engine.forward_vace_host_f32(
+                        &x,
+                        &ts,
+                        &ctx,
+                        b_ctx,
+                        s_txt,
+                        &vctx,
+                        &vscale,
+                        x_shape[0],
+                        x_shape[2],
+                        x_shape[3],
+                        x_shape[4],
+                    )?
+                } else {
+                    st.engine.forward_host_f32(
+                        &x,
+                        &ts,
+                        &ctx,
+                        b_ctx,
+                        s_txt,
+                        x_shape[0],
+                        x_shape[2],
+                        x_shape[3],
+                        x_shape[4],
+                    )?
+                };
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32(
+                    "output",
+                    "comfy.LATENT.video",
+                    vec![x_shape[0], out_c, x_shape[2], x_shape[3], x_shape[4]],
+                    &out,
+                );
+                Ok(json!({
+                    "ok": true,
+                    "op": "forward_diffusion",
+                    "kind": kind,
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "minimax_h3" => {
+                // Multi-stream `comfy.LATENT.video` + `comfy.LATENT.audio` joint AV / Image DiT velocity evaluation!
+                let freed = self.park_other_stages("minimax_h3", &digest)?;
+                let attn_cfg = AttentionConfig {
+                    dense: DenseAttentionKind::FlashBf16,
+                    sol_sparse: None,
+                };
+                let (v_shape, video_x) = if let Some((d, b)) = pview.find_by_stream("comfy.LATENT.video") {
+                    (d.shape.clone(), decode_bytes_to_f32(d, b)?)
+                } else {
+                    pview.require_f32("video")?
+                };
+                if v_shape.len() != 4 || v_shape[0] != 24 {
+                    bail!(
+                        "MiniMax-H3 video stream expected 4D [24, vid_t, lat_h, lat_w], got {:?}",
+                        v_shape
+                    );
+                }
+                let (vid_t, lat_h, lat_w) = (v_shape[1], v_shape[2], v_shape[3]);
+                let (a_shape, audio_x) = if let Some((d, b)) = pview.find_by_stream("comfy.LATENT.audio") {
+                    (d.shape.clone(), decode_bytes_to_f32(d, b)?)
+                } else if let Some(pair) = pview.optional_f32("audio")? {
+                    pair
+                } else {
+                    (vec![32, 2, 0], Vec::new())
+                };
+                if !audio_x.is_empty() && (a_shape.len() != 3 || a_shape[0] != 32 || a_shape[1] != 2) {
+                    bail!(
+                        "MiniMax-H3 audio stream expected 3D [32, 2, aud_t], got {:?}",
+                        a_shape
+                    );
+                }
+                let aud_t = if a_shape.len() == 3 { a_shape[2] } else { 0 };
+                let (qh_shape, qwen_hidden) = pview.require_f32("qwen_hidden")?;
+                let text_len = qh_shape[0];
+                let tags = pview
+                    .optional_i64("modality_tags")?
+                    .map(|(_, t)| t)
+                    .unwrap_or_else(|| vec![0i64; text_len]);
+                let sigma = req
+                    .get("sigma")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.5) as f32;
+
+                let has_ctrl_req = req
+                    .get("control_slots")
+                    .and_then(|v| v.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false);
+                let h3_headroom = if has_ctrl_req {
+                    (2816 << 20).min(self.budget_bytes / 4)
+                } else {
+                    DEFAULT_HEADROOM_BYTES
+                };
+                let cache_hit = self.h3_engines.contains_key(&digest);
+                if !cache_hit {
+                    let est_s = text_len + vid_t * (lat_h / 2).max(1) * (lat_w / 2).max(1) + aud_t + 256;
+                    let eng = MiniMaxH3Model::load(
+                        &be,
+                        &canon,
+                        None,
+                        1.0,
+                        est_s.max(1024),
+                        (vid_t * lat_h * lat_w).max(aud_t * 2).max(1024),
+                        4,
+                        &attn_cfg,
+                        None,
+                        h3_headroom,
+                    )?;
+                    self.h3_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.h3_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(h3_headroom)?;
+                    }
+                }
+
+                let t_exec = Instant::now();
+                let mut h3_tables: Vec<ControlScheduleDeviceTable> = Vec::new();
+                if let Some(cs_val) = req.get("control_slots") {
+                    let mut ipc_scope = CudaIpcScope::new(&be);
+                    let parsed_slots =
+                        parse_control_slots_from_request(cs_val, pview, &be, &mut ipc_scope)?;
+                    let is_uncond = req
+                        .get("is_uncond")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let max_sigma = req
+                        .get("max_sigma")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32)
+                        .unwrap_or(1.0);
+                    let percent = req
+                        .get("step_percent")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| (v as f32).clamp(0.0, 1.0))
+                        .unwrap_or_else(|| (1.0 - sigma / max_sigma.max(1.0)).clamp(0.0, 1.0));
+
+                    for spec in parsed_slots {
+                        let ckpt_p = spec
+                            .ckpt_path
+                            .as_ref()
+                            .context("MiniMax-H3 Fun control_slot requires 'ckpt_path'")?;
+                        let hint = spec
+                            .hint_f32
+                            .as_ref()
+                            .context("MiniMax-H3 Fun control_slot requires 'hint' tensor")?;
+                        let (c_canon, c_dig) = compute_asset_digest(ckpt_p)?;
+                        if !self.h3_fun_control_engines.contains_key(&c_dig) {
+                            let avail = be
+                                .vram_budget_bytes()
+                                .saturating_sub(be.allocated_vram_bytes());
+                            let mut parked_h3_for_ctrl = false;
+                            if avail < (2688 << 20) {
+                                if let Some(hst) = self.h3_engines.get_mut(&digest) {
+                                    if !hst.engine.is_parked() {
+                                        hst.engine.park_to_host()?;
+                                        parked_h3_for_ctrl = true;
+                                    }
+                                }
+                            }
+                            let fc_eng = MiniMaxH3FunControlEngine::load(&be, &c_canon)?;
+                            self.h3_fun_control_engines.insert(
+                                c_dig.clone(),
+                                CachedStage {
+                                    path: c_canon,
+                                    digest: c_dig.clone(),
+                                    engine: fc_eng,
+                                },
+                            );
+                            if parked_h3_for_ctrl {
+                                if let Some(hst) = self.h3_engines.get_mut(&digest) {
+                                    hst.engine.resume_on_gpu(512 << 20)?;
+                                }
+                            }
+                        } else if let Some(cst) = self.h3_fun_control_engines.get_mut(&c_dig) {
+                            if cst.engine.is_parked() {
+                                let avail = be
+                                    .vram_budget_bytes()
+                                    .saturating_sub(be.allocated_vram_bytes());
+                                let mut parked_h3_for_ctrl = false;
+                                if avail < (2688 << 20) {
+                                    if let Some(hst) = self.h3_engines.get_mut(&digest) {
+                                        if !hst.engine.is_parked() {
+                                            hst.engine.park_to_host()?;
+                                            parked_h3_for_ctrl = true;
+                                        }
+                                    }
+                                }
+                                cst.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                                if parked_h3_for_ctrl {
+                                    if let Some(hst) = self.h3_engines.get_mut(&digest) {
+                                        hst.engine.resume_on_gpu(512 << 20)?;
+                                    }
+                                }
+                            }
+                        }
+                        let c_in = match spec.hint_shape.as_slice() {
+                            &[c, _, _, _] => c,
+                            &[1, c, _, _, _] => c,
+                            other => bail!(
+                                "MiniMax-H3 Fun control 'hint' expected [C, T, H, W] or [1, C, T, H, W], got {:?}",
+                                other
+                            ),
+                        };
+                        let cst = self.h3_fun_control_engines.get_mut(&c_dig).unwrap();
+                        let nb = cst.engine.num_blocks().max(1);
+                        let t_idx: Vec<usize> = (0..vid_t.max(1)).collect();
+                        let (lf2, bw, active) = if is_uncond {
+                            let (lf, bw, _) = spec.envelope.evaluate_step_grid(
+                                percent,
+                                2,
+                                vid_t.max(1),
+                                &t_idx,
+                                nb,
+                                None,
+                            );
+                            let sf = vid_t.max(1);
+                            let uc = lf[sf..2 * sf].to_vec();
+                            let nz = uc.iter().any(|&v| v.abs() > 1e-8)
+                                && bw.iter().any(|&v| v.abs() > 1e-8);
+                            (uc, bw, nz)
+                        } else {
+                            spec.envelope.evaluate_step_grid(
+                                percent,
+                                1,
+                                vid_t.max(1),
+                                &t_idx,
+                                nb,
+                                None,
+                            )
+                        };
+                        if active {
+                            cst.engine.prepare_control_latent_host_f32(
+                                hint,
+                                c_in,
+                                vid_t,
+                                lat_h,
+                                lat_w,
+                            )?;
+                            cst.engine.set_active_lane_idx(0);
+                            let mut tbl = ControlScheduleDeviceTable::new(&be, 64 << 10)?;
+                            tbl.set_host_b_lanes(1);
+                            tbl.upload(&lf2, &bw, spec.envelope.weight_mask.as_ref())?;
+                            h3_tables.push(tbl);
+                        }
+                    }
+                }
+
+                let st = self.h3_engines.get_mut(&digest).unwrap();
+                st.engine.clear_control_hooks();
+                if !h3_tables.is_empty() {
+                    let mut hooks: Vec<*mut dyn MiniMaxH3ControlHook> = Vec::new();
+                    let mut ti = 0usize;
+                    if let Some(cs_val) = req.get("control_slots").and_then(|v| v.as_array()) {
+                        for item in cs_val {
+                            if let Some(cp) = item.get("ckpt_path").and_then(|v| v.as_str()) {
+                                let (_, c_dig) = compute_asset_digest(Path::new(cp))?;
+                                if let Some(cst) = self.h3_fun_control_engines.get_mut(&c_dig) {
+                                    if ti < h3_tables.len() {
+                                        unsafe {
+                                            cst.engine.set_schedule_table(
+                                                &h3_tables[ti] as *const ControlScheduleDeviceTable,
+                                            );
+                                        }
+                                        hooks.push(&mut cst.engine as *mut dyn MiniMaxH3ControlHook);
+                                        ti += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    unsafe {
+                        st.engine.set_control_hooks(hooks);
+                    }
+                }
+
+                let qwen_fp = {
+                    let mut h = 0xcbf29ce484222325u64 ^ (qwen_hidden.len() as u64);
+                    for &v in &qwen_hidden {
+                        for b in v.to_bits().to_le_bytes() {
+                            h ^= b as u64;
+                            h = h.wrapping_mul(0x100000001b3);
+                        }
+                    }
+                    h
+                };
+                let cache_key = (digest.clone(), qwen_fp);
+                let refined_bf16 = if let Some(cached) = self.h3_refined_text_cache.get(&cache_key) {
+                    cached.clone()
+                } else {
+                    let r = st.engine.refine_text_embeds_park_aware(&qwen_hidden, text_len)?;
+                    if self.h3_refined_text_cache.len() >= 16 {
+                        self.h3_refined_text_cache.clear();
+                    }
+                    self.h3_refined_text_cache.insert(cache_key, r.clone());
+                    r
+                };
+                let st = self.h3_engines.get_mut(&digest).unwrap();
+                let cond = H3Conditioning::default();
+                let fwd_res = st.engine.forward_raw_velocity(
+                    &refined_bf16,
+                    &tags,
+                    &video_x,
+                    &audio_x,
+                    vid_t,
+                    lat_h,
+                    lat_w,
+                    aud_t,
+                    sigma,
+                    &cond,
+                    &attn_cfg,
+                );
+                st.engine.clear_control_hooks();
+                drop(h3_tables);
+                let (vel_v, vel_a) = fwd_res?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32("velocity_video", "comfy.LATENT.video", v_shape, &vel_v);
+                if aud_t > 0 && !vel_a.is_empty() {
+                    resp_payload.push_f32(
+                        "velocity_audio",
+                        "comfy.LATENT.audio",
+                        vec![32, 2, aud_t],
+                        &vel_a,
+                    );
+                }
+                Ok(json!({
+                    "ok": true,
+                    "op": "forward_diffusion",
+                    "kind": "minimax_h3",
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "is_image_model": st.engine.is_image_model(),
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "auto" | "unified" => {
+                self.handle_diffusion_step(req, pview, resp_payload, t_req)
+            }
+            other => bail!("Unsupported forward_diffusion kind '{other}'"),
+        }
+    }
+
+    /// Model-agnostic single-step diffusion / flow-matching evaluator (`op = "diffusion_step"`).
+    ///
+    /// Auto-detects any supported checkpoint family (`Flux.1`, `Flux.2`, `Chroma`, `NextDiT`,
+    /// `Qwen-Image`, `Wan 2.1/2.2/VACE`, `ConvUNet`) and quantization/archive format (`.safetensors`,
+    /// `.ckpt`, `.pt`, `.pth`, `.gguf`, `BF16`, `FP16`, `FP8`, `FP8+SVD`, `MXFP8`, `NVFP4`, `INT8`,
+    /// `GGUF Q4/Q5/Q6/Q8`, and heterogeneous `MixedSiblings`), with zero-copy `CUDA IPC` support
+    /// on both input `x` and preallocated `"ipc_output"`.
+    fn handle_diffusion_step(
+        &mut self,
+        req: &Value,
+        pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+    ) -> Result<Value> {
+        let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let be = self.ensure_backend()?;
+        let (cache_hit, freed) = self.ensure_unified_diffusion_loaded(&canon, &digest)?;
+
+        let mut ipc_scope = CudaIpcScope::new(&be);
+        let mut cond = build_diffusion_cond_from_view(
+            req,
+            pview,
+            &be,
+            &mut ipc_scope,
+            "context",
+            "pooled",
+        )?
+        .context("Missing required 'context' conditioning tensor in diffusion_step")?;
+        if req
+            .get("is_uncond")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            cond.is_uncond_lane = true;
+        }
+
+        let x_desc = pview
+            .find_desc("x")
+            .context("Missing required 'x' latent tensor in diffusion_step")?;
+        let input_was_5d = x_desc.shape.len() == 5;
+        let shape = DiffusionTensorShape::from_dims(&x_desc.shape)?;
+
+        let explicit_ts: Option<Vec<f32>> = if let Some((_, ts_vec)) =
+            pview.optional_f32_or_ipc("timesteps", Some((&be, &mut ipc_scope)))?
+        {
+            Some(ts_vec)
+        } else if let Some(arr) = req.get("timesteps").and_then(|v| v.as_array()) {
+            let mut v = Vec::with_capacity(arr.len());
+            for item in arr {
+                v.push(
+                    item.as_f64()
+                        .context("Non-numeric entry in header 'timesteps'")?
+                        as f32,
+                );
+            }
+            Some(v)
+        } else {
+            None
+        };
+
+        let tile_off = (
+            req.get("tile_y_patch_offset")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32,
+            req.get("tile_x_patch_offset")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32,
+        );
+        let full_hw = match (
+            req.get("full_latent_h").and_then(|v| v.as_u64()),
+            req.get("full_latent_w").and_then(|v| v.as_u64()),
+        ) {
+            (Some(fh), Some(fw)) => Some((fh as usize, fw as usize)),
+            _ => None,
+        };
+
+        let st = self.unified_diffusion_engines.get_mut(&digest).unwrap();
+        if req
+            .get("clear_adapter_hooks")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            st.engine.clear_adapter_hooks();
+        }
+        if let Some(hooks_val) = req.get("adapter_hooks") {
+            let hooks = parse_adapter_hooks_json(hooks_val)?;
+            if hooks.is_empty() {
+                st.engine.clear_adapter_hooks();
+            } else {
+                st.engine.attach_adapter_hooks(hooks)?;
+            }
+        }
+        if let Some(wl_val) = req.get("window_layers") {
+            let layers = parse_window_layers_json(wl_val)?;
+            if layers.is_empty() {
+                st.engine.clear_window_plan();
+            } else {
+                st.engine.set_window_plan_layers(layers);
+            }
+        }
+        if req
+            .get("clear_control_slots")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            st.engine.clear_control_slots();
+        }
+        if let Some(cs_val) = req.get("control_slots") {
+            let slots = parse_control_slots_from_request(cs_val, pview, &be, &mut ipc_scope)?;
+            if slots.is_empty() {
+                st.engine.clear_control_slots();
+            } else {
+                st.engine.attach_control_slots(slots)?;
+            }
+        }
+
+        let family = st.engine.family_kind();
+        let out_c = st.engine.out_channels();
+        let out_shape = DiffusionTensorShape { c: out_c, ..shape };
+        let out_elems = out_shape.numel();
+
+        let sigma_opt = req.get("sigma").and_then(|v| v.as_f64()).map(|v| v as f32);
+        let max_sigma = req
+            .get("max_sigma")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .or(sigma_opt)
+            .unwrap_or(1.0);
+        let step_percent_opt = req
+            .get("step_percent")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32);
+        let total_frames_opt = req
+            .get("total_frames")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        if let Some(sig) = sigma_opt {
+            let _ = st
+                .engine
+                .update_hook_step_scales(sig, max_sigma, shape.b.max(1), None)?;
+        }
+        st.engine.update_control_step(
+            sigma_opt.unwrap_or(1.0),
+            max_sigma,
+            step_percent_opt,
+            total_frames_opt.or(Some(shape.f.max(1))),
+            None,
+            (0.0, 1.0),
+            (0.0, 1.0),
+        )?;
+
+        let (timesteps, unet_cin_scale): (Vec<f32>, Option<f32>) = if let Some(ts) = explicit_ts {
+            (ts, None)
+        } else {
+            let sig = sigma_opt.unwrap_or(1.0);
+            match family {
+                DiffusionFamilyKind::ConvUNet => {
+                    let t = dinkster_models::unified::discrete_eps_sigma_to_timestep(sig);
+                    let c_in = 1.0f32 / (sig * sig + 1.0).sqrt();
+                    (vec![t; (shape.b * shape.f).max(1)], Some(c_in))
+                }
+                DiffusionFamilyKind::Wan => {
+                    let t = if sig <= 1.0001 { sig * 1000.0 } else { sig };
+                    (vec![t; shape.b.max(1)], None)
+                }
+                _ => (vec![sig; shape.b.max(1)], None),
+            }
+        };
+
+        let mut tmp_in_vmm: Option<VmmAllocation> = None;
+        let mut zero_copy_in = false;
+        let (x_ptr, x_dtype) = if x_desc.cuda_ipc_handle_hex.is_some() && unet_cin_scale.is_none() {
+            let hex = x_desc.cuda_ipc_handle_hex.as_ref().unwrap();
+            let ptr = ipc_scope.open_hex_offset_ptr(hex, x_desc.ipc_offset_bytes)?;
+            zero_copy_in = true;
+            (ptr as *const std::ffi::c_void, wire_dtype_to_hal(&x_desc.dtype)?)
+        } else {
+            let (_, mut x_f32) = pview.require_f32_or_ipc("x", Some((&be, &mut ipc_scope)))?;
+            if let Some(c_in) = unet_cin_scale {
+                for v in &mut x_f32 {
+                    *v *= c_in;
+                }
+            }
+            let vmm = VmmAllocation::alloc(&be, (x_f32.len() * 4).max(256))?;
+            vmm.copy_from_host_async(0, bytemuck::cast_slice(&x_f32), be.compute_stream())?;
+            let ptr = vmm.as_ptr();
+            tmp_in_vmm = Some(vmm);
+            (ptr, DType::F32)
+        };
+
+        let ipc_out_desc = pview
+            .find_desc("ipc_output")
+            .filter(|d| d.cuda_ipc_handle_hex.is_some());
+        let mut zero_copy_out = false;
+        let t_exec = Instant::now();
+        if let Some(odesc) = ipc_out_desc {
+            let expected_out: usize = odesc.shape.iter().copied().product();
+            if expected_out != out_elems {
+                bail!(
+                    "ipc_output shape {:?} ({expected_out} elems) != model output shape {:?} ({out_elems} elems)",
+                    odesc.shape,
+                    out_shape.to_vec_dims(!input_was_5d)
+                );
+            }
+            let out_dtype = wire_dtype_to_hal(&odesc.dtype)?;
+            let out_ptr = ipc_scope.open_hex_offset_ptr(
+                odesc.cuda_ipc_handle_hex.as_ref().unwrap(),
+                odesc.ipc_offset_bytes,
+            )?;
+            unsafe {
+                st.engine.forward_raw_device(
+                    x_ptr,
+                    x_dtype,
+                    shape,
+                    &timesteps,
+                    &cond,
+                    tile_off,
+                    full_hw,
+                    out_ptr,
+                    out_dtype,
+                )?;
+            }
+            be.sync_compute()?;
+            zero_copy_out = true;
+        } else {
+            let out_vmm = VmmAllocation::alloc(&be, (out_elems * 4).max(256))?;
+            unsafe {
+                st.engine.forward_raw_device(
+                    x_ptr,
+                    x_dtype,
+                    shape,
+                    &timesteps,
+                    &cond,
+                    tile_off,
+                    full_hw,
+                    out_vmm.ptr_offset(0),
+                    DType::F32,
+                )?;
+            }
+            be.sync_compute()?;
+            let out_f32 = out_vmm.download_vec::<f32>(0, out_elems)?;
+            let stream_tag = if family.is_video_3d() || input_was_5d {
+                "comfy.LATENT.video"
+            } else {
+                "comfy.LATENT"
+            };
+            resp_payload.push_f32(
+                "output",
+                stream_tag,
+                out_shape.to_vec_dims(!input_was_5d),
+                &out_f32,
+            );
+        }
+        let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+        let unique_ipc = ipc_scope.unique_open_handles();
+        drop(tmp_in_vmm);
+        drop(ipc_scope);
+
+        Ok(json!({
+            "ok": true,
+            "op": "diffusion_step",
+            "family": family.as_str(),
+            "asset_digest": digest,
+            "engine_cache_hit": cache_hit,
+            "zero_copy_cuda_ipc_in": zero_copy_in,
+            "zero_copy_cuda_ipc_out": zero_copy_out,
+            "unique_ipc_handles_opened": unique_ipc,
+            "output_shape": out_shape.to_vec_dims(!input_was_5d),
+            "parked_other_bytes": freed,
+            "allocated_vmm_bytes": be.allocated_vram_bytes(),
+            "exec_ms": exec_ms,
+            "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+        }))
+    }
+
+    /// Model-agnostic multi-step sampling (`op = "diffusion_sample"`) across 1 GPU (`CFGGuider`)
+    /// or `2..=8` GPUs (`UniversalMultiGpuEngine` / `DaemonCluster` gang scheduler in `auto`, `guidance`, or `window` mode).
+    fn handle_diffusion_sample(
+        &mut self,
+        req: &Value,
+        pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+    ) -> Result<Value> {
+        self.handle_diffusion_sample_with_hooks(req, pview, resp_payload, t_req, None, None)
+    }
+
+    fn handle_diffusion_sample_with_hooks(
+        &mut self,
+        req: &Value,
+        pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+        cancel_flag: Option<&AtomicBool>,
+        progress_cb: Option<&(dyn Fn(SamplerProgressEvent) -> Result<()> + Send + Sync)>,
+    ) -> Result<Value> {
+        let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let be = self.ensure_backend()?;
+        let mut ipc_scope = CudaIpcScope::new(&be);
+
+        let pos_cond = build_diffusion_cond_from_view(
+            req,
+            pview,
+            &be,
+            &mut ipc_scope,
+            "context",
+            "pooled",
+        )?
+        .context("Missing required 'context' conditioning tensor in diffusion_sample")?;
+        let neg_cond = build_diffusion_cond_from_view(
+            req,
+            pview,
+            &be,
+            &mut ipc_scope,
+            "neg_context",
+            "neg_pooled",
+        )?;
+
+        let x_name = if pview.find_desc("x").is_some() {
+            "x"
+        } else {
+            "latent"
+        };
+        let (x_dims, init_x) = pview.require_f32_or_ipc(x_name, Some((&be, &mut ipc_scope)))?;
+        let input_was_5d = x_dims.len() == 5;
+        let shape = DiffusionTensorShape::from_dims(&x_dims)?;
+
+        let (aud_shape_opt, init_aud) = if pview.find_desc("audio_x").is_some() {
+            let (sh, vec) = pview.require_f32_or_ipc("audio_x", Some((&be, &mut ipc_scope)))?;
+            (Some(sh), vec)
+        } else if pview.find_desc("audio_latent").is_some() {
+            let (sh, vec) =
+                pview.require_f32_or_ipc("audio_latent", Some((&be, &mut ipc_scope)))?;
+            (Some(sh), vec)
+        } else {
+            (None, Vec::new())
+        };
+        let aud_t = parse_secondary_aud_t(req, aud_shape_opt.as_deref());
+
+        let sigmas = resolve_request_sigmas(req, pview, &be, &mut ipc_scope)?;
+        let sampler_str = req
+            .get("sampler")
+            .and_then(|v| v.as_str())
+            .unwrap_or("euler");
+        let sampler = parse_sampler_kind_str(sampler_str)?;
+        let cfg_scale = req
+            .get("cfg")
+            .or_else(|| req.get("cfg_scale"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0) as f32;
+        let window_layers = if let Some(wl) = req.get("window_layers") {
+            parse_window_layers_json(wl)?
+        } else {
+            Vec::new()
+        };
+
+        let sde_opt = parse_request_sde_options(req, sampler_str);
+        let dm_opt = pview
+            .optional_f32_or_ipc("denoise_mask", Some((&be, &mut ipc_scope)))?
+            .map(|(_, v)| v);
+        let adm_opt = pview
+            .optional_f32_or_ipc("audio_denoise_mask", Some((&be, &mut ipc_scope)))?
+            .map(|(_, v)| v);
+        let orig_clean_opt = pview
+            .optional_f32_or_ipc("orig_clean_latent", Some((&be, &mut ipc_scope)))?
+            .map(|(_, v)| v);
+        let diff_softness = req
+            .get("differential_diffusion_softness")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32);
+
+        let parsed_control_slots = if let Some(cs_val) = req.get("control_slots") {
+            Some(parse_control_slots_from_request(
+                cs_val,
+                pview,
+                &be,
+                &mut ipc_scope,
+            )?)
+        } else {
+            None
+        };
+        let clear_cs = req
+            .get("clear_control_slots")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let persist_attachments = req
+            .get("persist_attachments")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let had_req_hooks = req.get("adapter_hooks").is_some();
+        let had_req_slots = parsed_control_slots.is_some();
+
+        let t_exec = Instant::now();
+        let (hit, freed) = self.ensure_unified_diffusion_loaded(&canon, &digest)?;
+        let st = self.unified_diffusion_engines.get_mut(&digest).unwrap();
+        if let Some(hooks_val) = req.get("adapter_hooks") {
+            let hooks = parse_adapter_hooks_json(hooks_val)?;
+            if hooks.is_empty() {
+                st.engine.clear_adapter_hooks();
+            } else {
+                st.engine.attach_adapter_hooks(hooks)?;
+            }
+        }
+        if clear_cs {
+            st.engine.clear_control_slots();
+        }
+        if let Some(slots) = parsed_control_slots {
+            if slots.is_empty() {
+                st.engine.clear_control_slots();
+            } else {
+                st.engine.attach_control_slots(slots)?;
+            }
+        }
+        let fam = st.engine.family_kind();
+        let oc = st.engine.out_channels();
+        let diff_cfg = (diff_softness.is_some() || orig_clean_opt.is_some()).then(|| {
+            DifferentialDiffusionConfig {
+                softness: diff_softness.unwrap_or(0.0),
+                orig_clean_primary: orig_clean_opt.as_deref(),
+                orig_clean_secondary: None,
+            }
+        });
+        let guider = CFGGuider {
+            cfg_scale,
+            sampler,
+            denoise_mask: dm_opt.as_deref(),
+            secondary_denoise_mask: adm_opt.as_deref(),
+            sde: sde_opt,
+            differential_diffusion: diff_cfg,
+            cancel_flag,
+            progress_cb,
+            ..Default::default()
+        };
+        let sample_outcome = sample_diffusion_model_dual_f32(
+            st.engine.as_mut(),
+            &guider,
+            init_x,
+            init_aud,
+            shape,
+            aud_t,
+            &sigmas,
+            &pos_cond,
+            neg_cond.as_ref(),
+            &window_layers,
+        );
+        if !persist_attachments {
+            if had_req_hooks {
+                st.engine.clear_adapter_hooks();
+            }
+            if had_req_slots {
+                st.engine.clear_control_slots();
+            }
+        }
+        let sample_res = sample_outcome?;
+        let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+
+        let out_shape = DiffusionTensorShape { c: oc, ..shape };
+        let out_dims = out_shape.to_vec_dims(!input_was_5d);
+        let mut zero_copy_out = false;
+        if let Some(odesc) = pview
+            .find_desc("ipc_output")
+            .filter(|d| d.cuda_ipc_handle_hex.is_some())
+        {
+            let raw_out = encode_f32_to_wire_bytes(&sample_res.final_video_latent, &odesc.dtype)?;
+            let out_ptr = ipc_scope.open_hex_offset_ptr(
+                odesc.cuda_ipc_handle_hex.as_ref().unwrap(),
+                odesc.ipc_offset_bytes,
+            )?;
+            unsafe {
+                be.h2d_copy_sync(out_ptr, &raw_out)?;
+            }
+            zero_copy_out = true;
+        } else {
+            let stream_tag = if fam.is_video_3d() || input_was_5d {
+                "comfy.LATENT.video"
+            } else {
+                "comfy.LATENT"
+            };
+            resp_payload.push_f32(
+                "latent",
+                stream_tag,
+                out_dims.clone(),
+                &sample_res.final_video_latent,
+            );
+        }
+        if !sample_res.final_audio_latent.is_empty() {
+            let out_aud_shape = aud_shape_opt.unwrap_or_else(|| {
+                if fam == DiffusionFamilyKind::MiniMaxH3 {
+                    vec![1, 32, 2, aud_t.max(1)]
+                } else {
+                    vec![1, 8, aud_t.max(1), 16]
+                }
+            });
+            resp_payload.push_f32(
+                "audio_latent",
+                "comfy.LATENT.audio",
+                out_aud_shape,
+                &sample_res.final_audio_latent,
+            );
+        }
+        drop(ipc_scope);
+
+        Ok(json!({
+            "ok": true,
+            "op": "diffusion_sample",
+            "family": fam.as_str(),
+            "asset_digest": digest,
+            "device_ordinal": self.device_ordinal,
+            "devices_used": [self.device_ordinal],
+            "num_gpus": 1,
+            "steps": sigmas.len().saturating_sub(1),
+            "engine_cache_hit": hit,
+            "zero_copy_cuda_ipc_out": zero_copy_out,
+            "output_shape": out_dims,
+            "parked_other_bytes": freed,
+            "allocated_vmm_bytes": be.allocated_vram_bytes(),
+            "exec_ms": exec_ms,
+            "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+        }))
+    }
+
+    fn handle_vae_decode(
+        &mut self,
+        req: &Value,
+        pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+    ) -> Result<Value> {
+        let kind = req
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("vae_2d");
+        let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let be = self.ensure_backend()?;
+
+        match kind {
+            "vae_2d" => {
+                let freed = self.park_other_stages("vae_2d", &digest)?;
+                let cache_hit = self.vae2d_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = AutoencoderKlEngine::load(&be, &canon)?;
+                    self.vae2d_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.vae2d_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (z_shape, z) = pview.require_f32("latent")?;
+                if z_shape.len() != 4 {
+                    bail!("vae_2d 'latent' expected 4D [N, C, H, W], got {:?}", z_shape);
+                }
+                let t_exec = Instant::now();
+                let st = self.vae2d_engines.get_mut(&digest).unwrap();
+                let out_c = st.engine.out_channels();
+                let rgb = st
+                    .engine
+                    .decode_nchw_f32(&z, z_shape[0], z_shape[2], z_shape[3])?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32(
+                    "rgb",
+                    "comfy.IMAGE",
+                    vec![z_shape[0], out_c, z_shape[2] * 8, z_shape[3] * 8],
+                    &rgb,
+                );
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_decode",
+                    "kind": "vae_2d",
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "wan_vae" => {
+                let freed = self.park_other_stages("wan_vae", &digest)?;
+                let cache_hit = self.wan_vae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = WanVaeEngine::load(&be, &canon)?;
+                    self.wan_vae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.wan_vae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (z_shape, z) = pview.require_f32("latent")?;
+                if z_shape.len() != 5 {
+                    bail!(
+                        "wan_vae 'latent' expected 5D [B, z_dim, T_lat, H_lat, W_lat], got {:?}",
+                        z_shape
+                    );
+                }
+                let (b, _, t_lat, h_lat, w_lat) =
+                    (z_shape[0], z_shape[1], z_shape[2], z_shape[3], z_shape[4]);
+                let patch_sz = self.wan_vae_engines.get(&digest).unwrap().engine.patch_size();
+                let t_vid = 1 + 4 * t_lat.saturating_sub(1);
+                let h_vid = h_lat * 8 * patch_sz;
+                let w_vid = w_lat * 8 * patch_sz;
+                let out_elems = b * 3 * t_vid * h_vid * w_vid;
+
+                let stream = be.compute_stream();
+                let z_bf16: Vec<bf16> = z.iter().map(|&v| bf16::from_f32(v)).collect();
+                let z_vmm = VmmAllocation::alloc(&be, z_bf16.len() * 2)?;
+                let out_vmm = VmmAllocation::alloc(&be, out_elems * 4)?;
+                z_vmm.copy_from_host_async(0, bytemuck::cast_slice(&z_bf16), stream)?;
+
+                let t_exec = Instant::now();
+                let st = self.wan_vae_engines.get_mut(&digest).unwrap();
+                unsafe {
+                    st.engine.decode_device(
+                        z_vmm.as_ptr(),
+                        DType::BF16,
+                        out_vmm.ptr_offset(0),
+                        DType::F32,
+                        b,
+                        t_lat,
+                        h_lat,
+                        w_lat,
+                    )?;
+                }
+                be.sync_compute()?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                let vid = out_vmm.download_vec::<f32>(0, out_elems)?;
+                resp_payload.push_f32(
+                    "video",
+                    "comfy.IMAGE",
+                    vec![b, 3, t_vid, h_vid, w_vid],
+                    &vid,
+                );
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_decode",
+                    "kind": "wan_vae",
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "minimax_image_vae" => {
+                let freed = self.park_all()?;
+                let (z_shape, z) = pview.require_f32("latent")?;
+                let (lat_h, lat_w) = match z_shape.as_slice() {
+                    [_, h, w] => (*h, *w),
+                    [_, _, h, w] => (*h, *w),
+                    other => bail!(
+                        "minimax_image_vae 'latent' expected 3D [C,H,W] or 4D [1,C,H,W], got {:?}",
+                        other
+                    ),
+                };
+                let t_exec = Instant::now();
+                let dec = decode_minimax_image_vae(&be, &canon, &z, lat_h, lat_w)?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32(
+                    "rgb",
+                    "comfy.IMAGE",
+                    dec.shape.to_vec(),
+                    &dec.frames,
+                );
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_decode",
+                    "kind": "minimax_image_vae",
+                    "asset_digest": digest,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            other => bail!("Unsupported vae_decode kind '{other}'"),
+        }
+    }
+
+    fn handle_vae_encode(
+        &mut self,
+        req: &Value,
+        pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+    ) -> Result<Value> {
+        let kind = req
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("vae_2d");
+        let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let be = self.ensure_backend()?;
+
+        match kind {
+            "vae_2d" => {
+                let freed = self.park_other_stages("vae_2d", &digest)?;
+                let cache_hit = self.vae2d_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = AutoencoderKlEngine::load(&be, &canon)?;
+                    self.vae2d_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.vae2d_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (img_shape, img) = pview.require_f32("image")?;
+                if img_shape.len() != 4 {
+                    bail!("vae_2d 'image' expected 4D [N, 3, H, W], got {:?}", img_shape);
+                }
+                let t_exec = Instant::now();
+                let st = self.vae2d_engines.get_mut(&digest).unwrap();
+                let z_c = st.engine.z_channels();
+                let lat = st
+                    .engine
+                    .encode_nchw_f32(&img, img_shape[0], img_shape[2], img_shape[3])?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32(
+                    "latent",
+                    "comfy.LATENT",
+                    vec![img_shape[0], z_c, img_shape[2] / 8, img_shape[3] / 8],
+                    &lat,
+                );
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_encode",
+                    "kind": "vae_2d",
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "wan_vae" => {
+                let freed = self.park_other_stages("wan_vae", &digest)?;
+                let cache_hit = self.wan_vae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = WanVaeEngine::load(&be, &canon)?;
+                    self.wan_vae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.wan_vae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (vid_shape, vid) = pview.require_f32("video")?;
+                if vid_shape.len() != 5 {
+                    bail!(
+                        "wan_vae 'video' expected 5D [B, 3, T_vid, H_vid, W_vid], got {:?}",
+                        vid_shape
+                    );
+                }
+                let (b, _, t_vid, h_vid, w_vid) = (
+                    vid_shape[0],
+                    vid_shape[1],
+                    vid_shape[2],
+                    vid_shape[3],
+                    vid_shape[4],
+                );
+                let (z_dim, patch_sz) = {
+                    let e = &self.wan_vae_engines.get(&digest).unwrap().engine;
+                    (e.z_dim(), e.patch_size())
+                };
+                let t_lat = 1 + (t_vid.saturating_sub(1)) / 4;
+                let h_lat = h_vid / (8 * patch_sz);
+                let w_lat = w_vid / (8 * patch_sz);
+                let out_elems = b * z_dim * t_lat * h_lat * w_lat;
+
+                let stream = be.compute_stream();
+                let vid_bf16: Vec<bf16> = vid.iter().map(|&v| bf16::from_f32(v)).collect();
+                let vid_vmm = VmmAllocation::alloc(&be, vid_bf16.len() * 2)?;
+                let out_vmm = VmmAllocation::alloc(&be, out_elems * 4)?;
+                vid_vmm.copy_from_host_async(0, bytemuck::cast_slice(&vid_bf16), stream)?;
+
+                let t_exec = Instant::now();
+                let st = self.wan_vae_engines.get_mut(&digest).unwrap();
+                unsafe {
+                    st.engine.encode_device(
+                        vid_vmm.as_ptr(),
+                        DType::BF16,
+                        out_vmm.ptr_offset(0),
+                        DType::F32,
+                        b,
+                        t_vid,
+                        h_vid,
+                        w_vid,
+                    )?;
+                }
+                be.sync_compute()?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                let lat = out_vmm.download_vec::<f32>(0, out_elems)?;
+                resp_payload.push_f32(
+                    "latent",
+                    "comfy.LATENT.video",
+                    vec![b, z_dim, t_lat, h_lat, w_lat],
+                    &lat,
+                );
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_encode",
+                    "kind": "wan_vae",
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            other => bail!("Unsupported vae_encode kind '{other}'"),
+        }
+    }
+
+    fn handle_pipeline_prompt_to_image(
+        &mut self,
+        req: &Value,
+        _pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+    ) -> Result<Value> {
+        let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let prompt = req
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("A cinematic wide shot of an astronaut walking through a glowing neon forest at night.");
+        let neg_prompt = req
+            .get("negative_prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let width = req.get("width").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
+        let height = req.get("height").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
+        let steps = req.get("steps").and_then(|v| v.as_u64()).unwrap_or(4).max(1) as usize;
+        let cfg = req.get("cfg").and_then(|v| v.as_f64()).unwrap_or(7.5) as f32;
+        let seed = req.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
+        let park_on_finish = req
+            .get("park_on_finish")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let lat_h = (height / 8).max(8);
+        let lat_w = (width / 8).max(8);
+        let be = self.ensure_backend()?;
+        let _ = self.ensure_clip_tokenizer()?;
+
+        // Stage 1: CLIP TextEncoder (park all other stages first)
+        self.force_park_other_stages("clip", &digest)?;
+        if !self.clip_engines.contains_key(&digest) {
+            let eng = ClipTextEngine::load(&be, &canon)?;
+            self.clip_engines.insert(
+                digest.clone(),
+                CachedStage {
+                    path: canon.clone(),
+                    digest: digest.clone(),
+                    engine: eng,
+                },
+            );
+        } else if let Some(st) = self.clip_engines.get_mut(&digest) {
+            if st.engine.is_parked() {
+                st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+            }
+        }
+        let t_te = Instant::now();
+        let vmm_during_te = self.model_vmm_bytes();
+        let (cond, uncond) = {
+            let tok = self.clip_tok.as_ref().unwrap();
+            let st = self.clip_engines.get_mut(&digest).unwrap();
+            let c = st.engine.encode_prompt(tok, prompt, true)?;
+            let u = st.engine.encode_prompt(tok, neg_prompt, true)?;
+            (c, u)
+        };
+        let te_ms = t_te.elapsed().as_secs_f64() * 1000.0;
+        self.park_all()?;
+        let vmm_between_stages = self.model_vmm_bytes();
+
+        // Stage 2: ConvUNet Euler CFG Denoising
+        if !self.unet_engines.contains_key(&digest) {
+            let eng = ConvUNetEngine::load(&be, &canon)?;
+            self.unet_engines.insert(
+                digest.clone(),
+                CachedStage {
+                    path: canon.clone(),
+                    digest: digest.clone(),
+                    engine: eng,
+                },
+            );
+        } else if let Some(st) = self.unet_engines.get_mut(&digest) {
+            if st.engine.is_parked() {
+                st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+            }
+        }
+        let t_unet = Instant::now();
+        let vmm_during_unet = self.model_vmm_bytes();
+        let lat_elems = 4 * lat_h * lat_w;
+        let sigma_max = 14.6146f32;
+        let mut lat = vec![0.0f32; lat_elems];
+        let mut rng = seed.wrapping_add(0x9e3779b97f4a7c15);
+        for v in &mut lat {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            let u = ((rng.wrapping_mul(0x2545F4914F6CDD1D) >> 40) as f32) / ((1u32 << 24) as f32);
+            *v = (u * 2.0 - 1.0) * sigma_max;
+        }
+        let s_txt = cond.seq_len.min(uncond.seq_len);
+        let d_txt = cond.hidden_size;
+        let mut cat_ctx = Vec::with_capacity(2 * s_txt * d_txt);
+        cat_ctx.extend_from_slice(&uncond.final_hidden_f32[..s_txt * d_txt]);
+        cat_ctx.extend_from_slice(&cond.final_hidden_f32[..s_txt * d_txt]);
+
+        let mut x_in_2b = vec![0.0f32; 2 * lat_elems];
+        {
+            let st = self.unet_engines.get_mut(&digest).unwrap();
+            for step in 0..steps {
+                let frac0 = step as f32 / steps as f32;
+                let frac1 = (step + 1) as f32 / steps as f32;
+                let s_cur = sigma_max * (1.0 - frac0).powi(2);
+                let s_next = if step + 1 == steps {
+                    0.0
+                } else {
+                    sigma_max * (1.0 - frac1).powi(2)
+                };
+                let t_val = 999.0 * (1.0 - frac0);
+                let c_in = 1.0 / (s_cur * s_cur + 1.0).sqrt();
+                for k in 0..lat_elems {
+                    let scaled = lat[k] * c_in;
+                    x_in_2b[k] = scaled;
+                    x_in_2b[lat_elems + k] = scaled;
+                }
+                let eps_2b = st.engine.forward_host_f32(
+                    &x_in_2b,
+                    &[t_val, t_val],
+                    &cat_ctx,
+                    2,
+                    s_txt,
+                    None,
+                    2,
+                    lat_h,
+                    lat_w,
+                )?;
+                for k in 0..lat_elems {
+                    let eu = eps_2b[k];
+                    let ec = eps_2b[lat_elems + k];
+                    let d = eu + cfg * (ec - eu);
+                    lat[k] += (s_next - s_cur) * d;
+                }
+            }
+        }
+        let unet_ms = t_unet.elapsed().as_secs_f64() * 1000.0;
+        self.park_all()?;
+
+        // Stage 3: AutoencoderKL 2D VAE Decode
+        if !self.vae2d_engines.contains_key(&digest) {
+            let eng = AutoencoderKlEngine::load(&be, &canon)?;
+            self.vae2d_engines.insert(
+                digest.clone(),
+                CachedStage {
+                    path: canon.clone(),
+                    digest: digest.clone(),
+                    engine: eng,
+                },
+            );
+        } else if let Some(st) = self.vae2d_engines.get_mut(&digest) {
+            if st.engine.is_parked() {
+                st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+            }
+        }
+        let t_vae = Instant::now();
+        let vmm_during_vae = self.model_vmm_bytes();
+        for v in &mut lat {
+            *v /= 0.18215;
+        }
+        let rgb = {
+            let st = self.vae2d_engines.get_mut(&digest).unwrap();
+            st.engine.decode_nchw_f32(&lat, 1, lat_h, lat_w)?
+        };
+        let vae_ms = t_vae.elapsed().as_secs_f64() * 1000.0;
+        if park_on_finish {
+            self.park_all()?;
+        }
+        let vmm_after = self.model_vmm_bytes();
+
+        resp_payload.push_f32("rgb", "comfy.IMAGE", vec![1, 3, lat_h * 8, lat_w * 8], &rgb);
+        Ok(json!({
+            "ok": true,
+            "op": "pipeline_prompt_to_image",
+            "asset_digest": digest,
+            "steps": steps,
+            "width": lat_w * 8,
+            "height": lat_h * 8,
+            "vmm_during_te_bytes": vmm_during_te,
+            "vmm_between_stages_bytes": vmm_between_stages,
+            "vmm_during_unet_bytes": vmm_during_unet,
+            "vmm_during_vae_bytes": vmm_during_vae,
+            "vmm_after_finish_bytes": vmm_after,
+            "te_ms": te_ms,
+            "unet_ms": unet_ms,
+            "vae_ms": vae_ms,
+            "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+        }))
+    }
+}
+
+fn parse_secondary_aud_t(req: &Value, aud_shape: Option<&[usize]>) -> usize {
+    if let Some(at) = req.get("aud_t").and_then(|v| v.as_u64()) {
+        return at as usize;
+    }
+    let Some(sh) = aud_shape else {
+        return 0;
+    };
+    match sh {
+        // MiniMax-H3 `[32, 2, T]` or `[1, 32, 2, T]`:
+        &[32, 2, t] | &[1, 32, 2, t] => t,
+        // LTX-2.5 `[8, T, 16]` or `[1, 8, T, 16]`:
+        &[8, t, 16] | &[1, 8, t, 16] => t,
+        // 1D packed `[128, T]` or `[1, 128, T]` or `[64, T]`:
+        &[_, t] | &[1, _, t] => t,
+        other => *other.last().unwrap_or(&0),
+    }
+}
+
+fn resolve_request_sigmas(
+    req: &Value,
+    pview: &PayloadView<'_>,
+    be: &Arc<CudaBackend>,
+    ipc_scope: &mut CudaIpcScope,
+) -> Result<Vec<f32>> {
+    if let Some((_, s_vec)) = pview.optional_f32_or_ipc("sigmas", Some((be, ipc_scope)))? {
+        return Ok(s_vec);
+    }
+    if let Some(arr) = req.get("sigmas").and_then(|v| v.as_array()) {
+        let mut v = Vec::with_capacity(arr.len());
+        for item in arr {
+            v.push(
+                item.as_f64()
+                    .context("Non-numeric entry in header 'sigmas'")? as f32,
+            );
+        }
+        return Ok(v);
+    }
+    if req.get("scheduler").is_some() || req.get("steps").is_some() {
+        let sched_name = req
+            .get("scheduler")
+            .and_then(|v| v.as_str())
+            .unwrap_or("simple");
+        let mut sched = SchedulerKind::from_name(sched_name)?;
+        if matches!(sched, SchedulerKind::Beta { .. }) {
+            let a = req
+                .get("beta_alpha")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.6);
+            let b = req.get("beta_beta").and_then(|v| v.as_f64()).unwrap_or(0.6);
+            sched = SchedulerKind::Beta { alpha: a, beta: b };
+        }
+        let steps = req.get("steps").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+        let shift = req.get("shift").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        if let (Some(smin), Some(smax)) = (
+            req.get("sigma_min").and_then(|v| v.as_f64()),
+            req.get("sigma_max").and_then(|v| v.as_f64()),
+        ) {
+            return Ok(sched.build_edm_sigmas(steps, smin, smax));
+        }
+        return Ok(sched.build_flow_sigmas(steps, shift));
+    }
+    bail!("diffusion_sample requires 'sigmas' array or ('scheduler' / 'steps') in header or payload")
+}
+
+fn parse_request_sde_options(req: &Value, sampler_str: &str) -> Option<SdeOptions> {
+    let default_eta = SamplerKind::default_sde_eta(sampler_str);
+    let eta = req
+        .get("eta")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(default_eta);
+    let s_noise = req
+        .get("s_noise")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(1.0);
+    let seed = req.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
+    let sub_stage_noise = req
+        .get("sub_stage_noise")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if eta > 1e-7 || req.get("eta").is_some() || req.get("s_noise").is_some() || sub_stage_noise {
+        Some(SdeOptions {
+            eta,
+            s_noise,
+            seed,
+            sub_stage_noise,
+        })
+    } else {
+        None
+    }
+}
+
+fn parse_devices_arg(devices_opt: Option<&str>) -> Result<Option<Vec<usize>>> {
+    let Some(raw) = devices_opt else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let ord: usize = p
+            .parse()
+            .with_context(|| format!("Invalid device ordinal '{p}' in --devices '{raw}'"))?;
+        if !out.contains(&ord) {
+            out.push(ord);
+        }
+    }
+    if out.is_empty() {
+        bail!("--devices '{raw}' did not specify any valid device ordinals");
+    }
+    out.sort_unstable();
+    Ok(Some(out))
+}
+

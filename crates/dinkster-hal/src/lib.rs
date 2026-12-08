@@ -1,5 +1,5 @@
 //! Multi-backend Hardware Abstraction Layer (`dinkster-hal`).
-//!
+//.
 //! Provides unified traits for Virtual Memory Management (`VmmBuffer`), Double-Buffered
 //! Block Streaming, Async Streams/Events, Command-Graph Replay (`CUDA Graph`, `HIP Graph`,
 //! `Level Zero CommandList`, `MTL4CommandBuffer`), and Tensor Core GEMMs across
@@ -107,7 +107,6 @@ extern "C" {
     fn dk_cuda_device_count() -> i32;
     fn dk_cuda_bind_thread(ctx: *mut RawCudaCtx);
     fn dk_cuda_device_ordinal(ctx: *mut RawCudaCtx) -> i32;
-    fn dk_cuda_init(budget_bytes: usize, out_ctx: *mut *mut RawCudaCtx) -> i32;
     fn dk_cuda_init_device(device_ordinal: i32, budget_bytes: usize, out_ctx: *mut *mut RawCudaCtx) -> i32;
     fn dk_cuda_enable_p2p_clique(ctxs: *const *mut RawCudaCtx, num_ctxs: i32, out_all_p2p: *mut i32) -> i32;
     fn dk_vmm_grant_peers(ctx: *mut RawCudaCtx, ptr: *mut c_void, mapped_bytes: usize) -> i32;
@@ -1147,7 +1146,7 @@ impl PinnedHostBuffer {
     }
 
     /// Reserves a 2 MiB `MADV_HUGEPAGE` anonymous host region without faulting or pinning yet,
-    /// so Rayon threads can fault 2 MiB pages in parallel while writing weights before `register_cuda()`!
+    /// so Rayon threads can fault 2 MiB pages in parallel while writing weights before `register_cuda()`.
     pub fn alloc_huge_unpinned(bytes: usize) -> Result<Self> {
         let mut ptr = std::ptr::null_mut();
         let mut mapped = 0usize;
@@ -1370,7 +1369,7 @@ pub unsafe fn d2d_peer_copy_async(
 }
 
 /// Coherent portable zero-copy host buffer (`cudaHostAllocPortable | cudaHostAllocMapped`)
-/// addressable simultaneously by the CPU AND all CUDA GPUs (including inside captured `CUgraph`s!).
+/// addressable simultaneously by the CPU AND all CUDA GPUs (including inside captured `CUgraph`s).
 pub struct MappedPortableBuffer {
     host_ptr: *mut u8,
     dev_ptr: *mut c_void,
@@ -1675,7 +1674,7 @@ mod ipc_tests {
                 .unwrap();
             let be = CudaBackend::new(2 << 30).unwrap();
             let mut scope = CudaIpcScope::new(&be);
-            // Open same handle twice at two offsets to verify deduplication (`unique_open_handles() == 1`)!
+            // Open same handle twice at two offsets to verify deduplication (`unique_open_handles() == 1`)
             let p0 = scope.open_hex_offset_ptr(&child_hex, 0).unwrap();
             let p1 = scope.open_hex_offset_ptr(&child_hex, off).unwrap();
             assert_eq!(scope.unique_open_handles(), 1);

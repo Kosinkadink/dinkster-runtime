@@ -2278,7 +2278,7 @@ pub fn ck_int8_sdpa_scratch_bytes(
 }
 
 /// Runs `comfy_kitchen_int8` attention directly from strided `(q, k, v)` into strided `out`
-/// using a caller-owned VMM `scratch` buffer (zero heap/CUDA allocations, 100% `CUgraph` safe!).
+/// using a caller-owned VMM `scratch` buffer (zero heap/CUDA allocations, 100% `CUgraph` safe).
 #[cfg(not(dk_no_cuda))]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn ck_int8_sdpa_strided(

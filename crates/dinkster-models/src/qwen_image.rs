@@ -1,5 +1,5 @@
 //! Native `Qwen-Image` MMDiT Engine (`QwenImageEngine`: `Qwen-Image` `BF16`, `FP8 E4M3`, `INT8`, `W4A8`, `NVFP4`, `SVDQuant`)
-//!
+//.
 //! Built on `BlockStreamer` (96 GiB full VMM residency + 24 GiB / 12 GiB async DMA streaming + per-block `CUgraph`s),
 //! sibling `img_qkv` (`[to_q, to_k, to_v]`) and `txt_qkv` (`[add_q_proj, add_k_proj, add_v_proj]`) GEMM fusion,
 //! ComfyUI's unified `[1, S, D/2, 2, 2]` `EmbedND` (`[16, 56, 56]`, `theta = 10000`) RoPE + `RMSNorm(head_dim, eps=1e-6)`
@@ -2032,7 +2032,7 @@ impl QwenImageEngine {
             self.warmed_sigs.insert(sig);
         }
 
-        // 5. `norm_out`: `scale, shift = norm_out.linear(silu_temb).chunk(2, dim=1)` (`scale` FIRST, `shift` SECOND!)
+        // 5. `norm_out`: `scale, shift = norm_out.linear(silu_temb).chunk(2, dim=1)` (`scale` FIRST, `shift` SECOND)
         exec_linear(
             &self.backend,
             &self.norm_out_linear,

@@ -1,5 +1,5 @@
-//! Native Vision Encoders, `IP-Adapter`, `Flux.1-Redux`, `USO Style Reference`, and `Reference-Only` (`v14` Phase 4):
-//!
+//! Native Vision Encoders, `IP-Adapter`, `Flux.1-Redux`, `USO Style Reference`, and `Reference-Only`:
+//.
 //! 1. `VisionEncoderEngine` (`ParkableStage`):
 //!    - Auto-detects `CLIP-ViT-H-14` (`clip_vision_h`, 32L, `1280`, `gelu`, `proj=1024`),
 //!      `CLIP-ViT-bigG-14` (`clip_vision_g`, 48L, `1664`, `gelu`, `proj=1280`),
@@ -505,7 +505,7 @@ impl VisionEncoderEngine {
 
             let proj_key = format!("{oc_pfx}proj");
             let (visual_proj, proj_dim) = if st.contains(&proj_key) {
-                // OpenCLIP `proj` is `[hidden_size, proj_dim]` -> transpose to `[proj_dim, hidden_size]` (`clip_vision.py:106`)!
+                // OpenCLIP `proj` is `[hidden_size, proj_dim]` -> transpose to `[proj_dim, hidden_size]` (`clip_vision.py:106`)
                 let p_shape = &st.meta(&proj_key)?.shape;
                 let h_d = p_shape[0];
                 let p_d = p_shape[1];
@@ -608,7 +608,7 @@ impl VisionEncoderEngine {
         let seq_len = pos_embed_f32.len() / hidden_size;
         let num_patches = if is_siglip { seq_len } else { seq_len - 1 };
         let grid = (num_patches as f64).sqrt().round() as usize;
-        // Google `SigLIP-So400M-patch14-384` has `image_size = 384` (`384 // 14 = 27`, `729` patches, right/bottom 6px unpatched by Conv2d stride=14)!
+        // Google `SigLIP-So400M-patch14-384` has `image_size = 384` (`384 // 14 = 27`, `729` patches, right/bottom 6px unpatched by Conv2d stride=14)
         let image_size = if is_siglip && num_patches == 729 && patch_size == 14 {
             384
         } else {
@@ -877,7 +877,7 @@ impl VisionEncoderEngine {
         let s_base = self.ensure_scratch(cur)?;
         let stream = self.backend.compute_stream();
 
-        // Build `[B, S, D]` FP32 position (+ class_embedding at token 0 when CLIP!) table on host (`~1.3 MB`, <0.05 ms)
+        // Build `[B, S, D]` FP32 position (+ class_embedding at token 0 when CLIP) table on host (`~1.3 MB`, <0.05 ms)
         let mut init_pos_f32 = vec![0.0f32; rows * d];
         for bi in 0..b {
             for ti in 0..s {
@@ -975,7 +975,7 @@ impl VisionEncoderEngine {
                 );
             }
 
-            // 2. Transformer encoder loop (exact FP32 matching `comfy.clip_vision` `.float()` path!)
+            // 2. Transformer encoder loop (exact FP32 matching `comfy.clip_vision` `.float()` path)
             let norm_ptr = s_base.add(off_norm) as *mut f32;
             let qkv_ptr = s_base.add(off_qkv) as *mut f32;
             let attn_ptr = s_base.add(off_attn) as *mut f32;
@@ -1370,7 +1370,7 @@ impl FluxReduxProjector {
     }
 
     /// Appends `[B_redux, S_redux, 4096]` Redux tokens onto `[B_txt, S_txt, 4096]` T5 embeddings
-    /// (`torch.cat([t5_ctx, redux_tokens], dim=1)`, matching `StyleModelApply` on Flux.1-Redux!).
+    /// (`torch.cat([t5_ctx, redux_tokens], dim=1)`, matching `StyleModelApply` on Flux.1-Redux).
     pub fn append_to_t5_context_f32(
         t5_ctx_f32: &[f32],
         b_txt: usize,
@@ -1406,7 +1406,7 @@ struct UsoBranchHostWeights {
     proj: LinearSpec, // `[hidden_size (3072), siglip_dim (1152)]`
 }
 
-/// Rescued `"MODEL_PATCH"` `SigLIPMultiFeatProjModel` (`uso-flux1-projector-v1.safetensors`).
+/// `USO` `SigLIPMultiFeatProjModel` (`uso-flux1-projector-v1.safetensors`).
 pub struct UsoStyleProjector {
     backend: Arc<CudaBackend>,
     weights_vmm: VmmAllocation,
@@ -1507,8 +1507,8 @@ impl UsoStyleProjector {
 
     /// Projects `uso_hidden_states` (`[low (-20), mid (-11), high (-2)]`, each `[B_img, 729, 1152]`)
     /// into `[B_lanes, 192, 3072]` BF16 (`torch.cat([high, mid, low], dim=1)`, `nodes_model_patch.py:171`)
-    /// scaled per-lane by `lane_scales` (unlocking scheduled strength + `PositiveOnly` lane scoping!),
-    /// returning `(bf16_dev_ptr, b_lanes, 192)` for `FluxEngine::set_uso_post_txt_prefix`!
+    /// scaled per-lane by `lane_scales` (unlocking scheduled strength + `PositiveOnly` lane scoping),
+    /// returning `(bf16_dev_ptr, b_lanes, 192)` for `FluxEngine::set_uso_post_txt_prefix`.
     pub fn project_to_device_bf16(
         &mut self,
         uso_layers_low_mid_high: &[Vec<f32>; 3],
@@ -1597,7 +1597,7 @@ impl UsoStyleProjector {
 
         let need_branches = self.cached_branch_fp != Some(input_fp);
         if need_branches {
-            // `[high (layer -2), mid (layer -11), low (layer -20)]` (`nodes_model_patch.py:144-171`)!
+            // `[high (layer -2), mid (layer -11), low (layer -20)]` (`nodes_model_patch.py:144-171`)
             let eval_token_mix_silu_bf16 =
                 |feat: &[f32], br: &UsoBranchHostWeights| -> Vec<bf16> {
                     let mut out = vec![bf16::ZERO; b_img * st * sl_dim];
@@ -1683,7 +1683,7 @@ impl UsoStyleProjector {
 
         unsafe {
 
-            // Pack `[B_lanes, 192, 3072]` = `[high(64), mid(64), low(64)]` per lane, modulated by `lane_scales[lane]`!
+            // Pack `[B_lanes, 192, 3072]` = `[high(64), mid(64), low(64)]` per lane, modulated by `lane_scales[lane]`.
             for lane in 0..b_lanes {
                 let src_bi = lane % b_img;
                 let sc = lane_scales.get(lane).copied().unwrap_or(1.0);
@@ -1787,7 +1787,6 @@ enum IpProjKind {
         resampler_dim: usize,
         heads: usize,
         head_dim: usize,
-        ff_dim: usize,
         proj_in: LinearSpec,
         layers: Vec<PerceiverLayerSpec>,
         proj_out: LinearSpec,
@@ -1907,7 +1906,6 @@ impl IpAdapterEngine {
                     resampler_dim,
                     heads,
                     head_dim,
-                    ff_dim,
                     proj_in,
                     layers,
                     proj_out,
@@ -2060,7 +2058,7 @@ impl IpAdapterEngine {
 
     /// Projects `[B_all, S_in, clip_in_dim]` (`S_in = 1` for standard `image_embeds`, `S_in = 257` for `Plus`
     /// `penultimate_hidden_states`) through `image_proj_model` and precomputes `(K_ip, V_ip)` for all
-    /// cross-attention layers of `unet` (`[input_blocks, output_blocks, middle_block]` Diffusers order!).
+    /// cross-attention layers of `unet` (`[input_blocks, output_blocks, middle_block]` Diffusers order).
     pub fn prepare_for_unet(
         &mut self,
         unet: &ConvUNetEngine,
@@ -2100,7 +2098,7 @@ impl IpAdapterEngine {
         }
 
         // Map `unet.transformer_block_descriptors()` in `[input_blocks, output_blocks, middle_block]` order
-        // matching `IPAdapterPlus.py:434-463` (`module_key = number * 2 + 1`)!
+        // matching `IPAdapterPlus.py:434-463` (`module_key = number * 2 + 1`)
         let descs = unet.transformer_block_descriptors();
         let mut ordered_slots = Vec::with_capacity(descs.len());
         for &(slot, _, _, _, ref pfx) in &descs {
@@ -2336,7 +2334,6 @@ impl IpAdapterEngine {
                     resampler_dim,
                     heads,
                     head_dim,
-                    ff_dim: _,
                     proj_in,
                     layers,
                     proj_out,
@@ -2766,7 +2763,7 @@ impl UnetAttentionHook for IpAdapterEngine {
                 stream,
             )?;
         } else {
-            // `AnimateDiff` / multi-frame per-CFG-lane broadcast (`n = b_lanes * frames_per_lane`)!
+            // `AnimateDiff` / multi-frame per-CFG-lane broadcast (`n = b_lanes * frames_per_lane`)
             let frames_per_lane = (n / b_lanes.max(1)).max(1);
             for lane in 0..b_lanes {
                 let bank_lane = lane % eff_bank_lanes.max(1);
@@ -2964,7 +2961,7 @@ impl ReferenceOnlyEngine {
     }
 
     fn effective_style_fidelity(&self) -> f32 {
-        // `control_reference.py:245-247`: SDXL cubes `style_fidelity` (`sf ** 3.0`)!
+        // `control_reference.py:245-247`: SDXL cubes `style_fidelity` (`sf ** 3.0`)
         if self.is_sdxl {
             self.style_fidelity.powi(3)
         } else {
@@ -3027,7 +3024,7 @@ impl ReferenceOnlyEngine {
     /// Runs the `Reference-Only` `Write` pass on `unet` at denoising step `(sigma, percent)` using
     /// `ref_latent_f32` (`[B_ref, 4, H_lat, W_lat]`; when `apply_sd_process_in == true`, scales by
     /// `0.18215` for SD1.5 or `0.13025` for SDXL, then noises via `c_in * (z_ref + sigma * noise)`
-    /// matching `control_reference.py:282-283, 406-419`!), banking all `attn1` and `adain` features
+    /// matching `control_reference.py:282-283, 406-419`), banking all `attn1` and `adain` features
     /// and switching `self` into `Read` mode for the real denoising step!
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn prepare_step_bank(
@@ -3077,7 +3074,7 @@ impl ReferenceOnlyEngine {
         };
         let c_in = 1.0f32 / (sigma * sigma + 1.0).sqrt();
 
-        // `ref_noise_latents`: `sqrt_alpha * z_proc + sqrt_one_minus_alpha * noise == c_in * (z_proc + sigma * noise)`!
+        // `ref_noise_latents`: `sqrt_alpha * z_proc + sqrt_one_minus_alpha * noise == c_in * (z_proc + sigma * noise)`.
         let mut x_ref_in = vec![0.0f32; numel];
         if let Some(nz) = explicit_noise_f32 {
             if nz.len() < numel {
@@ -3111,7 +3108,7 @@ impl ReferenceOnlyEngine {
             }
         }
 
-        // Upload AdaIN per-lane scales (always >= 2 lanes `[cond, uncond]` so single-lane `CFGGuider` `uncond` can index lane 1!):
+        // Upload AdaIN per-lane scales (always >= 2 lanes `[cond, uncond]` so single-lane `CFGGuider` `uncond` can index lane 1):
         // Exact single-kernel identity (`control_reference.py:1175-1187`):
         // - cond lane (`lane == 0`): `eff_adain = lane_scales[0] * adain_strength`
         // - uncond lane (`lane >= 1`): `eff_adain_uc = lane_scales[lane] * adain_strength * (1.0 - sf_eff)`
@@ -3146,7 +3143,7 @@ impl ReferenceOnlyEngine {
         self.write_phase = true;
         self.active_step = true;
 
-        // Allocate temporary input/output on `scratch_vmm` and run 1 `Write` forward pass on `unet`!
+        // Allocate temporary input/output on `scratch_vmm` and run 1 `Write` forward pass on `unet`.
         let align = |v: usize| (v + 255) & !255;
         let io_bytes = align(numel * 4);
         let s_base = self.ensure_scratch(2 * io_bytes)?;
@@ -3272,7 +3269,7 @@ impl UnetAttentionHook for ReferenceOnlyEngine {
         let ref_in_ptr = s_base.add(off_ref_in);
 
         // 1. Broadcast `bank_norm1` (`[b_ref, s, dim]`) across `n` lanes, and when `eff_attn != 1.0`
-        //    blend `ref_in = eff_attn * bank_norm1 + (1.0 - eff_attn) * norm1_cur` (`control_reference.py:1028`)!
+        //    blend `ref_in = eff_attn * bank_norm1 + (1.0 - eff_attn) * norm1_cur` (`control_reference.py:1028`)
         let frames_per_lane = (n / b_lanes.max(1)).max(1);
         for ni in 0..n {
             let ri = (ni % frames_per_lane).min(b_ref - 1);
@@ -3296,7 +3293,7 @@ impl UnetAttentionHook for ReferenceOnlyEngine {
             );
         }
 
-        // 2. Project `ref_in` through `attn1_qkv` (`[3 * dim, dim]`) to obtain `K_ref` and `V_ref`!
+        // 2. Project `ref_in` through `attn1_qkv` (`[3 * dim, dim]`) to obtain `K_ref` and `V_ref`.
         let ref_qkv_ptr = s_base.add(off_ref_qkv);
         backend.gemm_float_raw(
             ref_in_ptr as *const c_void,
@@ -3311,7 +3308,7 @@ impl UnetAttentionHook for ReferenceOnlyEngine {
             0.0,
         )?;
 
-        // 3. Pack `K_cat = [K_self; K_ref]` and `V_cat = [V_self; V_ref]` (`[n, 2 * s, dim]`)!
+        // 3. Pack `K_cat = [K_self; K_ref]` and `V_cat = [V_self; V_ref]` (`[n, 2 * s, dim]`)
         let qkv_u8 = qkv_interleaved_bf16 as *const u8;
         let k_cat_ptr = s_base.add(off_k_cat);
         let v_cat_ptr = s_base.add(off_v_cat);
@@ -3367,7 +3364,7 @@ impl UnetAttentionHook for ReferenceOnlyEngine {
             stream,
         );
 
-        // 4. `n_uc = FA2(Q_self, K_cat, V_cat)` -> `attn_out_dst_bf16`!
+        // 4. `n_uc = FA2(Q_self, K_cat, V_cat)` -> `attn_out_dst_bf16`.
         flash_attn_bf16_checked(
             qkv_u8 as *const c_void,
             s * 3 * dim,
@@ -3389,7 +3386,7 @@ impl UnetAttentionHook for ReferenceOnlyEngine {
             stream,
         )?;
 
-        // 5. On `uncond` lanes (`b_lanes >= 2` or single-lane `self.single_lane_is_uncond`), blend `style_fidelity * FA2(Q_uc, K_self_uc, V_self_uc) + (1 - style_fidelity) * n_uc`!
+        // 5. On `uncond` lanes (`b_lanes >= 2` or single-lane `self.single_lane_is_uncond`), blend `style_fidelity * FA2(Q_uc, K_self_uc, V_self_uc) + (1 - style_fidelity) * n_uc`.
         let sf = self.effective_style_fidelity();
         let is_uc_single = b_lanes == 1 && self.single_lane_is_uncond;
         if (b_lanes >= 2 || is_uc_single) && sf > 1e-6 {

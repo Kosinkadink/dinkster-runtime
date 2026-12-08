@@ -1,6 +1,6 @@
-//! MiniMax H3 Joint Audio-Video DiT (`MiniMaxH3Engine` & `sample_minimax_h3_with_options`)
+//! MiniMax H3 Joint Audio-Video DiT (`MiniMaxH3Model` & `sample_minimax_h3_with_options`)
 //! + Compiler Passes (`ScheduleHoister`, `SequenceTiler`, `WindowedBlockFusion`).
-//!
+//.
 //! Full MiniMax H3 Mode & Feature Coverage:
 //! - Modes: `T2VA` (text-to-video+audio), `I2VA` / `FL2VA` (first frame, last frame, arbitrary `AddGuide`
 //!   video/audio keyframes + `denoise_mask` / `audio_denoise_mask`), and `Ref2VA` (`<Picture i>`, `<Video k>`,
@@ -9,7 +9,7 @@
 //!   `ScheduleHoister`), Pure BF16 (~40 GB), and GPU LoRA fusion (`0` per-step overhead across all budgets).
 //! - Multimodal Context Windows (`standard_static`, `standard_uniform`, `looped_uniform`, `batched` +
 //!   `pyramid` / `overlap-linear` / `flat` fusion + `causal_window_fix`) with **Window-Fused `BlockStreamer`**
-//!   (`run_windows`: streams each offloaded block over PCIe ONCE per step across all `K` windows instead of `K`x!).
+//!   (`run_windows`: streams each offloaded block over PCIe ONCE per step across all `K` windows instead of `K`x).
 
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent, PinnedHostBuffer, VmmAllocation};
@@ -397,7 +397,7 @@ pub struct H3SampleOptions {
     pub step_cache: Option<StepCacheConfig>,
     pub conditioning: H3Conditioning,
     pub context_windows: Option<ContextWindowConfig>,
-    /// Upstream ComfyUI `CORE-761` (`4fecde5`) sequential window warmup + joint finish.
+    /// Sequential window warmup + joint finish configuration.
     pub sequential_warmup: SequentialWarmupConfig,
     /// Optional N-D `CompositeWindowPlan` spatial tiling layers (e.g. `WindowPlanLayer::SpatialTile2D` for `16.82+ MP` stills on low-VRAM cards).
     pub spatial_window_layers: Vec<WindowPlanLayer>,
@@ -1173,7 +1173,7 @@ fn build_step_seg_ids_and_unique_t(
         }
     }
 
-    // Collect sorted `unique_t` from active segments only (avoids evaluating unused audio AdaLN row on MiniMax-H3-Image!)
+    // Collect sorted `unique_t` from active segments only (avoids evaluating unused audio AdaLN row on MiniMax-H3-Image)
     let mut t_set: Vec<f32> = Vec::with_capacity(geo.segments.len() + 4);
     if geo.segments.is_empty() {
         t_set.push(t_v);
@@ -1499,7 +1499,7 @@ enum AdalnBackend {
         final_weight: Vec<f32>,                   // [10752, 8]
         final_bias: Vec<f32>,                     // [10752]
     },
-    /// Unpruned 32 GB checkpoints (`adaln_proj` is 13 GB): streams & hoists `t_vals` on demand, caching by `t_bits`!
+    /// Unpruned 32 GB checkpoints (`adaln_proj` is 13 GB): streams & hoists `t_vals` on demand, caching by `t_bits`.
     Unpruned {
         ckpt_path: PathBuf,
         cache: BTreeMap<u32, (Vec<f32>, Vec<f32>)>, // t_val.to_bits() -> (50 * 18 * 5376, 2 * 5376)
@@ -1539,7 +1539,7 @@ impl AdalnBackend {
     }
 
     /// Pre-hoists all `t_vals` in one batched pass (crucial for unpruned 32 GB checkpoints so the 13 GB
-    /// `adaln_proj` matrices stream ONCE before `BlockStreamer` allocates resident VRAM!).
+    /// `adaln_proj` matrices stream ONCE before `BlockStreamer` allocates resident VRAM).
     fn prehoist(&mut self, backend: &Arc<CudaBackend>, t_vals: &[f32]) -> Result<()> {
         let Self::Unpruned { ckpt_path, cache } = self else {
             return Ok(());
@@ -2132,7 +2132,6 @@ pub(crate) struct WorkspaceLayout {
     pub(crate) off_io_f32: usize,
     pub(crate) off_hook_mid: usize,
     pub(crate) max_embed_rows: usize,
-    pub(crate) max_out_proj_dim: usize,
     pub(crate) total_ws: usize,
 }
 
@@ -2221,7 +2220,6 @@ impl WorkspaceLayout {
             off_io_f32,
             off_hook_mid,
             max_embed_rows,
-            max_out_proj_dim: out_p_dim,
             total_ws,
         }
     }
@@ -3789,7 +3787,7 @@ impl MiniMaxH3Model {
         Ok((vv, va))
     }
 
-    /// GPU-native embed & pack from device pointers `vx_dev` (`[24, vid_t, orig_h, orig_w]`) and `ax_dev` (`[32, 2, aud_t]`)!
+    /// GPU-native embed & pack from device pointers `vx_dev` (`[24, vid_t, orig_h, orig_w]`) and `ax_dev` (`[32, 2, aud_t]`)
     #[allow(clippy::too_many_arguments)]
     unsafe fn embed_and_pack_into_device(
         &self,
@@ -4295,7 +4293,7 @@ impl MiniMaxH3Model {
         Ok(())
     }
 
-    /// Evaluates a single `_forward` velocity prediction `(vel_v, vel_a_raw)` on stream-native `(video_x, audio_carried)`!
+    /// Evaluates a single `_forward` velocity prediction `(vel_v, vel_a_raw)` on stream-native `(video_x, audio_carried)`.
     /// Uses cached `PackedGeometry` + GPU-resident patchify/unpatchify!
     #[allow(clippy::too_many_arguments)]
     pub fn forward_raw_velocity(
@@ -4316,7 +4314,7 @@ impl MiniMaxH3Model {
         let a_elems = AUDIO_CHANNELS * 2 * aud_t;
         let align256 = |x: usize| (x + 255) & !255;
 
-        // Ensure capacity before staging raw input latents into `off_act`!
+        // Ensure capacity before staging raw input latents into `off_act`.
         let text_len = token_tags.len();
         let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond);
         if self.cached_geo.as_ref().map(|(k, _)| *k) != Some(gkey) {
@@ -4381,8 +4379,8 @@ impl MiniMaxH3Model {
         Ok((vv, va))
     }
 
-    /// Evaluates ALL `K` active Multimodal Context Windows for `step_idx` in a **SINGLE `0..50` `BlockStreamer::run_windows` pass**!
-    /// Streams offloaded weights over PCIe ONCE per step regardless of `K`, and fuses outputs via `ContextWindowScheduler`!
+    /// Evaluates ALL `K` active Multimodal Context Windows for `step_idx` in a **SINGLE `0..50` `BlockStreamer::run_windows` pass**.
+    /// Streams offloaded weights over PCIe ONCE per step regardless of `K`, and fuses outputs via `ContextWindowScheduler`.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_windowed_velocity(
         &mut self,
@@ -4751,7 +4749,7 @@ impl MiniMaxH3Model {
             }
         }
 
-        // Run FinalLayer on each window and fuse via `ContextWindowScheduler`!
+        // Run FinalLayer on each window and fuse via `ContextWindowScheduler`.
         let mut win_v_outs: Vec<Vec<f32>> = Vec::with_capacity(k_wins);
         let mut win_a_outs: Vec<Vec<f32>> = Vec::with_capacity(k_wins);
         for (wi, (w, p)) in windows.iter().zip(preps.iter()).enumerate() {
@@ -4800,7 +4798,7 @@ impl MiniMaxH3Model {
         Ok((fused_v, fused_a))
     }
 
-    /// Runs full `res_multistep` denoising over `sigmas` via `dinkster_samplers::CFGGuider`!
+    /// Runs full `res_multistep` denoising over `sigmas` via `dinkster_samplers::CFGGuider`.
     #[allow(clippy::too_many_arguments)]
     pub fn sample_with_refined_text(
         &mut self,
@@ -4935,9 +4933,9 @@ impl MiniMaxH3Model {
                     let mut eff_a = x_win_secondary.to_vec();
 
                     if let Some(carry) = warmup_carry {
-                        // ComfyUI CORE-761 (`comfy/model_base.py:2424-2452`):
+                        // Sequential window warmup carry (`comfy/model_base.py`):
                         // Held carry video frames inject `0.999 * clean_v + 0.001 * noise_v` with `denoise_mask = 0.0`,
-                        // and held carry audio frames inject `(sigma_v / sigma_a) * clean_a_unscaled` with `audio_denoise_mask = 0.0`!
+                        // and held carry audio frames inject `(sigma_v / sigma_a) * clean_a_unscaled` with `audio_denoise_mask = 0.0`.
                         let hw = self.cond.lat_h * self.cond.lat_w;
                         if let Some(pm) = carry.primary_mask_1d {
                             for (ti, &m) in pm.iter().enumerate() {
@@ -4973,10 +4971,10 @@ impl MiniMaxH3Model {
                             let s_a = time_shift_sigma(s_v, SHIFT_VIDEO, SHIFT_AUDIO).max(1e-6);
                             // Note: `carry.clean_secondary` inside `sample_windowed` warmup is scaled by `AUDIO_SCALE`,
                             // while `x_win_secondary` passed to `forward_window_velocity` is `audio_carried = x_a_scaled / AUDIO_SCALE`
-                            // wait: `sample_from_state` passes `audio_carried = x_a * (sigma_a / sigma_v)` into `DiffusionVelocityModel`!
+                            // wait: `sample_from_state` passes `audio_carried = x_a * (sigma_a / sigma_v)` into `DiffusionVelocityModel`.
                             // Let's compute exact carried audio for `x_a_clean_unscaled = carry.clean_secondary / AUDIO_SCALE`:
-                            // In `MiniMaxH3Model._forward`, `audio_carried` is `x_audio_input` directly (not rescaled by `sigma_v/sigma_a`!),
-                            // so `x_audio_input = clean_audio_unscaled` when `audio_denoise_mask == 0`!
+                            // In `MiniMaxH3Model._forward`, `audio_carried` is `x_audio_input` directly (not rescaled by `sigma_v/sigma_a`),
+                            // so `x_audio_input = clean_audio_unscaled` when `audio_denoise_mask == 0`.
                             let _ = s_a;
                             for (ti, &m) in sm.iter().enumerate() {
                                 if m < 0.5 && ti < sub_at {
@@ -5282,7 +5280,7 @@ pub fn sample_minimax_h3_with_options(
         run_hoisted_token_refiner(backend, &st, None, qwen_hidden, text_len)?
     };
 
-    // 2. Compute exact initial workspace bounds (sizing to a single tile when `spatial_window_layers` is active!)
+    // 2. Compute exact initial workspace bounds (sizing to a single tile when `spatial_window_layers` is active)
     let dummy_inv = [1.0f32; 16];
     let (eff_h, eff_w) = if !options.spatial_window_layers.is_empty() {
         let plan = CompositeWindowPlan::compile(
@@ -5594,7 +5592,7 @@ mod tests {
         let lh = 8usize;
         let lw = 8usize;
         let mut ref_vlat = vec![0.1f32; VIDEO_CHANNELS * vt * lh * lw];
-        // Inject strong motion delta on frame t=3, patch (h=1, w=2) -> token index `3*16 + 1*4 + 2 = 54`!
+        // Inject strong motion delta on frame t=3, patch (h=1, w=2) -> token index `3*16 + 1*4 + 2 = 54`.
         for c in 0..VIDEO_CHANNELS {
             for p in 0..2 {
                 for q in 0..2 {
@@ -5632,7 +5630,7 @@ mod tests {
         let dense_geo = build_general_packed_geometry(10, 5, 8, 8, 12, &dense_cond, &inv_freq);
         let sparse_geo = build_general_packed_geometry(10, 5, 8, 8, 12, &sparse_cond, &inv_freq);
 
-        // Dense RefImg = 80 tokens; Sparse RefImg = 24 tokens (56 tokens pruned = 70.0% reduction!)
+        // Dense RefImg = 80 tokens; Sparse RefImg = 24 tokens (56 tokens pruned = 70.0% reduction)
         assert_eq!(dense_geo.seq_len - sparse_geo.seq_len, 56);
         assert_eq!(sparse_geo.cond_video_rows.len(), 24 * VIDEO_PATCH_DIM);
 
@@ -5662,7 +5660,7 @@ mod tests {
                 "3D RoPE sin_tab mismatch at sparse_pos={sparse_pos} (orig_tok={orig_tok})"
             );
         }
-        // Target video RoPE angles must also match bit-for-bit (ref_cursor span preserved!):
+        // Target video RoPE angles must also match bit-for-bit (ref_cursor span preserved):
         let d_tv = dense_geo.target_video_start;
         let s_tv = sparse_geo.target_video_start;
         assert_eq!(

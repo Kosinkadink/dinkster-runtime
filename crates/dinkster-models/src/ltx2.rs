@@ -1,4 +1,4 @@
-//! LTX-2.5 22B Joint Audio-Video DiT (`Ltx2AvEngine` & `sample_ltx2_av_with_options`)
+//! LTX-2.5 22B Joint Audio-Video DiT (`Ltx2AvModel` & `sample_ltx2_av_with_options`)
 //! Built on the shared `dinkster-nn` engine (`BlockStreamer`, `CUTLASS int8_dequant` + `convrot64`
 //! `InputAct::GeluTanh`, `ck_int8_sdpa_strided` / `FlashBf16`, `ScheduleHoister`, `EasyCache`/`LazyCache`,
 //! and Multimodal `ContextWindowScheduler` with Window-Fused `BlockStreamer::run_windows`).
@@ -129,7 +129,7 @@ fn build_split_rope_cos_sin(
         let fp = &fractional_positions[t * n_pos_dims..(t + 1) * n_pos_dims];
         let row_c = &mut cos_tab[t * half_dim..(t + 1) * half_dim];
         let row_s = &mut sin_tab[t * half_dim..(t + 1) * half_dim];
-        // Note: `.transpose(-1, -2).flatten(2)` in `generate_freqs` orders `(k in 0..count, d in 0..n_pos_dims)`!
+        // Note: `.transpose(-1, -2).flatten(2)` in `generate_freqs` orders `(k in 0..count, d in 0..n_pos_dims)`.
         let mut idx = pad_size;
         for &fg in &freq_grid {
             for &pos_d in fp {
@@ -717,9 +717,9 @@ struct BlockAdaTables {
 
 /// Pre-combined per-step modulation vector uploaded in ONE slice to GPU:
 /// Per block `bi`:
-/// - `v_ada` (`[14, 4096]`: `0..9` = `v_ss + v_ts`, `9..11` = `v_prompt_ss + v_pts`, `11..15` = `ca_v_ss[:4] + ca_v_ts`, `15` = `ca_v_ss[4] + ca_a2v_gate` -> 16 * 4096!)
+/// - `v_ada` (`[14, 4096]`: `0..9` = `v_ss + v_ts`, `9..11` = `v_prompt_ss + v_pts`, `11..15` = `ca_v_ss[:4] + ca_v_ts`, `15` = `ca_v_ss[4] + ca_a2v_gate` -> 16 * 4096)
 /// - `a_ada` (`[16, 2048]`: `0..9` = `a_ss + a_ts`, `9..11` = `a_prompt_ss + a_pts`, `11..15` = `ca_a_ss[:4] + ca_a_ts`, `15` = `ca_a_ss[4] + ca_v2a_gate`)
-/// Plus output final `[2, 4096]` (`v_out_ss`) and `[2, 2048]` (`a_out_ss`)!
+/// Plus output final `[2, 4096]` (`v_out_ss`) and `[2, 2048]` (`a_out_ss`)
 const BLK_V_MOD_FLOATS: usize = 16 * LTX2_V_DIM; // 65,536
 const BLK_A_MOD_FLOATS: usize = 16 * LTX2_A_DIM; // 32,768
 const BLK_TOTAL_MOD_FLOATS: usize = BLK_V_MOD_FLOATS + BLK_A_MOD_FLOATS; // 98,304
@@ -1407,7 +1407,7 @@ impl Ltx2AvModel {
             let max_tok = self.wsl.cap_v.max(self.wsl.cap_a).max(self.wsl.cap_ctx);
             unsafe {
                 // Disjoint `[max_tok, LTX2_V_FF]` BF16 region inside `off_act` (`4 * max_tok * LTX2_V_FF * 2` bytes)
-                // so wide projections (`qkv` 12288, `to_kv` 8192, `v_ff0` 16384) never overflow `off_attn_out` into `off_zero_seg`!
+                // so wide projections (`qkv` 12288, `to_kv` 8192, `v_ff0` 16384) never overflow `off_attn_out` into `off_zero_seg`.
                 let dummy_out_wide = (self.ws.ptr_offset(self.wsl.off_act) as *mut u8)
                     .add(2 * max_tok * LTX2_V_FF * 2) as *mut c_void;
                 dinkster_hal::memset_async(
@@ -1714,7 +1714,7 @@ impl Ltx2AvModel {
             &scratch,
         )?;
 
-        // Fused strided `[m_tok, 3 * inner]` -> full-width `RMSNorm` + `Split-RoPE` -> contiguous `q`, `k` + 1 async 2D copy for `v`!
+        // Fused strided `[m_tok, 3 * inner]` -> full-width `RMSNorm` + `Split-RoPE` -> contiguous `q`, `k` + 1 async 2D copy for `v`.
         let q_ptr = ws.ptr_offset(wsl.off_q);
         let k_ptr = ws.ptr_offset(wsl.off_k);
         let qkv_u8 = ws.ptr_offset(wsl.off_qkv_or_ff) as *const u8;
@@ -2739,7 +2739,7 @@ impl Ltx2AvModel {
         Ok((vel_v, vel_a))
     }
 
-    /// Runs Euler flow-matching sampling over `sigmas` via the model-agnostic `dinkster_samplers::CFGGuider`!
+    /// Runs Euler flow-matching sampling over `sigmas` via the model-agnostic `dinkster_samplers::CFGGuider`.
     #[allow(clippy::too_many_arguments)]
     pub fn sample_euler(
         &mut self,
@@ -2975,7 +2975,7 @@ mod tests {
         let ((vc, vs), (vcc, vcs)) = build_video_3d_and_cross_rope(2, 4, 4, 25.0);
         assert_eq!(vc.len(), 32 * 2048);
         assert_eq!(vs.len(), 32 * 2048);
-        // First 2 freqs of each token are padded (`cos = 1.0`, `sin = 0.0`) because `4096/2 - 3*682 = 2`!
+        // First 2 freqs of each token are padded (`cos = 1.0`, `sin = 0.0`) because `4096/2 - 3*682 = 2`.
         assert_eq!(vc[0], 1.0);
         assert_eq!(vc[1], 1.0);
         assert_eq!(vs[0], 0.0);

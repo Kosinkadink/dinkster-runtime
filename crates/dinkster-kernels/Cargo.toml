@@ -6,9 +6,3 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-bytemuck.workspace = true
-dinkster-hal = { path = "../dinkster-hal" }
-half.workspace = true
-
-[build-dependencies]
-cc = "1.1"

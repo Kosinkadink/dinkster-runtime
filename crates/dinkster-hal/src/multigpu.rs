@@ -1,10 +1,10 @@
 //! Multi-GPU Communication Clique (`dinkster-hal::multigpu`).
-//!
+//.
 //! Unifies:
 //! 1. Direct CUDA VMM Peer-to-Peer (`cuCtxEnablePeerAccess` + `cuMemSetAccess`) across `2..=8` GPUs.
 //! 2. Coherent `MappedPortableBuffer` (`cudaHostAllocPortable | cudaHostAllocMapped`) system-atomic
 //!    barrier flags + 8-slot ring buffers so multi-GPU `AllReduce` and token `Broadcast` capture
-//!    natively inside whole-model `CUgraph`s on both Linux and Windows (`0` `libnccl.so` dependency!).
+//!    natively inside whole-model `CUgraph`s on both Linux and Windows (`0` `libnccl.so` dependency).
 //! 3. High-bandwidth P2P / pinned-staging transfers for DiT `Guidance` (split-CFG), `Window`
 //!    scatter-gather (with `58b51618`-style rank failure propagation), and `Ulysses` `AllToAll`.
 
@@ -201,7 +201,7 @@ impl MultiGpuCommClique {
         self.large_ptrs_dev[rank]
     }
 
-    /// Resets all GPU/host sequence counters and failure flags (call when all streams are idle!).
+    /// Resets all GPU/host sequence counters and failure flags (call when all streams are idle).
     pub fn reset_sequences_sync(&self) -> Result<()> {
         for be in &self.backends {
             be.bind_thread();

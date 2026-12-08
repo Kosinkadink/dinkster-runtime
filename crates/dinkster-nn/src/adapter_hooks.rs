@@ -1,6 +1,6 @@
 //! Unified Zero-Recalculation Scheduled & Conditioning-Scoped Adapter Hook Runtime
 //! (`dinkster-nn::adapter_hooks`).
-//!
+//.
 //! Unifies ComfyUI's `comfy/hooks.py` (`WeightHook`, `HookKeyframe`, `HookKeyframeGroup`,
 //! `InterpolationMethod`, per-conditioning `HookGroup` scoping) with `comfy/weight_adapter/bypass.py`:
 //! - Unscheduled global adapters on `BF16`/`INT8` can still fold at load time (`0` runtime FLOPs).
@@ -375,7 +375,7 @@ pub struct AdapterHookRuntime {
 
 impl AdapterHookRuntime {
     /// Compiles `hooks` against `targets`, packing all low-rank `(A_cat, B_cat, adapter_ids)` matrices
-    /// into one contiguous `VmmAllocation` (`0` ghost allocations!).
+    /// into one contiguous `VmmAllocation` (`0` ghost allocations).
     pub fn compile(
         backend: &Arc<CudaBackend>,
         hooks: Vec<AdapterHookSpec>,
@@ -548,7 +548,7 @@ impl AdapterHookRuntime {
     }
 
     /// Advances all `HookKeyframeGroup` schedules for `curr_sigma` and uploads `[b_lanes, num_adapters]`
-    /// scales to `scales_vmm` on `compute_stream` (`< 2 us` 64-byte async H2D copy, zero host stall!).
+    /// scales to `scales_vmm` on `compute_stream` (`< 2 us` 64-byte async H2D copy, zero host stall).
     /// `lane_mult_overrides` optionally provides explicit `[b_lanes * num_adapters]` multipliers from
     /// Python `ModelPatcher` per-conditioning `HookGroup`s.
     pub fn update_step_scales(
@@ -773,7 +773,7 @@ impl AdapterHookRuntime {
 
     /// Executes the fused bypass LoRA branch `Y += sum_k scale[lane, k] * (X @ A_k^T) @ B_k^T`
     /// in-place on `y_bf16` (`[b_lanes * s_tokens, out_features]`).
-    /// Safe to capture inside `CudaGraph`!
+    /// Safe to capture inside `CudaGraph`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn exec_site_bf16(
         &self,
@@ -823,7 +823,7 @@ mod tests {
         let _ = kfg.prepare_current_keyframe(1.0, 1.0);
         assert!((kfg.current_strength() - 1.0).abs() < 1e-6);
 
-        // Calling again at the SAME sigma (e.g. second context window!) must be idempotent!
+        // Calling again at the SAME sigma (e.g. second context window) must be idempotent!
         let changed_same = kfg.prepare_current_keyframe(1.0, 1.0);
         assert!(!changed_same);
         assert!((kfg.current_strength() - 1.0).abs() < 1e-6);
@@ -833,7 +833,7 @@ mod tests {
         assert!(changed_1);
         assert!((kfg.current_strength() - 0.75).abs() < 1e-6);
 
-        // Step 2: sigma = 0.20 (jumps past 0.50 and 0.75 since guarantee_steps == 0 on interpolated tail!) -> kf[3] (0.25)
+        // Step 2: sigma = 0.20 (jumps past 0.50 and 0.75 since guarantee_steps == 0 on interpolated tail) -> kf[3] (0.25)
         let changed_2 = kfg.prepare_current_keyframe(0.20, 1.0);
         assert!(changed_2);
         assert!((kfg.current_strength() - 0.25).abs() < 1e-6);

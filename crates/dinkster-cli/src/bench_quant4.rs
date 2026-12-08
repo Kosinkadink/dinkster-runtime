@@ -1,8 +1,8 @@
-//! Comprehensive Stage 3 Verification & Benchmark Suite (`dinkster-cli bench-stage3`).
+//! Low-Bit 4-Bit Quantization, Sparse Attention, & 16.84 MP Image Benchmark Suite (`dinkster-cli bench-quant4`).
 //!
-//! Benchmarks and verifies numerical parity across all real Stage 3 checkpoints & features:
+//! Benchmarks and verifies numerical parity across low-bit quantized checkpoints & features:
 //! 1. `Flux.1-dev` (`flux1-dev.safetensors` `BF16` vs `flux1-dev-nvfp4.safetensors` `NVFP4` on Blackwell `sm_120a`).
-//! 2. `Flux.2-dev 32B NVFP4` (`flux2-dev-nvfp4.safetensors` under a strict `24.0 GiB` VRAM budget: `56/56` blocks 100% resident!).
+//! 2. `Flux.2-dev 32B NVFP4` (`flux2-dev-nvfp4.safetensors` under a strict `24.0 GiB` VRAM budget: `56/56` blocks 100% resident).
 //! 3. `dinkster-cli quantize` (`--format nvfp4` & `--format w4a8`, `--svd-rank 0` vs `--svd-rank 32`) on `Wan` (`wan2.2_ti2v_5B_fp16` or `wan2.2_t2v_high_noise_14B_fp16`), verifying `PSNR > 24 dB` & `+dB` `SVDQuant` gain.
 //! 4. 4-Bit `Qwen3-VL` (`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` vs `qwen3vl_32b_minimax_h3_int8_convrot.safetensors` under `24.0 GiB` + `< 30 ms` `Qwen3VlPrefixCache`, plus autoregressive `Qwen3LlmModel` on `qwen3vl_8b_nvfp4` & `p-h3-image_prompt_upsampler_w4a8`).
 //! 5. `MiniMax-H3-Image` (`minimax_h3_image_pruned_int8_convrot.safetensors`) 6-step `PDD` still generation at `1024x1024` & `16.84 MP` (`4160x4048`) + `MiniMaxH3ImageVAE` (`minimax_h3_image_vae_fp16.safetensors`) & `PH3ImageVAE` (`p-h3-image_vae_int8_convrot.safetensors`).
@@ -33,7 +33,7 @@ fn make_bf16_vec(seed: u64, n: usize, scale: f32) -> Vec<bf16> {
         .collect()
 }
 
-pub fn run_bench_stage3(models_dir: &Path, scratch_dir: &Path, out_json: &Path) -> Result<()> {
+pub fn run_bench_quant4(models_dir: &Path, scratch_dir: &Path, out_json: &Path) -> Result<()> {
     std::fs::create_dir_all(scratch_dir)?;
     let mut report: BTreeMap<String, Value> = BTreeMap::new();
 
@@ -43,7 +43,7 @@ pub fn run_bench_stage3(models_dir: &Path, scratch_dir: &Path, out_json: &Path) 
     let flux1_bf16 = models_dir.join("diffusion_models/flux1-dev.safetensors");
     let flux1_nvfp4 = models_dir.join("diffusion_models/flux1-dev-nvfp4.safetensors");
     if flux1_bf16.exists() && flux1_nvfp4.exists() {
-        println!("[stage3] 1/6 Benchmarking Flux.1-dev BF16 vs NVFP4 + PV-Skip (16,640 tokens)...");
+        println!("[quant4] 1/6 Benchmarking Flux.1-dev BF16 vs NVFP4 + PV-Skip (16,640 tokens)...");
         let lat_h = 128usize; // 1024x1024
         let lat_w = 128usize;
         let s_txt = 256usize;
@@ -91,7 +91,7 @@ pub fn run_bench_stage3(models_dir: &Path, scratch_dir: &Path, out_json: &Path) 
             let out_1k = o_v.download_vec::<f32>(0, 16 * lat_h * lat_w)?;
             let vmm_gib = eng.mapped_vmm_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
 
-            // 2048x2048 (`256x256` latent -> `16,384 + 256 = 16,640` joint tokens!) dense vs FP8 PV-Skip!
+            // 2048x2048 (`256x256` latent -> `16,384 + 256 = 16,640` joint tokens) dense vs FP8 PV-Skip!
             // Construct a realistic mid-denoising spatial latent (`t = 0.35`, structured multi-scale 2D signal + noise)
             let lh2 = 256usize;
             let lw2 = 256usize;
@@ -238,11 +238,11 @@ pub fn run_bench_stage3(models_dir: &Path, scratch_dir: &Path, out_json: &Path) 
     }
 
     // ========================================================================
-    // 2. Flux.2-dev 32B NVFP4 under a strict 24.0 GiB VRAM budget (`56/56` blocks resident!)
+    // 2. Flux.2-dev 32B NVFP4 under a strict 24.0 GiB VRAM budget (`56/56` blocks resident)
     // ========================================================================
     let flux2_nvfp4 = models_dir.join("diffusion_models/flux2-dev-nvfp4.safetensors");
     if flux2_nvfp4.exists() {
-        println!("[stage3] 2/6 Benchmarking Flux.2-dev 32B NVFP4 inside 24.0 GiB VRAM budget...");
+        println!("[quant4] 2/6 Benchmarking Flux.2-dev 32B NVFP4 inside 24.0 GiB VRAM budget...");
         let be = CudaBackend::new(24usize << 30)?;
         let tl0 = Instant::now();
         let mut eng = FluxEngine::load(&be, &flux2_nvfp4)?;
@@ -313,7 +313,7 @@ pub fn run_bench_stage3(models_dir: &Path, scratch_dir: &Path, out_json: &Path) 
     .find(|p| p.exists());
     if let Some(wan_fp16) = wan_src {
         println!(
-            "[stage3] 3/6 Running dinkster-cli quantize (NVFP4 SVD-0, NVFP4 SVD-32, W4A8 SVD-32) on {}...",
+            "[quant4] 3/6 Running dinkster-cli quantize (NVFP4 SVD-0, NVFP4 SVD-32, W4A8 SVD-32) on {}...",
             wan_fp16.display()
         );
         // Fast 2-layer synthetic roundtrip test verifying 16B-aligned `comfy_quant` + `SVDQuant` header/payload layout!
@@ -477,7 +477,7 @@ pub fn run_bench_stage3(models_dir: &Path, scratch_dir: &Path, out_json: &Path) 
     let mut cached_h3_prompt: Option<(Vec<i64>, Vec<f32>)> = None;
 
     if qwen32_nvfp4.exists() && tok_json.exists() {
-        println!("[stage3] 4/6 Benchmarking 4-bit Qwen3-VL-32B NVFP4-AWQ + Prefix KV Cache inside 24.0 GiB...");
+        println!("[quant4] 4/6 Benchmarking 4-bit Qwen3-VL-32B NVFP4-AWQ + Prefix KV Cache inside 24.0 GiB...");
         let tok = MiniMaxTokenizer::from_file(tok_json)?;
         let (ids, tags) = tok.encode_t2va(OFFICIAL_PROMPT)?;
         let split_at = ids.len().saturating_sub(16).max(1); // Cached system+prompt prefix + 16-token dynamic edit suffix!
@@ -608,7 +608,7 @@ pub fn run_bench_stage3(models_dir: &Path, scratch_dir: &Path, out_json: &Path) 
     let h3_img_vae = models_dir.join("vae/comfy-models-data/minimax_h3_image_vae_fp16.safetensors");
     let ph3_img_vae = models_dir.join("vae/comfy-models-data/p-h3-image_vae_int8_convrot.safetensors");
     if h3_img_dit.exists() && h3_img_vae.exists() {
-        println!("[stage3] 5/6 Benchmarking MiniMax-H3-Image (6-step PDD @ 1024x1024 & 16.84 MP 4160x4048) + 2D Image VAEs...");
+        println!("[quant4] 5/6 Benchmarking MiniMax-H3-Image (6-step PDD @ 1024x1024 & 16.84 MP 4160x4048) + 2D Image VAEs...");
         let (tags, qwen_hidden) = cached_h3_prompt.unwrap_or_else(|| {
             let sl = 64usize;
             (vec![1i64; sl], pytorch_cpu_randn_f32(500, sl * 5120))
@@ -634,7 +634,7 @@ pub fn run_bench_stage3(models_dir: &Path, scratch_dir: &Path, out_json: &Path) 
             ph3_vae_s = Some(tp0.elapsed().as_secs_f64());
         }
 
-        // 5b. 16.84 MP (`4160x4048` pixels = `260x253` latent -> `130x127 = 16,510` DiT tokens, 6 PDD steps + 2D VAE decode)!
+        // 5b. 16.84 MP (`4160x4048` pixels = `260x253` latent -> `130x127 = 16,510` DiT tokens, 6 PDD steps + 2D VAE decode)
         let h_16mp = 260usize;
         let w_16mp = 253usize;
         let mp_val = ((h_16mp * 16) * (w_16mp * 16)) as f64 / 1_000_000.0;
@@ -682,6 +682,6 @@ pub fn run_bench_stage3(models_dir: &Path, scratch_dir: &Path, out_json: &Path) 
         }
     }
     std::fs::write(out_json, serde_json::to_string_pretty(&report)? + "\n")?;
-    println!("[stage3] Saved complete Stage 3 verification report to {}", out_json.display());
+    println!("[quant4] Saved complete 4-bit quantization & sparse-attention verification report to {}", out_json.display());
     Ok(())
 }

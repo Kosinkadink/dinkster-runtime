@@ -1,5 +1,5 @@
 //! MiniMax H3 3D Video VAE & 2D Image VAE Decoder (`MiniMaxH3VideoVAE`, `MiniMaxH3ImageVAE`, & `PH3ImageVAE`).
-//!
+//.
 //! Architectural highlights:
 //! - Unified ViT decoder auto-detecting all three MiniMax H3 VAE variants directly from `.safetensors` tensors:
 //!   1. `MiniMaxH3VideoVAE` (`minimax_h3_video_vae_{fp16,int8_convrot}.safetensors`): 36 layers, 32 heads (`dim=2048`),
@@ -629,7 +629,7 @@ pub fn decode_minimax_video_vae(
     let (z_t_padded, num_chunks, video_still_mode) = if is_image_vae {
         (1usize, 1usize, false)
     } else if t_lat == 1 {
-        // `vae.py:1006-1007`: 3D Video VAE decodes a still as 5 repeated frames and keeps `frame_pre_padding` (frame 3)!
+        // `vae.py:1006-1007`: 3D Video VAE decodes a still as 5 repeated frames and keeps `frame_pre_padding` (frame 3)
         (tokens_chunk_size, 1usize, true)
     } else {
         let (pad_t, nc) = decode_temporal_chunks(t_lat);
@@ -671,7 +671,7 @@ pub fn decode_minimax_video_vae(
         }
     }
 
-    // 2. Stem & head + workspace FIRST, then `BlockStreamer`!
+    // 2. Stem & head + workspace FIRST, then `BlockStreamer`.
     let mut head_b = BlobBuilder::with_capacity(16 << 20);
     let x_embed_spec = pack_linear(&st, "decoder.x_embedder", DType::F16, None, &mut head_b)?;
     let norm_out_w_off = head_b.push_aligned(&st.read_f16_bytes("decoder.norm_out.weight")?);

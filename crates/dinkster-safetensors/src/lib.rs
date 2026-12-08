@@ -453,7 +453,7 @@ impl SafetensorsFile {
     }
 
     /// Writes `BF16` bytes directly into `dst` from the memory-mapped archive in one parallel Rayon pass
-    /// (`0` intermediate `Vec<u8>` heap allocations and `0` extra OS page faults for `F16`/`F32` checkpoints!).
+    /// (`0` intermediate `Vec<u8>` heap allocations and `0` extra OS page faults for `F16`/`F32` checkpoints).
     pub fn write_bf16_into(&self, name: &str, dst: &mut [u8]) -> Result<()> {
         let m = self.meta(name)?;
         let raw = self.bytes(name)?;
@@ -1265,7 +1265,7 @@ mod tests {
         for v in vals {
             raw_f32.extend_from_slice(&v.to_le_bytes());
         }
-        // Use an odd-length filename ("a/data/0", 8 bytes -> 30+8=38 mod 4 == 2!) to test unaligned f32 mmap reads!
+        // Use an odd-length filename ("a/data/0", 8 bytes -> 30+8=38 mod 4 == 2) to test unaligned f32 mmap reads!
         let zip_bytes = build_minimal_stored_zip(&[("a/data.pkl", &pkl), ("a/data/0", &raw_f32)]);
         let tmp = std::env::temp_dir().join(format!("dinkster_ckpt_test_{}.ckpt", std::process::id()));
         std::fs::write(&tmp, &zip_bytes).unwrap();

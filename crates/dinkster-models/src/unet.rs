@@ -1,15 +1,15 @@
 //! Unified Convolutional UNet Engine (`ConvUNetEngine`: `SD1.5`, `SD2.x`, `SDXL`, `SDXL-Refiner`)
 //! with Native `AnimateDiff-Evolved` Motion Modules (`v1`/`v2`/`v3`/`SDXL`/`HotshotXL`/`AnimateLCM`)
 //! and Sliding Temporal Context Windows (`UniformLooped`, `UniformStandard`, `StaticStandard`, `Batched`).
-//!
+//.
 //! Features:
 //! - Transparent `.safetensors`, `.ckpt`, `.pt`, and `.pth` weights-only loading via `SafetensorsFile`.
-//! - Pure NHWC `BF16` spatial/sequence layout (zero `NCHW <-> sequence` transposes at `SpatialTransformer` boundaries!).
+//! - Pure NHWC `BF16` spatial/sequence layout (zero `NCHW <-> sequence` transposes at `SpatialTransformer` boundaries).
 //! - Vectorized `uint4` `3x3` `im2col` + `cuBLASLt` Tensor-Core GEMMs and `CuTe FlashAttention-2` across all
 //!   head dimensions (`40`, `64`, `80`, `160`) with `gridDim.y`-safe batch chunking.
-//! - Static cross-attention `K_ctx, V_ctx` hoisting across all denoising steps (eliminating 140 context GEMMs/step on SDXL!)
+//! - Static cross-attention `K_ctx, V_ctx` hoisting across all denoising steps (eliminating 140 context GEMMs/step on SDXL)
 //!   plus zero-copy `k_stride_b = 0` frame broadcasting for multi-frame `AnimateDiff`.
-//! - Single Whole-UNet (+ `AnimateDiff`!) `CudaGraph` capture & replay once warmed for a geometry.
+//! - Single Whole-UNet (+ `AnimateDiff`) `CudaGraph` capture & replay once warmed for a geometry.
 
 use crate::autoencoder_kl::{
     exec_conv2d_nhwc_bf16, exec_conv2d_nhwc_bf16_hooked, exec_groupnorm_nhwc_bf16,
@@ -49,11 +49,11 @@ const TRANSFORMER_GN_EPS: f32 = 1e-6;
 const LAYERNORM_EPS: f32 = 1e-5;
 
 #[derive(Debug, Clone)]
-pub(crate) struct DenseMatSpec {
-    pub(crate) in_features: usize,
-    pub(crate) out_features: usize,
-    pub(crate) w_bf16_off: usize,
-    pub(crate) bias_f32_off: Option<usize>,
+pub struct DenseMatSpec {
+    pub in_features: usize,
+    pub out_features: usize,
+    pub w_bf16_off: usize,
+    pub bias_f32_off: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -1342,7 +1342,7 @@ impl ConvUNetEngine {
             out_conv: hook_out_conv,
         };
 
-        // Assign deterministic AnimateDiff injection slot indices matching `AnimateDiffModel._inject`!
+        // Assign deterministic AnimateDiff injection slot indices matching `AnimateDiffModel._inject`.
         let mut next_ad_slot = 0usize;
         for ib in &mut input_blocks {
             if let InputBlockKind::Stage { ad_slot, .. } = &mut ib.kind {
@@ -2057,7 +2057,7 @@ impl ConvUNetEngine {
 
     /// Projects static cross-attention `K_ctx, V_ctx` across all `BasicTransformerBlock`s whenever `context` changes
     /// (or dynamically every step into the exact same `ctx_kv_vmm` device addresses when `attn2.to_k`/`to_v` hooks are active,
-    /// preserving 100% Whole-UNet `CudaGraph` replay!).
+    /// preserving 100% Whole-UNet `CudaGraph` replay).
     unsafe fn ensure_hoisted_context_kv(
         &mut self,
         context_bf16_dev: *const c_void,
@@ -2526,7 +2526,7 @@ impl ConvUNetEngine {
                 )?;
             }
 
-            // 2. Cross-Attention (`attn2`) using hoisted/refreshed `K_ctx, V_ctx`!
+            // 2. Cross-Attention (`attn2`) using hoisted/refreshed `K_ctx, V_ctx`.
             exec_layernorm_bf16(backend, &blk.norm2, w_base, seq_cur, seq_tmp, rows);
             exec_dense_mat_bf16(
                 backend,
@@ -2629,7 +2629,7 @@ impl ConvUNetEngine {
                     bail!("dk_fa2_fwd broadcast failed for head_dim={}", blk.head_dim);
                 }
             } else if n % b_ctx == 0 {
-                // Multi-frame CFG broadcast (e.g. `b_ctx = 2` `[uncond, cond]`, `n = 32` -> 2 launches of 16 frames with `k_stride_b = 0`)!
+                // Multi-frame CFG broadcast (e.g. `b_ctx = 2` `[uncond, cond]`, `n = 32` -> 2 launches of 16 frames with `k_stride_b = 0`)
                 let f_per = n / b_ctx;
                 let q_u8 = qkv_or_ff_buf as *const u8;
                 let out_u8 = seq_tmp as *mut u8;
@@ -2846,7 +2846,7 @@ impl ConvUNetEngine {
                     .norm
                     .b_bf16_off
                     .map_or(std::ptr::null(), |off| ad_w_base.add(off) as *const c_void);
-                // Vectorized `uint4` fused `LayerNorm + (B_cond * F, S, C) -> (B_cond * S, F, C) + Temporal PE`!
+                // Vectorized `uint4` fused `LayerNorm + (B_cond * F, S, C) -> (B_cond * S, F, C) + Temporal PE`.
                 dk_ad_ln_bfsc_to_bsfc_pe_bf16(
                     cur_bfsc,
                     ln_w,
@@ -2861,7 +2861,7 @@ impl ConvUNetEngine {
                     attn.norm.eps,
                     stream,
                 );
-                // Fused `[to_q; to_k; to_v]` GEMM -> strided CuTe FlashAttention-2 (1 GEMM instead of 3!)
+                // Fused `[to_q; to_k; to_v]` GEMM -> strided CuTe FlashAttention-2 (1 GEMM instead of 3)
                 exec_dense_mat_bf16(
                     backend,
                     &attn.to_qkv,
@@ -2932,7 +2932,7 @@ impl ConvUNetEngine {
                     0.0,
                     rows,
                 )?;
-                // Vectorized `uint4` fused `(B_cond * S, F, C) -> (B_cond * F, S, C) + Residual Add`!
+                // Vectorized `uint4` fused `(B_cond * S, F, C) -> (B_cond * F, S, C) + Residual Add`.
                 dk_ad_bsfc_to_bfsc_add_bf16(
                     bsfc_q,
                     cur_bfsc,
@@ -3159,7 +3159,7 @@ impl ConvUNetEngine {
         let ctx_in_ptr = self.last_ctx_bf16_addr as *const c_void;
         let mut stage_adain_idx = 0usize;
 
-        // 2. `input_blocks`: each block writes its final output directly into `hs_slots[id]`!
+        // 2. `input_blocks`: each block writes its final output directly into `hs_slots[id]`.
         let mut cur_ptr = in_nhwc;
         let mut cur_h = h_in;
         let mut cur_w = w_in;
@@ -3327,7 +3327,7 @@ impl ConvUNetEngine {
                     stage_adain_idx += 1;
                 }
             }
-            // Optional `T2I-Adapter` / `input` control residual injection (`openaimodel.py:880` right before `hs.append(h)`!)
+            // Optional `T2I-Adapter` / `input` control residual injection (`openaimodel.py:880` right before `hs.append(h)`)
             if let Some(Some((ctrl_in_addr, ctrl_in_scale))) = self.control_input_slots.get(id) {
                 dk_scaled_add_bf16(
                     hs_dst,
@@ -3720,7 +3720,7 @@ impl ConvUNetEngine {
         Ok(())
     }
 
-    /// Runs a single contiguous UNet (+ AnimateDiff) pass on GPU device pointers (zero-copy!).
+    /// Runs a single contiguous UNet (+ AnimateDiff) pass on GPU device pointers (zero-copy).
     #[allow(clippy::too_many_arguments)]
     unsafe fn forward_single_window_device(
         &mut self,
@@ -3857,7 +3857,7 @@ impl ConvUNetEngine {
             max_geglu_bytes = max_geglu_bytes.max(gb);
         }
 
-        // Output blocks bounds (including `cur_c + skip_c` concat width AND post-upsample 2x spatial feature size!)
+        // Output blocks bounds (including `cur_c + skip_c` concat width AND post-upsample 2x spatial feature size)
         for ob in &self.output_blocks {
             let hw = sim_h * sim_w;
             let concat_c = ob.resblock.c_in;
@@ -4030,7 +4030,7 @@ impl ConvUNetEngine {
         } else if let Some(graph) = self.graphs.get(&gkey) {
             self.backend.launch_graph(graph)?;
         } else {
-            // 1st pass: warm cuBLASLt & kernels eagerly, then capture Whole-UNet `CudaGraph`!
+            // 1st pass: warm cuBLASLt & kernels eagerly, then capture Whole-UNet `CudaGraph`.
             self.run_core_nhwc_body(
                 s_base,
                 off_in_nhwc,
@@ -4099,9 +4099,9 @@ impl ConvUNetEngine {
         Ok(())
     }
 
-    /// Zero-copy GPU device-pointer forward pass for `SD1.5`, `SD2.x`, `SDXL`, and `AnimateDiff-Evolved`!
+    /// Zero-copy GPU device-pointer forward pass for `SD1.5`, `SD2.x`, `SDXL`, and `AnimateDiff-Evolved`.
     /// Routes BOTH `AnimateDiff` sliding temporal context windows AND 2D Spatial MultiDiffusion / seamless
-    /// wrap-around tiling (and their Cartesian product!) through `dinkster_nn::window_plan::CompositeWindowPlan`.
+    /// wrap-around tiling (and their Cartesian product) through `dinkster_nn::window_plan::CompositeWindowPlan`.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn forward_device(
         &mut self,
@@ -4265,7 +4265,7 @@ impl ConvUNetEngine {
                         .unwrap()
                         .gather_joint_window_shaped(in_shape, jw, x_dev, sub_in_ptr, x_dtype)?;
 
-                    // Gather per-window `context` (`[sub_n, l_ctx, ctx_dim]`) when `b_ctx == n` (e.g. PromptTravel!)
+                    // Gather per-window `context` (`[sub_n, l_ctx, ctx_dim]`) when `b_ctx == n` (e.g. PromptTravel)
                     let (win_ctx_ptr, win_b_ctx, win_ctx_fp) =
                         if b_ctx == n && video_frames > 1 && sub_f < video_frames {
                             let idxs_i32: Vec<i32> =
@@ -4464,7 +4464,7 @@ impl ConvUNetEngine {
     }
 
     /// Exact memory footprint INCLUDING any attached `AnimateDiff-Evolved` motion modules
-    /// (zero unaccounted "ghost" `mm` parameters!).
+    /// (zero unaccounted "ghost" `mm` parameters).
     pub fn exact_footprint(&self, scratch_estimate_bytes: usize) -> ExactFootprint {
         let ad_bytes = self
             .animatediff
@@ -4561,7 +4561,7 @@ impl UnetControlResidualSlots {
         (mid, outs)
     }
 
-    /// Attaches these ControlNet residuals to `ConvUNetEngine` modulated by `table`!
+    /// Attaches these ControlNet residuals to `ConvUNetEngine` modulated by `table`.
     /// Block weight indexing follows `Advanced-ControlNet` (`output_0..N-1` where `output_0` is the
     /// deepest skip `skip_idx = N - 1`, followed by `middle_block` at `block_idx = N`).
     pub fn attach_modulated_to_unet(
@@ -4579,8 +4579,8 @@ impl UnetControlResidualSlots {
             // Let's check: `openaimodel.py` `id = 0` pops `skip_idx = 11`, wait: in ACN `apply_control`:
             // `control_output` has 12 items `[zero_conv_0 (64x64), ..., zero_conv_11 (8x8)]`; ACN weights `control_output[i] *= weights.get(i)`,
             // where `i = 0` is `zero_conv_0` (`skip_idx = 0`, 64x64, `0.0994`) and `i = 11` is `zero_conv_11` (`skip_idx = 11`, 8x8, `0.825`),
-            // and `middle` (`i = 12`) is `1.0`!).
-            // That means `skip_idx` (`0..num_out`) IS ALREADY the exact `Advanced-ControlNet` weight index `0..num_out`!!
+            // and `middle` (`i = 12`) is `1.0`).
+            // That means `skip_idx` (`0..num_out`) IS ALREADY the exact `Advanced-ControlNet` weight index `0..num_out`!.
             out_ops.push((
                 skip_idx,
                 UnetModulatedResidualOp {
@@ -5672,7 +5672,7 @@ impl UnetControlNetEngine {
             let ch = self.model_channels; // 320
             let hw_pad = (hw0 + 7) & !7;
             // Convert `guided_hint [n, hw0, 320]` NHWC -> `work2 [n, 320, hw0]` NCHW BF16,
-            // then spatial mean via `ones [1, hw_pad] * guided_nchw [320, hw_pad]^T * (1/hw0)` + `task_embedding[ct]`!
+            // then spatial mean via `ones [1, hw_pad] * guided_nchw [320, hw_pad]^T * (1/hw0)` + `task_embedding[ct]`.
             let ones_bf16 = vec![bf16::from_f32(1.0); hw_pad];
             let mut task_bf16 = Vec::with_capacity(n * ch);
             for _ in 0..n {
@@ -5768,7 +5768,7 @@ impl UnetControlNetEngine {
                 stream,
             );
             exec_dense_mat_bf16(backend, &uspec.tr_out_proj, w_base, u_tmp1, u_feat, u_feat, 1.0, n)?;
-            // 2) `x = x + c_proj(QuickGELU(c_fc(ln_2(x))))` where `QuickGELU(z) == SiLU(1.702 * z) / 1.702`!
+            // 2) `x = x + c_proj(QuickGELU(c_fc(ln_2(x))))` where `QuickGELU(z) == SiLU(1.702 * z) / 1.702`.
             exec_layernorm_bf16(backend, &uspec.tr_ln2, w_base, u_feat, u_tmp1, n);
             exec_dense_mat_bf16(
                 backend,
@@ -5785,7 +5785,7 @@ impl UnetControlNetEngine {
             dk_silu_bf16(u_tmp2, u_tmp2, mlp_elems, stream);
             dk_scale_bf16(u_tmp2, 1.0f32 / 1.702f32, mlp_elems, stream);
             exec_dense_mat_bf16(backend, &uspec.tr_mlp_proj, w_base, u_tmp2, u_feat, u_feat, 1.0, n)?;
-            // 3) `alpha = spatial_ch_projs(x) [n, 320]`, broadcast-add across `(h_in, w_in)` of `guided_hint`!
+            // 3) `alpha = spatial_ch_projs(x) [n, 320]`, broadcast-add across `(h_in, w_in)` of `guided_hint`.
             exec_dense_mat_bf16(
                 backend,
                 &uspec.spatial_ch_projs,
@@ -5831,7 +5831,7 @@ impl UnetControlNetEngine {
             n_t,
         )?;
         if let Some(uspec) = &self.union_spec {
-            // `cldm.py:343-346,403`: `c_type` one-hot (or all-zeros when untyped) -> `timestep_embedding(c_type, 256)` -> `linear_1 -> SiLU -> linear_2` added to `emb`!
+            // `cldm.py:343-346,403`: `c_type` one-hot (or all-zeros when untyped) -> `timestep_embedding(c_type, 256)` -> `linear_1 -> SiLU -> linear_2` added to `emb`.
             let mut c_type = vec![0.0f32; uspec.num_control_type];
             if let Some(ct) = self.union_control_type {
                 if ct < c_type.len() {

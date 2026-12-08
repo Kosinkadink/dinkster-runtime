@@ -1,21 +1,21 @@
 //! SOTA Native Autoregressive LLM / VLM Text Decode Engine (`Qwen3LlmModel`).
-//!
+//.
 //! Supports `Qwen3` (`0.6B` / `1.7B` / `4B` / `8B` / `14B` / `32B`), `Qwen3-VL` (`2B` / `4B` / `8B` / `32B`),
 //! `Qwen2.5`, and `Llama-3` / `Mistral` architectures in both **Dense `BF16`** and **`INT8 ConvRot`**.
-//!
+//.
 //! Key performance innovations over ComfyUI / `dinkster-inference` (`llama.py`):
 //! 1. **Sibling Weight Fusion (`[q_proj, k_proj, v_proj]` & `[gate_proj, up_proj]`)** for both `BF16` and `INT8 ConvRot`
 //!    (whereas `dinkster-inference` falls back to 5 separate `cuBLAS` `M=1` GEMMs per layer on `BF16` `Qwen3-4B`).
 //! 2. **Bandwidth-Optimal Fused `M=1` `BF16` & `INT8 ConvRot` GEMV Kernels** (`dk_bf16_gemv_fused` &
 //!    `dk_int8_gemv_convrot_fused`), folding `RMSNorm` / `SwiGLU` prologues and `AddResidual` epilogues directly
-//!    into shared-memory 128-bit `uint4`/`int4` streaming GEMVs (including fusing `final_norm` into `lm_head`!).
+//!    into shared-memory 128-bit `uint4`/`int4` streaming GEMVs (including fusing `final_norm` into `lm_head`).
 //! 3. **Tensor-Core GQA Split-KV FlashDecoding** (`dk_fa2_splitkv_decode`) with `seqlenq_ngroups_swapped`,
 //!    device-resident `*cache_pos_dev`, and fused `K_new`/`V_new` KV-cache append (`0` LSE HBM writes).
 //! 4. **On-Device Parallel Token Sampler** (`dk_llm_sample_token_bf16`: deterministic Greedy Argmax or
 //!    `Temperature + Top-K + Top-P` nucleus sampling) updating `*cur_tok_dev`, `gen_ids_dev[*step]`, and `*cache_pos_dev += 1` on GPU.
 //! 5. **Single Whole-Model `CudaGraph` Decode**: When all layers reside in VMM (`>= 12 GiB` for `4B`/`8B`),
 //!    all 36 layers + embedding gather + `final_norm` + `lm_head` + token sampler capture into **ONE single `CUgraph`**
-//!    replayed `N - 1` times back-to-back on the CUDA stream (`0` Python per-token overhead, `0` `.item()` stream stalls!).
+//!    replayed `N - 1` times back-to-back on the CUDA stream (`0` Python per-token overhead, `0` `.item()` stream stalls).
 //!    Under tight `8 GiB` VRAM budgets, `BlockStreamer` automatically streams tail blocks with per-block `CUgraph`s.
 
 use anyhow::{bail, Context, Result};
@@ -547,7 +547,7 @@ impl Qwen3LlmModel {
             (vmm, esp, lin_sp)
         };
 
-        // 2. Pack untied `lm_head` (if present) into `lm_head_gpu` VMM (zero duplicate allocation when tied!)
+        // 2. Pack untied `lm_head` (if present) into `lm_head_gpu` VMM (zero duplicate allocation when tied)
         let (lm_head_gpu, lm_head_spec) = if cfg.tie_word_embeddings {
             (None, tied_lm_spec)
         } else {
@@ -1398,7 +1398,7 @@ impl Qwen3LlmModel {
 
     /// Runs a single prefill pass over `prefix_ids` (e.g. a VLM / upsampler system template) and snapshots
     /// all layers' `[prefix_len, num_kv_heads * head_dim]` `BF16` KV cache so subsequent calls via
-    /// `generate_with_prefix_kv` only prefill `suffix_ids`!
+    /// `generate_with_prefix_kv` only prefill `suffix_ids`.
     pub fn capture_prefix_kv(&mut self, prefix_ids: &[i32]) -> Result<LlmPrefixKvSnapshot> {
         if prefix_ids.is_empty() {
             bail!("prefix_ids must contain at least 1 token");
@@ -1498,7 +1498,7 @@ impl Qwen3LlmModel {
         })
     }
 
-    /// Restores `snap`'s prefix KV cache onto GPU, prefills ONLY `suffix_ids`, and generates `sampling.max_new_tokens`!
+    /// Restores `snap`'s prefix KV cache onto GPU, prefills ONLY `suffix_ids`, and generates `sampling.max_new_tokens`.
     pub fn generate_with_prefix_kv(
         &mut self,
         snap: &LlmPrefixKvSnapshot,
@@ -2642,8 +2642,6 @@ enum TpWorkerCmd {
 struct PpStageState {
     backend: Arc<CudaBackend>,
     cfg: LlmArchConfig,
-    layer_start: usize,
-    layer_count: usize,
     embed_gpu: Option<VmmAllocation>,
     embed_spec: Option<EmbedTableSpec>,
     lm_head_gpu: Option<VmmAllocation>,
@@ -3247,8 +3245,6 @@ impl Qwen3MultiGpuEngine {
                             Ok(PpStageState {
                                 backend: be,
                                 cfg: cfg_c,
-                                layer_start: l_start,
-                                layer_count: l_cnt,
                                 embed_gpu,
                                 embed_spec,
                                 lm_head_gpu,
@@ -3709,7 +3705,7 @@ impl Qwen3MultiGpuEngine {
                     }
                     let prefill_ms = t_wall0.elapsed().as_secs_f64() * 1000.0;
 
-                    // Stage 2: Async Event-Chained Pipeline Decode (`0` CPU sync inside token loop when P2P active!)
+                    // Stage 2: Async Event-Chained Pipeline Decode (`0` CPU sync inside token loop when P2P active)
                     let t_dec0 = Instant::now();
                     let use_async_p2p = clique.has_direct_p2p() && all_graphed;
                     for _ in 0..decode_steps {
@@ -3813,7 +3809,7 @@ impl Qwen3MultiGpuEngine {
                             }
                         }
 
-                        // 3. Final stage `lm_head + sample`, then async P2P propagate `cur_tok` & `cache_pos`!
+                        // 3. Final stage `lm_head + sample`, then async P2P propagate `cur_tok` & `cache_pos`.
                         let last_idx = n_stages - 1;
                         stages[last_idx].backend.bind_thread();
                         let s_last = stages[last_idx].backend.compute_stream();

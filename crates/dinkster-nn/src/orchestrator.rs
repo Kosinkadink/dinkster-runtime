@@ -1,5 +1,5 @@
 //! Deterministic Multi-Model & Multi-Stage VRAM Orchestrator (`dinkster-nn::orchestrator`).
-//!
+//.
 //! Eliminates ComfyUI's `model_management.py` / `comfy-aimdo` pain points:
 //! 1. Zero unaccounted ("ghost") parameters: every weight, motion module, ControlNet, bypass LoRA
 //!    hook table, RoPE buffer, hoisted KV/AdaLN table, and activation scratch arena is declared in
@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 /// Parks a fixed `VmmAllocation` (`stem_head_vmm`, `ConvUNetEngine::weights_vmm`, etc.) into a cached
 /// 2 MiB hugepage `PinnedHostBuffer` mirror and unmaps 100% of its GPU VMM pages (`0` bytes residual).
-/// Repeat parks skip D2H completely and unmap in `< 0.1 ms`!
+/// Repeat parks skip D2H completely and unmap in `< 0.1 ms`.
 pub fn park_vmm_with_mirror(
     backend: &Arc<CudaBackend>,
     vmm: &mut VmmAllocation,
@@ -265,7 +265,7 @@ pub fn plan_stage_allocations(
         let arena_vmm: usize = blks[..r].iter().sum();
         let (k_slots, s_vmm) = if r < blks.len() {
             let tail_max = blks[r..].iter().copied().max().unwrap_or(gran);
-            // Reclaim difference if tail blocks are smaller than initial `max_b` (e.g. Flux SingleStream vs DoubleStream!)
+            // Reclaim difference if tail blocks are smaller than initial `max_b` (e.g. Flux SingleStream vs DoubleStream)
             let prev_reserved = slot_cost[i];
             let two_tail = 2 * tail_max;
             if prev_reserved > two_tail {
@@ -423,12 +423,12 @@ mod tests {
         assert_eq!(plan_8g.participants[0].num_resident, 12);
         assert_eq!(plan_8g.participants[0].stream_slots, 0);
 
-        // Under tighter 4.5 GiB (4608 MiB): must stream cleanly with smaller SingleStream tail slots (272 MiB * 3)!
+        // Under tighter 4.5 GiB (4608 MiB): must stream cleanly with smaller SingleStream tail slots (272 MiB * 3)
         let plan_4_5g = plan_stage_allocations(4608 << 20, gran, true, &[base_fp.clone(), lora_hook_fp.clone()])
             .expect("4.5 GiB streaming plan must succeed");
         assert!(plan_4_5g.total_assigned_vmm_bytes <= 4608 << 20);
         assert_eq!(plan_4_5g.participants[0].num_resident, 4);
-        // Since all 4 DoubleStream blocks fit resident (2600 MiB), offloaded tail is strictly 272 MiB SingleStream blocks (2 * 272 = 544 MiB, 248 MiB headroom)!
+        // Since all 4 DoubleStream blocks fit resident (2600 MiB), offloaded tail is strictly 272 MiB SingleStream blocks (2 * 272 = 544 MiB, 248 MiB headroom)
         assert_eq!(plan_4_5g.participants[0].slot_vmm_bytes, 272 << 20);
         assert_eq!(plan_4_5g.participants[0].stream_slots, 2);
 

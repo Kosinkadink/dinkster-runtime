@@ -1,0 +1,1561 @@
+//! Unified Image MMDiT & NextDiT Family Adapters (`Flux.1`, `Flux.2`, `Chroma`, `NextDiT`, `Qwen-Image`).
+
+use super::*;
+
+enum FluxLoadedSlot {
+    FluxControlNet {
+        engine: FluxControlNetEngine,
+        table: ControlScheduleDeviceTable,
+        envelope: ControlSlotEnvelope,
+        hint_vmm: VmmAllocation,
+        union_mode: Option<usize>,
+    },
+    FluxRedux {
+        redux_tokens_f32: Vec<f32>,
+        b_redux: usize,
+        s_redux: usize,
+        txt_dim: usize,
+        envelope: ControlSlotEnvelope,
+    },
+    UsoStyle {
+        projector: UsoStyleProjector,
+        uso_layers: [Vec<f32>; 3],
+        b_img: usize,
+        envelope: ControlSlotEnvelope,
+    },
+    StructuralConcat {
+        runner: FluxStructuralConcatRunner,
+        concat_vmm: Option<VmmAllocation>,
+    },
+}
+
+pub struct UnifiedFluxModel {
+    backend: Arc<CudaBackend>,
+    kind: DiffusionFamilyKind,
+    pub engine: FluxEngine,
+    cond_cache: CondDeviceCache,
+    host_io: ReusableHostIo,
+    control_slots: Vec<FluxLoadedSlot>,
+    step_state: ActiveStepState,
+}
+
+impl UnifiedFluxModel {
+    pub fn new(backend: Arc<CudaBackend>, engine: FluxEngine) -> Self {
+        let kind = if engine.is_chroma() {
+            DiffusionFamilyKind::Chroma
+        } else if engine.vec_in_dim().is_none() {
+            DiffusionFamilyKind::Flux2
+        } else {
+            DiffusionFamilyKind::Flux1
+        };
+        Self {
+            backend,
+            kind,
+            engine,
+            cond_cache: CondDeviceCache::default(),
+            host_io: ReusableHostIo::default(),
+            control_slots: Vec::new(),
+            step_state: ActiveStepState::new(),
+        }
+    }
+}
+
+impl ParkableStage for UnifiedFluxModel {
+    fn stage_name(&self) -> &str {
+        self.engine.stage_name()
+    }
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.cond_cache.clear();
+        self.host_io.clear();
+        let mut freed = self.engine.park_to_host()?;
+        for slot in &mut self.control_slots {
+            match slot {
+                FluxLoadedSlot::FluxControlNet { engine, .. } => {
+                    freed += engine.park_to_host()?;
+                }
+                FluxLoadedSlot::StructuralConcat { concat_vmm, .. } => {
+                    if let Some(v) = concat_vmm.take() {
+                        freed += v.mapped_bytes();
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(freed)
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        let mut mapped = self.engine.resume_on_gpu(headroom_bytes)?;
+        for slot in &mut self.control_slots {
+            if let FluxLoadedSlot::FluxControlNet { engine, .. } = slot {
+                mapped += engine.resume_on_gpu(headroom_bytes)?;
+            }
+        }
+        Ok(mapped)
+    }
+}
+
+impl DiffusionModel for UnifiedFluxModel {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        self.kind
+    }
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        FamilyMediaDescriptor::flux_mmdit()
+    }
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+    fn in_channels(&self) -> usize {
+        self.engine.in_channels()
+    }
+    fn out_channels(&self) -> usize {
+        self.engine.out_channels()
+    }
+    fn context_dim(&self) -> usize {
+        self.engine.context_in_dim()
+    }
+    fn patch_size(&self) -> usize {
+        self.engine.patch_size()
+    }
+    fn num_resident_blocks(&self) -> usize {
+        self.engine.num_resident_blocks()
+    }
+    fn total_blocks(&self) -> usize {
+        self.engine.total_blocks()
+    }
+    fn mapped_vmm_bytes(&self) -> usize {
+        let mut tot = self.engine.mapped_vmm_bytes();
+        for slot in &self.control_slots {
+            if let FluxLoadedSlot::FluxControlNet { engine, table, hint_vmm, .. } = slot {
+                tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes() + hint_vmm.mapped_bytes();
+            }
+        }
+        tot
+    }
+    fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.engine.attach_adapter_hooks(hooks)
+    }
+    fn clear_adapter_hooks(&mut self) {
+        self.engine.clear_adapter_hooks();
+    }
+    fn update_hook_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        self.engine
+            .update_hook_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
+    }
+    fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>) {
+        self.engine.set_window_plan_layers(layers);
+    }
+    fn clear_window_plan(&mut self) {
+        self.engine.clear_window_plan();
+    }
+    fn attach_control_slots(&mut self, slots: Vec<ControlSlotSpec>) -> Result<usize> {
+        self.clear_control_slots();
+        for spec in slots {
+            let kind_str = if let Some(ref k) = spec.kind_override {
+                k.to_ascii_lowercase()
+            } else if let Some(ref p) = spec.ckpt_path {
+                let st = SafetensorsFile::open(p)?;
+                detect_control_archive_kind(&st)?.as_str().to_string()
+            } else {
+                "structural_concat".to_string()
+            };
+
+            match kind_str.as_str() {
+                "flux_controlnet" | "controlnet" => {
+                    let ckpt = spec
+                        .ckpt_path
+                        .as_ref()
+                        .context("FluxControlNet slot requires 'ckpt_path'")?;
+                    let hint = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("FluxControlNet slot requires 'hint' tensor")?;
+                    let eng = FluxControlNetEngine::load(&self.backend, ckpt)?;
+                    let hint_nchw = if spec.hint_shape.len() == 4
+                        && spec.hint_shape[3] <= 4
+                        && spec.hint_shape[1] > 8
+                    {
+                        image_4d_to_nchw(hint, &spec.hint_shape)?.0
+                    } else {
+                        hint.as_ref().clone()
+                    };
+                    let hint_vmm = VmmAllocation::alloc(&self.backend, (hint_nchw.len() * 4).max(256))?;
+                    hint_vmm.copy_from_host_async(
+                        0,
+                        bytemuck::cast_slice(&hint_nchw),
+                        self.backend.compute_stream(),
+                    )?;
+                    self.backend.sync_compute()?;
+                    let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
+                    self.control_slots.push(FluxLoadedSlot::FluxControlNet {
+                        engine: eng,
+                        table,
+                        envelope: spec.envelope,
+                        hint_vmm,
+                        union_mode: spec.union_control_type,
+                    });
+                }
+                "flux_redux" | "redux" => {
+                    let ckpt = spec
+                        .ckpt_path
+                        .as_ref()
+                        .context("FluxRedux slot requires 'ckpt_path'")?;
+                    let hint = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("FluxRedux slot requires 'hint' image or SigLIP features")?;
+                    let mut proj = FluxReduxProjector::load(&self.backend, ckpt)?;
+                    let (siglip_f32, b_redux, s_redux) = if let Some(ref vp) = spec.vision_ckpt_path {
+                        let mut ve = VisionEncoderEngine::load(&self.backend, vp)?;
+                        let (nhwc, b_i, h_i, w_i, c_i) = image_4d_to_nhwc(hint, &spec.hint_shape)?;
+                        let vout = ve.encode_rgb_nhwc_f32(&nhwc, b_i, h_i, w_i, c_i, true)?;
+                        (vout.last_hidden_state, vout.batch_size, vout.seq_len)
+                    } else {
+                        let (b_r, s_r) = match spec.hint_shape.as_slice() {
+                            &[b, s, _] => (b, s),
+                            &[s, _] => (1, s),
+                            other => bail!("FluxRedux pre-encoded hint expected [B, S, D], got {:?}", other),
+                        };
+                        (hint.as_ref().clone(), b_r, s_r)
+                    };
+                    let redux_tokens_f32 =
+                        proj.project_siglip_f32(&siglip_f32, b_redux, s_redux, 1.0)?;
+                    let txt_dim = proj.out_dim();
+                    self.control_slots.push(FluxLoadedSlot::FluxRedux {
+                        redux_tokens_f32,
+                        b_redux,
+                        s_redux,
+                        txt_dim,
+                        envelope: spec.envelope,
+                    });
+                }
+                "uso_style" | "uso" => {
+                    let ckpt = spec
+                        .ckpt_path
+                        .as_ref()
+                        .context("UsoStyle slot requires 'ckpt_path'")?;
+                    let hint = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("UsoStyle slot requires 'hint' image or USO SigLIP layers")?;
+                    let projector = UsoStyleProjector::load(&self.backend, ckpt)?;
+                    let (uso_layers, b_img) = if let Some(ref vp) = spec.vision_ckpt_path {
+                        let mut ve = VisionEncoderEngine::load(&self.backend, vp)?;
+                        let (nhwc, b_i, h_i, w_i, c_i) = image_4d_to_nhwc(hint, &spec.hint_shape)?;
+                        let vout = ve.encode_rgb_nhwc_f32(&nhwc, b_i, h_i, w_i, c_i, true)?;
+                        let layers = vout
+                            .uso_hidden_states
+                            .context("VisionEncoderEngine did not produce SigLIP USO hidden states")?;
+                        (layers, vout.batch_size)
+                    } else if spec.hint_shape.len() == 4 && spec.hint_shape[0] == 3 {
+                        let b_i = spec.hint_shape[1];
+                        let chunk = b_i * spec.hint_shape[2] * spec.hint_shape[3];
+                        (
+                            [
+                                hint[0..chunk].to_vec(),
+                                hint[chunk..2 * chunk].to_vec(),
+                                hint[2 * chunk..3 * chunk].to_vec(),
+                            ],
+                            b_i,
+                        )
+                    } else {
+                        bail!(
+                            "UsoStyle without 'vision_ckpt_path' expects [3, B, 729, 1152] hint, got {:?}",
+                            spec.hint_shape
+                        );
+                    };
+                    self.control_slots.push(FluxLoadedSlot::UsoStyle {
+                        projector,
+                        uso_layers,
+                        b_img,
+                        envelope: spec.envelope,
+                    });
+                }
+                "structural_concat" | "flux_fill" | "flux_structural_concat" => {
+                    let hint = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("Flux structural_concat slot requires 'hint' latent tensor")?;
+                    if spec.hint_shape.len() != 4 {
+                        bail!(
+                            "Flux structural_concat hint expected 4D [B, C, H, W], got {:?}",
+                            spec.hint_shape
+                        );
+                    }
+                    let (b_c, c_c, h_lat, w_lat) = (
+                        spec.hint_shape[0],
+                        spec.hint_shape[1],
+                        spec.hint_shape[2],
+                        spec.hint_shape[3],
+                    );
+                    let extra_ch = self
+                        .engine
+                        .in_channels()
+                        .saturating_sub(self.engine.out_channels());
+                    if extra_ch == 0 {
+                        bail!("Flux model in_channels == out_channels (no structural_concat channels)");
+                    }
+                    let runner = FluxStructuralConcatRunner::new(
+                        extra_ch,
+                        hint,
+                        spec.apply_process_in,
+                        b_c,
+                        c_c,
+                        h_lat,
+                        w_lat,
+                        spec.mask_f32.as_deref().map(|v| v.as_slice()),
+                        spec.envelope,
+                    )?;
+                    self.control_slots.push(FluxLoadedSlot::StructuralConcat {
+                        runner,
+                        concat_vmm: None,
+                    });
+                }
+                other => bail!("Unsupported control_slot kind '{other}' for Flux family"),
+            }
+        }
+        Ok(self.control_slots.len())
+    }
+    fn clear_control_slots(&mut self) {
+        self.control_slots.clear();
+        self.engine.clear_control_residual_slots();
+        self.engine.clear_uso_post_txt_prefix();
+    }
+    fn update_control_step(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        step_percent_override: Option<f32>,
+        total_frames: Option<usize>,
+        active_t_indices: Option<&[usize]>,
+        y_norm: (f32, f32),
+        x_norm: (f32, f32),
+    ) -> Result<()> {
+        self.step_state.sigma = curr_sigma;
+        self.step_state.max_sigma = max_sigma;
+        if let Some(p) = step_percent_override {
+            self.step_state.percent = p.clamp(0.0, 1.0);
+            self.step_state.percent_explicit = true;
+        } else {
+            self.step_state.percent = family_sigma_to_percent(self.kind, curr_sigma, max_sigma);
+            self.step_state.percent_explicit = false;
+        }
+        self.step_state.total_frames = total_frames;
+        self.step_state.active_t_indices = active_t_indices.map(|s| s.to_vec());
+        self.step_state.y_norm = y_norm;
+        self.step_state.x_norm = x_norm;
+        Ok(())
+    }
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        if self.engine.is_parked() {
+            self.engine.resume_on_gpu(512 << 20)?;
+        }
+        let b_lanes = (shape.b * shape.f).max(1);
+        let percent = self.step_state.effective_percent(self.kind, timesteps);
+        let mut step_ss = self.step_state.clone();
+        if let Some((fh, fw)) = full_spatial_hw {
+            let p = self.engine.patch_size();
+            let y0 = (tile_yx_patch_offset.0 * (p as f32)) / (fh.max(1) as f32);
+            let x0 = (tile_yx_patch_offset.1 * (p as f32)) / (fw.max(1) as f32);
+            step_ss.y_norm = (y0.clamp(0.0, 1.0), (y0 + (shape.h as f32) / (fh.max(1) as f32)).clamp(0.0, 1.0));
+            step_ss.x_norm = (x0.clamp(0.0, 1.0), (x0 + (shape.w as f32) / (fw.max(1) as f32)).clamp(0.0, 1.0));
+        }
+
+        // 1. Optional Flux.1-Redux T5 context token extension & StructuralConcat channel expansion
+        let mut eff_cond: Option<DiffusionConditioning> = None;
+        let mut eff_x_dev = x_dev;
+        let mut eff_x_dtype = x_dtype;
+
+        for slot in &mut self.control_slots {
+            match slot {
+                FluxLoadedSlot::FluxRedux {
+                    redux_tokens_f32,
+                    b_redux,
+                    s_redux,
+                    txt_dim,
+                    envelope,
+                } => {
+                    let (lf, bw, active) = if b_lanes == 1 && cond.is_uncond_lane {
+                        let (lf2, bw, _) = envelope.evaluate_step_grid(percent, 2, 1, &[0], 1, None);
+                        let sc = lf2[1] * bw[0];
+                        (vec![sc], vec![1.0], sc.abs() > 1e-8)
+                    } else {
+                        envelope.evaluate_step_grid(percent, b_lanes, 1, &[0], 1, None)
+                    };
+                    if active {
+                        let base_c = eff_cond.as_ref().unwrap_or(cond);
+                        let b_txt = base_c.b_ctx.max(b_lanes);
+                        let bw0 = bw[0];
+                        let mut expanded_ctx = if base_c.b_ctx == b_txt {
+                            base_c.context_f32.as_ref().clone()
+                        } else {
+                            let mut v = Vec::with_capacity(b_txt * base_c.s_txt * base_c.txt_dim);
+                            for li in 0..b_txt {
+                                let si = li % base_c.b_ctx.max(1);
+                                let chunk = base_c.s_txt * base_c.txt_dim;
+                                v.extend_from_slice(&base_c.context_f32[si * chunk..(si + 1) * chunk]);
+                            }
+                            v
+                        };
+                        let mut scaled_redux = Vec::with_capacity(b_txt * (*s_redux) * (*txt_dim));
+                        for li in 0..b_txt {
+                            let ri = li % (*b_redux).max(1);
+                            let sc = lf[li.min(lf.len() - 1)] * bw0;
+                            let r_slice =
+                                &redux_tokens_f32[ri * (*s_redux) * (*txt_dim)..(ri + 1) * (*s_redux) * (*txt_dim)];
+                            for &rv in r_slice {
+                                scaled_redux.push(rv * sc);
+                            }
+                        }
+                        let (cat_ctx, new_s) = FluxReduxProjector::append_to_t5_context_f32(
+                            &mut expanded_ctx,
+                            b_txt,
+                            base_c.s_txt,
+                            &scaled_redux,
+                            b_txt,
+                            *s_redux,
+                            *txt_dim,
+                        )?;
+                        let mut next_c = base_c.clone();
+                        next_c.context_f32 = Arc::new(cat_ctx);
+                        next_c.b_ctx = b_txt;
+                        next_c.s_txt = new_s;
+                        eff_cond = Some(next_c);
+                    }
+                }
+                FluxLoadedSlot::StructuralConcat { runner, concat_vmm } => {
+                    if shape.c < self.engine.in_channels() {
+                        let x_host = download_device_tensor_to_f32(
+                            &self.backend,
+                            eff_x_dev,
+                            eff_x_dtype,
+                            b_lanes * shape.c * shape.h * shape.w,
+                        )?;
+                        let mut eval_env = runner.envelope.clone();
+                        if b_lanes == 1 && cond.is_uncond_lane {
+                            let (lf2, bw, _) =
+                                eval_env.evaluate_step_grid(percent, 2, 1, &[0], 1, None);
+                            eval_env.strength = lf2[1] * bw[0];
+                            eval_env.start_percent = 0.0;
+                            eval_env.end_percent = 1.0;
+                            eval_env.timestep_keyframes = None;
+                        }
+                        let cat_f32 = if b_lanes == 1 && cond.is_uncond_lane {
+                            let mut tmp_r = runner.clone();
+                            tmp_r.envelope = eval_env;
+                            tmp_r.concat_with_noisy_x(
+                                &x_host,
+                                b_lanes,
+                                shape.c,
+                                shape.h,
+                                shape.w,
+                                percent,
+                                step_ss.y_norm,
+                                step_ss.x_norm,
+                            )?
+                        } else {
+                            runner.concat_with_noisy_x(
+                                &x_host,
+                                b_lanes,
+                                shape.c,
+                                shape.h,
+                                shape.w,
+                                percent,
+                                step_ss.y_norm,
+                                step_ss.x_norm,
+                            )?
+                        };
+                        let need = (cat_f32.len() * 4).max(256);
+                        if concat_vmm.as_ref().map(|v| v.mapped_bytes() < need).unwrap_or(true) {
+                            *concat_vmm = Some(VmmAllocation::alloc(&self.backend, need)?);
+                        }
+                        let cv = concat_vmm.as_ref().unwrap();
+                        cv.copy_from_host_async(
+                            0,
+                            bytemuck::cast_slice(&cat_f32),
+                            self.backend.compute_stream(),
+                        )?;
+                        eff_x_dev = cv.as_ptr();
+                        eff_x_dtype = DType::F32;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let active_cond = eff_cond.as_ref().unwrap_or(cond);
+        let (ctx_ptr, _, y_ptr, _, _) = self.cond_cache.ensure_cond(&self.backend, active_cond)?;
+        let g_arr = active_cond.guidance.map(|g| [g]);
+
+        // 2. Attach FluxControlNet residual ops & USO Style post-`txt_in` prefix
+        self.engine.clear_control_residual_slots();
+        self.engine.clear_uso_post_txt_prefix();
+        let n_double = self.engine.depth_double();
+        let n_single = self.engine.depth_single();
+        let tot_flux_blocks = (n_double + n_single).max(1);
+
+        for slot in &mut self.control_slots {
+            match slot {
+                FluxLoadedSlot::FluxControlNet {
+                    engine: cn,
+                    table,
+                    envelope,
+                    hint_vmm,
+                    union_mode,
+                } => {
+                    if upload_slot_schedule_for_step(
+                        envelope,
+                        table,
+                        percent,
+                        b_lanes,
+                        active_cond.is_uncond_lane,
+                        1,
+                        &step_ss,
+                        tot_flux_blocks,
+                        Some(n_double),
+                    )? {
+                        let _ = cn.forward_device(
+                            eff_x_dev,
+                            eff_x_dtype,
+                            hint_vmm.as_ptr(),
+                            DType::F32,
+                            timesteps,
+                            g_arr.as_ref().map(|a| a.as_slice()),
+                            ctx_ptr,
+                            active_cond.s_txt,
+                            y_ptr,
+                            *union_mode,
+                            b_lanes,
+                            shape.h,
+                            shape.w,
+                            n_double,
+                            n_single,
+                            1.0,
+                        )?;
+                        let (d_ops, s_ops) =
+                            cn.modulated_ops(n_double, n_single, table as *const ControlScheduleDeviceTable);
+                        self.engine.add_modulated_control_ops(&d_ops, &s_ops);
+                    }
+                }
+                FluxLoadedSlot::UsoStyle {
+                    projector,
+                    uso_layers,
+                    b_img,
+                    envelope,
+                } => {
+                    let (lf, bw, active) = if b_lanes == 1 && active_cond.is_uncond_lane {
+                        let (lf2, bw, _) = envelope.evaluate_step_grid(percent, 2, 1, &[0], 1, None);
+                        let sc = lf2[1] * bw[0];
+                        (vec![sc], vec![1.0], sc.abs() > 1e-8)
+                    } else {
+                        envelope.evaluate_step_grid(percent, b_lanes, 1, &[0], 1, None)
+                    };
+                    if active {
+                        let bw0 = bw[0];
+                        let lane_scales: Vec<f32> = lf.into_iter().map(|v| v * bw0).collect();
+                        let (u_ptr, b_u, s_u) =
+                            projector.project_to_device_bf16(uso_layers, *b_img, &lane_scales)?;
+                        self.engine.set_uso_post_txt_prefix(u_ptr, b_u, s_u);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let res = if tile_yx_patch_offset.0.abs() > 1e-6 || tile_yx_patch_offset.1.abs() > 1e-6 {
+            self.engine.forward_single_tile_device(
+                eff_x_dev,
+                eff_x_dtype,
+                timesteps,
+                ctx_ptr,
+                active_cond.s_txt,
+                y_ptr,
+                g_arr.as_ref().map(|a| a.as_slice()),
+                out_dev,
+                out_dtype,
+                b_lanes,
+                shape.h,
+                shape.w,
+                tile_yx_patch_offset.0,
+                tile_yx_patch_offset.1,
+            )
+        } else {
+            self.engine.forward_device(
+                eff_x_dev,
+                eff_x_dtype,
+                timesteps,
+                ctx_ptr,
+                active_cond.s_txt,
+                y_ptr,
+                g_arr.as_ref().map(|a| a.as_slice()),
+                out_dev,
+                out_dtype,
+                b_lanes,
+                shape.h,
+                shape.w,
+            )
+        };
+        self.engine.clear_control_residual_slots();
+        self.engine.clear_uso_post_txt_prefix();
+        res
+    }
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let out_elems = shape.b * shape.f * self.engine.out_channels() * shape.h * shape.w;
+        let (x_ptr, out_ptr) = self.host_io.prepare(&self.backend, x_f32, out_elems)?;
+        unsafe {
+            self.forward_raw_device(
+                x_ptr,
+                DType::F32,
+                shape,
+                timesteps,
+                cond,
+                tile_yx_patch_offset,
+                full_spatial_hw,
+                out_ptr,
+                DType::F32,
+            )?;
+        }
+        self.host_io.finish(&self.backend, out_elems)
+    }
+}
+
+
+struct NextDiTLoadedSlot {
+    engine: NextDiTFunControlEngine,
+    table: ControlScheduleDeviceTable,
+    envelope: ControlSlotEnvelope,
+}
+
+pub struct UnifiedNextDiTModel {
+    backend: Arc<CudaBackend>,
+    pub engine: NextDiTEngine,
+    cond_cache: CondDeviceCache,
+    host_io: ReusableHostIo,
+    control_slots: Vec<NextDiTLoadedSlot>,
+    step_state: ActiveStepState,
+}
+
+impl UnifiedNextDiTModel {
+    pub fn new(backend: Arc<CudaBackend>, engine: NextDiTEngine) -> Self {
+        Self {
+            backend,
+            engine,
+            cond_cache: CondDeviceCache::default(),
+            host_io: ReusableHostIo::default(),
+            control_slots: Vec::new(),
+            step_state: ActiveStepState::new(),
+        }
+    }
+}
+
+impl ParkableStage for UnifiedNextDiTModel {
+    fn stage_name(&self) -> &str {
+        self.engine.stage_name()
+    }
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.cond_cache.clear();
+        self.host_io.clear();
+        let mut freed = self.engine.park_to_host()?;
+        for slot in &mut self.control_slots {
+            freed += slot.engine.park_to_host()?;
+        }
+        Ok(freed)
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        let mut mapped = self.engine.resume_on_gpu(headroom_bytes)?;
+        for slot in &mut self.control_slots {
+            mapped += slot.engine.resume_on_gpu(headroom_bytes)?;
+        }
+        Ok(mapped)
+    }
+}
+
+impl DiffusionModel for UnifiedNextDiTModel {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::NextDiT
+    }
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        FamilyMediaDescriptor {
+            family_name: "nextdit",
+            has_temporal: false,
+            temporal_wrappable: false,
+            spatial_wrappable: true,
+            temporal_chunk_rule: None,
+            secondary_temporal_profile: None,
+        }
+    }
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+    fn in_channels(&self) -> usize {
+        self.engine.in_channels()
+    }
+    fn out_channels(&self) -> usize {
+        self.engine.out_channels()
+    }
+    fn context_dim(&self) -> usize {
+        self.engine.cap_feat_dim()
+    }
+    fn patch_size(&self) -> usize {
+        self.engine.patch_size()
+    }
+    fn num_resident_blocks(&self) -> usize {
+        self.engine.num_resident_blocks()
+    }
+    fn total_blocks(&self) -> usize {
+        self.engine.total_blocks()
+    }
+    fn mapped_vmm_bytes(&self) -> usize {
+        let mut tot = self.engine.mapped_vmm_bytes();
+        for s in &self.control_slots {
+            tot += s.engine.mapped_vmm_bytes() + s.table.mapped_vmm_bytes();
+        }
+        tot
+    }
+    fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.engine.attach_adapter_hooks(hooks)
+    }
+    fn clear_adapter_hooks(&mut self) {
+        self.engine.clear_adapter_hooks();
+    }
+    fn update_hook_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        self.engine
+            .update_hook_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
+    }
+    fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>) {
+        self.engine.set_window_plan_layers(layers);
+    }
+    fn clear_window_plan(&mut self) {
+        self.engine.clear_window_plan();
+    }
+    fn attach_control_slots(&mut self, slots: Vec<ControlSlotSpec>) -> Result<usize> {
+        self.clear_control_slots();
+        for spec in slots {
+            let ckpt = spec
+                .ckpt_path
+                .as_ref()
+                .context("NextDiT control_slot requires 'ckpt_path'")?;
+            let mut eng = NextDiTFunControlEngine::load(&self.backend, ckpt)?;
+            let (b_c, c_c, h_lat, w_lat) = if !spec.hint_shape.is_empty() {
+                if spec.hint_shape.len() != 4 {
+                    bail!("NextDiT Fun control 'hint' expected 4D [B, C, H, W], got {:?}", spec.hint_shape);
+                }
+                (spec.hint_shape[0], spec.hint_shape[1], spec.hint_shape[2], spec.hint_shape[3])
+            } else if !spec.inpaint_shape.is_empty() {
+                if spec.inpaint_shape.len() != 4 {
+                    bail!("NextDiT Fun control 'inpaint' expected 4D [B, C, H, W], got {:?}", spec.inpaint_shape);
+                }
+                (spec.inpaint_shape[0], 0, spec.inpaint_shape[2], spec.inpaint_shape[3])
+            } else {
+                bail!("NextDiT Fun control slot requires 'hint' or 'inpaint' latent tensor");
+            };
+            eng.prepare_latent_cond_host_f32(
+                spec.hint_f32.as_deref().map(|v| v.as_slice()),
+                spec.mask_f32.as_deref().map(|v| v.as_slice()),
+                spec.inpaint_f32.as_deref().map(|v| v.as_slice()),
+                spec.inpaint_mask_is_regen,
+                spec.apply_process_in,
+                b_c,
+                c_c,
+                h_lat,
+                w_lat,
+            )?;
+            let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
+            self.control_slots.push(NextDiTLoadedSlot {
+                engine: eng,
+                table,
+                envelope: spec.envelope,
+            });
+        }
+        Ok(self.control_slots.len())
+    }
+    fn clear_control_slots(&mut self) {
+        self.engine.clear_control_hooks();
+        self.control_slots.clear();
+    }
+    fn update_control_step(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        step_percent_override: Option<f32>,
+        total_frames: Option<usize>,
+        active_t_indices: Option<&[usize]>,
+        y_norm: (f32, f32),
+        x_norm: (f32, f32),
+    ) -> Result<()> {
+        self.step_state.sigma = curr_sigma;
+        self.step_state.max_sigma = max_sigma;
+        if let Some(p) = step_percent_override {
+            self.step_state.percent = p.clamp(0.0, 1.0);
+            self.step_state.percent_explicit = true;
+        } else {
+            self.step_state.percent =
+                family_sigma_to_percent(DiffusionFamilyKind::NextDiT, curr_sigma, max_sigma);
+            self.step_state.percent_explicit = false;
+        }
+        self.step_state.total_frames = total_frames;
+        self.step_state.active_t_indices = active_t_indices.map(|s| s.to_vec());
+        self.step_state.y_norm = y_norm;
+        self.step_state.x_norm = x_norm;
+        Ok(())
+    }
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        if self.engine.is_parked() {
+            self.engine.resume_on_gpu(512 << 20)?;
+        }
+        let (ctx_ptr, _, _, _, _) = self.cond_cache.ensure_cond(&self.backend, cond)?;
+        let b = shape.b * shape.f;
+        let b_ctx = cond.b_ctx.max(1);
+        let percent = self
+            .step_state
+            .effective_percent(DiffusionFamilyKind::NextDiT, timesteps);
+        let mut step_ss = self.step_state.clone();
+        if let Some((fh, fw)) = full_spatial_hw {
+            let p = self.engine.patch_size();
+            let y0 = (tile_yx_patch_offset.0 * (p as f32)) / (fh.max(1) as f32);
+            let x0 = (tile_yx_patch_offset.1 * (p as f32)) / (fw.max(1) as f32);
+            step_ss.y_norm = (
+                y0.clamp(0.0, 1.0),
+                (y0 + (shape.h as f32) / (fh.max(1) as f32)).clamp(0.0, 1.0),
+            );
+            step_ss.x_norm = (
+                x0.clamp(0.0, 1.0),
+                (x0 + (shape.w as f32) / (fw.max(1) as f32)).clamp(0.0, 1.0),
+            );
+        }
+
+        self.engine.clear_control_hooks();
+        let mut hooks: Vec<*mut dyn NextDiTControlHook> = Vec::new();
+        for slot in &mut self.control_slots {
+            if slot.engine.is_parked() {
+                slot.engine.resume_on_gpu(512 << 20)?;
+            }
+            let nb = slot.engine.n_control_layers().max(1);
+            if upload_slot_schedule_for_step(
+                &slot.envelope,
+                &mut slot.table,
+                percent,
+                b.max(1),
+                cond.is_uncond_lane,
+                1,
+                &step_ss,
+                nb,
+                None,
+            )? {
+                slot.engine
+                    .set_schedule_table(&slot.table as *const ControlScheduleDeviceTable);
+                hooks.push(&mut slot.engine as *mut dyn NextDiTControlHook);
+            }
+        }
+        if !hooks.is_empty() {
+            self.engine.set_control_hooks(hooks);
+        }
+
+        let res = if tile_yx_patch_offset.0.abs() > 1e-6 || tile_yx_patch_offset.1.abs() > 1e-6 {
+            self.engine.forward_tile_device(
+                x_dev,
+                b,
+                shape.c,
+                shape.h,
+                shape.w,
+                x_dtype,
+                timesteps,
+                ctx_ptr,
+                b_ctx,
+                cond.s_txt,
+                tile_yx_patch_offset.0,
+                tile_yx_patch_offset.1,
+                out_dev,
+                out_dtype,
+            )
+        } else {
+            self.engine.forward_device(
+                x_dev,
+                b,
+                shape.c,
+                shape.h,
+                shape.w,
+                x_dtype,
+                timesteps,
+                ctx_ptr,
+                b_ctx,
+                cond.s_txt,
+                out_dev,
+                out_dtype,
+            )
+        };
+        self.engine.clear_control_hooks();
+        res
+    }
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let out_elems = shape.b * shape.f * self.engine.out_channels() * shape.h * shape.w;
+        let (x_ptr, out_ptr) = self.host_io.prepare(&self.backend, x_f32, out_elems)?;
+        unsafe {
+            self.forward_raw_device(
+                x_ptr,
+                DType::F32,
+                shape,
+                timesteps,
+                cond,
+                tile_yx_patch_offset,
+                full_spatial_hw,
+                out_ptr,
+                DType::F32,
+            )?;
+        }
+        self.host_io.finish(&self.backend, out_elems)
+    }
+}
+
+
+enum QwenLoadedSlot {
+    InstantXControlNet {
+        engine: QwenImageControlNetEngine,
+        table: ControlScheduleDeviceTable,
+        envelope: ControlSlotEnvelope,
+        hint_vmm: VmmAllocation,
+    },
+    DiffSynthBlockWise {
+        engine: QwenImageDiffSynthBlockWiseEngine,
+        table: ControlScheduleDeviceTable,
+        envelope: ControlSlotEnvelope,
+    },
+    FunControl {
+        engine: QwenImageFunControlEngine,
+        table: ControlScheduleDeviceTable,
+        envelope: ControlSlotEnvelope,
+        hint_vmm: VmmAllocation,
+        hint_c: usize,
+    },
+}
+
+pub struct UnifiedQwenImageModel {
+    backend: Arc<CudaBackend>,
+    pub engine: QwenImageEngine,
+    cond_cache: CondDeviceCache,
+    host_io: ReusableHostIo,
+    control_slots: Vec<QwenLoadedSlot>,
+    step_state: ActiveStepState,
+}
+
+impl UnifiedQwenImageModel {
+    pub fn new(backend: Arc<CudaBackend>, engine: QwenImageEngine) -> Self {
+        Self {
+            backend,
+            engine,
+            cond_cache: CondDeviceCache::default(),
+            host_io: ReusableHostIo::default(),
+            control_slots: Vec::new(),
+            step_state: ActiveStepState::new(),
+        }
+    }
+}
+
+impl ParkableStage for UnifiedQwenImageModel {
+    fn stage_name(&self) -> &str {
+        self.engine.stage_name()
+    }
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.cond_cache.clear();
+        self.host_io.clear();
+        let mut freed = self.engine.park_to_host()?;
+        for slot in &mut self.control_slots {
+            match slot {
+                QwenLoadedSlot::InstantXControlNet { engine, .. } => {
+                    freed += engine.park_to_host()?;
+                }
+                QwenLoadedSlot::DiffSynthBlockWise { engine, .. } => {
+                    freed += engine.park_to_host()?;
+                }
+                QwenLoadedSlot::FunControl { engine, .. } => {
+                    freed += engine.park_to_host()?;
+                }
+            }
+        }
+        Ok(freed)
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        let mut mapped = self.engine.resume_on_gpu(headroom_bytes)?;
+        for slot in &mut self.control_slots {
+            match slot {
+                QwenLoadedSlot::InstantXControlNet { engine, .. } => {
+                    mapped += engine.resume_on_gpu(headroom_bytes)?;
+                }
+                QwenLoadedSlot::DiffSynthBlockWise { engine, .. } => {
+                    mapped += engine.resume_on_gpu(headroom_bytes)?;
+                }
+                QwenLoadedSlot::FunControl { engine, .. } => {
+                    mapped += engine.resume_on_gpu(headroom_bytes)?;
+                }
+            }
+        }
+        Ok(mapped)
+    }
+}
+
+impl DiffusionModel for UnifiedQwenImageModel {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::QwenImage
+    }
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        FamilyMediaDescriptor {
+            family_name: "qwen_image",
+            has_temporal: false,
+            temporal_wrappable: false,
+            spatial_wrappable: true,
+            temporal_chunk_rule: None,
+            secondary_temporal_profile: None,
+        }
+    }
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+    fn in_channels(&self) -> usize {
+        self.engine.in_channels()
+    }
+    fn out_channels(&self) -> usize {
+        self.engine.out_channels()
+    }
+    fn context_dim(&self) -> usize {
+        self.engine.joint_attention_dim()
+    }
+    fn patch_size(&self) -> usize {
+        self.engine.patch_size()
+    }
+    fn num_resident_blocks(&self) -> usize {
+        self.engine.num_resident_blocks()
+    }
+    fn total_blocks(&self) -> usize {
+        self.engine.num_layers()
+    }
+    fn mapped_vmm_bytes(&self) -> usize {
+        let mut tot = self.engine.mapped_vmm_bytes();
+        for slot in &self.control_slots {
+            match slot {
+                QwenLoadedSlot::InstantXControlNet { engine, table, hint_vmm, .. } => {
+                    tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes() + hint_vmm.mapped_bytes();
+                }
+                QwenLoadedSlot::DiffSynthBlockWise { engine, table, .. } => {
+                    tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes();
+                }
+                QwenLoadedSlot::FunControl { engine, table, hint_vmm, .. } => {
+                    tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes() + hint_vmm.mapped_bytes();
+                }
+            }
+        }
+        tot
+    }
+    fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.engine.attach_adapter_hooks(hooks)
+    }
+    fn clear_adapter_hooks(&mut self) {
+        self.engine.clear_adapter_hooks();
+    }
+    fn update_hook_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        self.engine
+            .update_hook_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
+    }
+    fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>) {
+        self.engine.set_window_plan_layers(layers);
+    }
+    fn clear_window_plan(&mut self) {
+        self.engine.clear_window_plan();
+    }
+    fn attach_control_slots(&mut self, slots: Vec<ControlSlotSpec>) -> Result<usize> {
+        self.clear_control_slots();
+        for spec in slots {
+            let ckpt = spec
+                .ckpt_path
+                .as_ref()
+                .context("QwenImage control_slot requires 'ckpt_path'")?;
+            let st = SafetensorsFile::open(ckpt)?;
+            let kind_str = if let Some(ref k) = spec.kind_override {
+                k.to_ascii_lowercase()
+            } else {
+                detect_control_archive_kind(&st)?.as_str().to_string()
+            };
+
+            match kind_str.as_str() {
+                "qwen_controlnet" | "controlnet" => {
+                    let hint = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("QwenImageControlNet slot requires 'hint' tensor")?;
+                    let eng = QwenImageControlNetEngine::from_archive(&self.backend, &st)?;
+                    let hint_vmm = VmmAllocation::alloc(&self.backend, (hint.len() * 4).max(256))?;
+                    hint_vmm.copy_from_host_async(
+                        0,
+                        bytemuck::cast_slice(hint),
+                        self.backend.compute_stream(),
+                    )?;
+                    self.backend.sync_compute()?;
+                    let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
+                    self.control_slots.push(QwenLoadedSlot::InstantXControlNet {
+                        engine: eng,
+                        table,
+                        envelope: spec.envelope,
+                        hint_vmm,
+                    });
+                }
+                "qwen_diffsynth" | "diffsynth" => {
+                    let hint = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("QwenImageDiffSynth slot requires 'hint' latent tensor")?;
+                    let (b_h, c_h, h_lat, w_lat) = match spec.hint_shape.as_slice() {
+                        &[b, c, h, w] => (b, c, h, w),
+                        &[b, c, 1, h, w] => (b, c, h, w),
+                        other => bail!(
+                            "QwenImageDiffSynth hint expected [B, C, H, W] or [B, C, 1, H, W], got {:?}",
+                            other
+                        ),
+                    };
+                    let mut eng = QwenImageDiffSynthBlockWiseEngine::from_archive(&self.backend, &st)?;
+                    eng.prepare_latent_hint_host_f32(
+                        hint,
+                        spec.mask_f32.as_deref().map(|v| v.as_slice()),
+                        spec.inpaint_mask_is_regen,
+                        spec.apply_process_in,
+                        b_h,
+                        c_h,
+                        h_lat,
+                        w_lat,
+                    )?;
+                    let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
+                    self.control_slots.push(QwenLoadedSlot::DiffSynthBlockWise {
+                        engine: eng,
+                        table,
+                        envelope: spec.envelope,
+                    });
+                }
+                "qwen_fun_control" | "fun_control" => {
+                    let eng = QwenImageFunControlEngine::from_archive(&self.backend, &st)?;
+                    let norm_4d = |sh: &[usize]| -> Option<(usize, usize, usize, usize)> {
+                        match sh {
+                            &[b, c, h, w] => Some((b, c, h, w)),
+                            &[b, c, 1, h, w] => Some((b, c, h, w)),
+                            _ => None,
+                        }
+                    };
+                    let (b_h, hint_c_raw, h_lat, w_lat) = if let Some(d4) = norm_4d(&spec.hint_shape) {
+                        d4
+                    } else if let Some((b, _c, h, w)) = norm_4d(&spec.inpaint_shape) {
+                        (b, 0, h, w)
+                    } else {
+                        bail!("QwenImageFunControl slot requires 4D or 5D(T=1) 'hint' or 'inpaint' latent tensor");
+                    };
+                    let hw = h_lat * w_lat;
+                    let (packed_hint, hint_c) = if spec.inpaint_f32.is_some()
+                        || spec.mask_f32.is_some()
+                        || hint_c_raw == 33
+                    {
+                        if hint_c_raw == 33
+                            && spec.inpaint_f32.is_none()
+                            && spec.mask_f32.is_none()
+                        {
+                            let mut h33 = spec.hint_f32.as_ref().unwrap().as_ref().clone();
+                            if spec.apply_process_in {
+                                for bi in 0..b_h {
+                                    let mut c16 = h33[bi * 33 * hw..bi * 33 * hw + 16 * hw].to_vec();
+                                    wan_process_latent_in_inplace(&mut c16, 1, 16, hw)?;
+                                    h33[bi * 33 * hw..bi * 33 * hw + 16 * hw].copy_from_slice(&c16);
+                                    let mut i16 =
+                                        h33[bi * 33 * hw + 17 * hw..(bi + 1) * 33 * hw].to_vec();
+                                    wan_process_latent_in_inplace(&mut i16, 1, 16, hw)?;
+                                    h33[bi * 33 * hw + 17 * hw..(bi + 1) * 33 * hw]
+                                        .copy_from_slice(&i16);
+                                }
+                            }
+                            (h33, 33usize)
+                        } else {
+                            let mut full33 = vec![0.0f32; b_h * 33 * hw];
+                            if let Some(ref ch) = spec.hint_f32 {
+                                let mut c_norm = ch[..b_h * 16 * hw].to_vec();
+                                if spec.apply_process_in {
+                                    wan_process_latent_in_inplace(&mut c_norm, b_h, 16, hw)?;
+                                }
+                                for bi in 0..b_h {
+                                    full33[bi * 33 * hw..bi * 33 * hw + 16 * hw]
+                                        .copy_from_slice(&c_norm[bi * 16 * hw..(bi + 1) * 16 * hw]);
+                                }
+                            }
+                            for bi in 0..b_h {
+                                let m_dst = &mut full33[bi * 33 * hw + 16 * hw..bi * 33 * hw + 17 * hw];
+                                if let Some(ref mf) = spec.mask_f32 {
+                                    let m_bi = (bi * hw).min(mf.len().saturating_sub(hw));
+                                    for p in 0..hw {
+                                        let mv = mf[m_bi + p];
+                                        m_dst[p] = if spec.inpaint_mask_is_regen { 1.0 - mv } else { mv };
+                                    }
+                                } else if spec.inpaint_f32.is_some() {
+                                    m_dst.fill(1.0);
+                                } else {
+                                    m_dst.fill(0.0);
+                                }
+                            }
+                            if let Some(ref inp) = spec.inpaint_f32 {
+                                let mut i_norm = inp[..b_h * 16 * hw].to_vec();
+                                if spec.apply_process_in {
+                                    wan_process_latent_in_inplace(&mut i_norm, b_h, 16, hw)?;
+                                }
+                                for bi in 0..b_h {
+                                    for c in 0..16 {
+                                        for p in 0..hw {
+                                            let keep = full33[bi * 33 * hw + 16 * hw + p];
+                                            let iv = i_norm[(bi * 16 + c) * hw + p];
+                                            full33[(bi * 33 + 17 + c) * hw + p] =
+                                                if keep > 0.5 { iv } else { 0.0 };
+                                        }
+                                    }
+                                }
+                            }
+                            (full33, 33usize)
+                        }
+                    } else {
+                        let mut c16 = spec
+                            .hint_f32
+                            .as_ref()
+                            .context("QwenImageFunControl requires 'hint'")?[..b_h * 16 * hw]
+                            .to_vec();
+                        if spec.apply_process_in {
+                            wan_process_latent_in_inplace(&mut c16, b_h, 16, hw)?;
+                        }
+                        (c16, 16usize)
+                    };
+                    let hint_vmm =
+                        VmmAllocation::alloc(&self.backend, (packed_hint.len() * 4).max(256))?;
+                    hint_vmm.copy_from_host_async(
+                        0,
+                        bytemuck::cast_slice(&packed_hint),
+                        self.backend.compute_stream(),
+                    )?;
+                    self.backend.sync_compute()?;
+                    let table = ControlScheduleDeviceTable::new(&self.backend, 64 << 10)?;
+                    self.control_slots.push(QwenLoadedSlot::FunControl {
+                        engine: eng,
+                        table,
+                        envelope: spec.envelope,
+                        hint_vmm,
+                        hint_c,
+                    });
+                }
+                other => bail!("Unsupported control_slot kind '{other}' for QwenImage family"),
+            }
+        }
+        Ok(self.control_slots.len())
+    }
+    fn clear_control_slots(&mut self) {
+        self.engine.clear_control_residual_slots();
+        self.control_slots.clear();
+    }
+    fn update_control_step(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        step_percent_override: Option<f32>,
+        total_frames: Option<usize>,
+        active_t_indices: Option<&[usize]>,
+        y_norm: (f32, f32),
+        x_norm: (f32, f32),
+    ) -> Result<()> {
+        self.step_state.sigma = curr_sigma;
+        self.step_state.max_sigma = max_sigma;
+        if let Some(p) = step_percent_override {
+            self.step_state.percent = p.clamp(0.0, 1.0);
+            self.step_state.percent_explicit = true;
+        } else {
+            self.step_state.percent =
+                family_sigma_to_percent(DiffusionFamilyKind::QwenImage, curr_sigma, max_sigma);
+            self.step_state.percent_explicit = false;
+        }
+        self.step_state.total_frames = total_frames;
+        self.step_state.active_t_indices = active_t_indices.map(|s| s.to_vec());
+        self.step_state.y_norm = y_norm;
+        self.step_state.x_norm = x_norm;
+        Ok(())
+    }
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        if self.engine.is_parked() {
+            self.engine.resume_on_gpu(512 << 20)?;
+        }
+        let (ctx_ptr, _, _, _, _) = self.cond_cache.ensure_cond(&self.backend, cond)?;
+        let b = (shape.b * shape.f).max(1);
+        let percent = self
+            .step_state
+            .effective_percent(DiffusionFamilyKind::QwenImage, timesteps);
+        let mut step_ss = self.step_state.clone();
+        if let Some((fh, fw)) = full_spatial_hw {
+            let p = self.engine.patch_size();
+            let y0 = (tile_yx_patch_offset.0 * (p as f32)) / (fh.max(1) as f32);
+            let x0 = (tile_yx_patch_offset.1 * (p as f32)) / (fw.max(1) as f32);
+            step_ss.y_norm = (
+                y0.clamp(0.0, 1.0),
+                (y0 + (shape.h as f32) / (fh.max(1) as f32)).clamp(0.0, 1.0),
+            );
+            step_ss.x_norm = (
+                x0.clamp(0.0, 1.0),
+                (x0 + (shape.w as f32) / (fw.max(1) as f32)).clamp(0.0, 1.0),
+            );
+        }
+
+        self.engine.clear_control_residual_slots();
+        let main_layers = self.engine.num_layers();
+        let mut bw_hooks: Vec<*mut dyn QwenBlockWiseControlHook> = Vec::new();
+        let mut mod_ops_accum = Vec::new();
+
+        for slot in &mut self.control_slots {
+            match slot {
+                QwenLoadedSlot::InstantXControlNet {
+                    engine: cn,
+                    table,
+                    envelope,
+                    hint_vmm,
+                } => {
+                    if upload_slot_schedule_for_step(
+                        envelope,
+                        table,
+                        percent,
+                        b,
+                        cond.is_uncond_lane,
+                        1,
+                        &step_ss,
+                        main_layers.max(1),
+                        None,
+                    )? {
+                        let _ = cn.forward_device(
+                            x_dev,
+                            x_dtype,
+                            hint_vmm.as_ptr(),
+                            DType::F32,
+                            timesteps,
+                            ctx_ptr,
+                            cond.s_txt,
+                            b,
+                            shape.h,
+                            shape.w,
+                            main_layers,
+                            1.0,
+                        )?;
+                        mod_ops_accum.extend(
+                            cn.modulated_ops(main_layers, table as *const ControlScheduleDeviceTable),
+                        );
+                    }
+                }
+                QwenLoadedSlot::DiffSynthBlockWise {
+                    engine: ds,
+                    table,
+                    envelope,
+                } => {
+                    if ds.is_parked() {
+                        ds.resume_on_gpu(512 << 20)?;
+                    }
+                    let nb = ds.num_layers().max(1);
+                    if upload_slot_schedule_for_step(
+                        envelope,
+                        table,
+                        percent,
+                        b,
+                        cond.is_uncond_lane,
+                        1,
+                        &step_ss,
+                        nb,
+                        None,
+                    )? {
+                        ds.set_schedule_table(table as *const ControlScheduleDeviceTable);
+                        bw_hooks.push(ds as *mut dyn QwenBlockWiseControlHook);
+                    }
+                }
+                QwenLoadedSlot::FunControl {
+                    engine: fc,
+                    table,
+                    envelope,
+                    hint_vmm,
+                    hint_c,
+                } => {
+                    if fc.is_parked() {
+                        fc.resume_on_gpu(512 << 20)?;
+                    }
+                    let nb = fc.num_blocks().max(1);
+                    if upload_slot_schedule_for_step(
+                        envelope,
+                        table,
+                        percent,
+                        b,
+                        cond.is_uncond_lane,
+                        1,
+                        &step_ss,
+                        nb,
+                        None,
+                    )? {
+                        let _ = fc.forward_device(
+                            &self.engine,
+                            x_dev,
+                            x_dtype,
+                            hint_vmm.as_ptr(),
+                            DType::F32,
+                            *hint_c,
+                            timesteps,
+                            ctx_ptr,
+                            cond.s_txt,
+                            b,
+                            shape.h,
+                            shape.w,
+                            1.0,
+                        )?;
+                        mod_ops_accum.extend(
+                            fc.modulated_ops(main_layers, table as *const ControlScheduleDeviceTable),
+                        );
+                    }
+                }
+            }
+        }
+        if !mod_ops_accum.is_empty() {
+            self.engine.add_modulated_control_ops(&mod_ops_accum);
+        }
+        if !bw_hooks.is_empty() {
+            self.engine.set_blockwise_hooks(bw_hooks);
+        }
+
+        let res = if tile_yx_patch_offset.0.abs() > 1e-6
+            || tile_yx_patch_offset.1.abs() > 1e-6
+            || full_spatial_hw.is_some()
+        {
+            let p = self.engine.patch_size();
+            let (fh, fw) = full_spatial_hw.unwrap_or((shape.h, shape.w));
+            let full_h_len = (fh + (p / 2)) / p;
+            let full_w_len = (fw + (p / 2)) / p;
+            self.engine.forward_single_tile_device(
+                x_dev,
+                x_dtype,
+                timesteps,
+                ctx_ptr,
+                cond.s_txt,
+                out_dev,
+                out_dtype,
+                b,
+                shape.h,
+                shape.w,
+                full_h_len,
+                full_w_len,
+                tile_yx_patch_offset.0,
+                tile_yx_patch_offset.1,
+            )
+        } else {
+            self.engine.forward_device(
+                x_dev,
+                x_dtype,
+                timesteps,
+                ctx_ptr,
+                cond.s_txt,
+                out_dev,
+                out_dtype,
+                b,
+                shape.h,
+                shape.w,
+            )
+        };
+        self.engine.clear_control_residual_slots();
+        res
+    }
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let out_elems = shape.b * shape.f * self.engine.out_channels() * shape.h * shape.w;
+        let (x_ptr, out_ptr) = self.host_io.prepare(&self.backend, x_f32, out_elems)?;
+        unsafe {
+            self.forward_raw_device(
+                x_ptr,
+                DType::F32,
+                shape,
+                timesteps,
+                cond,
+                tile_yx_patch_offset,
+                full_spatial_hw,
+                out_ptr,
+                DType::F32,
+            )?;
+        }
+        self.host_io.finish(&self.backend, out_elems)
+    }
+}

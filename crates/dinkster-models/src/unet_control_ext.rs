@@ -335,7 +335,7 @@ impl T2IAdapterEngine {
     }
 
     /// Runs `T2I-Adapter` on an `8x` pixel hint `[n_hint, C_hint, h_lat * 8, w_lat * 8]` (`F32` on host,
-    /// automatically padding / grayscale-averaging when `input_channels == 1` just like `comfy/controlnet.py:886-890`!).
+    /// automatically padding / grayscale-averaging when `input_channels == 1` just like `comfy/controlnet.py:886-890`).
     pub fn forward_host_hint_f32(
         &mut self,
         hint_nchw_f32: &[f32],
@@ -365,7 +365,7 @@ impl T2IAdapterEngine {
         let hu = target_h / u;
         let wu = target_w / u;
 
-        // Nearest-exact resize + optional RGB->grayscale mean (`controlnet.py:887-889`) + `nn.PixelUnshuffle(u)` Directly into NHWC `BF16`!
+        // Nearest-exact resize + optional RGB->grayscale mean (`controlnet.py:887-889`) + `nn.PixelUnshuffle(u)` Directly into NHWC `BF16`.
         let c_eff = self.input_channels;
         let mut unshuf_nhwc = vec![bf16::from_f32(0.0); n_hint * hu * wu * self.cin_unshuffled];
         for bi in 0..n_hint {
@@ -1005,7 +1005,7 @@ impl ControlLLLiteUnetEngine {
     }
 
     /// Pre-encodes an RGB `[0, 1]` hint `[n_hint, 3, h_hint, w_hint]` (`2 * x - 1` scaling matching
-    /// `control_lllite.py:286`, plus `div2`/`div4` nearest-exact resize matching `control_lllite.py:200-204,325-346`!)
+    /// `control_lllite.py:286`, plus `div2`/`div4` nearest-exact resize matching `control_lllite.py:200-204,325-346`)
     /// through all `conditioning1` conv stacks on GPU, caching `[n_hint, S_l, cond_emb_dim]` across all steps!
     pub fn prepare_conditioning_f32(
         &mut self,
@@ -1036,7 +1036,7 @@ impl ControlLLLiteUnetEngine {
         }
 
         // Compute `div2` (`in_dim != 1280`, i.e. `ds = 2` -> `8x` hint divided by `4*4 = 16` -> `h_lat/2, w_lat/2`)
-        // and `div4` (`in_dim == 1280`, i.e. `ds = 4` -> `8x` hint divided by `4*4*2 = 32` -> `h_lat/4, w_lat/4`)!
+        // and `div4` (`in_dim == 1280`, i.e. `ds = 4` -> `8x` hint divided by `4*4*2 = 32` -> `h_lat/4, w_lat/4`)
         let h_lat_d2 = ((h_lat + 1) / 2) * 2;
         let w_lat_d2 = ((w_lat + 1) / 2) * 2;
         let h_lat_d4 = ((h_lat + 3) / 4) * 4;
@@ -1257,7 +1257,7 @@ impl ControlLLLiteUnetEngine {
         )?;
         dk_relu_bf16(down_ptr, down_ptr, (rows * m.mlp_dim) as i64, stream);
 
-        // 2. Broadcast `cx [n_hint, s, cond_emb_dim]` to `[n, s, cond_emb_dim]` and concat `[cx, down_act]` (`control_lllite.py:247`)!
+        // 2. Broadcast `cx [n_hint, s, cond_emb_dim]` to `[n, s, cond_emb_dim]` and concat `[cx, down_act]` (`control_lllite.py:247`)
         let cx_ptr = c_base.add(c_off) as *const c_void;
         let cx_expanded = if n_hint == n {
             cx_ptr
@@ -1308,7 +1308,7 @@ impl ControlLLLiteUnetEngine {
             rows,
         )?;
 
-        // 4. Modulate `up_ptr [n, s, in_dim]` via `ControlScheduleDeviceTable` and accumulate into `dst_bf16`!
+        // 4. Modulate `up_ptr [n, s, in_dim]` via `ControlScheduleDeviceTable` and accumulate into `dst_bf16`.
         let table = &*self.active_table_ptr;
         let f_eff = video_frames.max(1);
         if dst_s_stride == m.in_dim && dst_col_off == 0 {
@@ -1533,15 +1533,15 @@ struct AnimaLlliteResBlockSpec {
 }
 
 #[derive(Debug, Clone)]
-struct AnimaLlliteModuleSpec {
-    in_dim: usize,
-    cond_emb_dim: usize,
-    mlp_dim: usize,
-    depth_embed_bf16_off: usize,
-    down: DenseMatSpec,
-    mid: DenseMatSpec,
-    cond_to_film: DenseMatSpec,
-    up: DenseMatSpec,
+pub struct AnimaLlliteModuleSpec {
+    pub in_dim: usize,
+    pub cond_emb_dim: usize,
+    pub mlp_dim: usize,
+    pub depth_embed_bf16_off: usize,
+    pub down: DenseMatSpec,
+    pub mid: DenseMatSpec,
+    pub cond_to_film: DenseMatSpec,
+    pub up: DenseMatSpec,
 }
 
 fn anima_group_count(channels: usize) -> usize {
@@ -1752,6 +1752,14 @@ impl ControlLLLiteAnimaEngine {
 
     pub fn block_count(&self) -> usize {
         self.block_count
+    }
+
+    pub fn module_count(&self) -> usize {
+        self.modules.len()
+    }
+
+    pub fn module(&self, block_idx: usize, target: &str) -> Option<&AnimaLlliteModuleSpec> {
+        self.modules.get(&(block_idx, target.to_string()))
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
