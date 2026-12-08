@@ -4,6 +4,7 @@
 //! fused `dk_layernorm_adaln_bf16` + `dk_gated_residual_adaln_bf16`, and zero-copy strided `SingleStreamBlock`
 //! `[attn | mlp_act]` fusion (eliminating 13+ GB of `torch.split` / `torch.cat` HBM traffic per step!).
 
+use crate::unet::UnetModulatedResidualOp;
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{
     multigpu::MultiGpuCommClique, ComputeBackend, CudaBackend, DType, PinnedHostBuffer,
@@ -438,6 +439,10 @@ pub struct FluxEngine {
     /// Optional per-block ControlNet device residual slots `(bf16_dev_addr, strength)`
     control_double_slots: Vec<Option<(usize, f32)>>,
     control_single_slots: Vec<Option<(usize, f32)>>,
+    modulated_double_ops: Vec<Vec<UnetModulatedResidualOp>>,
+    modulated_single_ops: Vec<Vec<UnetModulatedResidualOp>>,
+    /// Optional post-`txt_in` prefix tokens `(bf16_dev_addr, b_uso, s_uso)` for `USO Style Reference`.
+    uso_post_txt_prefix: Option<(usize, usize, usize)>,
 }
 
 impl FluxEngine {
@@ -1134,6 +1139,9 @@ impl FluxEngine {
             pv_skip_counts_vmm: None,
             control_double_slots: Vec::new(),
             control_single_slots: Vec::new(),
+            modulated_double_ops: Vec::new(),
+            modulated_single_ops: Vec::new(),
+            uso_post_txt_prefix: None,
         })
     }
 
@@ -1167,10 +1175,69 @@ impl FluxEngine {
         self.streamer.invalidate_graphs();
     }
 
+    pub fn add_modulated_control_ops(
+        &mut self,
+        double_ops: &[(usize, UnetModulatedResidualOp)],
+        single_ops: &[(usize, UnetModulatedResidualOp)],
+    ) {
+        if self.modulated_double_ops.len() < self.depth_double {
+            self.modulated_double_ops
+                .resize_with(self.depth_double, Vec::new);
+        }
+        if self.modulated_single_ops.len() < self.depth_single {
+            self.modulated_single_ops
+                .resize_with(self.depth_single, Vec::new);
+        }
+        for &(di, op) in double_ops {
+            if di < self.modulated_double_ops.len()
+                && op.src_bf16_addr != 0
+                && !op.table_ptr.is_null()
+            {
+                self.modulated_double_ops[di].push(op);
+            }
+        }
+        for &(si, op) in single_ops {
+            if si < self.modulated_single_ops.len()
+                && op.src_bf16_addr != 0
+                && !op.table_ptr.is_null()
+            {
+                self.modulated_single_ops[si].push(op);
+            }
+        }
+        self.warmed_sigs.clear();
+        self.streamer.invalidate_graphs();
+    }
+
+    /// Attaches `[b_uso, s_uso, hidden_size]` BF16 post-`txt_in` prefix tokens (`USO Style Reference`).
+    /// Note: `uso_post_txt_prefix` is consumed purely in the stem (`txt_buf`) and updates `s_txt`,
+    /// which is already encoded in `warmed_sigs` & `graph_sig`, so block CUDA graphs stay valid!
+    pub fn set_uso_post_txt_prefix(
+        &mut self,
+        bf16_dev_ptr: *const c_void,
+        b_uso: usize,
+        s_uso: usize,
+    ) {
+        if bf16_dev_ptr.is_null() || b_uso == 0 || s_uso == 0 {
+            self.clear_uso_post_txt_prefix();
+        } else {
+            self.uso_post_txt_prefix = Some((bf16_dev_ptr as usize, b_uso, s_uso));
+        }
+    }
+
+    pub fn clear_uso_post_txt_prefix(&mut self) {
+        self.uso_post_txt_prefix = None;
+    }
+
     pub fn clear_control_residual_slots(&mut self) {
-        if !self.control_double_slots.is_empty() || !self.control_single_slots.is_empty() {
+        let had = !self.control_double_slots.is_empty()
+            || !self.control_single_slots.is_empty()
+            || !self.modulated_double_ops.is_empty()
+            || !self.modulated_single_ops.is_empty();
+        if had {
             self.control_double_slots.clear();
             self.control_single_slots.clear();
+            self.modulated_double_ops.clear();
+            self.modulated_single_ops.clear();
             self.warmed_sigs.clear();
             self.streamer.invalidate_graphs();
         }
@@ -1795,6 +1862,9 @@ impl FluxEngine {
         let h_len = (h_orig + (p / 2)) / p;
         let w_len = (w_orig + (p / 2)) / p;
         let s_img = h_len * w_len;
+        let s_txt_raw = s_txt;
+        let (uso_addr, b_uso, s_uso) = self.uso_post_txt_prefix.unwrap_or((0, 0, 0));
+        let s_txt = s_uso + s_txt_raw;
         let s_tot = s_txt + s_img;
         let d = self.hidden_size;
         let rot_pairs = self.head_dim / 2;
@@ -1811,6 +1881,12 @@ impl FluxEngine {
         cur += align(b * s_tot * d * 2);
         let off_txt_sep = cur;
         cur += if b > 1 { align(b * s_txt * d * 2) } else { 0 };
+        let off_txt_raw_in = cur;
+        cur += if s_uso > 0 {
+            align(b * s_txt_raw * d * 2)
+        } else {
+            0
+        };
         let off_img_sep = cur;
         cur += if b > 1 { align(b * s_img * d * 2) } else { 0 };
 
@@ -1982,13 +2058,13 @@ impl FluxEngine {
             )?;
         }
 
-        // 2. `txt_norm` (optional) + `txt_in`
+        // 2. `txt_norm` (optional) + `txt_in` (+ optional `USO` post-`txt_in` style prefix!)
         let txt_src = if let Some(tn_off) = self.txt_norm_off {
             dk_rms_norm_bf16(
                 context_bf16_dev,
                 (stem_base as *const u8).add(tn_off) as *const c_void,
                 s_base.add(off_norm_buf) as *mut c_void,
-                (b * s_txt) as i64,
+                (b * s_txt_raw) as i64,
                 self.context_in_dim as i64,
                 FLUX_QK_RMS_EPS,
                 0,
@@ -1998,12 +2074,17 @@ impl FluxEngine {
         } else {
             context_bf16_dev
         };
+        let txt_in_dst = if s_uso > 0 {
+            s_base.add(off_txt_raw_in) as *mut c_void
+        } else {
+            txt_buf
+        };
         exec_linear(
             &self.backend,
             &self.txt_in,
             stem_base,
             txt_src,
-            b * s_txt,
+            b * s_txt_raw,
             DType::BF16,
             InputAct::None,
             std::ptr::null(),
@@ -2012,20 +2093,32 @@ impl FluxEngine {
             std::ptr::null_mut(),
             std::ptr::null(),
             std::ptr::null(),
-            txt_buf,
+            txt_in_dst,
             &lscratch,
         )?;
         if let Some(ref rt) = self.hook_rt {
             rt.exec_site_idx_bf16(
                 self.stem_hook_ids.txt_in,
                 txt_src,
-                txt_buf,
+                txt_in_dst,
                 hook_mid_ptr,
                 b,
-                s_txt,
+                s_txt_raw,
                 std::ptr::null(),
                 false,
             )?;
+        }
+        if s_uso > 0 {
+            for bi in 0..b {
+                let uso_bi = bi.min(b_uso.saturating_sub(1));
+                let dst_u = (txt_buf as *mut u8).add(bi * s_txt * d * 2) as *mut c_void;
+                let src_u = (uso_addr as *const u8).add(uso_bi * s_uso * d * 2) as *const c_void;
+                dinkster_hal::d2d_copy_async(dst_u, src_u, s_uso * d * 2, stream)?;
+                let dst_t = (txt_buf as *mut u8).add((bi * s_txt + s_uso) * d * 2) as *mut c_void;
+                let src_t =
+                    (txt_in_dst as *const u8).add(bi * s_txt_raw * d * 2) as *const c_void;
+                dinkster_hal::d2d_copy_async(dst_t, src_t, s_txt_raw * d * 2, stream)?;
+            }
         }
 
         // 3. `vec = time_in(t_sin) + guidance_in(g_sin) + vector_in(y)` -> `silu_vec = silu(vec)` (or Chroma `Approximator`!)
@@ -2241,7 +2334,10 @@ impl FluxEngine {
             .map(|h| h.active_hook_bitmask() & 0xFFFF)
             .unwrap_or(0);
         let has_ctrl = self.control_double_slots.iter().any(|s| s.is_some())
-            || self.control_single_slots.iter().any(|s| s.is_some());
+            || self.control_single_slots.iter().any(|s| s.is_some())
+            || self.modulated_double_ops.iter().any(|v| !v.is_empty())
+            || self.modulated_single_ops.iter().any(|v| !v.is_empty())
+            || s_uso > 0;
         let sig = (hook_mask << 48)
             | ((b as u64) << 44)
             | ((s_txt as u64) << 28)
@@ -2262,6 +2358,8 @@ impl FluxEngine {
         let chroma_mod_ptr = s_base.add(off_chroma_mod);
         let ctrl_double_ref = &self.control_double_slots;
         let ctrl_single_ref = &self.control_single_slots;
+        let mod_double_ref = &self.modulated_double_ops;
+        let mod_single_ref = &self.modulated_single_ops;
         let num_heads = self.num_heads;
         let head_dim = self.head_dim;
         let pe_txt_ptr = pe_ptr;
@@ -2847,6 +2945,27 @@ impl FluxEngine {
                             );
                         }
                     }
+                    if let Some(ops) = mod_double_ref.get(block_idx) {
+                        for op in ops {
+                            if op.src_bf16_addr != 0 && !op.table_ptr.is_null() {
+                                (&*op.table_ptr).accumulate_into_bf16(
+                                    op.src_bf16_addr as *const c_void,
+                                    s_img * d,
+                                    img_buf,
+                                    s_img * d,
+                                    0,
+                                    op.block_idx,
+                                    b,
+                                    op.src_b,
+                                    1,
+                                    h_len,
+                                    w_len,
+                                    d,
+                                    true,
+                                );
+                            }
+                        }
+                    }
                     Ok(())
                 }
                 (FluxBlockSpec::Single(sb), BlockHookIds::Single(sh)) => {
@@ -3161,6 +3280,27 @@ impl FluxEngine {
                                     *scale,
                                     (s_img * d) as i64,
                                     b_stream,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(ops) = mod_single_ref.get(single_idx) {
+                        for op in ops {
+                            if op.src_bf16_addr != 0 && !op.table_ptr.is_null() {
+                                (&*op.table_ptr).accumulate_into_bf16(
+                                    op.src_bf16_addr as *const c_void,
+                                    s_img * d,
+                                    joint_x_ptr,
+                                    s_tot * d,
+                                    s_txt,
+                                    op.block_idx,
+                                    b,
+                                    op.src_b,
+                                    1,
+                                    h_len,
+                                    w_len,
+                                    d,
+                                    true,
                                 );
                             }
                         }

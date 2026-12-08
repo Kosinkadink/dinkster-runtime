@@ -16,8 +16,9 @@ use clap::Args;
 use dinkster_hal::{ComputeBackend, CudaBackend, CudaIpcScope, DType, VmmAllocation};
 use dinkster_models::{
     autoencoder_kl::AutoencoderKlEngine,
+    dit_control::MiniMaxH3FunControlEngine,
     flux::FluxEngine,
-    minimax_h3::{H3Conditioning, MiniMaxH3Model},
+    minimax_h3::{H3Conditioning, MiniMaxH3ControlHook, MiniMaxH3Model},
     minimax_video_vae::decode_minimax_image_vae,
     nextdit::NextDiTEngine,
     qwen3_vl::{MiniMaxTokenizer, Qwen3VlEncoder, Qwen3VlPrefixCache},
@@ -25,14 +26,20 @@ use dinkster_models::{
     text_encoders::{ClipTextEngine, ClipTokenizer, T5EncoderEngine, T5FastTokenizer},
     unet::ConvUNetEngine,
     unified::{
-        load_any_diffusion_model, sample_diffusion_model_f32, DiffusionConditioning,
-        DiffusionFamilyKind, DiffusionModel, DiffusionTensorShape, UniversalMultiGpuEngine,
+        load_any_diffusion_model, sample_diffusion_model_f32, ControlSlotSpec,
+        DiffusionConditioning, DiffusionFamilyKind, DiffusionModel, DiffusionTensorShape,
+        UniversalMultiGpuEngine,
     },
+    vision_encoders::{mask_volume_from_opt, VisionEncoderEngine},
     wan::WanEngine,
     wan_vae::WanVaeEngine,
 };
 use dinkster_nn::{
-    adapter_hooks::AdapterHookSpec,
+    adapter_hooks::{AdapterHookSpec, ConditioningScope, HookInterpolation},
+    control_slots::{
+        ControlLatentKeyframeGroup, ControlScheduleDeviceTable, ControlSlotEnvelope,
+        ControlTimestepKeyframe, ControlTimestepKeyframeGroup, ControlWeightCurve, ControlWeights,
+    },
     orchestrator::ParkableStage,
     runtime_ext::{
         AttentionConfig, ContextFuseKind, ContextScheduleKind, ContextWindowConfig,
@@ -378,6 +385,350 @@ fn parse_adapter_hooks_json(val: &Value) -> Result<Vec<AdapterHookSpec>> {
         let mut spec = AdapterHookSpec::new_bypass(p, strength);
         spec.force_bypass = force_bypass;
         out.push(spec);
+    }
+    Ok(out)
+}
+
+fn parse_hook_interp_opt(s: Option<&str>) -> Result<Option<HookInterpolation>> {
+    match s {
+        None | Some("step") | Some("constant") => Ok(None),
+        Some("linear") => Ok(Some(HookInterpolation::Linear)),
+        Some("ease_in") | Some("ease-in") => Ok(Some(HookInterpolation::EaseIn)),
+        Some("ease_out") | Some("ease-out") => Ok(Some(HookInterpolation::EaseOut)),
+        Some("ease_in_out") | Some("ease-in-out") | Some("cosine") => {
+            Ok(Some(HookInterpolation::EaseInOut))
+        }
+        Some(other) => bail!("Unsupported keyframe interpolation '{other}'"),
+    }
+}
+
+fn parse_control_weights_json(val: &Value) -> Result<ControlWeights> {
+    let mut w = ControlWeights::default();
+    if let Some(um) = val.get("uncond_multiplier").and_then(|v| v.as_f64()) {
+        w.uncond_multiplier = um as f32;
+    }
+    if let Some(sm) = val.get("stream_multipliers").and_then(|v| v.as_array()) {
+        if sm.len() == 2 {
+            let m0 = sm[0].as_f64().unwrap_or(1.0) as f32;
+            let m1 = sm[1].as_f64().unwrap_or(1.0) as f32;
+            w.stream_multipliers = Some([m0, m1]);
+        }
+    }
+    let curve_str = val
+        .get("curve")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if let Some(bw_arr) = val.get("block_weights").and_then(|v| v.as_array()) {
+        let mut bw = Vec::with_capacity(bw_arr.len());
+        for x in bw_arr {
+            bw.push(x.as_f64().context("Non-numeric entry in 'block_weights'")? as f32);
+        }
+        w.curve = ControlWeightCurve::CustomBlocks(bw);
+    } else if curve_str == "soft"
+        || curve_str == "scaled_soft"
+        || curve_str == "soft_universal"
+        || val.get("soft_weights").and_then(|v| v.as_bool()).unwrap_or(false)
+        || val.get("base_multiplier").is_some()
+    {
+        let base_multiplier = val
+            .get("base_multiplier")
+            .or_else(|| val.get("soft_base_multiplier"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.825) as f32;
+        let flip_weights = val
+            .get("flip_weights")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        w.curve = ControlWeightCurve::ScaledSoftUniversal {
+            base_multiplier,
+            flip_weights,
+        };
+    }
+    Ok(w)
+}
+
+fn parse_latent_keyframes_json(val: &Value) -> Result<ControlLatentKeyframeGroup> {
+    let default_strength = val
+        .get("default_strength")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0) as f32;
+    let mut index_strengths = BTreeMap::new();
+    if let Some(obj) = val.get("index_strengths").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let idx: i32 = k
+                .parse()
+                .with_context(|| format!("Invalid signed integer frame index '{k}' in latent_keyframes"))?;
+            let s = v
+                .as_f64()
+                .context("Non-numeric strength in latent_keyframes.index_strengths")?
+                as f32;
+            index_strengths.insert(idx, s);
+        }
+    } else if let Some(arr) = val.as_array() {
+        for pair in arr {
+            if let Some(pa) = pair.as_array() {
+                if pa.len() == 2 {
+                    let idx = pa[0].as_i64().context("Non-integer index in latent_keyframes")? as i32;
+                    let s = pa[1].as_f64().context("Non-numeric strength in latent_keyframes")? as f32;
+                    index_strengths.insert(idx, s);
+                }
+            } else if let Some(po) = pair.as_object() {
+                let idx = po
+                    .get("index")
+                    .or_else(|| po.get("batch_index"))
+                    .and_then(|v| v.as_i64())
+                    .context("Missing 'index' in latent_keyframes entry")? as i32;
+                let s = po
+                    .get("strength")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0) as f32;
+                index_strengths.insert(idx, s);
+            }
+        }
+    }
+    Ok(ControlLatentKeyframeGroup {
+        index_strengths,
+        default_strength,
+    })
+}
+
+fn parse_control_envelope_json(
+    item: &Value,
+    weight_mask_opt: Option<(Vec<usize>, Vec<f32>)>,
+) -> Result<ControlSlotEnvelope> {
+    let mut env = ControlSlotEnvelope::default();
+    if let Some(s) = item.get("strength").and_then(|v| v.as_f64()) {
+        env.strength = s as f32;
+    }
+    if let Some(sp) = item.get("start_percent").and_then(|v| v.as_f64()) {
+        env.start_percent = sp as f32;
+    }
+    if let Some(ep) = item.get("end_percent").and_then(|v| v.as_f64()) {
+        env.end_percent = ep as f32;
+    }
+    if let Some(mask_bits) = item.get("lane_bitmask").and_then(|v| v.as_u64()) {
+        env.scope = ConditioningScope::LaneBitmask(mask_bits);
+    } else if let Some(sc_str) = item.get("scope").and_then(|v| v.as_str()) {
+        env.scope = match sc_str.to_ascii_lowercase().as_str() {
+            "all" | "all_conditioning" | "both" => ConditioningScope::AllConditioning,
+            "positive_only" | "positive" | "cond_only" | "cond" => {
+                ConditioningScope::LaneBitmask(0b01)
+            }
+            "negative_only" | "negative" | "uncond_only" | "uncond" => {
+                ConditioningScope::LaneBitmask(0b10)
+            }
+            other => bail!("Unsupported control_slot scope '{other}'"),
+        };
+    } else if let Some(apply_uc) = item.get("apply_to_uncond").and_then(|v| v.as_bool()) {
+        if !apply_uc {
+            env.scope = ConditioningScope::LaneBitmask(0b01);
+        }
+    }
+
+    if let Some(wv) = item.get("weights") {
+        env.weights = parse_control_weights_json(wv)?;
+    } else {
+        env.weights = parse_control_weights_json(item)?;
+    }
+
+    if let Some(lk_val) = item.get("latent_keyframes") {
+        env.latent_keyframes = Some(parse_latent_keyframes_json(lk_val)?);
+    }
+
+    if let Some(tk_arr) = item.get("timestep_keyframes").and_then(|v| v.as_array()) {
+        let mut kfs = Vec::with_capacity(tk_arr.len());
+        for kf in tk_arr {
+            let start_percent = kf
+                .get("start_percent")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32;
+            let strength = kf
+                .get("strength")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0) as f32;
+            let interpolation =
+                parse_hook_interp_opt(kf.get("interpolation").and_then(|v| v.as_str()))?;
+            let control_weights = match kf.get("weights") {
+                Some(wv) if !wv.is_null() => Some(parse_control_weights_json(wv)?),
+                _ => None,
+            };
+            let latent_keyframes = match kf.get("latent_keyframes") {
+                Some(lv) if !lv.is_null() => Some(parse_latent_keyframes_json(lv)?),
+                _ => None,
+            };
+            kfs.push(ControlTimestepKeyframe {
+                start_percent,
+                strength,
+                interpolation,
+                control_weights,
+                latent_keyframes,
+            });
+        }
+        env.timestep_keyframes = Some(ControlTimestepKeyframeGroup::from_keyframes(kfs));
+    }
+
+    if let Some(mut mv) = mask_volume_from_opt(&weight_mask_opt)? {
+        if item.get("soft_mask_min").is_some() || item.get("soft_mask_max").is_some() {
+            let mn = item
+                .get("soft_mask_min")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as f32;
+            let mx = item
+                .get("soft_mask_max")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0) as f32;
+            let lock_01 = item
+                .get("soft_mask_lock_01")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            mv.remap_soft_universal(mn, mx, lock_01);
+        }
+        env.weight_mask = Some(mv);
+    }
+
+    Ok(env)
+}
+
+fn parse_control_slots_from_request(
+    val: &Value,
+    pview: &PayloadView<'_>,
+    be: &Arc<CudaBackend>,
+    ipc_scope: &mut CudaIpcScope,
+) -> Result<Vec<ControlSlotSpec>> {
+    let arr = val
+        .as_array()
+        .context("'control_slots' must be a JSON array of slot objects")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let wm_name = item
+            .get("weight_mask_tensor")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("control_slot_{i}_weight_mask"));
+        let wm_opt = pview.optional_f32_or_ipc(&wm_name, Some((be, ipc_scope)))?;
+        let envelope = parse_control_envelope_json(item, wm_opt)?;
+
+        let hint_name = item
+            .get("hint_tensor")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("control_slot_{i}_hint"));
+        let (hint_shape, hint_f32) =
+            match pview.optional_f32_or_ipc(&hint_name, Some((be, ipc_scope)))? {
+                Some((sh, vec)) => (sh, Some(Arc::new(vec))),
+                None => (Vec::new(), None),
+            };
+
+        let uc_name = item
+            .get("uncond_hint_tensor")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("control_slot_{i}_uncond_hint"));
+        let (uncond_hint_shape, uncond_hint_f32) =
+            match pview.optional_f32_or_ipc(&uc_name, Some((be, ipc_scope)))? {
+                Some((sh, vec)) => (sh, Some(Arc::new(vec))),
+                None => (Vec::new(), None),
+            };
+
+        let inp_name = item
+            .get("inpaint_tensor")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("control_slot_{i}_inpaint"));
+        let (inpaint_shape, inpaint_f32) =
+            match pview.optional_f32_or_ipc(&inp_name, Some((be, ipc_scope)))? {
+                Some((sh, vec)) => (sh, Some(Arc::new(vec))),
+                None => (Vec::new(), None),
+            };
+
+        let mask_name = item
+            .get("mask_tensor")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("control_slot_{i}_mask"));
+        let (mask_shape, mask_f32) =
+            match pview.optional_f32_or_ipc(&mask_name, Some((be, ipc_scope)))? {
+                Some((sh, vec)) => (sh, Some(Arc::new(vec))),
+                None => (Vec::new(), None),
+            };
+
+        out.push(ControlSlotSpec {
+            ckpt_path: item
+                .get("ckpt_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            vision_ckpt_path: item
+                .get("vision_ckpt_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            kind_override: item
+                .get("kind")
+                .or_else(|| item.get("kind_override"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            envelope,
+            hint_f32,
+            hint_shape,
+            uncond_hint_f32,
+            uncond_hint_shape,
+            inpaint_f32,
+            inpaint_shape,
+            mask_f32,
+            mask_shape,
+            union_control_type: item
+                .get("union_control_type")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize),
+            zero_noisy_x: item
+                .get("zero_noisy_x")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            apply_process_in: item
+                .get("apply_process_in")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            inpaint_mask_is_regen: item
+                .get("inpaint_mask_is_regen")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            concat_mask_index: item
+                .get("concat_mask_index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize,
+            start_pixel_frames: item
+                .get("start_pixel_frames")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize,
+            end_pixel_frames: item
+                .get("end_pixel_frames")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize,
+            i2v_whole_latent_frame_mask: item
+                .get("i2v_whole_latent_frame_mask")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            ref_mode: item
+                .get("ref_mode")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            style_fidelity: item
+                .get("style_fidelity")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.5) as f32,
+            attn_strength: item
+                .get("attn_strength")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0) as f32,
+            adain_strength: item
+                .get("adain_strength")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0) as f32,
+            seed: item.get("seed").and_then(|v| v.as_u64()).unwrap_or(0),
+        });
     }
     Ok(out)
 }
@@ -831,6 +1182,9 @@ struct DaemonState {
     h3_engines: BTreeMap<String, CachedStage<MiniMaxH3Model>>,
     vae2d_engines: BTreeMap<String, CachedStage<AutoencoderKlEngine>>,
     wan_vae_engines: BTreeMap<String, CachedStage<WanVaeEngine>>,
+    vision_engines: BTreeMap<String, CachedStage<VisionEncoderEngine>>,
+    h3_fun_control_engines: BTreeMap<String, CachedStage<MiniMaxH3FunControlEngine>>,
+    h3_refined_text_cache: BTreeMap<(String, u64), Vec<u8>>,
     unified_diffusion_engines: BTreeMap<String, CachedStage<Box<dyn DiffusionModel>>>,
     mgpu_diffusion_engines: BTreeMap<String, CachedStage<UniversalMultiGpuEngine>>,
 }
@@ -858,6 +1212,9 @@ impl DaemonState {
             h3_engines: BTreeMap::new(),
             vae2d_engines: BTreeMap::new(),
             wan_vae_engines: BTreeMap::new(),
+            vision_engines: BTreeMap::new(),
+            h3_fun_control_engines: BTreeMap::new(),
+            h3_refined_text_cache: BTreeMap::new(),
             unified_diffusion_engines: BTreeMap::new(),
             mgpu_diffusion_engines: BTreeMap::new(),
         }
@@ -985,6 +1342,16 @@ impl DaemonState {
                 freed += s.engine.park_to_host()?;
             }
         }
+        for (d, s) in self.vision_engines.iter_mut() {
+            if !(keep_kind == "vision" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (_, s) in self.h3_fun_control_engines.iter_mut() {
+            if keep_kind != "minimax_h3" && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
         for (d, s) in self.unified_diffusion_engines.iter_mut() {
             if !(keep_kind == "unified_diffusion" && d == keep_digest) && !s.engine.is_parked() {
                 freed += s.engine.park_to_host()?;
@@ -1009,6 +1376,9 @@ impl DaemonState {
         self.h3_engines.clear();
         self.vae2d_engines.clear();
         self.wan_vae_engines.clear();
+        self.vision_engines.clear();
+        self.h3_fun_control_engines.clear();
+        self.h3_refined_text_cache.clear();
         self.unified_diffusion_engines.clear();
         self.mgpu_diffusion_engines.clear();
     }
@@ -1080,6 +1450,26 @@ impl DaemonState {
         }
         for s in self.wan_vae_engines.values() {
             push_info(&mut stages, "wan_vae", &s.digest, &s.path, s.engine.is_parked(), json!({}));
+        }
+        for s in self.vision_engines.values() {
+            push_info(
+                &mut stages,
+                "vision",
+                &s.digest,
+                &s.path,
+                s.engine.is_parked(),
+                json!({ "arch": s.engine.arch().as_str() }),
+            );
+        }
+        for s in self.h3_fun_control_engines.values() {
+            push_info(
+                &mut stages,
+                "minimax_h3_fun_control",
+                &s.digest,
+                &s.path,
+                s.engine.is_parked(),
+                json!({}),
+            );
         }
         for s in self.unified_diffusion_engines.values() {
             push_info(
@@ -1220,6 +1610,10 @@ impl DaemonState {
             }
             "encode_text" => {
                 let hdr = self.handle_encode_text(req, &pview, &mut resp_payload, t_req)?;
+                Ok((hdr, resp_payload, false))
+            }
+            "encode_vision" => {
+                let hdr = self.handle_encode_vision(req, &pview, &mut resp_payload, t_req)?;
                 Ok((hdr, resp_payload, false))
             }
             "forward_diffusion" | "denoise_step" => {
@@ -1589,6 +1983,136 @@ impl DaemonState {
             }
             other => bail!("Unsupported encode_text kind '{other}'"),
         }
+    }
+
+    fn handle_encode_vision(
+        &mut self,
+        req: &Value,
+        pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+    ) -> Result<Value> {
+        let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let be = self.ensure_backend()?;
+        let freed = self.park_other_stages("vision", &digest)?;
+        let cache_hit = self.vision_engines.contains_key(&digest);
+        if !cache_hit {
+            let eng = VisionEncoderEngine::load(&be, &canon)?;
+            self.vision_engines.insert(
+                digest.clone(),
+                CachedStage {
+                    path: canon.clone(),
+                    digest: digest.clone(),
+                    engine: eng,
+                },
+            );
+        } else if let Some(st) = self.vision_engines.get_mut(&digest) {
+            if st.engine.is_parked() {
+                st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+            }
+        }
+
+        let mut ipc_scope = CudaIpcScope::new(&be);
+        let crop_center = req
+            .get("crop_center")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let t_exec = Instant::now();
+        let (arch_str, out) = if let Some((pv_shape, pv_f32)) =
+            pview.optional_f32_or_ipc("pixel_values", Some((&be, &mut ipc_scope)))?
+        {
+            if pv_shape.len() != 4 || pv_shape[1] != 3 {
+                bail!(
+                    "encode_vision 'pixel_values' expected 4D [B, 3, H, W], got {:?}",
+                    pv_shape
+                );
+            }
+            let st = self.vision_engines.get_mut(&digest).unwrap();
+            let arch = st.engine.arch().as_str();
+            let res = st
+                .engine
+                .encode_preprocessed_nchw_f32(&pv_f32, pv_shape[0])?;
+            (arch, res)
+        } else {
+            let (im_shape, im_f32) =
+                pview.require_f32_or_ipc("image", Some((&be, &mut ipc_scope)))?;
+            if im_shape.len() != 4 {
+                bail!(
+                    "encode_vision 'image' expected 4D [B, H, W, C] or [B, C, H, W], got {:?}",
+                    im_shape
+                );
+            }
+            let (nhwc, b_i, h_i, w_i, c_i) =
+                if im_shape[1] <= 4 && im_shape[2] > 8 && im_shape[3] > 8 {
+                    let (b, c, h, w) = (im_shape[0], im_shape[1], im_shape[2], im_shape[3]);
+                    let hw = h * w;
+                    let mut tr = vec![0.0f32; im_f32.len()];
+                    for bi in 0..b {
+                        for p in 0..hw {
+                            for ci in 0..c {
+                                tr[(bi * hw + p) * c + ci] = im_f32[(bi * c + ci) * hw + p];
+                            }
+                        }
+                    }
+                    (tr, b, h, w, c)
+                } else {
+                    (im_f32, im_shape[0], im_shape[1], im_shape[2], im_shape[3])
+                };
+            let st = self.vision_engines.get_mut(&digest).unwrap();
+            let arch = st.engine.arch().as_str();
+            let res = st
+                .engine
+                .encode_rgb_nhwc_f32(&nhwc, b_i, h_i, w_i, c_i, crop_center)?;
+            (arch, res)
+        };
+        let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+        drop(ipc_scope);
+
+        let b = out.batch_size;
+        let s = out.seq_len;
+        let d = out.hidden_size;
+        resp_payload.push_f32(
+            "last_hidden_state",
+            "comfy.CLIP_VISION_OUTPUT",
+            vec![b, s, d],
+            &out.last_hidden_state,
+        );
+        resp_payload.push_f32(
+            "penultimate_hidden_states",
+            "comfy.CLIP_VISION_OUTPUT",
+            vec![b, s, d],
+            &out.penultimate_hidden_states,
+        );
+        let emb_dim = out.image_embeds.len() / b.max(1);
+        resp_payload.push_f32(
+            "image_embeds",
+            "comfy.CLIP_VISION_OUTPUT",
+            vec![b, emb_dim],
+            &out.image_embeds,
+        );
+        if let Some([ref low, ref mid, ref high]) = out.uso_hidden_states {
+            resp_payload.push_f32("uso_low", "comfy.CLIP_VISION_OUTPUT", vec![b, s, d], low);
+            resp_payload.push_f32("uso_mid", "comfy.CLIP_VISION_OUTPUT", vec![b, s, d], mid);
+            resp_payload.push_f32("uso_high", "comfy.CLIP_VISION_OUTPUT", vec![b, s, d], high);
+        }
+
+        Ok(json!({
+            "ok": true,
+            "op": "encode_vision",
+            "arch": arch_str,
+            "asset_digest": digest,
+            "engine_cache_hit": cache_hit,
+            "batch_size": b,
+            "seq_len": s,
+            "hidden_size": d,
+            "proj_dim": out.proj_dim,
+            "has_uso_layers": out.uso_hidden_states.is_some(),
+            "parked_other_bytes": freed,
+            "allocated_vmm_bytes": be.allocated_vram_bytes(),
+            "exec_ms": exec_ms,
+            "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+        }))
     }
 
     fn handle_forward_diffusion(
@@ -2026,10 +2550,155 @@ impl DaemonState {
                 }
 
                 let t_exec = Instant::now();
+                let mut h3_tables: Vec<ControlScheduleDeviceTable> = Vec::new();
+                if let Some(cs_val) = req.get("control_slots") {
+                    let mut ipc_scope = CudaIpcScope::new(&be);
+                    let parsed_slots =
+                        parse_control_slots_from_request(cs_val, pview, &be, &mut ipc_scope)?;
+                    let is_uncond = req
+                        .get("is_uncond")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let max_sigma = req
+                        .get("max_sigma")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32)
+                        .unwrap_or(1.0);
+                    let percent = req
+                        .get("step_percent")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| (v as f32).clamp(0.0, 1.0))
+                        .unwrap_or_else(|| (1.0 - sigma / max_sigma.max(1.0)).clamp(0.0, 1.0));
+
+                    for spec in parsed_slots {
+                        let ckpt_p = spec
+                            .ckpt_path
+                            .as_ref()
+                            .context("MiniMax-H3 Fun control_slot requires 'ckpt_path'")?;
+                        let hint = spec
+                            .hint_f32
+                            .as_ref()
+                            .context("MiniMax-H3 Fun control_slot requires 'hint' tensor")?;
+                        let (c_canon, c_dig) = compute_asset_digest(ckpt_p)?;
+                        if !self.h3_fun_control_engines.contains_key(&c_dig) {
+                            let fc_eng = MiniMaxH3FunControlEngine::load(&be, &c_canon)?;
+                            self.h3_fun_control_engines.insert(
+                                c_dig.clone(),
+                                CachedStage {
+                                    path: c_canon,
+                                    digest: c_dig.clone(),
+                                    engine: fc_eng,
+                                },
+                            );
+                        } else if let Some(cst) = self.h3_fun_control_engines.get_mut(&c_dig) {
+                            if cst.engine.is_parked() {
+                                cst.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                            }
+                        }
+                        let c_in = match spec.hint_shape.as_slice() {
+                            &[c, _, _, _] => c,
+                            &[1, c, _, _, _] => c,
+                            other => bail!(
+                                "MiniMax-H3 Fun control 'hint' expected [C, T, H, W] or [1, C, T, H, W], got {:?}",
+                                other
+                            ),
+                        };
+                        let cst = self.h3_fun_control_engines.get_mut(&c_dig).unwrap();
+                        let nb = cst.engine.num_blocks().max(1);
+                        let t_idx: Vec<usize> = (0..vid_t.max(1)).collect();
+                        let (lf2, bw, active) = if is_uncond {
+                            let (lf, bw, _) = spec.envelope.evaluate_step_grid(
+                                percent,
+                                2,
+                                vid_t.max(1),
+                                &t_idx,
+                                nb,
+                                None,
+                            );
+                            let sf = vid_t.max(1);
+                            let uc = lf[sf..2 * sf].to_vec();
+                            let nz = uc.iter().any(|&v| v.abs() > 1e-8)
+                                && bw.iter().any(|&v| v.abs() > 1e-8);
+                            (uc, bw, nz)
+                        } else {
+                            spec.envelope.evaluate_step_grid(
+                                percent,
+                                1,
+                                vid_t.max(1),
+                                &t_idx,
+                                nb,
+                                None,
+                            )
+                        };
+                        if active {
+                            cst.engine.prepare_control_latent_host_f32(
+                                hint,
+                                c_in,
+                                vid_t,
+                                lat_h,
+                                lat_w,
+                            )?;
+                            cst.engine.set_active_lane_idx(0);
+                            let mut tbl = ControlScheduleDeviceTable::new(&be, 64 << 10)?;
+                            tbl.set_host_b_lanes(1);
+                            tbl.upload(&lf2, &bw, spec.envelope.weight_mask.as_ref())?;
+                            h3_tables.push(tbl);
+                        }
+                    }
+                }
+
                 let st = self.h3_engines.get_mut(&digest).unwrap();
-                let refined_bf16 = st.engine.refine_text_embeds(&qwen_hidden, text_len)?;
+                st.engine.clear_control_hooks();
+                if !h3_tables.is_empty() {
+                    let mut hooks: Vec<*mut dyn MiniMaxH3ControlHook> = Vec::new();
+                    let mut ti = 0usize;
+                    if let Some(cs_val) = req.get("control_slots").and_then(|v| v.as_array()) {
+                        for item in cs_val {
+                            if let Some(cp) = item.get("ckpt_path").and_then(|v| v.as_str()) {
+                                let (_, c_dig) = compute_asset_digest(Path::new(cp))?;
+                                if let Some(cst) = self.h3_fun_control_engines.get_mut(&c_dig) {
+                                    if ti < h3_tables.len() {
+                                        unsafe {
+                                            cst.engine.set_schedule_table(
+                                                &h3_tables[ti] as *const ControlScheduleDeviceTable,
+                                            );
+                                        }
+                                        hooks.push(&mut cst.engine as *mut dyn MiniMaxH3ControlHook);
+                                        ti += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    unsafe {
+                        st.engine.set_control_hooks(hooks);
+                    }
+                }
+
+                let qwen_fp = {
+                    let mut h = 0xcbf29ce484222325u64 ^ (qwen_hidden.len() as u64);
+                    for &v in &qwen_hidden {
+                        for b in v.to_bits().to_le_bytes() {
+                            h ^= b as u64;
+                            h = h.wrapping_mul(0x100000001b3);
+                        }
+                    }
+                    h
+                };
+                let cache_key = (digest.clone(), qwen_fp);
+                let refined_bf16 = if let Some(cached) = self.h3_refined_text_cache.get(&cache_key) {
+                    cached.clone()
+                } else {
+                    let r = st.engine.refine_text_embeds(&qwen_hidden, text_len)?;
+                    if self.h3_refined_text_cache.len() >= 16 {
+                        self.h3_refined_text_cache.clear();
+                    }
+                    self.h3_refined_text_cache.insert(cache_key, r.clone());
+                    r
+                };
+                let st = self.h3_engines.get_mut(&digest).unwrap();
                 let cond = H3Conditioning::default();
-                let (vel_v, vel_a) = st.engine.forward_raw_velocity(
+                let fwd_res = st.engine.forward_raw_velocity(
                     &refined_bf16,
                     &tags,
                     &video_x,
@@ -2041,7 +2710,10 @@ impl DaemonState {
                     sigma,
                     &cond,
                     &attn_cfg,
-                )?;
+                );
+                st.engine.clear_control_hooks();
+                drop(h3_tables);
+                let (vel_v, vel_a) = fwd_res?;
                 let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
                 resp_payload.push_f32("velocity_video", "comfy.LATENT.video", v_shape, &vel_v);
                 if aud_t > 0 && !vel_a.is_empty() {
@@ -2107,7 +2779,7 @@ impl DaemonState {
         }
 
         let mut ipc_scope = CudaIpcScope::new(&be);
-        let cond = build_diffusion_cond_from_view(
+        let mut cond = build_diffusion_cond_from_view(
             req,
             pview,
             &be,
@@ -2116,6 +2788,13 @@ impl DaemonState {
             "pooled",
         )?
         .context("Missing required 'context' conditioning tensor in diffusion_step")?;
+        if req
+            .get("is_uncond")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            cond.is_uncond_lane = true;
+        }
 
         let x_desc = pview
             .find_desc("x")
@@ -2181,6 +2860,21 @@ impl DaemonState {
                 st.engine.set_window_plan_layers(layers);
             }
         }
+        if req
+            .get("clear_control_slots")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            st.engine.clear_control_slots();
+        }
+        if let Some(cs_val) = req.get("control_slots") {
+            let slots = parse_control_slots_from_request(cs_val, pview, &be, &mut ipc_scope)?;
+            if slots.is_empty() {
+                st.engine.clear_control_slots();
+            } else {
+                st.engine.attach_control_slots(slots)?;
+            }
+        }
 
         let family = st.engine.family_kind();
         let out_c = st.engine.out_channels();
@@ -2194,11 +2888,28 @@ impl DaemonState {
             .map(|v| v as f32)
             .or(sigma_opt)
             .unwrap_or(1.0);
+        let step_percent_opt = req
+            .get("step_percent")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32);
+        let total_frames_opt = req
+            .get("total_frames")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
         if let Some(sig) = sigma_opt {
             let _ = st
                 .engine
                 .update_hook_step_scales(sig, max_sigma, shape.b.max(1), None)?;
         }
+        st.engine.update_control_step(
+            sigma_opt.unwrap_or(1.0),
+            max_sigma,
+            step_percent_opt,
+            total_frames_opt.or(Some(shape.f.max(1))),
+            None,
+            (0.0, 1.0),
+            (0.0, 1.0),
+        )?;
 
         let (timesteps, unet_cin_scale): (Vec<f32>, Option<f32>) = if let Some(ts) = explicit_ts {
             (ts, None)
@@ -2422,6 +3133,21 @@ impl DaemonState {
             })
             .max(1);
 
+        let parsed_control_slots = if let Some(cs_val) = req.get("control_slots") {
+            Some(parse_control_slots_from_request(
+                cs_val,
+                pview,
+                &be,
+                &mut ipc_scope,
+            )?)
+        } else {
+            None
+        };
+        let clear_cs = req
+            .get("clear_control_slots")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
         let t_exec = Instant::now();
         let (family, out_c, cache_hit, freed, sample_res) = if num_gpus >= 2 {
             let freed = self.park_all()?;
@@ -2446,6 +3172,16 @@ impl DaemonState {
                 );
             }
             let st = self.mgpu_diffusion_engines.get(&mgpu_key).unwrap();
+            if let Some(hooks_val) = req.get("adapter_hooks") {
+                let hooks = parse_adapter_hooks_json(hooks_val)?;
+                st.engine.attach_adapter_hooks(hooks)?;
+            }
+            if clear_cs {
+                st.engine.clear_control_slots()?;
+            }
+            if let Some(slots) = parsed_control_slots {
+                st.engine.attach_control_slots(slots)?;
+            }
             let res = st.engine.sample_f32(
                 mgpu_mode,
                 sampler,
@@ -2489,6 +3225,16 @@ impl DaemonState {
                     st.engine.clear_adapter_hooks();
                 } else {
                     st.engine.attach_adapter_hooks(hooks)?;
+                }
+            }
+            if clear_cs {
+                st.engine.clear_control_slots();
+            }
+            if let Some(slots) = parsed_control_slots {
+                if slots.is_empty() {
+                    st.engine.clear_control_slots();
+                } else {
+                    st.engine.attach_control_slots(slots)?;
                 }
             }
             let fam = st.engine.family_kind();

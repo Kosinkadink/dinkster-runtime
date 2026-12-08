@@ -8,6 +8,7 @@
 
 pub mod autoencoder_kl;
 pub mod controlnet;
+pub mod dit_control;
 pub mod flux;
 pub mod llm;
 pub mod ltx2;
@@ -17,8 +18,11 @@ pub mod minimax_video_vae;
 pub mod nextdit;
 pub mod qwen3_vl;
 pub mod qwen_image;
+pub mod structural_concat;
 pub mod text_encoders;
 pub mod unet;
+pub mod unet_control_ext;
 pub mod unified;
+pub mod vision_encoders;
 pub mod wan;
 pub mod wan_vae;

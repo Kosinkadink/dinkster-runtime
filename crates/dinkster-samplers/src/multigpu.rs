@@ -15,7 +15,7 @@
 //!   `>= P` joint windows, else `Guidance` when `cfg_scale != 1.0` and `neg_cond.is_some()`, else `Sequence` or single-rank.
 
 use crate::{CFGGuider, GuiderSampleResult, LatentGeometry, SamplerKind};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use dinkster_nn::window_plan::{CompositeWindowPlan, JointWindow};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -89,7 +89,7 @@ pub struct PackedRankWindowResponse {
     pub window_outputs: Vec<(usize, Vec<f32>, Vec<f32>)>,
 }
 
-enum WorkerTask<C> {
+enum WorkerTask<E, C> {
     EvalFullLane {
         primary_x: Arc<Vec<f32>>,
         secondary_x: Arc<Vec<f32>>,
@@ -113,6 +113,10 @@ enum WorkerTask<C> {
         base_geo: LatentGeometry,
         reply: Sender<PackedRankWindowResponse>,
     },
+    Mutate {
+        op: Box<dyn FnOnce(&mut E) -> Result<()> + Send>,
+        reply: Sender<Result<()>>,
+    },
     Shutdown,
 }
 
@@ -121,7 +125,7 @@ pub struct PersistentDiffusionWorkgroup<E>
 where
     E: MultiGpuRankEvaluator,
 {
-    senders: Vec<Sender<WorkerTask<E::Cond>>>,
+    senders: Vec<Sender<WorkerTask<E, E::Cond>>>,
     handles: Vec<JoinHandle<()>>,
     num_resident_min: usize,
     max_load_s: f64,
@@ -146,8 +150,10 @@ where
         let (ready_tx, ready_rx) = mpsc::channel::<(usize, Result<(usize, f64)>)>();
 
         for rank in 0..num_ranks {
-            let (tx, rx): (Sender<WorkerTask<E::Cond>>, Receiver<WorkerTask<E::Cond>>) =
-                mpsc::channel();
+            let (tx, rx): (
+                Sender<WorkerTask<E, E::Cond>>,
+                Receiver<WorkerTask<E, E::Cond>>,
+            ) = mpsc::channel();
             let b_fn = Arc::clone(&build_arc);
             let r_tx = ready_tx.clone();
             let handle = thread::Builder::new()
@@ -282,6 +288,10 @@ where
                                 };
                                 let _ = reply.send(pkt);
                             }
+                            WorkerTask::Mutate { op, reply } => {
+                                let res = op(&mut engine);
+                                let _ = reply.send(res);
+                            }
                             WorkerTask::Shutdown => break,
                         }
                     }
@@ -337,6 +347,31 @@ where
     #[inline]
     pub fn world_size(&self) -> usize {
         self.senders.len()
+    }
+
+    /// Executes `f(rank, &mut engine)` concurrently across all GPU worker threads and joins results!
+    pub fn broadcast_mut<F>(&self, f: F) -> Result<()>
+    where
+        F: Fn(usize, &mut E) -> Result<()> + Send + Sync + 'static,
+    {
+        let f_arc = Arc::new(f);
+        let mut rxs = Vec::with_capacity(self.senders.len());
+        for (rank, tx) in self.senders.iter().enumerate() {
+            let (r_tx, r_rx) = mpsc::channel();
+            let f_cl = Arc::clone(&f_arc);
+            tx.send(WorkerTask::Mutate {
+                op: Box::new(move |eng| f_cl(rank, eng)),
+                reply: r_tx,
+            })
+            .map_err(|e| anyhow::anyhow!("Failed sending Mutate to rank {rank}: {e}"))?;
+            rxs.push((rank, r_rx));
+        }
+        for (rank, rx) in rxs {
+            rx.recv()
+                .map_err(|e| anyhow::anyhow!("Rank {rank} Mutate reply dropped: {e}"))?
+                .with_context(|| format!("Rank {rank} Mutate failed"))?;
+        }
+        Ok(())
     }
 
     #[inline]

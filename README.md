@@ -255,6 +255,26 @@ Universal per-layer mixed-precision execution (`FP32` + `BF16` + `FP16` + `FP8` 
 | Unsloth Dynamic K-Quant Mix `.gguf` (`F32+F16+Q8_0+Q6_K+Q4_K+Q3_K+Q2_K`, `1024x1024`) | `38.48 ms` (`ComfyUI-GGUF` GPU ATen) | `23.26 ms` (`24.90 ms` IPC wall) | `1.65x` faster (`1.55x` IPC wall) | `cos = 0.999963` |
 | Unsloth `UD-Q4_K_XL`-Style Mix `.gguf` (`+ IQ4_XS & IQ4_NL` i-quants, `1024x1024`) | `818.79 ms` (`ComfyUI-GGUF` CPU NumPy fallback) | `23.81 ms` (`25.35 ms` IPC wall, 100% GPU) | `34.38x` faster (`32.30x` IPC wall) | `cos = 0.999965` |
 
+### 17. Unified Control & Conditioning System (`control_slots` & `encode_vision`) Across UNet, MMDiT, Video DiT, Rescued `MODEL_PATCH`es, Structural Concat, & Vision/Style (`v14`)
+
+Generalizes Advanced-ControlNet's 2D `(TimestepKeyframe x LatentKeyframe)` schedule grid, `SoftControlNetWeights` (`0.825^(12 - i)` & universal exponential curves), per-lane `ConditioningScope` (`AllConditioning` vs `PositiveOnly` / `uncond_multiplier`), spatial/temporal `ControlMaskVolume` soft weighting, and `CompositeWindowPlan` coordinate slicing into a single declarative `control_slots` interface across every control mechanism (`benches/run_v14_unified_control_and_conditioning.py`, raw summary in `benches/results/v14_unified_control/v14_summary.json`) -- including rescuing ComfyUI's unscheduled `"MODEL_PATCH"` DiT ControlNets (`Z-Image Fun 2.1-lite` & `2.1 broken=True`, `Qwen-Image DiffSynth BlockWise`, `Qwen-Image-2512 Fun`, `MiniMax-H3 Fun INT8 ConvRot`, `Wan Uni3C`, `Flux.1-USO Style`), Wan/Flux structural channel-concat & `4x` causal sub-frame masking, IEEE `FP32` `VisionEncoderEngine` (`CLIP-ViT-H/bigG/L`, `SigLIP-So400M`), `Flux.1-Redux`, `IP-Adapter` (Standard/Plus/Full), `T2I-Adapter`, `ControlLLLite`, `SparseCtrl`, and `Reference-Only` (`attn+adain` + `style_fidelity`):
+
+| Workload & Real Checkpoint (`RTX PRO 6000 Blackwell`) | ComfyUI / Custom Node Ref | `dinkster-runtime` (`v14`) | Speedup | Numerical Parity |
+| :--- | :---: | :---: | :---: | :---: |
+| `CLIP-ViT-H-14` (`encode_vision`, IEEE `FP32` GPU ViT) | `47.13 ms` (`comfy.clip_vision`) | `17.19 ms` | `2.74x` | `cos = 1.00000` vs `FP64` (`max_abs = 9.6e-4`); `embeds cos = 0.999997` |
+| `SigLIP-So400M-384` (`encode_vision` + `USO` `[-20,-11,-2]` layers) | `60.35 ms` (`comfy.clip_vision`) | `37.94 ms` | `1.59x` | `last cos = 0.99976`, `layer -20/-11 cos = 1.00000 / 0.99984` |
+| `Flux.1-Dev` + `Flux.1-Redux` (`PositiveOnly` `control_slots`) | `57.79 ms` | `55.16 ms` | `1.05x` | `cos = 0.999992` |
+| `Flux.1-Dev` + Rescued `USO Style Reference` (`uso-flux1-projector-v1`) | `49.40 ms` (`MODEL_PATCH`) | `29.43 ms` | `1.68x` | `cos = 0.999992` (`PositiveOnly` uncond exact `0.0` diff) |
+| `SD1.5` + `ControlNet v1.1` (Standard & ACN `0.825^(12-i)` + Spatial Mask) | `34.79 ms` / `43.25 ms` (ACN) | `13.44 ms` / `13.43 ms` | `2.59x` / `3.22x` | `cos = 0.999992` (`PositiveOnly` `B=2` lanes `cos = 1.00000`) |
+| `SD1.5` + `T2I-Adapter` (`t2iadapter_depth_sd15v2`) | `84.27 ms` | `9.73 ms` | `8.66x` | `cos = 0.999991` |
+| `SD1.5` + `IP-Adapter` Standard & `IP-Adapter-Plus` (`PerceiverResampler`) | `29.69 ms` / `31.20 ms` | `9.80 ms` / `9.77 ms` | `3.03x` / `3.19x` | `cos = 0.999992` / `0.999992` |
+| `SDXL` + `ControlNet-Union` (`type=1`), `T2I-Adapter`, & `ControlLLLite` | `84.09 ms` / `79.93 ms` / `104.62 ms` | `15.99 ms` / `10.97 ms` / `13.45 ms` | `5.26x` / `7.29x` / `7.78x` | `cos = 0.999990` / `0.999991` / `0.999593` |
+| Rescued `Z-Image-Turbo` + `Z-Image Fun ControlNet 2.1-lite` (`3L`) & `2.1` (`15L broken`) | `33.46 ms` / `43.94 ms` (`MODEL_PATCH`) | `13.86 ms` / `18.22 ms` | `2.41x` / `2.41x` | `cos = 0.999750` / `0.999837` |
+| Rescued `Qwen-Image 20B` + `DiffSynth BlockWise` (`60L`) & `Qwen-2512 Fun` | `91.69 ms` / `80.45 ms` (`MODEL_PATCH`) | `37.40 ms` / `37.08 ms` | `2.45x` / `2.17x` | `cos = 0.997121` / `0.999905` |
+| Rescued `MiniMax-H3 INT8` + `MiniMax-H3 Fun ControlNet Union INT8 ConvRot` | `86.90 ms` (`MODEL_PATCH`) | `26.36 ms` | `3.30x` | `cos = 0.999305` |
+| `Wan 2.1 Fun Control 1.3B` (`Zero-VAE` `[control(16), start(16)]` concat) | `34.77 ms` | `3.86 ms` | `9.01x` | `slot_vs_direct max_abs = 0.0` (`cos = 0.998476` vs `FP16`) |
+| `Wan 2.1 Fun Inpaint 1.3B` (`FLF2V` `4x` causal sub-frame mask + cutoff) | `35.58 ms` | `3.84 ms` | `9.27x` | `slot_vs_direct max_abs = 0.0` (`cos = 0.998684` vs `FP16`) |
+
 Raw benchmark and parity JSON records are stored in `benches/results/`.
 
 ## Building, Packaging, & Running

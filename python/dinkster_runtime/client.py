@@ -470,11 +470,77 @@ class DinksterDaemonClient:
             tensors["modality_tags"] = modality_tags
         return self.request(hdr, tensors)
 
+    def encode_vision(
+        self,
+        ckpt_path: str | Path,
+        *,
+        image: Any | None = None,
+        pixel_values: Any | None = None,
+        crop_center: bool = True,
+        zero_copy_cuda_ipc: bool = True,
+    ) -> DaemonResponse:
+        """Encodes RGB images `[B, H, W, C]` (`[0, 1]`) or preprocessed `[B, 3, H, W]` via CLIPVision / SigLIP."""
+        hdr: dict[str, Any] = {
+            "op": "encode_vision",
+            "ckpt_path": str(ckpt_path),
+            "crop_center": bool(crop_center),
+        }
+
+        def _wrap(name: str, val: Any) -> WireTensor:
+            if isinstance(val, WireTensor):
+                return val
+            if zero_copy_cuda_ipc and type(val).__module__.startswith("torch") and getattr(val, "is_cuda", False):
+                return WireTensor.from_cuda_ipc(name, val, allow_fallback=True)
+            return WireTensor.from_array(name, val)
+
+        wire_list: list[WireTensor] = []
+        if pixel_values is not None:
+            wire_list.append(_wrap("pixel_values", pixel_values))
+        elif image is not None:
+            wire_list.append(_wrap("image", image))
+        else:
+            raise ValueError("encode_vision requires either 'image' or 'pixel_values'")
+        return self.request(hdr, wire_list)
+
+    @staticmethod
+    def _pack_control_slots(
+        control_slots: list[dict[str, Any]],
+        wrap_fn: Any,
+        wire_list: list[WireTensor],
+    ) -> list[dict[str, Any]]:
+        json_slots: list[dict[str, Any]] = []
+        tensor_fields = (
+            ("hint", "hint"),
+            ("uncond_hint", "uncond_hint"),
+            ("inpaint", "inpaint"),
+            ("mask", "mask"),
+            ("weight_mask", "weight_mask"),
+        )
+        for idx, raw_slot in enumerate(control_slots):
+            slot_meta: dict[str, Any] = {}
+            for k, v in raw_slot.items():
+                if k in ("hint", "uncond_hint", "inpaint", "mask", "weight_mask"):
+                    continue
+                if isinstance(v, Path):
+                    slot_meta[k] = str(v)
+                else:
+                    slot_meta[k] = v
+            for key_name, suffix in tensor_fields:
+                t_val = raw_slot.get(key_name)
+                if t_val is not None:
+                    t_wire_name = f"control_slot_{idx}_{suffix}"
+                    wire_list.append(wrap_fn(t_wire_name, t_val))
+                    slot_meta[f"{suffix}_tensor"] = t_wire_name
+            json_slots.append(slot_meta)
+        return json_slots
+
     def forward_diffusion(
         self,
         kind: str,
         ckpt_path: str | Path,
         tensors: list[WireTensor] | dict[str, Any],
+        *,
+        control_slots: list[dict[str, Any]] | None = None,
         **extra_header: Any,
     ) -> DaemonResponse:
         hdr: dict[str, Any] = {
@@ -482,8 +548,20 @@ class DinksterDaemonClient:
             "kind": kind,
             "ckpt_path": str(ckpt_path),
         }
+        wire_list: list[WireTensor] = []
+        if isinstance(tensors, dict):
+            for k, v in tensors.items():
+                wire_list.append(v if isinstance(v, WireTensor) else WireTensor.from_array(k, v))
+        else:
+            wire_list = list(tensors)
+        if control_slots is not None:
+            hdr["control_slots"] = self._pack_control_slots(
+                control_slots,
+                lambda nm, arr: arr if isinstance(arr, WireTensor) else WireTensor.from_array(nm, arr),
+                wire_list,
+            )
         hdr.update(extra_header)
-        return self.request(hdr, tensors)
+        return self.request(hdr, wire_list)
 
     def diffusion_step(
         self,
@@ -499,6 +577,7 @@ class DinksterDaemonClient:
         vace_context: Any | None = None,
         vace_strength: float | None = None,
         adapter_hooks: list[dict[str, Any]] | None = None,
+        control_slots: list[dict[str, Any]] | None = None,
         window_layers: list[dict[str, Any]] | None = None,
         zero_copy_cuda_ipc: bool = True,
         ipc_output: Any | None = None,
@@ -540,6 +619,8 @@ class DinksterDaemonClient:
             wire_list.append(_wrap("clip_fea", clip_fea))
         if vace_context is not None:
             wire_list.append(_wrap("vace_context", vace_context))
+        if control_slots is not None:
+            hdr["control_slots"] = self._pack_control_slots(control_slots, _wrap, wire_list)
 
         out_tensor = ipc_output
         if out_tensor is None and zero_copy_cuda_ipc and type(x).__module__.startswith("torch") and getattr(x, "is_cuda", False):
@@ -578,6 +659,7 @@ class DinksterDaemonClient:
         device_ordinals: list[int] | None = None,
         mgpu_mode: str = "auto",
         adapter_hooks: list[dict[str, Any]] | None = None,
+        control_slots: list[dict[str, Any]] | None = None,
         window_layers: list[dict[str, Any]] | None = None,
         zero_copy_cuda_ipc: bool = False,
         ipc_output: Any | None = None,
@@ -619,6 +701,8 @@ class DinksterDaemonClient:
             wire_list.append(_wrap("pooled", pooled))
         if neg_pooled is not None:
             wire_list.append(_wrap("neg_pooled", neg_pooled))
+        if control_slots is not None:
+            hdr["control_slots"] = self._pack_control_slots(control_slots, _wrap, wire_list)
 
         out_tensor = ipc_output
         if out_tensor is None and zero_copy_cuda_ipc and type(x).__module__.startswith("torch") and getattr(x, "is_cuda", False):

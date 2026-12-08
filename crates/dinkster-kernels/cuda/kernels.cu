@@ -6187,3 +6187,608 @@ void dk_ulysses_scatter_heads_to_seq_p2p_bf16(
 }
 
 } // extern "C"
+
+namespace {
+
+__device__ __forceinline__ float sample_mask_bilinear_align_false(
+    const float* __restrict__ mask_f32,
+    int mf,
+    int h_mask,
+    int w_mask,
+    int h_dst,
+    int w_dst,
+    int yi,
+    int xi
+) {
+    const float* plane = mask_f32 + (int64_t)mf * h_mask * w_mask;
+    if (h_mask == h_dst && w_mask == w_dst) {
+        return plane[yi * w_mask + xi];
+    }
+    float fy = ((float)yi + 0.5f) * ((float)h_mask / (float)h_dst) - 0.5f;
+    float fx = ((float)xi + 0.5f) * ((float)w_mask / (float)w_dst) - 0.5f;
+    int y0 = (int)floorf(fy);
+    int x0 = (int)floorf(fx);
+    float wy = fy - (float)y0;
+    float wx = fx - (float)x0;
+    int y1 = y0 + 1;
+    int x1 = x0 + 1;
+    y0 = y0 < 0 ? 0 : (y0 >= h_mask ? h_mask - 1 : y0);
+    y1 = y1 < 0 ? 0 : (y1 >= h_mask ? h_mask - 1 : y1);
+    x0 = x0 < 0 ? 0 : (x0 >= w_mask ? w_mask - 1 : x0);
+    x1 = x1 < 0 ? 0 : (x1 >= w_mask ? w_mask - 1 : x1);
+    float v00 = plane[y0 * w_mask + x0];
+    float v01 = plane[y0 * w_mask + x1];
+    float v10 = plane[y1 * w_mask + x0];
+    float v11 = plane[y1 * w_mask + x1];
+    float top = v00 + wx * (v01 - v00);
+    float bot = v10 + wx * (v11 - v10);
+    return top + wy * (bot - top);
+}
+
+__global__ void relu_vec8_bf16_kernel(
+    const uint4* __restrict__ x_v8,
+    uint4* __restrict__ out_v8,
+    int64_t n_v8
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_v8) return;
+    uint4 u = x_v8[idx];
+    const __nv_bfloat16* s = reinterpret_cast<const __nv_bfloat16*>(&u);
+    uint4 r;
+    __nv_bfloat16* d = reinterpret_cast<__nv_bfloat16*>(&r);
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float v = __bfloat162float(s[k]);
+        d[k] = __float2bfloat16(v > 0.0f ? v : 0.0f);
+    }
+    out_v8[idx] = r;
+}
+
+__global__ void relu_scalar_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    __nv_bfloat16* __restrict__ out,
+    int64_t n
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float v = __bfloat162float(x[idx]);
+    out[idx] = __float2bfloat16(v > 0.0f ? v : 0.0f);
+}
+
+__global__ void accum_modulated_control_vec8_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src_bf16,
+    int64_t src_b_stride,
+    __nv_bfloat16* __restrict__ dst_bf16,
+    int64_t dst_b_stride,
+    int64_t dst_tok_offset,
+    const float* __restrict__ d_lane_frame_scales,
+    const float* __restrict__ d_block_weights,
+    int block_idx,
+    float scalar_block_weight,
+    const float* __restrict__ d_mask_f32,
+    int src_b,
+    int f,
+    int h_dst,
+    int w_dst,
+    int c,
+    int c_v8,
+    int mask_f,
+    int h_mask,
+    int w_mask,
+    int accumulate,
+    int64_t total_v8
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_v8) return;
+    int cv = (int)(idx % c_v8);
+    int64_t rem = idx / c_v8;
+    int hw = h_dst * w_dst;
+    int fhw = f * hw;
+    int tok = (int)(rem % fhw);
+    int lane = (int)(rem / fhw);
+    int fi = tok / hw;
+    int sp = tok - fi * hw;
+
+    float sc = (d_lane_frame_scales != nullptr) ? d_lane_frame_scales[lane * f + fi] : 1.0f;
+    sc *= (d_block_weights != nullptr) ? d_block_weights[block_idx] : scalar_block_weight;
+    if (d_mask_f32 != nullptr && mask_f > 0 && h_mask > 0 && w_mask > 0) {
+        int yi = sp / w_dst;
+        int xi = sp - yi * w_dst;
+        sc *= sample_mask_bilinear_align_false(d_mask_f32, fi % mask_f, h_mask, w_mask, h_dst, w_dst, yi, xi);
+    }
+
+    int s_lane = (src_b <= 1) ? 0 : (lane % src_b);
+    const uint4* s_ptr = reinterpret_cast<const uint4*>(src_bf16 + (int64_t)s_lane * src_b_stride + (int64_t)tok * c) + cv;
+    uint4* d_ptr = reinterpret_cast<uint4*>(dst_bf16 + (int64_t)lane * dst_b_stride + (dst_tok_offset + tok) * c) + cv;
+
+    if (accumulate != 0 && sc == 0.0f) {
+        return;
+    }
+    uint4 su = *s_ptr;
+    const __nv_bfloat16* sv = reinterpret_cast<const __nv_bfloat16*>(&su);
+    uint4 out_u;
+    __nv_bfloat16* ov = reinterpret_cast<__nv_bfloat16*>(&out_u);
+    if (accumulate != 0) {
+        uint4 du = *d_ptr;
+        const __nv_bfloat16* dv = reinterpret_cast<const __nv_bfloat16*>(&du);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            ov[k] = __float2bfloat16(__bfloat162float(dv[k]) + sc * __bfloat162float(sv[k]));
+        }
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            ov[k] = __float2bfloat16(sc * __bfloat162float(sv[k]));
+        }
+    }
+    *d_ptr = out_u;
+}
+
+__global__ void accum_modulated_control_scalar_bf16_kernel(
+    const __nv_bfloat16* __restrict__ src_bf16,
+    int64_t src_b_stride,
+    __nv_bfloat16* __restrict__ dst_bf16,
+    int64_t dst_b_stride,
+    int64_t dst_tok_offset,
+    const float* __restrict__ d_lane_frame_scales,
+    const float* __restrict__ d_block_weights,
+    int block_idx,
+    float scalar_block_weight,
+    const float* __restrict__ d_mask_f32,
+    int src_b,
+    int f,
+    int h_dst,
+    int w_dst,
+    int c,
+    int mask_f,
+    int h_mask,
+    int w_mask,
+    int accumulate,
+    int64_t total
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int ch = (int)(idx % c);
+    int64_t rem = idx / c;
+    int hw = h_dst * w_dst;
+    int fhw = f * hw;
+    int tok = (int)(rem % fhw);
+    int lane = (int)(rem / fhw);
+    int fi = tok / hw;
+    int sp = tok - fi * hw;
+
+    float sc = (d_lane_frame_scales != nullptr) ? d_lane_frame_scales[lane * f + fi] : 1.0f;
+    sc *= (d_block_weights != nullptr) ? d_block_weights[block_idx] : scalar_block_weight;
+    if (d_mask_f32 != nullptr && mask_f > 0 && h_mask > 0 && w_mask > 0) {
+        int yi = sp / w_dst;
+        int xi = sp - yi * w_dst;
+        sc *= sample_mask_bilinear_align_false(d_mask_f32, fi % mask_f, h_mask, w_mask, h_dst, w_dst, yi, xi);
+    }
+
+    int s_lane = (src_b <= 1) ? 0 : (lane % src_b);
+    int64_t s_off = (int64_t)s_lane * src_b_stride + (int64_t)tok * c + ch;
+    int64_t d_off = (int64_t)lane * dst_b_stride + (dst_tok_offset + tok) * c + ch;
+    float val = sc * __bfloat162float(src_bf16[s_off]);
+    if (accumulate != 0) {
+        if (sc == 0.0f) return;
+        val += __bfloat162float(dst_bf16[d_off]);
+    }
+    dst_bf16[d_off] = __float2bfloat16(val);
+}
+
+__global__ void adain_spatial_blend_bf16_kernel(
+    __nv_bfloat16* __restrict__ x_bf16,
+    int64_t x_b_stride,
+    const __nv_bfloat16* __restrict__ ref_bf16,
+    int64_t ref_b_stride,
+    const float* __restrict__ d_lane_scales,
+    const float* __restrict__ d_block_weights,
+    int block_idx,
+    float scalar_block_weight,
+    const float* __restrict__ d_mask_f32,
+    int ref_b,
+    int h_dst,
+    int w_dst,
+    int s_ref,
+    int c,
+    int h_mask,
+    int w_mask,
+    float eps
+) {
+    int lane = (int)blockIdx.x;
+    int ch = (int)blockIdx.y;
+    float alpha_base = (d_lane_scales != nullptr) ? d_lane_scales[lane] : 1.0f;
+    alpha_base *= (d_block_weights != nullptr) ? d_block_weights[block_idx] : scalar_block_weight;
+    if (fabsf(alpha_base) < 1e-8f) return;
+
+    int s_x = h_dst * w_dst;
+    if (s_x <= 0 || s_ref <= 0) return;
+    int r_lane = (ref_b <= 1) ? 0 : (lane % ref_b);
+    __nv_bfloat16* x_base = x_bf16 + (int64_t)lane * x_b_stride + ch;
+    const __nv_bfloat16* r_base = ref_bf16 + (int64_t)r_lane * ref_b_stride + ch;
+
+    __shared__ float smem[4][8]; // 4 stats x 8 warps
+    int tid = (int)threadIdx.x;
+    int warp = tid >> 5;
+    int lane_id = tid & 31;
+
+    float sum_x = 0.0f, sq_x = 0.0f;
+    for (int s = tid; s < s_x; s += 256) {
+        float v = __bfloat162float(x_base[(int64_t)s * c]);
+        sum_x += v;
+        sq_x += v * v;
+    }
+    float sum_r = 0.0f, sq_r = 0.0f;
+    for (int sr = tid; sr < s_ref; sr += 256) {
+        float v = __bfloat162float(r_base[(int64_t)sr * c]);
+        sum_r += v;
+        sq_r += v * v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_x += __shfl_down_sync(0xffffffffu, sum_x, off);
+        sq_x += __shfl_down_sync(0xffffffffu, sq_x, off);
+        sum_r += __shfl_down_sync(0xffffffffu, sum_r, off);
+        sq_r += __shfl_down_sync(0xffffffffu, sq_r, off);
+    }
+    if (lane_id == 0) {
+        smem[0][warp] = sum_x;
+        smem[1][warp] = sq_x;
+        smem[2][warp] = sum_r;
+        smem[3][warp] = sq_r;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float vx0 = (lane_id < 8) ? smem[0][lane_id] : 0.0f;
+        float vx1 = (lane_id < 8) ? smem[1][lane_id] : 0.0f;
+        float vr0 = (lane_id < 8) ? smem[2][lane_id] : 0.0f;
+        float vr1 = (lane_id < 8) ? smem[3][lane_id] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            vx0 += __shfl_down_sync(0xffffffffu, vx0, off);
+            vx1 += __shfl_down_sync(0xffffffffu, vx1, off);
+            vr0 += __shfl_down_sync(0xffffffffu, vr0, off);
+            vr1 += __shfl_down_sync(0xffffffffu, vr1, off);
+        }
+        if (lane_id == 0) {
+            float mu_x = vx0 / (float)s_x;
+            float var_x = fmaxf(0.0f, vx1 / (float)s_x - mu_x * mu_x);
+            float mu_r = vr0 / (float)s_ref;
+            float var_r = fmaxf(0.0f, vr1 / (float)s_ref - mu_r * mu_r);
+            smem[0][0] = mu_x;
+            smem[1][0] = rsqrtf(var_x + eps);
+            smem[2][0] = mu_r;
+            smem[3][0] = sqrtf(var_r + eps);
+        }
+    }
+    __syncthreads();
+
+    float mu_x = smem[0][0];
+    float inv_std_x = smem[1][0];
+    float mu_r = smem[2][0];
+    float std_r = smem[3][0];
+
+    for (int s = tid; s < s_x; s += 256) {
+        float a = alpha_base;
+        if (d_mask_f32 != nullptr && h_mask > 0 && w_mask > 0) {
+            int yi = s / w_dst;
+            int xi = s - yi * w_dst;
+            a *= sample_mask_bilinear_align_false(d_mask_f32, 0, h_mask, w_mask, h_dst, w_dst, yi, xi);
+        }
+        float xv = __bfloat162float(x_base[(int64_t)s * c]);
+        float styled = (xv - mu_x) * inv_std_x * std_r + mu_r;
+        x_base[(int64_t)s * c] = __float2bfloat16(xv + a * (styled - xv));
+    }
+}
+
+__global__ void patchify_2d_nchw_f32_kernel(
+    const float* __restrict__ src_nchw,
+    float* __restrict__ dst_patches,
+    int b_count,
+    int c_in,
+    int h_in,
+    int w_in,
+    int p
+) {
+    int h_p = h_in / p;
+    int w_p = w_in / p;
+    int num_tok = h_p * w_p;
+    int patch_vol = p * p;
+    int feat_dim = c_in * patch_vol;
+    int64_t total = (int64_t)b_count * num_tok * feat_dim;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int feat = (int)(idx % feat_dim);
+    int64_t rem = idx / feat_dim;
+    int tok = (int)(rem % num_tok);
+    int b = (int)(rem / num_tok);
+
+    int c = feat / patch_vol;
+    int pv = feat - c * patch_vol;
+    int qh = pv / p;
+    int qw = pv - qh * p;
+
+    int hp = tok / w_p;
+    int wp = tok - hp * w_p;
+    int hi = hp * p + qh;
+    int wi = wp * p + qw;
+
+    int64_t src_off = (((int64_t)b * c_in + c) * h_in + hi) * w_in + wi;
+    dst_patches[idx] = src_nchw[src_off];
+}
+
+__global__ void vision_act_f32_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int64_t n,
+    int act_mode
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    float v = x[idx];
+    float y;
+    if (act_mode == 0) {
+        y = 0.5f * v * (1.0f + erff(v * 0.70710678118654752440f));
+    } else if (act_mode == 1) {
+        y = v / (1.0f + expf(-1.702f * v));
+    } else {
+        float inner = 0.79788456080286535588f * (v + 0.044715f * v * v * v);
+        y = 0.5f * v * (1.0f + tanhf(inner));
+    }
+    out[idx] = y;
+}
+
+__global__ void strided_sdpa_f32_kernel(
+    const float* __restrict__ q,
+    int64_t q_s_stride,
+    const float* __restrict__ k,
+    int64_t k_s_stride,
+    const float* __restrict__ v,
+    int64_t v_s_stride,
+    float* __restrict__ out,
+    int s_len,
+    int heads,
+    int head_dim,
+    float sm_scale,
+    int is_causal
+) {
+    int qi = (int)blockIdx.x;
+    int hi = (int)blockIdx.y;
+    int bi = (int)blockIdx.z;
+    if (qi >= s_len) return;
+
+    __shared__ float s_q[128];
+    __shared__ float s_wmax[4];
+    __shared__ float s_wsum[4];
+    __shared__ float s_vacc[4 * 128];
+
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+
+    const float* q_ptr = q + ((int64_t)bi * s_len + qi) * q_s_stride + (int64_t)hi * head_dim;
+    if (tid < head_dim) {
+        s_q[tid] = q_ptr[tid] * sm_scale;
+    }
+    __syncthreads();
+
+    int k_limit = (is_causal != 0) ? (qi + 1) : s_len;
+    if (k_limit <= 0) k_limit = 1;
+
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    for (int ki = wid; ki < k_limit; ki += 4) {
+        const float* k_ptr = k + ((int64_t)bi * s_len + ki) * k_s_stride + (int64_t)hi * head_dim;
+        float dot = 0.0f;
+        if (lane < head_dim) dot = fmaf(s_q[lane], k_ptr[lane], dot);
+        if (lane + 32 < head_dim) dot = fmaf(s_q[lane + 32], k_ptr[lane + 32], dot);
+        if (lane + 64 < head_dim) dot = fmaf(s_q[lane + 64], k_ptr[lane + 64], dot);
+        if (lane + 96 < head_dim) dot = fmaf(s_q[lane + 96], k_ptr[lane + 96], dot);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        }
+
+        float m_new = fmaxf(m_i, dot);
+        float alpha = (m_i <= -1e29f) ? 0.0f : expf(m_i - m_new);
+        float p = expf(dot - m_new);
+        l_i = l_i * alpha + p;
+        m_i = m_new;
+
+        const float* v_ptr = v + ((int64_t)bi * s_len + ki) * v_s_stride + (int64_t)hi * head_dim;
+        if (lane < head_dim) acc0 = acc0 * alpha + p * v_ptr[lane];
+        if (lane + 32 < head_dim) acc1 = acc1 * alpha + p * v_ptr[lane + 32];
+        if (lane + 64 < head_dim) acc2 = acc2 * alpha + p * v_ptr[lane + 64];
+        if (lane + 96 < head_dim) acc3 = acc3 * alpha + p * v_ptr[lane + 96];
+    }
+
+    if (lane == 0) {
+        s_wmax[wid] = m_i;
+        s_wsum[wid] = l_i;
+    }
+    if (lane < head_dim) s_vacc[wid * 128 + lane] = acc0;
+    if (lane + 32 < head_dim) s_vacc[wid * 128 + lane + 32] = acc1;
+    if (lane + 64 < head_dim) s_vacc[wid * 128 + lane + 64] = acc2;
+    if (lane + 96 < head_dim) s_vacc[wid * 128 + lane + 96] = acc3;
+    __syncthreads();
+
+    float m_global = fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
+    float w0 = (s_wsum[0] > 0.0f) ? expf(s_wmax[0] - m_global) : 0.0f;
+    float w1 = (s_wsum[1] > 0.0f) ? expf(s_wmax[1] - m_global) : 0.0f;
+    float w2 = (s_wsum[2] > 0.0f) ? expf(s_wmax[2] - m_global) : 0.0f;
+    float w3 = (s_wsum[3] > 0.0f) ? expf(s_wmax[3] - m_global) : 0.0f;
+    float l_global = s_wsum[0] * w0 + s_wsum[1] * w1 + s_wsum[2] * w2 + s_wsum[3] * w3;
+    float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+
+    if (tid < head_dim) {
+        float val = (s_vacc[0 * 128 + tid] * w0
+                   + s_vacc[1 * 128 + tid] * w1
+                   + s_vacc[2 * 128 + tid] * w2
+                   + s_vacc[3 * 128 + tid] * w3) * inv_l;
+        float* o_ptr = out + ((int64_t)bi * s_len + qi) * (heads * head_dim) + (int64_t)hi * head_dim;
+        o_ptr[tid] = val;
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+void dk_relu_bf16(
+    const void* x_bf16,
+    void* out_bf16,
+    int64_t n,
+    void* stream
+) {
+    if (n <= 0) return;
+    cudaStream_t cu_s = (cudaStream_t)stream;
+    if ((n & 7) == 0 && (((uintptr_t)x_bf16 | (uintptr_t)out_bf16) & 15u) == 0u) {
+        int64_t n_v8 = n >> 3;
+        relu_vec8_bf16_kernel<<<(unsigned int)((n_v8 + 255) / 256), 256, 0, cu_s>>>(
+            (const uint4*)x_bf16, (uint4*)out_bf16, n_v8
+        );
+    } else {
+        relu_scalar_bf16_kernel<<<(unsigned int)((n + 255) / 256), 256, 0, cu_s>>>(
+            (const __nv_bfloat16*)x_bf16, (__nv_bfloat16*)out_bf16, n
+        );
+    }
+}
+
+void dk_accum_modulated_control_bf16(
+    const void* src_bf16,
+    int64_t src_b_stride,
+    void* dst_bf16,
+    int64_t dst_b_stride,
+    int64_t dst_tok_offset,
+    const float* d_lane_frame_scales,
+    const float* d_block_weights,
+    int block_idx,
+    float scalar_block_weight,
+    const float* d_mask_f32,
+    int b_lanes,
+    int src_b,
+    int f,
+    int h_dst,
+    int w_dst,
+    int c,
+    int mask_f,
+    int h_mask,
+    int w_mask,
+    int accumulate,
+    void* stream
+) {
+    int64_t total = (int64_t)b_lanes * f * h_dst * w_dst * c;
+    if (total <= 0) return;
+    cudaStream_t cu_s = (cudaStream_t)stream;
+    if ((c & 7) == 0 && ((src_b_stride | dst_b_stride) & 7) == 0 &&
+        (((uintptr_t)src_bf16 | (uintptr_t)dst_bf16) & 15u) == 0u) {
+        int64_t total_v8 = total >> 3;
+        accum_modulated_control_vec8_bf16_kernel<<<(unsigned int)((total_v8 + 255) / 256), 256, 0, cu_s>>>(
+            (const __nv_bfloat16*)src_bf16, src_b_stride,
+            (__nv_bfloat16*)dst_bf16, dst_b_stride, dst_tok_offset,
+            d_lane_frame_scales, d_block_weights, block_idx, scalar_block_weight,
+            d_mask_f32, src_b, f, h_dst, w_dst, c, c >> 3,
+            mask_f, h_mask, w_mask, accumulate, total_v8
+        );
+        return;
+    }
+    accum_modulated_control_scalar_bf16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, cu_s>>>(
+        (const __nv_bfloat16*)src_bf16, src_b_stride,
+        (__nv_bfloat16*)dst_bf16, dst_b_stride, dst_tok_offset,
+        d_lane_frame_scales, d_block_weights, block_idx, scalar_block_weight,
+        d_mask_f32, src_b, f, h_dst, w_dst, c,
+        mask_f, h_mask, w_mask, accumulate, total
+    );
+}
+
+void dk_adain_spatial_blend_bf16(
+    void* x_bf16,
+    int64_t x_b_stride,
+    const void* ref_bf16,
+    int64_t ref_b_stride,
+    const float* d_lane_scales,
+    const float* d_block_weights,
+    int block_idx,
+    float scalar_block_weight,
+    const float* d_mask_f32,
+    int b_lanes,
+    int ref_b,
+    int h_dst,
+    int w_dst,
+    int s_ref,
+    int c,
+    int h_mask,
+    int w_mask,
+    float eps,
+    void* stream
+) {
+    if (b_lanes <= 0 || c <= 0 || h_dst <= 0 || w_dst <= 0 || s_ref <= 0) return;
+    dim3 grid((unsigned int)b_lanes, (unsigned int)c);
+    adain_spatial_blend_bf16_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+        (__nv_bfloat16*)x_bf16, x_b_stride,
+        (const __nv_bfloat16*)ref_bf16, ref_b_stride,
+        d_lane_scales, d_block_weights, block_idx, scalar_block_weight,
+        d_mask_f32, ref_b, h_dst, w_dst, s_ref, c, h_mask, w_mask, eps
+    );
+}
+
+void dk_patchify_2d_nchw_f32(
+    const float* src_nchw,
+    float* dst_patches,
+    int b_count,
+    int c_in,
+    int h_in,
+    int w_in,
+    int patch_size,
+    void* stream
+) {
+    if (b_count <= 0 || c_in <= 0 || h_in <= 0 || w_in <= 0 || patch_size <= 0) return;
+    int h_p = h_in / patch_size;
+    int w_p = w_in / patch_size;
+    int64_t total = (int64_t)b_count * h_p * w_p * c_in * patch_size * patch_size;
+    if (total <= 0) return;
+    patchify_2d_nchw_f32_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        src_nchw, dst_patches, b_count, c_in, h_in, w_in, patch_size
+    );
+}
+
+void dk_vision_act_f32(
+    const float* x,
+    float* out,
+    int64_t n,
+    int act_mode,
+    void* stream
+) {
+    if (n <= 0) return;
+    vision_act_f32_kernel<<<(unsigned int)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        x, out, n, act_mode
+    );
+}
+
+void dk_strided_sdpa_f32(
+    const float* q,
+    int64_t q_s_stride,
+    const float* k,
+    int64_t k_s_stride,
+    const float* v,
+    int64_t v_s_stride,
+    float* out,
+    int b_count,
+    int s_len,
+    int heads,
+    int head_dim,
+    float sm_scale,
+    int is_causal,
+    void* stream
+) {
+    if (b_count <= 0 || s_len <= 0 || heads <= 0 || head_dim <= 0 || head_dim > 128) return;
+    dim3 grid((unsigned int)s_len, (unsigned int)heads, (unsigned int)b_count);
+    strided_sdpa_f32_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        q, q_s_stride, k, k_s_stride, v, v_s_stride, out, s_len, heads, head_dim, sm_scale, is_causal
+    );
+}
+
+} // extern "C"

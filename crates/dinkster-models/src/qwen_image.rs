@@ -7,6 +7,7 @@
 //! `AdapterHookRuntime`, `CompositeWindowPlan`, `ParkableStage`, and zero-copy `ControlNet` `ResidualInjectionSlot`s.
 
 use crate::flux::{build_comfy_embed_nd_2x2_f32, build_flux_timestep_embedding_bf16};
+use crate::unet::UnetModulatedResidualOp;
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
@@ -255,6 +256,25 @@ pub struct QwenImageEngine {
 
     /// Per-block device BF16 residual slots `(bf16_dev_addr, strength)` for `QwenImageControlNetEngine`
     control_slots: Vec<Option<(usize, f32)>>,
+    modulated_control_ops: Vec<Vec<UnetModulatedResidualOp>>,
+    blockwise_hooks: Vec<*mut dyn QwenBlockWiseControlHook>,
+}
+
+unsafe impl Send for QwenImageEngine {}
+
+/// Per-block hook interface for `QwenImageDiffSynthBlockWiseEngine` (`qwen_image_*_diffsynth_controlnet`).
+pub trait QwenBlockWiseControlHook: Send {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn on_after_block(
+        &mut self,
+        backend: &CudaBackend,
+        block_idx: usize,
+        img_bf16_ptr: *mut c_void,
+        b_lanes: usize,
+        h_tok: usize,
+        w_tok: usize,
+        dim: usize,
+    ) -> Result<()>;
 }
 
 impl QwenImageEngine {
@@ -568,6 +588,8 @@ impl QwenImageEngine {
             pv_skip_eps: None,
             pv_skip_counts_vmm: None,
             control_slots: vec![None; num_layers],
+            modulated_control_ops: Vec::new(),
+            blockwise_hooks: Vec::new(),
         })
     }
 
@@ -599,6 +621,34 @@ impl QwenImageEngine {
         self.streamer.num_resident()
     }
 
+    pub fn num_heads(&self) -> usize {
+        self.num_heads
+    }
+
+    pub fn head_dim(&self) -> usize {
+        self.head_dim
+    }
+
+    pub(crate) fn stem_specs(
+        &self,
+    ) -> (
+        *const c_void,
+        &LinearSpec,
+        usize,
+        &LinearSpec,
+        &LinearSpec,
+        &LinearSpec,
+    ) {
+        (
+            self.stem_head_vmm.as_ptr(),
+            &self.img_in,
+            self.txt_norm_off,
+            &self.txt_in,
+            &self.time_linear_1,
+            &self.time_linear_2,
+        )
+    }
+
     pub fn set_control_residual_slots(&mut self, slots: Vec<Option<(*const c_void, f32)>>) {
         self.control_slots.clear();
         self.control_slots.resize(self.num_layers, None);
@@ -607,10 +657,31 @@ impl QwenImageEngine {
         }
     }
 
+    pub fn add_modulated_control_ops(&mut self, ops: &[(usize, UnetModulatedResidualOp)]) {
+        if self.modulated_control_ops.len() < self.num_layers {
+            self.modulated_control_ops
+                .resize_with(self.num_layers, Vec::new);
+        }
+        for &(layer_idx, op) in ops {
+            if layer_idx < self.modulated_control_ops.len()
+                && op.src_bf16_addr != 0
+                && !op.table_ptr.is_null()
+            {
+                self.modulated_control_ops[layer_idx].push(op);
+            }
+        }
+    }
+
+    pub unsafe fn set_blockwise_hooks(&mut self, hooks: Vec<*mut dyn QwenBlockWiseControlHook>) {
+        self.blockwise_hooks = hooks;
+    }
+
     pub fn clear_control_residual_slots(&mut self) {
         for s in &mut self.control_slots {
             *s = None;
         }
+        self.modulated_control_ops.clear();
+        self.blockwise_hooks.clear();
     }
 
     pub fn set_pv_skip_eps(&mut self, eps: Option<f32>) -> Result<()> {
@@ -1265,7 +1336,9 @@ impl QwenImageEngine {
             .as_ref()
             .map(|h| h.active_hook_bitmask() & 0xFFFF)
             .unwrap_or(0);
-        let has_ctrl = self.control_slots.iter().any(|s| s.is_some());
+        let has_ctrl = self.control_slots.iter().any(|s| s.is_some())
+            || self.modulated_control_ops.iter().any(|v| !v.is_empty())
+            || !self.blockwise_hooks.is_empty();
         let sig = (hook_mask << 48)
             | ((b as u64) << 44)
             | ((s_txt as u64) << 28)
@@ -1281,6 +1354,8 @@ impl QwenImageEngine {
         let block_hooks_ref = &self.block_hook_ids;
         let hook_rt_ref = self.hook_rt.as_ref();
         let ctrl_ref = &self.control_slots;
+        let mod_ctrl_ref = &self.modulated_control_ops;
+        let bw_hooks_ref = &self.blockwise_hooks;
         let num_heads = self.num_heads;
         let head_dim = self.head_dim;
         let pe_txt_ptr = pe_ptr;
@@ -1916,7 +1991,10 @@ impl QwenImageEngine {
                 b_stream,
             );
 
-            // 4h. Optional ControlNet residual injection (`hidden_states += scale * ctrl[i]`)
+            // 4h. Optional ControlNet / DiffSynth BlockWise / Fun ControlNet residual injection
+            for &hk_ptr in bw_hooks_ref {
+                (&mut *hk_ptr).on_after_block(be, block_idx, img_buf, b, h_len, w_len, d)?;
+            }
             if let Some(Some((res_addr, scale))) = ctrl_ref.get(block_idx) {
                 if *res_addr != 0 && scale.abs() > 1e-12 {
                     dk_scaled_add_bf16(
@@ -1925,6 +2003,25 @@ impl QwenImageEngine {
                         *scale,
                         (b * s_img * d) as i64,
                         b_stream,
+                    );
+                }
+            }
+            if let Some(ops) = mod_ctrl_ref.get(block_idx) {
+                for op in ops {
+                    (&*op.table_ptr).accumulate_into_bf16(
+                        op.src_bf16_addr as *const c_void,
+                        s_img * d,
+                        img_buf,
+                        s_img * d,
+                        0,
+                        op.block_idx,
+                        b,
+                        op.src_b,
+                        1,
+                        h_len,
+                        w_len,
+                        d,
+                        true,
                     );
                 }
             }

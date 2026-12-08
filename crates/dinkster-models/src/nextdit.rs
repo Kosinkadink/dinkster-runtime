@@ -42,36 +42,99 @@ pub enum NextDiTVariant {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NextDiTStageKind {
+pub(crate) enum NextDiTStageKind {
     ContextRefiner,
     NoiseRefiner,
     JointLayer,
 }
 
 #[derive(Debug, Clone)]
-struct NextDiTBlockSpec {
-    stage: NextDiTStageKind,
-    adaln: Option<LinearSpec>, // [4 * dim, adaln_dim]
-    adaln_pre_silu: bool,
-    attn_norm1_off: usize,
-    attn_norm2_off: usize,
-    ffn_norm1_off: usize,
-    ffn_norm2_off: usize,
-    qkv: LinearSpec, // [q_dim + 2 * kv_dim, dim]
-    q_norm_off: usize,
-    k_norm_off: usize,
-    attn_out: LinearSpec,
-    ffn_w13: LinearSpec, // [2 * ffn_dim, dim] (`[w1; w3]` or `[linear_1; linear_3]`)
-    ffn_w2: LinearSpec,  // [dim, ffn_dim]
+pub(crate) struct NextDiTBlockSpec {
+    pub(crate) stage: NextDiTStageKind,
+    pub(crate) adaln: Option<LinearSpec>, // [4 * dim, adaln_dim]
+    pub(crate) adaln_pre_silu: bool,
+    pub(crate) attn_norm1_off: usize,
+    pub(crate) attn_norm2_off: usize,
+    pub(crate) ffn_norm1_off: usize,
+    pub(crate) ffn_norm2_off: usize,
+    pub(crate) qkv: LinearSpec, // [q_dim + 2 * kv_dim, dim]
+    pub(crate) q_norm_off: usize,
+    pub(crate) k_norm_off: usize,
+    pub(crate) attn_out: LinearSpec,
+    pub(crate) ffn_w13: LinearSpec, // [2 * ffn_dim, dim] (`[w1; w3]` or `[linear_1; linear_3]`)
+    pub(crate) ffn_w2: LinearSpec,  // [dim, ffn_dim]
 }
 
 #[derive(Debug, Clone, Copy)]
-struct NextDiTBlockHookIds {
-    adaln: Option<usize>,
-    qkv: usize,
-    attn_out: usize,
-    ffn_w13: usize,
-    ffn_w2: usize,
+pub(crate) struct NextDiTBlockHookIds {
+    pub(crate) adaln: Option<usize>,
+    pub(crate) qkv: usize,
+    pub(crate) attn_out: usize,
+    pub(crate) ffn_w13: usize,
+    pub(crate) ffn_w2: usize,
+}
+
+/// Per-stage hook interface for `NextDiTFunControlEngine` (`Z-Image-Turbo-Fun-Controlnet-Union-2.1` & `lite`).
+pub trait NextDiTControlHook: Send {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn on_pre_noise_refiner(
+        &mut self,
+        backend: &CudaBackend,
+        img_pre_refiner_bf16: *const c_void,
+        noise_pe_f32: *const f32,
+        adaln_raw_bf16: *const c_void,
+        adaln_silu_bf16: *const c_void,
+        b_lanes: usize,
+        s_img_raw: usize,
+        s_img_pad: usize,
+        h_tok: usize,
+        w_tok: usize,
+    ) -> Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn on_after_noise_refiner(
+        &mut self,
+        backend: &CudaBackend,
+        refiner_idx: usize,
+        img_stage_bf16: *mut c_void,
+        noise_pe_f32: *const f32,
+        adaln_raw_bf16: *const c_void,
+        adaln_silu_bf16: *const c_void,
+        b_lanes: usize,
+        s_img_raw: usize,
+        s_img_pad: usize,
+        h_tok: usize,
+        w_tok: usize,
+    ) -> Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn on_pre_joint_layers(
+        &mut self,
+        backend: &CudaBackend,
+        joint_bf16: *const c_void,
+        s_cap_pad: usize,
+        b_lanes: usize,
+        s_img_raw: usize,
+        s_img_pad: usize,
+    ) -> Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn on_after_joint_layer(
+        &mut self,
+        backend: &CudaBackend,
+        joint_layer_idx: usize,
+        total_joint_layers: usize,
+        joint_bf16: *mut c_void,
+        s_cap_pad: usize,
+        noise_pe_f32: *const f32,
+        adaln_raw_bf16: *const c_void,
+        adaln_silu_bf16: *const c_void,
+        b_lanes: usize,
+        s_img_raw: usize,
+        s_img_pad: usize,
+        h_tok: usize,
+        w_tok: usize,
+    ) -> Result<()>;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -384,7 +447,10 @@ pub struct NextDiTEngine {
     t_ring_idx: usize,
     warmed_sigs: HashSet<u64>,
     step_graphs: Vec<(NextDiTStepGraphKey, CudaGraph)>,
+    control_hooks: Vec<*mut dyn NextDiTControlHook>,
 }
+
+unsafe impl Send for NextDiTEngine {}
 
 impl NextDiTEngine {
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
@@ -842,6 +908,7 @@ impl NextDiTEngine {
             t_ring_idx: 0,
             warmed_sigs: HashSet::new(),
             step_graphs: Vec::new(),
+            control_hooks: Vec::new(),
         })
     }
 
@@ -863,6 +930,34 @@ impl NextDiTEngine {
 
     pub fn dim(&self) -> usize {
         self.dim
+    }
+
+    pub fn n_heads(&self) -> usize {
+        self.n_heads
+    }
+
+    pub fn n_kv_heads(&self) -> usize {
+        self.n_kv_heads
+    }
+
+    pub fn head_dim(&self) -> usize {
+        self.head_dim
+    }
+
+    pub fn n_noise_refiner(&self) -> usize {
+        self.n_noise_refiner
+    }
+
+    pub fn n_joint_layers(&self) -> usize {
+        self.n_joint_layers
+    }
+
+    pub unsafe fn set_control_hooks(&mut self, hooks: Vec<*mut dyn NextDiTControlHook>) {
+        self.control_hooks = hooks;
+    }
+
+    pub fn clear_control_hooks(&mut self) {
+        self.control_hooks.clear();
     }
 
     pub fn cap_feat_dim(&self) -> usize {
@@ -1153,7 +1248,7 @@ impl NextDiTEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn exec_block(
+    pub(crate) unsafe fn exec_block(
         backend: &CudaBackend,
         blk: &NextDiTBlockSpec,
         blk_hooks: &NextDiTBlockHookIds,
@@ -1910,13 +2005,14 @@ impl NextDiTEngine {
             y_off_bits: y_patch_off.to_bits(),
             x_off_bits: x_patch_off.to_bits(),
         };
-        if all_resident && self.warmed_sigs.contains(&sig) {
+        let has_ctrl = !self.control_hooks.is_empty();
+        if all_resident && !has_ctrl && self.warmed_sigs.contains(&sig) {
             if let Some((_, ref g)) = self.step_graphs.iter().find(|(k, _)| *k == step_key) {
                 self.backend.launch_graph(g)?;
                 return Ok(());
             }
         }
-        let capturing_whole_step = all_resident && self.warmed_sigs.contains(&sig);
+        let capturing_whole_step = all_resident && !has_ctrl && self.warmed_sigs.contains(&sig);
         if capturing_whole_step {
             self.backend.begin_graph_capture()?;
         }
@@ -2262,7 +2358,7 @@ impl NextDiTEngine {
             (cap_st, img_st)
         };
 
-        let graph_sig = if !capturing_whole_step && self.warmed_sigs.contains(&sig) {
+        let graph_sig = if !capturing_whole_step && !has_ctrl && self.warmed_sigs.contains(&sig) {
             Some(sig)
         } else {
             None
@@ -2271,6 +2367,12 @@ impl NextDiTEngine {
         let blocks_ref = &self.blocks;
         let bhooks_ref = &self.block_hook_ids;
         let hook_rt_ref = self.hook_rt.as_ref();
+        let ctrl_hooks_ref = &self.control_hooks;
+        let n_ctx_ref = self.n_ctx_refiner;
+        let n_nr_ref = self.n_noise_refiner;
+        let n_jl_ref = self.n_joint_layers;
+        let h_tok = (h + self.patch_size - 1) / self.patch_size;
+        let w_tok = (w + self.patch_size - 1) / self.patch_size;
         let n_heads = self.n_heads;
         let n_kv_heads = self.n_kv_heads;
         let head_dim = self.head_dim;
@@ -2288,16 +2390,46 @@ impl NextDiTEngine {
         self.streamer.run_all(graph_sig, |bi, w_ptr, be| {
             let blk = &blocks_ref[bi];
             let bh = &bhooks_ref[bi];
+            if has_ctrl && bi == n_ctx_ref && n_nr_ref > 0 {
+                for &hk in ctrl_hooks_ref {
+                    (&mut *hk).on_pre_noise_refiner(
+                        be,
+                        img_stage_ptr as *const c_void,
+                        noise_pe_ptr,
+                        adaln_raw_buf,
+                        adaln_silu_buf,
+                        b,
+                        s_img_raw,
+                        s_img_pad,
+                        h_tok,
+                        w_tok,
+                    )?;
+                }
+            }
+            if has_ctrl && bi == n_ctx_ref + n_nr_ref {
+                for &hk in ctrl_hooks_ref {
+                    (&mut *hk).on_pre_joint_layers(
+                        be,
+                        joint_buf as *const c_void,
+                        s_cap_pad,
+                        b,
+                        s_img_raw,
+                        s_img_pad,
+                    )?;
+                }
+            }
             let (act_buf, s_len, pe_p) = match blk.stage {
                 NextDiTStageKind::ContextRefiner => (cap_stage_ptr, s_cap_pad, cap_pe_ptr),
                 NextDiTStageKind::NoiseRefiner => (img_stage_ptr, s_img_pad, noise_pe_ptr),
                 NextDiTStageKind::JointLayer => (joint_buf, s_joint, joint_pe_ptr),
             };
-            let fused_from_prev = bi > 0
+            let fused_from_prev = !has_ctrl
+                && bi > 0
                 && res_ptrs[bi - 1].is_some()
                 && res_ptrs[bi].is_some()
                 && blocks_ref[bi - 1].stage == blk.stage;
-            let fuse_into_next = if bi + 1 < blocks_ref.len()
+            let fuse_into_next = if !has_ctrl
+                && bi + 1 < blocks_ref.len()
                 && res_ptrs[bi].is_some()
                 && blocks_ref[bi + 1].stage == blk.stage
             {
@@ -2339,6 +2471,44 @@ impl NextDiTEngine {
                 ffn_mid_buf,
                 &lscratch,
             )?;
+            if has_ctrl && blk.stage == NextDiTStageKind::NoiseRefiner {
+                let ri = bi - n_ctx_ref;
+                for &hk in ctrl_hooks_ref {
+                    (&mut *hk).on_after_noise_refiner(
+                        be,
+                        ri,
+                        img_stage_ptr,
+                        noise_pe_ptr,
+                        adaln_raw_buf,
+                        adaln_silu_buf,
+                        b,
+                        s_img_raw,
+                        s_img_pad,
+                        h_tok,
+                        w_tok,
+                    )?;
+                }
+            }
+            if has_ctrl && blk.stage == NextDiTStageKind::JointLayer {
+                let li = bi - (n_ctx_ref + n_nr_ref);
+                for &hk in ctrl_hooks_ref {
+                    (&mut *hk).on_after_joint_layer(
+                        be,
+                        li,
+                        n_jl_ref,
+                        joint_buf,
+                        s_cap_pad,
+                        noise_pe_ptr,
+                        adaln_raw_buf,
+                        adaln_silu_buf,
+                        b,
+                        s_img_raw,
+                        s_img_pad,
+                        h_tok,
+                        w_tok,
+                    )?;
+                }
+            }
             if need_separate_stage && has_refiners && bi == last_refiner_idx {
                 dk_copy_2d_strided_bf16(
                     cap_stage_ptr,
@@ -2367,7 +2537,9 @@ impl NextDiTEngine {
             }
             Ok(())
         })?;
-        self.warmed_sigs.insert(sig);
+        if !has_ctrl {
+            self.warmed_sigs.insert(sig);
+        }
 
         // 4. Final Layer:
         // Extract image slice `[B, s_img_raw, dim]` from `joint_buf[:, s_cap_pad : s_cap_pad + s_img_raw, :]`

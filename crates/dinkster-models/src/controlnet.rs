@@ -13,7 +13,8 @@
 //!   and BFL / ComfyUI `ControlNetFlux` (`img_in`, `pos_embed_input`, `double_blocks.*`, `single_blocks.*`),
 //!   producing zero-copy device residual slots for `FluxEngine::set_control_residual_slots`.
 
-pub use crate::unet::{UnetControlNetEngine, UnetControlResidualSlots};
+pub use crate::unet::{UnetControlNetEngine, UnetControlResidualSlots, UnetModulatedResidualOp};
+use dinkster_nn::control_slots::ControlScheduleDeviceTable;
 
 use crate::flux::{build_comfy_embed_nd_2x2_f32, build_flux_timestep_embedding_bf16, FluxEngine};
 use crate::qwen_image::{
@@ -1184,6 +1185,44 @@ impl QwenImageControlNetEngine {
         Ok(slots)
     }
 
+    /// Builds `ControlScheduleDeviceTable`-modulated ops for `QwenImageEngine::add_modulated_control_ops`
+    /// after `forward_device` has populated `residuals_vmm`.
+    pub fn modulated_ops(
+        &self,
+        main_model_layers: usize,
+        table_ptr: *const ControlScheduleDeviceTable,
+    ) -> Vec<(usize, UnetModulatedResidualOp)> {
+        let mut out = Vec::new();
+        let Some(ref vmm) = self.residuals_vmm else {
+            return out;
+        };
+        if self.last_b == 0 || self.last_s_img == 0 || self.num_layers == 0 || table_ptr.is_null() {
+            return out;
+        }
+        let single_res_bytes = self.last_b * self.last_s_img * self.dim * 2;
+        let r_base = vmm.as_ptr() as *const u8;
+        let repeat = (main_model_layers + self.num_layers - 1) / self.num_layers;
+        let mut target_idx = 0usize;
+        for bi in 0..self.num_layers {
+            let addr = unsafe { r_base.add(bi * single_res_bytes) } as usize;
+            for _ in 0..repeat {
+                if target_idx < main_model_layers {
+                    out.push((
+                        target_idx,
+                        UnetModulatedResidualOp {
+                            src_bf16_addr: addr,
+                            src_b: self.last_b,
+                            block_idx: target_idx,
+                            table_ptr,
+                        },
+                    ));
+                    target_idx += 1;
+                }
+            }
+        }
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn forward_and_run_qwen_image_host_f32(
         &mut self,
@@ -1655,6 +1694,8 @@ pub struct FluxControlNetEngine {
     pe_key: (usize, usize, usize),
     residuals_vmm: Option<VmmAllocation>,
     residuals_cap: usize,
+    last_b: usize,
+    last_s_img: usize,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
 }
@@ -2060,6 +2101,8 @@ impl FluxControlNetEngine {
             pe_key: (0, 0, 0),
             residuals_vmm: None,
             residuals_cap: 0,
+            last_b: 0,
+            last_s_img: 0,
             scratch_vmm: None,
             scratch_cap: 0,
         })
@@ -3362,6 +3405,8 @@ impl FluxControlNetEngine {
             Ok(())
         })?;
 
+        self.last_b = b;
+        self.last_s_img = s_img;
         let rep_d = (main_double_layers + self.depth_double - 1) / self.depth_double;
         let mut double_slots = Vec::with_capacity(main_double_layers);
         if self.latent_input {
@@ -3412,6 +3457,120 @@ impl FluxControlNetEngine {
         }
 
         Ok((double_slots, single_slots))
+    }
+
+    /// Builds `ControlScheduleDeviceTable`-modulated `(double_ops, single_ops)` for `FluxEngine::add_modulated_control_ops`
+    /// after `forward_device` has populated `residuals_vmm`.
+    /// Note: `double_ops` use `slot_idx = di` (`0..main_double_layers`) and `single_ops` use
+    /// `slot_idx = main_double_layers + si` so `ControlWeights` `stream_multipliers: [double_mult, single_mult]`
+    /// with `split_idx = Some(main_double_layers)` works natively!
+    pub fn modulated_ops(
+        &self,
+        main_double_layers: usize,
+        main_single_layers: usize,
+        table_ptr: *const ControlScheduleDeviceTable,
+    ) -> (
+        Vec<(usize, UnetModulatedResidualOp)>,
+        Vec<(usize, UnetModulatedResidualOp)>,
+    ) {
+        let (mut d_ops, mut s_ops) = (Vec::new(), Vec::new());
+        let Some(ref vmm) = self.residuals_vmm else {
+            return (d_ops, s_ops);
+        };
+        if self.last_b == 0
+            || self.last_s_img == 0
+            || self.depth_double == 0
+            || table_ptr.is_null()
+        {
+            return (d_ops, s_ops);
+        }
+        let single_res_bytes = self.last_b * self.last_s_img * self.dim * 2;
+        let r_base = vmm.as_ptr() as *const u8;
+        let rep_d = (main_double_layers + self.depth_double - 1) / self.depth_double;
+        let mut di = 0usize;
+        if self.latent_input {
+            for bi in 0..self.depth_double {
+                let addr = unsafe { r_base.add(bi * single_res_bytes) } as usize;
+                for _ in 0..rep_d {
+                    if di < main_double_layers {
+                        d_ops.push((
+                            di,
+                            UnetModulatedResidualOp {
+                                src_bf16_addr: addr,
+                                src_b: self.last_b,
+                                block_idx: di,
+                                table_ptr,
+                            },
+                        ));
+                        di += 1;
+                    }
+                }
+            }
+        } else {
+            for _ in 0..rep_d {
+                for bi in 0..self.depth_double {
+                    if di < main_double_layers {
+                        let addr = unsafe { r_base.add(bi * single_res_bytes) } as usize;
+                        d_ops.push((
+                            di,
+                            UnetModulatedResidualOp {
+                                src_bf16_addr: addr,
+                                src_b: self.last_b,
+                                block_idx: di,
+                                table_ptr,
+                            },
+                        ));
+                        di += 1;
+                    }
+                }
+            }
+        }
+        if self.depth_single > 0 && main_single_layers > 0 {
+            let rep_s = (main_single_layers + self.depth_single - 1) / self.depth_single;
+            let mut si = 0usize;
+            if self.latent_input {
+                for sbi in 0..self.depth_single {
+                    let addr = unsafe {
+                        r_base.add((self.depth_double + sbi) * single_res_bytes)
+                    } as usize;
+                    for _ in 0..rep_s {
+                        if si < main_single_layers {
+                            s_ops.push((
+                                si,
+                                UnetModulatedResidualOp {
+                                    src_bf16_addr: addr,
+                                    src_b: self.last_b,
+                                    block_idx: main_double_layers + si,
+                                    table_ptr,
+                                },
+                            ));
+                            si += 1;
+                        }
+                    }
+                }
+            } else {
+                for _ in 0..rep_s {
+                    for sbi in 0..self.depth_single {
+                        if si < main_single_layers {
+                            let addr = unsafe {
+                                r_base.add((self.depth_double + sbi) * single_res_bytes)
+                            } as usize;
+                            s_ops.push((
+                                si,
+                                UnetModulatedResidualOp {
+                                    src_bf16_addr: addr,
+                                    src_b: self.last_b,
+                                    block_idx: main_double_layers + si,
+                                    table_ptr,
+                                },
+                            ));
+                            si += 1;
+                        }
+                    }
+                }
+            }
+        }
+        (d_ops, s_ops)
     }
 
     #[allow(clippy::too_many_arguments)]

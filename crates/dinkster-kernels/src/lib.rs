@@ -1962,6 +1962,89 @@ extern "C" {
         act_mode: i32,
         stream: *mut c_void,
     ) -> bool;
+    pub fn dk_relu_bf16(
+        x_bf16: *const c_void,
+        out_bf16: *mut c_void,
+        n: i64,
+        stream: *mut c_void,
+    );
+    pub fn dk_accum_modulated_control_bf16(
+        src_bf16: *const c_void,
+        src_b_stride: i64,
+        dst_bf16: *mut c_void,
+        dst_b_stride: i64,
+        dst_tok_offset: i64,
+        d_lane_frame_scales: *const f32,
+        d_block_weights: *const f32,
+        block_idx: i32,
+        scalar_block_weight: f32,
+        d_mask_f32: *const f32,
+        b_lanes: i32,
+        src_b: i32,
+        f: i32,
+        h_dst: i32,
+        w_dst: i32,
+        c: i32,
+        mask_f: i32,
+        h_mask: i32,
+        w_mask: i32,
+        accumulate: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_adain_spatial_blend_bf16(
+        x_bf16: *mut c_void,
+        x_b_stride: i64,
+        ref_bf16: *const c_void,
+        ref_b_stride: i64,
+        d_lane_scales: *const f32,
+        d_block_weights: *const f32,
+        block_idx: i32,
+        scalar_block_weight: f32,
+        d_mask_f32: *const f32,
+        b_lanes: i32,
+        ref_b: i32,
+        h_dst: i32,
+        w_dst: i32,
+        s_ref: i32,
+        c: i32,
+        h_mask: i32,
+        w_mask: i32,
+        eps: f32,
+        stream: *mut c_void,
+    );
+    pub fn dk_patchify_2d_nchw_f32(
+        src_nchw: *const f32,
+        dst_patches: *mut f32,
+        b_count: i32,
+        c_in: i32,
+        h_in: i32,
+        w_in: i32,
+        patch_size: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_vision_act_f32(
+        x: *const f32,
+        out: *mut f32,
+        n: i64,
+        act_mode: i32,
+        stream: *mut c_void,
+    );
+    pub fn dk_strided_sdpa_f32(
+        q: *const f32,
+        q_s_stride: i64,
+        k: *const f32,
+        k_s_stride: i64,
+        v: *const f32,
+        v_s_stride: i64,
+        out: *mut f32,
+        b_count: i32,
+        s_len: i32,
+        heads: i32,
+        head_dim: i32,
+        sm_scale: f32,
+        is_causal: i32,
+        stream: *mut c_void,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2545,6 +2628,12 @@ mod cpu_stubs {
         dk_mxfp8_gemv_fused_bf16(x_bf16: *const c_void, rms_w_bf16: *const c_void, rms_eps: f32, w_e4m3: *const u8, scale_e8m0: *const u8, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, act_mode: i32, stream: *mut c_void);
         dk_gguf_dequant_tile(raw_blocks: *const u8, ggml_type: u32, out_tile: *mut c_void, dtype_code: i32, row_offset: i64, row_count: i64, k: i64, stream: *mut c_void) -> bool;
         dk_gguf_gemv_fused_bf16(x_bf16: *const c_void, rms_w_bf16: *const c_void, rms_eps: f32, raw_blocks: *const u8, ggml_type: u32, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, act_mode: i32, stream: *mut c_void) -> bool;
+        dk_relu_bf16(x_bf16: *const c_void, out_bf16: *mut c_void, n: i64, stream: *mut c_void);
+        dk_accum_modulated_control_bf16(src_bf16: *const c_void, src_b_stride: i64, dst_bf16: *mut c_void, dst_b_stride: i64, dst_tok_offset: i64, d_lane_frame_scales: *const f32, d_block_weights: *const f32, block_idx: i32, scalar_block_weight: f32, d_mask_f32: *const f32, b_lanes: i32, src_b: i32, f: i32, h_dst: i32, w_dst: i32, c: i32, mask_f: i32, h_mask: i32, w_mask: i32, accumulate: i32, stream: *mut c_void);
+        dk_adain_spatial_blend_bf16(x_bf16: *mut c_void, x_b_stride: i64, ref_bf16: *const c_void, ref_b_stride: i64, d_lane_scales: *const f32, d_block_weights: *const f32, block_idx: i32, scalar_block_weight: f32, d_mask_f32: *const f32, b_lanes: i32, ref_b: i32, h_dst: i32, w_dst: i32, s_ref: i32, c: i32, h_mask: i32, w_mask: i32, eps: f32, stream: *mut c_void);
+        dk_patchify_2d_nchw_f32(src_nchw: *const f32, dst_patches: *mut f32, b_count: i32, c_in: i32, h_in: i32, w_in: i32, patch_size: i32, stream: *mut c_void);
+        dk_vision_act_f32(x: *const f32, out: *mut f32, n: i64, act_mode: i32, stream: *mut c_void);
+        dk_strided_sdpa_f32(q: *const f32, q_s_stride: i64, k: *const f32, k_s_stride: i64, v: *const f32, v_s_stride: i64, out: *mut f32, b_count: i32, s_len: i32, heads: i32, head_dim: i32, sm_scale: f32, is_causal: i32, stream: *mut c_void);
     }
     pub fn sol_attn_workspace_bytes(_batch: usize, _seq_len: usize, _key_len: usize, _num_heads: usize, _n_tok: usize) -> (usize, usize) {
         (0, 0)

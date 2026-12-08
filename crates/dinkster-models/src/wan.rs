@@ -6,7 +6,9 @@
 //! (supporting both uniform `[B]` and `Wan 2.2 TI2V` per-token `[B, L]` timesteps!), and hoisted static cross-attention `K/V`.
 
 use crate::flux::{build_comfy_embed_nd_2x2_f32, build_flux_timestep_embedding_bf16};
+use crate::unet::UnetModulatedResidualOp;
 use anyhow::{bail, Context, Result};
+use dinkster_nn::control_slots::ControlScheduleDeviceTable;
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_flux_mlp_act_strided_bf16, dk_fp8_pvskip_attn_bf16,
@@ -350,7 +352,13 @@ pub struct WanEngine {
     warmed_sigs: HashSet<u64>,
     pv_skip_eps: Option<f32>,
     pv_skip_counts_vmm: Option<VmmAllocation>,
+
+    /// Optional per-stream `ControlScheduleDeviceTable` pointers for `Wan VACE` + per-block ops for `WanUni3CControlEngine`.
+    vace_schedule_tables: Vec<*const ControlScheduleDeviceTable>,
+    modulated_block_ops: Vec<Vec<UnetModulatedResidualOp>>,
 }
+
+unsafe impl Send for WanEngine {}
 
 impl WanEngine {
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
@@ -803,6 +811,8 @@ impl WanEngine {
             warmed_sigs: HashSet::new(),
             pv_skip_eps: None,
             pv_skip_counts_vmm: None,
+            vace_schedule_tables: Vec::new(),
+            modulated_block_ops: Vec::new(),
         })
     }
 
@@ -875,6 +885,35 @@ impl WanEngine {
 
     pub fn vace_in_dim(&self) -> usize {
         self.vace_in_dim
+    }
+
+    pub(crate) fn stem_time_specs(&self) -> (*const c_void, &LinearSpec, &LinearSpec) {
+        (
+            self.stem_head_vmm.as_ptr(),
+            &self.time_emb_0,
+            &self.time_emb_2,
+        )
+    }
+
+    pub unsafe fn set_vace_schedule_tables(&mut self, tables: Vec<*const ControlScheduleDeviceTable>) {
+        self.vace_schedule_tables = tables;
+    }
+
+    pub fn add_modulated_control_ops(&mut self, ops: &[(usize, UnetModulatedResidualOp)]) {
+        if self.modulated_block_ops.len() < self.num_layers {
+            self.modulated_block_ops
+                .resize_with(self.num_layers, Vec::new);
+        }
+        for &(bi, op) in ops {
+            if bi < self.modulated_block_ops.len() && op.src_bf16_addr != 0 && !op.table_ptr.is_null() {
+                self.modulated_block_ops[bi].push(op);
+            }
+        }
+    }
+
+    pub fn clear_control_residual_slots(&mut self) {
+        self.vace_schedule_tables.clear();
+        self.modulated_block_ops.clear();
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
@@ -2869,7 +2908,9 @@ impl WanEngine {
             | ((s_vid as u64) << 4)
             | ((u64::from(self.hoisted_all_kv)) << 1)
             | (u64::from(s_clip > 0));
-        let graph_sig = if n_vace == 0 && self.warmed_sigs.contains(&sig) {
+        let has_mod_ctrl = self.modulated_block_ops.iter().any(|v| !v.is_empty())
+            || !self.vace_schedule_tables.is_empty();
+        let graph_sig = if n_vace == 0 && !has_mod_ctrl && self.warmed_sigs.contains(&sig) {
             Some(sig)
         } else {
             None
@@ -2878,6 +2919,13 @@ impl WanEngine {
         let blocks_ref = &self.blocks;
         let block_hooks_ref = &self.block_hook_ids;
         let hook_rt_ref = self.hook_rt.as_ref();
+        let vace_tables_ref = &self.vace_schedule_tables;
+        let mod_ops_ref = &self.modulated_block_ops;
+        let vace_step = if self.vace_layers > 0 {
+            (self.num_layers / self.vace_layers).max(1)
+        } else {
+            1
+        };
         let num_heads = self.num_heads;
         let head_dim = self.head_dim;
         let hoisted_all_kv = self.hoisted_all_kv;
@@ -3049,7 +3097,26 @@ impl WanEngine {
                             norm_buf_ptr,
                             &lscratch,
                         )?;
-                        if strength.abs() > 1e-12 {
+                        if let Some(&tbl_ptr) = vace_tables_ref.get(iii) {
+                            if !tbl_ptr.is_null() {
+                                let vace_blk_idx = li / vace_step;
+                                (&*tbl_ptr).accumulate_into_bf16(
+                                    norm_buf_ptr,
+                                    s_vid * d,
+                                    x_ptr,
+                                    s_vid * d,
+                                    0,
+                                    vace_blk_idx,
+                                    b,
+                                    b,
+                                    f_p,
+                                    h_p,
+                                    w_p,
+                                    d,
+                                    true,
+                                );
+                            }
+                        } else if strength.abs() > 1e-12 {
                             dk_scaled_add_bf16(
                                 x_ptr,
                                 norm_buf_ptr,
@@ -3061,10 +3128,29 @@ impl WanEngine {
                     }
                 }
             }
+            if let Some(ops) = mod_ops_ref.get(li) {
+                for op in ops {
+                    (&*op.table_ptr).accumulate_into_bf16(
+                        op.src_bf16_addr as *const c_void,
+                        s_vid * d,
+                        x_ptr,
+                        s_vid * d,
+                        0,
+                        op.block_idx,
+                        b,
+                        op.src_b,
+                        f_p,
+                        h_p,
+                        w_p,
+                        d,
+                        true,
+                    );
+                }
+            }
             Ok(())
         })?;
 
-        if n_vace == 0 {
+        if n_vace == 0 && !has_mod_ctrl {
             self.warmed_sigs.insert(sig);
         }
 

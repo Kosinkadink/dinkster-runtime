@@ -981,9 +981,9 @@ static CachedGemmPlan* get_or_create_plan(
     cudaDataType_t a_type, b_type, c_type, scale_type;
     cublasComputeType_t comp_type;
 
-    if (dtype_code == 0) { // FP32
+    if (dtype_code == 0) { // FP32 (exact IEEE-754 23-bit mantissa matching PyTorch FP32)
         a_type = b_type = c_type = scale_type = CUDA_R_32F;
-        comp_type = CUBLAS_COMPUTE_32F;
+        comp_type = CUBLAS_COMPUTE_32F_PEDANTIC;
     } else if (dtype_code == 1) { // FP16
         a_type = b_type = c_type = CUDA_R_16F;
         scale_type = CUDA_R_32F;

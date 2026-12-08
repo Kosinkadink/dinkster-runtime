@@ -1184,15 +1184,54 @@ pub fn crop_conditioning_for_window(
 // Persistent `MiniMaxH3Engine` & Dynamic / Hoisted AdaLN Evaluator
 // ============================================================================
 
-struct DitBlockSpec {
-    norm1_off: usize,
-    norm2_off: usize,
-    q_norm_off: usize,
-    k_norm_off: usize,
-    qkv_proj: LinearSpec,
-    out_proj: LinearSpec,
-    fc1: LinearSpec,
-    fc2: LinearSpec,
+pub(crate) struct DitBlockSpec {
+    pub(crate) norm1_off: usize,
+    pub(crate) norm2_off: usize,
+    pub(crate) q_norm_off: usize,
+    pub(crate) k_norm_off: usize,
+    pub(crate) qkv_proj: LinearSpec,
+    pub(crate) out_proj: LinearSpec,
+    pub(crate) fc1: LinearSpec,
+    pub(crate) fc2: LinearSpec,
+}
+
+/// Hook interface for `MiniMaxH3FunControlEngine` (`minimax_h3_fun_controlnet_union_pruned_int8_convrot`).
+pub trait MiniMaxH3ControlHook: Send {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn on_precompute_step(
+        &mut self,
+        backend: &CudaBackend,
+        adaln_curve: Option<(&[f32], usize, usize)>,
+        unique_t: &[f32],
+        h_init_bf16: *const c_void,
+        seg_ids_dev: *const i32,
+        cos_dev: *const f32,
+        sin_dev: *const f32,
+        seq_len: usize,
+        cond_img_spans: &[(usize, usize)],
+        audio_spans: &[(usize, usize)],
+        target_video_start: usize,
+        target_video_rows: usize,
+        vid_t: usize,
+        h_tok: usize,
+        w_tok: usize,
+        seq_layout: &dinkster_nn::runtime_ext::SequenceLayout,
+        attn_cfg: &AttentionConfig,
+    ) -> Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn on_inject_after_block(
+        &mut self,
+        backend: &CudaBackend,
+        base_block_idx: usize,
+        h_bf16: *mut c_void,
+        seq_len: usize,
+        audio_spans: &[(usize, usize)],
+        target_video_start: usize,
+        vid_t: usize,
+        h_tok: usize,
+        w_tok: usize,
+    ) -> Result<()>;
 }
 
 #[inline]
@@ -1821,34 +1860,34 @@ fn run_hoisted_token_refiner(
     Ok(out_bf16)
 }
 
-struct WorkspaceLayout {
-    cap_s_len: usize,
-    max_t_slots: usize,
-    max_hook_rank: usize,
-    mlp_tile_m: usize,
-    off_h: usize,
-    off_norm: usize,
-    off_qkv: usize,
-    off_attn: usize,
-    off_seg_ids: usize,
-    off_cos: usize,
-    off_sin: usize,
-    off_step_mods: usize,
-    off_final_mods: usize,
-    off_final_seg: usize,
-    off_qi8: usize,
-    off_rsc: usize,
-    off_ci32: usize,
-    off_act: usize,
-    off_io_f32: usize,
-    off_hook_mid: usize,
-    max_embed_rows: usize,
-    max_out_proj_dim: usize,
-    total_ws: usize,
+pub(crate) struct WorkspaceLayout {
+    pub(crate) cap_s_len: usize,
+    pub(crate) max_t_slots: usize,
+    pub(crate) max_hook_rank: usize,
+    pub(crate) mlp_tile_m: usize,
+    pub(crate) off_h: usize,
+    pub(crate) off_norm: usize,
+    pub(crate) off_qkv: usize,
+    pub(crate) off_attn: usize,
+    pub(crate) off_seg_ids: usize,
+    pub(crate) off_cos: usize,
+    pub(crate) off_sin: usize,
+    pub(crate) off_step_mods: usize,
+    pub(crate) off_final_mods: usize,
+    pub(crate) off_final_seg: usize,
+    pub(crate) off_qi8: usize,
+    pub(crate) off_rsc: usize,
+    pub(crate) off_ci32: usize,
+    pub(crate) off_act: usize,
+    pub(crate) off_io_f32: usize,
+    pub(crate) off_hook_mid: usize,
+    pub(crate) max_embed_rows: usize,
+    pub(crate) max_out_proj_dim: usize,
+    pub(crate) total_ws: usize,
 }
 
 impl WorkspaceLayout {
-    fn plan(
+    pub(crate) fn plan(
         backend: &CudaBackend,
         cap_s_len: usize,
         max_embed_rows: usize,
@@ -2066,7 +2105,10 @@ pub struct MiniMaxH3Model {
     ext_in_ev: GpuEvent,
     ext_out_ev: GpuEvent,
     load_s: f64,
+    control_hooks: Vec<*mut dyn MiniMaxH3ControlHook>,
 }
+
+unsafe impl Send for MiniMaxH3Model {}
 
 /// Backwards-compatible alias preserving `MiniMaxH3Engine` callers.
 pub type MiniMaxH3Engine = MiniMaxH3Model;
@@ -2368,6 +2410,7 @@ impl MiniMaxH3Model {
             ext_in_ev,
             ext_out_ev,
             load_s,
+            control_hooks: Vec::new(),
         })
     }
 
@@ -2377,6 +2420,30 @@ impl MiniMaxH3Model {
 
     pub fn is_image_model(&self) -> bool {
         self.a_patch_spec.is_none()
+    }
+
+    pub fn adaln_curve_table(&self) -> Option<(&[f32], usize, usize)> {
+        match &self.adaln {
+            AdalnBackend::Curve {
+                table,
+                grid_n,
+                t_dim,
+                ..
+            } => Some((table.as_slice(), *grid_n, *t_dim)),
+            AdalnBackend::Unpruned { .. } => None,
+        }
+    }
+
+    pub unsafe fn set_control_hooks(&mut self, hooks: Vec<*mut dyn MiniMaxH3ControlHook>) {
+        self.control_hooks = hooks;
+        self.streamer.invalidate_graphs();
+    }
+
+    pub fn clear_control_hooks(&mut self) {
+        if !self.control_hooks.is_empty() {
+            self.control_hooks.clear();
+            self.streamer.invalidate_graphs();
+        }
     }
 
     pub fn pdd_steps(&self) -> usize {
@@ -2860,7 +2927,7 @@ impl MiniMaxH3Model {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn exec_one_block_on_state(
+    pub(crate) unsafe fn exec_one_block_on_state(
         specs: &[DitBlockSpec],
         wsl: &WorkspaceLayout,
         ws: &VmmAllocation,
@@ -3776,15 +3843,73 @@ impl MiniMaxH3Model {
             .as_ref()
             .map(|rt| rt.active_hook_bitmask())
             .unwrap_or(0);
-        let graph_sig = Some(
-            (((seq_len as u64) << 16) | ((num_mod_segs as u64) << 2) | u64::from(step_in_sol))
-                ^ hook_mask.wrapping_mul(0x517C_C1B7_2722_0A95),
-        );
+        let has_ctrl = !self.control_hooks.is_empty();
+        let mut ctrl_audio_spans: Vec<(usize, usize)> = Vec::new();
+        let mut ctrl_target_v_start = 0usize;
+        let ctrl_h_tok = orig_h.div_ceil(2);
+        let ctrl_w_tok = orig_w.div_ceil(2);
+        if has_ctrl {
+            let mut cond_img_spans = Vec::new();
+            let geo = &self.cached_geo.as_ref().unwrap().1;
+            ctrl_target_v_start = geo.target_video_start;
+            let tv_rows = geo.target_video_rows;
+            for &(a, b_end, k) in &geo.segments {
+                match k {
+                    H3SegKind::Cond | H3SegKind::RefImg => cond_img_spans.push((a, b_end)),
+                    H3SegKind::CondAudio | H3SegKind::RefAudio | H3SegKind::Audio => {
+                        ctrl_audio_spans.push((a, b_end))
+                    }
+                    _ => {}
+                }
+            }
+            let curve_opt = match &self.adaln {
+                AdalnBackend::Curve {
+                    table,
+                    grid_n,
+                    t_dim,
+                    ..
+                } => Some((table.as_slice(), *grid_n, *t_dim)),
+                AdalnBackend::Unpruned { .. } => None,
+            };
+            for &hk in &self.control_hooks {
+                unsafe {
+                    (&mut *hk).on_precompute_step(
+                        &self.backend,
+                        curve_opt,
+                        &unique_t,
+                        self.ws.ptr_offset(self.wsl.off_h),
+                        self.ws.ptr_offset(self.wsl.off_seg_ids) as *const i32,
+                        self.ws.ptr_offset(self.wsl.off_cos) as *const f32,
+                        self.ws.ptr_offset(self.wsl.off_sin) as *const f32,
+                        seq_len,
+                        &cond_img_spans,
+                        &ctrl_audio_spans,
+                        ctrl_target_v_start,
+                        tv_rows,
+                        vid_t,
+                        ctrl_h_tok,
+                        ctrl_w_tok,
+                        &geo.layout,
+                        attn_cfg,
+                    )?;
+                }
+            }
+        }
+
+        let graph_sig = if has_ctrl {
+            None
+        } else {
+            Some(
+                (((seq_len as u64) << 16) | ((num_mod_segs as u64) << 2) | u64::from(step_in_sol))
+                    ^ hook_mask.wrapping_mul(0x517C_C1B7_2722_0A95),
+            )
+        };
 
         let specs = &self.specs;
         let wsl = &self.wsl;
         let ws = &self.ws;
         let hook_rt_ref = self.hook_rt.as_ref();
+        let ctrl_hooks_ref = &self.control_hooks;
         let layout_ref = &self.cached_geo.as_ref().unwrap().1.layout;
         self.streamer.run_all(graph_sig, |bi, blob_ptr, be| unsafe {
             Self::exec_one_block_on_state(
@@ -3807,7 +3932,23 @@ impl MiniMaxH3Model {
                 sol_sigma_end,
                 layout_ref,
                 attn_cfg,
-            )
+            )?;
+            if has_ctrl {
+                for &hk in ctrl_hooks_ref {
+                    (&mut *hk).on_inject_after_block(
+                        be,
+                        bi,
+                        ws.ptr_offset(wsl.off_h),
+                        seq_len,
+                        &ctrl_audio_spans,
+                        ctrl_target_v_start,
+                        vid_t,
+                        ctrl_h_tok,
+                        ctrl_w_tok,
+                    )?;
+                }
+            }
+            Ok(())
         })?;
 
         {
