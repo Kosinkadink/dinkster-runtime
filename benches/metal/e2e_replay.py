@@ -14,7 +14,10 @@ forward pass from the error growth of a multi-step trajectory.
 
 By default the run holds an exclusive flock on ~/gpu-claims/gpu0.lock; pass --gpu-lock none when
 an outer claim (such as tools/gpu-claim run) already holds the GPU. --ping-only starts the daemon,
-pings it and shuts it down without touching the GPU.
+pings it and shuts it down without touching the GPU. --repeat N sends the same request N more
+times to the same daemon and records each run's exec_ms, which excludes the model load.
+--memory records the daemon's allocation telemetry, the checkpoint's diffusion weight bytes and
+the daemon's macOS physical footprint by category after the runs.
 """
 import argparse
 import contextlib
@@ -57,6 +60,34 @@ def metrics(ref, out):
         "mean_abs_diff": float(d.mean()),
         "finite": bool(np.isfinite(b).all()),
     }
+
+
+def weight_bytes(path):
+    """Bytes of the diffusion model's tensors in a safetensors file (all tensors when the file
+    holds the diffusion model alone, else those under `model.diffusion_model.`)."""
+    import struct
+
+    with open(path, "rb") as f:
+        header = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
+    spans = {k: v["data_offsets"][1] - v["data_offsets"][0] for k, v in header.items() if k != "__metadata__"}
+    prefixed = {k: n for k, n in spans.items() if k.startswith("model.diffusion_model.")}
+    return sum((prefixed or spans).values())
+
+
+def footprint(pid):
+    """macOS `footprint` for one process: total physical footprint and dirty bytes per category."""
+    out = subprocess.run(["footprint", "-p", str(pid), "-f", "bytes"], capture_output=True, text=True).stdout
+    total, cats = None, {}
+    for line in out.splitlines():
+        if "Footprint:" in line:
+            total = int(line.split("Footprint:")[1].split()[0])
+            continue
+        # "<dirty> B <clean> B <reclaimable> B <regions> <category>"
+        parts = line.split()
+        if len(parts) >= 8 and parts[0].isdigit() and parts[1] == "B" and parts[6].isdigit():
+            if parts[7] != "TOTAL":
+                cats[" ".join(parts[7:])] = int(parts[0])
+    return total, cats
 
 
 @contextlib.contextmanager
@@ -132,6 +163,10 @@ def main():
     p.add_argument("--endpoint", default=None, help="use a running daemon (tcp://host:port or unix://path)")
     p.add_argument("--attention-policy", default=None, help="optional diffusion_sample attention_policy preset")
     p.add_argument("--ping-only", action="store_true")
+    p.add_argument("--memory", action="store_true",
+                   help="record the daemon's allocations and physical footprint after the runs")
+    p.add_argument("--repeat", type=int, default=0,
+                   help="send the request N more times to the same daemon and record each exec_ms (warm runs)")
     a = p.parse_args()
 
     stamp = time.strftime("%Y%m%dT%H%M%S")
@@ -178,6 +213,28 @@ def main():
         t0 = time.time()
         resp = client.diffusion_sample(a.ckpt or meta["dk_ckpt"], ref["x_init"], ref["pos_c_crossattn"], sigmas, **kw)
         wall_s = time.time() - t0
+        exec_ms_runs = []
+        for _ in range(a.repeat):
+            again = client.diffusion_sample(a.ckpt or meta["dk_ckpt"], ref["x_init"], ref["pos_c_crossattn"], sigmas, **kw)
+            exec_ms_runs.append(again.header["exec_ms"])
+        memory = None
+        if a.memory:
+            st = client.status()
+            total, cats = footprint(st["pid"])
+            tel = st["wddm_and_host_memory"]
+            memory = {
+                "checkpoint_weight_bytes": weight_bytes(a.ckpt or meta["dk_ckpt"]),
+                "model_allocated_bytes": st["model_allocated_vmm_bytes"],
+                "allocated_bytes": st["allocated_vmm_bytes"],
+                "peak_allocated_bytes": st["peak_vmm_bytes"],
+                "budget_bytes": st["budget_bytes"],
+                "local_budget_bytes": tel["local_budget_bytes"],
+                "nonlocal_spill_bytes": tel["nonlocal_spill_bytes"],
+                "pinned_host_bytes": tel["pinned_host_bytes"],
+                "is_integrated": tel["is_integrated"],
+                "process_footprint_bytes": total,
+                "footprint_dirty_bytes_by_category": cats,
+            }
     out = resp.tensors["latent"].to_numpy().reshape(target.shape)
     save_file({"final_latent_model": np.ascontiguousarray(out, dtype=np.float32)},
               os.path.join(run_dir, f"{tag}_{stamp}.safetensors"))
@@ -187,6 +244,8 @@ def main():
         "ref_precision": meta["precision"],
         "dk_header": {k: v for k, v in resp.header.items() if k != "tensors"},
         "wall_s": wall_s,
+        "exec_ms_runs": exec_ms_runs,
+        "memory": memory,
         "ignored_reference_conds": ignored,
         "first_step_only": a.first_step,
         "final_latent_vs_ref": metrics(target, out),
