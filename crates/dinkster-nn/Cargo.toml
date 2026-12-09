@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+rocm = ["dinkster-hal/rocm", "dinkster-kernels/rocm"]
+
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true
