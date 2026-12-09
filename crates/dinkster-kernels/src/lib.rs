@@ -20,6 +20,14 @@ pub use xpu::basic::{
 };
 
 // XPU elementwise kernel re-exports follow this line.
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+pub use xpu::elementwise::{
+    dk_bias_add_residual_bf16, dk_clamp_scale_f32, dk_concat_last_dim_bf16, dk_copy_2d_strided_bf16,
+    dk_flux_mlp_act_strided_bf16, dk_gated_residual_segmented_bf16, dk_geglu_bf16, dk_geglu_split_bf16,
+    dk_gelu_exact_bf16, dk_negate_inplace_any, dk_quick_gelu_bf16, dk_relu_bf16, dk_scale_shift_segmented_bf16,
+    dk_scaled_add_bf16, dk_scaled_residual_f16, dk_transpose_from_bf16, dk_transpose_to_bf16, dk_transpose_to_f32,
+    dk_uniform_gated_residual_bf16, dk_vision_act_f32, dk_zero_masked_tail_bf16,
+};
 
 // XPU norm_rope kernel re-exports follow this line.
 
