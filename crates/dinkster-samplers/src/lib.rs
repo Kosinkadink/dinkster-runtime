@@ -955,6 +955,7 @@ pub struct CFGGuider<'a> {
     pub cfg_scale: f32,
     pub sampler: SamplerKind,
     pub attention_policy: dinkster_nn::AttentionPrecisionPolicy,
+    pub attention_options: Option<dinkster_nn::AttentionOptions>,
     pub secondary_mapping: SecondaryStreamMapping,
     pub step_cache: Option<StepCacheConfig>,
     pub cache_shift_hint: f64,
@@ -972,6 +973,7 @@ impl<'a> Default for CFGGuider<'a> {
             cfg_scale: 1.0,
             sampler: SamplerKind::Euler,
             attention_policy: dinkster_nn::AttentionPrecisionPolicy::default(),
+            attention_options: None,
             secondary_mapping: SecondaryStreamMapping::Identity,
             step_cache: None,
             cache_shift_hint: 1.0,
@@ -994,11 +996,29 @@ impl<'a> CFGGuider<'a> {
         self
     }
 
+    pub fn with_attention_options(mut self, options: dinkster_nn::AttentionOptions) -> Self {
+        self.attention_policy = options.policy;
+        self.attention_options = Some(options);
+        self
+    }
+
+    #[inline]
+    pub fn resolved_attention_options(&self) -> dinkster_nn::AttentionOptions {
+        match self.attention_options {
+            Some(mut opts) => {
+                opts.policy = self.attention_policy;
+                opts
+            }
+            None => dinkster_nn::AttentionOptions::from_policy(self.attention_policy),
+        }
+    }
+
     pub fn clone_with_cfg_scale(&self, cfg_scale: f32) -> Self {
         Self {
             cfg_scale,
             sampler: self.sampler,
             attention_policy: self.attention_policy,
+            attention_options: self.attention_options,
             secondary_mapping: self.secondary_mapping,
             step_cache: self.step_cache.clone(),
             cache_shift_hint: self.cache_shift_hint,
@@ -1364,8 +1384,8 @@ impl<'a> CFGGuider<'a> {
 
         for step_idx in 0..steps {
             self.check_cancel()?;
-            let _attn_step_guard = dinkster_nn::AttentionStepGuard::new(
-                self.attention_policy,
+            let _attn_step_guard = dinkster_nn::AttentionStepGuard::with_options(
+                self.resolved_attention_options(),
                 step_idx + step_idx_offset,
                 steps + step_idx_offset,
             );
@@ -2532,6 +2552,7 @@ impl<'a> CFGGuider<'a> {
                 cfg_scale: self.cfg_scale,
                 sampler: self.sampler,
                 attention_policy: self.attention_policy,
+                attention_options: self.attention_options,
                 secondary_mapping: self.secondary_mapping,
                 step_cache: None,
                 cache_shift_hint: self.cache_shift_hint,

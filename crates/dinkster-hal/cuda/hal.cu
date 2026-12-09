@@ -85,6 +85,7 @@ struct NvmlMemInfo {
 
 using NvmlInitFn = int (*)();
 using NvmlGetByUuidFn = int (*)(const char*, void**);
+using NvmlGetByPciFn = int (*)(const char*, void**);
 using NvmlGetByIdxFn = int (*)(unsigned int, void**);
 using NvmlGetMemFn = int (*)(void*, NvmlMemInfo*);
 
@@ -595,7 +596,14 @@ int dk_cuda_device_ordinal(DkCudaContext* ctx) {
 int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext** out_ctx) {
     if (!out_ctx || device_ordinal < 0) return -1;
 
+    if (cuInit(0) != CUDA_SUCCESS) return -2;
+    int dev_count = 0;
+    if (cuDeviceGetCount(&dev_count) != CUDA_SUCCESS || device_ordinal >= dev_count) return -3;
+    CUdevice cu_dev = 0;
+    if (cuDeviceGet(&cu_dev, device_ordinal) != CUDA_SUCCESS) return -4;
+
     // Probe NVML before CUDA context touches the device so baseline_used is exact!
+    // Match by PCI Bus ID first so multi-GPU / iGPU+dGPU machines never mismatch FASTEST_FIRST vs PCI order.
 #ifdef _WIN32
     void* nvml_lib = reinterpret_cast<void*>(LoadLibraryA("nvml.dll"));
 #else
@@ -606,12 +614,17 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
     size_t nvml_base = 0;
     if (nvml_lib) {
         auto fn_init = reinterpret_cast<NvmlInitFn>(load_dyn_symbol(nvml_lib, "nvmlInit_v2"));
+        auto fn_pci = reinterpret_cast<NvmlGetByPciFn>(load_dyn_symbol(nvml_lib, "nvmlDeviceGetHandleByPciBusId_v2"));
         auto fn_uuid = reinterpret_cast<NvmlGetByUuidFn>(load_dyn_symbol(nvml_lib, "nvmlDeviceGetHandleByUUID"));
         auto fn_idx = reinterpret_cast<NvmlGetByIdxFn>(load_dyn_symbol(nvml_lib, "nvmlDeviceGetHandleByIndex_v2"));
         nvml_get_mem = reinterpret_cast<NvmlGetMemFn>(load_dyn_symbol(nvml_lib, "nvmlDeviceGetMemoryInfo"));
         if (fn_init && nvml_get_mem && fn_init() == 0) {
+            char pci_bus_id[64] = {0};
+            if (fn_pci && cuDeviceGetPCIBusId(pci_bus_id, sizeof(pci_bus_id), cu_dev) == CUDA_SUCCESS) {
+                fn_pci(pci_bus_id, &nvml_dev);
+            }
             const char* vis = getenv("CUDA_VISIBLE_DEVICES");
-            if (vis && *vis) {
+            if (!nvml_dev && vis && *vis) {
                 // Advance to the `device_ordinal`-th comma-separated token in CUDA_VISIBLE_DEVICES
                 const char* cur = vis;
                 int tok_idx = 0;
@@ -651,15 +664,10 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
         }
     }
 
-    if (cuInit(0) != CUDA_SUCCESS) return -2;
-    int dev_count = 0;
-    if (cuDeviceGetCount(&dev_count) != CUDA_SUCCESS || device_ordinal >= dev_count) return -3;
     if (cudaSetDevice(device_ordinal) != cudaSuccess) return -3;
     cudaFree(nullptr); // force primary context initialization on `device_ordinal`
 
-    CUdevice cu_dev = 0;
     CUcontext cu_ctx = nullptr;
-    if (cuDeviceGet(&cu_dev, device_ordinal) != CUDA_SUCCESS) return -4;
     if (cuDevicePrimaryCtxRetain(&cu_ctx, cu_dev) != CUDA_SUCCESS || !cu_ctx) return -5;
     cuCtxSetCurrent(cu_ctx);
     g_tls_bound_ctx = cu_ctx;
@@ -855,6 +863,19 @@ size_t dk_cuda_free_hw_bytes(DkCudaContext* ctx) {
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
         best_avail = (free_b > safety) ? (free_b - safety) : 0;
     }
+    if (ctx->wddm_mode != 0 && ctx->nvml_dev && ctx->nvml_get_mem) {
+        // On Windows WDDM, both `cudaMemGetInfo` and `D3DKMTQueryVideoMemoryInfo(CurrentProcess)`
+        // are virtualized per-process and blind to physical VRAM consumed by external processes
+        // (games, browsers, RDP/NVENC, other CUDA apps). Intersect with `nvmlDeviceGetMemoryInfo`
+        // (`nvlddmkm.sys` physical FB manager) so live multi-process pressure triggers immediate
+        // zero-thrash block demotion before WDDM silently pages across PCIe.
+        NvmlMemInfo nvml_info{};
+        if (ctx->nvml_get_mem(ctx->nvml_dev, &nvml_info) == 0 && nvml_info.total > 0) {
+            size_t nvml_free = (size_t)nvml_info.free;
+            size_t nvml_avail = (nvml_free > safety) ? (nvml_free - safety) : 0;
+            if (nvml_avail < best_avail) best_avail = nvml_avail;
+        }
+    }
     if (ctx->wddm_mode != 0 && ctx->wddm_adapter != 0) {
         DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
         if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) {
@@ -1040,8 +1061,19 @@ int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* o
                 return -105; // Prevent WDDM Shared GPU Memory spillover!
             }
         }
-        size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        size_t free_b = SIZE_MAX, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            free_b = SIZE_MAX;
+        }
+        if (ctx->nvml_dev && ctx->nvml_get_mem) {
+            NvmlMemInfo nvml_info{};
+            if (ctx->nvml_get_mem(ctx->nvml_dev, &nvml_info) == 0 && nvml_info.total > 0) {
+                if ((size_t)nvml_info.free < free_b) {
+                    free_b = (size_t)nvml_info.free;
+                }
+            }
+        }
+        if (free_b != SIZE_MAX) {
             size_t hw_guard = ctx->wddm_headroom_bytes / 2;
             if (hw_guard < (96ULL << 20)) hw_guard = 96ULL << 20;
             if (aligned + hw_guard > free_b) {

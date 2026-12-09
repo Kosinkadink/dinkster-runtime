@@ -216,7 +216,12 @@ fn main() {
             let obj_stamp_path = out_dir.join(format!("{stem}.stamp"));
             let need_sm120a =
                 *stem == "quant4" || *stem == "sage3_nvfp4" || *stem == "fa_tma_ws";
-            let desired_stamp = format!("{desired_stamp};sm120a={need_sm120a}");
+            let uses_tma = need_sm120a || *stem == "ck_int8_linear" || *stem == "ck_cutlass_int8";
+            let desired_stamp = if cfg!(windows) && uses_tma {
+                format!("{desired_stamp};sm120a={need_sm120a};zccpp=1")
+            } else {
+                format!("{desired_stamp};sm120a={need_sm120a}")
+            };
             handles.push(s.spawn(move || {
                 let obj_stamp_ok = std::fs::read_to_string(&obj_stamp_path).ok().as_deref()
                     == Some(desired_stamp.as_str());
@@ -294,6 +299,7 @@ fn main() {
                         "-D_USE_MATH_DEFINES",
                         "-Xcompiler=/MD",
                         "-Xcompiler=/Zc:preprocessor",
+                        "-Xcompiler=/Zc:__cplusplus",
                         "--diag-suppress=177",
                         "--diag-suppress=2908",
                     ]);

@@ -50,7 +50,7 @@ use dinkster_nn::{
         DenseAttentionKind,
     },
     window_plan::{SequentialWarmupConfig, WindowPlanLayer},
-    AttentionPrecisionPolicy, AttentionStepGuard,
+    AttentionOptions, AttentionPrecisionPolicy, AttentionStepGuard,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::{
@@ -892,7 +892,22 @@ impl DaemonState {
                 "cudnn_sdpa": cudnn_avail,
                 "cudnn_version": cudnn_ver,
                 "sage3_nvfp4": sage3_avail,
+                "ck_int8": true,
+                "sol_sparse": true,
+                "spark_sparse": true,
                 "default_policy": dinkster_nn::default_attention_policy().as_str(),
+                "supported_policies": [
+                    "auto_exact",
+                    "builtin_tma_bf16",
+                    "builtin_fa2_bf16",
+                    "cudnn_bf16",
+                    "ck_int8",
+                    "sage2_fp8",
+                    "sage3_nvfp4",
+                    "hybrid_lossless",
+                    "sol_sparse",
+                    "spark_sparse",
+                ],
             },
             "stages": stages,
         })
@@ -2350,8 +2365,15 @@ impl DaemonState {
             (ptr, DType::F32)
         };
 
-        let attn_policy = parse_request_attention_policy(req)?;
-        let _attn_step_guard = AttentionStepGuard::new(attn_policy, 0, 1);
+        let attn_opts = parse_request_attention_options(req)?;
+        let req_step_idx = req.get("step_idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let req_tot_steps = req
+            .get("total_steps")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .max(1) as usize;
+        let _attn_step_guard =
+            AttentionStepGuard::with_options(attn_opts, req_step_idx, req_tot_steps);
         let ipc_out_desc = pview
             .find_desc("ipc_output")
             .filter(|d| d.cuda_ipc_handle_hex.is_some());
@@ -2424,7 +2446,7 @@ impl DaemonState {
             "ok": true,
             "op": "diffusion_step",
             "family": family.as_str(),
-            "attention_policy": attn_policy.as_str(),
+            "attention_policy": attn_opts.policy.as_str(),
             "asset_digest": digest,
             "engine_cache_hit": cache_hit,
             "zero_copy_cuda_ipc_in": zero_copy_in,
@@ -2508,7 +2530,7 @@ impl DaemonState {
             .and_then(|v| v.as_str())
             .unwrap_or("euler");
         let sampler = parse_sampler_kind_str(sampler_str)?;
-        let attn_policy = parse_request_attention_policy(req)?;
+        let attn_opts = parse_request_attention_options(req)?;
         let cfg_scale = req
             .get("cfg")
             .or_else(|| req.get("cfg_scale"))
@@ -2589,7 +2611,8 @@ impl DaemonState {
         let guider = CFGGuider {
             cfg_scale,
             sampler,
-            attention_policy: attn_policy,
+            attention_policy: attn_opts.policy,
+            attention_options: Some(attn_opts),
             denoise_mask: dm_opt.as_deref(),
             secondary_denoise_mask: adm_opt.as_deref(),
             sde: sde_opt,
@@ -2701,7 +2724,7 @@ impl DaemonState {
             "ok": true,
             "op": "diffusion_sample",
             "family": fam.as_str(),
-            "attention_policy": attn_policy.as_str(),
+            "attention_policy": attn_opts.policy.as_str(),
             "asset_digest": digest,
             "device_ordinal": self.device_ordinal,
             "devices_used": [self.device_ordinal],
@@ -3289,15 +3312,111 @@ fn resolve_request_sigmas(
     bail!("diffusion_sample requires 'sigmas' array or ('scheduler' / 'steps') in header or payload")
 }
 
-fn parse_request_attention_policy(req: &Value) -> Result<AttentionPrecisionPolicy> {
-    if let Some(raw) = req
+fn parse_request_attention_options(req: &Value) -> Result<AttentionOptions> {
+    let mut opts = if let Some(raw) = req
         .get("attention_policy")
         .or_else(|| req.get("attn_policy"))
         .and_then(|v| v.as_str())
     {
-        return AttentionPrecisionPolicy::from_name(raw);
+        AttentionOptions::from_preset_name(raw)?
+    } else {
+        AttentionOptions::default()
+    };
+
+    if let Some(av) = req
+        .get("attention_options")
+        .or_else(|| req.get("attn_options"))
+        .or_else(|| req.get("attention"))
+    {
+        if let Some(s) = av.as_str() {
+            opts = AttentionOptions::from_preset_name(s)?;
+        } else if let Some(obj) = av.as_object() {
+            if let Some(p_str) = obj
+                .get("policy")
+                .or_else(|| obj.get("mode"))
+                .and_then(|v| v.as_str())
+            {
+                let base = AttentionOptions::from_preset_name(p_str)?;
+                opts.policy = base.policy;
+                if base.topk_permille > 0 {
+                    opts.topk_permille = base.topk_permille;
+                }
+            }
+            if let Some(fb_str) = obj
+                .get("fallback_policy")
+                .or_else(|| obj.get("fallback_dense"))
+                .or_else(|| obj.get("fallback"))
+                .and_then(|v| v.as_str())
+            {
+                opts.fallback_policy = AttentionPrecisionPolicy::from_name(fb_str)?;
+            }
+            if let Some(sp) = obj.get("start_percent").and_then(|v| v.as_f64()) {
+                let frac = if sp > 1.0 { sp * 0.01 } else { sp };
+                opts.start_permille = (frac.clamp(0.0, 1.0) * 1000.0).round() as u16;
+            } else if let Some(spm) = obj.get("start_permille").and_then(|v| v.as_u64()) {
+                opts.start_permille = spm.min(1000) as u16;
+            }
+            if let Some(ep) = obj.get("end_percent").and_then(|v| v.as_f64()) {
+                let frac = if ep > 1.0 { ep * 0.01 } else { ep };
+                opts.end_permille = (frac.clamp(0.0, 1.0) * 1000.0).round() as u16;
+            } else if let Some(epm) = obj.get("end_permille").and_then(|v| v.as_u64()) {
+                opts.end_permille = epm.min(1000) as u16;
+            }
+            if let Some(mt) = obj.get("min_tokens").and_then(|v| v.as_u64()) {
+                opts.min_tokens = mt.min(u32::MAX as u64) as u32;
+            }
+            if let Some(tau) = obj.get("tau").and_then(|v| v.as_f64()) {
+                opts.tau_milli = (tau.clamp(0.01, 20.0) * 1000.0).round() as u16;
+            }
+            if let Some(tk) = obj
+                .get("topk_ratio")
+                .or_else(|| obj.get("topk"))
+                .and_then(|v| v.as_f64())
+            {
+                let frac = if tk > 1.0 { tk * 0.01 } else { tk };
+                opts.topk_permille = (frac.clamp(0.0, 1.0) * 1000.0).round() as u16;
+            } else if let Some(tkp) = obj.get("topk_permille").and_then(|v| v.as_u64()) {
+                opts.topk_permille = tkp.min(1000) as u16;
+            }
+            if let Some(st) = obj.get("sink_tokens").and_then(|v| v.as_u64()) {
+                opts.sink_tokens = st.min(u32::MAX as u64) as u32;
+            }
+            if let Some(db) = obj.get("dense_blocks") {
+                if let Some(arr) = db.as_array() {
+                    let mut mask = 0u64;
+                    for item in arr {
+                        if let Some(bi) = item.as_u64() {
+                            if bi < 64 {
+                                mask |= 1u64 << bi;
+                            }
+                        }
+                    }
+                    opts.dense_blocks_mask = mask;
+                } else if let Some(mask) = db.as_u64() {
+                    opts.dense_blocks_mask = mask;
+                }
+            } else if let Some(mask) = obj.get("dense_blocks_mask").and_then(|v| v.as_u64()) {
+                opts.dense_blocks_mask = mask;
+            }
+            if let Some(rb) = obj
+                .get("reblock")
+                .or_else(|| obj.get("spark_reblock"))
+                .and_then(|v| v.as_bool())
+            {
+                opts.spark_reblock = rb;
+            }
+            if let Some(rw) = obj
+                .get("reweight")
+                .or_else(|| obj.get("spark_reweight"))
+                .and_then(|v| v.as_bool())
+            {
+                opts.spark_reweight = rw;
+            }
+        } else {
+            bail!("'attention_options' must be a JSON object or preset string");
+        }
     }
-    Ok(AttentionPrecisionPolicy::default())
+    Ok(opts)
 }
 
 fn parse_request_sde_options(req: &Value, sampler_str: &str) -> Option<SdeOptions> {

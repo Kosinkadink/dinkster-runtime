@@ -33,10 +33,11 @@ use dinkster_kernels::{
     EpilogueMode, InputAct,
 };
 pub use dinkster_kernels::{
-    current_attention_step_context, current_effective_attention_graph_tag,
-    current_effective_attention_policy, current_step_may_use_cudnn, default_attention_policy,
-    prewarm_attention_kernels, set_default_attention_policy, AttentionPrecisionPolicy,
-    AttentionStepContext, AttentionStepGuard,
+    current_attention_block_index, current_attention_sink_hint, current_attention_step_context,
+    current_effective_attention_graph_tag, current_effective_attention_policy,
+    current_step_may_use_cudnn, default_attention_policy, prewarm_attention_kernels,
+    set_default_attention_policy, AttentionBlockGuard, AttentionOptions, AttentionPrecisionPolicy,
+    AttentionSinkHintGuard, AttentionStepContext, AttentionStepGuard,
 };
 use dinkster_safetensors::{
     deterministic_layer_seed, gguf::ggml_type_block_info, swap_nibbles_into,

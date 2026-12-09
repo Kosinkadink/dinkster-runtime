@@ -247,6 +247,78 @@ extern "C" {
         order: *const c_void,
         topk_count: i32,
     );
+    pub fn launch_sol_attn_strided(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+        workspace: *mut c_void,
+        batch: i32,
+        seq_len: i32,
+        key_len: i32,
+        num_heads: i32,
+        head_dim: i32,
+        elem: i32,
+        tau: f32,
+        scale: f32,
+        key_bias: *const c_void,
+        blen: *const c_void,
+        tail: i32,
+        sink_start: i32,
+        sink_end: i32,
+        sink_q_start: i32,
+        sink_q_end: i32,
+        q_offset: i32,
+        qs_b: i64,
+        qs_t: i64,
+        qs_h: i64,
+        ks_b: i64,
+        ks_t: i64,
+        ks_h: i64,
+        vs_b: i64,
+        vs_t: i64,
+        vs_h: i64,
+        os_b: i64,
+        os_t: i64,
+        os_h: i64,
+        n_tok: i32,
+        stream: *mut c_void,
+        order: *const c_void,
+        topk_count: i32,
+    );
+    pub fn spark_attn_workspace_bytes(batch: i32, seq_len: i32, num_heads: i32) -> usize;
+    pub fn launch_spark_attn_strided(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+        workspace: *mut c_void,
+        batch: i32,
+        seq_len: i32,
+        num_heads: i32,
+        head_dim: i32,
+        elem: i32,
+        tau: f32,
+        scale: f32,
+        sink_blocks: i32,
+        topk_count: i32,
+        enable_reblock: i32,
+        enable_reweight: i32,
+        qs_b: i64,
+        qs_t: i64,
+        qs_h: i64,
+        ks_b: i64,
+        ks_t: i64,
+        ks_h: i64,
+        vs_b: i64,
+        vs_t: i64,
+        vs_h: i64,
+        os_b: i64,
+        os_t: i64,
+        os_h: i64,
+        stream: *mut c_void,
+    );
+    pub fn dk_prewarm_ck_int8();
 
     pub fn dk_cast_f32_to_bf16(src: *const f32, dst: *mut c_void, n: i64, stream: *mut c_void);
     pub fn dk_cast_bf16_to_f32(src: *const c_void, dst: *mut f32, n: i64, stream: *mut c_void);
@@ -2176,8 +2248,17 @@ pub enum AttentionPrecisionPolicy {
     /// + read-only `Q/K/V` mean-subtraction & `delta_s` synthesis) on `>= 256` tokens.
     Sage3NvFp4 = 5,
     /// Near-lossless hybrid schedule: exact `BF16`/`FP16` (`AutoExact`) on boundary steps `0` and `N - 1`
-    /// (when `N >= 3`), and `Sage3NvFp4` (or `Sage2Fp8` on `< sm_120`) on interior steps `1 .. N - 1`.
+    /// (when `N >= 3`), and `Sage3NvFp4` (on `sm_120+`) or `CkInt8` (`62.4 dB` INT8 Tensor Core on `sm_80..sm_90`)
+    /// on interior steps `1 .. N - 1`.
     HybridLossless = 6,
+    /// `comfy-kitchen` / Sage1-derived pure `INT8` Tensor Core attention (`INT8 QK^T + INT8 PV` with Hadamard
+    /// `ConvRot128` rotation, `62.4 dB` PSNR across `sm_80` / `sm_86` / `sm_89` / `sm_90` / `sm_120`).
+    CkInt8 = 7,
+    /// `Sol-Attn` (`arXiv:2607.24027`) block-routed sparse `INT8` Tensor Core attention with pooled centroid tail.
+    SolSparse = 8,
+    /// `Spark-Attn` (`arXiv:2611.24256`) `Spark-Reblock` (`INT8` MMA covariance tree token regrouping)
+    /// + `Spark-Reweight` (anchor-query softmax mass-calibrated virtual summary keys) sparse `INT8` attention.
+    SparkSparse = 9,
 }
 
 impl Default for AttentionPrecisionPolicy {
@@ -2198,8 +2279,15 @@ impl AttentionPrecisionPolicy {
             "hybrid" | "hybrid_lossless" | "sage3_hybrid" | "lossless_hybrid" => {
                 Ok(Self::HybridLossless)
             }
+            "ck_int8" | "int8" | "comfy_kitchen_int8" | "sage_int8" | "sage1_int8" => {
+                Ok(Self::CkInt8)
+            }
+            "sol" | "sol_sparse" | "sol_attn" | "sol_tau1" | "sol_top50" | "sol_top25"
+            | "sol_top12" => Ok(Self::SolSparse),
+            "spark" | "spark_sparse" | "spark_attn" | "spark_tau1" | "spark_top50"
+            | "spark_top25" | "spark_top12" => Ok(Self::SparkSparse),
             other => bail!(
-                "Unknown attention_policy '{other}' (expected auto_exact, builtin_tma_bf16, builtin_fa2_bf16, cudnn_bf16, sage2_fp8, sage3_nvfp4, or hybrid_lossless)"
+                "Unknown attention_policy '{other}' (expected auto_exact, builtin_tma_bf16, builtin_fa2_bf16, cudnn_bf16, ck_int8, sage2_fp8, sage3_nvfp4, hybrid_lossless, sol_sparse, or spark_sparse)"
             ),
         }
     }
@@ -2214,6 +2302,9 @@ impl AttentionPrecisionPolicy {
             Self::Sage2Fp8 => "sage2_fp8",
             Self::Sage3NvFp4 => "sage3_nvfp4",
             Self::HybridLossless => "hybrid_lossless",
+            Self::CkInt8 => "ck_int8",
+            Self::SolSparse => "sol_sparse",
+            Self::SparkSparse => "spark_sparse",
         }
     }
 
@@ -2226,8 +2317,78 @@ impl AttentionPrecisionPolicy {
             4 => Self::Sage2Fp8,
             5 => Self::Sage3NvFp4,
             6 => Self::HybridLossless,
+            7 => Self::CkInt8,
+            8 => Self::SolSparse,
+            9 => Self::SparkSparse,
             _ => Self::AutoExact,
         }
+    }
+}
+
+/// Per-workflow / per-request customizable attention execution parameters.
+/// Compact `Copy` struct propagated across threads (`PersistentDiffusionWorkgroup`, `CFGGuider`)
+/// and hashed into `CUgraph` cache keys so multiple workflows with different attention nodes
+/// run back-to-back on the exact same hot loaded model with `0 ms` reload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttentionOptions {
+    pub policy: AttentionPrecisionPolicy,
+    pub fallback_policy: AttentionPrecisionPolicy,
+    /// Active denoising step start in permille `[0, 1000]` (`0` = `0.0%`).
+    pub start_permille: u16,
+    /// Active denoising step end in permille `[0, 1000]` (`1000` = `100.0%`).
+    pub end_permille: u16,
+    /// Minimum sequence length to activate quantized or sparse attention (`0` = policy default).
+    pub min_tokens: u32,
+    /// `SOL` / `Spark` adaptive threshold `tau * 1000` (`1000` = `1.0`).
+    pub tau_milli: u16,
+    /// Optional `SOL` / `Spark` top-k routed key-block ratio in permille `[0, 1000]` (`0` = use `tau_milli`).
+    pub topk_permille: u16,
+    /// Explicit leading sink token count (`0` = model conditioning default).
+    pub sink_tokens: u32,
+    /// Bitmask of transformer block indices `0..63` forced to run `fallback_policy`.
+    pub dense_blocks_mask: u64,
+    /// Enables `Spark-Reblock` (`INT8` MMA covariance tree token regrouping) in `SparkSparse`.
+    pub spark_reblock: bool,
+    /// Enables `Spark-Reweight` (anchor-query softmax mass-calibrated virtual summary keys) in `SparkSparse`.
+    pub spark_reweight: bool,
+}
+
+impl Default for AttentionOptions {
+    fn default() -> Self {
+        Self::from_policy(default_attention_policy())
+    }
+}
+
+impl AttentionOptions {
+    #[inline]
+    pub const fn from_policy(policy: AttentionPrecisionPolicy) -> Self {
+        Self {
+            policy,
+            fallback_policy: AttentionPrecisionPolicy::AutoExact,
+            start_permille: 0,
+            end_permille: 1000,
+            min_tokens: 0,
+            tau_milli: 1000,
+            topk_permille: 0,
+            sink_tokens: 0,
+            dense_blocks_mask: 0,
+            spark_reblock: true,
+            spark_reweight: true,
+        }
+    }
+
+    /// Parses a policy name or preset shorthand (`"spark_top25"`, `"sol_top50"`, `"ck_int8"`, etc.).
+    pub fn from_preset_name(name: &str) -> Result<Self> {
+        let lower = name.trim().to_ascii_lowercase();
+        let policy = AttentionPrecisionPolicy::from_name(&lower)?;
+        let mut opts = Self::from_policy(policy);
+        match lower.as_str() {
+            "sol_top50" | "spark_top50" => opts.topk_permille = 500,
+            "sol_top25" | "spark_top25" => opts.topk_permille = 250,
+            "sol_top12" | "spark_top12" => opts.topk_permille = 125,
+            _ => {}
+        }
+        Ok(opts)
     }
 }
 
@@ -2259,11 +2420,12 @@ pub fn set_default_attention_policy(policy: AttentionPrecisionPolicy) {
     DEFAULT_ATTN_POLICY_ATOMIC.store(policy as u8, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Thread-propagatable snapshot of the active `(policy, step_idx, total_steps)` denoising step context.
+/// Thread-propagatable snapshot of the active `(options, step_idx, total_steps)` denoising step context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttentionStepContext {
     pub active: bool,
     pub policy: AttentionPrecisionPolicy,
+    pub options: AttentionOptions,
     pub step_idx: usize,
     pub total_steps: usize,
 }
@@ -2273,6 +2435,7 @@ impl Default for AttentionStepContext {
         Self {
             active: false,
             policy: AttentionPrecisionPolicy::AutoExact,
+            options: AttentionOptions::from_policy(AttentionPrecisionPolicy::AutoExact),
             step_idx: 0,
             total_steps: 1,
         }
@@ -2282,9 +2445,15 @@ impl Default for AttentionStepContext {
 impl AttentionStepContext {
     #[inline]
     pub fn new(policy: AttentionPrecisionPolicy, step_idx: usize, total_steps: usize) -> Self {
+        Self::with_options(AttentionOptions::from_policy(policy), step_idx, total_steps)
+    }
+
+    #[inline]
+    pub fn with_options(options: AttentionOptions, step_idx: usize, total_steps: usize) -> Self {
         Self {
             active: true,
-            policy,
+            policy: options.policy,
+            options,
             step_idx,
             total_steps: total_steps.max(1),
         }
@@ -2296,13 +2465,19 @@ impl AttentionStepContext {
     }
 
     #[inline]
-    pub fn resolve_effective_policy(self) -> AttentionPrecisionPolicy {
-        let base = if self.active {
-            self.policy
+    pub fn effective_options(self) -> AttentionOptions {
+        if self.active {
+            let mut o = self.options;
+            o.policy = self.policy;
+            o
         } else {
-            default_attention_policy()
-        };
-        match base {
+            AttentionOptions::from_policy(default_attention_policy())
+        }
+    }
+
+    #[inline]
+    fn resolve_concrete_policy(self, raw: AttentionPrecisionPolicy) -> AttentionPrecisionPolicy {
+        match raw {
             AttentionPrecisionPolicy::HybridLossless => {
                 let is_boundary = if self.total_steps >= 12 {
                     self.step_idx < 2 || self.step_idx + 2 >= self.total_steps
@@ -2313,17 +2488,46 @@ impl AttentionStepContext {
                 };
                 if is_boundary {
                     AttentionPrecisionPolicy::AutoExact
+                } else if unsafe { dk_has_sage3_nvfp4() } {
+                    AttentionPrecisionPolicy::Sage3NvFp4
                 } else {
-                    let has_s3 = unsafe { dk_has_sage3_nvfp4() };
-                    if has_s3 {
-                        AttentionPrecisionPolicy::Sage3NvFp4
-                    } else {
-                        AttentionPrecisionPolicy::Sage2Fp8
-                    }
+                    AttentionPrecisionPolicy::CkInt8
                 }
             }
             other => other,
         }
+    }
+
+    #[inline]
+    pub fn resolve_fallback_policy(self) -> AttentionPrecisionPolicy {
+        let opts = self.effective_options();
+        let fb = match opts.fallback_policy {
+            AttentionPrecisionPolicy::SolSparse | AttentionPrecisionPolicy::SparkSparse => {
+                AttentionPrecisionPolicy::AutoExact
+            }
+            other => other,
+        };
+        self.resolve_concrete_policy(fb)
+    }
+
+    #[inline]
+    pub fn is_step_in_active_window(self) -> bool {
+        let opts = self.effective_options();
+        if opts.start_permille == 0 && opts.end_permille >= 1000 {
+            return true;
+        }
+        let tot = self.total_steps.max(1) as u64;
+        let step_pm = ((self.step_idx.min(self.total_steps.saturating_sub(1)) as u64) * 1000) / tot;
+        step_pm >= (opts.start_permille as u64) && step_pm < (opts.end_permille as u64)
+    }
+
+    #[inline]
+    pub fn resolve_effective_policy(self) -> AttentionPrecisionPolicy {
+        let opts = self.effective_options();
+        if !self.is_step_in_active_window() {
+            return self.resolve_fallback_policy();
+        }
+        self.resolve_concrete_policy(opts.policy)
     }
 }
 
@@ -2332,9 +2536,12 @@ std::thread_local! {
         const { std::cell::Cell::new(AttentionStepContext {
             active: false,
             policy: AttentionPrecisionPolicy::AutoExact,
+            options: AttentionOptions::from_policy(AttentionPrecisionPolicy::AutoExact),
             step_idx: 0,
             total_steps: 1,
         }) };
+    static TLS_ATTN_BLOCK_IDX: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+    static TLS_ATTN_SINK_HINT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// RAII scope guard pushing an `AttentionStepContext` onto the current OS thread (restoring previous state on drop).
@@ -2346,6 +2553,15 @@ impl AttentionStepGuard {
     #[inline]
     pub fn new(policy: AttentionPrecisionPolicy, step_idx: usize, total_steps: usize) -> Self {
         Self::from_context(AttentionStepContext::new(policy, step_idx, total_steps))
+    }
+
+    #[inline]
+    pub fn with_options(options: AttentionOptions, step_idx: usize, total_steps: usize) -> Self {
+        Self::from_context(AttentionStepContext::with_options(
+            options,
+            step_idx,
+            total_steps,
+        ))
     }
 
     #[inline]
@@ -2367,6 +2583,74 @@ impl Drop for AttentionStepGuard {
     }
 }
 
+/// RAII scope guard recording the active transformer block index `bi` on the current thread
+/// so `AttentionOptions::dense_blocks_mask` can keep selected layers dense across any model family.
+pub struct AttentionBlockGuard {
+    prev: u32,
+}
+
+impl AttentionBlockGuard {
+    #[inline]
+    pub fn new(block_idx: usize) -> Self {
+        let val = u32::try_from(block_idx).unwrap_or(u32::MAX - 1);
+        let prev = TLS_ATTN_BLOCK_IDX.with(|c| {
+            let old = c.get();
+            c.set(val);
+            old
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for AttentionBlockGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = self.prev;
+        TLS_ATTN_BLOCK_IDX.with(|c| c.set(prev));
+    }
+}
+
+#[inline]
+pub fn current_attention_block_index() -> Option<usize> {
+    let v = TLS_ATTN_BLOCK_IDX.with(|c| c.get());
+    if v == u32::MAX {
+        None
+    } else {
+        Some(v as usize)
+    }
+}
+
+/// RAII scope guard advertising a model's natural conditioning prefix token count (e.g. `s_txt` in
+/// joint MMDiTs `Flux`, `Qwen-Image`, `NextDiT`, `MiniMax-H3`) as exact attention sinks for `SOL` / `Spark`.
+pub struct AttentionSinkHintGuard {
+    prev: u32,
+}
+
+impl AttentionSinkHintGuard {
+    #[inline]
+    pub fn new(sink_tokens: u32) -> Self {
+        let prev = TLS_ATTN_SINK_HINT.with(|c| {
+            let old = c.get();
+            c.set(sink_tokens);
+            old
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for AttentionSinkHintGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = self.prev;
+        TLS_ATTN_SINK_HINT.with(|c| c.set(prev));
+    }
+}
+
+#[inline]
+pub fn current_attention_sink_hint() -> u32 {
+    TLS_ATTN_SINK_HINT.with(|c| c.get())
+}
+
 #[inline]
 pub fn current_attention_step_context() -> AttentionStepContext {
     TLS_ATTN_STEP_CTX.with(|c| c.get())
@@ -2377,20 +2661,76 @@ pub fn current_effective_attention_policy() -> AttentionPrecisionPolicy {
     current_attention_step_context().resolve_effective_policy()
 }
 
-/// Returns a deterministic 64-bit tag identifying the current step's effective attention kernel family
-/// so `BlockStreamer` separates `CUgraph` buckets cleanly across `HybridLossless` boundary vs interior steps.
 #[inline]
-pub fn current_effective_attention_graph_tag() -> u64 {
-    (current_effective_attention_policy() as u64).wrapping_add(1)
+fn splitmix64_mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
-/// Returns `true` if the current step's effective attention policy may dispatch into dynamic `cuDNN 9` SDPA.
+/// Returns a deterministic 64-bit tag identifying the current step's effective attention kernel family
+/// and active sparse/quantized customization parameters so `BlockStreamer` separates `CUgraph` buckets cleanly
+/// across `HybridLossless` boundary vs interior steps and across interleaved workflows on one hot model.
+#[inline]
+pub fn current_effective_attention_graph_tag() -> u64 {
+    let ctx = current_attention_step_context();
+    let eff = ctx.resolve_effective_policy();
+    let opts = ctx.effective_options();
+    let in_win = ctx.is_step_in_active_window();
+    let mask = if in_win { opts.dense_blocks_mask } else { 0 };
+    let is_pure_exact = matches!(
+        eff,
+        AttentionPrecisionPolicy::AutoExact
+            | AttentionPrecisionPolicy::BuiltinTmaBf16
+            | AttentionPrecisionPolicy::BuiltinFa2Bf16
+            | AttentionPrecisionPolicy::CudnnBf16
+    ) && mask == 0;
+    if is_pure_exact {
+        return (eff as u64).wrapping_add(1);
+    }
+    let fb = ctx.resolve_fallback_policy();
+    let mut h = (eff as u64).wrapping_add(1);
+    h = splitmix64_mix(h ^ ((fb as u64) << 8) ^ ((opts.min_tokens as u64) << 16));
+    h = splitmix64_mix(h ^ mask);
+    if matches!(
+        eff,
+        AttentionPrecisionPolicy::SolSparse | AttentionPrecisionPolicy::SparkSparse
+    ) {
+        let flags = (u64::from(opts.spark_reblock) << 1) | u64::from(opts.spark_reweight);
+        let packed = (opts.tau_milli as u64)
+            | ((opts.topk_permille as u64) << 16)
+            | ((opts.sink_tokens as u64) << 32)
+            | (flags << 60);
+        h = splitmix64_mix(h ^ packed);
+    }
+    h.max(16)
+}
+
+/// Returns `true` if the current step's effective (or dense-block fallback) attention policy may dispatch into dynamic `cuDNN 9` SDPA.
 #[inline]
 pub fn current_step_may_use_cudnn() -> bool {
-    matches!(
-        current_effective_attention_policy(),
+    let ctx = current_attention_step_context();
+    let eff = ctx.resolve_effective_policy();
+    let fb = ctx.resolve_fallback_policy();
+    let opts = ctx.effective_options();
+    let eff_cudnn = matches!(
+        eff,
         AttentionPrecisionPolicy::AutoExact | AttentionPrecisionPolicy::CudnnBf16
-    ) && unsafe { dk_has_cudnn_sdpa() }
+    );
+    let fb_cudnn = (opts.dense_blocks_mask != 0
+        || matches!(
+            eff,
+            AttentionPrecisionPolicy::SolSparse
+                | AttentionPrecisionPolicy::SparkSparse
+                | AttentionPrecisionPolicy::CkInt8
+                | AttentionPrecisionPolicy::Sage2Fp8
+                | AttentionPrecisionPolicy::Sage3NvFp4
+        ))
+        && matches!(
+            fb,
+            AttentionPrecisionPolicy::AutoExact | AttentionPrecisionPolicy::CudnnBf16
+        );
+    (eff_cudnn || fb_cudnn) && unsafe { dk_has_cudnn_sdpa() }
 }
 
 /// Prewarms dynamic shared-memory attributes (`> 48 KB` opt-in SMEM) and optional `cudnnHandle_t`
@@ -2400,6 +2740,7 @@ pub fn prewarm_attention_kernels() {
     unsafe {
         dk_prewarm_fa_tma_ws();
         dk_prewarm_sage3_nvfp4();
+        dk_prewarm_ck_int8();
         if current_step_may_use_cudnn() {
             dk_prewarm_cudnn_sdpa();
         }
@@ -2844,6 +3185,382 @@ unsafe fn run_exact_attn_hierarchy(
 }
 
 #[allow(clippy::too_many_arguments)]
+unsafe fn try_run_ck_int8_chunked(
+    q: *const c_void,
+    q_stride_b: usize,
+    q_stride_s: usize,
+    k: *const c_void,
+    k_stride_b: usize,
+    k_stride_s: usize,
+    v: *const c_void,
+    v_stride_b: usize,
+    v_stride_s: usize,
+    out: *mut c_void,
+    o_stride_b: usize,
+    o_stride_s: usize,
+    ws_ptr: *mut c_void,
+    ws_cap: usize,
+    b: usize,
+    sq: usize,
+    skv: usize,
+    hq: usize,
+    hkv: usize,
+    head_dim: usize,
+    is_bf16: bool,
+    stream: *mut c_void,
+) -> bool {
+    if ws_ptr.is_null()
+        || ws_cap == 0
+        || b == 0
+        || hkv == 0
+        || (hq % hkv) != 0
+        || !matches!(head_dim, 64 | 128 | 256)
+    {
+        return false;
+    }
+    let dtype_code = if is_bf16 { 2 } else { 1 };
+    let full_need = ck_int8_sdpa_scratch_bytes(b, hq, sq, hkv, skv, head_dim);
+    if full_need <= ws_cap {
+        ck_int8_sdpa_strided(
+            q,
+            q_stride_b,
+            q_stride_s,
+            head_dim,
+            k,
+            k_stride_b,
+            k_stride_s,
+            head_dim,
+            v,
+            v_stride_b,
+            v_stride_s,
+            head_dim,
+            out,
+            o_stride_b,
+            o_stride_s,
+            head_dim,
+            ws_ptr as *mut u8,
+            b,
+            sq,
+            skv,
+            hq,
+            hkv,
+            head_dim,
+            dtype_code,
+            stream,
+        );
+        return true;
+    }
+    let ratio = hq / hkv;
+    let mut ch_hkv = hkv;
+    while ch_hkv > 0 {
+        if ck_int8_sdpa_scratch_bytes(1, ch_hkv * ratio, sq, ch_hkv, skv, head_dim) <= ws_cap {
+            break;
+        }
+        ch_hkv /= 2;
+    }
+    if ch_hkv == 0 {
+        return false;
+    }
+    for bi in 0..b {
+        let mut g0 = 0usize;
+        while g0 < hkv {
+            let cur_hkv = (hkv - g0).min(ch_hkv);
+            let hq0 = g0 * ratio;
+            let cur_hq = cur_hkv * ratio;
+            let q_sub = (q as *const u8).add((bi * q_stride_b + hq0 * head_dim) * 2) as *const c_void;
+            let k_sub = (k as *const u8).add((bi * k_stride_b + g0 * head_dim) * 2) as *const c_void;
+            let v_sub = (v as *const u8).add((bi * v_stride_b + g0 * head_dim) * 2) as *const c_void;
+            let o_sub = (out as *mut u8).add((bi * o_stride_b + hq0 * head_dim) * 2) as *mut c_void;
+            ck_int8_sdpa_strided(
+                q_sub,
+                q_stride_b,
+                q_stride_s,
+                head_dim,
+                k_sub,
+                k_stride_b,
+                k_stride_s,
+                head_dim,
+                v_sub,
+                v_stride_b,
+                v_stride_s,
+                head_dim,
+                o_sub,
+                o_stride_b,
+                o_stride_s,
+                head_dim,
+                ws_ptr as *mut u8,
+                1,
+                sq,
+                skv,
+                cur_hq,
+                cur_hkv,
+                head_dim,
+                dtype_code,
+                stream,
+            );
+            g0 += cur_hkv;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_run_sol_or_spark_chunked(
+    is_spark: bool,
+    opts: AttentionOptions,
+    q: *const c_void,
+    q_stride_b: usize,
+    q_stride_s: usize,
+    k: *const c_void,
+    k_stride_b: usize,
+    k_stride_s: usize,
+    v: *const c_void,
+    v_stride_b: usize,
+    v_stride_s: usize,
+    out: *mut c_void,
+    o_stride_b: usize,
+    o_stride_s: usize,
+    ws_ptr: *mut c_void,
+    ws_cap: usize,
+    b: usize,
+    sq: usize,
+    skv: usize,
+    hq: usize,
+    hkv: usize,
+    head_dim: usize,
+    is_bf16: bool,
+    is_causal: bool,
+    stream: *mut c_void,
+) -> bool {
+    let sparse_min = if opts.min_tokens > 0 {
+        (opts.min_tokens as usize).max(128)
+    } else {
+        1024
+    };
+    if ws_ptr.is_null()
+        || ws_cap == 0
+        || is_causal
+        || head_dim != 128
+        || hq != hkv
+        || sq != skv
+        || sq < sparse_min
+        || b == 0
+        || hq == 0
+        || (sq + 63) / 64 > 65535
+    {
+        return false;
+    }
+
+    let sink_tok = if opts.sink_tokens > 0 {
+        opts.sink_tokens as usize
+    } else {
+        current_attention_sink_hint() as usize
+    };
+    let ntb = (sq + 63) / 64;
+    let sink_blocks = ((sink_tok + 63) / 64).min(ntb);
+    let topk_count = if opts.topk_permille > 0 {
+        let rem = ntb.saturating_sub(sink_blocks);
+        if rem == 0 {
+            0
+        } else {
+            (((rem as f32) * (opts.topk_permille as f32) * 0.001f32).round() as i32).max(1)
+        }
+    } else {
+        -1
+    };
+    let tau = (opts.tau_milli.max(1) as f32) * 0.001f32;
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let elem = if is_bf16 { 2 } else { 1 };
+    let reblock_i = i32::from(opts.spark_reblock);
+    let reweight_i = i32::from(opts.spark_reweight);
+
+    let need_for = |nb: usize, nh: usize| -> usize {
+        if nb * nh > 65535 {
+            return usize::MAX;
+        }
+        if is_spark {
+            spark_attn_workspace_bytes(nb as i32, sq as i32, nh as i32)
+        } else {
+            sol_attn_workspace_bytes(nb, sq, skv, nh, 0).0
+        }
+    };
+
+    if need_for(b, hq) <= ws_cap {
+        if is_spark {
+            launch_spark_attn_strided(
+                q,
+                k,
+                v,
+                out,
+                ws_ptr,
+                b as i32,
+                sq as i32,
+                hq as i32,
+                head_dim as i32,
+                elem,
+                tau,
+                scale,
+                sink_blocks as i32,
+                topk_count,
+                reblock_i,
+                reweight_i,
+                q_stride_b as i64,
+                q_stride_s as i64,
+                head_dim as i64,
+                k_stride_b as i64,
+                k_stride_s as i64,
+                head_dim as i64,
+                v_stride_b as i64,
+                v_stride_s as i64,
+                head_dim as i64,
+                o_stride_b as i64,
+                o_stride_s as i64,
+                head_dim as i64,
+                stream,
+            );
+        } else {
+            launch_sol_attn_strided(
+                q,
+                k,
+                v,
+                out,
+                ws_ptr,
+                b as i32,
+                sq as i32,
+                skv as i32,
+                hq as i32,
+                head_dim as i32,
+                elem,
+                tau,
+                scale,
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                0,
+                sink_blocks as i32,
+                0,
+                sink_blocks as i32,
+                0,
+                q_stride_b as i64,
+                q_stride_s as i64,
+                head_dim as i64,
+                k_stride_b as i64,
+                k_stride_s as i64,
+                head_dim as i64,
+                v_stride_b as i64,
+                v_stride_s as i64,
+                head_dim as i64,
+                o_stride_b as i64,
+                o_stride_s as i64,
+                head_dim as i64,
+                0,
+                stream,
+                std::ptr::null(),
+                topk_count,
+            );
+        }
+        return true;
+    }
+
+    let mut ch_h = hq;
+    while ch_h > 0 {
+        if need_for(1, ch_h) <= ws_cap {
+            break;
+        }
+        ch_h /= 2;
+    }
+    if ch_h == 0 {
+        return false;
+    }
+
+    for bi in 0..b {
+        let mut h0 = 0usize;
+        while h0 < hq {
+            let cur_h = (hq - h0).min(ch_h);
+            let q_sub = (q as *const u8).add((bi * q_stride_b + h0 * head_dim) * 2) as *const c_void;
+            let k_sub = (k as *const u8).add((bi * k_stride_b + h0 * head_dim) * 2) as *const c_void;
+            let v_sub = (v as *const u8).add((bi * v_stride_b + h0 * head_dim) * 2) as *const c_void;
+            let o_sub = (out as *mut u8).add((bi * o_stride_b + h0 * head_dim) * 2) as *mut c_void;
+            if is_spark {
+                launch_spark_attn_strided(
+                    q_sub,
+                    k_sub,
+                    v_sub,
+                    o_sub,
+                    ws_ptr,
+                    1,
+                    sq as i32,
+                    cur_h as i32,
+                    head_dim as i32,
+                    elem,
+                    tau,
+                    scale,
+                    sink_blocks as i32,
+                    topk_count,
+                    reblock_i,
+                    reweight_i,
+                    q_stride_b as i64,
+                    q_stride_s as i64,
+                    head_dim as i64,
+                    k_stride_b as i64,
+                    k_stride_s as i64,
+                    head_dim as i64,
+                    v_stride_b as i64,
+                    v_stride_s as i64,
+                    head_dim as i64,
+                    o_stride_b as i64,
+                    o_stride_s as i64,
+                    head_dim as i64,
+                    stream,
+                );
+            } else {
+                launch_sol_attn_strided(
+                    q_sub,
+                    k_sub,
+                    v_sub,
+                    o_sub,
+                    ws_ptr,
+                    1,
+                    sq as i32,
+                    skv as i32,
+                    cur_h as i32,
+                    head_dim as i32,
+                    elem,
+                    tau,
+                    scale,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    0,
+                    sink_blocks as i32,
+                    0,
+                    sink_blocks as i32,
+                    0,
+                    q_stride_b as i64,
+                    q_stride_s as i64,
+                    head_dim as i64,
+                    k_stride_b as i64,
+                    k_stride_s as i64,
+                    head_dim as i64,
+                    v_stride_b as i64,
+                    v_stride_s as i64,
+                    head_dim as i64,
+                    o_stride_b as i64,
+                    o_stride_s as i64,
+                    head_dim as i64,
+                    0,
+                    stream,
+                    std::ptr::null(),
+                    topk_count,
+                );
+            }
+            h0 += cur_h;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 unsafe fn flash_attn_strided_out_dispatch(
     q: *const c_void,
     q_stride_b: usize,
@@ -2867,19 +3584,69 @@ unsafe fn flash_attn_strided_out_dispatch(
     is_causal: bool,
     stream: *mut c_void,
 ) -> Result<()> {
-    let eff_policy = current_effective_attention_policy();
+    let ctx = current_attention_step_context();
+    let opts = ctx.effective_options();
+    let mut eff_policy = ctx.resolve_effective_policy();
+    if opts.dense_blocks_mask != 0 && ctx.is_step_in_active_window() {
+        if let Some(bi) = current_attention_block_index() {
+            if bi < 64 && ((opts.dense_blocks_mask >> bi) & 1) != 0 {
+                eff_policy = ctx.resolve_fallback_policy();
+            }
+        }
+    }
     let hd = head_dim as i64;
+
+    let mut ws_ptr: *mut c_void = std::ptr::null_mut();
+    let mut ws_cap: usize = 0;
+    if matches!(
+        eff_policy,
+        AttentionPrecisionPolicy::Sage3NvFp4
+            | AttentionPrecisionPolicy::Sage2Fp8
+            | AttentionPrecisionPolicy::CkInt8
+            | AttentionPrecisionPolicy::SolSparse
+            | AttentionPrecisionPolicy::SparkSparse
+    ) {
+        dk_get_attention_workspace(&mut ws_ptr, &mut ws_cap);
+    }
+
+    if matches!(
+        eff_policy,
+        AttentionPrecisionPolicy::SolSparse | AttentionPrecisionPolicy::SparkSparse
+    ) {
+        let is_spark = eff_policy == AttentionPrecisionPolicy::SparkSparse;
+        if try_run_sol_or_spark_chunked(
+            is_spark, opts, q, q_stride_b, q_stride_s, k, k_stride_b, k_stride_s, v, v_stride_b,
+            v_stride_s, out, o_stride_b, o_stride_s, ws_ptr, ws_cap, b, sq, skv, hq, hkv,
+            head_dim, is_bf16, is_causal, stream,
+        ) {
+            return Ok(());
+        }
+        eff_policy = ctx.resolve_fallback_policy();
+        if ws_ptr.is_null()
+            && matches!(
+                eff_policy,
+                AttentionPrecisionPolicy::Sage3NvFp4
+                    | AttentionPrecisionPolicy::Sage2Fp8
+                    | AttentionPrecisionPolicy::CkInt8
+            )
+        {
+            dk_get_attention_workspace(&mut ws_ptr, &mut ws_cap);
+        }
+    }
+
+    let quant_min = if opts.min_tokens > 0 {
+        (opts.min_tokens as usize).max(64)
+    } else {
+        LOWBIT_ATTN_MIN_SEQ
+    };
 
     if matches!(
         eff_policy,
         AttentionPrecisionPolicy::Sage3NvFp4 | AttentionPrecisionPolicy::Sage2Fp8
-    ) && sq >= LOWBIT_ATTN_MIN_SEQ
-        && skv >= LOWBIT_ATTN_MIN_SEQ
+    ) && sq >= quant_min
+        && skv >= quant_min
         && (head_dim == 64 || head_dim == 128)
     {
-        let mut ws_ptr: *mut c_void = std::ptr::null_mut();
-        let mut ws_cap: usize = 0;
-        dk_get_attention_workspace(&mut ws_ptr, &mut ws_cap);
         if !ws_ptr.is_null() && ws_cap > 0 {
             if eff_policy == AttentionPrecisionPolicy::Sage3NvFp4
                 && dk_sage3_nvfp4_attn_fwd(
@@ -2950,7 +3717,35 @@ unsafe fn flash_attn_strided_out_dispatch(
             {
                 return Ok(());
             }
+            // On Ampere (`sm_80..sm_86`, e.g. RTX 3090 / A100) where `FP8` Tensor Cores are absent,
+            // fall back smoothly to `CkInt8` (`62.4 dB` INT8 Tensor Core attention) when non-causal!
+            if !is_causal
+                && try_run_ck_int8_chunked(
+                    q, q_stride_b, q_stride_s, k, k_stride_b, k_stride_s, v, v_stride_b,
+                    v_stride_s, out, o_stride_b, o_stride_s, ws_ptr, ws_cap, b, sq, skv, hq, hkv,
+                    head_dim, is_bf16, stream,
+                )
+            {
+                return Ok(());
+            }
         }
+    }
+
+    let ck_min = if opts.min_tokens > 0 {
+        (opts.min_tokens as usize).max(64)
+    } else {
+        128
+    };
+    if eff_policy == AttentionPrecisionPolicy::CkInt8
+        && !is_causal
+        && sq >= ck_min
+        && skv >= ck_min
+        && try_run_ck_int8_chunked(
+            q, q_stride_b, q_stride_s, k, k_stride_b, k_stride_s, v, v_stride_b, v_stride_s, out,
+            o_stride_b, o_stride_s, ws_ptr, ws_cap, b, sq, skv, hq, hkv, head_dim, is_bf16, stream,
+        )
+    {
+        return Ok(());
     }
 
     if run_exact_attn_hierarchy(
@@ -3403,6 +4198,8 @@ mod cpu_stubs {
         launch_cutlass_int8_dequant_residual(a: *const c_void, b: *const c_void, xs: *const c_void, ws: *const c_void, bias: *const c_void, rscale: *const c_void, resid: *const c_void, d: *mut c_void, m: i64, n: i64, k: i64, out_dtype_code: i32, stream: *mut c_void) -> bool;
         launch_quantize_int8_rowwise_convrot64_kernel(input: *const c_void, output: *mut c_void, scales: *mut c_void, num_rows: i64, num_cols: i64, group_size: i32, input_dtype_code: i32, stochastic: bool, act_code: i32, seed: u64, act_weight: *const c_void, act_eps: f32, stream: *mut c_void);
         launch_sol_attn(q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void, workspace: *mut c_void, batch: i32, seq_len: i32, key_len: i32, num_heads: i32, head_dim: i32, elem: i32, tau: f32, scale: f32, key_bias: *const c_void, blen: *const c_void, tail: i32, sink_start: i32, sink_end: i32, sink_q_start: i32, sink_q_end: i32, q_offset: i32, qs_b: i64, qs_t: i64, qs_h: i64, ks_b: i64, ks_t: i64, ks_h: i64, vs_b: i64, vs_t: i64, vs_h: i64, n_tok: i32, stream: *mut c_void, order: *const c_void, topk_count: i32);
+        launch_sol_attn_strided(q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void, workspace: *mut c_void, batch: i32, seq_len: i32, key_len: i32, num_heads: i32, head_dim: i32, elem: i32, tau: f32, scale: f32, key_bias: *const c_void, blen: *const c_void, tail: i32, sink_start: i32, sink_end: i32, sink_q_start: i32, sink_q_end: i32, q_offset: i32, qs_b: i64, qs_t: i64, qs_h: i64, ks_b: i64, ks_t: i64, ks_h: i64, vs_b: i64, vs_t: i64, vs_h: i64, os_b: i64, os_t: i64, os_h: i64, n_tok: i32, stream: *mut c_void, order: *const c_void, topk_count: i32);
+        launch_spark_attn_strided(q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void, workspace: *mut c_void, batch: i32, seq_len: i32, num_heads: i32, head_dim: i32, elem: i32, tau: f32, scale: f32, sink_blocks: i32, topk_count: i32, enable_reblock: i32, enable_reweight: i32, qs_b: i64, qs_t: i64, qs_h: i64, ks_b: i64, ks_t: i64, ks_h: i64, vs_b: i64, vs_t: i64, vs_h: i64, os_b: i64, os_t: i64, os_h: i64, stream: *mut c_void);
         dk_cast_f32_to_bf16(src: *const f32, dst: *mut c_void, n: i64, stream: *mut c_void);
         dk_cast_bf16_to_f32(src: *const c_void, dst: *mut f32, n: i64, stream: *mut c_void);
         dk_cast_f32_to_f16(src: *const f32, dst: *mut c_void, n: i64, stream: *mut c_void);
@@ -3576,8 +4373,10 @@ mod cpu_stubs {
     pub unsafe fn dk_cudnn_version() -> usize { 0 }
     pub unsafe fn dk_prewarm_fa_tma_ws() {}
     pub unsafe fn dk_prewarm_sage3_nvfp4() {}
+    pub unsafe fn dk_prewarm_ck_int8() {}
     pub unsafe fn dk_has_sage3_nvfp4() -> bool { false }
     pub unsafe fn dk_sage3_nvfp4_scratch_bytes(_b: i32, _sq: i32, _skv: i32, _hq: i32, _hkv: i32, _head_dim: i32, _pbm: i32) -> usize { 0 }
+    pub unsafe fn spark_attn_workspace_bytes(_batch: i32, _seq_len: i32, _num_heads: i32) -> usize { 0 }
     pub fn sol_attn_workspace_bytes(_batch: usize, _seq_len: usize, _key_len: usize, _num_heads: usize, _n_tok: usize) -> (usize, usize) {
         (0, 0)
     }
@@ -3619,6 +4418,24 @@ mod tests {
             AttentionPrecisionPolicy::from_name("hybrid_lossless").unwrap(),
             AttentionPrecisionPolicy::HybridLossless
         );
+        assert_eq!(
+            AttentionPrecisionPolicy::from_name("ck_int8").unwrap(),
+            AttentionPrecisionPolicy::CkInt8
+        );
+        assert_eq!(
+            AttentionPrecisionPolicy::from_name("sol_sparse").unwrap(),
+            AttentionPrecisionPolicy::SolSparse
+        );
+        assert_eq!(
+            AttentionPrecisionPolicy::from_name("spark_sparse").unwrap(),
+            AttentionPrecisionPolicy::SparkSparse
+        );
+        assert_eq!(
+            AttentionOptions::from_preset_name("spark_top25")
+                .unwrap()
+                .topk_permille,
+            250
+        );
         assert!(AttentionPrecisionPolicy::from_name("nonexistent_mode").is_err());
 
         {
@@ -3633,7 +4450,7 @@ mod tests {
                 let interior = current_effective_attention_policy();
                 assert!(matches!(
                     interior,
-                    AttentionPrecisionPolicy::Sage3NvFp4 | AttentionPrecisionPolicy::Sage2Fp8
+                    AttentionPrecisionPolicy::Sage3NvFp4 | AttentionPrecisionPolicy::CkInt8
                 ));
                 assert_ne!(current_effective_attention_graph_tag(), tag_boundary);
             }
@@ -3642,6 +4459,37 @@ mod tests {
                 current_effective_attention_policy(),
                 AttentionPrecisionPolicy::AutoExact
             );
+        }
+        {
+            let mut opts = AttentionOptions::from_policy(AttentionPrecisionPolicy::SparkSparse);
+            opts.fallback_policy = AttentionPrecisionPolicy::CkInt8;
+            opts.start_permille = 200;
+            opts.end_permille = 800;
+            opts.topk_permille = 250;
+            opts.dense_blocks_mask = (1u64 << 0) | (1u64 << 29);
+
+            // Step 0 of 10 (`0 permille < 200`): runs `fallback_policy` (`CkInt8`):
+            let _s0 = AttentionStepGuard::with_options(opts, 0, 10);
+            assert_eq!(
+                current_effective_attention_policy(),
+                AttentionPrecisionPolicy::CkInt8
+            );
+            let tag_s0 = current_effective_attention_graph_tag();
+
+            // Step 4 of 10 (`400 permille in [200, 800)`): runs `SparkSparse` with distinct graph tag:
+            let _s4 = AttentionStepGuard::with_options(opts, 4, 10);
+            assert_eq!(
+                current_effective_attention_policy(),
+                AttentionPrecisionPolicy::SparkSparse
+            );
+            let tag_s4_25 = current_effective_attention_graph_tag();
+            assert_ne!(tag_s0, tag_s4_25);
+
+            // Changing `topk_permille` (`250 -> 500`) produces a distinct `CUgraph` tag:
+            let mut opts50 = opts;
+            opts50.topk_permille = 500;
+            let _s4_50 = AttentionStepGuard::with_options(opts50, 4, 10);
+            assert_ne!(current_effective_attention_graph_tag(), tag_s4_25);
         }
         {
             let _g_last = AttentionStepGuard::new(AttentionPrecisionPolicy::HybridLossless, 5, 6);

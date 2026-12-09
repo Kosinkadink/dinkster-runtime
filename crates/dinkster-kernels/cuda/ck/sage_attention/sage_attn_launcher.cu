@@ -53,7 +53,8 @@ void launch_impl(int8_t *q, int8_t *k, int8_t *v, DTypeOut *o, float *q_scale,
   cudaGetDevice(&dev);
   const int dslot = dev & 15;
   cudaError_t error = cudaSuccess;
-  if (static_cast<int>(smem_max) > max_smem_set[dslot]) {
+  if (static_cast<int>(smem_max) > 49152 &&
+      static_cast<int>(smem_max) > max_smem_set[dslot]) {
     error = cudaFuncSetAttribute(
         kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(smem_max));
@@ -403,4 +404,44 @@ extern "C" void launch_sage_prepare_key_mask(
     throw std::runtime_error(std::string("sage_prepare_key_mask launch failed: ") +
                              cudaGetErrorString(error));
   }
+}
+
+extern "C" void dk_prewarm_ck_int8() {
+  static int prewarmed[16] = {0};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return;
+  const int dslot = dev & 15;
+  if (prewarmed[dslot]) return;
+  constexpr int smem_256_128 = 128 * 256 + 128 * 256 + 128 * 256;
+  constexpr int smem_256_64 = 128 * 256 * 2;
+  (void)cudaFuncSetAttribute(
+      qk_int_sv_i8_attn_kernel<
+          128, 128, 16, 128, 256, DataType::kInt8,
+          QuantGranularity::kPerThread, QuantGranularity::kPerThread, float, false,
+          nv_bfloat16, ComputeUnit::kCudaCore, MaskMode::kNone, false, true, false, false,
+          true, uint32_t>,
+      cudaFuncAttributeMaxDynamicSharedMemorySize, smem_256_128);
+  (void)cudaFuncSetAttribute(
+      qk_int_sv_i8_attn_kernel<
+          128, 64, 16, 64, 256, DataType::kInt8,
+          QuantGranularity::kPerThread, QuantGranularity::kPerThread, float, false,
+          nv_bfloat16, ComputeUnit::kCudaCore, MaskMode::kNone, false, true, false, false,
+          true, uint32_t>,
+      cudaFuncAttributeMaxDynamicSharedMemorySize, smem_256_64);
+  (void)cudaFuncSetAttribute(
+      qk_int_sv_i8_attn_kernel<
+          128, 128, 16, 128, 256, DataType::kInt8,
+          QuantGranularity::kPerThread, QuantGranularity::kPerThread, float, false,
+          half, ComputeUnit::kCudaCore, MaskMode::kNone, false, true, false, false,
+          true, uint32_t>,
+      cudaFuncAttributeMaxDynamicSharedMemorySize, smem_256_128);
+  (void)cudaFuncSetAttribute(
+      qk_int_sv_i8_attn_kernel<
+          128, 64, 16, 64, 256, DataType::kInt8,
+          QuantGranularity::kPerThread, QuantGranularity::kPerThread, float, false,
+          half, ComputeUnit::kCudaCore, MaskMode::kNone, false, true, false, false,
+          true, uint32_t>,
+      cudaFuncAttributeMaxDynamicSharedMemorySize, smem_256_64);
+  (void)cudaGetLastError();
+  prewarmed[dslot] = 1;
 }

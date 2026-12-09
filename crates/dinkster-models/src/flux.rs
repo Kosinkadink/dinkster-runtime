@@ -2683,6 +2683,8 @@ impl FluxEngine {
                         );
                     }
                     if !ran_pv {
+                        let _sink_hint =
+                            dinkster_kernels::AttentionSinkHintGuard::new(s_txt as u32);
                         flash_attn_bf16_checked(
                             joint_q_ptr as *const c_void,
                             s_tot * d,
@@ -3185,6 +3187,8 @@ impl FluxEngine {
                         );
                     }
                     if !ran_pv {
+                        let _sink_hint =
+                            dinkster_kernels::AttentionSinkHintGuard::new(s_txt as u32);
                         flash_attn_bf16_strided_out_checked(
                             ss_q_ptr,
                             ss_q_b_stride,

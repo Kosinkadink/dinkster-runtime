@@ -2449,6 +2449,13 @@ impl NextDiTEngine {
             } else {
                 None
             };
+            let _sink_hint = dinkster_kernels::AttentionSinkHintGuard::new(
+                if blk.stage == NextDiTStageKind::JointLayer {
+                    s_cap_pad as u32
+                } else {
+                    0
+                },
+            );
             Self::exec_block(
                 be,
                 blk,

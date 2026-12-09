@@ -1,0 +1,41 @@
+{
+  "device_name": "NVIDIA GeForce RTX 3090",
+  "cc": "sm_86",
+  "wddm_initial": {
+    "local_budget_bytes": 24706469888,
+    "local_usage_bytes": 0,
+    "nonlocal_usage_bytes": 0
+  },
+  "kernel_bench_minimax_h3_14k": {
+    "shape": "MiniMax_H3_14k",
+    "s": 13960,
+    "h": 42,
+    "d": 128,
+    "policies": {
+      "auto_exact": {"ms": 58.721, "tflops_equiv": 71.4, "speedup_vs_auto_exact": 1.0, "psnr_db": 99.0, "cosine": 1.0},
+      "builtin_fa2_bf16": {"ms": 58.567, "tflops_equiv": 71.6, "speedup_vs_auto_exact": 1.003, "psnr_db": 99.0, "cosine": 1.0},
+      "ck_int8": {"ms": 26.139, "tflops_equiv": 160.3, "speedup_vs_auto_exact": 2.25, "psnr_db": 59.13, "cosine": 0.99998},
+      "sage2_fp8": {"ms": 26.164, "tflops_equiv": 160.2, "speedup_vs_auto_exact": 2.24, "psnr_db": 59.13, "cosine": 0.99998},
+      "sol_top25": {"ms": 28.757, "tflops_equiv": 145.7, "speedup_vs_auto_exact": 2.04, "psnr_db": 59.14, "cosine": 0.99998},
+      "spark_top50": {"ms": 18.910, "tflops_equiv": 221.6, "speedup_vs_auto_exact": 3.11, "psnr_db": 59.47, "cosine": 0.999982},
+      "spark_top25": {"ms": 12.741, "tflops_equiv": 328.9, "speedup_vs_auto_exact": 4.61, "psnr_db": 59.20, "cosine": 0.99998},
+      "spark_top12": {"ms": 9.466, "tflops_equiv": 442.7, "speedup_vs_auto_exact": 6.20, "psnr_db": 59.05, "cosine": 0.99998}
+    }
+  },
+  "e2e_z_image_bf16_1024": {
+    "cold_wall_ms": 5984.6,
+    "vmm_full_bytes": 13565779968,
+    "wddm_mode": "windows_d3dkmt",
+    "local_budget_gib": 23.01,
+    "daemon_spill_bytes": 0,
+    "workflows": {
+      "auto_exact": {"exec_ms": 3322.3, "engine_cache_hit": true, "vmm_delta_bytes": 0, "cosine": 1.0, "max_abs": 0.0},
+      "ck_int8": {"exec_ms": 3089.7, "engine_cache_hit": true, "vmm_delta_bytes": 0, "cosine": 0.998848, "max_abs": 1.467187},
+      "sage2_fp8": {"exec_ms": 3093.2, "engine_cache_hit": true, "vmm_delta_bytes": 0, "cosine": 0.998848, "max_abs": 1.467187},
+      "hybrid_lossless": {"exec_ms": 3227.5, "engine_cache_hit": true, "vmm_delta_bytes": 0, "cosine": 0.999968, "max_abs": 0.186914},
+      "spark_custom_node": {"exec_ms": 3095.6, "engine_cache_hit": true, "vmm_delta_bytes": 0, "cosine": 0.998013, "max_abs": 1.606421},
+      "auto_exact_recheck": {"exec_ms": 3361.0, "engine_cache_hit": true, "vmm_delta_bytes": 0, "cosine": 1.0, "max_abs": 0.0}
+    },
+    "note": "Kernel suite via dinkster_ffi.dll and Z-Image BF16 zero-spill WDDM + 6 interleaved workflows verified on RTX 3090 (sm_86); Windows 11 Smart App Control (WinError 4551) blocked recompiled unsigned dinkster-cli.exe on final NVML-theft rerun."
+  }
+}

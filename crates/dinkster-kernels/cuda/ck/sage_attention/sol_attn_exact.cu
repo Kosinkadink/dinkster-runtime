@@ -68,6 +68,7 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
     const int8_t* __restrict__ vRow,          // [B*H,Tp,D] int8, row-major (token tiles)
     const uint32_t* __restrict__ tok_idx, const int32_t* __restrict__ tok_cnt, int n_tok,
     TOut* __restrict__ out,
+    int64_t os_b, int64_t os_t, int64_t os_h,
     int T, int Tp, int H, int NTB, float scale_log2,
     const int32_t* __restrict__ ord,   // ORDERED: [B*H, T] row order of the carriers (output goes back through it)
     const int32_t* __restrict__ q_ord, // ORDERED: ord when the q carriers were left in source row order, else null
@@ -89,6 +90,7 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
     const int q_block = blockIdx.x, bh = blockIdx.y;
     const int batch = bh / H, head = bh % H;
     const int64_t bh_base = (int64_t)batch * T * H * HD + (int64_t)head * HD;
+    const int64_t out_bh_base = (int64_t)batch * os_b + (int64_t)head * os_h;
     const int64_t bh_s    = (int64_t)batch * T * H + head;
     const int64_t vT_base = (int64_t)bh * HD * Tp;
     const int64_t vsc_base = (int64_t)bh * HD;
@@ -306,7 +308,8 @@ __global__ void SOL_EXACT_BOUNDS sol_exact_kernel(
         const int r = q_row0 + rr * 8;
         if (r >= T) continue;
         const float inv = rr ? inv1 : inv0;
-        TOut* orow = out + bh_base + (int64_t)(ORDERED ? ord[(int64_t)bh * T + r] : r) * H * HD;
+        const int out_r = ORDERED ? ord[(int64_t)bh * T + r] : r;
+        TOut* orow = out + out_bh_base + (int64_t)out_r * os_t;
         #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
             const int c = nt * 8 + qd * 2;
@@ -325,6 +328,7 @@ void launch_sol_exact(
     const void* blk_idx, const void* blk_cnt,
     const void* o_part, const void* m_part, const void* l_part,
     const void* vRow, const void* tok_idx, const void* tok_cnt, int n_tok, void* out,
+    int64_t os_b, int64_t os_t, int64_t os_h,
     int B, int T, int Tp, int H, int NQ, int NTB,
     float scale_log2, int elem, cudaStream_t stream, const void* ord, const void* q_ord,
     const void* sum_k, const void* sum_sb, const void* sum_vT, const void* sum_bits, int NPAD)
@@ -337,7 +341,8 @@ void launch_sol_exact(
         (const uint16_t*)blk_idx, (const int32_t*)blk_cnt,                             \
         (const __nv_bfloat16*)o_part, (const float*)m_part, (const float*)l_part,     \
         (const int8_t*)vRow, (const uint32_t*)tok_idx, (const int32_t*)tok_cnt, n_tok, \
-        (TOut*)out, T, Tp, H, NTB, scale_log2, (const int32_t*)ord, (const int32_t*)q_ord, \
+        (TOut*)out, os_b, os_t, os_h, T, Tp, H, NTB, scale_log2,                       \
+        (const int32_t*)ord, (const int32_t*)q_ord,                                    \
         (const int8_t*)sum_k, (const float2*)sum_sb, (const int8_t*)sum_vT,            \
         (const uint32_t*)sum_bits, NPAD)
     if (ord) {

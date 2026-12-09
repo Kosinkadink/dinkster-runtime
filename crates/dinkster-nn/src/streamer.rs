@@ -1065,6 +1065,7 @@ impl BlockStreamer {
         F: FnMut(usize, *const c_void, &CudaBackend) -> Result<()>,
     {
         backend.check_cancelled()?;
+        let _blk_guard = crate::AttentionBlockGuard::new(block_idx);
         if let Some(b_idx) = bucket_idx {
             if let Some(g) = &graph_buckets[b_idx].graphs[block_idx] {
                 backend.launch_graph(g)?;
@@ -1193,6 +1194,7 @@ impl BlockStreamer {
                         self.backend.begin_graph_capture()?;
                         let mut run_res = Ok(());
                         for i in c0..c1 {
+                            let _blk_guard = crate::AttentionBlockGuard::new(i);
                             let ptr = self.resident_storage.block_ptr(i);
                             if let Err(e) = run_block(i, ptr, &self.backend) {
                                 run_res = Err(e);

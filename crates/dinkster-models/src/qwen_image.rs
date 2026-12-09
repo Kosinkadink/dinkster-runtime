@@ -1635,6 +1635,7 @@ impl QwenImageEngine {
                 );
             }
             if !ran_pv {
+                let _sink_hint = dinkster_kernels::AttentionSinkHintGuard::new(s_txt as u32);
                 flash_attn_bf16_checked(
                     joint_q_ptr as *const c_void,
                     s_tot * d,

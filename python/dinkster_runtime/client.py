@@ -674,6 +674,7 @@ class DinksterDaemonClient:
         control_slots: list[dict[str, Any]] | None = None,
         window_layers: list[dict[str, Any]] | None = None,
         attention_policy: str | None = None,
+        attention_options: dict[str, Any] | str | None = None,
         zero_copy_cuda_ipc: bool = True,
         ipc_output: Any | None = None,
         out_channels: int | None = None,
@@ -696,6 +697,8 @@ class DinksterDaemonClient:
             hdr["window_layers"] = window_layers
         if attention_policy is not None:
             hdr["attention_policy"] = str(attention_policy)
+        if attention_options is not None:
+            hdr["attention_options"] = attention_options
 
         def _wrap(name: str, val: Any) -> WireTensor:
             if isinstance(val, WireTensor):
@@ -782,6 +785,7 @@ class DinksterDaemonClient:
         control_slots: list[dict[str, Any]] | None = None,
         window_layers: list[dict[str, Any]] | None = None,
         attention_policy: str | None = None,
+        attention_options: dict[str, Any] | str | None = None,
         request_id: str | None = None,
         stream_progress: bool = False,
         on_progress: Any | None = None,
@@ -828,6 +832,8 @@ class DinksterDaemonClient:
             hdr["window_layers"] = window_layers
         if attention_policy is not None:
             hdr["attention_policy"] = str(attention_policy)
+        if attention_options is not None:
+            hdr["attention_options"] = attention_options
 
         def _wrap(name: str, val: Any) -> WireTensor:
             if isinstance(val, WireTensor):
