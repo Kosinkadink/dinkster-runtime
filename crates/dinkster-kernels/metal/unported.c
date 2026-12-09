@@ -24,10 +24,7 @@ static void dk_unported(const char* name) {
 
 DK_UNPORTED_FALSE(dk_has_cute_fa2)
 DK_UNPORTED_FALSE(dk_fa2_splitkv_decode)
-DK_UNPORTED_FALSE(dk_nvfp4_gemm)
-DK_UNPORTED_FALSE(dk_w4a8_mma_gemm)
 DK_UNPORTED_FALSE(dk_fp8_pvskip_attn_bf16)
-DK_UNPORTED_FALSE(dk_nvfp4_w4a16_mma_gemm)
 DK_UNPORTED_FALSE(dk_implicit_gemm_conv3d_causal_bf16)
 DK_UNPORTED_FALSE(dk_implicit_gemm_conv2d_nhwc_bf16)
 DK_UNPORTED_FALSE(dk_has_cudnn_sdpa)
