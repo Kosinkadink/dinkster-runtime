@@ -99,6 +99,12 @@ pub trait ComputeBackend: Send + Sync {
     fn hardware_used_delta_bytes(&self) -> usize;
     fn reset_peak_stats(&self);
     fn sync_all(&self) -> Result<()>;
+
+    /// Largest single device allocation the backend can map at one contiguous address range.
+    /// Callers that pack many blocks into one allocation split it at this size.
+    fn max_single_alloc_bytes(&self) -> usize {
+        usize::MAX
+    }
 }
 
 /// Windows / WSL2 WDDM kernel-mode (`D3DKMT`) Local vs NonLocal (Shared GPU Memory) pressure telemetry.

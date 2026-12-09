@@ -9,11 +9,48 @@ enum ResidentStorage {
         stride: usize,
         extra: Vec<VmmAllocation>,
     },
+    /// Resident blocks packed tightly into consecutive chunks, each no larger than the backend's
+    /// `max_single_alloc_bytes()`; `locs[i]` is block `i`'s `(chunk, byte offset)`.
     VarArena {
-        arena: Option<VmmAllocation>,
-        offsets: Vec<usize>,
+        arenas: Vec<VmmAllocation>,
+        locs: Vec<(usize, usize)>,
     },
     Blocks(Vec<VmmAllocation>),
+}
+
+/// Splits blocks of sizes `aligned_caps` into consecutive chunks of whole blocks, each at most
+/// `limit` bytes unless a single block is larger. Returns each chunk's size and each block's
+/// `(chunk, byte offset)`.
+fn plan_arena_chunks(aligned_caps: &[usize], limit: usize) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let mut chunks: Vec<usize> = Vec::new();
+    let mut locs = Vec::with_capacity(aligned_caps.len());
+    for &cap in aligned_caps {
+        let n = chunks.len();
+        match chunks.last_mut() {
+            Some(last) if *last + cap <= limit => {
+                locs.push((n - 1, *last));
+                *last += cap;
+            }
+            _ => {
+                locs.push((n, 0));
+                chunks.push(cap);
+            }
+        }
+    }
+    (chunks, locs)
+}
+
+/// Allocates the resident chunks for blocks of sizes `aligned_caps`.
+fn alloc_var_arena(
+    backend: &Arc<CudaBackend>,
+    aligned_caps: &[usize],
+) -> Result<(Vec<VmmAllocation>, Vec<(usize, usize)>)> {
+    let (chunks, locs) = plan_arena_chunks(aligned_caps, backend.max_single_alloc_bytes());
+    let arenas = chunks
+        .iter()
+        .map(|&bytes| VmmAllocation::alloc(backend, bytes))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((arenas, locs))
 }
 
 impl ResidentStorage {
@@ -32,8 +69,9 @@ impl ResidentStorage {
                     extra[i - *arena_count].as_ptr()
                 }
             }
-            ResidentStorage::VarArena { arena, offsets } => {
-                arena.as_ref().unwrap().ptr_offset(offsets[i]) as *const c_void
+            ResidentStorage::VarArena { arenas, locs } => {
+                let (c, off) = locs[i];
+                arenas[c].ptr_offset(off) as *const c_void
             }
             ResidentStorage::Blocks(v) => v[i].as_ptr(),
         }
@@ -200,21 +238,11 @@ impl BlockStreamer {
             PinnedHostBuffer::alloc(max_raw_cap)?,
         ];
 
-        let mut offsets = Vec::with_capacity(num_resident);
-        let mut arena_bytes = 0usize;
-        for &ac in &aligned_caps[..num_resident] {
-            offsets.push(arena_bytes);
-            arena_bytes += ac;
-        }
-
         let dma_stream = backend.dma_stream();
         let mut specs = Vec::with_capacity(num_blocks);
-        // Single contiguous VMM arena for all `num_resident` blocks (1 cuMemCreate/cuMemMap/cuMemUnmap instead of 56)
-        let arena = if num_resident > 0 {
-            Some(VmmAllocation::alloc(backend, arena_bytes)?)
-        } else {
-            None
-        };
+        // Resident blocks share as few VMM allocations as the backend allows (one on CUDA: 1
+        // cuMemCreate/cuMemMap/cuMemUnmap instead of 56).
+        let (arenas, locs) = alloc_var_arena(backend, &aligned_caps[..num_resident])?;
 
         for idx in 0..num_resident {
             let p = idx % 2;
@@ -227,10 +255,8 @@ impl BlockStreamer {
                 let sp = pack_into_pinned(idx, &mut sw)?;
                 (sp, sw.len())
             };
-            arena
-                .as_ref()
-                .unwrap()
-                .copy_from_host_async(offsets[idx], &ping_pong[p].as_slice()[..written_len], dma_stream)?;
+            let (c, off) = locs[idx];
+            arenas[c].copy_from_host_async(off, &ping_pong[p].as_slice()[..written_len], dma_stream)?;
             dma_done[p].record(dma_stream)?;
             specs.push(sp);
         }
@@ -298,7 +324,7 @@ impl BlockStreamer {
                         backend: Arc::clone(backend),
                         num_blocks,
                         num_resident,
-                        resident_storage: ResidentStorage::VarArena { arena, offsets },
+                        resident_storage: ResidentStorage::VarArena { arenas, locs },
                         stream_slots,
                         host_slots,
                         offloaded_pinned,
@@ -340,7 +366,7 @@ impl BlockStreamer {
                 backend: Arc::clone(backend),
                 num_blocks,
                 num_resident,
-                resident_storage: ResidentStorage::VarArena { arena, offsets },
+                resident_storage: ResidentStorage::VarArena { arenas, locs },
                 stream_slots,
                 host_slots,
                 offloaded_pinned,
@@ -591,9 +617,7 @@ impl BlockStreamer {
                 arena.as_ref().map(|a| a.mapped_bytes()).unwrap_or(0)
                     + extra.iter().map(|v| v.mapped_bytes()).sum::<usize>()
             }
-            ResidentStorage::VarArena { arena, .. } => {
-                arena.as_ref().map(|a| a.mapped_bytes()).unwrap_or(0)
-            }
+            ResidentStorage::VarArena { arenas, .. } => arenas.iter().map(|a| a.mapped_bytes()).sum(),
             ResidentStorage::Blocks(v) => v.iter().map(|b| b.mapped_bytes()).sum(),
         };
         let slot_bytes: usize = self.stream_slots.iter().map(|s| s.mapped_bytes()).sum();
@@ -656,14 +680,13 @@ impl BlockStreamer {
                         extra[i - *arena_count].len_bytes()
                     }
                 }
-                ResidentStorage::VarArena { arena, offsets } => {
-                    let tot = arena.as_ref().map(|a| a.len_bytes()).unwrap_or(0);
-                    let end = if i + 1 < offsets.len() {
-                        offsets[i + 1]
-                    } else {
-                        tot
+                ResidentStorage::VarArena { arenas, locs } => {
+                    let (c, off) = locs[i];
+                    let end = match locs.get(i + 1) {
+                        Some(&(next_c, next_off)) if next_c == c => next_off,
+                        _ => arenas[c].len_bytes(),
                     };
-                    end.saturating_sub(offsets[i])
+                    end.saturating_sub(off)
                 }
             };
             lens.push(l);
@@ -781,8 +804,9 @@ impl BlockStreamer {
                         pbuf.copy_from_vmm(dst_off, len, &extra[i - *arena_count], 0, dma_stream)?;
                     }
                 }
-                ResidentStorage::VarArena { arena, offsets } => {
-                    pbuf.copy_from_vmm(dst_off, len, arena.as_ref().unwrap(), offsets[i], dma_stream)?;
+                ResidentStorage::VarArena { arenas, locs } => {
+                    let (c, off) = locs[i];
+                    pbuf.copy_from_vmm(dst_off, len, &arenas[c], off, dma_stream)?;
                 }
             }
         }
@@ -859,23 +883,14 @@ impl BlockStreamer {
             stream_slots.push(VmmAllocation::alloc(&self.backend, slot_aligned)?);
         }
 
-        let mut offsets = Vec::with_capacity(new_res);
-        let mut arena_bytes = 0usize;
-        for &ac in &aligned_caps[..new_res] {
-            offsets.push(arena_bytes);
-            arena_bytes += ac;
-        }
-        let arena = if new_res > 0 {
-            Some(VmmAllocation::alloc(&self.backend, arena_bytes)?)
-        } else {
-            None
-        };
+        let (arenas, locs) = alloc_var_arena(&self.backend, &aligned_caps[..new_res])?;
 
         let dma_stream = self.backend.dma_stream();
-        if let Some(ar) = &arena {
+        if !arenas.is_empty() {
             for i in 0..new_res {
                 let (off_i, len_i) = all_spans[i];
-                pbuf.copy_to_vmm(off_i, len_i, ar, offsets[i], dma_stream)?;
+                let (c, off) = locs[i];
+                pbuf.copy_to_vmm(off_i, len_i, &arenas[c], off, dma_stream)?;
             }
             self.backend.sync_dma()?;
         }
@@ -895,7 +910,7 @@ impl BlockStreamer {
         *is_parked = false;
         self.residency_epoch = self.residency_epoch.wrapping_add(1);
         self.num_resident = new_res;
-        self.resident_storage = ResidentStorage::VarArena { arena, offsets };
+        self.resident_storage = ResidentStorage::VarArena { arenas, locs };
         self.stream_slots = stream_slots;
         self.host_slots = if need_host_slots {
             Some([
@@ -1517,5 +1532,32 @@ impl BlockStreamer {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_arena_chunks;
+
+    /// A backend that maps at most 6 bytes at once gets several chunks of whole blocks, packed in
+    /// order without overlap, and the same resident total as one unlimited arena; a block larger
+    /// than the limit gets a chunk of its own.
+    #[test]
+    fn resident_arena_splits_into_whole_block_chunks_under_the_backend_limit() {
+        let caps = [3usize, 2, 4, 1, 5, 8, 1];
+        let (chunks, locs) = plan_arena_chunks(&caps, 6);
+        assert_eq!(chunks, vec![5, 5, 5, 8, 1]);
+        assert_eq!(
+            locs,
+            vec![(0, 0), (0, 3), (1, 0), (1, 4), (2, 0), (3, 0), (4, 0)]
+        );
+        assert_eq!(chunks.iter().sum::<usize>(), caps.iter().sum::<usize>());
+        for (i, &(c, off)) in locs.iter().enumerate() {
+            assert!(off + caps[i] <= chunks[c], "block {i} overruns chunk {c}");
+        }
+
+        let (one, one_locs) = plan_arena_chunks(&caps, usize::MAX);
+        assert_eq!(one, vec![caps.iter().sum::<usize>()]);
+        assert_eq!(one_locs[4], (0, 10));
     }
 }
