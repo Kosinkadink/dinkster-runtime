@@ -1,9 +1,11 @@
 //! Host RAM telemetry, the process-wide pinned-memory quota, unified-memory headroom, and
 //! anonymous huge-page host buffers used by the HIP backend.
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 /// Bytes of page-locked host memory currently held through HIP (`hipHostMalloc` + `hipHostRegister`).
 pub static PINNED_HOST_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -20,6 +22,23 @@ pub fn pinned_sub(bytes: usize) {
         PINNED_HOST_BYTES.compare_exchange_weak(prev, prev.saturating_sub(bytes), Ordering::Relaxed, Ordering::Relaxed)
     {
         prev = cur;
+    }
+}
+
+/// Sizes of mapped portable buffers by host address. Their owners free them through the unsized
+/// `dk_host_free_pinned`, so the size needed to release their pinned accounting is kept here.
+static MAPPED_PORTABLE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+pub fn mapped_portable_add(ptr: *mut c_void, bytes: usize) {
+    MAPPED_PORTABLE.lock().unwrap_or_else(|e| e.into_inner()).insert(ptr as usize, bytes);
+    pinned_add(bytes);
+}
+
+/// Releases the pinned accounting of a mapped portable buffer; other pointers are ignored.
+pub fn mapped_portable_remove(ptr: *mut c_void) {
+    let removed = MAPPED_PORTABLE.lock().unwrap_or_else(|e| e.into_inner()).remove(&(ptr as usize));
+    if let Some(bytes) = removed {
+        pinned_sub(bytes);
     }
 }
 

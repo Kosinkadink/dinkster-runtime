@@ -699,6 +699,11 @@ pub unsafe fn dk_ipc_alloc_exportable(
     }
     bind(a, c);
     let aligned = (req_bytes.max(256) + 4095) & !4095usize;
+    let mut pre_nonlocal = c.nonlocal_baseline;
+    let admit = c.admit_physical(a, aligned, &mut pre_nonlocal);
+    if admit != 0 {
+        return admit;
+    }
     if !c.charge(aligned) {
         return -100;
     }
@@ -760,6 +765,7 @@ pub unsafe fn dk_host_alloc_mapped_portable(
         (a.host_free)(hp);
         return -2;
     }
+    host::mapped_portable_add(hp, req);
     *out_host_ptr = hp;
     *out_dev_ptr = dp;
     0
@@ -806,7 +812,9 @@ pub unsafe fn dk_cuda_wddm_pressure(
                 let used = c.lock().allocated;
                 (used + c.unified_safe_avail(), used, 0)
             } else {
-                (c.lock().budget, c.hardware_used_delta(), 0)
+                // Read the budget first: hardware_used_delta() takes the same lock without sysfs.
+                let budget = c.lock().budget;
+                (budget, c.hardware_used_delta(), 0)
             }
         }
     };
@@ -1053,6 +1061,8 @@ pub unsafe fn dk_host_free_pinned(ptr: *mut c_void) {
         return crate::cpu_stubs::dk_host_free_pinned(ptr);
     };
     if !ptr.is_null() {
+        // Forget the address before freeing it, so a reuse by another thread keeps its entry.
+        host::mapped_portable_remove(ptr);
         (a.host_free)(ptr);
     }
 }

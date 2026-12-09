@@ -1,5 +1,5 @@
 use super::*;
-use crate::{GpuEvent, PinnedHostBuffer, VmmAllocation};
+use crate::{CudaIpcExportAllocation, GpuEvent, PinnedHostBuffer, VmmAllocation};
 
 #[test]
 fn test_missing_hip_runtime_is_a_clean_error() {
@@ -96,6 +96,10 @@ fn test_vram_governance_demotes_under_external_pressure_and_repromotes() {
     assert!(
         VmmAllocation::alloc(&be, BLOCK).is_err(),
         "admission must refuse new blocks while free VRAM is below the headroom"
+    );
+    assert!(
+        CudaIpcExportAllocation::alloc(&be, BLOCK).is_err(),
+        "exportable allocations pass the same physical admission"
     );
 
     // Demote tail blocks to pinned host memory until the deficit clears.
