@@ -105,21 +105,6 @@ int cutlass_int8_selected_config(int64_t m, int64_t n, int64_t k) {
     return 0;
 }
 
-// SOL attention needs no planned workspace on Metal: report (stage, total) = (0, 0).
-int sol_attn_plan(int batch, int seq_len, int key_len, int num_heads, int n_tok, int64_t* out, int cap) {
-    (void)batch;
-    (void)seq_len;
-    (void)key_len;
-    (void)num_heads;
-    (void)n_tok;
-    if (out == NULL || cap < 2) {
-        return -1;
-    }
-    out[0] = 0;
-    out[1] = 0;
-    return 2;
-}
-
 void dk_prewarm_ck_int8(void) {}
 void dk_prewarm_cudnn_sdpa(void) {}
 void dk_prewarm_fa_tma_ws(void) {}
