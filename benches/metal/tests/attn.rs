@@ -1291,12 +1291,15 @@ fn gqa_decode_fallback_appends_and_attends() {
     let Some(gpu) = Gpu::open() else { return };
     let mut rng = Rng::new(81);
     let (hq, hkv, max_kv) = (8usize, 2usize, 64usize);
-    // (head_dim, cache_pos, append k_new / v_new); cache_pos 100 clamps to the last row.
+    // (head_dim, cache_pos, append k_new / v_new); cache_pos 100 clamps to the last row. Head dims
+    // past 256 check that every dimension reaches the score and the output row.
     for &(hd, pos, append) in &[
         (72usize, 37i32, true),
         (128, 21, false),
         (200, 100, true),
         (64, 0, true),
+        (300, 50, true),
+        (512, 9, false),
     ] {
         let kv_width = hkv * hd;
         let q = rng.vec_bf16(hq * hd, 2.0);
