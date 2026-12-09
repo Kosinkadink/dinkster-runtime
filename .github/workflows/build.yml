@@ -116,7 +116,7 @@ jobs:
           } else {
             $cudaInstaller = "$env:TEMP\cuda_13.exe"
             Invoke-WebRequest -Uri "https://developer.download.nvidia.com/compute/cuda/13.0.0/network_installers/cuda_13.0.0_windows_network.exe" -OutFile $cudaInstaller
-            $proc = Start-Process -FilePath $cudaInstaller -ArgumentList "-s -n nvcc_13.0 crt_13.0 nvvm_13.0 cudart_13.0 cublas_dev_13.0 nvtx_13.0 visual_studio_integration_13.0" -Wait -PassThru
+            $proc = Start-Process -FilePath $cudaInstaller -ArgumentList "-s -n nvcc_13.0 crt_13.0 nvvm_13.0 cudart_13.0 cublas_13.0 cublas_dev_13.0 nvtx_13.0 visual_studio_integration_13.0" -Wait -PassThru
             if ($proc.ExitCode -notin @(0, 3010)) {
               throw "CUDA 13.0 silent installer failed with exit code $($proc.ExitCode)"
             }
@@ -126,6 +126,7 @@ jobs:
             }
             $env:CUDA_PATH = $cudaRoot
             $env:CUDA_HOME = $cudaRoot
+            $env:PATH = "$cudaRoot\bin\x64;$cudaRoot\bin;$env:PATH"
             $env:DK_CUDA_OBJ_CACHE_DIR = Join-Path $PWD ".cuda-obj-cache\windows-x64"
             git clone --depth 1 --branch v4.2.1 https://github.com/NVIDIA/cutlass.git C:\cutlass
             $env:CUTLASS_INCLUDE_DIR = "C:\cutlass\include"
