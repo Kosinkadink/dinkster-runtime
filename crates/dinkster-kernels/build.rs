@@ -1039,8 +1039,13 @@ fn main() {
             cuda_root.join("lib/x64")
         };
         println!("cargo:rustc-link-search=native={}", cuda_lib.display());
-        println!("cargo:rustc-link-lib=dylib=cuda");
-        println!("cargo:rustc-link-lib=dylib=cudart");
+        if cuda_lib.join("cudart_static.lib").exists() {
+            println!("cargo:rustc-link-lib=static=cudart_static");
+        } else {
+            println!("cargo:rustc-link-lib=dylib=cudart");
+        }
+        println!("cargo:rustc-link-lib=dylib=advapi32");
+        println!("cargo:rustc-link-lib=dylib=user32");
     } else {
         let cuda_lib = if target_arch == "aarch64"
             && !cuda_root.join("lib64").exists()
