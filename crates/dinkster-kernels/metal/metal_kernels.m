@@ -353,6 +353,7 @@ typedef struct {
     int32_t has_bias;
     int32_t has_residual;
     float rms_eps;
+    int32_t vec;
 } DkGemvParams;
 
 // Largest K whose BF16 activation the group stages in threadgroup memory (32 KiB on every Apple GPU).
@@ -365,7 +366,10 @@ static void dk_k_gemv(DkWeightLayout w, const void* x, const void* rms_w, float 
         return;
     }
     const int staged = w.k <= DK_GEMV_STAGE_MAX_K;
-    DkGemvParams p = {w, n, act_mode, staged, rms_w != NULL, bias != NULL, residual != NULL, rms_eps};
+    // Device pointers are buffer contents addresses, so host alignment is device alignment.
+    const int64_t vec_elems = w.format == DK_W_BF16 ? 8 : 16;
+    const int vec = staged && w.format != DK_W_GGUF && w.k % vec_elems == 0 && ((uintptr_t)weight & 15) == 0;
+    DkGemvParams p = {w, n, act_mode, staged, rms_w != NULL, bias != NULL, residual != NULL, rms_eps, vec};
     const void* ptrs[7] = {x, rms_w, weight, scale, bias, residual, out};
     dk_k_launch("dk_gemv_fused_bf16", stream, ptrs, 7, &p, sizeof(p), MTLSizeMake((NSUInteger)((n + 7) / 8), 1, 1),
                 MTLSizeMake(256, 1, 1), staged ? (NSUInteger)w.k * 2 : 16);

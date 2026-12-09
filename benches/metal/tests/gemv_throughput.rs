@@ -6,9 +6,12 @@ use std::ptr::null;
 use std::time::Instant;
 
 fn time<F: Fn()>(gpu: &Gpu, f: F) -> f64 {
-    f();
+    // Warm up long enough for the GPU to leave its low clock state.
+    for _ in 0..200 {
+        f();
+    }
     gpu.sync();
-    let iters = 50;
+    let iters = 200;
     let t = Instant::now();
     for _ in 0..iters {
         f();

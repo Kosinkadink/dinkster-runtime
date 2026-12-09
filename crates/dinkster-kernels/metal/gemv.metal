@@ -16,6 +16,7 @@ struct GemvParams {
     int has_bias;
     int has_residual;
     float rms_eps;
+    int vec; // BF16 / FP8 / MXFP8 only: staged, K a multiple of the 16-byte vector, weight 16-byte aligned
 };
 
 inline float gemv_act(device const ushort* x, device const ushort* rms_w, constant GemvParams& p, float rstd, int c) {
@@ -33,6 +34,92 @@ inline float gemv_act(device const ushort* x, device const ushort* rms_w, consta
         return bf16_to_f(f_to_bf16(gelu_tanh_f(bf16_to_f(x[c]))));
     default:
         return bf16_to_f(x[c]);
+    }
+}
+
+inline float gemv_x(device const ushort* x, device const ushort* rms_w, constant GemvParams& p, float rstd,
+                    threadgroup const ushort* sx, int c) {
+    return p.staged != 0 ? bf16_to_f(sx[c]) : gemv_act(x, rms_w, p, rstd, c);
+}
+
+// Dot of two BF16 pairs packed in 32-bit words.
+inline float bf16x2_dot(uint a, uint b) {
+    return fma(as_type<float>(a << 16), as_type<float>(b << 16),
+               as_type<float>(a & 0xffff0000u) * as_type<float>(b & 0xffff0000u));
+}
+
+// The low two E4M3 bytes of `w` as FP16 bit patterns: shifted into FP16 position each is exact
+// up to a 2^8 exponent bias difference, subnormals included.
+inline float2 fp8x2_lo(uint w) {
+    const uint h = ((w & 0x80u) << 8) | ((w & 0x7fu) << 7) | ((w & 0x8000u) << 16) | ((w & 0x7f00u) << 15);
+    return float2(as_type<half2>(h)) * 256.0f;
+}
+
+// Dot of four FP8 bytes with four BF16 values packed in two words. The FP16 trick has no NaN, so
+// a word holding a NaN code (0x7f / 0xff) takes the exact decoder.
+inline float fp8x4_dot(uint w, uint x01, uint x23) {
+    const uint nz = (w & 0x7f7f7f7fu) ^ 0x7f7f7f7fu;
+    float2 w01;
+    float2 w23;
+    if (((nz - 0x01010101u) & ~nz & 0x80808080u) != 0u) {
+        w01 = float2(fp8e4m3_to_f(uchar(w)), fp8e4m3_to_f(uchar(w >> 8)));
+        w23 = float2(fp8e4m3_to_f(uchar(w >> 16)), fp8e4m3_to_f(uchar(w >> 24)));
+    } else {
+        w01 = fp8x2_lo(w);
+        w23 = fp8x2_lo(w >> 16);
+    }
+    return fma(w01.x, as_type<float>(x01 << 16),
+               fma(w01.y, as_type<float>(x01 & 0xffff0000u),
+                   fma(w23.x, as_type<float>(x23 << 16), w23.y * as_type<float>(x23 & 0xffff0000u))));
+}
+
+// GGUF row dot for block type T with EB elements per block: the simdgroup walks the row's
+// blocks and lane l takes element l of every 32-element chunk, so `gguf_value` specializes on
+// a compile-time type and the block index needs no division.
+template <uint T, int EB>
+inline float gguf_row_dot_t(device const uchar* w, device const ushort* x, device const ushort* rms_w,
+                            constant GemvParams& p, float rstd, threadgroup const ushort* sx, int row, int sl) {
+    const int nb = int(p.w.k) / EB;
+    device const uchar* blk = w + long(row) * nb * p.w.blk_bytes;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b, blk += p.w.blk_bytes) {
+        for (int o = 0; o < EB / 32; ++o) {
+            const int e = o * 32 + sl;
+            acc = fma(gguf_value(blk, T, e), gemv_x(x, rms_w, p, rstd, sx, b * EB + e), acc);
+        }
+    }
+    return acc;
+}
+
+inline float gguf_row_dot(device const uchar* w, device const ushort* x, device const ushort* rms_w,
+                          constant GemvParams& p, float rstd, threadgroup const ushort* sx, int row, int sl) {
+    switch (p.w.ggml_type) {
+    case 8u:
+        return gguf_row_dot_t<8u, 32>(w, x, rms_w, p, rstd, sx, row, sl);
+    case 2u:
+        return gguf_row_dot_t<2u, 32>(w, x, rms_w, p, rstd, sx, row, sl);
+    case 3u:
+        return gguf_row_dot_t<3u, 32>(w, x, rms_w, p, rstd, sx, row, sl);
+    case 6u:
+        return gguf_row_dot_t<6u, 32>(w, x, rms_w, p, rstd, sx, row, sl);
+    case 7u:
+        return gguf_row_dot_t<7u, 32>(w, x, rms_w, p, rstd, sx, row, sl);
+    case 20u:
+        return gguf_row_dot_t<20u, 32>(w, x, rms_w, p, rstd, sx, row, sl);
+    case 10u:
+        return gguf_row_dot_t<10u, 256>(w, x, rms_w, p, rstd, sx, row, sl);
+    case 11u:
+        return gguf_row_dot_t<11u, 256>(w, x, rms_w, p, rstd, sx, row, sl);
+    case 12u:
+        return gguf_row_dot_t<12u, 256>(w, x, rms_w, p, rstd, sx, row, sl);
+    case 13u:
+        return gguf_row_dot_t<13u, 256>(w, x, rms_w, p, rstd, sx, row, sl);
+    case 14u:
+        return gguf_row_dot_t<14u, 256>(w, x, rms_w, p, rstd, sx, row, sl);
+    case 23u:
+        return gguf_row_dot_t<23u, 256>(w, x, rms_w, p, rstd, sx, row, sl);
+    default:
+        return 0.0f;
     }
 }
 
@@ -87,9 +174,37 @@ kernel void dk_gemv_fused_bf16(device const ushort* x [[buffer(0)]],
         return;
     }
     float acc = 0.0f;
-    for (int c = int(sl); c < k; c += 32) {
-        const float xv = p.staged != 0 ? bf16_to_f(sx[c]) : gemv_act(x, rms_w, p, rstd, c);
-        acc = fma(weight_value(weight, scale, p.w, row, c), xv, acc);
+    if (p.w.format == DK_W_GGUF) {
+        acc = gguf_row_dot(weight, x, rms_w, p, rstd, sx, row, int(sl));
+    } else if (p.vec != 0) {
+        // Each lane reads 16 weight bytes per step: 8 BF16 or 16 FP8 values.
+        device const uint4* wr = (device const uint4*)weight;
+        threadgroup const uint4* xr = (threadgroup const uint4*)sx;
+        if (p.w.format == DK_W_BF16) {
+            wr += long(row) * (k / 8);
+            for (int v = int(sl); v < k / 8; v += 32) {
+                const uint4 a = wr[v];
+                const uint4 b = xr[v];
+                acc += bf16x2_dot(a.x, b.x) + bf16x2_dot(a.y, b.y) + bf16x2_dot(a.z, b.z) + bf16x2_dot(a.w, b.w);
+            }
+        } else {
+            wr += long(row) * (k / 16);
+            for (int v = int(sl); v < k / 16; v += 32) {
+                const uint4 a = wr[v];
+                const uint4 b0 = xr[2 * v];
+                const uint4 b1 = xr[2 * v + 1];
+                float s = fp8x4_dot(a.x, b0.x, b0.y) + fp8x4_dot(a.y, b0.z, b0.w) + fp8x4_dot(a.z, b1.x, b1.y) +
+                          fp8x4_dot(a.w, b1.z, b1.w);
+                if (p.w.format == DK_W_MXFP8) {
+                    s *= e8m0_to_f(scale[long(row) * (k >> 5) + (v >> 1)]);
+                }
+                acc += s;
+            }
+        }
+    } else {
+        for (int c = int(sl); c < k; c += 32) {
+            acc = fma(weight_value(weight, scale, p.w, row, c), gemv_x(x, rms_w, p, rstd, sx, c), acc);
+        }
     }
     acc = simd_sum(acc);
     if (sl == 0) {
