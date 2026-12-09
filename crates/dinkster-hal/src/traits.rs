@@ -207,7 +207,13 @@ pub struct BackendDriverHooks {
 
 fn extra_drivers() -> &'static RwLock<Vec<BackendDriverHooks>> {
     static DRIVERS: OnceLock<RwLock<Vec<BackendDriverHooks>>> = OnceLock::new();
-    DRIVERS.get_or_init(|| RwLock::new(Vec::new()))
+    DRIVERS.get_or_init(|| {
+        #[allow(unused_mut)]
+        let mut drivers = Vec::new();
+        #[cfg(feature = "vulkan")]
+        drivers.push(crate::vulkan::driver_hooks());
+        RwLock::new(drivers)
+    })
 }
 
 fn cuda_open_dyn(device_ordinal: usize, vram_budget_bytes: usize) -> Result<Arc<dyn DeviceBackend>> {
