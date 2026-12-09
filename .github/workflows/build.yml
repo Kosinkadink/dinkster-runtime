@@ -66,8 +66,13 @@ jobs:
           restore-keys: |
             linux-cuda13-${{ matrix.arch }}-
       - name: Build portable manylinux_2_28 binary with CUDA 13 (sm_80..sm_100f, sm_120f)
+        env:
+          CARGO_BUILD_JOBS: "2"
+          DK_CUDA_COMPILER_LAUNCHER: /work/scripts/cuda-compiler-serial.sh
         run: |
-          chmod +x scripts/build-linux-docker.sh
+          free -h
+          df -h
+          chmod +x scripts/build-linux-docker.sh scripts/cuda-compiler-serial.sh
           ./scripts/build-linux-docker.sh --arch ${{ matrix.arch }} --cuda 13-2 --fatbin --tests
       - uses: actions/upload-artifact@v4
         with:
@@ -97,7 +102,10 @@ jobs:
           } else {
             $cudaInstaller = "$env:TEMP\cuda_13.exe"
             Invoke-WebRequest -Uri "https://developer.download.nvidia.com/compute/cuda/13.0.0/network_installers/cuda_13.0.0_windows_network.exe" -OutFile $cudaInstaller
-            Start-Process -FilePath $cudaInstaller -ArgumentList "-s nvcc_13.0 cudart_13.0 cublas_dev_13.0 nvtx_13.0 visual_studio_integration_13.0" -Wait
+            $install = Start-Process -FilePath $cudaInstaller -ArgumentList "-s -n nvcc_13.0 crt_13.0 nvvm_13.0 cudart_13.0 cublas_dev_13.0 nvtx_13.0 visual_studio_integration_13.0" -Wait -PassThru
+            if ($install.ExitCode -notin @(0, 3010)) { throw "CUDA installation failed ($($install.ExitCode))" }
+            $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0"
+            if (-not (Test-Path "$cudaRoot\include\crt\host_config.h")) { throw "CUDA CRT headers were not installed" }
             git clone --depth 1 --branch v4.2.1 https://github.com/NVIDIA/cutlass.git C:\cutlass
             $env:CUTLASS_INCLUDE_DIR = "C:\cutlass\include"
             ./scripts/build-windows.ps1 -Arch x64 -Backend cuda -Fatbin -RunTests

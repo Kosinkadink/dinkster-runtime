@@ -117,6 +117,8 @@ docker run --rm \
     -e HOME=/tmp \
     -e CARGO_HOME=/tmp/cargo-home \
     -e CARGO_TARGET_DIR="/target-out" \
+    -e CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(nproc)}" \
+    -e DK_CUDA_COMPILER_LAUNCHER="${DK_CUDA_COMPILER_LAUNCHER:-ccache}" \
     -e CCACHE_DIR=/cache/ccache \
     -e DK_CUDA_FATBIN="${FATBIN}" \
     -e DK_CUDA_ARCH="${CUDA_ARCH}" \
