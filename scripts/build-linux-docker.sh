@@ -94,6 +94,7 @@ TARGET_DIR="${REPO_ROOT}/target-manylinux-${MANYLINUX_ARCH}"
 DIST_DIR="${REPO_ROOT}/dist/linux-${MANYLINUX_ARCH}"
 mkdir -p \
     "${CACHE_ROOT}/ccache" \
+    "${CACHE_ROOT}/cuda-obj" \
     "${CACHE_ROOT}/cargo-registry" \
     "${CACHE_ROOT}/cargo-git" \
     "${TARGET_DIR}" \
@@ -102,11 +103,10 @@ mkdir -p \
 INNER_CMD="set -eux; nvcc --version; rustc --version; ccache --version | head -n 1;"
 INNER_CMD="${INNER_CMD} RUSTFLAGS='-D warnings' cargo build --release -p dinkster-cli -p dinkster-ffi ${FEATURES_ARGS};"
 if [[ "${RUN_TESTS}" == "1" ]]; then
-    INNER_CMD="${INNER_CMD} RUSTFLAGS='-D warnings' cargo build --release --workspace --tests ${FEATURES_ARGS};"
     INNER_CMD="${INNER_CMD} STUB_ENV=''; if [[ ! -e /dev/nvidiactl ]] && [[ -f /usr/local/cuda/lib64/stubs/libcuda.so ]]; then mkdir -p /tmp/cuda-stubs && ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cuda-stubs/libcuda.so.1 && STUB_ENV='/tmp/cuda-stubs'; fi;"
-    INNER_CMD="${INNER_CMD} LD_LIBRARY_PATH=\"\${STUB_ENV}:\${LD_LIBRARY_PATH:-}\" cargo test --release -p dinkster-hal --lib ${FEATURES_ARGS};"
-    INNER_CMD="${INNER_CMD} LD_LIBRARY_PATH=\"\${STUB_ENV}:\${LD_LIBRARY_PATH:-}\" cargo test --release -p dinkster-kernels --lib ${FEATURES_ARGS};"
-    INNER_CMD="${INNER_CMD} LD_LIBRARY_PATH=\"\${STUB_ENV}:\${LD_LIBRARY_PATH:-}\" cargo test --release -p dinkster-safetensors --lib;"
+    INNER_CMD="${INNER_CMD} RUSTFLAGS='-D warnings' LD_LIBRARY_PATH=\"\${STUB_ENV}:\${LD_LIBRARY_PATH:-}\" cargo test --release -p dinkster-hal --lib ${FEATURES_ARGS};"
+    INNER_CMD="${INNER_CMD} RUSTFLAGS='-D warnings' LD_LIBRARY_PATH=\"\${STUB_ENV}:\${LD_LIBRARY_PATH:-}\" cargo test --release -p dinkster-kernels --lib ${FEATURES_ARGS};"
+    INNER_CMD="${INNER_CMD} RUSTFLAGS='-D warnings' LD_LIBRARY_PATH=\"\${STUB_ENV}:\${LD_LIBRARY_PATH:-}\" cargo test --release -p dinkster-safetensors --lib;"
 fi
 INNER_CMD="${INNER_CMD} ccache -s || true;"
 
@@ -118,11 +118,18 @@ docker run --rm \
     -e CARGO_HOME=/tmp/cargo-home \
     -e CARGO_TARGET_DIR="/target-out" \
     -e CCACHE_DIR=/cache/ccache \
+    -e DK_CUDA_OBJ_CACHE_DIR=/cache/cuda-obj \
     -e DK_CUDA_FATBIN="${FATBIN}" \
     -e DK_CUDA_ARCH="${CUDA_ARCH}" \
+    -e GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" \
+    -e CI="${CI:-}" \
+    -e CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-}" \
+    -e DK_NVCC_JOBS="${DK_NVCC_JOBS:-}" \
+    -e DK_NVCC_THREADS="${DK_NVCC_THREADS:-}" \
     -v "${REPO_ROOT}:/work" \
     -v "${TARGET_DIR}:/target-out" \
     -v "${CACHE_ROOT}/ccache:/cache/ccache" \
+    -v "${CACHE_ROOT}/cuda-obj:/cache/cuda-obj" \
     -v "${CACHE_ROOT}/cargo-registry:/tmp/cargo-home/registry" \
     -v "${CACHE_ROOT}/cargo-git:/tmp/cargo-home/git" \
     "${IMAGE_TAG}" \
