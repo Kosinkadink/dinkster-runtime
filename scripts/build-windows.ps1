@@ -42,6 +42,8 @@ try {
     }
 
     Write-Host "[dinkster-windows] Building target=$RustTarget backend=$Backend fatbin=$($env:DK_CUDA_FATBIN)..."
+    & cargo build --release --target $RustTarget -p dinkster-cli -p dinkster-ffi @FeatureArgs
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
     if ($RunTests) {
         & cargo build --release --target $RustTarget --workspace --tests @FeatureArgs
         if ($LASTEXITCODE -ne 0) { throw "cargo build --tests failed ($LASTEXITCODE)" }
@@ -49,9 +51,6 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "dinkster-hal tests failed ($LASTEXITCODE)" }
         & cargo test --release --target $RustTarget -p dinkster-kernels --lib @FeatureArgs
         if ($LASTEXITCODE -ne 0) { throw "dinkster-kernels tests failed ($LASTEXITCODE)" }
-    } else {
-        & cargo build --release --target $RustTarget -p dinkster-cli -p dinkster-ffi @FeatureArgs
-        if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
     }
 
     $DistDir = Join-Path $RepoRoot "dist\windows-$Arch"
