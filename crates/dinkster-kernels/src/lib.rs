@@ -26,6 +26,16 @@ pub use xpu::basic::{
 // XPU conv_layout kernel re-exports follow this line.
 
 // XPU control_window kernel re-exports follow this line.
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+pub use xpu::control_window::{
+    dk_accum_modulated_control_bf16, dk_ad_bfsc_to_bsfc_pe_bf16, dk_ad_bsfc_to_bfsc_add_bf16,
+    dk_ad_bsfc_to_bfsc_bf16, dk_ad_finalize_window_bf16, dk_ad_gather_window_bf16, dk_ad_ln_bfsc_to_bsfc_pe_bf16,
+    dk_ad_scatter_add_window_f32, dk_adain_spatial_blend_bf16, dk_conv1d_f32, dk_conv_transpose1d_f32,
+    dk_h3_pack_audio_to_f32, dk_h3_patchify_video_to_f32, dk_h3_unpack_neg_audio_from_f32,
+    dk_h3_unpatchify_neg_video_from_f32, dk_ltx_audio_patchify_to_bf16, dk_ltx_audio_unpatchify_from_bf16,
+    dk_pdd_head_combine_f32, dk_scale_bypass_lora_lanes_bf16, dk_snake_f32, dk_upsample1d_kaiser2x12_f32,
+    dk_window_finalize_nd, dk_window_gather_nd, dk_window_scatter_add_nd_f32,
+};
 
 // XPU quant kernel re-exports follow this line.
 
