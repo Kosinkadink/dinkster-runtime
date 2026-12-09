@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+rocm = ["dinkster-hal/rocm", "dinkster-kernels/rocm"]
+metal = ["dinkster-hal/metal", "dinkster-kernels/metal"]
+
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true
@@ -12,6 +16,3 @@ dinkster-kernels = { path = "../dinkster-kernels", default-features = false }
 dinkster-safetensors = { path = "../dinkster-safetensors" }
 half.workspace = true
 rayon.workspace = true
-
-[features]
-metal = ["dinkster-hal/metal", "dinkster-kernels/metal"]

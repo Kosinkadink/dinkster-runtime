@@ -38,6 +38,10 @@ fn build_metal_kernels() -> bool {
     true
 }
 
+#[cfg(feature = "rocm")]
+#[path = "rocm/build_hip.rs"]
+mod build_hip;
+
 fn parse_cuda_ver_dir(name: &str, prefix: &str) -> Option<(u32, u32)> {
     let rest = name.strip_prefix(prefix)?;
     let mut parts = rest.split('.');
@@ -268,6 +272,10 @@ fn main() {
 
     #[cfg(feature = "metal")]
     if std::env::var_os("CARGO_FEATURE_CUDA").is_none() && build_metal_kernels() {
+        return;
+    }
+    #[cfg(feature = "rocm")]
+    if std::env::var_os("CARGO_FEATURE_CUDA").is_none() && build_hip::build() {
         return;
     }
 
