@@ -621,3 +621,56 @@ fn test_xpu_gemm_matches_f64_reference() {
         .collect();
     assert_close(&got, &want, 1.0 / 128.0, 1e-2, "fp8");
 }
+
+/// Every replay of a graph runs, including many back-to-back replays whose work depends on the
+/// previous replay: the graph accumulates `C += A * B`, so a dropped or overlapping replay leaves
+/// `C` short of `replays * k`.
+#[test]
+fn test_xpu_back_to_back_graph_replays_all_run() {
+    let _vram = shared_vram();
+    if CudaBackend::device_count() == 0 {
+        return;
+    }
+    let xpu = XpuBackend::open(0, 1 << 30).unwrap();
+    let be = Arc::clone(xpu.compute_handle());
+    let s = be.compute_stream();
+    let (m, n, k) = (64usize, 64usize, 64usize);
+    let up = |v: &[f32]| {
+        let d = VmmAllocation::alloc(&be, v.len() * 4).unwrap();
+        d.copy_from_host_async(0, bytemuck::cast_slice(v), s)
+            .unwrap();
+        d
+    };
+    let (da, db) = (up(&vec![1.0; m * k]), up(&vec![1.0; n * k]));
+    for replays in [1usize, 2, 5, 31] {
+        let dc = up(&vec![0.0; m * n]);
+        be.sync_compute().unwrap();
+        be.begin_graph_capture().unwrap();
+        unsafe {
+            be.gemm_float_raw(
+                da.as_ptr(),
+                db.as_ptr(),
+                std::ptr::null(),
+                dc.as_mut_ptr(),
+                m,
+                n,
+                k,
+                crate::DType::F32,
+                1.0,
+                1.0,
+            )
+            .unwrap()
+        };
+        let graph = be.end_graph_capture().unwrap();
+        for _ in 0..replays {
+            be.launch_graph(&graph).unwrap();
+        }
+        let want = (replays * k) as f32;
+        let got = dc.download_vec::<f32>(0, m * n).unwrap();
+        assert!(
+            got.iter().all(|&x| x == want),
+            "{replays} replays: C[0] = {}, want {want}",
+            got[0]
+        );
+    }
+}
