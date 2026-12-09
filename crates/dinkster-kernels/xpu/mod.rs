@@ -18,9 +18,11 @@ mod ze;
 #[path = "../../dinkster-hal/xpu/runtime.rs"]
 mod runtime;
 
+pub mod attention;
 pub mod basic;
 pub mod control_window;
 pub mod elementwise;
+pub mod norm_rope;
 pub mod quant;
 
 #[cfg(test)]
