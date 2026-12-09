@@ -1,0 +1,117 @@
+{
+ "device": "Apple M4 Max (Mac16,5), macOS 27.2.1",
+ "dinkster_runtime_commit": "c154f8441c06f4ee2b3cd1314bdc4d334bf462fc",
+ "comfyui_commit": "40a0d32dbfa7ff33b681854dd58e11591a93f401",
+ "torch": "2.15.0",
+ "date_utc": "2026-12-09T20:27Z",
+ "method": "4-step Euler sampling of the same captured input (seed 42 start latent, conditioning and sigmas) after one untimed run on each side; ComfyUI on PyTorch MPS at its default dtype, dinkster-runtime on Metal in BF16. Times cover the sampler only.",
+ "command": "python benches/metal/latency_vs_mps.py --work-dir <dir> --repeat 3",
+ "families": {
+  "sd15": {
+   "mps_dtype": "float16",
+   "size": [
+    512,
+    512
+   ],
+   "cfg": 7.0,
+   "mps_warm_ms": [
+    889.0,
+    889.0,
+    882.0
+   ],
+   "metal_warm_ms": [
+    890.0,
+    893.3,
+    889.6
+   ],
+   "mps_median_ms": 889.0,
+   "metal_median_ms": 890.0,
+   "metal_over_mps": 1.001
+  },
+  "sdxl": {
+   "mps_dtype": "float16",
+   "size": [
+    1024,
+    1024
+   ],
+   "cfg": 7.0,
+   "mps_warm_ms": [
+    5270.0,
+    5661.0,
+    5973.0
+   ],
+   "metal_warm_ms": [
+    5904.9,
+    5855.3,
+    5899.8
+   ],
+   "mps_median_ms": 5661.0,
+   "metal_median_ms": 5899.8,
+   "metal_over_mps": 1.042
+  },
+  "zimage": {
+   "mps_dtype": "bfloat16",
+   "size": [
+    512,
+    512
+   ],
+   "cfg": 1.0,
+   "mps_warm_ms": [
+    4395.0,
+    4703.0,
+    4934.0
+   ],
+   "metal_warm_ms": [
+    5537.0,
+    5647.6,
+    5911.2
+   ],
+   "mps_median_ms": 4703.0,
+   "metal_median_ms": 5647.6,
+   "metal_over_mps": 1.201
+  },
+  "flux": {
+   "mps_dtype": "bfloat16",
+   "size": [
+    512,
+    512
+   ],
+   "cfg": 1.0,
+   "mps_warm_ms": [
+    9116.0,
+    9349.0,
+    9621.0
+   ],
+   "metal_warm_ms": [
+    11995.1,
+    11516.5,
+    11653.3
+   ],
+   "mps_median_ms": 9349.0,
+   "metal_median_ms": 11653.3,
+   "metal_over_mps": 1.246
+  },
+  "wan": {
+   "mps_dtype": "float16",
+   "size": [
+    832,
+    480,
+    9
+   ],
+   "cfg": 5.0,
+   "mps_warm_ms": [
+    21798.0,
+    21572.0,
+    21417.0
+   ],
+   "metal_warm_ms": [
+    18476.4,
+    18376.9,
+    18237.0
+   ],
+   "mps_median_ms": 21572.0,
+   "metal_median_ms": 18376.9,
+   "metal_over_mps": 0.852
+  }
+ }
+}
