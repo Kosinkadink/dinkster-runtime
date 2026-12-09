@@ -7,7 +7,10 @@ same directory run on two backends (for example Metal and CUDA) yields directly 
 latents. The script starts `dinkster-cli serve` on 127.0.0.1 (ready file, log and PID file in the
 output directory) unless --endpoint names a running daemon, writes dk_<stamp>.safetensors and
 dk_metrics_<stamp>.json to --out-dir (default: the reference directory), and with --compare-to
-also scores the result against another run's dk_*.safetensors.
+also scores the result against another run's dk_*.safetensors. --first-step replays only the
+first model evaluation (Euler from the first sigma straight to 0, which returns that step's
+denoised prediction) and scores it against the reference `denoised_step0`; this isolates one
+forward pass from the error growth of a multi-step trajectory.
 
 By default the run holds an exclusive flock on ~/gpu-claims/gpu0.lock; pass --gpu-lock none when
 an outer claim (such as tools/gpu-claim run) already holds the GPU. --ping-only starts the daemon,
@@ -124,6 +127,7 @@ def main():
     p.add_argument("--out-dir", default=None, help="where outputs go (default: the reference directory)")
     p.add_argument("--compare-to", default=None, help="another run's dk_*.safetensors to score against")
     p.add_argument("--gpu-lock", default=GPU_LOCK, help="flock file held for the run, or 'none'")
+    p.add_argument("--first-step", action="store_true", help="replay only the first step and score denoised_step0")
     p.add_argument("--budget-gib", type=float, default=64.0)
     p.add_argument("--endpoint", default=None, help="use a running daemon (tcp://host:port or unix://path)")
     p.add_argument("--attention-policy", default=None, help="optional diffusion_sample attention_policy preset")
@@ -163,14 +167,20 @@ def main():
     if ignored:
         print(f"[dk] reference conditioning not sent to dinkster: {ignored}", flush=True)
 
+    sigmas = [float(s) for s in ref["sigmas"]]
+    target = ref["final_latent_model"]
+    tag = "dk"
+    if a.first_step:
+        sigmas = [sigmas[0], 0.0]
+        target = ref["denoised_step0"]
+        tag = "dk_first"
     with gpu_claim(a.gpu_lock), daemon(a, run_dir, stamp) as client:
         t0 = time.time()
-        resp = client.diffusion_sample(a.ckpt or meta["dk_ckpt"], ref["x_init"], ref["pos_c_crossattn"],
-                                       [float(s) for s in ref["sigmas"]], **kw)
+        resp = client.diffusion_sample(a.ckpt or meta["dk_ckpt"], ref["x_init"], ref["pos_c_crossattn"], sigmas, **kw)
         wall_s = time.time() - t0
-    out = resp.tensors["latent"].to_numpy().reshape(ref["final_latent_model"].shape)
+    out = resp.tensors["latent"].to_numpy().reshape(target.shape)
     save_file({"final_latent_model": np.ascontiguousarray(out, dtype=np.float32)},
-              os.path.join(run_dir, f"dk_{stamp}.safetensors"))
+              os.path.join(run_dir, f"{tag}_{stamp}.safetensors"))
     result = {
         "family": meta["family"],
         "ref_device": meta["device"],
@@ -178,13 +188,21 @@ def main():
         "dk_header": {k: v for k, v in resp.header.items() if k != "tensors"},
         "wall_s": wall_s,
         "ignored_reference_conds": ignored,
-        "final_latent_vs_ref": metrics(ref["final_latent_model"], out),
+        "first_step_only": a.first_step,
+        "final_latent_vs_ref": metrics(target, out),
     }
+    if a.first_step:
+        # The model's own output (noise for eps models, velocity for flow models): at a large first
+        # sigma the denoised latent scales this output's error by sigma.
+        xi = ref["x_init"].astype(np.float64).reshape(out.shape)
+        result["model_output_vs_ref"] = metrics((xi - target.reshape(out.shape)) / sigmas[0], (xi - out) / sigmas[0])
     if a.compare_to:
         other = load_file(a.compare_to)["final_latent_model"].reshape(out.shape)
         result["compare_to"] = os.path.basename(a.compare_to)
         result["final_latent_vs_compare_to"] = metrics(other, out)
-    with open(os.path.join(run_dir, f"dk_metrics_{stamp}.json"), "w") as f:
+        if a.first_step:
+            result["model_output_vs_compare_to"] = metrics((xi - other) / sigmas[0], (xi - out) / sigmas[0])
+    with open(os.path.join(run_dir, f"{tag}_metrics_{stamp}.json"), "w") as f:
         json.dump(result, f, indent=2)
     print(json.dumps(result, indent=2))
 
