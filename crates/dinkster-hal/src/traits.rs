@@ -207,13 +207,17 @@ pub struct BackendDriverHooks {
 
 fn extra_drivers() -> &'static RwLock<Vec<BackendDriverHooks>> {
     static DRIVERS: OnceLock<RwLock<Vec<BackendDriverHooks>>> = OnceLock::new();
-    DRIVERS.get_or_init(|| {
-        #[allow(unused_mut)]
-        let mut builtin: Vec<BackendDriverHooks> = Vec::new();
-        #[cfg(all(feature = "metal", not(feature = "cuda"), target_os = "macos"))]
-        builtin.push(crate::metal::driver_hooks());
-        RwLock::new(builtin)
-    })
+    #[cfg(all(feature = "metal", not(feature = "cuda"), target_os = "macos"))]
+    {
+        static METAL: std::sync::Once = std::sync::Once::new();
+        let drivers = DRIVERS.get_or_init(|| RwLock::new(Vec::new()));
+        METAL.call_once(|| {
+            if let Ok(mut list) = drivers.write() {
+                list.push(crate::metal::driver_hooks());
+            }
+        });
+    }
+    DRIVERS.get_or_init(|| RwLock::new(Vec::new()))
 }
 
 fn cuda_open_dyn(device_ordinal: usize, vram_budget_bytes: usize) -> Result<Arc<dyn DeviceBackend>> {
