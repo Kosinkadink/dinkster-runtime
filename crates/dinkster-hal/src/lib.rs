@@ -150,6 +150,7 @@ extern "C" {
     fn dk_cuda_reset_peak(ctx: *mut RawCudaCtx);
     fn dk_cuda_compute_stream(ctx: *mut RawCudaCtx) -> *mut c_void;
     fn dk_cuda_dma_stream(ctx: *mut RawCudaCtx) -> *mut c_void;
+    fn dk_cuda_lt_workspace(ctx: *mut RawCudaCtx, out_bytes: *mut usize) -> *mut c_void;
 
     fn dk_vmm_alloc(
         ctx: *mut RawCudaCtx,
@@ -301,6 +302,12 @@ mod cpu_stubs {
     pub unsafe fn dk_cuda_reset_peak(_ctx: *mut RawCudaCtx) {}
     pub unsafe fn dk_cuda_compute_stream(_ctx: *mut RawCudaCtx) -> *mut c_void { std::ptr::null_mut() }
     pub unsafe fn dk_cuda_dma_stream(_ctx: *mut RawCudaCtx) -> *mut c_void { std::ptr::null_mut() }
+    pub unsafe fn dk_cuda_lt_workspace(_ctx: *mut RawCudaCtx, out_bytes: *mut usize) -> *mut c_void {
+        if !out_bytes.is_null() {
+            *out_bytes = 0;
+        }
+        std::ptr::null_mut()
+    }
     pub unsafe fn dk_vmm_alloc(_ctx: *mut RawCudaCtx, _req: usize, _p: *mut *mut c_void, _m: *mut usize, _h: *mut u64) -> i32 { -1 }
     pub unsafe fn dk_vmm_free(_ctx: *mut RawCudaCtx, _p: *mut c_void, _m: usize, _h: u64) -> i32 { 0 }
 
@@ -541,6 +548,17 @@ impl CudaBackend {
     #[inline]
     pub fn dma_stream(&self) -> *mut c_void {
         unsafe { dk_cuda_dma_stream(self.raw.as_ptr()) }
+    }
+
+    /// Returns `(device_ptr, capacity_bytes)` of this context's persistent VMM `lt_workspace`
+    /// (`64 MiB` on `>= 4 GiB` budgets, `32 MiB` otherwise). Because `compute_stream` executes
+    /// `cuBLASLt` GEMMs and attention serially, attention kernels reuse this fixed VMM buffer
+    /// with zero extra VRAM allocation and stable device addresses across `CUgraph` capture & replay.
+    #[inline]
+    pub fn workspace_ptr_and_cap(&self) -> (*mut c_void, usize) {
+        let mut bytes = 0usize;
+        let ptr = unsafe { dk_cuda_lt_workspace(self.raw.as_ptr(), &mut bytes) };
+        (ptr, bytes)
     }
 
     #[inline]

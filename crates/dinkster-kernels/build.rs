@@ -47,8 +47,10 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda/quant4.cu");
     println!("cargo:rerun-if-changed=cuda/vae3d_dit_te.cu");
     println!("cargo:rerun-if-changed=cuda/implicit_conv.cu");
+    println!("cargo:rerun-if-changed=cuda/cudnn_sdpa.cu");
     println!("cargo:rerun-if-changed=cuda/ck");
     println!("cargo:rerun-if-changed=cuda/fa2");
+    println!("cargo:rerun-if-changed=cuda/sage3");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUTLASS_INCLUDE_DIR");
@@ -75,7 +77,10 @@ fn main() {
         ("quant4", "cuda/quant4.cu"),
         ("vae3d_dit_te", "cuda/vae3d_dit_te.cu"),
         ("implicit_conv", "cuda/implicit_conv.cu"),
+        ("cudnn_sdpa", "cuda/cudnn_sdpa.cu"),
         ("fa2_api", "cuda/fa2/fa2_api.cu"),
+        ("fa_tma_ws", "cuda/fa2/fa_tma_ws.cu"),
+        ("sage3_nvfp4", "cuda/sage3/sage3_nvfp4.cu"),
         ("fa2_fwd_hdim64", "cuda/fa2/fa2_fwd_hdim64.cu"),
         ("fa2_fwd_hdim96", "cuda/fa2/fa2_fwd_hdim96.cu"),
         ("fa2_fwd_hdim128", "cuda/fa2/fa2_fwd_hdim128.cu"),
@@ -108,9 +113,9 @@ fn main() {
         obj_paths.push(out_dir.join(format!("{stem}.{obj_ext}")));
     }
 
-    let newest_header_mtime = {
+    let newest_in_dirs = |dirs: &[&str]| {
         let mut newest = std::time::SystemTime::UNIX_EPOCH;
-        for dir in ["cuda/fa2", "cuda/ck", "cuda/ck/ops", "cuda/ck/sage_attention"] {
+        for dir in dirs {
             if let Ok(rd) = std::fs::read_dir(dir) {
                 for ent in rd.flatten() {
                     let p = ent.path();
@@ -128,6 +133,9 @@ fn main() {
         }
         newest
     };
+    let fa2_header_mtime = newest_in_dirs(&["cuda/fa2"]);
+    let sage3_header_mtime = newest_in_dirs(&["cuda/sage3"]);
+    let ck_header_mtime = newest_in_dirs(&["cuda/ck", "cuda/ck/ops", "cuda/ck/sage_attention"]);
 
     // Compile all CUDA translation units in parallel across host cores!
     thread::scope(|s| {
@@ -138,7 +146,9 @@ fn main() {
             let cutlass_inc = cutlass_inc.clone();
             let arch = arch.clone();
             let obj_stamp_path = out_dir.join(format!("{stem}.stamp"));
-            let desired_stamp = desired_stamp.clone();
+            let need_sm120a =
+                *stem == "quant4" || *stem == "sage3_nvfp4" || *stem == "fa_tma_ws";
+            let desired_stamp = format!("{desired_stamp};sm120a={need_sm120a}");
             handles.push(s.spawn(move || {
                 let obj_stamp_ok = std::fs::read_to_string(&obj_stamp_path).ok().as_deref()
                     == Some(desired_stamp.as_str());
@@ -147,8 +157,12 @@ fn main() {
                         std::fs::metadata(&obj_path).and_then(|m| m.modified()),
                         std::fs::metadata(src).and_then(|m| m.modified()),
                     ) {
-                        let dep_m = if src.starts_with("cuda/fa2/") || src.starts_with("cuda/ck/") {
-                            sm.max(newest_header_mtime)
+                        let dep_m = if src.starts_with("cuda/fa2/") {
+                            sm.max(fa2_header_mtime)
+                        } else if src.starts_with("cuda/sage3/") {
+                            sm.max(sage3_header_mtime)
+                        } else if src.starts_with("cuda/ck/") {
+                            sm.max(ck_header_mtime)
                         } else {
                             sm
                         };
@@ -181,7 +195,7 @@ fn main() {
                         "-gencode=arch=compute_89,code=sm_89",
                         "-gencode=arch=compute_90,code=sm_90",
                     ]);
-                    if *stem == "quant4" {
+                    if need_sm120a {
                         cmd.args([
                             "-gencode=arch=compute_120a,code=sm_120a",
                             "-gencode=arch=compute_120,code=compute_120",
@@ -193,7 +207,7 @@ fn main() {
                             "-gencode=arch=compute_120,code=compute_120",
                         ]);
                     }
-                } else if *stem == "quant4" && arch == "sm_120" {
+                } else if need_sm120a && (arch == "sm_120" || arch == "sm_120a") {
                     cmd.args([
                         "-gencode=arch=compute_120a,code=sm_120a",
                         "-DDK_HAVE_SM120A_FP4=1",
@@ -202,12 +216,17 @@ fn main() {
                     cmd.arg(&format!("-arch={arch}"));
                 }
                 if cfg!(windows) {
-                    cmd.args(["-Xcompiler=/Zc:preprocessor", "--diag-suppress=177"]);
+                    cmd.args([
+                        "-Xcompiler=/Zc:preprocessor",
+                        "--diag-suppress=177",
+                        "--diag-suppress=2908",
+                    ]);
                 } else {
-                    cmd.args(["-Xcompiler", "-fPIC"]);
+                    cmd.args(["--diag-suppress=2908", "-Xcompiler", "-fPIC"]);
                 }
                 cmd.arg("-I").arg(&cuda_inc);
                 cmd.arg("-I").arg(Path::new("cuda/fa2"));
+                cmd.arg("-I").arg(Path::new("cuda/sage3"));
                 cmd.arg("-I").arg(Path::new("cuda/ck"));
                 cmd.arg("-I").arg(Path::new("cuda/ck/ops"));
                 cmd.arg("-I").arg(Path::new("cuda/ck/sage_attention"));
@@ -255,7 +274,18 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=dk_kernels_cuda");
-    if !cfg!(windows) {
+    if cfg!(windows) {
+        let cuda_lib = cuda_root.join("lib/x64");
+        println!("cargo:rustc-link-search=native={}", cuda_lib.display());
+        println!("cargo:rustc-link-lib=dylib=cuda");
+        println!("cargo:rustc-link-lib=dylib=cudart");
+    } else {
+        let cuda_lib = cuda_root.join("lib64");
+        println!("cargo:rustc-link-search=native={}", cuda_lib.display());
+        println!("cargo:rustc-link-search=native=/lib/x86_64-linux-gnu");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", cuda_lib.display());
+        println!("cargo:rustc-link-lib=dylib=cuda");
+        println!("cargo:rustc-link-lib=dylib=cudart");
         println!("cargo:rustc-link-lib=dylib=stdc++");
     }
 }

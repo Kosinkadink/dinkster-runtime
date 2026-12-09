@@ -1980,6 +1980,10 @@ impl NextDiTEngine {
             stream,
         )?;
 
+        let (ws_ptr, ws_cap) = self.backend.workspace_ptr_and_cap();
+        dinkster_kernels::dk_set_attention_workspace(ws_ptr, ws_cap);
+        dinkster_nn::prewarm_attention_kernels();
+        let attn_tag = dinkster_nn::current_effective_attention_graph_tag();
         let hook_mask = self
             .hook_rt
             .as_ref()
@@ -1988,7 +1992,8 @@ impl NextDiTEngine {
         let sig = ((b as u64) << 48)
             ^ ((s_cap_pad as u64) << 32)
             ^ ((s_img_pad as u64) << 16)
-            ^ (hook_mask.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            ^ (hook_mask.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            ^ attn_tag.wrapping_mul(0x517C_C1B7_2722_0A95).rotate_left(23);
         let all_resident = self.streamer.num_resident() == self.blocks.len();
         let step_key = NextDiTStepGraphKey {
             sig,

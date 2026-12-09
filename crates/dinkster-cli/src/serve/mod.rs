@@ -50,6 +50,7 @@ use dinkster_nn::{
         DenseAttentionKind,
     },
     window_plan::{SequentialWarmupConfig, WindowPlanLayer},
+    AttentionPrecisionPolicy, AttentionStepGuard,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::{
@@ -822,6 +823,14 @@ impl DaemonState {
             (false, 0, 0, 0, 0)
         };
 
+        let (cudnn_avail, cudnn_ver, sage3_avail) = unsafe {
+            (
+                dinkster_kernels::dk_has_cudnn_sdpa(),
+                dinkster_kernels::dk_cudnn_version(),
+                dinkster_kernels::dk_has_sage3_nvfp4(),
+            )
+        };
+
         json!({
             "ok": true,
             "device_ordinal": self.device_ordinal,
@@ -839,6 +848,12 @@ impl DaemonState {
             "free_hardware_vram_bytes": hw_free,
             "cached_stage_count": stages.len(),
             "qwen3vl_prefix_cache_entries": total_prefix_entries,
+            "attention_capabilities": {
+                "cudnn_sdpa": cudnn_avail,
+                "cudnn_version": cudnn_ver,
+                "sage3_nvfp4": sage3_avail,
+                "default_policy": dinkster_nn::default_attention_policy().as_str(),
+            },
             "stages": stages,
         })
     }
@@ -2295,6 +2310,8 @@ impl DaemonState {
             (ptr, DType::F32)
         };
 
+        let attn_policy = parse_request_attention_policy(req)?;
+        let _attn_step_guard = AttentionStepGuard::new(attn_policy, 0, 1);
         let ipc_out_desc = pview
             .find_desc("ipc_output")
             .filter(|d| d.cuda_ipc_handle_hex.is_some());
@@ -2367,6 +2384,7 @@ impl DaemonState {
             "ok": true,
             "op": "diffusion_step",
             "family": family.as_str(),
+            "attention_policy": attn_policy.as_str(),
             "asset_digest": digest,
             "engine_cache_hit": cache_hit,
             "zero_copy_cuda_ipc_in": zero_copy_in,
@@ -2450,6 +2468,7 @@ impl DaemonState {
             .and_then(|v| v.as_str())
             .unwrap_or("euler");
         let sampler = parse_sampler_kind_str(sampler_str)?;
+        let attn_policy = parse_request_attention_policy(req)?;
         let cfg_scale = req
             .get("cfg")
             .or_else(|| req.get("cfg_scale"))
@@ -2530,6 +2549,7 @@ impl DaemonState {
         let guider = CFGGuider {
             cfg_scale,
             sampler,
+            attention_policy: attn_policy,
             denoise_mask: dm_opt.as_deref(),
             secondary_denoise_mask: adm_opt.as_deref(),
             sde: sde_opt,
@@ -2611,6 +2631,7 @@ impl DaemonState {
             "ok": true,
             "op": "diffusion_sample",
             "family": fam.as_str(),
+            "attention_policy": attn_policy.as_str(),
             "asset_digest": digest,
             "device_ordinal": self.device_ordinal,
             "devices_used": [self.device_ordinal],
@@ -3196,6 +3217,17 @@ fn resolve_request_sigmas(
         return Ok(sched.build_flow_sigmas(steps, shift));
     }
     bail!("diffusion_sample requires 'sigmas' array or ('scheduler' / 'steps') in header or payload")
+}
+
+fn parse_request_attention_policy(req: &Value) -> Result<AttentionPrecisionPolicy> {
+    if let Some(raw) = req
+        .get("attention_policy")
+        .or_else(|| req.get("attn_policy"))
+        .and_then(|v| v.as_str())
+    {
+        return AttentionPrecisionPolicy::from_name(raw);
+    }
+    Ok(AttentionPrecisionPolicy::default())
 }
 
 fn parse_request_sde_options(req: &Value, sampler_str: &str) -> Option<SdeOptions> {

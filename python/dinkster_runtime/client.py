@@ -26,23 +26,45 @@ _PREAMBLE_STRUCT = struct.Struct("<4sIIQ")
 
 
 def _auto_configure_cublaslt_env() -> None:
-    if os.environ.get("DK_CUBLASLT_LIB"):
-        return
-    try:
-        import importlib.util
+    if not os.environ.get("DK_CUBLASLT_LIB"):
+        try:
+            import importlib.util
 
-        spec = importlib.util.find_spec("nvidia.cu13")
-        if spec and spec.submodule_search_locations:
-            base = Path(next(iter(spec.submodule_search_locations)))
-            cand_names = ["cublasLt64_13.dll"] if sys.platform == "win32" else ["libcublasLt.so.13"]
-            for sub in ("bin", "lib"):
-                for nm in cand_names:
-                    p = base / sub / nm
-                    if p.exists():
-                        os.environ["DK_CUBLASLT_LIB"] = str(p)
-                        return
-    except Exception:
-        pass
+            spec = importlib.util.find_spec("nvidia.cu13")
+            if spec and spec.submodule_search_locations:
+                base = Path(next(iter(spec.submodule_search_locations)))
+                cand_names = ["cublasLt64_13.dll"] if sys.platform == "win32" else ["libcublasLt.so.13"]
+                for sub in ("bin", "lib"):
+                    for nm in cand_names:
+                        p = base / sub / nm
+                        if p.exists():
+                            os.environ["DK_CUBLASLT_LIB"] = str(p)
+                            break
+                    if os.environ.get("DK_CUBLASLT_LIB"):
+                        break
+        except Exception:
+            pass
+
+    if not os.environ.get("DK_CUDNN_LIB") and os.environ.get("DK_DISABLE_CUDNN") != "1":
+        try:
+            import importlib.util
+
+            spec = importlib.util.find_spec("nvidia.cudnn")
+            if spec and spec.submodule_search_locations:
+                base = Path(next(iter(spec.submodule_search_locations)))
+                cand_names = (
+                    ["cudnn64_9.dll", "cudnn_graph64_9.dll"]
+                    if sys.platform == "win32"
+                    else ["libcudnn.so.9", "libcudnn_graph.so.9"]
+                )
+                for sub in ("bin", "lib"):
+                    for nm in cand_names:
+                        p = base / sub / nm
+                        if p.exists():
+                            os.environ["DK_CUDNN_LIB"] = str(p)
+                            return
+        except Exception:
+            pass
 
 
 def find_dinkster_cli_binary() -> Path:
@@ -649,6 +671,7 @@ class DinksterDaemonClient:
         adapter_hooks: list[dict[str, Any]] | None = None,
         control_slots: list[dict[str, Any]] | None = None,
         window_layers: list[dict[str, Any]] | None = None,
+        attention_policy: str | None = None,
         zero_copy_cuda_ipc: bool = True,
         ipc_output: Any | None = None,
         out_channels: int | None = None,
@@ -669,6 +692,8 @@ class DinksterDaemonClient:
             hdr["adapter_hooks"] = adapter_hooks
         if window_layers is not None:
             hdr["window_layers"] = window_layers
+        if attention_policy is not None:
+            hdr["attention_policy"] = str(attention_policy)
 
         def _wrap(name: str, val: Any) -> WireTensor:
             if isinstance(val, WireTensor):
@@ -747,6 +772,7 @@ class DinksterDaemonClient:
         adapter_hooks: list[dict[str, Any]] | None = None,
         control_slots: list[dict[str, Any]] | None = None,
         window_layers: list[dict[str, Any]] | None = None,
+        attention_policy: str | None = None,
         request_id: str | None = None,
         stream_progress: bool = False,
         on_progress: Any | None = None,
@@ -791,6 +817,8 @@ class DinksterDaemonClient:
             hdr["adapter_hooks"] = adapter_hooks
         if window_layers is not None:
             hdr["window_layers"] = window_layers
+        if attention_policy is not None:
+            hdr["attention_policy"] = str(attention_policy)
 
         def _wrap(name: str, val: Any) -> WireTensor:
             if isinstance(val, WireTensor):

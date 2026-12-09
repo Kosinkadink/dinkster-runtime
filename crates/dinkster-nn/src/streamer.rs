@@ -46,6 +46,7 @@ const PREFIX_GRAPH_CHUNK_BLOCKS: usize = 8;
 struct GraphBucket {
     sig: u64,
     last_used: u64,
+    unwarmed_cudnn: bool,
     resident_prefix_chunks: Option<(usize, Vec<CudaGraph>)>,
     resident_prefix_failed: bool,
     graphs: Vec<Option<CudaGraph>>,
@@ -60,6 +61,7 @@ impl GraphBucket {
         Self {
             sig,
             last_used: tick,
+            unwarmed_cudnn: true,
             resident_prefix_chunks: None,
             resident_prefix_failed: false,
             graphs,
@@ -1141,7 +1143,25 @@ impl BlockStreamer {
         if cfg!(windows) {
             let _ = self.govern_wddm_spillover(32 << 20)?;
         }
-        let bucket_idx = graph_sig.map(|sig| self.ensure_graph_bucket(sig));
+        let (ws_ptr, ws_cap) = self.backend.workspace_ptr_and_cap();
+        unsafe {
+            dk_set_attention_workspace(ws_ptr, ws_cap);
+        }
+        prewarm_attention_kernels();
+        let attn_tag = current_effective_attention_graph_tag();
+        let mixed_sig = graph_sig.map(|sig| {
+            sig ^ attn_tag.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17)
+        });
+        let may_cudnn = current_step_may_use_cudnn();
+        let bucket_idx = mixed_sig.and_then(|sig| {
+            let b_idx = self.ensure_graph_bucket(sig);
+            if may_cudnn && self.graph_buckets[b_idx].unwarmed_cudnn {
+                self.graph_buckets[b_idx].unwarmed_cudnn = false;
+                None
+            } else {
+                Some(b_idx)
+            }
+        });
 
         let dma_stream = self.backend.dma_stream();
         let compute_stream = self.backend.compute_stream();
@@ -1357,10 +1377,28 @@ impl BlockStreamer {
         if cfg!(windows) {
             let _ = self.govern_wddm_spillover(32 << 20)?;
         }
+        let (ws_ptr, ws_cap) = self.backend.workspace_ptr_and_cap();
+        unsafe {
+            dk_set_attention_workspace(ws_ptr, ws_cap);
+        }
+        prewarm_attention_kernels();
+        let attn_tag = current_effective_attention_graph_tag();
+        let may_cudnn = current_step_may_use_cudnn();
 
         let bucket_indices: Vec<Option<usize>> = window_sigs
             .iter()
-            .map(|opt| opt.map(|sig| self.ensure_graph_bucket(sig)))
+            .map(|opt| {
+                opt.and_then(|sig| {
+                    let msig = sig ^ attn_tag.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17);
+                    let b_idx = self.ensure_graph_bucket(msig);
+                    if may_cudnn && self.graph_buckets[b_idx].unwarmed_cudnn {
+                        self.graph_buckets[b_idx].unwarmed_cudnn = false;
+                        None
+                    } else {
+                        Some(b_idx)
+                    }
+                })
+            })
             .collect();
 
         let dma_stream = self.backend.dma_stream();

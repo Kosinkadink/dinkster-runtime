@@ -94,6 +94,7 @@ enum WorkerTask<E, C> {
         secondary_x: Arc<Vec<f32>>,
         sigma: f32,
         step_idx: usize,
+        attn_ctx: dinkster_nn::AttentionStepContext,
         cond: C,
         geo: LatentGeometry,
         reply: Sender<Result<(Vec<f32>, Vec<f32>)>>,
@@ -106,6 +107,7 @@ enum WorkerTask<E, C> {
         assigned_windows: Vec<JointWindow>,
         sigma: f32,
         step_idx: usize,
+        attn_ctx: dinkster_nn::AttentionStepContext,
         pos_cond: C,
         neg_cond: Option<C>,
         cfg_scale: f32,
@@ -177,10 +179,12 @@ where
                                 secondary_x,
                                 sigma,
                                 step_idx,
+                                attn_ctx,
                                 cond,
                                 geo,
                                 reply,
                             } => {
+                                let _attn_guard = attn_ctx.install();
                                 let mut out_p = vec![0.0f32; primary_x.len()];
                                 let mut out_s = vec![0.0f32; secondary_x.len()];
                                 let res = engine
@@ -206,12 +210,14 @@ where
                                 assigned_windows,
                                 sigma,
                                 step_idx,
+                                attn_ctx,
                                 pos_cond,
                                 neg_cond,
                                 cfg_scale,
                                 base_geo,
                                 reply,
                             } => {
+                                let _attn_guard = attn_ctx.install();
                                 let run = (|| -> Result<Vec<(usize, Vec<f32>, Vec<f32>)>> {
                                     let mut outs = Vec::with_capacity(assigned_windows.len());
                                     for jw in &assigned_windows {
@@ -399,6 +405,7 @@ where
         if self.world_size() < 2 {
             bail!("MultiGpuDiffusionMode::Guidance requires >= 2 GPU ranks");
         }
+        let attn_ctx = dinkster_nn::current_attention_step_context();
         let px_arc = Arc::new(primary_x.to_vec());
         let sx_arc = Arc::new(secondary_x.to_vec());
         let (tx0, rx0) = mpsc::channel();
@@ -410,6 +417,7 @@ where
                 secondary_x: Arc::clone(&sx_arc),
                 sigma,
                 step_idx,
+                attn_ctx,
                 cond: pos_cond.clone(),
                 geo,
                 reply: tx0,
@@ -421,6 +429,7 @@ where
                 secondary_x: sx_arc,
                 sigma,
                 step_idx,
+                attn_ctx,
                 cond: neg_cond.clone(),
                 geo,
                 reply: tx1,
@@ -461,6 +470,7 @@ where
         let windows = plan.windows_for_step(step_idx)?;
         let num_w = windows.len();
 
+        let attn_ctx = dinkster_nn::current_attention_step_context();
         let px_arc = Arc::new(primary_x.to_vec());
         let sx_arc = Arc::new(secondary_x.to_vec());
         let mut rxs = Vec::with_capacity(world);
@@ -485,6 +495,7 @@ where
                     assigned_windows: assigned,
                     sigma,
                     step_idx,
+                    attn_ctx,
                     pos_cond: pos_cond.clone(),
                     neg_cond: neg_cond.cloned(),
                     cfg_scale,

@@ -3701,3 +3701,126 @@ pub unsafe extern "C" fn dk_t5_encoder_resume_on_gpu(
         }
     }
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_ffi_attention_capabilities(
+    out_has_cudnn: *mut i32,
+    out_cudnn_version: *mut usize,
+    out_has_sage3_nvfp4: *mut i32,
+) {
+    if !out_has_cudnn.is_null() {
+        *out_has_cudnn = i32::from(dinkster_kernels::dk_has_cudnn_sdpa());
+    }
+    if !out_cudnn_version.is_null() {
+        *out_cudnn_version = dinkster_kernels::dk_cudnn_version();
+    }
+    if !out_has_sage3_nvfp4.is_null() {
+        *out_has_sage3_nvfp4 = i32::from(dinkster_kernels::dk_has_sage3_nvfp4());
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_ffi_attention_prewarm(
+    workspace_ptr: *mut c_void,
+    workspace_bytes: usize,
+) {
+    dinkster_kernels::dk_set_attention_workspace(workspace_ptr, workspace_bytes);
+    dinkster_kernels::dk_prewarm_fa_tma_ws();
+    dinkster_kernels::dk_prewarm_sage3_nvfp4();
+    dinkster_kernels::dk_prewarm_cudnn_sdpa();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_ffi_attention_fwd(
+    policy_name: *const c_char,
+    q: *const c_void,
+    q_stride_b: usize,
+    q_stride_s: usize,
+    k: *const c_void,
+    k_stride_b: usize,
+    k_stride_s: usize,
+    v: *const c_void,
+    v_stride_b: usize,
+    v_stride_s: usize,
+    out: *mut c_void,
+    o_stride_b: usize,
+    o_stride_s: usize,
+    workspace_ptr: *mut c_void,
+    workspace_bytes: usize,
+    b: usize,
+    sq: usize,
+    skv: usize,
+    hq: usize,
+    hkv: usize,
+    head_dim: usize,
+    is_bf16: i32,
+    is_causal: i32,
+    step_idx: usize,
+    total_steps: usize,
+    stream: *mut c_void,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        let p_str = if policy_name.is_null() {
+            "auto_exact"
+        } else {
+            cstr_to_str(policy_name)?
+        };
+        let policy = dinkster_nn::AttentionPrecisionPolicy::from_name(p_str)?;
+        dinkster_kernels::dk_set_attention_workspace(workspace_ptr, workspace_bytes);
+        let _guard = dinkster_nn::AttentionStepGuard::new(policy, step_idx, total_steps.max(1));
+        if is_bf16 != 0 {
+            dinkster_kernels::flash_attn_bf16_strided_out_checked(
+                q,
+                q_stride_b,
+                q_stride_s,
+                k,
+                k_stride_b,
+                k_stride_s,
+                v,
+                v_stride_b,
+                v_stride_s,
+                out,
+                o_stride_b,
+                o_stride_s,
+                b,
+                sq,
+                skv,
+                hq,
+                hkv,
+                head_dim,
+                is_causal != 0,
+                stream,
+            )
+        } else {
+            dinkster_kernels::flash_attn_f16_strided_out_checked(
+                q,
+                q_stride_b,
+                q_stride_s,
+                k,
+                k_stride_b,
+                k_stride_s,
+                v,
+                v_stride_b,
+                v_stride_s,
+                out,
+                o_stride_b,
+                o_stride_s,
+                b,
+                sq,
+                skv,
+                hq,
+                hkv,
+                head_dim,
+                is_causal != 0,
+                stream,
+            )
+        }
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}

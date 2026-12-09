@@ -24,12 +24,19 @@ use dinkster_kernels::{
     dk_int8_gemv_convrot_fused, dk_mgpu_system_barrier, dk_mxfp8_dequant_tile,
     dk_mxfp8_gemv_fused_bf16, dk_nvfp4_dequant_tile, dk_nvfp4_gemm, dk_nvfp4_gemv_fused_bf16,
     dk_nvfp4_quant_act, dk_nvfp4_w4a16_mma_gemm, dk_rotate_quant_f32_to_i8, dk_scaled_residual_f16,
-    dk_set_cutlass_workspace, dk_svd_residual_m1_bf16, dk_transpose_to_bf16, dk_transpose_to_f32,
-    dk_ulysses_scatter_heads_to_seq_p2p_bf16, dk_ulysses_scatter_seq_to_heads_p2p_bf16,
-    dk_uniform_gated_residual_bf16, dk_w4a8_gemv_i8act_bf16, dk_w4a8_mma_gemm,
-    dk_w4a8_unpack_i8_tile, flash_attn_bf16_checked, flash_attn_bf16_strided_out_checked,
-    launch_cutlass_int8_dequant, launch_cutlass_int8_dequant_residual,
-    launch_quantize_int8_rowwise_convrot64_kernel, EpilogueMode, InputAct,
+    dk_set_attention_workspace, dk_set_cutlass_workspace, dk_svd_residual_m1_bf16,
+    dk_transpose_to_bf16, dk_transpose_to_f32, dk_ulysses_scatter_heads_to_seq_p2p_bf16,
+    dk_ulysses_scatter_seq_to_heads_p2p_bf16, dk_uniform_gated_residual_bf16,
+    dk_w4a8_gemv_i8act_bf16, dk_w4a8_mma_gemm, dk_w4a8_unpack_i8_tile, flash_attn_bf16_checked,
+    flash_attn_bf16_strided_out_checked, launch_cutlass_int8_dequant,
+    launch_cutlass_int8_dequant_residual, launch_quantize_int8_rowwise_convrot64_kernel,
+    EpilogueMode, InputAct,
+};
+pub use dinkster_kernels::{
+    current_attention_step_context, current_effective_attention_graph_tag,
+    current_effective_attention_policy, current_step_may_use_cudnn, default_attention_policy,
+    prewarm_attention_kernels, set_default_attention_policy, AttentionPrecisionPolicy,
+    AttentionStepContext, AttentionStepGuard,
 };
 use dinkster_safetensors::{
     deterministic_layer_seed, gguf::ggml_type_block_info, swap_nibbles_into,

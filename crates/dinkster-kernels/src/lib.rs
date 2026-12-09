@@ -2045,6 +2045,945 @@ extern "C" {
         is_causal: i32,
         stream: *mut c_void,
     );
+
+    pub fn dk_set_attention_workspace(ptr: *mut c_void, cap_bytes: usize);
+    pub fn dk_get_attention_workspace(out_ptr: *mut *mut c_void, out_cap_bytes: *mut usize);
+    pub fn dk_prewarm_cudnn_sdpa();
+    pub fn dk_has_cudnn_sdpa() -> bool;
+    pub fn dk_cudnn_version() -> usize;
+    pub fn dk_cudnn_sdpa_fwd(
+        q: *const c_void,
+        q_stride_b: i64,
+        q_stride_s: i64,
+        q_stride_h: i64,
+        k: *const c_void,
+        k_stride_b: i64,
+        k_stride_s: i64,
+        k_stride_h: i64,
+        v: *const c_void,
+        v_stride_b: i64,
+        v_stride_s: i64,
+        v_stride_h: i64,
+        out: *mut c_void,
+        o_stride_b: i64,
+        o_stride_s: i64,
+        o_stride_h: i64,
+        explicit_ws: *mut c_void,
+        explicit_ws_bytes: usize,
+        b: i32,
+        sq: i32,
+        skv: i32,
+        hq: i32,
+        hkv: i32,
+        head_dim: i32,
+        is_bf16: i32,
+        is_causal: i32,
+        stream: *mut c_void,
+    ) -> bool;
+
+    pub fn dk_prewarm_fa_tma_ws();
+    pub fn dk_fa_tma_ws_fwd(
+        q: *const c_void,
+        q_stride_b: i64,
+        q_stride_s: i64,
+        q_stride_h: i64,
+        k: *const c_void,
+        k_stride_b: i64,
+        k_stride_s: i64,
+        k_stride_h: i64,
+        v: *const c_void,
+        v_stride_b: i64,
+        v_stride_s: i64,
+        v_stride_h: i64,
+        out: *mut c_void,
+        o_stride_b: i64,
+        o_stride_s: i64,
+        o_stride_h: i64,
+        b: i32,
+        sq: i32,
+        skv: i32,
+        hq: i32,
+        hkv: i32,
+        head_dim: i32,
+        is_bf16: i32,
+        is_causal: i32,
+        stream: *mut c_void,
+    ) -> bool;
+
+    pub fn dk_prewarm_sage3_nvfp4();
+    pub fn dk_has_sage3_nvfp4() -> bool;
+    pub fn dk_sage3_nvfp4_scratch_bytes(
+        b: i32,
+        sq: i32,
+        skv: i32,
+        hq: i32,
+        hkv: i32,
+        head_dim: i32,
+        per_block_mean: i32,
+    ) -> usize;
+    pub fn dk_sage3_nvfp4_attn_fwd(
+        q: *const c_void,
+        q_stride_b: i64,
+        q_stride_s: i64,
+        q_stride_h: i64,
+        k: *const c_void,
+        k_stride_b: i64,
+        k_stride_s: i64,
+        k_stride_h: i64,
+        v: *const c_void,
+        v_stride_b: i64,
+        v_stride_s: i64,
+        v_stride_h: i64,
+        out: *mut c_void,
+        o_stride_b: i64,
+        o_stride_s: i64,
+        o_stride_h: i64,
+        scratch: *mut c_void,
+        scratch_bytes: usize,
+        b: i32,
+        sq: i32,
+        skv: i32,
+        hq: i32,
+        hkv: i32,
+        head_dim: i32,
+        is_bf16: i32,
+        is_causal: i32,
+        per_block_mean: i32,
+        stream: *mut c_void,
+    ) -> bool;
+}
+
+// ============================================================================
+// Unified Attention Precision Policy & Per-Step Hybrid Routing
+// ============================================================================
+
+/// Selects the attention kernel precision and execution backend across all models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AttentionPrecisionPolicy {
+    /// Highest-throughput exact `BF16` / `FP16` kernel available (`cuDNN 9` C-Graph when present at
+    /// medium/long sequences, else built-in `sm_90+` TMA + Warp-Specialized FMHA, else `cp.async` FA2).
+    AutoExact = 0,
+    /// Built-in zero-DLL open-source `sm_90+` TMA + Warp-Specialized `BF16` / `FP16` FMHA.
+    BuiltinTmaBf16 = 1,
+    /// Built-in `cp.async` FlashAttention-2 `BF16` / `FP16` kernel.
+    BuiltinFa2Bf16 = 2,
+    /// Dynamic `libcudnn.so.9` / `cudnn64_9.dll` C-Graph SDPA (falls back cleanly if absent).
+    CudnnBf16 = 3,
+    /// `SageAttention2++` (`FP8 E4M3` `QK^T` + `FP8` `PV` with online softmax tile skip) on `>= 256` tokens.
+    Sage2Fp8 = 4,
+    /// Blackwell (`sm_120a`) `SageAttention3` Microscaling `NVFP4` (`E2M1` + `UE4M3` two-level block scaling
+    /// + read-only `Q/K/V` mean-subtraction & `delta_s` synthesis) on `>= 256` tokens.
+    Sage3NvFp4 = 5,
+    /// Near-lossless hybrid schedule: exact `BF16`/`FP16` (`AutoExact`) on boundary steps `0` and `N - 1`
+    /// (when `N >= 3`), and `Sage3NvFp4` (or `Sage2Fp8` on `< sm_120`) on interior steps `1 .. N - 1`.
+    HybridLossless = 6,
+}
+
+impl Default for AttentionPrecisionPolicy {
+    fn default() -> Self {
+        default_attention_policy()
+    }
+}
+
+impl AttentionPrecisionPolicy {
+    pub fn from_name(name: &str) -> Result<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "auto_exact" | "exact" | "bf16" | "fp16" => Ok(Self::AutoExact),
+            "tma" | "tma_ws" | "builtin_tma" | "builtin_tma_bf16" => Ok(Self::BuiltinTmaBf16),
+            "fa2" | "flash_attn2" | "builtin_fa2" | "builtin_fa2_bf16" => Ok(Self::BuiltinFa2Bf16),
+            "cudnn" | "cudnn9" | "cudnn_bf16" | "cudnn_sdpa" => Ok(Self::CudnnBf16),
+            "sage2" | "sage2_fp8" | "fp8" | "sage_fp8" => Ok(Self::Sage2Fp8),
+            "sage3" | "sage3_nvfp4" | "nvfp4" | "fp4" | "sage_nvfp4" => Ok(Self::Sage3NvFp4),
+            "hybrid" | "hybrid_lossless" | "sage3_hybrid" | "lossless_hybrid" => {
+                Ok(Self::HybridLossless)
+            }
+            other => bail!(
+                "Unknown attention_policy '{other}' (expected auto_exact, builtin_tma_bf16, builtin_fa2_bf16, cudnn_bf16, sage2_fp8, sage3_nvfp4, or hybrid_lossless)"
+            ),
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoExact => "auto_exact",
+            Self::BuiltinTmaBf16 => "builtin_tma_bf16",
+            Self::BuiltinFa2Bf16 => "builtin_fa2_bf16",
+            Self::CudnnBf16 => "cudnn_bf16",
+            Self::Sage2Fp8 => "sage2_fp8",
+            Self::Sage3NvFp4 => "sage3_nvfp4",
+            Self::HybridLossless => "hybrid_lossless",
+        }
+    }
+
+    #[inline]
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::BuiltinTmaBf16,
+            2 => Self::BuiltinFa2Bf16,
+            3 => Self::CudnnBf16,
+            4 => Self::Sage2Fp8,
+            5 => Self::Sage3NvFp4,
+            6 => Self::HybridLossless,
+            _ => Self::AutoExact,
+        }
+    }
+}
+
+static DEFAULT_ATTN_POLICY_ATOMIC: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(255);
+
+#[inline]
+pub fn default_attention_policy() -> AttentionPrecisionPolicy {
+    use std::sync::atomic::Ordering;
+    let cur = DEFAULT_ATTN_POLICY_ATOMIC.load(Ordering::Relaxed);
+    if cur != 255 {
+        return AttentionPrecisionPolicy::from_u8(cur);
+    }
+    let parsed = std::env::var("DK_ATTN_POLICY")
+        .ok()
+        .and_then(|s| AttentionPrecisionPolicy::from_name(&s).ok())
+        .unwrap_or(AttentionPrecisionPolicy::AutoExact);
+    let _ = DEFAULT_ATTN_POLICY_ATOMIC.compare_exchange(
+        255,
+        parsed as u8,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+    AttentionPrecisionPolicy::from_u8(DEFAULT_ATTN_POLICY_ATOMIC.load(Ordering::Relaxed))
+}
+
+#[inline]
+pub fn set_default_attention_policy(policy: AttentionPrecisionPolicy) {
+    DEFAULT_ATTN_POLICY_ATOMIC.store(policy as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Thread-propagatable snapshot of the active `(policy, step_idx, total_steps)` denoising step context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttentionStepContext {
+    pub active: bool,
+    pub policy: AttentionPrecisionPolicy,
+    pub step_idx: usize,
+    pub total_steps: usize,
+}
+
+impl Default for AttentionStepContext {
+    fn default() -> Self {
+        Self {
+            active: false,
+            policy: AttentionPrecisionPolicy::AutoExact,
+            step_idx: 0,
+            total_steps: 1,
+        }
+    }
+}
+
+impl AttentionStepContext {
+    #[inline]
+    pub fn new(policy: AttentionPrecisionPolicy, step_idx: usize, total_steps: usize) -> Self {
+        Self {
+            active: true,
+            policy,
+            step_idx,
+            total_steps: total_steps.max(1),
+        }
+    }
+
+    #[inline]
+    pub fn install(self) -> AttentionStepGuard {
+        AttentionStepGuard::from_context(self)
+    }
+
+    #[inline]
+    pub fn resolve_effective_policy(self) -> AttentionPrecisionPolicy {
+        let base = if self.active {
+            self.policy
+        } else {
+            default_attention_policy()
+        };
+        match base {
+            AttentionPrecisionPolicy::HybridLossless => {
+                let is_boundary = if self.total_steps >= 12 {
+                    self.step_idx < 2 || self.step_idx + 2 >= self.total_steps
+                } else if self.total_steps >= 3 {
+                    self.step_idx == 0 || self.step_idx + 1 >= self.total_steps
+                } else {
+                    false
+                };
+                if is_boundary {
+                    AttentionPrecisionPolicy::AutoExact
+                } else {
+                    let has_s3 = unsafe { dk_has_sage3_nvfp4() };
+                    if has_s3 {
+                        AttentionPrecisionPolicy::Sage3NvFp4
+                    } else {
+                        AttentionPrecisionPolicy::Sage2Fp8
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+}
+
+std::thread_local! {
+    static TLS_ATTN_STEP_CTX: std::cell::Cell<AttentionStepContext> =
+        const { std::cell::Cell::new(AttentionStepContext {
+            active: false,
+            policy: AttentionPrecisionPolicy::AutoExact,
+            step_idx: 0,
+            total_steps: 1,
+        }) };
+}
+
+/// RAII scope guard pushing an `AttentionStepContext` onto the current OS thread (restoring previous state on drop).
+pub struct AttentionStepGuard {
+    prev: AttentionStepContext,
+}
+
+impl AttentionStepGuard {
+    #[inline]
+    pub fn new(policy: AttentionPrecisionPolicy, step_idx: usize, total_steps: usize) -> Self {
+        Self::from_context(AttentionStepContext::new(policy, step_idx, total_steps))
+    }
+
+    #[inline]
+    pub fn from_context(ctx: AttentionStepContext) -> Self {
+        let prev = TLS_ATTN_STEP_CTX.with(|c| {
+            let old = c.get();
+            c.set(ctx);
+            old
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for AttentionStepGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = self.prev;
+        TLS_ATTN_STEP_CTX.with(|c| c.set(prev));
+    }
+}
+
+#[inline]
+pub fn current_attention_step_context() -> AttentionStepContext {
+    TLS_ATTN_STEP_CTX.with(|c| c.get())
+}
+
+#[inline]
+pub fn current_effective_attention_policy() -> AttentionPrecisionPolicy {
+    current_attention_step_context().resolve_effective_policy()
+}
+
+/// Returns a deterministic 64-bit tag identifying the current step's effective attention kernel family
+/// so `BlockStreamer` separates `CUgraph` buckets cleanly across `HybridLossless` boundary vs interior steps.
+#[inline]
+pub fn current_effective_attention_graph_tag() -> u64 {
+    (current_effective_attention_policy() as u64).wrapping_add(1)
+}
+
+/// Returns `true` if the current step's effective attention policy may dispatch into dynamic `cuDNN 9` SDPA.
+#[inline]
+pub fn current_step_may_use_cudnn() -> bool {
+    matches!(
+        current_effective_attention_policy(),
+        AttentionPrecisionPolicy::AutoExact | AttentionPrecisionPolicy::CudnnBf16
+    ) && unsafe { dk_has_cudnn_sdpa() }
+}
+
+/// Prewarms dynamic shared-memory attributes (`> 48 KB` opt-in SMEM) and optional `cudnnHandle_t`
+/// outside CUDA stream capture. Each underlying C++ prewarm routine caches per-device initialization atomically.
+#[inline]
+pub fn prewarm_attention_kernels() {
+    unsafe {
+        dk_prewarm_fa_tma_ws();
+        dk_prewarm_sage3_nvfp4();
+        if current_step_may_use_cudnn() {
+            dk_prewarm_cudnn_sdpa();
+        }
+    }
+}
+
+/// Sequence length threshold at or above which `AutoExact` prefers `cuDNN 9` C-Graph SDPA / TMA WS on GQA (`hq != hkv`).
+const AUTO_EXACT_GQA_CUDNN_MIN_SEQ: usize = 2048;
+/// Minimum query/KV token length for quantized `SageAttention2++` / `SageAttention3` modes
+/// (keeps tiny text cross-attention layers in exact `BF16` / `FP16`).
+const LOWBIT_ATTN_MIN_SEQ: usize = 256;
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn run_exact_attn_hierarchy(
+    policy: AttentionPrecisionPolicy,
+    q: *const c_void,
+    q_stride_b: usize,
+    q_stride_s: usize,
+    k: *const c_void,
+    k_stride_b: usize,
+    k_stride_s: usize,
+    v: *const c_void,
+    v_stride_b: usize,
+    v_stride_s: usize,
+    out: *mut c_void,
+    o_stride_b: usize,
+    o_stride_s: usize,
+    b: usize,
+    sq: usize,
+    skv: usize,
+    hq: usize,
+    hkv: usize,
+    head_dim: usize,
+    is_bf16: bool,
+    is_causal: bool,
+    stream: *mut c_void,
+) -> bool {
+    let dt_flag = i32::from(is_bf16);
+    let causal_flag = i32::from(is_causal);
+    let hd = head_dim as i64;
+
+    match policy {
+        AttentionPrecisionPolicy::BuiltinFa2Bf16 => {
+            if dk_fa2_fwd(
+                q,
+                q_stride_b as i64,
+                q_stride_s as i64,
+                hd,
+                k,
+                k_stride_b as i64,
+                k_stride_s as i64,
+                hd,
+                v,
+                v_stride_b as i64,
+                v_stride_s as i64,
+                hd,
+                out,
+                o_stride_b as i64,
+                o_stride_s as i64,
+                hd,
+                b as i32,
+                sq as i32,
+                skv as i32,
+                hq as i32,
+                hkv as i32,
+                head_dim as i32,
+                dt_flag,
+                causal_flag,
+                stream,
+            ) {
+                return true;
+            }
+        }
+        AttentionPrecisionPolicy::BuiltinTmaBf16 => {
+            if dk_fa_tma_ws_fwd(
+                q,
+                q_stride_b as i64,
+                q_stride_s as i64,
+                hd,
+                k,
+                k_stride_b as i64,
+                k_stride_s as i64,
+                hd,
+                v,
+                v_stride_b as i64,
+                v_stride_s as i64,
+                hd,
+                out,
+                o_stride_b as i64,
+                o_stride_s as i64,
+                hd,
+                b as i32,
+                sq as i32,
+                skv as i32,
+                hq as i32,
+                hkv as i32,
+                head_dim as i32,
+                dt_flag,
+                causal_flag,
+                stream,
+            ) {
+                return true;
+            }
+            if dk_fa2_fwd(
+                q,
+                q_stride_b as i64,
+                q_stride_s as i64,
+                hd,
+                k,
+                k_stride_b as i64,
+                k_stride_s as i64,
+                hd,
+                v,
+                v_stride_b as i64,
+                v_stride_s as i64,
+                hd,
+                out,
+                o_stride_b as i64,
+                o_stride_s as i64,
+                hd,
+                b as i32,
+                sq as i32,
+                skv as i32,
+                hq as i32,
+                hkv as i32,
+                head_dim as i32,
+                dt_flag,
+                causal_flag,
+                stream,
+            ) {
+                return true;
+            }
+        }
+        AttentionPrecisionPolicy::CudnnBf16 => {
+            if dk_cudnn_sdpa_fwd(
+                q,
+                q_stride_b as i64,
+                q_stride_s as i64,
+                hd,
+                k,
+                k_stride_b as i64,
+                k_stride_s as i64,
+                hd,
+                v,
+                v_stride_b as i64,
+                v_stride_s as i64,
+                hd,
+                out,
+                o_stride_b as i64,
+                o_stride_s as i64,
+                hd,
+                std::ptr::null_mut(),
+                0,
+                b as i32,
+                sq as i32,
+                skv as i32,
+                hq as i32,
+                hkv as i32,
+                head_dim as i32,
+                dt_flag,
+                causal_flag,
+                stream,
+            ) {
+                return true;
+            }
+            if dk_fa_tma_ws_fwd(
+                q,
+                q_stride_b as i64,
+                q_stride_s as i64,
+                hd,
+                k,
+                k_stride_b as i64,
+                k_stride_s as i64,
+                hd,
+                v,
+                v_stride_b as i64,
+                v_stride_s as i64,
+                hd,
+                out,
+                o_stride_b as i64,
+                o_stride_s as i64,
+                hd,
+                b as i32,
+                sq as i32,
+                skv as i32,
+                hq as i32,
+                hkv as i32,
+                head_dim as i32,
+                dt_flag,
+                causal_flag,
+                stream,
+            ) {
+                return true;
+            }
+            if dk_fa2_fwd(
+                q,
+                q_stride_b as i64,
+                q_stride_s as i64,
+                hd,
+                k,
+                k_stride_b as i64,
+                k_stride_s as i64,
+                hd,
+                v,
+                v_stride_b as i64,
+                v_stride_s as i64,
+                hd,
+                out,
+                o_stride_b as i64,
+                o_stride_s as i64,
+                hd,
+                b as i32,
+                sq as i32,
+                skv as i32,
+                hq as i32,
+                hkv as i32,
+                head_dim as i32,
+                dt_flag,
+                causal_flag,
+                stream,
+            ) {
+                return true;
+            }
+        }
+        _ => {
+            // `AutoExact` (and fallback from `Sage2Fp8` / `Sage3NvFp4`):
+            // On GQA (`hq != hkv`) at medium/long sequences (`>= 2048`), dynamic `cuDNN 9` C-Graph SDPA
+            // and built-in `sm_90+` TMA Warp-Specialized FMHA outperform `cp.async` FA2.
+            // On MHA (`hq == hkv`), our 8-warp `dk_fa2_fwd` sustains up to 393 TFLOPS on `sm_120`
+            // (exceeding both PyTorch `cuDNN 9` SDPA and 12-warp TMA WS where 4 warps are dedicated to TMA).
+            if hq != hkv
+                && sq >= AUTO_EXACT_GQA_CUDNN_MIN_SEQ
+                && skv >= AUTO_EXACT_GQA_CUDNN_MIN_SEQ
+            {
+                if dk_has_cudnn_sdpa()
+                    && dk_cudnn_sdpa_fwd(
+                        q,
+                        q_stride_b as i64,
+                        q_stride_s as i64,
+                        hd,
+                        k,
+                        k_stride_b as i64,
+                        k_stride_s as i64,
+                        hd,
+                        v,
+                        v_stride_b as i64,
+                        v_stride_s as i64,
+                        hd,
+                        out,
+                        o_stride_b as i64,
+                        o_stride_s as i64,
+                        hd,
+                        std::ptr::null_mut(),
+                        0,
+                        b as i32,
+                        sq as i32,
+                        skv as i32,
+                        hq as i32,
+                        hkv as i32,
+                        head_dim as i32,
+                        dt_flag,
+                        causal_flag,
+                        stream,
+                    )
+                {
+                    return true;
+                }
+                if dk_fa_tma_ws_fwd(
+                    q,
+                    q_stride_b as i64,
+                    q_stride_s as i64,
+                    hd,
+                    k,
+                    k_stride_b as i64,
+                    k_stride_s as i64,
+                    hd,
+                    v,
+                    v_stride_b as i64,
+                    v_stride_s as i64,
+                    hd,
+                    out,
+                    o_stride_b as i64,
+                    o_stride_s as i64,
+                    hd,
+                    b as i32,
+                    sq as i32,
+                    skv as i32,
+                    hq as i32,
+                    hkv as i32,
+                    head_dim as i32,
+                    dt_flag,
+                    causal_flag,
+                    stream,
+                ) {
+                    return true;
+                }
+            }
+            if dk_fa2_fwd(
+                q,
+                q_stride_b as i64,
+                q_stride_s as i64,
+                hd,
+                k,
+                k_stride_b as i64,
+                k_stride_s as i64,
+                hd,
+                v,
+                v_stride_b as i64,
+                v_stride_s as i64,
+                hd,
+                out,
+                o_stride_b as i64,
+                o_stride_s as i64,
+                hd,
+                b as i32,
+                sq as i32,
+                skv as i32,
+                hq as i32,
+                hkv as i32,
+                head_dim as i32,
+                dt_flag,
+                causal_flag,
+                stream,
+            ) {
+                return true;
+            }
+            if dk_fa_tma_ws_fwd(
+                q,
+                q_stride_b as i64,
+                q_stride_s as i64,
+                hd,
+                k,
+                k_stride_b as i64,
+                k_stride_s as i64,
+                hd,
+                v,
+                v_stride_b as i64,
+                v_stride_s as i64,
+                hd,
+                out,
+                o_stride_b as i64,
+                o_stride_s as i64,
+                hd,
+                b as i32,
+                sq as i32,
+                skv as i32,
+                hq as i32,
+                hkv as i32,
+                head_dim as i32,
+                dt_flag,
+                causal_flag,
+                stream,
+            ) {
+                return true;
+            }
+            if dk_has_cudnn_sdpa()
+                && dk_cudnn_sdpa_fwd(
+                    q,
+                    q_stride_b as i64,
+                    q_stride_s as i64,
+                    hd,
+                    k,
+                    k_stride_b as i64,
+                    k_stride_s as i64,
+                    hd,
+                    v,
+                    v_stride_b as i64,
+                    v_stride_s as i64,
+                    hd,
+                    out,
+                    o_stride_b as i64,
+                    o_stride_s as i64,
+                    hd,
+                    std::ptr::null_mut(),
+                    0,
+                    b as i32,
+                    sq as i32,
+                    skv as i32,
+                    hq as i32,
+                    hkv as i32,
+                    head_dim as i32,
+                    dt_flag,
+                    causal_flag,
+                    stream,
+                )
+            {
+                return true;
+            }
+        }
+    }
+
+    if o_stride_s == hq * head_dim && o_stride_b == sq * hq * head_dim {
+        let rc = if is_bf16 {
+            dk_flash_attn_bf16(
+                q,
+                q_stride_b as i64,
+                q_stride_s as i64,
+                k,
+                k_stride_b as i64,
+                k_stride_s as i64,
+                v,
+                v_stride_b as i64,
+                v_stride_s as i64,
+                out,
+                b as i32,
+                sq as i32,
+                skv as i32,
+                hq as i32,
+                hkv as i32,
+                head_dim as i32,
+                causal_flag,
+                stream,
+            )
+        } else {
+            dk_flash_attn_f16(
+                q,
+                q_stride_b as i64,
+                q_stride_s as i64,
+                k,
+                k_stride_b as i64,
+                k_stride_s as i64,
+                v,
+                v_stride_b as i64,
+                v_stride_s as i64,
+                out,
+                b as i32,
+                sq as i32,
+                skv as i32,
+                hq as i32,
+                hkv as i32,
+                head_dim as i32,
+                causal_flag,
+                stream,
+            )
+        };
+        if rc == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn flash_attn_strided_out_dispatch(
+    q: *const c_void,
+    q_stride_b: usize,
+    q_stride_s: usize,
+    k: *const c_void,
+    k_stride_b: usize,
+    k_stride_s: usize,
+    v: *const c_void,
+    v_stride_b: usize,
+    v_stride_s: usize,
+    out: *mut c_void,
+    o_stride_b: usize,
+    o_stride_s: usize,
+    b: usize,
+    sq: usize,
+    skv: usize,
+    hq: usize,
+    hkv: usize,
+    head_dim: usize,
+    is_bf16: bool,
+    is_causal: bool,
+    stream: *mut c_void,
+) -> Result<()> {
+    let eff_policy = current_effective_attention_policy();
+    let hd = head_dim as i64;
+
+    if matches!(
+        eff_policy,
+        AttentionPrecisionPolicy::Sage3NvFp4 | AttentionPrecisionPolicy::Sage2Fp8
+    ) && sq >= LOWBIT_ATTN_MIN_SEQ
+        && skv >= LOWBIT_ATTN_MIN_SEQ
+        && (head_dim == 64 || head_dim == 128)
+    {
+        let mut ws_ptr: *mut c_void = std::ptr::null_mut();
+        let mut ws_cap: usize = 0;
+        dk_get_attention_workspace(&mut ws_ptr, &mut ws_cap);
+        if !ws_ptr.is_null() && ws_cap > 0 {
+            if eff_policy == AttentionPrecisionPolicy::Sage3NvFp4
+                && dk_sage3_nvfp4_attn_fwd(
+                    q,
+                    q_stride_b as i64,
+                    q_stride_s as i64,
+                    hd,
+                    k,
+                    k_stride_b as i64,
+                    k_stride_s as i64,
+                    hd,
+                    v,
+                    v_stride_b as i64,
+                    v_stride_s as i64,
+                    hd,
+                    out,
+                    o_stride_b as i64,
+                    o_stride_s as i64,
+                    hd,
+                    ws_ptr,
+                    ws_cap,
+                    b as i32,
+                    sq as i32,
+                    skv as i32,
+                    hq as i32,
+                    hkv as i32,
+                    head_dim as i32,
+                    i32::from(is_bf16),
+                    i32::from(is_causal),
+                    1,
+                    stream,
+                )
+            {
+                return Ok(());
+            }
+            if is_bf16
+                && dk_fp8_pvskip_attn_bf16(
+                    q,
+                    q_stride_b as i64,
+                    q_stride_s as i64,
+                    hd,
+                    k,
+                    k_stride_b as i64,
+                    k_stride_s as i64,
+                    hd,
+                    v,
+                    v_stride_b as i64,
+                    v_stride_s as i64,
+                    hd,
+                    out,
+                    o_stride_b as i64,
+                    o_stride_s as i64,
+                    hd,
+                    ws_ptr,
+                    ws_cap,
+                    b as i32,
+                    sq as i32,
+                    skv as i32,
+                    hq as i32,
+                    hkv as i32,
+                    head_dim as i32,
+                    i32::from(is_causal),
+                    0.0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    stream,
+                )
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    if run_exact_attn_hierarchy(
+        eff_policy,
+        q,
+        q_stride_b,
+        q_stride_s,
+        k,
+        k_stride_b,
+        k_stride_s,
+        v,
+        v_stride_b,
+        v_stride_s,
+        out,
+        o_stride_b,
+        o_stride_s,
+        b,
+        sq,
+        skv,
+        hq,
+        hkv,
+        head_dim,
+        is_bf16,
+        is_causal,
+        stream,
+    ) {
+        return Ok(());
+    }
+
+    bail!(
+        "flash_attn strided_out unsupported head_dim={head_dim} (is_bf16={is_bf16}, policy={})",
+        eff_policy.as_str()
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2070,61 +3009,29 @@ pub unsafe fn flash_attn_bf16_strided_out_checked(
     is_causal: bool,
     stream: *mut c_void,
 ) -> Result<()> {
-    if dk_fa2_fwd(
+    flash_attn_strided_out_dispatch(
         q,
-        q_stride_b as i64,
-        q_stride_s as i64,
-        head_dim as i64,
+        q_stride_b,
+        q_stride_s,
         k,
-        k_stride_b as i64,
-        k_stride_s as i64,
-        head_dim as i64,
+        k_stride_b,
+        k_stride_s,
         v,
-        v_stride_b as i64,
-        v_stride_s as i64,
-        head_dim as i64,
+        v_stride_b,
+        v_stride_s,
         out,
-        o_stride_b as i64,
-        o_stride_s as i64,
-        head_dim as i64,
-        b as i32,
-        sq as i32,
-        skv as i32,
-        hq as i32,
-        hkv as i32,
-        head_dim as i32,
-        1,
-        i32::from(is_causal),
+        o_stride_b,
+        o_stride_s,
+        b,
+        sq,
+        skv,
+        hq,
+        hkv,
+        head_dim,
+        true,
+        is_causal,
         stream,
-    ) {
-        return Ok(());
-    }
-    if o_stride_s == hq * head_dim && o_stride_b == sq * hq * head_dim {
-        let rc = dk_flash_attn_bf16(
-            q,
-            q_stride_b as i64,
-            q_stride_s as i64,
-            k,
-            k_stride_b as i64,
-            k_stride_s as i64,
-            v,
-            v_stride_b as i64,
-            v_stride_s as i64,
-            out,
-            b as i32,
-            sq as i32,
-            skv as i32,
-            hq as i32,
-            hkv as i32,
-            head_dim as i32,
-            i32::from(is_causal),
-            stream,
-        );
-        if rc == 0 {
-            return Ok(());
-        }
-    }
-    bail!("flash_attn_bf16_strided_out_checked unsupported head_dim={head_dim} or output stride");
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2175,6 +3082,54 @@ pub unsafe fn flash_attn_bf16_checked(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub unsafe fn flash_attn_f16_strided_out_checked(
+    q: *const c_void,
+    q_stride_b: usize,
+    q_stride_s: usize,
+    k: *const c_void,
+    k_stride_b: usize,
+    k_stride_s: usize,
+    v: *const c_void,
+    v_stride_b: usize,
+    v_stride_s: usize,
+    out: *mut c_void,
+    o_stride_b: usize,
+    o_stride_s: usize,
+    b: usize,
+    sq: usize,
+    skv: usize,
+    hq: usize,
+    hkv: usize,
+    head_dim: usize,
+    is_causal: bool,
+    stream: *mut c_void,
+) -> Result<()> {
+    flash_attn_strided_out_dispatch(
+        q,
+        q_stride_b,
+        q_stride_s,
+        k,
+        k_stride_b,
+        k_stride_s,
+        v,
+        v_stride_b,
+        v_stride_s,
+        out,
+        o_stride_b,
+        o_stride_s,
+        b,
+        sq,
+        skv,
+        hq,
+        hkv,
+        head_dim,
+        false,
+        is_causal,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn flash_attn_f16_checked(
     q: *const c_void,
     q_stride_b: usize,
@@ -2197,59 +3152,28 @@ pub unsafe fn flash_attn_f16_checked(
 ) -> Result<()> {
     let o_stride_s = hq * head_dim;
     let o_stride_b = sq * o_stride_s;
-    if dk_fa2_fwd(
+    flash_attn_f16_strided_out_checked(
         q,
-        q_stride_b as i64,
-        q_stride_s as i64,
-        head_dim as i64,
+        q_stride_b,
+        q_stride_s,
         k,
-        k_stride_b as i64,
-        k_stride_s as i64,
-        head_dim as i64,
+        k_stride_b,
+        k_stride_s,
         v,
-        v_stride_b as i64,
-        v_stride_s as i64,
-        head_dim as i64,
+        v_stride_b,
+        v_stride_s,
         out,
-        o_stride_b as i64,
-        o_stride_s as i64,
-        head_dim as i64,
-        b as i32,
-        sq as i32,
-        skv as i32,
-        hq as i32,
-        hkv as i32,
-        head_dim as i32,
-        0,
-        i32::from(is_causal),
+        o_stride_b,
+        o_stride_s,
+        b,
+        sq,
+        skv,
+        hq,
+        hkv,
+        head_dim,
+        is_causal,
         stream,
-    ) {
-        return Ok(());
-    }
-    let rc = dk_flash_attn_f16(
-        q,
-        q_stride_b as i64,
-        q_stride_s as i64,
-        k,
-        k_stride_b as i64,
-        k_stride_s as i64,
-        v,
-        v_stride_b as i64,
-        v_stride_s as i64,
-        out,
-        b as i32,
-        sq as i32,
-        skv as i32,
-        hq as i32,
-        hkv as i32,
-        head_dim as i32,
-        i32::from(is_causal),
-        stream,
-    );
-    if rc != 0 {
-        bail!("dk_flash_attn_f16 unsupported head_dim={head_dim}");
-    }
-    Ok(())
+    )
 }
 
 /// Computes the 256-byte-aligned scratch buffer byte size required by `ck_int8_sdpa_strided`.
@@ -2634,10 +3558,97 @@ mod cpu_stubs {
         dk_patchify_2d_nchw_f32(src_nchw: *const f32, dst_patches: *mut f32, b_count: i32, c_in: i32, h_in: i32, w_in: i32, patch_size: i32, stream: *mut c_void);
         dk_vision_act_f32(x: *const f32, out: *mut f32, n: i64, act_mode: i32, stream: *mut c_void);
         dk_strided_sdpa_f32(q: *const f32, q_s_stride: i64, k: *const f32, k_s_stride: i64, v: *const f32, v_s_stride: i64, out: *mut f32, b_count: i32, s_len: i32, heads: i32, head_dim: i32, sm_scale: f32, is_causal: i32, stream: *mut c_void);
+        dk_cudnn_sdpa_fwd(q: *const c_void, q_stride_b: i64, q_stride_s: i64, q_stride_h: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, k_stride_h: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, v_stride_h: i64, out: *mut c_void, o_stride_b: i64, o_stride_s: i64, o_stride_h: i64, explicit_ws: *mut c_void, explicit_ws_bytes: usize, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_bf16: i32, is_causal: i32, stream: *mut c_void) -> bool;
+        dk_fa_tma_ws_fwd(q: *const c_void, q_stride_b: i64, q_stride_s: i64, q_stride_h: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, k_stride_h: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, v_stride_h: i64, out: *mut c_void, o_stride_b: i64, o_stride_s: i64, o_stride_h: i64, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_bf16: i32, is_causal: i32, stream: *mut c_void) -> bool;
+        dk_sage3_nvfp4_attn_fwd(q: *const c_void, q_stride_b: i64, q_stride_s: i64, q_stride_h: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, k_stride_h: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, v_stride_h: i64, out: *mut c_void, o_stride_b: i64, o_stride_s: i64, o_stride_h: i64, scratch: *mut c_void, scratch_bytes: usize, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_bf16: i32, is_causal: i32, per_block_mean: i32, stream: *mut c_void) -> bool;
     }
+    pub unsafe fn dk_set_attention_workspace(_ptr: *mut c_void, _cap_bytes: usize) {}
+    pub unsafe fn dk_get_attention_workspace(out_ptr: *mut *mut c_void, out_cap_bytes: *mut usize) {
+        if !out_ptr.is_null() {
+            *out_ptr = std::ptr::null_mut();
+        }
+        if !out_cap_bytes.is_null() {
+            *out_cap_bytes = 0;
+        }
+    }
+    pub unsafe fn dk_prewarm_cudnn_sdpa() {}
+    pub unsafe fn dk_has_cudnn_sdpa() -> bool { false }
+    pub unsafe fn dk_cudnn_version() -> usize { 0 }
+    pub unsafe fn dk_prewarm_fa_tma_ws() {}
+    pub unsafe fn dk_prewarm_sage3_nvfp4() {}
+    pub unsafe fn dk_has_sage3_nvfp4() -> bool { false }
+    pub unsafe fn dk_sage3_nvfp4_scratch_bytes(_b: i32, _sq: i32, _skv: i32, _hq: i32, _hkv: i32, _head_dim: i32, _pbm: i32) -> usize { 0 }
     pub fn sol_attn_workspace_bytes(_batch: usize, _seq_len: usize, _key_len: usize, _num_heads: usize, _n_tok: usize) -> (usize, usize) {
         (0, 0)
     }
 }
 #[cfg(dk_no_cuda)]
 pub use cpu_stubs::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_attention_precision_policy_and_hybrid_step_routing() {
+        assert_eq!(
+            AttentionPrecisionPolicy::from_name("auto_exact").unwrap(),
+            AttentionPrecisionPolicy::AutoExact
+        );
+        assert_eq!(
+            AttentionPrecisionPolicy::from_name("builtin_tma_bf16").unwrap(),
+            AttentionPrecisionPolicy::BuiltinTmaBf16
+        );
+        assert_eq!(
+            AttentionPrecisionPolicy::from_name("builtin_fa2_bf16").unwrap(),
+            AttentionPrecisionPolicy::BuiltinFa2Bf16
+        );
+        assert_eq!(
+            AttentionPrecisionPolicy::from_name("cudnn_bf16").unwrap(),
+            AttentionPrecisionPolicy::CudnnBf16
+        );
+        assert_eq!(
+            AttentionPrecisionPolicy::from_name("sage2_fp8").unwrap(),
+            AttentionPrecisionPolicy::Sage2Fp8
+        );
+        assert_eq!(
+            AttentionPrecisionPolicy::from_name("sage3_nvfp4").unwrap(),
+            AttentionPrecisionPolicy::Sage3NvFp4
+        );
+        assert_eq!(
+            AttentionPrecisionPolicy::from_name("hybrid_lossless").unwrap(),
+            AttentionPrecisionPolicy::HybridLossless
+        );
+        assert!(AttentionPrecisionPolicy::from_name("nonexistent_mode").is_err());
+
+        {
+            let _g0 = AttentionStepGuard::new(AttentionPrecisionPolicy::HybridLossless, 0, 6);
+            assert_eq!(
+                current_effective_attention_policy(),
+                AttentionPrecisionPolicy::AutoExact
+            );
+            let tag_boundary = current_effective_attention_graph_tag();
+            {
+                let _g2 = AttentionStepGuard::new(AttentionPrecisionPolicy::HybridLossless, 2, 6);
+                let interior = current_effective_attention_policy();
+                assert!(matches!(
+                    interior,
+                    AttentionPrecisionPolicy::Sage3NvFp4 | AttentionPrecisionPolicy::Sage2Fp8
+                ));
+                assert_ne!(current_effective_attention_graph_tag(), tag_boundary);
+            }
+            // Restores outer step 0 boundary guard on drop:
+            assert_eq!(
+                current_effective_attention_policy(),
+                AttentionPrecisionPolicy::AutoExact
+            );
+        }
+        {
+            let _g_last = AttentionStepGuard::new(AttentionPrecisionPolicy::HybridLossless, 5, 6);
+            assert_eq!(
+                current_effective_attention_policy(),
+                AttentionPrecisionPolicy::AutoExact
+            );
+        }
+    }
+}

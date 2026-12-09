@@ -3078,7 +3078,53 @@ bool dk_fp8_pvskip_attn_bf16(
     const size_t vt_fp8_bytes = (bh_kv * static_cast<size_t>(head_dim) * static_cast<size_t>(skv_pad64) + 255u) & ~size_t(255u);
     const size_t v_scale_bytes = (bh_kv * static_cast<size_t>(head_dim) * sizeof(float) + 255u) & ~size_t(255u);
     const size_t v_amax_bytes = (bh_kv * static_cast<size_t>(head_dim) * sizeof(uint32_t) + 255u) & ~size_t(255u);
-    if (k_fp8_scratch_bytes < k_fp8_bytes + k_scale_bytes + vt_fp8_bytes + v_scale_bytes + v_amax_bytes) return false;
+    const size_t total_need = k_fp8_bytes + k_scale_bytes + vt_fp8_bytes + v_scale_bytes + v_amax_bytes;
+    if (k_fp8_scratch_bytes < total_need) {
+        if (b > 1) {
+            const uint8_t* qb = reinterpret_cast<const uint8_t*>(q);
+            const uint8_t* kb = reinterpret_cast<const uint8_t*>(k);
+            const uint8_t* vb = reinterpret_cast<const uint8_t*>(v);
+            uint8_t* ob = reinterpret_cast<uint8_t*>(out);
+            for (int bi = 0; bi < b; ++bi) {
+                if (!dk_fp8_pvskip_attn_bf16(
+                        qb + int64_t(bi) * q_stride_b * 2, q_stride_b, q_stride_s, q_stride_h,
+                        kb + int64_t(bi) * k_stride_b * 2, k_stride_b, k_stride_s, k_stride_h,
+                        vb + int64_t(bi) * v_stride_b * 2, v_stride_b, v_stride_s, v_stride_h,
+                        ob + int64_t(bi) * o_stride_b * 2, o_stride_b, o_stride_s, o_stride_h,
+                        k_fp8_scratch, k_fp8_scratch_bytes,
+                        1, sq, skv, hq, hkv, head_dim, is_causal, pv_skip_eps,
+                        skipped_tiles_out, total_tiles_out, stream)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (hkv > 1) {
+            const int ratio = hq / hkv;
+            int ch_hkv = hkv / 2;
+            const uint8_t* qb = reinterpret_cast<const uint8_t*>(q);
+            const uint8_t* kb = reinterpret_cast<const uint8_t*>(k);
+            const uint8_t* vb = reinterpret_cast<const uint8_t*>(v);
+            uint8_t* ob = reinterpret_cast<uint8_t*>(out);
+            for (int hk0 = 0; hk0 < hkv; hk0 += ch_hkv) {
+                int cur_hkv = (hkv - hk0 < ch_hkv) ? (hkv - hk0) : ch_hkv;
+                int cur_hq = cur_hkv * ratio;
+                int hq0 = hk0 * ratio;
+                if (!dk_fp8_pvskip_attn_bf16(
+                        qb + int64_t(hq0) * q_stride_h * 2, q_stride_b, q_stride_s, q_stride_h,
+                        kb + int64_t(hk0) * k_stride_h * 2, k_stride_b, k_stride_s, k_stride_h,
+                        vb + int64_t(hk0) * v_stride_h * 2, v_stride_b, v_stride_s, v_stride_h,
+                        ob + int64_t(hq0) * o_stride_h * 2, o_stride_b, o_stride_s, o_stride_h,
+                        k_fp8_scratch, k_fp8_scratch_bytes,
+                        b, sq, skv, cur_hq, cur_hkv, head_dim, is_causal, pv_skip_eps,
+                        skipped_tiles_out, total_tiles_out, stream)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
 
     static int dev_sm[16] = {0};
     int dev = 0;

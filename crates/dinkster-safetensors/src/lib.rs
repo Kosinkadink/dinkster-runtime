@@ -1292,7 +1292,16 @@ mod tests {
                 assert!(arch.is_pytorch_ckpt());
                 let count = arch.tensor_names().count();
                 assert!(count > 50, "expected >50 tensors in {real_p}, got {count}");
-                let first_key = arch.tensor_names().next().unwrap().to_string();
+                let first_key = arch
+                    .tensor_names()
+                    .find(|k| {
+                        matches!(
+                            arch.meta(k).unwrap().dtype,
+                            DType::F32 | DType::F16 | DType::BF16
+                        )
+                    })
+                    .unwrap()
+                    .to_string();
                 let v = arch.read_f32_vec(&first_key).unwrap();
                 assert!(!v.is_empty() && v[0].is_finite(), "non-finite value in {real_p}:{first_key}");
             }

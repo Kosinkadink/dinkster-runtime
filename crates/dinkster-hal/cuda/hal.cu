@@ -519,6 +519,14 @@ void dk_cuda_reset_peak(DkCudaContext* ctx) {
 
 void* dk_cuda_compute_stream(DkCudaContext* ctx) { return reinterpret_cast<void*>(ctx->compute_stream); }
 void* dk_cuda_dma_stream(DkCudaContext* ctx) { return reinterpret_cast<void*>(ctx->dma_stream); }
+void* dk_cuda_lt_workspace(DkCudaContext* ctx, size_t* out_bytes) {
+    if (!ctx) {
+        if (out_bytes) *out_bytes = 0;
+        return nullptr;
+    }
+    if (out_bytes) *out_bytes = ctx->lt_workspace_bytes;
+    return ctx->lt_workspace;
+}
 
 int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* out_mapped, uint64_t* out_handle) {
     if (!ctx) return -1;

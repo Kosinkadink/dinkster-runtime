@@ -894,6 +894,7 @@ impl DaemonCluster {
             .and_then(|v| v.as_str())
             .unwrap_or("euler");
         let sampler = parse_sampler_kind_str(sampler_str)?;
+        let attn_policy = parse_request_attention_policy(req)?;
         let cfg_scale = req
             .get("cfg")
             .or_else(|| req.get("cfg_scale"))
@@ -985,6 +986,7 @@ impl DaemonCluster {
             let guider = CFGGuider {
                 cfg_scale,
                 sampler,
+                attention_policy: attn_policy,
                 denoise_mask: dm_opt.as_deref(),
                 secondary_denoise_mask: adm_opt.as_deref(),
                 sde: sde_opt,
@@ -1074,6 +1076,7 @@ impl DaemonCluster {
             "op": "diffusion_sample",
             "request_id": req_id,
             "family": fam.as_str(),
+            "attention_policy": attn_policy.as_str(),
             "asset_digest": digest,
             "devices_used": leased_ords,
             "num_gpus": leased_ords.len(),

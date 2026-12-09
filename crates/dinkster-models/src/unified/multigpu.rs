@@ -641,6 +641,7 @@ pub fn sample_diffusion_gang_borrowed_f32(
             let pos_c = self.pos_cond;
             let neg_c = self.neg_cond;
             let cfg_w = self.cfg_scale;
+            let attn_ctx = dinkster_nn::current_attention_step_context();
 
             if self.use_guidance {
                 let (first, rest) = self.ranks.split_at_mut(1);
@@ -650,6 +651,7 @@ pub fn sample_diffusion_gang_borrowed_f32(
 
                 let (res_pos, res_neg) = std::thread::scope(|s| {
                     let h_pos = s.spawn(move || -> Result<(Vec<f32>, Vec<f32>)> {
+                        let _attn_guard = attn_ctx.install();
                         r_pos.backend().bind_thread();
                         let _ = r_pos.update_hook_step_scales(
                             sigma,
@@ -678,6 +680,7 @@ pub fn sample_diffusion_gang_borrowed_f32(
                         )
                     });
                     let h_neg = s.spawn(move || -> Result<(Vec<f32>, Vec<f32>)> {
+                        let _attn_guard = attn_ctx.install();
                         r_neg.backend().bind_thread();
                         let ovr = if shape.b == 1 {
                             Some([0.0f32, 1.0f32])
@@ -748,6 +751,7 @@ pub fn sample_diffusion_gang_borrowed_f32(
                     let r_mod: &mut dyn DiffusionModel = *r_mod_slot;
                     let win_ref = &windows;
                     handles.push(s.spawn(move || -> Result<Vec<(usize, Vec<f32>, Vec<f32>)>> {
+                        let _attn_guard = attn_ctx.install();
                         r_mod.backend().bind_thread();
                         let mut outs = Vec::new();
                         for (wi, jw) in win_ref.iter().enumerate() {

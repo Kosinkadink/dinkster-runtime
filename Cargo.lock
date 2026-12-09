@@ -341,6 +341,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dinkster-hal",
+ "dinkster-kernels",
  "dinkster-models",
  "dinkster-nn",
  "dinkster-samplers",

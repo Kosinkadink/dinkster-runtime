@@ -3979,11 +3979,18 @@ impl ConvUNetEngine {
             .as_ref()
             .map(|a| a.config.scale_multival.to_bits())
             .unwrap_or(0);
+        let (ws_ptr, ws_cap) = self.backend.workspace_ptr_and_cap();
+        unsafe {
+            dinkster_kernels::dk_set_attention_workspace(ws_ptr, ws_cap);
+        }
+        dinkster_nn::prewarm_attention_kernels();
+        let attn_tag = dinkster_nn::current_effective_attention_graph_tag();
         let hook_mask = self
             .hook_rt
             .as_ref()
             .map(|h| h.active_hook_bitmask())
-            .unwrap_or(0);
+            .unwrap_or(0)
+            ^ attn_tag.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17);
         let gkey = UnetGraphKey {
             n,
             h: h_in,
