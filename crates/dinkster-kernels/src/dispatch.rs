@@ -244,6 +244,8 @@ fn registered_dispatches() -> &'static RwLock<Vec<&'static KernelDispatch>> {
         }
         #[cfg(all(feature = "rocm", not(feature = "cuda")))]
         v.push(&ROCM_KERNEL_DISPATCH);
+        #[cfg(all(dk_no_cuda, feature = "xpu"))]
+        v.push(&crate::xpu::XPU_KERNEL_DISPATCH);
         v.push(&CPU_STUB_KERNEL_DISPATCH);
         RwLock::new(v)
     })
