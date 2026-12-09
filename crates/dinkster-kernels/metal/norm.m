@@ -11,6 +11,7 @@
 static const MTLSize kNormRowGroup = {256, 1, 1};
 static const MTLSize kNormSimdGroup = {32, 1, 1};
 static const MTLSize kNormFourSimdGroups = {128, 1, 1};
+static const MTLSize kNormGroupThreads = {1024, 1, 1};
 
 static MTLSize dk_norm_rows(int64_t rows) { return MTLSizeMake((NSUInteger)rows, 1, 1); }
 
@@ -283,7 +284,7 @@ void dk_groupnorm_silu_nhwc_bf16(const void* x_bf16, const float* w_f32, const f
     DkNormGroupParams p = {hw, c, num_groups, eps, apply_silu, w_f32 != NULL, b_f32 != NULL, pair_terms};
     const void* ptrs[4] = {x_bf16, w_f32, b_f32, out_bf16};
     dk_k_launch("dk_groupnorm_silu_nhwc_bf16", stream, ptrs, 4, &p, sizeof(p), dk_norm_rows(total_groups),
-                kNormRowGroup, 0);
+                kNormGroupThreads, 0);
 }
 
 // ---------------------------------------------------------------------------------------------
