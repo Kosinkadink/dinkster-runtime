@@ -1288,6 +1288,9 @@ __global__ void __launch_bounds__(256) w4a8_gemv_i8act_bf16_kernel(
     for (int i = tid; i < k16; i += 256) {
         dst_v[i] = src_v[i];
     }
+    for (int i = (k16 << 4) + tid; i < K; i += 256) {
+        s_qi8[i] = q_act_i8[i];
+    }
     __syncthreads();
 
     const int n = static_cast<int>(blockIdx.x) * 8 + warp;
