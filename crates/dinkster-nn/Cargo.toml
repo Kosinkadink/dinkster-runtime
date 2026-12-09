@@ -12,3 +12,6 @@ dinkster-kernels = { path = "../dinkster-kernels", default-features = false }
 dinkster-safetensors = { path = "../dinkster-safetensors" }
 half.workspace = true
 rayon.workspace = true
+
+[features]
+metal = ["dinkster-hal/metal", "dinkster-kernels/metal"]

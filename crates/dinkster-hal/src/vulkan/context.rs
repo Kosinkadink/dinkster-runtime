@@ -1,0 +1,1125 @@
+//! One opened Vulkan device: queues and streams, budgeted buffer-device-address allocations,
+//! staging and pinned-host import, and zero-spill memory telemetry.
+
+use super::instance::{instance, PhysicalDeviceInfo};
+use super::stream::{BufRef, QueueSlot, Stream};
+use super::wddm;
+use crate::{CudaMemoryTelemetry, WddmDriverMode};
+use anyhow::{anyhow, bail, Context as _, Result};
+use ash::vk;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+
+/// Allocation granularity, matching the 2 MiB VMM granularity the CUDA path accounts with.
+pub const GRANULARITY: usize = 2 << 20;
+/// Staging buffers kept for reuse after their copies retire.
+const STAGING_POOL_MAX_BYTES: usize = 256 << 20;
+/// Alignment and size rounding of pinned host allocations, a multiple of every driver's
+/// `minImportedHostPointerAlignment`.
+pub const PINNED_ALIGN: usize = 64 << 10;
+
+/// Error codes shared with `dk_vmm_alloc` in `cuda/hal.cu`.
+pub mod code {
+    pub const OVER_BUDGET: i32 = -100;
+    pub const TOO_LARGE: i32 = -101;
+    pub const OUT_OF_MEMORY: i32 = -102;
+    pub const SPILL_GUARD: i32 = -105;
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Pinned host bytes allocated or registered by this process.
+pub(crate) static PINNED_HOST_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Host ranges allocated or registered as pinned, keyed by base address.
+fn pinned_ranges() -> &'static Mutex<BTreeMap<usize, usize>> {
+    static R: OnceLock<Mutex<BTreeMap<usize, usize>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn live_contexts() -> &'static Mutex<Vec<Weak<DeviceContext>>> {
+    static L: OnceLock<Mutex<Vec<Weak<DeviceContext>>>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Every open device context, oldest first.
+pub fn contexts() -> Vec<Arc<DeviceContext>> {
+    let mut l = lock(live_contexts());
+    l.retain(|w| w.strong_count() > 0);
+    l.iter().filter_map(Weak::upgrade).collect()
+}
+
+pub(crate) fn register_pinned_range(base: usize, len: usize) {
+    lock(pinned_ranges()).insert(base, len);
+}
+
+/// Forgets a pinned range after every device has waited for and released its import, as
+/// `cudaFreeHost` and `cudaHostUnregister` synchronize before returning.
+pub(crate) fn unregister_pinned_range(base: usize) {
+    for ctx in contexts() {
+        lock(&ctx.shared.import_failed).remove(&base);
+        let has = lock(&ctx.shared.imports).contains_key(&base);
+        if has {
+            let _ = ctx.synchronize_all();
+            if let Some(imp) = lock(&ctx.shared.imports).remove(&base) {
+                lock(&ctx.shared.allocs).remove(&imp.address);
+                unsafe {
+                    ctx.shared.device.destroy_buffer(imp.buffer, None);
+                    ctx.shared.device.free_memory(imp.memory, None);
+                }
+            }
+        }
+    }
+    lock(pinned_ranges()).remove(&base);
+}
+
+/// `(total, available)` host RAM, honoring the `DK_INTEGRATED_RAM_CAP_MIB` simulation cap.
+pub fn host_ram() -> (usize, usize) {
+    let info = crate::query_host_ram_info();
+    let (mut total, mut avail) = (info.total_bytes, info.avail_bytes);
+    if let Some(cap) = std::env::var("DK_INTEGRATED_RAM_CAP_MIB")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&m| m > 0)
+        .map(|m| m << 20)
+    {
+        avail = avail.min(cap);
+        total = total.min(cap);
+    }
+    (total, avail)
+}
+
+/// Host RAM a unified-memory device may still take, after reserving
+/// `clamp(total / 16, 2 GiB, 8 GiB)` (or `max(total / 16, 512 MiB)` below 16 GiB) for the OS.
+pub fn unified_ram_safe_avail() -> usize {
+    let (total, avail) = host_ram();
+    let sixteenth = total / 16;
+    let reserve = if total >= 16 << 30 {
+        sixteenth.clamp(2 << 30, 8 << 30)
+    } else {
+        sixteenth.max(512 << 20)
+    };
+    avail.saturating_sub(reserve)
+}
+
+fn wddm_headroom_bytes() -> usize {
+    std::env::var("DK_WDDM_HEADROOM_MIB")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&m| m >= 32)
+        .map(|m| m << 20)
+        .unwrap_or(384 << 20)
+}
+
+pub(crate) fn pinned_quota_bytes(wddm: bool) -> usize {
+    if let Some(m) = std::env::var("DK_MAX_PINNED_HOST_MIB")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&m| m > 0)
+    {
+        return m << 20;
+    }
+    let (total, _) = host_ram();
+    if wddm {
+        ((total / 100) * 35).max(128 << 20)
+    } else {
+        (total / 4) * 3
+    }
+}
+
+/// WDDM NonLocal usage above the context baseline and the pinned host aperture, i.e. device
+/// memory WDDM has paged out to system RAM (`compute_wddm_vram_spill_bytes` in `hal.cu`).
+fn wddm_spill_bytes(nonlocal_baseline: usize, raw_nonlocal_usage: u64) -> usize {
+    let pinned = PINNED_HOST_BYTES.load(Ordering::Relaxed);
+    let pinned_aligned = (pinned + (GRANULARITY - 1)) & !(GRANULARITY - 1);
+    let expected = nonlocal_baseline + pinned_aligned + (32 << 20);
+    (raw_nonlocal_usage as usize).saturating_sub(expected)
+}
+
+/// A host-visible buffer used to stage pageable copies.
+pub(crate) struct Staging {
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub ptr: *mut u8,
+    pub size: usize,
+}
+
+// SAFETY: `ptr` is a persistent mapping of `memory`, owned by whoever holds the `Staging`.
+unsafe impl Send for Staging {}
+
+struct DeviceAlloc {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    size: u64,
+    /// Imported pinned host memory is owned by the pinned-range registry, not by `dk_vmm_free`.
+    imported: bool,
+}
+
+struct HostImport {
+    len: usize,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    address: u64,
+}
+
+/// State shared by a device context and its streams.
+pub struct DeviceShared {
+    pub info: &'static PhysicalDeviceInfo,
+    pub device: ash::Device,
+    ext_host: Option<ash::ext::external_memory_host::Device>,
+    families: Vec<u32>,
+    staging_type: u32,
+    allocs: Mutex<BTreeMap<u64, DeviceAlloc>>,
+    staging_free: Mutex<Vec<Staging>>,
+    imports: Mutex<BTreeMap<usize, HostImport>>,
+    import_failed: Mutex<std::collections::BTreeSet<usize>>,
+    /// Held while completed batches are taken off any stream of this device, so their host
+    /// copies run in dependency order and each stream's oldest batch stays put meanwhile.
+    pub(crate) retire: Mutex<()>,
+}
+
+impl DeviceShared {
+    fn pick_type(&self, bits: u32, prefs: &[vk::MemoryPropertyFlags]) -> Option<u32> {
+        let mem = &self.info.memory;
+        for want in prefs {
+            for i in 0..mem.memory_type_count {
+                let t = mem.memory_types[i as usize];
+                if bits & (1 << i) != 0 && t.property_flags.contains(*want) {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    fn create_buffer(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        host_import: bool,
+    ) -> Result<vk::Buffer> {
+        let mut ext = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+        let mut info = vk::BufferCreateInfo::default().size(size).usage(usage);
+        info = if self.families.len() > 1 {
+            info.sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&self.families)
+        } else {
+            info.sharing_mode(vk::SharingMode::EXCLUSIVE)
+        };
+        if host_import {
+            info = info.push_next(&mut ext);
+        }
+        Ok(unsafe { self.device.create_buffer(&info, None) }?)
+    }
+
+    fn device_usage() -> vk::BufferUsageFlags {
+        vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+    }
+
+    /// Allocates `size` bytes of device memory and returns its buffer device address.
+    fn alloc_device(&self, size: u64, unified: bool) -> std::result::Result<u64, i32> {
+        if size > self.info.max_memory_allocation_size || size > self.info.max_buffer_size {
+            return Err(code::TOO_LARGE);
+        }
+        let d = &self.device;
+        let buffer = self
+            .create_buffer(size, Self::device_usage(), false)
+            .map_err(|_| code::OUT_OF_MEMORY)?;
+        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        use vk::MemoryPropertyFlags as F;
+        let prefs: &[F] = if unified {
+            &[
+                F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT,
+                F::DEVICE_LOCAL,
+                F::HOST_VISIBLE | F::HOST_COHERENT,
+            ]
+        } else {
+            &[F::DEVICE_LOCAL]
+        };
+        let Some(ty) = self.pick_type(req.memory_type_bits, prefs) else {
+            unsafe { d.destroy_buffer(buffer, None) };
+            return Err(code::OUT_OF_MEMORY);
+        };
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(ty)
+            .push_next(&mut flags);
+        let memory = match unsafe { d.allocate_memory(&info, None) } {
+            Ok(m) => m,
+            Err(_) => {
+                unsafe { d.destroy_buffer(buffer, None) };
+                return Err(code::OUT_OF_MEMORY);
+            }
+        };
+        if unsafe { d.bind_buffer_memory(buffer, memory, 0) }.is_err() {
+            unsafe {
+                d.destroy_buffer(buffer, None);
+                d.free_memory(memory, None);
+            }
+            return Err(code::OUT_OF_MEMORY);
+        }
+        let address = unsafe {
+            d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
+        };
+        lock(&self.allocs).insert(
+            address,
+            DeviceAlloc {
+                buffer,
+                memory,
+                size,
+                imported: false,
+            },
+        );
+        Ok(address)
+    }
+
+    fn take_alloc(&self, address: u64) -> Option<DeviceAlloc> {
+        let mut allocs = lock(&self.allocs);
+        if allocs.get(&address).is_some_and(|a| !a.imported) {
+            allocs.remove(&address)
+        } else {
+            None
+        }
+    }
+
+    fn destroy_alloc(&self, a: DeviceAlloc) {
+        unsafe {
+            self.device.destroy_buffer(a.buffer, None);
+            self.device.free_memory(a.memory, None);
+        }
+    }
+
+    /// Maps a device address range back to the buffer that contains it.
+    pub fn resolve(&self, address: u64, len: usize) -> Option<BufRef> {
+        let allocs = lock(&self.allocs);
+        let (&base, a) = allocs.range(..=address).next_back()?;
+        (address + len as u64 <= base + a.size).then_some(BufRef {
+            buffer: a.buffer,
+            offset: address - base,
+        })
+    }
+
+    /// Returns a buffer view of pinned host memory, importing the pinned range into this
+    /// device on first use (`VK_EXT_external_memory_host`). `None` means the range is pageable
+    /// or cannot be imported, so copies go through staging.
+    pub(crate) fn host_buffer(&self, ptr: usize, len: usize) -> Option<BufRef> {
+        let ext = self.ext_host.as_ref()?;
+        let (base, range_len) = {
+            let r = lock(pinned_ranges());
+            let (&b, &l) = r.range(..=ptr).next_back()?;
+            (ptr + len <= b + l).then_some((b, l))?
+        };
+        let mut imports = lock(&self.imports);
+        if let Some(imp) = imports.get(&base) {
+            return Some(BufRef {
+                buffer: imp.buffer,
+                offset: (ptr - base) as u64,
+            });
+        }
+        if lock(&self.import_failed).contains(&base) {
+            return None;
+        }
+        let imp = match unsafe { self.import_host(ext, base, range_len) } {
+            Ok(i) => i,
+            Err(_) => {
+                lock(&self.import_failed).insert(base);
+                return None;
+            }
+        };
+        let r = BufRef {
+            buffer: imp.buffer,
+            offset: (ptr - base) as u64,
+        };
+        lock(&self.allocs).insert(
+            imp.address,
+            DeviceAlloc {
+                buffer: imp.buffer,
+                memory: imp.memory,
+                size: imp.len as u64,
+                imported: true,
+            },
+        );
+        imports.insert(base, imp);
+        Some(r)
+    }
+
+    /// Device address of pinned host memory, for kernels that read host memory directly.
+    pub fn host_device_address(&self, ptr: usize, len: usize) -> Option<u64> {
+        self.host_buffer(ptr, len)?;
+        let imports = lock(&self.imports);
+        let (&base, imp) = imports.range(..=ptr).next_back()?;
+        Some(imp.address + (ptr - base) as u64)
+    }
+
+    unsafe fn import_host(
+        &self,
+        ext: &ash::ext::external_memory_host::Device,
+        base: usize,
+        len: usize,
+    ) -> Result<HostImport> {
+        let d = &self.device;
+        let handle_type = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+        let mut props = vk::MemoryHostPointerPropertiesEXT::default();
+        let rc = (ext.fp().get_memory_host_pointer_properties_ext)(
+            d.handle(),
+            handle_type,
+            base as *const std::ffi::c_void,
+            &mut props,
+        );
+        if rc != vk::Result::SUCCESS {
+            bail!("vkGetMemoryHostPointerPropertiesEXT failed: {rc}");
+        }
+        let buffer = self.create_buffer(len as u64, Self::device_usage(), true)?;
+        let req = d.get_buffer_memory_requirements(buffer);
+        let Some(ty) = self.pick_type(
+            req.memory_type_bits & props.memory_type_bits,
+            &[vk::MemoryPropertyFlags::HOST_VISIBLE],
+        ) else {
+            d.destroy_buffer(buffer, None);
+            bail!("no memory type can import host memory");
+        };
+        let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
+            .handle_type(handle_type)
+            .host_pointer(base as *mut std::ffi::c_void);
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(len as u64)
+            .memory_type_index(ty)
+            .push_next(&mut import)
+            .push_next(&mut flags);
+        let memory = match d.allocate_memory(&info, None) {
+            Ok(m) => m,
+            Err(e) => {
+                d.destroy_buffer(buffer, None);
+                bail!("host memory import failed: {e}");
+            }
+        };
+        if let Err(e) = d.bind_buffer_memory(buffer, memory, 0) {
+            d.destroy_buffer(buffer, None);
+            d.free_memory(memory, None);
+            bail!("binding imported host memory failed: {e}");
+        }
+        let address =
+            d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+        Ok(HostImport {
+            len,
+            buffer,
+            memory,
+            address,
+        })
+    }
+
+    pub(crate) fn acquire_staging(&self, len: usize) -> Result<Staging> {
+        {
+            let mut free = lock(&self.staging_free);
+            if let Some(i) = free
+                .iter()
+                .position(|s| s.size >= len && s.size <= len.max(256 << 10) * 2)
+            {
+                return Ok(free.swap_remove(i));
+            }
+        }
+        let size = len.max(256 << 10).next_power_of_two();
+        let d = &self.device;
+        let buffer = self.create_buffer(
+            size as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+            false,
+        )?;
+        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        if req.memory_type_bits & (1 << self.staging_type) == 0 {
+            unsafe { d.destroy_buffer(buffer, None) };
+            bail!("staging buffer cannot use the host-visible memory type");
+        }
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(self.staging_type);
+        let memory = unsafe { d.allocate_memory(&info, None) }.map_err(|e| {
+            unsafe { d.destroy_buffer(buffer, None) };
+            anyhow!("staging allocation of {size} bytes failed: {e}")
+        })?;
+        let mapped = unsafe {
+            d.bind_buffer_memory(buffer, memory, 0)
+                .and_then(|_| d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()))
+        };
+        match mapped {
+            Ok(ptr) => Ok(Staging {
+                buffer,
+                memory,
+                ptr: ptr as *mut u8,
+                size,
+            }),
+            Err(e) => {
+                unsafe {
+                    d.destroy_buffer(buffer, None);
+                    d.free_memory(memory, None);
+                }
+                bail!("mapping staging memory failed: {e}")
+            }
+        }
+    }
+
+    pub(crate) fn release_staging(&self, list: Vec<Staging>) {
+        if list.is_empty() {
+            return;
+        }
+        let mut free = lock(&self.staging_free);
+        for s in list {
+            let kept: usize = free.iter().map(|x| x.size).sum();
+            if kept + s.size <= STAGING_POOL_MAX_BYTES {
+                free.push(s);
+            } else {
+                unsafe {
+                    self.device.destroy_buffer(s.buffer, None);
+                    self.device.free_memory(s.memory, None);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DeviceShared {
+    fn drop(&mut self) {
+        let d = &self.device;
+        unsafe {
+            let _ = d.device_wait_idle();
+            for s in lock(&self.staging_free).drain(..) {
+                d.destroy_buffer(s.buffer, None);
+                d.free_memory(s.memory, None);
+            }
+            for (_, a) in std::mem::take(&mut *lock(&self.allocs)) {
+                d.destroy_buffer(a.buffer, None);
+                d.free_memory(a.memory, None);
+            }
+            d.destroy_device(None);
+        }
+    }
+}
+
+struct Accounting {
+    budget: usize,
+    allocated: usize,
+    peak: usize,
+}
+
+/// An opened Vulkan device with a compute stream and a DMA stream.
+pub struct DeviceContext {
+    pub shared: Arc<DeviceShared>,
+    pub compute: Arc<Stream>,
+    pub dma: Arc<Stream>,
+    ordinal: usize,
+    is_unified: bool,
+    heap: usize,
+    heap_baseline_usage: u64,
+    context_overhead: usize,
+    acct: Mutex<Accounting>,
+    wddm: Option<wddm::Adapter>,
+    wddm_headroom: usize,
+    nonlocal_baseline: usize,
+    workspace: Mutex<(u64, usize)>,
+    deferred: Mutex<Vec<(DeviceAlloc, u64, u64)>>,
+}
+
+fn pick_families(fams: &[vk::QueueFamilyProperties]) -> Option<(u32, u32, u32)> {
+    let has = |f: &vk::QueueFamilyProperties, q: vk::QueueFlags| {
+        f.queue_flags.contains(q) && f.queue_count > 0
+    };
+    let compute =
+        fams.iter()
+            .position(|f| has(f, vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS))
+            .or_else(|| fams.iter().position(|f| has(f, vk::QueueFlags::COMPUTE)))? as u32;
+    let dedicated = fams.iter().position(|f| {
+        has(f, vk::QueueFlags::TRANSFER)
+            && !f
+                .queue_flags
+                .intersects(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS)
+    });
+    Some(match dedicated {
+        Some(i) => (compute, i as u32, 0),
+        None if fams[compute as usize].queue_count >= 2 => (compute, compute, 1),
+        None => (compute, compute, 0),
+    })
+}
+
+/// Picks the device-local heap that backs allocations (the largest one).
+fn pick_heap(info: &PhysicalDeviceInfo) -> usize {
+    let mem = &info.memory;
+    (0..mem.memory_heap_count as usize)
+        .filter(|&h| {
+            mem.memory_heaps[h]
+                .flags
+                .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        })
+        .max_by_key(|&h| mem.memory_heaps[h].size)
+        .unwrap_or(0)
+}
+
+fn query_heap_budget(info: &PhysicalDeviceInfo, heap: usize) -> Option<(u64, u64)> {
+    if !info.has_memory_budget {
+        return None;
+    }
+    let inst = instance().ok()?;
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    unsafe {
+        inst.instance
+            .get_physical_device_memory_properties2(info.handle, &mut props)
+    };
+    Some((budget.heap_budget[heap], budget.heap_usage[heap]))
+}
+
+impl DeviceContext {
+    /// Opens device `ordinal` with a VRAM budget of `budget_bytes`.
+    pub fn open(ordinal: usize, budget_bytes: usize) -> Result<Arc<Self>> {
+        let inst = instance()?;
+        let info = inst.devices.get(ordinal).ok_or_else(|| {
+            anyhow!(
+                "Vulkan device {ordinal} does not exist ({} visible)",
+                inst.devices.len()
+            )
+        })?;
+        let (cf, df, di) = pick_families(&info.queue_families)
+            .ok_or_else(|| anyhow!("Vulkan device '{}' has no compute queue", info.name))?;
+        let heap = pick_heap(info);
+        let usage_before = query_heap_budget(info, heap).map(|b| b.1).unwrap_or(0);
+
+        let prio = [1.0f32, 1.0];
+        let mut queue_infos = vec![vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(cf)
+            .queue_priorities(if df == cf && di == 1 {
+                &prio[..2]
+            } else {
+                &prio[..1]
+            })];
+        if df != cf {
+            queue_infos.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(df)
+                    .queue_priorities(&prio[..1]),
+            );
+        }
+
+        let mut s11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut s12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut s13 = vk::PhysicalDeviceVulkan13Features::default();
+        let is13 = info.api_version >= vk::API_VERSION_1_3;
+        let device = {
+            let mut q = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut s11)
+                .push_next(&mut s12);
+            if is13 {
+                q = q.push_next(&mut s13);
+            }
+            unsafe {
+                inst.instance
+                    .get_physical_device_features2(info.handle, &mut q)
+            };
+            let base = q.features;
+            let mut f = vk::PhysicalDeviceFeatures::default()
+                .shader_int64(base.shader_int64 != 0)
+                .shader_int16(base.shader_int16 != 0);
+            f.shader_float64 = base.shader_float64;
+            let mut e11 = vk::PhysicalDeviceVulkan11Features::default()
+                .storage_buffer16_bit_access(s11.storage_buffer16_bit_access != 0);
+            let mut e12 = vk::PhysicalDeviceVulkan12Features::default()
+                .buffer_device_address(true)
+                .timeline_semaphore(true)
+                .shader_float16(s12.shader_float16 != 0)
+                .shader_int8(s12.shader_int8 != 0)
+                .storage_buffer8_bit_access(s12.storage_buffer8_bit_access != 0)
+                .vulkan_memory_model(s12.vulkan_memory_model != 0)
+                .vulkan_memory_model_device_scope(s12.vulkan_memory_model_device_scope != 0)
+                .scalar_block_layout(s12.scalar_block_layout != 0);
+            let mut e13 = vk::PhysicalDeviceVulkan13Features::default()
+                .subgroup_size_control(s13.subgroup_size_control != 0)
+                .compute_full_subgroups(s13.compute_full_subgroups != 0)
+                .maintenance4(s13.maintenance4 != 0);
+            let mut exts = Vec::new();
+            if info.has_memory_budget {
+                exts.push(ash::ext::memory_budget::NAME.as_ptr());
+            }
+            if info.has_external_memory_host {
+                exts.push(ash::ext::external_memory_host::NAME.as_ptr());
+            }
+            let mut ci = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queue_infos)
+                .enabled_extension_names(&exts)
+                .enabled_features(&f)
+                .push_next(&mut e11)
+                .push_next(&mut e12);
+            if is13 {
+                ci = ci.push_next(&mut e13);
+            }
+            unsafe { inst.instance.create_device(info.handle, &ci, None) }
+                .with_context(|| format!("vkCreateDevice failed on '{}'", info.name))?
+        };
+        Self::finish(
+            info,
+            device,
+            (cf, df, di),
+            heap,
+            usage_before,
+            ordinal,
+            budget_bytes,
+        )
+    }
+
+    fn finish(
+        info: &'static PhysicalDeviceInfo,
+        device: ash::Device,
+        (cf, df, di): (u32, u32, u32),
+        heap: usize,
+        usage_before: u64,
+        ordinal: usize,
+        mut budget_bytes: usize,
+    ) -> Result<Arc<Self>> {
+        let inst = instance()?;
+        let ext_host = info
+            .has_external_memory_host
+            .then(|| ash::ext::external_memory_host::Device::new(&inst.instance, &device));
+        let mut families = vec![cf];
+        if df != cf {
+            families.push(df);
+        }
+        use vk::MemoryPropertyFlags as F;
+        let staging_prefs = [
+            F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED,
+            F::HOST_VISIBLE | F::HOST_COHERENT,
+        ];
+        let mut shared = DeviceShared {
+            info,
+            device,
+            ext_host,
+            families,
+            staging_type: 0,
+            allocs: Mutex::new(BTreeMap::new()),
+            staging_free: Mutex::new(Vec::new()),
+            imports: Mutex::new(BTreeMap::new()),
+            import_failed: Mutex::new(std::collections::BTreeSet::new()),
+            retire: Mutex::new(()),
+        };
+        // Prefer host memory that is not device-local, so staging never competes with the
+        // small BAR heap of discrete GPUs.
+        let mem = &info.memory;
+        let not_local: u32 = (0..mem.memory_type_count)
+            .filter(|&i| {
+                !mem.memory_types[i as usize]
+                    .property_flags
+                    .contains(F::DEVICE_LOCAL)
+            })
+            .fold(0, |acc, i| acc | (1 << i));
+        shared.staging_type = shared
+            .pick_type(not_local, &staging_prefs)
+            .or_else(|| shared.pick_type(u32::MAX, &staging_prefs))
+            .ok_or_else(|| anyhow!("Vulkan device '{}' has no host-visible memory", info.name))?;
+        let shared = Arc::new(shared);
+
+        let cq = unsafe { shared.device.get_device_queue(cf, 0) };
+        let compute_slot = Arc::new(QueueSlot {
+            family: cf,
+            queue: Mutex::new(cq),
+        });
+        let dma_slot = if df == cf && di == 0 {
+            Arc::clone(&compute_slot)
+        } else {
+            Arc::new(QueueSlot {
+                family: df,
+                queue: Mutex::new(unsafe { shared.device.get_device_queue(df, di) }),
+            })
+        };
+        let compute = Stream::new(Arc::clone(&shared), compute_slot)?;
+        let dma = Stream::new(Arc::clone(&shared), dma_slot)?;
+
+        let is_unified = info.is_unified_memory();
+        let wddm_headroom = wddm_headroom_bytes();
+        let wddm = wddm::Adapter::open(info.luid, info.pci);
+        let mut nonlocal_baseline = 0usize;
+        if let Some(seg) = wddm.as_ref().and_then(|a| a.query()) {
+            nonlocal_baseline = seg.nonlocal.current_usage as usize;
+            let wddm_budget = if is_unified {
+                seg.local.budget + seg.nonlocal.budget
+            } else {
+                seg.local.budget
+            } as usize;
+            if wddm_budget > 0 {
+                let safe = wddm_budget.saturating_sub(wddm_headroom).max(1);
+                budget_bytes = budget_bytes.min(safe);
+            }
+        }
+        let heap_now = query_heap_budget(info, heap);
+        if let (Some((hb, _)), None, false) = (heap_now, wddm.as_ref(), is_unified) {
+            budget_bytes = budget_bytes.min((hb as usize).saturating_sub(128 << 20).max(1));
+        }
+        if is_unified {
+            let safe = unified_ram_safe_avail();
+            if safe > 0 {
+                budget_bytes = budget_bytes.min(safe);
+            }
+        }
+        let heap_baseline_usage = usage_before;
+        let measured = heap_now
+            .map(|b| b.1)
+            .unwrap_or(0)
+            .saturating_sub(usage_before) as usize;
+        let context_overhead = measured + (64 << 20);
+        if context_overhead > budget_bytes {
+            bail!(
+                "Vulkan device '{}': budget {budget_bytes} bytes cannot hold the {context_overhead}-byte context",
+                info.name
+            );
+        }
+
+        let ctx = Arc::new(Self {
+            shared,
+            compute,
+            dma,
+            ordinal,
+            is_unified,
+            heap,
+            heap_baseline_usage,
+            context_overhead,
+            acct: Mutex::new(Accounting {
+                budget: budget_bytes,
+                allocated: context_overhead,
+                peak: context_overhead,
+            }),
+            wddm,
+            wddm_headroom,
+            nonlocal_baseline,
+            workspace: Mutex::new((0, 0)),
+            deferred: Mutex::new(Vec::new()),
+        });
+        let ws_bytes = if budget_bytes >= 4 << 30 {
+            64 << 20
+        } else {
+            32 << 20
+        };
+        let ws = ctx
+            .alloc(ws_bytes)
+            .map_err(|c| anyhow!("allocating the {ws_bytes}-byte workspace failed ({c})"))?;
+        *lock(&ctx.workspace) = (ws.0, ws_bytes);
+        lock(live_contexts()).push(Arc::downgrade(&ctx));
+        Ok(ctx)
+    }
+
+    pub fn ordinal(&self) -> usize {
+        self.ordinal
+    }
+
+    pub fn name(&self) -> &str {
+        &self.shared.info.name
+    }
+
+    pub fn is_unified_memory(&self) -> bool {
+        self.is_unified
+    }
+
+    pub fn granularity(&self) -> usize {
+        GRANULARITY
+    }
+
+    pub fn context_overhead_bytes(&self) -> usize {
+        self.context_overhead
+    }
+
+    pub fn workspace(&self) -> (u64, usize) {
+        *lock(&self.workspace)
+    }
+
+    pub fn budget_bytes(&self) -> usize {
+        lock(&self.acct).budget
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        lock(&self.acct).allocated
+    }
+
+    pub fn peak_bytes(&self) -> usize {
+        lock(&self.acct).peak
+    }
+
+    pub fn reset_peak(&self) {
+        let mut a = lock(&self.acct);
+        a.peak = a.allocated;
+    }
+
+    pub fn wddm_mode(&self) -> WddmDriverMode {
+        match self.wddm.as_ref().map(|a| a.mode) {
+            Some(wddm::Mode::Windows) => WddmDriverMode::WindowsD3dkmt,
+            Some(wddm::Mode::Wsl2) => WddmDriverMode::Wsl2DxgD3dkmt,
+            None => WddmDriverMode::None,
+        }
+    }
+
+    /// `(heap_budget, heap_usage)` of the device-local heap from `VK_EXT_memory_budget`.
+    pub fn heap_budget(&self) -> Option<(u64, u64)> {
+        query_heap_budget(self.shared.info, self.heap)
+    }
+
+    /// Sets the VRAM budget, clamped to the WDDM Local segment budget minus headroom.
+    pub fn set_budget(&self, mut bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if let Some(seg) = self.wddm.as_ref().and_then(|a| a.query()) {
+            if seg.local.budget > 0 {
+                let safe = (seg.local.budget as usize)
+                    .saturating_sub(self.wddm_headroom)
+                    .max(1);
+                bytes = bytes.min(safe);
+            }
+        }
+        lock(&self.acct).budget = bytes;
+    }
+
+    /// Budgeted allocation with zero-spill admission. Returns `(device_address, mapped_bytes)`
+    /// or one of the `code` values, which match `dk_vmm_alloc` in `hal.cu`.
+    pub fn alloc(&self, req: usize) -> std::result::Result<(u64, usize), i32> {
+        self.reap_deferred();
+        let aligned = req.max(256).div_ceil(GRANULARITY) * GRANULARITY;
+        let mut pre_nonlocal = self.nonlocal_baseline as u64;
+        if let Some(seg) = self.wddm.as_ref().and_then(|a| a.query()) {
+            pre_nonlocal = seg.nonlocal.current_usage;
+            let guard = (self.wddm_headroom / 2).max(64 << 20);
+            if wddm_spill_bytes(self.nonlocal_baseline, seg.nonlocal.current_usage) > 0
+                || (seg.local.budget > 0
+                    && seg.local.current_usage as usize + aligned + guard
+                        > seg.local.budget as usize)
+            {
+                return Err(code::SPILL_GUARD);
+            }
+        }
+        if let Some((hb, hu)) = self.heap_budget() {
+            let guard = if self.wddm.is_some() {
+                (self.wddm_headroom / 2).max(96 << 20)
+            } else {
+                64 << 20
+            };
+            if hu as usize + aligned + guard > hb as usize {
+                return Err(code::SPILL_GUARD);
+            }
+        }
+        if self.is_unified && aligned > unified_ram_safe_avail() {
+            return Err(code::SPILL_GUARD);
+        }
+        {
+            let mut a = lock(&self.acct);
+            if a.allocated + aligned > a.budget {
+                return Err(code::OVER_BUDGET);
+            }
+            a.allocated += aligned;
+            a.peak = a.peak.max(a.allocated);
+        }
+        let undo = |c: i32| {
+            lock(&self.acct).allocated -= aligned;
+            c
+        };
+        let address = self
+            .shared
+            .alloc_device(aligned as u64, self.is_unified)
+            .map_err(undo)?;
+        if let Some(seg) = self.wddm.as_ref().and_then(|a| a.query()) {
+            if seg.nonlocal.current_usage > pre_nonlocal + (4 << 20) {
+                if let Some(a) = self.shared.take_alloc(address) {
+                    self.shared.destroy_alloc(a);
+                }
+                return Err(undo(code::SPILL_GUARD));
+            }
+        }
+        Ok((address, aligned))
+    }
+
+    /// Releases an allocation. Its memory is destroyed once every command already issued on
+    /// either stream has completed, so freeing right after enqueuing work stays safe.
+    pub fn free(&self, address: u64, mapped_bytes: usize) {
+        let Some(a) = self.shared.take_alloc(address) else {
+            return;
+        };
+        {
+            let mut acct = lock(&self.acct);
+            acct.allocated = acct.allocated.saturating_sub(mapped_bytes);
+        }
+        let cv = self.compute.flush().unwrap_or(0);
+        let dv = self.dma.flush().unwrap_or(0);
+        lock(&self.deferred).push((a, cv, dv));
+        self.reap_deferred();
+    }
+
+    fn reap_deferred(&self) {
+        let mut list = lock(&self.deferred);
+        if list.is_empty() {
+            return;
+        }
+        let (cdone, ddone) = (self.compute.completed_value(), self.dma.completed_value());
+        let mut keep = Vec::with_capacity(list.len());
+        for (a, cv, dv) in list.drain(..) {
+            if cv <= cdone && dv <= ddone {
+                self.shared.destroy_alloc(a);
+            } else {
+                keep.push((a, cv, dv));
+            }
+        }
+        *list = keep;
+    }
+
+    pub fn synchronize_all(&self) -> Result<()> {
+        let r1 = self.compute.synchronize();
+        let r2 = self.dma.synchronize();
+        self.reap_deferred();
+        r1.and(r2)
+    }
+
+    /// Device memory in use as reported by the driver, minus what existed when the context
+    /// opened (the NVML delta of the CUDA path); the accounted total without `memory_budget`.
+    pub fn hardware_used_delta_bytes(&self) -> usize {
+        match self.heap_budget() {
+            Some((_, usage)) => usage.saturating_sub(self.heap_baseline_usage) as usize,
+            None => self.allocated_bytes(),
+        }
+    }
+
+    /// Physically free device memory that can be allocated without spilling.
+    pub fn free_hardware_bytes(&self) -> usize {
+        let safety = if self.wddm.is_some() {
+            self.wddm_headroom
+        } else {
+            128 << 20
+        };
+        let mut best = usize::MAX;
+        if let Some((hb, hu)) = self.heap_budget() {
+            best = (hb.saturating_sub(hu) as usize).saturating_sub(safety);
+        }
+        if let Some(seg) = self.wddm.as_ref().and_then(|a| a.query()) {
+            if !self.is_unified {
+                if wddm_spill_bytes(self.nonlocal_baseline, seg.nonlocal.current_usage) > 0 {
+                    best = 0;
+                } else {
+                    let used = seg.local.current_usage as usize + self.wddm_headroom;
+                    best = best.min((seg.local.budget as usize).saturating_sub(used));
+                }
+            } else {
+                let budget = (seg.local.budget + seg.nonlocal.budget) as usize;
+                let used = (seg.local.current_usage + seg.nonlocal.current_usage) as usize
+                    + self.wddm_headroom;
+                if budget > 0 {
+                    best = best.min(budget.saturating_sub(used));
+                }
+            }
+        }
+        if self.is_unified {
+            best = best.min(unified_ram_safe_avail());
+        }
+        if best == usize::MAX {
+            let a = lock(&self.acct);
+            a.budget.saturating_sub(a.allocated)
+        } else {
+            best
+        }
+    }
+
+    /// Hardware-neutral telemetry in the shape the CUDA path reports.
+    pub fn telemetry(&self) -> CudaMemoryTelemetry {
+        let wddm_mode = self.wddm_mode();
+        let pinned = PINNED_HOST_BYTES.load(Ordering::Relaxed);
+        let mut t = CudaMemoryTelemetry {
+            wddm_mode,
+            is_integrated: self.is_unified,
+            is_tcc: false,
+            free_hardware_vram_bytes: self.free_hardware_bytes(),
+            pinned_host_bytes: pinned,
+            pinned_quota_bytes: pinned_quota_bytes(wddm_mode.is_wddm()),
+            ..Default::default()
+        };
+        let seg = self.wddm.as_ref().and_then(|a| a.query());
+        match seg {
+            Some(seg) if !self.is_unified => {
+                t.local_budget_bytes = seg.local.budget as usize;
+                t.local_usage_bytes = seg.local.current_usage as usize;
+                t.nonlocal_budget_bytes = seg.nonlocal.budget as usize;
+                t.nonlocal_spill_bytes =
+                    wddm_spill_bytes(self.nonlocal_baseline, seg.nonlocal.current_usage);
+            }
+            _ if self.is_unified => {
+                let used = self.allocated_bytes();
+                t.local_budget_bytes = used + unified_ram_safe_avail();
+                t.local_usage_bytes = used;
+            }
+            _ => {
+                t.local_budget_bytes = self.budget_bytes();
+                t.local_usage_bytes = self.hardware_used_delta_bytes();
+            }
+        }
+        t
+    }
+
+    /// Bytes that must be demoted from device memory right now to stay within the budget and
+    /// avoid spilling: the CUDA rule, plus the `VK_EXT_memory_budget` heap check that catches
+    /// external pressure on discrete GPUs outside WDDM.
+    pub fn pressure_deficit(&self, min_free_headroom: usize) -> usize {
+        let (used, budget) = {
+            let a = lock(&self.acct);
+            (a.allocated, a.budget)
+        };
+        let mut deficit = used.saturating_sub(budget);
+        let tel = self.telemetry();
+        if tel.wddm_mode.is_wddm() {
+            if tel.nonlocal_spill_bytes > (2 << 20) {
+                deficit = deficit.max(tel.nonlocal_spill_bytes + min_free_headroom);
+            }
+            if tel.local_budget_bytes > 0 {
+                let need = tel.local_usage_bytes + min_free_headroom;
+                deficit = deficit.max(need.saturating_sub(tel.local_budget_bytes));
+            }
+            if tel.free_hardware_vram_bytes == 0 {
+                deficit = deficit.max(min_free_headroom.max(64 << 20));
+            }
+        } else if let Some((hb, hu)) = self.heap_budget() {
+            let need = hu as usize + min_free_headroom;
+            deficit = deficit.max(need.saturating_sub(hb as usize));
+        }
+        if tel.is_integrated && tel.free_hardware_vram_bytes < min_free_headroom {
+            deficit = deficit.max(min_free_headroom - tel.free_hardware_vram_bytes);
+        }
+        deficit
+    }
+
+    /// Resolves a device address range to `(buffer, offset)`.
+    pub fn resolve(&self, address: u64, len: usize) -> Result<BufRef> {
+        self.shared.resolve(address, len).ok_or_else(|| {
+            anyhow!(
+                "0x{address:x}+{len} is not inside a live allocation of Vulkan device {}",
+                self.ordinal
+            )
+        })
+    }
+}
+
+impl Drop for DeviceContext {
+    fn drop(&mut self) {
+        let _ = self.synchronize_all();
+        let (ws, _) = *lock(&self.workspace);
+        if let Some(a) = self.shared.take_alloc(ws) {
+            self.shared.destroy_alloc(a);
+        }
+        for (a, _, _) in lock(&self.deferred).drain(..) {
+            self.shared.destroy_alloc(a);
+        }
+        for (_, imp) in std::mem::take(&mut *lock(&self.shared.imports)) {
+            lock(&self.shared.allocs).remove(&imp.address);
+            unsafe {
+                self.shared.device.destroy_buffer(imp.buffer, None);
+                self.shared.device.free_memory(imp.memory, None);
+            }
+        }
+    }
+}
