@@ -1,7 +1,8 @@
 //! Single-op checks of shared GPU kernels on whichever device backend the build enables (CUDA by
 //! default, or `--features rocm`): every lane of the decode kernels sees the whole warp sum, the
-//! W4A8 GEMV reads the activation tail when K is not a multiple of 16, and the flash-attention
-//! entry points reject query heads that kv heads do not divide. Each test skips without a device.
+//! GQA decode fallback covers head dims above 128, the W4A8 GEMV reads the activation tail when K
+//! is not a multiple of 16, and the flash-attention entry points reject query heads that kv heads
+//! do not divide. Each test skips without a device.
 
 use dinkster_hal::{CudaBackend, VmmAllocation};
 use half::bf16;
@@ -22,13 +23,16 @@ impl Gpu {
 
     fn upload(&self, data: &[u8]) -> VmmAllocation {
         let mem = VmmAllocation::alloc(&self.0, data.len().max(256)).expect("device alloc");
-        mem.copy_from_host_async(0, data, self.0.compute_stream()).expect("upload");
+        mem.copy_from_host_async(0, data, self.0.compute_stream())
+            .expect("upload");
         self.0.sync_compute().expect("sync");
         mem
     }
 
     fn bf16s(&self, v: &[f32]) -> VmmAllocation {
-        self.upload(bytemuck::cast_slice(&v.iter().map(|&x| bf16::from_f32(x)).collect::<Vec<_>>()))
+        self.upload(bytemuck::cast_slice(
+            &v.iter().map(|&x| bf16::from_f32(x)).collect::<Vec<_>>(),
+        ))
     }
 
     fn sync(&self) {
@@ -37,7 +41,11 @@ impl Gpu {
 }
 
 fn read_bf16(m: &VmmAllocation, n: usize) -> Vec<f32> {
-    m.download_vec::<bf16>(0, n).expect("download").into_iter().map(f32::from).collect()
+    m.download_vec::<bf16>(0, n)
+        .expect("download")
+        .into_iter()
+        .map(f32::from)
+        .collect()
 }
 
 fn rb(v: f32) -> f32 {
@@ -59,7 +67,10 @@ fn values(seed: u64, n: usize, scale: f32) -> Vec<f32> {
 
 fn assert_close(what: &str, got: &[f32], want: &[f32], atol: f32, rtol: f32) {
     for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
-        assert!((g - w).abs() <= atol + rtol * w.abs(), "{what}: element {i} got {g}, want {w}");
+        assert!(
+            (g - w).abs() <= atol + rtol * w.abs(),
+            "{what}: element {i} got {g}, want {w}"
+        );
     }
 }
 
@@ -71,8 +82,15 @@ fn decode_kernels_use_the_whole_warp_sum_in_every_lane() {
     // QK RMSNorm + RoPE decode: rstd comes from a warp sum over the head dimension.
     let (h_q, h_k, hd, max_seq, pos) = (3usize, 1usize, 128usize, 8usize, 5usize);
     let half = hd / 2;
-    let (q, k, qw) = (values(1, h_q * hd, 2.0), values(2, h_k * hd, 2.0), values(3, hd, 1.0));
-    let (cos, sin) = (values(4, max_seq * half, 1.0), values(5, max_seq * half, 1.0));
+    let (q, k, qw) = (
+        values(1, h_q * hd, 2.0),
+        values(2, h_k * hd, 2.0),
+        values(3, hd, 1.0),
+    );
+    let (cos, sin) = (
+        values(4, max_seq * half, 1.0),
+        values(5, max_seq * half, 1.0),
+    );
     let (dq, dk, dqw) = (gpu.bf16s(&q), gpu.bf16s(&k), gpu.bf16s(&qw));
     let dcos = gpu.upload(bytemuck::cast_slice(&cos));
     let dsin = gpu.upload(bytemuck::cast_slice(&sin));
@@ -107,10 +125,31 @@ fn decode_kernels_use_the_whole_warp_sum_in_every_lane() {
             want[h * hd + half + i] = rb(x1 * c + x0 * sn);
         }
     }
-    assert_close("qk rms rope decode", &read_bf16(&dq, h_q * hd), &want, 1e-3, 2e-2);
+    assert_close(
+        "qk rms rope decode",
+        &read_bf16(&dq, h_q * hd),
+        &want,
+        1e-3,
+        2e-2,
+    );
 
     // GQA decode fallback: each score is a warp sum of q . k over the head dimension.
-    let (hq, hkv, hd, max_kv, pos) = (4usize, 1usize, 64usize, 16usize, 9usize);
+    check_gqa_decode_fallback(&gpu, 64);
+}
+
+#[test]
+fn gqa_decode_fallback_covers_head_dims_above_128() {
+    let Some(gpu) = Gpu::open() else { return };
+    for hd in [200, 256] {
+        check_gqa_decode_fallback(&gpu, hd);
+    }
+}
+
+/// Runs the GQA decode fallback over cache rows [0, pos) without appending a row and checks every
+/// output element against an FP64 host softmax.
+fn check_gqa_decode_fallback(gpu: &Gpu, hd: usize) {
+    let (hq, hkv, max_kv, pos) = (4usize, 1usize, 16usize, 9usize);
+    let s = gpu.0.compute_stream();
     let q = values(6, hq * hd, 2.0);
     let kc = values(7, max_kv * hkv * hd, 2.0);
     let vc = values(8, max_kv * hkv * hd, 1.0);
@@ -139,16 +178,32 @@ fn decode_kernels_use_the_whole_warp_sum_in_every_lane() {
     let mut want = vec![0.0f32; hq * hd];
     for h in 0..hq {
         let sc: Vec<f64> = (0..pos)
-            .map(|t| (0..hd).map(|e| q[h * hd + e] as f64 * kc[t * hd + e] as f64).sum::<f64>() * scale)
+            .map(|t| {
+                (0..hd)
+                    .map(|e| q[h * hd + e] as f64 * kc[t * hd + e] as f64)
+                    .sum::<f64>()
+                    * scale
+            })
             .collect();
         let m = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let w: Vec<f64> = sc.iter().map(|x| (x - m).exp()).collect();
         let l: f64 = w.iter().sum();
         for e in 0..hd {
-            want[h * hd + e] = rb((w.iter().enumerate().map(|(t, wt)| wt * vc[t * hd + e] as f64).sum::<f64>() / l) as f32);
+            want[h * hd + e] = rb((w
+                .iter()
+                .enumerate()
+                .map(|(t, wt)| wt * vc[t * hd + e] as f64)
+                .sum::<f64>()
+                / l) as f32);
         }
     }
-    assert_close("gqa decode fallback", &read_bf16(&out, hq * hd), &want, 2e-3, 8e-3);
+    assert_close(
+        &format!("gqa decode fallback head_dim {hd}"),
+        &read_bf16(&out, hq * hd),
+        &want,
+        2e-3,
+        8e-3,
+    );
 }
 
 #[test]
@@ -190,8 +245,32 @@ fn flash_attn_rejects_query_heads_that_kv_heads_do_not_divide() {
     let buf = gpu.upload(&vec![0u8; 1 << 16]);
     let p = buf.as_mut_ptr();
     for d in [64, 128] {
-        for f in [dinkster_kernels::dk_flash_attn_bf16, dinkster_kernels::dk_flash_attn_f16] {
-            let rc = unsafe { f(p, 0, 0, p, 0, 0, p, 0, 0, p, 1, 4, 4, 4, 3, d, 0, gpu.0.compute_stream()) };
+        for f in [
+            dinkster_kernels::dk_flash_attn_bf16,
+            dinkster_kernels::dk_flash_attn_f16,
+        ] {
+            let rc = unsafe {
+                f(
+                    p,
+                    0,
+                    0,
+                    p,
+                    0,
+                    0,
+                    p,
+                    0,
+                    0,
+                    p,
+                    1,
+                    4,
+                    4,
+                    4,
+                    3,
+                    d,
+                    0,
+                    gpu.0.compute_stream(),
+                )
+            };
             assert_eq!(rc, -1, "hq 4, hkv 3, head_dim {d}");
         }
     }
