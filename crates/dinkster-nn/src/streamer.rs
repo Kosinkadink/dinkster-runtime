@@ -1091,6 +1091,9 @@ impl BlockStreamer {
         F: FnMut(usize, *const c_void, &CudaBackend) -> Result<()>,
     {
         backend.check_cancelled()?;
+        if crate::runtime_ext::is_block_skipped(block_idx) {
+            return Ok(());
+        }
         let _blk_guard = crate::AttentionBlockGuard::new(block_idx);
         if let Some(b_idx) = bucket_idx {
             if let Some(g) = &graph_buckets[b_idx].graphs[block_idx] {
@@ -1145,8 +1148,10 @@ impl BlockStreamer {
         }
         prewarm_attention_kernels();
         let attn_tag = current_effective_attention_graph_tag();
+        let guid_tag = crate::runtime_ext::current_guidance_graph_tag();
         let mixed_sig = graph_sig.map(|sig| {
             sig ^ attn_tag.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17)
+                ^ guid_tag.wrapping_mul(0xbf58476d1ce4e5b9).rotate_left(31)
         });
         let may_cudnn = current_step_may_use_cudnn();
         let bucket_idx = mixed_sig.and_then(|sig| {
@@ -1220,6 +1225,9 @@ impl BlockStreamer {
                         self.backend.begin_graph_capture()?;
                         let mut run_res = Ok(());
                         for i in c0..c1 {
+                            if crate::runtime_ext::is_block_skipped(i) {
+                                continue;
+                            }
                             let _blk_guard = crate::AttentionBlockGuard::new(i);
                             let ptr = self.resident_storage.block_ptr(i);
                             if let Err(e) = run_block(i, ptr, &self.backend) {
@@ -1388,13 +1396,16 @@ impl BlockStreamer {
         }
         prewarm_attention_kernels();
         let attn_tag = current_effective_attention_graph_tag();
+        let guid_tag = crate::runtime_ext::current_guidance_graph_tag();
         let may_cudnn = current_step_may_use_cudnn();
 
         let bucket_indices: Vec<Option<usize>> = window_sigs
             .iter()
             .map(|opt| {
                 opt.and_then(|sig| {
-                    let msig = sig ^ attn_tag.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17);
+                    let msig = sig
+                        ^ attn_tag.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17)
+                        ^ guid_tag.wrapping_mul(0xbf58476d1ce4e5b9).rotate_left(31);
                     let b_idx = self.ensure_graph_bucket(msig);
                     if may_cudnn && self.graph_buckets[b_idx].unwarmed_cudnn {
                         self.graph_buckets[b_idx].unwarmed_cudnn = false;

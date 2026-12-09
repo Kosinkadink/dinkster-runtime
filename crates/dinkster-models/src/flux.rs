@@ -17,7 +17,7 @@ use dinkster_kernels::{
     dk_patchify_3d_to_bf16, dk_rms_norm_bf16, dk_rms_rope_2x2_strided_bf16, dk_scaled_add_bf16,
     dk_silu_bf16, dk_ulysses_scatter_heads_to_seq_p2p_bf16,
     dk_ulysses_scatter_seq_to_heads_p2p_bf16, dk_unpatchify_3d_from_bf16, flash_attn_bf16_checked,
-    flash_attn_bf16_strided_out_checked, EpilogueMode, InputAct,
+    EpilogueMode, InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
 use dinkster_nn::orchestrator::{
@@ -373,6 +373,40 @@ struct StemHeadHookIds {
     final_linear: usize,
 }
 
+/// Reference-latent RoPE indexing mode for `Flux.1-Kontext` & `Flux.2` multi-reference editing
+/// (`comfy/ldm/flux/model.py:340-390`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KontextRefMethod {
+    /// Automatic per-family default (`Offset` on `Flux.1-Kontext`, `Index` with `scale = 10.0` on `Flux.2`).
+    Auto,
+    /// `Flux.1-Kontext` default: `axis 0 = 1.0`, spatial `(h_off, w_off)` tiled across multiple references.
+    Offset,
+    /// `Flux.2` default: `axis 0 = ref_index_scale * (k + 1)` (`1.0` on `Flux.1`, `10.0` on `Flux.2`), `(h_off, w_off) = (0, 0)`.
+    Index,
+    /// `UXO` spatial layout: `axis 0 = 0.0`, spatial offset shifted past target `(h_orig, w_orig)`.
+    Uxo,
+}
+
+impl KontextRefMethod {
+    pub fn from_name(s: Option<&str>) -> Self {
+        match s.unwrap_or("auto").trim().to_ascii_lowercase().as_str() {
+            "offset" => Self::Offset,
+            "index" | "index_timestep_zero" => Self::Index,
+            "uxo" => Self::Uxo,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct KontextRefDeviceSlot {
+    pub dev_addr: usize,
+    pub dtype: DType,
+    pub b: usize,
+    pub h_orig: usize,
+    pub w_orig: usize,
+}
+
 pub struct FluxEngine {
     backend: Arc<CudaBackend>,
     stem_head_vmm: VmmAllocation,
@@ -443,6 +477,9 @@ pub struct FluxEngine {
     modulated_single_ops: Vec<Vec<UnetModulatedResidualOp>>,
     /// Optional post-`txt_in` prefix tokens `(bf16_dev_addr, b_uso, s_uso)` for `USO Style Reference`.
     uso_post_txt_prefix: Option<(usize, usize, usize)>,
+    /// Optional `Flux.1-Kontext` / `Flux.2` reference latent device slots + RoPE indexing method.
+    kontext_refs: Vec<KontextRefDeviceSlot>,
+    kontext_ref_method: KontextRefMethod,
 }
 
 impl FluxEngine {
@@ -1142,6 +1179,8 @@ impl FluxEngine {
             modulated_double_ops: Vec::new(),
             modulated_single_ops: Vec::new(),
             uso_post_txt_prefix: None,
+            kontext_refs: Vec::new(),
+            kontext_ref_method: KontextRefMethod::Auto,
         })
     }
 
@@ -1226,6 +1265,20 @@ impl FluxEngine {
 
     pub fn clear_uso_post_txt_prefix(&mut self) {
         self.uso_post_txt_prefix = None;
+    }
+
+    pub fn set_kontext_refs(
+        &mut self,
+        refs: Vec<KontextRefDeviceSlot>,
+        method: KontextRefMethod,
+    ) {
+        self.kontext_refs = refs;
+        self.kontext_ref_method = method;
+    }
+
+    pub fn clear_kontext_refs(&mut self) {
+        self.kontext_refs.clear();
+        self.kontext_ref_method = KontextRefMethod::Auto;
     }
 
     pub fn clear_control_residual_slots(&mut self) {
@@ -1429,9 +1482,19 @@ impl FluxEngine {
         y_patch_off: f32,
         x_patch_off: f32,
     ) -> Result<*const f32> {
+        let p = self.patch_size;
+        let mut ref_hash = 0u64;
+        if !self.kontext_refs.is_empty() {
+            ref_hash = 0xcbf29ce484222325u64 ^ (self.kontext_ref_method as u64);
+            for r in &self.kontext_refs {
+                ref_hash = ref_hash
+                    .wrapping_mul(0x100000001b3)
+                    .wrapping_add(((r.h_orig as u64) << 16) ^ (r.w_orig as u64));
+            }
+        }
         let full_key = (
-            h_len,
-            w_len,
+            h_len ^ ((ref_hash as usize) << 16),
+            w_len ^ ((ref_hash >> 32) as usize),
             s_txt ^ (txt_t_off << 20),
             y_patch_off.to_bits(),
             x_patch_off.to_bits(),
@@ -1440,7 +1503,13 @@ impl FluxEngine {
             return Ok(self.pe_vmm.as_ref().unwrap().as_ptr() as *const f32);
         }
         let n_axes = self.axes_dim.len();
-        let s_img = h_len * w_len;
+        let s_img_target = h_len * w_len;
+        let s_ref_total: usize = self
+            .kontext_refs
+            .iter()
+            .map(|r| ((r.h_orig + (p / 2)) / p) * ((r.w_orig + (p / 2)) / p))
+            .sum();
+        let s_img = s_img_target + s_ref_total;
         let s_tot = s_txt + s_img;
         let mut ids = vec![0.0f32; s_tot * n_axes];
 
@@ -1452,8 +1521,7 @@ impl FluxEngine {
                 }
             }
         }
-        // 2. `img_ids`: axis 0 = 0, axis 1 = `y_patch_off + hp`, axis 2 = `x_patch_off + wp`
-        //    (gives global 2D spatial RoPE coherence across MultiDiffusion tiles)
+        // 2. Target `img_ids`: axis 0 = 0, axis 1 = `y_patch_off + hp`, axis 2 = `x_patch_off + wp`
         for hp in 0..h_len {
             for wp in 0..w_len {
                 let row = s_txt + hp * w_len + wp;
@@ -1463,6 +1531,60 @@ impl FluxEngine {
                 if n_axes > 2 {
                     ids[row * n_axes + 2] = x_patch_off + (wp as f32);
                 }
+            }
+        }
+        // 3. `Flux.1-Kontext` / `Flux.2` reference latent `kontext_ids` (`comfy/ldm/flux/model.py:340-390`):
+        if !self.kontext_refs.is_empty() {
+            let eff_method = match self.kontext_ref_method {
+                KontextRefMethod::Auto => {
+                    if self.global_modulation {
+                        KontextRefMethod::Index
+                    } else {
+                        KontextRefMethod::Offset
+                    }
+                }
+                other => other,
+            };
+            let ref_index_scale = if self.global_modulation { 10.0f32 } else { 1.0f32 };
+            let mut cur_row = s_txt + s_img_target;
+            let mut tile_h_px = 0usize;
+            let mut tile_w_px = 0usize;
+            for (ri, r) in self.kontext_refs.iter().enumerate() {
+                let rh_len = (r.h_orig + (p / 2)) / p;
+                let rw_len = (r.w_orig + (p / 2)) / p;
+                let (idx_val, h_off_p, w_off_p) = match eff_method {
+                    KontextRefMethod::Offset | KontextRefMethod::Auto => {
+                        let (ho_px, wo_px) = if r.h_orig + tile_h_px > r.w_orig + tile_w_px {
+                            (0usize, tile_w_px)
+                        } else {
+                            (tile_h_px, 0usize)
+                        };
+                        tile_h_px = tile_h_px.max(r.h_orig + ho_px);
+                        tile_w_px = tile_w_px.max(r.w_orig + wo_px);
+                        (1.0f32, (ho_px / p) as f32, (wo_px / p) as f32)
+                    }
+                    KontextRefMethod::Index => (ref_index_scale * ((ri + 1) as f32), 0.0f32, 0.0f32),
+                    KontextRefMethod::Uxo => {
+                        let ho_p = ((h_len * p + tile_h_px) / p) as f32;
+                        let wo_p = ((w_len * p + tile_w_px) / p) as f32;
+                        tile_h_px += r.h_orig;
+                        tile_w_px += r.w_orig;
+                        (0.0f32, ho_p, wo_p)
+                    }
+                };
+                for hp in 0..rh_len {
+                    for wp in 0..rw_len {
+                        let row = cur_row + hp * rw_len + wp;
+                        ids[row * n_axes] = idx_val;
+                        if n_axes > 1 {
+                            ids[row * n_axes + 1] = h_off_p + (hp as f32);
+                        }
+                        if n_axes > 2 {
+                            ids[row * n_axes + 2] = w_off_p + (wp as f32);
+                        }
+                    }
+                }
+                cur_row += rh_len * rw_len;
             }
         }
 
@@ -1861,7 +1983,13 @@ impl FluxEngine {
         let p = self.patch_size;
         let h_len = (h_orig + (p / 2)) / p;
         let w_len = (w_orig + (p / 2)) / p;
-        let s_img = h_len * w_len;
+        let s_img_target = h_len * w_len;
+        let s_ref_total: usize = self
+            .kontext_refs
+            .iter()
+            .map(|r| ((r.h_orig + (p / 2)) / p) * ((r.w_orig + (p / 2)) / p))
+            .sum();
+        let s_img = s_img_target + s_ref_total;
         let s_txt_raw = s_txt;
         let (uso_addr, b_uso, s_uso) = self.uso_post_txt_prefix.unwrap_or((0, 0, 0));
         let s_txt = s_uso + s_txt_raw;
@@ -1995,26 +2123,109 @@ impl FluxEngine {
             act_buf: s_base.add(off_act_buf) as *mut c_void,
         };
 
-        // 1. Patchify `x_dev` `[B, C_in, 1, H, W]` -> `patch_in` `[B, S_img, C_in * P * P]` -> `img_in`.
+        // 1. Patchify target `x_dev` (+ optional `Flux.1-Kontext` / `Flux.2` reference latents) -> `patch_in` -> `img_in`.
         let in_code = match x_dtype {
             DType::BF16 => 1,
             DType::F16 => 2,
             _ => 0,
         };
-        dk_patchify_3d_to_bf16(
-            x_dev,
-            s_base.add(off_patch_in) as *mut c_void,
-            b as i32,
-            self.in_channels as i32,
-            1,
-            h_orig as i32,
-            w_orig as i32,
-            1,
-            p as i32,
-            p as i32,
-            in_code,
-            stream,
-        );
+        let patch_feat = self.img_in.in_features;
+        if self.kontext_refs.is_empty() {
+            dk_patchify_3d_to_bf16(
+                x_dev,
+                s_base.add(off_patch_in) as *mut c_void,
+                b as i32,
+                self.in_channels as i32,
+                1,
+                h_orig as i32,
+                w_orig as i32,
+                1,
+                p as i32,
+                p as i32,
+                in_code,
+                stream,
+            );
+        } else {
+            dk_patchify_3d_to_bf16(
+                x_dev,
+                s_base.add(off_norm_buf) as *mut c_void,
+                b as i32,
+                self.in_channels as i32,
+                1,
+                h_orig as i32,
+                w_orig as i32,
+                1,
+                p as i32,
+                p as i32,
+                in_code,
+                stream,
+            );
+            dk_copy_2d_strided_bf16(
+                s_base.add(off_norm_buf) as *const c_void,
+                (s_img_target * patch_feat) as i64,
+                patch_feat as i64,
+                s_base.add(off_patch_in) as *mut c_void,
+                (s_img * patch_feat) as i64,
+                patch_feat as i64,
+                b as i32,
+                s_img_target as i32,
+                patch_feat as i32,
+                stream,
+            );
+            let mut tok_off = s_img_target;
+            for r in &self.kontext_refs {
+                let r_code = match r.dtype {
+                    DType::BF16 => 1,
+                    DType::F16 => 2,
+                    _ => 0,
+                };
+                let rh_len = (r.h_orig + (p / 2)) / p;
+                let rw_len = (r.w_orig + (p / 2)) / p;
+                let s_ref = rh_len * rw_len;
+                let rb = r.b.max(1).min(b);
+                dk_patchify_3d_to_bf16(
+                    r.dev_addr as *const c_void,
+                    s_base.add(off_norm_buf) as *mut c_void,
+                    rb as i32,
+                    self.out_channels as i32,
+                    1,
+                    r.h_orig as i32,
+                    r.w_orig as i32,
+                    1,
+                    p as i32,
+                    p as i32,
+                    r_code,
+                    stream,
+                );
+                // Note: for `Flux.1-Kontext` `in_channels == out_channels == 16` (`patch_feat == 64`).
+                let r_feat = self.out_channels * p * p;
+                if r_feat != patch_feat {
+                    dinkster_hal::memset_async(
+                        s_base.add(off_patch_in + tok_off * patch_feat * 2) as *mut c_void,
+                        0,
+                        s_ref * patch_feat * 2,
+                        stream,
+                    )?;
+                }
+                for bi in 0..b {
+                    let src_bi = bi.min(rb - 1);
+                    dk_copy_2d_strided_bf16(
+                        s_base.add(off_norm_buf + src_bi * s_ref * r_feat * 2) as *const c_void,
+                        (s_ref * r_feat) as i64,
+                        r_feat as i64,
+                        s_base.add(off_patch_in + (bi * s_img + tok_off) * patch_feat * 2)
+                            as *mut c_void,
+                        (s_img * patch_feat) as i64,
+                        patch_feat as i64,
+                        1,
+                        s_ref as i32,
+                        r_feat.min(patch_feat) as i32,
+                        stream,
+                    );
+                }
+                tok_off += s_ref;
+            }
+        }
 
         // For `b == 1`, `txt_buf` and `img_buf` live directly inside `joint_x` (`[S_txt; S_img]`, zero transition copy)
         let txt_buf = if b == 1 {
@@ -2337,7 +2548,8 @@ impl FluxEngine {
             || self.control_single_slots.iter().any(|s| s.is_some())
             || self.modulated_double_ops.iter().any(|v| !v.is_empty())
             || self.modulated_single_ops.iter().any(|v| !v.is_empty())
-            || s_uso > 0;
+            || s_uso > 0
+            || !self.kontext_refs.is_empty();
         let sig = (hook_mask << 48)
             | ((b as u64) << 44)
             | ((s_txt as u64) << 28)
@@ -2685,7 +2897,7 @@ impl FluxEngine {
                     if !ran_pv {
                         let _sink_hint =
                             dinkster_kernels::AttentionSinkHintGuard::new(s_txt as u32);
-                        flash_attn_bf16_checked(
+                        dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware(
                             joint_q_ptr as *const c_void,
                             s_tot * d,
                             d,
@@ -3189,7 +3401,7 @@ impl FluxEngine {
                     if !ran_pv {
                         let _sink_hint =
                             dinkster_kernels::AttentionSinkHintGuard::new(s_txt as u32);
-                        flash_attn_bf16_strided_out_checked(
+                        dinkster_nn::runtime_ext::flash_attn_bf16_strided_out_pag_aware(
                             ss_q_ptr,
                             ss_q_b_stride,
                             ss_q_s_stride,
@@ -3319,7 +3531,7 @@ impl FluxEngine {
             self.warmed_sigs.insert(sig);
         }
 
-        // 5. Extract `img = joint_x[:, s_txt:, :]` -> `final_layer` -> `unpatchify`.
+        // 5. Extract target `img = joint_x[:, s_txt : s_txt + s_img_target, :]` -> `final_layer` -> `unpatchify`.
         let final_img_src = if b == 1 {
             s_base.add(off_joint_x + s_txt * d * 2) as *const c_void
         } else {
@@ -3328,10 +3540,10 @@ impl FluxEngine {
                 (s_tot * d) as i64,
                 d as i64,
                 s_base.add(off_img_sep) as *mut c_void,
-                (s_img * d) as i64,
+                (s_img_target * d) as i64,
                 d as i64,
                 b as i32,
-                s_img as i32,
+                s_img_target as i32,
                 d as i32,
                 stream,
             );
@@ -3397,7 +3609,7 @@ impl FluxEngine {
             1,
             norm_buf_ptr,
             b as i32,
-            s_img as i32,
+            s_img_target as i32,
             d as i32,
             FLUX_LN_EPS,
             stream,
@@ -3407,7 +3619,7 @@ impl FluxEngine {
             &self.final_linear,
             stem_base,
             norm_buf_ptr,
-            b * s_img,
+            b * s_img_target,
             DType::BF16,
             InputAct::None,
             std::ptr::null(),
@@ -3426,7 +3638,7 @@ impl FluxEngine {
                 proj_out_ptr,
                 hook_mid_ptr,
                 b,
-                s_img,
+                s_img_target,
                 std::ptr::null(),
                 false,
             )?;
@@ -3439,7 +3651,7 @@ impl FluxEngine {
         };
         dk_unpatchify_3d_from_bf16(
             proj_out_ptr,
-            (s_img * self.final_linear.out_features) as i64,
+            (s_img_target * self.final_linear.out_features) as i64,
             out_dev,
             b as i32,
             self.out_channels as i32,

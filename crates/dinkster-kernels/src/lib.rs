@@ -10,6 +10,52 @@ pub use dispatch::*;
 #[path = "../metal/mod.rs"]
 pub mod metal;
 
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+#[path = "../xpu/mod.rs"]
+pub mod xpu;
+// Explicit re-exports take precedence over the `cpu_stubs` glob, routing these entry points to
+// the Intel XPU kernels.
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+pub use xpu::basic::{
+    dk_add_inplace_bf16, dk_add_inplace_f16, dk_add_inplace_f32, dk_cast_bf16_to_f32, dk_cast_f16_to_bf16,
+    dk_cast_f16_to_f32, dk_cast_f32_to_bf16, dk_cast_f32_to_f16, dk_gelu_tanh_bf16, dk_gelu_tanh_f16,
+    dk_layer_norm_bf16, dk_layer_norm_f16, dk_layer_norm_f32, dk_rms_norm_bf16, dk_rms_norm_f16, dk_scale_bf16,
+    dk_silu_bf16, dk_silu_f32, dk_swiglu_bf16, dk_swiglu_f16,
+};
+
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+pub use xpu::elementwise::{
+    dk_bias_add_residual_bf16, dk_clamp_scale_f32, dk_concat_last_dim_bf16, dk_copy_2d_strided_bf16,
+    dk_flux_mlp_act_strided_bf16, dk_gated_residual_segmented_bf16, dk_geglu_bf16, dk_geglu_split_bf16,
+    dk_gelu_exact_bf16, dk_negate_inplace_any, dk_quick_gelu_bf16, dk_relu_bf16, dk_scale_shift_segmented_bf16,
+    dk_scaled_add_bf16, dk_scaled_residual_f16, dk_transpose_from_bf16, dk_transpose_to_bf16, dk_transpose_to_f32,
+    dk_uniform_gated_residual_bf16, dk_vision_act_f32, dk_zero_masked_tail_bf16,
+};
+
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+pub use xpu::control_window::{
+    dk_accum_modulated_control_bf16, dk_ad_bfsc_to_bsfc_pe_bf16, dk_ad_bsfc_to_bfsc_add_bf16,
+    dk_ad_bsfc_to_bfsc_bf16, dk_ad_finalize_window_bf16, dk_ad_gather_window_bf16, dk_ad_ln_bfsc_to_bsfc_pe_bf16,
+    dk_ad_scatter_add_window_f32, dk_adain_spatial_blend_bf16, dk_conv1d_f32, dk_conv_transpose1d_f32,
+    dk_h3_pack_audio_to_f32, dk_h3_patchify_video_to_f32, dk_h3_unpack_neg_audio_from_f32,
+    dk_h3_unpatchify_neg_video_from_f32, dk_ltx_audio_patchify_to_bf16, dk_ltx_audio_unpatchify_from_bf16,
+    dk_pdd_head_combine_f32, dk_scale_bypass_lora_lanes_bf16, dk_snake_f32, dk_upsample1d_kaiser2x12_f32,
+    dk_window_finalize_nd, dk_window_gather_nd, dk_window_scatter_add_nd_f32,
+};
+
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+pub use xpu::quant::{
+    dk_apply_prequant_or_smooth, dk_bf16_gemv_fused, dk_dequant_convrot_i8_to_f32, dk_fp8_dequant_tile, dk_fp8_gemv_fused_bf16,
+    dk_fp8_quant_act, dk_gguf_dequant_tile, dk_gguf_gemv_fused_bf16, dk_hadamard_quant_int8_bf16, dk_hadamard_quant_int8_f16,
+    dk_int8_dequant_epilogue_bf16, dk_int8_dequant_epilogue_f16, dk_int8_embedding_gather_bf16, dk_int8_gemv_convrot_fused,
+    dk_llm_embed_gather_bf16, dk_llm_embed_gather_fp8_bf16, dk_mxfp8_dequant_tile, dk_mxfp8_gemv_fused_bf16,
+    dk_mxfp8_quantize_act_swizzled, dk_nvfp4_dequant_tile, dk_nvfp4_gemm, dk_nvfp4_gemv_fused_bf16, dk_nvfp4_quant_act,
+    dk_nvfp4_w4a16_mma_gemm, dk_quantize_f32_to_nvfp4_hi_first, dk_quantize_f32_to_w4a8_convrot256,
+    dk_rotate_quant_f32_to_i8, dk_set_cutlass_workspace, dk_svd_residual_m1_bf16, dk_w4a8_gemv_i8act_bf16,
+    dk_w4a8_mma_gemm, dk_w4a8_unpack_i8_tile, launch_cutlass_int8_dequant, launch_cutlass_int8_dequant_residual,
+    launch_quantize_int8_rowwise_convrot64_kernel,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputAct {
     None = 0,
@@ -4195,6 +4241,8 @@ pub fn has_cutlass_int8() -> bool {
 }
 
 #[cfg(dk_no_cuda)]
+// Entry points the XPU kernels replace stay defined here but unused in an xpu build.
+#[cfg_attr(feature = "xpu", allow(dead_code))]
 mod cpu_stubs {
     use super::*;
     macro_rules! unimpl_cuda {

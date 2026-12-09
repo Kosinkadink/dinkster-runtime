@@ -1257,6 +1257,230 @@ impl ContextWindowScheduler {
     }
 }
 
+// ============================================================================
+// 6. Universal Guidance Perturbations (`SLG`, `PAG` / `STG`, `Modality Guidance`)
+// ============================================================================
+
+/// Zero-allocation thread-local perturbation state consumed by `BlockStreamer` and SDPA wrappers
+/// to evaluate `SkipLayerGuidance` (`SLG`), `PerturbedAttentionGuidance` (`PAG`), `LTX-STG`,
+/// and `LTX Modality Guidance` with dedicated `CUgraph` bucket isolation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GuidancePerturbation {
+    /// Bitmask of transformer/UNet block indices (`0..128`) skipped completely (`SLG`).
+    pub skip_block_mask: u128,
+    /// Bitmask of block indices (`0..128`) whose self-attention uses identity matrix `A = I` (`O = V`) (`PAG` / `LTX-STG`).
+    pub identity_self_attn_mask: u128,
+    /// When `true`, skips cross-modality attention (`audio_to_video_attn` & `video_to_audio_attn`) (`LTX Modality Guidance`).
+    pub skip_cross_modality_attn: bool,
+}
+
+impl GuidancePerturbation {
+    pub fn from_block_indices(
+        skip_blocks: &[usize],
+        identity_self_attn_blocks: &[usize],
+        skip_cross_modality_attn: bool,
+    ) -> Self {
+        let mut s_mask = 0u128;
+        for &b in skip_blocks {
+            if b < 128 {
+                s_mask |= 1u128 << b;
+            }
+        }
+        let mut i_mask = 0u128;
+        for &b in identity_self_attn_blocks {
+            if b < 128 {
+                i_mask |= 1u128 << b;
+            }
+        }
+        Self {
+            skip_block_mask: s_mask,
+            identity_self_attn_mask: i_mask,
+            skip_cross_modality_attn,
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.skip_block_mask != 0
+            || self.identity_self_attn_mask != 0
+            || self.skip_cross_modality_attn
+    }
+
+    #[inline]
+    pub fn graph_tag(&self) -> u64 {
+        if !self.is_active() {
+            return 0;
+        }
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100000001b3);
+        };
+        mix(&mut h, self.skip_block_mask as u64);
+        mix(&mut h, (self.skip_block_mask >> 64) as u64);
+        mix(&mut h, self.identity_self_attn_mask as u64);
+        mix(&mut h, (self.identity_self_attn_mask >> 64) as u64);
+        mix(&mut h, u64::from(self.skip_cross_modality_attn));
+        if h == 0 { 1 } else { h }
+    }
+}
+
+std::thread_local! {
+    static TLS_GUIDANCE_PERTURBATION: std::cell::Cell<GuidancePerturbation> =
+        std::cell::Cell::new(GuidancePerturbation::default());
+}
+
+pub struct GuidancePerturbationGuard {
+    prev: GuidancePerturbation,
+}
+
+impl GuidancePerturbationGuard {
+    pub fn new(next: GuidancePerturbation) -> Self {
+        let prev = TLS_GUIDANCE_PERTURBATION.with(|c| {
+            let old = c.get();
+            c.set(next);
+            old
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for GuidancePerturbationGuard {
+    fn drop(&mut self) {
+        let prev = self.prev;
+        TLS_GUIDANCE_PERTURBATION.with(|c| c.set(prev));
+    }
+}
+
+#[inline]
+pub fn current_guidance_perturbation() -> GuidancePerturbation {
+    TLS_GUIDANCE_PERTURBATION.with(|c| c.get())
+}
+
+#[inline]
+pub fn current_guidance_graph_tag() -> u64 {
+    current_guidance_perturbation().graph_tag()
+}
+
+#[inline]
+pub fn is_block_skipped(block_idx: usize) -> bool {
+    if block_idx >= 128 {
+        return false;
+    }
+    (current_guidance_perturbation().skip_block_mask & (1u128 << block_idx)) != 0
+}
+
+#[inline]
+pub fn is_current_block_identity_self_attn() -> bool {
+    let m = current_guidance_perturbation().identity_self_attn_mask;
+    if m == 0 {
+        return false;
+    }
+    let Some(bi) = crate::current_attention_block_index() else {
+        return false;
+    };
+    bi < 128 && (m & (1u128 << bi)) != 0
+}
+
+#[inline]
+pub fn is_cross_modality_attn_skipped() -> bool {
+    current_guidance_perturbation().skip_cross_modality_attn
+}
+
+/// `PAG`- / `STG`-aware wrapper around `flash_attn_bf16_checked`: when `lq == lk` (self-attention)
+/// and `is_current_block_identity_self_attn()` is active on the current block, writes `O = V`
+/// (`A = I`) via `dk_copy_2d_strided_bf16`; otherwise dispatches directly to `flash_attn_bf16_checked`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn flash_attn_bf16_pag_aware(
+    q_ptr: *const c_void,
+    q_stride_b: usize,
+    q_stride_s: usize,
+    k_ptr: *const c_void,
+    k_stride_b: usize,
+    k_stride_s: usize,
+    v_ptr: *const c_void,
+    v_stride_b: usize,
+    v_stride_s: usize,
+    out_ptr: *mut c_void,
+    batch: usize,
+    lq: usize,
+    lk: usize,
+    hq: usize,
+    hkv: usize,
+    dh: usize,
+    causal: bool,
+    stream: *mut c_void,
+) -> Result<()> {
+    if lq == lk && hq == hkv && is_current_block_identity_self_attn() {
+        let cols = hq * dh;
+        dinkster_kernels::dk_copy_2d_strided_bf16(
+            v_ptr,
+            v_stride_b as i64,
+            v_stride_s as i64,
+            out_ptr,
+            (lq * cols) as i64,
+            cols as i64,
+            batch as i32,
+            lq as i32,
+            cols as i32,
+            stream,
+        );
+        return Ok(());
+    }
+    dinkster_kernels::flash_attn_bf16_checked(
+        q_ptr, q_stride_b, q_stride_s, k_ptr, k_stride_b, k_stride_s, v_ptr, v_stride_b,
+        v_stride_s, out_ptr, batch, lq, lk, hq, hkv, dh, causal, stream,
+    )
+}
+
+/// `PAG`- / `STG`-aware wrapper around `flash_attn_bf16_strided_out_checked`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn flash_attn_bf16_strided_out_pag_aware(
+    q_ptr: *const c_void,
+    q_stride_b: usize,
+    q_stride_s: usize,
+    k_ptr: *const c_void,
+    k_stride_b: usize,
+    k_stride_s: usize,
+    v_ptr: *const c_void,
+    v_stride_b: usize,
+    v_stride_s: usize,
+    out_ptr: *mut c_void,
+    o_stride_b: usize,
+    o_stride_s: usize,
+    batch: usize,
+    lq: usize,
+    lk: usize,
+    hq: usize,
+    hkv: usize,
+    dh: usize,
+    causal: bool,
+    stream: *mut c_void,
+) -> Result<()> {
+    if lq == lk && hq == hkv && is_current_block_identity_self_attn() {
+        let cols = hq * dh;
+        dinkster_kernels::dk_copy_2d_strided_bf16(
+            v_ptr,
+            v_stride_b as i64,
+            v_stride_s as i64,
+            out_ptr,
+            o_stride_b as i64,
+            o_stride_s as i64,
+            batch as i32,
+            lq as i32,
+            cols as i32,
+            stream,
+        );
+        return Ok(());
+    }
+    dinkster_kernels::flash_attn_bf16_strided_out_checked(
+        q_ptr, q_stride_b, q_stride_s, k_ptr, k_stride_b, k_stride_s, v_ptr, v_stride_b,
+        v_stride_s, out_ptr, o_stride_b, o_stride_s, batch, lq, lk, hq, hkv, dh, causal, stream,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -623,6 +623,25 @@ use rocm::hal::{
     dk_memcpy_h2d_staged, dk_memcpy_peer_async, dk_memset_async, dk_stream_sync, dk_stream_wait_event,
     dk_vmm_alloc, dk_vmm_free, dk_vmm_grant_peers,
 };
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+pub mod xpu;
+// Explicit imports take precedence over the `cpu_stubs` glob, routing these entry points to
+// Level Zero; the remaining stubs (MXFP8 block-scaled GEMM, peer access) stay unsupported.
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+use xpu::device::{
+    dk_cuda_allocated_bytes, dk_cuda_bind_thread, dk_cuda_budget_bytes, dk_cuda_compute_stream, dk_cuda_destroy,
+    dk_cuda_device_count, dk_cuda_device_ordinal, dk_cuda_dma_stream, dk_cuda_free_hw_bytes, dk_cuda_init_device,
+    dk_cuda_lt_workspace, dk_cuda_memory_telemetry, dk_cuda_nvml_delta_bytes, dk_cuda_peak_bytes, dk_cuda_reset_peak,
+    dk_cuda_set_budget_bytes, dk_cuda_vmm_granularity, dk_cuda_wddm_pressure, dk_event_create, dk_event_create_on_ctx,
+    dk_event_destroy, dk_event_record, dk_event_sync, dk_graph_begin_capture, dk_graph_destroy, dk_graph_end_capture,
+    dk_graph_launch, dk_host_alloc_huge_unpinned, dk_host_alloc_mapped_portable, dk_host_alloc_pinned,
+    dk_host_free_huge, dk_host_free_pinned, dk_host_free_pinned_sized, dk_host_ram_info, dk_host_register_pinned,
+    dk_ipc_alloc_exportable, dk_ipc_close_handle, dk_ipc_free_exportable, dk_ipc_open_handle, dk_memcpy_2d_d2d_async,
+    dk_memcpy_d2d_async, dk_memcpy_d2h_async, dk_memcpy_d2h_staged, dk_memcpy_h2d_async, dk_memcpy_h2d_staged,
+    dk_memset_async, dk_stream_sync, dk_stream_wait_event, dk_vmm_alloc, dk_vmm_free,
+};
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+use xpu::gemm::{dk_gemm_float, dk_gemm_fp8_bf16, dk_gemm_prewarm, dk_gemm_s8_s32};
 
 pub struct CudaBackend {
     raw: NonNull<RawCudaCtx>,
@@ -2142,6 +2161,8 @@ mod ipc_tests {
             be.sync_compute().unwrap();
             return;
         }
+        #[cfg(all(dk_no_cuda, feature = "xpu"))]
+        let _vram = crate::xpu::tests::shared_vram();
         if CudaBackend::device_count() == 0 {
             return;
         }
@@ -2184,6 +2205,8 @@ mod ipc_tests {
         assert!(ram.avail_bytes > 0, "host avail RAM must be detected");
         assert!(ram.pinned_quota_bytes >= (128 << 20), "pinned quota must be >= 128 MiB");
 
+        #[cfg(all(dk_no_cuda, feature = "xpu"))]
+        let _vram = crate::xpu::tests::shared_vram();
         if CudaBackend::device_count() == 0 {
             return;
         }

@@ -3369,7 +3369,7 @@ impl MiniMaxH3Model {
         let (kv_sinks, _) =
             seq_layout.sol_sinks(dinkster_nn::runtime_ext::SinkConditioning::ExactKvAndRows);
         let _sink_hint = dinkster_kernels::AttentionSinkHintGuard::new((kv_sinks.1 * 64) as u32);
-        flash_attn_bf16_checked(
+        dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware(
             q_ptr,
             s_len * QKV_DIM,
             QKV_DIM,

@@ -632,6 +632,56 @@ pub(super) fn parse_control_slots_from_request(
                 .and_then(|v| v.as_f64())
                 .unwrap_or(1.0) as f32,
             seed: item.get("seed").and_then(|v| v.as_u64()).unwrap_or(0),
+            gligen_boxes: {
+                let mut gboxes = Vec::new();
+                if let Some(arr) = item.get("gligen_boxes").and_then(|v| v.as_array()) {
+                    let emb_tensor_name = item
+                        .get("gligen_embeds_tensor")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("control_slot_{i}_gligen_embeds"));
+                    let emb_pack = pview.optional_f32_or_ipc(&emb_tensor_name, Some((be, ipc_scope)))?;
+                    for (bi, b_obj) in arr.iter().enumerate() {
+                        let coords = if let Some(ca) = b_obj
+                            .get("box")
+                            .or_else(|| b_obj.get("box_xyxy"))
+                            .and_then(|v| v.as_array())
+                        {
+                            if ca.len() >= 4 {
+                                [
+                                    ca[0].as_f64().unwrap_or(0.0) as f32,
+                                    ca[1].as_f64().unwrap_or(0.0) as f32,
+                                    ca[2].as_f64().unwrap_or(1.0) as f32,
+                                    ca[3].as_f64().unwrap_or(1.0) as f32,
+                                ]
+                            } else {
+                                [0.0, 0.0, 1.0, 1.0]
+                            }
+                        } else {
+                            [0.0, 0.0, 1.0, 1.0]
+                        };
+                        let emb = if let Some(ea) = b_obj.get("embed").and_then(|v| v.as_array()) {
+                            ea.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect()
+                        } else if let Some((ref sh, ref flat)) = emb_pack {
+                            let kd = *sh.last().unwrap_or(&768);
+                            let start = bi * kd;
+                            let end = (start + kd).min(flat.len());
+                            if start < end {
+                                flat[start..end].to_vec()
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        gboxes.push(dinkster_models::image_backbones_ext::GligenBoxPrompt {
+                            box_xyxy_norm: coords,
+                            positive_embed_f32: emb,
+                        });
+                    }
+                }
+                gboxes
+            },
         });
     }
     Ok(out)

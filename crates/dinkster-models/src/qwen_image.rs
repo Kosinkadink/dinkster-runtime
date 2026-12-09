@@ -15,7 +15,7 @@ use dinkster_kernels::{
     dk_fp8_pvskip_attn_bf16, dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16,
     dk_gated_residual_adaln_bf16, dk_layernorm_adaln_bf16, dk_patchify_3d_to_bf16,
     dk_rms_norm_bf16, dk_scaled_add_bf16, dk_silu_bf16, dk_unpatchify_3d_from_bf16,
-    flash_attn_bf16_checked, EpilogueMode, InputAct,
+    EpilogueMode, InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
 use dinkster_nn::orchestrator::{
@@ -1636,7 +1636,7 @@ impl QwenImageEngine {
             }
             if !ran_pv {
                 let _sink_hint = dinkster_kernels::AttentionSinkHintGuard::new(s_txt as u32);
-                flash_attn_bf16_checked(
+                dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware(
                     joint_q_ptr as *const c_void,
                     s_tot * d,
                     d,
