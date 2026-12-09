@@ -78,7 +78,8 @@ fn copies_fills_and_cross_stream_events_match_host_model() {
 }
 
 /// A pageable readback is visible to the host as soon as an event recorded after it reports
-/// completion, and as soon as a stream that waited on that event is synchronized.
+/// completion, and as soon as a stream that waited on that event is synchronized, and it
+/// lands before any readback the event orders after it.
 #[test]
 fn pageable_readback_is_visible_once_a_later_event_completes() {
     let Some(ctx) = open(1 << 30) else { return };
@@ -104,15 +105,27 @@ fn pageable_readback_is_visible_once_a_later_event_completes() {
         "readback stale after the event reported completion"
     );
 
-    let mut joined = vec![0u8; n];
-    unsafe { c.memcpy_d2h(joined.as_mut_ptr(), p, n) }.unwrap();
+    // `earlier` is written only by the compute stream; `later` is written by both, and the
+    // event orders the DMA stream's readback last.
+    let mut earlier = vec![0u8; n];
+    let mut later = vec![0u8; n];
+    unsafe {
+        c.memcpy_d2h(earlier.as_mut_ptr(), p, n).unwrap();
+        c.memcpy_d2h(later.as_mut_ptr(), p, n).unwrap();
+    }
     let ev = Event::new();
     ev.record(c).unwrap();
     ev.wait_on(d).unwrap();
+    d.memset(p, 0x59, n).unwrap();
+    unsafe { d.memcpy_d2h(later.as_mut_ptr(), p, n) }.unwrap();
     d.synchronize().unwrap();
     assert!(
-        joined.iter().all(|&x| x == 0x37),
+        earlier.iter().all(|&x| x == 0x37),
         "readback stale after synchronizing a stream that waited on it"
+    );
+    assert!(
+        later.iter().all(|&x| x == 0x59),
+        "an earlier event-ordered readback overwrote a later one"
     );
 
     ctx.free(p, pm);

@@ -176,6 +176,9 @@ pub struct DeviceShared {
     staging_free: Mutex<Vec<Staging>>,
     imports: Mutex<BTreeMap<usize, HostImport>>,
     import_failed: Mutex<std::collections::BTreeSet<usize>>,
+    /// Held while completed batches are taken off any stream of this device, so their host
+    /// copies run in dependency order and each stream's oldest batch stays put meanwhile.
+    pub(crate) retire: Mutex<()>,
 }
 
 impl DeviceShared {
@@ -703,6 +706,7 @@ impl DeviceContext {
             staging_free: Mutex::new(Vec::new()),
             imports: Mutex::new(BTreeMap::new()),
             import_failed: Mutex::new(std::collections::BTreeSet::new()),
+            retire: Mutex::new(()),
         };
         // Prefer host memory that is not device-local, so staging never competes with the
         // small BAR heap of discrete GPUs.

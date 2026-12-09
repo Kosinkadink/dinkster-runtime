@@ -12,7 +12,7 @@ use ash::vk;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 /// Bytes moved through one staging buffer per copy command.
 pub(crate) const STAGING_CHUNK: usize = 32 << 20;
@@ -45,7 +45,7 @@ struct Batch {
     staging: Vec<Staging>,
     host_copies: Vec<HostCopy>,
     /// Points on other streams this batch waits for. When the batch retires, those points
-    /// have completed too, so their deferred host copies are retired along with it.
+    /// have completed too, so their deferred host copies run first, before its own.
     deps: Vec<(Arc<Stream>, u64)>,
 }
 
@@ -57,11 +57,6 @@ struct State {
     spare: Vec<vk::CommandBuffer>,
     capture: Option<Batch>,
     capture_error: Option<String>,
-    /// Dependencies of retired batches whose own host copies still have to be retired, one
-    /// entry per stream; drained after this stream's lock is released, so two streams never
-    /// hold each other's locks. Weak, so streams that wait on each other can still drop; a
-    /// dropped stream has already run its host copies.
-    pending_deps: Vec<(Weak<Stream>, u64)>,
 }
 
 // SAFETY: raw host pointers in `HostCopy` are caller-owned destinations whose lifetime the
@@ -119,7 +114,6 @@ impl Stream {
                 spare: Vec::new(),
                 capture: None,
                 capture_error: None,
-                pending_deps: Vec::new(),
             }),
         }))
     }
@@ -239,7 +233,13 @@ impl Stream {
             while st.inflight_staged > MAX_INFLIGHT_STAGED_BYTES {
                 let oldest = st.inflight.front().map(|b| b.value).unwrap_or(0);
                 self.wait_value(oldest)?;
-                self.retire_locked(st, oldest)?;
+                let before = st.inflight.len();
+                self.reap_locked(st)?;
+                if st.inflight.len() == before {
+                    // The oldest batch waits on another stream, or another thread is retiring;
+                    // the next synchronization releases its staging.
+                    break;
+                }
             }
         }
         Ok(())
@@ -314,45 +314,86 @@ impl Stream {
         Ok(())
     }
 
-    /// Releases staging memory and runs deferred host copies of every completed batch.
+    /// Retires completed batches that wait on no other stream, without blocking. A batch
+    /// with cross-stream dependencies retires through [`Stream::retire_upto`] instead, which
+    /// runs the dependencies' host copies first.
     fn reap_locked(&self, st: &mut State) -> Result<()> {
-        if st.inflight.is_empty() {
+        if st.inflight.front().map_or(true, |b| !b.deps.is_empty()) {
             return Ok(());
         }
-        let done = unsafe {
-            self.shared
-                .device
-                .get_semaphore_counter_value(self.timeline)
-        }?;
-        self.retire_locked(st, done)
-    }
-
-    fn retire_locked(&self, st: &mut State, done: u64) -> Result<()> {
-        while st.inflight.front().is_some_and(|b| b.value <= done) {
+        let _retiring = match self.shared.retire.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return Ok(()),
+        };
+        let done = self.completed_value();
+        while st
+            .inflight
+            .front()
+            .is_some_and(|b| b.value <= done && b.deps.is_empty())
+        {
             let b = st.inflight.pop_front().expect("front exists");
-            st.inflight_staged -= b.staged_bytes;
-            for hc in &b.host_copies {
-                unsafe { std::ptr::copy_nonoverlapping(hc.src, hc.dst, hc.len) };
-            }
-            self.shared.release_staging(b.staging);
-            for (s, v) in b.deps {
-                let weak = Arc::downgrade(&s);
-                match st.pending_deps.iter_mut().find(|(w, _)| w.ptr_eq(&weak)) {
-                    Some(entry) => entry.1 = entry.1.max(v),
-                    None => st.pending_deps.push((weak, v)),
-                }
-            }
-            // Graph launches are tracked without a command buffer of their own.
-            if b.cmd != vk::CommandBuffer::null() {
-                unsafe {
-                    self.shared
-                        .device
-                        .reset_command_buffer(b.cmd, vk::CommandBufferResetFlags::empty())
-                }?;
-                st.spare.push(b.cmd);
-            }
+            self.finish_locked(st, b)?;
         }
         Ok(())
+    }
+
+    /// Runs a retired batch's host copies and recycles its resources. Returns the streams it
+    /// waited on; the caller drops them once it holds no lock, because dropping the last
+    /// reference to a stream retires that stream's own work.
+    fn finish_locked(&self, st: &mut State, b: Batch) -> Result<Vec<Arc<Stream>>> {
+        st.inflight_staged -= b.staged_bytes;
+        for hc in &b.host_copies {
+            unsafe { std::ptr::copy_nonoverlapping(hc.src, hc.dst, hc.len) };
+        }
+        self.shared.release_staging(b.staging);
+        // Graph launches are tracked without a command buffer of their own.
+        if b.cmd != vk::CommandBuffer::null() {
+            unsafe {
+                self.shared
+                    .device
+                    .reset_command_buffer(b.cmd, vk::CommandBufferResetFlags::empty())
+            }?;
+            st.spare.push(b.cmd);
+        }
+        Ok(b.deps.into_iter().map(|(s, _)| s).collect())
+    }
+
+    /// Retires every completed batch up to `upto`, without waiting for the GPU. The points a
+    /// batch waited on retire before its own host copies run, so an earlier readback that an
+    /// event orders before a later one never overwrites the later one's host memory.
+    fn retire_upto(&self, upto: u64) -> Result<()> {
+        let mut released = Vec::new();
+        let result = {
+            let _retiring = self.shared.retire.lock().unwrap_or_else(|p| p.into_inner());
+            self.retire_upto_held(upto, &mut released)
+        };
+        drop(released);
+        result
+    }
+
+    /// Body of [`Stream::retire_upto`]; the caller holds the device's retire lock, so no other
+    /// thread removes this stream's oldest batch while its dependencies retire.
+    fn retire_upto_held(&self, upto: u64, released: &mut Vec<Arc<Stream>>) -> Result<()> {
+        loop {
+            let deps = {
+                let st = self.lock();
+                match st.inflight.front() {
+                    Some(b) if b.value <= upto.min(self.completed_value()) => b.deps.clone(),
+                    _ => return Ok(()),
+                }
+            };
+            for (s, v) in deps {
+                s.retire_upto_held(v, released)?;
+                released.push(s);
+            }
+            let mut st = self.lock();
+            let b = st
+                .inflight
+                .pop_front()
+                .expect("only the retire lock holder removes batches");
+            released.extend(self.finish_locked(&mut st, b)?);
+        }
     }
 
     fn wait_value(&self, value: u64) -> Result<()> {
@@ -383,37 +424,7 @@ impl Stream {
 
     pub(crate) fn wait_and_retire(&self, target: u64) -> Result<()> {
         self.wait_value(target)?;
-        {
-            let mut st = self.lock();
-            self.retire_locked(&mut st, target)?;
-        }
-        self.drain_deps()
-    }
-
-    /// Retires every batch up to `upto` that has already completed, without waiting.
-    fn retire_completed(&self, upto: u64) -> Result<()> {
-        {
-            let mut st = self.lock();
-            let done = unsafe {
-                self.shared
-                    .device
-                    .get_semaphore_counter_value(self.timeline)
-            }?;
-            self.retire_locked(&mut st, done.min(upto))?;
-        }
-        self.drain_deps()
-    }
-
-    /// Retires the completed work that retired batches waited on, so a host copy issued on
-    /// another stream is visible once anything ordered after it is known to be complete.
-    fn drain_deps(&self) -> Result<()> {
-        let deps = std::mem::take(&mut self.lock().pending_deps);
-        for (s, v) in deps {
-            if let Some(s) = s.upgrade() {
-                s.retire_completed(v)?;
-            }
-        }
-        Ok(())
+        self.retire_upto(target)
     }
 
     /// Value of the most recent submission (`0` before the first one).
@@ -619,20 +630,25 @@ impl Stream {
 
     pub fn end_capture(self: &Arc<Self>) -> Result<Graph> {
         let mut st = self.lock();
-        let Some(batch) = st.capture.take() else {
+        let Some(mut batch) = st.capture.take() else {
             bail!("stream is not capturing");
         };
         let d = &self.shared.device;
         let ended = unsafe { d.end_command_buffer(batch.cmd) };
-        if let Some(err) = st.capture_error.take() {
+        let failure = match (st.capture_error.take(), ended) {
+            (Some(err), _) => Some(format!("graph capture failed: {err}")),
+            (None, Err(e)) => Some(format!("vkEndCommandBuffer failed: {e}")),
+            (None, Ok(())) => None,
+        };
+        if let Some(msg) = failure {
             unsafe { d.free_command_buffers(self.pool, &[batch.cmd]) };
-            self.shared.release_staging(batch.staging);
-            bail!("graph capture failed: {err}");
-        }
-        if let Err(e) = ended {
-            unsafe { d.free_command_buffers(self.pool, &[batch.cmd]) };
-            self.shared.release_staging(batch.staging);
-            bail!("vkEndCommandBuffer failed: {e}");
+            self.shared
+                .release_staging(std::mem::take(&mut batch.staging));
+            // Dropping the last reference to a stream the capture waited on retires that
+            // stream, which must not happen under this stream's lock.
+            drop(st);
+            drop(batch);
+            bail!(msg);
         }
         Ok(Graph {
             stream: Arc::clone(self),
@@ -682,13 +698,15 @@ impl Drop for Stream {
                 spare: Vec::new(),
                 capture: None,
                 capture_error: None,
-                pending_deps: Vec::new(),
             },
         );
         let _ = self.flush_locked(&mut st);
         let _ = self.wait_value(st.last_submitted);
         let mut staging = Vec::new();
         for b in st.inflight.drain(..).chain(st.capture.take()) {
+            for (s, v) in &b.deps {
+                let _ = s.retire_upto(*v);
+            }
             for hc in &b.host_copies {
                 unsafe { std::ptr::copy_nonoverlapping(hc.src, hc.dst, hc.len) };
             }
@@ -785,9 +803,7 @@ impl Event {
     /// destinations of pageable copies recorded before the event hold their data.
     pub fn is_complete(&self) -> bool {
         match self.point() {
-            Some((src, value)) => {
-                src.completed_value() >= value && src.retire_completed(value).is_ok()
-            }
+            Some((src, value)) => src.completed_value() >= value && src.retire_upto(value).is_ok(),
             None => true,
         }
     }
