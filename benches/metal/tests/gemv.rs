@@ -154,6 +154,41 @@ fn fp8_and_mxfp8_gemv_match_dequantized_reference() {
             0.01,
         );
 
+        // FP8 dequant tile from row 1, row scales applied: K = 96 takes the 32-element chunk
+        // kernel, K = 104 the per-element one; the misaligned case writes FP16.
+        let (dt, rows) = (if off == 0 { 2 } else { 1 }, n - 1);
+        let tile = gpu.zeros(rows * k * 2);
+        unsafe {
+            dinkster_kernels::dk_fp8_dequant_tile(
+                dw.at(off) as *const u8,
+                ds.ptr() as *const f32,
+                0,
+                tile.ptr(),
+                dt,
+                1,
+                rows as i64,
+                k as i64,
+                gpu.stream(),
+            );
+        }
+        gpu.sync();
+        let round = |v: f32| if dt == 2 { rb(v) } else { rh(v) };
+        let want: Vec<f32> = (0..rows * k)
+            .map(|i| round(dec(codes[k + i]) * scales[1 + i / k]))
+            .collect();
+        let got = if dt == 2 {
+            tile.read_bf16(rows * k)
+        } else {
+            tile.read_f16(rows * k)
+        };
+        assert_close(
+            &format!("fp8 tile k={k} off={off}"),
+            &got,
+            &want,
+            1e-6,
+            4e-3,
+        );
+
         if k % 32 != 0 {
             continue;
         }
@@ -201,6 +236,36 @@ fn fp8_and_mxfp8_gemv_match_dequantized_reference() {
             &want,
             0.02,
             0.01,
+        );
+
+        // MXFP8 dequant tile from row 2 (its block scales include the 0xff -> 0 code).
+        let rows = n - 2;
+        let tile = gpu.zeros(rows * k * 2);
+        unsafe {
+            dinkster_kernels::dk_mxfp8_dequant_tile(
+                dw.at(off) as *const u8,
+                de8.ptr() as *const u8,
+                tile.ptr(),
+                2,
+                2,
+                rows as i64,
+                k as i64,
+                gpu.stream(),
+            );
+        }
+        gpu.sync();
+        let want: Vec<f32> = (0..rows * k)
+            .map(|i| {
+                let (r, c) = (2 + i / k, i % k);
+                rb(dec(codes[r * k + c]) * e8f(e8[r * (k / 32) + c / 32]))
+            })
+            .collect();
+        assert_close(
+            &format!("mxfp8 tile k={k} off={off}"),
+            &tile.read_bf16(rows * k),
+            &want,
+            1e-6,
+            4e-3,
         );
     }
 }
@@ -488,6 +553,43 @@ fn gguf_gemv_matches_reference_decoder_for_every_block_type() {
                 &want,
                 0.01 * scale,
                 0.01,
+            );
+
+            // Dequant tile from row 1, BF16 for the first shape and FP16 for the second.
+            let (dt, rows) = (if mode == 0 { 2 } else { 1 }, n - 1);
+            let tile = gpu.zeros(rows * k * 2);
+            let ok = unsafe {
+                dinkster_kernels::dk_gguf_dequant_tile(
+                    dw.ptr() as *const u8,
+                    ty,
+                    tile.ptr(),
+                    dt,
+                    1,
+                    rows as i64,
+                    k as i64,
+                    gpu.stream(),
+                )
+            };
+            assert!(ok, "type {ty} tile rejected");
+            gpu.sync();
+            let (got, want): (Vec<f32>, Vec<f32>) = if dt == 2 {
+                (
+                    tile.read_bf16(rows * k),
+                    w[k..].iter().map(|&v| rb(v)).collect(),
+                )
+            } else {
+                (
+                    tile.read_f16(rows * k),
+                    w[k..].iter().map(|&v| rh(v)).collect(),
+                )
+            };
+            let wmax = w.iter().fold(0f32, |m, v| m.max(v.abs()));
+            assert_close(
+                &format!("gguf type {ty} tile k={k}"),
+                &got,
+                &want,
+                1e-4 * wmax,
+                4e-3,
             );
         }
     }

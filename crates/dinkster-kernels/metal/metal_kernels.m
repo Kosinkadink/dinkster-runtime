@@ -316,7 +316,11 @@ static void dk_k_dequant(DkWeightLayout w, const void* weight, const void* scale
     }
     DkDequantParams p = {w, row_offset, (uint64_t)row_count * (uint64_t)w.k, (uint32_t)dtype_code};
     const void* ptrs[3] = {weight, scale, out};
-    dk_k_linear("dk_dequant_tile", stream, ptrs, 3, &p, sizeof(p), p.total);
+    if (w.k % 32 == 0) {
+        dk_k_linear("dk_dequant_tile_chunks", stream, ptrs, 3, &p, sizeof(p), p.total / 32);
+    } else {
+        dk_k_linear("dk_dequant_tile", stream, ptrs, 3, &p, sizeof(p), p.total);
+    }
 }
 
 void dk_fp8_dequant_tile(const uint8_t* w_fp8, const float* w_scales, int w_scale_is_scalar, void* out_tile,
