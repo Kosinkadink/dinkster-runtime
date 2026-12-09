@@ -1,0 +1,250 @@
+// Single-token (M = 1) GEMV over every weight format of `quant.metal` with a fused input
+// activation, and the FP8 activation quantizer.
+//
+// The GEMV runs 256-thread groups of 8 simdgroups, one output row per simdgroup. When the
+// activated input fits in threadgroup memory (K <= 16384 BF16 values) the group stages it once;
+// otherwise each simdgroup recomputes it from `x` while it walks its row. Both paths produce the
+// same BF16-rounded activation the CUDA kernels stage in shared memory.
+
+// GEMV activation modes: 0 none, 1 SwiGLU (x holds [gate | up], 2K values), 2 RMSNorm, 3 GELU-tanh.
+struct GemvParams {
+    WeightLayout w;
+    int n;
+    int act_mode;
+    int staged;
+    int has_rms_w;
+    int has_bias;
+    int has_residual;
+    float rms_eps;
+};
+
+inline float gemv_act(device const ushort* x, device const ushort* rms_w, constant GemvParams& p, float rstd, int c) {
+    switch (p.act_mode) {
+    case 1: {
+        const float sg = bf16_to_f(f_to_bf16(silu_f(bf16_to_f(x[c]))));
+        return bf16_to_f(f_to_bf16(sg * bf16_to_f(x[p.w.k + c])));
+    }
+    case 2: {
+        const float xn = bf16_to_f(f_to_bf16(bf16_to_f(x[c]) * rstd));
+        const float w = p.has_rms_w != 0 ? bf16_to_f(rms_w[c]) : 1.0f;
+        return bf16_to_f(f_to_bf16(xn * w));
+    }
+    case 3:
+        return bf16_to_f(f_to_bf16(gelu_tanh_f(bf16_to_f(x[c]))));
+    default:
+        return bf16_to_f(x[c]);
+    }
+}
+
+// Sum of `v` over the 256-thread group, returned to every thread.
+inline float group_sum_256(float v, threadgroup float* red, uint tid, uint sg, uint sl) {
+    v = simd_sum(v);
+    if (sl == 0) {
+        red[sg] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float t = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        t += red[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return t;
+}
+
+kernel void dk_gemv_fused_bf16(device const ushort* x [[buffer(0)]],
+                               device const ushort* rms_w [[buffer(1)]],
+                               device const uchar* weight [[buffer(2)]],
+                               device const uchar* scale [[buffer(3)]],
+                               device const ushort* bias [[buffer(4)]],
+                               device const ushort* residual [[buffer(5)]],
+                               device ushort* out [[buffer(6)]],
+                               constant GemvParams& p [[buffer(7)]],
+                               threadgroup ushort* sx [[threadgroup(0)]],
+                               uint tg [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]],
+                               uint sl [[thread_index_in_simdgroup]]) {
+    threadgroup float red[8];
+    float rstd = 1.0f;
+    const int k = int(p.w.k);
+    if (p.act_mode == 2) {
+        float sq = 0.0f;
+        for (int c = int(tid); c < k; c += 256) {
+            const float v = bf16_to_f(x[c]);
+            sq += v * v;
+        }
+        rstd = rsqrt(group_sum_256(sq, red, tid, sg, sl) / float(k) + p.rms_eps);
+    }
+    if (p.staged != 0) {
+        for (int c = int(tid); c < k; c += 256) {
+            sx[c] = f_to_bf16(gemv_act(x, rms_w, p, rstd, c));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const int row = int(tg) * 8 + int(sg);
+    if (row >= p.n) {
+        return;
+    }
+    float acc = 0.0f;
+    for (int c = int(sl); c < k; c += 32) {
+        const float xv = p.staged != 0 ? bf16_to_f(sx[c]) : gemv_act(x, rms_w, p, rstd, c);
+        acc = fma(weight_value(weight, scale, p.w, row, c), xv, acc);
+    }
+    acc = simd_sum(acc);
+    if (sl == 0) {
+        if (p.w.format == DK_W_FP8) {
+            acc *= fp8_row_scale(scale, p.w, row);
+        }
+        if (p.has_bias != 0) {
+            acc += bf16_to_f(bias[row]);
+        }
+        if (p.has_residual != 0) {
+            // The BF16 and FP8 GEMVs round their own result before the residual add, as the CUDA
+            // kernels do; MXFP8 and GGUF add in FP32.
+            const bool rounds = p.w.format == DK_W_BF16 || p.w.format == DK_W_FP8;
+            acc = bf16_to_f(residual[row]) + (rounds ? bf16_to_f(f_to_bf16(acc)) : acc);
+        }
+        out[row] = f_to_bf16(acc);
+    }
+}
+
+// FP8 activation quantizer modes: 0 none, 1 GELU-tanh, 2 SwiGLU (rows hold 2K values), 3 RMSNorm.
+struct Fp8ActParams {
+    long m;
+    long k;
+    int act_mode;
+    uint dtype; // 1 FP16, 2 BF16
+    int has_rms_w;
+    float rms_eps;
+};
+
+inline float fp8_act_value(device const uchar* x, device const uchar* rms_w, constant Fp8ActParams& p,
+                           long row, long c, float rstd) {
+    const long in_stride = p.act_mode == 2 ? 2 * p.k : p.k;
+    const ulong base = ulong(row * in_stride);
+    const uint dt = p.dtype;
+    switch (p.act_mode) {
+    case 3: {
+        float xn = load_any(x, base + ulong(c), dt) * rstd;
+        xn = dt == 1u ? f16_to_f(f_to_f16(xn)) : bf16_to_f(f_to_bf16(xn));
+        const float w = p.has_rms_w != 0 ? load_any(rms_w, ulong(c), dt) : 1.0f;
+        return dt == 1u ? f16_to_f(f_to_f16(xn * w)) : bf16_to_f(f_to_bf16(xn * w));
+    }
+    case 2: {
+        float sg = silu_f(load_any(x, base + ulong(c), dt));
+        sg = dt == 1u ? f16_to_f(f_to_f16(sg)) : bf16_to_f(f_to_bf16(sg));
+        const float v = sg * load_any(x, base + ulong(p.k + c), dt);
+        return dt == 1u ? f16_to_f(f_to_f16(v)) : bf16_to_f(f_to_bf16(v));
+    }
+    case 1: {
+        const float v = gelu_tanh_f(load_any(x, base + ulong(c), dt));
+        return dt == 1u ? f16_to_f(f_to_f16(v)) : bf16_to_f(f_to_bf16(v));
+    }
+    default:
+        return load_any(x, base + ulong(c), dt);
+    }
+}
+
+inline float fp8_row_rstd(device const uchar* x, constant Fp8ActParams& p, long row, threadgroup float* red,
+                          uint tid, uint sg, uint sl) {
+    if (p.act_mode != 3) {
+        return 1.0f;
+    }
+    float sq = 0.0f;
+    for (long c = tid; c < p.k; c += 256) {
+        const float v = load_any(x, ulong(row * p.k + c), p.dtype);
+        sq += v * v;
+    }
+    return rsqrt(group_sum_256(sq, red, tid, sg, sl) / float(p.k) + p.rms_eps);
+}
+
+// Static scale: one group per row quantizes activated values by the caller's input scale.
+kernel void dk_fp8_quant_static(device const uchar* x [[buffer(0)]],
+                                device const uchar* rms_w [[buffer(1)]],
+                                device const float* static_scale [[buffer(2)]],
+                                device uchar* q [[buffer(3)]],
+                                constant Fp8ActParams& p [[buffer(4)]],
+                                uint tg [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]],
+                                uint sl [[thread_index_in_simdgroup]]) {
+    threadgroup float red[8];
+    const long row = long(tg);
+    const float rstd = fp8_row_rstd(x, p, row, red, tid, sg, sl);
+    const float sc = static_scale[0];
+    const float inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+    for (long c = tid; c < p.k; c += 256) {
+        const float v = clamp(fp8_act_value(x, rms_w, p, row, c, rstd) * inv, -448.0f, 448.0f);
+        q[row * p.k + c] = f_to_fp8e4m3(v);
+    }
+}
+
+// Dynamic scale, pass 1: one group per row writes the activated values to the cache and folds
+// the row's absolute maximum into `max_bits` (non-negative floats order like their bits).
+kernel void dk_fp8_absmax(device const uchar* x [[buffer(0)]],
+                          device const uchar* rms_w [[buffer(1)]],
+                          device uchar* cache [[buffer(2)]],
+                          device atomic_uint* max_bits [[buffer(3)]],
+                          constant Fp8ActParams& p [[buffer(4)]],
+                          uint tg [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]],
+                          uint sl [[thread_index_in_simdgroup]]) {
+    threadgroup float red[8];
+    const long row = long(tg);
+    const float rstd = fp8_row_rstd(x, p, row, red, tid, sg, sl);
+    float lmax = 0.0f;
+    for (long c = tid; c < p.k; c += 256) {
+        const float v = fp8_act_value(x, rms_w, p, row, c, rstd);
+        store_any(cache, ulong(row * p.k + c), p.dtype, v);
+        lmax = max(lmax, fabs(v));
+    }
+    lmax = simd_max(lmax);
+    if (sl == 0) {
+        red[sg] = lmax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float rmax = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            rmax = max(rmax, red[i]);
+        }
+        if (rmax > 0.0f) {
+            atomic_fetch_max_explicit(max_bits, as_type<uint>(rmax), memory_order_relaxed);
+        }
+    }
+}
+
+// Dynamic scale, pass 0 (`init` = 1) zeroes the maximum; pass 2 turns it into scale = amax / 448.
+kernel void dk_fp8_scale_step(device uint* scale_out [[buffer(0)]],
+                              constant int& init [[buffer(1)]],
+                              uint tid [[thread_position_in_grid]]) {
+    if (tid != 0) {
+        return;
+    }
+    if (init != 0) {
+        scale_out[1] = 0u;
+        return;
+    }
+    float sc = as_type<float>(scale_out[1]) * (1.0f / 448.0f);
+    if (!(sc > 0.0f)) {
+        sc = 1e-12f;
+    }
+    scale_out[0] = as_type<uint>(sc);
+}
+
+// Dynamic scale, pass 3: quantizes the cached activations by the finalized scale.
+kernel void dk_fp8_quant_cached(device const uchar* cache [[buffer(0)]],
+                                device const float* scale [[buffer(1)]],
+                                device uchar* q [[buffer(2)]],
+                                constant Fp8ActParams& p [[buffer(3)]],
+                                uint gid [[thread_position_in_grid]],
+                                uint gsz [[threads_per_grid]]) {
+    const float sc = scale[0];
+    const float inv = sc > 0.0f ? 1.0f / sc : 0.0f;
+    const ulong total = ulong(p.m * p.k);
+    for (ulong i = gid; i < total; i += gsz) {
+        q[i] = f_to_fp8e4m3(clamp(load_any(cache, i, p.dtype) * inv, -448.0f, 448.0f));
+    }
+}

@@ -1,6 +1,24 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(feature = "metal")]
+#[path = "metal/build_metal.rs"]
+mod build_metal;
+
+/// Builds the Metal HAL shim, which exports the `dk_*` C ABI in place of `cuda/hal.cu`.
+/// Returns `false` off macOS, where the `metal` feature keeps the CPU stubs.
+#[cfg(feature = "metal")]
+fn build_metal_hal() -> bool {
+    if !build_metal::target_is_macos() {
+        return false;
+    }
+    let dir = Path::new("metal");
+    println!("cargo:rerun-if-changed=metal/dk_metal.h");
+    build_metal::embed_msl("dk_hal_msl.h", &[("DK_MSL_HAL", &[&dir.join("hal_kernels.metal")])]);
+    build_metal::compile_objc_static("dk_hal_metal", &[&dir.join("metal_hal.m")], &[dir]);
+    true
+}
+
 fn parse_cuda_ver_dir(name: &str, prefix: &str) -> Option<(u32, u32)> {
     let rest = name.strip_prefix(prefix)?;
     let mut parts = rest.split('.');
@@ -197,6 +215,11 @@ fn main() {
     println!("cargo:rerun-if-env-changed=DK_FORCE_NO_CUDA");
     println!("cargo:rerun-if-env-changed=DK_CUDA_COMPILER_LAUNCHER");
     println!("cargo:rerun-if-env-changed=CMAKE_CUDA_COMPILER_LAUNCHER");
+
+    #[cfg(feature = "metal")]
+    if std::env::var_os("CARGO_FEATURE_CUDA").is_none() && build_metal_hal() {
+        return;
+    }
 
     if std::env::var_os("CARGO_FEATURE_CUDA").is_none() {
         println!("cargo:rustc-cfg=dk_no_cuda");

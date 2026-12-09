@@ -6,6 +6,10 @@ use std::ffi::c_void;
 pub mod dispatch;
 pub use dispatch::*;
 
+#[cfg(all(feature = "metal", not(feature = "cuda"), target_os = "macos"))]
+#[path = "../metal/mod.rs"]
+pub mod metal;
+
 #[cfg(all(dk_no_cuda, feature = "xpu"))]
 #[path = "../xpu/mod.rs"]
 pub mod xpu;

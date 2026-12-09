@@ -212,6 +212,8 @@ fn extra_drivers() -> &'static RwLock<Vec<BackendDriverHooks>> {
         let mut drivers = Vec::new();
         #[cfg(feature = "vulkan")]
         drivers.push(crate::vulkan::driver_hooks());
+        #[cfg(all(feature = "metal", not(feature = "cuda"), target_os = "macos"))]
+        drivers.push(crate::metal::driver_hooks());
         #[cfg(all(feature = "rocm", not(feature = "cuda")))]
         drivers.push(crate::rocm::driver_hooks());
         #[cfg(all(dk_no_cuda, feature = "xpu"))]
