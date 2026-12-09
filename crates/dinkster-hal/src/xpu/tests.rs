@@ -207,6 +207,37 @@ fn test_xpu_vmm_budget_copies_events_and_graph_replay() {
     assert_eq!(be.allocated_vram_bytes(), base);
 }
 
+/// Pinned host buffers allocated and freed on another thread must never read as WDDM spill.
+/// Their pages appear in this process's NonLocal usage before the allocation returns, and the
+/// driver keeps them there after the free, so an exact live count would misread both.
+#[test]
+fn test_xpu_concurrent_pinned_buffers_are_not_spill() {
+    let _vram = shared_vram();
+    if CudaBackend::device_count() == 0 {
+        return;
+    }
+    let xpu = XpuBackend::open(0, 1 << 30).unwrap();
+    let be = Arc::clone(xpu.compute_handle());
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..4 {
+                let first = PinnedHostBuffer::alloc(32 * MIB).unwrap();
+                let second = PinnedHostBuffer::alloc(32 * MIB).unwrap();
+                drop((first, second));
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let mut allocs = 0;
+        while !done.load(std::sync::atomic::Ordering::Acquire) || allocs < 16 {
+            drop(VmmAllocation::alloc(&be, 2 * MIB).unwrap());
+            allocs += 1;
+        }
+    });
+    assert_eq!(be.memory_telemetry().nonlocal_spill_bytes, 0);
+    drop(VmmAllocation::alloc(&be, 2 * MIB).unwrap());
+}
+
 /// Simulates another process taking VRAM: the deficit must turn positive, new allocations
 /// must be refused instead of oversubscribing VRAM, freeing blocks must clear the deficit,
 /// and after the pressure ends the blocks re-promote with bit-identical contents.
