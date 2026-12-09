@@ -330,9 +330,9 @@ unsafe impl Send for Loaded {}
 struct Runtime {
     ze: ZeApi,
     cl: Option<ClApi>,
-    /// Keyed by (device handle, program address); each entry is locked for the whole
+    /// Keyed by (context, device, program address); each entry is locked for the whole
     /// argument-set and append sequence of a launch, because kernel arguments are state.
-    modules: Mutex<HashMap<(usize, usize), Arc<Mutex<Loaded>>>>,
+    modules: Mutex<HashMap<(usize, usize, usize), Arc<Mutex<Loaded>>>>,
 }
 
 unsafe impl Send for Runtime {}
@@ -385,7 +385,11 @@ impl Runtime {
         stream: &XpuStream,
         program: &'static Program,
     ) -> Result<Arc<Mutex<Loaded>>, i32> {
-        let key = (stream.device as usize, program as *const Program as usize);
+        let key = (
+            stream.context as usize,
+            stream.device as usize,
+            program as *const Program as usize,
+        );
         if let Some(l) = self
             .modules
             .lock()

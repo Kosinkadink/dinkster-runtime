@@ -6,6 +6,29 @@ use std::ffi::c_void;
 pub mod dispatch;
 pub use dispatch::*;
 
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+#[path = "../xpu/mod.rs"]
+pub mod xpu;
+// Explicit re-exports take precedence over the `cpu_stubs` glob, routing these entry points to
+// the Intel XPU kernels.
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+pub use xpu::basic::{
+    dk_add_inplace_bf16, dk_add_inplace_f16, dk_add_inplace_f32, dk_cast_bf16_to_f32, dk_cast_f16_to_bf16,
+    dk_cast_f16_to_f32, dk_cast_f32_to_bf16, dk_cast_f32_to_f16, dk_gelu_tanh_bf16, dk_gelu_tanh_f16,
+    dk_layer_norm_bf16, dk_layer_norm_f16, dk_layer_norm_f32, dk_rms_norm_bf16, dk_rms_norm_f16, dk_scale_bf16,
+    dk_silu_bf16, dk_silu_f32, dk_swiglu_bf16, dk_swiglu_f16,
+};
+
+// XPU elementwise kernel re-exports follow this line.
+
+// XPU norm_rope kernel re-exports follow this line.
+
+// XPU conv_layout kernel re-exports follow this line.
+
+// XPU quant kernel re-exports follow this line.
+
+// XPU attention kernel re-exports follow this line.
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputAct {
     None = 0,
@@ -4183,6 +4206,8 @@ pub fn has_cutlass_int8() -> bool {
 }
 
 #[cfg(dk_no_cuda)]
+// Entry points the XPU kernels replace stay defined here but unused in an xpu build.
+#[cfg_attr(feature = "xpu", allow(dead_code))]
 mod cpu_stubs {
     use super::*;
     macro_rules! unimpl_cuda {
