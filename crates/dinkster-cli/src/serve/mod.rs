@@ -18,15 +18,19 @@ use dinkster_hal::{
     VmmAllocation,
 };
 use dinkster_models::{
+    audio_music::{AudioOobleckVaeEngine, MusicDcaeVocoderEngine},
     autoencoder_kl::AutoencoderKlEngine,
     dit_control::MiniMaxH3FunControlEngine,
     flux::FluxEngine,
+    ltx_media::{LtxAudioVaeEngine, LtxLatentUpscalerEngine, LtxVideoVaeEngine},
     minimax_h3::{H3Conditioning, H3Keyframe, H3RefBlock, H3RefKind, MiniMaxH3ControlHook, MiniMaxH3Model},
     minimax_video_vae::decode_minimax_image_vae,
     nextdit::NextDiTEngine,
     qwen3_vl::{MiniMaxTokenizer, Qwen3VlEncoder, Qwen3VlPrefixCache},
     qwen_image::QwenImageEngine,
+    tae::TinyAutoEncoderEngine,
     text_encoders::{ClipTextEngine, ClipTokenizer, T5EncoderEngine, T5FastTokenizer},
+    three_d::{Hunyuan3DShapeVaeDecoder, Trellis2StructDecoder, TripoSplatGaussianDecoder},
     unet::ConvUNetEngine,
     unified::{
         load_any_diffusion_model_from_archive, sample_diffusion_gang_borrowed_f32,
@@ -34,7 +38,10 @@ use dinkster_models::{
         DiffusionFamilyKind, DiffusionModel, DiffusionTensorShape, H3UnifiedCondExt,
         Ltx2UnifiedCondExt, UniversalMultiGpuEngine,
     },
+    upscale::{PixelUpscaleEngine, SeedVr2ColorFixMode, SeedVr2RestorerEngine},
+    video_vae_ext::{HunyuanVideoVaeEngine, SeedVr2VaeEngine},
     vision_encoders::{mask_volume_from_opt, VisionEncoderEngine},
+    vision_preprocessors::{VisionPreprocessParams, VisionPreprocessorEngine},
     wan::WanEngine,
     wan_vae::WanVaeEngine,
 };
@@ -54,8 +61,10 @@ use dinkster_nn::{
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::{
-    multigpu::MultiGpuDiffusionMode, CFGGuider, DifferentialDiffusionConfig, SamplerKind,
-    SamplerProgressEvent, SchedulerKind, SdeOptions,
+    multigpu::MultiGpuDiffusionMode, prepare_seed_noise_f32, CFGGuider,
+    DifferentialDiffusionConfig, ModalityGuidanceConfig, PerturbedAttentionGuidanceConfig,
+    SamplerKind, SamplerProgressEvent, SchedulerKind, SdeOptions, SeedNoiseMode,
+    SkipLayerGuidanceConfig,
 };
 use half::{bf16, f16};
 use serde::{Deserialize, Serialize};
@@ -73,6 +82,8 @@ use std::time::{Instant, UNIX_EPOCH};
 
 pub const DKSV_MAGIC: [u8; 4] = *b"DKSV";
 pub const DKSV_VERSION: u32 = 1;
+pub const DK_RUNTIME_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DK_GIT_SHA: &str = env!("DK_GIT_SHA");
 const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024 * 1024;
 const DEFAULT_HEADROOM_BYTES: usize = 256 << 20;
@@ -188,7 +199,21 @@ struct DaemonState {
     h3_engines: BTreeMap<String, CachedStage<MiniMaxH3Model>>,
     vae2d_engines: BTreeMap<String, CachedStage<AutoencoderKlEngine>>,
     wan_vae_engines: BTreeMap<String, CachedStage<WanVaeEngine>>,
+    ltx_video_vae_engines: BTreeMap<String, CachedStage<LtxVideoVaeEngine>>,
+    ltx_audio_vae_engines: BTreeMap<String, CachedStage<LtxAudioVaeEngine>>,
+    ltx_latent_upscaler_engines: BTreeMap<String, CachedStage<LtxLatentUpscalerEngine>>,
+    hunyuan_video_vae_engines: BTreeMap<String, CachedStage<HunyuanVideoVaeEngine>>,
+    seedvr2_vae_engines: BTreeMap<String, CachedStage<SeedVr2VaeEngine>>,
+    tae_engines: BTreeMap<String, CachedStage<TinyAutoEncoderEngine>>,
+    pixel_upscale_engines: BTreeMap<String, CachedStage<PixelUpscaleEngine>>,
+    seedvr2_restorer_engines: BTreeMap<String, CachedStage<SeedVr2RestorerEngine>>,
     vision_engines: BTreeMap<String, CachedStage<VisionEncoderEngine>>,
+    vision_preprocessor_engines: BTreeMap<String, CachedStage<VisionPreprocessorEngine>>,
+    oobleck_vae_engines: BTreeMap<String, CachedStage<AudioOobleckVaeEngine>>,
+    music_dcae_engines: BTreeMap<String, CachedStage<MusicDcaeVocoderEngine>>,
+    trellis2_struct_vae_engines: BTreeMap<String, CachedStage<Trellis2StructDecoder>>,
+    hunyuan3d_vae_engines: BTreeMap<String, CachedStage<Hunyuan3DShapeVaeDecoder>>,
+    triposplat_vae_engines: BTreeMap<String, CachedStage<TripoSplatGaussianDecoder>>,
     h3_fun_control_engines: BTreeMap<String, CachedStage<MiniMaxH3FunControlEngine>>,
     h3_refined_text_cache: BTreeMap<(String, u64), Vec<u8>>,
     unified_diffusion_engines: BTreeMap<String, CachedStage<Box<dyn DiffusionModel>>>,
@@ -238,7 +263,21 @@ impl DaemonState {
             h3_engines: BTreeMap::new(),
             vae2d_engines: BTreeMap::new(),
             wan_vae_engines: BTreeMap::new(),
+            ltx_video_vae_engines: BTreeMap::new(),
+            ltx_audio_vae_engines: BTreeMap::new(),
+            ltx_latent_upscaler_engines: BTreeMap::new(),
+            hunyuan_video_vae_engines: BTreeMap::new(),
+            seedvr2_vae_engines: BTreeMap::new(),
+            tae_engines: BTreeMap::new(),
+            pixel_upscale_engines: BTreeMap::new(),
+            seedvr2_restorer_engines: BTreeMap::new(),
             vision_engines: BTreeMap::new(),
+            vision_preprocessor_engines: BTreeMap::new(),
+            oobleck_vae_engines: BTreeMap::new(),
+            music_dcae_engines: BTreeMap::new(),
+            trellis2_struct_vae_engines: BTreeMap::new(),
+            hunyuan3d_vae_engines: BTreeMap::new(),
+            triposplat_vae_engines: BTreeMap::new(),
             h3_fun_control_engines: BTreeMap::new(),
             h3_refined_text_cache: BTreeMap::new(),
             unified_diffusion_engines: BTreeMap::new(),
@@ -375,8 +414,73 @@ impl DaemonState {
                 freed += s.engine.park_to_host()?;
             }
         }
+        for (d, s) in self.ltx_video_vae_engines.iter_mut() {
+            if !(keep_kind == "ltx_video_vae" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.ltx_audio_vae_engines.iter_mut() {
+            if !(keep_kind == "ltx_audio_vae" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.ltx_latent_upscaler_engines.iter_mut() {
+            if !(keep_kind == "ltx_latent_upscaler" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.hunyuan_video_vae_engines.iter_mut() {
+            if !(keep_kind == "hunyuan_video_vae" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.seedvr2_vae_engines.iter_mut() {
+            if !(keep_kind == "seedvr2_vae" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.tae_engines.iter_mut() {
+            if !(keep_kind == "tae" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.pixel_upscale_engines.iter_mut() {
+            if !(keep_kind == "pixel_upscaler" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.seedvr2_restorer_engines.iter_mut() {
+            if !(keep_kind == "seedvr2_restorer" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
         for (d, s) in self.vision_engines.iter_mut() {
             if !(keep_kind == "vision" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.vision_preprocessor_engines.iter_mut() {
+            if !(keep_kind == "vision_preprocessor" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.oobleck_vae_engines.iter_mut() {
+            if !(keep_kind == "oobleck_vae" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.music_dcae_engines.iter_mut() {
+            if !(keep_kind == "music_dcae" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.hunyuan3d_vae_engines.iter_mut() {
+            if !(keep_kind == "hunyuan3d_vae" && d == keep_digest) && !s.engine.is_parked() {
+                freed += s.engine.park_to_host()?;
+            }
+        }
+        for (d, s) in self.triposplat_vae_engines.iter_mut() {
+            if !(keep_kind == "triposplat_vae" && d == keep_digest) && !s.engine.is_parked() {
                 freed += s.engine.park_to_host()?;
             }
         }
@@ -406,7 +510,20 @@ impl DaemonState {
             "minimax_h3" => self.h3_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
             "vae_2d" => self.vae2d_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
             "wan_vae" => self.wan_vae_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "ltx_video_vae" => self.ltx_video_vae_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "ltx_audio_vae" => self.ltx_audio_vae_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "ltx_latent_upscaler" => self.ltx_latent_upscaler_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "hunyuan_video_vae" => self.hunyuan_video_vae_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "seedvr2_vae" => self.seedvr2_vae_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "tae" => self.tae_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "pixel_upscaler" => self.pixel_upscale_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "seedvr2_restorer" => self.seedvr2_restorer_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
             "vision" => self.vision_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "vision_preprocessor" => self.vision_preprocessor_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "oobleck_vae" => self.oobleck_vae_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "music_dcae" => self.music_dcae_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "hunyuan3d_vae" => self.hunyuan3d_vae_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
+            "triposplat_vae" => self.triposplat_vae_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
             "unified_diffusion" => self.unified_diffusion_engines.get(digest).map(|s| !s.engine.is_parked()).unwrap_or(false),
             _ => false,
         }
@@ -435,7 +552,20 @@ impl DaemonState {
         for (d, s) in &self.h3_engines { push_if_hot("minimax_h3", d, s.engine.is_parked()); }
         for (d, s) in &self.vae2d_engines { push_if_hot("vae_2d", d, s.engine.is_parked()); }
         for (d, s) in &self.wan_vae_engines { push_if_hot("wan_vae", d, s.engine.is_parked()); }
+        for (d, s) in &self.ltx_video_vae_engines { push_if_hot("ltx_video_vae", d, s.engine.is_parked()); }
+        for (d, s) in &self.ltx_audio_vae_engines { push_if_hot("ltx_audio_vae", d, s.engine.is_parked()); }
+        for (d, s) in &self.ltx_latent_upscaler_engines { push_if_hot("ltx_latent_upscaler", d, s.engine.is_parked()); }
+        for (d, s) in &self.hunyuan_video_vae_engines { push_if_hot("hunyuan_video_vae", d, s.engine.is_parked()); }
+        for (d, s) in &self.seedvr2_vae_engines { push_if_hot("seedvr2_vae", d, s.engine.is_parked()); }
+        for (d, s) in &self.tae_engines { push_if_hot("tae", d, s.engine.is_parked()); }
+        for (d, s) in &self.pixel_upscale_engines { push_if_hot("pixel_upscaler", d, s.engine.is_parked()); }
+        for (d, s) in &self.seedvr2_restorer_engines { push_if_hot("seedvr2_restorer", d, s.engine.is_parked()); }
         for (d, s) in &self.vision_engines { push_if_hot("vision", d, s.engine.is_parked()); }
+        for (d, s) in &self.vision_preprocessor_engines { push_if_hot("vision_preprocessor", d, s.engine.is_parked()); }
+        for (d, s) in &self.oobleck_vae_engines { push_if_hot("oobleck_vae", d, s.engine.is_parked()); }
+        for (d, s) in &self.music_dcae_engines { push_if_hot("music_dcae", d, s.engine.is_parked()); }
+        for (d, s) in &self.hunyuan3d_vae_engines { push_if_hot("hunyuan3d_vae", d, s.engine.is_parked()); }
+        for (d, s) in &self.triposplat_vae_engines { push_if_hot("triposplat_vae", d, s.engine.is_parked()); }
         for (d, s) in &self.h3_fun_control_engines { push_if_hot("minimax_h3_fun_control", d, s.engine.is_parked()); }
         for (d, s) in &self.unified_diffusion_engines { push_if_hot("unified_diffusion", d, s.engine.is_parked()); }
         out.sort_by_key(|x| x.2);
@@ -455,7 +585,20 @@ impl DaemonState {
             "minimax_h3" => if let Some(s) = self.h3_engines.get_mut(digest) { return s.engine.park_to_host(); },
             "vae_2d" => if let Some(s) = self.vae2d_engines.get_mut(digest) { return s.engine.park_to_host(); },
             "wan_vae" => if let Some(s) = self.wan_vae_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "ltx_video_vae" => if let Some(s) = self.ltx_video_vae_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "ltx_audio_vae" => if let Some(s) = self.ltx_audio_vae_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "ltx_latent_upscaler" => if let Some(s) = self.ltx_latent_upscaler_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "hunyuan_video_vae" => if let Some(s) = self.hunyuan_video_vae_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "seedvr2_vae" => if let Some(s) = self.seedvr2_vae_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "tae" => if let Some(s) = self.tae_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "pixel_upscaler" => if let Some(s) = self.pixel_upscale_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "seedvr2_restorer" => if let Some(s) = self.seedvr2_restorer_engines.get_mut(digest) { return s.engine.park_to_host(); },
             "vision" => if let Some(s) = self.vision_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "vision_preprocessor" => if let Some(s) = self.vision_preprocessor_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "oobleck_vae" => if let Some(s) = self.oobleck_vae_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "music_dcae" => if let Some(s) = self.music_dcae_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "hunyuan3d_vae" => if let Some(s) = self.hunyuan3d_vae_engines.get_mut(digest) { return s.engine.park_to_host(); },
+            "triposplat_vae" => if let Some(s) = self.triposplat_vae_engines.get_mut(digest) { return s.engine.park_to_host(); },
             "minimax_h3_fun_control" => if let Some(s) = self.h3_fun_control_engines.get_mut(digest) { return s.engine.park_to_host(); },
             "unified_diffusion" => if let Some(s) = self.unified_diffusion_engines.get_mut(digest) { return s.engine.park_to_host(); },
             _ => {}
@@ -649,7 +792,21 @@ impl DaemonState {
         if self.h3_engines.remove(dig).is_some() { removed += 1; }
         if self.vae2d_engines.remove(dig).is_some() { removed += 1; }
         if self.wan_vae_engines.remove(dig).is_some() { removed += 1; }
+        if self.ltx_video_vae_engines.remove(dig).is_some() { removed += 1; }
+        if self.ltx_audio_vae_engines.remove(dig).is_some() { removed += 1; }
+        if self.ltx_latent_upscaler_engines.remove(dig).is_some() { removed += 1; }
+        if self.hunyuan_video_vae_engines.remove(dig).is_some() { removed += 1; }
+        if self.seedvr2_vae_engines.remove(dig).is_some() { removed += 1; }
+        if self.tae_engines.remove(dig).is_some() { removed += 1; }
+        if self.pixel_upscale_engines.remove(dig).is_some() { removed += 1; }
+        if self.seedvr2_restorer_engines.remove(dig).is_some() { removed += 1; }
         if self.vision_engines.remove(dig).is_some() { removed += 1; }
+        if self.vision_preprocessor_engines.remove(dig).is_some() { removed += 1; }
+        if self.oobleck_vae_engines.remove(dig).is_some() { removed += 1; }
+        if self.music_dcae_engines.remove(dig).is_some() { removed += 1; }
+        if self.trellis2_struct_vae_engines.remove(dig).is_some() { removed += 1; }
+        if self.hunyuan3d_vae_engines.remove(dig).is_some() { removed += 1; }
+        if self.triposplat_vae_engines.remove(dig).is_some() { removed += 1; }
         if self.h3_fun_control_engines.remove(dig).is_some() { removed += 1; }
         if self.unified_diffusion_engines.remove(dig).is_some() { removed += 1; }
         self.h3_refined_text_cache.retain(|(d, _), _| d != dig);
@@ -669,7 +826,21 @@ impl DaemonState {
             + self.h3_engines.len()
             + self.vae2d_engines.len()
             + self.wan_vae_engines.len()
+            + self.ltx_video_vae_engines.len()
+            + self.ltx_audio_vae_engines.len()
+            + self.ltx_latent_upscaler_engines.len()
+            + self.hunyuan_video_vae_engines.len()
+            + self.seedvr2_vae_engines.len()
+            + self.tae_engines.len()
+            + self.pixel_upscale_engines.len()
+            + self.seedvr2_restorer_engines.len()
             + self.vision_engines.len()
+            + self.vision_preprocessor_engines.len()
+            + self.oobleck_vae_engines.len()
+            + self.music_dcae_engines.len()
+            + self.trellis2_struct_vae_engines.len()
+            + self.hunyuan3d_vae_engines.len()
+            + self.triposplat_vae_engines.len()
             + self.h3_fun_control_engines.len()
             + self.unified_diffusion_engines.len()
             + self.mgpu_diffusion_engines.len()
@@ -696,7 +867,20 @@ impl DaemonState {
         for (d, s) in &self.h3_engines { record(d, s.engine.is_parked()); }
         for (d, s) in &self.vae2d_engines { record(d, s.engine.is_parked()); }
         for (d, s) in &self.wan_vae_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.ltx_video_vae_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.ltx_audio_vae_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.ltx_latent_upscaler_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.hunyuan_video_vae_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.seedvr2_vae_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.tae_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.pixel_upscale_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.seedvr2_restorer_engines { record(d, s.engine.is_parked()); }
         for (d, s) in &self.vision_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.vision_preprocessor_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.oobleck_vae_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.music_dcae_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.hunyuan3d_vae_engines { record(d, s.engine.is_parked()); }
+        for (d, s) in &self.triposplat_vae_engines { record(d, s.engine.is_parked()); }
         for (d, s) in &self.unified_diffusion_engines { record(d, s.engine.is_parked()); }
         let free_soft = self
             .soft_budget_bytes
@@ -716,7 +900,21 @@ impl DaemonState {
         self.h3_engines.clear();
         self.vae2d_engines.clear();
         self.wan_vae_engines.clear();
+        self.ltx_video_vae_engines.clear();
+        self.ltx_audio_vae_engines.clear();
+        self.ltx_latent_upscaler_engines.clear();
+        self.hunyuan_video_vae_engines.clear();
+        self.seedvr2_vae_engines.clear();
+        self.tae_engines.clear();
+        self.pixel_upscale_engines.clear();
+        self.seedvr2_restorer_engines.clear();
         self.vision_engines.clear();
+        self.vision_preprocessor_engines.clear();
+        self.oobleck_vae_engines.clear();
+        self.music_dcae_engines.clear();
+        self.trellis2_struct_vae_engines.clear();
+        self.hunyuan3d_vae_engines.clear();
+        self.triposplat_vae_engines.clear();
         self.h3_fun_control_engines.clear();
         self.h3_refined_text_cache.clear();
         self.unified_diffusion_engines.clear();
@@ -791,6 +989,30 @@ impl DaemonState {
         for s in self.wan_vae_engines.values() {
             push_info(&mut stages, "wan_vae", &s.digest, &s.path, s.engine.is_parked(), json!({}));
         }
+        for s in self.ltx_video_vae_engines.values() {
+            push_info(&mut stages, "ltx_video_vae", &s.digest, &s.path, s.engine.is_parked(), json!({ "na_diffusion": s.engine.is_na_diffusion_decoder() }));
+        }
+        for s in self.ltx_audio_vae_engines.values() {
+            push_info(&mut stages, "ltx_audio_vae", &s.digest, &s.path, s.engine.is_parked(), json!({}));
+        }
+        for s in self.ltx_latent_upscaler_engines.values() {
+            push_info(&mut stages, "ltx_latent_upscaler", &s.digest, &s.path, s.engine.is_parked(), json!({ "temporal": s.engine.is_temporal() }));
+        }
+        for s in self.hunyuan_video_vae_engines.values() {
+            push_info(&mut stages, "hunyuan_video_vae", &s.digest, &s.path, s.engine.is_parked(), json!({ "z_channels": s.engine.z_channels(), "spatial_ratio": s.engine.spatial_ratio() }));
+        }
+        for s in self.seedvr2_vae_engines.values() {
+            push_info(&mut stages, "seedvr2_vae", &s.digest, &s.path, s.engine.is_parked(), json!({}));
+        }
+        for s in self.tae_engines.values() {
+            push_info(&mut stages, "tae", &s.digest, &s.path, s.engine.is_parked(), json!({ "z_channels": s.engine.z_channels(), "spatial_ratio": s.engine.spatial_ratio(), "temporal_ratio": s.engine.temporal_ratio() }));
+        }
+        for s in self.pixel_upscale_engines.values() {
+            push_info(&mut stages, "pixel_upscaler", &s.digest, &s.path, s.engine.is_parked(), json!({ "arch": s.engine.arch().as_str(), "scale": s.engine.scale() }));
+        }
+        for s in self.seedvr2_restorer_engines.values() {
+            push_info(&mut stages, "seedvr2_restorer", &s.digest, &s.path, s.engine.is_parked(), json!({ "is_7b": s.engine.is_7b(), "num_layers": s.engine.num_layers() }));
+        }
         for s in self.vision_engines.values() {
             push_info(
                 &mut stages,
@@ -800,6 +1022,45 @@ impl DaemonState {
                 s.engine.is_parked(),
                 json!({ "arch": s.engine.arch().as_str() }),
             );
+        }
+        for s in self.vision_preprocessor_engines.values() {
+            push_info(
+                &mut stages,
+                "vision_preprocessor",
+                &s.digest,
+                &s.path,
+                s.engine.is_parked(),
+                json!({ "kind": s.engine.kind.as_str() }),
+            );
+        }
+        for s in self.oobleck_vae_engines.values() {
+            push_info(
+                &mut stages,
+                "oobleck_vae",
+                &s.digest,
+                &s.path,
+                s.engine.is_parked(),
+                json!({ "sample_rate": s.engine.sample_rate, "hop_length": s.engine.hop_length }),
+            );
+        }
+        for s in self.music_dcae_engines.values() {
+            push_info(
+                &mut stages,
+                "music_dcae",
+                &s.digest,
+                &s.path,
+                s.engine.is_parked(),
+                json!({ "sample_rate": s.engine.sample_rate }),
+            );
+        }
+        for s in self.trellis2_struct_vae_engines.values() {
+            push_info(&mut stages, "trellis2_struct", &s.digest, &s.path, false, json!({}));
+        }
+        for s in self.hunyuan3d_vae_engines.values() {
+            push_info(&mut stages, "hunyuan3d_vae", &s.digest, &s.path, s.engine.is_parked(), json!({}));
+        }
+        for s in self.triposplat_vae_engines.values() {
+            push_info(&mut stages, "triposplat_vae", &s.digest, &s.path, s.engine.is_parked(), json!({}));
         }
         for s in self.h3_fun_control_engines.values() {
             push_info(
@@ -862,6 +1123,9 @@ impl DaemonState {
             "ok": true,
             "device_ordinal": self.device_ordinal,
             "protocol_version": DKSV_VERSION,
+            "wire_abi_version": DKSV_VERSION,
+            "runtime_version": DK_RUNTIME_VERSION,
+            "git_sha": DK_GIT_SHA,
             "pid": std::process::id(),
             "uptime_ms": self.started_at.elapsed().as_secs_f64() * 1000.0,
             "cuda_initialized": cuda_init,
@@ -932,11 +1196,14 @@ impl DaemonState {
         let mut resp_payload = PayloadBuilder::new();
 
         match op {
-            "ping" => {
+            "ping" | "hello" | "health" => {
                 let hdr = json!({
                     "ok": true,
-                    "op": "ping",
+                    "op": op,
                     "protocol_version": DKSV_VERSION,
+                    "wire_abi_version": DKSV_VERSION,
+                    "runtime_version": DK_RUNTIME_VERSION,
+                    "git_sha": DK_GIT_SHA,
                     "pid": std::process::id(),
                     "uptime_ms": self.started_at.elapsed().as_secs_f64() * 1000.0,
                     "cuda_initialized": self.backend.is_some(),
@@ -1021,6 +1288,26 @@ impl DaemonState {
             }
             "vae_encode" => {
                 let hdr = self.handle_vae_encode(req, &pview, &mut resp_payload, t_req)?;
+                Ok((hdr, resp_payload, false))
+            }
+            "latent_upscale" => {
+                let hdr = self.handle_latent_upscale(req, &pview, &mut resp_payload, t_req)?;
+                Ok((hdr, resp_payload, false))
+            }
+            "pixel_upscale" => {
+                let hdr = self.handle_pixel_upscale(req, &pview, &mut resp_payload, t_req)?;
+                Ok((hdr, resp_payload, false))
+            }
+            "seedvr2_restore" => {
+                let hdr = self.handle_seedvr2_restore(req, &pview, &mut resp_payload, t_req)?;
+                Ok((hdr, resp_payload, false))
+            }
+            "vision_preprocess" => {
+                let hdr = self.handle_vision_preprocess(req, &pview, &mut resp_payload, t_req)?;
+                Ok((hdr, resp_payload, false))
+            }
+            "swap_adapters" | "attach_or_swap_adapters" => {
+                let hdr = self.handle_swap_adapters(req, t_req)?;
                 Ok((hdr, resp_payload, false))
             }
             "pipeline_prompt_to_image" => {
@@ -2214,7 +2501,8 @@ impl DaemonState {
         let x_desc = pview
             .find_desc("x")
             .context("Missing required 'x' latent tensor in diffusion_step")?;
-        let input_was_5d = x_desc.shape.len() == 5;
+        let input_rank = x_desc.shape.len();
+        let input_was_5d = input_rank == 5;
         let shape = DiffusionTensorShape::from_dims(&x_desc.shape)?;
 
         let explicit_ts: Option<Vec<f32>> = if let Some((_, ts_vec)) =
@@ -2385,7 +2673,7 @@ impl DaemonState {
                 bail!(
                     "ipc_output shape {:?} ({expected_out} elems) != model output shape {:?} ({out_elems} elems)",
                     odesc.shape,
-                    out_shape.to_vec_dims(!input_was_5d)
+                    out_shape.to_vec_dims_ranked(input_rank)
                 );
             }
             let out_dtype = wire_dtype_to_hal(&odesc.dtype)?;
@@ -2433,7 +2721,7 @@ impl DaemonState {
             resp_payload.push_f32(
                 "output",
                 stream_tag,
-                out_shape.to_vec_dims(!input_was_5d),
+                out_shape.to_vec_dims_ranked(input_rank),
                 &out_f32,
             );
         }
@@ -2452,7 +2740,7 @@ impl DaemonState {
             "zero_copy_cuda_ipc_in": zero_copy_in,
             "zero_copy_cuda_ipc_out": zero_copy_out,
             "unique_ipc_handles_opened": unique_ipc,
-            "output_shape": out_shape.to_vec_dims(!input_was_5d),
+            "output_shape": out_shape.to_vec_dims_ranked(input_rank),
             "parked_other_bytes": freed,
             "allocated_vmm_bytes": be.allocated_vram_bytes(),
             "exec_ms": exec_ms,
@@ -2503,13 +2791,44 @@ impl DaemonState {
             "neg_pooled",
         )?;
 
-        let x_name = if pview.find_desc("x").is_some() {
-            "x"
+        let sigmas = resolve_request_sigmas(req, pview, &be, &mut ipc_scope)?;
+        let seed_mode = parse_request_seed_mode(req)?;
+        let req_seed = req.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
+        let batch_inds = parse_request_batch_inds(req);
+
+        let (x_dims, mut init_x) = if pview.find_desc("x").is_some() {
+            pview.require_f32_or_ipc("x", Some((&be, &mut ipc_scope)))?
+        } else if pview.find_desc("latent").is_some() {
+            pview.require_f32_or_ipc("latent", Some((&be, &mut ipc_scope)))?
+        } else if let Some(sh_arr) = req.get("shape").and_then(|v| v.as_array()) {
+            let mut sh = Vec::with_capacity(sh_arr.len());
+            for item in sh_arr {
+                sh.push(
+                    item.as_u64()
+                        .context("Non-integer dimension in header 'shape'")?
+                        as usize,
+                );
+            }
+            let n = prepare_seed_noise_f32(&sh, req_seed, seed_mode, batch_inds.as_deref())?;
+            let s0 = sigmas.first().copied().unwrap_or(1.0);
+            (sh, n.into_iter().map(|v| v * s0).collect())
         } else {
-            "latent"
+            bail!("diffusion_sample requires 'x'/'latent' tensor or header 'shape' + 'seed'");
         };
-        let (x_dims, init_x) = pview.require_f32_or_ipc(x_name, Some((&be, &mut ipc_scope)))?;
-        let input_was_5d = x_dims.len() == 5;
+        if req
+            .get("add_noise")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            && (pview.find_desc("x").is_some() || pview.find_desc("latent").is_some())
+        {
+            let n = prepare_seed_noise_f32(&x_dims, req_seed, seed_mode, batch_inds.as_deref())?;
+            let s0 = sigmas.first().copied().unwrap_or(1.0);
+            for (dst, nv) in init_x.iter_mut().zip(n.iter()) {
+                *dst += *nv * s0;
+            }
+        }
+        let input_rank = x_dims.len();
+        let input_was_5d = input_rank == 5;
         let shape = DiffusionTensorShape::from_dims(&x_dims)?;
 
         let (aud_shape_opt, init_aud) = if pview.find_desc("audio_x").is_some() {
@@ -2524,7 +2843,6 @@ impl DaemonState {
         };
         let aud_t = parse_secondary_aud_t(req, aud_shape_opt.as_deref());
 
-        let sigmas = resolve_request_sigmas(req, pview, &be, &mut ipc_scope)?;
         let sampler_str = req
             .get("sampler")
             .and_then(|v| v.as_str())
@@ -2537,6 +2855,7 @@ impl DaemonState {
             .or_else(|| req.get("cfg_scale"))
             .and_then(|v| v.as_f64())
             .unwrap_or(1.0) as f32;
+        let guidance_ext = parse_request_guidance_ext(req)?;
         let window_layers = if let Some(wl) = req.get("window_layers") {
             parse_window_layers_json(wl)?
         } else {
@@ -2582,6 +2901,13 @@ impl DaemonState {
         let t_exec = Instant::now();
         let (hit, freed) = self.ensure_unified_diffusion_loaded(&canon, &digest)?;
         let st = self.unified_diffusion_engines.get_mut(&digest).unwrap();
+        if req
+            .get("clear_adapter_hooks")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            st.engine.clear_adapter_hooks();
+        }
         if let Some(hooks_val) = req.get("adapter_hooks") {
             let hooks = parse_adapter_hooks_json(hooks_val)?;
             if hooks.is_empty() {
@@ -2601,7 +2927,6 @@ impl DaemonState {
             }
         }
         let fam = st.engine.family_kind();
-        let oc = st.engine.out_channels();
         let diff_cfg = (diff_softness.is_some() || orig_clean_opt.is_some()).then(|| {
             DifferentialDiffusionConfig {
                 softness: diff_softness.unwrap_or(0.0),
@@ -2611,6 +2936,12 @@ impl DaemonState {
         });
         let guider = CFGGuider {
             cfg_scale,
+            secondary_cfg_scale: guidance_ext.secondary_cfg_scale,
+            cfg_rescale: guidance_ext.cfg_rescale,
+            slg: guidance_ext.slg,
+            pag_or_stg: guidance_ext.pag_or_stg,
+            modality_guidance: guidance_ext.modality_guidance,
+            seed_mode,
             sampler,
             attention_policy: attn_opts.policy,
             attention_options: Some(attn_opts),
@@ -2677,8 +3008,9 @@ impl DaemonState {
         let sample_res = sample_outcome?;
         let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
 
+        let oc = st.engine.out_channels();
         let out_shape = DiffusionTensorShape { c: oc, ..shape };
-        let out_dims = out_shape.to_vec_dims(!input_was_5d);
+        let out_dims = out_shape.to_vec_dims_ranked(input_rank);
         let mut zero_copy_out = false;
         if let Some(odesc) = pview
             .find_desc("ipc_output")
@@ -2728,6 +3060,7 @@ impl DaemonState {
             "op": "diffusion_sample",
             "family": fam.as_str(),
             "attention_policy": attn_opts.policy.as_str(),
+            "seed_mode": seed_mode.as_str(),
             "asset_digest": digest,
             "device_ordinal": self.device_ordinal,
             "devices_used": [self.device_ordinal],
@@ -2781,17 +3114,34 @@ impl DaemonState {
                 if z_shape.len() != 4 {
                     bail!("vae_2d 'latent' expected 4D [N, C, H, W], got {:?}", z_shape);
                 }
+                let tiled = req.get("tiled").and_then(|v| v.as_bool()).unwrap_or(false);
+                let tile_sz = req
+                    .get("tile_size")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(64);
+                let overlap = req
+                    .get("overlap")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(8);
                 let t_exec = Instant::now();
                 let st = self.vae2d_engines.get_mut(&digest).unwrap();
                 let out_c = st.engine.out_channels();
-                let rgb = st
-                    .engine
-                    .decode_nchw_f32(&z, z_shape[0], z_shape[2], z_shape[3])?;
+                let sp = st.engine.external_spatial_scale();
+                let rgb = if tiled {
+                    st.engine.decode_nchw_tiled_f32(
+                        &z, z_shape[0], z_shape[2], z_shape[3], tile_sz, tile_sz, overlap,
+                    )?
+                } else {
+                    st.engine
+                        .decode_nchw_f32(&z, z_shape[0], z_shape[2], z_shape[3])?
+                };
                 let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
                 resp_payload.push_f32(
                     "rgb",
                     "comfy.IMAGE",
-                    vec![z_shape[0], out_c, z_shape[2] * 8, z_shape[3] * 8],
+                    vec![z_shape[0], out_c, z_shape[2] * sp, z_shape[3] * sp],
                     &rgb,
                 );
                 Ok(json!({
@@ -2800,13 +3150,16 @@ impl DaemonState {
                     "kind": "vae_2d",
                     "asset_digest": digest,
                     "engine_cache_hit": cache_hit,
+                    "spatial_scale": sp,
+                    "out_channels": out_c,
+                    "tiled": tiled,
                     "parked_other_bytes": freed,
                     "allocated_vmm_bytes": be.allocated_vram_bytes(),
                     "exec_ms": exec_ms,
                     "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
                 }))
             }
-            "wan_vae" => {
+            "wan_vae" | "qwen_image_vae" => {
                 let freed = self.park_other_stages("wan_vae", &digest)?;
                 let cache_hit = self.wan_vae_engines.contains_key(&digest);
                 if !cache_hit {
@@ -2825,53 +3178,363 @@ impl DaemonState {
                     }
                 }
                 let (z_shape, z) = pview.require_f32("latent")?;
-                if z_shape.len() != 5 {
-                    bail!(
-                        "wan_vae 'latent' expected 5D [B, z_dim, T_lat, H_lat, W_lat], got {:?}",
-                        z_shape
-                    );
-                }
-                let (b, _, t_lat, h_lat, w_lat) =
-                    (z_shape[0], z_shape[1], z_shape[2], z_shape[3], z_shape[4]);
-                let patch_sz = self.wan_vae_engines.get(&digest).unwrap().engine.patch_size();
-                let t_vid = 1 + 4 * t_lat.saturating_sub(1);
-                let h_vid = h_lat * 8 * patch_sz;
-                let w_vid = w_lat * 8 * patch_sz;
-                let out_elems = b * 3 * t_vid * h_vid * w_vid;
-
-                let stream = be.compute_stream();
-                let z_bf16: Vec<bf16> = z.iter().map(|&v| bf16::from_f32(v)).collect();
-                let z_vmm = VmmAllocation::alloc(&be, z_bf16.len() * 2)?;
-                let out_vmm = VmmAllocation::alloc(&be, out_elems * 4)?;
-                z_vmm.copy_from_host_async(0, bytemuck::cast_slice(&z_bf16), stream)?;
-
+                let (was_4d, b, t_lat, h_lat, w_lat) = match z_shape.as_slice() {
+                    &[b, _, h, w] => (true, b, 1, h, w),
+                    &[b, _, t, h, w] => (false, b, t, h, w),
+                    other => bail!(
+                        "wan_vae 'latent' expected 4D [B, C, H, W] or 5D [B, C, T, H, W], got {:?}",
+                        other
+                    ),
+                };
+                let (sp, img_c) = {
+                    let e = &self.wan_vae_engines.get(&digest).unwrap().engine;
+                    (e.spatial_scale_factor(), e.image_channels())
+                };
+                let t_vid = if t_lat == 1 { 1 } else { 1 + 4 * t_lat.saturating_sub(1) };
+                let h_vid = h_lat * sp;
+                let w_vid = w_lat * sp;
+                let tiled = req.get("tiled").and_then(|v| v.as_bool()).unwrap_or(false);
                 let t_exec = Instant::now();
                 let st = self.wan_vae_engines.get_mut(&digest).unwrap();
-                unsafe {
-                    st.engine.decode_device(
-                        z_vmm.as_ptr(),
-                        DType::BF16,
-                        out_vmm.ptr_offset(0),
-                        DType::F32,
-                        b,
-                        t_lat,
-                        h_lat,
-                        w_lat,
-                    )?;
-                }
-                be.sync_compute()?;
+                let vid = if tiled {
+                    let tile_t = req.get("tile_t").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+                    let tile_hw = req.get("tile_size").and_then(|v| v.as_u64()).unwrap_or(32) as usize;
+                    let ov_t = req.get("overlap_t").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+                    let ov_hw = req.get("overlap").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+                    st.engine.decode_tiled_3d_f32(
+                        &z, b, t_lat, h_lat, w_lat, tile_t, tile_hw, tile_hw, ov_t, ov_hw, ov_hw,
+                    )?
+                } else {
+                    st.engine.decode_host_f32(&z, b, t_lat, h_lat, w_lat)?
+                };
                 let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
-                let vid = out_vmm.download_vec::<f32>(0, out_elems)?;
+                if was_4d {
+                    resp_payload.push_f32(
+                        "rgb",
+                        "comfy.IMAGE",
+                        vec![b, img_c, h_vid, w_vid],
+                        &vid,
+                    );
+                } else {
+                    resp_payload.push_f32(
+                        "video",
+                        "comfy.IMAGE",
+                        vec![b, img_c, t_vid, h_vid, w_vid],
+                        &vid,
+                    );
+                }
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_decode",
+                    "kind": kind,
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "spatial_scale": sp,
+                    "out_channels": img_c,
+                    "tiled": tiled,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "ltx_video_vae" => {
+                let freed = self.park_other_stages("ltx_video_vae", &digest)?;
+                let cache_hit = self.ltx_video_vae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = LtxVideoVaeEngine::load(&be, &canon)?;
+                    self.ltx_video_vae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.ltx_video_vae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (z_shape, z) = pview.require_f32("latent")?;
+                let (b, t_lat, h_lat, w_lat) = match z_shape.as_slice() {
+                    &[b, 128, t, h, w] => (b, t, h, w),
+                    &[128, t, h, w] => (1, t, h, w),
+                    other => bail!(
+                        "ltx_video_vae 'latent' expected [B, 128, T, H, W], got {:?}",
+                        other
+                    ),
+                };
+                let tiled = req.get("tiled").and_then(|v| v.as_bool()).unwrap_or(false);
+                let t_exec = Instant::now();
+                let st = self.ltx_video_vae_engines.get_mut(&digest).unwrap();
+                let na_diff = st.engine.is_na_diffusion_decoder();
+                let vid = if tiled {
+                    let tile_t = req.get("tile_t").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+                    let tile_hw = req.get("tile_size").and_then(|v| v.as_u64()).unwrap_or(16) as usize;
+                    let ov_t = req.get("overlap_t").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+                    let ov_hw = req.get("overlap").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+                    st.engine.decode_tiled_3d_f32(
+                        &z, b, t_lat, h_lat, w_lat, tile_t, tile_hw, tile_hw, ov_t, ov_hw, ov_hw,
+                    )?
+                } else {
+                    st.engine.decode_host_f32(&z, b, t_lat, h_lat, w_lat)?
+                };
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                let t_vid = 8 * t_lat.saturating_sub(1) + 1;
                 resp_payload.push_f32(
                     "video",
                     "comfy.IMAGE",
-                    vec![b, 3, t_vid, h_vid, w_vid],
+                    vec![b, 3, t_vid, h_lat * 32, w_lat * 32],
                     &vid,
                 );
                 Ok(json!({
                     "ok": true,
                     "op": "vae_decode",
-                    "kind": "wan_vae",
+                    "kind": "ltx_video_vae",
+                    "na_diffusion": na_diff,
+                    "tiled": tiled,
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "ltx_audio_vae" => {
+                let freed = self.park_other_stages("ltx_audio_vae", &digest)?;
+                let cache_hit = self.ltx_audio_vae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = LtxAudioVaeEngine::load(&be, &canon)?;
+                    self.ltx_audio_vae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.ltx_audio_vae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (z_shape, z) = pview.require_f32("latent")?;
+                let (b, t_lat, is_packed_bt128, z_norm): (usize, usize, bool, Vec<f32>) =
+                    match z_shape.as_slice() {
+                        &[b, 8, t, 16] => (b, t, false, z),
+                        &[8, t, 16] => (1, t, false, z),
+                        &[b, t, 128] => (b, t, true, z),
+                        &[t, 128] => (1, t, true, z),
+                        &[b, 128, t] => {
+                            let mut tr = vec![0.0f32; b * t * 128];
+                            for bi in 0..b {
+                                for c in 0..128 {
+                                    for ti in 0..t {
+                                        tr[(bi * t + ti) * 128 + c] = z[(bi * 128 + c) * t + ti];
+                                    }
+                                }
+                            }
+                            (b, t, true, tr)
+                        }
+                        other => bail!(
+                            "ltx_audio_vae 'latent' expected [B, 8, T, 16] or [B, T, 128], got {:?}",
+                            other
+                        ),
+                    };
+                let output_mel = req
+                    .get("output_mel")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let t_exec = Instant::now();
+                let st = self.ltx_audio_vae_engines.get_mut(&digest).unwrap();
+                if output_mel {
+                    let (mel, mel_sh) =
+                        st.engine.decode_mel_host_f32(&z_norm, b, t_lat, is_packed_bt128)?;
+                    let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                    resp_payload.push_f32("mel", "comfy.AUDIO.mel", mel_sh.to_vec(), &mel);
+                    Ok(json!({
+                        "ok": true,
+                        "op": "vae_decode",
+                        "kind": "ltx_audio_vae",
+                        "output_mel": true,
+                        "asset_digest": digest,
+                        "engine_cache_hit": cache_hit,
+                        "parked_other_bytes": freed,
+                        "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                        "exec_ms": exec_ms,
+                        "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                    }))
+                } else {
+                    let dec =
+                        st.engine
+                            .decode_waveform_host_f32(&z_norm, b, t_lat, is_packed_bt128)?;
+                    let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                    resp_payload.push_f32(
+                        "waveform",
+                        "comfy.AUDIO",
+                        vec![dec.batch, dec.channels, dec.num_samples],
+                        &dec.waveform_planar,
+                    );
+                    Ok(json!({
+                        "ok": true,
+                        "op": "vae_decode",
+                        "kind": "ltx_audio_vae",
+                        "sample_rate": dec.sample_rate,
+                        "channels": dec.channels,
+                        "num_samples": dec.num_samples,
+                        "asset_digest": digest,
+                        "engine_cache_hit": cache_hit,
+                        "parked_other_bytes": freed,
+                        "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                        "exec_ms": exec_ms,
+                        "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                    }))
+                }
+            }
+            "hunyuan_video_vae" => {
+                let freed = self.park_other_stages("hunyuan_video_vae", &digest)?;
+                let cache_hit = self.hunyuan_video_vae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = HunyuanVideoVaeEngine::load(&be, &canon)?;
+                    self.hunyuan_video_vae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.hunyuan_video_vae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (z_shape, z) = pview.require_f32("latent")?;
+                if z_shape.len() != 5 {
+                    bail!(
+                        "hunyuan_video_vae 'latent' expected 5D [B, C, T, H, W], got {:?}",
+                        z_shape
+                    );
+                }
+                let (b, t_lat, h_lat, w_lat) = (z_shape[0], z_shape[2], z_shape[3], z_shape[4]);
+                let tiled = req.get("tiled").and_then(|v| v.as_bool()).unwrap_or(false);
+                let t_exec = Instant::now();
+                let st = self.hunyuan_video_vae_engines.get_mut(&digest).unwrap();
+                let sp = st.engine.spatial_ratio();
+                let vid = if tiled {
+                    let tile_t = req.get("tile_t").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+                    let tile_hw = req.get("tile_size").and_then(|v| v.as_u64()).unwrap_or(32) as usize;
+                    let ov_t = req.get("overlap_t").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+                    let ov_hw = req.get("overlap").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+                    st.engine.decode_tiled_3d_f32(
+                        &z, b, t_lat, h_lat, w_lat, tile_t, tile_hw, tile_hw, ov_t, ov_hw, ov_hw,
+                    )?
+                } else {
+                    st.engine.decode_host_f32(&z, b, t_lat, h_lat, w_lat)?
+                };
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                let t_vid = 4 * t_lat.saturating_sub(1) + 1;
+                resp_payload.push_f32(
+                    "video",
+                    "comfy.IMAGE",
+                    vec![b, 3, t_vid, h_lat * sp, w_lat * sp],
+                    &vid,
+                );
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_decode",
+                    "kind": "hunyuan_video_vae",
+                    "spatial_scale": sp,
+                    "tiled": tiled,
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "seedvr2_vae" => {
+                let freed = self.park_other_stages("seedvr2_vae", &digest)?;
+                let cache_hit = self.seedvr2_vae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = SeedVr2VaeEngine::load(&be, &canon)?;
+                    self.seedvr2_vae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.seedvr2_vae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (z_shape, z) = pview.require_f32("latent")?;
+                if z_shape.len() != 5 {
+                    bail!(
+                        "seedvr2_vae 'latent' expected 5D [B, 16, T, H, W], got {:?}",
+                        z_shape
+                    );
+                }
+                let (b, t_lat, h_lat, w_lat) = (z_shape[0], z_shape[2], z_shape[3], z_shape[4]);
+                let t_exec = Instant::now();
+                let st = self.seedvr2_vae_engines.get_mut(&digest).unwrap();
+                let vid = st.engine.decode_host_f32(&z, b, t_lat, h_lat, w_lat)?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                let t_vid = 4 * t_lat.saturating_sub(1) + 1;
+                resp_payload.push_f32(
+                    "video",
+                    "comfy.IMAGE",
+                    vec![b, 3, t_vid, h_lat * 8, w_lat * 8],
+                    &vid,
+                );
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_decode",
+                    "kind": "seedvr2_vae",
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "tae" => {
+                let freed = self.park_other_stages("tae", &digest)?;
+                let cache_hit = self.tae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = TinyAutoEncoderEngine::load(&be, &canon)?;
+                    self.tae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.tae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (z_shape, z) = pview.require_f32("latent")?;
+                let t_exec = Instant::now();
+                let st = self.tae_engines.get_mut(&digest).unwrap();
+                let (out_f32, out_shape) = st.engine.decode_f32(&z, &z_shape)?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                let tname = if out_shape.len() == 5 { "video" } else { "rgb" };
+                resp_payload.push_f32(tname, "comfy.IMAGE", out_shape.clone(), &out_f32);
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_decode",
+                    "kind": "tae",
+                    "output_shape": out_shape,
                     "asset_digest": digest,
                     "engine_cache_hit": cache_hit,
                     "parked_other_bytes": freed,
@@ -2905,6 +3568,255 @@ impl DaemonState {
                     "op": "vae_decode",
                     "kind": "minimax_image_vae",
                     "asset_digest": digest,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "oobleck" | "oobleck_vae" | "ace15_vae" | "stable_audio_vae" => {
+                let freed = self.park_other_stages("oobleck_vae", &digest)?;
+                let cache_hit = self.oobleck_vae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let st_arc = self.shared_archives.open_or_get(&canon, &digest)?;
+                    let eng = AudioOobleckVaeEngine::load_from_archive(Arc::clone(&be), &st_arc)?;
+                    self.oobleck_vae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.oobleck_vae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (z_shape, z) = pview.require_f32("latent")?;
+                let (b, c_lat, t_lat) = match z_shape.as_slice() {
+                    &[b, c, t] => (b, c, t),
+                    &[c, t] => (1, c, t),
+                    &[b, c, 1, t] => (b, c, t),
+                    other => bail!("oobleck_vae 'latent' expected [B, 64, T], got {:?}", other),
+                };
+                let tiled = req.get("tiled").and_then(|v| v.as_bool()).unwrap_or(false);
+                let t_exec = Instant::now();
+                let st = self.oobleck_vae_engines.get_mut(&digest).unwrap();
+                let sr = st.engine.sample_rate;
+                let (wav, wav_sh) = if tiled {
+                    let tile_t = req.get("tile_t").and_then(|v| v.as_u64()).unwrap_or(256) as usize;
+                    let ov_t = req.get("overlap_t").and_then(|v| v.as_u64()).unwrap_or(32) as usize;
+                    st.engine.decode_latent_tiled_f32(&z, b, c_lat, t_lat, tile_t, ov_t)?
+                } else {
+                    st.engine.decode_latent_f32(&z, b, c_lat, t_lat)?
+                };
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32("waveform", "comfy.AUDIO", wav_sh.to_vec(), &wav);
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_decode",
+                    "kind": "oobleck_vae",
+                    "sample_rate": sr,
+                    "output_shape": wav_sh,
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "music_dcae" | "ace_v1_vae" => {
+                let freed = self.park_other_stages("music_dcae", &digest)?;
+                let cache_hit = self.music_dcae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let st_arc = self.shared_archives.open_or_get(&canon, &digest)?;
+                    let eng = MusicDcaeVocoderEngine::load_from_archive(Arc::clone(&be), &st_arc)?;
+                    self.music_dcae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.music_dcae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (z_shape, z) = pview.require_f32("latent")?;
+                let (b, c, h, t_lat) = match z_shape.as_slice() {
+                    &[b, c, h, t] => (b, c, h, t),
+                    &[c, h, t] => (1, c, h, t),
+                    other => bail!("music_dcae 'latent' expected [B, 8, 16, T], got {:?}", other),
+                };
+                let t_exec = Instant::now();
+                let st = self.music_dcae_engines.get_mut(&digest).unwrap();
+                let sr = st.engine.sample_rate;
+                let (wav, wav_sh) = st.engine.decode_latent_f32(&z, b, c, h, t_lat)?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32("waveform", "comfy.AUDIO", wav_sh.to_vec(), &wav);
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_decode",
+                    "kind": "music_dcae",
+                    "sample_rate": sr,
+                    "output_shape": wav_sh,
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "trellis2_struct" | "trellis2_vae" => {
+                let cache_hit = self.trellis2_struct_vae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let st_arc = self.shared_archives.open_or_get(&canon, &digest)?;
+                    let eng = Trellis2StructDecoder::load_from_archive(&st_arc)?;
+                    self.trellis2_struct_vae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                }
+                let (z_shape, z) = pview.require_f32("latent")?;
+                let (b, r_in) = match z_shape.as_slice() {
+                    &[b, 8, rx, ry, rz] if rx == ry && ry == rz => (b, rx),
+                    &[b, 8, n] => {
+                        let r = (n as f64).cbrt().round() as usize;
+                        if r * r * r != n {
+                            bail!("trellis2_struct expected cubic N=R^3, got N={n}");
+                        }
+                        (b, r)
+                    }
+                    other => bail!(
+                        "trellis2_struct 'latent' expected [B, 8, R, R, R] or [B, 8, R^3], got {:?}",
+                        other
+                    ),
+                };
+                let t_exec = Instant::now();
+                let st = self.trellis2_struct_vae_engines.get(&digest).unwrap();
+                let (occ, occ_sh) = st.engine.decode_structure_f32(&z, b, r_in)?;
+                let sparse_coords = Trellis2StructDecoder::extract_sparse_coords(&occ, occ_sh);
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32("occupancy", "comfy.VOXEL", occ_sh.to_vec(), &occ);
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_decode",
+                    "kind": "trellis2_struct",
+                    "output_shape": occ_sh,
+                    "active_voxels": sparse_coords.len(),
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "hunyuan3d_vae" | "shape_vae" => {
+                let freed = self.park_other_stages("hunyuan3d_vae", &digest)?;
+                let cache_hit = self.hunyuan3d_vae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let st_arc = self.shared_archives.open_or_get(&canon, &digest)?;
+                    let eng = Hunyuan3DShapeVaeDecoder::load_from_archive(Arc::clone(&be), &st_arc)?;
+                    self.hunyuan3d_vae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.hunyuan3d_vae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (z_shape, z) = pview.require_f32("latent")?;
+                let (b, n_lat) = match z_shape.as_slice() {
+                    &[b, 64, n] => (b, n),
+                    &[64, n] => (1, n),
+                    &[b, 64, 1, n] => (b, n),
+                    other => bail!("hunyuan3d_vae 'latent' expected [B, 64, N], got {:?}", other),
+                };
+                let octree_res = req
+                    .get("octree_resolution")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(16) as usize;
+                let bounds = req.get("bounds").and_then(|v| v.as_f64()).unwrap_or(1.01) as f32;
+                let t_exec = Instant::now();
+                let st = self.hunyuan3d_vae_engines.get_mut(&digest).unwrap();
+                let (vol, vol_sh) = st.engine.decode_volume_f32(&z, b, n_lat, octree_res, bounds)?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32("volume", "comfy.VOXEL", vol_sh.to_vec(), &vol);
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_decode",
+                    "kind": "hunyuan3d_vae",
+                    "output_shape": vol_sh,
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "triposplat_vae" => {
+                let freed = self.park_other_stages("triposplat_vae", &digest)?;
+                let cache_hit = self.triposplat_vae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let st_arc = self.shared_archives.open_or_get(&canon, &digest)?;
+                    let eng =
+                        TripoSplatGaussianDecoder::load_from_archive(Arc::clone(&be), &st_arc)?;
+                    self.triposplat_vae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.triposplat_vae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (z_shape, z) = pview.require_f32("latent")?;
+                let n_cond = match z_shape.as_slice() {
+                    &[1, 16, n] | &[16, n] => n,
+                    other => bail!("triposplat_vae 'latent' expected [1, 16, N], got {:?}", other),
+                };
+                let num_points = req
+                    .get("num_points")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(256) as usize;
+                let octree_levels = req
+                    .get("octree_levels")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(6) as usize;
+                let seed = req.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
+                let t_exec = Instant::now();
+                let st = self.triposplat_vae_engines.get_mut(&digest).unwrap();
+                let (gs, gs_sh) =
+                    st.engine
+                        .decode_gaussians_f32(&z, n_cond, num_points, octree_levels, seed)?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32("gaussians", "comfy.3DGS", gs_sh.to_vec(), &gs);
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_decode",
+                    "kind": "triposplat_vae",
+                    "output_shape": gs_sh,
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
                     "parked_other_bytes": freed,
                     "allocated_vmm_bytes": be.allocated_vram_bytes(),
                     "exec_ms": exec_ms,
@@ -2950,19 +3862,48 @@ impl DaemonState {
                 }
                 let (img_shape, img) = pview.require_f32("image")?;
                 if img_shape.len() != 4 {
-                    bail!("vae_2d 'image' expected 4D [N, 3, H, W], got {:?}", img_shape);
+                    bail!("vae_2d 'image' expected 4D [N, C, H, W], got {:?}", img_shape);
                 }
+                let tiled = req.get("tiled").and_then(|v| v.as_bool()).unwrap_or(false);
+                let tile_px = req
+                    .get("tile_size")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(512);
+                let overlap_px = req
+                    .get("overlap")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or(64);
                 let t_exec = Instant::now();
                 let st = self.vae2d_engines.get_mut(&digest).unwrap();
-                let z_c = st.engine.z_channels();
-                let lat = st
-                    .engine
-                    .encode_nchw_f32(&img, img_shape[0], img_shape[2], img_shape[3])?;
+                let z_c = st.engine.external_z_channels();
+                let sp = st.engine.external_spatial_scale();
+                let apply_bn = st.engine.has_patchified_bn();
+                let lat = if tiled {
+                    st.engine.encode_nchw_tiled_f32(
+                        &img,
+                        img_shape[0],
+                        img_shape[2],
+                        img_shape[3],
+                        tile_px,
+                        tile_px,
+                        overlap_px,
+                        apply_bn,
+                    )?
+                } else {
+                    st.engine.encode_nchw_external_f32(
+                        &img,
+                        img_shape[0],
+                        img_shape[2],
+                        img_shape[3],
+                    )?
+                };
                 let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
                 resp_payload.push_f32(
                     "latent",
                     "comfy.LATENT",
-                    vec![img_shape[0], z_c, img_shape[2] / 8, img_shape[3] / 8],
+                    vec![img_shape[0], z_c, img_shape[2] / sp, img_shape[3] / sp],
                     &lat,
                 );
                 Ok(json!({
@@ -2971,13 +3912,16 @@ impl DaemonState {
                     "kind": "vae_2d",
                     "asset_digest": digest,
                     "engine_cache_hit": cache_hit,
+                    "spatial_scale": sp,
+                    "z_channels": z_c,
+                    "tiled": tiled,
                     "parked_other_bytes": freed,
                     "allocated_vmm_bytes": be.allocated_vram_bytes(),
                     "exec_ms": exec_ms,
                     "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
                 }))
             }
-            "wan_vae" => {
+            "wan_vae" | "qwen_image_vae" => {
                 let freed = self.park_other_stages("wan_vae", &digest)?;
                 let cache_hit = self.wan_vae_engines.contains_key(&digest);
                 if !cache_hit {
@@ -2995,62 +3939,393 @@ impl DaemonState {
                         st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
                     }
                 }
-                let (vid_shape, vid) = pview.require_f32("video")?;
-                if vid_shape.len() != 5 {
-                    bail!(
-                        "wan_vae 'video' expected 5D [B, 3, T_vid, H_vid, W_vid], got {:?}",
-                        vid_shape
-                    );
-                }
-                let (b, _, t_vid, h_vid, w_vid) = (
-                    vid_shape[0],
-                    vid_shape[1],
-                    vid_shape[2],
-                    vid_shape[3],
-                    vid_shape[4],
-                );
-                let (z_dim, patch_sz) = {
+                let tname = if pview.find_desc("video").is_some() {
+                    "video"
+                } else {
+                    "image"
+                };
+                let (vid_shape, vid) = pview.require_f32(tname)?;
+                let (was_4d, b, t_vid, h_vid, w_vid) = match vid_shape.as_slice() {
+                    &[b, _, h, w] => (true, b, 1, h, w),
+                    &[b, _, t, h, w] => (false, b, t, h, w),
+                    other => bail!(
+                        "wan_vae '{}' expected 4D [B, C, H, W] or 5D [B, C, T, H, W], got {:?}",
+                        tname,
+                        other
+                    ),
+                };
+                let (z_dim, sp) = {
                     let e = &self.wan_vae_engines.get(&digest).unwrap().engine;
-                    (e.z_dim(), e.patch_size())
+                    (e.z_dim(), e.spatial_scale_factor())
                 };
                 let t_lat = 1 + (t_vid.saturating_sub(1)) / 4;
-                let h_lat = h_vid / (8 * patch_sz);
-                let w_lat = w_vid / (8 * patch_sz);
-                let out_elems = b * z_dim * t_lat * h_lat * w_lat;
-
-                let stream = be.compute_stream();
-                let vid_bf16: Vec<bf16> = vid.iter().map(|&v| bf16::from_f32(v)).collect();
-                let vid_vmm = VmmAllocation::alloc(&be, vid_bf16.len() * 2)?;
-                let out_vmm = VmmAllocation::alloc(&be, out_elems * 4)?;
-                vid_vmm.copy_from_host_async(0, bytemuck::cast_slice(&vid_bf16), stream)?;
-
+                let h_lat = h_vid / sp;
+                let w_lat = w_vid / sp;
+                let tiled = req.get("tiled").and_then(|v| v.as_bool()).unwrap_or(false);
                 let t_exec = Instant::now();
                 let st = self.wan_vae_engines.get_mut(&digest).unwrap();
-                unsafe {
-                    st.engine.encode_device(
-                        vid_vmm.as_ptr(),
-                        DType::BF16,
-                        out_vmm.ptr_offset(0),
-                        DType::F32,
-                        b,
-                        t_vid,
-                        h_vid,
-                        w_vid,
-                    )?;
-                }
-                be.sync_compute()?;
+                let lat = if tiled {
+                    let tile_t = req.get("tile_t").and_then(|v| v.as_u64()).unwrap_or(21) as usize;
+                    let tile_px = req.get("tile_size").and_then(|v| v.as_u64()).unwrap_or(256) as usize;
+                    let ov_t = req.get("overlap_t").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+                    let ov_px = req.get("overlap").and_then(|v| v.as_u64()).unwrap_or(32) as usize;
+                    st.engine.encode_tiled_3d_f32(
+                        &vid, b, t_vid, h_vid, w_vid, tile_t, tile_px, tile_px, ov_t, ov_px, ov_px,
+                    )?
+                } else {
+                    st.engine.encode_host_f32(&vid, b, t_vid, h_vid, w_vid)?
+                };
                 let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
-                let lat = out_vmm.download_vec::<f32>(0, out_elems)?;
+                let out_dims = if was_4d {
+                    vec![b, z_dim, h_lat, w_lat]
+                } else {
+                    vec![b, z_dim, t_lat, h_lat, w_lat]
+                };
                 resp_payload.push_f32(
                     "latent",
-                    "comfy.LATENT.video",
-                    vec![b, z_dim, t_lat, h_lat, w_lat],
+                    if was_4d { "comfy.LATENT" } else { "comfy.LATENT.video" },
+                    out_dims,
                     &lat,
                 );
                 Ok(json!({
                     "ok": true,
                     "op": "vae_encode",
-                    "kind": "wan_vae",
+                    "kind": kind,
+                    "spatial_scale": sp,
+                    "z_channels": z_dim,
+                    "tiled": tiled,
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "ltx_video_vae" => {
+                let freed = self.park_other_stages("ltx_video_vae", &digest)?;
+                let cache_hit = self.ltx_video_vae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = LtxVideoVaeEngine::load(&be, &canon)?;
+                    self.ltx_video_vae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.ltx_video_vae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let tname = if pview.find_desc("video").is_some() { "video" } else { "image" };
+                let (vid_shape, vid) = pview.require_f32(tname)?;
+                if vid_shape.len() != 5 {
+                    bail!("ltx_video_vae 'video' expected 5D [B, 3, T, H, W], got {:?}", vid_shape);
+                }
+                let (b, t_px, h_px, w_px) = (vid_shape[0], vid_shape[2], vid_shape[3], vid_shape[4]);
+                let t_exec = Instant::now();
+                let st = self.ltx_video_vae_engines.get_mut(&digest).unwrap();
+                let lat = st.engine.encode_host_f32(&vid, b, t_px, h_px, w_px)?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                let t_lat = 1 + t_px.saturating_sub(1) / 8;
+                resp_payload.push_f32(
+                    "latent",
+                    "comfy.LATENT.video",
+                    vec![b, 128, t_lat, h_px / 32, w_px / 32],
+                    &lat,
+                );
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_encode",
+                    "kind": "ltx_video_vae",
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "ltx_audio_vae" => {
+                let freed = self.park_other_stages("ltx_audio_vae", &digest)?;
+                let cache_hit = self.ltx_audio_vae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = LtxAudioVaeEngine::load(&be, &canon)?;
+                    self.ltx_audio_vae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.ltx_audio_vae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let tname = if pview.find_desc("mel").is_some() { "mel" } else { "image" };
+                let (m_shape, mel) = pview.require_f32(tname)?;
+                if m_shape.len() != 4 || m_shape[1] != 2 || m_shape[3] != 64 {
+                    bail!(
+                        "ltx_audio_vae 'mel' expected 4D [B, 2, T_mel, 64], got {:?}",
+                        m_shape
+                    );
+                }
+                let t_exec = Instant::now();
+                let st = self.ltx_audio_vae_engines.get_mut(&digest).unwrap();
+                let (lat, out_sh) = st.engine.encode_mel_host_f32(&mel, m_shape[0], m_shape[2])?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32("latent", "comfy.LATENT.audio", out_sh.to_vec(), &lat);
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_encode",
+                    "kind": "ltx_audio_vae",
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "hunyuan_video_vae" => {
+                let freed = self.park_other_stages("hunyuan_video_vae", &digest)?;
+                let cache_hit = self.hunyuan_video_vae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = HunyuanVideoVaeEngine::load(&be, &canon)?;
+                    self.hunyuan_video_vae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.hunyuan_video_vae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let tname = if pview.find_desc("video").is_some() { "video" } else { "image" };
+                let (vid_shape, vid) = pview.require_f32(tname)?;
+                if vid_shape.len() != 5 {
+                    bail!(
+                        "hunyuan_video_vae 'video' expected 5D [B, 3, T, H, W], got {:?}",
+                        vid_shape
+                    );
+                }
+                let (b, t_px, h_px, w_px) = (vid_shape[0], vid_shape[2], vid_shape[3], vid_shape[4]);
+                let t_exec = Instant::now();
+                let st = self.hunyuan_video_vae_engines.get_mut(&digest).unwrap();
+                let sp = st.engine.spatial_ratio();
+                let z_c = st.engine.z_channels();
+                let lat = st.engine.encode_host_f32(&vid, b, t_px, h_px, w_px)?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                let t_lat = 1 + t_px.saturating_sub(1) / 4;
+                resp_payload.push_f32(
+                    "latent",
+                    "comfy.LATENT.video",
+                    vec![b, z_c, t_lat, h_px / sp, w_px / sp],
+                    &lat,
+                );
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_encode",
+                    "kind": "hunyuan_video_vae",
+                    "spatial_scale": sp,
+                    "z_channels": z_c,
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "seedvr2_vae" => {
+                let freed = self.park_other_stages("seedvr2_vae", &digest)?;
+                let cache_hit = self.seedvr2_vae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = SeedVr2VaeEngine::load(&be, &canon)?;
+                    self.seedvr2_vae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.seedvr2_vae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let tname = if pview.find_desc("video").is_some() { "video" } else { "image" };
+                let (vid_shape, vid) = pview.require_f32(tname)?;
+                if vid_shape.len() != 5 {
+                    bail!(
+                        "seedvr2_vae 'video' expected 5D [B, 3, T, H, W], got {:?}",
+                        vid_shape
+                    );
+                }
+                let (b, t_px, h_px, w_px) = (vid_shape[0], vid_shape[2], vid_shape[3], vid_shape[4]);
+                let t_exec = Instant::now();
+                let st = self.seedvr2_vae_engines.get_mut(&digest).unwrap();
+                let lat = st.engine.encode_host_f32(&vid, b, t_px, h_px, w_px)?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                let t_lat = 1 + t_px.saturating_sub(1) / 4;
+                resp_payload.push_f32(
+                    "latent",
+                    "comfy.LATENT.video",
+                    vec![b, 16, t_lat, h_px / 8, w_px / 8],
+                    &lat,
+                );
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_encode",
+                    "kind": "seedvr2_vae",
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "tae" => {
+                let freed = self.park_other_stages("tae", &digest)?;
+                let cache_hit = self.tae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let eng = TinyAutoEncoderEngine::load(&be, &canon)?;
+                    self.tae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.tae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let (img_shape, img) = pview.require_f32("image")?;
+                if img_shape.len() != 4 {
+                    bail!("tae 'image' expected 4D [B, 3, H, W], got {:?}", img_shape);
+                }
+                let t_exec = Instant::now();
+                let st = self.tae_engines.get_mut(&digest).unwrap();
+                let (lat, out_sh) =
+                    st.engine
+                        .encode_2d_nchw_01(&img, img_shape[0], img_shape[2], img_shape[3])?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32("latent", "comfy.LATENT", out_sh.clone(), &lat);
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_encode",
+                    "kind": "tae",
+                    "output_shape": out_sh,
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "oobleck" | "oobleck_vae" | "ace15_vae" | "stable_audio_vae" => {
+                let freed = self.park_other_stages("oobleck_vae", &digest)?;
+                let cache_hit = self.oobleck_vae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let st_arc = self.shared_archives.open_or_get(&canon, &digest)?;
+                    let eng = AudioOobleckVaeEngine::load_from_archive(Arc::clone(&be), &st_arc)?;
+                    self.oobleck_vae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.oobleck_vae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let tname = if pview.find_desc("waveform").is_some() {
+                    "waveform"
+                } else {
+                    "audio"
+                };
+                let (w_shape, wav) = pview.require_f32(tname)?;
+                let (b, ch, samples) = match w_shape.as_slice() {
+                    &[b, c, s] => (b, c, s),
+                    &[c, s] => (1, c, s),
+                    other => bail!("oobleck_vae '{}' expected [B, 2, samples], got {:?}", tname, other),
+                };
+                let t_exec = Instant::now();
+                let st = self.oobleck_vae_engines.get_mut(&digest).unwrap();
+                let (lat, out_sh) = st.engine.encode_audio_f32(&wav, b, ch, samples)?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32("latent", "comfy.LATENT.audio", out_sh.to_vec(), &lat);
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_encode",
+                    "kind": "oobleck_vae",
+                    "output_shape": out_sh,
+                    "asset_digest": digest,
+                    "engine_cache_hit": cache_hit,
+                    "parked_other_bytes": freed,
+                    "allocated_vmm_bytes": be.allocated_vram_bytes(),
+                    "exec_ms": exec_ms,
+                    "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                }))
+            }
+            "music_dcae" | "ace_v1_vae" => {
+                let freed = self.park_other_stages("music_dcae", &digest)?;
+                let cache_hit = self.music_dcae_engines.contains_key(&digest);
+                if !cache_hit {
+                    let st_arc = self.shared_archives.open_or_get(&canon, &digest)?;
+                    let eng = MusicDcaeVocoderEngine::load_from_archive(Arc::clone(&be), &st_arc)?;
+                    self.music_dcae_engines.insert(
+                        digest.clone(),
+                        CachedStage {
+                            path: canon.clone(),
+                            digest: digest.clone(),
+                            engine: eng,
+                        },
+                    );
+                } else if let Some(st) = self.music_dcae_engines.get_mut(&digest) {
+                    if st.engine.is_parked() {
+                        st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                    }
+                }
+                let tname = if pview.find_desc("mel").is_some() {
+                    "mel"
+                } else {
+                    "image"
+                };
+                let (m_shape, mel) = pview.require_f32(tname)?;
+                if m_shape.len() != 4 {
+                    bail!("music_dcae 'mel' expected 4D [B, 2, 128, T], got {:?}", m_shape);
+                }
+                let t_exec = Instant::now();
+                let st = self.music_dcae_engines.get_mut(&digest).unwrap();
+                let (lat, out_sh) =
+                    st.engine
+                        .encode_mel_f32(&mel, m_shape[0], m_shape[1], m_shape[2], m_shape[3])?;
+                let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+                resp_payload.push_f32("latent", "comfy.LATENT.audio", out_sh.to_vec(), &lat);
+                Ok(json!({
+                    "ok": true,
+                    "op": "vae_encode",
+                    "kind": "music_dcae",
+                    "output_shape": out_sh,
                     "asset_digest": digest,
                     "engine_cache_hit": cache_hit,
                     "parked_other_bytes": freed,
@@ -3061,6 +4336,519 @@ impl DaemonState {
             }
             other => bail!("Unsupported vae_encode kind '{other}'"),
         }
+    }
+
+    fn handle_latent_upscale(
+        &mut self,
+        req: &Value,
+        pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+    ) -> Result<Value> {
+        let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let be = self.ensure_backend()?;
+        let mut freed = self.park_other_stages("ltx_latent_upscaler", &digest)?;
+        let cache_hit = self.ltx_latent_upscaler_engines.contains_key(&digest);
+        if !cache_hit {
+            let eng = LtxLatentUpscalerEngine::load(&be, &canon)?;
+            self.ltx_latent_upscaler_engines.insert(
+                digest.clone(),
+                CachedStage {
+                    path: canon.clone(),
+                    digest: digest.clone(),
+                    engine: eng,
+                },
+            );
+        } else if let Some(st) = self.ltx_latent_upscaler_engines.get_mut(&digest) {
+            if st.engine.is_parked() {
+                st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+            }
+        }
+
+        let stats_pair: Option<([f32; 128], [f32; 128])> =
+            if req.get("vae_ckpt_path").and_then(|v| v.as_str()).is_some() {
+                let (v_canon, v_dig) = Self::resolve_ckpt(req, "vae_ckpt_path")?;
+                if !self.ltx_video_vae_engines.contains_key(&v_dig) {
+                    freed += self.park_other_stages("ltx_video_vae", &v_dig)?;
+                    let veng = LtxVideoVaeEngine::load(&be, &v_canon)?;
+                    self.ltx_video_vae_engines.insert(
+                        v_dig.clone(),
+                        CachedStage {
+                            path: v_canon,
+                            digest: v_dig.clone(),
+                            engine: veng,
+                        },
+                    );
+                }
+                let vst = self.ltx_video_vae_engines.get(&v_dig).unwrap();
+                Some((*vst.engine.latent_mean(), *vst.engine.latent_std()))
+            } else {
+                None
+            };
+        if let Some(st) = self.ltx_latent_upscaler_engines.get_mut(&digest) {
+            if st.engine.is_parked() {
+                st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+            }
+        }
+
+        let (z_shape, z) = pview.require_f32("latent")?;
+        let (b, f_in, h_in, w_in) = match z_shape.as_slice() {
+            &[b, 128, f, h, w] => (b, f, h, w),
+            &[128, f, h, w] => (1, f, h, w),
+            other => bail!(
+                "latent_upscale 'latent' expected [B, 128, F, H, W], got {:?}",
+                other
+            ),
+        };
+        let t_exec = Instant::now();
+        let st = self.ltx_latent_upscaler_engines.get_mut(&digest).unwrap();
+        let is_temporal = st.engine.is_temporal();
+        let stats_ref = stats_pair.as_ref().map(|(m, s)| (m, s));
+        let (out, out_sh) = st
+            .engine
+            .upscale_host_f32(&z, b, f_in, h_in, w_in, stats_ref)?;
+        let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+        resp_payload.push_f32("latent", "comfy.LATENT.video", out_sh.to_vec(), &out);
+        Ok(json!({
+            "ok": true,
+            "op": "latent_upscale",
+            "temporal": is_temporal,
+            "output_shape": out_sh,
+            "asset_digest": digest,
+            "engine_cache_hit": cache_hit,
+            "parked_other_bytes": freed,
+            "allocated_vmm_bytes": be.allocated_vram_bytes(),
+            "exec_ms": exec_ms,
+            "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+        }))
+    }
+
+    fn handle_pixel_upscale(
+        &mut self,
+        req: &Value,
+        pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+    ) -> Result<Value> {
+        let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let be = self.ensure_backend()?;
+        let freed = self.park_other_stages("pixel_upscaler", &digest)?;
+        let cache_hit = self.pixel_upscale_engines.contains_key(&digest);
+        if !cache_hit {
+            let eng = PixelUpscaleEngine::load(&be, &canon)?;
+            self.pixel_upscale_engines.insert(
+                digest.clone(),
+                CachedStage {
+                    path: canon.clone(),
+                    digest: digest.clone(),
+                    engine: eng,
+                },
+            );
+        } else if let Some(st) = self.pixel_upscale_engines.get_mut(&digest) {
+            if st.engine.is_parked() {
+                st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+            }
+        }
+        let (im_shape, im_f32) = pview.require_f32("image")?;
+        if im_shape.len() != 4 {
+            bail!(
+                "pixel_upscale 'image' expected 4D [B, C, H, W] or [B, H, W, C], got {:?}",
+                im_shape
+            );
+        }
+        let in_c = self
+            .pixel_upscale_engines
+            .get(&digest)
+            .unwrap()
+            .engine
+            .in_channels();
+        let is_nhwc = req
+            .get("layout")
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("nhwc"))
+            .unwrap_or_else(|| im_shape[3] == in_c && im_shape[1] != in_c);
+        let (nchw, b, h, w) = if is_nhwc {
+            let (b, h, w, c) = (im_shape[0], im_shape[1], im_shape[2], im_shape[3]);
+            if c != in_c {
+                bail!("pixel_upscale expected {in_c} channels, got {c}");
+            }
+            let hw = h * w;
+            let mut tr = vec![0.0f32; im_f32.len()];
+            for bi in 0..b {
+                for p in 0..hw {
+                    for ci in 0..c {
+                        tr[(bi * c + ci) * hw + p] = im_f32[(bi * hw + p) * c + ci];
+                    }
+                }
+            }
+            (tr, b, h, w)
+        } else {
+            if im_shape[1] != in_c {
+                bail!(
+                    "pixel_upscale expected {in_c} input channels, got shape {:?}",
+                    im_shape
+                );
+            }
+            (im_f32, im_shape[0], im_shape[2], im_shape[3])
+        };
+
+        let tile_sz = req
+            .get("tile_size")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let overlap = req
+            .get("overlap")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let force_tiled = req.get("tiled").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        let t_exec = Instant::now();
+        let st = self.pixel_upscale_engines.get_mut(&digest).unwrap();
+        let arch_str = st.engine.arch().as_str();
+        let scale = st.engine.scale();
+        let (out_nchw, out_sh) =
+            st.engine
+                .upscale_nchw_01(&nchw, b, h, w, tile_sz, overlap, force_tiled)?;
+        let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+        if is_nhwc {
+            let (ob, oc, oh, ow) = (out_sh[0], out_sh[1], out_sh[2], out_sh[3]);
+            let ohw = oh * ow;
+            let mut nhwc_out = vec![0.0f32; out_nchw.len()];
+            for bi in 0..ob {
+                for p in 0..ohw {
+                    for ci in 0..oc {
+                        nhwc_out[(bi * ohw + p) * oc + ci] = out_nchw[(bi * oc + ci) * ohw + p];
+                    }
+                }
+            }
+            resp_payload.push_f32("image", "comfy.IMAGE", vec![ob, oh, ow, oc], &nhwc_out);
+        } else {
+            resp_payload.push_f32("image", "comfy.IMAGE", out_sh.clone(), &out_nchw);
+        }
+        Ok(json!({
+            "ok": true,
+            "op": "pixel_upscale",
+            "arch": arch_str,
+            "scale": scale,
+            "output_shape": out_sh,
+            "asset_digest": digest,
+            "engine_cache_hit": cache_hit,
+            "parked_other_bytes": freed,
+            "allocated_vmm_bytes": be.allocated_vram_bytes(),
+            "exec_ms": exec_ms,
+            "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+        }))
+    }
+
+    fn handle_seedvr2_restore(
+        &mut self,
+        req: &Value,
+        pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+    ) -> Result<Value> {
+        let (dit_canon, dit_digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let (vae_canon, vae_digest) = Self::resolve_ckpt(req, "vae_ckpt_path")?;
+        let be = self.ensure_backend()?;
+        let mut freed = self.park_other_stages("seedvr2_restorer", &dit_digest)?;
+
+        let dit_hit = self.seedvr2_restorer_engines.contains_key(&dit_digest);
+        if !dit_hit {
+            let eng = SeedVr2RestorerEngine::load(&be, &dit_canon)?;
+            self.seedvr2_restorer_engines.insert(
+                dit_digest.clone(),
+                CachedStage {
+                    path: dit_canon,
+                    digest: dit_digest.clone(),
+                    engine: eng,
+                },
+            );
+        } else if let Some(st) = self.seedvr2_restorer_engines.get_mut(&dit_digest) {
+            if st.engine.is_parked() {
+                st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+            }
+        }
+
+        let vae_hit = self.seedvr2_vae_engines.contains_key(&vae_digest);
+        if !vae_hit {
+            let veng = SeedVr2VaeEngine::load(&be, &vae_canon)?;
+            self.seedvr2_vae_engines.insert(
+                vae_digest.clone(),
+                CachedStage {
+                    path: vae_canon,
+                    digest: vae_digest.clone(),
+                    engine: veng,
+                },
+            );
+        } else if let Some(vst) = self.seedvr2_vae_engines.get_mut(&vae_digest) {
+            if vst.engine.is_parked() {
+                if let Err(_e) = vst.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES) {
+                    freed += self.force_park_other_stages("seedvr2_restorer", &dit_digest)?;
+                    self.seedvr2_vae_engines
+                        .get_mut(&vae_digest)
+                        .unwrap()
+                        .engine
+                        .resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+                }
+            }
+        }
+
+        let tname = if pview.find_desc("video").is_some() {
+            "video"
+        } else {
+            "image"
+        };
+        let (in_shape, in_vid) = pview.require_f32(tname)?;
+        let (was_4d, t_vid, in_h, in_w) = match in_shape.as_slice() {
+            &[1, 3, h, w] | &[3, h, w] => (true, 1, h, w),
+            &[1, 3, t, h, w] => (false, t, h, w),
+            other => bail!(
+                "seedvr2_restore expected [1, 3, T, H, W] or [1, 3, H, W] in [0, 1], got {:?}",
+                other
+            ),
+        };
+        let scale = req.get("scale").and_then(|v| v.as_f64()).unwrap_or(2.0);
+        let out_h = req
+            .get("out_height")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or_else(|| ((in_h as f64) * scale).round() as usize);
+        let out_w = req
+            .get("out_width")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or_else(|| ((in_w as f64) * scale).round() as usize);
+        let steps = req.get("steps").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+        let cfg = req.get("cfg").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        let seed = req.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
+        let seed_mode = parse_request_seed_mode(req)?;
+        let color_fix = SeedVr2ColorFixMode::from_name(
+            req.get("color_fix")
+                .and_then(|v| v.as_str())
+                .unwrap_or("wavelet"),
+        )?;
+
+        let t_exec = Instant::now();
+        let dit_st = self.seedvr2_restorer_engines.get_mut(&dit_digest).unwrap();
+        let vae_st = self.seedvr2_vae_engines.get_mut(&vae_digest).unwrap();
+        let is_7b = dit_st.engine.is_7b();
+        let (restored, out_sh) = dit_st.engine.restore_video_01(
+            &mut vae_st.engine,
+            &in_vid,
+            t_vid,
+            in_h,
+            in_w,
+            out_h,
+            out_w,
+            steps,
+            cfg,
+            seed,
+            seed_mode,
+            color_fix,
+        )?;
+        let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+        if was_4d {
+            resp_payload.push_f32(
+                "image",
+                "comfy.IMAGE",
+                vec![1, 3, out_sh[3], out_sh[4]],
+                &restored,
+            );
+        } else {
+            resp_payload.push_f32("video", "comfy.IMAGE", out_sh.to_vec(), &restored);
+        }
+        Ok(json!({
+            "ok": true,
+            "op": "seedvr2_restore",
+            "is_7b": is_7b,
+            "seed_mode": seed_mode.as_str(),
+            "output_shape": out_sh,
+            "asset_digest": dit_digest,
+            "vae_asset_digest": vae_digest,
+            "engine_cache_hit": dit_hit && vae_hit,
+            "parked_other_bytes": freed,
+            "allocated_vmm_bytes": be.allocated_vram_bytes(),
+            "exec_ms": exec_ms,
+            "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+        }))
+    }
+
+    fn handle_vision_preprocess(
+        &mut self,
+        req: &Value,
+        pview: &PayloadView<'_>,
+        resp_payload: &mut PayloadBuilder,
+        t_req: Instant,
+    ) -> Result<Value> {
+        let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let be = self.ensure_backend()?;
+        let mut freed = self.park_lru_for_stage("vision_preprocessor", &digest, Some(&canon))?;
+        let cache_hit = self.vision_preprocessor_engines.contains_key(&digest);
+        if !cache_hit {
+            let st_arc = self.shared_archives.open_or_get(&canon, &digest)?;
+            let eng = match VisionPreprocessorEngine::from_archive(&be, &st_arc) {
+                Ok(e) => e,
+                Err(_first_err) => {
+                    let extra = self.force_park_other_stages("vision_preprocessor", &digest)?;
+                    if extra > 0 {
+                        freed += extra;
+                        VisionPreprocessorEngine::from_archive(&be, &st_arc)?
+                    } else {
+                        return Err(_first_err);
+                    }
+                }
+            };
+            self.vision_preprocessor_engines.insert(
+                digest.clone(),
+                CachedStage {
+                    path: canon.clone(),
+                    digest: digest.clone(),
+                    engine: eng,
+                },
+            );
+        } else if let Some(st) = self.vision_preprocessor_engines.get_mut(&digest) {
+            if st.engine.is_parked() {
+                st.engine.resume_on_gpu(DEFAULT_HEADROOM_BYTES)?;
+            }
+        }
+
+        let (img_shape, img) = pview.require_f32("image")?;
+        let target_size = req
+            .get("target_size")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let score_threshold = req
+            .get("score_threshold")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32);
+        let mut point_prompts_norm = Vec::new();
+        if let Some(arr) = req.get("point_prompts").and_then(|v| v.as_array()) {
+            for pt in arr {
+                if let Some(pa) = pt.as_array() {
+                    if pa.len() >= 2 {
+                        let px = pa[0].as_f64().unwrap_or(0.5) as f32;
+                        let py = pa[1].as_f64().unwrap_or(0.5) as f32;
+                        point_prompts_norm.push([px, py]);
+                    }
+                }
+            }
+        }
+        let box_prompt_norm = req.get("box_prompt").and_then(|v| v.as_array()).and_then(|a| {
+            if a.len() >= 4 {
+                Some([
+                    a[0].as_f64()? as f32,
+                    a[1].as_f64()? as f32,
+                    a[2].as_f64()? as f32,
+                    a[3].as_f64()? as f32,
+                ])
+            } else {
+                None
+            }
+        });
+        let params = VisionPreprocessParams {
+            target_size,
+            score_threshold,
+            point_prompts_norm,
+            box_prompt_norm,
+        };
+
+        let t_exec = Instant::now();
+        let st = self.vision_preprocessor_engines.get_mut(&digest).unwrap();
+        let out = st.engine.forward_image_f32(&img, &img_shape, &params)?;
+        let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
+
+        if let Some((pm, psh)) = out.primary_map {
+            resp_payload.push_f32("primary_map", "comfy.IMAGE", psh, &pm);
+        }
+        if let Some((sm, ssh)) = out.secondary_map {
+            resp_payload.push_f32("secondary_map", "comfy.MASK", ssh, &sm);
+        }
+        if let Some((det, dsh)) = out.detections {
+            resp_payload.push_f32("detections", "comfy.DETECTIONS", dsh, &det);
+        }
+        if let Some((kps, ksh)) = out.keypoints {
+            resp_payload.push_f32("keypoints", "comfy.KEYPOINTS", ksh, &kps);
+        }
+        if let Some((pv, vsh)) = out.params_vec {
+            resp_payload.push_f32("params_vec", "comfy.PARAMS", vsh, &pv);
+        }
+
+        Ok(json!({
+            "ok": true,
+            "op": "vision_preprocess",
+            "kind": out.kind.as_str(),
+            "asset_digest": digest,
+            "engine_cache_hit": cache_hit,
+            "parked_other_bytes": freed,
+            "allocated_vmm_bytes": be.allocated_vram_bytes(),
+            "exec_ms": exec_ms,
+            "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+        }))
+    }
+
+    fn handle_swap_adapters(&mut self, req: &Value, t_req: Instant) -> Result<Value> {
+        let (canon, digest) = Self::resolve_ckpt(req, "ckpt_path")?;
+        let be = self.ensure_backend()?;
+        let load_if_missing = req
+            .get("load_if_missing")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        if !self.unified_diffusion_engines.contains_key(&digest) && !load_if_missing {
+            return Ok(json!({
+                "ok": true,
+                "op": "swap_adapters",
+                "loaded": false,
+                "engine_cache_hit": false,
+                "active_adapters": 0,
+                "asset_digest": digest,
+                "swap_ms": 0.0,
+                "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+            }));
+        }
+
+        let (cache_hit, freed) = self.ensure_unified_diffusion_loaded(&canon, &digest)?;
+        let clear = req
+            .get("clear_adapter_hooks")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let hooks = match req.get("adapter_hooks") {
+            Some(v) if !v.is_null() => parse_adapter_hooks_json(v)?,
+            _ => Vec::new(),
+        };
+
+        let t_swap = Instant::now();
+        let (fam_str, active_count) = {
+            let st = self.unified_diffusion_engines.get_mut(&digest).unwrap();
+            let fam = st.engine.family_kind().as_str();
+            if clear && hooks.is_empty() {
+                st.engine.clear_adapter_hooks();
+                (fam, 0usize)
+            } else if hooks.is_empty() {
+                st.engine.clear_adapter_hooks();
+                (fam, 0usize)
+            } else {
+                let cnt = hooks.len();
+                st.engine.attach_adapter_hooks(hooks)?;
+                (fam, cnt)
+            }
+        };
+        be.sync_compute()?;
+        let swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(json!({
+            "ok": true,
+            "op": "swap_adapters",
+            "loaded": true,
+            "family": fam_str,
+            "asset_digest": digest,
+            "engine_cache_hit": cache_hit,
+            "active_adapters": active_count,
+            "parked_other_bytes": freed,
+            "allocated_vmm_bytes": be.allocated_vram_bytes(),
+            "swap_ms": swap_ms,
+            "total_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+        }))
     }
 
     fn handle_pipeline_prompt_to_image(
@@ -3144,14 +4932,10 @@ impl DaemonState {
         let vmm_during_unet = self.model_vmm_bytes();
         let lat_elems = 4 * lat_h * lat_w;
         let sigma_max = 14.6146f32;
-        let mut lat = vec![0.0f32; lat_elems];
-        let mut rng = seed.wrapping_add(0x9e3779b97f4a7c15);
+        let seed_mode = parse_request_seed_mode(req)?;
+        let mut lat = prepare_seed_noise_f32(&[1, 4, lat_h, lat_w], seed, seed_mode, None)?;
         for v in &mut lat {
-            rng ^= rng >> 12;
-            rng ^= rng << 25;
-            rng ^= rng >> 27;
-            let u = ((rng.wrapping_mul(0x2545F4914F6CDD1D) >> 40) as f32) / ((1u32 << 24) as f32);
-            *v = (u * 2.0 - 1.0) * sigma_max;
+            *v *= sigma_max;
         }
         let s_txt = cond.seq_len.min(uncond.seq_len);
         let d_txt = cond.hidden_size;
@@ -3550,6 +5334,133 @@ fn parse_request_sde_options(req: &Value, sampler_str: &str) -> Option<SdeOption
     } else {
         None
     }
+}
+
+struct ParsedGuidanceExt {
+    secondary_cfg_scale: Option<f32>,
+    cfg_rescale: f32,
+    slg: Option<SkipLayerGuidanceConfig>,
+    pag_or_stg: Option<PerturbedAttentionGuidanceConfig>,
+    modality_guidance: Option<ModalityGuidanceConfig>,
+}
+
+fn parse_request_seed_mode(req: &Value) -> Result<SeedNoiseMode> {
+    let raw = req
+        .get("seed_mode")
+        .or_else(|| req.get("noise_mode"))
+        .or_else(|| req.get("rng_source"))
+        .and_then(|v| v.as_str());
+    SeedNoiseMode::from_str_opt(raw)
+}
+
+fn parse_request_batch_inds(req: &Value) -> Option<Vec<i64>> {
+    req.get("batch_inds")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
+}
+
+fn parse_block_list_json(val: Option<&Value>) -> Vec<usize> {
+    let Some(v) = val else {
+        return Vec::new();
+    };
+    if let Some(arr) = v.as_array() {
+        arr.iter()
+            .filter_map(|x| x.as_u64().map(|n| n as usize))
+            .collect()
+    } else if let Some(n) = v.as_u64() {
+        vec![n as usize]
+    } else {
+        Vec::new()
+    }
+}
+
+fn parse_request_guidance_ext(req: &Value) -> Result<ParsedGuidanceExt> {
+    let secondary_cfg_scale = req
+        .get("secondary_cfg_scale")
+        .or_else(|| req.get("audio_cfg"))
+        .or_else(|| req.get("secondary_cfg"))
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32);
+    let cfg_rescale = req
+        .get("cfg_rescale")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as f32;
+
+    let slg = if let Some(obj) = req.get("slg").and_then(|v| v.as_object()) {
+        let scale = obj.get("scale").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let blocks = parse_block_list_json(obj.get("blocks").or_else(|| obj.get("layers")));
+        let sigma_start = obj
+            .get("sigma_start")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(f64::INFINITY) as f32;
+        let sigma_end = obj.get("sigma_end").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        if scale > 0.0 && !blocks.is_empty() {
+            Some(SkipLayerGuidanceConfig::from_blocks(
+                scale,
+                &blocks,
+                sigma_start,
+                sigma_end,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let pag_val = req.get("pag").or_else(|| req.get("stg"));
+    let pag_or_stg = if let Some(obj) = pag_val.and_then(|v| v.as_object()) {
+        let scale = obj.get("scale").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let blocks = parse_block_list_json(obj.get("blocks").or_else(|| obj.get("layers")));
+        let sigma_start = obj
+            .get("sigma_start")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(f64::INFINITY) as f32;
+        let sigma_end = obj.get("sigma_end").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        if scale > 0.0 && !blocks.is_empty() {
+            Some(PerturbedAttentionGuidanceConfig::from_blocks(
+                scale,
+                &blocks,
+                sigma_start,
+                sigma_end,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let modality_guidance = if let Some(obj) = req
+        .get("modality_guidance")
+        .and_then(|v| v.as_object())
+    {
+        let scale = obj.get("scale").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let sigma_start = obj
+            .get("sigma_start")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(f64::INFINITY) as f32;
+        let sigma_end = obj.get("sigma_end").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        if scale > 0.0 {
+            Some(ModalityGuidanceConfig {
+                scale,
+                sigma_start,
+                sigma_end,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(ParsedGuidanceExt {
+        secondary_cfg_scale,
+        cfg_rescale,
+        slg,
+        pag_or_stg,
+        modality_guidance,
+    })
 }
 
 fn parse_devices_arg(devices_opt: Option<&str>) -> Result<Option<Vec<usize>>> {

@@ -144,6 +144,22 @@ pub trait UnetAttentionHook: Send {
     }
 
     #[allow(clippy::too_many_arguments)]
+    unsafe fn on_middle_patch(
+        &mut self,
+        _backend: &CudaBackend,
+        _blk_slot: usize,
+        _seq_cur_bf16: *mut c_void,
+        _n: usize,
+        _h: usize,
+        _w: usize,
+        _dim: usize,
+        _b_lanes: usize,
+        _video_frames: usize,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     unsafe fn accum_ip_adapter_attn2(
         &mut self,
         _backend: &CudaBackend,
@@ -2477,12 +2493,13 @@ impl ConvUNetEngine {
                 }
             }
             if !handled_self_attn {
+                let _blk_guard = dinkster_nn::AttentionBlockGuard::new(blk.ctx_kv_slot);
                 let q_ptr = qkv_or_ff_buf as *const u8;
                 let k_ptr = q_ptr.add(dim * 2);
                 let v_ptr = q_ptr.add(dim * 4);
                 let stride_s = 3 * dim;
                 let stride_b = s * stride_s;
-                flash_attn_bf16_checked(
+                dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware(
                     q_ptr as *const c_void,
                     stride_b,
                     stride_s,
@@ -2523,6 +2540,20 @@ impl ConvUNetEngine {
                     tok_per_lane,
                     std::ptr::null(),
                     false,
+                )?;
+            }
+
+            for &hk_ptr in attn_hooks {
+                (&mut *hk_ptr).on_middle_patch(
+                    backend,
+                    blk.ctx_kv_slot,
+                    seq_cur,
+                    n,
+                    h,
+                    w,
+                    dim,
+                    b_lanes,
+                    video_frames,
                 )?;
             }
 

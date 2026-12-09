@@ -1,6 +1,7 @@
 //! Zero-copy `.safetensors`, `.gguf` v2/v3, & safe weights-only PyTorch `.ckpt`/`.pt`/`.pth` mmap reader/writer + `<prefix>.comfy_quant` & LoRA parser.
 
 mod ckpt;
+pub mod dkst;
 pub mod gguf;
 
 use anyhow::{bail, Context, Result};
@@ -128,8 +129,38 @@ fn detect_has_non_f32_weights(
 }
 
 impl SafetensorsFile {
+    fn configured_dkst_cache_dir() -> Option<PathBuf> {
+        if let Ok(d) = std::env::var("DK_DKST_CACHE_DIR") {
+            let trimmed = d.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        if let Ok(es) = std::env::var("DK_ENGINE_STATE_DIR") {
+            let trimmed = es.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed).join("dkst-cache"));
+            }
+        }
+        None
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        let cache_dir = Self::configured_dkst_cache_dir();
+        Self::open_inner(path.as_ref(), cache_dir.as_deref()).map(|(st, _)| st)
+    }
+
+    /// Opens a weight archive using an explicit `.dkst` fast-mmap sidecar cache directory.
+    /// Returns `(SafetensorsFile, dkst_cache_hit)`.
+    pub fn open_with_dkst_cache(
+        path: impl AsRef<Path>,
+        cache_dir: impl AsRef<Path>,
+    ) -> Result<(Self, bool)> {
+        Self::open_inner(path.as_ref(), Some(cache_dir.as_ref()))
+    }
+
+    fn open_inner(path: &Path, dkst_cache_dir: Option<&Path>) -> Result<(Self, bool)> {
+        let path = path.to_path_buf();
         let file = File::open(&path).with_context(|| format!("Failed to open {}", path.display()))?;
         let mmap = unsafe { MmapOptions::new().map(&file)? };
         if mmap.len() < 8 {
@@ -144,18 +175,21 @@ impl SafetensorsFile {
                 &parsed.tensors,
                 &parsed.ggml_types,
             );
-            return Ok(Self {
-                path,
-                mmap,
-                header_offset: parsed.data_offset,
-                metadata: parsed.metadata,
-                layer_quant_map: HashMap::new(),
-                tensors: parsed.tensors,
-                owned_tensors: HashMap::new(),
-                ggml_types: parsed.ggml_types,
-                gguf_spiece_vocab: parsed.spiece_vocab,
-                has_non_f32_weights,
-            });
+            return Ok((
+                Self {
+                    path,
+                    mmap,
+                    header_offset: parsed.data_offset,
+                    metadata: parsed.metadata,
+                    layer_quant_map: HashMap::new(),
+                    tensors: parsed.tensors,
+                    owned_tensors: HashMap::new(),
+                    ggml_types: parsed.ggml_types,
+                    gguf_spiece_vocab: parsed.spiece_vocab,
+                    has_non_f32_weights,
+                },
+                false,
+            ));
         }
 
         // Safe zero-code-execution PyTorch `.ckpt` / `.pt` / `.pth` ZIP archive detection (`PK\x03\x04`)
@@ -166,19 +200,87 @@ impl SafetensorsFile {
             let empty_qm = HashMap::new();
             let empty_gt = HashMap::new();
             let has_non_f32_weights = detect_has_non_f32_weights(&empty_qm, &tensors, &empty_gt);
-            return Ok(Self {
-                path,
-                mmap,
-                header_offset: 0,
-                metadata,
-                layer_quant_map: empty_qm,
-                tensors,
-                owned_tensors,
-                ggml_types: empty_gt,
-                gguf_spiece_vocab: None,
-                has_non_f32_weights,
-            });
+            return Ok((
+                Self {
+                    path,
+                    mmap,
+                    header_offset: 0,
+                    metadata,
+                    layer_quant_map: empty_qm,
+                    tensors,
+                    owned_tensors,
+                    ggml_types: empty_gt,
+                    gguf_spiece_vocab: None,
+                    has_non_f32_weights,
+                },
+                false,
+            ));
         }
+
+        // Safe zero-code-execution legacy PyTorch (< 1.6) non-ZIP `.pt` / `.pth` detection (`PROTO 2..5`)
+        if mmap.len() >= 16 && mmap[0] == 0x80 && (2..=5).contains(&mmap[1]) {
+            let (tensors, owned_tensors) = ckpt::parse_pytorch_legacy_ckpt(&path, &mmap)?;
+            let mut metadata = HashMap::new();
+            metadata.insert("__format__".to_string(), "pytorch_legacy_ckpt".to_string());
+            let empty_qm = HashMap::new();
+            let empty_gt = HashMap::new();
+            let has_non_f32_weights = detect_has_non_f32_weights(&empty_qm, &tensors, &empty_gt);
+            return Ok((
+                Self {
+                    path,
+                    mmap,
+                    header_offset: 0,
+                    metadata,
+                    layer_quant_map: empty_qm,
+                    tensors,
+                    owned_tensors,
+                    ggml_types: empty_gt,
+                    gguf_spiece_vocab: None,
+                    has_non_f32_weights,
+                },
+                false,
+            ));
+        }
+
+        let dkst_fp = if let Some(cdir) = dkst_cache_dir {
+            if let Ok((canon, sz, mt, ph)) = dkst::source_fingerprint(&path, &mmap) {
+                let sc_path = dkst::sidecar_path_for(cdir, &canon, sz, mt);
+                if let Some(hit) =
+                    dkst::try_read_dkst_sidecar(&sc_path, &canon, sz, mt, ph, mmap.len())
+                {
+                    let mut layer_quant_map = HashMap::new();
+                    if let Some(qm_str) = hit.metadata.get("_quantization_metadata") {
+                        if let Ok(parsed) = serde_json::from_str::<QuantizationMetadataRoot>(qm_str)
+                        {
+                            layer_quant_map = parsed.layers;
+                        }
+                    }
+                    let empty_gt = HashMap::new();
+                    let has_non_f32_weights =
+                        detect_has_non_f32_weights(&layer_quant_map, &hit.tensors, &empty_gt);
+                    return Ok((
+                        Self {
+                            path,
+                            mmap,
+                            header_offset: hit.header_offset,
+                            metadata: hit.metadata,
+                            layer_quant_map,
+                            tensors: hit.tensors,
+                            owned_tensors: HashMap::new(),
+                            ggml_types: empty_gt,
+                            gguf_spiece_vocab: None,
+                            has_non_f32_weights,
+                        },
+                        true,
+                    ));
+                }
+                Some((sc_path, canon, sz, mt, ph))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let hdr_len_u64 = u64::from_le_bytes(mmap[0..8].try_into().unwrap());
         const MAX_SAFETENSORS_HEADER_BYTES: u64 = 256 * 1024 * 1024;
@@ -222,10 +324,11 @@ impl SafetensorsFile {
                 "F16" => DType::F16,
                 "BF16" => DType::BF16,
                 "I8" => DType::I8,
-                "U8" => DType::U8,
-                "I32" => DType::I32,
+                "U8" | "BOOL" => DType::U8,
+                "I32" | "U32" => DType::I32,
                 "F8_E4M3" => DType::F8E4M3,
-                "I64" => DType::I32, // handled via raw bytes when reading token_ids
+                "I64" | "U64" => DType::I32, // handled via raw bytes when reading token_ids
+                "I16" | "U16" | "F64" => DType::U8,
                 other => bail!("Unsupported safetensors dtype {other} on tensor {name}"),
             };
             let shape_arr = val
@@ -291,21 +394,37 @@ impl SafetensorsFile {
             }
         }
 
+        if let Some((sc_path, canon, sz, mt, ph)) = dkst_fp {
+            let _ = dkst::write_dkst_sidecar_atomic(
+                &sc_path,
+                &canon,
+                sz,
+                mt,
+                ph,
+                header_offset,
+                &metadata,
+                &tensors,
+            );
+        }
+
         let empty_gt = HashMap::new();
         let has_non_f32_weights = detect_has_non_f32_weights(&layer_quant_map, &tensors, &empty_gt);
 
-        Ok(Self {
-            path,
-            mmap,
-            header_offset,
-            metadata,
-            layer_quant_map,
-            tensors,
-            owned_tensors: HashMap::new(),
-            ggml_types: empty_gt,
-            gguf_spiece_vocab: None,
-            has_non_f32_weights,
-        })
+        Ok((
+            Self {
+                path,
+                mmap,
+                header_offset,
+                metadata,
+                layer_quant_map,
+                tensors,
+                owned_tensors: HashMap::new(),
+                ggml_types: empty_gt,
+                gguf_spiece_vocab: None,
+                has_non_f32_weights,
+            },
+            false,
+        ))
     }
 
     pub fn gguf_spiece_vocab(&self) -> Option<&[(String, f32, u32)]> {
@@ -1499,6 +1618,51 @@ mod tests {
         trunc_gguf.extend_from_slice(&4u64.to_le_bytes());
         trunc_gguf.extend_from_slice(b"blk0");
         check_err("truncated.gguf", &trunc_gguf);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_dkst_sidecar_roundtrip_and_invalidation() {
+        let dir = std::env::temp_dir().join(format!("dk_dkst_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st_path = dir.join("sample.safetensors");
+        let cache_dir = dir.join("dkst_cache");
+
+        let write_mini_st = |p: &Path, shape: &[usize], vals: &[f32]| {
+            let mut data = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            let hdr = serde_json::json!({
+                "__metadata__": { "arch": "flux" },
+                "w0": { "dtype": "F32", "shape": shape, "data_offsets": [0, data.len()] }
+            });
+            let hdr_bytes = serde_json::to_vec(&hdr).unwrap();
+            let mut out = (hdr_bytes.len() as u64).to_le_bytes().to_vec();
+            out.extend_from_slice(&hdr_bytes);
+            out.extend_from_slice(&data);
+            std::fs::write(p, out).unwrap();
+        };
+
+        write_mini_st(&st_path, &[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+
+        let (st1, hit1) = SafetensorsFile::open_with_dkst_cache(&st_path, &cache_dir).unwrap();
+        assert!(!hit1, "first open must populate .dkst sidecar");
+        assert_eq!(st1.read_f32_vec("w0").unwrap(), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+
+        let (st2, hit2) = SafetensorsFile::open_with_dkst_cache(&st_path, &cache_dir).unwrap();
+        assert!(hit2, "second open must hit .dkst binary header sidecar");
+        assert_eq!(st2.metadata_str("arch"), Some("flux"));
+        assert_eq!(st2.meta("w0").unwrap().shape, vec![2, 3]);
+        assert_eq!(st2.read_f32_vec("w0").unwrap(), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+
+        // Mutating the checkpoint invalidates the sidecar cleanly:
+        write_mini_st(&st_path, &[2, 2], &[9.0, 8.0, 7.0, 6.0]);
+        let (st3, hit3) = SafetensorsFile::open_with_dkst_cache(&st_path, &cache_dir).unwrap();
+        assert!(!hit3, "mutated checkpoint must miss old .dkst sidecar");
+        assert_eq!(st3.read_f32_vec("w0").unwrap(), vec![9.0, 8.0, 7.0, 6.0]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

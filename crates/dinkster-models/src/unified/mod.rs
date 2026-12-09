@@ -13,16 +13,22 @@
 //!    scatter-gather across `2..=8` GPUs) with zero per-family Multi-GPU wrapper structs.
 
 use crate::{
+    audio_music::{AceStepV15Engine, AceStepV1Engine, StableAudioOpenEngine},
     controlnet::{FluxControlNetEngine, QwenImageControlNetEngine, UnetControlNetEngine},
     dit_control::{
         MiniMaxH3FunControlEngine, NextDiTFunControlEngine, QwenImageDiffSynthBlockWiseEngine,
         QwenImageFunControlEngine, WanUni3CControlEngine,
     },
-    flux::FluxEngine,
+    flux::{FluxEngine, KontextRefDeviceSlot, KontextRefMethod},
+    image_backbones_ext::{
+        AuraFlowEngine, GligenBoxPrompt, GligenFuserEngine, SanaImageEngine, StableCascadeEngine,
+    },
     ltx2::{Ltx2AvModel, LTX2_A_CH, LTX2_A_DIM, LTX2_A_FREQ, LTX2_NUM_LAYERS, LTX2_V_DIM, LTX2_V_IN_CH},
     minimax_h3::{H3Conditioning, MiniMaxH3ControlHook, MiniMaxH3Model},
     nextdit::{NextDiTControlHook, NextDiTEngine},
     qwen_image::{QwenBlockWiseControlHook, QwenImageEngine},
+    sd3_hidream::{HiDreamEngine, Sd3MmditEngine},
+    three_d::{Hunyuan3DEngine, Trellis2Engine, TripoSplatEngine},
     structural_concat::{
         build_wan_start_end_subframe_mask_f32, build_wan_vace_context_f32,
         FluxStructuralConcatRunner, WanStructuralConcatRunner,
@@ -31,11 +37,15 @@ use crate::{
     unet_control_ext::{
         ControlLLLiteUnetEngine, T2IAdapterEngine, T2IAdapterResidualSlots,
     },
+    video_backbones_ext::{
+        CogVideoX15Engine, CosmosEngine, HunyuanFramePackInput, HunyuanVideoEngine, Mochi1Engine,
+    },
     vision_encoders::{
         FluxReduxProjector, IpAdapterEngine, ReferenceOnlyEngine, ReferenceOnlyMode,
         UsoStyleProjector, VisionEncoderEngine,
     },
     wan::WanEngine,
+    wan_ext::warp_wan_move_latent_tracks_f32,
 };
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
@@ -66,12 +76,27 @@ pub enum DiffusionFamilyKind {
     Flux1,
     Flux2,
     Chroma,
+    Sd3,
+    HiDream,
+    AuraFlow,
+    Sana,
+    StableCascade,
     NextDiT,
     QwenImage,
     Wan,
+    HunyuanVideo,
+    Cosmos,
+    Mochi,
+    CogVideoX,
     ConvUNet,
     MiniMaxH3,
     Ltx2,
+    StableAudio,
+    AceStepV1,
+    AceStepV15,
+    Trellis2,
+    Hunyuan3D,
+    TripoSplat,
 }
 
 impl DiffusionFamilyKind {
@@ -80,17 +105,41 @@ impl DiffusionFamilyKind {
             Self::Flux1 => "flux1",
             Self::Flux2 => "flux2",
             Self::Chroma => "chroma",
+            Self::Sd3 => "sd3",
+            Self::HiDream => "hidream",
+            Self::AuraFlow => "auraflow",
+            Self::Sana => "sana",
+            Self::StableCascade => "stable_cascade",
             Self::NextDiT => "nextdit",
             Self::QwenImage => "qwen_image",
             Self::Wan => "wan",
+            Self::HunyuanVideo => "hunyuan_video",
+            Self::Cosmos => "cosmos",
+            Self::Mochi => "mochi",
+            Self::CogVideoX => "cogvideox",
             Self::ConvUNet => "conv_unet",
             Self::MiniMaxH3 => "minimax_h3",
             Self::Ltx2 => "ltx2",
+            Self::StableAudio => "stable_audio",
+            Self::AceStepV1 => "ace_step_v1",
+            Self::AceStepV15 => "ace_step_v15",
+            Self::Trellis2 => "trellis2",
+            Self::Hunyuan3D => "hunyuan_3d",
+            Self::TripoSplat => "triposplat",
         }
     }
 
     pub fn is_video_3d(self) -> bool {
-        matches!(self, Self::Wan | Self::MiniMaxH3 | Self::Ltx2)
+        matches!(
+            self,
+            Self::Wan
+                | Self::HunyuanVideo
+                | Self::Cosmos
+                | Self::Mochi
+                | Self::CogVideoX
+                | Self::MiniMaxH3
+                | Self::Ltx2
+        )
     }
 }
 
@@ -115,12 +164,23 @@ impl DiffusionTensorShape {
 
     pub fn from_dims(dims: &[usize]) -> Result<Self> {
         match dims {
+            &[b, c, w] => Ok(Self { b, c, f: 1, h: 1, w }),
             &[b, c, h, w] => Ok(Self { b, c, f: 1, h, w }),
             &[b, c, f, h, w] => Ok(Self { b, c, f, h, w }),
             other => bail!(
-                "Expected 4D [B, C, H, W] or 5D [B, C, F, H, W] latent shape, got {:?}",
+                "Expected 3D [B, C, N], 4D [B, C, H, W], or 5D [B, C, F, H, W] latent shape, got {:?}",
                 other
             ),
+        }
+    }
+
+    pub fn to_vec_dims_ranked(self, rank_hint: usize) -> Vec<usize> {
+        if rank_hint == 3 && self.f == 1 && self.h == 1 {
+            vec![self.b, self.c, self.w]
+        } else if rank_hint != 5 && self.f == 1 {
+            vec![self.b, self.c, self.h, self.w]
+        } else {
+            vec![self.b, self.c, self.f, self.h, self.w]
         }
     }
 
@@ -142,6 +202,10 @@ impl DiffusionTensorShape {
                 Canonical5DShape::fchw(self.f, self.c, self.h, self.w)
             }
             DiffusionFamilyKind::Wan
+            | DiffusionFamilyKind::HunyuanVideo
+            | DiffusionFamilyKind::Cosmos
+            | DiffusionFamilyKind::Mochi
+            | DiffusionFamilyKind::CogVideoX
             | DiffusionFamilyKind::MiniMaxH3
             | DiffusionFamilyKind::Ltx2 => {
                 Canonical5DShape::bcthw(self.b, self.c, self.f, self.h, self.w)
@@ -320,6 +384,7 @@ pub enum ControlArchiveKind {
     NextDiTFunControl,
     MiniMaxH3FunControl,
     WanUni3CControl,
+    Gligen,
 }
 
 impl ControlArchiveKind {
@@ -339,6 +404,7 @@ impl ControlArchiveKind {
             Self::NextDiTFunControl => "nextdit_fun_control",
             Self::MiniMaxH3FunControl => "minimax_h3_fun_control",
             Self::WanUni3CControl => "wan_uni3c",
+            Self::Gligen => "gligen",
         }
     }
 }
@@ -352,6 +418,9 @@ pub fn detect_control_archive_kind(st: &SafetensorsFile) -> Result<ControlArchiv
             || st.contains(&format!("control_model.{bare}"))
     };
 
+    if has_any("position_net.null_positive_feature") {
+        return Ok(ControlArchiveKind::Gligen);
+    }
     if st.tensor_names().any(|k| k.starts_with("lllite_unet_")) {
         return Ok(ControlArchiveKind::ControlLLLiteUnet);
     }
@@ -453,6 +522,7 @@ pub struct ControlSlotSpec {
     pub attn_strength: f32,
     pub adain_strength: f32,
     pub seed: u64,
+    pub gligen_boxes: Vec<GligenBoxPrompt>,
 }
 
 impl Default for ControlSlotSpec {
@@ -483,6 +553,7 @@ impl Default for ControlSlotSpec {
             attn_strength: 1.0,
             adain_strength: 1.0,
             seed: 0,
+            gligen_boxes: Vec::new(),
         }
     }
 }
@@ -563,10 +634,10 @@ fn image_4d_to_nhwc(data: &[f32], shape: &[usize]) -> Result<(Vec<f32>, usize, u
 /// (`0.0` = noisy start, `1.0` = clean end).
 pub fn family_sigma_to_percent(family: DiffusionFamilyKind, curr_sigma: f32, max_sigma: f32) -> f32 {
     match family {
-        DiffusionFamilyKind::ConvUNet => {
+        DiffusionFamilyKind::ConvUNet | DiffusionFamilyKind::CogVideoX => {
             (1.0 - discrete_eps_sigma_to_timestep(curr_sigma) / 999.0).clamp(0.0, 1.0)
         }
-        DiffusionFamilyKind::Wan => {
+        DiffusionFamilyKind::Wan | DiffusionFamilyKind::HunyuanVideo => {
             if curr_sigma > 1.0001 {
                 (1.0 - curr_sigma / 1000.0).clamp(0.0, 1.0)
             } else {
@@ -1006,7 +1077,21 @@ pub trait DiffusionModel: ParkableStage + Send + 'static {
                     full_spatial_hw,
                 )
             }
-            DiffusionFamilyKind::Wan => {
+            DiffusionFamilyKind::StableCascade => {
+                let c_in = 1.0f32 / (sigma * sigma + 1.0).sqrt();
+                let x_scaled: Vec<f32> = x_f32.iter().map(|&v| v * c_in).collect();
+                let r = sigma.atan() * std::f32::consts::FRAC_2_PI;
+                let ts = vec![r; shape.b.max(1)];
+                self.forward_raw_host_f32(
+                    &x_scaled,
+                    shape,
+                    &ts,
+                    cond,
+                    tile_yx_patch_offset,
+                    full_spatial_hw,
+                )
+            }
+            DiffusionFamilyKind::Wan | DiffusionFamilyKind::HunyuanVideo => {
                 let t = if sigma <= 1.0001 { sigma * 1000.0 } else { sigma };
                 let ts = vec![t; shape.b.max(1)];
                 self.forward_raw_host_f32(
@@ -1144,10 +1229,96 @@ pub fn detect_diffusion_family(st: &SafetensorsFile) -> Result<DiffusionFamilyKi
             || st.contains(&format!("model.diffusion_model.{bare}"))
             || st.contains(&format!("diffusion_model.{bare}"))
             || st.contains(&format!("transformer.{bare}"))
+            || st.contains(&format!("model.model.{bare}"))
             || st.contains(&format!("model.{bare}"))
+            || st.contains(&format!("net.{bare}"))
+            || st.contains(&format!("model.diffusion_model.net.{bare}"))
     };
 
-    if has_any("double_blocks.0.img_attn.qkv.weight") {
+    if Trellis2Engine::is_trellis2_archive(st) {
+        return Ok(DiffusionFamilyKind::Trellis2);
+    }
+
+    if TripoSplatEngine::is_triposplat_archive(st) {
+        return Ok(DiffusionFamilyKind::TripoSplat);
+    }
+
+    if Hunyuan3DEngine::is_hunyuan3d_archive(st) {
+        return Ok(DiffusionFamilyKind::Hunyuan3D);
+    }
+
+    if StableAudioOpenEngine::is_stable_audio_archive(st) {
+        return Ok(DiffusionFamilyKind::StableAudio);
+    }
+
+    if AceStepV1Engine::is_ace_v1_archive(st) {
+        return Ok(DiffusionFamilyKind::AceStepV1);
+    }
+
+    if AceStepV15Engine::is_ace_v15_archive(st) {
+        return Ok(DiffusionFamilyKind::AceStepV15);
+    }
+
+    if has_any("img_in.proj.weight")
+        && has_any("txt_in.input_embedder.weight")
+        && (has_any("double_blocks.0.img_attn.qkv.weight")
+            || has_any("double_blocks.0.img_attn_qkv.weight")
+            || has_any("double_blocks.0.img_attn.qkv.qweight")
+            || has_any("double_blocks.0.img_attn_qkv.qweight"))
+    {
+        return Ok(DiffusionFamilyKind::HunyuanVideo);
+    }
+
+    if has_any("x_embedder.proj.1.weight")
+        && (has_any("affline_norm.weight")
+            || has_any("affline_norm.scale")
+            || has_any("t_embedding_norm.weight"))
+    {
+        return Ok(DiffusionFamilyKind::Cosmos);
+    }
+
+    if has_any("t5_yproj.weight") && has_any("pos_frequencies") {
+        return Ok(DiffusionFamilyKind::Mochi);
+    }
+
+    if has_any("patch_embed.text_proj.weight")
+        && has_any("transformer_blocks.0.norm1.linear.weight")
+    {
+        return Ok(DiffusionFamilyKind::CogVideoX);
+    }
+
+    if has_any("joint_blocks.0.x_block.attn.qkv.weight")
+        && has_any("joint_blocks.0.context_block.attn.qkv.weight")
+    {
+        return Ok(DiffusionFamilyKind::Sd3);
+    }
+
+    if has_any("double_stream_blocks.0.block.attn1.to_q.weight")
+        && has_any("caption_projection.0.linear.weight")
+    {
+        return Ok(DiffusionFamilyKind::HiDream);
+    }
+
+    if has_any("init_x_linear.weight") && has_any("double_layers.0.attn.w2q.weight") {
+        return Ok(DiffusionFamilyKind::AuraFlow);
+    }
+
+    if (has_any("transformer_blocks.0.ff.inverted_conv.conv.weight")
+        || has_any("transformer_blocks.0.ff.inverted_conv.weight"))
+        && has_any("transformer_blocks.0.scale_shift_table")
+        && !has_any("lyric_embs.weight")
+    {
+        return Ok(DiffusionFamilyKind::Sana);
+    }
+
+    if has_any("embedding.1.weight")
+        && has_any("clf.1.weight")
+        && has_any("down_blocks.0.0.depthwise.weight")
+    {
+        return Ok(DiffusionFamilyKind::StableCascade);
+    }
+
+    if has_any("double_blocks.0.img_attn.qkv.weight") && !has_any("txt_in.individual_token_refiner.blocks.0.self_attn.qkv.weight") {
         if has_any("distilled_guidance_layer.in_proj.weight") {
             return Ok(DiffusionFamilyKind::Chroma);
         }
@@ -1207,6 +1378,29 @@ pub fn load_any_diffusion_model_from_archive(
             let eng = FluxEngine::from_archive(backend, st)?;
             Ok(Box::new(UnifiedFluxModel::new(Arc::clone(backend), eng)))
         }
+        DiffusionFamilyKind::Sd3 => {
+            let eng = Sd3MmditEngine::from_archive(backend, st)?;
+            Ok(Box::new(UnifiedSd3Model::new(Arc::clone(backend), eng)))
+        }
+        DiffusionFamilyKind::HiDream => {
+            let eng = HiDreamEngine::from_archive(backend, st)?;
+            Ok(Box::new(UnifiedHiDreamModel::new(Arc::clone(backend), eng)))
+        }
+        DiffusionFamilyKind::AuraFlow => {
+            let eng = AuraFlowEngine::from_archive(backend, st)?;
+            Ok(Box::new(UnifiedAuraFlowModel::new(Arc::clone(backend), eng)))
+        }
+        DiffusionFamilyKind::Sana => {
+            let eng = SanaImageEngine::from_archive(backend, st)?;
+            Ok(Box::new(UnifiedSanaModel::new(Arc::clone(backend), eng)))
+        }
+        DiffusionFamilyKind::StableCascade => {
+            let eng = StableCascadeEngine::from_archive(backend, st)?;
+            Ok(Box::new(UnifiedStableCascadeModel::new(
+                Arc::clone(backend),
+                eng,
+            )))
+        }
         DiffusionFamilyKind::NextDiT => {
             let eng = NextDiTEngine::from_archive(backend, st)?;
             Ok(Box::new(UnifiedNextDiTModel::new(Arc::clone(backend), eng)))
@@ -1218,6 +1412,28 @@ pub fn load_any_diffusion_model_from_archive(
         DiffusionFamilyKind::Wan => {
             let eng = WanEngine::from_archive(backend, st)?;
             Ok(Box::new(UnifiedWanModel::new(Arc::clone(backend), eng)))
+        }
+        DiffusionFamilyKind::HunyuanVideo => {
+            let eng = HunyuanVideoEngine::from_archive(backend, st)?;
+            Ok(Box::new(UnifiedHunyuanVideoModel::new(
+                Arc::clone(backend),
+                eng,
+            )))
+        }
+        DiffusionFamilyKind::Cosmos => {
+            let eng = CosmosEngine::from_archive(backend, st)?;
+            Ok(Box::new(UnifiedCosmosModel::new(Arc::clone(backend), eng)))
+        }
+        DiffusionFamilyKind::Mochi => {
+            let eng = Mochi1Engine::from_archive(backend, st)?;
+            Ok(Box::new(UnifiedMochi1Model::new(Arc::clone(backend), eng)))
+        }
+        DiffusionFamilyKind::CogVideoX => {
+            let eng = CogVideoX15Engine::from_archive(backend, st)?;
+            Ok(Box::new(UnifiedCogVideoXModel::new(
+                Arc::clone(backend),
+                eng,
+            )))
         }
         DiffusionFamilyKind::ConvUNet => {
             let eng = ConvUNetEngine::from_archive(backend, st)?;
@@ -1257,6 +1473,48 @@ pub fn load_any_diffusion_model_from_archive(
                 Instant::now(),
             )?;
             Ok(Box::new(UnifiedLtx2Model::new(Arc::clone(backend), eng)))
+        }
+        DiffusionFamilyKind::StableAudio => {
+            let eng = StableAudioOpenEngine::load_from_archive(Arc::clone(backend), st)?;
+            Ok(Box::new(UnifiedStableAudioModel::new(
+                Arc::clone(backend),
+                eng,
+            )))
+        }
+        DiffusionFamilyKind::AceStepV1 => {
+            let eng = AceStepV1Engine::load_from_archive(Arc::clone(backend), st)?;
+            Ok(Box::new(UnifiedAceStepV1Model::new(
+                Arc::clone(backend),
+                eng,
+            )))
+        }
+        DiffusionFamilyKind::AceStepV15 => {
+            let eng = AceStepV15Engine::load_from_archive(Arc::clone(backend), st)?;
+            Ok(Box::new(UnifiedAceStepV15Model::new(
+                Arc::clone(backend),
+                eng,
+            )))
+        }
+        DiffusionFamilyKind::Trellis2 => {
+            let eng = Trellis2Engine::load_from_archive(Arc::clone(backend), st)?;
+            Ok(Box::new(UnifiedTrellis2Model::new(
+                Arc::clone(backend),
+                eng,
+            )))
+        }
+        DiffusionFamilyKind::Hunyuan3D => {
+            let eng = Hunyuan3DEngine::load_from_archive(Arc::clone(backend), st)?;
+            Ok(Box::new(UnifiedHunyuan3DModel::new(
+                Arc::clone(backend),
+                eng,
+            )))
+        }
+        DiffusionFamilyKind::TripoSplat => {
+            let eng = TripoSplatEngine::load_from_archive(Arc::clone(backend), st)?;
+            Ok(Box::new(UnifiedTripoSplatModel::new(
+                Arc::clone(backend),
+                eng,
+            )))
         }
     };
     let model = res?;
@@ -1727,10 +1985,12 @@ pub fn sample_diffusion_model_f32(
     )
 }
 
+mod audio_3d;
 mod image_dit;
 mod multigpu;
 mod video_unet_av;
 
+pub use audio_3d::*;
 pub use image_dit::*;
 pub use multigpu::*;
 pub use video_unet_av::*;

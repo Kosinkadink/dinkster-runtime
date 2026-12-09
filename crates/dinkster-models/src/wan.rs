@@ -7,6 +7,15 @@
 
 use crate::flux::{build_comfy_embed_nd_2x2_f32, build_flux_timestep_embedding_bf16};
 use crate::unet::UnetModulatedResidualOp;
+use crate::wan_ext::{
+    encode_wan_animate_face_pre_proj_bf16, encode_wan_s2v_audio_pre_final_bf16,
+    exec_add_cond_mask_row_bf16, exec_wan_animate_face_fuser_bf16,
+    exec_wan_animate_finalize_face_bf16, exec_wan_animate_pose_add_bf16,
+    exec_wan_camera_adapter_add_bf16, exec_wan_s2v_audio_injector_bf16,
+    exec_wan_s2v_finalize_global_audio_bf16, pack_wan_animate, pack_wan_camera_adapter,
+    pack_wan_s2v, unshuffle_wan_camera_plucker_to_nhwc_bf16, WanAnimateSpec, WanCameraAdapterSpec,
+    WanS2vSpec,
+};
 use anyhow::{bail, Context, Result};
 use dinkster_nn::control_slots::ControlScheduleDeviceTable;
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
@@ -356,6 +365,16 @@ pub struct WanEngine {
     /// Optional per-stream `ControlScheduleDeviceTable` pointers for `Wan VACE` + per-block ops for `WanUni3CControlEngine`.
     vace_schedule_tables: Vec<*const ControlScheduleDeviceTable>,
     modulated_block_ops: Vec<Vec<UnetModulatedResidualOp>>,
+
+    /// Optional `WanCamera`, `Wan2.2-S2V`, and `WanAnimate` native stem/injector modules.
+    camera_adapter: Option<WanCameraAdapterSpec>,
+    s2v_spec: Option<WanS2vSpec>,
+    animate_spec: Option<WanAnimateSpec>,
+    active_camera_nhwc_bf16: Option<Vec<bf16>>,
+    active_s2v_audio_f32: Option<Arc<Vec<f32>>>,
+    active_s2v_control_video_f32: Option<Arc<Vec<f32>>>,
+    active_animate_pose_f32: Option<(Arc<Vec<f32>>, usize)>,
+    active_animate_face_f32: Option<(Arc<Vec<f32>>, usize, usize)>, // (data, t_px, feat_dim)
 }
 
 unsafe impl Send for WanEngine {}
@@ -486,6 +505,10 @@ impl WanEngine {
                 (None, 0)
             };
 
+        let camera_adapter = pack_wan_camera_adapter(st, pfx, &mut stem_builder)?;
+        let s2v_spec = pack_wan_s2v(st, pfx, &mut stem_builder)?;
+        let animate_spec = pack_wan_animate(st, pfx, &mut stem_builder)?;
+
         let stem_vec = stem_builder.finish_vec();
         let stem_head_vmm = VmmAllocation::alloc(backend, stem_vec.len())?;
         {
@@ -589,7 +612,25 @@ impl WanEngine {
             || time_emb_0.needs_quant_scratch()
             || time_emb_2.needs_quant_scratch()
             || time_proj_1.needs_quant_scratch()
-            || head_linear.needs_quant_scratch();
+            || head_linear.needs_quant_scratch()
+            || s2v_spec
+                .as_ref()
+                .map(|s| {
+                    s.final_linear.needs_quant_scratch()
+                        || s.injectors
+                            .iter()
+                            .any(|inj| inj.q.needs_quant_scratch() || inj.adain_linear.needs_quant_scratch())
+                })
+                .unwrap_or(false)
+            || animate_spec
+                .as_ref()
+                .map(|a| {
+                    a.face_out_proj.needs_quant_scratch()
+                        || a.fuser_blocks
+                            .iter()
+                            .any(|fb| fb.linear1_q.needs_quant_scratch())
+                })
+                .unwrap_or(false);
         for blk in &blocks {
             if blk.self_qkv.needs_quant_scratch()
                 || blk.self_o.needs_quant_scratch()
@@ -813,6 +854,14 @@ impl WanEngine {
             pv_skip_counts_vmm: None,
             vace_schedule_tables: Vec::new(),
             modulated_block_ops: Vec::new(),
+            camera_adapter,
+            s2v_spec,
+            animate_spec,
+            active_camera_nhwc_bf16: None,
+            active_s2v_audio_f32: None,
+            active_s2v_control_video_f32: None,
+            active_animate_pose_f32: None,
+            active_animate_face_f32: None,
         })
     }
 
@@ -914,6 +963,57 @@ impl WanEngine {
     pub fn clear_control_residual_slots(&mut self) {
         self.vace_schedule_tables.clear();
         self.modulated_block_ops.clear();
+        self.active_camera_nhwc_bf16 = None;
+        self.active_s2v_audio_f32 = None;
+        self.active_s2v_control_video_f32 = None;
+        self.active_animate_pose_f32 = None;
+        self.active_animate_face_f32 = None;
+    }
+
+    pub fn has_camera_adapter(&self) -> bool {
+        self.camera_adapter.is_some()
+    }
+
+    pub fn has_s2v(&self) -> bool {
+        self.s2v_spec.is_some()
+    }
+
+    pub fn has_animate(&self) -> bool {
+        self.animate_spec.is_some()
+    }
+
+    pub fn set_camera_plucker_rays(
+        &mut self,
+        rays_f32: &[f32],
+        b: usize,
+        c_in: usize,
+        f_in: usize,
+        h_px: usize,
+        w_px: usize,
+        f_lat: usize,
+    ) -> Result<()> {
+        let nhwc =
+            unshuffle_wan_camera_plucker_to_nhwc_bf16(rays_f32, b, c_in, f_in, h_px, w_px, f_lat)?;
+        self.active_camera_nhwc_bf16 = Some(nhwc);
+        Ok(())
+    }
+
+    pub fn set_s2v_conditioning(
+        &mut self,
+        audio_f32: Option<Arc<Vec<f32>>>,
+        control_video_f32: Option<Arc<Vec<f32>>>,
+    ) {
+        self.active_s2v_audio_f32 = audio_f32;
+        self.active_s2v_control_video_f32 = control_video_f32;
+    }
+
+    pub fn set_animate_conditioning(
+        &mut self,
+        pose_latents_f32: Option<(Arc<Vec<f32>>, usize)>,
+        face_f32: Option<(Arc<Vec<f32>>, usize, usize)>,
+    ) {
+        self.active_animate_pose_f32 = pose_latents_f32;
+        self.active_animate_face_f32 = face_f32;
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
@@ -1997,7 +2097,7 @@ impl WanEngine {
             );
         }
         if !ran_pv {
-            flash_attn_bf16_strided_out_checked(
+            dinkster_nn::runtime_ext::flash_attn_bf16_strided_out_pag_aware(
                 q_buf_ptr,
                 s_vid * d,
                 d,
@@ -2651,6 +2751,42 @@ impl WanEngine {
             .as_ref()
             .map(|h| h.scratch_bytes_for_rows(max_rows))
             .unwrap_or(4096);
+        let has_cam_active =
+            self.camera_adapter.is_some() && self.active_camera_nhwc_bf16.is_some();
+        let has_s2v_audio_active =
+            self.s2v_spec.is_some() && self.active_s2v_audio_f32.is_some();
+        let has_anim_face_active =
+            self.animate_spec.is_some() && self.active_animate_face_f32.is_some();
+        let off_cam_in = cur;
+        cur += if has_cam_active {
+            align(b * f_orig * h_orig * w_orig * 1536 * 2)
+        } else {
+            0
+        };
+        let off_cam_col = cur;
+        cur += if has_cam_active {
+            align(b * s_vid * (9 * d).max(6144) * 2)
+        } else {
+            0
+        };
+        let off_s2v_local = cur;
+        cur += if has_s2v_audio_active || has_anim_face_active {
+            align(b * f_p * 5 * d * 2)
+        } else {
+            0
+        };
+        let off_s2v_glob = cur;
+        cur += if has_s2v_audio_active || has_anim_face_active {
+            align(b * f_p * 5 * 2 * d * 2)
+        } else {
+            0
+        };
+        let off_s2v_mod = cur;
+        cur += if has_s2v_audio_active || has_anim_face_active {
+            align(b * f_p * (2 * d).max(5 * d) * 2)
+        } else {
+            0
+        };
 
         let s_base = self.ensure_scratch(cur)?;
         let hook_mid_ptr = s_base.add(off_hook_mid) as *mut c_void;
@@ -2726,6 +2862,181 @@ impl WanEngine {
                 std::ptr::null(),
                 false,
             )?;
+        }
+
+        // 2a-ext. Optional `WanCamera` Plucker adapter, `Wan2.2-S2V` `trainable_cond_mask` + `cond_encoder` + `CausalAudioEncoder`, and `WanAnimate` `pose_patch_embedding` + `FaceEncoder`!
+        if let (Some(ref cam), Some(ref cam_nhwc)) =
+            (&self.camera_adapter, &self.active_camera_nhwc_bf16)
+        {
+            if cam_nhwc.len() == b * f_orig * h_orig * w_orig * 1536 {
+                self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                    off_cam_in,
+                    bytemuck::cast_slice(cam_nhwc),
+                    stream,
+                )?;
+                exec_wan_camera_adapter_add_bf16(
+                    &self.backend,
+                    cam,
+                    stem_base,
+                    s_base.add(off_cam_in) as *const c_void,
+                    s_base.add(off_x) as *mut c_void,
+                    s_base.add(off_cam_col) as *mut c_void,
+                    s_base.add(off_q_buf) as *mut c_void,
+                    s_base.add(off_k_buf) as *mut c_void,
+                    b,
+                    f_orig,
+                    h_orig,
+                    w_orig,
+                    d,
+                    &lscratch,
+                )?;
+            }
+        }
+        if let Some(ref s2v) = self.s2v_spec {
+            if let (Some(ref ce), Some(ref cv_f32)) =
+                (&s2v.cond_encoder, &self.active_s2v_control_video_f32)
+            {
+                if cv_f32.len() == b * 16 * f_orig * h_orig * w_orig {
+                    self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                        off_norm_buf,
+                        bytemuck::cast_slice(cv_f32),
+                        stream,
+                    )?;
+                    dk_patchify_3d_to_bf16(
+                        s_base.add(off_norm_buf) as *const c_void,
+                        s_base.add(off_patch_in) as *mut c_void,
+                        b as i32,
+                        16,
+                        f_orig as i32,
+                        h_orig as i32,
+                        w_orig as i32,
+                        pt as i32,
+                        ph as i32,
+                        pw as i32,
+                        0,
+                        stream,
+                    );
+                    exec_linear(
+                        &self.backend,
+                        ce,
+                        stem_base,
+                        s_base.add(off_patch_in) as *const c_void,
+                        b * s_vid,
+                        DType::BF16,
+                        InputAct::None,
+                        std::ptr::null(),
+                        1e-6,
+                        EpilogueMode::AddResidual,
+                        s_base.add(off_x) as *mut c_void,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        s_base.add(off_x) as *mut c_void,
+                        &lscratch,
+                    )?;
+                }
+            }
+            // `WanModel_S2V.forward_orig` always adds `trainable_cond_mask[0]` onto `x`
+            exec_add_cond_mask_row_bf16(
+                &self.backend,
+                stem_base,
+                s2v.trainable_cond_mask_off,
+                0,
+                s_base.add(off_x) as *mut c_void,
+                s_base.add(off_q_buf) as *mut c_void,
+                b,
+                s_vid,
+                d,
+            );
+            if let Some(ref aud_f32) = self.active_s2v_audio_f32 {
+                let (loc_bf16, glob_pre_bf16) =
+                    encode_wan_s2v_audio_pre_final_bf16(s2v, aud_f32, b, f_p, d)?;
+                self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                    off_s2v_local,
+                    bytemuck::cast_slice(&loc_bf16),
+                    stream,
+                )?;
+                self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                    off_s2v_mod,
+                    bytemuck::cast_slice(&glob_pre_bf16),
+                    stream,
+                )?;
+                exec_wan_s2v_finalize_global_audio_bf16(
+                    &self.backend,
+                    s2v,
+                    stem_base,
+                    s_base.add(off_s2v_mod) as *const c_void,
+                    s_base.add(off_s2v_glob) as *mut c_void,
+                    b * f_p,
+                    d,
+                    &lscratch,
+                )?;
+            }
+        }
+        if let Some(ref anim) = self.animate_spec {
+            if let (Some(ref ppe), Some((ref pose_f32, f_pose))) =
+                (&anim.pose_patch_embedding, &self.active_animate_pose_f32)
+            {
+                if pose_f32.len() == b * 16 * (*f_pose) * h_orig * w_orig {
+                    self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                        off_norm_buf,
+                        bytemuck::cast_slice(pose_f32),
+                        stream,
+                    )?;
+                    exec_wan_animate_pose_add_bf16(
+                        &self.backend,
+                        ppe,
+                        stem_base,
+                        s_base.add(off_norm_buf) as *const c_void,
+                        *f_pose,
+                        s_base.add(off_x) as *mut c_void,
+                        s_base.add(off_patch_in) as *mut c_void,
+                        s_base.add(off_q_buf) as *mut c_void,
+                        b,
+                        f_p,
+                        h_orig,
+                        w_orig,
+                        self.patch_size,
+                        d,
+                        &lscratch,
+                    )?;
+                }
+            }
+            if let Some((ref face_f32, t_px, feat_dim)) = self.active_animate_face_f32 {
+                let (pre_bf16, t3) =
+                    encode_wan_animate_face_pre_proj_bf16(anim, face_f32, b, t_px, feat_dim)?;
+                let zero_mot = vec![0u8; b * f_p * 5 * d * 2];
+                self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                    off_s2v_local,
+                    &zero_mot,
+                    stream,
+                )?;
+                if !pre_bf16.is_empty() {
+                    self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                        off_norm_buf,
+                        bytemuck::cast_slice(&pre_bf16),
+                        stream,
+                    )?;
+                    self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+                        off_s2v_mod,
+                        bytemuck::cast_slice(&anim.face_padding_bf16),
+                        stream,
+                    )?;
+                    exec_wan_animate_finalize_face_bf16(
+                        &self.backend,
+                        anim,
+                        stem_base,
+                        s_base.add(off_norm_buf) as *const c_void,
+                        s_base.add(off_q_buf) as *mut c_void,
+                        s_base.add(off_s2v_mod) as *const c_void,
+                        s_base.add(off_s2v_local) as *mut c_void,
+                        b,
+                        t3,
+                        f_p,
+                        d,
+                        &lscratch,
+                    )?;
+                }
+            }
         }
 
         // 2b. Optional VACE patchification (`vace_ctx [B, N_vace, vace_in_dim, F, H, W]` -> `c[0..N_vace] [B, S_vid, dim]`)
@@ -2909,7 +3220,9 @@ impl WanEngine {
             | ((u64::from(self.hoisted_all_kv)) << 1)
             | (u64::from(s_clip > 0));
         let has_mod_ctrl = self.modulated_block_ops.iter().any(|v| !v.is_empty())
-            || !self.vace_schedule_tables.is_empty();
+            || !self.vace_schedule_tables.is_empty()
+            || has_s2v_audio_active
+            || has_anim_face_active;
         let graph_sig = if n_vace == 0 && !has_mod_ctrl && self.warmed_sigs.contains(&sig) {
             Some(sig)
         } else {
@@ -2921,6 +3234,11 @@ impl WanEngine {
         let hook_rt_ref = self.hook_rt.as_ref();
         let vace_tables_ref = &self.vace_schedule_tables;
         let mod_ops_ref = &self.modulated_block_ops;
+        let s2v_ref = self.s2v_spec.as_ref();
+        let anim_ref = self.animate_spec.as_ref();
+        let s2v_local_ptr = s_base.add(off_s2v_local) as *const c_void;
+        let s2v_glob_ptr = s_base.add(off_s2v_glob);
+        let s2v_mod_ptr = s_base.add(off_s2v_mod);
         let vace_step = if self.vace_layers > 0 {
             (self.num_layers / self.vace_layers).max(1)
         } else {
@@ -3145,6 +3463,58 @@ impl WanEngine {
                         d,
                         true,
                     );
+                }
+            }
+            if has_s2v_audio_active {
+                if let Some(s2v) = s2v_ref {
+                    if let Some(inj) = s2v.injectors.iter().find(|x| x.block_id == li) {
+                        exec_wan_s2v_audio_injector_bf16(
+                            be,
+                            inj,
+                            stem_base,
+                            x_ptr,
+                            s2v_local_ptr,
+                            s2v_glob_ptr as *const c_void,
+                            s2v_mod_ptr,
+                            norm_buf_ptr,
+                            q_buf_ptr,
+                            k_buf_ptr,
+                            qkv_ff_ptr as *mut c_void,
+                            attn_out_ptr,
+                            b,
+                            f_p,
+                            h_p * w_p,
+                            d,
+                            num_heads,
+                            head_dim,
+                            &lscratch,
+                        )?;
+                    }
+                }
+            }
+            if has_anim_face_active && li % 5 == 0 {
+                if let Some(anim) = anim_ref {
+                    if let Some(fb) = anim.fuser_blocks.get(li / 5) {
+                        exec_wan_animate_face_fuser_bf16(
+                            be,
+                            fb,
+                            stem_base,
+                            x_ptr,
+                            s2v_local_ptr,
+                            norm_buf_ptr,
+                            s2v_mod_ptr as *mut c_void,
+                            q_buf_ptr,
+                            s2v_glob_ptr,
+                            attn_out_ptr,
+                            b,
+                            f_p,
+                            h_p * w_p,
+                            d,
+                            num_heads,
+                            head_dim,
+                            &lscratch,
+                        )?;
+                    }
                 }
             }
             Ok(())

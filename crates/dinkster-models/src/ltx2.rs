@@ -1794,54 +1794,68 @@ impl Ltx2AvModel {
             rt.exec_site_idx_bf16(site_base, x_norm, ws.ptr_offset(wsl.off_qkv_or_ff), hook_mid, 1, m_tok, std::ptr::null(), false)?;
         }
 
-        // Fused strided `[m_tok, 3 * inner]` -> full-width `RMSNorm` + `Split-RoPE` -> contiguous `q`, `k` + 1 async 2D copy for `v`.
-        let q_ptr = ws.ptr_offset(wsl.off_q);
-        let k_ptr = ws.ptr_offset(wsl.off_k);
-        let qkv_u8 = ws.ptr_offset(wsl.off_qkv_or_ff) as *const u8;
-        dk_strided_rms_split_rope_bf16(
-            qkv_u8 as *const c_void,
-            (3 * inner) as i64,
-            base_u8.add(sa.qn_off) as *const c_void,
-            cos_ptr,
-            sin_ptr,
-            q_ptr,
-            m_tok as i64,
-            inner as i64,
-            heads as i32,
-            d_head as i32,
-            QK_NORM_EPS,
-            stream,
-        );
-        dk_strided_rms_split_rope_bf16(
-            qkv_u8.add(inner * 2) as *const c_void,
-            (3 * inner) as i64,
-            base_u8.add(sa.kn_off) as *const c_void,
-            cos_ptr,
-            sin_ptr,
-            k_ptr,
-            m_tok as i64,
-            inner as i64,
-            heads as i32,
-            d_head as i32,
-            QK_NORM_EPS,
-            stream,
-        );
-        let v_strided_ptr = qkv_u8.add(2 * inner * 2) as *const c_void;
         let attn_out = ws.ptr_offset(wsl.off_attn_out);
-        Self::run_sdpa_or_ck(
-            q_ptr,
-            k_ptr,
-            v_strided_ptr,
-            3 * inner,
-            attn_out,
-            ws.ptr_offset(wsl.off_ci32) as *mut u8,
-            m_tok,
-            m_tok,
-            heads,
-            d_head,
-            attn_cfg,
-            stream,
-        )?;
+        let qkv_u8 = ws.ptr_offset(wsl.off_qkv_or_ff) as *const u8;
+        let v_strided_ptr = qkv_u8.add(2 * inner * 2) as *const c_void;
+        if dinkster_nn::runtime_ext::is_current_block_identity_self_attn() {
+            dinkster_kernels::dk_copy_2d_strided_bf16(
+                v_strided_ptr,
+                (m_tok * 3 * inner) as i64,
+                (3 * inner) as i64,
+                attn_out,
+                (m_tok * inner) as i64,
+                inner as i64,
+                1,
+                m_tok as i32,
+                inner as i32,
+                stream,
+            );
+        } else {
+            let q_ptr = ws.ptr_offset(wsl.off_q);
+            let k_ptr = ws.ptr_offset(wsl.off_k);
+            dk_strided_rms_split_rope_bf16(
+                qkv_u8 as *const c_void,
+                (3 * inner) as i64,
+                base_u8.add(sa.qn_off) as *const c_void,
+                cos_ptr,
+                sin_ptr,
+                q_ptr,
+                m_tok as i64,
+                inner as i64,
+                heads as i32,
+                d_head as i32,
+                QK_NORM_EPS,
+                stream,
+            );
+            dk_strided_rms_split_rope_bf16(
+                qkv_u8.add(inner * 2) as *const c_void,
+                (3 * inner) as i64,
+                base_u8.add(sa.kn_off) as *const c_void,
+                cos_ptr,
+                sin_ptr,
+                k_ptr,
+                m_tok as i64,
+                inner as i64,
+                heads as i32,
+                d_head as i32,
+                QK_NORM_EPS,
+                stream,
+            );
+            Self::run_sdpa_or_ck(
+                q_ptr,
+                k_ptr,
+                v_strided_ptr,
+                3 * inner,
+                attn_out,
+                ws.ptr_offset(wsl.off_ci32) as *mut u8,
+                m_tok,
+                m_tok,
+                heads,
+                d_head,
+                attn_cfg,
+                stream,
+            )?;
+        }
 
         let gate_ptr = ws.ptr_offset(wsl.off_gate);
         exec_linear(
@@ -2462,114 +2476,116 @@ impl Ltx2AvModel {
                     attn_cfg,
                 )?;
 
-                // 3. Bidirectional Audio <-> Video Cross-Attention
-                dk_rms_norm_bf16(ax_ptr, std::ptr::null(), ax_norm3, a_tok as i64, LTX2_A_DIM as i64, STD_NORM_EPS, 0, s_ptr);
+                // 3. Bidirectional Audio <-> Video Cross-Attention (skipped under LTX Modality Guidance)
+                if !dinkster_nn::runtime_ext::is_cross_modality_attn_skipped() {
+                    dk_rms_norm_bf16(ax_ptr, std::ptr::null(), ax_norm3, a_tok as i64, LTX2_A_DIM as i64, STD_NORM_EPS, 0, s_ptr);
 
-                // 3a. Audio -> Video
-                dk_rms_adaln_segmented_bf16(
-                    vx_ptr,
-                    std::ptr::null(),
-                    v_mods.add(12 * LTX2_V_DIM),
-                    v_mods.add(11 * LTX2_V_DIM),
-                    zero_seg,
-                    norm_v,
-                    v_tok as i64,
-                    LTX2_V_DIM as i64,
-                    STD_NORM_EPS,
-                    0,
-                    s_ptr,
-                );
-                dk_scale_shift_segmented_bf16(
-                    ax_norm3,
-                    a_mods.add(12 * LTX2_A_DIM),
-                    a_mods.add(11 * LTX2_A_DIM),
-                    zero_seg,
-                    norm_a,
-                    a_tok as i64,
-                    LTX2_A_DIM as i64,
-                    s_ptr,
-                );
-                Self::exec_cross_attn(
-                    be,
-                    blob_ptr,
-                    &sp.a2v_attn,
-                    hook_rt_ref,
-                    sb + 14,
-                    norm_v,
-                    norm_a,
-                    v_tok,
-                    a_tok,
-                    LTX2_A_HEADS,
-                    LTX2_AD_HEAD,
-                    LTX2_V_DIM,
-                    Some((
-                        ws.ptr_offset(wsl.off_vc_pe_cos) as *const f32,
-                        ws.ptr_offset(wsl.off_vc_pe_sin) as *const f32,
-                    )),
-                    Some((
-                        ws.ptr_offset(wsl.off_ac_pe_cos) as *const f32,
-                        ws.ptr_offset(wsl.off_ac_pe_sin) as *const f32,
-                    )),
-                    vx_ptr,
-                    v_mods_bf16.add(15 * LTX2_V_DIM),
-                    v_mods.add(15 * LTX2_V_DIM),
-                    ws,
-                    wsl,
-                    attn_cfg,
-                )?;
+                    // 3a. Audio -> Video
+                    dk_rms_adaln_segmented_bf16(
+                        vx_ptr,
+                        std::ptr::null(),
+                        v_mods.add(12 * LTX2_V_DIM),
+                        v_mods.add(11 * LTX2_V_DIM),
+                        zero_seg,
+                        norm_v,
+                        v_tok as i64,
+                        LTX2_V_DIM as i64,
+                        STD_NORM_EPS,
+                        0,
+                        s_ptr,
+                    );
+                    dk_scale_shift_segmented_bf16(
+                        ax_norm3,
+                        a_mods.add(12 * LTX2_A_DIM),
+                        a_mods.add(11 * LTX2_A_DIM),
+                        zero_seg,
+                        norm_a,
+                        a_tok as i64,
+                        LTX2_A_DIM as i64,
+                        s_ptr,
+                    );
+                    Self::exec_cross_attn(
+                        be,
+                        blob_ptr,
+                        &sp.a2v_attn,
+                        hook_rt_ref,
+                        sb + 14,
+                        norm_v,
+                        norm_a,
+                        v_tok,
+                        a_tok,
+                        LTX2_A_HEADS,
+                        LTX2_AD_HEAD,
+                        LTX2_V_DIM,
+                        Some((
+                            ws.ptr_offset(wsl.off_vc_pe_cos) as *const f32,
+                            ws.ptr_offset(wsl.off_vc_pe_sin) as *const f32,
+                        )),
+                        Some((
+                            ws.ptr_offset(wsl.off_ac_pe_cos) as *const f32,
+                            ws.ptr_offset(wsl.off_ac_pe_sin) as *const f32,
+                        )),
+                        vx_ptr,
+                        v_mods_bf16.add(15 * LTX2_V_DIM),
+                        v_mods.add(15 * LTX2_V_DIM),
+                        ws,
+                        wsl,
+                        attn_cfg,
+                    )?;
 
-                // 3b. Video -> Audio
-                dk_scale_shift_segmented_bf16(
-                    ax_norm3,
-                    a_mods.add(14 * LTX2_A_DIM),
-                    a_mods.add(13 * LTX2_A_DIM),
-                    zero_seg,
-                    norm_a,
-                    a_tok as i64,
-                    LTX2_A_DIM as i64,
-                    s_ptr,
-                );
-                dk_rms_adaln_segmented_bf16(
-                    vx_ptr,
-                    std::ptr::null(),
-                    v_mods.add(14 * LTX2_V_DIM),
-                    v_mods.add(13 * LTX2_V_DIM),
-                    zero_seg,
-                    norm_v,
-                    v_tok as i64,
-                    LTX2_V_DIM as i64,
-                    STD_NORM_EPS,
-                    0,
-                    s_ptr,
-                );
-                Self::exec_cross_attn(
-                    be,
-                    blob_ptr,
-                    &sp.v2a_attn,
-                    hook_rt_ref,
-                    sb + 18,
-                    norm_a,
-                    norm_v,
-                    a_tok,
-                    v_tok,
-                    LTX2_A_HEADS,
-                    LTX2_AD_HEAD,
-                    LTX2_A_DIM,
-                    Some((
-                        ws.ptr_offset(wsl.off_ac_pe_cos) as *const f32,
-                        ws.ptr_offset(wsl.off_ac_pe_sin) as *const f32,
-                    )),
-                    Some((
-                        ws.ptr_offset(wsl.off_vc_pe_cos) as *const f32,
-                        ws.ptr_offset(wsl.off_vc_pe_sin) as *const f32,
-                    )),
-                    ax_ptr,
-                    a_mods_bf16.add(15 * LTX2_A_DIM),
-                    a_mods.add(15 * LTX2_A_DIM),
-                    ws,
-                    wsl,
-                    attn_cfg,
-                )?;
+                    // 3b. Video -> Audio
+                    dk_scale_shift_segmented_bf16(
+                        ax_norm3,
+                        a_mods.add(14 * LTX2_A_DIM),
+                        a_mods.add(13 * LTX2_A_DIM),
+                        zero_seg,
+                        norm_a,
+                        a_tok as i64,
+                        LTX2_A_DIM as i64,
+                        s_ptr,
+                    );
+                    dk_rms_adaln_segmented_bf16(
+                        vx_ptr,
+                        std::ptr::null(),
+                        v_mods.add(14 * LTX2_V_DIM),
+                        v_mods.add(13 * LTX2_V_DIM),
+                        zero_seg,
+                        norm_v,
+                        v_tok as i64,
+                        LTX2_V_DIM as i64,
+                        STD_NORM_EPS,
+                        0,
+                        s_ptr,
+                    );
+                    Self::exec_cross_attn(
+                        be,
+                        blob_ptr,
+                        &sp.v2a_attn,
+                        hook_rt_ref,
+                        sb + 18,
+                        norm_a,
+                        norm_v,
+                        a_tok,
+                        v_tok,
+                        LTX2_A_HEADS,
+                        LTX2_AD_HEAD,
+                        LTX2_A_DIM,
+                        Some((
+                            ws.ptr_offset(wsl.off_ac_pe_cos) as *const f32,
+                            ws.ptr_offset(wsl.off_ac_pe_sin) as *const f32,
+                        )),
+                        Some((
+                            ws.ptr_offset(wsl.off_vc_pe_cos) as *const f32,
+                            ws.ptr_offset(wsl.off_vc_pe_sin) as *const f32,
+                        )),
+                        ax_ptr,
+                        a_mods_bf16.add(15 * LTX2_A_DIM),
+                        a_mods.add(15 * LTX2_A_DIM),
+                        ws,
+                        wsl,
+                        attn_cfg,
+                    )?;
+                }
             }
 
             // 4. Video FeedForward (`InputAct::GeluTanh` + `EpilogueMode::UniformGateBf16`)

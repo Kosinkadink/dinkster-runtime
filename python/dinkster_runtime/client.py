@@ -484,6 +484,51 @@ class DinksterDaemonClient:
     def ping(self) -> dict[str, Any]:
         return self.request({"op": "ping"}).header
 
+    def hello(self) -> dict[str, Any]:
+        return self.request({"op": "hello"}).header
+
+    def health(self) -> dict[str, Any]:
+        return self.request({"op": "health"}).header
+
+    def check_version_compatibility(
+        self,
+        *,
+        expected_wire_abi: int = DKSV_VERSION,
+        expected_runtime_version: str | None = None,
+        expected_git_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Queries `hello` and indicates whether the running daemon matches the active Dinkster snapshot."""
+        info = self.hello()
+        wire_ok = int(info.get("wire_abi_version", info.get("protocol_version", -1))) == int(expected_wire_abi)
+        rt_ok = expected_runtime_version is None or info.get("runtime_version") == expected_runtime_version
+        sha_ok = expected_git_sha is None or info.get("git_sha") == expected_git_sha
+        info["compatible"] = bool(wire_ok and rt_ok and sha_ok)
+        return info
+
+    def swap_adapters(
+        self,
+        ckpt_path: str | Path,
+        adapter_hooks: list[dict[str, Any]] | None = None,
+        *,
+        clear: bool = False,
+        load_if_missing: bool = True,
+        device: int | None = None,
+    ) -> dict[str, Any]:
+        """Hot-swaps or clears LoRA / `AdapterHook` weights on a resident model without reloading base weights."""
+        hdr: dict[str, Any] = {
+            "op": "swap_adapters",
+            "ckpt_path": str(ckpt_path),
+            "load_if_missing": bool(load_if_missing),
+        }
+        if clear or adapter_hooks is None:
+            hdr["clear_adapter_hooks"] = True
+            hdr["adapter_hooks"] = []
+        else:
+            hdr["adapter_hooks"] = adapter_hooks
+        if device is not None:
+            hdr["device"] = int(device)
+        return self.request(hdr).header
+
     def status(self) -> dict[str, Any]:
         return self.request({"op": "status"}).header
 
@@ -712,7 +757,12 @@ class DinksterDaemonClient:
                 return WireTensor.from_cuda_ipc(name, val, allow_fallback=True)
             return WireTensor.from_array(name, val)
 
-        wire_list: list[WireTensor] = [_wrap("x", x), _wrap("context", context)]
+        wire_list: list[WireTensor] = []
+        if x is not None:
+            wire_list.append(_wrap("x", x))
+        if context is None:
+            raise ValueError("diffusion_sample requires 'context' conditioning tensor")
+        wire_list.append(_wrap("context", context))
         if timesteps is not None:
             if isinstance(timesteps, (list, tuple)):
                 hdr["timesteps"] = [float(t) for t in timesteps]
@@ -757,10 +807,21 @@ class DinksterDaemonClient:
     def diffusion_sample(
         self,
         ckpt_path: str | Path,
-        x: Any,
-        context: Any,
+        x: Any | None = None,
+        context: Any = None,
         sigmas: list[float] | Any | None = None,
         *,
+        shape: list[int] | tuple[int, ...] | None = None,
+        seed: int | None = None,
+        seed_mode: str = "comfy_cpu_torch",
+        add_noise: bool | None = None,
+        batch_inds: list[int] | None = None,
+        secondary_cfg_scale: float | None = None,
+        cfg_rescale: float | None = None,
+        slg: dict[str, Any] | None = None,
+        pag: dict[str, Any] | None = None,
+        stg: dict[str, Any] | None = None,
+        modality_guidance: dict[str, Any] | None = None,
         audio_x: Any | None = None,
         tags: Any | None = None,
         neg_tags: Any | None = None,
@@ -769,6 +830,7 @@ class DinksterDaemonClient:
         neg_context: Any | None = None,
         pooled: Any | None = None,
         neg_pooled: Any | None = None,
+        clip_fea: Any | None = None,
         guidance: float | None = None,
         cfg: float = 1.0,
         sampler: str = "euler",
@@ -805,9 +867,30 @@ class DinksterDaemonClient:
             "ckpt_path": str(ckpt_path),
             "cfg": float(cfg),
             "sampler": sampler,
+            "seed_mode": str(seed_mode),
             "num_gpus": int(num_gpus),
             "mgpu_mode": mgpu_mode,
         }
+        if shape is not None:
+            hdr["shape"] = [int(d) for d in shape]
+        if seed is not None:
+            hdr["seed"] = int(seed)
+        if add_noise is not None:
+            hdr["add_noise"] = bool(add_noise)
+        if batch_inds is not None:
+            hdr["batch_inds"] = [int(i) for i in batch_inds]
+        if secondary_cfg_scale is not None:
+            hdr["secondary_cfg_scale"] = float(secondary_cfg_scale)
+        if cfg_rescale is not None:
+            hdr["cfg_rescale"] = float(cfg_rescale)
+        if slg is not None:
+            hdr["slg"] = slg
+        if pag is not None:
+            hdr["pag"] = pag
+        if stg is not None:
+            hdr["stg"] = stg
+        if modality_guidance is not None:
+            hdr["modality_guidance"] = modality_guidance
         if device is not None:
             hdr["device"] = int(device)
         if device_ordinals is not None:
@@ -850,7 +933,12 @@ class DinksterDaemonClient:
                 return WireTensor.from_cuda_ipc(name, val, allow_fallback=True)
             return WireTensor.from_array(name, val)
 
-        wire_list: list[WireTensor] = [_wrap("x", x), _wrap("context", context)]
+        wire_list: list[WireTensor] = []
+        if x is not None:
+            wire_list.append(_wrap("x", x))
+        if context is None:
+            raise ValueError("diffusion_sample requires 'context' conditioning tensor")
+        wire_list.append(_wrap("context", context))
         if sigmas is not None:
             if isinstance(sigmas, (list, tuple)):
                 hdr["sigmas"] = [float(s) for s in sigmas]
@@ -910,6 +998,8 @@ class DinksterDaemonClient:
             wire_list.append(_wrap("pooled", pooled))
         if neg_pooled is not None:
             wire_list.append(_wrap("neg_pooled", neg_pooled))
+        if clip_fea is not None:
+            wire_list.append(_wrap("clip_fea", clip_fea))
         if control_slots is not None:
             hdr["control_slots"] = self._pack_control_slots(control_slots, _wrap, wire_list)
 
@@ -927,7 +1017,17 @@ class DinksterDaemonClient:
             except Exception:
                 ipc_out_exported = False
 
-        hdr.update(extra_header)
+        for ek, ev in extra_header.items():
+            if ev is None:
+                continue
+            if (
+                isinstance(ev, WireTensor)
+                or hasattr(ev, "__array_interface__")
+                or type(ev).__module__.startswith(("numpy", "torch"))
+            ):
+                wire_list.append(_wrap(ek, ev))
+            else:
+                hdr[ek] = ev
         resp = self.request(hdr, wire_list, on_progress=on_progress)
         if out_tensor is not None and not ipc_out_exported and "output" in resp.tensors:
             out_tensor.copy_(resp.tensors["output"].to_torch())
@@ -939,33 +1039,158 @@ class DinksterDaemonClient:
         kind: str,
         ckpt_path: str | Path,
         latent: Any,
+        *,
+        tiled: bool = False,
+        tile_size: int | None = None,
+        overlap: int | None = None,
+        **extra_header: Any,
     ) -> DaemonResponse:
         wt = latent if isinstance(latent, WireTensor) else WireTensor.from_array("latent", latent, stream="comfy.LATENT")
-        return self.request(
-            {
-                "op": "vae_decode",
-                "kind": kind,
-                "ckpt_path": str(ckpt_path),
-            },
-            [wt],
-        )
+        hdr: dict[str, Any] = {
+            "op": "vae_decode",
+            "kind": kind,
+            "ckpt_path": str(ckpt_path),
+            "tiled": bool(tiled),
+        }
+        if tile_size is not None:
+            hdr["tile_size"] = int(tile_size)
+        if overlap is not None:
+            hdr["overlap"] = int(overlap)
+        hdr.update(extra_header)
+        return self.request(hdr, [wt])
 
     def vae_encode(
         self,
         kind: str,
         ckpt_path: str | Path,
         media: Any,
+        *,
+        tiled: bool = False,
+        tile_size: int | None = None,
+        overlap: int | None = None,
+        **extra_header: Any,
     ) -> DaemonResponse:
-        tname = "video" if kind == "wan_vae" else "image"
+        if kind in ("wan_vae", "ltx_video_vae", "hunyuan_video_vae", "seedvr2_vae"):
+            tname = "video"
+        elif kind in ("ltx_audio_vae", "music_dcae", "ace_v1_vae"):
+            tname = "mel"
+        elif kind in ("oobleck", "oobleck_vae", "ace15_vae", "stable_audio_vae"):
+            tname = "waveform"
+        else:
+            tname = "image"
         wt = media if isinstance(media, WireTensor) else WireTensor.from_array(tname, media, stream="comfy.IMAGE")
-        return self.request(
-            {
-                "op": "vae_encode",
-                "kind": kind,
-                "ckpt_path": str(ckpt_path),
-            },
-            [wt],
-        )
+        hdr: dict[str, Any] = {
+            "op": "vae_encode",
+            "kind": kind,
+            "ckpt_path": str(ckpt_path),
+            "tiled": bool(tiled),
+        }
+        if tile_size is not None:
+            hdr["tile_size"] = int(tile_size)
+        if overlap is not None:
+            hdr["overlap"] = int(overlap)
+        hdr.update(extra_header)
+        return self.request(hdr, [wt])
+
+    def latent_upscale(
+        self,
+        ckpt_path: str | Path,
+        latent: Any,
+        *,
+        vae_ckpt_path: str | Path | None = None,
+    ) -> DaemonResponse:
+        wt = latent if isinstance(latent, WireTensor) else WireTensor.from_array("latent", latent, stream="comfy.LATENT.video")
+        hdr: dict[str, Any] = {
+            "op": "latent_upscale",
+            "ckpt_path": str(ckpt_path),
+        }
+        if vae_ckpt_path is not None:
+            hdr["vae_ckpt_path"] = str(vae_ckpt_path)
+        return self.request(hdr, [wt])
+
+    def pixel_upscale(
+        self,
+        ckpt_path: str | Path,
+        image: Any,
+        *,
+        layout: str | None = None,
+        tiled: bool = False,
+        tile_size: int | None = None,
+        overlap: int | None = None,
+    ) -> DaemonResponse:
+        wt = image if isinstance(image, WireTensor) else WireTensor.from_array("image", image, stream="comfy.IMAGE")
+        hdr: dict[str, Any] = {
+            "op": "pixel_upscale",
+            "ckpt_path": str(ckpt_path),
+            "tiled": bool(tiled),
+        }
+        if layout is not None:
+            hdr["layout"] = str(layout)
+        if tile_size is not None:
+            hdr["tile_size"] = int(tile_size)
+        if overlap is not None:
+            hdr["overlap"] = int(overlap)
+        return self.request(hdr, [wt])
+
+    def seedvr2_restore(
+        self,
+        ckpt_path: str | Path,
+        vae_ckpt_path: str | Path,
+        media: Any,
+        *,
+        scale: float = 2.0,
+        out_height: int | None = None,
+        out_width: int | None = None,
+        steps: int = 1,
+        cfg: float = 1.0,
+        seed: int = 42,
+        seed_mode: str = "comfy_cpu_torch",
+        color_fix: str = "wavelet",
+    ) -> DaemonResponse:
+        wt = media if isinstance(media, WireTensor) else WireTensor.from_array("video", media, stream="comfy.IMAGE")
+        hdr: dict[str, Any] = {
+            "op": "seedvr2_restore",
+            "ckpt_path": str(ckpt_path),
+            "vae_ckpt_path": str(vae_ckpt_path),
+            "scale": float(scale),
+            "steps": int(steps),
+            "cfg": float(cfg),
+            "seed": int(seed),
+            "seed_mode": str(seed_mode),
+            "color_fix": str(color_fix),
+        }
+        if out_height is not None:
+            hdr["out_height"] = int(out_height)
+        if out_width is not None:
+            hdr["out_width"] = int(out_width)
+        return self.request(hdr, [wt])
+
+    def vision_preprocess(
+        self,
+        ckpt_path: str | Path,
+        image: Any,
+        *,
+        target_size: int | None = None,
+        score_threshold: float | None = None,
+        point_prompts: list[list[float]] | None = None,
+        box_prompt: list[float] | None = None,
+        **extra_header: Any,
+    ) -> DaemonResponse:
+        wt = image if isinstance(image, WireTensor) else WireTensor.from_array("image", image, stream="comfy.IMAGE")
+        hdr: dict[str, Any] = {
+            "op": "vision_preprocess",
+            "ckpt_path": str(ckpt_path),
+        }
+        if target_size is not None:
+            hdr["target_size"] = int(target_size)
+        if score_threshold is not None:
+            hdr["score_threshold"] = float(score_threshold)
+        if point_prompts is not None:
+            hdr["point_prompts"] = point_prompts
+        if box_prompt is not None:
+            hdr["box_prompt"] = box_prompt
+        hdr.update(extra_header)
+        return self.request(hdr, [wt])
 
     def pipeline_prompt_to_image(
         self,
