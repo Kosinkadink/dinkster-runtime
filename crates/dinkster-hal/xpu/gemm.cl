@@ -165,3 +165,129 @@ __kernel void gemm_nt_s8_s32(const __global char* A, const __global char* B, __g
         }
     }
 }
+
+// XMX (DPAS) path for BF16 / FP16 inputs with K a multiple of 16, through
+// cl_intel_subgroup_matrix_multiply_accumulate at sub-group size 16. Each sub-group owns a
+// 32 x 32 output tile as 4 x 2 blocks of 8 x 16; per K step of 16, work-item `lane` holds
+// A[m][k0 + lane] for 8 rows (short8) and, for output column n0 + lane, B[n][k0 .. k0 + 15]
+// packed as 8 pairs (int8), the VNNI layout the instruction expects.
+#ifdef cl_intel_subgroup_matrix_multiply_accumulate
+
+inline short8 xmx_load_a(const __global ushort* A, long M, long K, long m0, long k, int lane) {
+    short8 a;
+    for (int r = 0; r < 8; ++r) {
+        long m = m0 + r;
+        ((short*)&a)[r] = (m < M) ? (short)A[m * K + k + lane] : (short)0;
+    }
+    return a;
+}
+
+inline int8 xmx_load_b(const __global ushort* B, long N, long K, long n0, long k, int lane) {
+    long n = n0 + lane;
+    if (n >= N) return (int8)(0);
+    return as_int8(vload8(0, (const __global uint*)(B + n * K + k)));
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(16, 4, 1)))
+__kernel void gemm_nt_xmx(const __global ushort* A, const __global ushort* B, const __global void* bias,
+                          __global void* C, long M, long N, long K, int is_f16, int out_code,
+                          int bias_code, float alpha, float beta) {
+    const int lane = get_sub_group_local_id();
+    const long m0 = ((long)get_group_id(1) * 4 + get_local_id(1)) * 32;
+    const long n0 = (long)get_group_id(0) * 32;
+    if (m0 >= M) return;
+    float8 acc[4][2];
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 2; ++j) acc[i][j] = (float8)(0.0f);
+
+    for (long k = 0; k < K; k += 16) {
+        int8 b0 = xmx_load_b(B, N, K, n0, k, lane);
+        int8 b1 = xmx_load_b(B, N, K, n0 + 16, k, lane);
+        for (int i = 0; i < 4; ++i) {
+            short8 a = xmx_load_a(A, M, K, m0 + 8 * i, k, lane);
+            if (is_f16) {
+                acc[i][0] = intel_sub_group_f16_f16_matrix_mad_k16(a, b0, acc[i][0]);
+                acc[i][1] = intel_sub_group_f16_f16_matrix_mad_k16(a, b1, acc[i][1]);
+            } else {
+                acc[i][0] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b0, acc[i][0]);
+                acc[i][1] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b1, acc[i][1]);
+            }
+        }
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            long n = n0 + 16 * j + lane;
+            if (n >= N) continue;
+            float bv = bias ? load_out(bias, n, bias_code) : 0.0f;
+            for (int r = 0; r < 8; ++r) {
+                long m = m0 + 8 * i + r;
+                if (m >= M) break;
+                long o = m * N + n;
+                float v = alpha * ((float*)&acc[i][j])[r];
+                if (beta != 0.0f) v = fma(beta, load_out(C, o, out_code), v);
+                store_out(C, o, out_code, v + bv);
+            }
+        }
+    }
+}
+
+#ifdef cl_intel_subgroup_2d_block_io
+// Same tile as gemm_nt_xmx, loaded with 2D block reads: one 32-row x 16-column read of A gives
+// the four A operands, and a transposed 32-bit read of 16 weight rows x 8 element pairs gives a
+// B operand already in VNNI order. Requires 64-byte aligned A and B and a row pitch (2 * K
+// bytes) that is a multiple of 64; reads past the matrix edge return zeros.
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(16, 4, 1)))
+__kernel void gemm_nt_xmx_2d(const __global ushort* A, const __global ushort* B, const __global void* bias,
+                             __global void* C, long M, long N, long K, int is_f16, int out_code,
+                             int bias_code, float alpha, float beta) {
+    const int lane = get_sub_group_local_id();
+    const long m0 = ((long)get_group_id(1) * 4 + get_local_id(1)) * 32;
+    const long n0 = (long)get_group_id(0) * 32;
+    if (m0 >= M) return;
+    const int pitch = (int)(K * 2);
+    float8 acc[4][2];
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 2; ++j) acc[i][j] = (float8)(0.0f);
+
+    for (int k = 0; k < (int)K; k += 16) {
+        ushort a_raw[32];
+        uint b_raw[2][8];
+        intel_sub_group_2d_block_read_16b_32r16x1c((__global void*)A, pitch, (int)M, pitch, (int2)(k, (int)m0), a_raw);
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void*)B, pitch, (int)N, pitch, (int2)(k / 2, (int)n0), b_raw[0]);
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void*)B, pitch, (int)N, pitch, (int2)(k / 2, (int)n0 + 16), b_raw[1]);
+        int8 b0 = as_int8(vload8(0, b_raw[0]));
+        int8 b1 = as_int8(vload8(0, b_raw[1]));
+        for (int i = 0; i < 4; ++i) {
+            short8 a = as_short8(vload8(0, a_raw + 8 * i));
+            if (is_f16) {
+                acc[i][0] = intel_sub_group_f16_f16_matrix_mad_k16(a, b0, acc[i][0]);
+                acc[i][1] = intel_sub_group_f16_f16_matrix_mad_k16(a, b1, acc[i][1]);
+            } else {
+                acc[i][0] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b0, acc[i][0]);
+                acc[i][1] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b1, acc[i][1]);
+            }
+        }
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            long n = n0 + 16 * j + lane;
+            if (n >= N) continue;
+            float bv = bias ? load_out(bias, n, bias_code) : 0.0f;
+            for (int r = 0; r < 8; ++r) {
+                long m = m0 + 8 * i + r;
+                if (m >= M) break;
+                long o = m * N + n;
+                float v = alpha * ((float*)&acc[i][j])[r];
+                if (beta != 0.0f) v = fma(beta, load_out(C, o, out_code), v);
+                store_out(C, o, out_code, v + bv);
+            }
+        }
+    }
+}
+#endif
+
+#endif

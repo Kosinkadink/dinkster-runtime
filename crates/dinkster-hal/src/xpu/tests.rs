@@ -396,10 +396,15 @@ fn test_xpu_gemm_matches_f64_reference() {
 
     // BF16 and FP16 with bias and beta = 1: the reference uses the rounded inputs, so only
     // the final output rounding (8 or 11 mantissa bits) separates the two.
-    for (dt, tol) in [
-        (crate::DType::BF16, 1.0 / 128.0),
-        (crate::DType::F16, 1.0 / 1024.0),
+    // K = 45 takes the portable kernel; K = 64 takes the XMX kernel on devices that have it.
+    for (dt, tol, k) in [
+        (crate::DType::BF16, 1.0 / 128.0, k),
+        (crate::DType::F16, 1.0 / 1024.0, k),
+        (crate::DType::BF16, 1.0 / 128.0, 64),
+        (crate::DType::F16, 1.0 / 1024.0, 64),
     ] {
+        let a = signed_values(m * k, 15 + k as u32);
+        let b = signed_values(n * k, 16 + k as u32);
         let enc = |v: &[f32]| -> (Vec<u8>, Vec<f64>) {
             if dt == crate::DType::BF16 {
                 let h: Vec<bf16> = v.iter().map(|&x| bf16::from_f32(x)).collect();
@@ -445,7 +450,7 @@ fn test_xpu_gemm_matches_f64_reference() {
                 }
             })
             .collect();
-        assert_close(&got, &want, tol, tol, &format!("{dt:?}"));
+        assert_close(&got, &want, tol, tol, &format!("{dt:?} k={k}"));
 
         // BF16 inputs accumulated into FP32 output.
         if dt == crate::DType::BF16 {
@@ -465,7 +470,7 @@ fn test_xpu_gemm_matches_f64_reference() {
             };
             let want = gemm_ref(&ar, &br, &cr, None, m, n, k, 2.0, 0.0);
             let got = f64s(&dc32.download_vec::<f32>(0, m * n).unwrap());
-            assert_close(&got, &want, 1e-6, 1e-5, "bf16->f32");
+            assert_close(&got, &want, 1e-6, 1e-5, &format!("bf16->f32 k={k}"));
         }
     }
 

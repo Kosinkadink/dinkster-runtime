@@ -4,7 +4,7 @@
 //! `C[M, N] = alpha * A[M, K] * B[N, K]^T + beta * C + bias[N]`, with the bias in the output
 //! type (FP32 for the BF16 -> FP32 variant) and FP32 (or exact INT32) accumulation.
 
-use super::device::dk_cuda_compute_stream;
+use super::device::{ctx_ref, dk_cuda_compute_stream, ip_has_xmx};
 use super::runtime::{launch, prepare, Arg, Program};
 use crate::RawCudaCtx;
 use std::ffi::c_void;
@@ -55,6 +55,49 @@ unsafe fn gemm_nt(
     let Some(g) = groups(m, n) else {
         return if m == 0 || n == 0 { 0 } else { -1 };
     };
+    // BF16 / FP16 inputs run on the XMX matrix engines when K fills whole 16-deep steps;
+    // each work-group of four sub-groups covers 128 x 32 outputs.
+    let xmx = ctx_ref(ctx).is_some_and(|c| ip_has_xmx(c.ip_version));
+    if xmx
+        && (in_code == 1 || in_code == 2)
+        && k % 16 == 0
+        && scale_a.is_null()
+        && scale_b.is_null()
+    {
+        let gx = (n + 31) / 32;
+        let gy = (m + 127) / 128;
+        // 2D block reads need 64-byte aligned bases and row pitches and 32-bit surface sizes.
+        let block_io = (a as usize | b as usize) % 64 == 0
+            && (k * 2) % 64 == 0
+            && m < 1 << 24
+            && n < 1 << 24
+            && k * 2 < 1 << 24;
+        return launch(
+            dk_cuda_compute_stream(ctx),
+            &GEMM,
+            if block_io {
+                "gemm_nt_xmx_2d"
+            } else {
+                "gemm_nt_xmx"
+            },
+            [gx as u32, gy as u32, 1],
+            [16, 4, 1],
+            &[
+                Arg::Ptr(a),
+                Arg::Ptr(b),
+                Arg::Ptr(bias),
+                Arg::ptr_mut(c),
+                Arg::I64(m),
+                Arg::I64(n),
+                Arg::I64(k),
+                Arg::I32(i32::from(in_code == 1)),
+                Arg::I32(out_code),
+                Arg::I32(out_code),
+                Arg::F32(alpha),
+                Arg::F32(beta),
+            ],
+        );
+    }
     launch(
         dk_cuda_compute_stream(ctx),
         &GEMM,
