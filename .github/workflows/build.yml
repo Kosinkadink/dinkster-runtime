@@ -68,11 +68,11 @@ jobs:
       - name: Build portable manylinux_2_28 binary with CUDA 13 (sm_80..sm_100f, sm_120f)
         env:
           CARGO_BUILD_JOBS: "2"
-          DK_CUDA_COMPILER_LAUNCHER: /work/scripts/cuda-compiler-serial.sh
+          DK_CUDA_COMPILER_LAUNCHER: /work/scripts/cuda-compiler-serial.py
         run: |
           free -h
           df -h
-          chmod +x scripts/build-linux-docker.sh scripts/cuda-compiler-serial.sh
+          chmod +x scripts/build-linux-docker.sh scripts/cuda-compiler-serial.py
           ./scripts/build-linux-docker.sh --arch ${{ matrix.arch }} --cuda 13-2 --fatbin --tests
       - uses: actions/upload-artifact@v4
         with:
@@ -92,6 +92,8 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
       - name: Install CUDA 13.0 minimal toolkit (x64) or verify ARM64 Vulkan/XPU gate
+        env:
+          CARGO_BUILD_JOBS: "2"
         shell: pwsh
         run: |
           if ("${{ matrix.arch }}" -eq "arm64") {
@@ -106,6 +108,16 @@ jobs:
             if ($install.ExitCode -notin @(0, 3010)) { throw "CUDA installation failed ($($install.ExitCode))" }
             $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0"
             if (-not (Test-Path "$cudaRoot\include\crt\host_config.h")) { throw "CUDA CRT headers were not installed" }
+            # MSVC rejects 128-byte-aligned by-value parameters in nvcc host stubs.
+            # CUDA's tensor-map API requires 64-byte alignment; keep host/device declarations identical.
+            $headerPath = "$cudaRoot\include\cuda.h"
+            $header = [System.IO.File]::ReadAllText($headerPath)
+            $maps = [regex]::Matches($header, '(?s)typedef struct CUtensorMap_st \{.*?\} CUtensorMap;')
+            if ($maps.Count -ne 1 -or -not $maps[0].Value.Contains('alignas(128)')) { throw "Unexpected CUDA tensor-map declaration" }
+            $map = $maps[0].Value
+            $header = $header.Replace($map, $map.Replace('alignas(128)', 'alignas(64)').Replace('_Alignas(128)', '_Alignas(64)'))
+            [System.IO.File]::WriteAllText($headerPath, $header)
+            $env:DK_CUDA_COMPILER_LAUNCHER = Join-Path $PWD "scripts\cuda-compiler-serial.cmd"
             git clone --depth 1 --branch v4.2.1 https://github.com/NVIDIA/cutlass.git C:\cutlass
             $env:CUTLASS_INCLUDE_DIR = "C:\cutlass\include"
             ./scripts/build-windows.ps1 -Arch x64 -Backend cuda -Fatbin -RunTests
