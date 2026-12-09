@@ -91,8 +91,48 @@ inline float gguf_row_dot_t(device const uchar* w, device const ushort* x, devic
     return acc;
 }
 
+// Q4_K row dot over the staged input. Lane l owns bytes 4 * (l % 8) .. + 3 of the 32-byte quant
+// group of 64-element chunk l / 8 in every block: their low nibbles are elements
+// 64 * ch + 4 * sub + i and their high nibbles the same elements + 32, so each lane decodes 8
+// weights from 4 bytes and applies its two sub-block scales and mins once per block.
+inline float q4k_row_dot(device const uchar* w, constant GemvParams& p, threadgroup const ushort* sx, int row, int sl) {
+    const int nb = int(p.w.k) / 256;
+    const int ch = sl >> 3;
+    const int qoff = 16 + 32 * ch + 4 * (sl & 7);
+    device const uchar* blk = w + long(row) * nb * 144;
+    threadgroup const ushort* xs = sx + 64 * ch + 4 * (sl & 7);
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b, blk += 144, xs += 256) {
+        float sc0;
+        float m0;
+        float sc1;
+        float m1;
+        k4_scale_min(2 * ch, blk + 4, sc0, m0);
+        k4_scale_min(2 * ch + 1, blk + 4, sc1, m1);
+        float dot_lo = 0.0f;
+        float dot_hi = 0.0f;
+        float sum_lo = 0.0f;
+        float sum_hi = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            const uint q = blk[qoff + i];
+            const float xl = bf16_to_f(xs[i]);
+            const float xh = bf16_to_f(xs[32 + i]);
+            dot_lo = fma(float(q & 0x0fu), xl, dot_lo);
+            dot_hi = fma(float(q >> 4), xh, dot_hi);
+            sum_lo += xl;
+            sum_hi += xh;
+        }
+        acc += half_bytes_to_f(blk) * (sc0 * dot_lo + sc1 * dot_hi) -
+               half_bytes_to_f(blk + 2) * (m0 * sum_lo + m1 * sum_hi);
+    }
+    return acc;
+}
+
 inline float gguf_row_dot(device const uchar* w, device const ushort* x, device const ushort* rms_w,
                           constant GemvParams& p, float rstd, threadgroup const ushort* sx, int row, int sl) {
+    if (p.w.ggml_type == 12u && p.staged != 0) {
+        return q4k_row_dot(w, p, sx, row, sl);
+    }
     switch (p.w.ggml_type) {
     case 8u:
         return gguf_row_dot_t<8u, 32>(w, x, rms_w, p, rstd, sx, row, sl);
