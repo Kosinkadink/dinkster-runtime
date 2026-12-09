@@ -55,7 +55,7 @@ unsafe fn metal_dequant_gguf(
 pub static METAL_KERNEL_DISPATCH: KernelDispatch = KernelDispatch {
     backend_name: "metal",
     tiers: KernelTierSupport {
-        tier1_functional_complete: false,
+        tier1_functional_complete: true,
         tier2_native_lowbit_matrix: false,
         tier3_block_sparse_spark: false,
     },
