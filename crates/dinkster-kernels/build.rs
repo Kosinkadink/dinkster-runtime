@@ -2,6 +2,31 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 
+#[cfg(feature = "metal")]
+#[path = "../dinkster-hal/metal/build_metal.rs"]
+mod build_metal;
+
+/// Builds the Metal kernel library, which exports the kernels' C ABI in place of `cuda/`.
+/// Returns `false` off macOS, where the `metal` feature keeps the CPU stubs.
+#[cfg(feature = "metal")]
+fn build_metal_kernels() -> bool {
+    if !build_metal::target_is_macos() {
+        return false;
+    }
+    let dir = Path::new("metal");
+    let hal_dir = Path::new("../dinkster-hal/metal");
+    println!("cargo:rerun-if-changed=../dinkster-hal/metal/dk_metal.h");
+    let msl = ["common.metal", "pointwise.metal"].map(|f| dir.join(f));
+    let msl_refs: Vec<&Path> = msl.iter().map(PathBuf::as_path).collect();
+    build_metal::embed_msl("dk_kernels_msl.h", &[("DK_MSL_KERNELS", &msl_refs)]);
+    build_metal::compile_objc_static(
+        "dk_kernels_metal",
+        &[&dir.join("metal_kernels.m"), &dir.join("unported.c")],
+        &[dir, hal_dir],
+    );
+    true
+}
+
 fn parse_cuda_ver_dir(name: &str, prefix: &str) -> Option<(u32, u32)> {
     let rest = name.strip_prefix(prefix)?;
     let mut parts = rest.split('.');
@@ -229,6 +254,11 @@ fn main() {
     println!("cargo:rerun-if-env-changed=DK_FORCE_NO_CUDA");
     println!("cargo:rerun-if-env-changed=DK_CUDA_COMPILER_LAUNCHER");
     println!("cargo:rerun-if-env-changed=CMAKE_CUDA_COMPILER_LAUNCHER");
+
+    #[cfg(feature = "metal")]
+    if std::env::var_os("CARGO_FEATURE_CUDA").is_none() && build_metal_kernels() {
+        return;
+    }
 
     if std::env::var_os("CARGO_FEATURE_CUDA").is_none() {
         println!("cargo:rustc-cfg=dk_no_cuda");
