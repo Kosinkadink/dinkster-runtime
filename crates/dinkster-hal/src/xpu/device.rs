@@ -332,62 +332,8 @@ fn wddm_spill_bytes(nonlocal_baseline: usize, raw_nonlocal_usage: u64) -> usize 
 // Streams, events and graphs
 // ---------------------------------------------------------------------------------------------
 
-/// `b"DKXPUSTR"` little-endian; guards against foreign pointers passed as streams.
-pub const STREAM_MAGIC: u64 = 0x5254_5355_5058_4b44;
-
-/// C-layout stream shared with the XPU kernel crate: kernels append their launches to `list`
-/// while holding `lock`. `list` is the in-order immediate command list, or the regular
-/// command list being recorded while the stream captures a graph.
-#[repr(C)]
-pub struct XpuStream {
-    pub magic: u64,
-    pub lock: AtomicU32,
-    pub queue_ordinal: u32,
-    pub context: Handle,
-    pub device: Handle,
-    pub list: AtomicPtr<c_void>,
-    pub immediate: Handle,
-}
-
-unsafe impl Send for XpuStream {}
-unsafe impl Sync for XpuStream {}
-
-struct StreamGuard<'a>(&'a XpuStream);
-
-impl XpuStream {
-    fn lock(&self) -> StreamGuard<'_> {
-        let mut spins = 0u32;
-        while self
-            .lock
-            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            spins += 1;
-            if spins < 64 {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
-        }
-        StreamGuard(self)
-    }
-
-    #[inline]
-    fn current(&self) -> Handle {
-        self.list.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    fn is_capturing(&self) -> bool {
-        self.current() != self.immediate
-    }
-}
-
-impl Drop for StreamGuard<'_> {
-    fn drop(&mut self) {
-        self.0.lock.store(0, Ordering::Release);
-    }
-}
+use super::runtime::stream_ref;
+pub use super::runtime::{XpuStream, STREAM_MAGIC};
 
 /// Owns an `XpuStream` and its immediate command list. Graph executables keep it alive.
 pub(super) struct StreamBox {
@@ -445,13 +391,6 @@ impl Drop for StreamBox {
             }
         }
     }
-}
-
-/// Resolves a stream pointer handed across the seam (`None` for null or foreign pointers).
-#[inline]
-unsafe fn stream_ref<'a>(stream: *mut c_void) -> Option<&'a XpuStream> {
-    let s = (stream as *const XpuStream).as_ref()?;
-    (s.magic == STREAM_MAGIC).then_some(s)
 }
 
 struct XpuEvent {
