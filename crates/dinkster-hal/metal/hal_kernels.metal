@@ -136,7 +136,7 @@ inline float mx_scale(device const uchar* s, uint row, uint kb, uint col_tiles) 
 // Dense GEMM: row-major C[M, N] = alpha * scale * (A[M, K] @ B[N, K]^T) + beta * C (+ bias[N]).
 //
 // 64 x 64 output tile per 128-thread group, four simdgroups of 32 x 32 (4 x 4 fragments of
-// 8 x 8), K step 16. Tiles are staged in threadgroup memory in type TS: the input type itself for
+// 8 x 8), K step 32. Tiles are staged in threadgroup memory in type TS: the input type itself for
 // FP32 and FP16, native `bfloat` for BF16 on Apple9+ (DK_NATIVE_BF16), half for per-tensor FP8,
 // and FP32 for MXFP8, whose block-scaled values the loader computes. M1/M2 lack bfloat simdgroup
 // MMA, so there BF16 stages as half after a per-row power-of-two scale that the epilogue divides
@@ -159,7 +159,7 @@ struct GemmParams {
 
 constant constexpr uint GEMM_BM = 64;
 constant constexpr uint GEMM_BN = 64;
-constant constexpr uint GEMM_BK = 16;
+constant constexpr uint GEMM_BK = 32;
 constant constexpr uint GEMM_THREADS = 128;
 
 // Staging conversions from the device input type to the threadgroup type.
@@ -204,33 +204,33 @@ inline void gemm_row_scales(threadgroup float* rs, device const ushort* X, uint 
     }
 }
 
-// Copies rows [r0, r0 + 64) x columns [k0, k0 + 16) of the [rows, K] matrix X into the
+// Copies rows [r0, r0 + 64) x columns [k0, k0 + 32) of the [rows, K] matrix X into the
 // threadgroup tile T (leading dimension LD), zero-filling outside the matrix. Each thread copies
-// 8 consecutive K elements of one row. ROWSCALE multiplies each row by its `rs` scale.
+// 16 consecutive K elements of one row. ROWSCALE multiplies each row by its `rs` scale.
 template <typename TIn, typename TS, uint LD, bool ROWSCALE>
 inline void gemm_load_tile(threadgroup TS* T, device const TIn* X, uint rows, uint r0, uint k0,
                            constant GemmParams& p, device const uchar* scales,
                            threadgroup const float* rs, uint tid) {
     const uint r = tid >> 1;
-    const uint c0 = (tid & 1u) * 8u;
+    const uint c0 = (tid & 1u) * (GEMM_BK / 2u);
     const uint gr = r0 + r;
     const uint gk = k0 + c0;
     threadgroup TS* dst = T + r * LD + c0;
-    if (gr < rows && gk + 8u <= p.K && p.scale_mode != 2u) {
+    if (gr < rows && gk + GEMM_BK / 2u <= p.K && p.scale_mode != 2u) {
         device const TIn* src = X + ulong(gr) * p.K + gk;
         if (ROWSCALE) {
             const float sc = rs[r];
-            for (uint i = 0; i < 8u; ++i) {
+            for (uint i = 0; i < GEMM_BK / 2u; ++i) {
                 dst[i] = TS(to_f(src[i]) * sc);
             }
         } else {
-            for (uint i = 0; i < 8u; ++i) {
+            for (uint i = 0; i < GEMM_BK / 2u; ++i) {
                 dst[i] = stage(src[i], TS(0));
             }
         }
         return;
     }
-    for (uint i = 0; i < 8u; ++i) {
+    for (uint i = 0; i < GEMM_BK / 2u; ++i) {
         float v = 0.0f;
         if (gr < rows && gk + i < p.K) {
             v = to_f(X[ulong(gr) * p.K + gk + i]);
