@@ -44,15 +44,13 @@ static NSArray<id<MTLDevice>>* dk_devices(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSMutableArray<id<MTLDevice>>* list = [NSMutableArray array];
-        if (@available(macOS 13.0, *)) {
-            id<MTLDevice> def = MTLCreateSystemDefaultDevice();
-            if (def != nil) {
-                [list addObject:def];
-            }
-            for (id<MTLDevice> d in MTLCopyAllDevices()) {
-                if (def == nil || d.registryID != def.registryID) {
-                    [list addObject:d];
-                }
+        id<MTLDevice> def = MTLCreateSystemDefaultDevice();
+        if (def != nil) {
+            [list addObject:def];
+        }
+        for (id<MTLDevice> d in MTLCopyAllDevices()) {
+            if (def == nil || d.registryID != def.registryID) {
+                [list addObject:d];
             }
         }
         devices = [list copy];
@@ -340,15 +338,14 @@ static id<MTLComputePipelineState> dk_pipeline(id<MTLDevice> dev, const char* fu
     id<MTLLibrary> lib = g_libraries[lkey];
     NSError* err = nil;
     if (lib == nil) {
+        // IEEE-conformant math for parity with the CUDA kernels. `fastMathEnabled` is honored on
+        // every macOS version; `@available` checks are avoided because they need compiler-rt,
+        // which the Rust linker does not link.
         MTLCompileOptions* opts = [MTLCompileOptions new];
-        if (@available(macOS 15.0, *)) {
-            opts.mathMode = MTLMathModeSafe;
-        } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            opts.fastMathEnabled = NO;
+        opts.fastMathEnabled = NO;
 #pragma clang diagnostic pop
-        }
         lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:source] options:opts error:&err];
         if (lib == nil) {
             fprintf(stderr, "[dinkster-hal] Metal library compile failed: %s\n",
