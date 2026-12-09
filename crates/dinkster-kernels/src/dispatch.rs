@@ -218,6 +218,23 @@ pub static CUDA_KERNEL_DISPATCH: KernelDispatch = KernelDispatch {
     dequant_gguf_tile: cuda_dequant_gguf,
 };
 
+/// AMD ROCm / HIP kernels: the CUDA reference kernels compiled for HIP (see `rocm/build_hip.rs`)
+/// behind the same entry points, so the table reuses the CUDA wrappers.
+#[cfg(all(feature = "rocm", not(feature = "cuda")))]
+pub static ROCM_KERNEL_DISPATCH: KernelDispatch = KernelDispatch {
+    backend_name: "rocm",
+    tiers: KernelTierSupport {
+        tier1_functional_complete: cfg!(dk_rocm_kernels),
+        tier2_native_lowbit_matrix: false,
+        tier3_block_sparse_spark: false,
+    },
+    set_attention_workspace: cuda_set_ws,
+    flash_attn_bf16_strided: crate::flash_attn_bf16_strided_out_checked,
+    flash_attn_f16_strided: crate::flash_attn_f16_strided_out_checked,
+    dequant_fp8_tile: cuda_dequant_fp8,
+    dequant_gguf_tile: cuda_dequant_gguf,
+};
+
 fn registered_dispatches() -> &'static RwLock<Vec<&'static KernelDispatch>> {
     static REG: OnceLock<RwLock<Vec<&'static KernelDispatch>>> = OnceLock::new();
     REG.get_or_init(|| {
@@ -227,6 +244,8 @@ fn registered_dispatches() -> &'static RwLock<Vec<&'static KernelDispatch>> {
         }
         #[cfg(all(feature = "metal", not(feature = "cuda"), target_os = "macos"))]
         v.push(&crate::metal::METAL_KERNEL_DISPATCH);
+        #[cfg(all(feature = "rocm", not(feature = "cuda")))]
+        v.push(&ROCM_KERNEL_DISPATCH);
         v.push(&CPU_STUB_KERNEL_DISPATCH);
         RwLock::new(v)
     })
