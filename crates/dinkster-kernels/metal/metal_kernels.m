@@ -96,12 +96,13 @@ void dk_set_cutlass_workspace(void* ptr, size_t cap) {
     (void)cap;
 }
 
-// No CUTLASS INT8 configuration exists on Metal, so `has_cutlass_int8()` reports false.
+// One fused INT8 dequant GEMM (`int8_gemm.metal`) serves every shape, so `has_cutlass_int8()`
+// reports true and callers size their scratch for the fused path, as on CUDA.
 int cutlass_int8_selected_config(int64_t m, int64_t n, int64_t k) {
     (void)m;
     (void)n;
     (void)k;
-    return -1;
+    return 0;
 }
 
 // SOL attention needs no planned workspace on Metal: report (stage, total) = (0, 0).

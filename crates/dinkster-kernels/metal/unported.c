@@ -22,8 +22,6 @@ static void dk_unported(const char* name) {
 #define DK_UNPORTED_ERR(name) int name(void) { return -1; }
 #define DK_UNPORTED_ABORT(name) void name(void) { dk_unported(#name); }
 
-DK_UNPORTED_FALSE(launch_cutlass_int8_dequant)
-DK_UNPORTED_FALSE(launch_cutlass_int8_dequant_residual)
 DK_UNPORTED_FALSE(dk_has_cute_fa2)
 DK_UNPORTED_FALSE(dk_fa2_splitkv_decode)
 DK_UNPORTED_FALSE(dk_nvfp4_gemm)
