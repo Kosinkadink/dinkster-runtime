@@ -104,6 +104,15 @@ static void act_geglu(const char* fn, const void* in, void* out, int64_t rows, i
 }
 
 void dk_geglu_bf16(const void* proj_bf16, void* out_bf16, int64_t rows, int dim, void* stream) {
+    // Device pointers are buffer contents addresses, so host alignment is device alignment.
+    const int vec = dim % 8 == 0 && (((uintptr_t)proj_bf16 | (uintptr_t)out_bf16) & 15) == 0 &&
+                    rows * (int64_t)dim / 4 <= UINT32_MAX;
+    if (vec && rows > 0) {
+        ActGegluParams p = {(uint64_t)(rows * (int64_t)dim), dim, 0};
+        const void* ptrs[2] = {proj_bf16, out_bf16};
+        dk_k_linear("dk_geglu_bf16_v8", stream, ptrs, 2, &p, sizeof(p), p.total / 8);
+        return;
+    }
     act_geglu("dk_geglu_bf16", proj_bf16, out_bf16, rows, dim, 0, stream);
 }
 
@@ -245,7 +254,11 @@ void dk_bias_add_residual_bf16(void* y_bf16, const float* bias_f32, const void* 
     }
     ActBiasResidParams p = {(uint64_t)total, cols, resid_scale, bias_f32 != NULL, resid_bf16 != NULL};
     const void* ptrs[3] = {y_bf16, bias_f32, resid_bf16};
-    dk_k_linear("dk_bias_add_residual_bf16", stream, ptrs, 3, &p, sizeof(p), p.total);
+    // Device pointers are buffer contents addresses, so host alignment is device alignment.
+    const int vec = cols % 8 == 0 && (((uintptr_t)y_bf16 | (uintptr_t)bias_f32 | (uintptr_t)resid_bf16) & 15) == 0 &&
+                    total / 8 <= UINT32_MAX;
+    dk_k_linear(vec ? "dk_bias_add_residual_bf16_v8" : "dk_bias_add_residual_bf16", stream, ptrs, 3, &p, sizeof(p),
+                vec ? p.total / 8 : p.total);
 }
 
 // ---------------------------------------------------------------------------------------------
