@@ -45,14 +45,14 @@ bool dk_fa2_fwd(const void* q, int64_t q_stride_b, int64_t q_stride_s, int64_t q
                 int64_t v_stride_s, int64_t v_stride_h, void* out, int64_t o_stride_b, int64_t o_stride_s,
                 int64_t o_stride_h, int b, int sq, int skv, int hq, int hkv, int head_dim, int is_bf16, int is_causal,
                 void* stream) {
-    static const int kDims[] = {32, 64, 96, 128, 160, 192, 256};
-    static const char* const kBf16[] = {"dk_flash_attn_bf16_d32",  "dk_flash_attn_bf16_d64",
-                                        "dk_flash_attn_bf16_d96",  "dk_flash_attn_bf16_d128",
-                                        "dk_flash_attn_bf16_d160", "dk_flash_attn_bf16_d192",
-                                        "dk_flash_attn_bf16_d256"};
-    static const char* const kF16[] = {"dk_flash_attn_f16_d32",  "dk_flash_attn_f16_d64",  "dk_flash_attn_f16_d96",
-                                       "dk_flash_attn_f16_d128", "dk_flash_attn_f16_d160", "dk_flash_attn_f16_d192",
-                                       "dk_flash_attn_f16_d256"};
+    // SD1.5's head sizes 40 and 80 have their own kernels so they do not pad to 64 and 96.
+    static const int kDims[] = {32, 40, 64, 80, 96, 128, 160, 192, 256};
+    static const char* const kBf16[] = {"dk_flash_attn_bf16_d32",  "dk_flash_attn_bf16_d40",  "dk_flash_attn_bf16_d64",
+                                        "dk_flash_attn_bf16_d80",  "dk_flash_attn_bf16_d96",  "dk_flash_attn_bf16_d128",
+                                        "dk_flash_attn_bf16_d160", "dk_flash_attn_bf16_d192", "dk_flash_attn_bf16_d256"};
+    static const char* const kF16[] = {"dk_flash_attn_f16_d32",  "dk_flash_attn_f16_d40",  "dk_flash_attn_f16_d64",
+                                       "dk_flash_attn_f16_d80",  "dk_flash_attn_f16_d96",  "dk_flash_attn_f16_d128",
+                                       "dk_flash_attn_f16_d160", "dk_flash_attn_f16_d192", "dk_flash_attn_f16_d256"};
     if (head_dim <= 0 || head_dim > 256 || b <= 0 || sq <= 0 || skv <= 0 || hq <= 0 || hkv <= 0 || hq % hkv != 0) {
         return false;
     }

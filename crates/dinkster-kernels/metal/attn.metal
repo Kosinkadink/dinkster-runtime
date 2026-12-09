@@ -234,14 +234,18 @@ inline void attn_flash_body(device const ushort* q, device const ushort* k, devi
     }
 
 ATTN_FLASH_KERNEL(dk_flash_attn_bf16_d32, true, 32, 32)
+ATTN_FLASH_KERNEL(dk_flash_attn_bf16_d40, true, 40, 32)
 ATTN_FLASH_KERNEL(dk_flash_attn_bf16_d64, true, 64, 32)
+ATTN_FLASH_KERNEL(dk_flash_attn_bf16_d80, true, 80, 32)
 ATTN_FLASH_KERNEL(dk_flash_attn_bf16_d96, true, 96, 32)
 ATTN_FLASH_KERNEL(dk_flash_attn_bf16_d128, true, 128, 32)
 ATTN_FLASH_KERNEL(dk_flash_attn_bf16_d160, true, 160, 16)
 ATTN_FLASH_KERNEL(dk_flash_attn_bf16_d192, true, 192, 16)
 ATTN_FLASH_KERNEL(dk_flash_attn_bf16_d256, true, 256, 8)
 ATTN_FLASH_KERNEL(dk_flash_attn_f16_d32, false, 32, 32)
+ATTN_FLASH_KERNEL(dk_flash_attn_f16_d40, false, 40, 32)
 ATTN_FLASH_KERNEL(dk_flash_attn_f16_d64, false, 64, 32)
+ATTN_FLASH_KERNEL(dk_flash_attn_f16_d80, false, 80, 32)
 ATTN_FLASH_KERNEL(dk_flash_attn_f16_d96, false, 96, 32)
 ATTN_FLASH_KERNEL(dk_flash_attn_f16_d128, false, 128, 32)
 ATTN_FLASH_KERNEL(dk_flash_attn_f16_d160, false, 160, 16)
