@@ -44,7 +44,7 @@ __device__ __forceinline__ float to_f32<__half>(__half v) {
 }
 
 __device__ __forceinline__ uint32_t pack8_f32_to_e2m1(const float vals[8]) {
-#if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && (__CUDA_ARCH_FAMILY_SPECIFIC__ == 1200)))
     uint32_t out;
     asm volatile(
         "{\n"

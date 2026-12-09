@@ -39,6 +39,11 @@ def _auto_configure_cublaslt_env() -> None:
                         p = base / sub / nm
                         if p.exists():
                             os.environ["DK_CUBLASLT_LIB"] = str(p)
+                            lib_dir = str(p.parent)
+                            env_key = "PATH" if sys.platform == "win32" else "LD_LIBRARY_PATH"
+                            cur = os.environ.get(env_key, "")
+                            if lib_dir not in cur.split(os.pathsep):
+                                os.environ[env_key] = f"{lib_dir}{os.pathsep}{cur}" if cur else lib_dir
                             break
                     if os.environ.get("DK_CUBLASLT_LIB"):
                         break
@@ -786,6 +791,7 @@ class DinksterDaemonClient:
         window_layers: list[dict[str, Any]] | None = None,
         attention_policy: str | None = None,
         attention_options: dict[str, Any] | str | None = None,
+        step_cache: dict[str, Any] | str | bool | None = None,
         request_id: str | None = None,
         stream_progress: bool = False,
         on_progress: Any | None = None,
@@ -834,6 +840,8 @@ class DinksterDaemonClient:
             hdr["attention_policy"] = str(attention_policy)
         if attention_options is not None:
             hdr["attention_options"] = attention_options
+        if step_cache is not None:
+            hdr["step_cache"] = step_cache
 
         def _wrap(name: str, val: Any) -> WireTensor:
             if isinstance(val, WireTensor):

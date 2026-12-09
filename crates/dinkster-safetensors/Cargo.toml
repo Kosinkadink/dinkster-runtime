@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true
-dinkster-hal = { path = "../dinkster-hal" }
+dinkster-hal = { path = "../dinkster-hal", default-features = false }
 half.workspace = true
 memmap2.workspace = true
 rayon.workspace = true

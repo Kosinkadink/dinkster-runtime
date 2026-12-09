@@ -66,7 +66,7 @@ struct DK_SM120_16x32x64_TN_VS_NVFP4 {
         RegTypeSF const& sfa0,
         RegTypeSF const& sfb0
     ) {
-#if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && (__CUDA_ARCH_FAMILY_SPECIFIC__ == 1200)))
         static constexpr uint16_t tidA = 0;
         static constexpr uint16_t bidA = 0;
         static constexpr uint16_t bidB = 0;
@@ -170,7 +170,7 @@ __forceinline__ __device__ float ptx_exp2(float x) {
 CUTLASS_DEVICE void packed_float_to_ue4m3(
     float const& f0, float const& f1, float const& f2, float const& f3, uint32_t& out
 ) {
-#if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && (__CUDA_ARCH_FAMILY_SPECIFIC__ == 1200)))
     asm volatile(
         "{\n"
         ".reg .b16 lo;\n"
@@ -192,7 +192,7 @@ CUTLASS_DEVICE void packed_float_to_e2m1(
     float const& f4, float const& f5, float const& f6, float const& f7,
     uint32_t& out
 ) {
-#if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && (__CUDA_ARCH_FAMILY_SPECIFIC__ == 1200)))
     asm volatile(
         "{\n"
         ".reg .b8 byte0;\n"
@@ -1491,7 +1491,7 @@ sage3_compute_attn_ws_kernel(
     CUTE_GRID_CONSTANT typename CollectiveEpilogueFwd<Ktraits>::Params const epilogue_params,
     CUTE_GRID_CONSTANT typename TileScheduler::Params const scheduler_params
 ) {
-#if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && (__CUDA_ARCH_FAMILY_SPECIFIC__ == 1200)))
     using TileShape_MNK = typename Ktraits::TileShape_MNK;
     using ClusterShape = typename Ktraits::ClusterShape_MNK;
     static constexpr int NumMmaThreads = size(typename Ktraits::TiledMmaQK{});

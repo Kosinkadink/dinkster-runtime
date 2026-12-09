@@ -290,7 +290,7 @@ __global__ void __launch_bounds__(128, 4) nvfp4_gemm_sm120_kernel(
     int64_t K,
     int epilogue_mode
 ) {
-#if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FEAT_SM120_ALL)
+#if defined(__CUDA_ARCH__) && (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && (__CUDA_ARCH_FAMILY_SPECIFIC__ == 1200)))
     __shared__ __align__(16) uint8_t smem_A[2][64][80];
     __shared__ __align__(16) uint8_t smem_B[2][64][80];
     __shared__ __align__(16) uint8_t smem_SFA[2][64][16];

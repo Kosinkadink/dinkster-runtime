@@ -817,13 +817,46 @@ pub fn sample_diffusion_gang_borrowed_f32(
                                 yn,
                                 xn,
                             )?;
+                            let t0 = jw.eval_t_indices.first().copied().unwrap_or(0);
+                            let a0 = jw.secondary_t_indices.first().copied().unwrap_or(0);
+                            r_mod.set_active_window_temporal_offset(t0, a0);
+                            let crop_h3 = |c_in: &DiffusionConditioning| -> Option<DiffusionConditioning> {
+                                if sub_f < shape.f.max(1) {
+                                    if let Some(ref ext) = c_in.h3_ext {
+                                        let mut c_ext = (**ext).clone();
+                                        let pw = dinkster_nn::runtime_ext::PreparedMultimodalWindow {
+                                            video_indices: jw.t_indices.clone(),
+                                            causal_anchor: if jw.t_skip_front > 0 {
+                                                Some(jw.eval_t_indices[0])
+                                            } else {
+                                                None
+                                            },
+                                            eval_video_indices: jw.eval_t_indices.clone(),
+                                            audio_indices: jw.secondary_t_indices.clone(),
+                                            audio_overlap: 0,
+                                        };
+                                        c_ext.h3_cond = crate::minimax_h3::crop_conditioning_for_window(
+                                            &c_ext.h3_cond,
+                                            &pw,
+                                            shape.f.max(1),
+                                            plan_ref.secondary_t_extent,
+                                        );
+                                        let mut cc = c_in.clone();
+                                        cc.h3_ext = Some(Arc::new(c_ext));
+                                        return Some(cc);
+                                    }
+                                }
+                                None
+                            };
+                            let pos_crop = crop_h3(pos_c);
+                            let eff_pos_c = pos_crop.as_ref().unwrap_or(pos_c);
                             let (mut vp, mut vs) = r_mod.eval_dual_velocity_host_f32(
                                 &sub_p,
                                 &sub_s,
                                 sub_shape,
                                 sub_aud_t,
                                 sigma,
-                                pos_c,
+                                eff_pos_c,
                                 tile_off,
                                 full_hw,
                             )?;
@@ -837,13 +870,15 @@ pub fn sample_diffusion_gang_borrowed_f32(
                                             Some(&[0.0f32, 1.0f32]),
                                         )?;
                                     }
+                                    let neg_crop = crop_h3(nc);
+                                    let eff_neg_c = neg_crop.as_ref().unwrap_or(nc);
                                     let (un_p, un_s) = r_mod.eval_dual_velocity_host_f32(
                                         &sub_p,
                                         &sub_s,
                                         sub_shape,
                                         sub_aud_t,
                                         sigma,
-                                        nc,
+                                        eff_neg_c,
                                         tile_off,
                                         full_hw,
                                     )?;
@@ -855,6 +890,7 @@ pub fn sample_diffusion_gang_borrowed_f32(
                                     }
                                 }
                             }
+                            r_mod.set_active_window_temporal_offset(0, 0);
                             outs.push((wi, vp, vs));
                         }
                         Ok(outs)

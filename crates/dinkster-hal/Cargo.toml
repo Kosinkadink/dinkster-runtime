@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["cuda"]
+cuda = []
+rocm = []
+metal = []
+xpu = []
+vulkan = []
+
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true

@@ -6,5 +6,5 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-dinkster-hal = { path = "../dinkster-hal" }
+dinkster-hal = { path = "../dinkster-hal", default-features = false }
 dinkster-nn = { path = "../dinkster-nn" }

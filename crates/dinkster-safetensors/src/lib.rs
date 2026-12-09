@@ -346,6 +346,43 @@ impl SafetensorsFile {
         &self.path
     }
 
+    /// Evicts cold OS page-cache pages backing `self.mmap` (`MADV_DONTNEED` on Unix;
+    /// `VirtualUnlock` working-set trim on Windows). Essential on unified-memory hardware
+    /// (`DGX Spark`, `RTX Spark`, `Apple Silicon`, `Strix Halo`) where keeping both the
+    /// `.safetensors` file cache and GPU VMM weights in the same physical DRAM pool would
+    /// double memory consumption.
+    pub fn evict_os_page_cache(&self) {
+        if self.mmap.is_empty() {
+            return;
+        }
+        #[cfg(unix)]
+        unsafe {
+            let _ = self.mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed);
+        }
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            type FnGetModuleHandleA = unsafe extern "system" fn(*const u8) -> *mut c_void;
+            type FnGetProcAddress = unsafe extern "system" fn(*mut c_void, *const u8) -> *mut c_void;
+            type FnVirtualUnlock = unsafe extern "system" fn(*const c_void, usize) -> i32;
+            extern "system" {
+                fn GetModuleHandleA(lpModuleName: *const u8) -> *mut c_void;
+                fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *mut c_void;
+            }
+            let _ = (GetModuleHandleA as FnGetModuleHandleA, GetProcAddress as FnGetProcAddress);
+            unsafe {
+                let k32 = GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+                if !k32.is_null() {
+                    let sym = GetProcAddress(k32, b"VirtualUnlock\0".as_ptr());
+                    if !sym.is_null() {
+                        let unlock: FnVirtualUnlock = std::mem::transmute(sym);
+                        let _ = unlock(self.mmap.as_ptr() as *const c_void, self.mmap.len());
+                    }
+                }
+            }
+        }
+    }
+
     pub fn contains(&self, name: &str) -> bool {
         self.tensors.contains_key(name)
     }
@@ -1464,6 +1501,14 @@ mod tests {
         check_err("truncated.gguf", &trunc_gguf);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+impl Drop for SafetensorsFile {
+    fn drop(&mut self) {
+        if dinkster_hal::has_integrated_gpu_active() {
+            self.evict_os_page_cache();
+        }
     }
 }
 

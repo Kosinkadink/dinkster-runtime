@@ -271,7 +271,11 @@ impl BlockStreamer {
                     })
                     .collect::<Result<Vec<_>>>()?;
 
-                let registered = pbuf.try_register_cuda();
+                let registered = if backend.memory_telemetry().is_integrated {
+                    false
+                } else {
+                    pbuf.try_register_cuda()
+                };
                 backend.sync_dma()?;
                 let mut spans = Vec::with_capacity(packed_tail.len());
                 for (sp, off_i, wlen) in packed_tail {
@@ -756,7 +760,9 @@ impl BlockStreamer {
         self.offloaded_pinned = None;
         self.offloaded_blobs.clear();
         self.host_slots = None;
-        let _ = pbuf.try_register_cuda();
+        if !self.backend.memory_telemetry().is_integrated {
+            let _ = pbuf.try_register_cuda();
+        }
 
         let dma_stream = self.backend.dma_stream();
         for i in 0..num_res {
@@ -899,6 +905,11 @@ impl BlockStreamer {
         } else {
             None
         };
+        if self.backend.memory_telemetry().is_integrated && new_res == self.num_blocks {
+            // On unified physical RAM (DGX Spark / RTX Spark), drop the host parked mirror once
+            // 100% of blocks are back in VMM so physical LPDDR5x never holds duplicate copies.
+            self.parked_mirror = None;
+        }
         Ok(self.mapped_vmm_bytes())
     }
 

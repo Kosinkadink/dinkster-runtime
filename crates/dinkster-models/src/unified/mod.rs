@@ -932,6 +932,7 @@ pub trait DiffusionModel: ParkableStage + Send + 'static {
     ) -> Result<u64>;
     fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>);
     fn clear_window_plan(&mut self);
+    fn set_active_window_temporal_offset(&mut self, _t_off: usize, _aud_off: usize) {}
 
     fn attach_control_slots(&mut self, _slots: Vec<ControlSlotSpec>) -> Result<usize> {
         Ok(0)
@@ -1055,6 +1056,20 @@ pub trait DiffusionModel: ParkableStage + Send + 'static {
         )?;
         Ok((vp, Vec::new()))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_joint_windows_host_f32(
+        &mut self,
+        _x_primary_f32: &[f32],
+        _x_secondary_f32: &[f32],
+        _full_shape: DiffusionTensorShape,
+        _aud_t: usize,
+        _sigma: f32,
+        _step_idx: usize,
+        _cond: &DiffusionConditioning,
+    ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+        Ok(None)
+    }
 }
 
 struct ReusableHostIo {
@@ -1160,7 +1175,7 @@ pub fn detect_diffusion_family(st: &SafetensorsFile) -> Result<DiffusionFamilyKi
         return Ok(DiffusionFamilyKind::Wan);
     }
 
-    if st.contains("video_patch_proj.weight") && st.contains("final_layer.video_out.weight") {
+    if has_any("video_patch_proj.weight") && has_any("final_layer.video_out.weight") {
         return Ok(DiffusionFamilyKind::MiniMaxH3);
     }
 
@@ -1187,7 +1202,7 @@ pub fn load_any_diffusion_model_from_archive(
     backend: &Arc<CudaBackend>,
     st: &SafetensorsFile,
 ) -> Result<Box<dyn DiffusionModel>> {
-    match detect_diffusion_family(st)? {
+    let res: Result<Box<dyn DiffusionModel>> = match detect_diffusion_family(st)? {
         DiffusionFamilyKind::Flux1 | DiffusionFamilyKind::Flux2 | DiffusionFamilyKind::Chroma => {
             let eng = FluxEngine::from_archive(backend, st)?;
             Ok(Box::new(UnifiedFluxModel::new(Arc::clone(backend), eng)))
@@ -1243,7 +1258,12 @@ pub fn load_any_diffusion_model_from_archive(
             )?;
             Ok(Box::new(UnifiedLtx2Model::new(Arc::clone(backend), eng)))
         }
+    };
+    let model = res?;
+    if backend.memory_telemetry().is_integrated {
+        st.evict_os_page_cache();
     }
+    Ok(model)
 }
 
 pub fn load_any_diffusion_model(
@@ -1384,6 +1404,7 @@ pub fn sample_diffusion_model_dual_f32(
                 model: &'m mut dyn DiffusionModel,
                 batch_size: usize,
                 full_frames: usize,
+                full_aud_t: usize,
                 full_hw: (usize, usize),
                 max_sigma: f32,
                 pos_cond: &'c DiffusionConditioning,
@@ -1399,6 +1420,51 @@ pub fn sample_diffusion_model_dual_f32(
                 fn has_negative_cond(&self) -> bool {
                     self.neg_cond.is_some()
                 }
+                fn forward_joint_windows_override(
+                    &mut self,
+                    x_primary: &[f32],
+                    x_secondary: &[f32],
+                    sigma: f32,
+                    step_idx: usize,
+                    is_negative: bool,
+                ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+                    let cond = if is_negative {
+                        self.neg_cond.unwrap_or(self.pos_cond)
+                    } else {
+                        self.pos_cond
+                    };
+                    let lane_ovr = if self.batch_size == 1 && is_negative {
+                        Some([0.0f32, 1.0f32])
+                    } else {
+                        None
+                    };
+                    if let Some(ref ovr) = lane_ovr {
+                        let _ = self.model.update_hook_step_scales(sigma, self.max_sigma, 2, Some(ovr))?;
+                    } else {
+                        let _ = self.model.update_hook_step_scales(
+                            sigma,
+                            self.max_sigma,
+                            self.batch_size.max(1),
+                            None,
+                        )?;
+                    }
+                    let full_shape = DiffusionTensorShape {
+                        b: self.batch_size,
+                        c: self.model.out_channels(),
+                        f: self.full_frames,
+                        h: self.full_hw.0,
+                        w: self.full_hw.1,
+                    };
+                    self.model.eval_joint_windows_host_f32(
+                        x_primary,
+                        x_secondary,
+                        full_shape,
+                        self.full_aud_t,
+                        sigma,
+                        step_idx,
+                        cond,
+                    )
+                }
                 fn forward_window_velocity(
                     &mut self,
                     x_win_primary: &[f32],
@@ -1407,7 +1473,7 @@ pub fn sample_diffusion_model_dual_f32(
                     _step_idx: usize,
                     is_negative: bool,
                     window: &JointWindow,
-                    _warmup_carry: Option<&dinkster_samplers::SequentialWindowCarry<'_>>,
+                    warmup_carry: Option<&dinkster_samplers::SequentialWindowCarry<'_>>,
                 ) -> Result<(Vec<f32>, Vec<f32>)> {
                     let cond = if is_negative {
                         self.neg_cond.unwrap_or(self.pos_cond)
@@ -1419,8 +1485,11 @@ pub fn sample_diffusion_model_dual_f32(
                     let sub_w = window.w_indices.len().max(1);
                     let sub_aud_t = window.secondary_t_indices.len();
                     let p = self.model.patch_size().max(1);
+                    let t0 = window.eval_t_indices.first().copied().unwrap_or(0);
+                    let a0 = window.secondary_t_indices.first().copied().unwrap_or(0);
                     let y0 = window.h_indices.first().copied().unwrap_or(0);
                     let x0 = window.w_indices.first().copied().unwrap_or(0);
+                    self.model.set_active_window_temporal_offset(t0, a0);
                     let fh = self.full_hw.0.max(1) as f32;
                     let fw = self.full_hw.1.max(1) as f32;
                     let yn = (
@@ -1460,24 +1529,93 @@ pub fn sample_diffusion_model_dual_f32(
                         yn,
                         xn,
                     )?;
-                    // Crop MiniMax-H3 window keyframes/masks when evaluating temporal sub-window:
+                    let mut eff_v_holder: Option<Vec<f32>> = None;
+                    let mut eff_a_holder: Option<Vec<f32>> = None;
+                    // Crop MiniMax-H3 window keyframes/refs/masks (+ sequential warmup carry) when evaluating temporal sub-window:
                     let cropped_cond_holder: Option<DiffusionConditioning> =
                         if let Some(ref ext) = cond.h3_ext {
-                            if sub_f < self.full_frames {
+                            if sub_f < self.full_frames || warmup_carry.is_some() {
                                 let mut c_ext = (**ext).clone();
-                                if let Some(ref dm) = c_ext.h3_cond.denoise_mask {
-                                    let hw_m = c_ext.h3_cond.denoise_mask_h
-                                        * c_ext.h3_cond.denoise_mask_w;
-                                    if hw_m > 0 && dm.len() == self.full_frames * hw_m {
-                                        let mut sub_dm = Vec::with_capacity(sub_f * hw_m);
-                                        for &ti in &window.eval_t_indices {
-                                            let t_cl = ti.min(self.full_frames - 1);
-                                            sub_dm.extend_from_slice(
-                                                &dm[t_cl * hw_m..(t_cl + 1) * hw_m],
-                                            );
+                                if sub_f < self.full_frames {
+                                    let pw = dinkster_nn::runtime_ext::PreparedMultimodalWindow {
+                                        video_indices: window.t_indices.clone(),
+                                        causal_anchor: if window.t_skip_front > 0 {
+                                            Some(window.eval_t_indices[0])
+                                        } else {
+                                            None
+                                        },
+                                        eval_video_indices: window.eval_t_indices.clone(),
+                                        audio_indices: window.secondary_t_indices.clone(),
+                                        audio_overlap: 0,
+                                    };
+                                    c_ext.h3_cond = crate::minimax_h3::crop_conditioning_for_window(
+                                        &c_ext.h3_cond,
+                                        &pw,
+                                        self.full_frames,
+                                        self.full_aud_t,
+                                    );
+                                }
+                                if let Some(carry) = warmup_carry {
+                                    let mut ev = x_win_primary.to_vec();
+                                    let mut ea = x_win_secondary.to_vec();
+                                    let hw = sub_h * sub_w;
+                                    if let Some(pm) = carry.primary_mask_1d {
+                                        for (ti, &m) in pm.iter().enumerate() {
+                                            if m < 0.5 && ti < sub_f {
+                                                for c in 0..24 {
+                                                    let base = (c * sub_f + ti) * hw;
+                                                    for px in 0..hw {
+                                                        ev[base + px] = crate::minimax_h3::VISUAL_COND_TIMESTEP
+                                                            * carry.clean_primary[base + px]
+                                                            + (1.0 - crate::minimax_h3::VISUAL_COND_TIMESTEP)
+                                                                * carry.noise_primary[base + px];
+                                                    }
+                                                }
+                                            }
                                         }
-                                        c_ext.h3_cond.denoise_mask = Some(sub_dm);
+                                        if let Some(ref mut dm) = c_ext.h3_cond.denoise_mask {
+                                            let mhw = c_ext.h3_cond.denoise_mask_h * c_ext.h3_cond.denoise_mask_w;
+                                            for (ti, &m) in pm.iter().enumerate() {
+                                                if ti < sub_f {
+                                                    for px in 0..mhw {
+                                                        dm[ti * mhw + px] *= m;
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            c_ext.h3_cond.denoise_mask = Some(pm.to_vec());
+                                            c_ext.h3_cond.denoise_mask_h = 1;
+                                            c_ext.h3_cond.denoise_mask_w = 1;
+                                        }
                                     }
+                                    if let Some(sm) = carry.secondary_mask_1d {
+                                        for (ti, &m) in sm.iter().enumerate() {
+                                            if m < 0.5 && ti < sub_aud_t {
+                                                for ch in 0..64 {
+                                                    let idx = ch * sub_aud_t + ti;
+                                                    if idx < ea.len() && idx < carry.clean_secondary.len() {
+                                                        ea[idx] = carry.clean_secondary[idx] / crate::minimax_h3::AUDIO_SCALE;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Some(ref mut adm) = c_ext.h3_cond.audio_denoise_mask {
+                                            if adm.len() == 2 * sub_aud_t {
+                                                for (ti, &m) in sm.iter().enumerate() {
+                                                    adm[ti] *= m;
+                                                    adm[sub_aud_t + ti] *= m;
+                                                }
+                                            } else if adm.len() == sub_aud_t {
+                                                for (ti, &m) in sm.iter().enumerate() {
+                                                    adm[ti] *= m;
+                                                }
+                                            }
+                                        } else {
+                                            c_ext.h3_cond.audio_denoise_mask = Some(sm.to_vec());
+                                        }
+                                    }
+                                    eff_v_holder = Some(ev);
+                                    eff_a_holder = Some(ea);
                                 }
                                 let mut cc = cond.clone();
                                 cc.h3_ext = Some(Arc::new(c_ext));
@@ -1489,6 +1627,8 @@ pub fn sample_diffusion_model_dual_f32(
                             None
                         };
                     let eff_cond = cropped_cond_holder.as_ref().unwrap_or(cond);
+                    let eff_vp = eff_v_holder.as_deref().unwrap_or(x_win_primary);
+                    let eff_vs = eff_a_holder.as_deref().unwrap_or(x_win_secondary);
                     let sub_shape = DiffusionTensorShape {
                         b: self.batch_size,
                         c: self.model.out_channels(),
@@ -1496,16 +1636,18 @@ pub fn sample_diffusion_model_dual_f32(
                         h: sub_h,
                         w: sub_w,
                     };
-                    self.model.eval_dual_velocity_host_f32(
-                        x_win_primary,
-                        x_win_secondary,
+                    let res = self.model.eval_dual_velocity_host_f32(
+                        eff_vp,
+                        eff_vs,
                         sub_shape,
                         sub_aud_t,
                         sigma,
                         eff_cond,
                         ((y0 / p) as f32, (x0 / p) as f32),
                         Some(self.full_hw),
-                    )
+                    );
+                    self.model.set_active_window_temporal_offset(0, 0);
+                    res
                 }
             }
 
@@ -1517,6 +1659,7 @@ pub fn sample_diffusion_model_dual_f32(
                 model,
                 batch_size: shape.b,
                 full_frames: shape.f.max(1),
+                full_aud_t: eff_aud_t,
                 full_hw: (shape.h, shape.w),
                 max_sigma,
                 pos_cond,

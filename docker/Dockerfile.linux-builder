@@ -1,0 +1,81 @@
+# Reproducible Linux Builder Image for dinkster-runtime (x86_64 & aarch64 DGX Spark SBSA)
+# - Base: quay.io/pypa/manylinux_2_28_{x86_64,aarch64} (glibc 2.28 portable binaries)
+# - CUDA 13.x minimal toolkit + cuBLASLt + libcuda driver stubs (sm_80..sm_100f, sm_120f)
+# - CUTLASS 4.x headers (TMA Warp-Specialized FMHA & Blackwell block-scaled NVFP4/MXFP8)
+# - Vulkan headers/loader (and optional ROCm HIP SDK via --build-arg WITH_ROCM=1 on x86_64)
+# - Rust stable toolchain + ccache compiler launcher
+
+ARG MANYLINUX_ARCH=x86_64
+FROM quay.io/pypa/manylinux_2_28_${MANYLINUX_ARCH}
+
+ARG MANYLINUX_ARCH=x86_64
+ARG CUDA_MAJOR_MINOR=13-2
+ARG CUTLASS_REF=v4.2.1
+ARG WITH_ROCM=0
+
+RUN set -eux; \
+    dnf install -y epel-release; \
+    dnf install -y \
+        ca-certificates \
+        ccache \
+        curl \
+        findutils \
+        gcc \
+        gcc-c++ \
+        git \
+        make \
+        patchelf \
+         pkgconfig \
+        python3 \
+        tar \
+        vulkan-headers \
+        vulkan-loader-devel \
+        which \
+        xz; \
+    if [ "${MANYLINUX_ARCH}" = "aarch64" ]; then \
+        CUDA_REPO_ARCH="sbsa"; \
+    else \
+        CUDA_REPO_ARCH="x86_64"; \
+    fi; \
+    dnf config-manager --add-repo \
+        "https://developer.download.nvidia.com/compute/cuda/repos/rhel8/${CUDA_REPO_ARCH}/cuda-rhel8.repo"; \
+    dnf install -y \
+        "cuda-minimal-build-${CUDA_MAJOR_MINOR}" \
+        "cuda-driver-devel-${CUDA_MAJOR_MINOR}" \
+        "libcublas-devel-${CUDA_MAJOR_MINOR}" \
+        "cuda-nvtx-${CUDA_MAJOR_MINOR}"; \
+    CUDA_VER_DOT="$(echo "${CUDA_MAJOR_MINOR}" | tr '-' '.')"; \
+    if [ -d "/usr/local/cuda-${CUDA_VER_DOT}" ] && [ ! -e /usr/local/cuda ]; then \
+        ln -s "/usr/local/cuda-${CUDA_VER_DOT}" /usr/local/cuda; \
+    fi; \
+    if [ "${WITH_ROCM}" = "1" ] && [ "${MANYLINUX_ARCH}" = "x86_64" ]; then \
+        printf "[ROCm]\nname=ROCm\nbaseurl=https://repo.radeon.com/rocm/rhel8/latest/main\nenabled=1\ngpgcheck=0\n" \
+            > /etc/yum.repos.d/rocm.repo; \
+        dnf install -y hip-devel hipblaslt-devel rocwmma-devel; \
+    fi; \
+    dnf clean all; \
+    rm -rf /var/cache/dnf
+
+RUN set -eux; \
+    git clone --depth 1 --branch "${CUTLASS_REF}" https://github.com/NVIDIA/cutlass.git /opt/cutlass; \
+    rm -rf /opt/cutlass/.git
+
+ENV RUSTUP_HOME=/opt/rust/rustup \
+    CARGO_HOME=/opt/rust/cargo \
+    CUDA_HOME=/usr/local/cuda \
+    CUDA_PATH=/usr/local/cuda \
+    CUTLASS_INCLUDE_DIR=/opt/cutlass/include \
+    DK_CUDA_COMPILER_LAUNCHER=ccache \
+    CCACHE_DIR=/cache/ccache \
+    CCACHE_COMPRESS=1 \
+    CCACHE_MAXSIZE=10G \
+    PATH=/opt/rust/cargo/bin:/usr/local/cuda/bin:${PATH}
+
+RUN set -eux; \
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+        sh -s -- -y --default-toolchain stable --profile minimal --no-modify-path; \
+    chmod -R a+rX /opt/rust; \
+    mkdir -p /cache/ccache /cache/cargo-registry /cache/cargo-git /work; \
+    chmod -R 0777 /cache
+
+WORKDIR /work

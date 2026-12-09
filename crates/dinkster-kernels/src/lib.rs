@@ -3,6 +3,9 @@
 use anyhow::{bail, Result};
 use std::ffi::c_void;
 
+pub mod dispatch;
+pub use dispatch::*;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputAct {
     None = 0,

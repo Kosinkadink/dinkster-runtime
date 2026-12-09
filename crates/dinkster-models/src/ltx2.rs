@@ -6,20 +6,19 @@
 use anyhow::{Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
-    ck_int8_sdpa_scratch_bytes, ck_int8_sdpa_strided, dk_add_inplace_bf16,
-    dk_apply_head_sigmoid_gate_bf16, dk_cast_f32_to_bf16, dk_layer_norm_bf16,
+    dk_add_inplace_bf16, dk_apply_head_sigmoid_gate_bf16, dk_cast_f32_to_bf16,
+    dk_gated_residual_segmented_bf16, dk_gelu_tanh_bf16, dk_layer_norm_bf16,
     dk_ltx_audio_patchify_to_bf16, dk_ltx_audio_unpatchify_from_bf16,
     dk_rms_adaln_segmented_bf16, dk_rms_norm_bf16, dk_scale_shift_segmented_bf16,
     dk_silu_bf16, dk_strided_rms_split_rope_bf16, dk_transpose_from_bf16,
     dk_transpose_to_bf16, flash_attn_bf16_checked, has_cutlass_int8, EpilogueMode, InputAct,
 };
 use dinkster_nn::{
+    adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc},
     estimate_packed_linear_bytes, exec_linear,
-    orchestrator::{park_vmm_with_mirror, resume_vmm_from_mirror, ParkableStage},
+    orchestrator::{park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage},
     pack_combined_linears, pack_linear, prewarm_linear, prewarm_linear_exec,
-    runtime_ext::{
-        AttentionConfig, ContextWindowConfig, DenseAttentionKind, StepCacheConfig, StepCacheStats,
-    },
+    runtime_ext::{AttentionConfig, ContextWindowConfig, StepCacheConfig, StepCacheStats},
     BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec, SliceBlobWriter,
 };
 use dinkster_safetensors::SafetensorsFile;
@@ -143,22 +142,28 @@ fn build_split_rope_cos_sin(
     (cos_tab, sin_tab)
 }
 
-fn build_video_3d_and_cross_rope(
+fn build_video_3d_and_cross_rope_offset(
     vid_f: usize,
     vid_h: usize,
     vid_w: usize,
     frame_rate: f32,
+    t_frame_off: usize,
+    y_patch_off: usize,
+    x_patch_off: usize,
 ) -> ((Vec<f32>, Vec<f32>), (Vec<f32>, Vec<f32>)) {
     let n_tok = vid_f * vid_h * vid_w;
     let mut frac_3d = Vec::with_capacity(n_tok * 3);
     let mut frac_cross_1d = Vec::with_capacity(n_tok);
-    for f in 0..vid_f {
+    for f_loc in 0..vid_f {
+        let f = t_frame_off + f_loc;
         let t0 = ((f as isize * 8 + 1 - 8).max(0) as f32) / frame_rate;
         let t1 = (((f + 1) as isize * 8 + 1 - 8).max(0) as f32) / frame_rate;
         let t_mid = 0.5 * (t0 + t1);
-        for h in 0..vid_h {
+        for h_loc in 0..vid_h {
+            let h = y_patch_off + h_loc;
             let h_mid = 0.5 * ((h * 32) as f32 + ((h + 1) * 32) as f32);
-            for w in 0..vid_w {
+            for w_loc in 0..vid_w {
+                let w = x_patch_off + w_loc;
                 let w_mid = 0.5 * ((w * 32) as f32 + ((w + 1) * 32) as f32);
                 frac_3d.push(t_mid / 20.0);
                 frac_3d.push(h_mid / 2048.0);
@@ -172,9 +177,23 @@ fn build_video_3d_and_cross_rope(
     (v_pe, v_cross_pe)
 }
 
-fn build_audio_1d_and_cross_rope(aud_t: usize) -> ((Vec<f32>, Vec<f32>), (Vec<f32>, Vec<f32>)) {
+#[cfg(test)]
+fn build_video_3d_and_cross_rope(
+    vid_f: usize,
+    vid_h: usize,
+    vid_w: usize,
+    frame_rate: f32,
+) -> ((Vec<f32>, Vec<f32>), (Vec<f32>, Vec<f32>)) {
+    build_video_3d_and_cross_rope_offset(vid_f, vid_h, vid_w, frame_rate, 0, 0, 0)
+}
+
+fn build_audio_1d_and_cross_rope_offset(
+    aud_t: usize,
+    aud_t_off: usize,
+) -> ((Vec<f32>, Vec<f32>), (Vec<f32>, Vec<f32>)) {
     let mut frac = Vec::with_capacity(aud_t);
-    for t in 0..aud_t {
+    for t_loc in 0..aud_t {
+        let t = aud_t_off + t_loc;
         let s0 = ((t as isize * 4 + 1 - 4).max(0) as f32) * 160.0 / 16000.0;
         let s1 = (((t + 1) as isize * 4 + 1 - 4).max(0) as f32) * 160.0 / 16000.0;
         let mid = 0.5 * (s0 + s1);
@@ -190,6 +209,7 @@ fn build_audio_1d_and_cross_rope(aud_t: usize) -> ((Vec<f32>, Vec<f32>), (Vec<f3
 // ============================================================================
 
 /// `[1, C=128, F, H, W]` -> `[F*H*W, 128]`
+#[cfg(test)]
 fn patchify_ltx_video(vx: &[f32], f: usize, h: usize, w: usize) -> Vec<f32> {
     let fhw = f * h * w;
     let mut out = vec![0.0f32; fhw * LTX2_V_IN_CH];
@@ -203,6 +223,7 @@ fn patchify_ltx_video(vx: &[f32], f: usize, h: usize, w: usize) -> Vec<f32> {
 }
 
 /// `[F*H*W, 128]` -> `[1, C=128, F, H, W]`
+#[cfg(test)]
 fn unpatchify_ltx_video(rows: &[f32], f: usize, h: usize, w: usize) -> Vec<f32> {
     let fhw = f * h * w;
     let mut out = vec![0.0f32; LTX2_V_IN_CH * fhw];
@@ -216,6 +237,7 @@ fn unpatchify_ltx_video(rows: &[f32], f: usize, h: usize, w: usize) -> Vec<f32> 
 }
 
 /// `[1, C=8, T_a, Freq=16]` -> `[T_a, 128]` (`b c t f -> b t (c f)`)
+#[cfg(test)]
 fn patchify_ltx_audio(ax: &[f32], aud_t: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; aud_t * LTX2_A_IN_CH];
     for c in 0..LTX2_A_CH {
@@ -230,6 +252,7 @@ fn patchify_ltx_audio(ax: &[f32], aud_t: usize) -> Vec<f32> {
 }
 
 /// `[T_a, 128]` -> `[1, C=8, T_a, Freq=16]`
+#[cfg(test)]
 fn unpatchify_ltx_audio(rows: &[f32], aud_t: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; LTX2_A_CH * aud_t * LTX2_A_FREQ];
     for t in 0..aud_t {
@@ -273,7 +296,13 @@ fn run_single_connector(
     let frac: Vec<f32> = (0..s_conn).map(|i| (i as f32) / 4096.0).collect();
     let (cos_tab, sin_tab) = build_split_rope_cos_sin(&frac, s_conn, 1, dim);
 
-    let est_cap = if dim == 4096 { 1664 << 20 } else { 512 << 20 };
+    let mut est_cap = 16 << 20;
+    for i in 0..CONN_LAYERS {
+        let bp = format!("{conn_pfx}.transformer_1d_blocks.{i}");
+        est_cap += estimate_self_attn_bytes(st, &format!("{bp}.attn1"))?
+            + estimate_packed_linear_bytes(st, &format!("{bp}.ff.net.0.proj"), DType::BF16)?
+            + estimate_packed_linear_bytes(st, &format!("{bp}.ff.net.2"), DType::BF16)?;
+    }
     let mut b = BlobBuilder::with_capacity(est_cap);
     let mut layers = Vec::with_capacity(CONN_LAYERS);
     for i in 0..CONN_LAYERS {
@@ -413,26 +442,33 @@ fn run_single_connector(
             );
             dinkster_hal::d2d_copy_2d_async(v_contig, dim * 2, qkv_u8.add(2 * dim * 2) as *const c_void, 3 * dim * 2, dim * 2, s_conn, stream)?;
 
-            flash_attn_bf16_checked(
-                q_contig,
-                s_conn * dim,
-                dim,
-                k_contig,
-                s_conn * dim,
-                dim,
-                v_contig,
-                s_conn * dim,
-                dim,
-                ws.ptr_offset(off_attn),
-                1,
-                s_conn,
-                s_conn,
-                heads,
-                heads,
-                d_head,
-                false,
-                stream,
-            )?;
+            {
+                let _exact_attn = dinkster_kernels::AttentionStepGuard::new(
+                    dinkster_kernels::AttentionPrecisionPolicy::AutoExact,
+                    0,
+                    1,
+                );
+                flash_attn_bf16_checked(
+                    q_contig,
+                    s_conn * dim,
+                    dim,
+                    k_contig,
+                    s_conn * dim,
+                    dim,
+                    v_contig,
+                    s_conn * dim,
+                    dim,
+                    ws.ptr_offset(off_attn),
+                    1,
+                    s_conn,
+                    s_conn,
+                    heads,
+                    heads,
+                    d_head,
+                    false,
+                    stream,
+                )?;
+            }
 
             exec_linear(
                 backend,
@@ -993,6 +1029,7 @@ struct Ltx2Workspace {
     cap_v: usize,
     cap_a: usize,
     cap_ctx: usize,
+    max_hook_rank: usize,
     off_vx: usize,
     off_ax: usize,
     off_v_ctx: usize,
@@ -1023,24 +1060,28 @@ struct Ltx2Workspace {
     off_ci32: usize,
     off_act: usize,
     off_io_f32: usize,
+    off_hook_mid: usize,
     total_bytes: usize,
 }
 
 impl Ltx2Workspace {
-    fn plan(cap_v: usize, cap_a: usize, cap_ctx: usize, attn_cfg: &AttentionConfig) -> Self {
+    fn plan(
+        cap_v: usize,
+        cap_a: usize,
+        cap_ctx: usize,
+        max_hook_rank: usize,
+        attn_cfg: &AttentionConfig,
+    ) -> Self {
         let align = |x: usize| (x + 255) & !255;
         let max_tok = cap_v.max(cap_a).max(cap_ctx);
-        let ck_bytes = if attn_cfg.dense == DenseAttentionKind::ComfyKitchenInt8 {
-            ck_int8_sdpa_scratch_bytes(1, 32, max_tok, 32, max_tok, 128)
-        } else {
-            0
-        };
+        let hook_rank = max_hook_rank.max(64);
+        let _ = attn_cfg;
         let cutlass_or_i32 = if has_cutlass_int8() {
             48 << 20
         } else {
             (max_tok * LTX2_V_FF * 4).max(48 << 20)
         };
-        let shared_scratch = cutlass_or_i32.max(ck_bytes);
+        let shared_scratch = cutlass_or_i32;
 
         let off_vx = 0usize;
         let off_ax = align(off_vx + cap_v * LTX2_V_DIM * 2);
@@ -1072,12 +1113,14 @@ impl Ltx2Workspace {
         let off_ci32 = align(off_rsc + max_tok * 4);
         let off_act = align(off_ci32 + shared_scratch);
         let off_io_f32 = align(off_act + max_tok * (3 * LTX2_V_FF + LTX2_V_FF) * 2 + 4096);
-        let total_bytes = align(off_io_f32 + max_tok * LTX2_V_IN_CH * 4 * 2);
+        let off_hook_mid = align(off_io_f32 + max_tok * LTX2_V_IN_CH * 4 * 2);
+        let total_bytes = align(off_hook_mid + max_tok * hook_rank * 2);
 
         Self {
             cap_v,
             cap_a,
             cap_ctx,
+            max_hook_rank: hook_rank,
             off_vx,
             off_ax,
             off_v_ctx,
@@ -1108,6 +1151,7 @@ impl Ltx2Workspace {
             off_ci32,
             off_act,
             off_io_f32,
+            off_hook_mid,
             total_bytes,
         }
     }
@@ -1178,11 +1222,13 @@ pub struct Ltx2AvModel {
     kf_abs_pos_off: Option<usize>,
     specs: Vec<Ltx2BlockSpec>,
     streamer: BlockStreamer,
+    hook_targets: Vec<LayerTargetDesc>,
+    hook_rt: Option<AdapterHookRuntime>,
     ws: VmmAllocation,
     wsl: Ltx2Workspace,
     prewarmed_shapes: Vec<(usize, usize, usize)>,
     warmed_graph_sigs: Vec<u64>,
-    cached_rope_key: Option<(usize, usize, usize, usize, u32)>,
+    cached_rope_key: Option<(usize, usize, usize, usize, u32, usize, usize, usize, usize)>,
     cached_ctx_key: Option<(u64, usize)>,
     ext_in_ev: GpuEvent,
     ext_out_ev: GpuEvent,
@@ -1243,6 +1289,7 @@ impl Ltx2AvModel {
             init_v_tok.max(1024),
             init_a_tok.max(128),
             init_ctx_tok.max(1024),
+            64,
             attn_cfg,
         );
         let ws = VmmAllocation::alloc(backend, wsl.total_bytes)?;
@@ -1273,6 +1320,47 @@ impl Ltx2AvModel {
         )
         .context("Failed to stream-build LTX-2.5 22B AV blocks")?;
 
+        let mut hook_targets = Vec::with_capacity(LTX2_NUM_LAYERS * 26);
+        for bi in 0..LTX2_NUM_LAYERS {
+            let bp = format!("{key_pfx}transformer_blocks.{bi}");
+            let push_self = |v: &mut Vec<LayerTargetDesc>, tag: &str, pfx: &str, dim: usize, heads: usize| {
+                v.push(LayerTargetDesc::fused_siblings(
+                    format!("blk.{bi}.{tag}.qkv"),
+                    vec![
+                        (format!("{pfx}.to_q"), dim),
+                        (format!("{pfx}.to_k"), dim),
+                        (format!("{pfx}.to_v"), dim),
+                    ],
+                    dim,
+                ));
+                v.push(LayerTargetDesc::single(format!("blk.{bi}.{tag}.gate"), format!("{pfx}.to_gate_logits"), dim, heads, false));
+                v.push(LayerTargetDesc::single(format!("blk.{bi}.{tag}.out"), format!("{pfx}.to_out.0"), dim, dim, false));
+            };
+            let push_cross = |v: &mut Vec<LayerTargetDesc>, tag: &str, pfx: &str, q_dim: usize, kv_dim: usize, inner: usize, heads: usize| {
+                v.push(LayerTargetDesc::single(format!("blk.{bi}.{tag}.to_q"), format!("{pfx}.to_q"), q_dim, inner, false));
+                v.push(LayerTargetDesc::fused_siblings(
+                    format!("blk.{bi}.{tag}.to_kv"),
+                    vec![
+                        (format!("{pfx}.to_k"), inner),
+                        (format!("{pfx}.to_v"), inner),
+                    ],
+                    kv_dim,
+                ));
+                v.push(LayerTargetDesc::single(format!("blk.{bi}.{tag}.gate"), format!("{pfx}.to_gate_logits"), q_dim, heads, false));
+                v.push(LayerTargetDesc::single(format!("blk.{bi}.{tag}.out"), format!("{pfx}.to_out.0"), inner, q_dim, false));
+            };
+            push_self(&mut hook_targets, "v_attn1", &format!("{bp}.attn1"), LTX2_V_DIM, LTX2_V_HEADS);
+            push_cross(&mut hook_targets, "v_attn2", &format!("{bp}.attn2"), LTX2_V_DIM, LTX2_V_DIM, LTX2_V_DIM, LTX2_V_HEADS);
+            push_self(&mut hook_targets, "a_attn1", &format!("{bp}.audio_attn1"), LTX2_A_DIM, LTX2_A_HEADS);
+            push_cross(&mut hook_targets, "a_attn2", &format!("{bp}.audio_attn2"), LTX2_A_DIM, LTX2_A_DIM, LTX2_A_DIM, LTX2_A_HEADS);
+            push_cross(&mut hook_targets, "a2v_attn", &format!("{bp}.audio_to_video_attn"), LTX2_V_DIM, LTX2_A_DIM, LTX2_A_DIM, LTX2_A_HEADS);
+            push_cross(&mut hook_targets, "v2a_attn", &format!("{bp}.video_to_audio_attn"), LTX2_A_DIM, LTX2_V_DIM, LTX2_A_DIM, LTX2_A_HEADS);
+            hook_targets.push(LayerTargetDesc::single(format!("blk.{bi}.v_ff0"), format!("{bp}.ff.net.0.proj"), LTX2_V_DIM, LTX2_V_FF, false));
+            hook_targets.push(LayerTargetDesc::single(format!("blk.{bi}.v_ff2"), format!("{bp}.ff.net.2"), LTX2_V_FF, LTX2_V_DIM, false));
+            hook_targets.push(LayerTargetDesc::single(format!("blk.{bi}.a_ff0"), format!("{bp}.audio_ff.net.0.proj"), LTX2_A_DIM, LTX2_A_FF, false));
+            hook_targets.push(LayerTargetDesc::single(format!("blk.{bi}.a_ff2"), format!("{bp}.audio_ff.net.2"), LTX2_A_FF, LTX2_A_DIM, false));
+        }
+
         let ext_in_ev = GpuEvent::new()?;
         let ext_out_ev = GpuEvent::new()?;
 
@@ -1293,6 +1381,8 @@ impl Ltx2AvModel {
             kf_abs_pos_off,
             specs,
             streamer,
+            hook_targets,
+            hook_rt: None,
             ws,
             wsl,
             prewarmed_shapes: Vec::new(),
@@ -1318,7 +1408,65 @@ impl Ltx2AvModel {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.head_gpu.mapped_bytes() + self.streamer.mapped_vmm_bytes() + self.ws.mapped_bytes()
+        let hook_bytes = self
+            .hook_rt
+            .as_ref()
+            .map(|h| h.exact_footprint(0).fixed_resident_bytes)
+            .unwrap_or(0);
+        self.head_gpu.mapped_bytes()
+            + self.streamer.mapped_vmm_bytes()
+            + self.ws.mapped_bytes()
+            + hook_bytes
+    }
+
+    pub fn exact_footprint(&self, scratch_override_bytes: Option<usize>) -> ExactFootprint {
+        let hook_bytes = self
+            .hook_rt
+            .as_ref()
+            .map(|h| h.exact_footprint(0).fixed_resident_bytes)
+            .unwrap_or(0);
+        ExactFootprint::new(
+            "ltx2_av_engine",
+            self.head_gpu.len_bytes() + hook_bytes,
+            scratch_override_bytes.unwrap_or(self.wsl.total_bytes),
+            self.streamer.block_caps_bytes().to_vec(),
+        )
+    }
+
+    pub fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.warmed_graph_sigs.clear();
+        self.cached_ctx_key = None;
+        self.cached_rope_key = None;
+        self.streamer.invalidate_graphs();
+        self.hook_rt = AdapterHookRuntime::compile(&self.backend, hooks, &self.hook_targets)?;
+        Ok(self
+            .hook_rt
+            .as_ref()
+            .map(|h| h.num_matched_sites())
+            .unwrap_or(0))
+    }
+
+    pub fn clear_adapter_hooks(&mut self) {
+        if self.hook_rt.is_some() {
+            self.hook_rt = None;
+            self.warmed_graph_sigs.clear();
+            self.cached_ctx_key = None;
+            self.cached_rope_key = None;
+            self.streamer.invalidate_graphs();
+        }
+    }
+
+    pub fn update_hook_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        let Some(ref mut rt) = self.hook_rt else {
+            return Ok(0);
+        };
+        rt.update_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
     }
 
     pub fn load_seconds(&self) -> f64 {
@@ -1358,10 +1506,16 @@ impl Ltx2AvModel {
     }
 
     fn ensure_capacity(&mut self, v_tok: usize, a_tok: usize, ctx_tok: usize, attn_cfg: &AttentionConfig) -> Result<()> {
+        let req_hook_rank = self
+            .hook_rt
+            .as_ref()
+            .map(|h| h.max_rank_sum())
+            .unwrap_or(64);
         if !self.ws.is_unmapped()
             && v_tok <= self.wsl.cap_v
             && a_tok <= self.wsl.cap_a
             && ctx_tok <= self.wsl.cap_ctx
+            && req_hook_rank <= self.wsl.max_hook_rank
         {
             return Ok(());
         }
@@ -1375,6 +1529,7 @@ impl Ltx2AvModel {
             v_tok.max(self.wsl.cap_v),
             a_tok.max(self.wsl.cap_a),
             ctx_tok.max(self.wsl.cap_ctx),
+            req_hook_rank.max(self.wsl.max_hook_rank).max(256),
             attn_cfg,
         );
         let _ = self.ws.unmap();
@@ -1502,82 +1657,28 @@ impl Ltx2AvModel {
                     (v_tok.max(1), a_tok.max(1), 64),
                     (a_tok.max(1), v_tok.max(1), 64),
                 ];
-                if attn_cfg.dense == DenseAttentionKind::ComfyKitchenInt8 {
-                    for (lq, lk, hd) in attn_shapes {
-                        if lq >= 64 && lk >= 64 {
-                            ck_int8_sdpa_strided(
-                                self.ws.ptr_offset(self.wsl.off_q),
-                                lq * 32 * hd,
-                                32 * hd,
-                                hd,
-                                self.ws.ptr_offset(self.wsl.off_k),
-                                lk * 32 * hd,
-                                32 * hd,
-                                hd,
-                                self.ws.ptr_offset(self.wsl.off_v),
-                                lk * 32 * hd,
-                                32 * hd,
-                                hd,
-                                self.ws.ptr_offset(self.wsl.off_attn_out),
-                                lq * 32 * hd,
-                                32 * hd,
-                                hd,
-                                self.ws.ptr_offset(self.wsl.off_ci32) as *mut u8,
-                                1,
-                                lq,
-                                lk,
-                                32,
-                                32,
-                                hd,
-                                2,
-                                self.backend.compute_stream(),
-                            );
-                        } else {
-                            let _ = flash_attn_bf16_checked(
-                                self.ws.ptr_offset(self.wsl.off_q),
-                                lq * 32 * hd,
-                                32 * hd,
-                                self.ws.ptr_offset(self.wsl.off_k),
-                                lk * 32 * hd,
-                                32 * hd,
-                                self.ws.ptr_offset(self.wsl.off_v),
-                                lk * 32 * hd,
-                                32 * hd,
-                                self.ws.ptr_offset(self.wsl.off_attn_out),
-                                1,
-                                lq,
-                                lk,
-                                32,
-                                32,
-                                hd,
-                                false,
-                                self.backend.compute_stream(),
-                            );
-                        }
-                    }
-                } else {
-                    for (lq, lk, hd) in attn_shapes {
-                        let _ = flash_attn_bf16_checked(
-                            self.ws.ptr_offset(self.wsl.off_q),
-                            lq * 32 * hd,
-                            32 * hd,
-                            self.ws.ptr_offset(self.wsl.off_k),
-                            lk * 32 * hd,
-                            32 * hd,
-                            self.ws.ptr_offset(self.wsl.off_v),
-                            lk * 32 * hd,
-                            32 * hd,
-                            self.ws.ptr_offset(self.wsl.off_attn_out),
-                            1,
-                            lq,
-                            lk,
-                            32,
-                            32,
-                            hd,
-                            false,
-                            self.backend.compute_stream(),
-                        );
-                    }
+                let _ = attn_cfg;
+                for (lq, lk, hd) in attn_shapes {
+                    let _ = flash_attn_bf16_checked(
+                        self.ws.ptr_offset(self.wsl.off_q),
+                        lq * 32 * hd,
+                        32 * hd,
+                        self.ws.ptr_offset(self.wsl.off_k),
+                        lk * 32 * hd,
+                        32 * hd,
+                        self.ws.ptr_offset(self.wsl.off_v),
+                        lk * 32 * hd,
+                        32 * hd,
+                        self.ws.ptr_offset(self.wsl.off_attn_out),
+                        1,
+                        lq,
+                        lk,
+                        32,
+                        32,
+                        hd,
+                        false,
+                        self.backend.compute_stream(),
+                    );
                 }
             }
         }
@@ -1596,6 +1697,8 @@ impl Ltx2AvModel {
             )?;
         }
         self.backend.sync_compute()?;
+        self.cached_ctx_key = None;
+        self.cached_rope_key = None;
         self.prewarmed_shapes.push(key);
         Ok(())
     }
@@ -1607,66 +1710,35 @@ impl Ltx2AvModel {
         v_ptr: *const c_void,
         v_stride_s: usize,
         out_ptr: *mut c_void,
-        scratch_ptr: *mut u8,
+        _scratch_ptr: *mut u8,
         lq: usize,
         lk: usize,
         heads: usize,
         d_head: usize,
-        attn_cfg: &AttentionConfig,
+        _attn_cfg: &AttentionConfig,
         stream: *mut c_void,
     ) -> Result<()> {
         let inner = heads * d_head;
-        if attn_cfg.dense == DenseAttentionKind::ComfyKitchenInt8 && lq >= 64 && lk >= 64 {
-            ck_int8_sdpa_strided(
-                q_ptr,
-                lq * inner,
-                inner,
-                d_head,
-                k_ptr,
-                lk * inner,
-                inner,
-                d_head,
-                v_ptr,
-                lk * v_stride_s,
-                v_stride_s,
-                d_head,
-                out_ptr,
-                lq * inner,
-                inner,
-                d_head,
-                scratch_ptr,
-                1,
-                lq,
-                lk,
-                heads,
-                heads,
-                d_head,
-                2,
-                stream,
-            );
-            Ok(())
-        } else {
-            flash_attn_bf16_checked(
-                q_ptr,
-                lq * inner,
-                inner,
-                k_ptr,
-                lk * inner,
-                inner,
-                v_ptr,
-                lk * v_stride_s,
-                v_stride_s,
-                out_ptr,
-                1,
-                lq,
-                lk,
-                heads,
-                heads,
-                d_head,
-                false,
-                stream,
-            )
-        }
+        flash_attn_bf16_checked(
+            q_ptr,
+            lq * inner,
+            inner,
+            k_ptr,
+            lk * inner,
+            inner,
+            v_ptr,
+            lk * v_stride_s,
+            v_stride_s,
+            out_ptr,
+            1,
+            lq,
+            lk,
+            heads,
+            heads,
+            d_head,
+            false,
+            stream,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1674,6 +1746,8 @@ impl Ltx2AvModel {
         be: &CudaBackend,
         blob_ptr: *const c_void,
         sa: &SelfAttnSpec,
+        hook_rt: Option<&AdapterHookRuntime>,
+        site_base: usize,
         x_norm: *const c_void,
         m_tok: usize,
         heads: usize,
@@ -1682,6 +1756,7 @@ impl Ltx2AvModel {
         sin_ptr: *const f32,
         residual_dst: *mut c_void,
         gate_ada_bf16_ptr: *const u16,
+        gate_ada_f32_ptr: *const f32,
         ws: &VmmAllocation,
         wsl: &Ltx2Workspace,
         attn_cfg: &AttentionConfig,
@@ -1689,6 +1764,8 @@ impl Ltx2AvModel {
         let stream = be.compute_stream();
         let base_u8 = blob_ptr as *const u8;
         let inner = heads * d_head;
+        let hook_mid = ws.ptr_offset(wsl.off_hook_mid);
+        let zero_seg = ws.ptr_offset(wsl.off_zero_seg) as *const i32;
         let scratch = LinearScratch {
             q_act_i8: ws.ptr_offset(wsl.off_qi8) as *mut i8,
             row_scales: ws.ptr_offset(wsl.off_rsc) as *mut f32,
@@ -1713,6 +1790,9 @@ impl Ltx2AvModel {
             ws.ptr_offset(wsl.off_qkv_or_ff),
             &scratch,
         )?;
+        if let Some(rt) = hook_rt {
+            rt.exec_site_idx_bf16(site_base, x_norm, ws.ptr_offset(wsl.off_qkv_or_ff), hook_mid, 1, m_tok, std::ptr::null(), false)?;
+        }
 
         // Fused strided `[m_tok, 3 * inner]` -> full-width `RMSNorm` + `Split-RoPE` -> contiguous `q`, `k` + 1 async 2D copy for `v`.
         let q_ptr = ws.ptr_offset(wsl.off_q);
@@ -1781,25 +1861,63 @@ impl Ltx2AvModel {
             gate_ptr,
             &scratch,
         )?;
+        if let Some(rt) = hook_rt {
+            rt.exec_site_idx_bf16(site_base + 1, x_norm, gate_ptr, hook_mid, 1, m_tok, std::ptr::null(), false)?;
+        }
         dk_apply_head_sigmoid_gate_bf16(attn_out, gate_ptr, m_tok as i64, heads as i32, d_head as i32, stream);
 
-        exec_linear(
-            be,
-            &sa.out,
-            blob_ptr,
-            attn_out,
-            m_tok,
-            DType::BF16,
-            InputAct::None,
-            std::ptr::null(),
-            0.0,
-            EpilogueMode::UniformGateBf16,
-            residual_dst,
-            gate_ada_bf16_ptr as *const f32,
-            std::ptr::null(),
-            residual_dst,
-            &scratch,
-        )
+        let out_hooked = hook_rt.map(|rt| rt.has_active_site_idx(site_base + 2)).unwrap_or(false);
+        if out_hooked {
+            let tmp_out = ws.ptr_offset(wsl.off_qkv_or_ff);
+            exec_linear(
+                be,
+                &sa.out,
+                blob_ptr,
+                attn_out,
+                m_tok,
+                DType::BF16,
+                InputAct::None,
+                std::ptr::null(),
+                0.0,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                tmp_out,
+                &scratch,
+            )?;
+            if let Some(rt) = hook_rt {
+                rt.exec_site_idx_bf16(site_base + 2, attn_out, tmp_out, hook_mid, 1, m_tok, std::ptr::null(), false)?;
+            }
+            dk_gated_residual_segmented_bf16(
+                residual_dst,
+                tmp_out,
+                gate_ada_f32_ptr,
+                zero_seg,
+                m_tok as i64,
+                inner as i64,
+                stream,
+            );
+            Ok(())
+        } else {
+            exec_linear(
+                be,
+                &sa.out,
+                blob_ptr,
+                attn_out,
+                m_tok,
+                DType::BF16,
+                InputAct::None,
+                std::ptr::null(),
+                0.0,
+                EpilogueMode::UniformGateBf16,
+                residual_dst,
+                gate_ada_bf16_ptr as *const f32,
+                std::ptr::null(),
+                residual_dst,
+                &scratch,
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1807,16 +1925,20 @@ impl Ltx2AvModel {
         be: &CudaBackend,
         blob_ptr: *const c_void,
         ca: &CrossAttnSpec,
+        hook_rt: Option<&AdapterHookRuntime>,
+        site_base: usize,
         q_in: *const c_void,
         kv_in: *const c_void,
         lq: usize,
         lk: usize,
         heads: usize,
         d_head: usize,
+        q_dim: usize,
         q_cos_sin: Option<(*const f32, *const f32)>,
         k_cos_sin: Option<(*const f32, *const f32)>,
         residual_dst: *mut c_void,
         gate_ada_bf16_ptr: *const u16,
+        gate_ada_f32_ptr: *const f32,
         ws: &VmmAllocation,
         wsl: &Ltx2Workspace,
         attn_cfg: &AttentionConfig,
@@ -1824,6 +1946,8 @@ impl Ltx2AvModel {
         let stream = be.compute_stream();
         let base_u8 = blob_ptr as *const u8;
         let inner = heads * d_head;
+        let hook_mid = ws.ptr_offset(wsl.off_hook_mid);
+        let zero_seg = ws.ptr_offset(wsl.off_zero_seg) as *const i32;
         let scratch = LinearScratch {
             q_act_i8: ws.ptr_offset(wsl.off_qi8) as *mut i8,
             row_scales: ws.ptr_offset(wsl.off_rsc) as *mut f32,
@@ -1851,6 +1975,9 @@ impl Ltx2AvModel {
             q_ptr,
             &scratch,
         )?;
+        if let Some(rt) = hook_rt {
+            rt.exec_site_idx_bf16(site_base, q_in, q_ptr, hook_mid, 1, lq, std::ptr::null(), false)?;
+        }
         exec_linear(
             be,
             &ca.to_kv,
@@ -1868,6 +1995,9 @@ impl Ltx2AvModel {
             ws.ptr_offset(wsl.off_qkv_or_ff),
             &scratch,
         )?;
+        if let Some(rt) = hook_rt {
+            rt.exec_site_idx_bf16(site_base + 1, kv_in, ws.ptr_offset(wsl.off_qkv_or_ff), hook_mid, 1, lk, std::ptr::null(), false)?;
+        }
 
         let kv_u8 = ws.ptr_offset(wsl.off_qkv_or_ff) as *const u8;
         let (qc, qs) = q_cos_sin.unwrap_or((std::ptr::null(), std::ptr::null()));
@@ -1935,25 +2065,63 @@ impl Ltx2AvModel {
             gate_ptr,
             &scratch,
         )?;
+        if let Some(rt) = hook_rt {
+            rt.exec_site_idx_bf16(site_base + 2, q_in, gate_ptr, hook_mid, 1, lq, std::ptr::null(), false)?;
+        }
         dk_apply_head_sigmoid_gate_bf16(attn_out, gate_ptr, lq as i64, heads as i32, d_head as i32, stream);
 
-        exec_linear(
-            be,
-            &ca.out,
-            blob_ptr,
-            attn_out,
-            lq,
-            DType::BF16,
-            InputAct::None,
-            std::ptr::null(),
-            0.0,
-            EpilogueMode::UniformGateBf16,
-            residual_dst,
-            gate_ada_bf16_ptr as *const f32,
-            std::ptr::null(),
-            residual_dst,
-            &scratch,
-        )
+        let out_hooked = hook_rt.map(|rt| rt.has_active_site_idx(site_base + 3)).unwrap_or(false);
+        if out_hooked {
+            let tmp_out = ws.ptr_offset(wsl.off_qkv_or_ff);
+            exec_linear(
+                be,
+                &ca.out,
+                blob_ptr,
+                attn_out,
+                lq,
+                DType::BF16,
+                InputAct::None,
+                std::ptr::null(),
+                0.0,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                tmp_out,
+                &scratch,
+            )?;
+            if let Some(rt) = hook_rt {
+                rt.exec_site_idx_bf16(site_base + 3, attn_out, tmp_out, hook_mid, 1, lq, std::ptr::null(), false)?;
+            }
+            dk_gated_residual_segmented_bf16(
+                residual_dst,
+                tmp_out,
+                gate_ada_f32_ptr,
+                zero_seg,
+                lq as i64,
+                q_dim as i64,
+                stream,
+            );
+            Ok(())
+        } else {
+            exec_linear(
+                be,
+                &ca.out,
+                blob_ptr,
+                attn_out,
+                lq,
+                DType::BF16,
+                InputAct::None,
+                std::ptr::null(),
+                0.0,
+                EpilogueMode::UniformGateBf16,
+                residual_dst,
+                gate_ada_bf16_ptr as *const f32,
+                std::ptr::null(),
+                residual_dst,
+                &scratch,
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1969,19 +2137,22 @@ impl Ltx2AvModel {
         v_sigma: f32,
         a_sigma: f32,
         fps: f32,
+        win_offsets: (usize, usize, usize, usize),
     ) -> Result<(usize, usize)> {
         let stream = self.backend.compute_stream();
         let a_tok = aud_t;
+        let (t_off, y_off, x_off, a_off) = win_offsets;
 
-        let rope_key = (vid_f, vid_h, vid_w, aud_t, fps.to_bits());
+        let rope_key = (vid_f, vid_h, vid_w, aud_t, fps.to_bits(), t_off, y_off, x_off, a_off);
         if self.cached_rope_key != Some(rope_key) {
-            let ((vc, vs), (vcc, vcs)) = build_video_3d_and_cross_rope(vid_f, vid_h, vid_w, fps);
+            let ((vc, vs), (vcc, vcs)) =
+                build_video_3d_and_cross_rope_offset(vid_f, vid_h, vid_w, fps, t_off, y_off, x_off);
             self.ws.upload_slice(self.wsl.off_v_pe_cos, &vc, stream)?;
             self.ws.upload_slice(self.wsl.off_v_pe_sin, &vs, stream)?;
             self.ws.upload_slice(self.wsl.off_vc_pe_cos, &vcc, stream)?;
             self.ws.upload_slice(self.wsl.off_vc_pe_sin, &vcs, stream)?;
             if a_tok > 0 {
-                let ((ac, as_), (acc, acs)) = build_audio_1d_and_cross_rope(a_tok);
+                let ((ac, as_), (acc, acs)) = build_audio_1d_and_cross_rope_offset(a_tok, a_off);
                 self.ws.upload_slice(self.wsl.off_a_pe_cos, &ac, stream)?;
                 self.ws.upload_slice(self.wsl.off_a_pe_sin, &as_, stream)?;
                 self.ws.upload_slice(self.wsl.off_ac_pe_cos, &acc, stream)?;
@@ -2027,6 +2198,7 @@ impl Ltx2AvModel {
         ctx_tok: usize,
         off_v_fin: usize,
         off_a_fin: usize,
+        has_global_frame0: bool,
         attn_cfg: &AttentionConfig,
     ) -> Result<()> {
         let stream = self.backend.compute_stream();
@@ -2056,16 +2228,18 @@ impl Ltx2AvModel {
                 self.ws.ptr_offset(self.wsl.off_vx),
                 &scratch,
             )?;
-            if let Some(kf_off) = self.kf_abs_pos_off {
-                let kf_ptr = (self.head_gpu.as_ptr() as *const u8).add(kf_off) as *const c_void;
-                let frame0_toks = vid_h * vid_w;
-                for r in 0..frame0_toks {
-                    dk_add_inplace_bf16(
-                        (self.ws.ptr_offset(self.wsl.off_vx) as *mut u8).add(r * LTX2_V_DIM * 2) as *mut c_void,
-                        kf_ptr,
-                        LTX2_V_DIM as i64,
-                        stream,
-                    );
+            if has_global_frame0 {
+                if let Some(kf_off) = self.kf_abs_pos_off {
+                    let kf_ptr = (self.head_gpu.as_ptr() as *const u8).add(kf_off) as *const c_void;
+                    let frame0_toks = vid_h * vid_w;
+                    for r in 0..frame0_toks {
+                        dk_add_inplace_bf16(
+                            (self.ws.ptr_offset(self.wsl.off_vx) as *mut u8).add(r * LTX2_V_DIM * 2) as *mut c_void,
+                            kf_ptr,
+                            LTX2_V_DIM as i64,
+                            stream,
+                        );
+                    }
                 }
             }
             if a_tok > 0 {
@@ -2089,20 +2263,26 @@ impl Ltx2AvModel {
             }
         }
 
-        let raw_sig = ((v_tok as u64) << 32)
-            | ((a_tok as u64) << 16)
-            | (ctx_tok as u64)
-            | ((attn_cfg.dense as u64) << 60);
+        let hook_mask = self
+            .hook_rt
+            .as_ref()
+            .map(|rt| rt.active_hook_bitmask())
+            .unwrap_or(0);
+        let raw_sig = (((v_tok as u64) << 32) | ((a_tok as u64) << 16) | (ctx_tok as u64))
+            ^ hook_mask.wrapping_mul(0x517C_C1B7_2722_0A95);
         let is_warmed = self.warmed_graph_sigs.contains(&raw_sig);
         let graph_sig = if is_warmed { Some(raw_sig) } else { None };
         let specs = &self.specs;
         let ws = &self.ws;
         let wsl = &self.wsl;
+        let hook_rt_ref = self.hook_rt.as_ref();
 
         self.streamer.run_all(graph_sig, |bi, blob_ptr, be| unsafe {
             let sp = &specs[bi];
+            let sb = bi * 26;
             let s_ptr = be.compute_stream();
             let zero_seg = ws.ptr_offset(wsl.off_zero_seg) as *const i32;
+            let hook_mid = ws.ptr_offset(wsl.off_hook_mid);
             let vx_ptr = ws.ptr_offset(wsl.off_vx);
             let ax_ptr = ws.ptr_offset(wsl.off_ax);
             let norm_v = ws.ptr_offset(wsl.off_norm_v);
@@ -2139,6 +2319,8 @@ impl Ltx2AvModel {
                 be,
                 blob_ptr,
                 &sp.v_attn1,
+                hook_rt_ref,
+                sb,
                 norm_v,
                 v_tok,
                 LTX2_V_HEADS,
@@ -2147,6 +2329,7 @@ impl Ltx2AvModel {
                 ws.ptr_offset(wsl.off_v_pe_sin) as *const f32,
                 vx_ptr,
                 v_mods_bf16.add(2 * LTX2_V_DIM),
+                v_mods.add(2 * LTX2_V_DIM),
                 ws,
                 wsl,
                 attn_cfg,
@@ -2179,16 +2362,20 @@ impl Ltx2AvModel {
                 be,
                 blob_ptr,
                 &sp.v_attn2,
+                hook_rt_ref,
+                sb + 3,
                 norm_v,
                 ctx_mod,
                 v_tok,
                 ctx_tok,
                 LTX2_V_HEADS,
                 LTX2_VD_HEAD,
+                LTX2_V_DIM,
                 None,
                 None,
                 vx_ptr,
                 v_mods_bf16.add(8 * LTX2_V_DIM),
+                v_mods.add(8 * LTX2_V_DIM),
                 ws,
                 wsl,
                 attn_cfg,
@@ -2213,6 +2400,8 @@ impl Ltx2AvModel {
                     be,
                     blob_ptr,
                     &sp.a_attn1,
+                    hook_rt_ref,
+                    sb + 7,
                     norm_a,
                     a_tok,
                     LTX2_A_HEADS,
@@ -2221,6 +2410,7 @@ impl Ltx2AvModel {
                     ws.ptr_offset(wsl.off_a_pe_sin) as *const f32,
                     ax_ptr,
                     a_mods_bf16.add(2 * LTX2_A_DIM),
+                    a_mods.add(2 * LTX2_A_DIM),
                     ws,
                     wsl,
                     attn_cfg,
@@ -2253,16 +2443,20 @@ impl Ltx2AvModel {
                     be,
                     blob_ptr,
                     &sp.a_attn2,
+                    hook_rt_ref,
+                    sb + 10,
                     norm_a,
                     ctx_mod,
                     a_tok,
                     ctx_tok,
                     LTX2_A_HEADS,
                     LTX2_AD_HEAD,
+                    LTX2_A_DIM,
                     None,
                     None,
                     ax_ptr,
                     a_mods_bf16.add(8 * LTX2_A_DIM),
+                    a_mods.add(8 * LTX2_A_DIM),
                     ws,
                     wsl,
                     attn_cfg,
@@ -2299,12 +2493,15 @@ impl Ltx2AvModel {
                     be,
                     blob_ptr,
                     &sp.a2v_attn,
+                    hook_rt_ref,
+                    sb + 14,
                     norm_v,
                     norm_a,
                     v_tok,
                     a_tok,
                     LTX2_A_HEADS,
                     LTX2_AD_HEAD,
+                    LTX2_V_DIM,
                     Some((
                         ws.ptr_offset(wsl.off_vc_pe_cos) as *const f32,
                         ws.ptr_offset(wsl.off_vc_pe_sin) as *const f32,
@@ -2315,6 +2512,7 @@ impl Ltx2AvModel {
                     )),
                     vx_ptr,
                     v_mods_bf16.add(15 * LTX2_V_DIM),
+                    v_mods.add(15 * LTX2_V_DIM),
                     ws,
                     wsl,
                     attn_cfg,
@@ -2348,12 +2546,15 @@ impl Ltx2AvModel {
                     be,
                     blob_ptr,
                     &sp.v2a_attn,
+                    hook_rt_ref,
+                    sb + 18,
                     norm_a,
                     norm_v,
                     a_tok,
                     v_tok,
                     LTX2_A_HEADS,
                     LTX2_AD_HEAD,
+                    LTX2_A_DIM,
                     Some((
                         ws.ptr_offset(wsl.off_ac_pe_cos) as *const f32,
                         ws.ptr_offset(wsl.off_ac_pe_sin) as *const f32,
@@ -2364,6 +2565,7 @@ impl Ltx2AvModel {
                     )),
                     ax_ptr,
                     a_mods_bf16.add(15 * LTX2_A_DIM),
+                    a_mods.add(15 * LTX2_A_DIM),
                     ws,
                     wsl,
                     attn_cfg,
@@ -2401,23 +2603,52 @@ impl Ltx2AvModel {
                 ws.ptr_offset(wsl.off_qkv_or_ff),
                 &blk_sc,
             )?;
-            exec_linear(
-                be,
-                &sp.v_ff2,
-                blob_ptr,
-                ws.ptr_offset(wsl.off_qkv_or_ff),
-                v_tok,
-                DType::BF16,
-                InputAct::GeluTanh,
-                std::ptr::null(),
-                0.0,
-                EpilogueMode::UniformGateBf16,
-                vx_ptr,
-                v_mods_bf16.add(5 * LTX2_V_DIM) as *const f32,
-                std::ptr::null(),
-                vx_ptr,
-                &blk_sc,
-            )?;
+            if let Some(rt) = hook_rt_ref {
+                rt.exec_site_idx_bf16(sb + 22, norm_v, ws.ptr_offset(wsl.off_qkv_or_ff), hook_mid, 1, v_tok, std::ptr::null(), false)?;
+            }
+            let v_ff2_hooked = hook_rt_ref.map(|rt| rt.has_active_site_idx(sb + 23)).unwrap_or(false);
+            if v_ff2_hooked {
+                dk_gelu_tanh_bf16(ws.ptr_offset(wsl.off_qkv_or_ff), blk_sc.act_buf, (v_tok * LTX2_V_FF) as i64, s_ptr);
+                exec_linear(
+                    be,
+                    &sp.v_ff2,
+                    blob_ptr,
+                    blk_sc.act_buf,
+                    v_tok,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    0.0,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    norm_v,
+                    &blk_sc,
+                )?;
+                if let Some(rt) = hook_rt_ref {
+                    rt.exec_site_idx_bf16(sb + 23, blk_sc.act_buf, norm_v, hook_mid, 1, v_tok, std::ptr::null(), false)?;
+                }
+                dk_gated_residual_segmented_bf16(vx_ptr, norm_v, v_mods.add(5 * LTX2_V_DIM), zero_seg, v_tok as i64, LTX2_V_DIM as i64, s_ptr);
+            } else {
+                exec_linear(
+                    be,
+                    &sp.v_ff2,
+                    blob_ptr,
+                    ws.ptr_offset(wsl.off_qkv_or_ff),
+                    v_tok,
+                    DType::BF16,
+                    InputAct::GeluTanh,
+                    std::ptr::null(),
+                    0.0,
+                    EpilogueMode::UniformGateBf16,
+                    vx_ptr,
+                    v_mods_bf16.add(5 * LTX2_V_DIM) as *const f32,
+                    std::ptr::null(),
+                    vx_ptr,
+                    &blk_sc,
+                )?;
+            }
 
             // 5. Audio FeedForward
             if a_tok > 0 {
@@ -2451,23 +2682,52 @@ impl Ltx2AvModel {
                     ws.ptr_offset(wsl.off_qkv_or_ff),
                     &blk_sc,
                 )?;
-                exec_linear(
-                    be,
-                    &sp.a_ff2,
-                    blob_ptr,
-                    ws.ptr_offset(wsl.off_qkv_or_ff),
-                    a_tok,
-                    DType::BF16,
-                    InputAct::GeluTanh,
-                    std::ptr::null(),
-                    0.0,
-                    EpilogueMode::UniformGateBf16,
-                    ax_ptr,
-                    a_mods_bf16.add(5 * LTX2_A_DIM) as *const f32,
-                    std::ptr::null(),
-                    ax_ptr,
-                    &blk_sc,
-                )?;
+                if let Some(rt) = hook_rt_ref {
+                    rt.exec_site_idx_bf16(sb + 24, norm_a, ws.ptr_offset(wsl.off_qkv_or_ff), hook_mid, 1, a_tok, std::ptr::null(), false)?;
+                }
+                let a_ff2_hooked = hook_rt_ref.map(|rt| rt.has_active_site_idx(sb + 25)).unwrap_or(false);
+                if a_ff2_hooked {
+                    dk_gelu_tanh_bf16(ws.ptr_offset(wsl.off_qkv_or_ff), blk_sc.act_buf, (a_tok * LTX2_A_FF) as i64, s_ptr);
+                    exec_linear(
+                        be,
+                        &sp.a_ff2,
+                        blob_ptr,
+                        blk_sc.act_buf,
+                        a_tok,
+                        DType::BF16,
+                        InputAct::None,
+                        std::ptr::null(),
+                        0.0,
+                        EpilogueMode::None,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        norm_a,
+                        &blk_sc,
+                    )?;
+                    if let Some(rt) = hook_rt_ref {
+                        rt.exec_site_idx_bf16(sb + 25, blk_sc.act_buf, norm_a, hook_mid, 1, a_tok, std::ptr::null(), false)?;
+                    }
+                    dk_gated_residual_segmented_bf16(ax_ptr, norm_a, a_mods.add(5 * LTX2_A_DIM), zero_seg, a_tok as i64, LTX2_A_DIM as i64, s_ptr);
+                } else {
+                    exec_linear(
+                        be,
+                        &sp.a_ff2,
+                        blob_ptr,
+                        ws.ptr_offset(wsl.off_qkv_or_ff),
+                        a_tok,
+                        DType::BF16,
+                        InputAct::GeluTanh,
+                        std::ptr::null(),
+                        0.0,
+                        EpilogueMode::UniformGateBf16,
+                        ax_ptr,
+                        a_mods_bf16.add(5 * LTX2_A_DIM) as *const f32,
+                        std::ptr::null(),
+                        ax_ptr,
+                        &blk_sc,
+                    )?;
+                }
             }
 
             Ok(())
@@ -2588,6 +2848,7 @@ impl Ltx2AvModel {
         attn_cfg: &AttentionConfig,
         caller_stream: *mut c_void,
     ) -> Result<()> {
+        let _legacy_attn_guard = attn_cfg.install_fallback_guard_if_unset();
         let v_tok = vid_f * vid_h * vid_w;
         let a_tok = aud_t;
         let fps = if frame_rate > 0.0 { frame_rate } else { 25.0 };
@@ -2602,7 +2863,7 @@ impl Ltx2AvModel {
         }
 
         let (off_v_fin, off_a_fin) = self.prepare_step_tables(
-            v_ctx_bf16, a_ctx_bf16, ctx_tok, vid_f, vid_h, vid_w, aud_t, v_sigma, a_sigma, fps,
+            v_ctx_bf16, a_ctx_bf16, ctx_tok, vid_f, vid_h, vid_w, aud_t, v_sigma, a_sigma, fps, (0, 0, 0, 0),
         )?;
 
         dk_transpose_to_bf16(
@@ -2623,7 +2884,7 @@ impl Ltx2AvModel {
             );
         }
 
-        self.run_core_from_patched_act(v_tok, vid_h, vid_w, a_tok, ctx_tok, off_v_fin, off_a_fin, attn_cfg)?;
+        self.run_core_from_patched_act(v_tok, vid_h, vid_w, a_tok, ctx_tok, off_v_fin, off_a_fin, true, attn_cfg)?;
 
         dk_transpose_from_bf16(
             self.ws.ptr_offset(self.wsl.off_act),
@@ -2671,6 +2932,43 @@ impl Ltx2AvModel {
         frame_rate: f32,
         attn_cfg: &AttentionConfig,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.forward_velocity_windowed(
+            v_ctx_bf16,
+            a_ctx_bf16,
+            ctx_tok,
+            vx_f32,
+            ax_f32,
+            vid_f,
+            vid_h,
+            vid_w,
+            aud_t,
+            v_sigma,
+            a_sigma,
+            frame_rate,
+            (0, 0, 0, 0),
+            attn_cfg,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_velocity_windowed(
+        &mut self,
+        v_ctx_bf16: &[u8],
+        a_ctx_bf16: &[u8],
+        ctx_tok: usize,
+        vx_f32: &[f32],
+        ax_f32: &[f32],
+        vid_f: usize,
+        vid_h: usize,
+        vid_w: usize,
+        aud_t: usize,
+        v_sigma: f32,
+        a_sigma: f32,
+        frame_rate: f32,
+        win_offsets: (usize, usize, usize, usize),
+        attn_cfg: &AttentionConfig,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let _legacy_attn_guard = attn_cfg.install_fallback_guard_if_unset();
         let v_tok = vid_f * vid_h * vid_w;
         let a_tok = aud_t;
         let fps = if frame_rate > 0.0 { frame_rate } else { 25.0 };
@@ -2680,7 +2978,7 @@ impl Ltx2AvModel {
 
         let stream = self.backend.compute_stream();
         let (off_v_fin, off_a_fin) = self.prepare_step_tables(
-            v_ctx_bf16, a_ctx_bf16, ctx_tok, vid_f, vid_h, vid_w, aud_t, v_sigma, a_sigma, fps,
+            v_ctx_bf16, a_ctx_bf16, ctx_tok, vid_f, vid_h, vid_w, aud_t, v_sigma, a_sigma, fps, win_offsets,
         )?;
 
         self.ws.upload_slice(self.wsl.off_io_f32, vx_f32, stream)?;
@@ -2707,7 +3005,8 @@ impl Ltx2AvModel {
             }
         }
 
-        self.run_core_from_patched_act(v_tok, vid_h, vid_w, a_tok, ctx_tok, off_v_fin, off_a_fin, attn_cfg)?;
+        let has_frame0 = win_offsets.0 == 0;
+        self.run_core_from_patched_act(v_tok, vid_h, vid_w, a_tok, ctx_tok, off_v_fin, off_a_fin, has_frame0, attn_cfg)?;
 
         unsafe {
             dk_transpose_from_bf16(
@@ -2735,7 +3034,6 @@ impl Ltx2AvModel {
         } else {
             Vec::new()
         };
-        let _ = (patchify_ltx_video, unpatchify_ltx_video, patchify_ltx_audio, unpatchify_ltx_audio);
         Ok((vel_v, vel_a))
     }
 
@@ -2775,9 +3073,14 @@ impl Ltx2AvModel {
             secondary_spatial_per_t: LTX2_A_FREQ,
             aud_t,
         };
+        let legacy_attn_opts = options.attn.to_attention_options();
         let guider = CFGGuider {
             cfg_scale: 1.0,
             sampler: SamplerKind::Euler,
+            attention_policy: legacy_attn_opts
+                .map(|o| o.policy)
+                .unwrap_or(dinkster_kernels::AttentionPrecisionPolicy::AutoExact),
+            attention_options: legacy_attn_opts,
             secondary_mapping: SecondaryStreamMapping::Identity,
             step_cache: options.step_cache.clone(),
             cache_shift_hint: 2.05,

@@ -227,6 +227,58 @@ impl Default for AttentionConfig {
     }
 }
 
+impl AttentionConfig {
+    /// Translates legacy `AttentionConfig` (`ComfyKitchenInt8` / `SolSparseConfig`) into universal
+    /// per-workflow `AttentionOptions` whenever non-default settings were requested.
+    pub fn to_attention_options(&self) -> Option<dinkster_kernels::AttentionOptions> {
+        let base_pol = match self.dense {
+            DenseAttentionKind::FlashBf16 => dinkster_kernels::AttentionPrecisionPolicy::AutoExact,
+            DenseAttentionKind::ComfyKitchenInt8 => dinkster_kernels::AttentionPrecisionPolicy::CkInt8,
+        };
+        if let Some(ref sol) = self.sol_sparse {
+            let mut opts = dinkster_kernels::AttentionOptions::from_policy(
+                dinkster_kernels::AttentionPrecisionPolicy::SolSparse,
+            );
+            opts.fallback_policy = base_pol;
+            opts.start_permille = (sol.start_percent.clamp(0.0, 1.0) * 1000.0).round() as u16;
+            opts.end_permille = (sol.end_percent.clamp(0.0, 1.0) * 1000.0).round() as u16;
+            opts.topk_permille = if sol.topk_ratio > 0.0 {
+                (sol.topk_ratio.clamp(0.0, 1.0) * 1000.0).round() as u16
+            } else {
+                0
+            };
+            opts.tau_milli = (sol.tau.max(0.0) * 1000.0).round() as u16;
+            opts.min_tokens = sol.min_tokens as u32;
+            let mut mask = 0u64;
+            for &bi in &sol.dense_blocks {
+                if bi < 64 {
+                    mask |= 1u64 << bi;
+                }
+            }
+            opts.dense_blocks_mask = mask;
+            opts.spark_reblock = false;
+            opts.spark_reweight = sol.tail_mode != 0;
+            Some(opts)
+        } else if base_pol != dinkster_kernels::AttentionPrecisionPolicy::AutoExact {
+            Some(dinkster_kernels::AttentionOptions::from_policy(base_pol))
+        } else {
+            None
+        }
+    }
+
+    /// Installs a thread-local `AttentionStepGuard` for direct CLI/FFI callers that pass a non-default
+    /// `AttentionConfig` when no universal workflow `AttentionStepGuard` is already active on the thread.
+    pub fn install_fallback_guard_if_unset(&self) -> Option<dinkster_kernels::AttentionStepGuard> {
+        if dinkster_kernels::current_attention_step_context().options
+            != dinkster_kernels::AttentionOptions::default()
+        {
+            return None;
+        }
+        self.to_attention_options()
+            .map(|opts| dinkster_kernels::AttentionStepGuard::with_options(opts, 0, 1))
+    }
+}
+
 /// Time-SNR shift helper matching `dinkster_inference.model_sampling.time_snr_shift`.
 #[inline]
 pub fn percent_to_sigma_shifted(shift: f64, percent: f64) -> f32 {
@@ -310,8 +362,34 @@ pub struct StepCacheRuntime {
 
 impl StepCacheRuntime {
     pub fn new(cfg: StepCacheConfig, model_shift: f64, total_steps: usize) -> Self {
-        let start_t = percent_to_sigma_shifted(model_shift, cfg.start_percent);
-        let end_t = percent_to_sigma_shifted(model_shift, cfg.end_percent);
+        Self::new_with_sigmas(cfg, model_shift, total_steps, &[])
+    }
+
+    pub fn new_with_sigmas(
+        cfg: StepCacheConfig,
+        model_shift: f64,
+        total_steps: usize,
+        sigmas: &[f32],
+    ) -> Self {
+        let sigma0 = sigmas.first().copied().unwrap_or(1.0);
+        let (start_t, end_t) = if sigma0 > 1.001 && sigmas.len() >= 2 {
+            // Non-[0,1] schedules (e.g. SD1.5 / SDXL EDM sigmas 14.6146 -> 0.0):
+            // interpolate directly along the active `sigmas` trajectory.
+            let n = (sigmas.len() - 1) as f64;
+            let interp = |pct: f64| -> f32 {
+                let pos = (pct.clamp(0.0, 1.0) * n).clamp(0.0, n);
+                let i0 = (pos.floor() as usize).min(sigmas.len() - 1);
+                let i1 = (i0 + 1).min(sigmas.len() - 1);
+                let frac = (pos - i0 as f64) as f32;
+                sigmas[i0] + frac * (sigmas[i1] - sigmas[i0])
+            };
+            (interp(cfg.start_percent), interp(cfg.end_percent))
+        } else {
+            (
+                percent_to_sigma_shifted(model_shift, cfg.start_percent),
+                percent_to_sigma_shifted(model_shift, cfg.end_percent),
+            )
+        };
         Self {
             cfg,
             start_t,

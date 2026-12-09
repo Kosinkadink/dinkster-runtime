@@ -14,6 +14,16 @@ use std::sync::{Arc, Mutex, Weak};
 
 pub const CANCELLED_ERROR_MARKER: &str = "DK_REQUEST_CANCELLED";
 
+static HAS_INTEGRATED_GPU_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` when at least one active unified-memory / integrated GPU (`DGX Spark`, `RTX Spark`,
+/// `Jetson`, APU, or `DK_EVICT_MMAP_ON_DROP=1`) has been initialized in this process.
+#[inline]
+pub fn has_integrated_gpu_active() -> bool {
+    HAS_INTEGRATED_GPU_ACTIVE.load(Ordering::Relaxed)
+        || std::env::var("DK_EVICT_MMAP_ON_DROP").as_deref() == Ok("1")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestCancelledError;
 
@@ -37,8 +47,12 @@ pub enum BackendKind {
     Rocm,
     Xpu,
     Metal,
+    Vulkan,
     Cpu,
 }
+
+pub mod traits;
+pub use traits::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DType {
@@ -339,6 +353,7 @@ extern "C" {
 }
 
 #[cfg(dk_no_cuda)]
+#[allow(dead_code)]
 mod cpu_stubs {
     use super::RawCudaCtx;
     use std::alloc::{alloc_zeroed, dealloc, Layout};
@@ -412,10 +427,84 @@ mod cpu_stubs {
         if !pq.is_null() { *pq = 0; }
     }
     pub unsafe fn dk_host_ram_info(tb: *mut usize, ab: *mut usize, pu: *mut usize, pq: *mut usize) {
-        if !tb.is_null() { *tb = 0; }
-        if !ab.is_null() { *ab = 0; }
+        let (mut total_b, mut avail_b): (usize, usize) = (0, 0);
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
+                for line in txt.lines() {
+                    if let Some(rest) = line.strip_prefix("MemTotal:") {
+                        if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
+                            total_b = kb.saturating_mul(1024);
+                        }
+                    } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                        if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
+                            avail_b = kb.saturating_mul(1024);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            extern "C" {
+                fn sysctlbyname(
+                    name: *const u8,
+                    oldp: *mut c_void,
+                    oldlenp: *mut usize,
+                    newp: *const c_void,
+                    newlen: usize,
+                ) -> i32;
+            }
+            let mut memsize: u64 = 0;
+            let mut len = std::mem::size_of::<u64>();
+            if sysctlbyname(
+                b"hw.memsize\0".as_ptr(),
+                (&mut memsize as *mut u64) as *mut c_void,
+                &mut len,
+                std::ptr::null(),
+                0,
+            ) == 0
+                && memsize > 0
+            {
+                total_b = memsize as usize;
+                avail_b = (total_b / 4) * 3;
+            }
+        }
+        #[cfg(windows)]
+        {
+            #[repr(C)]
+            struct MemoryStatusEx {
+                dw_length: u32,
+                dw_memory_load: u32,
+                ull_total_phys: u64,
+                ull_avail_phys: u64,
+                ull_total_page_file: u64,
+                ull_avail_page_file: u64,
+                ull_total_virtual: u64,
+                ull_avail_virtual: u64,
+                ull_avail_extended_virtual: u64,
+            }
+            extern "system" {
+                fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> i32;
+            }
+            let mut ms = std::mem::zeroed::<MemoryStatusEx>();
+            ms.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+            if GlobalMemoryStatusEx(&mut ms) != 0 {
+                total_b = ms.ull_total_phys as usize;
+                avail_b = ms.ull_avail_phys as usize;
+            }
+        }
+        if total_b == 0 {
+            total_b = 16usize << 30;
+            avail_b = 12usize << 30;
+        } else if avail_b == 0 {
+            avail_b = total_b / 2;
+        }
+        let quota_b = ((total_b / 4) * 3).max(128usize << 20);
+        if !tb.is_null() { *tb = total_b; }
+        if !ab.is_null() { *ab = avail_b; }
         if !pu.is_null() { *pu = 0; }
-        if !pq.is_null() { *pq = 0; }
+        if !pq.is_null() { *pq = quota_b; }
     }
     pub unsafe fn dk_cuda_set_budget_bytes(_ctx: *mut RawCudaCtx, _new_budget: usize) {}
     pub unsafe fn dk_cuda_allocated_bytes(_ctx: *mut RawCudaCtx) -> usize { 0 }
@@ -621,11 +710,15 @@ impl CudaBackend {
                 "dk_cuda_init_device failed with code {rc} (device={device_ordinal}, budget={vram_budget_bytes} bytes)"
             );
         }
-        Ok(Arc::new(Self {
+        let be = Arc::new(Self {
             raw: unsafe { NonNull::new_unchecked(raw) },
             capturing_graph: AtomicBool::new(false),
             cancel_tripped: AtomicBool::new(false),
-        }))
+        });
+        if be.memory_telemetry().is_integrated {
+            HAS_INTEGRATED_GPU_ACTIVE.store(true, Ordering::Relaxed);
+        }
+        Ok(be)
     }
 
     #[inline]
@@ -792,7 +885,8 @@ impl CudaBackend {
             if tel.free_hardware_vram_bytes == 0 {
                 deficit = deficit.max(min_free_headroom.max(64 << 20));
             }
-        } else if tel.is_integrated && tel.free_hardware_vram_bytes < min_free_headroom {
+        }
+        if tel.is_integrated && tel.free_hardware_vram_bytes < min_free_headroom {
             deficit = deficit.max(min_free_headroom - tel.free_hardware_vram_bytes);
         }
         deficit

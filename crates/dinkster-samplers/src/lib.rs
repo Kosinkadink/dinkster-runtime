@@ -1357,7 +1357,7 @@ impl<'a> CFGGuider<'a> {
         let mut step_cache_rt = self
             .step_cache
             .as_ref()
-            .map(|cfg| StepCacheRuntime::new(cfg.clone(), self.cache_shift_hint, steps));
+            .map(|cfg| StepCacheRuntime::new_with_sigmas(cfg.clone(), self.cache_shift_hint, steps, sigmas));
 
         let mut step0_v = Vec::new();
         let mut step0_a = Vec::new();
@@ -1419,13 +1419,25 @@ impl<'a> CFGGuider<'a> {
                 }
             };
 
+            let edm_c_in = if is_rectified_flow {
+                1.0f32
+            } else {
+                1.0f32 / (1.0f32 + sigma * sigma).sqrt()
+            };
+            let cache_xv_owned: Option<Vec<f32>> = if is_rectified_flow || step_cache_rt.is_none() {
+                None
+            } else {
+                Some(x_v.iter().map(|&v| v * edm_c_in).collect())
+            };
+            let cache_xv: &[f32] = cache_xv_owned.as_deref().unwrap_or(&x_v);
+
             let mut lazy_pend = None;
             let mut cached_den = None;
             if let Some(ref mut crt) = step_cache_rt {
                 if crt.kind() == StepCacheKind::LazyCache {
                     let sub_f = self.step_cache.as_ref().unwrap().subsample_factor;
-                    let x_sub = StepCacheRuntime::subsample_packed_flat(&x_v, &x_a, sub_f);
-                    match crt.check_skip_or_prepare(step_idx, sigma, &x_v, &x_a, &x_sub) {
+                    let x_sub = StepCacheRuntime::subsample_packed_flat(cache_xv, &x_a, sub_f);
+                    match crt.check_skip_or_prepare(step_idx, sigma, cache_xv, &x_a, &x_sub) {
                         Ok(pair) => cached_den = Some(pair),
                         Err(pend) => lazy_pend = Some((pend, x_sub)),
                     }
@@ -1441,14 +1453,14 @@ impl<'a> CFGGuider<'a> {
                     if crt.kind() == StepCacheKind::EasyCache {
                         let sub_f = self.step_cache.as_ref().unwrap().subsample_factor;
                         let x_sub = StepCacheRuntime::subsample_spatial_5d(
-                            &x_v,
+                            cache_xv,
                             geo.primary_channels,
                             geo.vid_f,
                             geo.vid_h,
                             geo.vid_w,
                             sub_f,
                         );
-                        match crt.check_skip_or_prepare(step_idx, sigma, &x_v, &sec_in, &x_sub) {
+                        match crt.check_skip_or_prepare(step_idx, sigma, cache_xv, &sec_in, &x_sub) {
                             Ok(vp) => cached_vel = Some(vp),
                             Err(pend) => easy_pend = Some((pend, x_sub)),
                         }
@@ -1478,7 +1490,9 @@ impl<'a> CFGGuider<'a> {
                             geo.vid_w,
                             sub_f,
                         );
-                        crt.observe_step_output(sigma, pend, &x_v, &sec_in, x_sub, &vv, &va, out_sub);
+                        crt.observe_step_output(
+                            sigma, pend, cache_xv, &sec_in, x_sub, &vv, &va, out_sub,
+                        );
                     }
                     (vv, va)
                 };
@@ -1510,7 +1524,7 @@ impl<'a> CFGGuider<'a> {
             if let (Some(ref mut crt), Some((pend, x_sub))) = (&mut step_cache_rt, lazy_pend) {
                 let sub_f = self.step_cache.as_ref().unwrap().subsample_factor;
                 let out_sub = StepCacheRuntime::subsample_packed_flat(&den_v, &den_a, sub_f);
-                crt.observe_step_output(sigma, pend, &x_v, &x_a, x_sub, &den_v, &den_a, out_sub);
+                crt.observe_step_output(sigma, pend, cache_xv, &x_a, x_sub, &den_v, &den_a, out_sub);
             }
 
             if step_idx == 0 {

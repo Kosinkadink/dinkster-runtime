@@ -407,10 +407,19 @@ static size_t query_integrated_ram_safe_avail_bytes() {
     size_t avail_b = 0;
     query_os_host_ram(&total_b, &avail_b);
     if (avail_b == 0) return 0;
-    // Reserve max(512 MiB, 1/16 of total RAM) for OS/kernel on unified-memory GPUs
-    // (DGX Spark GB10, Jetson, integrated APUs) so Linux oom-killer is never triggered.
-    size_t sixth_teen = total_b / 16;
-    size_t headroom = (sixth_teen > (512ULL << 20)) ? sixth_teen : (512ULL << 20);
+    // Reserve clamp(total_ram / 16, 2 GiB, 8 GiB) on >= 16 GiB unified-memory systems
+    // (DGX Spark GB10 on Linux, RTX Spark GB10 on Windows, Strix Halo, Jetson) so Linux
+    // oom-killer and Windows DWM commit exhaustion are never triggered, while honoring
+    // smaller simulated caps (e.g. DK_INTEGRATED_RAM_CAP_MIB < 16 GiB) via max(512 MiB, total / 16).
+    size_t sixteenth = total_b / 16;
+    size_t headroom = 0;
+    if (total_b >= (16ULL << 30)) {
+        size_t min_hr = 2ULL << 30;
+        size_t max_hr = 8ULL << 30;
+        headroom = (sixteenth < min_hr) ? min_hr : ((sixteenth > max_hr) ? max_hr : sixteenth);
+    } else {
+        headroom = (sixteenth > (512ULL << 20)) ? sixteenth : (512ULL << 20);
+    }
     return (avail_b > headroom) ? (avail_b - headroom) : 0;
 }
 
@@ -725,10 +734,18 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
                 if (nonloc.Budget > 0) {
                     g_wddm_nonlocal_budget_hint.store((size_t)nonloc.Budget, std::memory_order_relaxed);
                 }
-                if (loc.Budget > 0) {
+                if (ctx->is_integrated == 0 && loc.Budget > 0) {
                     size_t wddm_safe = (loc.Budget > ctx->wddm_headroom_bytes)
                         ? (size_t)(loc.Budget - ctx->wddm_headroom_bytes)
                         : (size_t)loc.Budget;
+                    if (wddm_safe > 0 && wddm_safe < budget_bytes) {
+                        budget_bytes = wddm_safe;
+                    }
+                } else if (ctx->is_integrated != 0 && (loc.Budget + nonloc.Budget) > 0) {
+                    uint64_t uma_budget = loc.Budget + nonloc.Budget;
+                    size_t wddm_safe = (uma_budget > ctx->wddm_headroom_bytes)
+                        ? (size_t)(uma_budget - ctx->wddm_headroom_bytes)
+                        : (size_t)uma_budget;
                     if (wddm_safe > 0 && wddm_safe < budget_bytes) {
                         budget_bytes = wddm_safe;
                     }
@@ -876,7 +893,7 @@ size_t dk_cuda_free_hw_bytes(DkCudaContext* ctx) {
             if (nvml_avail < best_avail) best_avail = nvml_avail;
         }
     }
-    if (ctx->wddm_mode != 0 && ctx->wddm_adapter != 0) {
+    if (ctx->wddm_mode != 0 && ctx->is_integrated == 0 && ctx->wddm_adapter != 0) {
         DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
         if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) {
             if (compute_wddm_vram_spill_bytes(ctx->nonlocal_baseline_bytes, nonloc.CurrentUsage) > 0) {
@@ -887,6 +904,21 @@ size_t dk_cuda_free_hw_bytes(DkCudaContext* ctx) {
                     ? ((size_t)loc.Budget - used_plus_guard)
                     : 0;
                 if (wddm_avail < best_avail) best_avail = wddm_avail;
+            }
+        }
+    } else if (ctx->wddm_mode != 0 && ctx->is_integrated != 0 && ctx->wddm_adapter != 0) {
+        // Unified-memory WDDM GPU (e.g. NVIDIA RTX Spark GB10 on Windows): Local + NonLocal
+        // address the same physical LPDDR5x package (zero PCIe spill penalty).
+        DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
+        if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) {
+            uint64_t uma_budget = loc.Budget + nonloc.Budget;
+            uint64_t uma_used = loc.CurrentUsage + nonloc.CurrentUsage;
+            if (uma_budget > 0) {
+                uint64_t used_plus_guard = uma_used + ctx->wddm_headroom_bytes;
+                size_t uma_avail = (uma_budget > used_plus_guard)
+                    ? (size_t)(uma_budget - used_plus_guard)
+                    : 0;
+                if (uma_avail < best_avail) best_avail = uma_avail;
             }
         }
     }
@@ -909,7 +941,7 @@ void dk_cuda_wddm_pressure(
         if (out_nonlocal_usage) *out_nonlocal_usage = 0;
         return;
     }
-    if (ctx->wddm_mode != 0 && ctx->wddm_adapter != 0) {
+    if (ctx->wddm_mode != 0 && ctx->is_integrated == 0 && ctx->wddm_adapter != 0) {
         DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
         if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) {
             size_t spill = compute_wddm_vram_spill_bytes(ctx->nonlocal_baseline_bytes, nonloc.CurrentUsage);
@@ -959,7 +991,7 @@ void dk_cuda_memory_telemetry(
         return;
     }
     if (out_free_hw_bytes) *out_free_hw_bytes = dk_cuda_free_hw_bytes(ctx);
-    if (ctx->wddm_mode != 0 && ctx->wddm_adapter != 0) {
+    if (ctx->wddm_mode != 0 && ctx->is_integrated == 0 && ctx->wddm_adapter != 0) {
         DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
         if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) {
             size_t spill = compute_wddm_vram_spill_bytes(ctx->nonlocal_baseline_bytes, nonloc.CurrentUsage);

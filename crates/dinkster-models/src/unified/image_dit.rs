@@ -125,6 +125,9 @@ impl DiffusionModel for UnifiedFluxModel {
     fn total_blocks(&self) -> usize {
         self.engine.total_blocks()
     }
+    fn default_cache_shift_hint(&self) -> f64 {
+        1.15
+    }
     fn mapped_vmm_bytes(&self) -> usize {
         let mut tot = self.engine.mapped_vmm_bytes();
         for slot in &self.control_slots {
@@ -742,6 +745,9 @@ impl DiffusionModel for UnifiedNextDiTModel {
         }
         tot
     }
+    fn default_cache_shift_hint(&self) -> f64 {
+        3.0
+    }
     fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
         self.engine.attach_adapter_hooks(hooks)
     }
@@ -1085,6 +1091,9 @@ impl DiffusionModel for UnifiedQwenImageModel {
     }
     fn total_blocks(&self) -> usize {
         self.engine.num_layers()
+    }
+    fn default_cache_shift_hint(&self) -> f64 {
+        3.0
     }
     fn mapped_vmm_bytes(&self) -> usize {
         let mut tot = self.engine.mapped_vmm_bytes();

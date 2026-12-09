@@ -135,6 +135,9 @@ impl DiffusionModel for UnifiedWanModel {
         }
         tot
     }
+    fn default_cache_shift_hint(&self) -> f64 {
+        5.0
+    }
     fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
         self.engine.attach_adapter_hooks(hooks)
     }
@@ -1815,6 +1818,22 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
 
     fn set_active_sample_sigmas(&mut self, sigmas: &[f32]) {
         self.engine.set_sample_sigmas(sigmas);
+        let mut t_vals = Vec::with_capacity(sigmas.len() * 2 + 4);
+        t_vals.push(0.0);
+        t_vals.push(1.0 - crate::minimax_h3::VISUAL_COND_TIMESTEP);
+        t_vals.push(1.0 - crate::minimax_h3::AUDIO_COND_TIMESTEP);
+        for &s in sigmas {
+            if s > 1e-6 {
+                t_vals.push(1.0 - s);
+                let sa = dinkster_samplers::time_shift_sigma(
+                    s,
+                    crate::minimax_h3::SHIFT_VIDEO,
+                    crate::minimax_h3::SHIFT_AUDIO,
+                );
+                t_vals.push(1.0 - sa);
+            }
+        }
+        let _ = self.engine.prehoist_timesteps(&t_vals);
     }
 
     fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
@@ -1948,8 +1967,8 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
         shape: DiffusionTensorShape,
         timesteps: &[f32],
         cond: &DiffusionConditioning,
-        _tile_yx_patch_offset: (f32, f32),
-        _full_spatial_hw: Option<(usize, usize)>,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
         out_dev: *mut c_void,
         out_dtype: DType,
     ) -> Result<()> {
@@ -1969,7 +1988,18 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
                 self.step_state
                     .effective_percent(DiffusionFamilyKind::MiniMaxH3, timesteps);
         }
-        let (refined, tags, h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        let (refined, tags, mut h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        if let Some((fh, fw)) = full_spatial_hw {
+            if fh > shape.h || fw > shape.w {
+                h3_cond.spatial_tile_view = Some((
+                    (
+                        tile_yx_patch_offset.0.round().max(0.0) as usize,
+                        tile_yx_patch_offset.1.round().max(0.0) as usize,
+                    ),
+                    (fh, fw),
+                ));
+            }
+        }
         self.sync_fun_hooks_for_lane_and_shape(cond.is_uncond_lane, shape.f, shape.h, shape.w)?;
         self.engine.forward_raw_velocity_device(
             &refined,
@@ -2022,8 +2052,8 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
         aud_t: usize,
         sigma: f32,
         cond: &DiffusionConditioning,
-        _tile_yx_patch_offset: (f32, f32),
-        _full_spatial_hw: Option<(usize, usize)>,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         if shape.b != 1 || shape.c != 24 {
             bail!(
@@ -2043,6 +2073,17 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
             x_secondary_f32.len() / 64
         };
         let (refined, tags, mut h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        if let Some((fh, fw)) = full_spatial_hw {
+            if fh > shape.h || fw > shape.w {
+                h3_cond.spatial_tile_view = Some((
+                    (
+                        tile_yx_patch_offset.0.round().max(0.0) as usize,
+                        tile_yx_patch_offset.1.round().max(0.0) as usize,
+                    ),
+                    (fh, fw),
+                ));
+            }
+        }
         // Apply optional `Geiru` scheduled `context_noise_aug_range` from active temporal window layer:
         for wl in &self.window_layers {
             if let WindowPlanLayer::Temporal { warmup, .. } = wl {
@@ -2067,12 +2108,73 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
             &attn,
         )
     }
+
+    fn eval_joint_windows_host_f32(
+        &mut self,
+        x_primary_f32: &[f32],
+        x_secondary_f32: &[f32],
+        full_shape: DiffusionTensorShape,
+        aud_t: usize,
+        sigma: f32,
+        step_idx: usize,
+        cond: &DiffusionConditioning,
+    ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+        if full_shape.b != 1 || full_shape.c != 24 || !self.fun_slots.is_empty() {
+            return Ok(None);
+        }
+        if self.window_layers.len() != 1 {
+            return Ok(None);
+        }
+        let (cw_cfg, warmup) = match &self.window_layers[0] {
+            WindowPlanLayer::Temporal {
+                config,
+                warmup,
+                retain_indices,
+            } if retain_indices.is_empty() => (config.clone(), warmup.clone()),
+            _ => return Ok(None),
+        };
+        let eff_aud_t = if self.engine.is_image_model() || x_secondary_f32.is_empty() {
+            0
+        } else if aud_t > 0 {
+            aud_t
+        } else {
+            x_secondary_f32.len() / 64
+        };
+        let (refined, tags, mut h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
+        let pct = family_sigma_to_percent(
+            DiffusionFamilyKind::MiniMaxH3,
+            sigma,
+            self.step_state.max_sigma.max(1.0),
+        );
+        h3_cond.visual_cond_noise_aug =
+            warmup.eval_context_noise_aug(pct, h3_cond.visual_cond_noise_aug);
+        h3_cond.audio_cond_noise_aug =
+            warmup.eval_context_noise_aug(pct, h3_cond.audio_cond_noise_aug);
+        let res = self.engine.forward_windowed_velocity(
+            &refined,
+            &tags,
+            x_primary_f32,
+            if eff_aud_t > 0 { x_secondary_f32 } else { &[] },
+            full_shape.f,
+            full_shape.h,
+            full_shape.w,
+            eff_aud_t,
+            sigma,
+            step_idx,
+            &h3_cond,
+            &cw_cfg,
+            &attn,
+        )?;
+        Ok(Some(res))
+    }
 }
 
 pub struct UnifiedLtx2Model {
     backend: Arc<CudaBackend>,
     engine: Ltx2AvModel,
     window_layers: Vec<WindowPlanLayer>,
+    active_win_t_off: usize,
+    active_win_aud_off: usize,
     ctx_cache: Vec<(u64, usize, bool, Arc<Vec<u8>>, Arc<Vec<u8>>, usize)>,
 }
 
@@ -2084,6 +2186,8 @@ impl UnifiedLtx2Model {
             backend,
             engine,
             window_layers: Vec::new(),
+            active_win_t_off: 0,
+            active_win_aud_off: 0,
             ctx_cache: Vec::new(),
         }
     }
@@ -2240,30 +2344,51 @@ impl DiffusionModel for UnifiedLtx2Model {
     }
 
     fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
-        if !hooks.is_empty() {
-            bail!("Dynamic bypass LoRA hooks on LTX-2.5 are not yet attached via AdapterHookRuntime");
+        let avail = self
+            .backend
+            .vram_budget_bytes()
+            .saturating_sub(self.backend.allocated_vram_bytes());
+        let temp_park = !self.engine.is_parked() && avail < (1024 << 20);
+        if temp_park {
+            self.engine.park_to_host()?;
         }
-        Ok(0)
+        let res = self.engine.attach_adapter_hooks(hooks);
+        if temp_park {
+            self.engine.resume_on_gpu(512 << 20)?;
+        }
+        res
     }
 
-    fn clear_adapter_hooks(&mut self) {}
+    fn clear_adapter_hooks(&mut self) {
+        self.engine.clear_adapter_hooks();
+    }
 
     fn update_hook_step_scales(
         &mut self,
-        _curr_sigma: f32,
-        _max_sigma: f32,
-        _b_lanes: usize,
-        _lane_mult_overrides: Option<&[f32]>,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
     ) -> Result<u64> {
-        Ok(0)
+        self.engine
+            .update_hook_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
     }
 
     fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>) {
         self.window_layers = layers;
+        self.active_win_t_off = 0;
+        self.active_win_aud_off = 0;
     }
 
     fn clear_window_plan(&mut self) {
         self.window_layers.clear();
+        self.active_win_t_off = 0;
+        self.active_win_aud_off = 0;
+    }
+
+    fn set_active_window_temporal_offset(&mut self, t_off: usize, aud_off: usize) {
+        self.active_win_t_off = t_off;
+        self.active_win_aud_off = aud_off;
     }
 
     unsafe fn forward_raw_device(
@@ -2344,7 +2469,7 @@ impl DiffusionModel for UnifiedLtx2Model {
         aud_t: usize,
         sigma: f32,
         cond: &DiffusionConditioning,
-        _tile_yx_patch_offset: (f32, f32),
+        tile_yx_patch_offset: (f32, f32),
         _full_spatial_hw: Option<(usize, usize)>,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         if shape.b != 1 || shape.c != LTX2_V_IN_CH {
@@ -2365,8 +2490,14 @@ impl DiffusionModel for UnifiedLtx2Model {
         } else {
             x_secondary_f32.len() / (LTX2_A_CH * LTX2_A_FREQ)
         };
+        let win_offsets = (
+            self.active_win_t_off,
+            tile_yx_patch_offset.0.round().max(0.0) as usize,
+            tile_yx_patch_offset.1.round().max(0.0) as usize,
+            self.active_win_aud_off,
+        );
         let (v_ctx, a_ctx, ctx_tok, fps, attn) = self.resolve_ltx2_ctx(cond)?;
-        self.engine.forward_velocity(
+        self.engine.forward_velocity_windowed(
             &v_ctx,
             &a_ctx,
             ctx_tok,
@@ -2379,6 +2510,7 @@ impl DiffusionModel for UnifiedLtx2Model {
             sigma,
             sigma,
             fps,
+            win_offsets,
             &attn,
         )
     }

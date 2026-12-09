@@ -4,13 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["cuda"]
+cuda = ["dinkster-hal/cuda", "dinkster-kernels/cuda", "dinkster-models/cuda"]
+rocm = ["dinkster-hal/rocm", "dinkster-kernels/rocm", "dinkster-models/rocm"]
+metal = ["dinkster-hal/metal", "dinkster-kernels/metal", "dinkster-models/metal"]
+xpu = ["dinkster-hal/xpu", "dinkster-kernels/xpu", "dinkster-models/xpu"]
+vulkan = ["dinkster-hal/vulkan", "dinkster-kernels/vulkan", "dinkster-models/vulkan"]
+
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true
 clap.workspace = true
-dinkster-hal = { path = "../dinkster-hal" }
-dinkster-kernels = { path = "../dinkster-kernels" }
-dinkster-models = { path = "../dinkster-models" }
+dinkster-hal = { path = "../dinkster-hal", default-features = false }
+dinkster-kernels = { path = "../dinkster-kernels", default-features = false }
+dinkster-models = { path = "../dinkster-models", default-features = false }
 dinkster-nn = { path = "../dinkster-nn" }
 dinkster-safetensors = { path = "../dinkster-safetensors" }
 dinkster-samplers = { path = "../dinkster-samplers" }

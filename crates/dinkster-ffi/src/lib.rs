@@ -775,6 +775,7 @@ pub unsafe extern "C" fn dk_h3_forward_velocity(
                     denoise_mask_h: cm.denoise_mask_h,
                     denoise_mask_w: cm.denoise_mask_w,
                     audio_denoise_mask: read_buf_opt(cm.audio_denoise_mask_buf, buf_ptrs, buf_lens, num_bufs)?,
+                    spatial_tile_view: None,
                 }
             }
         };
@@ -941,6 +942,7 @@ pub unsafe extern "C" fn dk_h3_forward_velocity_device(
                     denoise_mask_h: cm.denoise_mask_h,
                     denoise_mask_w: cm.denoise_mask_w,
                     audio_denoise_mask: read_buf_opt(cm.audio_denoise_mask_buf, buf_ptrs, buf_lens, num_bufs)?,
+                    spatial_tile_view: None,
                 }
             }
         };

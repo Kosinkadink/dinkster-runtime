@@ -14,12 +14,11 @@
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
-    ck_int8_sdpa_scratch_bytes, ck_int8_sdpa_strided, dk_cast_f32_to_bf16,
-    dk_gated_residual_segmented_bf16, dk_h3_pack_audio_to_f32, dk_h3_patchify_video_to_f32,
-    dk_h3_unpack_neg_audio_from_f32, dk_h3_unpatchify_neg_video_from_f32,
-    dk_pdd_head_combine_f32, dk_qk_rms_rope_split_half_bf16, dk_rms_adaln_segmented_bf16,
-    dk_rms_norm_bf16, dk_silu_f32, dk_swiglu_bf16, flash_attn_bf16_checked, has_cutlass_int8,
-    launch_sol_attn, sol_attn_workspace_bytes, EpilogueMode, InputAct,
+    dk_cast_f32_to_bf16, dk_gated_residual_segmented_bf16, dk_h3_pack_audio_to_f32,
+    dk_h3_patchify_video_to_f32, dk_h3_unpack_neg_audio_from_f32,
+    dk_h3_unpatchify_neg_video_from_f32, dk_pdd_head_combine_f32, dk_qk_rms_rope_split_half_bf16,
+    dk_rms_adaln_segmented_bf16, dk_rms_norm_bf16, dk_silu_f32, dk_swiglu_bf16,
+    flash_attn_bf16_checked, has_cutlass_int8, EpilogueMode, InputAct,
 };
 use dinkster_nn::{
     adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc},
@@ -27,9 +26,8 @@ use dinkster_nn::{
     orchestrator::{park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage},
     pack_linear, pack_linear_to_vmm_at, prewarm_linear, prewarm_linear_exec,
     runtime_ext::{
-        percent_to_sigma_shifted, AttentionConfig, ContextWindowConfig, ContextWindowScheduler,
-        DenseAttentionKind, PreparedMultimodalWindow, SegmentKind, SequenceLayout, SequenceSegment,
-        StepCacheConfig, StepCacheStats,
+        AttentionConfig, ContextWindowConfig, ContextWindowScheduler, PreparedMultimodalWindow,
+        SegmentKind, SequenceLayout, SequenceSegment, StepCacheConfig, StepCacheStats,
     },
     window_plan::{
         Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, JointWindow,
@@ -373,6 +371,9 @@ pub struct H3Conditioning {
     pub denoise_mask_w: usize,
     /// Optional `[2, aud_t]` or `[aud_t]` audio denoise mask (`1.0` = generate, `0.0` = preserve).
     pub audio_denoise_mask: Option<Vec<f32>>,
+    /// Optional 2D spatial tile sub-grid `((y_patch_off, x_patch_off), (full_lat_h, full_lat_w))`
+    /// so spatial tiling slices the global RoPE grid instead of resetting each tile to `[0..32]`.
+    pub spatial_tile_view: Option<((usize, usize), (usize, usize))>,
 }
 
 impl Default for H3Conditioning {
@@ -387,6 +388,7 @@ impl Default for H3Conditioning {
             denoise_mask_h: 0,
             denoise_mask_w: 0,
             audio_denoise_mask: None,
+            spatial_tile_view: None,
         }
     }
 }
@@ -485,6 +487,39 @@ fn frame_grid(lat_h: usize, lat_w: usize) -> (Vec<(f64, f64)>, f64, f64) {
         }
     }
     (frame, ww[0], *ww.last().unwrap())
+}
+
+fn frame_grid_windowed(
+    lat_h: usize,
+    lat_w: usize,
+    tile_view: Option<((usize, usize), (usize, usize))>,
+) -> (Vec<(f64, f64)>, f64, f64) {
+    let sub_hp = ((lat_h + 1) / 2).max(1);
+    let sub_wp = ((lat_w + 1) / 2).max(1);
+    if let Some(((y_poff, x_poff), (full_h, full_w))) = tile_view {
+        let fhp = ((full_h + 1) / 2).max(sub_hp) * 2;
+        let fwp = ((full_w + 1) / 2).max(sub_wp) * 2;
+        let area = ((fhp * fwp) as f64).sqrt();
+        let axis_fn = |dim: usize| -> Vec<f64> {
+            let ratio = dim as f64 / area;
+            let n = dim / 2;
+            (0..n)
+                .map(|i| ((i as f64) * (ratio / n as f64) + (1.0 - ratio) * 0.5) * 32.0)
+                .collect()
+        };
+        let hh = axis_fn(fhp);
+        let ww = axis_fn(fwp);
+        let mut frame = Vec::with_capacity(sub_hp * sub_wp);
+        for dy in 0..sub_hp {
+            let h_c = hh[(y_poff + dy).min(hh.len() - 1)];
+            for dx in 0..sub_wp {
+                let w_c = ww[(x_poff + dx).min(ww.len() - 1)];
+                frame.push((h_c, w_c));
+            }
+        }
+        return (frame, ww[0], *ww.last().unwrap());
+    }
+    frame_grid(lat_h, lat_w)
 }
 
 #[inline]
@@ -830,7 +865,7 @@ fn build_general_packed_geometry(
 ) -> PackedGeometry {
     let lat_h_pad = ((orig_h + 1) / 2) * 2;
     let lat_w_pad = ((orig_w + 1) / 2) * 2;
-    let (frame, w_low, w_high) = frame_grid(lat_h_pad, lat_w_pad);
+    let (frame, w_low, w_high) = frame_grid_windowed(lat_h_pad, lat_w_pad, cond.spatial_tile_view);
     let frame_rows = frame.len();
 
     let mut segments: Vec<(usize, usize, H3SegKind)> = Vec::new();
@@ -1427,6 +1462,7 @@ pub fn crop_conditioning_for_window(
         denoise_mask_h: cond.denoise_mask_h,
         denoise_mask_w: cond.denoise_mask_w,
         audio_denoise_mask,
+        spatial_tile_view: cond.spatial_tile_view,
     }
 }
 
@@ -1867,11 +1903,15 @@ fn run_hoisted_token_refiner(
     qwen_hidden: &[f32],
     text_len: usize,
 ) -> Result<Vec<u8>> {
-    let ref_is_int8 = matches!(
-        st.module_quant_spec("token_refiner.blocks.0.mlp.fc1")?,
-        dinkster_safetensors::QuantSpec::Int8Tensorwise { .. }
-    );
-    let ref_cap = if ref_is_int8 { 860 << 20 } else { 1640 << 20 };
+    let mut ref_cap = estimate_packed_linear_bytes(st, "condition_proj", DType::BF16)? + (16 << 20);
+    for i in 0..REFINER_LAYERS {
+        let pfx = format!("token_refiner.blocks.{i}");
+        ref_cap += estimate_packed_linear_bytes(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16)?
+            + estimate_packed_linear_bytes(st, &format!("{pfx}.attn.out_proj"), DType::BF16)?
+            + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc1"), DType::BF16)?
+            + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc2"), DType::BF16)?
+            + (2 << 20);
+    }
     let blob_gpu = VmmAllocation::alloc(backend, ref_cap)?;
     let stream = backend.compute_stream();
 
@@ -2015,26 +2055,33 @@ fn run_hoisted_token_refiner(
                 stream,
             );
 
-            flash_attn_bf16_checked(
-                q_ptr,
-                text_len * QKV_DIM,
-                QKV_DIM,
-                k_ptr,
-                text_len * QKV_DIM,
-                QKV_DIM,
-                v_ptr,
-                text_len * QKV_DIM,
-                QKV_DIM,
-                ws.ptr_offset(off_attn),
-                1,
-                text_len,
-                text_len,
-                NUM_HEADS,
-                NUM_HEADS,
-                HEAD_DIM,
-                false,
-                stream,
-            )?;
+            {
+                let _exact_attn = dinkster_kernels::AttentionStepGuard::new(
+                    dinkster_kernels::AttentionPrecisionPolicy::AutoExact,
+                    0,
+                    1,
+                );
+                flash_attn_bf16_checked(
+                    q_ptr,
+                    text_len * QKV_DIM,
+                    QKV_DIM,
+                    k_ptr,
+                    text_len * QKV_DIM,
+                    QKV_DIM,
+                    v_ptr,
+                    text_len * QKV_DIM,
+                    QKV_DIM,
+                    ws.ptr_offset(off_attn),
+                    1,
+                    text_len,
+                    text_len,
+                    NUM_HEADS,
+                    NUM_HEADS,
+                    HEAD_DIM,
+                    false,
+                    stream,
+                )?;
+            }
 
             exec_linear(
                 backend,
@@ -2154,22 +2201,13 @@ impl WorkspaceLayout {
             3072.max(MLP_TILE_M)
         };
         let max_k = FFN_HIDDEN;
-        let ck_attn_bytes = if attn_cfg.dense == DenseAttentionKind::ComfyKitchenInt8 {
-            ck_int8_sdpa_scratch_bytes(1, NUM_HEADS, cap_s_len, NUM_HEADS, cap_s_len, HEAD_DIM)
-        } else {
-            0
-        };
-        let sol_attn_bytes = if let Some(ref sol) = attn_cfg.sol_sparse {
-            sol_attn_workspace_bytes(1, cap_s_len, cap_s_len, NUM_HEADS, sol.extra_tokens).0
-        } else {
-            0
-        };
+        let _ = attn_cfg;
         let cutlass_or_cublas_bytes = if has_cutlass_int8() {
             32 << 20
         } else {
             (cap_s_len * QKV_DIM).max(mlp_tile_m * FFN_FC1_OUT) * 4
         };
-        let shared_scratch_bytes = cutlass_or_cublas_bytes.max(ck_attn_bytes).max(sol_attn_bytes);
+        let shared_scratch_bytes = cutlass_or_cublas_bytes;
         let max_qkv_or_fc1_bytes = (cap_s_len * QKV_DIM * 2).max(mlp_tile_m * FFN_FC1_OUT * 2);
         let block_mod_stride = 6 * (3 * max_t_slots) * HIDDEN_SIZE;
 
@@ -2256,6 +2294,11 @@ fn h3_cond_fingerprint(
     mix(&mut h, cond.seed);
     mix(&mut h, cond.visual_cond_noise_aug.to_bits() as u64);
     mix(&mut h, cond.audio_cond_noise_aug.to_bits() as u64);
+    if let Some(((yp, xp), (fh, fw))) = cond.spatial_tile_view {
+        mix(&mut h, ((yp as u64) << 48) | ((xp as u64) << 32) | ((fh as u64) << 16) | (fw as u64));
+    } else {
+        mix(&mut h, u64::MAX);
+    }
     mix(&mut h, cond.keyframes.len() as u64);
     for kf in &cond.keyframes {
         mix(&mut h, kf.resolved_frame_index.to_bits());
@@ -3044,63 +3087,31 @@ impl MiniMaxH3Model {
                     )?;
                     m_rem -= tm;
                 }
-                if attn_cfg.dense == DenseAttentionKind::ComfyKitchenInt8 {
-                    let q_ptr = self.ws.ptr_offset(self.wsl.off_qkv);
-                    let k_ptr = (q_ptr as *mut u8).add(ATTN_INNER * 2) as *mut c_void;
-                    let v_ptr = (q_ptr as *const u8).add(2 * ATTN_INNER * 2) as *const c_void;
-                    ck_int8_sdpa_strided(
-                        q_ptr,
-                        s_len * QKV_DIM,
-                        QKV_DIM,
-                        HEAD_DIM,
-                        k_ptr,
-                        s_len * QKV_DIM,
-                        QKV_DIM,
-                        HEAD_DIM,
-                        v_ptr,
-                        s_len * QKV_DIM,
-                        QKV_DIM,
-                        HEAD_DIM,
-                        self.ws.ptr_offset(self.wsl.off_attn),
-                        s_len * ATTN_INNER,
-                        ATTN_INNER,
-                        HEAD_DIM,
-                        self.ws.ptr_offset(self.wsl.off_ci32) as *mut u8,
-                        1,
-                        s_len,
-                        s_len,
-                        NUM_HEADS,
-                        NUM_HEADS,
-                        HEAD_DIM,
-                        2,
-                        self.backend.compute_stream(),
-                    );
-                } else {
-                    let q_ptr = self.ws.ptr_offset(self.wsl.off_qkv);
-                    let k_ptr = (q_ptr as *mut u8).add(ATTN_INNER * 2) as *mut c_void;
-                    let v_ptr = (q_ptr as *const u8).add(2 * ATTN_INNER * 2) as *mut c_void;
-                    let pw_s = s_len.min(128);
-                    let _ = flash_attn_bf16_checked(
-                        q_ptr,
-                        pw_s * QKV_DIM,
-                        QKV_DIM,
-                        k_ptr,
-                        pw_s * QKV_DIM,
-                        QKV_DIM,
-                        v_ptr,
-                        pw_s * QKV_DIM,
-                        QKV_DIM,
-                        self.ws.ptr_offset(self.wsl.off_attn),
-                        1,
-                        pw_s,
-                        pw_s,
-                        NUM_HEADS,
-                        NUM_HEADS,
-                        HEAD_DIM,
-                        false,
-                        self.backend.compute_stream(),
-                    );
-                }
+                let _ = attn_cfg;
+                let q_ptr = self.ws.ptr_offset(self.wsl.off_qkv);
+                let k_ptr = (q_ptr as *mut u8).add(ATTN_INNER * 2) as *mut c_void;
+                let v_ptr = (q_ptr as *const u8).add(2 * ATTN_INNER * 2) as *const c_void;
+                let pw_s = s_len.min(128);
+                let _ = flash_attn_bf16_checked(
+                    q_ptr,
+                    pw_s * QKV_DIM,
+                    QKV_DIM,
+                    k_ptr,
+                    pw_s * QKV_DIM,
+                    QKV_DIM,
+                    v_ptr,
+                    pw_s * QKV_DIM,
+                    QKV_DIM,
+                    self.ws.ptr_offset(self.wsl.off_attn),
+                    1,
+                    pw_s,
+                    pw_s,
+                    NUM_HEADS,
+                    NUM_HEADS,
+                    HEAD_DIM,
+                    false,
+                    self.backend.compute_stream(),
+                );
             }
         }
         prewarm_linear(&self.backend, &self.v_patch_spec, geo.total_video_embed_rows)?;
@@ -3116,6 +3127,7 @@ impl MiniMaxH3Model {
             }
         }
         self.backend.sync_compute()?;
+        self.cached_rope_uploaded_key = None;
         self.prewarmed_s_lens.push(s_len);
         Ok(())
     }
@@ -3353,117 +3365,30 @@ impl MiniMaxH3Model {
             s_ptr,
         );
 
-        let run_sol = if let Some(ref sol) = attn_cfg.sol_sparse {
-            sol.is_sparse_eligible(sigma, sol_sigma_start, sol_sigma_end, s_len, bi, HEAD_DIM)
-        } else {
-            false
-        };
-
-        if run_sol {
-            let sol = attn_cfg.sol_sparse.as_ref().unwrap();
-            let (kv_sinks, q_sinks) = seq_layout.sol_sinks(sol.sink_conditioning);
-            let ntb = (s_len + 63) / 64;
-            let topk_count = if sol.topk_ratio > 0.0 {
-                let rem = ntb.saturating_sub(kv_sinks.1.saturating_sub(kv_sinks.0));
-                ((rem as f32) * sol.topk_ratio).round() as i32
-            } else {
-                -1
-            };
-            launch_sol_attn(
-                q_ptr,
-                k_ptr,
-                v_ptr,
-                attn_ptr,
-                ws.ptr_offset(wsl.off_ci32),
-                1,
-                s_len as i32,
-                s_len as i32,
-                NUM_HEADS as i32,
-                HEAD_DIM as i32,
-                2,
-                sol.tau,
-                1.0f32 / (HEAD_DIM as f32).sqrt(),
-                std::ptr::null(),
-                std::ptr::null(),
-                sol.tail_mode,
-                kv_sinks.0 as i32,
-                kv_sinks.1 as i32,
-                q_sinks.0 as i32,
-                q_sinks.1 as i32,
-                0,
-                (s_len * QKV_DIM) as i64,
-                QKV_DIM as i64,
-                HEAD_DIM as i64,
-                (s_len * QKV_DIM) as i64,
-                QKV_DIM as i64,
-                HEAD_DIM as i64,
-                (s_len * QKV_DIM) as i64,
-                QKV_DIM as i64,
-                HEAD_DIM as i64,
-                sol.extra_tokens as i32,
-                s_ptr,
-                std::ptr::null(),
-                topk_count,
-            );
-        } else {
-            match attn_cfg.dense {
-                DenseAttentionKind::ComfyKitchenInt8 => {
-                    ck_int8_sdpa_strided(
-                        q_ptr,
-                        s_len * QKV_DIM,
-                        QKV_DIM,
-                        HEAD_DIM,
-                        k_ptr,
-                        s_len * QKV_DIM,
-                        QKV_DIM,
-                        HEAD_DIM,
-                        v_ptr,
-                        s_len * QKV_DIM,
-                        QKV_DIM,
-                        HEAD_DIM,
-                        attn_ptr,
-                        s_len * ATTN_INNER,
-                        ATTN_INNER,
-                        HEAD_DIM,
-                        ws.ptr_offset(wsl.off_ci32) as *mut u8,
-                        1,
-                        s_len,
-                        s_len,
-                        NUM_HEADS,
-                        NUM_HEADS,
-                        HEAD_DIM,
-                        2,
-                        s_ptr,
-                    );
-                }
-                DenseAttentionKind::FlashBf16 => {
-                    let (kv_sinks, _) = seq_layout
-                        .sol_sinks(dinkster_nn::runtime_ext::SinkConditioning::ExactKvAndRows);
-                    let _sink_hint =
-                        dinkster_kernels::AttentionSinkHintGuard::new((kv_sinks.1 * 64) as u32);
-                    flash_attn_bf16_checked(
-                        q_ptr,
-                        s_len * QKV_DIM,
-                        QKV_DIM,
-                        k_ptr,
-                        s_len * QKV_DIM,
-                        QKV_DIM,
-                        v_ptr,
-                        s_len * QKV_DIM,
-                        QKV_DIM,
-                        attn_ptr,
-                        1,
-                        s_len,
-                        s_len,
-                        NUM_HEADS,
-                        NUM_HEADS,
-                        HEAD_DIM,
-                        false,
-                        s_ptr,
-                    )?;
-                }
-            }
-        }
+        let _ = (sigma, sol_sigma_start, sol_sigma_end, attn_cfg);
+        let (kv_sinks, _) =
+            seq_layout.sol_sinks(dinkster_nn::runtime_ext::SinkConditioning::ExactKvAndRows);
+        let _sink_hint = dinkster_kernels::AttentionSinkHintGuard::new((kv_sinks.1 * 64) as u32);
+        flash_attn_bf16_checked(
+            q_ptr,
+            s_len * QKV_DIM,
+            QKV_DIM,
+            k_ptr,
+            s_len * QKV_DIM,
+            QKV_DIM,
+            v_ptr,
+            s_len * QKV_DIM,
+            QKV_DIM,
+            attn_ptr,
+            1,
+            s_len,
+            s_len,
+            NUM_HEADS,
+            NUM_HEADS,
+            HEAD_DIM,
+            false,
+            s_ptr,
+        )?;
 
         let out_proj_hooked = hook_rt
             .map(|rt| rt.has_active_site_idx(site_base + 1))
@@ -4142,19 +4067,9 @@ impl MiniMaxH3Model {
             )?;
         }
 
-        let (sol_sigma_start, sol_sigma_end) = if let Some(ref sol) = attn_cfg.sol_sparse {
-            (
-                percent_to_sigma_shifted(SHIFT_VIDEO as f64, sol.start_percent as f64),
-                percent_to_sigma_shifted(SHIFT_VIDEO as f64, sol.end_percent as f64),
-            )
-        } else {
-            (0.0, 1.0)
-        };
-        let step_in_sol = attn_cfg
-            .sol_sparse
-            .as_ref()
-            .map(|sol| sigma <= sol_sigma_start + 1e-6 && sigma >= sol_sigma_end - 1e-6 && seq_len >= sol.min_tokens)
-            .unwrap_or(false);
+        let _legacy_attn_guard = attn_cfg.install_fallback_guard_if_unset();
+        let (sol_sigma_start, sol_sigma_end) = (0.0f32, 1.0f32);
+        let step_in_sol = false;
         let num_mod_segs = 3 * unique_t.len();
         let hook_mask = self
             .hook_rt
@@ -4402,6 +4317,7 @@ impl MiniMaxH3Model {
         cw_cfg: &ContextWindowConfig,
         attn_cfg: &AttentionConfig,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let _legacy_attn_guard = attn_cfg.install_fallback_guard_if_unset();
         if !ContextWindowScheduler::should_use_context(cw_cfg, vid_t) {
             return self.forward_raw_velocity(
                 refined_text_bf16,
@@ -4634,14 +4550,7 @@ impl MiniMaxH3Model {
             }
         }
 
-        let (sol_sigma_start, sol_sigma_end) = if let Some(ref sol) = attn_cfg.sol_sparse {
-            (
-                percent_to_sigma_shifted(SHIFT_VIDEO as f64, sol.start_percent as f64),
-                percent_to_sigma_shifted(SHIFT_VIDEO as f64, sol.end_percent as f64),
-            )
-        } else {
-            (0.0, 1.0)
-        };
+        let (sol_sigma_start, sol_sigma_end) = (0.0f32, 1.0f32);
 
         // Run all 50 blocks in ONE `BlockStreamer::run_windows` pass across all `K` windows!
         let specs = &self.specs;
@@ -4663,22 +4572,12 @@ impl MiniMaxH3Model {
                     .iter()
                     .enumerate()
                     .map(|(wi, p)| {
-                        let step_in_sol = attn_cfg
-                            .sol_sparse
-                            .as_ref()
-                            .map(|sol| {
-                                sigma <= sol_sigma_start + 1e-6
-                                    && sigma >= sol_sigma_end - 1e-6
-                                    && p.geo.seq_len >= sol.min_tokens
-                            })
-                            .unwrap_or(false);
                         let num_mod_segs = 3 * p.unique_t.len();
                         let sig = (base_addr.wrapping_mul(0x9E37_79B9_7F4A_7C15))
                             ^ hook_mask.wrapping_mul(0x517C_C1B7_2722_0A95)
                             ^ ((wi as u64) << 40)
                             ^ ((p.geo.seq_len as u64) << 16)
-                            ^ ((num_mod_segs as u64) << 2)
-                            ^ u64::from(step_in_sol);
+                            ^ ((num_mod_segs as u64) << 2);
                         Some(sig)
                     })
                     .collect();
@@ -4818,7 +4717,9 @@ impl MiniMaxH3Model {
         options: &H3SampleOptions,
     ) -> Result<DitSampleResult> {
         if let Some(ref mut rt) = self.hook_rt {
-            rt.initialize_schedules(|pct| percent_to_sigma_shifted(SHIFT_VIDEO as f64, pct as f64));
+            rt.initialize_schedules(|pct| {
+                dinkster_nn::runtime_ext::percent_to_sigma_shifted(SHIFT_VIDEO as f64, pct as f64)
+            });
             rt.reset_schedules();
         }
         self.active_sample_max_sigma = sigmas.first().copied();
@@ -4845,9 +4746,14 @@ impl MiniMaxH3Model {
             secondary_spatial_per_t: 2,
             aud_t,
         };
+        let legacy_attn_opts = options.attn.to_attention_options();
         let guider = CFGGuider {
             cfg_scale: 1.0,
             sampler: SamplerKind::ResMultistep,
+            attention_policy: legacy_attn_opts
+                .map(|o| o.policy)
+                .unwrap_or(dinkster_kernels::AttentionPrecisionPolicy::AutoExact),
+            attention_options: legacy_attn_opts,
             secondary_mapping: if aud_t == 0 || self.is_image_model() {
                 SecondaryStreamMapping::Identity
             } else {
@@ -5151,6 +5057,10 @@ impl DiffusionVelocityModel for MiniMaxH3Model {
                 let mut sub_outs = Vec::with_capacity(wins.len());
                 for w in &wins {
                     let sub_v = plan.gather_cpu_f32(x_primary, w)?;
+                    let y0 = w.h_indices.first().copied().unwrap_or(0);
+                    let x0 = w.w_indices.first().copied().unwrap_or(0);
+                    let mut sub_cond = cond.conditioning.clone();
+                    sub_cond.spatial_tile_view = Some(((y0 / 2, x0 / 2), (cond.lat_h, cond.lat_w)));
                     let (vv, _) = self.forward_raw_velocity(
                         cond.refined_text_bf16,
                         cond.token_tags,
@@ -5161,7 +5071,7 @@ impl DiffusionVelocityModel for MiniMaxH3Model {
                         w.w_indices.len(),
                         0,
                         sigma,
-                        cond.conditioning,
+                        &sub_cond,
                         cond.attn,
                     )?;
                     sub_outs.push(vv);

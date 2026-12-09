@@ -1,0 +1,159 @@
+{
+  "cli_binary": "/mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206/dinkster-runtime/dist/linux-x86_64/dinkster-cli",
+  "cli_size_bytes": 52025440,
+  "host_sm120f_cli_size_bytes": 27088040,
+  "torch_version": "2.8.0+cu129",
+  "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+  "daemon_attention_capabilities": null,
+  "z_image_sm120f_and_step_cache": {
+    "uncached_8step_ms": 2470.5852959999997,
+    "sage3_nvfp4_sm120f": {
+      "exec_ms": 605.300292,
+      "cosine": 0.8637388621994407,
+      "psnr_db": 20.351192594975444,
+      "max_abs_diff": 5.138672024011612
+    },
+    "hybrid_lossless_sm120f": {
+      "exec_ms": 608.585952,
+      "cosine": 0.9875764794447479,
+      "psnr_db": 30.754552358134767,
+      "max_abs_diff": 2.833984375
+    },
+    "spark_top25": {
+      "exec_ms": 603.263845,
+      "cosine": 0.9714689590131684,
+      "psnr_db": 27.086238078883756,
+      "max_abs_diff": 2.158740282058716
+    },
+    "easy_cache": {
+      "exec_ms": 1549.962121,
+      "cache_stats": {
+        "skipped_step_indices": [
+          5,
+          7,
+          9,
+          11,
+          13,
+          15
+        ],
+        "total_steps": 16,
+        "total_steps_skipped": 6
+      },
+      "cosine": 0.9954650866113438,
+      "psnr_db": 32.52739166708484,
+      "max_abs_diff": 1.4755566716194153
+    },
+    "lazy_cache": {
+      "exec_ms": 1553.6639750000002,
+      "cache_stats": {
+        "skipped_step_indices": [
+          6,
+          8,
+          10,
+          12,
+          13,
+          15
+        ],
+        "total_steps": 16,
+        "total_steps_skipped": 6
+      },
+      "cosine": 0.9851979470358754,
+      "psnr_db": 25.209076763121885,
+      "max_abs_diff": 1.9739809334278107
+    }
+  },
+  "sd15_edm_step_cache": {
+    "uncached_ms": 1020.226313,
+    "easy_cache_ms": 70.284136,
+    "cache_stats": {
+      "skipped_step_indices": [
+        5,
+        6,
+        7,
+        8,
+        10,
+        11,
+        12,
+        14,
+        15,
+        17
+      ],
+      "total_steps": 20,
+      "total_steps_skipped": 10
+    },
+    "cosine": 0.9214977816869575,
+    "psnr_db": 31.46123943257947,
+    "max_abs_diff": 3.3316264152526855
+  },
+  "unified_minimax_h3": {
+    "auto_exact_6step_ms": 3906.6441579999996,
+    "spark_top50": {
+      "exec_ms": 1118.725972,
+      "video": {
+        "cosine": 0.9872011007390435,
+        "psnr_db": 26.83562857902284,
+        "max_abs_diff": 1.8931186497211456
+      },
+      "audio": {
+        "cosine": 0.9770016927797065,
+        "psnr_db": 25.055754973832187,
+        "max_abs_diff": 0.5195503383874893
+      }
+    },
+    "easy_cache": {
+      "exec_ms": 707.979471,
+      "cache_stats": {
+        "skipped_step_indices": [
+          4,
+          6,
+          8,
+          10
+        ],
+        "total_steps": 12,
+        "total_steps_skipped": 4
+      },
+      "video": {
+        "cosine": 0.9638540817960233,
+        "psnr_db": 22.41317994302613,
+        "max_abs_diff": 3.1625235080718994
+      }
+    },
+    "windowed_keyframe_cropped_ms": 317.60508500000003
+  },
+  "unified_ltx25_22b": {
+    "auto_exact_6step_ms": 3517.38543,
+    "spark_top50": {
+      "exec_ms": 1040.935831,
+      "video": {
+        "cosine": 0.9304391615269806,
+        "psnr_db": 23.23164868940779,
+        "max_abs_diff": 4.687851905822754
+      }
+    },
+    "easy_cache": {
+      "exec_ms": 699.753167,
+      "cache_stats": {
+        "skipped_step_indices": [
+          6,
+          8,
+          10
+        ],
+        "total_steps": 12,
+        "total_steps_skipped": 3
+      }
+    },
+    "bypass_lora_hook": {
+      "exec_ms": 993.329221,
+      "video_delta_max_abs": 3.9620704650878906,
+      "audio_delta_max_abs": 0.45988279581069946,
+      "unhooked_restore_video_max_abs": 0.0,
+      "unhooked_restore_audio_max_abs": 0.0
+    }
+  },
+  "dgx_rtx_spark_unified_memory_sim": {
+    "simulated_unified_ram_mib": 32768,
+    "evict_mmap_on_drop": true,
+    "allocated_vmm_bytes": 2757033984,
+    "cold_load_and_sample_ms": 1316.5635440964252
+  }
+}

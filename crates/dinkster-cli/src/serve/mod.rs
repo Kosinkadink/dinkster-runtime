@@ -47,7 +47,7 @@ use dinkster_nn::{
     orchestrator::ParkableStage,
     runtime_ext::{
         AttentionConfig, ContextFuseKind, ContextScheduleKind, ContextWindowConfig,
-        DenseAttentionKind,
+        DenseAttentionKind, StepCacheConfig, StepCacheKind, StepCacheStats,
     },
     window_plan::{SequentialWarmupConfig, WindowPlanLayer},
     AttentionOptions, AttentionPrecisionPolicy, AttentionStepGuard,
@@ -2531,6 +2531,7 @@ impl DaemonState {
             .unwrap_or("euler");
         let sampler = parse_sampler_kind_str(sampler_str)?;
         let attn_opts = parse_request_attention_options(req)?;
+        let (step_cache_opt, cache_shift_override) = parse_request_step_cache(req)?;
         let cfg_scale = req
             .get("cfg")
             .or_else(|| req.get("cfg_scale"))
@@ -2613,6 +2614,8 @@ impl DaemonState {
             sampler,
             attention_policy: attn_opts.policy,
             attention_options: Some(attn_opts),
+            step_cache: step_cache_opt,
+            cache_shift_hint: cache_shift_override.unwrap_or(1.0),
             denoise_mask: dm_opt.as_deref(),
             secondary_denoise_mask: adm_opt.as_deref(),
             sde: sde_opt,
@@ -2730,6 +2733,7 @@ impl DaemonState {
             "devices_used": [self.device_ordinal],
             "num_gpus": 1,
             "steps": sigmas.len().saturating_sub(1),
+            "cache_stats": step_cache_stats_to_json(sample_res.cache_stats.as_ref()),
             "engine_cache_hit": hit,
             "zero_copy_cuda_ipc_out": zero_copy_out,
             "output_shape": out_dims,
@@ -3417,6 +3421,106 @@ fn parse_request_attention_options(req: &Value) -> Result<AttentionOptions> {
         }
     }
     Ok(opts)
+}
+
+fn parse_request_step_cache(req: &Value) -> Result<(Option<StepCacheConfig>, Option<f64>)> {
+    let shift_override = req.get("cache_shift_hint").and_then(|v| v.as_f64());
+    let Some(sc_val) = req.get("step_cache") else {
+        return Ok((None, shift_override));
+    };
+    if sc_val.is_null() {
+        return Ok((None, shift_override));
+    }
+    if let Some(b) = sc_val.as_bool() {
+        return Ok((
+            if b {
+                Some(StepCacheConfig::easy_default(0.05))
+            } else {
+                None
+            },
+            shift_override,
+        ));
+    }
+    if let Some(s) = sc_val.as_str() {
+        let low = s.trim().to_ascii_lowercase();
+        return match low.as_str() {
+            "none" | "off" | "disabled" | "" => Ok((None, shift_override)),
+            "easy" | "easy_cache" | "easycache" => {
+                Ok((Some(StepCacheConfig::easy_default(0.05)), shift_override))
+            }
+            "lazy" | "lazy_cache" | "lazycache" => {
+                Ok((Some(StepCacheConfig::lazy_default(0.05)), shift_override))
+            }
+            other => bail!("Unsupported step_cache preset '{other}' (expected easy, lazy, or off)"),
+        };
+    }
+    let obj = sc_val
+        .as_object()
+        .context("'step_cache' must be a JSON object, preset string, or boolean")?;
+    if obj.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+        return Ok((None, shift_override));
+    }
+    let kind_str = obj
+        .get("kind")
+        .or_else(|| obj.get("mode"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("easy")
+        .trim()
+        .to_ascii_lowercase();
+    let kind = match kind_str.as_str() {
+        "none" | "off" | "disabled" => return Ok((None, shift_override)),
+        "easy" | "easy_cache" | "easycache" => StepCacheKind::EasyCache,
+        "lazy" | "lazy_cache" | "lazycache" => StepCacheKind::LazyCache,
+        other => bail!("Unsupported step_cache kind '{other}' (expected easy or lazy)"),
+    };
+    let reuse_threshold = obj
+        .get("reuse_threshold")
+        .or_else(|| obj.get("threshold"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.05)
+        .max(0.0);
+    let norm_pct = |v: f64| if v > 1.0 { (v * 0.01).clamp(0.0, 1.0) } else { v.clamp(0.0, 1.0) };
+    let start_percent = obj
+        .get("start_percent")
+        .and_then(|v| v.as_f64())
+        .map(norm_pct)
+        .unwrap_or(0.15);
+    let end_percent = obj
+        .get("end_percent")
+        .and_then(|v| v.as_f64())
+        .map(norm_pct)
+        .unwrap_or(0.95);
+    let subsample_factor = obj
+        .get("subsample_factor")
+        .and_then(|v| v.as_u64())
+        .map(|v| (v as usize).max(1))
+        .unwrap_or(8);
+    let obj_shift = obj
+        .get("shift_hint")
+        .or_else(|| obj.get("shift"))
+        .and_then(|v| v.as_f64())
+        .or(shift_override);
+    Ok((
+        Some(StepCacheConfig {
+            kind,
+            reuse_threshold,
+            start_percent,
+            end_percent,
+            subsample_factor,
+        }),
+        obj_shift,
+    ))
+}
+
+fn step_cache_stats_to_json(stats: Option<&StepCacheStats>) -> Value {
+    match stats {
+        Some(s) => json!({
+            "total_steps": s.total_steps,
+            "total_steps_skipped": s.total_steps_skipped,
+            "skipped_step_indices": s.skipped_step_indices,
+        }),
+        None => Value::Null,
+    }
 }
 
 fn parse_request_sde_options(req: &Value, sampler_str: &str) -> Option<SdeOptions> {

@@ -913,6 +913,7 @@ impl DaemonCluster {
             .unwrap_or("euler");
         let sampler = parse_sampler_kind_str(sampler_str)?;
         let attn_opts = parse_request_attention_options(req)?;
+        let (step_cache_opt, cache_shift_override) = parse_request_step_cache(req)?;
         let cfg_scale = req
             .get("cfg")
             .or_else(|| req.get("cfg_scale"))
@@ -1006,6 +1007,8 @@ impl DaemonCluster {
                 sampler,
                 attention_policy: attn_opts.policy,
                 attention_options: Some(attn_opts),
+                step_cache: step_cache_opt,
+                cache_shift_hint: cache_shift_override.unwrap_or(1.0),
                 denoise_mask: dm_opt.as_deref(),
                 secondary_denoise_mask: adm_opt.as_deref(),
                 sde: sde_opt,
@@ -1100,6 +1103,7 @@ impl DaemonCluster {
             "devices_used": leased_ords,
             "num_gpus": leased_ords.len(),
             "steps": sigmas.len().saturating_sub(1),
+            "cache_stats": step_cache_stats_to_json(sample_res.cache_stats.as_ref()),
             "engine_cache_hit": all_cache_hit,
             "zero_copy_cuda_ipc_out": zero_copy_out,
             "output_shape": out_dims,

@@ -1,4 +1,7 @@
 /target/
+/target-*/
+/.docker-cache/
+/dist/
 **/*.rs.bk
 *.safetensors
 *.gguf
