@@ -495,6 +495,8 @@ pub(super) struct XpuCtx {
     dma: Arc<StreamBox>,
     capture_list: Mutex<Handle>,
     replay_queue: Mutex<Handle>,
+    /// `XpuEvent`s that order each appended graph replay against the compute stream.
+    replay_events: Mutex<[*mut c_void; 2]>,
     vmm_granularity: usize,
     use_virtual_memory: bool,
     acct: Mutex<Accounting>,
@@ -839,6 +841,7 @@ pub unsafe fn dk_cuda_init_device(
         dma,
         capture_list: Mutex::new(std::ptr::null_mut()),
         replay_queue: Mutex::new(std::ptr::null_mut()),
+        replay_events: Mutex::new([std::ptr::null_mut(); 2]),
         vmm_granularity,
         use_virtual_memory,
         acct: Mutex::new(Accounting::default()),
@@ -929,6 +932,11 @@ pub unsafe fn dk_cuda_destroy(ctx: *mut RawCudaCtx) {
         if !q.is_null() {
             (c.g.api.zeCommandQueueDestroy)(*q);
             *q = std::ptr::null_mut();
+        }
+    }
+    if let Ok(mut evs) = c.replay_events.lock() {
+        for ev in evs.iter_mut() {
+            dk_event_destroy(std::mem::replace(ev, std::ptr::null_mut()));
         }
     }
     if let Ok(mut l) = c.capture_list.lock() {
@@ -2266,6 +2274,11 @@ pub unsafe fn dk_graph_end_capture(ctx: *mut RawCudaCtx, out_exec: *mut *mut c_v
 
 /// Appends the recorded list to the in-order compute stream. Without the immediate-append
 /// extension the replay runs on a dedicated queue between two stream synchronizations.
+///
+/// The Windows driver does not order an appended list after earlier work on the in-order
+/// immediate list (two back-to-back replays overlap there), so the append waits on an event
+/// the stream signals just before it, and the stream then waits on the event the append
+/// signals. Both events are reset on the stream itself, after their previous use completed.
 pub unsafe fn dk_graph_launch(ctx: *mut RawCudaCtx, exec: *mut c_void) -> i32 {
     let (Some(c), Some(graph)) = (ctx_ref(ctx), (exec as *const XpuGraph).as_ref()) else {
         return -1;
@@ -2278,14 +2291,22 @@ pub unsafe fn dk_graph_launch(ctx: *mut RawCudaCtx, exec: *mut c_void) -> i32 {
     }
     let mut list = graph.list;
     if let Some(append) = api.zeCommandListImmediateAppendCommandListsExp {
-        return if append(
-            s.immediate,
-            1,
-            &mut list,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-        ) == ZE_RESULT_SUCCESS
+        let Ok(mut evs) = c.replay_events.lock() else {
+            return -1;
+        };
+        for ev in evs.iter_mut() {
+            if ev.is_null() && create_event(c.context, ev) != 0 {
+                return -3;
+            }
+        }
+        let mut before = (*(evs[0] as *const XpuEvent)).event;
+        let mut after = (*(evs[1] as *const XpuEvent)).event;
+        return if (api.zeCommandListAppendEventReset)(s.immediate, before) == ZE_RESULT_SUCCESS
+            && (api.zeCommandListAppendSignalEvent)(s.immediate, before) == ZE_RESULT_SUCCESS
+            && (api.zeCommandListAppendEventReset)(s.immediate, after) == ZE_RESULT_SUCCESS
+            && append(s.immediate, 1, &mut list, after, 1, &mut before) == ZE_RESULT_SUCCESS
+            && (api.zeCommandListAppendWaitOnEvents)(s.immediate, 1, &mut after)
+                == ZE_RESULT_SUCCESS
         {
             0
         } else {
