@@ -207,7 +207,16 @@ pub struct BackendDriverHooks {
 
 fn extra_drivers() -> &'static RwLock<Vec<BackendDriverHooks>> {
     static DRIVERS: OnceLock<RwLock<Vec<BackendDriverHooks>>> = OnceLock::new();
-    DRIVERS.get_or_init(|| RwLock::new(Vec::new()))
+    DRIVERS.get_or_init(|| RwLock::new(init_builtin_backends()))
+}
+
+/// Driver hooks for the non-CUDA backends compiled into this binary.
+#[allow(unused_mut, clippy::vec_init_then_push)]
+fn init_builtin_backends() -> Vec<BackendDriverHooks> {
+    let mut hooks = Vec::new();
+    #[cfg(all(dk_no_cuda, feature = "xpu"))]
+    hooks.push(crate::xpu::driver_hooks());
+    hooks
 }
 
 fn cuda_open_dyn(device_ordinal: usize, vram_budget_bytes: usize) -> Result<Arc<dyn DeviceBackend>> {
