@@ -16,8 +16,9 @@ By default the run holds an exclusive flock on ~/gpu-claims/gpu0.lock; pass --gp
 an outer claim (such as tools/gpu-claim run) already holds the GPU. --ping-only starts the daemon,
 pings it and shuts it down without touching the GPU. --repeat N sends the same request N more
 times to the same daemon and records each run's exec_ms, which excludes the model load.
---memory records the daemon's allocation telemetry, the checkpoint's diffusion weight bytes and
-the daemon's macOS physical footprint by category after the runs.
+--memory records the daemon's allocation telemetry, the checkpoint's diffusion weight bytes, the
+daemon's macOS physical footprint by category, and its live malloc bytes next to the freed large
+blocks macOS keeps resident, after the runs.
 """
 import argparse
 import contextlib
@@ -88,6 +89,28 @@ def footprint(pid):
             if parts[7] != "TOTAL":
                 cats[" ".join(parts[7:])] = int(parts[0])
     return total, cats
+
+
+def heap(pid):
+    """macOS `vmmap -summary` for one process: bytes the malloc zones hold live, and resident
+    dirty bytes of freed large blocks that the allocator keeps cached ("Malloc Large (empty)")."""
+    out = subprocess.run(["vmmap", "-summary", str(pid)], capture_output=True, text=True).stdout
+    unit = {"B": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30}
+
+    def size(tok):
+        return int(round(float(tok[:-1]) * unit[tok[-1]])) if tok[-1] in unit else int(tok)
+
+    live, freed_cached, in_zones = None, 0, False
+    for line in out.splitlines():
+        if line.startswith("MALLOC ZONE"):
+            in_zones = True
+        elif line.startswith("Malloc Large (empty)"):
+            # VIRTUAL RESIDENT DIRTY ...
+            freed_cached = size(line[len("Malloc Large (empty)"):].split()[2])
+        elif in_zones and line.startswith("TOTAL"):
+            # TOTAL VIRTUAL RESIDENT DIRTY SWAPPED COUNT ALLOCATED ...
+            live = size(line.split()[6])
+    return live, freed_cached
 
 
 @contextlib.contextmanager
@@ -221,19 +244,24 @@ def main():
         if a.memory:
             st = client.status()
             total, cats = footprint(st["pid"])
-            tel = st["wddm_and_host_memory"]
+            heap_live, heap_freed_cached = heap(st["pid"])
+            # The daemon reports one entry per device it has opened; these runs use device 0.
+            dev = st["devices"][0]["status"]
+            tel = dev["wddm_and_host_memory"]
             memory = {
                 "checkpoint_weight_bytes": weight_bytes(a.ckpt or meta["dk_ckpt"]),
-                "model_allocated_bytes": st["model_allocated_vmm_bytes"],
-                "allocated_bytes": st["allocated_vmm_bytes"],
-                "peak_allocated_bytes": st["peak_vmm_bytes"],
-                "budget_bytes": st["budget_bytes"],
+                "model_allocated_bytes": dev["model_allocated_vmm_bytes"],
+                "allocated_bytes": dev["allocated_vmm_bytes"],
+                "peak_allocated_bytes": dev["peak_vmm_bytes"],
+                "budget_bytes": dev["budget_bytes"],
                 "local_budget_bytes": tel["local_budget_bytes"],
                 "nonlocal_spill_bytes": tel["nonlocal_spill_bytes"],
                 "pinned_host_bytes": tel["pinned_host_bytes"],
                 "is_integrated": tel["is_integrated"],
                 "process_footprint_bytes": total,
                 "footprint_dirty_bytes_by_category": cats,
+                "malloc_live_bytes": heap_live,
+                "malloc_freed_cached_dirty_bytes": heap_freed_cached,
             }
     out = resp.tensors["latent"].to_numpy().reshape(target.shape)
     save_file({"final_latent_model": np.ascontiguousarray(out, dtype=np.float32)},
