@@ -137,10 +137,10 @@ inline float mx_scale(device const uchar* s, uint row, uint kb, uint col_tiles) 
 //
 // 64 x 64 output tile per 128-thread group, four simdgroups of 32 x 32 (4 x 4 fragments of
 // 8 x 8), K step 16. Tiles are staged in threadgroup memory in type TS: the input type itself for
-// FP32 and FP16, native `bfloat` for BF16 on Apple9+ (DK_NATIVE_BF16), and FP32 for FP8, whose
-// dequantized values the loader scales. M1/M2 lack bfloat simdgroup MMA, so there BF16 stages as
-// half after a per-row power-of-two scale that the epilogue divides back out: exact, and no
-// value exceeds the half range. Fragments accumulate in FP32. Half and bfloat fragments run
+// FP32 and FP16, native `bfloat` for BF16 on Apple9+ (DK_NATIVE_BF16), half for per-tensor FP8,
+// and FP32 for MXFP8, whose block-scaled values the loader computes. M1/M2 lack bfloat simdgroup
+// MMA, so there BF16 stages as half after a per-row power-of-two scale that the epilogue divides
+// back out: exact, and no value exceeds the half range. Fragments accumulate in FP32. Half and bfloat fragments run
 // about 9x faster than FP32 ones on an M4 Max.
 // ---------------------------------------------------------------------------------------------
 
@@ -167,6 +167,12 @@ inline float stage(float v, float) { return v; }
 inline half stage(half v, half) { return v; }
 inline float stage(ushort v, float) { return to_f(v); }
 inline float stage(uchar v, float) { return to_f(v); }
+// E4M3 shifted into the FP16 bit layout is exact up to a 2^8 exponent bias difference, subnormals
+// included; only the NaN codes 0x7f / 0xff need their own case.
+inline half stage(uchar v, half) {
+    const half h = as_type<half>(ushort((uint(v & 0x80u) << 8) | (uint(v & 0x7fu) << 7))) * half(256.0h);
+    return (v & 0x7fu) == 0x7fu ? half(NAN) : h;
+}
 // Only named by the unscaled branch of a row-scaled instance, which never runs it.
 inline half stage(ushort v, half) { return half(to_f(v)); }
 #if DK_NATIVE_BF16
@@ -358,7 +364,10 @@ DK_GEMM_INSTANCE(dk_gemm_bf16_f32, ushort, bfloat, float, false)
 DK_GEMM_INSTANCE(dk_gemm_bf16, ushort, half, ushort, true)
 DK_GEMM_INSTANCE(dk_gemm_bf16_f32, ushort, half, float, true)
 #endif
-DK_GEMM_INSTANCE(dk_gemm_fp8_bf16, uchar, float, ushort, false)
+// Per-tensor FP8 stages exactly as half (|E4M3| <= 448); MXFP8 applies its E8M0 block scales
+// while staging, which can leave the half range, so it stages as FP32.
+DK_GEMM_INSTANCE(dk_gemm_fp8_bf16, uchar, half, ushort, false)
+DK_GEMM_INSTANCE(dk_gemm_mxfp8_bf16, uchar, float, ushort, false)
 
 // Exact INT8 GEMM with INT32 accumulation: C_i32[M, N] = A_i8[M, K] @ B_i8[N, K]^T.
 // 64 x 64 tile, 256 threads, 4 x 4 outputs per thread.

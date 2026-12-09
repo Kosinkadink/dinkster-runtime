@@ -1706,8 +1706,9 @@ static const char* dk_gemm_kernel(int dtype_code) {
         case 3:
             return "dk_gemm_s8_s32";
         case 4:
-        case 6:
             return "dk_gemm_fp8_bf16";
+        case 6:
+            return "dk_gemm_mxfp8_bf16";
         case 5:
             return "dk_gemm_bf16_f32";
         default:
