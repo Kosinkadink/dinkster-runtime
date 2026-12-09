@@ -54,6 +54,9 @@ pub enum BackendKind {
 pub mod traits;
 pub use traits::*;
 
+#[cfg(feature = "vulkan")]
+pub mod vulkan;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DType {
     F32,
