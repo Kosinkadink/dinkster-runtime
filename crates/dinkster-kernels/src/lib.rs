@@ -30,6 +30,14 @@ pub use xpu::basic::{
 // XPU quant kernel re-exports follow this line.
 
 // XPU attention kernel re-exports follow this line.
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+pub use xpu::attention::{
+    dk_cudnn_sdpa_fwd, dk_fa2_fwd, dk_fa2_splitkv_decode, dk_fa2_splitkv_scratch_bytes, dk_fa_tma_ws_fwd,
+    dk_flash_attn_bf16, dk_flash_attn_f16, dk_fp8_pvskip_attn_bf16, dk_get_attention_workspace,
+    dk_gqa_decode_fallback_bf16, dk_has_cute_fa2, dk_kv_cache_write_prefill_bf16, dk_llm_sample_token_bf16,
+    dk_masked_biased_sdpa_bf16, dk_sage3_nvfp4_attn_fwd, dk_sdpa_f32, dk_set_attention_workspace,
+    dk_softmax_rows_bf16, dk_strided_sdpa_f32, dk_t5_rel_pos_bias_f32,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputAct {
