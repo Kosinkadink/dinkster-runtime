@@ -63,6 +63,16 @@ pub use xpu::control_window::{
 };
 
 // XPU quant kernel re-exports follow this line.
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+pub use xpu::quant::{
+    dk_apply_prequant_or_smooth, dk_bf16_gemv_fused, dk_dequant_convrot_i8_to_f32, dk_fp8_dequant_tile, dk_fp8_gemv_fused_bf16,
+    dk_fp8_quant_act, dk_gguf_dequant_tile, dk_gguf_gemv_fused_bf16, dk_hadamard_quant_int8_bf16, dk_hadamard_quant_int8_f16,
+    dk_int8_dequant_epilogue_bf16, dk_int8_dequant_epilogue_f16, dk_int8_embedding_gather_bf16, dk_int8_gemv_convrot_fused,
+    dk_llm_embed_gather_bf16, dk_llm_embed_gather_fp8_bf16, dk_mxfp8_dequant_tile, dk_mxfp8_gemv_fused_bf16,
+    dk_nvfp4_dequant_tile, dk_nvfp4_gemm, dk_nvfp4_gemv_fused_bf16, dk_nvfp4_w4a16_mma_gemm, dk_rotate_quant_f32_to_i8,
+    dk_svd_residual_m1_bf16, launch_cutlass_int8_dequant, launch_cutlass_int8_dequant_residual,
+    launch_quantize_int8_rowwise_convrot64_kernel,
+};
 
 // XPU attention kernel re-exports follow this line.
 
