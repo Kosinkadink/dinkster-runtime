@@ -14,7 +14,7 @@ fn build_metal_hal() -> bool {
     }
     let dir = Path::new("metal");
     println!("cargo:rerun-if-changed=metal/dk_metal.h");
-    build_metal::embed_msl("dk_hal_msl.h", &[("DK_MSL_HAL", &dir.join("hal_kernels.metal"))]);
+    build_metal::embed_msl("dk_hal_msl.h", &[("DK_MSL_HAL", &[&dir.join("hal_kernels.metal")])]);
     build_metal::compile_objc_static("dk_hal_metal", &[&dir.join("metal_hal.m")], &[dir]);
     true
 }

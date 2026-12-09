@@ -43,4 +43,10 @@ threadgroupMemory:(NSUInteger)tgmem;
 
 @end
 
+// Class-side contract of the HAL's `DkMtlStream` class, looked up by name at run time: the
+// stream a NULL `stream` argument means (the compute stream of the first open context).
+@protocol DkMtlStreamClass <NSObject>
++ (nullable id<DkMtlStream>)defaultStream;
+@end
+
 #endif

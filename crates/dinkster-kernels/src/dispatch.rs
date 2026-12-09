@@ -225,6 +225,8 @@ fn registered_dispatches() -> &'static RwLock<Vec<&'static KernelDispatch>> {
         if cfg!(feature = "cuda") {
             v.push(&CUDA_KERNEL_DISPATCH);
         }
+        #[cfg(all(feature = "metal", not(feature = "cuda"), target_os = "macos"))]
+        v.push(&crate::metal::METAL_KERNEL_DISPATCH);
         v.push(&CPU_STUB_KERNEL_DISPATCH);
         RwLock::new(v)
     })
