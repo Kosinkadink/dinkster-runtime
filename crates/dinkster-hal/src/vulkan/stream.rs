@@ -12,7 +12,7 @@ use ash::vk;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 /// Bytes moved through one staging buffer per copy command.
 pub(crate) const STAGING_CHUNK: usize = 32 << 20;
@@ -44,8 +44,9 @@ struct Batch {
     staged_bytes: usize,
     staging: Vec<Staging>,
     host_copies: Vec<HostCopy>,
-    waits: Vec<(vk::Semaphore, u64)>,
-    keep_alive: Vec<Arc<Stream>>,
+    /// Points on other streams this batch waits for. When the batch retires, those points
+    /// have completed too, so their deferred host copies are retired along with it.
+    deps: Vec<(Arc<Stream>, u64)>,
 }
 
 struct State {
@@ -56,6 +57,11 @@ struct State {
     spare: Vec<vk::CommandBuffer>,
     capture: Option<Batch>,
     capture_error: Option<String>,
+    /// Dependencies of retired batches whose own host copies still have to be retired, one
+    /// entry per stream; drained after this stream's lock is released, so two streams never
+    /// hold each other's locks. Weak, so streams that wait on each other can still drop; a
+    /// dropped stream has already run its host copies.
+    pending_deps: Vec<(Weak<Stream>, u64)>,
 }
 
 // SAFETY: raw host pointers in `HostCopy` are caller-owned destinations whose lifetime the
@@ -113,6 +119,7 @@ impl Stream {
                 spare: Vec::new(),
                 capture: None,
                 capture_error: None,
+                pending_deps: Vec::new(),
             }),
         }))
     }
@@ -249,7 +256,7 @@ impl Stream {
         cmd: vk::CommandBuffer,
         value: u64,
         prev: u64,
-        extra: &[(vk::Semaphore, u64)],
+        extra: &[(Arc<Stream>, u64)],
     ) -> Result<()> {
         let mut sems = Vec::with_capacity(extra.len() + 1);
         let mut vals = Vec::with_capacity(extra.len() + 1);
@@ -257,9 +264,9 @@ impl Stream {
             sems.push(self.timeline);
             vals.push(prev);
         }
-        for &(s, v) in extra {
-            sems.push(s);
-            vals.push(v);
+        for (s, v) in extra {
+            sems.push(s.timeline);
+            vals.push(*v);
         }
         let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; sems.len()];
         let signal = [self.timeline];
@@ -299,7 +306,7 @@ impl Stream {
         let d = &self.shared.device;
         unsafe { d.end_command_buffer(batch.cmd) }?;
         let value = st.last_submitted + 1;
-        self.submit(batch.cmd, value, st.last_submitted, &batch.waits)?;
+        self.submit(batch.cmd, value, st.last_submitted, &batch.deps)?;
         st.last_submitted = value;
         batch.value = value;
         st.inflight_staged += batch.staged_bytes;
@@ -328,12 +335,22 @@ impl Stream {
                 unsafe { std::ptr::copy_nonoverlapping(hc.src, hc.dst, hc.len) };
             }
             self.shared.release_staging(b.staging);
-            unsafe {
-                self.shared
-                    .device
-                    .reset_command_buffer(b.cmd, vk::CommandBufferResetFlags::empty())
-            }?;
-            st.spare.push(b.cmd);
+            for (s, v) in b.deps {
+                let weak = Arc::downgrade(&s);
+                match st.pending_deps.iter_mut().find(|(w, _)| w.ptr_eq(&weak)) {
+                    Some(entry) => entry.1 = entry.1.max(v),
+                    None => st.pending_deps.push((weak, v)),
+                }
+            }
+            // Graph launches are tracked without a command buffer of their own.
+            if b.cmd != vk::CommandBuffer::null() {
+                unsafe {
+                    self.shared
+                        .device
+                        .reset_command_buffer(b.cmd, vk::CommandBufferResetFlags::empty())
+                }?;
+                st.spare.push(b.cmd);
+            }
         }
         Ok(())
     }
@@ -366,8 +383,37 @@ impl Stream {
 
     pub(crate) fn wait_and_retire(&self, target: u64) -> Result<()> {
         self.wait_value(target)?;
-        let mut st = self.lock();
-        self.retire_locked(&mut st, target)
+        {
+            let mut st = self.lock();
+            self.retire_locked(&mut st, target)?;
+        }
+        self.drain_deps()
+    }
+
+    /// Retires every batch up to `upto` that has already completed, without waiting.
+    fn retire_completed(&self, upto: u64) -> Result<()> {
+        {
+            let mut st = self.lock();
+            let done = unsafe {
+                self.shared
+                    .device
+                    .get_semaphore_counter_value(self.timeline)
+            }?;
+            self.retire_locked(&mut st, done.min(upto))?;
+        }
+        self.drain_deps()
+    }
+
+    /// Retires the completed work that retired batches waited on, so a host copy issued on
+    /// another stream is visible once anything ordered after it is known to be complete.
+    fn drain_deps(&self) -> Result<()> {
+        let deps = std::mem::take(&mut self.lock().pending_deps);
+        for (s, v) in deps {
+            if let Some(s) = s.upgrade() {
+                s.retire_completed(v)?;
+            }
+        }
+        Ok(())
     }
 
     /// Value of the most recent submission (`0` before the first one).
@@ -406,8 +452,7 @@ impl Stream {
             }
             st.open.as_mut().expect("open batch exists")
         };
-        batch.waits.push((other.timeline, value));
-        batch.keep_alive.push(Arc::clone(other));
+        batch.deps.push((Arc::clone(other), value));
         Ok(())
     }
 
@@ -593,8 +638,7 @@ impl Stream {
             stream: Arc::clone(self),
             cmd: batch.cmd,
             staging: batch.staging,
-            waits: batch.waits,
-            _keep_alive: batch.keep_alive,
+            deps: batch.deps,
             last_launch: AtomicU64::new(0),
         })
     }
@@ -610,8 +654,13 @@ impl Stream {
         }
         self.flush_locked(&mut st)?;
         let value = st.last_submitted + 1;
-        self.submit(graph.cmd, value, st.last_submitted, &graph.waits)?;
+        self.submit(graph.cmd, value, st.last_submitted, &graph.deps)?;
         st.last_submitted = value;
+        st.inflight.push_back(Batch {
+            value,
+            deps: graph.deps.clone(),
+            ..Default::default()
+        });
         graph.last_launch.store(value, Ordering::Release);
         self.reap_locked(&mut st)
     }
@@ -633,6 +682,7 @@ impl Drop for Stream {
                 spare: Vec::new(),
                 capture: None,
                 capture_error: None,
+                pending_deps: Vec::new(),
             },
         );
         let _ = self.flush_locked(&mut st);
@@ -665,8 +715,7 @@ pub struct Graph {
     stream: Arc<Stream>,
     cmd: vk::CommandBuffer,
     staging: Vec<Staging>,
-    waits: Vec<(vk::Semaphore, u64)>,
-    _keep_alive: Vec<Arc<Stream>>,
+    deps: Vec<(Arc<Stream>, u64)>,
     last_launch: AtomicU64,
 }
 
@@ -732,9 +781,13 @@ impl Event {
         }
     }
 
+    /// Non-blocking completion query (`cudaEventQuery`). Once it returns `true`, host
+    /// destinations of pageable copies recorded before the event hold their data.
     pub fn is_complete(&self) -> bool {
         match self.point() {
-            Some((src, value)) => src.completed_value() >= value,
+            Some((src, value)) => {
+                src.completed_value() >= value && src.retire_completed(value).is_ok()
+            }
             None => true,
         }
     }

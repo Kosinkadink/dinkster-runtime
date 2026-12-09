@@ -77,6 +77,47 @@ fn copies_fills_and_cross_stream_events_match_host_model() {
     ctx.free(b, bm);
 }
 
+/// A pageable readback is visible to the host as soon as an event recorded after it reports
+/// completion, and as soon as a stream that waited on that event is synchronized.
+#[test]
+fn pageable_readback_is_visible_once_a_later_event_completes() {
+    let Some(ctx) = open(1 << 30) else { return };
+    let n = 1 << 20;
+    let (p, pm) = ctx.alloc(n).unwrap();
+    let (c, d) = (&ctx.compute, &ctx.dma);
+    c.memset(p, 0x37, n).unwrap();
+
+    let mut polled = vec![0u8; n];
+    unsafe { c.memcpy_d2h(polled.as_mut_ptr(), p, n) }.unwrap();
+    let ev = Event::new();
+    ev.record(c).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !ev.is_complete() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "event never completed"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        polled.iter().all(|&x| x == 0x37),
+        "readback stale after the event reported completion"
+    );
+
+    let mut joined = vec![0u8; n];
+    unsafe { c.memcpy_d2h(joined.as_mut_ptr(), p, n) }.unwrap();
+    let ev = Event::new();
+    ev.record(c).unwrap();
+    ev.wait_on(d).unwrap();
+    d.synchronize().unwrap();
+    assert!(
+        joined.iter().all(|&x| x == 0x37),
+        "readback stale after synchronizing a stream that waited on it"
+    );
+
+    ctx.free(p, pm);
+}
+
 /// A captured graph re-reads pinned host memory at every launch, like a CUDA graph, and a
 /// pageable copy inside a capture invalidates it instead of baking in stale data.
 #[test]
