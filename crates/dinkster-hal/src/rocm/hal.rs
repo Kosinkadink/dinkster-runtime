@@ -55,6 +55,20 @@ pub(crate) struct HipCtx {
 
 const STAGE_CHUNK_BYTES: usize = 32 << 20;
 
+/// Bit `d` is set while device `d` has unmapped VMM memory since its last GPU TLB flush.
+///
+/// Linux amdgpu before 566ed98e48be ("drm/amdgpu: fix TLB invalidation fence handling v4",
+/// Linux 7.4) skips the TLB flush after an unmap when VRAM is CPU-visible (Resizable BAR), so
+/// kernels reach a later mapping at a reused virtual address through the old pages
+/// (ROCm/TheRock#8744). Freeing a `hipMalloc` buffer makes KFD flush, so the first map after an
+/// unmap does that first. The lock spans each whole map and unmap, so no thread can map an
+/// address that another thread unmapped after the flush.
+static TLB_FLUSH_PENDING: Mutex<u64> = Mutex::new(0);
+
+fn device_bit(dev: c_int) -> u64 {
+    1u64 << (dev as u32 % 64)
+}
+
 thread_local! {
     static BOUND_DEVICE: Cell<c_int> = const { Cell::new(-1) };
 }
@@ -230,6 +244,17 @@ impl HipCtx {
             }
             return Ok((p, 0));
         }
+        let mut pending = TLB_FLUSH_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let bit = device_bit(self.info.device_ordinal);
+        if *pending & bit != 0 {
+            let mut p = std::ptr::null_mut();
+            if (a.malloc)(&mut p, 4 << 20) != HIP_SUCCESS || p.is_null() {
+                clear_error(a);
+                return Err(-101);
+            }
+            (a.free)(p);
+            *pending &= !bit;
+        }
         let mut va = std::ptr::null_mut();
         if (a.mem_address_reserve)(&mut va, aligned, self.granularity, std::ptr::null_mut(), 0) != HIP_SUCCESS {
             clear_error(a);
@@ -256,6 +281,9 @@ impl HipCtx {
                 (a.mem_unmap)(va, aligned);
                 (a.mem_release)(handle);
                 (a.mem_address_free)(va, aligned);
+                if cfg!(target_os = "linux") {
+                    *pending |= bit;
+                }
                 return Err(-104);
             }
         }
@@ -266,9 +294,13 @@ impl HipCtx {
         if handle == 0 {
             (a.free)(ptr);
         } else {
+            let mut pending = TLB_FLUSH_PENDING.lock().unwrap_or_else(|e| e.into_inner());
             (a.mem_unmap)(ptr, mapped);
             (a.mem_release)(handle as *mut c_void);
             (a.mem_address_free)(ptr, mapped);
+            if cfg!(target_os = "linux") {
+                *pending |= device_bit(self.info.device_ordinal);
+            }
         }
         clear_error(a);
     }

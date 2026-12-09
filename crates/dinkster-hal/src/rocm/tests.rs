@@ -152,6 +152,26 @@ fn test_vram_governance_demotes_under_external_pressure_and_repromotes() {
     );
 }
 
+/// Device writes reach a buffer mapped at an address that an earlier buffer just gave back
+/// (ROCm/TheRock#8744). The memset runs as a kernel, so a stale GPU translation sends it to the
+/// old pages, while the download goes through the copy engine and reads the new ones.
+#[test]
+fn test_reused_vmm_addresses_reach_their_new_pages() {
+    let Some(rb) = open_or_skip(1 << 30) else { return };
+    let be = rb.cuda_compat().clone();
+    let bytes = 8 << 20;
+    for round in 1..=16u8 {
+        let buf = VmmAllocation::alloc(&be, bytes).unwrap();
+        unsafe {
+            crate::memset_async(buf.as_ptr() as *mut std::ffi::c_void, round as i32, bytes, be.compute_stream()).unwrap()
+        };
+        be.sync_compute().unwrap();
+        let got = buf.download_vec::<u8>(0, bytes).unwrap();
+        let wrong = got.iter().filter(|&&b| b != round).count();
+        assert_eq!(wrong, 0, "round {round}: {wrong} of {bytes} bytes missed the memset");
+    }
+}
+
 /// A compute-stream copy that waits on a DMA-stream event sees the DMA upload, and a captured
 /// graph re-reads its source on every replay.
 #[test]
