@@ -14,7 +14,14 @@ forward pass from the error growth of a multi-step trajectory.
 
 By default the run holds an exclusive flock on ~/gpu-claims/gpu0.lock; pass --gpu-lock none when
 an outer claim (such as tools/gpu-claim run) already holds the GPU. --ping-only starts the daemon,
-pings it and shuts it down without touching the GPU.
+pings it and shuts it down without touching the GPU. --repeat N sends the same request N more
+times to the same daemon and records each run's exec_ms, which excludes the model load.
+--perturb-seeds N adds N start latents perturbed by about one BF16 rounding step and reports each
+seed's score and the mean (seed 0 is the captured latent); --compare-dir scores them seed by seed
+against another run's outputs, such as the same backend with exact attention.
+--memory records the daemon's allocation telemetry, the checkpoint's diffusion weight bytes, the
+daemon's macOS physical footprint by category, and its live malloc bytes next to the freed large
+blocks macOS keeps resident, after the runs.
 """
 import argparse
 import contextlib
@@ -57,6 +64,56 @@ def metrics(ref, out):
         "mean_abs_diff": float(d.mean()),
         "finite": bool(np.isfinite(b).all()),
     }
+
+
+def weight_bytes(path):
+    """Bytes of the diffusion model's tensors in a safetensors file (all tensors when the file
+    holds the diffusion model alone, else those under `model.diffusion_model.`)."""
+    import struct
+
+    with open(path, "rb") as f:
+        header = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
+    spans = {k: v["data_offsets"][1] - v["data_offsets"][0] for k, v in header.items() if k != "__metadata__"}
+    prefixed = {k: n for k, n in spans.items() if k.startswith("model.diffusion_model.")}
+    return sum((prefixed or spans).values())
+
+
+def footprint(pid):
+    """macOS `footprint` for one process: total physical footprint and dirty bytes per category."""
+    out = subprocess.run(["footprint", "-p", str(pid), "-f", "bytes"], capture_output=True, text=True).stdout
+    total, cats = None, {}
+    for line in out.splitlines():
+        if "Footprint:" in line:
+            total = int(line.split("Footprint:")[1].split()[0])
+            continue
+        # "<dirty> B <clean> B <reclaimable> B <regions> <category>"
+        parts = line.split()
+        if len(parts) >= 8 and parts[0].isdigit() and parts[1] == "B" and parts[6].isdigit():
+            if parts[7] != "TOTAL":
+                cats[" ".join(parts[7:])] = int(parts[0])
+    return total, cats
+
+
+def heap(pid):
+    """macOS `vmmap -summary` for one process: bytes the malloc zones hold live, and resident
+    dirty bytes of freed large blocks that the allocator keeps cached ("Malloc Large (empty)")."""
+    out = subprocess.run(["vmmap", "-summary", str(pid)], capture_output=True, text=True).stdout
+    unit = {"B": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30}
+
+    def size(tok):
+        return int(round(float(tok[:-1]) * unit[tok[-1]])) if tok[-1] in unit else int(tok)
+
+    live, freed_cached, in_zones = None, 0, False
+    for line in out.splitlines():
+        if line.startswith("MALLOC ZONE"):
+            in_zones = True
+        elif line.startswith("Malloc Large (empty)"):
+            # VIRTUAL RESIDENT DIRTY ...
+            freed_cached = size(line[len("Malloc Large (empty)"):].split()[2])
+        elif in_zones and line.startswith("TOTAL"):
+            # TOTAL VIRTUAL RESIDENT DIRTY SWAPPED COUNT ALLOCATED ...
+            live = size(line.split()[6])
+    return live, freed_cached
 
 
 @contextlib.contextmanager
@@ -132,6 +189,15 @@ def main():
     p.add_argument("--endpoint", default=None, help="use a running daemon (tcp://host:port or unix://path)")
     p.add_argument("--attention-policy", default=None, help="optional diffusion_sample attention_policy preset")
     p.add_argument("--ping-only", action="store_true")
+    p.add_argument("--memory", action="store_true",
+                   help="record the daemon's allocations and physical footprint after the runs")
+    p.add_argument("--repeat", type=int, default=0,
+                   help="send the request N more times to the same daemon and record each exec_ms (warm runs)")
+    p.add_argument("--perturb-seeds", type=int, default=0,
+                   help="also run N perturbed start latents, x_init * (1 + 2^-9 * N(0, 1)) from "
+                        "numpy default_rng(seed) for seeds 1..N, and score each against the reference")
+    p.add_argument("--compare-dir", default=None,
+                   help="with --perturb-seeds: another run's out-dir; score each seed against its <tag>_seed<s> file")
     a = p.parse_args()
 
     stamp = time.strftime("%Y%m%dT%H%M%S")
@@ -178,6 +244,40 @@ def main():
         t0 = time.time()
         resp = client.diffusion_sample(a.ckpt or meta["dk_ckpt"], ref["x_init"], ref["pos_c_crossattn"], sigmas, **kw)
         wall_s = time.time() - t0
+        exec_ms_runs = []
+        for _ in range(a.repeat):
+            again = client.diffusion_sample(a.ckpt or meta["dk_ckpt"], ref["x_init"], ref["pos_c_crossattn"], sigmas, **kw)
+            exec_ms_runs.append(again.header["exec_ms"])
+        seed_outs = []
+        for seed in range(1, a.perturb_seeds + 1):
+            x0 = ref["x_init"].astype(np.float64)
+            noise = np.random.default_rng(seed).standard_normal(x0.shape)
+            xs = (x0 * (1.0 + 2.0 ** -9 * noise)).astype(np.float32)
+            r = client.diffusion_sample(a.ckpt or meta["dk_ckpt"], xs, ref["pos_c_crossattn"], sigmas, **kw)
+            seed_outs.append(r.tensors["latent"].to_numpy().reshape(target.shape))
+        memory = None
+        if a.memory:
+            st = client.status()
+            total, cats = footprint(st["pid"])
+            heap_live, heap_freed_cached = heap(st["pid"])
+            # The daemon reports one entry per device it has opened; these runs use device 0.
+            dev = st["devices"][0]["status"]
+            tel = dev["wddm_and_host_memory"]
+            memory = {
+                "checkpoint_weight_bytes": weight_bytes(a.ckpt or meta["dk_ckpt"]),
+                "model_allocated_bytes": dev["model_allocated_vmm_bytes"],
+                "allocated_bytes": dev["allocated_vmm_bytes"],
+                "peak_allocated_bytes": dev["peak_vmm_bytes"],
+                "budget_bytes": dev["budget_bytes"],
+                "local_budget_bytes": tel["local_budget_bytes"],
+                "nonlocal_spill_bytes": tel["nonlocal_spill_bytes"],
+                "pinned_host_bytes": tel["pinned_host_bytes"],
+                "is_integrated": tel["is_integrated"],
+                "process_footprint_bytes": total,
+                "footprint_dirty_bytes_by_category": cats,
+                "malloc_live_bytes": heap_live,
+                "malloc_freed_cached_dirty_bytes": heap_freed_cached,
+            }
     out = resp.tensors["latent"].to_numpy().reshape(target.shape)
     save_file({"final_latent_model": np.ascontiguousarray(out, dtype=np.float32)},
               os.path.join(run_dir, f"{tag}_{stamp}.safetensors"))
@@ -187,6 +287,8 @@ def main():
         "ref_precision": meta["precision"],
         "dk_header": {k: v for k, v in resp.header.items() if k != "tensors"},
         "wall_s": wall_s,
+        "exec_ms_runs": exec_ms_runs,
+        "memory": memory,
         "ignored_reference_conds": ignored,
         "first_step_only": a.first_step,
         "final_latent_vs_ref": metrics(target, out),
@@ -196,6 +298,24 @@ def main():
         # sigma the denoised latent scales this output's error by sigma.
         xi = ref["x_init"].astype(np.float64).reshape(out.shape)
         result["model_output_vs_ref"] = metrics((xi - target.reshape(out.shape)) / sigmas[0], (xi - out) / sigmas[0])
+    if a.perturb_seeds:
+        # Seed 0 is the captured start latent; every seed is scored against the same reference.
+        outs = [out] + seed_outs
+        pert = {"seeds": list(range(len(outs))), "perturbation": "x_init * (1 + 2^-9 * default_rng(seed).standard_normal)"}
+        for s_i, o in enumerate(outs):
+            save_file({"final_latent_model": np.ascontiguousarray(o, dtype=np.float32)},
+                      os.path.join(run_dir, f"{tag}_seed{s_i}.safetensors"))
+        scores = {"vs_ref": [metrics(target, o)["cosine_sim"] for o in outs]}
+        if a.compare_dir:
+            scores["vs_compare_dir"] = [
+                metrics(load_file(os.path.join(a.compare_dir, f"{tag}_seed{s_i}.safetensors"))["final_latent_model"]
+                        .reshape(o.shape), o)["cosine_sim"] for s_i, o in enumerate(outs)]
+            pert["compare_dir"] = os.path.abspath(a.compare_dir)
+        for k, v in scores.items():
+            pert[k] = v
+            pert[k + "_mean"] = float(np.mean(v))
+            pert[k + "_range"] = [float(min(v)), float(max(v))]
+        result["perturbed_starts"] = pert
     if a.compare_to:
         other = load_file(a.compare_to)["final_latent_model"].reshape(out.shape)
         result["compare_to"] = os.path.basename(a.compare_to)
