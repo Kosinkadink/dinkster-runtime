@@ -56,6 +56,25 @@ pub use xpu::quant::{
     launch_quantize_int8_rowwise_convrot64_kernel,
 };
 
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+pub use xpu::norm_rope::{
+    dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16, dk_fused_qk_rms_rope_2x2_inplace_bf16, dk_gated_residual_adaln_bf16,
+    dk_groupnorm_silu_nhwc_bf16, dk_layernorm_adaln_bf16, dk_qk_rms_rope_decode_bf16, dk_qk_rms_rope_split_half_bf16,
+    dk_qk_rms_rope_split_half_f16, dk_rms_adaln_segmented_bf16, dk_rms_modulate_bf16, dk_rms_rope_2x2_strided_bf16,
+    dk_rms_tanh_gated_residual_bf16, dk_rms_tanh_resid_rms_modulate_bf16, dk_rope_per_head_bf16,
+    dk_strided_rms_split_rope_bf16, dk_wan_rms_norm_nthwc_bf16,
+};
+
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+pub use xpu::attention::{
+    ck_int8_sdpa_strided, dk_cudnn_sdpa_fwd, dk_fa2_fwd, dk_fa2_splitkv_decode, dk_fa2_splitkv_scratch_bytes,
+    dk_fa_tma_ws_fwd, dk_flash_attn_bf16, dk_flash_attn_f16, dk_fp8_pvskip_attn_bf16, dk_get_attention_workspace,
+    dk_gqa_decode_fallback_bf16, dk_has_cute_fa2, dk_kv_cache_write_prefill_bf16, dk_llm_sample_token_bf16,
+    dk_masked_biased_sdpa_bf16, dk_sage3_nvfp4_attn_fwd, dk_sdpa_f32, dk_set_attention_workspace,
+    dk_softmax_rows_bf16, dk_strided_sdpa_f32, dk_t5_rel_pos_bias_f32, sol_attn_workspace_bytes,
+    spark_attn_workspace_bytes,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputAct {
     None = 0,
