@@ -80,7 +80,14 @@ void dk_im2col_2d_slice_nhwc_bf16(const void* x_bf16, void* col_bf16, int64_t ro
     const uint64_t total = (uint64_t)row_count * (uint64_t)kh * (uint64_t)kw * (uint64_t)c_in;
     DkConvIm2col2dParams p = {row_offset, total,  h_in,     w_in,     c_in,    h_out,   w_out,
                               kh,         kw,     stride_h, stride_w, pad_top, pad_left};
-    conv_linear2("dk_im2col_2d_nhwc_bf16", x_bf16, col_bf16, &p, sizeof(p), p.total, stream);
+    // Device pointers are buffer contents addresses, so host alignment is device alignment.
+    const int vec = c_in % 8 == 0 && (((uintptr_t)x_bf16 | (uintptr_t)col_bf16) & 15) == 0 &&
+                    total / 8 <= UINT32_MAX && (uint64_t)(row_offset + row_count) <= UINT32_MAX;
+    if (vec) {
+        conv_linear2("dk_im2col_2d_nhwc_bf16_v8", x_bf16, col_bf16, &p, sizeof(p), total / 8, stream);
+    } else {
+        conv_linear2("dk_im2col_2d_nhwc_bf16", x_bf16, col_bf16, &p, sizeof(p), p.total, stream);
+    }
 }
 
 void dk_im2col_2d_nhwc_bf16(const void* x_bf16, void* col_bf16, int n, int h_in, int w_in, int c_in, int h_out,

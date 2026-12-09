@@ -93,6 +93,36 @@ kernel void dk_im2col_2d_nhwc_bf16(device const ushort* x [[buffer(0)]],
     }
 }
 
+// The same copy 8 channels (16 bytes) per item, for c_in % 8 == 0, 16-byte aligned buffers and
+// indices that fit in 32 bits (checked by the launcher).
+kernel void dk_im2col_2d_nhwc_bf16_v8(device const uint4* x [[buffer(0)]],
+                                      device uint4* col [[buffer(1)]],
+                                      constant ConvIm2col2dParams& p [[buffer(2)]],
+                                      CONV_ARGS) {
+    const uint cv = uint(p.c_in) >> 3;
+    const uint k_area = uint(p.kh * p.kw);
+    const uint total = uint(p.total >> 3);
+    for (uint i = gid; i < total; i += gsz) {
+        const uint seg = i / cv;
+        const uint c8 = i - seg * cv;
+        const uint k_idx = seg % k_area;
+        const uint out_pix = uint(p.row_offset) + seg / k_area;
+        const uint ow = out_pix % uint(p.w_out);
+        const uint rem = out_pix / uint(p.w_out);
+        const uint oh = rem % uint(p.h_out);
+        const uint b = rem / uint(p.h_out);
+        const int r = int(k_idx / uint(p.kw));
+        const int s = int(k_idx) - r * p.kw;
+        const int ih = int(oh) * p.stride_h - p.pad_top + r;
+        const int iw = int(ow) * p.stride_w - p.pad_left + s;
+        uint4 v = uint4(0u);
+        if (uint(ih) < uint(p.h_in) && uint(iw) < uint(p.w_in)) {
+            v = x[((ulong(b) * uint(p.h_in) + uint(ih)) * uint(p.w_in) + uint(iw)) * cv + c8];
+        }
+        col[i] = v;
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // NHWC embedding add, 2x nearest upsample, 2x average pool
 // ---------------------------------------------------------------------------------------------
