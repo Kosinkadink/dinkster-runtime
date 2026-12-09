@@ -54,6 +54,9 @@ pub enum BackendKind {
 pub mod traits;
 pub use traits::*;
 
+#[cfg(all(feature = "metal", not(feature = "cuda"), target_os = "macos"))]
+pub mod metal;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DType {
     F32,
