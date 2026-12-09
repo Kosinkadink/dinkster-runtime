@@ -364,3 +364,260 @@ fn test_xpu_external_pressure_demotes_and_repromotes() {
         assert!(got == blocks[i], "block {i} differs after re-promotion");
     }
 }
+
+/// Values in [-1, 1) from `pattern`, so every product and sum is exercised with both signs.
+fn signed_values(len: usize, seed: u32) -> Vec<f32> {
+    pattern(len, seed)
+        .into_iter()
+        .map(|b| (b as f32 - 128.0) / 128.0)
+        .collect()
+}
+
+/// Row-major `alpha * A[M, K] * B[N, K]^T + beta * C + bias[N]` in f64.
+#[allow(clippy::too_many_arguments)]
+fn gemm_ref(
+    a: &[f64],
+    b: &[f64],
+    c: &[f64],
+    bias: Option<&[f64]>,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f64,
+    beta: f64,
+) -> Vec<f64> {
+    let mut out = vec![0.0; m * n];
+    for i in 0..m {
+        for j in 0..n {
+            let dot: f64 = (0..k).map(|p| a[i * k + p] * b[j * k + p]).sum();
+            out[i * n + j] = alpha * dot + beta * c[i * n + j] + bias.map_or(0.0, |v| v[j]);
+        }
+    }
+    out
+}
+
+fn assert_close(got: &[f64], want: &[f64], rel: f64, abs: f64, what: &str) {
+    assert_eq!(got.len(), want.len());
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert!(
+            (g - w).abs() <= abs + rel * w.abs(),
+            "{what}: element {i} got {g} want {w}"
+        );
+    }
+}
+
+/// Decodes OCP FP8 E4M3FN (bias 7, no infinities) independently of the kernel's decoder.
+fn e4m3(x: u8) -> f64 {
+    let sign = if x & 0x80 != 0 { -1.0 } else { 1.0 };
+    let e = ((x >> 3) & 0xf) as i32;
+    let m = (x & 7) as f64;
+    sign * if e == 0 {
+        m / 8.0 * 2f64.powi(-6)
+    } else {
+        (1.0 + m / 8.0) * 2f64.powi(e - 7)
+    }
+}
+
+#[test]
+fn test_xpu_gemm_matches_f64_reference() {
+    let _vram = shared_vram();
+    if CudaBackend::device_count() == 0 {
+        return;
+    }
+    use half::{bf16, f16};
+    let xpu = XpuBackend::open(0, 1 << 30).unwrap();
+    let be = Arc::clone(xpu.compute_handle());
+    let s = be.compute_stream();
+    // Sizes that are not multiples of the 64 x 64 x 16 tile, so every edge path runs.
+    let (m, n, k) = (67usize, 130usize, 45usize);
+    let a = signed_values(m * k, 11);
+    let b = signed_values(n * k, 12);
+    let c0 = signed_values(m * n, 13);
+    let bias = signed_values(n, 14);
+    let up = |bytes: &[u8]| {
+        let v = VmmAllocation::alloc(&be, bytes.len().max(1)).unwrap();
+        v.copy_from_host_async(0, bytes, s).unwrap();
+        v
+    };
+    let f64s = |v: &[f32]| v.iter().map(|&x| x as f64).collect::<Vec<_>>();
+
+    // FP32: exact inputs, beta = 0 ignores whatever C held.
+    let (da, db) = (up(bytemuck::cast_slice(&a)), up(bytemuck::cast_slice(&b)));
+    let dc = up(bytemuck::cast_slice(&vec![f32::NAN; m * n]));
+    unsafe {
+        be.gemm_float_raw(
+            da.as_ptr(),
+            db.as_ptr(),
+            std::ptr::null(),
+            dc.as_mut_ptr(),
+            m,
+            n,
+            k,
+            crate::DType::F32,
+            0.5,
+            0.0,
+        )
+        .unwrap()
+    };
+    let want = gemm_ref(
+        &f64s(&a),
+        &f64s(&b),
+        &vec![0.0; m * n],
+        None,
+        m,
+        n,
+        k,
+        0.5,
+        0.0,
+    );
+    let got = f64s(&dc.download_vec::<f32>(0, m * n).unwrap());
+    assert_close(&got, &want, 1e-6, 1e-6, "f32");
+
+    // BF16 and FP16 with bias and beta = 1: the reference uses the rounded inputs, so only
+    // the final output rounding (8 or 11 mantissa bits) separates the two.
+    // K = 45 takes the portable kernel; K = 64 takes the XMX kernel on devices that have it.
+    for (dt, tol, k) in [
+        (crate::DType::BF16, 1.0 / 128.0, k),
+        (crate::DType::F16, 1.0 / 1024.0, k),
+        (crate::DType::BF16, 1.0 / 128.0, 64),
+        (crate::DType::F16, 1.0 / 1024.0, 64),
+    ] {
+        let a = signed_values(m * k, 15 + k as u32);
+        let b = signed_values(n * k, 16 + k as u32);
+        let enc = |v: &[f32]| -> (Vec<u8>, Vec<f64>) {
+            if dt == crate::DType::BF16 {
+                let h: Vec<bf16> = v.iter().map(|&x| bf16::from_f32(x)).collect();
+                (
+                    bytemuck::cast_slice(&h).to_vec(),
+                    h.iter().map(|x| x.to_f64()).collect(),
+                )
+            } else {
+                let h: Vec<f16> = v.iter().map(|&x| f16::from_f32(x)).collect();
+                (
+                    bytemuck::cast_slice(&h).to_vec(),
+                    h.iter().map(|x| x.to_f64()).collect(),
+                )
+            }
+        };
+        let ((ab, ar), (bb, br), (cb, cr), (biasb, biasr)) =
+            (enc(&a), enc(&b), enc(&c0), enc(&bias));
+        let (da, db, dc, dbias) = (up(&ab), up(&bb), up(&cb), up(&biasb));
+        unsafe {
+            be.gemm_float_raw(
+                da.as_ptr(),
+                db.as_ptr(),
+                dbias.as_ptr(),
+                dc.as_mut_ptr(),
+                m,
+                n,
+                k,
+                dt,
+                1.0,
+                1.0,
+            )
+            .unwrap()
+        };
+        let want = gemm_ref(&ar, &br, &cr, Some(&biasr), m, n, k, 1.0, 1.0);
+        let raw = dc.download_vec::<u16>(0, m * n).unwrap();
+        let got: Vec<f64> = raw
+            .iter()
+            .map(|&h| {
+                if dt == crate::DType::BF16 {
+                    bf16::from_bits(h).to_f64()
+                } else {
+                    f16::from_bits(h).to_f64()
+                }
+            })
+            .collect();
+        assert_close(&got, &want, tol, tol, &format!("{dt:?} k={k}"));
+
+        // BF16 inputs accumulated into FP32 output.
+        if dt == crate::DType::BF16 {
+            let dc32 = up(bytemuck::cast_slice(&vec![0f32; m * n]));
+            unsafe {
+                be.gemm_bf16_f32_raw(
+                    da.as_ptr(),
+                    db.as_ptr(),
+                    dc32.as_mut_ptr().cast(),
+                    m,
+                    n,
+                    k,
+                    2.0,
+                    0.0,
+                )
+                .unwrap()
+            };
+            let want = gemm_ref(&ar, &br, &cr, None, m, n, k, 2.0, 0.0);
+            let got = f64s(&dc32.download_vec::<f32>(0, m * n).unwrap());
+            assert_close(&got, &want, 1e-6, 1e-5, &format!("bf16->f32 k={k}"));
+        }
+    }
+
+    // INT8 -> INT32 must be exact; K = 4099 overflows the 24-bit mantissa an f32 sum would have.
+    let k8 = 4099usize;
+    let a8: Vec<i8> = pattern(m * k8, 21).into_iter().map(|x| x as i8).collect();
+    let b8: Vec<i8> = pattern(n * k8, 22).into_iter().map(|x| x as i8).collect();
+    let (da, db) = (up(bytemuck::cast_slice(&a8)), up(bytemuck::cast_slice(&b8)));
+    let dc = up(bytemuck::cast_slice(&vec![0i32; m * n]));
+    unsafe {
+        be.gemm_s8_s32_raw(
+            da.as_ptr().cast(),
+            db.as_ptr().cast(),
+            dc.as_mut_ptr().cast(),
+            m,
+            n,
+            k8,
+        )
+        .unwrap()
+    };
+    let got = dc.download_vec::<i32>(0, m * n).unwrap();
+    for i in 0..m {
+        for j in 0..n {
+            let want: i64 = (0..k8)
+                .map(|p| a8[i * k8 + p] as i64 * b8[j * k8 + p] as i64)
+                .sum();
+            assert_eq!(got[i * n + j] as i64, want, "s8 element ({i}, {j})");
+        }
+    }
+
+    // FP8 E4M3 with device-resident per-tensor scales and a BF16 bias.
+    let fp8 = |seed| -> Vec<u8> {
+        pattern(m.max(n) * k, seed)
+            .into_iter()
+            .map(|x| if x & 0x7f == 0x7f { x ^ 1 } else { x })
+            .collect()
+    };
+    let (a8, b8) = (fp8(31)[..m * k].to_vec(), fp8(32)[..n * k].to_vec());
+    let bias_h: Vec<bf16> = bias.iter().map(|&x| bf16::from_f32(x)).collect();
+    let (sa, sb) = (0.25f32, 3.0f32);
+    let (da, db, dbias) = (up(&a8), up(&b8), up(bytemuck::cast_slice(&bias_h)));
+    let (dsa, dsb) = (up(bytemuck::bytes_of(&sa)), up(bytemuck::bytes_of(&sb)));
+    let dc = up(bytemuck::cast_slice(&vec![0u16; m * n]));
+    unsafe {
+        be.gemm_fp8_bf16_raw(
+            da.as_ptr(),
+            db.as_ptr(),
+            dsa.as_ptr().cast(),
+            dsb.as_ptr().cast(),
+            dbias.as_ptr(),
+            dc.as_mut_ptr(),
+            m,
+            n,
+            k,
+            1.0,
+            0.0,
+        )
+        .unwrap()
+    };
+    let ar: Vec<f64> = a8.iter().map(|&x| e4m3(x) * sa as f64).collect();
+    let br: Vec<f64> = b8.iter().map(|&x| e4m3(x) * sb as f64).collect();
+    let biasr: Vec<f64> = bias_h.iter().map(|x| x.to_f64()).collect();
+    let want = gemm_ref(&ar, &br, &vec![0.0; m * n], Some(&biasr), m, n, k, 1.0, 0.0);
+    let got: Vec<f64> = dc
+        .download_vec::<u16>(0, m * n)
+        .unwrap()
+        .iter()
+        .map(|&h| bf16::from_bits(h).to_f64())
+        .collect();
+    assert_close(&got, &want, 1.0 / 128.0, 1e-2, "fp8");
+}

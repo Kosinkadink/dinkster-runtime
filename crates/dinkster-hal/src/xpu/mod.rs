@@ -14,6 +14,11 @@
 
 mod backend;
 pub(crate) mod device;
+pub(crate) mod gemm;
+// Shared with the kernel crate, which uses the parts the HAL does not.
+#[allow(dead_code)]
+#[path = "../../xpu/runtime.rs"]
+pub(crate) mod runtime;
 mod wddm;
 mod ze;
 

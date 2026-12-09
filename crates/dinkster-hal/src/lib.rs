@@ -597,7 +597,7 @@ use cpu_stubs::*;
 #[cfg(all(dk_no_cuda, feature = "xpu"))]
 pub mod xpu;
 // Explicit imports take precedence over the `cpu_stubs` glob, routing these entry points to
-// Level Zero; the remaining stubs (cuBLASLt GEMMs, peer access) stay unsupported.
+// Level Zero; the remaining stubs (MXFP8 block-scaled GEMM, peer access) stay unsupported.
 #[cfg(all(dk_no_cuda, feature = "xpu"))]
 use xpu::device::{
     dk_cuda_allocated_bytes, dk_cuda_bind_thread, dk_cuda_budget_bytes, dk_cuda_compute_stream, dk_cuda_destroy,
@@ -611,6 +611,8 @@ use xpu::device::{
     dk_memcpy_d2d_async, dk_memcpy_d2h_async, dk_memcpy_d2h_staged, dk_memcpy_h2d_async, dk_memcpy_h2d_staged,
     dk_memset_async, dk_stream_sync, dk_stream_wait_event, dk_vmm_alloc, dk_vmm_free,
 };
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+use xpu::gemm::{dk_gemm_float, dk_gemm_fp8_bf16, dk_gemm_prewarm, dk_gemm_s8_s32};
 
 pub struct CudaBackend {
     raw: NonNull<RawCudaCtx>,

@@ -23,6 +23,7 @@ pub const ZE_EVENT_SCOPE_FLAG_HOST: u32 = 4;
 pub const ZE_MEMORY_TYPE_UNKNOWN: u32 = 0;
 pub const ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE: u32 = 1;
 pub const ZE_PHYSICAL_MEM_FLAG_ALLOCATE_ON_DEVICE: u32 = 1;
+pub const ZE_MODULE_FORMAT_NATIVE: u32 = 1;
 
 pub const ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES: u32 = 0x3;
 pub const ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES: u32 = 0x6;
@@ -35,6 +36,8 @@ pub const ZE_STRUCTURE_TYPE_EVENT_DESC: u32 = 0x11;
 pub const ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC: u32 = 0x15;
 pub const ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC: u32 = 0x16;
 pub const ZE_STRUCTURE_TYPE_MEMORY_ALLOCATION_PROPERTIES: u32 = 0x17;
+pub const ZE_STRUCTURE_TYPE_MODULE_DESC: u32 = 0x1b;
+pub const ZE_STRUCTURE_TYPE_KERNEL_DESC: u32 = 0x1d;
 pub const ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC: u32 = 0x20;
 pub const ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES: u32 = 0x10008;
 pub const ZE_STRUCTURE_TYPE_DEVICE_LUID_EXT_PROPERTIES: u32 = 0x1000d;
@@ -207,6 +210,32 @@ pub struct CopyRegion {
     pub width: u32,
     pub height: u32,
     pub depth: u32,
+}
+
+#[repr(C)]
+pub struct ModuleDesc {
+    pub stype: u32,
+    pub p_next: *const c_void,
+    pub format: u32,
+    pub input_size: usize,
+    pub input_module: *const u8,
+    pub build_flags: *const c_char,
+    pub constants: *const c_void,
+}
+
+#[repr(C)]
+pub struct KernelDesc {
+    pub stype: u32,
+    pub p_next: *const c_void,
+    pub flags: u32,
+    pub kernel_name: *const c_char,
+}
+
+#[repr(C)]
+pub struct GroupCount {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
 }
 
 /// `ze_ipc_mem_handle_t`: 64 opaque bytes, the same size as `cudaIpcMemHandle_t`.
@@ -387,6 +416,13 @@ ze_table! {
         zeMemGetIpcHandle(Handle, *const c_void, *mut IpcMemHandle);
         zeMemOpenIpcHandle(Handle, Handle, IpcMemHandle, u32, *mut *mut c_void);
         zeMemCloseIpcHandle(Handle, *const c_void);
+        zeModuleCreate(Handle, Handle, *const ModuleDesc, *mut Handle, *mut Handle);
+        zeModuleBuildLogGetString(Handle, *mut usize, *mut c_char);
+        zeModuleBuildLogDestroy(Handle);
+        zeKernelCreate(Handle, *const KernelDesc, *mut Handle);
+        zeKernelSetGroupSize(Handle, u32, u32, u32);
+        zeKernelSetArgumentValue(Handle, u32, usize, *const c_void);
+        zeCommandListAppendLaunchKernel(Handle, Handle, *const GroupCount, Handle, u32, *mut Handle);
     }
     optional {
         zeDevicePciGetPropertiesExt(Handle, *mut PciExtProperties);
