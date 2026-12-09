@@ -219,7 +219,9 @@ class WireTensor:
         stream: str = "default",
         dtype: str | None = None,
     ) -> "WireTensor":
-        """Wraps a `torch.Tensor`, `numpy.ndarray`, or `(shape, flat_sequence)` into a `WireTensor`."""
+        """Wraps a `WireTensor`, `torch.Tensor`, or `numpy.ndarray` into a `WireTensor`."""
+        if isinstance(arr, cls):
+            return arr
         mod_name = type(arr).__module__
         if mod_name.startswith("torch"):
             t = arr.detach().cpu().contiguous()
@@ -729,11 +731,18 @@ class DinksterDaemonClient:
             out_dt = x.dtype if x.dtype in (torch.float32, torch.bfloat16, torch.float16) else torch.float32
             out_tensor = torch.empty(out_shape, dtype=out_dt, device=x.device)
 
+        ipc_out_exported = False
         if out_tensor is not None:
-            wire_list.append(WireTensor.from_cuda_ipc("ipc_output", out_tensor, sync_stream=False))
+            try:
+                wire_list.append(WireTensor.from_cuda_ipc("ipc_output", out_tensor, sync_stream=False))
+                ipc_out_exported = True
+            except Exception:
+                ipc_out_exported = False
 
         hdr.update(extra_header)
         resp = self.request(hdr, wire_list)
+        if out_tensor is not None and not ipc_out_exported and "output" in resp.tensors:
+            out_tensor.copy_(resp.tensors["output"].to_torch())
         resp.ipc_output = out_tensor
         return resp
 
@@ -896,11 +905,18 @@ class DinksterDaemonClient:
 
             out_dt = x.dtype if x.dtype in (torch.float32, torch.bfloat16, torch.float16) else torch.float32
             out_tensor = torch.empty_like(x, dtype=out_dt)
+        ipc_out_exported = False
         if out_tensor is not None:
-            wire_list.append(WireTensor.from_cuda_ipc("ipc_output", out_tensor, sync_stream=False))
+            try:
+                wire_list.append(WireTensor.from_cuda_ipc("ipc_output", out_tensor, sync_stream=False))
+                ipc_out_exported = True
+            except Exception:
+                ipc_out_exported = False
 
         hdr.update(extra_header)
         resp = self.request(hdr, wire_list, on_progress=on_progress)
+        if out_tensor is not None and not ipc_out_exported and "output" in resp.tensors:
+            out_tensor.copy_(resp.tensors["output"].to_torch())
         resp.ipc_output = out_tensor
         return resp
 
@@ -1019,8 +1035,13 @@ class DinksterDaemonProcess:
         deadline = t0 + self.startup_timeout_s
         while time.perf_counter() < deadline:
             if ready_file.exists():
-                meta = json.loads(ready_file.read_text(encoding="utf-8"))
-                self.endpoint = str(meta["endpoint"])
+                try:
+                    meta = json.loads(ready_file.read_text(encoding="utf-8"))
+                    ep = str(meta["endpoint"])
+                except (OSError, json.JSONDecodeError, KeyError):
+                    time.sleep(0.001)
+                    continue
+                self.endpoint = ep
                 self.client = DinksterDaemonClient(self.endpoint)
                 self.cold_boot_ms = (time.perf_counter() - t0) * 1000.0
                 return self.client

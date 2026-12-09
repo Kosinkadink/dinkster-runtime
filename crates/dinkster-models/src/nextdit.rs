@@ -379,6 +379,7 @@ struct NextDiTStepGraphKey {
     out_code: i32,
     y_off_bits: u32,
     x_off_bits: u32,
+    residency_epoch: u64,
 }
 
 pub struct NextDiTEngine {
@@ -1994,6 +1995,11 @@ impl NextDiTEngine {
             ^ ((s_img_pad as u64) << 16)
             ^ (hook_mask.wrapping_mul(0x9E37_79B9_7F4A_7C15))
             ^ attn_tag.wrapping_mul(0x517C_C1B7_2722_0A95).rotate_left(23);
+        if !self.backend.is_capturing_graph()
+            && self.streamer.govern_before_pointer_snapshot(64 << 20)? > 0
+        {
+            self.step_graphs.clear();
+        }
         let all_resident = self.streamer.num_resident() == self.blocks.len();
         let step_key = NextDiTStepGraphKey {
             sig,
@@ -2009,6 +2015,7 @@ impl NextDiTEngine {
             out_code,
             y_off_bits: y_patch_off.to_bits(),
             x_off_bits: x_patch_off.to_bits(),
+            residency_epoch: self.streamer.residency_epoch(),
         };
         let has_ctrl = !self.control_hooks.is_empty();
         if all_resident && !has_ctrl && self.warmed_sigs.contains(&sig) {

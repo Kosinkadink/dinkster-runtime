@@ -1,0 +1,98 @@
+{
+  "environment": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "system": "Windows",
+    "is_wsl2": false,
+    "qwinsta": [
+      " SESSIONNAME               USERNAME                 ID  STATE   TYPE        DEVICE",
+      ">services                                            0  Disc",
+      " console                   kosin                     1  Active"
+    ],
+    "running_in_session_0": true,
+    "has_rdp_session": false,
+    "cli_bin": "D:\\dinkster-win-lane\\dinkster-runtime\\target\\release\\dinkster-cli.exe",
+    "raw_cuda_free_bytes": 32496418816,
+    "raw_cuda_total_bytes": 34162016256,
+    "discovered_models": {
+      "sd15": "F:\\models\\checkpoints\\v1-5-pruned-emaonly-fp16.safetensors",
+      "sdxl": "F:\\models\\checkpoints\\sd_xl_turbo_1.0_fp16.safetensors",
+      "wan_1_3b": "F:\\models\\diffusion_models\\wan2.1_t2v_1.3B_fp16.safetensors",
+      "z_image_bf16": "F:\\models\\diffusion_models\\z_image_turbo_bf16.safetensors",
+      "h3_pruned_int8": "G:\\models\\diffusion_models\\minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+      "h3_full_32g": "G:\\models\\diffusion_models\\minimax_h3_fl2va_int8_convrot.safetensors"
+    }
+  },
+  "tests": {
+    "test1_d3dkmt_telemetry": {
+      "host_avail_ram_bytes": 63273381888,
+      "host_total_ram_bytes": 102162452480,
+      "is_integrated": false,
+      "is_tcc": false,
+      "local_budget_bytes": 32945209344,
+      "local_usage_bytes": 2294284288,
+      "nonlocal_budget_bytes": 80924655616,
+      "nonlocal_spill_bytes": 0,
+      "pinned_host_bytes": 0,
+      "pinned_quota_bytes": 35756858340,
+      "wddm_mode": "windows_d3dkmt"
+    },
+    "test2a_tight_8gib_z_image": {
+      "wall_ms": 2509.7548999474384,
+      "exec_ms": 2400.672,
+      "allocated_vmm_bytes": 7018344448,
+      "max_nonlocal_spill_bytes": 0,
+      "pinned_host_bytes": 6895501312,
+      "pinned_quota_bytes": 35756858340,
+      "numel": 16384,
+      "rms": 0.7937233079618282,
+      "all_finite": true
+    },
+    "test2b_oversize_32gib_h3_zero_spill": {
+      "wall_ms": 9211.182500002906,
+      "exec_ms": 9077.1214,
+      "allocated_vmm_bytes": 20905684992,
+      "max_nonlocal_spill_bytes": 0,
+      "pinned_host_bytes": 0,
+      "numel": 18432,
+      "rms": 0.5527761384422938,
+      "all_finite": true
+    },
+    "test3_live_external_vram_theft": {
+      "before_vmm_bytes": 18514931712,
+      "trim_freed_bytes": 17744003072,
+      "external_stolen_bytes": 12884901888,
+      "during_theft": {
+        "wall_ms": 645.8185999654233,
+        "exec_ms": 644.7475000000001,
+        "allocated_vmm_bytes": 8113057792,
+        "max_nonlocal_spill_bytes": 0,
+        "pinned_host_bytes": 17553227776,
+        "pinned_quota_bytes": 35756858340,
+        "numel": 16384,
+        "rms": 0.7854582582251801,
+        "all_finite": true,
+        "max_abs_diff": 0.0
+      },
+      "after_recovery": {
+        "wall_ms": 449.27479996113107,
+        "exec_ms": 448.36379999999997,
+        "allocated_vmm_bytes": 8113057792,
+        "max_nonlocal_spill_bytes": 0,
+        "pinned_host_bytes": 17553227776,
+        "pinned_quota_bytes": 35756858340,
+        "numel": 16384,
+        "rms": 0.7854582582251801,
+        "all_finite": true,
+        "max_abs_diff": 0.0
+      }
+    },
+    "test4_bounded_pinned_staging_ring": {
+      "pinned_quota_bytes": 268435456,
+      "pinned_used_loaded_bytes": 725884928,
+      "pinned_used_parked_bytes": 67108864,
+      "parked_model_vmm_bytes": 0,
+      "post_resume_max_abs_diff": 0.0,
+      "max_nonlocal_spill_bytes": 0
+    }
+  }
+}

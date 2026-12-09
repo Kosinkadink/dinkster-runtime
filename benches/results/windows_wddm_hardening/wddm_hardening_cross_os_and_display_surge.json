@@ -1,0 +1,96 @@
+{
+  "suite": "windows_session0_display_surge_and_cross_os_contention",
+  "timestamp_unix": 1796786443.1085668,
+  "test_a_session0_and_18gib_d3d11_display_surge": {
+    "session_info": {
+      "platform": "Windows-11-10.0.26300-SP0",
+      "system": "Windows",
+      "is_wsl2": false,
+      "qwinsta": [
+        " SESSIONNAME               USERNAME                 ID  STATE   TYPE        DEVICE",
+        ">services                                            0  Disc",
+        " console                   kosin                     1  Active"
+      ],
+      "running_in_session_0": true,
+      "has_rdp_session": false
+    },
+    "rdp_service_readonly": {
+      "os": "Windows",
+      "term_service_raw": [
+        "SERVICE_NAME: TermService",
+        "TYPE               : 20  WIN32_SHARE_PROCESS",
+        "STATE              : 1  STOPPED",
+        "WIN32_EXIT_CODE    : 1077  (0x435)",
+        "SERVICE_EXIT_CODE  : 0  (0x0)",
+        "CHECKPOINT         : 0x0",
+        "WAIT_HINT          : 0x0"
+      ],
+      "term_service_running": false
+    },
+    "d3d11_surge_allocated_bytes": 19327352832,
+    "d3d11_surge_method": "d3d11_render_targets (NVIDIA GeForce RTX 5090)",
+    "vmm_before_surge_bytes": 18514931712,
+    "vmm_during_surge_bytes": 18514931712,
+    "free_vram_before_bytes": 32496418816,
+    "free_vram_during_surge_bytes": 15332704256,
+    "surge_dual_sample_wall_ms": 910.4770999983884,
+    "max_nonlocal_spill_bytes": 0,
+    "z_image_parity": {
+      "numel": 16384,
+      "rms": 0.7297738007182358,
+      "all_finite": true,
+      "max_abs_diff": 0.0
+    },
+    "sdxl_parity": {
+      "numel": 16384,
+      "rms": 0.1125588103380133,
+      "all_finite": true,
+      "max_abs_diff": 0.0
+    }
+  },
+  "test_b_simultaneous_windows_and_wsl2_contention": {
+    "combined_requested_engine_budgets_gib": 36.0,
+    "windows_native": {
+      "wall_ms": 4081.549300055485,
+      "max_nonlocal_spill_bytes": 0,
+      "vmm_allocated_bytes": 6049460224,
+      "wddm_mode": "windows_d3dkmt",
+      "z_parity": {
+        "numel": 16384,
+        "rms": 0.7481027724944641,
+        "all_finite": true,
+        "max_abs_diff": 0.0
+      },
+      "sdxl_parity": {
+        "numel": 16384,
+        "rms": 0.11258248285100642,
+        "all_finite": true,
+        "max_abs_diff": 0.0
+      }
+    },
+    "wsl2_ubuntu": {
+      "event": "DONE",
+      "wall_ms": 4262.101998000006,
+      "max_nonlocal_spill_bytes": 0,
+      "vmm_allocated_bytes": 18582040576,
+      "wddm_mode": "wsl2_dxg_d3dkmt",
+      "z_parity": {
+        "numel": 16384,
+        "rms": 0.7304145112349654,
+        "all_finite": true,
+        "max_abs_diff": 0.0
+      },
+      "sdxl_parity": {
+        "numel": 16384,
+        "rms": 0.11259379762375515,
+        "all_finite": true,
+        "max_abs_diff": 0.0
+      }
+    }
+  },
+  "test_c_unified_ram_cap_and_pinned_quota_scaling": {
+    "capped_host_total_ram_bytes": 4294967296,
+    "capped_host_avail_ram_bytes": 4294967296,
+    "auto_scaled_pinned_quota_bytes": 1503238520
+  }
+}

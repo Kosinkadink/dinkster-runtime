@@ -417,6 +417,18 @@ impl DaemonCluster {
             }
         }
 
+        let host_ram = dinkster_hal::query_host_ram_info();
+        let max_nonlocal_spill = devices_arr
+            .iter()
+            .filter_map(|d| d["status"]["wddm_and_host_memory"]["nonlocal_spill_bytes"].as_u64())
+            .max()
+            .unwrap_or(0);
+        let wddm_mode_str = devices_arr
+            .iter()
+            .filter_map(|d| d["status"]["wddm_and_host_memory"]["wddm_mode"].as_str())
+            .find(|&m| m != "none")
+            .unwrap_or("none");
+
         json!({
             "ok": true,
             "protocol_version": DKSV_VERSION,
@@ -429,6 +441,12 @@ impl DaemonCluster {
             "peak_vmm_bytes": max_peak_vmm,
             "hardware_vram_delta_bytes": total_hw_delta,
             "free_hardware_vram_bytes": total_hw_free,
+            "wddm_mode": wddm_mode_str,
+            "max_nonlocal_spill_bytes": max_nonlocal_spill,
+            "host_total_ram_bytes": host_ram.total_bytes,
+            "host_avail_ram_bytes": host_ram.avail_bytes,
+            "pinned_host_bytes": host_ram.pinned_used_bytes,
+            "pinned_quota_bytes": host_ram.pinned_quota_bytes,
             "shared_archive_mmaps": self.shared_archives.len(),
             "active_requests": active_reqs,
             "cached_stage_count": all_stages.len(),

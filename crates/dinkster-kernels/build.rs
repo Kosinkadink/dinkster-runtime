@@ -2,6 +2,59 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 
+fn find_windows_msvc_bin_dir() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    if Command::new("cl.exe").output().is_ok() {
+        return None;
+    }
+    let mut vs_roots = Vec::new();
+    let vswhere = PathBuf::from(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
+    if vswhere.exists() {
+        if let Ok(out) = Command::new(&vswhere)
+            .args([
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+            ])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let t = line.trim();
+                if !t.is_empty() {
+                    vs_roots.push(PathBuf::from(t));
+                }
+            }
+        }
+    }
+    for fb in [
+        r"C:\Program Files\Microsoft Visual Studio\2022\Community",
+        r"C:\Program Files\Microsoft Visual Studio\2022\BuildTools",
+        r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools",
+    ] {
+        vs_roots.push(PathBuf::from(fb));
+    }
+    for root in vs_roots {
+        let msvc_dir = root.join(r"VC\Tools\MSVC");
+        if let Ok(rd) = std::fs::read_dir(&msvc_dir) {
+            let mut vers: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            vers.sort();
+            for v in vers.into_iter().rev() {
+                let bin_dir = v.join(r"bin\Hostx64\x64");
+                if bin_dir.join("cl.exe").exists() {
+                    return Some(bin_dir);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn find_cuda_root() -> Option<PathBuf> {
     if std::env::var("DK_FORCE_NO_CUDA").as_deref() == Ok("1") {
         return None;
@@ -70,7 +123,7 @@ fn main() {
     let cutlass_inc = find_cutlass_include();
     let fatbin = std::env::var("DK_CUDA_FATBIN").as_deref() == Ok("1");
     let arch = std::env::var("DK_CUDA_ARCH").unwrap_or_else(|_| "sm_120".to_string());
-    let desired_stamp = format!("fatbin={fatbin};arch={arch}");
+    let desired_stamp = format!("fatbin={fatbin};arch={arch};crt=md");
 
     let sources: &[(&str, &str)] = &[
         ("kernels", "cuda/kernels.cu"),
@@ -137,6 +190,19 @@ fn main() {
     let sage3_header_mtime = newest_in_dirs(&["cuda/sage3"]);
     let ck_header_mtime = newest_in_dirs(&["cuda/ck", "cuda/ck/ops", "cuda/ck/sage_attention"]);
 
+    let msvc_bin = find_windows_msvc_bin_dir();
+    let nvcc_path_env = if cfg!(windows) {
+        let cur_path = std::env::var("PATH").unwrap_or_default();
+        Some(format!(
+            "{};{};{}",
+            cuda_root.join("bin").display(),
+            cuda_root.join(r"nvvm\bin").display(),
+            cur_path
+        ))
+    } else {
+        None
+    };
+
     // Compile all CUDA translation units in parallel across host cores!
     thread::scope(|s| {
         let mut handles = Vec::with_capacity(sources.len());
@@ -145,6 +211,8 @@ fn main() {
             let cuda_inc = cuda_root.join("include");
             let cutlass_inc = cutlass_inc.clone();
             let arch = arch.clone();
+            let msvc_bin = msvc_bin.clone();
+            let nvcc_path_env = nvcc_path_env.clone();
             let obj_stamp_path = out_dir.join(format!("{stem}.stamp"));
             let need_sm120a =
                 *stem == "quant4" || *stem == "sage3_nvfp4" || *stem == "fa_tma_ws";
@@ -172,6 +240,12 @@ fn main() {
                     }
                 }
                 let mut cmd = Command::new(&nvcc);
+                if let Some(ref bin_dir) = msvc_bin {
+                    cmd.arg("-ccbin").arg(bin_dir);
+                }
+                if let Some(ref p) = nvcc_path_env {
+                    cmd.env("PATH", p);
+                }
                 cmd.args([
                     "-O3",
                     "-DNDEBUG",
@@ -217,6 +291,8 @@ fn main() {
                 }
                 if cfg!(windows) {
                     cmd.args([
+                        "-D_USE_MATH_DEFINES",
+                        "-Xcompiler=/MD",
                         "-Xcompiler=/Zc:preprocessor",
                         "--diag-suppress=177",
                         "--diag-suppress=2908",
@@ -254,7 +330,12 @@ fn main() {
 
     if cfg!(windows) {
         let lib_path = out_dir.join("dk_kernels_cuda.lib");
-        let mut cmd = Command::new("lib.exe");
+        let lib_exe = msvc_bin
+            .as_ref()
+            .map(|d| d.join("lib.exe"))
+            .filter(|p: &PathBuf| p.exists())
+            .unwrap_or_else(|| PathBuf::from("lib.exe"));
+        let mut cmd = Command::new(&lib_exe);
         cmd.arg(format!("/OUT:{}", lib_path.display()));
         for obj in &obj_paths {
             cmd.arg(obj);

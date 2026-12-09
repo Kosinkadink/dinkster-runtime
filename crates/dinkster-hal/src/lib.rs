@@ -81,7 +81,7 @@ pub trait ComputeBackend: Send + Sync {
     fn sync_all(&self) -> Result<()>;
 }
 
-/// Windows WDDM (`IDXGIAdapter3`) Local vs NonLocal (Shared GPU Memory) pressure telemetry.
+/// Windows / WSL2 WDDM kernel-mode (`D3DKMT`) Local vs NonLocal (Shared GPU Memory) pressure telemetry.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WddmMemoryPressure {
     pub local_budget_bytes: usize,
@@ -92,9 +92,65 @@ pub struct WddmMemoryPressure {
 impl WddmMemoryPressure {
     #[inline]
     pub fn is_pressured(&self, headroom_bytes: usize) -> bool {
-        self.nonlocal_spill_bytes > (8 << 20)
-            || (self.local_budget_bytes > 0 && self.local_usage_bytes.saturating_add(headroom_bytes) > self.local_budget_bytes)
+        self.nonlocal_spill_bytes > (2 << 20)
+            || (self.local_budget_bytes > 0
+                && self.local_usage_bytes.saturating_add(headroom_bytes) > self.local_budget_bytes)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WddmDriverMode {
+    #[default]
+    None,
+    WindowsD3dkmt,
+    Wsl2DxgD3dkmt,
+}
+
+impl WddmDriverMode {
+    #[inline]
+    pub fn from_code(code: i32) -> Self {
+        match code {
+            1 => Self::WindowsD3dkmt,
+            2 => Self::Wsl2DxgD3dkmt,
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::WindowsD3dkmt => "windows_d3dkmt",
+            Self::Wsl2DxgD3dkmt => "wsl2_dxg_d3dkmt",
+        }
+    }
+
+    #[inline]
+    pub fn is_wddm(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CudaMemoryTelemetry {
+    pub wddm_mode: WddmDriverMode,
+    pub is_integrated: bool,
+    pub is_tcc: bool,
+    pub local_budget_bytes: usize,
+    pub local_usage_bytes: usize,
+    pub nonlocal_budget_bytes: usize,
+    pub nonlocal_spill_bytes: usize,
+    pub free_hardware_vram_bytes: usize,
+    pub pinned_host_bytes: usize,
+    pub pinned_quota_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HostRamInfo {
+    pub total_bytes: usize,
+    pub avail_bytes: usize,
+    pub pinned_used_bytes: usize,
+    pub pinned_quota_bytes: usize,
 }
 
 #[repr(C)]
@@ -142,6 +198,26 @@ extern "C" {
         out_local_usage: *mut usize,
         out_nonlocal_usage: *mut usize,
     );
+    fn dk_cuda_memory_telemetry(
+        ctx: *mut RawCudaCtx,
+        out_wddm_mode: *mut i32,
+        out_is_integrated: *mut i32,
+        out_is_tcc: *mut i32,
+        out_local_budget: *mut usize,
+        out_local_usage: *mut usize,
+        out_nonlocal_budget: *mut usize,
+        out_nonlocal_spill: *mut usize,
+        out_free_hw_bytes: *mut usize,
+        out_pinned_host_bytes: *mut usize,
+        out_pinned_quota_bytes: *mut usize,
+    );
+    fn dk_host_ram_info(
+        out_total_bytes: *mut usize,
+        out_avail_bytes: *mut usize,
+        out_pinned_used_bytes: *mut usize,
+        out_pinned_quota_bytes: *mut usize,
+    );
+    fn dk_cuda_set_budget_bytes(ctx: *mut RawCudaCtx, new_budget_bytes: usize);
     fn dk_cuda_allocated_bytes(ctx: *mut RawCudaCtx) -> usize;
     fn dk_cuda_free_hw_bytes(ctx: *mut RawCudaCtx) -> usize;
     fn dk_cuda_peak_bytes(ctx: *mut RawCudaCtx) -> usize;
@@ -163,9 +239,25 @@ extern "C" {
 
     fn dk_host_alloc_pinned(bytes: usize, out_ptr: *mut *mut c_void) -> i32;
     fn dk_host_free_pinned(ptr: *mut c_void);
+    fn dk_host_free_pinned_sized(ptr: *mut c_void, bytes: usize);
     fn dk_host_alloc_huge_unpinned(bytes: usize, out_ptr: *mut *mut c_void, out_mapped: *mut usize) -> i32;
     fn dk_host_register_pinned(ptr: *mut c_void, mapped_bytes: usize) -> i32;
     fn dk_host_free_huge(ptr: *mut c_void, mapped_bytes: usize, is_registered: i32);
+
+    fn dk_memcpy_h2d_staged(
+        ctx: *mut RawCudaCtx,
+        dst_dev: *mut c_void,
+        src_unpinned: *const c_void,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    fn dk_memcpy_d2h_staged(
+        ctx: *mut RawCudaCtx,
+        dst_unpinned: *mut c_void,
+        src_dev: *const c_void,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
 
     fn dk_memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
     fn dk_memcpy_d2h_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
@@ -294,6 +386,38 @@ mod cpu_stubs {
         if !lu.is_null() { *lu = 0; }
         if !nlu.is_null() { *nlu = 0; }
     }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dk_cuda_memory_telemetry(
+        _ctx: *mut RawCudaCtx,
+        wm: *mut i32,
+        integ: *mut i32,
+        tcc: *mut i32,
+        lb: *mut usize,
+        lu: *mut usize,
+        nlb: *mut usize,
+        nls: *mut usize,
+        fh: *mut usize,
+        ph: *mut usize,
+        pq: *mut usize,
+    ) {
+        if !wm.is_null() { *wm = 0; }
+        if !integ.is_null() { *integ = 0; }
+        if !tcc.is_null() { *tcc = 0; }
+        if !lb.is_null() { *lb = 0; }
+        if !lu.is_null() { *lu = 0; }
+        if !nlb.is_null() { *nlb = 0; }
+        if !nls.is_null() { *nls = 0; }
+        if !fh.is_null() { *fh = 0; }
+        if !ph.is_null() { *ph = 0; }
+        if !pq.is_null() { *pq = 0; }
+    }
+    pub unsafe fn dk_host_ram_info(tb: *mut usize, ab: *mut usize, pu: *mut usize, pq: *mut usize) {
+        if !tb.is_null() { *tb = 0; }
+        if !ab.is_null() { *ab = 0; }
+        if !pu.is_null() { *pu = 0; }
+        if !pq.is_null() { *pq = 0; }
+    }
+    pub unsafe fn dk_cuda_set_budget_bytes(_ctx: *mut RawCudaCtx, _new_budget: usize) {}
     pub unsafe fn dk_cuda_allocated_bytes(_ctx: *mut RawCudaCtx) -> usize { 0 }
     pub unsafe fn dk_cuda_free_hw_bytes(_ctx: *mut RawCudaCtx) -> usize { 0 }
     pub unsafe fn dk_cuda_peak_bytes(_ctx: *mut RawCudaCtx) -> usize { 0 }
@@ -332,6 +456,9 @@ mod cpu_stubs {
             dealloc(base, layout);
         }
     }
+    pub unsafe fn dk_host_free_pinned_sized(ptr: *mut c_void, _bytes: usize) {
+        dk_host_free_pinned(ptr);
+    }
     pub unsafe fn dk_host_alloc_huge_unpinned(bytes: usize, out_ptr: *mut *mut c_void, out_mapped: *mut usize) -> i32 {
         let rc = dk_host_alloc_pinned(bytes, out_ptr);
         if rc == 0 && !out_mapped.is_null() {
@@ -345,6 +472,8 @@ mod cpu_stubs {
     pub unsafe fn dk_host_free_huge(ptr: *mut c_void, _mapped_bytes: usize, _is_registered: i32) {
         dk_host_free_pinned(ptr);
     }
+    pub unsafe fn dk_memcpy_h2d_staged(_ctx: *mut RawCudaCtx, _d: *mut c_void, _s: *const c_void, _b: usize, _st: *mut c_void) -> i32 { -1 }
+    pub unsafe fn dk_memcpy_d2h_staged(_ctx: *mut RawCudaCtx, _d: *mut c_void, _s: *const c_void, _b: usize, _st: *mut c_void) -> i32 { -1 }
 
     pub unsafe fn dk_memcpy_h2d_async(_d: *mut c_void, _s: *const c_void, _b: usize, _st: *mut c_void) -> i32 { -1 }
     pub unsafe fn dk_memcpy_d2h_async(_d: *mut c_void, _s: *const c_void, _b: usize, _st: *mut c_void) -> i32 { -1 }
@@ -457,6 +586,20 @@ impl Drop for CancelScope {
             be.clear_cancel();
             let _ = be.sync_all();
         }
+    }
+}
+
+/// Cross-platform host physical RAM and pinned-aperture quota telemetry (`GlobalMemoryStatusEx` on Windows, `/proc/meminfo` on Linux/WSL2).
+pub fn query_host_ram_info() -> HostRamInfo {
+    let (mut tb, mut ab, mut pu, mut pq) = (0usize, 0usize, 0usize, 0usize);
+    unsafe {
+        dk_host_ram_info(&mut tb, &mut ab, &mut pu, &mut pq);
+    }
+    HostRamInfo {
+        total_bytes: tb,
+        avail_bytes: ab,
+        pinned_used_bytes: pu,
+        pinned_quota_bytes: pq,
     }
 }
 
@@ -582,6 +725,77 @@ impl CudaBackend {
             local_usage_bytes: lu,
             nonlocal_spill_bytes: nlu,
         }
+    }
+
+    #[inline]
+    pub fn memory_telemetry(&self) -> CudaMemoryTelemetry {
+        let (mut wm, mut integ, mut tcc) = (0i32, 0i32, 0i32);
+        let (mut lb, mut lu, mut nlb, mut nls, mut fh, mut ph, mut pq) =
+            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        unsafe {
+            dk_cuda_memory_telemetry(
+                self.raw.as_ptr(),
+                &mut wm,
+                &mut integ,
+                &mut tcc,
+                &mut lb,
+                &mut lu,
+                &mut nlb,
+                &mut nls,
+                &mut fh,
+                &mut ph,
+                &mut pq,
+            );
+        }
+        CudaMemoryTelemetry {
+            wddm_mode: WddmDriverMode::from_code(wm),
+            is_integrated: integ != 0,
+            is_tcc: tcc != 0,
+            local_budget_bytes: lb,
+            local_usage_bytes: lu,
+            nonlocal_budget_bytes: nlb,
+            nonlocal_spill_bytes: nls,
+            free_hardware_vram_bytes: fh,
+            pinned_host_bytes: ph,
+            pinned_quota_bytes: pq,
+        }
+    }
+
+    #[inline]
+    pub fn set_budget_bytes(&self, new_budget_bytes: usize) {
+        unsafe {
+            dk_cuda_set_budget_bytes(self.raw.as_ptr(), new_budget_bytes);
+        }
+    }
+
+    /// Computes live VRAM pressure deficit in bytes (`0` = healthy, `> 0` = bytes that should be
+    /// demoted from cached/parkable models or `BlockStreamer` resident blocks immediately to prevent
+    /// WDDM Shared GPU Memory spill or unified-memory `oom-killer`).
+    pub fn vram_pressure_deficit(&self, min_free_headroom: usize) -> usize {
+        let used = self.allocated_vram_bytes();
+        let budget = self.vram_budget_bytes();
+        let mut deficit = used.saturating_sub(budget);
+
+        let tel = self.memory_telemetry();
+        if tel.wddm_mode.is_wddm() {
+            if tel.nonlocal_spill_bytes > (2 << 20) {
+                deficit = deficit.max(tel.nonlocal_spill_bytes.saturating_add(min_free_headroom));
+            }
+            if tel.local_budget_bytes > 0 {
+                let need = tel.local_usage_bytes.saturating_add(min_free_headroom);
+                if need > tel.local_budget_bytes {
+                    deficit = deficit.max(need - tel.local_budget_bytes);
+                }
+            }
+            // Note: `tel.free_hardware_vram_bytes` already subtracts `wddm_headroom_bytes` (384 MiB default).
+            // When it hits 0, external desktop/RDP/CUDA apps have encroached into the physical safety floor.
+            if tel.free_hardware_vram_bytes == 0 {
+                deficit = deficit.max(min_free_headroom.max(64 << 20));
+            }
+        } else if tel.is_integrated && tel.free_hardware_vram_bytes < min_free_headroom {
+            deficit = deficit.max(min_free_headroom - tel.free_hardware_vram_bytes);
+        }
+        deficit
     }
 
     pub fn sync_compute(&self) -> Result<()> {
@@ -1192,12 +1406,98 @@ impl PinnedHostBuffer {
             if !*registered {
                 let rc = unsafe { dk_host_register_pinned(self.ptr as *mut c_void, *mapped_bytes) };
                 if rc != 0 {
-                    bail!("dk_host_register_pinned({mapped_bytes}) failed");
+                    bail!("dk_host_register_pinned({mapped_bytes}) refused (rc={rc})");
                 }
                 *registered = true;
             }
         }
         Ok(())
+    }
+
+    /// Best-effort CUDA host registration: returns `true` when direct pinned DMA is active, or `false`
+    /// when Windows/WSL2 WDDM NonLocal aperture or `RLIMIT_MEMLOCK` quota was reached (in which case
+    /// `copy_to_vmm` / `copy_from_vmm` stream seamlessly through the `2 x 32 MiB` pinned DMA staging ring).
+    #[inline]
+    pub fn try_register_cuda(&mut self) -> bool {
+        self.register_cuda().is_ok()
+    }
+
+    #[inline]
+    pub fn is_registered(&self) -> bool {
+        match self.backing {
+            PinnedBacking::CudaHostAlloc => true,
+            PinnedBacking::HugeMmap { registered, .. } => registered,
+        }
+    }
+
+    /// Transfers `self[src_offset .. src_offset + len]` into `dst[dst_offset .. dst_offset + len]`
+    /// via zero-copy async DMA when registered, or via `dst.backend`'s double-buffered `2 x 32 MiB`
+    /// pinned staging ring when unregistered under WDDM aperture caps.
+    pub fn copy_to_vmm(
+        &self,
+        src_offset: usize,
+        len: usize,
+        dst: &VmmAllocation,
+        dst_offset: usize,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        assert!(src_offset + len <= self.len);
+        assert!(dst_offset + len <= dst.mapped_bytes());
+        if self.is_registered() {
+            dst.copy_from_host_async(dst_offset, &self.as_slice()[src_offset..src_offset + len], stream)
+        } else {
+            let rc = unsafe {
+                dk_memcpy_h2d_staged(
+                    dst.backend.raw.as_ptr(),
+                    dst.ptr_offset(dst_offset),
+                    self.ptr.add(src_offset) as *const c_void,
+                    len,
+                    stream,
+                )
+            };
+            if rc != 0 {
+                bail!("dk_memcpy_h2d_staged({len}) failed: {rc}");
+            }
+            Ok(())
+        }
+    }
+
+    /// Transfers `src[src_offset .. src_offset + len]` into `self[dst_offset .. dst_offset + len]`
+    /// via zero-copy async DMA when registered, or via `src.backend`'s double-buffered `2 x 32 MiB`
+    /// pinned staging ring when unregistered under WDDM aperture caps.
+    pub fn copy_from_vmm(
+        &mut self,
+        dst_offset: usize,
+        len: usize,
+        src: &VmmAllocation,
+        src_offset: usize,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        assert!(dst_offset + len <= self.len);
+        assert!(src_offset + len <= src.mapped_bytes());
+        if self.is_registered() {
+            src.copy_to_host_async(src_offset, &mut self.as_mut_slice()[dst_offset..dst_offset + len], stream)
+        } else {
+            let rc = unsafe {
+                dk_memcpy_d2h_staged(
+                    src.backend.raw.as_ptr(),
+                    self.ptr.add(dst_offset) as *mut c_void,
+                    src.ptr_offset(src_offset) as *const c_void,
+                    len,
+                    stream,
+                )
+            };
+            if rc != 0 {
+                bail!("dk_memcpy_d2h_staged({len}) failed: {rc}");
+            }
+            Ok(())
+        }
     }
 
     #[inline]
@@ -1220,7 +1520,7 @@ impl Drop for PinnedHostBuffer {
     fn drop(&mut self) {
         match self.backing {
             PinnedBacking::CudaHostAlloc => {
-                unsafe { dk_host_free_pinned(self.ptr as *mut c_void) };
+                unsafe { dk_host_free_pinned_sized(self.ptr as *mut c_void, self.len.max(64)) };
             }
             PinnedBacking::HugeMmap {
                 mapped_bytes,
@@ -1720,6 +2020,13 @@ mod ipc_tests {
         }
         let be = CudaBackend::new(2 << 30).unwrap();
         let before = be.allocated_vram_bytes();
+        if be.memory_telemetry().wddm_mode.is_wddm() {
+            // Legacy 64-byte cudaIpcMemHandle_t is unsupported under Windows/WSL2 WDDM; verify
+            // clean refusal with 0 leaked VMM bytes so RPC callers fall back to DKSV binary frames.
+            assert!(CudaIpcExportAllocation::alloc(&be, 4096).is_err());
+            assert_eq!(be.allocated_vram_bytes(), before);
+            return;
+        }
         let exp = CudaIpcExportAllocation::alloc(&be, 4096).unwrap();
         assert!(be.allocated_vram_bytes() >= before + 4096);
         let init_vals = [1.5f32, -2.25f32, 4.0f32, 8.5f32];
@@ -1741,5 +2048,52 @@ mod ipc_tests {
         assert_eq!(res, [4.5f32, -6.75f32, 12.0f32, 25.5f32]);
         drop(exp);
         assert_eq!(be.allocated_vram_bytes(), before);
+    }
+
+    #[test]
+    fn test_wddm_telemetry_and_staged_unpinned_dma_roundtrip() {
+        let ram = query_host_ram_info();
+        assert!(ram.total_bytes > (256 << 20), "host total RAM must be detected");
+        assert!(ram.avail_bytes > 0, "host avail RAM must be detected");
+        assert!(ram.pinned_quota_bytes >= (128 << 20), "pinned quota must be >= 128 MiB");
+
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new(2 << 30).unwrap();
+        let tel = be.memory_telemetry();
+        assert_eq!(
+            tel.nonlocal_spill_bytes, 0,
+            "fresh context must have 0 bytes WDDM NonLocal spill"
+        );
+        if cfg!(windows) && !tel.is_tcc {
+            assert_eq!(tel.wddm_mode, WddmDriverMode::WindowsD3dkmt);
+            assert!(tel.local_budget_bytes > 0);
+        }
+
+        // Verify 72 MiB unregistered VirtualAlloc/mmap buffer round-trips across 3 x 32 MiB chunks
+        // of the double-buffered pinned DMA staging ring with bit-exact fidelity.
+        let byte_len = 72 << 20;
+        let mut unpinned_src = PinnedHostBuffer::alloc_huge_unpinned(byte_len).unwrap();
+        assert!(!unpinned_src.is_registered());
+        for (i, chunk) in unpinned_src.as_mut_slice().chunks_exact_mut(4096).enumerate() {
+            let tag = (i as u32).wrapping_mul(2654435761).to_le_bytes();
+            chunk[0..4].copy_from_slice(&tag);
+            chunk[4092..4096].copy_from_slice(&tag);
+        }
+
+        let vmm = VmmAllocation::alloc(&be, byte_len).unwrap();
+        unpinned_src
+            .copy_to_vmm(0, byte_len, &vmm, 0, be.dma_stream())
+            .unwrap();
+
+        let mut unpinned_dst = PinnedHostBuffer::alloc_huge_unpinned(byte_len).unwrap();
+        assert!(!unpinned_dst.is_registered());
+        unpinned_dst
+            .copy_from_vmm(0, byte_len, &vmm, 0, be.dma_stream())
+            .unwrap();
+        be.sync_dma().unwrap();
+
+        assert_eq!(unpinned_src.as_slice(), unpinned_dst.as_slice());
     }
 }

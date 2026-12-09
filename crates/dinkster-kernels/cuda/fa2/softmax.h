@@ -5,6 +5,9 @@
 #pragma once
 
 #include <cmath>
+#ifndef M_LOG2E
+#define M_LOG2E 1.44269504088896340736
+#endif
 
 #include <cute/tensor.hpp>
 

@@ -1062,6 +1062,11 @@ impl Qwen3LlmModel {
             }
         }
         // Build or reuse whole-model decode `CudaGraph` BEFORE timed execution if all layers reside in VMM!
+        if !self.backend.is_capturing_graph()
+            && self.streamer.govern_before_pointer_snapshot(64 << 20)? > 0
+        {
+            self.cached_decode_graph = None;
+        }
         let resident_ptrs = self.streamer.all_resident_ptrs();
         let whole_model_graph = resident_ptrs.is_some();
         let g_key = (
@@ -1529,6 +1534,11 @@ impl Qwen3LlmModel {
         let qkv_dim = q_dim + 2 * kv_dim;
 
         // Ensure whole-model decode CUgraph is ready before timing
+        if !self.backend.is_capturing_graph()
+            && self.streamer.govern_before_pointer_snapshot(64 << 20)? > 0
+        {
+            self.cached_decode_graph = None;
+        }
         let resident_ptrs = self.streamer.all_resident_ptrs();
         let whole_model_graph = resident_ptrs.is_some();
         let g_key = (
@@ -2275,6 +2285,11 @@ impl TpRankWorkerState {
                 }
             }
 
+            if !self.backend.is_capturing_graph()
+                && self.streamer.govern_before_pointer_snapshot(64 << 20)? > 0
+            {
+                self.cached_decode_graph = None;
+            }
             let resident_ptrs = self.streamer.all_resident_ptrs();
             let whole_model_graph = resident_ptrs.is_some();
             let g_key = (

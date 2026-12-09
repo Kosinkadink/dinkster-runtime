@@ -487,14 +487,24 @@ impl DaemonState {
         let already_hot = self.is_stage_hot(keep_kind, keep_digest);
         let mut freed = 0usize;
         if already_hot {
-            if self.allocated_vmm_bytes() <= self.soft_budget_bytes {
+            let live_deficit = self
+                .backend
+                .as_ref()
+                .map(|b| b.vram_pressure_deficit(DEFAULT_HEADROOM_BYTES))
+                .unwrap_or(0);
+            if self.allocated_vmm_bytes() <= self.soft_budget_bytes && live_deficit == 0 {
                 return Ok(0);
             }
             for (k, d, _) in self.list_hot_stages() {
                 if k == keep_kind && d == keep_digest {
                     continue;
                 }
-                if self.allocated_vmm_bytes() <= self.soft_budget_bytes {
+                let rem_deficit = self
+                    .backend
+                    .as_ref()
+                    .map(|b| b.vram_pressure_deficit(DEFAULT_HEADROOM_BYTES))
+                    .unwrap_or(0);
+                if self.allocated_vmm_bytes() <= self.soft_budget_bytes && rem_deficit == 0 {
                     break;
                 }
                 freed += self.park_single_stage(&k, &d)?;
@@ -506,7 +516,8 @@ impl DaemonState {
             .and_then(|p| std::fs::metadata(p).ok())
             .map(|m| m.len() as usize)
             .unwrap_or(4 << 30);
-        // Reserve estimated model weight + workspace headroom within `soft_budget_bytes`:
+        // Reserve estimated model weight + workspace headroom within both `soft_budget_bytes`
+        // and live WDDM/hardware physical free VRAM so external desktop/RDP spikes trigger clean LRU parking:
         let needed = est_file_bytes
             .saturating_add(DEFAULT_HEADROOM_BYTES * 3)
             .min(self.soft_budget_bytes);
@@ -520,7 +531,13 @@ impl DaemonState {
             let free_soft = self
                 .soft_budget_bytes
                 .saturating_sub(self.allocated_vmm_bytes());
-            if free_soft >= needed {
+            let effective_free = match self.backend.as_ref() {
+                Some(b) if b.memory_telemetry().wddm_mode.is_wddm() || b.memory_telemetry().is_integrated => {
+                    free_soft.min(b.free_hardware_vram_bytes())
+                }
+                _ => free_soft,
+            };
+            if effective_free >= needed {
                 break;
             }
             freed += self.park_single_stage(&k, &d)?;
@@ -585,6 +602,10 @@ impl DaemonState {
                     return Err(first_err);
                 }
             }
+        } else if be.vram_pressure_deficit(DEFAULT_HEADROOM_BYTES) > 0 {
+            if let Some(st) = self.unified_diffusion_engines.get_mut(digest) {
+                freed += st.engine.govern_vram_pressure(DEFAULT_HEADROOM_BYTES)?;
+            }
         }
         Ok((cache_hit, freed))
     }
@@ -595,6 +616,9 @@ impl DaemonState {
 
     fn set_soft_budget_bytes(&mut self, new_soft_bytes: usize) -> Result<usize> {
         self.soft_budget_bytes = new_soft_bytes.min(self.budget_bytes).max(64 << 20);
+        if let Some(ref be) = self.backend {
+            be.set_budget_bytes(self.soft_budget_bytes);
+        }
         let mut freed = 0usize;
         for (k, d, _) in self.list_hot_stages() {
             if self.allocated_vmm_bytes() <= self.soft_budget_bytes {
@@ -811,16 +835,19 @@ impl DaemonState {
             );
         }
 
-        let (cuda_init, alloc_vmm, peak_vmm, hw_delta, hw_free) = if let Some(ref be) = self.backend {
+        let host_ram = dinkster_hal::query_host_ram_info();
+        let (cuda_init, alloc_vmm, peak_vmm, hw_delta, hw_free, mem_tel) = if let Some(ref be) = self.backend {
+            let mt = be.memory_telemetry();
             (
                 true,
                 be.allocated_vram_bytes(),
                 be.peak_vram_bytes(),
                 be.hardware_used_delta_bytes(),
-                be.free_hardware_vram_bytes(),
+                mt.free_hardware_vram_bytes,
+                mt,
             )
         } else {
-            (false, 0, 0, 0, 0)
+            (false, 0, 0, 0, 0, dinkster_hal::CudaMemoryTelemetry::default())
         };
 
         let (cudnn_avail, cudnn_ver, sage3_avail) = unsafe {
@@ -848,6 +875,19 @@ impl DaemonState {
             "free_hardware_vram_bytes": hw_free,
             "cached_stage_count": stages.len(),
             "qwen3vl_prefix_cache_entries": total_prefix_entries,
+            "wddm_and_host_memory": {
+                "wddm_mode": mem_tel.wddm_mode.as_str(),
+                "is_integrated": mem_tel.is_integrated,
+                "is_tcc": mem_tel.is_tcc,
+                "local_budget_bytes": mem_tel.local_budget_bytes,
+                "local_usage_bytes": mem_tel.local_usage_bytes,
+                "nonlocal_budget_bytes": mem_tel.nonlocal_budget_bytes,
+                "nonlocal_spill_bytes": mem_tel.nonlocal_spill_bytes,
+                "host_total_ram_bytes": host_ram.total_bytes,
+                "host_avail_ram_bytes": host_ram.avail_bytes,
+                "pinned_host_bytes": host_ram.pinned_used_bytes,
+                "pinned_quota_bytes": host_ram.pinned_quota_bytes,
+            },
             "attention_capabilities": {
                 "cudnn_sdpa": cudnn_avail,
                 "cudnn_version": cudnn_ver,
@@ -2558,11 +2598,11 @@ impl DaemonState {
             progress_cb,
             ..Default::default()
         };
-        let sample_outcome = sample_diffusion_model_dual_f32(
+        let mut sample_outcome = sample_diffusion_model_dual_f32(
             st.engine.as_mut(),
             &guider,
-            init_x,
-            init_aud,
+            init_x.clone(),
+            init_aud.clone(),
             shape,
             aud_t,
             &sigmas,
@@ -2570,6 +2610,36 @@ impl DaemonState {
             neg_cond.as_ref(),
             &window_layers,
         );
+        let was_cancelled = cancel_flag
+            .map(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(false);
+        if let Err(ref first_err) = sample_outcome {
+            if !was_cancelled && format!("{first_err:#}").contains("VMM alloc") {
+                let extra_freed = self.force_park_other_stages("unified_diffusion", &digest)?;
+                let demoted = self
+                    .unified_diffusion_engines
+                    .get_mut(&digest)
+                    .unwrap()
+                    .engine
+                    .govern_vram_pressure(DEFAULT_HEADROOM_BYTES)?;
+                if extra_freed > 0 || demoted > 0 {
+                    let st_retry = self.unified_diffusion_engines.get_mut(&digest).unwrap();
+                    sample_outcome = sample_diffusion_model_dual_f32(
+                        st_retry.engine.as_mut(),
+                        &guider,
+                        init_x,
+                        init_aud,
+                        shape,
+                        aud_t,
+                        &sigmas,
+                        &pos_cond,
+                        neg_cond.as_ref(),
+                        &window_layers,
+                    );
+                }
+            }
+        }
+        let st = self.unified_diffusion_engines.get_mut(&digest).unwrap();
         if !persist_attachments {
             if had_req_hooks {
                 st.engine.clear_adapter_hooks();

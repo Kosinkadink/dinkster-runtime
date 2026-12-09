@@ -34,8 +34,8 @@ pub fn park_vmm_with_mirror(
     if mirror.is_none() {
         backend.sync_all()?;
         let mut host = PinnedHostBuffer::alloc_huge_unpinned(byte_len)?;
-        host.register_cuda()?;
-        vmm.copy_to_host_async(0, &mut host.as_mut_slice()[..byte_len], backend.dma_stream())?;
+        let _ = host.try_register_cuda();
+        host.copy_from_vmm(0, byte_len, vmm, 0, backend.dma_stream())?;
         backend.sync_dma()?;
         *mirror = Some((host, byte_len));
     } else {
@@ -44,7 +44,8 @@ pub fn park_vmm_with_mirror(
     Ok(vmm.unmap())
 }
 
-/// Resumes a parked `VmmAllocation` from its 2 MiB hugepage `PinnedHostBuffer` mirror via async PCIe DMA.
+/// Resumes a parked `VmmAllocation` from its 2 MiB hugepage `PinnedHostBuffer` mirror via async PCIe DMA
+/// (or via `backend`'s double-buffered `2 x 32 MiB` pinned staging ring when under WDDM aperture caps).
 pub fn resume_vmm_from_mirror(
     backend: &Arc<CudaBackend>,
     vmm: &mut VmmAllocation,
@@ -57,7 +58,7 @@ pub fn resume_vmm_from_mirror(
         bail!("Cannot resume unmapped VmmAllocation without pinned host mirror");
     };
     let fresh = VmmAllocation::alloc(backend, *byte_len)?;
-    fresh.copy_from_host_async(0, &host.as_slice()[..*byte_len], backend.dma_stream())?;
+    host.copy_to_vmm(0, *byte_len, &fresh, 0, backend.dma_stream())?;
     backend.sync_dma()?;
     let mapped = fresh.mapped_bytes();
     *vmm = fresh;
@@ -312,6 +313,16 @@ pub trait ParkableStage: Send {
     fn park_to_host(&mut self) -> Result<usize>;
     /// Re-maps GPU VMM pages from pinned host RAM within `headroom_bytes`, returning bytes mapped on GPU.
     fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize>;
+    /// Dynamically shrinks GPU VMM residency under live hardware/WDDM/cross-OS pressure without disk I/O
+    /// by parking to the persistent host mirror and immediately resuming within `headroom_bytes`.
+    fn govern_vram_pressure(&mut self, headroom_bytes: usize) -> Result<usize> {
+        if self.is_parked() {
+            return Ok(0);
+        }
+        let before = self.park_to_host()?;
+        let after = self.resume_on_gpu(headroom_bytes)?;
+        Ok(before.saturating_sub(after))
+    }
 }
 
 /// Graph-level multi-stage VRAM coordinator ensuring inactive stages release 100% of physical VMM

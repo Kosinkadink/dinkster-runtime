@@ -1,6 +1,59 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+fn find_windows_msvc_bin_dir() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    if Command::new("cl.exe").output().is_ok() {
+        return None;
+    }
+    let mut vs_roots = Vec::new();
+    let vswhere = PathBuf::from(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
+    if vswhere.exists() {
+        if let Ok(out) = Command::new(&vswhere)
+            .args([
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+            ])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let t = line.trim();
+                if !t.is_empty() {
+                    vs_roots.push(PathBuf::from(t));
+                }
+            }
+        }
+    }
+    for fb in [
+        r"C:\Program Files\Microsoft Visual Studio\2022\Community",
+        r"C:\Program Files\Microsoft Visual Studio\2022\BuildTools",
+        r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools",
+    ] {
+        vs_roots.push(PathBuf::from(fb));
+    }
+    for root in vs_roots {
+        let msvc_dir = root.join(r"VC\Tools\MSVC");
+        if let Ok(rd) = std::fs::read_dir(&msvc_dir) {
+            let mut vers: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            vers.sort();
+            for v in vers.into_iter().rev() {
+                let bin_dir = v.join(r"bin\Hostx64\x64");
+                if bin_dir.join("cl.exe").exists() {
+                    return Some(bin_dir);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn find_cuda_root() -> Option<PathBuf> {
     if std::env::var("DK_FORCE_NO_CUDA").as_deref() == Ok("1") {
         return None;
@@ -43,7 +96,7 @@ fn main() {
     let fatbin = std::env::var("DK_CUDA_FATBIN").as_deref() == Ok("1");
     let arch = std::env::var("DK_CUDA_ARCH").unwrap_or_else(|_| "sm_120".to_string());
     let stamp_path = out_dir.join("hal_arch.stamp");
-    let desired_stamp = format!("fatbin={fatbin};arch={arch}");
+    let desired_stamp = format!("fatbin={fatbin};arch={arch};crt=md");
     let stamp_changed = std::fs::read_to_string(&stamp_path).ok().as_deref() != Some(desired_stamp.as_str());
 
     let need_compile = stamp_changed
@@ -55,8 +108,25 @@ fn main() {
             _ => true,
         };
 
+    let msvc_bin = find_windows_msvc_bin_dir();
+
     if need_compile {
         let mut cmd = Command::new(&nvcc);
+        if let Some(ref bin_dir) = msvc_bin {
+            cmd.arg("-ccbin").arg(bin_dir);
+        }
+        if cfg!(windows) {
+            let cur_path = std::env::var("PATH").unwrap_or_default();
+            cmd.env(
+                "PATH",
+                format!(
+                    "{};{};{}",
+                    cuda_root.join("bin").display(),
+                    cuda_root.join(r"nvvm\bin").display(),
+                    cur_path
+                ),
+            );
+        }
         cmd.args(["-O3", "-DNDEBUG", "-std=c++17"]);
         if fatbin {
             cmd.args([
@@ -74,7 +144,12 @@ fn main() {
         }
         cmd.args(["-I", cuda_root.join("include").to_str().unwrap()]);
         if cfg!(windows) {
-            cmd.args(["-Xcompiler=/Zc:preprocessor", "--diag-suppress=177"]);
+            cmd.args([
+                "-D_USE_MATH_DEFINES",
+                "-Xcompiler=/MD",
+                "-Xcompiler=/Zc:preprocessor",
+                "--diag-suppress=177",
+            ]);
         } else {
             cmd.args(["-Xcompiler", "-fPIC"]);
         }
@@ -86,7 +161,12 @@ fn main() {
 
     if cfg!(windows) {
         let lib_path = out_dir.join("dk_hal_cuda.lib");
-        let status = Command::new("lib.exe")
+        let lib_exe = msvc_bin
+            .as_ref()
+            .map(|d| d.join("lib.exe"))
+            .filter(|p: &PathBuf| p.exists())
+            .unwrap_or_else(|| PathBuf::from("lib.exe"));
+        let status = Command::new(&lib_exe)
             .args([
                 &format!("/OUT:{}", lib_path.display()),
                 obj_path.to_str().unwrap(),
@@ -102,7 +182,6 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib=cudart");
         println!("cargo:rustc-link-lib=dylib=cublasLt");
         println!("cargo:rustc-link-lib=dylib=cublas");
-        println!("cargo:rustc-link-lib=dylib=dxgi");
     } else {
         let lib_path = out_dir.join("libdk_hal_cuda.a");
         let status = Command::new("ar")
