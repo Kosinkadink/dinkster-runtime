@@ -38,13 +38,22 @@ fa_program!(FA144, 144);
 fa_program!(FA160, 160);
 fa_program!(FA176, 176);
 fa_program!(FA192, 192);
+fa_program!(FA256, 256);
 
-/// Query rows per FlashAttention-2 work-group (`FA_SG * 8` in attention.cl).
+/// Query rows per FlashAttention-2 work-group (`FA_ROWS` in attention.cl): 8 per subgroup, or 8
+/// per subgroup pair in the 256 program, which splits the head dimension across the pair.
 const FA_ROWS: u32 = 256;
+const FA_ROWS_SPLIT: u32 = 128;
 /// Work-items per FlashAttention-2 work-group (`FA_WG` in attention.cl).
 const FA_WG: u32 = 512;
 
-/// Launches the FlashAttention-2 kernel; `head_dim` is a multiple of 8 in `8..=192`.
+/// Head dimensions the FlashAttention-2 kernel runs: CUDA's (multiples of 8 up to 192) plus 256,
+/// which XPU accepts where CUDA's FA2 stops at 192.
+fn fa2_head_dim_ok(head_dim: i64) -> bool {
+    head_dim > 0 && head_dim % 8 == 0 && (head_dim <= 192 || head_dim == 256)
+}
+
+/// Launches the FlashAttention-2 kernel for a head dimension `fa2_head_dim_ok` accepts.
 #[allow(clippy::too_many_arguments)]
 unsafe fn fa2_launch(
     q: *const c_void,
@@ -66,18 +75,19 @@ unsafe fn fa2_launch(
     norm_p: bool,
     stream: *mut c_void,
 ) {
-    let program = match (head_dim + 15) / 16 * 16 {
-        16 | 32 => &FA32,
-        48 => &FA48,
-        64 => &FA64,
-        80 => &FA80,
-        96 => &FA96,
-        112 => &FA112,
-        128 => &FA128,
-        144 => &FA144,
-        160 => &FA160,
-        176 => &FA176,
-        _ => &FA192,
+    let (program, rows) = match (head_dim + 15) / 16 * 16 {
+        16 | 32 => (&FA32, FA_ROWS),
+        48 => (&FA48, FA_ROWS),
+        64 => (&FA64, FA_ROWS),
+        80 => (&FA80, FA_ROWS),
+        96 => (&FA96, FA_ROWS),
+        112 => (&FA112, FA_ROWS),
+        128 => (&FA128, FA_ROWS),
+        144 => (&FA144, FA_ROWS),
+        160 => (&FA160, FA_ROWS),
+        176 => (&FA176, FA_ROWS),
+        192 => (&FA192, FA_ROWS),
+        _ => (&FA256, FA_ROWS_SPLIT),
     };
     let scale = 1.0f32 / (head_dim as f32).sqrt();
     let scale_log2 = scale * std::f32::consts::LOG2_E;
@@ -89,7 +99,7 @@ unsafe fn fa2_launch(
         } else {
             "fa2_fwd_f16"
         },
-        [groups_for(sq as i64, FA_ROWS), hq as u32, b as u32],
+        [groups_for(sq as i64, rows), hq as u32, b as u32],
         [FA_WG, 1, 1],
         &[
             Arg::Ptr(q),
@@ -125,9 +135,10 @@ pub unsafe fn dk_has_cute_fa2() -> bool {
 }
 
 /// FlashAttention-2 forward over strided `[b, s, h, d]` Q, K, V and O (strides in elements).
-/// Accepts the head dimensions CUDA's `dk_fa2_fwd` accepts (multiples of 8 up to 192) and
-/// returns false otherwise. GQA maps query head `h` to KV head `h / (hq / hkv)`; the causal
-/// mask is aligned to the bottom-right corner when `sq != skv`.
+/// Accepts the head dimensions CUDA's `dk_fa2_fwd` accepts (multiples of 8 up to 192) and also
+/// 256, where CUDA's FA2 stops at 192, and returns false otherwise. GQA maps query head `h` to
+/// KV head `h / (hq / hkv)`; the causal mask is aligned to the bottom-right corner when
+/// `sq != skv`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn dk_fa2_fwd(
     q: *const c_void,
@@ -156,9 +167,7 @@ pub unsafe fn dk_fa2_fwd(
     is_causal: i32,
     stream: *mut c_void,
 ) -> bool {
-    if head_dim <= 0
-        || head_dim > 192
-        || head_dim % 8 != 0
+    if !fa2_head_dim_ok(head_dim as i64)
         || b <= 0
         || sq <= 0
         || skv <= 0
@@ -357,8 +366,6 @@ unsafe fn sdpa_rows(
     valid_lens: *const i32,
     b: i32,
     s_len: i32,
-    kv_len: i32,
-    kv_ratio: i32,
     heads: i32,
     head_dim: i32,
     out_dim: i32,
@@ -397,8 +404,6 @@ unsafe fn sdpa_rows(
             Arg::I32(bias_heads),
             Arg::ptr(valid_lens),
             Arg::I32(s_len),
-            Arg::I32(kv_len),
-            Arg::I32(kv_ratio),
             Arg::I32(head_dim),
             Arg::I32(out_dim),
             Arg::F32(q_scale),
@@ -448,8 +453,6 @@ pub unsafe fn dk_sdpa_f32(
         std::ptr::null(),
         b,
         s,
-        s,
-        1,
         h,
         dh,
         dh.min(256),
@@ -501,8 +504,6 @@ pub unsafe fn dk_strided_sdpa_f32(
         std::ptr::null(),
         b_count,
         s_len,
-        s_len,
-        1,
         heads,
         head_dim,
         head_dim,
@@ -558,8 +559,6 @@ pub unsafe fn dk_masked_biased_sdpa_bf16(
         valid_lens_dev,
         b_count,
         s_len,
-        s_len,
-        1,
         heads,
         head_dim,
         head_dim,
@@ -619,9 +618,8 @@ pub unsafe fn dk_softmax_rows_bf16(x_bf16: *mut c_void, rows: i32, cols: i32, st
 /// back to it). XPU has no INT8-quantized attention kernel, so this runs exact non-causal
 /// attention in place of CUDA's INT8 one, with the same arguments: strided `[b, s, h, d]` Q, K, V
 /// and O in elements, query head `h` reading KV head `h / (h_q / h_kv)`, scale `1/sqrt(head_dim)`,
-/// and `dtype_code` 1 = FP16 or 2 = BF16 for inputs and output. Head dimensions up to 192 use
-/// `dk_fa2_fwd`'s kernel; larger ones (256) use the slower per-row SDPA kernel. `scratch` is not
-/// needed.
+/// and `dtype_code` 1 = FP16 or 2 = BF16 for inputs and output, on `dk_fa2_fwd`'s kernel (head
+/// dimensions 64, 128 and 256 among others). `scratch` is not needed.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn ck_int8_sdpa_strided(
     q: *const c_void,
@@ -657,65 +655,29 @@ pub unsafe fn ck_int8_sdpa_strided(
         h_kv > 0
             && h_q % h_kv == 0
             && (dtype_code == F16 || dtype_code == BF16)
-            && head_dim % 8 == 0
-            && (8..=256).contains(&head_dim),
+            && fa2_head_dim_ok(head_dim as i64),
         "ck_int8_sdpa_strided: unsupported h_q {h_q}, h_kv {h_kv}, head_dim {head_dim}, dtype {dtype_code}"
     );
-    let qs = [q_stride_b as i64, q_stride_s as i64, q_stride_h as i64];
-    let ks = [k_stride_b as i64, k_stride_s as i64, k_stride_h as i64];
-    let vs = [v_stride_b as i64, v_stride_s as i64, v_stride_h as i64];
-    let os = [o_stride_b as i64, o_stride_s as i64, o_stride_h as i64];
-    let ratio = (h_q / h_kv) as i32;
-    if head_dim <= 192 {
-        fa2_launch(
-            q,
-            qs,
-            k,
-            ks,
-            v,
-            vs,
-            out,
-            os,
-            b as i32,
-            lq as i32,
-            lk as i32,
-            h_q as i32,
-            ratio,
-            head_dim as i32,
-            dtype_code == BF16,
-            false,
-            false,
-            stream,
-        );
-    } else {
-        sdpa_rows(
-            q,
-            qs,
-            k,
-            ks,
-            v,
-            vs,
-            out,
-            os,
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            b as i32,
-            lq as i32,
-            lk as i32,
-            ratio,
-            h_q as i32,
-            head_dim as i32,
-            head_dim as i32,
-            1.0,
-            1.0 / (head_dim as f32).sqrt(),
-            0,
-            f32::MIN,
-            f32::MIN,
-            dtype_code,
-            stream,
-        );
-    }
+    fa2_launch(
+        q,
+        [q_stride_b as i64, q_stride_s as i64, q_stride_h as i64],
+        k,
+        [k_stride_b as i64, k_stride_s as i64, k_stride_h as i64],
+        v,
+        [v_stride_b as i64, v_stride_s as i64, v_stride_h as i64],
+        out,
+        [o_stride_b as i64, o_stride_s as i64, o_stride_h as i64],
+        b as i32,
+        lq as i32,
+        lk as i32,
+        h_q as i32,
+        (h_q / h_kv) as i32,
+        head_dim as i32,
+        dtype_code == BF16,
+        false,
+        false,
+        stream,
+    );
 }
 
 /// SOL sparse attention is not available on XPU yet. An unsatisfiable workspace size makes the
@@ -1283,6 +1245,9 @@ mod tests {
             (16, 20, 27, 4, 4, 64, true, false),
             (1, 33, 65, 2, 1, 192, false, false),
             (2, 9, 300, 1, 1, 16, true, true),
+            (1, 70, 130, 4, 2, 256, true, false),
+            (2, 90, 61, 4, 1, 256, false, true),
+            (1, 41, 300, 2, 2, 256, true, true),
         ];
         for (case, &(b, sq, skv, hq, hkv, d, bf, causal)) in cases.iter().enumerate() {
             let (qn, kn) = (b * sq * hq * d, b * skv * hkv * d);
@@ -1364,9 +1329,9 @@ mod tests {
             }
         }
 
-        // Head dimensions CUDA's dk_fa2_fwd rejects, and an uneven GQA ratio.
+        // Head dimensions neither CUDA's FA2 nor the XPU 256 bucket runs, and an uneven GQA ratio.
         let nul = std::ptr::null();
-        for (d, hq, hkv) in [(256, 2, 2), (100, 2, 2), (0, 2, 2), (64, 3, 2)] {
+        for (d, hq, hkv) in [(200, 2, 2), (264, 2, 2), (100, 2, 2), (0, 2, 2), (64, 3, 2)] {
             let ran = unsafe {
                 dk_fa2_fwd(
                     nul,
@@ -1529,26 +1494,26 @@ mod tests {
                 close(*g as f64, *w, 1.0 / 128.0, 3e-3, policy.as_str());
             }
         }
-        // CUDA has no exact kernel for head_dim 256: the contiguous entry point returns -1 and
-        // the dispatcher reports an error instead of panicking.
+        // No exact kernel runs head_dim 200 (CUDA's FA2 stops at 192, XPU adds only 256): the
+        // contiguous entry point returns -1 and the dispatcher reports an error, not a panic.
         unsafe {
             let rc = dk_flash_attn_bf16(
                 dq.ptr(),
                 0,
-                256,
+                200,
                 dk.ptr(),
                 0,
-                256,
+                200,
                 dv.ptr(),
                 0,
-                256,
+                200,
                 dout.ptr_mut(),
                 1,
                 2,
                 2,
                 1,
                 1,
-                256,
+                200,
                 0,
                 s,
             );
@@ -1556,20 +1521,20 @@ mod tests {
             let r = crate::flash_attn_bf16_checked(
                 dq.ptr(),
                 0,
-                256,
+                200,
                 dk.ptr(),
                 0,
-                256,
+                200,
                 dv.ptr(),
                 0,
-                256,
+                200,
                 dout.ptr_mut(),
                 1,
                 2,
                 2,
                 1,
                 1,
-                256,
+                200,
                 false,
                 s,
             );
@@ -1645,7 +1610,9 @@ mod tests {
         // fallback and HybridLossless interior steps run ck_int8_sdpa_strided as exact attention;
         // SolSparse / SparkSparse (head_dim 128, hq == hkv) decline and fall back to AutoExact.
         // The second CkInt8 case registers one byte less than the full INT8 scratch size, so the
-        // dispatcher splits the call per batch and KV-head chunk.
+        // dispatcher splits the call per batch and KV-head chunk. The last two run head_dim 256
+        // under AutoExact and under Sage2Fp8, whose low-bit gate (head_dim 64 / 128) sends it
+        // straight to the exact hierarchy.
         const WS_BYTES: usize = 4 << 20;
         let ws = gpu.alloc::<u8>(WS_BYTES);
         let cases = [
@@ -1666,6 +1633,8 @@ mod tests {
             (P::HybridLossless, 1, 1024, 1024, 2, 1, 256, true, false),
             (P::SolSparse, 1, 1024, 1024, 2, 2, 128, true, false),
             (P::SparkSparse, 1, 1024, 1024, 2, 2, 128, false, false),
+            (P::AutoExact, 1, 1024, 1024, 4, 2, 256, true, false),
+            (P::Sage2Fp8, 1, 1024, 1024, 2, 2, 256, false, false),
         ];
         for (case, &(policy, b, sq, skv, hq, hkv, d, bf, split)) in cases.iter().enumerate() {
             let what = format!("{} case {case}", policy.as_str());

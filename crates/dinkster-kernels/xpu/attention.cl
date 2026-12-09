@@ -16,11 +16,25 @@
 // 32 subgroups (all threads of an Xe2 core in 256-register mode) share each staged tile, which
 // measured fastest on the B570, where local-memory operand reads and K / V staging rather than
 // XMX throughput bound the kernel.
+//
+// Above 192 (the 256 bucket; CUDA's FA2 stops at 192) Q and O no longer fit one subgroup's
+// registers, so FA_SPLIT = 2 subgroups share each 8-row block: each holds half of the head
+// dimension of Q and O, computes QK^T over its half, and the pair adds the two partial scores
+// through local memory. a + b == b + a, so both see bit-identical scores and run the same softmax;
+// each then accumulates P * V for its half of O.
 #define FA_NDC (FA_D / 16)
+#if FA_D > 192
+#define FA_SPLIT 2
+#define FA_BN 32
+#else
+#define FA_SPLIT 1
 #define FA_BN 64
+#endif
+#define FA_HDC (FA_NDC / FA_SPLIT)
 #define FA_NKC (FA_BN / 16)
 #define FA_SG 32
 #define FA_WG (FA_SG * 16)
+#define FA_ROWS (FA_SG / FA_SPLIT * 8)
 #define FA_TILE_U (FA_BN * FA_D / 2)
 
 inline float8 fa_mad(short8 a, int8 b, float8 c, const int bf) {
@@ -37,14 +51,16 @@ inline void fa2_body(const __global ushort* q, long q_sb, long q_ss, long q_sh,
                      const __global ushort* v, long v_sb, long v_ss, long v_sh,
                      __global ushort* o, long o_sb, long o_ss, long o_sh,
                      int sq, int skv, int ratio, int head_dim, float scale_log2, int is_causal,
-                     int norm_p, __local uint* kp, __local uint* vp, const int bf) {
+                     int norm_p, __local uint* kp, __local uint* vp, __local uint* sx, const int bf) {
     const int lid = get_local_id(0);
     const int lane = get_sub_group_local_id();
     const int sg = get_sub_group_id();
     const int h = get_group_id(1);
     const long bi = get_group_id(2);
-    const int row0 = get_group_id(0) * (FA_SG * 8);
-    const int r0 = row0 + sg * 8;
+    const int row0 = get_group_id(0) * FA_ROWS;
+    const int r0 = row0 + sg / FA_SPLIT * 8;
+    // First 16-wide head-dimension chunk of Q and O this subgroup holds.
+    const int dc0 = sg % FA_SPLIT * FA_HDC;
     // Bottom-right aligned causal mask: key j is visible to query i when j <= i + skv - sq.
     const int diag = skv - sq;
 
@@ -53,18 +69,18 @@ inline void fa2_body(const __global ushort* q, long q_sb, long q_ss, long q_sh,
     const __global ushort* vb = v + bi * v_sb + (long)(h / ratio) * v_sh;
     __global ushort* ob = o + bi * o_sb + (long)h * o_sh;
 
-    short8 aq[FA_NDC];
+    short8 aq[FA_HDC];
 #pragma unroll
-    for (int dc = 0; dc < FA_NDC; ++dc) {
-        const int d = dc * 16 + lane;
+    for (int dc = 0; dc < FA_HDC; ++dc) {
+        const int d = (dc0 + dc) * 16 + lane;
 #define LOAD_Q(m) aq[dc].s##m = (r0 + m < sq && d < head_dim) ? as_short(qb[(long)(r0 + m) * q_ss + d]) : (short)0;
         FOR8(LOAD_Q)
 #undef LOAD_Q
     }
 
-    float8 acc[FA_NDC];
+    float8 acc[FA_HDC];
 #pragma unroll
-    for (int dc = 0; dc < FA_NDC; ++dc) acc[dc] = (float8)(0.0f);
+    for (int dc = 0; dc < FA_HDC; ++dc) acc[dc] = (float8)(0.0f);
     float8 m_run = (float8)(-INFINITY);
     float8 l_lane = (float8)(0.0f);
     float8 out_scale = (float8)(1.0f);
@@ -72,7 +88,7 @@ inline void fa2_body(const __global ushort* q, long q_sb, long q_ss, long q_sh,
     // Keys past the last visible one of the work-group's last row are never loaded.
     int kv_end = skv;
     if (is_causal) {
-        const int last_row = min(row0 + FA_SG * 8, sq) - 1;
+        const int last_row = min(row0 + FA_ROWS, sq) - 1;
         kv_end = clamp(last_row + diag + 1, 0, skv);
     }
     const bool sg_rows = r0 < sq;
@@ -103,19 +119,40 @@ inline void fa2_body(const __global ushort* q, long q_sb, long q_ss, long q_sh,
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        // Subgroups whose rows are all past sq or fully masked in this tile skip the math.
-        if (!sg_rows || (is_causal && kv0 > r0 + 7 + diag)) continue;
-
+        // Subgroups whose rows are all past sq or fully masked in this tile skip the math (both
+        // subgroups of a split pair share their rows, so they skip together).
+        const bool active = sg_rows && !(is_causal && kv0 > r0 + 7 + diag);
+#if FA_SPLIT == 1
+        if (!active) continue;
+#endif
         float8 s[FA_NKC];
 #pragma unroll
         for (int kc = 0; kc < FA_NKC; ++kc) {
             s[kc] = (float8)(0.0f);
+#if FA_SPLIT == 2
+            if (!active) continue;
+#endif
 #pragma unroll
-            for (int dc = 0; dc < FA_NDC; ++dc) {
-                int8 bk = as_int8(intel_sub_group_block_read8(kp + (kc * FA_NDC + dc) * 128));
+            for (int dc = 0; dc < FA_HDC; ++dc) {
+                int8 bk = as_int8(intel_sub_group_block_read8(kp + (kc * FA_NDC + dc0 + dc) * 128));
                 s[kc] = fa_mad(aq[dc], bk, s[kc], bf);
             }
         }
+#if FA_SPLIT == 2
+        // Every subgroup reaches this barrier, active or not.
+        __local uint* mine = sx + sg * (FA_NKC * 128);
+        if (active) {
+#pragma unroll
+            for (int kc = 0; kc < FA_NKC; ++kc) intel_sub_group_block_write8(mine + kc * 128, as_uint8(s[kc]));
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (active) {
+            __local uint* other = sx + (sg ^ 1) * (FA_NKC * 128);
+#pragma unroll
+            for (int kc = 0; kc < FA_NKC; ++kc) s[kc] += as_float8(intel_sub_group_block_read8(other + kc * 128));
+        }
+        if (!active) continue;
+#endif
 
         if (kv0 + FA_BN > skv || (is_causal && kv0 + FA_BN - 1 > r0 + diag)) {
 #pragma unroll
@@ -140,7 +177,7 @@ inline void fa2_body(const __global ushort* q, long q_sb, long q_ss, long q_sh,
             const float8 alpha = native_exp2((m_run - m_safe) * scale_log2);
             l_lane *= alpha;
 #pragma unroll
-            for (int dc = 0; dc < FA_NDC; ++dc) acc[dc] *= alpha;
+            for (int dc = 0; dc < FA_HDC; ++dc) acc[dc] *= alpha;
         }
         m_run = m_new;
         const float8 m_scaled = m_safe * scale_log2;
@@ -169,10 +206,10 @@ inline void fa2_body(const __global ushort* q, long q_sb, long q_ss, long q_sh,
         for (int kc = 0; kc < FA_NKC; ++kc) ap[kc] = fa_pack8(p[kc], bf);
 
 #pragma unroll
-        for (int dc = 0; dc < FA_NDC; ++dc) {
+        for (int dc = 0; dc < FA_HDC; ++dc) {
 #pragma unroll
             for (int kc = 0; kc < FA_NKC; ++kc) {
-                int8 bv = as_int8(intel_sub_group_block_read8(vp + (kc * FA_NDC + dc) * 128));
+                int8 bv = as_int8(intel_sub_group_block_read8(vp + (kc * FA_NDC + dc0 + dc) * 128));
                 acc[dc] = fa_mad(ap[kc], bv, acc[dc], bf);
             }
         }
@@ -188,8 +225,8 @@ inline void fa2_body(const __global ushort* q, long q_sb, long q_ss, long q_sh,
         out_scale = select(1.0f / l, (float8)(1.0f), isequal(l, (float8)(0.0f)) | isnan(l));
     }
 #pragma unroll
-    for (int dc = 0; dc < FA_NDC; ++dc) {
-        const int d = dc * 16 + lane;
+    for (int dc = 0; dc < FA_HDC; ++dc) {
+        const int d = (dc0 + dc) * 16 + lane;
         if (d < head_dim) {
             const float8 r = acc[dc] * out_scale;
 #define STORE_O(m) if (r0 + m < sq) ob[(long)(r0 + m) * o_ss + d] = bf ? f32_to_bf16(r.s##m) : f32_to_f16(r.s##m);
@@ -208,8 +245,9 @@ inline void fa2_body(const __global ushort* q, long q_sb, long q_ss, long q_sh,
                        int ratio, int head_dim, float scale_log2, int is_causal, int norm_p) {         \
         __local uint kp[FA_TILE_U] __attribute__((aligned(64)));                                      \
         __local uint vp[FA_TILE_U] __attribute__((aligned(64)));                                      \
+        __local uint sx[FA_SPLIT == 2 ? FA_SG * FA_NKC * 128 : 1] __attribute__((aligned(64)));      \
         fa2_body(q, q_sb, q_ss, q_sh, k, k_sb, k_ss, k_sh, v, v_sb, v_ss, v_sh, o, o_sb, o_ss, o_sh,   \
-                 sq, skv, ratio, head_dim, scale_log2, is_causal, norm_p, kp, vp, BF);                \
+                 sq, skv, ratio, head_dim, scale_log2, is_causal, norm_p, kp, vp, sx, BF);            \
     }
 
 FA_KERNEL(fa2_fwd_bf16, 1)
@@ -222,8 +260,7 @@ FA_KERNEL(fa2_fwd_f16, 0)
 // merged in local memory (kernels.cu sdpa_f32_kernel / strided_sdpa_f32_kernel,
 // vae3d_dit_te.cu masked_biased_sdpa_bf16_kernel). `q_scale` multiplies Q before the dot,
 // `s_scale` multiplies the dot; `m_init` / `m_floor` are the running-max start value and the
-// threshold at or below which the previous state is treated as empty. Keys run over `kv_len`
-// rows of KV head `h / kv_ratio`; the bias, when given, is square in `s_len`.
+// threshold at or below which the previous state is treated as empty.
 #define SDPA_MAX_D 256
 __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(128, 1, 1)))
 __kernel void sdpa_rows_any(const __global void* q, long q_sb, long q_ss, long q_sh,
@@ -231,15 +268,13 @@ __kernel void sdpa_rows_any(const __global void* q, long q_sb, long q_ss, long q
                             const __global void* v, long v_sb, long v_ss, long v_sh,
                             __global void* o, long o_sb, long o_ss, long o_sh,
                             const __global float* bias, int bias_heads, const __global int* valid_lens,
-                            int s_len, int kv_len, int kv_ratio, int head_dim, int out_dim,
-                            float q_scale, float s_scale,
+                            int s_len, int head_dim, int out_dim, float q_scale, float s_scale,
                             int is_causal, float m_init, float m_floor, int code) {
     __local float s_m[8];
     __local float s_l[8];
     __local float s_o[8 * SDPA_MAX_D];
     const int qi = get_group_id(0);
     const int hi = get_group_id(1);
-    const int hk = hi / kv_ratio;
     const long bi = get_group_id(2);
     const int lane = get_sub_group_local_id();
     const int sg = get_sub_group_id();
@@ -252,7 +287,7 @@ __kernel void sdpa_rows_any(const __global void* q, long q_sb, long q_ss, long q
         qv[i] = d < head_dim ? ld(q, q_off + d, code) * q_scale : 0.0f;
     }
 
-    int k_limit = kv_len;
+    int k_limit = s_len;
     if (valid_lens) k_limit = min(k_limit, valid_lens[bi]);
     if (is_causal) k_limit = min(k_limit, qi + 1);
     // Keep key 0 when everything is masked so the row stays finite.
@@ -268,7 +303,7 @@ __kernel void sdpa_rows_any(const __global void* q, long q_sb, long q_ss, long q
     for (int i = 0; i < SDPA_MAX_D / 16; ++i) acc[i] = 0.0f;
 
     for (int ki = sg; ki < k_limit; ki += 8) {
-        const long k_off = bi * k_sb + (long)ki * k_ss + (long)hk * k_sh;
+        const long k_off = bi * k_sb + (long)ki * k_ss + (long)hi * k_sh;
         float dot = 0.0f;
 #pragma unroll
         for (int i = 0; i < SDPA_MAX_D / 16; ++i) {
@@ -286,7 +321,7 @@ __kernel void sdpa_rows_any(const __global void* q, long q_sb, long q_ss, long q
         const float pr = exp(dot - m_new);
         l_i = l_i * alpha + pr;
         m_i = m_new;
-        const long v_off = bi * v_sb + (long)ki * v_ss + (long)hk * v_sh;
+        const long v_off = bi * v_sb + (long)ki * v_ss + (long)hi * v_sh;
 #pragma unroll
         for (int i = 0; i < SDPA_MAX_D / 16; ++i) {
             const int d = i * 16 + lane;
