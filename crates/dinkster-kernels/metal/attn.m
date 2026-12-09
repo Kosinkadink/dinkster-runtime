@@ -284,8 +284,10 @@ void dk_gqa_decode_fallback_bf16(const void* q, void* k_cache, void* v_cache, co
     }
     DkAttnGqaParams p = {max_kv_len, hq, hkv, head_dim, k_new != NULL, v_new != NULL};
     const void* ptrs[7] = {q, k_cache, v_cache, k_new, v_new, cache_pos_dev, out};
+    // Four simdgroup partial output rows of head_dim floats, rounded up to Metal's 16-byte granule.
+    const NSUInteger tgmem = ((NSUInteger)4 * (NSUInteger)head_dim * sizeof(float) + 15) & ~(NSUInteger)15;
     dk_k_launch("dk_gqa_decode_fallback_bf16", stream, ptrs, 7, &p, sizeof(p), MTLSizeMake((NSUInteger)hq, 1, 1),
-                MTLSizeMake(128, 1, 1), 0);
+                MTLSizeMake(128, 1, 1), tgmem);
 }
 
 typedef struct {

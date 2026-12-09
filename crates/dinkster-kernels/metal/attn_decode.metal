@@ -188,7 +188,8 @@ struct AttnGqaParams {
 // One 128-thread group per query head. The first query head of each KV group appends k_new and
 // v_new at the clamped `*cache_pos`; every group then attends over keys 0..pos (0..pos-1 without
 // k_new), reading the new row from k_new / v_new so no group depends on another group's write.
-// Simdgroup w takes keys w, w + 4, ...; head_dim <= 256.
+// Simdgroup w takes keys w, w + 4, ... and keeps its partial output row in `s_o + w * head_dim`
+// (threadgroup memory sized at launch), so any head_dim is covered.
 kernel void dk_gqa_decode_fallback_bf16(device const ushort* q [[buffer(0)]],
                                         device ushort* k_cache [[buffer(1)]],
                                         device ushort* v_cache [[buffer(2)]],
@@ -197,13 +198,13 @@ kernel void dk_gqa_decode_fallback_bf16(device const ushort* q [[buffer(0)]],
                                         device const int* cache_pos [[buffer(5)]],
                                         device ushort* out [[buffer(6)]],
                                         constant AttnGqaParams& p [[buffer(7)]],
+                                        threadgroup float* s_o [[threadgroup(0)]],
                                         uint tg [[threadgroup_position_in_grid]],
                                         uint tid [[thread_index_in_threadgroup]],
                                         uint sg [[simdgroup_index_in_threadgroup]],
                                         uint sl [[thread_index_in_simdgroup]]) {
     threadgroup float s_m[4];
     threadgroup float s_l[4];
-    threadgroup float s_o[4][256];
     const int head_q = int(tg);
     const int lane = int(sl);
     const int warp = int(sg);
@@ -234,30 +235,27 @@ kernel void dk_gqa_decode_fallback_bf16(device const ushort* q [[buffer(0)]],
     const int seq_len = p.has_k_new != 0 ? pos + 1 : pos;
     const float scale = rsqrt(float(hd));
     device const ushort* q_h = q + long(head_q) * hd;
+    threadgroup float* o_w = s_o + warp * hd;
+    for (int d = lane; d < hd; d += 32) {
+        o_w[d] = 0.0f;
+    }
     float m_i = -1e30f;
     float l_i = 0.0f;
-    float o_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int t = warp; t < seq_len; t += 4) {
         const bool from_new = fresh && t == pos;
         device const ushort* k_t = from_new ? kn : k_cache + long(t) * kv_width + long(head_kv) * hd;
         device const ushort* v_t = from_new ? vn : v_cache + long(t) * kv_width + long(head_kv) * hd;
         float dot = 0.0f;
-        for (int j = 0; j < 8; ++j) {
-            const int d = j * 32 + lane;
-            if (d < hd) {
-                dot += bf16_to_f(q_h[d]) * bf16_to_f(k_t[d]);
-            }
+        for (int d = lane; d < hd; d += 32) {
+            dot += bf16_to_f(q_h[d]) * bf16_to_f(k_t[d]);
         }
         dot = simd_sum(dot) * scale;
         const float m_new = max(m_i, dot);
         const float alpha = (m_i <= -1e29f) ? 0.0f : precise::exp(m_i - m_new);
         const float pr = precise::exp(dot - m_new);
         l_i = l_i * alpha + pr;
-        for (int j = 0; j < 8; ++j) {
-            const int d = j * 32 + lane;
-            if (d < hd) {
-                o_reg[j] = o_reg[j] * alpha + pr * bf16_to_f(v_t[d]);
-            }
+        for (int d = lane; d < hd; d += 32) {
+            o_w[d] = o_w[d] * alpha + pr * bf16_to_f(v_t[d]);
         }
         m_i = m_new;
     }
@@ -265,12 +263,6 @@ kernel void dk_gqa_decode_fallback_bf16(device const ushort* q [[buffer(0)]],
     if (lane == 0) {
         s_m[warp] = m_i;
         s_l[warp] = l_i;
-    }
-    for (int j = 0; j < 8; ++j) {
-        const int d = j * 32 + lane;
-        if (d < hd) {
-            s_o[warp][d] = o_reg[j];
-        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (warp != 0) {
@@ -285,12 +277,9 @@ kernel void dk_gqa_decode_fallback_bf16(device const ushort* q [[buffer(0)]],
     }
     const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
     device ushort* out_h = out + long(head_q) * hd;
-    for (int j = 0; j < 8; ++j) {
-        const int d = j * 32 + lane;
-        if (d < hd) {
-            const float sum = s_o[0][d] * w_sc[0] + s_o[1][d] * w_sc[1] + s_o[2][d] * w_sc[2] + s_o[3][d] * w_sc[3];
-            out_h[d] = f_to_bf16(sum * inv_l);
-        }
+    for (int d = lane; d < hd; d += 32) {
+        const float sum = s_o[d] * w_sc[0] + s_o[hd + d] * w_sc[1] + s_o[2 * hd + d] * w_sc[2] + s_o[3 * hd + d] * w_sc[3];
+        out_h[d] = f_to_bf16(sum * inv_l);
     }
 }
 

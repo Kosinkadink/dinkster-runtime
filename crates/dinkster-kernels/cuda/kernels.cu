@@ -2963,45 +2963,37 @@ __global__ void __launch_bounds__(128) gqa_decode_fallback_bf16_kernel(
     const float scale = rsqrtf((float)head_dim);
     const __nv_bfloat16* q_h = q + (int64_t)head_q * head_dim;
 
-    // 4 warps partition `t in 0..seq_len`
+    // 4 warps partition `t in 0..seq_len`; each warp keeps its partial output row in shared memory
+    // (`4 * head_dim` floats, sized at launch), so any head_dim is covered.
+    extern __shared__ float s_o[];
+    float* o_w = s_o + warp * head_dim;
+    for (int d = lane; d < head_dim; d += 32) o_w[d] = 0.0f;
     float m_i = -1e30f;
     float l_i = 0.0f;
-    float o_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // up to head_dim = 128 (`4 * 32 = 128`)
 
     for (int t = warp; t < seq_len; t += 4) {
         const __nv_bfloat16* k_t = k_cache + (int64_t)t * kv_width + (int64_t)head_kv * head_dim;
         const __nv_bfloat16* v_t = v_cache + (int64_t)t * kv_width + (int64_t)head_kv * head_dim;
         float dot = 0.0f;
-        for (int j = 0; j < 4; ++j) {
-            int d = j * 32 + lane;
-            if (d < head_dim) {
-                dot += __bfloat162float(q_h[d]) * __bfloat162float(k_t[d]);
-            }
+        for (int d = lane; d < head_dim; d += 32) {
+            dot += __bfloat162float(q_h[d]) * __bfloat162float(k_t[d]);
         }
         dot = warp_reduce_sum(dot) * scale;
         float m_new = fmaxf(m_i, dot);
         float alpha = (m_i <= -1e29f) ? 0.0f : expf(m_i - m_new);
         float p = expf(dot - m_new);
         l_i = l_i * alpha + p;
-        for (int j = 0; j < 4; ++j) {
-            int d = j * 32 + lane;
-            if (d < head_dim) {
-                o_reg[j] = o_reg[j] * alpha + p * __bfloat162float(v_t[d]);
-            }
+        for (int d = lane; d < head_dim; d += 32) {
+            o_w[d] = o_w[d] * alpha + p * __bfloat162float(v_t[d]);
         }
         m_i = m_new;
     }
 
     __shared__ float s_m[4];
     __shared__ float s_l[4];
-    __shared__ float s_o[4][128];
     if (lane == 0) {
         s_m[warp] = m_i;
         s_l[warp] = l_i;
-    }
-    for (int j = 0; j < 4; ++j) {
-        int d = j * 32 + lane;
-        if (d < head_dim) s_o[warp][d] = o_reg[j];
     }
     __syncthreads();
 
@@ -3015,12 +3007,10 @@ __global__ void __launch_bounds__(128) gqa_decode_fallback_bf16_kernel(
         }
         float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
         __nv_bfloat16* out_h = out + (int64_t)head_q * head_dim;
-        for (int j = 0; j < 4; ++j) {
-            int d = j * 32 + lane;
-            if (d < head_dim) {
-                float sum = s_o[0][d] * w_sc[0] + s_o[1][d] * w_sc[1] + s_o[2][d] * w_sc[2] + s_o[3][d] * w_sc[3];
-                out_h[d] = __float2bfloat16(sum * inv_l);
-            }
+        for (int d = lane; d < head_dim; d += 32) {
+            float sum = s_o[d] * w_sc[0] + s_o[head_dim + d] * w_sc[1] + s_o[2 * head_dim + d] * w_sc[2] +
+                        s_o[3 * head_dim + d] * w_sc[3];
+            out_h[d] = __float2bfloat16(sum * inv_l);
         }
     }
 }
@@ -3381,8 +3371,9 @@ void dk_gqa_decode_fallback_bf16(
     int head_dim,
     void* stream
 ) {
-    if (hq <= 0) return;
-    gqa_decode_fallback_bf16_kernel<<<(unsigned int)hq, 128, 0, (cudaStream_t)stream>>>(
+    if (hq <= 0 || head_dim <= 0) return;
+    const size_t smem = 4 * (size_t)head_dim * sizeof(float);
+    gqa_decode_fallback_bf16_kernel<<<(unsigned int)hq, 128, smem, (cudaStream_t)stream>>>(
         (const __nv_bfloat16*)q, (__nv_bfloat16*)k_cache, (__nv_bfloat16*)v_cache,
         (const __nv_bfloat16*)k_new, (const __nv_bfloat16*)v_new,
         cache_pos_dev, (__nv_bfloat16*)out, max_kv_len, hq, hkv, head_dim
