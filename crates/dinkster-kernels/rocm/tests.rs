@@ -1,5 +1,8 @@
 //! GPU parity of the HIP kernels against FP64 CPU references. The tests load the HIP runtime
 //! themselves (this crate does not depend on the HAL) and skip when it is missing.
+// `dk_rocm_kernels` is declared only in rocm builds, so the condition lives here rather than on the
+// module declaration, which every build parses.
+#![cfg(dk_rocm_kernels)]
 
 use crate::*;
 use std::ffi::{c_char, c_int, c_void, CStr};

@@ -4395,7 +4395,7 @@ mod cpu_stubs {
 #[cfg(dk_no_cuda)]
 pub use cpu_stubs::*;
 
-#[cfg(all(test, feature = "rocm", not(feature = "cuda"), dk_rocm_kernels, target_os = "linux"))]
+#[cfg(all(test, feature = "rocm", not(feature = "cuda"), target_os = "linux"))]
 #[path = "../rocm/tests.rs"]
 mod rocm_tests;
 
