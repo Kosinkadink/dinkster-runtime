@@ -20,6 +20,12 @@ extern "C" {
         out_apple_family: *mut i32,
         out_unified_memory: *mut i32,
     ) -> i32;
+    fn dk_metal_max_buffer_length(ctx: *mut RawCudaCtx) -> usize;
+}
+
+/// `maxBufferLength` of the context's device: no single allocation can be larger.
+pub(crate) fn max_buffer_length(ctx: *mut RawCudaCtx) -> usize {
+    unsafe { dk_metal_max_buffer_length(ctx) }
 }
 
 /// One Metal device context, exposed through the hardware-neutral `DeviceBackend` seam.
@@ -84,6 +90,10 @@ impl ComputeBackend for MetalBackend {
 
     fn sync_all(&self) -> Result<()> {
         self.inner.sync_all()
+    }
+
+    fn max_single_alloc_bytes(&self) -> usize {
+        self.inner.max_single_alloc_bytes()
     }
 }
 

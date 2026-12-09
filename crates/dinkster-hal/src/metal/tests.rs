@@ -69,6 +69,15 @@ fn test_metal_registry_opens_device_with_unified_memory_roundtrip() {
     unsafe { mb.copy_d2h_sync(&mut back, buf.as_ptr()).unwrap() };
     assert_eq!(back, pattern);
     assert!(mb.allocated_vram_bytes() >= pattern.len());
+
+    // The block streamer splits its arena at this size, so it must be the device's real
+    // `maxBufferLength` (between 1 GiB and 1 TiB on every Apple GPU), not the unbounded default.
+    let max = mb.max_single_alloc_bytes();
+    assert_eq!(max, mb.backend().max_single_alloc_bytes());
+    assert!(
+        (1usize << 30..1usize << 40).contains(&max),
+        "max_single_alloc_bytes = {max}"
+    );
 }
 
 /// BF16 rows mixing magnitudes far outside the FP16 range (about 1e6 and 1e-6) must multiply

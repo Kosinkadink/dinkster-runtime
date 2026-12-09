@@ -1815,6 +1815,14 @@ int dk_gemm_mxfp8_bf16(void* ctx, const void* A, const void* B, const void* d_sc
 // Metal-only device query used by `MetalBackend::capabilities`.
 // ---------------------------------------------------------------------------------------------
 
+// Largest single buffer the device can create (`maxBufferLength`), or 0 without a context.
+size_t dk_metal_max_buffer_length(void* ctx) {
+    if (ctx == NULL) {
+        return 0;
+    }
+    return (size_t)dk_ctx(ctx)->_device.maxBufferLength;
+}
+
 int dk_metal_device_info(void* ctx, int* out_apple_family, int* out_unified_memory) {
     if (ctx == NULL) {
         return -1;

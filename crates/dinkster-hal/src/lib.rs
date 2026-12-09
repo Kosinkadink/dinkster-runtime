@@ -1197,6 +1197,11 @@ impl ComputeBackend for CudaBackend {
         self.sync_dma()?;
         self.sync_compute()
     }
+
+    #[cfg(all(feature = "metal", not(feature = "cuda"), target_os = "macos"))]
+    fn max_single_alloc_bytes(&self) -> usize {
+        metal::max_buffer_length(self.raw.as_ptr())
+    }
 }
 
 impl Drop for CudaBackend {
