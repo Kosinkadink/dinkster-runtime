@@ -2,7 +2,7 @@
  "backend": "metal",
  "device": "Apple M4 Max (Mac16,5), Apple9 GPU family, 128 GB unified memory, macOS 27.2.1",
  "cuda_reference_device": "NVIDIA RTX PRO 6000 Blackwell 96 GB, driver 595.99.02, nvcc 12.9",
- "dinkster_runtime_commit": "c70d82a7d5cd0bf622a477117e8ed76a2841b02a for Metal; the CUDA build is 1b3503e, which differs only in Metal kernels and benches/metal",
+ "dinkster_runtime_commit": "bb7ab0c533917d61f9eaca90317aa8213d3e5679 for Metal; the CUDA build is 1b3503e, which differs only in Metal kernels and benches/metal. Metal outputs at c70d82a and bb7ab0c are bit-identical (max_abs_diff 0 on all five 4-step latents)",
  "comfyui_reference": "Comfy-Org/ComfyUI 40a0d32dbfa7ff33b681854dd58e11591a93f401 on CPU with the model, text encoders and VAE in FP32",
  "method": "Each family's ComfyUI run is captured once (start latent, first-step conditioning, sigmas and every step's denoised latent). benches/metal/e2e_replay.py sends that exact input to dinkster-cli serve as one diffusion_sample request on each backend, so Metal, CUDA and ComfyUI see identical inputs. first_step_model_output scores one model evaluation (predicted noise or velocity, with --first-step); four_step_final_latent scores the whole 4-step Euler trajectory.",
  "diffusion": {
@@ -66,7 +66,7 @@
     }
    },
    "exec_ms_4step_including_load": {
-    "metal": 3440.6,
+    "metal": 1399.7,
     "cuda": 1119.8
    }
   },
@@ -130,7 +130,7 @@
     }
    },
    "exec_ms_4step_including_load": {
-    "metal": 12177.8,
+    "metal": 6702.3,
     "cuda": 2161.6
    }
   },
@@ -194,7 +194,7 @@
     }
    },
    "exec_ms_4step_including_load": {
-    "metal": 10091.7,
+    "metal": 5080.0,
     "cuda": 1528.3
    }
   },
@@ -258,7 +258,7 @@
     }
    },
    "exec_ms_4step_including_load": {
-    "metal": 47701.7,
+    "metal": 7448.4,
     "cuda": 1327.4
    }
   },
@@ -322,7 +322,7 @@
     }
    },
    "exec_ms_4step_including_load": {
-    "metal": 19172.1,
+    "metal": 12718.1,
     "cuda": 989.9
    }
   }
@@ -375,9 +375,22 @@
    "q8_0": 81.1,
    "iq4_xs": 98.6
   },
+  "flash_attn_bf16_ms": {
+   "wan_s4680_h12_d128": 13.09,
+   "flux_s4608_h24_d128": 25.28,
+   "sdxl_s4096_h10_d64": 3.93,
+   "sd15_s4096_h8_d40": 3.17
+  },
+  "flash_attn_bf16_tflops": {
+   "wan_s4680_h12_d128": 10.28,
+   "flux_s4608_h24_d128": 10.32,
+   "sdxl_s4096_h10_d64": 10.93,
+   "sd15_s4096_h8_d40": 6.78
+  },
   "commands": [
    "cargo test --release --manifest-path benches/metal/Cargo.toml --test gemm_throughput -- --ignored --nocapture",
-   "cargo test --release --manifest-path benches/metal/Cargo.toml --test gemv_throughput -- --ignored --nocapture"
+   "cargo test --release --manifest-path benches/metal/Cargo.toml --test gemv_throughput -- --ignored --nocapture",
+   "cargo test --release --manifest-path benches/metal/Cargo.toml --test attn_throughput -- --ignored --nocapture"
   ]
  },
  "reproduce": [
