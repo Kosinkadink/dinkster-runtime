@@ -30,6 +30,14 @@ pub use xpu::elementwise::{
 };
 
 // XPU norm_rope kernel re-exports follow this line.
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+pub use xpu::norm_rope::{
+    dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16, dk_fused_qk_rms_rope_2x2_inplace_bf16, dk_gated_residual_adaln_bf16,
+    dk_groupnorm_silu_nhwc_bf16, dk_layernorm_adaln_bf16, dk_qk_rms_rope_decode_bf16, dk_qk_rms_rope_split_half_bf16,
+    dk_qk_rms_rope_split_half_f16, dk_rms_adaln_segmented_bf16, dk_rms_modulate_bf16, dk_rms_rope_2x2_strided_bf16,
+    dk_rms_tanh_gated_residual_bf16, dk_rms_tanh_resid_rms_modulate_bf16, dk_rope_per_head_bf16,
+    dk_strided_rms_split_rope_bf16, dk_wan_rms_norm_nthwc_bf16,
+};
 
 // XPU conv_layout kernel re-exports follow this line.
 #[cfg(all(dk_no_cuda, feature = "xpu"))]
