@@ -1058,6 +1058,9 @@ fn sage_attn_matches_int8_port_and_exact_attention() {
         AttnCase { b: 1, hq: 3, hkv: 3, lq: 70, lk: 300, d: 128, ck: 128, dt: F16, mask: Mask::None },
         // A single (final) tile.
         AttnCase { b: 1, hq: 2, hkv: 1, lq: 40, lk: 60, d: 128, ck: 64, dt: BF16, mask: Mask::None },
+        // Several 128-row Q scale blocks and 128-key tiles past 1024 keys, with partial last blocks
+        // on both sides (300 = 2 * 128 + 44 rows, 1100 = 8 * 128 + 76 keys), as at Wan's 4680.
+        AttnCase { b: 1, hq: 2, hkv: 1, lq: 300, lk: 1100, d: 128, ck: 128, dt: BF16, mask: Mask::None },
         AttnCase { b: 1, hq: 2, hkv: 2, lq: 50, lk: 280, d: 256, ck: 128, dt: BF16, mask: Mask::None },
         AttnCase { b: 1, hq: 2, hkv: 1, lq: 33, lk: 130, d: 256, ck: 64, dt: F16, mask: Mask::None },
         // Per (query, key) masks: BF16 biases and boolean keep flags, each with a fully masked row.
@@ -1195,10 +1198,19 @@ fn sage_attn_matches_int8_port_and_exact_attention() {
         let want = port.run(&md);
         let what = format!("d={d} ck={ck} lq={lq} lk={lk} mask={:?}", cs.mask);
         // One output ulp covers a probability that rounds to the other INT8 code where FP32 exp2
-        // differs in its last bit; such flips stay rare.
+        // differs in its last bit; such flips stay rare. A flip moves every channel of its row by
+        // about the same amount, so outputs near zero get an absolute allowance tied to the
+        // output magnitude instead.
         let ulp = if out_f16 { 1.0 / 1024.0 } else { 1.0 / 128.0 };
         let differ = got.iter().zip(&want).filter(|(g, w)| g != w).count();
-        assert_close(&format!("{what}: vs INT8 port"), &got, &want, 1e-6, ulp);
+        let out_max = want.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert_close(
+            &format!("{what}: vs INT8 port"),
+            &got,
+            &want,
+            out_max * ulp / 8.0,
+            ulp,
+        );
         assert!(
             differ * 200 <= got.len(),
             "{what}: {differ} of {} outputs differ from the INT8 port",
