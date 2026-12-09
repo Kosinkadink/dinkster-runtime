@@ -71,6 +71,68 @@ fn test_metal_registry_opens_device_with_unified_memory_roundtrip() {
     assert!(mb.allocated_vram_bytes() >= pattern.len());
 }
 
+/// BF16 rows mixing magnitudes far outside the FP16 range (about 1e6 and 1e-6) must multiply
+/// exactly as in FP64: M1/M2 stage BF16 through `half`, so this catches an unscaled conversion
+/// (overflow to Inf) or a scale applied to the wrong row.
+#[test]
+fn test_metal_bf16_gemm_beyond_half_range() {
+    if CudaBackend::device_count() == 0 {
+        return;
+    }
+    let be = CudaBackend::new(1 << 30).unwrap();
+    let (m, n, k) = (70usize, 66usize, 40usize);
+    let mut seed = 0xb16_u64;
+    // Row magnitude varies by row so per-row scales differ; one element per row is tiny.
+    let mag = |r: usize| [1.0e6f32, 3.0e-3, 7.5e4, 1.0][r % 4];
+    let gen = |rows: usize, seed: &mut u64| -> Vec<bf16> {
+        (0..rows * k)
+            .map(|i| {
+                let v = if i % k == 5 {
+                    1.0e-6
+                } else {
+                    lcg(seed) * mag(i / k)
+                };
+                bf16::from_f32(v)
+            })
+            .collect()
+    };
+    let ab = gen(m, &mut seed);
+    let bb = gen(n, &mut seed);
+    let (a, b) = (upload(&be, &ab), upload(&be, &bb));
+    let c = VmmAllocation::alloc(&be, m * n * 4).unwrap();
+    unsafe {
+        be.gemm_bf16_f32_raw(
+            a.as_ptr(),
+            b.as_ptr(),
+            c.as_mut_ptr() as *mut f32,
+            m,
+            n,
+            k,
+            1.0,
+            0.0,
+        )
+        .unwrap();
+    }
+    be.sync_compute().unwrap();
+    let got: Vec<f64> = c
+        .download_vec::<f32>(0, m * n)
+        .unwrap()
+        .iter()
+        .map(|&v| v as f64)
+        .collect();
+    let a64: Vec<f64> = ab.iter().map(|v| v.to_f64()).collect();
+    let b64: Vec<f64> = bb.iter().map(|v| v.to_f64()).collect();
+    let want = ref_gemm(&a64, &b64, m, n, k);
+    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+        assert!(g.is_finite(), "element {i} is {g}");
+        let row_scale = mag(i / n) as f64 * mag(i % n) as f64 * k as f64;
+        assert!(
+            (g - w).abs() <= 1e-5 * row_scale,
+            "element {i} got {g} want {w}"
+        );
+    }
+}
+
 #[test]
 fn test_metal_gemm_matches_fp64_reference() {
     if CudaBackend::device_count() == 0 {
