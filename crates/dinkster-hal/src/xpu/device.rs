@@ -369,8 +369,6 @@ fn pinned_host_quota_bytes() -> usize {
     (total / 4) * 3
 }
 
-/// Host RAM an integrated GPU may still take: available RAM minus
-/// `clamp(total / 16, 2 GiB, 8 GiB)` (or `max(512 MiB, total / 16)` below 16 GiB).
 /// Available RAM an integrated GPU may still use: `MemAvailable - 4 GiB` on Linux, and on
 /// Windows the `GlobalMemoryStatusEx` available bytes less `clamp(total / 16, 2 GiB, 8 GiB)`.
 fn integrated_ram_safe_avail_bytes() -> usize {
@@ -395,9 +393,9 @@ fn configured_wddm_headroom_bytes() -> usize {
         .unwrap_or(384 * MIB)
 }
 
-/// NonLocal usage beyond the context's baseline, the measured effect of this process's host
-/// memory operations and 32 MiB of command buffers is VRAM that WDDM demoted to Shared GPU
-/// Memory.
+/// VRAM that WDDM demoted to Shared GPU Memory: the NonLocal usage left after subtracting the
+/// context's baseline, the measured effect of this process's host memory operations, and
+/// 32 MiB for command buffers.
 fn wddm_spill_bytes(c: &XpuCtx, raw_nonlocal_usage: u64) -> usize {
     let expected =
         c.nonlocal_baseline as i64 + explained_host_nonlocal(c.wddm_adapter) + (32 * MIB) as i64;
