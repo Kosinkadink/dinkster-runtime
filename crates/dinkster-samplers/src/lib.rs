@@ -22,6 +22,9 @@ use dinkster_nn::window_plan::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+pub mod torch_cpu_rng;
+pub use torch_cpu_rng::*;
+
 /// Optional per-window carry payload passed during sequential window warmup (`sequential_steps > 0`).
 pub struct SequentialWindowCarry<'a> {
     /// 1D temporal mask (`1.0` = denoise, `0.0` = hold previous window's clean `x0`) of length `win.t_indices.len()`.
@@ -950,9 +953,103 @@ pub struct GuiderSampleResult {
     pub cache_stats: Option<StepCacheStats>,
 }
 
+/// Universal Skip-Layer Guidance (`SLG`) schedule & block mask (`SD3.5`, `Wan`, `LTX`, `Flux`, `NextDiT`, etc.).
+#[derive(Debug, Clone, Copy)]
+pub struct SkipLayerGuidanceConfig {
+    pub scale: f32,
+    pub skip_block_mask: u128,
+    pub sigma_start: f32,
+    pub sigma_end: f32,
+}
+
+impl SkipLayerGuidanceConfig {
+    pub fn from_blocks(scale: f32, blocks: &[usize], sigma_start: f32, sigma_end: f32) -> Self {
+        let mut mask = 0u128;
+        for &b in blocks {
+            if b < 128 {
+                mask |= 1u128 << b;
+            }
+        }
+        Self {
+            scale,
+            skip_block_mask: mask,
+            sigma_start,
+            sigma_end,
+        }
+    }
+
+    #[inline]
+    pub fn is_active_at(&self, sigma: f32) -> bool {
+        self.scale.abs() > 1e-6
+            && self.skip_block_mask != 0
+            && sigma >= self.sigma_end - 1e-6
+            && sigma <= self.sigma_start + 1e-6
+    }
+}
+
+/// Universal Perturbed-Attention Guidance (`PAG`) / `LTX-STG` (`out = V` identity self-attention on selected blocks).
+#[derive(Debug, Clone, Copy)]
+pub struct PerturbedAttentionGuidanceConfig {
+    pub scale: f32,
+    pub identity_self_attn_mask: u128,
+    pub sigma_start: f32,
+    pub sigma_end: f32,
+}
+
+impl PerturbedAttentionGuidanceConfig {
+    pub fn from_blocks(scale: f32, blocks: &[usize], sigma_start: f32, sigma_end: f32) -> Self {
+        let mut mask = 0u128;
+        for &b in blocks {
+            if b < 128 {
+                mask |= 1u128 << b;
+            }
+        }
+        Self {
+            scale,
+            identity_self_attn_mask: mask,
+            sigma_start,
+            sigma_end,
+        }
+    }
+
+    #[inline]
+    pub fn is_active_at(&self, sigma: f32) -> bool {
+        self.scale.abs() > 1e-6
+            && self.identity_self_attn_mask != 0
+            && sigma >= self.sigma_end - 1e-6
+            && sigma <= self.sigma_start + 1e-6
+    }
+}
+
+/// Cross-Modality Guidance (`LTXVModalityGuidance`: skips `a2v_attn` & `v2a_attn` on decoupled branch).
+#[derive(Debug, Clone, Copy)]
+pub struct ModalityGuidanceConfig {
+    pub scale: f32,
+    pub sigma_start: f32,
+    pub sigma_end: f32,
+}
+
+impl ModalityGuidanceConfig {
+    #[inline]
+    pub fn is_active_at(&self, sigma: f32) -> bool {
+        (self.scale - 1.0).abs() > 1e-6
+            && sigma >= self.sigma_end - 1e-6
+            && sigma <= self.sigma_start + 1e-6
+    }
+}
+
 /// ComfyUI / `dinkster-inference`-compatible `CFGGuider` driving any `DiffusionVelocityModel`.
 pub struct CFGGuider<'a> {
     pub cfg_scale: f32,
+    /// Optional separate CFG scale for the secondary/audio stream (`LTXVDualCFGGuider`, e.g. `video_cfg = 3.0, audio_cfg = 7.0`).
+    pub secondary_cfg_scale: Option<f32>,
+    /// Optional std-matching CFG Rescale (`0.0` = disabled; `0.7` = standard rescale).
+    pub cfg_rescale: f32,
+    pub slg: Option<SkipLayerGuidanceConfig>,
+    pub pag_or_stg: Option<PerturbedAttentionGuidanceConfig>,
+    pub modality_guidance: Option<ModalityGuidanceConfig>,
+    /// Default seed/noise RNG mode (`SeedNoiseMode::ComfyCpuTorch` by default!).
+    pub seed_mode: SeedNoiseMode,
     pub sampler: SamplerKind,
     pub attention_policy: dinkster_nn::AttentionPrecisionPolicy,
     pub attention_options: Option<dinkster_nn::AttentionOptions>,
@@ -971,6 +1068,12 @@ impl<'a> Default for CFGGuider<'a> {
     fn default() -> Self {
         Self {
             cfg_scale: 1.0,
+            secondary_cfg_scale: None,
+            cfg_rescale: 0.0,
+            slg: None,
+            pag_or_stg: None,
+            modality_guidance: None,
+            seed_mode: SeedNoiseMode::ComfyCpuTorch,
             sampler: SamplerKind::Euler,
             attention_policy: dinkster_nn::AttentionPrecisionPolicy::default(),
             attention_options: None,
@@ -1016,6 +1119,12 @@ impl<'a> CFGGuider<'a> {
     pub fn clone_with_cfg_scale(&self, cfg_scale: f32) -> Self {
         Self {
             cfg_scale,
+            secondary_cfg_scale: self.secondary_cfg_scale,
+            cfg_rescale: self.cfg_rescale,
+            slg: self.slg,
+            pag_or_stg: self.pag_or_stg,
+            modality_guidance: self.modality_guidance,
+            seed_mode: self.seed_mode,
             sampler: self.sampler,
             attention_policy: self.attention_policy,
             attention_options: self.attention_options,
@@ -1160,20 +1269,131 @@ impl<'a> CFGGuider<'a> {
         negative: Option<&M::Cond<'c>>,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         self.check_cancel()?;
-        let (mut vp, mut vs) = model.forward_step_velocity(x_p, x_s_in, sigma, step_idx, positive)?;
+        let (cond_p, cond_s) = model.forward_step_velocity(x_p, x_s_in, sigma, step_idx, positive)?;
+        let mut vp = cond_p.clone();
+        let mut vs = cond_s.clone();
+
+        let wp = self.cfg_scale;
+        let ws = self.secondary_cfg_scale.unwrap_or(self.cfg_scale);
         if let Some(neg) = negative {
-            if (self.cfg_scale - 1.0).abs() > 1e-6 {
+            if (wp - 1.0).abs() > 1e-6 || (!vs.is_empty() && (ws - 1.0).abs() > 1e-6) {
                 self.check_cancel()?;
                 let (un_p, un_s) = model.forward_step_velocity(x_p, x_s_in, sigma, step_idx, neg)?;
-                let w = self.cfg_scale;
                 for (c, &u) in vp.iter_mut().zip(un_p.iter()) {
-                    *c = u + w * (*c - u);
+                    *c = u + wp * (*c - u);
                 }
                 for (c, &u) in vs.iter_mut().zip(un_s.iter()) {
-                    *c = u + w * (*c - u);
+                    *c = u + ws * (*c - u);
                 }
             }
         }
+
+        // Universal Skip-Layer Guidance (`SLG`)
+        if let Some(slg) = self.slg {
+            if slg.is_active_at(sigma) {
+                self.check_cancel()?;
+                let _g = dinkster_nn::runtime_ext::GuidancePerturbationGuard::new(
+                    dinkster_nn::runtime_ext::GuidancePerturbation {
+                        skip_block_mask: slg.skip_block_mask,
+                        identity_self_attn_mask: 0,
+                        skip_cross_modality_attn: false,
+                    },
+                );
+                let (slg_p, slg_s) =
+                    model.forward_step_velocity(x_p, x_s_in, sigma, step_idx, positive)?;
+                for (dst, (&cp, &sp)) in vp.iter_mut().zip(cond_p.iter().zip(slg_p.iter())) {
+                    *dst += slg.scale * (cp - sp);
+                }
+                for (dst, (&cs, &ss)) in vs.iter_mut().zip(cond_s.iter().zip(slg_s.iter())) {
+                    *dst += slg.scale * (cs - ss);
+                }
+            }
+        }
+
+        // Universal Perturbed-Attention Guidance (`PAG`) / `LTX-STG` (`out = V` on selected self-attn blocks)
+        if let Some(pag) = self.pag_or_stg {
+            if pag.is_active_at(sigma) {
+                self.check_cancel()?;
+                let _g = dinkster_nn::runtime_ext::GuidancePerturbationGuard::new(
+                    dinkster_nn::runtime_ext::GuidancePerturbation {
+                        skip_block_mask: 0,
+                        identity_self_attn_mask: pag.identity_self_attn_mask,
+                        skip_cross_modality_attn: false,
+                    },
+                );
+                let (pt_p, pt_s) =
+                    model.forward_step_velocity(x_p, x_s_in, sigma, step_idx, positive)?;
+                for (dst, (&cp, &pp)) in vp.iter_mut().zip(cond_p.iter().zip(pt_p.iter())) {
+                    *dst += pag.scale * (cp - pp);
+                }
+                for (dst, (&cs, &ps)) in vs.iter_mut().zip(cond_s.iter().zip(pt_s.iter())) {
+                    *dst += pag.scale * (cs - ps);
+                }
+            }
+        }
+
+        // Cross-Modality Guidance (`LTXVModalityGuidance`: skips `a2v_attn` & `v2a_attn`)
+        if let Some(mg) = self.modality_guidance {
+            if mg.is_active_at(sigma) {
+                self.check_cancel()?;
+                let _g = dinkster_nn::runtime_ext::GuidancePerturbationGuard::new(
+                    dinkster_nn::runtime_ext::GuidancePerturbation {
+                        skip_block_mask: 0,
+                        identity_self_attn_mask: 0,
+                        skip_cross_modality_attn: true,
+                    },
+                );
+                let (dc_p, dc_s) =
+                    model.forward_step_velocity(x_p, x_s_in, sigma, step_idx, positive)?;
+                let w_mod = mg.scale - 1.0;
+                for (dst, (&cp, &dp)) in vp.iter_mut().zip(cond_p.iter().zip(dc_p.iter())) {
+                    *dst += w_mod * (cp - dp);
+                }
+                for (dst, (&cs, &ds)) in vs.iter_mut().zip(cond_s.iter().zip(dc_s.iter())) {
+                    *dst += w_mod * (cs - ds);
+                }
+            }
+        }
+
+        // Optional CFG Rescale (`rescale > 0.0` on denoised `x - sigma * v` std)
+        if self.cfg_rescale > 1e-6 && sigma > 1e-6 {
+            let rescale_stream = |x: &[f32], cond_v: &[f32], gui_v: &mut [f32], r: f32| {
+                if x.len() < 2 || x.len() != cond_v.len() || x.len() != gui_v.len() {
+                    return;
+                }
+                let n = x.len() as f64;
+                let mut m_c = 0.0f64;
+                let mut m_g = 0.0f64;
+                for i in 0..x.len() {
+                    m_c += (x[i] - sigma * cond_v[i]) as f64;
+                    m_g += (x[i] - sigma * gui_v[i]) as f64;
+                }
+                m_c /= n;
+                m_g /= n;
+                let mut var_c = 0.0f64;
+                let mut var_g = 0.0f64;
+                for i in 0..x.len() {
+                    let dc = ((x[i] - sigma * cond_v[i]) as f64) - m_c;
+                    let dg = ((x[i] - sigma * gui_v[i]) as f64) - m_g;
+                    var_c += dc * dc;
+                    var_g += dg * dg;
+                }
+                let std_c = (var_c / (n - 1.0)).sqrt();
+                let std_g = (var_g / (n - 1.0)).sqrt();
+                if std_g > 1e-8 {
+                    let factor = (std_c / std_g) as f32;
+                    let inv_s = 1.0f32 / sigma;
+                    for i in 0..x.len() {
+                        let den = x[i] - sigma * gui_v[i];
+                        let den_rescaled = r * (den * factor) + (1.0 - r) * den;
+                        gui_v[i] = (x[i] - den_rescaled) * inv_s;
+                    }
+                }
+            };
+            rescale_stream(x_p, &cond_p, &mut vp, self.cfg_rescale);
+            rescale_stream(x_s_in, &cond_s, &mut vs, self.cfg_rescale);
+        }
+
         self.check_cancel()?;
         Ok((vp, vs))
     }
@@ -1311,8 +1531,28 @@ impl<'a> CFGGuider<'a> {
                 SdeOptions::default()
             }
         });
-        let mut sde_rng = (sde_cfg.eta > 1e-7 && sde_cfg.s_noise > 1e-7)
-            .then(|| SamplerMt19937::new(sde_cfg.seed));
+        enum SdeNoiseSource {
+            ComfyCpuTorch(TorchCpuGenerator),
+            FastScalar(SamplerMt19937),
+        }
+        impl SdeNoiseSource {
+            fn fill_normal(&mut self, dst: &mut [f32]) {
+                match self {
+                    Self::ComfyCpuTorch(g) => g.fill_randn_f32(dst),
+                    Self::FastScalar(g) => g.fill_normal(dst),
+                }
+            }
+        }
+        let mut sde_rng = (sde_cfg.eta > 1e-7 && sde_cfg.s_noise > 1e-7).then(|| {
+            match self.seed_mode {
+                SeedNoiseMode::ComfyCpuTorch => {
+                    SdeNoiseSource::ComfyCpuTorch(TorchCpuGenerator::manual_seed(sde_cfg.seed))
+                }
+                SeedNoiseMode::GpuPhilox => {
+                    SdeNoiseSource::FastScalar(SamplerMt19937::new(sde_cfg.seed))
+                }
+            }
+        });
         let mut sde_buf_v: Vec<f32> = Vec::new();
         let mut sde_buf_a: Vec<f32> = Vec::new();
 
@@ -1320,7 +1560,7 @@ impl<'a> CFGGuider<'a> {
                               xa: &mut [f32],
                               alpha_state: f32,
                               s_up: f32,
-                              rng_opt: &mut Option<SamplerMt19937>,
+                              rng_opt: &mut Option<SdeNoiseSource>,
                               bv: &mut Vec<f32>,
                               ba: &mut Vec<f32>| {
             if (alpha_state - 1.0).abs() > 1e-7 {
@@ -2314,7 +2554,12 @@ impl<'a> CFGGuider<'a> {
 
         let warmup_cfg = plan.warmup_config();
         let warm_steps = warmup_cfg.sequential_steps.min(total_steps);
-        let has_neg = eval.has_negative_cond() && (self.cfg_scale - 1.0).abs() > 1e-6;
+        let has_neg = eval.has_negative_cond()
+            && ((self.cfg_scale - 1.0).abs() > 1e-6
+                || self
+                    .secondary_cfg_scale
+                    .map(|s| (s - 1.0).abs() > 1e-6)
+                    .unwrap_or(false));
         let neg_flag = true;
         let pos_flag = false;
 
@@ -2564,6 +2809,12 @@ impl<'a> CFGGuider<'a> {
             };
             let warm_guider = CFGGuider {
                 cfg_scale: self.cfg_scale,
+                secondary_cfg_scale: self.secondary_cfg_scale,
+                cfg_rescale: self.cfg_rescale,
+                slg: self.slg,
+                pag_or_stg: self.pag_or_stg,
+                modality_guidance: self.modality_guidance,
+                seed_mode: self.seed_mode,
                 sampler: self.sampler,
                 attention_policy: self.attention_policy,
                 attention_options: self.attention_options,

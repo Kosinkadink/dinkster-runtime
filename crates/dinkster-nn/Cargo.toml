@@ -7,6 +7,7 @@ license.workspace = true
 [features]
 rocm = ["dinkster-hal/rocm", "dinkster-kernels/rocm"]
 metal = ["dinkster-hal/metal", "dinkster-kernels/metal"]
+xpu = ["dinkster-hal/xpu", "dinkster-kernels/xpu"]
 
 [dependencies]
 anyhow.workspace = true

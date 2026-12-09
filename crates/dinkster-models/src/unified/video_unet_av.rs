@@ -24,6 +24,25 @@ enum WanLoadedSlot {
         w_lat: usize,
         ctrl_in_vmm: Option<VmmAllocation>,
     },
+    WanCamera {
+        rays_f32: Arc<Vec<f32>>,
+        b_cam: usize,
+        c_cam: usize,
+        f_cam: usize,
+        h_px: usize,
+        w_px: usize,
+        envelope: ControlSlotEnvelope,
+    },
+    WanS2v {
+        audio_f32: Option<Arc<Vec<f32>>>,
+        control_video_f32: Option<Arc<Vec<f32>>>,
+        envelope: ControlSlotEnvelope,
+    },
+    WanAnimate {
+        pose_latents_f32: Option<(Arc<Vec<f32>>, usize)>,
+        face_f32: Option<(Arc<Vec<f32>>, usize, usize)>,
+        envelope: ControlSlotEnvelope,
+    },
 }
 
 pub struct UnifiedWanModel {
@@ -409,6 +428,130 @@ impl DiffusionModel for UnifiedWanModel {
                         concat_vmm: None,
                     });
                 }
+                "wan_camera" | "camera" => {
+                    let rays = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("WanCamera slot requires 'hint' Plucker ray tensor [B, 6|24|1536, F, H, W]")?;
+                    if spec.hint_shape.len() != 5 {
+                        bail!(
+                            "WanCamera hint expected 5D [B, C, F, H, W], got {:?}",
+                            spec.hint_shape
+                        );
+                    }
+                    self.control_slots.push(WanLoadedSlot::WanCamera {
+                        rays_f32: Arc::clone(rays),
+                        b_cam: spec.hint_shape[0],
+                        c_cam: spec.hint_shape[1],
+                        f_cam: spec.hint_shape[2],
+                        h_px: spec.hint_shape[3],
+                        w_px: spec.hint_shape[4],
+                        envelope: spec.envelope,
+                    });
+                }
+                "wan_s2v" | "wan_sound" | "s2v" => {
+                    self.control_slots.push(WanLoadedSlot::WanS2v {
+                        audio_f32: spec.hint_f32.clone(),
+                        control_video_f32: spec.inpaint_f32.clone(),
+                        envelope: spec.envelope,
+                    });
+                }
+                "wan_animate" | "animate" => {
+                    let pose = spec.hint_f32.as_ref().map(|h| {
+                        let fp = if spec.hint_shape.len() == 5 {
+                            spec.hint_shape[2]
+                        } else {
+                            1
+                        };
+                        (Arc::clone(h), fp)
+                    });
+                    let face = spec.inpaint_f32.as_ref().map(|f| {
+                        let (t_px, feat_dim) = match spec.inpaint_shape.as_slice() {
+                            &[_, t, d] => (t, d),
+                            &[_, _, t, _, _] => (t, 3),
+                            _ => (1, 512),
+                        };
+                        (Arc::clone(f), t_px, feat_dim)
+                    });
+                    self.control_slots.push(WanLoadedSlot::WanAnimate {
+                        pose_latents_f32: pose,
+                        face_f32: face,
+                        envelope: spec.envelope,
+                    });
+                }
+                "wan_move" | "move" => {
+                    if extra_ch == 0 {
+                        bail!("WanMove requires an I2V Wan checkpoint with extra concat channels");
+                    }
+                    let concat_lat = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("WanMove slot requires 'hint' 5D concat_latent_image [B, 16, F, H, W]")?;
+                    if spec.hint_shape.len() != 5 {
+                        bail!(
+                            "WanMove hint expected 5D [B, C, F, H, W], got {:?}",
+                            spec.hint_shape
+                        );
+                    }
+                    let (b_c, c_img, t_l, h_l, w_l) = (
+                        spec.hint_shape[0],
+                        spec.hint_shape[1],
+                        spec.hint_shape[2],
+                        spec.hint_shape[3],
+                        spec.hint_shape[4],
+                    );
+                    let warped = if let Some(ref tracks) = spec.inpaint_f32 {
+                        let (n_tr, t_tr, cpp) = match spec.inpaint_shape.as_slice() {
+                            &[n, t, c] => (n, t, c),
+                            &[_, n, t, c] => (n, t, c),
+                            _ => (1, t_l, 2),
+                        };
+                        warp_wan_move_latent_tracks_f32(
+                            concat_lat,
+                            b_c,
+                            c_img,
+                            t_l,
+                            h_l,
+                            w_l,
+                            tracks,
+                            n_tr,
+                            t_tr,
+                            cpp,
+                            false,
+                            spec.envelope.strength,
+                        )
+                    } else {
+                        concat_lat.as_ref().clone()
+                    };
+                    let synth_mask = build_wan_start_end_subframe_mask_f32(
+                        t_l,
+                        h_l,
+                        w_l,
+                        spec.start_pixel_frames.max(1),
+                        spec.end_pixel_frames,
+                        spec.i2v_whole_latent_frame_mask,
+                    );
+                    let mut env = spec.envelope;
+                    env.strength = 1.0;
+                    let runner = WanStructuralConcatRunner::new(
+                        lat_dim,
+                        extra_ch,
+                        &warped,
+                        spec.apply_process_in,
+                        b_c,
+                        c_img,
+                        t_l,
+                        h_l,
+                        w_l,
+                        Some((synth_mask.as_slice(), t_l * 4)),
+                        0,
+                        env,
+                    )?;
+                    self.control_slots.push(WanLoadedSlot::StructuralConcat {
+                        runner,
+                        concat_vmm: None,
+                    });
+                }
                 other => bail!("Unsupported control_slot kind '{other}' for Wan family"),
             }
         }
@@ -672,6 +815,70 @@ impl DiffusionModel for UnifiedWanModel {
                         self.engine.add_modulated_control_ops(&ops);
                     }
                 }
+                WanLoadedSlot::WanCamera {
+                    rays_f32,
+                    b_cam,
+                    c_cam,
+                    f_cam,
+                    h_px,
+                    w_px,
+                    envelope,
+                } => {
+                    if percent >= envelope.start_percent
+                        && percent <= envelope.end_percent
+                        && envelope.strength.abs() > 1e-8
+                    {
+                        self.engine.set_camera_plucker_rays(
+                            rays_f32,
+                            (*b_cam).min(b_lanes).max(1),
+                            *c_cam,
+                            *f_cam,
+                            *h_px,
+                            *w_px,
+                            shape.f,
+                        )?;
+                    }
+                }
+                WanLoadedSlot::WanS2v {
+                    audio_f32,
+                    control_video_f32,
+                    envelope,
+                } => {
+                    if percent >= envelope.start_percent
+                        && percent <= envelope.end_percent
+                        && envelope.strength.abs() > 1e-8
+                    {
+                        let aud = if cond.is_uncond_lane {
+                            audio_f32
+                                .as_ref()
+                                .map(|a| Arc::new(vec![0.0f32; a.len()]))
+                        } else {
+                            audio_f32.clone()
+                        };
+                        self.engine
+                            .set_s2v_conditioning(aud, control_video_f32.clone());
+                    }
+                }
+                WanLoadedSlot::WanAnimate {
+                    pose_latents_f32,
+                    face_f32,
+                    envelope,
+                } => {
+                    if percent >= envelope.start_percent
+                        && percent <= envelope.end_percent
+                        && envelope.strength.abs() > 1e-8
+                    {
+                        let face = if cond.is_uncond_lane {
+                            face_f32
+                                .as_ref()
+                                .map(|(f, t, d)| (Arc::new(vec![0.0f32; f.len()]), *t, *d))
+                        } else {
+                            face_f32.clone()
+                        };
+                        self.engine
+                            .set_animate_conditioning(pose_latents_f32.clone(), face);
+                    }
+                }
             }
         }
         if !vace_tables.is_empty() {
@@ -824,6 +1031,10 @@ enum ConvUnetLoadedSlot {
         explicit_noise_f32: Option<Vec<f32>>,
         seed: u64,
     },
+    Gligen {
+        engine: GligenFuserEngine,
+        envelope: ControlSlotEnvelope,
+    },
 }
 
 pub struct UnifiedConvUNetModel {
@@ -885,6 +1096,9 @@ impl ParkableStage for UnifiedConvUNetModel {
                 ConvUnetLoadedSlot::ReferenceOnly { engine, .. } => {
                     freed += engine.park_to_host()?;
                 }
+                ConvUnetLoadedSlot::Gligen { engine, .. } => {
+                    freed += engine.park_to_host()?;
+                }
                 _ => {}
             }
         }
@@ -907,6 +1121,9 @@ impl ParkableStage for UnifiedConvUNetModel {
                     mapped += engine.resume_on_gpu(headroom_bytes)?;
                 }
                 ConvUnetLoadedSlot::ReferenceOnly { engine, .. } => {
+                    mapped += engine.resume_on_gpu(headroom_bytes)?;
+                }
+                ConvUnetLoadedSlot::Gligen { engine, .. } => {
                     mapped += engine.resume_on_gpu(headroom_bytes)?;
                 }
             }
@@ -960,6 +1177,9 @@ impl DiffusionModel for UnifiedConvUNetModel {
                     tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes();
                 }
                 ConvUnetLoadedSlot::ReferenceOnly { engine, .. } => {
+                    tot += engine.mapped_vmm_bytes();
+                }
+                ConvUnetLoadedSlot::Gligen { engine, .. } => {
                     tot += engine.mapped_vmm_bytes();
                 }
             }
@@ -1187,6 +1407,40 @@ impl DiffusionModel for UnifiedConvUNetModel {
                         apply_process_in: spec.apply_process_in,
                         explicit_noise_f32: spec.inpaint_f32.as_ref().map(|v| v.as_ref().clone()),
                         seed: spec.seed,
+                    });
+                }
+                "gligen" => {
+                    let ckpt = spec
+                        .ckpt_path
+                        .as_ref()
+                        .context("GLIGEN slot requires 'ckpt_path'")?;
+                    let mut eng = GligenFuserEngine::load(&self.backend, ckpt)?;
+                    eng.bind_to_unet(&self.engine);
+                    let boxes = if !spec.gligen_boxes.is_empty() {
+                        spec.gligen_boxes.clone()
+                    } else if let Some(ref h) = spec.hint_f32 {
+                        // Allow packed `[N_boxes, 4 + key_dim]` tensor in `hint_f32` (`[x1, y1, x2, y2, emb...]`)
+                        let kd = eng.key_dim();
+                        let row_w = 4 + kd;
+                        let n_b = h.len() / row_w.max(1);
+                        let mut bs = Vec::with_capacity(n_b);
+                        for bi in 0..n_b {
+                            let r = &h[bi * row_w..(bi + 1) * row_w];
+                            bs.push(GligenBoxPrompt {
+                                box_xyxy_norm: [r[0], r[1], r[2], r[3]],
+                                positive_embed_f32: r[4..].to_vec(),
+                            });
+                        }
+                        bs
+                    } else {
+                        Vec::new()
+                    };
+                    let pos_only = spec.envelope.scope
+                        == dinkster_nn::adapter_hooks::ConditioningScope::LaneBitmask(0b01);
+                    eng.set_boxes(1, &boxes, spec.envelope.strength, pos_only)?;
+                    self.control_slots.push(ConvUnetLoadedSlot::Gligen {
+                        engine: eng,
+                        envelope: spec.envelope,
                     });
                 }
                 other => bail!("Unsupported control_slot kind '{other}' for ConvUNet family"),
@@ -1472,6 +1726,25 @@ impl DiffusionModel for UnifiedConvUNetModel {
                 } => {
                     ref_eng.set_single_lane_is_uncond(cond.is_uncond_lane);
                     attn_hooks.push(ref_eng as *mut dyn UnetAttentionHook);
+                }
+                ConvUnetLoadedSlot::Gligen {
+                    engine: gligen_eng,
+                    envelope,
+                } => {
+                    if gligen_eng.is_parked() {
+                        gligen_eng.resume_on_gpu(256 << 20)?;
+                    }
+                    let (lf, bw, active) = if b_lanes == 1 && cond.is_uncond_lane {
+                        let (lf2, bw, _) = envelope.evaluate_step_grid(percent, 2, 1, &[0], 1, None);
+                        let sc = lf2[1] * bw[0];
+                        (vec![sc], vec![1.0], sc.abs() > 1e-8)
+                    } else {
+                        envelope.evaluate_step_grid(percent, b_lanes, 1, &[0], 1, None)
+                    };
+                    if active {
+                        gligen_eng.set_scale(lf[0] * bw[0]);
+                        attn_hooks.push(gligen_eng as *mut dyn UnetAttentionHook);
+                    }
                 }
             }
         }
@@ -2513,5 +2786,778 @@ impl DiffusionModel for UnifiedLtx2Model {
             win_offsets,
             &attn,
         )
+    }
+}
+
+// ============================================================================
+// Unified Video & World DiT Models (`HunyuanVideo`, `Cosmos`, `Mochi-1`, `CogVideoX`)
+// ============================================================================
+
+pub struct UnifiedHunyuanVideoModel {
+    backend: Arc<CudaBackend>,
+    pub engine: HunyuanVideoEngine,
+    cond_cache: CondDeviceCache,
+    host_io: ReusableHostIo,
+    active_sigmas: Vec<f32>,
+    byt5_slot: Option<(Arc<Vec<f32>>, usize)>,
+    framepack_slot: Option<HunyuanFramePackInput>,
+}
+
+impl UnifiedHunyuanVideoModel {
+    pub fn new(backend: Arc<CudaBackend>, engine: HunyuanVideoEngine) -> Self {
+        Self {
+            backend,
+            engine,
+            cond_cache: CondDeviceCache::default(),
+            host_io: ReusableHostIo::default(),
+            active_sigmas: Vec::new(),
+            byt5_slot: None,
+            framepack_slot: None,
+        }
+    }
+}
+
+impl ParkableStage for UnifiedHunyuanVideoModel {
+    fn stage_name(&self) -> &str {
+        self.engine.stage_name()
+    }
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.cond_cache.clear();
+        self.host_io.clear();
+        self.engine.park_to_host()
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.engine.resume_on_gpu(headroom_bytes)
+    }
+}
+
+impl DiffusionModel for UnifiedHunyuanVideoModel {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::HunyuanVideo
+    }
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        let mut md = FamilyMediaDescriptor::wan_video_dit();
+        md.spatial_wrappable = true;
+        md
+    }
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+    fn in_channels(&self) -> usize {
+        self.engine.in_channels()
+    }
+    fn out_channels(&self) -> usize {
+        self.engine.out_channels()
+    }
+    fn context_dim(&self) -> usize {
+        self.engine.context_in_dim()
+    }
+    fn patch_size(&self) -> usize {
+        self.engine.patch_size().1
+    }
+    fn num_resident_blocks(&self) -> usize {
+        self.engine.num_resident_blocks()
+    }
+    fn total_blocks(&self) -> usize {
+        self.engine.total_blocks()
+    }
+    fn mapped_vmm_bytes(&self) -> usize {
+        self.engine.mapped_vmm_bytes()
+    }
+    fn default_cache_shift_hint(&self) -> f64 {
+        7.0
+    }
+    fn set_active_sample_sigmas(&mut self, sigmas: &[f32]) {
+        self.active_sigmas = sigmas.to_vec();
+    }
+    fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.engine.attach_adapter_hooks(hooks)
+    }
+    fn clear_adapter_hooks(&mut self) {
+        self.engine.clear_adapter_hooks();
+    }
+    fn update_hook_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        self.engine
+            .update_hook_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
+    }
+    fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>) {
+        self.engine.set_window_plan_layers(layers);
+    }
+    fn clear_window_plan(&mut self) {
+        self.engine.clear_window_plan();
+    }
+    fn attach_control_slots(&mut self, slots: Vec<ControlSlotSpec>) -> Result<usize> {
+        self.clear_control_slots();
+        let mut count = 0usize;
+        for spec in slots {
+            let kind = spec
+                .kind_override
+                .as_deref()
+                .unwrap_or("framepack")
+                .to_ascii_lowercase();
+            match kind.as_str() {
+                "byt5" | "hyv_byt5" => {
+                    let emb = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("HunyuanVideo byt5 slot requires 'hint' [B, S_byt5, 1472]")?;
+                    let s_bt = if spec.hint_shape.len() >= 2 {
+                        spec.hint_shape[spec.hint_shape.len() - 2]
+                    } else {
+                        1
+                    };
+                    self.byt5_slot = Some((Arc::clone(emb), s_bt));
+                    count += 1;
+                }
+                "framepack" | "hyv_framepack" | "clean_latents" => {
+                    let mut fp = self.framepack_slot.take().unwrap_or_default();
+                    if let Some(ref c1) = spec.hint_f32 {
+                        if spec.hint_shape.len() == 5 {
+                            fp.clean_1x_f32 = Some(c1.as_ref().clone());
+                            fp.clean_1x_fhw =
+                                (spec.hint_shape[2], spec.hint_shape[3], spec.hint_shape[4]);
+                        }
+                    }
+                    if let Some(ref c2) = spec.inpaint_f32 {
+                        if spec.inpaint_shape.len() == 5 {
+                            fp.clean_2x_f32 = Some(c2.as_ref().clone());
+                            fp.clean_2x_fhw = (
+                                spec.inpaint_shape[2],
+                                spec.inpaint_shape[3],
+                                spec.inpaint_shape[4],
+                            );
+                        }
+                    }
+                    if let Some(ref c4) = spec.uncond_hint_f32 {
+                        if spec.uncond_hint_shape.len() == 5 {
+                            fp.clean_4x_f32 = Some(c4.as_ref().clone());
+                            fp.clean_4x_fhw = (
+                                spec.uncond_hint_shape[2],
+                                spec.uncond_hint_shape[3],
+                                spec.uncond_hint_shape[4],
+                            );
+                        }
+                    }
+                    self.framepack_slot = Some(fp);
+                    count += 1;
+                }
+                other => bail!("Unsupported control_slot kind '{other}' for HunyuanVideo family"),
+            }
+        }
+        Ok(count)
+    }
+    fn clear_control_slots(&mut self) {
+        self.byt5_slot = None;
+        self.framepack_slot = None;
+        self.engine.clear_extra_conditioning();
+    }
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        _full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        self.engine.set_byt5_embeds(self.byt5_slot.clone());
+        self.engine.set_framepack_input(self.framepack_slot.clone());
+        if self.engine.has_meanflow_time_r() {
+            let t0 = timesteps.first().copied().unwrap_or(1.0);
+            let cur_sig = if t0 > 1.0001 { t0 / 1000.0 } else { t0 };
+            let mut next_sig = 0.0f32;
+            for w in self.active_sigmas.windows(2) {
+                if (w[0] - cur_sig).abs() < 1e-3 {
+                    next_sig = w[1];
+                    break;
+                }
+            }
+            self.engine.set_time_r_sigma(Some(next_sig));
+        }
+        let (ctx_ptr, _, pooled_ptr, clip_ptr, _) =
+            self.cond_cache.ensure_cond(&self.backend, cond)?;
+        self.engine.forward_device(
+            x_dev,
+            x_dtype,
+            shape.c,
+            timesteps,
+            cond.guidance.unwrap_or(6.0),
+            ctx_ptr,
+            cond.b_ctx.max(1),
+            cond.s_txt,
+            pooled_ptr,
+            clip_ptr,
+            cond.s_clip,
+            out_dev,
+            out_dtype,
+            shape.b,
+            shape.f,
+            shape.h,
+            shape.w,
+            tile_yx_patch_offset,
+        )
+    }
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let out_elems = shape.b * self.engine.out_channels() * shape.f * shape.h * shape.w;
+        let (x_ptr, out_ptr) = self.host_io.prepare(&self.backend, x_f32, out_elems)?;
+        unsafe {
+            self.forward_raw_device(
+                x_ptr,
+                DType::F32,
+                shape,
+                timesteps,
+                cond,
+                tile_yx_patch_offset,
+                full_spatial_hw,
+                out_ptr,
+                DType::F32,
+            )?;
+        }
+        self.host_io.finish(&self.backend, out_elems)
+    }
+}
+
+pub struct UnifiedCosmosModel {
+    backend: Arc<CudaBackend>,
+    pub engine: CosmosEngine,
+    cond_cache: CondDeviceCache,
+    host_io: ReusableHostIo,
+}
+
+impl UnifiedCosmosModel {
+    pub fn new(backend: Arc<CudaBackend>, engine: CosmosEngine) -> Self {
+        Self {
+            backend,
+            engine,
+            cond_cache: CondDeviceCache::default(),
+            host_io: ReusableHostIo::default(),
+        }
+    }
+}
+
+impl ParkableStage for UnifiedCosmosModel {
+    fn stage_name(&self) -> &str {
+        self.engine.stage_name()
+    }
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.cond_cache.clear();
+        self.host_io.clear();
+        self.engine.park_to_host()
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.engine.resume_on_gpu(headroom_bytes)
+    }
+}
+
+impl DiffusionModel for UnifiedCosmosModel {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::Cosmos
+    }
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        let mut md = FamilyMediaDescriptor::wan_video_dit();
+        md.spatial_wrappable = true;
+        md
+    }
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+    fn in_channels(&self) -> usize {
+        self.engine.out_channels()
+    }
+    fn out_channels(&self) -> usize {
+        self.engine.out_channels()
+    }
+    fn context_dim(&self) -> usize {
+        self.engine.context_dim()
+    }
+    fn patch_size(&self) -> usize {
+        2
+    }
+    fn num_resident_blocks(&self) -> usize {
+        self.engine.num_resident_blocks()
+    }
+    fn total_blocks(&self) -> usize {
+        self.engine.total_blocks()
+    }
+    fn mapped_vmm_bytes(&self) -> usize {
+        self.engine.mapped_vmm_bytes()
+    }
+    fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.engine.attach_adapter_hooks(hooks)
+    }
+    fn clear_adapter_hooks(&mut self) {
+        self.engine.clear_adapter_hooks();
+    }
+    fn update_hook_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        self.engine
+            .update_hook_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
+    }
+    fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>) {
+        self.engine.set_window_plan_layers(layers);
+    }
+    fn clear_window_plan(&mut self) {
+        self.engine.clear_window_plan();
+    }
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        _tile_yx_patch_offset: (f32, f32),
+        _full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        let (ctx_ptr, _, _, _, _) = self.cond_cache.ensure_cond(&self.backend, cond)?;
+        self.engine.forward_device(
+            x_dev,
+            x_dtype,
+            shape.c,
+            timesteps,
+            24.0,
+            ctx_ptr,
+            cond.b_ctx.max(1),
+            cond.s_txt,
+            out_dev,
+            out_dtype,
+            shape.b,
+            shape.f,
+            shape.h,
+            shape.w,
+        )
+    }
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let out_elems = shape.b * self.engine.out_channels() * shape.f * shape.h * shape.w;
+        let (x_ptr, out_ptr) = self.host_io.prepare(&self.backend, x_f32, out_elems)?;
+        unsafe {
+            self.forward_raw_device(
+                x_ptr,
+                DType::F32,
+                shape,
+                timesteps,
+                cond,
+                tile_yx_patch_offset,
+                full_spatial_hw,
+                out_ptr,
+                DType::F32,
+            )?;
+        }
+        self.host_io.finish(&self.backend, out_elems)
+    }
+    fn eval_velocity_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        sigma: f32,
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        if self.engine.is_predict2() {
+            // `COSMOS_RFLOW`: `u = sigma / (sigma + 1)`, `c_in = 1 - u`, `c_noise = u`,
+            // `denoised = x * (1 - u) - model_out * u` -> `velocity = (x + model_out) / (sigma + 1)`
+            let denom = sigma + 1.0;
+            let u = sigma / denom;
+            let c_in = 1.0 - u;
+            let x_scaled: Vec<f32> = x_f32.iter().map(|&v| v * c_in).collect();
+            let ts = vec![u; shape.b.max(1)];
+            let model_out = self.forward_raw_host_f32(
+                &x_scaled,
+                shape,
+                &ts,
+                cond,
+                tile_yx_patch_offset,
+                full_spatial_hw,
+            )?;
+            let inv_denom = 1.0 / denom;
+            Ok(x_f32
+                .iter()
+                .zip(model_out.iter())
+                .map(|(&xv, &mv)| (xv + mv) * inv_denom)
+                .collect())
+        } else {
+            // `Cosmos 1.0` EDM (`sigma_data = 0.5`): `c_in = 1 / sqrt(sigma^2 + 0.25)`,
+            // `c_noise = 0.25 * ln(sigma)`, `denoised = x * c_skip + model_out * c_out`
+            let s2_sd2 = sigma * sigma + 0.25f32;
+            let c_in = 1.0f32 / s2_sd2.sqrt();
+            let c_noise = 0.25f32 * sigma.max(1e-6).ln();
+            let x_scaled: Vec<f32> = x_f32.iter().map(|&v| v * c_in).collect();
+            let ts = vec![c_noise; shape.b.max(1)];
+            let model_out = self.forward_raw_host_f32(
+                &x_scaled,
+                shape,
+                &ts,
+                cond,
+                tile_yx_patch_offset,
+                full_spatial_hw,
+            )?;
+            let wx = sigma / s2_sd2;
+            let wm = 0.5f32 * c_in;
+            Ok(x_f32
+                .iter()
+                .zip(model_out.iter())
+                .map(|(&xv, &mv)| xv * wx + mv * wm)
+                .collect())
+        }
+    }
+}
+
+pub struct UnifiedMochi1Model {
+    backend: Arc<CudaBackend>,
+    pub engine: Mochi1Engine,
+    cond_cache: CondDeviceCache,
+    host_io: ReusableHostIo,
+}
+
+impl UnifiedMochi1Model {
+    pub fn new(backend: Arc<CudaBackend>, engine: Mochi1Engine) -> Self {
+        Self {
+            backend,
+            engine,
+            cond_cache: CondDeviceCache::default(),
+            host_io: ReusableHostIo::default(),
+        }
+    }
+}
+
+impl ParkableStage for UnifiedMochi1Model {
+    fn stage_name(&self) -> &str {
+        self.engine.stage_name()
+    }
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.cond_cache.clear();
+        self.host_io.clear();
+        self.engine.park_to_host()
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.engine.resume_on_gpu(headroom_bytes)
+    }
+}
+
+impl DiffusionModel for UnifiedMochi1Model {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::Mochi
+    }
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        FamilyMediaDescriptor::wan_video_dit()
+    }
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+    fn in_channels(&self) -> usize {
+        self.engine.in_channels()
+    }
+    fn out_channels(&self) -> usize {
+        self.engine.out_channels()
+    }
+    fn context_dim(&self) -> usize {
+        self.engine.context_dim()
+    }
+    fn patch_size(&self) -> usize {
+        self.engine.patch_size()
+    }
+    fn num_resident_blocks(&self) -> usize {
+        self.engine.num_resident_blocks()
+    }
+    fn total_blocks(&self) -> usize {
+        self.engine.total_blocks()
+    }
+    fn mapped_vmm_bytes(&self) -> usize {
+        self.engine.mapped_vmm_bytes()
+    }
+    fn default_cache_shift_hint(&self) -> f64 {
+        6.0
+    }
+    fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.engine.attach_adapter_hooks(hooks)
+    }
+    fn clear_adapter_hooks(&mut self) {
+        self.engine.clear_adapter_hooks();
+    }
+    fn update_hook_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        self.engine
+            .update_hook_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
+    }
+    fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>) {
+        self.engine.set_window_plan_layers(layers);
+    }
+    fn clear_window_plan(&mut self) {
+        self.engine.clear_window_plan();
+    }
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        _tile_yx_patch_offset: (f32, f32),
+        _full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        let (ctx_ptr, _, _, _, _) = self.cond_cache.ensure_cond(&self.backend, cond)?;
+        self.engine.forward_device(
+            x_dev,
+            x_dtype,
+            timesteps,
+            ctx_ptr,
+            cond.b_ctx.max(1),
+            cond.s_txt,
+            out_dev,
+            out_dtype,
+            shape.b,
+            shape.f,
+            shape.h,
+            shape.w,
+        )
+    }
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let out_elems = shape.b * self.engine.out_channels() * shape.f * shape.h * shape.w;
+        let (x_ptr, out_ptr) = self.host_io.prepare(&self.backend, x_f32, out_elems)?;
+        unsafe {
+            self.forward_raw_device(
+                x_ptr,
+                DType::F32,
+                shape,
+                timesteps,
+                cond,
+                tile_yx_patch_offset,
+                full_spatial_hw,
+                out_ptr,
+                DType::F32,
+            )?;
+        }
+        self.host_io.finish(&self.backend, out_elems)
+    }
+}
+
+pub struct UnifiedCogVideoXModel {
+    backend: Arc<CudaBackend>,
+    pub engine: CogVideoX15Engine,
+    cond_cache: CondDeviceCache,
+    host_io: ReusableHostIo,
+}
+
+impl UnifiedCogVideoXModel {
+    pub fn new(backend: Arc<CudaBackend>, engine: CogVideoX15Engine) -> Self {
+        Self {
+            backend,
+            engine,
+            cond_cache: CondDeviceCache::default(),
+            host_io: ReusableHostIo::default(),
+        }
+    }
+}
+
+impl ParkableStage for UnifiedCogVideoXModel {
+    fn stage_name(&self) -> &str {
+        self.engine.stage_name()
+    }
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.cond_cache.clear();
+        self.host_io.clear();
+        self.engine.park_to_host()
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.engine.resume_on_gpu(headroom_bytes)
+    }
+}
+
+impl DiffusionModel for UnifiedCogVideoXModel {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::CogVideoX
+    }
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        FamilyMediaDescriptor::wan_video_dit()
+    }
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+    fn in_channels(&self) -> usize {
+        self.engine.in_channels()
+    }
+    fn out_channels(&self) -> usize {
+        self.engine.out_channels()
+    }
+    fn context_dim(&self) -> usize {
+        self.engine.context_dim()
+    }
+    fn patch_size(&self) -> usize {
+        self.engine.patch_size().1
+    }
+    fn num_resident_blocks(&self) -> usize {
+        self.engine.num_resident_blocks()
+    }
+    fn total_blocks(&self) -> usize {
+        self.engine.total_blocks()
+    }
+    fn mapped_vmm_bytes(&self) -> usize {
+        self.engine.mapped_vmm_bytes()
+    }
+    fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.engine.attach_adapter_hooks(hooks)
+    }
+    fn clear_adapter_hooks(&mut self) {
+        self.engine.clear_adapter_hooks();
+    }
+    fn update_hook_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        self.engine
+            .update_hook_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
+    }
+    fn set_window_plan_layers(&mut self, layers: Vec<WindowPlanLayer>) {
+        self.engine.set_window_plan_layers(layers);
+    }
+    fn clear_window_plan(&mut self) {
+        self.engine.clear_window_plan();
+    }
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        _tile_yx_patch_offset: (f32, f32),
+        _full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        let (ctx_ptr, _, _, _, _) = self.cond_cache.ensure_cond(&self.backend, cond)?;
+        self.engine.forward_device(
+            x_dev,
+            x_dtype,
+            timesteps,
+            ctx_ptr,
+            cond.b_ctx.max(1),
+            cond.s_txt,
+            out_dev,
+            out_dtype,
+            shape.b,
+            shape.f,
+            shape.h,
+            shape.w,
+        )
+    }
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let out_elems = shape.b * self.engine.out_channels() * shape.f * shape.h * shape.w;
+        let (x_ptr, out_ptr) = self.host_io.prepare(&self.backend, x_f32, out_elems)?;
+        unsafe {
+            self.forward_raw_device(
+                x_ptr,
+                DType::F32,
+                shape,
+                timesteps,
+                cond,
+                tile_yx_patch_offset,
+                full_spatial_hw,
+                out_ptr,
+                DType::F32,
+            )?;
+        }
+        self.host_io.finish(&self.backend, out_elems)
+    }
+    fn eval_velocity_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        sigma: f32,
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        // Discrete v-prediction (`c_in = 1 / sqrt(sigma^2 + 1)`, `denoised = x / (sigma^2 + 1) - v_pred * sigma / sqrt(sigma^2 + 1)`)
+        let s2_1 = sigma * sigma + 1.0f32;
+        let c_in = 1.0f32 / s2_1.sqrt();
+        let x_scaled: Vec<f32> = x_f32.iter().map(|&v| v * c_in).collect();
+        let t = discrete_eps_sigma_to_timestep(sigma);
+        let ts = vec![t; shape.b.max(1)];
+        let v_pred = self.forward_raw_host_f32(
+            &x_scaled,
+            shape,
+            &ts,
+            cond,
+            tile_yx_patch_offset,
+            full_spatial_hw,
+        )?;
+        let wx = sigma / s2_1;
+        Ok(x_f32
+            .iter()
+            .zip(v_pred.iter())
+            .map(|(&xv, &vp)| xv * wx + vp * c_in)
+            .collect())
     }
 }

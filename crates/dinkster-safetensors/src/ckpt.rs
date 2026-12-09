@@ -297,7 +297,10 @@ fn resolve_persid(pid: PklVal) -> Result<PklVal> {
                 let key = items[2]
                     .as_str()
                     .map(str::to_string)
-                    .or_else(|| items[2].as_usize().map(|u| u.to_string()))
+                    .or_else(|| match items[2] {
+                        PklVal::Int(i) => Some(i.to_string()),
+                        _ => None,
+                    })
                     .context("Invalid PyTorch storage key in BINPERSID")?;
                 let numel = items[4].as_usize().unwrap_or(0);
                 return Ok(PklVal::Storage(StorageRef {
@@ -426,10 +429,15 @@ fn pop_to_mark(stack: &mut Vec<PklVal>) -> Result<Vec<PklVal>> {
 }
 
 fn parse_pytorch_pickle(pkl: &[u8]) -> Result<PklVal> {
+    let mut pos = 0usize;
+    parse_pytorch_pickle_at(pkl, &mut pos)
+}
+
+fn parse_pytorch_pickle_at(pkl: &[u8], cursor: &mut usize) -> Result<PklVal> {
     let mut stack: Vec<PklVal> = Vec::with_capacity(64);
     let mut memo: HashMap<u32, PklVal> = HashMap::with_capacity(512);
     let mut next_memo_idx: u32 = 0;
-    let mut pos = 0usize;
+    let mut pos = *cursor;
 
     while pos < pkl.len() {
         let op = pkl[pos];
@@ -445,6 +453,7 @@ fn parse_pytorch_pickle(pkl: &[u8]) -> Result<PklVal> {
             }
             0x2e => {
                 // STOP
+                *cursor = pos;
                 return stack.pop().context("Empty pickle stack at STOP");
             }
             0x28 => stack.push(PklVal::Mark),
@@ -866,8 +875,8 @@ fn extract_tensor_map<'a>(root: &'a PklVal) -> Option<&'a [(PklVal, PklVal)]> {
         PklVal::Dict(p) => p,
         _ => return None,
     };
-    // Prefer `"state_dict"` (PyTorch Lightning / SD1.5 / SDXL `.ckpt`) or `"model"` when it holds a Dict of tensors
-    for preferred_key in ["state_dict", "model"] {
+    // Prefer nested state dicts (`"params_ema"`, `"params"`, `"state_dict"`, `"model"`) when holding tensors.
+    for preferred_key in ["params_ema", "params", "state_dict", "model"] {
         for (k, v) in pairs {
             if k.as_str() == Some(preferred_key) {
                 if let PklVal::Dict(inner) = v {
@@ -1012,6 +1021,171 @@ pub(crate) fn parse_pytorch_zip_ckpt(
                     shape: td.shape.clone(),
                     data_start: abs_start,
                     data_end: abs_end,
+                },
+            );
+        } else {
+            let mat = materialize_strided_bytes(
+                storage_slice,
+                td.storage_offset_elems,
+                td.storage.elem_bytes,
+                &td.shape,
+                &td.strides,
+            )?;
+            let len = mat.len();
+            tensors.insert(
+                t_name.to_string(),
+                TensorMeta {
+                    name: t_name.to_string(),
+                    dtype: td.storage.dtype,
+                    shape: td.shape.clone(),
+                    data_start: 0,
+                    data_end: len,
+                },
+            );
+            owned_tensors.insert(t_name.to_string(), mat);
+        }
+    }
+
+    Ok((tensors, owned_tensors))
+}
+
+/// Parses a legacy (< PyTorch 1.6) non-ZIP multi-pickle `.pt` / `.pth` buffer (`mmap`) safely
+/// with zero code execution (`[magic, protocol_version, sys_info, state_dict, storage_keys, raw_storages...]`).
+pub(crate) fn parse_pytorch_legacy_ckpt(
+    path: &Path,
+    mmap: &[u8],
+) -> Result<(HashMap<String, TensorMeta>, HashMap<String, Vec<u8>>)> {
+    let mut pos = 0usize;
+    let _magic = parse_pytorch_pickle_at(mmap, &mut pos)
+        .with_context(|| format!("Failed to parse legacy PyTorch magic in {}", path.display()))?;
+    let proto_ver = parse_pytorch_pickle_at(mmap, &mut pos)
+        .with_context(|| format!("Failed to parse legacy PyTorch version in {}", path.display()))?;
+    if proto_ver.as_usize() != Some(1001) {
+        bail!(
+            "Unsupported legacy PyTorch protocol_version {:?} in {}",
+            proto_ver,
+            path.display()
+        );
+    }
+    let _sys_info = parse_pytorch_pickle_at(mmap, &mut pos)
+        .with_context(|| format!("Failed to parse legacy PyTorch sys_info in {}", path.display()))?;
+    let root = parse_pytorch_pickle_at(mmap, &mut pos)
+        .with_context(|| format!("Failed to parse legacy PyTorch state_dict in {}", path.display()))?;
+    let storage_keys_val = parse_pytorch_pickle_at(mmap, &mut pos).with_context(|| {
+        format!(
+            "Failed to parse legacy PyTorch storage_keys in {}",
+            path.display()
+        )
+    })?;
+
+    let pairs = extract_tensor_map(&root)
+        .with_context(|| format!("Root object in {} is not a state_dict mapping", path.display()))?;
+
+    let mut elem_bytes_by_key: HashMap<String, usize> = HashMap::new();
+    for (_, v) in pairs {
+        if let PklVal::Tensor(ref td) = v {
+            elem_bytes_by_key.insert(td.storage.key.clone(), td.storage.elem_bytes);
+        }
+    }
+
+    let key_items = match storage_keys_val {
+        PklVal::List(v) | PklVal::Tuple(v) => v,
+        _ => bail!(
+            "Legacy PyTorch storage_keys in {} is not a list",
+            path.display()
+        ),
+    };
+    let mut storage_slices: HashMap<String, (usize, usize)> =
+        HashMap::with_capacity(key_items.len());
+    for item in key_items {
+        let skey = item
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| match item {
+                PklVal::Int(i) => Some(i.to_string()),
+                _ => None,
+            })
+            .context("Invalid storage key entry in legacy PyTorch archive")?;
+        let count = read_u64_le(mmap, pos)? as usize;
+        pos += 8;
+        let elem_b = elem_bytes_by_key.get(&skey).copied().unwrap_or(4);
+        let byte_len = count.saturating_mul(elem_b);
+        if pos.saturating_add(byte_len) > mmap.len() {
+            bail!(
+                "Legacy PyTorch storage '{}' out of bounds ({} + {} > {}) in {}",
+                skey,
+                pos,
+                byte_len,
+                mmap.len(),
+                path.display()
+            );
+        }
+        storage_slices.insert(skey, (pos, byte_len));
+        pos += byte_len;
+    }
+
+    let mut tensors = HashMap::with_capacity(pairs.len());
+    let mut owned_tensors = HashMap::new();
+
+    for (k, v) in pairs {
+        let Some(t_name) = k.as_str() else {
+            continue;
+        };
+        let PklVal::Tensor(ref td) = v else {
+            continue;
+        };
+        let &(s_start, s_len) = storage_slices.get(&td.storage.key).with_context(|| {
+            format!(
+                "Missing legacy storage '{}' for tensor '{t_name}' in {}",
+                td.storage.key,
+                path.display()
+            )
+        })?;
+        let numel: usize = td.shape.iter().copied().product();
+        let byte_len = numel.saturating_mul(td.storage.elem_bytes);
+        let storage_slice = &mmap[s_start..s_start + s_len];
+
+        if td.storage.dtype == DType::F32 && td.storage.elem_bytes == 8 {
+            let b0 = td.storage_offset_elems * 8;
+            if b0 + numel * 8 > storage_slice.len() {
+                bail!("f64 tensor '{t_name}' slice out of bounds");
+            }
+            let raw_bytes = &storage_slice[b0..b0 + numel * 8];
+            let mut f32_out = vec![0u8; numel * 4];
+            for i in 0..numel {
+                let mut a = [0u8; 8];
+                a.copy_from_slice(&raw_bytes[i * 8..(i + 1) * 8]);
+                let fv = f64::from_le_bytes(a) as f32;
+                f32_out[i * 4..(i + 1) * 4].copy_from_slice(&fv.to_le_bytes());
+            }
+            tensors.insert(
+                t_name.to_string(),
+                TensorMeta {
+                    name: t_name.to_string(),
+                    dtype: DType::F32,
+                    shape: td.shape.clone(),
+                    data_start: 0,
+                    data_end: numel * 4,
+                },
+            );
+            owned_tensors.insert(t_name.to_string(), f32_out);
+            continue;
+        }
+
+        if is_c_contiguous(&td.shape, &td.strides) {
+            let rel_start = td.storage_offset_elems.saturating_mul(td.storage.elem_bytes);
+            if rel_start.saturating_add(byte_len) > storage_slice.len() {
+                bail!("Legacy tensor '{t_name}' storage slice out of bounds");
+            }
+            let abs_start = s_start + rel_start;
+            tensors.insert(
+                t_name.to_string(),
+                TensorMeta {
+                    name: t_name.to_string(),
+                    dtype: td.storage.dtype,
+                    shape: td.shape.clone(),
+                    data_start: abs_start,
+                    data_end: abs_start + byte_len,
                 },
             );
         } else {
