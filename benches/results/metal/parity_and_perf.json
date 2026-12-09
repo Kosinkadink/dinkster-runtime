@@ -454,27 +454,52 @@
   "notes": [
    "Every weight lives in one MTLResourceStorageModeShared buffer; the GPU-buffer footprint equals the allocation, nonlocal spill and pinned host bytes are 0, and live malloc is a few MB, so no host mirror of the weights exists.",
    "SD1.5's checkpoint is FP16: dinkster-safetensors converts each tensor to BF16 in a host buffer while loading and frees it. macOS keeps freed blocks of that size resident in its large-block cache (malloc_freed_cached_dirty_bytes) until memory pressure; it is not live memory and is not a mirror.",
-   "allocated_bytes also counts each model's persistent activation workspace and the 64 MiB context. MallocStackLogging on the daemon splits the live Metal buffers by call site (weights_by_call_site).",
+   "allocated_bytes also counts each model's persistent activation workspace and the 64 MiB context; weights_and_workspace separates them. Per the desk ruling (comfy-vibe-station#2332 comment 7562204892) the 1.08x bound applies to the weights, and the workspace is reported, not bounded.",
    "SDXL's load briefly holds two weight-sized allocations (process footprint peak 9.9 GB against 5.4 GB after the runs); the extra copy is freed once ConvUNetEngine::from_archive finishes."
   ],
-  "weights_by_call_site": {
+  "weights_and_workspace": {
    "sd15": {
-    "weights_bytes": 1719796320,
+    "weights_bytes": 1719789600,
     "weights_over_checkpoint": 1.0004,
-    "activation_workspace_bytes": 138598368
+    "activation_workspace_bytes": 138598368,
+    "activation_workspace_over_checkpoint": 0.0806,
+    "context_bytes": 67133024,
+    "context_over_checkpoint": 0.0391
    },
    "sdxl": {
-    "weights_bytes": 5137105504,
+    "weights_bytes": 5137092032,
     "weights_over_checkpoint": 1.0004,
-    "activation_workspace_bytes": 348467776
+    "activation_workspace_bytes": 348467776,
+    "activation_workspace_over_checkpoint": 0.0679,
+    "context_bytes": 67133024,
+    "context_over_checkpoint": 0.0131
+   },
+   "zimage": {
+    "weights_bytes": 12347123744,
+    "weights_over_checkpoint": 1.003,
+    "activation_workspace_bytes": 153671648,
+    "activation_workspace_over_checkpoint": 0.0125,
+    "context_bytes": 67133024,
+    "context_over_checkpoint": 0.0055
+   },
+   "flux": {
+    "weights_bytes": 12048868800,
+    "weights_over_checkpoint": 1.0124,
+    "activation_workspace_bytes": 449944128,
+    "activation_workspace_over_checkpoint": 0.0378,
+    "context_bytes": 67133024,
+    "context_over_checkpoint": 0.0056
    },
    "wan": {
-    "weights_bytes": 2965789888,
+    "weights_bytes": 2965775808,
     "weights_over_checkpoint": 1.045,
-    "activation_workspace_bytes": 350591552
-   },
-   "method": "MallocStackLogging=1 dinkster-cli serve, one e2e_replay run, malloc_history -allBySize, live dk_vmm_alloc sites grouped by caller: load (from_archive, BlockStreamer) vs forward"
-  }
+    "activation_workspace_bytes": 350591552,
+    "activation_workspace_over_checkpoint": 0.1235,
+    "context_bytes": 67133024,
+    "context_over_checkpoint": 0.0237
+   }
+  },
+  "weights_method": "weights = the daemon's model_allocated_vmm_bytes minus the activation workspace. The workspace and the 64 MiB context come from MallocStackLogging=1 on dinkster-cli serve after one replay: malloc_history -allBySize, live dk_vmm_alloc buffers whose caller is a model forward function. Where a loader allocates nothing it frees (SD1.5, Wan), the load-site buffers match the weights figure to within 0.05%."
  },
  "kernel_perf": {
   "gemm_tflops": {
