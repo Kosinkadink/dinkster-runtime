@@ -16,7 +16,8 @@ fn build_metal_kernels() -> bool {
     let dir = Path::new("metal");
     let hal_dir = Path::new("../dinkster-hal/metal");
     println!("cargo:rerun-if-changed=../dinkster-hal/metal/dk_metal.h");
-    let msl = ["common.metal", "pointwise.metal"].map(|f| dir.join(f));
+    let msl = ["common.metal", "pointwise.metal", "control.metal", "quant.metal", "gemv.metal"]
+        .map(|f| dir.join(f));
     let msl_refs: Vec<&Path> = msl.iter().map(PathBuf::as_path).collect();
     build_metal::embed_msl("dk_kernels_msl.h", &[("DK_MSL_KERNELS", &msl_refs)]);
     build_metal::compile_objc_static(

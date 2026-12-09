@@ -36,6 +36,32 @@ inline float fp8e4m3_to_f(uchar v) {
     return (v & 0x80u) ? -r : r;
 }
 
+// Round to nearest even, saturating to +-448; NaN encodes as 0x7f.
+inline uchar f_to_fp8e4m3(float v) {
+    const uchar sign = as_type<uint>(v) >> 31 ? uchar(0x80) : uchar(0);
+    if (isnan(v)) {
+        return sign | uchar(0x7f);
+    }
+    const float a = min(fabs(v), 448.0f);
+    if (a < 0.015625f) {
+        // Subnormal step 2^-9; rounding up to 8 lands on the smallest normal, 0x08.
+        return sign | uchar(rint(a * 512.0f));
+    }
+    uint u = as_type<uint>(a);
+    u += 0x7ffffu + ((u >> 20) & 1u);
+    const uint e = (u >> 23) - 127u + 7u;
+    return sign | uchar((e << 3) | ((u >> 20) & 7u));
+}
+
+// MX block scale: 2^(e - 127), with 0xff mapped to 0 as the CUDA kernels do.
+inline float e8m0_to_f(uchar e) { return e == 255 ? 0.0f : as_type<float>(uint(e) << 23); }
+
+inline float silu_f(float x) { return x / (1.0f + precise::exp(-x)); }
+
+inline float gelu_tanh_f(float x) {
+    return 0.5f * x * (1.0f + precise::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+}
+
 // Storage dtype codes shared with the CUDA kernels: 0 = FP32, 1 = FP16, 2 = BF16.
 inline float load_any(device const uchar* base, ulong i, uint dtype) {
     if (dtype == 0u) {
