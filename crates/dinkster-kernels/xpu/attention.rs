@@ -357,6 +357,8 @@ unsafe fn sdpa_rows(
     valid_lens: *const i32,
     b: i32,
     s_len: i32,
+    kv_len: i32,
+    kv_ratio: i32,
     heads: i32,
     head_dim: i32,
     out_dim: i32,
@@ -395,6 +397,8 @@ unsafe fn sdpa_rows(
             Arg::I32(bias_heads),
             Arg::ptr(valid_lens),
             Arg::I32(s_len),
+            Arg::I32(kv_len),
+            Arg::I32(kv_ratio),
             Arg::I32(head_dim),
             Arg::I32(out_dim),
             Arg::F32(q_scale),
@@ -444,6 +448,8 @@ pub unsafe fn dk_sdpa_f32(
         std::ptr::null(),
         b,
         s,
+        s,
+        1,
         h,
         dh,
         dh.min(256),
@@ -495,6 +501,8 @@ pub unsafe fn dk_strided_sdpa_f32(
         std::ptr::null(),
         b_count,
         s_len,
+        s_len,
+        1,
         heads,
         head_dim,
         head_dim,
@@ -550,6 +558,8 @@ pub unsafe fn dk_masked_biased_sdpa_bf16(
         valid_lens_dev,
         b_count,
         s_len,
+        s_len,
+        1,
         heads,
         head_dim,
         head_dim,
@@ -603,6 +613,128 @@ pub unsafe fn dk_softmax_rows_bf16(x_bf16: *mut c_void, rows: i32, cols: i32, st
         rows as i64,
         &[Arg::ptr_mut(x_bf16), Arg::I32(cols)],
     );
+}
+
+/// The `comfy-kitchen` INT8 attention entry point (`CkInt8` and the low-bit policies that fall
+/// back to it). XPU has no INT8-quantized attention kernel, so this runs exact non-causal
+/// attention in place of CUDA's INT8 one, with the same arguments: strided `[b, s, h, d]` Q, K, V
+/// and O in elements, query head `h` reading KV head `h / (h_q / h_kv)`, scale `1/sqrt(head_dim)`,
+/// and `dtype_code` 1 = FP16 or 2 = BF16 for inputs and output. Head dimensions up to 192 use
+/// `dk_fa2_fwd`'s kernel; larger ones (256) use the slower per-row SDPA kernel. `scratch` is not
+/// needed.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn ck_int8_sdpa_strided(
+    q: *const c_void,
+    q_stride_b: usize,
+    q_stride_s: usize,
+    q_stride_h: usize,
+    k: *const c_void,
+    k_stride_b: usize,
+    k_stride_s: usize,
+    k_stride_h: usize,
+    v: *const c_void,
+    v_stride_b: usize,
+    v_stride_s: usize,
+    v_stride_h: usize,
+    out: *mut c_void,
+    o_stride_b: usize,
+    o_stride_s: usize,
+    o_stride_h: usize,
+    _scratch: *mut u8,
+    b: usize,
+    lq: usize,
+    lk: usize,
+    h_q: usize,
+    h_kv: usize,
+    head_dim: usize,
+    dtype_code: i32,
+    stream: *mut c_void,
+) {
+    if b == 0 || lq == 0 || lk == 0 || h_q == 0 {
+        return;
+    }
+    assert!(
+        h_kv > 0
+            && h_q % h_kv == 0
+            && (dtype_code == F16 || dtype_code == BF16)
+            && head_dim % 8 == 0
+            && (8..=256).contains(&head_dim),
+        "ck_int8_sdpa_strided: unsupported h_q {h_q}, h_kv {h_kv}, head_dim {head_dim}, dtype {dtype_code}"
+    );
+    let qs = [q_stride_b as i64, q_stride_s as i64, q_stride_h as i64];
+    let ks = [k_stride_b as i64, k_stride_s as i64, k_stride_h as i64];
+    let vs = [v_stride_b as i64, v_stride_s as i64, v_stride_h as i64];
+    let os = [o_stride_b as i64, o_stride_s as i64, o_stride_h as i64];
+    let ratio = (h_q / h_kv) as i32;
+    if head_dim <= 192 {
+        fa2_launch(
+            q,
+            qs,
+            k,
+            ks,
+            v,
+            vs,
+            out,
+            os,
+            b as i32,
+            lq as i32,
+            lk as i32,
+            h_q as i32,
+            ratio,
+            head_dim as i32,
+            dtype_code == BF16,
+            false,
+            false,
+            stream,
+        );
+    } else {
+        sdpa_rows(
+            q,
+            qs,
+            k,
+            ks,
+            v,
+            vs,
+            out,
+            os,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            b as i32,
+            lq as i32,
+            lk as i32,
+            ratio,
+            h_q as i32,
+            head_dim as i32,
+            head_dim as i32,
+            1.0,
+            1.0 / (head_dim as f32).sqrt(),
+            0,
+            f32::MIN,
+            f32::MIN,
+            dtype_code,
+            stream,
+        );
+    }
+}
+
+/// SOL sparse attention is not available on XPU yet. An unsatisfiable workspace size makes the
+/// dispatcher decline SOL at every head-chunk size and run the fallback policy, so the CUDA SOL
+/// launch entry points are never reached.
+pub fn sol_attn_workspace_bytes(
+    _batch: usize,
+    _seq_len: usize,
+    _key_len: usize,
+    _num_heads: usize,
+    _n_tok: usize,
+) -> (usize, usize) {
+    (usize::MAX, 0)
+}
+
+/// Spark sparse attention is not available on XPU yet; like `sol_attn_workspace_bytes`, the
+/// unsatisfiable size makes the dispatcher fall back instead of launching it.
+pub unsafe fn spark_attn_workspace_bytes(_batch: i32, _seq_len: i32, _num_heads: i32) -> usize {
+    usize::MAX
 }
 
 /// Single-token decode attention; see `decode_attn_any`.
@@ -1058,6 +1190,18 @@ mod tests {
         (((u >> 16) & 0x8000) | ((e as u32) << 10) | ((u >> 13) & 0x3ff)) as u16
     }
 
+    /// BF16 bits (or exactly representable FP16 bits) of `x`, with the values they hold.
+    fn encode(x: &[f32], bf: bool) -> (Vec<u16>, Vec<f32>) {
+        if bf {
+            let bits: Vec<u16> = x.iter().map(|&v| bf16_bits(v)).collect();
+            let vals = bits.iter().map(|&h| bf16_val(h)).collect();
+            (bits, vals)
+        } else {
+            let vals: Vec<f32> = x.iter().map(|&v| (v * 512.0).round() / 512.0).collect();
+            (vals.iter().map(|&v| f16_exact(v)).collect(), vals)
+        }
+    }
+
     /// Scatters logical `[b, s, h, d]` values into a buffer with element strides `st`
     /// (batch, sequence, head); unused slots hold `fill`.
     fn scatter(x: &[u16], dims: [usize; 4], st: [i64; 3], fill: u16) -> Vec<u16> {
@@ -1142,16 +1286,7 @@ mod tests {
         ];
         for (case, &(b, sq, skv, hq, hkv, d, bf, causal)) in cases.iter().enumerate() {
             let (qn, kn) = (b * sq * hq * d, b * skv * hkv * d);
-            let enc = |x: Vec<f32>| -> (Vec<u16>, Vec<f32>) {
-                if bf {
-                    let bits: Vec<u16> = x.iter().map(|&v| bf16_bits(v)).collect();
-                    let vals = bits.iter().map(|&h| bf16_val(h)).collect();
-                    (bits, vals)
-                } else {
-                    let vals: Vec<f32> = x.iter().map(|&v| (v * 512.0).round() / 512.0).collect();
-                    (vals.iter().map(|&v| f16_exact(v)).collect(), vals)
-                }
-            };
+            let enc = |x: Vec<f32>| encode(&x, bf);
             let (qb, qv) = enc(signed(qn, 10 + case as u32, 3.0));
             let (kb, kv) = enc(signed(kn, 20 + case as u32, 3.0));
             let (vb, vv) = enc(signed(kn, 30 + case as u32, 1.0));
@@ -1502,6 +1637,135 @@ mod tests {
                     3e-3,
                     "gqa 2048",
                 );
+            }
+        }
+
+        // With an attention workspace registered, the low-bit and sparse policies pass their
+        // gates (non-causal, sq and skv >= 1024). CkInt8, the non-causal Sage2Fp8 / Sage3NvFp4
+        // fallback and HybridLossless interior steps run ck_int8_sdpa_strided as exact attention;
+        // SolSparse / SparkSparse (head_dim 128, hq == hkv) decline and fall back to AutoExact.
+        // The second CkInt8 case registers one byte less than the full INT8 scratch size, so the
+        // dispatcher splits the call per batch and KV-head chunk.
+        const WS_BYTES: usize = 4 << 20;
+        let ws = gpu.alloc::<u8>(WS_BYTES);
+        let cases = [
+            (
+                P::CkInt8,
+                1usize,
+                1024usize,
+                1100usize,
+                4usize,
+                2usize,
+                256usize,
+                true,
+                false,
+            ),
+            (P::CkInt8, 2, 1024, 1024, 4, 2, 64, false, true),
+            (P::Sage2Fp8, 1, 1024, 1024, 4, 2, 128, true, false),
+            (P::Sage3NvFp4, 1, 1024, 1056, 2, 1, 64, false, false),
+            (P::HybridLossless, 1, 1024, 1024, 2, 1, 256, true, false),
+            (P::SolSparse, 1, 1024, 1024, 2, 2, 128, true, false),
+            (P::SparkSparse, 1, 1024, 1024, 2, 2, 128, false, false),
+        ];
+        for (case, &(policy, b, sq, skv, hq, hkv, d, bf, split)) in cases.iter().enumerate() {
+            let what = format!("{} case {case}", policy.as_str());
+            let full = crate::ck_int8_sdpa_scratch_bytes(b, hq, sq, hkv, skv, d);
+            assert!(full <= WS_BYTES, "{what}: scratch {full}");
+            let cap = if split { full - 1 } else { WS_BYTES };
+            let (qb, qv) = encode(&signed(b * sq * hq * d, 90 + case as u32, 3.0), bf);
+            let (kb, kv) = encode(&signed(b * skv * hkv * d, 100 + case as u32, 3.0), bf);
+            let (vb, vv) = encode(&signed(b * skv * hkv * d, 110 + case as u32, 1.0), bf);
+            let row_q = (hq * d + 8) as i64;
+            let row_kv = (hkv * d + 24) as i64;
+            let qs = [sq as i64 * row_q + 16, row_q, d as i64];
+            let ks = [skv as i64 * row_kv, row_kv, d as i64];
+            let os = [sq as i64 * row_q, row_q, d as i64];
+            let dq = gpu.upload(&scatter(&qb, [b, sq, hq, d], qs, NAN_BF16));
+            let dk = gpu.upload(&scatter(&kb, [b, skv, hkv, d], ks, NAN_BF16));
+            let dv = gpu.upload(&scatter(&vb, [b, skv, hkv, d], ks, NAN_BF16));
+            let o_init = scatter(&vec![0u16; qb.len()], [b, sq, hq, d], os, NAN_BF16);
+            let dout = gpu.upload(&vec![NAN_BF16; o_init.len()]);
+            let attn = if bf {
+                crate::flash_attn_bf16_strided_out_checked
+            } else {
+                crate::flash_attn_f16_strided_out_checked
+            };
+            {
+                let _g = AttentionStepGuard::new(policy, 1, 4);
+                unsafe {
+                    dk_set_attention_workspace(ws.ptr_mut(), cap);
+                    let r = attn(
+                        dq.ptr(),
+                        qs[0] as usize,
+                        qs[1] as usize,
+                        dk.ptr(),
+                        ks[0] as usize,
+                        ks[1] as usize,
+                        dv.ptr(),
+                        ks[0] as usize,
+                        ks[1] as usize,
+                        dout.ptr_mut(),
+                        os[0] as usize,
+                        os[1] as usize,
+                        b,
+                        sq,
+                        skv,
+                        hq,
+                        hkv,
+                        d,
+                        false,
+                        s,
+                    );
+                    dk_set_attention_workspace(nm, 0);
+                    r.unwrap_or_else(|e| panic!("{what}: {e}"));
+                }
+            }
+            let raw = gpu.download(&dout);
+            for (j, (&r, &m)) in raw.iter().zip(&o_init).enumerate() {
+                if m == NAN_BF16 {
+                    assert_eq!(r, NAN_BF16, "{what} wrote padding slot {j}");
+                }
+            }
+            let (rel, abs) = if bf {
+                (1.0 / 128.0, 3e-3)
+            } else {
+                (1.0 / 1024.0, 6e-4)
+            };
+            let scale = 1.0 / (d as f64).sqrt();
+            for bi in 0..b {
+                for h in 0..hq {
+                    let hk = h / (hq / hkv);
+                    for i in [0, 1, sq / 3, sq / 2 + 7, sq - 1] {
+                        let qr = &qv[((bi * sq + i) * hq + h) * d..][..d];
+                        let krow = |j: usize| ((bi * skv + j) * hkv + hk) * d;
+                        let sc: Vec<f64> = (0..skv)
+                            .map(|j| {
+                                let kr = &kv[krow(j)..][..d];
+                                qr.iter()
+                                    .zip(kr)
+                                    .map(|(&a, &c)| a as f64 * c as f64)
+                                    .sum::<f64>()
+                                    * scale
+                            })
+                            .collect();
+                        let want = softmax_dot(&sc, |j, c| vv[krow(j) + c] as f64, d);
+                        let at = (bi as i64 * os[0] + i as i64 * os[1] + h as i64 * os[2]) as usize;
+                        for c in 0..d {
+                            let g = if bf {
+                                bf16_val(raw[at + c])
+                            } else {
+                                crate::xpu::testutil::f16_val(raw[at + c])
+                            };
+                            close(
+                                g as f64,
+                                want[c],
+                                rel,
+                                abs,
+                                &format!("{what} [{bi},{i},{h},{c}]"),
+                            );
+                        }
+                    }
+                }
             }
         }
     }

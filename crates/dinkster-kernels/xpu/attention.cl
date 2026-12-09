@@ -222,7 +222,8 @@ FA_KERNEL(fa2_fwd_f16, 0)
 // merged in local memory (kernels.cu sdpa_f32_kernel / strided_sdpa_f32_kernel,
 // vae3d_dit_te.cu masked_biased_sdpa_bf16_kernel). `q_scale` multiplies Q before the dot,
 // `s_scale` multiplies the dot; `m_init` / `m_floor` are the running-max start value and the
-// threshold at or below which the previous state is treated as empty.
+// threshold at or below which the previous state is treated as empty. Keys run over `kv_len`
+// rows of KV head `h / kv_ratio`; the bias, when given, is square in `s_len`.
 #define SDPA_MAX_D 256
 __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(128, 1, 1)))
 __kernel void sdpa_rows_any(const __global void* q, long q_sb, long q_ss, long q_sh,
@@ -230,13 +231,15 @@ __kernel void sdpa_rows_any(const __global void* q, long q_sb, long q_ss, long q
                             const __global void* v, long v_sb, long v_ss, long v_sh,
                             __global void* o, long o_sb, long o_ss, long o_sh,
                             const __global float* bias, int bias_heads, const __global int* valid_lens,
-                            int s_len, int head_dim, int out_dim, float q_scale, float s_scale,
+                            int s_len, int kv_len, int kv_ratio, int head_dim, int out_dim,
+                            float q_scale, float s_scale,
                             int is_causal, float m_init, float m_floor, int code) {
     __local float s_m[8];
     __local float s_l[8];
     __local float s_o[8 * SDPA_MAX_D];
     const int qi = get_group_id(0);
     const int hi = get_group_id(1);
+    const int hk = hi / kv_ratio;
     const long bi = get_group_id(2);
     const int lane = get_sub_group_local_id();
     const int sg = get_sub_group_id();
@@ -249,7 +252,7 @@ __kernel void sdpa_rows_any(const __global void* q, long q_sb, long q_ss, long q
         qv[i] = d < head_dim ? ld(q, q_off + d, code) * q_scale : 0.0f;
     }
 
-    int k_limit = s_len;
+    int k_limit = kv_len;
     if (valid_lens) k_limit = min(k_limit, valid_lens[bi]);
     if (is_causal) k_limit = min(k_limit, qi + 1);
     // Keep key 0 when everything is masked so the row stays finite.
@@ -265,7 +268,7 @@ __kernel void sdpa_rows_any(const __global void* q, long q_sb, long q_ss, long q
     for (int i = 0; i < SDPA_MAX_D / 16; ++i) acc[i] = 0.0f;
 
     for (int ki = sg; ki < k_limit; ki += 8) {
-        const long k_off = bi * k_sb + (long)ki * k_ss + (long)hi * k_sh;
+        const long k_off = bi * k_sb + (long)ki * k_ss + (long)hk * k_sh;
         float dot = 0.0f;
 #pragma unroll
         for (int i = 0; i < SDPA_MAX_D / 16; ++i) {
@@ -283,7 +286,7 @@ __kernel void sdpa_rows_any(const __global void* q, long q_sb, long q_ss, long q
         const float pr = exp(dot - m_new);
         l_i = l_i * alpha + pr;
         m_i = m_new;
-        const long v_off = bi * v_sb + (long)ki * v_ss + (long)hi * v_sh;
+        const long v_off = bi * v_sb + (long)ki * v_ss + (long)hk * v_sh;
 #pragma unroll
         for (int i = 0; i < SDPA_MAX_D / 16; ++i) {
             const int d = i * 16 + lane;
