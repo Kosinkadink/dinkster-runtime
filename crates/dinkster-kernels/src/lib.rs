@@ -32,6 +32,15 @@ pub use xpu::elementwise::{
 // XPU norm_rope kernel re-exports follow this line.
 
 // XPU conv_layout kernel re-exports follow this line.
+#[cfg(all(dk_no_cuda, feature = "xpu"))]
+pub use xpu::conv_layout::{
+    dk_add_emb_nhwc_bf16, dk_apply_head_sigmoid_gate_bf16, dk_avgpool2x_nhwc_bf16, dk_conv3d_f16,
+    dk_im2col_2d_nhwc_bf16, dk_im2col_2d_slice_nhwc_bf16, dk_implicit_gemm_conv2d_nhwc_bf16,
+    dk_implicit_gemm_conv3d_causal_bf16, dk_nchw_to_nhwc_bf16, dk_nhwc_bf16_to_nchw, dk_patchify_2d_nchw_f32,
+    dk_patchify_3d_ex_to_bf16, dk_patchify_3d_to_bf16, dk_unpatchify_3d_from_bf16, dk_upsample2x_nearest_nhwc_bf16,
+    dk_wan_avg_down_3d_bf16, dk_wan_causal_im2col_3d_slice_bf16, dk_wan_dup_up_3d_bf16,
+    dk_wan_ncthw_to_nthwc_patchify_bf16, dk_wan_nthwc_unpatchify_to_ncthw, dk_wan_time_upsample2x_interleave_bf16,
+};
 
 // XPU control_window kernel re-exports follow this line.
 
