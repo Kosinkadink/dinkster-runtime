@@ -1,12 +1,13 @@
-//! Low-bit weight dequantization (FP8 E4M3, MXFP8, NVFP4, GGUF, INT8 ConvRot), activation
-//! quantizers, fused M = 1 GEMVs and embedding gathers.
+//! Low-bit weight dequantization (FP8 E4M3, MXFP8, NVFP4, GGUF, INT8 ConvRot, W4A8), activation
+//! and offline weight quantizers, the INT8 GEMM with its fused dequant epilogue, fused M = 1
+//! GEMVs and embedding gathers.
 //!
 //! The tile dequantizers expand rows `row_offset..row_offset + row_count` of a quantized
 //! weight into the BF16 / FP16 workspace that the HAL GEMM then reads, so checkpoints in these
 //! formats run on GPUs without native low-bit matrix units.
 
 use super::runtime::Arg;
-use super::{groups_for, program, run, run_1d, run_rows, BF16, F16};
+use super::{groups_for, program, run, run_1d, run_rows, BF16, F16, F32};
 use std::ffi::c_void;
 
 program!(QUANT, "quant.cl");
@@ -1070,47 +1071,386 @@ pub unsafe fn dk_int8_embedding_gather_bf16(
 }
 
 // ---------------------------------------------------------------------------------------------
+// MXFP8 and NVFP4 activation quantizers, offline weight quantizers and W4A8 ConvRot
+// ---------------------------------------------------------------------------------------------
+
+/// MXFP8 activation quantization: E4M3 elements `[m_rows, k_cols]` and one E8M0 scale per
+/// 32 columns, written in the cuBLASLt 128 x 4 swizzled tile layout. Rows past `m_rows` in the
+/// last 128-row tile are not written. `dtype_code` 2 BF16, 1 FP16, otherwise FP32; `act_mode`
+/// 1 applies GELU-tanh first.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn dk_mxfp8_quantize_act_swizzled(
+    x_in: *const c_void,
+    dtype_code: i32,
+    act_mode: i32,
+    q_fp8_out: *mut u8,
+    scale_swiz_out: *mut u8,
+    m_rows: i64,
+    k_cols: i64,
+    stream: *mut c_void,
+) {
+    if m_rows <= 0 || k_cols <= 0 || k_cols % 32 != 0 {
+        return;
+    }
+    let code = half_code(dtype_code).unwrap_or(F32);
+    let kb_count = k_cols >> 5;
+    let c_tiles = (kb_count + 3) >> 2;
+    run_1d(
+        stream,
+        &QUANT,
+        "mxfp8_quant_act_swizzled",
+        m_rows * c_tiles * 4,
+        &[
+            Arg::ptr(x_in),
+            Arg::I32(code),
+            Arg::I32(act_mode),
+            Arg::ptr_mut(q_fp8_out),
+            Arg::ptr_mut(scale_swiz_out),
+            Arg::I64(m_rows),
+            Arg::I64(k_cols),
+            Arg::I64(kb_count),
+            Arg::I64(c_tiles),
+        ],
+    );
+}
+
+/// NVFP4 activation quantization of `m_pad` rows (`act_mode`: 0 none, 1 GELU-tanh, 2 SwiGLU,
+/// 3 RMSNorm). Rows `m_real..m_pad` are zeroed. Only BF16 (2) and FP16 (1) inputs run.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn dk_nvfp4_quant_act(
+    x: *const c_void,
+    dtype_code: i32,
+    act_mode: i32,
+    rms_w: *const c_void,
+    rms_eps: f32,
+    pre_quant_scale: *const c_void,
+    smooth_scale: *const c_void,
+    x_act_out: *mut c_void,
+    q_fp4_out: *mut u8,
+    sfa_ue4m3_out: *mut u8,
+    act_scale2_out: *mut f32,
+    m_real: i64,
+    m_pad: i64,
+    k: i64,
+    stream: *mut c_void,
+) {
+    if m_pad <= 0 || k <= 0 {
+        return;
+    }
+    let Some(code) = half_code(dtype_code) else {
+        return;
+    };
+    run_rows(
+        stream,
+        &QUANT,
+        "nvfp4_quant_act",
+        m_pad,
+        &[
+            Arg::ptr(x),
+            Arg::I32(act_mode),
+            Arg::ptr(rms_w),
+            Arg::F32(rms_eps),
+            Arg::ptr(pre_quant_scale),
+            Arg::ptr(smooth_scale),
+            Arg::ptr_mut(x_act_out),
+            Arg::ptr_mut(q_fp4_out),
+            Arg::ptr_mut(sfa_ue4m3_out),
+            Arg::ptr_mut(act_scale2_out),
+            Arg::I64(m_real),
+            Arg::I64(k),
+            Arg::I32(code),
+        ],
+    );
+}
+
+/// Offline NVFP4 weight quantization: UE4M3 scale per 16 elements (row-major, unswizzled) and
+/// E2M1 bytes with the first element in the high nibble.
+pub unsafe fn dk_quantize_f32_to_nvfp4_hi_first(
+    w_f32: *const f32,
+    per_tensor_scale: f32,
+    q_hi_first_out: *mut u8,
+    scale_unsw_out: *mut u8,
+    n: i64,
+    k: i64,
+    stream: *mut c_void,
+) {
+    let total = n * (k >> 4);
+    run_1d(
+        stream,
+        &QUANT,
+        "nvfp4_quantize_hi_first",
+        total,
+        &[
+            Arg::ptr(w_f32),
+            Arg::F32(per_tensor_scale),
+            Arg::ptr_mut(q_hi_first_out),
+            Arg::ptr_mut(scale_unsw_out),
+            Arg::I64(k),
+            Arg::I64(total),
+        ],
+    );
+}
+
+/// Expands rows `row_offset..row_offset + row_count` of W4A8 weights into dense INT8
+/// `[row_count, k]`; the columns past the last multiple of 16 are not written.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn dk_w4a8_unpack_i8_tile(
+    w_q4: *const u8,
+    s_rel_e4m3: *const u8,
+    codebook16: *const f32,
+    out_i8_tile: *mut i8,
+    row_offset: i64,
+    row_count: i64,
+    k: i64,
+    group_size: i32,
+    stream: *mut c_void,
+) {
+    if row_count * (k >> 4) <= 0 {
+        return;
+    }
+    let total = row_count * ((k >> 4) << 4);
+    run_1d(
+        stream,
+        &QUANT,
+        "w4a8_unpack_i8_tile",
+        total,
+        &[
+            Arg::ptr(w_q4),
+            Arg::ptr(s_rel_e4m3),
+            Arg::ptr(codebook16),
+            Arg::ptr_mut(out_i8_tile),
+            Arg::I64(row_offset),
+            Arg::I64(k),
+            Arg::I32(group_size),
+            Arg::I64(total),
+        ],
+    );
+}
+
+/// M = 1 W4A8 GEMV against an INT8 activation with one FP32 scale, BF16 output.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn dk_w4a8_gemv_i8act_bf16(
+    q_act_i8: *const i8,
+    d_row_scale: *const f32,
+    w_q4: *const u8,
+    s_rel_e4m3: *const u8,
+    s_channel: *const f32,
+    codebook16: *const f32,
+    bias_bf16: *const c_void,
+    residual_bf16: *const c_void,
+    out_bf16: *mut c_void,
+    n: i32,
+    k: i32,
+    group_size: i32,
+    stream: *mut c_void,
+) {
+    if n <= 0 || k <= 0 {
+        return;
+    }
+    run_gemv(
+        stream,
+        "w4a8_gemv",
+        n as i64,
+        &[
+            Arg::ptr(q_act_i8),
+            Arg::ptr(d_row_scale),
+            Arg::ptr(w_q4),
+            Arg::ptr(s_rel_e4m3),
+            Arg::ptr(s_channel),
+            Arg::ptr(codebook16),
+            Arg::ptr(bias_bf16),
+            Arg::ptr(residual_bf16),
+            Arg::ptr_mut(out_bf16),
+            Arg::I32(n),
+            Arg::I32(k),
+            Arg::I32(group_size),
+        ],
+    );
+}
+
+/// Offline W4A8 ConvRot weight quantization: Hadamard-256 rotation into `w_rot_scratch`, then
+/// per 16 columns an E4M3 relative scale and 4-bit codebook indices, and an FP32 scale per row.
+/// The rotation needs `k % 256 == 0`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn dk_quantize_f32_to_w4a8_convrot256(
+    w_f32: *const f32,
+    codebook16: *const f32,
+    q_w4_out: *mut u8,
+    s_rel_e4m3_out: *mut u8,
+    s_channel_out: *mut f32,
+    w_rot_scratch: *mut f32,
+    n: i64,
+    k: i64,
+    stream: *mut c_void,
+) {
+    if n <= 0 || k <= 0 {
+        return;
+    }
+    assert!(
+        k % 256 == 0,
+        "dk_quantize_f32_to_w4a8_convrot256 needs K % 256 == 0, got {k}"
+    );
+    run_rows(
+        stream,
+        &QUANT,
+        "w4a8_quantize",
+        n,
+        &[
+            Arg::ptr(w_f32),
+            Arg::ptr(codebook16),
+            Arg::ptr_mut(q_w4_out),
+            Arg::ptr_mut(s_rel_e4m3_out),
+            Arg::ptr_mut(s_channel_out),
+            Arg::ptr_mut(w_rot_scratch),
+            Arg::I64(k),
+        ],
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// INT8 GEMM with the fused dequant epilogue
+// ---------------------------------------------------------------------------------------------
+
+/// The INT8 GEMM needs no workspace, so the pointer is not kept.
+pub unsafe fn dk_set_cutlass_workspace(_ptr: *mut c_void, _cap: usize) {}
+
+/// Launches `int8_gemm_dequant` from `program` when the shape is one the CUDA launcher's tile
+/// configurations accept: K a multiple of 8 and N a multiple of the 16-byte output vector
+/// (8 BF16 / FP16 or 4 FP32 elements). Returns false otherwise.
+#[allow(clippy::too_many_arguments)]
+unsafe fn int8_gemm_dequant(
+    program: &'static super::runtime::Program,
+    a: *const c_void,
+    b: *const c_void,
+    xs: *const c_void,
+    ws: *const c_void,
+    bias: *const c_void,
+    rscale: *const c_void,
+    resid: *const c_void,
+    d: *mut c_void,
+    m: i64,
+    n: i64,
+    k: i64,
+    out_dtype_code: i32,
+    stream: *mut c_void,
+) -> bool {
+    let align_c = match out_dtype_code {
+        0 => 4,
+        1 | 2 => 8,
+        _ => return false,
+    };
+    let fits = |v: i64| v > 0 && v <= i32::MAX as i64;
+    if !fits(m) || !fits(n) || !fits(k) || k % 8 != 0 || n % align_c != 0 {
+        return false;
+    }
+    run(
+        stream,
+        program,
+        "int8_gemm_dequant",
+        [groups_for(n, 64), groups_for(m, 32), 1],
+        [64, 1, 1],
+        &[
+            Arg::Ptr(a),
+            Arg::Ptr(b),
+            Arg::Ptr(xs),
+            Arg::Ptr(ws),
+            Arg::Ptr(bias),
+            Arg::Ptr(rscale),
+            Arg::Ptr(resid),
+            Arg::ptr_mut(d),
+            Arg::I32(m as i32),
+            Arg::I32(n as i32),
+            Arg::I32(k as i32),
+            Arg::I32(out_dtype_code),
+        ],
+    );
+    true
+}
+
+/// `D[M, N] = T(A_i8[M, K] . B_i8[N, K]^T * xs[M] * ws[N] + bias[N])`, bias in the output dtype
+/// (`out_dtype_code` 0 f32, 1 f16, 2 bf16) and optional.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn launch_cutlass_int8_dequant(
+    a: *const c_void,
+    b: *const c_void,
+    xs: *const c_void,
+    ws: *const c_void,
+    bias: *const c_void,
+    d: *mut c_void,
+    m: i64,
+    n: i64,
+    k: i64,
+    out_dtype_code: i32,
+    stream: *mut c_void,
+) -> bool {
+    if m == 0 || n == 0 || k == 0 {
+        return true;
+    }
+    let null = std::ptr::null();
+    int8_gemm_dequant(
+        &QUANT,
+        a,
+        b,
+        xs,
+        ws,
+        bias,
+        null,
+        null,
+        d,
+        m,
+        n,
+        k,
+        out_dtype_code,
+        stream,
+    )
+}
+
+/// `D = T(resid + rscale[N] * T(A . B^T * xs * ws + bias))`; `D` may alias `resid`. Declines
+/// K == 0 and a missing `rscale` or `resid`, so the caller's own residual path runs.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn launch_cutlass_int8_dequant_residual(
+    a: *const c_void,
+    b: *const c_void,
+    xs: *const c_void,
+    ws: *const c_void,
+    bias: *const c_void,
+    rscale: *const c_void,
+    resid: *const c_void,
+    d: *mut c_void,
+    m: i64,
+    n: i64,
+    k: i64,
+    out_dtype_code: i32,
+    stream: *mut c_void,
+) -> bool {
+    if m == 0 || n == 0 {
+        return true;
+    }
+    if k == 0 || rscale.is_null() || resid.is_null() {
+        return false;
+    }
+    int8_gemm_dequant(
+        &QUANT,
+        a,
+        b,
+        xs,
+        ws,
+        bias,
+        rscale,
+        resid,
+        d,
+        m,
+        n,
+        k,
+        out_dtype_code,
+        stream,
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
 // Hardware-specific GEMMs without an Intel matrix-engine kernel: they report "not run" and the
 // callers take their fallback paths.
 // ---------------------------------------------------------------------------------------------
-
-/// `false` makes the caller run the HAL INT8 GEMM plus `dk_int8_dequant_epilogue_*`.
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn launch_cutlass_int8_dequant(
-    _a: *const c_void,
-    _b: *const c_void,
-    _xs: *const c_void,
-    _ws: *const c_void,
-    _bias: *const c_void,
-    _d: *mut c_void,
-    _m: i64,
-    _n: i64,
-    _k: i64,
-    _out_dtype_code: i32,
-    _stream: *mut c_void,
-) -> bool {
-    false
-}
-
-/// `false` makes the caller run the HAL INT8 GEMM plus `dk_int8_dequant_epilogue_*`.
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn launch_cutlass_int8_dequant_residual(
-    _a: *const c_void,
-    _b: *const c_void,
-    _xs: *const c_void,
-    _ws: *const c_void,
-    _bias: *const c_void,
-    _rscale: *const c_void,
-    _resid: *const c_void,
-    _d: *mut c_void,
-    _m: i64,
-    _n: i64,
-    _k: i64,
-    _out_dtype_code: i32,
-    _stream: *mut c_void,
-) -> bool {
-    false
-}
 
 /// `false` makes the caller dequantize NVFP4 tiles into the workspace and run the HAL GEMM.
 #[allow(clippy::too_many_arguments)]
@@ -1131,6 +1471,31 @@ pub unsafe fn dk_nvfp4_gemm(
     _m_pad: i64,
     _n: i64,
     _k: i64,
+    _epilogue_mode: i32,
+    _stream: *mut c_void,
+) -> bool {
+    false
+}
+
+/// `false` makes the caller unpack the weights to INT8 and run `launch_cutlass_int8_dequant`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn dk_w4a8_mma_gemm(
+    _a_i8: *const i8,
+    _row_scales: *const f32,
+    _b_q4: *const u8,
+    _s_rel_e4m3: *const u8,
+    _s_channel: *const f32,
+    _codebook16: *const f32,
+    _bias_f32: *const f32,
+    _residual: *const c_void,
+    _gate_or_scale: *const f32,
+    _seg_ids: *const i32,
+    _out: *mut c_void,
+    _dtype_code: i32,
+    _m: i64,
+    _n: i64,
+    _k: i64,
+    _group_size: i32,
     _epilogue_mode: i32,
     _stream: *mut c_void,
 ) -> bool {
@@ -2969,7 +3334,7 @@ mod tests {
     }
 
     #[test]
-    fn test_xpu_quant_matrix_engine_gemms_decline() {
+    fn test_xpu_quant_lowbit_matrix_engine_gemms_decline() {
         let Some(_gpu) = Gpu::open() else { return };
         let (p, m) = (std::ptr::null::<c_void>(), std::ptr::null_mut::<c_void>());
         let (b, f, i) = (
@@ -2977,17 +3342,938 @@ mod tests {
             std::ptr::null::<f32>(),
             std::ptr::null::<i32>(),
         );
+        let a = std::ptr::null::<i8>();
         unsafe {
-            assert!(!launch_cutlass_int8_dequant(
-                p, p, p, p, p, m, 64, 64, 64, 2, m
-            ));
-            assert!(!launch_cutlass_int8_dequant_residual(
-                p, p, p, p, p, p, p, m, 64, 64, 64, 2, m
+            assert!(!dk_w4a8_mma_gemm(
+                a, f, b, b, f, f, f, p, f, i, m, 2, 64, 64, 64, 16, 0, m
             ));
             assert!(!dk_nvfp4_gemm(
                 b, b, b, b, f, f, f, p, f, i, m, 2, 64, 64, 64, 64, 0, m
             ));
             assert!(!dk_nvfp4_w4a16_mma_gemm(p, b, b, f, f, m, 2, 64, 64, 64, m));
         }
+    }
+
+    /// E8M0 exponent byte of the smallest power of two >= `amax * (1 / 448)` (at least 2^-127,
+    /// stored as 0); 0 when the block is all zero.
+    fn e8m0_ref(amax: f32) -> u8 {
+        if !(amax > 0.0) {
+            return 0;
+        }
+        let need = (amax * (1.0f32 / 448.0)) as f64;
+        let mut e = -127i32;
+        while 2f64.powi(e) < need {
+            e += 1;
+        }
+        (e + 127).min(254) as u8
+    }
+
+    /// Byte offset of block scale (row `m`, 32-column block `kb`) in the cuBLASLt layout:
+    /// 128 x 4 tiles of 512 bytes, row-major over tiles, each stored as [32][4 row blocks][4].
+    fn swizzled(m: usize, kb: usize, c_tiles: usize) -> usize {
+        ((m / 128) * c_tiles + kb / 4) * 512 + (m % 32) * 16 + ((m % 128) / 32) * 4 + kb % 4
+    }
+
+    #[test]
+    fn test_xpu_quant_mxfp8_activation_quantizer_matches_reference() {
+        let Some(gpu) = Gpu::open() else { return };
+        let s = gpu.stream();
+
+        // BF16, FP16 and FP32 inputs without activation: 130 rows (two row tiles, the second
+        // partial) and 5 blocks per row (the second column tile partial).
+        let (m, k) = (130usize, 160usize);
+        let kb = k / 32;
+        let c_tiles = kb.div_ceil(4);
+        let mut x = signed(m * k, 21, 3.0);
+        for (i, v) in x.iter_mut().enumerate() {
+            let blk = i / 32;
+            match blk % 7 {
+                0 => *v = 0.0,
+                3 => *v *= 1e-37,
+                5 => *v *= 900.0,
+                _ => *v *= (blk % 11) as f32 * 0.5 + 0.01,
+            }
+        }
+        for code in [2, 1, 0] {
+            let xv: Vec<f32> = match code {
+                2 => x.iter().map(|&v| bf16r(v)).collect(),
+                1 => x.iter().map(|&v| f16r(v)).collect(),
+                _ => x.clone(),
+            };
+            let raw: Vec<u8> = xv
+                .iter()
+                .flat_map(|&v| match code {
+                    2 => bf16_bits(v).to_le_bytes().to_vec(),
+                    1 => f16_rne(v).to_le_bytes().to_vec(),
+                    _ => v.to_le_bytes().to_vec(),
+                })
+                .collect();
+            let dx = gpu.upload(&raw);
+            let q = gpu.upload(&vec![0xAAu8; m * k]);
+            let sc = gpu.upload(&vec![0xAAu8; 256 * c_tiles * 4]);
+            unsafe {
+                dk_mxfp8_quantize_act_swizzled(
+                    dx.ptr(),
+                    code,
+                    0,
+                    q.ptr_mut().cast(),
+                    sc.ptr_mut().cast(),
+                    m as i64,
+                    k as i64,
+                    s,
+                )
+            };
+            let (gq, gs) = (gpu.download(&q), gpu.download(&sc));
+            let mut written = vec![false; gs.len()];
+            for r in 0..m {
+                for b in 0..c_tiles * 4 {
+                    let at = swizzled(r, b, c_tiles);
+                    written[at] = true;
+                    if b >= kb {
+                        assert_eq!(gs[at], 0, "mxfp8 padded scale row {r} block {b}");
+                        continue;
+                    }
+                    let vals = &xv[r * k + b * 32..r * k + b * 32 + 32];
+                    let amax = vals.iter().fold(0f32, |a, v| a.max(v.abs()));
+                    let e = e8m0_ref(amax);
+                    assert_eq!(gs[at], e, "mxfp8 code {code} scale row {r} block {b}");
+                    let scale = 2f64.powi(e as i32 - 127);
+                    for (i, &v) in vals.iter().enumerate() {
+                        let want = if amax > 0.0 {
+                            e4m3_encode(v as f64 / scale)
+                        } else {
+                            0
+                        };
+                        let got = gq[r * k + b * 32 + i];
+                        assert_eq!(got, want, "mxfp8 code {code} row {r} col {}", b * 32 + i);
+                    }
+                }
+            }
+            for (i, &g) in gs.iter().enumerate() {
+                if !written[i] {
+                    assert_eq!(g, 0xAA, "mxfp8 scale byte {i} outside the rows was written");
+                }
+            }
+        }
+
+        // GELU-tanh fused: same scales from the activated block maxima, elements within E4M3
+        // rounding of the activated values.
+        let (m, k) = (33usize, 96usize);
+        let kb = k / 32;
+        let x = bf16_data(m * k, 22, 6.0);
+        let dx = up_bf16(&gpu, &x);
+        let q = gpu.alloc::<u8>(m * k);
+        let sc = gpu.upload(&vec![0u8; 256 * 4]);
+        unsafe {
+            dk_mxfp8_quantize_act_swizzled(
+                dx.ptr(),
+                2,
+                1,
+                q.ptr_mut().cast(),
+                sc.ptr_mut().cast(),
+                m as i64,
+                k as i64,
+                s,
+            )
+        };
+        let (gq, gs) = (gpu.download(&q), gpu.download(&sc));
+        for r in 0..m {
+            for b in 0..kb {
+                let vals: Vec<f32> = x[r * k + b * 32..r * k + b * 32 + 32]
+                    .iter()
+                    .map(|&v| gelu_tanh(v))
+                    .collect();
+                let amax = vals.iter().fold(0f32, |a, v| a.max(v.abs()));
+                let e = gs[swizzled(r, b, 1)];
+                assert_eq!(e, e8m0_ref(amax), "mxfp8 gelu scale row {r} block {b}");
+                let scale = 2f64.powi(e as i32 - 127);
+                for (i, &v) in vals.iter().enumerate() {
+                    let got = e4m3_val(gq[r * k + b * 32 + i]) * scale;
+                    close(
+                        got,
+                        v as f64,
+                        0.07,
+                        scale * 2f64.powi(-9),
+                        "mxfp8 gelu element",
+                    );
+                }
+            }
+        }
+
+        // K not a multiple of 32 writes nothing.
+        let q = gpu.upload(&vec![0x5Au8; 40]);
+        let sc = gpu.upload(&vec![0x5Au8; 512]);
+        unsafe {
+            dk_mxfp8_quantize_act_swizzled(
+                dx.ptr(),
+                2,
+                0,
+                q.ptr_mut().cast(),
+                sc.ptr_mut().cast(),
+                1,
+                40,
+                s,
+            )
+        };
+        assert!(gpu.download(&q).iter().all(|&b| b == 0x5A));
+        assert!(gpu.download(&sc).iter().all(|&b| b == 0x5A));
+    }
+
+    /// The INT8 GEMM program with the matrix-engine path compiled out.
+    static QUANT_NO_XMX: super::super::runtime::Program = super::super::runtime::Program {
+        name: "quant.cl without XMX",
+        source: concat!(
+            include_str!("common.cl"),
+            "\n#define DK_QUANT_NO_XMX 1\n",
+            include_str!("quant.cl")
+        ),
+        options: crate::xpu::CL_OPTIONS,
+    };
+
+    /// Output element of `code` (0 f32, 1 f16, 2 bf16) for a value, as f32.
+    fn round_out(v: f32, code: i32) -> f32 {
+        match code {
+            2 => bf16r(v),
+            1 => f16r(v),
+            _ => v,
+        }
+    }
+
+    fn up_out(gpu: &Gpu, v: &[f32], code: i32) -> DevBuf<u32> {
+        let words: Vec<u32> = match code {
+            0 => v.iter().map(|x| x.to_bits()).collect(),
+            _ => {
+                let h: Vec<u16> = v
+                    .iter()
+                    .map(|&x| if code == 2 { bf16_bits(x) } else { f16_rne(x) })
+                    .collect();
+                h.chunks(2)
+                    .map(|c| c[0] as u32 | (*c.get(1).unwrap_or(&0) as u32) << 16)
+                    .collect()
+            }
+        };
+        gpu.upload(&words)
+    }
+
+    fn down_out(gpu: &Gpu, buf: &DevBuf<u32>, len: usize, code: i32) -> Vec<f32> {
+        let words = gpu.download(buf);
+        (0..len)
+            .map(|i| match code {
+                0 => f32::from_bits(words[i]),
+                _ => {
+                    let h = (words[i / 2] >> (16 * (i % 2))) as u16;
+                    if code == 2 {
+                        bf16_val(h)
+                    } else {
+                        f16_val(h)
+                    }
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_xpu_quant_int8_gemm_dequant_matches_integer_reference() {
+        let Some(gpu) = Gpu::open() else { return };
+        let s = gpu.stream();
+        let ints = |len: usize, seed: u32| -> Vec<i8> {
+            bytes(len, seed)
+                .into_iter()
+                .enumerate()
+                .map(|(i, b)| match i % 29 {
+                    0 => -128,
+                    1 => 127,
+                    _ => b as i8,
+                })
+                .collect()
+        };
+        // (M, N, K, out code, bias, residual): partial row, column and K tiles, every output
+        // dtype, in-place residual, and a K whose products overflow the f32 integer range.
+        let cases = [
+            (45usize, 72usize, 264usize, 2, true, false),
+            (45, 72, 264, 2, false, true),
+            (33, 24, 40, 1, true, false),
+            (33, 24, 40, 1, true, true),
+            (5, 12, 8, 0, true, false),
+            (70, 64, 96, 0, false, true),
+            (1, 8, 32, 2, true, false),
+            (7, 16, 1056, 2, false, false),
+        ];
+        for (ci, &(m, n, k, code, with_bias, with_resid)) in cases.iter().enumerate() {
+            let seed = ci as u32 * 10;
+            let (mut a, mut b) = (ints(m * k, seed + 1), ints(n * k, seed + 2));
+            if k == 1056 {
+                a.iter_mut().for_each(|v| *v = -128);
+                b.iter_mut().for_each(|v| *v = -128);
+                a[3] = 127;
+            }
+            let xs: Vec<f32> = signed(m, seed + 3, 0.02)
+                .iter()
+                .map(|v| v + 0.021)
+                .collect();
+            let ws: Vec<f32> = signed(n, seed + 4, 0.01)
+                .iter()
+                .map(|v| v + 0.011)
+                .collect();
+            let bias: Vec<f32> = signed(n, seed + 5, 4.0)
+                .iter()
+                .map(|&v| round_out(v, code))
+                .collect();
+            let rscale: Vec<f32> = signed(n, seed + 6, 1.5)
+                .iter()
+                .map(|&v| round_out(v, code))
+                .collect();
+            let resid: Vec<f32> = signed(m * n, seed + 7, 8.0)
+                .iter()
+                .map(|&v| round_out(v, code))
+                .collect();
+            let mut want = vec![0f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let acc: i32 = (0..k)
+                        .map(|i| a[r * k + i] as i32 * b[c * k + i] as i32)
+                        .sum();
+                    let bn = if with_bias { bias[c] } else { 0.0 };
+                    let mut v = (acc as f32 * xs[r]).mul_add(ws[c], bn);
+                    if with_resid {
+                        v = round_out(v, code).mul_add(rscale[c], resid[r * n + c]);
+                    }
+                    want[r * n + c] = round_out(v, code);
+                }
+            }
+            let (da, db) = (gpu.upload(&a), gpu.upload(&b));
+            let (dxs, dws) = (gpu.upload(&xs), gpu.upload(&ws));
+            let (dbias, drs) = (up_out(&gpu, &bias, code), up_out(&gpu, &rscale, code));
+            let bias_ptr = if with_bias {
+                dbias.ptr()
+            } else {
+                std::ptr::null()
+            };
+            for (pi, program) in [&QUANT, &QUANT_NO_XMX].into_iter().enumerate() {
+                let d = up_out(&gpu, &resid, code);
+                let ran = unsafe {
+                    if with_resid {
+                        int8_gemm_dequant(
+                            program,
+                            da.ptr(),
+                            db.ptr(),
+                            dxs.ptr(),
+                            dws.ptr(),
+                            bias_ptr,
+                            drs.ptr(),
+                            d.ptr(),
+                            d.ptr_mut(),
+                            m as i64,
+                            n as i64,
+                            k as i64,
+                            code,
+                            s,
+                        )
+                    } else {
+                        int8_gemm_dequant(
+                            program,
+                            da.ptr(),
+                            db.ptr(),
+                            dxs.ptr(),
+                            dws.ptr(),
+                            bias_ptr,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            d.ptr_mut(),
+                            m as i64,
+                            n as i64,
+                            k as i64,
+                            code,
+                            s,
+                        )
+                    }
+                };
+                assert!(ran, "int8 gemm case {ci} declined");
+                let got = down_out(&gpu, &d, m * n, code);
+                for i in 0..m * n {
+                    assert_eq!(
+                        got[i].to_bits(),
+                        want[i].to_bits(),
+                        "int8 gemm case {ci} program {pi} at ({}, {}): got {}, want {}",
+                        i / n,
+                        i % n,
+                        got[i],
+                        want[i]
+                    );
+                }
+            }
+        }
+
+        // The public entry points run the same kernel and keep the CUDA launcher's declines.
+        let (m, n, k) = (9usize, 16usize, 48usize);
+        let (a, b) = (ints(m * k, 91), ints(n * k, 92));
+        let (da, db) = (gpu.upload(&a), gpu.upload(&b));
+        let (dxs, dws) = (gpu.upload(&vec![0.5f32; m]), gpu.upload(&vec![0.25f32; n]));
+        let ones = up_out(&gpu, &vec![1.0f32; n], 2);
+        let d = up_out(&gpu, &vec![2.0f32; m * n], 2);
+        let p0 = std::ptr::null::<c_void>();
+        let (mm, nn, kk) = (m as i64, n as i64, k as i64);
+        unsafe {
+            dk_set_cutlass_workspace(std::ptr::null_mut(), 0);
+            assert!(launch_cutlass_int8_dequant(
+                da.ptr(),
+                db.ptr(),
+                dxs.ptr(),
+                dws.ptr(),
+                p0,
+                d.ptr_mut(),
+                mm,
+                nn,
+                kk,
+                2,
+                s
+            ));
+            let got = down_out(&gpu, &d, m * n, 2);
+            for r in 0..m {
+                for c in 0..n {
+                    let acc: i32 = (0..k)
+                        .map(|i| a[r * k + i] as i32 * b[c * k + i] as i32)
+                        .sum();
+                    assert_eq!(
+                        got[r * n + c],
+                        bf16r(acc as f32 * 0.125),
+                        "public int8 gemm"
+                    );
+                }
+            }
+            assert!(launch_cutlass_int8_dequant_residual(
+                da.ptr(),
+                db.ptr(),
+                dxs.ptr(),
+                dws.ptr(),
+                p0,
+                ones.ptr(),
+                d.ptr(),
+                d.ptr_mut(),
+                mm,
+                nn,
+                kk,
+                2,
+                s
+            ));
+            let got2 = down_out(&gpu, &d, m * n, 2);
+            for i in 0..m * n {
+                assert_eq!(got2[i], bf16r(got[i] + got[i]), "public residual int8 gemm");
+            }
+
+            let dm = d.ptr_mut();
+            let (a, b, x, w) = (da.ptr(), db.ptr(), dxs.ptr(), dws.ptr());
+            // Empty problems succeed without launching; null buffers prove nothing is read.
+            assert!(launch_cutlass_int8_dequant(
+                p0, p0, p0, p0, p0, dm, 0, 16, 32, 2, s
+            ));
+            assert!(launch_cutlass_int8_dequant(
+                p0, p0, p0, p0, p0, dm, 8, 16, 0, 2, s
+            ));
+            assert!(launch_cutlass_int8_dequant_residual(
+                p0, p0, p0, p0, p0, p0, p0, dm, 8, 0, 32, 2, s
+            ));
+            // K % 8, the 16-byte output vector, and the dtype code decline.
+            assert!(!launch_cutlass_int8_dequant(
+                a, b, x, w, p0, dm, 4, 16, 36, 2, s
+            ));
+            assert!(!launch_cutlass_int8_dequant(
+                a, b, x, w, p0, dm, 4, 12, 32, 2, s
+            ));
+            assert!(!launch_cutlass_int8_dequant(
+                a, b, x, w, p0, dm, 4, 12, 32, 1, s
+            ));
+            assert!(!launch_cutlass_int8_dequant(
+                a, b, x, w, p0, dm, 4, 6, 32, 0, s
+            ));
+            assert!(!launch_cutlass_int8_dequant(
+                a, b, x, w, p0, dm, 4, 16, 32, 3, s
+            ));
+            // The residual form declines K == 0 and a missing rscale or residual.
+            let r = ones.ptr();
+            assert!(!launch_cutlass_int8_dequant_residual(
+                a,
+                b,
+                x,
+                w,
+                p0,
+                r,
+                d.ptr(),
+                dm,
+                4,
+                16,
+                0,
+                2,
+                s
+            ));
+            assert!(!launch_cutlass_int8_dequant_residual(
+                a,
+                b,
+                x,
+                w,
+                p0,
+                p0,
+                d.ptr(),
+                dm,
+                4,
+                16,
+                32,
+                2,
+                s
+            ));
+            assert!(!launch_cutlass_int8_dequant_residual(
+                a, b, x, w, p0, r, p0, dm, 4, 16, 32, 2, s
+            ));
+            assert_eq!(
+                down_out(&gpu, &d, m * n, 2),
+                got2,
+                "declined calls write nothing"
+            );
+        }
+    }
+
+    /// 16 sorted codebook levels (a Lloyd-Max shaped table).
+    const W4A8_LUT: [f32; 16] = [
+        -1.0, -0.6962, -0.5251, -0.3949, -0.2844, -0.1848, -0.0911, 0.0, 0.0796, 0.1609, 0.2461,
+        0.3379, 0.4407, 0.5626, 0.7230, 1.0,
+    ];
+
+    /// INT8 weight of a W4A8 code: codebook value times the E4M3 relative scale, rounded to
+    /// nearest even and saturated to [-128, 127], NaN giving 0.
+    fn w4a8_i8_ref(code: u8, s_rel: u8) -> i8 {
+        let v = W4A8_LUT[code as usize] * e4m3_val(s_rel) as f32;
+        if v.is_nan() {
+            0
+        } else {
+            v.round_ties_even().clamp(-128.0, 127.0) as i8
+        }
+    }
+
+    fn w4a8_weights(n: usize, k: usize, group: usize, seed: u32) -> (Vec<u8>, Vec<u8>) {
+        let q = bytes(n * k / 2, seed);
+        let s_rel: Vec<u8> = bytes(n * (k / group), seed + 1)
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| {
+                if i == n * (k / group) / 2 {
+                    0x7f
+                } else {
+                    b & 0x7f
+                }
+            })
+            .collect();
+        (q, s_rel)
+    }
+
+    fn w4a8_dense(q: &[u8], s_rel: &[u8], n: usize, k: usize, group: usize) -> Vec<i8> {
+        (0..n * k)
+            .map(|i| {
+                let (r, c) = (i / k, i % k);
+                let b = q[r * k / 2 + c / 2];
+                let code = if c % 2 == 0 { b & 15 } else { b >> 4 };
+                w4a8_i8_ref(code, s_rel[r * (k / group) + c / group])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_xpu_quant_w4a8_unpack_gemv_and_quantizer_match_reference() {
+        let Some(gpu) = Gpu::open() else { return };
+        let s = gpu.stream();
+        let lut = gpu.upload(&W4A8_LUT);
+
+        // Unpack rows 2..5; K = 72 leaves the last 8 columns unwritten.
+        for (k, group) in [(72usize, 24usize), (96, 16), (96, 32)] {
+            let n = 6;
+            let (q, s_rel) = w4a8_weights(n, k, group, k as u32 + group as u32);
+            let dense = w4a8_dense(&q, &s_rel, n, k, group);
+            let (dq, ds) = (gpu.upload(&q), gpu.upload(&s_rel));
+            let out = gpu.upload(&vec![0x55u8; 3 * k]);
+            unsafe {
+                dk_w4a8_unpack_i8_tile(
+                    dq.ptr().cast(),
+                    ds.ptr().cast(),
+                    lut.ptr().cast(),
+                    out.ptr_mut().cast(),
+                    2,
+                    3,
+                    k as i64,
+                    group as i32,
+                    s,
+                )
+            };
+            let got = gpu.download(&out);
+            for r in 0..3 {
+                for c in 0..k {
+                    let want = if c < k / 16 * 16 {
+                        dense[(r + 2) * k + c] as u8
+                    } else {
+                        0x55
+                    };
+                    assert_eq!(
+                        got[r * k + c],
+                        want,
+                        "w4a8 unpack k {k} group {group} ({r}, {c})"
+                    );
+                }
+            }
+        }
+
+        // GEMV with bias and residual over both group paths.
+        for (k, group, with_res) in [(96usize, 16usize, true), (72, 24, false), (128, 32, true)] {
+            let n = 37;
+            let (q, s_rel) = w4a8_weights(n, k, group, 40 + k as u32);
+            let dense = w4a8_dense(&q, &s_rel, n, k, group);
+            let act: Vec<i8> = bytes(k, 41).into_iter().map(|b| b as i8).collect();
+            let row_scale = 0.0123f32;
+            let s_chan: Vec<f32> = signed(n, 42, 0.01).iter().map(|v| v + 0.02).collect();
+            let bias = bf16_data(n, 43, 2.0);
+            let res = bf16_data(n, 44, 4.0);
+            let (dq, ds, da) = (gpu.upload(&q), gpu.upload(&s_rel), gpu.upload(&act));
+            let (drs, dsc) = (gpu.upload(&[row_scale]), gpu.upload(&s_chan));
+            let (db, dr) = (up_bf16(&gpu, &bias), up_bf16(&gpu, &res));
+            let out = gpu.alloc::<u16>(n);
+            unsafe {
+                dk_w4a8_gemv_i8act_bf16(
+                    da.ptr().cast(),
+                    drs.ptr().cast(),
+                    dq.ptr().cast(),
+                    ds.ptr().cast(),
+                    dsc.ptr().cast(),
+                    lut.ptr().cast(),
+                    db.ptr(),
+                    if with_res { dr.ptr() } else { std::ptr::null() },
+                    out.ptr_mut(),
+                    n as i32,
+                    k as i32,
+                    group as i32,
+                    s,
+                )
+            };
+            let got = gpu.download(&out);
+            for r in 0..n {
+                let acc: i32 = (0..k)
+                    .map(|c| dense[r * k + c] as i32 * act[c] as i32)
+                    .sum();
+                let mut v = acc as f32 * row_scale * s_chan[r] + bias[r];
+                if with_res {
+                    v = res[r] + bf16r(v);
+                }
+                assert_eq!(got[r], bf16_bits(v), "w4a8 gemv k {k} row {r}");
+            }
+        }
+
+        // Quantizer: rotation by the normalized Hadamard-256, then codes that are the nearest
+        // points of the INT8 grid the unpacker reproduces.
+        let (n, k) = (3usize, 512usize);
+        let mut w = signed(n * k, 45, 0.05);
+        w[7] = 0.9;
+        w[k + 300] = -1.2;
+        let dw = gpu.upload(&w);
+        let (q, sr) = (gpu.alloc::<u8>(n * k / 2), gpu.alloc::<u8>(n * k / 16));
+        let (sch, rot) = (gpu.alloc::<f32>(n), gpu.alloc::<f32>(n * k));
+        unsafe {
+            dk_quantize_f32_to_w4a8_convrot256(
+                dw.ptr().cast(),
+                lut.ptr().cast(),
+                q.ptr_mut().cast(),
+                sr.ptr_mut().cast(),
+                sch.ptr_mut().cast(),
+                rot.ptr_mut().cast(),
+                n as i64,
+                k as i64,
+                s,
+            )
+        };
+        let (gq, gsr, gsch, grot) = (
+            gpu.download(&q),
+            gpu.download(&sr),
+            gpu.download(&sch),
+            gpu.download(&rot),
+        );
+        let want_rot = hadamard_groups(&w.iter().map(|&v| v as f64).collect::<Vec<_>>(), 4);
+        for i in 0..n * k {
+            close(grot[i] as f64, want_rot[i], 1e-5, 1e-6, "w4a8 rotation");
+        }
+        for r in 0..n {
+            // Row scale: largest |codebook * group scale| over two ALS passes, / 127.
+            let mut rmax = 0f32;
+            for blk in 0..k / 16 {
+                let gw = &grot[r * k + blk * 16..r * k + blk * 16 + 16];
+                let mut gs = gw.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-8);
+                let mut codes = [0usize; 16];
+                for _ in 0..2 {
+                    let (mut num, mut den) = (0f32, 0f32);
+                    for i in 0..16 {
+                        let nv = gw[i] / gs;
+                        codes[i] = (0..16)
+                            .min_by(|&x, &y| {
+                                (nv - W4A8_LUT[x])
+                                    .abs()
+                                    .total_cmp(&(nv - W4A8_LUT[y]).abs())
+                            })
+                            .unwrap();
+                        num = gw[i].mul_add(W4A8_LUT[codes[i]], num);
+                        den = W4A8_LUT[codes[i]].mul_add(W4A8_LUT[codes[i]], den);
+                    }
+                    gs = (num / den.max(1e-8)).max(1e-8);
+                }
+                for &c in &codes {
+                    rmax = rmax.max((W4A8_LUT[c] * gs).abs());
+                }
+            }
+            let s_chan = (rmax / 127.0).max(1e-8);
+            close(gsch[r] as f64, s_chan as f64, 1e-5, 0.0, "w4a8 row scale");
+            for blk in 0..k / 16 {
+                let code = gsr[r * k / 16 + blk];
+                assert!(code < 0x7f, "w4a8 relative scale is finite");
+                for i in 0..16 {
+                    let c = blk * 16 + i;
+                    let t = grot[r * k + c] as f64 / gsch[r] as f64;
+                    let b = gq[r * k / 2 + c / 2];
+                    let got = if c % 2 == 0 { b & 15 } else { b >> 4 };
+                    let err = |cc: u8| (t - w4a8_i8_ref(cc, code) as f64).abs();
+                    let best = (0u8..16).map(err).fold(f64::INFINITY, f64::min);
+                    assert!(err(got) <= best + 1e-4, "w4a8 code row {r} col {c}");
+                }
+            }
+        }
+        let bad = std::panic::catch_unwind(|| unsafe {
+            dk_quantize_f32_to_w4a8_convrot256(
+                dw.ptr().cast(),
+                lut.ptr().cast(),
+                q.ptr_mut().cast(),
+                sr.ptr_mut().cast(),
+                sch.ptr_mut().cast(),
+                rot.ptr_mut().cast(),
+                1,
+                272,
+                s,
+            )
+        });
+        assert!(bad.is_err(), "K % 256 != 0 is rejected");
+    }
+
+    /// Equal within 2 ulp: the row scale divides, and neither the device nor CUDA's fast-math
+    /// build divides with IEEE rounding.
+    #[track_caller]
+    fn assert_ulps(got: f32, want: f32, what: &str) {
+        let d = (got.to_bits() as i64 - want.to_bits() as i64).abs();
+        assert!(d <= 2, "{what}: got {got}, want {want}");
+    }
+
+    /// NVFP4 reference block: UE4M3 scale of `bmax / 6 / s2`, then E2M1 of each value over the
+    /// decoded scale, packed low nibble first.
+    fn nvfp4_block_ref(v: &[f32], s2: f32) -> (u8, [u8; 8]) {
+        let bmax = v.iter().fold(0f32, |a, x| a.max(x.abs()));
+        let raw = (bmax * (1.0f32 / 6.0)) * (1.0 / s2);
+        let bs = if raw > 0.0 {
+            e4m3_encode(raw.min(448.0) as f64)
+        } else {
+            0
+        };
+        let q_bs = e4m3_val(bs) as f32 * s2;
+        let inv = if q_bs > 0.0 { 1.0 / q_bs } else { 0.0 };
+        let mut packed = [0u8; 8];
+        for j in 0..8 {
+            let a0 = (v[2 * j] * inv).clamp(-6.0, 6.0);
+            let a1 = (v[2 * j + 1] * inv).clamp(-6.0, 6.0);
+            packed[j] = e2m1_encode(a0 as f64) | (e2m1_encode(a1 as f64) << 4);
+        }
+        (bs, packed)
+    }
+
+    #[test]
+    fn test_xpu_quant_nvfp4_quantizers_match_reference() {
+        let Some(gpu) = Gpu::open() else { return };
+        let s = gpu.stream();
+
+        // BF16, no activation, pre-quant scale and power-of-two smooth scale (one zero), with
+        // padding rows 3..5 zeroed.
+        let (m_real, m_pad, k) = (3usize, 5usize, 80usize);
+        let x = bf16_data(m_real * k, 51, 5.0);
+        let pqs = bf16_data(k, 52, 2.0);
+        let sm: Vec<f32> = (0..k)
+            .map(|c| {
+                if c == 17 {
+                    0.0
+                } else {
+                    2f32.powi(c as i32 % 5 - 2)
+                }
+            })
+            .collect();
+        let (dx, dp, dsm) = (up_bf16(&gpu, &x), up_bf16(&gpu, &pqs), up_bf16(&gpu, &sm));
+        let xa = gpu.alloc::<u16>(m_real * k);
+        let q = gpu.upload(&vec![0xAAu8; m_pad * k / 2]);
+        let sfa = gpu.upload(&vec![0xAAu8; m_pad * k / 16]);
+        let s2 = gpu.upload(&vec![7.0f32; m_pad]);
+        let p0 = std::ptr::null::<c_void>();
+        unsafe {
+            dk_nvfp4_quant_act(
+                dx.ptr(),
+                2,
+                0,
+                p0,
+                1e-6,
+                dp.ptr(),
+                dsm.ptr(),
+                xa.ptr_mut(),
+                q.ptr_mut().cast(),
+                sfa.ptr_mut().cast(),
+                s2.ptr_mut().cast(),
+                m_real as i64,
+                m_pad as i64,
+                k as i64,
+                s,
+            )
+        };
+        let (gxa, gq, gsfa, gs2) = (
+            gpu.download(&xa),
+            gpu.download(&q),
+            gpu.download(&sfa),
+            gpu.download(&s2),
+        );
+        for r in 0..m_pad {
+            if r >= m_real {
+                assert!(gq[r * k / 2..(r + 1) * k / 2].iter().all(|&b| b == 0));
+                assert!(gsfa[r * k / 16..(r + 1) * k / 16].iter().all(|&b| b == 0));
+                assert_eq!(gs2[r], 0.0);
+                continue;
+            }
+            let raw: Vec<f32> = (0..k).map(|c| x[r * k + c] * pqs[c]).collect();
+            let v: Vec<f32> = (0..k)
+                .map(|c| if sm[c] == 0.0 { 0.0 } else { raw[c] / sm[c] })
+                .collect();
+            for c in 0..k {
+                assert_eq!(
+                    gxa[r * k + c],
+                    bf16_bits(raw[c]),
+                    "nvfp4 x_act row {r} col {c}"
+                );
+            }
+            let row_s2 = v.iter().fold(0f32, |a, x| a.max(x.abs())) / (448.0 * 6.0);
+            assert_ulps(gs2[r], row_s2, "nvfp4 row scale");
+            for blk in 0..k / 16 {
+                let (bs, packed) = nvfp4_block_ref(&v[blk * 16..blk * 16 + 16], gs2[r]);
+                assert_eq!(gsfa[r * k / 16 + blk], bs, "nvfp4 block scale ({r}, {blk})");
+                assert_eq!(
+                    &gq[r * k / 2 + blk * 8..r * k / 2 + blk * 8 + 8],
+                    &packed,
+                    "nvfp4 codes ({r}, {blk})"
+                );
+            }
+        }
+
+        // FP16 SwiGLU rows (input [m, 2k]) with no x_act_out; an all-zero row takes the 1e-12
+        // row scale. Codes are checked against the GPU's own activation from a second launch
+        // that writes it, and the blocks against the row scale the GPU wrote.
+        let (m, k) = (3usize, 48usize);
+        let mut x: Vec<f32> = signed(m * 2 * k, 53, 3.0).into_iter().map(f16r).collect();
+        x[2 * 2 * k..].iter_mut().for_each(|v| *v = 0.0);
+        let dx = gpu.upload(&x.iter().map(|&v| f16_rne(v)).collect::<Vec<_>>());
+        let xa = gpu.alloc::<u16>(m * k);
+        let (q, sfa, s2) = (
+            gpu.alloc::<u8>(m * k / 2),
+            gpu.alloc::<u8>(m * k / 16),
+            gpu.alloc::<f32>(m),
+        );
+        let mut runs = Vec::new();
+        for out in [std::ptr::null_mut(), xa.ptr_mut()] {
+            unsafe {
+                dk_nvfp4_quant_act(
+                    dx.ptr(),
+                    1,
+                    2,
+                    p0,
+                    1e-6,
+                    p0,
+                    p0,
+                    out,
+                    q.ptr_mut().cast(),
+                    sfa.ptr_mut().cast(),
+                    s2.ptr_mut().cast(),
+                    m as i64,
+                    m as i64,
+                    k as i64,
+                    s,
+                )
+            };
+            runs.push((gpu.download(&q), gpu.download(&sfa), gpu.download(&s2)));
+        }
+        assert_eq!(
+            runs[0], runs[1],
+            "x_act_out does not change the quantization"
+        );
+        let (gq, gsfa, gs2) = &runs[0];
+        let act: Vec<f32> = gpu.download(&xa).into_iter().map(f16_val).collect();
+        for r in 0..m {
+            for c in 0..k {
+                let (g, u) = (x[r * 2 * k + c], x[r * 2 * k + k + c]);
+                let want = f16r(f16r(silu(g)) * u);
+                close(
+                    act[r * k + c] as f64,
+                    want as f64,
+                    2e-3,
+                    1e-6,
+                    "nvfp4 swiglu act",
+                );
+            }
+            let v = &act[r * k..(r + 1) * k];
+            let mx = v.iter().fold(0f32, |a, x| a.max(x.abs())) / (448.0 * 6.0);
+            let row_s2 = if mx > 0.0 { mx } else { 1e-12 };
+            assert_ulps(gs2[r], row_s2, "nvfp4 swiglu row scale");
+            for blk in 0..k / 16 {
+                let (bs, packed) = nvfp4_block_ref(&v[blk * 16..blk * 16 + 16], gs2[r]);
+                assert_eq!(
+                    gsfa[r * k / 16 + blk],
+                    bs,
+                    "nvfp4 swiglu scale ({r}, {blk})"
+                );
+                assert_eq!(&gq[r * k / 2 + blk * 8..r * k / 2 + blk * 8 + 8], &packed);
+            }
+        }
+
+        // Offline weight quantizer: first element in the high nibble; a zero block, a block
+        // whose scale saturates at 448, and a block with scale 4 holding the E2M1 ties exactly.
+        let (n, k) = (3usize, 48usize);
+        let pts = 2f32.powi(-7);
+        let mut w = signed(n * k, 54, 10.0);
+        w[16..32].iter_mut().for_each(|v| *v = 0.0);
+        w[k..k + 16].iter_mut().for_each(|v| *v *= 9.0);
+        let ties = [
+            0.25f32, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, -0.25, -2.5, 6.0, 0.0, 1.0, 2.0, 3.0, 4.0,
+            4.5,
+        ];
+        for (i, &t) in ties.iter().enumerate() {
+            w[2 * k + i] = t * 4.0 * pts;
+        }
+        let dw = gpu.upload(&w);
+        let (q, sc) = (gpu.alloc::<u8>(n * k / 2), gpu.alloc::<u8>(n * k / 16));
+        unsafe {
+            dk_quantize_f32_to_nvfp4_hi_first(
+                dw.ptr().cast(),
+                pts,
+                q.ptr_mut().cast(),
+                sc.ptr_mut().cast(),
+                n as i64,
+                k as i64,
+                s,
+            )
+        };
+        let (gq, gsc) = (gpu.download(&q), gpu.download(&sc));
+        for idx in 0..n * k / 16 {
+            let blk = &w[idx * 16..idx * 16 + 16];
+            let (bs, lo) = nvfp4_block_ref(blk, pts);
+            assert_eq!(gsc[idx], bs, "nvfp4 weight scale {idx}");
+            for j in 0..8 {
+                assert_eq!(
+                    gq[idx * 8 + j],
+                    lo[j].rotate_left(4),
+                    "nvfp4 weight byte {idx}.{j}"
+                );
+            }
+        }
+        assert_eq!(gsc[1], 0);
+        assert_eq!(gsc[k / 16], e4m3_encode(448.0));
     }
 }

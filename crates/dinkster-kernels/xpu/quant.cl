@@ -68,6 +68,7 @@ inline int hsum16(int16 v) {
 #define ROT_SEQ 1     // 0.5 * (((y0 + y1) + y2) + y3)                  (ordered H4 rows)
 #define ROT_UNNORM 2  // (((m0 + m1) + m2) + m3) - 2 m[3-d]             (shared-memory dequant)
 #define ROT_HALFSUB 3 // 0.5 * ((((m0 + m1) + m2) + m3) - 2 m[3-d])     (shared-memory quant)
+#define ROT_SEQ_UNNORM 4 // ((y0 + y1) + y2) + y3                       (W4A8 weight quantizer)
 
 inline void rot_stage(__local float* s, int tid, int stride, int variant) {
     int d = (tid / stride) & 3;
@@ -77,10 +78,11 @@ inline void rot_stage(__local float* s, int tid, int stride, int variant) {
     float r;
     if (variant == ROT_PAIR) {
         r = 0.5f * ((m[d] + m[d ^ 1]) + (m[d ^ 2] - m[d ^ 3]));
-    } else if (variant == ROT_SEQ) {
+    } else if (variant == ROT_SEQ || variant == ROT_SEQ_UNNORM) {
         float y[4];
         for (int i = 0; i < 4; ++i) y[i] = (i == 3 - d) ? -m[i] : m[i];
-        r = 0.5f * (((y[0] + y[1]) + y[2]) + y[3]);
+        r = ((y[0] + y[1]) + y[2]) + y[3];
+        if (variant == ROT_SEQ) r *= 0.5f;
     } else {
         float t = (((m[0] + m[1]) + m[2]) + m[3]) - 2.0f * m[3 - d];
         r = variant == ROT_UNNORM ? t : 0.5f * t;
@@ -96,6 +98,7 @@ inline void rot_stage(__local float* s, int tid, int stride, int variant) {
 #define RM_UNNORM256 3  // kernels.cu shared-memory dequant, group 256, then * 1/16
 #define RM_UNNORM64 4   // kernels.cu shared-memory dequant, group 64, then * 1/8
 #define RM_HALFSUB64 5  // kernels.cu shared-memory quantizers, group 64
+#define RM_SEQ_UNNORM256 6 // quant4.cu W4A8 quantizer: unnormalized ordered H4 stages, then * 1/16
 
 // Rotates the work-group's 256 values; every work-item must call it with the same mode.
 inline float rotate256(__local float* s, int tid, float v, int mode) {
@@ -123,6 +126,12 @@ inline float rotate256(__local float* s, int tid, float v, int mode) {
         rot_stage(s, tid, 4, ROT_UNNORM);
         rot_stage(s, tid, 16, ROT_UNNORM);
         return s[tid] * 0.125f;
+    } else if (mode == RM_SEQ_UNNORM256) {
+        rot_stage(s, tid, 1, ROT_SEQ_UNNORM);
+        rot_stage(s, tid, 4, ROT_SEQ_UNNORM);
+        rot_stage(s, tid, 16, ROT_SEQ_UNNORM);
+        rot_stage(s, tid, 64, ROT_SEQ_UNNORM);
+        return s[tid] * 0.0625f;
     } else {
         rot_stage(s, tid, 1, ROT_HALFSUB);
         rot_stage(s, tid, 4, ROT_HALFSUB);
@@ -843,4 +852,350 @@ __kernel void svd_up_add(const __global float* mid, const __global ushort* up, _
     float acc = 0.0f;
     for (int r = 0; r < R; ++r) acc = fma(mid[r], bf16_to_f32(ur[r]), acc);
     y[n] = f32_to_bf16(bf16_to_f32(y[n]) + acc);
+}
+
+// ---------------------------------------------------------------------------------------------
+// MXFP8 activation quantizer with cuBLASLt-swizzled E8M0 scales
+// ---------------------------------------------------------------------------------------------
+
+// One work-item per (row, 32-column block) of every 4-block scale tile; blocks past K only
+// write a zero scale, as the CUDA kernel zero-pads the packed 4-scale word. Scales are the
+// smallest power of two >= amax / 448 (at least 2^-127, encoded as 0), the elements E4M3 of
+// x / scale.
+__kernel void mxfp8_quant_act_swizzled(const __global void* x, int code, int act, __global uchar* q,
+                                       __global uchar* sc_swiz, long m_rows, long k, long kb_count,
+                                       long c_tiles) {
+    long idx = get_global_id(0);
+    if (idx >= m_rows * c_tiles * 4) return;
+    long m = idx / (c_tiles * 4);
+    long blk = idx - m * c_tiles * 4;
+    long ct = blk >> 2;
+    int c_in = (int)(blk & 3);
+    uchar e8m0 = 0;
+    if (blk < kb_count) {
+        float v[32];
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            float t = ld(x, m * k + blk * 32 + i, code);
+            if (act == 1) t = gelu_tanh_f(t);
+            v[i] = t;
+            amax = fmax(amax, fabs(t));
+        }
+        float inv_scale = 0.0f;
+        if (amax > 0.0f) {
+            float min_e8m0 = as_float(0x00400000u);
+            uint u = as_uint(fmax(amax * (1.0f / 448.0f), min_e8m0));
+            int exp_b = u <= 0x00400000u ? 0 : (int)((u + 0x007fffffu) >> 23);
+            exp_b = min(exp_b, 254);
+            e8m0 = (uchar)exp_b;
+            inv_scale = 1.0f / (exp_b == 0 ? min_e8m0 : as_float((uint)exp_b << 23));
+        }
+        for (int i = 0; i < 32; ++i) {
+            float qs = fmin(fmax(v[i] * inv_scale, -448.0f), 448.0f);
+            q[m * k + blk * 32 + i] = amax > 0.0f ? f32_to_e4m3_satfinite(qs) : 0;
+        }
+    }
+    long rem = m & 127;
+    long swiz = (((m >> 7) * c_tiles + ct) << 9) + ((rem & 31) << 4) + ((rem >> 5) << 2) + c_in;
+    sc_swiz[swiz] = e8m0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// INT8 x INT8 -> INT32 GEMM with the fused dequant epilogue
+// ---------------------------------------------------------------------------------------------
+
+// `C[8 rows x 16 columns] += A[8 x 32] * B[32 x 16]` for one 16-wide sub-group: work-item j holds
+// A[r][2j..2j+1] of each row r in `a`, column j of B (32 K-ordered bytes) in `b`, and receives
+// column j of C. Devices with 16-wide minimum sub-groups (those with 2D block IO) use the
+// matrix engine; others compute the same integers with sub-group broadcasts.
+#if defined(cl_intel_subgroup_matrix_multiply_accumulate) && defined(cl_intel_subgroup_2d_block_io) && \
+    !defined(DK_QUANT_NO_XMX)
+inline int8 mad_i8_k32(short8 a, int8 b, int8 acc) { return intel_sub_group_i8_i8_matrix_mad_k32(a, b, acc); }
+#else
+inline int8 mad_i8_k32(short8 a, int8 b, int8 acc) {
+    int ra[8];
+    vstore8(acc, 0, ra);
+    short sa[8];
+    vstore8(a, 0, sa);
+    int bw[8];
+    vstore8(b, 0, bw);
+    for (int j = 0; j < 16; ++j) {
+        char2 bj = as_char2((ushort)(bw[j >> 1] >> ((j & 1) * 16)));
+        for (int r = 0; r < 8; ++r) {
+            char2 aj = as_char2((short)sub_group_broadcast((int)sa[r], j));
+            ra[r] += (int)aj.x * (int)bj.x + (int)aj.y * (int)bj.y;
+        }
+    }
+    return vload8(0, ra);
+}
+#endif
+
+// D = T(acc * xs[m] * ws[n] + bias[n]) with the bias in the output dtype (0 when absent); the
+// residual form is D = T(resid[m, n] + rscale[n] * T(...)). A: [M, K] row-major, B: [N, K]
+// row-major, D: [M, N]. Each sub-group owns 32 rows x 16 columns; K % 8 == 0.
+__attribute__((reqd_work_group_size(64, 1, 1))) __attribute__((intel_reqd_sub_group_size(16)))
+__kernel void int8_gemm_dequant(const __global char* A, const __global char* B, const __global float* xs,
+                                const __global float* ws, const __global void* bias, const __global void* rscale,
+                                const __global void* resid, __global void* D, int M, int N, int K, int code) {
+    int lane = get_sub_group_local_id();
+    int n = (get_group_id(0) * 4 + get_sub_group_id()) * 16 + lane;
+    int m0 = get_group_id(1) * 32;
+    const __global char* brow = B + (long)min(n, N - 1) * K;
+    int8 acc[4];
+    for (int t = 0; t < 4; ++t) acc[t] = (int8)(0);
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        int8 b;
+        if (n < N && k0 + 32 <= K) {
+            b = (int8)(as_int4(vload16(0, brow + k0)), as_int4(vload16(0, brow + k0 + 16)));
+        } else {
+            char bb[32];
+            for (int i = 0; i < 32; ++i) bb[i] = (n < N && k0 + i < K) ? brow[k0 + i] : 0;
+            b = (int8)(as_int4(vload16(0, bb)), as_int4(vload16(0, bb + 16)));
+        }
+        int kk = k0 + 2 * lane;
+        for (int t = 0; t < 4; ++t) {
+            short sa[8];
+            for (int r = 0; r < 8; ++r) {
+                int row = m0 + t * 8 + r;
+                sa[r] = (row < M && kk < K) ? as_short(vload2(0, A + (long)row * K + kk)) : (short)0;
+            }
+            acc[t] = mad_i8_k32(vload8(0, sa), b, acc[t]);
+        }
+    }
+    if (n >= N) return;
+    float wsn = ws[n];
+    float bn = bias ? ld(bias, n, code) : 0.0f;
+    for (int t = 0; t < 4; ++t) {
+        int c[8];
+        vstore8(acc[t], 0, c);
+        for (int r = 0; r < 8; ++r) {
+            int row = m0 + t * 8 + r;
+            if (row >= M) break;
+            long o = (long)row * N + n;
+            float v = fma((float)c[r] * xs[row], wsn, bn);
+            if (rscale) v = fma(round_to(v, code), ld(rscale, n, code), ld(resid, o, code));
+            st(D, o, code, v);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// W4A8 ConvRot: 4-bit codebook weights with E4M3 group scales and FP32 row scales
+// ---------------------------------------------------------------------------------------------
+
+// INT8 weight: codebook[code] * s_rel rounded to nearest even and saturated (NaN -> 0).
+inline char w4a8_i8(float lut, uchar s_rel) { return convert_char_sat_rte(lut * fp8e4m3_to_f32(s_rel)); }
+
+__kernel void w4a8_unpack_i8_tile(const __global uchar* w_q4, const __global uchar* s_rel, const __global float* cb,
+                                  __global char* out, long row_offset, long k, int group, long total) {
+    long idx = get_global_id(0);
+    if (idx >= total) return;
+    long kc = (k >> 4) << 4;
+    long r = idx / kc;
+    long c = idx - r * kc;
+    long rg = row_offset + r;
+    uchar b = w_q4[rg * (k >> 1) + (c >> 1)];
+    out[r * k + c] = w4a8_i8(cb[(c & 1) ? (b >> 4) : (b & 15)], s_rel[rg * (k / group) + c / group]);
+}
+
+GEMV_ATTR __kernel void w4a8_gemv(const __global char* q_act, const __global float* row_scale, const __global uchar* w_q4,
+                                  const __global uchar* s_rel, const __global float* s_channel,
+                                  const __global float* cb, const __global ushort* bias,
+                                  const __global ushort* residual, __global ushort* out, int N, int K, int group) {
+    int n = get_group_id(0) * 16 + get_sub_group_id();
+    if (n >= N) return;
+    int lane = get_sub_group_local_id();
+    const __global uchar* wr = w_q4 + (long)n * (K >> 1);
+    const __global uchar* sr = s_rel + (long)n * (K / group);
+    int acc = 0;
+    for (int c2 = lane; c2 < (K >> 1); c2 += 16) {
+        int c = c2 << 1;
+        uchar b = wr[c2];
+        acc += (int)w4a8_i8(cb[b & 15], sr[c / group]) * (int)q_act[c];
+        acc += (int)w4a8_i8(cb[b >> 4], sr[(c + 1) / group]) * (int)q_act[c + 1];
+    }
+    acc = sub_group_reduce_add(acc);
+    if (lane == 0) gemv_store_rounded(out, n, (float)acc * *row_scale * s_channel[n], bias, residual);
+}
+
+// f32 -> UE4M3 block scale: non-positive and NaN give 0, larger values saturate at 448.
+inline uchar f32_to_ue4m3(float v) { return v > 0.0f ? f32_to_e4m3_satfinite(fmin(v, 448.0f)) : 0; }
+
+// Two alternating least-squares passes for one group's scale against the sorted codebook.
+inline float w4a8_als(const float* gw, const float* lut, uchar* codes) {
+    float gmax = 0.0f;
+    for (int i = 0; i < 16; ++i) gmax = fmax(gmax, fabs(gw[i]));
+    float gs = fmax(gmax, 1e-8f);
+    for (int als = 0; als < 2; ++als) {
+        float inv_gs = 1.0f / gs;
+        float num = 0.0f, den = 0.0f;
+        for (int i = 0; i < 16; ++i) {
+            float nv = gw[i] * inv_gs;
+            int best = 0;
+            float best_d = fabs(nv - lut[0]);
+            for (int c = 1; c < 16; ++c) {
+                float d = fabs(nv - lut[c]);
+                if (d < best_d) {
+                    best_d = d;
+                    best = c;
+                }
+            }
+            codes[i] = (uchar)best;
+            num = fma(gw[i], lut[best], num);
+            den = fma(lut[best], lut[best], den);
+        }
+        gs = fmax(num / fmax(den, 1e-8f), 1e-8f);
+    }
+    return gs;
+}
+
+// One group per row: Hadamard-256 rotation into `rot`, then per 16-element group an ALS scale,
+// a row scale from the largest reconstructed magnitude, and codes chosen against the INT8 grid
+// the unpacker reproduces. K % 256 == 0.
+ROW_ATTR __kernel void w4a8_quantize(const __global float* w, const __global float* cb, __global uchar* q_w4,
+                                     __global uchar* s_rel, __global float* s_channel, __global float* rot, long K) {
+    __local float s[256];
+    long row = get_group_id(0);
+    int tid = get_local_id(0);
+    float lut[16];
+    for (int i = 0; i < 16; ++i) lut[i] = cb[i];
+    const __global float* src = w + row * K;
+    __global float* rr = rot + row * K;
+    for (long g = 0; g < K; g += 256) rr[g + tid] = rotate256(s, tid, src[g + tid], RM_SEQ_UNNORM256);
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    long kb = K >> 4;
+    float gw[16];
+    uchar codes[16];
+    float local_max = 0.0f;
+    for (long blk = tid; blk < kb; blk += 256) {
+        for (int i = 0; i < 16; ++i) gw[i] = rr[blk * 16 + i];
+        float gs = w4a8_als(gw, lut, codes);
+        for (int i = 0; i < 16; ++i) local_max = fmax(local_max, fabs(lut[codes[i]] * gs));
+    }
+    float s_chan = fmax(wg_max(local_max) / 127.0f, 1e-8f);
+    if (tid == 0) s_channel[row] = s_chan;
+    float inv_s_chan = 1.0f / s_chan;
+    for (long blk = tid; blk < kb; blk += 256) {
+        for (int i = 0; i < 16; ++i) gw[i] = rr[blk * 16 + i];
+        float gs = w4a8_als(gw, lut, codes);
+        uchar sr = f32_to_ue4m3(gs * inv_s_chan);
+        s_rel[row * kb + blk] = sr;
+        float grid[16];
+        for (int c = 0; c < 16; ++c) grid[c] = (float)w4a8_i8(lut[c], sr);
+        for (int j = 0; j < 8; ++j) {
+            int cc[2];
+            for (int h = 0; h < 2; ++h) {
+                float t = gw[2 * j + h] * inv_s_chan;
+                int best = 0;
+                float best_d = fabs(t - grid[0]);
+                for (int c = 1; c < 16; ++c) {
+                    float d = fabs(t - grid[c]);
+                    if (d < best_d) {
+                        best_d = d;
+                        best = c;
+                    }
+                }
+                cc[h] = best;
+            }
+            q_w4[row * (K >> 1) + blk * 8 + j] = (uchar)(cc[0] | (cc[1] << 4));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// NVFP4 quantizers
+// ---------------------------------------------------------------------------------------------
+
+// f32 -> E2M1 nibble, round to nearest even (quant4.cu f32_to_e2m1_nibble).
+inline uchar f32_to_e2m1(float v) {
+    uchar sign = v < 0.0f ? 8 : 0;
+    float a = fabs(v);
+    uchar c = a <= 0.25f ? 0 : a < 0.75f ? 1 : a <= 1.25f ? 2 : a < 1.75f ? 3 : a <= 2.5f ? 4 : a < 3.5f ? 5 : a <= 5.0f ? 6 : 7;
+    return sign | c;
+}
+
+inline uchar pack_e2m1_lo_first(float v0, float v1) { return f32_to_e2m1(v0) | (f32_to_e2m1(v1) << 4); }
+
+// Activated (act: 0 none, 1 GELU-tanh, 2 SwiGLU, 3 RMSNorm), pre-quant-scaled value, before smoothing.
+inline float nvfp4_raw(const __global void* xr, long c, long K, int act, const __global void* rw, float rstd,
+                       const __global void* pqs, int code) {
+    float v = fq_act(xr, c, K, act, rw, rstd, code);
+    return pqs ? v * ld(pqs, c, code) : v;
+}
+
+inline float nvfp4_smooth(float v, const __global void* sm, long c, int code) {
+    if (!sm) return v;
+    float d = ld(sm, c, code);
+    return fabs(d) > 1e-12f ? v / d : 0.0f;
+}
+
+// One group per padded row: rows >= m_real are zeroed. Row scale = absmax / (448 * 6), UE4M3
+// scale per 16, E2M1 elements packed low nibble first.
+ROW_ATTR __kernel void nvfp4_quant_act(const __global void* x, int act, const __global void* rw, float eps,
+                                       const __global void* pqs, const __global void* sm, __global void* x_act_out,
+                                       __global uchar* q, __global uchar* sfa, __global float* s2_out, long m_real,
+                                       long K, int code) {
+    long row = get_group_id(0);
+    int tid = get_local_id(0);
+    long kh = K >> 1;
+    long kb = K >> 4;
+    if (row >= m_real) {
+        for (long i = tid; i < kh; i += 256) q[row * kh + i] = 0;
+        for (long i = tid; i < kb; i += 256) sfa[row * kb + i] = 0;
+        if (tid == 0) s2_out[row] = 0.0f;
+        return;
+    }
+    long elem = code == DK_F32 ? 4 : 2;
+    const __global uchar* xr = (const __global uchar*)x + row * (act == 2 ? 2 * K : K) * elem;
+    float rstd = fq_rstd(xr, K, act, eps, code);
+    float lmax = 0.0f;
+    for (long c = tid; c < K; c += 256) {
+        float raw = nvfp4_raw(xr, c, K, act, rw, rstd, pqs, code);
+        if (x_act_out) st(x_act_out, row * K + c, code, raw);
+        lmax = fmax(lmax, fabs(nvfp4_smooth(raw, sm, c, code)));
+    }
+    float s2 = wg_max(lmax) / (448.0f * 6.0f);
+    if (!(s2 > 0.0f)) s2 = 1e-12f;
+    if (tid == 0) s2_out[row] = s2;
+    float inv_s2 = 1.0f / s2;
+    for (long blk = tid; blk < kb; blk += 256) {
+        float v[16];
+        float bmax = 0.0f;
+        for (int i = 0; i < 16; ++i) {
+            long c = blk * 16 + i;
+            v[i] = nvfp4_smooth(nvfp4_raw(xr, c, K, act, rw, rstd, pqs, code), sm, c, code);
+            bmax = fmax(bmax, fabs(v[i]));
+        }
+        uchar bs = f32_to_ue4m3((bmax * (1.0f / 6.0f)) * inv_s2);
+        sfa[row * kb + blk] = bs;
+        float q_bs = fp8e4m3_to_f32(bs) * s2;
+        float inv = q_bs > 0.0f ? 1.0f / q_bs : 0.0f;
+        for (int j = 0; j < 8; ++j) {
+            q[row * kh + blk * 8 + j] = pack_e2m1_lo_first(fmin(fmax(v[2 * j] * inv, -6.0f), 6.0f),
+                                                           fmin(fmax(v[2 * j + 1] * inv, -6.0f), 6.0f));
+        }
+    }
+}
+
+// Offline weight quantizer: one work-item per 16-element block; bytes hold the first element in
+// the high nibble (ComfyUI storage).
+__kernel void nvfp4_quantize_hi_first(const __global float* w, float pts, __global uchar* q, __global uchar* sc,
+                                      long k, long total) {
+    long idx = get_global_id(0);
+    if (idx >= total) return;
+    long kb = k >> 4;
+    long r = idx / kb;
+    long blk = idx - r * kb;
+    const __global float* src = w + r * k + blk * 16;
+    float bmax = 0.0f;
+    for (int i = 0; i < 16; ++i) bmax = fmax(bmax, fabs(src[i]));
+    float inv_ts = pts > 0.0f ? 1.0f / pts : 0.0f;
+    uchar bs = f32_to_ue4m3((bmax * (1.0f / 6.0f)) * inv_ts);
+    sc[idx] = bs;
+    float total_sc = fp8e4m3_to_f32(bs) * pts;
+    float inv = total_sc > 0.0f ? 1.0f / total_sc : 0.0f;
+    for (int j = 0; j < 8; ++j) {
+        uchar lo = pack_e2m1_lo_first(fmin(fmax(src[2 * j] * inv, -6.0f), 6.0f), fmin(fmax(src[2 * j + 1] * inv, -6.0f), 6.0f));
+        q[r * (k >> 1) + blk * 8 + j] = (uchar)((lo << 4) | (lo >> 4));
+    }
 }

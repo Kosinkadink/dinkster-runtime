@@ -34,8 +34,10 @@ pub use xpu::quant::{
     dk_fp8_quant_act, dk_gguf_dequant_tile, dk_gguf_gemv_fused_bf16, dk_hadamard_quant_int8_bf16, dk_hadamard_quant_int8_f16,
     dk_int8_dequant_epilogue_bf16, dk_int8_dequant_epilogue_f16, dk_int8_embedding_gather_bf16, dk_int8_gemv_convrot_fused,
     dk_llm_embed_gather_bf16, dk_llm_embed_gather_fp8_bf16, dk_mxfp8_dequant_tile, dk_mxfp8_gemv_fused_bf16,
-    dk_nvfp4_dequant_tile, dk_nvfp4_gemm, dk_nvfp4_gemv_fused_bf16, dk_nvfp4_w4a16_mma_gemm, dk_rotate_quant_f32_to_i8,
-    dk_svd_residual_m1_bf16, launch_cutlass_int8_dequant, launch_cutlass_int8_dequant_residual,
+    dk_mxfp8_quantize_act_swizzled, dk_nvfp4_dequant_tile, dk_nvfp4_gemm, dk_nvfp4_gemv_fused_bf16, dk_nvfp4_quant_act,
+    dk_nvfp4_w4a16_mma_gemm, dk_quantize_f32_to_nvfp4_hi_first, dk_quantize_f32_to_w4a8_convrot256,
+    dk_rotate_quant_f32_to_i8, dk_set_cutlass_workspace, dk_svd_residual_m1_bf16, dk_w4a8_gemv_i8act_bf16,
+    dk_w4a8_mma_gemm, dk_w4a8_unpack_i8_tile, launch_cutlass_int8_dequant, launch_cutlass_int8_dequant_residual,
     launch_quantize_int8_rowwise_convrot64_kernel,
 };
 
