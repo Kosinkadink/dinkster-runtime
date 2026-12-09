@@ -2,6 +2,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 
+#[cfg(feature = "rocm")]
+#[path = "rocm/build_hip.rs"]
+mod build_hip;
+
 fn parse_cuda_ver_dir(name: &str, prefix: &str) -> Option<(u32, u32)> {
     let rest = name.strip_prefix(prefix)?;
     let mut parts = rest.split('.');
@@ -229,6 +233,11 @@ fn main() {
     println!("cargo:rerun-if-env-changed=DK_FORCE_NO_CUDA");
     println!("cargo:rerun-if-env-changed=DK_CUDA_COMPILER_LAUNCHER");
     println!("cargo:rerun-if-env-changed=CMAKE_CUDA_COMPILER_LAUNCHER");
+
+    #[cfg(feature = "rocm")]
+    if std::env::var_os("CARGO_FEATURE_CUDA").is_none() && build_hip::build() {
+        return;
+    }
 
     if std::env::var_os("CARGO_FEATURE_CUDA").is_none() {
         println!("cargo:rustc-cfg=dk_no_cuda");

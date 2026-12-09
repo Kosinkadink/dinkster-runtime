@@ -3258,6 +3258,10 @@ unsafe fn try_run_ck_int8_chunked(
     is_bf16: bool,
     stream: *mut c_void,
 ) -> bool {
+    // INT8 SageAttention has no AMD kernels yet; exact attention runs instead.
+    if cfg!(all(feature = "rocm", not(feature = "cuda"))) {
+        return false;
+    }
     if ws_ptr.is_null()
         || ws_cap == 0
         || b == 0
@@ -3381,6 +3385,10 @@ unsafe fn try_run_sol_or_spark_chunked(
     is_causal: bool,
     stream: *mut c_void,
 ) -> bool {
+    // SOL / Spark sparse attention has no AMD kernels yet; the fallback policy runs instead.
+    if cfg!(all(feature = "rocm", not(feature = "cuda"))) {
+        return false;
+    }
     let sparse_min = if opts.min_tokens > 0 {
         (opts.min_tokens as usize).max(128)
     } else {
@@ -4434,6 +4442,10 @@ mod cpu_stubs {
 }
 #[cfg(dk_no_cuda)]
 pub use cpu_stubs::*;
+
+#[cfg(all(test, feature = "rocm", not(feature = "cuda"), target_os = "linux"))]
+#[path = "../rocm/tests.rs"]
+mod rocm_tests;
 
 #[cfg(test)]
 mod tests {

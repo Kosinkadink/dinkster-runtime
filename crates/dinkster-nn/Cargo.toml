@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+rocm = ["dinkster-hal/rocm", "dinkster-kernels/rocm"]
 xpu = ["dinkster-hal/xpu", "dinkster-kernels/xpu"]
 
 [dependencies]
