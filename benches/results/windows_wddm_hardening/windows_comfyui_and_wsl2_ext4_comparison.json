@@ -1,0 +1,174 @@
+{
+  "wsl2_native_ext4_suite": {
+    "copy_to_ext4_seconds": 120.867034051,
+    "z_image_1024_4step_full_24gib": {
+      "cold_load_and_sample_ms": 3827.697962000002,
+      "warm_cugraph_median_ms": 925.4325439999889,
+      "warm_ms_per_step": 231.35813599999722,
+      "allocated_vmm_bytes": 13844574208,
+      "nonlocal_spill_bytes": 0
+    },
+    "z_image_1024_4step_tight_8gib_streaming": {
+      "cold_load_and_sample_ext4_ms": 3629.7666969999796,
+      "warm_streaming_median_ms": 1018.5756209999965,
+      "warm_ms_per_step": 254.64390524999914,
+      "allocated_vmm_bytes": 7641198592,
+      "pinned_host_bytes": 6895501312,
+      "nonlocal_spill_bytes": 0,
+      "parity_vs_full": {
+        "numel": 262144,
+        "rms": 0.41751847158088934,
+        "all_finite": true,
+        "max_abs_diff": 0.565185546875
+      }
+    },
+    "elastic_theft_and_recovery_256x256_4step": {
+      "during_12gib_theft_ms": 2740.081833999994,
+      "during_vmm_bytes": 8180166656,
+      "during_pinned_host_bytes": 5960171520,
+      "repromote_and_sample_ms": 1359.8844360000157,
+      "after_repromote_vmm_bytes": 13288828928,
+      "warm_cugraph_after_recovery_ms": 108.45442100000469,
+      "warm_cugraph_ms_per_step": 27.11360525000117,
+      "max_abs_diff": 0.0,
+      "nonlocal_spill_bytes": 0
+    }
+  },
+  "dinkster_windows_native": {
+    "sdxl_1024_4step_full": {
+      "cold_load_and_sample_ms": 4483.612500014715,
+      "warm_median_ms": 216.3985000224784,
+      "warm_ms_per_step": 54.0996250056196,
+      "vmm_bytes": 6252883968,
+      "nonlocal_spill_bytes": 0
+    },
+    "z_image_1024_4step_full": {
+      "cold_load_and_sample_ms": 2960.039700032212,
+      "warm_median_ms": 1017.0566000160761,
+      "warm_ms_per_step": 254.26415000401903,
+      "vmm_bytes": 13777465344,
+      "nonlocal_spill_bytes": 0
+    },
+    "z_image_1024_4step_8gib_cap": {
+      "cold_load_and_sample_ms": 3160.644499992486,
+      "warm_median_ms": 1029.6149999485351,
+      "warm_ms_per_step": 257.4037499871338,
+      "vmm_bytes": 7574089728,
+      "nonlocal_spill_bytes": 0
+    },
+    "wan_512x512x17_4step_full": {
+      "cold_load_and_sample_ms": 1236.2088999943808,
+      "warm_median_ms": 362.75869997916743,
+      "warm_ms_per_step": 90.68967499479186,
+      "vmm_bytes": 4059262976,
+      "nonlocal_spill_bytes": 0
+    }
+  },
+  "comfyui_windows_native": {
+    "sdxl_1024_4step_full": {
+      "torch_version": "2.10.0+cu130",
+      "vram_state": "VRAMState.NORMAL_VRAM",
+      "aimdo_active": true,
+      "cold_load_and_sample_ms": 12720.19659995567,
+      "warm_median_ms": 277.54390001064166,
+      "warm_ms_per_step": 69.38597500266042,
+      "d3dkmt_peak_local_bytes": 6306136064,
+      "d3dkmt_nonlocal_delta_bytes": 12582912
+    },
+    "z_image_1024_4step_full": {
+      "torch_version": "2.10.0+cu130",
+      "vram_state": "VRAMState.NORMAL_VRAM",
+      "aimdo_active": true,
+      "cold_load_and_sample_ms": 9034.548000025097,
+      "warm_median_ms": 1132.3499000282027,
+      "warm_ms_per_step": 283.08747500705067,
+      "d3dkmt_peak_local_bytes": 14103347200,
+      "d3dkmt_nonlocal_delta_bytes": 12582912
+    },
+    "z_image_1024_4step_8gib_cap": {
+      "torch_version": "2.10.0+cu130",
+      "vram_state": "VRAMState.NORMAL_VRAM",
+      "aimdo_active": true,
+      "cold_load_and_sample_ms": 5699.085100030061,
+      "warm_median_ms": 1134.0948999859393,
+      "warm_ms_per_step": 283.5237249964848,
+      "d3dkmt_peak_local_bytes": 14103347200,
+      "d3dkmt_nonlocal_delta_bytes": 12582912
+    },
+    "wan_512x512x17_4step_full": {
+      "torch_version": "2.10.0+cu130",
+      "vram_state": "VRAMState.NORMAL_VRAM",
+      "aimdo_active": true,
+      "cold_load_and_sample_ms": 4455.543699965347,
+      "warm_median_ms": 391.0080999485217,
+      "warm_ms_per_step": 97.75202498713043,
+      "d3dkmt_peak_local_bytes": 4020240384,
+      "d3dkmt_nonlocal_delta_bytes": 12582912
+    }
+  },
+  "head_to_head_speedups": {
+    "sdxl_1024_4step_full": {
+      "dinkster_warm_ms": 216.3985000224784,
+      "dinkster_warm_ms_per_step": 54.0996250056196,
+      "comfyui_warm_ms": 277.54390001064166,
+      "comfyui_warm_ms_per_step": 69.38597500266042,
+      "dinkster_warm_speedup_vs_comfyui": 1.2825592597999145,
+      "dinkster_cold_ms": 4483.612500014715,
+      "comfyui_cold_ms": 12720.19659995567,
+      "dinkster_cold_speedup_vs_comfyui": 2.837041916515739
+    },
+    "z_image_1024_4step_full": {
+      "dinkster_warm_ms": 1017.0566000160761,
+      "dinkster_warm_ms_per_step": 254.26415000401903,
+      "comfyui_warm_ms": 1132.3499000282027,
+      "comfyui_warm_ms_per_step": 283.08747500705067,
+      "dinkster_warm_speedup_vs_comfyui": 1.1133597677949332,
+      "dinkster_cold_ms": 2960.039700032212,
+      "comfyui_cold_ms": 9034.548000025097,
+      "dinkster_cold_speedup_vs_comfyui": 3.0521712259219975
+    },
+    "z_image_1024_4step_8gib_cap": {
+      "dinkster_warm_ms": 1029.6149999485351,
+      "dinkster_warm_ms_per_step": 257.4037499871338,
+      "comfyui_warm_ms": 1134.0948999859393,
+      "comfyui_warm_ms_per_step": 283.5237249964848,
+      "dinkster_warm_speedup_vs_comfyui": 1.101474726031212,
+      "dinkster_cold_ms": 3160.644499992486,
+      "comfyui_cold_ms": 5699.085100030061,
+      "dinkster_cold_speedup_vs_comfyui": 1.803140182340535
+    },
+    "wan_512x512x17_4step_full": {
+      "dinkster_warm_ms": 362.75869997916743,
+      "dinkster_warm_ms_per_step": 90.68967499479186,
+      "comfyui_warm_ms": 391.0080999485217,
+      "comfyui_warm_ms_per_step": 97.75202498713043,
+      "dinkster_warm_speedup_vs_comfyui": 1.0778738041871265,
+      "dinkster_cold_ms": 1236.2088999943808,
+      "comfyui_cold_ms": 4455.543699965347,
+      "dinkster_cold_speedup_vs_comfyui": 3.6041996623593304
+    }
+  },
+  "physical_8gib_vram_streaming_head_to_head": {
+    "external_vram_held_bytes": 23622320128,
+    "physical_free_vram_bytes": 30917414912,
+    "dinkster": {
+      "cold_load_and_sample_ms": 3791.356200003065,
+      "warm_median_ms": 1022.2327000228688,
+      "warm_ms_per_step": 255.5581750057172,
+      "vmm_bytes": 13777465344,
+      "nonlocal_spill_bytes": 0
+    },
+    "comfyui_aimdo": {
+      "torch_version": "2.10.0+cu130",
+      "vram_state": "VRAMState.NORMAL_VRAM",
+      "aimdo_active": true,
+      "cold_load_and_sample_ms": 5593.6818000045605,
+      "warm_median_ms": 1132.3322000098415,
+      "warm_ms_per_step": 283.08305000246037,
+      "d3dkmt_peak_local_bytes": 14103347200,
+      "d3dkmt_nonlocal_delta_bytes": 12582912
+    },
+    "dinkster_warm_speedup_vs_comfyui_aimdo": 1.1077049286180236,
+    "dinkster_cold_speedup_vs_comfyui_aimdo": 1.4753775443204302
+  }
+}

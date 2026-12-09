@@ -24,7 +24,7 @@
   },
   "tests": {
     "test1_d3dkmt_telemetry": {
-      "host_avail_ram_bytes": 63273381888,
+      "host_avail_ram_bytes": 70462742528,
       "host_total_ram_bytes": 102162452480,
       "is_integrated": false,
       "is_tcc": false,
@@ -37,24 +37,24 @@
       "wddm_mode": "windows_d3dkmt"
     },
     "test2a_tight_8gib_z_image": {
-      "wall_ms": 2509.7548999474384,
-      "exec_ms": 2400.672,
+      "wall_ms": 4310.297799995169,
+      "exec_ms": 2497.7727999999997,
       "allocated_vmm_bytes": 7018344448,
       "max_nonlocal_spill_bytes": 0,
       "pinned_host_bytes": 6895501312,
       "pinned_quota_bytes": 35756858340,
       "numel": 16384,
-      "rms": 0.7937233079618282,
+      "rms": 0.794399760080235,
       "all_finite": true
     },
     "test2b_oversize_32gib_h3_zero_spill": {
-      "wall_ms": 9211.182500002906,
-      "exec_ms": 9077.1214,
+      "wall_ms": 15242.72939999355,
+      "exec_ms": 15098.5486,
       "allocated_vmm_bytes": 20905684992,
       "max_nonlocal_spill_bytes": 0,
       "pinned_host_bytes": 0,
       "numel": 18432,
-      "rms": 0.5527761384422938,
+      "rms": 0.5491610934243283,
       "all_finite": true
     },
     "test3_live_external_vram_theft": {
@@ -62,26 +62,38 @@
       "trim_freed_bytes": 17744003072,
       "external_stolen_bytes": 12884901888,
       "during_theft": {
-        "wall_ms": 645.8185999654233,
-        "exec_ms": 644.7475000000001,
+        "wall_ms": 621.5641999733634,
+        "exec_ms": 620.6229,
         "allocated_vmm_bytes": 8113057792,
         "max_nonlocal_spill_bytes": 0,
         "pinned_host_bytes": 17553227776,
         "pinned_quota_bytes": 35756858340,
         "numel": 16384,
-        "rms": 0.7854582582251801,
+        "rms": 0.7936910044048163,
         "all_finite": true,
         "max_abs_diff": 0.0
       },
       "after_recovery": {
-        "wall_ms": 449.27479996113107,
-        "exec_ms": 448.36379999999997,
-        "allocated_vmm_bytes": 8113057792,
+        "wall_ms": 468.09869998833165,
+        "exec_ms": 467.3433,
+        "allocated_vmm_bytes": 13221720064,
         "max_nonlocal_spill_bytes": 0,
         "pinned_host_bytes": 17553227776,
         "pinned_quota_bytes": 35756858340,
         "numel": 16384,
-        "rms": 0.7854582582251801,
+        "rms": 0.7936910044048163,
+        "all_finite": true,
+        "max_abs_diff": 0.0
+      },
+      "warm_steady_after_recovery": {
+        "wall_ms": 120.13840000145137,
+        "exec_ms": 119.3663,
+        "allocated_vmm_bytes": 13221720064,
+        "max_nonlocal_spill_bytes": 0,
+        "pinned_host_bytes": 17553227776,
+        "pinned_quota_bytes": 35756858340,
+        "numel": 16384,
+        "rms": 0.7936910044048163,
         "all_finite": true,
         "max_abs_diff": 0.0
       }

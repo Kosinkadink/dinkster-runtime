@@ -166,19 +166,31 @@ def _query_raw_cuda_free_total() -> tuple[int, int]:
             continue
     if cuda is None:
         return (0, 0)
+    cuda.cuInit.argtypes = [ctypes.c_uint32]
+    cuda.cuInit.restype = ctypes.c_int32
     if cuda.cuInit(0) != 0:
         return (0, 0)
     dev = ctypes.c_int(0)
+    cuda.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    cuda.cuDeviceGet.restype = ctypes.c_int32
     if cuda.cuDeviceGet(ctypes.byref(dev), 0) != 0:
         return (0, 0)
     ctx = ctypes.c_void_p()
+    cuda.cuDevicePrimaryCtxRetain.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
+    cuda.cuDevicePrimaryCtxRetain.restype = ctypes.c_int32
     if cuda.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev.value) != 0:
         return (0, 0)
+    cuda.cuCtxSetCurrent.argtypes = [ctypes.c_void_p]
+    cuda.cuCtxSetCurrent.restype = ctypes.c_int32
     cuda.cuCtxSetCurrent(ctx)
     free_b = ctypes.c_size_t(0)
     tot_b = ctypes.c_size_t(0)
     fn_mem = getattr(cuda, "cuMemGetInfo_v2", getattr(cuda, "cuMemGetInfo"))
+    fn_mem.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+    fn_mem.restype = ctypes.c_int32
     fn_mem(ctypes.byref(free_b), ctypes.byref(tot_b))
+    cuda.cuDevicePrimaryCtxRelease.argtypes = [ctypes.c_int]
+    cuda.cuDevicePrimaryCtxRelease.restype = ctypes.c_int32
     cuda.cuDevicePrimaryCtxRelease(dev.value)
     return (int(free_b.value), int(tot_b.value))
 
@@ -197,15 +209,25 @@ for nm in names:
     except OSError:
         continue
 assert cuda is not None
+cuda.cuInit.argtypes = [ctypes.c_uint32]
 assert cuda.cuInit(0) == 0
 dev = ctypes.c_int(0)
+cuda.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
 assert cuda.cuDeviceGet(ctypes.byref(dev), 0) == 0
 ctx = ctypes.c_void_p()
+cuda.cuDevicePrimaryCtxRetain.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
 assert cuda.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev.value) == 0
+cuda.cuCtxSetCurrent.argtypes = [ctypes.c_void_p]
 assert cuda.cuCtxSetCurrent(ctx) == 0
 fn_alloc = getattr(cuda, "cuMemAlloc_v2", getattr(cuda, "cuMemAlloc"))
+fn_alloc.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
+fn_alloc.restype = ctypes.c_int32
 fn_free = getattr(cuda, "cuMemFree_v2", getattr(cuda, "cuMemFree"))
+fn_free.argtypes = [ctypes.c_uint64]
+fn_free.restype = ctypes.c_int32
 fn_memset = getattr(cuda, "cuMemsetD8_v2", getattr(cuda, "cuMemsetD8"))
+fn_memset.argtypes = [ctypes.c_uint64, ctypes.c_ubyte, ctypes.c_size_t]
+fn_memset.restype = ctypes.c_int32
 chunk = 256 * 1024 * 1024
 ptrs = []
 allocated = 0
@@ -464,13 +486,26 @@ def main() -> None:
             client.set_vram_budget(24.0)
             z_after, m_z_after = _sample_z_image(client, models["z_image_bf16"], steps=4)
             diff_after = _check_finite_and_diff(z_after, ref_z_24g)
-            print(f"  Post-theft recovery OK: wall={m_z_after['wall_ms']:.1f} ms | max_abs_diff={diff_after['max_abs_diff']:.6e}")
+            assert m_z_after["allocated_vmm_bytes"] > m_z_during["allocated_vmm_bytes"], (
+                f"Expected elastic VMM scale-back-up after VRAM theft recovery: "
+                f"during={m_z_during['allocated_vmm_bytes']} vs after={m_z_after['allocated_vmm_bytes']}"
+            )
+            # Warm steady-state pass after elastic re-promotion & whole-step CUgraph capture:
+            z_warm_after, m_z_warm_after = _sample_z_image(client, models["z_image_bf16"], steps=4)
+            diff_warm_after = _check_finite_and_diff(z_warm_after, ref_z_24g)
+            print(
+                f"  Post-theft elastic re-promotion OK: VMM {m_z_during['allocated_vmm_bytes']/(1024**3):.2f} -> "
+                f"{m_z_after['allocated_vmm_bytes']/(1024**3):.2f} GiB | promote+sample={m_z_after['wall_ms']:.1f} ms | "
+                f"warm CUgraph={m_z_warm_after['wall_ms']:.1f} ms ({m_z_warm_after['wall_ms']/4.0:.1f} ms/step) | "
+                f"max_abs_diff={diff_warm_after['max_abs_diff']:.6e}"
+            )
             summary["tests"]["test3_live_external_vram_theft"] = {
                 "before_vmm_bytes": st_before["allocated_vmm_bytes"],
                 "trim_freed_bytes": trim_resp.get("freed_vmm_bytes", 0),
                 "external_stolen_bytes": stolen_actual,
                 "during_theft": {**m_z_during, **diff_during},
                 "after_recovery": {**m_z_after, **diff_after},
+                "warm_steady_after_recovery": {**m_z_warm_after, **diff_warm_after},
             }
 
     # -------------------------------------------------------------------------

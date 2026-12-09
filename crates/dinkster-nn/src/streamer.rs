@@ -751,6 +751,11 @@ impl BlockStreamer {
                 });
             }
         }
+        // Release old offloaded tail buffers BEFORE registering `pbuf` so `g_pinned_host_bytes`
+        // never temporarily double-counts both mirrors against the 35% WDDM/WSL2 pinned quota.
+        self.offloaded_pinned = None;
+        self.offloaded_blobs.clear();
+        self.host_slots = None;
         let _ = pbuf.try_register_cuda();
 
         let dma_stream = self.backend.dma_stream();
@@ -948,13 +953,71 @@ impl BlockStreamer {
 
     pub fn govern_wddm_spillover(&mut self, headroom_bytes: usize) -> Result<usize> {
         let deficit = self.backend.vram_pressure_deficit(headroom_bytes);
-        if deficit == 0 || self.num_resident == 0 {
-            return Ok(0);
+        if deficit > 0 {
+            if self.num_resident == 0 {
+                return Ok(0);
+            }
+            let prev_res = self.num_resident;
+            self.park_to_pinned_host()?;
+            self.resume_from_pinned_host(headroom_bytes)?;
+            return Ok(prev_res.abs_diff(self.num_resident));
         }
-        let prev_res = self.num_resident;
-        self.park_to_pinned_host()?;
-        self.resume_from_pinned_host(headroom_bytes)?;
-        Ok(prev_res.saturating_sub(self.num_resident))
+
+        // Elastic scale-back-up: if an earlier VRAM pressure spike demoted `num_resident < num_blocks`
+        // (leaving a complete zero-disk-I/O `parked_mirror` in host RAM) and physical VRAM has since
+        // recovered with at least 512 MiB of hysteresis headroom, re-promote residency automatically.
+        if self.num_resident < self.num_blocks {
+            if let Some((_, ref all_spans, is_parked)) = self.parked_mirror {
+                if !is_parked && all_spans.len() == self.num_blocks {
+                    let gran = self.backend.vmm_granularity();
+                    let align_vmm = |b: usize| ((b.max(256) + gran - 1) / gran) * gran;
+                    let aligned_caps: Vec<usize> = all_spans.iter().map(|&(_, l)| align_vmm(l)).collect();
+                    let total_all_aligned: usize = aligned_caps.iter().sum();
+
+                    let cur_mapped = self.mapped_vmm_bytes();
+                    let promote_headroom = headroom_bytes.saturating_add(512 << 20);
+                    let other_used = self.backend.allocated_vram_bytes().saturating_sub(cur_mapped);
+                    let budget_avail = self
+                        .backend
+                        .vram_budget_bytes()
+                        .saturating_sub(other_used)
+                        .saturating_sub(promote_headroom);
+                    let hw_avail = self
+                        .backend
+                        .free_hardware_vram_bytes()
+                        .saturating_add(cur_mapped)
+                        .saturating_sub(promote_headroom);
+                    let avail = budget_avail.min(hw_avail);
+
+                    let should_promote = if total_all_aligned <= avail {
+                        true
+                    } else {
+                        let mut suffix_max = vec![gran; self.num_blocks + 1];
+                        for i in (0..self.num_blocks).rev() {
+                            suffix_max[i] = aligned_caps[i].max(suffix_max[i + 1]);
+                        }
+                        let mut prefix_sum = 0usize;
+                        let mut best_res = 0usize;
+                        for r in 0..self.num_blocks {
+                            prefix_sum += aligned_caps[r];
+                            let tail_slot = suffix_max[r + 1];
+                            if r + 1 < self.num_blocks && prefix_sum + 2 * tail_slot <= avail {
+                                best_res = r + 1;
+                            }
+                        }
+                        best_res >= self.num_resident.saturating_add(6)
+                    };
+
+                    if should_promote {
+                        let prev_res = self.num_resident;
+                        self.park_to_pinned_host()?;
+                        self.resume_from_pinned_host(headroom_bytes)?;
+                        return Ok(prev_res.abs_diff(self.num_resident));
+                    }
+                }
+            }
+        }
+        Ok(0)
     }
 
     pub fn invalidate_graphs(&mut self) {

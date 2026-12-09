@@ -3765,6 +3765,99 @@ pub unsafe extern "C" fn dk_ffi_attention_fwd(
         } else {
             cstr_to_str(policy_name)?
         };
+        if p_str == "ck_int8" {
+            if is_causal != 0 {
+                bail!("ck_int8 FFI microbenchmark path supports non-causal DiT attention");
+            }
+            let need = dinkster_kernels::ck_int8_sdpa_scratch_bytes(b, hq, sq, hkv, skv, head_dim);
+            if workspace_ptr.is_null() || workspace_bytes < need {
+                bail!("ck_int8 workspace too small: have {workspace_bytes} B, need {need} B");
+            }
+            let dtype_code = if is_bf16 != 0 { 2 } else { 1 };
+            dinkster_kernels::ck_int8_sdpa_strided(
+                q,
+                q_stride_b,
+                q_stride_s,
+                head_dim,
+                k,
+                k_stride_b,
+                k_stride_s,
+                head_dim,
+                v,
+                v_stride_b,
+                v_stride_s,
+                head_dim,
+                out,
+                o_stride_b,
+                o_stride_s,
+                head_dim,
+                workspace_ptr as *mut u8,
+                b,
+                sq,
+                skv,
+                hq,
+                hkv,
+                head_dim,
+                dtype_code,
+                stream,
+            );
+            return Ok(());
+        }
+        if let Some(sol_mode) = p_str.strip_prefix("sol_") {
+            if head_dim != 128 || hq != hkv || is_causal != 0 {
+                bail!("sol_attn supports non-causal MHA with head_dim == 128");
+            }
+            let (need, _) = dinkster_kernels::sol_attn_workspace_bytes(b, sq, skv, hq, 0);
+            if workspace_ptr.is_null() || workspace_bytes < need {
+                bail!("sol_attn workspace too small: have {workspace_bytes} B, need {need} B");
+            }
+            let ntb = ((skv + 63) / 64).max(1) as f32;
+            let (tau, topk_count) = match sol_mode {
+                "tau1" => (1.0f32, -1i32),
+                "top50" => (1.0f32, ((ntb * 0.50).round() as i32).max(1)),
+                "top25" => (1.0f32, ((ntb * 0.25).round() as i32).max(1)),
+                "top12" => (1.0f32, ((ntb * 0.125).round() as i32).max(1)),
+                other => bail!("Unknown sol_attn mode '{other}'"),
+            };
+            let elem = if is_bf16 != 0 { 2 } else { 1 };
+            dinkster_kernels::launch_sol_attn(
+                q,
+                k,
+                v,
+                out,
+                workspace_ptr,
+                b as i32,
+                sq as i32,
+                skv as i32,
+                hq as i32,
+                head_dim as i32,
+                elem,
+                tau,
+                1.0f32 / (head_dim as f32).sqrt(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                q_stride_b as i64,
+                q_stride_s as i64,
+                head_dim as i64,
+                k_stride_b as i64,
+                k_stride_s as i64,
+                head_dim as i64,
+                v_stride_b as i64,
+                v_stride_s as i64,
+                head_dim as i64,
+                0,
+                stream,
+                std::ptr::null(),
+                topk_count,
+            );
+            return Ok(());
+        }
         let policy = dinkster_nn::AttentionPrecisionPolicy::from_name(p_str)?;
         dinkster_kernels::dk_set_attention_workspace(workspace_ptr, workspace_bytes);
         let _guard = dinkster_nn::AttentionStepGuard::new(policy, step_idx, total_steps.max(1));
