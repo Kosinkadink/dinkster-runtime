@@ -616,3 +616,79 @@ dk_int8_gemv_convrot_fused(device const uchar* x [[buffer(0)]], device const uch
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// launch_quantize_int8_rowwise_convrot64_kernel: the GEMV prologue above for every row
+// ---------------------------------------------------------------------------------------------
+
+struct LowbitConvrot64QuantParams {
+    LowbitConvrotGemvParams g;  // k, act_eps, in_dtype and act are used
+    ulong seed;
+    int stochastic;
+};
+
+// One 512-thread threadgroup per row, with the same two-pass rotation, absmax, scale and codes as
+// the fused GEMV prologue, so both paths quantize a row identically. Stochastic rounding adds
+// pcg_hash noise rounded to the input type, as `convrot64_quantize_row` does.
+[[kernel, max_total_threads_per_threadgroup(512)]] void
+dk_quantize_int8_rowwise_convrot64(device const uchar* x [[buffer(0)]], device const uchar* act_w [[buffer(1)]],
+                                   device char* q [[buffer(2)]], device float* scales [[buffer(3)]],
+                                   constant LowbitConvrot64QuantParams& p [[buffer(4)]],
+                                   uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[33];
+    const uint nsg = 16;
+    const int k = p.g.k;
+    const uint dt = p.g.in_dtype;
+    const ulong width = (p.g.act == 2 || p.g.act == 4) ? 2ul : 1ul;
+    device const uchar* xr = x + ulong(row) * ulong(k) * width * (dt == 0u ? 4ul : 2ul);
+    const long row_off = long(row) * long(k);
+    float rstd = 1.0f;
+    if (p.g.act == 3) {
+        float sq = 0.0f;
+        for (int c = int(tid); c < k; c += 512) {
+            const float v = load_any(xr, ulong(c), dt);
+            sq = fma(v, v, sq);
+        }
+        rstd = precise::rsqrt(lowbit_block_sum(sq, red, nsg, sg, lane) / float(k) + p.g.act_eps);
+    }
+
+    const int n_groups = k / 256;
+    float local_max = 0.0f;
+    float scale_t = 0.0f;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int g = int(sg); g < n_groups; g += int(nsg)) {
+            float v[8];
+            for (int j = 0; j < 8; ++j) {
+                v[j] = lowbit_convrot_act(xr, act_w, p.g, g * 256 + lowbit_e_of(lane, j), rstd);
+            }
+            lowbit_fht256_simd(v, lane);
+            for (int j = 0; j < 8; ++j) {
+                if (pass == 0) {
+                    local_max = fmax(local_max, fabs(v[j]));
+                    continue;
+                }
+                const long idx = row_off + g * 256 + lowbit_e_of(lane, j);
+                const float scaled = lowbit_round(lowbit_round(v[j], dt) / scale_t, dt);
+                float qv;
+                if (p.stochastic != 0) {
+                    const ulong key = ulong(idx) + p.seed;
+                    const uint folded = uint(key) ^ uint(key >> 32);
+                    const float noise = lowbit_round(float(lowbit_pcg_hash(folded) >> 8) * 0x1.0p-24f, dt);
+                    qv = floor(lowbit_round(scaled + noise, dt));
+                } else {
+                    qv = rint(scaled);
+                }
+                q[idx] = char(fmin(127.0f, fmax(-128.0f, qv)));
+            }
+        }
+        if (pass == 0) {
+            const float amax = lowbit_block_max(local_max, red, nsg, sg, lane);
+            const float scale = fmax(fmin(amax, lowbit_finite_max(dt)) * (1.0f / 127.0f), 1.0e-30f);
+            scale_t = lowbit_round(scale, dt);
+            if (tid == 0) {
+                scales[row] = scale;
+            }
+        }
+    }
+}

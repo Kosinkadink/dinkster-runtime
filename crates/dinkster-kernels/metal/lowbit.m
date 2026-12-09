@@ -8,6 +8,8 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #include "dk_kernels_launch.h"
 
@@ -231,6 +233,51 @@ bool dk_int8_gemv_convrot_fused(const void* input, int input_dtype_code, int act
     dk_k_launch("dk_int8_gemv_convrot_fused", stream, ptrs, 7, &p, sizeof(p), MTLSizeMake((NSUInteger)groups, 1, 1),
                 MTLSizeMake(512, 1, 1), (NSUInteger)K);
     return true;
+}
+
+typedef struct {
+    LowbitConvrotGemvParams g;
+    uint64_t seed;
+    int32_t stochastic;
+} LowbitConvrot64QuantParams;
+
+static void lowbit_convrot64_reject(const char* why) {
+    fprintf(stderr, "launch_quantize_int8_rowwise_convrot64_kernel: %s\n", why);
+    abort();
+}
+
+// Stops the process on the inputs the CUDA launcher throws for.
+void launch_quantize_int8_rowwise_convrot64_kernel(const void* input, void* output, void* scales, int64_t num_rows,
+                                                   int64_t num_cols, int group_size, int input_dtype_code,
+                                                   bool stochastic, int act_code, uint64_t seed,
+                                                   const void* act_weight, float act_eps, void* stream) {
+    if (num_rows == 0 || num_cols == 0) {
+        return;
+    }
+    if (group_size != 256) {
+        lowbit_convrot64_reject("only group_size 256 is supported");
+    }
+    if (num_cols % 256 != 0) {
+        lowbit_convrot64_reject("K must be divisible by 256");
+    }
+    if (num_rows < 0 || num_cols < 0 || num_cols > INT_MAX || num_rows > UINT32_MAX) {
+        lowbit_convrot64_reject("unsupported shape");
+    }
+    if (act_code < 0 || act_code > 4) {
+        lowbit_convrot64_reject("unsupported input activation code");
+    }
+    if (act_code == 3 && act_weight == NULL) {
+        lowbit_convrot64_reject("rms_norm activation requires a weight");
+    }
+    if (input_dtype_code < 0 || input_dtype_code > 2) {
+        lowbit_convrot64_reject("unsupported input dtype");
+    }
+    LowbitConvrot64QuantParams p = {{0, (int32_t)num_cols, act_eps, (uint32_t)input_dtype_code, 0, act_code, 0, 0, 0},
+                                    seed,
+                                    stochastic ? 1 : 0};
+    const void* ptrs[4] = {input, act_weight, output, scales};
+    dk_k_launch("dk_quantize_int8_rowwise_convrot64", stream, ptrs, 4, &p, sizeof(p),
+                MTLSizeMake((NSUInteger)num_rows, 1, 1), MTLSizeMake(512, 1, 1), 0);
 }
 
 // ---------------------------------------------------------------------------------------------

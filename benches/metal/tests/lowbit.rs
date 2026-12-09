@@ -662,6 +662,85 @@ fn host_convrot_act(
 }
 
 #[test]
+fn quantize_int8_rowwise_convrot64_matches_row_quantizer_for_every_row() {
+    let Some(gpu) = Gpu::open() else { return };
+    let mut rng = Rng::new(91);
+    // (rows, k, dtype): one row, a 256-wide row (one group for 16 simdgroups) and more groups
+    // than simdgroups (K = 5120 is 20 groups), with odd row counts.
+    let shapes = [
+        (1usize, 768usize, BF16),
+        (7, 256, F16),
+        (5, 5120, BF16),
+        (3, 1280, F32),
+    ];
+    for &(m, k, dt) in &shapes {
+        for act in 0..5 {
+            let xk = if act == 2 || act == 4 { 2 * k } else { k };
+            let x = vec_dt(&mut rng, m * xk, 3.0, dt);
+            let aw = vec_dt(&mut rng, k, 1.5, dt);
+            let (dx, daw) = (upload(&gpu, &x, dt), upload(&gpu, &aw, dt));
+            for (stochastic, seed) in [(false, 0u64), (true, 0x1234_5678_9abc_u64)] {
+                if stochastic && act != 0 {
+                    continue;
+                }
+                let (q, sc) = (gpu.zeros(m * k), gpu.zeros(m * 4));
+                unsafe {
+                    kernels::launch_quantize_int8_rowwise_convrot64_kernel(
+                        dx.ptr(),
+                        q.ptr(),
+                        sc.ptr(),
+                        m as i64,
+                        k as i64,
+                        256,
+                        dt as i32,
+                        stochastic,
+                        act,
+                        seed,
+                        daw.ptr(),
+                        1e-5,
+                        gpu.stream(),
+                    )
+                };
+                gpu.sync();
+                let (got_q, got_s) = (read_i8(&q, m * k), sc.read_f32(m));
+                for r in 0..m {
+                    let what = format!(
+                        "convrot64 quant m={m} k={k} dt={dt} act={act} sr={stochastic} row={r}"
+                    );
+                    let (mut want_q, want_s) =
+                        host_convrot_act(&x[r * xk..(r + 1) * xk], &aw, 1e-5, k, act, dt);
+                    if stochastic {
+                        let mut v = x[r * k..(r + 1) * k].to_vec();
+                        v.chunks_mut(256).for_each(fht256_convrot);
+                        let st = rnd(want_s, dt);
+                        want_q = v
+                            .iter()
+                            .enumerate()
+                            .map(|(c, &e)| {
+                                let key = (r * k + c) as u64 + seed;
+                                let folded = (key as u32) ^ ((key >> 32) as u32);
+                                let noise =
+                                    rnd((pcg_hash(folded) >> 8) as f32 * (1.0 / 16_777_216.0), dt);
+                                let scaled = rnd(rnd(e, dt) / st, dt);
+                                rnd(scaled + noise, dt).floor().clamp(-128.0, 127.0) as i8
+                            })
+                            .collect();
+                    }
+                    let row_q = &got_q[r * k..(r + 1) * k];
+                    if act == 0 {
+                        assert_eq!(got_s[r], want_s, "{what}: scale");
+                        assert_codes(&what, row_q, &want_q, 0);
+                    } else {
+                        assert_close(&what, &got_s[r..r + 1], &[want_s], 0.0, 1e-5);
+                        assert_codes(&what, row_q, &want_q, k / 1000);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn int8_gemv_convrot_fused_matches_quantized_dot_and_rejects_bad_shapes() {
     let Some(gpu) = Gpu::open() else { return };
     let mut rng = Rng::new(57);
