@@ -224,22 +224,80 @@ unsafe fn enumerate_sysman(api: &ZeApi) -> Vec<SysmanMemory> {
 
 /// Pinned (USM host or imported) bytes held by this process, for the WDDM aperture quota.
 static PINNED_HOST_BYTES: AtomicUsize = AtomicUsize::new(0);
-/// Highest `PINNED_HOST_BYTES` so far. The driver keeps freed host USM for reuse, so the
-/// process's NonLocal usage does not fall when pinned buffers are freed.
-static PINNED_HOST_PEAK: AtomicUsize = AtomicUsize::new(0);
 
-/// Held while pinned memory is allocated or imported and while a context measures its NonLocal
-/// baseline, so a baseline never includes pages whose bytes are not yet in `PINNED_HOST_PEAK`.
-fn pinned_alloc_lock() -> std::sync::MutexGuard<'static, ()> {
-    static L: Mutex<()> = Mutex::new(());
-    L.lock().unwrap_or_else(|e| e.into_inner())
+/// For each context's WDDM adapter handle, how much this process's NonLocal usage changed
+/// across its own host-memory operations since the context took its baseline. Host USM
+/// allocations, imports and frees move NonLocal usage by amounts no counter predicts: the
+/// driver caches freed host USM and reuses it only for some later sizes. So each operation is
+/// measured, and the WDDM spill check counts only growth these measurements do not explain.
+fn host_nonlocal() -> std::sync::MutexGuard<'static, Vec<(u32, i64)>> {
+    static M: Mutex<Vec<(u32, i64)>> = Mutex::new(Vec::new());
+    M.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Counts `bytes` before the driver allocates them, so a concurrent spill check that sees the
-/// new NonLocal pages also sees their bytes.
-fn pinned_reserve(bytes: usize) {
-    let total = PINNED_HOST_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
-    PINNED_HOST_PEAK.fetch_max(total, Ordering::Relaxed);
+/// Runs a host-memory operation and adds the NonLocal change it caused, as seen through every
+/// registered adapter handle, to that handle's explained total. The lock serializes these
+/// operations so each change is attributed once; a VRAM demotion that happens during one is
+/// attributed to it too, which can only delay its detection.
+fn with_measured_host_nonlocal<R>(op: impl FnOnce() -> R) -> R {
+    let mut handles = host_nonlocal();
+    let read = |h: u32| wddm::query_segments(h).map(|s| s.nonlocal_usage as i64);
+    let before: Vec<Option<i64>> = handles.iter().map(|&(h, _)| read(h)).collect();
+    let out = op();
+    for (entry, b) in handles.iter_mut().zip(before) {
+        if let (Some(b), Some(a)) = (b, read(entry.0)) {
+            entry.1 += a - b;
+        }
+    }
+    out
+}
+
+/// Registers a context's adapter handle and returns its NonLocal baseline, read under the same
+/// lock so no host operation straddles it.
+fn register_host_nonlocal(h_adapter: u32) -> Option<wddm::Segments> {
+    let mut handles = host_nonlocal();
+    let seg = wddm::query_segments(h_adapter)?;
+    handles.push((h_adapter, 0));
+    Some(seg)
+}
+
+fn unregister_host_nonlocal(h_adapter: u32) {
+    host_nonlocal().retain(|&(h, _)| h != h_adapter);
+}
+
+fn explained_host_nonlocal(h_adapter: u32) -> i64 {
+    host_nonlocal()
+        .iter()
+        .find(|&&(h, _)| h == h_adapter)
+        .map_or(0, |&(_, e)| e)
+}
+
+/// Sizes of the host USM allocations counted in `PINNED_HOST_BYTES`, by address, so a free
+/// that does not pass the size still subtracts exactly what the allocation added.
+fn pinned_sizes() -> &'static Mutex<std::collections::HashMap<usize, usize>> {
+    static M: OnceLock<Mutex<std::collections::HashMap<usize, usize>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Allocates `bytes` of host USM counted as pinned host memory.
+unsafe fn alloc_counted_host(g: &Global, bytes: usize, align: usize) -> *mut c_void {
+    let hd = HostMemAllocDesc {
+        stype: ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC,
+        p_next: std::ptr::null(),
+        flags: 0,
+    };
+    let mut p = std::ptr::null_mut();
+    let rc = with_measured_host_nonlocal(|| {
+        (g.api.zeMemAllocHost)(host_context(g), &hd, bytes, align, &mut p)
+    });
+    if rc != ZE_RESULT_SUCCESS || p.is_null() {
+        return std::ptr::null_mut();
+    }
+    PINNED_HOST_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    if let Ok(mut m) = pinned_sizes().lock() {
+        m.insert(p as usize, bytes);
+    }
+    p
 }
 static WDDM_NONLOCAL_BUDGET_HINT: AtomicUsize = AtomicUsize::new(0);
 
@@ -313,16 +371,17 @@ fn pinned_host_quota_bytes() -> usize {
 
 /// Host RAM an integrated GPU may still take: available RAM minus
 /// `clamp(total / 16, 2 GiB, 8 GiB)` (or `max(512 MiB, total / 16)` below 16 GiB).
+/// Available RAM an integrated GPU may still use: `MemAvailable - 4 GiB` on Linux, and on
+/// Windows the `GlobalMemoryStatusEx` available bytes less `clamp(total / 16, 2 GiB, 8 GiB)`.
 fn integrated_ram_safe_avail_bytes() -> usize {
     let (total, avail) = query_os_host_ram();
     if avail == 0 {
         return 0;
     }
-    let sixteenth = total / 16;
-    let headroom = if total >= 16 * GIB {
-        sixteenth.clamp(2 * GIB, 8 * GIB)
+    let headroom = if cfg!(windows) {
+        (total / 16).clamp(2 * GIB, 8 * GIB)
     } else {
-        sixteenth.max(512 * MIB)
+        4 * GIB
     };
     avail.saturating_sub(headroom)
 }
@@ -336,18 +395,13 @@ fn configured_wddm_headroom_bytes() -> usize {
         .unwrap_or(384 * MIB)
 }
 
-fn pinned_peak_aligned() -> usize {
-    let peak = PINNED_HOST_PEAK.load(Ordering::Relaxed);
-    (peak + 2 * MIB - 1) & !(2 * MIB - 1)
-}
-
-/// NonLocal usage beyond the context's baseline, the peak of pinned host buffers and 32 MiB of
-/// command buffers is VRAM that WDDM demoted to Shared GPU Memory. The baseline excludes pinned
-/// buffers (see `dk_cuda_init_device`), so the peak counts them once. Read `raw_nonlocal_usage`
-/// before calling: pinned bytes are counted before their pages appear.
-fn wddm_spill_bytes(nonlocal_baseline: usize, raw_nonlocal_usage: u64) -> usize {
-    let expected = nonlocal_baseline + pinned_peak_aligned() + 32 * MIB;
-    (raw_nonlocal_usage as usize).saturating_sub(expected)
+/// NonLocal usage beyond the context's baseline, the measured effect of this process's host
+/// memory operations and 32 MiB of command buffers is VRAM that WDDM demoted to Shared GPU
+/// Memory.
+fn wddm_spill_bytes(c: &XpuCtx, raw_nonlocal_usage: u64) -> usize {
+    let expected =
+        c.nonlocal_baseline as i64 + explained_host_nonlocal(c.wddm_adapter) + (32 * MIB) as i64;
+    (raw_nonlocal_usage as i64 - expected).max(0) as usize
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -597,7 +651,7 @@ impl XpuCtx {
         if self.wddm_adapter != 0 {
             if let Some(seg) = wddm::query_segments(self.wddm_adapter) {
                 if !self.is_integrated {
-                    if wddm_spill_bytes(self.nonlocal_baseline, seg.nonlocal_usage) > 0 {
+                    if wddm_spill_bytes(self, seg.nonlocal_usage) > 0 {
                         best = 0;
                     } else {
                         let used = seg.local_usage as usize + self.wddm_headroom;
@@ -796,9 +850,8 @@ pub unsafe fn dk_cuda_init_device(
     let wddm_headroom = configured_wddm_headroom_bytes();
     let mut nonlocal_baseline = 0usize;
     if wddm_adapter != 0 {
-        let _pinned = pinned_alloc_lock();
-        if let Some(seg) = wddm::query_segments(wddm_adapter) {
-            nonlocal_baseline = (seg.nonlocal_usage as usize).saturating_sub(pinned_peak_aligned());
+        if let Some(seg) = register_host_nonlocal(wddm_adapter) {
+            nonlocal_baseline = seg.nonlocal_usage as usize;
             if seg.nonlocal_budget > 0 {
                 WDDM_NONLOCAL_BUDGET_HINT.store(seg.nonlocal_budget as usize, Ordering::Relaxed);
             }
@@ -823,6 +876,10 @@ pub unsafe fn dk_cuda_init_device(
         let ram_safe = integrated_ram_safe_avail_bytes();
         if ram_safe > 0 && ram_safe < budget {
             budget = ram_safe;
+        }
+        // On Linux the driver's shared-memory size plays the role of `gtt_total`.
+        if cfg!(not(windows)) && total_device_bytes > 0 {
+            budget = budget.min(total_device_bytes);
         }
     }
 
@@ -968,6 +1025,7 @@ pub unsafe fn dk_cuda_destroy(ctx: *mut RawCudaCtx) {
             *l = std::ptr::null_mut();
         }
     }
+    unregister_host_nonlocal(c.wddm_adapter);
     wddm::close_adapter(c.wddm_adapter);
     drop(Box::from_raw(ctx as *mut XpuCtx));
 }
@@ -1009,7 +1067,7 @@ fn wddm_pressure(c: Option<&XpuCtx>) -> (usize, usize, usize) {
             return (
                 seg.local_budget as usize,
                 seg.local_usage as usize,
-                wddm_spill_bytes(c.nonlocal_baseline, seg.nonlocal_usage),
+                wddm_spill_bytes(c, seg.nonlocal_usage),
             );
         }
     }
@@ -1069,10 +1127,7 @@ pub unsafe fn dk_cuda_memory_telemetry(
             set_u(lb, seg.local_budget as usize);
             set_u(lu, seg.local_usage as usize);
             set_u(nlb, seg.nonlocal_budget as usize);
-            set_u(
-                nls,
-                wddm_spill_bytes(c.nonlocal_baseline, seg.nonlocal_usage),
-            );
+            set_u(nls, wddm_spill_bytes(c, seg.nonlocal_usage));
             return;
         }
     }
@@ -1173,6 +1228,43 @@ pub unsafe fn dk_cuda_lt_workspace(ctx: *mut RawCudaCtx, out_bytes: *mut usize) 
 // Device memory
 // ---------------------------------------------------------------------------------------------
 
+/// Refuses with `-105` an allocation of `aligned` bytes that physical memory cannot hold
+/// without spilling: WDDM NonLocal growth or a full Local budget, too little Sysman free VRAM
+/// on a discrete device, or the RAM floor on an integrated one. On success returns the NonLocal
+/// usage read under WDDM (or the baseline), for the post-allocation spill check.
+unsafe fn admit_physical(c: &XpuCtx, aligned: usize) -> Result<usize, i32> {
+    let mut pre_nonlocal = c.nonlocal_baseline;
+    // An integrated GPU's memory lives in NonLocal (shared) segments, so only discrete devices
+    // read NonLocal growth as spill; integrated ones are bounded by the RAM floor below.
+    if c.wddm_adapter != 0 && !c.is_integrated {
+        if let Some(seg) = wddm::query_segments(c.wddm_adapter) {
+            pre_nonlocal = seg.nonlocal_usage as usize;
+            let guard = (c.wddm_headroom / 2).max(64 * MIB);
+            if wddm_spill_bytes(c, seg.nonlocal_usage) > 0
+                || (seg.local_budget > 0
+                    && seg.local_usage as usize + aligned + guard > seg.local_budget as usize)
+            {
+                return Err(-105);
+            }
+        }
+    }
+    if !c.is_integrated {
+        if let Some((free, _)) = c.sysman_state() {
+            let guard = if c.wddm_mode != 0 {
+                (c.wddm_headroom / 2).max(96 * MIB)
+            } else {
+                DISCRETE_SAFETY_BYTES
+            };
+            if aligned + guard > free {
+                return Err(-105);
+            }
+        }
+    } else if aligned > integrated_ram_safe_avail_bytes() {
+        return Err(-105);
+    }
+    Ok(pre_nonlocal)
+}
+
 /// Allocates `req_bytes` (rounded up to the page granularity) of device memory under the
 /// context budget. Discrete GPUs map physical pages into a reserved virtual range so a free
 /// returns VRAM immediately; integrated GPUs allocate one host USM copy that CPU and GPU share.
@@ -1197,33 +1289,10 @@ pub unsafe fn dk_vmm_alloc(
     let gran = c.vmm_granularity;
     let aligned = req.div_ceil(gran) * gran;
 
-    let mut pre_nonlocal = c.nonlocal_baseline;
-    if c.wddm_adapter != 0 {
-        if let Some(seg) = wddm::query_segments(c.wddm_adapter) {
-            pre_nonlocal = seg.nonlocal_usage as usize;
-            let guard = (c.wddm_headroom / 2).max(64 * MIB);
-            if wddm_spill_bytes(c.nonlocal_baseline, seg.nonlocal_usage) > 0
-                || (seg.local_budget > 0
-                    && seg.local_usage as usize + aligned + guard > seg.local_budget as usize)
-            {
-                return -105;
-            }
-        }
-    }
-    if !c.is_integrated {
-        if let Some((free, _)) = c.sysman_state() {
-            let guard = if c.wddm_mode != 0 {
-                (c.wddm_headroom / 2).max(96 * MIB)
-            } else {
-                DISCRETE_SAFETY_BYTES
-            };
-            if aligned + guard > free {
-                return -105;
-            }
-        }
-    } else if aligned > integrated_ram_safe_avail_bytes() {
-        return -105;
-    }
+    let pre_nonlocal = match admit_physical(c, aligned) {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
 
     {
         let Ok(mut a) = c.acct.lock() else {
@@ -1312,7 +1381,7 @@ pub unsafe fn dk_vmm_alloc(
     if c.wddm_adapter != 0 && !c.is_integrated {
         if let Some(seg) = wddm::query_segments(c.wddm_adapter) {
             if seg.nonlocal_usage as usize > pre_nonlocal + 4 * MIB
-                && wddm_spill_bytes(c.nonlocal_baseline, seg.nonlocal_usage) > 0
+                && wddm_spill_bytes(c, seg.nonlocal_usage) > 0
             {
                 free_device_pages(c, ptr, aligned, handle as u64);
                 release_budget();
@@ -1384,6 +1453,9 @@ pub unsafe fn dk_ipc_alloc_exportable(
         return -102;
     }
     let aligned = req_bytes.max(256).div_ceil(4096) * 4096;
+    if let Err(rc) = admit_physical(c, aligned) {
+        return rc;
+    }
     {
         let Ok(mut a) = c.acct.lock() else {
             return -1;
@@ -1496,45 +1568,39 @@ pub unsafe fn dk_host_alloc_pinned(bytes: usize, out_ptr: *mut *mut c_void) -> i
     let Some(g) = global() else {
         return crate::cpu_stubs::dk_host_alloc_pinned(bytes, out_ptr);
     };
-    let req = bytes.max(64);
-    let hd = HostMemAllocDesc {
-        stype: ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC,
-        p_next: std::ptr::null(),
-        flags: 0,
-    };
-    let mut p = std::ptr::null_mut();
-    let _pinned = pinned_alloc_lock();
-    pinned_reserve(req);
-    if (g.api.zeMemAllocHost)(host_context(g), &hd, req, 64, &mut p) != ZE_RESULT_SUCCESS
-        || p.is_null()
-    {
-        sub_saturating(&PINNED_HOST_BYTES, req);
+    let p = alloc_counted_host(g, bytes.max(64), 64);
+    if p.is_null() {
         return -1;
     }
     *out_ptr = p;
     0
 }
 
+/// Frees pinned or mapped host memory and removes the size its allocation counted.
 pub unsafe fn dk_host_free_pinned(ptr: *mut c_void) {
     if ptr.is_null() {
         return;
     }
     match global() {
         Some(g) => {
-            (g.api.zeMemFree)(host_context(g), ptr);
+            // Taken out before the free, so an allocation that reuses the address cannot have
+            // its own entry removed here.
+            let counted = pinned_sizes()
+                .lock()
+                .ok()
+                .and_then(|mut m| m.remove(&(ptr as usize)));
+            with_measured_host_nonlocal(|| (g.api.zeMemFree)(host_context(g), ptr));
+            if let Some(bytes) = counted {
+                sub_saturating(&PINNED_HOST_BYTES, bytes);
+            }
         }
         None => crate::cpu_stubs::dk_host_free_pinned(ptr),
     }
 }
 
-pub unsafe fn dk_host_free_pinned_sized(ptr: *mut c_void, bytes: usize) {
-    if ptr.is_null() {
-        return;
-    }
+/// The size recorded at allocation is what the free subtracts, so `_bytes` is not needed.
+pub unsafe fn dk_host_free_pinned_sized(ptr: *mut c_void, _bytes: usize) {
     dk_host_free_pinned(ptr);
-    if global().is_some() {
-        sub_saturating(&PINNED_HOST_BYTES, bytes.max(64));
-    }
 }
 
 /// Host USM is directly addressable by every device in the context at the same address.
@@ -1550,15 +1616,8 @@ pub unsafe fn dk_host_alloc_mapped_portable(
     let Some(g) = global() else {
         return crate::cpu_stubs::dk_host_alloc_mapped_portable(req, out_h, out_d);
     };
-    let hd = HostMemAllocDesc {
-        stype: ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC,
-        p_next: std::ptr::null(),
-        flags: 0,
-    };
-    let mut p = std::ptr::null_mut();
-    if (g.api.zeMemAllocHost)(host_context(g), &hd, req, 4096, &mut p) != ZE_RESULT_SUCCESS
-        || p.is_null()
-    {
+    let p = alloc_counted_host(g, req, 4096);
+    if p.is_null() {
         return -1;
     }
     std::ptr::write_bytes(p as *mut u8, 0, req);
@@ -1678,12 +1737,14 @@ pub unsafe fn dk_host_register_pinned(ptr: *mut c_void, mapped_bytes: usize) -> 
     let Some(import) = g.drivers[0].import_ptr else {
         return -1;
     };
-    let _pinned = pinned_alloc_lock();
-    if PINNED_HOST_BYTES.load(Ordering::Relaxed) + mapped_bytes > pinned_host_quota_bytes() {
+    // The quota check and the count happen together, so two imports cannot both pass it.
+    let prior = PINNED_HOST_BYTES.fetch_add(mapped_bytes, Ordering::Relaxed);
+    if prior + mapped_bytes > pinned_host_quota_bytes() {
+        sub_saturating(&PINNED_HOST_BYTES, mapped_bytes);
         return -106;
     }
-    pinned_reserve(mapped_bytes);
-    if import(g.drivers[0].driver, ptr, mapped_bytes) != ZE_RESULT_SUCCESS {
+    let rc = with_measured_host_nonlocal(|| import(g.drivers[0].driver, ptr, mapped_bytes));
+    if rc != ZE_RESULT_SUCCESS {
         sub_saturating(&PINNED_HOST_BYTES, mapped_bytes);
         return -1;
     }
@@ -1700,7 +1761,7 @@ pub unsafe fn dk_host_free_huge(ptr: *mut c_void, mapped_bytes: usize, is_regist
     if is_registered != 0 {
         if let Some(g) = global() {
             if let Some(release) = g.drivers[0].release_ptr {
-                release(g.drivers[0].driver, ptr);
+                with_measured_host_nonlocal(|| release(g.drivers[0].driver, ptr));
             }
         }
         if let Ok(mut r) = imported_ranges().lock() {

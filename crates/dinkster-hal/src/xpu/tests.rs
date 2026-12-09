@@ -2,8 +2,8 @@ use super::device;
 use super::ze::{DeviceMemAllocDesc, ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC};
 use super::XpuBackend;
 use crate::{
-    BackendKind, BackendRegistry, ComputeBackend, CudaBackend, DeviceBackend, GpuEvent,
-    PinnedHostBuffer, VmmAllocation,
+    BackendKind, BackendRegistry, ComputeBackend, CudaBackend, CudaIpcExportAllocation,
+    DeviceBackend, GpuEvent, MappedPortableBuffer, PinnedHostBuffer, VmmAllocation,
 };
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -238,6 +238,28 @@ fn test_xpu_concurrent_pinned_buffers_are_not_spill() {
     drop(VmmAllocation::alloc(&be, 2 * MIB).unwrap());
 }
 
+/// Mapped host buffers are pinned host memory: they count while alive, and their unsized free
+/// returns exactly what they counted.
+#[test]
+fn test_xpu_mapped_host_buffers_count_as_pinned() {
+    // Exclusive, so no other test changes the process-wide pinned count meanwhile.
+    let _vram = VRAM.write().unwrap_or_else(|e| e.into_inner());
+    if CudaBackend::device_count() == 0 {
+        return;
+    }
+    let xpu = XpuBackend::open(0, 1 << 30).unwrap();
+    let be = Arc::clone(xpu.compute_handle());
+    let before = be.memory_telemetry().pinned_host_bytes;
+    let mapped = MappedPortableBuffer::alloc(16 * MIB + 1).unwrap();
+    let pinned = PinnedHostBuffer::alloc(3 * MIB).unwrap();
+    let counted = be.memory_telemetry().pinned_host_bytes - before;
+    assert_eq!(counted, mapped.len_bytes() + 3 * MIB);
+    drop(mapped);
+    assert_eq!(be.memory_telemetry().pinned_host_bytes - before, 3 * MIB);
+    drop(pinned);
+    assert_eq!(be.memory_telemetry().pinned_host_bytes, before);
+}
+
 /// Simulates another process taking VRAM: the deficit must turn positive, new allocations
 /// must be refused instead of oversubscribing VRAM, freeing blocks must clear the deficit,
 /// and after the pressure ends the blocks re-promote with bit-identical contents.
@@ -299,10 +321,16 @@ fn test_xpu_external_pressure_demotes_and_repromotes() {
         be.vram_budget_bytes(),
         be.allocated_vram_bytes()
     );
-    assert!(
-        VmmAllocation::alloc(&be, block).is_err(),
-        "allocation admitted under external pressure"
-    );
+    for bytes in [8 * MIB, block] {
+        assert!(
+            VmmAllocation::alloc(&be, bytes).is_err(),
+            "{bytes}-byte allocation admitted under external pressure"
+        );
+        assert!(
+            CudaIpcExportAllocation::alloc(&be, bytes).is_err(),
+            "{bytes}-byte IPC export admitted under external pressure"
+        );
+    }
 
     // Demote tail blocks until the deficit clears, as BlockStreamer does.
     let mut demoted = 0;
