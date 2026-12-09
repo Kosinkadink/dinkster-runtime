@@ -31,10 +31,12 @@ __device__ __forceinline__ float gelu_tanh_f(float x) {
     return 0.5f * x * (1.0f + tanhf(k0 * (x + k1 * x * x * x)));
 }
 
+// Butterfly reduction: every lane ends with the sum, which callers such as the decode kernels
+// read in all lanes.
 __device__ __forceinline__ float warp_reduce_sum(float val) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        val += __shfl_down_sync(0xffffffffu, val, offset);
+        val += __shfl_xor_sync(0xffffffffu, val, offset);
     }
     return val;
 }
@@ -2267,6 +2269,7 @@ int dk_flash_attn_bf16(
     void* out, int B, int Sq, int Skv, int Hq, int Hkv, int head_dim,
     int is_causal, void* stream
 ) {
+    if (Hkv <= 0 || Hq % Hkv != 0) return -1;
     int64_t o_stride_s = (int64_t)Hq * head_dim;
     int64_t o_stride_b = (int64_t)Sq * o_stride_s;
     if (dk_fa2_fwd(
@@ -2307,6 +2310,7 @@ int dk_flash_attn_f16(
     void* out, int B, int Sq, int Skv, int Hq, int Hkv, int head_dim,
     int is_causal, void* stream
 ) {
+    if (Hkv <= 0 || Hq % Hkv != 0) return -1;
     int64_t o_stride_s = (int64_t)Hq * head_dim;
     int64_t o_stride_b = (int64_t)Sq * o_stride_s;
     if (dk_fa2_fwd(
