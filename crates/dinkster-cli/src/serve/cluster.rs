@@ -432,6 +432,9 @@ impl DaemonCluster {
         json!({
             "ok": true,
             "protocol_version": DKSV_VERSION,
+            "wire_abi_version": DKSV_VERSION,
+            "runtime_version": DK_RUNTIME_VERSION,
+            "git_sha": DK_GIT_SHA,
             "pid": std::process::id(),
             "uptime_ms": self.started_at.elapsed().as_secs_f64() * 1000.0,
             "cuda_initialized": any_cuda_init,
@@ -470,7 +473,7 @@ impl DaemonCluster {
         let mut resp_payload = PayloadBuilder::new();
 
         match op {
-            "ping" => {
+            "ping" | "hello" | "health" => {
                 let any_cuda = self
                     .slots
                     .read()
@@ -479,8 +482,11 @@ impl DaemonCluster {
                     .any(|m| m.try_lock().map(|s| s.backend.is_some()).unwrap_or(true));
                 let hdr = json!({
                     "ok": true,
-                    "op": "ping",
+                    "op": op,
                     "protocol_version": DKSV_VERSION,
+                    "wire_abi_version": DKSV_VERSION,
+                    "runtime_version": DK_RUNTIME_VERSION,
+                    "git_sha": DK_GIT_SHA,
                     "pid": std::process::id(),
                     "uptime_ms": self.started_at.elapsed().as_secs_f64() * 1000.0,
                     "cuda_initialized": any_cuda,
@@ -885,13 +891,44 @@ impl DaemonCluster {
             "neg_pooled",
         )?;
 
-        let x_name = if pview.find_desc("x").is_some() {
-            "x"
+        let sigmas = resolve_request_sigmas(req, pview, &be0, &mut ipc_scope)?;
+        let seed_mode = parse_request_seed_mode(req)?;
+        let req_seed = req.get("seed").and_then(|v| v.as_u64()).unwrap_or(0);
+        let batch_inds = parse_request_batch_inds(req);
+
+        let (x_dims, mut init_x) = if pview.find_desc("x").is_some() {
+            pview.require_f32_or_ipc("x", Some((&be0, &mut ipc_scope)))?
+        } else if pview.find_desc("latent").is_some() {
+            pview.require_f32_or_ipc("latent", Some((&be0, &mut ipc_scope)))?
+        } else if let Some(sh_arr) = req.get("shape").and_then(|v| v.as_array()) {
+            let mut sh = Vec::with_capacity(sh_arr.len());
+            for item in sh_arr {
+                sh.push(
+                    item.as_u64()
+                        .context("Non-integer dimension in header 'shape'")?
+                        as usize,
+                );
+            }
+            let n = prepare_seed_noise_f32(&sh, req_seed, seed_mode, batch_inds.as_deref())?;
+            let s0 = sigmas.first().copied().unwrap_or(1.0);
+            (sh, n.into_iter().map(|v| v * s0).collect())
         } else {
-            "latent"
+            bail!("diffusion_sample requires 'x'/'latent' tensor or header 'shape' + 'seed'");
         };
-        let (x_dims, init_x) = pview.require_f32_or_ipc(x_name, Some((&be0, &mut ipc_scope)))?;
-        let input_was_5d = x_dims.len() == 5;
+        if req
+            .get("add_noise")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            && (pview.find_desc("x").is_some() || pview.find_desc("latent").is_some())
+        {
+            let n = prepare_seed_noise_f32(&x_dims, req_seed, seed_mode, batch_inds.as_deref())?;
+            let s0 = sigmas.first().copied().unwrap_or(1.0);
+            for (dst, nv) in init_x.iter_mut().zip(n.iter()) {
+                *dst += *nv * s0;
+            }
+        }
+        let input_rank = x_dims.len();
+        let input_was_5d = input_rank == 5;
         let shape = DiffusionTensorShape::from_dims(&x_dims)?;
 
         let (aud_shape_opt, init_aud) = if pview.find_desc("audio_x").is_some() {
@@ -906,7 +943,6 @@ impl DaemonCluster {
         };
         let aud_t = parse_secondary_aud_t(req, aud_shape_opt.as_deref());
 
-        let sigmas = resolve_request_sigmas(req, pview, &be0, &mut ipc_scope)?;
         let sampler_str = req
             .get("sampler")
             .and_then(|v| v.as_str())
@@ -919,6 +955,7 @@ impl DaemonCluster {
             .or_else(|| req.get("cfg_scale"))
             .and_then(|v| v.as_f64())
             .unwrap_or(1.0) as f32;
+        let guidance_ext = parse_request_guidance_ext(req)?;
         let mgpu_mode = parse_mgpu_mode_str(
             req.get("mgpu_mode")
                 .and_then(|v| v.as_str())
@@ -994,7 +1031,6 @@ impl DaemonCluster {
                 borrowed.push(st.engine.as_mut());
             }
             let fam = borrowed[0].family_kind();
-            let out_c = borrowed[0].out_channels();
             let diff_cfg = (diff_softness.is_some() || orig_clean_opt.is_some()).then(|| {
                 DifferentialDiffusionConfig {
                     softness: diff_softness.unwrap_or(0.0),
@@ -1004,6 +1040,12 @@ impl DaemonCluster {
             });
             let guider = CFGGuider {
                 cfg_scale,
+                secondary_cfg_scale: guidance_ext.secondary_cfg_scale,
+                cfg_rescale: guidance_ext.cfg_rescale,
+                slg: guidance_ext.slg,
+                pag_or_stg: guidance_ext.pag_or_stg,
+                modality_guidance: guidance_ext.modality_guidance,
+                seed_mode,
                 sampler,
                 attention_policy: attn_opts.policy,
                 attention_options: Some(attn_opts),
@@ -1041,13 +1083,14 @@ impl DaemonCluster {
                     }
                 }
             }
+        let out_c = borrowed[0].out_channels();
             (fam, out_c, outcome?)
         };
         let exec_ms = t_exec.elapsed().as_secs_f64() * 1000.0;
 
         be0.bind_thread();
         let out_shape = DiffusionTensorShape { c: out_c, ..shape };
-        let out_dims = out_shape.to_vec_dims(!input_was_5d);
+        let out_dims = out_shape.to_vec_dims_ranked(input_rank);
         let mut zero_copy_out = false;
         if let Some(odesc) = pview
             .find_desc("ipc_output")
@@ -1099,6 +1142,7 @@ impl DaemonCluster {
             "request_id": req_id,
             "family": fam.as_str(),
             "attention_policy": attn_opts.policy.as_str(),
+            "seed_mode": seed_mode.as_str(),
             "asset_digest": digest,
             "devices_used": leased_ords,
             "num_gpus": leased_ords.len(),
@@ -1195,6 +1239,9 @@ fn write_ready_file_atomic(ready_file: &Path, endpoint: &str) -> Result<()> {
         "ok": true,
         "endpoint": endpoint,
         "protocol_version": DKSV_VERSION,
+        "wire_abi_version": DKSV_VERSION,
+        "runtime_version": DK_RUNTIME_VERSION,
+        "git_sha": DK_GIT_SHA,
         "pid": std::process::id(),
     }))?;
     std::fs::write(&tmp, &body)?;

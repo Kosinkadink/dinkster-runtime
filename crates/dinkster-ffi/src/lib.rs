@@ -3848,3 +3848,45 @@ pub unsafe extern "C" fn dk_ffi_attention_fwd(
         }
     }
 }
+
+/// Generates initial sampling noise into `out_f32` (`shape_ptr[0..ndim]`), defaulting to
+/// ComfyUI-identical CPU PyTorch MT19937 + Box-Muller (`"comfy_cpu_torch"`) when `mode_cstr`
+/// is null or empty, with `"gpu_philox"` available as an explicit opt-in mode.
+#[no_mangle]
+pub unsafe extern "C" fn dk_prepare_seed_noise_f32(
+    shape_ptr: *const usize,
+    ndim: usize,
+    seed: u64,
+    mode_cstr: *const c_char,
+    batch_inds_ptr: *const i64,
+    batch_inds_len: usize,
+    out_f32: *mut f32,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if shape_ptr.is_null() || out_f32.is_null() || ndim == 0 {
+            bail!("dk_prepare_seed_noise_f32 received null pointer or zero rank");
+        }
+        let shape = std::slice::from_raw_parts(shape_ptr, ndim);
+        let mode_opt = if mode_cstr.is_null() {
+            None
+        } else {
+            Some(cstr_to_str(mode_cstr)?)
+        };
+        let mode = dinkster_samplers::SeedNoiseMode::from_str_opt(mode_opt)?;
+        let batch_inds = if !batch_inds_ptr.is_null() && batch_inds_len > 0 {
+            Some(std::slice::from_raw_parts(batch_inds_ptr, batch_inds_len))
+        } else {
+            None
+        };
+        let noise = dinkster_samplers::prepare_seed_noise_f32(shape, seed, mode, batch_inds)?;
+        std::slice::from_raw_parts_mut(out_f32, noise.len()).copy_from_slice(&noise);
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}

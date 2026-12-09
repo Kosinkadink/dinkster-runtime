@@ -383,6 +383,7 @@ pub struct WanVaeEngine {
     z_dim: usize,
     image_channels: usize,
     patch_size: usize,
+    spatial_upscale_factor: usize,
 
     conv1: CausalConv3dSpec, // [2 * z_dim, 2 * z_dim, 1, 1, 1]
     conv2: CausalConv3dSpec, // [z_dim, z_dim, 1, 1, 1]
@@ -516,8 +517,20 @@ impl WanVaeEngine {
             pack_rms_gamma_f32(st, &format!("{pfx}decoder.head.0"), &mut builder)?;
         let dec_head_conv =
             pack_causal_conv3d_bf16(st, &format!("{pfx}decoder.head.2"), &mut builder)?;
-        let patch_size = if is_wan22 { 2usize } else { 1usize };
+        let patch_size = if is_wan22 && dec_head_conv.c_out >= 12 {
+            2usize
+        } else {
+            1usize
+        };
         let image_channels = dec_head_conv.c_out / (patch_size * patch_size);
+        let num_spatial_upsamples = match &dec_stages {
+            WanDecoderStages::Wan22(stages) => stages.iter().filter(|s| s.resample.is_some()).count(),
+            WanDecoderStages::Wan21(ops) => ops
+                .iter()
+                .filter(|op| matches!(op, Wan21OpSpec::Resample(_)))
+                .count(),
+        };
+        let spatial_upscale_factor = 1usize << num_spatial_upsamples;
 
         let decoder = WanDecoderSpec {
             conv1: dec_conv1,
@@ -667,6 +680,7 @@ impl WanVaeEngine {
             z_dim,
             image_channels,
             patch_size,
+            spatial_upscale_factor,
             conv1,
             conv2,
             decoder,
@@ -697,7 +711,7 @@ impl WanVaeEngine {
     }
 
     pub fn spatial_scale_factor(&self) -> usize {
-        8 * self.patch_size
+        self.spatial_upscale_factor * self.patch_size
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
@@ -1384,10 +1398,11 @@ impl WanVaeEngine {
                     take_x
                 };
 
+                let pad_tc = 2 * (tc.kt / 2);
                 let (tc_cache_ptr, tc_cache_len, tc_pad_zeros) = if prev_is_rep {
-                    (std::ptr::null(), 0, 2)
+                    (std::ptr::null(), 0, pad_tc)
                 } else {
-                    (prev_ptr, prev_len, 2usize.saturating_sub(prev_len))
+                    (prev_ptr, prev_len.min(pad_tc), pad_tc.saturating_sub(prev_len))
                 };
                 Self::exec_causal_conv3d_raw(
                     backend,
@@ -1540,7 +1555,8 @@ impl WanVaeEngine {
                     frame_bytes,
                     stream,
                 )?;
-                let tc_t_out = (1 + t_in - 3) / 2 + 1;
+                let prev_used = if tc.kt >= 3 { 1usize } else { 0usize };
+                let tc_t_out = (prev_used + t_in).saturating_sub(tc.kt) / 2 + 1;
                 let has_def = !is_wan22 && slot.has_deferred;
                 let conv_dst = if has_def {
                     (out_ptr as *mut u8).add(frame_bytes) as *mut c_void
@@ -1553,8 +1569,8 @@ impl WanVaeEngine {
                     w_base,
                     spatial_dst,
                     t_in,
-                    prev_ptr,
-                    1,
+                    if prev_used > 0 { prev_ptr } else { std::ptr::null() },
+                    prev_used,
                     0,
                     im2col_buf,
                     conv_dst,
@@ -1883,17 +1899,53 @@ impl WanVaeEngine {
         }
 
         let t_vid = if t_lat == 1 { 1 } else { 1 + 4 * (t_lat - 1) };
-        let h_dec = h_lat * 8;
-        let w_dec = w_lat * 8;
+        let h_dec = h_lat * self.spatial_upscale_factor;
+        let w_dec = w_lat * self.spatial_upscale_factor;
         let p = self.patch_size;
         let h_vid = h_dec * p;
         let w_vid = w_dec * p;
-        let dec_out_c = self.decoder.head_conv.c_out; // 3 for Wan 2.1, 12 for Wan 2.2
-        let max_ch = self.decoder.max_channels;
+        let dec_out_c = self.decoder.head_conv.c_out; // 3 for Wan 2.1, 12 for Wan 2.2, 4 for Qwen-Image 2.1
+        let peak_hw_ch = {
+            let mut ch = h_lat * w_lat * self.decoder.max_channels;
+            let mut cur_h = h_lat;
+            let mut cur_w = w_lat;
+            match &self.decoder.stages {
+                WanDecoderStages::Wan22(stages) => {
+                    for stg in stages {
+                        for rb in &stg.res_blocks {
+                            ch = ch.max(cur_h * cur_w * rb.in_dim.max(rb.out_dim));
+                        }
+                        if let Some(ref rs) = stg.resample {
+                            cur_h *= 2;
+                            cur_w *= 2;
+                            ch = ch.max(cur_h * cur_w * rs.conv2d.c_in.max(rs.conv2d.c_out));
+                        }
+                    }
+                }
+                WanDecoderStages::Wan21(ops) => {
+                    for op in ops {
+                        match op {
+                            Wan21OpSpec::Res(rb) => {
+                                ch = ch.max(cur_h * cur_w * rb.in_dim.max(rb.out_dim));
+                            }
+                            Wan21OpSpec::Attn(ab) => {
+                                ch = ch.max(cur_h * cur_w * ab.dim);
+                            }
+                            Wan21OpSpec::Resample(rs) => {
+                                cur_h *= 2;
+                                cur_w *= 2;
+                                ch = ch.max(cur_h * cur_w * rs.conv2d.c_in.max(rs.conv2d.c_out));
+                            }
+                        }
+                    }
+                }
+            }
+            ch.max(h_dec * w_dec * self.decoder.head_conv.c_in.max(dec_out_c))
+        };
 
-        // Worst-case 4-frame chunk spatial*channel activation elements
-        let max_chunk_elems = (4 * h_dec * w_dec * max_ch)
-            .max(t_lat * h_lat * w_lat * self.z_dim);
+        // Worst-case chunk spatial*channel activation elements (`t_chunk = 1` for single image `t_lat == 1`, `4` for video)
+        let max_t_chunk = if t_lat == 1 { 1 } else { 4 };
+        let max_chunk_elems = (max_t_chunk * peak_hw_ch).max(t_lat * h_lat * w_lat * self.z_dim);
         let mid_s = h_lat * w_lat;
         let mid_c = self.decoder.mid_attn.dim;
         let align = |v: usize| (v + 255) & !255;
@@ -1944,7 +1996,7 @@ impl WanVaeEngine {
         let z_batch_bytes = self.z_dim * t_lat * h_lat * w_lat * in_dtype.byte_size();
         let out_batch_bytes = self.image_channels * t_vid * h_vid * w_vid * out_dtype.byte_size();
 
-        let max_two_frame_cache_bytes = align(2 * h_dec * w_dec * max_ch * 2);
+        let max_two_frame_cache_bytes = align(2 * peak_hw_ch * 2);
 
         for bi in 0..b {
             let z_bi_dev = (z_dev as *const u8).add(bi * z_batch_bytes) as *const c_void;
@@ -1989,10 +2041,18 @@ impl WanVaeEngine {
             )?;
 
             if self.is_wan22 {
-                // `vae2_2.py:749-770`: `iter_ = t_lat` (1 latent frame per iteration, `first_chunk = (i == 0)`)
-                self.ensure_dec_caches(max_two_frame_cache_bytes)?;
+                // `vae2_2.py:749-770`: `iter_ = t_lat` (1 latent frame per iteration, `first_chunk = (i == 0)`).
+                // When `t_lat == 1` (e.g. Qwen-Image 2D or single-frame decode), causal temporal caches are never read!
+                let use_dec_caches = t_lat > 1;
+                if use_dec_caches {
+                    self.ensure_dec_caches(max_two_frame_cache_bytes)?;
+                }
                 let backend = Arc::clone(&self.backend);
-                let caches = &mut self.dec_caches[..];
+                let mut caches_opt: Option<&mut [GpuCausalCacheSlot]> = if use_dec_caches {
+                    Some(&mut self.dec_caches[..])
+                } else {
+                    None
+                };
                 let stages = match &self.decoder.stages {
                     WanDecoderStages::Wan22(s) => s.clone(),
                     _ => unreachable!(),
@@ -2033,7 +2093,7 @@ impl WanVaeEngine {
                         buf0,
                         std::ptr::null(),
                         0.0,
-                        Some(&mut *caches),
+                        caches_opt.as_deref_mut(),
                         &mut c_idx,
                         true,
                     )?;
@@ -2049,7 +2109,7 @@ impl WanVaeEngine {
                         cur_t,
                         cur_h,
                         cur_w,
-                        Some(&mut *caches),
+                        caches_opt.as_deref_mut(),
                         &mut c_idx,
                         true,
                     )?;
@@ -2079,7 +2139,7 @@ impl WanVaeEngine {
                         cur_t,
                         cur_h,
                         cur_w,
-                        Some(&mut *caches),
+                        caches_opt.as_deref_mut(),
                         &mut c_idx,
                         true,
                     )?;
@@ -2111,7 +2171,7 @@ impl WanVaeEngine {
                                 cur_t,
                                 cur_h,
                                 cur_w,
-                                Some(&mut *caches),
+                                caches_opt.as_deref_mut(),
                                 &mut c_idx,
                                 true,
                             )?;
@@ -2130,7 +2190,7 @@ impl WanVaeEngine {
                                 cur_t,
                                 cur_h,
                                 cur_w,
-                                Some(&mut *caches),
+                                caches_opt.as_deref_mut(),
                                 &mut c_idx,
                                 true,
                             )?;
@@ -2180,7 +2240,7 @@ impl WanVaeEngine {
                         s_base.add(off_vid_nthwc + dst_off) as *mut c_void,
                         std::ptr::null(),
                         0.0,
-                        Some(&mut *caches),
+                        caches_opt.as_deref_mut(),
                         &mut c_idx,
                         true,
                     )?;
@@ -2371,26 +2431,71 @@ impl WanVaeEngine {
             .context("WanVAE checkpoint does not include encoder weights")?
             .clone();
         let p = self.patch_size;
-        if h_vid % (8 * p) != 0 || w_vid % (8 * p) != 0 {
+        let sp_up = self.spatial_upscale_factor;
+        if h_vid % (sp_up * p) != 0 || w_vid % (sp_up * p) != 0 {
             bail!(
                 "WanVaeEngine::encode_device requires h_vid ({h_vid}), w_vid ({w_vid}) divisible by {}",
-                8 * p
+                sp_up * p
             );
         }
         let t_vid = 1 + ((t_vid_raw.saturating_sub(1)) / 4) * 4;
         let t_lat = 1 + (t_vid - 1) / 4;
         let h_p = h_vid / p;
         let w_p = w_vid / p;
-        let h_lat = h_p / 8;
-        let w_lat = w_p / 8;
+        let h_lat = h_p / sp_up;
+        let w_lat = w_p / sp_up;
         let enc_in_c = self.image_channels * p * p;
-        let max_ch = enc.max_channels;
+        let peak_enc_hw_ch = {
+            let mut ch = (h_p * w_p * enc_in_c.max(enc.conv1.c_out)).max(h_lat * w_lat * enc.max_channels);
+            let mut cur_h = h_p;
+            let mut cur_w = w_p;
+            match &enc.stages {
+                WanEncoderStages::Wan22(stages) => {
+                    for stg in stages {
+                        for rb in &stg.res_blocks {
+                            ch = ch.max(cur_h * cur_w * rb.in_dim.max(rb.out_dim));
+                        }
+                        if let Some(ref rs) = stg.resample {
+                            ch = ch.max(cur_h * cur_w * rs.conv2d.c_in);
+                            cur_h /= 2;
+                            cur_w /= 2;
+                            ch = ch.max(cur_h * cur_w * rs.conv2d.c_out);
+                        }
+                    }
+                }
+                WanEncoderStages::Wan21(ops) => {
+                    for op in ops {
+                        match op {
+                            Wan21OpSpec::Res(rb) => {
+                                ch = ch.max(cur_h * cur_w * rb.in_dim.max(rb.out_dim));
+                            }
+                            Wan21OpSpec::Attn(ab) => {
+                                ch = ch.max(cur_h * cur_w * ab.dim);
+                            }
+                            Wan21OpSpec::Resample(rs) => {
+                                ch = ch.max(cur_h * cur_w * rs.conv2d.c_in);
+                                cur_h /= 2;
+                                cur_w /= 2;
+                                ch = ch.max(cur_h * cur_w * rs.conv2d.c_out);
+                            }
+                        }
+                    }
+                }
+            }
+            ch.max(h_lat * w_lat * enc.mid_res0.out_dim.max(enc.head_conv.c_out))
+        };
         let mid_s = h_lat * w_lat;
         let mid_c = enc.mid_attn.dim;
 
-        let max_chunk_t = if self.is_wan22 { 4 } else { 2 };
-        let max_chunk_elems = (max_chunk_t * h_p * w_p * max_ch)
-            .max(t_lat * h_lat * w_lat * (2 * self.z_dim));
+        let max_chunk_t = if t_vid == 1 {
+            1
+        } else if self.is_wan22 {
+            4
+        } else {
+            2
+        };
+        let max_chunk_elems =
+            (max_chunk_t * peak_enc_hw_ch).max(t_lat * h_lat * w_lat * (2 * self.z_dim));
         let align = |v: usize| (v + 255) & !255;
 
         let mut cur = 0usize;
@@ -2442,7 +2547,7 @@ impl WanVaeEngine {
         };
         let x_batch_bytes = self.image_channels * t_vid_raw * h_vid * w_vid * in_dtype.byte_size();
         let mu_batch_bytes = self.z_dim * t_lat * h_lat * w_lat * out_dtype.byte_size();
-        let max_two_frame_cache_bytes = align(2 * h_p * w_p * max_ch * 2);
+        let max_two_frame_cache_bytes = align(2 * peak_enc_hw_ch * 2);
 
         for bi in 0..b {
             let x_bi_dev = (x_dev as *const u8).add(bi * x_batch_bytes) as *const c_void;
@@ -2468,7 +2573,7 @@ impl WanVaeEngine {
 
             let chunk_step = if self.is_wan22 { 4usize } else { 2usize };
             let iter_count = 1 + (t_vid - 1) / chunk_step;
-            let use_caches = self.is_wan22 || iter_count > 1;
+            let use_caches = iter_count > 1;
             let is_wan22 = self.is_wan22;
             let z_dim = self.z_dim;
             if use_caches {
@@ -2814,8 +2919,9 @@ impl WanVaeEngine {
             bail!("z len {} != expected {}", z_bcthw.len(), expected);
         }
         let t_vid = if t_lat == 1 { 1 } else { 1 + 4 * (t_lat - 1) };
-        let h_vid = h_lat * 8 * self.patch_size;
-        let w_vid = w_lat * 8 * self.patch_size;
+        let sp = self.spatial_scale_factor();
+        let h_vid = h_lat * sp;
+        let w_vid = w_lat * sp;
         let out_elems = b * self.image_channels * t_vid * h_vid * w_vid;
 
         let stream = self.backend.compute_stream();
@@ -2838,6 +2944,100 @@ impl WanVaeEngine {
         out_vmm.download_vec::<f32>(0, out_elems)
     }
 
+    /// Overlap-feathered 3D tiled decode (`tile = (tile_t, tile_h, tile_w)` in latent space,
+    /// defaults `(999, 32, 32)`, `overlap = (1, 8, 8)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_tiled_3d_f32(
+        &mut self,
+        z_bcthw: &[f32],
+        b: usize,
+        t_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+        tile_t: usize,
+        tile_h: usize,
+        tile_w: usize,
+        overlap_t: usize,
+        overlap_h: usize,
+        overlap_w: usize,
+    ) -> Result<Vec<f32>> {
+        let sp = self.spatial_scale_factor();
+        let t_vid = if t_lat == 1 { 1 } else { 1 + 4 * (t_lat - 1) };
+        let out_c = self.image_channels;
+        crate::tiled_nd::tiled_scale_multidim_f32(
+            z_bcthw,
+            &[b, self.z_dim, t_lat, h_lat, w_lat],
+            &[t_vid, h_lat * sp, w_lat * sp],
+            out_c,
+            &[tile_t.max(1), tile_h.max(4), tile_w.max(4)],
+            &[overlap_t, overlap_h, overlap_w],
+            &[if t_lat == 1 { 1.0 } else { 4.0 }, sp as f64, sp as f64],
+            |tile_in, t_sh| {
+                let (tb, _, tt, th, tw) = (t_sh[0], t_sh[1], t_sh[2], t_sh[3], t_sh[4]);
+                let to = if tt == 1 { 1 } else { 1 + 4 * (tt - 1) };
+                let out = self.decode_host_f32(tile_in, tb, tt, th, tw)?;
+                Ok((out, vec![to, th * sp, tw * sp]))
+            },
+        )
+    }
+
+    /// Overlap-feathered 3D tiled encode (`tile_px = (9999, 512, 512)`, `overlap_px = (4, 64, 64)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_tiled_3d_f32(
+        &mut self,
+        x_bcthw: &[f32],
+        b: usize,
+        t_vid: usize,
+        h_vid: usize,
+        w_vid: usize,
+        tile_t_px: usize,
+        tile_h_px: usize,
+        tile_w_px: usize,
+        overlap_t_px: usize,
+        overlap_h_px: usize,
+        overlap_w_px: usize,
+    ) -> Result<Vec<f32>> {
+        let sp = self.spatial_scale_factor();
+        let t_eff = 1 + ((t_vid.saturating_sub(1)) / 4) * 4;
+        let t_lat = 1 + (t_eff - 1) / 4;
+        let h_lat = h_vid / sp;
+        let w_lat = w_vid / sp;
+        let z_dim = self.z_dim;
+        let th = ((tile_h_px / sp).max(4)) * sp;
+        let tw = ((tile_w_px / sp).max(4)) * sp;
+        let oh = ((overlap_h_px / sp).max(1)) * sp;
+        let ow = ((overlap_w_px / sp).max(1)) * sp;
+        let tt = if tile_t_px >= t_vid {
+            t_vid
+        } else {
+            1 + ((tile_t_px.saturating_sub(1)) / 4).max(1) * 4
+        };
+        let ot = if tile_t_px >= t_vid {
+            0
+        } else {
+            ((overlap_t_px / 4).max(1)) * 4
+        };
+        crate::tiled_nd::tiled_scale_multidim_f32(
+            x_bcthw,
+            &[b, self.image_channels, t_vid, h_vid, w_vid],
+            &[t_lat, h_lat, w_lat],
+            z_dim,
+            &[tt, th, tw],
+            &[ot, oh, ow],
+            &[
+                if t_vid == 1 { 1.0 } else { 0.25 },
+                1.0 / (sp as f64),
+                1.0 / (sp as f64),
+            ],
+            |tile_in, t_sh| {
+                let (tb, _, ttv, thv, twv) = (t_sh[0], t_sh[1], t_sh[2], t_sh[3], t_sh[4]);
+                let tl = 1 + (ttv.saturating_sub(1)) / 4;
+                let out = self.encode_host_f32(tile_in, tb, ttv, thv, twv)?;
+                Ok((out, vec![tl, thv / sp, twv / sp]))
+            },
+        )
+    }
+
     pub fn encode_host_f32(
         &mut self,
         x_bcthw: &[f32],
@@ -2852,8 +3052,9 @@ impl WanVaeEngine {
         }
         let t_eff = 1 + ((t_vid.saturating_sub(1)) / 4) * 4;
         let t_lat = 1 + (t_eff - 1) / 4;
-        let h_lat = h_vid / (8 * self.patch_size);
-        let w_lat = w_vid / (8 * self.patch_size);
+        let sp = self.spatial_scale_factor();
+        let h_lat = h_vid / sp;
+        let w_lat = w_vid / sp;
         let out_elems = b * self.z_dim * t_lat * h_lat * w_lat;
 
         let stream = self.backend.compute_stream();

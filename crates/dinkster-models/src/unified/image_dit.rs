@@ -27,6 +27,14 @@ enum FluxLoadedSlot {
         runner: FluxStructuralConcatRunner,
         concat_vmm: Option<VmmAllocation>,
     },
+    KontextRef {
+        ref_vmm: VmmAllocation,
+        b_ref: usize,
+        h_ref: usize,
+        w_ref: usize,
+        method: KontextRefMethod,
+        envelope: ControlSlotEnvelope,
+    },
 }
 
 pub struct UnifiedFluxModel {
@@ -322,6 +330,44 @@ impl DiffusionModel for UnifiedFluxModel {
                         concat_vmm: None,
                     });
                 }
+                "kontext_ref" | "kontext" | "reference_latent" => {
+                    let hint = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("Flux kontext_ref slot requires 'hint' latent [B, 16, H_r, W_r]")?;
+                    if spec.hint_shape.len() != 4 || spec.hint_shape[1] != self.engine.out_channels() {
+                        bail!(
+                            "Flux kontext_ref hint expected [B, {}, H_r, W_r], got {:?}",
+                            self.engine.out_channels(),
+                            spec.hint_shape
+                        );
+                    }
+                    let (b_r, h_r, w_r) = (spec.hint_shape[0], spec.hint_shape[2], spec.hint_shape[3]);
+                    let mut ref_data = hint.as_ref().clone();
+                    if spec.apply_process_in {
+                        if self.kind == DiffusionFamilyKind::Flux1 {
+                            for v in &mut ref_data {
+                                *v = (*v - 0.1159) * 0.3611;
+                            }
+                        }
+                    }
+                    let ref_vmm = VmmAllocation::alloc(&self.backend, (ref_data.len() * 4).max(256))?;
+                    ref_vmm.copy_from_host_async(
+                        0,
+                        bytemuck::cast_slice(&ref_data),
+                        self.backend.compute_stream(),
+                    )?;
+                    self.backend.sync_compute()?;
+                    let method = KontextRefMethod::from_name(spec.ref_mode.as_deref());
+                    self.control_slots.push(FluxLoadedSlot::KontextRef {
+                        ref_vmm,
+                        b_ref: b_r,
+                        h_ref: h_r,
+                        w_ref: w_r,
+                        method,
+                        envelope: spec.envelope,
+                    });
+                }
                 other => bail!("Unsupported control_slot kind '{other}' for Flux family"),
             }
         }
@@ -331,6 +377,7 @@ impl DiffusionModel for UnifiedFluxModel {
         self.control_slots.clear();
         self.engine.clear_control_residual_slots();
         self.engine.clear_uso_post_txt_prefix();
+        self.engine.clear_kontext_refs();
     }
     fn update_control_step(
         &mut self,
@@ -509,12 +556,15 @@ impl DiffusionModel for UnifiedFluxModel {
         let (ctx_ptr, _, y_ptr, _, _) = self.cond_cache.ensure_cond(&self.backend, active_cond)?;
         let g_arr = active_cond.guidance.map(|g| [g]);
 
-        // 2. Attach FluxControlNet residual ops & USO Style post-`txt_in` prefix
+        // 2. Attach FluxControlNet residual ops, USO Style post-`txt_in` prefix, & Kontext reference latents
         self.engine.clear_control_residual_slots();
         self.engine.clear_uso_post_txt_prefix();
+        self.engine.clear_kontext_refs();
         let n_double = self.engine.depth_double();
         let n_single = self.engine.depth_single();
         let tot_flux_blocks = (n_double + n_single).max(1);
+        let mut kontext_slots = Vec::new();
+        let mut kontext_method = KontextRefMethod::Auto;
 
         for slot in &mut self.control_slots {
             match slot {
@@ -580,8 +630,39 @@ impl DiffusionModel for UnifiedFluxModel {
                         self.engine.set_uso_post_txt_prefix(u_ptr, b_u, s_u);
                     }
                 }
+                FluxLoadedSlot::KontextRef {
+                    ref_vmm,
+                    b_ref,
+                    h_ref,
+                    w_ref,
+                    method,
+                    envelope,
+                } => {
+                    let (_, _, active) = if b_lanes == 1 && active_cond.is_uncond_lane {
+                        let (lf2, bw, _) = envelope.evaluate_step_grid(percent, 2, 1, &[0], 1, None);
+                        let sc = lf2[1] * bw[0];
+                        (vec![sc], vec![1.0], sc.abs() > 1e-8)
+                    } else {
+                        envelope.evaluate_step_grid(percent, b_lanes, 1, &[0], 1, None)
+                    };
+                    if active {
+                        if *method != KontextRefMethod::Auto {
+                            kontext_method = *method;
+                        }
+                        kontext_slots.push(KontextRefDeviceSlot {
+                            dev_addr: ref_vmm.as_ptr() as usize,
+                            dtype: DType::F32,
+                            b: *b_ref,
+                            h_orig: *h_ref,
+                            w_orig: *w_ref,
+                        });
+                    }
+                }
                 _ => {}
             }
+        }
+        if !kontext_slots.is_empty() {
+            self.engine.set_kontext_refs(kontext_slots, kontext_method);
         }
 
         let res = if tile_yx_patch_offset.0.abs() > 1e-6 || tile_yx_patch_offset.1.abs() > 1e-6 {
@@ -619,6 +700,7 @@ impl DiffusionModel for UnifiedFluxModel {
         };
         self.engine.clear_control_residual_slots();
         self.engine.clear_uso_post_txt_prefix();
+        self.engine.clear_kontext_refs();
         res
     }
     fn forward_raw_host_f32(
@@ -648,6 +730,7 @@ impl DiffusionModel for UnifiedFluxModel {
         self.host_io.finish(&self.backend, out_elems)
     }
 }
+
 
 
 struct NextDiTLoadedSlot {
@@ -967,6 +1050,7 @@ impl DiffusionModel for UnifiedNextDiTModel {
         self.host_io.finish(&self.backend, out_elems)
     }
 }
+
 
 
 enum QwenLoadedSlot {
@@ -1566,5 +1650,842 @@ impl DiffusionModel for UnifiedQwenImageModel {
             )?;
         }
         self.host_io.finish(&self.backend, out_elems)
+    }
+}
+
+// ============================================================================
+// Unified Image DiT Adapters (`SD3 / SD3.5`, `HiDream-I1/E1`, `AuraFlow`, `Sana`, `StableCascade`)
+// ============================================================================
+
+pub struct UnifiedSd3Model {
+    backend: Arc<CudaBackend>,
+    pub engine: Sd3MmditEngine,
+    cond_cache: CondDeviceCache,
+    host_io: ReusableHostIo,
+}
+
+impl UnifiedSd3Model {
+    pub fn new(backend: Arc<CudaBackend>, engine: Sd3MmditEngine) -> Self {
+        Self {
+            backend,
+            engine,
+            cond_cache: CondDeviceCache::default(),
+            host_io: ReusableHostIo::default(),
+        }
+    }
+}
+
+impl ParkableStage for UnifiedSd3Model {
+    fn stage_name(&self) -> &str {
+        self.engine.stage_name()
+    }
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.cond_cache.clear();
+        self.host_io.clear();
+        self.engine.park_to_host()
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.engine.resume_on_gpu(headroom_bytes)
+    }
+}
+
+impl DiffusionModel for UnifiedSd3Model {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::Sd3
+    }
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        FamilyMediaDescriptor::flux_mmdit()
+    }
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+    fn in_channels(&self) -> usize {
+        self.engine.in_channels()
+    }
+    fn out_channels(&self) -> usize {
+        self.engine.out_channels()
+    }
+    fn context_dim(&self) -> usize {
+        self.engine.context_in_dim()
+    }
+    fn patch_size(&self) -> usize {
+        self.engine.patch_size()
+    }
+    fn num_resident_blocks(&self) -> usize {
+        self.engine.num_resident_blocks()
+    }
+    fn total_blocks(&self) -> usize {
+        self.engine.total_blocks()
+    }
+    fn default_cache_shift_hint(&self) -> f64 {
+        3.0
+    }
+    fn mapped_vmm_bytes(&self) -> usize {
+        self.engine.mapped_vmm_bytes()
+    }
+    fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.engine.attach_adapter_hooks(hooks)
+    }
+    fn clear_adapter_hooks(&mut self) {
+        self.engine.clear_adapter_hooks();
+    }
+    fn update_hook_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        self.engine
+            .update_hook_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
+    }
+    fn set_window_plan_layers(&mut self, _layers: Vec<WindowPlanLayer>) {}
+    fn clear_window_plan(&mut self) {}
+
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        let (ctx_ptr, _, y_ptr, _, _) = self.cond_cache.ensure_cond(&self.backend, cond)?;
+        let b_lanes = (shape.b * shape.f).max(1);
+        self.engine.forward_device(
+            x_dev,
+            x_dtype,
+            timesteps,
+            ctx_ptr,
+            cond.s_txt,
+            y_ptr,
+            out_dev,
+            out_dtype,
+            b_lanes,
+            shape.h,
+            shape.w,
+            tile_yx_patch_offset,
+            full_spatial_hw,
+        )
+    }
+
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let out_elems = shape.b * shape.f * self.engine.out_channels() * shape.h * shape.w;
+        let (x_ptr, out_ptr) = self.host_io.prepare(&self.backend, x_f32, out_elems)?;
+        unsafe {
+            self.forward_raw_device(
+                x_ptr,
+                DType::F32,
+                shape,
+                timesteps,
+                cond,
+                tile_yx_patch_offset,
+                full_spatial_hw,
+                out_ptr,
+                DType::F32,
+            )?;
+        }
+        self.host_io.finish(&self.backend, out_elems)
+    }
+}
+
+pub struct UnifiedHiDreamModel {
+    backend: Arc<CudaBackend>,
+    pub engine: HiDreamEngine,
+    cond_cache: CondDeviceCache,
+    host_io: ReusableHostIo,
+    edit_cond_vmm: Option<(VmmAllocation, usize, usize, usize, ControlSlotEnvelope)>,
+    step_state: ActiveStepState,
+}
+
+impl UnifiedHiDreamModel {
+    pub fn new(backend: Arc<CudaBackend>, engine: HiDreamEngine) -> Self {
+        Self {
+            backend,
+            engine,
+            cond_cache: CondDeviceCache::default(),
+            host_io: ReusableHostIo::default(),
+            edit_cond_vmm: None,
+            step_state: ActiveStepState::new(),
+        }
+    }
+}
+
+impl ParkableStage for UnifiedHiDreamModel {
+    fn stage_name(&self) -> &str {
+        self.engine.stage_name()
+    }
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.cond_cache.clear();
+        self.host_io.clear();
+        self.engine.park_to_host()
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.engine.resume_on_gpu(headroom_bytes)
+    }
+}
+
+impl DiffusionModel for UnifiedHiDreamModel {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::HiDream
+    }
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        FamilyMediaDescriptor::flux_mmdit()
+    }
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+    fn in_channels(&self) -> usize {
+        self.engine.in_channels()
+    }
+    fn out_channels(&self) -> usize {
+        self.engine.out_channels()
+    }
+    fn context_dim(&self) -> usize {
+        self.engine.context_in_dim()
+    }
+    fn patch_size(&self) -> usize {
+        self.engine.patch_size()
+    }
+    fn num_resident_blocks(&self) -> usize {
+        self.engine.num_resident_blocks()
+    }
+    fn total_blocks(&self) -> usize {
+        self.engine.total_blocks()
+    }
+    fn default_cache_shift_hint(&self) -> f64 {
+        3.0
+    }
+    fn mapped_vmm_bytes(&self) -> usize {
+        self.engine.mapped_vmm_bytes()
+            + self
+                .edit_cond_vmm
+                .as_ref()
+                .map(|t| t.0.mapped_bytes())
+                .unwrap_or(0)
+    }
+    fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.engine.attach_adapter_hooks(hooks)
+    }
+    fn clear_adapter_hooks(&mut self) {
+        self.engine.clear_adapter_hooks();
+    }
+    fn update_hook_step_scales(
+        &mut self,
+        _curr_sigma: f32,
+        _max_sigma: f32,
+        _b_lanes: usize,
+        _lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        Ok(0)
+    }
+    fn set_window_plan_layers(&mut self, _layers: Vec<WindowPlanLayer>) {}
+    fn clear_window_plan(&mut self) {}
+
+    fn attach_control_slots(&mut self, slots: Vec<ControlSlotSpec>) -> Result<usize> {
+        self.clear_control_slots();
+        for spec in slots {
+            let kind = spec
+                .kind_override
+                .as_deref()
+                .unwrap_or("edit_image_cond")
+                .to_ascii_lowercase();
+            match kind.as_str() {
+                "edit_image_cond" | "image_cond" | "reference_latent" | "structural_concat" => {
+                    let hint = spec
+                        .hint_f32
+                        .as_ref()
+                        .context("HiDream-E1 edit_image_cond requires 'hint' latent [B, 16, H, W]")?;
+                    if spec.hint_shape.len() != 4 || spec.hint_shape[1] != self.engine.in_channels() {
+                        bail!(
+                            "HiDream-E1 edit_image_cond expected [B, {}, H, W], got {:?}",
+                            self.engine.in_channels(),
+                            spec.hint_shape
+                        );
+                    }
+                    let (b_r, h_r, w_r) = (spec.hint_shape[0], spec.hint_shape[2], spec.hint_shape[3]);
+                    let mut data = hint.as_ref().clone();
+                    if spec.apply_process_in {
+                        for v in &mut data {
+                            *v = (*v - 0.1159) * 0.3611;
+                        }
+                    }
+                    let vmm = VmmAllocation::alloc(&self.backend, (data.len() * 4).max(256))?;
+                    vmm.copy_from_host_async(
+                        0,
+                        bytemuck::cast_slice(&data),
+                        self.backend.compute_stream(),
+                    )?;
+                    self.backend.sync_compute()?;
+                    self.edit_cond_vmm = Some((vmm, b_r, h_r, w_r, spec.envelope));
+                }
+                other => bail!("Unsupported control_slot kind '{other}' for HiDream family"),
+            }
+        }
+        Ok(usize::from(self.edit_cond_vmm.is_some()))
+    }
+
+    fn clear_control_slots(&mut self) {
+        self.edit_cond_vmm = None;
+        self.engine.clear_edit_image_cond();
+    }
+
+    fn update_control_step(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        step_percent_override: Option<f32>,
+        _total_frames: Option<usize>,
+        _active_t_indices: Option<&[usize]>,
+        _y_norm: (f32, f32),
+        _x_norm: (f32, f32),
+    ) -> Result<()> {
+        self.step_state.sigma = curr_sigma;
+        self.step_state.max_sigma = max_sigma;
+        self.step_state.percent = step_percent_override
+            .unwrap_or_else(|| family_sigma_to_percent(DiffusionFamilyKind::HiDream, curr_sigma, max_sigma));
+        self.step_state.percent_explicit = step_percent_override.is_some();
+        Ok(())
+    }
+
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        _tile_yx_patch_offset: (f32, f32),
+        _full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        let (ctx_ptr, _, y_ptr, _, _) = self.cond_cache.ensure_cond(&self.backend, cond)?;
+        let b_lanes = (shape.b * shape.f).max(1);
+        self.engine.clear_edit_image_cond();
+        if let Some((ref vmm, b_r, h_r, w_r, ref env)) = self.edit_cond_vmm {
+            let pct = self.step_state.effective_percent(DiffusionFamilyKind::HiDream, timesteps);
+            let (_, _, active) = if b_lanes == 1 && cond.is_uncond_lane {
+                let (lf2, bw, _) = env.evaluate_step_grid(pct, 2, 1, &[0], 1, None);
+                let sc = lf2[1] * bw[0];
+                (vec![sc], vec![1.0], sc.abs() > 1e-8)
+            } else {
+                env.evaluate_step_grid(pct, b_lanes, 1, &[0], 1, None)
+            };
+            if active && h_r == shape.h && w_r == shape.w {
+                self.engine
+                    .set_edit_image_cond(vmm.as_ptr() as usize, DType::F32, b_r, h_r, w_r);
+            }
+        }
+        let res = self.engine.forward_device(
+            x_dev,
+            x_dtype,
+            timesteps,
+            ctx_ptr,
+            cond.s_txt,
+            y_ptr,
+            out_dev,
+            out_dtype,
+            b_lanes,
+            shape.h,
+            shape.w,
+        );
+        self.engine.clear_edit_image_cond();
+        res
+    }
+
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let out_elems = shape.b * shape.f * self.engine.out_channels() * shape.h * shape.w;
+        let (x_ptr, out_ptr) = self.host_io.prepare(&self.backend, x_f32, out_elems)?;
+        unsafe {
+            self.forward_raw_device(
+                x_ptr,
+                DType::F32,
+                shape,
+                timesteps,
+                cond,
+                tile_yx_patch_offset,
+                full_spatial_hw,
+                out_ptr,
+                DType::F32,
+            )?;
+        }
+        self.host_io.finish(&self.backend, out_elems)
+    }
+}
+
+pub struct UnifiedAuraFlowModel {
+    backend: Arc<CudaBackend>,
+    pub engine: AuraFlowEngine,
+    cond_cache: CondDeviceCache,
+    host_io: ReusableHostIo,
+}
+
+impl UnifiedAuraFlowModel {
+    pub fn new(backend: Arc<CudaBackend>, engine: AuraFlowEngine) -> Self {
+        Self {
+            backend,
+            engine,
+            cond_cache: CondDeviceCache::default(),
+            host_io: ReusableHostIo::default(),
+        }
+    }
+}
+
+impl ParkableStage for UnifiedAuraFlowModel {
+    fn stage_name(&self) -> &str {
+        self.engine.stage_name()
+    }
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.cond_cache.clear();
+        self.host_io.clear();
+        self.engine.park_to_host()
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.engine.resume_on_gpu(headroom_bytes)
+    }
+}
+
+impl DiffusionModel for UnifiedAuraFlowModel {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::AuraFlow
+    }
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        FamilyMediaDescriptor::flux_mmdit()
+    }
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+    fn in_channels(&self) -> usize {
+        self.engine.in_channels()
+    }
+    fn out_channels(&self) -> usize {
+        self.engine.out_channels()
+    }
+    fn context_dim(&self) -> usize {
+        self.engine.context_in_dim()
+    }
+    fn patch_size(&self) -> usize {
+        self.engine.patch_size()
+    }
+    fn num_resident_blocks(&self) -> usize {
+        self.engine.num_resident_blocks()
+    }
+    fn total_blocks(&self) -> usize {
+        self.engine.total_blocks()
+    }
+    fn default_cache_shift_hint(&self) -> f64 {
+        1.73
+    }
+    fn mapped_vmm_bytes(&self) -> usize {
+        self.engine.mapped_vmm_bytes()
+    }
+    fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.engine.attach_adapter_hooks(hooks)
+    }
+    fn clear_adapter_hooks(&mut self) {
+        self.engine.clear_adapter_hooks();
+    }
+    fn update_hook_step_scales(
+        &mut self,
+        curr_sigma: f32,
+        max_sigma: f32,
+        b_lanes: usize,
+        lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        self.engine
+            .update_hook_step_scales(curr_sigma, max_sigma, b_lanes, lane_mult_overrides)
+    }
+    fn set_window_plan_layers(&mut self, _layers: Vec<WindowPlanLayer>) {}
+    fn clear_window_plan(&mut self) {}
+
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        _tile_yx_patch_offset: (f32, f32),
+        _full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        let (ctx_ptr, _, _, _, _) = self.cond_cache.ensure_cond(&self.backend, cond)?;
+        let b_lanes = (shape.b * shape.f).max(1);
+        self.engine.forward_device(
+            x_dev,
+            x_dtype,
+            timesteps,
+            ctx_ptr,
+            cond.s_txt,
+            out_dev,
+            out_dtype,
+            b_lanes,
+            shape.h,
+            shape.w,
+        )
+    }
+
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let out_elems = shape.b * shape.f * self.engine.out_channels() * shape.h * shape.w;
+        let (x_ptr, out_ptr) = self.host_io.prepare(&self.backend, x_f32, out_elems)?;
+        unsafe {
+            self.forward_raw_device(
+                x_ptr,
+                DType::F32,
+                shape,
+                timesteps,
+                cond,
+                tile_yx_patch_offset,
+                full_spatial_hw,
+                out_ptr,
+                DType::F32,
+            )?;
+        }
+        self.host_io.finish(&self.backend, out_elems)
+    }
+}
+
+pub struct UnifiedSanaModel {
+    backend: Arc<CudaBackend>,
+    pub engine: SanaImageEngine,
+    cond_cache: CondDeviceCache,
+    host_io: ReusableHostIo,
+}
+
+impl UnifiedSanaModel {
+    pub fn new(backend: Arc<CudaBackend>, engine: SanaImageEngine) -> Self {
+        Self {
+            backend,
+            engine,
+            cond_cache: CondDeviceCache::default(),
+            host_io: ReusableHostIo::default(),
+        }
+    }
+}
+
+impl ParkableStage for UnifiedSanaModel {
+    fn stage_name(&self) -> &str {
+        self.engine.stage_name()
+    }
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.cond_cache.clear();
+        self.host_io.clear();
+        self.engine.park_to_host()
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.engine.resume_on_gpu(headroom_bytes)
+    }
+}
+
+impl DiffusionModel for UnifiedSanaModel {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::Sana
+    }
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        FamilyMediaDescriptor::flux_mmdit()
+    }
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+    fn in_channels(&self) -> usize {
+        self.engine.in_channels()
+    }
+    fn out_channels(&self) -> usize {
+        self.engine.out_channels()
+    }
+    fn context_dim(&self) -> usize {
+        self.engine.context_in_dim()
+    }
+    fn patch_size(&self) -> usize {
+        self.engine.patch_size()
+    }
+    fn num_resident_blocks(&self) -> usize {
+        self.engine.num_resident_blocks()
+    }
+    fn total_blocks(&self) -> usize {
+        self.engine.total_blocks()
+    }
+    fn default_cache_shift_hint(&self) -> f64 {
+        3.0
+    }
+    fn mapped_vmm_bytes(&self) -> usize {
+        self.engine.mapped_vmm_bytes()
+    }
+    fn attach_adapter_hooks(&mut self, _hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        Ok(0)
+    }
+    fn clear_adapter_hooks(&mut self) {}
+    fn update_hook_step_scales(
+        &mut self,
+        _curr_sigma: f32,
+        _max_sigma: f32,
+        _b_lanes: usize,
+        _lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        Ok(0)
+    }
+    fn set_window_plan_layers(&mut self, _layers: Vec<WindowPlanLayer>) {}
+    fn clear_window_plan(&mut self) {}
+
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        _tile_yx_patch_offset: (f32, f32),
+        _full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        let (ctx_ptr, _, _, _, _) = self.cond_cache.ensure_cond(&self.backend, cond)?;
+        let b_lanes = (shape.b * shape.f).max(1);
+        self.engine.forward_device(
+            x_dev,
+            x_dtype,
+            timesteps,
+            ctx_ptr,
+            cond.s_txt,
+            out_dev,
+            out_dtype,
+            b_lanes,
+            shape.h,
+            shape.w,
+        )
+    }
+
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let out_elems = shape.b * shape.f * self.engine.out_channels() * shape.h * shape.w;
+        let (x_ptr, out_ptr) = self.host_io.prepare(&self.backend, x_f32, out_elems)?;
+        unsafe {
+            self.forward_raw_device(
+                x_ptr,
+                DType::F32,
+                shape,
+                timesteps,
+                cond,
+                tile_yx_patch_offset,
+                full_spatial_hw,
+                out_ptr,
+                DType::F32,
+            )?;
+        }
+        self.host_io.finish(&self.backend, out_elems)
+    }
+}
+
+pub struct UnifiedStableCascadeModel {
+    backend: Arc<CudaBackend>,
+    pub engine: StableCascadeEngine,
+}
+
+impl UnifiedStableCascadeModel {
+    pub fn new(backend: Arc<CudaBackend>, engine: StableCascadeEngine) -> Self {
+        Self { backend, engine }
+    }
+}
+
+impl ParkableStage for UnifiedStableCascadeModel {
+    fn stage_name(&self) -> &str {
+        self.engine.stage_name()
+    }
+    fn is_parked(&self) -> bool {
+        self.engine.is_parked()
+    }
+    fn park_to_host(&mut self) -> Result<usize> {
+        self.engine.park_to_host()
+    }
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.engine.resume_on_gpu(headroom_bytes)
+    }
+}
+
+impl DiffusionModel for UnifiedStableCascadeModel {
+    fn family_kind(&self) -> DiffusionFamilyKind {
+        DiffusionFamilyKind::StableCascade
+    }
+    fn media_descriptor(&self) -> FamilyMediaDescriptor {
+        FamilyMediaDescriptor::conv_unet_animatediff()
+    }
+    fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
+    }
+    fn in_channels(&self) -> usize {
+        self.engine.in_channels()
+    }
+    fn out_channels(&self) -> usize {
+        self.engine.out_channels()
+    }
+    fn context_dim(&self) -> usize {
+        self.engine.context_in_dim()
+    }
+    fn patch_size(&self) -> usize {
+        self.engine.patch_size()
+    }
+    fn num_resident_blocks(&self) -> usize {
+        self.engine.total_blocks()
+    }
+    fn total_blocks(&self) -> usize {
+        self.engine.total_blocks()
+    }
+    fn mapped_vmm_bytes(&self) -> usize {
+        self.engine.mapped_vmm_bytes()
+    }
+    fn attach_adapter_hooks(&mut self, _hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        Ok(0)
+    }
+    fn clear_adapter_hooks(&mut self) {}
+    fn update_hook_step_scales(
+        &mut self,
+        _curr_sigma: f32,
+        _max_sigma: f32,
+        _b_lanes: usize,
+        _lane_mult_overrides: Option<&[f32]>,
+    ) -> Result<u64> {
+        Ok(0)
+    }
+    fn set_window_plan_layers(&mut self, _layers: Vec<WindowPlanLayer>) {}
+    fn clear_window_plan(&mut self) {}
+
+    fn attach_control_slots(&mut self, slots: Vec<ControlSlotSpec>) -> Result<usize> {
+        self.clear_control_slots();
+        for spec in slots {
+            let hint = spec
+                .hint_f32
+                .as_ref()
+                .context("StableCascade StageB effnet slot requires 'hint' [B, 16, H_p, W_p]")?;
+            if spec.hint_shape.len() != 4 {
+                bail!("StableCascade effnet expected 4D shape, got {:?}", spec.hint_shape);
+            }
+            self.engine.set_stage_b_effnet(
+                hint.as_ref().clone(),
+                [
+                    spec.hint_shape[0],
+                    spec.hint_shape[1],
+                    spec.hint_shape[2],
+                    spec.hint_shape[3],
+                ],
+            );
+        }
+        Ok(1)
+    }
+
+    fn clear_control_slots(&mut self) {
+        self.engine.clear_stage_b_effnet();
+    }
+
+    unsafe fn forward_raw_device(
+        &mut self,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        tile_yx_patch_offset: (f32, f32),
+        full_spatial_hw: Option<(usize, usize)>,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        let b_lanes = (shape.b * shape.f).max(1);
+        let x_f32 = download_device_tensor_to_f32(
+            &self.backend,
+            x_dev,
+            x_dtype,
+            b_lanes * shape.c * shape.h * shape.w,
+        )?;
+        let out_f32 = self.forward_raw_host_f32(
+            &x_f32,
+            shape,
+            timesteps,
+            cond,
+            tile_yx_patch_offset,
+            full_spatial_hw,
+        )?;
+        match out_dtype {
+            DType::F32 => {
+                self.backend
+                    .h2d_copy_sync(out_dev, bytemuck::cast_slice(&out_f32))?;
+            }
+            DType::BF16 => {
+                let bf: Vec<bf16> = out_f32.iter().map(|&v| bf16::from_f32(v)).collect();
+                self.backend
+                    .h2d_copy_sync(out_dev, bytemuck::cast_slice(&bf))?;
+            }
+            other => bail!("StableCascade unsupported out_dtype {:?}", other),
+        }
+        Ok(())
+    }
+
+    fn forward_raw_host_f32(
+        &mut self,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+        _tile_yx_patch_offset: (f32, f32),
+        _full_spatial_hw: Option<(usize, usize)>,
+    ) -> Result<Vec<f32>> {
+        let b_lanes = (shape.b * shape.f).max(1);
+        self.engine.forward_host_f32(
+            x_f32,
+            b_lanes,
+            shape.h,
+            shape.w,
+            timesteps,
+            &cond.context_f32,
+            cond.s_txt,
+            cond.pooled_f32.as_deref().map(|v| v.as_slice()),
+        )
     }
 }

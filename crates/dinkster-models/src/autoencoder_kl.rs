@@ -227,13 +227,132 @@ fn pack_vae_attn(
     prefix: &str,
     builder: &mut impl BlobSink,
 ) -> Result<VaeAttnSpec> {
-    Ok(VaeAttnSpec {
-        norm: pack_groupnorm_f32(st, &format!("{prefix}.norm"), VAE_GN_GROUPS, VAE_GN_EPS, builder)?,
-        q: pack_conv2d_nhwc_bf16(st, &format!("{prefix}.q"), builder)?,
-        k: pack_conv2d_nhwc_bf16(st, &format!("{prefix}.k"), builder)?,
-        v: pack_conv2d_nhwc_bf16(st, &format!("{prefix}.v"), builder)?,
-        proj_out: pack_conv2d_nhwc_bf16(st, &format!("{prefix}.proj_out"), builder)?,
-    })
+    if st.contains(&format!("{prefix}.group_norm.weight")) {
+        Ok(VaeAttnSpec {
+            norm: pack_groupnorm_f32(
+                st,
+                &format!("{prefix}.group_norm"),
+                VAE_GN_GROUPS,
+                VAE_GN_EPS,
+                builder,
+            )?,
+            q: pack_conv2d_nhwc_bf16(st, &format!("{prefix}.to_q"), builder)?,
+            k: pack_conv2d_nhwc_bf16(st, &format!("{prefix}.to_k"), builder)?,
+            v: pack_conv2d_nhwc_bf16(st, &format!("{prefix}.to_v"), builder)?,
+            proj_out: pack_conv2d_nhwc_bf16(st, &format!("{prefix}.to_out.0"), builder)?,
+        })
+    } else {
+        Ok(VaeAttnSpec {
+            norm: pack_groupnorm_f32(st, &format!("{prefix}.norm"), VAE_GN_GROUPS, VAE_GN_EPS, builder)?,
+            q: pack_conv2d_nhwc_bf16(st, &format!("{prefix}.q"), builder)?,
+            k: pack_conv2d_nhwc_bf16(st, &format!("{prefix}.k"), builder)?,
+            v: pack_conv2d_nhwc_bf16(st, &format!("{prefix}.v"), builder)?,
+            proj_out: pack_conv2d_nhwc_bf16(st, &format!("{prefix}.proj_out"), builder)?,
+        })
+    }
+}
+
+/// Optional `Flux.2` `2x2`-patchified BatchNorm (`bn.running_mean` & `bn.running_var` of len `128`, `eps = 1e-4`).
+#[derive(Debug, Clone)]
+pub struct PatchifiedBatchNorm2d {
+    pub patch_size: usize,
+    pub running_mean: Vec<f32>,
+    pub running_std: Vec<f32>,
+}
+
+impl PatchifiedBatchNorm2d {
+    pub fn patchify_and_normalize(
+        &self,
+        z_raw: &[f32], // [N, C_raw, H, W] (e.g. [N, 32, H/8, W/8])
+        n: usize,
+        c_raw: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<Vec<f32>> {
+        let p = self.patch_size;
+        if h % p != 0 || w % p != 0 {
+            bail!("PatchifiedBatchNorm2d: ({h}, {w}) must be divisible by patch_size {p}");
+        }
+        let c_ext = c_raw * p * p;
+        let hp = h / p;
+        let wp = w / p;
+        let mut out = vec![0.0f32; n * c_ext * hp * wp];
+        for bi in 0..n {
+            for ci in 0..c_raw {
+                for py in 0..p {
+                    for px in 0..p {
+                        let co = (ci * p + py) * p + px;
+                        let mean = self.running_mean[co];
+                        let inv_std = 1.0f32 / self.running_std[co];
+                        for iy in 0..hp {
+                            for ix in 0..wp {
+                                let v = z_raw[((bi * c_raw + ci) * h + (iy * p + py)) * w + (ix * p + px)];
+                                out[((bi * c_ext + co) * hp + iy) * wp + ix] = (v - mean) * inv_std;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn denormalize_and_unpatchify(
+        &self,
+        z_ext: &[f32], // [N, C_ext, H_p, W_p] (e.g. [N, 128, H/16, W/16])
+        n: usize,
+        c_raw: usize,
+        hp: usize,
+        wp: usize,
+    ) -> Vec<f32> {
+        let p = self.patch_size;
+        let c_ext = c_raw * p * p;
+        let h = hp * p;
+        let w = wp * p;
+        let mut out = vec![0.0f32; n * c_raw * h * w];
+        for bi in 0..n {
+            for ci in 0..c_raw {
+                for py in 0..p {
+                    for px in 0..p {
+                        let co = (ci * p + py) * p + px;
+                        let mean = self.running_mean[co];
+                        let std = self.running_std[co];
+                        for iy in 0..hp {
+                            for ix in 0..wp {
+                                let v = z_ext[((bi * c_ext + co) * hp + iy) * wp + ix] * std + mean;
+                                out[((bi * c_raw + ci) * h + (iy * p + py)) * w + (ix * p + px)] = v;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Canonical latent scale/shift factors for 2D `AutoencoderKL` families (`z_lat = (z_raw - shift) * scale`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Vae2dScalingPreset {
+    Raw,
+    Sd15,
+    Sdxl,
+    Flux1,
+    Sd35,
+    Custom { scale: f32, shift: f32 },
+}
+
+impl Vae2dScalingPreset {
+    pub fn scale_and_shift(self) -> (f32, f32) {
+        match self {
+            Self::Raw => (1.0, 0.0),
+            Self::Sd15 => (0.18215, 0.0),
+            Self::Sdxl => (0.13025, 0.0),
+            Self::Flux1 => (0.3611, 0.1159),
+            Self::Sd35 => (1.5305, 0.0609),
+            Self::Custom { scale, shift } => (scale, shift),
+        }
+    }
 }
 
 fn detect_vae_prefix(st: &SafetensorsFile) -> Result<&'static str> {
@@ -578,6 +697,7 @@ pub struct AutoencoderKlEngine {
     parked: bool,
     decoder: VaeDecoderSpec,
     encoder: Option<VaeEncoderSpec>,
+    patchified_bn: Option<PatchifiedBatchNorm2d>,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
 }
@@ -591,6 +711,7 @@ impl AutoencoderKlEngine {
 
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
         let pfx = detect_vae_prefix(st)?;
+        let is_diffusers = st.contains(&format!("{pfx}decoder.up_blocks.0.resnets.0.conv1.weight"));
         let mut builder = BlobBuilder::with_capacity(192 << 20);
 
         let post_quant_conv = if st.contains(&format!("{pfx}post_quant_conv.weight")) {
@@ -601,61 +722,122 @@ impl AutoencoderKlEngine {
         let dec_conv_in = pack_conv2d_nhwc_bf16(st, &format!("{pfx}decoder.conv_in"), &mut builder)?;
         let z_channels = dec_conv_in.c_in;
 
-        let dec_mid_b1 = pack_vae_resblock(st, &format!("{pfx}decoder.mid.block_1"), &mut builder)?;
-        let dec_mid_a1 = pack_vae_attn(st, &format!("{pfx}decoder.mid.attn_1"), &mut builder)?;
-        let dec_mid_b2 = pack_vae_resblock(st, &format!("{pfx}decoder.mid.block_2"), &mut builder)?;
+        let (dec_mid_b1, dec_mid_a1, dec_mid_b2, up_stages, dec_norm_out, num_levels) = if is_diffusers {
+            let mb1 = pack_vae_resblock(st, &format!("{pfx}decoder.mid_block.resnets.0"), &mut builder)?;
+            let ma1 = pack_vae_attn(st, &format!("{pfx}decoder.mid_block.attentions.0"), &mut builder)?;
+            let mb2 = pack_vae_resblock(st, &format!("{pfx}decoder.mid_block.resnets.1"), &mut builder)?;
 
-        let mut num_levels = 0usize;
-        while st.contains(&format!("{pfx}decoder.up.{num_levels}.block.0.conv1.weight")) {
-            num_levels += 1;
-        }
-        if num_levels == 0 {
-            bail!("AutoencoderKL: no decoder.up stages found");
-        }
-
-        let mut up_stages = Vec::with_capacity(num_levels);
-        for lvl in (0..num_levels).rev() {
-            let mut blocks = Vec::new();
-            let mut attns = Vec::new();
-            let mut bi = 0usize;
-            while st.contains(&format!("{pfx}decoder.up.{lvl}.block.{bi}.conv1.weight")) {
-                blocks.push(pack_vae_resblock(
-                    st,
-                    &format!("{pfx}decoder.up.{lvl}.block.{bi}"),
-                    &mut builder,
-                )?);
-                if st.contains(&format!("{pfx}decoder.up.{lvl}.attn.{bi}.q.weight")) {
-                    attns.push(pack_vae_attn(
+            let mut n_lvl = 0usize;
+            while st.contains(&format!("{pfx}decoder.up_blocks.{n_lvl}.resnets.0.conv1.weight")) {
+                n_lvl += 1;
+            }
+            if n_lvl == 0 {
+                bail!("AutoencoderKL (Diffusers): no decoder.up_blocks stages found");
+            }
+            // Diffusers `decoder.up_blocks.0..N-1` are already ordered in forward execution order!
+            let mut stages = Vec::with_capacity(n_lvl);
+            for lvl in 0..n_lvl {
+                let mut blocks = Vec::new();
+                let mut attns = Vec::new();
+                let mut bi = 0usize;
+                while st.contains(&format!("{pfx}decoder.up_blocks.{lvl}.resnets.{bi}.conv1.weight")) {
+                    blocks.push(pack_vae_resblock(
                         st,
-                        &format!("{pfx}decoder.up.{lvl}.attn.{bi}"),
+                        &format!("{pfx}decoder.up_blocks.{lvl}.resnets.{bi}"),
                         &mut builder,
                     )?);
+                    if st.contains(&format!(
+                        "{pfx}decoder.up_blocks.{lvl}.attentions.{bi}.to_q.weight"
+                    )) {
+                        attns.push(pack_vae_attn(
+                            st,
+                            &format!("{pfx}decoder.up_blocks.{lvl}.attentions.{bi}"),
+                            &mut builder,
+                        )?);
+                    }
+                    bi += 1;
                 }
-                bi += 1;
+                let upsample = if st.contains(&format!(
+                    "{pfx}decoder.up_blocks.{lvl}.upsamplers.0.conv.weight"
+                )) {
+                    Some(pack_conv2d_nhwc_bf16(
+                        st,
+                        &format!("{pfx}decoder.up_blocks.{lvl}.upsamplers.0.conv"),
+                        &mut builder,
+                    )?)
+                } else {
+                    None
+                };
+                stages.push(VaeUpStage {
+                    blocks,
+                    attns,
+                    upsample,
+                });
             }
-            let upsample = if st.contains(&format!("{pfx}decoder.up.{lvl}.upsample.conv.weight")) {
-                Some(pack_conv2d_nhwc_bf16(
-                    st,
-                    &format!("{pfx}decoder.up.{lvl}.upsample.conv"),
-                    &mut builder,
-                )?)
-            } else {
-                None
-            };
-            up_stages.push(VaeUpStage {
-                blocks,
-                attns,
-                upsample,
-            });
-        }
+            let norm_out = pack_groupnorm_f32(
+                st,
+                &format!("{pfx}decoder.conv_norm_out"),
+                VAE_GN_GROUPS,
+                VAE_GN_EPS,
+                &mut builder,
+            )?;
+            (mb1, ma1, mb2, stages, norm_out, n_lvl)
+        } else {
+            let mb1 = pack_vae_resblock(st, &format!("{pfx}decoder.mid.block_1"), &mut builder)?;
+            let ma1 = pack_vae_attn(st, &format!("{pfx}decoder.mid.attn_1"), &mut builder)?;
+            let mb2 = pack_vae_resblock(st, &format!("{pfx}decoder.mid.block_2"), &mut builder)?;
 
-        let dec_norm_out = pack_groupnorm_f32(
-            st,
-            &format!("{pfx}decoder.norm_out"),
-            VAE_GN_GROUPS,
-            VAE_GN_EPS,
-            &mut builder,
-        )?;
+            let mut n_lvl = 0usize;
+            while st.contains(&format!("{pfx}decoder.up.{n_lvl}.block.0.conv1.weight")) {
+                n_lvl += 1;
+            }
+            if n_lvl == 0 {
+                bail!("AutoencoderKL: no decoder.up stages found");
+            }
+            let mut stages = Vec::with_capacity(n_lvl);
+            for lvl in (0..n_lvl).rev() {
+                let mut blocks = Vec::new();
+                let mut attns = Vec::new();
+                let mut bi = 0usize;
+                while st.contains(&format!("{pfx}decoder.up.{lvl}.block.{bi}.conv1.weight")) {
+                    blocks.push(pack_vae_resblock(
+                        st,
+                        &format!("{pfx}decoder.up.{lvl}.block.{bi}"),
+                        &mut builder,
+                    )?);
+                    if st.contains(&format!("{pfx}decoder.up.{lvl}.attn.{bi}.q.weight")) {
+                        attns.push(pack_vae_attn(
+                            st,
+                            &format!("{pfx}decoder.up.{lvl}.attn.{bi}"),
+                            &mut builder,
+                        )?);
+                    }
+                    bi += 1;
+                }
+                let upsample = if st.contains(&format!("{pfx}decoder.up.{lvl}.upsample.conv.weight")) {
+                    Some(pack_conv2d_nhwc_bf16(
+                        st,
+                        &format!("{pfx}decoder.up.{lvl}.upsample.conv"),
+                        &mut builder,
+                    )?)
+                } else {
+                    None
+                };
+                stages.push(VaeUpStage {
+                    blocks,
+                    attns,
+                    upsample,
+                });
+            }
+            let norm_out = pack_groupnorm_f32(
+                st,
+                &format!("{pfx}decoder.norm_out"),
+                VAE_GN_GROUPS,
+                VAE_GN_EPS,
+                &mut builder,
+            )?;
+            (mb1, ma1, mb2, stages, norm_out, n_lvl)
+        };
         let dec_conv_out = pack_conv2d_nhwc_bf16(st, &format!("{pfx}decoder.conv_out"), &mut builder)?;
         let out_ch = dec_conv_out.c_out;
 
@@ -676,50 +858,110 @@ impl AutoencoderKlEngine {
             let enc_conv_in = pack_conv2d_nhwc_bf16(st, &format!("{pfx}encoder.conv_in"), &mut builder)?;
             let in_channels = enc_conv_in.c_in;
             let mut down_stages = Vec::with_capacity(num_levels);
-            for lvl in 0..num_levels {
-                let mut blocks = Vec::new();
-                let mut attns = Vec::new();
-                let mut bi = 0usize;
-                while st.contains(&format!("{pfx}encoder.down.{lvl}.block.{bi}.conv1.weight")) {
-                    blocks.push(pack_vae_resblock(
-                        st,
-                        &format!("{pfx}encoder.down.{lvl}.block.{bi}"),
-                        &mut builder,
-                    )?);
-                    if st.contains(&format!("{pfx}encoder.down.{lvl}.attn.{bi}.q.weight")) {
-                        attns.push(pack_vae_attn(
+            if is_diffusers {
+                for lvl in 0..num_levels {
+                    let mut blocks = Vec::new();
+                    let mut attns = Vec::new();
+                    let mut bi = 0usize;
+                    while st.contains(&format!(
+                        "{pfx}encoder.down_blocks.{lvl}.resnets.{bi}.conv1.weight"
+                    )) {
+                        blocks.push(pack_vae_resblock(
                             st,
-                            &format!("{pfx}encoder.down.{lvl}.attn.{bi}"),
+                            &format!("{pfx}encoder.down_blocks.{lvl}.resnets.{bi}"),
                             &mut builder,
                         )?);
+                        if st.contains(&format!(
+                            "{pfx}encoder.down_blocks.{lvl}.attentions.{bi}.to_q.weight"
+                        )) {
+                            attns.push(pack_vae_attn(
+                                st,
+                                &format!("{pfx}encoder.down_blocks.{lvl}.attentions.{bi}"),
+                                &mut builder,
+                            )?);
+                        }
+                        bi += 1;
                     }
-                    bi += 1;
+                    let downsample = if st.contains(&format!(
+                        "{pfx}encoder.down_blocks.{lvl}.downsamplers.0.conv.weight"
+                    )) {
+                        Some(pack_conv2d_nhwc_bf16(
+                            st,
+                            &format!("{pfx}encoder.down_blocks.{lvl}.downsamplers.0.conv"),
+                            &mut builder,
+                        )?)
+                    } else {
+                        None
+                    };
+                    down_stages.push(VaeDownStage {
+                        blocks,
+                        attns,
+                        downsample,
+                    });
                 }
-                let downsample = if st.contains(&format!("{pfx}encoder.down.{lvl}.downsample.conv.weight")) {
-                    Some(pack_conv2d_nhwc_bf16(
-                        st,
-                        &format!("{pfx}encoder.down.{lvl}.downsample.conv"),
-                        &mut builder,
-                    )?)
-                } else {
-                    None
-                };
-                down_stages.push(VaeDownStage {
-                    blocks,
-                    attns,
-                    downsample,
-                });
+            } else {
+                for lvl in 0..num_levels {
+                    let mut blocks = Vec::new();
+                    let mut attns = Vec::new();
+                    let mut bi = 0usize;
+                    while st.contains(&format!("{pfx}encoder.down.{lvl}.block.{bi}.conv1.weight")) {
+                        blocks.push(pack_vae_resblock(
+                            st,
+                            &format!("{pfx}encoder.down.{lvl}.block.{bi}"),
+                            &mut builder,
+                        )?);
+                        if st.contains(&format!("{pfx}encoder.down.{lvl}.attn.{bi}.q.weight")) {
+                            attns.push(pack_vae_attn(
+                                st,
+                                &format!("{pfx}encoder.down.{lvl}.attn.{bi}"),
+                                &mut builder,
+                            )?);
+                        }
+                        bi += 1;
+                    }
+                    let downsample = if st.contains(&format!("{pfx}encoder.down.{lvl}.downsample.conv.weight")) {
+                        Some(pack_conv2d_nhwc_bf16(
+                            st,
+                            &format!("{pfx}encoder.down.{lvl}.downsample.conv"),
+                            &mut builder,
+                        )?)
+                    } else {
+                        None
+                    };
+                    down_stages.push(VaeDownStage {
+                        blocks,
+                        attns,
+                        downsample,
+                    });
+                }
             }
-            let enc_mid_b1 = pack_vae_resblock(st, &format!("{pfx}encoder.mid.block_1"), &mut builder)?;
-            let enc_mid_a1 = pack_vae_attn(st, &format!("{pfx}encoder.mid.attn_1"), &mut builder)?;
-            let enc_mid_b2 = pack_vae_resblock(st, &format!("{pfx}encoder.mid.block_2"), &mut builder)?;
-            let enc_norm_out = pack_groupnorm_f32(
-                st,
-                &format!("{pfx}encoder.norm_out"),
-                VAE_GN_GROUPS,
-                VAE_GN_EPS,
-                &mut builder,
-            )?;
+            let (enc_mid_b1, enc_mid_a1, enc_mid_b2, enc_norm_out) = if is_diffusers {
+                (
+                    pack_vae_resblock(st, &format!("{pfx}encoder.mid_block.resnets.0"), &mut builder)?,
+                    pack_vae_attn(st, &format!("{pfx}encoder.mid_block.attentions.0"), &mut builder)?,
+                    pack_vae_resblock(st, &format!("{pfx}encoder.mid_block.resnets.1"), &mut builder)?,
+                    pack_groupnorm_f32(
+                        st,
+                        &format!("{pfx}encoder.conv_norm_out"),
+                        VAE_GN_GROUPS,
+                        VAE_GN_EPS,
+                        &mut builder,
+                    )?,
+                )
+            } else {
+                (
+                    pack_vae_resblock(st, &format!("{pfx}encoder.mid.block_1"), &mut builder)?,
+                    pack_vae_attn(st, &format!("{pfx}encoder.mid.attn_1"), &mut builder)?,
+                    pack_vae_resblock(st, &format!("{pfx}encoder.mid.block_2"), &mut builder)?,
+                    pack_groupnorm_f32(
+                        st,
+                        &format!("{pfx}encoder.norm_out"),
+                        VAE_GN_GROUPS,
+                        VAE_GN_EPS,
+                        &mut builder,
+                    )?,
+                )
+            };
             let enc_conv_out = pack_conv2d_nhwc_bf16(st, &format!("{pfx}encoder.conv_out"), &mut builder)?;
             let double_z_channels = enc_conv_out.c_out;
             let quant_conv = if st.contains(&format!("{pfx}quant_conv.weight")) {
@@ -744,6 +986,27 @@ impl AutoencoderKlEngine {
             None
         };
 
+        let patchified_bn = if st.contains(&format!("{pfx}bn.running_mean"))
+            && st.contains(&format!("{pfx}bn.running_var"))
+        {
+            let rm = st.read_f32_vec(&format!("{pfx}bn.running_mean"))?;
+            let rv = st.read_f32_vec(&format!("{pfx}bn.running_var"))?;
+            let patch_sq = rm.len() / z_channels.max(1);
+            let patch_size = (patch_sq as f64).sqrt().round() as usize;
+            if patch_size * patch_size * z_channels == rm.len() && rm.len() == rv.len() {
+                let rs: Vec<f32> = rv.iter().map(|&v| (v + 1e-4f32).sqrt()).collect();
+                Some(PatchifiedBatchNorm2d {
+                    patch_size,
+                    running_mean: rm,
+                    running_std: rs,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let blob_vec = builder.finish_vec();
         let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len())?;
         let chunk_cap = blob_vec.len().min(32 << 20).max(4096);
@@ -757,6 +1020,9 @@ impl AutoencoderKlEngine {
             backend.sync_compute()?;
             off += take;
         }
+        if backend.memory_telemetry().is_integrated {
+            let _ = st.evict_os_page_cache();
+        }
 
         Ok(Self {
             backend: Arc::clone(backend),
@@ -765,13 +1031,38 @@ impl AutoencoderKlEngine {
             parked: false,
             decoder,
             encoder,
+            patchified_bn,
             scratch_vmm: None,
             scratch_cap: 0,
         })
     }
 
+    /// Raw decoder `conv_in` channels (`4` for `SD1.5`/`SDXL`, `16` for `Flux.1`/`SD3.5`, `32` for `Flux.2`).
     pub fn z_channels(&self) -> usize {
         self.decoder.z_channels
+    }
+
+    /// External DiT latent channels (`128` for `Flux.2` `2x2`-patchified `bn` VAE, else `z_channels()`).
+    pub fn external_z_channels(&self) -> usize {
+        if let Some(bn) = &self.patchified_bn {
+            self.decoder.z_channels * bn.patch_size * bn.patch_size
+        } else {
+            self.decoder.z_channels
+        }
+    }
+
+    /// Spatial pixel-per-latent ratio (`16` for `Flux.2` `128ch` latents, `8` for `4ch`/`16ch` VAEs).
+    pub fn external_spatial_scale(&self) -> usize {
+        let base = 1usize << self.decoder.up_stages.len().saturating_sub(1);
+        if let Some(bn) = &self.patchified_bn {
+            base * bn.patch_size
+        } else {
+            base
+        }
+    }
+
+    pub fn has_patchified_bn(&self) -> bool {
+        self.patchified_bn.is_some()
     }
 
     pub fn out_channels(&self) -> usize {
@@ -1320,9 +1611,57 @@ impl AutoencoderKlEngine {
         Ok(())
     }
 
-    /// Decodes host `z_nchw` (`[n, z_channels, h_lat, w_lat]`, unscaled `first_stage_model` space)
-    /// into host NCHW `F32` `[n, out_ch, h_lat * 8, w_lat * 8]` in `[-1, 1]`.
+    /// Decodes host `z_nchw` (`[n, z_channels, h_lat, w_lat]` raw space OR `[n, 128, h_p, w_p]`
+    /// `Flux.2` `bn`-normalized `2x2`-patchified space) into host NCHW `F32` `[n, out_ch, H_px, W_px]`
+    /// in `[-1, 1]`, automatically switching to ComfyUI 3-pass aspect-jittered overlap-feathered tiling
+    /// whenever estimated peak VMM scratch exceeds safe free physical VRAM.
     pub fn decode_nchw_f32(
+        &mut self,
+        z_nchw: &[f32],
+        n: usize,
+        h_lat: usize,
+        w_lat: usize,
+    ) -> Result<Vec<f32>> {
+        if let Some(bn) = self.patchified_bn.clone() {
+            let ext_c = self.decoder.z_channels * bn.patch_size * bn.patch_size;
+            if z_nchw.len() == n * ext_c * h_lat * w_lat {
+                let z_unpatched =
+                    bn.denormalize_and_unpatchify(z_nchw, n, self.decoder.z_channels, h_lat, w_lat);
+                return self.decode_nchw_raw_or_auto_tiled_f32(
+                    &z_unpatched,
+                    n,
+                    h_lat * bn.patch_size,
+                    w_lat * bn.patch_size,
+                );
+            }
+        }
+        self.decode_nchw_raw_or_auto_tiled_f32(z_nchw, n, h_lat, w_lat)
+    }
+
+    fn estimate_decode_scratch_bytes(&self, n: usize, h_lat: usize, w_lat: usize) -> usize {
+        let scale = 1usize << self.decoder.up_stages.len().saturating_sub(1);
+        let max_hw = (h_lat * scale) * (w_lat * scale);
+        let max_act_elems = (n * max_hw * 256).max(n * (max_hw / 4).max(1) * 512);
+        max_act_elems * 2 * 5 + IM2COL_TILE_CAP_BYTES + n * self.decoder.out_ch * max_hw * 4
+    }
+
+    fn decode_nchw_raw_or_auto_tiled_f32(
+        &mut self,
+        z_nchw: &[f32],
+        n: usize,
+        h_lat: usize,
+        w_lat: usize,
+    ) -> Result<Vec<f32>> {
+        let est = self.estimate_decode_scratch_bytes(n, h_lat, w_lat);
+        if (h_lat > 64 || w_lat > 64)
+            && crate::tiled_nd::should_auto_tile_vmm(&self.backend, est, 384 << 20, false)
+        {
+            return self.decode_nchw_raw_tiled_f32(z_nchw, n, h_lat, w_lat, 64, 64, 16);
+        }
+        self.decode_nchw_raw_untiled_f32(z_nchw, n, h_lat, w_lat)
+    }
+
+    fn decode_nchw_raw_untiled_f32(
         &mut self,
         z_nchw: &[f32],
         n: usize,
@@ -1357,6 +1696,137 @@ impl AutoencoderKlEngine {
         out_vmm.copy_to_host_async(0, bytemuck::cast_slice_mut(&mut out), stream)?;
         self.backend.sync_compute()?;
         Ok(out)
+    }
+
+    /// Explicit ComfyUI 3-pass aspect-jittered overlap-feathered tiled 2D decode
+    /// (supports both raw `[n, z_ch, h_lat, w_lat]` and `Flux.2` `[n, 128, h_p, w_p]`).
+    pub fn decode_nchw_tiled_f32(
+        &mut self,
+        z_nchw: &[f32],
+        n: usize,
+        h_lat: usize,
+        w_lat: usize,
+        tile_h: usize,
+        tile_w: usize,
+        overlap: usize,
+    ) -> Result<Vec<f32>> {
+        if let Some(bn) = self.patchified_bn.clone() {
+            let ext_c = self.decoder.z_channels * bn.patch_size * bn.patch_size;
+            if z_nchw.len() == n * ext_c * h_lat * w_lat {
+                let z_unpatched =
+                    bn.denormalize_and_unpatchify(z_nchw, n, self.decoder.z_channels, h_lat, w_lat);
+                return self.decode_nchw_raw_tiled_f32(
+                    &z_unpatched,
+                    n,
+                    h_lat * bn.patch_size,
+                    w_lat * bn.patch_size,
+                    tile_h * bn.patch_size,
+                    tile_w * bn.patch_size,
+                    overlap * bn.patch_size,
+                );
+            }
+        }
+        self.decode_nchw_raw_tiled_f32(z_nchw, n, h_lat, w_lat, tile_h, tile_w, overlap)
+    }
+
+    fn decode_nchw_raw_tiled_f32(
+        &mut self,
+        z_nchw: &[f32],
+        n: usize,
+        h_lat: usize,
+        w_lat: usize,
+        tile_h: usize,
+        tile_w: usize,
+        overlap: usize,
+    ) -> Result<Vec<f32>> {
+        let scale = 1usize << self.decoder.up_stages.len().saturating_sub(1);
+        let z_ch = self.decoder.z_channels;
+        let out_ch = self.decoder.out_ch;
+        crate::tiled_nd::tiled_2d_3pass_f32(
+            z_nchw,
+            n,
+            z_ch,
+            h_lat,
+            w_lat,
+            out_ch,
+            h_lat * scale,
+            w_lat * scale,
+            tile_h,
+            tile_w,
+            overlap,
+            scale as f64,
+            |tile_buf, tb, th, tw| {
+                let out = self.decode_nchw_raw_untiled_f32(tile_buf, tb, th, tw)?;
+                Ok((out, th * scale, tw * scale))
+            },
+        )
+    }
+
+    /// Encodes host NCHW image and returns `Flux.2` `[n, 128, H/16, W/16]` `bn`-normalized latents
+    /// when `bn` is present, or raw `[n, z_channels, H/8, W/8]` posterior mode otherwise.
+    pub fn encode_nchw_external_f32(
+        &mut self,
+        img_nchw: &[f32],
+        n: usize,
+        h_img: usize,
+        w_img: usize,
+    ) -> Result<Vec<f32>> {
+        let raw = self.encode_nchw_f32(img_nchw, n, h_img, w_img)?;
+        if let Some(bn) = &self.patchified_bn {
+            let num_down = self.encoder.as_ref().unwrap().down_stages.len().saturating_sub(1);
+            let h_lat = h_img >> num_down;
+            let w_lat = w_img >> num_down;
+            return bn.patchify_and_normalize(&raw, n, self.decoder.z_channels, h_lat, w_lat);
+        }
+        Ok(raw)
+    }
+
+    /// Explicit ComfyUI 3-pass aspect-jittered overlap-feathered tiled 2D encode (`tile_px = 512, overlap_px = 64`).
+    pub fn encode_nchw_tiled_f32(
+        &mut self,
+        img_nchw: &[f32],
+        n: usize,
+        h_img: usize,
+        w_img: usize,
+        tile_px_h: usize,
+        tile_px_w: usize,
+        overlap_px: usize,
+        apply_patchified_bn: bool,
+    ) -> Result<Vec<f32>> {
+        let Some(enc) = self.encoder.clone() else {
+            bail!("AutoencoderKL archive does not contain encoder weights");
+        };
+        let num_down = enc.down_stages.len().saturating_sub(1);
+        let scale = 1usize << num_down;
+        let h_lat = h_img / scale;
+        let w_lat = w_img / scale;
+        let th = ((tile_px_h / scale).max(8)) * scale;
+        let tw = ((tile_px_w / scale).max(8)) * scale;
+        let ov = ((overlap_px / scale).max(1)) * scale;
+        let raw = crate::tiled_nd::tiled_2d_3pass_f32(
+            img_nchw,
+            n,
+            enc.in_channels,
+            h_img,
+            w_img,
+            enc.z_channels,
+            h_lat,
+            w_lat,
+            th,
+            tw,
+            ov,
+            1.0 / (scale as f64),
+            |tile_buf, tb, tih, tiw| {
+                let lat = self.encode_nchw_f32(tile_buf, tb, tih, tiw)?;
+                Ok((lat, tih / scale, tiw / scale))
+            },
+        )?;
+        if apply_patchified_bn {
+            if let Some(bn) = &self.patchified_bn {
+                return bn.patchify_and_normalize(&raw, n, enc.z_channels, h_lat, w_lat);
+            }
+        }
+        Ok(raw)
     }
 
     /// Encodes host NCHW image `img_nchw` (`[n, 3, h_img, w_img]` in `[-1, 1]`) into posterior mode
