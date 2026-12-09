@@ -1,0 +1,15 @@
+# Metal single-op parity tests and receipts. A standalone workspace so it can enable the `metal`
+# feature on dinkster-hal and dinkster-kernels together without changing the main workspace:
+#   cargo test --manifest-path benches/metal/Cargo.toml (builds into benches/metal/target)
+[package]
+name = "dinkster-metal-parity"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+dinkster-hal = { path = "../../crates/dinkster-hal", default-features = false, features = ["metal"] }
+dinkster-kernels = { path = "../../crates/dinkster-kernels", default-features = false, features = ["metal"] }

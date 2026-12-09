@@ -16,15 +16,25 @@ fn build_metal_kernels() -> bool {
     let dir = Path::new("metal");
     let hal_dir = Path::new("../dinkster-hal/metal");
     println!("cargo:rerun-if-changed=../dinkster-hal/metal/dk_metal.h");
-    let msl = ["common.metal", "pointwise.metal", "control.metal", "quant.metal", "gemv.metal"]
-        .map(|f| dir.join(f));
+    println!("cargo:rerun-if-changed=metal");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("read metal/")
+        .map(|e| e.expect("read metal/ entry").path())
+        .collect();
+    files.sort();
+    let has_ext = |p: &PathBuf, ext: &str| p.extension().and_then(|e| e.to_str()) == Some(ext);
+    // MSL is one program: shared helpers and the weight decoders come first, then every other
+    // kernel file in name order.
+    let first = ["common.metal", "quant.metal"];
+    let mut msl: Vec<PathBuf> = first.iter().map(|f| dir.join(f)).collect();
+    let rest: Vec<PathBuf> =
+        files.iter().filter(|p| has_ext(p, "metal") && !msl.contains(p)).cloned().collect();
+    msl.extend(rest);
     let msl_refs: Vec<&Path> = msl.iter().map(PathBuf::as_path).collect();
     build_metal::embed_msl("dk_kernels_msl.h", &[("DK_MSL_KERNELS", &msl_refs)]);
-    build_metal::compile_objc_static(
-        "dk_kernels_metal",
-        &[&dir.join("metal_kernels.m"), &dir.join("unported.c")],
-        &[dir, hal_dir],
-    );
+    let objc: Vec<&Path> =
+        files.iter().filter(|p| has_ext(p, "m") || has_ext(p, "c")).map(PathBuf::as_path).collect();
+    build_metal::compile_objc_static("dk_kernels_metal", &objc, &[dir, hal_dir]);
     true
 }
 

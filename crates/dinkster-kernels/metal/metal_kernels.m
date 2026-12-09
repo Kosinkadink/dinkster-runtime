@@ -12,8 +12,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "dk_metal.h"
+#include "dk_kernels_launch.h"
 #include "dk_kernels_msl.h"
+#include "dk_metal.h"
 
 static id<DkMtlStream> dk_k_stream(void* stream) {
     if (stream != NULL) {
@@ -24,15 +25,15 @@ static id<DkMtlStream> dk_k_stream(void* stream) {
 }
 
 // A launch that cannot be encoded (no device, a pointer outside every Metal allocation, a
-// pipeline that does not compile) is a programming error with no status to return through the
-// C ABI, so it stops the process instead of leaving outputs unwritten.
-static void dk_k_fail(const char* fn, int rc) {
+// pipeline that does not compile) is a programming error, so it stops the process instead of
+// leaving outputs unwritten.
+void dk_k_fail(const char* fn, int rc) {
     fprintf(stderr, "dinkster-kernels: Metal launch of %s failed (%d)\n", fn, rc);
     abort();
 }
 
-static void dk_k_launch(const char* fn, void* stream, const void* const* ptrs, int count, const void* params,
-                        size_t length, MTLSize groups, MTLSize threads, NSUInteger tgmem) {
+void dk_k_launch(const char* fn, void* stream, const void* const* ptrs, int count, const void* params,
+                 size_t length, MTLSize groups, MTLSize threads, NSUInteger tgmem) {
     @autoreleasepool {
         id<DkMtlStream> s = dk_k_stream(stream);
         if (s == nil) {
@@ -56,9 +57,8 @@ static void dk_k_launch(const char* fn, void* stream, const void* const* ptrs, i
     }
 }
 
-// Grid-stride launch over `n` items in 256-thread groups (at most 4096 groups).
-static void dk_k_linear(const char* fn, void* stream, const void* const* ptrs, int count, const void* params,
-                        size_t length, uint64_t n) {
+void dk_k_linear(const char* fn, void* stream, const void* const* ptrs, int count, const void* params,
+                 size_t length, uint64_t n) {
     if (n == 0) {
         return;
     }
@@ -128,7 +128,7 @@ void dk_prewarm_sage3_nvfp4(void) {}
 // Elementwise
 // ---------------------------------------------------------------------------------------------
 
-static void dk_k_unary(const char* fn, const void* src, void* dst, int64_t n, void* stream) {
+void dk_k_unary(const char* fn, const void* src, void* dst, int64_t n, void* stream) {
     if (n <= 0) {
         return;
     }
