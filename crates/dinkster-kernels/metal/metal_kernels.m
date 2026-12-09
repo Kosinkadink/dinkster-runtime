@@ -506,3 +506,73 @@ void dk_fp8_quant_act(const void* x, int dtype_code, int act_mode, const void* r
     const void* quant_ptrs[3] = {act_cache_scratch, d_scale_out, q_fp8_out};
     dk_k_linear("dk_fp8_quant_cached", stream, quant_ptrs, 3, &p, sizeof(p), (uint64_t)(m * k));
 }
+
+// ---------------------------------------------------------------------------------------------
+// LLM decode and the W4A8 ConvRot GEMV (`decode.metal`)
+// ---------------------------------------------------------------------------------------------
+
+typedef struct {
+    int32_t h_q;
+    int32_t head_dim;
+    int32_t max_seq_len;
+    int32_t add_one;
+    int32_t has_q_norm;
+    int32_t has_k_norm;
+    float eps;
+} DkAttnQkDecodeParams;
+
+void dk_qk_rms_rope_decode_bf16(void* q_ptr, void* k_ptr, const void* q_norm_w, const void* k_norm_w,
+                                const float* cos_table, const float* sin_table, const int32_t* cache_pos_dev, int h_q,
+                                int h_k, int head_dim, int max_seq_len, float eps, int add_one, void* stream) {
+    if (h_q + h_k <= 0) {
+        return;
+    }
+    DkAttnQkDecodeParams p = {h_q, head_dim, max_seq_len, add_one, q_norm_w != NULL, k_norm_w != NULL, eps};
+    const void* ptrs[7] = {q_ptr, k_ptr, q_norm_w, k_norm_w, cos_table, sin_table, cache_pos_dev};
+    dk_k_launch("dk_qk_rms_rope_decode_bf16", stream, ptrs, 7, &p, sizeof(p), MTLSizeMake((NSUInteger)(h_q + h_k), 1, 1),
+                MTLSizeMake(32, 1, 1), 0);
+}
+
+typedef struct {
+    int32_t max_kv_len;
+    int32_t hq;
+    int32_t hkv;
+    int32_t head_dim;
+    int32_t has_k_new;
+    int32_t has_v_new;
+} DkAttnGqaParams;
+
+void dk_gqa_decode_fallback_bf16(const void* q, void* k_cache, void* v_cache, const void* k_new, const void* v_new,
+                                 const int32_t* cache_pos_dev, void* out, int max_kv_len, int hq, int hkv,
+                                 int head_dim, void* stream) {
+    if (hq <= 0) {
+        return;
+    }
+    DkAttnGqaParams p = {max_kv_len, hq, hkv, head_dim, k_new != NULL, v_new != NULL};
+    const void* ptrs[7] = {q, k_cache, v_cache, k_new, v_new, cache_pos_dev, out};
+    dk_k_launch("dk_gqa_decode_fallback_bf16", stream, ptrs, 7, &p, sizeof(p), MTLSizeMake((NSUInteger)hq, 1, 1),
+                MTLSizeMake(128, 1, 1), 0);
+}
+
+typedef struct {
+    int32_t n;
+    int32_t k;
+    int32_t group_size;
+    int32_t has_bias;
+    int32_t has_residual;
+} LowbitW4a8GemvParams;
+
+// A non-positive group size has no CUDA meaning (it divides by it); it launches nothing.
+void dk_w4a8_gemv_i8act_bf16(const int8_t* q_act_i8, const float* d_row_scale, const uint8_t* w_q4,
+                             const uint8_t* s_rel_e4m3, const float* s_channel, const float* codebook16,
+                             const void* bias_bf16, const void* residual_bf16, void* out_bf16, int n, int k,
+                             int group_size, void* stream) {
+    if (n <= 0 || k <= 0 || group_size <= 0) {
+        return;
+    }
+    LowbitW4a8GemvParams p = {n, k, group_size, bias_bf16 != NULL, residual_bf16 != NULL};
+    const void* ptrs[9] = {q_act_i8, d_row_scale, w_q4, s_rel_e4m3, s_channel, codebook16,
+                           bias_bf16, residual_bf16, out_bf16};
+    dk_k_launch("dk_w4a8_gemv_i8act_bf16", stream, ptrs, 9, &p, sizeof(p),
+                MTLSizeMake((NSUInteger)((n + 7) / 8), 1, 1), MTLSizeMake(256, 1, 1), 0);
+}
