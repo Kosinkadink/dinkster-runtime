@@ -25,6 +25,8 @@ pub use xpu::basic::{
 
 // XPU conv_layout kernel re-exports follow this line.
 
+// XPU control_window kernel re-exports follow this line.
+
 // XPU quant kernel re-exports follow this line.
 
 // XPU attention kernel re-exports follow this line.
