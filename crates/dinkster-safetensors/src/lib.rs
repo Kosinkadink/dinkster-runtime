@@ -1658,13 +1658,18 @@ mod tests {
         assert_eq!(st2.meta("w0").unwrap().shape, vec![2, 3]);
         assert_eq!(st2.read_f32_vec("w0").unwrap(), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
 
+        // Windows cannot truncate a checkpoint while its source mappings are open.
+        drop(st1);
+        drop(st2);
+
         // Mutating the checkpoint invalidates the sidecar cleanly:
         write_mini_st(&st_path, &[2, 2], &[9.0, 8.0, 7.0, 6.0]);
         let (st3, hit3) = SafetensorsFile::open_with_dkst_cache(&st_path, &cache_dir).unwrap();
         assert!(!hit3, "mutated checkpoint must miss old .dkst sidecar");
         assert_eq!(st3.read_f32_vec("w0").unwrap(), vec![9.0, 8.0, 7.0, 6.0]);
 
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(st3);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
