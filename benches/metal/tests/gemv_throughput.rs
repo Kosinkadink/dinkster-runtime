@@ -72,9 +72,10 @@ fn gemv_throughput() {
         s * 1e6,
         (n * k) as f64 / s / 1e9
     );
-    // Q4_K: 144 bytes per 256 elements; Q8_0: 34 per 32.
+    // Q4_K: 144 bytes per 256 elements; Q6_K: 210 per 256; Q8_0: 34 per 32.
     for (ty, name, eb, bb) in [
         (12u32, "q4_k", 256usize, 144usize),
+        (14, "q6_k", 256, 210),
         (8, "q8_0", 32, 34),
         (23, "iq4_xs", 256, 136),
     ] {

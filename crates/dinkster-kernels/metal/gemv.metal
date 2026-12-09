@@ -128,10 +128,44 @@ inline float q4k_row_dot(device const uchar* w, constant GemvParams& p, threadgr
     return acc;
 }
 
+// Q6_K row dot over the staged input. A block is two 128-element halves; in half n, position j
+// (0..31) of quarter qi is element 128 * n + 32 * qi + j, built from ql[64 n + j + 32 (qi & 1)]
+// (low nibble for qi < 2, high for qi >= 2) and bits 2 qi of qh[128 + 32 n + j], scaled by
+// sc[192 + 8 n + j / 16 + 2 qi]. Lane l takes half l / 16 and positions 2 (l % 16) and + 1.
+inline float q6k_row_dot(device const uchar* w, constant GemvParams& p, threadgroup const ushort* sx, int row, int sl) {
+    const int nb = int(p.w.k) / 256;
+    const int n = sl >> 4;
+    const int j = 2 * (sl & 15);
+    device const uchar* blk = w + long(row) * nb * 210;
+    threadgroup const ushort* xs = sx + 128 * n + j;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b, blk += 210, xs += 256) {
+        float part = 0.0f;
+        for (int qi = 0; qi < 4; ++qi) {
+            float dot = 0.0f;
+            float sum = 0.0f;
+            for (int t = 0; t < 2; ++t) {
+                const uint ql = blk[64 * n + j + t + 32 * (qi & 1)];
+                const uint qh = blk[128 + 32 * n + j + t];
+                const uint q = ((qi >> 1) ? (ql >> 4) : (ql & 0x0fu)) | (((qh >> (2 * qi)) & 3u) << 4);
+                const float xv = bf16_to_f(xs[32 * qi + t]);
+                dot = fma(float(q), xv, dot);
+                sum += xv;
+            }
+            part = fma(float(as_type<char>(blk[192 + 8 * n + (j >> 4) + 2 * qi])), dot - 32.0f * sum, part);
+        }
+        acc = fma(half_bytes_to_f(blk + 208), part, acc);
+    }
+    return acc;
+}
+
 inline float gguf_row_dot(device const uchar* w, device const ushort* x, device const ushort* rms_w,
                           constant GemvParams& p, float rstd, threadgroup const ushort* sx, int row, int sl) {
     if (p.w.ggml_type == 12u && p.staged != 0) {
         return q4k_row_dot(w, p, sx, row, sl);
+    }
+    if (p.w.ggml_type == 14u && p.staged != 0) {
+        return q6k_row_dot(w, p, sx, row, sl);
     }
     switch (p.w.ggml_type) {
     case 8u:
