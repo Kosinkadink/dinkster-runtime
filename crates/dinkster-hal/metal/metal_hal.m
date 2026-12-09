@@ -346,6 +346,8 @@ static id<MTLComputePipelineState> dk_pipeline(id<MTLDevice> dev, const char* fu
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         opts.fastMathEnabled = NO;
 #pragma clang diagnostic pop
+        // Apple9+ (M3, M4) multiply `bfloat` natively; M1/M2 stage BF16 as FP32 instead.
+        opts.preprocessorMacros = @{@"DK_NATIVE_BF16" : @(dk_apple_family(dev) >= 9 ? 1 : 0)};
         lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:source] options:opts error:&err];
         if (lib == nil) {
             fprintf(stderr, "[dinkster-hal] Metal library compile failed: %s\n",
