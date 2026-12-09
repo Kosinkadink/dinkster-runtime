@@ -218,3 +218,83 @@ fn test_dual_queue_event_ordering_and_graph_replay() {
         );
     }
 }
+
+/// Row-major `C = A @ B^T + bias` and `C += A @ B^T` through hipBLASLt match an FP64 host product
+/// for every float dtype, including single-row (decode) shapes and odd sizes.
+#[test]
+fn test_gemm_float_matches_host_reference() {
+    use crate::DType;
+    use half::{bf16, f16};
+    let Some(rb) = open_or_skip(1 << 30) else { return };
+    let be = rb.cuda_compat().clone();
+    let (n, k) = (96usize, 136usize);
+    let val = |i: usize, s: u32| (((i as u32).wrapping_mul(2_654_435_761) ^ s) % 1000) as f32 / 500.0 - 1.0;
+    for &m in &[1usize, 7, 77] {
+        let a: Vec<f32> = (0..m * k).map(|i| val(i, 11)).collect();
+        let b: Vec<f32> = (0..n * k).map(|i| val(i, 29)).collect();
+        let bias: Vec<f32> = (0..n).map(|i| val(i, 5)).collect();
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let q = |x: &[f32]| -> (Vec<u8>, Vec<f32>) {
+                match dtype {
+                    DType::F32 => (bytemuck::cast_slice(x).to_vec(), x.to_vec()),
+                    DType::F16 => {
+                        let v: Vec<f16> = x.iter().map(|&f| f16::from_f32(f)).collect();
+                        (bytemuck::cast_slice(&v).to_vec(), v.iter().map(|h| h.to_f32()).collect())
+                    }
+                    _ => {
+                        let v: Vec<bf16> = x.iter().map(|&f| bf16::from_f32(f)).collect();
+                        (bytemuck::cast_slice(&v).to_vec(), v.iter().map(|h| h.to_f32()).collect())
+                    }
+                }
+            };
+            let (ab, aq) = q(&a);
+            let (bb, bq) = q(&b);
+            let (biasb, biasq) = q(&bias);
+            let es = dtype.byte_size();
+            let buf = VmmAllocation::alloc(&be, (m * k + n * k + n + m * n) * es + 4096).unwrap();
+            let base = buf.as_ptr() as *mut u8;
+            let (oa, ob, obias) = (0, m * k * es, (m * k + n * k) * es);
+            let oc = obias + n * es;
+            buf.copy_from_host_async(oa, &ab, be.compute_stream()).unwrap();
+            buf.copy_from_host_async(ob, &bb, be.compute_stream()).unwrap();
+            buf.copy_from_host_async(obias, &biasb, be.compute_stream()).unwrap();
+            // C = A @ B^T + bias, then C += A @ B^T without bias: C ends as 2 A @ B^T + bias.
+            unsafe {
+                for (bias_ptr, beta) in [(base.add(obias) as *const c_void, 0.0), (std::ptr::null(), 1.0)] {
+                    be.gemm_float_raw(
+                        base.add(oa) as *const c_void,
+                        base.add(ob) as *const c_void,
+                        bias_ptr,
+                        base.add(oc) as *mut c_void,
+                        m,
+                        n,
+                        k,
+                        dtype,
+                        1.0,
+                        beta,
+                    )
+                    .unwrap();
+                }
+            }
+            be.sync_compute().unwrap();
+            let got: Vec<f32> = match dtype {
+                DType::F32 => buf.download_vec::<f32>(oc, m * n).unwrap(),
+                DType::F16 => buf.download_vec::<f16>(oc, m * n).unwrap().iter().map(|h| h.to_f32()).collect(),
+                _ => buf.download_vec::<bf16>(oc, m * n).unwrap().iter().map(|h| h.to_f32()).collect(),
+            };
+            let tol = match dtype {
+                DType::F32 => 1e-4,
+                DType::F16 => 2e-2,
+                _ => 1e-1,
+            };
+            for mi in 0..m {
+                for ni in 0..n {
+                    let want = biasq[ni] as f64
+                        + 2.0 * (0..k).map(|ki| aq[mi * k + ki] as f64 * bq[ni * k + ki] as f64).sum::<f64>();
+                    let g = got[mi * n + ni] as f64;
+                    assert!((g - want).abs() <= tol * (1.0 + want.abs()), "{dtype:?} m={m} [{mi},{ni}] got {g} want {want}");
+                }
+            }
+        }
+    }
+}

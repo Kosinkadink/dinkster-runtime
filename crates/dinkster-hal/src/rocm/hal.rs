@@ -15,7 +15,7 @@
 //!   reserve and, on Linux, the free GTT aperture.
 
 use super::hip::{self, HipApi, HipEvent, HipStream, HIP_SUCCESS};
-use super::{host, wddm, RocmDeviceInfo};
+use super::{blaslt, host, wddm, Fp8Format, RocmDeviceInfo};
 use crate::RawCudaCtx;
 use std::cell::Cell;
 use std::ffi::{c_int, c_void};
@@ -51,6 +51,7 @@ pub(crate) struct HipCtx {
     headroom: usize,
     state: Mutex<CtxState>,
     stage: Mutex<StageRing>,
+    gemm: Mutex<Option<blaslt::Gemm>>,
 }
 
 const STAGE_CHUNK_BYTES: usize = 32 << 20;
@@ -505,6 +506,7 @@ pub unsafe fn dk_cuda_init_device(device_ordinal: i32, budget_bytes: usize, out_
             bufs: [std::ptr::null_mut(); 2],
             events: [std::ptr::null_mut(); 2],
         }),
+        gemm: Mutex::new(None),
     });
     if c.vmm_supported {
         let prop = c.alloc_prop();
@@ -1451,4 +1453,139 @@ pub unsafe fn dk_graph_destroy(exec: *mut c_void) {
     if let (Some(a), false) = (api(), exec.is_null()) {
         (a.graph_exec_destroy)(exec);
     }
+}
+
+/// Runs `f` with this context's hipBLASLt state, creating it on first use; `-1` when hipBLASLt is
+/// unavailable.
+unsafe fn with_gemm(ctx: *mut RawCudaCtx, f: impl FnOnce(&HipCtx, &mut blaslt::Gemm) -> i32) -> i32 {
+    let (Some(a), Some(c)) = (api(), ctx_ref(ctx)) else {
+        return -1;
+    };
+    bind(a, c);
+    let mut guard = c.gemm.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = blaslt::Gemm::new();
+    }
+    match guard.as_mut() {
+        Some(g) => f(c, g),
+        None => -1,
+    }
+}
+
+/// FP8 GEMM needs matrix cores that read OCP E4M3FN bytes as stored in checkpoints; gfx94x FNUZ
+/// devices take the dequantize-then-GEMM path instead.
+fn ocp_fp8(c: &HipCtx) -> bool {
+    super::arch_matrix_support(&c.info.gfx_arch).2 == Fp8Format::OcpE4M3Fn
+}
+
+pub unsafe fn dk_gemm_prewarm(ctx: *mut RawCudaCtx, m: i64, n: i64, k: i64, dtype_code: i32, has_bias: i32) -> i32 {
+    with_gemm(ctx, |c, g| {
+        if (dtype_code == 4 && !ocp_fp8(c)) || !g.prewarm(m, n, k, dtype_code, has_bias != 0, c.workspace_bytes) {
+            -1
+        } else {
+            0
+        }
+    })
+}
+
+/// `C[M, N] = alpha * (A[M, K] @ B[N, K]^T) + beta * C (+ bias[N])` for FP32 (0), FP16 (1),
+/// BF16 (2) and BF16 inputs with FP32 output (5).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn dk_gemm_float(
+    ctx: *mut RawCudaCtx,
+    a: *const c_void,
+    b: *const c_void,
+    bias: *const c_void,
+    c_out: *mut c_void,
+    m: i64,
+    n: i64,
+    k: i64,
+    dtype_code: i32,
+    alpha: f32,
+    beta: f32,
+) -> i32 {
+    if !matches!(dtype_code, 0 | 1 | 2 | 5) {
+        return -1;
+    }
+    with_gemm(ctx, |c, g| {
+        g.matmul(
+            a,
+            b,
+            bias,
+            None,
+            c_out,
+            m,
+            n,
+            k,
+            dtype_code,
+            &alpha as *const f32 as *const c_void,
+            &beta as *const f32 as *const c_void,
+            c.workspace,
+            c.workspace_bytes,
+            c.compute_stream,
+        )
+    })
+}
+
+/// `C_i32[M, N] = A_i8[M, K] @ B_i8[N, K]^T`.
+pub unsafe fn dk_gemm_s8_s32(ctx: *mut RawCudaCtx, a: *const i8, b: *const i8, c_out: *mut i32, m: i64, n: i64, k: i64) -> i32 {
+    let (alpha, beta) = (1i32, 0i32);
+    with_gemm(ctx, |c, g| {
+        g.matmul(
+            a as *const c_void,
+            b as *const c_void,
+            std::ptr::null(),
+            None,
+            c_out as *mut c_void,
+            m,
+            n,
+            k,
+            3,
+            &alpha as *const i32 as *const c_void,
+            &beta as *const i32 as *const c_void,
+            c.workspace,
+            c.workspace_bytes,
+            c.compute_stream,
+        )
+    })
+}
+
+/// `C_bf16[M, N] = (A_fp8[M, K] * scale_a) @ (B_fp8[N, K] * scale_b)^T` with per-tensor device
+/// scales, on devices whose matrix cores read OCP E4M3FN.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn dk_gemm_fp8_bf16(
+    ctx: *mut RawCudaCtx,
+    a: *const c_void,
+    b: *const c_void,
+    scale_a: *const f32,
+    scale_b: *const f32,
+    bias: *const c_void,
+    c_out: *mut c_void,
+    m: i64,
+    n: i64,
+    k: i64,
+    alpha: f32,
+    beta: f32,
+) -> i32 {
+    with_gemm(ctx, |c, g| {
+        if !ocp_fp8(c) {
+            return -1;
+        }
+        g.matmul(
+            a,
+            b,
+            bias,
+            Some((scale_a, scale_b)),
+            c_out,
+            m,
+            n,
+            k,
+            4,
+            &alpha as *const f32 as *const c_void,
+            &beta as *const f32 as *const c_void,
+            c.workspace,
+            c.workspace_bytes,
+            c.compute_stream,
+        )
+    })
 }

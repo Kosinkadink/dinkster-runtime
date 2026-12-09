@@ -5,6 +5,7 @@
 //! `RocmBackend` is the `DeviceBackend` registered with `BackendRegistry` for `BackendKind::Rocm`,
 //! carrying capabilities derived from the device architecture.
 
+pub(crate) mod blaslt;
 pub(crate) mod hal;
 pub mod hip;
 pub(crate) mod host;

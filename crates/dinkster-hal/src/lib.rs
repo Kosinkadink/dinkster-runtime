@@ -593,7 +593,8 @@ use cpu_stubs::*;
 
 #[cfg(all(feature = "rocm", not(feature = "cuda")))]
 pub mod rocm;
-// Named imports shadow the `cpu_stubs` glob, routing these entry points to HIP.
+// Named imports shadow the `cpu_stubs` glob, routing these entry points to HIP. MXFP8 GEMM keeps
+// the `cpu_stubs` refusal: its Blackwell scale layout has no AMD equivalent, so callers dequantize.
 #[cfg(all(feature = "rocm", not(feature = "cuda")))]
 use rocm::hal::{
     dk_cuda_allocated_bytes, dk_cuda_bind_thread, dk_cuda_budget_bytes, dk_cuda_compute_stream, dk_cuda_destroy,
@@ -601,7 +602,8 @@ use rocm::hal::{
     dk_cuda_free_hw_bytes, dk_cuda_init_device, dk_cuda_lt_workspace, dk_cuda_memory_telemetry,
     dk_cuda_nvml_delta_bytes, dk_cuda_peak_bytes, dk_cuda_reset_peak, dk_cuda_set_budget_bytes,
     dk_cuda_vmm_granularity, dk_cuda_wddm_pressure, dk_event_create, dk_event_create_on_ctx, dk_event_destroy,
-    dk_event_record, dk_event_sync, dk_graph_begin_capture, dk_graph_destroy, dk_graph_end_capture,
+    dk_event_record, dk_event_sync, dk_gemm_float, dk_gemm_fp8_bf16, dk_gemm_prewarm, dk_gemm_s8_s32,
+    dk_graph_begin_capture, dk_graph_destroy, dk_graph_end_capture,
     dk_graph_launch, dk_host_alloc_huge_unpinned, dk_host_alloc_mapped_portable, dk_host_alloc_pinned,
     dk_host_free_huge, dk_host_free_pinned, dk_host_free_pinned_sized, dk_host_ram_info, dk_host_register_pinned,
     dk_ipc_alloc_exportable, dk_ipc_close_handle, dk_ipc_free_exportable, dk_ipc_open_handle,
