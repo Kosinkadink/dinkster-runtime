@@ -31,6 +31,7 @@ struct AttnFlashParams {
     int hkv;
     int head_dim;
     int is_causal;
+    int vec8;
     float scale_log2;
 };
 
@@ -64,12 +65,24 @@ inline void attn_flash_body(device const ushort* q, device const ushort* k, devi
     device const ushort* kb = k + long(b) * p.k_stride_b + long(hk) * p.k_stride_h;
     device const ushort* vb = v + long(b) * p.v_stride_b + long(hk) * p.v_stride_h;
 
-    // Rows past Sq and columns past head_dim load as zero (+0.0 in both storage types).
-    for (int i = int(tid); i < ATTN_BQ * DP; i += 128) {
-        const int r = i / DP;
-        const int c = i - r * DP;
-        const int gr = q0 + r;
-        qs[r * LD + c] = (gr < p.sq && c < d_real) ? qb[long(gr) * p.q_stride_s + c] : ushort(0);
+    // Rows past Sq and columns past head_dim load as zero (+0.0 in both storage types). With
+    // `vec8` set (head_dim, every stride and every base a multiple of 8 elements) tiles move in
+    // 16-byte chunks, which never straddle head_dim.
+    if (p.vec8 != 0) {
+        for (int i = int(tid); i < ATTN_BQ * DP / 8; i += 128) {
+            const int r = i / (DP / 8);
+            const int c = (i - r * (DP / 8)) * 8;
+            const int gr = q0 + r;
+            *(threadgroup uint4*)(qs + r * LD + c) =
+                (gr < p.sq && c < d_real) ? *(device const uint4*)(qb + long(gr) * p.q_stride_s + c) : uint4(0);
+        }
+    } else {
+        for (int i = int(tid); i < ATTN_BQ * DP; i += 128) {
+            const int r = i / DP;
+            const int c = i - r * DP;
+            const int gr = q0 + r;
+            qs[r * LD + c] = (gr < p.sq && c < d_real) ? qb[long(gr) * p.q_stride_s + c] : ushort(0);
+        }
     }
 
     const int lane = int(sl);
@@ -97,13 +110,26 @@ inline void attn_flash_body(device const ushort* q, device const ushort* k, devi
 
     for (int kv0 = 0; kv0 < kv_end; kv0 += BK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int i = int(tid); i < BK * DP; i += 128) {
-            const int r = i / DP;
-            const int c = i - r * DP;
-            const int gk = kv0 + r;
-            const bool ok = gk < p.skv && c < d_real;
-            ks[r * LD + c] = ok ? kb[long(gk) * p.k_stride_s + c] : ushort(0);
-            vs[r * LD + c] = ok ? vb[long(gk) * p.v_stride_s + c] : ushort(0);
+        if (p.vec8 != 0) {
+            for (int i = int(tid); i < BK * DP / 8; i += 128) {
+                const int r = i / (DP / 8);
+                const int c = (i - r * (DP / 8)) * 8;
+                const int gk = kv0 + r;
+                const bool ok = gk < p.skv && c < d_real;
+                *(threadgroup uint4*)(ks + r * LD + c) =
+                    ok ? *(device const uint4*)(kb + long(gk) * p.k_stride_s + c) : uint4(0);
+                *(threadgroup uint4*)(vs + r * LD + c) =
+                    ok ? *(device const uint4*)(vb + long(gk) * p.v_stride_s + c) : uint4(0);
+            }
+        } else {
+            for (int i = int(tid); i < BK * DP; i += 128) {
+                const int r = i / DP;
+                const int c = i - r * DP;
+                const int gk = kv0 + r;
+                const bool ok = gk < p.skv && c < d_real;
+                ks[r * LD + c] = ok ? kb[long(gk) * p.k_stride_s + c] : ushort(0);
+                vs[r * LD + c] = ok ? vb[long(gk) * p.v_stride_s + c] : ushort(0);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 

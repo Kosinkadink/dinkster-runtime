@@ -210,40 +210,55 @@ fn flash_attn_bf16_and_f16_cover_head_dims_masks_strides_and_gqa() {
             bcast_kv: false,
         },
     ];
-    for c in &cases {
+    // Odd offsets take the element-wise tile loads; 8-element aligned bases and pads take the
+    // 16-byte loads whenever head_dim is a multiple of 8 too.
+    for (aligned, c) in [false, true]
+        .into_iter()
+        .flat_map(|a| cases.iter().map(move |c| (a, c)))
+    {
         let (d, hq, hkv) = (c.d, c.hq, c.hkv);
+        let a8 = |x: usize| if aligned { x.div_ceil(8) * 8 } else { x };
         // Interior start offsets and row pads so swapped strides or dropped offsets fail.
         let (qv, kv, vv, len_q, len_k, len_v) = if c.packed {
             assert_eq!(c.sq, c.skv);
             let row = (hq + 2 * hkv) * d + 8;
+            let base = a8(5);
             let mk = |base| View {
                 base,
                 stride_b: c.sq * row,
                 stride_s: row,
                 stride_h: d,
             };
-            let len = 5 + c.b * c.sq * row;
-            (mk(5), mk(5 + hq * d), mk(5 + (hq + hkv) * d), len, len, len)
+            let len = base + c.b * c.sq * row;
+            (
+                mk(base),
+                mk(base + hq * d),
+                mk(base + (hq + hkv) * d),
+                len,
+                len,
+                len,
+            )
         } else {
             let qs = hq * d + 8;
-            let ks = hkv * d + 4;
-            let vs = hkv * d + 12;
+            let ks = a8(hkv * d + 4);
+            let vs = a8(hkv * d + 12);
             let kb = if c.bcast_kv { 0 } else { c.skv * ks + 8 };
-            let vb = if c.bcast_kv { 0 } else { c.skv * vs + 3 };
+            let vb = if c.bcast_kv { 0 } else { a8(c.skv * vs + 3) };
+            let (q0, k0, v0) = (a8(3), a8(7), a8(1));
             let qv = View {
-                base: 3,
+                base: q0,
                 stride_b: c.sq * qs + 16,
                 stride_s: qs,
                 stride_h: d,
             };
             let kv = View {
-                base: 7,
+                base: k0,
                 stride_b: kb,
                 stride_s: ks,
                 stride_h: d,
             };
             let vv = View {
-                base: 1,
+                base: v0,
                 stride_b: vb,
                 stride_s: vs,
                 stride_h: d,
@@ -253,9 +268,9 @@ fn flash_attn_bf16_and_f16_cover_head_dims_masks_strides_and_gqa() {
                 qv,
                 kv,
                 vv,
-                3 + c.b * (c.sq * qs + 16),
-                7 + nb * (kb.max(c.skv * ks)),
-                1 + nb * vb.max(c.skv * vs),
+                q0 + c.b * (c.sq * qs + 16),
+                k0 + nb * (kb.max(c.skv * ks)),
+                v0 + nb * vb.max(c.skv * vs),
             )
         };
         for bf16 in [true, false] {
@@ -323,7 +338,7 @@ fn flash_attn_bf16_and_f16_cover_head_dims_masks_strides_and_gqa() {
             };
             let (atol, rtol) = if bf16 { (3e-3, 1e-2) } else { (5e-4, 2e-3) };
             let what = format!(
-                "flash bf16={bf16} b={} sq={} skv={} hq={hq} hkv={hkv} d={d} causal={} packed={} bcast={}",
+                "flash aligned={aligned} bf16={bf16} b={} sq={} skv={} hq={hq} hkv={hkv} d={d} causal={} packed={} bcast={}",
                 c.b, c.sq, c.skv, c.causal, c.packed, c.bcast_kv
             );
             assert_close(&what, &got, &want, atol, rtol);

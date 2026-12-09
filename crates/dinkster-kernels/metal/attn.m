@@ -33,6 +33,7 @@ typedef struct {
     int32_t hkv;
     int32_t head_dim;
     int32_t is_causal;
+    int32_t vec8;
     float scale_log2;
 } DkAttnFlashParams;
 
@@ -59,10 +60,14 @@ bool dk_fa2_fwd(const void* q, int64_t q_stride_b, int64_t q_stride_s, int64_t q
     while (kDims[slot] < head_dim) {
         ++slot;
     }
+    // Device pointers are buffer contents addresses, so host alignment is device alignment.
+    const int64_t elems = (int64_t)head_dim | q_stride_b | q_stride_s | q_stride_h | k_stride_b | k_stride_s |
+                          k_stride_h | v_stride_b | v_stride_s | v_stride_h;
+    const int vec8 = (elems & 7) == 0 && (((uintptr_t)q | (uintptr_t)k | (uintptr_t)v) & 15) == 0;
     DkAttnFlashParams p = {q_stride_b, q_stride_s, q_stride_h, k_stride_b, k_stride_s, k_stride_h,
                            v_stride_b, v_stride_s, v_stride_h, o_stride_b, o_stride_s, o_stride_h,
                            sq,         skv,        hq,         hkv,        head_dim,   is_causal != 0,
-                           (1.0f / sqrtf((float)head_dim)) * 1.4426950408889634f};
+                           vec8,       (1.0f / sqrtf((float)head_dim)) * 1.4426950408889634f};
     const void* ptrs[4] = {q, k, v, out};
     dk_k_launch(is_bf16 != 0 ? kBf16[slot] : kF16[slot], stream, ptrs, 4, &p, sizeof(p),
                 MTLSizeMake((NSUInteger)((sq + 31) / 32), (NSUInteger)b * (NSUInteger)hq, 1), MTLSizeMake(128, 1, 1),
