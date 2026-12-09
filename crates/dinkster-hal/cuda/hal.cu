@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string>
 #include <string.h>
 #include <unordered_map>
 #include <vector>
@@ -96,6 +97,119 @@ static void* load_dyn_symbol(void* lib, const char* sym) {
     return dlsym(lib, sym);
 #endif
 }
+
+#ifdef _WIN32
+// Dynamic nvcuda.dll Driver API binding on Windows so dinkster-cli.exe, dinkster_ffi.dll,
+// and headless CI test binaries carry zero hard PE import entries for nvcuda.dll.
+struct WinCuDriverApi {
+    using FnInit = CUresult (CUDAAPI *)(unsigned int);
+    using FnDeviceGetCount = CUresult (CUDAAPI *)(int*);
+    using FnDeviceGet = CUresult (CUDAAPI *)(CUdevice*, int);
+    using FnDeviceGetAttribute = CUresult (CUDAAPI *)(int*, CUdevice_attribute, CUdevice);
+    using FnDeviceGetLuid = CUresult (CUDAAPI *)(char*, unsigned int*, CUdevice);
+    using FnDeviceGetPCIBusId = CUresult (CUDAAPI *)(char*, int, CUdevice);
+    using FnDeviceCanAccessPeer = CUresult (CUDAAPI *)(int*, CUdevice, CUdevice);
+    using FnDevicePrimaryCtxRetain = CUresult (CUDAAPI *)(CUcontext*, CUdevice);
+    using FnDevicePrimaryCtxRelease = CUresult (CUDAAPI *)(CUdevice);
+    using FnCtxSetCurrent = CUresult (CUDAAPI *)(CUcontext);
+    using FnCtxEnablePeerAccess = CUresult (CUDAAPI *)(CUcontext, unsigned int);
+    using FnMemcpyPeerAsync = CUresult (CUDAAPI *)(CUdeviceptr, CUcontext, CUdeviceptr, CUcontext, size_t, CUstream);
+    using FnMemGetAllocationGranularity = CUresult (CUDAAPI *)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags);
+    using FnMemAddressReserve = CUresult (CUDAAPI *)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long);
+    using FnMemAddressFree = CUresult (CUDAAPI *)(CUdeviceptr, size_t);
+    using FnMemCreate = CUresult (CUDAAPI *)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long);
+    using FnMemRelease = CUresult (CUDAAPI *)(CUmemGenericAllocationHandle);
+    using FnMemMap = CUresult (CUDAAPI *)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long);
+    using FnMemUnmap = CUresult (CUDAAPI *)(CUdeviceptr, size_t);
+    using FnMemSetAccess = CUresult (CUDAAPI *)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t);
+
+    FnInit init = nullptr;
+    FnDeviceGetCount device_get_count = nullptr;
+    FnDeviceGet device_get = nullptr;
+    FnDeviceGetAttribute device_get_attr = nullptr;
+    FnDeviceGetLuid device_get_luid = nullptr;
+    FnDeviceGetPCIBusId device_get_pci_bus_id = nullptr;
+    FnDeviceCanAccessPeer device_can_access_peer = nullptr;
+    FnDevicePrimaryCtxRetain primary_ctx_retain = nullptr;
+    FnDevicePrimaryCtxRelease primary_ctx_release = nullptr;
+    FnCtxSetCurrent ctx_set_current = nullptr;
+    FnCtxEnablePeerAccess ctx_enable_peer_access = nullptr;
+    FnMemcpyPeerAsync memcpy_peer_async = nullptr;
+    FnMemGetAllocationGranularity vmm_granularity = nullptr;
+    FnMemAddressReserve vmm_reserve = nullptr;
+    FnMemAddressFree vmm_free = nullptr;
+    FnMemCreate vmm_create = nullptr;
+    FnMemRelease vmm_release = nullptr;
+    FnMemMap vmm_map = nullptr;
+    FnMemUnmap vmm_unmap = nullptr;
+    FnMemSetAccess vmm_set_access = nullptr;
+};
+
+static const WinCuDriverApi& get_win_cu_driver() {
+    static WinCuDriverApi api{};
+    static std::once_flag once;
+    std::call_once(once, []() {
+        HMODULE h = GetModuleHandleA("nvcuda.dll");
+        if (!h) {
+            h = LoadLibraryA("nvcuda.dll");
+        }
+        if (!h) return;
+        void* lib = reinterpret_cast<void*>(h);
+        api.init = reinterpret_cast<WinCuDriverApi::FnInit>(load_dyn_symbol(lib, "cuInit"));
+        api.device_get_count = reinterpret_cast<WinCuDriverApi::FnDeviceGetCount>(load_dyn_symbol(lib, "cuDeviceGetCount"));
+        api.device_get = reinterpret_cast<WinCuDriverApi::FnDeviceGet>(load_dyn_symbol(lib, "cuDeviceGet"));
+        api.device_get_attr = reinterpret_cast<WinCuDriverApi::FnDeviceGetAttribute>(load_dyn_symbol(lib, "cuDeviceGetAttribute"));
+        api.device_get_luid = reinterpret_cast<WinCuDriverApi::FnDeviceGetLuid>(load_dyn_symbol(lib, "cuDeviceGetLuid"));
+        api.device_get_pci_bus_id = reinterpret_cast<WinCuDriverApi::FnDeviceGetPCIBusId>(load_dyn_symbol(lib, "cuDeviceGetPCIBusId"));
+        api.device_can_access_peer = reinterpret_cast<WinCuDriverApi::FnDeviceCanAccessPeer>(load_dyn_symbol(lib, "cuDeviceCanAccessPeer"));
+        api.primary_ctx_retain = reinterpret_cast<WinCuDriverApi::FnDevicePrimaryCtxRetain>(load_dyn_symbol(lib, "cuDevicePrimaryCtxRetain"));
+        api.primary_ctx_release = reinterpret_cast<WinCuDriverApi::FnDevicePrimaryCtxRelease>(load_dyn_symbol(lib, "cuDevicePrimaryCtxRelease_v2"));
+        if (!api.primary_ctx_release) {
+            api.primary_ctx_release = reinterpret_cast<WinCuDriverApi::FnDevicePrimaryCtxRelease>(load_dyn_symbol(lib, "cuDevicePrimaryCtxRelease"));
+        }
+        api.ctx_set_current = reinterpret_cast<WinCuDriverApi::FnCtxSetCurrent>(load_dyn_symbol(lib, "cuCtxSetCurrent"));
+        api.ctx_enable_peer_access = reinterpret_cast<WinCuDriverApi::FnCtxEnablePeerAccess>(load_dyn_symbol(lib, "cuCtxEnablePeerAccess"));
+        api.memcpy_peer_async = reinterpret_cast<WinCuDriverApi::FnMemcpyPeerAsync>(load_dyn_symbol(lib, "cuMemcpyPeerAsync"));
+        api.vmm_granularity = reinterpret_cast<WinCuDriverApi::FnMemGetAllocationGranularity>(load_dyn_symbol(lib, "cuMemGetAllocationGranularity"));
+        api.vmm_reserve = reinterpret_cast<WinCuDriverApi::FnMemAddressReserve>(load_dyn_symbol(lib, "cuMemAddressReserve"));
+        api.vmm_free = reinterpret_cast<WinCuDriverApi::FnMemAddressFree>(load_dyn_symbol(lib, "cuMemAddressFree"));
+        api.vmm_create = reinterpret_cast<WinCuDriverApi::FnMemCreate>(load_dyn_symbol(lib, "cuMemCreate"));
+        api.vmm_release = reinterpret_cast<WinCuDriverApi::FnMemRelease>(load_dyn_symbol(lib, "cuMemRelease"));
+        api.vmm_map = reinterpret_cast<WinCuDriverApi::FnMemMap>(load_dyn_symbol(lib, "cuMemMap"));
+        api.vmm_unmap = reinterpret_cast<WinCuDriverApi::FnMemUnmap>(load_dyn_symbol(lib, "cuMemUnmap"));
+        api.vmm_set_access = reinterpret_cast<WinCuDriverApi::FnMemSetAccess>(load_dyn_symbol(lib, "cuMemSetAccess"));
+    });
+    return api;
+}
+
+#ifdef cuDevicePrimaryCtxRelease
+#undef cuDevicePrimaryCtxRelease
+#endif
+#ifdef cuMemcpyPeerAsync
+#undef cuMemcpyPeerAsync
+#endif
+
+#define cuInit(flags) (get_win_cu_driver().init ? get_win_cu_driver().init(flags) : CUDA_ERROR_NO_DEVICE)
+#define cuDeviceGetCount(cnt) (get_win_cu_driver().device_get_count ? get_win_cu_driver().device_get_count(cnt) : CUDA_ERROR_NO_DEVICE)
+#define cuDeviceGet(dev, ord) (get_win_cu_driver().device_get ? get_win_cu_driver().device_get(dev, ord) : CUDA_ERROR_NO_DEVICE)
+#define cuDeviceGetAttribute(pi, attr, dev) (get_win_cu_driver().device_get_attr ? get_win_cu_driver().device_get_attr(pi, attr, dev) : CUDA_ERROR_INVALID_VALUE)
+#define cuDeviceGetLuid(luid, mask, dev) (get_win_cu_driver().device_get_luid ? get_win_cu_driver().device_get_luid(luid, mask, dev) : CUDA_ERROR_NOT_SUPPORTED)
+#define cuDeviceGetPCIBusId(bus, len, dev) (get_win_cu_driver().device_get_pci_bus_id ? get_win_cu_driver().device_get_pci_bus_id(bus, len, dev) : CUDA_ERROR_INVALID_VALUE)
+#define cuDeviceCanAccessPeer(can, d0, d1) (get_win_cu_driver().device_can_access_peer ? get_win_cu_driver().device_can_access_peer(can, d0, d1) : CUDA_ERROR_INVALID_DEVICE)
+#define cuDevicePrimaryCtxRetain(pctx, dev) (get_win_cu_driver().primary_ctx_retain ? get_win_cu_driver().primary_ctx_retain(pctx, dev) : CUDA_ERROR_INVALID_DEVICE)
+#define cuDevicePrimaryCtxRelease(dev) (get_win_cu_driver().primary_ctx_release ? get_win_cu_driver().primary_ctx_release(dev) : CUDA_ERROR_INVALID_DEVICE)
+#define cuCtxSetCurrent(c) (get_win_cu_driver().ctx_set_current ? get_win_cu_driver().ctx_set_current(c) : CUDA_ERROR_INVALID_CONTEXT)
+#define cuCtxEnablePeerAccess(c, f) (get_win_cu_driver().ctx_enable_peer_access ? get_win_cu_driver().ctx_enable_peer_access(c, f) : CUDA_ERROR_INVALID_CONTEXT)
+#define cuMemcpyPeerAsync(d, dc, s, sc, n, st) (get_win_cu_driver().memcpy_peer_async ? get_win_cu_driver().memcpy_peer_async(d, dc, s, sc, n, st) : CUDA_ERROR_NOT_SUPPORTED)
+#define cuMemGetAllocationGranularity(g, p, f) (get_win_cu_driver().vmm_granularity ? get_win_cu_driver().vmm_granularity(g, p, f) : CUDA_ERROR_NOT_SUPPORTED)
+#define cuMemAddressReserve(p, sz, al, a, f) (get_win_cu_driver().vmm_reserve ? get_win_cu_driver().vmm_reserve(p, sz, al, a, f) : CUDA_ERROR_OUT_OF_MEMORY)
+#define cuMemAddressFree(p, sz) (get_win_cu_driver().vmm_free ? get_win_cu_driver().vmm_free(p, sz) : CUDA_ERROR_INVALID_VALUE)
+#define cuMemCreate(h, sz, p, f) (get_win_cu_driver().vmm_create ? get_win_cu_driver().vmm_create(h, sz, p, f) : CUDA_ERROR_OUT_OF_MEMORY)
+#define cuMemRelease(h) (get_win_cu_driver().vmm_release ? get_win_cu_driver().vmm_release(h) : CUDA_ERROR_INVALID_VALUE)
+#define cuMemMap(p, sz, o, h, f) (get_win_cu_driver().vmm_map ? get_win_cu_driver().vmm_map(p, sz, o, h, f) : CUDA_ERROR_OUT_OF_MEMORY)
+#define cuMemUnmap(p, sz) (get_win_cu_driver().vmm_unmap ? get_win_cu_driver().vmm_unmap(p, sz) : CUDA_ERROR_INVALID_VALUE)
+#define cuMemSetAccess(p, sz, d, c) (get_win_cu_driver().vmm_set_access ? get_win_cu_driver().vmm_set_access(p, sz, d, c) : CUDA_ERROR_INVALID_VALUE)
+#endif
 
 // ============================================================================
 // Unified Kernel-Mode WDDM D3DKMT Probe (Native Windows gdi32.dll + WSL2 /dev/dxg libdxcore.so)
@@ -450,6 +564,20 @@ static size_t compute_wddm_vram_spill_bytes(size_t nonlocal_baseline_bytes, uint
 }
 
 struct LtApi {
+#ifdef _WIN32
+    decltype(&cublasLtCreate) create = nullptr;
+    decltype(&cublasLtDestroy) destroy = nullptr;
+    decltype(&cublasLtMatmulDescCreate) desc_create = nullptr;
+    decltype(&cublasLtMatmulDescDestroy) desc_destroy = nullptr;
+    decltype(&cublasLtMatmulDescSetAttribute) desc_set_attr = nullptr;
+    decltype(&cublasLtMatrixLayoutCreate) layout_create = nullptr;
+    decltype(&cublasLtMatrixLayoutDestroy) layout_destroy = nullptr;
+    decltype(&cublasLtMatmulPreferenceCreate) pref_create = nullptr;
+    decltype(&cublasLtMatmulPreferenceDestroy) pref_destroy = nullptr;
+    decltype(&cublasLtMatmulPreferenceSetAttribute) pref_set_attr = nullptr;
+    decltype(&cublasLtMatmulAlgoGetHeuristic) get_heuristic = nullptr;
+    decltype(&cublasLtMatmul) matmul = nullptr;
+#else
     decltype(&cublasLtCreate) create = &cublasLtCreate;
     decltype(&cublasLtDestroy) destroy = &cublasLtDestroy;
     decltype(&cublasLtMatmulDescCreate) desc_create = &cublasLtMatmulDescCreate;
@@ -462,6 +590,7 @@ struct LtApi {
     decltype(&cublasLtMatmulPreferenceSetAttribute) pref_set_attr = &cublasLtMatmulPreferenceSetAttribute;
     decltype(&cublasLtMatmulAlgoGetHeuristic) get_heuristic = &cublasLtMatmulAlgoGetHeuristic;
     decltype(&cublasLtMatmul) matmul = &cublasLtMatmul;
+#endif
 };
 
 static bool try_bind_lt_lib(void* lib, LtApi* out) {
@@ -497,11 +626,27 @@ static const LtApi& get_lt_api() {
         if (env_lib && *env_lib) {
             if (try_bind_lt_lib(reinterpret_cast<void*>(LoadLibraryA(env_lib)), &api)) return;
         }
-        if (HMODULE h = GetModuleHandleA("cublasLt64_13.dll")) {
-            if (try_bind_lt_lib(reinterpret_cast<void*>(h), &api)) return;
+        const char* dll_names[] = {"cublasLt64_13.dll", "cublasLt64_12.dll"};
+        for (const char* dll : dll_names) {
+            if (HMODULE h = GetModuleHandleA(dll)) {
+                if (try_bind_lt_lib(reinterpret_cast<void*>(h), &api)) return;
+            }
+            if (HMODULE h = LoadLibraryA(dll)) {
+                if (try_bind_lt_lib(reinterpret_cast<void*>(h), &api)) return;
+            }
         }
-        if (HMODULE h = LoadLibraryA("cublasLt64_13.dll")) {
-            if (try_bind_lt_lib(reinterpret_cast<void*>(h), &api)) return;
+        const char* cuda_env = getenv("CUDA_PATH");
+        if (!cuda_env || !*cuda_env) cuda_env = getenv("CUDA_HOME");
+        if (cuda_env && *cuda_env) {
+            const char* rel_dirs[] = {"\\bin\\x64\\", "\\bin\\"};
+            for (const char* rel : rel_dirs) {
+                for (const char* dll : dll_names) {
+                    std::string cand_path = std::string(cuda_env) + rel + dll;
+                    if (HMODULE h = LoadLibraryA(cand_path.c_str())) {
+                        if (try_bind_lt_lib(reinterpret_cast<void*>(h), &api)) return;
+                    }
+                }
+            }
         }
 #else
         if (env_lib && *env_lib) {
@@ -762,7 +907,7 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
 
     if (cudaStreamCreateWithFlags(&ctx->compute_stream, cudaStreamNonBlocking) != cudaSuccess) return -6;
     if (cudaStreamCreateWithFlags(&ctx->dma_stream, cudaStreamNonBlocking) != cudaSuccess) return -7;
-    if (get_lt_api().create(&ctx->lt_handle) != CUBLAS_STATUS_SUCCESS) return -8;
+    if (!get_lt_api().create || get_lt_api().create(&ctx->lt_handle) != CUBLAS_STATUS_SUCCESS) return -8;
     ctx->tune_start = nullptr;
     ctx->tune_stop = nullptr;
     const char* dis_tune = getenv("DK_DISABLE_LT_AUTOTUNE");

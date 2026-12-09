@@ -361,10 +361,13 @@ fn main() {
         println!("cargo:rustc-link-search=native={}", out_dir.display());
         println!("cargo:rustc-link-lib=static=dk_hal_cuda");
         println!("cargo:rustc-link-search=native={}", cuda_lib.display());
-        println!("cargo:rustc-link-lib=dylib=cuda");
-        println!("cargo:rustc-link-lib=dylib=cudart");
-        println!("cargo:rustc-link-lib=dylib=cublasLt");
-        println!("cargo:rustc-link-lib=dylib=cublas");
+        if cuda_lib.join("cudart_static.lib").exists() {
+            println!("cargo:rustc-link-lib=static=cudart_static");
+        } else {
+            println!("cargo:rustc-link-lib=dylib=cudart");
+        }
+        println!("cargo:rustc-link-lib=dylib=advapi32");
+        println!("cargo:rustc-link-lib=dylib=user32");
     } else {
         let lib_path = out_dir.join("libdk_hal_cuda.a");
         let status = Command::new("ar")
