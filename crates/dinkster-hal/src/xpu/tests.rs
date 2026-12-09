@@ -91,6 +91,26 @@ fn test_xpu_vmm_budget_copies_events_and_graph_replay() {
     unsafe { crate::d2d_copy_async(b.as_mut_ptr(), a.as_ptr(), n, compute).unwrap() };
     assert_eq!(b.download_vec::<u8>(0, n).unwrap(), src);
 
+    // A re-recorded event completes only with the new work: after a host wait on it, the tail
+    // of a large fill must already be visible to the copy engine, which does not wait on the
+    // compute queue. The event is complete from its first record when the fill is queued.
+    let big_len = 256 * MIB;
+    let big = VmmAllocation::alloc(&be, big_len).unwrap();
+    ev.record(compute).unwrap();
+    ev.synchronize().unwrap();
+    unsafe { crate::memset_async(big.as_mut_ptr(), 0x5a, big_len, compute).unwrap() };
+    ev.record(compute).unwrap();
+    ev.synchronize().unwrap();
+    let mut tail = PinnedHostBuffer::alloc(4096).unwrap();
+    tail.copy_from_vmm(0, 4096, &big, big_len - 4096, dma)
+        .unwrap();
+    be.sync_dma().unwrap();
+    assert!(
+        tail.as_slice().iter().all(|&x| x == 0x5a),
+        "event wait returned before the fill"
+    );
+    drop(big);
+
     // Pinned host buffers: direct USM DMA and the staging ring for unregistered huge pages.
     let mut pinned = PinnedHostBuffer::alloc(n).unwrap();
     pinned.copy_from_vmm(0, n, &b, 0, dma).unwrap();

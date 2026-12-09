@@ -458,6 +458,8 @@ struct XpuEvent {
     pool: Handle,
     event: Handle,
     recorded: AtomicBool,
+    /// The last record went into a graph being captured, so its signal fires only on replay.
+    captured: AtomicBool,
 }
 
 struct XpuGraph {
@@ -1929,6 +1931,7 @@ unsafe fn create_event(context: Handle, out_ev: *mut *mut c_void) -> i32 {
         pool,
         event,
         recorded: AtomicBool::new(false),
+        captured: AtomicBool::new(false),
     }))
     .cast();
     0
@@ -1963,6 +1966,13 @@ pub unsafe fn dk_event_destroy(ev: *mut c_void) {
 }
 
 /// Re-arms the event and signals it once all earlier work on `stream` completes.
+///
+/// The event is reset on the host before the new signal is appended, so a host wait issued
+/// right after this call can never observe the previous record's signal. Resetting a signal
+/// that is still pending would let it fire late, so the previous record is waited for first;
+/// events are re-recorded long after their last use in practice, so this rarely blocks. A
+/// record inside a graph capture keeps the reset in the command list instead, because the
+/// captured signal fires only when the graph is replayed.
 pub unsafe fn dk_event_record(ev: *mut c_void, stream: *mut c_void) -> i32 {
     let (Some(e), Some(s), Some(g)) = (
         (ev as *const XpuEvent).as_ref(),
@@ -1973,10 +1983,26 @@ pub unsafe fn dk_event_record(ev: *mut c_void, stream: *mut c_void) -> i32 {
     };
     let _guard = s.lock();
     let list = s.current();
-    if (g.api.zeCommandListAppendEventReset)(list, e.event) != ZE_RESULT_SUCCESS
-        || (g.api.zeCommandListAppendSignalEvent)(list, e.event) != ZE_RESULT_SUCCESS
-    {
-        return -1;
+    if s.is_capturing() {
+        if (g.api.zeCommandListAppendEventReset)(list, e.event) != ZE_RESULT_SUCCESS
+            || (g.api.zeCommandListAppendSignalEvent)(list, e.event) != ZE_RESULT_SUCCESS
+        {
+            return -1;
+        }
+        e.captured.store(true, Ordering::Release);
+    } else {
+        if e.recorded.load(Ordering::Acquire)
+            && !e.captured.load(Ordering::Acquire)
+            && (g.api.zeEventHostSynchronize)(e.event, SYNC_FOREVER) != ZE_RESULT_SUCCESS
+        {
+            return -1;
+        }
+        if (g.api.zeEventHostReset)(e.event) != ZE_RESULT_SUCCESS
+            || (g.api.zeCommandListAppendSignalEvent)(list, e.event) != ZE_RESULT_SUCCESS
+        {
+            return -1;
+        }
+        e.captured.store(false, Ordering::Release);
     }
     e.recorded.store(true, Ordering::Release);
     0

@@ -372,6 +372,7 @@ ze_table! {
         zeEventCreate(Handle, *const EventDesc, *mut Handle);
         zeEventDestroy(Handle);
         zeEventHostSynchronize(Handle, u64);
+        zeEventHostReset(Handle);
         zeMemAllocDevice(Handle, *const DeviceMemAllocDesc, usize, usize, Handle, *mut *mut c_void);
         zeMemAllocHost(Handle, *const HostMemAllocDesc, usize, usize, *mut *mut c_void);
         zeMemFree(Handle, *mut c_void);
