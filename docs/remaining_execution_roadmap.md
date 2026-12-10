@@ -164,18 +164,18 @@ Model implementations in [crates/dinkster-models/src/](../crates/dinkster-models
 
 1. **System-RAM Safety Floor**:
    - `host_ram_safety_floor_bytes(total_ram)` defaults to `(total_ram / 16).clamp(4 << 30, 8 << 30)` (overridable via `DK_HOST_RAM_HEADROOM_MIB`).
-2. **Verified Disk Reload (`BlockHostBacking::EvictedToDisk`)**:
-   - Every clean block built from `.safetensors` / `.gguf` files carries:
+2. **Zero-Overhead `O(1)` File-Identity Check on Disk Reload (`BlockHostBacking::EvictedToDisk`)**:
+   - Every clean block built from `.safetensors` / `.gguf` files carries a lightweight metadata fingerprint (`0` full-tensor hashing cost on load and `0` full-tensor hashing cost on reload):
      ```rust
      pub struct CheckpointSourceFingerprint {
          pub path: Arc<Path>,
          pub expected_file_len: u64,
-         pub header_sha256: [u8; 32],       // SHA-256 of safetensors [0 .. 8 + header_len] (or GGUF header)
-         pub packed_block_sha256: [u8; 32], // SHA-256 of the packed host block bytes computed once on initial load
+         pub expected_mtime_ns: i128,
+         pub header_fnv1a64: u64, // 64-bit FNV-1a over the < 64 KiB safetensors/GGUF header bytes already read on open
      }
      ```
    - Dropping the `PinnedHostBuffer` closes all file handles so users on Windows can replace checkpoint files without `ERROR_SHARING_VIOLATION`.
-   - **Tamper / Replacement Detection on Reload**: When an `EvictedToDisk` block is reloaded, the reload closure opens `path`, checks `metadata().len() == expected_file_len`, hashes the file header against `header_sha256`, reconstructs the packed block bytes, and verifies `sha256(packed_bytes) == packed_block_sha256`. Any mismatch returns an immediate loud error (`"Checkpoint file '<path>' was modified or replaced while model weights were evicted; reload the model"`), never silently loading altered weights.
+   - **Sub-Millisecond (`< 0.02 ms`) Replacement Detection on Reload**: When an `EvictedToDisk` block is reloaded, the reload closure opens `path`, runs `fstat` (`~2 us`) to check `len == expected_file_len` and `mtime_ns == expected_mtime_ns`, and checks `fnv1a64(header_bytes) == header_fnv1a64` (`< 10 us`, zero extra reads or weight-byte scans). Any mismatch returns an immediate loud error (`"Checkpoint file '<path>' was modified or replaced while model weights were evicted; reload the model"`), catching replaced files without slowing normal loads or reloads.
    - Blocks without a deterministic `reload_fn` are marked `NonEvictable`. Attached `AdapterHook` LoRAs live in separate `AdapterHookRuntime` buffers, so base `BlockStreamer` blocks remain `Evictable`.
 
 ### Idle GPU-Worker Subprocess Recycling
@@ -205,30 +205,29 @@ Model implementations in [crates/dinkster-models/src/](../crates/dinkster-models
 4. **CPU Backend Acceptance Gate**:
    - On Linux x86-64 (`AVX2+FMA`, `DK_BACKEND=cpu`) and macOS arm64 (`DK_BACKEND=cpu`): run `SD1.5` 512x512 prompt-to-pixels (CLIP-L + 4 Euler steps + VAE decode) and `Qwen3-0.6B` (`BF16` & `GGUF Q4_K_M`, 16 tokens). Assert single-step `cosine_sim >= 0.9999` vs FP32 reference, peak RSS delta `<= 1.25x` raw checkpoint size (`0` duplicate mirrors), `4096^3` `FP32` GEMM `>= 50%` physical-core FMA peak, and `Qwen3-0.6B Q4_K_M` decode `>= 25 tok/s` on a 16-core x86-64 or Apple M-series CPU.
 
-### CUDA-Only PyTorch Fallback Streamer (`DinksterPyTorchStreamer`)
+### CUDA PyTorch Fallback Streamer (`DinksterPyTorchStreamer`), With Post-CUDA ROCm Follow-Up
 
 > [!NOTE]
-> **Intentional Scope**: `DinksterPyTorchStreamer` is **CUDA-only (`DLDeviceType::kDLCUDA = 2`) on purpose**. Fallback PyTorch models on non-CUDA systems (`ROCm`, `Vulkan`, `Metal`, `Intel XPU`) run `dinkster-inference` unchanged; AMD, Intel, Apple, and Vulkan coverage comes from native `dinkster-runtime` Rust engines.
+> **Intentional Scope**: `DinksterPyTorchStreamer` lands **CUDA (`DLDeviceType::kDLCUDA = 2`) first**, followed by a small (~30-line) **ROCm (`DLDeviceType::kDLROCM = 10`) follow-up** once CUDA is verified (because ROCm PyTorch exposes `hipStream_t` through `torch.cuda.current_stream()`, `dinkster-hal` ROCm already allocates real 64-bit `hipMemAddressReserve` VMM pointers and `hipEvent_t`s, and stock PyTorch supports `kDLROCM` in `torch.from_dlpack`). **Vulkan, Metal, and Intel XPU stay out of scope on purpose**: fallback PyTorch models on those backends run `dinkster-inference` unchanged, and their hardware acceleration comes from native `dinkster-runtime` Rust engines.
 
 1. **Repository & File Boundaries (What Replaces `comfy-aimdo` vs. What Stays)**:
-   - In `Kosinkadink/dinkster-inference`, `dinkster_inference/memory_management.py:237` already defaults `aimdo_enabled = False`. When `Kosinkadink/dinkster` spawns workers (`packages/dinkster-workers/src/dinkster_workers/host.py:3535` `--aimdo-arm` and `isolated.py:141,745`), `dinkster-workers` passes `--aimdo-arm off` whenever `dinkster-runtime` CUDA memory governance is active.
+   - In `Kosinkadink/dinkster-inference`, `dinkster_inference/memory_management.py:237` already defaults `aimdo_enabled = False`. When `Kosinkadink/dinkster` spawns workers (`packages/dinkster-workers/src/dinkster_workers/host.py:3535` `--aimdo-arm` and `isolated.py:141,745`), `dinkster-workers` passes `--aimdo-arm off` whenever `dinkster-runtime` memory governance is active.
    - **What stays untouched in `dinkster-inference`**: `ModelPatcherDynamic` (`dinkster_inference/model_patcher.py:1784-2266`, containing all 43 `vbar` references), `cast_modules_with_vbar` / `resolve_cast_module_with_vbar` (`dinkster_inference/ops.py:135-390`), and `dinkster_inference/model_prefetch.py` remain untouched behind `aimdo_enabled == False` so upstream ComfyUI syncs do not conflict.
    - **Exact changes in `Kosinkadink/dinkster-inference` (~45 lines across 4 files)**:
      1. Guard top-level `import comfy_aimdo.*` in `dinkster_inference/model_management.py:36-38`, `dinkster_inference/ops.py:33-34`, `dinkster_inference/memory_management.py:7`, and `dinkster_inference/model_prefetch.py:9-11` with `try: ... except ImportError:` so `comfy-aimdo` does not need to be installed when `aimdo_enabled` is `False`.
-     2. Add `register_external_cuda_governor(get_free_fn, free_memory_fn, streamer_attach_fn)` in `dinkster_inference/model_management.py` (`get_free_memory` at `L1355`, `free_memory` at `L935`, and `LoadedModel.model_load` at `L811` on `device.type == "cuda"`).
+     2. Add `register_external_cuda_governor(get_free_fn, free_memory_fn, streamer_attach_fn)` in `dinkster_inference/model_management.py` (`get_free_memory` at `L1355`, `free_memory` at `L935`, and `LoadedModel.model_load` at `L811` on `device.type == "cuda"`, which covers both NVIDIA CUDA and post-CUDA AMD ROCm HIP builds of PyTorch).
    - **Exact changes in `Kosinkadink/dinkster-runtime`**:
-     - `crates/dinkster-ffi/src/dlpack.rs` (`kDLCPU = 1, kDLCUDA = 2` only) + ring streamer FFI in `crates/dinkster-ffi/src/lib.rs`, and `python/dinkster_runtime/pytorch_streamer.py`.
+     - `crates/dinkster-ffi/src/dlpack.rs` (`kDLCPU = 1, kDLCUDA = 2`, plus `kDLROCM = 10` enabled in the post-CUDA ROCm follow-up when `backend.kind() == BackendKind::Rocm`) + ring streamer FFI in `crates/dinkster-ffi/src/lib.rs`, and `python/dinkster_runtime/pytorch_streamer.py`.
 2. **Stem/Head Residency vs. Repeated Block Partitioning**:
    - **Group `0` (`AlwaysResidentStemHead`)**: All parameters and buffers outside repeated `nn.ModuleList` containers (`patch_embed` / `x_embedder`, `time_embed` / `t_embedder`, `y_embedder`, positional/RoPE buffers, `norm_out`, `final_layer`) plus any submodule `< 4 MiB` are packed into Group `0` and kept **permanently resident in VMM** while the model is loaded on GPU (only `nn.Embedding` tables `>= 256 MiB` under `< 4 GiB` budgets split into their own streamable group).
-   - **Groups `1..num_groups`**: Repeated block modules (`blocks.*`, `double_blocks.*`, `single_blocks.*`, `layers.*`, `transformer_blocks.*`, `input_blocks.*`, `middle_block`, `output_blocks.*`), packing each group's clean tensors at 256-byte-aligned sub-offsets in one `PinnedHostBuffer` (with SHA-256-verified `EvictedToDisk` backing).
+   - **Groups `1..num_groups`**: Repeated block modules (`blocks.*`, `double_blocks.*`, `single_blocks.*`, `layers.*`, `transformer_blocks.*`, `input_blocks.*`, `middle_block`, `output_blocks.*`), packing each group's clean tensors at 256-byte-aligned sub-offsets in one `PinnedHostBuffer` (with `O(1)`-verified `EvictedToDisk` backing).
    - Groups `0..num_resident` that fit in `free_hardware_vram_bytes() - ring_bytes - activation_headroom` live in permanent `VmmAllocation`s; only overflow groups `num_resident..num_groups` stream through the 3-slot VMM ring.
-3. **`ModelPatcher`, Dynamic LoRA Strength Changes, `ops.py`, and `gguf_ops.py` Integration**:
-   - **Clean Host Pack + On-Acquire GPU Patch Application**:
+3. **`ModelPatcher`, Static & Step-Varying LoRAs, `ops.py`, and `gguf_ops.py` Integration**:
+   - **Clean Host Pack + Static-Fast / Dynamic-Safe GPU Patch Application**:
      - Packed `PinnedHostBuffer` groups store **clean, unpatched checkpoint weights** (including raw FP8 `QuantizedTensor._qdata` + scale or raw `uint8` GGUF superblocks). Patches are **never** baked into the host pack.
-     - On `acquire_group(g, py_cuda_stream_raw)`, `torch.from_dlpack` binds `cuda:i` views over the VMM slot. For any parameter key present in `ModelPatcher.patches` (`dinkster_inference/model_patcher.py:926-1009`), the streamer attaches `LowVramPatch(key, patcher.patches)` (`model_patcher.py:296-334`) into `module.weight_function` / `module.bias_function`.
-     - When `ops.cast_bias_weight` (`dinkster_inference/ops.py:392-497`) runs during the layer's forward, `s.weight` is already on `cuda:i` (zero CPU->GPU `.to()` allocation), and `for fn in s.weight_function: weight = fn(weight)` applies `LowVramPatch` on GPU into a short-lived stream activation tensor.
-     - **Step-Varying / Scheduled LoRAs**: Because `LowVramPatch` reads `patcher.patches[key]` dynamically on each step's `acquire_group` / `cast_bias_weight`, changing LoRA strength between steps requires **zero** weight re-packing or host-to-device re-upload. (For permanently resident groups `0..num_resident`, clean base weights stay in VMM when `key` has scheduled/changing `patches_uuid`, or cache patched weights in VMM when `patches_uuid` is static and invalidate on `patches_uuid` change.)
-     - **GGUF (`dinkster_inference/gguf_ops.py:56-106`)**: Raw `uint8` GGUF superblock bytes pack directly into the block group (`2-4x` less PCIe traffic). On `acquire_group`, the `from_dlpack` CUDA `uint8` view is wrapped in the lightweight `EncodedGGUFTensor` metadata wrapper (`dinkster_inference/gguf.py`); `GGUFLayer._gguf_weight` (`gguf_ops.py:59-65`) sees `tensor.device == cuda:i` (no-op `.to()`), calls `decode_gguf_tensor(tensor, dtype=dtype)` on GPU (`L61`), and runs `self.weight_function` (`LowVramPatch`, `L64-65`)!
+     - **Common Case (Static LoRAs -- `patches_uuid` constant across steps)**: For permanently resident groups `0..num_resident`, patched weights are computed once on GPU when `patches_uuid` first binds and cached directly in VMM (`0` per-step LoRA overhead); for streamed ring groups `num_resident..num_groups`, `acquire_group(g, py_stream)` binds `torch.from_dlpack` views and attaches `LowVramPatch(key, patcher.patches)` (`dinkster_inference/model_patcher.py:296-334`) to `module.weight_function` / `bias_function` so `ops.cast_bias_weight` (`dinkster_inference/ops.py:392-497`) applies the LoRA on GPU without any CPU->GPU `.to()` copy.
+     - **Step-Varying / Scheduled LoRAs (Growing in Dinkster Workflows)**: When `patches_uuid` or per-step hook strength changes between steps, streamed blocks automatically pick up the updated strength in `LowVramPatch` with **zero** weight repacking or host re-upload, and resident blocks with scheduled keys either evaluate `LowVramPatch` from clean resident base weights or refresh from the clean host mirror on `patches_uuid` change.
+     - **GGUF (`dinkster_inference/gguf_ops.py:56-106`)**: Raw `uint8` GGUF superblock bytes pack directly into the block group (`2-4x` less PCIe traffic). On `acquire_group`, the `from_dlpack` GPU `uint8` view is wrapped in the lightweight `EncodedGGUFTensor` metadata wrapper (`dinkster_inference/gguf.py`); `GGUFLayer._gguf_weight` (`gguf_ops.py:59-65`) sees `tensor.device == device` (no-op `.to()`), calls `decode_gguf_tensor(tensor, dtype=dtype)` on GPU (`L61`), and runs `self.weight_function` (`LowVramPatch`, `L64-65`)!
 4. **Dynamic-Slot 3-Buffer VMM Ring & Non-Sequential Execution (`SLG`, Step Caches, UNet Skips, Recurrent Blocks)**:
    - Each slot `s in 0..3` tracks:
      ```rust
@@ -341,26 +340,46 @@ Across `32` `.cu` translation units in [crates/dinkster-kernels/cuda/](../crates
 Allows Python node packs (`python/dinkster_runtime/block_graph.py`) to declare transformer, conv, and VAE architectures without compiling Rust, executing across all 6 backends:
 
 1. **Graph Structure (`stem_ops -> block_groups[0..G] (streamed via BlockStreamer) -> head_ops`)**:
-   - `stem_ops` and `head_ops` stay permanently resident; `block_groups` bind `.safetensors` / `.gguf` key templates (`"blocks.{i}.attn.qkv.weight"`) into `BlockStreamer::build_streaming_with_caps`.
-2. **Complete `MacroOp` Set (Including VAE & Spatial Reshape/Sampling Ops)**:
+   - `stem_ops` and `head_ops` stay permanently resident; `block_groups` bind `.safetensors` / `.gguf` key templates (`"blocks.{i}.attn.qkv.weight"`) into `BlockStreamer::build_streaming_with_caps`, supporting optional U-ViT / UNet cross-block skip-stack edges (`PushSkip(slot)` in encoder blocks -> `PopSkip(slot)` in decoder blocks).
+2. **Complete `MacroOp` Set (Including Windowed/Masked Attention & VAE Ops)**:
    - `Linear { in_id, out_id, weight_slot, bias_slot, lora_site_id, input_act, epilogue, residual_id }` -> dispatches through `exec_linear` / `exec_linear_gemv_m1` and `LinearSpec` ([crates/dinkster-nn/src/lib.rs](../crates/dinkster-nn/src/lib.rs#L292), [crates/dinkster-nn/src/linear_exec.rs](../crates/dinkster-nn/src/linear_exec.rs#L508)).
    - `RmsNorm`, `LayerNorm`, `GroupNorm`, `AdaLnModulate`, `GatedResidual`.
-   - `QkRmsRope` (1D, 2D, 3D `(t, h, w)`, split-half or interleaved `2x2`).
-   - `Attention` -> routes through `AttentionPrecisionPolicy` + `StepCacheRuntime`.
+   - `QkRmsRope` and standalone `ApplyRope` (supporting both QK-norm-then-RoPE and RoPE-then-QK-norm orderings across 1D, 2D, and 3D `(t, h, w)`, split-half or interleaved `2x2`).
+   - `Attention` & `WindowAttention` (supporting block-diagonal segment masks and head-sliced shifted cubic/2D window partitions) -> routes through `AttentionPrecisionPolicy` + `StepCacheRuntime`.
    - **Conv, Spatial & VAE Layout Ops**: `Conv2d`, `CausalConv3d`, `UpsampleNd { scale_t, scale_h, scale_w, mode: Nearest | Bilinear | TrilinearCausal }`, `DownsampleNd { factor_t, factor_h, factor_w, mode: AvgPool | SpaceToDepth }`, `DepthToSpaceNd` (pixel-shuffle / channel-to-space), `SpaceToDepthNd`, `PatchifyNd`, `UnpatchifyNd`, `ReshapeView { in_id, out_id, target_shape }` (zero-copy arena alias), `Concat`, `SplitChunk`, `TransposePermute`.
    - `FusedPointwise { inputs: [TensorId; 4], out_id, program: PointwiseProgram }` -> 64-byte by-value constant-arg bytecode evaluated on a 4-register `float reg[4]` stack (`PushIn(0..3)`, `PushImm(0..7)`, `Add`, `Sub`, `Mul`, `Div`, `Fma`, `Neg`, `Abs`, `Max`, `Min`, `Rsqrt`, `Exp`, `Tanh`, `SiLU`, `GeluTanh`, `SoftCap`, `StoreOut`) via `KernelVtable::dk_fused_pointwise_bytecode`.
 3. **Ahead-of-Allocation CPU Validator (`validate_and_plan`) & Error Contract**:
    - Before touching `dk_vmm_alloc`, `validate_and_plan` runs purely on CPU metadata:
-     1. Topological / SSA check: every read `TensorId` is ` < num_tensors` and written by an input or earlier op `j < k`.
+     1. Topological / SSA check: every read `TensorId` is `< num_tensors` and written by an input or earlier op `j < k` (and every `PopSkip` matches a prior `PushSkip`).
      2. Full shape & dtype inference across every `MacroOp` (`Linear` `in_features == spec.k`, `Conv` output dimensions `> 0`, `ReshapeView` exact element-count conservation `prod(in) == prod(out)` and contiguity check, `Attention` `hq % hkv == 0`, and existence + shape match of every referenced checkpoint tensor key).
      3. Abstract stack-depth verification of every `PointwiseProgram`: `num_ins <= 4`, `num_ops in 1..=28`, simulated stack pointer `sp` stays strictly within `0..=4` at every instruction, final instruction is `StoreOut` with `sp == 1 -> 0`, and all `PushIn`/`PushImm` indices are in bounds.
    - Any failure aborts before allocating `1` byte of GPU memory and returns a structured `BlockGraphValidationError { code, op_index, op_kind, message }` (surfaced over `dinkster-ffi` as a negative status + JSON error detail raised as Python `dinkster_runtime.BlockGraphValidationError`).
    - Validated graphs assign `256`-byte-aligned linear-scan liveness offsets (`ReshapeView` aliases its parent offset and extends its live interval) inside one chunked arena per shape bucket so step 0 captures cleanly into `CUgraph` / `hipGraph` / backend command graphs.
-4. **Acceptance Gate**:
-   - Rebuild **`Flux.1` (`DoubleStreamBlock` + `SingleStreamBlock` + stem/head)** + **`AutoencoderKL` VAE decode** exclusively through Python `BlockGraphBuilder` and run 4 Euler steps + VAE decode against hand-written Rust `FluxEngine` and `AutoencoderKLEngine` on `flux1-schnell`:
-     - Single-step `cosine_sim >= 0.99999` (`max_abs_diff <= 1e-3` in BF16) vs hand-written Rust engines,
-     - Warm step latency within **`<= 1.05x`** of hand-written `FluxEngine`,
-     - Unit test suite covering all error codes (`UninitializedTensor`, `ShapeMismatch`, `MissingWeightKey`, `BytecodeStackOverflow`, `BytecodeStackUnderflow`, `MissingStoreOut`) asserting `backend.allocated_vram_bytes() == 0` after rejected compilation.
+4. **Acceptance Gates (Existing Parity Reference + Brand-New ComfyUI Model Third-Party Dogfood)**:
+   - **Baseline Engine Equivalence Gate**: Rebuild **`Flux.1` (`DoubleStreamBlock` + `SingleStreamBlock` + stem/head)** + **`AutoencoderKL` VAE decode** exclusively through Python `BlockGraphBuilder` and run 4 Euler steps + VAE decode against hand-written Rust `FluxEngine` and `AutoencoderKLEngine` on `flux1-schnell` (`cosine_sim >= 0.99999`, warm step within `<= 1.05x` of hand-written `FluxEngine`), plus negative validator tests (`UninitializedTensor`, `ShapeMismatch`, `MissingWeightKey`, `BytecodeStackOverflow`, `BytecodeStackUnderflow`, `MissingStoreOut`) asserting `backend.allocated_vram_bytes() == 0`.
+   - **Real Third-Party-to-First-Party Dogfood Gate (`Ideogram 4 / 4.6`, `ComfyUI#18322`)**: Build **`Ideogram 4 / 4.6`** *first* as a standalone Python node-pack model via `BlockGraphBuilder` (zero new Rust model code), verify end-to-end parity and streaming speed against upstream `ComfyUI`, and then promote it to a built-in first-party `dinkster-models` definition (see next section).
+
+---
+
+## Newly Added ComfyUI Models (December 2026) and Third-Party-to-First-Party Promotion
+
+Recent `Comfy-Org/ComfyUI` additions (`Dec 5 - Dec 10, 2026`, landing after `dinkster-inference`'s `2026-12-03` sync `#320`) provide both immediate first-party model targets and a live dogfood target for third-party Python `BlockGraphBuilder` model authoring:
+
+1. **`Ideogram 4 & Ideogram 4.6` (`ComfyUI#18322`, merged `2026-12-09`) -- Third-Party `BlockGraphBuilder` Dogfood -> First-Party Engine**:
+   - **Architecture**: Single-stream NextDiT/Lumina2-style transformer consuming 13 concatenated `Qwen3-VL` hidden layers (`53248 -> hidden_size`), packing `[text, references, image]` tokens (with Ideogram 4.6 VAE-latent reference image tokens) under a block-diagonal segment `attn_mask`, 3D split-half MRoPE (`IMAGE_POSITION_OFFSET = 65536`), `attention_norm1/2` + `ffn_norm1/2` RMSNorms, `SwiGLU` FFN, and `AdaLN(4)` (`1 + scale`, `tanh(gate)`).
+   - **Two-Step Execution**:
+     1. *Third-Party Dogfood Proof*: Author `Ideogram 4 / 4.6` entirely through Python `BlockGraphBuilder` (`python/dinkster_runtime/block_graph.py`) using `Linear`, `SplitChunk`, `FusedPointwise` (`1 + scale`, `tanh`), `RmsNorm`, `QkRmsRope` (split-half), masked `Attention`, and `GatedResidual`, paired with [crates/dinkster-models/src/qwen3_vl.rs](../crates/dinkster-models/src/qwen3_vl.rs) multi-layer hidden-state extraction. Verify single-step `cosine_sim >= 0.9999` vs `ComfyUI#18322` (`0` Turing `sm_75` attention crash, eliminating ComfyUI's `#18347` workaround).
+     2. *First-Party Promotion*: Ship `Ideogram 4 / 4.6` as a built-in first-party model in `dinkster-models` (and `dinkster-cli`).
+2. **`Direct3D-V3` + `DINOv3` Image Encoder (`ComfyUI#18144`, merged `2026-12-09`)**:
+   - Add `DINOv3` (`dino3`) to [crates/dinkster-models/src/vision_encoders.rs](../crates/dinkster-models/src/vision_encoders.rs) and `Direct3DV3Engine` to [crates/dinkster-models/src/three_d.rs](../crates/dinkster-models/src/three_d.rs): 3D voxel-coordinate interleaved RoPE-before-QK-norm `SplitWindowAttention` (half heads on cubic window partition 0, half on shifted cubic window partition 1), `CrossAttention`, U-ViT long skip (`concat([skip, x]) -> Linear(2*dim, dim) -> LayerNorm`), folded-affine `AdaLN(6)`, `16384`-token chunked MLP, and `Trellis2` sparse 3D VAE decoding.
+   - *Acceptance Gate*: Single-step `cosine_sim >= 0.9995` vs `ComfyUI#18144` on captured `Direct3D-V3` inputs.
+3. **`BiRefNet-v2` Background Removal (`ComfyUI#18240`, merged `2026-12-05`, + `#16605` Training Normalization)**:
+   - Extend [crates/dinkster-models/src/vision_preprocessors.rs](../crates/dinkster-models/src/vision_preprocessors.rs) with `BiRefNet-v2` (`DINOv3-Large` backbone + updated training normalization/resolution).
+   - *Acceptance Gate*: Mask IoU `>= 0.999` / `max_abs_diff <= 1e-3` vs `ComfyUI#18240`.
+4. **December 2026 Upstream Sparse-Attention & `MiniMax-H3` Parity Additions**:
+   - **`VSA2` Sparse Attention (`ComfyUI#18281`, `comfy-kitchen#387/#397`, `2026-12-09`) & `Spark-Attn` (`ComfyUI#17988/#18308`, `2026-12-09`)**: Expose `Vsa2` alongside `Spark` in `AttentionPrecisionPolicy` across CUDA and ROCm.
+   - **`MiniMax-H3` Reference-Only Sparsification & MLP Token Chunking (`ComfyUI#18317` & `#18298`, `2026-12-09`)**: Add reference-token exactness masking for sparse attention and `MLP` sequence chunking in [crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs) to lower peak activation VRAM on long `Ref2VA` clips.
+   - **`YuE2` Dynamic Layer-Count Detection (`ComfyUI#18125`, `2026-12-06`) & Remaining `comfy/ldm` Backlog Survey**: When porting `YuE2` (`audio_music.rs`), infer tower depth (`28` vs `38` layers) directly from checkpoint keys rather than hardcoding `28`.
 
 ---
 
