@@ -181,14 +181,14 @@ inline bfloat stage(ushort v, bfloat) { return as_type<bfloat>(v); }
 
 // Copies rows [r0, r0 + 64) x columns [k0, k0 + 16) of the [rows, K] matrix X into the
 // threadgroup tile T (leading dimension LD), zero-filling outside the matrix. Each thread copies
-// 8 consecutive K elements of one row. When ROWSCALE is active (M1/M2 BF16 -> half staging), each
-// 16-thread half-simdgroup computes a tile-local power-of-two scale over its 8 x 16 block in
-// registers so values convert to half without overflow or cross-tile outlier underflow, and
-// writes the exact inverse power-of-two scale to `inv_blk[0..7]` with zero extra global reads.
+// 8 consecutive K elements of one row. When ROWSCALE is active (M1/M2 BF16 -> half staging), the
+// two threads of each row compute a per-row tile-local power-of-two scale over that row's 16
+// elements in registers so values convert to half with zero precision loss, no overflow, and no
+// cross-row or cross-tile outlier underflow, writing the inverse scale to `inv_row[0..63]`.
 template <typename TIn, typename TS, uint LD, bool ROWSCALE>
 inline void gemm_load_tile(threadgroup TS* T, device const TIn* X, uint rows, uint r0, uint k0,
                            constant GemmParams& p, device const uchar* scales,
-                           threadgroup float* inv_blk, uint tid) {
+                           threadgroup float* inv_row, uint tid) {
     const uint r = tid >> 1;
     const uint c0 = (tid & 1u) * 8u;
     const uint gr = r0 + r;
@@ -216,17 +216,14 @@ inline void gemm_load_tile(threadgroup TS* T, device const TIn* X, uint rows, ui
             }
         }
         mx = max(mx, simd_shuffle_xor(mx, 1));
-        mx = max(mx, simd_shuffle_xor(mx, 2));
-        mx = max(mx, simd_shuffle_xor(mx, 4));
-        mx = max(mx, simd_shuffle_xor(mx, 8));
         const int e = int(mx >> 7);
         int shift = 0;
         if (mx != 0u && e < 255) {
             shift = clamp(13 - (max(e, 1) - 127), -126, 126);
         }
         const float sc = as_type<float>(uint(127 + shift) << 23);
-        if ((tid & 15u) == 0u) {
-            inv_blk[tid >> 4] = as_type<float>(uint(127 - shift) << 23);
+        if ((tid & 1u) == 0u) {
+            inv_row[r] = as_type<float>(uint(127 - shift) << 23);
         }
         for (uint i = 0; i < 8u; ++i) {
             dst[i] = TS(vals[i] * sc);
@@ -267,8 +264,8 @@ kernel void dk_gemm(device const TIn* A [[buffer(0)]],
     constexpr uint LD = GEMM_BK + 16u / sizeof(TS);
     threadgroup TS As[GEMM_BM * LD];
     threadgroup TS Bs[GEMM_BN * LD];
-    threadgroup float invA[ROWSCALE ? 8 : 1];
-    threadgroup float invB[ROWSCALE ? 8 : 1];
+    threadgroup float invA[ROWSCALE ? GEMM_BM : 1];
+    threadgroup float invB[ROWSCALE ? GEMM_BN : 1];
 
     const uint m0 = tgp.y * GEMM_BM;
     const uint n0 = tgp.x * GEMM_BN;
@@ -313,13 +310,13 @@ kernel void dk_gemm(device const TIn* A [[buffer(0)]],
                 }
             }
             for (uint i = 0; i < 4; ++i) {
-                const float ia = invA[(sm >> 3) + i];
+                const float ia = invA[sm + i * 8u + fm];
                 for (uint j = 0; j < 4; ++j) {
-                    const float inv_ij = ia * invB[(sn >> 3) + j];
+                    const uint ln0 = sn + j * 8u + fn;
                     acc[i][j].thread_elements()[0] =
-                        fma(tacc[i][j].thread_elements()[0], inv_ij, acc[i][j].thread_elements()[0]);
+                        fma(tacc[i][j].thread_elements()[0], ia * invB[ln0], acc[i][j].thread_elements()[0]);
                     acc[i][j].thread_elements()[1] =
-                        fma(tacc[i][j].thread_elements()[1], inv_ij, acc[i][j].thread_elements()[1]);
+                        fma(tacc[i][j].thread_elements()[1], ia * invB[ln0 + 1u], acc[i][j].thread_elements()[1]);
                 }
             }
         } else {
