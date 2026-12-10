@@ -2679,8 +2679,8 @@ mod rocm_ffi {
         fn dk_rocm_k_dk_h3_unpack_neg_audio_from_f32(src_f32: *const f32, dst: *mut c_void, aud_t: i32, out_dtype_code: i32, stream: *mut c_void);
         fn dk_rocm_k_dk_silu_f32(x: *const f32, y: *mut f32, n: i64, stream: *mut c_void);
         fn dk_rocm_k_dk_silu_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
-        fn dk_rocm_k_dk_gelu_tanh_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
-        fn dk_rocm_k_dk_gelu_tanh_f16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
+        fn dk_rocm_k_gelu_tanh_vec_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
+        fn dk_rocm_k_gelu_tanh_vec_f16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
         fn dk_rocm_k_dk_scale_shift_segmented_bf16(x: *const c_void, shift_table: *const f32, scale_table: *const f32, seg_ids: *const i32, out: *mut c_void, rows: i64, dim: i64, stream: *mut c_void);
         fn dk_rocm_k_dk_apply_head_sigmoid_gate_bf16(out: *mut c_void, gate_logits: *const c_void, rows: i64, heads: i32, head_dim: i32, stream: *mut c_void);
         fn dk_rocm_k_dk_rope_per_head_bf16(x: *mut c_void, cos_table: *const f32, sin_table: *const f32, rows: i64, heads: i32, head_dim: i32, split_pe: i32, stream: *mut c_void);
@@ -2762,7 +2762,7 @@ mod rocm_ffi {
         fn dk_rocm_k_dk_ulysses_scatter_seq_to_heads_p2p_bf16(src_bf16: *const c_void, src_b_stride: i64, src_s_stride: i64, peer_recv_bufs_host: *const *mut c_void, rank: i32, world_size: i32, b_count: i32, s_local: i32, h_local: i32, head_dim: i32, stream: *mut c_void);
         fn dk_rocm_k_dk_ulysses_scatter_heads_to_seq_p2p_bf16(local_attn_bf16: *const c_void, peer_out_bufs_host: *const *mut c_void, dst_b_stride: i64, dst_s_stride: i64, rank: i32, world_size: i32, b_count: i32, s_local: i32, h_local: i32, head_dim: i32, stream: *mut c_void);
         fn dk_rocm_k_dk_llm_embed_gather_fp8_bf16(w_fp8: *const u8, w_scales: *const f32, w_scale_is_scalar: i32, token_ids_dev: *const i32, out_bf16: *mut c_void, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void);
-        fn dk_rocm_k_dk_fp8_dequant_tile(w_fp8: *const u8, w_scales: *const f32, w_scale_is_scalar: i32, out_tile: *mut c_void, dtype_code: i32, row_offset: i64, row_count: i64, k: i64, stream: *mut c_void);
+        fn dk_rocm_k_fp8_dequant_tile(w_fp8: *const u8, w_scales: *const f32, w_scale_is_scalar: i32, out_tile: *mut c_void, dtype_code: i32, row_offset: i64, row_count: i64, k: i64, stream: *mut c_void);
         fn dk_rocm_k_dk_nvfp4_quant_act(x: *const c_void, dtype_code: i32, act_mode: i32, rms_w: *const c_void, rms_eps: f32, pre_quant_scale: *const c_void, smooth_scale: *const c_void, x_act_out: *mut c_void, q_fp4_out: *mut u8, sfa_ue4m3_out: *mut u8, act_scale2_out: *mut f32, m_real: i64, m_pad: i64, k: i64, stream: *mut c_void);
         fn dk_rocm_k_dk_nvfp4_gemm(a_fp4: *const u8, b_fp4: *const u8, sfa_ue4m3: *const u8, sfb_ue4m3: *const u8, act_scale2: *const f32, w_scale2: *const f32, bias_f32: *const f32, residual: *const c_void, gate_or_scale: *const f32, seg_ids: *const i32, out: *mut c_void, dtype_code: i32, m_real: i64, m_pad: i64, n: i64, k: i64, epilogue_mode: i32, stream: *mut c_void) -> bool;
         fn dk_rocm_k_dk_nvfp4_dequant_tile(w_fp4: *const u8, sfb_ue4m3: *const u8, w_scale2: *const f32, out_tile: *mut c_void, dtype_code: i32, row_offset: i64, row_count: i64, k: i64, stream: *mut c_void);
@@ -2872,10 +2872,10 @@ mod rocm_ffi {
     unsafe fn w_dk_silu_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void) { dk_rocm_k_dk_silu_bf16(x, y, n, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    unsafe fn w_dk_gelu_tanh_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void) { dk_rocm_k_dk_gelu_tanh_bf16(x, y, n, stream) }
+    unsafe fn w_dk_gelu_tanh_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void) { dk_rocm_k_gelu_tanh_vec_bf16(x, y, n, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    unsafe fn w_dk_gelu_tanh_f16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void) { dk_rocm_k_dk_gelu_tanh_f16(x, y, n, stream) }
+    unsafe fn w_dk_gelu_tanh_f16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void) { dk_rocm_k_gelu_tanh_vec_f16(x, y, n, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
     unsafe fn w_dk_scale_shift_segmented_bf16(x: *const c_void, shift_table: *const f32, scale_table: *const f32, seg_ids: *const i32, out: *mut c_void, rows: i64, dim: i64, stream: *mut c_void) { dk_rocm_k_dk_scale_shift_segmented_bf16(x, shift_table, scale_table, seg_ids, out, rows, dim, stream) }
@@ -3121,7 +3121,7 @@ mod rocm_ffi {
     unsafe fn w_dk_llm_embed_gather_fp8_bf16(w_fp8: *const u8, w_scales: *const f32, w_scale_is_scalar: i32, token_ids_dev: *const i32, out_bf16: *mut c_void, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void) { dk_rocm_k_dk_llm_embed_gather_fp8_bf16(w_fp8, w_scales, w_scale_is_scalar, token_ids_dev, out_bf16, num_tokens, vocab_size, dim, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    unsafe fn w_dk_fp8_dequant_tile(w_fp8: *const u8, w_scales: *const f32, w_scale_is_scalar: i32, out_tile: *mut c_void, dtype_code: i32, row_offset: i64, row_count: i64, k: i64, stream: *mut c_void) { dk_rocm_k_dk_fp8_dequant_tile(w_fp8, w_scales, w_scale_is_scalar, out_tile, dtype_code, row_offset, row_count, k, stream) }
+    unsafe fn w_dk_fp8_dequant_tile(w_fp8: *const u8, w_scales: *const f32, w_scale_is_scalar: i32, out_tile: *mut c_void, dtype_code: i32, row_offset: i64, row_count: i64, k: i64, stream: *mut c_void) { dk_rocm_k_fp8_dequant_tile(w_fp8, w_scales, w_scale_is_scalar, out_tile, dtype_code, row_offset, row_count, k, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
     unsafe fn w_dk_nvfp4_quant_act(x: *const c_void, dtype_code: i32, act_mode: i32, rms_w: *const c_void, rms_eps: f32, pre_quant_scale: *const c_void, smooth_scale: *const c_void, x_act_out: *mut c_void, q_fp4_out: *mut u8, sfa_ue4m3_out: *mut u8, act_scale2_out: *mut f32, m_real: i64, m_pad: i64, k: i64, stream: *mut c_void) { dk_rocm_k_dk_nvfp4_quant_act(x, dtype_code, act_mode, rms_w, rms_eps, pre_quant_scale, smooth_scale, x_act_out, q_fp4_out, sfa_ue4m3_out, act_scale2_out, m_real, m_pad, k, stream) }

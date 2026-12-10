@@ -12,6 +12,10 @@ first model evaluation (Euler from the first sigma straight to 0, which returns 
 denoised prediction) and scores it against the reference `denoised_step0`; this isolates one
 forward pass from the error growth of a multi-step trajectory.
 
+--repeat N sends the captured request N more times to the same daemon and records each run's
+`exec_ms` (the warm runs exclude the model load) as `exec_ms_runs` and its wall-clock window as
+`exec_windows`.
+
 The script does not claim the GPU itself; run it under the host's GPU claim (for example
 `tools/gpu-claim run --vendor amd -- python e2e_replay.py ...`). The default CLI is
 $CARGO_TARGET_DIR/release/dinkster-cli, built with
@@ -118,6 +122,7 @@ def main():
     p.add_argument("--endpoint", default=None, help="use a running daemon (tcp://host:port or unix://path)")
     p.add_argument("--attention-policy", default=None, help="optional diffusion_sample attention_policy preset")
     p.add_argument("--ping-only", action="store_true")
+    p.add_argument("--repeat", type=int, default=0, help="send the captured request this many more times, timed")
     a = p.parse_args()
 
     stamp = time.strftime("%Y%m%dT%H%M%S")
@@ -164,6 +169,13 @@ def main():
         t0 = time.time()
         resp = client.diffusion_sample(a.ckpt or meta["dk_ckpt"], ref["x_init"], ref["pos_c_crossattn"], sigmas, **kw)
         wall_s = time.time() - t0
+        exec_ms_runs = []
+        exec_windows = []
+        for _ in range(a.repeat):
+            t1 = time.time()
+            again = client.diffusion_sample(a.ckpt or meta["dk_ckpt"], ref["x_init"], ref["pos_c_crossattn"], sigmas, **kw)
+            exec_windows.append([t1, time.time()])
+            exec_ms_runs.append(again.header["exec_ms"])
     out = resp.tensors["latent"].to_numpy().reshape(target.shape)
     save_file({"final_latent_model": np.ascontiguousarray(out, dtype=np.float32)},
               os.path.join(run_dir, f"{tag}_{stamp}.safetensors"))
@@ -173,6 +185,8 @@ def main():
         "ref_precision": meta["precision"],
         "dk_header": {k: v for k, v in resp.header.items() if k != "tensors"},
         "wall_s": wall_s,
+        "exec_ms_runs": exec_ms_runs,
+        "exec_windows": exec_windows,
         "ignored_reference_conds": ignored,
         "first_step_only": a.first_step,
         "final_latent_vs_ref": metrics(target, out),
