@@ -926,15 +926,17 @@ impl BlockStreamer {
         }
 
         let dma_stream = self.backend.dma_stream();
-        let old_storage = std::mem::replace(
+        // Kept until the queued copies below have finished: freeing a block's device memory
+        // while its copy is still on the DMA stream makes the copy read unmapped addresses.
+        let mut old_storage = std::mem::replace(
             &mut self.resident_storage,
             ResidentStorage::Blocks(Vec::new()),
         );
-        match old_storage {
+        match &mut old_storage {
             ResidentStorage::Blocks(v) => {
-                for (i, mut blk) in v.into_iter().take(num_res).enumerate() {
+                for (i, blk) in v.iter_mut().take(num_res).enumerate() {
                     let (dst_off, len) = all_spans[i];
-                    pbuf.copy_from_vmm(dst_off, len, &blk, 0, dma_stream)?;
+                    pbuf.copy_from_vmm(dst_off, len, blk, 0, dma_stream)?;
                     if is_uma {
                         self.backend.sync_dma()?;
                         let _ = blk.unmap();
@@ -942,11 +944,12 @@ impl BlockStreamer {
                 }
             }
             ResidentStorage::Arena {
-                mut arena,
+                arena,
                 arena_count,
                 stride,
                 extra,
             } => {
+                let (arena_count, stride) = (*arena_count, *stride);
                 let in_arena = num_res.min(arena_count);
                 if in_arena > 0 {
                     let ar = arena.as_ref().unwrap();
@@ -961,20 +964,20 @@ impl BlockStreamer {
                         }
                     }
                 }
-                for (ei, mut blk) in extra.into_iter().enumerate() {
+                for (ei, blk) in extra.iter_mut().enumerate() {
                     let i = arena_count + ei;
                     if i >= num_res {
                         break;
                     }
                     let (dst_off, len) = all_spans[i];
-                    pbuf.copy_from_vmm(dst_off, len, &blk, 0, dma_stream)?;
+                    pbuf.copy_from_vmm(dst_off, len, blk, 0, dma_stream)?;
                     if is_uma {
                         self.backend.sync_dma()?;
                         let _ = blk.unmap();
                     }
                 }
             }
-            ResidentStorage::VarArena { mut arenas, locs } => {
+            ResidentStorage::VarArena { arenas, locs } => {
                 let mut cur_chunk: Option<usize> = None;
                 for i in 0..num_res {
                     let (dst_off, len) = all_spans[i];
@@ -1001,6 +1004,7 @@ impl BlockStreamer {
         if !is_uma {
             self.backend.sync_dma()?;
         }
+        drop(old_storage);
 
         self.num_resident = 0;
         self.stream_slots.clear();
