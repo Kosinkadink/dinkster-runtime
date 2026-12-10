@@ -1,9 +1,9 @@
 {
  "device": "Apple M4 Max (Mac16,5), macOS 27.2.1",
- "dinkster_runtime_commit": "c154f8441c06f4ee2b3cd1314bdc4d334bf462fc",
+ "dinkster_runtime_commit": "9b3c30df3c585cad03b6d5c56bd0dc8d0eae06cb",
  "comfyui_commit": "40a0d32dbfa7ff33b681854dd58e11591a93f401",
  "torch": "2.15.0",
- "date_utc": "2026-12-09T20:27Z",
+ "date_utc": "2026-12-10T12:55Z",
  "method": "4-step Euler sampling of the same captured input (seed 42 start latent, conditioning and sigmas) after one untimed run on each side; ComfyUI on PyTorch MPS at its default dtype, dinkster-runtime on Metal in BF16. Times cover the sampler only.",
  "command": "python benches/metal/latency_vs_mps.py --work-dir <dir> --repeat 3",
  "families": {
@@ -15,18 +15,18 @@
    ],
    "cfg": 7.0,
    "mps_warm_ms": [
-    889.0,
-    889.0,
-    882.0
+    881.0,
+    861.0,
+    877.0
    ],
    "metal_warm_ms": [
-    890.0,
-    893.3,
-    889.6
+    921.0,
+    922.4,
+    921.2
    ],
-   "mps_median_ms": 889.0,
-   "metal_median_ms": 890.0,
-   "metal_over_mps": 1.001
+   "mps_median_ms": 877.0,
+   "metal_median_ms": 921.2,
+   "metal_over_mps": 1.05
   },
   "sdxl": {
    "mps_dtype": "float16",
@@ -36,18 +36,18 @@
    ],
    "cfg": 7.0,
    "mps_warm_ms": [
-    5270.0,
-    5661.0,
-    5973.0
+    5037.0,
+    5308.0,
+    5607.0
    ],
    "metal_warm_ms": [
-    5904.9,
-    5855.3,
-    5899.8
+    5740.8,
+    5715.6,
+    5860.5
    ],
-   "mps_median_ms": 5661.0,
-   "metal_median_ms": 5899.8,
-   "metal_over_mps": 1.042
+   "mps_median_ms": 5308.0,
+   "metal_median_ms": 5740.8,
+   "metal_over_mps": 1.082
   },
   "zimage": {
    "mps_dtype": "bfloat16",
@@ -57,18 +57,18 @@
    ],
    "cfg": 1.0,
    "mps_warm_ms": [
-    4395.0,
-    4703.0,
-    4934.0
+    4272.0,
+    4324.0,
+    4639.0
    ],
    "metal_warm_ms": [
-    5537.0,
-    5647.6,
-    5911.2
+    5057.6,
+    5250.0,
+    5200.5
    ],
-   "mps_median_ms": 4703.0,
-   "metal_median_ms": 5647.6,
-   "metal_over_mps": 1.201
+   "mps_median_ms": 4324.0,
+   "metal_median_ms": 5200.5,
+   "metal_over_mps": 1.203
   },
   "flux": {
    "mps_dtype": "bfloat16",
@@ -78,18 +78,18 @@
    ],
    "cfg": 1.0,
    "mps_warm_ms": [
-    9116.0,
-    9349.0,
-    9621.0
+    7952.0,
+    8128.0,
+    8443.0
    ],
    "metal_warm_ms": [
-    11995.1,
-    11516.5,
-    11653.3
+    10857.7,
+    10961.6,
+    10991.0
    ],
-   "mps_median_ms": 9349.0,
-   "metal_median_ms": 11653.3,
-   "metal_over_mps": 1.246
+   "mps_median_ms": 8128.0,
+   "metal_median_ms": 10961.6,
+   "metal_over_mps": 1.349
   },
   "wan": {
    "mps_dtype": "float16",
@@ -100,18 +100,18 @@
    ],
    "cfg": 5.0,
    "mps_warm_ms": [
-    21798.0,
-    21572.0,
-    21417.0
+    20282.0,
+    20415.0,
+    20430.0
    ],
    "metal_warm_ms": [
-    18476.4,
-    18376.9,
-    18237.0
+    17332.1,
+    17246.5,
+    16837.7
    ],
-   "mps_median_ms": 21572.0,
-   "metal_median_ms": 18376.9,
-   "metal_over_mps": 0.852
+   "mps_median_ms": 20415.0,
+   "metal_median_ms": 17246.5,
+   "metal_over_mps": 0.845
   }
  }
 }
