@@ -46,6 +46,6 @@ and `dinkster-kernels` and tracks the 6-stage remediation pass on
       audited defects.
 - [x] Stage 5: Fix Intel XPU + Apple Metal audited defects & clean up nested workspace
       artifacts.
-- [ ] Stage 6: Full multi-feature + live GPU verification, fast-forward `main`, verify
+- [x] Stage 6: Full multi-feature + live GPU verification, fast-forward `main`, verify
       6/6 green CI, and issue mechanical rebase instructions for paused PRs #6, #12, #14,
       #15, and #17.
