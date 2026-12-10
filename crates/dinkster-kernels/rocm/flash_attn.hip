@@ -179,11 +179,13 @@ void launch_attn(const void* q, int64_t q_sb, int64_t q_ss, int64_t q_sh, const 
 // lane's v_wmma accumulator holds one query (column lane % 16) and eight keys (rows
 // e + 8 * (lane / 16)): the online softmax is per-lane scalar math plus one exchange with the
 // other half-wave, and the accumulator converted to the input dtype is already the B operand of
-// O^T = V^T P^T, so P never goes through LDS. V is staged transposed for the A operand. P enters
-// the second product as two input-dtype parts, its rounded value and the rounding error, which
-// keeps about 16 mantissa bits where a single BF16 P keeps 8 (one BF16 P lowers Z-Image's
-// single-step SQNR against an FP32 reference by about 1.3 dB). Scores, the softmax state and O
-// accumulate in FP32.
+// O^T = V^T P^T, so P never goes through LDS. V is staged transposed for the A operand.
+// The second product runs in FP16 for both input types, so P keeps 11 mantissa bits instead of
+// BF16's 8, which matters (a BF16 P lowers Z-Image's single-step SQNR against an FP32 reference
+// by about 1.3 dB). BF16 V converts to FP16 exactly while |V| <= 65504; a key tile holding a
+// larger value is staged as V * 2^-e and multiplied by P * 2^e, with the smallest e that fits
+// (at most 15, so |V| up to about 2^31 stays finite); only values about 2^29 times smaller than
+// the tile's largest then lose bits. Scores, the softmax state and O accumulate in FP32.
 #if defined(__GFX12__)
 #define DK_FA_WMMA 1
 #endif
@@ -219,10 +221,11 @@ struct FaMma<_Float16> {
     }
 };
 
-constexpr int kWmmaWaves = 4;               // 16 queries per wave
+constexpr int kWmmaWaves = 8;  // 16 queries per wave
 constexpr int kWmmaRows = kWmmaWaves * 16;  // queries per block
 constexpr int kWmmaKeys = 64;               // keys per LDS tile
 constexpr int kWmmaPad = 8;                 // LDS row padding in elements
+
 
 // E is the element type (__bf16 or _Float16), DP the head dim padded to a multiple of 16 and HO
 // the output channels one block writes (DP, or DP / 2 at DP 256 with the grid's y split between
@@ -244,7 +247,8 @@ __global__ void __launch_bounds__(kWmmaWaves * 32) dk_attn_wmma_kernel(
     constexpr int kStrideK = DP + kWmmaPad;
     constexpr int kStrideV = kWmmaKeys + kWmmaPad;
     __shared__ __align__(16) E ks[kWmmaKeys * kStrideK];
-    __shared__ __align__(16) E vt[HO * kStrideV];
+    __shared__ __align__(16) _Float16 vt[HO * kStrideV];  // V^T * 2^-e
+    __shared__ uint32_t vmax_bits;                       // a wide tile's max |V| as FP32 bits
 
     const int bi = blockIdx.z;
     const int h = blockIdx.y / kSplitHo;
@@ -257,6 +261,7 @@ __global__ void __launch_bounds__(kWmmaWaves * 32) dk_attn_wmma_kernel(
     const int qi = q0 + (tid / 32) * 16 + lane % 16;
     const bool live = qi < sq;
     const int shift = skv - sq;
+    if (tid == 0) vmax_bits = 0;
 
     // B operand of S^T: this lane's query row, eight channels at 16 * c + 8 * half.
     Frag qf[DT];
@@ -289,18 +294,47 @@ __global__ void __launch_bounds__(kWmmaWaves * 32) dk_attn_wmma_kernel(
             if (t0 + j < skv && d < head_dim) kv4 = *reinterpret_cast<const uint4*>(kb + (int64_t)(t0 + j) * k_ss + d);
             *reinterpret_cast<uint4*>(&ks[j * kStrideK + d]) = kv4;
         }
-        for (int idx = tid; idx < kWmmaKeys * (HO / 8); idx += kWmmaWaves * 32) {
-            const int j = idx % kWmmaKeys;
-            const int d = (idx / kWmmaKeys) * 8;
-            uint4 vv4 = make_uint4(0u, 0u, 0u, 0u);
-            if (t0 + j < skv && c0 + d < head_dim)
-                vv4 = *reinterpret_cast<const uint4*>(vb + (int64_t)(t0 + j) * v_ss + c0 + d);
-            const Frag vv = __builtin_bit_cast(Frag, vv4);
+        // Stores V^T * scale as FP16 and returns this thread's largest |V|.
+        auto stage_v = [&](float scale) {
+            float vmax = 0.0f;
+            for (int idx = tid; idx < kWmmaKeys * (HO / 8); idx += kWmmaWaves * 32) {
+                const int j = idx % kWmmaKeys;
+                const int d = (idx / kWmmaKeys) * 8;
+                uint4 vv4 = make_uint4(0u, 0u, 0u, 0u);
+                if (t0 + j < skv && c0 + d < head_dim)
+                    vv4 = *reinterpret_cast<const uint4*>(vb + (int64_t)(t0 + j) * v_ss + c0 + d);
+                const Frag vv = __builtin_bit_cast(Frag, vv4);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) vt[(d + i) * kStrideV + j] = vv[i];
+                for (int i = 0; i < 8; ++i) {
+                    const float x = static_cast<float>(vv[i]);
+                    vmax = fmaxf(vmax, fabsf(x));
+                    vt[(d + i) * kStrideV + j] = static_cast<_Float16>(x * scale);
+                }
+            }
+            return vmax;
+        };
+        float p_scale = 1.0f;
+        if constexpr (std::is_same_v<E, __bf16>) {
+            const float vmax = stage_v(1.0f);
+            if (__syncthreads_or(vmax > 65504.0f)) {
+                atomicMax(&vmax_bits, __float_as_uint(vmax));
+                __syncthreads();
+                int e = 0;
+                frexpf(__uint_as_float(vmax_bits) / 65504.0f, &e);
+                e = min(max(e, 1), 15);
+                p_scale = ldexpf(1.0f, e);
+                stage_v(1.0f / p_scale);
+                __syncthreads();
+                if (tid == 0) vmax_bits = 0;
+            }
+        } else {
+            stage_v(1.0f);
+            __syncthreads();
         }
-        __syncthreads();
 
+        // Masking is needed only on the last tile and on causal tiles some query of the block
+        // cannot fully see.
+        const bool masked = t0 + kWmmaKeys > skv || (is_causal && t0 + kWmmaKeys - 1 > q0 + shift);
         v8f s[KT];
         float tile_max = -INFINITY;
 #pragma unroll
@@ -310,45 +344,51 @@ __global__ void __launch_bounds__(kWmmaWaves * 32) dk_attn_wmma_kernel(
 #pragma unroll
             for (int c = 0; c < DT; ++c)
                 acc = Mma::mma(*reinterpret_cast<const Frag*>(krow + 16 * c), qf[c], acc);
+            if (masked) {
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const int kj = t0 + kt * 16 + e + 8 * half;
-                const bool ok = kj < skv && (!is_causal || kj <= qi + shift);
-                acc[e] = ok ? acc[e] * scale_log2 : -INFINITY;
-                tile_max = fmaxf(tile_max, acc[e]);
+                for (int e = 0; e < 8; ++e) {
+                    const int kj = t0 + kt * 16 + e + 8 * half;
+                    if (kj >= skv || (is_causal && kj > qi + shift)) acc[e] = -INFINITY;
+                }
             }
+#pragma unroll
+            for (int e = 0; e < 8; ++e) tile_max = fmaxf(tile_max, acc[e]);
             s[kt] = acc;
         }
-        tile_max = fmaxf(tile_max, __shfl_xor(tile_max, 16, 32));
+        // Scores stay unscaled; the softmax state is in scaled log2 units.
+        tile_max = fmaxf(tile_max, __shfl_xor(tile_max, 16, 32)) * scale_log2;
         const float m_new = fmaxf(m, tile_max);
         // A query with no visible key so far keeps a zero state: subtracting 0 instead of -inf
         // turns every exp2 into exp2(-inf) = 0.
         const float m_use = m_new == -INFINITY ? 0.0f : m_new;
-        const float alpha = exp2f(m - m_use);
+        const float alpha = __builtin_amdgcn_exp2f(m - m_use);
         m = m_new;
-        Frag p[KT];
-        Frag p_lo[KT];
         float psum = 0.0f;
 #pragma unroll
         for (int kt = 0; kt < KT; ++kt) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const float pe = exp2f(s[kt][e] - m_use);
-                psum += pe;
-                p[kt][e] = static_cast<E>(pe);
-                p_lo[kt][e] = static_cast<E>(pe - static_cast<float>(p[kt][e]));
+                s[kt][e] = __builtin_amdgcn_exp2f(fmaf(s[kt][e], scale_log2, -m_use));
+                psum += s[kt][e];
             }
         }
         l = l * alpha + psum;
+        if (__any(alpha != 1.0f)) {
+#pragma unroll
+            for (int t = 0; t < OT; ++t) o[t] *= alpha;
+        }
+        v8h pf[KT];
+#pragma unroll
+        for (int kt = 0; kt < KT; ++kt) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) pf[kt][e] = static_cast<_Float16>(s[kt][e] * p_scale);
+        }
 #pragma unroll
         for (int t = 0; t < OT; ++t) {
-            o[t] *= alpha;
-            const E* vrow = &vt[(t * 16 + lane % 16) * kStrideV + 8 * half];
+            const _Float16* vrow = &vt[(t * 16 + lane % 16) * kStrideV + 8 * half];
 #pragma unroll
-            for (int kt = 0; kt < KT; ++kt) {
-                const Frag va = *reinterpret_cast<const Frag*>(vrow + 16 * kt);
-                o[t] = Mma::mma(va, p_lo[kt], Mma::mma(va, p[kt], o[t]));
-            }
+            for (int kt = 0; kt < KT; ++kt)
+                o[t] = FaMma<_Float16>::mma(*reinterpret_cast<const v8h*>(vrow + 16 * kt), pf[kt], o[t]);
         }
         __syncthreads();
     }

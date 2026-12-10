@@ -451,6 +451,89 @@ fn flash_attn_bf16_and_f16_cover_head_dims_masks_strides_and_gqa() {
     }
 }
 
+#[test]
+fn fa2_fwd_bf16_values_beyond_fp16_range() {
+    let Some(gpu) = Gpu::open() else { return };
+    let mut rng = Rng::new(29);
+    // Keys 70..90 carry V up to about 3e5, beyond FP16's 65504, so one 64-key tile needs scaling
+    // while its neighbors do not; the other keys keep ordinary magnitudes.
+    let c = FlashCase {
+        b: 1,
+        sq: 70,
+        skv: 150,
+        hq: 2,
+        hkv: 1,
+        d: 64,
+        causal: false,
+        packed: false,
+        bcast_kv: false,
+    };
+    let (hq, hkv, d) = (c.hq, c.hkv, c.d);
+    let qv = View {
+        base: 0,
+        stride_b: c.sq * hq * d,
+        stride_s: hq * d,
+        stride_h: d,
+    };
+    let kv = View {
+        base: 0,
+        stride_b: c.skv * hkv * d,
+        stride_s: hkv * d,
+        stride_h: d,
+    };
+    let q = rng.vec_bf16(c.sq * hq * d, 2.0);
+    let k = rng.vec_bf16(c.skv * hkv * d, 2.0);
+    let mut v = rng.vec_bf16(c.skv * hkv * d, 1.0);
+    for x in &mut v[70 * hkv * d..90 * hkv * d] {
+        *x = rb(*x * 3.0e5);
+    }
+    assert!(v.iter().any(|x| x.abs() > 65504.0));
+    let (dq, dk, dv) = (
+        gpu.u16s(&bf16s(&q)),
+        gpu.u16s(&bf16s(&k)),
+        gpu.u16s(&bf16s(&v)),
+    );
+    let n_out = c.sq * hq * d;
+    let out = gpu.zeros(n_out * 2);
+    let ok = unsafe {
+        kernels::dk_fa2_fwd(
+            dq.ptr(),
+            qv.stride_b as i64,
+            qv.stride_s as i64,
+            qv.stride_h as i64,
+            dk.ptr(),
+            kv.stride_b as i64,
+            kv.stride_s as i64,
+            kv.stride_h as i64,
+            dv.ptr(),
+            kv.stride_b as i64,
+            kv.stride_s as i64,
+            kv.stride_h as i64,
+            out.ptr(),
+            qv.stride_b as i64,
+            qv.stride_s as i64,
+            qv.stride_h as i64,
+            1,
+            c.sq as i32,
+            c.skv as i32,
+            hq as i32,
+            hkv as i32,
+            d as i32,
+            1,
+            0,
+            gpu.stream(),
+        )
+    };
+    assert!(ok);
+    gpu.sync();
+    let want = flash_ref(&q, qv, &k, kv, &v, kv, &c, rb);
+    let got = out.read_bf16(n_out);
+    assert!(got.iter().all(|x| x.is_finite()));
+    let peak = want.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+    assert_close("fa2_fwd wide V", &got, &want, 1e-3 * peak, 1e-2);
+    assert!(cosine(&got, &want) > 0.99999, "cosine {}", cosine(&got, &want));
+}
+
 /// Reads the [B, Sq, Hq, D] output through view `o` and checks it against the host reference
 /// (`assert_close`, max_abs_diff and cosine); every element outside the view must keep `fill`.
 #[allow(clippy::too_many_arguments)]
