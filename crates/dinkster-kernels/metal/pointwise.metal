@@ -47,3 +47,23 @@ kernel void dk_copy_2d_strided_bf16(device const ushort* src [[buffer(0)]],
         dst[b * p.dst_b_stride + s * p.dst_s_stride + c] = src[b * p.src_b_stride + s * p.src_s_stride + c];
     }
 }
+
+// The same copy in 16-byte vectors when cols, every stride and both pointers are multiples of 8
+// elements; the host keeps total / 8 below 2^32 so rows split with 32-bit division.
+kernel void dk_copy_2d_strided_bf16_v8(device const uint4* src [[buffer(0)]],
+                                       device uint4* dst [[buffer(1)]],
+                                       constant Copy2dParams& p [[buffer(2)]],
+                                       uint gid [[thread_position_in_grid]],
+                                       uint gsz [[threads_per_grid]]) {
+    const uint vc = uint(p.cols) >> 3;
+    const uint sc = uint(p.s_count);
+    const uint nv = uint(p.total >> 3);
+    for (uint i = gid; i < nv; i += gsz) {
+        const uint row = i / vc;
+        const uint c = i - row * vc;
+        const uint b = row / sc;
+        const uint s = row - b * sc;
+        dst[(long(b) * p.dst_b_stride + long(s) * p.dst_s_stride) / 8 + c] =
+            src[(long(b) * p.src_b_stride + long(s) * p.src_s_stride) / 8 + c];
+    }
+}

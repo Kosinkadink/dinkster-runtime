@@ -162,6 +162,11 @@ void dk_copy_2d_strided_bf16(const void* src_bf16, int64_t src_b_stride, int64_t
     DkCopy2dParams p = {src_b_stride, src_s_stride, dst_b_stride, dst_s_stride,
                         (uint64_t)b_count * (uint64_t)s_count * (uint64_t)cols, s_count, cols};
     const void* ptrs[2] = {src_bf16, dst_bf16};
+    if ((cols | src_b_stride | src_s_stride | dst_b_stride | dst_s_stride) % 8 == 0 &&
+        (((uintptr_t)src_bf16 | (uintptr_t)dst_bf16) & 15) == 0 && p.total / 8 <= UINT32_MAX) {
+        dk_k_linear("dk_copy_2d_strided_bf16_v8", stream, ptrs, 2, &p, sizeof(p), p.total / 8);
+        return;
+    }
     dk_k_linear("dk_copy_2d_strided_bf16", stream, ptrs, 2, &p, sizeof(p), p.total);
 }
 
@@ -312,6 +317,14 @@ static void dk_k_dequant(DkWeightLayout w, const void* weight, const void* scale
 void dk_fp8_dequant_tile(const uint8_t* w_fp8, const float* w_scales, int w_scale_is_scalar, void* out_tile,
                          int dtype_code, int64_t row_offset, int64_t row_count, int64_t k, void* stream) {
     DkWeightLayout w = {k, DK_W_FP8, 0, 0, 0, w_scale_is_scalar};
+    uint64_t total = (uint64_t)row_count * (uint64_t)k;
+    if (row_count > 0 && k > 0 && k % 16 == 0 && (dtype_code == 1 || dtype_code == 2) &&
+        (((uintptr_t)w_fp8 | (uintptr_t)out_tile) & 15) == 0 && total / 16 <= UINT32_MAX) {
+        DkDequantParams p = {w, row_offset, total, (uint32_t)dtype_code};
+        const void* ptrs[3] = {w_fp8, w_scales, out_tile};
+        dk_k_linear("dk_dequant_fp8_v16", stream, ptrs, 3, &p, sizeof(p), total / 16);
+        return;
+    }
     dk_k_dequant(w, w_fp8, w_scales, out_tile, dtype_code, row_offset, row_count, stream);
 }
 
