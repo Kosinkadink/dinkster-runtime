@@ -241,6 +241,7 @@ pub trait BlockSource: Send + Sync {
 thread_local! {
     static PARK_FOR_RECLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESUME_ASKS_FOR_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RESUME_BLOCK_BYTES_CAP: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
 /// Marks the resumes this thread makes from now on as an engine waking to run (`true`): when the
@@ -257,6 +258,13 @@ pub fn set_resume_asks_for_memory(on: bool) {
 /// packs its blocks again from the checkpoint when it resumes.
 pub fn set_park_for_reclaim(on: bool) {
     PARK_FOR_RECLAIM.with(|c| c.set(on));
+}
+
+/// Limits the block and slot bytes the resumes on this thread map from now on (`usize::MAX` for
+/// no limit). A holder that gives part of its memory away resumes under the bytes it may keep,
+/// because the card's free memory moves while the asker takes what was freed.
+pub fn set_resume_block_bytes_cap(cap: usize) {
+    RESUME_BLOCK_BYTES_CAP.with(|c| c.set(cap));
 }
 
 /// Free host RAM a park leaves untouched: a sixteenth of total RAM, at least 4 GiB and at most
@@ -296,6 +304,17 @@ pub struct BlockStreamer {
     graph_tick: u64,
     residency_epoch: u64,
     skip_next_entry_govern: bool,
+    /// When the previous step entered, the shortest time between steps with every block
+    /// resident, and the time lost since to running partly resident without another process
+    /// starting work in between.
+    last_step_at: Option<std::time::Instant>,
+    full_step_time: Option<std::time::Duration>,
+    slow_time: std::time::Duration,
+    seen_busy_starts: u64,
+    last_resume_time: std::time::Duration,
+    /// Steps since another process last started work, and the count of the run before that.
+    steps_this_run: u32,
+    steps_last_run: Option<u32>,
 }
 
 impl BlockStreamer {
@@ -501,6 +520,13 @@ impl BlockStreamer {
                         graph_tick: 0,
                         residency_epoch: 0,
                         skip_next_entry_govern: false,
+                        last_step_at: None,
+                        full_step_time: None,
+                        slow_time: std::time::Duration::ZERO,
+                        seen_busy_starts: 0,
+                        last_resume_time: std::time::Duration::ZERO,
+                        steps_this_run: 0,
+                        steps_last_run: None,
                     },
                 ));
             } else {
@@ -546,6 +572,13 @@ impl BlockStreamer {
                 graph_tick: 0,
                 residency_epoch: 0,
                 skip_next_entry_govern: false,
+                last_step_at: None,
+                full_step_time: None,
+                slow_time: std::time::Duration::ZERO,
+                seen_busy_starts: 0,
+                last_resume_time: std::time::Duration::ZERO,
+                steps_this_run: 0,
+                steps_last_run: None,
             },
         ))
     }
@@ -601,6 +634,13 @@ impl BlockStreamer {
                 graph_tick: 0,
                 residency_epoch: 0,
                 skip_next_entry_govern: false,
+                last_step_at: None,
+                full_step_time: None,
+                slow_time: std::time::Duration::ZERO,
+                seen_busy_starts: 0,
+                last_resume_time: std::time::Duration::ZERO,
+                steps_this_run: 0,
+                steps_last_run: None,
             });
         }
 
@@ -677,6 +717,13 @@ impl BlockStreamer {
             graph_tick: 0,
             residency_epoch: 0,
             skip_next_entry_govern: false,
+            last_step_at: None,
+            full_step_time: None,
+            slow_time: std::time::Duration::ZERO,
+            seen_busy_starts: 0,
+            last_resume_time: std::time::Duration::ZERO,
+            steps_this_run: 0,
+            steps_last_run: None,
         })
     }
 
@@ -723,6 +770,13 @@ impl BlockStreamer {
                 graph_tick: 0,
                 residency_epoch: 0,
                 skip_next_entry_govern: false,
+                last_step_at: None,
+                full_step_time: None,
+                slow_time: std::time::Duration::ZERO,
+                seen_busy_starts: 0,
+                last_resume_time: std::time::Duration::ZERO,
+                steps_this_run: 0,
+                steps_last_run: None,
             });
         }
 
@@ -795,6 +849,13 @@ impl BlockStreamer {
             graph_tick: 0,
             residency_epoch: 0,
             skip_next_entry_govern: false,
+            last_step_at: None,
+            full_step_time: None,
+            slow_time: std::time::Duration::ZERO,
+            seen_busy_starts: 0,
+            last_resume_time: std::time::Duration::ZERO,
+            steps_this_run: 0,
+            steps_last_run: None,
         })
     }
 
@@ -902,6 +963,13 @@ impl BlockStreamer {
             graph_tick: 0,
             residency_epoch: 0,
             skip_next_entry_govern: false,
+            last_step_at: None,
+            full_step_time: None,
+            slow_time: std::time::Duration::ZERO,
+            seen_busy_starts: 0,
+            last_resume_time: std::time::Duration::ZERO,
+            steps_this_run: 0,
+            steps_last_run: None,
         })
     }
 
@@ -1281,6 +1349,7 @@ impl BlockStreamer {
     /// Resumes a `park_to_pinned_host` streamer back onto GPU VMM at full PCIe DMA bandwidth (`0` disk I/O),
     /// dynamically adapting `num_resident` and 2/3-slot lookahead to current available VRAM!
     pub fn resume_from_pinned_host(&mut self, headroom_bytes: usize) -> Result<usize> {
+        let resume_started = std::time::Instant::now();
         let rebuilt_from_source = self.evicted_spans.is_some();
         if let Some(spans) = self.evicted_spans.take() {
             match self.rebuild_mirror_from_source(&spans) {
@@ -1291,6 +1360,7 @@ impl BlockStreamer {
                 }
             }
         }
+        let last_run_repaid_a_swap = self.last_run_repaid_a_swap();
         let Some((pbuf, all_spans, is_parked)) = &mut self.parked_mirror else {
             return Ok(0);
         };
@@ -1307,12 +1377,24 @@ impl BlockStreamer {
         let budget = self.backend.vram_budget_bytes();
         let budget_avail = budget.saturating_sub(used_now).saturating_sub(headroom_bytes);
         let mut hw_avail = self.backend.free_hardware_vram_bytes().saturating_sub(headroom_bytes);
-        let wanted = total_all_aligned.min(budget_avail);
-        if hw_avail < wanted && RESUME_ASKS_FOR_MEMORY.with(|c| c.get()) {
-            self.backend.ask_for_device_memory(wanted - hw_avail);
-            hw_avail = self.backend.free_hardware_vram_bytes().saturating_sub(headroom_bytes);
+        if RESUME_ASKS_FOR_MEMORY.with(|c| c.get()) {
+            // An engine whose last run of steps was long enough to repay a swap takes the whole
+            // card from idle holders, and so does one that has not run yet. One that ran only
+            // briefly before giving its memory away is taking turns with another holder: it asks
+            // for no more than it needs to run at all, and asks for the rest once its slow
+            // steps have cost more than a swap.
+            let wanted = if last_run_repaid_a_swap {
+                total_all_aligned
+            } else {
+                2 * aligned_caps.iter().copied().max().unwrap_or(gran) + (256 << 20)
+            }
+            .min(budget_avail);
+            if hw_avail < wanted {
+                self.backend.ask_for_device_memory(wanted - hw_avail);
+                hw_avail = self.backend.free_hardware_vram_bytes().saturating_sub(headroom_bytes);
+            }
         }
-        let avail = budget_avail.min(hw_avail);
+        let avail = budget_avail.min(hw_avail).min(RESUME_BLOCK_BYTES_CAP.with(|c| c.get()));
 
         let is_uma = self.backend.memory_telemetry().is_integrated;
         let (plan, spread) = if total_all_aligned <= avail {
@@ -1435,6 +1517,8 @@ impl BlockStreamer {
         if rebuilt_from_source && self.num_resident == self.num_blocks {
             self.parked_mirror = None;
         }
+        self.last_resume_time = resume_started.elapsed();
+        self.slow_time = std::time::Duration::ZERO;
         Ok(self.mapped_vmm_bytes())
     }
 
@@ -1509,6 +1593,8 @@ impl BlockStreamer {
             return Ok(prev_res.abs_diff(self.num_resident));
         }
 
+        self.ask_for_memory_once_slow_steps_cost_more();
+
         // Elastic scale-back-up: if an earlier VRAM pressure spike demoted `num_resident < num_blocks`
         // (leaving a complete zero-disk-I/O `parked_mirror` in host RAM) and physical VRAM has since
         // recovered with at least 512 MiB of hysteresis headroom, re-promote residency automatically.
@@ -1556,6 +1642,84 @@ impl BlockStreamer {
             }
         }
         Ok(0)
+    }
+
+    /// Called once per step. A streamer that keeps running partly resident, with no other
+    /// process starting work in between, loses time on every step to copying blocks. Once that
+    /// lost time passes what giving memory up and mapping every block again costs (twice the
+    /// last resume, or 2 s), it asks idle holders for the memory it lacks; the promotion that
+    /// follows maps the blocks (it wants 512 MiB beyond the blocks, so the request adds 768 MiB).
+    /// Holders that take turns step by step therefore keep what they
+    /// have, and one that runs many steps in a row takes the card.
+    fn ask_for_memory_once_slow_steps_cost_more(&mut self) {
+        use std::time::Duration;
+        let now = std::time::Instant::now();
+        let since_last = self.last_step_at.replace(now).map(|prev| now - prev);
+        let busy_starts = dinkster_hal::ledger::busy_starts();
+        let undisturbed = busy_starts == self.seen_busy_starts;
+        self.seen_busy_starts = busy_starts;
+        if !undisturbed && self.steps_this_run > 0 {
+            self.steps_last_run = Some(std::mem::take(&mut self.steps_this_run));
+        }
+        self.steps_this_run += 1;
+        let Some(since_last) = since_last else { return };
+        if self.num_resident == self.num_blocks {
+            self.full_step_time = Some(self.full_step_time.map_or(since_last, |t| t.min(since_last)));
+            self.slow_time = Duration::ZERO;
+            return;
+        }
+        // Only a streamer with a complete host copy can map more blocks without a reload.
+        let Some((_, all_spans, false)) = &self.parked_mirror else { return };
+        if all_spans.len() != self.num_blocks {
+            return;
+        }
+        let total: usize = all_spans.iter().map(|&(_, len)| len).sum();
+        let missing = total.saturating_sub(self.mapped_vmm_bytes());
+        if !undisturbed {
+            // A new run of steps. After a run long enough to repay a swap, expect another.
+            self.slow_time = Duration::ZERO;
+            if self.steps_last_run.is_some() && self.last_run_repaid_a_swap() {
+                self.backend.ask_for_device_memory(missing + (768 << 20));
+            }
+            return;
+        }
+        let lost = match self.full_step_time {
+            Some(full) => since_last.saturating_sub(full),
+            None => since_last.mul_f64(missing as f64 / total.max(1) as f64),
+        };
+        self.slow_time += lost.min(Duration::from_secs(2));
+        if self.slow_time < self.swap_cost() {
+            return;
+        }
+        self.slow_time = Duration::ZERO;
+        self.backend.ask_for_device_memory(missing + (768 << 20));
+    }
+
+    /// What it costs for one holder to give its memory up and another to map every block: twice
+    /// the last resume, or 2 s before any resume was timed.
+    fn swap_cost(&self) -> std::time::Duration {
+        if self.last_resume_time.is_zero() {
+            std::time::Duration::from_secs(2)
+        } else {
+            2 * self.last_resume_time
+        }
+    }
+
+    /// Whether this streamer's latest run of steps was long enough that mapping every block
+    /// first would have paid for itself. True before it has run at all.
+    fn last_run_repaid_a_swap(&self) -> bool {
+        let busy_since = dinkster_hal::ledger::busy_starts() != self.seen_busy_starts;
+        let last_run = if busy_since && self.steps_this_run > 0 {
+            Some(self.steps_this_run)
+        } else {
+            self.steps_last_run
+        };
+        let Some(steps) = last_run else { return true };
+        match self.full_step_time {
+            // A partly resident step takes about twice as long again as a fully resident one.
+            Some(full) => 2 * steps * full >= self.swap_cost(),
+            None => steps >= 4,
+        }
     }
 
     pub fn invalidate_graphs(&mut self) {

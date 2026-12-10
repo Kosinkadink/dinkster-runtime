@@ -340,7 +340,10 @@ pub trait ParkableStage: Send {
         // The resume may map `weights - need_bytes`, however much of the freed memory the other
         // holder has taken by now.
         let keep_free = free_device_bytes().saturating_sub(weights - need_bytes);
-        match self.resume_on_gpu(keep_free) {
+        crate::set_resume_block_bytes_cap(weights - need_bytes);
+        let resumed = self.resume_on_gpu(keep_free);
+        crate::set_resume_block_bytes_cap(usize::MAX);
+        match resumed {
             Ok(mapped) if mapped <= weights - need_bytes => Ok(weights - mapped),
             // The stage maps all of itself or nothing.
             Ok(_) => {

@@ -14,7 +14,7 @@ use std::sync::{Mutex, Once, OnceLock};
 use std::time::Instant;
 
 pub const DK_LEDGER_MAGIC: u64 = 0x444b_4d45_4d4c_4447; // "DKMEMLDG"
-pub const DK_LEDGER_VERSION: u32 = 3;
+pub const DK_LEDGER_VERSION: u32 = 4;
 pub const DK_MAX_LEDGER_DEVICES: usize = 16;
 pub const DK_MAX_LEDGER_PROCS: usize = 32;
 pub const DK_LEDGER_BYTES: usize = 16384;
@@ -54,7 +54,10 @@ pub struct DkLedgerHeader {
     pub reclaim_request_id: AtomicU64,
     /// The process that made the current request; its own listener leaves the request to others.
     pub reclaim_requester_pid: AtomicU32,
-    pub _reserved: [u8; 324],
+    pub _pad1: u32,
+    /// Counts the times any process went from idle to busy.
+    pub busy_starts: AtomicU64,
+    pub _reserved: [u8; 312],
 }
 
 #[repr(C, align(64))]
@@ -398,8 +401,17 @@ pub fn set_rust_vram_bytes(dev_idx: usize, bytes: u64) {
 
 pub fn set_worker_idle(idle: bool) {
     if let Some(s) = my_slot() {
-        s.worker_idle.store(idle as u32, Ordering::Release);
+        let was_idle = s.worker_idle.swap(idle as u32, Ordering::AcqRel) != 0;
+        if was_idle && !idle {
+            ledger().header.busy_starts.fetch_add(1, Ordering::AcqRel);
+        }
     }
+}
+
+/// How many times a process on the ledger has gone from idle to busy. Unchanged between two
+/// readings means no process started a load, step or request in between.
+pub fn busy_starts() -> u64 {
+    ledger().header.busy_starts.load(Ordering::Acquire)
 }
 
 /// Stores what a runtime outside the Rust engines (PyTorch) holds in this process. `dev_idx` of
