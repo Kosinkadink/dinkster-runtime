@@ -434,11 +434,12 @@ fn e4m3(b: u8) -> f32 {
     }
 }
 
-/// The cooperative-matrix GEMM sums a long K as accurately as the portable kernel, which adds
-/// in FP32 one product at a time. Inputs carry full BF16 mantissas over nine binades, so every
-/// product is exact in FP32 and only the summation rounds; neither kernel may drift from the
-/// FP64 reference by more than twice the other. Runs where the device has the cooperative
-/// variant.
+/// The cooperative-matrix GEMM sums a long K at least about as accurately as the portable
+/// kernel, which adds in FP32 one product at a time. Inputs carry full BF16 mantissas over nine
+/// binades, so every product is exact in FP32 and only the summation rounds; the cooperative
+/// kernel may not drift from the FP64 reference by more than twice the portable one (feeding
+/// the running sum back through AMD WMMA drifts about six times as far). Runs where the device
+/// has the cooperative variant.
 #[test]
 fn long_k_gemm_variants_round_alike() {
     let Some(ctx) = open(1 << 30) else { return };
@@ -497,9 +498,7 @@ fn long_k_gemm_variants_round_alike() {
         "long-K GEMM relative RMS error: {} {:.3e}, {} {:.3e}",
         kernels[0].name, errs[0], kernels[1].name, errs[1]
     );
-    for (x, y) in [(errs[0], errs[1]), (errs[1], errs[0])] {
-        assert!(x <= 2.0 * y + 1e-7, "{errs:?}");
-    }
+    assert!(errs[1] <= 2.0 * errs[0] + 1e-7, "{errs:?}");
     for (p, mm) in [(pa, ma), (pb, mb), (pc, mc)] {
         ctx.free(p, mm);
     }
@@ -612,7 +611,7 @@ fn check_spanned_allocation(ctx: &DeviceContext) -> bool {
     };
     let boundary = p + span as u64;
     assert!(ctx.shared.segment(boundary - 4, 8).is_some_and(|(_, n)| n == 4));
-    assert!(ctx.shared.segment(p + size as u64 - 4, 8).is_none());
+    assert!(ctx.shared.segment(p + (size - 4) as u64, 8).is_none());
 
     // Copies and fills across the boundary, in both directions and device to device.
     let data = pattern(3 << 20, 41);

@@ -533,12 +533,15 @@ impl DeviceShared {
     pub fn segment(&self, address: u64, len: usize) -> Option<(BufRef, usize)> {
         let allocs = lock(&self.allocs);
         let (&base, a) = allocs.range(..=address).next_back()?;
-        if address + len as u64 > base + a.size {
+        // Offsets from `base`: capture-replay allocations can end at the top of the address
+        // space, where `base + size` would overflow.
+        let off = address - base;
+        if off.checked_add(len as u64).is_none_or(|end| end > a.size) {
             return None;
         }
-        let k = ((address - base) / a.span).min(a.buffers.len() as u64 - 1);
+        let k = (off / a.span).min(a.buffers.len() as u64 - 1);
         let start = base + k * a.span;
-        let held = (start + a.span - address).min(len as u64) as usize;
+        let held = (a.span - (address - start)).min(len as u64) as usize;
         Some((
             BufRef {
                 buffer: a.buffers[k as usize],
