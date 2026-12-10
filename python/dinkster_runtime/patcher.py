@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import weakref
 from pathlib import Path
 from typing import Any
@@ -94,6 +95,8 @@ def _get_ffi() -> ctypes.CDLL:
     lib.dk_ledger_set_worker_idle.restype = None
     lib.dk_register_external_memory_reclaimer.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.dk_register_external_memory_reclaimer.restype = None
+    lib.dk_register_engine_memory_reclaimer.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.dk_register_engine_memory_reclaimer.restype = None
     lib.dk_reclaim_for_external.argtypes = [
         ctypes.c_void_p,
         ctypes.c_size_t,
@@ -927,6 +930,69 @@ class DinksterBackend:
         self._lib.dk_backend_reset_peak_stats(self._handle)
 
 
+_RECLAIM_CB_TYPE = ctypes.CFUNCTYPE(
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_size_t,
+    ctypes.c_size_t,
+    ctypes.c_int,
+)
+_PARKABLE_ENGINES: "weakref.WeakSet[Any]" = weakref.WeakSet()
+_ENGINE_RECLAIM_CB: Any = None
+
+
+def park_idle_engines(need_vram_bytes: int) -> int:
+    """Parks Rust engines that are not running a forward until `need_vram_bytes` of device memory
+    is released, and returns the bytes released. An engine inside a forward holds its use lock
+    and is skipped; a parked engine resumes by itself at its next forward."""
+    freed = 0
+    for engine in list(_PARKABLE_ENGINES):
+        if freed >= need_vram_bytes:
+            break
+        lock = getattr(engine, "_use_lock", None)
+        if lock is None or not lock.acquire(blocking=False):
+            continue
+        try:
+            if getattr(engine, "_handle", None) is not None and not engine.is_parked:
+                freed += engine.park_to_host()
+        except Exception:
+            # A failed park frees nothing; the requester decides what to do with the shortfall.
+            pass
+        finally:
+            lock.release()
+    return freed
+
+
+def _install_engine_reclaimer(lib: ctypes.CDLL) -> None:
+    global _ENGINE_RECLAIM_CB
+    if _ENGINE_RECLAIM_CB is not None:
+        return
+
+    def _on_reclaim(_ctx: Any, _kind: int, _ordinal: int, need_vram: int, _need_ram: int, _trim: int) -> int:
+        return park_idle_engines(int(need_vram)) if need_vram else 0
+
+    _ENGINE_RECLAIM_CB = _RECLAIM_CB_TYPE(_on_reclaim)
+    lib.dk_register_engine_memory_reclaimer(_ENGINE_RECLAIM_CB, None)
+
+
+def _exclusive_forward(fn: Any) -> Any:
+    """Holds the engine's use lock for the whole call, so a reclaim request arriving on another
+    thread never parks an engine that is running a forward or being reconfigured."""
+
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        lock = getattr(self, "_use_lock", None)
+        if lock is None:
+            return fn(self, *args, **kwargs)
+        with lock:
+            return fn(self, *args, **kwargs)
+
+    wrapper.__name__ = getattr(fn, "__name__", "forward")
+    wrapper.__doc__ = getattr(fn, "__doc__", None)
+    return wrapper
+
+
 class _DinksterUnifiedEngineMixin:
     """Shared C-ABI mixin for zero-recalc `AdapterHookRuntime`, N-D `CompositeWindowPlan`,
     and zero-fragmentation `VramOrchestrator` stage parking/resuming."""
@@ -938,6 +1004,9 @@ class _DinksterUnifiedEngineMixin:
         self._pending_adapter_hooks: list[dict[str, Any]] | None = None
         self._pending_window_plan: dict[str, Any] | None = None
         self._last_matched_hook_sites: int = 0
+        self._use_lock = threading.RLock()
+        _PARKABLE_ENGINES.add(self)
+        _install_engine_reclaimer(_get_ffi())
 
     def _apply_pending_unified_state(self) -> None:
         if getattr(self, "_pending_window_plan", None) is not None and self._supports_window_plan:
@@ -953,6 +1022,7 @@ class _DinksterUnifiedEngineMixin:
         if getattr(self, "_handle", None) is not None and self.is_parked:
             self.resume_on_gpu()
 
+    @_exclusive_forward
     def attach_adapter_hooks(self, hooks: list[dict[str, Any]]) -> int:
         if not hooks:
             self.clear_adapter_hooks()
@@ -969,16 +1039,19 @@ class _DinksterUnifiedEngineMixin:
         self._last_matched_hook_sites = int(matched.value)
         return self._last_matched_hook_sites
 
+    @_exclusive_forward
     def clear_adapter_hooks(self) -> None:
         self._pending_adapter_hooks = None
         self._last_matched_hook_sites = 0
         if getattr(self, "_handle", None) is not None:
             getattr(self._lib, f"dk_{self._ffi_prefix}_clear_adapter_hooks")(self._handle)
 
+    @_exclusive_forward
     def reset_hook_schedules(self) -> None:
         if getattr(self, "_handle", None) is not None:
             getattr(self._lib, f"dk_{self._ffi_prefix}_reset_hook_schedules")(self._handle)
 
+    @_exclusive_forward
     def update_hook_step_scales(
         self,
         curr_sigma: float,
@@ -1011,6 +1084,7 @@ class _DinksterUnifiedEngineMixin:
             _raise_last_err(self._lib, f"dk_{self._ffi_prefix}_update_hook_step_scales")
         return int(out_mask.value)
 
+    @_exclusive_forward
     def set_explicit_hook_strengths(
         self,
         strengths: list[float],
@@ -1050,6 +1124,7 @@ class _DinksterUnifiedEngineMixin:
             _raise_last_err(self._lib, f"dk_{self._ffi_prefix}_set_explicit_hook_strengths")
         return int(out_mask.value)
 
+    @_exclusive_forward
     def set_window_plan(self, plan: dict[str, Any]) -> None:
         if not self._supports_window_plan:
             raise RuntimeError(f"{type(self).__name__} uses window_meta per forward call")
@@ -1065,6 +1140,7 @@ class _DinksterUnifiedEngineMixin:
         if rc != 0:
             _raise_last_err(self._lib, f"dk_{self._ffi_prefix}_set_window_plan")
 
+    @_exclusive_forward
     def clear_window_plan(self) -> None:
         self._pending_window_plan = None
         if self._supports_window_plan and getattr(self, "_handle", None) is not None:
@@ -1082,6 +1158,7 @@ class _DinksterUnifiedEngineMixin:
             return False
         return bool(getattr(self._lib, f"dk_{self._ffi_prefix}_is_parked")(self._handle) != 0)
 
+    @_exclusive_forward
     def park_to_host(self) -> int:
         if getattr(self, "_handle", None) is None:
             return 0
@@ -1092,6 +1169,7 @@ class _DinksterUnifiedEngineMixin:
             _raise_last_err(self._lib, f"dk_{self._ffi_prefix}_park_to_host")
         return int(freed.value)
 
+    @_exclusive_forward
     def resume_on_gpu(self, headroom_bytes: int = 0) -> int:
         if getattr(self, "_handle", None) is None:
             return 0
@@ -1184,6 +1262,7 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
             _raise_last_err(self._lib, "dk_h3_engine_create")
         self._apply_pending_unified_state()
 
+    @_exclusive_forward
     def close(self) -> None:
         if getattr(self, "_handle", None):
             self._lib.dk_h3_engine_destroy(self._handle)
@@ -1260,6 +1339,7 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         self._refined_text_cache[cache_key] = refined_cpu
         return refined_cpu.to(device=qwen_hidden_torch.device)
 
+    @_exclusive_forward
     def forward_velocity(
         self,
         video_x: Any,
@@ -1882,6 +1962,7 @@ class DinksterUnetEngine(_DinksterUnifiedEngineMixin):
             self.attach_animatediff(mm_path, **cfg)
         self._apply_pending_unified_state()
 
+    @_exclusive_forward
     def close(self) -> None:
         if getattr(self, "_handle", None):
             self._lib.dk_unet_engine_destroy(self._handle)
@@ -1930,6 +2011,7 @@ class DinksterUnetEngine(_DinksterUnifiedEngineMixin):
         if rc != 0:
             _raise_last_err(self._lib, "dk_unet_attach_animatediff")
 
+    @_exclusive_forward
     def forward(
         self,
         x: Any,
@@ -2107,6 +2189,7 @@ class DinksterFluxEngine(_DinksterUnifiedEngineMixin):
             _raise_last_err(self._lib, "dk_flux_engine_create")
         self._apply_pending_unified_state()
 
+    @_exclusive_forward
     def close(self) -> None:
         if getattr(self, "_handle", None):
             self._lib.dk_flux_engine_destroy(self._handle)
@@ -2121,6 +2204,7 @@ class DinksterFluxEngine(_DinksterUnifiedEngineMixin):
             return 0
         return int(self._lib.dk_flux_engine_num_resident(self._handle))
 
+    @_exclusive_forward
     def forward(
         self,
         x: Any,
@@ -2266,6 +2350,7 @@ class DinksterWanEngine(_DinksterUnifiedEngineMixin):
             _raise_last_err(self._lib, "dk_wan_engine_create")
         self._apply_pending_unified_state()
 
+    @_exclusive_forward
     def close(self) -> None:
         if getattr(self, "_handle", None):
             self._lib.dk_wan_engine_destroy(self._handle)
@@ -2280,6 +2365,7 @@ class DinksterWanEngine(_DinksterUnifiedEngineMixin):
             return 0
         return int(self._lib.dk_wan_engine_num_resident(self._handle))
 
+    @_exclusive_forward
     def forward(
         self,
         x: Any,

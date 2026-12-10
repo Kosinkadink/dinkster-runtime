@@ -624,6 +624,12 @@ pub fn local_ordinals_of(dev_idx: usize) -> Vec<(crate::BackendKind, usize)> {
     out
 }
 
+/// Longest a process that is out of memory waits for the idle processes it asked. The wait ends
+/// as soon as enough memory is free or every idle peer has answered; the bound covers an idle
+/// engine's first park, which copies its weights to host memory (1.9 to 4.8 s measured for a
+/// 23 GiB Flux engine on an RTX PRO 6000).
+pub const PEER_RECLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 const RECLAIM_MASK_PINNED: u32 = 1 << 30;
 const RECLAIM_MASK_HOST_RAM: u32 = 1 << 31;
 

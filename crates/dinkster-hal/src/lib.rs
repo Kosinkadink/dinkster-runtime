@@ -1180,9 +1180,26 @@ impl VmmAllocation {
         let mut ptr = std::ptr::null_mut();
         let mut mapped = 0usize;
         let mut handle = 0u64;
-        let rc = unsafe {
+        let mut try_alloc = || unsafe {
             (backend.hal.vmm_alloc)(backend.raw.as_ptr(), bytes, &mut ptr, &mut mapped, &mut handle)
         };
+        let mut rc = try_alloc();
+        // -102 (the driver has no memory left) and -105 (refused to avoid spilling) mean the card
+        // is short, not this backend's budget: ask this process's idle holders, then the other
+        // processes on the memory ledger, to release some, and try once more.
+        if rc == -102 || rc == -105 {
+            let mut req = ledger::ReclaimRequest::default();
+            if let Some(dev) = ledger::device_index_for(backend.kind, backend.device_ordinal()) {
+                req.need_vram_bytes[dev] = bytes as u64;
+            }
+            let free_before = backend.free_hardware_vram_bytes();
+            let enough = || backend.free_hardware_vram_bytes() >= free_before.saturating_add(bytes);
+            ledger::run_local_reclaimers(&req, true);
+            if !enough() {
+                ledger::request_peer_reclaim(&req, ledger::PEER_RECLAIM_WAIT, enough);
+            }
+            rc = try_alloc();
+        }
         if rc != 0 || ptr.is_null() {
             bail!(
                 "VMM alloc of {:.2} MiB refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB)",

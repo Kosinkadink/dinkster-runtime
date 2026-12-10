@@ -555,6 +555,7 @@ pub type DkExternalReclaimFn = unsafe extern "C" fn(
 ) -> usize;
 
 static EXTERNAL_RECLAIMER_ID: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+static ENGINE_RECLAIMER_ID: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
 
 /// Installs the external runtime's reclaimer for this process, replacing any earlier one; a null
 /// `cb` removes it. `user_ctx` is passed back unchanged and must stay valid until then.
@@ -563,17 +564,35 @@ pub extern "C" fn dk_register_external_memory_reclaimer(
     cb: Option<DkExternalReclaimFn>,
     user_ctx: *mut c_void,
 ) {
+    install_reclaimer(&EXTERNAL_RECLAIMER_ID, true, cb, user_ctx);
+}
+
+/// Installs the reclaimer of whoever owns this process's Rust engine handles, which parks the
+/// engines that are not running a forward. Unlike the external runtime's reclaimer it also runs
+/// when that runtime asks through `dk_reclaim_for_external`. Same contract otherwise.
+#[no_mangle]
+pub extern "C" fn dk_register_engine_memory_reclaimer(
+    cb: Option<DkExternalReclaimFn>,
+    user_ctx: *mut c_void,
+) {
+    install_reclaimer(&ENGINE_RECLAIMER_ID, false, cb, user_ctx);
+}
+
+fn install_reclaimer(
+    slot: &std::sync::Mutex<Option<u64>>,
+    external: bool,
+    cb: Option<DkExternalReclaimFn>,
+    user_ctx: *mut c_void,
+) {
     use dinkster_hal::ledger;
-    let mut current = EXTERNAL_RECLAIMER_ID
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let mut current = slot.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(id) = current.take() {
         ledger::unregister_reclaimer(id);
     }
     let Some(cb) = cb else { return };
     let ctx = user_ctx as usize;
     *current = Some(ledger::register_reclaimer(
-        true,
+        external,
         Arc::new(move |req: &ledger::ReclaimRequest| {
             let trim = req.trim_pinned as i32;
             let ram = req.need_ram_bytes as usize;
@@ -602,8 +621,8 @@ pub extern "C" fn dk_register_external_memory_reclaimer(
 
 /// Called by an external runtime that needs `need_vram_bytes` more free on `backend`'s card
 /// and `need_ram_bytes` more free host RAM than there is now. Runs this process's Rust
-/// reclaimers, then, while still short, asks the other processes on the ledger and waits up to
-/// 250 ms for the idle ones. Writes how much more is free afterwards than before. Returns 0, or
+/// reclaimers, then, while still short, asks the other processes on the ledger and waits for
+/// the idle ones, at most `PEER_RECLAIM_WAIT`. Writes how much more is free afterwards than before. Returns 0, or
 /// -1 for a null `backend`.
 #[no_mangle]
 pub unsafe extern "C" fn dk_reclaim_for_external(
@@ -634,7 +653,7 @@ pub unsafe extern "C" fn dk_reclaim_for_external(
     };
     ledger::run_local_reclaimers(&req, false);
     if !enough() {
-        ledger::request_peer_reclaim(&req, std::time::Duration::from_millis(250), enough);
+        ledger::request_peer_reclaim(&req, ledger::PEER_RECLAIM_WAIT, enough);
     }
     if !out_freed_vram.is_null() {
         *out_freed_vram = be.free_hardware_vram_bytes().saturating_sub(vram_before);
