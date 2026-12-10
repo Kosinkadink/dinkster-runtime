@@ -318,6 +318,39 @@ pub trait ParkableStage: Send {
     fn evict_host_copy(&mut self) -> usize {
         0
     }
+    /// Device bytes the stage maps on demand while it runs (scratch, positional tables), which a
+    /// park releases and the next forward maps again.
+    fn transient_device_bytes(&self) -> usize {
+        0
+    }
+    /// Gives up `need_bytes` of device memory for another holder and returns the bytes given up.
+    /// `free_device_bytes` reads the card's free memory. A stage that can run with fewer of its
+    /// blocks on the device keeps the rest there and stays usable at a lower speed; one that
+    /// cannot, or that is asked for everything it holds, ends up parked.
+    fn release_vram(&mut self, need_bytes: usize, free_device_bytes: &dyn Fn() -> usize) -> Result<usize> {
+        if self.is_parked() {
+            return Ok(0);
+        }
+        let transient = self.transient_device_bytes();
+        let freed = self.park_to_host()?;
+        let weights = freed.saturating_sub(transient);
+        if need_bytes >= weights {
+            return Ok(freed);
+        }
+        // The resume may map `weights - need_bytes`, however much of the freed memory the other
+        // holder has taken by now.
+        let keep_free = free_device_bytes().saturating_sub(weights - need_bytes);
+        match self.resume_on_gpu(keep_free) {
+            Ok(mapped) if mapped <= weights - need_bytes => Ok(weights - mapped),
+            // The stage maps all of itself or nothing.
+            Ok(_) => {
+                self.park_to_host()?;
+                Ok(freed)
+            }
+            // Too little would be left to run on: it stays parked.
+            Err(_) => Ok(freed),
+        }
+    }
     /// Dynamically shrinks GPU VMM residency under live hardware/WDDM/cross-OS pressure without disk I/O
     /// by parking to the persistent host mirror and immediately resuming within `headroom_bytes`.
     fn govern_vram_pressure(&mut self, headroom_bytes: usize) -> Result<usize> {

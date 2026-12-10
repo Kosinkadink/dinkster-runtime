@@ -5472,6 +5472,10 @@ impl ParkableStage for FluxEngine {
     fn evict_host_copy(&mut self) -> usize {
         self.streamer.evict_host_mirror()
     }
+
+    fn transient_device_bytes(&self) -> usize {
+        self.mapped_vmm_bytes() - self.stem_head_vmm.mapped_bytes() - self.streamer.mapped_vmm_bytes()
+    }
 }
 
 // ============================================================================

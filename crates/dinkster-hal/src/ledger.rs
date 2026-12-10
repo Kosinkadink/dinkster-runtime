@@ -14,7 +14,7 @@ use std::sync::{Mutex, Once, OnceLock};
 use std::time::Instant;
 
 pub const DK_LEDGER_MAGIC: u64 = 0x444b_4d45_4d4c_4447; // "DKMEMLDG"
-pub const DK_LEDGER_VERSION: u32 = 2;
+pub const DK_LEDGER_VERSION: u32 = 3;
 pub const DK_MAX_LEDGER_DEVICES: usize = 16;
 pub const DK_MAX_LEDGER_PROCS: usize = 32;
 pub const DK_LEDGER_BYTES: usize = 16384;
@@ -45,9 +45,16 @@ pub struct DkLedgerHeader {
     /// Bits 0..15 select devices, bit 30 asks for pinned host memory, bit 31 for host RAM.
     pub reclaim_dev_mask: AtomicU32,
     pub _pad0: u32,
+    /// Bytes of the current request that no process has yet taken on. A process takes a share by
+    /// swapping these to zero and adds back what it could not free.
     pub reclaim_need_ram_bytes: AtomicU64,
     pub reclaim_need_vram_bytes: [AtomicU64; DK_MAX_LEDGER_DEVICES],
-    pub _reserved: [u8; 336],
+    /// Counts requests. A request may wake its peers several times; each peer frees memory for
+    /// it at most once.
+    pub reclaim_request_id: AtomicU64,
+    /// The process that made the current request; its own listener leaves the request to others.
+    pub reclaim_requester_pid: AtomicU32,
+    pub _reserved: [u8; 324],
 }
 
 #[repr(C, align(64))]
@@ -633,26 +640,61 @@ pub const PEER_RECLAIM_WAIT: std::time::Duration = std::time::Duration::from_sec
 const RECLAIM_MASK_PINNED: u32 = 1 << 30;
 const RECLAIM_MASK_HOST_RAM: u32 = 1 << 31;
 
-fn read_request(h: &DkLedgerHeader) -> ReclaimRequest {
+impl ReclaimRequest {
+    fn total_bytes(&self) -> u64 {
+        self.need_vram_bytes
+            .iter()
+            .fold(self.need_ram_bytes, |a, b| a.saturating_add(*b))
+    }
+}
+
+/// Takes on every byte of the current request that no other process has, so that two processes
+/// woken together never both free the same shortfall.
+fn claim_request(h: &DkLedgerHeader) -> ReclaimRequest {
     let mask = h.reclaim_dev_mask.load(Ordering::Acquire);
-    let mut req = ReclaimRequest {
-        trim_pinned: mask & RECLAIM_MASK_PINNED != 0,
-        ..Default::default()
-    };
+    let mut req = ReclaimRequest::default();
     if mask & RECLAIM_MASK_HOST_RAM != 0 {
-        req.need_ram_bytes = h.reclaim_need_ram_bytes.load(Ordering::Acquire);
+        req.need_ram_bytes = h.reclaim_need_ram_bytes.swap(0, Ordering::AcqRel);
     }
     for g in 0..DK_MAX_LEDGER_DEVICES {
         if mask & (1 << g) != 0 {
-            req.need_vram_bytes[g] = h.reclaim_need_vram_bytes[g].load(Ordering::Acquire);
+            req.need_vram_bytes[g] = h.reclaim_need_vram_bytes[g].swap(0, Ordering::AcqRel);
         }
     }
     req
 }
 
-/// Asks every other process on the ledger to free memory, and waits until `enough` returns
-/// true, every idle peer has answered, or `timeout` has passed. Peers that are mid-load or
-/// mid-forward are woken too but not waited for. Returns at once when no peer is attached.
+/// Puts back the part of a claim that this process did not free, device memory first. Reclaimers
+/// report one total, so a request for both device memory and host RAM is split in that order.
+fn return_unfreed(h: &DkLedgerHeader, claimed: &ReclaimRequest, freed: u64) {
+    let mut unfreed = claimed.total_bytes().saturating_sub(freed);
+    for g in 0..DK_MAX_LEDGER_DEVICES {
+        let back = unfreed.min(claimed.need_vram_bytes[g]);
+        if back != 0 {
+            h.reclaim_need_vram_bytes[g].fetch_add(back, Ordering::AcqRel);
+            unfreed -= back;
+        }
+    }
+    let back = unfreed.min(claimed.need_ram_bytes);
+    if back != 0 {
+        h.reclaim_need_ram_bytes.fetch_add(back, Ordering::AcqRel);
+    }
+}
+
+fn unclaimed_bytes(h: &DkLedgerHeader) -> u64 {
+    h.reclaim_need_vram_bytes
+        .iter()
+        .fold(h.reclaim_need_ram_bytes.load(Ordering::Acquire), |a, b| {
+            a.saturating_add(b.load(Ordering::Acquire))
+        })
+}
+
+/// Asks the other processes on the ledger to free memory, and waits until `enough` returns
+/// true, the request is covered or every peer has had its turn, or `timeout` has passed.
+///
+/// One peer at a time takes on what is still missing and gives back what it could not free, so
+/// the peers together free no more than was asked. Peers that are mid-load or mid-forward are
+/// woken too but not waited for. Returns at once when no peer is attached.
 pub fn request_peer_reclaim(
     req: &ReclaimRequest,
     timeout: std::time::Duration,
@@ -676,10 +718,13 @@ pub fn request_peer_reclaim(
         }
         (acked, waiting)
     };
-    if sum(l, me).attached_procs == 0 {
+    let mut turns_left = sum(l, me).attached_procs;
+    if turns_left == 0 {
         return PeerReclaimOutcome::default();
     }
     let h = &l.header;
+    h.reclaim_requester_pid.store(me, Ordering::Release);
+    h.reclaim_request_id.fetch_add(1, Ordering::AcqRel);
     let mut mask = 0u32;
     for g in 0..DK_MAX_LEDGER_DEVICES {
         h.reclaim_need_vram_bytes[g].store(req.need_vram_bytes[g], Ordering::Release);
@@ -698,13 +743,26 @@ pub fn request_peer_reclaim(
         0
     };
     h.reclaim_dev_mask.store(mask, Ordering::Release);
-    let epoch = h.reclaim_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-    os::wake_listeners(l, active_shm_name().as_deref().unwrap_or(""));
+    let wake = || {
+        let epoch = h.reclaim_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        os::wake_listeners(l, active_shm_name().as_deref().unwrap_or(""));
+        epoch
+    };
+    let mut epoch = wake();
     let t0 = Instant::now();
     loop {
         let (acked, waiting) = pending(epoch);
         let timed_out = t0.elapsed() >= timeout;
-        if waiting == 0 || timed_out || enough() {
+        let done = timed_out || enough();
+        // Every idle peer has answered this wake. What one of them gave back goes to the next.
+        if !done && waiting == 0 && turns_left > 1 && unclaimed_bytes(h) != 0 {
+            turns_left -= 1;
+            epoch = wake();
+            continue;
+        }
+        if waiting == 0 || done {
+            // Nothing is asked any more; a peer that wakes late frees nothing.
+            h.reclaim_dev_mask.store(0, Ordering::Release);
             return PeerReclaimOutcome {
                 acked_idle_peers: acked,
                 pending_idle_peers: waiting,
@@ -738,6 +796,7 @@ fn spawn_reclaim_listener(l: &'static DkUnifiedMemoryLedger, slot: usize, name: 
             // Requests made before this process attached are not for it.
             let mut seen = h.reclaim_epoch.load(Ordering::Acquire);
             s.ack_epoch.store(seen, Ordering::Release);
+            let (mut freed_for, mut trimmed_for) = (0u64, 0u64);
             loop {
                 let epoch = h.reclaim_epoch.load(Ordering::Acquire);
                 if epoch == seen {
@@ -747,7 +806,24 @@ fn spawn_reclaim_listener(l: &'static DkUnifiedMemoryLedger, slot: usize, name: 
                 if s.pid.load(Ordering::Acquire) != std::process::id() {
                     return;
                 }
-                run_local_reclaimers(&read_request(h), true);
+                let request = h.reclaim_request_id.load(Ordering::Acquire);
+                let own = h.reclaim_requester_pid.load(Ordering::Acquire) == std::process::id();
+                let mut req = if request != freed_for && !own {
+                    claim_request(h)
+                } else {
+                    ReclaimRequest::default()
+                };
+                req.trim_pinned = request != trimmed_for
+                    && !own
+                    && h.reclaim_dev_mask.load(Ordering::Acquire) & RECLAIM_MASK_PINNED != 0;
+                if req.total_bytes() != 0 || req.trim_pinned {
+                    let freed = run_local_reclaimers(&req, true);
+                    return_unfreed(h, &req, freed);
+                    if req.total_bytes() != 0 {
+                        freed_for = request;
+                    }
+                    trimmed_for = request;
+                }
                 seen = epoch;
                 s.ack_epoch.store(epoch, Ordering::Release);
                 h.reclaim_ack_count.fetch_add(1, Ordering::AcqRel);

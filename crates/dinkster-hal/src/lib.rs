@@ -1196,6 +1196,11 @@ impl VmmAllocation {
             let enough = || backend.free_hardware_vram_bytes() >= free_before.saturating_add(bytes);
             ledger::run_local_reclaimers(&req, true);
             if !enough() {
+                // Other processes are asked only for what this one could not free itself.
+                let gained = backend.free_hardware_vram_bytes().saturating_sub(free_before);
+                for need in req.need_vram_bytes.iter_mut() {
+                    *need = need.saturating_sub(gained as u64);
+                }
                 ledger::request_peer_reclaim(&req, ledger::PEER_RECLAIM_WAIT, enough);
             }
             rc = try_alloc();

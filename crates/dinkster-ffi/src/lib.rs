@@ -70,6 +70,7 @@ pub struct DkBackendHandle {
 }
 
 pub struct DkH3EngineHandle {
+    pub backend: Arc<CudaBackend>,
     pub engine: MiniMaxH3Model,
 }
 
@@ -661,6 +662,15 @@ pub unsafe extern "C" fn dk_reclaim_for_external(
     };
     ledger::run_local_reclaimers(&req, false);
     if !enough() {
+        // Other processes are asked only for what this one could not free itself.
+        let gained_vram = be.free_hardware_vram_bytes().saturating_sub(vram_before);
+        for need in req.need_vram_bytes.iter_mut() {
+            *need = need.saturating_sub(gained_vram as u64);
+        }
+        let gained_ram = dinkster_hal::query_host_ram_info()
+            .avail_bytes
+            .saturating_sub(ram_before);
+        req.need_ram_bytes = req.need_ram_bytes.saturating_sub(gained_ram as u64);
         ledger::request_peer_reclaim(&req, ledger::PEER_RECLAIM_WAIT, enough);
     }
     if !out_freed_vram.is_null() {
@@ -782,7 +792,10 @@ pub unsafe extern "C" fn dk_h3_engine_create(
             prehoist,
             extra_vmm_headroom_bytes,
         )?;
-        Ok(DkH3EngineHandle { engine })
+        Ok(DkH3EngineHandle {
+            backend: Arc::clone(backend),
+            engine,
+        })
     })();
 
     match res {
@@ -2131,7 +2144,8 @@ macro_rules! impl_common_hooks_and_park_ffi {
         $fn_is_parked:ident,
         $fn_park:ident,
         $fn_resume:ident,
-        $fn_evict:ident
+        $fn_evict:ident,
+        $fn_release:ident
     ) => {
         #[no_mangle]
         pub unsafe extern "C" fn $fn_attach(
@@ -2324,7 +2338,52 @@ macro_rules! impl_common_hooks_and_park_ffi {
             }
             (*h).engine.evict_host_copy()
         }
+
+        /// Gives up `need_bytes` of device memory for another holder and writes the bytes given
+        /// up. An engine that streams its blocks keeps the rest on the device and stays usable
+        /// at a lower speed; it is parked when asked for all it holds or when it cannot shrink.
+        #[no_mangle]
+        pub unsafe extern "C" fn $fn_release(
+            h: *mut $handle_ty,
+            need_bytes: usize,
+            out_freed_bytes: *mut usize,
+        ) -> i32 {
+            let res = (|| -> Result<()> {
+                if h.is_null() {
+                    bail!("Null engine handle");
+                }
+                let held = (*h).engine.mapped_vmm_bytes();
+                let freed =
+                    release_engine_vram(&(*h).backend, &mut (*h).engine, held, need_bytes)?;
+                if !out_freed_bytes.is_null() {
+                    *out_freed_bytes = freed;
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => 0,
+                Err(e) => {
+                    set_err(&e);
+                    -1
+                }
+            }
+        }
     };
+}
+
+/// Releases part or all of an idle engine's device memory for a memory request. Giving up part
+/// needs a host copy of the weights to stream from, so only a request for everything the engine
+/// holds skips that copy and frees the memory at once.
+fn release_engine_vram(
+    backend: &Arc<CudaBackend>,
+    engine: &mut dyn ParkableStage,
+    held_bytes: usize,
+    need_bytes: usize,
+) -> Result<usize> {
+    dinkster_nn::set_park_for_reclaim(need_bytes >= held_bytes);
+    let freed = engine.release_vram(need_bytes, &|| backend.free_hardware_vram_bytes());
+    dinkster_nn::set_park_for_reclaim(false);
+    freed
 }
 
 macro_rules! impl_window_plan_ffi {
@@ -2371,7 +2430,8 @@ impl_common_hooks_and_park_ffi!(
     dk_h3_is_parked,
     dk_h3_park_to_host,
     dk_h3_resume_on_gpu,
-    dk_h3_evict_host_copy
+    dk_h3_evict_host_copy,
+    dk_h3_release_vram
 );
 
 impl_common_hooks_and_park_ffi!(
@@ -2385,7 +2445,8 @@ impl_common_hooks_and_park_ffi!(
     dk_unet_is_parked,
     dk_unet_park_to_host,
     dk_unet_resume_on_gpu,
-    dk_unet_evict_host_copy
+    dk_unet_evict_host_copy,
+    dk_unet_release_vram
 );
 impl_window_plan_ffi!(
     DkUnetEngineHandle,
@@ -2404,7 +2465,8 @@ impl_common_hooks_and_park_ffi!(
     dk_flux_is_parked,
     dk_flux_park_to_host,
     dk_flux_resume_on_gpu,
-    dk_flux_evict_host_copy
+    dk_flux_evict_host_copy,
+    dk_flux_release_vram
 );
 impl_window_plan_ffi!(
     DkFluxEngineHandle,
@@ -2423,7 +2485,8 @@ impl_common_hooks_and_park_ffi!(
     dk_wan_is_parked,
     dk_wan_park_to_host,
     dk_wan_resume_on_gpu,
-    dk_wan_evict_host_copy
+    dk_wan_evict_host_copy,
+    dk_wan_release_vram
 );
 impl_window_plan_ffi!(
     DkWanEngineHandle,

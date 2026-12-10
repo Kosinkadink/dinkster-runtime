@@ -950,27 +950,20 @@ def park_idle_engines(need_vram_bytes: int) -> int:
     is released, and returns the bytes released. An engine inside a forward holds its use lock
     and is skipped; a parked engine resumes by itself at its next forward."""
     freed = 0
-    lib = _get_ffi()
-    # Someone is waiting for this memory: engines that can read their weights again from the
-    # checkpoint release device memory without first copying it to host RAM.
-    lib.dk_set_park_for_reclaim(1)
-    try:
-        for engine in list(_PARKABLE_ENGINES):
-            if freed >= need_vram_bytes:
-                break
-            lock = getattr(engine, "_use_lock", None)
-            if lock is None or not lock.acquire(blocking=False):
-                continue
-            try:
-                if getattr(engine, "_handle", None) is not None and not engine.is_parked:
-                    freed += engine.park_to_host()
-            except Exception:
-                # A failed park frees nothing; the requester decides what to do with the shortfall.
-                pass
-            finally:
-                lock.release()
-    finally:
-        lib.dk_set_park_for_reclaim(0)
+    for engine in list(_PARKABLE_ENGINES):
+        if freed >= need_vram_bytes:
+            break
+        lock = getattr(engine, "_use_lock", None)
+        if lock is None or not lock.acquire(blocking=False):
+            continue
+        try:
+            if getattr(engine, "_handle", None) is not None and not engine.is_parked:
+                freed += engine.release_vram(need_vram_bytes - freed)
+        except Exception:
+            # A failed release frees nothing; the requester decides what to do with the shortfall.
+            pass
+        finally:
+            lock.release()
     return freed
 
 
@@ -1199,6 +1192,27 @@ class _DinksterUnifiedEngineMixin:
         rc = fn(self._handle, ctypes.byref(freed))
         if rc != 0:
             _raise_last_err(self._lib, f"dk_{self._ffi_prefix}_park_to_host")
+        return int(freed.value)
+
+    @_exclusive_forward
+    def release_vram(self, need_bytes: int) -> int:
+        """Gives up `need_bytes` of device memory and returns the bytes given up. An engine that
+        streams its blocks keeps the rest on the device and runs slower until the memory is free
+        again; an engine without a release entry point, or asked for all it holds, is parked."""
+        if getattr(self, "_handle", None) is None:
+            return 0
+        fn = getattr(self._lib, f"dk_{self._ffi_prefix}_release_vram", None)
+        if fn is None:
+            self._lib.dk_set_park_for_reclaim(1)
+            try:
+                return self.park_to_host()
+            finally:
+                self._lib.dk_set_park_for_reclaim(0)
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        freed = ctypes.c_size_t(0)
+        if fn(self._handle, int(need_bytes), ctypes.byref(freed)) != 0:
+            _raise_last_err(self._lib, f"dk_{self._ffi_prefix}_release_vram")
         return int(freed.value)
 
     @_exclusive_forward
