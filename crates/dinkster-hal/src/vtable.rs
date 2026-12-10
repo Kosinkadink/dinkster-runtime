@@ -1360,6 +1360,18 @@ mod vulkan_vtable {
     use std::alloc::Layout;
     use std::sync::Arc;
 
+    /// 0 on success; otherwise -1, after printing the error, since the C-style return code
+    /// cannot carry it.
+    fn rc<T>(r: anyhow::Result<T>) -> i32 {
+        match r {
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("dinkster Vulkan HAL: {e:#}");
+                -1
+            }
+        }
+    }
+
     #[inline]
     unsafe fn ctx_ref<'a>(p: *mut RawCudaCtx) -> Option<&'a Arc<DeviceContext>> {
         (p as *const Arc<DeviceContext>).as_ref()
@@ -1682,7 +1694,7 @@ mod vulkan_vtable {
             return -1;
         }
         let s = Stream::from_raw(stream);
-        if s.memcpy_h2d(dst as u64, src as *const u8, bytes).is_ok() { 0 } else { -1 }
+        rc(s.memcpy_h2d(dst as u64, src as *const u8, bytes))
     }
 
     unsafe fn vk_memcpy_d2h(
@@ -1698,7 +1710,7 @@ mod vulkan_vtable {
             return -1;
         }
         let s = Stream::from_raw(stream);
-        if s.memcpy_d2h(dst as *mut u8, src as u64, bytes).is_ok() { 0 } else { -1 }
+        rc(s.memcpy_d2h(dst as *mut u8, src as u64, bytes))
     }
 
     /// `stream`, or the context's compute stream when `stream` is null (the default stream).
@@ -1799,7 +1811,7 @@ mod vulkan_vtable {
             &c.compute, a as u64, b as u64, bias as u64, out as u64, m, n, k, dtype_code, alpha,
             beta,
         );
-        if r.is_ok() { 0 } else { -1 }
+        rc(r)
     }
 
     unsafe fn vk_gemm_s8_s32(
@@ -1813,7 +1825,7 @@ mod vulkan_vtable {
     ) -> i32 {
         let Some(c) = ctx_ref(ctx) else { return -1 };
         let r = vulkan::gemm::gemm_s8_s32(&c.compute, a as u64, b as u64, out as u64, m, n, k);
-        if r.is_ok() { 0 } else { -1 }
+        rc(r)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1836,7 +1848,7 @@ mod vulkan_vtable {
             &c.compute, a as u64, b as u64, sa as u64, sb as u64, bias as u64, out as u64, m, n,
             k, alpha, beta,
         );
-        if r.is_ok() { 0 } else { -1 }
+        rc(r)
     }
 
     unsafe fn vk_memcpy_d2d(
@@ -1852,7 +1864,7 @@ mod vulkan_vtable {
             return -1;
         }
         let s = Stream::from_raw(stream);
-        if s.memcpy_d2d(dst as u64, src as u64, bytes).is_ok() { 0 } else { -1 }
+        rc(s.memcpy_d2d(dst as u64, src as u64, bytes))
     }
 
     unsafe fn vk_memcpy_2d_d2d(
@@ -1891,7 +1903,7 @@ mod vulkan_vtable {
             return -1;
         }
         let s = Stream::from_raw(stream);
-        if s.memset(dst as u64, val as u8, bytes).is_ok() { 0 } else { -1 }
+        rc(s.memset(dst as u64, val as u8, bytes))
     }
 
     unsafe fn vk_stream_sync(stream: *mut c_void) -> i32 {
@@ -1899,7 +1911,7 @@ mod vulkan_vtable {
             return -1;
         }
         let s = Stream::from_raw(stream);
-        if s.synchronize().is_ok() { 0 } else { -1 }
+        rc(s.synchronize())
     }
 
     unsafe fn vk_event_create(out_ev: *mut *mut c_void) -> i32 {
@@ -1928,7 +1940,7 @@ mod vulkan_vtable {
             return -1;
         };
         let e = &*(ev as *const Event);
-        if e.record(&s).is_ok() { 0 } else { -1 }
+        rc(e.record(&s))
     }
 
     unsafe fn vk_stream_wait_event(stream: *mut c_void, ev: *mut c_void) -> i32 {
@@ -1937,7 +1949,7 @@ mod vulkan_vtable {
         }
         let s = Stream::from_raw(stream);
         let e = &*(ev as *const Event);
-        if e.wait_on(s).is_ok() { 0 } else { -1 }
+        rc(e.wait_on(s))
     }
 
     unsafe fn vk_event_sync(ev: *mut c_void) -> i32 {
@@ -1945,12 +1957,12 @@ mod vulkan_vtable {
             return -1;
         }
         let e = &*(ev as *const Event);
-        if e.synchronize().is_ok() { 0 } else { -1 }
+        rc(e.synchronize())
     }
 
     unsafe fn vk_graph_begin(ctx: *mut RawCudaCtx) -> i32 {
         let Some(c) = ctx_ref(ctx) else { return -1 };
-        if c.compute.begin_capture().is_ok() { 0 } else { -1 }
+        rc(c.compute.begin_capture())
     }
 
     unsafe fn vk_graph_end(ctx: *mut RawCudaCtx, out_exec: *mut *mut c_void) -> i32 {
@@ -1976,7 +1988,7 @@ mod vulkan_vtable {
         }
         let Some(c) = ctx_ref(ctx) else { return -1 };
         let g = &*(exec as *const Graph);
-        if c.compute.launch(g).is_ok() { 0 } else { -1 }
+        rc(c.compute.launch(g))
     }
 
     unsafe fn vk_graph_destroy(exec: *mut c_void) {
