@@ -1,6 +1,6 @@
 # Execution Roadmap: Unified Memory Governance, CUDA PyTorch Fallback Streaming, CPU Execution, Cross-Generation CUDA Kernels, AMD RDNA4 WMMA, and Declarative Block Graphs
 
-- **Baseline Commit on `main`**: `c68b2a657274780c7d32355a020299603daf4a91` (`6/6` Build Matrix green + `3/3` CI green)
+- **Baseline Commit on `main`**: `2836408eca5a80006789c219af3b571283941995` (every Build Matrix and CI check passed). Line anchors in this document point at this commit.
 - **Backend Vtable Reference**: [backend_vtable_architecture.md](backend_vtable_architecture.md)
 
 ---
@@ -31,15 +31,14 @@
 ## Current State of `main` and Open Pull Requests
 
 ### Prerequisite Open Pull Requests on `Kosinkadink/dinkster-runtime`
-All five open hardware backend pull requests land before overlapping files in this roadmap are edited:
-- **PR `#6` (`vulkan-kernels-2332`)**: Rebased onto `c68b2a6`; **lands** after addressing its three HAL/TDR audit items and before `KernelVtable` gains new fields.
-- **PR `#12` (`metal-tier23-2332`)**: Rebased onto `c68b2a6`; **lands** after auditing `fastMathEnabled = YES` integer bit-pattern NaN/Inf checks and `alignas(16)` threadgroup casts.
-- **PR `#14` (`rocm-parity-2332`)**: Rebased onto `c68b2a6`; **must land before** the AMD RDNA4/RDNA3 native WMMA work begins, because `#14` modifies [crates/dinkster-hal/src/rocm/blaslt.rs](../crates/dinkster-hal/src/rocm/blaslt.rs), [crates/dinkster-hal/src/rocm/hal.rs](../crates/dinkster-hal/src/rocm/hal.rs), [crates/dinkster-kernels/rocm/build_hip.rs](../crates/dinkster-kernels/rocm/build_hip.rs), and adds `benches/rocm/**` (which serves as the regression suite for native WMMA).
-- **PR `#15` (`xpu-tier1-kernels-2332`)**: Rebased onto `c68b2a6`; **lands before PR `#17`** so `conv_layout` kernels are on `main` first.
-- **PR `#17` (`xpu-tier23-2332`)**: **Rebases onto `main` after PR `#15` merges, and lands** (with `stream_supports_xmx16` 128-GRF fallbacks and `<= 48 KiB` SLM guards) before `KernelVtable` is extended.
+PR `#14` (ROCm single-op parity suite, `benches/rocm`) and PR `#15` (Intel XPU conv and layout kernels) are on `main` at the baseline commit. Four open pull requests land before the files they share with this roadmap are edited:
+- **PR `#6` (`vulkan-kernels-2332`)**: **lands** after addressing its three HAL/TDR audit items and before `KernelVtable` gains new fields.
+- **PR `#12` (`metal-tier23-2332`)**: **lands** after auditing `fastMathEnabled = YES` integer bit-pattern NaN/Inf checks and `alignas(16)` threadgroup casts, and before `KernelVtable` gains new fields.
+- **PR `#17` (`xpu-tier23-2332`)**: **lands** (with `stream_supports_xmx16` 128-GRF fallbacks and `<= 48 KiB` SLM guards) before `KernelVtable` is extended.
+- **PR `#18` (`cuda-deterministic-gemm-2363`)**: makes `cuBLASLt` plan selection deterministic by default in `dk_cuda_init_device` ([crates/dinkster-hal/cuda/hal.cu](../crates/dinkster-hal/cuda/hal.cu)); **lands** before the ledger pinned-quota check, the Linux `cuBLASLt` `dlopen` switch, or the Pascal allocator fallback edit that file, and before any CUDA parity gate below is measured (a parity gate needs the same kernel on every run).
 
-### Model Family Audit on `main` (`c68b2a6`)
-Model implementations in [crates/dinkster-models/src/](../crates/dinkster-models/src/) divide into two categories based on committed parity receipts under [benches/results/](../benches/results/):
+### Model Family Audit on `main`
+Model implementations in [crates/dinkster-models/src/](../crates/dinkster-models/src/) divide into two categories based on committed parity receipts under [benches/results/](../benches/results/). The receipts in the first category were measured on CUDA; `SD1.5`, `SDXL`, `Z-Image`, `Flux`, `Wan`, and `Qwen3-4B` (`GGUF Q8_0`) also have ROCm and Intel XPU receipts in [benches/results/rocm/parity_and_perf.json](../benches/results/rocm/parity_and_perf.json) and [benches/results/xpu/parity_and_perf.json](../benches/results/xpu/parity_and_perf.json).
 
 1. **Parity-Checked on Real Checkpoints (Committed JSON Receipts in `benches/results/`)**:
    - **SD1.5 & SDXL UNet + AutoencoderKL + AnimateDiff** ([crates/dinkster-models/src/unet.rs](../crates/dinkster-models/src/unet.rs), [crates/dinkster-models/src/autoencoder_kl.rs](../crates/dinkster-models/src/autoencoder_kl.rs)): [v5_parity_report.json](../benches/results/v5_unet_dit/v5_parity_report.json), [1b_sd15_per_lane_locon.json](../benches/results/v6_unified_stage1/1b_sd15_per_lane_locon.json), [2_composite_window_plan_suite.json](../benches/results/v6_unified_stage1/2_composite_window_plan_suite.json).
@@ -53,14 +52,30 @@ Model implementations in [crates/dinkster-models/src/](../crates/dinkster-models
    - **MiniMax-H3 Audio-Video DiT & Video/Audio VAEs** ([crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs), [crates/dinkster-models/src/minimax_video_vae.rs](../crates/dinkster-models/src/minimax_video_vae.rs), [crates/dinkster-models/src/minimax_audio_vae.rs](../crates/dinkster-models/src/minimax_audio_vae.rs)): `benches/results/matrix_v2..v4/*`, [v15_summary.json](../benches/results/v15_production_unification/v15_summary.json).
    - **LTX-2.5 22B Audio-Video DiT, Video/Audio VAE, and Vocoder** ([crates/dinkster-models/src/ltx2.rs](../crates/dinkster-models/src/ltx2.rs), [crates/dinkster-models/src/ltx_media.rs](../crates/dinkster-models/src/ltx_media.rs)): `benches/results/matrix_v3..v4/ltx2_*`, [v15_summary.json](../benches/results/v15_production_unification/v15_summary.json).
 
-2. **Ported in Rust on `main` (Compiled & Unit-Tested; No Committed Real-Checkpoint Parity JSON Yet)**:
+2. **Ported in Rust on `main` (Compiles; Never Run Against a Reference)**: the files below contain no `#[test]` functions and have no committed parity receipt, so each family here needs a real-checkpoint parity run before other work builds on it.
    - **SD3.5 & HiDream-I1** ([crates/dinkster-models/src/sd3_hidream.rs](../crates/dinkster-models/src/sd3_hidream.rs)).
-   - **Stable Cascade, AuraFlow, Sana, PixArt, HunyuanDiT, Kandinsky, Playground** ([crates/dinkster-models/src/image_backbones_ext.rs](../crates/dinkster-models/src/image_backbones_ext.rs)), plus **GLIGEN & PhotoMaker** ([crates/dinkster-models/src/unet_control_ext.rs](../crates/dinkster-models/src/unet_control_ext.rs)).
+   - **Stable Cascade, AuraFlow, Sana, GLIGEN, and PhotoMaker** ([crates/dinkster-models/src/image_backbones_ext.rs](../crates/dinkster-models/src/image_backbones_ext.rs)). *(Note: `PixArt`, `HunyuanDiT`, `Kandinsky`, and `Playground` are not ported in `dinkster-runtime`.)*
    - **HunyuanVideo (+ FramePack), Cosmos, Mochi-1, CogVideoX, Wan-Move/Sound** ([crates/dinkster-models/src/video_backbones_ext.rs](../crates/dinkster-models/src/video_backbones_ext.rs), [crates/dinkster-models/src/video_vae_ext.rs](../crates/dinkster-models/src/video_vae_ext.rs), [crates/dinkster-models/src/wan_ext.rs](../crates/dinkster-models/src/wan_ext.rs)).
    - **AudioOobleckVae, MusicDcaeVocoder, StableAudioOpen, ACE-Step v1, ACE-Step v1.5** ([crates/dinkster-models/src/audio_music.rs](../crates/dinkster-models/src/audio_music.rs)). *(Note: `MMAudio` is not ported in `dinkster-runtime`.)*
    - **TRELLIS, Hunyuan3D-2.1, TripoSplat** ([crates/dinkster-models/src/three_d.rs](../crates/dinkster-models/src/three_d.rs)).
    - **DepthAnything, SAM3, MoGe, RT-DETR, BiRefNet** ([crates/dinkster-models/src/vision_preprocessors.rs](../crates/dinkster-models/src/vision_preprocessors.rs)) and **SigLIP / DINOv2** ([crates/dinkster-models/src/vision_encoders.rs](../crates/dinkster-models/src/vision_encoders.rs)).
    - **ESRGAN, SwinIR, HAT, SeedVR2** ([crates/dinkster-models/src/upscale.rs](../crates/dinkster-models/src/upscale.rs)) and **TAESD / TAEF1 / TAEHV** ([crates/dinkster-models/src/tae.rs](../crates/dinkster-models/src/tae.rs)).
+
+---
+
+## Order of Work
+
+Each step starts after the step before it has passed its acceptance gate. The sections below follow the layout of the code, not this order.
+
+1. Land the four prerequisite pull requests (`#6`, `#12`, `#17`, `#18`).
+2. Cross-process shared memory ledger, reclaim handshake, and disk-backed host-RAM eviction, then idle GPU-worker recycling in `Kosinkadink/dinkster`.
+3. CUDA PyTorch fallback streamer.
+4. AMD RDNA4 native WMMA kernels on the `RX 9070 XT`.
+5. ROCm follow-up for the PyTorch fallback streamer.
+6. Cross-generation CUDA packaging and kernels, one architecture at a time as its test card or RunPod instance is available.
+7. CPU backend.
+8. Declarative block-graph builder, then the newly added upstream models (the `Ideogram 4 / 4.6` dogfood gate needs the builder; `Direct3D-V3` and `BiRefNet-v2` do not).
+9. Windows CUDA build caching and cold-compile sharding.
 
 ---
 
@@ -154,7 +169,7 @@ Model implementations in [crates/dinkster-models/src/](../crates/dinkster-models
    - To prevent a background/Rust reclaim thread from mutating `dinkster_inference.model_management.current_loaded_models` while a Python execution thread is inside `load_models_gpu()` or mid-forward, `python/dinkster_runtime/patcher.py` wraps `load_models_gpu`, `free_memory`, `cleanup_models_gc`, active streamer steps, and `DkExternalReclaimFn` with a process-wide **`_MODEL_MGMT_RLOCK = threading.RLock()`**:
      - `DkExternalReclaimFn` calls `_MODEL_MGMT_RLOCK.acquire(blocking=True, timeout=0.05)`. If another thread holds the lock inside `load_models_gpu()`, the reclaimer returns `0` immediately rather than racing or deadlocking.
      - Inside the lock, the Python reclaimer:
-       1. Offloads only `LoadedModel` entries where `currently_used == False` and `in_flight == 0`.
+       1. Offloads only `LoadedModel` entries where `currently_used == False` and `in_flight == 0`. `LoadedModel` has no `in_flight` field today, and it defines `__eq__` without `__hash__`, so it cannot key a dictionary: `python/dinkster_runtime/patcher.py` keeps the counter as an attribute on the model's root `torch.nn.Module` (`loaded.model.model`), increments it in a forward pre-hook on that module, and decrements it in a forward hook registered with `always_call=True` so an exception in the forward still decrements. Both hooks are installed by `streamer_attach_fn` when the model loads, and both updates happen under `_MODEL_MGMT_RLOCK`.
        2. Calls `torch.cuda.empty_cache()` (and `torch.xpu.empty_cache()` / `torch.mps.empty_cache()` when present).
        3. If `trim_pinned != 0` or `sys.platform == "win32"`, calls `getattr(torch._C, "_host_emptyCache", lambda: None)()`.
        4. If `need_ram_bytes > 0`, calls `gc.collect()`.
@@ -186,48 +201,54 @@ Model implementations in [crates/dinkster-models/src/](../crates/dinkster-models
 
 `BackendKind::Cpu` already exists at [crates/dinkster-hal/src/lib.rs](../crates/dinkster-hal/src/lib.rs#L52), `BackendKind::from_name` already accepts `"cpu" | "stub"` at [crates/dinkster-hal/src/traits.rs](../crates/dinkster-hal/src/traits.rs#L32), and `BackendRegistry::resolve_default_kind()` already falls back to `BackendKind::Cpu` at [crates/dinkster-hal/src/traits.rs](../crates/dinkster-hal/src/traits.rs#L277-L290).
 
-1. **UMA `CPU_HAL_VTABLE` Semantics ([crates/dinkster-hal/src/vtable.rs](../crates/dinkster-hal/src/vtable.rs))**:
-   - Implement real 64-byte-aligned heap allocations (`std::alloc::Layout::from_size_align(bytes, 64)`) in `CPU_HAL_VTABLE` (`dk_vmm_alloc`, `dk_vmm_free`, `dk_host_alloc_pinned`, `dk_memcpy_*`, `dk_memset_async`, in-order stream mutexes, and sequence-counter `GpuEvent`s).
+1. **UMA CPU HAL Table Semantics (`CPU_STUB_HAL_VTABLE` in [crates/dinkster-hal/src/vtable.rs](../crates/dinkster-hal/src/vtable.rs))**:
+   - Replace the `cpu_stubs` functions behind `CPU_STUB_HAL_VTABLE` with real 64-byte-aligned heap allocations (`std::alloc::Layout::from_size_align(bytes, 64)`): `dk_vmm_alloc`, `dk_vmm_free`, `dk_host_alloc_pinned`, `dk_memcpy_*`, `dk_memset_async`, in-order stream mutexes, and sequence-counter `GpuEvent`s. Rename the table once it no longer holds stubs.
    - Report `is_unified_memory: true`, `is_wddm: false`, `supports_vmm: false`, `supports_command_graph: false` so `BlockStreamer` keeps weights in a single 64-byte-aligned host allocation (`0` duplicate mirrors).
    - Size a dedicated `rayon::ThreadPool` to physical CPU cores (overridable via `DK_CPU_THREADS`).
-2. **Open Dependency Decision (Awaiting Approval Before Editing `Cargo.toml`)**:
-   - **Option 1 (Recommended)**: `gemm` (`0.18`/`0.19`, pure Rust, MIT) for `f32`/`f16`/`bf16` AVX2/AVX-512/NEON tiled GEMM + 20-line `#[cfg(target_os = "macos")]` FFI to `Accelerate.framework` `cblas_sgemm` (Apple AMX).
-   - **Option 2**: `matrixmultiply` (`0.3`, pure Rust, tiny ~150 KiB footprint, `f32`/`f64` only; requires caller `BF16/FP16 -> FP32` tile conversion and runs ~20-35% slower on large matrices).
-3. **Initial Model Scope & Exact `KernelVtable` Entries (`48` of `178` Function Pointers)**:
+2. **GEMM Dependency: `gemm` (Approved by the Repository Owner)**:
+   - `gemm` (`0.19`, pure Rust, MIT) provides `f32` and `f16` AVX2/AVX-512/NEON tiled GEMM with `rayon` threading, plus a 20-line `#[cfg(target_os = "macos")]` FFI to `Accelerate.framework` `cblas_sgemm` (Apple AMX).
+   - `gemm` has no `bf16` element type (its typed kernels are `f16`, `f32`, `f64`, `c32`, `c64`), so `BF16` operands are widened to `FP32` per tile before the call and narrowed after it.
+   - `matrixmultiply` (`f32`/`f64` only) was the alternative and is not used.
+3. **Initial Model Scope & `KernelVtable` Entry Set (Derived by Trace)**:
    - Target model families for initial CPU bring-up: **(1) `SD1.5` & `SDXL` full prompt-to-pixels** (`ClipTextEngine` + `ConvUNetEngine` + `AutoencoderKLEngine`), **(2) `Flux.1` / `Flux.2-klein`** (`T5EncoderEngine` + `FluxEngine`, also powering hybrid CPU-T5 + `< 8 GiB` GPU DiT placement), and **(3) `Qwen3` LLM** (`BF16`, `FP8`, `GGUF`).
-   - Exact `KernelVtable` entries to implement in `crates/dinkster-kernels/src/cpu/` (alongside `CPU_HAL_VTABLE.dk_gemm_float`):
+   - **Trace first**: `KernelVtable` has `186` function pointers and `CPU_STUB_KERNEL_VTABLE` stubs all of them. Before any CPU kernel is written, run each target model family above once on CUDA with call recording switched on in the dispatch wrappers of [crates/dinkster-kernels/src/lib.rs](../crates/dinkster-kernels/src/lib.rs) (each wrapper forwards to `active_kernel_vtable()`), and commit the recorded entry names beside the gate receipt. The CPU backend implements exactly the recorded set; every other entry keeps its stub.
+   - **Provisional starting set** in `crates/dinkster-kernels/src/cpu/` (`48` entries chosen by reading the engines, alongside the HAL table's `gemm_float`; the trace replaces this list):
      - *Casts, Transpose & Copy (`9`)*: `dk_cast_f32_to_bf16`, `dk_cast_bf16_to_f32`, `dk_cast_f32_to_f16`, `dk_cast_f16_to_f32`, `dk_cast_f16_to_bf16`, `dk_transpose_to_bf16`, `dk_transpose_to_f32`, `dk_copy_2d_strided_bf16`, `dk_zero_masked_tail_bf16`.
      - *Pointwise & Activations (`11`)*: `dk_add_inplace_f32`, `dk_add_inplace_bf16`, `dk_add_inplace_f16`, `dk_scaled_add_bf16`, `dk_scale_bf16`, `dk_silu_bf16`, `dk_gelu_tanh_bf16`, `dk_quick_gelu_bf16`, `dk_geglu_bf16`, `dk_swiglu_bf16`, `dk_flux_mlp_act_strided_bf16`.
-     - *Norms, Modulation, Embeddings & RoPE (`12`)*: `dk_rms_norm_bf16`, `dk_rms_modulate_bf16`, `dk_layernorm_adaln_bf16`, `dk_gated_residual_adaln_bf16`, `dk_uniform_gated_residual_bf16`, `dk_gated_residual_segmented_bf16`, `dk_groupnorm_silu_nhwc_bf16`, `dk_rms_rope_2x2_strided_bf16`, `dk_fused_qk_rms_rope_2x2_inplace_bf16`, `dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16`, `dk_embed_lookup_bf16`, `dk_t5_rel_pos_bias_f32`.
+     - *Norms, Modulation, Embeddings & RoPE (`12`)*: `dk_rms_norm_bf16`, `dk_rms_modulate_bf16`, `dk_layernorm_adaln_bf16`, `dk_gated_residual_adaln_bf16`, `dk_uniform_gated_residual_bf16`, `dk_gated_residual_segmented_bf16`, `dk_groupnorm_silu_nhwc_bf16`, `dk_rms_rope_2x2_strided_bf16`, `dk_fused_qk_rms_rope_2x2_inplace_bf16`, `dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16`, `dk_llm_embed_gather_bf16`, `dk_t5_rel_pos_bias_f32`.
      - *Cache-Tiled Online-Softmax Attention (`4`)*: `dk_flash_attn_bf16`, `dk_masked_biased_sdpa_bf16`, `dk_softmax_rows_bf16`, `dk_set_attention_workspace` (no-op `0`).
      - *Conv2D / VAE / Patchify (`6`)*: `dk_nchw_to_nhwc_bf16`, `dk_nhwc_bf16_to_nchw`, `dk_im2col_2d_slice_nhwc_bf16`, `dk_upsample2x_nearest_nhwc_bf16`, `dk_patchify_3d_to_bf16`, `dk_unpatchify_3d_from_bf16` (`dk_implicit_gemm_conv2d_nhwc_bf16` stays `false`, automatically routing through `im2col + dk_gemm_float`).
      - *Quantized Dequant & `M=1` GEMVs (`6`)*: `dk_bf16_gemv_fused`, `dk_fp8_dequant_tile`, `dk_fp8_gemv_fused_bf16`, `dk_gguf_dequant_tile`, `dk_gguf_gemv_fused_bf16`, `dk_dequant_convrot_i8_to_f32`.
+   - **Known gaps in the starting set** (entries the gate engines reference directly that the list above omits; the trace decides which are on the executed path):
+     - *`Qwen3` ([crates/dinkster-models/src/llm.rs](../crates/dinkster-models/src/llm.rs))*: `dk_llm_embed_gather_fp8_bf16`, `dk_qk_rms_rope_decode_bf16`, `dk_qk_rms_rope_split_half_bf16`, `dk_kv_cache_write_prefill_bf16`, `dk_llm_sample_token_bf16`, `dk_gqa_decode_fallback_bf16`, `dk_fa2_splitkv_decode`, `dk_fa2_splitkv_scratch_bytes`, `dk_int8_gemv_convrot_fused`.
+     - *`SD1.5` & `SDXL` ([crates/dinkster-models/src/unet.rs](../crates/dinkster-models/src/unet.rs), [crates/dinkster-models/src/autoencoder_kl.rs](../crates/dinkster-models/src/autoencoder_kl.rs), [crates/dinkster-models/src/text_encoders.rs](../crates/dinkster-models/src/text_encoders.rs))*: `dk_add_emb_nhwc_bf16`, `dk_concat_last_dim_bf16`, `dk_avgpool2x_nhwc_bf16`, `dk_bias_add_residual_bf16`, `dk_geglu_split_bf16`, `dk_gelu_exact_bf16`, `dk_fa2_fwd`.
 4. **CPU Backend Acceptance Gate**:
    - On Linux x86-64 (`AVX2+FMA`, `DK_BACKEND=cpu`) and macOS arm64 (`DK_BACKEND=cpu`): run `SD1.5` 512x512 prompt-to-pixels (CLIP-L + 4 Euler steps + VAE decode) and `Qwen3-0.6B` (`BF16` & `GGUF Q4_K_M`, 16 tokens). Assert single-step `cosine_sim >= 0.9999` vs FP32 reference, peak RSS delta `<= 1.25x` raw checkpoint size (`0` duplicate mirrors), `4096^3` `FP32` GEMM `>= 50%` physical-core FMA peak, and `Qwen3-0.6B Q4_K_M` decode `>= 25 tok/s` on a 16-core x86-64 or Apple M-series CPU.
 
 ### CUDA PyTorch Fallback Streamer (`DinksterPyTorchStreamer`), With Post-CUDA ROCm Follow-Up
 
 > [!NOTE]
-> **Intentional Scope**: `DinksterPyTorchStreamer` lands **CUDA (`DLDeviceType::kDLCUDA = 2`) first**, followed by a small (~30-line) **ROCm (`DLDeviceType::kDLROCM = 10`) follow-up** once CUDA is verified (because ROCm PyTorch exposes `hipStream_t` through `torch.cuda.current_stream()`, `dinkster-hal` ROCm already allocates real 64-bit `hipMemAddressReserve` VMM pointers and `hipEvent_t`s, and stock PyTorch supports `kDLROCM` in `torch.from_dlpack`). **Vulkan, Metal, and Intel XPU stay out of scope on purpose**: fallback PyTorch models on those backends run `dinkster-inference` unchanged, and their hardware acceleration comes from native `dinkster-runtime` Rust engines.
+> **Intentional Scope**: `DinksterPyTorchStreamer` lands **CUDA (`DLDeviceType::kDLCUDA = 2`) first**, followed by a **ROCm (`DLDeviceType::kDLROCM = 10`) follow-up** once CUDA is verified, with its own acceptance gate below (because ROCm PyTorch exposes `hipStream_t` through `torch.cuda.current_stream()`, `dinkster-hal` ROCm already allocates real 64-bit `hipMemAddressReserve` VMM pointers and `hipEvent_t`s, and stock PyTorch supports `kDLROCM` in `torch.from_dlpack`). **Vulkan, Metal, and Intel XPU stay out of scope on purpose**: fallback PyTorch models on those backends run `dinkster-inference` unchanged, and their hardware acceleration comes from native `dinkster-runtime` Rust engines.
 
 1. **Repository & File Boundaries (What Replaces `comfy-aimdo` vs. What Stays)**:
-   - In `Kosinkadink/dinkster-inference`, `dinkster_inference/memory_management.py:237` already defaults `aimdo_enabled = False`. When `Kosinkadink/dinkster` spawns workers (`packages/dinkster-workers/src/dinkster_workers/host.py:3535` `--aimdo-arm` and `isolated.py:141,745`), `dinkster-workers` passes `--aimdo-arm off` whenever `dinkster-runtime` memory governance is active.
-   - **What stays untouched in `dinkster-inference`**: `ModelPatcherDynamic` (`dinkster_inference/model_patcher.py:1784-2266`, containing all 43 `vbar` references), `cast_modules_with_vbar` / `resolve_cast_module_with_vbar` (`dinkster_inference/ops.py:135-390`), and `dinkster_inference/model_prefetch.py` remain untouched behind `aimdo_enabled == False` so upstream ComfyUI syncs do not conflict.
-   - **Exact changes in `Kosinkadink/dinkster-inference` (~45 lines across 4 files)**:
-     1. Guard top-level `import comfy_aimdo.*` in `dinkster_inference/model_management.py:36-38`, `dinkster_inference/ops.py:33-34`, `dinkster_inference/memory_management.py:7`, and `dinkster_inference/model_prefetch.py:9-11` with `try: ... except ImportError:` so `comfy-aimdo` does not need to be installed when `aimdo_enabled` is `False`.
-     2. Add `register_external_cuda_governor(get_free_fn, free_memory_fn, streamer_attach_fn)` in `dinkster_inference/model_management.py` (`get_free_memory` at `L1355`, `free_memory` at `L935`, and `LoadedModel.model_load` at `L811` on `device.type == "cuda"`, which covers both NVIDIA CUDA and post-CUDA AMD ROCm HIP builds of PyTorch).
+   - Symbols in `Kosinkadink/dinkster-inference` and `Kosinkadink/dinkster` are named without line numbers, because both repositories change daily (dinkster-inference syncs with upstream ComfyUI) and a line number is stale within a day.
+   - In `Kosinkadink/dinkster-inference`, `aimdo_enabled` in `dinkster_inference/memory_management.py` already defaults to `False`. When `Kosinkadink/dinkster` spawns workers (the `--aimdo-arm` argument in `packages/dinkster-workers/src/dinkster_workers/host.py` and the `aimdo_arm` parameter in `isolated.py`), `dinkster-workers` passes `--aimdo-arm off` whenever `dinkster-runtime` memory governance is active.
+   - **`comfy-aimdo` stays installed and switched off; it is not made optional.** Five modules import `comfy_aimdo` at top level (`model_management.py`, `ops.py`, `memory_management.py`, `model_prefetch.py`, `pinned_memory.py`), and it is called outside any `aimdo_enabled` check in `memory_management.py` (`write_tensor_file_slice`, `read_tensor_file_slice_into`), `pinned_memory.py` (`pin_memory`), and `model_management.py` (`reset_cast_buffers`).
+   - **What stays untouched in `dinkster-inference`**: `ModelPatcherDynamic` (`dinkster_inference/model_patcher.py`), `cast_modules_with_vbar` / `resolve_cast_module_with_vbar` (`dinkster_inference/ops.py`), and `dinkster_inference/model_prefetch.py` remain untouched behind `aimdo_enabled == False` so upstream ComfyUI syncs do not conflict.
+   - **The one change in `Kosinkadink/dinkster-inference`**: add `register_external_cuda_governor(get_free_fn, free_memory_fn, streamer_attach_fn)` in `dinkster_inference/model_management.py`, consulted by `get_free_memory`, `free_memory`, and `LoadedModel.model_load` when `device.type == "cuda"` (which covers both NVIDIA CUDA and AMD ROCm HIP builds of PyTorch).
    - **Exact changes in `Kosinkadink/dinkster-runtime`**:
      - `crates/dinkster-ffi/src/dlpack.rs` (`kDLCPU = 1, kDLCUDA = 2`, plus `kDLROCM = 10` enabled in the post-CUDA ROCm follow-up when `backend.kind() == BackendKind::Rocm`) + ring streamer FFI in `crates/dinkster-ffi/src/lib.rs`, and `python/dinkster_runtime/pytorch_streamer.py`.
 2. **Stem/Head Residency vs. Repeated Block Partitioning**:
    - **Group `0` (`AlwaysResidentStemHead`)**: All parameters and buffers outside repeated `nn.ModuleList` containers (`patch_embed` / `x_embedder`, `time_embed` / `t_embedder`, `y_embedder`, positional/RoPE buffers, `norm_out`, `final_layer`) plus any submodule `< 4 MiB` are packed into Group `0` and kept **permanently resident in VMM** while the model is loaded on GPU (only `nn.Embedding` tables `>= 256 MiB` under `< 4 GiB` budgets split into their own streamable group).
    - **Groups `1..num_groups`**: Repeated block modules (`blocks.*`, `double_blocks.*`, `single_blocks.*`, `layers.*`, `transformer_blocks.*`, `input_blocks.*`, `middle_block`, `output_blocks.*`), packing each group's clean tensors at 256-byte-aligned sub-offsets in one `PinnedHostBuffer` (with `O(1)`-verified `EvictedToDisk` backing).
+   - **Nested matches belong to the outermost module**: when a matching module sits inside another matching module (SDXL `input_blocks.4` contains `transformer_blocks.0`), only the outermost one forms a group and carries the forward hooks; everything beneath it is packed into that group. Groups therefore never nest, and a forward that runs blocks one after another holds at most one group in use at a time.
    - Groups `0..num_resident` that fit in `free_hardware_vram_bytes() - ring_bytes - activation_headroom` live in permanent `VmmAllocation`s; only overflow groups `num_resident..num_groups` stream through the 3-slot VMM ring.
 3. **`ModelPatcher`, Static & Step-Varying LoRAs, `ops.py`, and `gguf_ops.py` Integration**:
    - **Clean Host Pack + Static-Fast / Dynamic-Safe GPU Patch Application**:
      - Packed `PinnedHostBuffer` groups store **clean, unpatched checkpoint weights** (including raw FP8 `QuantizedTensor._qdata` + scale or raw `uint8` GGUF superblocks). Patches are **never** baked into the host pack.
-     - **Common Case (Static LoRAs -- `patches_uuid` constant across steps)**: For permanently resident groups `0..num_resident`, patched weights are computed once on GPU when `patches_uuid` first binds and cached directly in VMM (`0` per-step LoRA overhead); for streamed ring groups `num_resident..num_groups`, `acquire_group(g, py_stream)` binds `torch.from_dlpack` views and attaches `LowVramPatch(key, patcher.patches)` (`dinkster_inference/model_patcher.py:296-334`) to `module.weight_function` / `bias_function` so `ops.cast_bias_weight` (`dinkster_inference/ops.py:392-497`) applies the LoRA on GPU without any CPU->GPU `.to()` copy.
+     - **Common Case (Static LoRAs -- `patches_uuid` constant across steps)**: For permanently resident groups `0..num_resident`, patched weights are computed once on GPU when `patches_uuid` first binds and cached directly in VMM (`0` per-step LoRA overhead); for streamed ring groups `num_resident..num_groups`, `acquire_group(g, py_stream)` binds `torch.from_dlpack` views and attaches `LowVramPatch(key, patcher.patches)` (`LowVramPatch` in `dinkster_inference/model_patcher.py`) to `module.weight_function` / `bias_function` so `cast_bias_weight` (`dinkster_inference/ops.py`) applies the LoRA on GPU without any CPU->GPU `.to()` copy.
      - **Step-Varying / Scheduled LoRAs (Growing in Dinkster Workflows)**: When `patches_uuid` or per-step hook strength changes between steps, streamed blocks automatically pick up the updated strength in `LowVramPatch` with **zero** weight repacking or host re-upload, and resident blocks with scheduled keys either evaluate `LowVramPatch` from clean resident base weights or refresh from the clean host mirror on `patches_uuid` change.
-     - **GGUF (`dinkster_inference/gguf_ops.py:56-106`)**: Raw `uint8` GGUF superblock bytes pack directly into the block group (`2-4x` less PCIe traffic). On `acquire_group`, the `from_dlpack` GPU `uint8` view is wrapped in the lightweight `EncodedGGUFTensor` metadata wrapper (`dinkster_inference/gguf.py`); `GGUFLayer._gguf_weight` (`gguf_ops.py:59-65`) sees `tensor.device == device` (no-op `.to()`), calls `decode_gguf_tensor(tensor, dtype=dtype)` on GPU (`L61`), and runs `self.weight_function` (`LowVramPatch`, `L64-65`)!
+     - **GGUF (`GGUFLayer` in `dinkster_inference/gguf_ops.py`)**: Raw `uint8` GGUF superblock bytes pack directly into the block group (`2-4x` less PCIe traffic). On `acquire_group`, the `from_dlpack` GPU `uint8` view is wrapped as a `GGUFWeightTensor` (the `torch.Tensor` subclass in `dinkster_inference/gguf.py` that `is_encoded_gguf_tensor` recognises, carrying `ggml_type` and `tensor_shape`); `GGUFLayer._gguf_weight` then sees a tensor already on `device` (its `.to()` moves no bytes), calls `decode_gguf_tensor(tensor, dtype=dtype)` on GPU, and runs the active `weight_function` entries (`LowVramPatch`).
 4. **Dynamic-Slot 3-Buffer VMM Ring & Non-Sequential Execution (`SLG`, Step Caches, UNet Skips, Recurrent Blocks)**:
    - Each slot `s in 0..3` tracks:
      ```rust
@@ -246,7 +267,7 @@ Model implementations in [crates/dinkster-models/src/](../crates/dinkster-models
    - **`prefetch_group(g)` Dedup & Victim Selection Rule**:
      1. If `g < num_resident` or `g >= num_groups`, return immediately.
      2. **If any slot `s` already has `loaded_group == Some(g)` in `{Prefetching, InUse, Released}`, return immediately (`0` duplicate DMA -- prevents `g + 2` from being prefetched twice!)**.
-     3. Otherwise select an `Empty` slot, or the least-recently-used `Released` slot (if none, an unconsumed `Prefetching` slot furthest ahead in predicted order after ordering `dma_stream`; never an `InUse` slot). If `compute_armed`, enqueue `compute_done.wait_on(dma_stream)` (GPU-side wait, zero CPU blocking); enqueue `dk_memcpy_h2d_async`; record `dma_done` on `dma_stream`; set `loaded_group = Some(g)`, `state = SlotState::Prefetching`, `dma_armed = true`.
+     3. Otherwise select an `Empty` slot, or the least-recently-used `Released` slot (if none, an unconsumed `Prefetching` slot furthest ahead in predicted order after ordering `dma_stream`; never an `InUse` slot). **If all three slots are `InUse`** (a block whose forward calls two other streamed blocks before it returns), a lookahead `prefetch_group` call returns without loading, and `acquire_group` for a group that is in no slot allocates a temporary `VmmAllocation` for that group alone, copies it synchronously, frees it in the matching `release_group` after `compute_done` is recorded, and increments a `ring_overflow_acquires` counter. If that allocation fails, `acquire_group` returns an error that Python raises; it never waits on an `InUse` slot. If `compute_armed`, enqueue `compute_done.wait_on(dma_stream)` (GPU-side wait, zero CPU blocking); enqueue `dk_memcpy_h2d_async`; record `dma_done` on `dma_stream`; set `loaded_group = Some(g)`, `state = SlotState::Prefetching`, `dma_armed = true`.
    - **Observed-Trace Lookahead (`exec_trace: Vec<usize>`)**:
      - Pass 0 records the actual runtime sequence of `acquire_group(g)` calls (`exec_trace`, covering UNet `input_blocks -> middle_block -> output_blocks` skip order and blocks called twice in one forward).
      - `acquire_group(g, py_stream)`:
@@ -259,11 +280,19 @@ Model implementations in [crates/dinkster-models/src/](../crates/dinkster-models
      - Python's `_capsule_destructor` checks `PyCapsule_GetName(cap) == b"dltensor"` before freeing unconsumed metadata; `DLManagedTensor.deleter` frees only `Box<DlPackTensorBox>` (`shape`/`strides`), never `RingSlot.vmm`.
      - If `num_resident < num_groups` and `torch.cuda.is_current_stream_capturing()`, raise/disable PyTorch `CUDAGraph` capture for that streamed fallback model.
 5. **Acceptance Gate (`Shared Ledger + DinksterPyTorchStreamer`)**:
-   - Load a real multi-GB checkpoint through `dinkster_inference.sd.load_checkpoint_guess_config` -> `ModelPatcher` with an attached `.safetensors` LoRA (`load_lora_for_models`) whose `strength_model` changes mid-trajectory (`1.0` on steps `0..1`, `0.5` on steps `2..3`), under a VRAM budget forcing `<= 40%` resident blocks + `>= 60%` streamed blocks, **interleaved on the same CUDA GPU** with a Rust `FluxEngine` / `ConvUNetEngine` step in a second worker process attached to `DK_MEMORY_LEDGER_SHM` (plus a `SIGKILL` worker crash-recovery subtest):
+   - The checkpoint is a model with no Rust engine in `dinkster-models`, so the test exercises the path users hit. `Ideogram 4` qualifies: it is in `dinkster-inference` (`dinkster_inference/ldm/ideogram4`) and not in `dinkster-runtime`. If no published LoRA exists for the chosen model, generate a rank-8 LoRA with random weights for its attention projections; parity against the full-VRAM run does not depend on the LoRA being meaningful.
+   - Load that real multi-GB checkpoint through the `dinkster_inference.sd` loader its format needs -> `ModelPatcher` with an attached `.safetensors` LoRA (`load_lora_for_models`) whose `strength_model` changes mid-trajectory (`1.0` on steps `0..1`, `0.5` on steps `2..3`), under a VRAM budget forcing `<= 40%` resident blocks + `>= 60%` streamed blocks, **interleaved on the same CUDA GPU** with a Rust `FluxEngine` / `ConvUNetEngine` step in a second worker process attached to `DK_MEMORY_LEDGER_SHM` (plus a `SIGKILL` worker crash-recovery subtest):
      - Numerical parity vs. full-VRAM `dinkster-inference`: `cosine_sim >= 0.999999` (`max_abs_diff <= 1e-5`),
      - `0` bytes of `torch.cuda.memory_allocated()` growth across steps `1..4`,
      - Dead `SIGKILL` worker's ledger slot drops to `0` bytes within `<= 250 ms`,
-     - Peak hardware `NVML` / `D3DKMT` `Local.CurrentUsage <= vram_budget`, and `wddm_spill_bytes == 0`.
+     - Peak hardware `NVML` / `D3DKMT` `Local.CurrentUsage <= vram_budget`, and `wddm_spill_bytes == 0`,
+     - `ring_overflow_acquires == 0` (the tested model runs its blocks one after another).
+6. **ROCm Follow-Up Acceptance Gate (`AMD Radeon RX 9070 XT` on `LesserRipperPC`, ROCm build of PyTorch)**:
+   - Run the same test as the CUDA gate above, with `DLDeviceType::kDLROCM`, the same checkpoint and LoRA schedule, and the Rust engine step in the second worker process on `BackendKind::Rocm`:
+     - Numerical parity vs. full-VRAM `dinkster-inference` on the same card: `cosine_sim >= 0.999999` (`max_abs_diff <= 1e-5`),
+     - `0` bytes of `torch.cuda.memory_allocated()` growth across steps `1..4`,
+     - Dead `SIGKILL` worker's ledger slot drops to `0` bytes within `<= 250 ms`,
+     - Peak device memory reported by the ROCm HAL `<= vram_budget`, and `ring_overflow_acquires == 0`.
 
 ---
 
@@ -275,7 +304,7 @@ Model implementations in [crates/dinkster-models/src/](../crates/dinkster-models
 ### Binary Packaging Choices (`CUDA 13.2` + `CUDA 12.9` Split & Linux `dlopen` `cuBLASLt`)
 
 1. **Separate `cu129` Build for Pascal (`sm_61`) & Volta (`sm_70`) (Chosen Over Embedded `cuModuleLoadData`)**:
-   - `nvcc` 13.x removed `sm_61` and `sm_70` codegen, and NVIDIA R580+ (CUDA 13) drivers dropped Pascal/Volta hardware support (Pascal users run R535-R575 drivers, where CUDA 13 `cudart_static` cannot initialize). Furthermore, all `227` CUDA `__global__` kernels launch via `<<<>>>`.
+   - `nvcc` 13.x removed `sm_61` and `sm_70` codegen. Driver branch R580 is the last branch that supports Pascal and Volta, and a CUDA 13 binary needs driver R580 or newer, so a CUDA 13 build could reach those cards on that one branch only; on R525-R575 drivers CUDA 13 `cudart_static` cannot initialize. Furthermore, all `227` CUDA `__global__` kernels launch via `<<<>>>`, so loading Pascal code through `cuModuleLoadData` would mean rewriting every launch site.
    - Therefore:
      - Primary **`cu132` binary/wheel** (`nvcc >= 13.0`) compiles `sm_75, sm_80, sm_86, sm_89, sm_90` (`sm_90a` for `Sm90Plus`), `sm_100f` (`sm_100a` for datacenter Blackwell TUs), `sm_120f`/`sm_120a` + PTX `compute_120` using existing `TuFatbinScope` variants (`FullAmperePlus` renamed/widened to `FullTuringPlus` once `sm_75` guards land, `HostOnly`, `Sm90Plus`, `Sm120BlockScaledOnly` in [crates/dinkster-kernels/build.rs](../crates/dinkster-kernels/build.rs#L539-L563)).
      - Legacy **`cu129` binary/wheel** (`nvcc 12.9`) compiles `sm_61, sm_70, sm_75, sm_80, sm_86, sm_89` against CUDA 12.9 `cudart_static` (`Driver >= 525`) with zero changes to `<<<>>>` launch sites.
@@ -286,7 +315,7 @@ Model implementations in [crates/dinkster-models/src/](../crates/dinkster-models
 
 ### Inventory of Existing vs. New CUDA Work & Kernel Counts for Turing/Pascal
 
-Across `32` `.cu` translation units in [crates/dinkster-kernels/cuda/](../crates/dinkster-kernels/cuda/), there are **`227` `__global__` kernel definitions** (`16` files reference `cp.async` / `cp_async`: `7` headers + `9` `.cu` files):
+Across `32` `.cu` translation units in [crates/dinkster-kernels/cuda/](../crates/dinkster-kernels/cuda/), there are **`227` `__global__` kernel definitions** (`16` files reference `cp.async` / `cp_async`: `8` headers + `8` `.cu` files):
 
 1. **Ada `40-Series` / `L40S` (`sm_89`)**:
    - **`[Already present]`**: `mma_sync_m16n16k32_row_col_f8f8f16` (`.f16`-accumulated FP8 MMA) in [crates/dinkster-kernels/cuda/ck/sage_attention/mma.cuh](../crates/dinkster-kernels/cuda/ck/sage_attention/mma.cuh#L669-L709) and `cuDNN` SDPA frontend in [crates/dinkster-kernels/cuda/cudnn_sdpa.cu](../crates/dinkster-kernels/cuda/cudnn_sdpa.cu).
@@ -363,7 +392,7 @@ Allows Python node packs (`python/dinkster_runtime/block_graph.py`) to declare t
 
 ## Newly Added ComfyUI Models (December 2026) and Third-Party-to-First-Party Promotion
 
-Recent `Comfy-Org/ComfyUI` additions (`Dec 5 - Dec 10, 2026`, landing after `dinkster-inference`'s `2026-12-03` sync `#320`) provide both immediate first-party model targets and a live dogfood target for third-party Python `BlockGraphBuilder` model authoring:
+Recent `Comfy-Org/ComfyUI` additions (`Dec 5 - Dec 10, 2026`) provide both immediate first-party model targets and a live dogfood target for third-party Python `BlockGraphBuilder` model authoring. `Kosinkadink/dinkster-inference` `main` already carries them as PyTorch models (`dinkster_inference/ldm/ideogram4`, `direct3d_v3`, and `yue2`, from its sync through upstream `459abce5`, `#369`), so they run through the PyTorch fallback path before any Rust port exists, and the same code is the parity reference for each port below:
 
 1. **`Ideogram 4 & Ideogram 4.6` (`ComfyUI#18322`, merged `2026-12-09`) -- Third-Party `BlockGraphBuilder` Dogfood -> First-Party Engine**:
    - **Architecture**: Single-stream NextDiT/Lumina2-style transformer consuming 13 concatenated `Qwen3-VL` hidden layers (`53248 -> hidden_size`), packing `[text, references, image]` tokens (with Ideogram 4.6 VAE-latent reference image tokens) under a block-diagonal segment `attn_mask`, 3D split-half MRoPE (`IMAGE_POSITION_OFFSET = 65536`), `attention_norm1/2` + `ffn_norm1/2` RMSNorms, `SwiGLU` FFN, and `AdaLN(4)` (`1 + scale`, `tanh(gate)`).
@@ -380,13 +409,18 @@ Recent `Comfy-Org/ComfyUI` additions (`Dec 5 - Dec 10, 2026`, landing after `din
    - **`VSA2` Sparse Attention (`ComfyUI#18281`, `comfy-kitchen#387/#397`, `2026-12-09`) & `Spark-Attn` (`ComfyUI#17988/#18308`, `2026-12-09`)**: Expose `Vsa2` alongside `Spark` in `AttentionPrecisionPolicy` across CUDA and ROCm.
    - **`MiniMax-H3` Reference-Only Sparsification & MLP Token Chunking (`ComfyUI#18317` & `#18298`, `2026-12-09`)**: Add reference-token exactness masking for sparse attention and `MLP` sequence chunking in [crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs) to lower peak activation VRAM on long `Ref2VA` clips.
    - **`YuE2` Dynamic Layer-Count Detection (`ComfyUI#18125`, `2026-12-06`) & Remaining `comfy/ldm` Backlog Survey**: When porting `YuE2` (`audio_music.rs`), infer tower depth (`28` vs `38` layers) directly from checkpoint keys rather than hardcoding `28`.
+   - *Acceptance Gates*:
+     - `Vsa2`: attention output on captured `Q`/`K`/`V` inputs reaches `cosine_sim >= 0.9995` vs the upstream `comfy-kitchen` implementation, on one CUDA card and on the `RX 9070 XT` (ROCm), each named in the receipt.
+     - `MiniMax-H3` MLP chunking: a `Ref2VA` single step with chunking on reaches `cosine_sim >= 0.9999` vs the same step with chunking off, and its peak activation VRAM is lower than with chunking off.
+     - `MiniMax-H3` reference-only sparsification: single-step `cosine_sim >= 0.9995` vs upstream `ComfyUI#18317` on captured inputs.
+     - `YuE2` depth detection: a unit test on key sets for a `28`-layer and a `38`-layer checkpoint returns `28` and `38`.
 
 ---
 
 ## AMD RDNA4 (`gfx1201` Radeon AI PRO R9700 / RX 9070 XT) and RDNA3 (`gfx11`) Native Wave32 WMMA Kernels
 
 > [!IMPORTANT]
-> **Prerequisite & Attribution**: Start this work **after PR `#14` merges** onto `main`. Both the **Radeon AI PRO R9700 (32 GB)** and **Radeon RX 9070 XT (16 GB)** use **Navi 48 (`gfx1201`, RDNA4, wave32)**. Today, [crates/dinkster-kernels/rocm/include/dk_ptx.h](../crates/dinkster-kernels/rocm/include/dk_ptx.h#L97-L140) emulates `m16n8k32` 8-bit MMAs via 12 scalar warp shuffles + 128 scalar VALU multiply-adds (`dk_mma_m16n8k32_8bit`), and [crates/dinkster-hal/src/rocm/blaslt.rs](../crates/dinkster-hal/src/rocm/blaslt.rs#L152) runs unfused `hipBLASLt` `R_8I -> R_32I` + a separate dequant kernel (while PR `#14` disables `hipBLASLt` FP8 completely due to a ROCm 10.2 scalar-scale out-of-bounds read). Reference measurements from `Comfy-Org/comfy-kitchen` (`comfy_kitchen/backends/hip/ops/gemm_int8.hip:472-476`, Apache-2.0 -- preserve attribution if adapting any code) show `121 TOPS` on `gfx12` INT8 WMMA (`61 -> 121 TOPS` at `K = 16384` once 4 KiB L2-slice staggering is applied).
+> **Regression Suite & Attribution**: `main` carries the ROCm single-op parity suite ([benches/rocm](../benches/rocm), `62` tests against FP32 CPU references), which is the regression suite for this work. Both the **Radeon AI PRO R9700 (32 GB)** and **Radeon RX 9070 XT (16 GB)** use **Navi 48 (`gfx1201`, RDNA4, wave32)**. Today, [crates/dinkster-kernels/rocm/include/dk_ptx.h](../crates/dinkster-kernels/rocm/include/dk_ptx.h#L97-L140) emulates `m16n8k32` 8-bit MMAs via 12 scalar warp shuffles + 128 scalar VALU multiply-adds (`dk_mma_m16n8k32_8bit`), and [crates/dinkster-hal/src/rocm/blaslt.rs](../crates/dinkster-hal/src/rocm/blaslt.rs#L153) runs unfused `hipBLASLt` `R_8I -> R_32I` + a separate dequant kernel (ROCm `dk_gemm_fp8_bf16` returns `-1` and `supports_fp8_matrix` is `false`, because of a ROCm 10.2 `hipBLASLt` scalar-scale out-of-bounds read). The reference implementation is `Comfy-Org/comfy-kitchen` (`comfy_kitchen/backends/hip/ops/gemm_int8.hip`, Apache-2.0 -- preserve attribution if adapting any code). Its source comment records, on `gfx1200`, `61 TOPS` at `K = 16384` against `121 TOPS` at `K = 16640`, and staggers blocks by `256` bytes when `K` is a multiple of 4 KiB to remove that drop. Those figures are from `gfx1200`, not the `gfx1201` cards targeted here.
 
 1. **Architecture-Specific Wave32 WMMA Policies (`gfx12` vs `gfx11`)**:
    - **`gfx12` (`gfx1200` / `gfx1201`)**: `v_wmma_i32_16x16x16_iu8` and `v_wmma_f32_16x16x16_fp8_fp8` split `K=16` across half-waves (`8 bytes` `v2i` per lane at byte offset `8 * (lane / 16)` of row `lane % 16`), with contiguous half-wave accumulators `acc_row(lane, e) = e + 8 * (lane / 16)` and `8-byte` LDS padding.
@@ -399,6 +433,6 @@ Recent `Comfy-Org/ComfyUI` additions (`Dec 5 - Dec 10, 2026`, landing after `din
    - Evaluate `S^T = K @ Q^T` and `O^T = V^T @ P^T` (`16` queries/wave, `64` keys/iter): on `gfx12`, each lane owns 1 query and 8 keys, and the quantized `U8` `S^T` accumulator register layout directly matches the `v2i` A-operand of the second WMMA without writing `P` through LDS.
    - Add the `512`-thread transposed BF16 Hadamard-256 ConvRot -> tiled-INT8 quantizer for `M >= 1024` (`2560 <= K <= 16384`) with identical FP32 division + RNE (`rintf`) rounding across `M < 1024` and `M >= 1024`.
 4. **Acceptance Gate (`AMD Radeon RX 9070 XT` on `LesserRipperPC` and/or `Radeon AI PRO R9700`, `gfx1201`)**:
-   - `100%` pass on `benches/rocm` single-op parity suite (`cosine_sim >= 0.999` vs FP32 CPU reference) plus `200` back-to-back iterations of `test_packed_int8_kloop_hazard` with `0` mismatches,
+   - `100%` pass on `benches/rocm` single-op parity suite (`cosine_sim >= 0.999` vs FP32 CPU reference) plus `200` back-to-back iterations of `test_packed_int8_kloop_hazard` with `0` mismatches (a new test to add to `benches/rocm`; it does not exist on `main`),
    - `4096 x 4096 x 16384` (`K % 4096 == 0`) INT8 WMMA GEMM achieves **`>= 100 TOPS`** sustained on `gfx1201` (`>= 1.8x` over `hipBLASLt` `s8->s32` + separate dequant),
-   - End-to-end `Flux.1` FP8 and `MiniMax-H3` / `LTX-2.5` INT8 single-step `cosine_sim >= 0.999` vs CUDA reference and **`>= 2.0x`** step speedup over the PR `#14` baseline on the same `gfx1201` GPU.
+   - End-to-end `Flux.1` FP8 and `MiniMax-H3` / `LTX-2.5` INT8 single-step `cosine_sim >= 0.999` vs CUDA reference and **`>= 2.0x`** step speedup over the baseline commit of this roadmap on the same `gfx1201` GPU.
