@@ -1,6 +1,6 @@
 # Execution Roadmap: Unified Memory Governance, CUDA PyTorch Fallback Streaming, CPU Execution, Cross-Generation CUDA Kernels, AMD RDNA4 WMMA, and Declarative Block Graphs
 
-- **Baseline Commit on `main`**: `2836408eca5a80006789c219af3b571283941995` (every Build Matrix and CI check passed). Line anchors in this document point at this commit.
+- **Baseline Commit on `main`**: `73650835ef4e48862a4ebb1e86fc454eb55f6d2f`. Line anchors in this document point at this commit.
 - **Backend Vtable Reference**: [backend_vtable_architecture.md](backend_vtable_architecture.md)
 
 ---
@@ -31,14 +31,12 @@
 ## Current State of `main` and Open Pull Requests
 
 ### Open Pull Requests on `Kosinkadink/dinkster-runtime`
-PR `#14` (ROCm single-op parity suite, `benches/rocm`) and PR `#15` (Intel XPU conv and layout kernels) are on `main` at the baseline commit. Four pull requests are open. Only the CUDA one is a prerequisite: no pull request for another backend holds up a CUDA or backend-neutral step in this roadmap.
-- **PR `#18` (`cuda-deterministic-gemm-2363`), prerequisite**: makes `cuBLASLt` plan selection deterministic by default in `dk_cuda_init_device` ([crates/dinkster-hal/cuda/hal.cu](../crates/dinkster-hal/cuda/hal.cu)); **lands** before the ledger pinned-quota check, the Linux `cuBLASLt` `dlopen` switch, or the Pascal allocator fallback edit that file, and before any CUDA parity gate below is measured (a parity gate needs the same kernel on every run).
-- **PR `#17` (`xpu-tier23-2332`), Intel XPU, not a prerequisite**: finishes alongside the CUDA steps (with `stream_supports_xmx16` 128-GRF fallbacks and `<= 48 KiB` SLM guards). It is the first of the other-backend steps in the order below.
-- **PR `#12` (`metal-tier23-2332`), Apple Metal, draft, not a prerequisite**: lands when its audit of `fastMathEnabled = YES` integer bit-pattern NaN/Inf checks and `alignas(16)` threadgroup casts is closed. Nothing in this roadmap waits for it.
-- **PR `#6` (`vulkan-kernels-2332`), Vulkan, draft, paused by the repository owner on `2026-12-10`**: its three HAL/TDR audit items stay open and its branch stays as it is. It resumes once the AMD and Intel steps in the order below are finished. Nothing in this roadmap waits for it.
+PR `#14` (ROCm single-op parity suite, `benches/rocm`), PR `#15` (Intel XPU conv and layout kernels), PR `#17` (Intel XPU INT8 matrix kernels and sparse attention), and PR `#18` (deterministic `cuBLASLt` plan selection by default in `dk_cuda_init_device`, [crates/dinkster-hal/cuda/hal.cu](../crates/dinkster-hal/cuda/hal.cu)) are on `main` at the baseline commit. `#18` gives the CUDA parity gates below the same kernel on every run. No step in this roadmap waits for a pull request. Two pull requests are open, both for other backends:
+- **PR `#12` (`metal-tier23-2332`), Apple Metal, draft**: work on it continues, and it lands when its audit of `fastMathEnabled = YES` integer bit-pattern NaN/Inf checks and `alignas(16)` threadgroup casts is closed. Nothing in this roadmap waits for it, and it interrupts no step in this roadmap.
+- **PR `#6` (`vulkan-kernels-2332`), Vulkan, draft, paused by the repository owner on `2026-12-10`**: its three HAL/TDR audit items stay open and its branch stays as it is. It resumes once the AMD steps in the order below are finished (the Intel XPU pull requests are already on `main`). Nothing in this roadmap waits for it.
 
 A CUDA or backend-neutral change edits the files it shares with these pull requests without waiting, and the open branch rebases onto the result:
-- **`KernelVtable`** ([crates/dinkster-kernels/src/vtable.rs](../crates/dinkster-kernels/src/vtable.rs)): the ROCm, Metal, Intel XPU, and Vulkan tables on `main` end in `..CPU_STUB_KERNEL_VTABLE`, and the tables in `#6`, `#12`, and `#17` keep that ending. A new field needs an entry only in `CPU_STUB_KERNEL_VTABLE` and in the CUDA table, which lists every field; the other backends inherit the stub. Each of the three branches edits only its own backend module in that file.
+- **`KernelVtable`** ([crates/dinkster-kernels/src/vtable.rs](../crates/dinkster-kernels/src/vtable.rs)): the ROCm, Metal, Intel XPU, and Vulkan tables on `main` end in `..CPU_STUB_KERNEL_VTABLE`, and the tables in `#6` and `#12` keep that ending. A new field needs an entry only in `CPU_STUB_KERNEL_VTABLE` and in the CUDA table, which lists every field; the other backends inherit the stub. Each of the two branches edits only its own backend module in that file.
 - **`HalDriverVtable`** ([crates/dinkster-hal/src/vtable.rs](../crates/dinkster-hal/src/vtable.rs)): all six tables list every field, so a new field needs an entry in each table on `main`, using the `cpu_stubs` function for a backend the change does not implement. `#6` replaces `cpu_stubs` entries in the Vulkan table, so its branch resolves that conflict when it resumes.
 - **Build scripts and dispatch wrappers**: `#6` also edits [crates/dinkster-hal/build.rs](../crates/dinkster-hal/build.rs), [crates/dinkster-kernels/build.rs](../crates/dinkster-kernels/build.rs), and [crates/dinkster-kernels/src/lib.rs](../crates/dinkster-kernels/src/lib.rs). The Linux `cuBLASLt` `dlopen` switch, the Windows CUDA build caching, and the CPU kernel trace edit those files and do not wait for it.
 
@@ -74,24 +72,22 @@ CUDA is the main purpose of this roadmap, so the steps are in two lists. A step 
 
 **CUDA and backend-neutral steps**
 
-1. Land PR `#18`.
-2. Cross-process shared memory ledger, reclaim handshake, and disk-backed host-RAM eviction, then idle GPU-worker recycling in `Kosinkadink/dinkster`.
-3. CUDA PyTorch fallback streamer. It shares one acceptance gate with step 2, measured on CUDA.
-4. Cross-generation CUDA packaging and kernels, one architecture at a time as its test card or RunPod instance is available.
-5. Declarative block-graph builder, then the newly added upstream models (the `Ideogram 4 / 4.6` dogfood gate needs the builder; `Direct3D-V3` and `BiRefNet-v2` do not).
-6. Windows CUDA build caching and cold-compile sharding.
+1. Cross-process shared memory ledger, reclaim handshake, and disk-backed host-RAM eviction, then idle GPU-worker recycling in `Kosinkadink/dinkster`.
+2. CUDA PyTorch fallback streamer. It shares one acceptance gate with step 1, measured on CUDA.
+3. Declarative block-graph builder, then the newly added upstream models (the `Ideogram 4 / 4.6` dogfood gate needs the builder; `Direct3D-V3` and `BiRefNet-v2` do not).
+4. Windows CUDA build caching and cold-compile sharding.
+5. Cross-generation CUDA packaging and kernels, one architecture at a time as its test card or RunPod instance is available. The repository owner placed this step last. Because it follows step 4, it decides how the `cu129` build uses the Windows object cache, whose manifest records one set of `NvccCaps`, and the cold-build time in the step 4 gate is measured again once this step's translation units exist.
 
 **Other-backend steps**
 
 These run alongside the first list as people and test cards are free. A step here may wait for a CUDA step; the reverse never holds.
 
-1. Land PR `#17` (Intel XPU INT8 matrix kernels and sparse attention).
-2. AMD RDNA4 native WMMA kernels on the `RX 9070 XT`.
-3. ROCm follow-up for the PyTorch fallback streamer, after step 3 of the first list has passed its gate. The ROCm pinned-quota refusal of the ledger lands with it.
-4. CPU backend. Its kernel trace runs on CUDA and delays no CUDA step.
-5. ROCm `Vsa2` receipt on the `RX 9070 XT`, after step 5 of the first list has exposed `Vsa2` on CUDA.
+1. AMD RDNA4 native WMMA kernels on the `RX 9070 XT`.
+2. ROCm follow-up for the PyTorch fallback streamer, after step 2 of the first list has passed its gate. The ROCm pinned-quota refusal of the ledger lands with it.
+3. CPU backend. Its kernel trace runs on CUDA and delays no CUDA step.
+4. ROCm `Vsa2` receipt on the `RX 9070 XT`, after step 3 of the first list has exposed `Vsa2` on CUDA.
 
-PR `#6` (Vulkan) is paused and resumes once steps 1 to 3 of this list are finished. PR `#12` (Metal) lands when its audit items are closed. Neither is ordered against steps 4 and 5.
+PR `#6` (Vulkan) is paused and resumes once steps 1 and 2 of this list are finished. PR `#12` (Metal) continues on its own and lands when its audit items are closed. Neither is ordered against steps 3 and 4.
 
 ---
 
