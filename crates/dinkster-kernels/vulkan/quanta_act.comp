@@ -1,0 +1,147 @@
+// Activation-side helpers of the quantized linears (quant4.cu): per-column pre-quant and smooth
+// scaling, the M = 1 SVDQuant rank-R residual and the MXFP8 activation quantizer that writes
+// block scales in the 128x4 swizzled layout.
+//! variant QUANTA_PREQUANT SHAPE=0
+//! variant QUANTA_SVD_DOWN SHAPE=1
+//! variant QUANTA_SVD_UP SHAPE=2
+//! variant QUANTA_MXFP8_QUANT SHAPE=3
+
+layout(local_size_x = 256) in;
+
+// PREQUANT:    y[r, c] = x[r, c] * a[c] (if f0) / b[c] (if f1; 0 where |b[c]| <= 1e-12),
+//              n0 = rows, n1 = k, element type dt
+// SVD_DOWN:    c[r] = sum_k x[k] * a[r, k]                     (n0 = R, n1 = K, BF16 inputs)
+// SVD_UP:      y[n] = bf16(y[n] + sum_r c[r] * b[n, r])         (n0 = N, n1 = R)
+// MXFP8_QUANT: x [n0, n1] in dt (optionally GELU-tanh, f0 = 1) -> y [n0, n1] E4M3 and E8M0
+//              block-32 scales into a, swizzled in 128-row x 4-block tiles
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t a;
+    uint64_t b;
+    uint64_t c;
+    uint64_t y;
+    uint64_t n0;
+    uint64_t n1;
+    int dt;
+    int f0;
+    int f1;
+    int pad_;
+} pc;
+
+#if SHAPE == 1
+shared float red[256];
+#endif
+
+#if SHAPE == 3
+// FP32 -> FP8 E4M3 with round to nearest even, for |v| <= 448 (the caller saturates).
+uint f2e4m3(float v) {
+    uint bits = floatBitsToUint(v);
+    uint sign = (bits >> 24) & 0x80u;
+    float a = abs(v);
+    if (a < 0.015625) {
+        // Subnormal range: multiples of 2^-9; code 8 is the smallest normal 2^-6.
+        return sign | uint(roundEven(a * 512.0));
+    }
+    uint u = floatBitsToUint(a);
+    u += 0x7ffffu + ((u >> 20) & 1u);
+    return sign | ((u >> 20) - (120u << 3));
+}
+#endif
+
+void main() {
+#if SHAPE == 0
+    uint64_t total = pc.n0 * pc.n1;
+    for (uint64_t i = DK_GID; i < total; i += DK_GSTRIDE) {
+        uint64_t col = i % pc.n1;
+        float v = ld(pc.dt, pc.x, i);
+        if (pc.f0 != 0) {
+            v *= ld(pc.dt, pc.a, col);
+        }
+        if (pc.f1 != 0) {
+            float sm = ld(pc.dt, pc.b, col);
+            v = abs(sm) > 1e-12 ? v / sm : 0.0;
+        }
+        st(pc.dt, pc.y, i, v);
+    }
+#elif SHAPE == 1
+    uint t = gl_LocalInvocationID.x;
+    for (uint64_t r = dk_group(); r < pc.n0; r += dk_groups()) {
+        float acc = 0.0;
+        for (uint64_t k = t; k < pc.n1; k += 256ul) {
+            acc = fma(ldbf(pc.x, k), ldbf(pc.a, r * pc.n1 + k), acc);
+        }
+        red[t] = acc;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (t < s) {
+                red[t] += red[t + s];
+            }
+            barrier();
+        }
+        if (t == 0u) {
+            stf(pc.c, r, red[0]);
+        }
+        barrier();
+    }
+#elif SHAPE == 2
+    for (uint64_t n = DK_GID; n < pc.n0; n += DK_GSTRIDE) {
+        float acc = 0.0;
+        for (uint64_t r = 0ul; r < pc.n1; ++r) {
+            // Uniform address: clamped because lavapipe also runs it for the exit iteration.
+            acc = fma(ldf(pc.c, min(r, pc.n1 - 1ul)), ldbf(pc.b, n * pc.n1 + r), acc);
+        }
+        stbf(pc.y, n, ldbf(pc.y, n) + acc);
+    }
+#else
+    // One invocation per (row, 32-column block), blocks padded to whole 4-block tiles.
+    uint64_t kb_count = pc.n1 >> 5;
+    uint64_t c_tiles = (kb_count + 3ul) >> 2;
+    uint64_t per_row = c_tiles << 2;
+    uint64_t total = pc.n0 * per_row;
+    for (uint64_t i = DK_GID; i < total; i += DK_GSTRIDE) {
+        uint64_t m = i / per_row;
+        uint64_t kb = i - m * per_row;
+        bool valid = kb < kb_count;
+        uint64_t base = m * pc.n1 + (kb << 5);
+        float amax = 0.0;
+        if (valid) {
+            for (uint j = 0u; j < 32u; ++j) {
+                float v = ld(pc.dt, pc.x, base + j);
+                if (pc.f0 == 1) {
+                    v = gelu_tanh(v);
+                }
+                // fmaxf: a NaN operand leaves the running maximum unchanged.
+                float av = abs(v);
+                amax = av > amax ? av : amax;
+            }
+        }
+        uint e8m0 = 0u;
+        float inv = 0.0;
+        if (valid && amax > 0.0) {
+            // Smallest power of two >= amax / 448, at least 2^-127; its reciprocal is exact.
+            uint u = floatBitsToUint(max(amax * (1.0 / 448.0), uintBitsToFloat(0x00400000u)));
+            uint e = u <= 0x00400000u ? 0u : min((u + 0x007fffffu) >> 23, 254u);
+            e8m0 = e;
+            inv = uintBitsToFloat(e == 0u ? 0x7f000000u : (e == 254u ? 0x00400000u : (254u - e) << 23));
+        }
+        if (valid) {
+            for (uint j = 0u; j < 32u; ++j) {
+                float v = ld(pc.dt, pc.x, base + j);
+                if (pc.f0 == 1) {
+                    v = gelu_tanh(v);
+                }
+                // fminf(fmaxf(v, -448), 448): NaN saturates to -448 as fmaxf returns -448.
+                float q = v * inv;
+                q = q >= -448.0 ? q : -448.0;
+                q = q <= 448.0 ? q : 448.0;
+                PU8(pc.y + base + j).v[0] = uint8_t(amax > 0.0 ? f2e4m3(q) : 0u);
+            }
+        }
+        uint64_t ct = kb >> 2;
+        uint64_t rt = m >> 7;
+        uint64_t rem = m & 127ul;
+        uint64_t swz = ((rt * c_tiles + ct) << 9) + ((rem & 31ul) << 4) + ((rem >> 5) << 2) + (kb & 3ul);
+        PU8(pc.a + swz).v[0] = uint8_t(e8m0);
+    }
+#endif
+}

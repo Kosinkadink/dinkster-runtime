@@ -1,0 +1,185 @@
+// Direct convolutions and BigVGAN-style 1-D activations/resamplers (`kernels.cu` section 7), one
+// output element per invocation with FP32 accumulation in the CUDA loop order.
+//! variant LAYOUT_CONV1D SHAPE=0
+//! variant LAYOUT_CONVT1D SHAPE=1
+//! variant LAYOUT_SNAKE SHAPE=2
+//! variant LAYOUT_KAISER_UP2X SHAPE=3
+//! variant LAYOUT_CONV3D_F16 SHAPE=4
+
+layout(local_size_x = 256) in;
+
+// `p` holds the integer shape arguments in the order listed per variant below; `total` is the
+// output element count.
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t w;
+    uint64_t bias;
+    uint64_t y;
+    uint64_t total;
+    float scale;
+    int p[19];
+} pc;
+
+#if SHAPE == 2
+// sin to about 2 ulp for |x| < 8192, like CUDA's sinf. Vulkan only bounds sin() to 2^-11
+// absolute on [-pi, pi], and ANV's result misses CUDA's by about 2e-5 there. Cody-Waite
+// reduction by pi/2 in three parts, then the Cephes minimax polynomials on [-pi/4, pi/4].
+float sin_accurate(float x) {
+    precise float k = roundEven(x * 0.63661977236758134);
+    precise float r = ((x - k * 1.5703125) - k * 4.837512969970703125e-4) - k * 7.54978995489188216e-8;
+    precise float z = r * r;
+    precise float sn = ((-1.9515295891e-4 * z + 8.3321608736e-3) * z - 1.6666654611e-1) * z * r + r;
+    precise float cs = ((2.443315711809948e-5 * z - 1.388731625493765e-3) * z + 4.166664568298827e-2) * z * z - 0.5 * z + 1.0;
+    int q = int(k) & 3;
+    float v = (q & 1) != 0 ? cs : sn;
+    return (q & 2) != 0 ? -v : v;
+}
+#endif
+
+void main() {
+    for (uint64_t i = DK_GID; i < pc.total; i += DK_GSTRIDE) {
+#if SHAPE == 0
+        // x [B, Cin, Lin], w [Cout, Cin/groups, K] -> y [B, Cout, Lout]; pad_mode 1 replicates
+        // the edge samples, 0 pads with zeros.
+        int cin = pc.p[0], lin = pc.p[1], cout = pc.p[2], lout = pc.p[3], k = pc.p[4];
+        int stride = pc.p[5], pad_left = pc.p[6], dil = pc.p[7], groups = pc.p[8];
+        int pad_mode = pc.p[9];
+        int lo = int(i % uint64_t(lout));
+        uint64_t t = i / uint64_t(lout);
+        int co = int(t % uint64_t(cout));
+        uint64_t b = t / uint64_t(cout);
+        int cin_g = cin / groups;
+        int g = co / (cout / groups);
+        float sum = 0.0;
+        IF_SET(pc.bias) sum = ldf(pc.bias, co);
+        uint64_t wbase = uint64_t(co) * uint64_t(cin_g * k);
+        uint64_t xbase = b * uint64_t(cin) * uint64_t(lin);
+        for (int ci = 0; ci < cin_g; ++ci) {
+            uint64_t xc = xbase + uint64_t(g * cin_g + ci) * uint64_t(lin);
+            uint64_t wc = wbase + uint64_t(ci * k);
+            for (int kk = 0; kk < k; ++kk) {
+                int li = lo * stride - pad_left + kk * dil;
+                float xv = 0.0;
+                if (li >= 0 && li < lin) {
+                    xv = ldf(pc.x, xc + uint64_t(li));
+                } else if (pad_mode == 1) {
+                    xv = ldf(pc.x, xc + uint64_t(clamp(li, 0, lin - 1)));
+                }
+                sum = fma(xv, ldf(pc.w, wc + uint64_t(kk)), sum);
+            }
+        }
+        stf(pc.y, i, sum);
+#elif SHAPE == 1
+        // x [B, Cin, Lin], w [Cin, Cout/groups, K] -> y [B, Cout, Lout], output position
+        // l + pad = l_in * stride + k, result scaled by `scale`.
+        int cin = pc.p[0], lin = pc.p[1], cout = pc.p[2], lout = pc.p[3], k = pc.p[4];
+        int stride = pc.p[5], pad = pc.p[6], groups = pc.p[7];
+        int lo = int(i % uint64_t(lout));
+        uint64_t t = i / uint64_t(lout);
+        int co = int(t % uint64_t(cout));
+        uint64_t b = t / uint64_t(cout);
+        int cin_g = cin / groups;
+        int cout_g = cout / groups;
+        int g = co / cout_g;
+        int co_l = co % cout_g;
+        float sum = 0.0;
+        IF_SET(pc.bias) sum = ldf(pc.bias, co);
+        uint64_t xbase = b * uint64_t(cin) * uint64_t(lin);
+        int shifted = lo + pad;
+        for (int kk = 0; kk < k; ++kk) {
+            int diff = shifted - kk;
+            if (diff >= 0 && diff % stride == 0) {
+                int li = diff / stride;
+                if (li < lin) {
+                    for (int ci = 0; ci < cin_g; ++ci) {
+                        int cidx = g * cin_g + ci;
+                        float wv = ldf(pc.w, (uint64_t(cidx) * uint64_t(cout_g) + uint64_t(co_l)) * uint64_t(k) + uint64_t(kk));
+                        sum = fma(ldf(pc.x, xbase + uint64_t(cidx) * uint64_t(lin) + uint64_t(li)), wv, sum);
+                    }
+                }
+            }
+        }
+        stf(pc.y, i, sum * pc.scale);
+#elif SHAPE == 2
+        // Snake / SnakeBeta over [B, C, L]: y = x + sin(a x)^2 / (b + 1e-9) with per-channel
+        // a = alpha (w) and b = beta (bias), both exponentiated when is_log != 0.
+        int c = int((i / uint64_t(pc.p[1])) % uint64_t(pc.p[0]));
+        float a = ldf(pc.w, c);
+        float bv = ldf(pc.bias, c);
+        if (pc.p[2] != 0) {
+            a = exp(a);
+            bv = exp(bv);
+        }
+        float xv = ldf(pc.x, i);
+        float s = sin_accurate(a * xv);
+        stf(pc.y, i, xv + (s * s) / (bv + 1e-9));
+#elif SHAPE == 3
+        // BigVGAN UpSample1d (ratio 2, 12 taps): replicate pad 5, depthwise transposed conv with
+        // stride 2, times 2, cropped by 15 on each side: [B, C, Lin] -> [B, C, 2 Lin].
+        int lin = pc.p[0];
+        uint64_t lout = uint64_t(2 * lin);
+        int yi = int(i % lout);
+        uint64_t xbase = (i / lout) * uint64_t(lin);
+        int full_t = yi + 15;
+        float sum = 0.0;
+        for (int kk = full_t & 1; kk < 12; kk += 2) {
+            int m = (full_t - kk) >> 1;
+            int orig = clamp(m - 5, 0, lin - 1);
+            sum = fma(ldf(pc.x, xbase + uint64_t(orig)), ldf(pc.w, kk), sum);
+        }
+        stf(pc.y, i, sum * 2.0);
+#else
+        // FP16 x [B, Cin, T, H, W], w [Cout, Cin, Kt, Kh, Kw] -> y [B, Cout, To, Ho, Wo]. Frames
+        // outside [0, T) after the front pad contribute zero; spatial taps outside the input
+        // reflect once when reflect != 0 and are skipped otherwise.
+        int cin = pc.p[0], tin = pc.p[1], hin = pc.p[2], win = pc.p[3], cout = pc.p[4];
+        int tout = pc.p[5], hout = pc.p[6], wout = pc.p[7], kt = pc.p[8], kh = pc.p[9];
+        int kw = pc.p[10], st_ = pc.p[11], sh = pc.p[12], sw = pc.p[13], front_t = pc.p[14];
+        int pad_h = pc.p[15], pad_w = pc.p[16], reflect_ = pc.p[17];
+        int wo = int(i % uint64_t(wout));
+        uint64_t t1 = i / uint64_t(wout);
+        int ho = int(t1 % uint64_t(hout));
+        uint64_t t2 = t1 / uint64_t(hout);
+        int to = int(t2 % uint64_t(tout));
+        uint64_t t3 = t2 / uint64_t(tout);
+        int co = int(t3 % uint64_t(cout));
+        uint64_t b = t3 / uint64_t(cout);
+        float sum = 0.0;
+        IF_SET(pc.bias) sum = ld(DT_F16, pc.bias, co);
+        uint64_t kvol = uint64_t(kt * kh * kw);
+        uint64_t plane = uint64_t(tin) * uint64_t(hin) * uint64_t(win);
+        for (int ci = 0; ci < cin; ++ci) {
+            uint64_t xc = (b * uint64_t(cin) + uint64_t(ci)) * plane;
+            uint64_t wc = (uint64_t(co) * uint64_t(cin) + uint64_t(ci)) * kvol;
+            for (int a = 0; a < kt; ++a) {
+                int ti = to * st_ - front_t + a;
+                if (ti < 0 || ti >= tin) {
+                    continue;
+                }
+                for (int r = 0; r < kh; ++r) {
+                    int hi = ho * sh - pad_h + r;
+                    if (reflect_ != 0) {
+                        if (hi < 0) hi = -hi;
+                        if (hi >= hin) hi = 2 * hin - 2 - hi;
+                    } else if (hi < 0 || hi >= hin) {
+                        continue;
+                    }
+                    for (int s = 0; s < kw; ++s) {
+                        int wi = wo * sw - pad_w + s;
+                        if (reflect_ != 0) {
+                            if (wi < 0) wi = -wi;
+                            if (wi >= win) wi = 2 * win - 2 - wi;
+                        } else if (wi < 0 || wi >= win) {
+                            continue;
+                        }
+                        float xv = ld(DT_F16, pc.x, xc + (uint64_t(ti) * uint64_t(hin) + uint64_t(hi)) * uint64_t(win) + uint64_t(wi));
+                        float wv = ld(DT_F16, pc.w, wc + uint64_t((a * kh + r) * kw + s));
+                        sum = fma(xv, wv, sum);
+                    }
+                }
+            }
+        }
+        st(DT_F16, pc.y, i, sum);
+#endif
+    }
+}

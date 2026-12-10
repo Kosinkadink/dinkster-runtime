@@ -1,0 +1,74 @@
+// Elementwise kernels: casts, activations, scaling, in-place adds, gated linear units and 2-D
+// transposes, each with runtime element types (DT_* codes from common.glsl).
+//! variant PW_UNARY SHAPE=0
+//! variant PW_AXPY SHAPE=1
+//! variant PW_GLU SHAPE=2
+//! variant PW_TRANSPOSE SHAPE=3
+
+layout(local_size_x = 256) in;
+
+// UNARY:     y[i] = op(x[i])                       (op: 0 copy, 1 silu, 2 gelu_tanh, 3 gelu_erf,
+//                                                   4 quick_gelu, 5 relu, 6 x*a, 7 -x,
+//                                                   8 clamp(x*a, b, c))
+// AXPY:      y[i] = y[i] + a * x[i]
+// GLU:       y[r, c] = act(x[r, c]) * x[r, n2 + c]  (n2 = half width; act as UNARY op;
+//                                                   op >= 16: x[r, c] * act(x[r, n2 + c]))
+// TRANSPOSE: y[c, r] = x[r, c] for x of shape [n, n2]
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t y;
+    uint64_t n;
+    uint64_t n2;
+    int dt_in;
+    int dt_out;
+    int op;
+    float a;
+    float b;
+    float c;
+} pc;
+
+float act(int op, float v) {
+    switch (op) {
+    case 1:
+        return siluf(v);
+    case 2:
+        return gelu_tanh(v);
+    case 3:
+        return gelu_erf(v);
+    case 4:
+        return v / (1.0 + exp(-1.702 * v));
+    case 5:
+        return v > 0.0 ? v : 0.0;
+    case 6:
+        return v * pc.a;
+    case 7:
+        return -v;
+    case 8:
+        return min(pc.c, max(pc.b, v * pc.a));
+    default:
+        return v;
+    }
+}
+
+void main() {
+    uint64_t total = SHAPE == 2 || SHAPE == 3 ? pc.n * pc.n2 : pc.n;
+    for (uint64_t i = DK_GID; i < total; i += DK_GSTRIDE) {
+#if SHAPE == 0
+        st(pc.dt_out, pc.y, i, act(pc.op, ld(pc.dt_in, pc.x, i)));
+#elif SHAPE == 1
+        st(pc.dt_out, pc.y, i, ld(pc.dt_out, pc.y, i) + pc.a * ld(pc.dt_in, pc.x, i));
+#elif SHAPE == 2
+        uint64_t r = i / pc.n2;
+        uint64_t col = i - r * pc.n2;
+        uint64_t base = r * 2ul * pc.n2 + col;
+        float first = ld(pc.dt_in, pc.x, base);
+        float second = ld(pc.dt_in, pc.x, base + pc.n2);
+        float v = pc.op >= 16 ? first * act(pc.op - 16, second) : act(pc.op, first) * second;
+        st(pc.dt_out, pc.y, i, v);
+#else
+        uint64_t r = i / pc.n2;
+        uint64_t col = i - r * pc.n2;
+        st(pc.dt_out, pc.y, col * pc.n + r, ld(pc.dt_in, pc.x, i));
+#endif
+    }
+}

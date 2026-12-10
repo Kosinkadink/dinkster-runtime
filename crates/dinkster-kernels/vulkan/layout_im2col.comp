@@ -1,0 +1,71 @@
+// Causal 3-D im2col slice over NTHWC BF16 (`vae3d_dit_te.cu`), which with one frame and no
+// cache or temporal padding is also the NHWC 2-D im2col of `kernels.cu`.
+//
+// Per batch item the virtual frame sequence is [zeros(t_pad), cache(t_cache), x(t_x)]. Output
+// rows row_offset .. row_offset + row_count of the [B T_out H_out W_out, kt kh kw c_in] matrix
+// (c_in innermost) are written; taps outside the input or in the zero frames are 0.
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t cache;
+    uint64_t col;
+    uint64_t total;
+    uint64_t row_offset;
+    int t_x;
+    int t_cache;
+    int t_pad;
+    int h_in;
+    int w_in;
+    int c_in;
+    int t_out;
+    int h_out;
+    int w_out;
+    int kt;
+    int kh;
+    int kw;
+    int st_;
+    int sh;
+    int sw;
+    int pad_h;
+    int pad_w;
+    int pad_;
+} pc;
+
+void main() {
+    uint64_t k_col = uint64_t(pc.kt * pc.kh * pc.kw * pc.c_in);
+    for (uint64_t i = DK_GID; i < pc.total; i += DK_GSTRIDE) {
+        int c = int(i % k_col);
+        uint64_t row = pc.row_offset + i / k_col;
+        int ci = c % pc.c_in;
+        int k1 = c / pc.c_in;
+        int kwi = k1 % pc.kw;
+        int k2 = k1 / pc.kw;
+        int khi = k2 % pc.kh;
+        int kti = k2 / pc.kh;
+        int ow = int(row % uint64_t(pc.w_out));
+        uint64_t r1 = row / uint64_t(pc.w_out);
+        int oh = int(r1 % uint64_t(pc.h_out));
+        uint64_t r2 = r1 / uint64_t(pc.h_out);
+        int ot = int(r2 % uint64_t(pc.t_out));
+        uint64_t b = r2 / uint64_t(pc.t_out);
+        int ih = oh * pc.sh - pc.pad_h + khi;
+        int iw = ow * pc.sw - pc.pad_w + kwi;
+        int it = ot * pc.st_ + kti - pc.t_pad;
+        uint v = 0u;
+        if (ih >= 0 && ih < pc.h_in && iw >= 0 && iw < pc.w_in && it >= 0) {
+            uint64_t hw_c = uint64_t(pc.h_in) * uint64_t(pc.w_in) * uint64_t(pc.c_in);
+            uint64_t spatial = (uint64_t(ih) * uint64_t(pc.w_in) + uint64_t(iw)) * uint64_t(pc.c_in) + uint64_t(ci);
+            if (it < pc.t_cache && pc.cache != 0ul) {
+                v = uint(PU16(pc.cache + ((b * uint64_t(pc.t_cache) + uint64_t(it)) * hw_c + spatial) * 2ul).v[0]);
+            } else {
+                int itx = it - pc.t_cache;
+                if (itx >= 0 && itx < pc.t_x) {
+                    v = uint(PU16(pc.x + ((b * uint64_t(pc.t_x) + uint64_t(itx)) * hw_c + spatial) * 2ul).v[0]);
+                }
+            }
+        }
+        PU16(pc.col + i * 2ul).v[0] = uint16_t(v);
+    }
+}

@@ -1,0 +1,142 @@
+// Row gathers and row dequantizers over 256-column chunks, one workgroup per (row, chunk):
+// embedding gathers from BF16, INT8 and FP8 E4M3 tables (kernels.cu section 6,
+// llm_embed_gather_bf16_kernel, quant4.cu llm_embed_gather_fp8_bf16_kernel) and the INT8
+// ConvRot dequantizer, which undoes the block Hadamard rotation of each 64- or 256-column group.
+//! variant QUANTA_GATHER_BF16 SRC=0 IDS=1
+//! variant QUANTA_GATHER_I8 SRC=1 IDS=1
+//! variant QUANTA_GATHER_FP8 SRC=2 IDS=1
+//! variant QUANTA_GATHER_I8_I64 SRC=1 IDS=2
+//! variant QUANTA_CONVROT_I8 SRC=1 IDS=0
+
+layout(local_size_x = 256) in;
+
+// Source row `tok` of w [vocab, dim] is chosen by ids[row]: IDS 1 reads INT32 ids clamped to
+// [0, vocab - 1], IDS 2 reads INT64 ids unclamped, IDS 0 uses the row itself. Values are
+// w * scales[scalar ? 0 : tok] (SRC 1 INT8, SRC 2 E4M3; SRC 0 copies BF16 bits). Output is
+// BF16 [rows, dim], or FP32 for IDS 0.
+// group 256 / 64: rotate each group by the 4^n-point transform built from the 4-point matrix
+// H4[q][j] = (j == 3 - q ? -1 : 1), scaled by 1/16 / 1/8. pairwise != 0 selects the pairwise
+// summation order of the CUDA warp kernel (group 256, dim % 256 == 0) and rounds the result
+// through FP16 as that kernel does.
+layout(push_constant, std430) uniform Args {
+    uint64_t w;
+    uint64_t scales;
+    uint64_t ids;
+    uint64_t out_;
+    uint64_t rows;
+    uint64_t dim;
+    int vocab;
+    int scalar;
+    int group;
+    int pairwise;
+} pc;
+
+shared float sm[256];
+
+// One radix-4 stage at stride s, summing as dequant_convrot_i8_to_f32_kernel does.
+void stage_sum(uint t, uint s) {
+    uint q = (t / s) & 3u;
+    uint base = t - q * s;
+    float nxt = (sm[base] + sm[base + s] + sm[base + 2u * s] + sm[base + 3u * s]) - 2.0 * sm[base + (3u - q) * s];
+    barrier();
+    sm[t] = nxt;
+    barrier();
+}
+
+// One radix-4 stage at stride s with the butterflies of dequant_convrot256_i8_to_f32_warp_kernel:
+// partners q ^ 1, q ^ 2, q ^ 3 for the first three digits, h4_bfly for the last.
+void stage_pair(uint t, uint s, bool last) {
+    uint q = (t / s) & 3u;
+    uint base = t - q * s;
+    float nxt;
+    if (last) {
+        float y0 = sm[base];
+        float y1 = sm[base + s];
+        float y2 = sm[base + 2u * s];
+        float y3 = sm[base + 3u * s];
+        uint neg = 3u - q;
+        y0 = neg == 0u ? -y0 : y0;
+        y1 = neg == 1u ? -y1 : y1;
+        y2 = neg == 2u ? -y2 : y2;
+        y3 = neg == 3u ? -y3 : y3;
+        nxt = 0.5 * (((y0 + y1) + y2) + y3);
+    } else {
+        float s0 = sm[t];
+        float a1 = sm[base + (q ^ 1u) * s];
+        float a2 = sm[base + (q ^ 2u) * s];
+        float a3 = sm[base + (q ^ 3u) * s];
+        nxt = 0.5 * ((s0 + a1) + (a2 - a3));
+    }
+    barrier();
+    sm[t] = nxt;
+    barrier();
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint64_t chunks = (pc.dim + 255ul) / 256ul;
+    uint64_t items = pc.rows * chunks;
+    for (uint64_t it = dk_group(); it < items; it += dk_groups()) {
+        uint64_t row = it / chunks;
+        uint64_t col = (it - row * chunks) * 256ul + t;
+        // The id and scale loads below use workgroup-uniform addresses, which lavapipe also
+        // executes for the iteration that leaves the loop; clamping keeps that one in bounds.
+        row = min(row, pc.rows - 1ul);
+        bool in_row = col < pc.dim;
+#if IDS == 1
+        int tid = ldi(pc.ids, row);
+        if (tid < 0) {
+            tid = 0;
+        }
+        if (tid >= pc.vocab) {
+            tid = pc.vocab - 1;
+        }
+        uint64_t tok = uint64_t(int64_t(tid));
+#elif IDS == 2
+        uint64_t tok = uint64_t(PI64(pc.ids + row * 8ul).v[0]);
+#else
+        uint64_t tok = row;
+#endif
+        uint64_t src = tok * pc.dim + col;
+        uint64_t dst = row * pc.dim + col;
+#if SRC == 0
+        if (in_row) {
+            PU16(pc.out_ + dst * 2ul).v[0] = PU16(pc.w + src * 2ul).v[0];
+        }
+#else
+        float ws = ldf(pc.scales, pc.scalar != 0 ? 0ul : tok);
+        float v = 0.0;
+        if (in_row) {
+#if SRC == 1
+            v = float(ldi8(pc.w, src)) * ws;
+#else
+            v = e4m3_to_f(ldu8(pc.w, src)) * ws;
+#endif
+        }
+        if (pc.group == 256 || pc.group == 64) {
+            sm[t] = v;
+            barrier();
+            uint last = pc.group == 256 ? 64u : 16u;
+            if (pc.pairwise != 0) {
+                for (uint s = 1u; s <= last; s *= 4u) {
+                    stage_pair(t, s, s == last);
+                }
+                v = sm[t];
+            } else {
+                for (uint s = 1u; s <= last; s *= 4u) {
+                    stage_sum(t, s);
+                }
+                v = sm[t] * (pc.group == 256 ? 0.0625 : 0.125);
+            }
+            barrier();
+        }
+        if (in_row) {
+#if IDS == 0
+            stf(pc.out_, dst, pc.pairwise != 0 ? h2f(f2h(v)) : v);
+#else
+            stbf(pc.out_, dst, v);
+#endif
+        }
+#endif
+    }
+}

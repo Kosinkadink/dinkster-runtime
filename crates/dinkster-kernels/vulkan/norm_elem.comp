@@ -1,0 +1,272 @@
+// Elementwise modulation, gating, residual, RoPE and activation kernels that accompany the
+// normalization kernels, as 256-wide grid-stride loops over every element (or pair).
+//! variant NORM_SCALE_SHIFT_SEG SHAPE=0
+//! variant NORM_HEAD_SIGMOID_GATE SHAPE=1
+//! variant NORM_ROPE_PER_HEAD SHAPE=2
+//! variant NORM_RESIDUAL SHAPE=3
+//! variant NORM_GATED_RESIDUAL_ADALN SHAPE=4
+//! variant NORM_FLUX_MLP_ACT SHAPE=5
+//! variant NORM_BIAS_RESIDUAL SHAPE=6
+//! variant NORM_ZERO_MASKED_TAIL SHAPE=7
+//! variant NORM_VISION_ACT SHAPE=8
+//! variant NORM_PDD_COMBINE SHAPE=9
+
+layout(local_size_x = 256) in;
+
+#if SHAPE == 0
+// out[m, d] = bf16(bf16(x * (1 + bf16(scale[seg, d]))) + bf16(shift[seg, d])), seg = seg_ids[m]
+// or 0 without seg_ids.
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t shift;
+    uint64_t scale;
+    uint64_t seg;
+    uint64_t out_;
+    uint64_t total;
+    uint64_t dim;
+} pc;
+#elif SHAPE == 1
+// out[r, h, :] *= bf16(2 * sigmoid(gate_logits[r, h]))
+layout(push_constant, std430) uniform Args {
+    uint64_t out_;
+    uint64_t gate;
+    uint64_t total;
+    uint64_t inner;
+    int heads;
+    int head_dim;
+} pc;
+#elif SHAPE == 2
+// In-place RoPE of x [rows, heads, head_dim] with cos/sin [rows, heads, head_dim / 2], on
+// split halves (split_pe) or interleaved pairs.
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t cos_;
+    uint64_t sin_;
+    uint64_t total;
+    int pairs;
+    int head_dim;
+    int split_pe;
+    int pad;
+} pc;
+#elif SHAPE == 3
+// x[m, d] += gate[sel * dim + d] * branch[m, d], sel = seg_ids[m] or 0 without seg_ids; x and
+// branch have type dt, gate has type dt_gate.
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t branch;
+    uint64_t gate;
+    uint64_t seg;
+    uint64_t total;
+    uint64_t dim;
+    int dt;
+    int dt_gate;
+} pc;
+#elif SHAPE == 4
+// x[b, s, c] = fma(branch[b, s, c], g, x) with g = gate[b, s % mod_s, c] + base_gate[c] (absent
+// terms 0), or 1 when neither is given.
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t branch;
+    int64_t branch_b;
+    int64_t branch_s;
+    uint64_t gate;
+    int64_t gate_b;
+    int64_t gate_s;
+    uint64_t base_gate;
+    uint64_t total;
+    int mod_s;
+    int s_count;
+    int dim;
+    int pad;
+} pc;
+#elif SHAPE == 5
+// dst[r, c] = act(src[r, ...]) for c < hidden: 1 silu(x1) * x2, 2 silu(x2) * x1, else
+// gelu_tanh(x1), with x1 = src[r, c], x2 = src[r, hidden + c].
+layout(push_constant, std430) uniform Args {
+    uint64_t src;
+    int64_t src_stride;
+    uint64_t dst;
+    int64_t dst_stride;
+    uint64_t total;
+    int hidden;
+    int act;
+} pc;
+#elif SHAPE == 6
+// y[r, c] = y + bias[c] (if given), then fma(resid_scale, resid[r, c], y) (if given)
+layout(push_constant, std430) uniform Args {
+    uint64_t y;
+    uint64_t bias;
+    uint64_t resid;
+    uint64_t total;
+    int cols;
+    float resid_scale;
+} pc;
+#elif SHAPE == 7
+// x[b, s, :] = 0 for s >= valid_lens[b]
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t lens;
+    uint64_t total;
+    int s_len;
+    int dim;
+} pc;
+#elif SHAPE == 8
+// FP32 activation: 0 gelu_erf, 1 quick_gelu, otherwise gelu_tanh
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t out_;
+    uint64_t n;
+    int act;
+    int pad;
+} pc;
+#else
+// out[r, d] = sum over k < min(steps, 8) of w[k] * raw[r, k, d]
+layout(push_constant, std430) uniform Args {
+    uint64_t raw;
+    uint64_t out_;
+    uint64_t total;
+    int steps;
+    int patch_dim;
+    float w[8];
+} pc;
+#endif
+
+float rbf(float v) { return bf2f(f2bf(v)); }
+
+uint64_t elem(uint64_t p, int64_t i) { return p + uint64_t(i) * 2ul; }
+
+void main() {
+#if SHAPE == 0
+    for (uint64_t i = DK_GID; i < pc.total; i += DK_GSTRIDE) {
+        uint64_t m = i / pc.dim;
+        uint64_t d = i - m * pc.dim;
+        int seg = 0;
+        IF_SET(pc.seg) {
+            seg = ldi(pc.seg, m);
+        }
+        uint64_t tab = uint64_t(int64_t(seg)) * pc.dim + d;
+        float sc = rbf(ldf(pc.scale, tab));
+        float sh = rbf(ldf(pc.shift, tab));
+        float m1 = rbf(ldbf(pc.x, i) * (1.0 + sc));
+        stbf(pc.out_, i, m1 + sh);
+    }
+#elif SHAPE == 1
+    for (uint64_t i = DK_GID; i < pc.total; i += DK_GSTRIDE) {
+        uint64_t r = i / pc.inner;
+        uint h = uint((i - r * pc.inner) / uint(pc.head_dim));
+        float gl = ldbf(pc.gate, r * uint(pc.heads) + h);
+        float gate = rbf(2.0 / (1.0 + exp(-gl)));
+        stbf(pc.out_, i, ldbf(pc.out_, i) * gate);
+    }
+#elif SHAPE == 2
+    for (uint64_t i = DK_GID; i < pc.total; i += DK_GSTRIDE) {
+        uint64_t rh = i / uint(pc.pairs);
+        uint p = uint(i - rh * uint(pc.pairs));
+        uint64_t head = rh * uint(pc.head_dim);
+        uint64_t i0 = head + (pc.split_pe != 0 ? p : 2u * p);
+        uint64_t i1 = pc.split_pe != 0 ? i0 + uint(pc.pairs) : i0 + 1ul;
+        float c = ldf(pc.cos_, i);
+        float s = ldf(pc.sin_, i);
+        float x0 = ldbf(pc.x, i0);
+        float x1 = ldbf(pc.x, i1);
+        stbf(pc.x, i0, c * x0 - s * x1);
+        stbf(pc.x, i1, s * x0 + c * x1);
+    }
+#elif SHAPE == 3
+    for (uint64_t i = DK_GID; i < pc.total; i += DK_GSTRIDE) {
+        uint64_t m = i / pc.dim;
+        uint64_t d = i - m * pc.dim;
+        int sel = 0;
+        IF_SET(pc.seg) {
+            sel = ldi(pc.seg, m);
+        }
+        float g = ld(pc.dt_gate, pc.gate, uint64_t(int64_t(sel)) * pc.dim + d);
+        st(pc.dt, pc.x, i, ld(pc.dt, pc.x, i) + g * ld(pc.dt, pc.branch, i));
+    }
+#elif SHAPE == 4
+    uint dim = uint(pc.dim);
+    for (uint64_t i = DK_GID; i < pc.total; i += DK_GSTRIDE) {
+        uint64_t row = i / dim;
+        uint c = uint(i - row * dim);
+        int b = int(row / uint(pc.s_count));
+        int s = int(row - uint64_t(b) * uint(pc.s_count));
+        int ms = pc.mod_s <= 1 ? 0 : s % pc.mod_s;
+        float br = ldbf(elem(pc.branch, int64_t(b) * pc.branch_b + int64_t(s) * pc.branch_s), c);
+        float g = 1.0;
+        if (pc.gate != 0ul || pc.base_gate != 0ul) {
+            g = 0.0;
+            IF_SET(pc.gate) {
+                g = ldbf(elem(pc.gate, int64_t(b) * pc.gate_b + int64_t(ms) * pc.gate_s), c);
+            }
+            IF_SET(pc.base_gate) {
+                g += ldbf(pc.base_gate, c);
+            }
+        }
+        stbf(pc.x, i, fma(br, g, ldbf(pc.x, i)));
+    }
+#elif SHAPE == 5
+    uint hidden = uint(pc.hidden);
+    for (uint64_t i = DK_GID; i < pc.total; i += DK_GSTRIDE) {
+        uint64_t r = i / hidden;
+        uint c = uint(i - r * hidden);
+        uint64_t s_row = elem(pc.src, int64_t(r) * pc.src_stride);
+        float x1 = ldbf(s_row, c);
+        float y;
+        if (pc.act == 1) {
+            y = siluf(x1) * ldbf(s_row, c + hidden);
+        } else if (pc.act == 2) {
+            y = siluf(ldbf(s_row, c + hidden)) * x1;
+        } else {
+            y = gelu_tanh(x1);
+        }
+        stbf(elem(pc.dst, int64_t(r) * pc.dst_stride), c, y);
+    }
+#elif SHAPE == 6
+    uint cols = uint(pc.cols);
+    for (uint64_t i = DK_GID; i < pc.total; i += DK_GSTRIDE) {
+        uint c = uint(i % cols);
+        float v = ldbf(pc.y, i);
+        IF_SET(pc.bias) {
+            v += ldf(pc.bias, c);
+        }
+        IF_SET(pc.resid) {
+            v = fma(pc.resid_scale, ldbf(pc.resid, i), v);
+        }
+        stbf(pc.y, i, v);
+    }
+#elif SHAPE == 7
+    for (uint64_t i = DK_GID; i < pc.total; i += DK_GSTRIDE) {
+        uint row = uint(i / uint(pc.dim));
+        uint bi = row / uint(pc.s_len);
+        int si = int(row - bi * uint(pc.s_len));
+        if (si >= ldi(pc.lens, bi)) {
+            stbf(pc.x, i, 0.0);
+        }
+    }
+#elif SHAPE == 8
+    for (uint64_t i = DK_GID; i < pc.n; i += DK_GSTRIDE) {
+        float v = ldf(pc.x, i);
+        float y;
+        if (pc.act == 0) {
+            y = gelu_erf(v);
+        } else if (pc.act == 1) {
+            y = v / (1.0 + exp(-1.702 * v));
+        } else {
+            y = gelu_tanh(v);
+        }
+        stf(pc.out_, i, y);
+    }
+#else
+    uint pd = uint(pc.patch_dim);
+    int steps = min(pc.steps, 8);
+    for (uint64_t i = DK_GID; i < pc.total; i += DK_GSTRIDE) {
+        uint64_t r = i / pd;
+        uint64_t base = r * uint64_t(pc.steps) * pd + (i - r * pd);
+        float acc = 0.0;
+        for (int k = 0; k < steps; ++k) {
+            acc += pc.w[k] * ldf(pc.raw, base + uint64_t(k) * pd);
+        }
+        stf(pc.out_, i, acc);
+    }
+#endif
+}

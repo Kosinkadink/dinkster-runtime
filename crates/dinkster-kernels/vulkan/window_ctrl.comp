@@ -1,0 +1,219 @@
+// Per-lane adapter and control-slot kernels, all BF16 (kernels.cu): bypass-LoRA rank scaling,
+// modulated ControlNet residual accumulation and spatially masked AdaIN blending.
+//! variant WIN_LORA_SCALE KIND=0
+//! variant WIN_CTRL_ACCUM KIND=1
+//! variant WIN_ADAIN KIND=2
+
+layout(local_size_x = 256) in;
+
+#if KIND == 0
+// mid[lane, s, r] *= scales[lane, ids[r]] * mask[(lane,) s]
+layout(push_constant, std430) uniform Args {
+    uint64_t mid;
+    uint64_t scales;
+    uint64_t ids;
+    uint64_t mask;
+    int b_lanes;
+    int s_tokens;
+    int rank_sum;
+    int num_adapters;
+    int mask_lane;
+    int flags; // bit 1: mask
+} pc;
+#elif KIND == 1
+// dst[lane, off + tok, c] = (accumulate ? dst : 0) + sc * src[lane % src_b, tok, c] with
+// sc = lane_frame_scales[lane, frame] * block_weight * bilinear(mask[frame % mask_f])
+layout(push_constant, std430) uniform Args {
+    uint64_t src;
+    uint64_t dst;
+    uint64_t lane_frame_scales;
+    uint64_t block_weights;
+    uint64_t mask;
+    int64_t src_b_stride;
+    int64_t dst_b_stride;
+    int64_t dst_tok_offset;
+    int block_idx;
+    float scalar_block_weight;
+    int b_lanes;
+    int src_b;
+    int f;
+    int h_dst;
+    int w_dst;
+    int c;
+    int mask_f;
+    int h_mask;
+    int w_mask;
+    int accumulate;
+    int flags; // bits: 1 lane_frame_scales, 2 block_weights, 4 mask
+    int pad;
+} pc;
+#else
+// x[lane, :, ch] = lerp(x, AdaIN(x, ref[lane % ref_b, :, ch]), alpha * bilinear(mask[0]))
+// with alpha = lane_scales[lane] * block_weight; one workgroup per (lane, channel).
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t ref_;
+    uint64_t lane_scales;
+    uint64_t block_weights;
+    uint64_t mask;
+    int64_t x_b_stride;
+    int64_t ref_b_stride;
+    int block_idx;
+    float scalar_block_weight;
+    int b_lanes;
+    int ref_b;
+    int h_dst;
+    int w_dst;
+    int s_ref;
+    int c;
+    int h_mask;
+    int w_mask;
+    float eps;
+    int flags; // bits: 1 lane_scales, 2 block_weights, 4 mask
+} pc;
+
+shared float s_red[4][256];
+#endif
+
+#if KIND != 0
+// Bilinear resize of one mask plane to (h_dst, w_dst) with align_corners = false and edge
+// clamping, sampled at (yi, xi).
+float sample_mask(uint64_t mask, int mf, int h_mask, int w_mask, int h_dst, int w_dst, int yi, int xi) {
+    uint64_t plane = uint64_t(mf) * uint64_t(h_mask) * uint64_t(w_mask);
+    if (h_mask == h_dst && w_mask == w_dst) {
+        return ldf(mask, plane + uint64_t(yi * w_mask + xi));
+    }
+    float fy = (float(yi) + 0.5) * (float(h_mask) / float(h_dst)) - 0.5;
+    float fx = (float(xi) + 0.5) * (float(w_mask) / float(w_dst)) - 0.5;
+    int y0 = int(floor(fy));
+    int x0 = int(floor(fx));
+    float wy = fy - float(y0);
+    float wx = fx - float(x0);
+    int y1 = clamp(y0 + 1, 0, h_mask - 1);
+    int x1 = clamp(x0 + 1, 0, w_mask - 1);
+    y0 = clamp(y0, 0, h_mask - 1);
+    x0 = clamp(x0, 0, w_mask - 1);
+    float v00 = ldf(mask, plane + uint64_t(y0 * w_mask + x0));
+    float v01 = ldf(mask, plane + uint64_t(y0 * w_mask + x1));
+    float v10 = ldf(mask, plane + uint64_t(y1 * w_mask + x0));
+    float v11 = ldf(mask, plane + uint64_t(y1 * w_mask + x1));
+    float top = v00 + wx * (v01 - v00);
+    float bot = v10 + wx * (v11 - v10);
+    return top + wy * (bot - top);
+}
+#endif
+
+void main() {
+#if KIND == 0
+    uint64_t rank = uint64_t(pc.rank_sum);
+    uint64_t toks = uint64_t(pc.s_tokens);
+    uint64_t total = uint64_t(pc.b_lanes) * toks * rank;
+    for (uint64_t i = DK_GID; i < total; i += DK_GSTRIDE) {
+        uint64_t ls = i / rank;
+        uint64_t r = i - ls * rank;
+        uint64_t lane = ls / toks;
+        uint64_t s = ls - lane * toks;
+        int k = ldi(pc.ids, r);
+        float sc = ldf(pc.scales, lane * uint64_t(pc.num_adapters) + uint64_t(k));
+        if ((pc.flags & 1) != 0) {
+            sc *= ldf(pc.mask, pc.mask_lane != 0 ? ls : s);
+        }
+        stbf(pc.mid, i, ldbf(pc.mid, i) * sc);
+    }
+#elif KIND == 1
+    uint64_t c = uint64_t(pc.c);
+    int hw = pc.h_dst * pc.w_dst;
+    uint64_t fhw = uint64_t(pc.f) * uint64_t(hw);
+    uint64_t total = uint64_t(pc.b_lanes) * fhw * c;
+    float bw = (pc.flags & 2) != 0 ? ldf(pc.block_weights, uint64_t(pc.block_idx)) : pc.scalar_block_weight;
+    bool use_mask = (pc.flags & 4) != 0 && pc.mask_f > 0 && pc.h_mask > 0 && pc.w_mask > 0;
+    for (uint64_t i = DK_GID; i < total; i += DK_GSTRIDE) {
+        uint64_t rem = i / c;
+        uint64_t ch = i - rem * c;
+        uint64_t lane = rem / fhw;
+        uint64_t tok = rem - lane * fhw;
+        int fi = int(tok / uint64_t(hw));
+        int sp = int(tok) - fi * hw;
+
+        float sc = (pc.flags & 1) != 0 ? ldf(pc.lane_frame_scales, lane * uint64_t(pc.f) + uint64_t(fi)) : 1.0;
+        sc *= bw;
+        if (use_mask) {
+            int yi = sp / pc.w_dst;
+            int xi = sp - yi * pc.w_dst;
+            sc *= sample_mask(pc.mask, fi % pc.mask_f, pc.h_mask, pc.w_mask, pc.h_dst, pc.w_dst, yi, xi);
+        }
+        if (pc.accumulate != 0 && sc == 0.0) {
+            continue;
+        }
+        uint64_t s_lane = pc.src_b <= 1 ? 0ul : lane % uint64_t(pc.src_b);
+        float sv = ldbf(pc.src, uint64_t(int64_t(s_lane) * pc.src_b_stride) + tok * c + ch);
+        uint64_t d_off = uint64_t(int64_t(lane) * pc.dst_b_stride + (pc.dst_tok_offset + int64_t(tok)) * int64_t(c)) + ch;
+        float v = pc.accumulate != 0 ? fma(sc, sv, ldbf(pc.dst, d_off)) : sc * sv;
+        stbf(pc.dst, d_off, v);
+    }
+#else
+    uint tid = gl_LocalInvocationID.x;
+    int s_x = pc.h_dst * pc.w_dst;
+    float bw = (pc.flags & 2) != 0 ? ldf(pc.block_weights, uint64_t(pc.block_idx)) : pc.scalar_block_weight;
+    bool use_mask = (pc.flags & 4) != 0 && pc.h_mask > 0 && pc.w_mask > 0;
+    uint64_t c = uint64_t(pc.c);
+    uint64_t groups = uint64_t(pc.b_lanes) * c;
+    for (uint64_t g = uint64_t(dk_group()); g < groups; g += uint64_t(dk_groups())) {
+        uint64_t lane = g / c;
+        uint64_t ch = g - lane * c;
+        float alpha = (pc.flags & 1) != 0 ? ldf(pc.lane_scales, lane) : 1.0;
+        alpha *= bw;
+        if (abs(alpha) < 1e-8) {
+            continue;
+        }
+        uint64_t r_lane = pc.ref_b <= 1 ? 0ul : lane % uint64_t(pc.ref_b);
+        uint64_t x_base = uint64_t(int64_t(lane) * pc.x_b_stride) + ch;
+        uint64_t r_base = uint64_t(int64_t(r_lane) * pc.ref_b_stride) + ch;
+
+        float sum_x = 0.0, sq_x = 0.0, sum_r = 0.0, sq_r = 0.0;
+        for (int s = int(tid); s < s_x; s += 256) {
+            float v = ldbf(pc.x, x_base + uint64_t(s) * c);
+            sum_x += v;
+            sq_x += v * v;
+        }
+        for (int s = int(tid); s < pc.s_ref; s += 256) {
+            float v = ldbf(pc.ref_, r_base + uint64_t(s) * c);
+            sum_r += v;
+            sq_r += v * v;
+        }
+        s_red[0][tid] = sum_x;
+        s_red[1][tid] = sq_x;
+        s_red[2][tid] = sum_r;
+        s_red[3][tid] = sq_r;
+        barrier();
+        for (uint w = 128; w > 0; w >>= 1) {
+            if (tid < w) {
+                for (int k = 0; k < 4; ++k) {
+                    s_red[k][tid] += s_red[k][tid + w];
+                }
+            }
+            barrier();
+        }
+        float mu_x = s_red[0][0] / float(s_x);
+        float var_x = max(0.0, s_red[1][0] / float(s_x) - mu_x * mu_x);
+        float mu_r = s_red[2][0] / float(pc.s_ref);
+        float var_r = max(0.0, s_red[3][0] / float(pc.s_ref) - mu_r * mu_r);
+        float inv_std_x = inversesqrt(var_x + pc.eps);
+        float std_r = sqrt(var_r + pc.eps);
+        barrier();
+
+        for (int s = int(tid); s < s_x; s += 256) {
+            float a = alpha;
+            if (use_mask) {
+                int yi = s / pc.w_dst;
+                int xi = s - yi * pc.w_dst;
+                a *= sample_mask(pc.mask, 0, pc.h_mask, pc.w_mask, pc.h_dst, pc.w_dst, yi, xi);
+            }
+            uint64_t off = x_base + uint64_t(s) * c;
+            float xv = ldbf(pc.x, off);
+            float styled = (xv - mu_x) * inv_std_x * std_r + mu_r;
+            stbf(pc.x, off, xv + a * (styled - xv));
+        }
+    }
+#endif
+}

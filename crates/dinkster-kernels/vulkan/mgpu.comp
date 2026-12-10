@@ -1,0 +1,171 @@
+// Multi-GPU collectives and Ulysses all-to-all scatters over buffers that all live on the
+// dispatching device (kernels.cu `mgpu_*` and `ulysses_*`), BF16 data.
+//! variant MGPU_ALLREDUCE_1RANK KIND=0
+//! variant MGPU_REDUCE_PEERS KIND=1
+//! variant MGPU_SEQ_TO_HEADS KIND=2
+//! variant MGPU_HEADS_TO_SEQ KIND=3
+//! variant MGPU_BCAST_TOKEN KIND=4
+
+layout(local_size_x = 256) in;
+
+// Ring slots and flag spacing of the multi-GPU clique (`MGPU_RING_SLOTS`, `MGPU_FLAG_STRIDE`).
+#define RING_SLOTS 8ul
+
+#if KIND == 0
+// Single-rank all-reduce, one workgroup: seq = ++*local_seq; ring[(seq & 7) * slot_stride + i] =
+// src[i]; ready[0] = seq; out[i] = residual[i] + ring[...]; ack[0] = seq.
+layout(push_constant, std430) uniform Args {
+    uint64_t src;
+    uint64_t residual;
+    uint64_t out_;
+    uint64_t ring;
+    uint64_t local_seq;
+    uint64_t ready;
+    uint64_t ack;
+    int slot_stride;
+    int count;
+    int flags; // bit 1: residual
+    int pad;
+} pc;
+
+shared uint64_t s_seq;
+#elif KIND == 1
+// out[i] = residual[i] + sum over p of peer[p][i], summed in FP32.
+layout(push_constant, std430) uniform Args {
+    uint64_t peer[8];
+    uint64_t residual;
+    uint64_t out_;
+    uint64_t count;
+    int world_size;
+    int flags; // bit 1: residual
+} pc;
+#elif KIND == 2 || KIND == 3
+// SEQ_TO_HEADS: src[b, s, h, d] (strided b, s) -> peer[h / h_local][b, rank * s_local + s,
+//               h % h_local, d]
+// HEADS_TO_SEQ: src[b, s, hl, d] (s over world_size * s_local) -> peer[s / s_local][b, s % s_local,
+//               rank * h_local + hl, d] (strided b, s)
+layout(push_constant, std430) uniform Args {
+    uint64_t peer[8];
+    uint64_t src;
+    int64_t b_stride;
+    int64_t s_stride;
+    int rank;
+    int world_size;
+    int b_count;
+    int s_local;
+    int h_local;
+    int head_dim;
+} pc;
+#else
+// Rank 0 token publish: seq = ++*local_seq; tok_ring[seq & 7] = *cur_tok; *ready = seq.
+layout(push_constant, std430) uniform Args {
+    uint64_t cur_tok;
+    uint64_t tok_ring;
+    uint64_t local_seq;
+    uint64_t ready;
+} pc;
+#endif
+
+void copy_bf16(uint64_t to, uint64_t from) { PU16(to).v[0] = PU16(from).v[0]; }
+
+#if KIND == 2 || KIND == 3
+// RADV and ANV read pc.peer[p] as pc.peer[0] for some invocations when p varies across the
+// subgroup, so the peer is selected with constant indices.
+uint64_t peer_at(int p) {
+    uint64_t a = pc.peer[0];
+    a = p == 1 ? pc.peer[1] : a;
+    a = p == 2 ? pc.peer[2] : a;
+    a = p == 3 ? pc.peer[3] : a;
+    a = p == 4 ? pc.peer[4] : a;
+    a = p == 5 ? pc.peer[5] : a;
+    a = p == 6 ? pc.peer[6] : a;
+    a = p == 7 ? pc.peer[7] : a;
+    return a;
+}
+#endif
+
+void main() {
+#if KIND == 0
+    uint tid = gl_LocalInvocationID.x;
+    if (tid == 0) {
+        uint64_t seq = PU64(pc.local_seq).v[0] + 1ul;
+        PU64(pc.local_seq).v[0] = seq;
+        s_seq = seq;
+    }
+    barrier();
+    uint64_t seq = s_seq;
+    uint64_t ring = pc.ring + (seq & (RING_SLOTS - 1ul)) * uint64_t(pc.slot_stride) * 2ul;
+    // Each invocation reads back only the ring elements it wrote itself.
+    for (int i = int(tid); i < pc.count; i += 256) {
+        copy_bf16(ring + uint64_t(i) * 2ul, pc.src + uint64_t(i) * 2ul);
+    }
+    if (tid == 0) {
+        PU64(pc.ready).v[0] = seq;
+    }
+    for (int i = int(tid); i < pc.count; i += 256) {
+        float acc = (pc.flags & 1) != 0 ? ldbf(pc.residual, uint64_t(i)) : 0.0;
+        acc += ldbf(ring, uint64_t(i));
+        stbf(pc.out_, uint64_t(i), acc);
+    }
+    memoryBarrierBuffer();
+    barrier();
+    if (tid == 0) {
+        PU64(pc.ack).v[0] = seq;
+    }
+#elif KIND == 1
+    for (uint64_t i = DK_GID; i < pc.count; i += DK_GSTRIDE) {
+        float acc = (pc.flags & 1) != 0 ? ldbf(pc.residual, i) : 0.0;
+        for (int p = 0; p < pc.world_size; ++p) {
+            acc += ldbf(pc.peer[p], i);
+        }
+        stbf(pc.out_, i, acc);
+    }
+#elif KIND == 2
+    uint64_t hd = uint64_t(pc.head_dim);
+    uint64_t h_total = uint64_t(pc.world_size) * uint64_t(pc.h_local);
+    uint64_t s_local = uint64_t(pc.s_local);
+    uint64_t s_total = uint64_t(pc.world_size) * s_local;
+    uint64_t hd_local = uint64_t(pc.h_local) * hd;
+    uint64_t total = uint64_t(pc.b_count) * s_local * h_total * hd;
+    for (uint64_t i = DK_GID; i < total; i += DK_GSTRIDE) {
+        uint64_t t1 = i / hd;
+        uint64_t d = i - t1 * hd;
+        uint64_t t2 = t1 / h_total;
+        uint64_t h = t1 - t2 * h_total;
+        uint64_t b = t2 / s_local;
+        uint64_t sl = t2 - b * s_local;
+        int dst_peer = int(h / uint64_t(pc.h_local));
+        uint64_t hl = h - uint64_t(dst_peer) * uint64_t(pc.h_local);
+        uint64_t s_global = uint64_t(pc.rank) * s_local + sl;
+        int64_t src_off = int64_t(b) * pc.b_stride + int64_t(sl) * pc.s_stride + int64_t(h * hd + d);
+        uint64_t dst_off = (b * s_total + s_global) * hd_local + hl * hd + d;
+        copy_bf16(peer_at(dst_peer) + dst_off * 2ul, pc.src + uint64_t(src_off * 2l));
+    }
+#elif KIND == 3
+    uint64_t hd = uint64_t(pc.head_dim);
+    uint64_t h_local = uint64_t(pc.h_local);
+    uint64_t s_local = uint64_t(pc.s_local);
+    uint64_t s_total = uint64_t(pc.world_size) * s_local;
+    uint64_t total = uint64_t(pc.b_count) * s_total * h_local * hd;
+    for (uint64_t i = DK_GID; i < total; i += DK_GSTRIDE) {
+        uint64_t t1 = i / hd;
+        uint64_t d = i - t1 * hd;
+        uint64_t t2 = t1 / h_local;
+        uint64_t hl = t1 - t2 * h_local;
+        uint64_t b = t2 / s_total;
+        uint64_t sg = t2 - b * s_total;
+        int dst_peer = int(sg / s_local);
+        uint64_t sl = sg - uint64_t(dst_peer) * s_local;
+        uint64_t h_global = uint64_t(pc.rank) * h_local + hl;
+        int64_t dst_off = int64_t(b) * pc.b_stride + int64_t(sl) * pc.s_stride + int64_t(h_global * hd + d);
+        copy_bf16(peer_at(dst_peer) + uint64_t(dst_off * 2l), pc.src + i * 2ul);
+    }
+#else
+    if (gl_LocalInvocationID.x == 0 && dk_group() == 0) {
+        uint64_t seq = PU64(pc.local_seq).v[0] + 1ul;
+        PU64(pc.local_seq).v[0] = seq;
+        PI32(pc.tok_ring + (seq & (RING_SLOTS - 1ul)) * 4ul).v[0] = PI32(pc.cur_tok).v[0];
+        PU64(pc.ready).v[0] = seq;
+    }
+#endif
+}

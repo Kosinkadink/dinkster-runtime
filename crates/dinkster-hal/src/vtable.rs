@@ -1360,6 +1360,18 @@ mod vulkan_vtable {
     use std::alloc::Layout;
     use std::sync::Arc;
 
+    /// 0 on success; otherwise -1, after printing the error, since the C-style return code
+    /// cannot carry it.
+    fn rc<T>(r: anyhow::Result<T>) -> i32 {
+        match r {
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("dinkster Vulkan HAL: {e:#}");
+                -1
+            }
+        }
+    }
+
     #[inline]
     unsafe fn ctx_ref<'a>(p: *mut RawCudaCtx) -> Option<&'a Arc<DeviceContext>> {
         (p as *const Arc<DeviceContext>).as_ref()
@@ -1369,7 +1381,31 @@ mod vulkan_vtable {
         vulkan::device_count() as i32
     }
 
-    unsafe fn vk_bind_thread(_ctx: *mut RawCudaCtx) {}
+    thread_local! {
+        /// The device context this thread opened or bound last.
+        static BOUND: std::cell::RefCell<std::sync::Weak<DeviceContext>> =
+            const { std::cell::RefCell::new(std::sync::Weak::new()) };
+    }
+
+    fn bind(ctx: &Arc<DeviceContext>) {
+        BOUND.with(|b| *b.borrow_mut() = Arc::downgrade(ctx));
+    }
+
+    /// The context bound to this thread, or the only open one. `None` on a host with several
+    /// open devices and no binding, since a device address is valid only on its own device.
+    fn current_ctx() -> Option<Arc<DeviceContext>> {
+        if let Some(c) = BOUND.with(|b| b.borrow().upgrade()) {
+            return Some(c);
+        }
+        let all = vulkan::contexts();
+        (all.len() == 1).then(|| Arc::clone(&all[0]))
+    }
+
+    unsafe fn vk_bind_thread(ctx: *mut RawCudaCtx) {
+        if let Some(c) = ctx_ref(ctx) {
+            bind(c);
+        }
+    }
 
     unsafe fn vk_device_ordinal(ctx: *mut RawCudaCtx) -> i32 {
         ctx_ref(ctx).map_or(0, |c| c.ordinal() as i32)
@@ -1385,6 +1421,7 @@ mod vulkan_vtable {
         }
         match DeviceContext::open(device_ordinal as usize, budget_bytes) {
             Ok(ctx) => {
+                bind(&ctx);
                 *out_ctx = Box::into_raw(Box::new(ctx)) as *mut RawCudaCtx;
                 0
             }
@@ -1657,7 +1694,7 @@ mod vulkan_vtable {
             return -1;
         }
         let s = Stream::from_raw(stream);
-        if s.memcpy_h2d(dst as u64, src as *const u8, bytes).is_ok() { 0 } else { -1 }
+        rc(s.memcpy_h2d(dst as u64, src as *const u8, bytes))
     }
 
     unsafe fn vk_memcpy_d2h(
@@ -1673,27 +1710,145 @@ mod vulkan_vtable {
             return -1;
         }
         let s = Stream::from_raw(stream);
-        if s.memcpy_d2h(dst as *mut u8, src as u64, bytes).is_ok() { 0 } else { -1 }
+        rc(s.memcpy_d2h(dst as *mut u8, src as u64, bytes))
     }
 
+    /// `stream`, or the context's compute stream when `stream` is null (the default stream).
+    unsafe fn stream_or_default(ctx: *mut RawCudaCtx, stream: *mut c_void) -> *mut c_void {
+        if stream.is_null() {
+            vk_compute_stream(ctx)
+        } else {
+            stream
+        }
+    }
+
+    /// Copies pageable host memory to the device. The stream copies the source into staging
+    /// memory before this returns, so the caller may reuse it at once.
     unsafe fn vk_memcpy_h2d_staged(
-        _ctx: *mut RawCudaCtx,
+        ctx: *mut RawCudaCtx,
         dst_dev: *mut c_void,
         src_unpinned: *const c_void,
         bytes: usize,
         stream: *mut c_void,
     ) -> i32 {
-        vk_memcpy_h2d(dst_dev, src_unpinned, bytes, stream)
+        vk_memcpy_h2d(dst_dev, src_unpinned, bytes, stream_or_default(ctx, stream))
     }
 
+    /// Copies device memory into pageable host memory and returns once `dst_unpinned` holds
+    /// it: a pageable destination is written when the stream retires the copy, so the stream
+    /// is drained first.
     unsafe fn vk_memcpy_d2h_staged(
-        _ctx: *mut RawCudaCtx,
+        ctx: *mut RawCudaCtx,
         dst_unpinned: *mut c_void,
         src_dev: *const c_void,
         bytes: usize,
         stream: *mut c_void,
     ) -> i32 {
-        vk_memcpy_d2h(dst_unpinned, src_dev, bytes, stream)
+        let stream = stream_or_default(ctx, stream);
+        let rc = vk_memcpy_d2h(dst_unpinned, src_dev, bytes, stream);
+        if rc != 0 || bytes == 0 {
+            return rc;
+        }
+        vk_stream_sync(stream)
+    }
+
+    /// Pinned host memory that kernels of this thread's device read and write through a device
+    /// address (`cudaHostAllocMapped | cudaHostAllocPortable`).
+    unsafe fn vk_host_alloc_mapped_portable(
+        bytes: usize,
+        out_host_ptr: *mut *mut c_void,
+        out_dev_ptr: *mut *mut c_void,
+    ) -> i32 {
+        if out_host_ptr.is_null() || out_dev_ptr.is_null() {
+            return -1;
+        }
+        let Some(ctx) = current_ctx() else { return -1 };
+        let mut host = std::ptr::null_mut();
+        let rc = vk_host_alloc_pinned(bytes, &mut host);
+        if rc != 0 {
+            return rc;
+        }
+        match ctx.shared.host_device_address(host as usize, bytes.max(1)) {
+            Some(addr) => {
+                *out_host_ptr = host;
+                *out_dev_ptr = addr as *mut c_void;
+                0
+            }
+            None => {
+                vk_host_free_pinned(host);
+                -1
+            }
+        }
+    }
+
+    unsafe fn vk_gemm_prewarm(
+        _ctx: *mut RawCudaCtx,
+        _m: i64,
+        _n: i64,
+        _k: i64,
+        dtype_code: i32,
+        _has_bias: i32,
+    ) -> i32 {
+        if vulkan::gemm::supports_dtype(dtype_code) { 0 } else { -1 }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn vk_gemm_float(
+        ctx: *mut RawCudaCtx,
+        a: *const c_void,
+        b: *const c_void,
+        bias: *const c_void,
+        out: *mut c_void,
+        m: i64,
+        n: i64,
+        k: i64,
+        dtype_code: i32,
+        alpha: f32,
+        beta: f32,
+    ) -> i32 {
+        let Some(c) = ctx_ref(ctx) else { return -1 };
+        let r = vulkan::gemm::gemm(
+            &c.compute, a as u64, b as u64, bias as u64, out as u64, m, n, k, dtype_code, alpha,
+            beta,
+        );
+        rc(r)
+    }
+
+    unsafe fn vk_gemm_s8_s32(
+        ctx: *mut RawCudaCtx,
+        a: *const i8,
+        b: *const i8,
+        out: *mut i32,
+        m: i64,
+        n: i64,
+        k: i64,
+    ) -> i32 {
+        let Some(c) = ctx_ref(ctx) else { return -1 };
+        let r = vulkan::gemm::gemm_s8_s32(&c.compute, a as u64, b as u64, out as u64, m, n, k);
+        rc(r)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn vk_gemm_fp8_bf16(
+        ctx: *mut RawCudaCtx,
+        a: *const c_void,
+        b: *const c_void,
+        sa: *const f32,
+        sb: *const f32,
+        bias: *const c_void,
+        out: *mut c_void,
+        m: i64,
+        n: i64,
+        k: i64,
+        alpha: f32,
+        beta: f32,
+    ) -> i32 {
+        let Some(c) = ctx_ref(ctx) else { return -1 };
+        let r = vulkan::gemm::gemm_fp8_bf16(
+            &c.compute, a as u64, b as u64, sa as u64, sb as u64, bias as u64, out as u64, m, n,
+            k, alpha, beta,
+        );
+        rc(r)
     }
 
     unsafe fn vk_memcpy_d2d(
@@ -1709,7 +1864,7 @@ mod vulkan_vtable {
             return -1;
         }
         let s = Stream::from_raw(stream);
-        if s.memcpy_d2d(dst as u64, src as u64, bytes).is_ok() { 0 } else { -1 }
+        rc(s.memcpy_d2d(dst as u64, src as u64, bytes))
     }
 
     unsafe fn vk_memcpy_2d_d2d(
@@ -1748,7 +1903,7 @@ mod vulkan_vtable {
             return -1;
         }
         let s = Stream::from_raw(stream);
-        if s.memset(dst as u64, val as u8, bytes).is_ok() { 0 } else { -1 }
+        rc(s.memset(dst as u64, val as u8, bytes))
     }
 
     unsafe fn vk_stream_sync(stream: *mut c_void) -> i32 {
@@ -1756,7 +1911,7 @@ mod vulkan_vtable {
             return -1;
         }
         let s = Stream::from_raw(stream);
-        if s.synchronize().is_ok() { 0 } else { -1 }
+        rc(s.synchronize())
     }
 
     unsafe fn vk_event_create(out_ev: *mut *mut c_void) -> i32 {
@@ -1785,7 +1940,7 @@ mod vulkan_vtable {
             return -1;
         };
         let e = &*(ev as *const Event);
-        if e.record(&s).is_ok() { 0 } else { -1 }
+        rc(e.record(&s))
     }
 
     unsafe fn vk_stream_wait_event(stream: *mut c_void, ev: *mut c_void) -> i32 {
@@ -1794,7 +1949,7 @@ mod vulkan_vtable {
         }
         let s = Stream::from_raw(stream);
         let e = &*(ev as *const Event);
-        if e.wait_on(s).is_ok() { 0 } else { -1 }
+        rc(e.wait_on(s))
     }
 
     unsafe fn vk_event_sync(ev: *mut c_void) -> i32 {
@@ -1802,12 +1957,12 @@ mod vulkan_vtable {
             return -1;
         }
         let e = &*(ev as *const Event);
-        if e.synchronize().is_ok() { 0 } else { -1 }
+        rc(e.synchronize())
     }
 
     unsafe fn vk_graph_begin(ctx: *mut RawCudaCtx) -> i32 {
         let Some(c) = ctx_ref(ctx) else { return -1 };
-        if c.compute.begin_capture().is_ok() { 0 } else { -1 }
+        rc(c.compute.begin_capture())
     }
 
     unsafe fn vk_graph_end(ctx: *mut RawCudaCtx, out_exec: *mut *mut c_void) -> i32 {
@@ -1833,7 +1988,7 @@ mod vulkan_vtable {
         }
         let Some(c) = ctx_ref(ctx) else { return -1 };
         let g = &*(exec as *const Graph);
-        if c.compute.launch(g).is_ok() { 0 } else { -1 }
+        rc(c.compute.launch(g))
     }
 
     unsafe fn vk_graph_destroy(exec: *mut c_void) {
@@ -1882,7 +2037,7 @@ mod vulkan_vtable {
         ipc_close_handle: cpu_stubs::dk_ipc_close_handle,
         ipc_alloc_exportable: cpu_stubs::dk_ipc_alloc_exportable,
         ipc_free_exportable: cpu_stubs::dk_ipc_free_exportable,
-        host_alloc_mapped_portable: cpu_stubs::dk_host_alloc_mapped_portable,
+        host_alloc_mapped_portable: vk_host_alloc_mapped_portable,
         event_create_on_ctx: vk_event_create_on_ctx,
         nvml_delta_bytes: vk_nvml_delta,
         wddm_pressure: vk_wddm_pressure,
@@ -1923,10 +2078,10 @@ mod vulkan_vtable {
         graph_end_capture: vk_graph_end,
         graph_launch: vk_graph_launch,
         graph_destroy: vk_graph_destroy,
-        gemm_prewarm: cpu_stubs::dk_gemm_prewarm,
-        gemm_float: cpu_stubs::dk_gemm_float,
-        gemm_s8_s32: cpu_stubs::dk_gemm_s8_s32,
-        gemm_fp8_bf16: cpu_stubs::dk_gemm_fp8_bf16,
+        gemm_prewarm: vk_gemm_prewarm,
+        gemm_float: vk_gemm_float,
+        gemm_s8_s32: vk_gemm_s8_s32,
+        gemm_fp8_bf16: vk_gemm_fp8_bf16,
         gemm_mxfp8_bf16: cpu_stubs::dk_gemm_mxfp8_bf16,
         capabilities: vk_capabilities,
         max_single_alloc_bytes: vk_max_single_alloc,

@@ -211,8 +211,16 @@ fn build_nvcc_command(nvcc: &Path, launcher: Option<&str>) -> Command {
     }
 }
 
+#[cfg(feature = "vulkan")]
+include!("vulkan/shader_build.rs");
+
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(dk_no_cuda)");
+    #[cfg(feature = "vulkan")]
+    {
+        let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("vulkan");
+        compile_vulkan_shaders(&dir, &[dir.join("common.glsl")], "vk_kernels.rs", "Kernel");
+    }
     println!("cargo:rustc-check-cfg=cfg(dk_has_cuda_hal)");
     println!("cargo:rustc-check-cfg=cfg(dk_has_metal_hal)");
     println!("cargo:rerun-if-changed=cuda/hal.cu");

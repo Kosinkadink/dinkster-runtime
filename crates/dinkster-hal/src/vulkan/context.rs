@@ -1,18 +1,21 @@
 //! One opened Vulkan device: queues and streams, budgeted buffer-device-address allocations,
 //! staging and pinned-host import, and zero-spill memory telemetry.
 
-use super::instance::{instance, PhysicalDeviceInfo};
+use super::instance::{instance, Bfloat16Features, PhysicalDeviceInfo, BFLOAT16_EXTENSION};
+use super::kernel::{Pipelines, ShaderCaps};
 use super::stream::{BufRef, QueueSlot, Stream};
 use super::wddm;
 use crate::{CudaMemoryTelemetry, WddmDriverMode};
 use anyhow::{anyhow, bail, Context as _, Result};
 use ash::vk;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 /// Allocation granularity, matching the 2 MiB VMM granularity the CUDA path accounts with.
 pub const GRANULARITY: usize = 2 << 20;
+/// Size of each device's zeroed null page.
+pub const NULL_PAGE_BYTES: usize = 64 << 10;
 /// Staging buffers kept for reuse after their copies retire.
 const STAGING_POOL_MAX_BYTES: usize = 256 << 20;
 /// Alignment and size rounding of pinned host allocations, a multiple of every driver's
@@ -167,6 +170,11 @@ fn wddm_headroom_bytes() -> usize {
 }
 
 pub(crate) fn pinned_quota_bytes(wddm: bool) -> usize {
+    pinned_quota_for_total(host_ram().0, wddm)
+}
+
+/// The pinned-host quota for a host with `total` bytes of RAM (`hal.cu` `pinned_quota_bytes`).
+pub(crate) fn pinned_quota_for_total(total: usize, wddm: bool) -> usize {
     if let Some(m) = std::env::var("DK_MAX_PINNED_HOST_MIB")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -174,7 +182,6 @@ pub(crate) fn pinned_quota_bytes(wddm: bool) -> usize {
     {
         return m << 20;
     }
-    let (total, _) = host_ram();
     if wddm {
         ((total / 100) * 35).max(128 << 20)
     } else {
@@ -205,9 +212,13 @@ pub(crate) struct Staging {
 unsafe impl Send for Staging {}
 
 struct DeviceAlloc {
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
+    /// Buffers at consecutive device addresses, each `span` bytes but the last. Allocations
+    /// above the device's buffer size limit need more than one.
+    buffers: Vec<vk::Buffer>,
+    /// The memory behind `buffers`: one block they share, or one block each.
+    memories: Vec<vk::DeviceMemory>,
     size: u64,
+    span: u64,
     /// Imported pinned host memory is owned by the pinned-range registry, not by `dk_vmm_free`.
     imported: bool,
 }
@@ -230,9 +241,19 @@ pub struct DeviceShared {
     staging_free: Mutex<Vec<Staging>>,
     imports: Mutex<BTreeMap<usize, HostImport>>,
     import_failed: Mutex<std::collections::BTreeSet<usize>>,
+    pub caps: ShaderCaps,
+    pub(crate) pipelines: Pipelines,
+    /// Zeroed device memory that kernels read in place of an absent optional pointer.
+    pub null_page: u64,
     /// Held while completed batches are taken off any stream of this device, so their host
     /// copies run in dependency order and each stream's oldest batch stays put meanwhile.
     pub(crate) retire: Mutex<()>,
+    /// `bufferDeviceAddressCaptureReplay` is enabled, so an allocation above the memory
+    /// allocation limit can place several memory blocks at consecutive device addresses.
+    capture_replay: bool,
+    /// Largest buffer `alloc_device` creates: the device's `maxBufferSize`, lowered by tests to
+    /// exercise allocations that span buffers on any driver.
+    pub(crate) buffer_limit: AtomicU64,
 }
 
 impl DeviceShared {
@@ -277,16 +298,163 @@ impl DeviceShared {
             | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
     }
 
-    /// Allocates `size` bytes of device memory and returns its buffer device address.
+    /// Largest allocation the device can back: one memory block bound to several buffers, or
+    /// with capture-replay addresses several blocks, as large as the budget admits.
+    pub(crate) fn max_device_alloc(&self) -> u64 {
+        if self.capture_replay {
+            u64::MAX
+        } else {
+            self.info.max_memory_allocation_size
+        }
+    }
+
+    /// Allocates `size` bytes of device memory and returns its buffer device address. Sizes
+    /// above the buffer size limit get several buffers at consecutive device addresses, so
+    /// kernels address the whole range from the returned pointer.
     fn alloc_device(&self, size: u64, unified: bool) -> std::result::Result<u64, i32> {
-        if size > self.info.max_memory_allocation_size || size > self.info.max_buffer_size {
+        let info = self.info;
+        let max_buffer = self.buffer_limit.load(Ordering::Relaxed);
+        let single = info.max_memory_allocation_size.min(max_buffer);
+        if size <= single {
+            return self.place(self.alloc_shared(size, size, unified)?);
+        }
+        if size > self.max_device_alloc() {
             return Err(code::TOO_LARGE);
         }
+        let gran = GRANULARITY as u64;
+        let shared = if size <= info.max_memory_allocation_size {
+            self.alloc_shared(size, max_buffer / gran * gran, unified)
+                .and_then(|a| self.place(a))
+        } else {
+            Err(code::TOO_LARGE)
+        };
+        match shared {
+            Err(code::TOO_LARGE) if self.capture_replay => {
+                self.place(self.alloc_replay(size, single / gran * gran, unified)?)
+            }
+            r => r,
+        }
+    }
+
+    /// One memory block of `size` bytes bound to buffers of `span` bytes at consecutive offsets.
+    fn alloc_shared(
+        &self,
+        size: u64,
+        span: u64,
+        unified: bool,
+    ) -> std::result::Result<DeviceAlloc, i32> {
         let d = &self.device;
-        let buffer = self
-            .create_buffer(size, Self::device_usage(), false)
-            .map_err(|_| code::OUT_OF_MEMORY)?;
-        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        let mut a = DeviceAlloc {
+            buffers: Vec::new(),
+            memories: Vec::new(),
+            size,
+            span,
+            imported: false,
+        };
+        let (mut bits, mut end, mut off) = (u32::MAX, 0u64, 0u64);
+        while off < size {
+            let Ok(b) = self.create_buffer(span.min(size - off), Self::device_usage(), false)
+            else {
+                self.destroy_alloc(a);
+                return Err(code::OUT_OF_MEMORY);
+            };
+            a.buffers.push(b);
+            let req = unsafe { d.get_buffer_memory_requirements(b) };
+            if off % req.alignment.max(1) != 0 {
+                self.destroy_alloc(a);
+                return Err(code::TOO_LARGE);
+            }
+            bits &= req.memory_type_bits;
+            end = off + req.size;
+            off += span;
+        }
+        let memory = match self.allocate(end, bits, unified, None) {
+            Ok(m) => m,
+            Err(c) => {
+                self.destroy_alloc(a);
+                return Err(c);
+            }
+        };
+        a.memories.push(memory);
+        for (k, &b) in a.buffers.iter().enumerate() {
+            if unsafe { d.bind_buffer_memory(b, memory, k as u64 * span) }.is_err() {
+                self.destroy_alloc(a);
+                return Err(code::OUT_OF_MEMORY);
+            }
+        }
+        Ok(a)
+    }
+
+    /// One memory block per `span` bytes, each placed with a capture-replay address directly
+    /// below the next one. The last block is allocated first, wherever the driver puts it.
+    fn alloc_replay(
+        &self,
+        size: u64,
+        span: u64,
+        unified: bool,
+    ) -> std::result::Result<DeviceAlloc, i32> {
+        let d = &self.device;
+        let count = size.div_ceil(span) as usize;
+        let mut a = DeviceAlloc {
+            buffers: Vec::with_capacity(count),
+            memories: Vec::with_capacity(count),
+            size,
+            span,
+            imported: false,
+        };
+        let mut want = 0u64;
+        for k in (0..count).rev() {
+            let off = k as u64 * span;
+            let Ok(b) = self.create_buffer(span.min(size - off), Self::device_usage(), false)
+            else {
+                self.destroy_alloc(a);
+                return Err(code::OUT_OF_MEMORY);
+            };
+            a.buffers.push(b);
+            let req = unsafe { d.get_buffer_memory_requirements(b) };
+            let memory = match self.allocate(req.size, req.memory_type_bits, unified, Some(want)) {
+                Ok(m) => m,
+                Err(c) => {
+                    self.destroy_alloc(a);
+                    return Err(c);
+                }
+            };
+            a.memories.push(memory);
+            if unsafe { d.bind_buffer_memory(b, memory, 0) }.is_err() {
+                self.destroy_alloc(a);
+                return Err(code::OUT_OF_MEMORY);
+            }
+            let addr = unsafe {
+                d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b))
+            };
+            match addr.checked_sub(span) {
+                _ if want != 0 && addr != want => {
+                    self.destroy_alloc(a);
+                    return Err(code::TOO_LARGE);
+                }
+                Some(w) => want = w,
+                None if k == 0 => {}
+                None => {
+                    self.destroy_alloc(a);
+                    return Err(code::TOO_LARGE);
+                }
+            }
+        }
+        a.buffers.reverse();
+        a.memories.reverse();
+        Ok(a)
+    }
+
+    /// Allocates device-addressable memory of a type in `bits`, at the capture-replay address
+    /// `replay` when given (0 lets the driver choose a replayable address).
+    fn allocate(
+        &self,
+        size: u64,
+        bits: u32,
+        unified: bool,
+        replay: Option<u64>,
+    ) -> std::result::Result<vk::DeviceMemory, i32> {
+        use vk::MemoryAllocateFlags as A;
         use vk::MemoryPropertyFlags as F;
         let prefs: &[F] = if unified {
             &[
@@ -297,43 +465,47 @@ impl DeviceShared {
         } else {
             &[F::DEVICE_LOCAL]
         };
-        let Some(ty) = self.pick_type(req.memory_type_bits, prefs) else {
-            unsafe { d.destroy_buffer(buffer, None) };
-            return Err(code::OUT_OF_MEMORY);
+        let ty = self.pick_type(bits, prefs).ok_or(code::OUT_OF_MEMORY)?;
+        let flags = if replay.is_some() {
+            A::DEVICE_ADDRESS | A::DEVICE_ADDRESS_CAPTURE_REPLAY
+        } else {
+            A::DEVICE_ADDRESS
         };
-        let mut flags =
-            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let info = vk::MemoryAllocateInfo::default()
-            .allocation_size(req.size)
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(flags);
+        let mut at = vk::MemoryOpaqueCaptureAddressAllocateInfo::default()
+            .opaque_capture_address(replay.unwrap_or(0));
+        let mut info = vk::MemoryAllocateInfo::default()
+            .allocation_size(size)
             .memory_type_index(ty)
             .push_next(&mut flags);
-        let memory = match unsafe { d.allocate_memory(&info, None) } {
-            Ok(m) => m,
-            Err(_) => {
-                unsafe { d.destroy_buffer(buffer, None) };
-                return Err(code::OUT_OF_MEMORY);
-            }
-        };
-        if unsafe { d.bind_buffer_memory(buffer, memory, 0) }.is_err() {
-            unsafe {
-                d.destroy_buffer(buffer, None);
-                d.free_memory(memory, None);
-            }
-            return Err(code::OUT_OF_MEMORY);
+        if replay.is_some() {
+            info = info.push_next(&mut at);
         }
-        let address = unsafe {
-            d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
+        match unsafe { self.device.allocate_memory(&info, None) } {
+            Ok(m) => Ok(m),
+            Err(vk::Result::ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS) => Err(code::TOO_LARGE),
+            Err(_) => Err(code::OUT_OF_MEMORY),
+        }
+    }
+
+    /// Registers `a` once its buffers sit at consecutive device addresses, and returns its base.
+    fn place(&self, a: DeviceAlloc) -> std::result::Result<u64, i32> {
+        let d = &self.device;
+        let addr = |b: vk::Buffer| unsafe {
+            d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(b))
         };
-        lock(&self.allocs).insert(
-            address,
-            DeviceAlloc {
-                buffer,
-                memory,
-                size,
-                imported: false,
-            },
-        );
-        Ok(address)
+        let base = addr(a.buffers[0]);
+        let consecutive = a
+            .buffers
+            .iter()
+            .enumerate()
+            .all(|(k, &b)| addr(b) == base + k as u64 * a.span);
+        if !consecutive {
+            self.destroy_alloc(a);
+            return Err(code::TOO_LARGE);
+        }
+        lock(&self.allocs).insert(base, a);
+        Ok(base)
     }
 
     fn take_alloc(&self, address: u64) -> Option<DeviceAlloc> {
@@ -347,19 +519,43 @@ impl DeviceShared {
 
     fn destroy_alloc(&self, a: DeviceAlloc) {
         unsafe {
-            self.device.destroy_buffer(a.buffer, None);
-            self.device.free_memory(a.memory, None);
+            for b in a.buffers {
+                self.device.destroy_buffer(b, None);
+            }
+            for m in a.memories {
+                self.device.free_memory(m, None);
+            }
         }
+    }
+
+    /// The buffer holding device address `address`, and how many of the `len` bytes from
+    /// there that buffer holds, when the whole range lies inside one live allocation.
+    pub fn segment(&self, address: u64, len: usize) -> Option<(BufRef, usize)> {
+        let allocs = lock(&self.allocs);
+        let (&base, a) = allocs.range(..=address).next_back()?;
+        // Offsets from `base`: capture-replay allocations can end at the top of the address
+        // space, where `base + size` would overflow.
+        let off = address - base;
+        if off.checked_add(len as u64).is_none_or(|end| end > a.size) {
+            return None;
+        }
+        let k = (off / a.span).min(a.buffers.len() as u64 - 1);
+        let start = base + k * a.span;
+        let held = (a.span - (address - start)).min(len as u64) as usize;
+        Some((
+            BufRef {
+                buffer: a.buffers[k as usize],
+                offset: address - start,
+            },
+            held,
+        ))
     }
 
     /// Maps a device address range back to the buffer that contains it.
     pub fn resolve(&self, address: u64, len: usize) -> Option<BufRef> {
-        let allocs = lock(&self.allocs);
-        let (&base, a) = allocs.range(..=address).next_back()?;
-        (address + len as u64 <= base + a.size).then_some(BufRef {
-            buffer: a.buffer,
-            offset: address - base,
-        })
+        self.segment(address, len)
+            .filter(|&(_, held)| held == len)
+            .map(|(b, _)| b)
     }
 
     fn host_import_slice_cap(&self) -> usize {
@@ -396,9 +592,10 @@ impl DeviceShared {
         lock(&self.allocs).insert(
             imp.address,
             DeviceAlloc {
-                buffer: imp.buffer,
-                memory: imp.memory,
+                buffers: vec![imp.buffer],
+                memories: vec![imp.memory],
                 size: imp.len as u64,
+                span: imp.len as u64,
                 imported: true,
             },
         );
@@ -469,6 +666,12 @@ impl DeviceShared {
         base: usize,
         len: usize,
     ) -> Result<HostImport> {
+        // RADV and ANV accept a larger import without an error and then copy wrong bytes from
+        // past the limit, so such a range is staged instead.
+        let limit = self.info.max_memory_allocation_size.min(self.info.max_buffer_size);
+        if len as u64 > limit {
+            bail!("pinned range of {len} bytes exceeds the device's {limit}-byte buffer limit");
+        }
         let d = &self.device;
         let handle_type = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
         let mut props = vk::MemoryHostPointerPropertiesEXT::default();
@@ -601,9 +804,9 @@ impl Drop for DeviceShared {
                 d.free_memory(s.memory, None);
             }
             for (_, a) in std::mem::take(&mut *lock(&self.allocs)) {
-                d.destroy_buffer(a.buffer, None);
-                d.free_memory(a.memory, None);
+                self.destroy_alloc(a);
             }
+            self.pipelines.destroy(d);
             d.destroy_device(None);
         }
     }
@@ -631,6 +834,37 @@ pub struct DeviceContext {
     nonlocal_baseline: usize,
     workspace: Mutex<(u64, usize)>,
     deferred: Mutex<Vec<(DeviceAlloc, u64, u64)>>,
+}
+
+/// The device's default subgroup size and whether compute shaders get clustered subgroup
+/// operations with subgroups of at least 8 invocations (see `ShaderCaps::subgroup_clustered`).
+fn subgroup_caps(info: &PhysicalDeviceInfo) -> (u32, bool) {
+    let Ok(inst) = instance() else {
+        return (0, false);
+    };
+    let mut sub = vk::PhysicalDeviceSubgroupProperties::default();
+    let mut s13 = vk::PhysicalDeviceVulkan13Properties::default();
+    let is13 = info.api_version >= vk::API_VERSION_1_3;
+    let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut sub);
+    if is13 {
+        props = props.push_next(&mut s13);
+    }
+    unsafe {
+        inst.instance
+            .get_physical_device_properties2(info.handle, &mut props)
+    };
+    // Without subgroup size control the driver compiles with its default size.
+    let min_size = if is13 {
+        s13.min_subgroup_size
+    } else {
+        sub.subgroup_size
+    };
+    let clustered = sub.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
+        && sub
+            .supported_operations
+            .contains(vk::SubgroupFeatureFlags::CLUSTERED)
+        && min_size >= 8;
+    (sub.subgroup_size, clustered)
 }
 
 fn pick_families(fams: &[vk::QueueFamilyProperties]) -> Option<(u32, u32, u32)> {
@@ -716,6 +950,8 @@ impl DeviceContext {
         let mut s12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut s13 = vk::PhysicalDeviceVulkan13Features::default();
         let is13 = info.api_version >= vk::API_VERSION_1_3;
+        let mut caps;
+        let capture_replay;
         let device = {
             let mut q = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut s11)
@@ -728,10 +964,43 @@ impl DeviceContext {
                     .get_physical_device_features2(info.handle, &mut q)
             };
             let base = q.features;
+            let (sub_size, sub_clustered) = subgroup_caps(info);
+            caps = ShaderCaps {
+                int64: base.shader_int64 != 0,
+                int16: base.shader_int16 != 0,
+                storage16: s11.storage_buffer16_bit_access != 0,
+                storage8: s12.storage_buffer8_bit_access != 0,
+                float16: s12.shader_float16 != 0,
+                int8: s12.shader_int8 != 0,
+                subgroup_size: sub_size,
+                // DINKSTER_VULKAN_SUBGROUP_OPS=0 keeps the shared-memory reductions, for
+                // comparing both variants on one device.
+                subgroup_clustered: sub_clustered
+                    && std::env::var("DINKSTER_VULKAN_SUBGROUP_OPS").as_deref() != Ok("0"),
+                coop_f16: false,
+                coop_bf16: false,
+            };
+            // Cooperative-matrix kernels use the Vulkan memory model (subgroup scopes) and FP16
+            // or BF16 arithmetic types. DINKSTER_VULKAN_COOP_MATRIX=0 keeps the portable
+            // kernels, for comparing both variants on one device.
+            // The 64x64 tile kernel needs at least four subgroups per 256-invocation workgroup
+            // and 20 KiB of shared memory.
+            let coop_wanted = std::env::var("DINKSTER_VULKAN_COOP_MATRIX").as_deref() != Ok("0")
+                && s12.vulkan_memory_model != 0
+                && (1..=64).contains(&caps.subgroup_size)
+                && info.limits.max_compute_shared_memory_size >= 20 << 10;
+            let coop = info.coop_matrix;
+            let use_coop = coop_wanted && (coop.f16 || coop.bf16);
+            caps.coop_f16 = use_coop && coop.f16 && s12.shader_float16 != 0;
+            caps.coop_bf16 = use_coop && coop.bf16;
             let mut f = vk::PhysicalDeviceFeatures::default()
                 .shader_int64(base.shader_int64 != 0)
                 .shader_int16(base.shader_int16 != 0);
             f.shader_float64 = base.shader_float64;
+            // Capture-replay addresses are only needed where one memory block cannot exceed
+            // the buffer size limit (RADV), so other drivers keep their default placement.
+            capture_replay = s12.buffer_device_address_capture_replay != 0
+                && info.max_memory_allocation_size <= info.max_buffer_size;
             let mut e11 = vk::PhysicalDeviceVulkan11Features::default()
                 .storage_buffer16_bit_access(s11.storage_buffer16_bit_access != 0);
             let mut e12 = vk::PhysicalDeviceVulkan12Features::default()
@@ -742,7 +1011,8 @@ impl DeviceContext {
                 .storage_buffer8_bit_access(s12.storage_buffer8_bit_access != 0)
                 .vulkan_memory_model(s12.vulkan_memory_model != 0)
                 .vulkan_memory_model_device_scope(s12.vulkan_memory_model_device_scope != 0)
-                .scalar_block_layout(s12.scalar_block_layout != 0);
+                .scalar_block_layout(s12.scalar_block_layout != 0)
+                .buffer_device_address_capture_replay(capture_replay);
             let mut e13 = vk::PhysicalDeviceVulkan13Features::default()
                 .subgroup_size_control(s13.subgroup_size_control != 0)
                 .compute_full_subgroups(s13.compute_full_subgroups != 0)
@@ -754,6 +1024,19 @@ impl DeviceContext {
             if info.has_external_memory_host {
                 exts.push(ash::ext::external_memory_host::NAME.as_ptr());
             }
+            let mut coop_e =
+                vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+            let mut bf16_e = Bfloat16Features {
+                shader_bfloat16_type: 1,
+                shader_bfloat16_cooperative_matrix: 1,
+                ..Default::default()
+            };
+            if use_coop {
+                exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+            }
+            if caps.coop_bf16 {
+                exts.push(BFLOAT16_EXTENSION.as_ptr());
+            }
             let mut ci = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queue_infos)
                 .enabled_extension_names(&exts)
@@ -763,12 +1046,21 @@ impl DeviceContext {
             if is13 {
                 ci = ci.push_next(&mut e13);
             }
+            if use_coop {
+                ci = ci.push_next(&mut coop_e);
+            }
+            if caps.coop_bf16 {
+                bf16_e.p_next = ci.p_next as *mut std::ffi::c_void;
+                ci.p_next = &bf16_e as *const Bfloat16Features as *const std::ffi::c_void;
+            }
             unsafe { inst.instance.create_device(info.handle, &ci, None) }
                 .with_context(|| format!("vkCreateDevice failed on '{}'", info.name))?
         };
         Self::finish(
             info,
             device,
+            caps,
+            capture_replay,
             (cf, df, di),
             heap,
             usage_before,
@@ -780,6 +1072,8 @@ impl DeviceContext {
     fn finish(
         info: &'static PhysicalDeviceInfo,
         device: ash::Device,
+        caps: ShaderCaps,
+        capture_replay: bool,
         (cf, df, di): (u32, u32, u32),
         heap: usize,
         usage_before: u64,
@@ -799,6 +1093,13 @@ impl DeviceContext {
             F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED,
             F::HOST_VISIBLE | F::HOST_COHERENT,
         ];
+        let pipelines = match Pipelines::new(&device) {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe { device.destroy_device(None) };
+                return Err(e);
+            }
+        };
         let mut shared = DeviceShared {
             info,
             device,
@@ -809,7 +1110,12 @@ impl DeviceContext {
             staging_free: Mutex::new(Vec::new()),
             imports: Mutex::new(BTreeMap::new()),
             import_failed: Mutex::new(std::collections::BTreeSet::new()),
+            caps,
+            pipelines,
+            null_page: 0,
             retire: Mutex::new(()),
+            capture_replay,
+            buffer_limit: AtomicU64::new(info.max_buffer_size),
         };
         // Prefer host memory that is not device-local, so staging never competes with the
         // small BAR heap of discrete GPUs.
@@ -825,6 +1131,9 @@ impl DeviceContext {
             .pick_type(not_local, &staging_prefs)
             .or_else(|| shared.pick_type(u32::MAX, &staging_prefs))
             .ok_or_else(|| anyhow!("Vulkan device '{}' has no host-visible memory", info.name))?;
+        shared.null_page = shared
+            .alloc_device(NULL_PAGE_BYTES as u64, info.is_unified_memory())
+            .map_err(|c| anyhow!("Vulkan null page allocation failed ({c})"))?;
         let shared = Arc::new(shared);
 
         let cq = unsafe { shared.device.get_device_queue(cf, 0) };
@@ -842,6 +1151,8 @@ impl DeviceContext {
         };
         let compute = Stream::new(Arc::clone(&shared), compute_slot)?;
         let dma = Stream::new(Arc::clone(&shared), dma_slot)?;
+        compute.memset(shared.null_page, 0, NULL_PAGE_BYTES)?;
+        compute.synchronize()?;
 
         let is_unified = info.is_unified_memory();
         let wddm_headroom = wddm_headroom_bytes();
@@ -999,6 +1310,15 @@ impl DeviceContext {
         lock(&self.acct).budget = bytes;
     }
 
+    /// Largest request [`DeviceContext::alloc`] can map as one buffer: the device's allocation
+    /// and buffer size limits, rounded down to the allocation granularity.
+    pub fn max_alloc_bytes(&self) -> usize {
+        let info = &self.shared.info;
+        let max_buffer = self.shared.buffer_limit.load(Ordering::Relaxed);
+        let limit = info.max_memory_allocation_size.min(max_buffer);
+        (limit.min(usize::MAX as u64) as usize) / GRANULARITY * GRANULARITY
+    }
+
     /// Budgeted allocation with zero-spill admission. Returns `(device_address, mapped_bytes)`
     /// or one of the `code` values, which match `dk_vmm_alloc` in `hal.cu`.
     pub fn alloc(&self, req: usize) -> std::result::Result<(u64, usize), i32> {
@@ -1006,9 +1326,8 @@ impl DeviceContext {
         let Some(aligned) = req.max(256).div_ceil(GRANULARITY).checked_mul(GRANULARITY) else {
             return Err(code::TOO_LARGE);
         };
-        if (aligned as u64) > self.shared.info.max_memory_allocation_size
-            || (aligned as u64) > self.shared.info.max_buffer_size
-        {
+        // No amount of freed memory admits a block the device cannot allocate at all.
+        if aligned as u64 > self.shared.max_device_alloc() {
             return Err(code::TOO_LARGE);
         }
         let mut pre_nonlocal = self.nonlocal_baseline as u64;

@@ -11,7 +11,14 @@
 //! telemetry on Windows and WSL2, and the host-RAM ceiling on unified-memory devices.
 
 mod context;
+pub mod gemm;
 mod instance;
+mod kernel;
+/// Compute kernels the HAL itself dispatches (GEMM), compiled from `crates/dinkster-hal/vulkan`.
+pub mod shaders {
+    use super::Kernel;
+    include!(concat!(env!("OUT_DIR"), "/vk_kernels.rs"));
+}
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -21,6 +28,7 @@ pub use context::{
     contexts, host_ram, unified_ram_safe_avail, DeviceContext, DeviceShared, GRANULARITY,
 };
 pub use instance::{device_count, instance, PhysicalDeviceInfo, VulkanInstance};
+pub use kernel::{grid, Kernel, ShaderCaps, MAX_GROUPS, PUSH_BYTES};
 pub use stream::{BufRef, Event, Graph, Stream};
 
 use crate::{
@@ -91,8 +99,7 @@ impl Stream {
     /// `src` must be readable for `len` bytes; pinned sources must stay valid until the copy
     /// completes, pageable ones only for the duration of this call.
     pub unsafe fn memcpy_h2d(&self, dst: u64, src: *const u8, len: usize) -> Result<()> {
-        let d = self.resolve(dst, len)?;
-        self.copy_h2d(d, src, len)
+        self.for_each_segment(dst, len, |d, at, n| self.copy_h2d(d, src.add(at), n))
     }
 
     /// Enqueues a device-to-host copy of `len` bytes from device address `src`.
@@ -100,16 +107,22 @@ impl Stream {
     /// # Safety
     /// `dst` must be writable for `len` bytes until the stream or a later event is synchronized.
     pub unsafe fn memcpy_d2h(&self, dst: *mut u8, src: u64, len: usize) -> Result<()> {
-        let s = self.resolve(src, len)?;
-        self.copy_d2h(dst, s, len)
+        self.for_each_segment(src, len, |s, at, n| self.copy_d2h(dst.add(at), s, n))
     }
 
     pub fn memcpy_d2d(&self, dst: u64, src: u64, len: usize) -> Result<()> {
         if len == 0 || dst == src {
             return Ok(());
         }
-        let (d, s) = (self.resolve(dst, len)?, self.resolve(src, len)?);
-        self.copy_d2d(d, s, &[(0, 0, len as u64)])
+        let mut at = 0;
+        while at < len {
+            let (d, nd) = self.segment(dst + at as u64, len - at)?;
+            let (s, ns) = self.segment(src + at as u64, len - at)?;
+            let n = nd.min(ns);
+            self.copy_d2d(d, s, &[(0, 0, n as u64)])?;
+            at += n;
+        }
+        Ok(())
     }
 
     /// Copies `height` rows of `width` bytes between pitched device ranges.
@@ -134,17 +147,41 @@ impl Stream {
     }
 
     pub fn memset(&self, dst: u64, byte: u8, len: usize) -> Result<()> {
-        let d = self.resolve(dst, len)?;
-        self.fill(d, byte, len)
+        self.for_each_segment(dst, len, |d, _, n| self.fill(d, byte, n))
+    }
+
+    /// Calls `f(buffer, offset into the range, bytes)` for each buffer that the `len` bytes at
+    /// `address` span; allocations above the buffer size limit have several.
+    fn for_each_segment(
+        &self,
+        address: u64,
+        len: usize,
+        mut f: impl FnMut(BufRef, usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        let mut at = 0;
+        loop {
+            let (b, n) = self.segment(address + at as u64, len - at)?;
+            f(b, at, n)?;
+            at += n;
+            if at >= len {
+                return Ok(());
+            }
+        }
+    }
+
+    fn segment(&self, address: u64, len: usize) -> Result<(BufRef, usize)> {
+        self.shared.segment(address, len).ok_or_else(|| self.not_live(address, len))
     }
 
     fn resolve(&self, address: u64, len: usize) -> Result<BufRef> {
-        self.shared.resolve(address, len).ok_or_else(|| {
-            anyhow!(
-                "0x{address:x}+{len} is not inside a live allocation on Vulkan device '{}'",
-                self.shared.info.name
-            )
-        })
+        self.shared.resolve(address, len).ok_or_else(|| self.not_live(address, len))
+    }
+
+    fn not_live(&self, address: u64, len: usize) -> anyhow::Error {
+        anyhow!(
+            "0x{address:x}+{len} is not inside one buffer of a live allocation on Vulkan device '{}'",
+            self.shared.info.name
+        )
     }
 }
 

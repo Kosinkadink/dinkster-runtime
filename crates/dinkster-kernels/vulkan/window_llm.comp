@@ -1,0 +1,299 @@
+// LLM decode helpers, all BF16 (kernels.cu): KV-cache prefill writes, the fused single-token
+// QK RMSNorm + split-half RoPE, and the two-stage on-device token sampler.
+//! variant WIN_KV_PREFILL KIND=0
+//! variant WIN_QK_ROPE KIND=1
+//! variant WIN_SAMPLE_SHARDS KIND=2
+//! variant WIN_SAMPLE_PICK KIND=3
+
+#if KIND == 1
+#define WG 64
+#else
+#define WG 256
+#endif
+layout(local_size_x = WG) in;
+
+#if KIND == 0
+// k_cache[start + s, c] = k_src[s * stride + c], same for v.
+layout(push_constant, std430) uniform Args {
+    uint64_t k_src;
+    uint64_t v_src;
+    uint64_t k_cache;
+    uint64_t v_cache;
+    int64_t src_row_stride;
+    int start_pos;
+    int seq_len;
+    int kv_width;
+    int pad;
+} pc;
+#elif KIND == 1
+// One workgroup per head of q (h_q heads) then k (h_k heads), each `head_dim` wide, at the
+// position `*cache_pos` clamped to [0, max_seq_len).
+layout(push_constant, std430) uniform Args {
+    uint64_t q;
+    uint64_t k;
+    uint64_t q_w;
+    uint64_t k_w;
+    uint64_t cos_t;
+    uint64_t sin_t;
+    uint64_t cache_pos;
+    int h_q;
+    int h_k;
+    int head_dim;
+    int max_seq_len;
+    int add_one;
+    int flags; // bits: 1 q_w, 2 k_w
+    float eps;
+    int pad;
+} pc;
+
+shared float s_red[WG];
+#else
+// Stage 1 (64 workgroups): each workgroup keeps the top 4 logits of its interleaved shard
+// (element i belongs to shard (i / 256) % 64) in scratch[0..256] (values) and
+// scratch[256..512] (indices). Stage 2 (one workgroup): picks the token from those 256
+// candidates, greedily or by temperature / top-k / top-p sampling, and advances the counters.
+layout(push_constant, std430) uniform Args {
+    uint64_t logits;
+    uint64_t scratch;
+    uint64_t cur_tok;
+    uint64_t gen_ids;
+    uint64_t step_idx;
+    uint64_t cache_pos;
+    uint64_t rng;
+    int vocab;
+    int max_steps;
+    int do_sample;
+    int top_k;
+    float temperature;
+    float inv_t; // 1 / temperature, rounded once on the host
+    float top_p;
+    int pad;
+} pc;
+
+shared float s_val[WG];
+shared int s_idx[WG];
+
+// Tree reduction to the largest (value, index) pair, ties to the smallest valid index.
+void reduce_max() {
+    uint tid = gl_LocalInvocationID.x;
+    barrier();
+    for (uint s = WG / 2; s >= 1; s >>= 1) {
+        if (tid < s) {
+            float ov = s_val[tid + s];
+            int oi = s_idx[tid + s];
+            float mv = s_val[tid];
+            int mi = s_idx[tid];
+            if (ov > mv || (ov == mv && oi >= 0 && (mi < 0 || oi < mi))) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        barrier();
+    }
+}
+
+void emit(int chosen) {
+    PI32(pc.cur_tok).v[0] = chosen;
+    int step = PI32(pc.step_idx).v[0];
+    if (step >= 0 && step < pc.max_steps) {
+        PI32(pc.gen_ids + uint64_t(step) * 4ul).v[0] = chosen;
+    }
+    PI32(pc.step_idx).v[0] = step + 1;
+    PI32(pc.cache_pos).v[0] = PI32(pc.cache_pos).v[0] + 1;
+}
+#endif
+
+#if KIND == 3
+shared float s_top_v[64];
+shared int s_top_i[64];
+#endif
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+#if KIND == 0
+    uint64_t width = uint64_t(pc.kv_width);
+    uint64_t total = uint64_t(pc.seq_len) * width;
+    for (uint64_t i = DK_GID; i < total; i += DK_GSTRIDE) {
+        uint64_t s = i / width;
+        uint64_t c = i - s * width;
+        uint64_t dst = (uint64_t(pc.start_pos) + s) * width + c;
+        uint64_t src = uint64_t(int64_t(s) * pc.src_row_stride) + c;
+        PU16(pc.k_cache + dst * 2ul).v[0] = PU16(pc.k_src + src * 2ul).v[0];
+        PU16(pc.v_cache + dst * 2ul).v[0] = PU16(pc.v_src + src * 2ul).v[0];
+    }
+#elif KIND == 1
+    int pos = clamp(PI32(pc.cache_pos).v[0], 0, pc.max_seq_len - 1);
+    int half_ = pc.head_dim >> 1;
+    uint64_t c_row = uint64_t(pos) * uint64_t(half_);
+    float one = pc.add_one != 0 ? 1.0 : 0.0;
+    for (int head = int(dk_group()); head < pc.h_q + pc.h_k; head += int(dk_groups())) {
+        bool is_q = head < pc.h_q;
+        int local_h = is_q ? head : head - pc.h_q;
+        uint64_t vec = (is_q ? pc.q : pc.k) + uint64_t(local_h) * uint64_t(pc.head_dim) * 2ul;
+        bool norm = (pc.flags & (is_q ? 1 : 2)) != 0;
+        uint64_t nw = is_q ? pc.q_w : pc.k_w;
+
+        float rstd = 1.0;
+        if (norm) {
+            float sq = 0.0;
+            for (int d = int(tid); d < pc.head_dim; d += WG) {
+                float v = ldbf(vec, uint64_t(d));
+                sq += v * v;
+            }
+            s_red[tid] = sq;
+            barrier();
+            for (uint w = WG / 2; w > 0; w >>= 1) {
+                if (tid < w) {
+                    s_red[tid] += s_red[tid + w];
+                }
+                barrier();
+            }
+            rstd = inversesqrt(s_red[0] / float(pc.head_dim) + pc.eps);
+            barrier();
+        }
+        for (int p = int(tid); p < half_; p += WG) {
+            float x0 = ldbf(vec, uint64_t(p));
+            float x1 = ldbf(vec, uint64_t(half_ + p));
+            if (norm) {
+                // The CUDA kernel rounds to BF16 after the normalisation and after the weight.
+                float w0 = ldbf(nw, uint64_t(p)) + one;
+                float w1 = ldbf(nw, uint64_t(half_ + p)) + one;
+                x0 = bf2f(f2bf(bf2f(f2bf(x0 * rstd)) * w0));
+                x1 = bf2f(f2bf(bf2f(f2bf(x1 * rstd)) * w1));
+            }
+            float cv = ldf(pc.cos_t, c_row + uint64_t(p));
+            float sv = ldf(pc.sin_t, c_row + uint64_t(p));
+            stbf(vec, uint64_t(p), x0 * cv - x1 * sv);
+            stbf(vec, uint64_t(half_ + p), x1 * cv + x0 * sv);
+        }
+    }
+#elif KIND == 2
+    uint bid = gl_WorkGroupID.x;
+    float best_v[4] = float[4](-1e30, -1e30, -1e30, -1e30);
+    int best_i[4] = int[4](-1, -1, -1, -1);
+    for (int i = int(bid * WG + tid); i < pc.vocab; i += 64 * WG) {
+        float v = ldbf(pc.logits, uint64_t(i));
+        if (v > best_v[3]) {
+            int p = 3;
+            while (p > 0 && v > best_v[p - 1]) {
+                best_v[p] = best_v[p - 1];
+                best_i[p] = best_i[p - 1];
+                --p;
+            }
+            best_v[p] = v;
+            best_i[p] = i;
+        }
+    }
+    int ptr = 0;
+    for (int k = 0; k < 4; ++k) {
+        s_val[tid] = best_v[ptr];
+        s_idx[tid] = best_i[ptr];
+        reduce_max();
+        int win_i = s_idx[0];
+        if (tid == 0) {
+            PF32(pc.scratch + uint64_t(bid * 4 + k) * 4ul).v[0] = s_val[0];
+            PI32(pc.scratch + 1024ul + uint64_t(bid * 4 + k) * 4ul).v[0] = win_i;
+        }
+        if (best_i[ptr] == win_i && ptr < 3) {
+            ++ptr;
+        } else if (best_i[ptr] == win_i) {
+            best_v[ptr] = -1e30;
+            best_i[ptr] = -1;
+        }
+        barrier();
+    }
+#else
+    float my_v = PF32(pc.scratch + uint64_t(tid) * 4ul).v[0];
+    int my_i = PI32(pc.scratch + 1024ul + uint64_t(tid) * 4ul).v[0];
+
+    if (pc.do_sample == 0 || pc.temperature <= 1e-5 || pc.top_k == 1) {
+        s_val[tid] = my_v;
+        s_idx[tid] = my_i;
+        reduce_max();
+        if (tid == 0) {
+            emit(s_idx[0] >= 0 ? s_idx[0] : 0);
+        }
+        return;
+    }
+
+    int eff_k = (pc.top_k > 0 && pc.top_k < 64) ? pc.top_k : 64;
+    for (int k = 0; k < eff_k; ++k) {
+        s_val[tid] = my_v;
+        s_idx[tid] = my_i;
+        reduce_max();
+        int win_i = s_idx[0];
+        if (tid == 0) {
+            s_top_v[k] = s_val[0];
+            s_top_i[k] = win_i;
+        }
+        barrier();
+        if (my_i == win_i) {
+            my_v = -1e30;
+            my_i = -1;
+        }
+    }
+
+    if (tid == 0) {
+        // Same operations as the CUDA build (`--use_fast_math`): `fma` where nvcc contracts a
+        // multiply-add and `expf` as `exp2(x * log2(e))`.
+        float max_logit = s_top_v[0] * pc.inv_t;
+        float probs[64];
+        float sum_p = 0.0;
+        int valid_k = 0;
+        for (int k = 0; k < eff_k; ++k) {
+            if (s_top_i[k] < 0) {
+                break;
+            }
+            precise float arg = fma(s_top_v[k], pc.inv_t, -max_logit);
+            float p = exp2(arg * 1.4426950408889634);
+            probs[k] = p;
+            sum_p += p;
+            ++valid_k;
+        }
+        if (valid_k <= 0 || sum_p <= 0.0) {
+            valid_k = 1;
+            probs[0] = 1.0;
+            sum_p = 1.0;
+        }
+
+        float cum = 0.0;
+        int keep_k = valid_k;
+        if (pc.top_p > 0.0 && pc.top_p < 1.0) {
+            for (int k = 0; k < valid_k; ++k) {
+                cum += probs[k] / sum_p;
+                if (cum >= pc.top_p) {
+                    keep_k = k + 1;
+                    break;
+                }
+            }
+        }
+        float kept_sum = 0.0;
+        for (int k = 0; k < keep_k; ++k) {
+            kept_sum += probs[k];
+        }
+
+        // xorshift64* draw in [0, 1), scaled to the kept probability mass.
+        uint64_t st = PU64(pc.rng).v[0];
+        if (st == 0ul) {
+            st = 0x9e3779b97f4a7c15ul;
+        }
+        st ^= st >> 12;
+        st ^= st << 25;
+        st ^= st >> 27;
+        PU64(pc.rng).v[0] = st;
+        uint64_t rnd = st * 0x2545F4914F6CDD1Dul;
+        float u = (float(rnd >> 40) * (1.0 / 16777216.0)) * kept_sum;
+
+        int chosen = s_top_i[0];
+        float acc_p = 0.0;
+        for (int k = 0; k < keep_k; ++k) {
+            acc_p += probs[k];
+            if (u <= acc_p || k == keep_k - 1) {
+                chosen = s_top_i[k];
+                break;
+            }
+        }
+        emit(chosen < 0 ? 0 : chosen);
+    }
+#endif
+}

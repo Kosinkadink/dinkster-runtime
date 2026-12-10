@@ -238,15 +238,15 @@ pub static ROCM_KERNEL_DISPATCH: KernelDispatch = KernelDispatch {
 pub static VULKAN_KERNEL_DISPATCH: KernelDispatch = KernelDispatch {
     backend_name: "vulkan",
     tiers: KernelTierSupport {
-        tier1_functional_complete: false,
+        tier1_functional_complete: true,
         tier2_native_lowbit_matrix: false,
         tier3_block_sparse_spark: false,
     },
-    set_attention_workspace: stub_set_ws,
-    flash_attn_bf16_strided: stub_flash_attn_unsupported,
-    flash_attn_f16_strided: stub_flash_attn_unsupported,
-    dequant_fp8_tile: stub_dequant_fp8,
-    dequant_gguf_tile: stub_dequant_gguf,
+    set_attention_workspace: cuda_set_ws,
+    flash_attn_bf16_strided: crate::flash_attn_bf16_strided_out_checked,
+    flash_attn_f16_strided: crate::flash_attn_f16_strided_out_checked,
+    dequant_fp8_tile: cuda_dequant_fp8,
+    dequant_gguf_tile: cuda_dequant_gguf,
 };
 
 fn registered_dispatches() -> &'static RwLock<Vec<&'static KernelDispatch>> {
