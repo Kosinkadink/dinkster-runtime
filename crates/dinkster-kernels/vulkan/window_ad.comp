@@ -1,0 +1,118 @@
+// AnimateDiff temporal-attention layout changes between `(b * F, S, C)` (frame-major, "BFSC")
+// and `(b * S, F, C)` (token-major, "BSFC"), all BF16 (`ad_*` in kernels.cu and
+// implicit_conv.cu).
+//! variant WIN_AD_PERM SHAPE=0
+//! variant WIN_AD_LN SHAPE=1
+
+#if SHAPE == 1
+#define WG 128
+#else
+#define WG 256
+#endif
+layout(local_size_x = WG) in;
+
+// PERM op 0: dst[b, s, f, c] = src[b, f, s, c] + pe[f, c] (pe only for f < pe_len)
+// PERM op 1: dst[b, f, s, c] = src[b, s, f, c]
+// PERM op 2: dst[b, f, s, c] += src[b, s, f, c]
+// LN:        dst[b, s, f, :] = LayerNorm(src[b, f, s, :]) * ln_w + ln_b + pe[f, :]
+layout(push_constant, std430) uniform Args {
+    uint64_t src;
+    uint64_t dst;
+    uint64_t pe;
+    uint64_t ln_w;
+    uint64_t ln_b;
+    int b;
+    int f;
+    int s;
+    int c;
+    int pe_len;
+    int op;
+    int flags; // bits: 1 pe, 2 ln_b
+    float eps;
+} pc;
+
+#if SHAPE == 1
+shared float s_sum[WG];
+shared float s_sq[WG];
+#endif
+
+void main() {
+    uint64_t c = uint64_t(pc.c);
+    uint64_t s = uint64_t(pc.s);
+    uint64_t f = uint64_t(pc.f);
+#if SHAPE == 0
+    uint64_t total = uint64_t(pc.b) * f * s * c;
+    for (uint64_t i = DK_GID; i < total; i += DK_GSTRIDE) {
+        uint64_t row = i / c;
+        uint64_t ch = i - row * c;
+        if (pc.op == 0) {
+            // Output row (b, s, f) reads input row (b, f, s).
+            uint64_t q = row / f;
+            uint64_t fr = row - q * f;
+            uint64_t b = q / s;
+            uint64_t sp = q - b * s;
+            float v = ldbf(pc.src, ((b * f + fr) * s + sp) * c + ch);
+            if ((pc.flags & 1) != 0 && fr < uint64_t(pc.pe_len)) {
+                v += ldf(pc.pe, fr * c + ch);
+            }
+            stbf(pc.dst, i, v);
+        } else {
+            // Output row (b, f, s) reads input row (b, s, f).
+            uint64_t q = row / s;
+            uint64_t sp = row - q * s;
+            uint64_t b = q / f;
+            uint64_t fr = q - b * f;
+            uint64_t from = ((b * s + sp) * f + fr) * c + ch;
+            if (pc.op == 1) {
+                PU16(pc.dst + i * 2ul).v[0] = PU16(pc.src + from * 2ul).v[0];
+            } else {
+                stbf(pc.dst, i, ldbf(pc.dst, i) + ldbf(pc.src, from));
+            }
+        }
+    }
+#else
+    uint tid = gl_LocalInvocationID.x;
+    uint64_t rows = uint64_t(pc.b) * f * s;
+    for (uint64_t row = uint64_t(dk_group()); row < rows; row += uint64_t(dk_groups())) {
+        uint64_t q = row / s;
+        uint64_t sp = row - q * s;
+        uint64_t b = q / f;
+        uint64_t fr = q - b * f;
+        uint64_t in_row = row * c;
+        uint64_t out_row = ((b * s + sp) * f + fr) * c;
+
+        float sum = 0.0;
+        float sq = 0.0;
+        for (int i = int(tid); i < pc.c; i += WG) {
+            float v = ldbf(pc.src, in_row + uint64_t(i));
+            sum += v;
+            sq += v * v;
+        }
+        s_sum[tid] = sum;
+        s_sq[tid] = sq;
+        barrier();
+        for (uint w = WG / 2; w > 0; w >>= 1) {
+            if (tid < w) {
+                s_sum[tid] += s_sum[tid + w];
+                s_sq[tid] += s_sq[tid + w];
+            }
+            barrier();
+        }
+        float mean = s_sum[0] / float(pc.c);
+        float var = s_sq[0] / float(pc.c) - mean * mean;
+        float inv_std = inversesqrt(max(var, 0.0) + pc.eps);
+        bool add_pe = (pc.flags & 1) != 0 && fr < uint64_t(pc.pe_len);
+        for (int i = int(tid); i < pc.c; i += WG) {
+            float y = (ldbf(pc.src, in_row + uint64_t(i)) - mean) * inv_std * ldbf(pc.ln_w, uint64_t(i));
+            if ((pc.flags & 2) != 0) {
+                y += ldbf(pc.ln_b, uint64_t(i));
+            }
+            if (add_pe) {
+                y += ldf(pc.pe, fr * c + uint64_t(i));
+            }
+            stbf(pc.dst, out_row + uint64_t(i), y);
+        }
+        barrier();
+    }
+#endif
+}

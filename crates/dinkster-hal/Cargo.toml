@@ -10,10 +10,13 @@ cuda = []
 rocm = []
 metal = []
 xpu = []
-vulkan = ["dep:ash"]
+vulkan = ["dep:ash", "dep:glslang"]
 
 [dependencies]
 anyhow.workspace = true
 bytemuck.workspace = true
 half.workspace = true
 ash = { version = "0.38", optional = true }
+
+[build-dependencies]
+glslang = { version = "0.9", optional = true }

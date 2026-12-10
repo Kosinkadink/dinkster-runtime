@@ -1,0 +1,168 @@
+// Cooperative-matrix variant of gemm.comp, with the same contract and arguments:
+// C[M, N] = alpha * (A[M, K] @ B[N, K]^T) + beta * C[M, N] (+ bias[N]), FP32 accumulation.
+// A workgroup computes a 64x64 output tile as sixteen 16x16 tiles of subgroup-scope
+// VK_KHR_cooperative_matrix multiplies. Each K step stages 64x16 slices of A and B in shared
+// memory, zero padded past the matrix edges; the accumulators pass through shared memory for
+// the epilogue. Subgroups take tiles round-robin, up to four each, so the 256 invocations need
+// a subgroup size of at most 64 (20 KiB of shared memory).
+// The running sums stay out of the matrix instruction: each group of SPLIT K steps accumulates
+// into zeroed partial tiles that plain FP32 adds fold into the totals. AMD WMMA adds terms of
+// opposite sign with a one-sided residue of about one unit in the last place of the largest
+// term, so feeding the growing total back as C on every step biases a long K (Z-Image's
+// 10240-wide feed-forward layers) where round-to-nearest adds stay unbiased.
+// FP8 E4M3 operands are exact in FP16 and use the FP16 matrices.
+//! variant GEMM_COOP_F16 IN=1 OUT=1 EL=1
+//! variant GEMM_COOP_BF16 IN=2 OUT=2 EL=2
+//! variant GEMM_COOP_BF16_F32 IN=2 OUT=0 EL=2
+//! variant GEMM_COOP_FP8_BF16 IN=4 OUT=2 EL=1
+
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#if EL == 2
+#extension GL_EXT_bfloat16 : require
+#define ELT bfloat16_t
+#else
+#define ELT float16_t
+#endif
+
+#if IN == 4
+#define LDIN(p, i) e4m3_to_f(ldu8(p, i))
+#else
+#define LDIN(p, i) ld(IN, p, i)
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Args {
+    uint64_t a;
+    uint64_t b;
+    uint64_t bias;
+    uint64_t c;
+    uint64_t sa;
+    uint64_t sb;
+    int m;
+    int n;
+    int k;
+    int flags;
+    float alpha;
+    float beta;
+} pc;
+
+// Row r of the A slice and row n of the B slice, 16 K values each.
+shared ELT As[64 * 16];
+shared ELT Bs[64 * 16];
+shared float Cs[64 * 64];
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define SPLIT 4
+
+void tile_mma(inout ACC acc, uint t) {
+    coopmat<ELT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+    coopmat<ELT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+    coopMatLoad(a, As, (t / 4u) * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    // B^T[k][n] = Bs[n * 16 + k]: column-major with each column contiguous.
+    coopMatLoad(b, Bs, (t % 4u) * 256u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+    acc = coopMatMulAdd(a, b, acc);
+}
+
+void tile_store(ACC acc, uint t) {
+    coopMatStore(acc, Cs, (t / 4u) * 1024u + (t % 4u) * 16u, 64u,
+                 gl_CooperativeMatrixLayoutRowMajor);
+}
+
+void main() {
+    float scale = pc.alpha;
+    if ((pc.flags & 1) != 0) {
+        scale *= ldf(pc.sa, 0ul);
+    }
+    if ((pc.flags & 2) != 0) {
+        scale *= ldf(pc.sb, 0ul);
+    }
+    uint tid = gl_LocalInvocationID.x;
+    // Tiles of this subgroup: sg, sg + nsg, sg + 2 * nsg, sg + 3 * nsg (those below 16).
+    uint sg = gl_SubgroupID;
+    uint nsg = gl_NumSubgroups;
+    int n0 = int(gl_WorkGroupID.x) * 64;
+    for (uint mt = gl_WorkGroupID.y; int(mt) * 64 < pc.m; mt += gl_NumWorkGroups.y) {
+        int m0 = int(mt) * 64;
+        ACC acc0 = ACC(0.0);
+        ACC acc1 = ACC(0.0);
+        ACC acc2 = ACC(0.0);
+        ACC acc3 = ACC(0.0);
+        ACC part0 = ACC(0.0);
+        ACC part1 = ACC(0.0);
+        ACC part2 = ACC(0.0);
+        ACC part3 = ACC(0.0);
+        int steps = 0;
+        for (int k0 = 0; k0 < pc.k; k0 += 16) {
+            for (uint l = 0u; l < 4u; l++) {
+                uint idx = tid + l * 256u;
+                int r = int(idx / 16u);
+                int gk = k0 + int(idx % 16u);
+                int gm = m0 + r;
+                int gn = n0 + r;
+                As[idx] = ELT((gm < pc.m && gk < pc.k) ? LDIN(pc.a, int64_t(gm) * pc.k + gk) : 0.0);
+                Bs[idx] = ELT((gn < pc.n && gk < pc.k) ? LDIN(pc.b, int64_t(gn) * pc.k + gk) : 0.0);
+            }
+            barrier();
+            if (sg < 16u) {
+                tile_mma(part0, sg);
+            }
+            if (sg + nsg < 16u) {
+                tile_mma(part1, sg + nsg);
+            }
+            if (sg + 2u * nsg < 16u) {
+                tile_mma(part2, sg + 2u * nsg);
+            }
+            if (sg + 3u * nsg < 16u) {
+                tile_mma(part3, sg + 3u * nsg);
+            }
+            barrier();
+            steps++;
+            if (steps == SPLIT || k0 + 16 >= pc.k) {
+                acc0 = acc0 + part0;
+                acc1 = acc1 + part1;
+                acc2 = acc2 + part2;
+                acc3 = acc3 + part3;
+                part0 = ACC(0.0);
+                part1 = ACC(0.0);
+                part2 = ACC(0.0);
+                part3 = ACC(0.0);
+                steps = 0;
+            }
+        }
+        if (sg < 16u) {
+            tile_store(acc0, sg);
+        }
+        if (sg + nsg < 16u) {
+            tile_store(acc1, sg + nsg);
+        }
+        if (sg + 2u * nsg < 16u) {
+            tile_store(acc2, sg + 2u * nsg);
+        }
+        if (sg + 3u * nsg < 16u) {
+            tile_store(acc3, sg + 3u * nsg);
+        }
+        barrier();
+        for (uint l = 0u; l < 16u; l++) {
+            uint idx = tid + l * 256u;
+            int gm = m0 + int(idx / 64u);
+            int gn = n0 + int(idx % 64u);
+            if (gm >= pc.m || gn >= pc.n) {
+                continue;
+            }
+            int64_t o = int64_t(gm) * pc.n + gn;
+            float v = scale * Cs[idx];
+            if (pc.beta != 0.0) {
+                v += pc.beta * ld(OUT, pc.c, o);
+            }
+            IF_SET(pc.bias) {
+                v += ld(OUT, pc.bias, gn);
+            }
+            st(OUT, pc.c, o, v);
+        }
+        barrier();
+    }
+}

@@ -10,8 +10,13 @@ cuda = ["dinkster-hal/cuda"]
 rocm = ["dinkster-hal/rocm"]
 metal = ["dinkster-hal/metal"]
 xpu = ["dinkster-hal/xpu"]
-vulkan = ["dinkster-hal/vulkan"]
+vulkan = ["dinkster-hal/vulkan", "dep:glslang", "dep:bytemuck", "dep:half"]
 
 [dependencies]
 anyhow.workspace = true
 dinkster-hal = { path = "../dinkster-hal", default-features = false }
+bytemuck = { workspace = true, optional = true }
+half = { workspace = true, optional = true }
+
+[build-dependencies]
+glslang = { version = "0.9", optional = true }

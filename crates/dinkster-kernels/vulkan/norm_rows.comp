@@ -1,0 +1,561 @@
+// Row-reduction kernels: RMSNorm, LayerNorm, softmax and the fused AdaLN, gated-residual and
+// RoPE variants that normalize a whole row. One 256-wide workgroup handles one row (looping
+// over rows when the grid is capped) and reduces in FP32 through shared memory.
+//! variant NORM_RMS SHAPE=0
+//! variant NORM_LN SHAPE=1
+//! variant NORM_RMS_ADALN_SEG SHAPE=2
+//! variant NORM_STRIDED_RMS_ROPE SHAPE=3
+//! variant NORM_RMS_ROPE_2X2_ROW SHAPE=4
+//! variant NORM_LN_ADALN SHAPE=5
+//! variant NORM_RMS_MODULATE SHAPE=6
+//! variant NORM_RMS_TANH_GATED SHAPE=7
+//! variant NORM_RMS_TANH_RESID_MOD SHAPE=8
+//! variant NORM_WAN_RMS SHAPE=9
+//! variant NORM_SOFTMAX SHAPE=10
+
+#define WG 256u
+layout(local_size_x = 256) in;
+
+#if SHAPE == 0
+// out[r, d] = x[r, d] * rsqrt(mean(x[r]^2) + eps) * (w[d] or 1, plus 1 when add_one)
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t w;
+    uint64_t out_;
+    uint64_t rows;
+    uint64_t dim;
+    float eps;
+    int add_one;
+    int dt;
+    int pad;
+} pc;
+#elif SHAPE == 1
+// out[r, d] = (x[r, d] - mean) * rsqrt(var + eps) * (w[d] or 1) + (b[d] or 0)
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t w;
+    uint64_t b;
+    uint64_t out_;
+    uint64_t rows;
+    uint64_t dim;
+    float eps;
+    int dt;
+} pc;
+#elif SHAPE == 2
+// h = bf16(RMSNorm(x) * w); out = h * (1 + scale[seg[r], d]) + shift[seg[r], d], with BF16
+// rounding of scale, shift and the product unless the output is FP32.
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t w;
+    uint64_t shift;
+    uint64_t scale;
+    uint64_t seg;
+    uint64_t out_;
+    uint64_t rows;
+    uint64_t dim;
+    float eps;
+    int out_f32;
+} pc;
+#elif SHAPE == 3
+// dst[r, :] = RMSNorm(src[r, :dim]) * w over the full row, then split-half RoPE per head with
+// cos/sin [rows, heads, head_dim / 2] when has_rope.
+layout(push_constant, std430) uniform Args {
+    uint64_t src;
+    uint64_t src_stride;
+    uint64_t w;
+    uint64_t cos_;
+    uint64_t sin_;
+    uint64_t dst;
+    uint64_t rows;
+    uint64_t dim;
+    int heads;
+    int head_dim;
+    float eps;
+    int has_rope;
+} pc;
+#elif SHAPE == 4
+// Optional RMSNorm over heads * head_dim, then ComfyUI [freqs_b, S, rot_pairs, 2, 2] RoPE on
+// interleaved pairs of each head.
+layout(push_constant, std430) uniform Args {
+    uint64_t src;
+    int64_t src_b;
+    int64_t src_s;
+    uint64_t w;
+    uint64_t freqs;
+    uint64_t dst;
+    int64_t dst_b;
+    int64_t dst_s;
+    uint rows;
+    int s_count;
+    int heads;
+    int head_dim;
+    int do_rms;
+    int freqs_b;
+    int rot_pairs;
+    float eps;
+} pc;
+#elif SHAPE == 5
+// y = LayerNorm(x) (* w) (+ b); with any modulation: y * (1 + scale + base_scale) + shift +
+// base_shift, scale/shift rows taken at [b, s % mod_s].
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t w;
+    uint64_t b;
+    uint64_t shift;
+    uint64_t scale;
+    uint64_t base_shift;
+    uint64_t base_scale;
+    uint64_t out_;
+    int64_t shift_b;
+    int64_t shift_s;
+    int64_t scale_b;
+    int64_t scale_s;
+    uint rows;
+    int mod_s;
+    int s_count;
+    int dim;
+    float eps;
+    int pad;
+} pc;
+#elif SHAPE == 6
+// out = RMSNorm(x) * (w or 1) * (1 + scale[b, d] or 1)
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t w;
+    uint64_t scale;
+    uint64_t out_;
+    int64_t scale_b;
+    uint rows;
+    int s_count;
+    int dim;
+    float eps;
+} pc;
+#elif SHAPE == 7
+// x += (tanh(gate[b, d]) or 1) * RMSNorm(branch) * (w or 1)
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t branch;
+    uint64_t w;
+    uint64_t gate;
+    int64_t gate_b;
+    uint rows;
+    int s_count;
+    int dim;
+    float eps;
+} pc;
+#elif SHAPE == 8
+// x = bf16(x + (tanh(gate) or 1) * RMSNorm(branch) * res_w); out = RMSNorm(x) * mod_w *
+// (1 + scale or 1)
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t branch;
+    uint64_t res_w;
+    uint64_t gate;
+    uint64_t mod_w;
+    uint64_t scale;
+    uint64_t out_;
+    int64_t gate_b;
+    int64_t scale_b;
+    uint rows;
+    int s_count;
+    int dim;
+    float eps;
+} pc;
+#elif SHAPE == 9
+// out = x * sqrt(c) / max(|x|, 1e-12) * gamma (then SiLU when apply_silu)
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t gamma;
+    uint64_t out_;
+    uint64_t rows;
+    int c;
+    int apply_silu;
+} pc;
+#else
+// In-place softmax over each BF16 row of `cols` values.
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint rows;
+    int cols;
+} pc;
+#endif
+
+shared float red[WG];
+
+// Sum of `v` over the workgroup; every invocation gets the result.
+float block_sum(float v) {
+    uint t = gl_LocalInvocationID.x;
+    red[t] = v;
+    barrier();
+    for (uint s = WG / 2u; s > 0u; s >>= 1u) {
+        if (t < s) {
+            red[t] += red[t + s];
+        }
+        barrier();
+    }
+    float r = red[0];
+    barrier();
+    return r;
+}
+
+float block_max(float v) {
+    uint t = gl_LocalInvocationID.x;
+    red[t] = v;
+    barrier();
+    for (uint s = WG / 2u; s > 0u; s >>= 1u) {
+        if (t < s) {
+            red[t] = max(red[t], red[t + s]);
+        }
+        barrier();
+    }
+    float r = red[0];
+    barrier();
+    return r;
+}
+
+float rnd(int dt, float v) {
+    return dt == DT_F32 ? v : (dt == DT_F16 ? h2f(f2h(v)) : bf2f(f2bf(v)));
+}
+
+float rbf(float v) { return bf2f(f2bf(v)); }
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+#if SHAPE == 0
+    for (uint64_t row = dk_group(); row < pc.rows; row += dk_groups()) {
+        uint64_t base = row * pc.dim;
+        float ss = 0.0;
+        for (uint64_t d = t; d < pc.dim; d += WG) {
+            float v = ld(pc.dt, pc.x, base + d);
+            ss = fma(v, v, ss);
+        }
+        float inv = inversesqrt(block_sum(ss) / float(pc.dim) + pc.eps);
+        for (uint64_t d = t; d < pc.dim; d += WG) {
+            float w = 1.0;
+            IF_SET(pc.w) {
+                w = ld(pc.dt, pc.w, d);
+            }
+            if (pc.add_one != 0) {
+                w += 1.0;
+            }
+            st(pc.dt, pc.out_, base + d, ld(pc.dt, pc.x, base + d) * inv * w);
+        }
+    }
+#elif SHAPE == 1
+    for (uint64_t row = dk_group(); row < pc.rows; row += dk_groups()) {
+        uint64_t base = row * pc.dim;
+        float s = 0.0;
+        for (uint64_t d = t; d < pc.dim; d += WG) {
+            s += ld(pc.dt, pc.x, base + d);
+        }
+        float mean = block_sum(s) / float(pc.dim);
+        float vs = 0.0;
+        for (uint64_t d = t; d < pc.dim; d += WG) {
+            float diff = ld(pc.dt, pc.x, base + d) - mean;
+            vs = fma(diff, diff, vs);
+        }
+        float inv = inversesqrt(block_sum(vs) / float(pc.dim) + pc.eps);
+        for (uint64_t d = t; d < pc.dim; d += WG) {
+            float n = (ld(pc.dt, pc.x, base + d) - mean) * inv;
+            float w = 1.0;
+            float b = 0.0;
+            IF_SET(pc.w) {
+                w = ld(pc.dt, pc.w, d);
+            }
+            IF_SET(pc.b) {
+                b = ld(pc.dt, pc.b, d);
+            }
+            st(pc.dt, pc.out_, base + d, n * w + b);
+        }
+    }
+#elif SHAPE == 2
+    for (uint64_t row = dk_group(); row < pc.rows; row += dk_groups()) {
+        uint64_t base = row * pc.dim;
+        uint64_t tab = uint64_t(int64_t(ldi(pc.seg, row))) * pc.dim;
+        float ss = 0.0;
+        for (uint64_t d = t; d < pc.dim; d += WG) {
+            float v = ldbf(pc.x, base + d);
+            ss = fma(v, v, ss);
+        }
+        float inv = inversesqrt(block_sum(ss) / float(pc.dim) + pc.eps);
+        for (uint64_t d = t; d < pc.dim; d += WG) {
+            float w = 1.0;
+            IF_SET(pc.w) {
+                w = ldbf(pc.w, d);
+            }
+            float h = rbf(ldbf(pc.x, base + d) * inv * w);
+            float sc = ldf(pc.scale, tab + d);
+            float sh = ldf(pc.shift, tab + d);
+            if (pc.out_f32 != 0) {
+                stf(pc.out_, base + d, h * (1.0 + sc) + sh);
+            } else {
+                float m1 = rbf(h * (1.0 + rbf(sc)));
+                stbf(pc.out_, base + d, m1 + rbf(sh));
+            }
+        }
+    }
+#elif SHAPE == 3
+    for (uint64_t row = dk_group(); row < pc.rows; row += dk_groups()) {
+        uint64_t s_row = row * pc.src_stride;
+        uint64_t d_row = row * pc.dim;
+        float ss = 0.0;
+        for (uint64_t c = t; c < pc.dim; c += WG) {
+            float v = ldbf(pc.src, s_row + c);
+            ss = fma(v, v, ss);
+        }
+        float inv = inversesqrt(block_sum(ss) / float(pc.dim) + pc.eps);
+        if (pc.has_rope != 0) {
+            uint half_hd = uint(pc.head_dim) >> 1u;
+            uint64_t total_pairs = uint64_t(pc.heads) * half_hd;
+            uint64_t tab = row * total_pairs;
+            for (uint64_t pi = t; pi < total_pairs; pi += WG) {
+                uint h = uint(pi / half_hd);
+                uint p = uint(pi % half_hd);
+                uint i0 = h * uint(pc.head_dim) + p;
+                uint i1 = i0 + half_hd;
+                float w0 = 1.0;
+                float w1 = 1.0;
+                IF_SET(pc.w) {
+                    w0 = ldbf(pc.w, i0);
+                    w1 = ldbf(pc.w, i1);
+                }
+                float x0 = rbf(ldbf(pc.src, s_row + i0) * inv * w0);
+                float x1 = rbf(ldbf(pc.src, s_row + i1) * inv * w1);
+                float cs = ldf(pc.cos_, tab + pi);
+                float sn = ldf(pc.sin_, tab + pi);
+                stbf(pc.dst, d_row + i0, cs * x0 - sn * x1);
+                stbf(pc.dst, d_row + i1, cs * x1 + sn * x0);
+            }
+        } else {
+            for (uint64_t c = t; c < pc.dim; c += WG) {
+                float w = 1.0;
+                IF_SET(pc.w) {
+                    w = ldbf(pc.w, c);
+                }
+                stbf(pc.dst, d_row + c, ldbf(pc.src, s_row + c) * inv * w);
+            }
+        }
+    }
+#elif SHAPE == 4
+    uint dim = uint(pc.heads * pc.head_dim);
+    uint pairs_per_head = uint(pc.head_dim) >> 1u;
+    for (uint row = dk_group(); row < pc.rows; row += dk_groups()) {
+        uint b = row / uint(pc.s_count);
+        uint s = row - b * uint(pc.s_count);
+        uint64_t in_ = pc.src + uint64_t(int64_t(b) * pc.src_b + int64_t(s) * pc.src_s) * 2ul;
+        uint64_t out_ = pc.dst + uint64_t(int64_t(b) * pc.dst_b + int64_t(s) * pc.dst_s) * 2ul;
+        float inv = 1.0;
+        if (pc.do_rms != 0) {
+            float ss = 0.0;
+            for (uint d = t; d < dim; d += WG) {
+                float v = ldbf(in_, d);
+                ss += v * v;
+            }
+            inv = inversesqrt(block_sum(ss) / float(dim) + pc.eps);
+        }
+        uint fb = pc.freqs_b <= 1 ? 0u : b % uint(pc.freqs_b);
+        uint64_t frow = (uint64_t(fb) * uint(pc.s_count) + s) * uint(pc.rot_pairs) * 4ul;
+        for (uint gp = t; gp < dim >> 1u; gp += WG) {
+            uint d0 = gp << 1u;
+            uint p = gp % pairs_per_head;
+            float x0 = ldbf(in_, d0);
+            float x1 = ldbf(in_, d0 + 1u);
+            if (pc.do_rms != 0) {
+                x0 *= inv;
+                x1 *= inv;
+                IF_SET(pc.w) {
+                    x0 *= ldbf(pc.w, d0);
+                    x1 *= ldbf(pc.w, d0 + 1u);
+                }
+            }
+            float y0 = x0;
+            float y1 = x1;
+            if (pc.freqs != 0ul && p < uint(pc.rot_pairs)) {
+                uint64_t f = frow + uint64_t(p) * 4ul;
+                y0 = ldf(pc.freqs, f) * x0 + ldf(pc.freqs, f + 1ul) * x1;
+                y1 = ldf(pc.freqs, f + 2ul) * x0 + ldf(pc.freqs, f + 3ul) * x1;
+            }
+            stbf(out_, d0, y0);
+            stbf(out_, d0 + 1u, y1);
+        }
+    }
+#elif SHAPE == 5
+    uint dim = uint(pc.dim);
+    bool has_mod = pc.shift != 0ul || pc.scale != 0ul || pc.base_shift != 0ul || pc.base_scale != 0ul;
+    for (uint row = dk_group(); row < pc.rows; row += dk_groups()) {
+        uint b = row / uint(pc.s_count);
+        uint s = row - b * uint(pc.s_count);
+        uint ms = pc.mod_s <= 1 ? 0u : s % uint(pc.mod_s);
+        uint64_t base = uint64_t(row) * dim;
+        uint64_t sh_row = pc.shift + uint64_t(int64_t(b) * pc.shift_b + int64_t(ms) * pc.shift_s) * 2ul;
+        uint64_t sc_row = pc.scale + uint64_t(int64_t(b) * pc.scale_b + int64_t(ms) * pc.scale_s) * 2ul;
+        float sum = 0.0;
+        for (uint c = t; c < dim; c += WG) {
+            sum += ldbf(pc.x, base + c);
+        }
+        float mean = block_sum(sum) / float(dim);
+        float vs = 0.0;
+        for (uint c = t; c < dim; c += WG) {
+            float diff = ldbf(pc.x, base + c) - mean;
+            vs += diff * diff;
+        }
+        float inv = inversesqrt(block_sum(vs) / float(dim) + pc.eps);
+        for (uint c = t; c < dim; c += WG) {
+            float y = (ldbf(pc.x, base + c) - mean) * inv;
+            IF_SET(pc.w) {
+                y *= ldbf(pc.w, c);
+            }
+            IF_SET(pc.b) {
+                y += ldbf(pc.b, c);
+            }
+            if (has_mod) {
+                float sc = 0.0;
+                float sh = 0.0;
+                IF_SET(pc.scale) {
+                    sc += ldbf(sc_row, c);
+                }
+                IF_SET(pc.base_scale) {
+                    sc += ldbf(pc.base_scale, c);
+                }
+                IF_SET(pc.shift) {
+                    sh += ldbf(sh_row, c);
+                }
+                IF_SET(pc.base_shift) {
+                    sh += ldbf(pc.base_shift, c);
+                }
+                y = fma(y, 1.0 + sc, sh);
+            }
+            stbf(pc.out_, base + c, y);
+        }
+    }
+#elif SHAPE == 6
+    uint dim = uint(pc.dim);
+    for (uint row = dk_group(); row < pc.rows; row += dk_groups()) {
+        uint b = row / uint(pc.s_count);
+        uint64_t base = uint64_t(row) * dim;
+        uint64_t sc_row = pc.scale + uint64_t(int64_t(b) * pc.scale_b) * 2ul;
+        float ss = 0.0;
+        for (uint d = t; d < dim; d += WG) {
+            float v = ldbf(pc.x, base + d);
+            ss += v * v;
+        }
+        float inv = inversesqrt(block_sum(ss) / float(dim) + pc.eps);
+        for (uint d = t; d < dim; d += WG) {
+            float w = 1.0;
+            float m = 1.0;
+            IF_SET(pc.w) {
+                w = ldbf(pc.w, d);
+            }
+            IF_SET(pc.scale) {
+                m = 1.0 + ldbf(sc_row, d);
+            }
+            stbf(pc.out_, base + d, ldbf(pc.x, base + d) * inv * w * m);
+        }
+    }
+#elif SHAPE == 7
+    uint dim = uint(pc.dim);
+    for (uint row = dk_group(); row < pc.rows; row += dk_groups()) {
+        uint b = row / uint(pc.s_count);
+        uint64_t base = uint64_t(row) * dim;
+        uint64_t g_row = pc.gate + uint64_t(int64_t(b) * pc.gate_b) * 2ul;
+        float ss = 0.0;
+        for (uint d = t; d < dim; d += WG) {
+            float v = ldbf(pc.branch, base + d);
+            ss += v * v;
+        }
+        float inv = inversesqrt(block_sum(ss) / float(dim) + pc.eps);
+        for (uint d = t; d < dim; d += WG) {
+            float w = 1.0;
+            float g = 1.0;
+            IF_SET(pc.w) {
+                w = ldbf(pc.w, d);
+            }
+            IF_SET(pc.gate) {
+                g = tanhf(ldbf(g_row, d));
+            }
+            float normed = ldbf(pc.branch, base + d) * inv * w;
+            stbf(pc.x, base + d, ldbf(pc.x, base + d) + g * normed);
+        }
+    }
+#elif SHAPE == 8
+    uint dim = uint(pc.dim);
+    for (uint row = dk_group(); row < pc.rows; row += dk_groups()) {
+        uint b = row / uint(pc.s_count);
+        uint64_t base = uint64_t(row) * dim;
+        uint64_t g_row = pc.gate + uint64_t(int64_t(b) * pc.gate_b) * 2ul;
+        uint64_t sc_row = pc.scale + uint64_t(int64_t(b) * pc.scale_b) * 2ul;
+        float ss = 0.0;
+        for (uint d = t; d < dim; d += WG) {
+            float v = ldbf(pc.branch, base + d);
+            ss += v * v;
+        }
+        float inv_br = inversesqrt(block_sum(ss) / float(dim) + pc.eps);
+        float sx = 0.0;
+        for (uint d = t; d < dim; d += WG) {
+            float w = 1.0;
+            float g = 1.0;
+            IF_SET(pc.res_w) {
+                w = ldbf(pc.res_w, d);
+            }
+            IF_SET(pc.gate) {
+                g = tanhf(ldbf(g_row, d));
+            }
+            float normed = ldbf(pc.branch, base + d) * inv_br * w;
+            float xn = rbf(ldbf(pc.x, base + d) + g * normed);
+            stbf(pc.x, base + d, xn);
+            sx += xn * xn;
+        }
+        float inv_x = inversesqrt(block_sum(sx) / float(dim) + pc.eps);
+        // Each invocation rereads only the elements of `x` it wrote above.
+        for (uint d = t; d < dim; d += WG) {
+            float w = 1.0;
+            float m = 1.0;
+            IF_SET(pc.mod_w) {
+                w = ldbf(pc.mod_w, d);
+            }
+            IF_SET(pc.scale) {
+                m = 1.0 + ldbf(sc_row, d);
+            }
+            stbf(pc.out_, base + d, ldbf(pc.x, base + d) * inv_x * w * m);
+        }
+    }
+#elif SHAPE == 9
+    uint c = uint(pc.c);
+    for (uint64_t row = dk_group(); row < pc.rows; row += dk_groups()) {
+        uint64_t base = row * c;
+        float ss = 0.0;
+        for (uint i = t; i < c; i += WG) {
+            float v = ldbf(pc.x, base + i);
+            ss += v * v;
+        }
+        float scale = sqrt(float(c)) / max(sqrt(block_sum(ss)), 1e-12);
+        for (uint i = t; i < c; i += WG) {
+            float v = ldbf(pc.x, base + i) * scale * ldf(pc.gamma, i);
+            if (pc.apply_silu != 0) {
+                v = v / (1.0 + exp(-v));
+            }
+            stbf(pc.out_, base + i, v);
+        }
+    }
+#else
+    uint cols = uint(pc.cols);
+    for (uint row = dk_group(); row < pc.rows; row += dk_groups()) {
+        uint64_t base = uint64_t(row) * cols;
+        float m = -1e30;
+        for (uint c = t; c < cols; c += WG) {
+            m = max(m, ldbf(pc.x, base + c));
+        }
+        // The CUDA block reduction pads its final warp with zeros, so the subtracted row maximum
+        // is never below zero; keep that shift for identical results on all-negative rows.
+        float row_max = max(block_max(m), 0.0);
+        float s = 0.0;
+        for (uint c = t; c < cols; c += WG) {
+            s += exp(ldbf(pc.x, base + c) - row_max);
+        }
+        float inv_sum = 1.0 / max(block_sum(s), 1e-20);
+        for (uint c = t; c < cols; c += WG) {
+            stbf(pc.x, base + c, exp(ldbf(pc.x, base + c) - row_max) * inv_sum);
+        }
+    }
+#endif
+}

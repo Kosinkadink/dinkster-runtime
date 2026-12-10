@@ -1,0 +1,171 @@
+// DECODE:  one-token grouped-query attention over a BF16 KV cache `[max_kv, hkv, hd]` with an
+//          optional append of the new key/value row at the device-side position
+//          (`dk_gqa_decode_fallback_bf16`). A workgroup owns one query head and walks the
+//          keys in chunks of 128: one score per thread, workgroup max/sum, then P V.
+// T5_BIAS: expands a T5 relative-position bucket table `[buckets, heads]` into the bias
+//          `[heads, S, S]` (`dk_t5_rel_pos_bias_f32`).
+//! variant ATTN_DECODE OP=0
+//! variant ATTN_T5_BIAS OP=1
+
+#define NT 128
+layout(local_size_x = NT) in;
+
+#if OP == 0
+layout(push_constant, std430) uniform Args {
+    uint64_t q;
+    uint64_t kc;
+    uint64_t vc;
+    uint64_t kn;
+    uint64_t vn;
+    uint64_t pos;
+    uint64_t o;
+    int max_kv;
+    int hq;
+    int hkv;
+    int hd;
+    int flags;
+    float scale;
+} pc;
+
+#define F_KNEW 1   // k_new is given: attend over keys 0 .. pos, else 0 .. pos - 1
+#define F_APPEND 2 // k_new and v_new are given: they become row `pos` of the caches
+
+const float NEG = -1e30;
+
+shared float sQ[256];
+shared float sP[NT];
+shared float sR[NT];
+
+float reduce(float x, bool take_max) {
+    uint tid = gl_LocalInvocationID.x;
+    sR[tid] = x;
+    barrier();
+    for (uint w = NT / 2; w > 0; w >>= 1) {
+        if (tid < w) {
+            sR[tid] = take_max ? max(sR[tid], sR[tid + w]) : sR[tid] + sR[tid + w];
+        }
+        barrier();
+    }
+    float r = sR[0];
+    barrier();
+    return r;
+}
+
+void main() {
+    int tid = int(gl_LocalInvocationID.x);
+    int hd = pc.hd;
+    bool append = (pc.flags & F_APPEND) != 0;
+    // Uniform load: the position pointer is always a real device pointer.
+    int pos = clamp(ldi(pc.pos, 0), 0, pc.max_kv - 1);
+    int seq = (pc.flags & F_KNEW) != 0 ? pos + 1 : pos;
+    int ratio = pc.hq / pc.hkv;
+    int64_t kvw = int64_t(pc.hkv) * int64_t(hd);
+
+    for (uint g = dk_group(); g < uint(pc.hq); g += dk_groups()) {
+        int h = int(g);
+        int hk = h / ratio;
+        int64_t head = int64_t(hk) * int64_t(hd);
+        barrier();
+        if (append && h % ratio == 0) {
+            for (int d = tid; d < hd; d += NT) {
+                int64_t dst = (int64_t(pos) * kvw + head + int64_t(d)) * 2;
+                PU16(pc.kc + uint64_t(dst)).v[0] = PU16(pc.kn + uint64_t((head + d) * 2)).v[0];
+                PU16(pc.vc + uint64_t(dst)).v[0] = PU16(pc.vn + uint64_t((head + d) * 2)).v[0];
+            }
+        }
+        for (int d = tid; d < hd; d += NT) {
+            sQ[d] = ldbf(pc.q, uint64_t(int64_t(h) * int64_t(hd) + int64_t(d)));
+        }
+        barrier();
+
+        float m = NEG;
+        float l = 0.0;
+        float a0 = 0.0;
+        float a1 = 0.0;
+        for (int t0 = 0; t0 < seq; t0 += NT) {
+            int t = t0 + tid;
+            float s = NEG;
+            if (t < seq) {
+                // Row `pos` comes straight from k_new when appending, so heads that share the
+                // KV head never depend on the order in which workgroups write the cache.
+                uint64_t kp = append && t == pos
+                                  ? pc.kn + uint64_t(head * 2)
+                                  : pc.kc + uint64_t((int64_t(t) * kvw + head) * 2);
+                float dot = 0.0;
+                for (int d = 0; d < hd; ++d) {
+                    dot = fma(sQ[d], ldbf(kp, uint64_t(d)), dot);
+                }
+                s = dot * pc.scale;
+            }
+            float m_new = max(m, reduce(s, true));
+            float alpha = m <= -1e29 ? 0.0 : exp(m - m_new);
+            float p = s <= -1e29 ? 0.0 : exp(s - m_new);
+            sP[tid] = p;
+            l = l * alpha + reduce(p, false);
+            m = m_new;
+
+            int n = min(NT, seq - t0);
+            a0 *= alpha;
+            a1 *= alpha;
+            for (int j = 0; j < n; ++j) {
+                int tj = t0 + j;
+                uint64_t vp = append && tj == pos
+                                  ? pc.vn + uint64_t(head * 2)
+                                  : pc.vc + uint64_t((int64_t(tj) * kvw + head) * 2);
+                if (tid < hd) {
+                    a0 = fma(sP[j], ldbf(vp, uint64_t(tid)), a0);
+                }
+                if (tid + NT < hd) {
+                    a1 = fma(sP[j], ldbf(vp, uint64_t(tid + NT)), a1);
+                }
+            }
+            barrier();
+        }
+
+        float inv = l > 0.0 ? 1.0 / l : 0.0;
+        int64_t ob = int64_t(h) * int64_t(hd);
+        if (tid < hd) {
+            stbf(pc.o, uint64_t(ob + tid), a0 * inv);
+        }
+        if (tid + NT < hd) {
+            stbf(pc.o, uint64_t(ob + tid + NT), a1 * inv);
+        }
+    }
+}
+#else
+layout(push_constant, std430) uniform Args {
+    uint64_t rel;
+    uint64_t out_;
+    int s;
+    int heads;
+    int buckets;
+    int max_distance;
+} pc;
+
+void main() {
+    uint64_t ss = uint64_t(pc.s) * uint64_t(pc.s);
+    uint64_t total = ss * uint64_t(pc.heads);
+    int half_buckets = pc.buckets / 2;
+    int max_exact = half_buckets / 2;
+    for (uint64_t i = DK_GID; i < total; i += DK_GSTRIDE) {
+        int h = int(i / ss);
+        uint64_t rem = i - uint64_t(h) * ss;
+        int qi = int(rem / uint64_t(pc.s));
+        int ki = int(rem - uint64_t(qi) * uint64_t(pc.s));
+        int rel = ki - qi;
+        int bucket = rel > 0 ? half_buckets : 0;
+        int dist = abs(rel);
+        if (dist < max_exact) {
+            bucket += dist;
+        } else {
+            // log(a) / log(b) through log2, which is exact at powers of two, so the truncation
+            // lands on the same bucket as the CUDA logf ratio where that ratio is an integer.
+            float ratio = float(dist) / float(max_exact);
+            float denom = log2(float(pc.max_distance) / float(max_exact));
+            int val = max_exact + int(log2(ratio) / denom * float(half_buckets - max_exact));
+            bucket += min(val, half_buckets - 1);
+        }
+        stf(pc.out_, i, ldf(pc.rel, uint64_t(bucket) * uint64_t(pc.heads) + uint64_t(h)));
+    }
+}
+#endif

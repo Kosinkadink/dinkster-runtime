@@ -1,0 +1,107 @@
+// C[M, N] = alpha * (A[M, K] @ B[N, K]^T) + beta * C[M, N] (+ bias[N]), row-major, FP32
+// accumulation. FP8 E4M3 inputs (IN=4) are scaled by the scalar device factors `sa * sb`
+// (flags bit 0 and bit 1 mark them present; absent ones point at the null page).
+// Portable fallback: 64x64 output tiles through shared memory, 4x4 outputs per
+// invocation, no subgroup or matrix-core features.
+//! variant GEMM_F32 IN=0 OUT=0
+//! variant GEMM_F16 IN=1 OUT=1
+//! variant GEMM_BF16 IN=2 OUT=2
+//! variant GEMM_BF16_F32 IN=2 OUT=0
+//! variant GEMM_FP8_BF16 IN=4 OUT=2
+
+#if IN == 4
+#define LDIN(p, i) e4m3_to_f(ldu8(p, i))
+#else
+#define LDIN(p, i) ld(IN, p, i)
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Args {
+    uint64_t a;
+    uint64_t b;
+    uint64_t bias;
+    uint64_t c;
+    uint64_t sa;
+    uint64_t sb;
+    int m;
+    int n;
+    int k;
+    int flags;
+    float alpha;
+    float beta;
+} pc;
+
+shared float As[16][65];
+shared float Bs[16][65];
+
+void main() {
+    float scale = pc.alpha;
+    if ((pc.flags & 1) != 0) {
+        scale *= ldf(pc.sa, 0ul);
+    }
+    if ((pc.flags & 2) != 0) {
+        scale *= ldf(pc.sb, 0ul);
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint tx = tid % 16u;
+    uint ty = tid / 16u;
+    int n0 = int(gl_WorkGroupID.x) * 64;
+    for (uint mt = gl_WorkGroupID.y; int(mt) * 64 < pc.m; mt += gl_NumWorkGroups.y) {
+        int m0 = int(mt) * 64;
+        float acc[4][4];
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                acc[i][j] = 0.0;
+            }
+        }
+        for (int k0 = 0; k0 < pc.k; k0 += 16) {
+            for (uint l = 0u; l < 4u; l++) {
+                uint idx = tid + l * 256u;
+                int r = int(idx / 16u);
+                int kk = int(idx % 16u);
+                int gk = k0 + kk;
+                int gm = m0 + r;
+                int gn = n0 + r;
+                As[kk][r] = (gm < pc.m && gk < pc.k) ? LDIN(pc.a, int64_t(gm) * pc.k + gk) : 0.0;
+                Bs[kk][r] = (gn < pc.n && gk < pc.k) ? LDIN(pc.b, int64_t(gn) * pc.k + gk) : 0.0;
+            }
+            barrier();
+            for (int kk = 0; kk < 16; kk++) {
+                float av[4];
+                float bv[4];
+                for (int i = 0; i < 4; i++) {
+                    av[i] = As[kk][int(ty) + 16 * i];
+                    bv[i] = Bs[kk][int(tx) + 16 * i];
+                }
+                for (int i = 0; i < 4; i++) {
+                    for (int j = 0; j < 4; j++) {
+                        acc[i][j] = fma(av[i], bv[j], acc[i][j]);
+                    }
+                }
+            }
+            barrier();
+        }
+        for (int i = 0; i < 4; i++) {
+            int gm = m0 + int(ty) + 16 * i;
+            if (gm >= pc.m) {
+                continue;
+            }
+            for (int j = 0; j < 4; j++) {
+                int gn = n0 + int(tx) + 16 * j;
+                if (gn >= pc.n) {
+                    continue;
+                }
+                int64_t o = int64_t(gm) * pc.n + gn;
+                float v = scale * acc[i][j];
+                if (pc.beta != 0.0) {
+                    v += pc.beta * ld(OUT, pc.c, o);
+                }
+                IF_SET(pc.bias) {
+                    v += ld(OUT, pc.bias, gn);
+                }
+                st(OUT, pc.c, o, v);
+            }
+        }
+    }
+}

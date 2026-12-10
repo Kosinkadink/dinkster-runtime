@@ -1,0 +1,355 @@
+// Index-remapping layout kernels: strided copies, NCHW/NHWC boundaries, nearest upsampling and
+// average pooling, concatenation, patchify/unpatchify for Flux/Wan/LTX/HunyuanVideo layouts, Wan
+// AvgDown3D/DupUp3D and the timestep-embedding broadcast. One output element per invocation;
+// element types are DT_* codes from common.glsl.
+//! variant LAYOUT_COPY2D SHAPE=0
+//! variant LAYOUT_NCHW_TO_NHWC SHAPE=1
+//! variant LAYOUT_NHWC_TO_NCHW SHAPE=2
+//! variant LAYOUT_UPSAMPLE2X SHAPE=3
+//! variant LAYOUT_AVGPOOL2X SHAPE=4
+//! variant LAYOUT_CONCAT SHAPE=5
+//! variant LAYOUT_PATCHIFY3D SHAPE=6
+//! variant LAYOUT_UNPATCHIFY3D SHAPE=7
+//! variant LAYOUT_WAN_PATCHIFY SHAPE=8
+//! variant LAYOUT_WAN_UNPATCHIFY SHAPE=9
+//! variant LAYOUT_WAN_TIME_UP2X SHAPE=10
+//! variant LAYOUT_WAN_AVG_DOWN SHAPE=11
+//! variant LAYOUT_WAN_DUP_UP SHAPE=12
+//! variant LAYOUT_LTX_AUDIO_PATCHIFY SHAPE=13
+//! variant LAYOUT_LTX_AUDIO_UNPATCHIFY SHAPE=14
+//! variant LAYOUT_H3_PATCHIFY_VIDEO SHAPE=15
+//! variant LAYOUT_H3_UNPATCHIFY_NEG_VIDEO SHAPE=16
+//! variant LAYOUT_H3_PACK_AUDIO SHAPE=17
+//! variant LAYOUT_H3_UNPACK_NEG_AUDIO SHAPE=18
+//! variant LAYOUT_ADD_EMB SHAPE=19
+
+layout(local_size_x = 256) in;
+
+// `total` is the output element count; `l` (64-bit) and `p` (32-bit) hold the shape arguments
+// in the order listed per variant below.
+layout(push_constant, std430) uniform Args {
+    uint64_t src;
+    uint64_t src2;
+    uint64_t dst;
+    uint64_t total;
+    int64_t l[4];
+    int dt_in;
+    int dt_out;
+    int p[12];
+} pc;
+
+// dst[di] = src[si], converting dt_in to dt_out (a bit copy when the types match).
+void mov(uint64_t s, uint64_t si, uint64_t di) {
+    if (pc.dt_in != pc.dt_out) {
+        st(pc.dt_out, pc.dst, di, ld(pc.dt_in, s, si));
+    } else if (pc.dt_in == DT_F32) {
+        PU32(pc.dst + di * 4ul).v[0] = PU32(s + si * 4ul).v[0];
+    } else {
+        PU16(pc.dst + di * 2ul).v[0] = PU16(s + si * 2ul).v[0];
+    }
+}
+
+uint64_t u(int v) { return uint64_t(v); }
+
+void main() {
+    for (uint64_t i = DK_GID; i < pc.total; i += DK_GSTRIDE) {
+#if SHAPE == 0
+        // [b, s, cols] with element strides l = (src_b, src_s, dst_b, dst_s); p = (s_count, cols).
+        int64_t c = int64_t(i % u(pc.p[1]));
+        int64_t row = int64_t(i / u(pc.p[1]));
+        int64_t b = row / pc.p[0];
+        int64_t s = row - b * pc.p[0];
+        mov(pc.src, uint64_t(b * pc.l[0] + s * pc.l[1] + c), uint64_t(b * pc.l[2] + s * pc.l[3] + c));
+#elif SHAPE == 1
+        // [n, c, hw] -> [n, hw, c]; p = (c, hw).
+        uint64_t ch = i % u(pc.p[0]);
+        uint64_t rem = i / u(pc.p[0]);
+        uint64_t sp = rem % u(pc.p[1]);
+        uint64_t b = rem / u(pc.p[1]);
+        mov(pc.src, (b * u(pc.p[0]) + ch) * u(pc.p[1]) + sp, i);
+#elif SHAPE == 2
+        // [n, hw, c] -> [n, c, hw]; p = (c, hw).
+        uint64_t sp = i % u(pc.p[1]);
+        uint64_t rem = i / u(pc.p[1]);
+        uint64_t ch = rem % u(pc.p[0]);
+        uint64_t b = rem / u(pc.p[0]);
+        mov(pc.src, (b * u(pc.p[1]) + sp) * u(pc.p[0]) + ch, i);
+#elif SHAPE == 3
+        // [n, h, w, c] -> [n, 2h, 2w, c] nearest; p = (h_in, w_in, c).
+        uint64_t h_in = u(pc.p[0]), w_in = u(pc.p[1]), c = u(pc.p[2]);
+        uint64_t ch = i % c;
+        uint64_t r1 = i / c;
+        uint64_t ow = r1 % (2ul * w_in);
+        uint64_t r2 = r1 / (2ul * w_in);
+        uint64_t oh = r2 % (2ul * h_in);
+        uint64_t b = r2 / (2ul * h_in);
+        mov(pc.src, ((b * h_in + (oh >> 1)) * w_in + (ow >> 1)) * c + ch, i);
+#elif SHAPE == 4
+        // [n, h, w, c] -> [n, h/2, w/2, c] 2x2 mean; p = (h_in, w_in, c).
+        uint64_t h_in = u(pc.p[0]), w_in = u(pc.p[1]), c = u(pc.p[2]);
+        uint64_t w_out = w_in >> 1, h_out = h_in >> 1;
+        uint64_t ch = i % c;
+        uint64_t r1 = i / c;
+        uint64_t ow = r1 % w_out;
+        uint64_t r2 = r1 / w_out;
+        uint64_t oh = r2 % h_out;
+        uint64_t b = r2 / h_out;
+        uint64_t top = ((b * h_in + 2ul * oh) * w_in + 2ul * ow) * c + ch;
+        uint64_t bot = top + w_in * c;
+        float s00 = ld(pc.dt_in, pc.src, top);
+        float s01 = ld(pc.dt_in, pc.src, top + c);
+        float s10 = ld(pc.dt_in, pc.src, bot);
+        float s11 = ld(pc.dt_in, pc.src, bot + c);
+        st(pc.dt_out, pc.dst, i, 0.25 * ((s00 + s01) + (s10 + s11)));
+#elif SHAPE == 5
+        // [rows, c_a] ++ [rows, c_b] (src2) -> [rows, c_a + c_b]; p = (c_a, c_b).
+        uint64_t ctot = u(pc.p[0] + pc.p[1]);
+        uint64_t r = i / ctot;
+        int c = int(i - r * ctot);
+        if (c < pc.p[0]) {
+            mov(pc.src, r * u(pc.p[0]) + u(c), i);
+        } else {
+            mov(pc.src2, r * u(pc.p[1]) + u(c - pc.p[0]), i);
+        }
+#elif SHAPE == 6
+        // [B, C, F, H, W] -> [B, F_p H_p W_p, feat] with source indices wrapping modulo the input
+        // extent; feat order (c, qt, qh, qw), or (qt, qh, qw, c) when c_innermost != 0.
+        // p = (c_in, f_in, h_in, w_in, f_p, h_p, w_p, pt, ph, pw, c_innermost).
+        int c_in = pc.p[0], f_in = pc.p[1], h_in = pc.p[2], w_in = pc.p[3];
+        int f_p = pc.p[4], h_p = pc.p[5], w_p = pc.p[6], pt = pc.p[7], ph = pc.p[8], pw = pc.p[9];
+        int patch_vol = pt * ph * pw;
+        int feat_dim = c_in * patch_vol;
+        int num_tok = f_p * h_p * w_p;
+        int feat = int(i % u(feat_dim));
+        uint64_t rem1 = i / u(feat_dim);
+        int tok = int(rem1 % u(num_tok));
+        uint64_t b = rem1 / u(num_tok);
+        int c, pv;
+        if (pc.p[10] != 0) {
+            c = feat % c_in;
+            pv = feat / c_in;
+        } else {
+            c = feat / patch_vol;
+            pv = feat - c * patch_vol;
+        }
+        int qw = pv % pw;
+        int qth = pv / pw;
+        int qh = qth % ph;
+        int qt = qth / ph;
+        int wp = tok % w_p;
+        int fhp = tok / w_p;
+        int hp = fhp % h_p;
+        int fp = fhp / h_p;
+        int fi = (fp * pt + qt) % f_in;
+        int hi = (hp * ph + qh) % h_in;
+        int wi = (wp * pw + qw) % w_in;
+        mov(pc.src, (((b * u(c_in) + u(c)) * u(f_in) + u(fi)) * u(h_in) + u(hi)) * u(w_in) + u(wi), i);
+#elif SHAPE == 7
+        // [B, tokens (batch stride l[0]), feat] -> [B, C, F, H, W], inverse of SHAPE 6 without
+        // the wrap. p = (c_out, f_out, h_out, w_out, h_p, w_p, pt, ph, pw, c_innermost).
+        int c_out = pc.p[0], f_out = pc.p[1], h_out = pc.p[2], w_out = pc.p[3];
+        int h_p = pc.p[4], w_p = pc.p[5], pt = pc.p[6], ph = pc.p[7], pw = pc.p[8];
+        int wi = int(i % u(w_out));
+        uint64_t r1 = i / u(w_out);
+        int hi = int(r1 % u(h_out));
+        uint64_t r2 = r1 / u(h_out);
+        int fi = int(r2 % u(f_out));
+        uint64_t r3 = r2 / u(f_out);
+        int c = int(r3 % u(c_out));
+        uint64_t b = r3 / u(c_out);
+        int fp = fi / pt, qt = fi - (fi / pt) * pt;
+        int hp = hi / ph, qh = hi - (hi / ph) * ph;
+        int wp = wi / pw, qw = wi - (wi / pw) * pw;
+        int tok = (fp * h_p + hp) * w_p + wp;
+        int patch_vol = pt * ph * pw;
+        int feat_dim = c_out * patch_vol;
+        int pv = (qt * ph + qh) * pw + qw;
+        int feat = pc.p[9] != 0 ? pv * c_out + c : c * patch_vol + pv;
+        mov(pc.src, uint64_t(int64_t(b) * pc.l[0] + int64_t(tok) * feat_dim + feat), i);
+#elif SHAPE == 8
+        // [B, C, T, H, W] -> [B, T, H/p, W/p, C p p] with channel order (c, r = w % p, q = h % p).
+        // p = (c_in, t_len, h_in, w_in, patch).
+        int c_in = pc.p[0], t_len = pc.p[1], h_in = pc.p[2], w_in = pc.p[3], ps = pc.p[4];
+        int h_p = h_in / ps, w_p = w_in / ps;
+        int c_out = c_in * ps * ps;
+        int co = int(i % u(c_out));
+        uint64_t r1 = i / u(c_out);
+        int wp = int(r1 % u(w_p));
+        uint64_t r2 = r1 / u(w_p);
+        int hp = int(r2 % u(h_p));
+        uint64_t r3 = r2 / u(h_p);
+        int ti = int(r3 % u(t_len));
+        uint64_t b = r3 / u(t_len);
+        int q_h = co % ps;
+        int cr = co / ps;
+        int r_w = cr % ps;
+        int ci = cr / ps;
+        int hi = hp * ps + q_h;
+        int wi = wp * ps + r_w;
+        mov(pc.src, (((b * u(c_in) + u(ci)) * u(t_len) + u(ti)) * u(h_in) + u(hi)) * u(w_in) + u(wi), i);
+#elif SHAPE == 9
+        // Inverse of SHAPE 8: [B, T, H_p, W_p, C p p] -> [B, C, T, H_p p, W_p p].
+        // p = (c_out, t_len, h_p, w_p, patch).
+        int c_out = pc.p[0], t_len = pc.p[1], h_p = pc.p[2], w_p = pc.p[3], ps = pc.p[4];
+        int h_out = h_p * ps, w_out = w_p * ps;
+        int c_in = c_out * ps * ps;
+        int wi = int(i % u(w_out));
+        uint64_t r1 = i / u(w_out);
+        int hi = int(r1 % u(h_out));
+        uint64_t r2 = r1 / u(h_out);
+        int ti = int(r2 % u(t_len));
+        uint64_t r3 = r2 / u(t_len);
+        int co = int(r3 % u(c_out));
+        uint64_t b = r3 / u(c_out);
+        int hp = hi / ps, q_h = hi - (hi / ps) * ps;
+        int wp = wi / ps, r_w = wi - (wi / ps) * ps;
+        int ci = (co * ps + r_w) * ps + q_h;
+        mov(pc.src, (((b * u(t_len) + u(ti)) * u(h_p) + u(hp)) * u(w_p) + u(wp)) * u(c_in) + u(ci), i);
+#elif SHAPE == 10
+        // [B, T, HW, 2C] -> [B, 2T, HW, C]: output frame 2t + s takes channel half s of frame t.
+        // p = (t_in, hw, c).
+        uint64_t t_in = u(pc.p[0]), hw = u(pc.p[1]), c = u(pc.p[2]);
+        uint64_t ci = i % c;
+        uint64_t r1 = i / c;
+        uint64_t hwi = r1 % hw;
+        uint64_t r2 = r1 / hw;
+        uint64_t t_out = r2 % (2ul * t_in);
+        uint64_t b = r2 / (2ul * t_in);
+        uint64_t sub = t_out & 1ul;
+        uint64_t ti = t_out >> 1;
+        mov(pc.src, ((b * t_in + ti) * hw + hwi) * (2ul * c) + sub * c + ci, i);
+#elif SHAPE == 11 || SHAPE == 12
+        // Wan 2.2 AvgDown3D (11) and DupUp3D (12) in NTHWC, optionally adding the previous dst.
+        // p = (t_in, h_in, w_in, c_in, c_out, factor_t, factor_s, first_chunk, add_to_dst).
+        int t_in = pc.p[0], h_in = pc.p[1], w_in = pc.p[2], c_in = pc.p[3], c_out = pc.p[4];
+        int ft_ = pc.p[5], fs = pc.p[6];
+        int factor = ft_ * fs * fs;
+#if SHAPE == 11
+        // AvgDown3D: front-pads T with zeros to a multiple of factor_t; each output channel
+        // averages group_size consecutive entries of the (ci, ft, fsh, fsw) flattening.
+        int pad_t = (ft_ - (t_in % ft_)) % ft_;
+        int t_out = (t_in + pad_t) / ft_;
+        int h_out = h_in / fs, w_out = w_in / fs;
+        int group_size = (c_in * factor) / c_out;
+        int co = int(i % u(c_out));
+        uint64_t r1 = i / u(c_out);
+        int ow = int(r1 % u(w_out));
+        uint64_t r2 = r1 / u(w_out);
+        int oh = int(r2 % u(h_out));
+        uint64_t r3 = r2 / u(h_out);
+        int ot = int(r3 % u(t_out));
+        uint64_t b = r3 / u(t_out);
+        int fs2 = fs * fs;
+        float sum = 0.0;
+        for (int g = 0; g < group_size; ++g) {
+            int flat_c = co * group_size + g;
+            int ci = flat_c / factor;
+            int rem_f = flat_c - ci * factor;
+            int ft = rem_f / fs2;
+            int rem_s = rem_f - ft * fs2;
+            int fsh = rem_s / fs;
+            int fsw = rem_s - fsh * fs;
+            int it_pad = ot * ft_ + ft;
+            if (it_pad >= pad_t) {
+                int it = it_pad - pad_t;
+                int ih = oh * fs + fsh;
+                int iw = ow * fs + fsw;
+                sum += ldbf(pc.src, (((b * u(t_in) + u(it)) * u(h_in) + u(ih)) * u(w_in) + u(iw)) * u(c_in) + u(ci));
+            }
+        }
+        float v = sum / float(group_size);
+#else
+        // DupUp3D: channel-repeats then unfolds factor_t x factor_s x factor_s into T/H/W,
+        // dropping the first factor_t - 1 frames when first_chunk != 0.
+        int t_skip = pc.p[7] != 0 ? ft_ - 1 : 0;
+        int t_out = t_in * ft_ - t_skip;
+        int h_out = h_in * fs, w_out = w_in * fs;
+        int repeats = (c_out * factor) / c_in;
+        int co = int(i % u(c_out));
+        uint64_t r1 = i / u(c_out);
+        int ow = int(r1 % u(w_out));
+        uint64_t r2 = r1 / u(w_out);
+        int oh = int(r2 % u(h_out));
+        uint64_t r3 = r2 / u(h_out);
+        int ot = int(r3 % u(t_out)) + t_skip;
+        uint64_t b = r3 / u(t_out);
+        int it = ot / ft_, ft = ot - (ot / ft_) * ft_;
+        int ih = oh / fs, fsh = oh - (oh / fs) * fs;
+        int iw = ow / fs, fsw = ow - (ow / fs) * fs;
+        int ci = (((co * ft_ + ft) * fs + fsh) * fs + fsw) / repeats;
+        float v = ldbf(pc.src, (((b * u(t_in) + u(it)) * u(h_in) + u(ih)) * u(w_in) + u(iw)) * u(c_in) + u(ci));
+#endif
+        if (pc.p[8] != 0) {
+            v += ldbf(pc.dst, i);
+        }
+        stbf(pc.dst, i, v);
+#elif SHAPE == 13
+        // LTX audio [8, T, 16] -> [T, 128]; l[0] = T.
+        uint64_t t = i / 128ul, cf = i % 128ul;
+        mov(pc.src, ((cf / 16ul) * uint64_t(pc.l[0]) + t) * 16ul + cf % 16ul, i);
+#elif SHAPE == 14
+        // LTX audio [T, 128] -> [8, T, 16]; l[0] = T. Indexed by the source element.
+        uint64_t t = i / 128ul, cf = i % 128ul;
+        mov(pc.src, i, ((cf / 16ul) * uint64_t(pc.l[0]) + t) * 16ul + cf % 16ul);
+#elif SHAPE == 15
+        // HunyuanVideo 1.5 2x2 patchify [24, T, H, W] -> [T, Hp, Wp, 96] with column (c, p, q) and
+        // zeros past odd edges; p = (vid_t, orig_h, orig_w, hp, wp).
+        int vid_t = pc.p[0], orig_h = pc.p[1], orig_w = pc.p[2], hp_ = pc.p[3], wp_ = pc.p[4];
+        uint64_t r = i / 96ul;
+        int col = int(i % 96ul);
+        int w = int(r % u(wp_));
+        int h = int((r / u(wp_)) % u(hp_));
+        uint64_t t = r / (u(hp_) * u(wp_));
+        int yh = 2 * h + ((col >> 1) & 1);
+        int xw = 2 * w + (col & 1);
+        if (yh < orig_h && xw < orig_w) {
+            mov(pc.src, ((u(col >> 2) * u(vid_t) + t) * u(orig_h) + u(yh)) * u(orig_w) + u(xw), i);
+        } else {
+            st(pc.dt_out, pc.dst, i, 0.0);
+        }
+#elif SHAPE == 16
+        // Inverse of SHAPE 15 with negation: [T, Hp, Wp, 96] -> -[24, T, H, W].
+        int vid_t = pc.p[0], orig_h = pc.p[1], orig_w = pc.p[2], hp_ = pc.p[3], wp_ = pc.p[4];
+        uint64_t plane_hw = u(orig_h) * u(orig_w);
+        uint64_t plane_thw = u(vid_t) * plane_hw;
+        int xw = int(i % u(orig_w));
+        int yh = int((i / u(orig_w)) % u(orig_h));
+        uint64_t t = (i / plane_hw) % u(vid_t);
+        int c = int(i / plane_thw);
+        uint64_t r = (t * u(hp_) + u(yh >> 1)) * u(wp_) + u(xw >> 1);
+        int col = (c * 2 + (yh & 1)) * 2 + (xw & 1);
+        st(pc.dt_out, pc.dst, i, -ld(pc.dt_in, pc.src, r * 96ul + u(col)));
+#elif SHAPE == 17
+        // HunyuanVideo 1.5 audio [32, 2, T] -> [2 T, 32] (row ch * T + t); p = (aud_t).
+        uint64_t aud_t = u(pc.p[0]);
+        uint64_t r = i >> 5;
+        uint64_t c = i & 31ul;
+        uint64_t ch = r / aud_t, t = r % aud_t;
+        mov(pc.src, (c * 2ul + ch) * aud_t + t, i);
+#elif SHAPE == 18
+        // Inverse of SHAPE 17 with negation: [2 T, 32] -> -[32, 2, T].
+        uint64_t aud_t = u(pc.p[0]);
+        uint64_t t = i % aud_t;
+        uint64_t ch = (i / aud_t) & 1ul;
+        uint64_t c = i / (2ul * aud_t);
+        st(pc.dt_out, pc.dst, i, -ld(pc.dt_in, pc.src, (ch * aud_t + t) * 32ul + c));
+#else
+        // In place on h [n, hw, c]: h += emb[eb, c], or h = silu(h * (1 + scale) + shift) with
+        // emb [n_emb, 2c] = (scale, shift) when is_scale_shift != 0. Batch b reads embedding row
+        // 0 (n_emb <= 1), b (n_emb == n) or b * n_emb / n. p = (n, n_emb, hw, c, is_scale_shift).
+        int n = pc.p[0], n_emb = pc.p[1], hw = pc.p[2], c = pc.p[3];
+        int ch = int(i % u(c));
+        int b = int((i / u(c)) / u(hw));
+        int eb = n_emb <= 1 ? 0 : (n_emb == n ? b : (b * n_emb) / n);
+        float hv = ldbf(pc.dst, i);
+        if (pc.p[4] != 0) {
+            uint64_t e = u(eb) * u(2 * c) + u(ch);
+            float sc = ldbf(pc.src, e);
+            float sh = ldbf(pc.src, e + u(c));
+            stbf(pc.dst, i, siluf(fma(hv, 1.0 + sc, sh)));
+        } else {
+            stbf(pc.dst, i, hv + ldbf(pc.src, u(eb) * u(c) + u(ch)));
+        }
+#endif
+    }
+}

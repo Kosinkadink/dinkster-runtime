@@ -2,8 +2,45 @@
 
 use anyhow::{anyhow, bail, Result};
 use ash::vk;
-use std::ffi::CStr;
+use std::ffi::{c_void, CStr};
 use std::sync::OnceLock;
+
+/// `VK_KHR_shader_bfloat16`, newer than the Vulkan headers `ash` is generated from.
+pub const BFLOAT16_EXTENSION: &CStr = c"VK_KHR_shader_bfloat16";
+const STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR: i32 = 1_000_141_000;
+const COMPONENT_TYPE_BFLOAT16_KHR: i32 = 1_000_141_000;
+
+/// `VkPhysicalDeviceShaderBfloat16FeaturesKHR`.
+#[repr(C)]
+pub struct Bfloat16Features {
+    pub s_type: vk::StructureType,
+    pub p_next: *mut c_void,
+    pub shader_bfloat16_type: vk::Bool32,
+    pub shader_bfloat16_dot_product: vk::Bool32,
+    pub shader_bfloat16_cooperative_matrix: vk::Bool32,
+}
+
+impl Default for Bfloat16Features {
+    fn default() -> Self {
+        Self {
+            s_type: vk::StructureType::from_raw(
+                STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
+            ),
+            p_next: std::ptr::null_mut(),
+            shader_bfloat16_type: 0,
+            shader_bfloat16_dot_product: 0,
+            shader_bfloat16_cooperative_matrix: 0,
+        }
+    }
+}
+
+/// Subgroup-scope `VK_KHR_cooperative_matrix` shapes the GEMM kernels use: 16x16x16 with
+/// FP32 accumulation, from FP16 or BF16 operands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoopMatrixSupport {
+    pub f16: bool,
+    pub bf16: bool,
+}
 
 /// Static description of one usable physical device.
 pub struct PhysicalDeviceInfo {
@@ -26,6 +63,7 @@ pub struct PhysicalDeviceInfo {
     pub has_memory_budget: bool,
     pub has_external_memory_host: bool,
     pub min_imported_host_pointer_alignment: u64,
+    pub coop_matrix: CoopMatrixSupport,
 }
 
 impl PhysicalDeviceInfo {
@@ -161,7 +199,7 @@ fn create() -> Result<VulkanInstance> {
     let mut devices = Vec::new();
     let handles = unsafe { instance.enumerate_physical_devices() }.unwrap_or_default();
     for handle in handles {
-        if let Some(info) = unsafe { describe(&instance, handle) } {
+        if let Some(info) = unsafe { describe(&entry, &instance, handle) } {
             devices.push(info);
         }
     }
@@ -190,6 +228,7 @@ fn create() -> Result<VulkanInstance> {
 /// Returns `None` for devices below Vulkan 1.2 or without buffer device address and timeline
 /// semaphores, which every kernel and stream in this backend relies on.
 unsafe fn describe(
+    entry: &ash::Entry,
     instance: &ash::Instance,
     handle: vk::PhysicalDevice,
 ) -> Option<PhysicalDeviceInfo> {
@@ -209,12 +248,31 @@ unsafe fn describe(
         extensions.iter().any(|e| *e == n)
     };
 
+    let has_coop = has(ash::khr::cooperative_matrix::NAME);
+    let has_bf16 = has(BFLOAT16_EXTENSION);
     let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+    let mut coop_f = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+    let mut bf16_f = Bfloat16Features::default();
     let mut feats = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12);
+    if has_coop {
+        feats = feats.push_next(&mut coop_f);
+        if has_bf16 {
+            bf16_f.p_next = feats.p_next;
+            feats.p_next = &mut bf16_f as *mut Bfloat16Features as *mut c_void;
+        }
+    }
     instance.get_physical_device_features2(handle, &mut feats);
     if f12.buffer_device_address == 0 || f12.timeline_semaphore == 0 {
         return None;
     }
+    let coop_matrix = if has_coop && coop_f.cooperative_matrix != 0 {
+        let bf16_ok = has_bf16
+            && bf16_f.shader_bfloat16_type != 0
+            && bf16_f.shader_bfloat16_cooperative_matrix != 0;
+        coop_shapes(entry, instance, handle, bf16_ok)
+    } else {
+        CoopMatrixSupport::default()
+    };
 
     let has_pci = has(ash::ext::pci_bus_info::NAME);
     let has_host = has(ash::ext::external_memory_host::NAME);
@@ -276,8 +334,45 @@ unsafe fn describe(
         has_memory_budget: has(ash::ext::memory_budget::NAME),
         has_external_memory_host: has_host,
         min_imported_host_pointer_alignment: host.min_imported_host_pointer_alignment.max(4096),
+        coop_matrix,
         extensions,
     })
+}
+
+/// Which of the kernels' cooperative-matrix shapes the device lists for compute shaders.
+unsafe fn coop_shapes(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    handle: vk::PhysicalDevice,
+    bf16_ok: bool,
+) -> CoopMatrixSupport {
+    let mut props = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();
+    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+    instance.get_physical_device_properties2(handle, &mut p2);
+    if !props
+        .cooperative_matrix_supported_stages
+        .contains(vk::ShaderStageFlags::COMPUTE)
+    {
+        return CoopMatrixSupport::default();
+    }
+    let ext = ash::khr::cooperative_matrix::Instance::new(entry, instance);
+    let shapes = ext
+        .get_physical_device_cooperative_matrix_properties(handle)
+        .unwrap_or_default();
+    let lists = |ab: vk::ComponentTypeKHR| {
+        shapes.iter().any(|p| {
+            (p.m_size, p.n_size, p.k_size) == (16, 16, 16)
+                && p.a_type == ab
+                && p.b_type == ab
+                && p.c_type == vk::ComponentTypeKHR::FLOAT32
+                && p.result_type == vk::ComponentTypeKHR::FLOAT32
+                && p.scope == vk::ScopeKHR::SUBGROUP
+        })
+    };
+    CoopMatrixSupport {
+        f16: lists(vk::ComponentTypeKHR::FLOAT16),
+        bf16: bf16_ok && lists(vk::ComponentTypeKHR::from_raw(COMPONENT_TYPE_BFLOAT16_KHR)),
+    }
 }
 
 /// Number of usable Vulkan devices; `0` when the loader or a capable driver is missing.

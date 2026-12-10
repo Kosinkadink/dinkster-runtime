@@ -1,0 +1,279 @@
+// Per-head QK RMSNorm + RoPE kernels. One 64-wide workgroup handles one (row, head) item,
+// looping over items when the grid is capped, and reduces the head's sum of squares in FP32
+// through shared memory. Heads may be normalized in place: every invocation passes the
+// reduction's barriers before any element is written, and writes only elements it read itself.
+//! variant NORM_QK_ROPE_SPLIT_HALF SHAPE=0
+//! variant NORM_RMS_ROPE_2X2_HEAD SHAPE=1
+//! variant NORM_QK_ROPE_2X2_INPLACE SHAPE=2
+//! variant NORM_DUAL_QKV_JOINT_PACK SHAPE=3
+
+#define WG 64u
+layout(local_size_x = 64) in;
+
+#if SHAPE == 0
+// Q heads at q[s * q_stride_s + h * head_dim], K heads likewise; RMSNorm (when a weight is
+// given or eps > 0) rounded to the element type, then split-half RoPE over the first rot_dim
+// elements with cos/sin [S, rot_dim / 2].
+layout(push_constant, std430) uniform Args {
+    uint64_t q;
+    int64_t q_ss;
+    uint64_t k;
+    int64_t k_ss;
+    uint64_t qw;
+    uint64_t kw;
+    uint64_t cos_;
+    uint64_t sin_;
+    uint64_t seq_len;
+    int h_q;
+    int h_k;
+    int head_dim;
+    int rot_dim;
+    float eps;
+    int add_one;
+    int dt;
+    int pad;
+} pc;
+#elif SHAPE == 1
+// Per-head RMSNorm of src[b, s, h, :] into dst with ComfyUI [freqs_b, S, rot_pairs, 2, 2] RoPE.
+layout(push_constant, std430) uniform Args {
+    uint64_t src;
+    int64_t src_b;
+    int64_t src_s;
+    uint64_t w;
+    uint64_t freqs;
+    uint64_t dst;
+    int64_t dst_b;
+    int64_t dst_s;
+    uint rows;
+    int s_count;
+    int heads;
+    int head_dim;
+    int freqs_b;
+    int rot_pairs;
+    float eps;
+    int pad;
+} pc;
+#elif SHAPE == 2
+// In-place per-head RMSNorm + 2x2 RoPE of the Q heads and K heads (at k_off) of a packed QKV
+// row; K heads go to the compact k_out [rows, n_kv, head_dim] instead when it is set.
+layout(push_constant, std430) uniform Args {
+    uint64_t qkv;
+    int64_t qkv_b;
+    int64_t qkv_s;
+    uint64_t k_out;
+    uint64_t qw;
+    uint64_t kw;
+    uint64_t freqs;
+    int k_off;
+    int freqs_b;
+    int rot_pairs;
+    uint rows;
+    int s_count;
+    int n_q;
+    int n_kv;
+    int head_dim;
+    float eps;
+    int pad;
+} pc;
+#else
+// One stream (text or image) of the dual-stream pack: per-head RMSNorm + 2x2 RoPE of the Q and
+// K thirds of qkv [B, S, 3 * D] into joint_q/joint_k [B, s_off + S, D], and a copy of V.
+layout(push_constant, std430) uniform Args {
+    uint64_t qkv;
+    int64_t qkv_b;
+    int64_t qkv_s;
+    uint64_t qw;
+    uint64_t kw;
+    uint64_t pe;
+    uint64_t jq;
+    uint64_t jk;
+    uint64_t jv;
+    int64_t joint_b;
+    int freqs_b;
+    int rot_pairs;
+    int b_count;
+    int s_len;
+    int s_off;
+    int heads;
+    int head_dim;
+    float eps;
+} pc;
+#endif
+
+shared float red[WG];
+
+float block_sum(float v) {
+    uint t = gl_LocalInvocationID.x;
+    red[t] = v;
+    barrier();
+    for (uint s = WG / 2u; s > 0u; s >>= 1u) {
+        if (t < s) {
+            red[t] += red[t + s];
+        }
+        barrier();
+    }
+    float r = red[0];
+    barrier();
+    return r;
+}
+
+float rnd(int dt, float v) {
+    return dt == DT_F16 ? h2f(f2h(v)) : bf2f(f2bf(v));
+}
+
+uint64_t elem(uint64_t p, int64_t i) { return p + uint64_t(i) * 2ul; }
+
+// BF16 head at `src` -> `dst`: RMS over the first `n_sq` elements divided by `head_dim`, times
+// the optional weight, then the 2x2 rotation [f0 f1; f2 f3] of pairs p < rot_pairs taken from
+// the FP32 row `frow` (byte address) when `has_f`.
+void rms_rope_2x2(uint64_t src, uint64_t dst, uint64_t w, uint64_t frow, bool has_f,
+                  uint rot_pairs, uint head_dim, uint n_sq, float eps) {
+    uint t = gl_LocalInvocationID.x;
+    float ss = 0.0;
+    for (uint d = t; d < n_sq; d += WG) {
+        float v = ldbf(src, d);
+        ss += v * v;
+    }
+    float inv = inversesqrt(block_sum(ss) / float(head_dim) + eps);
+    for (uint p = t; p < head_dim >> 1u; p += WG) {
+        uint d0 = p << 1u;
+        float x0 = ldbf(src, d0) * inv;
+        float x1 = ldbf(src, d0 + 1u) * inv;
+        IF_SET(w) {
+            x0 *= ldbf(w, d0);
+            x1 *= ldbf(w, d0 + 1u);
+        }
+        float y0 = x0;
+        float y1 = x1;
+        if (has_f && p < rot_pairs) {
+            uint f = p * 4u;
+            y0 = ldf(frow, f) * x0 + ldf(frow, f + 1u) * x1;
+            y1 = ldf(frow, f + 2u) * x0 + ldf(frow, f + 3u) * x1;
+        }
+        stbf(dst, d0, y0);
+        stbf(dst, d0 + 1u, y1);
+    }
+}
+
+#if SHAPE == 0
+// Normalized element d of a head, rounded to the element type before RoPE.
+float normed(uint64_t row, uint64_t nw, bool norm, float inv, uint d) {
+    float w = 1.0;
+    IF_SET(nw) {
+        w = ld(pc.dt, nw, d);
+    }
+    if (pc.add_one != 0) {
+        w += 1.0;
+    }
+    float x = ld(pc.dt, row, d);
+    return rnd(pc.dt, norm ? x * inv * w : x);
+}
+#endif
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+#if SHAPE == 0
+    uint nh = uint(pc.h_q + pc.h_k);
+    uint hd = uint(pc.head_dim);
+    uint pairs = uint(pc.rot_dim) / 2u;
+    bool rope = pc.cos_ != 0ul && pc.sin_ != 0ul && pairs > 0u;
+    for (uint64_t item = dk_group(); item < pc.seq_len * nh; item += dk_groups()) {
+        uint64_t s = item / nh;
+        int head = int(item % nh);
+        bool is_q = head < pc.h_q;
+        int lh = is_q ? head : head - pc.h_q;
+        uint64_t row = is_q ? elem(pc.q, int64_t(s) * pc.q_ss + int64_t(lh) * pc.head_dim)
+                            : elem(pc.k, int64_t(s) * pc.k_ss + int64_t(lh) * pc.head_dim);
+        uint64_t nw = is_q ? pc.qw : pc.kw;
+        bool norm = nw != 0ul || pc.eps > 0.0;
+        float inv = 1.0;
+        if (norm) {
+            float ss = 0.0;
+            for (uint d = t; d < hd; d += WG) {
+                float v = ld(pc.dt, row, d);
+                ss = fma(v, v, ss);
+            }
+            inv = inversesqrt(block_sum(ss) / float(hd) + pc.eps);
+        }
+        if (rope) {
+            uint64_t cs = s * pairs;
+            for (uint p = t; p < pairs; p += WG) {
+                float x0 = normed(row, nw, norm, inv, p);
+                float x1 = normed(row, nw, norm, inv, p + pairs);
+                float c = ldf(pc.cos_, cs + p);
+                float sn = ldf(pc.sin_, cs + p);
+                st(pc.dt, row, p, c * x0 - sn * x1);
+                st(pc.dt, row, p + pairs, sn * x0 + c * x1);
+            }
+            for (uint d = uint(pc.rot_dim) + t; d < hd; d += WG) {
+                st(pc.dt, row, d, normed(row, nw, norm, inv, d));
+            }
+        } else {
+            for (uint d = t; d < hd; d += WG) {
+                st(pc.dt, row, d, normed(row, nw, norm, inv, d));
+            }
+        }
+    }
+#elif SHAPE == 1
+    uint heads = uint(pc.heads);
+    for (uint64_t item = dk_group(); item < uint64_t(pc.rows) * heads; item += dk_groups()) {
+        uint row = uint(item / heads);
+        int h = int(item % heads);
+        int b = int(row / uint(pc.s_count));
+        int s = int(row) - b * pc.s_count;
+        int64_t off = int64_t(h) * pc.head_dim;
+        uint64_t in_ = elem(pc.src, int64_t(b) * pc.src_b + int64_t(s) * pc.src_s + off);
+        uint64_t out_ = elem(pc.dst, int64_t(b) * pc.dst_b + int64_t(s) * pc.dst_s + off);
+        int fb = pc.freqs_b <= 1 ? 0 : b % pc.freqs_b;
+        uint64_t frow = pc.freqs + (uint64_t(fb) * uint(pc.s_count) + uint(s)) * uint(pc.rot_pairs) * 16ul;
+        rms_rope_2x2(in_, out_, pc.w, frow, pc.freqs != 0ul, uint(pc.rot_pairs),
+                     uint(pc.head_dim), uint(pc.head_dim), pc.eps);
+    }
+#elif SHAPE == 2
+    uint nh = uint(pc.n_q + pc.n_kv);
+    uint hd = uint(pc.head_dim);
+    for (uint64_t item = dk_group(); item < uint64_t(pc.rows) * nh; item += dk_groups()) {
+        uint row = uint(item / nh);
+        int h = int(item % nh);
+        int b = int(row / uint(pc.s_count));
+        int s = int(row) - b * pc.s_count;
+        bool is_k = h >= pc.n_q;
+        int lh = is_k ? h - pc.n_q : h;
+        int64_t off = int64_t(is_k ? pc.k_off : 0) + int64_t(lh) * pc.head_dim;
+        uint64_t head = elem(pc.qkv, int64_t(b) * pc.qkv_b + int64_t(s) * pc.qkv_s + off);
+        uint64_t dst = (is_k && pc.k_out != 0ul)
+            ? elem(pc.k_out, (int64_t(row) * pc.n_kv + lh) * pc.head_dim)
+            : head;
+        int fb = pc.freqs_b <= 1 ? 0 : b % pc.freqs_b;
+        uint64_t frow = pc.freqs + (uint64_t(fb) * uint(pc.s_count) + uint(s)) * uint(pc.rot_pairs) * 16ul;
+        rms_rope_2x2(head, dst, is_k ? pc.kw : pc.qw, frow, pc.freqs != 0ul,
+                     uint(pc.rot_pairs), hd, hd & ~1u, pc.eps);
+    }
+#else
+    uint ch = 3u * uint(pc.heads);
+    uint hd = uint(pc.head_dim);
+    int d = pc.heads * pc.head_dim;
+    for (uint64_t item = dk_group(); item < uint64_t(pc.b_count) * uint(pc.s_len) * ch; item += dk_groups()) {
+        uint row = uint(item / ch);
+        int comp_h = int(item % ch);
+        int b = int(row / uint(pc.s_len));
+        int s = int(row) - b * pc.s_len;
+        int comp = comp_h / pc.heads;
+        int h = comp_h - comp * pc.heads;
+        uint64_t src_row = elem(pc.qkv, int64_t(b) * pc.qkv_b + int64_t(s) * pc.qkv_s);
+        int64_t dst_off = int64_t(b) * pc.joint_b + int64_t(pc.s_off + s) * d + int64_t(h) * pc.head_dim;
+        uint64_t head_in = elem(src_row, int64_t(comp) * d + int64_t(h) * pc.head_dim);
+        if (comp == 2) {
+            uint64_t v_out = elem(pc.jv, dst_off);
+            for (uint i = t; i < (hd & ~1u); i += WG) {
+                PU16(v_out + uint64_t(i) * 2ul).v[0] = PU16(head_in + uint64_t(i) * 2ul).v[0];
+            }
+            continue;
+        }
+        int fb = pc.freqs_b <= 1 ? 0 : b % pc.freqs_b;
+        uint64_t frow = pc.pe + (uint64_t(fb) * uint(pc.s_len) + uint(s)) * uint(pc.rot_pairs) * 16ul;
+        rms_rope_2x2(head_in, elem(comp == 0 ? pc.jq : pc.jk, dst_off), comp == 0 ? pc.qw : pc.kw,
+                     frow, pc.pe != 0ul, uint(pc.rot_pairs), hd, hd & ~1u, pc.eps);
+    }
+#endif
+}

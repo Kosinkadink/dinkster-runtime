@@ -21,6 +21,10 @@ pub mod metal;
 #[path = "../xpu/mod.rs"]
 pub mod xpu;
 
+#[cfg(feature = "vulkan")]
+#[path = "../vulkan/mod.rs"]
+pub mod vulkan;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputAct {
     None = 0,

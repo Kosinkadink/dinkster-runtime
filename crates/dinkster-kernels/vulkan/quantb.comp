@@ -1,0 +1,1291 @@
+// Quantized linear layers: INT8 Hadamard ("ConvRot") activation and weight quantizers, the
+// INT8 dequantizing epilogue and a fused INT8 GEMM with that epilogue, single-row GEMVs over
+// BF16, FP8, MXFP8, NVFP4, W4A8 and INT8 weights, FP8 and NVFP4 activation quantizers, and the
+// offline NVFP4 and W4A8 weight quantizers. KIND selects the kernel (FMT the GEMV weight format);
+// element types are the DT_* codes of common.glsl.
+//
+// Rotations are 4^n-point Hadamard transforms built from 4x4 butterflies over the base-4 digits
+// of the index within a group; each butterfly row d is +1 everywhere except -1 at position 3 - d.
+// The kernels keep the summation order of the CUDA kernel they mirror (see h4).
+//! variant QB_HADQ KIND=0
+//! variant QB_ROTW KIND=1
+//! variant QB_CR64 KIND=2
+//! variant QB_I8GEMV KIND=3
+//! variant QB_EPI KIND=4
+//! variant QB_I8GEMM KIND=5
+//! variant QB_GEMV_BF16 KIND=6 FMT=0
+//! variant QB_GEMV_FP8 KIND=6 FMT=1
+//! variant QB_GEMV_MXFP8 KIND=6 FMT=2
+//! variant QB_GEMV_NVFP4 KIND=6 FMT=3
+//! variant QB_GEMV_W4A8 KIND=6 FMT=4
+//! variant QB_FP8_RESET KIND=7
+//! variant QB_FP8_ABSMAX KIND=8
+//! variant QB_FP8_QUANT KIND=9
+//! variant QB_FP8_STATIC KIND=10
+//! variant QB_NVFP4_ACT KIND=11
+//! variant QB_NVFP4_W KIND=12
+//! variant QB_W4A8_W KIND=13
+
+#ifndef FMT
+#define FMT 0
+#endif
+
+layout(local_size_x = 256) in;
+
+// Scratch written and read back by other invocations of the same workgroup.
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer PF32C { float v[]; };
+
+// ---------------------------------------------------------------------------------------------
+// Arguments. Optional pointers arrive as the device null page plus a presence bit in `flags`;
+// loads through them use `opt` so an absent pointer is only ever read at offset 0.
+// ---------------------------------------------------------------------------------------------
+#if KIND <= 2
+// Row quantizers over [m, k]: x input rows, w RMSNorm/activation weight (flags bit 0), q int8
+// output, sc f32 scale per row, seed for stochastic rounding (ROTW: nonzero; CR64: flags bit 1).
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t w;
+    uint64_t q;
+    uint64_t sc;
+    uint64_t m;
+    uint64_t k;
+    uint64_t seed;
+    int group;
+    int act;
+    int dt;
+    int flags;
+    float eps;
+    int pad;
+} pc;
+#elif KIND == 3
+// INT8 ConvRot GEMV: x [k] (2k for gated activations), w activation weight (flags bit 0), wq
+// int8 weight [n, k], ws f32 scales, bias (bit 1), resid (bit 2); bit 3: scalar weight scale.
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t w;
+    uint64_t wq;
+    uint64_t ws;
+    uint64_t bias;
+    uint64_t resid;
+    uint64_t dst;
+    int n;
+    int k;
+    int act;
+    int dt;
+    int dt_out;
+    int flags;
+    float eps;
+    int pad;
+} pc;
+#elif KIND == 4
+// Dequant epilogue over [m, n]: flags bit 0 scalar weight scale, bit 1 bias, bit 2 residual,
+// bit 3 gate/scale, bit 4 segment ids.
+layout(push_constant, std430) uniform Args {
+    uint64_t c;
+    uint64_t rs;
+    uint64_t ws;
+    uint64_t bias;
+    uint64_t resid;
+    uint64_t gate;
+    uint64_t seg;
+    uint64_t dst;
+    uint64_t m;
+    uint64_t n;
+    int mode;
+    int dt;
+    int flags;
+    int pad;
+} pc;
+#elif KIND == 5
+// Fused INT8 GEMM d = a[m, k] @ b[n, k]^T dequantized; flags bit 0 bias, bit 1 residual form.
+layout(push_constant, std430) uniform Args {
+    uint64_t a;
+    uint64_t b;
+    uint64_t xs;
+    uint64_t ws;
+    uint64_t bias;
+    uint64_t rscale;
+    uint64_t resid;
+    uint64_t d;
+    int m;
+    int n;
+    int k;
+    int dt;
+    int flags;
+    int pad;
+} pc;
+#elif KIND == 6
+// Single-row GEMV. x: BF16 input (INT8 for W4A8), aux: RMSNorm weight (W4A8: activation scale),
+// w: weight, sc: per-block scales, sc2: per-row scales, cb: W4A8 codebook. See the F_* bits.
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t aux;
+    uint64_t w;
+    uint64_t sc;
+    uint64_t sc2;
+    uint64_t bias;
+    uint64_t resid;
+    uint64_t dst;
+    uint64_t pqs;
+    uint64_t smooth_s;
+    uint64_t xact;
+    uint64_t cb;
+    int n;
+    int k;
+    int act;
+    int flags;
+    int group;
+    float eps;
+    int pad0;
+    int pad1;
+} pc;
+#define F_AUX 1
+#define F_BIAS 2
+#define F_RES 4
+#define F_PQS 8
+#define F_SMOOTH 16
+#define F_XACT 32
+#define F_WS_SCALAR 64
+#define F_VEC 128
+#else
+// Activation and offline weight quantizers. flags bit 0 rms_w, bit 1 aux0, bit 2 aux1,
+// bit 3 aux2. Per kernel: FP8 aux0 static input scale, aux1 activation cache, sf the
+// [scale, max-bits] pair; NVFP4_ACT aux0 pre-quant scale, aux1 smooth scale, aux2 activation
+// copy, m real rows, m2 padded rows; NVFP4_W x weight, eps per-tensor scale; W4A8_W x weight,
+// aux0 codebook, aux1 rotation scratch, sf block scales, s2 channel scales.
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t rms_w;
+    uint64_t aux0;
+    uint64_t aux1;
+    uint64_t aux2;
+    uint64_t q;
+    uint64_t sf;
+    uint64_t s2;
+    uint64_t m;
+    uint64_t m2;
+    uint64_t k;
+    int dt;
+    int act;
+    int flags;
+    float eps;
+} pc;
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// Scalar helpers
+// ---------------------------------------------------------------------------------------------
+float rnd(int dt, float x) {
+    if (dt == DT_F32) {
+        return x;
+    }
+    return dt == DT_F16 ? h2f(f2h(x)) : bf2f(f2bf(x));
+}
+float rbf(float x) { return bf2f(f2bf(x)); }
+float rh(float x) { return h2f(f2h(x)); }
+uint64_t opt(bool present, uint64_t i) { return present ? i : 0ul; }
+void st8(uint64_t p, uint64_t i, uint v) { PU8(p + i).v[0] = uint8_t(v & 0xffu); }
+void sti8(uint64_t p, uint64_t i, int v) { PI8(p + i).v[0] = int8_t(v); }
+
+// Round to nearest even and saturate to [-128, 127]; NaN gives 0 (`cvt.rni.sat.s8.f32`).
+int sat_i8(float v) { return isnan(v) ? 0 : int(clamp(roundEven(v), -128.0, 127.0)); }
+
+float e8m0_to_f(uint e) { return e == 255u ? 0.0 : uintBitsToFloat(e << 23); }
+
+// FP32 -> E4M3FN, round to nearest even, saturating to +-448 (`__nv_fp8_e4m3(float)`).
+uint f2e4m3(float f) {
+    uint s = (floatBitsToUint(f) >> 24) & 0x80u;
+    if (isnan(f)) {
+        return s | 0x7fu;
+    }
+    float a = abs(f);
+    if (a >= 448.0) {
+        return s | 0x7eu;
+    }
+    if (a < 0.015625) {
+        // Subnormal steps of 2^-9; a result of 8 is the smallest normal, code 0x08.
+        return s | uint(roundEven(a * 512.0));
+    }
+    int e = int((floatBitsToUint(a) >> 23) & 0xffu) - 127;
+    uint r = uint(roundEven(a * uintBitsToFloat(uint(130 - e) << 23)));
+    if (r == 16u) {
+        r = 8u;
+        e += 1;
+    }
+    return s | min((uint(e + 7) << 3) | (r - 8u), 0x7eu);
+}
+
+// Unsigned E4M3 block scale: non-positive values give 0, larger values saturate at 448.
+uint f2ue4m3(float v) {
+    if (!(v > 0.0)) {
+        return 0u;
+    }
+    return f2e4m3(min(v, 448.0));
+}
+
+const float E2M1[16] = float[16](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                                 -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0);
+
+// FP32 -> E2M1 nibble, ties to the even code.
+uint e2m1_code(float v) {
+    uint sign = v < 0.0 ? 8u : 0u;
+    float a = abs(v);
+    uint code;
+    if (a <= 0.25) {
+        code = 0u;
+    } else if (a < 0.75) {
+        code = 1u;
+    } else if (a <= 1.25) {
+        code = 2u;
+    } else if (a < 1.75) {
+        code = 3u;
+    } else if (a <= 2.5) {
+        code = 4u;
+    } else if (a < 3.5) {
+        code = 5u;
+    } else if (a <= 5.0) {
+        code = 6u;
+    } else {
+        code = 7u;
+    }
+    return sign | code;
+}
+
+// PCG hash of `idx + seed` folded to 32 bits, as a uniform value in [0, 1) with 24 bits.
+uint pcg_hash(uint x) {
+    uint state = x * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+float sr_noise(uint64_t idx, uint64_t seed) {
+    uint64_t key = idx + seed;
+    uint folded = uint(key) ^ uint(key >> 32);
+    return float(pcg_hash(folded) >> 8u) * 5.9604644775390625e-8;
+}
+
+// Largest finite value of an activation type, which bounds the INT8 scale.
+float finite_max(int dt) {
+    if (dt == DT_F32) {
+        return 3.402823466e38;
+    }
+    return dt == DT_F16 ? 65504.0 : 3.38953139e38;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workgroup reductions in the order of a 32-lane shuffle tree followed by a tree over the eight
+// lane groups (block_reduce in the CUDA kernels).
+// ---------------------------------------------------------------------------------------------
+shared float red[256];
+
+float wg_reduce(float v, bool mx) {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t & 31u;
+    red[t] = v;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            float o = red[t + s];
+            red[t] = mx ? max(red[t], o) : red[t] + o;
+        }
+        barrier();
+    }
+    if (t == 0u) {
+        float w[8];
+        for (int i = 0; i < 8; i++) {
+            w[i] = red[i * 32];
+        }
+        red[0] = mx ? max(max(max(w[0], w[4]), max(w[2], w[6])), max(max(w[1], w[5]), max(w[3], w[7])))
+                    : ((w[0] + w[4]) + (w[2] + w[6])) + ((w[1] + w[5]) + (w[3] + w[7]));
+    }
+    barrier();
+    float r = red[0];
+    barrier();
+    return r;
+}
+
+// Sum over each group of 32 lanes; every lane of the group gets the result.
+float slot_sum(float v) {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t & 31u;
+    red[t] = v;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            red[t] = red[t] + red[t + s];
+        }
+        barrier();
+    }
+    float r = red[t & ~31u];
+    barrier();
+    return r;
+}
+
+#if KIND == 3 || (KIND == 6 && FMT == 4)
+shared int redi[256];
+
+int slot_sum_i(int v) {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t & 31u;
+    redi[t] = v;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            redi[t] = redi[t] + redi[t + s];
+        }
+        barrier();
+    }
+    int r = redi[t & ~31u];
+    barrier();
+    return r;
+}
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// Hadamard rotation of 256 values, one per invocation
+// ---------------------------------------------------------------------------------------------
+// Butterfly output d from the four inputs at digit values 0..3 of one stage:
+//   H_PAIR   0.5 * ((x[d] + x[d^1]) + (x[d^2] - x[d^3]))   (kernels.cu shuffle kernels)
+//   H_SIGNED 0.5 * (((y0 + y1) + y2) + y3), y = x with x[3-d] negated (ConvRot, last kernels.cu stage)
+//   H_SUB2   0.5 * ((((x0 + x1) + x2) + x3) - 2 x[3-d])     (kernels.cu 64-point fallback)
+//   H_PLAIN  ((y0 + y1) + y2) + y3, unnormalized            (W4A8 weight quantizer)
+#define H_PAIR 0
+#define H_SIGNED 1
+#define H_SUB2 2
+#define H_PLAIN 3
+
+float h4(int f, uint d, float x0, float x1, float x2, float x3) {
+    float x[4] = float[4](x0, x1, x2, x3);
+    if (f == H_PAIR) {
+        return 0.5 * ((x[d] + x[d ^ 1u]) + (x[d ^ 2u] - x[d ^ 3u]));
+    }
+    if (f == H_SUB2) {
+        return 0.5 * ((((x0 + x1) + x2) + x3) - 2.0 * x[3u - d]);
+    }
+    x[3u - d] = -x[3u - d];
+    float s = ((x[0] + x[1]) + x[2]) + x[3];
+    return f == H_SIGNED ? 0.5 * s : s;
+}
+
+// Rotation modes: none; kernels.cu 256-point (three H_PAIR stages then H_SIGNED); kernels.cu
+// 64-point on each aligned 64-element quarter; ConvRot 256-point; unnormalized 256-point.
+#define R_NONE 0
+#define R_PAIR256 1
+#define R_SUB64 2
+#define R_SIGNED256 3
+#define R_PLAIN256 4
+
+#if KIND <= 3 || KIND == 13
+shared float sbuf[256];
+
+void h4_stage(int f, uint st) {
+    uint t = gl_LocalInvocationID.x;
+    uint d = (t / st) & 3u;
+    uint b = t - d * st;
+    float y = h4(f, d, sbuf[b], sbuf[b + st], sbuf[b + 2u * st], sbuf[b + 3u * st]);
+    barrier();
+    sbuf[t] = y;
+    barrier();
+}
+
+// Every invocation of the workgroup must call this with the same mode.
+float rotate(int mode, float v) {
+    if (mode == R_NONE) {
+        return v;
+    }
+    uint t = gl_LocalInvocationID.x;
+    sbuf[t] = v;
+    barrier();
+    if (mode == R_SUB64) {
+        h4_stage(H_SUB2, 1u);
+        h4_stage(H_SUB2, 4u);
+        h4_stage(H_SUB2, 16u);
+    } else {
+        int f = mode == R_PAIR256 ? H_PAIR : (mode == R_SIGNED256 ? H_SIGNED : H_PLAIN);
+        h4_stage(f, 1u);
+        h4_stage(f, 4u);
+        h4_stage(f, 16u);
+        h4_stage(mode == R_PAIR256 ? H_SIGNED : f, 64u);
+    }
+    return sbuf[t];
+}
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// Input activations
+// ---------------------------------------------------------------------------------------------
+// quant4.cu convention: 0 none, 1 GELU-tanh, 2 SwiGLU ([gate | up] rows of width 2k), 3 RMSNorm,
+// with intermediate results rounded to the activation type.
+float act_q4(int act, int dt, uint64_t x, uint64_t row, uint64_t k, uint64_t c,
+             uint64_t w, bool has_w, float rstd) {
+    if (act == 3) {
+        float xn = rnd(dt, ld(dt, x, row + c) * rstd);
+        float wv = has_w ? ld(dt, w, opt(has_w, c)) : 1.0;
+        return rnd(dt, xn * wv);
+    }
+    if (act == 2) {
+        float g = ld(dt, x, row + c);
+        float u = ld(dt, x, row + k + c);
+        return rnd(dt, rnd(dt, siluf(g)) * u);
+    }
+    if (act == 1) {
+        return rnd(dt, gelu_tanh(ld(dt, x, row + c)));
+    }
+    return ld(dt, x, row + c);
+}
+
+// 1 / sqrt(mean(x^2) + eps) over one row of k values.
+float row_rstd(int dt, uint64_t x, uint64_t row, uint64_t k, float eps) {
+    float sq = 0.0;
+    for (uint64_t c = gl_LocalInvocationID.x; c < k; c += 256ul) {
+        float v = ld(dt, x, row + c);
+        sq = fma(v, v, sq);
+    }
+    return inversesqrt(wg_reduce(sq, false) / float(k) + eps);
+}
+
+#if KIND == 2 || KIND == 3
+// expm1 with relative accuracy near zero (Kahan's correction of exp(x) - 1).
+float expm1_acc(float x) {
+    float u = exp(x);
+    if (u == 1.0) {
+        return x;
+    }
+    float um1 = u - 1.0;
+    if (um1 == -1.0) {
+        return -1.0;
+    }
+    return um1 * x / log(u);
+}
+float stable_tanh(float x) {
+    float t = expm1_acc(-2.0 * abs(x));
+    float r = -t / (t + 2.0);
+    return x < 0.0 ? -r : r;
+}
+
+// ConvRot (comfy-kitchen) convention, all in FP32: 0 none, 1 GELU-tanh, 2 SwiGLU ([gate | up]),
+// 3 RMSNorm (weight required), 4 SiTU ([hidden | gate]).
+float act_ck(int act, int dt, uint64_t x, uint64_t row, uint64_t k, uint64_t c,
+             uint64_t w, bool has_w, float rstd) {
+    if (act == 3) {
+        return ld(dt, x, row + c) * rstd * ld(dt, w, opt(has_w, c));
+    }
+    if (act == 2) {
+        float gate = ld(dt, x, row + c);
+        float up = ld(dt, x, row + k + c);
+        return (gate / (1.0 + exp(-gate))) * up;
+    }
+    if (act == 4) {
+        float hidden = ld(dt, x, row + c);
+        float gate = ld(dt, x, row + k + c);
+        float gate_cap = 4.0 * stable_tanh(gate / 4.0);
+        float hidden_cap = 25.0 * stable_tanh(hidden / 25.0);
+        return gate_cap / (1.0 + exp(-gate)) * hidden_cap;
+    }
+    if (act == 1) {
+        return gelu_tanh(ld(dt, x, row + c));
+    }
+    return ld(dt, x, row + c);
+}
+
+// ConvRot INT8 value of a rotated element given the type-rounded row scale.
+float ck_quant(int dt, float v, float scale_t, bool stochastic, uint64_t idx, uint64_t seed) {
+    float scaled = rnd(dt, rnd(dt, v) / scale_t);
+    float qf;
+    if (stochastic) {
+        float noise = rnd(dt, sr_noise(idx, seed));
+        qf = floor(rnd(dt, scaled + noise));
+    } else {
+        qf = roundEven(scaled);
+    }
+    return clamp(qf, -128.0, 127.0);
+}
+#endif
+
+// ---------------------------------------------------------------------------------------------
+// Kernels
+// ---------------------------------------------------------------------------------------------
+#if KIND == 0
+// dk_hadamard_quant_int8: one workgroup per row. act (InputAct): 0 none, 1 SwiGLU, 2 RMSNorm,
+// 3 GELU-tanh, each rounded once to the activation type. group 256 with k % 256 == 0 and
+// k <= 28672 rotates 256-point groups; otherwise group 64 rotates 64-point groups (zero padded
+// past k) and any other group size quantizes without rotation. Two passes recompute the rotation:
+// the first finds the row absmax, the second quantizes with the type-rounded scale.
+float had_act(uint64_t row, uint64_t c, float inv_rms) {
+    int dt = pc.dt;
+    if (pc.act == 0) {
+        return ld(dt, pc.x, row + c);
+    }
+    if (pc.act == 1) {
+        return rnd(dt, siluf(ld(dt, pc.x, row + c)) * ld(dt, pc.x, row + pc.k + c));
+    }
+    if (pc.act == 3) {
+        return rnd(dt, gelu_tanh(ld(dt, pc.x, row + c)));
+    }
+    bool has_w = (pc.flags & 1) != 0;
+    float rw = has_w ? ld(dt, pc.w, opt(has_w, c)) : 1.0;
+    return rnd(dt, ld(dt, pc.x, row + c) * inv_rms * rw);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint64_t k = pc.k;
+    int dt = pc.dt;
+    bool fast = pc.group == 256 && k % 256ul == 0ul && k <= 28672ul;
+    int mode = fast ? R_PAIR256 : (pc.group == 64 ? R_SUB64 : R_NONE);
+    uint64_t stride = pc.act == 1 ? 2ul * k : k;
+    for (uint64_t r = dk_group(); r < pc.m; r += dk_groups()) {
+        uint64_t row = r * stride;
+        float inv_rms = pc.act == 2 ? row_rstd(dt, pc.x, row, k, pc.eps) : 1.0;
+        float lmax = 0.0;
+        float sc_t = 1.0;
+        for (int pass = 0; pass < 2; pass++) {
+            for (uint64_t b = 0ul; b < k; b += 256ul) {
+                uint64_t col = b + t;
+                float v = col < k ? had_act(row, col, inv_rms) : 0.0;
+                v = rotate(mode, v);
+                if (col < k) {
+                    if (pass == 0) {
+                        lmax = max(lmax, abs(v));
+                    } else {
+                        float s = rnd(dt, rnd(dt, v) / sc_t);
+                        sti8(pc.q, r * k + col, sat_i8(s));
+                    }
+                }
+            }
+            if (pass == 0) {
+                float rmax = wg_reduce(lmax, true);
+                float sc = fast ? max(rmax * (1.0 / 127.0), 1e-30) : max(rmax / 127.0, 1e-30);
+                if (t == 0u) {
+                    stf(pc.sc, r, sc);
+                }
+                sc_t = rnd(dt, sc);
+            }
+        }
+    }
+}
+
+#elif KIND == 1
+// dk_rotate_quant_f32_to_i8: FP32 weight rows -> INT8 with an FP16-rounded pipeline. Group
+// selection as in KIND 0; the 256-point path rounds the rotated values to FP16 before the
+// absmax. A nonzero seed rounds stochastically: floor(fp16(scaled + fp16(noise))) with the
+// PCG noise of element index row * k + col.
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint64_t k = pc.k;
+    bool fast = pc.group == 256 && k % 256ul == 0ul && k <= 28672ul;
+    int mode = fast ? R_PAIR256 : (pc.group == 64 ? R_SUB64 : R_NONE);
+    for (uint64_t r = dk_group(); r < pc.m; r += dk_groups()) {
+        float lmax = 0.0;
+        float sc_h = 1.0;
+        for (int pass = 0; pass < 2; pass++) {
+            for (uint64_t b = 0ul; b < k; b += 256ul) {
+                uint64_t col = b + t;
+                uint64_t idx = r * k + col;
+                float v = col < k ? rh(ldf(pc.x, idx)) : 0.0;
+                v = rotate(mode, v);
+                if (fast) {
+                    v = rh(v);
+                }
+                if (col < k) {
+                    if (pass == 0) {
+                        lmax = max(lmax, abs(v));
+                    } else {
+                        float scaled = rh(rh(v) / sc_h);
+                        float qf;
+                        if (pc.seed != 0ul) {
+                            qf = floor(rh(scaled + rh(sr_noise(idx, pc.seed))));
+                        } else {
+                            qf = roundEven(scaled);
+                        }
+                        sti8(pc.q, idx, int(clamp(qf, -128.0, 127.0)));
+                    }
+                }
+            }
+            if (pass == 0) {
+                float abs_max = min(wg_reduce(lmax, true), 65504.0);
+                float sc = max(abs_max * (1.0 / 127.0), 1e-30);
+                if (t == 0u) {
+                    stf(pc.sc, r, sc);
+                }
+                sc_h = rh(sc);
+            }
+        }
+    }
+}
+
+#elif KIND == 2
+// launch_quantize_int8_rowwise_convrot64_kernel: k % 256 == 0, ConvRot activation (act_ck),
+// FP32 256-point rotation, scale = max(min(absmax, finite max) / 127, 1e-30).
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint64_t k = pc.k;
+    int dt = pc.dt;
+    bool has_w = (pc.flags & 1) != 0;
+    bool stochastic = (pc.flags & 2) != 0;
+    uint64_t width = (pc.act == 2 || pc.act == 4) ? 2ul : 1ul;
+    for (uint64_t r = dk_group(); r < pc.m; r += dk_groups()) {
+        uint64_t row = r * k * width;
+        float rstd = pc.act == 3 ? row_rstd(dt, pc.x, row, k, pc.eps) : 1.0;
+        float lmax = 0.0;
+        float scale_t = 1.0;
+        for (int pass = 0; pass < 2; pass++) {
+            for (uint64_t b = 0ul; b < k; b += 256ul) {
+                uint64_t col = b + t;
+                float v = rotate(R_SIGNED256, act_ck(pc.act, dt, pc.x, row, k, col, pc.w, has_w, rstd));
+                if (pass == 0) {
+                    lmax = max(lmax, abs(v));
+                } else {
+                    uint64_t idx = r * k + col;
+                    sti8(pc.q, idx, int(ck_quant(dt, v, scale_t, stochastic, idx, pc.seed)));
+                }
+            }
+            if (pass == 0) {
+                float scale = max(min(wg_reduce(lmax, true), finite_max(dt)) * (1.0 / 127.0), 1e-30);
+                if (t == 0u) {
+                    stf(pc.sc, r, scale);
+                }
+                scale_t = rnd(dt, scale);
+            }
+        }
+    }
+}
+
+#elif KIND == 3
+// dk_int8_gemv_convrot_fused: every workgroup quantizes the input row like KIND 2 (absmax pass
+// once, then chunks of QCAP int8 values packed in shared memory) and dots it with eight weight
+// rows at a time, one row per 32 invocations. k % 256 == 0 and 4-byte aligned weight rows.
+#define QCAP 8192u
+shared uint qpk[QCAP / 4u];
+
+int dot4(uint a, uint b) {
+    int s = 0;
+    for (int i = 0; i < 32; i += 8) {
+        s += bitfieldExtract(int(a), i, 8) * bitfieldExtract(int(b), i, 8);
+    }
+    return s;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint slot = t >> 5;
+    uint lane = t & 31u;
+    uint n_rows = uint(pc.n);
+    uint64_t k = uint64_t(pc.k);
+    int dt = pc.dt;
+    bool has_w = (pc.flags & 1) != 0;
+    bool has_bias = (pc.flags & 2) != 0;
+    bool has_res = (pc.flags & 4) != 0;
+    bool ws_scalar = (pc.flags & 8) != 0;
+    uint64_t width = (pc.act == 2 || pc.act == 4) ? 2ul : 1ul;
+    float rstd = pc.act == 3 ? row_rstd(dt, pc.x, 0ul, k, pc.eps) : 1.0;
+
+    float lmax = 0.0;
+    for (uint64_t b = 0ul; b < k; b += 256ul) {
+        lmax = max(lmax, abs(rotate(R_SIGNED256, act_ck(pc.act, dt, pc.x, 0ul, k, b + t, pc.w, has_w, rstd))));
+    }
+    float x_scale = max(min(wg_reduce(lmax, true), finite_max(dt)) * (1.0 / 127.0), 1e-30);
+    float scale_t = rnd(dt, x_scale);
+
+    uint nch = uint((k + uint64_t(QCAP) - 1ul) / uint64_t(QCAP));
+    uint nblk = (n_rows + 7u) / 8u;
+    bool staged = false;
+    for (uint blk = dk_group(); blk < nblk; blk += dk_groups()) {
+        uint n = blk * 8u + slot;
+        bool live = n < n_rows;
+        int acc = 0;
+        for (uint ch = 0u; ch < nch; ch++) {
+            uint64_t c0 = uint64_t(ch) * uint64_t(QCAP);
+            uint len = uint(min(uint64_t(QCAP), k - c0));
+            if (nch > 1u || !staged) {
+                for (uint i = t; i < QCAP / 4u; i += 256u) {
+                    qpk[i] = 0u;
+                }
+                barrier();
+                for (uint g = 0u; g < len; g += 256u) {
+                    float v = rotate(R_SIGNED256, act_ck(pc.act, dt, pc.x, 0ul, k, c0 + g + t, pc.w, has_w, rstd));
+                    int qv = int(ck_quant(dt, v, scale_t, false, 0ul, 0ul));
+                    uint i = g + t;
+                    atomicOr(qpk[i >> 2], (uint(qv) & 0xffu) << ((i & 3u) * 8u));
+                }
+                barrier();
+            }
+            staged = true;
+            if (live) {
+                uint64_t wrow = pc.wq + uint64_t(n) * k + c0;
+                for (uint u = lane; u < len / 4u; u += 32u) {
+                    acc += dot4(qpk[u], PU32(wrow + uint64_t(u) * 4ul).v[0]);
+                }
+            }
+            barrier();
+        }
+        int tot = slot_sum_i(acc);
+        if (live && lane == 0u) {
+            float ws = ldf(pc.ws, ws_scalar ? 0ul : uint64_t(n));
+            float v = float(tot) * x_scale * ws;
+            if (has_bias) {
+                v += ld(pc.dt_out, pc.bias, opt(has_bias, n));
+            }
+            if (has_res) {
+                v = ld(pc.dt_out, pc.resid, opt(has_res, n)) + rnd(pc.dt_out, v);
+            }
+            st(pc.dt_out, pc.dst, n, v);
+        }
+    }
+}
+
+#elif KIND == 4
+// dk_int8_dequant_epilogue: v = dt(c * row_scale[m] * w_scale[n] + dt(bias[n])), then mode
+// 1 resid + dt(gate[seg[m], n]) * v, 2 resid + dt(scale[n]) * v, 3 resid + v,
+// 4 resid + gate_dt[n] * v (gate stored in the output type), anything else v.
+void main() {
+    int dt = pc.dt;
+    bool ws_scalar = (pc.flags & 1) != 0;
+    bool has_bias = (pc.flags & 2) != 0;
+    bool has_res = (pc.flags & 4) != 0;
+    bool has_gate = (pc.flags & 8) != 0;
+    bool has_seg = (pc.flags & 16) != 0;
+    uint64_t total = pc.m * pc.n;
+    for (uint64_t i = DK_GID; i < total; i += DK_GSTRIDE) {
+        uint64_t m = i / pc.n;
+        uint64_t n = i - m * pc.n;
+        float ws = ldf(pc.ws, ws_scalar ? 0ul : n);
+        float v = float(ldi(pc.c, i)) * ldf(pc.rs, m) * ws;
+        if (has_bias) {
+            v += rnd(dt, ldf(pc.bias, opt(has_bias, n)));
+        }
+        v = rnd(dt, v);
+        float res = has_res ? ld(dt, pc.resid, opt(has_res, i)) : 0.0;
+        if (pc.mode == 1) {
+            int seg = has_seg ? ldi(pc.seg, opt(has_seg, m)) : 0;
+            float g = rnd(dt, ldf(pc.gate, opt(has_gate, uint64_t(int64_t(seg)) * pc.n + n)));
+            v = fma(g, v, res);
+        } else if (pc.mode == 2) {
+            v = fma(rnd(dt, ldf(pc.gate, opt(has_gate, n))), v, res);
+        } else if (pc.mode == 3) {
+            v = res + v;
+        } else if (pc.mode == 4) {
+            v = fma(ld(dt, pc.gate, opt(has_gate, n)), v, res);
+        }
+        st(dt, pc.dst, i, v);
+    }
+}
+
+#elif KIND == 5
+// Fused INT8 GEMM with the dequantizing epilogue (launch_cutlass_int8_dequant):
+//   v = dt(acc * xs[m] * ws[n] + bias[n])            (bias in the output type)
+//   residual form: d = dt(resid[m, n] + v * rscale[n])
+// 64x64 output tiles, 16-deep K steps, 4x4 outputs per invocation (as gemm_i8.comp).
+shared int As[16][65];
+shared int Bs[16][65];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tx = tid % 16u;
+    uint ty = tid / 16u;
+    int dt = pc.dt;
+    bool has_bias = (pc.flags & 1) != 0;
+    bool residual = (pc.flags & 2) != 0;
+    int n0 = int(gl_WorkGroupID.x) * 64;
+    for (uint mt = gl_WorkGroupID.y; int(mt) * 64 < pc.m; mt += gl_NumWorkGroups.y) {
+        int m0 = int(mt) * 64;
+        int acc[4][4];
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                acc[i][j] = 0;
+            }
+        }
+        for (int k0 = 0; k0 < pc.k; k0 += 16) {
+            for (uint l = 0u; l < 4u; l++) {
+                uint idx = tid + l * 256u;
+                int r = int(idx / 16u);
+                int kk = int(idx % 16u);
+                int gk = k0 + kk;
+                int gm = m0 + r;
+                int gn = n0 + r;
+                As[kk][r] = (gm < pc.m && gk < pc.k) ? ldi8(pc.a, int64_t(gm) * pc.k + gk) : 0;
+                Bs[kk][r] = (gn < pc.n && gk < pc.k) ? ldi8(pc.b, int64_t(gn) * pc.k + gk) : 0;
+            }
+            barrier();
+            for (int kk = 0; kk < 16; kk++) {
+                int av[4];
+                int bv[4];
+                for (int i = 0; i < 4; i++) {
+                    av[i] = As[kk][int(ty) + 16 * i];
+                    bv[i] = Bs[kk][int(tx) + 16 * i];
+                }
+                for (int i = 0; i < 4; i++) {
+                    for (int j = 0; j < 4; j++) {
+                        acc[i][j] += av[i] * bv[j];
+                    }
+                }
+            }
+            barrier();
+        }
+        for (int i = 0; i < 4; i++) {
+            int gm = m0 + int(ty) + 16 * i;
+            if (gm >= pc.m) {
+                continue;
+            }
+            float xs = ldf(pc.xs, uint64_t(gm));
+            for (int j = 0; j < 4; j++) {
+                int gn = n0 + int(tx) + 16 * j;
+                if (gn >= pc.n) {
+                    continue;
+                }
+                uint64_t o = uint64_t(int64_t(gm) * pc.n + gn);
+                float v = float(acc[i][j]) * xs * ldf(pc.ws, uint64_t(gn));
+                if (has_bias) {
+                    v += ld(dt, pc.bias, opt(has_bias, uint64_t(gn)));
+                }
+                v = rnd(dt, v);
+                if (residual) {
+                    v = ld(dt, pc.resid, opt(residual, o)) + v * ld(dt, pc.rscale, opt(residual, uint64_t(gn)));
+                }
+                st(dt, pc.d, o, v);
+            }
+        }
+    }
+}
+
+#elif KIND == 6
+// Single-row GEMV out[n] = dot(act(x), dequant(w[n])) + epilogue, bf16 output. Eight rows per
+// workgroup, one per 32 invocations; each invocation accumulates vectors lane, lane + 32, ...
+// of its row in order (V elements each), the 32 partial sums are added as a shuffle tree.
+// The activated input is staged in shared memory CH values at a time. act follows act_q4.
+//   FMT 0 BF16, FMT 1 FP8 (sc2 per-row or scalar scale), FMT 2 MXFP8 (sc E8M0 per 32),
+//   FMT 3 NVFP4 (sc UE4M3 per 16, sc2 per-row scale), FMT 4 W4A8 (INT8 input x, aux its scale,
+//   sc E4M3 per group, sc2 per-row scale, cb codebook).
+// F_VEC selects the vectorized CUDA loop (BF16 8, FP8/MXFP8 16, NVFP4 32 elements per step).
+#define CH 2048u
+shared float sx[CH];
+
+float stage_x(uint c, float rstd, bool write_act) {
+#if FMT == 4
+    return float(ldi8(pc.x, c));
+#else
+    bool has_aux = (pc.flags & F_AUX) != 0;
+    float v = act_q4(pc.act, DT_BF16, pc.x, 0ul, uint64_t(pc.k), c, pc.aux, has_aux, rstd);
+#if FMT == 3
+    bool has_pqs = (pc.flags & F_PQS) != 0;
+    bool has_smooth = (pc.flags & F_SMOOTH) != 0;
+    if (has_pqs) {
+        v *= ldbf(pc.pqs, opt(has_pqs, c));
+    }
+    if (write_act && (pc.flags & F_XACT) != 0) {
+        stbf(pc.xact, c, v);
+    }
+    if (has_smooth) {
+        float sm = ldbf(pc.smooth_s, opt(has_smooth, c));
+        v = abs(sm) > 1e-12 ? v / sm : 0.0;
+    }
+    return rbf(v);
+#else
+    return v;
+#endif
+#endif
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint slot = t >> 5;
+    uint lane = t & 31u;
+    uint n_rows = uint(pc.n);
+    uint k = uint(pc.k);
+    bool vec = (pc.flags & F_VEC) != 0;
+    bool has_bias = (pc.flags & F_BIAS) != 0;
+    bool has_res = (pc.flags & F_RES) != 0;
+#if FMT == 0
+    uint V = vec ? 8u : 1u;
+#elif FMT == 1 || FMT == 2
+    uint V = vec ? 16u : 1u;
+#elif FMT == 3
+    uint V = vec ? 32u : 16u;
+#else
+    uint V = 2u;
+    uint groups = k / uint(pc.group);
+#endif
+    float rstd = 1.0;
+#if FMT != 4
+    if (pc.act == 3) {
+        rstd = row_rstd(DT_BF16, pc.x, 0ul, uint64_t(k), pc.eps);
+    }
+#endif
+    uint nblk = (n_rows + 7u) / 8u;
+    uint nvec = k / V;
+    bool first = dk_group() == 0u;
+    for (uint blk = dk_group(); blk < nblk; blk += dk_groups()) {
+        uint n = blk * 8u + slot;
+        bool live = n < n_rows;
+        uint64_t nk = uint64_t(n) * k;
+        float acc = 0.0;
+        int iacc = 0;
+        uint vi = lane;
+        for (uint c0 = 0u; c0 < k; c0 += CH) {
+            uint cend = min(c0 + CH, k);
+            for (uint c = c0 + t; c < cend; c += 256u) {
+                sx[c - c0] = stage_x(c, rstd, first);
+            }
+            barrier();
+            for (; live && vi < nvec && vi * V < cend; vi += 32u) {
+                uint e0 = vi * V;
+#if FMT == 0
+                for (uint j = 0u; j < V; j++) {
+                    acc = fma(ldbf(pc.w, nk + e0 + j), sx[e0 + j - c0], acc);
+                }
+#elif FMT == 1
+                for (uint j = 0u; j < V; j++) {
+                    acc = fma(e4m3_to_f(ldu8(pc.w, nk + e0 + j)), sx[e0 + j - c0], acc);
+                }
+#elif FMT == 2
+                uint64_t srow = uint64_t(n) * uint64_t(k >> 5);
+                if (vec) {
+                    float sub = 0.0;
+                    for (uint j = 0u; j < 16u; j++) {
+                        sub = fma(e4m3_to_f(ldu8(pc.w, nk + e0 + j)), sx[e0 + j - c0], sub);
+                    }
+                    acc = fma(sub, e8m0_to_f(ldu8(pc.sc, srow + (vi >> 1))), acc);
+                } else {
+                    float s = e8m0_to_f(ldu8(pc.sc, srow + (e0 >> 5)));
+                    acc = fma(e4m3_to_f(ldu8(pc.w, nk + e0)) * s, sx[e0 - c0], acc);
+                }
+#elif FMT == 3
+                for (uint b = 0u; b < V / 16u; b++) {
+                    uint blk16 = vi * (V / 16u) + b;
+                    float s = e4m3_to_f(ldu8(pc.sc, uint64_t(n) * uint64_t(k >> 4) + blk16));
+                    uint64_t wb = uint64_t(n) * uint64_t(k >> 1) + uint64_t(blk16) * 8ul;
+                    uint e = blk16 * 16u - c0;
+                    float sub = 0.0;
+                    for (uint j = 0u; j < 8u; j++) {
+                        uint byte = ldu8(pc.w, wb + j);
+                        sub = fma(E2M1[byte & 15u], sx[e + 2u * j], sub);
+                        sub = fma(E2M1[byte >> 4], sx[e + 2u * j + 1u], sub);
+                    }
+                    acc = fma(sub, s, acc);
+                }
+#else
+                uint byte = ldu8(pc.w, uint64_t(n) * uint64_t(k >> 1) + vi);
+                for (uint j = 0u; j < 2u; j++) {
+                    uint e = e0 + j;
+                    uint nib = j == 0u ? (byte & 15u) : (byte >> 4);
+                    float sr = e4m3_to_f(ldu8(pc.sc, uint64_t(n) * groups + e / uint(pc.group)));
+                    iacc += sat_i8(ldf(pc.cb, nib) * sr) * int(sx[e - c0]);
+                }
+#endif
+            }
+            barrier();
+        }
+        first = false;
+#if FMT == 4
+        float tot = float(slot_sum_i(iacc)) * ldf(pc.aux, 0ul);
+#else
+        float tot = slot_sum(acc);
+#endif
+        if (live && lane == 0u) {
+            float v = tot;
+#if FMT == 1
+            v *= ldf(pc.sc2, (pc.flags & F_WS_SCALAR) != 0 ? 0ul : uint64_t(n));
+#elif FMT == 3 || FMT == 4
+            v *= ldf(pc.sc2, uint64_t(n));
+#endif
+            if (has_bias) {
+                v += ldbf(pc.bias, opt(has_bias, n));
+            }
+            if (has_res) {
+#if FMT == 2
+                v += ldbf(pc.resid, opt(has_res, n));
+#else
+                v = ldbf(pc.resid, opt(has_res, n)) + rbf(v);
+#endif
+            }
+            stbf(pc.dst, n, v);
+        }
+    }
+}
+
+#elif KIND == 7
+// FP8 dynamic scale: clears the absmax bits stored after the scale.
+void main() {
+    if (DK_GID == 0ul) {
+        PU32(pc.sf + 4ul).v[0] = 0u;
+    }
+}
+
+#elif KIND == 8 || KIND == 10
+// FP8 activation rows (act_q4). KIND 8 stores the activated row to the cache and folds the row
+// absmax into the max bits (positive floats order like their bit patterns); KIND 10 quantizes
+// with the static scale aux0[0].
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    int dt = pc.dt;
+    uint64_t k = pc.k;
+    bool has_w = (pc.flags & 1) != 0;
+    bool has_cache = (pc.flags & 4) != 0;
+    uint64_t stride = pc.act == 2 ? 2ul * k : k;
+#if KIND == 10
+    float sc = ldf(pc.aux0, 0ul);
+    float inv_sc = sc > 0.0 ? 1.0 / sc : 0.0;
+#endif
+    for (uint64_t r = dk_group(); r < pc.m; r += dk_groups()) {
+        uint64_t row = r * stride;
+        float rstd = pc.act == 3 ? row_rstd(dt, pc.x, row, k, pc.eps) : 1.0;
+        float lmax = 0.0;
+        for (uint64_t c = t; c < k; c += 256ul) {
+            float v = act_q4(pc.act, dt, pc.x, row, k, c, pc.rms_w, has_w, rstd);
+#if KIND == 8
+            if (has_cache) {
+                st(dt, pc.aux1, r * k + c, v);
+            }
+            lmax = max(lmax, abs(v));
+#else
+            st8(pc.q, r * k + c, f2e4m3(clamp(v * inv_sc, -448.0, 448.0)));
+#endif
+        }
+#if KIND == 8
+        float rmax = wg_reduce(lmax, true);
+        if (t == 0u && rmax > 0.0) {
+            atomicMax(PU32(pc.sf + 4ul).v[0], floatBitsToUint(rmax));
+        }
+#endif
+    }
+}
+
+#elif KIND == 9
+// FP8 dynamic quantization of the activation cache with scale max / 448 (1e-12 when zero);
+// element 0 also publishes the scale.
+void main() {
+    float amax = uintBitsToFloat(PU32(pc.sf + 4ul).v[0]);
+    float sc = amax * (1.0 / 448.0);
+    if (!(sc > 0.0)) {
+        sc = 1e-12;
+    }
+    float inv_sc = 1.0 / sc;
+    uint64_t total = pc.m * pc.k;
+    for (uint64_t i = DK_GID; i < total; i += DK_GSTRIDE) {
+        if (i == 0ul) {
+            stf(pc.sf, 0ul, sc);
+        }
+        st8(pc.q, i, f2e4m3(clamp(ld(pc.dt, pc.aux1, i) * inv_sc, -448.0, 448.0)));
+    }
+}
+
+#elif KIND == 11
+// dk_nvfp4_quant_act: one workgroup per padded row. Row scale s2 = absmax / (448 * 6) of the
+// activated (pre-quant scaled, smoothed) row; each 16-element block stores a UE4M3 scale of
+// block absmax / 6 / s2 and E2M1 codes of v / (scale * s2), low nibble first. Rows past m are
+// zeroed.
+float nv_eval(uint64_t row, uint64_t c, float rstd, out float raw) {
+    int dt = pc.dt;
+    bool has_w = (pc.flags & 1) != 0;
+    bool has_pqs = (pc.flags & 2) != 0;
+    bool has_smooth = (pc.flags & 4) != 0;
+    float v = act_q4(pc.act, dt, pc.x, row, pc.k, c, pc.rms_w, has_w, rstd);
+    if (has_pqs) {
+        v *= ld(dt, pc.aux0, opt(has_pqs, c));
+    }
+    raw = v;
+    if (has_smooth) {
+        float sm = ld(dt, pc.aux1, opt(has_smooth, c));
+        v = abs(sm) > 1e-12 ? v / sm : 0.0;
+    }
+    return v;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    int dt = pc.dt;
+    uint64_t k = pc.k;
+    uint64_t k_half = k >> 1;
+    uint64_t k_blks = k >> 4;
+    bool has_act = (pc.flags & 8) != 0;
+    uint64_t stride = pc.act == 2 ? 2ul * k : k;
+    for (uint64_t r = dk_group(); r < pc.m2; r += dk_groups()) {
+        if (r >= pc.m) {
+            for (uint64_t i = t; i < k_half; i += 256ul) {
+                st8(pc.q, r * k_half + i, 0u);
+            }
+            for (uint64_t i = t; i < k_blks; i += 256ul) {
+                st8(pc.sf, r * k_blks + i, 0u);
+            }
+            if (t == 0u) {
+                stf(pc.s2, r, 0.0);
+            }
+            continue;
+        }
+        uint64_t row = r * stride;
+        float rstd = pc.act == 3 ? row_rstd(dt, pc.x, row, k, pc.eps) : 1.0;
+        float lmax = 0.0;
+        for (uint64_t c = t; c < k; c += 256ul) {
+            float raw;
+            float v = nv_eval(row, c, rstd, raw);
+            if (has_act) {
+                st(dt, pc.aux2, r * k + c, raw);
+            }
+            lmax = max(lmax, abs(v));
+        }
+        float s2 = wg_reduce(lmax, true) / (448.0 * 6.0);
+        if (!(s2 > 0.0)) {
+            s2 = 1e-12;
+        }
+        if (t == 0u) {
+            stf(pc.s2, r, s2);
+        }
+        float inv_s2 = 1.0 / s2;
+        for (uint64_t blk = t; blk < k_blks; blk += 256ul) {
+            float vals[16];
+            float bmax = 0.0;
+            for (uint i = 0u; i < 16u; i++) {
+                float raw;
+                vals[i] = nv_eval(row, blk * 16ul + i, rstd, raw);
+                bmax = max(bmax, abs(vals[i]));
+            }
+            uint bs = f2ue4m3((bmax * (1.0 / 6.0)) * inv_s2);
+            st8(pc.sf, r * k_blks + blk, bs);
+            float q_bs = e4m3_to_f(bs) * s2;
+            float inv_total = q_bs > 0.0 ? 1.0 / q_bs : 0.0;
+            for (uint j = 0u; j < 8u; j++) {
+                uint lo = e2m1_code(clamp(vals[2u * j] * inv_total, -6.0, 6.0));
+                uint hi = e2m1_code(clamp(vals[2u * j + 1u] * inv_total, -6.0, 6.0));
+                st8(pc.q, r * k_half + blk * 8ul + j, lo | (hi << 4));
+            }
+        }
+    }
+}
+
+#elif KIND == 12
+// dk_quantize_f32_to_nvfp4_hi_first: one invocation per 16-element block of w [n, k] with the
+// per-tensor scale eps; bytes are stored high nibble first.
+void main() {
+    uint64_t k_blks = pc.k >> 4;
+    uint64_t total = pc.m * k_blks;
+    float pts = pc.eps;
+    float inv_ts = pts > 0.0 ? 1.0 / pts : 0.0;
+    for (uint64_t i = DK_GID; i < total; i += DK_GSTRIDE) {
+        uint64_t r = i / k_blks;
+        uint64_t blk = i - r * k_blks;
+        uint64_t src = r * pc.k + blk * 16ul;
+        float vals[16];
+        float bmax = 0.0;
+        for (uint j = 0u; j < 16u; j++) {
+            vals[j] = ldf(pc.x, src + j);
+            bmax = max(bmax, abs(vals[j]));
+        }
+        uint bs = f2ue4m3((bmax * (1.0 / 6.0)) * inv_ts);
+        st8(pc.sf, i, bs);
+        float total_sc = e4m3_to_f(bs) * pts;
+        float inv_sc = total_sc > 0.0 ? 1.0 / total_sc : 0.0;
+        for (uint j = 0u; j < 8u; j++) {
+            uint c0 = e2m1_code(clamp(vals[2u * j] * inv_sc, -6.0, 6.0));
+            uint c1 = e2m1_code(clamp(vals[2u * j + 1u] * inv_sc, -6.0, 6.0));
+            st8(pc.q, r * (pc.k >> 1) + blk * 8ul + j, (c0 << 4) | c1);
+        }
+    }
+}
+
+#elif KIND == 13
+// dk_quantize_f32_to_w4a8_convrot256: one workgroup per row. The row is rotated per 256 group
+// (unnormalized butterflies, then / 16) into the scratch; each 16-element block fits a scale gs
+// with two alternating least-squares rounds against the codebook. The channel scale is the
+// largest |code * gs| / 127; blocks store E4M3 gs / channel scale and the codes nearest to
+// w / channel scale on the INT8 grid the GEMV reconstructs.
+float als_scale(float gw[16], float lut[16], out uint codes[16]) {
+    float gmax = 0.0;
+    for (uint i = 0u; i < 16u; i++) {
+        gmax = max(gmax, abs(gw[i]));
+    }
+    float gs = max(gmax, 1e-8);
+    for (int als = 0; als < 2; als++) {
+        float inv_gs = 1.0 / gs;
+        float num = 0.0;
+        float den = 0.0;
+        for (uint i = 0u; i < 16u; i++) {
+            float nv = gw[i] * inv_gs;
+            uint best = 0u;
+            float best_d = abs(nv - lut[0]);
+            for (uint c = 1u; c < 16u; c++) {
+                float d = abs(nv - lut[c]);
+                if (d < best_d) {
+                    best_d = d;
+                    best = c;
+                }
+            }
+            codes[i] = best;
+            float lv = lut[best];
+            num = fma(gw[i], lv, num);
+            den = fma(lv, lv, den);
+        }
+        gs = max(num / max(den, 1e-8), 1e-8);
+    }
+    return gs;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint64_t k = pc.k;
+    uint64_t k_blks = k >> 4;
+    float lut[16];
+    for (uint c = 0u; c < 16u; c++) {
+        lut[c] = ldf(pc.aux0, c);
+    }
+    for (uint64_t r = dk_group(); r < pc.m; r += dk_groups()) {
+        uint64_t row = r * k;
+        for (uint64_t g = 0ul; g < k; g += 256ul) {
+            uint64_t col = g + t;
+            float v = rotate(R_PLAIN256, col < k ? ldf(pc.x, row + col) : 0.0);
+            if (col < k) {
+                PF32C(pc.aux1 + (row + col) * 4ul).v[0] = v * 0.0625;
+            }
+        }
+        memoryBarrierBuffer();
+        barrier();
+        float lmax = 0.0;
+        for (uint64_t blk = t; blk < k_blks; blk += 256ul) {
+            float gw[16];
+            uint codes[16];
+            for (uint i = 0u; i < 16u; i++) {
+                gw[i] = PF32C(pc.aux1 + (row + blk * 16ul + i) * 4ul).v[0];
+            }
+            float gs = als_scale(gw, lut, codes);
+            for (uint i = 0u; i < 16u; i++) {
+                lmax = max(lmax, abs(lut[codes[i]] * gs));
+            }
+        }
+        float s_chan = max(wg_reduce(lmax, true) / 127.0, 1e-8);
+        if (t == 0u) {
+            stf(pc.s2, r, s_chan);
+        }
+        float inv_s_chan = 1.0 / s_chan;
+        for (uint64_t blk = t; blk < k_blks; blk += 256ul) {
+            float gw[16];
+            uint codes[16];
+            for (uint i = 0u; i < 16u; i++) {
+                gw[i] = PF32C(pc.aux1 + (row + blk * 16ul + i) * 4ul).v[0];
+            }
+            float gs = als_scale(gw, lut, codes);
+            uint sr = f2ue4m3(gs * inv_s_chan);
+            st8(pc.sf, r * k_blks + blk, sr);
+            float sr_f = e4m3_to_f(sr);
+            float grid_lv[16];
+            for (uint c = 0u; c < 16u; c++) {
+                grid_lv[c] = float(sat_i8(lut[c] * sr_f));
+            }
+            for (uint j = 0u; j < 8u; j++) {
+                uint best[2];
+                for (uint h = 0u; h < 2u; h++) {
+                    float tv = gw[2u * j + h] * inv_s_chan;
+                    uint bc = 0u;
+                    float bd = abs(tv - grid_lv[0]);
+                    for (uint c = 1u; c < 16u; c++) {
+                        float d = abs(tv - grid_lv[c]);
+                        if (d < bd) {
+                            bd = d;
+                            bc = c;
+                        }
+                    }
+                    best[h] = bc;
+                }
+                st8(pc.q, r * (k >> 1) + blk * 8ul + j, best[0] | (best[1] << 4));
+            }
+        }
+    }
+}
+#endif

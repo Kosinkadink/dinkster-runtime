@@ -1,0 +1,75 @@
+// NHWC BF16 GroupNorm with FP32 affine weight/bias and optional SiLU (`kernels.cu`). One
+// workgroup per (batch, group); statistics are FP32 and two-pass (mean, then the mean squared
+// deviation), which avoids the cancellation of E[x^2] - mean^2 that the CUDA kernel avoids by
+// accumulating in FP64.
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t w;
+    uint64_t b;
+    uint64_t y;
+    int hw;
+    int c;
+    int num_groups;
+    int total_groups;
+    float eps;
+    int apply_silu;
+} pc;
+
+shared float red[256];
+
+float wg_sum(float v) {
+    uint t = gl_LocalInvocationID.x;
+    red[t] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (t < s) {
+            red[t] += red[t + s];
+        }
+        barrier();
+    }
+    float r = red[0];
+    barrier();
+    return r;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint cpg = uint(pc.c / pc.num_groups);
+    uint elems = uint(pc.hw) * cpg;
+    for (uint ng = dk_group(); ng < uint(pc.total_groups); ng += dk_groups()) {
+        uint bi = ng / uint(pc.num_groups);
+        uint g = ng - bi * uint(pc.num_groups);
+        uint c_start = g * cpg;
+        uint64_t base = uint64_t(bi) * uint64_t(pc.hw) * uint64_t(pc.c) + uint64_t(c_start);
+
+        float s = 0.0;
+        for (uint i = t; i < elems; i += 256u) {
+            uint sp = i / cpg;
+            s += ldbf(pc.x, base + uint64_t(sp) * uint64_t(pc.c) + uint64_t(i - sp * cpg));
+        }
+        float mean = wg_sum(s) / float(elems);
+        float q = 0.0;
+        for (uint i = t; i < elems; i += 256u) {
+            uint sp = i / cpg;
+            float d = ldbf(pc.x, base + uint64_t(sp) * uint64_t(pc.c) + uint64_t(i - sp * cpg)) - mean;
+            q = fma(d, d, q);
+        }
+        float inv_std = inversesqrt(wg_sum(q) / float(elems) + pc.eps);
+
+        for (uint i = t; i < elems; i += 256u) {
+            uint sp = i / cpg;
+            uint gc = i - sp * cpg;
+            uint64_t at = base + uint64_t(sp) * uint64_t(pc.c) + uint64_t(gc);
+            float v = (ldbf(pc.x, at) - mean) * inv_std;
+            IF_SET(pc.w) v *= ldf(pc.w, c_start + gc);
+            IF_SET(pc.b) v += ldf(pc.b, c_start + gc);
+            if (pc.apply_silu != 0) {
+                v = siluf(v);
+            }
+            stbf(pc.y, at, v);
+        }
+    }
+}

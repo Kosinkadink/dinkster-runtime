@@ -147,6 +147,10 @@ impl Stream {
         Some(Arc::from_raw(ptr))
     }
 
+    pub(crate) fn shared(&self) -> &DeviceShared {
+        &self.shared
+    }
+
     pub fn timeline(&self) -> vk::Semaphore {
         self.timeline
     }
@@ -347,15 +351,22 @@ impl Stream {
             .is_some_and(|b| b.value <= done && b.deps.is_empty())
         {
             let b = st.inflight.pop_front().expect("front exists");
-            self.finish_locked(st, b)?;
+            // Batches reaped here wait on no other stream, so nothing is released.
+            self.finish_locked(st, b, &mut Vec::new())?;
         }
         Ok(())
     }
 
-    /// Runs a retired batch's host copies and recycles its resources. Returns the streams it
-    /// waited on; the caller drops them once it holds no lock, because dropping the last
-    /// reference to a stream retires that stream's own work.
-    fn finish_locked(&self, st: &mut State, b: Batch) -> Result<Vec<Arc<Stream>>> {
+    /// Runs a retired batch's host copies and recycles its resources. The streams it waited
+    /// on move to `released`, even when recycling fails; the caller drops them once it holds
+    /// no lock, because dropping the last reference to a stream retires that stream's work.
+    fn finish_locked(
+        &self,
+        st: &mut State,
+        b: Batch,
+        released: &mut Vec<Arc<Stream>>,
+    ) -> Result<()> {
+        released.extend(b.deps.into_iter().map(|(s, _)| s));
         st.inflight_staged -= b.staged_bytes;
         for hc in &b.host_copies {
             unsafe { std::ptr::copy_nonoverlapping(hc.src, hc.dst, hc.len) };
@@ -370,7 +381,7 @@ impl Stream {
             }?;
             st.spare.push(b.cmd);
         }
-        Ok(b.deps.into_iter().map(|(s, _)| s).collect())
+        Ok(())
     }
 
     /// Retires every completed batch up to `upto`, without waiting for the GPU. The points a
@@ -397,16 +408,21 @@ impl Stream {
                     _ => return Ok(()),
                 }
             };
-            for (s, v) in deps {
+            // `released` holds the streams before any step can fail, so an error never drops
+            // the last reference to one under the retire lock.
+            let start = released.len();
+            let values: Vec<u64> = deps.iter().map(|&(_, v)| v).collect();
+            released.extend(deps.into_iter().map(|(s, _)| s));
+            for (i, v) in values.into_iter().enumerate() {
+                let s = Arc::clone(&released[start + i]);
                 s.retire_upto_held(v, released)?;
-                released.push(s);
             }
             let mut st = self.lock();
             let b = st
                 .inflight
                 .pop_front()
                 .expect("only the retire lock holder removes batches");
-            released.extend(self.finish_locked(&mut st, b)?);
+            self.finish_locked(&mut st, b, released)?;
         }
     }
 

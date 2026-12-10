@@ -1,0 +1,157 @@
+// N-D context-window gather, scatter-accumulate and finalize over `[outer, T, mid_c, H, W]`
+// tensors (`window_*_nd` in kernels.cu). The AnimateDiff `[b, F, S*C]` window kernels are the
+// case `outer = b`, `T = F`, `mid_c = S*C`, `H = W = 1`.
+//! variant WIN_ND_GATHER SHAPE=0
+//! variant WIN_ND_SCATTER SHAPE=1
+//! variant WIN_ND_FINALIZE SHAPE=2
+
+layout(local_size_x = 256) in;
+
+// GATHER:   dst[o, ti, mc, hi, wi] = src[o, T(ti), mc, H(hi), W(wi)]
+// SCATTER:  acc[o, T(ti), mc, H(hi), W(wi)] += src[o, ti + t_skip, mc, hi, wi] * w(ti, hi, wi),
+//           acc_w[T(ti), H(hi), W(wi)] += w(ti, hi, wi) once per (ti, hi, wi)
+// FINALIZE: dst = acc / acc_w (mode 0: 0 where acc_w <= 0; mode 1: acc_w clamped to 1e-12)
+// T/H/W are the index lists (identity when absent); w is the product of the per-axis weights.
+layout(push_constant, std430) uniform Args {
+    uint64_t src; // GATHER src, SCATTER window values, FINALIZE accumulated values
+    uint64_t dst; // GATHER dst, SCATTER accumulated values, FINALIZE dst
+    uint64_t acc_w;
+    uint64_t t_idx;
+    uint64_t h_idx;
+    uint64_t w_idx;
+    uint64_t t_wt;
+    uint64_t h_wt;
+    uint64_t w_wt;
+    uint64_t mid_c;
+    int outer;
+    int full_t;
+    int full_h;
+    int full_w;
+    int sub_t;
+    int sub_t_raw;
+    int t_skip;
+    int sub_h;
+    int sub_w;
+    int dt;
+    int flags; // bits: 1 t_idx, 2 h_idx, 4 w_idx, 8 t_wt, 16 h_wt, 32 w_wt
+    int mode;
+} pc;
+
+bool has(int bit) { return (pc.flags & bit) != 0; }
+
+int map_idx(int bit, uint64_t p, int i) { return has(bit) ? ldi(p, uint64_t(i)) : i; }
+
+float weight(int bit, uint64_t p, int i) { return has(bit) ? ldf(p, uint64_t(i)) : 1.0; }
+
+// True when position `i` is the first one in the index list that maps to `v`.
+bool first_of(int bit, uint64_t p, int i, int v) {
+    if (has(bit)) {
+        for (int j = 0; j < i; ++j) {
+            if (ldi(p, uint64_t(j)) == v) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Raw element copy: no conversion, so every bit pattern survives.
+void copy_elem(uint64_t from, uint64_t to) {
+    if (pc.dt == DT_F32) {
+        PU32(pc.dst + to * 4ul).v[0] = PU32(pc.src + from * 4ul).v[0];
+    } else {
+        PU16(pc.dst + to * 2ul).v[0] = PU16(pc.src + from * 2ul).v[0];
+    }
+}
+
+void main() {
+    uint64_t mid = pc.mid_c;
+#if SHAPE == 2
+    uint64_t total = uint64_t(pc.outer) * uint64_t(pc.full_t) * mid * uint64_t(pc.full_h) * uint64_t(pc.full_w);
+#else
+    uint64_t total = uint64_t(pc.outer) * uint64_t(pc.sub_t) * mid * uint64_t(pc.sub_h) * uint64_t(pc.sub_w);
+#endif
+    for (uint64_t i = DK_GID; i < total; i += DK_GSTRIDE) {
+#if SHAPE == 2
+        uint64_t q1 = i / uint64_t(pc.full_w);
+        int fw = int(i - q1 * uint64_t(pc.full_w));
+        uint64_t q2 = q1 / uint64_t(pc.full_h);
+        int fh = int(q1 - q2 * uint64_t(pc.full_h));
+        uint64_t q3 = q2 / mid;
+        int ft = int(q3 % uint64_t(pc.full_t));
+        uint64_t wi = (uint64_t(ft) * uint64_t(pc.full_h) + uint64_t(fh)) * uint64_t(pc.full_w) + uint64_t(fw);
+        float denom = ldf(pc.acc_w, wi);
+        float v = ldf(pc.src, i);
+        float y;
+        if (pc.mode == 1) {
+            y = v / max(denom, 1e-12);
+        } else {
+            y = denom > 0.0 ? v / denom : 0.0;
+        }
+        st(pc.dt, pc.dst, i, y);
+#else
+        uint64_t q1 = i / uint64_t(pc.sub_w);
+        int wi = int(i - q1 * uint64_t(pc.sub_w));
+        uint64_t q2 = q1 / uint64_t(pc.sub_h);
+        int hi = int(q1 - q2 * uint64_t(pc.sub_h));
+        uint64_t q3 = q2 / mid;
+        uint64_t mc = q2 - q3 * mid;
+        uint64_t q4 = q3 / uint64_t(pc.sub_t);
+        int ti = int(q3 - q4 * uint64_t(pc.sub_t));
+        uint64_t o = q4;
+
+        int ft = map_idx(1, pc.t_idx, ti);
+        int fh = map_idx(2, pc.h_idx, hi);
+        int fw = map_idx(4, pc.w_idx, wi);
+        uint64_t full_off = (((o * uint64_t(pc.full_t) + uint64_t(ft)) * mid + mc) * uint64_t(pc.full_h) + uint64_t(fh)) * uint64_t(pc.full_w) + uint64_t(fw);
+#if SHAPE == 0
+        copy_elem(full_off, i);
+#else
+        // Index lists may repeat a position (looped or wrapped windows), so several window
+        // elements can land on one accumulator. Instead of float atomics, which not every
+        // device has, the first window element of each target (in index-list order on every
+        // axis) owns it and adds all contributions in turn; the other duplicates do nothing.
+        // Owners have distinct targets, so no two invocations write the same accumulator.
+        if (!(first_of(1, pc.t_idx, ti, ft) && first_of(2, pc.h_idx, hi, fh) && first_of(4, pc.w_idx, wi, fw))) {
+            continue;
+        }
+        bool w_row = o == 0ul && mc == 0ul;
+        uint64_t w_off = (uint64_t(ft) * uint64_t(pc.full_h) + uint64_t(fh)) * uint64_t(pc.full_w) + uint64_t(fw);
+        precise float acc = ldf(pc.dst, full_off);
+        precise float acc_w = w_row ? ldf(pc.acc_w, w_off) : 0.0;
+        int t_end = has(1) ? pc.sub_t : ti + 1;
+        int h_end = has(2) ? pc.sub_h : hi + 1;
+        int w_end = has(4) ? pc.sub_w : wi + 1;
+        for (int jt = ti; jt < t_end; ++jt) {
+            if (map_idx(1, pc.t_idx, jt) != ft) {
+                continue;
+            }
+            float wt = weight(8, pc.t_wt, jt);
+            uint64_t t_row = (o * uint64_t(pc.sub_t_raw) + uint64_t(jt + pc.t_skip)) * mid + mc;
+            for (int jh = hi; jh < h_end; ++jh) {
+                if (map_idx(2, pc.h_idx, jh) != fh) {
+                    continue;
+                }
+                float wh = weight(16, pc.h_wt, jh);
+                uint64_t h_row = (t_row * uint64_t(pc.sub_h) + uint64_t(jh)) * uint64_t(pc.sub_w);
+                for (int jw = wi; jw < w_end; ++jw) {
+                    if (map_idx(4, pc.w_idx, jw) != fw) {
+                        continue;
+                    }
+                    precise float wp = (wt * wh) * weight(32, pc.w_wt, jw);
+                    precise float contrib = ld(pc.dt, pc.src, h_row + uint64_t(jw)) * wp;
+                    acc += contrib;
+                    if (w_row) {
+                        acc_w += wp;
+                    }
+                }
+            }
+        }
+        stf(pc.dst, full_off, acc);
+        if (w_row) {
+            stf(pc.acc_w, w_off, acc_w);
+        }
+#endif
+#endif
+    }
+}

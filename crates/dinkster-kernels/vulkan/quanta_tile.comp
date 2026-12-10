@@ -1,0 +1,335 @@
+// Streaming dequantizers of row tiles: rows [row_offset, row_offset + row_count) of a quantized
+// [N, K] weight are expanded into a dense [row_count, K] tile (quant4.cu section 3, the W4A8
+// INT8 unpacker and the MXFP8 / GGUF tile dequantizers). One invocation per output element.
+// The GGUF block decoder also serves the fused M = 1 GGUF GEMV (gguf_gemv_fused_bf16_kernel).
+//! variant QUANTA_FP8_TILE MODE=0
+//! variant QUANTA_MXFP8_TILE MODE=1
+//! variant QUANTA_NVFP4_TILE MODE=2
+//! variant QUANTA_W4A8_TILE MODE=3
+//! variant QUANTA_GGUF_TILE MODE=4
+//! variant QUANTA_GGUF_GEMV MODE=5
+
+layout(local_size_x = 256) in;
+
+// FP8:   w [N, K] E4M3, s [N] or [1] FP32 (scalar != 0)
+// MXFP8: w [N, K] E4M3, s [N, K / 32] E8M0 bytes
+// NVFP4: w [N, K / 2] E2M1 low nibble first, s [N, K / 16] UE4M3, s2 [N] FP32
+// W4A8:  w [N, K / 2] codebook indices low nibble first, s [N, K / sel] UE4M3, s2 = codebook [16]
+//        FP32, INT8 output; sel is the group size
+// GGUF:  w = raw ggml blocks of [N, K] row-major, sel is the ggml_type
+#if MODE == 5
+// GEMV: out[n] = bf16(sum_c W[n, c] * act(x)[c] + bias[n] + res[n]) for W [N, K] in GGUF blocks
+// of type sel, x BF16 ([2K] for SwiGLU), act 0 none, 1 SwiGLU, 2 RMSNorm (weight rms, epsilon
+// eps), 3 GELU-tanh. The has_* flags mark present optional pointers; absent ones point at the
+// null page.
+layout(push_constant, std430) uniform Args {
+    uint64_t x;
+    uint64_t rms;
+    uint64_t w;
+    uint64_t bias;
+    uint64_t res;
+    uint64_t out_;
+    int n;
+    int k;
+    int sel;
+    int act;
+    float eps;
+    int has_rms;
+    int has_bias;
+    int has_res;
+} pc;
+#else
+layout(push_constant, std430) uniform Args {
+    uint64_t w;
+    uint64_t s;
+    uint64_t s2;
+    uint64_t out_;
+    uint64_t row_offset;
+    uint64_t row_count;
+    uint64_t k;
+    int dt;
+    int scalar;
+    int sel;
+    int pad_;
+} pc;
+#endif
+
+// Rounds to nearest even and saturates to [-128, 127]; NaN becomes 0 (cvt.rni.sat.s8.f32).
+int f2i8_sat(float v) {
+    if (isnan(v)) {
+        return 0;
+    }
+    return int(clamp(roundEven(v), -128.0, 127.0));
+}
+
+float e2m1_to_f(uint nib) {
+    const float lut[8] = float[8](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0);
+    float v = lut[nib & 7u];
+    return (nib & 8u) != 0u ? -v : v;
+}
+
+float e8m0_to_f(uint e) {
+    return e == 255u ? 0.0 : uintBitsToFloat(e << 23);
+}
+
+#if MODE >= 4
+uint64_t g_blk;
+
+uint gb(uint off) { return ldu8(g_blk, uint64_t(off)); }
+int sx8(uint b) { return int(b << 24) >> 24; }
+float gh(uint off) { return h2f(gb(off) | (gb(off + 1u) << 8)); }
+
+int iq4nl(uint nib) {
+    const int tab[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+    return tab[nib & 15u];
+}
+
+// 6-bit scale and min of sub-block j of a Q4_K / Q5_K block (12 packed bytes at offset 4).
+void scale_min_k4(uint j, out float sc, out float mn) {
+    if (j < 4u) {
+        sc = float(gb(4u + j) & 63u);
+        mn = float(gb(4u + j + 4u) & 63u);
+    } else {
+        sc = float((gb(4u + j + 4u) & 15u) | ((gb(4u + j - 4u) >> 6) << 4));
+        mn = float((gb(4u + j + 4u) >> 4) | ((gb(4u + j) >> 6) << 4));
+    }
+}
+
+// Low (e < 16) or high nibble of byte `off + (e & 15)`.
+uint nib32(uint off, uint e) {
+    uint b = gb(off + (e & 15u));
+    return e < 16u ? (b & 15u) : (b >> 4);
+}
+
+uint le32(uint off) {
+    return gb(off) | (gb(off + 1u) << 8) | (gb(off + 2u) << 16) | (gb(off + 3u) << 24);
+}
+
+// Elements and bytes per block of ggml type t (one of the types gguf_elem decodes).
+uint gguf_elems(uint t) {
+    return (t >= 10u && t <= 14u) || t == 23u ? 256u : 32u;
+}
+
+uint gguf_bytes(uint t) {
+    switch (t) {
+    case 2u: return 18u;
+    case 3u: return 20u;
+    case 6u: return 22u;
+    case 7u: return 24u;
+    case 8u: return 34u;
+    case 10u: return 84u;
+    case 11u: return 110u;
+    case 12u: return 144u;
+    case 13u: return 176u;
+    case 14u: return 210u;
+    case 20u: return 18u;
+    default: return 136u;
+    }
+}
+
+// Element e of the ggml block at g_blk, following the per-lane decoding of
+// gguf_dequant_tile_kernel.
+float gguf_elem(uint t, uint e) {
+    switch (t) {
+    case 8u: // Q8_0
+        return float(sx8(gb(2u + e))) * gh(0u);
+    case 2u: // Q4_0
+        return float(int(nib32(2u, e)) - 8) * gh(0u);
+    case 3u: // Q4_1
+        return float(nib32(4u, e)) * gh(0u) + gh(2u);
+    case 6u: { // Q5_0
+        uint q = nib32(6u, e) | (((le32(2u) >> e) & 1u) << 4);
+        return float(int(q) - 16) * gh(0u);
+    }
+    case 7u: { // Q5_1
+        uint q = nib32(8u, e) | (((le32(4u) >> e) & 1u) << 4);
+        return float(q) * gh(0u) + gh(2u);
+    }
+    case 12u: // Q4_K
+    case 13u: { // Q5_K
+        uint chunk = e >> 6;
+        uint hi = (e >> 5) & 1u;
+        uint lane = e & 31u;
+        float sc, mn;
+        scale_min_k4(chunk * 2u + hi, sc, mn);
+        float d1 = gh(0u) * sc;
+        float m1 = gh(2u) * mn;
+        uint qoff = t == 12u ? 16u : 48u;
+        uint qv = gb(qoff + chunk * 32u + lane);
+        float q = float(hi != 0u ? (qv >> 4) : (qv & 15u));
+        if (t == 13u) {
+            uint qhl = gb(16u + lane);
+            q += (qhl & (1u << (chunk * 2u + hi))) != 0u ? 16.0 : 0.0;
+        }
+        return d1 * q - m1;
+    }
+    case 14u: { // Q6_K
+        uint nh = e >> 7;
+        uint sub = (e >> 5) & 3u;
+        uint lane = e & 31u;
+        uint ql = gb(nh * 64u + lane + (sub & 1u) * 32u);
+        uint lo = sub < 2u ? (ql & 15u) : (ql >> 4);
+        uint qh = (gb(128u + nh * 32u + lane) >> (2u * sub)) & 3u;
+        int q = int(lo | (qh << 4)) - 32;
+        float sc = float(sx8(gb(192u + nh * 8u + (lane >> 4) + 2u * sub)));
+        return gh(208u) * sc * float(q);
+    }
+    case 10u: { // Q2_K
+        uint nh = e >> 7;
+        uint s = (e >> 5) & 3u;
+        uint lane = e & 31u;
+        uint sc = gb(nh * 8u + s * 2u + (lane >> 4));
+        float dl = gh(80u) * float(sc & 15u);
+        float ml = gh(82u) * float(sc >> 4);
+        uint qv = gb(16u + nh * 32u + lane);
+        return dl * float((qv >> (s * 2u)) & 3u) - ml;
+    }
+    case 11u: { // Q3_K
+        uint nh = e >> 7;
+        uint s = (e >> 5) & 3u;
+        uint lane = e & 31u;
+        uint is = nh * 8u + s * 2u + (lane >> 4);
+        int lsc = int((gb(96u + (is & 7u)) >> ((is >> 3) * 4u)) & 15u);
+        int hsc = int((gb(104u + (is & 3u)) >> ((is >> 2) * 2u)) & 3u);
+        int sc = (lsc | (hsc << 4)) - 32;
+        int low2 = int((gb(32u + nh * 32u + lane) >> (s * 2u)) & 3u);
+        int hi_sub = ((gb(lane) >> (nh * 4u + s)) & 1u) != 0u ? 0 : 4;
+        return gh(108u) * float(sc) * float(low2 - hi_sub);
+    }
+    case 20u: // IQ4_NL
+        return gh(0u) * float(iq4nl(nib32(2u, e)));
+    case 23u: { // IQ4_XS
+        uint ib = e >> 5;
+        uint lane = e & 31u;
+        uint sl = (gb(4u + (ib >> 1)) >> (4u * (ib & 1u))) & 15u;
+        uint sh = ((gb(2u) | (gb(3u) << 8)) >> (2u * ib)) & 3u;
+        float dl = gh(0u) * float(int(sl | (sh << 4)) - 32);
+        return dl * float(iq4nl(nib32(8u + ib * 16u, lane)));
+    }
+    default:
+        return 0.0;
+    }
+}
+#endif
+
+#if MODE == 5
+shared float red[256];
+
+// Sums red[0..256) into red[0]; every invocation of the workgroup must call it.
+void reduce_red(uint t) {
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (t < s) {
+            red[t] += red[t + s];
+        }
+        barrier();
+    }
+}
+
+// Activated input element c with the BF16 rounding points of gguf_gemv_fused_bf16_kernel.
+float act_x(uint c, float rstd) {
+    if (pc.act == 1) {
+        float sg = bf2f(f2bf(siluf(ldbf(pc.x, c))));
+        return bf2f(f2bf(sg * ldbf(pc.x, uint64_t(pc.k) + c)));
+    }
+    if (pc.act == 2) {
+        float v = bf2f(f2bf(ldbf(pc.x, c) * rstd));
+        float wv = ldbf(pc.rms, pc.has_rms != 0 ? c : 0u);
+        return bf2f(f2bf(v * (pc.has_rms != 0 ? wv : 1.0)));
+    }
+    if (pc.act == 3) {
+        return bf2f(f2bf(gelu_tanh(ldbf(pc.x, c))));
+    }
+    return ldbf(pc.x, c);
+}
+
+// One workgroup per output row; each invocation decodes the weights of columns t, t + 256, ...
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint k = uint(pc.k);
+    uint n = uint(pc.n);
+    float rstd = 1.0;
+    if (pc.act == 2) {
+        float sq = 0.0;
+        for (uint c = t; c < k; c += 256u) {
+            float v = ldbf(pc.x, c);
+            sq += v * v;
+        }
+        red[t] = sq;
+        reduce_red(t);
+        rstd = inversesqrt(red[0] / float(k) + pc.eps);
+        barrier();
+    }
+    uint ty = uint(pc.sel);
+    uint be = gguf_elems(ty);
+    uint64_t bb = uint64_t(gguf_bytes(ty));
+    uint64_t row_bytes = uint64_t(k / be) * bb;
+    for (uint g = dk_group(); g < n; g += dk_groups()) {
+        // The bias and residual loads use workgroup-uniform addresses, which lavapipe also
+        // executes for the iteration that leaves the loop and for absent pointers: the row is
+        // clamped and an absent pointer's index is 0, so both stay inside their buffers.
+        uint row = min(g, n - 1u);
+        float acc = 0.0;
+        for (uint c = t; c < k; c += 256u) {
+            g_blk = pc.w + uint64_t(row) * row_bytes + uint64_t(c / be) * bb;
+            acc = fma(gguf_elem(ty, c % be), act_x(c, rstd), acc);
+        }
+        red[t] = acc;
+        reduce_red(t);
+        if (t == 0u) {
+            float v = red[0];
+            float b = ldbf(pc.bias, pc.has_bias != 0 ? row : 0u);
+            float r = ldbf(pc.res, pc.has_res != 0 ? row : 0u);
+            if (pc.has_bias != 0) {
+                v += b;
+            }
+            if (pc.has_res != 0) {
+                v += r;
+            }
+            stbf(pc.out_, row, v);
+        }
+        barrier();
+    }
+}
+#else
+void main() {
+#if MODE == 2 || MODE == 3
+    // Only whole 16-element groups of each row are expanded, as in the CUDA kernels.
+    uint64_t kc = (pc.k >> 4) << 4;
+#else
+    uint64_t kc = pc.k;
+#endif
+    uint64_t total = pc.row_count * kc;
+#if MODE == 4
+    uint be = gguf_elems(uint(pc.sel));
+    uint bb = gguf_bytes(uint(pc.sel));
+#endif
+    for (uint64_t i = DK_GID; i < total; i += DK_GSTRIDE) {
+        uint64_t rl = i / kc;
+        uint64_t c = i - rl * kc;
+        uint64_t r = pc.row_offset + rl;
+        uint64_t o = rl * pc.k + c;
+#if MODE == 0
+        float ws = ldf(pc.s, pc.scalar != 0 ? 0ul : r);
+        st(pc.dt, pc.out_, o, e4m3_to_f(ldu8(pc.w, r * pc.k + c)) * ws);
+#elif MODE == 1
+        float sc = e8m0_to_f(ldu8(pc.s, r * (pc.k >> 5) + (c >> 5)));
+        st(pc.dt, pc.out_, o, e4m3_to_f(ldu8(pc.w, r * pc.k + c)) * sc);
+#elif MODE == 2
+        float sc = e4m3_to_f(ldu8(pc.s, r * (pc.k >> 4) + (c >> 4))) * ldf(pc.s2, r);
+        uint b = ldu8(pc.w, r * (pc.k >> 1) + (c >> 1));
+        st(pc.dt, pc.out_, o, e2m1_to_f((c & 1ul) != 0ul ? (b >> 4) : (b & 15u)) * sc);
+#elif MODE == 3
+        uint64_t groups = pc.k / uint64_t(pc.sel);
+        float sr = e4m3_to_f(ldu8(pc.s, r * groups + c / uint64_t(pc.sel)));
+        uint b = ldu8(pc.w, r * (pc.k >> 1) + (c >> 1));
+        float lv = ldf(pc.s2, (c & 1ul) != 0ul ? (b >> 4) : (b & 15u));
+        PI8(pc.out_ + o).v[0] = int8_t(f2i8_sat(lv * sr));
+#else
+        uint64_t g = pc.row_offset * pc.k + i;
+        g_blk = pc.w + (g / be) * bb;
+        st(pc.dt, pc.out_, i, gguf_elem(uint(pc.sel), uint(g % be)));
+#endif
+    }
+}
+#endif
