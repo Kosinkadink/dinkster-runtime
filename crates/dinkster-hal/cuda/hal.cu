@@ -516,6 +516,9 @@ static void pinned_host_bytes_sub(size_t n) {
     publish_pinned_host_bytes();
 }
 static std::atomic<size_t> g_wddm_nonlocal_budget_hint{0};
+// WDDM adapter of the most recently initialised discrete device, for checks made without a
+// context (0 on bare-metal Linux and after that device is destroyed).
+static std::atomic<uint32_t> g_wddm_adapter_hint{0};
 
 static void query_os_host_ram(size_t* out_total, size_t* out_avail) {
     size_t total_b = 0;
@@ -1002,6 +1005,7 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
                 ctx->nonlocal_baseline_bytes = (size_t)nonloc.CurrentUsage;
                 if (nonloc.Budget > 0) {
                     g_wddm_nonlocal_budget_hint.store((size_t)nonloc.Budget, std::memory_order_relaxed);
+                    g_wddm_adapter_hint.store(ctx->wddm_adapter, std::memory_order_relaxed);
                 }
                 if (ctx->is_integrated == 0 && loc.Budget > 0) {
                     size_t wddm_safe = (loc.Budget > ctx->wddm_headroom_bytes)
@@ -1136,6 +1140,8 @@ void dk_cuda_destroy(DkCudaContext* ctx) {
     if (ctx->wddm_adapter != 0) {
         const WddmD3dkmtApi& w = get_wddm_api();
         if (w.close_adapter) {
+            uint32_t hinted = ctx->wddm_adapter;
+            g_wddm_adapter_hint.compare_exchange_strong(hinted, 0, std::memory_order_relaxed);
             DkD3dkmtCloseAdapter ca{ctx->wddm_adapter};
             w.close_adapter(&ca);
         }
@@ -1763,6 +1769,15 @@ int dk_host_register_pinned(void* ptr, size_t mapped_bytes) {
     }
     if (used + mapped_bytes > quota) {
         return -106; // Pinned host aperture quota reached; caller uses double-buffered staging ring!
+    }
+    // Under WDDM, page-locked memory is charged to the adapter's NonLocal segment whoever
+    // pinned it; stop at 85% of that budget so the driver never fails a later DMA mapping.
+    if (uint32_t adapter = g_wddm_adapter_hint.load(std::memory_order_relaxed)) {
+        DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
+        if (query_d3dkmt_segments(adapter, &loc, &nonloc) && nonloc.Budget > 0 &&
+            nonloc.CurrentUsage + mapped_bytes > (nonloc.Budget / 100) * 85) {
+            return -106;
+        }
     }
     if (cudaHostRegister(ptr, mapped_bytes, cudaHostRegisterPortable) != cudaSuccess) {
         (void)cudaGetLastError();
