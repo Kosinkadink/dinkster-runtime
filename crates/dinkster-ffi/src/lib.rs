@@ -524,6 +524,13 @@ pub extern "C" fn dk_ledger_device_vram_bytes(
     t.vram_bytes[dev]
 }
 
+/// Marks this process idle (1: between steps or requests) or busy (0: loading or running a
+/// forward). A process asking others for memory waits only for the idle ones.
+#[no_mangle]
+pub extern "C" fn dk_ledger_set_worker_idle(idle: i32) {
+    dinkster_hal::ledger::set_worker_idle(idle != 0);
+}
+
 /// Page-locked host bytes that live processes hold; with `include_self` 0, other processes only.
 #[no_mangle]
 pub extern "C" fn dk_ledger_pinned_bytes(include_self: i32) -> u64 {
@@ -532,6 +539,112 @@ pub extern "C" fn dk_ledger_pinned_bytes(include_self: i32) -> u64 {
     } else {
         dinkster_hal::ledger::peer_totals().pinned_bytes
     }
+}
+
+/// Reclaimer of a runtime outside the Rust engines. Called on the ledger's listener thread or
+/// on a thread asking for memory, never with a Rust HAL or streamer lock held. `backend_kind`
+/// and `local_ordinal` name the card to free `need_vram_bytes` on, or are both -1 when only
+/// host memory is wanted. Returns the bytes it freed.
+pub type DkExternalReclaimFn = unsafe extern "C" fn(
+    user_ctx: *mut c_void,
+    backend_kind: i32,
+    local_ordinal: i32,
+    need_vram_bytes: usize,
+    need_ram_bytes: usize,
+    trim_pinned: i32,
+) -> usize;
+
+static EXTERNAL_RECLAIMER_ID: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+/// Installs the external runtime's reclaimer for this process, replacing any earlier one; a null
+/// `cb` removes it. `user_ctx` is passed back unchanged and must stay valid until then.
+#[no_mangle]
+pub extern "C" fn dk_register_external_memory_reclaimer(
+    cb: Option<DkExternalReclaimFn>,
+    user_ctx: *mut c_void,
+) {
+    use dinkster_hal::ledger;
+    let mut current = EXTERNAL_RECLAIMER_ID
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(id) = current.take() {
+        ledger::unregister_reclaimer(id);
+    }
+    let Some(cb) = cb else { return };
+    let ctx = user_ctx as usize;
+    *current = Some(ledger::register_reclaimer(
+        true,
+        Arc::new(move |req: &ledger::ReclaimRequest| {
+            let trim = req.trim_pinned as i32;
+            let ram = req.need_ram_bytes as usize;
+            let mut freed = 0usize;
+            let mut called = false;
+            for (dev, need) in req.need_vram_bytes.iter().enumerate() {
+                if *need == 0 {
+                    continue;
+                }
+                for (kind, ordinal) in ledger::local_ordinals_of(dev) {
+                    // Host memory is asked for once, with the first card.
+                    let ram_now = if called { 0 } else { ram };
+                    called = true;
+                    freed += unsafe {
+                        cb(ctx as *mut c_void, kind as i32, ordinal as i32, *need as usize, ram_now, trim)
+                    };
+                }
+            }
+            if !called && (ram != 0 || trim != 0) {
+                freed += unsafe { cb(ctx as *mut c_void, -1, -1, 0, ram, trim) };
+            }
+            freed as u64
+        }),
+    ));
+}
+
+/// Called by an external runtime that needs `need_vram_bytes` more free on `backend`'s card
+/// and `need_ram_bytes` more free host RAM than there is now. Runs this process's Rust
+/// reclaimers, then, while still short, asks the other processes on the ledger and waits up to
+/// 250 ms for the idle ones. Writes how much more is free afterwards than before. Returns 0, or
+/// -1 for a null `backend`.
+#[no_mangle]
+pub unsafe extern "C" fn dk_reclaim_for_external(
+    backend: *mut DkBackendHandle,
+    need_vram_bytes: usize,
+    need_ram_bytes: usize,
+    out_freed_vram: *mut usize,
+    out_freed_ram: *mut usize,
+) -> i32 {
+    use dinkster_hal::ledger;
+    let Some(h) = backend.as_ref() else {
+        return -1;
+    };
+    let be = &h.backend;
+    let mut req = ledger::ReclaimRequest {
+        need_ram_bytes: need_ram_bytes as u64,
+        ..Default::default()
+    };
+    if let Some(dev) = ledger::device_index_for(be.kind(), be.device_ordinal()) {
+        req.need_vram_bytes[dev] = need_vram_bytes as u64;
+    }
+    let vram_before = be.free_hardware_vram_bytes();
+    let ram_before = dinkster_hal::query_host_ram_info().avail_bytes;
+    let enough = || {
+        be.free_hardware_vram_bytes() >= vram_before.saturating_add(need_vram_bytes)
+            && dinkster_hal::query_host_ram_info().avail_bytes
+                >= ram_before.saturating_add(need_ram_bytes)
+    };
+    ledger::run_local_reclaimers(&req, false);
+    if !enough() {
+        ledger::request_peer_reclaim(&req, std::time::Duration::from_millis(250), enough);
+    }
+    if !out_freed_vram.is_null() {
+        *out_freed_vram = be.free_hardware_vram_bytes().saturating_sub(vram_before);
+    }
+    if !out_freed_ram.is_null() {
+        *out_freed_ram = dinkster_hal::query_host_ram_info()
+            .avail_bytes
+            .saturating_sub(ram_before);
+    }
+    0
 }
 
 #[no_mangle]

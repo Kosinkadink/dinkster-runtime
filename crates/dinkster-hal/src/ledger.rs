@@ -261,6 +261,8 @@ pub fn attach_shm(name: &str) -> Result<()> {
         MY_SLOT.store(slot, Ordering::Release);
         ACTIVE.store(shared, Ordering::Release);
     }
+    *ACTIVE_SHM_NAME.lock().unwrap_or_else(|p| p.into_inner()) = Some(name.to_string());
+    spawn_reclaim_listener(l, slot, name.to_string());
     static AT_EXIT: Once = Once::new();
     AT_EXIT.call_once(|| unsafe {
         os::atexit(release_at_exit);
@@ -534,6 +536,222 @@ extern "C" fn peer_pinned_bytes_fresh_c() -> u64 {
     peer_pinned_bytes_fresh()
 }
 
+/// What a process short of memory asks every process on the ledger to give back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReclaimRequest {
+    /// Device bytes wanted, per ledger device index.
+    pub need_vram_bytes: [u64; DK_MAX_LEDGER_DEVICES],
+    pub need_ram_bytes: u64,
+    /// Also release cached page-locked host memory.
+    pub trim_pinned: bool,
+}
+
+/// How a cross-process reclaim request ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PeerReclaimOutcome {
+    /// Idle peers that had answered when the wait ended.
+    pub acked_idle_peers: u32,
+    /// Idle peers that had not.
+    pub pending_idle_peers: u32,
+    pub timed_out: bool,
+}
+
+/// Frees what it can of a request and returns the bytes it believes it freed.
+pub type Reclaimer = std::sync::Arc<dyn Fn(&ReclaimRequest) -> u64 + Send + Sync>;
+
+struct RegisteredReclaimer {
+    id: u64,
+    external: bool,
+    run: Reclaimer,
+}
+
+static RECLAIMERS: Mutex<Vec<RegisteredReclaimer>> = Mutex::new(Vec::new());
+static NEXT_RECLAIMER_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static IN_RECLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Registers a reclaimer for this process and returns its handle for `unregister_reclaimer`.
+/// `external` marks the reclaimer of a runtime outside the Rust engines; it is skipped when
+/// that runtime itself is the one asking.
+pub fn register_reclaimer(external: bool, run: Reclaimer) -> u64 {
+    let id = NEXT_RECLAIMER_ID.fetch_add(1, Ordering::Relaxed);
+    RECLAIMERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(RegisteredReclaimer { id, external, run });
+    id
+}
+
+pub fn unregister_reclaimer(id: u64) {
+    RECLAIMERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|r| r.id != id);
+}
+
+/// Runs this process's reclaimers and returns the bytes they report freed. The registry lock is
+/// not held while they run, and a reclaimer that asks for memory on the same thread gets 0
+/// instead of recursing.
+pub fn run_local_reclaimers(req: &ReclaimRequest, include_external: bool) -> u64 {
+    if IN_RECLAIM.with(|c| c.replace(true)) {
+        return 0;
+    }
+    let todo: Vec<Reclaimer> = RECLAIMERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|r| include_external || !r.external)
+        .map(|r| r.run.clone())
+        .collect();
+    let freed = todo.iter().map(|run| run(req)).sum();
+    IN_RECLAIM.with(|c| c.set(false));
+    freed
+}
+
+/// Backends and local ordinals under which this process enumerates ledger device `dev_idx`.
+pub fn local_ordinals_of(dev_idx: usize) -> Vec<(crate::BackendKind, usize)> {
+    use crate::BackendKind::*;
+    let mut out = Vec::new();
+    for kind in [Cuda, Rocm, Xpu, Metal, Vulkan, Cpu] {
+        for (ord, e) in LOCAL_DEVICE_INDEX[kind as usize].iter().enumerate() {
+            if e.load(Ordering::Acquire) == dev_idx as u32 + 1 {
+                out.push((kind, ord));
+            }
+        }
+    }
+    out
+}
+
+const RECLAIM_MASK_PINNED: u32 = 1 << 30;
+const RECLAIM_MASK_HOST_RAM: u32 = 1 << 31;
+
+fn read_request(h: &DkLedgerHeader) -> ReclaimRequest {
+    let mask = h.reclaim_dev_mask.load(Ordering::Acquire);
+    let mut req = ReclaimRequest {
+        trim_pinned: mask & RECLAIM_MASK_PINNED != 0,
+        ..Default::default()
+    };
+    if mask & RECLAIM_MASK_HOST_RAM != 0 {
+        req.need_ram_bytes = h.reclaim_need_ram_bytes.load(Ordering::Acquire);
+    }
+    for g in 0..DK_MAX_LEDGER_DEVICES {
+        if mask & (1 << g) != 0 {
+            req.need_vram_bytes[g] = h.reclaim_need_vram_bytes[g].load(Ordering::Acquire);
+        }
+    }
+    req
+}
+
+/// Asks every other process on the ledger to free memory, and waits until `enough` returns
+/// true, every idle peer has answered, or `timeout` has passed. Peers that are mid-load or
+/// mid-forward are woken too but not waited for. Returns at once when no peer is attached.
+pub fn request_peer_reclaim(
+    req: &ReclaimRequest,
+    timeout: std::time::Duration,
+    enough: impl Fn() -> bool,
+) -> PeerReclaimOutcome {
+    let l = ledger();
+    reap_dead_slots_in(l);
+    let me = std::process::id();
+    let pending = |epoch: u64| {
+        let (mut acked, mut waiting) = (0, 0);
+        for s in l.slots.iter() {
+            let pid = s.pid.load(Ordering::Acquire);
+            if pid == 0 || pid == PID_REAPING || pid == me {
+                continue;
+            }
+            if s.ack_epoch.load(Ordering::Acquire) >= epoch {
+                acked += s.worker_idle.load(Ordering::Acquire);
+            } else {
+                waiting += s.worker_idle.load(Ordering::Acquire);
+            }
+        }
+        (acked, waiting)
+    };
+    if sum(l, me).attached_procs == 0 {
+        return PeerReclaimOutcome::default();
+    }
+    let h = &l.header;
+    let mut mask = 0u32;
+    for g in 0..DK_MAX_LEDGER_DEVICES {
+        h.reclaim_need_vram_bytes[g].store(req.need_vram_bytes[g], Ordering::Release);
+        mask |= ((req.need_vram_bytes[g] != 0) as u32) << g;
+    }
+    h.reclaim_need_ram_bytes
+        .store(req.need_ram_bytes, Ordering::Release);
+    mask |= if req.need_ram_bytes != 0 {
+        RECLAIM_MASK_HOST_RAM
+    } else {
+        0
+    };
+    mask |= if req.trim_pinned {
+        RECLAIM_MASK_PINNED
+    } else {
+        0
+    };
+    h.reclaim_dev_mask.store(mask, Ordering::Release);
+    let epoch = h.reclaim_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    os::wake_listeners(l, active_shm_name().as_deref().unwrap_or(""));
+    let t0 = Instant::now();
+    loop {
+        let (acked, waiting) = pending(epoch);
+        let timed_out = t0.elapsed() >= timeout;
+        if waiting == 0 || timed_out || enough() {
+            return PeerReclaimOutcome {
+                acked_idle_peers: acked,
+                pending_idle_peers: waiting,
+                timed_out: timed_out && waiting != 0,
+            };
+        }
+        if t0.elapsed().as_millis() as u64 > LIVENESS_MAX_AGE_MS {
+            reap_if_stale(l);
+        }
+        std::thread::sleep(std::time::Duration::from_micros(100));
+    }
+}
+
+static ACTIVE_SHM_NAME: Mutex<Option<String>> = Mutex::new(None);
+
+fn active_shm_name() -> Option<String> {
+    ACTIVE_SHM_NAME
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+/// Sleeps until another process bumps the reclaim epoch, then runs this process's reclaimers
+/// and acknowledges. One runs per attached shared ledger for the life of the process.
+fn spawn_reclaim_listener(l: &'static DkUnifiedMemoryLedger, slot: usize, name: String) {
+    let spawned = std::thread::Builder::new()
+        .name("dk-ledger-reclaim".into())
+        .spawn(move || {
+            let waiter = os::ListenerWait::new(&name, slot);
+            let (h, s) = (&l.header, &l.slots[slot]);
+            // Requests made before this process attached are not for it.
+            let mut seen = h.reclaim_epoch.load(Ordering::Acquire);
+            s.ack_epoch.store(seen, Ordering::Release);
+            loop {
+                let epoch = h.reclaim_epoch.load(Ordering::Acquire);
+                if epoch == seen {
+                    waiter.wait(&h.reclaim_epoch, seen);
+                    continue;
+                }
+                if s.pid.load(Ordering::Acquire) != std::process::id() {
+                    return;
+                }
+                run_local_reclaimers(&read_request(h), true);
+                seen = epoch;
+                s.ack_epoch.store(epoch, Ordering::Release);
+                h.reclaim_ack_count.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("dinkster-hal: reclaim listener not started, peers cannot ask this process for memory: {e}");
+    }
+}
+
 /// Canonical PCI key: `(domain << 16) | (bus << 8) | (dev << 3) | func`.
 pub fn pci_bdf(domain: u32, bus: u32, dev: u32, func: u32) -> u32 {
     (domain << 16) | ((bus & 0xff) << 8) | ((dev & 0x1f) << 3) | (func & 0x7)
@@ -621,6 +839,67 @@ mod os {
         pub fn atexit(cb: extern "C" fn()) -> c_int;
     }
 
+    const FUTEX_WAIT: i32 = 0;
+    const FUTEX_WAKE: i32 = 1;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_FUTEX: Option<std::ffi::c_long> = Some(202);
+    #[cfg(target_arch = "aarch64")]
+    const SYS_FUTEX: Option<std::ffi::c_long> = Some(98);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const SYS_FUTEX: Option<std::ffi::c_long> = None;
+
+    extern "C" {
+        fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
+    }
+
+    /// The futex word is the low half of the 64-bit epoch.
+    fn epoch_word(epoch: &AtomicU64) -> *const u32 {
+        let p = epoch as *const AtomicU64 as *const u32;
+        if cfg!(target_endian = "big") {
+            unsafe { p.add(1) }
+        } else {
+            p
+        }
+    }
+
+    pub struct ListenerWait;
+
+    impl ListenerWait {
+        pub fn new(_name: &str, _slot: usize) -> Self {
+            Self
+        }
+
+        /// Returns when the epoch no longer equals `seen`, or spuriously.
+        pub fn wait(&self, epoch: &AtomicU64, seen: u64) {
+            match SYS_FUTEX {
+                // No FUTEX_PRIVATE_FLAG: the word lives in a mapping shared between processes.
+                Some(nr) => unsafe {
+                    syscall(
+                        nr,
+                        epoch_word(epoch),
+                        FUTEX_WAIT,
+                        seen as u32,
+                        std::ptr::null::<c_void>(),
+                    );
+                },
+                None => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
+    }
+
+    pub fn wake_listeners(l: &DkUnifiedMemoryLedger, _name: &str) {
+        if let Some(nr) = SYS_FUTEX {
+            unsafe {
+                syscall(
+                    nr,
+                    epoch_word(&l.header.reclaim_epoch),
+                    FUTEX_WAKE,
+                    i32::MAX,
+                );
+            }
+        }
+    }
+
     /// `Some(start time)` while `pid` exists and is not a zombie.
     pub fn proc_start_id(pid: u32) -> Option<u64> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -703,6 +982,70 @@ mod os {
         pub fn atexit(cb: extern "C" fn()) -> c_int;
     }
 
+    extern "C" {
+        fn sem_open(name: *const c_char, oflag: c_int, ...) -> *mut c_void;
+        fn sem_wait(sem: *mut c_void) -> c_int;
+        fn sem_post(sem: *mut c_void) -> c_int;
+        fn sem_close(sem: *mut c_void) -> c_int;
+        fn sem_unlink(name: *const c_char) -> c_int;
+    }
+    const O_CREAT: c_int = 0x200;
+
+    /// One named semaphore per slot; names are limited to 31 bytes here, so the ledger name is
+    /// hashed.
+    fn sem_name(name: &str, slot: usize) -> CString {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for b in name.bytes() {
+            hash = (hash ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        CString::new(format!("/dkev{hash:016x}_{slot}")).unwrap()
+    }
+
+    fn sem_failed(sem: *mut c_void) -> bool {
+        sem.is_null() || sem as isize == -1
+    }
+
+    pub struct ListenerWait(*mut c_void);
+
+    impl ListenerWait {
+        pub fn new(name: &str, slot: usize) -> Self {
+            let c = sem_name(name, slot);
+            Self(unsafe { sem_open(c.as_ptr(), O_CREAT, 0o600 as std::ffi::c_uint, 0u32) })
+        }
+
+        /// Returns when a requester posts this slot's semaphore, or spuriously.
+        pub fn wait(&self, _epoch: &AtomicU64, _seen: u64) {
+            if sem_failed(self.0) || unsafe { sem_wait(self.0) } != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
+    pub fn wake_listeners(l: &DkUnifiedMemoryLedger, name: &str) {
+        for (i, s) in l.slots.iter().enumerate() {
+            let pid = s.pid.load(Ordering::Acquire);
+            if pid == 0 || pid == std::process::id() {
+                continue;
+            }
+            let c = sem_name(name, i);
+            unsafe {
+                let sem = sem_open(c.as_ptr(), 0);
+                if !sem_failed(sem) {
+                    sem_post(sem);
+                    sem_close(sem);
+                }
+            }
+        }
+    }
+
+    fn unlink_wake_objects(name: &str) {
+        for i in 0..DK_MAX_LEDGER_PROCS {
+            unsafe {
+                sem_unlink(sem_name(name, i).as_ptr());
+            }
+        }
+    }
+
     /// `Some(start time)` while `pid` exists and is not a zombie. A process whose details this
     /// user may not read reports `Some(0)`, which never matches a recorded start time of a
     /// same-user worker and is never mistaken for a dead process by `kill`.
@@ -769,6 +1112,7 @@ mod os {
     }
 
     pub fn unlink_shared(name: &str) {
+        unlink_wake_objects(name);
         if let Ok(c) = CString::new(name) {
             unsafe {
                 shm_unlink(c.as_ptr());
@@ -815,6 +1159,68 @@ mod os {
         pub fn atexit(cb: extern "C" fn()) -> c_int;
     }
 
+    extern "system" {
+        fn CreateEventW(
+            attrs: *mut c_void,
+            manual: i32,
+            initial: i32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> *mut c_void;
+        fn SetEvent(h: *mut c_void) -> i32;
+        fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
+    }
+
+    fn mapping_name(name: &str) -> String {
+        match name.strip_prefix('/') {
+            Some(rest) => format!("Local\\{rest}"),
+            None => name.to_string(),
+        }
+    }
+
+    /// One auto-reset event per slot, so a single request wakes every listener exactly once.
+    fn event_name(name: &str, slot: usize) -> Vec<u16> {
+        format!("{}_ev_{slot}", mapping_name(name))
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub struct ListenerWait(*mut c_void);
+
+    impl ListenerWait {
+        pub fn new(name: &str, slot: usize) -> Self {
+            let wide = event_name(name, slot);
+            Self(unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, wide.as_ptr()) })
+        }
+
+        /// Returns when a requester sets this slot's event, or spuriously.
+        pub fn wait(&self, _epoch: &AtomicU64, _seen: u64) {
+            const INFINITE: u32 = u32::MAX;
+            if self.0.is_null() || unsafe { WaitForSingleObject(self.0, INFINITE) } != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
+    pub fn wake_listeners(l: &DkUnifiedMemoryLedger, name: &str) {
+        const EVENT_MODIFY_STATE: u32 = 0x0002;
+        for (i, s) in l.slots.iter().enumerate() {
+            let pid = s.pid.load(Ordering::Acquire);
+            if pid == 0 || pid == std::process::id() {
+                continue;
+            }
+            let wide = event_name(name, i);
+            unsafe {
+                let h = OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr());
+                if !h.is_null() {
+                    SetEvent(h);
+                    CloseHandle(h);
+                }
+            }
+        }
+    }
+
     /// `Some(creation time)` while `pid` is running. A process this user may not open reports
     /// `Some(0)`, which never matches a recorded creation time.
     pub fn proc_start_id(pid: u32) -> Option<u64> {
@@ -845,10 +1251,7 @@ mod os {
     pub fn map_shared(name: &str) -> Result<*mut DkUnifiedMemoryLedger> {
         const PAGE_READWRITE: u32 = 0x04;
         const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
-        let win_name = match name.strip_prefix('/') {
-            Some(rest) => format!("Local\\{rest}"),
-            None => name.to_string(),
-        };
+        let win_name = mapping_name(name);
         let wide: Vec<u16> = win_name.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             // INVALID_HANDLE_VALUE backs the mapping with the page file, zero-filled. The handle
@@ -884,6 +1287,20 @@ mod os {
 mod os {
     use super::*;
 
+    pub struct ListenerWait;
+
+    impl ListenerWait {
+        pub fn new(_name: &str, _slot: usize) -> Self {
+            Self
+        }
+
+        pub fn wait(&self, _epoch: &AtomicU64, _seen: u64) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    pub fn wake_listeners(_l: &DkUnifiedMemoryLedger, _name: &str) {}
+
     pub unsafe fn atexit(_cb: extern "C" fn()) -> i32 {
         0
     }
@@ -911,7 +1328,7 @@ mod tests {
     const CHILD_PINNED: u64 = 3 << 30;
     const CHILD_VRAM: u64 = 5 << 30;
 
-    /// Body of the worker process that `killed_worker_bytes_leave_the_ledger` spawns; does
+    /// Body of the worker process that `idle_worker_releases_on_request_and_killed_worker_stops_counting` spawns; does
     /// nothing in an ordinary test run.
     #[test]
     fn ledger_test_worker_process() {
@@ -925,10 +1342,21 @@ mod tests {
             .and_then(|v| v.parse().ok());
         set_rust_pinned_bytes(pinned.unwrap_or(CHILD_PINNED));
         set_rust_vram_bytes(dev, CHILD_VRAM);
+        // Stands in for an engine that parks its idle weights when asked.
+        register_reclaimer(
+            false,
+            std::sync::Arc::new(move |req: &ReclaimRequest| {
+                let give = req.need_vram_bytes[dev].min(CHILD_VRAM);
+                set_rust_vram_bytes(dev, CHILD_VRAM - give);
+                give
+            }),
+        );
+        set_worker_idle(true);
         println!("worker-ready {dev}");
         std::thread::sleep(std::time::Duration::from_secs(600));
     }
 
+    /// An idle worker asked for device memory by another process releases it and acknowledges.
     /// A worker that is killed outright never releases its slot. Its bytes must stop counting
     /// against every other process's pinned quota and VRAM plan as soon as another process
     /// looks, including while the dead worker is still an unreaped zombie. With the CUDA HAL
@@ -938,11 +1366,11 @@ mod tests {
     /// The scenario runs in a process of its own so that no other test in this binary is ever
     /// attached to a ledger in which a worker holds the whole quota.
     #[test]
-    fn killed_worker_bytes_leave_the_ledger() {
+    fn idle_worker_releases_on_request_and_killed_worker_stops_counting() {
         if std::env::var_os(SCENARIO_ENV).is_none() {
             let status = Command::new(std::env::current_exe().unwrap())
                 .args([
-                    "ledger::tests::killed_worker_bytes_leave_the_ledger",
+                    "ledger::tests::idle_worker_releases_on_request_and_killed_worker_stops_counting",
                     "--exact",
                     "--nocapture",
                 ])
@@ -1005,6 +1433,23 @@ mod tests {
         if let Some(rc) = try_pin() {
             assert_eq!(rc, -106, "pinned past the quota shared with a live worker");
         }
+
+        // An idle worker gives back what another process asks for and says so.
+        let mut req = ReclaimRequest::default();
+        req.need_vram_bytes[dev] = 2 << 30;
+        let t_req = Instant::now();
+        let outcome = request_peer_reclaim(&req, std::time::Duration::from_secs(30), || false);
+        let reclaim_ms = t_req.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(
+            outcome,
+            PeerReclaimOutcome {
+                acked_idle_peers: 1,
+                pending_idle_peers: 0,
+                timed_out: false
+            }
+        );
+        assert_eq!(peer_totals().vram_bytes[dev], CHILD_VRAM - (2 << 30));
+        println!("ledger: idle worker released 2 GiB and acknowledged {reclaim_ms:.3} ms after the request");
 
         let scans = 1000;
         let t_live = Instant::now();
