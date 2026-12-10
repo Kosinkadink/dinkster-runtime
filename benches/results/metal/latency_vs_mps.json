@@ -1,10 +1,10 @@
 {
  "device": "Apple M4 Max (Mac16,5), macOS 27.2.1",
- "dinkster_runtime_commit": "9b3c30df3c585cad03b6d5c56bd0dc8d0eae06cb",
+ "dinkster_runtime_commit": "5fbff6abf216b1a8cc54f28970a8694e816194d6",
  "comfyui_commit": "40a0d32dbfa7ff33b681854dd58e11591a93f401",
  "torch": "2.15.0",
- "date_utc": "2026-12-10T12:55Z",
- "method": "4-step Euler sampling of the same captured input (seed 42 start latent, conditioning and sigmas) after one untimed run on each side; ComfyUI on PyTorch MPS at its default dtype, dinkster-runtime on Metal in BF16. Times cover the sampler only.",
+ "date_utc": "2026-12-10T17:30Z",
+ "method": "4-step Euler sampling of the same captured input (seed 42 start latent, conditioning and sigmas) after one untimed run on each side; ComfyUI on PyTorch MPS at its default dtype, dinkster-runtime on Metal in BF16. Times cover the sampler only. Peak memory: for MPS, the largest torch.mps.driver_allocated_memory() (allocator blocks, cached ones included) and current_allocated_memory() (live tensors) polled every 10 ms during the timed runs, with only the diffusion model loaded; for Metal, the daemon's peak HAL allocation, whose process serves only these diffusion requests.",
  "command": "python benches/metal/latency_vs_mps.py --work-dir <dir> --repeat 3",
  "families": {
   "sd15": {
@@ -15,18 +15,22 @@
    ],
    "cfg": 7.0,
    "mps_warm_ms": [
-    881.0,
-    861.0,
-    877.0
+    885.0,
+    888.0,
+    901.0
    ],
    "metal_warm_ms": [
-    921.0,
-    922.4,
-    921.2
+    929.7,
+    931.1,
+    931.7
    ],
-   "mps_median_ms": 877.0,
-   "metal_median_ms": 921.2,
-   "metal_over_mps": 1.05
+   "mps_median_ms": 888.0,
+   "metal_median_ms": 931.1,
+   "metal_over_mps": 1.049,
+   "mps_peak_driver_allocated_gib": 5.62,
+   "mps_peak_tensor_gib": 1.73,
+   "metal_peak_allocated_gib": 1.79,
+   "metal_over_mps_peak": 0.319
   },
   "sdxl": {
    "mps_dtype": "float16",
@@ -36,18 +40,22 @@
    ],
    "cfg": 7.0,
    "mps_warm_ms": [
-    5037.0,
-    5308.0,
-    5607.0
+    5219.0,
+    5218.0,
+    5447.0
    ],
    "metal_warm_ms": [
-    5740.8,
-    5715.6,
-    5860.5
+    5685.3,
+    5632.0,
+    5608.6
    ],
-   "mps_median_ms": 5308.0,
-   "metal_median_ms": 5740.8,
-   "metal_over_mps": 1.082
+   "mps_median_ms": 5219.0,
+   "metal_median_ms": 5632.0,
+   "metal_over_mps": 1.079,
+   "mps_peak_driver_allocated_gib": 9.37,
+   "mps_peak_tensor_gib": 6.31,
+   "metal_peak_allocated_gib": 5.17,
+   "metal_over_mps_peak": 0.552
   },
   "zimage": {
    "mps_dtype": "bfloat16",
@@ -57,18 +65,22 @@
    ],
    "cfg": 1.0,
    "mps_warm_ms": [
-    4272.0,
-    4324.0,
-    4639.0
+    4306.0,
+    4369.0,
+    4395.0
    ],
    "metal_warm_ms": [
-    5057.6,
-    5250.0,
-    5200.5
+    4654.9,
+    4683.5,
+    4708.4
    ],
-   "mps_median_ms": 4324.0,
-   "metal_median_ms": 5200.5,
-   "metal_over_mps": 1.203
+   "mps_median_ms": 4369.0,
+   "metal_median_ms": 4683.5,
+   "metal_over_mps": 1.072,
+   "mps_peak_driver_allocated_gib": 13.09,
+   "mps_peak_tensor_gib": 11.69,
+   "metal_peak_allocated_gib": 11.7,
+   "metal_over_mps_peak": 0.894
   },
   "flux": {
    "mps_dtype": "bfloat16",
@@ -78,18 +90,22 @@
    ],
    "cfg": 1.0,
    "mps_warm_ms": [
-    7952.0,
-    8128.0,
-    8443.0
+    5877.0,
+    5953.0,
+    6283.0
    ],
    "metal_warm_ms": [
-    10857.7,
-    10961.6,
-    10991.0
+    9273.8,
+    9352.9,
+    9501.5
    ],
-   "mps_median_ms": 8128.0,
-   "metal_median_ms": 10961.6,
-   "metal_over_mps": 1.349
+   "mps_median_ms": 5953.0,
+   "metal_median_ms": 9352.9,
+   "metal_over_mps": 1.571,
+   "mps_peak_driver_allocated_gib": 23.07,
+   "mps_peak_tensor_gib": 22.33,
+   "metal_peak_allocated_gib": 11.7,
+   "metal_over_mps_peak": 0.507
   },
   "wan": {
    "mps_dtype": "float16",
@@ -100,18 +116,22 @@
    ],
    "cfg": 5.0,
    "mps_warm_ms": [
-    20282.0,
-    20415.0,
-    20430.0
+    17843.0,
+    18034.0,
+    18505.0
    ],
    "metal_warm_ms": [
-    17332.1,
-    17246.5,
-    16837.7
+    16529.4,
+    16737.6,
+    16563.1
    ],
-   "mps_median_ms": 20415.0,
-   "metal_median_ms": 17246.5,
-   "metal_over_mps": 0.845
+   "mps_median_ms": 18034.0,
+   "metal_median_ms": 16563.1,
+   "metal_over_mps": 0.918,
+   "mps_peak_driver_allocated_gib": 9.13,
+   "mps_peak_tensor_gib": 6.45,
+   "metal_peak_allocated_gib": 3.15,
+   "metal_over_mps_peak": 0.345
   }
  }
 }

@@ -22,6 +22,7 @@ import math
 import os
 import subprocess
 import sys
+import threading
 import time
 
 GPU_LOCK = os.path.expanduser("~/gpu-claims/gpu0.lock")
@@ -192,18 +193,38 @@ def main():
             steps_x[f"x_step{i}"] = x.detach().float().cpu().contiguous()
             steps_x[f"denoised_step{i}"] = x0.detach().float().cpu().contiguous()
 
+        measure_mps = a.device == "mps" and a.repeat > 0
+        if measure_mps:
+            # Only the diffusion model stays resident while sampling is timed, as on the dinkster side.
+            mm.unload_all_models()
+            mm.soft_empty_cache()
         t1 = time.time()
         out = guider.sample(noise, latent, comfy.samplers.ksampler("euler"), sigmas,
                             callback=cb, seed=a.seed, disable_pbar=True)
         final_comfy = out.float().cpu()
         sample_s = time.time() - t1
         sample_s_runs = []
+        mps_peak = {"driver": 0, "current": 0}
+        stop = threading.Event()
+
+        def poll_mps():
+            while not stop.is_set():
+                mps_peak["driver"] = max(mps_peak["driver"], torch.mps.driver_allocated_memory())
+                mps_peak["current"] = max(mps_peak["current"], torch.mps.current_allocated_memory())
+                stop.wait(0.01)
+
+        poller = threading.Thread(target=poll_mps, daemon=True) if measure_mps else None
+        if poller:
+            poller.start()
         for _ in range(a.repeat):
             t2 = time.time()
             again = guider.sample(noise, latent, comfy.samplers.ksampler("euler"), sigmas, seed=a.seed,
                                   disable_pbar=True)
             again.float().cpu()
             sample_s_runs.append(round(time.time() - t2, 3))
+        if poller:
+            stop.set()
+            poller.join()
         final_model = mp.model.process_latent_in(final_comfy.clone()).float().cpu()
 
         x_init = steps_x["x_step0"].clone()
@@ -256,6 +277,11 @@ def main():
         "sample_s": round(sample_s, 3),
         "sample_s_runs": sample_s_runs,
     }
+    if measure_mps:
+        # Peaks over the timed runs, polled every 10 ms: MTLDevice allocations of PyTorch's MPS
+        # allocator (cached blocks included) and the bytes held by live tensors.
+        meta["mps_peak_driver_allocated_bytes"] = mps_peak["driver"]
+        meta["mps_peak_current_allocated_bytes"] = mps_peak["current"]
     with open(os.path.join(out_dir, "ref_meta.json"), "w") as f:
         json.dump(meta, f, indent=2)
     print(json.dumps(meta, indent=2))

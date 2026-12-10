@@ -1,4 +1,4 @@
-"""Warm 4-step sampling latency: dinkster-runtime on Metal against ComfyUI on PyTorch MPS.
+"""Warm 4-step sampling latency and peak memory: dinkster-runtime on Metal against ComfyUI on PyTorch MPS.
 
 For each family, comfy_ref.py runs ComfyUI on MPS at its default dtype (--precision native), captures
 that run and times --repeat more warm samples; e2e_replay.py then sends the same captured input to
@@ -7,7 +7,7 @@ sampler (CFG included): no model load, text encoding or VAE decode. Run it on an
 each tool holds ~/gpu-claims/gpu0.lock for its run. DK_COMFYUI and DK_MODELS are read by comfy_ref.py.
 
 Writes a JSON receipt (default benches/results/metal/latency_vs_mps.json) with every warm time and
-the median ratio dinkster / MPS per family.
+the median ratio dinkster / MPS per family, plus each side's peak device memory while sampling.
 """
 import argparse
 import datetime
@@ -49,7 +49,7 @@ def main():
              "--precision", "native", "--repeat", str(a.repeat), "--out-dir", mps_dir],
             os.path.join(a.work_dir, f"{fam}_mps.log"))
         run([sys.executable, os.path.join(HERE, "e2e_replay.py"), "--ref-dir", mps_dir, "--out-dir", dk_dir,
-             "--repeat", str(a.repeat)],
+             "--repeat", str(a.repeat), "--memory"],
             os.path.join(a.work_dir, f"{fam}_dk.log"))
         meta = json.load(open(os.path.join(mps_dir, "ref_meta.json")))
         dk = json.load(open(sorted(glob.glob(os.path.join(dk_dir, "dk_metrics_*.json")))[-1]))
@@ -64,8 +64,14 @@ def main():
             "mps_median_ms": statistics.median(mps_ms),
             "metal_median_ms": statistics.median(dk_ms),
             "metal_over_mps": round(statistics.median(dk_ms) / statistics.median(mps_ms), 3),
+            "mps_peak_driver_allocated_gib": round(meta["mps_peak_driver_allocated_bytes"] / 2**30, 2),
+            "mps_peak_tensor_gib": round(meta["mps_peak_current_allocated_bytes"] / 2**30, 2),
+            "metal_peak_allocated_gib": round(dk["memory"]["peak_allocated_bytes"] / 2**30, 2),
+            "metal_over_mps_peak": round(dk["memory"]["peak_allocated_bytes"]
+                                         / meta["mps_peak_driver_allocated_bytes"], 3),
         }
-        print(fam, families[fam]["metal_median_ms"], families[fam]["mps_median_ms"], families[fam]["metal_over_mps"])
+        print(fam, families[fam]["metal_median_ms"], families[fam]["mps_median_ms"], families[fam]["metal_over_mps"],
+              families[fam]["metal_peak_allocated_gib"], families[fam]["mps_peak_driver_allocated_gib"])
 
     sh = lambda *c: subprocess.run(c, capture_output=True, text=True, cwd=REPO).stdout.strip()
     receipt = {
@@ -77,7 +83,11 @@ def main():
         "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
         "method": ("4-step Euler sampling of the same captured input (seed 42 start latent, conditioning and sigmas) "
                    "after one untimed run on each side; ComfyUI on PyTorch MPS at its default dtype, dinkster-runtime "
-                   "on Metal in BF16. Times cover the sampler only."),
+                   "on Metal in BF16. Times cover the sampler only. Peak memory: for MPS, the largest "
+                   "torch.mps.driver_allocated_memory() (allocator blocks, cached ones included) and "
+                   "current_allocated_memory() (live tensors) polled every 10 ms during the timed runs, with "
+                   "only the diffusion model loaded; for Metal, the daemon's peak HAL allocation, whose "
+                   "process serves only these diffusion requests."),
         "command": f"python benches/metal/latency_vs_mps.py --work-dir <dir> --repeat {a.repeat}",
         "families": families,
     }
