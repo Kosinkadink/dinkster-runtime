@@ -41,7 +41,8 @@ Because unported 3rd-party custom nodes still execute in Python/PyTorch (in-proc
    - Before running an untracked 3rd-party Python custom node (which may call `model.cuda()`, `onnxruntime-gpu`, or allocate large NumPy/CPU buffers without pre-declaring size):
      - Call `dk_reclaim_for_external(backend, reserve_vram_bytes, reserve_ram_bytes)` from `python/dinkster_runtime/patcher.py` / worker host.
      - Rust parks idle `ParkableStage` engines and temporarily lowers active `BlockStreamer` `vram_budget_bytes` via `dk_cuda_set_budget_bytes` (so concurrent Rust workflows smoothly stream fewer resident blocks instead of colliding with the Python node), then restores the budget when the Python node finishes.
-   - Standardize Python worker allocator defaults: set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` and configure `onnxruntime` CUDA EP options with `arena_extend_strategy = kSameAsRequested` so 3rd-party ONNX nodes don't greedily pre-grab all free VRAM.
+   - Standardize Python worker allocator defaults: keep `comfy-aimdo` disabled (`--aimdo-arm off`) whenever `dinkster-runtime` governs the GPU so two VMM managers never fight over WDDM headroom, hook `dinkster_inference.model_management.free_memory()` into `dk_reclaim_for_external`, set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, and configure `onnxruntime` CUDA EP options with `arena_extend_strategy = kSameAsRequested`.
+   - Use zero-copy DLPack / device IPC (`dk_ipc_alloc_exportable`) or POSIX/Win32 shared-memory `WireTensor` frames (avoiding 3+ GB `FP32` video-frame copies) when handing tensors between `dinkster-runtime` and `dinkster-inference` fallback nodes, and isolate concurrent `dinkster-inference` Python fallback runs per worker process so ComfyUI global state / monkey-patches never race multi-workflow Rust execution.
 
 ### A.3 Evictable Disk-Backed Host-RAM Cache (`BlockStreamer` Zero-Swap System-RAM Floor)
 1. **Hard System-RAM Safety Floor**:
@@ -105,3 +106,17 @@ All work in Track B lives inside `crates/dinkster-hal/cuda/`, `crates/dinkster-k
    - Cache the ~40 MB `CUDA\v13.0\lib\x64` import-lib directory (`cudart_static.lib`, `cuda.lib`, `cublas.lib`, `cublasLt.lib`) alongside `.cuda-obj-cache/windows-x64`. When `.cuda-obj-cache/windows-x64` hits exact key (`steps.win-cuda-cache.outputs.cache-matched-key == cache-primary-key`), skip downloading/running `cuda_13.0.0_windows_network.exe` completely -- cutting warm Windows PR builds from `~11m 50s` down to **`~4m`**.
 2. **Conditional 4-Way Windows `.obj` Sharding on Cold Cache Misses**:
    - Run a 4-way weight-balanced Windows compile matrix (`Shard 0`: `sage3_nvfp4`, `Shard 1`: `ck_cutlass_int8`, `Shard 2`: `ck_sage_launcher`, `Shard 3`: `fa2_fwd_hdim128` + `ck_int8_linear`, plus 7 fast TUs each) **only** when the primary Windows CUDA object cache key misses (`0` extra jobs on warm PRs -> `6` jobs total; `9` peak concurrent jobs on cold rebuilds -> **`~28m` cold wall time instead of `85m`**).
+
+---
+
+## 4. Track D  --  Zero-Overhead Declarative Block-Graph Builder (Custom Models in Node Packs Without Compiling Rust)
+
+Allows internal and 3rd-party Python node packs to define brand-new transformer / conv / autoencoder architectures in ~100 lines of Python and execute them natively on `dinkster-runtime` across **all 6 backends (`CUDA`, `ROCm`, `XPU`, `Metal`, `Vulkan`, `CPU`)** at ~99-100% of hand-written Rust speed:
+
+1. **Coarse Macro-Op IR (`crates/dinkster-nn/src/block_graph.rs`)**:
+   - Python sends a declarative JSON / binary topology spec **once at load time** (`dk_block_graph_compile` over `dinkster-ffi` or `DKSV`), mapping `.safetensors` / `.gguf` key patterns onto `dinkster-nn` macro-ops (`LinearExec` with automatic `BF16`/`FP8`/`MXFP8`/`NVFP4`/`GGUF`/`INT8` + runtime `AdapterHook` LoRA sites, `FusedQkvRmsRope` with parameterized N-D RoPE axis splits, `Attention` routed through `AttentionPrecisionPolicy`, `AdaLnModulate`, `GatedResidual`, `RmsNorm`/`LayerNorm`/`GroupNorm`, `CausalConv3d`/`Conv2d`, `PatchifyNd`/`UnpatchifyNd`).
+2. **Static Liveness Buffer Packing (`ExactFootprint` + `CUgraph` Safety)**:
+   - Run an interval-coloring liveness pass at graph-compile time in Rust to pack all intermediate activations into fixed, non-overlapping byte offsets inside **one** `VmmAllocation` scratch arena -- matching hand-written Rust activation VRAM and guaranteeing fixed device pointers so step 0 captures cleanly into `CUgraph` / `hipGraph` / Level Zero command lists / `VkCommandBuffer` / `DkMtlGraph` (zero per-step interpreter overhead; graceful fallback to eager `KernelVtable` dispatch only for data-dependent dynamic-shape subgraphs).
+3. **Single-Pass Fused Pointwise Expression Kernel ("Glue" Math Without Bandwidth Penalty)**:
+   - Add one universal register-machine pointwise kernel (`dk_fused_pointwise_bytecode`, taking a compact <=64-byte op array in constant/param memory: `Load`, `Affine`, `Mul`, `Div`, `Tanh`, `SiLU`, `GELU`, `SoftCap`, `Clamp`, `AddResidual`, `CastStore`) implemented once in CUDA, HIP, OpenCL (`xpu`), Metal, Vulkan SPIR-V, and SIMD CPU so novel paper-specific gating/modulation formulas fuse into **1 VRAM roundtrip** without custom shader/CUDA code.
+
