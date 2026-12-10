@@ -78,6 +78,18 @@ fn unary_activations_bf16_f16_f32() {
         let want: Vec<f32> = x.iter().map(|&v| rb(host(v))).collect();
         assert_close(name, &out.read_bf16(n), &want, 1e-6, 1e-2);
     }
+    // Pointers off a 16-byte boundary take the element-wise path.
+    let out = gpu.zeros(n * 2);
+    unsafe { kernels::dk_gelu_tanh_bf16(dx.at(2), out.at(2), (n - 1) as i64, gpu.stream()) };
+    gpu.sync();
+    let want: Vec<f32> = x[1..].iter().map(|&v| rb(gelu_tanh(v))).collect();
+    assert_close(
+        "gelu_tanh_bf16 unaligned",
+        &out.read_bf16(n)[1..],
+        &want,
+        1e-6,
+        1e-2,
+    );
 
     let xh = rng.vec_f16(n, 6.0);
     let dxh = gpu.u16s(&f16s(&xh));

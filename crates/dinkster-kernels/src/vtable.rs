@@ -2679,8 +2679,8 @@ mod rocm_ffi {
         fn dk_rocm_k_dk_h3_unpack_neg_audio_from_f32(src_f32: *const f32, dst: *mut c_void, aud_t: i32, out_dtype_code: i32, stream: *mut c_void);
         fn dk_rocm_k_dk_silu_f32(x: *const f32, y: *mut f32, n: i64, stream: *mut c_void);
         fn dk_rocm_k_dk_silu_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
-        fn dk_rocm_k_dk_gelu_tanh_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
-        fn dk_rocm_k_dk_gelu_tanh_f16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
+        fn dk_rocm_k_gelu_tanh_vec_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
+        fn dk_rocm_k_gelu_tanh_vec_f16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void);
         fn dk_rocm_k_dk_scale_shift_segmented_bf16(x: *const c_void, shift_table: *const f32, scale_table: *const f32, seg_ids: *const i32, out: *mut c_void, rows: i64, dim: i64, stream: *mut c_void);
         fn dk_rocm_k_dk_apply_head_sigmoid_gate_bf16(out: *mut c_void, gate_logits: *const c_void, rows: i64, heads: i32, head_dim: i32, stream: *mut c_void);
         fn dk_rocm_k_dk_rope_per_head_bf16(x: *mut c_void, cos_table: *const f32, sin_table: *const f32, rows: i64, heads: i32, head_dim: i32, split_pe: i32, stream: *mut c_void);
@@ -2872,10 +2872,10 @@ mod rocm_ffi {
     unsafe fn w_dk_silu_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void) { dk_rocm_k_dk_silu_bf16(x, y, n, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    unsafe fn w_dk_gelu_tanh_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void) { dk_rocm_k_dk_gelu_tanh_bf16(x, y, n, stream) }
+    unsafe fn w_dk_gelu_tanh_bf16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void) { dk_rocm_k_gelu_tanh_vec_bf16(x, y, n, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    unsafe fn w_dk_gelu_tanh_f16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void) { dk_rocm_k_dk_gelu_tanh_f16(x, y, n, stream) }
+    unsafe fn w_dk_gelu_tanh_f16(x: *const c_void, y: *mut c_void, n: i64, stream: *mut c_void) { dk_rocm_k_gelu_tanh_vec_f16(x, y, n, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
     unsafe fn w_dk_scale_shift_segmented_bf16(x: *const c_void, shift_table: *const f32, scale_table: *const f32, seg_ids: *const i32, out: *mut c_void, rows: i64, dim: i64, stream: *mut c_void) { dk_rocm_k_dk_scale_shift_segmented_bf16(x, shift_table, scale_table, seg_ids, out, rows, dim, stream) }

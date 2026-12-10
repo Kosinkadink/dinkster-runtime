@@ -531,7 +531,11 @@ fn fa2_fwd_bf16_values_beyond_fp16_range() {
     assert!(got.iter().all(|x| x.is_finite()));
     let peak = want.iter().fold(0.0f32, |a, x| a.max(x.abs()));
     assert_close("fa2_fwd wide V", &got, &want, 1e-3 * peak, 1e-2);
-    assert!(cosine(&got, &want) > 0.99999, "cosine {}", cosine(&got, &want));
+    assert!(
+        cosine(&got, &want) > 0.99999,
+        "cosine {}",
+        cosine(&got, &want)
+    );
 }
 
 /// Reads the [B, Sq, Hq, D] output through view `o` and checks it against the host reference
