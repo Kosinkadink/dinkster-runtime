@@ -170,8 +170,8 @@ The result that counts for a backend is how it compares with PyTorch on the same
 2. **Dead / OOM-Killed Process Detection & Cleanup**:
    - Every slot records `(pid, proc_start_id)` on claim.
    - Normal shutdown clears the slot via `Drop` / `atexit`.
-   - Whenever any process sums the ledger under memory pressure (or when a slot's cached liveness check is `> 250 ms` old), it verifies each non-zero `pid != self_pid`:
-     - Linux: open `/proc/<pid>/stat` and verify field 22 (`starttime`) matches `slot.proc_start_id`.
+   - Whenever any process sums the ledger under memory pressure (or when the last liveness scan is `> 50 ms` old; a scan measured about `15 us` per live peer on Linux, and at `250 ms` a polling reader could see a dead worker's bytes for the whole `<= 250 ms` gate bar), it verifies each non-zero `pid != self_pid`:
+     - Linux: open `/proc/<pid>/stat` and verify field 22 (`starttime`) matches `slot.proc_start_id` and field 3 (`state`) is not `Z` or `X`, because a killed worker stays in `/proc` as a zombie with its start time unchanged until its parent reaps it.
      - Windows: `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)` + verify `GetExitCodeProcess == STILL_ACTIVE` and `GetProcessTimes` `CreationTime == slot.proc_start_id`.
      - macOS: `kill(pid, 0) == 0` + `sysctl` `KERN_PROC_PID` `p_starttime == slot.proc_start_id`.
    - If the process no longer exists or the OS recycled the PID (`proc_start_id` mismatch), the scanner zeroes all counters in that slot and releases `pid = 0`, immediately dropping all orphaned bytes from `SIGKILL` / OOM-killer crashes.
