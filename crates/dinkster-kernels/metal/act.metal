@@ -305,6 +305,30 @@ kernel void dk_geglu_bf16(device const ushort* proj [[buffer(0)]],
     }
 }
 
+// The same over 8-element chunks: dim % 8 == 0, both pointers 16-byte aligned and fewer than 2^32
+// input chunks, so each chunk sits in one row and indexes with 32-bit arithmetic.
+kernel void dk_geglu_bf16_v8(device const uint4* proj [[buffer(0)]],
+                             device uint4* out [[buffer(1)]],
+                             constant ActGegluParams& p [[buffer(2)]],
+                             uint gid [[thread_position_in_grid]],
+                             uint gsz [[threads_per_grid]]) {
+    const uint chunks = uint(p.total / 8ul);
+    const uint dim8 = uint(p.dim) / 8u;
+    for (uint i = gid; i < chunks; i += gsz) {
+        const uint r = i / dim8;
+        const uint c = i - r * dim8;
+        const uint4 xv = proj[r * 2u * dim8 + c];
+        const uint4 gv = proj[r * 2u * dim8 + dim8 + c];
+        uint4 o;
+        for (uint j = 0; j < 4; ++j) {
+            const float lo = as_type<float>(xv[j] << 16) * act_gelu_exact(as_type<float>(gv[j] << 16));
+            const float hi = as_type<float>(xv[j] & 0xffff0000u) * act_gelu_exact(as_type<float>(gv[j] & 0xffff0000u));
+            o[j] = uint(f_to_bf16(lo)) | (uint(f_to_bf16(hi)) << 16);
+        }
+        out[i] = o;
+    }
+}
+
 // out[r, c] = act(x[r, c]) * x[r, dim + c]; act_mode 0 = tanh GELU, 1 = exact GELU, otherwise ReLU.
 kernel void dk_geglu_split_bf16(device const ushort* wi [[buffer(0)]],
                                 device ushort* out [[buffer(1)]],
@@ -357,6 +381,47 @@ kernel void dk_bias_add_residual_bf16(device ushort* y [[buffer(0)]],
     }
 }
 
+// The same over 8-element chunks: cols % 8 == 0, every pointer 16-byte aligned and fewer than
+// 2^32 chunks, so a chunk never crosses a row and its column needs only 32-bit arithmetic.
+kernel void dk_bias_add_residual_bf16_v8(device uint4* y [[buffer(0)]],
+                                         device const float4* bias [[buffer(1)]],
+                                         device const uint4* resid [[buffer(2)]],
+                                         constant ActBiasResidParams& p [[buffer(3)]],
+                                         uint gid [[thread_position_in_grid]],
+                                         uint gsz [[threads_per_grid]]) {
+    const uint chunks = uint(p.total / 8ul);
+    const uint col_chunks = uint(p.cols) / 8u;
+    for (uint i = gid; i < chunks; i += gsz) {
+        const uint4 yv = y[i];
+        float v[8];
+        for (uint j = 0; j < 4; ++j) {
+            v[2 * j] = as_type<float>(yv[j] << 16);
+            v[2 * j + 1] = as_type<float>(yv[j] & 0xffff0000u);
+        }
+        if (p.has_bias) {
+            const uint c = (i % col_chunks) * 2u;
+            const float4 b0 = bias[c];
+            const float4 b1 = bias[c + 1u];
+            for (uint j = 0; j < 4; ++j) {
+                v[j] += b0[j];
+                v[4 + j] += b1[j];
+            }
+        }
+        if (p.has_resid) {
+            const uint4 rv = resid[i];
+            for (uint j = 0; j < 4; ++j) {
+                v[2 * j] = fma(p.resid_scale, as_type<float>(rv[j] << 16), v[2 * j]);
+                v[2 * j + 1] = fma(p.resid_scale, as_type<float>(rv[j] & 0xffff0000u), v[2 * j + 1]);
+            }
+        }
+        uint4 o;
+        for (uint j = 0; j < 4; ++j) {
+            o[j] = uint(f_to_bf16(v[2 * j])) | (uint(f_to_bf16(v[2 * j + 1])) << 16);
+        }
+        y[i] = o;
+    }
+}
+
 struct ActFluxMlpParams {
     long src_row_stride;
     long dst_row_stride;
@@ -386,6 +451,43 @@ kernel void dk_flux_mlp_act_strided_bf16(device const ushort* src [[buffer(0)]],
             y = gelu_tanh_f(x1);
         }
         dst[r * p.dst_row_stride + c] = f_to_bf16(y);
+    }
+}
+
+// The same activation 8 columns at a time when hidden, both row strides and both pointers are
+// multiples of 8 elements; the host keeps total / 8 below 2^32 so rows split in 32 bits.
+kernel void dk_flux_mlp_act_strided_bf16_v8(device const ushort* src [[buffer(0)]],
+                                            device ushort* dst [[buffer(1)]],
+                                            constant ActFluxMlpParams& p [[buffer(2)]],
+                                            uint gid [[thread_position_in_grid]],
+                                            uint gsz [[threads_per_grid]]) {
+    const uint hv = uint(p.hidden) >> 3;
+    const uint nv = uint(p.total >> 3);
+    for (uint i = gid; i < nv; i += gsz) {
+        const uint r = i / hv;
+        const uint c = (i - r * hv) * 8u;
+        device const ushort* row = src + long(r) * p.src_row_stride + c;
+        const uint4 a = *(device const uint4*)row;
+        const uint4 g = p.act_type == 1 || p.act_type == 2 ? *(device const uint4*)(row + p.hidden) : uint4(0);
+        uint4 o;
+        for (int j = 0; j < 4; ++j) {
+            uint packed = 0;
+            for (int h = 0; h < 2; ++h) {
+                const float x1 = bf16_to_f(ushort(a[j] >> (16 * h)));
+                const float x2 = bf16_to_f(ushort(g[j] >> (16 * h)));
+                float y;
+                if (p.act_type == 1) {
+                    y = silu_f(x1) * x2;
+                } else if (p.act_type == 2) {
+                    y = silu_f(x2) * x1;
+                } else {
+                    y = gelu_tanh_f(x1);
+                }
+                packed |= uint(f_to_bf16(y)) << (16 * h);
+            }
+            o[j] = packed;
+        }
+        *(device uint4*)(dst + long(r) * p.dst_row_stride + c) = o;
     }
 }
 

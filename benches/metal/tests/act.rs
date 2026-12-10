@@ -5,7 +5,7 @@ use dinkster_metal_parity::*;
 use std::ffi::c_void;
 use std::ptr::null;
 
-type UnaryLaunch = unsafe extern "C" fn(*const c_void, *mut c_void, i64, *mut c_void);
+type UnaryLaunch = unsafe fn(*const c_void, *mut c_void, i64, *mut c_void);
 
 fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
@@ -213,20 +213,33 @@ fn gated_activations_swiglu_geglu_flux_mlp() {
         );
     }
 
-    // GEGLU: x * gelu_exact(gate) with the gate in the second half.
+    // GEGLU: x * gelu_exact(gate) with the gate in the second half. 40 columns take the
+    // 8-element chunks, 43 (kept for the split variant below) the element-wise kernel.
+    for (rows, dim) in [(7usize, 40usize), (5, 43)] {
+        let p = rng.vec_bf16(rows * 2 * dim, 4.0);
+        let dp = gpu.u16s(&bf16s(&p));
+        let out = gpu.zeros(rows * dim * 2);
+        unsafe {
+            kernels::dk_geglu_bf16(dp.ptr(), out.ptr(), rows as i64, dim as i32, gpu.stream())
+        };
+        gpu.sync();
+        let want: Vec<f32> = (0..rows * dim)
+            .map(|i| {
+                let (r, c) = (i / dim, i % dim);
+                rb(p[r * 2 * dim + c] * gelu_exact(p[r * 2 * dim + dim + c]))
+            })
+            .collect();
+        assert_close(
+            &format!("geglu_bf16 dim={dim}"),
+            &out.read_bf16(rows * dim),
+            &want,
+            1e-6,
+            1e-2,
+        );
+    }
     let (rows, dim) = (5usize, 43usize);
     let p = rng.vec_bf16(rows * 2 * dim, 4.0);
     let dp = gpu.u16s(&bf16s(&p));
-    let out = gpu.zeros(rows * dim * 2);
-    unsafe { kernels::dk_geglu_bf16(dp.ptr(), out.ptr(), rows as i64, dim as i32, gpu.stream()) };
-    gpu.sync();
-    let want: Vec<f32> = (0..rows * dim)
-        .map(|i| {
-            let (r, c) = (i / dim, i % dim);
-            rb(p[r * 2 * dim + c] * gelu_exact(p[r * 2 * dim + dim + c]))
-        })
-        .collect();
-    assert_close("geglu_bf16", &out.read_bf16(rows * dim), &want, 1e-6, 1e-2);
 
     // Split GEGLU: act(first half) * second half.
     for mode in [0, 1, 2, 5] {
@@ -262,9 +275,12 @@ fn gated_activations_swiglu_geglu_flux_mlp() {
         );
     }
 
-    // Flux MLP activation between row-strided buffers; the destination starts 3 elements into
-    // its allocation and everything outside the written columns keeps its sentinel.
-    let (rows, hidden, s_stride, d_stride, d_off) = (6usize, 21usize, 47usize, 29usize, 3usize);
+    // Flux MLP activation between row-strided buffers; the destination starts d_off elements into
+    // its allocation and everything outside the written columns keeps its sentinel. The second
+    // shape is 8-element aligned throughout and takes the vector kernel.
+    for &(rows, hidden, s_stride, d_stride, d_off) in
+        &[(6usize, 21usize, 47usize, 29usize, 3usize), (6, 24, 56, 32, 8)]
+    {
     let src = rng.vec_bf16(rows * s_stride, 4.0);
     let ds = gpu.u16s(&bf16s(&src));
     let d_len = d_off + rows * d_stride;
@@ -297,12 +313,13 @@ fn gated_activations_swiglu_geglu_flux_mlp() {
             }
         }
         assert_close(
-            &format!("flux_mlp_act_strided act {act}"),
+            &format!("flux_mlp_act_strided hidden {hidden} act {act}"),
             &dst.read_bf16(d_len),
             &want,
             1e-6,
             1e-2,
         );
+    }
     }
 }
 
@@ -434,49 +451,52 @@ fn residual_adds_and_gated_residuals() {
         2e-3,
     );
 
-    // Bias and residual are each optional.
-    let (rows, cols, rs) = (9usize, 45usize, 0.7f32);
-    let y = rng.vec_bf16(rows * cols, 3.0);
-    let bias = rng.vec(cols, 2.0);
-    let resid = rng.vec_bf16(rows * cols, 3.0);
-    let (dbias, dres) = (gpu.f32s(&bias), gpu.u16s(&bf16s(&resid)));
-    for (use_bias, use_res) in [(false, false), (true, false), (false, true), (true, true)] {
-        let dy = gpu.u16s(&bf16s(&y));
-        unsafe {
-            kernels::dk_bias_add_residual_bf16(
-                dy.ptr(),
-                if use_bias {
-                    dbias.ptr() as *const f32
-                } else {
-                    null()
-                },
-                if use_res { dres.ptr() } else { null() },
-                rows as i64,
-                cols as i32,
-                rs,
-                gpu.stream(),
-            )
-        };
-        gpu.sync();
-        let want: Vec<f32> = (0..rows * cols)
-            .map(|i| {
-                let mut v = y[i];
-                if use_bias {
-                    v += bias[i % cols];
-                }
-                if use_res {
-                    v = rs.mul_add(resid[i], v);
-                }
-                rb(v)
-            })
-            .collect();
-        assert_close(
-            &format!("bias_add_residual bias={use_bias} resid={use_res}"),
-            &dy.read_bf16(rows * cols),
-            &want,
-            1e-6,
-            1e-2,
-        );
+    // Bias and residual are each optional. 45 columns take the element-wise kernel, 40 the
+    // 8-element chunks (5 chunks per row, so chunk columns wrap mid-vector of bias float4s).
+    for (rows, cols) in [(9usize, 45usize), (11, 40)] {
+        let rs = 0.7f32;
+        let y = rng.vec_bf16(rows * cols, 3.0);
+        let bias = rng.vec(cols, 2.0);
+        let resid = rng.vec_bf16(rows * cols, 3.0);
+        let (dbias, dres) = (gpu.f32s(&bias), gpu.u16s(&bf16s(&resid)));
+        for (use_bias, use_res) in [(false, false), (true, false), (false, true), (true, true)] {
+            let dy = gpu.u16s(&bf16s(&y));
+            unsafe {
+                kernels::dk_bias_add_residual_bf16(
+                    dy.ptr(),
+                    if use_bias {
+                        dbias.ptr() as *const f32
+                    } else {
+                        null()
+                    },
+                    if use_res { dres.ptr() } else { null() },
+                    rows as i64,
+                    cols as i32,
+                    rs,
+                    gpu.stream(),
+                )
+            };
+            gpu.sync();
+            let want: Vec<f32> = (0..rows * cols)
+                .map(|i| {
+                    let mut v = y[i];
+                    if use_bias {
+                        v += bias[i % cols];
+                    }
+                    if use_res {
+                        v = rs.mul_add(resid[i], v);
+                    }
+                    rb(v)
+                })
+                .collect();
+            assert_close(
+                &format!("bias_add_residual cols={cols} bias={use_bias} resid={use_res}"),
+                &dy.read_bf16(rows * cols),
+                &want,
+                1e-6,
+                1e-2,
+            );
+        }
     }
 }
 

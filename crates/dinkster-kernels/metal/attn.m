@@ -45,14 +45,14 @@ bool dk_fa2_fwd(const void* q, int64_t q_stride_b, int64_t q_stride_s, int64_t q
                 int64_t v_stride_s, int64_t v_stride_h, void* out, int64_t o_stride_b, int64_t o_stride_s,
                 int64_t o_stride_h, int b, int sq, int skv, int hq, int hkv, int head_dim, int is_bf16, int is_causal,
                 void* stream) {
-    static const int kDims[] = {32, 64, 96, 128, 160, 192, 256};
-    static const char* const kBf16[] = {"dk_flash_attn_bf16_d32",  "dk_flash_attn_bf16_d64",
-                                        "dk_flash_attn_bf16_d96",  "dk_flash_attn_bf16_d128",
-                                        "dk_flash_attn_bf16_d160", "dk_flash_attn_bf16_d192",
-                                        "dk_flash_attn_bf16_d256"};
-    static const char* const kF16[] = {"dk_flash_attn_f16_d32",  "dk_flash_attn_f16_d64",  "dk_flash_attn_f16_d96",
-                                       "dk_flash_attn_f16_d128", "dk_flash_attn_f16_d160", "dk_flash_attn_f16_d192",
-                                       "dk_flash_attn_f16_d256"};
+    // SD1.5's head sizes 40 and 80 have their own kernels so they do not pad to 64 and 96.
+    static const int kDims[] = {32, 40, 64, 80, 96, 128, 160, 192, 256};
+    static const char* const kBf16[] = {"dk_flash_attn_bf16_d32",  "dk_flash_attn_bf16_d40",  "dk_flash_attn_bf16_d64",
+                                        "dk_flash_attn_bf16_d80",  "dk_flash_attn_bf16_d96",  "dk_flash_attn_bf16_d128",
+                                        "dk_flash_attn_bf16_d160", "dk_flash_attn_bf16_d192", "dk_flash_attn_bf16_d256"};
+    static const char* const kF16[] = {"dk_flash_attn_f16_d32",  "dk_flash_attn_f16_d40",  "dk_flash_attn_f16_d64",
+                                       "dk_flash_attn_f16_d80",  "dk_flash_attn_f16_d96",  "dk_flash_attn_f16_d128",
+                                       "dk_flash_attn_f16_d160", "dk_flash_attn_f16_d192", "dk_flash_attn_f16_d256"};
     if (head_dim <= 0 || head_dim > 256 || b <= 0 || sq <= 0 || skv <= 0 || hq <= 0 || hkv <= 0 || hq % hkv != 0) {
         return false;
     }
@@ -69,9 +69,11 @@ bool dk_fa2_fwd(const void* q, int64_t q_stride_b, int64_t q_stride_s, int64_t q
                            sq,         skv,        hq,         hkv,        head_dim,   is_causal != 0,
                            vec8,       (1.0f / sqrtf((float)head_dim)) * 1.4426950408889634f};
     const void* ptrs[4] = {q, k, v, out};
+    // Matches the kernels in attn.metal: native BF16 at head dim 128 covers 64 query rows.
+    const int rows = (is_bf16 != 0 && kDims[slot] == 128 && dk_k_native_bf16(stream)) ? 64 : 32;
     dk_k_launch(is_bf16 != 0 ? kBf16[slot] : kF16[slot], stream, ptrs, 4, &p, sizeof(p),
-                MTLSizeMake((NSUInteger)((sq + 31) / 32), (NSUInteger)b * (NSUInteger)hq, 1), MTLSizeMake(128, 1, 1),
-                0);
+                MTLSizeMake((NSUInteger)((sq + rows - 1) / rows), (NSUInteger)b * (NSUInteger)hq, 1),
+                MTLSizeMake((NSUInteger)rows * 4, 1, 1), 0);
     return true;
 }
 

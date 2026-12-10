@@ -5,6 +5,130 @@
  "dinkster_runtime_commit": "bb7ab0c533917d61f9eaca90317aa8213d3e5679 for Metal; the CUDA build is 1b3503e, which differs only in Metal kernels and benches/metal. Metal outputs at c70d82a and bb7ab0c are bit-identical (max_abs_diff 0 on all five 4-step latents)",
  "comfyui_reference": "Comfy-Org/ComfyUI 40a0d32dbfa7ff33b681854dd58e11591a93f401 on CPU with the model, text encoders and VAE in FP32",
  "method": "Each family's ComfyUI run is captured once (start latent, first-step conditioning, sigmas and every step's denoised latent). benches/metal/e2e_replay.py sends that exact input to dinkster-cli serve as one diffusion_sample request on each backend, so Metal, CUDA and ComfyUI see identical inputs. first_step_model_output scores one model evaluation (predicted noise or velocity, with --first-step); four_step_final_latent scores the whole 4-step Euler trajectory.",
+ "single_step_gate": {
+  "rulings": [
+   "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7588907549",
+   "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7589041753",
+   "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7589839984"
+  ],
+  "dinkster_runtime_commit": "7265fbd7d3c43859215fa702c2debac235ea24bd",
+  "method": "benches/metal/e2e_replay.py --first-step on each family's captured ComfyUI input; quantized and sparse modes add --attention-policy <policy>, scored against FP32 ComfyUI or, for sparse attention, against Metal's exact-attention first step (--compare-to). The gate value is the model output cosine; the one-step latent cosine is information.",
+  "tiers": {
+   "exact_bf16_fp16_vs_fp32": 0.9995,
+   "dense_quantized_fp8_mxfp8_int8_vs_fp32": 0.995,
+   "four_bit_nvfp4_gguf_q4_vs_fp32": 0.99,
+   "sparse_attention_vs_exact_attention": 0.985,
+   "cuda_relative_exception": "when CUDA misses a tier bound for a family, the backend passes at or above CUDA's single-step value minus 0.0005 on the same inputs"
+  },
+  "families": [
+   {
+    "mode": "sd15 exact BF16",
+    "scored_against": "comfyui_fp32",
+    "bound": 0.9995,
+    "model_output_cosine": 0.99986,
+    "one_step_latent_cosine": 0.9244,
+    "result": "pass"
+   },
+   {
+    "mode": "sdxl exact BF16",
+    "scored_against": "comfyui_fp32",
+    "bound": 0.9995,
+    "model_output_cosine": 0.99986,
+    "one_step_latent_cosine": 0.96418,
+    "result": "pass"
+   },
+   {
+    "mode": "zimage exact BF16",
+    "scored_against": "comfyui_fp32",
+    "bound": 0.9995,
+    "model_output_cosine": 0.99977,
+    "one_step_latent_cosine": 0.99924,
+    "result": "pass"
+   },
+   {
+    "mode": "flux FP8 weights",
+    "scored_against": "comfyui_fp32",
+    "bound": 0.995,
+    "model_output_cosine": 0.99987,
+    "one_step_latent_cosine": 0.99978,
+    "result": "pass"
+   },
+   {
+    "mode": "wan exact BF16",
+    "scored_against": "comfyui_fp32",
+    "bound": 0.9995,
+    "model_output_cosine": 0.99852,
+    "one_step_latent_cosine": 0.99583,
+    "cuda": {
+     "model_output_cosine": 0.99852,
+     "one_step_latent_cosine": 0.99584,
+     "floor": 0.99802
+    },
+    "result": "pass under the CUDA-relative exception (CUDA misses 0.9995)"
+   },
+   {
+    "mode": "wan ck_int8",
+    "scored_against": "comfyui_fp32",
+    "bound": 0.995,
+    "model_output_cosine": 0.9984,
+    "one_step_latent_cosine": 0.99556,
+    "result": "pass"
+   },
+   {
+    "mode": "flux ck_int8",
+    "scored_against": "comfyui_fp32",
+    "bound": 0.995,
+    "model_output_cosine": 0.99985,
+    "one_step_latent_cosine": 0.99974,
+    "result": "pass"
+   },
+   {
+    "mode": "zimage ck_int8",
+    "scored_against": "comfyui_fp32",
+    "bound": 0.995,
+    "model_output_cosine": 0.99687,
+    "one_step_latent_cosine": 0.98985,
+    "result": "pass"
+   },
+   {
+    "mode": "wan spark_top25",
+    "scored_against": "metal_exact_attention",
+    "bound": 0.985,
+    "model_output_cosine": 0.99316,
+    "one_step_latent_cosine": 0.98056,
+    "result": "pass"
+   },
+   {
+    "mode": "flux spark_top25",
+    "scored_against": "metal_exact_attention",
+    "bound": 0.985,
+    "model_output_cosine": 0.99541,
+    "one_step_latent_cosine": 0.99213,
+    "result": "pass"
+   },
+   {
+    "mode": "zimage spark_top25",
+    "scored_against": "metal_exact_attention",
+    "bound": 0.985,
+    "model_output_cosine": 0.97393,
+    "one_step_latent_cosine": 0.91077,
+    "cuda": {
+     "model_output_cosine": 0.9735439,
+     "floor": 0.97304
+    },
+    "result": "pass under the CUDA-relative exception (CUDA 0.97354 misses 0.985; Metal is above CUDA)"
+   }
+  ],
+  "exceptions": [
+   "Wan 2.1 1.3B exact BF16: Metal 0.99852 vs CUDA 0.99852 (first-step model output against FP32 on the same capture; floor 0.99802); CUDA misses 0.9995.",
+   "Z-Image-Turbo spark_top25: Metal 0.97393 vs CUDA 0.97354 (first-step model output against the same backend's exact-attention step; floor 0.97304); CUDA misses 0.985. Spark's synthetic single-op top-25% cosines (0.99535, 0.99676) are diagnostics only."
+  ],
+  "gguf_greedy_tokens": {
+   "Qwen3-4B-Q8_0": "32/32",
+   "Qwen3-4B-Q4_K_M": "32/32"
+  },
+  "nvfp4_w4a8": "no end-to-end checkpoint in this setup; GEMMs and quantizers match host ports of the CUDA kernels bit for bit in benches/metal"
+ },
  "diffusion": {
   "sd15": {
    "model": "SD1.5 (v1-5-pruned-emaonly fp16 checkpoint, BF16 compute)",
@@ -359,6 +483,147 @@
   "tests": 59,
   "command": "RUSTFLAGS='-D warnings' cargo test --manifest-path benches/metal/Cargo.toml",
   "coverage": "every ported Tier 1 entry point against an FP32 host reference written from its CUDA kernel; the suite also passes with the M1/M2 path (no native bfloat) forced"
+ },
+ "unified_memory": {
+  "rule": "#2332 gate 3 for unified memory: one physical DRAM copy of the weights (allocated_bytes <= 1.08x the checkpoint's diffusion weights, 0 B duplicate host mirror) and stable execution below the OS working-set ceiling",
+  "method": "benches/metal/e2e_replay.py --repeat 2 --memory: after the cold run and two warm 4-step runs, the daemon's device telemetry (allocated_bytes counts every Metal buffer: weights, the model's persistent activation workspace and the 64 MiB context), macOS footprint, and vmmap's live malloc bytes next to the freed large blocks macOS keeps resident",
+  "working_set_ceiling_bytes": 115448725504,
+  "families": {
+   "sd15": {
+    "checkpoint_diffusion_weight_bytes": 1719041928,
+    "allocated_bytes": 1925496832,
+    "allocated_over_checkpoint": 1.1201,
+    "model_allocated_bytes": 1858387968,
+    "model_allocated_over_checkpoint": 1.0811,
+    "nonlocal_spill_bytes": 0,
+    "pinned_host_bytes": 0,
+    "malloc_live_bytes": 5011456,
+    "malloc_freed_cached_dirty_bytes": 1825361101,
+    "process_footprint_bytes": 3879406928,
+    "gpu_buffer_dirty_bytes": 1860206592,
+    "warm_4step_exec_ms": [
+     887.4,
+     889.4
+    ]
+   },
+   "sdxl": {
+    "checkpoint_diffusion_weight_bytes": 5134927368,
+    "allocated_bytes": 5552668672,
+    "allocated_over_checkpoint": 1.0814,
+    "model_allocated_bytes": 5485559808,
+    "model_allocated_over_checkpoint": 1.0683,
+    "nonlocal_spill_bytes": 0,
+    "pinned_host_bytes": 0,
+    "malloc_live_bytes": 6608896,
+    "malloc_freed_cached_dirty_bytes": 114294784,
+    "process_footprint_bytes": 5796876824,
+    "gpu_buffer_dirty_bytes": 5488705536,
+    "warm_4step_exec_ms": [
+     5094.6,
+     5174.0
+    ]
+   },
+   "zimage": {
+    "checkpoint_diffusion_weight_bytes": 12309817472,
+    "allocated_bytes": 12567904256,
+    "allocated_over_checkpoint": 1.021,
+    "model_allocated_bytes": 12500795392,
+    "model_allocated_over_checkpoint": 1.0155,
+    "nonlocal_spill_bytes": 0,
+    "pinned_host_bytes": 65536,
+    "malloc_live_bytes": 4294656,
+    "malloc_freed_cached_dirty_bytes": 23697818,
+    "process_footprint_bytes": 12713616768,
+    "gpu_buffer_dirty_bytes": 12502302720,
+    "warm_4step_exec_ms": [
+     4814.7,
+     4950.4
+    ]
+   },
+   "flux": {
+    "checkpoint_diffusion_weight_bytes": 11901408320,
+    "allocated_bytes": 12565921792,
+    "allocated_over_checkpoint": 1.0558,
+    "model_allocated_bytes": 12498812928,
+    "model_allocated_over_checkpoint": 1.0502,
+    "nonlocal_spill_bytes": 0,
+    "pinned_host_bytes": 0,
+    "malloc_live_bytes": 6508544,
+    "malloc_freed_cached_dirty_bytes": 72980890,
+    "process_footprint_bytes": 12765177144,
+    "gpu_buffer_dirty_bytes": 12501794816,
+    "warm_4step_exec_ms": [
+     7454.8,
+     7503.6
+    ]
+   },
+   "wan": {
+    "checkpoint_diffusion_weight_bytes": 2837993600,
+    "allocated_bytes": 3383476224,
+    "allocated_over_checkpoint": 1.1922,
+    "model_allocated_bytes": 3316367360,
+    "model_allocated_over_checkpoint": 1.1686,
+    "nonlocal_spill_bytes": 0,
+    "pinned_host_bytes": 0,
+    "malloc_live_bytes": 4654080,
+    "malloc_freed_cached_dirty_bytes": 95315558,
+    "process_footprint_bytes": 3602893656,
+    "gpu_buffer_dirty_bytes": 3318185984,
+    "warm_4step_exec_ms": [
+     13279.7,
+     14396.3
+    ]
+   }
+  },
+  "notes": [
+   "Every weight lives in one MTLResourceStorageModeShared buffer; the GPU-buffer footprint equals the allocation, nonlocal spill and pinned host bytes are 0, and live malloc is a few MB, so no host mirror of the weights exists.",
+   "SD1.5's checkpoint is FP16: dinkster-safetensors converts each tensor to BF16 in a host buffer while loading and frees it. macOS keeps freed blocks of that size resident in its large-block cache (malloc_freed_cached_dirty_bytes) until memory pressure; it is not live memory and is not a mirror.",
+   "allocated_bytes also counts each model's persistent activation workspace and the 64 MiB context; weights_and_workspace separates them. Per the desk ruling (comfy-vibe-station#2332 comment 7562204892) the 1.08x bound applies to the weights, and the workspace is reported, not bounded.",
+   "SDXL's load briefly holds two weight-sized allocations (process footprint peak 9.9 GB against 5.4 GB after the runs); the extra copy is freed once ConvUNetEngine::from_archive finishes."
+  ],
+  "weights_and_workspace": {
+   "sd15": {
+    "weights_bytes": 1719789600,
+    "weights_over_checkpoint": 1.0004,
+    "activation_workspace_bytes": 138598368,
+    "activation_workspace_over_checkpoint": 0.0806,
+    "context_bytes": 67133024,
+    "context_over_checkpoint": 0.0391
+   },
+   "sdxl": {
+    "weights_bytes": 5137092032,
+    "weights_over_checkpoint": 1.0004,
+    "activation_workspace_bytes": 348467776,
+    "activation_workspace_over_checkpoint": 0.0679,
+    "context_bytes": 67133024,
+    "context_over_checkpoint": 0.0131
+   },
+   "zimage": {
+    "weights_bytes": 12347123744,
+    "weights_over_checkpoint": 1.003,
+    "activation_workspace_bytes": 153671648,
+    "activation_workspace_over_checkpoint": 0.0125,
+    "context_bytes": 67133024,
+    "context_over_checkpoint": 0.0055
+   },
+   "flux": {
+    "weights_bytes": 12048868800,
+    "weights_over_checkpoint": 1.0124,
+    "activation_workspace_bytes": 449944128,
+    "activation_workspace_over_checkpoint": 0.0378,
+    "context_bytes": 67133024,
+    "context_over_checkpoint": 0.0056
+   },
+   "wan": {
+    "weights_bytes": 2965775808,
+    "weights_over_checkpoint": 1.045,
+    "activation_workspace_bytes": 350591552,
+    "activation_workspace_over_checkpoint": 0.1235,
+    "context_bytes": 67133024,
+    "context_over_checkpoint": 0.0237
+   }
+  },
+  "weights_method": "weights = the daemon's model_allocated_vmm_bytes minus the activation workspace. The workspace and the 64 MiB context come from MallocStackLogging=1 on dinkster-cli serve after one replay: malloc_history -allBySize, live dk_vmm_alloc buffers whose caller is a model forward function. Where a loader allocates nothing it frees (SD1.5, Wan), the load-site buffers match the weights figure to within 0.05%."
  },
  "kernel_perf": {
   "gemm_tflops": {

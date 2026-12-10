@@ -162,6 +162,35 @@ kernel void dk_dequant_tile(device const uchar* w [[buffer(0)]],
     }
 }
 
+// FP8 tile for K % 16 == 0 with 16-byte aligned weights, one thread per 16 weights. E4M3 bits
+// shifted into the FP16 layout give the value times 2^-8 exactly (subnormals included), so the
+// result matches `dk_dequant_tile` bit for bit. The host keeps total / 16 below 2^32.
+kernel void dk_dequant_fp8_v16(device const uint4* w [[buffer(0)]],
+                               device const float* scale [[buffer(1)]],
+                               device uint4* out [[buffer(2)]],
+                               constant DequantParams& p [[buffer(3)]],
+                               uint gid [[thread_position_in_grid]],
+                               uint gsz [[threads_per_grid]]) {
+    const uint kv = uint(p.w.k >> 4);
+    const uint n16 = uint(p.total >> 4);
+    for (uint ch = gid; ch < n16; ch += gsz) {
+        const uint r = ch / kv;
+        const ulong row = ulong(p.row_offset) + ulong(r);
+        const float rs = p.w.scale_is_scalar != 0 ? scale[0] : scale[row];
+        const uint4 q = w[row * ulong(kv) + ulong(ch - r * kv)];
+        uint packed[8];
+        for (int j = 0; j < 16; ++j) {
+            const uint b = (q[j >> 2] >> (8 * (j & 3))) & 0xffu;
+            float v = float(as_type<half>(ushort(((b & 0x80u) << 8) | ((b & 0x7fu) << 7)))) * 256.0f;
+            v = (b & 0x7fu) == 0x7fu ? NAN : v;
+            const uint o = p.out_dtype == 1u ? uint(f_to_f16(v * rs)) : uint(f_to_bf16(v * rs));
+            packed[j >> 1] = (j & 1) ? (packed[j >> 1] | (o << 16)) : o;
+        }
+        out[ulong(ch) * 2] = uint4(packed[0], packed[1], packed[2], packed[3]);
+        out[ulong(ch) * 2 + 1] = uint4(packed[4], packed[5], packed[6], packed[7]);
+    }
+}
+
 template <uint T>
 inline void gguf_chunk_store(device const uchar* blk, int outer, device uchar* out, ulong base, uint dt) {
     for (int lane = 0; lane < 32; ++lane) {

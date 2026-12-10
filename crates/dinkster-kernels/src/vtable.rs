@@ -3580,6 +3580,22 @@ mod metal_ffi {
         fn dk_metal_k_dk_prewarm_cudnn_sdpa();
         fn dk_metal_k_dk_prewarm_fa_tma_ws();
         fn dk_metal_k_dk_prewarm_sage3_nvfp4();
+        fn dk_metal_k_launch_cutlass_int8_dequant(a: *const c_void, b: *const c_void, xs: *const c_void, ws: *const c_void, bias: *const c_void, d: *mut c_void, m: i64, n: i64, k: i64, out_dtype_code: i32, stream: *mut c_void) -> bool;
+        fn dk_metal_k_launch_cutlass_int8_dequant_residual(a: *const c_void, b: *const c_void, xs: *const c_void, ws: *const c_void, bias: *const c_void, rscale: *const c_void, resid: *const c_void, d: *mut c_void, m: i64, n: i64, k: i64, out_dtype_code: i32, stream: *mut c_void) -> bool;
+        fn dk_metal_k_dk_w4a8_mma_gemm(a_i8: *const i8, row_scales: *const f32, b_q4: *const u8, s_rel_e4m3: *const u8, s_channel: *const f32, codebook16: *const f32, bias_f32: *const f32, residual: *const c_void, gate_or_scale: *const f32, seg_ids: *const i32, out: *mut c_void, dtype_code: i32, m: i64, n: i64, k: i64, group_size: i32, epilogue_mode: i32, stream: *mut c_void) -> bool;
+        fn dk_metal_k_dk_nvfp4_gemm(a_fp4: *const u8, b_fp4: *const u8, sfa_ue4m3: *const u8, sfb_ue4m3: *const u8, act_scale2: *const f32, w_scale2: *const f32, bias_f32: *const f32, residual: *const c_void, gate_or_scale: *const f32, seg_ids: *const i32, out: *mut c_void, dtype_code: i32, m_real: i64, m_pad: i64, n: i64, k: i64, epilogue_mode: i32, stream: *mut c_void) -> bool;
+        fn dk_metal_k_dk_nvfp4_w4a16_mma_gemm(a: *const c_void, b_fp4: *const u8, sfb: *const u8, w_scale2: *const f32, bias_f32: *const f32, out: *mut c_void, dtype_code: i32, m: i64, n: i64, k: i64, stream: *mut c_void) -> bool;
+        fn dk_metal_k_launch_quant_qk_per_thread_int8(q: *const c_void, q_int8: *mut c_void, q_scale: *mut c_void, k: *const c_void, k_int8: *mut c_void, k_scale: *mut c_void, b: i32, h_q: i32, lq: i32, h_kv: i32, lk: i32, c: i32, blkq: i32, warpq: i32, blkk: i32, warpk: i32, q_stride_b: i64, q_stride_h: i64, q_stride_n: i64, k_stride_b: i64, k_stride_h: i64, k_stride_n: i64, input_dtype_code: i32, anchor_indices: *mut c_void, stream: *mut c_void);
+        fn dk_metal_k_launch_quant_v_int8_kernel(v: *const c_void, out: *mut c_void, scale: *mut c_void, b: i32, h: i32, n: i32, d: i32, padded_n: i32, sb: i64, sh: i64, sn: i64, input_dtype_code: i32, stream: *mut c_void);
+        fn dk_metal_k_launch_sage_attn_kernel(q: *const c_void, k: *const c_void, v: *const c_void, o: *mut c_void, q_scale: *const c_void, k_scale: *const c_void, v_scale: *const c_void, mask: *const c_void, mask_stride_b: i64, mask_stride_h: i64, mask_stride_q: i64, mask_stride_k: i64, mask_dtype_code: i32, cta_k: i32, b: i32, lq: i32, lk: i32, h_q: i32, h_kv: i32, d: i32, q_st_bz: i64, q_st_n: i32, q_st_h: i64, k_st_bz: i64, k_st_n: i32, k_st_h: i64, v_st_bz: i64, v_st_h: i64, v_st_d: i32, o_st_bz: i64, o_st_n: i32, o_st_h: i64, sm_scale: f32, output_dtype_code: i32, stream: *mut c_void, mask_tile_bias: *const f32);
+        fn dk_metal_k_dk_fp8_pvskip_attn_bf16(q: *const c_void, q_stride_b: i64, q_stride_s: i64, q_stride_h: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, k_stride_h: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, v_stride_h: i64, out: *mut c_void, o_stride_b: i64, o_stride_s: i64, o_stride_h: i64, k_fp8_scratch: *mut c_void, k_fp8_scratch_bytes: usize, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, pv_skip_eps: f32, skipped_tiles_out: *mut u64, total_tiles_out: *mut u64, stream: *mut c_void) -> bool;
+        fn dk_metal_k_sol_producer_begin(workspace: *mut c_void, batch: i32, seq_len: i32, num_heads: i32, n_tok: i32, stream: *mut c_void);
+        fn dk_metal_k_sol_producer_chunk(workspace: *mut c_void, qkv: *const c_void, fab: *const c_void, qw: *const c_void, kw: *const c_void, kmean: *const c_void, vscale: *const c_void, blen: *const c_void, rope_eps: f32, rot_dim: i32, split_half: bool, t0: i32, m: i32, batch: i32, seq_len: i32, num_heads: i32, n_tok: i32, stream: *mut c_void, staging: *mut c_void);
+        fn dk_metal_k_launch_sol_attn_core(workspace: *mut c_void, out: *mut c_void, vscale: *const c_void, kmean_next: *mut c_void, vamax_out: *mut c_void, blen: *const c_void, tail: i32, batch: i32, seq_len: i32, num_heads: i32, tau: f32, scale: f32, sink_start: i32, sink_end: i32, sink_q_start: i32, sink_q_end: i32, n_tok: i32, stream: *mut c_void, order: *const c_void, topk_count: i32);
+        fn dk_metal_k_launch_sol_attn(q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void, workspace: *mut c_void, batch: i32, seq_len: i32, key_len: i32, num_heads: i32, head_dim: i32, elem: i32, tau: f32, scale: f32, key_bias: *const c_void, blen: *const c_void, tail: i32, sink_start: i32, sink_end: i32, sink_q_start: i32, sink_q_end: i32, q_offset: i32, qs_b: i64, qs_t: i64, qs_h: i64, ks_b: i64, ks_t: i64, ks_h: i64, vs_b: i64, vs_t: i64, vs_h: i64, n_tok: i32, stream: *mut c_void, order: *const c_void, topk_count: i32);
+        fn dk_metal_k_launch_sol_attn_strided(q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void, workspace: *mut c_void, batch: i32, seq_len: i32, key_len: i32, num_heads: i32, head_dim: i32, elem: i32, tau: f32, scale: f32, key_bias: *const c_void, blen: *const c_void, tail: i32, sink_start: i32, sink_end: i32, sink_q_start: i32, sink_q_end: i32, q_offset: i32, qs_b: i64, qs_t: i64, qs_h: i64, ks_b: i64, ks_t: i64, ks_h: i64, vs_b: i64, vs_t: i64, vs_h: i64, os_b: i64, os_t: i64, os_h: i64, n_tok: i32, stream: *mut c_void, order: *const c_void, topk_count: i32);
+        fn dk_metal_k_spark_attn_workspace_bytes(batch: i32, seq_len: i32, num_heads: i32) -> usize;
+        fn dk_metal_k_launch_spark_attn_strided(q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void, workspace: *mut c_void, batch: i32, seq_len: i32, num_heads: i32, head_dim: i32, elem: i32, tau: f32, scale: f32, sink_blocks: i32, topk_count: i32, enable_reblock: i32, enable_reweight: i32, qs_b: i64, qs_t: i64, qs_h: i64, ks_b: i64, ks_t: i64, ks_h: i64, vs_b: i64, vs_t: i64, vs_h: i64, os_b: i64, os_t: i64, os_h: i64, stream: *mut c_void);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4030,14 +4046,199 @@ mod metal_ffi {
     #[inline]
     unsafe fn w_dk_prewarm_sage3_nvfp4() { dk_metal_k_dk_prewarm_sage3_nvfp4() }
 
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_launch_cutlass_int8_dequant(a: *const c_void, b: *const c_void, xs: *const c_void, ws: *const c_void, bias: *const c_void, d: *mut c_void, m: i64, n: i64, k: i64, out_dtype_code: i32, stream: *mut c_void) -> bool { dk_metal_k_launch_cutlass_int8_dequant(a, b, xs, ws, bias, d, m, n, k, out_dtype_code, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_launch_cutlass_int8_dequant_residual(a: *const c_void, b: *const c_void, xs: *const c_void, ws: *const c_void, bias: *const c_void, rscale: *const c_void, resid: *const c_void, d: *mut c_void, m: i64, n: i64, k: i64, out_dtype_code: i32, stream: *mut c_void) -> bool { dk_metal_k_launch_cutlass_int8_dequant_residual(a, b, xs, ws, bias, rscale, resid, d, m, n, k, out_dtype_code, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_w4a8_mma_gemm(a_i8: *const i8, row_scales: *const f32, b_q4: *const u8, s_rel_e4m3: *const u8, s_channel: *const f32, codebook16: *const f32, bias_f32: *const f32, residual: *const c_void, gate_or_scale: *const f32, seg_ids: *const i32, out: *mut c_void, dtype_code: i32, m: i64, n: i64, k: i64, group_size: i32, epilogue_mode: i32, stream: *mut c_void) -> bool { dk_metal_k_dk_w4a8_mma_gemm(a_i8, row_scales, b_q4, s_rel_e4m3, s_channel, codebook16, bias_f32, residual, gate_or_scale, seg_ids, out, dtype_code, m, n, k, group_size, epilogue_mode, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_nvfp4_gemm(a_fp4: *const u8, b_fp4: *const u8, sfa_ue4m3: *const u8, sfb_ue4m3: *const u8, act_scale2: *const f32, w_scale2: *const f32, bias_f32: *const f32, residual: *const c_void, gate_or_scale: *const f32, seg_ids: *const i32, out: *mut c_void, dtype_code: i32, m_real: i64, m_pad: i64, n: i64, k: i64, epilogue_mode: i32, stream: *mut c_void) -> bool { dk_metal_k_dk_nvfp4_gemm(a_fp4, b_fp4, sfa_ue4m3, sfb_ue4m3, act_scale2, w_scale2, bias_f32, residual, gate_or_scale, seg_ids, out, dtype_code, m_real, m_pad, n, k, epilogue_mode, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_nvfp4_w4a16_mma_gemm(a: *const c_void, b_fp4: *const u8, sfb: *const u8, w_scale2: *const f32, bias_f32: *const f32, out: *mut c_void, dtype_code: i32, m: i64, n: i64, k: i64, stream: *mut c_void) -> bool { dk_metal_k_dk_nvfp4_w4a16_mma_gemm(a, b_fp4, sfb, w_scale2, bias_f32, out, dtype_code, m, n, k, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_launch_quant_qk_per_thread_int8(q: *const c_void, q_int8: *mut c_void, q_scale: *mut c_void, k: *const c_void, k_int8: *mut c_void, k_scale: *mut c_void, b: i32, h_q: i32, lq: i32, h_kv: i32, lk: i32, c: i32, blkq: i32, warpq: i32, blkk: i32, warpk: i32, q_stride_b: i64, q_stride_h: i64, q_stride_n: i64, k_stride_b: i64, k_stride_h: i64, k_stride_n: i64, input_dtype_code: i32, anchor_indices: *mut c_void, stream: *mut c_void) { dk_metal_k_launch_quant_qk_per_thread_int8(q, q_int8, q_scale, k, k_int8, k_scale, b, h_q, lq, h_kv, lk, c, blkq, warpq, blkk, warpk, q_stride_b, q_stride_h, q_stride_n, k_stride_b, k_stride_h, k_stride_n, input_dtype_code, anchor_indices, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_launch_quant_v_int8_kernel(v: *const c_void, out: *mut c_void, scale: *mut c_void, b: i32, h: i32, n: i32, d: i32, padded_n: i32, sb: i64, sh: i64, sn: i64, input_dtype_code: i32, stream: *mut c_void) { dk_metal_k_launch_quant_v_int8_kernel(v, out, scale, b, h, n, d, padded_n, sb, sh, sn, input_dtype_code, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_launch_sage_attn_kernel(q: *const c_void, k: *const c_void, v: *const c_void, o: *mut c_void, q_scale: *const c_void, k_scale: *const c_void, v_scale: *const c_void, mask: *const c_void, mask_stride_b: i64, mask_stride_h: i64, mask_stride_q: i64, mask_stride_k: i64, mask_dtype_code: i32, cta_k: i32, b: i32, lq: i32, lk: i32, h_q: i32, h_kv: i32, d: i32, q_st_bz: i64, q_st_n: i32, q_st_h: i64, k_st_bz: i64, k_st_n: i32, k_st_h: i64, v_st_bz: i64, v_st_h: i64, v_st_d: i32, o_st_bz: i64, o_st_n: i32, o_st_h: i64, sm_scale: f32, output_dtype_code: i32, stream: *mut c_void, mask_tile_bias: *const f32) { dk_metal_k_launch_sage_attn_kernel(q, k, v, o, q_scale, k_scale, v_scale, mask, mask_stride_b, mask_stride_h, mask_stride_q, mask_stride_k, mask_dtype_code, cta_k, b, lq, lk, h_q, h_kv, d, q_st_bz, q_st_n, q_st_h, k_st_bz, k_st_n, k_st_h, v_st_bz, v_st_h, v_st_d, o_st_bz, o_st_n, o_st_h, sm_scale, output_dtype_code, stream, mask_tile_bias) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_dk_fp8_pvskip_attn_bf16(q: *const c_void, q_stride_b: i64, q_stride_s: i64, q_stride_h: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, k_stride_h: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, v_stride_h: i64, out: *mut c_void, o_stride_b: i64, o_stride_s: i64, o_stride_h: i64, k_fp8_scratch: *mut c_void, k_fp8_scratch_bytes: usize, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, pv_skip_eps: f32, skipped_tiles_out: *mut u64, total_tiles_out: *mut u64, stream: *mut c_void) -> bool { dk_metal_k_dk_fp8_pvskip_attn_bf16(q, q_stride_b, q_stride_s, q_stride_h, k, k_stride_b, k_stride_s, k_stride_h, v, v_stride_b, v_stride_s, v_stride_h, out, o_stride_b, o_stride_s, o_stride_h, k_fp8_scratch, k_fp8_scratch_bytes, b, sq, skv, hq, hkv, head_dim, is_causal, pv_skip_eps, skipped_tiles_out, total_tiles_out, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_sol_producer_begin(workspace: *mut c_void, batch: i32, seq_len: i32, num_heads: i32, n_tok: i32, stream: *mut c_void) { dk_metal_k_sol_producer_begin(workspace, batch, seq_len, num_heads, n_tok, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_sol_producer_chunk(workspace: *mut c_void, qkv: *const c_void, fab: *const c_void, qw: *const c_void, kw: *const c_void, kmean: *const c_void, vscale: *const c_void, blen: *const c_void, rope_eps: f32, rot_dim: i32, split_half: bool, t0: i32, m: i32, batch: i32, seq_len: i32, num_heads: i32, n_tok: i32, stream: *mut c_void, staging: *mut c_void) { dk_metal_k_sol_producer_chunk(workspace, qkv, fab, qw, kw, kmean, vscale, blen, rope_eps, rot_dim, split_half, t0, m, batch, seq_len, num_heads, n_tok, stream, staging) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_launch_sol_attn_core(workspace: *mut c_void, out: *mut c_void, vscale: *const c_void, kmean_next: *mut c_void, vamax_out: *mut c_void, blen: *const c_void, tail: i32, batch: i32, seq_len: i32, num_heads: i32, tau: f32, scale: f32, sink_start: i32, sink_end: i32, sink_q_start: i32, sink_q_end: i32, n_tok: i32, stream: *mut c_void, order: *const c_void, topk_count: i32) { dk_metal_k_launch_sol_attn_core(workspace, out, vscale, kmean_next, vamax_out, blen, tail, batch, seq_len, num_heads, tau, scale, sink_start, sink_end, sink_q_start, sink_q_end, n_tok, stream, order, topk_count) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_launch_sol_attn(q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void, workspace: *mut c_void, batch: i32, seq_len: i32, key_len: i32, num_heads: i32, head_dim: i32, elem: i32, tau: f32, scale: f32, key_bias: *const c_void, blen: *const c_void, tail: i32, sink_start: i32, sink_end: i32, sink_q_start: i32, sink_q_end: i32, q_offset: i32, qs_b: i64, qs_t: i64, qs_h: i64, ks_b: i64, ks_t: i64, ks_h: i64, vs_b: i64, vs_t: i64, vs_h: i64, n_tok: i32, stream: *mut c_void, order: *const c_void, topk_count: i32) { dk_metal_k_launch_sol_attn(q, k, v, out, workspace, batch, seq_len, key_len, num_heads, head_dim, elem, tau, scale, key_bias, blen, tail, sink_start, sink_end, sink_q_start, sink_q_end, q_offset, qs_b, qs_t, qs_h, ks_b, ks_t, ks_h, vs_b, vs_t, vs_h, n_tok, stream, order, topk_count) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_launch_sol_attn_strided(q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void, workspace: *mut c_void, batch: i32, seq_len: i32, key_len: i32, num_heads: i32, head_dim: i32, elem: i32, tau: f32, scale: f32, key_bias: *const c_void, blen: *const c_void, tail: i32, sink_start: i32, sink_end: i32, sink_q_start: i32, sink_q_end: i32, q_offset: i32, qs_b: i64, qs_t: i64, qs_h: i64, ks_b: i64, ks_t: i64, ks_h: i64, vs_b: i64, vs_t: i64, vs_h: i64, os_b: i64, os_t: i64, os_h: i64, n_tok: i32, stream: *mut c_void, order: *const c_void, topk_count: i32) { dk_metal_k_launch_sol_attn_strided(q, k, v, out, workspace, batch, seq_len, key_len, num_heads, head_dim, elem, tau, scale, key_bias, blen, tail, sink_start, sink_end, sink_q_start, sink_q_end, q_offset, qs_b, qs_t, qs_h, ks_b, ks_t, ks_h, vs_b, vs_t, vs_h, os_b, os_t, os_h, n_tok, stream, order, topk_count) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_spark_attn_workspace_bytes(batch: i32, seq_len: i32, num_heads: i32) -> usize { dk_metal_k_spark_attn_workspace_bytes(batch, seq_len, num_heads) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_launch_spark_attn_strided(q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void, workspace: *mut c_void, batch: i32, seq_len: i32, num_heads: i32, head_dim: i32, elem: i32, tau: f32, scale: f32, sink_blocks: i32, topk_count: i32, enable_reblock: i32, enable_reweight: i32, qs_b: i64, qs_t: i64, qs_h: i64, ks_b: i64, ks_t: i64, ks_h: i64, vs_b: i64, vs_t: i64, vs_h: i64, os_b: i64, os_t: i64, os_h: i64, stream: *mut c_void) { dk_metal_k_launch_spark_attn_strided(q, k, v, out, workspace, batch, seq_len, num_heads, head_dim, elem, tau, scale, sink_blocks, topk_count, enable_reblock, enable_reweight, qs_b, qs_t, qs_h, ks_b, ks_t, ks_h, vs_b, vs_t, vs_h, os_b, os_t, os_h, stream) }
+
+    fn metal_has_cutlass_int8() -> bool {
+        unsafe { dk_metal_k_cutlass_int8_selected_config(128, 256, 256) >= 0 }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn metal_ck_int8_sdpa_strided(
+        q: *const c_void,
+        q_stride_b: usize,
+        q_stride_s: usize,
+        q_stride_h: usize,
+        k: *const c_void,
+        k_stride_b: usize,
+        k_stride_s: usize,
+        k_stride_h: usize,
+        v: *const c_void,
+        v_stride_b: usize,
+        v_stride_s: usize,
+        v_stride_h: usize,
+        out: *mut c_void,
+        o_stride_b: usize,
+        o_stride_s: usize,
+        o_stride_h: usize,
+        scratch: *mut u8,
+        b: usize,
+        lq: usize,
+        lk: usize,
+        h_q: usize,
+        h_kv: usize,
+        head_dim: usize,
+        dtype_code: i32,
+        stream: *mut c_void,
+    ) {
+        let align256 = |x: usize| (x + 255) & !255;
+        let cta_k = if head_dim >= 128 && lk > 1024 { 128 } else { 64 };
+        let padded_lk = ((lk + cta_k - 1) / cta_k) * cta_k;
+        let q_scales_per_block = if head_dim == 256 { 64 } else { 32 };
+        let warpq = if head_dim == 256 { 16 } else { 32 };
+
+        let off_qi = 0usize;
+        let off_ki = align256(off_qi + b * h_q * lq * head_dim);
+        let off_vi = align256(off_ki + b * h_kv * lk * head_dim);
+        let off_qs = align256(off_vi + b * h_kv * head_dim * padded_lk);
+        let off_ks = align256(off_qs + b * h_q * ((lq + 127) / 128) * q_scales_per_block * 4);
+        let off_vs = align256(off_ks + b * h_kv * ((lk + cta_k - 1) / cta_k) * 4 * 4);
+        let off_anc = align256(off_vs + b * h_kv * head_dim * 4);
+
+        let q_int8 = scratch.add(off_qi) as *mut c_void;
+        let k_int8 = scratch.add(off_ki) as *mut c_void;
+        let v_int8 = scratch.add(off_vi) as *mut c_void;
+        let q_scale = scratch.add(off_qs) as *mut c_void;
+        let k_scale = scratch.add(off_ks) as *mut c_void;
+        let v_scale = scratch.add(off_vs) as *mut c_void;
+        let anchor = scratch.add(off_anc) as *mut c_void;
+
+        dk_metal_k_launch_quant_qk_per_thread_int8(
+            q, q_int8, q_scale, k, k_int8, k_scale,
+            b as i32, h_q as i32, lq as i32, h_kv as i32, lk as i32, head_dim as i32,
+            128, warpq, cta_k as i32, cta_k as i32,
+            q_stride_b as i64, q_stride_h as i64, q_stride_s as i64,
+            k_stride_b as i64, k_stride_h as i64, k_stride_s as i64,
+            dtype_code, anchor, stream,
+        );
+        dk_metal_k_launch_quant_v_int8_kernel(
+            v, v_int8, v_scale,
+            b as i32, h_kv as i32, lk as i32, head_dim as i32, padded_lk as i32,
+            v_stride_b as i64, v_stride_h as i64, v_stride_s as i64,
+            dtype_code, stream,
+        );
+
+        let qi_st_h = (lq * head_dim) as i64;
+        let qi_st_bz = (h_q as i64) * qi_st_h;
+        let ki_st_h = (lk * head_dim) as i64;
+        let ki_st_bz = (h_kv as i64) * ki_st_h;
+        let v_st_d = padded_lk as i32;
+        let v_st_h = (head_dim * padded_lk) as i64;
+        let v_st_bz = (h_kv as i64) * v_st_h;
+        let sm_scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        dk_metal_k_launch_sage_attn_kernel(
+            q_int8, k_int8, v_int8, out, q_scale, k_scale, v_scale,
+            std::ptr::null(), 0, 0, 0, 0, 0,
+            cta_k as i32, b as i32, lq as i32, lk as i32, h_q as i32, h_kv as i32, head_dim as i32,
+            qi_st_bz, head_dim as i32, qi_st_h,
+            ki_st_bz, head_dim as i32, ki_st_h,
+            v_st_bz, v_st_h, v_st_d,
+            o_stride_b as i64, o_stride_s as i32, o_stride_h as i64,
+            sm_scale, dtype_code, stream, std::ptr::null(),
+        );
+    }
+
+    fn metal_sol_attn_workspace_bytes(
+        batch: usize,
+        seq_len: usize,
+        key_len: usize,
+        num_heads: usize,
+        n_tok: usize,
+    ) -> (usize, usize) {
+        let mut vals = [0i64; 64];
+        let n = unsafe {
+            dk_metal_k_sol_attn_plan(
+                batch as i32,
+                seq_len as i32,
+                key_len as i32,
+                num_heads as i32,
+                n_tok as i32,
+                vals.as_mut_ptr(),
+                vals.len() as i32,
+            )
+        } as usize;
+        if n < 2 || n > vals.len() {
+            return (usize::MAX, 0);
+        }
+        let stage = vals[n - 2] as usize;
+        let total = vals[n - 1] as usize;
+        (((total + 255) & !255), ((stage + 255) & !255))
+    }
+
     pub static VTABLE: KernelVtable = KernelVtable {
         kind: BackendKind::Metal,
-        supports_ck_int8_sdpa: false,
-        supports_sol_spark_sparse: false,
+        supports_ck_int8_sdpa: true,
+        supports_sol_spark_sparse: true,
+        has_cutlass_int8: metal_has_cutlass_int8,
+        ck_int8_sdpa_strided: metal_ck_int8_sdpa_strided,
+        sol_attn_workspace_bytes: metal_sol_attn_workspace_bytes,
         cutlass_int8_selected_config: w_cutlass_int8_selected_config,
         dk_set_cutlass_workspace: w_dk_set_cutlass_workspace,
         launch_quantize_int8_rowwise_convrot64_kernel: w_launch_quantize_int8_rowwise_convrot64_kernel,
         sol_attn_plan: w_sol_attn_plan,
+        launch_cutlass_int8_dequant: w_launch_cutlass_int8_dequant,
+        launch_cutlass_int8_dequant_residual: w_launch_cutlass_int8_dequant_residual,
+        dk_w4a8_mma_gemm: w_dk_w4a8_mma_gemm,
+        dk_nvfp4_gemm: w_dk_nvfp4_gemm,
+        dk_nvfp4_w4a16_mma_gemm: w_dk_nvfp4_w4a16_mma_gemm,
+        launch_quant_qk_per_thread_int8: w_launch_quant_qk_per_thread_int8,
+        launch_quant_v_int8_kernel: w_launch_quant_v_int8_kernel,
+        launch_sage_attn_kernel: w_launch_sage_attn_kernel,
+        dk_fp8_pvskip_attn_bf16: w_dk_fp8_pvskip_attn_bf16,
+        sol_producer_begin: w_sol_producer_begin,
+        sol_producer_chunk: w_sol_producer_chunk,
+        launch_sol_attn_core: w_launch_sol_attn_core,
+        launch_sol_attn: w_launch_sol_attn,
+        launch_sol_attn_strided: w_launch_sol_attn_strided,
+        spark_attn_workspace_bytes: w_spark_attn_workspace_bytes,
+        launch_spark_attn_strided: w_launch_spark_attn_strided,
         dk_prewarm_ck_int8: w_dk_prewarm_ck_int8,
         dk_cast_f32_to_bf16: w_dk_cast_f32_to_bf16,
         dk_cast_bf16_to_f32: w_dk_cast_bf16_to_f32,

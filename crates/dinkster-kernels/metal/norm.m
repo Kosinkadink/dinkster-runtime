@@ -11,6 +11,7 @@
 static const MTLSize kNormRowGroup = {256, 1, 1};
 static const MTLSize kNormSimdGroup = {32, 1, 1};
 static const MTLSize kNormFourSimdGroups = {128, 1, 1};
+static const MTLSize kNormGroupThreads = {1024, 1, 1};
 
 static MTLSize dk_norm_rows(int64_t rows) { return MTLSizeMake((NSUInteger)rows, 1, 1); }
 
@@ -170,6 +171,12 @@ void dk_gated_residual_adaln_bf16(void* x_bf16, const void* branch_bf16, int64_t
                                 (uint64_t)total, mod_s,           s_count,           dim,
                                 gate_bf16 != NULL, base_gate_bf16 != NULL};
     const void* ptrs[4] = {x_bf16, branch_bf16, gate_bf16, base_gate_bf16};
+    if ((dim | branch_b_stride | branch_s_stride | gate_b_stride | gate_s_stride) % 8 == 0 &&
+        (((uintptr_t)x_bf16 | (uintptr_t)branch_bf16 | (uintptr_t)gate_bf16 | (uintptr_t)base_gate_bf16) & 15) == 0 &&
+        p.total / 8 <= UINT32_MAX) {
+        dk_k_linear("dk_gated_residual_adaln_bf16_v8", stream, ptrs, 4, &p, sizeof(p), p.total / 8);
+        return;
+    }
     dk_k_linear("dk_gated_residual_adaln_bf16", stream, ptrs, 4, &p, sizeof(p), p.total);
 }
 
@@ -283,7 +290,7 @@ void dk_groupnorm_silu_nhwc_bf16(const void* x_bf16, const float* w_f32, const f
     DkNormGroupParams p = {hw, c, num_groups, eps, apply_silu, w_f32 != NULL, b_f32 != NULL, pair_terms};
     const void* ptrs[4] = {x_bf16, w_f32, b_f32, out_bf16};
     dk_k_launch("dk_groupnorm_silu_nhwc_bf16", stream, ptrs, 4, &p, sizeof(p), dk_norm_rows(total_groups),
-                kNormRowGroup, 0);
+                kNormGroupThreads, 0);
 }
 
 // ---------------------------------------------------------------------------------------------

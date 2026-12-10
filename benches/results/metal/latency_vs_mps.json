@@ -1,0 +1,157 @@
+{
+ "device": "Apple M4 Max (Mac16,5), macOS 27.2.1",
+ "dinkster_runtime_commit": "7265fbd7d3c43859215fa702c2debac235ea24bd",
+ "comfyui_commit": "40a0d32dbfa7ff33b681854dd58e11591a93f401",
+ "torch": "2.15.0",
+ "date_utc": "2026-12-10T19:42Z",
+ "method": "4-step Euler sampling of the same captured input (seed 42 start latent, conditioning and sigmas) after one untimed run on each side, each side starting after 60 s idle; ComfyUI on PyTorch MPS at its default dtype, dinkster-runtime on Metal in BF16. Times cover the sampler only. Peak memory: for MPS, the largest torch.mps.driver_allocated_memory() (allocator blocks, cached ones included) and current_allocated_memory() (live tensors) polled every 10 ms during the timed runs, with only the diffusion model loaded; for Metal, the daemon's peak HAL allocation, whose process serves only these diffusion requests.",
+ "command": "python benches/metal/latency_vs_mps.py --work-dir <dir> --repeat 5 --cooldown 60",
+ "families": {
+  "sd15": {
+   "mps_dtype": "float16",
+   "size": [
+    512,
+    512
+   ],
+   "cfg": 7.0,
+   "mps_warm_ms": [
+    894.0,
+    888.0,
+    930.0,
+    904.0,
+    886.0
+   ],
+   "metal_warm_ms": [
+    636.1,
+    637.8,
+    636.3,
+    631.4,
+    633.6
+   ],
+   "mps_median_ms": 894.0,
+   "metal_median_ms": 636.1,
+   "metal_over_mps": 0.712,
+   "mps_peak_driver_allocated_gib": 5.62,
+   "mps_peak_tensor_gib": 3.19,
+   "metal_peak_allocated_gib": 1.98,
+   "metal_over_mps_peak": 0.352
+  },
+  "sdxl": {
+   "mps_dtype": "float16",
+   "size": [
+    1024,
+    1024
+   ],
+   "cfg": 7.0,
+   "mps_warm_ms": [
+    5148.0,
+    5161.0,
+    5471.0,
+    5727.0,
+    5895.0
+   ],
+   "metal_warm_ms": [
+    4482.6,
+    4531.4,
+    4490.6,
+    4610.7,
+    4733.7
+   ],
+   "mps_median_ms": 5471.0,
+   "metal_median_ms": 4531.4,
+   "metal_over_mps": 0.828,
+   "mps_peak_driver_allocated_gib": 9.37,
+   "mps_peak_tensor_gib": 7.54,
+   "metal_peak_allocated_gib": 5.36,
+   "metal_over_mps_peak": 0.572
+  },
+  "zimage": {
+   "mps_dtype": "bfloat16",
+   "size": [
+    512,
+    512
+   ],
+   "cfg": 1.0,
+   "mps_warm_ms": [
+    4087.0,
+    4086.0,
+    4093.0,
+    4199.0,
+    4309.0
+   ],
+   "metal_warm_ms": [
+    3839.5,
+    3841.8,
+    3876.0,
+    3962.8,
+    4045.1
+   ],
+   "mps_median_ms": 4093.0,
+   "metal_median_ms": 3876.0,
+   "metal_over_mps": 0.947,
+   "mps_peak_driver_allocated_gib": 13.09,
+   "mps_peak_tensor_gib": 11.77,
+   "metal_peak_allocated_gib": 11.89,
+   "metal_over_mps_peak": 0.909
+  },
+  "flux": {
+   "mps_dtype": "bfloat16",
+   "size": [
+    512,
+    512
+   ],
+   "cfg": 1.0,
+   "mps_warm_ms": [
+    5867.0,
+    5931.0,
+    6041.0,
+    6135.0,
+    6270.0
+   ],
+   "metal_warm_ms": [
+    5868.4,
+    5871.5,
+    5932.3,
+    5945.7,
+    6019.8
+   ],
+   "mps_median_ms": 6041.0,
+   "metal_median_ms": 5932.3,
+   "metal_over_mps": 0.982,
+   "mps_peak_driver_allocated_gib": 23.07,
+   "mps_peak_tensor_gib": 22.32,
+   "metal_peak_allocated_gib": 11.89,
+   "metal_over_mps_peak": 0.515
+  },
+  "wan": {
+   "mps_dtype": "float16",
+   "size": [
+    832,
+    480,
+    9
+   ],
+   "cfg": 5.0,
+   "mps_warm_ms": [
+    18490.0,
+    18455.0,
+    18411.0,
+    19020.0,
+    19581.0
+   ],
+   "metal_warm_ms": [
+    10968.4,
+    10583.3,
+    10837.6,
+    11225.8,
+    11400.7
+   ],
+   "mps_median_ms": 18490.0,
+   "metal_median_ms": 10968.4,
+   "metal_over_mps": 0.593,
+   "mps_peak_driver_allocated_gib": 9.13,
+   "mps_peak_tensor_gib": 6.45,
+   "metal_peak_allocated_gib": 3.34,
+   "metal_over_mps_peak": 0.366
+  }
+ }
+}

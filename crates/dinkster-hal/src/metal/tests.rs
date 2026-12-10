@@ -69,6 +69,15 @@ fn test_metal_registry_opens_device_with_unified_memory_roundtrip() {
     unsafe { mb.copy_d2h_sync(&mut back, buf.as_ptr()).unwrap() };
     assert_eq!(back, pattern);
     assert!(mb.allocated_vram_bytes() >= pattern.len());
+
+    // The block streamer splits its arena at this size, so it must be the device's real
+    // `maxBufferLength` (between 1 GiB and 1 TiB on every Apple GPU), not the unbounded default.
+    let max = mb.max_single_alloc_bytes();
+    assert_eq!(max, mb.backend().max_single_alloc_bytes());
+    assert!(
+        (1usize << 30..1usize << 40).contains(&max),
+        "max_single_alloc_bytes = {max}"
+    );
 }
 
 /// BF16 rows mixing magnitudes far outside the FP16 range (about 1e6 and 1e-6) must multiply
@@ -251,12 +260,60 @@ fn test_metal_gemm_matches_fp64_reference() {
         assert_close("bf16->f32", &got, &prod, 1e-5, 1e-5);
     }
 
-    // FP16.
-    {
-        let ah: Vec<f16> = af.iter().map(|&v| f16::from_f32(v)).collect();
-        let bh: Vec<f16> = bf.iter().map(|&v| f16::from_f32(v)).collect();
-        let (a, b) = (upload(&be, &ah), upload(&be, &bh));
+    // FP16 and BF16 with bias, alpha = 1.5 and no accumulation, the shape linear layers use.
+    for dtype in [DType::F16, DType::BF16] {
+        let round = |v: &f32| match dtype {
+            DType::F16 => f16::from_f32(*v).to_f64(),
+            _ => bf16::from_f32(*v).to_f64(),
+        };
+        let upload_as = |v: &[f32]| match dtype {
+            DType::F16 => upload(&be, &v.iter().map(|&x| f16::from_f32(x)).collect::<Vec<_>>()),
+            _ => upload(&be, &v.iter().map(|&x| bf16::from_f32(x)).collect::<Vec<_>>()),
+        };
+        let (a, b, bias) = (upload_as(&af), upload_as(&bf), upload_as(&biasf));
         let c = VmmAllocation::alloc(&be, m * n * 2).unwrap();
+        unsafe {
+            be.gemm_float_raw(
+                a.as_ptr(),
+                b.as_ptr(),
+                bias.as_ptr(),
+                c.as_mut_ptr(),
+                m,
+                n,
+                k,
+                dtype,
+                1.5,
+                0.0,
+            )
+            .unwrap();
+        }
+        be.sync_compute().unwrap();
+        let got: Vec<f64> = match dtype {
+            DType::F16 => c
+                .download_vec::<f16>(0, m * n)
+                .unwrap()
+                .iter()
+                .map(|v| v.to_f64())
+                .collect(),
+            _ => c
+                .download_vec::<bf16>(0, m * n)
+                .unwrap()
+                .iter()
+                .map(|v| v.to_f64())
+                .collect(),
+        };
+        let a64: Vec<f64> = af.iter().map(round).collect();
+        let b64: Vec<f64> = bf.iter().map(round).collect();
+        let bias64: Vec<f64> = biasf.iter().map(round).collect();
+        let want: Vec<f64> = ref_gemm(&a64, &b64, m, n, k)
+            .iter()
+            .enumerate()
+            .map(|(i, v)| 1.5 * v + bias64[i % n])
+            .collect();
+        let tol = if dtype == DType::F16 { 2e-3 } else { 8e-3 };
+        assert_close(&format!("{dtype:?}+bias"), &got, &want, tol, tol);
+
+        // Accumulate into the same C with beta = 0.5 and no bias, as residual adds do.
         unsafe {
             be.gemm_float_raw(
                 a.as_ptr(),
@@ -266,22 +323,30 @@ fn test_metal_gemm_matches_fp64_reference() {
                 m,
                 n,
                 k,
-                DType::F16,
+                dtype,
                 1.0,
-                0.0,
+                0.5,
             )
             .unwrap();
         }
         be.sync_compute().unwrap();
-        let got: Vec<f64> = c
-            .download_vec::<f16>(0, m * n)
-            .unwrap()
-            .iter()
-            .map(|v| v.to_f64())
-            .collect();
-        let a64: Vec<f64> = ah.iter().map(|v| v.to_f64()).collect();
-        let b64: Vec<f64> = bh.iter().map(|v| v.to_f64()).collect();
-        assert_close("f16", &got, &ref_gemm(&a64, &b64, m, n, k), 2e-3, 2e-3);
+        let acc: Vec<f64> = match dtype {
+            DType::F16 => c
+                .download_vec::<f16>(0, m * n)
+                .unwrap()
+                .iter()
+                .map(|v| v.to_f64())
+                .collect(),
+            _ => c
+                .download_vec::<bf16>(0, m * n)
+                .unwrap()
+                .iter()
+                .map(|v| v.to_f64())
+                .collect(),
+        };
+        let prod = ref_gemm(&a64, &b64, m, n, k);
+        let want: Vec<f64> = (0..m * n).map(|i| prod[i] + 0.5 * got[i]).collect();
+        assert_close(&format!("{dtype:?}+beta"), &acc, &want, tol, tol);
     }
 
     // INT8 -> INT32 must be exact, including K large enough to overflow FP32 mantissas.

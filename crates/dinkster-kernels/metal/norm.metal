@@ -279,6 +279,49 @@ kernel void dk_gated_residual_adaln_bf16(device ushort* x [[buffer(0)]],
     }
 }
 
+// The same update 8 channels at a time when dim, every stride and every pointer are multiples
+// of 8 elements; the host keeps total / 8 below 2^32 so rows split in 32 bits.
+kernel void dk_gated_residual_adaln_bf16_v8(device ushort* x [[buffer(0)]],
+                                            device const ushort* branch [[buffer(1)]],
+                                            device const ushort* gate [[buffer(2)]],
+                                            device const ushort* base_gate [[buffer(3)]],
+                                            constant NormGatedAdalnParams& p [[buffer(4)]],
+                                            uint gid [[thread_position_in_grid]],
+                                            uint gsz [[threads_per_grid]]) {
+    const uint dv = uint(p.dim) >> 3;
+    const uint nv = uint(p.total >> 3);
+    for (uint i = gid; i < nv; i += gsz) {
+        const uint row = i / dv;
+        const uint c = (i - row * dv) * 8u;
+        const uint b = row / uint(p.s_count);
+        const uint s = row - b * uint(p.s_count);
+        const uint ms = p.mod_s <= 1 ? 0u : s % uint(p.mod_s);
+        const uint4 br = *(device const uint4*)(branch + long(b) * p.branch_b_stride + long(s) * p.branch_s_stride + c);
+        const uint4 gt = p.has_gate != 0
+                             ? *(device const uint4*)(gate + long(b) * p.gate_b_stride + long(ms) * p.gate_s_stride + c)
+                             : uint4(0);
+        const uint4 bg = p.has_base_gate != 0 ? *(device const uint4*)(base_gate + c) : uint4(0);
+        device uint4* xp = (device uint4*)(x + ulong(i) * 8u);
+        const uint4 xv = *xp;
+        uint4 o;
+        for (int j = 0; j < 4; ++j) {
+            uint packed = 0;
+            for (int h = 0; h < 2; ++h) {
+                const int sh = 16 * h;
+                float g = 1.0f;
+                if (p.has_gate != 0 || p.has_base_gate != 0) {
+                    g = (p.has_gate != 0 ? bf16_to_f(ushort(gt[j] >> sh)) : 0.0f) +
+                        (p.has_base_gate != 0 ? bf16_to_f(ushort(bg[j] >> sh)) : 0.0f);
+                }
+                const float v = fma(bf16_to_f(ushort(br[j] >> sh)), g, bf16_to_f(ushort(xv[j] >> sh)));
+                packed |= uint(f_to_bf16(v)) << sh;
+            }
+            o[j] = packed;
+        }
+        *xp = o;
+    }
+}
+
 struct NormRmsModParams {
     long scale_b_stride;
     int s_count;
@@ -494,7 +537,9 @@ inline float2 norm_df_div(float2 a, float2 b) {
     return norm_df_add(norm_quick_two_sum(q1, q2), float2(q3, 0.0f));
 }
 
-// Double-float sum over a 256-thread group, returned to every thread.
+constant uint kGroupNormThreads = 1024;
+
+// Double-float sum over a kGroupNormThreads-thread group, returned to every thread.
 inline float2 norm_df_group_sum(float2 v, threadgroup float2* red, uint sg, uint sl) {
     for (ushort off = 16; off > 0; off >>= 1) {
         v = norm_df_add(v, simd_shuffle_xor(v, off));
@@ -503,9 +548,9 @@ inline float2 norm_df_group_sum(float2 v, threadgroup float2* red, uint sg, uint
         red[sg] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float2 t = float2(0.0f);
-    for (int i = 0; i < 8; ++i) {
-        t = norm_df_add(t, red[i]);
+    float2 t = sl < kGroupNormThreads / 32 ? red[sl] : float2(0.0f);
+    for (ushort off = 16; off > 0; off >>= 1) {
+        t = norm_df_add(t, simd_shuffle_xor(t, off));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return t;
@@ -522,8 +567,40 @@ struct NormGroupParams {
     int pair_terms;
 };
 
-// One 256-thread group per (image, group) of an NHWC tensor. `pair_terms` mirrors the CUDA
-// `__nv_bfloat162` path, which adds each channel pair in FP32 before the FP64 accumulation.
+// Walks flat item indices tid, tid + kGroupNormThreads, ... over `rows` rows of `cols` items as (row, col)
+// pairs, so the loops below need no division per item.
+struct NormGroupWalk {
+    uint r;
+    uint j;
+    uint dr;
+    uint dj;
+    uint cols;
+    NormGroupWalk(uint tid, uint cols_) : r(tid / cols_), j(tid % cols_), dr(kGroupNormThreads / cols_),
+                                          dj(kGroupNormThreads % cols_), cols(cols_) {}
+    void next() {
+        j += dj;
+        r += dr;
+        if (j >= cols) {
+            j -= cols;
+            r += 1;
+        }
+    }
+};
+
+inline float norm_group_affine(float v, int ch, device const float* w, device const float* bias,
+                               constant NormGroupParams& p) {
+    if (p.has_w != 0) {
+        v *= w[ch];
+    }
+    if (p.has_b != 0) {
+        v += bias[ch];
+    }
+    return p.apply_silu != 0 ? silu_f(v) : v;
+}
+
+// One kGroupNormThreads-thread group per (image, group) of an NHWC tensor. `pair_terms` mirrors the CUDA
+// `__nv_bfloat162` path, which adds each channel pair in FP32 before the FP64 accumulation; it
+// also moves both channels of a pair in one 32-bit access.
 kernel void dk_groupnorm_silu_nhwc_bf16(device const ushort* x [[buffer(0)]],
                                         device const float* w [[buffer(1)]],
                                         device const float* bias [[buffer(2)]],
@@ -533,32 +610,36 @@ kernel void dk_groupnorm_silu_nhwc_bf16(device const ushort* x [[buffer(0)]],
                                         uint tid [[thread_index_in_threadgroup]],
                                         uint sg [[simdgroup_index_in_threadgroup]],
                                         uint sl [[thread_index_in_simdgroup]]) {
-    threadgroup float2 red[8];
+    threadgroup float2 red[32];
     const int b = int(ng) / p.num_groups;
     const int g = int(ng) - b * p.num_groups;
     const int c_per_g = p.c / p.num_groups;
+    if (c_per_g == 0) {
+        return;  // Empty groups: nothing to write, as on CUDA.
+    }
     const int c_start = g * c_per_g;
+    const uint rows = uint(p.hw);
     const long group_elems = long(p.hw) * c_per_g;
     device const ushort* x_b = x + long(b) * p.hw * p.c + c_start;
     device ushort* out_b = out + long(b) * p.hw * p.c + c_start;
+    // Pair-path views; the launcher only takes that path for even `c`, `c_per_g` and 4-byte alignment.
+    device const uint* x2 = (device const uint*)x_b;
+    device uint* out2 = (device uint*)out_b;
+    const ulong c2 = ulong(p.c >> 1);
 
     float2 sum = float2(0.0f);
     float2 sq = float2(0.0f);
     if (p.pair_terms != 0) {
-        const int c_per_g2 = c_per_g >> 1;
-        const long group_pairs = long(p.hw) * c_per_g2;
-        for (long i = long(tid); i < group_pairs; i += 256) {
-            const long sp = i / c_per_g2;
-            const long off = sp * p.c + (i - sp * c_per_g2) * 2;
-            const float v0 = bf16_to_f(x_b[off]);
-            const float v1 = bf16_to_f(x_b[off + 1]);
+        for (NormGroupWalk it(tid, uint(c_per_g >> 1)); it.r < rows; it.next()) {
+            const uint v = x2[it.r * c2 + it.j];
+            const float v0 = bf16_to_f(ushort(v));
+            const float v1 = bf16_to_f(ushort(v >> 16));
             sum = norm_df_add(sum, float2(v0 + v1, 0.0f));
             sq = norm_df_add(sq, float2(v0 * v0 + v1 * v1, 0.0f));
         }
     } else {
-        for (long i = long(tid); i < group_elems; i += 256) {
-            const long sp = i / c_per_g;
-            const float v = bf16_to_f(x_b[sp * p.c + (i - sp * c_per_g)]);
+        for (NormGroupWalk it(tid, uint(c_per_g)); it.r < rows; it.next()) {
+            const float v = bf16_to_f(x_b[ulong(it.r) * ulong(p.c) + it.j]);
             sum = norm_df_add(sum, float2(v, 0.0f));
             sq = norm_df_add(sq, float2(v * v, 0.0f));
         }
@@ -572,20 +653,20 @@ kernel void dk_groupnorm_silu_nhwc_bf16(device const ushort* x [[buffer(0)]],
     const float var = var_d.x > 0.0f ? var_d.x : 0.0f;
     const float inv_std = precise::rsqrt(var + p.eps);
 
-    for (long i = long(tid); i < group_elems; i += 256) {
-        const long sp = i / c_per_g;
-        const int gc = int(i - sp * c_per_g);
-        const int ch = c_start + gc;
-        float v = (bf16_to_f(x_b[sp * p.c + gc]) - mean) * inv_std;
-        if (p.has_w != 0) {
-            v *= w[ch];
+    if (p.pair_terms != 0) {
+        for (NormGroupWalk it(tid, uint(c_per_g >> 1)); it.r < rows; it.next()) {
+            const ulong at = it.r * c2 + it.j;
+            const uint v = x2[at];
+            const int ch = c_start + int(it.j) * 2;
+            const float y0 = norm_group_affine((bf16_to_f(ushort(v)) - mean) * inv_std, ch, w, bias, p);
+            const float y1 = norm_group_affine((bf16_to_f(ushort(v >> 16)) - mean) * inv_std, ch + 1, w, bias, p);
+            out2[at] = uint(f_to_bf16(y0)) | (uint(f_to_bf16(y1)) << 16);
         }
-        if (p.has_b != 0) {
-            v += bias[ch];
+    } else {
+        for (NormGroupWalk it(tid, uint(c_per_g)); it.r < rows; it.next()) {
+            const ulong at = ulong(it.r) * ulong(p.c) + it.j;
+            const float y = (bf16_to_f(x_b[at]) - mean) * inv_std;
+            out_b[at] = f_to_bf16(norm_group_affine(y, c_start + int(it.j), w, bias, p));
         }
-        if (p.apply_silu != 0) {
-            v = silu_f(v);
-        }
-        out_b[sp * p.c + gc] = f_to_bf16(v);
     }
 }

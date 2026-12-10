@@ -57,6 +57,13 @@ void dk_k_launch(const char* fn, void* stream, const void* const* ptrs, int coun
     }
 }
 
+bool dk_k_native_bf16(void* stream) {
+    @autoreleasepool {
+        id<DkMtlStream> s = dk_k_stream(stream);
+        return s != nil && [s supportsNativeBfloatMatrix];
+    }
+}
+
 void dk_k_linear(const char* fn, void* stream, const void* const* ptrs, int count, const void* params,
                  size_t length, uint64_t n) {
     if (n == 0) {
@@ -96,27 +103,13 @@ void dk_set_cutlass_workspace(void* ptr, size_t cap) {
     (void)cap;
 }
 
-// No CUTLASS INT8 configuration exists on Metal, so `has_cutlass_int8()` reports false.
+// One fused INT8 dequant GEMM (`int8_gemm.metal`) serves every shape, so `has_cutlass_int8()`
+// reports true and callers size their scratch for the fused path, as on CUDA.
 int cutlass_int8_selected_config(int64_t m, int64_t n, int64_t k) {
     (void)m;
     (void)n;
     (void)k;
-    return -1;
-}
-
-// SOL attention needs no planned workspace on Metal: report (stage, total) = (0, 0).
-int sol_attn_plan(int batch, int seq_len, int key_len, int num_heads, int n_tok, int64_t* out, int cap) {
-    (void)batch;
-    (void)seq_len;
-    (void)key_len;
-    (void)num_heads;
-    (void)n_tok;
-    if (out == NULL || cap < 2) {
-        return -1;
-    }
-    out[0] = 0;
-    out[1] = 0;
-    return 2;
+    return 0;
 }
 
 void dk_prewarm_ck_int8(void) {}
@@ -176,6 +169,11 @@ void dk_copy_2d_strided_bf16(const void* src_bf16, int64_t src_b_stride, int64_t
     DkCopy2dParams p = {src_b_stride, src_s_stride, dst_b_stride, dst_s_stride,
                         (uint64_t)b_count * (uint64_t)s_count * (uint64_t)cols, s_count, cols};
     const void* ptrs[2] = {src_bf16, dst_bf16};
+    if ((cols | src_b_stride | src_s_stride | dst_b_stride | dst_s_stride) % 8 == 0 &&
+        (((uintptr_t)src_bf16 | (uintptr_t)dst_bf16) & 15) == 0 && p.total / 8 <= UINT32_MAX) {
+        dk_k_linear("dk_copy_2d_strided_bf16_v8", stream, ptrs, 2, &p, sizeof(p), p.total / 8);
+        return;
+    }
     dk_k_linear("dk_copy_2d_strided_bf16", stream, ptrs, 2, &p, sizeof(p), p.total);
 }
 
@@ -326,6 +324,14 @@ static void dk_k_dequant(DkWeightLayout w, const void* weight, const void* scale
 void dk_fp8_dequant_tile(const uint8_t* w_fp8, const float* w_scales, int w_scale_is_scalar, void* out_tile,
                          int dtype_code, int64_t row_offset, int64_t row_count, int64_t k, void* stream) {
     DkWeightLayout w = {k, DK_W_FP8, 0, 0, 0, w_scale_is_scalar};
+    uint64_t total = (uint64_t)row_count * (uint64_t)k;
+    if (row_count > 0 && k > 0 && k % 16 == 0 && (dtype_code == 1 || dtype_code == 2) &&
+        (((uintptr_t)w_fp8 | (uintptr_t)out_tile) & 15) == 0 && total / 16 <= UINT32_MAX) {
+        DkDequantParams p = {w, row_offset, total, (uint32_t)dtype_code};
+        const void* ptrs[3] = {w_fp8, w_scales, out_tile};
+        dk_k_linear("dk_dequant_fp8_v16", stream, ptrs, 3, &p, sizeof(p), total / 16);
+        return;
+    }
     dk_k_dequant(w, w_fp8, w_scales, out_tile, dtype_code, row_offset, row_count, stream);
 }
 

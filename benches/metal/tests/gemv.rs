@@ -273,35 +273,39 @@ fn fp8_and_mxfp8_gemv_match_dequantized_reference() {
 #[test]
 fn copy_2d_strided_moves_only_the_addressed_rows() {
     let Some(gpu) = Gpu::open() else { return };
-    let (b, s, cols) = (3usize, 5usize, 7usize);
-    let (sb, ss, db, ds) = (50usize, 9usize, 60usize, 11usize);
-    let src: Vec<u16> = (0..b * sb).map(|i| i as u16 + 1).collect();
-    let dsrc = gpu.u16s(&src);
-    let dst = gpu.zeros(b * db * 2);
-    unsafe {
-        dinkster_kernels::dk_copy_2d_strided_bf16(
-            dsrc.ptr(),
-            sb as i64,
-            ss as i64,
-            dst.ptr(),
-            db as i64,
-            ds as i64,
-            b as i32,
-            s as i32,
-            cols as i32,
-            gpu.stream(),
-        );
-    }
-    gpu.sync();
-    let mut want = vec![0u16; b * db];
-    for bi in 0..b {
-        for si in 0..s {
-            for c in 0..cols {
-                want[bi * db + si * ds + c] = src[bi * sb + si * ss + c];
+    // The second shape has cols and strides in multiples of 8, which takes the vector kernel.
+    for &(b, s, cols, sb, ss, db, ds) in &[
+        (3usize, 5usize, 7usize, 50usize, 9usize, 60usize, 11usize),
+        (3, 5, 24, 136, 24, 200, 40),
+    ] {
+        let src: Vec<u16> = (0..b * sb).map(|i| i as u16 + 1).collect();
+        let dsrc = gpu.u16s(&src);
+        let dst = gpu.zeros(b * db * 2);
+        unsafe {
+            dinkster_kernels::dk_copy_2d_strided_bf16(
+                dsrc.ptr(),
+                sb as i64,
+                ss as i64,
+                dst.ptr(),
+                db as i64,
+                ds as i64,
+                b as i32,
+                s as i32,
+                cols as i32,
+                gpu.stream(),
+            );
+        }
+        gpu.sync();
+        let mut want = vec![0u16; b * db];
+        for bi in 0..b {
+            for si in 0..s {
+                for c in 0..cols {
+                    want[bi * db + si * ds + c] = src[bi * sb + si * ss + c];
+                }
             }
         }
+        assert_eq!(dst.read_u16(b * db), want, "cols={cols}");
     }
-    assert_eq!(dst.read_u16(b * db), want);
 }
 
 const IQ4NL: [i8; 16] = [
