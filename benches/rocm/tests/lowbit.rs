@@ -608,6 +608,187 @@ fn int8_dequant_epilogue_all_modes_and_embedding_gather() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Fused INT8 GEMM with dequant epilogue
+// ---------------------------------------------------------------------------------------------
+
+/// `launch_cutlass_int8_dequant` and its residual variant against exact int32 dot products and
+/// the CUTLASS epilogue's rounding points: `t = out(acc * xs[m] * ws[n] + bias[n])`, then
+/// `out(t * rscale[n] + resid[m, n])`. On a 32-WGP gfx12 GPU the shapes reach every kernel the
+/// launcher picks (the GEMV at M <= 4, 32x32, 32x64, 64x64 and 64x128 tiles, and 128x128 tiles
+/// with 8 and 16 waves), with M, N and K tails. Large shapes compare a fixed sample of rows so
+/// the host reference stays fast. Other GPUs decline, and the test skips there.
+#[test]
+fn fused_int8_gemm_dequant_matches_exact_dot_products() {
+    let Some(gpu) = Gpu::open() else { return };
+    let mut rng = Rng::new(46);
+    let shapes: [(usize, usize, usize); 9] = [
+        (1, 72, 4112),
+        (3, 200, 48),
+        (37, 200, 1040),
+        (40, 3072, 1040),
+        (100, 2048, 1040),
+        (200, 2112, 1040),
+        (520, 2056, 2064),
+        (1024, 1280, 4096),
+        (1024, 4224, 4112),
+    ];
+    for (m, n, k) in shapes {
+        let a = rand_i8(&mut rng, m * k);
+        let b = rand_i8(&mut rng, n * k);
+        let xs: Vec<f32> = (0..m).map(|_| 1e-3 * (1.0 + rng.f32(0.5))).collect();
+        let ws: Vec<f32> = (0..n).map(|_| 1e-3 * (1.0 + rng.f32(0.5))).collect();
+        let (da, db, dxs, dws) = (i8s(&gpu, &a), i8s(&gpu, &b), gpu.f32s(&xs), gpu.f32s(&ws));
+        let rows: Vec<usize> = if m * n * k <= 1 << 28 {
+            (0..m).collect()
+        } else {
+            [0, 1, 15, 16, 127, 128, 129, m / 2, m - 2, m - 1].to_vec()
+        };
+        let acc: Vec<i32> = rows
+            .iter()
+            .flat_map(|&r| {
+                let ar = &a[r * k..(r + 1) * k];
+                b.chunks(k)
+                    .map(|br| {
+                        ar.iter()
+                            .zip(br)
+                            .map(|(&x, &y)| x as i32 * y as i32)
+                            .sum::<i32>()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for dt in [BF16, F16, F32] {
+            let esz = if dt == F32 { 4 } else { 2 };
+            let bias = vec_dt(&mut rng, n, 1.0, dt);
+            let rscale = vec_dt(&mut rng, n, 1.5, dt);
+            let resid = vec_dt(&mut rng, m * n, 4.0, dt);
+            let (dbias, drs, dres) = (
+                upload(&gpu, &bias, dt),
+                upload(&gpu, &rscale, dt),
+                upload(&gpu, &resid, dt),
+            );
+            for (residual, with_bias) in [(false, true), (false, false), (true, true)] {
+                let out = gpu.zeros(m * n * esz);
+                let bias_ptr = if with_bias {
+                    dbias.ptr() as *const c_void
+                } else {
+                    null()
+                };
+                let ok = unsafe {
+                    if residual {
+                        kernels::launch_cutlass_int8_dequant_residual(
+                            da.ptr(),
+                            db.ptr(),
+                            dxs.ptr(),
+                            dws.ptr(),
+                            bias_ptr,
+                            drs.ptr(),
+                            dres.ptr(),
+                            out.ptr(),
+                            m as i64,
+                            n as i64,
+                            k as i64,
+                            dt as i32,
+                            gpu.stream(),
+                        )
+                    } else {
+                        kernels::launch_cutlass_int8_dequant(
+                            da.ptr(),
+                            db.ptr(),
+                            dxs.ptr(),
+                            dws.ptr(),
+                            bias_ptr,
+                            out.ptr(),
+                            m as i64,
+                            n as i64,
+                            k as i64,
+                            dt as i32,
+                            gpu.stream(),
+                        )
+                    }
+                };
+                assert!(ok, "fused int8 GEMM declined m={m} n={n} k={k} dt={dt}");
+                gpu.sync();
+                let all = read_dt(&out, m * n, dt);
+                let mut got = Vec::with_capacity(rows.len() * n);
+                let mut want = Vec::with_capacity(rows.len() * n);
+                for (ri, &r) in rows.iter().enumerate() {
+                    for col in 0..n {
+                        let mut v = acc[ri * n + col] as f32 * xs[r];
+                        v *= ws[col];
+                        if with_bias {
+                            v += bias[col];
+                        }
+                        let mut t = rnd(v, dt);
+                        if residual {
+                            t = rnd(t * rscale[col] + resid[r * n + col], dt);
+                        }
+                        got.push(all[r * n + col]);
+                        want.push(t);
+                    }
+                }
+                assert_close(
+                    &format!(
+                        "fused int8 m={m} n={n} k={k} dt={dt} residual={residual} bias={with_bias}"
+                    ),
+                    &got,
+                    &want,
+                    0.0,
+                    0.0,
+                );
+            }
+        }
+    }
+
+    // Declined cases return false and leave the output alone, so the caller falls back.
+    let (da, dxs) = (gpu.zeros(64 * 48), gpu.zeros(256));
+    let out = gpu.zeros(64 * 64 * 2);
+    unsafe {
+        let launch = |a: *mut c_void, k: i64| {
+            kernels::launch_cutlass_int8_dequant(
+                a,
+                da.ptr(),
+                dxs.ptr(),
+                dxs.ptr(),
+                null(),
+                out.ptr(),
+                4,
+                4,
+                k,
+                BF16 as i32,
+                gpu.stream(),
+            )
+        };
+        assert!(!launch(da.ptr(), 40), "K not a multiple of 16");
+        assert!(!launch(da.at(8), 32), "A not 16-byte aligned");
+        assert!(launch(da.ptr(), 0), "K == 0 writes nothing and succeeds");
+        assert!(
+            !kernels::launch_cutlass_int8_dequant_residual(
+                da.ptr(),
+                da.ptr(),
+                dxs.ptr(),
+                dxs.ptr(),
+                null(),
+                null(),
+                out.ptr(),
+                out.ptr(),
+                4,
+                4,
+                32,
+                BF16 as i32,
+                gpu.stream(),
+            ),
+            "residual without rscale"
+        );
+    }
+    gpu.sync();
+    assert!(
+        out.read_u16(64 * 64).iter().all(|&v| v == 0),
+        "a declined launch wrote output"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
 // INT8 ConvRot fused GEMV
 // ---------------------------------------------------------------------------------------------
 
