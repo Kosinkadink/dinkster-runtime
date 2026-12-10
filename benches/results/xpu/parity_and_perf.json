@@ -1,0 +1,588 @@
+{
+ "backend": "xpu",
+ "device": "Intel Arc B570 (Xe2 Battlemage, 16-wide subgroups, 10 GiB), LesserRipperPC, Linux, Level Zero",
+ "dinkster_runtime_commit": "98ec0e1c22f688562e6cf4d5ed2b81f330a4d5b6",
+ "dinkster_cli_sha256": "2d847108d5813a1993d703b74330da9d5a4919fbd8e72866c5b6ff490142c581",
+ "budget_gib": 9.0,
+ "cuda_reference_device": "NVIDIA RTX PRO 6000 Blackwell 96 GB on RipperPC (GPU-73bdaf24)",
+ "comfyui_reference": "Comfy-Org/ComfyUI 40a0d32dbfa7ff33b681854dd58e11591a93f401 on CPU in FP32",
+ "rulings": [
+  "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7559355477",
+  "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7562158359"
+ ],
+ "method": "The captures every #2332 backend scores against: ComfyUI runs each family once on the CPU in FP32 (start latent, conditioning, sigmas, every step's denoised latent), and benches/xpu/e2e_replay.py sends that exact input to dinkster-cli serve as one diffusion_sample request, so XPU, CUDA and ComfyUI see identical inputs. Measure 1 scores one model evaluation (the model output) against CUDA's. Measure 2 runs the 4-step trajectory from the captured start and 7 starts x_init * (1 + 2^-9 * N(0, 1)) (float32 noise from numpy default_rng(1..7)); these are the inputs CUDA's 8-start mean was measured on (sha256 of all 40 start latents checked equal). Measure 3 compares greedy Qwen3 decode token ids.",
+ "single_op": {
+  "suite": "cargo test --release -p dinkster-kernels --no-default-features --features xpu",
+  "reference": "FP32 CPU references (max_abs_diff and cosine per op)",
+  "passed": 39,
+  "failed": 0,
+  "ignored": 0
+ },
+ "diffusion": {
+  "sd15": {
+   "model": "SD1.5 (ConvUNet), BF16 compute",
+   "checkpoint": "v1-5-pruned-emaonly-fp16.safetensors",
+   "checkpoint_sha256": "e9476a13728cd75d8279f6ec8bad753a66a1957ca375a1464dc63b37db6e3916",
+   "reference": {
+    "steps": 4,
+    "sampler": "euler",
+    "scheduler": "normal",
+    "cfg": 7.0,
+    "guidance": null,
+    "width": 512,
+    "height": 512,
+    "frames": null,
+    "seed": 42
+   },
+   "measure_1_single_model_evaluation": {
+    "xpu_vs_cuda_cosine": 0.9996798,
+    "xpu_vs_comfyui_fp32_cosine": 0.9998612,
+    "cuda_vs_comfyui_fp32_cosine": 0.9997888,
+    "gate_min": 0.9995,
+    "pass": true
+   },
+   "measure_2_four_step_eight_starts_vs_comfyui_fp32": {
+    "xpu_per_start": [
+     0.9899761,
+     0.988266,
+     0.9858571,
+     0.9929812,
+     0.9925667,
+     0.9919919,
+     0.9903459,
+     0.9907946
+    ],
+    "cuda_per_start": [
+     0.9857645,
+     0.9891406,
+     0.9888932,
+     0.9896696,
+     0.9900627,
+     0.9937295,
+     0.9900042,
+     0.9899326
+    ],
+    "xpu_mean": 0.9903475,
+    "cuda_mean": 0.9896496,
+    "xpu_range": [
+     0.9858571,
+     0.9929812
+    ],
+    "cuda_range": [
+     0.9857645,
+     0.9937295
+    ],
+    "xpu_minus_cuda": 0.0006978,
+    "xpu_below_cuda_starts": 3,
+    "allowance": 0.005,
+    "pass": true
+   },
+   "information_four_step_captured_start": {
+    "xpu_vs_comfyui_fp32_cosine": 0.9899761,
+    "cuda_vs_comfyui_fp32_cosine": 0.9856826,
+    "xpu_vs_cuda_cosine": 0.9880463,
+    "literal_0_9995": false
+   },
+   "exec_ms": {
+    "xpu_single_evaluation_including_load": 3777.4,
+    "xpu_4step_including_load": 2790.7,
+    "cuda_4step_including_load": 1119.8
+   },
+   "per_step_model_output_from_fp32_state_vs_comfyui_fp32": {
+    "cuda": [
+     0.9997901,
+     0.999786,
+     0.9997323,
+     0.9954811
+    ]
+   }
+  },
+  "sdxl": {
+   "model": "SDXL base 1.0 (ConvUNet)",
+   "checkpoint": "sd_xl_base_1.0.safetensors",
+   "checkpoint_sha256": "31e35c80fc4829d14f90153f4c74cd59c90b779f6afe05a74cd6120b893f7e5b",
+   "reference": {
+    "steps": 4,
+    "sampler": "euler",
+    "scheduler": "normal",
+    "cfg": 7.0,
+    "guidance": null,
+    "width": 1024,
+    "height": 1024,
+    "frames": null,
+    "seed": 42
+   },
+   "measure_1_single_model_evaluation": {
+    "xpu_vs_cuda_cosine": 0.9997044,
+    "xpu_vs_comfyui_fp32_cosine": 0.9998573,
+    "cuda_vs_comfyui_fp32_cosine": 0.9998244,
+    "gate_min": 0.9995,
+    "pass": true
+   },
+   "measure_2_four_step_eight_starts_vs_comfyui_fp32": {
+    "xpu_per_start": [
+     0.9889405,
+     0.9893398,
+     0.9896968,
+     0.9896085,
+     0.988585,
+     0.9877267,
+     0.9906074,
+     0.9907785
+    ],
+    "cuda_per_start": [
+     0.994193,
+     0.9933228,
+     0.9952615,
+     0.993773,
+     0.9940673,
+     0.9957482,
+     0.9942713,
+     0.9956115
+    ],
+    "xpu_mean": 0.9894104,
+    "cuda_mean": 0.9945311,
+    "xpu_range": [
+     0.9877267,
+     0.9907785
+    ],
+    "cuda_range": [
+     0.9933228,
+     0.9957482
+    ],
+    "xpu_minus_cuda": -0.0051207,
+    "xpu_below_cuda_starts": 8,
+    "allowance": 0.005,
+    "pass": false
+   },
+   "information_four_step_captured_start": {
+    "xpu_vs_comfyui_fp32_cosine": 0.9889405,
+    "cuda_vs_comfyui_fp32_cosine": 0.9884132,
+    "xpu_vs_cuda_cosine": 0.9910396,
+    "literal_0_9995": false
+   },
+   "exec_ms": {
+    "xpu_single_evaluation_including_load": 4777.9,
+    "xpu_4step_including_load": 8955.4,
+    "cuda_4step_including_load": 2161.6
+   },
+   "per_step_model_output_from_fp32_state_vs_comfyui_fp32": {
+    "xpu": [
+     0.9998573,
+     0.9998535,
+     0.9998249,
+     0.9964844
+    ],
+    "cuda": [
+     0.9998243,
+     0.9998031,
+     0.9997786,
+     0.9961452
+    ]
+   },
+   "xpu_latent_after_k_steps_vs_fp32_state": [
+    0.997774,
+    0.9968287,
+    0.988779,
+    0.9889405
+   ],
+   "xpu_final_from_fp32_state": {
+    "x_step1": 0.9996241,
+    "x_step2": 0.9998095,
+    "x_step3": 0.9999971
+   }
+  },
+  "zimage": {
+   "model": "Z-Image Turbo BF16 (NextDiT)",
+   "checkpoint": "z_image_turbo_bf16.safetensors",
+   "checkpoint_sha256": "2407613050b809ffdff18a4ac99af83ea6b95443ecebdf80e064a79c825574a6",
+   "reference": {
+    "steps": 4,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "cfg": 1.0,
+    "guidance": null,
+    "width": 512,
+    "height": 512,
+    "frames": null,
+    "seed": 42
+   },
+   "measure_1_single_model_evaluation": {
+    "xpu_vs_cuda_cosine": 0.9998225,
+    "xpu_vs_comfyui_fp32_cosine": 0.9997257,
+    "cuda_vs_comfyui_fp32_cosine": 0.9998386,
+    "gate_min": 0.9995,
+    "pass": true
+   },
+   "measure_2_four_step_eight_starts_vs_comfyui_fp32": {
+    "xpu_per_start": [
+     0.9948083,
+     0.9859055,
+     0.9929296,
+     0.9929184,
+     0.9871668,
+     0.9950363,
+     0.9937633,
+     0.9951984
+    ],
+    "cuda_per_start": [
+     0.9928965,
+     0.9955928,
+     0.9968522,
+     0.9952692,
+     0.9966492,
+     0.9959597,
+     0.9923685,
+     0.9963566
+    ],
+    "xpu_mean": 0.9922158,
+    "cuda_mean": 0.9952431,
+    "xpu_range": [
+     0.9859055,
+     0.9951984
+    ],
+    "cuda_range": [
+     0.9923685,
+     0.9968522
+    ],
+    "xpu_minus_cuda": -0.0030273,
+    "xpu_below_cuda_starts": 6,
+    "allowance": 0.005,
+    "pass": true
+   },
+   "information_four_step_captured_start": {
+    "xpu_vs_comfyui_fp32_cosine": 0.9948083,
+    "cuda_vs_comfyui_fp32_cosine": 0.9927817,
+    "xpu_vs_cuda_cosine": 0.9951944,
+    "literal_0_9995": false
+   },
+   "exec_ms": {
+    "xpu_single_evaluation_including_load": 5210.5,
+    "xpu_4step_including_load": 4345.2,
+    "cuda_4step_including_load": 1528.3
+   },
+   "per_step_model_output_from_fp32_state_vs_comfyui_fp32": {
+    "cuda": [
+     0.9998386,
+     0.9996484,
+     0.9998588,
+     0.9999121
+    ]
+   }
+  },
+  "flux": {
+   "model": "Flux.1 dev FP8 E4M3FN (Flux)",
+   "checkpoint": "flux1-dev-fp8.safetensors",
+   "checkpoint_sha256": "8e91b68084b53a7fc44ed2a3756d821e355ac1a7b6fe29be760c1db532f3d88a",
+   "reference": {
+    "steps": 4,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "cfg": 1.0,
+    "guidance": 3.5,
+    "width": 512,
+    "height": 512,
+    "frames": null,
+    "seed": 42
+   },
+   "measure_1_single_model_evaluation": {
+    "xpu_vs_cuda_cosine": 0.9996088,
+    "xpu_vs_comfyui_fp32_cosine": 0.9998863,
+    "cuda_vs_comfyui_fp32_cosine": 0.9995408,
+    "gate_min": 0.9995,
+    "pass": true
+   },
+   "measure_2_four_step_eight_starts_vs_comfyui_fp32": {
+    "xpu_per_start": [
+     0.9995654,
+     0.9994586,
+     0.9996261,
+     0.9996082,
+     0.9995457,
+     0.9994312,
+     0.9996574,
+     0.999466
+    ],
+    "cuda_per_start": [
+     0.9984226,
+     0.9983594,
+     0.9985421,
+     0.9987738,
+     0.9985118,
+     0.9986253,
+     0.9984809,
+     0.998655
+    ],
+    "xpu_mean": 0.9995448,
+    "cuda_mean": 0.9985464,
+    "xpu_range": [
+     0.9994312,
+     0.9996574
+    ],
+    "cuda_range": [
+     0.9983594,
+     0.9987738
+    ],
+    "xpu_minus_cuda": 0.0009985,
+    "xpu_below_cuda_starts": 0,
+    "allowance": 0.005,
+    "pass": true
+   },
+   "information_four_step_captured_start": {
+    "xpu_vs_comfyui_fp32_cosine": 0.9995654,
+    "cuda_vs_comfyui_fp32_cosine": 0.9988209,
+    "xpu_vs_cuda_cosine": 0.9989741,
+    "literal_0_9995": true
+   },
+   "exec_ms": {
+    "xpu_single_evaluation_including_load": 3070.6,
+    "xpu_4step_including_load": 7123.4,
+    "cuda_4step_including_load": 1327.4
+   }
+  },
+  "wan": {
+   "model": "Wan 2.1 T2V 1.3B BF16 (Video-DiT)",
+   "checkpoint": "wan2.1_t2v_1.3B_bf16.safetensors",
+   "checkpoint_sha256": "6f999b0d6cb9a72b3d98ac386ed96f57f8cecae13994a69232514ea4974ad5fd",
+   "reference": {
+    "steps": 4,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "cfg": 5.0,
+    "guidance": null,
+    "width": 832,
+    "height": 480,
+    "frames": 9,
+    "seed": 42
+   },
+   "measure_1_single_model_evaluation": {
+    "xpu_vs_cuda_cosine": 0.9995762,
+    "xpu_vs_comfyui_fp32_cosine": 0.9985092,
+    "cuda_vs_comfyui_fp32_cosine": 0.9985169,
+    "gate_min": 0.9995,
+    "pass": true
+   },
+   "measure_2_four_step_eight_starts_vs_comfyui_fp32": {
+    "xpu_per_start": [
+     0.9963486,
+     0.9963375,
+     0.9963522,
+     0.9963623,
+     0.9963497,
+     0.996338,
+     0.9963467,
+     0.9963403
+    ],
+    "cuda_per_start": [
+     0.9962836,
+     0.996253,
+     0.9962715,
+     0.9962924,
+     0.9962733,
+     0.9963002,
+     0.9962664,
+     0.9962946
+    ],
+    "xpu_mean": 0.9963469,
+    "cuda_mean": 0.9962794,
+    "xpu_range": [
+     0.9963375,
+     0.9963623
+    ],
+    "cuda_range": [
+     0.996253,
+     0.9963002
+    ],
+    "xpu_minus_cuda": 6.75e-05,
+    "xpu_below_cuda_starts": 0,
+    "allowance": 0.005,
+    "pass": true
+   },
+   "information_four_step_captured_start": {
+    "xpu_vs_comfyui_fp32_cosine": 0.9963486,
+    "cuda_vs_comfyui_fp32_cosine": 0.9962836,
+    "xpu_vs_cuda_cosine": 0.9981801,
+    "literal_0_9995": false
+   },
+   "exec_ms": {
+    "xpu_single_evaluation_including_load": 2182.1,
+    "xpu_4step_including_load": 6434.6,
+    "cuda_4step_including_load": 989.9
+   }
+  }
+ },
+ "llm": {
+  "qwen3_4b_q8_0_gguf": {
+   "source": "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q8_0.gguf",
+   "source_sha256": "8c2f07f26af9747e41988551106f149b03eb9b5cb6df636027b6bf6278473300",
+   "renamed_sha256": "6989dd1a208287c4d39360c33719b7f1022ca6976ebcc5114a02e8462dbb920a",
+   "renamed_with": "benches/metal/qwen3_gguf_hf_names.py",
+   "prompt": "Qwen3 chat template, thinking disabled: Explain in three sentences why the sky is blue.",
+   "prompt_ids": [
+    151644,
+    872,
+    198,
+    840,
+    20772,
+    304,
+    2326,
+    22870,
+    3170,
+    279,
+    12884,
+    374,
+    6303,
+    13,
+    151645,
+    198,
+    151644,
+    77091,
+    198,
+    151667,
+    271,
+    151668,
+    271
+   ],
+   "max_new_tokens": 64,
+   "greedy": true,
+   "xpu_generated_ids": [
+    785,
+    12884,
+    7952,
+    6303,
+    1576,
+    34615,
+    304,
+    279,
+    9237,
+    594,
+    16566,
+    44477,
+    23327,
+    92859,
+    315,
+    3100,
+    11,
+    1075,
+    6303,
+    11,
+    803,
+    29720,
+    1091,
+    5021,
+    92859,
+    11,
+    1741,
+    438,
+    2518,
+    13,
+    1096,
+    71816,
+    374,
+    2598,
+    13255,
+    62969,
+    71816,
+    13,
+    3197,
+    39020,
+    28833,
+    279,
+    16566,
+    11,
+    279,
+    6303,
+    3100,
+    374,
+    36967,
+    304,
+    678,
+    17961,
+    11,
+    3259,
+    279,
+    12884,
+    4994,
+    6303,
+    311,
+    36543,
+    389,
+    279,
+    4910,
+    13
+   ],
+   "cuda_generated_ids": [
+    785,
+    12884,
+    7952,
+    6303,
+    1576,
+    34615,
+    304,
+    279,
+    9237,
+    594,
+    16566,
+    44477,
+    23327,
+    92859,
+    315,
+    3100,
+    11,
+    1075,
+    6303,
+    11,
+    803,
+    29720,
+    1091,
+    5021,
+    92859,
+    11,
+    1741,
+    438,
+    2518,
+    13,
+    1096,
+    71816,
+    374,
+    2598,
+    13255,
+    62969,
+    71816,
+    13,
+    3197,
+    39020,
+    28833,
+    279,
+    16566,
+    11,
+    279,
+    6303,
+    3100,
+    374,
+    36967,
+    304,
+    678,
+    17961,
+    11,
+    3259,
+    279,
+    12884,
+    4994,
+    6303,
+    311,
+    36543,
+    389,
+    279,
+    4910,
+    13
+   ],
+   "cuda_device": "NVIDIA RTX 5070 Ti, CUDA 13.0.2 (dinkster-runtime d11617e)",
+   "matching_tokens": 64,
+   "pass": true,
+   "xpu_prefill_ms": 162.0,
+   "xpu_decode_tok_per_s": 14.48,
+   "cuda_decode_tok_per_s": 62.53
+  }
+ }
+}
