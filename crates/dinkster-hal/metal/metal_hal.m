@@ -411,6 +411,7 @@ enum { DK_OP_DISPATCH = 0, DK_OP_SIGNAL = 1, DK_OP_WAIT = 2, DK_OP_MPS_GEMM = 3 
     NSArray<MPSNDArray*>* _mps_src;
     MPSNDArray* _mps_dst;
     double _mps_alpha;
+    double _mps_beta;
     NSString* _label;
 }
 @end
@@ -574,9 +575,9 @@ static void dk_stream_encode_locked(DkMtlStream* s, DkMtlOp* op) {
         if (s->_mm[idx] == nil) {
             s->_mm[idx] = [[MPSNDArrayMatrixMultiplication alloc] initWithDevice:s->_device
                                                                      sourceCount:op->_mps_src.count];
-            s->_mm[idx].beta = 1.0;
         }
         s->_mm[idx].alpha = op->_mps_alpha;
+        s->_mm[idx].beta = op->_mps_beta;
         [s->_mm[idx] encodeToCommandBuffer:s->_cb sourceArrays:op->_mps_src destinationArray:op->_mps_dst];
         dk_stream_note_work_locked(s, op->_label);
     } else if (op->_kind == DK_OP_DISPATCH) {
@@ -1838,10 +1839,12 @@ static MPSNDArray* dk_mps_matrix(const void* p, MPSDataType type, NSUInteger row
     return [[MPSNDArray alloc] initWithBuffer:buf offset:off descriptor:d];
 }
 
-// Encodes C = alpha * (A @ B^T) (+ bias) with Apple's MPSNDArrayMatrixMultiplication, which runs
-// 5 to 10% faster than the HAL kernels on the same shapes. Returns 1 when the caller should use
-// the HAL kernel instead: f32, mixed-precision or accumulating (beta != 0) GEMMs, bf16 before
-// Apple9 (no native bfloat matrix units), or macOS before 15.
+// Encodes C = alpha * (A @ B^T) + bias or alpha * (A @ B^T) + beta * C with Apple's
+// MPSNDArrayMatrixMultiplication, which runs 5 to 10% faster than the HAL kernels on the same
+// shapes; its third source broadcasts a [1, N] bias, and reading C as that source in place is
+// exact. Returns 1 when the caller should use the HAL kernel instead: f32 or mixed-precision
+// GEMMs, a bias together with beta != 0, bf16 before Apple9 (no native bfloat matrix units), or
+// macOS before 15.
 static int dk_gemm_mps(DkMtlStream* s, int dtype_code, const void* A, const void* B, const void* bias, void* C,
                        int64_t M, int64_t N, int64_t K, float alpha, float beta) {
     static int has_packed_rows = -1;
@@ -1849,7 +1852,7 @@ static int dk_gemm_mps(DkMtlStream* s, int dtype_code, const void* A, const void
         has_packed_rows = [MPSNDArrayDescriptor instancesRespondToSelector:@selector(setPreferPackedRows:)] &&
                           getenv("DK_METAL_NO_MPS_GEMM") == NULL;
     }
-    if (beta != 0.0f || !has_packed_rows) {
+    if ((beta != 0.0f && bias != NULL) || !has_packed_rows) {
         return 1;
     }
     MPSDataType type;
@@ -1874,6 +1877,10 @@ static int dk_gemm_mps(DkMtlStream* s, int dtype_code, const void* A, const void
             return -2;
         }
         op->_mps_src = @[ a, b, bi ];
+        op->_mps_beta = 1.0;
+    } else if (beta != 0.0f) {
+        op->_mps_src = @[ a, b, c ];
+        op->_mps_beta = beta;
     } else {
         op->_mps_src = @[ a, b ];
     }

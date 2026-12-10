@@ -312,6 +312,41 @@ fn test_metal_gemm_matches_fp64_reference() {
             .collect();
         let tol = if dtype == DType::F16 { 2e-3 } else { 8e-3 };
         assert_close(&format!("{dtype:?}+bias"), &got, &want, tol, tol);
+
+        // Accumulate into the same C with beta = 0.5 and no bias, as residual adds do.
+        unsafe {
+            be.gemm_float_raw(
+                a.as_ptr(),
+                b.as_ptr(),
+                std::ptr::null(),
+                c.as_mut_ptr(),
+                m,
+                n,
+                k,
+                dtype,
+                1.0,
+                0.5,
+            )
+            .unwrap();
+        }
+        be.sync_compute().unwrap();
+        let acc: Vec<f64> = match dtype {
+            DType::F16 => c
+                .download_vec::<f16>(0, m * n)
+                .unwrap()
+                .iter()
+                .map(|v| v.to_f64())
+                .collect(),
+            _ => c
+                .download_vec::<bf16>(0, m * n)
+                .unwrap()
+                .iter()
+                .map(|v| v.to_f64())
+                .collect(),
+        };
+        let prod = ref_gemm(&a64, &b64, m, n, k);
+        let want: Vec<f64> = (0..m * n).map(|i| prod[i] + 0.5 * got[i]).collect();
+        assert_close(&format!("{dtype:?}+beta"), &acc, &want, tol, tol);
     }
 
     // INT8 -> INT32 must be exact, including K large enough to overflow FP32 mantissas.
