@@ -833,15 +833,35 @@ pub struct DeviceContext {
     deferred: Mutex<Vec<(DeviceAlloc, u64, u64)>>,
 }
 
-fn subgroup_size(info: &PhysicalDeviceInfo) -> u32 {
-    let Ok(inst) = instance() else { return 0 };
+/// The device's default subgroup size and whether compute shaders get clustered subgroup
+/// operations with subgroups of at least 8 invocations (see `ShaderCaps::subgroup_clustered`).
+fn subgroup_caps(info: &PhysicalDeviceInfo) -> (u32, bool) {
+    let Ok(inst) = instance() else {
+        return (0, false);
+    };
     let mut sub = vk::PhysicalDeviceSubgroupProperties::default();
+    let mut s13 = vk::PhysicalDeviceVulkan13Properties::default();
+    let is13 = info.api_version >= vk::API_VERSION_1_3;
     let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut sub);
+    if is13 {
+        props = props.push_next(&mut s13);
+    }
     unsafe {
         inst.instance
             .get_physical_device_properties2(info.handle, &mut props)
     };
-    sub.subgroup_size
+    // Without subgroup size control the driver compiles with its default size.
+    let min_size = if is13 {
+        s13.min_subgroup_size
+    } else {
+        sub.subgroup_size
+    };
+    let clustered = sub.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
+        && sub
+            .supported_operations
+            .contains(vk::SubgroupFeatureFlags::CLUSTERED)
+        && min_size >= 8;
+    (sub.subgroup_size, clustered)
 }
 
 fn pick_families(fams: &[vk::QueueFamilyProperties]) -> Option<(u32, u32, u32)> {
@@ -941,6 +961,7 @@ impl DeviceContext {
                     .get_physical_device_features2(info.handle, &mut q)
             };
             let base = q.features;
+            let (sub_size, sub_clustered) = subgroup_caps(info);
             caps = ShaderCaps {
                 int64: base.shader_int64 != 0,
                 int16: base.shader_int16 != 0,
@@ -948,7 +969,11 @@ impl DeviceContext {
                 storage8: s12.storage_buffer8_bit_access != 0,
                 float16: s12.shader_float16 != 0,
                 int8: s12.shader_int8 != 0,
-                subgroup_size: subgroup_size(info),
+                subgroup_size: sub_size,
+                // DINKSTER_VULKAN_SUBGROUP_OPS=0 keeps the shared-memory reductions, for
+                // comparing both variants on one device.
+                subgroup_clustered: sub_clustered
+                    && std::env::var("DINKSTER_VULKAN_SUBGROUP_OPS").as_deref() != Ok("0"),
                 coop_f16: false,
                 coop_bf16: false,
             };

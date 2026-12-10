@@ -1,38 +1,58 @@
 // Exact attention softmax(Q K^T * scale [+ bias]) V with an online softmax and FP32
 // accumulation. A workgroup owns BR query rows of one (batch, head) and streams the keys in
-// tiles of BC rows through shared memory: the BR x BC scores of a tile, a per-row update of the
-// running maximum and sum, then the P V product into per-thread FP32 accumulators. K and V
-// tiles share one buffer, so the shared footprint stays below 32 KiB for every head size.
+// tiles of BC rows through shared memory. TPR adjacent invocations share a query row: each
+// scores BC / TPR keys of the tile, the row maximum and sum are reduced across those TPR
+// invocations (clustered subgroup operations, or shared memory in the SCALAR variants for
+// devices without them), and each accumulates DMAX / TPR output columns of P V in FP32.
+// Q, K and V move as 4-element vectors, with one 8- or 16-byte load per vector when every
+// operand is 4-element aligned (F_VEC4). K and V tiles share one buffer, so the shared
+// footprint stays below 32 KiB for every head size.
+//
+// A dispatch covers the tiles t0 .. t1 - 1 of the batch * heads * query-tile space, so the
+// host splits long sequences into dispatches of bounded duration.
 //
 // TILE:   general Q/K/V/O strides per batch, row and head, grouped-query heads
 //         (kv head = head / ratio), as `dk_flash_attn_*`, `dk_fa2_fwd` and `dk_sdpa_f32` need.
 // MASKED: the `[B, S, row stride]` layouts of `dk_masked_biased_sdpa_bf16` and
 //         `dk_strided_sdpa_f32` with an optional FP32 bias `[bias_heads, S, S]` and optional
 //         per-batch valid key counts.
-//! variant ATTN_TILE_D64 DMAX=64 MASKED=0
-//! variant ATTN_TILE_D128 DMAX=128 MASKED=0
-//! variant ATTN_TILE_D256 DMAX=256 MASKED=0
-//! variant ATTN_MASKED_D128 DMAX=128 MASKED=1
+//! variant ATTN_TILE_D64 DMAX=64 MASKED=0 SUBGROUP=1
+//! variant ATTN_TILE_D128 DMAX=128 MASKED=0 SUBGROUP=1
+//! variant ATTN_TILE_D256 DMAX=256 MASKED=0 SUBGROUP=1
+//! variant ATTN_MASKED_D128 DMAX=128 MASKED=1 SUBGROUP=1
+//! variant ATTN_TILE_D64_SCALAR DMAX=64 MASKED=0 SUBGROUP=0
+//! variant ATTN_TILE_D128_SCALAR DMAX=128 MASKED=0 SUBGROUP=0
+//! variant ATTN_TILE_D256_SCALAR DMAX=256 MASKED=0 SUBGROUP=0
+//! variant ATTN_MASKED_D128_SCALAR DMAX=128 MASKED=1 SUBGROUP=0
 
-#define NT 128
-layout(local_size_x = NT) in;
+#if SUBGROUP
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
 
 #if DMAX == 64
+#define NT 128
 #define BR 32
 #define BC 32
 #elif DMAX == 128
+#define NT 128
 #define BR 16
 #define BC 32
 #else
+#define NT 64
 #define BR 8
 #define BC 16
 #endif
-// Threads per query row in the P V product and output columns each of them owns.
+layout(local_size_x = NT) in;
+// Invocations per query row (the cluster size of the row reductions, at most 8 so that every
+// device with clustered operations and a minimum subgroup size of 8 runs it), scores per
+// invocation and 4-element output vectors per invocation.
 #define TPR (NT / BR)
-#define DPT (DMAX / TPR)
-// Shared row stride: one float of padding puts the key rows that adjacent threads read in the
-// score loop on different banks.
-#define RS (DMAX + 1)
+#define SPT (BC / TPR)
+#define D4 (DMAX / 4)
+#define VPT (D4 / TPR)
+// Shared row stride in vectors: one vector of padding puts the key rows that adjacent
+// invocations read in the score loop on different banks.
+#define RS4 (D4 + 1)
 
 // `flags`: bits 0-1 element type (DT_*), then the options below.
 #define F_CAUSAL 4      // key <= row + skv - sq (bottom-right aligned)
@@ -42,6 +62,10 @@ layout(local_size_x = NT) in;
 #define F_MIN_ONE 64    // a row whose keys are all masked still attends to key 0
 #define F_BIAS 128      // add bias[bias_heads == 1 ? 0 : head, row, key]
 #define F_VALID 256     // keys at or after valid[batch] are masked
+#define F_VEC4 512      // head size, strides and Q/K/V/O addresses are 4-element aligned
+
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer PU16x4 { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer PF32x4 { vec4 v[]; };
 
 #if MASKED
 layout(push_constant, std430) uniform Args {
@@ -54,19 +78,21 @@ layout(push_constant, std430) uniform Args {
     int64_t qs;
     int64_t ks;
     int64_t vs;
-    int nb;
+    int t0;
+    int t1;
     int s;
     int heads;
     int hd;
     int bias_heads;
     int flags;
     float scale;
-    int pad;
 } pc;
 #define SQ pc.s
 #define SKV pc.s
 #define HQ pc.heads
 #define RATIO 1
+#define HD pc.hd
+#define FLAGS pc.flags
 int64_t q_off(int b, int h, int row) {
     return (int64_t(b) * int64_t(pc.s) + int64_t(row)) * pc.qs + int64_t(h) * int64_t(pc.hd);
 }
@@ -98,19 +124,21 @@ layout(push_constant, std430) uniform Args {
     int kh;
     int vh;
     int oh;
-    int nb;
+    int t0;
+    int t1;
     int sq;
     int skv;
     int hq;
     int ratio;
-    int hd;
-    int flags;
+    int hd_flags;   // head size in bits 0-15, `flags` above
     float scale;
 } pc;
 #define SQ pc.sq
 #define SKV pc.skv
 #define HQ pc.hq
 #define RATIO pc.ratio
+#define HD (pc.hd_flags & 0xffff)
+#define FLAGS (pc.hd_flags >> 16)
 int64_t q_off(int b, int h, int row) {
     return int64_t(b) * pc.qb + int64_t(row) * int64_t(pc.qs) + int64_t(h) * int64_t(pc.qh);
 }
@@ -125,18 +153,17 @@ int64_t o_off(int b, int h, int row) {
 }
 #endif
 
-shared float sQ[BR * RS];
-shared float sKV[BC * RS];
+shared vec4 sQ[BR * RS4];
+shared vec4 sKV[BC * RS4];
 shared float sP[BR * BC];
-shared float sM[BR];
-shared float sL[BR];
-shared float sA[BR];
-shared int sLim[BR];
+#if !SUBGROUP
+shared float sRed[NT];
+#endif
 
 // Masked scores carry this value; anything at or below -1e29 counts as masked.
 const float NEG = -1e30;
 
-bool has(int f) { return (pc.flags & f) != 0; }
+bool has(int f) { return (FLAGS & f) != 0; }
 
 float ex(float x) { return has(F_NATURAL) ? exp(x) : exp2(x); }
 
@@ -145,6 +172,84 @@ float round_to(int dt, float x) {
         return h2f(f2h(x));
     }
     return dt == DT_F32 ? x : bf2f(f2bf(x));
+}
+
+// Elements d .. d + 3 of the row at element offset `off`; elements at or past `hd` read 0.
+vec4 ld4(int dt, uint64_t p, int64_t off, int d, int hd) {
+    if (has(F_VEC4)) {
+        uint64_t i = uint64_t(off + int64_t(d));
+        if (dt == DT_F32) {
+            return PF32x4(p + i * 4ul).v[0];
+        }
+        uvec2 w = PU16x4(p + i * 2ul).v[0];
+        if (dt == DT_F16) {
+            return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+        }
+        return vec4(uintBitsToFloat(w.x << 16), uintBitsToFloat(w.x & 0xffff0000u),
+                    uintBitsToFloat(w.y << 16), uintBitsToFloat(w.y & 0xffff0000u));
+    }
+    vec4 r = vec4(0.0);
+    for (int j = 0; j < 4; ++j) {
+        if (d + j < hd) {
+            r[j] = ld(dt, p, uint64_t(off + int64_t(d + j)));
+        }
+    }
+    return r;
+}
+
+// Stores elements d .. d + 3 of the row at element offset `off` that lie below `hd`.
+void st4(int dt, uint64_t p, int64_t off, int d, int hd, vec4 x) {
+    if (has(F_VEC4)) {
+        uint64_t i = uint64_t(off + int64_t(d));
+        if (dt == DT_F32) {
+            PF32x4(p + i * 4ul).v[0] = x;
+            return;
+        }
+        uvec4 h = dt == DT_F16 ? uvec4(f2h(x.x), f2h(x.y), f2h(x.z), f2h(x.w))
+                               : uvec4(f2bf(x.x), f2bf(x.y), f2bf(x.z), f2bf(x.w));
+        PU16x4(p + i * 2ul).v[0] = uvec2(h.x | (h.y << 16), h.z | (h.w << 16));
+        return;
+    }
+    for (int j = 0; j < 4; ++j) {
+        if (d + j < hd) {
+            st(dt, p, uint64_t(off + int64_t(d + j)), x[j]);
+        }
+    }
+}
+
+// Maximum and sum over the TPR invocations of one query row. Every invocation calls them.
+float row_max(float x) {
+#if SUBGROUP
+    return subgroupClusteredMax(x, TPR);
+#else
+    int tid = int(gl_LocalInvocationID.x);
+    int first = tid - tid % TPR;
+    sRed[tid] = x;
+    barrier();
+    float r = sRed[first];
+    for (int i = 1; i < TPR; ++i) {
+        r = max(r, sRed[first + i]);
+    }
+    barrier();
+    return r;
+#endif
+}
+
+float row_sum(float x) {
+#if SUBGROUP
+    return subgroupClusteredAdd(x, TPR);
+#else
+    int tid = int(gl_LocalInvocationID.x);
+    int first = tid - tid % TPR;
+    sRed[tid] = x;
+    barrier();
+    float r = sRed[first];
+    for (int i = 1; i < TPR; ++i) {
+        r += sRed[first + i];
+    }
+    barrier();
+    return r;
+#endif
 }
 
 // Number of keys `row` attends to (keys 0 .. limit - 1); non-decreasing in `row`.
@@ -164,21 +269,23 @@ int key_limit(int row, int valid_len) {
 
 void main() {
     int tid = int(gl_LocalInvocationID.x);
-    int dt = pc.flags & 3;
-    int hd = pc.hd;
+    int dt = FLAGS & 3;
+    int hd = HD;
+    int hd4 = (hd + 3) / 4;
     float qscale = has(F_PRESCALE) ? pc.scale : 1.0;
     float post = has(F_PRESCALE) ? 1.0 : pc.scale;
     int nqt = (SQ + BR - 1) / BR;
-    uint64_t total = uint64_t(pc.nb) * uint64_t(HQ) * uint64_t(nqt);
-    // Owner of output columns lane, lane + TPR, ... of tile row `orow` in the P V product.
-    int orow = tid / TPR;
-    int lane = tid - orow * TPR;
+    // Query row of this invocation within the tile, and its index among the row's TPR.
+    int rin = tid / TPR;
+    int lane = tid - rin * TPR;
 
-    for (uint64_t t = dk_group(); t < total; t += dk_groups()) {
-        int qt = int(t % uint64_t(nqt));
-        uint64_t bh = t / uint64_t(nqt);
-        int h = int(bh % uint64_t(HQ));
-        int b = int(bh / uint64_t(HQ));
+    for (int t = pc.t0 + int(dk_group()); t < pc.t1; t += int(dk_groups())) {
+        // Clamped so that loads a driver issues in the exiting iteration stay in bounds.
+        int tc = min(t, pc.t1 - 1);
+        int qt = tc % nqt;
+        int bh = tc / nqt;
+        int h = bh % HQ;
+        int b = bh / HQ;
         int hk = h / RATIO;
         int q0 = qt * BR;
         int valid_len = 0;
@@ -188,93 +295,83 @@ void main() {
 #endif
 
         barrier();
-        for (int i = tid; i < BR * hd; i += NT) {
-            int r = i / hd;
-            int d = i - r * hd;
+        for (int i = tid; i < BR * hd4; i += NT) {
+            int r = i / hd4;
+            int d4 = i - r * hd4;
             // Rows past the end load a clamped row and are never written back.
             int row = min(q0 + r, SQ - 1);
-            sQ[r * RS + d] = ld(dt, pc.q, uint64_t(q_off(b, h, row) + int64_t(d))) * qscale;
+            sQ[r * RS4 + d4] = ld4(dt, pc.q, q_off(b, h, row), d4 * 4, hd) * qscale;
         }
-        if (tid < BR) {
-            int row = q0 + tid;
-            sLim[tid] = row < SQ ? key_limit(row, valid_len) : 0;
-            sM[tid] = NEG;
-            sL[tid] = 0.0;
-        }
-        float acc[DPT];
-        for (int j = 0; j < DPT; ++j) {
-            acc[j] = 0.0;
+        int row = q0 + rin;
+        int lim = row < SQ ? key_limit(row, valid_len) : 0;
+        float m = NEG;
+        float l = 0.0;
+        vec4 acc[VPT];
+        for (int j = 0; j < VPT; ++j) {
+            acc[j] = vec4(0.0);
         }
         int kend = key_limit(min(q0 + BR, SQ) - 1, valid_len);
         barrier();
 
         for (int kv0 = 0; kv0 < kend; kv0 += BC) {
-            for (int i = tid; i < BC * hd; i += NT) {
-                int c = i / hd;
-                int d = i - c * hd;
+            for (int i = tid; i < BC * hd4; i += NT) {
+                int c = i / hd4;
+                int d4 = i - c * hd4;
                 int key = min(kv0 + c, SKV - 1);
-                sKV[c * RS + d] = ld(dt, pc.k, uint64_t(k_off(b, hk, key) + int64_t(d)));
+                sKV[c * RS4 + d4] = ld4(dt, pc.k, k_off(b, hk, key), d4 * 4, hd);
             }
             barrier();
 
-            for (int i = tid; i < BR * BC; i += NT) {
-                int r = i / BC;
-                int key = kv0 + (i - r * BC);
-                float s = NEG;
-                if (key < sLim[r]) {
-                    float dot = 0.0;
-                    for (int d = 0; d < hd; ++d) {
-                        dot = fma(sQ[r * RS + d], sKV[(i - r * BC) * RS + d], dot);
+            float s[SPT];
+            float mx = NEG;
+            for (int j = 0; j < SPT; ++j) {
+                int c = lane + j * TPR;
+                int key = kv0 + c;
+                float sc = NEG;
+                if (key < lim) {
+                    vec4 dot4 = vec4(0.0);
+                    for (int d4 = 0; d4 < hd4; ++d4) {
+                        dot4 = fma(sQ[rin * RS4 + d4], sKV[c * RS4 + d4], dot4);
                     }
-                    s = dot * post;
+                    sc = (dot4.x + dot4.y + dot4.z + dot4.w) * post;
 #if MASKED
                     // Without a bias, `bias` is the zeroed null page and index 0 adds 0.
                     int bhead = pc.bias_heads == 1 ? 0 : h;
-                    int64_t bi = (int64_t(bhead) * int64_t(pc.s) + int64_t(q0 + r)) *
+                    int64_t bi = (int64_t(bhead) * int64_t(pc.s) + int64_t(row)) *
                                      int64_t(pc.s) + int64_t(key);
-                    s += ldf(pc.bias, has(F_BIAS) ? uint64_t(bi) : 0ul);
+                    sc += ldf(pc.bias, has(F_BIAS) ? uint64_t(bi) : 0ul);
 #endif
                 }
-                sP[i] = s;
+                s[j] = sc;
+                mx = max(mx, sc);
             }
+            float m_new = max(m, row_max(mx));
+            float alpha = m <= -1e29 ? 0.0 : ex(m - m_new);
+            float sum = 0.0;
+            for (int j = 0; j < SPT; ++j) {
+                float p = s[j] <= -1e29 ? 0.0 : ex(s[j] - m_new);
+                sum += p;
+                sP[rin * BC + lane + j * TPR] = has(F_ROUND_P) ? round_to(dt, p) : p;
+            }
+            l = l * alpha + row_sum(sum);
+            m = m_new;
+            // V overwrites K once every score of this tile is computed.
             barrier();
 
-            if (tid < BR) {
-                float m_old = sM[tid];
-                float mx = NEG;
-                for (int c = 0; c < BC; ++c) {
-                    mx = max(mx, sP[tid * BC + c]);
-                }
-                float m_new = max(m_old, mx);
-                float alpha = m_old <= -1e29 ? 0.0 : ex(m_old - m_new);
-                float sum = 0.0;
-                for (int c = 0; c < BC; ++c) {
-                    float s = sP[tid * BC + c];
-                    float p = s <= -1e29 ? 0.0 : ex(s - m_new);
-                    sum += p;
-                    sP[tid * BC + c] = has(F_ROUND_P) ? round_to(dt, p) : p;
-                }
-                sM[tid] = m_new;
-                sL[tid] = sL[tid] * alpha + sum;
-                sA[tid] = alpha;
-            }
-
-            for (int i = tid; i < BC * hd; i += NT) {
-                int c = i / hd;
-                int d = i - c * hd;
+            for (int i = tid; i < BC * hd4; i += NT) {
+                int c = i / hd4;
+                int d4 = i - c * hd4;
                 int key = min(kv0 + c, SKV - 1);
-                // Overwrites K: every score of this tile was read before the barrier above.
-                sKV[c * RS + d] = ld(dt, pc.v, uint64_t(v_off(b, hk, key) + int64_t(d)));
+                sKV[c * RS4 + d4] = ld4(dt, pc.v, v_off(b, hk, key), d4 * 4, hd);
             }
             barrier();
 
-            float alpha = sA[orow];
-            for (int j = 0; j < DPT; ++j) {
-                int d = lane + j * TPR;
-                if (d < hd) {
-                    float a = acc[j] * alpha;
+            for (int j = 0; j < VPT; ++j) {
+                int d4 = lane + j * TPR;
+                if (d4 < hd4) {
+                    vec4 a = acc[j] * alpha;
                     for (int c = 0; c < BC; ++c) {
-                        a = fma(sP[orow * BC + c], sKV[c * RS + d], a);
+                        a = fma(vec4(sP[rin * BC + c]), sKV[c * RS4 + d4], a);
                     }
                     acc[j] = a;
                 }
@@ -282,14 +379,12 @@ void main() {
             barrier();
         }
 
-        int row = q0 + orow;
         if (row < SQ) {
-            float l = sL[orow];
             float inv = l > 0.0 ? 1.0 / l : 0.0;
-            for (int j = 0; j < DPT; ++j) {
-                int d = lane + j * TPR;
-                if (d < hd) {
-                    st(dt, pc.o, uint64_t(o_off(b, h, row) + int64_t(d)), acc[j] * inv);
+            for (int j = 0; j < VPT; ++j) {
+                int d4 = lane + j * TPR;
+                if (d4 < hd4) {
+                    st4(dt, pc.o, o_off(b, h, row), d4 * 4, hd, acc[j] * inv);
                 }
             }
         }

@@ -34,6 +34,9 @@ pub struct ShaderCaps {
     pub float16: bool,
     pub int8: bool,
     pub subgroup_size: u32,
+    /// Compute shaders have clustered subgroup reductions and every subgroup holds at least
+    /// 8 invocations, so clusters of up to 8 adjacent invocations reduce in registers.
+    pub subgroup_clustered: bool,
     /// 16x16x16 subgroup cooperative matrices with FP32 accumulation are enabled for FP16
     /// operands and for BF16 operands.
     pub coop_f16: bool,

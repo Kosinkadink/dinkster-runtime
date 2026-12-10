@@ -9,10 +9,12 @@
 //! no fallback and the strided-output attention dispatch reaches it first.
 
 use super::shaders::{
-    ATTN_DECODE, ATTN_MASKED_D128, ATTN_T5_BIAS, ATTN_TILE_D128, ATTN_TILE_D256, ATTN_TILE_D64,
+    ATTN_DECODE, ATTN_MASKED_D128, ATTN_MASKED_D128_SCALAR, ATTN_T5_BIAS, ATTN_TILE_D128,
+    ATTN_TILE_D128_SCALAR, ATTN_TILE_D256, ATTN_TILE_D256_SCALAR, ATTN_TILE_D64,
+    ATTN_TILE_D64_SCALAR,
 };
 use super::{addr, elems, launch, rows, stream, DT_BF16, DT_F16, DT_F32};
-use dinkster_hal::vulkan::Kernel;
+use dinkster_hal::vulkan::{Kernel, Stream};
 use std::ffi::c_void;
 
 /// Largest head size of the tiled kernel (`DMAX` of `ATTN_TILE_D256`).
@@ -28,6 +30,13 @@ const F_PRESCALE: i32 = 32;
 const F_MIN_ONE: i32 = 64;
 const F_BIAS: i32 = 128;
 const F_VALID: i32 = 256;
+const F_VEC4: i32 = 512;
+
+/// Multiply-adds of one attention dispatch. A long attention becomes several dispatches, each
+/// submitted on its own, so no submission keeps the GPU busy near the 2 s Windows watchdog
+/// (TDR) even on slow integrated GPUs: 2^34 is under 0.2 s at 100 GFLOP/s. Tests use a small
+/// budget so that every attention test also checks the split.
+const DISPATCH_FLOPS: u64 = if cfg!(test) { 1 << 22 } else { 1 << 34 };
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -48,13 +57,14 @@ struct TileArgs {
     kh: i32,
     vh: i32,
     oh: i32,
-    nb: i32,
+    t0: i32,
+    t1: i32,
     sq: i32,
     skv: i32,
     hq: i32,
     ratio: i32,
-    hd: i32,
-    flags: i32,
+    /// Head size in bits 0-15, `flags` above.
+    hd_flags: i32,
     scale: f32,
 }
 
@@ -70,14 +80,14 @@ struct MaskedArgs {
     qs: i64,
     ks: i64,
     vs: i64,
-    nb: i32,
+    t0: i32,
+    t1: i32,
     s: i32,
     heads: i32,
     hd: i32,
     bias_heads: i32,
     flags: i32,
     scale: f32,
-    pad: i32,
 }
 
 #[repr(C)]
@@ -127,12 +137,53 @@ fn operand<T>(p: *const T, b: i64, s: i64, h: i64) -> Operand {
     }
 }
 
-/// Tiled kernel for head size `hd` and its query rows per workgroup (`BR` in `attn.comp`).
-fn tile_kernel(hd: i32) -> (&'static Kernel, u64) {
+/// Tiled kernel for head size `hd` and its query rows per workgroup (`BR` in `attn.comp`):
+/// the clustered-subgroup variant where the device has it, else the shared-memory one.
+fn tile_kernel(s: &Stream, hd: i32) -> (&'static Kernel, u64) {
+    let sg = s.shader_caps().subgroup_clustered;
     match hd {
-        ..=64 => (&ATTN_TILE_D64, 32),
-        65..=128 => (&ATTN_TILE_D128, 16),
-        _ => (&ATTN_TILE_D256, 8),
+        ..=64 => (if sg { &ATTN_TILE_D64 } else { &ATTN_TILE_D64_SCALAR }, 32),
+        65..=128 => (if sg { &ATTN_TILE_D128 } else { &ATTN_TILE_D128_SCALAR }, 16),
+        _ => (if sg { &ATTN_TILE_D256 } else { &ATTN_TILE_D256_SCALAR }, 8),
+    }
+}
+
+/// `F_VEC4` when the head size, every stride and every address are multiples of 4 elements,
+/// so `attn.comp` moves Q, K, V and the output as aligned 4-element vectors.
+fn vec4_flag(dt: i32, hd: i32, ptrs: &[u64], strides: &[i64]) -> i32 {
+    let vec_bytes = if dt == DT_F32 { 16 } else { 8 };
+    let aligned = hd % 4 == 0
+        && ptrs.iter().all(|p| p % vec_bytes == 0)
+        && strides.iter().all(|x| x % 4 == 0);
+    if aligned {
+        F_VEC4
+    } else {
+        0
+    }
+}
+
+/// Records `kernel` over `tiles` query tiles that cost `tile_flops` each, as consecutive
+/// ranges `[t0, t1)` of at most `DISPATCH_FLOPS`; `args` builds the push constants of a range.
+/// When there is more than one range, each is submitted as soon as it is recorded.
+fn launch_tiles<T: bytemuck::Pod>(
+    s: &Stream,
+    kernel: &'static Kernel,
+    tiles: i32,
+    tile_flops: u64,
+    args: impl Fn(i32, i32) -> T,
+) {
+    let per = (DISPATCH_FLOPS / tile_flops.max(1)).clamp(1, tiles as u64) as i32;
+    let split = per < tiles;
+    let mut t0 = 0;
+    while t0 < tiles {
+        let t1 = t0.saturating_add(per).min(tiles);
+        launch(s, kernel, &args(t0, t1), rows((t1 - t0) as u64));
+        if split {
+            if let Err(e) = s.flush() {
+                panic!("Vulkan kernel {} failed to submit: {e:#}", kernel.name);
+            }
+        }
+        t0 = t1;
     }
 }
 
@@ -167,7 +218,18 @@ unsafe fn tiled(
     ) else {
         return false;
     };
-    let args = TileArgs {
+    let (kernel, br) = tile_kernel(stream(st), hd);
+    let Ok(tiles) = i32::try_from(b as u64 * hq as u64 * (sq as u64).div_ceil(br)) else {
+        return false;
+    };
+    let flags = flags
+        | vec4_flag(
+            flags & 3,
+            hd,
+            &[q.p, k.p, v.p, o.p],
+            &[q.b, q.s, q.h, k.b, k.s, k.h, v.b, v.s, v.h, o.b, o.s, o.h],
+        );
+    let args = |t0, t1| TileArgs {
         q: q.p,
         k: k.p,
         v: v.p,
@@ -184,18 +246,17 @@ unsafe fn tiled(
         kh,
         vh,
         oh,
-        nb: b,
+        t0,
+        t1,
         sq,
         skv,
         hq,
         ratio: hq / hkv,
-        hd,
-        flags,
+        hd_flags: hd | flags << 16,
         scale,
     };
-    let (kernel, br) = tile_kernel(hd);
-    let tiles = b as u64 * hq as u64 * (sq as u64).div_ceil(br);
-    launch(stream(st), kernel, &args, rows(tiles));
+    let tile_flops = 4 * br * skv as u64 * hd as u64;
+    launch_tiles(stream(st), kernel, tiles, tile_flops, args);
     true
 }
 
@@ -488,7 +549,17 @@ unsafe fn masked(
     if valid != 0 {
         flags |= F_VALID;
     }
-    let args = MaskedArgs {
+    let row = heads as i64 * hd as i64;
+    flags |= vec4_flag(dt, hd, &[q, k, v, out], &[qs, ks, vs, row]);
+    let kernel = if s_ref.shader_caps().subgroup_clustered {
+        &ATTN_MASKED_D128
+    } else {
+        &ATTN_MASKED_D128_SCALAR
+    };
+    // The masked kernels handle 16 query rows per workgroup.
+    let tiles = i32::try_from(b as u64 * heads as u64 * (s as u64).div_ceil(16))
+        .expect("attention query tiles exceed 32 bits");
+    let args = |t0, t1| MaskedArgs {
         q,
         k,
         v,
@@ -498,18 +569,16 @@ unsafe fn masked(
         qs,
         ks,
         vs,
-        nb: b,
+        t0,
+        t1,
         s,
         heads,
         hd,
         bias_heads,
         flags,
         scale,
-        pad: 0,
     };
-    // `ATTN_MASKED_D128` handles 16 query rows per workgroup.
-    let tiles = b as u64 * heads as u64 * (s as u64).div_ceil(16);
-    launch(s_ref, &ATTN_MASKED_D128, &args, rows(tiles));
+    launch_tiles(s_ref, kernel, tiles, 4 * 16 * s as u64 * hd as u64, args);
 }
 
 /// BF16 attention for CLIP/T5 encoders over `[B, S, q_s_stride]` rows (head `h` at column
@@ -906,7 +975,7 @@ mod tests {
         let mut seed = 10;
         for dt in [DT_BF16, DT_F16] {
             let tol = if dt == DT_BF16 { 3e-3 } else { 4e-4 };
-            for hd in [40usize, 64, 96, 128, 256] {
+            for hd in [30usize, 64, 96, 128, 256] {
                 for (sq, skv) in [(37usize, 83usize), (50, 20)] {
                     for causal in [false, true] {
                         seed += 1;
@@ -1159,6 +1228,66 @@ mod tests {
     /// `dk_sdpa_f32` over `[B, H, S, Dh]` (head sizes 80 and 256) and `dk_strided_sdpa_f32`
     /// over packed QKV rows match FP64, causal and not; head sizes above 128 leave the
     /// strided output untouched, as in CUDA.
+    /// A long sequence (many key tiles in the online softmax, a ragged last query tile and
+    /// many separately submitted dispatches) against FP64 on a sample of rows.
+    #[test]
+    fn long_sequence_attention_matches_reference() {
+        let Some(dev) = Dev::open() else { return };
+        let (hq, hkv, hd, s) = (2usize, 1usize, 128usize, 1500usize);
+        let q = round(&values(s * hq * hd, 91, 2.0), DT_BF16);
+        let kv = round(&values(2 * s * hkv * hd, 92, 1.5), DT_BF16);
+        let (pq, pkv) = (dev.upload(&q, DT_BF16), dev.upload(&kv, DT_BF16));
+        let pv = pkv + (s * hkv * hd * 2) as u64;
+        let scale = 1.0 / (hd as f64).sqrt();
+        for causal in [false, true] {
+            let po = dev.alloc(s * hq * hd * 2);
+            let rc = unsafe {
+                dk_flash_attn_bf16(
+                    pq as _,
+                    (s * hq * hd) as i64,
+                    (hq * hd) as i64,
+                    pkv as _,
+                    (s * hkv * hd) as i64,
+                    (hkv * hd) as i64,
+                    pv as _,
+                    (s * hkv * hd) as i64,
+                    (hkv * hd) as i64,
+                    po as _,
+                    1,
+                    s as i32,
+                    s as i32,
+                    hq as i32,
+                    hkv as i32,
+                    hd as i32,
+                    causal as i32,
+                    dev.stream(),
+                )
+            };
+            assert_eq!(rc, 0);
+            let got = dev.download(po, s * hq * hd, DT_BF16);
+            let rows = (0..s).step_by(37).chain(s - 3..s);
+            for row in rows {
+                for h in 0..hq {
+                    let want = attend(
+                        0..if causal { row + 1 } else { s },
+                        |j| {
+                            (0..hd)
+                                .map(|d| {
+                                    q[(row * hq + h) * hd + d] as f64 * kv[j * hd + d] as f64
+                                })
+                                .sum::<f64>()
+                                * scale
+                        },
+                        |j, d| kv[(s + j) * hd + d] as f64,
+                        hd,
+                    );
+                    let at = (row * hq + h) * hd;
+                    assert_close(&got[at..at + hd], &want, DT_BF16, 3e-3);
+                }
+            }
+        }
+    }
+
     #[test]
     fn fp32_sdpa_matches_reference() {
         let Some(dev) = Dev::open() else { return };
@@ -1333,7 +1462,8 @@ mod tests {
             (48, true, 0, true, 0.2),
         ];
         for (hd, causal, bias_heads, use_valid, scale) in cases {
-            let row = 3 * heads * hd + 2;
+            // 4-element aligned rows take the vector loads, the others the scalar ones.
+            let row = 3 * heads * hd + if causal { 2 } else { 4 };
             let x = round(&values(b * s * row, 60 + hd as u64, 2.0), DT_BF16);
             let px = dev.upload(&x, DT_BF16);
             let el = |off: usize| px + (off * 2) as u64;
