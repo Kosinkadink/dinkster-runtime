@@ -83,7 +83,7 @@ pub fn compile_objc_static(name: &str, sources: &[&Path], include_dirs: &[&Path]
 }
 
 /// Compiles Objective-C `sources` (ARC, warnings as errors) in parallel with incremental mtime
-/// skips into `lib<name>.a` in `OUT_DIR` and links Metal + Foundation frameworks.
+/// skips into `lib<name>.a` in `OUT_DIR` and links the Metal, MetalPerformanceShaders and Foundation frameworks.
 pub fn compile_objc_static_with_prefix(
     name: &str,
     sources: &[&Path],
@@ -194,6 +194,7 @@ pub fn compile_objc_static_with_prefix(
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static={name}");
     println!("cargo:rustc-link-lib=framework=Metal");
+    println!("cargo:rustc-link-lib=framework=MetalPerformanceShaders");
     println!("cargo:rustc-link-lib=framework=Foundation");
     println!("cargo:rustc-link-lib=dylib=objc");
 }

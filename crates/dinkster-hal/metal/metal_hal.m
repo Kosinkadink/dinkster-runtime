@@ -14,6 +14,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -392,7 +393,7 @@ static id<MTLComputePipelineState> dk_pipeline(id<MTLDevice> dev, const char* fu
 @implementation DkMtlEvent
 @end
 
-enum { DK_OP_DISPATCH = 0, DK_OP_SIGNAL = 1, DK_OP_WAIT = 2 };
+enum { DK_OP_DISPATCH = 0, DK_OP_SIGNAL = 1, DK_OP_WAIT = 2, DK_OP_MPS_GEMM = 3 };
 
 @interface DkMtlOp : NSObject {
 @public
@@ -407,6 +408,10 @@ enum { DK_OP_DISPATCH = 0, DK_OP_SIGNAL = 1, DK_OP_WAIT = 2 };
     NSUInteger _tgmem;
     DkMtlEvent* _event;
     uint64_t _wait_value;
+    NSArray<MPSNDArray*>* _mps_src;
+    MPSNDArray* _mps_dst;
+    double _mps_alpha;
+    NSString* _label;
 }
 @end
 
@@ -434,6 +439,7 @@ enum { DK_OP_DISPATCH = 0, DK_OP_SIGNAL = 1, DK_OP_WAIT = 2 };
     id<MTLComputeCommandEncoder> _enc;
     id<MTLCommandBuffer> _last;
     NSMutableArray<DkMtlOp*>* _capture;
+    MPSNDArrayMatrixMultiplication* _mm[2];
     os_unfair_lock _lock;
     atomic_int _error;
     NSUInteger _pending;
@@ -545,8 +551,35 @@ static void dk_profile_add(NSString* name, double seconds) {
     os_unfair_lock_unlock(&g_prof_lock);
 }
 
+// Counts one encoded GEMM or dispatch, then commits per DK_MTL_COMMIT_EVERY or profiling.
+static void dk_stream_note_work_locked(DkMtlStream* s, NSString* label) {
+    s->_pending += 1;
+    if (dk_profiling()) {
+        id<MTLCommandBuffer> cb = s->_cb;
+        dk_stream_commit_locked(s);
+        [cb waitUntilCompleted];
+        dk_profile_add(label, cb.GPUEndTime - cb.GPUStartTime);
+    } else if (s->_auto_commit || s->_pending >= DK_MTL_COMMIT_EVERY) {
+        dk_stream_commit_locked(s);
+    }
+}
+
 static void dk_stream_encode_locked(DkMtlStream* s, DkMtlOp* op) {
-    if (op->_kind == DK_OP_DISPATCH) {
+    if (op->_kind == DK_OP_MPS_GEMM) {
+        // MPS encodes its own compute pass, so the open encoder ends first. The kernel object is
+        // per stream because MPS kernels must not encode from two threads at once.
+        dk_stream_end_encoder(s);
+        dk_stream_ensure_cb(s);
+        NSUInteger idx = op->_mps_src.count == 3 ? 1 : 0;
+        if (s->_mm[idx] == nil) {
+            s->_mm[idx] = [[MPSNDArrayMatrixMultiplication alloc] initWithDevice:s->_device
+                                                                     sourceCount:op->_mps_src.count];
+            s->_mm[idx].beta = 1.0;
+        }
+        s->_mm[idx].alpha = op->_mps_alpha;
+        [s->_mm[idx] encodeToCommandBuffer:s->_cb sourceArrays:op->_mps_src destinationArray:op->_mps_dst];
+        dk_stream_note_work_locked(s, op->_label);
+    } else if (op->_kind == DK_OP_DISPATCH) {
         dk_stream_ensure_cb(s);
         if (s->_enc == nil) {
             s->_enc = [s->_cb computeCommandEncoder];
@@ -565,15 +598,7 @@ static void dk_stream_encode_locked(DkMtlStream* s, DkMtlOp* op) {
             [enc setThreadgroupMemoryLength:((op->_tgmem + 15) & ~(NSUInteger)15) atIndex:0];
         }
         [enc dispatchThreadgroups:op->_groups threadsPerThreadgroup:op->_threads];
-        s->_pending += 1;
-        if (dk_profiling()) {
-            id<MTLCommandBuffer> cb = s->_cb;
-            dk_stream_commit_locked(s);
-            [cb waitUntilCompleted];
-            dk_profile_add(op->_pso.label ?: @"(unlabeled)", cb.GPUEndTime - cb.GPUStartTime);
-        } else if (s->_auto_commit || s->_pending >= DK_MTL_COMMIT_EVERY) {
-            dk_stream_commit_locked(s);
-        }
+        dk_stream_note_work_locked(s, op->_pso.label ?: @"(unlabeled)");
     } else if (op->_kind == DK_OP_SIGNAL) {
         dk_stream_end_encoder(s);
         dk_stream_ensure_cb(s);
@@ -1793,6 +1818,73 @@ static const char* dk_gemm_kernel(int dtype_code) {
     }
 }
 
+// `preferPackedRows` (macOS 15) is checked at run time by `dk_gemm_mps`; `@available` would need a
+// compiler-rt symbol the Rust link does not provide.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+static MPSNDArray* dk_mps_matrix(const void* p, MPSDataType type, NSUInteger rows, NSUInteger cols,
+                                 BOOL transpose) {
+    id<MTLBuffer> buf = nil;
+    NSUInteger off = 0;
+    if (!dk_resolve(p, &buf, &off)) {
+        return nil;
+    }
+    MPSNDArrayDescriptor* d = [MPSNDArrayDescriptor descriptorWithDataType:type
+                                                                     shape:@[ @(rows), @(cols) ]];
+    d.preferPackedRows = YES;
+    if (transpose) {
+        [d transposeDimension:0 withDimension:1];
+    }
+    return [[MPSNDArray alloc] initWithBuffer:buf offset:off descriptor:d];
+}
+
+// Encodes C = alpha * (A @ B^T) (+ bias) with Apple's MPSNDArrayMatrixMultiplication, which runs
+// 5 to 10% faster than the HAL kernels on the same shapes. Returns 1 when the caller should use
+// the HAL kernel instead: f32, mixed-precision or accumulating (beta != 0) GEMMs, bf16 before
+// Apple9 (no native bfloat matrix units), or macOS before 15.
+static int dk_gemm_mps(DkMtlStream* s, int dtype_code, const void* A, const void* B, const void* bias, void* C,
+                       int64_t M, int64_t N, int64_t K, float alpha, float beta) {
+    static int has_packed_rows = -1;
+    if (has_packed_rows < 0) {
+        has_packed_rows = [MPSNDArrayDescriptor instancesRespondToSelector:@selector(setPreferPackedRows:)] &&
+                          getenv("DK_METAL_NO_MPS_GEMM") == NULL;
+    }
+    if (beta != 0.0f || !has_packed_rows) {
+        return 1;
+    }
+    MPSDataType type;
+    if (dtype_code == 1) {
+        type = MPSDataTypeFloat16;
+    } else if (dtype_code == 2 && dk_apple_family(s->_device) >= 9) {
+        type = MPSDataTypeBFloat16;
+    } else {
+        return 1;
+    }
+    MPSNDArray* a = dk_mps_matrix(A, type, (NSUInteger)M, (NSUInteger)K, NO);
+    MPSNDArray* b = dk_mps_matrix(B, type, (NSUInteger)N, (NSUInteger)K, YES);
+    MPSNDArray* c = dk_mps_matrix(C, type, (NSUInteger)M, (NSUInteger)N, NO);
+    if (a == nil || b == nil || c == nil) {
+        return -2;
+    }
+    DkMtlOp* op = [DkMtlOp new];
+    op->_kind = DK_OP_MPS_GEMM;
+    if (bias != NULL) {
+        MPSNDArray* bi = dk_mps_matrix(bias, type, 1, (NSUInteger)N, NO);
+        if (bi == nil) {
+            return -2;
+        }
+        op->_mps_src = @[ a, b, bi ];
+    } else {
+        op->_mps_src = @[ a, b ];
+    }
+    op->_mps_dst = c;
+    op->_mps_alpha = alpha;
+    op->_label = dtype_code == 1 ? @"mps_gemm_f16" : @"mps_gemm_bf16";
+    dk_stream_submit(s, op);
+    return 0;
+}
+#pragma clang diagnostic pop
+
 static int dk_gemm_launch(void* ctx, int dtype_code, const void* A, const void* B, const void* bias, void* C,
                           const void* sa, const void* sb, int64_t M, int64_t N, int64_t K, float alpha, float beta,
                           uint32_t scale_mode) {
@@ -1808,6 +1900,12 @@ static int dk_gemm_launch(void* ctx, int dtype_code, const void* A, const void* 
     }
     @autoreleasepool {
         DkMtlStream* s = dk_ctx(ctx)->_compute;
+        if (scale_mode == 0) {
+            int rc = dk_gemm_mps(s, dtype_code, A, B, bias, C, M, N, K, alpha, beta);
+            if (rc <= 0) {
+                return rc;
+            }
+        }
         id<MTLComputePipelineState> pso = dk_pipeline(s->_device, fn, DK_MSL_HAL);
         if (pso == nil) {
             return -4;
