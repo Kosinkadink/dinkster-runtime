@@ -1,11 +1,18 @@
 //! Convolutions, im2col, NCHW / NHWC layout conversions, patchify and resampling for the
 //! SD1.5 / SDXL UNet and VAE, the Wan causal 3D VAE and the video patchify paths.
 
-use super::runtime::Arg;
+use super::runtime::{self, Arg};
 use super::{groups_for, program, run, run_1d, BF16, F16, F32};
 use std::ffi::c_void;
 
 program!(CONV_LAYOUT, "conv_layout.cl");
+
+/// The 2D-block-read XMX convolution, with 256 registers per thread for its 64 x 32 tiles.
+static CONV_XMX: runtime::Program = runtime::Program {
+    name: "conv_xmx.cl",
+    source: concat!(include_str!("common.cl"), "\n", include_str!("conv_xmx.cl")),
+    options: "-cl-std=CL3.0 -cl-intel-256-GRF-per-thread",
+};
 
 /// The layout entry points take `in_dtype_code` / `out_dtype_code` as 1 = BF16, 2 = F16,
 /// anything else = F32; maps that to the element codes of `common.cl`.
@@ -837,6 +844,107 @@ pub unsafe fn dk_wan_nthwc_unpatchify_to_ncthw(
     );
 }
 
+/// Launches `conv_xmx.cl` when the shape and alignment allow its 2D block reads (c_in a multiple
+/// of 32, w_out a multiple of 8, 64-byte aligned input, cache and weights, 32-bit surfaces) on a
+/// device with 16-wide DPAS and 256-register mode; returns `None` to leave the call to the other
+/// kernels.
+#[allow(clippy::too_many_arguments)]
+unsafe fn conv_xmx2d(
+    x: *const c_void,
+    t_x: i32,
+    cache: *const c_void,
+    t_cache: i32,
+    t_pad_zeros: i32,
+    w: *const c_void,
+    bias: *const f32,
+    resid: *const c_void,
+    resid_scale: f32,
+    out: *mut c_void,
+    m_total: i64,
+    [h_in, w_in, c_in, c_out, t_out, h_out, w_out]: [i32; 7],
+    [kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left]: [i32; 8],
+    stream: *mut c_void,
+) -> Option<i32> {
+    let k_total = kt as i64 * kh as i64 * kw as i64 * c_in as i64;
+    if !runtime::stream_supports_xmx16(stream)
+        || c_in % 32 != 0
+        || w_out % 8 != 0
+        || sw <= 0
+        || (x as usize | cache as usize | w as usize) % 64 != 0
+        || m_total >= 1 << 31
+        || k_total * 2 >= 1 << 24
+        || sw as i64 * c_in as i64 * 2 >= 1 << 24
+        || c_out >= 1 << 24
+    {
+        return None;
+    }
+    let rows = if w_out % 32 == 0 {
+        32
+    } else if w_out % 16 == 0 {
+        16
+    } else {
+        8
+    };
+    // Work-groups of 4 x 4 sub-groups (256 x 128 outputs, two per Xe-core) measured fastest in
+    // general; 4 x 5 (256 x 160, one per Xe-core) wins for small images whose c_out is a
+    // multiple of 160 (SD's 320 / 640 / 1280 channels at 32 x 32 and below), where it leaves no
+    // partial column tile and runs fewer, longer work-groups.
+    let wide = c_out % 160 == 0 && m_total <= 4096;
+    let name = match (rows, wide) {
+        (32, false) => "conv_xmx2d_r32_4x4",
+        (16, false) => "conv_xmx2d_r16_4x4",
+        (_, false) => "conv_xmx2d_r8_4x4",
+        (32, true) => "conv_xmx2d_r32_4x5",
+        (16, true) => "conv_xmx2d_r16_4x5",
+        (_, true) => "conv_xmx2d_r8_4x5",
+    };
+    let (wg_m, wg_n) = if wide { (4u32, 5u32) } else { (4, 4) };
+    // The epilogue writes whole 8 x 16 blocks with 2D block writes when the output (and the
+    // residual, read the same way) allows them.
+    let block_store = (out as usize | resid as usize) % 64 == 0
+        && c_out % 8 == 0
+        && c_out >= 32
+        && m_total < 1 << 24;
+    let tiles = groups_for(m_total, 64 * wg_m) as i64 * groups_for(c_out as i64, 32 * wg_n) as i64;
+    let tiles = u32::try_from(tiles).ok()?;
+    Some(runtime::launch(
+        stream,
+        &CONV_XMX,
+        name,
+        [tiles, 1, 1],
+        [16 * wg_m * wg_n, 1, 1],
+        &[
+            Arg::Ptr(x),
+            Arg::I32(t_x),
+            Arg::Ptr(cache),
+            Arg::I32(t_cache),
+            Arg::I32(t_pad_zeros),
+            Arg::Ptr(w),
+            Arg::ptr(bias),
+            Arg::Ptr(resid),
+            Arg::F32(resid_scale),
+            Arg::ptr_mut(out),
+            Arg::I32(m_total as i32),
+            Arg::I32(h_in),
+            Arg::I32(w_in),
+            Arg::I32(c_in),
+            Arg::I32(c_out),
+            Arg::I32(t_out),
+            Arg::I32(h_out),
+            Arg::I32(w_out),
+            Arg::I32(kt),
+            Arg::I32(kh),
+            Arg::I32(kw),
+            Arg::I32(st),
+            Arg::I32(sh),
+            Arg::I32(sw),
+            Arg::I32(pad_h_top),
+            Arg::I32(pad_w_left),
+            Arg::I32(i32::from(block_store)),
+        ],
+    ))
+}
+
 /// Implicit-GEMM convolution covering every shape, so it returns `true` whenever there is an
 /// output to compute and the kernel volume is positive (the CUDA version also declines shapes
 /// its tensor-core tiles or its im2col cost model do not cover, which the XPU kernel has no
@@ -884,40 +992,76 @@ pub unsafe fn dk_implicit_gemm_conv3d_causal_bf16(
         return false;
     }
     let m_total = b_count as i64 * t_out as i64 * h_out as i64 * w_out as i64;
+    let args = [
+        Arg::Ptr(x_bf16),
+        Arg::I32(t_x),
+        Arg::Ptr(cache_bf16),
+        Arg::I32(t_cache),
+        Arg::I32(t_pad_zeros),
+        Arg::Ptr(w_bf16),
+        Arg::ptr(bias_f32),
+        Arg::Ptr(resid_bf16),
+        Arg::F32(resid_scale),
+        Arg::ptr_mut(out_bf16),
+        Arg::I64(m_total),
+        Arg::I32(h_in),
+        Arg::I32(w_in),
+        Arg::I32(c_in),
+        Arg::I32(c_out),
+        Arg::I32(t_out),
+        Arg::I32(h_out),
+        Arg::I32(w_out),
+        Arg::I32(kt),
+        Arg::I32(kh),
+        Arg::I32(kw),
+        Arg::I32(st),
+        Arg::I32(sh),
+        Arg::I32(sw),
+        Arg::I32(pad_h_top),
+        Arg::I32(pad_w_left),
+    ];
+    if let Some(rc) = conv_xmx2d(
+        x_bf16,
+        t_x,
+        cache_bf16,
+        t_cache,
+        t_pad_zeros,
+        w_bf16,
+        bias_f32,
+        resid_bf16,
+        resid_scale,
+        out_bf16,
+        m_total,
+        [h_in, w_in, c_in, c_out, t_out, h_out, w_out],
+        [kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left],
+        stream,
+    ) {
+        if rc == 0 {
+            return true;
+        }
+    }
+    // The XMX kernel needs whole 16-channel K steps and 16-wide DPAS; elsewhere, or if its launch
+    // fails, the portable FP32-accumulating kernel runs.
+    if c_in % 16 == 0
+        && runtime::stream_supports_xmx16(stream)
+        && runtime::launch(
+            stream,
+            &CONV_LAYOUT,
+            "implicit_conv_xmx_bf16",
+            [groups_for(c_out as i64, 64), groups_for(m_total, 128), 1],
+            [128, 1, 1],
+            &args,
+        ) == 0
+    {
+        return true;
+    }
     run(
         stream,
         &CONV_LAYOUT,
         "implicit_conv_bf16",
         [groups_for(c_out as i64, 64), groups_for(m_total, 64), 1],
         [16, 16, 1],
-        &[
-            Arg::Ptr(x_bf16),
-            Arg::I32(t_x),
-            Arg::Ptr(cache_bf16),
-            Arg::I32(t_cache),
-            Arg::I32(t_pad_zeros),
-            Arg::Ptr(w_bf16),
-            Arg::ptr(bias_f32),
-            Arg::Ptr(resid_bf16),
-            Arg::F32(resid_scale),
-            Arg::ptr_mut(out_bf16),
-            Arg::I64(m_total),
-            Arg::I32(h_in),
-            Arg::I32(w_in),
-            Arg::I32(c_in),
-            Arg::I32(c_out),
-            Arg::I32(t_out),
-            Arg::I32(h_out),
-            Arg::I32(w_out),
-            Arg::I32(kt),
-            Arg::I32(kh),
-            Arg::I32(kw),
-            Arg::I32(st),
-            Arg::I32(sh),
-            Arg::I32(sw),
-            Arg::I32(pad_h_top),
-            Arg::I32(pad_w_left),
-        ],
+        &args,
     );
     true
 }
@@ -1231,155 +1375,457 @@ mod tests {
     }
 
     #[test]
-    fn test_xpu_wan_causal_im2col_and_implicit_conv3d_match_reference() {
+    fn test_xpu_implicit_conv2d_xmx_matches_reference() {
         let Some(gpu) = Gpu::open() else { return };
         let s = gpu.stream();
-        let (b, t_x, t_cache, t_pad) = (2usize, 3usize, 2usize, 1usize);
-        let (h_in, w_in, c_in, c_out) = (5usize, 4usize, 3usize, 67usize);
-        let (kt, kh, kw) = (3usize, 3usize, 3usize);
-        let k = kt * kh * kw * c_in;
-        let frame = h_in * w_in * c_in;
-        let (xb, xr) = bf(&signed(b * t_x * frame, 21, 1.0));
-        let (cb, cr) = bf(&signed(b * t_cache * frame, 22, 1.0));
-        let (wb, wr) = bf(&signed(c_out * k, 23, 0.5));
-        let bias = signed(c_out, 24, 1.0);
-        let dx = gpu.upload(&xb);
-        let dc = gpu.upload(&cb);
-        let dw = gpu.upload(&wb);
-        let dbias = gpu.upload(&bias);
-        // Per batch item: [zeros(t_pad), cache (zeros without one), x].
-        let seq = |with_cache: bool| {
-            let mut v = Vec::new();
-            for bi in 0..b {
-                v.extend(std::iter::repeat_n(0.0f32, t_pad * frame));
-                if with_cache {
-                    v.extend_from_slice(&cr[bi * t_cache * frame..(bi + 1) * t_cache * frame]);
-                } else {
-                    v.extend(std::iter::repeat_n(0.0f32, t_cache * frame));
-                }
-                v.extend_from_slice(&xr[bi * t_x * frame..(bi + 1) * t_x * frame]);
-            }
-            v
-        };
-        let t_virt = t_pad + t_cache + t_x;
-
-        // (cache present, st, sh, sw, t_out, h_out, w_out, slice offset, slice rows)
-        for (with_cache, st, sh, sw, t_out, h_out, w_out, off, cnt) in [
-            (
-                true, 1usize, 1usize, 2usize, 4usize, 5usize, 2usize, 13usize, 50usize,
-            ),
-            (false, 2, 2, 1, 2, 3, 4, 5, 40),
-        ] {
+        // 48 channels (three K steps per tap), 442 or 221 output pixels (several 128-row work-groups
+        // and a partial one) and 70 output channels (a partial 32-column tile).
+        for (sh, h_out) in [(1usize, 17usize), (2, 9)] {
             let g = Geo {
-                b,
-                t_virt,
-                h_in,
-                w_in,
-                c_in,
-                t_out,
+                b: 2,
+                t_virt: 1,
+                h_in: 17,
+                w_in: 13,
+                c_in: 48,
+                t_out: 1,
                 h_out,
-                w_out,
-                kt,
-                kh,
-                kw,
-                st,
+                w_out: 13,
+                kt: 1,
+                kh: 3,
+                kw: 3,
+                st: 1,
                 sh,
-                sw,
+                sw: 1,
                 ph: 1,
                 pw: 1,
             };
-            let m = b * t_out * h_out * w_out;
-            let what = if with_cache { "cached" } else { "no cache" };
-            let cols = ref_cols(&seq(with_cache), g);
-            let cache_ptr = if with_cache {
-                dc.ptr()
-            } else {
-                std::ptr::null()
-            };
-
-            let ws = gpu.upload(&vec![0x7fc1u16; (cnt + 2) * k]);
-            unsafe {
-                dk_wan_causal_im2col_3d_slice_bf16(
-                    dx.ptr(),
-                    t_x as i32,
-                    cache_ptr,
-                    t_cache as i32,
-                    ws.ptr_mut(),
-                    off as i64,
-                    cnt as i64,
-                    t_pad as i32,
-                    h_in as i32,
-                    w_in as i32,
-                    c_in as i32,
-                    t_out as i32,
-                    h_out as i32,
-                    w_out as i32,
-                    kt as i32,
-                    kh as i32,
-                    kw as i32,
-                    st as i32,
-                    sh as i32,
-                    sw as i32,
-                    1,
-                    1,
-                    s,
-                )
-            };
-            let got = gpu.download(&ws);
-            let want: Vec<u16> = cols[off * k..(off + cnt) * k]
-                .iter()
-                .map(|&v| bf16_bits(v as f32))
-                .collect();
-            assert_eq!(&got[..cnt * k], &want[..], "im2col {what}");
-            assert!(got[cnt * k..].iter().all(|&h| h == 0x7fc1), "slice overran");
-
-            // Bias plus residual with the cache; neither without it.
-            let (rb, rr) = bf(&signed(m * c_out, 25, 1.0));
-            let dr = gpu.upload(&rb);
+            let (k, c_out) = (9 * 48, 70);
+            let m = 2 * h_out * 13;
+            let (xb, xr) = bf(&signed(2 * 17 * 13 * 48, 31, 1.0));
+            let (wb, wr) = bf(&signed(c_out * k, 32, 0.25));
+            let (rb, rr) = bf(&signed(m * c_out, 33, 2.0));
+            let bias = signed(c_out, 34, 1.0);
+            let cols = ref_cols(&xr, g);
+            let (dx, dw, dr, dbias) = (
+                gpu.upload(&xb),
+                gpu.upload(&wb),
+                gpu.upload(&rb),
+                gpu.upload(&bias),
+            );
             let out = gpu.alloc::<u16>(m * c_out);
-            let (bias_ptr, resid_ptr) = if with_cache {
-                (dbias.ptr().cast::<f32>(), dr.ptr())
-            } else {
-                (std::ptr::null(), std::ptr::null())
-            };
             let ok = unsafe {
-                dk_implicit_gemm_conv3d_causal_bf16(
+                dk_implicit_gemm_conv2d_nhwc_bf16(
                     dx.ptr(),
-                    b as i32,
-                    t_x as i32,
-                    cache_ptr,
-                    t_cache as i32,
-                    t_pad as i32,
                     dw.ptr(),
-                    bias_ptr,
-                    resid_ptr,
-                    0.75,
+                    dbias.ptr().cast(),
+                    dr.ptr(),
+                    0.5,
                     out.ptr_mut(),
-                    h_in as i32,
-                    w_in as i32,
-                    c_in as i32,
+                    2,
+                    17,
+                    13,
+                    48,
                     c_out as i32,
-                    t_out as i32,
                     h_out as i32,
-                    w_out as i32,
-                    kt as i32,
-                    kh as i32,
-                    kw as i32,
-                    st as i32,
+                    13,
+                    3,
+                    3,
                     sh as i32,
-                    sw as i32,
+                    1,
                     1,
                     1,
                     s,
                 )
             };
             assert!(ok);
-            let want = if with_cache {
-                ref_conv(&cols, k, &wr, c_out, Some(&bias), Some((&rr, 0.75)))
+            let want = ref_conv(&cols, k, &wr, c_out, Some(&bias), Some((&rr, 0.5)));
+            check(
+                &gpu.download_bf16(&out),
+                &want,
+                BF16_REL,
+                1e-3,
+                &format!("xmx conv2d sh {sh}"),
+            );
+        }
+    }
+
+    /// Inputs of one `check_conv_case` run besides the geometry.
+    #[derive(Clone, Copy)]
+    struct ConvCase {
+        t_x: usize,
+        t_cache: usize,
+        with_cache: bool,
+        c_out: usize,
+        with_bias: bool,
+        /// Residual scale, and whether the residual is read from the output buffer itself.
+        resid: Option<(f32, bool)>,
+        /// Elements the input starts into its buffer; nonzero breaks its 64-byte alignment.
+        x_off: usize,
+    }
+
+    /// A 2D case: one frame, no cache.
+    fn conv2d_case(c_out: usize, with_bias: bool, resid: Option<(f32, bool)>) -> ConvCase {
+        ConvCase {
+            t_x: 1,
+            t_cache: 0,
+            with_cache: false,
+            c_out,
+            with_bias,
+            resid,
+            x_off: 0,
+        }
+    }
+
+    /// Runs `dk_implicit_gemm_conv3d_causal_bf16` on frames `[zeros(t_pad), cache, x]` per batch
+    /// item (`g.t_virt = t_pad + t_cache + t_x`) and checks it against the FP64 reference, and
+    /// that the 512 elements after the output stay untouched.
+    fn check_conv_case(gpu: &Gpu, g: Geo, case: ConvCase, what: &str) {
+        let ConvCase {
+            t_x,
+            t_cache,
+            with_cache,
+            c_out,
+            with_bias,
+            resid,
+            x_off,
+        } = case;
+        let t_pad = g.t_virt - t_cache - t_x;
+        let frame = g.h_in * g.w_in * g.c_in;
+        let k = g.kt * g.kh * g.kw * g.c_in;
+        let m = g.b * g.t_out * g.h_out * g.w_out;
+        let (xb, xr) = bf(&signed(g.b * t_x * frame, 51, 1.0));
+        let (cb, cr) = bf(&signed(g.b * t_cache.max(1) * frame, 52, 1.0));
+        let (wb, wr) = bf(&signed(c_out * k, 53, 0.25));
+        let (rb, rr) = bf(&signed(m * c_out, 54, 2.0));
+        let bias = signed(c_out, 55, 1.0);
+        let mut seq = Vec::new();
+        for bi in 0..g.b {
+            seq.extend(std::iter::repeat_n(0.0f32, t_pad * frame));
+            if with_cache {
+                seq.extend_from_slice(&cr[bi * t_cache * frame..(bi + 1) * t_cache * frame]);
             } else {
-                ref_conv(&cols, k, &wr, c_out, None, None)
+                seq.extend(std::iter::repeat_n(0.0f32, t_cache * frame));
+            }
+            seq.extend_from_slice(&xr[bi * t_x * frame..(bi + 1) * t_x * frame]);
+        }
+        let cols = ref_cols(&seq, g);
+        let mut xpad = vec![0u16; x_off];
+        xpad.extend_from_slice(&xb);
+        let (dx, dc, dw, dbias, dr) = (
+            gpu.upload(&xpad),
+            gpu.upload(&cb),
+            gpu.upload(&wb),
+            gpu.upload(&bias),
+            gpu.upload(&rb),
+        );
+        let out = gpu.upload(&vec![0x7fc1u16; m * c_out + 512]);
+        let (resid_ptr, scale) = match resid {
+            Some((scale, true)) => {
+                let mut init = rb.clone();
+                init.extend_from_slice(&[0x7fc1u16; 512]);
+                gpu.write(&out, &init);
+                (out.ptr(), scale)
+            }
+            Some((scale, false)) => (dr.ptr(), scale),
+            None => (std::ptr::null(), 0.0),
+        };
+        let ok = unsafe {
+            dk_implicit_gemm_conv3d_causal_bf16(
+                dx.ptr().byte_add(2 * x_off),
+                g.b as i32,
+                t_x as i32,
+                if with_cache {
+                    dc.ptr()
+                } else {
+                    std::ptr::null()
+                },
+                t_cache as i32,
+                t_pad as i32,
+                dw.ptr(),
+                if with_bias {
+                    dbias.ptr().cast()
+                } else {
+                    std::ptr::null()
+                },
+                resid_ptr,
+                scale,
+                out.ptr_mut(),
+                g.h_in as i32,
+                g.w_in as i32,
+                g.c_in as i32,
+                c_out as i32,
+                g.t_out as i32,
+                g.h_out as i32,
+                g.w_out as i32,
+                g.kt as i32,
+                g.kh as i32,
+                g.kw as i32,
+                g.st as i32,
+                g.sh as i32,
+                g.sw as i32,
+                g.ph as i32,
+                g.pw as i32,
+                gpu.stream(),
+            )
+        };
+        assert!(ok, "{what}: declined");
+        let want = ref_conv(
+            &cols,
+            k,
+            &wr,
+            c_out,
+            with_bias.then_some(&bias[..]),
+            resid.map(|(scale, _)| (&rr[..], scale as f64)),
+        );
+        let got = gpu.download(&out);
+        assert!(
+            got[m * c_out..].iter().all(|&h| h == 0x7fc1),
+            "{what}: wrote past the output"
+        );
+        let got: Vec<f32> = got[..m * c_out].iter().map(|&h| bf16_val(h)).collect();
+        check(&got, &want, BF16_REL, 1e-3, what);
+    }
+
+    /// The 2D-block-read XMX convolution (c_in a multiple of 32, w_out a multiple of 8) with 32-,
+    /// 16- and 8-pixel row groups, strides 1 and 2, symmetric, one-sided and no padding, 1x1, 3x3
+    /// and 5x5 taps, M and N tails, bias and (in-place) residual epilogues through block writes
+    /// (c_out a multiple of 8) and per-element stores, causal 3D taps over a cache, and a
+    /// misaligned input that must take the fallback kernel.
+    #[test]
+    fn test_xpu_implicit_conv_xmx2d_matches_reference() {
+        let Some(gpu) = Gpu::open() else { return };
+        let geo2d = |b, h_in, w_in, c_in, h_out, w_out, k: usize, s: usize, p: i64| Geo {
+            b,
+            t_virt: 1,
+            h_in,
+            w_in,
+            c_in,
+            t_out: 1,
+            h_out,
+            w_out,
+            kt: 1,
+            kh: k,
+            kw: k,
+            st: 1,
+            sh: s,
+            sw: s,
+            ph: p,
+            pw: p,
+        };
+        // 32-pixel groups, 320 rows (a partial 256-row tile), 200 output channels.
+        let g = geo2d(2, 5, 32, 64, 5, 32, 3, 1, 1);
+        let case = conv2d_case(200, true, Some((0.5, false)));
+        check_conv_case(&gpu, g, case, "r32 3x3");
+        // The same with an input 32 bytes off alignment, which the fallback kernel computes.
+        let case = ConvCase {
+            x_off: 16,
+            ..conv2d_case(200, true, None)
+        };
+        check_conv_case(&gpu, g, case, "misaligned");
+        // Stride 2, padding 1: 31 input columns -> 16 output columns; in-place residual.
+        let g = geo2d(3, 9, 31, 32, 5, 16, 3, 2, 1);
+        let case = conv2d_case(70, false, Some((-1.25, true)));
+        check_conv_case(&gpu, g, case, "r16 s2");
+        // Stride 2 without left / top padding (the bottom / right edge reads past the input),
+        // 8-pixel groups and 160 output channels.
+        let g = geo2d(2, 16, 16, 96, 8, 8, 3, 2, 0);
+        check_conv_case(&gpu, g, conv2d_case(160, true, None), "r8 s2 pad0");
+        // 5x5 taps with padding 2, 8-pixel groups over 24 columns.
+        let g = geo2d(1, 7, 24, 32, 7, 24, 5, 1, 2);
+        let case = conv2d_case(48, true, Some((0.75, false)));
+        check_conv_case(&gpu, g, case, "r8 5x5");
+        // 1x1 taps.
+        let g = geo2d(2, 6, 16, 64, 6, 16, 1, 1, 0);
+        check_conv_case(&gpu, g, conv2d_case(96, true, None), "1x1");
+        // Causal 3x3x3 over [zeros(1), cache(2), x(3)], with and without the cache.
+        for (with_cache, st) in [(true, 1usize), (false, 2)] {
+            let t_out = if st == 1 { 4 } else { 2 };
+            let g = Geo {
+                b: 2,
+                t_virt: 6,
+                h_in: 4,
+                w_in: 8,
+                c_in: 32,
+                t_out,
+                h_out: 4,
+                w_out: 8,
+                kt: 3,
+                kh: 3,
+                kw: 3,
+                st,
+                sh: 1,
+                sw: 1,
+                ph: 1,
+                pw: 1,
             };
-            check(&gpu.download_bf16(&out), &want, BF16_REL, 1e-3, what);
+            let case = ConvCase {
+                t_x: 3,
+                t_cache: 2,
+                with_cache,
+                ..conv2d_case(67, true, Some((0.5, false)))
+            };
+            let what = if with_cache {
+                "3d cached"
+            } else {
+                "3d no cache"
+            };
+            check_conv_case(&gpu, g, case, what);
+        }
+    }
+
+    #[test]
+    fn test_xpu_wan_causal_im2col_and_implicit_conv3d_match_reference() {
+        let Some(gpu) = Gpu::open() else { return };
+        let s = gpu.stream();
+        let (b, t_x, t_cache, t_pad) = (2usize, 3usize, 2usize, 1usize);
+        // 3 input channels run the FP32 kernel; 32 run the XMX kernel (two K steps per tap).
+        for c_in in [3usize, 32] {
+            let (h_in, w_in, c_out) = (5usize, 4usize, 67usize);
+            let (kt, kh, kw) = (3usize, 3usize, 3usize);
+            let k = kt * kh * kw * c_in;
+            let frame = h_in * w_in * c_in;
+            let (xb, xr) = bf(&signed(b * t_x * frame, 21, 1.0));
+            let (cb, cr) = bf(&signed(b * t_cache * frame, 22, 1.0));
+            let (wb, wr) = bf(&signed(c_out * k, 23, 0.5));
+            let bias = signed(c_out, 24, 1.0);
+            let dx = gpu.upload(&xb);
+            let dc = gpu.upload(&cb);
+            let dw = gpu.upload(&wb);
+            let dbias = gpu.upload(&bias);
+            // Per batch item: [zeros(t_pad), cache (zeros without one), x].
+            let seq = |with_cache: bool| {
+                let mut v = Vec::new();
+                for bi in 0..b {
+                    v.extend(std::iter::repeat_n(0.0f32, t_pad * frame));
+                    if with_cache {
+                        v.extend_from_slice(&cr[bi * t_cache * frame..(bi + 1) * t_cache * frame]);
+                    } else {
+                        v.extend(std::iter::repeat_n(0.0f32, t_cache * frame));
+                    }
+                    v.extend_from_slice(&xr[bi * t_x * frame..(bi + 1) * t_x * frame]);
+                }
+                v
+            };
+            let t_virt = t_pad + t_cache + t_x;
+
+            // (cache present, st, sh, sw, t_out, h_out, w_out, slice offset, slice rows)
+            for (with_cache, st, sh, sw, t_out, h_out, w_out, off, cnt) in [
+                (
+                    true, 1usize, 1usize, 2usize, 4usize, 5usize, 2usize, 13usize, 50usize,
+                ),
+                (false, 2, 2, 1, 2, 3, 4, 5, 40),
+            ] {
+                let g = Geo {
+                    b,
+                    t_virt,
+                    h_in,
+                    w_in,
+                    c_in,
+                    t_out,
+                    h_out,
+                    w_out,
+                    kt,
+                    kh,
+                    kw,
+                    st,
+                    sh,
+                    sw,
+                    ph: 1,
+                    pw: 1,
+                };
+                let m = b * t_out * h_out * w_out;
+                let what = if with_cache { "cached" } else { "no cache" };
+                let cols = ref_cols(&seq(with_cache), g);
+                let cache_ptr = if with_cache {
+                    dc.ptr()
+                } else {
+                    std::ptr::null()
+                };
+
+                let ws = gpu.upload(&vec![0x7fc1u16; (cnt + 2) * k]);
+                unsafe {
+                    dk_wan_causal_im2col_3d_slice_bf16(
+                        dx.ptr(),
+                        t_x as i32,
+                        cache_ptr,
+                        t_cache as i32,
+                        ws.ptr_mut(),
+                        off as i64,
+                        cnt as i64,
+                        t_pad as i32,
+                        h_in as i32,
+                        w_in as i32,
+                        c_in as i32,
+                        t_out as i32,
+                        h_out as i32,
+                        w_out as i32,
+                        kt as i32,
+                        kh as i32,
+                        kw as i32,
+                        st as i32,
+                        sh as i32,
+                        sw as i32,
+                        1,
+                        1,
+                        s,
+                    )
+                };
+                let got = gpu.download(&ws);
+                let want: Vec<u16> = cols[off * k..(off + cnt) * k]
+                    .iter()
+                    .map(|&v| bf16_bits(v as f32))
+                    .collect();
+                assert_eq!(&got[..cnt * k], &want[..], "im2col {what}");
+                assert!(got[cnt * k..].iter().all(|&h| h == 0x7fc1), "slice overran");
+
+                // Bias plus residual with the cache; neither without it.
+                let (rb, rr) = bf(&signed(m * c_out, 25, 1.0));
+                let dr = gpu.upload(&rb);
+                let out = gpu.alloc::<u16>(m * c_out);
+                let (bias_ptr, resid_ptr) = if with_cache {
+                    (dbias.ptr().cast::<f32>(), dr.ptr())
+                } else {
+                    (std::ptr::null(), std::ptr::null())
+                };
+                let ok = unsafe {
+                    dk_implicit_gemm_conv3d_causal_bf16(
+                        dx.ptr(),
+                        b as i32,
+                        t_x as i32,
+                        cache_ptr,
+                        t_cache as i32,
+                        t_pad as i32,
+                        dw.ptr(),
+                        bias_ptr,
+                        resid_ptr,
+                        0.75,
+                        out.ptr_mut(),
+                        h_in as i32,
+                        w_in as i32,
+                        c_in as i32,
+                        c_out as i32,
+                        t_out as i32,
+                        h_out as i32,
+                        w_out as i32,
+                        kt as i32,
+                        kh as i32,
+                        kw as i32,
+                        st as i32,
+                        sh as i32,
+                        sw as i32,
+                        1,
+                        1,
+                        s,
+                    )
+                };
+                assert!(ok);
+                let want = if with_cache {
+                    ref_conv(&cols, k, &wr, c_out, Some(&bias), Some((&rr, 0.75)))
+                } else {
+                    ref_conv(&cols, k, &wr, c_out, None, None)
+                };
+                check(&gpu.download_bf16(&out), &want, BF16_REL, 1e-3, what);
+            }
         }
     }
 
