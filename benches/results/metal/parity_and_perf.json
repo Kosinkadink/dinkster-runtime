@@ -8,7 +8,8 @@
  "single_step_gate": {
   "rulings": [
    "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7588907549",
-   "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7589041753"
+   "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7589041753",
+   "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7589839984"
   ],
   "dinkster_runtime_commit": "9b3c30df3c585cad03b6d5c56bd0dc8d0eae06cb",
   "method": "benches/metal/e2e_replay.py --first-step on each family's captured ComfyUI input; quantized and sparse modes add --attention-policy <policy>, scored against FP32 ComfyUI or, for sparse attention, against Metal's exact-attention first step (--compare-to). The gate value is the model output cosine; the one-step latent cosine is information.",
@@ -60,7 +61,8 @@
     "one_step_latent_cosine": 0.99583,
     "cuda": {
      "model_output_cosine": 0.99852,
-     "one_step_latent_cosine": 0.99584
+     "one_step_latent_cosine": 0.99584,
+     "floor": 0.99802
     },
     "result": "pass under the CUDA-relative exception (CUDA misses 0.9995)"
    },
@@ -111,14 +113,15 @@
     "model_output_cosine": 0.9779,
     "one_step_latent_cosine": 0.92423,
     "cuda": {
-     "single_evaluation_cosine": "0.909 / 0.916 as cited in the desk ruling"
+     "model_output_cosine": 0.9735439,
+     "floor": 0.97304
     },
-    "result": "pass under the CUDA-relative exception (CUDA misses 0.985)"
+    "result": "pass under the CUDA-relative exception (CUDA 0.97354 misses 0.985; Metal is above CUDA)"
    }
   ],
   "exceptions": [
-   "Wan 2.1 1.3B exact BF16: Metal 0.99852 vs CUDA 0.99852 (model output against FP32 on the same capture); CUDA misses 0.9995.",
-   "Z-Image-Turbo spark_top25: Metal 0.97790 (model output) and 0.92423 (one-step latent) vs CUDA 0.909 / 0.916; CUDA misses 0.985. Spark's synthetic single-op top-25% cosines (0.99535, 0.99676) are diagnostics only."
+   "Wan 2.1 1.3B exact BF16: Metal 0.99852 vs CUDA 0.99852 (first-step model output against FP32 on the same capture; floor 0.99802); CUDA misses 0.9995.",
+   "Z-Image-Turbo spark_top25: Metal 0.97790 vs CUDA 0.97354 (first-step model output against the same backend's exact-attention step; floor 0.97304); CUDA misses 0.985. Spark's synthetic single-op top-25% cosines (0.99535, 0.99676) are diagnostics only."
   ],
   "gguf_greedy_tokens": {
    "Qwen3-4B-Q8_0": "32/32",
