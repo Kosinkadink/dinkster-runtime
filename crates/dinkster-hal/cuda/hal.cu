@@ -910,8 +910,13 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
     if (!get_lt_api().create || get_lt_api().create(&ctx->lt_handle) != CUBLAS_STATUS_SUCCESS) return -8;
     ctx->tune_start = nullptr;
     ctx->tune_stop = nullptr;
+    // cuBLASLt plans use heuristic 0 by default, so a given GPU, library and shape always run the
+    // same kernel and the same seed gives the same output. Timing the heuristic candidates on each
+    // cold start (DK_ENABLE_LT_AUTOTUNE=1) can pick a different split-K or tile variant from run to
+    // run under clock jitter. DK_DISABLE_LT_AUTOTUNE=1 still forces it off.
+    const char* en_tune = getenv("DK_ENABLE_LT_AUTOTUNE");
     const char* dis_tune = getenv("DK_DISABLE_LT_AUTOTUNE");
-    ctx->autotune_enabled = !(dis_tune && strcmp(dis_tune, "1") == 0);
+    ctx->autotune_enabled = (en_tune && strcmp(en_tune, "1") == 0) && !(dis_tune && strcmp(dis_tune, "1") == 0);
     if (ctx->autotune_enabled) {
         if (cudaEventCreate(&ctx->tune_start) != cudaSuccess || cudaEventCreate(&ctx->tune_stop) != cudaSuccess) {
             ctx->autotune_enabled = false;
