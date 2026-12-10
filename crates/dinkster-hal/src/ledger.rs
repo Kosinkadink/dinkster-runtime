@@ -800,14 +800,17 @@ fn active_shm_name() -> Option<String> {
 /// Sleeps until another process bumps the reclaim epoch, then runs this process's reclaimers
 /// and acknowledges. One runs per attached shared ledger for the life of the process.
 fn spawn_reclaim_listener(l: &'static DkUnifiedMemoryLedger, slot: usize, name: String) {
+    // Requests made before this process attached are not for it. The epoch is read here, not
+    // on the listener thread: a request made after attach but before that thread first runs
+    // must still be served, not acknowledged unseen.
+    let attach_epoch = l.header.reclaim_epoch.load(Ordering::Acquire);
+    l.slots[slot].ack_epoch.store(attach_epoch, Ordering::Release);
     let spawned = std::thread::Builder::new()
         .name("dk-ledger-reclaim".into())
         .spawn(move || {
             let waiter = os::ListenerWait::new(&name, slot);
             let (h, s) = (&l.header, &l.slots[slot]);
-            // Requests made before this process attached are not for it.
-            let mut seen = h.reclaim_epoch.load(Ordering::Acquire);
-            s.ack_epoch.store(seen, Ordering::Release);
+            let mut seen = attach_epoch;
             let (mut freed_for, mut trimmed_for) = (0u64, 0u64);
             loop {
                 let epoch = h.reclaim_epoch.load(Ordering::Acquire);
