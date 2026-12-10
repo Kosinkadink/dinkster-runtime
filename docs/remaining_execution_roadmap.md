@@ -215,11 +215,13 @@ The result that counts for a backend is how it compares with PyTorch on the same
          pub path: Arc<Path>,
          pub expected_file_len: u64,
          pub expected_mtime_ns: i128,
-         pub header_fnv1a64: u64, // 64-bit FNV-1a over the < 64 KiB safetensors/GGUF header bytes already read on open
+         pub header_fnv1a64: u64, // 64-bit FNV-1a over the first 4 KiB of the file, the same prefix the `.dkst` sidecar fingerprint in `crates/dinkster-safetensors/src/dkst.rs` hashes
      }
      ```
    - Dropping the `PinnedHostBuffer` closes all file handles so users on Windows can replace checkpoint files without `ERROR_SHARING_VIOLATION`.
    - **Sub-Millisecond (`< 0.02 ms`) Replacement Detection on Reload**: When an `EvictedToDisk` block is reloaded, the reload closure opens `path`, runs `fstat` (`~2 us`) to check `len == expected_file_len` and `mtime_ns == expected_mtime_ns`, and checks `fnv1a64(header_bytes) == header_fnv1a64` (`< 10 us`, zero extra reads or weight-byte scans). Any mismatch returns an immediate loud error (`"Checkpoint file '<path>' was modified or replaced while model weights were evicted; reload the model"`), catching replaced files without slowing normal loads or reloads.
+   - **When a park skips the host copy (measured on `Flux.1 schnell`, `22.95 GiB`, `RTX PRO 6000`)**: a park that answers another process's memory request frees the device blocks at once and packs them again from the checkpoint at resume (`26 ms` to free the VRAM instead of `1730 ms` with the device-to-host copy; the next step then takes `3.9 s` instead of `1.1 s`; output bit-identical). A park for an ordinary stage switch keeps the host mirror unless it would push free host RAM under the safety floor. A parked streamer drops an existing mirror when a host RAM request arrives.
+   - The streamer reaches the checkpoint through a `BlockSource` that the engine provides. `FluxEngine` provides one; engines that do not yet keep the mirror path.
    - Blocks without a deterministic `reload_fn` are marked `NonEvictable`. Attached `AdapterHook` LoRAs live in separate `AdapterHookRuntime` buffers, so base `BlockStreamer` blocks remain `Evictable`.
 
 ### Idle GPU-Worker Subprocess Recycling
