@@ -13,8 +13,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Sources compiled for HIP: the portable CUDA translation units and the AMD-specific kernels in
-/// `rocm/`. The remaining CUDA translation units (CUTLASS, cuDNN, the CuTe and TMA FlashAttention
-/// kernels, SageAttention, SOL) have entry points in `rocm/dk_hip_unsupported.cpp`.
+/// `rocm/`, exported under `dk_rocm_k_*` via `rocm/include/dk_rocm_kernel_prefix.h`.
 const SOURCES: &[(&str, &str)] = &[
     ("kernels", "cuda/kernels.cu"),
     ("quant4", "cuda/quant4.cu"),
@@ -399,8 +398,8 @@ pub fn build() -> bool {
         if std::fs::read_to_string(&hip_src).ok().as_deref() != Some(rendered.as_str()) {
             std::fs::write(&hip_src, rendered).unwrap();
         }
-        let obj = out_dir.join(format!("{stem}.{obj_ext}"));
-        let stamp_path = out_dir.join(format!("{stem}.hip.stamp"));
+        let obj = out_dir.join(format!("hip_{stem}.{obj_ext}"));
+        let stamp_path = out_dir.join(format!("hip_{stem}.hip.stamp"));
         let src_dir = src_full.parent().unwrap().to_path_buf();
         let mut cmd = Command::new(&clang);
         cmd.args([
@@ -423,6 +422,7 @@ pub fn build() -> bool {
             // its quoted includes.
             .arg(format!("-I{}", src_dir.display()))
             .arg(format!("-I{}", src_dir.parent().unwrap().display()))
+            .args(["-include", "dk_rocm_kernel_prefix.h"])
             .args(["-include", "dk_cuda_compat.h"]);
         for a in archs.split([';', ',']).map(str::trim).filter(|a| !a.is_empty()) {
             cmd.arg(format!("--offload-arch={a}"));
@@ -438,13 +438,10 @@ pub fn build() -> bool {
             cmd,
         ));
     }
-    for (stem, file) in [
-        ("dk_hip_shim", "rocm/dk_hip_shim.cpp"),
-        ("dk_hip_unsupported", "rocm/dk_hip_unsupported.cpp"),
-    ] {
+    for (stem, file) in [("dk_hip_shim", "rocm/dk_hip_shim.cpp")] {
         let src_full = manifest.join(file);
-        let obj = out_dir.join(format!("{stem}.{obj_ext}"));
-        let stamp_path = out_dir.join(format!("{stem}.hip.stamp"));
+        let obj = out_dir.join(format!("hip_{stem}.{obj_ext}"));
+        let stamp_path = out_dir.join(format!("hip_{stem}.hip.stamp"));
         let mut cmd = Command::new(&clang);
         cmd.args([
             "-x",

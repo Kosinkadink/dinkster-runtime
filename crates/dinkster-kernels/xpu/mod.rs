@@ -4,7 +4,9 @@
 //! device by [`dinkster_hal::xpu::runtime`] and appended to the stream's Level Zero command
 //! list, keeping them ordered with HAL copies and recorded during graph capture.
 
-pub(crate) use dinkster_hal::xpu::{runtime, ze};
+pub(crate) use dinkster_hal::xpu::runtime;
+#[cfg(test)]
+pub(crate) use dinkster_hal::xpu::ze;
 
 pub mod attention;
 pub mod basic;

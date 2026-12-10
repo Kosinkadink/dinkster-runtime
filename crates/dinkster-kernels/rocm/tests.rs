@@ -47,6 +47,7 @@ fn hip_or_skip() -> Option<Hip> {
             return None;
         }
         (hip.free)(probe);
+        dinkster_hal::bind_thread_backend_kind(dinkster_hal::BackendKind::Rocm);
         Some(hip)
     }
 }

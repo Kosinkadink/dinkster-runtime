@@ -86,6 +86,7 @@ impl Gpu {
             {
                 return None;
             }
+            dinkster_hal::bind_thread_backend_kind(dinkster_hal::BackendKind::Xpu);
             let stream = Box::new(XpuStream {
                 magic: STREAM_MAGIC,
                 lock: AtomicU32::new(0),

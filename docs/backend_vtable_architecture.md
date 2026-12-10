@@ -40,7 +40,7 @@ and `dinkster-kernels` and tracks the 6-stage remediation pass on
       caching, fast CI link profile).
 - [x] Stage 2: De-Hijack `dinkster-hal` onto `HalDriverVtable` & remove cross-crate
       `#[path]` includes.
-- [ ] Stage 3: De-Hijack `dinkster-kernels` onto `KernelVtable` (`--all-features`
+- [x] Stage 3: De-Hijack `dinkster-kernels` onto `KernelVtable` (`--all-features`
       single-binary multi-backend compilation).
 - [ ] Stage 4: Fix shared `BlockStreamer` / `minimax_h3` arena chunking + ROCm + Vulkan
       audited defects.

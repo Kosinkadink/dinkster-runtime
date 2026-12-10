@@ -4,19 +4,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 #[cfg(feature = "metal")]
-#[path = "../dinkster-hal/metal/build_metal.rs"]
+#[path = "metal/build_metal.rs"]
 mod build_metal;
 
-/// Builds the Metal kernel library, which exports the kernels' C ABI in place of `cuda/`.
-/// Returns `false` off macOS, where the `metal` feature keeps the CPU stubs.
+/// Builds the Metal kernel library, exporting all implemented C entry points under `dk_metal_k_*`.
+/// Returns `false` off macOS, where the `metal` feature compiles without Objective-C shims.
 #[cfg(feature = "metal")]
 fn build_metal_kernels() -> bool {
     if !build_metal::target_is_macos() {
         return false;
     }
     let dir = Path::new("metal");
-    let hal_dir = Path::new("../dinkster-hal/metal");
-    println!("cargo:rerun-if-changed=../dinkster-hal/metal/dk_metal.h");
     println!("cargo:rerun-if-changed=metal");
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .expect("read metal/")
@@ -35,7 +33,12 @@ fn build_metal_kernels() -> bool {
     build_metal::embed_msl("dk_kernels_msl.h", &[("DK_MSL_KERNELS", &msl_refs)]);
     let objc: Vec<&Path> =
         files.iter().filter(|p| has_ext(p, "m") || has_ext(p, "c")).map(PathBuf::as_path).collect();
-    build_metal::compile_objc_static("dk_kernels_metal", &objc, &[dir, hal_dir]);
+    build_metal::compile_objc_static_with_prefix(
+        "dk_kernels_metal",
+        &objc,
+        &[dir],
+        Some(&dir.join("dk_metal_kernel_prefix.h")),
+    );
     true
 }
 
@@ -663,6 +666,9 @@ fn compute_cuda_header_digests(nvcc: &Path, cutlass_inc: Option<&Path>) -> CudaH
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(dk_no_cuda)");
+    println!("cargo:rustc-check-cfg=cfg(dk_has_cuda_kernels)");
+    println!("cargo:rustc-check-cfg=cfg(dk_rocm_kernels)");
+    println!("cargo:rustc-check-cfg=cfg(dk_has_metal_kernels)");
     println!("cargo:rerun-if-changed=cuda/kernels.cu");
     println!("cargo:rerun-if-changed=cuda/quant4.cu");
     println!("cargo:rerun-if-changed=cuda/vae3d_dit_te.cu");
@@ -684,12 +690,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=DK_CUDA_OBJ_CACHE_DIR");
 
     #[cfg(feature = "metal")]
-    if std::env::var_os("CARGO_FEATURE_CUDA").is_none() && build_metal_kernels() {
-        return;
+    if build_metal_kernels() {
+        println!("cargo:rustc-cfg=dk_has_metal_kernels");
     }
     #[cfg(feature = "rocm")]
-    if std::env::var_os("CARGO_FEATURE_CUDA").is_none() && build_hip::build() {
-        return;
+    {
+        let _ = build_hip::build();
     }
 
     if std::env::var_os("CARGO_FEATURE_CUDA").is_none() {
@@ -698,10 +704,11 @@ fn main() {
     }
 
     let Some(cuda_root) = find_cuda_root() else {
-        println!("cargo:warning=CUDA Toolkit (nvcc) not found; building dinkster-kernels with CPU stubs");
+        println!("cargo:warning=CUDA Toolkit (nvcc) not found; building dinkster-kernels without CUDA kernels");
         println!("cargo:rustc-cfg=dk_no_cuda");
         return;
     };
+    println!("cargo:rustc-cfg=dk_has_cuda_kernels");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -811,11 +818,17 @@ fn main() {
         None
     };
 
-    let obj_cache_dir = std::env::var("DK_CUDA_OBJ_CACHE_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    let obj_cache_dir = match std::env::var("DK_CUDA_OBJ_CACHE_DIR") {
+        Ok(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        }
+        Err(_) => out_dir.ancestors().nth(3).map(|p| p.join(".cuda-obj-cache")),
+    };
     if let Some(ref cdir) = obj_cache_dir {
         let _ = std::fs::create_dir_all(cdir);
     }
