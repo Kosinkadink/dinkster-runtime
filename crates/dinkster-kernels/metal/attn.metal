@@ -5,8 +5,11 @@
 // (batch, head). Q stays in threadgroup memory; K and V stream through it in tiles of BK keys.
 // Each simdgroup owns 8 query rows and keeps S = Q K^T, P and the output accumulator in 8x8 FP32
 // simdgroup matrices, with an online softmax in the log2 domain. Inputs stay 16-bit in
-// threadgroup memory and convert to FP32 as matrix fragments load, so BF16 needs no `bfloat`
-// arithmetic. P rounds to the storage type before P V, as the CUDA kernels do. Q, K, V and O
+// threadgroup memory. BF16 on Apple9+ (DK_NATIVE_BF16) multiplies `bfloat` fragments into FP32
+// accumulators with Q held in registers across key tiles (3-6% faster at d128); FP16, and BF16
+// on M1/M2, which lack `bfloat` simdgroup MMA, convert fragments to FP32 as they load (FP16 runs
+// 2-3% slower as `half` fragments). P rounds to the storage type before P V, as the CUDA kernels
+// do. Q, K, V and O
 // take batch, sequence and head strides in elements, so packed QKV rows, broadcast K/V
 // (batch stride 0) and outputs written into a wider row all run in place.
 
@@ -51,7 +54,83 @@ inline thread float2& attn_frag(thread simdgroup_float8x8& m) {
     return reinterpret_cast<thread float2&>(m.thread_elements());
 }
 
-template <bool BF, int DP, int BK>
+// S += Q K^T and O += P V for one key tile. TM is the fragment type the multiplies take: float
+// converts each 16-bit element as it loads; bfloat loads fragments directly (the storage bits
+// are the same) and keeps Q's fragments in `qm` across tiles.
+template <bool BF, int DP, int BK, int LD>
+inline void attn_qk(thread simdgroup_float8x8* s, thread simdgroup_float8x8* qm, threadgroup const ushort* qs,
+                    threadgroup const ushort* ks, uint sg, int fm, int fn, float) {
+    threadgroup const ushort* q_frag = qs + (int(sg) * 8 + fm) * LD + fn;
+#pragma clang loop unroll(full)
+    for (int d0 = 0; d0 < DP; d0 += 8) {
+        simdgroup_float8x8 q8;
+        const ushort2 qv = *(threadgroup const ushort2*)(q_frag + d0);
+        attn_frag(q8) = float2(attn_ld16<BF>(qv.x), attn_ld16<BF>(qv.y));
+#pragma clang loop unroll(full)
+        for (int j = 0; j < BK / 8; ++j) {
+            // K^T fragment: row d0 + fm, columns (keys) j * 8 + fn and j * 8 + fn + 1.
+            threadgroup const ushort* kp = ks + (j * 8 + fn) * LD + d0 + fm;
+            simdgroup_float8x8 km;
+            attn_frag(km) = float2(attn_ld16<BF>(kp[0]), attn_ld16<BF>(kp[LD]));
+            simdgroup_multiply_accumulate(s[j], q8, km, s[j]);
+        }
+    }
+}
+
+template <bool BF, int DP, int BK, int LD, typename TM>
+inline void attn_qk(thread simdgroup_float8x8* s, thread simdgroup_matrix<TM, 8, 8>* qm, threadgroup const ushort*,
+                    threadgroup const ushort* ks, uint, int, int, TM) {
+    threadgroup const TM* kt = reinterpret_cast<threadgroup const TM*>(ks);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < DP / 8; ++i) {
+#pragma clang loop unroll(full)
+        for (int j = 0; j < BK / 8; ++j) {
+            simdgroup_matrix<TM, 8, 8> km;
+            simdgroup_load(km, kt + j * 8 * LD + i * 8, LD, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(s[j], qm[i], km, s[j]);
+        }
+    }
+}
+
+template <bool BF, int DP, int BK, int LD>
+inline void attn_pv(thread simdgroup_float8x8* o, thread simdgroup_float8x8* s, threadgroup const ushort* vs, int fm,
+                    int fn, float) {
+#pragma clang loop unroll(full)
+    for (int i = 0; i < DP / 8; ++i) {
+#pragma clang loop unroll(full)
+        for (int j = 0; j < BK / 8; ++j) {
+            // V fragment: row (key) j * 8 + fm, columns i * 8 + fn and i * 8 + fn + 1.
+            const ushort2 vv = *(threadgroup const ushort2*)(vs + (j * 8 + fm) * LD + i * 8 + fn);
+            simdgroup_float8x8 vm;
+            attn_frag(vm) = float2(attn_ld16<BF>(vv.x), attn_ld16<BF>(vv.y));
+            simdgroup_multiply_accumulate(o[i], s[j], vm, o[i]);
+        }
+    }
+}
+
+template <bool BF, int DP, int BK, int LD, typename TM>
+inline void attn_pv(thread simdgroup_float8x8* o, thread simdgroup_float8x8* s, threadgroup const ushort* vs, int,
+                    int, TM) {
+    threadgroup const TM* vt = reinterpret_cast<threadgroup const TM*>(vs);
+    simdgroup_matrix<TM, 8, 8> pm[BK / 8];
+#pragma clang loop unroll(full)
+    for (int j = 0; j < BK / 8; ++j) {
+        // P is already rounded to the storage type, so this conversion is exact.
+        pm[j].thread_elements()[0] = TM(s[j].thread_elements()[0]);
+        pm[j].thread_elements()[1] = TM(s[j].thread_elements()[1]);
+    }
+#pragma clang loop unroll(full)
+    for (int i = 0; i < DP / 8; ++i) {
+#pragma clang loop unroll(full)
+        for (int j = 0; j < BK / 8; ++j) {
+            simdgroup_matrix<TM, 8, 8> vm;
+            simdgroup_load(vm, vt + j * 8 * LD + i * 8, LD);
+            simdgroup_multiply_accumulate(o[i], pm[j], vm, o[i]);
+        }
+    }
+}
+
+template <bool BF, int DP, int BK, typename TM>
 inline void attn_flash_body(device const ushort* q, device const ushort* k, device const ushort* v,
                             device ushort* out, constant AttnFlashParams& p, threadgroup ushort* qs,
                             threadgroup ushort* ks, threadgroup ushort* vs, uint2 tg, uint tid, uint sg, uint sl) {
@@ -106,7 +185,9 @@ inline void attn_flash_body(device const ushort* q, device const ushort* k, devi
     }
     float m_run = -1e30f;
     float l_run = 0.0f;
-    threadgroup const ushort* q_frag = qs + (int(sg) * 8 + fm) * LD + fn;
+    // 16-bit fragment types hold Q in registers; the FP32 path reloads it per tile instead.
+    simdgroup_matrix<TM, 8, 8> qm[is_same<TM, float>::value ? 1 : DP / 8];
+    bool q_loaded = is_same<TM, float>::value;
 
     for (int kv0 = 0; kv0 < kv_end; kv0 += BK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -138,20 +219,15 @@ inline void attn_flash_body(device const ushort* q, device const ushort* k, devi
         for (int j = 0; j < BK / 8; ++j) {
             s[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
+        if (!q_loaded) {
+            threadgroup const TM* qt = reinterpret_cast<threadgroup const TM*>(qs) + int(sg) * 8 * LD;
 #pragma clang loop unroll(full)
-        for (int d0 = 0; d0 < DP; d0 += 8) {
-            simdgroup_float8x8 qm;
-            const ushort2 qv = *(threadgroup const ushort2*)(q_frag + d0);
-            attn_frag(qm) = float2(attn_ld16<BF>(qv.x), attn_ld16<BF>(qv.y));
-#pragma clang loop unroll(full)
-            for (int j = 0; j < BK / 8; ++j) {
-                // K^T fragment: row d0 + fm, columns (keys) j * 8 + fn and j * 8 + fn + 1.
-                threadgroup const ushort* kp = ks + (j * 8 + fn) * LD + d0 + fm;
-                simdgroup_float8x8 km;
-                attn_frag(km) = float2(attn_ld16<BF>(kp[0]), attn_ld16<BF>(kp[LD]));
-                simdgroup_multiply_accumulate(s[j], qm, km, s[j]);
+            for (int i = 0; i < (is_same<TM, float>::value ? 0 : DP / 8); ++i) {
+                simdgroup_load(qm[i], qt + i * 8, LD);
             }
+            q_loaded = true;
         }
+        attn_qk<BF, DP, BK, LD>(s, qm, qs, ks, sg, fm, fn, TM(0));
 
         float mx = -1e30f;
 #pragma clang loop unroll(full)
@@ -187,15 +263,8 @@ inline void attn_flash_body(device const ushort* q, device const ushort* k, devi
 #pragma clang loop unroll(full)
         for (int i = 0; i < DP / 8; ++i) {
             attn_frag(o[i]) *= alpha;
-#pragma clang loop unroll(full)
-            for (int j = 0; j < BK / 8; ++j) {
-                // V fragment: row (key) j * 8 + fm, columns i * 8 + fn and i * 8 + fn + 1.
-                const ushort2 vv = *(threadgroup const ushort2*)(vs + (j * 8 + fm) * LD + i * 8 + fn);
-                simdgroup_float8x8 vm;
-                attn_frag(vm) = float2(attn_ld16<BF>(vv.x), attn_ld16<BF>(vv.y));
-                simdgroup_multiply_accumulate(o[i], s[j], vm, o[i]);
-            }
         }
+        attn_pv<BF, DP, BK, LD>(o, s, vs, fm, fn, TM(0));
     }
 
     if (row >= p.sq) {
@@ -216,6 +285,12 @@ inline void attn_flash_body(device const ushort* q, device const ushort* k, devi
     }
 }
 
+#if DK_NATIVE_BF16
+#define ATTN_FLASH_TM(BF) metal::conditional_t<BF, bfloat, float>
+#else
+#define ATTN_FLASH_TM(BF) float
+#endif
+
 // One kernel per storage type and padded head dim DP; BK keeps the three tiles under 32 KiB.
 #define ATTN_FLASH_KERNEL(NAME, BF, DP, BK)                                                          \
     kernel void NAME(device const ushort* q [[buffer(0)]],                                         \
@@ -230,7 +305,7 @@ inline void attn_flash_body(device const ushort* q, device const ushort* k, devi
         alignas(16) threadgroup ushort qs[ATTN_BQ * (DP + 8)];                                     \
         alignas(16) threadgroup ushort ks[BK * (DP + 8)];                                          \
         alignas(16) threadgroup ushort vs[BK * (DP + 8)];                                          \
-        attn_flash_body<BF, DP, BK>(q, k, v, out, p, qs, ks, vs, tg, tid, sg, sl);                 \
+        attn_flash_body<BF, DP, BK, ATTN_FLASH_TM(BF)>(q, k, v, out, p, qs, ks, vs, tg, tid, sg, sl); \
     }
 
 ATTN_FLASH_KERNEL(dk_flash_attn_bf16_d32, true, 32, 32)
