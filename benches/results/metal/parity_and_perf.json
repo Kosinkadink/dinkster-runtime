@@ -5,6 +5,127 @@
  "dinkster_runtime_commit": "bb7ab0c533917d61f9eaca90317aa8213d3e5679 for Metal; the CUDA build is 1b3503e, which differs only in Metal kernels and benches/metal. Metal outputs at c70d82a and bb7ab0c are bit-identical (max_abs_diff 0 on all five 4-step latents)",
  "comfyui_reference": "Comfy-Org/ComfyUI 40a0d32dbfa7ff33b681854dd58e11591a93f401 on CPU with the model, text encoders and VAE in FP32",
  "method": "Each family's ComfyUI run is captured once (start latent, first-step conditioning, sigmas and every step's denoised latent). benches/metal/e2e_replay.py sends that exact input to dinkster-cli serve as one diffusion_sample request on each backend, so Metal, CUDA and ComfyUI see identical inputs. first_step_model_output scores one model evaluation (predicted noise or velocity, with --first-step); four_step_final_latent scores the whole 4-step Euler trajectory.",
+ "single_step_gate": {
+  "rulings": [
+   "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7588907549",
+   "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7589041753"
+  ],
+  "dinkster_runtime_commit": "9b3c30df3c585cad03b6d5c56bd0dc8d0eae06cb",
+  "method": "benches/metal/e2e_replay.py --first-step on each family's captured ComfyUI input; quantized and sparse modes add --attention-policy <policy>, scored against FP32 ComfyUI or, for sparse attention, against Metal's exact-attention first step (--compare-to). The gate value is the model output cosine; the one-step latent cosine is information.",
+  "tiers": {
+   "exact_bf16_fp16_vs_fp32": 0.9995,
+   "dense_quantized_fp8_mxfp8_int8_vs_fp32": 0.995,
+   "four_bit_nvfp4_gguf_q4_vs_fp32": 0.99,
+   "sparse_attention_vs_exact_attention": 0.985,
+   "cuda_relative_exception": "when CUDA misses a tier bound for a family, the backend passes at or above CUDA's single-step value minus 0.0005 on the same inputs"
+  },
+  "families": [
+   {
+    "mode": "sd15 exact BF16",
+    "scored_against": "comfyui_fp32",
+    "bound": 0.9995,
+    "model_output_cosine": 0.99986,
+    "one_step_latent_cosine": 0.92506,
+    "result": "pass"
+   },
+   {
+    "mode": "sdxl exact BF16",
+    "scored_against": "comfyui_fp32",
+    "bound": 0.9995,
+    "model_output_cosine": 0.99986,
+    "one_step_latent_cosine": 0.96425,
+    "result": "pass"
+   },
+   {
+    "mode": "zimage exact BF16",
+    "scored_against": "comfyui_fp32",
+    "bound": 0.9995,
+    "model_output_cosine": 0.99983,
+    "one_step_latent_cosine": 0.99944,
+    "result": "pass"
+   },
+   {
+    "mode": "flux FP8 weights",
+    "scored_against": "comfyui_fp32",
+    "bound": 0.995,
+    "model_output_cosine": 0.99988,
+    "one_step_latent_cosine": 0.99978,
+    "result": "pass"
+   },
+   {
+    "mode": "wan exact BF16",
+    "scored_against": "comfyui_fp32",
+    "bound": 0.9995,
+    "model_output_cosine": 0.99852,
+    "one_step_latent_cosine": 0.99583,
+    "cuda": {
+     "model_output_cosine": 0.99852,
+     "one_step_latent_cosine": 0.99584
+    },
+    "result": "pass under the CUDA-relative exception (CUDA misses 0.9995)"
+   },
+   {
+    "mode": "wan ck_int8",
+    "scored_against": "comfyui_fp32",
+    "bound": 0.995,
+    "model_output_cosine": 0.99838,
+    "one_step_latent_cosine": 0.99554,
+    "result": "pass"
+   },
+   {
+    "mode": "flux ck_int8",
+    "scored_against": "comfyui_fp32",
+    "bound": 0.995,
+    "model_output_cosine": 0.99988,
+    "one_step_latent_cosine": 0.99981,
+    "result": "pass"
+   },
+   {
+    "mode": "zimage ck_int8",
+    "scored_against": "comfyui_fp32",
+    "bound": 0.995,
+    "model_output_cosine": 0.99587,
+    "one_step_latent_cosine": 0.98668,
+    "result": "pass"
+   },
+   {
+    "mode": "wan spark_top25",
+    "scored_against": "metal_exact_attention",
+    "bound": 0.985,
+    "model_output_cosine": 0.99421,
+    "one_step_latent_cosine": 0.98351,
+    "result": "pass"
+   },
+   {
+    "mode": "flux spark_top25",
+    "scored_against": "metal_exact_attention",
+    "bound": 0.985,
+    "model_output_cosine": 0.9958,
+    "one_step_latent_cosine": 0.99288,
+    "result": "pass"
+   },
+   {
+    "mode": "zimage spark_top25",
+    "scored_against": "metal_exact_attention",
+    "bound": 0.985,
+    "model_output_cosine": 0.9779,
+    "one_step_latent_cosine": 0.92423,
+    "cuda": {
+     "single_evaluation_cosine": "0.909 / 0.916 as cited in the desk ruling"
+    },
+    "result": "pass under the CUDA-relative exception (CUDA misses 0.985)"
+   }
+  ],
+  "exceptions": [
+   "Wan 2.1 1.3B exact BF16: Metal 0.99852 vs CUDA 0.99852 (model output against FP32 on the same capture); CUDA misses 0.9995.",
+   "Z-Image-Turbo spark_top25: Metal 0.97790 (model output) and 0.92423 (one-step latent) vs CUDA 0.909 / 0.916; CUDA misses 0.985. Spark's synthetic single-op top-25% cosines (0.99535, 0.99676) are diagnostics only."
+  ],
+  "gguf_greedy_tokens": {
+   "Qwen3-4B-Q8_0": "32/32",
+   "Qwen3-4B-Q4_K_M": "32/32"
+  },
+  "nvfp4_w4a8": "no end-to-end checkpoint in this setup; GEMMs and quantizers match host ports of the CUDA kernels bit for bit in benches/metal"
+ },
  "diffusion": {
   "sd15": {
    "model": "SD1.5 (v1-5-pruned-emaonly fp16 checkpoint, BF16 compute)",
