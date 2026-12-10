@@ -22,6 +22,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("ck_int8_linear", "cuda/ck/ops/int8_linear.cu"),
     ("rocm_flash_attn", "rocm/flash_attn.hip"),
     ("rocm_int8_wmma_gemm", "rocm/int8_wmma_gemm.hip"),
+    ("rocm_fp8_dequant", "rocm/fp8_dequant.hip"),
 ];
 
 const DEFAULT_ARCHS: &str = "gfx1100;gfx1151;gfx1201;gfx90a;gfx942";
