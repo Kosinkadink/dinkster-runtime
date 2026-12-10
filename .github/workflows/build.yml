@@ -41,6 +41,9 @@ jobs:
           print(f"Verified {len(files)} tracked files pure ASCII (< 0x80).")
           PY
       - name: Verify non-CUDA backend feature gates (rocm, metal, xpu, vulkan)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           for feat in rocm metal xpu vulkan; do
             echo "=== Checking feature=${feat} ==="

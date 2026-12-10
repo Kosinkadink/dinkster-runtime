@@ -35,7 +35,7 @@ and `dinkster-kernels` and tracks the 6-stage remediation pass on
 
 ## Stage Progress
 
-- [ ] Stage 1: Build & CI Compilation Speedups (`build.rs` per-TU gencode pruning,
+- [x] Stage 1: Build & CI Compilation Speedups (`build.rs` per-TU gencode pruning,
       per-subsystem header digests + cache pruning, `rocm/build_hip.rs` bounded incremental
       caching, fast CI link profile).
 - [ ] Stage 2: De-Hijack `dinkster-hal` onto `HalDriverVtable` & remove cross-crate
