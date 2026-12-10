@@ -590,6 +590,10 @@ impl CudaBackend {
             );
         }
         vtable::note_opened_backend_kind(kind);
+        #[cfg(dk_has_cuda_hal)]
+        if kind == BackendKind::Cuda {
+            ledger::bind_cuda_context(raw);
+        }
         let be = Arc::new(Self {
             raw: unsafe { NonNull::new_unchecked(raw) },
             kind,
@@ -2112,6 +2116,14 @@ mod ipc_tests {
             return;
         }
         let be = CudaBackend::new(2 << 30).unwrap();
+        #[cfg(dk_has_cuda_hal)]
+        if be.kind() == BackendKind::Cuda {
+            let counted: u64 = ledger::totals().vram_bytes.iter().sum();
+            assert!(
+                counted >= be.allocated_vram_bytes() as u64,
+                "a live context's device bytes must be in this process's ledger slot"
+            );
+        }
         let tel = be.memory_telemetry();
         assert_eq!(
             tel.nonlocal_spill_bytes, 0,

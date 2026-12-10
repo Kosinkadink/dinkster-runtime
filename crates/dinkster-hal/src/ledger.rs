@@ -428,6 +428,59 @@ pub(crate) fn ensure_cuda_pinned_hooks() {
     });
 }
 
+/// Starts counting the device bytes of a freshly initialised CUDA context in this process's
+/// slot, under the ledger index of the physical card it runs on. The context withdraws its
+/// bytes when it is destroyed. Several contexts on one card add up.
+#[cfg(dk_has_cuda_hal)]
+pub(crate) fn bind_cuda_context(raw: *mut crate::RawCudaCtx) {
+    use std::sync::atomic::AtomicI64;
+    extern "C" {
+        fn dk_cuda_set_vram_ledger_hook(publish: Option<extern "C" fn(i32, i64)>);
+        fn dk_cuda_device_identity(
+            ctx: *mut crate::RawCudaCtx,
+            out_pci: *mut std::ffi::c_char,
+            pci_len: i32,
+            out_uuid: *mut u8,
+        ) -> i32;
+        fn dk_cuda_set_ledger_device(ctx: *mut crate::RawCudaCtx, dev_idx: i32);
+    }
+    static DEV_BYTES: [AtomicI64; DK_MAX_LEDGER_DEVICES] =
+        [const { AtomicI64::new(0) }; DK_MAX_LEDGER_DEVICES];
+    static PUBLISH_LOCK: Mutex<()> = Mutex::new(());
+    extern "C" fn publish(dev_idx: i32, delta: i64) {
+        let Some(total) = DEV_BYTES.get(dev_idx as usize) else {
+            return;
+        };
+        // Add and store under one lock so the last store always carries the latest total.
+        let _g = PUBLISH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let now = total.fetch_add(delta, Ordering::Relaxed) + delta;
+        set_rust_vram_bytes(dev_idx as usize, now.max(0) as u64);
+    }
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| unsafe { dk_cuda_set_vram_ledger_hook(Some(publish)) });
+    let mut pci = [0 as std::ffi::c_char; 32];
+    let mut uuid = [0u8; 16];
+    let rc = unsafe {
+        dk_cuda_device_identity(raw, pci.as_mut_ptr(), pci.len() as i32, uuid.as_mut_ptr())
+    };
+    let bdf = (rc == 0)
+        .then(|| {
+            unsafe { std::ffi::CStr::from_ptr(pci.as_ptr()) }
+                .to_str()
+                .ok()
+        })
+        .flatten()
+        .and_then(parse_pci_bus_id);
+    let idx = match (rc, bdf) {
+        (0, Some(bdf)) => register_device(bdf, uuid),
+        (1, _) => register_device(DK_PCI_BDF_NONE, uuid),
+        _ => None,
+    };
+    if let Some(idx) = idx {
+        unsafe { dk_cuda_set_ledger_device(raw, idx as i32) };
+    }
+}
+
 #[cfg(dk_has_cuda_hal)]
 extern "C" fn peer_pinned_bytes_fresh_c() -> u64 {
     peer_pinned_bytes_fresh()
@@ -830,9 +883,9 @@ mod tests {
 
     /// A worker that is killed outright never releases its slot. Its bytes must stop counting
     /// against every other process's pinned quota and VRAM plan as soon as another process
-    /// looks, including while the dead worker is still an unreaped zombie. With a CUDA device
-    /// present, the worker reports the whole pinned quota: this process is then refused new
-    /// page-locked memory while the worker lives and granted it once the worker is dead.
+    /// looks, including while the dead worker is still an unreaped zombie. With the CUDA HAL
+    /// compiled in, the worker reports the whole pinned quota: this process is then refused
+    /// new page-locked memory while the worker lives and no longer refused once it is dead.
     ///
     /// The scenario runs in a process of its own so that no other test in this binary is ever
     /// attached to a ledger in which a worker holds the whole quota.
@@ -846,6 +899,7 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(SCENARIO_ENV, "1")
+                .env("CUDA_VISIBLE_DEVICES", "")
                 .status()
                 .unwrap();
             assert!(status.success());
@@ -853,14 +907,25 @@ mod tests {
         }
         let name = format!("/dk_mem_test_{}", std::process::id());
         attach_shm(&name).unwrap();
+        // The quota decision is made before the driver is asked to page-lock anything, so it is
+        // checked with every GPU hidden: -106 is the refusal, any other code got past the quota.
         #[cfg(dk_has_cuda_hal)]
-        let cuda = (crate::CudaBackend::device_count_for(crate::BackendKind::Cuda) > 0)
-            .then(|| crate::CudaBackend::new(1 << 30).unwrap());
+        let cuda_hal = Some(crate::hal_vtable_for(crate::BackendKind::Cuda));
         #[cfg(not(dk_has_cuda_hal))]
-        let cuda: Option<()> = None;
-        let child_pinned = match cuda {
-            Some(_) => crate::query_host_ram_info().pinned_quota_bytes as u64,
+        let cuda_hal: Option<&'static crate::HalDriverVtable> = None;
+        let child_pinned = match cuda_hal {
+            Some(hal) => {
+                let (mut total, mut avail, mut used, mut quota) = (0, 0, 0, 0);
+                unsafe { (hal.host_ram_info)(&mut total, &mut avail, &mut used, &mut quota) };
+                quota as u64
+            }
             None => CHILD_PINNED,
+        };
+        let mut page = vec![0u8; 2 << 20];
+        let mut try_pin = || {
+            cuda_hal.map(|hal| unsafe {
+                (hal.host_register_pinned)(page.as_mut_ptr() as *mut std::ffi::c_void, page.len())
+            })
         };
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -889,14 +954,8 @@ mod tests {
         assert_eq!(live.pinned_bytes, child_pinned);
         assert_eq!(live.vram_bytes[dev], CHILD_VRAM);
         assert_eq!(live.attached_procs, 1);
-        let mut host = cuda
-            .is_some()
-            .then(|| crate::PinnedHostBuffer::alloc_huge_unpinned(2 << 20).unwrap());
-        if let Some(buf) = host.as_mut() {
-            assert!(
-                !buf.try_register_cuda(),
-                "pinned past the quota shared with a live worker"
-            );
+        if let Some(rc) = try_pin() {
+            assert_eq!(rc, -106, "pinned past the quota shared with a live worker");
         }
 
         child.kill().unwrap();
@@ -909,11 +968,8 @@ mod tests {
             std::thread::yield_now();
         }
         let took = t0.elapsed();
-        if let Some(buf) = host.as_mut() {
-            assert!(
-                buf.try_register_cuda(),
-                "refused although the only other holder is dead"
-            );
+        if let Some(rc) = try_pin() {
+            assert_ne!(rc, -106, "refused although the only other holder is dead");
         }
         let after = peer_totals();
         assert_eq!(after.vram_bytes[dev], 0);
@@ -926,7 +982,7 @@ mod tests {
         println!(
             "ledger: killed worker left the ledger {:.3} ms after kill(); pinned quota refusal checked: {}; one scan with no peers costs {:.1} us",
             took.as_secs_f64() * 1e3,
-            host.is_some(),
+            cuda_hal.is_some(),
             t1.elapsed().as_secs_f64() * 1e6 / scans as f64
         );
         let _ = child.wait();
