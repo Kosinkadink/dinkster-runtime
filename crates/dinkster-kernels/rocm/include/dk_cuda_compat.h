@@ -25,6 +25,12 @@
 
 #define DK_LOGICAL_WARP 32
 
+// Toolkit level: the kernels take their CUDA 12.8+ branches (for example the FP4 conversion
+// intrinsic below), matching the CUDA 13 builds.
+#ifndef CUDA_VERSION
+#define CUDA_VERSION 12080
+#endif
+
 // Runtime API.
 #define cudaStream_t hipStream_t
 #define cudaError_t hipError_t
@@ -128,6 +134,44 @@ __host__ __device__ __forceinline__ __nv_fp8_storage_t __nv_cvt_float_to_fp8(flo
     (void)sat;
     (void)kind;
     return dk_f32_to_e4m3_satfinite(x);
+}
+
+// FP4 E2M1 (CUDA 12.8 `cuda_fp4.h`): round to nearest even, saturating to +-6, with the sign
+// taken from the sign bit so -0.0 and negative values that round to zero encode as 0x8.
+typedef unsigned char __nv_fp4x2_storage_t;
+enum __nv_fp4_interpretation_t { __NV_E2M1 = 0 };
+enum cudaRoundMode { cudaRoundNearest = 0, cudaRoundZero = 1, cudaRoundPosInf = 2, cudaRoundMinInf = 3 };
+
+__host__ __device__ __forceinline__ unsigned char dk_f32_to_e2m1(float v) {
+    const unsigned char sign = signbit(v) ? 8u : 0u;
+    const float a = fabsf(v);
+    unsigned char code;
+    if (a <= 0.25f) {
+        code = 0u;
+    } else if (a < 0.75f) {
+        code = 1u;
+    } else if (a <= 1.25f) {
+        code = 2u;
+    } else if (a < 1.75f) {
+        code = 3u;
+    } else if (a <= 2.5f) {
+        code = 4u;
+    } else if (a < 3.5f) {
+        code = 5u;
+    } else if (a <= 5.0f) {
+        code = 6u;
+    } else {
+        code = 7u;
+    }
+    return (unsigned char)(sign | code);
+}
+
+// `x` goes to the low nibble and `y` to the high nibble.
+__host__ __device__ __forceinline__ __nv_fp4x2_storage_t __nv_cvt_float2_to_fp4x2(float2 v, __nv_fp4_interpretation_t kind,
+                                                                                   cudaRoundMode mode) {
+    (void)kind;
+    (void)mode;
+    return (__nv_fp4x2_storage_t)(dk_f32_to_e2m1(v.x) | (dk_f32_to_e2m1(v.y) << 4));
 }
 
 struct __nv_fp8_e4m3 {
