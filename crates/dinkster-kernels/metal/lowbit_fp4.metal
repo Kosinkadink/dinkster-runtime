@@ -45,7 +45,7 @@ inline uchar lowbit_pack_e2m1(float v0, float v1) { return lowbit_e2m1(v0) | uch
 
 // cvt.rni.sat.s8.f32: round to nearest even, saturate, NaN -> 0.
 inline int lowbit_i8_rn_sat(float v) {
-    if (isnan(v)) {
+    if ((as_type<uint>(v) & 0x7fffffffu) > 0x7f800000u) {
         return 0;
     }
     return int(clamp(rint(v), -128.0f, 127.0f));

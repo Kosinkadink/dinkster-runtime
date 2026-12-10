@@ -9,6 +9,7 @@
 use super::wddm;
 use super::ze::*;
 use crate::RawCudaCtx;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -272,38 +273,58 @@ fn explained_host_nonlocal(h_adapter: u32) -> i64 {
         .map_or(0, |&(_, e)| e)
 }
 
-/// Sizes of the host USM allocations counted in `PINNED_HOST_BYTES`, by address, so a free
-/// that does not pass the size still subtracts exactly what the allocation added.
-fn pinned_sizes() -> &'static Mutex<std::collections::HashMap<usize, usize>> {
-    static M: OnceLock<Mutex<std::collections::HashMap<usize, usize>>> = OnceLock::new();
+/// Most recently initialized or bound Level Zero driver slot, plus thread-local override.
+static LAST_DRIVER_IDX: AtomicUsize = AtomicUsize::new(0);
+
+std::thread_local! {
+    static BOUND_DRIVER_IDX: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn bind_driver_idx(idx: usize) {
+    LAST_DRIVER_IDX.store(idx, Ordering::Relaxed);
+    BOUND_DRIVER_IDX.with(|c| c.set(Some(idx)));
+}
+
+fn active_driver_idx(g: &Global) -> usize {
+    let idx = BOUND_DRIVER_IDX
+        .with(|c| c.get())
+        .unwrap_or_else(|| LAST_DRIVER_IDX.load(Ordering::Relaxed));
+    idx.min(g.drivers.len().saturating_sub(1))
+}
+
+/// Sizes and owning driver index of host USM allocations counted in `PINNED_HOST_BYTES`, by
+/// address, so a free without a context or size releases on the exact driver context and
+/// subtracts exactly what the allocation added.
+fn pinned_sizes() -> &'static Mutex<std::collections::HashMap<usize, (usize, usize)>> {
+    static M: OnceLock<Mutex<std::collections::HashMap<usize, (usize, usize)>>> = OnceLock::new();
     M.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
 /// Allocates `bytes` of host USM counted as pinned host memory.
 unsafe fn alloc_counted_host(g: &Global, bytes: usize, align: usize) -> *mut c_void {
+    let drv_idx = active_driver_idx(g);
+    let ctx = g.drivers[drv_idx].context;
     let hd = HostMemAllocDesc {
         stype: ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC,
         p_next: std::ptr::null(),
         flags: 0,
     };
     let mut p = std::ptr::null_mut();
-    let rc = with_measured_host_nonlocal(|| {
-        (g.api.zeMemAllocHost)(host_context(g), &hd, bytes, align, &mut p)
-    });
+    let rc = with_measured_host_nonlocal(|| (g.api.zeMemAllocHost)(ctx, &hd, bytes, align, &mut p));
     if rc != ZE_RESULT_SUCCESS || p.is_null() {
         return std::ptr::null_mut();
     }
     PINNED_HOST_BYTES.fetch_add(bytes, Ordering::Relaxed);
     if let Ok(mut m) = pinned_sizes().lock() {
-        m.insert(p as usize, bytes);
+        m.insert(p as usize, (bytes, drv_idx));
     }
     p
 }
 static WDDM_NONLOCAL_BUDGET_HINT: AtomicUsize = AtomicUsize::new(0);
 
-/// Host ranges registered with `zexDriverImportExternalPointer`; copies from them are true DMA.
-fn imported_ranges() -> &'static Mutex<Vec<(usize, usize)>> {
-    static R: OnceLock<Mutex<Vec<(usize, usize)>>> = OnceLock::new();
+/// Host ranges `(start, len, driver_idx)` registered with `zexDriverImportExternalPointer`.
+fn imported_ranges() -> &'static Mutex<Vec<(usize, usize, usize)>> {
+    static R: OnceLock<Mutex<Vec<(usize, usize, usize)>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(Vec::new()))
 }
 
@@ -499,10 +520,13 @@ struct Accounting {
 struct StageRing {
     bufs: [*mut c_void; 2],
     events: [*mut XpuEvent; 2],
+    in_flight: [bool; 2],
+    next_slot: usize,
 }
 
 pub(crate) struct XpuCtx {
     g: &'static Global,
+    pub driver_idx: usize,
     pub device_ordinal: i32,
     pub context: Handle,
     pub device: Handle,
@@ -626,6 +650,7 @@ impl XpuCtx {
 
 /// Maps the device's IP version to whether it has XMX systolic arrays
 /// (Xe-HPG / Xe-HPC / Arrow Lake Xe-LPG+ and every Xe2 or newer part).
+#[allow(dead_code)]
 pub(crate) fn ip_has_xmx(ip_version: u32) -> bool {
     let arch = ip_version >> 22;
     let release = (ip_version >> 14) & 0xff;
@@ -636,6 +661,18 @@ pub(crate) fn ip_has_xmx(ip_version: u32) -> bool {
     }
 }
 
+/// Whether the device supports 16-wide XMX DPAS (`intel_reqd_sub_group_size(16)`) and 256-GRF
+/// mode (Xe-HPC PVC `arch=12, release=60` and Xe2 Battlemage / Lunar Lake or newer). Xe-HPG
+/// Alchemist (`arch=12, release=55..=57`) has 8-wide XMX EUs (`simd_width == 8`).
+pub(crate) fn ip_has_xmx16(ip_version: u32, simd_width: u32) -> bool {
+    if simd_width < 16 {
+        return false;
+    }
+    let arch = ip_version >> 22;
+    let release = (ip_version >> 14) & 0xff;
+    arch > 12 || (arch == 12 && release == 60)
+}
+
 // ---------------------------------------------------------------------------------------------
 // dk_* entry points: devices and contexts
 // ---------------------------------------------------------------------------------------------
@@ -644,7 +681,11 @@ pub unsafe fn dk_cuda_device_count() -> i32 {
     global().map(|g| g.devices.len() as i32).unwrap_or(0)
 }
 
-pub unsafe fn dk_cuda_bind_thread(_ctx: *mut RawCudaCtx) {}
+pub unsafe fn dk_cuda_bind_thread(ctx: *mut RawCudaCtx) {
+    if let Some(c) = ctx_ref(ctx) {
+        bind_driver_idx(c.driver_idx);
+    }
+}
 
 pub unsafe fn dk_cuda_device_ordinal(ctx: *mut RawCudaCtx) -> i32 {
     ctx_ref(ctx).map(|c| c.device_ordinal).unwrap_or(0)
@@ -851,6 +892,7 @@ pub unsafe fn dk_cuda_init_device(
 
     let mut ctx = Box::new(XpuCtx {
         g,
+        driver_idx: entry.driver_idx,
         device_ordinal,
         context,
         device,
@@ -882,8 +924,11 @@ pub unsafe fn dk_cuda_init_device(
         stage: Mutex::new(StageRing {
             bufs: [std::ptr::null_mut(); 2],
             events: [std::ptr::null_mut(); 2],
+            in_flight: [false; 2],
+            next_slot: 0,
         }),
     });
+    bind_driver_idx(entry.driver_idx);
 
     // Charge the measured driver/context footprint plus a cushion for module and page-table
     // growth, so the hardware-used delta never creeps above the budget.
@@ -1096,15 +1141,25 @@ pub unsafe fn dk_cuda_set_budget_bytes(ctx: *mut RawCudaCtx, new_budget_bytes: u
     let mut budget = new_budget_bytes;
     if c.wddm_adapter != 0 {
         if let Some(seg) = wddm::query_segments(c.wddm_adapter) {
-            let lb = seg.local_budget as usize;
-            if lb > 0 {
-                let safe = if lb > c.wddm_headroom {
-                    lb - c.wddm_headroom
+            let wddm_budget = if c.is_integrated {
+                seg.local_budget + seg.nonlocal_budget
+            } else {
+                seg.local_budget
+            } as usize;
+            if wddm_budget > 0 {
+                let safe = if wddm_budget > c.wddm_headroom {
+                    wddm_budget - c.wddm_headroom
                 } else {
-                    lb
+                    wddm_budget
                 };
                 budget = budget.min(safe);
             }
+        }
+    }
+    if c.is_integrated {
+        let ram_safe = integrated_ram_safe_avail_bytes();
+        if ram_safe > 0 {
+            budget = budget.min(ram_safe);
         }
     }
     if let Ok(mut a) = c.acct.lock() {
@@ -1495,7 +1550,7 @@ pub unsafe fn dk_ipc_close_handle(ctx: *mut RawCudaCtx, base_ptr: *mut c_void) -
 // ---------------------------------------------------------------------------------------------
 
 fn host_context(g: &Global) -> Handle {
-    g.drivers[0].context
+    g.drivers[active_driver_idx(g)].context
 }
 
 pub unsafe fn dk_host_alloc_pinned(bytes: usize, out_ptr: *mut *mut c_void) -> i32 {
@@ -1523,8 +1578,11 @@ pub unsafe fn dk_host_free_pinned(ptr: *mut c_void) {
                 .lock()
                 .ok()
                 .and_then(|mut m| m.remove(&(ptr as usize)));
-            with_measured_host_nonlocal(|| (g.api.zeMemFree)(host_context(g), ptr));
-            if let Some(bytes) = counted {
+            let ctx = counted
+                .and_then(|(_, drv_idx)| g.drivers.get(drv_idx).map(|d| d.context))
+                .unwrap_or_else(|| host_context(g));
+            with_measured_host_nonlocal(|| (g.api.zeMemFree)(ctx, ptr));
+            if let Some((bytes, _)) = counted {
                 sub_saturating(&PINNED_HOST_BYTES, bytes);
             }
         }
@@ -1668,7 +1726,9 @@ pub unsafe fn dk_host_register_pinned(ptr: *mut c_void, mapped_bytes: usize) -> 
     let Some(g) = global() else {
         return -1;
     };
-    let Some(import) = g.drivers[0].import_ptr else {
+    let drv_idx = active_driver_idx(g);
+    let drv = &g.drivers[drv_idx];
+    let Some(import) = drv.import_ptr else {
         return -1;
     };
     // The quota check and the count happen together, so two imports cannot both pass it.
@@ -1677,13 +1737,13 @@ pub unsafe fn dk_host_register_pinned(ptr: *mut c_void, mapped_bytes: usize) -> 
         sub_saturating(&PINNED_HOST_BYTES, mapped_bytes);
         return -106;
     }
-    let rc = with_measured_host_nonlocal(|| import(g.drivers[0].driver, ptr, mapped_bytes));
+    let rc = with_measured_host_nonlocal(|| import(drv.driver, ptr, mapped_bytes));
     if rc != ZE_RESULT_SUCCESS {
         sub_saturating(&PINNED_HOST_BYTES, mapped_bytes);
         return -1;
     }
     if let Ok(mut r) = imported_ranges().lock() {
-        r.push((ptr as usize, mapped_bytes));
+        r.push((ptr as usize, mapped_bytes, drv_idx));
     }
     0
 }
@@ -1693,13 +1753,19 @@ pub unsafe fn dk_host_free_huge(ptr: *mut c_void, mapped_bytes: usize, is_regist
         return;
     }
     if is_registered != 0 {
-        if let Some(g) = global() {
-            if let Some(release) = g.drivers[0].release_ptr {
-                with_measured_host_nonlocal(|| release(g.drivers[0].driver, ptr));
+        let mut drv_idx_opt = None;
+        if let Ok(mut r) = imported_ranges().lock() {
+            if let Some(pos) = r.iter().position(|&(start, _, _)| start == ptr as usize) {
+                drv_idx_opt = Some(r.swap_remove(pos).2);
             }
         }
-        if let Ok(mut r) = imported_ranges().lock() {
-            r.retain(|&(start, _)| start != ptr as usize);
+        if let Some(g) = global() {
+            let drv_idx = drv_idx_opt.unwrap_or_else(|| active_driver_idx(g));
+            if let Some(drv) = g.drivers.get(drv_idx) {
+                if let Some(release) = drv.release_ptr {
+                    with_measured_host_nonlocal(|| release(drv.driver, ptr));
+                }
+            }
         }
         sub_saturating(&PINNED_HOST_BYTES, mapped_bytes);
     }
@@ -1721,11 +1787,18 @@ unsafe fn host_is_dma_safe(context: Handle, ptr: *const c_void, bytes: usize) ->
         return true;
     }
     let start = ptr as usize;
+    let driver_match = g
+        .drivers
+        .iter()
+        .position(|d| d.context == context);
     imported_ranges()
         .lock()
         .map(|r| {
-            r.iter()
-                .any(|&(s, len)| start >= s && start + bytes <= s + len)
+            r.iter().any(|&(s, len, drv_idx)| {
+                start >= s
+                    && bytes <= len.saturating_sub(start - s)
+                    && driver_match.map_or(true, |di| di == drv_idx)
+            })
         })
         .unwrap_or(false)
 }
@@ -2114,24 +2187,25 @@ pub unsafe fn dk_memcpy_h2d_staged(
         return -1;
     }
     let s = c.stream_for(stream);
+    let sp = (s as *const XpuStream).cast_mut().cast();
+    if s.is_capturing() {
+        return dk_memcpy_h2d_async(dst_dev, src_unpinned, bytes, sp);
+    }
     let Ok(mut st) = c.stage.lock() else {
         return -1;
     };
     if !ensure_stage_ring(c, &mut st) {
-        return dk_memcpy_h2d_async(
-            dst_dev,
-            src_unpinned,
-            bytes,
-            (s as *const XpuStream).cast_mut().cast(),
-        );
+        return dk_memcpy_h2d_async(dst_dev, src_unpinned, bytes, sp);
     }
-    let sp = (s as *const XpuStream).cast_mut().cast();
-    let mut used = [false; 2];
-    let (mut off, mut slot) = (0usize, 0usize);
+    let mut off = 0usize;
     while off < bytes {
         let n = (bytes - off).min(STAGE_CHUNK_BYTES);
-        if used[slot] && dk_event_sync(st.events[slot].cast()) != 0 {
-            return -2;
+        let slot = st.next_slot;
+        if st.in_flight[slot] {
+            if dk_event_sync(st.events[slot].cast()) != 0 {
+                return -2;
+            }
+            st.in_flight[slot] = false;
         }
         std::ptr::copy_nonoverlapping(
             (src_unpinned as *const u8).add(off),
@@ -2151,15 +2225,11 @@ pub unsafe fn dk_memcpy_h2d_staged(
         if dk_event_record(st.events[slot].cast(), sp) != 0 {
             return -4;
         }
-        used[slot] = true;
+        st.in_flight[slot] = true;
+        st.next_slot = slot ^ 1;
         off += n;
-        slot ^= 1;
     }
-    if dk_stream_sync(sp) == 0 {
-        0
-    } else {
-        -5
-    }
+    0
 }
 
 pub unsafe fn dk_memcpy_d2h_staged(
@@ -2179,24 +2249,23 @@ pub unsafe fn dk_memcpy_d2h_staged(
         return -1;
     }
     let s = c.stream_for(stream);
+    let sp = (s as *const XpuStream).cast_mut().cast();
+    if s.is_capturing() {
+        return dk_memcpy_d2h_async(dst_unpinned, src_dev, bytes, sp);
+    }
     let Ok(mut st) = c.stage.lock() else {
         return -1;
     };
     if !ensure_stage_ring(c, &mut st) {
-        return dk_memcpy_d2h_async(
-            dst_unpinned,
-            src_dev,
-            bytes,
-            (s as *const XpuStream).cast_mut().cast(),
-        );
+        return dk_memcpy_d2h_async(dst_unpinned, src_dev, bytes, sp);
     }
-    let sp = (s as *const XpuStream).cast_mut().cast();
     let mut prev: Option<(usize, usize, usize)> = None;
-    let (mut off, mut slot) = (0usize, 0usize);
-    let drain = |st: &StageRing, (pslot, poff, pn): (usize, usize, usize)| -> bool {
+    let mut off = 0usize;
+    let drain = |st: &mut StageRing, (pslot, poff, pn): (usize, usize, usize)| -> bool {
         if dk_event_sync(st.events[pslot].cast()) != 0 {
             return false;
         }
+        st.in_flight[pslot] = false;
         std::ptr::copy_nonoverlapping(
             st.bufs[pslot] as *const u8,
             (dst_unpinned as *mut u8).add(poff),
@@ -2206,6 +2275,13 @@ pub unsafe fn dk_memcpy_d2h_staged(
     };
     while off < bytes {
         let n = (bytes - off).min(STAGE_CHUNK_BYTES);
+        let slot = st.next_slot;
+        if st.in_flight[slot] {
+            if dk_event_sync(st.events[slot].cast()) != 0 {
+                return -2;
+            }
+            st.in_flight[slot] = false;
+        }
         if append_copy(
             s,
             st.bufs[slot],
@@ -2219,17 +2295,18 @@ pub unsafe fn dk_memcpy_d2h_staged(
         if dk_event_record(st.events[slot].cast(), sp) != 0 {
             return -3;
         }
+        st.in_flight[slot] = true;
+        st.next_slot = slot ^ 1;
         if let Some(p) = prev {
-            if !drain(&st, p) {
+            if !drain(&mut st, p) {
                 return -4;
             }
         }
         prev = Some((slot, off, n));
         off += n;
-        slot ^= 1;
     }
     if let Some(p) = prev {
-        if !drain(&st, p) {
+        if !drain(&mut st, p) {
             return -5;
         }
     }

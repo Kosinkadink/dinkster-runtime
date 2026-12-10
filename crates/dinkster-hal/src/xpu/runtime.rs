@@ -320,19 +320,48 @@ pub struct Program {
     pub options: &'static str,
 }
 
+struct KernelSlot(Handle);
+
+unsafe impl Send for KernelSlot {}
+
 struct Loaded {
     module: Handle,
-    kernels: HashMap<&'static str, Handle>,
+    kernels: Mutex<HashMap<&'static str, Arc<Mutex<KernelSlot>>>>,
 }
 
 unsafe impl Send for Loaded {}
+unsafe impl Sync for Loaded {}
+
+impl Drop for Loaded {
+    fn drop(&mut self) {
+        if let Some(rt) = runtime() {
+            let map = self.kernels.lock().unwrap_or_else(|e| e.into_inner());
+            for k in map.values() {
+                let kh = k.lock().unwrap_or_else(|e| e.into_inner()).0;
+                if !kh.is_null() {
+                    unsafe {
+                        let _ = (rt.ze.zeKernelDestroy)(kh);
+                    }
+                }
+            }
+            drop(map);
+            if !self.module.is_null() {
+                unsafe {
+                    let _ = (rt.ze.zeModuleDestroy)(self.module);
+                }
+            }
+        }
+    }
+}
 
 struct Runtime {
     ze: ZeApi,
     cl: Option<ClApi>,
-    /// Keyed by (context, device, program address); each entry is locked for the whole
-    /// argument-set and append sequence of a launch, because kernel arguments are state.
-    modules: Mutex<HashMap<(usize, usize, usize), Arc<Mutex<Loaded>>>>,
+    /// Keyed by (context, device, program address). Each kernel handle owns its own argument lock
+    /// so launches of distinct kernels inside the same module never serialize on one mutex.
+    modules: Mutex<HashMap<(usize, usize, usize), Arc<Loaded>>>,
+    /// Cached per-device 16-wide XMX + 256-GRF support query keyed by `ze_device_handle_t`.
+    xmx16_by_device: Mutex<HashMap<usize, bool>>,
 }
 
 unsafe impl Send for Runtime {}
@@ -349,6 +378,7 @@ fn runtime() -> Option<&'static Runtime> {
             ze,
             cl: ClApi::load(),
             modules: Mutex::new(HashMap::new()),
+            xmx16_by_device: Mutex::new(HashMap::new()),
         })
     })
     .as_ref()
@@ -380,11 +410,7 @@ impl Arg {
 }
 
 impl Runtime {
-    unsafe fn load(
-        &self,
-        stream: &XpuStream,
-        program: &'static Program,
-    ) -> Result<Arc<Mutex<Loaded>>, i32> {
+    unsafe fn load(&self, stream: &XpuStream, program: &'static Program) -> Result<Arc<Loaded>, i32> {
         let key = (
             stream.context as usize,
             stream.device as usize,
@@ -442,20 +468,56 @@ impl Runtime {
             return Err(ERR_MODULE);
         }
         let mut map = self.modules.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(key).or_insert_with(|| {
-            Arc::new(Mutex::new(Loaded {
-                module,
-                kernels: HashMap::new(),
-            }))
+        if let Some(existing) = map.get(&key) {
+            let existing = existing.clone();
+            drop(map);
+            let _ = (self.ze.zeModuleDestroy)(module);
+            return Ok(existing);
+        }
+        let created = Arc::new(Loaded {
+            module,
+            kernels: Mutex::new(HashMap::new()),
         });
-        Ok(entry.clone())
+        map.insert(key, created.clone());
+        Ok(created)
+    }
+
+    unsafe fn device_supports_xmx16(&self, device: Handle) -> bool {
+        let key = device as usize;
+        if let Some(&cached) = self
+            .xmx16_by_device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return cached;
+        }
+        let mut ipv = DeviceIpVersionExt {
+            stype: ZE_STRUCTURE_TYPE_DEVICE_IP_VERSION_EXT,
+            p_next: std::ptr::null(),
+            ip_version: 0,
+        };
+        let mut props: DeviceProperties = std::mem::zeroed();
+        props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+        props.p_next = (&mut ipv as *mut DeviceIpVersionExt).cast();
+        let ok = if (self.ze.zeDeviceGetProperties)(device, &mut props) == ZE_RESULT_SUCCESS {
+            super::device::ip_has_xmx16(ipv.ip_version, props.physical_eu_simd_width)
+        } else {
+            false
+        };
+        self.xmx16_by_device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, ok);
+        ok
     }
 }
 
 impl Loaded {
-    unsafe fn kernel(&mut self, ze: &ZeApi, name: &'static str) -> Result<Handle, i32> {
-        if let Some(&k) = self.kernels.get(name) {
-            return Ok(k);
+    unsafe fn kernel(&self, ze: &ZeApi, name: &'static str) -> Result<Arc<Mutex<KernelSlot>>, i32> {
+        let mut map = self.kernels.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = map.get(name) {
+            return Ok(k.clone());
         }
         let cname = format!("{name}\0");
         let desc = KernelDesc {
@@ -469,9 +531,19 @@ impl Loaded {
             eprintln!("dinkster xpu: kernel {name} not found in its program");
             return Err(ERR_MODULE);
         }
-        self.kernels.insert(name, k);
-        Ok(k)
+        let slot = Arc::new(Mutex::new(KernelSlot(k)));
+        map.insert(name, slot.clone());
+        Ok(slot)
     }
+}
+
+/// Returns whether the stream's device natively supports 16-wide XMX DPAS and 256-GRF mode
+/// (Xe-HPC PVC and Xe2 Battlemage / Lunar Lake or newer).
+pub unsafe fn stream_supports_xmx16(stream: *mut c_void) -> bool {
+    let (Some(rt), Some(s)) = (runtime(), stream_ref(stream)) else {
+        return false;
+    };
+    rt.device_supports_xmx16(s.device)
 }
 
 /// Compiles and loads `program` for the stream's device ahead of the first launch.
@@ -510,11 +582,12 @@ pub unsafe fn launch(
         Ok(l) => l,
         Err(e) => return e,
     };
-    let mut loaded = loaded.lock().unwrap_or_else(|e| e.into_inner());
-    let k = match loaded.kernel(&rt.ze, kernel) {
+    let kslot = match loaded.kernel(&rt.ze, kernel) {
         Ok(k) => k,
         Err(e) => return e,
     };
+    let kguard = kslot.lock().unwrap_or_else(|e| e.into_inner());
+    let k = kguard.0;
     let ze = &rt.ze;
     if (ze.zeKernelSetGroupSize)(k, local[0], local[1], local[2]) != ZE_RESULT_SUCCESS {
         return ERR_LAUNCH;

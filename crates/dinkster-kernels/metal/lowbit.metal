@@ -498,7 +498,7 @@ inline float lowbit_expm1(float x) {
     if (um1 == -1.0f) {
         return -1.0f;
     }
-    if (isinf(u)) {
+    if ((as_type<uint>(u) & 0x7fffffffu) == 0x7f800000u) {
         return u;
     }
     return um1 * x / precise::log(u);

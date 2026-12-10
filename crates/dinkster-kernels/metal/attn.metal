@@ -227,9 +227,9 @@ inline void attn_flash_body(device const ushort* q, device const ushort* k, devi
                      uint tid [[thread_index_in_threadgroup]],                                     \
                      uint sg [[simdgroup_index_in_threadgroup]],                                   \
                      uint sl [[thread_index_in_simdgroup]]) {                                      \
-        threadgroup ushort qs[ATTN_BQ * (DP + 8)];                                                 \
-        threadgroup ushort ks[BK * (DP + 8)];                                                      \
-        threadgroup ushort vs[BK * (DP + 8)];                                                      \
+        threadgroup alignas(16) ushort qs[ATTN_BQ * (DP + 8)];                                     \
+        threadgroup alignas(16) ushort ks[BK * (DP + 8)];                                          \
+        threadgroup alignas(16) ushort vs[BK * (DP + 8)];                                          \
         attn_flash_body<BF, DP, BK>(q, k, v, out, p, qs, ks, vs, tg, tid, sg, sl);                 \
     }
 

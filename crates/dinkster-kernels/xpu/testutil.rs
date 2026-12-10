@@ -15,6 +15,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 pub struct Gpu {
     api: ZeApi,
     stream: Box<XpuStream>,
+    allocs: Mutex<Vec<*mut c_void>>,
     _serial: MutexGuard<'static, ()>,
 }
 
@@ -84,6 +85,7 @@ impl Gpu {
             if (api.zeCommandListCreateImmediate)(context, device, &qdesc, &mut imm)
                 != ZE_RESULT_SUCCESS
             {
+                let _ = (api.zeContextDestroy)(context);
                 return None;
             }
             dinkster_hal::bind_thread_backend_kind(dinkster_hal::BackendKind::Xpu);
@@ -99,6 +101,7 @@ impl Gpu {
             Some(Gpu {
                 api,
                 stream,
+                allocs: Mutex::new(Vec::new()),
                 _serial: guard,
             })
         }
@@ -134,6 +137,10 @@ impl Gpu {
             )
         };
         assert_eq!(rc, ZE_RESULT_SUCCESS, "zeMemAllocDevice({bytes}) failed");
+        self.allocs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(ptr);
         DevBuf {
             ptr,
             len,
@@ -198,8 +205,16 @@ impl Gpu {
 impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
-            (self.api.zeCommandListHostSynchronize)(self.stream.immediate, u64::MAX);
-            (self.api.zeCommandListDestroy)(self.stream.immediate);
+            let _ = (self.api.zeCommandListHostSynchronize)(self.stream.immediate, u64::MAX);
+            let _ = (self.api.zeCommandListDestroy)(self.stream.immediate);
+            let allocs = self.allocs.lock().unwrap_or_else(|e| e.into_inner());
+            for &ptr in allocs.iter() {
+                if !ptr.is_null() {
+                    let _ = (self.api.zeMemFree)(self.stream.context, ptr);
+                }
+            }
+            drop(allocs);
+            let _ = (self.api.zeContextDestroy)(self.stream.context);
         }
     }
 }
@@ -249,19 +264,35 @@ pub fn f16_val(h: u16) -> f32 {
     }
 }
 
-/// f32 -> FP16 bits by exhaustive nearest search over finite halves (round to nearest even).
+/// f32 -> FP16 bits, IEEE-754 round to nearest even.
 pub fn f16_bits(v: f32) -> u16 {
-    let mut best = 0u16;
-    let mut best_err = f64::INFINITY;
-    let sign = if v.is_sign_negative() { 0x8000u16 } else { 0 };
-    for h in 0u16..0x7c00 {
-        let err = (f16_val(h) as f64 - (v.abs() as f64)).abs();
-        if err < best_err || (err == best_err && h & 1 == 0) {
-            best = h;
-            best_err = err;
-        }
+    let u = v.to_bits();
+    let sign = ((u >> 16) & 0x8000) as u16;
+    let abs = u & 0x7fff_ffff;
+    if abs > 0x7f80_0000 {
+        return sign | 0x7e00 | (((abs >> 13) as u16) & 0x01ff);
     }
-    best | sign
+    if abs >= 0x477f_f000 {
+        return sign | if abs == 0x7f80_0000 { 0x7c00 } else { 0x7bff };
+    }
+    if abs >= 0x3880_0000 {
+        let biased = abs - 0x3800_0000;
+        let lsb = (biased >> 13) & 1;
+        return sign | (((biased + 0x0fff + lsb) >> 13) as u16);
+    }
+    if abs < 0x3300_0000 {
+        return sign;
+    }
+    let shift = 126 - (abs >> 23);
+    let sig = 0x0080_0000 | (abs & 0x007f_ffff);
+    let half_bit = 1u32 << (shift - 1);
+    let rem = sig & ((1u32 << shift) - 1);
+    let lsb = (sig >> shift) & 1;
+    let mut h = (sig >> shift) as u16;
+    if rem > half_bit || (rem == half_bit && lsb == 1) {
+        h += 1;
+    }
+    sign | h
 }
 
 #[track_caller]

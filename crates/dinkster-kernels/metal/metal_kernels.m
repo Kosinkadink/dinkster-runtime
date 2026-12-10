@@ -74,8 +74,8 @@ void dk_k_linear(const char* fn, void* stream, const void* const* ptrs, int coun
 // Workspaces, plans and capability probes
 // ---------------------------------------------------------------------------------------------
 
-static void* g_attn_ws;
-static size_t g_attn_ws_cap;
+static _Thread_local void* g_attn_ws;
+static _Thread_local size_t g_attn_ws_cap;
 
 void dk_set_attention_workspace(void* ptr, size_t cap_bytes) {
     g_attn_ws = ptr;

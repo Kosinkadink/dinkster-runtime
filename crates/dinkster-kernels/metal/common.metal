@@ -38,8 +38,9 @@ inline float fp8e4m3_to_f(uchar v) {
 
 // Round to nearest even, saturating to +-448; NaN encodes as 0x7f.
 inline uchar f_to_fp8e4m3(float v) {
-    const uchar sign = as_type<uint>(v) >> 31 ? uchar(0x80) : uchar(0);
-    if (isnan(v)) {
+    const uint bits = as_type<uint>(v);
+    const uchar sign = (bits >> 31) ? uchar(0x80) : uchar(0);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
         return sign | uchar(0x7f);
     }
     const float a = min(fabs(v), 448.0f);

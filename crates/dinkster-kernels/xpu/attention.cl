@@ -25,7 +25,7 @@
 #define FA_NDC (FA_D / 16)
 #if FA_D > 192
 #define FA_SPLIT 2
-#define FA_BN 32
+#define FA_BN 16
 #else
 #define FA_SPLIT 1
 #define FA_BN 64
@@ -37,10 +37,35 @@
 #define FA_ROWS (FA_SG / FA_SPLIT * 8)
 #define FA_TILE_U (FA_BN * FA_D / 2)
 
+#if defined(cl_intel_subgroup_matrix_multiply_accumulate) && defined(cl_intel_subgroup_2d_block_io) && \
+    !defined(DK_ATTN_NO_XMX)
 inline float8 fa_mad(short8 a, int8 b, float8 c, const int bf) {
     return bf ? intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, c)
               : intel_sub_group_f16_f16_matrix_mad_k16(a, b, c);
 }
+#else
+inline float8 fa_mad(short8 a, int8 b, float8 c, const int bf) {
+    float rc[8];
+    vstore8(c, 0, rc);
+    short sa[8];
+    vstore8(a, 0, sa);
+    uint bw[8];
+    vstore8(as_uint8(b), 0, bw);
+    for (int j = 0; j < 8; ++j) {
+        ushort2 bp = as_ushort2(bw[j]);
+        float b0 = bf ? bf16_to_f32(bp.x) : f16_to_f32(bp.x);
+        float b1 = bf ? bf16_to_f32(bp.y) : f16_to_f32(bp.y);
+        for (int r = 0; r < 8; ++r) {
+            ushort a0 = as_ushort((short)sub_group_broadcast((int)sa[r], 2 * j));
+            ushort a1 = as_ushort((short)sub_group_broadcast((int)sa[r], 2 * j + 1));
+            float fa0 = bf ? bf16_to_f32(a0) : f16_to_f32(a0);
+            float fa1 = bf ? bf16_to_f32(a1) : f16_to_f32(a1);
+            rc[r] = fma(fa0, b0, fma(fa1, b1, rc[r]));
+        }
+    }
+    return vload8(0, rc);
+}
+#endif
 
 inline short8 fa_pack8(float8 x, const int bf) {
     return bf ? as_short8(intel_convert_bfloat168_as_ushort8(x)) : as_short8(convert_half8_rte(x));
@@ -351,6 +376,99 @@ __kernel void sdpa_rows_any(const __global void* q, long q_sb, long q_ss, long q
     const float inv_l = l_g > 0.0f ? 1.0f / l_g : 0.0f;
     const long o_off = bi * o_sb + (long)qi * o_ss + (long)hi * o_sh;
     for (int d = get_local_id(0); d < out_dim; d += 128) {
+        float val = 0.0f;
+        for (int w = 0; w < 8; ++w) val += s_o[w * SDPA_MAX_D + d] * wt[w];
+        st(o, o_off + d, code, val * inv_l);
+    }
+}
+
+// Portable 128-GRF FlashAttention fallback for non-256-GRF / non-XMX16 Intel GPUs (Xe-HPG
+// Alchemist SIMD8 and Xe-LP / Xe-LPG integrated GPUs), supporting GQA, rectangular sq != skv,
+// arbitrary [b, s, h] strides, and bottom-right causal masking up to head_dim 256.
+__attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(128, 1, 1)))
+__kernel void fa_portable_rows(const __global ushort* q, long q_sb, long q_ss, long q_sh,
+                               const __global ushort* k, long k_sb, long k_ss, long k_sh,
+                               const __global ushort* v, long v_sb, long v_ss, long v_sh,
+                               __global ushort* o, long o_sb, long o_ss, long o_sh,
+                               int sq, int skv, int ratio, int head_dim, float scale,
+                               int is_causal, int is_bf16) {
+    __local float s_m[8];
+    __local float s_l[8];
+    __local float s_o[8 * SDPA_MAX_D];
+    const int qi = get_group_id(0);
+    const int hi = get_group_id(1);
+    const long bi = get_group_id(2);
+    const int lane = get_sub_group_local_id();
+    const int sg = get_sub_group_id();
+    const int code = is_bf16 ? DK_BF16 : DK_F16;
+    const int hk = hi / ratio;
+    const int diag = skv - sq;
+
+    const long q_off = bi * q_sb + (long)qi * q_ss + (long)hi * q_sh;
+    float qv[SDPA_MAX_D / 16];
+#pragma unroll
+    for (int i = 0; i < SDPA_MAX_D / 16; ++i) {
+        const int d = i * 16 + lane;
+        qv[i] = d < head_dim ? ld(q, q_off + d, code) : 0.0f;
+    }
+
+    const int k_limit = is_causal ? clamp(qi + diag + 1, 0, skv) : skv;
+    if (k_limit <= 0) {
+        const long o_off = bi * o_sb + (long)qi * o_ss + (long)hi * o_sh;
+        for (int d = get_local_id(0); d < head_dim; d += 128) st(o, o_off + d, code, 0.0f);
+        return;
+    }
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+    float acc[SDPA_MAX_D / 16];
+#pragma unroll
+    for (int i = 0; i < SDPA_MAX_D / 16; ++i) acc[i] = 0.0f;
+
+    for (int ki = sg; ki < k_limit; ki += 8) {
+        const long k_off = bi * k_sb + (long)ki * k_ss + (long)hk * k_sh;
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < SDPA_MAX_D / 16; ++i) {
+            const int d = i * 16 + lane;
+            if (d < head_dim) dot = fma(qv[i], ld(k, k_off + d, code), dot);
+        }
+        dot = sub_group_reduce_add(dot) * scale;
+        const float m_new = fmax(m_i, dot);
+        const float alpha = m_i == -INFINITY ? 0.0f : exp(m_i - m_new);
+        const float pr = exp(dot - m_new);
+        l_i = l_i * alpha + pr;
+        m_i = m_new;
+        const long v_off = bi * v_sb + (long)ki * v_ss + (long)hk * v_sh;
+#pragma unroll
+        for (int i = 0; i < SDPA_MAX_D / 16; ++i) {
+            const int d = i * 16 + lane;
+            if (d < head_dim) acc[i] = acc[i] * alpha + pr * ld(v, v_off + d, code);
+        }
+    }
+
+    if (lane == 0) {
+        s_m[sg] = m_i;
+        s_l[sg] = l_i;
+    }
+#pragma unroll
+    for (int i = 0; i < SDPA_MAX_D / 16; ++i) {
+        const int d = i * 16 + lane;
+        if (d < head_dim) s_o[sg * SDPA_MAX_D + d] = acc[i];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float m_g = s_m[0];
+    for (int w = 1; w < 8; ++w) m_g = fmax(m_g, s_m[w]);
+    float wt[8];
+    float l_g = 0.0f;
+    for (int w = 0; w < 8; ++w) {
+        wt[w] = s_l[w] > 0.0f ? exp(s_m[w] - m_g) : 0.0f;
+        l_g += s_l[w] * wt[w];
+    }
+    const float inv_l = l_g > 0.0f ? 1.0f / l_g : 0.0f;
+    const long o_off = bi * o_sb + (long)qi * o_ss + (long)hi * o_sh;
+    for (int d = get_local_id(0); d < head_dim; d += 128) {
         float val = 0.0f;
         for (int w = 0; w < 8; ++w) val += s_o[w * SDPA_MAX_D + d] * wt[w];
         st(o, o_off + d, code, val * inv_l);

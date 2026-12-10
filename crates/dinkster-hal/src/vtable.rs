@@ -843,7 +843,7 @@ mod xpu_vtable {
         let Some(c) = device::ctx_ref(ctx) else {
             return cpu_capabilities(ctx);
         };
-        let xmx = device::ip_has_xmx(c.ip_version);
+        let xmx = device::ip_has_xmx16(c.ip_version, c.props.physical_eu_simd_width);
         BackendCapabilities {
             kind: BackendKind::Xpu,
             device_ordinal: c.device_ordinal.max(0) as usize,

@@ -44,7 +44,7 @@ and `dinkster-kernels` and tracks the 6-stage remediation pass on
       single-binary multi-backend compilation).
 - [x] Stage 4: Fix shared `BlockStreamer` / `minimax_h3` arena chunking + ROCm + Vulkan
       audited defects.
-- [ ] Stage 5: Fix Intel XPU + Apple Metal audited defects & clean up nested workspace
+- [x] Stage 5: Fix Intel XPU + Apple Metal audited defects & clean up nested workspace
       artifacts.
 - [ ] Stage 6: Full multi-feature + live GPU verification, fast-forward `main`, verify
       6/6 green CI, and issue mechanical rebase instructions for paused PRs #6, #12, #14,

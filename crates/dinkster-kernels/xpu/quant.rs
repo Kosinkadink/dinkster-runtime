@@ -14,6 +14,8 @@ program!(QUANT, "quant.cl");
 
 /// Output rows per GEMV work-group: one 16-wide sub-group per row.
 const GEMV_ROWS: i64 = 16;
+/// Maximum SLM budget per work-group for staged GEMV activation rows (48 KiB of 64 KiB SLM).
+const MAX_SLM_BYTES: usize = 48 * 1024;
 
 /// BF16 / FP16 element code for a CUDA `dtype_code`, `None` for any other value.
 fn half_code(dtype_code: i32) -> Option<i32> {
@@ -24,9 +26,24 @@ fn half_code(dtype_code: i32) -> Option<i32> {
     }
 }
 
-/// Local memory for a GEMV's staged BF16 input row.
+#[inline]
+fn staged_row_bytes(k: i32) -> usize {
+    ((k.max(1) as usize) * 2 + 15) & !15
+}
+
+/// Local memory for a GEMV's staged BF16 input row (used by kernels capped at `MAX_SLM_BYTES`).
 fn staged_row(k: i32) -> Arg {
-    Arg::Local(((k.max(1) as usize) * 2 + 15) & !15)
+    Arg::Local(staged_row_bytes(k))
+}
+
+/// `(use_slm, slm_arg)` pair for GEMVs that fall back to L2-cached global reads past 48 KiB.
+fn staged_row_opt(k: i32) -> (Arg, Arg) {
+    let bytes = staged_row_bytes(k);
+    if bytes <= MAX_SLM_BYTES {
+        (Arg::I32(1), Arg::Local(bytes))
+    } else {
+        (Arg::I32(0), Arg::Local(16))
+    }
 }
 
 #[track_caller]
@@ -426,6 +443,7 @@ pub unsafe fn dk_int8_gemv_convrot_fused(
     }
     if n > i32::MAX as i64
         || k > i32::MAX as i64
+        || (k as usize) > MAX_SLM_BYTES
         || k % 256 != 0
         || (weight as usize) % 16 != 0
         || (weight_scale_size != 1 && weight_scale_size != n)
@@ -718,6 +736,7 @@ pub unsafe fn dk_bf16_gemv_fused(
     if n <= 0 || k <= 0 {
         return;
     }
+    let (use_slm, slm) = staged_row_opt(k);
     run_gemv(
         stream,
         "bf16_gemv",
@@ -733,7 +752,8 @@ pub unsafe fn dk_bf16_gemv_fused(
             Arg::I32(n),
             Arg::I32(k),
             Arg::I32(act_mode),
-            staged_row(k),
+            use_slm,
+            slm,
         ],
     );
 }
@@ -757,6 +777,7 @@ pub unsafe fn dk_fp8_gemv_fused_bf16(
     if n <= 0 || k <= 0 {
         return;
     }
+    let (use_slm, slm) = staged_row_opt(k);
     run_gemv(
         stream,
         "fp8_gemv",
@@ -774,7 +795,8 @@ pub unsafe fn dk_fp8_gemv_fused_bf16(
             Arg::I32(n),
             Arg::I32(k),
             Arg::I32(act_mode),
-            staged_row(k),
+            use_slm,
+            slm,
         ],
     );
 }
@@ -799,6 +821,7 @@ pub unsafe fn dk_mxfp8_gemv_fused_bf16(
     }
     // Every row is 16-byte aligned exactly when the base is and K % 16 == 0.
     let vec16 = k % 16 == 0 && (w_e4m3 as usize) % 16 == 0;
+    let (use_slm, slm) = staged_row_opt(k);
     run_gemv(
         stream,
         "mxfp8_gemv",
@@ -816,7 +839,8 @@ pub unsafe fn dk_mxfp8_gemv_fused_bf16(
             Arg::I32(k),
             Arg::I32(act_mode),
             Arg::I32(vec16 as i32),
-            staged_row(k),
+            use_slm,
+            slm,
         ],
     );
 }
@@ -843,6 +867,7 @@ pub unsafe fn dk_nvfp4_gemv_fused_bf16(
     if n <= 0 || k <= 0 {
         return;
     }
+    let (use_slm, slm) = staged_row_opt(k);
     run_gemv(
         stream,
         "nvfp4_gemv",
@@ -863,13 +888,14 @@ pub unsafe fn dk_nvfp4_gemv_fused_bf16(
             Arg::I32(n),
             Arg::I32(k),
             Arg::I32(act_mode),
-            staged_row(k),
+            use_slm,
+            slm,
         ],
     );
 }
 
 /// Returns false for an unsupported `ggml_type`, a `k` that is not a whole number of blocks, or
-/// a staged input row above the CUDA kernel's 96 KiB shared-memory limit.
+/// a staged input row above the 48 KiB SLM budget.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn dk_gguf_gemv_fused_bf16(
     x_bf16: *const c_void,
@@ -894,7 +920,7 @@ pub unsafe fn dk_gguf_gemv_fused_bf16(
     if n <= 0 || k <= 0 {
         return true;
     }
-    if ((k as usize) * 2 + 15) & !15 > 96 * 1024 {
+    if staged_row_bytes(k) > MAX_SLM_BYTES {
         return false;
     }
     run_gemv(

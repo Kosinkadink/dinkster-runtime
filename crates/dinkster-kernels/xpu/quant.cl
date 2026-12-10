@@ -685,6 +685,21 @@ inline void gemv_stage(const __global ushort* x, const __global ushort* rms_w, f
     barrier(CLK_LOCAL_MEM_FENCE);
 }
 
+inline float gemv_stage_opt(const __global ushort* x, const __global ushort* rms_w, float eps, int K, int act,
+                            int use_slm, __local ushort* s_x) {
+    float rstd = gemv_rstd(x, K, act, eps);
+    if (use_slm) {
+        for (int c = get_local_id(0); c < K; c += 256) s_x[c] = f32_to_bf16(gemv_act(x, rms_w, c, K, act, rstd));
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    return rstd;
+}
+
+inline float gemv_x_val(const __local ushort* s_x, int use_slm, const __global ushort* x,
+                        const __global ushort* rms_w, int c, int K, int act, float rstd) {
+    return use_slm ? bf16_to_f32(s_x[c]) : rb(gemv_act(x, rms_w, c, K, act, rstd));
+}
+
 // BF16 output with the linear result rounded to BF16 before a residual add.
 inline void gemv_store_rounded(__global ushort* out, int n, float acc, const __global ushort* bias,
                                const __global ushort* residual) {
@@ -704,27 +719,33 @@ inline void gemv_store_f32(__global ushort* out, int n, float acc, const __globa
 GEMV_ATTR __kernel void bf16_gemv(const __global ushort* x, const __global ushort* rms_w, float eps,
                                   const __global ushort* w, const __global ushort* bias,
                                   const __global ushort* residual, __global ushort* out, int N, int K, int act,
-                                  __local ushort* s_x) {
-    gemv_stage(x, rms_w, eps, K, act, s_x);
+                                  int use_slm, __local ushort* s_x) {
+    float rstd = gemv_stage_opt(x, rms_w, eps, K, act, use_slm, s_x);
     int n = get_group_id(0) * 16 + get_sub_group_id();
     if (n >= N) return;
     int lane = get_sub_group_local_id();
     const __global ushort* wr = w + (long)n * K;
     float acc = 0.0f;
-    int k8 = K & ~7;
-    for (int c = lane * 8; c < k8; c += 128) {
-        ushort8 wv = vload8(0, wr + c);
-        ushort8 xv = vload8(0, s_x + c);
-        acc = fma(bf16_to_f32(wv.s0), bf16_to_f32(xv.s0), acc);
-        acc = fma(bf16_to_f32(wv.s1), bf16_to_f32(xv.s1), acc);
-        acc = fma(bf16_to_f32(wv.s2), bf16_to_f32(xv.s2), acc);
-        acc = fma(bf16_to_f32(wv.s3), bf16_to_f32(xv.s3), acc);
-        acc = fma(bf16_to_f32(wv.s4), bf16_to_f32(xv.s4), acc);
-        acc = fma(bf16_to_f32(wv.s5), bf16_to_f32(xv.s5), acc);
-        acc = fma(bf16_to_f32(wv.s6), bf16_to_f32(xv.s6), acc);
-        acc = fma(bf16_to_f32(wv.s7), bf16_to_f32(xv.s7), acc);
+    if (use_slm) {
+        int k8 = K & ~7;
+        for (int c = lane * 8; c < k8; c += 128) {
+            ushort8 wv = vload8(0, wr + c);
+            ushort8 xv = vload8(0, s_x + c);
+            acc = fma(bf16_to_f32(wv.s0), bf16_to_f32(xv.s0), acc);
+            acc = fma(bf16_to_f32(wv.s1), bf16_to_f32(xv.s1), acc);
+            acc = fma(bf16_to_f32(wv.s2), bf16_to_f32(xv.s2), acc);
+            acc = fma(bf16_to_f32(wv.s3), bf16_to_f32(xv.s3), acc);
+            acc = fma(bf16_to_f32(wv.s4), bf16_to_f32(xv.s4), acc);
+            acc = fma(bf16_to_f32(wv.s5), bf16_to_f32(xv.s5), acc);
+            acc = fma(bf16_to_f32(wv.s6), bf16_to_f32(xv.s6), acc);
+            acc = fma(bf16_to_f32(wv.s7), bf16_to_f32(xv.s7), acc);
+        }
+        for (int c = k8 + lane; c < K; c += 16) acc = fma(bf16_to_f32(wr[c]), bf16_to_f32(s_x[c]), acc);
+    } else {
+        for (int c = lane; c < K; c += 16) {
+            acc = fma(bf16_to_f32(wr[c]), rb(gemv_act(x, rms_w, c, K, act, rstd)), acc);
+        }
     }
-    for (int c = k8 + lane; c < K; c += 16) acc = fma(bf16_to_f32(wr[c]), bf16_to_f32(s_x[c]), acc);
     acc = sub_group_reduce_add(acc);
     if (lane == 0) gemv_store_rounded(out, n, acc, bias, residual);
 }
@@ -732,14 +753,16 @@ GEMV_ATTR __kernel void bf16_gemv(const __global ushort* x, const __global ushor
 GEMV_ATTR __kernel void fp8_gemv(const __global ushort* x, const __global ushort* rms_w, float eps,
                                  const __global uchar* w, const __global float* ws, int ws_scalar,
                                  const __global ushort* bias, const __global ushort* residual, __global ushort* out,
-                                 int N, int K, int act, __local ushort* s_x) {
-    gemv_stage(x, rms_w, eps, K, act, s_x);
+                                 int N, int K, int act, int use_slm, __local ushort* s_x) {
+    float rstd = gemv_stage_opt(x, rms_w, eps, K, act, use_slm, s_x);
     int n = get_group_id(0) * 16 + get_sub_group_id();
     if (n >= N) return;
     int lane = get_sub_group_local_id();
     const __global uchar* wr = w + (long)n * K;
     float acc = 0.0f;
-    for (int c = lane; c < K; c += 16) acc = fma(fp8e4m3_to_f32(wr[c]), bf16_to_f32(s_x[c]), acc);
+    for (int c = lane; c < K; c += 16) {
+        acc = fma(fp8e4m3_to_f32(wr[c]), gemv_x_val(s_x, use_slm, x, rms_w, c, K, act, rstd), acc);
+    }
     acc = sub_group_reduce_add(acc);
     if (lane == 0) gemv_store_rounded(out, n, acc * (ws_scalar ? ws[0] : ws[n]), bias, residual);
 }
@@ -749,8 +772,8 @@ GEMV_ATTR __kernel void fp8_gemv(const __global ushort* x, const __global ushort
 GEMV_ATTR __kernel void mxfp8_gemv(const __global ushort* x, const __global ushort* rms_w, float eps,
                                    const __global uchar* w, const __global uchar* sc, const __global ushort* bias,
                                    const __global ushort* residual, __global ushort* out, int N, int K, int act,
-                                   int vec16, __local ushort* s_x) {
-    gemv_stage(x, rms_w, eps, K, act, s_x);
+                                   int vec16, int use_slm, __local ushort* s_x) {
+    float rstd = gemv_stage_opt(x, rms_w, eps, K, act, use_slm, s_x);
     int n = get_group_id(0) * 16 + get_sub_group_id();
     if (n >= N) return;
     int lane = get_sub_group_local_id();
@@ -760,16 +783,33 @@ GEMV_ATTR __kernel void mxfp8_gemv(const __global ushort* x, const __global usho
     if (vec16) {
         for (int vi = lane; vi < (K >> 4); vi += 16) {
             float sub = 0.0f;
-            for (int j = 0; j < 16; ++j) sub = fma(fp8e4m3_to_f32(wr[vi * 16 + j]), bf16_to_f32(s_x[vi * 16 + j]), sub);
+            for (int j = 0; j < 16; ++j) {
+                int c = vi * 16 + j;
+                sub = fma(fp8e4m3_to_f32(wr[c]), gemv_x_val(s_x, use_slm, x, rms_w, c, K, act, rstd), sub);
+            }
             acc = fma(sub, e8m0_to_f32(sr[vi >> 1]), acc);
         }
     } else {
         for (int c = lane; c < K; c += 16) {
-            acc = fma(fp8e4m3_to_f32(wr[c]) * e8m0_to_f32(sr[c >> 5]), bf16_to_f32(s_x[c]), acc);
+            acc = fma(fp8e4m3_to_f32(wr[c]) * e8m0_to_f32(sr[c >> 5]),
+                      gemv_x_val(s_x, use_slm, x, rms_w, c, K, act, rstd), acc);
         }
     }
     acc = sub_group_reduce_add(acc);
     if (lane == 0) gemv_store_f32(out, n, acc, bias, residual);
+}
+
+inline float nvfp4_gemv_x_val(const __local ushort* s_x, int use_slm, const __global ushort* x,
+                              const __global ushort* rms_w, const __global ushort* pqs,
+                              const __global ushort* smooth, int c, int K, int act, float rstd) {
+    if (use_slm) return bf16_to_f32(s_x[c]);
+    float v = gemv_act(x, rms_w, c, K, act, rstd);
+    if (pqs) v *= bf16_to_f32(pqs[c]);
+    if (smooth) {
+        float sm = bf16_to_f32(smooth[c]);
+        v = fabs(sm) > 1e-12f ? v / sm : 0.0f;
+    }
+    return rb(v);
 }
 
 GEMV_ATTR __kernel void nvfp4_gemv(const __global ushort* x, const __global ushort* rms_w, float eps,
@@ -777,20 +817,24 @@ GEMV_ATTR __kernel void nvfp4_gemv(const __global ushort* x, const __global usho
                                    __global ushort* x_act_out, const __global uchar* w, const __global uchar* sfb,
                                    const __global float* ws2, const __global ushort* bias,
                                    const __global ushort* residual, __global ushort* out, int N, int K, int act,
-                                   __local ushort* s_x) {
+                                   int use_slm, __local ushort* s_x) {
     float rstd = gemv_rstd(x, K, act, eps);
     bool write_act = x_act_out && get_group_id(0) == 0;
-    for (int c = get_local_id(0); c < K; c += 256) {
-        float v = gemv_act(x, rms_w, c, K, act, rstd);
-        if (pqs) v *= bf16_to_f32(pqs[c]);
-        if (write_act) x_act_out[c] = f32_to_bf16(v);
-        if (smooth) {
-            float sm = bf16_to_f32(smooth[c]);
-            v = fabs(sm) > 1e-12f ? v / sm : 0.0f;
+    if (use_slm || write_act) {
+        for (int c = get_local_id(0); c < K; c += 256) {
+            float v = gemv_act(x, rms_w, c, K, act, rstd);
+            if (pqs) v *= bf16_to_f32(pqs[c]);
+            if (write_act) x_act_out[c] = f32_to_bf16(v);
+            if (use_slm) {
+                if (smooth) {
+                    float sm = bf16_to_f32(smooth[c]);
+                    v = fabs(sm) > 1e-12f ? v / sm : 0.0f;
+                }
+                s_x[c] = f32_to_bf16(v);
+            }
         }
-        s_x[c] = f32_to_bf16(v);
+        if (use_slm) barrier(CLK_LOCAL_MEM_FENCE);
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
     int n = get_group_id(0) * 16 + get_sub_group_id();
     if (n >= N) return;
     int lane = get_sub_group_local_id();
@@ -802,8 +846,11 @@ GEMV_ATTR __kernel void nvfp4_gemv(const __global ushort* x, const __global usho
         float sub = 0.0f;
         for (int j = 0; j < 8; ++j) {
             uchar b = wr[blk * 8 + j];
-            sub = fma(c_e2m1_lut[b & 15], bf16_to_f32(s_x[blk * 16 + 2 * j]), sub);
-            sub = fma(c_e2m1_lut[b >> 4], bf16_to_f32(s_x[blk * 16 + 2 * j + 1]), sub);
+            int c0 = blk * 16 + 2 * j;
+            sub = fma(c_e2m1_lut[b & 15],
+                      nvfp4_gemv_x_val(s_x, use_slm, x, rms_w, pqs, smooth, c0, K, act, rstd), sub);
+            sub = fma(c_e2m1_lut[b >> 4],
+                      nvfp4_gemv_x_val(s_x, use_slm, x, rms_w, pqs, smooth, c0 + 1, K, act, rstd), sub);
         }
         acc = fma(sub, fp8e4m3_to_f32(sr[blk]), acc);
     }

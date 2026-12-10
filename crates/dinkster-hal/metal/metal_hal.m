@@ -32,7 +32,7 @@
 #include "dk_metal.h"
 #include "dk_hal_msl.h"
 
-#define DK_MTL_COMMIT_EVERY 256
+#define DK_MTL_COMMIT_EVERY 32
 #define DK_MTL_MAX_GRID_GROUPS 4096u
 
 // ---------------------------------------------------------------------------------------------
@@ -182,7 +182,7 @@ static BOOL dk_resolve(const void* p, __strong id<MTLBuffer>* out_buf, NSUIntege
     size_t up = dk_registry_upper((uintptr_t)p);
     if (up > 0) {
         const DkMtlAlloc* e = &g_allocs[up - 1];
-        if ((uintptr_t)p < e->base + e->len) {
+        if ((uintptr_t)p < e->base + e->len || (e->len == 0 && (uintptr_t)p == e->base)) {
             if (out_buf != NULL) {
                 *out_buf = (__bridge id<MTLBuffer>)e->buf;
             }
@@ -338,13 +338,12 @@ static id<MTLComputePipelineState> dk_pipeline(id<MTLDevice> dev, const char* fu
     id<MTLLibrary> lib = g_libraries[lkey];
     NSError* err = nil;
     if (lib == nil) {
-        // IEEE-conformant math for parity with the CUDA kernels. `fastMathEnabled` is honored on
-        // every macOS version; `@available` checks are avoided because they need compiler-rt,
-        // which the Rust linker does not link.
+        // Fast math unlocks hardware FMA/reciprocal paths while kernels opt into `precise::`
+        // transcendentals and integer bit-pattern NaN/Inf checks where required.
         MTLCompileOptions* opts = [MTLCompileOptions new];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        opts.fastMathEnabled = NO;
+        opts.fastMathEnabled = YES;
 #pragma clang diagnostic pop
         // Apple9+ (M3, M4) multiply `bfloat` natively; M1/M2 stage BF16 as FP32 instead.
         opts.preprocessorMacros = @{@"DK_NATIVE_BF16" : @(dk_apple_family(dev) >= 9 ? 1 : 0)};
@@ -405,6 +404,7 @@ enum { DK_OP_DISPATCH = 0, DK_OP_SIGNAL = 1, DK_OP_WAIT = 2 };
     MTLSize _threads;
     NSUInteger _tgmem;
     DkMtlEvent* _event;
+    uint64_t _wait_value;
 }
 @end
 
@@ -435,22 +435,39 @@ enum { DK_OP_DISPATCH = 0, DK_OP_SIGNAL = 1, DK_OP_WAIT = 2 };
     os_unfair_lock _lock;
     atomic_int _error;
     NSUInteger _pending;
+    BOOL _auto_commit;
 }
 + (nullable DkMtlStream*)defaultStream;
 @end
 
 static os_unfair_lock g_default_lock = OS_UNFAIR_LOCK_INIT;
 static __weak DkMtlStream* g_default_stream;
+static os_unfair_lock g_streams_lock = OS_UNFAIR_LOCK_INIT;
+static NSPointerArray* g_live_streams;
+
+static void dk_register_live_stream(DkMtlStream* s) {
+    os_unfair_lock_lock(&g_streams_lock);
+    if (g_live_streams == nil) {
+        g_live_streams = [NSPointerArray weakObjectsPointerArray];
+    } else if (g_live_streams.count >= 32) {
+        [g_live_streams compact];
+    }
+    [g_live_streams addPointer:(__bridge void*)s];
+    os_unfair_lock_unlock(&g_streams_lock);
+}
 
 static void dk_stream_ensure_cb(DkMtlStream* s) {
     if (s->_cb != nil) {
         return;
     }
     s->_cb = [s->_queue commandBuffer];
-    __unsafe_unretained DkMtlStream* owner = s;
+    __weak DkMtlStream* weakOwner = s;
     [s->_cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
         if (b.status == MTLCommandBufferStatusError) {
-            atomic_store(&owner->_error, 1);
+            DkMtlStream* owner = weakOwner;
+            if (owner != nil) {
+                atomic_store(&owner->_error, 1);
+            }
             fprintf(stderr, "[dinkster-hal] Metal command buffer failed: %s\n",
                     b.error.localizedDescription.UTF8String);
         }
@@ -552,7 +569,7 @@ static void dk_stream_encode_locked(DkMtlStream* s, DkMtlOp* op) {
             dk_stream_commit_locked(s);
             [cb waitUntilCompleted];
             dk_profile_add(op->_pso.label ?: @"(unlabeled)", cb.GPUEndTime - cb.GPUStartTime);
-        } else if (s->_pending >= DK_MTL_COMMIT_EVERY) {
+        } else if (s->_auto_commit || s->_pending >= DK_MTL_COMMIT_EVERY) {
             dk_stream_commit_locked(s);
         }
     } else if (op->_kind == DK_OP_SIGNAL) {
@@ -565,7 +582,7 @@ static void dk_stream_encode_locked(DkMtlStream* s, DkMtlOp* op) {
         dk_stream_commit_locked(s);
     } else {
         DkMtlEvent* ev = op->_event;
-        uint64_t v = atomic_load(&ev->_recorded);
+        uint64_t v = op->_wait_value > 0 ? op->_wait_value : atomic_load(&ev->_recorded);
         if (v > 0) {
             dk_stream_end_encoder(s);
             dk_stream_ensure_cb(s);
@@ -611,6 +628,39 @@ static int dk_stream_sync_impl(DkMtlStream* s) {
     return failed ? -1 : 0;
 }
 
+// Flushes any open command buffer on `s` without blocking if `s` is not capturing.
+static void dk_stream_flush_if_open(DkMtlStream* s) {
+    if (s == nil) {
+        return;
+    }
+    os_unfair_lock_lock(&s->_lock);
+    if (s->_capture == nil && s->_cb != nil) {
+        dk_stream_commit_locked(s);
+    }
+    os_unfair_lock_unlock(&s->_lock);
+}
+
+// Commits and waits for every live non-capturing stream before `munmap` tears down external pages.
+static void dk_drain_all_streams(void) {
+    NSMutableArray<DkMtlStream*>* snap = [NSMutableArray array];
+    os_unfair_lock_lock(&g_streams_lock);
+    if (g_live_streams != nil) {
+        [g_live_streams compact];
+        for (NSUInteger i = 0; i < g_live_streams.count; ++i) {
+            DkMtlStream* s = (__bridge DkMtlStream*)[g_live_streams pointerAtIndex:i];
+            if (s != nil) {
+                [snap addObject:s];
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_streams_lock);
+    for (DkMtlStream* s in snap) {
+        if (!dk_stream_is_capturing(s)) {
+            dk_stream_sync_impl(s);
+        }
+    }
+}
+
 @implementation DkMtlStream
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device {
@@ -623,6 +673,7 @@ static int dk_stream_sync_impl(DkMtlStream* s) {
         if (_queue == nil) {
             return nil;
         }
+        dk_register_live_stream(self);
     }
     return self;
 }
@@ -870,6 +921,7 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, void** out_ctx)
         if (c->_dma == nil) {
             return -7;
         }
+        c->_dma->_auto_commit = YES;
         size_t wset = (size_t)dev.recommendedMaxWorkingSetSize;
         if (wset > 0 && wset < budget_bytes) {
             budget_bytes = wset;
@@ -1091,11 +1143,14 @@ int dk_vmm_free(void* ctx, void* ptr, size_t mapped_bytes, uint64_t handle) {
         return 0;
     }
     @autoreleasepool {
+        DkMtlContext* c = dk_ctx(ctx);
         DkMtlAlloc e;
         if (!dk_registry_remove(ptr, &e)) {
             return -1;
         }
-        dk_uncharge(dk_ctx(ctx), e.len);
+        dk_stream_flush_if_open(c->_compute);
+        dk_stream_flush_if_open(c->_dma);
+        dk_uncharge(c, e.len);
         return 0;
     }
 }
@@ -1186,6 +1241,7 @@ int dk_ipc_free_exportable(void* ctx, void* ptr, size_t aligned_bytes) {
         return 0;
     }
     @autoreleasepool {
+        dk_drain_all_streams();
         DkMtlAlloc e;
         if (!dk_registry_remove(ptr, &e)) {
             return -1;
@@ -1241,6 +1297,7 @@ int dk_ipc_close_handle(void* ctx, void* base_ptr) {
         return 0;
     }
     @autoreleasepool {
+        dk_drain_all_streams();
         DkMtlAlloc e;
         if (!dk_registry_remove(base_ptr, &e)) {
             return -1;
@@ -1348,8 +1405,11 @@ void dk_host_free_huge(void* ptr, size_t mapped_bytes, int is_registered) {
     }
     @autoreleasepool {
         DkMtlAlloc e;
-        if (is_registered && dk_registry_remove(ptr, &e)) {
-            dk_atomic_sub_floor(&g_pinned_host_bytes, e.len);
+        if (is_registered) {
+            dk_drain_all_streams();
+            if (dk_registry_remove(ptr, &e)) {
+                dk_atomic_sub_floor(&g_pinned_host_bytes, e.len);
+            }
         }
         munmap(ptr, mapped_bytes);
     }
@@ -1646,6 +1706,20 @@ int dk_graph_end_capture(void* ctx, void** out_exec) {
         if (ops == nil) {
             return -1;
         }
+        // Pin external event waits to their capture-time signaled counter so later unrelated
+        // reuses of that event cannot stall graph replay, while intra-graph signal -> wait pairs
+        // keep `_wait_value == 0` so each replay waits on the fresh counter it just signaled.
+        NSMutableSet<NSValue*>* intra_signaled = [NSMutableSet set];
+        for (DkMtlOp* op in ops) {
+            if (op->_kind == DK_OP_SIGNAL && op->_event != nil) {
+                [intra_signaled addObject:[NSValue valueWithNonretainedObject:op->_event]];
+            } else if (op->_kind == DK_OP_WAIT && op->_event != nil) {
+                NSValue* key = [NSValue valueWithNonretainedObject:op->_event];
+                if (![intra_signaled containsObject:key]) {
+                    op->_wait_value = atomic_load(&op->_event->_recorded);
+                }
+            }
+        }
         DkMtlGraph* g = [DkMtlGraph new];
         g->_ops = ops;
         *out_exec = (__bridge_retained void*)g;
@@ -1668,6 +1742,7 @@ int dk_graph_launch(void* ctx, void* exec) {
             for (DkMtlOp* op in g->_ops) {
                 dk_stream_encode_locked(s, op);
             }
+            dk_stream_commit_locked(s);
         }
         os_unfair_lock_unlock(&s->_lock);
         return rc;
