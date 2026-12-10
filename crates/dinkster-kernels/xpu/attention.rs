@@ -752,41 +752,49 @@ unsafe fn decode_attn(
     hq: i32,
     hkv: i32,
     head_dim: i32,
-    dot_dim: i32,
     clamp_pos: bool,
     round_p: bool,
     code: i32,
     stream: *mut c_void,
 ) {
-    run(
-        stream,
-        &ATTN,
-        "decode_attn_any",
-        [hq as u32, b as u32, 1],
-        [128, 1, 1],
-        &[
-            Arg::Ptr(q),
-            Arg::ptr_mut(k_cache),
-            Arg::ptr_mut(v_cache),
-            Arg::I64(kv[0]),
-            Arg::I64(kv[1]),
-            Arg::I64(kv[2]),
-            Arg::Ptr(k_new),
-            Arg::Ptr(v_new),
-            Arg::I64(knew_stride_b),
-            Arg::I64(knew_stride_h),
-            Arg::ptr(cache_pos_dev),
-            Arg::ptr_mut(out),
-            Arg::I32(max_kv_len),
-            Arg::I32(hq),
-            Arg::I32(hkv),
-            Arg::I32(head_dim),
-            Arg::I32(dot_dim),
-            Arg::I32(clamp_pos as i32),
-            Arg::I32(round_p as i32),
-            Arg::I32(code),
-        ],
-    );
+    // Eight sub-groups x DECODE_MAX_DN f32 partial rows fill at most 48 KiB of local memory.
+    const DECODE_MAX_DN: i32 = 48 * 1024 / (8 * 4);
+    let mut d0 = 0;
+    while d0 < head_dim {
+        let dn = (head_dim - d0).min(DECODE_MAX_DN);
+        run(
+            stream,
+            &ATTN,
+            "decode_attn_any",
+            [hq as u32, b as u32, 1],
+            [128, 1, 1],
+            &[
+                Arg::Ptr(q),
+                Arg::ptr_mut(k_cache),
+                Arg::ptr_mut(v_cache),
+                Arg::I64(kv[0]),
+                Arg::I64(kv[1]),
+                Arg::I64(kv[2]),
+                Arg::Ptr(k_new),
+                Arg::Ptr(v_new),
+                Arg::I64(knew_stride_b),
+                Arg::I64(knew_stride_h),
+                Arg::ptr(cache_pos_dev),
+                Arg::ptr_mut(out),
+                Arg::I32(max_kv_len),
+                Arg::I32(hq),
+                Arg::I32(hkv),
+                Arg::I32(head_dim),
+                Arg::I32(clamp_pos as i32),
+                Arg::I32(round_p as i32),
+                Arg::I32(code),
+                Arg::I32(d0),
+                Arg::I32(dn),
+                Arg::Local(8 * dn as usize * 4),
+            ],
+        );
+        d0 += dn;
+    }
 }
 
 /// Scratch bytes CUDA's split-KV decode needs for `max_splits` splits (LSE and O partials).
@@ -860,7 +868,6 @@ pub unsafe fn dk_fa2_splitkv_decode(
         hq,
         hkv,
         head_dim,
-        head_dim,
         false,
         true,
         if is_bf16 != 0 { BF16 } else { F16 },
@@ -870,7 +877,7 @@ pub unsafe fn dk_fa2_splitkv_decode(
 }
 
 /// Batch-1 BF16 decode over `[max_kv_len, hkv, head_dim]` caches at `*cache_pos_dev` (clamped
-/// into the cache); like CUDA it uses at most the first 128 head dimensions.
+/// into the cache).
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn dk_gqa_decode_fallback_bf16(
     q: *const c_void,
@@ -906,7 +913,6 @@ pub unsafe fn dk_gqa_decode_fallback_bf16(
         hq,
         hkv,
         head_dim,
-        head_dim.min(128),
         true,
         false,
         BF16,
@@ -2202,59 +2208,62 @@ mod tests {
         }
 
         // GQA decode fallback: batch 1, [max_kv_len, hkv, hd] caches, position from the device.
-        let (hq, hkv, hd, maxl, pos) = (4usize, 1usize, 64usize, 30usize, 12usize);
-        let (kcb, kcv) = bf16_vec(maxl * hkv * hd, 76, 2.0);
-        let (vcb, vcv) = bf16_vec(maxl * hkv * hd, 77, 1.0);
-        let (qb, qv) = bf16_vec(hq * hd, 78, 2.0);
-        let (knb, knv) = bf16_vec(hkv * hd, 79, 2.0);
-        let (vnb, vnv) = bf16_vec(hkv * hd, 80, 1.0);
-        let (dkc, dvc) = (gpu.upload(&kcb), gpu.upload(&vcb));
-        let (dq, dkn, dvn) = (gpu.upload(&qb), gpu.upload(&knb), gpu.upload(&vnb));
-        let dpos = gpu.upload(&[pos as i32]);
-        let dout = gpu.alloc::<u16>(hq * hd);
-        unsafe {
-            dk_gqa_decode_fallback_bf16(
-                dq.ptr(),
-                dkc.ptr_mut(),
-                dvc.ptr_mut(),
-                dkn.ptr(),
-                dvn.ptr(),
-                dpos.ptr().cast(),
-                dout.ptr_mut(),
-                maxl as i32,
-                hq as i32,
-                hkv as i32,
-                hd as i32,
-                s,
-            )
-        };
-        let got = gpu.download_bf16(&dout);
-        for h in 0..hq {
-            let row = |src: &[f32], new: &[f32], t: usize, c: usize| {
-                if t == pos {
-                    new[c] as f64
-                } else {
-                    src[t * hd + c] as f64
-                }
+        // head_dim 1600 needs two launches to keep the partial rows within 48 KiB of local memory.
+        for hd in [64usize, 1600] {
+            let (hq, hkv, maxl, pos) = (4usize, 1usize, 30usize, 12usize);
+            let (kcb, kcv) = bf16_vec(maxl * hkv * hd, 76, 2.0);
+            let (vcb, vcv) = bf16_vec(maxl * hkv * hd, 77, 1.0);
+            let (qb, qv) = bf16_vec(hq * hd, 78, 2.0);
+            let (knb, knv) = bf16_vec(hkv * hd, 79, 2.0);
+            let (vnb, vnv) = bf16_vec(hkv * hd, 80, 1.0);
+            let (dkc, dvc) = (gpu.upload(&kcb), gpu.upload(&vcb));
+            let (dq, dkn, dvn) = (gpu.upload(&qb), gpu.upload(&knb), gpu.upload(&vnb));
+            let dpos = gpu.upload(&[pos as i32]);
+            let dout = gpu.alloc::<u16>(hq * hd);
+            unsafe {
+                dk_gqa_decode_fallback_bf16(
+                    dq.ptr(),
+                    dkc.ptr_mut(),
+                    dvc.ptr_mut(),
+                    dkn.ptr(),
+                    dvn.ptr(),
+                    dpos.ptr().cast(),
+                    dout.ptr_mut(),
+                    maxl as i32,
+                    hq as i32,
+                    hkv as i32,
+                    hd as i32,
+                    s,
+                )
             };
-            let want = decode_ref(
-                &qv[h * hd..][..hd],
-                pos + 1,
-                |t, c| row(&kcv, &knv, t, c),
-                |t, c| row(&vcv, &vnv, t, c),
-                hd,
-            );
-            for c in 0..hd {
-                close(
-                    got[h * hd + c] as f64,
-                    want[c],
-                    1.0 / 128.0,
-                    2e-3,
-                    "gqa_decode_fallback",
+            let got = gpu.download_bf16(&dout);
+            for h in 0..hq {
+                let row = |src: &[f32], new: &[f32], t: usize, c: usize| {
+                    if t == pos {
+                        new[c] as f64
+                    } else {
+                        src[t * hd + c] as f64
+                    }
+                };
+                let want = decode_ref(
+                    &qv[h * hd..][..hd],
+                    pos + 1,
+                    |t, c| row(&kcv, &knv, t, c),
+                    |t, c| row(&vcv, &vnv, t, c),
+                    hd,
                 );
+                for c in 0..hd {
+                    close(
+                        got[h * hd + c] as f64,
+                        want[c],
+                        1.0 / 128.0,
+                        2e-3,
+                        "gqa_decode_fallback",
+                    );
+                }
             }
+            assert_eq!(&gpu.download(&dvc)[pos * hd..(pos + 1) * hd], &vnb[..]);
         }
-        assert_eq!(&gpu.download(&dvc)[pos * hd..(pos + 1) * hd], &vnb[..]);
 
         // Prefill KV-cache write from strided rows.
         let (seq, width, stride, start, maxl) = (5usize, 48usize, 100usize, 3usize, 10usize);

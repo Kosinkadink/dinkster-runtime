@@ -479,18 +479,19 @@ __kernel void fa_portable_rows(const __global ushort* q, long q_sb, long q_ss, l
 // the dk_fa2_splitkv_decode contract). One 128-item group per (query head, batch). The new K / V
 // row, when given, is written into the cache at the position by the first query head of its KV
 // group and read from k_new / v_new directly for that position, so no group depends on another
-// group's write. `dot_dim` caps the dimensions used (128 in the fallback), `clamp_pos` clamps the
+// group's write. The launch computes output dimensions [d0, d0 + dn); each sub-group keeps its
+// partial row of them in `s_o` (8 x dn floats, sized at launch), and the launcher splits wide heads
+// into several launches so `s_o` stays within 48 KiB of shared local memory. `clamp_pos` clamps the
 // position into the cache, and `round_p` rounds probabilities to the element type before P * V.
 __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(128, 1, 1)))
 __kernel void decode_attn_any(const __global ushort* q, __global ushort* k_cache, __global ushort* v_cache,
                               long kv_sb, long kv_ss, long kv_sh, const __global ushort* k_new,
                               const __global ushort* v_new, long kn_sb, long kn_sh,
                               const __global int* cache_pos, __global ushort* out, int max_kv_len,
-                              int hq, int hkv, int head_dim, int dot_dim, int clamp_pos, int round_p,
-                              int code) {
+                              int hq, int hkv, int head_dim, int clamp_pos, int round_p, int code,
+                              int d0, int dn, __local float* s_o) {
     __local float s_m[8];
     __local float s_l[8];
-    __local float s_o[8 * 128];
     const int hqi = get_group_id(0);
     const long bi = get_group_id(1);
     const int lane = get_sub_group_local_id();
@@ -506,7 +507,7 @@ __kernel void decode_attn_any(const __global ushort* q, __global ushort* k_cache
     const __global ushort* vn = has_new ? v_new + bi * kn_sb + (long)hk * kn_sh : 0;
     __global ushort* kc = k_cache + bi * kv_sb + (long)hk * kv_sh;
     __global ushort* vc = v_cache + bi * kv_sb + (long)hk * kv_sh;
-    if (write_new && hqi % ngroups == 0) {
+    if (write_new && d0 == 0 && hqi % ngroups == 0) {
         for (int d = get_local_id(0); d < head_dim; d += 128) {
             kc[(long)pos * kv_ss + d] = kn[d];
             vc[(long)pos * kv_ss + d] = vn[d];
@@ -517,50 +518,30 @@ __kernel void decode_attn_any(const __global ushort* q, __global ushort* k_cache
 
     const float scale = rsqrt((float)head_dim);
     const __global ushort* qh = q + (bi * hq + hqi) * (long)head_dim;
-    float qv[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int d = i * 16 + lane;
-        qv[i] = d < dot_dim ? ld(qh, d, code) : 0.0f;
-    }
+    __local float* o_w = s_o + sg * dn;
+    for (int d = lane; d < dn; d += 16) o_w[d] = 0.0f;
 
     float m_i = -1e30f;
     float l_i = 0.0f;
-    float acc[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
     for (int t = sg; t < seq_len; t += 8) {
         const bool fresh = has_new && t == pos;
         const __global ushort* kt = fresh ? kn : kc + (long)t * kv_ss;
         const __global ushort* vt = fresh ? vn : vc + (long)t * kv_ss;
         float dot = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int d = i * 16 + lane;
-            if (d < dot_dim) dot += qv[i] * ld(kt, d, code);
-        }
+        for (int d = lane; d < head_dim; d += 16) dot += ld(qh, d, code) * ld(kt, d, code);
         dot = sub_group_reduce_add(dot) * scale;
         const float m_new = fmax(m_i, dot);
         const float alpha = m_i <= -1e29f ? 0.0f : exp(m_i - m_new);
         const float pr = exp(dot - m_new);
         l_i = l_i * alpha + pr;
         const float pv = round_p ? round_to(pr, code) : pr;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int d = i * 16 + lane;
-            if (d < dot_dim) acc[i] = acc[i] * alpha + pv * ld(vt, d, code);
-        }
+        for (int d = lane; d < dn; d += 16) o_w[d] = o_w[d] * alpha + pv * ld(vt, d0 + d, code);
         m_i = m_new;
     }
 
     if (lane == 0) {
         s_m[sg] = m_i;
         s_l[sg] = l_i;
-    }
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int d = i * 16 + lane;
-        if (d < dot_dim) s_o[sg * 128 + d] = acc[i];
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     float m_g = s_m[0];
@@ -573,10 +554,10 @@ __kernel void decode_attn_any(const __global ushort* q, __global ushort* k_cache
     }
     const float inv_l = l_g > 0.0f ? 1.0f / l_g : 0.0f;
     __global ushort* oh = out + (bi * hq + hqi) * (long)head_dim;
-    for (int d = get_local_id(0); d < dot_dim; d += 128) {
+    for (int d = get_local_id(0); d < dn; d += 128) {
         float val = 0.0f;
-        for (int w = 0; w < 8; ++w) val += s_o[w * 128 + d] * wt[w];
-        oh[d] = code == DK_BF16 ? f32_to_bf16(val * inv_l) : f32_to_f16(val * inv_l);
+        for (int w = 0; w < 8; ++w) val += s_o[w * dn + d] * wt[w];
+        oh[d0 + d] = code == DK_BF16 ? f32_to_bf16(val * inv_l) : f32_to_f16(val * inv_l);
     }
 }
 

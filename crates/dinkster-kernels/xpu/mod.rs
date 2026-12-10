@@ -11,6 +11,7 @@ pub(crate) use dinkster_hal::xpu::ze;
 pub mod attention;
 pub mod basic;
 pub mod control_window;
+pub mod conv_layout;
 pub mod elementwise;
 pub mod norm_rope;
 pub mod quant;
@@ -152,7 +153,7 @@ unsafe fn xpu_dequant_gguf(
 pub static XPU_KERNEL_DISPATCH: KernelDispatch = KernelDispatch {
     backend_name: "xpu",
     tiers: KernelTierSupport {
-        tier1_functional_complete: false,
+        tier1_functional_complete: true,
         tier2_native_lowbit_matrix: false,
         tier3_block_sparse_spark: false,
     },
