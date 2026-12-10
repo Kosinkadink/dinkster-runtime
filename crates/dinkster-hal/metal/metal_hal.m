@@ -78,6 +78,13 @@ static int dk_apple_family(id<MTLDevice> dev) {
     return best;
 }
 
+// Apple9+ (M3, M4) multiply `bfloat` simdgroup matrices natively; M1/M2 stage BF16 as FP32 or
+// FP16 instead. The kernel libraries' DK_NATIVE_BF16, `supportsNativeBfloatMatrix` (which picks
+// launch shapes for kernels compiled under it) and the MPS BF16 GEMM all follow this one test.
+static BOOL dk_native_bf16(id<MTLDevice> dev) {
+    return dk_apple_family(dev) >= 9;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Allocation registry: sorted by base address, guarded by one lock.
 // ---------------------------------------------------------------------------------------------
@@ -348,8 +355,7 @@ static id<MTLComputePipelineState> dk_pipeline(id<MTLDevice> dev, const char* fu
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         opts.fastMathEnabled = source == DK_MSL_HAL;
 #pragma clang diagnostic pop
-        // Apple9+ (M3, M4) multiply `bfloat` natively; M1/M2 stage BF16 as FP32 instead.
-        opts.preprocessorMacros = @{@"DK_NATIVE_BF16" : @(dk_apple_family(dev) >= 9 ? 1 : 0)};
+        opts.preprocessorMacros = @{@"DK_NATIVE_BF16" : @(dk_native_bf16(dev) ? 1 : 0)};
         lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:source] options:opts error:&err];
         if (lib == nil) {
             fprintf(stderr, "[dinkster-hal] Metal library compile failed: %s\n",
@@ -718,7 +724,7 @@ static void dk_drain_all_streams(void) {
 }
 
 - (BOOL)supportsNativeBfloatMatrix {
-    return dk_apple_family(_device) >= 9;
+    return dk_native_bf16(_device);
 }
 
 - (int)dispatch:(id<MTLComputePipelineState>)pso
@@ -1862,7 +1868,7 @@ static int dk_gemm_mps(DkMtlStream* s, int dtype_code, const void* A, const void
     MPSDataType type;
     if (dtype_code == 1) {
         type = MPSDataTypeFloat16;
-    } else if (dtype_code == 2 && dk_apple_family(s->_device) >= 9) {
+    } else if (dtype_code == 2 && dk_native_bf16(s->_device)) {
         type = MPSDataTypeBFloat16;
     } else {
         return 1;
