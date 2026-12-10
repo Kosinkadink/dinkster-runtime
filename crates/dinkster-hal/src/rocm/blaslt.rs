@@ -1,9 +1,10 @@
 //! Dense GEMM through hipBLASLt, loaded at run time like the HIP runtime.
 //!
-//! Matches the cuBLASLt contract of `cuda/hal.cu`: row-major `C[M, N] = alpha * A[M, K] @ B[N, K]^T
-//! + beta * C (+ bias[N])`, computed as the column-major product `C^T = B @ A^T`. Plans (descriptor,
-//! layouts and the first heuristic algorithm) are cached per context and shape, so steady-state
-//! calls only enqueue the matmul and stay graph-capturable.
+//! Matches the cuBLASLt contract of `cuda/hal.cu`: row-major
+//! `C[M, N] = alpha * A[M, K] @ B[N, K]^T + beta * C (+ bias[N])`, computed as the column-major
+//! product `C^T = B @ A^T`. Plans (descriptor, layouts and the first heuristic algorithm) are
+//! cached per context and shape, so steady-state calls only enqueue the matmul and stay
+//! graph-capturable.
 
 use super::hip::{self, sys, HipStream};
 use std::collections::HashMap;
@@ -167,6 +168,7 @@ impl Gemm {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn build_plan(&self, api: &LtApi, m: i64, n: i64, k: i64, dtype_code: i32, has_bias: bool, ws_bytes: usize) -> Option<Plan> {
         let (ab, c_ty, compute, scale) = types(dtype_code)?;
         let mut desc = std::ptr::null_mut();
