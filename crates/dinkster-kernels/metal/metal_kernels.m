@@ -12,8 +12,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "dk_metal.h"
+#include "dk_kernels_launch.h"
 #include "dk_kernels_msl.h"
+#include "dk_metal.h"
 
 static id<DkMtlStream> dk_k_stream(void* stream) {
     if (stream != NULL) {
@@ -24,15 +25,15 @@ static id<DkMtlStream> dk_k_stream(void* stream) {
 }
 
 // A launch that cannot be encoded (no device, a pointer outside every Metal allocation, a
-// pipeline that does not compile) is a programming error with no status to return through the
-// C ABI, so it stops the process instead of leaving outputs unwritten.
-static void dk_k_fail(const char* fn, int rc) {
+// pipeline that does not compile) is a programming error, so it stops the process instead of
+// leaving outputs unwritten.
+void dk_k_fail(const char* fn, int rc) {
     fprintf(stderr, "dinkster-kernels: Metal launch of %s failed (%d)\n", fn, rc);
     abort();
 }
 
-static void dk_k_launch(const char* fn, void* stream, const void* const* ptrs, int count, const void* params,
-                        size_t length, MTLSize groups, MTLSize threads, NSUInteger tgmem) {
+void dk_k_launch(const char* fn, void* stream, const void* const* ptrs, int count, const void* params,
+                 size_t length, MTLSize groups, MTLSize threads, NSUInteger tgmem) {
     @autoreleasepool {
         id<DkMtlStream> s = dk_k_stream(stream);
         if (s == nil) {
@@ -56,9 +57,8 @@ static void dk_k_launch(const char* fn, void* stream, const void* const* ptrs, i
     }
 }
 
-// Grid-stride launch over `n` items in 256-thread groups (at most 4096 groups).
-static void dk_k_linear(const char* fn, void* stream, const void* const* ptrs, int count, const void* params,
-                        size_t length, uint64_t n) {
+void dk_k_linear(const char* fn, void* stream, const void* const* ptrs, int count, const void* params,
+                 size_t length, uint64_t n) {
     if (n == 0) {
         return;
     }
@@ -128,7 +128,7 @@ void dk_prewarm_sage3_nvfp4(void) {}
 // Elementwise
 // ---------------------------------------------------------------------------------------------
 
-static void dk_k_unary(const char* fn, const void* src, void* dst, int64_t n, void* stream) {
+void dk_k_unary(const char* fn, const void* src, void* dst, int64_t n, void* stream) {
     if (n <= 0) {
         return;
     }
@@ -316,7 +316,11 @@ static void dk_k_dequant(DkWeightLayout w, const void* weight, const void* scale
     }
     DkDequantParams p = {w, row_offset, (uint64_t)row_count * (uint64_t)w.k, (uint32_t)dtype_code};
     const void* ptrs[3] = {weight, scale, out};
-    dk_k_linear("dk_dequant_tile", stream, ptrs, 3, &p, sizeof(p), p.total);
+    if (w.k % 32 == 0) {
+        dk_k_linear("dk_dequant_tile_chunks", stream, ptrs, 3, &p, sizeof(p), p.total / 32);
+    } else {
+        dk_k_linear("dk_dequant_tile", stream, ptrs, 3, &p, sizeof(p), p.total);
+    }
 }
 
 void dk_fp8_dequant_tile(const uint8_t* w_fp8, const float* w_scales, int w_scale_is_scalar, void* out_tile,
@@ -353,6 +357,7 @@ typedef struct {
     int32_t has_bias;
     int32_t has_residual;
     float rms_eps;
+    int32_t vec;
 } DkGemvParams;
 
 // Largest K whose BF16 activation the group stages in threadgroup memory (32 KiB on every Apple GPU).
@@ -365,7 +370,10 @@ static void dk_k_gemv(DkWeightLayout w, const void* x, const void* rms_w, float 
         return;
     }
     const int staged = w.k <= DK_GEMV_STAGE_MAX_K;
-    DkGemvParams p = {w, n, act_mode, staged, rms_w != NULL, bias != NULL, residual != NULL, rms_eps};
+    // Device pointers are buffer contents addresses, so host alignment is device alignment.
+    const int64_t vec_elems = w.format == DK_W_BF16 ? 8 : 16;
+    const int vec = staged && w.format != DK_W_GGUF && w.k % vec_elems == 0 && ((uintptr_t)weight & 15) == 0;
+    DkGemvParams p = {w, n, act_mode, staged, rms_w != NULL, bias != NULL, residual != NULL, rms_eps, vec};
     const void* ptrs[7] = {x, rms_w, weight, scale, bias, residual, out};
     dk_k_launch("dk_gemv_fused_bf16", stream, ptrs, 7, &p, sizeof(p), MTLSizeMake((NSUInteger)((n + 7) / 8), 1, 1),
                 MTLSizeMake(256, 1, 1), staged ? (NSUInteger)w.k * 2 : 16);
@@ -505,74 +513,4 @@ void dk_fp8_quant_act(const void* x, int dtype_code, int act_mode, const void* r
     dk_k_launch("dk_fp8_scale_step", stream, scale_ptr, 1, &init, sizeof(init), one, one, 0);
     const void* quant_ptrs[3] = {act_cache_scratch, d_scale_out, q_fp8_out};
     dk_k_linear("dk_fp8_quant_cached", stream, quant_ptrs, 3, &p, sizeof(p), (uint64_t)(m * k));
-}
-
-// ---------------------------------------------------------------------------------------------
-// LLM decode and the W4A8 ConvRot GEMV (`decode.metal`)
-// ---------------------------------------------------------------------------------------------
-
-typedef struct {
-    int32_t h_q;
-    int32_t head_dim;
-    int32_t max_seq_len;
-    int32_t add_one;
-    int32_t has_q_norm;
-    int32_t has_k_norm;
-    float eps;
-} DkAttnQkDecodeParams;
-
-void dk_qk_rms_rope_decode_bf16(void* q_ptr, void* k_ptr, const void* q_norm_w, const void* k_norm_w,
-                                const float* cos_table, const float* sin_table, const int32_t* cache_pos_dev, int h_q,
-                                int h_k, int head_dim, int max_seq_len, float eps, int add_one, void* stream) {
-    if (h_q + h_k <= 0) {
-        return;
-    }
-    DkAttnQkDecodeParams p = {h_q, head_dim, max_seq_len, add_one, q_norm_w != NULL, k_norm_w != NULL, eps};
-    const void* ptrs[7] = {q_ptr, k_ptr, q_norm_w, k_norm_w, cos_table, sin_table, cache_pos_dev};
-    dk_k_launch("dk_qk_rms_rope_decode_bf16", stream, ptrs, 7, &p, sizeof(p), MTLSizeMake((NSUInteger)(h_q + h_k), 1, 1),
-                MTLSizeMake(32, 1, 1), 0);
-}
-
-typedef struct {
-    int32_t max_kv_len;
-    int32_t hq;
-    int32_t hkv;
-    int32_t head_dim;
-    int32_t has_k_new;
-    int32_t has_v_new;
-} DkAttnGqaParams;
-
-void dk_gqa_decode_fallback_bf16(const void* q, void* k_cache, void* v_cache, const void* k_new, const void* v_new,
-                                 const int32_t* cache_pos_dev, void* out, int max_kv_len, int hq, int hkv,
-                                 int head_dim, void* stream) {
-    if (hq <= 0) {
-        return;
-    }
-    DkAttnGqaParams p = {max_kv_len, hq, hkv, head_dim, k_new != NULL, v_new != NULL};
-    const void* ptrs[7] = {q, k_cache, v_cache, k_new, v_new, cache_pos_dev, out};
-    dk_k_launch("dk_gqa_decode_fallback_bf16", stream, ptrs, 7, &p, sizeof(p), MTLSizeMake((NSUInteger)hq, 1, 1),
-                MTLSizeMake(128, 1, 1), 0);
-}
-
-typedef struct {
-    int32_t n;
-    int32_t k;
-    int32_t group_size;
-    int32_t has_bias;
-    int32_t has_residual;
-} LowbitW4a8GemvParams;
-
-// A non-positive group size has no CUDA meaning (it divides by it); it launches nothing.
-void dk_w4a8_gemv_i8act_bf16(const int8_t* q_act_i8, const float* d_row_scale, const uint8_t* w_q4,
-                             const uint8_t* s_rel_e4m3, const float* s_channel, const float* codebook16,
-                             const void* bias_bf16, const void* residual_bf16, void* out_bf16, int n, int k,
-                             int group_size, void* stream) {
-    if (n <= 0 || k <= 0 || group_size <= 0) {
-        return;
-    }
-    LowbitW4a8GemvParams p = {n, k, group_size, bias_bf16 != NULL, residual_bf16 != NULL};
-    const void* ptrs[9] = {q_act_i8, d_row_scale, w_q4, s_rel_e4m3, s_channel, codebook16,
-                           bias_bf16, residual_bf16, out_bf16};
-    dk_k_launch("dk_w4a8_gemv_i8act_bf16", stream, ptrs, 9, &p, sizeof(p),
-                MTLSizeMake((NSUInteger)((n + 7) / 8), 1, 1), MTLSizeMake(256, 1, 1), 0);
 }

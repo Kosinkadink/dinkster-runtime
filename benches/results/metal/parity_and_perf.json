@@ -1,0 +1,402 @@
+{
+ "backend": "metal",
+ "device": "Apple M4 Max (Mac16,5), Apple9 GPU family, 128 GB unified memory, macOS 27.2.1",
+ "cuda_reference_device": "NVIDIA RTX PRO 6000 Blackwell 96 GB, driver 595.99.02, nvcc 12.9",
+ "dinkster_runtime_commit": "bb7ab0c533917d61f9eaca90317aa8213d3e5679 for Metal; the CUDA build is 1b3503e, which differs only in Metal kernels and benches/metal. Metal outputs at c70d82a and bb7ab0c are bit-identical (max_abs_diff 0 on all five 4-step latents)",
+ "comfyui_reference": "Comfy-Org/ComfyUI 40a0d32dbfa7ff33b681854dd58e11591a93f401 on CPU with the model, text encoders and VAE in FP32",
+ "method": "Each family's ComfyUI run is captured once (start latent, first-step conditioning, sigmas and every step's denoised latent). benches/metal/e2e_replay.py sends that exact input to dinkster-cli serve as one diffusion_sample request on each backend, so Metal, CUDA and ComfyUI see identical inputs. first_step_model_output scores one model evaluation (predicted noise or velocity, with --first-step); four_step_final_latent scores the whole 4-step Euler trajectory.",
+ "diffusion": {
+  "sd15": {
+   "model": "SD1.5 (v1-5-pruned-emaonly fp16 checkpoint, BF16 compute)",
+   "reference": {
+    "steps": 4,
+    "sampler": "euler",
+    "scheduler": "normal",
+    "cfg": 7.0,
+    "guidance": null,
+    "width": 512,
+    "height": 512,
+    "frames": null,
+    "seed": 42
+   },
+   "first_step_model_output": {
+    "metal_vs_cuda": {
+     "cosine_sim": 0.9997049,
+     "sqnr_db": 32.2889027,
+     "max_abs_diff": 0.2031252,
+     "mean_abs_diff": 0.012854,
+     "finite": true
+    },
+    "metal_vs_comfyui_fp32": {
+     "cosine_sim": 0.9998574,
+     "sqnr_db": 35.4495954,
+     "max_abs_diff": 0.1089561,
+     "mean_abs_diff": 0.0119313,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9997888,
+     "sqnr_db": 33.7431671,
+     "max_abs_diff": 0.167542,
+     "mean_abs_diff": 0.0143163,
+     "finite": true
+    }
+   },
+   "four_step_final_latent": {
+    "metal_vs_cuda": {
+     "cosine_sim": 0.9682065,
+     "sqnr_db": 12.0107743,
+     "max_abs_diff": 4.2912775,
+     "mean_abs_diff": 0.1020114,
+     "finite": true
+    },
+    "metal_vs_comfyui_fp32": {
+     "cosine_sim": 0.983661,
+     "sqnr_db": 14.7919248,
+     "max_abs_diff": 3.0161085,
+     "mean_abs_diff": 0.0708463,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9856826,
+     "sqnr_db": 15.4375568,
+     "max_abs_diff": 1.7652394,
+     "mean_abs_diff": 0.0788365,
+     "finite": true
+    }
+   },
+   "exec_ms_4step_including_load": {
+    "metal": 1399.7,
+    "cuda": 1119.8
+   }
+  },
+  "sdxl": {
+   "model": "SDXL base 1.0",
+   "reference": {
+    "steps": 4,
+    "sampler": "euler",
+    "scheduler": "normal",
+    "cfg": 7.0,
+    "guidance": null,
+    "width": 1024,
+    "height": 1024,
+    "frames": null,
+    "seed": 42
+   },
+   "first_step_model_output": {
+    "metal_vs_cuda": {
+     "cosine_sim": 0.9998026,
+     "sqnr_db": 34.0356204,
+     "max_abs_diff": 0.21875,
+     "mean_abs_diff": 0.0091669,
+     "finite": true
+    },
+    "metal_vs_comfyui_fp32": {
+     "cosine_sim": 0.9998588,
+     "sqnr_db": 35.4839024,
+     "max_abs_diff": 0.1653951,
+     "mean_abs_diff": 0.0116983,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9998244,
+     "sqnr_db": 34.5382059,
+     "max_abs_diff": 0.1790415,
+     "mean_abs_diff": 0.0129563,
+     "finite": true
+    }
+   },
+   "four_step_final_latent": {
+    "metal_vs_cuda": {
+     "cosine_sim": 0.9881348,
+     "sqnr_db": 16.2033215,
+     "max_abs_diff": 2.3323129,
+     "mean_abs_diff": 0.0585171,
+     "finite": true
+    },
+    "metal_vs_comfyui_fp32": {
+     "cosine_sim": 0.9971565,
+     "sqnr_db": 22.4379643,
+     "max_abs_diff": 0.8043095,
+     "mean_abs_diff": 0.0345445,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9884132,
+     "sqnr_db": 16.351411,
+     "max_abs_diff": 2.4016706,
+     "mean_abs_diff": 0.0550819,
+     "finite": true
+    }
+   },
+   "exec_ms_4step_including_load": {
+    "metal": 6702.3,
+    "cuda": 2161.6
+   }
+  },
+  "zimage": {
+   "model": "Z-Image-Turbo BF16 (NextDiT)",
+   "reference": {
+    "steps": 4,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "cfg": 1.0,
+    "guidance": null,
+    "width": 512,
+    "height": 512,
+    "frames": null,
+    "seed": 42
+   },
+   "first_step_model_output": {
+    "metal_vs_cuda": {
+     "cosine_sim": 0.9998684,
+     "sqnr_db": 35.7971186,
+     "max_abs_diff": 0.2578126,
+     "mean_abs_diff": 0.0141904,
+     "finite": true
+    },
+    "metal_vs_comfyui_fp32": {
+     "cosine_sim": 0.9998266,
+     "sqnr_db": 34.5909574,
+     "max_abs_diff": 0.32392,
+     "mean_abs_diff": 0.0171947,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9998386,
+     "sqnr_db": 34.8964331,
+     "max_abs_diff": 0.2314121,
+     "mean_abs_diff": 0.0175244,
+     "finite": true
+    }
+   },
+   "four_step_final_latent": {
+    "metal_vs_cuda": {
+     "cosine_sim": 0.9888334,
+     "sqnr_db": 16.5319971,
+     "max_abs_diff": 1.6437499,
+     "mean_abs_diff": 0.0667884,
+     "finite": true
+    },
+    "metal_vs_comfyui_fp32": {
+     "cosine_sim": 0.9958942,
+     "sqnr_db": 20.8280173,
+     "max_abs_diff": 1.8624482,
+     "mean_abs_diff": 0.0428824,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9927817,
+     "sqnr_db": 18.4160981,
+     "max_abs_diff": 1.7614544,
+     "mean_abs_diff": 0.054212,
+     "finite": true
+    }
+   },
+   "exec_ms_4step_including_load": {
+    "metal": 5080.0,
+    "cuda": 1528.3
+   }
+  },
+  "flux": {
+   "model": "Flux.1-dev FP8",
+   "reference": {
+    "steps": 4,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "cfg": 1.0,
+    "guidance": 3.5,
+    "width": 512,
+    "height": 512,
+    "frames": null,
+    "seed": 42
+   },
+   "first_step_model_output": {
+    "metal_vs_cuda": {
+     "cosine_sim": 0.9997426,
+     "sqnr_db": 32.883058,
+     "max_abs_diff": 0.1874998,
+     "mean_abs_diff": 0.0276983,
+     "finite": true
+    },
+    "metal_vs_comfyui_fp32": {
+     "cosine_sim": 0.999549,
+     "sqnr_db": 30.4429378,
+     "max_abs_diff": 0.2400224,
+     "mean_abs_diff": 0.0368101,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9995408,
+     "sqnr_db": 30.363502,
+     "max_abs_diff": 0.265583,
+     "mean_abs_diff": 0.0372855,
+     "finite": true
+    }
+   },
+   "four_step_final_latent": {
+    "metal_vs_cuda": {
+     "cosine_sim": 0.9988741,
+     "sqnr_db": 26.4722041,
+     "max_abs_diff": 1.8318605,
+     "mean_abs_diff": 0.0320023,
+     "finite": true
+    },
+    "metal_vs_comfyui_fp32": {
+     "cosine_sim": 0.9986608,
+     "sqnr_db": 25.3329363,
+     "max_abs_diff": 1.2828436,
+     "mean_abs_diff": 0.0404245,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9988209,
+     "sqnr_db": 25.8509093,
+     "max_abs_diff": 0.5733471,
+     "mean_abs_diff": 0.0409043,
+     "finite": true
+    }
+   },
+   "exec_ms_4step_including_load": {
+    "metal": 7448.4,
+    "cuda": 1327.4
+   }
+  },
+  "wan": {
+   "model": "Wan 2.1 T2V 1.3B BF16",
+   "reference": {
+    "steps": 4,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "cfg": 5.0,
+    "guidance": null,
+    "width": 832,
+    "height": 480,
+    "frames": 9,
+    "seed": 42
+   },
+   "first_step_model_output": {
+    "metal_vs_cuda": {
+     "cosine_sim": 0.9995799,
+     "sqnr_db": 30.7229439,
+     "max_abs_diff": 0.3125,
+     "mean_abs_diff": 0.0276136,
+     "finite": true
+    },
+    "metal_vs_comfyui_fp32": {
+     "cosine_sim": 0.9985153,
+     "sqnr_db": 25.2765199,
+     "max_abs_diff": 0.3896382,
+     "mean_abs_diff": 0.0547379,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9985169,
+     "sqnr_db": 25.275732,
+     "max_abs_diff": 0.4287007,
+     "mean_abs_diff": 0.0547312,
+     "finite": true
+    }
+   },
+   "four_step_final_latent": {
+    "metal_vs_cuda": {
+     "cosine_sim": 0.9981695,
+     "sqnr_db": 24.3626565,
+     "max_abs_diff": 0.2121844,
+     "mean_abs_diff": 0.0241374,
+     "finite": true
+    },
+    "metal_vs_comfyui_fp32": {
+     "cosine_sim": 0.9963344,
+     "sqnr_db": 21.3493132,
+     "max_abs_diff": 0.2546064,
+     "mean_abs_diff": 0.034859,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9962836,
+     "sqnr_db": 21.2882512,
+     "max_abs_diff": 0.3095173,
+     "mean_abs_diff": 0.0351206,
+     "finite": true
+    }
+   },
+   "exec_ms_4step_including_load": {
+    "metal": 12718.1,
+    "cuda": 989.9
+   }
+  }
+ },
+ "cuda_run_to_run_4step": {
+  "sd15": "bit-identical over 2 runs",
+  "zimage": "cosine 0.9999156, max_abs 0.3252 between 2 runs"
+ },
+ "comfyui_reduced_precision_vs_its_fp32_4step_cosine": {
+  "sd15_mps_float16": 0.99987,
+  "zimage_mps_bfloat16": 0.98657,
+  "note": "ComfyUI 40a0d32 on MPS at its default dtype against the same run on CPU in FP32"
+ },
+ "qwen3_gguf": {
+  "reference": "transformers greedy decode of the same GGUF dequantized to FP32 on CPU, 32 new tokens",
+  "loading": "dinkster's LLM loader reads Hugging Face tensor names; benches/metal/qwen3_gguf_hf_names.py renames the llama.cpp names, keeps every linear byte-identical and stores the tied embedding as BF16",
+  "Qwen3-4B-Q8_0": {
+   "greedy_tokens_matching_reference": "32/32",
+   "prompt_tokens": 11,
+   "prefill_ms": 166.6,
+   "decode_tok_per_s": 44.9,
+   "decode_gb_per_s": 208.4
+  },
+  "Qwen3-4B-Q4_K_M": {
+   "greedy_tokens_matching_reference": "32/32",
+   "prompt_tokens": 11,
+   "prefill_ms": 192.6,
+   "decode_tok_per_s": 66.2,
+   "decode_gb_per_s": 195.2
+  }
+ },
+ "single_op_parity": {
+  "crate": "benches/metal",
+  "tests": 59,
+  "command": "RUSTFLAGS='-D warnings' cargo test --manifest-path benches/metal/Cargo.toml",
+  "coverage": "every ported Tier 1 entry point against an FP32 host reference written from its CUDA kernel; the suite also passes with the M1/M2 path (no native bfloat) forced"
+ },
+ "kernel_perf": {
+  "gemm_tflops": {
+   "bf16_4096^3": 12.68,
+   "f16_4096^3": 12.64,
+   "f32_4096^3": 1.38,
+   "bf16_256x3072x3072": 9.47
+  },
+  "gemv_4096x4096_us": {
+   "bf16": 61.8,
+   "fp8": 41.0,
+   "q4_k": 50.1,
+   "q6_k": 41.9,
+   "q8_0": 81.1,
+   "iq4_xs": 98.6
+  },
+  "flash_attn_bf16_ms": {
+   "wan_s4680_h12_d128": 13.09,
+   "flux_s4608_h24_d128": 25.28,
+   "sdxl_s4096_h10_d64": 3.93,
+   "sd15_s4096_h8_d40": 3.17
+  },
+  "flash_attn_bf16_tflops": {
+   "wan_s4680_h12_d128": 10.28,
+   "flux_s4608_h24_d128": 10.32,
+   "sdxl_s4096_h10_d64": 10.93,
+   "sd15_s4096_h8_d40": 6.78
+  },
+  "commands": [
+   "cargo test --release --manifest-path benches/metal/Cargo.toml --test gemm_throughput -- --ignored --nocapture",
+   "cargo test --release --manifest-path benches/metal/Cargo.toml --test gemv_throughput -- --ignored --nocapture",
+   "cargo test --release --manifest-path benches/metal/Cargo.toml --test attn_throughput -- --ignored --nocapture"
+  ]
+ },
+ "reproduce": [
+  "ComfyUI reference: python comfy_ref.py --family <sd15|sdxl|zimage|flux|wan> --device cpu --precision fp32 (seed 42, 4 steps, euler) writes ref.safetensors and ref_meta.json",
+  "4-step: python benches/metal/e2e_replay.py --ref-dir <ref dir> [--compare-to <other backend dk_*.safetensors>]",
+  "single evaluation: add --first-step",
+  "Qwen3: python benches/metal/qwen3_gguf_hf_names.py <in.gguf> <out.gguf>; dinkster-cli bench-llm --ckpt-path <out.gguf> --prompt-ids-json <prompt_ids.json> --max-new-tokens 32"
+ ]
+}

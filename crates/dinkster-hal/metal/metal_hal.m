@@ -346,6 +346,8 @@ static id<MTLComputePipelineState> dk_pipeline(id<MTLDevice> dev, const char* fu
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         opts.fastMathEnabled = NO;
 #pragma clang diagnostic pop
+        // Apple9+ (M3, M4) multiply `bfloat` natively; M1/M2 stage BF16 as FP32 instead.
+        opts.preprocessorMacros = @{@"DK_NATIVE_BF16" : @(dk_apple_family(dev) >= 9 ? 1 : 0)};
         lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:source] options:opts error:&err];
         if (lib == nil) {
             fprintf(stderr, "[dinkster-hal] Metal library compile failed: %s\n",
@@ -357,7 +359,12 @@ static id<MTLComputePipelineState> dk_pipeline(id<MTLDevice> dev, const char* fu
     }
     id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:function]];
     if (fn != nil) {
-        pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+        // The label names the kernel in DK_METAL_PROFILE output.
+        MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
+        desc.computeFunction = fn;
+        desc.label = fn.name;
+        pso = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil
+                                                   error:&err];
     }
     if (pso == nil) {
         fprintf(stderr, "[dinkster-hal] Metal pipeline '%s' unavailable: %s\n", function,
@@ -467,6 +474,58 @@ static void dk_stream_commit_locked(DkMtlStream* s) {
     }
 }
 
+// DK_METAL_PROFILE=1: every dispatch runs in its own command buffer and is waited for, and its GPU
+// time is added to a per-kernel total printed to stderr at exit. This serializes the stream, so
+// use it to find where time goes, not to measure end-to-end speed.
+static os_unfair_lock g_prof_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<NSString*, NSMutableArray<NSNumber*>*>* g_prof;
+
+static void dk_profile_report(void) {
+    os_unfair_lock_lock(&g_prof_lock);
+    NSDictionary* prof = [g_prof copy];
+    os_unfair_lock_unlock(&g_prof_lock);
+    double total = 0.0;
+    for (NSString* k in prof) {
+        total += [prof[k][1] doubleValue];
+    }
+    NSArray* keys = [prof keysSortedByValueUsingComparator:^NSComparisonResult(NSArray* a, NSArray* b) {
+        return [b[1] compare:a[1]];
+    }];
+    fprintf(stderr, "[dinkster-hal] DK_METAL_PROFILE: %.1f ms GPU time in %lu kernels\n", total * 1e3,
+            (unsigned long)keys.count);
+    for (NSString* k in keys) {
+        const double t = [prof[k][1] doubleValue];
+        fprintf(stderr, "  %10.2f ms %5.1f%% %8ld calls  %s\n", t * 1e3, total > 0 ? 100.0 * t / total : 0.0,
+                [prof[k][0] longValue], k.UTF8String);
+    }
+}
+
+static BOOL dk_profiling(void) {
+    static dispatch_once_t once;
+    static BOOL on;
+    dispatch_once(&once, ^{
+        const char* v = getenv("DK_METAL_PROFILE");
+        on = v != NULL && v[0] != '\0' && v[0] != '0';
+        if (on) {
+            g_prof = [NSMutableDictionary dictionary];
+            atexit(dk_profile_report);
+        }
+    });
+    return on;
+}
+
+static void dk_profile_add(NSString* name, double seconds) {
+    os_unfair_lock_lock(&g_prof_lock);
+    NSMutableArray<NSNumber*>* e = g_prof[name];
+    if (e == nil) {
+        e = [NSMutableArray arrayWithObjects:@0L, @0.0, nil];
+        g_prof[name] = e;
+    }
+    e[0] = @([e[0] longValue] + 1);
+    e[1] = @([e[1] doubleValue] + seconds);
+    os_unfair_lock_unlock(&g_prof_lock);
+}
+
 static void dk_stream_encode_locked(DkMtlStream* s, DkMtlOp* op) {
     if (op->_kind == DK_OP_DISPATCH) {
         dk_stream_ensure_cb(s);
@@ -488,7 +547,12 @@ static void dk_stream_encode_locked(DkMtlStream* s, DkMtlOp* op) {
         }
         [enc dispatchThreadgroups:op->_groups threadsPerThreadgroup:op->_threads];
         s->_pending += 1;
-        if (s->_pending >= DK_MTL_COMMIT_EVERY) {
+        if (dk_profiling()) {
+            id<MTLCommandBuffer> cb = s->_cb;
+            dk_stream_commit_locked(s);
+            [cb waitUntilCompleted];
+            dk_profile_add(op->_pso.label ?: @"(unlabeled)", cb.GPUEndTime - cb.GPUStartTime);
+        } else if (s->_pending >= DK_MTL_COMMIT_EVERY) {
             dk_stream_commit_locked(s);
         }
     } else if (op->_kind == DK_OP_SIGNAL) {
@@ -1642,8 +1706,9 @@ static const char* dk_gemm_kernel(int dtype_code) {
         case 3:
             return "dk_gemm_s8_s32";
         case 4:
-        case 6:
             return "dk_gemm_fp8_bf16";
+        case 6:
+            return "dk_gemm_mxfp8_bf16";
         case 5:
             return "dk_gemm_bf16_f32";
         default:

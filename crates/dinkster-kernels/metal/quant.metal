@@ -162,6 +162,58 @@ kernel void dk_dequant_tile(device const uchar* w [[buffer(0)]],
     }
 }
 
+template <uint T>
+inline void gguf_chunk_store(device const uchar* blk, int outer, device uchar* out, ulong base, uint dt) {
+    for (int lane = 0; lane < 32; ++lane) {
+        store_any(out, base + ulong(lane), dt, gguf_value(blk, T, outer * 32 + lane));
+    }
+}
+
+// The same tile for K % 32 == 0, one thread per 32-element chunk: the row split costs one
+// division per chunk instead of two per element, and GGUF chunks decode with the block type
+// fixed at compile time.
+kernel void dk_dequant_tile_chunks(device const uchar* w [[buffer(0)]],
+                                   device const uchar* scale [[buffer(1)]],
+                                   device uchar* out [[buffer(2)]],
+                                   constant DequantParams& p [[buffer(3)]],
+                                   uint gid [[thread_position_in_grid]],
+                                   uint gsz [[threads_per_grid]]) {
+    const ulong kc = ulong(p.w.k) >> 5;
+    const ulong nchunks = p.total >> 5;
+    for (ulong ch = gid; ch < nchunks; ch += gsz) {
+        const ulong r = ch / kc;
+        const uint cc = uint(ch - r * kc);
+        const long row = p.row_offset + long(r);
+        const ulong base = ch << 5;
+        if (p.w.format == DK_W_GGUF) {
+            const uint sh = p.w.blk_elems == 256 ? 3u : 0u;
+            device const uchar* blk = w + (row * (p.w.k / p.w.blk_elems) + long(cc >> sh)) * p.w.blk_bytes;
+            const int outer = int(cc & ((1u << sh) - 1u));
+            switch (p.w.ggml_type) {
+            case 8u: gguf_chunk_store<8u>(blk, outer, out, base, p.out_dtype); break;
+            case 2u: gguf_chunk_store<2u>(blk, outer, out, base, p.out_dtype); break;
+            case 3u: gguf_chunk_store<3u>(blk, outer, out, base, p.out_dtype); break;
+            case 6u: gguf_chunk_store<6u>(blk, outer, out, base, p.out_dtype); break;
+            case 7u: gguf_chunk_store<7u>(blk, outer, out, base, p.out_dtype); break;
+            case 10u: gguf_chunk_store<10u>(blk, outer, out, base, p.out_dtype); break;
+            case 11u: gguf_chunk_store<11u>(blk, outer, out, base, p.out_dtype); break;
+            case 12u: gguf_chunk_store<12u>(blk, outer, out, base, p.out_dtype); break;
+            case 13u: gguf_chunk_store<13u>(blk, outer, out, base, p.out_dtype); break;
+            case 14u: gguf_chunk_store<14u>(blk, outer, out, base, p.out_dtype); break;
+            case 20u: gguf_chunk_store<20u>(blk, outer, out, base, p.out_dtype); break;
+            case 23u: gguf_chunk_store<23u>(blk, outer, out, base, p.out_dtype); break;
+            default: break;
+            }
+        } else {
+            const float rs = p.w.format == DK_W_FP8 ? fp8_row_scale(scale, p.w, row) : 1.0f;
+            for (int lane = 0; lane < 32; ++lane) {
+                const float v = weight_value(w, scale, p.w, row, long(cc) * 32 + lane);
+                store_any(out, base + ulong(lane), p.out_dtype, v * rs);
+            }
+        }
+    }
+}
+
 struct SmoothParams {
     ulong total;
     long k;

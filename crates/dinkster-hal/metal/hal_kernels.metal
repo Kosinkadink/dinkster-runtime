@@ -134,7 +134,14 @@ inline float mx_scale(device const uchar* s, uint row, uint kb, uint col_tiles) 
 
 // ---------------------------------------------------------------------------------------------
 // Dense GEMM: row-major C[M, N] = alpha * scale * (A[M, K] @ B[N, K]^T) + beta * C (+ bias[N]).
-// 64 x 64 output tile per threadgroup, four simdgroups of 32 x 32, K step 32.
+//
+// 64 x 64 output tile per 128-thread group, four simdgroups of 32 x 32 (4 x 4 fragments of
+// 8 x 8), K step 16. Tiles are staged in threadgroup memory in type TS: the input type itself for
+// FP32 and FP16, native `bfloat` for BF16 on Apple9+ (DK_NATIVE_BF16), half for per-tensor FP8,
+// and FP32 for MXFP8, whose block-scaled values the loader computes. M1/M2 lack bfloat simdgroup
+// MMA, so there BF16 stages as half after a per-row power-of-two scale that the epilogue divides
+// back out: exact, and no value exceeds the half range. Fragments accumulate in FP32. Half and bfloat fragments run
+// about 9x faster than FP32 ones on an M4 Max.
 // ---------------------------------------------------------------------------------------------
 
 struct GemmParams {
@@ -152,14 +159,95 @@ struct GemmParams {
 
 constant constexpr uint GEMM_BM = 64;
 constant constexpr uint GEMM_BN = 64;
-constant constexpr uint GEMM_BK = 32;
-constant constexpr uint GEMM_LDS = GEMM_BK + 4;
-constant constexpr uint GEMM_LDC = GEMM_BN + 4;
+constant constexpr uint GEMM_BK = 16;
 constant constexpr uint GEMM_THREADS = 128;
 
-template <typename TA, typename TO>
-kernel void dk_gemm(device const TA* A [[buffer(0)]],
-                    device const TA* B [[buffer(1)]],
+// Staging conversions from the device input type to the threadgroup type.
+inline float stage(float v, float) { return v; }
+inline half stage(half v, half) { return v; }
+inline float stage(ushort v, float) { return to_f(v); }
+inline float stage(uchar v, float) { return to_f(v); }
+// E4M3 shifted into the FP16 bit layout is exact up to a 2^8 exponent bias difference, subnormals
+// included; only the NaN codes 0x7f / 0xff need their own case.
+inline half stage(uchar v, half) {
+    const half h = as_type<half>(ushort((uint(v & 0x80u) << 8) | (uint(v & 0x7fu) << 7))) * half(256.0h);
+    return (v & 0x7fu) == 0x7fu ? half(NAN) : h;
+}
+// Only named by the unscaled branch of a row-scaled instance, which never runs it.
+inline half stage(ushort v, half) { return half(to_f(v)); }
+#if DK_NATIVE_BF16
+inline bfloat stage(ushort v, bfloat) { return as_type<bfloat>(v); }
+#endif
+
+// Power-of-two scale per row of the [rows, K] BF16 matrix X that brings the row's largest
+// magnitude into [2^13, 2^14), so BF16 values convert to half exactly and without overflow
+// (BF16 keeps 8 mantissa bits; half keeps 11). Rows holding Inf or NaN keep scale 1.
+inline void gemm_row_scales(threadgroup float* rs, device const ushort* X, uint rows, uint r0,
+                            constant GemmParams& p, uint tid) {
+    const uint r = tid >> 1;
+    const uint gr = r0 + r;
+    uint mx = 0;
+    if (gr < rows) {
+        // |x| of a BF16 orders like its low 15 bits.
+        for (uint k = tid & 1u; k < p.K; k += 2u) {
+            mx = max(mx, uint(X[ulong(gr) * p.K + k] & 0x7fffu));
+        }
+    }
+    mx = max(mx, simd_shuffle_xor(mx, 1));
+    if ((tid & 1u) == 0u) {
+        const int e = int(mx >> 7);
+        float sc = 1.0f;
+        if (mx != 0u && e < 255) {
+            sc = exp2(float(clamp(13 - (max(e, 1) - 127), -126, 127)));
+        }
+        rs[r] = sc;
+    }
+}
+
+// Copies rows [r0, r0 + 64) x columns [k0, k0 + 16) of the [rows, K] matrix X into the
+// threadgroup tile T (leading dimension LD), zero-filling outside the matrix. Each thread copies
+// 8 consecutive K elements of one row. ROWSCALE multiplies each row by its `rs` scale.
+template <typename TIn, typename TS, uint LD, bool ROWSCALE>
+inline void gemm_load_tile(threadgroup TS* T, device const TIn* X, uint rows, uint r0, uint k0,
+                           constant GemmParams& p, device const uchar* scales,
+                           threadgroup const float* rs, uint tid) {
+    const uint r = tid >> 1;
+    const uint c0 = (tid & 1u) * 8u;
+    const uint gr = r0 + r;
+    const uint gk = k0 + c0;
+    threadgroup TS* dst = T + r * LD + c0;
+    if (gr < rows && gk + 8u <= p.K && p.scale_mode != 2u) {
+        device const TIn* src = X + ulong(gr) * p.K + gk;
+        if (ROWSCALE) {
+            const float sc = rs[r];
+            for (uint i = 0; i < 8u; ++i) {
+                dst[i] = TS(to_f(src[i]) * sc);
+            }
+        } else {
+            for (uint i = 0; i < 8u; ++i) {
+                dst[i] = stage(src[i], TS(0));
+            }
+        }
+        return;
+    }
+    for (uint i = 0; i < 8u; ++i) {
+        float v = 0.0f;
+        if (gr < rows && gk + i < p.K) {
+            v = to_f(X[ulong(gr) * p.K + gk + i]);
+            if (p.scale_mode == 2u) {
+                v *= mx_scale(scales, gr, (gk + i) >> 5, p.scale_col_tiles);
+            }
+            if (ROWSCALE) {
+                v *= rs[r];
+            }
+        }
+        dst[i] = TS(v);
+    }
+}
+
+template <typename TIn, typename TS, typename TO, bool ROWSCALE>
+kernel void dk_gemm(device const TIn* A [[buffer(0)]],
+                    device const TIn* B [[buffer(1)]],
                     device const TO* bias [[buffer(2)]],
                     device TO* C [[buffer(3)]],
                     device const uchar* sa [[buffer(4)]],
@@ -167,16 +255,22 @@ kernel void dk_gemm(device const TA* A [[buffer(0)]],
                     constant GemmParams& p [[buffer(6)]],
                     uint2 tgp [[threadgroup_position_in_grid]],
                     uint tid [[thread_index_in_threadgroup]],
-                    uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float smem[2 * GEMM_BM * GEMM_LDS];
-    threadgroup float* As = smem;
-    threadgroup float* Bs = smem + GEMM_BM * GEMM_LDS;
+                    uint sg [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint LD = GEMM_BK + 16u / sizeof(TS);
+    threadgroup TS As[GEMM_BM * LD];
+    threadgroup TS Bs[GEMM_BN * LD];
+    threadgroup float rsA[ROWSCALE ? GEMM_BM : 1];
+    threadgroup float rsB[ROWSCALE ? GEMM_BN : 1];
 
     const uint m0 = tgp.y * GEMM_BM;
     const uint n0 = tgp.x * GEMM_BN;
-    const uint sm = (sg >> 1) * 32;
-    const uint sn = (sg & 1) * 32;
-    const bool mx = (p.scale_mode == 2);
+    const uint sm = (sg >> 1) * 32u;
+    const uint sn = (sg & 1u) * 32u;
+    // This lane's two elements of every 8 x 8 fragment: row fm, columns fn and fn + 1.
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4u) + ((lane >> 1) & 3u);
+    const uint fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
 
     simdgroup_float8x8 acc[4][4];
     for (uint i = 0; i < 4; ++i) {
@@ -185,41 +279,24 @@ kernel void dk_gemm(device const TA* A [[buffer(0)]],
         }
     }
 
+    if (ROWSCALE) {
+        gemm_row_scales(rsA, (device const ushort*)A, p.M, m0, p, tid);
+        gemm_row_scales(rsB, (device const ushort*)B, p.N, n0, p, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
     for (uint k0 = 0; k0 < p.K; k0 += GEMM_BK) {
-        for (uint idx = tid; idx < GEMM_BM * GEMM_BK; idx += GEMM_THREADS) {
-            const uint r = idx / GEMM_BK;
-            const uint c = idx - r * GEMM_BK;
-            const uint gk = k0 + c;
-            const uint gm = m0 + r;
-            const uint gn = n0 + r;
-            float av = 0.0f;
-            float bv = 0.0f;
-            if (gk < p.K) {
-                if (gm < p.M) {
-                    av = to_f(A[ulong(gm) * p.K + gk]);
-                    if (mx) {
-                        av *= mx_scale(sa, gm, gk >> 5, p.scale_col_tiles);
-                    }
-                }
-                if (gn < p.N) {
-                    bv = to_f(B[ulong(gn) * p.K + gk]);
-                    if (mx) {
-                        bv *= mx_scale(sb, gn, gk >> 5, p.scale_col_tiles);
-                    }
-                }
-            }
-            As[r * GEMM_LDS + c] = av;
-            Bs[r * GEMM_LDS + c] = bv;
-        }
+        gemm_load_tile<TIn, TS, LD, ROWSCALE>(As, A, p.M, m0, k0, p, sa, rsA, tid);
+        gemm_load_tile<TIn, TS, LD, ROWSCALE>(Bs, B, p.N, n0, k0, p, sb, rsB, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint kk = 0; kk < GEMM_BK; kk += 8) {
-            simdgroup_float8x8 a[4];
-            simdgroup_float8x8 b[4];
+            simdgroup_matrix<TS, 8, 8> a[4];
+            simdgroup_matrix<TS, 8, 8> b[4];
             for (uint i = 0; i < 4; ++i) {
-                simdgroup_load(a[i], As + (sm + i * 8) * GEMM_LDS + kk, GEMM_LDS);
+                simdgroup_load(a[i], As + (sm + i * 8u) * LD + kk, LD);
             }
             for (uint j = 0; j < 4; ++j) {
-                simdgroup_load(b[j], Bs + (sn + j * 8) * GEMM_LDS + kk, GEMM_LDS, ulong2(0, 0), true);
+                simdgroup_load(b[j], Bs + (sn + j * 8u) * LD + kk, LD, ulong2(0, 0), true);
             }
             for (uint i = 0; i < 4; ++i) {
                 for (uint j = 0; j < 4; ++j) {
@@ -230,41 +307,44 @@ kernel void dk_gemm(device const TA* A [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    threadgroup float* Cs = smem;
-    for (uint i = 0; i < 4; ++i) {
-        for (uint j = 0; j < 4; ++j) {
-            simdgroup_store(acc[i][j], Cs + (sm + i * 8) * GEMM_LDC + sn + j * 8, GEMM_LDC);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     float scale = p.alpha;
     if (p.scale_mode == 1) {
         scale *= ((device const float*)sa)[0] * ((device const float*)sb)[0];
     }
-    for (uint idx = tid; idx < GEMM_BM * GEMM_BN; idx += GEMM_THREADS) {
-        const uint r = idx / GEMM_BN;
-        const uint c = idx - r * GEMM_BN;
-        const uint gm = m0 + r;
-        const uint gn = n0 + c;
-        if (gm < p.M && gn < p.N) {
-            const ulong o = ulong(gm) * p.N + gn;
-            float v = scale * Cs[r * GEMM_LDC + c];
-            if (p.beta != 0.0f) {
-                v += p.beta * to_f(C[o]);
+    for (uint i = 0; i < 4; ++i) {
+        const uint lm = sm + i * 8u + fm;
+        const uint gm = m0 + lm;
+        if (gm >= p.M) {
+            continue;
+        }
+        for (uint j = 0; j < 4; ++j) {
+            for (uint e = 0; e < 2; ++e) {
+                const uint ln = sn + j * 8u + fn + e;
+                const uint gn = n0 + ln;
+                if (gn >= p.N) {
+                    continue;
+                }
+                const ulong o = ulong(gm) * p.N + gn;
+                float v = scale * acc[i][j].thread_elements()[e];
+                if (ROWSCALE) {
+                    v = v / rsA[lm] / rsB[ln];
+                }
+                if (p.beta != 0.0f) {
+                    v += p.beta * to_f(C[o]);
+                }
+                if (p.has_bias != 0) {
+                    v += to_f(bias[gn]);
+                }
+                C[o] = from_f<TO>(v);
             }
-            if (p.has_bias != 0) {
-                v += to_f(bias[gn]);
-            }
-            C[o] = from_f<TO>(v);
         }
     }
 }
 
-#define DK_GEMM_INSTANCE(NAME, TA, TO)                                                       \
-    template [[host_name(#NAME)]] kernel void dk_gemm<TA, TO>(                              \
-        device const TA* A [[buffer(0)]],                                                   \
-        device const TA* B [[buffer(1)]],                                                   \
+#define DK_GEMM_INSTANCE(NAME, TIN, TS, TO, ROWSCALE)                                        \
+    template [[host_name(#NAME)]] kernel void dk_gemm<TIN, TS, TO, ROWSCALE>(               \
+        device const TIN* A [[buffer(0)]],                                                  \
+        device const TIN* B [[buffer(1)]],                                                  \
         device const TO* bias [[buffer(2)]],                                                \
         device TO* C [[buffer(3)]],                                                         \
         device const uchar* sa [[buffer(4)]],                                               \
@@ -272,13 +352,22 @@ kernel void dk_gemm(device const TA* A [[buffer(0)]],
         constant GemmParams& p [[buffer(6)]],                                               \
         uint2 tgp [[threadgroup_position_in_grid]],                                         \
         uint tid [[thread_index_in_threadgroup]],                                           \
-        uint sg [[simdgroup_index_in_threadgroup]]);
+        uint sg [[simdgroup_index_in_threadgroup]],                                         \
+        uint lane [[thread_index_in_simdgroup]]);
 
-DK_GEMM_INSTANCE(dk_gemm_f32, float, float)
-DK_GEMM_INSTANCE(dk_gemm_f16, half, half)
-DK_GEMM_INSTANCE(dk_gemm_bf16, ushort, ushort)
-DK_GEMM_INSTANCE(dk_gemm_bf16_f32, ushort, float)
-DK_GEMM_INSTANCE(dk_gemm_fp8_bf16, uchar, ushort)
+DK_GEMM_INSTANCE(dk_gemm_f32, float, float, float, false)
+DK_GEMM_INSTANCE(dk_gemm_f16, half, half, half, false)
+#if DK_NATIVE_BF16
+DK_GEMM_INSTANCE(dk_gemm_bf16, ushort, bfloat, ushort, false)
+DK_GEMM_INSTANCE(dk_gemm_bf16_f32, ushort, bfloat, float, false)
+#else
+DK_GEMM_INSTANCE(dk_gemm_bf16, ushort, half, ushort, true)
+DK_GEMM_INSTANCE(dk_gemm_bf16_f32, ushort, half, float, true)
+#endif
+// Per-tensor FP8 stages exactly as half (|E4M3| <= 448); MXFP8 applies its E8M0 block scales
+// while staging, which can leave the half range, so it stages as FP32.
+DK_GEMM_INSTANCE(dk_gemm_fp8_bf16, uchar, half, ushort, false)
+DK_GEMM_INSTANCE(dk_gemm_mxfp8_bf16, uchar, float, ushort, false)
 
 // Exact INT8 GEMM with INT32 accumulation: C_i32[M, N] = A_i8[M, K] @ B_i8[N, K]^T.
 // 64 x 64 tile, 256 threads, 4 x 4 outputs per thread.
