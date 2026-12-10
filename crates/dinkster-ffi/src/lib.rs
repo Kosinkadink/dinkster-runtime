@@ -78,6 +78,9 @@ pub struct EngineUse {
     idle_holder: std::sync::atomic::AtomicU64,
 }
 
+pub mod dlpack;
+pub mod ring_streamer;
+
 /// Runs one step of an engine. When the card runs short during it, the engine moves blocks off
 /// the device until the failed allocation and its other scratch fit, and the step runs once more.
 fn step_with_shrink<E: ParkableStage>(engine: &mut E, mut step: impl FnMut(&mut E) -> Result<()>) -> Result<()> {
