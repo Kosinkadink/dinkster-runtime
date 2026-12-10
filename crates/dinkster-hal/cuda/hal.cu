@@ -90,6 +90,40 @@ using NvmlGetByPciFn = int (*)(const char*, void**);
 using NvmlGetByIdxFn = int (*)(unsigned int, void**);
 using NvmlGetMemFn = int (*)(void*, NvmlMemInfo*);
 
+// nvmlProcessInfo_t as taken by nvmlDeviceGetComputeRunningProcesses_v3.
+struct NvmlProcessInfo {
+    unsigned int pid;
+    unsigned long long used_gpu_memory;
+    unsigned int gpu_instance_id;
+    unsigned int compute_instance_id;
+};
+using NvmlGetProcsFn = int (*)(void*, unsigned int*, NvmlProcessInfo*);
+
+// Device bytes NVML attributes to this process on `dev`. False when the driver does not report
+// per-process memory (WDDM) or does not list this process: it has no context on the card yet,
+// or it runs in a PID namespace NVML does not see into.
+static bool query_own_nvml_used_bytes(NvmlGetProcsFn fn, void* dev, size_t* out_bytes) {
+    if (!fn || !dev) return false;
+    static NvmlProcessInfo infos[1024];
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    unsigned int count = 1024;
+    if (fn(dev, &count, infos) != 0) return false;
+#ifdef _WIN32
+    const unsigned int self = (unsigned int)GetCurrentProcessId();
+#else
+    const unsigned int self = (unsigned int)getpid();
+#endif
+    for (unsigned int i = 0; i < count && i < 1024; ++i) {
+        if (infos[i].pid == self) {
+            if (infos[i].used_gpu_memory == ~0ULL) return false;
+            *out_bytes = (size_t)infos[i].used_gpu_memory;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void* load_dyn_symbol(void* lib, const char* sym) {
 #ifdef _WIN32
     return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(lib), sym));
@@ -728,6 +762,10 @@ struct DkCudaContext {
     void* nvml_lib;
     void* nvml_dev;
     NvmlGetMemFn nvml_get_mem;
+    NvmlGetProcsFn nvml_get_procs = nullptr;
+    // True when NVML reports this process's own bytes on the card; the overhead and the
+    // hardware delta then exclude what other processes take on the same card.
+    bool nvml_per_process = false;
     size_t nvml_baseline_used;
 
     int wddm_mode; // 0 = bare-metal/TCC, 1 = Windows D3DKMT, 2 = WSL2 /dev/dxg D3DKMT
@@ -846,6 +884,8 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
     void* nvml_dev = nullptr;
     NvmlGetMemFn nvml_get_mem = nullptr;
     size_t nvml_base = 0;
+    NvmlGetProcsFn nvml_get_procs = nullptr;
+    size_t own_base = 0;
     if (nvml_lib) {
         auto fn_init = reinterpret_cast<NvmlInitFn>(load_dyn_symbol(nvml_lib, "nvmlInit_v2"));
         auto fn_pci = reinterpret_cast<NvmlGetByPciFn>(load_dyn_symbol(nvml_lib, "nvmlDeviceGetHandleByPciBusId_v2"));
@@ -894,6 +934,10 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
                 if (nvml_get_mem(nvml_dev, &info) == 0) {
                     nvml_base = (size_t)info.used;
                 }
+                nvml_get_procs = reinterpret_cast<NvmlGetProcsFn>(
+                    load_dyn_symbol(nvml_lib, "nvmlDeviceGetComputeRunningProcesses_v3"));
+                // Not listed yet means no context on this card yet: 0 bytes.
+                (void)query_own_nvml_used_bytes(nvml_get_procs, nvml_dev, &own_base);
             }
         }
     }
@@ -1021,6 +1065,16 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
             cur_nvml = (size_t)info.used;
         }
     }
+    // Prefer this process's own bytes: the device-wide reading also moves when another process
+    // allocates on the card while this context is being created.
+    size_t own_now = 0;
+    if (query_own_nvml_used_bytes(nvml_get_procs, ctx->nvml_dev, &own_now)) {
+        ctx->nvml_get_procs = nvml_get_procs;
+        ctx->nvml_per_process = true;
+        ctx->nvml_baseline_used = own_base;
+        cur_nvml = own_now;
+        nvml_base = own_base;
+    }
     size_t measured_ctx = (cur_nvml > nvml_base) ? (cur_nvml - nvml_base) : (320ULL << 20);
     // Reserve extra cushion for CUDA driver page-tables/module lazy loading under tight VRAM budgets
     // so external NVML delta never creeps above `budget_bytes`.
@@ -1096,6 +1150,13 @@ void dk_cuda_destroy(DkCudaContext* ctx) {
 
 size_t dk_cuda_nvml_delta_bytes(DkCudaContext* ctx) {
     if (!ctx || !ctx->nvml_dev || !ctx->nvml_get_mem) return ctx ? ctx->allocated_bytes : 0;
+    if (ctx->nvml_per_process) {
+        size_t own = 0;
+        if (query_own_nvml_used_bytes(ctx->nvml_get_procs, ctx->nvml_dev, &own)) {
+            return (own > ctx->nvml_baseline_used) ? (own - ctx->nvml_baseline_used) : 0;
+        }
+        return ctx->allocated_bytes;
+    }
     NvmlMemInfo info{};
     if (ctx->nvml_get_mem(ctx->nvml_dev, &info) != 0) return ctx->allocated_bytes;
     return (info.used > ctx->nvml_baseline_used) ? (size_t)(info.used - ctx->nvml_baseline_used) : 0;
