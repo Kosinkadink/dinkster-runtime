@@ -57,6 +57,13 @@ void dk_k_launch(const char* fn, void* stream, const void* const* ptrs, int coun
     }
 }
 
+bool dk_k_native_bf16(void* stream) {
+    @autoreleasepool {
+        id<DkMtlStream> s = dk_k_stream(stream);
+        return s != nil && [s supportsNativeBfloatMatrix];
+    }
+}
+
 void dk_k_linear(const char* fn, void* stream, const void* const* ptrs, int count, const void* params,
                  size_t length, uint64_t n) {
     if (n == 0) {

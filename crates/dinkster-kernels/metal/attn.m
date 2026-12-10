@@ -69,9 +69,11 @@ bool dk_fa2_fwd(const void* q, int64_t q_stride_b, int64_t q_stride_s, int64_t q
                            sq,         skv,        hq,         hkv,        head_dim,   is_causal != 0,
                            vec8,       (1.0f / sqrtf((float)head_dim)) * 1.4426950408889634f};
     const void* ptrs[4] = {q, k, v, out};
+    // Matches the kernels in attn.metal: native BF16 at head dim 128 covers 64 query rows.
+    const int rows = (is_bf16 != 0 && kDims[slot] == 128 && dk_k_native_bf16(stream)) ? 64 : 32;
     dk_k_launch(is_bf16 != 0 ? kBf16[slot] : kF16[slot], stream, ptrs, 4, &p, sizeof(p),
-                MTLSizeMake((NSUInteger)((sq + 31) / 32), (NSUInteger)b * (NSUInteger)hq, 1), MTLSizeMake(128, 1, 1),
-                0);
+                MTLSizeMake((NSUInteger)((sq + rows - 1) / rows), (NSUInteger)b * (NSUInteger)hq, 1),
+                MTLSizeMake((NSUInteger)rows * 4, 1, 1), 0);
     return true;
 }
 

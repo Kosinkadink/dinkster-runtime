@@ -8,6 +8,7 @@
 
 #import <Metal/Metal.h>
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -19,6 +20,9 @@ void dk_k_launch(const char* fn, void* stream, const void* const* ptrs, int coun
                  size_t length, MTLSize groups, MTLSize threads, NSUInteger tgmem);
 
 // Grid-stride launch over `n` items in 256-thread groups (at most 4096 groups); no-op for n = 0.
+// True when the stream's device multiplies `bfloat` simdgroup matrices natively (Apple9+), the
+// condition the kernel library compiles `DK_NATIVE_BF16` under.
+bool dk_k_native_bf16(void* stream);
 void dk_k_linear(const char* fn, void* stream, const void* const* ptrs, int count, const void* params,
                  size_t length, uint64_t n);
 
