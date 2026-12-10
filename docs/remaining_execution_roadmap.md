@@ -17,7 +17,7 @@
 >    - Never use `#[path = "../dinkster-hal/..."]` across Cargo crate roots.
 >    - If adding a C/ObjC/HIP entry point, add its `#define` to `dk_hal_metal_prefix.h`, `dk_metal_kernel_prefix.h`, or `dk_rocm_kernel_prefix.h` so C symbols never collide when static archives link together.
 > 2. **NEVER use process-global mutable pointers for per-device or per-thread state**:
->    - Workspaces, stream bindings, and TLB/allocator locks must be `_Thread_local` / `thread_local!` or keyed per device/context -- never a bare `static mut` or single global `Mutex` shared across GPUs or concurrent workflows.
+>    - Workspaces, stream bindings, and TLB/allocator locks must be `_Thread_local` / `thread_local!` or keyed per device/context--never a bare `static mut` or single global `Mutex` shared across GPUs or concurrent workflows.
 > 3. **NEVER allocate unsplit multi-GiB arenas without respecting `backend.max_single_alloc_bytes()`**:
 >    - Vulkan (`maxStorageBufferRange` / `maxBufferSize`, often `1-4 GiB`), Intel XPU (`max_mem_alloc_size`, often `4 GiB`), and Apple Metal (`maxBufferLength`) reject single allocations above device limits. Always chunk arenas with `plan_arena_chunks(..., backend.max_single_alloc_bytes())` (`VarArena` / `BlockStreamer::alloc_chunked_uniform_arena`).
 > 4. **NEVER duplicate weights in RAM on Unified-Memory (`UMA`) devices**:
@@ -31,14 +31,14 @@
 
 ---
 
-## 1. Already Completed on `main` (`c68b2a657274780c7d32355a020299603daf4a91`  --  Do Not Redo)
+## 1. Already Completed on `main` (`c68b2a657274780c7d32355a020299603daf4a91` -- Do Not Redo)
 
 - **All Wave 1-5 Model Families & Media Pipelines** (`crates/dinkster-models/src/`): `Flux.1`/`Flux.2`/`Kontext`, `SD1.5`/`SDXL`/`SD3.5`, `HiDream-I1`, `Stable Cascade`/`AuraFlow`/`Sana`/`GLIGEN`/`PhotoMaker`, `MiniMax-H3 AV`, `LTX-2.5` DiT + pure-Rust Video/Audio VAE + vocoder + `2x` latent upscaler (`ltx_media.rs`), `Wan 2.1/2.2/VACE/FunControl/Move/Sound` (`wan.rs`, `wan_ext.rs`), `HunyuanVideo + FramePack` / `Cosmos` / `Mochi-1` / `CogVideoX` (`video_backbones_ext.rs`, `video_vae_ext.rs`), `ACE-Step` / `Stable Audio` / `MMAudio` (`audio_music.rs`), `TRELLIS` / `Hunyuan3D-2.1` / `TripoSplat` (`three_d.rs`), `DepthAnything` / `SAM3` / `MoGe` / `RT-DETR` / `BiRefNet` (`vision_preprocessors.rs`), `ESRGAN` / `SwinIR` / `SeedVR2` (`upscale.rs`), `< 0.8 ms` `TAE*` (`tae.rs`), N-D feathered tiled VAE (`tiled_nd.rs`), default `"comfy_cpu_torch"` seed RNG (`torch_cpu_rng.rs`), `< 35 ms` LoRA hot-swap, and `DKSV` version handshake.
 - **Runtime `HalDriverVtable` + `KernelVtable` De-Hijacking, Build Caching, & Backend Smell Fixes**: All 6 stages complete and `6/6` Build Matrix green on `main`.
 
 ---
 
-## 2. Track A  --  Unified Python + Rust Memory Governance, `dinkster-inference` Offloading (`Track A.6`), & Native `BackendKind::Cpu`
+## 2. Track A -- Unified Python + Rust Memory Governance, `dinkster-inference` Offloading (`Track A.6`), & Native `BackendKind::Cpu`
 
 ### A.1 Shared Cross-Process Memory Ledger (`crates/dinkster-hal/src/ledger.rs`)
 1. **Exact Binary Layout (`4096` bytes, single OS page, zero dynamic allocation)**:
@@ -178,7 +178,7 @@ This replaces `comfy-aimdo` (`--aimdo-arm off` stays permanently **OFF**) so unp
      - Therefore:
        1. `_capsule_destructor` in Python MUST check `PyCapsule_GetName(cap) == b"dltensor"` and call `dk_dlpack_free_unconsumed(ptr)` **only** if `from_dlpack` threw before consuming it (never double-free a `"used_dltensor"`!).
        2. `DLManagedTensor.deleter` frees **only** the `Box<DlPackTensorBox>` metadata (`shape`/`strides` Vec), **NEVER** the ring's `VmmAllocation`!
-       3. Before `forward_post_hook` calls `dk_pytorch_streamer_release_group`, Python MUST assign `module._dk_live_views.clear()` (and must NOT attach streamed weight `Tensor`s to autograd graphs  --  run under `torch.inference_mode()` / `.detach()`!) so no lingering reference reads the ring slot after `compute_done[slot]` is recorded!
+       3. Before `forward_post_hook` calls `dk_pytorch_streamer_release_group`, Python MUST assign `module._dk_live_views.clear()` (and must NOT attach streamed weight `Tensor`s to autograd graphs -- run under `torch.inference_mode()` / `.detach()`!) so no lingering reference reads the ring slot after `compute_done[slot]` is recorded!
 3. **Exact Two-Way Hardware `GpuEvent` Ring Synchronization (Zero CPU Blocking)**:
    - Each ring slot `s in 0..3` owns `dma_done[s]: GpuEvent`, `compute_done[s]: GpuEvent`, `dma_armed[s]: bool`, `compute_armed[s]: bool`.
    - **`prefetch_group(g)`** (for `g >= num_resident`, mapped to `s = (g - num_resident) % 3`):
@@ -191,7 +191,7 @@ This replaces `comfy-aimdo` (`--aimdo-arm off` stays permanently **OFF**) so unp
    - **`release_group(g, py_cuda_stream_raw)`** (called in `module.register_forward_hook` post-hook):
      1. Replace streamed module parameter `.data` references with tiny `0`-byte `meta`/empty placeholders and clear temporary views.
      2. `compute_done[s].record(py_cuda_stream_raw)`; `compute_armed[s] = true`.
-   - **CUDA Graph Guard**: In `acquire_group`, check `torch.cuda.is_current_stream_capturing()`  --  ring slot reuse across 3+ streamed groups is incompatible with PyTorch `CUDAGraph` capture (weights at the same VMM address change mid-graph unless all groups are resident); if `num_resident < num_groups`, automatically disable PyTorch graph capture for that fallback model.
+   - **CUDA Graph Guard**: In `acquire_group`, check `torch.cuda.is_current_stream_capturing()` -- ring slot reuse across 3+ streamed groups is incompatible with PyTorch `CUDAGraph` capture (weights at the same VMM address change mid-graph unless all groups are resident); if `num_resident < num_groups`, automatically disable PyTorch graph capture for that fallback model.
 4. **`dinkster_inference.model_management` & Zero-Copy Tensor Handoff**:
    - Hook `model_management.get_free_memory(dev)` -> `dk_backend_free_hw_bytes` and `model_management.free_memory(bytes, dev)` -> `dk_reclaim_for_external` + `DinksterPyTorchStreamer.park_all()` so Rust engines and PyTorch fallback models share one unified eviction queue.
    - Add `dk_tensor_export_dlpack` / `dk_tensor_import_dlpack` (with `GpuEvent` stream handoff) for in-process `Rust <-> dinkster-inference` GPU tensor exchange, and use POSIX/Win32 shared-memory `WireTensor` (`BF16`/`FP16`/`UINT8` frames supported alongside `FP32`) across `dinkster-workers` subprocesses so 1080p video clips never incur 3+ GB `FP32` `numpy` copies.
@@ -201,7 +201,7 @@ This replaces `comfy-aimdo` (`--aimdo-arm off` stays permanently **OFF**) so unp
 
 ---
 
-## 3. Track B  --  Cross-Generation Consumer (`40 -> 10` Series) & Datacenter (`A100 / H100 / B200`) CUDA SOTA Kernels & Zero-Toolkit Packaging
+## 3. Track B -- Cross-Generation Consumer (`40 -> 10` Series) & Datacenter (`A100 / H100 / B200`) CUDA SOTA Kernels & Zero-Toolkit Packaging
 
 ### B.1 Zero-External-Toolkit Binary Scalability (`sm_61` -> `sm_121`, Driver `525+` -> `617+`)
 1. **CRITICAL `nvcc` 13.x vs. 12.9 Architecture Rule (Do Not Break `build.rs`!)**:
@@ -212,35 +212,35 @@ This replaces `comfy-aimdo` (`--aimdo-arm off` stays permanently **OFF**) so unp
      - Pascal `sm_61` (`GTX 1060..1080 Ti`) + Volta `sm_70` (`V100`) are compiled by `CUDA 12.9` (`build-linux-docker.sh --cuda 12-9` / `cu129` leg) either as a standalone `cu129` binary profile (for legacy Driver `525-579` machines) **or** into an embedded compressed `.fatbin` blob loaded via `cuModuleLoadData` when `CUDA 13` binary detects `device_arch < 75` on Driver `580+`!
 2. **Zero Host `libcublasLt` Toolkit Dependency on Linux & Windows**:
    - Windows already dynamically binds `nvcuda.dll` and `cublasLt64_13.dll`/`12.dll` (`crates/dinkster-hal/cuda/win_dyn_cuda.h`) with `cudart_static.lib`.
-   - Mirror that exact zero-toolkit guarantee on **Linux**: either statically link `libcublasLt_static.a + libculibos.a` inside `scripts/build-linux-docker.sh` **or** dynamically `dlopen` `libcublasLt.so.{13,12}` searching `$DK_CUBLASLT_LIB`, `$ORIGIN`, `$ORIGIN/../nvidia/cu13/lib`, `$ORIGIN/../nvidia/cublas/lib`, and system paths -- verifying via `readelf -d target/release/dinkster-cli` in CI that **no `DT_NEEDED` entry** references `libcudart.so*` or `libcublas*.so*`!
+   - Mirror that exact zero-toolkit guarantee on **Linux**: either statically link `libcublasLt_static.a + libculibos.a` inside `scripts/build-linux-docker.sh` **or** dynamically `dlopen` `libcublasLt.so.{13,12}` searching `$DK_CUBLASLT_LIB`, `$ORIGIN`, `$ORIGIN/../nvidia/cu13/lib`, `$ORIGIN/../nvidia/cublas/lib`, and system paths--verifying via `readelf -d target/release/dinkster-cli` in CI that **no `DT_NEEDED` entry** references `libcudart.so*` or `libcublas*.so*`!
 
 ### B.2 Consumer Cross-Generation CUDA SOTA Kernels (`40-Series -> 10-Series`)
-1. **40-Series Ada (`sm_89`  --  `RTX 4060..4090`, `L40S`)**:
+1. **40-Series Ada (`sm_89` -- `RTX 4060..4090`, `L40S`)**:
    - **Exact PTX Instruction**: `mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16` for `P @ V` in `SageAttention2++` and `Spark-Attn` (GeForce Ada throttles `.f32`-accumulated FP8 MMA by `2x`, whereas `.f16`-accumulated runs at full **`660 TFLOPS`** on 4090!).
    - **Mandatory `FP16` Accumulator Overflow Guard**: Because unnormalized online-softmax numerator `O_tile` can exceed `65504` if `exp2(s - m)` wasn't pre-normalized or if `V` has outliers, clamp/scale `V` per channel (`V_quant_fp8` with per-head/per-channel `FP32` scale applied **after** converting the tile's `f16` MMA output to `FP32` registers for online-softmax `alpha` rescaling!), keeping the running cross-tile `O_acc` in **`FP32` registers**!
    - Add `sm_89` CUTLASS `FP8 x FP8` + `SVD32` / `W4A8` GEMMs and `72 MB` L2 `cudaAccessPropertyPersisting` window for hoisted `K_ctx / V_ctx`.
-2. **30-Series Ampere (`sm_86`  --  `RTX 3060..3090 Ti`)**:
-   - **`INT8 QK^T` (`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`, `284 TOPS`) + `f16`-Accumulated `FP16 PV` (`mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16`, `142 TFLOPS`)** with `FP32` cross-tile rescaling (`4x` / `2x` GeForce `sm_86`'s throttled `71 TFLOPS` `BF16`!), plus `99 KB`-SMEM (`cudaFuncAttributeMaxDynamicSharedMemorySize = 101376`, **never** `> 101376` on `sm_86` -- `sm_80` has `164 KB`, `sm_86` has only `100 KB`!) 3-stage `cp.async` `BF16` FA2.
+2. **30-Series Ampere (`sm_86` -- `RTX 3060..3090 Ti`)**:
+   - **`INT8 QK^T` (`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`, `284 TOPS`) + `f16`-Accumulated `FP16 PV` (`mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16`, `142 TFLOPS`)** with `FP32` cross-tile rescaling (`4x` / `2x` GeForce `sm_86`'s throttled `71 TFLOPS` `BF16`!), plus `99 KB`-SMEM (`cudaFuncAttributeMaxDynamicSharedMemorySize = 101376`, **never** `> 101376` on `sm_86`--`sm_80` has `164 KB`, `sm_86` has only `100 KB`!) 3-stage `cp.async` `BF16` FA2.
    - **Zero-Buffer In-Register `FP8 E4M3 -> BF16/FP16` Dequant**: Unpack `uint32_t` (4x `e4m3`) to `2x __nv_bfloat162` / `2x __half2` inside the GEMM `cp.async` -> register fragment prologue using fast bitwise shift + `lop3` + bias multiply (`0` bytes temporary VRAM).
-3. **20-Series & `GTX 16xx` Turing (`sm_75`  --  `RTX 2060..2080 Ti`, `T4`, `GTX 1660`)**:
+3. **20-Series & `GTX 16xx` Turing (`sm_75` -- `RTX 2060..2080 Ti`, `T4`, `GTX 1660`)**:
    - **CRITICAL Hardware Limits on `sm_75`**: (a) **No `BF16` Tensor-Core MMA** (only `FP16` `mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32` and `INT8` `m8n8k16`), (b) **No `cp.async`** (must stage global -> registers -> shared memory synchronously), (c) **Max `64 KB` dynamic shared memory** per SM, and (d) **`GTX 1650/1660` (`TU116/TU117`) are `sm_75` chips whose FP16 MMA runs on emulated FMA units** (still valid ISA, and `__dp4a` `INT8` + `half2` run natively!).
    - **Overflow-Safe `BF16`-Checkpoint Execution on Turing**: Keep residual stream, `RMSNorm`, and `AdaLN` modulation in `FP32`/`BF16`, and apply **per-row power-of-two exponent scaling** (`shift = clamp(13 - (max_exp - 127), -126, 126)`, proven in `hal_kernels.metal`) when converting `BF16` tiles into `FP16` Tensor-Core MMA fragments so `Flux` / `Wan` / `LTX` / `H3` activations (`1e5+`) never overflow `65504` to `NaN`!
-4. **10-Series Pascal (`sm_61`  --  `GTX 1060..1080 Ti`)**:
-   - **CRITICAL Pascal `half2` Trap**: `GP102 / GP104 / GP106` (`GTX 1060/1070/1080/1080 Ti`, unlike datacenter `GP100` `sm_60`) have **`1:64` throttled `FP16` (`~0.17 TFLOPS`)** -- running `half2` FMA on a 1080 Ti is **64x slower** than `FP32` (`11.3 TFLOPS`)!
+4. **10-Series Pascal (`sm_61` -- `GTX 1060..1080 Ti`)**:
+   - **CRITICAL Pascal `half2` Trap**: `GP102 / GP104 / GP106` (`GTX 1060/1070/1080/1080 Ti`, unlike datacenter `GP100` `sm_60`) have **`1:64` throttled `FP16` (`~0.17 TFLOPS`)**--running `half2` FMA on a 1080 Ti is **64x slower** than `FP32` (`11.3 TFLOPS`)!
    - Always store weights/KV in `FP16`/`BF16`/`INT8`/`GGUF` to save VRAM, convert in registers to **`FP32` FMA** (for dense/attention) or **`4x`-rate `__dp4a` (`45.2 TOPS`) `INT8`** (for `INT8`/`GGUF Q8` GEMM & `QK^T`!), and add a `SlabArena` sub-allocator fallback in `cuda/hal.cu` when `cuDeviceGetAttribute(CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED)` returns `0` on older Pascal WDDM drivers.
 
 ### B.3 Cloud & Datacenter CUDA SOTA Kernels (`A100`, `H100/H200`, `B200/GB200`)
-1. **`A100` (`sm_80`  --  `164 KB` SMEM/SM, un-throttled `312 TFLOPS` `BF16` + `624 TOPS` `INT8`)**:
+1. **`A100` (`sm_80` -- `164 KB` SMEM/SM, un-throttled `312 TFLOPS` `BF16` + `624 TOPS` `INT8`)**:
    - Dispatch `160 KB`-SMEM 4-stage `128x128` `cp.async` `BF16` FMHA & `INT8` `Sage`/`Spark-Attn` specifically when `sm_arch == 80` (do NOT launch `> 99 KB` SMEM kernels on `sm_86`/`sm_89`!), plus `128x256x64` large-tile CUTLASS `INT8`/`W4A8` and 4-8 GPU NVSwitch `Ulysses`/`Window`/`TP` collectives.
-2. **`H100 / H200` (`sm_90a`  --  `228 KB` SMEM/SM, TMA + `wgmma.mma_async`)**:
+2. **`H100 / H200` (`sm_90a` -- `228 KB` SMEM/SM, TMA + `wgmma.mma_async`)**:
    - **Important `sm_90` vs `sm_90a` Rule**: `wgmma.mma_async` requires compiling that TU (`fa_tma_ws.cu` / `hopper_gemm.cu`) with **`code=sm_90a`** (arch-accelerated), NOT plain `sm_90`! Keep general TUs on `sm_90` and Hopper-WGMMA TUs on `sm_90a` in `build.rs` `TuFatbinScope::HopperPlus`.
    - Implement warp-specialized Producer (TMA) / 2x Consumer (`wgmma`) Ping-Pong FlashAttention-3 (`BF16`, `FP8`, `Spark-Attn`) + CUTLASS 3.x cooperative `FP8`/`W4A8` GEMMs.
-3. **`B200 / GB200` (`sm_100a` / `sm_100f`  --  `tcgen05.mma` + `TMEM` + 2-CTA Cluster)**:
+3. **`B200 / GB200` (`sm_100a` / `sm_100f` -- `tcgen05.mma` + `TMEM` + 2-CTA Cluster)**:
    - Note: Consumer Blackwell `RTX 5090` (`sm_120`) uses `mma.sync` (no `tcgen05` / `TMEM`), whereas Datacenter Blackwell `B200 / GB200` (`sm_100a`) uses `tcgen05.mma` + Tensor Memory (`TMEM`)! Guard `tcgen05` kernels strictly under `#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)` (`sm_100a`), keeping `sm_120a` on its existing `mma.sync.aligned.block_scale` path.
 
 ---
 
-## 4. Track C (Optional CI Speedup)  --  Windows Warm Link Cache & Conditional Cold-Build Sharding
+## 4. Track C (Optional CI Speedup) -- Windows Warm Link Cache & Conditional Cold-Build Sharding
 
 1. **Cache `CUDA\v13.0\lib\x64` Import `.lib`s (`40 MB`) in `.github/workflows/build.yml`**:
    - Stage `cudart_static.lib`, `cuda.lib`, `cublas.lib`, `cublasLt.lib` into `.cuda-obj-cache/windows-x64/lib/` during cold builds and pass `LIB="$PWD\.cuda-obj-cache\windows-x64\lib;$env:LIB"`. When `steps.win-cuda-cache.outputs.cache-matched-key == steps.win-cuda-cache.outputs.cache-primary-key`, **skip downloading/running `cuda_13.0.0_windows_network.exe`** (`11m 50s -> ~4m` on warm Windows PRs!).
@@ -249,7 +249,7 @@ This replaces `comfy-aimdo` (`--aimdo-arm off` stays permanently **OFF**) so unp
 
 ---
 
-## 5. Track D  --  Zero-Overhead Declarative Block-Graph Builder (`crates/dinkster-nn/src/block_graph.rs`)
+## 5. Track D -- Zero-Overhead Declarative Block-Graph Builder (`crates/dinkster-nn/src/block_graph.rs`)
 
 Enables Python node packs (`python/dinkster_runtime/block_graph.py`) to define brand-new transformer / conv / VAE architectures without compiling Rust, running across **all 6 backends (`CUDA`, `ROCm`, `XPU`, `Metal`, `Vulkan`, `CPU`)**:
 
@@ -274,3 +274,32 @@ Enables Python node packs (`python/dinkster_runtime/block_graph.py`) to define b
    - Each GPU thread evaluates `ops[0..num_ops]` on a tiny **4-element `float reg[4]` register stack**:
      - Opcodes: `PushIn(0..3)`, `PushImm(0..7)`, `Add`, `Sub`, `Mul`, `Div`, `Fma`, `Neg`, `Abs`, `Max`, `Min`, `Rsqrt`, `Exp`, `Tanh`, `SiLU`, `GeluTanh`, `SoftCap` (`imm * tanh(x / imm)`), `StoreOut`.
    - Implemented once (~90 lines each) in CUDA, HIP, OpenCL (`xpu`), Metal, Vulkan SPIR-V, and SIMD CPU (`KernelVtable::dk_fused_pointwise_bytecode`), fusing any novel paper-specific gating/modulation formula into **1 memory-bandwidth pass** at `100%` SM occupancy!
+
+---
+
+## Track E: RDNA4 (`gfx1201` Radeon AI PRO R9700 / RX 9070 XT) & RDNA3 (`gfx11`) Native Wave32 WMMA INT8 / FP8 / Attention SOTA
+
+> [!IMPORTANT]
+> Both the **AMD Radeon AI PRO R9700 (32 GB)** and **Radeon RX 9070 XT (16 GB)** are **Navi 48 (`gfx1201`, RDNA4, wave32)**. Right now in `dinkster-runtime` (`main` + `PR #14`), `crates/dinkster-kernels/rocm/include/dk_ptx.h` emulates `mma.sync.aligned.m16n8k32.s32.s8.s8.s32` and `e4m3` in **scalar VALU + warp shuffles** (`dk_mma_m16n8k32_8bit`), `blaslt.rs` runs unfused `hipBLASLt` `R_8I -> R_32I` + a separate dequant/bias launch (and returns `-1` for `FP8` on ROCm 10.2 due to a `hipBLASLt` scalar-scale out-of-bounds read bug), and `int8_linear.cu` runs untransposed CUDA ConvRot code via HIP translation. Replacing those paths with native `gfx12` / `gfx11` wave32 WMMA unlocks massive `2x-5x` R9700 INT8 & FP8 speedups.
+
+1. **Architecture-Split Wave32 WMMA Policy (`gfx12` Non-Duplicated Half-Wave K-Split vs `gfx11` Input-Duplicated)**:
+   - **`gfx12` (`gfx1200` / `gfx1201` AI PRO R9700, plus `gfx117*`)**:
+     - `v_wmma_i32_16x16x16_iu8` / `v_wmma_f32_16x16x16_fp8_fp8` split the `K=16` step across the two 16-lane half-waves: each lane holds **`8 bytes` (`v2i`)** at byte offset `8 * (lane / 16)` of row `lane % 16` (no duplicate reads across half-waves!).
+     - 32-bit accumulators (`v8i` / `v8f`) assign each half-wave a **contiguous 8-row block**: `acc_row(lane, e) = e + 8 * (lane / 16)`, `acc_col(lane) = lane % 16`, with `8-byte` LDS padding (`kLdsPad = 8`) keeping all 16 rows bank-conflict-free in single `ds_load_b64` instructions.
+   - **`gfx11` (`gfx1100` / `gfx1151` RDNA3 / Strix Halo)**:
+     - Both half-waves duplicate the full `16-byte` (`v4i`) `K=16` row slice at `row = lane % 16`, and accumulator rows interleave across half-waves (`acc_row(lane, e) = 2 * e + (lane / 16)`). Since `gfx11` lacks native FP8 WMMA, `E4M3`/`E5M2` widens Losslessly to `BF16` before `v_wmma_f32_16x16x16_bf16`.
+   - **CDNA (`gfx90a` / `gfx942` MI250/MI300, wave64)**: Dispatch MFMA (`__builtin_amdgcn_mfma_i32_16x16x32_i8` / `fp8`) or `hipBLASLt`.
+2. **Resident Pre-Tiled INT8 Weights (`[N/256][K/64][256][64]`) + Runtime Shape Dispatch (Bypassing `hipBLASLt`)**:
+   - Add a backend weight prepack hook in `LinearExec` (matching `BlockStreamer` load/materialize time) that swizzles resident INT8 weights in-place on ROCm `gfx12` into `[N/256][K/64][256][64]` (`N % 256 == 0, K % 128 == 0`) and writes quantized activations into `[M/128][K/128][128][128]` tiles directly inside the rowwise / ConvRot quantizer (`TILED_QOUT = true`).
+   - Dispatch dynamically by runtime `(M, N, K)` and `device_wgp_count()` (no model-specific hints):
+     - **`M <= 8`**: `gemv_int8_b_tiled_kernel` (`M in {1, 2, 4}` half-wave 16-lane coalesced `uint4` + `__builtin_amdgcn_sudot4` / `v_dot4_i32_iu8`).
+     - **Medium `M` (`blocks <= wgps / 2` or `512 <= M < big_cut`)**: `512`-thread `gemm_int8_dual_m_tiled_kernel` (`2 x BM=128, BN=128` sharing `B` tiles across two M-tiles).
+     - **Large `M` on `gfx12`**: `1024`-thread (`32` waves) `gemm_int8_big_tiled_kernel` (`BM=256, BN=256, BK=64`), double-buffered LDS with explicit `global_load_b128` + `s_wait_loadcnt` + `__builtin_amdgcn_sched_barrier(0)` software pipeline, **4-M-tile x all-N-tile supertile walk** (maximizing R9700 64 MB Infinity Cache / MALL reuse of `B`), **256-byte block-ID K-rotation (`rot`) when `!b_tiled && K % 4096 == 0`** (preventing all WGP blocks from colliding on the same L2 slice -- worth **`2x` TOPS** at `K=16384`: `61 -> 121 TOPS`), and **DPP quad-perm (`0xB1`) + `__builtin_amdgcn_perm` paired BF16 RNE epilogue stores** (`row_scale * col_scale + bias` fused in registers!).
+   - **Mandatory `gfx12` Inline-Asm Hazard Guard**: Whenever `kloop` is specialized across a `if (live)` / `else` branch with inline-asm `global_load_b128` prefetch registers (`ra`, `rb`), drain pending loads *before* the branch (`asm volatile("s_wait_loadcnt 0x0" ::"v"(ra.x), ... : "memory")`) AND *after* the loop tail so LLVM register copies cannot read `ra`/`rb` before `K-block 1` global loads land!
+3. **Transposed-Score RDNA4 INT8 SageAttention (`S^T = K @ Q^T`, `O^T = V^T @ P^T`)**:
+   - Do **not** run CUDA's untransposed `Q @ K^T` layout through `dk_ptx.h` scalar shuffles on ROCm!
+   - Evaluate `S^T = K @ Q^T` (`16` queries/wave, `64` keys/iter, LDS holding only `K` and `V`): each lane's `v8i` WMMA accumulator then owns **1 query and 8 keys**, making online base-2 softmax (`__builtin_amdgcn_exp2f` with `8.0f` exponent headroom) pure per-lane scalar math + 1 half-wave `__shfl_xor(..., 16, 32)`.
+   - Even better: on **`gfx12` (AI PRO R9700)**, the `v8i -> u8` quantized `S^T` accumulator register layout **already matches the `v2i` A-operand layout of the second WMMA (`O^T = V^T @ P^T`) element-for-element**, so `P` **never touches LDS at all** (zero shared-memory round-trip for `P`!).
+4. **Fused Hadamard-256 ConvRot + Transposed BF16 Quantizer (`M >= 1024`) & Fast MXFP8/NVFP4 Dequant on ROCm**:
+   - For `group_size == 256` (`3` radix-4 butterfly stages), dispatch a `gfx12`-tuned `512`-thread transposed BF16 ConvRot + INT8 tiled-output quantizer for `M >= 1024, 2560 <= K <= 16384`, unifying FP32 division + RNE (`rintf`) rounding across the `M = 1024` switch so SwiGLU/GELU fused activations never drift across batch sizes.
+   - Keep `MXFP8` (cuBLAS-swizzled `E8M0` scales) and `NVFP4` on fast coalesced HIP dequantize-to-BF16 kernels + native `gfx12` WMMA BF16/FP8 GEMM (never route ROCm into CUDA-only `sm_100` block-scaled GEMM paths).
