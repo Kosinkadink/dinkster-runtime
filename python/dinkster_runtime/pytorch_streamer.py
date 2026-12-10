@@ -20,7 +20,7 @@ from __future__ import annotations
 import ctypes
 import threading
 import weakref
-from typing import Any
+from typing import Any, Callable
 
 import torch
 
@@ -412,10 +412,11 @@ class Governor:
     unloads models as `dinkster_inference.model_management.free_memory` decides.
     """
 
-    def __init__(self, backend: DinksterBackend):
+    def __init__(self, backend: DinksterBackend, when_still_short: Callable[[int], Any] | None = None):
         import dinkster_inference.model_management as mm
 
         self._mm = mm
+        self._when_still_short = when_still_short
         self._lib = _bind_ffi()
         self._backend = backend
         self._lock = threading.Lock()
@@ -453,6 +454,8 @@ class Governor:
         self._lib.dk_reclaim_for_external(
             self._backend._handle, int(memory_short), 0, ctypes.byref(freed_vram), ctypes.byref(freed_ram)
         )
+        if freed_vram.value < memory_short and self._when_still_short is not None:
+            self._when_still_short(int(memory_short) - freed_vram.value)
 
     def _attach(self, loaded_model: Any, lowvram_model_memory: int) -> None:
         attach_streamer(self._backend, loaded_model)
@@ -477,7 +480,10 @@ class Governor:
             self._lock.release()
 
 
-def install_governor(backend: DinksterBackend) -> Governor:
+def install_governor(backend: DinksterBackend, when_still_short: Callable[[int], Any] | None = None) -> Governor:
     """Makes `dinkster_inference` stream offloaded weights through `backend`, ask the other
-    processes on the memory ledger when it is short of device memory, and answer theirs."""
-    return Governor(backend)
+    processes on the memory ledger when it is short of device memory, and answer theirs.
+    `when_still_short` is called with the bytes still missing after the other processes gave
+    less than a job asked for; a host that can stop idle processes, whose CUDA contexts the
+    ledger cannot free, does so there."""
+    return Governor(backend, when_still_short)
