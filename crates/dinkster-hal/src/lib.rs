@@ -592,7 +592,7 @@ impl CudaBackend {
         vtable::note_opened_backend_kind(kind);
         #[cfg(dk_has_cuda_hal)]
         if kind == BackendKind::Cuda {
-            ledger::bind_cuda_context(raw);
+            ledger::bind_cuda_context(raw, device_ordinal);
         }
         let be = Arc::new(Self {
             raw: unsafe { NonNull::new_unchecked(raw) },

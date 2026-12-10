@@ -774,6 +774,16 @@ int dk_cuda_device_count() {
     return count;
 }
 
+// Writes the PCI address of the card this process enumerates as `ordinal`, without creating a
+// context on it. Nonzero when there is no such card or the driver reports no PCI address.
+int dk_cuda_ordinal_pci_bus_id(int ordinal, char* out, int len) {
+    if (!out || len < 13 || ordinal < 0) return -1;
+    if (cuInit(0) != CUDA_SUCCESS) return -2;
+    CUdevice dev = 0;
+    if (cuDeviceGet(&dev, ordinal) != CUDA_SUCCESS) return -3;
+    return cuDeviceGetPCIBusId(out, len, dev) == CUDA_SUCCESS ? 0 : 1;
+}
+
 void dk_cuda_bind_thread(DkCudaContext* ctx) {
     bind_ctx(ctx);
 }

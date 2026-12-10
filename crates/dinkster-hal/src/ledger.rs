@@ -26,8 +26,10 @@ pub const DK_PCI_BDF_NONE: u32 = 0xFFFF_FFFF;
 /// A slot whose counters are being zeroed after its owner died. Never a real process ID here:
 /// Linux and macOS cap PIDs far below it and Windows PIDs are multiples of four.
 const PID_REAPING: u32 = u32::MAX;
-/// How old the last dead-owner scan may be before a sum runs another one.
-const LIVENESS_MAX_AGE_MS: u64 = 250;
+/// How old the last dead-owner scan may be before a sum runs another one. A scan costs about
+/// 15 microseconds per live peer on Linux, so even 31 peers read back to back cost under 1% of
+/// one core, and a killed process is noticed well inside a quarter of a second.
+const LIVENESS_MAX_AGE_MS: u64 = 50;
 
 const DEV_FREE: u32 = 0;
 const DEV_WRITING: u32 = 1;
@@ -339,7 +341,7 @@ fn sum(l: &DkUnifiedMemoryLedger, skip_pid: u32) -> LedgerTotals {
     t
 }
 
-/// Totals over every live process, after a dead-owner scan when the last one is over 250 ms old.
+/// Totals over every live process, after a dead-owner scan when the last one is over 50 ms old.
 pub fn totals() -> LedgerTotals {
     let l = ledger();
     reap_if_stale(l);
@@ -409,6 +411,51 @@ pub fn report_external(
     s.ext_host_model_bytes.store(host_models, Ordering::Relaxed);
 }
 
+/// Ledger index, plus one, of the card each backend enumerates under each local ordinal in this
+/// process; 0 while unknown.
+static LOCAL_DEVICE_INDEX: [[AtomicU32; DK_MAX_LEDGER_DEVICES]; 6] =
+    [const { [const { AtomicU32::new(0) }; DK_MAX_LEDGER_DEVICES] }; 6];
+
+/// Records that `kind` enumerates the card with ledger index `dev_idx` as `local_ordinal` here.
+pub fn note_local_device(kind: crate::BackendKind, local_ordinal: usize, dev_idx: usize) {
+    if let Some(e) = LOCAL_DEVICE_INDEX[kind as usize].get(local_ordinal) {
+        e.store(dev_idx as u32 + 1, Ordering::Release);
+    }
+}
+
+/// Ledger index of the card that `kind` enumerates as `local_ordinal` in this process. A CUDA
+/// ordinal is resolved through the driver on first use, with no context created; other backends
+/// are known once a backend object exists on that ordinal.
+pub fn device_index_for(kind: crate::BackendKind, local_ordinal: usize) -> Option<usize> {
+    let cached = LOCAL_DEVICE_INDEX[kind as usize]
+        .get(local_ordinal)?
+        .load(Ordering::Acquire);
+    if cached != 0 {
+        return Some(cached as usize - 1);
+    }
+    #[cfg(dk_has_cuda_hal)]
+    if kind == crate::BackendKind::Cuda {
+        extern "C" {
+            fn dk_cuda_ordinal_pci_bus_id(
+                ordinal: i32,
+                out: *mut std::ffi::c_char,
+                len: i32,
+            ) -> i32;
+        }
+        let mut pci = [0 as std::ffi::c_char; 32];
+        if unsafe { dk_cuda_ordinal_pci_bus_id(local_ordinal as i32, pci.as_mut_ptr(), 32) } == 0 {
+            let bdf = unsafe { std::ffi::CStr::from_ptr(pci.as_ptr()) }
+                .to_str()
+                .ok()
+                .and_then(parse_pci_bus_id)?;
+            let idx = register_device(bdf, [0; 16])?;
+            note_local_device(kind, local_ordinal, idx);
+            return Some(idx);
+        }
+    }
+    None
+}
+
 /// Connects the CUDA HAL's page-locked byte count to the ledger: every change is stored in this
 /// process's slot, and the pinned quota check adds what other live processes hold.
 #[cfg(dk_has_cuda_hal)]
@@ -432,7 +479,7 @@ pub(crate) fn ensure_cuda_pinned_hooks() {
 /// slot, under the ledger index of the physical card it runs on. The context withdraws its
 /// bytes when it is destroyed. Several contexts on one card add up.
 #[cfg(dk_has_cuda_hal)]
-pub(crate) fn bind_cuda_context(raw: *mut crate::RawCudaCtx) {
+pub(crate) fn bind_cuda_context(raw: *mut crate::RawCudaCtx, local_ordinal: usize) {
     use std::sync::atomic::AtomicI64;
     extern "C" {
         fn dk_cuda_set_vram_ledger_hook(publish: Option<extern "C" fn(i32, i64)>);
@@ -477,6 +524,7 @@ pub(crate) fn bind_cuda_context(raw: *mut crate::RawCudaCtx) {
         _ => None,
     };
     if let Some(idx) = idx {
+        note_local_device(crate::BackendKind::Cuda, local_ordinal, idx);
         unsafe { dk_cuda_set_ledger_device(raw, idx as i32) };
     }
 }
@@ -958,6 +1006,13 @@ mod tests {
             assert_eq!(rc, -106, "pinned past the quota shared with a live worker");
         }
 
+        let scans = 1000;
+        let t_live = Instant::now();
+        for _ in 0..scans {
+            assert_eq!(reap_dead_slots(), 0, "a live worker was taken for dead");
+        }
+        let live_scan_us = t_live.elapsed().as_secs_f64() * 1e6 / scans as f64;
+
         child.kill().unwrap();
         let t0 = Instant::now();
         while peer_pinned_bytes_fresh() != 0 {
@@ -974,16 +1029,10 @@ mod tests {
         let after = peer_totals();
         assert_eq!(after.vram_bytes[dev], 0);
         assert_eq!(after.attached_procs, 0);
-        let t1 = Instant::now();
-        let scans = 1000;
-        for _ in 0..scans {
-            reap_dead_slots();
-        }
         println!(
-            "ledger: killed worker left the ledger {:.3} ms after kill(); pinned quota refusal checked: {}; one scan with no peers costs {:.1} us",
+            "ledger: killed worker left the ledger {:.3} ms after kill(); pinned quota refusal checked: {}; one dead-owner scan with one live peer costs {live_scan_us:.1} us",
             took.as_secs_f64() * 1e3,
             cuda_hal.is_some(),
-            t1.elapsed().as_secs_f64() * 1e6 / scans as f64
         );
         let _ = child.wait();
         unlink_shm(&name);

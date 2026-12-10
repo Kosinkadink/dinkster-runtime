@@ -82,6 +82,15 @@ def _get_ffi() -> ctypes.CDLL:
     lib.dk_last_error_message.argtypes = []
     lib.dk_last_error_message.restype = ctypes.c_char_p
 
+    lib.dk_ledger_attach_shm.argtypes = [ctypes.c_char_p]
+    lib.dk_ledger_attach_shm.restype = ctypes.c_int
+    lib.dk_ledger_report_external.argtypes = [ctypes.c_int, ctypes.c_int] + [ctypes.c_size_t] * 4
+    lib.dk_ledger_report_external.restype = ctypes.c_int
+    lib.dk_ledger_device_vram_bytes.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    lib.dk_ledger_device_vram_bytes.restype = ctypes.c_uint64
+    lib.dk_ledger_pinned_bytes.argtypes = [ctypes.c_int]
+    lib.dk_ledger_pinned_bytes.restype = ctypes.c_uint64
+
     lib.dk_backend_create.argtypes = [ctypes.c_size_t]
     lib.dk_backend_create.restype = ctypes.c_void_p
 

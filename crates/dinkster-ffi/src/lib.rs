@@ -455,6 +455,85 @@ pub extern "C" fn dk_last_error_message() -> *const c_char {
     LAST_ERR.with(|cell| cell.borrow().as_ptr())
 }
 
+fn backend_kind_from_code(code: i32) -> Option<dinkster_hal::BackendKind> {
+    use dinkster_hal::BackendKind::*;
+    [Cuda, Rocm, Xpu, Metal, Vulkan, Cpu]
+        .into_iter()
+        .find(|k| *k as i32 == code)
+}
+
+fn ledger_device_index(backend_kind: i32, local_ordinal: i32) -> Option<usize> {
+    let kind = backend_kind_from_code(backend_kind)?;
+    dinkster_hal::ledger::device_index_for(kind, usize::try_from(local_ordinal).ok()?)
+}
+
+/// Attaches this process to the shared memory ledger `shm_name` (`/dk_mem_<id>`). Returns 0, or
+/// -1 with the reason in `dk_last_error_message`; accounting then stays process-local.
+#[no_mangle]
+pub unsafe extern "C" fn dk_ledger_attach_shm(shm_name: *const c_char) -> i32 {
+    match cstr_to_str(shm_name).and_then(dinkster_hal::ledger::attach_shm) {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+/// Stores what a runtime outside the Rust engines holds in this process: device bytes on the
+/// card that backend `backend_kind` (0 CUDA, 1 ROCm, 2 XPU, 3 Metal, 4 Vulkan, 5 CPU) enumerates
+/// as `local_ordinal`, and host bytes. Each call replaces the previous values. Returns 0, or 1
+/// when the card could not be identified and only the host bytes were stored.
+#[no_mangle]
+pub extern "C" fn dk_ledger_report_external(
+    backend_kind: i32,
+    local_ordinal: i32,
+    vram_alloc: usize,
+    vram_reserved: usize,
+    host_pinned: usize,
+    host_models: usize,
+) -> i32 {
+    let dev = ledger_device_index(backend_kind, local_ordinal);
+    dinkster_hal::ledger::report_external(
+        dev,
+        vram_alloc as u64,
+        vram_reserved as u64,
+        host_pinned as u64,
+        host_models as u64,
+    );
+    dev.is_none() as i32
+}
+
+/// Device bytes that live processes hold on the card `backend_kind` enumerates as
+/// `local_ordinal` here: Rust allocations plus externally reported reserved bytes. With
+/// `include_self` 0 this process is left out. 0 when the card could not be identified.
+#[no_mangle]
+pub extern "C" fn dk_ledger_device_vram_bytes(
+    backend_kind: i32,
+    local_ordinal: i32,
+    include_self: i32,
+) -> u64 {
+    let Some(dev) = ledger_device_index(backend_kind, local_ordinal) else {
+        return 0;
+    };
+    let t = if include_self != 0 {
+        dinkster_hal::ledger::totals()
+    } else {
+        dinkster_hal::ledger::peer_totals()
+    };
+    t.vram_bytes[dev]
+}
+
+/// Page-locked host bytes that live processes hold; with `include_self` 0, other processes only.
+#[no_mangle]
+pub extern "C" fn dk_ledger_pinned_bytes(include_self: i32) -> u64 {
+    if include_self != 0 {
+        dinkster_hal::ledger::totals().pinned_bytes
+    } else {
+        dinkster_hal::ledger::peer_totals().pinned_bytes
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn dk_backend_create(budget_bytes: usize) -> *mut DkBackendHandle {
     match CudaBackend::new(budget_bytes) {
