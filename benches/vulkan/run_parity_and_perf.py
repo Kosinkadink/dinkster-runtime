@@ -16,11 +16,13 @@ saves every output (`.npy`) with its timing. Three kinds of case:
   `1 + 2^-9 * N(0, 1)`, a one-BF16-step perturbation with noise from `normal(shape, 2332 + k)`.
 
 `compare` scores a candidate dump against a reference (CUDA) dump and the ComfyUI captures, as
-the desk ruled (issuecomment-7559355477, measure 2 as corrected in issuecomment-7562158359):
-the single model evaluation against CUDA at cosine >= 0.9995; the mean 4-step cosine against
-the captured ComfyUI FP32 latent over the captured start and its 7 perturbations at most 0.005
-below CUDA's mean over the same 8; the greedy tokens equal to CUDA's. The 4-step cosine
-against CUDA is reported as information.
+the user ruled (issuecomment-7588907549, issuecomment-7589041753). The gate: the single model
+evaluation against the ComfyUI FP32 capture at cosine >= 0.9995 for BF16 models and >= 0.995
+for the FP8 Flux checkpoint, or, for a family where CUDA itself misses that bound, at least
+CUDA's own cosine minus 0.0005; and the greedy tokens equal to CUDA's. Reported as
+information: the single evaluation against CUDA, the mean 4-step cosine against the captured
+ComfyUI FP32 latent over the captured start and its 7 perturbations next to CUDA's mean over
+the same 8, and the 4-step cosine against CUDA.
 
     python benches/vulkan/run_parity_and_perf.py dump --cli target/release/dinkster-cli \
         --models /path/to/models --refs /path/to/refs --out /tmp/dump-cuda
@@ -51,8 +53,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
 
 from dinkster_runtime.client import spawn_dinkster_daemon
 
-SINGLE_EVAL_COSINE = 0.9995
-FOUR_STEP_MARGIN = 0.005
+# Single model evaluation against the ComfyUI FP32 capture: BF16 models, and the FP8 Flux
+# checkpoint at the dense-quantized bound.
+FP32_SINGLE_BOUND = {
+    "sd15": 0.9995,
+    "sdxl": 0.9995,
+    "zimage": 0.9995,
+    "flux": 0.995,
+    "wan": 0.9995,
+}
+# Below CUDA's own cosine against the capture, for a family where CUDA misses its bound.
+CUDA_LEVEL_MARGIN = 0.0005
 LITERAL_COSINE = 0.9995
 FAMILIES = ("sd15", "sdxl", "zimage", "flux", "wan")
 PERTURBATIONS = range(1, 8)
@@ -417,20 +428,34 @@ def compare(args: argparse.Namespace) -> None:
             # The model's own output (noise or velocity): (x - denoised) / sigma.
             shape = x0.shape
             mo = metrics((x0 - r1.reshape(shape)) / s0, (x0 - c1.reshape(shape)) / s0)
-            mo["pass"] = mo["finite"] and mo["cosine"] >= SINGLE_EVAL_COSINE
-            mo["cand_vs_comfyui_fp32"] = metrics(
+            cand_fp32 = metrics(
                 (x0 - cap["denoised_step0"].reshape(shape)) / s0,
                 (x0 - c1.reshape(shape)) / s0,
-            )["cosine"]
-            mo["cuda_vs_comfyui_fp32"] = metrics(
+            )
+            cuda_fp32 = metrics(
                 (x0 - cap["denoised_step0"].reshape(shape)) / s0,
                 (x0 - r1.reshape(shape)) / s0,
             )["cosine"]
-            single[fam] = mo
+            bound = FP32_SINGLE_BOUND[fam]
+            meets = cand_fp32["cosine"] >= bound
+            cuda_level = (
+                cuda_fp32 < bound
+                and cand_fp32["cosine"] >= cuda_fp32 - CUDA_LEVEL_MARGIN
+            )
+            single[fam] = {
+                **cand_fp32,
+                "bound": bound,
+                "cuda_vs_comfyui_fp32": cuda_fp32,
+                "pass": cand_fp32["finite"] and (meets or cuda_level),
+                "pass_kind": "bound"
+                if meets
+                else ("cuda_level" if cuda_level else "fail"),
+                "cand_vs_cuda": mo["cosine"],
+            }
         r4 = load_out(ref_dir, rm, f"{fam}_4step", "latent")
         c4 = load_out(cand_dir, cm, f"{fam}_4step", "latent")
         if r4 is None or c4 is None:
-            four[fam] = {"error": "missing 4-step output", "pass": False}
+            four[fam] = {"error": "missing 4-step output"}
         else:
             target = cap["final_latent_model"]
             cand = metrics(target, c4.reshape(target.shape))
@@ -458,9 +483,7 @@ def compare(args: argparse.Namespace) -> None:
                 "cuda_mean": cuda_mean,
                 "cuda_range": [min(cuda_all), max(cuda_all)],
                 "margin": cand_mean - cuda_mean,
-                "pass": not missing
-                and finite
-                and cand_mean >= cuda_mean - FOUR_STEP_MARGIN,
+                "finite": finite,
             }
             if missing:
                 four[fam]["error"] = "missing perturbed 4-step outputs: " + ", ".join(
@@ -471,7 +494,7 @@ def compare(args: argparse.Namespace) -> None:
                 "cosine": lit["cosine"],
                 "meets_0.9995": lit["cosine"] >= LITERAL_COSINE,
             }
-        ok &= single[fam]["pass"] and four[fam]["pass"]
+        ok &= single[fam]["pass"]
     rg = load_out(ref_dir, rm, "qwen3_greedy", "generated_ids")
     cg = load_out(cand_dir, cm, "qwen3_greedy", "generated_ids")
     if rg is None or cg is None:
@@ -520,17 +543,17 @@ def compare(args: argparse.Namespace) -> None:
             if (refs / fam / "ref.safetensors").exists()
         },
         "ruling": [
-            "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7559355477",
-            "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7562158359",
+            "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7588907549",
+            "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7589041753",
         ],
         "perturbation": "x_init * (1 + 2^-9 * normal(shape, 2332 + k)) for k = 1..7, "
         "normal() being SplitMix64 + Box-Muller in float64, rounded to float32",
         "gate_pass": ok,
-        "single_model_evaluation_vs_cuda": {
-            "threshold_cosine": SINGLE_EVAL_COSINE,
+        "single_model_evaluation_vs_comfyui_fp32": {
+            "cuda_level_margin": CUDA_LEVEL_MARGIN,
             **single,
         },
-        "four_step_vs_comfyui_fp32": {"allowed_below_cuda": FOUR_STEP_MARGIN, **four},
+        "four_step_vs_comfyui_fp32_information_only": four,
         "qwen3_gguf_greedy_vs_cuda": greedy,
         "four_step_vs_cuda_information_only": {
             "literal_threshold": LITERAL_COSINE,
