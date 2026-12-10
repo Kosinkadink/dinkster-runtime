@@ -31,12 +31,13 @@
 ## Current State of `main` and Open Pull Requests
 
 ### Open Pull Requests on `Kosinkadink/dinkster-runtime`
-PR `#14` (ROCm single-op parity suite, `benches/rocm`), PR `#15` (Intel XPU conv and layout kernels), PR `#17` (Intel XPU INT8 matrix kernels and sparse attention), and PR `#18` (deterministic `cuBLASLt` plan selection by default in `dk_cuda_init_device`, [crates/dinkster-hal/cuda/hal.cu](../crates/dinkster-hal/cuda/hal.cu)) are on `main` at the baseline commit. `#18` gives the CUDA parity gates below the same kernel on every run. No step in this roadmap waits for a pull request. Two pull requests are open, both for other backends:
-- **PR `#12` (`metal-tier23-2332`), Apple Metal, draft**: work on it continues, and it lands when its audit of `fastMathEnabled = YES` integer bit-pattern NaN/Inf checks and `alignas(16)` threadgroup casts is closed. Nothing in this roadmap waits for it, and it interrupts no step in this roadmap.
-- **PR `#6` (`vulkan-kernels-2332`), Vulkan, draft, paused by the repository owner on `2026-12-10`**: its three HAL/TDR audit items stay open and its branch stays as it is. It resumes once the AMD steps in the order below are finished (the Intel XPU pull requests are already on `main`). Nothing in this roadmap waits for it.
+PR `#14` (ROCm single-op parity suite, `benches/rocm`), PR `#15` (Intel XPU conv and layout kernels), PR `#17` (Intel XPU INT8 matrix kernels and sparse attention), and PR `#18` (deterministic `cuBLASLt` plan selection by default in `dk_cuda_init_device`, [crates/dinkster-hal/cuda/hal.cu](../crates/dinkster-hal/cuda/hal.cu)) are on `main` at the baseline commit. `#18` gives the CUDA parity gates below the same kernel on every run. No step in this roadmap waits for a pull request. Three pull requests are open, all for other backends. Each belongs to that backend's long-lived branch, described in the order below:
+- **PR `#19` (`rocm-wmma-int8-gemm`), AMD ROCm, ready for review**: the fused INT8 GEMM with dequant epilogue on RDNA4 matrix cores. It is contained in new ROCm files, one `benches/rocm` test, and the ROCm module of the kernel table, so it may merge now. The AMD work after it stays on the AMD branch.
+- **PR `#12` (`metal-tier23-2332`), Apple Metal, draft**: work on it continues as the Metal branch, where its audit of `fastMathEnabled = YES` integer bit-pattern NaN/Inf checks and `alignas(16)` threadgroup casts is closed. It merges with the other backend branches, and it interrupts no step in this roadmap.
+- **PR `#6` (`vulkan-kernels-2332`), Vulkan, draft, paused by the repository owner on `2026-12-10`**: its three HAL/TDR audit items stay open and its branch stays as it is until the repository owner resumes it. The owner placed the AMD and Intel work ahead of it.
 
-A CUDA or backend-neutral change edits the files it shares with these pull requests without waiting, and the open branch rebases onto the result:
-- **`KernelVtable`** ([crates/dinkster-kernels/src/vtable.rs](../crates/dinkster-kernels/src/vtable.rs)): the ROCm, Metal, Intel XPU, and Vulkan tables on `main` end in `..CPU_STUB_KERNEL_VTABLE`, and the tables in `#6` and `#12` keep that ending. A new field needs an entry only in `CPU_STUB_KERNEL_VTABLE` and in the CUDA table, which lists every field; the other backends inherit the stub. Each of the two branches edits only its own backend module in that file.
+A CUDA or backend-neutral change edits the files it shares with these branches without waiting, and each branch catches up by merging `main` into itself:
+- **`KernelVtable`** ([crates/dinkster-kernels/src/vtable.rs](../crates/dinkster-kernels/src/vtable.rs)): the ROCm, Metal, Intel XPU, and Vulkan tables on `main` end in `..CPU_STUB_KERNEL_VTABLE`, and the tables in `#6`, `#12`, and `#19` keep that ending. A new field needs an entry only in `CPU_STUB_KERNEL_VTABLE` and in the CUDA table, which lists every field; the other backends inherit the stub. Each of the three branches edits only its own backend module in that file.
 - **`HalDriverVtable`** ([crates/dinkster-hal/src/vtable.rs](../crates/dinkster-hal/src/vtable.rs)): all six tables list every field, so a new field needs an entry in each table on `main`, using the `cpu_stubs` function for a backend the change does not implement. `#6` replaces `cpu_stubs` entries in the Vulkan table, so its branch resolves that conflict when it resumes.
 - **Build scripts and dispatch wrappers**: `#6` also edits [crates/dinkster-hal/build.rs](../crates/dinkster-hal/build.rs), [crates/dinkster-kernels/build.rs](../crates/dinkster-kernels/build.rs), and [crates/dinkster-kernels/src/lib.rs](../crates/dinkster-kernels/src/lib.rs). The Linux `cuBLASLt` `dlopen` switch, the Windows CUDA build caching, and the CPU kernel trace edit those files and do not wait for it.
 
@@ -68,9 +69,11 @@ Model implementations in [crates/dinkster-models/src/](../crates/dinkster-models
 
 ## Order of Work
 
-CUDA is the main purpose of this roadmap, so the steps are in two lists. A step in the first list never waits for a step in the second list or for a pull request on another backend. Within a list, each step starts after the step before it has passed its acceptance gate. The sections below follow the layout of the code, not this order.
+CUDA is the main purpose of this roadmap. One thread works the CUDA and backend-neutral steps in order and lands them on `main`. Every other backend is worked in parallel on its own long-lived branch and merges into `main` only after step 4 has passed its gate, so no review or merge for another backend interrupts the CUDA steps. The sections below follow the layout of the code, not this order.
 
-**CUDA and backend-neutral steps**
+**CUDA and backend-neutral steps (one thread, landing on `main`)**
+
+Each step starts after the step before it has passed its acceptance gate.
 
 1. Cross-process shared memory ledger, reclaim handshake, and disk-backed host-RAM eviction, then idle GPU-worker recycling in `Kosinkadink/dinkster`.
 2. CUDA PyTorch fallback streamer. It shares one acceptance gate with step 1, measured on CUDA.
@@ -78,16 +81,29 @@ CUDA is the main purpose of this roadmap, so the steps are in two lists. A step 
 4. Windows CUDA build caching and cold-compile sharding.
 5. Cross-generation CUDA packaging and kernels, one architecture at a time as its test card or RunPod instance is available. The repository owner placed this step last. Because it follows step 4, it decides how the `cu129` build uses the Windows object cache, whose manifest records one set of `NvccCaps`, and the cold-build time in the step 4 gate is measured again once this step's translation units exist.
 
-**Other-backend steps**
+**Other backends (one long-lived branch each, worked in parallel)**
 
-These run alongside the first list as people and test cards are free. A step here may wait for a CUDA step; the reverse never holds.
+- **AMD ROCm**: the RDNA4 native WMMA kernels on the `RX 9070 XT`. The ROCm follow-up for the PyTorch fallback streamer and the ROCm pinned-quota refusal of the ledger start once step 2 is on `main` and the branch has caught up. The ROCm `Vsa2` receipt follows once step 3 is on `main`.
+- **CPU**: the CPU backend. Its kernel trace runs on CUDA and delays no CUDA step.
+- **Apple Metal**: PR `#12`.
+- **Intel XPU**: `#15` and `#17` are on `main`. No section of this roadmap covers further Intel work; the receipt cited below shows what is left.
+- **Vulkan**: PR `#6`, paused.
 
-1. AMD RDNA4 native WMMA kernels on the `RX 9070 XT`.
-2. ROCm follow-up for the PyTorch fallback streamer, after step 2 of the first list has passed its gate. The ROCm pinned-quota refusal of the ledger lands with it.
-3. CPU backend. Its kernel trace runs on CUDA and delays no CUDA step.
-4. ROCm `Vsa2` receipt on the `RX 9070 XT`, after step 3 of the first list has exposed `Vsa2` on CUDA.
+How a backend branch is worked:
 
-PR `#6` (Vulkan) is paused and resumes once steps 1 and 2 of this list are finished. PR `#12` (Metal) continues on its own and lands when its audit items are closed. Neither is ordered against steps 3 and 4.
+- It keeps one draft pull request open from its first commit. The CI workflows run on pull requests and on pushes to `main`, not on pushes to other branches, so the draft pull request is what gives each push a CI run. It is not a request to merge.
+- It catches up by merging `main` into itself when a CUDA step lands, and resolves the conflicts there. Nothing goes from the branch to `main` before step 4 has passed its gate.
+- It may change shared code when its result needs that, for example the weight-tiling hook in `exec_linear` ([crates/dinkster-nn/src/linear_exec.rs](../crates/dinkster-nn/src/linear_exec.rs#L508)) that the fastest AMD INT8 path needs. Each such change is listed in the draft pull request, because those are the edits that have to be reconciled when the branch merges.
+- A piece of work on it is finished when its measured result is committed on the branch, not when it is merged.
+- After step 4, the branches merge into `main` one at a time, each as one pull request with its conflicts resolved against `main` as it stands then.
+
+### Result Every Backend Reports: Step Time Against PyTorch
+
+The result that counts for a backend is how it compares with PyTorch on the same hardware: step time for each parity-checked model family it runs, against ComfyUI on PyTorch, on the same card, checkpoint, and captured inputs, with peak device memory reported beside it. The bar is PyTorch's own number, equal or better. A family that is behind is reported with its ratio, and that backend's work is not finished while one is.
+
+- [benches/xpu/latency_vs_torch.py](../benches/xpu/latency_vs_torch.py) is the model for this measurement, and [benches/results/xpu/latency_vs_torch.json](../benches/results/xpu/latency_vs_torch.json) is the only such receipt on `main`. It records an `Intel Arc B570` taking `1.05x` (`Z-Image`) to `1.59x` (`SDXL`) of PyTorch's time across the five families it measures, so Intel XPU is behind PyTorch on all five.
+- ROCm and Metal have no such receipt on `main`. Their branches add one before any other result is claimed.
+- The acceptance gates in the sections below were written before this rule and measure parity and throughput. Each backend's gate also includes this comparison.
 
 ---
 
@@ -162,7 +178,7 @@ PR `#6` (Vulkan) is paused and resumes once steps 1 and 2 of this list are finis
 3. **Backing Store & WDDM Pinned-Aperture Guard**:
    - Defaults to a process-local `static LOCAL_LEDGER: DkUnifiedMemoryLedger`; when `DK_MEMORY_LEDGER_SHM` is set (`/dk_mem_<id>` via `shm_open` + `mmap` `16384`, or `Local\dk_mem_<id>` via `CreateFileMappingW`), swaps `ACTIVE_LEDGER_PTR` to the shared mapping.
    - In CUDA ([crates/dinkster-hal/cuda/hal.cu](../crates/dinkster-hal/cuda/hal.cu#L324)), ROCm ([crates/dinkster-hal/src/rocm/wddm.rs](../crates/dinkster-hal/src/rocm/wddm.rs)), XPU ([crates/dinkster-hal/src/xpu/device.rs](../crates/dinkster-hal/src/xpu/device.rs)), and Vulkan ([crates/dinkster-hal/src/vulkan/wddm.rs](../crates/dinkster-hal/src/vulkan/wddm.rs)), refuse new pinned allocations (`return -106`, falling back to pageable memory + the staged DMA ring) whenever `total_ledger_pinned_bytes() + req > quota` **or** Windows `D3DKMTQueryVideoMemoryInfo` (`D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL`) reports `NonLocal.CurrentUsage + req > (NonLocal.Budget * 85) / 100`.
-   - Only the CUDA edit is part of this step. The ROCm and Intel XPU edits belong to the other-backend steps (the ROCm edit lands before the ROCm follow-up gate of the fallback streamer is measured), and the Vulkan edit waits with the rest of the paused Vulkan work. Until they land, only CUDA processes enforce the pinned quota.
+   - Only the CUDA edit is part of this step. The ROCm and Intel XPU edits belong to those backends' branches (the ROCm edit lands before the ROCm follow-up gate of the fallback streamer is measured), and the Vulkan edit waits with the rest of the paused Vulkan work. Until they land, only CUDA processes enforce the pinned quota.
 
 ### In-Process and Cross-Process Reclaim Handshake (`crates/dinkster-hal/src/ledger.rs` + `crates/dinkster-ffi/src/lib.rs`)
 
@@ -214,8 +230,9 @@ PR `#6` (Vulkan) is paused and resumes once steps 1 and 2 of this list are finis
 
 `BackendKind::Cpu` already exists at [crates/dinkster-hal/src/lib.rs](../crates/dinkster-hal/src/lib.rs#L52), `BackendKind::from_name` already accepts `"cpu" | "stub"` at [crates/dinkster-hal/src/traits.rs](../crates/dinkster-hal/src/traits.rs#L32), and `BackendRegistry::resolve_default_kind()` already falls back to `BackendKind::Cpu` at [crates/dinkster-hal/src/traits.rs](../crates/dinkster-hal/src/traits.rs#L277-L290).
 
-1. **UMA CPU HAL Table Semantics (`CPU_STUB_HAL_VTABLE` in [crates/dinkster-hal/src/vtable.rs](../crates/dinkster-hal/src/vtable.rs))**:
-   - Replace the `cpu_stubs` functions behind `CPU_STUB_HAL_VTABLE` with real 64-byte-aligned heap allocations (`std::alloc::Layout::from_size_align(bytes, 64)`): `dk_vmm_alloc`, `dk_vmm_free`, `dk_host_alloc_pinned`, `dk_memcpy_*`, `dk_memset_async`, in-order stream mutexes, and sequence-counter `GpuEvent`s. Rename the table once it no longer holds stubs.
+1. **UMA CPU HAL Table Semantics (a new `CPU_HAL_VTABLE` in [crates/dinkster-hal/src/vtable.rs](../crates/dinkster-hal/src/vtable.rs))**:
+   - Leave `CPU_STUB_HAL_VTABLE` and the `cpu_stubs` functions unchanged. They are also the not-supported fallback of the other backends: the ROCm, Intel XPU, and Vulkan HAL tables point `18` entries between them at `cpu_stubs` functions, and every backend slot of `HAL_VTABLES` uses the stub table when its feature is not compiled in. Real CPU code behind those functions would run on device pointers.
+   - Add `CPU_HAL_VTABLE`, point slot `5` (`Cpu`) of `HAL_VTABLES` at it, and back it with real 64-byte-aligned heap allocations (`std::alloc::Layout::from_size_align(bytes, 64)`): `dk_vmm_alloc`, `dk_vmm_free`, `dk_host_alloc_pinned`, `dk_memcpy_*`, `dk_memset_async`, in-order stream mutexes, and sequence-counter `GpuEvent`s.
    - Report `is_unified_memory: true`, `is_wddm: false`, `supports_vmm: false`, `supports_command_graph: false` so `BlockStreamer` keeps weights in a single 64-byte-aligned host allocation (`0` duplicate mirrors).
    - Size a dedicated `rayon::ThreadPool` to physical CPU cores (overridable via `DK_CPU_THREADS`).
 2. **GEMM Dependency: `gemm` (Approved by the Repository Owner)**:
@@ -224,7 +241,7 @@ PR `#6` (Vulkan) is paused and resumes once steps 1 and 2 of this list are finis
    - `matrixmultiply` (`f32`/`f64` only) was the alternative and is not used.
 3. **Initial Model Scope & `KernelVtable` Entry Set (Derived by Trace)**:
    - Target model families for initial CPU bring-up: **(1) `SD1.5` & `SDXL` full prompt-to-pixels** (`ClipTextEngine` + `ConvUNetEngine` + `AutoencoderKLEngine`), **(2) `Flux.1` / `Flux.2-klein`** (`T5EncoderEngine` + `FluxEngine`, also powering hybrid CPU-T5 + `< 8 GiB` GPU DiT placement), and **(3) `Qwen3` LLM** (`BF16`, `FP8`, `GGUF`).
-   - **Trace first**: `KernelVtable` has `186` function pointers and `CPU_STUB_KERNEL_VTABLE` stubs all of them. Before any CPU kernel is written, run each target model family above once on CUDA with call recording switched on in the dispatch wrappers of [crates/dinkster-kernels/src/lib.rs](../crates/dinkster-kernels/src/lib.rs) (each wrapper forwards to `active_kernel_vtable()`), and commit the recorded entry names beside the gate receipt. The CPU backend implements exactly the recorded set; every other entry keeps its stub.
+   - **Trace first**: `KernelVtable` has `186` function pointers and `CPU_STUB_KERNEL_VTABLE` stubs all of them. Before any CPU kernel is written, run each target model family above once on CUDA with call recording switched on in the dispatch wrappers of [crates/dinkster-kernels/src/lib.rs](../crates/dinkster-kernels/src/lib.rs) (each wrapper forwards to `active_kernel_vtable()`), and commit the recorded entry names beside the gate receipt. The CPU backend implements exactly the recorded set in a new `CPU_KERNEL_VTABLE` that ends in `..CPU_STUB_KERNEL_VTABLE` and takes slot `5` of `KERNEL_VTABLES`, so every other entry keeps its stub. `CPU_STUB_KERNEL_VTABLE` itself stays unchanged, because the ROCm, Metal, Intel XPU, and Vulkan tables inherit their unimplemented entries from it.
    - **Provisional starting set** in `crates/dinkster-kernels/src/cpu/` (`48` entries chosen by reading the engines, alongside the HAL table's `gemm_float`; the trace replaces this list):
      - *Casts, Transpose & Copy (`9`)*: `dk_cast_f32_to_bf16`, `dk_cast_bf16_to_f32`, `dk_cast_f32_to_f16`, `dk_cast_f16_to_f32`, `dk_cast_f16_to_bf16`, `dk_transpose_to_bf16`, `dk_transpose_to_f32`, `dk_copy_2d_strided_bf16`, `dk_zero_masked_tail_bf16`.
      - *Pointwise & Activations (`11`)*: `dk_add_inplace_f32`, `dk_add_inplace_bf16`, `dk_add_inplace_f16`, `dk_scaled_add_bf16`, `dk_scale_bf16`, `dk_silu_bf16`, `dk_gelu_tanh_bf16`, `dk_quick_gelu_bf16`, `dk_geglu_bf16`, `dk_swiglu_bf16`, `dk_flux_mlp_act_strided_bf16`.
@@ -423,7 +440,7 @@ Recent `Comfy-Org/ComfyUI` additions (`Dec 5 - Dec 10, 2026`) provide both immed
    - **`MiniMax-H3` Reference-Only Sparsification & MLP Token Chunking (`ComfyUI#18317` & `#18298`, `2026-12-09`)**: Add reference-token exactness masking for sparse attention and `MLP` sequence chunking in [crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs) to lower peak activation VRAM on long `Ref2VA` clips.
    - **`YuE2` Dynamic Layer-Count Detection (`ComfyUI#18125`, `2026-12-06`) & Remaining `comfy/ldm` Backlog Survey**: When porting `YuE2` (`audio_music.rs`), infer tower depth (`28` vs `38` layers) directly from checkpoint keys rather than hardcoding `28`.
    - *Acceptance Gates*:
-     - `Vsa2`: attention output on captured `Q`/`K`/`V` inputs reaches `cosine_sim >= 0.9995` vs the upstream `comfy-kitchen` implementation on one CUDA card named in the receipt. The same measurement on the `RX 9070 XT` (ROCm) is one of the other-backend steps and does not hold up the CUDA result.
+     - `Vsa2`: attention output on captured `Q`/`K`/`V` inputs reaches `cosine_sim >= 0.9995` vs the upstream `comfy-kitchen` implementation on one CUDA card named in the receipt. The same measurement on the `RX 9070 XT` (ROCm) is taken on the AMD branch and does not hold up the CUDA result.
      - `MiniMax-H3` MLP chunking: a `Ref2VA` single step with chunking on reaches `cosine_sim >= 0.9999` vs the same step with chunking off, and its peak activation VRAM is lower than with chunking off.
      - `MiniMax-H3` reference-only sparsification: single-step `cosine_sim >= 0.9995` vs upstream `ComfyUI#18317` on captured inputs.
      - `YuE2` depth detection: a unit test on key sets for a `28`-layer and a `38`-layer checkpoint returns `28` and `38`.
@@ -448,4 +465,5 @@ Recent `Comfy-Org/ComfyUI` additions (`Dec 5 - Dec 10, 2026`) provide both immed
 4. **Acceptance Gate (`AMD Radeon RX 9070 XT` on `LesserRipperPC` and/or `Radeon AI PRO R9700`, `gfx1201`)**:
    - `100%` pass on `benches/rocm` single-op parity suite (`cosine_sim >= 0.999` vs FP32 CPU reference) plus `200` back-to-back iterations of `test_packed_int8_kloop_hazard` with `0` mismatches (a new test to add to `benches/rocm`; it does not exist on `main`),
    - `4096 x 4096 x 16384` (`K % 4096 == 0`) INT8 WMMA GEMM achieves **`>= 100 TOPS`** sustained on `gfx1201` (`>= 1.8x` over `hipBLASLt` `s8->s32` + separate dequant),
+   - PR `#19` reports `1.4185 ms` for `hipBLASLt` `s8->s32` plus dequant at `4096 x 3072 x 12288` on the `RX 9070 XT`, which is `109 TOPS` counting one operation per multiply-accumulate, and a speedup of `0.89x` to `1.42x` over that path for its fused kernel without pre-tiled weights. The existing path already meets `>= 100 TOPS`, so both thresholds in the line above are re-derived from a measurement of the pre-tiled path at the gate shape before they are used,
    - End-to-end `Flux.1` FP8 and `MiniMax-H3` / `LTX-2.5` INT8 single-step `cosine_sim >= 0.999` vs CUDA reference and **`>= 2.0x`** step speedup over the baseline commit of this roadmap on the same `gfx1201` GPU.
