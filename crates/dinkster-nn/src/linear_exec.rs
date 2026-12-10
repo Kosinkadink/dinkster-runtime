@@ -1066,12 +1066,19 @@ pub unsafe fn exec_linear(
             };
             let max_tile_bytes = 24usize << 20;
             let tile_n = ((max_tile_bytes / (k * elem_sz).max(1)).max(64)).min(n);
-            if tile_n == n {
+            // Metal sizes the context workspace to hold a whole dequantized weight, which saves
+            // the per-tile GEMMs and their copies into the strided output.
+            let (ws_ptr, ws_cap) = backend.workspace_ptr_and_cap();
+            let whole_in_ws = tile_n < n
+                && n * k * elem_sz <= ws_cap
+                && dinkster_hal::DeviceBackend::capabilities(backend).kind == dinkster_hal::BackendKind::Metal;
+            if tile_n == n || whole_in_ws {
+                let w_buf = if whole_in_ws { ws_ptr } else { scratch.c_i32 as *mut c_void };
                 dk_fp8_dequant_tile(
                     w_ptr,
                     w_sc_ptr,
                     i32::from(*w_scale_is_scalar),
-                    scratch.c_i32 as *mut c_void,
+                    w_buf,
                     act_dtype.gemm_code(),
                     0,
                     n as i64,
@@ -1080,7 +1087,7 @@ pub unsafe fn exec_linear(
                 );
                 backend.gemm_float_raw(
                     x_eff,
-                    scratch.c_i32 as *const c_void,
+                    w_buf as *const c_void,
                     b_out_ptr,
                     epi_dst,
                     m,

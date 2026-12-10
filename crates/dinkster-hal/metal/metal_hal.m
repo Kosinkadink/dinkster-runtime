@@ -959,7 +959,11 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, void** out_ctx)
             budget_bytes = ram_safe;
         }
         c->_budget = budget_bytes;
-        c->_ws_bytes = budget_bytes >= (4ull << 30) ? (64ull << 20) : (32ull << 20);
+        // Beyond attention scratch, the FP8 dense path dequantizes whole weights into this buffer
+        // (up to 132 MiB for Flux's 21504 x 3072 linear) so one GEMM writes the strided output.
+        c->_ws_bytes = budget_bytes >= (16ull << 30)  ? (256ull << 20)
+                       : budget_bytes >= (4ull << 30) ? (64ull << 20)
+                                                      : (32ull << 20);
         if (dk_vmm_alloc((__bridge void*)c, c->_ws_bytes, &c->_ws, &c->_ws_mapped, &c->_ws_handle) != 0) {
             return -9;
         }
