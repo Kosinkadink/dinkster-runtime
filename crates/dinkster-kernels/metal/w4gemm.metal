@@ -137,7 +137,7 @@ inline void w4_load_b(threadgroup TS* dst, device const uchar* b, device const u
 
 // 2^(13 - e) for the largest finite magnitude `mx` = 1.f * 2^e, which brings it into [2^13, 2^14).
 inline float w4_pow2_scale(float mx) {
-    if (!(mx > 0.0f) || isinf(mx)) {
+    if (!(mx > 0.0f) || (as_type<uint>(mx) & 0x7fffffffu) >= 0x7f800000u) {
         return 1.0f;
     }
     const int e = int((as_type<uint>(mx) >> 23) & 0xffu) - 127;

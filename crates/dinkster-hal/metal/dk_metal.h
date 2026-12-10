@@ -22,6 +22,7 @@
 
 // Returns the compute pipeline for `function` compiled from MSL `source`, caching per device.
 // `source` must be a string with static storage duration; its address keys the library cache.
+// The library compiles with IEEE math (fast math off).
 - (nullable id<MTLComputePipelineState>)pipelineNamed:(nonnull const char*)function
                                               source:(nonnull const char*)source;
 

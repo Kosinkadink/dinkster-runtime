@@ -5,7 +5,7 @@ use dinkster_metal_parity::*;
 use std::ffi::c_void;
 use std::ptr::null;
 
-type UnaryLaunch = unsafe extern "C" fn(*const c_void, *mut c_void, i64, *mut c_void);
+type UnaryLaunch = unsafe fn(*const c_void, *mut c_void, i64, *mut c_void);
 
 fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())

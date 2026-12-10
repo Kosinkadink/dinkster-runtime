@@ -56,8 +56,8 @@ pub static METAL_KERNEL_DISPATCH: KernelDispatch = KernelDispatch {
     backend_name: "metal",
     tiers: KernelTierSupport {
         tier1_functional_complete: true,
-        tier2_native_lowbit_matrix: false,
-        tier3_block_sparse_spark: false,
+        tier2_native_lowbit_matrix: true,
+        tier3_block_sparse_spark: true,
     },
     set_attention_workspace: metal_set_ws,
     flash_attn_bf16_strided: crate::flash_attn_bf16_strided_out_checked,

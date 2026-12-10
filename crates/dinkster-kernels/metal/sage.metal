@@ -13,9 +13,17 @@ constant constexpr float SAGE_LOG2E = 1.44269504088896340736f;
 // Shift of the online-softmax maximum so exp2(score - max) spans the unsigned INT8 range.
 constant constexpr float SAGE_S_U8_OFFSET = 7.9943534f;
 
+// Bit tests instead of isnan/isfinite, which fast-math compilation folds to constants.
+inline bool sage_is_nan(float v) {
+    return (as_type<uint>(v) & 0x7fffffffu) > 0x7f800000u;
+}
+inline bool sage_is_finite(float v) {
+    return (as_type<uint>(v) & 0x7f800000u) != 0x7f800000u;
+}
+
 // cvt.rni.sat.s8.f32: round to nearest even, saturate, NaN to 0.
 inline char sage_sat_i8(float v) {
-    return isnan(v) ? char(0) : char(clamp(rint(v), -128.0f, 127.0f));
+    return sage_is_nan(v) ? char(0) : char(clamp(rint(v), -128.0f, 127.0f));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -459,7 +467,7 @@ inline thread half2& sage_hfrag(thread simdgroup_half8x8& m) {
 
 // A probability rounded to unsigned INT8: nearest even, saturated to [0, 255], NaN to 0.
 inline float2 sage_u8(float2 v) {
-    return float2(isnan(v.x) ? 0.0f : clamp(rint(v.x), 0.0f, 255.0f), isnan(v.y) ? 0.0f : clamp(rint(v.y), 0.0f, 255.0f));
+    return float2(sage_is_nan(v.x) ? 0.0f : clamp(rint(v.x), 0.0f, 255.0f), sage_is_nan(v.y) ? 0.0f : clamp(rint(v.y), 0.0f, 255.0f));
 }
 
 // Mask value of one element: the additive bias (0 for boolean masks) and whether the key is kept.
@@ -471,7 +479,7 @@ inline float sage_mask_bias(device const uchar* mask, long off, int dtype, threa
     const float bias = dtype == 0 ? ((device const float*)mask)[off]
                        : dtype == 1 ? f16_to_f(((device const ushort*)mask)[off])
                                     : bf16_to_f(((device const ushort*)mask)[off]);
-    keep = isfinite(bias);
+    keep = sage_is_finite(bias);
     return bias;
 }
 
@@ -639,7 +647,7 @@ inline void sage_attn_body(device const char* q, device const char* k, device co
         const bool last = t == p.k_tiles - 1;
         float a = sm;
         float tb = 0.0f;
-        float m_init = -INFINITY;
+        float m_init = -FLT_MAX;
         bool rounded_sum = true;
         if (p.mask_mode == 0) {
             if (last) {
@@ -675,7 +683,7 @@ inline void sage_attn_body(device const char* q, device const char* k, device co
             }
         } else {
             const float tile = tile_bias[mask_bh + kv0 / 128];
-            if (D == 128 && !last && isfinite(tile)) {
+            if (D == 128 && !last && sage_is_finite(tile)) {
                 // Constant-bias tile: the bias joins the exponent offset.
                 tb = tile * SAGE_LOG2E;
             } else {

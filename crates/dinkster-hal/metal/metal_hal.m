@@ -338,12 +338,14 @@ static id<MTLComputePipelineState> dk_pipeline(id<MTLDevice> dev, const char* fu
     id<MTLLibrary> lib = g_libraries[lkey];
     NSError* err = nil;
     if (lib == nil) {
-        // Fast math unlocks hardware FMA/reciprocal paths while kernels opt into `precise::`
-        // transcendentals and integer bit-pattern NaN/Inf checks where required.
+        // The HAL's own library uses fast math for the hardware FMA/reciprocal paths, with
+        // `precise::` transcendentals and bit-pattern NaN/Inf checks where required. Libraries
+        // from `pipelineNamed:source:` match the CUDA kernels bit for bit, which needs IEEE
+        // division and error-free float transformations that fast math folds away.
         MTLCompileOptions* opts = [MTLCompileOptions new];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        opts.fastMathEnabled = YES;
+        opts.fastMathEnabled = source == DK_MSL_HAL;
 #pragma clang diagnostic pop
         // Apple9+ (M3, M4) multiply `bfloat` natively; M1/M2 stage BF16 as FP32 instead.
         opts.preprocessorMacros = @{@"DK_NATIVE_BF16" : @(dk_apple_family(dev) >= 9 ? 1 : 0)};
