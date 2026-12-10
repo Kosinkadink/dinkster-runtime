@@ -2703,6 +2703,8 @@ mod rocm_ffi {
         fn dk_rocm_k_dk_flash_attn_f16(q: *const c_void, q_stride_b: i64, q_stride_s: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, out: *mut c_void, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, stream: *mut c_void) -> i32;
         fn dk_rocm_k_dk_sdpa_f32(q: *const f32, k: *const f32, v: *const f32, out: *mut f32, b: i32, h: i32, s: i32, dh: i32, is_causal: i32, stream: *mut c_void);
         fn dk_rocm_k_dk_fa2_fwd(q: *const c_void, q_stride_b: i64, q_stride_s: i64, q_stride_h: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, k_stride_h: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, v_stride_h: i64, out: *mut c_void, o_stride_b: i64, o_stride_s: i64, o_stride_h: i64, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_bf16: i32, is_causal: i32, stream: *mut c_void) -> bool;
+        fn dk_rocm_k_launch_cutlass_int8_dequant(a: *const c_void, b: *const c_void, xs: *const c_void, ws: *const c_void, bias: *const c_void, d: *mut c_void, m: i64, n: i64, k: i64, out_dtype_code: i32, stream: *mut c_void) -> bool;
+        fn dk_rocm_k_launch_cutlass_int8_dequant_residual(a: *const c_void, b: *const c_void, xs: *const c_void, ws: *const c_void, bias: *const c_void, rscale: *const c_void, resid: *const c_void, d: *mut c_void, m: i64, n: i64, k: i64, out_dtype_code: i32, stream: *mut c_void) -> bool;
         fn dk_rocm_k_dk_int8_gemv_convrot_fused(input: *const c_void, input_dtype_code: i32, act_code: i32, act_weight: *const c_void, act_eps: f32, weight: *const c_void, weight_scales: *const c_void, bias: *const c_void, has_bias: bool, output: *mut c_void, output_dtype_code: i32, n: i64, k: i64, weight_scale_size: i64, residual: *const c_void, stream: *mut c_void) -> bool;
         fn dk_rocm_k_dk_bf16_gemv_fused(x_bf16: *const c_void, rms_w_bf16: *const c_void, rms_eps: f32, weight_bf16: *const c_void, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, act_mode: i32, stream: *mut c_void);
         fn dk_rocm_k_dk_llm_embed_gather_bf16(weight: *const c_void, w_scales: *const f32, w_scale_is_scalar: i32, is_int8: i32, convrot_group_size: i32, token_ids_dev: *const i32, out_bf16: *mut c_void, num_tokens: i32, vocab_size: i32, dim: i32, stream: *mut c_void);
@@ -2940,6 +2942,12 @@ mod rocm_ffi {
     #[allow(clippy::too_many_arguments)]
     #[inline]
     unsafe fn w_dk_fa2_fwd(q: *const c_void, q_stride_b: i64, q_stride_s: i64, q_stride_h: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, k_stride_h: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, v_stride_h: i64, out: *mut c_void, o_stride_b: i64, o_stride_s: i64, o_stride_h: i64, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_bf16: i32, is_causal: i32, stream: *mut c_void) -> bool { dk_rocm_k_dk_fa2_fwd(q, q_stride_b, q_stride_s, q_stride_h, k, k_stride_b, k_stride_s, k_stride_h, v, v_stride_b, v_stride_s, v_stride_h, out, o_stride_b, o_stride_s, o_stride_h, b, sq, skv, hq, hkv, head_dim, is_bf16, is_causal, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_launch_cutlass_int8_dequant(a: *const c_void, b: *const c_void, xs: *const c_void, ws: *const c_void, bias: *const c_void, d: *mut c_void, m: i64, n: i64, k: i64, out_dtype_code: i32, stream: *mut c_void) -> bool { dk_rocm_k_launch_cutlass_int8_dequant(a, b, xs, ws, bias, d, m, n, k, out_dtype_code, stream) }
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    unsafe fn w_launch_cutlass_int8_dequant_residual(a: *const c_void, b: *const c_void, xs: *const c_void, ws: *const c_void, bias: *const c_void, rscale: *const c_void, resid: *const c_void, d: *mut c_void, m: i64, n: i64, k: i64, out_dtype_code: i32, stream: *mut c_void) -> bool { dk_rocm_k_launch_cutlass_int8_dequant_residual(a, b, xs, ws, bias, rscale, resid, d, m, n, k, out_dtype_code, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
     unsafe fn w_dk_int8_gemv_convrot_fused(input: *const c_void, input_dtype_code: i32, act_code: i32, act_weight: *const c_void, act_eps: f32, weight: *const c_void, weight_scales: *const c_void, bias: *const c_void, has_bias: bool, output: *mut c_void, output_dtype_code: i32, n: i64, k: i64, weight_scale_size: i64, residual: *const c_void, stream: *mut c_void) -> bool { dk_rocm_k_dk_int8_gemv_convrot_fused(input, input_dtype_code, act_code, act_weight, act_eps, weight, weight_scales, bias, has_bias, output, output_dtype_code, n, k, weight_scale_size, residual, stream) }
@@ -3306,6 +3314,8 @@ mod rocm_ffi {
         dk_flash_attn_f16: w_dk_flash_attn_f16,
         dk_sdpa_f32: w_dk_sdpa_f32,
         dk_fa2_fwd: w_dk_fa2_fwd,
+        launch_cutlass_int8_dequant: w_launch_cutlass_int8_dequant,
+        launch_cutlass_int8_dequant_residual: w_launch_cutlass_int8_dequant_residual,
         dk_int8_gemv_convrot_fused: w_dk_int8_gemv_convrot_fused,
         dk_bf16_gemv_fused: w_dk_bf16_gemv_fused,
         dk_llm_embed_gather_bf16: w_dk_llm_embed_gather_bf16,

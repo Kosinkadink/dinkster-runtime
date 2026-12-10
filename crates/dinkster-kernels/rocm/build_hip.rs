@@ -21,9 +21,13 @@ const SOURCES: &[(&str, &str)] = &[
     ("implicit_conv", "cuda/implicit_conv.cu"),
     ("ck_int8_linear", "cuda/ck/ops/int8_linear.cu"),
     ("rocm_flash_attn", "rocm/flash_attn.hip"),
+    ("rocm_int8_wmma_gemm", "rocm/int8_wmma_gemm.hip"),
 ];
 
 const DEFAULT_ARCHS: &str = "gfx1100;gfx1151;gfx1201;gfx90a;gfx942";
+
+/// One compile: stem, source, object, stamp file, desired stamp contents and the command.
+type HipJob = (String, PathBuf, PathBuf, PathBuf, String, Command);
 
 /// `(normalized PTX template, operand constraints, replacement function)`.
 const PTX_TRANSLATIONS: &[(&str, &str, &str)] = &[
@@ -387,7 +391,7 @@ pub fn build() -> bool {
     );
 
     let mut objects = Vec::new();
-    let mut jobs: Vec<(String, PathBuf, PathBuf, PathBuf, String, Command)> = Vec::new();
+    let mut jobs: Vec<HipJob> = Vec::new();
     for (stem, src) in SOURCES {
         let src_full = manifest.join(src);
         let text = std::fs::read_to_string(&src_full).unwrap_or_else(|e| panic!("read {src}: {e}"));
@@ -438,8 +442,9 @@ pub fn build() -> bool {
             cmd,
         ));
     }
-    for (stem, file) in [("dk_hip_shim", "rocm/dk_hip_shim.cpp")] {
-        let src_full = manifest.join(file);
+    {
+        let stem = "dk_hip_shim";
+        let src_full = manifest.join("rocm/dk_hip_shim.cpp");
         let obj = out_dir.join(format!("hip_{stem}.{obj_ext}"));
         let stamp_path = out_dir.join(format!("hip_{stem}.hip.stamp"));
         let mut cmd = Command::new(&clang);
@@ -474,7 +479,7 @@ pub fn build() -> bool {
         .min(jobs.len().max(1));
 
     let next_idx = AtomicUsize::new(0);
-    let jobs_mutex: Vec<std::sync::Mutex<Option<(String, PathBuf, PathBuf, PathBuf, String, Command)>>> =
+    let jobs_mutex: Vec<std::sync::Mutex<Option<HipJob>>> =
         jobs.into_iter().map(|j| std::sync::Mutex::new(Some(j))).collect();
     std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(num_workers);
