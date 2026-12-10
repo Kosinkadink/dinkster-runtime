@@ -124,21 +124,9 @@ impl DeviceBackend for CudaBackend {
         CudaBackend::bind_thread(self);
     }
 
+    #[inline]
     fn capabilities(&self) -> BackendCapabilities {
-        let tel = self.memory_telemetry();
-        BackendCapabilities {
-            kind: BackendKind::Cuda,
-            device_ordinal: CudaBackend::device_ordinal(self),
-            is_unified_memory: tel.is_integrated,
-            is_wddm: tel.wddm_mode.is_wddm(),
-            supports_vmm: true,
-            supports_command_graph: true,
-            supports_cross_process_ipc: !tel.wddm_mode.is_wddm() || cfg!(windows),
-            supports_bf16_matrix: true,
-            supports_int8_matrix: true,
-            supports_fp8_matrix: true,
-            supports_fp4_matrix: true,
-        }
+        unsafe { (self.hal.capabilities)(self.raw.as_ptr()) }
     }
 
     #[inline]
@@ -210,20 +198,20 @@ fn extra_drivers() -> &'static RwLock<Vec<BackendDriverHooks>> {
     DRIVERS.get_or_init(|| {
         #[allow(unused_mut)]
         let mut drivers = Vec::new();
+        #[cfg(feature = "rocm")]
+        drivers.push(crate::rocm::driver_hooks());
+        #[cfg(dk_has_metal_hal)]
+        drivers.push(crate::metal::driver_hooks());
+        #[cfg(feature = "xpu")]
+        drivers.push(crate::xpu::driver_hooks());
         #[cfg(feature = "vulkan")]
         drivers.push(crate::vulkan::driver_hooks());
-        #[cfg(all(feature = "metal", not(feature = "cuda"), target_os = "macos"))]
-        drivers.push(crate::metal::driver_hooks());
-        #[cfg(all(feature = "rocm", not(feature = "cuda")))]
-        drivers.push(crate::rocm::driver_hooks());
-        #[cfg(all(dk_no_cuda, feature = "xpu"))]
-        drivers.push(crate::xpu::driver_hooks());
         RwLock::new(drivers)
     })
 }
 
 fn cuda_open_dyn(device_ordinal: usize, vram_budget_bytes: usize) -> Result<Arc<dyn DeviceBackend>> {
-    let be = CudaBackend::new_on_device(device_ordinal, vram_budget_bytes)?;
+    let be = CudaBackend::open_kind(BackendKind::Cuda, device_ordinal, vram_budget_bytes)?;
     Ok(be)
 }
 
@@ -268,7 +256,7 @@ impl BackendRegistry {
     pub fn device_count(kind: BackendKind) -> usize {
         if kind == BackendKind::Cuda {
             return if cfg!(feature = "cuda") {
-                CudaBackend::device_count()
+                CudaBackend::device_count_for(BackendKind::Cuda)
             } else {
                 0
             };
@@ -353,5 +341,40 @@ mod tests {
             assert!(compiled.contains(&BackendKind::Cuda));
         }
         assert_eq!(BackendRegistry::device_count(BackendKind::Cpu), 1);
+    }
+
+    #[test]
+    fn test_multi_backend_coexistence_in_single_process() {
+        let mut opened: Vec<Arc<CudaBackend>> = Vec::new();
+        for kind in BackendRegistry::compiled_backends() {
+            if kind == BackendKind::Cpu || CudaBackend::device_count_for(kind) == 0 {
+                continue;
+            }
+            let be = CudaBackend::open_kind(kind, 0, 1 << 30).unwrap();
+            assert_eq!(be.kind(), kind);
+            assert_eq!(be.capabilities().kind, kind);
+            opened.push(be);
+        }
+        for (idx, be) in opened.iter().enumerate() {
+            be.bind_thread();
+            let before = be.allocated_vram_bytes();
+            let src: Vec<u8> = (0..65536)
+                .map(|i| ((i * 13 + idx * 37 + 5) & 0xFF) as u8)
+                .collect();
+            let a = crate::VmmAllocation::alloc(be, src.len()).unwrap();
+            let b = crate::VmmAllocation::alloc(be, src.len()).unwrap();
+            a.copy_from_host_async(0, &src, be.dma_stream()).unwrap();
+            let ev = crate::GpuEvent::new_on(be).unwrap();
+            ev.record(be.dma_stream()).unwrap();
+            ev.wait_on(be.compute_stream()).unwrap();
+            unsafe {
+                crate::d2d_copy_async(b.as_mut_ptr(), a.as_ptr(), src.len(), be.compute_stream())
+                    .unwrap();
+            }
+            assert_eq!(b.download_vec::<u8>(0, src.len()).unwrap(), src);
+            drop((a, b, ev));
+            be.sync_all().unwrap();
+            assert_eq!(be.allocated_vram_bytes(), before);
+        }
     }
 }

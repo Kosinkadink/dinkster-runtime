@@ -193,8 +193,7 @@ fn test_dual_queue_event_ordering_and_graph_replay() {
     staging.copy_to_vmm(0, LEN, &src, 0, be.dma_stream()).unwrap();
     uploaded.record(be.dma_stream()).unwrap();
     uploaded.wait_on(be.compute_stream()).unwrap();
-    let rc = unsafe { crate::dk_memcpy_d2d_async(dst.as_mut_ptr(), src.as_ptr(), LEN, be.compute_stream()) };
-    assert_eq!(rc, 0);
+    unsafe { crate::d2d_copy_async(dst.as_mut_ptr(), src.as_ptr(), LEN, be.compute_stream()).unwrap() };
     be.sync_compute().unwrap();
     assert!(
         dst.download_vec::<u8>(0, LEN).unwrap() == staging.as_slice(),
@@ -203,8 +202,7 @@ fn test_dual_queue_event_ordering_and_graph_replay() {
 
     const SMALL: usize = 1 << 20;
     be.begin_graph_capture().unwrap();
-    let rc = unsafe { crate::dk_memcpy_d2d_async(dst.as_mut_ptr(), src.as_ptr(), SMALL, be.compute_stream()) };
-    assert_eq!(rc, 0);
+    unsafe { crate::d2d_copy_async(dst.as_mut_ptr(), src.as_ptr(), SMALL, be.compute_stream()).unwrap() };
     let graph = be.end_graph_capture().unwrap();
     for round in 0..2u8 {
         let fresh = vec![round.wrapping_add(0x31); SMALL];

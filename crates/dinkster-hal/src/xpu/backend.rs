@@ -19,8 +19,12 @@ pub struct XpuBackend {
 }
 
 impl XpuBackend {
+    pub fn device_count() -> usize {
+        CudaBackend::device_count_for(BackendKind::Xpu)
+    }
+
     pub fn open(device_ordinal: usize, vram_budget_bytes: usize) -> Result<Arc<Self>> {
-        let inner = CudaBackend::new_on_device(device_ordinal, vram_budget_bytes)?;
+        let inner = CudaBackend::open_kind(BackendKind::Xpu, device_ordinal, vram_budget_bytes)?;
         Ok(Arc::new(Self { inner }))
     }
 
@@ -87,6 +91,9 @@ impl ComputeBackend for XpuBackend {
     fn sync_all(&self) -> Result<()> {
         self.inner.sync_all()
     }
+    fn max_single_alloc_bytes(&self) -> usize {
+        self.inner.max_single_alloc_bytes()
+    }
 }
 
 impl DeviceBackend for XpuBackend {
@@ -94,11 +101,13 @@ impl DeviceBackend for XpuBackend {
         self.inner.device_ordinal()
     }
 
-    fn bind_thread(&self) {}
+    fn bind_thread(&self) {
+        self.inner.bind_thread();
+    }
 
     fn capabilities(&self) -> BackendCapabilities {
         let c = self.ctx();
-        let xmx = device::ip_has_xmx(c.ip_version);
+        let xmx = device::ip_has_xmx16(c.ip_version, c.props.physical_eu_simd_width);
         BackendCapabilities {
             kind: BackendKind::Xpu,
             device_ordinal: c.device_ordinal.max(0) as usize,
@@ -168,7 +177,7 @@ fn open_dyn(device_ordinal: usize, vram_budget_bytes: usize) -> Result<Arc<dyn D
 pub fn driver_hooks() -> BackendDriverHooks {
     BackendDriverHooks {
         kind: BackendKind::Xpu,
-        device_count: CudaBackend::device_count,
+        device_count: XpuBackend::device_count,
         open_device: open_dyn,
     }
 }

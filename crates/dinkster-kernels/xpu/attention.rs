@@ -75,6 +75,42 @@ unsafe fn fa2_launch(
     norm_p: bool,
     stream: *mut c_void,
 ) {
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    if !super::runtime::stream_supports_xmx16(stream) {
+        run(
+            stream,
+            &ATTN,
+            "fa_portable_rows",
+            [sq as u32, hq as u32, b as u32],
+            [128, 1, 1],
+            &[
+                Arg::Ptr(q),
+                Arg::I64(qs[0]),
+                Arg::I64(qs[1]),
+                Arg::I64(qs[2]),
+                Arg::Ptr(k),
+                Arg::I64(ks[0]),
+                Arg::I64(ks[1]),
+                Arg::I64(ks[2]),
+                Arg::Ptr(v),
+                Arg::I64(vs[0]),
+                Arg::I64(vs[1]),
+                Arg::I64(vs[2]),
+                Arg::ptr_mut(out),
+                Arg::I64(os[0]),
+                Arg::I64(os[1]),
+                Arg::I64(os[2]),
+                Arg::I32(sq),
+                Arg::I32(skv),
+                Arg::I32(ratio),
+                Arg::I32(head_dim),
+                Arg::F32(scale),
+                Arg::I32(is_causal as i32),
+                Arg::I32(is_bf16 as i32),
+            ],
+        );
+        return;
+    }
     let (program, rows) = match (head_dim + 15) / 16 * 16 {
         16 | 32 => (&FA32, FA_ROWS),
         48 => (&FA48, FA_ROWS),
@@ -89,7 +125,6 @@ unsafe fn fa2_launch(
         192 => (&FA192, FA_ROWS),
         _ => (&FA256, FA_ROWS_SPLIT),
     };
-    let scale = 1.0f32 / (head_dim as f32).sqrt();
     let scale_log2 = scale * std::f32::consts::LOG2_E;
     run(
         stream,

@@ -35,17 +35,21 @@ fn pattern(len: usize, seed: u32) -> Vec<u8> {
 #[test]
 fn test_xpu_registry_matches_device_count() {
     let _vram = shared_vram();
-    let n = CudaBackend::device_count();
+    let n = XpuBackend::device_count();
     assert_eq!(BackendRegistry::device_count(BackendKind::Xpu), n);
     if n == 0 {
-        assert!(CudaBackend::new(1 << 30).is_err());
+        assert!(CudaBackend::open_kind(BackendKind::Xpu, 0, 1 << 30).is_err());
         assert!(BackendRegistry::open_device(BackendKind::Xpu, 0, 1 << 30).is_err());
         return;
     }
-    assert_eq!(
-        BackendRegistry::resolve_default_kind().unwrap(),
-        BackendKind::Xpu
-    );
+    if BackendRegistry::device_count(BackendKind::Cuda) == 0
+        && BackendRegistry::device_count(BackendKind::Rocm) == 0
+    {
+        assert_eq!(
+            BackendRegistry::resolve_default_kind().unwrap(),
+            BackendKind::Xpu
+        );
+    }
     let be = BackendRegistry::open_device(BackendKind::Xpu, 0, 1 << 30).unwrap();
     let caps = be.capabilities();
     assert_eq!(caps.kind, BackendKind::Xpu);
@@ -56,7 +60,7 @@ fn test_xpu_registry_matches_device_count() {
 #[test]
 fn test_xpu_vmm_budget_copies_events_and_graph_replay() {
     let _vram = shared_vram();
-    if CudaBackend::device_count() == 0 {
+    if XpuBackend::device_count() == 0 {
         return;
     }
     let budget = 1usize << 30;
@@ -213,7 +217,7 @@ fn test_xpu_vmm_budget_copies_events_and_graph_replay() {
 #[test]
 fn test_xpu_concurrent_pinned_buffers_are_not_spill() {
     let _vram = shared_vram();
-    if CudaBackend::device_count() == 0 {
+    if XpuBackend::device_count() == 0 {
         return;
     }
     let xpu = XpuBackend::open(0, 1 << 30).unwrap();
@@ -244,7 +248,7 @@ fn test_xpu_concurrent_pinned_buffers_are_not_spill() {
 fn test_xpu_mapped_host_buffers_count_as_pinned() {
     // Exclusive, so no other test changes the process-wide pinned count meanwhile.
     let _vram = VRAM.write().unwrap_or_else(|e| e.into_inner());
-    if CudaBackend::device_count() == 0 {
+    if XpuBackend::device_count() == 0 {
         return;
     }
     let xpu = XpuBackend::open(0, 1 << 30).unwrap();
@@ -266,7 +270,7 @@ fn test_xpu_mapped_host_buffers_count_as_pinned() {
 #[test]
 fn test_xpu_external_pressure_demotes_and_repromotes() {
     let _vram = VRAM.write().unwrap_or_else(|e| e.into_inner());
-    if CudaBackend::device_count() == 0 {
+    if XpuBackend::device_count() == 0 {
         return;
     }
     let xpu = XpuBackend::open(0, 64usize << 30).unwrap();
@@ -421,7 +425,7 @@ fn e4m3(x: u8) -> f64 {
 #[test]
 fn test_xpu_gemm_matches_f64_reference() {
     let _vram = shared_vram();
-    if CudaBackend::device_count() == 0 {
+    if XpuBackend::device_count() == 0 {
         return;
     }
     use half::{bf16, f16};
@@ -628,7 +632,7 @@ fn test_xpu_gemm_matches_f64_reference() {
 #[test]
 fn test_xpu_back_to_back_graph_replays_all_run() {
     let _vram = shared_vram();
-    if CudaBackend::device_count() == 0 {
+    if XpuBackend::device_count() == 0 {
         return;
     }
     let xpu = XpuBackend::open(0, 1 << 30).unwrap();

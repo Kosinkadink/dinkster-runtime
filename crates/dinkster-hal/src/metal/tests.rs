@@ -41,7 +41,7 @@ fn assert_close(name: &str, got: &[f64], want: &[f64], rel: f64, abs: f64) {
 fn test_metal_registry_opens_device_with_unified_memory_roundtrip() {
     assert!(BackendRegistry::compiled_backends().contains(&BackendKind::Metal));
     let count = BackendRegistry::device_count(BackendKind::Metal);
-    assert_eq!(count, CudaBackend::device_count());
+    assert_eq!(count, MetalBackend::device_count());
     if count == 0 {
         assert!(BackendRegistry::open_device(BackendKind::Metal, 0, 1 << 30).is_err());
         return;
@@ -85,10 +85,10 @@ fn test_metal_registry_opens_device_with_unified_memory_roundtrip() {
 /// (overflow to Inf) or a scale applied to the wrong row.
 #[test]
 fn test_metal_bf16_gemm_beyond_half_range() {
-    if CudaBackend::device_count() == 0 {
+    if MetalBackend::device_count() == 0 {
         return;
     }
-    let be = CudaBackend::new(1 << 30).unwrap();
+    let be = CudaBackend::open_kind(BackendKind::Metal, 0, 1 << 30).unwrap();
     let (m, n, k) = (70usize, 66usize, 40usize);
     let mut seed = 0xb16_u64;
     // Row magnitude varies by row so per-row scales differ; one element per row is tiny.
@@ -144,10 +144,10 @@ fn test_metal_bf16_gemm_beyond_half_range() {
 
 #[test]
 fn test_metal_gemm_matches_fp64_reference() {
-    if CudaBackend::device_count() == 0 {
+    if MetalBackend::device_count() == 0 {
         return;
     }
-    let be = CudaBackend::new(1 << 30).unwrap();
+    let be = CudaBackend::open_kind(BackendKind::Metal, 0, 1 << 30).unwrap();
     // Shapes that are not multiples of the 64 x 64 x 32 tile, with N != K so a missing
     // transpose of B cannot pass.
     let (m, n, k) = (67usize, 130usize, 75usize);
@@ -443,10 +443,10 @@ fn test_metal_gemm_matches_fp64_reference() {
 
 #[test]
 fn test_metal_stream_ordering_events_and_graph_replay() {
-    if CudaBackend::device_count() == 0 {
+    if MetalBackend::device_count() == 0 {
         return;
     }
-    let be = CudaBackend::new(2 << 30).unwrap();
+    let be = CudaBackend::open_kind(BackendKind::Metal, 0, 2 << 30).unwrap();
     let cs = be.compute_stream();
 
     // Odd sizes and offsets exercise the byte-wide copy paths; the host model mirrors each op.
@@ -547,7 +547,7 @@ fn phys_footprint() -> u64 {
 fn test_metal_unified_memory_pressure_refuses_then_repromotes() {
     const MIB: usize = 1 << 20;
     if std::env::var("DK_TEST_METAL_PRESSURE_CHILD").is_err() {
-        if CudaBackend::device_count() == 0 {
+        if MetalBackend::device_count() == 0 {
             return;
         }
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -565,7 +565,7 @@ fn test_metal_unified_memory_pressure_refuses_then_repromotes() {
         return;
     }
 
-    let be = CudaBackend::new(8 << 30).unwrap();
+    let be = CudaBackend::open_kind(BackendKind::Metal, 0, 8 << 30).unwrap();
     assert!(be.memory_telemetry().is_integrated);
     // The budget follows the pool; lift it so only pressure admission can refuse below.
     assert!(be.vram_budget_bytes() <= 1536 * MIB);

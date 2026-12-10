@@ -10,10 +10,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Sources compiled for HIP: the portable CUDA translation units and the AMD-specific kernels in
-/// `rocm/`. The remaining CUDA translation units (CUTLASS, cuDNN, the CuTe and TMA FlashAttention
-/// kernels, SageAttention, SOL) have entry points in `rocm/dk_hip_unsupported.cpp`.
+/// `rocm/`, exported under `dk_rocm_k_*` via `rocm/include/dk_rocm_kernel_prefix.h`.
 const SOURCES: &[(&str, &str)] = &[
     ("kernels", "cuda/kernels.cu"),
     ("quant4", "cuda/quant4.cu"),
@@ -315,14 +315,49 @@ pub fn translate_ptx(src: &str, name: &str) -> Result<(String, String), String> 
 }
 
 fn run(cmd: &mut Command, what: &str) {
-    let status = cmd.status().unwrap_or_else(|e| panic!("failed to run {what}: {e}"));
-    assert!(status.success(), "{what} failed with {status}");
+    let out = cmd.output().unwrap_or_else(|e| panic!("failed to run {what}: {e}"));
+    if !out.status.success() {
+        panic!(
+            "{what} failed with {}:\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+fn newest_rocm_header_mtime(manifest: &Path) -> std::time::SystemTime {
+    let mut newest = std::time::SystemTime::UNIX_EPOCH;
+    for sub in ["rocm", "rocm/include", "cuda/ck", "cuda/ck/ops"] {
+        if let Ok(rd) = std::fs::read_dir(manifest.join(sub)) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if matches!(
+                    p.extension().and_then(|s| s.to_str()),
+                    Some("h" | "cuh" | "hpp")
+                ) {
+                    if let Ok(m) = ent.metadata().and_then(|m| m.modified()) {
+                        if m > newest {
+                            newest = m;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    newest
 }
 
 /// Builds the HIP kernel library when a HIP compiler is available. Returns false (and leaves the
 /// CPU stubs in place) when none is found.
 pub fn build() -> bool {
-    for v in ["HIP_PATH", "ROCM_PATH", "DK_ROCM_ARCH", "DK_FORCE_NO_ROCM"] {
+    for v in [
+        "HIP_PATH",
+        "ROCM_PATH",
+        "DK_ROCM_ARCH",
+        "DK_FORCE_NO_ROCM",
+        "DK_HIP_JOBS",
+    ] {
         println!("cargo:rerun-if-env-changed={v}");
     }
     println!("cargo:rerun-if-changed=rocm");
@@ -345,50 +380,138 @@ pub fn build() -> bool {
     let include = manifest.join("rocm/include");
     let archs = std::env::var("DK_ROCM_ARCH").unwrap_or_else(|_| DEFAULT_ARCHS.to_string());
     let obj_ext = if is_windows { "obj" } else { "o" };
+    let hdr_mtime = newest_rocm_header_mtime(&manifest);
+    let stamp_base = format!(
+        "hip={};archs={archs};win={is_windows}",
+        clang.display()
+    );
 
     let mut objects = Vec::new();
-    let mut jobs = Vec::new();
+    let mut jobs: Vec<(String, PathBuf, PathBuf, PathBuf, String, Command)> = Vec::new();
     for (stem, src) in SOURCES {
-        let text = std::fs::read_to_string(manifest.join(src)).unwrap_or_else(|e| panic!("read {src}: {e}"));
+        let src_full = manifest.join(src);
+        let text = std::fs::read_to_string(&src_full).unwrap_or_else(|e| panic!("read {src}: {e}"));
         let (translated, decls) = translate_ptx(&text, src).unwrap_or_else(|e| panic!("{e}"));
         let hip_src = out_dir.join(format!("{stem}.hip.cpp"));
-        let path = manifest.join(src).display().to_string().replace('\\', "/");
-        std::fs::write(&hip_src, format!("{decls}#line 1 \"{path}\"\n{translated}")).unwrap();
-        let obj = out_dir.join(format!("{stem}.{obj_ext}"));
-        let src_dir = manifest.join(src).parent().unwrap().to_path_buf();
+        let path = src_full.display().to_string().replace('\\', "/");
+        let rendered = format!("{decls}#line 1 \"{path}\"\n{translated}");
+        if std::fs::read_to_string(&hip_src).ok().as_deref() != Some(rendered.as_str()) {
+            std::fs::write(&hip_src, rendered).unwrap();
+        }
+        let obj = out_dir.join(format!("hip_{stem}.{obj_ext}"));
+        let stamp_path = out_dir.join(format!("hip_{stem}.hip.stamp"));
+        let src_dir = src_full.parent().unwrap().to_path_buf();
         let mut cmd = Command::new(&clang);
-        cmd.args(["-x", "hip", "-std=c++20", "-O3", "-DNDEBUG", "-fPIC", "-w"])
-            .arg(format!("-I{}", include.display()))
+        cmd.args([
+            "-x",
+            "hip",
+            "-std=c++20",
+            "-O3",
+            "-DNDEBUG",
+            "-Wno-unused-function",
+            "-Wno-unused-parameter",
+            "-Wno-unused-variable",
+            "-Wno-sign-compare",
+            "-Wno-unknown-pragmas",
+        ]);
+        if !is_windows {
+            cmd.arg("-fPIC");
+        }
+        cmd.arg(format!("-I{}", include.display()))
             // The translated copy lives in OUT_DIR, so the source's own directories are added for
             // its quoted includes.
             .arg(format!("-I{}", src_dir.display()))
             .arg(format!("-I{}", src_dir.parent().unwrap().display()))
+            .args(["-include", "dk_rocm_kernel_prefix.h"])
             .args(["-include", "dk_cuda_compat.h"]);
         for a in archs.split([';', ',']).map(str::trim).filter(|a| !a.is_empty()) {
             cmd.arg(format!("--offload-arch={a}"));
         }
         cmd.arg("-c").arg(&hip_src).arg("-o").arg(&obj);
-        objects.push(obj);
-        jobs.push((stem.to_string(), cmd));
+        objects.push(obj.clone());
+        jobs.push((
+            stem.to_string(),
+            src_full,
+            obj,
+            stamp_path,
+            stamp_base.clone(),
+            cmd,
+        ));
     }
-    for (stem, file) in [("dk_hip_shim", "rocm/dk_hip_shim.cpp"), ("dk_hip_unsupported", "rocm/dk_hip_unsupported.cpp")] {
-        let obj = out_dir.join(format!("{stem}.{obj_ext}"));
+    for (stem, file) in [("dk_hip_shim", "rocm/dk_hip_shim.cpp")] {
+        let src_full = manifest.join(file);
+        let obj = out_dir.join(format!("hip_{stem}.{obj_ext}"));
+        let stamp_path = out_dir.join(format!("hip_{stem}.hip.stamp"));
         let mut cmd = Command::new(&clang);
-        cmd.args(["-x", "c++", "-std=c++17", "-O2", "-fPIC", "-fvisibility=hidden"])
-            .arg(manifest.join(file))
-            .arg("-c")
-            .arg("-o")
-            .arg(&obj);
-        objects.push(obj);
-        jobs.push((stem.to_string(), cmd));
+        cmd.args([
+            "-x",
+            "c++",
+            "-std=c++17",
+            "-O2",
+            "-Wno-unused-parameter",
+        ]);
+        if !is_windows {
+            cmd.args(["-fPIC", "-fvisibility=hidden"]);
+        }
+        cmd.arg(&src_full).arg("-c").arg("-o").arg(&obj);
+        objects.push(obj.clone());
+        jobs.push((
+            stem.to_string(),
+            src_full,
+            obj,
+            stamp_path,
+            stamp_base.clone(),
+            cmd,
+        ));
     }
-    let handles: Vec<_> = jobs
-        .into_iter()
-        .map(|(stem, mut cmd)| std::thread::spawn(move || run(&mut cmd, &format!("HIP compile of {stem}"))))
-        .collect();
-    for h in handles {
-        h.join().expect("HIP compile thread panicked");
-    }
+
+    let default_workers = super::choose_nvcc_parallelism(true).0;
+    let num_workers = std::env::var("DK_HIP_JOBS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(default_workers)
+        .min(jobs.len().max(1));
+
+    let next_idx = AtomicUsize::new(0);
+    let jobs_mutex: Vec<std::sync::Mutex<Option<(String, PathBuf, PathBuf, PathBuf, String, Command)>>> =
+        jobs.into_iter().map(|j| std::sync::Mutex::new(Some(j))).collect();
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(num_workers);
+        for _ in 0..num_workers {
+            let next_ref = &next_idx;
+            let jobs_ref = &jobs_mutex;
+            handles.push(s.spawn(move || loop {
+                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                if idx >= jobs_ref.len() {
+                    break;
+                }
+                let Some((stem, src_full, obj, stamp_path, desired_stamp, mut cmd)) =
+                    jobs_ref[idx].lock().unwrap().take()
+                else {
+                    continue;
+                };
+                let stamp_ok = std::fs::read_to_string(&stamp_path).ok().as_deref()
+                    == Some(desired_stamp.as_str());
+                if stamp_ok {
+                    if let (Ok(om), Ok(sm)) = (
+                        std::fs::metadata(&obj).and_then(|m| m.modified()),
+                        std::fs::metadata(&src_full).and_then(|m| m.modified()),
+                    ) {
+                        if om >= sm.max(hdr_mtime) {
+                            continue;
+                        }
+                    }
+                }
+                run(&mut cmd, &format!("HIP compile of {stem}"));
+                std::fs::write(&stamp_path, &desired_stamp)
+                    .expect("Failed to write HIP object stamp");
+            }));
+        }
+        for h in handles {
+            h.join().expect("HIP compile thread panicked");
+        }
+    });
 
     let lib = out_dir.join(if is_windows { "dk_kernels_hip.lib" } else { "libdk_kernels_hip.a" });
     let _ = std::fs::remove_file(&lib);

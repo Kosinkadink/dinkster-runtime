@@ -5,9 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+cuda = ["dinkster-hal/cuda", "dinkster-kernels/cuda"]
 rocm = ["dinkster-hal/rocm", "dinkster-kernels/rocm"]
 metal = ["dinkster-hal/metal", "dinkster-kernels/metal"]
 xpu = ["dinkster-hal/xpu", "dinkster-kernels/xpu"]
+vulkan = ["dinkster-hal/vulkan", "dinkster-kernels/vulkan"]
 
 [dependencies]
 anyhow.workspace = true

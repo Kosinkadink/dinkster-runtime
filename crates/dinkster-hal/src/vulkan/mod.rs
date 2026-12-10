@@ -25,14 +25,64 @@ pub use stream::{BufRef, Event, Graph, Stream};
 
 use crate::{
     BackendCapabilities, BackendDriverHooks, BackendKind, BackendMemoryTelemetry, ComputeBackend,
-    DeviceBackend,
+    CudaBackend, DeviceBackend,
 };
 use anyhow::{anyhow, bail, Result};
-use context::{register_pinned_range, unregister_pinned_range, PINNED_ALIGN, PINNED_HOST_BYTES};
+use context::{
+    pinned_quota_bytes, register_pinned_range, unregister_pinned_range, PINNED_ALIGN,
+    PINNED_HOST_BYTES,
+};
 use std::alloc::Layout;
 use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+
+#[inline]
+pub(crate) fn pinned_align() -> usize {
+    PINNED_ALIGN
+}
+
+#[inline]
+pub(crate) fn pinned_host_used_bytes() -> usize {
+    PINNED_HOST_BYTES.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn pinned_host_quota_bytes() -> usize {
+    let any_wddm = contexts().iter().any(|c| c.wddm_mode().is_wddm());
+    pinned_quota_bytes(any_wddm)
+}
+
+pub(crate) fn register_host_pinned(base: usize, len: usize) {
+    register_pinned_range(base, len);
+    PINNED_HOST_BYTES.fetch_add(len, Ordering::Relaxed);
+}
+
+pub(crate) fn try_register_host_pinned(base: usize, len: usize) -> bool {
+    let quota = pinned_host_quota_bytes();
+    let used = PINNED_HOST_BYTES.load(Ordering::Relaxed);
+    if used.saturating_add(len) > quota {
+        return false;
+    }
+    register_host_pinned(base, len);
+    true
+}
+
+pub(crate) fn unregister_host_pinned(base: usize) {
+    let removed = context::take_pinned_range_len(base);
+    unregister_pinned_range(base);
+    if removed > 0 {
+        let mut cur = PINNED_HOST_BYTES.load(Ordering::Relaxed);
+        while let Err(seen) = PINNED_HOST_BYTES.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(removed),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = seen;
+        }
+    }
+}
 
 impl Stream {
     /// Enqueues a host-to-device copy of `len` bytes into device address `dst`.
@@ -113,6 +163,11 @@ unsafe impl Sync for PinnedHost {}
 impl PinnedHost {
     pub fn alloc(bytes: usize) -> Result<Self> {
         let len = bytes.max(1).div_ceil(PINNED_ALIGN) * PINNED_ALIGN;
+        let quota = pinned_host_quota_bytes();
+        let used = pinned_host_used_bytes();
+        if used.saturating_add(len) > quota {
+            bail!("pinned host allocation of {len} bytes exceeds pinned quota ({quota} bytes)");
+        }
         let layout = Layout::from_size_align(len, PINNED_ALIGN)?;
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         if ptr.is_null() {
@@ -157,9 +212,11 @@ impl Drop for PinnedHost {
     }
 }
 
-/// `DeviceBackend` for one Vulkan device.
+/// `DeviceBackend` for one Vulkan device, backed by a `BackendKind::Vulkan` [`CudaBackend`]
+/// handle so `VmmAllocation`, `PinnedHostBuffer`, `GpuEvent`, `CudaGraph`, and `BlockStreamer`
+/// run unchanged on Vulkan devices.
 pub struct VulkanBackend {
-    ctx: Arc<DeviceContext>,
+    inner: Arc<CudaBackend>,
 }
 
 impl VulkanBackend {
@@ -168,19 +225,22 @@ impl VulkanBackend {
     }
 
     pub fn open(device_ordinal: usize, vram_budget_bytes: usize) -> Result<Arc<Self>> {
-        let ctx = DeviceContext::open(device_ordinal, vram_budget_bytes)?;
-        if ctx.is_unified_memory() {
-            crate::HAS_INTEGRATED_GPU_ACTIVE.store(true, Ordering::Relaxed);
-        }
-        Ok(Arc::new(Self { ctx }))
+        let inner = CudaBackend::open_kind(BackendKind::Vulkan, device_ordinal, vram_budget_bytes)?;
+        Ok(Arc::new(Self { inner }))
     }
 
+    #[inline]
+    pub fn compute_handle(&self) -> &Arc<CudaBackend> {
+        &self.inner
+    }
+
+    #[inline]
     pub fn context(&self) -> &Arc<DeviceContext> {
-        &self.ctx
+        unsafe { &*(self.inner.raw.as_ptr() as *const Arc<DeviceContext>) }
     }
 
     pub fn set_budget_bytes(&self, bytes: usize) {
-        self.ctx.set_budget(bytes);
+        self.context().set_budget(bytes);
     }
 }
 
@@ -190,43 +250,49 @@ impl ComputeBackend for VulkanBackend {
     }
 
     fn vram_budget_bytes(&self) -> usize {
-        self.ctx.budget_bytes()
+        self.context().budget_bytes()
     }
 
     fn allocated_vram_bytes(&self) -> usize {
-        self.ctx.allocated_bytes()
+        self.context().allocated_bytes()
     }
 
     fn peak_vram_bytes(&self) -> usize {
-        self.ctx.peak_bytes()
+        self.context().peak_bytes()
     }
 
     fn hardware_used_delta_bytes(&self) -> usize {
-        self.ctx.hardware_used_delta_bytes()
+        self.context().hardware_used_delta_bytes()
     }
 
     fn reset_peak_stats(&self) {
-        self.ctx.reset_peak();
+        self.context().reset_peak();
     }
 
     fn sync_all(&self) -> Result<()> {
-        self.ctx.synchronize_all()
+        self.context().synchronize_all()
+    }
+
+    fn max_single_alloc_bytes(&self) -> usize {
+        self.context().max_single_alloc_bytes()
     }
 }
 
 impl DeviceBackend for VulkanBackend {
     fn device_ordinal(&self) -> usize {
-        self.ctx.ordinal()
+        self.context().ordinal()
     }
 
-    /// Vulkan has no per-thread current context.
-    fn bind_thread(&self) {}
+    fn bind_thread(&self) {
+        self.inner.bind_thread();
+    }
 
     fn capabilities(&self) -> BackendCapabilities {
-        let tel = self.ctx.telemetry();
+        let ctx = self.context();
+        let tel = ctx.telemetry();
         BackendCapabilities {
             kind: BackendKind::Vulkan,
-            device_ordinal: self.ctx.ordinal(),
+            device_ordinal: ctx.ordinal(),
             is_unified_memory: tel.is_integrated,
             is_wddm: tel.wddm_mode.is_wddm(),
             supports_vmm: true,
@@ -240,54 +306,53 @@ impl DeviceBackend for VulkanBackend {
     }
 
     fn unified_memory_telemetry(&self) -> BackendMemoryTelemetry {
-        BackendMemoryTelemetry::from(self.ctx.telemetry())
+        BackendMemoryTelemetry::from(self.context().telemetry())
     }
 
     fn vram_pressure_deficit(&self, min_free_headroom: usize) -> usize {
-        self.ctx.pressure_deficit(min_free_headroom)
+        self.context().pressure_deficit(min_free_headroom)
     }
 
     fn free_hardware_vram_bytes(&self) -> usize {
-        self.ctx.free_hardware_bytes()
+        self.context().free_hardware_bytes()
     }
 
     fn vmm_granularity(&self) -> usize {
-        self.ctx.granularity()
+        self.context().granularity()
     }
 
     fn workspace_ptr_and_cap(&self) -> (*mut c_void, usize) {
-        let (addr, cap) = self.ctx.workspace();
+        let (addr, cap) = self.context().workspace();
         (addr as *mut c_void, cap)
     }
 
     fn compute_queue_raw(&self) -> *mut c_void {
-        self.ctx.compute.as_raw()
+        self.context().compute.as_raw()
     }
 
     fn dma_queue_raw(&self) -> *mut c_void {
-        self.ctx.dma.as_raw()
+        self.context().dma.as_raw()
     }
 
     fn sync_compute(&self) -> Result<()> {
-        self.ctx.compute.synchronize()
+        self.context().compute.synchronize()
     }
 
     fn sync_dma(&self) -> Result<()> {
-        self.ctx.dma.synchronize()
+        self.context().dma.synchronize()
     }
 
     unsafe fn copy_h2d_sync(&self, dst: *mut c_void, src: &[u8]) -> Result<()> {
-        self.ctx
-            .compute
-            .memcpy_h2d(dst as u64, src.as_ptr(), src.len())?;
-        self.ctx.compute.synchronize()
+        let ctx = self.context();
+        ctx.compute.memcpy_h2d(dst as u64, src.as_ptr(), src.len())?;
+        ctx.compute.synchronize()
     }
 
     unsafe fn copy_d2h_sync(&self, dst: &mut [u8], src: *const c_void) -> Result<()> {
-        self.ctx
-            .compute
+        let ctx = self.context();
+        ctx.compute
             .memcpy_d2h(dst.as_mut_ptr(), src as u64, dst.len())?;
-        self.ctx.compute.synchronize()
+        ctx.compute.synchronize()
     }
 }
 

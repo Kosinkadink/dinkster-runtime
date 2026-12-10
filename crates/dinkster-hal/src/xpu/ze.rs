@@ -379,6 +379,7 @@ ze_table! {
         zeDeviceGetCommandQueueGroupProperties(Handle, *mut u32, *mut CommandQueueGroupProperties);
         zeDriverGetExtensionFunctionAddress(Handle, *const c_char, *mut *mut c_void);
         zeContextCreate(Handle, *const ContextDesc, *mut Handle);
+        zeContextDestroy(Handle);
         zeCommandListCreateImmediate(Handle, Handle, *const CommandQueueDesc, *mut Handle);
         zeCommandListCreate(Handle, Handle, *const CommandListDesc, *mut Handle);
         zeCommandListClose(Handle);
@@ -417,9 +418,11 @@ ze_table! {
         zeMemOpenIpcHandle(Handle, Handle, IpcMemHandle, u32, *mut *mut c_void);
         zeMemCloseIpcHandle(Handle, *const c_void);
         zeModuleCreate(Handle, Handle, *const ModuleDesc, *mut Handle, *mut Handle);
+        zeModuleDestroy(Handle);
         zeModuleBuildLogGetString(Handle, *mut usize, *mut c_char);
         zeModuleBuildLogDestroy(Handle);
         zeKernelCreate(Handle, *const KernelDesc, *mut Handle);
+        zeKernelDestroy(Handle);
         zeKernelSetGroupSize(Handle, u32, u32, u32);
         zeKernelSetArgumentValue(Handle, u32, usize, *const c_void);
         zeCommandListAppendLaunchKernel(Handle, Handle, *const GroupCount, Handle, u32, *mut Handle);

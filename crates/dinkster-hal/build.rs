@@ -5,8 +5,8 @@ use std::process::Command;
 #[path = "metal/build_metal.rs"]
 mod build_metal;
 
-/// Builds the Metal HAL shim, which exports the `dk_*` C ABI in place of `cuda/hal.cu`.
-/// Returns `false` off macOS, where the `metal` feature keeps the CPU stubs.
+/// Builds the Metal HAL shim, exporting all HAL C entry points under `dk_metal_hal_*`.
+/// Returns `false` off macOS, where the `metal` feature compiles without Objective-C shims.
 #[cfg(feature = "metal")]
 fn build_metal_hal() -> bool {
     if !build_metal::target_is_macos() {
@@ -14,8 +14,14 @@ fn build_metal_hal() -> bool {
     }
     let dir = Path::new("metal");
     println!("cargo:rerun-if-changed=metal/dk_metal.h");
+    println!("cargo:rerun-if-changed=metal/dk_hal_metal_prefix.h");
     build_metal::embed_msl("dk_hal_msl.h", &[("DK_MSL_HAL", &[&dir.join("hal_kernels.metal")])]);
-    build_metal::compile_objc_static("dk_hal_metal", &[&dir.join("metal_hal.m")], &[dir]);
+    build_metal::compile_objc_static_with_prefix(
+        "dk_hal_metal",
+        &[&dir.join("metal_hal.m")],
+        &[dir],
+        Some(&dir.join("dk_hal_metal_prefix.h")),
+    );
     true
 }
 
@@ -207,6 +213,8 @@ fn build_nvcc_command(nvcc: &Path, launcher: Option<&str>) -> Command {
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(dk_no_cuda)");
+    println!("cargo:rustc-check-cfg=cfg(dk_has_cuda_hal)");
+    println!("cargo:rustc-check-cfg=cfg(dk_has_metal_hal)");
     println!("cargo:rerun-if-changed=cuda/hal.cu");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
@@ -217,8 +225,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CMAKE_CUDA_COMPILER_LAUNCHER");
 
     #[cfg(feature = "metal")]
-    if std::env::var_os("CARGO_FEATURE_CUDA").is_none() && build_metal_hal() {
-        return;
+    if build_metal_hal() {
+        println!("cargo:rustc-cfg=dk_has_metal_hal");
     }
 
     if std::env::var_os("CARGO_FEATURE_CUDA").is_none() {
@@ -228,11 +236,12 @@ fn main() {
 
     let Some(cuda_root) = find_cuda_root() else {
         println!(
-            "cargo:warning=CUDA Toolkit (nvcc) not found; building dinkster-hal with CPU stubs"
+            "cargo:warning=CUDA Toolkit (nvcc) not found; building dinkster-hal without CUDA HAL"
         );
         println!("cargo:rustc-cfg=dk_no_cuda");
         return;
     };
+    println!("cargo:rustc-cfg=dk_has_cuda_hal");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();

@@ -4,14 +4,14 @@
 //! `C[M, N] = alpha * A[M, K] * B[N, K]^T + beta * C + bias[N]`, with the bias in the output
 //! type (FP32 for the BF16 -> FP32 variant) and FP32 (or exact INT32) accumulation.
 
-use super::device::{ctx_ref, dk_cuda_compute_stream, ip_has_xmx};
+use super::device::{ctx_ref, dk_cuda_compute_stream, ip_has_xmx16};
 use super::runtime::{launch, prepare, Arg, Program};
 use crate::RawCudaCtx;
 use std::ffi::c_void;
 
 static GEMM: Program = Program {
     name: "gemm.cl",
-    source: include_str!("../../xpu/gemm.cl"),
+    source: include_str!("gemm.cl"),
     options: "-cl-std=CL3.0",
 };
 
@@ -55,9 +55,9 @@ unsafe fn gemm_nt(
     let Some(g) = groups(m, n) else {
         return if m == 0 || n == 0 { 0 } else { -1 };
     };
-    // BF16 / FP16 inputs run on the XMX matrix engines when K fills whole 16-deep steps;
+    // BF16 / FP16 inputs run on the 16-wide XMX matrix engines when K fills whole 16-deep steps;
     // each work-group of four sub-groups covers 128 x 32 outputs.
-    let xmx = ctx_ref(ctx).is_some_and(|c| ip_has_xmx(c.ip_version));
+    let xmx = ctx_ref(ctx).is_some_and(|c| ip_has_xmx16(c.ip_version, c.props.physical_eu_simd_width));
     if xmx
         && (in_code == 1 || in_code == 2)
         && k % 16 == 0

@@ -2,11 +2,13 @@
 /target-*/
 /.docker-cache/
 /dist/
+benches/**/Cargo.lock
 **/*.rs.bk
 *.safetensors
 *.gguf
 *.mp4
 *.wav
+*.png
 *.f32
 *.npy
 __pycache__/

@@ -207,9 +207,9 @@ unsafe fn cuda_dequant_gguf(
 pub static CUDA_KERNEL_DISPATCH: KernelDispatch = KernelDispatch {
     backend_name: "cuda",
     tiers: KernelTierSupport {
-        tier1_functional_complete: !cfg!(dk_no_cuda),
-        tier2_native_lowbit_matrix: !cfg!(dk_no_cuda),
-        tier3_block_sparse_spark: !cfg!(dk_no_cuda),
+        tier1_functional_complete: cfg!(dk_has_cuda_kernels),
+        tier2_native_lowbit_matrix: cfg!(dk_has_cuda_kernels),
+        tier3_block_sparse_spark: cfg!(dk_has_cuda_kernels),
     },
     set_attention_workspace: cuda_set_ws,
     flash_attn_bf16_strided: crate::flash_attn_bf16_strided_out_checked,
@@ -218,9 +218,8 @@ pub static CUDA_KERNEL_DISPATCH: KernelDispatch = KernelDispatch {
     dequant_gguf_tile: cuda_dequant_gguf,
 };
 
-/// AMD ROCm / HIP kernels: the CUDA reference kernels compiled for HIP (see `rocm/build_hip.rs`)
-/// behind the same entry points, so the table reuses the CUDA wrappers.
-#[cfg(all(feature = "rocm", not(feature = "cuda")))]
+/// AMD ROCm / HIP kernel dispatch descriptor.
+#[cfg(feature = "rocm")]
 pub static ROCM_KERNEL_DISPATCH: KernelDispatch = KernelDispatch {
     backend_name: "rocm",
     tiers: KernelTierSupport {
@@ -235,6 +234,21 @@ pub static ROCM_KERNEL_DISPATCH: KernelDispatch = KernelDispatch {
     dequant_gguf_tile: cuda_dequant_gguf,
 };
 
+#[cfg(feature = "vulkan")]
+pub static VULKAN_KERNEL_DISPATCH: KernelDispatch = KernelDispatch {
+    backend_name: "vulkan",
+    tiers: KernelTierSupport {
+        tier1_functional_complete: false,
+        tier2_native_lowbit_matrix: false,
+        tier3_block_sparse_spark: false,
+    },
+    set_attention_workspace: stub_set_ws,
+    flash_attn_bf16_strided: stub_flash_attn_unsupported,
+    flash_attn_f16_strided: stub_flash_attn_unsupported,
+    dequant_fp8_tile: stub_dequant_fp8,
+    dequant_gguf_tile: stub_dequant_gguf,
+};
+
 fn registered_dispatches() -> &'static RwLock<Vec<&'static KernelDispatch>> {
     static REG: OnceLock<RwLock<Vec<&'static KernelDispatch>>> = OnceLock::new();
     REG.get_or_init(|| {
@@ -242,12 +256,14 @@ fn registered_dispatches() -> &'static RwLock<Vec<&'static KernelDispatch>> {
         if cfg!(feature = "cuda") {
             v.push(&CUDA_KERNEL_DISPATCH);
         }
-        #[cfg(all(feature = "metal", not(feature = "cuda"), target_os = "macos"))]
-        v.push(&crate::metal::METAL_KERNEL_DISPATCH);
-        #[cfg(all(feature = "rocm", not(feature = "cuda")))]
+        #[cfg(feature = "rocm")]
         v.push(&ROCM_KERNEL_DISPATCH);
-        #[cfg(all(dk_no_cuda, feature = "xpu"))]
+        #[cfg(dk_has_metal_kernels)]
+        v.push(&crate::metal::METAL_KERNEL_DISPATCH);
+        #[cfg(feature = "xpu")]
         v.push(&crate::xpu::XPU_KERNEL_DISPATCH);
+        #[cfg(feature = "vulkan")]
+        v.push(&VULKAN_KERNEL_DISPATCH);
         v.push(&CPU_STUB_KERNEL_DISPATCH);
         RwLock::new(v)
     })
@@ -276,7 +292,7 @@ pub fn kernel_dispatch_for(backend_name: &str) -> Option<&'static KernelDispatch
         .find(|d| d.backend_name.eq_ignore_ascii_case(backend_name.trim()))
 }
 
-/// Returns the highest-priority active `KernelDispatch` table (`DK_BACKEND` override if set).
+/// Returns the active thread's `KernelDispatch` table (`DK_BACKEND` override if set).
 pub fn default_kernel_dispatch() -> &'static KernelDispatch {
     if let Ok(raw) = std::env::var("DK_BACKEND") {
         let t = raw.trim();
@@ -286,10 +302,9 @@ pub fn default_kernel_dispatch() -> &'static KernelDispatch {
             }
         }
     }
-    if let Ok(list) = registered_dispatches().read() {
-        if let Some(&first) = list.first() {
-            return first;
-        }
+    let active_kind = dinkster_hal::active_thread_backend_kind();
+    if let Some(found) = kernel_dispatch_for(active_kind.as_str()) {
+        return found;
     }
     &CPU_STUB_KERNEL_DISPATCH
 }
@@ -304,7 +319,7 @@ mod tests {
         if cfg!(feature = "cuda") {
             let cuda = kernel_dispatch_for("cuda").expect("cuda dispatch registered");
             assert_eq!(cuda.backend_name, "cuda");
-            assert_eq!(cuda.tiers.tier1_functional_complete, !cfg!(dk_no_cuda));
+            assert_eq!(cuda.tiers.tier1_functional_complete, cfg!(dk_has_cuda_kernels));
         }
 
         static MOCK_VULKAN_DISPATCH: KernelDispatch = KernelDispatch {

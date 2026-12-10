@@ -4,19 +4,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 #[cfg(feature = "metal")]
-#[path = "../dinkster-hal/metal/build_metal.rs"]
+#[path = "metal/build_metal.rs"]
 mod build_metal;
 
-/// Builds the Metal kernel library, which exports the kernels' C ABI in place of `cuda/`.
-/// Returns `false` off macOS, where the `metal` feature keeps the CPU stubs.
+/// Builds the Metal kernel library, exporting all implemented C entry points under `dk_metal_k_*`.
+/// Returns `false` off macOS, where the `metal` feature compiles without Objective-C shims.
 #[cfg(feature = "metal")]
 fn build_metal_kernels() -> bool {
     if !build_metal::target_is_macos() {
         return false;
     }
     let dir = Path::new("metal");
-    let hal_dir = Path::new("../dinkster-hal/metal");
-    println!("cargo:rerun-if-changed=../dinkster-hal/metal/dk_metal.h");
     println!("cargo:rerun-if-changed=metal");
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .expect("read metal/")
@@ -35,7 +33,12 @@ fn build_metal_kernels() -> bool {
     build_metal::embed_msl("dk_kernels_msl.h", &[("DK_MSL_KERNELS", &msl_refs)]);
     let objc: Vec<&Path> =
         files.iter().filter(|p| has_ext(p, "m") || has_ext(p, "c")).map(PathBuf::as_path).collect();
-    build_metal::compile_objc_static("dk_kernels_metal", &objc, &[dir, hal_dir]);
+    build_metal::compile_objc_static_with_prefix(
+        "dk_kernels_metal",
+        &objc,
+        &[dir],
+        Some(&dir.join("dk_metal_kernel_prefix.h")),
+    );
     true
 }
 
@@ -532,12 +535,61 @@ impl Sha256 {
     }
 }
 
-fn collect_cuda_headers(dir: &Path, acc: &mut Vec<PathBuf>) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TuFatbinScope {
+    FullAmperePlus,
+    HostOnly,
+    Sm90Plus,
+    Sm120BlockScaledOnly,
+}
+
+fn tu_fatbin_scope(stem: &str) -> TuFatbinScope {
+    match stem {
+        "cudnn_sdpa" => TuFatbinScope::HostOnly,
+        "fa_tma_ws" => TuFatbinScope::Sm90Plus,
+        "sage3_nvfp4" => TuFatbinScope::Sm120BlockScaledOnly,
+        _ => TuFatbinScope::FullAmperePlus,
+    }
+}
+
+impl TuFatbinScope {
+    fn stamp_suffix(self) -> &'static str {
+        match self {
+            TuFatbinScope::FullAmperePlus => "",
+            TuFatbinScope::HostOnly => ";scope=host",
+            TuFatbinScope::Sm90Plus => ";scope=sm90p",
+            TuFatbinScope::Sm120BlockScaledOnly => ";scope=sm120bs",
+        }
+    }
+}
+
+struct CudaHeaderDigests {
+    root: String,
+    fa2: String,
+    sage3: String,
+    ck: String,
+}
+
+impl CudaHeaderDigests {
+    fn for_source<'a>(&'a self, src: &str) -> &'a str {
+        if src.starts_with("cuda/fa2/") {
+            &self.fa2
+        } else if src.starts_with("cuda/sage3/") {
+            &self.sage3
+        } else if src.starts_with("cuda/ck/") {
+            &self.ck
+        } else {
+            &self.root
+        }
+    }
+}
+
+fn collect_cuda_headers_recursive(dir: &Path, acc: &mut Vec<PathBuf>) {
     if let Ok(rd) = std::fs::read_dir(dir) {
         for ent in rd.flatten() {
             let p = ent.path();
             if p.is_dir() {
-                collect_cuda_headers(&p, acc);
+                collect_cuda_headers_recursive(&p, acc);
             } else if matches!(
                 p.extension().and_then(|s| s.to_str()),
                 Some("h" | "cuh" | "hpp")
@@ -548,22 +600,29 @@ fn collect_cuda_headers(dir: &Path, acc: &mut Vec<PathBuf>) {
     }
 }
 
-fn compute_cuda_headers_digest(nvcc: &Path, cutlass_inc: Option<&Path>) -> String {
-    let mut hasher = Sha256::new();
-    let nvcc_ver = Command::new(nvcc)
-        .arg("--version")
-        .output()
-        .map(|o| o.stdout)
-        .unwrap_or_default();
-    hasher.update(&nvcc_ver);
-    if let Some(ci) = cutlass_inc {
-        if let Ok(ver_bytes) = std::fs::read(ci.join("cutlass/version.h")) {
-            hasher.update(b"cutlass:");
-            hasher.update(&ver_bytes);
+fn collect_cuda_headers_shallow(dir: &Path, acc: &mut Vec<PathBuf>) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file()
+                && matches!(
+                    p.extension().and_then(|s| s.to_str()),
+                    Some("h" | "cuh" | "hpp")
+                )
+            {
+                acc.push(p);
+            }
         }
     }
-    let mut headers = Vec::new();
-    collect_cuda_headers(Path::new("cuda"), &mut headers);
+}
+
+fn hash_header_list(nvcc_ver: &[u8], cutlass_ver: Option<&[u8]>, mut headers: Vec<PathBuf>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(nvcc_ver);
+    if let Some(cv) = cutlass_ver {
+        hasher.update(b"cutlass:");
+        hasher.update(cv);
+    }
     headers.sort();
     for hp in headers {
         let rel = hp.to_string_lossy().replace('\\', "/");
@@ -577,8 +636,39 @@ fn compute_cuda_headers_digest(nvcc: &Path, cutlass_inc: Option<&Path>) -> Strin
     hasher.finalize_hex()
 }
 
+fn compute_cuda_header_digests(nvcc: &Path, cutlass_inc: Option<&Path>) -> CudaHeaderDigests {
+    let nvcc_ver = Command::new(nvcc)
+        .arg("--version")
+        .output()
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+    let cutlass_ver = cutlass_inc.and_then(|ci| std::fs::read(ci.join("cutlass/version.h")).ok());
+
+    let mut root_hdrs = Vec::new();
+    collect_cuda_headers_shallow(Path::new("cuda"), &mut root_hdrs);
+
+    let mut fa2_hdrs = root_hdrs.clone();
+    collect_cuda_headers_recursive(Path::new("cuda/fa2"), &mut fa2_hdrs);
+
+    let mut sage3_hdrs = root_hdrs.clone();
+    collect_cuda_headers_recursive(Path::new("cuda/sage3"), &mut sage3_hdrs);
+
+    let mut ck_hdrs = root_hdrs.clone();
+    collect_cuda_headers_recursive(Path::new("cuda/ck"), &mut ck_hdrs);
+
+    CudaHeaderDigests {
+        root: hash_header_list(&nvcc_ver, None, root_hdrs),
+        fa2: hash_header_list(&nvcc_ver, cutlass_ver.as_deref(), fa2_hdrs),
+        sage3: hash_header_list(&nvcc_ver, cutlass_ver.as_deref(), sage3_hdrs),
+        ck: hash_header_list(&nvcc_ver, cutlass_ver.as_deref(), ck_hdrs),
+    }
+}
+
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(dk_no_cuda)");
+    println!("cargo:rustc-check-cfg=cfg(dk_has_cuda_kernels)");
+    println!("cargo:rustc-check-cfg=cfg(dk_rocm_kernels)");
+    println!("cargo:rustc-check-cfg=cfg(dk_has_metal_kernels)");
     println!("cargo:rerun-if-changed=cuda/kernels.cu");
     println!("cargo:rerun-if-changed=cuda/quant4.cu");
     println!("cargo:rerun-if-changed=cuda/vae3d_dit_te.cu");
@@ -600,12 +690,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=DK_CUDA_OBJ_CACHE_DIR");
 
     #[cfg(feature = "metal")]
-    if std::env::var_os("CARGO_FEATURE_CUDA").is_none() && build_metal_kernels() {
-        return;
+    if build_metal_kernels() {
+        println!("cargo:rustc-cfg=dk_has_metal_kernels");
     }
     #[cfg(feature = "rocm")]
-    if std::env::var_os("CARGO_FEATURE_CUDA").is_none() && build_hip::build() {
-        return;
+    {
+        let _ = build_hip::build();
     }
 
     if std::env::var_os("CARGO_FEATURE_CUDA").is_none() {
@@ -614,10 +704,11 @@ fn main() {
     }
 
     let Some(cuda_root) = find_cuda_root() else {
-        println!("cargo:warning=CUDA Toolkit (nvcc) not found; building dinkster-kernels with CPU stubs");
+        println!("cargo:warning=CUDA Toolkit (nvcc) not found; building dinkster-kernels without CUDA kernels");
         println!("cargo:rustc-cfg=dk_no_cuda");
         return;
     };
+    println!("cargo:rustc-cfg=dk_has_cuda_kernels");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -727,17 +818,23 @@ fn main() {
         None
     };
 
-    let obj_cache_dir = std::env::var("DK_CUDA_OBJ_CACHE_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    let obj_cache_dir = match std::env::var("DK_CUDA_OBJ_CACHE_DIR") {
+        Ok(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        }
+        Err(_) => out_dir.ancestors().nth(3).map(|p| p.join(".cuda-obj-cache")),
+    };
     if let Some(ref cdir) = obj_cache_dir {
         let _ = std::fs::create_dir_all(cdir);
     }
-    let headers_digest = obj_cache_dir
+    let header_digests = obj_cache_dir
         .as_ref()
-        .map(|_| compute_cuda_headers_digest(&nvcc, cutlass_inc.as_deref()));
+        .map(|_| compute_cuda_header_digests(&nvcc, cutlass_inc.as_deref()));
 
     let (num_workers, light_threads, heavy_threads) = choose_nvcc_parallelism(fatbin);
     eprintln!(
@@ -750,6 +847,8 @@ fn main() {
         win_cuda_shim.is_some()
     );
 
+    let active_cache_files: std::sync::Mutex<Vec<String>> =
+        std::sync::Mutex::new(Vec::with_capacity(sources.len()));
     let next_idx = AtomicUsize::new(0);
     let cuda_inc = cuda_root.join("include");
     thread::scope(|s| {
@@ -769,7 +868,8 @@ fn main() {
             let desired_stamp_base = desired_stamp.as_str();
             let obj_paths_ref = &obj_paths;
             let obj_cache_ref = obj_cache_dir.as_deref();
-            let headers_digest_ref = headers_digest.as_deref();
+            let header_digests_ref = header_digests.as_ref();
+            let active_cache_ref = &active_cache_files;
 
             handles.push(s.spawn(move || {
                 loop {
@@ -780,16 +880,44 @@ fn main() {
                     let (stem, src) = sources[idx];
                     let obj_path = &obj_paths_ref[idx];
                     let obj_stamp_path = out_dir_ref.join(format!("{stem}.stamp"));
+                    let scope = tu_fatbin_scope(stem);
                     let need_blackwell_blockscaled =
                         stem == "quant4" || stem == "sage3_nvfp4" || stem == "fa_tma_ws";
                     let uses_tma = need_blackwell_blockscaled
                         || stem == "ck_int8_linear"
                         || stem == "ck_cutlass_int8";
+                    let scope_sfx = if fatbin { scope.stamp_suffix() } else { "" };
                     let desired_stamp = format!(
-                        "{desired_stamp_base};blkscaled={need_blackwell_blockscaled};zccpp={};wintm64={}",
+                        "{desired_stamp_base};blkscaled={need_blackwell_blockscaled};zccpp={};wintm64={}{scope_sfx}",
                         is_windows && uses_tma,
                         win_shim_ref.is_some()
                     );
+
+                    let cache_key_name =
+                        if let (Some(_), Some(hdigs)) = (obj_cache_ref, header_digests_ref) {
+                            let hdig = hdigs.for_source(src);
+                            let mut h = Sha256::new();
+                            h.update(b"dk-cuda-obj-v2:");
+                            h.update(hdig.as_bytes());
+                            h.update(b";stamp=");
+                            h.update(desired_stamp.as_bytes());
+                            h.update(b";cutlass=");
+                            h.update(if cutlass_inc_ref.is_some() { b"1" } else { b"0" });
+                            h.update(b";stem=");
+                            h.update(stem.as_bytes());
+                            h.update(b";src=");
+                            if let Ok(src_bytes) = std::fs::read(src) {
+                                h.update(&src_bytes);
+                            }
+                            let key = h.finalize_hex();
+                            let fname = format!("{stem}-{key}.{obj_ext}");
+                            if let Ok(mut guard) = active_cache_ref.lock() {
+                                guard.push(fname.clone());
+                            }
+                            Some(fname)
+                        } else {
+                            None
+                        };
 
                     let obj_stamp_ok =
                         std::fs::read_to_string(&obj_stamp_path).ok().as_deref()
@@ -809,28 +937,22 @@ fn main() {
                                 sm
                             };
                             if om >= dep_m {
+                                if let (Some(cdir), Some(ref fname)) =
+                                    (obj_cache_ref, &cache_key_name)
+                                {
+                                    let entry = cdir.join(fname);
+                                    if !entry.exists() {
+                                        let _ = std::fs::copy(obj_path, &entry);
+                                    }
+                                }
                                 continue;
                             }
                         }
                     }
 
                     let cache_entry_path =
-                        if let (Some(cdir), Some(hdig)) = (obj_cache_ref, headers_digest_ref) {
-                            let mut h = Sha256::new();
-                            h.update(b"dk-cuda-obj-v1:");
-                            h.update(hdig.as_bytes());
-                            h.update(b";stamp=");
-                            h.update(desired_stamp.as_bytes());
-                            h.update(b";cutlass=");
-                            h.update(if cutlass_inc_ref.is_some() { b"1" } else { b"0" });
-                            h.update(b";stem=");
-                            h.update(stem.as_bytes());
-                            h.update(b";src=");
-                            if let Ok(src_bytes) = std::fs::read(src) {
-                                h.update(&src_bytes);
-                            }
-                            let key = h.finalize_hex();
-                            let entry = cdir.join(format!("{stem}-{key}.{obj_ext}"));
+                        if let (Some(cdir), Some(fname)) = (obj_cache_ref, cache_key_name) {
+                            let entry = cdir.join(fname);
                             if let Ok(meta) = std::fs::metadata(&entry) {
                                 if meta.len() > 0 && std::fs::copy(&entry, obj_path).is_ok() {
                                     std::fs::write(&obj_stamp_path, &desired_stamp)
@@ -868,45 +990,93 @@ fn main() {
                         cmd.arg("--compress-mode=size");
                     }
                     if fatbin {
-                        let inner_threads = if is_heavy_cutlass_tu(stem) {
-                            heavy_threads
-                        } else {
-                            light_threads
-                        };
-                        cmd.arg("--threads").arg(inner_threads.to_string());
-                        cmd.args([
-                            "-gencode=arch=compute_80,code=sm_80",
-                            "-gencode=arch=compute_86,code=sm_86",
-                            "-gencode=arch=compute_89,code=sm_89",
-                            "-gencode=arch=compute_90,code=sm_90",
-                        ]);
-                        if caps.has_sm100f {
-                            cmd.arg("-gencode=arch=compute_100f,code=sm_100f");
-                        }
-                        if need_blackwell_blockscaled {
-                            if caps.has_sm120f {
+                        match scope {
+                            TuFatbinScope::HostOnly => {
                                 cmd.args([
-                                    "-gencode=arch=compute_120f,code=sm_120f",
-                                    "-gencode=arch=compute_120,code=compute_120",
-                                    "-DDK_HAVE_SM120A_FP4=1",
-                                ]);
-                            } else {
-                                cmd.args([
-                                    "-gencode=arch=compute_120a,code=sm_120a",
-                                    "-gencode=arch=compute_120,code=compute_120",
-                                    "-DDK_HAVE_SM120A_FP4=1",
+                                    "--threads",
+                                    "1",
+                                    "-gencode=arch=compute_80,code=sm_80",
                                 ]);
                             }
-                        } else if caps.has_sm120f {
-                            cmd.args([
-                                "-gencode=arch=compute_120f,code=sm_120f",
-                                "-gencode=arch=compute_120,code=compute_120",
-                            ]);
-                        } else {
-                            cmd.args([
-                                "-gencode=arch=compute_120,code=sm_120",
-                                "-gencode=arch=compute_120,code=compute_120",
-                            ]);
+                            TuFatbinScope::Sm120BlockScaledOnly => {
+                                cmd.args(["--threads", "1"]);
+                                if caps.has_sm120f {
+                                    cmd.args([
+                                        "-gencode=arch=compute_120f,code=sm_120f",
+                                        "-gencode=arch=compute_120,code=compute_120",
+                                        "-DDK_HAVE_SM120A_FP4=1",
+                                    ]);
+                                } else {
+                                    cmd.args([
+                                        "-gencode=arch=compute_120a,code=sm_120a",
+                                        "-gencode=arch=compute_120,code=compute_120",
+                                        "-DDK_HAVE_SM120A_FP4=1",
+                                    ]);
+                                }
+                            }
+                            TuFatbinScope::Sm90Plus => {
+                                let inner_threads = heavy_threads;
+                                cmd.arg("--threads").arg(inner_threads.to_string());
+                                cmd.arg("-gencode=arch=compute_90,code=sm_90");
+                                if caps.has_sm100f {
+                                    cmd.arg("-gencode=arch=compute_100f,code=sm_100f");
+                                }
+                                if caps.has_sm120f {
+                                    cmd.args([
+                                        "-gencode=arch=compute_120f,code=sm_120f",
+                                        "-gencode=arch=compute_120,code=compute_120",
+                                        "-DDK_HAVE_SM120A_FP4=1",
+                                    ]);
+                                } else {
+                                    cmd.args([
+                                        "-gencode=arch=compute_120a,code=sm_120a",
+                                        "-gencode=arch=compute_120,code=compute_120",
+                                        "-DDK_HAVE_SM120A_FP4=1",
+                                    ]);
+                                }
+                            }
+                            TuFatbinScope::FullAmperePlus => {
+                                let inner_threads = if is_heavy_cutlass_tu(stem) {
+                                    heavy_threads
+                                } else {
+                                    light_threads
+                                };
+                                cmd.arg("--threads").arg(inner_threads.to_string());
+                                cmd.args([
+                                    "-gencode=arch=compute_80,code=sm_80",
+                                    "-gencode=arch=compute_86,code=sm_86",
+                                    "-gencode=arch=compute_89,code=sm_89",
+                                    "-gencode=arch=compute_90,code=sm_90",
+                                ]);
+                                if caps.has_sm100f {
+                                    cmd.arg("-gencode=arch=compute_100f,code=sm_100f");
+                                }
+                                if need_blackwell_blockscaled {
+                                    if caps.has_sm120f {
+                                        cmd.args([
+                                            "-gencode=arch=compute_120f,code=sm_120f",
+                                            "-gencode=arch=compute_120,code=compute_120",
+                                            "-DDK_HAVE_SM120A_FP4=1",
+                                        ]);
+                                    } else {
+                                        cmd.args([
+                                            "-gencode=arch=compute_120a,code=sm_120a",
+                                            "-gencode=arch=compute_120,code=compute_120",
+                                            "-DDK_HAVE_SM120A_FP4=1",
+                                        ]);
+                                    }
+                                } else if caps.has_sm120f {
+                                    cmd.args([
+                                        "-gencode=arch=compute_120f,code=sm_120f",
+                                        "-gencode=arch=compute_120,code=compute_120",
+                                    ]);
+                                } else {
+                                    cmd.args([
+                                        "-gencode=arch=compute_120,code=sm_120",
+                                        "-gencode=arch=compute_120,code=compute_120",
+                                    ]);
+                                }
+                            }
                         }
                     } else if need_blackwell_blockscaled
                         && (arch_ref == "sm_120" || arch_ref == "sm_120f" || arch_ref == "sm_120a")
@@ -1001,6 +1171,20 @@ fn main() {
             h.join().expect("nvcc worker thread panicked");
         }
     });
+
+    if let Some(ref cdir) = obj_cache_dir {
+        if let Ok(active) = active_cache_files.into_inner() {
+            if let Ok(rd) = std::fs::read_dir(cdir) {
+                for ent in rd.flatten() {
+                    let fname = ent.file_name().to_string_lossy().to_string();
+                    let is_obj = fname.ends_with(&format!(".{obj_ext}"));
+                    if is_obj && !active.iter().any(|a| a == &fname) {
+                        let _ = std::fs::remove_file(ent.path());
+                    }
+                }
+            }
+        }
+    }
 
     if is_windows {
         let lib_path = out_dir.join("dk_kernels_cuda.lib");

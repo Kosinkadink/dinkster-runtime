@@ -18,6 +18,9 @@ const STAGING_POOL_MAX_BYTES: usize = 256 << 20;
 /// Alignment and size rounding of pinned host allocations, a multiple of every driver's
 /// `minImportedHostPointerAlignment`.
 pub const PINNED_ALIGN: usize = 64 << 10;
+/// Maximum size of a single `VK_EXT_external_memory_host` `VkBuffer` slice so multi-gigabyte
+/// `PinnedHostBuffer` allocations never exceed 32-bit `maxBufferSize` limits on RADV/ANV.
+const HOST_IMPORT_SLICE_BYTES: usize = 1 << 30;
 
 /// Error codes shared with `dk_vmm_alloc` in `cuda/hal.cu`.
 pub mod code {
@@ -33,6 +36,21 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Pinned host bytes allocated or registered by this process.
 pub(crate) static PINNED_HOST_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Host bytes actually imported into a `VkDevice` via `VK_EXT_external_memory_host` (the only
+/// host bytes that occupy WDDM `NonLocal` aperture).
+pub(crate) static IMPORTED_HOST_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+fn sub_imported_host_bytes(bytes: usize) {
+    let mut cur = IMPORTED_HOST_BYTES.load(Ordering::Relaxed);
+    while let Err(seen) = IMPORTED_HOST_BYTES.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(bytes),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        cur = seen;
+    }
+}
 
 /// Host ranges allocated or registered as pinned, keyed by base address.
 fn pinned_ranges() -> &'static Mutex<BTreeMap<usize, usize>> {
@@ -56,16 +74,41 @@ pub(crate) fn register_pinned_range(base: usize, len: usize) {
     lock(pinned_ranges()).insert(base, len);
 }
 
-/// Forgets a pinned range after every device has waited for and released its import, as
+pub(crate) fn take_pinned_range_len(base: usize) -> usize {
+    lock(pinned_ranges()).get(&base).copied().unwrap_or(0)
+}
+
+/// Forgets a pinned range after every device has waited for and released any imported slices, as
 /// `cudaFreeHost` and `cudaHostUnregister` synchronize before returning.
 pub(crate) fn unregister_pinned_range(base: usize) {
+    let range_len = lock(pinned_ranges()).remove(&base).unwrap_or(0);
+    let end = base.saturating_add(range_len.max(1));
     for ctx in contexts() {
-        lock(&ctx.shared.import_failed).remove(&base);
-        let has = lock(&ctx.shared.imports).contains_key(&base);
-        if has {
+        {
+            let mut failed = lock(&ctx.shared.import_failed);
+            let keys: Vec<usize> = failed.range(base..end).copied().collect();
+            for k in keys {
+                failed.remove(&k);
+            }
+        }
+        let slice_keys: Vec<usize> = lock(&ctx.shared.imports)
+            .range(base..end)
+            .map(|(&k, _)| k)
+            .collect();
+        if !slice_keys.is_empty() {
             let _ = ctx.synchronize_all();
-            if let Some(imp) = lock(&ctx.shared.imports).remove(&base) {
+            let mut removed_imps = Vec::with_capacity(slice_keys.len());
+            {
+                let mut imps = lock(&ctx.shared.imports);
+                for k in slice_keys {
+                    if let Some(imp) = imps.remove(&k) {
+                        removed_imps.push(imp);
+                    }
+                }
+            }
+            for imp in removed_imps {
                 lock(&ctx.shared.allocs).remove(&imp.address);
+                sub_imported_host_bytes(imp.len);
                 unsafe {
                     ctx.shared.device.destroy_buffer(imp.buffer, None);
                     ctx.shared.device.free_memory(imp.memory, None);
@@ -73,13 +116,22 @@ pub(crate) fn unregister_pinned_range(base: usize) {
             }
         }
     }
-    lock(pinned_ranges()).remove(&base);
+}
+
+pub(crate) fn reap_for_shared(shared: &Arc<DeviceShared>) {
+    for ctx in contexts() {
+        if Arc::ptr_eq(&ctx.shared, shared) {
+            ctx.reap_deferred();
+        }
+    }
 }
 
 /// `(total, available)` host RAM, honoring the `DK_INTEGRATED_RAM_CAP_MIB` simulation cap.
 pub fn host_ram() -> (usize, usize) {
-    let info = crate::query_host_ram_info();
-    let (mut total, mut avail) = (info.total_bytes, info.avail_bytes);
+    let (mut total, mut avail, mut pu, mut pq) = (0usize, 0usize, 0usize, 0usize);
+    unsafe {
+        crate::cpu_stubs::dk_host_ram_info(&mut total, &mut avail, &mut pu, &mut pq);
+    }
     if let Some(cap) = std::env::var("DK_INTEGRATED_RAM_CAP_MIB")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -130,12 +182,14 @@ pub(crate) fn pinned_quota_bytes(wddm: bool) -> usize {
     }
 }
 
-/// WDDM NonLocal usage above the context baseline and the pinned host aperture, i.e. device
+/// WDDM NonLocal usage above the context baseline and the imported host aperture, i.e. device
 /// memory WDDM has paged out to system RAM (`compute_wddm_vram_spill_bytes` in `hal.cu`).
+/// Only host slices actually imported into Vulkan via `VK_EXT_external_memory_host` consume
+/// WDDM `NonLocal` aperture; unimported `std::alloc` buffers stay in ordinary process heap.
 fn wddm_spill_bytes(nonlocal_baseline: usize, raw_nonlocal_usage: u64) -> usize {
-    let pinned = PINNED_HOST_BYTES.load(Ordering::Relaxed);
-    let pinned_aligned = (pinned + (GRANULARITY - 1)) & !(GRANULARITY - 1);
-    let expected = nonlocal_baseline + pinned_aligned + (32 << 20);
+    let imported = IMPORTED_HOST_BYTES.load(Ordering::Relaxed);
+    let imported_aligned = (imported + (GRANULARITY - 1)) & !(GRANULARITY - 1);
+    let expected = nonlocal_baseline + imported_aligned + (32 << 20);
     (raw_nonlocal_usage as usize).saturating_sub(expected)
 }
 
@@ -308,37 +362,37 @@ impl DeviceShared {
         })
     }
 
-    /// Returns a buffer view of pinned host memory, importing the pinned range into this
-    /// device on first use (`VK_EXT_external_memory_host`). `None` means the range is pageable
-    /// or cannot be imported, so copies go through staging.
-    pub(crate) fn host_buffer(&self, ptr: usize, len: usize) -> Option<BufRef> {
-        let ext = self.ext_host.as_ref()?;
-        let (base, range_len) = {
-            let r = lock(pinned_ranges());
-            let (&b, &l) = r.range(..=ptr).next_back()?;
-            (ptr + len <= b + l).then_some((b, l))?
-        };
+    fn host_import_slice_cap(&self) -> usize {
+        let max_buf = usize::try_from(self.info.max_buffer_size).unwrap_or(usize::MAX);
+        let max_mem = usize::try_from(self.info.max_memory_allocation_size).unwrap_or(usize::MAX);
+        let raw = HOST_IMPORT_SLICE_BYTES.min(max_buf).min(max_mem);
+        let aligned = (raw / PINNED_ALIGN) * PINNED_ALIGN;
+        aligned.max(PINNED_ALIGN)
+    }
+
+    fn import_or_get_slice(
+        &self,
+        ext: &ash::ext::external_memory_host::Device,
+        slice_base: usize,
+        slice_len: usize,
+    ) -> Option<(vk::Buffer, u64)> {
         let mut imports = lock(&self.imports);
-        if let Some(imp) = imports.get(&base) {
-            return Some(BufRef {
-                buffer: imp.buffer,
-                offset: (ptr - base) as u64,
-            });
+        if let Some(imp) = imports.get(&slice_base) {
+            return Some((imp.buffer, imp.address));
         }
-        if lock(&self.import_failed).contains(&base) {
+        if lock(&self.import_failed).contains(&slice_base) {
             return None;
         }
-        let imp = match unsafe { self.import_host(ext, base, range_len) } {
+        let imp = match unsafe { self.import_host(ext, slice_base, slice_len) } {
             Ok(i) => i,
             Err(_) => {
-                lock(&self.import_failed).insert(base);
+                lock(&self.import_failed).insert(slice_base);
                 return None;
             }
         };
-        let r = BufRef {
-            buffer: imp.buffer,
-            offset: (ptr - base) as u64,
-        };
+        let buf = imp.buffer;
+        let addr = imp.address;
+        IMPORTED_HOST_BYTES.fetch_add(imp.len, Ordering::Relaxed);
         lock(&self.allocs).insert(
             imp.address,
             DeviceAlloc {
@@ -348,16 +402,65 @@ impl DeviceShared {
                 imported: true,
             },
         );
-        imports.insert(base, imp);
-        Some(r)
+        imports.insert(slice_base, imp);
+        Some((buf, addr))
+    }
+
+    /// Returns imported `<= 1 GiB` `VkBuffer` slices covering `[ptr .. ptr + len)` inside a
+    /// registered pinned host range, lazily importing touched slices via
+    /// `VK_EXT_external_memory_host`. `None` means the range is pageable or cannot be imported,
+    /// so copies go through staging.
+    pub(crate) fn host_buffer_slices(&self, ptr: usize, len: usize) -> Option<Vec<(BufRef, usize)>> {
+        if len == 0 {
+            return None;
+        }
+        let ext = self.ext_host.as_ref()?;
+        let (base, range_len) = {
+            let r = lock(pinned_ranges());
+            let (&b, &l) = r.range(..=ptr).next_back()?;
+            (ptr.checked_add(len)? <= b.checked_add(l)?).then_some((b, l))?
+        };
+        let slice_cap = self.host_import_slice_cap();
+        let mut out = Vec::new();
+        let mut cur = ptr;
+        let end = ptr + len;
+        while cur < end {
+            let rel = cur - base;
+            let slice_idx = rel / slice_cap;
+            let slice_off = slice_idx * slice_cap;
+            let slice_base = base + slice_off;
+            let slice_len = (range_len - slice_off).min(slice_cap);
+            let in_slice_off = cur - slice_base;
+            let sub_len = (end - cur).min(slice_len - in_slice_off);
+            let (buffer, _) = self.import_or_get_slice(ext, slice_base, slice_len)?;
+            out.push((
+                BufRef {
+                    buffer,
+                    offset: in_slice_off as u64,
+                },
+                sub_len,
+            ));
+            cur += sub_len;
+        }
+        Some(out)
+    }
+
+    /// Returns a single buffer view of pinned host memory when `[ptr .. ptr + len)` fits within
+    /// one imported host slice.
+    pub fn host_buffer(&self, ptr: usize, len: usize) -> Option<BufRef> {
+        let slices = self.host_buffer_slices(ptr, len.max(1))?;
+        (slices.len() == 1).then(|| slices[0].0)
     }
 
     /// Device address of pinned host memory, for kernels that read host memory directly.
     pub fn host_device_address(&self, ptr: usize, len: usize) -> Option<u64> {
-        self.host_buffer(ptr, len)?;
+        let slices = self.host_buffer_slices(ptr, len.max(1))?;
+        if slices.len() != 1 {
+            return None;
+        }
         let imports = lock(&self.imports);
-        let (&base, imp) = imports.range(..=ptr).next_back()?;
-        Some(imp.address + (ptr - base) as u64)
+        let (&slice_base, imp) = imports.range(..=ptr).next_back()?;
+        (ptr + len <= slice_base + imp.len).then_some(imp.address + (ptr - slice_base) as u64)
     }
 
     unsafe fn import_host(
@@ -828,6 +931,20 @@ impl DeviceContext {
         GRANULARITY
     }
 
+    /// Largest single device buffer allocation that can be mapped and bound as a storage buffer.
+    pub fn max_single_alloc_bytes(&self) -> usize {
+        let info = self.shared.info;
+        let max_buf = info.max_buffer_size.max(1);
+        let max_mem = info.max_memory_allocation_size.max(1);
+        let max_ssbo = u64::from(info.limits.max_storage_buffer_range).max(1);
+        let raw = usize::try_from(max_buf.min(max_mem).min(max_ssbo)).unwrap_or(usize::MAX);
+        if raw >= GRANULARITY {
+            (raw / GRANULARITY) * GRANULARITY
+        } else {
+            raw
+        }
+    }
+
     pub fn context_overhead_bytes(&self) -> usize {
         self.context_overhead
     }
@@ -886,7 +1003,14 @@ impl DeviceContext {
     /// or one of the `code` values, which match `dk_vmm_alloc` in `hal.cu`.
     pub fn alloc(&self, req: usize) -> std::result::Result<(u64, usize), i32> {
         self.reap_deferred();
-        let aligned = req.max(256).div_ceil(GRANULARITY) * GRANULARITY;
+        let Some(aligned) = req.max(256).div_ceil(GRANULARITY).checked_mul(GRANULARITY) else {
+            return Err(code::TOO_LARGE);
+        };
+        if (aligned as u64) > self.shared.info.max_memory_allocation_size
+            || (aligned as u64) > self.shared.info.max_buffer_size
+        {
+            return Err(code::TOO_LARGE);
+        }
         let mut pre_nonlocal = self.nonlocal_baseline as u64;
         if let Some(seg) = self.wddm.as_ref().and_then(|a| a.query()) {
             pre_nonlocal = seg.nonlocal.current_usage;
@@ -990,6 +1114,7 @@ impl DeviceContext {
 
     /// Physically free device memory that can be allocated without spilling.
     pub fn free_hardware_bytes(&self) -> usize {
+        self.reap_deferred();
         let safety = if self.wddm.is_some() {
             self.wddm_headroom
         } else {
@@ -1029,6 +1154,7 @@ impl DeviceContext {
 
     /// Hardware-neutral telemetry in the shape the CUDA path reports.
     pub fn telemetry(&self) -> CudaMemoryTelemetry {
+        self.reap_deferred();
         let wddm_mode = self.wddm_mode();
         let pinned = PINNED_HOST_BYTES.load(Ordering::Relaxed);
         let mut t = CudaMemoryTelemetry {
@@ -1066,6 +1192,7 @@ impl DeviceContext {
     /// avoid spilling: the CUDA rule, plus the `VK_EXT_memory_budget` heap check that catches
     /// external pressure on discrete GPUs outside WDDM.
     pub fn pressure_deficit(&self, min_free_headroom: usize) -> usize {
+        self.reap_deferred();
         let (used, budget) = {
             let a = lock(&self.acct);
             (a.allocated, a.budget)
@@ -1116,6 +1243,7 @@ impl Drop for DeviceContext {
         }
         for (_, imp) in std::mem::take(&mut *lock(&self.shared.imports)) {
             lock(&self.shared.allocs).remove(&imp.address);
+            sub_imported_host_bytes(imp.len);
             unsafe {
                 self.shared.device.destroy_buffer(imp.buffer, None);
                 self.shared.device.free_memory(imp.memory, None);

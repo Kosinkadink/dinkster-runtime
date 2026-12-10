@@ -166,12 +166,10 @@ __kernel void gemm_nt_s8_s32(const __global char* A, const __global char* B, __g
     }
 }
 
-// XMX (DPAS) path for BF16 / FP16 inputs with K a multiple of 16, through
-// cl_intel_subgroup_matrix_multiply_accumulate at sub-group size 16. Each sub-group owns a
-// 32 x 32 output tile as 4 x 2 blocks of 8 x 16; per K step of 16, work-item `lane` holds
-// A[m][k0 + lane] for 8 rows (short8) and, for output column n0 + lane, B[n][k0 .. k0 + 15]
-// packed as 8 pairs (int8), the VNNI layout the instruction expects.
-#ifdef cl_intel_subgroup_matrix_multiply_accumulate
+// 16-wide XMX (DPAS) path for BF16 / FP16 inputs with K a multiple of 16, gated on both
+// cl_intel_subgroup_matrix_multiply_accumulate and cl_intel_subgroup_2d_block_io so SIMD8
+// Xe-HPG Alchemist GPUs compile the program cleanly and fall back to gemm_nt.
+#if defined(cl_intel_subgroup_matrix_multiply_accumulate) && defined(cl_intel_subgroup_2d_block_io)
 
 inline short8 xmx_load_a(const __global ushort* A, long M, long K, long m0, long k, int lane) {
     short8 a;

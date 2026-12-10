@@ -133,6 +133,20 @@ impl Stream {
         &*(raw as *const Stream)
     }
 
+    /// Clones an [`Arc<Stream>`] from a live raw handle produced by [`Stream::as_raw`].
+    ///
+    /// # Safety
+    /// `raw` must be null or come from [`Stream::as_raw`] on a stream that is still alive.
+    #[inline]
+    pub unsafe fn arc_from_raw(raw: *mut c_void) -> Option<Arc<Self>> {
+        if raw.is_null() {
+            return None;
+        }
+        let ptr = raw as *const Self;
+        Arc::increment_strong_count(ptr);
+        Some(Arc::from_raw(ptr))
+    }
+
     pub fn timeline(&self) -> vk::Semaphore {
         self.timeline
     }
@@ -419,7 +433,9 @@ impl Stream {
     /// Blocks until every command recorded so far has completed (`cudaStreamSynchronize`).
     pub fn synchronize(&self) -> Result<()> {
         let target = self.flush()?;
-        self.wait_and_retire(target)
+        let res = self.wait_and_retire(target);
+        super::context::reap_for_shared(&self.shared);
+        res
     }
 
     pub(crate) fn wait_and_retire(&self, target: u64) -> Result<()> {
@@ -480,15 +496,20 @@ impl Stream {
             return Ok(());
         }
         let mut st = self.lock();
-        if let Some(h) = self.shared.host_buffer(src as usize, len) {
-            return self.record_locked(&mut st, Vec::new(), Vec::new(), |d, cmd| unsafe {
-                d.cmd_copy_buffer(
-                    cmd,
-                    h.buffer,
-                    dst.buffer,
-                    &[region(h.offset, dst.offset, len)],
-                )
-            });
+        if let Some(slices) = self.shared.host_buffer_slices(src as usize, len) {
+            let mut dst_off = dst.offset;
+            for (h, sub_len) in slices {
+                self.record_locked(&mut st, Vec::new(), Vec::new(), |d, cmd| unsafe {
+                    d.cmd_copy_buffer(
+                        cmd,
+                        h.buffer,
+                        dst.buffer,
+                        &[region(h.offset, dst_off, sub_len)],
+                    )
+                })?;
+                dst_off += sub_len as u64;
+            }
+            return Ok(());
         }
         if st.capture.is_some() {
             return Err(self.capture_fail(&mut st, "a pageable host-to-device copy"));
@@ -519,15 +540,20 @@ impl Stream {
             return Ok(());
         }
         let mut st = self.lock();
-        if let Some(h) = self.shared.host_buffer(dst as usize, len) {
-            return self.record_locked(&mut st, Vec::new(), Vec::new(), |d, cmd| unsafe {
-                d.cmd_copy_buffer(
-                    cmd,
-                    src.buffer,
-                    h.buffer,
-                    &[region(src.offset, h.offset, len)],
-                )
-            });
+        if let Some(slices) = self.shared.host_buffer_slices(dst as usize, len) {
+            let mut src_off = src.offset;
+            for (h, sub_len) in slices {
+                self.record_locked(&mut st, Vec::new(), Vec::new(), |d, cmd| unsafe {
+                    d.cmd_copy_buffer(
+                        cmd,
+                        src.buffer,
+                        h.buffer,
+                        &[region(src_off, h.offset, sub_len)],
+                    )
+                })?;
+                src_off += sub_len as u64;
+            }
+            return Ok(());
         }
         if st.capture.is_some() {
             return Err(self.capture_fail(&mut st, "a pageable device-to-host copy"));

@@ -87,7 +87,7 @@ pub struct RocmBackend {
 impl RocmBackend {
     /// Number of visible HIP devices (`0` when no AMD runtime or GPU is present).
     pub fn device_count() -> usize {
-        CudaBackend::device_count()
+        CudaBackend::device_count_for(BackendKind::Rocm)
     }
 
     /// Why the HIP runtime cannot be used on this machine, or `None` when it loaded.
@@ -99,7 +99,7 @@ impl RocmBackend {
         if let Err(why) = hip::api() {
             bail!("ROCm backend unavailable: {why}");
         }
-        let inner = CudaBackend::new_on_device(device_ordinal, vram_budget_bytes)?;
+        let inner = CudaBackend::open_kind(BackendKind::Rocm, device_ordinal, vram_budget_bytes)?;
         let Some(ctx) = (unsafe { hal::ctx_ref(inner.raw.as_ptr()) }) else {
             bail!("HIP context for device {device_ordinal} is missing");
         };
@@ -153,6 +153,10 @@ impl ComputeBackend for RocmBackend {
     fn sync_all(&self) -> Result<()> {
         self.inner.sync_all()
     }
+
+    fn max_single_alloc_bytes(&self) -> usize {
+        self.inner.max_single_alloc_bytes()
+    }
 }
 
 impl DeviceBackend for RocmBackend {
@@ -165,7 +169,7 @@ impl DeviceBackend for RocmBackend {
     }
 
     fn capabilities(&self) -> BackendCapabilities {
-        let (bf16, int8, fp8, fp4) = arch_matrix_support(&self.info.gfx_arch);
+        let (bf16, int8, _fp8, fp4) = arch_matrix_support(&self.info.gfx_arch);
         BackendCapabilities {
             kind: BackendKind::Rocm,
             device_ordinal: self.inner.device_ordinal(),
@@ -176,7 +180,7 @@ impl DeviceBackend for RocmBackend {
             supports_cross_process_ipc: self.wddm_mode == 0,
             supports_bf16_matrix: bf16,
             supports_int8_matrix: int8,
-            supports_fp8_matrix: fp8 != Fp8Format::None,
+            supports_fp8_matrix: false,
             supports_fp4_matrix: fp4,
         }
     }

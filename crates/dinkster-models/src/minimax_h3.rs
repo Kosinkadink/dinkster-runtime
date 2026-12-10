@@ -2568,17 +2568,14 @@ impl MiniMaxH3Model {
                 .saturating_sub(headroom);
             let num_gpu_direct = (avail_with_merger / blk_aligned).min(NUM_LAYERS);
 
-            let arena = if num_gpu_direct > 0 {
-                Some(VmmAllocation::alloc(backend, num_gpu_direct * blk_aligned)?)
-            } else {
-                None
-            };
+            let (arenas, locs) =
+                BlockStreamer::alloc_chunked_uniform_arena(backend, num_gpu_direct, blk_aligned)?;
 
             let mut specs = Vec::with_capacity(NUM_LAYERS);
             let mut norms_stage = BlobBuilder::with_capacity(64 << 10);
             for i in 0..num_gpu_direct {
-                let arena_ref = arena.as_ref().unwrap();
-                let blk_base = i * blk_aligned;
+                let (chunk_idx, blk_base) = locs[i];
+                let arena_ref = &arenas[chunk_idx];
                 let pfx = format!("blocks.{i}");
 
                 norms_stage = BlobBuilder::from_vec(norms_stage.finish_vec());
@@ -2625,11 +2622,10 @@ impl MiniMaxH3Model {
             }
             drop(mg);
 
-            let streamer = BlockStreamer::from_arena_and_tail(
+            let streamer = BlockStreamer::from_var_arena_and_tail(
                 backend,
-                arena,
-                num_gpu_direct,
-                blk_aligned,
+                arenas,
+                locs,
                 tail_blobs,
                 dit_block_cap,
                 headroom,
