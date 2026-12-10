@@ -93,9 +93,9 @@ How a backend branch is worked:
 
 - It keeps one draft pull request open from its first commit. The CI workflows run on pull requests and on pushes to `main`, not on pushes to other branches, so the draft pull request is what gives each push a CI run. It is not a request to merge.
 - It catches up by merging `main` into itself when a CUDA step lands, and resolves the conflicts there. Nothing goes from the branch to `main` before step 4 has passed its gate.
-- It may change shared code when its result needs that, for example the weight-tiling hook in `exec_linear` ([crates/dinkster-nn/src/linear_exec.rs](../crates/dinkster-nn/src/linear_exec.rs#L508)) that the fastest AMD INT8 path needs. Each such change is listed in the draft pull request, because those are the edits that have to be reconciled when the branch merges.
+- It may change shared code when its result needs that, for example the weight-tiling hook in `exec_linear` ([crates/dinkster-nn/src/linear_exec.rs](../crates/dinkster-nn/src/linear_exec.rs#L508)) that the fastest AMD INT8 path needs. Each change outside the backend's own directories and its own module of the kernel and HAL tables is listed in the draft pull request. Before the branch merges, the repository owner is told of every change on that list, and the merge waits until the owner has discussed them.
 - A piece of work on it is finished when its measured result is committed on the branch, not when it is merged.
-- After step 4, the branches merge into `main` one at a time, each as one pull request with its conflicts resolved against `main` as it stands then.
+- After step 4, the branches merge into `main` one at a time, each as one pull request with its conflicts resolved against `main` as it stands then, and only after the discussion of its shared-code changes described above.
 
 ### Result Every Backend Reports: Step Time Against PyTorch
 
