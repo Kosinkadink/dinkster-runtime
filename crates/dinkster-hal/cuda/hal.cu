@@ -447,6 +447,36 @@ static uint32_t open_wddm_adapter_for_cuda_dev(CUdevice cu_dev, int* out_mode) {
 // ============================================================================
 
 static std::atomic<size_t> g_pinned_host_bytes{0};
+
+// The shared memory ledger learns this process's page-locked total, and reports what other
+// live processes hold, through two callbacks installed by dk_cuda_set_pinned_ledger_hooks.
+typedef uint64_t (*DkPeerPinnedBytesFn)(void);
+typedef void (*DkPublishPinnedBytesFn)(uint64_t);
+static std::atomic<DkPeerPinnedBytesFn> g_peer_pinned_fn{nullptr};
+static std::atomic<DkPublishPinnedBytesFn> g_publish_pinned_fn{nullptr};
+
+static void publish_pinned_host_bytes() {
+    if (DkPublishPinnedBytesFn fn = g_publish_pinned_fn.load(std::memory_order_acquire)) {
+        // Read and store under one lock so the last store always carries the latest count.
+        static std::mutex mu;
+        std::lock_guard<std::mutex> lk(mu);
+        fn((uint64_t)g_pinned_host_bytes.load(std::memory_order_relaxed));
+    }
+}
+
+static void pinned_host_bytes_add(size_t n) {
+    g_pinned_host_bytes.fetch_add(n, std::memory_order_relaxed);
+    publish_pinned_host_bytes();
+}
+
+static void pinned_host_bytes_sub(size_t n) {
+    size_t prev = g_pinned_host_bytes.load(std::memory_order_relaxed);
+    while (prev > 0) {
+        size_t next = (prev > n) ? (prev - n) : 0;
+        if (g_pinned_host_bytes.compare_exchange_weak(prev, next, std::memory_order_relaxed)) break;
+    }
+    publish_pinned_host_bytes();
+}
 static std::atomic<size_t> g_wddm_nonlocal_budget_hint{0};
 
 static void query_os_host_ram(size_t* out_total, size_t* out_avail) {
@@ -987,7 +1017,7 @@ void dk_cuda_destroy(DkCudaContext* ctx) {
         if (ctx->stage_ring_ev[s]) cudaEventDestroy(ctx->stage_ring_ev[s]);
         if (ctx->stage_ring_buf[s]) {
             cudaFreeHost(ctx->stage_ring_buf[s]);
-            g_pinned_host_bytes.fetch_sub(ctx->stage_ring_chunk_bytes, std::memory_order_relaxed);
+            pinned_host_bytes_sub(ctx->stage_ring_chunk_bytes);
         }
     }
     if (ctx->lt_workspace) {
@@ -1534,6 +1564,12 @@ int dk_ipc_free_exportable(DkCudaContext* ctx, void* ptr, size_t aligned_bytes) 
     return 0;
 }
 
+void dk_cuda_set_pinned_ledger_hooks(DkPeerPinnedBytesFn peer, DkPublishPinnedBytesFn publish) {
+    g_peer_pinned_fn.store(peer, std::memory_order_release);
+    g_publish_pinned_fn.store(publish, std::memory_order_release);
+    publish_pinned_host_bytes();
+}
+
 int dk_host_alloc_mapped_portable(size_t bytes, void** out_host_ptr, void** out_dev_ptr) {
     if (!out_host_ptr || !out_dev_ptr) return -1;
     size_t req = (bytes > 0) ? bytes : 4096;
@@ -1560,7 +1596,7 @@ int dk_host_alloc_pinned(size_t bytes, void** out_ptr) {
         (void)cudaGetLastError();
         return -1;
     }
-    g_pinned_host_bytes.fetch_add(req, std::memory_order_relaxed);
+    pinned_host_bytes_add(req);
     return 0;
 }
 
@@ -1568,11 +1604,7 @@ void dk_host_free_pinned_sized(void* ptr, size_t bytes) {
     if (ptr) {
         cudaFreeHost(ptr);
         size_t req = (bytes > 0) ? bytes : 64;
-        size_t prev = g_pinned_host_bytes.load(std::memory_order_relaxed);
-        while (prev > 0) {
-            size_t next = (prev > req) ? (prev - req) : 0;
-            if (g_pinned_host_bytes.compare_exchange_weak(prev, next, std::memory_order_relaxed)) break;
-        }
+        pinned_host_bytes_sub(req);
     }
 }
 
@@ -1603,6 +1635,9 @@ int dk_host_register_pinned(void* ptr, size_t mapped_bytes) {
     if (!ptr || mapped_bytes == 0) return -1;
     size_t quota = compute_pinned_host_quota_bytes();
     size_t used = g_pinned_host_bytes.load(std::memory_order_relaxed);
+    if (DkPeerPinnedBytesFn peer = g_peer_pinned_fn.load(std::memory_order_acquire)) {
+        used += (size_t)peer();
+    }
     if (used + mapped_bytes > quota) {
         return -106; // Pinned host aperture quota reached; caller uses double-buffered staging ring!
     }
@@ -1610,7 +1645,7 @@ int dk_host_register_pinned(void* ptr, size_t mapped_bytes) {
         (void)cudaGetLastError();
         return -1;
     }
-    g_pinned_host_bytes.fetch_add(mapped_bytes, std::memory_order_relaxed);
+    pinned_host_bytes_add(mapped_bytes);
     return 0;
 }
 
@@ -1619,11 +1654,7 @@ void dk_host_free_huge(void* ptr, size_t mapped_bytes, int is_registered) {
     if (is_registered) {
         cudaHostUnregister(ptr);
         (void)cudaGetLastError();
-        size_t prev = g_pinned_host_bytes.load(std::memory_order_relaxed);
-        while (prev > 0) {
-            size_t next = (prev > mapped_bytes) ? (prev - mapped_bytes) : 0;
-            if (g_pinned_host_bytes.compare_exchange_weak(prev, next, std::memory_order_relaxed)) break;
-        }
+        pinned_host_bytes_sub(mapped_bytes);
     }
 #ifdef _WIN32
     VirtualFree(ptr, 0, MEM_RELEASE);
@@ -1641,7 +1672,7 @@ static bool ensure_stage_ring(DkCudaContext* ctx) {
                 (void)cudaGetLastError();
                 return false;
             }
-            g_pinned_host_bytes.fetch_add(ctx->stage_ring_chunk_bytes, std::memory_order_relaxed);
+            pinned_host_bytes_add(ctx->stage_ring_chunk_bytes);
         }
         if (!ctx->stage_ring_ev[s]) {
             if (cudaEventCreateWithFlags(&ctx->stage_ring_ev[s], cudaEventDisableTiming) != cudaSuccess) {

@@ -1,0 +1,935 @@
+//! Memory ledger shared by every process that uses the same GPUs and host RAM.
+//!
+//! Each attached process owns one slot and stores only its own absolute byte counts there, so no
+//! two processes ever write the same counter. A reader sums the live slots. A slot whose owner
+//! died without releasing it (SIGKILL, OOM killer) is found by comparing the recorded process
+//! start time with the operating system's, and is zeroed by whichever process scans next.
+//!
+//! The ledger lives in process-local memory until `attach_shm` (or `DK_MEMORY_LEDGER_SHM` at
+//! first use) points it at a named shared mapping.
+
+use anyhow::{bail, Result};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
+use std::time::Instant;
+
+pub const DK_LEDGER_MAGIC: u64 = 0x444b_4d45_4d4c_4447; // "DKMEMLDG"
+pub const DK_LEDGER_VERSION: u32 = 2;
+pub const DK_MAX_LEDGER_DEVICES: usize = 16;
+pub const DK_MAX_LEDGER_PROCS: usize = 32;
+pub const DK_LEDGER_BYTES: usize = 16384;
+pub const DK_LEDGER_SHM_ENV: &str = "DK_MEMORY_LEDGER_SHM";
+
+/// `pci_bdf` of a device that has no PCI address; such a device is keyed by `hw_uuid`.
+pub const DK_PCI_BDF_NONE: u32 = 0xFFFF_FFFF;
+
+/// A slot whose counters are being zeroed after its owner died. Never a real process ID here:
+/// Linux and macOS cap PIDs far below it and Windows PIDs are multiples of four.
+const PID_REAPING: u32 = u32::MAX;
+/// How old the last dead-owner scan may be before a sum runs another one.
+const LIVENESS_MAX_AGE_MS: u64 = 250;
+
+const DEV_FREE: u32 = 0;
+const DEV_WRITING: u32 = 1;
+const DEV_READY: u32 = 2;
+
+#[repr(C, align(64))]
+pub struct DkLedgerHeader {
+    pub magic: AtomicU64,
+    pub version: AtomicU32,
+    pub num_registered_devices: AtomicU32,
+    pub reclaim_epoch: AtomicU64,
+    pub reclaim_ack_count: AtomicU64,
+    /// Bits 0..15 select devices, bit 30 asks for pinned host memory, bit 31 for host RAM.
+    pub reclaim_dev_mask: AtomicU32,
+    pub _pad0: u32,
+    pub reclaim_need_ram_bytes: AtomicU64,
+    pub reclaim_need_vram_bytes: [AtomicU64; DK_MAX_LEDGER_DEVICES],
+    pub _reserved: [u8; 336],
+}
+
+#[repr(C, align(64))]
+pub struct DkPhysicalDeviceIdentity {
+    pub claimed: AtomicU32,
+    pub pci_bdf: AtomicU32,
+    pub hw_uuid: [AtomicU64; 2],
+    pub _reserved: [u8; 40],
+}
+
+#[repr(C, align(64))]
+pub struct DkProcessMemorySlot {
+    pub pid: AtomicU32,
+    /// 1 between steps or requests, 0 during a load or forward.
+    pub worker_idle: AtomicU32,
+    /// Linux `/proc/<pid>/stat` field 22, Windows creation `FILETIME`, macOS start time in microseconds.
+    pub proc_start_id: AtomicU64,
+    pub ack_epoch: AtomicU64,
+    pub rust_pinned_bytes: AtomicU64,
+    pub ext_pinned_bytes: AtomicU64,
+    pub rust_parked_bytes: AtomicU64,
+    pub ext_host_model_bytes: AtomicU64,
+    pub _pad0: u64,
+    pub rust_vram_bytes: [AtomicU64; DK_MAX_LEDGER_DEVICES],
+    pub ext_vram_alloc_bytes: [AtomicU64; DK_MAX_LEDGER_DEVICES],
+    pub ext_vram_reserved_bytes: [AtomicU64; DK_MAX_LEDGER_DEVICES],
+}
+
+#[repr(C, align(64))]
+pub struct DkUnifiedMemoryLedger {
+    pub header: DkLedgerHeader,
+    pub devices: [DkPhysicalDeviceIdentity; DK_MAX_LEDGER_DEVICES],
+    pub slots: [DkProcessMemorySlot; DK_MAX_LEDGER_PROCS],
+    pub _tail_pad: [u8; 512],
+}
+
+const _: () = assert!(std::mem::size_of::<DkLedgerHeader>() == 512);
+const _: () = assert!(std::mem::size_of::<DkPhysicalDeviceIdentity>() == 64);
+const _: () = assert!(std::mem::size_of::<DkProcessMemorySlot>() == 448);
+const _: () = assert!(std::mem::size_of::<DkUnifiedMemoryLedger>() == DK_LEDGER_BYTES);
+
+/// Sum over every live slot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LedgerTotals {
+    pub attached_procs: u32,
+    /// Page-locked host bytes: Rust pinned buffers plus what external runtimes reported.
+    pub pinned_bytes: u64,
+    pub parked_bytes: u64,
+    pub ext_host_model_bytes: u64,
+    /// Device bytes per ledger device index: Rust allocations plus external reserved bytes.
+    pub vram_bytes: [u64; DK_MAX_LEDGER_DEVICES],
+}
+
+// SAFETY: an all-zero ledger is a valid, empty one (atomics, integers and byte arrays only).
+static LOCAL_LEDGER: DkUnifiedMemoryLedger = unsafe { std::mem::zeroed() };
+static ACTIVE: AtomicPtr<DkUnifiedMemoryLedger> =
+    AtomicPtr::new(&LOCAL_LEDGER as *const _ as *mut _);
+static MY_SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
+static ATTACH_LOCK: Mutex<()> = Mutex::new(());
+static LAST_SCAN_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    // +1 so that 0 means "never scanned".
+    BASE.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+fn ledger() -> &'static DkUnifiedMemoryLedger {
+    static ENV_ATTACH: Once = Once::new();
+    ENV_ATTACH.call_once(|| {
+        if let Ok(name) = std::env::var(DK_LEDGER_SHM_ENV) {
+            if !name.is_empty() {
+                if let Err(e) = attach_shm(&name) {
+                    eprintln!("dinkster-hal: {DK_LEDGER_SHM_ENV}={name} not attached, memory accounting stays process-local: {e:#}");
+                }
+            }
+        }
+    });
+    // SAFETY: ACTIVE always points at LOCAL_LEDGER or at a mapping that is never unmapped.
+    unsafe { &*ACTIVE.load(Ordering::Acquire) }
+}
+
+fn claim_slot(l: &DkUnifiedMemoryLedger) -> Option<usize> {
+    let pid = std::process::id();
+    let start = os::proc_start_id(pid).unwrap_or(0);
+    for (i, s) in l.slots.iter().enumerate() {
+        if s.pid
+            .compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            s.proc_start_id.store(start, Ordering::Release);
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn my_slot() -> Option<&'static DkProcessMemorySlot> {
+    ledger();
+    let mut i = MY_SLOT.load(Ordering::Acquire);
+    if i == usize::MAX {
+        let _g = ATTACH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        i = MY_SLOT.load(Ordering::Acquire);
+        if i == usize::MAX {
+            // SAFETY: as in `ledger`; the lock keeps `attach_shm` from swapping it meanwhile.
+            i = claim_slot(unsafe { &*ACTIVE.load(Ordering::Acquire) })?;
+            MY_SLOT.store(i, Ordering::Release);
+        }
+    }
+    // SAFETY: as in `ledger`; a concurrent `attach_shm` copies this process's counters across.
+    Some(unsafe { &(*ACTIVE.load(Ordering::Acquire)).slots[i] })
+}
+
+fn zero_slot_counters(s: &DkProcessMemorySlot) {
+    s.worker_idle.store(0, Ordering::Relaxed);
+    s.ack_epoch.store(0, Ordering::Relaxed);
+    s.rust_pinned_bytes.store(0, Ordering::Relaxed);
+    s.ext_pinned_bytes.store(0, Ordering::Relaxed);
+    s.rust_parked_bytes.store(0, Ordering::Relaxed);
+    s.ext_host_model_bytes.store(0, Ordering::Relaxed);
+    for g in 0..DK_MAX_LEDGER_DEVICES {
+        s.rust_vram_bytes[g].store(0, Ordering::Relaxed);
+        s.ext_vram_alloc_bytes[g].store(0, Ordering::Relaxed);
+        s.ext_vram_reserved_bytes[g].store(0, Ordering::Relaxed);
+    }
+}
+
+fn copy_slot_counters(from: &DkProcessMemorySlot, to: &DkProcessMemorySlot) {
+    let cp = |a: &AtomicU64, b: &AtomicU64| b.store(a.load(Ordering::Relaxed), Ordering::Relaxed);
+    to.worker_idle
+        .store(from.worker_idle.load(Ordering::Relaxed), Ordering::Relaxed);
+    cp(&from.rust_pinned_bytes, &to.rust_pinned_bytes);
+    cp(&from.ext_pinned_bytes, &to.ext_pinned_bytes);
+    cp(&from.rust_parked_bytes, &to.rust_parked_bytes);
+    cp(&from.ext_host_model_bytes, &to.ext_host_model_bytes);
+    for g in 0..DK_MAX_LEDGER_DEVICES {
+        cp(&from.rust_vram_bytes[g], &to.rust_vram_bytes[g]);
+        cp(&from.ext_vram_alloc_bytes[g], &to.ext_vram_alloc_bytes[g]);
+        cp(
+            &from.ext_vram_reserved_bytes[g],
+            &to.ext_vram_reserved_bytes[g],
+        );
+    }
+}
+
+fn release_slot(s: &DkProcessMemorySlot) {
+    let pid = std::process::id();
+    if s.pid
+        .compare_exchange(pid, PID_REAPING, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        zero_slot_counters(s);
+        s.proc_start_id.store(0, Ordering::Release);
+        s.pid.store(0, Ordering::Release);
+    }
+}
+
+extern "C" fn release_at_exit() {
+    let i = MY_SLOT.swap(usize::MAX, Ordering::AcqRel);
+    if i != usize::MAX {
+        // SAFETY: as in `ledger`.
+        release_slot(unsafe { &(*ACTIVE.load(Ordering::Acquire)).slots[i] });
+    }
+}
+
+/// Points this process at the shared ledger `name` (`/dk_mem_<id>`; on Windows the leading `/`
+/// becomes `Local\`), creating it when absent, and moves this process's counters into a slot
+/// there. Fails, leaving accounting process-local, when the mapping cannot be opened, belongs to
+/// another layout version, or already holds `DK_MAX_LEDGER_PROCS` live processes.
+pub fn attach_shm(name: &str) -> Result<()> {
+    let _g = ATTACH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let shared = os::map_shared(name)?;
+    // SAFETY: `map_shared` returned a live, zero-initialised or already valid 16 KiB mapping.
+    let l: &'static DkUnifiedMemoryLedger = unsafe { &*shared };
+    let h = &l.header;
+    if h.magic.load(Ordering::Acquire) == 0 {
+        // Every creator stores the same version before publishing the magic.
+        h.version.store(DK_LEDGER_VERSION, Ordering::Release);
+        let _ = h
+            .magic
+            .compare_exchange(0, DK_LEDGER_MAGIC, Ordering::AcqRel, Ordering::Acquire);
+    }
+    let (magic, version) = (
+        h.magic.load(Ordering::Acquire),
+        h.version.load(Ordering::Acquire),
+    );
+    if magic != DK_LEDGER_MAGIC || version != DK_LEDGER_VERSION {
+        bail!("shared ledger '{name}' has magic {magic:#x} version {version}, expected version {DK_LEDGER_VERSION}");
+    }
+    let old = ACTIVE.load(Ordering::Acquire);
+    if std::ptr::eq(old, shared) {
+        return Ok(());
+    }
+    let mut slot = claim_slot(l);
+    if slot.is_none() {
+        reap_dead_slots_in(l);
+        slot = claim_slot(l);
+    }
+    let Some(slot) = slot else {
+        bail!("shared ledger '{name}' already holds {DK_MAX_LEDGER_PROCS} live processes");
+    };
+    let old_slot = MY_SLOT.load(Ordering::Acquire);
+    if old_slot != usize::MAX {
+        // SAFETY: as in `ledger`.
+        let from = unsafe { &(*old).slots[old_slot] };
+        copy_slot_counters(from, &l.slots[slot]);
+        MY_SLOT.store(slot, Ordering::Release);
+        ACTIVE.store(shared, Ordering::Release);
+        release_slot(from);
+    } else {
+        MY_SLOT.store(slot, Ordering::Release);
+        ACTIVE.store(shared, Ordering::Release);
+    }
+    static AT_EXIT: Once = Once::new();
+    AT_EXIT.call_once(|| unsafe {
+        os::atexit(release_at_exit);
+    });
+    Ok(())
+}
+
+/// Removes the name of a shared ledger so the next `attach_shm` creates a fresh one. Processes
+/// already attached keep their mapping. A no-op on Windows, where the mapping disappears with
+/// its last handle.
+pub fn unlink_shm(name: &str) {
+    os::unlink_shared(name);
+}
+
+/// Releases this process's slot now instead of at exit.
+pub fn detach() {
+    release_at_exit();
+}
+
+/// Zeroes every slot whose owner no longer exists and returns how many it released.
+pub fn reap_dead_slots() -> usize {
+    reap_dead_slots_in(ledger())
+}
+
+fn reap_dead_slots_in(l: &DkUnifiedMemoryLedger) -> usize {
+    LAST_SCAN_MS.store(now_ms(), Ordering::Relaxed);
+    let me = std::process::id();
+    let mut reaped = 0;
+    for s in l.slots.iter() {
+        let pid = s.pid.load(Ordering::Acquire);
+        if pid == 0 || pid == me || pid == PID_REAPING {
+            continue;
+        }
+        let recorded = s.proc_start_id.load(Ordering::Acquire);
+        let dead = match os::proc_start_id(pid) {
+            None => true,
+            // A recorded 0 is an owner between claiming the slot and writing its start time.
+            Some(actual) => recorded != 0 && actual != recorded,
+        };
+        if dead
+            && s.pid
+                .compare_exchange(pid, PID_REAPING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            zero_slot_counters(s);
+            s.proc_start_id.store(0, Ordering::Release);
+            s.pid.store(0, Ordering::Release);
+            reaped += 1;
+        }
+    }
+    reaped
+}
+
+fn reap_if_stale(l: &DkUnifiedMemoryLedger) {
+    let last = LAST_SCAN_MS.load(Ordering::Relaxed);
+    if last == 0 || now_ms().saturating_sub(last) > LIVENESS_MAX_AGE_MS {
+        reap_dead_slots_in(l);
+    }
+}
+
+fn sum(l: &DkUnifiedMemoryLedger, skip_pid: u32) -> LedgerTotals {
+    let mut t = LedgerTotals::default();
+    for s in l.slots.iter() {
+        let pid = s.pid.load(Ordering::Acquire);
+        if pid == 0 || pid == PID_REAPING || pid == skip_pid {
+            continue;
+        }
+        t.attached_procs += 1;
+        t.pinned_bytes += s.rust_pinned_bytes.load(Ordering::Relaxed)
+            + s.ext_pinned_bytes.load(Ordering::Relaxed);
+        t.parked_bytes += s.rust_parked_bytes.load(Ordering::Relaxed);
+        t.ext_host_model_bytes += s.ext_host_model_bytes.load(Ordering::Relaxed);
+        for g in 0..DK_MAX_LEDGER_DEVICES {
+            t.vram_bytes[g] += s.rust_vram_bytes[g].load(Ordering::Relaxed)
+                + s.ext_vram_reserved_bytes[g].load(Ordering::Relaxed);
+        }
+    }
+    t
+}
+
+/// Totals over every live process, after a dead-owner scan when the last one is over 250 ms old.
+pub fn totals() -> LedgerTotals {
+    let l = ledger();
+    reap_if_stale(l);
+    sum(l, 0)
+}
+
+/// Totals over every live process except this one.
+pub fn peer_totals() -> LedgerTotals {
+    let l = ledger();
+    reap_if_stale(l);
+    sum(l, std::process::id())
+}
+
+/// Page-locked host bytes held by every live process.
+pub fn total_pinned_bytes() -> u64 {
+    totals().pinned_bytes
+}
+
+/// Page-locked host bytes held by other live processes, after an unconditional dead-owner scan.
+/// A caller about to refuse an allocation uses this, so bytes of a crashed process never cause
+/// the refusal.
+pub fn peer_pinned_bytes_fresh() -> u64 {
+    let l = ledger();
+    reap_dead_slots_in(l);
+    sum(l, std::process::id()).pinned_bytes
+}
+
+pub fn set_rust_pinned_bytes(bytes: u64) {
+    if let Some(s) = my_slot() {
+        s.rust_pinned_bytes.store(bytes, Ordering::Relaxed);
+    }
+}
+
+pub fn set_rust_parked_bytes(bytes: u64) {
+    if let Some(s) = my_slot() {
+        s.rust_parked_bytes.store(bytes, Ordering::Relaxed);
+    }
+}
+
+pub fn set_rust_vram_bytes(dev_idx: usize, bytes: u64) {
+    if let (Some(s), true) = (my_slot(), dev_idx < DK_MAX_LEDGER_DEVICES) {
+        s.rust_vram_bytes[dev_idx].store(bytes, Ordering::Relaxed);
+    }
+}
+
+pub fn set_worker_idle(idle: bool) {
+    if let Some(s) = my_slot() {
+        s.worker_idle.store(idle as u32, Ordering::Release);
+    }
+}
+
+/// Stores what a runtime outside the Rust engines (PyTorch) holds in this process. `dev_idx` of
+/// `None` reports host memory only.
+pub fn report_external(
+    dev_idx: Option<usize>,
+    vram_alloc: u64,
+    vram_reserved: u64,
+    host_pinned: u64,
+    host_models: u64,
+) {
+    let Some(s) = my_slot() else { return };
+    if let Some(g) = dev_idx.filter(|g| *g < DK_MAX_LEDGER_DEVICES) {
+        s.ext_vram_alloc_bytes[g].store(vram_alloc, Ordering::Relaxed);
+        s.ext_vram_reserved_bytes[g].store(vram_reserved, Ordering::Relaxed);
+    }
+    s.ext_pinned_bytes.store(host_pinned, Ordering::Relaxed);
+    s.ext_host_model_bytes.store(host_models, Ordering::Relaxed);
+}
+
+/// Connects the CUDA HAL's page-locked byte count to the ledger: every change is stored in this
+/// process's slot, and the pinned quota check adds what other live processes hold.
+#[cfg(dk_has_cuda_hal)]
+pub(crate) fn ensure_cuda_pinned_hooks() {
+    extern "C" {
+        fn dk_cuda_set_pinned_ledger_hooks(
+            peer: Option<extern "C" fn() -> u64>,
+            publish: Option<extern "C" fn(u64)>,
+        );
+    }
+    extern "C" fn publish(bytes: u64) {
+        set_rust_pinned_bytes(bytes);
+    }
+    static HOOKS: Once = Once::new();
+    HOOKS.call_once(|| unsafe {
+        dk_cuda_set_pinned_ledger_hooks(Some(peer_pinned_bytes_fresh_c), Some(publish));
+    });
+}
+
+#[cfg(dk_has_cuda_hal)]
+extern "C" fn peer_pinned_bytes_fresh_c() -> u64 {
+    peer_pinned_bytes_fresh()
+}
+
+/// Canonical PCI key: `(domain << 16) | (bus << 8) | (dev << 3) | func`.
+pub fn pci_bdf(domain: u32, bus: u32, dev: u32, func: u32) -> u32 {
+    (domain << 16) | ((bus & 0xff) << 8) | ((dev & 0x1f) << 3) | (func & 0x7)
+}
+
+/// Parses `dddd:bb:dd.f` (or `bb:dd.f`) as printed by `cuDeviceGetPCIBusId` and its equivalents.
+pub fn parse_pci_bus_id(s: &str) -> Option<u32> {
+    let s = s.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    let (rest, func) = s.rsplit_once('.')?;
+    let mut parts = rest.split(':').rev();
+    let dev = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let bus = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let domain = match parts.next() {
+        Some(d) => u32::from_str_radix(d, 16).ok()?,
+        None => 0,
+    };
+    Some(pci_bdf(
+        domain,
+        bus,
+        dev,
+        u32::from_str_radix(func, 16).ok()?,
+    ))
+}
+
+/// Returns the ledger index of a physical device, registering it on first sight. Every process
+/// gets the same index for the same card whatever its local ordinal. `hw_uuid` is compared only
+/// when `pci_bdf` is `DK_PCI_BDF_NONE`. `None` when all `DK_MAX_LEDGER_DEVICES` entries are taken.
+pub fn register_device(pci_bdf: u32, hw_uuid: [u8; 16]) -> Option<usize> {
+    let l = ledger();
+    let uuid = [
+        u64::from_le_bytes(hw_uuid[..8].try_into().unwrap()),
+        u64::from_le_bytes(hw_uuid[8..].try_into().unwrap()),
+    ];
+    for (i, d) in l.devices.iter().enumerate() {
+        loop {
+            match d.claimed.compare_exchange(
+                DEV_FREE,
+                DEV_WRITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    d.pci_bdf.store(pci_bdf, Ordering::Relaxed);
+                    d.hw_uuid[0].store(uuid[0], Ordering::Relaxed);
+                    d.hw_uuid[1].store(uuid[1], Ordering::Relaxed);
+                    d.claimed.store(DEV_READY, Ordering::Release);
+                    l.header
+                        .num_registered_devices
+                        .fetch_add(1, Ordering::AcqRel);
+                    return Some(i);
+                }
+                Err(DEV_WRITING) => std::thread::yield_now(),
+                Err(_) => break,
+            }
+        }
+        let same = d.pci_bdf.load(Ordering::Relaxed) == pci_bdf
+            && (pci_bdf != DK_PCI_BDF_NONE
+                || (d.hw_uuid[0].load(Ordering::Relaxed) == uuid[0]
+                    && d.hw_uuid[1].load(Ordering::Relaxed) == uuid[1]));
+        if same {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+mod os {
+    use super::*;
+    use std::ffi::{c_char, c_int, c_void, CString};
+
+    extern "C" {
+        fn shm_open(name: *const c_char, oflag: c_int, ...) -> c_int;
+        fn shm_unlink(name: *const c_char) -> c_int;
+        fn ftruncate(fd: c_int, len: i64) -> c_int;
+        fn mmap(
+            a: *mut c_void,
+            len: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            off: i64,
+        ) -> *mut c_void;
+        fn close(fd: c_int) -> c_int;
+        pub fn atexit(cb: extern "C" fn()) -> c_int;
+    }
+
+    /// `Some(start time)` while `pid` exists and is not a zombie.
+    pub fn proc_start_id(pid: u32) -> Option<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The command name (field 2) may itself contain spaces and parentheses.
+        let mut f = stat[stat.rfind(')')? + 1..].split_ascii_whitespace();
+        if matches!(f.next()?, "Z" | "X" | "x") {
+            return None;
+        }
+        f.nth(18)?.parse().ok()
+    }
+
+    pub fn map_shared(name: &str) -> Result<*mut DkUnifiedMemoryLedger> {
+        let c = CString::new(name)?;
+        const O_RDWR_CREAT: c_int = 0o2 | 0o100;
+        unsafe {
+            let fd = shm_open(c.as_ptr(), O_RDWR_CREAT, 0o600 as std::ffi::c_uint);
+            if fd < 0 {
+                bail!(
+                    "shm_open('{name}') failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            if ftruncate(fd, DK_LEDGER_BYTES as i64) != 0 {
+                let e = std::io::Error::last_os_error();
+                close(fd);
+                bail!("ftruncate('{name}') failed: {e}");
+            }
+            let p = mmap(
+                std::ptr::null_mut(),
+                DK_LEDGER_BYTES,
+                0x1 | 0x2,
+                0x01,
+                fd,
+                0,
+            );
+            let e = std::io::Error::last_os_error();
+            close(fd);
+            if p as isize == -1 || p.is_null() {
+                bail!("mmap('{name}') failed: {e}");
+            }
+            Ok(p as *mut DkUnifiedMemoryLedger)
+        }
+    }
+
+    pub fn unlink_shared(name: &str) {
+        if let Ok(c) = CString::new(name) {
+            unsafe {
+                shm_unlink(c.as_ptr());
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod os {
+    use super::*;
+    use std::ffi::{c_char, c_int, c_void, CString};
+
+    extern "C" {
+        fn shm_open(name: *const c_char, oflag: c_int, ...) -> c_int;
+        fn shm_unlink(name: *const c_char) -> c_int;
+        fn ftruncate(fd: c_int, len: i64) -> c_int;
+        fn mmap(
+            a: *mut c_void,
+            len: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            off: i64,
+        ) -> *mut c_void;
+        fn close(fd: c_int) -> c_int;
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+        fn proc_pidinfo(
+            pid: c_int,
+            flavor: c_int,
+            arg: u64,
+            buf: *mut c_void,
+            size: c_int,
+        ) -> c_int;
+        pub fn atexit(cb: extern "C" fn()) -> c_int;
+    }
+
+    /// `Some(start time)` while `pid` exists and is not a zombie. A process whose details this
+    /// user may not read reports `Some(0)`, which never matches a recorded start time of a
+    /// same-user worker and is never mistaken for a dead process by `kill`.
+    pub fn proc_start_id(pid: u32) -> Option<u64> {
+        const PROC_PIDTBSDINFO: c_int = 3;
+        const BSDINFO_BYTES: usize = 136;
+        const SZOMB: u32 = 5;
+        let mut info = [0u8; BSDINFO_BYTES];
+        let n = unsafe {
+            proc_pidinfo(
+                pid as c_int,
+                PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr() as *mut c_void,
+                BSDINFO_BYTES as c_int,
+            )
+        };
+        if n as usize == BSDINFO_BYTES {
+            let u32_at = |o: usize| u32::from_ne_bytes(info[o..o + 4].try_into().unwrap());
+            let u64_at = |o: usize| u64::from_ne_bytes(info[o..o + 8].try_into().unwrap());
+            if u32_at(4) == SZOMB {
+                return None;
+            }
+            // pbi_start_tvsec and pbi_start_tvusec.
+            return Some(u64_at(120) * 1_000_000 + u64_at(128));
+        }
+        const ESRCH: i32 = 3;
+        if unsafe { kill(pid as c_int, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(ESRCH)
+        {
+            return None;
+        }
+        Some(0)
+    }
+
+    pub fn map_shared(name: &str) -> Result<*mut DkUnifiedMemoryLedger> {
+        let c = CString::new(name)?;
+        const O_RDWR_CREAT: c_int = 0x2 | 0x200;
+        unsafe {
+            let fd = shm_open(c.as_ptr(), O_RDWR_CREAT, 0o600 as std::ffi::c_uint);
+            if fd < 0 {
+                bail!(
+                    "shm_open('{name}') failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            // Sizing an object that another process already sized fails with EINVAL here.
+            let _ = ftruncate(fd, DK_LEDGER_BYTES as i64);
+            let p = mmap(
+                std::ptr::null_mut(),
+                DK_LEDGER_BYTES,
+                0x1 | 0x2,
+                0x01,
+                fd,
+                0,
+            );
+            let e = std::io::Error::last_os_error();
+            close(fd);
+            if p as isize == -1 || p.is_null() {
+                bail!("mmap('{name}') failed: {e}");
+            }
+            Ok(p as *mut DkUnifiedMemoryLedger)
+        }
+    }
+
+    pub fn unlink_shared(name: &str) {
+        if let Ok(c) = CString::new(name) {
+            unsafe {
+                shm_unlink(c.as_ptr());
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod os {
+    use super::*;
+    use std::ffi::{c_int, c_void};
+
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetExitCodeProcess(h: *mut c_void, code: *mut u32) -> i32;
+        fn GetProcessTimes(
+            h: *mut c_void,
+            creation: *mut u64,
+            exit: *mut u64,
+            kernel: *mut u64,
+            user: *mut u64,
+        ) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+        fn CreateFileMappingW(
+            file: *mut c_void,
+            attrs: *mut c_void,
+            protect: u32,
+            size_hi: u32,
+            size_lo: u32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn MapViewOfFile(
+            h: *mut c_void,
+            access: u32,
+            off_hi: u32,
+            off_lo: u32,
+            bytes: usize,
+        ) -> *mut c_void;
+    }
+    extern "C" {
+        pub fn atexit(cb: extern "C" fn()) -> c_int;
+    }
+
+    /// `Some(creation time)` while `pid` is running. A process this user may not open reports
+    /// `Some(0)`, which never matches a recorded creation time.
+    pub fn proc_start_id(pid: u32) -> Option<u64> {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const ERROR_INVALID_PARAMETER: u32 = 87;
+        const STILL_ACTIVE: u32 = 259;
+        unsafe {
+            let own = pid == std::process::id();
+            let h = if own {
+                GetCurrentProcess()
+            } else {
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+            };
+            if h.is_null() {
+                return (GetLastError() != ERROR_INVALID_PARAMETER).then_some(0);
+            }
+            let mut code = 0u32;
+            let (mut c, mut e, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
+            let running = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE;
+            let timed = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0;
+            if !own {
+                CloseHandle(h);
+            }
+            (running && timed).then_some(c)
+        }
+    }
+
+    pub fn map_shared(name: &str) -> Result<*mut DkUnifiedMemoryLedger> {
+        const PAGE_READWRITE: u32 = 0x04;
+        const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+        let win_name = match name.strip_prefix('/') {
+            Some(rest) => format!("Local\\{rest}"),
+            None => name.to_string(),
+        };
+        let wide: Vec<u16> = win_name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            // INVALID_HANDLE_VALUE backs the mapping with the page file, zero-filled. The handle
+            // stays open for the life of the process so the mapping outlives other holders.
+            let h = CreateFileMappingW(
+                usize::MAX as *mut c_void,
+                std::ptr::null_mut(),
+                PAGE_READWRITE,
+                0,
+                DK_LEDGER_BYTES as u32,
+                wide.as_ptr(),
+            );
+            if h.is_null() {
+                bail!(
+                    "CreateFileMappingW('{win_name}') failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            let p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, DK_LEDGER_BYTES);
+            if p.is_null() {
+                let e = std::io::Error::last_os_error();
+                CloseHandle(h);
+                bail!("MapViewOfFile('{win_name}') failed: {e}");
+            }
+            Ok(p as *mut DkUnifiedMemoryLedger)
+        }
+    }
+
+    pub fn unlink_shared(_name: &str) {}
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+mod os {
+    use super::*;
+
+    pub unsafe fn atexit(_cb: extern "C" fn()) -> i32 {
+        0
+    }
+
+    pub fn proc_start_id(_pid: u32) -> Option<u64> {
+        Some(0)
+    }
+
+    pub fn map_shared(name: &str) -> Result<*mut DkUnifiedMemoryLedger> {
+        bail!("shared ledger '{name}' is not supported on this operating system")
+    }
+
+    pub fn unlink_shared(_name: &str) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    const CHILD_ENV: &str = "DK_LEDGER_TEST_CHILD_SHM";
+    const SCENARIO_ENV: &str = "DK_LEDGER_TEST_SCENARIO";
+    const CHILD_PINNED_ENV: &str = "DK_LEDGER_TEST_CHILD_PINNED";
+    const CHILD_PINNED: u64 = 3 << 30;
+    const CHILD_VRAM: u64 = 5 << 30;
+
+    /// Body of the worker process that `killed_worker_bytes_leave_the_ledger` spawns; does
+    /// nothing in an ordinary test run.
+    #[test]
+    fn ledger_test_worker_process() {
+        let Ok(name) = std::env::var(CHILD_ENV) else {
+            return;
+        };
+        attach_shm(&name).unwrap();
+        let dev = register_device(parse_pci_bus_id("0000:41:00.0").unwrap(), [0; 16]).unwrap();
+        let pinned = std::env::var(CHILD_PINNED_ENV)
+            .ok()
+            .and_then(|v| v.parse().ok());
+        set_rust_pinned_bytes(pinned.unwrap_or(CHILD_PINNED));
+        set_rust_vram_bytes(dev, CHILD_VRAM);
+        println!("worker-ready {dev}");
+        std::thread::sleep(std::time::Duration::from_secs(600));
+    }
+
+    /// A worker that is killed outright never releases its slot. Its bytes must stop counting
+    /// against every other process's pinned quota and VRAM plan as soon as another process
+    /// looks, including while the dead worker is still an unreaped zombie. With a CUDA device
+    /// present, the worker reports the whole pinned quota: this process is then refused new
+    /// page-locked memory while the worker lives and granted it once the worker is dead.
+    ///
+    /// The scenario runs in a process of its own so that no other test in this binary is ever
+    /// attached to a ledger in which a worker holds the whole quota.
+    #[test]
+    fn killed_worker_bytes_leave_the_ledger() {
+        if std::env::var_os(SCENARIO_ENV).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "ledger::tests::killed_worker_bytes_leave_the_ledger",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(SCENARIO_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let name = format!("/dk_mem_test_{}", std::process::id());
+        attach_shm(&name).unwrap();
+        #[cfg(dk_has_cuda_hal)]
+        let cuda = (crate::CudaBackend::device_count_for(crate::BackendKind::Cuda) > 0)
+            .then(|| crate::CudaBackend::new(1 << 30).unwrap());
+        #[cfg(not(dk_has_cuda_hal))]
+        let cuda: Option<()> = None;
+        let child_pinned = match cuda {
+            Some(_) => crate::query_host_ram_info().pinned_quota_bytes as u64,
+            None => CHILD_PINNED,
+        };
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "ledger::tests::ledger_test_worker_process",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, &name)
+            .env(CHILD_PINNED_ENV, child_pinned.to_string())
+            .env_remove(SCENARIO_ENV)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        let dev: usize = loop {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "worker exited early");
+            if let Some(d) = line.trim().strip_prefix("worker-ready ") {
+                break d.parse().unwrap();
+            }
+        };
+        // Same card, same index, from a different process.
+        assert_eq!(register_device(pci_bdf(0, 0x41, 0, 0), [0; 16]), Some(dev));
+        let live = peer_totals();
+        assert_eq!(live.pinned_bytes, child_pinned);
+        assert_eq!(live.vram_bytes[dev], CHILD_VRAM);
+        assert_eq!(live.attached_procs, 1);
+        let mut host = cuda
+            .is_some()
+            .then(|| crate::PinnedHostBuffer::alloc_huge_unpinned(2 << 20).unwrap());
+        if let Some(buf) = host.as_mut() {
+            assert!(
+                !buf.try_register_cuda(),
+                "pinned past the quota shared with a live worker"
+            );
+        }
+
+        child.kill().unwrap();
+        let t0 = Instant::now();
+        while peer_pinned_bytes_fresh() != 0 {
+            assert!(
+                t0.elapsed().as_secs() < 30,
+                "dead worker's bytes never left the ledger"
+            );
+            std::thread::yield_now();
+        }
+        let took = t0.elapsed();
+        if let Some(buf) = host.as_mut() {
+            assert!(
+                buf.try_register_cuda(),
+                "refused although the only other holder is dead"
+            );
+        }
+        let after = peer_totals();
+        assert_eq!(after.vram_bytes[dev], 0);
+        assert_eq!(after.attached_procs, 0);
+        let t1 = Instant::now();
+        let scans = 1000;
+        for _ in 0..scans {
+            reap_dead_slots();
+        }
+        println!(
+            "ledger: killed worker left the ledger {:.3} ms after kill(); pinned quota refusal checked: {}; one scan with no peers costs {:.1} us",
+            took.as_secs_f64() * 1e3,
+            host.is_some(),
+            t1.elapsed().as_secs_f64() * 1e6 / scans as f64
+        );
+        let _ = child.wait();
+        unlink_shm(&name);
+    }
+}
