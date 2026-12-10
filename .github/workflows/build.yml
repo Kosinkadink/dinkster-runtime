@@ -117,7 +117,7 @@ jobs:
           } else {
             $cudaInstaller = "$env:TEMP\cuda_13.exe"
             Invoke-WebRequest -Uri "https://developer.download.nvidia.com/compute/cuda/13.0.0/network_installers/cuda_13.0.0_windows_network.exe" -OutFile $cudaInstaller
-            $proc = Start-Process -FilePath $cudaInstaller -ArgumentList "-s -n nvcc_13.0 crt_13.0 nvvm_13.0 cudart_13.0 cublas_dev_13.0 nvtx_13.0 visual_studio_integration_13.0" -Wait -PassThru
+            $proc = Start-Process -FilePath $cudaInstaller -ArgumentList "-s -n nvcc_13.0 crt_13.0 nvvm_13.0 cudart_13.0 cublas_13.0 cublas_dev_13.0 nvtx_13.0 visual_studio_integration_13.0" -Wait -PassThru
             if ($proc.ExitCode -notin @(0, 3010)) {
               throw "CUDA 13.0 silent installer failed with exit code $($proc.ExitCode)"
             }
