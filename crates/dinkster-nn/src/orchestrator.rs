@@ -495,10 +495,9 @@ mod tests {
 /// return at once with 0 when the owner is in use, so a request never waits for a forward and
 /// a forward that runs short never parks the stage it is running.
 pub struct IdleHolder {
-    /// Ledger device index of the card the stages live on.
-    pub device: Box<dyn Fn() -> Option<usize> + Send + Sync>,
-    /// Gives up to the passed number of device bytes and returns the bytes given up.
-    pub release_vram: Box<dyn Fn(usize) -> usize + Send + Sync>,
+    /// Gives up to the passed number of bytes on the card with the passed ledger device index,
+    /// and returns the bytes given up (0 for stages on another card).
+    pub release_vram: Box<dyn Fn(usize, usize) -> usize + Send + Sync>,
     /// Releases host RAM copies of parked stages and returns the bytes released.
     pub release_host_ram: Box<dyn Fn() -> usize + Send + Sync>,
 }
@@ -538,11 +537,9 @@ fn reclaim_from_idle_holders(req: &dinkster_hal::ledger::ReclaimRequest) -> u64 
             if left == 0 {
                 break;
             }
-            if (holder.device)() == Some(dev) {
-                let got = (holder.release_vram)(left);
-                left = left.saturating_sub(got);
-                freed += got as u64;
-            }
+            let got = (holder.release_vram)(dev, left);
+            left = left.saturating_sub(got);
+            freed += got as u64;
         }
     }
     let mut ram_left = req.need_ram_bytes as usize;

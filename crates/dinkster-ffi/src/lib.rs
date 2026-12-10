@@ -2197,12 +2197,12 @@ unsafe fn register_engine<H: EngineHandle>(h: *mut H) -> *mut H {
     use dinkster_nn::orchestrator::{register_idle_holder, IdleHolder};
     let addr = h as usize;
     let id = register_idle_holder(IdleHolder {
-        device: Box::new(move || unsafe {
-            let be = H::backend(addr as *const H);
-            dinkster_hal::ledger::device_index_for(be.kind(), be.device_ordinal())
-        }),
-        release_vram: Box::new(move |need| unsafe {
+        release_vram: Box::new(move |device, need| unsafe {
             let h = addr as *mut H;
+            let be = H::backend(h);
+            if dinkster_hal::ledger::device_index_for(be.kind(), be.device_ordinal()) != Some(device) {
+                return 0;
+            }
             match H::in_use(h).lock.try_lock() {
                 Ok(_held) => H::release_vram(h, need),
                 Err(_) => 0,
