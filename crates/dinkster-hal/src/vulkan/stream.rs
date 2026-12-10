@@ -5,6 +5,13 @@
 //! timeline value, so batches complete in order even when two streams share one `VkQueue`.
 //! Consecutive commands inside a batch are separated by a full memory barrier, matching the
 //! ordering a CUDA stream gives to kernels and copies.
+//!
+//! A captured graph is recorded into command buffers of at most `GRAPH_SUBMIT_COMMANDS`
+//! commands, replayed as one submission each in timeline order, so no single submission of a
+//! long replay (a whole denoising step) nears a driver's job timeout: 2 s under Windows WDDM,
+//! 5 s for xe compute. `DINKSTER_VULKAN_GRAPH_SUBMIT_COMMANDS` overrides the bound (0 keeps a
+//! graph in one command buffer), and `DINKSTER_VULKAN_SUBMIT_TIMING=1` waits for every
+//! submission and prints each new longest one, for measuring the bound on a device.
 
 use super::context::{DeviceShared, Staging};
 use anyhow::{anyhow, bail, Result};
@@ -12,7 +19,8 @@ use ash::vk;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::time::Instant;
 
 /// Bytes moved through one staging buffer per copy command.
 pub(crate) const STAGING_CHUNK: usize = 32 << 20;
@@ -20,6 +28,8 @@ pub(crate) const STAGING_CHUNK: usize = 32 << 20;
 /// that is never synchronized still makes forward progress with bounded staging memory.
 const FLUSH_COMMANDS: usize = 256;
 const FLUSH_STAGED_BYTES: usize = 128 << 20;
+/// Commands per command buffer of a captured graph (see the module documentation).
+const GRAPH_SUBMIT_COMMANDS: usize = 32;
 /// Staging memory held by submitted but unfinished batches before the host waits for the
 /// oldest one, which keeps a producer that outruns the GPU at a bounded footprint.
 const MAX_INFLIGHT_STAGED_BYTES: usize = 512 << 20;
@@ -39,6 +49,8 @@ struct HostCopy {
 #[derive(Default)]
 struct Batch {
     cmd: vk::CommandBuffer,
+    /// Command buffers of a capture ended before `cmd`, with their command counts.
+    done: Vec<(vk::CommandBuffer, usize)>,
     value: u64,
     commands: usize,
     staged_bytes: usize,
@@ -219,6 +231,21 @@ impl Stream {
         f: impl FnOnce(&ash::Device, vk::CommandBuffer),
     ) -> Result<()> {
         let capturing = st.capture.is_some();
+        let limit = graph_submit_commands();
+        if limit > 0 && st.capture.as_ref().is_some_and(|b| b.commands >= limit) {
+            // The next command starts a new command buffer, without a barrier: replay orders
+            // the buffers on the timeline semaphore.
+            let next = self.alloc_cmd(st, true)?;
+            let batch = st.capture.as_mut().expect("capture exists");
+            let d = &self.shared.device;
+            if let Err(e) = unsafe { d.end_command_buffer(batch.cmd) } {
+                unsafe { d.free_command_buffers(self.pool, &[next]) };
+                return Err(anyhow!("vkEndCommandBuffer failed: {e}"));
+            }
+            let ended = std::mem::replace(&mut batch.cmd, next);
+            batch.done.push((ended, batch.commands));
+            batch.commands = 0;
+        }
         if !capturing && st.open.is_none() {
             let cmd = self.alloc_cmd(st, false)?;
             st.open = Some(Batch {
@@ -269,9 +296,12 @@ impl Stream {
         self.record_locked(&mut st, Vec::new(), Vec::new(), f)
     }
 
+    /// Submits `cmd`, which holds `commands` commands, to signal `value` once `prev` on this
+    /// stream and every `extra` point completed.
     fn submit(
         &self,
         cmd: vk::CommandBuffer,
+        commands: usize,
         value: u64,
         prev: u64,
         extra: &[(Arc<Stream>, u64)],
@@ -299,13 +329,21 @@ impl Stream {
             .command_buffers(&cmds)
             .signal_semaphores(&signal)
             .push_next(&mut tl);
-        let q = self.queue.queue.lock().unwrap_or_else(|p| p.into_inner());
-        unsafe {
-            self.shared
-                .device
-                .queue_submit(*q, &[info], vk::Fence::null())
+        let start = Instant::now();
+        {
+            let q = self.queue.queue.lock().unwrap_or_else(|p| p.into_inner());
+            unsafe {
+                self.shared
+                    .device
+                    .queue_submit(*q, &[info], vk::Fence::null())
+            }
+            .map_err(|e| anyhow!("vkQueueSubmit failed: {e}"))?;
         }
-        .map_err(|e| anyhow!("vkQueueSubmit failed: {e}"))
+        if submit_timing() {
+            self.wait_value(value)?;
+            report_submission(start.elapsed().as_micros() as u64, commands);
+        }
+        Ok(())
     }
 
     fn flush_locked(&self, st: &mut State) -> Result<()> {
@@ -324,7 +362,7 @@ impl Stream {
         let d = &self.shared.device;
         unsafe { d.end_command_buffer(batch.cmd) }?;
         let value = st.last_submitted + 1;
-        self.submit(batch.cmd, value, st.last_submitted, &batch.deps)?;
+        self.submit(batch.cmd, batch.commands, value, st.last_submitted, &batch.deps)?;
         st.last_submitted = value;
         batch.value = value;
         st.inflight_staged += batch.staged_bytes;
@@ -682,8 +720,10 @@ impl Stream {
             (None, Err(e)) => Some(format!("vkEndCommandBuffer failed: {e}")),
             (None, Ok(())) => None,
         };
+        batch.done.push((batch.cmd, batch.commands));
         if let Some(msg) = failure {
-            unsafe { d.free_command_buffers(self.pool, &[batch.cmd]) };
+            let cmds: Vec<_> = batch.done.iter().map(|&(c, _)| c).collect();
+            unsafe { d.free_command_buffers(self.pool, &cmds) };
             self.shared
                 .release_staging(std::mem::take(&mut batch.staging));
             // Dropping the last reference to a stream the capture waited on retires that
@@ -694,7 +734,7 @@ impl Stream {
         }
         Ok(Graph {
             stream: Arc::clone(self),
-            cmd: batch.cmd,
+            cmds: std::mem::take(&mut batch.done),
             staging: batch.staging,
             deps: batch.deps,
             last_launch: AtomicU64::new(0),
@@ -711,9 +751,13 @@ impl Stream {
             return Err(self.capture_fail(&mut st, "launching a graph"));
         }
         self.flush_locked(&mut st)?;
-        let value = st.last_submitted + 1;
-        self.submit(graph.cmd, value, st.last_submitted, &graph.deps)?;
-        st.last_submitted = value;
+        let mut value = st.last_submitted;
+        for (i, &(cmd, commands)) in graph.cmds.iter().enumerate() {
+            let deps: &[(Arc<Stream>, u64)] = if i == 0 { &graph.deps } else { &[] };
+            self.submit(cmd, commands, value + 1, value, deps)?;
+            value += 1;
+            st.last_submitted = value;
+        }
         st.inflight.push_back(Batch {
             value,
             deps: graph.deps.clone(),
@@ -762,6 +806,35 @@ impl Drop for Stream {
     }
 }
 
+/// `GRAPH_SUBMIT_COMMANDS`, or `DINKSTER_VULKAN_GRAPH_SUBMIT_COMMANDS` when set.
+fn graph_submit_commands() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("DINKSTER_VULKAN_GRAPH_SUBMIT_COMMANDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(GRAPH_SUBMIT_COMMANDS)
+    })
+}
+
+/// `DINKSTER_VULKAN_SUBMIT_TIMING=1`: every submission is waited for and timed.
+fn submit_timing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DINKSTER_VULKAN_SUBMIT_TIMING").as_deref() == Ok("1"))
+}
+
+/// Prints a submission's time, from `vkQueueSubmit` to its timeline signal, when it is the
+/// longest in this process so far.
+fn report_submission(micros: u64, commands: usize) {
+    static LONGEST: AtomicU64 = AtomicU64::new(0);
+    if LONGEST.fetch_max(micros, Ordering::Relaxed) < micros {
+        eprintln!(
+            "dinkster Vulkan: longest submission so far {:.1} ms ({commands} commands)",
+            micros as f64 / 1000.0
+        );
+    }
+}
+
 fn region(src: u64, dst: u64, len: usize) -> vk::BufferCopy {
     vk::BufferCopy {
         src_offset: src,
@@ -770,10 +843,11 @@ fn region(src: u64, dst: u64, len: usize) -> vk::BufferCopy {
     }
 }
 
-/// A captured, replayable command buffer (`cudaGraphExec_t`).
+/// Captured, replayable command buffers (`cudaGraphExec_t`), submitted in order with their
+/// command counts.
 pub struct Graph {
     stream: Arc<Stream>,
-    cmd: vk::CommandBuffer,
+    cmds: Vec<(vk::CommandBuffer, usize)>,
     staging: Vec<Staging>,
     deps: Vec<(Arc<Stream>, u64)>,
     last_launch: AtomicU64,
@@ -785,11 +859,12 @@ impl Drop for Graph {
             .stream
             .wait_and_retire(self.last_launch.load(Ordering::Acquire));
         let _st = self.stream.lock();
+        let cmds: Vec<_> = self.cmds.iter().map(|&(c, _)| c).collect();
         unsafe {
             self.stream
                 .shared
                 .device
-                .free_command_buffers(self.stream.pool, &[self.cmd])
+                .free_command_buffers(self.stream.pool, &cmds)
         };
         self.stream
             .shared

@@ -131,6 +131,33 @@ fn pageable_readback_is_visible_once_a_later_event_completes() {
     ctx.free(p, pm);
 }
 
+/// A graph longer than one submission replays its command buffers in order: a chain of 100
+/// dependent copies, spread over several command buffers, carries each launch's input to the
+/// last slot.
+#[test]
+fn long_captured_graph_replays_in_order() {
+    let Some(ctx) = open(1 << 30) else { return };
+    let slots = 101usize;
+    let (p, pm) = ctx.alloc(slots * 4).unwrap();
+    let c = &ctx.compute;
+    c.memset(p, 0, slots * 4).unwrap();
+    c.begin_capture().unwrap();
+    for i in 0..slots as u64 - 1 {
+        c.memcpy_d2d(p + (i + 1) * 4, p + i * 4, 4).unwrap();
+    }
+    let graph = c.end_capture().unwrap();
+    for round in 1..=3u32 {
+        let v = 0x1000_0000 + round;
+        unsafe { c.memcpy_h2d(p, v.to_ne_bytes().as_ptr(), 4) }.unwrap();
+        c.launch(&graph).unwrap();
+        let got = download(&ctx, p, slots * 4);
+        let want: Vec<u8> = (0..slots).flat_map(|_| v.to_ne_bytes()).collect();
+        assert!(got == want, "replay {round} lost the order of its command buffers");
+    }
+    drop(graph);
+    ctx.free(p, pm);
+}
+
 /// A captured graph re-reads pinned host memory at every launch, like a CUDA graph, and a
 /// pageable copy inside a capture invalidates it instead of baking in stale data.
 #[test]
