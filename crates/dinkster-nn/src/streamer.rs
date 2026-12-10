@@ -127,6 +127,44 @@ fn available_host_ram_bytes() -> usize {
 
 /// Hybrid VMM-Resident + Multi-Slot Async DMA Block Streamer with Zero-Copy Pinned Offload Arena,
 /// Multi-Bucket `CUgraph` Replay, and Window-Fused Multimodal Context Window Streaming (`run_windows`).
+/// Writes block `i` of a model into the given buffer, exactly as it was packed at load.
+pub type BlockPacker<'a> = dyn Fn(usize, &mut SliceBlobWriter<'_>) -> Result<()> + Sync + 'a;
+
+/// Where a streamer's blocks came from, for streamers whose blocks are unmodified packings of
+/// checkpoint tensors. With a source, a parked streamer needs no host copy of its blocks: they
+/// are packed again from the file when it resumes.
+pub trait BlockSource: Send + Sync {
+    /// Fails when a checkpoint file is no longer the one the blocks were packed from.
+    fn verify_unchanged(&self) -> Result<()>;
+    /// Opens the checkpoint files and calls `run` once with a packer that reads from them. The
+    /// files are closed again when this returns.
+    fn with_packer(&self, run: &mut dyn FnMut(&BlockPacker<'_>) -> Result<()>) -> Result<()>;
+}
+
+thread_local! {
+    static PARK_FOR_RECLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the parks this thread makes from now on as answers to a memory request (`true`) or as
+/// ordinary stage switches (`false`). A park for a request frees device memory at once: a
+/// streamer that has a block source and no host mirror yet skips the device-to-host copy and
+/// packs its blocks again from the checkpoint when it resumes.
+pub fn set_park_for_reclaim(on: bool) {
+    PARK_FOR_RECLAIM.with(|c| c.set(on));
+}
+
+/// Free host RAM a park leaves untouched: a sixteenth of total RAM, at least 4 GiB and at most
+/// 8 GiB, or `DK_HOST_RAM_HEADROOM_MIB`.
+pub fn host_ram_safety_floor_bytes(total_ram: usize) -> usize {
+    if let Some(mib) = std::env::var("DK_HOST_RAM_HEADROOM_MIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        return mib << 20;
+    }
+    (total_ram / 16).clamp(4 << 30, 8 << 30)
+}
+
 pub struct BlockStreamer {
     backend: Arc<CudaBackend>,
     num_blocks: usize,
@@ -139,6 +177,9 @@ pub struct BlockStreamer {
     /// Full `0..num_blocks` 2 MiB hugepage pinned host mirror populated on first `park_to_pinned_host()`,
     /// enabling `< 0.2 ms` subsequent `cuMemUnmap` parks and zero-disk PCIe DMA `resume_from_pinned_host()`.
     parked_mirror: Option<(PinnedHostBuffer, Vec<(usize, usize)>, bool)>,
+    block_source: Option<Arc<dyn BlockSource>>,
+    /// Block spans of a parked streamer that holds no host copy; `block_source` restores them.
+    evicted_spans: Option<Vec<(usize, usize)>>,
     dma_done: [GpuEvent; 3],
     compute_done: [GpuEvent; 3],
     graph_buckets: Vec<GraphBucket>,
@@ -341,6 +382,8 @@ impl BlockStreamer {
                         offloaded_pinned,
                         offloaded_blobs,
                         parked_mirror: None,
+            block_source: None,
+            evicted_spans: None,
                         dma_done,
                         compute_done,
                         graph_buckets: Vec::new(),
@@ -383,6 +426,8 @@ impl BlockStreamer {
                 offloaded_pinned,
                 offloaded_blobs,
                 parked_mirror: None,
+            block_source: None,
+            evicted_spans: None,
                 dma_done,
                 compute_done,
                 graph_buckets: Vec::new(),
@@ -435,6 +480,8 @@ impl BlockStreamer {
                 offloaded_pinned: None,
                 offloaded_blobs: Vec::new(),
                 parked_mirror: None,
+            block_source: None,
+            evicted_spans: None,
                 dma_done,
                 compute_done,
                 graph_buckets: Vec::new(),
@@ -508,6 +555,8 @@ impl BlockStreamer {
             offloaded_pinned: None,
             offloaded_blobs: tail_blobs,
             parked_mirror: None,
+            block_source: None,
+            evicted_spans: None,
             dma_done,
             compute_done,
             graph_buckets: Vec::new(),
@@ -551,6 +600,8 @@ impl BlockStreamer {
                 offloaded_pinned: None,
                 offloaded_blobs: Vec::new(),
                 parked_mirror: None,
+            block_source: None,
+            evicted_spans: None,
                 dma_done,
                 compute_done,
                 graph_buckets: Vec::new(),
@@ -620,6 +671,8 @@ impl BlockStreamer {
             offloaded_pinned: None,
             offloaded_blobs: tail_blobs,
             parked_mirror: None,
+            block_source: None,
+            evicted_spans: None,
             dma_done,
             compute_done,
             graph_buckets: Vec::new(),
@@ -724,6 +777,8 @@ impl BlockStreamer {
             offloaded_pinned: None,
             offloaded_blobs: host_blobs,
             parked_mirror: None,
+            block_source: None,
+            evicted_spans: None,
             dma_done,
             compute_done,
             graph_buckets: Vec::new(),
@@ -743,7 +798,76 @@ impl BlockStreamer {
 
     #[inline]
     pub fn is_parked(&self) -> bool {
-        self.parked_mirror.as_ref().map(|m| m.2).unwrap_or(false)
+        self.evicted_spans.is_some() || self.parked_mirror.as_ref().map(|m| m.2).unwrap_or(false)
+    }
+
+    /// Declares that every block is an unmodified packing that `source` can produce again.
+    pub fn set_block_source(&mut self, source: Arc<dyn BlockSource>) {
+        self.block_source = Some(source);
+    }
+
+    /// True while this streamer is parked with no copy of its blocks in host RAM.
+    pub fn is_evicted_to_disk(&self) -> bool {
+        self.evicted_spans.is_some()
+    }
+
+    /// Host RAM held by the parked mirror.
+    pub fn host_mirror_bytes(&self) -> usize {
+        self.parked_mirror.as_ref().map(|m| m.0.as_slice().len()).unwrap_or(0)
+    }
+
+    /// Drops the host copy of a parked streamer that can pack its blocks again from the
+    /// checkpoint, and returns the host bytes released (0 when not parked or without a source).
+    pub fn evict_host_mirror(&mut self) -> usize {
+        if self.block_source.is_none() || !self.parked_mirror.as_ref().map(|m| m.2).unwrap_or(false) {
+            return 0;
+        }
+        let Some((pbuf, spans, _)) = self.parked_mirror.take() else {
+            return 0;
+        };
+        let freed = pbuf.as_slice().len();
+        self.evicted_spans = Some(spans);
+        freed
+    }
+
+    /// Whether a first park should skip building the host mirror: `DK_PARK_HOST_MIRROR=never`
+    /// always skips and `always` never does. Otherwise the mirror is skipped for a park that
+    /// answers a memory request and when it would push free host RAM under the safety floor.
+    fn park_skips_host_mirror(&self, mirror_bytes: usize) -> bool {
+        if self.block_source.is_none() {
+            return false;
+        }
+        match std::env::var("DK_PARK_HOST_MIRROR").as_deref() {
+            Ok("never") => true,
+            Ok("always") => false,
+            _ if PARK_FOR_RECLAIM.with(|c| c.get()) => true,
+            _ => {
+                let ram = dinkster_hal::query_host_ram_info();
+                ram.avail_bytes < mirror_bytes.saturating_add(host_ram_safety_floor_bytes(ram.total_bytes))
+            }
+        }
+    }
+
+    /// Packs every block again from the checkpoint into a fresh host mirror.
+    fn rebuild_mirror_from_source(&self, spans: &[(usize, usize)]) -> Result<PinnedHostBuffer> {
+        let Some(source) = self.block_source.as_ref() else {
+            bail!("parked streamer has neither a host mirror nor a block source");
+        };
+        source.verify_unchanged()?;
+        let total: usize = spans.last().map(|&(off, len)| off + ((len + 255) & !255)).unwrap_or(0);
+        let mut pbuf = PinnedHostBuffer::alloc_huge_unpinned(total.max(4096))?;
+        let base_addr = pbuf.as_mut_ptr() as usize;
+        source.with_packer(&mut |pack| {
+            spans.par_iter().enumerate().try_for_each(|(i, &(off, len))| {
+                // SAFETY: spans are disjoint ranges inside `pbuf`.
+                let dst = unsafe { std::slice::from_raw_parts_mut((base_addr + off) as *mut u8, len) };
+                pack(i, &mut SliceBlobWriter::new(dst))
+            })
+        })?;
+        if !self.backend.memory_telemetry().is_integrated {
+            let _ = pbuf.try_register_cuda();
+        }
+        Ok(pbuf)
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
@@ -797,6 +921,9 @@ impl BlockStreamer {
 
     pub fn block_caps_bytes(&self) -> Vec<usize> {
         if let Some((_, all_spans, _)) = &self.parked_mirror {
+            return all_spans.iter().map(|&(_, l)| l).collect();
+        }
+        if let Some(all_spans) = &self.evicted_spans {
             return all_spans.iter().map(|&(_, l)| l).collect();
         }
         let mut lens = Vec::with_capacity(self.num_blocks);
@@ -868,6 +995,18 @@ impl BlockStreamer {
         for &l in &lens {
             all_spans.push((total_cap, l));
             total_cap += (l + 255) & !255;
+        }
+
+        if self.park_skips_host_mirror(total_cap) {
+            // Nothing is queued on the DMA stream here, so the device blocks can go at once.
+            self.resident_storage = ResidentStorage::Blocks(Vec::new());
+            self.num_resident = 0;
+            self.stream_slots.clear();
+            self.host_slots = None;
+            self.offloaded_pinned = None;
+            self.offloaded_blobs.clear();
+            self.evicted_spans = Some(all_spans);
+            return Ok(freed_bytes);
         }
 
         let mut pbuf = PinnedHostBuffer::alloc_huge_unpinned(total_cap.max(4096))?;
@@ -1018,6 +1157,16 @@ impl BlockStreamer {
     /// Resumes a `park_to_pinned_host` streamer back onto GPU VMM at full PCIe DMA bandwidth (`0` disk I/O),
     /// dynamically adapting `num_resident` and 2/3-slot lookahead to current available VRAM!
     pub fn resume_from_pinned_host(&mut self, headroom_bytes: usize) -> Result<usize> {
+        let rebuilt_from_source = self.evicted_spans.is_some();
+        if let Some(spans) = self.evicted_spans.take() {
+            match self.rebuild_mirror_from_source(&spans) {
+                Ok(pbuf) => self.parked_mirror = Some((pbuf, spans, true)),
+                Err(e) => {
+                    self.evicted_spans = Some(spans);
+                    return Err(e);
+                }
+            }
+        }
         let Some((pbuf, all_spans, is_parked)) = &mut self.parked_mirror else {
             return Ok(0);
         };
@@ -1158,6 +1307,11 @@ impl BlockStreamer {
                 }
                 self.offloaded_pinned = Some((tail_pbuf, tail_spans));
             }
+            self.parked_mirror = None;
+        }
+        // A mirror packed from the checkpoint only to resume is not kept once every block is on
+        // the device again: the checkpoint remains the host-side copy.
+        if rebuilt_from_source && self.num_resident == self.num_blocks {
             self.parked_mirror = None;
         }
         Ok(self.mapped_vmm_bytes())

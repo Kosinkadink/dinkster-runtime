@@ -482,6 +482,55 @@ pub struct FluxEngine {
     kontext_ref_method: KontextRefMethod,
 }
 
+/// Packs the transformer blocks again from the checkpoint they were loaded from.
+struct FluxBlockSource {
+    fingerprint: dinkster_safetensors::CheckpointSourceFingerprint,
+    pfx: String,
+    depth_double: usize,
+    hidden_size: usize,
+    no_block_mod: bool,
+    mlp_silu_act: bool,
+    yak_mlp: bool,
+}
+
+impl dinkster_nn::BlockSource for FluxBlockSource {
+    fn verify_unchanged(&self) -> Result<()> {
+        self.fingerprint.verify()
+    }
+
+    fn with_packer(
+        &self,
+        run: &mut dyn FnMut(&dinkster_nn::BlockPacker<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let st = SafetensorsFile::open(&self.fingerprint.path)?;
+        run(&|idx, writer| {
+            if idx < self.depth_double {
+                pack_double_block(
+                    &st,
+                    &self.pfx,
+                    idx,
+                    self.no_block_mod,
+                    self.mlp_silu_act,
+                    self.yak_mlp,
+                    writer,
+                )?;
+            } else {
+                pack_single_block(
+                    &st,
+                    &self.pfx,
+                    idx - self.depth_double,
+                    self.hidden_size,
+                    self.no_block_mod,
+                    self.mlp_silu_act,
+                    self.yak_mlp,
+                    writer,
+                )?;
+            }
+            Ok(())
+        })
+    }
+}
+
 impl FluxEngine {
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
         let st = SafetensorsFile::open(ckpt_path.as_ref())
@@ -718,7 +767,7 @@ impl FluxEngine {
         // Reserve activation headroom (1.25 GiB if budget >= 4 GiB, else 25% of budget)
         let headroom = (1280 << 20).min(backend.vram_budget_bytes() / 3);
 
-        let (blocks, streamer) = BlockStreamer::build_streaming_with_caps(
+        let (blocks, mut streamer) = BlockStreamer::build_streaming_with_caps(
             backend,
             &block_caps,
             headroom,
@@ -774,6 +823,15 @@ impl FluxEngine {
                 Ok((sp, b.finish_vec()))
             },
         )?;
+        streamer.set_block_source(Arc::new(FluxBlockSource {
+            fingerprint: st.source_fingerprint()?,
+            pfx: pfx.to_string(),
+            depth_double,
+            hidden_size,
+            no_block_mod,
+            mlp_silu_act,
+            yak_mlp,
+        }));
 
         let mut max_mlp_in_dim = hidden_size * 4;
         let mut max_mlp_hidden_dim = hidden_size * 4;
@@ -5409,6 +5467,10 @@ impl ParkableStage for FluxEngine {
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
+    }
+
+    fn evict_host_copy(&mut self) -> usize {
+        self.streamer.evict_host_mirror()
     }
 }
 

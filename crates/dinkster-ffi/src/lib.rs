@@ -531,6 +531,14 @@ pub extern "C" fn dk_ledger_set_worker_idle(idle: i32) {
     dinkster_hal::ledger::set_worker_idle(idle != 0);
 }
 
+/// Marks the engine parks this thread makes from now on as answers to a memory request (1) or
+/// as ordinary stage switches (0). A park for a request frees device memory without first
+/// copying weights to host RAM when the engine can read them again from its checkpoint.
+#[no_mangle]
+pub extern "C" fn dk_set_park_for_reclaim(on: i32) {
+    dinkster_nn::set_park_for_reclaim(on != 0);
+}
+
 /// Page-locked host bytes that live processes hold; with `include_self` 0, other processes only.
 #[no_mangle]
 pub extern "C" fn dk_ledger_pinned_bytes(include_self: i32) -> u64 {
@@ -2122,7 +2130,8 @@ macro_rules! impl_common_hooks_and_park_ffi {
         $fn_mapped_bytes:ident,
         $fn_is_parked:ident,
         $fn_park:ident,
-        $fn_resume:ident
+        $fn_resume:ident,
+        $fn_evict:ident
     ) => {
         #[no_mangle]
         pub unsafe extern "C" fn $fn_attach(
@@ -2305,6 +2314,16 @@ macro_rules! impl_common_hooks_and_park_ffi {
                 }
             }
         }
+
+        /// Releases the host RAM copy of a parked engine that can read its weights again from
+        /// its checkpoint, and returns the bytes released (0 when there is nothing to release).
+        #[no_mangle]
+        pub unsafe extern "C" fn $fn_evict(h: *mut $handle_ty) -> usize {
+            if h.is_null() {
+                return 0;
+            }
+            (*h).engine.evict_host_copy()
+        }
     };
 }
 
@@ -2351,7 +2370,8 @@ impl_common_hooks_and_park_ffi!(
     dk_h3_mapped_vmm_bytes,
     dk_h3_is_parked,
     dk_h3_park_to_host,
-    dk_h3_resume_on_gpu
+    dk_h3_resume_on_gpu,
+    dk_h3_evict_host_copy
 );
 
 impl_common_hooks_and_park_ffi!(
@@ -2364,7 +2384,8 @@ impl_common_hooks_and_park_ffi!(
     dk_unet_mapped_vmm_bytes,
     dk_unet_is_parked,
     dk_unet_park_to_host,
-    dk_unet_resume_on_gpu
+    dk_unet_resume_on_gpu,
+    dk_unet_evict_host_copy
 );
 impl_window_plan_ffi!(
     DkUnetEngineHandle,
@@ -2382,7 +2403,8 @@ impl_common_hooks_and_park_ffi!(
     dk_flux_mapped_vmm_bytes,
     dk_flux_is_parked,
     dk_flux_park_to_host,
-    dk_flux_resume_on_gpu
+    dk_flux_resume_on_gpu,
+    dk_flux_evict_host_copy
 );
 impl_window_plan_ffi!(
     DkFluxEngineHandle,
@@ -2400,7 +2422,8 @@ impl_common_hooks_and_park_ffi!(
     dk_wan_mapped_vmm_bytes,
     dk_wan_is_parked,
     dk_wan_park_to_host,
-    dk_wan_resume_on_gpu
+    dk_wan_resume_on_gpu,
+    dk_wan_evict_host_copy
 );
 impl_window_plan_ffi!(
     DkWanEngineHandle,

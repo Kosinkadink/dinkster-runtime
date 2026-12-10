@@ -95,6 +95,8 @@ def _get_ffi() -> ctypes.CDLL:
     lib.dk_ledger_set_worker_idle.restype = None
     lib.dk_register_external_memory_reclaimer.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.dk_register_external_memory_reclaimer.restype = None
+    lib.dk_set_park_for_reclaim.argtypes = [ctypes.c_int]
+    lib.dk_set_park_for_reclaim.restype = None
     lib.dk_register_engine_memory_reclaimer.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.dk_register_engine_memory_reclaimer.restype = None
     lib.dk_reclaim_for_external.argtypes = [
@@ -948,17 +950,44 @@ def park_idle_engines(need_vram_bytes: int) -> int:
     is released, and returns the bytes released. An engine inside a forward holds its use lock
     and is skipped; a parked engine resumes by itself at its next forward."""
     freed = 0
+    lib = _get_ffi()
+    # Someone is waiting for this memory: engines that can read their weights again from the
+    # checkpoint release device memory without first copying it to host RAM.
+    lib.dk_set_park_for_reclaim(1)
+    try:
+        for engine in list(_PARKABLE_ENGINES):
+            if freed >= need_vram_bytes:
+                break
+            lock = getattr(engine, "_use_lock", None)
+            if lock is None or not lock.acquire(blocking=False):
+                continue
+            try:
+                if getattr(engine, "_handle", None) is not None and not engine.is_parked:
+                    freed += engine.park_to_host()
+            except Exception:
+                # A failed park frees nothing; the requester decides what to do with the shortfall.
+                pass
+            finally:
+                lock.release()
+    finally:
+        lib.dk_set_park_for_reclaim(0)
+    return freed
+
+
+def evict_idle_engine_host_copies(need_ram_bytes: int) -> int:
+    """Releases host RAM copies of parked Rust engines that are not in use until
+    `need_ram_bytes` is released, and returns the bytes released."""
+    freed = 0
     for engine in list(_PARKABLE_ENGINES):
-        if freed >= need_vram_bytes:
+        if freed >= need_ram_bytes:
             break
         lock = getattr(engine, "_use_lock", None)
         if lock is None or not lock.acquire(blocking=False):
             continue
         try:
-            if getattr(engine, "_handle", None) is not None and not engine.is_parked:
-                freed += engine.park_to_host()
+            if engine.is_parked:
+                freed += engine.evict_host_copy()
         except Exception:
-            # A failed park frees nothing; the requester decides what to do with the shortfall.
             pass
         finally:
             lock.release()
@@ -970,8 +999,11 @@ def _install_engine_reclaimer(lib: ctypes.CDLL) -> None:
     if _ENGINE_RECLAIM_CB is not None:
         return
 
-    def _on_reclaim(_ctx: Any, _kind: int, _ordinal: int, need_vram: int, _need_ram: int, _trim: int) -> int:
-        return park_idle_engines(int(need_vram)) if need_vram else 0
+    def _on_reclaim(_ctx: Any, _kind: int, _ordinal: int, need_vram: int, need_ram: int, _trim: int) -> int:
+        freed = park_idle_engines(int(need_vram)) if need_vram else 0
+        if need_ram:
+            freed += evict_idle_engine_host_copies(int(need_ram))
+        return freed
 
     _ENGINE_RECLAIM_CB = _RECLAIM_CB_TYPE(_on_reclaim)
     lib.dk_register_engine_memory_reclaimer(_ENGINE_RECLAIM_CB, None)
@@ -1168,6 +1200,17 @@ class _DinksterUnifiedEngineMixin:
         if rc != 0:
             _raise_last_err(self._lib, f"dk_{self._ffi_prefix}_park_to_host")
         return int(freed.value)
+
+    @_exclusive_forward
+    def evict_host_copy(self) -> int:
+        """Releases the host RAM copy of this engine while it is parked, when it can read its
+        weights again from the checkpoint. Returns the host bytes released."""
+        if getattr(self, "_handle", None) is None:
+            return 0
+        fn = getattr(self._lib, f"dk_{self._ffi_prefix}_evict_host_copy")
+        fn.argtypes = [ctypes.c_void_p]
+        fn.restype = ctypes.c_size_t
+        return int(fn(self._handle))
 
     @_exclusive_forward
     def resume_on_gpu(self, headroom_bytes: int = 0) -> int:

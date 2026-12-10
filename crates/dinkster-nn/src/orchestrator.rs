@@ -313,6 +313,11 @@ pub trait ParkableStage: Send {
     fn park_to_host(&mut self) -> Result<usize>;
     /// Re-maps GPU VMM pages from pinned host RAM within `headroom_bytes`, returning bytes mapped on GPU.
     fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize>;
+    /// Releases the host RAM copy of a parked stage whose weights can be read again from its
+    /// checkpoint, returning the host bytes released. Stages that cannot reload release nothing.
+    fn evict_host_copy(&mut self) -> usize {
+        0
+    }
     /// Dynamically shrinks GPU VMM residency under live hardware/WDDM/cross-OS pressure without disk I/O
     /// by parking to the persistent host mirror and immediately resuming within `headroom_bytes`.
     fn govern_vram_pressure(&mut self, headroom_bytes: usize) -> Result<usize> {

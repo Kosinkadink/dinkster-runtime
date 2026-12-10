@@ -128,7 +128,59 @@ fn detect_has_non_f32_weights(
     })
 }
 
+/// Identity of a checkpoint file at the time it was read, cheap enough to re-check before every
+/// reload of weights that were dropped from memory: file length, modification time, and a hash
+/// of the first 4 KiB. No tensor bytes are hashed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointSourceFingerprint {
+    pub path: std::sync::Arc<Path>,
+    pub expected_file_len: u64,
+    pub expected_mtime_ns: u128,
+    pub header_fnv1a64: u64,
+}
+
+impl CheckpointSourceFingerprint {
+    /// Fails when the file is no longer the one that was read.
+    pub fn verify(&self) -> Result<()> {
+        use std::io::Read;
+        let changed = || {
+            anyhow::anyhow!(
+                "Checkpoint file '{}' was modified or replaced while model weights were evicted; reload the model",
+                self.path.display()
+            )
+        };
+        let mut file = File::open(&self.path).map_err(|_| changed())?;
+        let meta = file.metadata().map_err(|_| changed())?;
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        if meta.len() != self.expected_file_len || mtime_ns != self.expected_mtime_ns {
+            return Err(changed());
+        }
+        let mut head = vec![0u8; (meta.len() as usize).min(dkst::FINGERPRINT_PREFIX_BYTES)];
+        file.read_exact(&mut head).map_err(|_| changed())?;
+        if dkst::fnv1a64(&head) != self.header_fnv1a64 {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
 impl SafetensorsFile {
+    /// Fingerprint of the file as it is mapped now.
+    pub fn source_fingerprint(&self) -> Result<CheckpointSourceFingerprint> {
+        let (canon, size, mtime_ns, prefix_hash) = dkst::source_fingerprint(&self.path, &self.mmap)?;
+        Ok(CheckpointSourceFingerprint {
+            path: canon.into(),
+            expected_file_len: size,
+            expected_mtime_ns: mtime_ns,
+            header_fnv1a64: prefix_hash,
+        })
+    }
+
     fn configured_dkst_cache_dir() -> Option<PathBuf> {
         if let Ok(d) = std::env::var("DK_DKST_CACHE_DIR") {
             let trimmed = d.trim();
@@ -1326,6 +1378,21 @@ pub fn deterministic_layer_seed(key: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Weights dropped from memory are packed again from the checkpoint later. If the file was
+    /// replaced in between, that reload must fail instead of loading another model's weights.
+    #[test]
+    fn fingerprint_rejects_a_replaced_checkpoint() {
+        let path = std::env::temp_dir().join(format!("dk_fingerprint_{}.safetensors", std::process::id()));
+        write_f32_safetensors(&path, &[("w", &[2], &[1.0, 2.0])]).unwrap();
+        let fingerprint = SafetensorsFile::open(&path).unwrap().source_fingerprint().unwrap();
+        fingerprint.verify().unwrap();
+        // Same length, and possibly the same modification time, with another tensor name.
+        write_f32_safetensors(&path, &[("v", &[2], &[1.0, 2.0])]).unwrap();
+        let err = fingerprint.verify().unwrap_err().to_string();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.contains("was modified or replaced"), "{err}");
+    }
 
     fn build_minimal_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();

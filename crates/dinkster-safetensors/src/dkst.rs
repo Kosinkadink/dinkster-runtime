@@ -24,7 +24,10 @@ pub struct DkstHeaderIndex {
     pub tensors: HashMap<String, TensorMeta>,
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
+/// Leading bytes of a checkpoint that its fingerprint hashes.
+pub(crate) const FINGERPRINT_PREFIX_BYTES: usize = 4096;
+
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in bytes {
         h ^= b as u64;
@@ -43,7 +46,7 @@ pub fn source_fingerprint(path: &Path, mmap_bytes: &[u8]) -> Result<(PathBuf, u6
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let prefix_len = mmap_bytes.len().min(4096);
+    let prefix_len = mmap_bytes.len().min(FINGERPRINT_PREFIX_BYTES);
     let prefix_hash = fnv1a64(&mmap_bytes[..prefix_len]);
     Ok((canon, size, mtime_ns, prefix_hash))
 }
