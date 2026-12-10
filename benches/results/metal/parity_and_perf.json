@@ -11,7 +11,7 @@
    "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7589041753",
    "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7589839984"
   ],
-  "dinkster_runtime_commit": "9b3c30df3c585cad03b6d5c56bd0dc8d0eae06cb",
+  "dinkster_runtime_commit": "7265fbd7d3c43859215fa702c2debac235ea24bd",
   "method": "benches/metal/e2e_replay.py --first-step on each family's captured ComfyUI input; quantized and sparse modes add --attention-policy <policy>, scored against FP32 ComfyUI or, for sparse attention, against Metal's exact-attention first step (--compare-to). The gate value is the model output cosine; the one-step latent cosine is information.",
   "tiers": {
    "exact_bf16_fp16_vs_fp32": 0.9995,
@@ -26,7 +26,7 @@
     "scored_against": "comfyui_fp32",
     "bound": 0.9995,
     "model_output_cosine": 0.99986,
-    "one_step_latent_cosine": 0.92506,
+    "one_step_latent_cosine": 0.9244,
     "result": "pass"
    },
    {
@@ -34,22 +34,22 @@
     "scored_against": "comfyui_fp32",
     "bound": 0.9995,
     "model_output_cosine": 0.99986,
-    "one_step_latent_cosine": 0.96425,
+    "one_step_latent_cosine": 0.96418,
     "result": "pass"
    },
    {
     "mode": "zimage exact BF16",
     "scored_against": "comfyui_fp32",
     "bound": 0.9995,
-    "model_output_cosine": 0.99983,
-    "one_step_latent_cosine": 0.99944,
+    "model_output_cosine": 0.99977,
+    "one_step_latent_cosine": 0.99924,
     "result": "pass"
    },
    {
     "mode": "flux FP8 weights",
     "scored_against": "comfyui_fp32",
     "bound": 0.995,
-    "model_output_cosine": 0.99988,
+    "model_output_cosine": 0.99987,
     "one_step_latent_cosine": 0.99978,
     "result": "pass"
    },
@@ -70,48 +70,48 @@
     "mode": "wan ck_int8",
     "scored_against": "comfyui_fp32",
     "bound": 0.995,
-    "model_output_cosine": 0.99838,
-    "one_step_latent_cosine": 0.99554,
+    "model_output_cosine": 0.9984,
+    "one_step_latent_cosine": 0.99556,
     "result": "pass"
    },
    {
     "mode": "flux ck_int8",
     "scored_against": "comfyui_fp32",
     "bound": 0.995,
-    "model_output_cosine": 0.99988,
-    "one_step_latent_cosine": 0.99981,
+    "model_output_cosine": 0.99985,
+    "one_step_latent_cosine": 0.99974,
     "result": "pass"
    },
    {
     "mode": "zimage ck_int8",
     "scored_against": "comfyui_fp32",
     "bound": 0.995,
-    "model_output_cosine": 0.99587,
-    "one_step_latent_cosine": 0.98668,
+    "model_output_cosine": 0.99687,
+    "one_step_latent_cosine": 0.98985,
     "result": "pass"
    },
    {
     "mode": "wan spark_top25",
     "scored_against": "metal_exact_attention",
     "bound": 0.985,
-    "model_output_cosine": 0.99421,
-    "one_step_latent_cosine": 0.98351,
+    "model_output_cosine": 0.99316,
+    "one_step_latent_cosine": 0.98056,
     "result": "pass"
    },
    {
     "mode": "flux spark_top25",
     "scored_against": "metal_exact_attention",
     "bound": 0.985,
-    "model_output_cosine": 0.9958,
-    "one_step_latent_cosine": 0.99288,
+    "model_output_cosine": 0.99541,
+    "one_step_latent_cosine": 0.99213,
     "result": "pass"
    },
    {
     "mode": "zimage spark_top25",
     "scored_against": "metal_exact_attention",
     "bound": 0.985,
-    "model_output_cosine": 0.9779,
-    "one_step_latent_cosine": 0.92423,
+    "model_output_cosine": 0.97393,
+    "one_step_latent_cosine": 0.91077,
     "cuda": {
      "model_output_cosine": 0.9735439,
      "floor": 0.97304
@@ -121,7 +121,7 @@
   ],
   "exceptions": [
    "Wan 2.1 1.3B exact BF16: Metal 0.99852 vs CUDA 0.99852 (first-step model output against FP32 on the same capture; floor 0.99802); CUDA misses 0.9995.",
-   "Z-Image-Turbo spark_top25: Metal 0.97790 vs CUDA 0.97354 (first-step model output against the same backend's exact-attention step; floor 0.97304); CUDA misses 0.985. Spark's synthetic single-op top-25% cosines (0.99535, 0.99676) are diagnostics only."
+   "Z-Image-Turbo spark_top25: Metal 0.97393 vs CUDA 0.97354 (first-step model output against the same backend's exact-attention step; floor 0.97304); CUDA misses 0.985. Spark's synthetic single-op top-25% cosines (0.99535, 0.99676) are diagnostics only."
   ],
   "gguf_greedy_tokens": {
    "Qwen3-4B-Q8_0": "32/32",
