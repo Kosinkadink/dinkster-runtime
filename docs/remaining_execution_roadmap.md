@@ -1,144 +1,276 @@
-# Master Continuation Plan: Python+Rust Memory Governance, CPU Backend, & Cross-Generation CUDA SOTA Kernels
+# Master Implementation Specification: Unified Python+Rust Memory Governance, `dinkster-inference` Offloading, CPU Backend, Cross-Gen CUDA SOTA Kernels, & Declarative Block-Graph Builder
 
 - **Repository**: `/mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206/dinkster-runtime`
-- **Current Green `origin/main` Baseline**: `c68b2a657274780c7d32355a020299603daf4a91` (`6/6` Build Matrix green + `3/3` CI green)
-- **Architecture Reference**: [docs/backend_vtable_architecture.md](file:///mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206/dinkster-runtime/docs/backend_vtable_architecture.md)
-
-> [!IMPORTANT]
-> **Handoff Context for Next Model / Session**:
-> 1. **Already Completed & Landed on `main` (`c68b2a657274780c7d32355a020299603daf4a91`)**:
->    - **Phase 1 (Waves 1-5 Model-Family & Ecosystem Coverage)**: All remaining flagship image/video/audio/3D models, `LTX-2.5` pure-Rust Video+Audio VAE/vocoder/upscaler, universal N-D feathered tiled VAE, `ESRGAN`/`SwinIR`/`SeedVR2` upscalers, `< 0.8 ms` `TAE*` previews, `SD3.5`/`HiDream-I1`/`Flux-Kontext`/`HunyuanVideo+FramePack`/`Cosmos`/`WanMove+Sound`/`Mochi`/`CogVideoX`, `ACE-Step`/`StableAudio`/`MMAudio`, `TRELLIS`/`Hunyuan3D-2.1`, vision preprocessors, default `"comfy_cpu_torch"` seed RNG parity, `< 35 ms` LoRA hot-swap, and `DKSV` snapshot version handshake are **landed in `crates/dinkster-models/`, `crates/dinkster-samplers/`, `crates/dinkster-ffi/`, and `crates/dinkster-cli/`**.
->    - **Multi-Backend Runtime Vtable Overhaul & Audit Remediation**: `dinkster-hal` (`HalDriverVtable`) and `dinkster-kernels` (`KernelVtable`) are completely de-hijacked. All 5 backends (`cuda`, `rocm`, `xpu`, `metal`, `vulkan`) compile into **one single `--all-features` binary**; all audited ROCm/Vulkan/XPU/Metal/BlockStreamer defects are fixed; and the 5 `#2332` hardware PRs (`#6`, `#12`, `#14`, `#15`, `#17`) only touch their isolated per-vendor kernel modules and `KernelVtable` entries.
-> 2. **Mandatory Workspace Rules**:
->    - Always wrap local GPU commands on `RipperPC` in `/home/kosin/comfy-vibe-station/tools/gpu-claim run --thread <id> --purpose "..." -- <cmd>` (never touch `gpu0` directly).
->    - Set `CARGO_HOME=/mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206/cargo`, `RUSTUP_HOME=/mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206/rustup`, `TMPDIR=/mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206/tmp`, `RUSTFLAGS="-D warnings"`.
->    - Enforce `100%` pure ASCII (`< 0x80`), zero forbidden old product names, timeless comments, and `cargo check --workspace --tests --all-features` before pushing.
+- **Green `origin/main` Baseline**: `c68b2a657274780c7d32355a020299603daf4a91` (`6/6` Build Matrix green + `3/3` CI green)
+- **In-Repo Backup Copy**: `origin/roadmap-next-session` -> `docs/remaining_execution_roadmap.md`
+- **Vtable Architecture Doc**: [docs/backend_vtable_architecture.md](file:///mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206/dinkster-runtime/docs/backend_vtable_architecture.md)
 
 ---
 
-## 1. Track A  --  Unified Python + Rust Memory Governance & Real `BackendKind::Cpu` Execution Backend
+## 0. Non-Negotiable Guardrails & Anti-Shortcut Rules (Read Before Editing Any File)
 
-Because unported 3rd-party custom nodes still execute in Python/PyTorch (in-process via `dinkster-ffi` or out-of-process in `dinkster-workers` subprocesses), Rust and Python must govern **VRAM, System RAM, and Windows WDDM Pinned NonLocal Aperture** as one unified pool -- **without** needing to build a custom PyTorch C++ `CUDAPluggableAllocator` (`comfy-aimdo`).
+> [!CAUTION]
+> **Every shortcut below caused real breakages in earlier PRs and is strictly forbidden:**
+> 1. **NEVER hijack crate-root symbols or shadow `cpu_stubs::*`**:
+>    - All backends (`cuda`, `rocm`, `xpu`, `metal`, `vulkan`, and the new `cpu` backend) MUST coexist in a single `--all-features` binary via `HalDriverVtable` ([crates/dinkster-hal/src/vtable.rs](file:///mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206/dinkster-runtime/crates/dinkster-hal/src/vtable.rs)) and `KernelVtable` ([crates/dinkster-kernels/src/vtable.rs](file:///mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206/dinkster-runtime/crates/dinkster-kernels/src/vtable.rs)).
+>    - Never add `#[cfg(feature = "...")] pub use my_backend::*;` in `dinkster-hal/src/lib.rs` or `dinkster-kernels/src/lib.rs`.
+>    - Never use `#[path = "../dinkster-hal/..."]` across Cargo crate roots.
+>    - If adding a C/ObjC/HIP entry point, add its `#define` to `dk_hal_metal_prefix.h`, `dk_metal_kernel_prefix.h`, or `dk_rocm_kernel_prefix.h` so C symbols never collide when static archives link together.
+> 2. **NEVER use process-global mutable pointers for per-device or per-thread state**:
+>    - Workspaces, stream bindings, and TLB/allocator locks must be `_Thread_local` / `thread_local!` or keyed per device/context -- never a bare `static mut` or single global `Mutex` shared across GPUs or concurrent workflows.
+> 3. **NEVER allocate unsplit multi-GiB arenas without respecting `backend.max_single_alloc_bytes()`**:
+>    - Vulkan (`maxStorageBufferRange` / `maxBufferSize`, often `1-4 GiB`), Intel XPU (`max_mem_alloc_size`, often `4 GiB`), and Apple Metal (`maxBufferLength`) reject single allocations above device limits. Always chunk arenas with `plan_arena_chunks(..., backend.max_single_alloc_bytes())` (`VarArena` / `BlockStreamer::alloc_chunked_uniform_arena`).
+> 4. **NEVER duplicate weights in RAM on Unified-Memory (`UMA`) devices**:
+>    - When `backend.capabilities().is_unified_memory` (or `memory_telemetry().is_integrated`) is `true` (Apple Silicon Metal, AMD APU, Intel iGPU, NVIDIA DGX Spark / RTX Spark, and `BackendKind::Cpu`), device memory and system DRAM are the **same physical RAM**. Parking/resuming must unmap/allocate incrementally per chunk (`<= 2 GiB`) rather than holding `2x` copies simultaneously.
+> 5. **NEVER add `pyo3` or `libpython` link dependencies to `dinkster-ffi`**:
+>    - `libdinkster_ffi` (`.so` / `.dll` / `.dylib`) is a pure C-ABI `cdylib` loaded via `ctypes` so **one** binary works across Python 3.10, 3.11, 3.12, 3.13, and 3.14 without rebuilding per Python minor version. Construct `PyCapsule("dltensor")` on the Python side via `ctypes.pythonapi.PyCapsule_New` around a raw `DLManagedTensor*` pointer returned by `dinkster-ffi`!
+> 6. **Workspace & Hygiene Rules**:
+>    - On `RipperPC`, NEVER touch `gpu0` directly; wrap all local GPU runs in `/home/kosin/comfy-vibe-station/tools/gpu-claim run --thread <id> --purpose "..." -- <cmd>`.
+>    - Export `CARGO_HOME=/mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206/cargo`, `RUSTUP_HOME=/mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206/rustup`, `TMPDIR=/mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206/tmp`, `RUSTFLAGS="-D warnings"`.
+>    - Enforce `100%` pure ASCII (`< 0x80`), zero forbidden old product names, timeless source comments (no `Phase X` / `Track Y` / `TODO` in `.rs`/`.cu`/`.metal`/`.cl`), and verify `RUSTFLAGS="-D warnings" cargo check --workspace --tests --all-features` before every push.
 
-### A.1 Shared Cross-Process Memory Ledger & WDDM Pinned-Aperture Unification
-1. **`DkUnifiedMemoryLedger` (`crates/dinkster-hal/src/ledger.rs` + `crates/dinkster-ffi/src/lib.rs`)**:
-   - Create a cache-line-aligned 64-byte atomic ledger (backed by process-local atomics by default, and attachable to a named POSIX `shm_open` / Windows `CreateFileMappingW` page passed via `DK_MEMORY_LEDGER_SHM` across `dinkster-cli` + `dinkster-workers` subprocesses):
-     - `rust_vram_bytes[MAX_DEVICES]`, `python_vram_allocated[MAX_DEVICES]`, `python_vram_reserved[MAX_DEVICES]`
-     - `rust_pinned_host_bytes`, `python_pinned_host_bytes`
-     - `rust_parked_host_bytes`, `python_host_model_bytes`
-2. **Process-Wide & Multi-Process Windows WDDM `NonLocal` Quota**:
-   - Update `pinned_host_quota_bytes()` across CUDA, ROCm, XPU, and Vulkan HALs to check `rust_pinned_host_bytes + python_pinned_host_bytes` **and** live OS WDDM `NonLocal` segment usage (`IDXGIAdapter3::QueryVideoMemoryInfo` / `D3DKMTQueryVideoMemoryInfo`) before pinning/importing host pages, preventing Rust `PinnedHostBuffer` (`35%`) + PyTorch `pin_memory=True` (`20%+`) from colliding against Windows' ~50%-RAM WDDM NonLocal aperture ceiling.
+---
 
-### A.2 Bidirectional `Rust <-> Python` Reclaim Handshake (No `comfy-aimdo` Required)
-1. **Rust -> Python Reclaim Hook (`dk_register_external_memory_reclaimer`)**:
-   - Allow `python/dinkster_runtime` (or `dinkster-workers` supervisor over IPC) to register a reclaim callback `fn(device_ordinal: i32, need_vram_bytes: usize, need_ram_bytes: usize, trim_pinned: bool) -> usize`.
-   - Whenever `dinkster-hal` (`dk_vmm_alloc` `-100`/`-105`, `dk_host_register_pinned` `-106`) or `StageResidencyPlanner` / `BlockStreamer` observes a VRAM, pinned-aperture, or Host-RAM deficit, invoke the reclaimer **before** demoting or failing:
-     1. Offload idle Python `ModelPatcher` / custom-node models off GPU.
-     2. Call `torch.cuda.empty_cache()` (and `torch.xpu.empty_cache()` / `torch.mps.empty_cache()` when active) to release PyTorch's cached VRAM blocks.
-     3. Call **`torch._C._host_emptyCache()`** whenever `trim_pinned` or WDDM pressure is set (**critical**: `torch.cuda.empty_cache()` does *not* free PyTorch's `CachingHostAllocator` pinned WDDM NonLocal pool!).
-     4. Run `gc.collect()` when `need_ram_bytes > 0` to release orphaned Python/NumPy/OpenCV video arrays.
-2. **Python -> Rust Pre-Execution Reservation (`dk_reclaim_for_external`)**:
-   - Before running an untracked 3rd-party Python custom node (which may call `model.cuda()`, `onnxruntime-gpu`, or allocate large NumPy/CPU buffers without pre-declaring size):
-     - Call `dk_reclaim_for_external(backend, reserve_vram_bytes, reserve_ram_bytes)` from `python/dinkster_runtime/patcher.py` / worker host.
-     - Rust parks idle `ParkableStage` engines and temporarily lowers active `BlockStreamer` `vram_budget_bytes` via `dk_cuda_set_budget_bytes` (so concurrent Rust workflows smoothly stream fewer resident blocks instead of colliding with the Python node), then restores the budget when the Python node finishes.
-   - Standardize Python worker allocator defaults: keep `comfy-aimdo` disabled (`--aimdo-arm off`) whenever `dinkster-runtime` governs the GPU so two VMM managers never fight over WDDM headroom, hook `dinkster_inference.model_management.free_memory()` into `dk_reclaim_for_external`, set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, and configure `onnxruntime` CUDA EP options with `arena_extend_strategy = kSameAsRequested`.
-   - Use zero-copy DLPack / device IPC (`dk_ipc_alloc_exportable`) or POSIX/Win32 shared-memory `WireTensor` frames (avoiding 3+ GB `FP32` video-frame copies) when handing tensors between `dinkster-runtime` and `dinkster-inference` fallback nodes, and isolate concurrent `dinkster-inference` Python fallback runs per worker process so ComfyUI global state / monkey-patches never race multi-workflow Rust execution.
+## 1. Already Completed on `main` (`c68b2a657274780c7d32355a020299603daf4a91`  --  Do Not Redo)
 
-### A.3 Evictable Disk-Backed Host-RAM Cache (`BlockStreamer` Zero-Swap System-RAM Floor)
-1. **Hard System-RAM Safety Floor**:
-   - Enforce an OS System-RAM safety floor across Linux (`MemAvailable`), Windows (`ullAvailPhys`), and macOS (`host_statistics64` free+inactive+purgeable): `ram_floor = clamp(total_ram / 16, 4 GiB, 8 GiB)` (overridable via `DK_HOST_RAM_HEADROOM_MIB`).
-2. **Zero-Disk-Write Eviction of Clean Parked Host Mirrors**:
-   - Record weight provenance `(source_file: Arc<Path>, file_offset: u64, byte_len: usize, transform_recipe)` on `BlockStreamer` / `ParkableStage` blocks loaded from `.safetensors`, `.gguf`, or `.dkst` (noting that runtime `AdapterHook` LoRAs stay separate and non-destructive).
-   - When `park_to_pinned_host()` runs or when a Python custom node eats System RAM below `ram_floor`, **evict cold parked host mirrors** (`munmap` / `VirtualFree` or `MADV_DONTNEED` / `DiscardVirtualMemory`  --  **zero swap/pagefile writes!**) and re-stream directly from the `.safetensors`/`.gguf` file on the next GPU promotion instead of pushing Linux into `kswapd`/OOM or Windows into `pagefile.sys` thrashing.
+- **All Wave 1-5 Model Families & Media Pipelines** (`crates/dinkster-models/src/`): `Flux.1`/`Flux.2`/`Kontext`, `SD1.5`/`SDXL`/`SD3.5`, `HiDream-I1`, `Stable Cascade`/`AuraFlow`/`Sana`/`GLIGEN`/`PhotoMaker`, `MiniMax-H3 AV`, `LTX-2.5` DiT + pure-Rust Video/Audio VAE + vocoder + `2x` latent upscaler (`ltx_media.rs`), `Wan 2.1/2.2/VACE/FunControl/Move/Sound` (`wan.rs`, `wan_ext.rs`), `HunyuanVideo + FramePack` / `Cosmos` / `Mochi-1` / `CogVideoX` (`video_backbones_ext.rs`, `video_vae_ext.rs`), `ACE-Step` / `Stable Audio` / `MMAudio` (`audio_music.rs`), `TRELLIS` / `Hunyuan3D-2.1` / `TripoSplat` (`three_d.rs`), `DepthAnything` / `SAM3` / `MoGe` / `RT-DETR` / `BiRefNet` (`vision_preprocessors.rs`), `ESRGAN` / `SwinIR` / `SeedVR2` (`upscale.rs`), `< 0.8 ms` `TAE*` (`tae.rs`), N-D feathered tiled VAE (`tiled_nd.rs`), default `"comfy_cpu_torch"` seed RNG (`torch_cpu_rng.rs`), `< 35 ms` LoRA hot-swap, and `DKSV` version handshake.
+- **Runtime `HalDriverVtable` + `KernelVtable` De-Hijacking, Build Caching, & Backend Smell Fixes**: All 6 stages complete and `6/6` Build Matrix green on `main`.
 
-### A.4 Idle GPU-Worker Subprocess Recycling (`dinkster-workers`)
-- Each isolated OS subprocess (`dinkster-workers.host`) that creates a CUDA/ROCm/Level Zero context holds **`~250-400 MiB` of non-evictable driver context VRAM** for the lifetime of that process (`empty_cache()` cannot free `cuCtxCreate`).
-- Track `has_active_gpu_context: bool` and `in_flight_requests == 0` per worker subprocess in the worker host/supervisor, and expose a recycle hook so when a heavy workflow needs that final `0.5-1.5 GiB` of physical VRAM, idle GPU-attached Python worker subprocesses cleanly exit and respawn lazily on next custom-node call.
+---
+
+## 2. Track A  --  Unified Python + Rust Memory Governance, `dinkster-inference` Offloading (`Track A.6`), & Native `BackendKind::Cpu`
+
+### A.1 Shared Cross-Process Memory Ledger (`crates/dinkster-hal/src/ledger.rs`)
+1. **Exact Binary Layout (`4096` bytes, single OS page, zero dynamic allocation)**:
+   ```rust
+   pub const DK_LEDGER_MAGIC: u64 = 0x444b_4d45_4d4c_4447; // "DKMEMLDG"
+   pub const DK_LEDGER_VERSION: u32 = 1;
+   pub const DK_MAX_LEDGER_DEVICES: usize = 16;
+
+   #[repr(C, align(64))]
+   pub struct DkUnifiedMemoryLedger {
+       pub magic: u64,
+       pub version: u32,
+       pub _pad0: u32,
+       pub reclaim_epoch: AtomicU64,
+       pub host_pinned_rust_bytes: AtomicU64,
+       pub host_pinned_ext_bytes: AtomicU64,      // PyTorch CachingHostAllocator + ORT pinned
+       pub host_parked_rust_bytes: AtomicU64,     // BlockStreamer / ParkableStage RAM mirrors
+       pub host_model_ext_bytes: AtomicU64,       // Python CPU-resident ModelPatcher weights
+       pub dev_vram_rust_bytes: [AtomicU64; DK_MAX_LEDGER_DEVICES],
+       pub dev_vram_ext_alloc_bytes: [AtomicU64; DK_MAX_LEDGER_DEVICES],
+       pub dev_vram_ext_reserved_bytes: [AtomicU64; DK_MAX_LEDGER_DEVICES],
+   }
+   ```
+2. **Backing Store**:
+   - Default to a process-global `static LOCAL_LEDGER: DkUnifiedMemoryLedger`.
+   - When `DK_MEMORY_LEDGER_SHM` is set (e.g., `/dk_mem_<instance_id>` on Linux/macOS via `shm_open` + `mmap`, or `Local\dk_mem_<instance_id>` on Windows via `CreateFileMappingW(INVALID_HANDLE_VALUE, ..., PAGE_READWRITE, 0, 4096, name)` + `MapViewOfFile`), atomically swap `ACTIVE_LEDGER_PTR: AtomicPtr<DkUnifiedMemoryLedger>` to the shared page so `dinkster-cli serve` and all `dinkster-workers` subprocesses read/write the exact same counters in `O(1)` (~2 ns).
+3. **WDDM Pinned-Aperture Unification**:
+   - In CUDA (`cuda/hal.cu`), ROCm (`src/rocm/hal.rs`), XPU (`src/xpu/device.rs`), and Vulkan (`src/vulkan/context.rs`), update the pinned quota check from `rust_pinned + req > quota` to:
+     `rust_pinned + ledger.host_pinned_ext_bytes + req > quota`, **and** on Windows WDDM also refuse pinning (`return -106`, falling back cleanly to pageable/staged ring DMA) if live OS `QueryVideoMemoryInfo(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL).CurrentUsage + req > (NonLocal.Budget * 85) / 100`.
+
+### A.2 Bidirectional Reclaim Handshake (`crates/dinkster-hal/src/ledger.rs` + `crates/dinkster-ffi/src/lib.rs`)
+1. **Exact C-ABI Entry Points in `dinkster-ffi`**:
+   ```rust
+   pub type DkExternalReclaimFn = unsafe extern "C" fn(
+       user_ctx: *mut c_void,
+       device_ordinal: i32,
+       need_vram_bytes: usize,
+       need_ram_bytes: usize,
+       trim_pinned: i32,
+   ) -> usize; // returns approximate bytes freed
+
+   pub unsafe extern "C" fn dk_ledger_attach_shm(shm_name: *const c_char) -> i32;
+   pub unsafe extern "C" fn dk_ledger_report_external(
+       device_ordinal: i32,
+       vram_alloc: usize,
+       vram_reserved: usize,
+       host_pinned: usize,
+       host_models: usize,
+   );
+   pub unsafe extern "C" fn dk_register_external_memory_reclaimer(
+       cb: Option<DkExternalReclaimFn>,
+       user_ctx: *mut c_void,
+   );
+   pub unsafe extern "C" fn dk_reclaim_for_external(
+       backend: *mut DkBackendHandle,
+       need_vram_bytes: usize,
+       need_ram_bytes: usize,
+       out_freed_vram: *mut usize,
+       out_freed_ram: *mut usize,
+   ) -> i32;
+   ```
+2. **CRITICAL Deadlock & Re-Entrancy Rule**:
+   - **Never invoke `DkExternalReclaimFn` while holding a HAL internal mutex** (`c.acct`, `g_alloc_lock`, `BlockStreamer` lock, or `VramOrchestrator` lock)! Release the Rust lock, check a `thread_local! { static IN_RECLAIM: Cell<bool> }` guard (if already `true`, return `0` immediately to prevent `Rust -> Python -> Rust` infinite recursion!), invoke `cb(...)`, and retry the allocation once.
+3. **Exact Python Reclaimer Sequence (`python/dinkster_runtime/patcher.py`)**:
+   1. Offload idle `dinkster_inference.model_management.current_loaded_models` entries (`currently_used == False`) to CPU.
+   2. Flush device caching allocator (`torch.cuda.empty_cache()`, `torch.xpu.empty_cache()`, or `torch.mps.empty_cache()`).
+   3. If `trim_pinned != 0` or on Windows (`sys.platform == "win32"`): call `getattr(torch._C, "_host_emptyCache", lambda: None)()` (**`torch.cuda.empty_cache()` does NOT free PyTorch's pinned host pool!**).
+   4. If `need_ram_bytes > 0`: call `gc.collect()` and re-report updated `torch.cuda.memory_allocated()` / `memory_reserved()` via `dk_ledger_report_external`.
+
+### A.3 Evictable Disk-Backed Host-RAM Cache (`crates/dinkster-nn/src/streamer.rs` + `orchestrator.rs`)
+1. **Hard System-RAM Floor**:
+   - `host_ram_safety_floor_bytes(total_ram) = std::env::var("DK_HOST_RAM_HEADROOM_MIB").ok()...unwrap_or_else(|| (total_ram / 16).clamp(4 << 30, 8 << 30))`.
+2. **Clean vs. Dirty Host Mirror Provenance**:
+   - Add `BlockHostBacking` to `BlockStreamer`:
+     - `ResidentInRam(PinnedHostBuffer)` (fast `memcpy` / DMA reload)
+     - `EvictedToDisk { reload_fn: Arc<dyn Fn(&mut [u8]) -> Result<()> + Send + Sync>, byte_len: usize }` (deterministic reload closure constructed by the model loader from `(Arc<Path>, tensor_slices, quant_packing_recipe)`, avoiding permanently open Windows `mmap` handles that block checkpoint file replacement!).
+   - Note: Runtime `AdapterHook` LoRAs live in their own tiny `16-128 MiB` `AdapterHookRuntime` buffer, so base `BlockStreamer` weights remain **clean (`Evictable`)** even when LoRAs are attached or hot-swapped! Only blocks mutated destructively without a `reload_fn` are marked `NonEvictable`.
+   - When `avail_host_ram < req_park_bytes + host_ram_safety_floor_bytes`: evict least-recently-used parked `BlockStreamer` host mirrors (`drop(PinnedHostBuffer)` -> `EvictedToDisk`, `0` swap/pagefile writes!) before allocating new host RAM.
+
+### A.4 Idle GPU-Worker Subprocess Recycling
+- In Dinkster's worker host manager (and `DinksterDaemonProcess` supervisor): tag any isolated Python worker subprocess that initialized a GPU context (`torch.cuda.is_initialized()`). Because `cuCtxCreate` holds `~250-400 MiB` of non-evictable VRAM until process exit, if `dk_reclaim_for_external` / `VramOrchestrator` still faces a VRAM deficit after step A.2, send a clean shutdown signal to idle (`in_flight == 0`) GPU-attached worker subprocesses so they exit and respawn lazily on next custom-node call.
 
 ### A.5 Real `BackendKind::Cpu` Multithreaded SIMD Execution Backend
-Thanks to `HalDriverVtable` ([crates/dinkster-hal/src/vtable.rs](file:///mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206/dinkster-runtime/crates/dinkster-hal/src/vtable.rs)) and `KernelVtable` ([crates/dinkster-kernels/src/vtable.rs](file:///mnt/data2/agent-lanes/dinkster-infer-rs-minimax-h3-20261206/dinkster-runtime/crates/dinkster-kernels/src/vtable.rs)), a real CPU execution backend slots in with **zero churn in `dinkster-models` or `dinkster-nn`**:
-1. **`BackendKind::Cpu` (`CPU_HAL_VTABLE` + `CPU_KERNEL_VTABLE`)**:
-   - Implement multithreaded CPU execution in `crates/dinkster-hal/src/cpu/` and `crates/dinkster-kernels/src/cpu/`:
-     - **Dense & Low-Bit GEMMs**: Back `dk_gemm_float` (`FP32`, `FP16`, `BF16`, `BF16->FP32`), `dk_gemm_s8_s32`, `dk_gemm_fp8_bf16`, and `dk_gemm_mxfp8_bf16` with cache-blocked multithreaded SIMD (`AVX2+FMA+F16C` / `AVX-512` on `x86_64`, `NEON` + macOS `Accelerate` `cblas_sgemm` AMX on `aarch64`, or pure-Rust `gemm` crate).
-     - **Tiled Cache-Resident CPU FlashAttention**: `O(S)` memory online-softmax tiled attention (`Br=32, Bc=64` fitting inside L1/L2 cache per Rayon worker thread) supporting GQA, causal/arbitrary masks, and `FP32`/`BF16`/`FP16`.
-     - **Tier-1 & Tier-2 Kernels**: Vectorized `RMSNorm`, `LayerNorm`, `GroupNorm`, 1D/2D/3D `RoPE`, `SwiGLU`/`GeGLU`/`GELU`/`SiLU`/`Snake1D`, `FP8`/`MXFP8`/`NVFP4`/`GGUF`/`INT8 ConvRot` tile dequant & fused `M=1` GEMVs, `im2col` Conv2D/Causal-Conv3D, and N-D window gather/scatter.
-2. **Hybrid CPU+GPU Stage Placement & Zero-GPU Fallback**:
-   - Allow `StageResidencyPlanner` to pin selected `ParkableStage` components (e.g., `T5-XXL`, `CLIP`, `Qwen3` text encoder, or `AutoencoderKL` VAE) onto `BackendKind::Cpu` on tight `4-8 GiB` GPUs so 100% of VRAM stays dedicated to the DiT/UNet with zero PCIe weight-thrashing, and fall back to `BackendKind::Cpu` automatically when no supported GPU backend reports `device_count() > 0`.
+1. **Enum & Backward Compatibility (`crates/dinkster-hal/src/traits.rs`)**:
+   - Keep `BackendKind::CpuStub` as an alias or add `BackendKind::Cpu` (`as_str() -> "cpu"`, accepting both `"cpu"` and `"cpu_stub"` in `BackendKind::from_name`).
+   - Priority order in `BackendRegistry::resolve_default_kind()`: `[Cuda, Rocm, Metal, Xpu, Vulkan, Cpu]` (so `Cpu` is automatically selected on zero-GPU machines without overriding any real GPU!).
+2. **UMA Semantics (`Zero Duplicate Mirrors`)**:
+   - `CPU_HAL_VTABLE.capabilities` MUST report `is_unified_memory: true`, `is_wddm: false`, `supports_vmm: false`, `supports_command_graph: false`. That makes `BlockStreamer` keep weights in a **single** 64-byte-aligned host allocation with zero `H2D`/`D2H` copies and zero duplicate `PinnedHostBuffer` mirrors!
+   - Streams on `BackendKind::Cpu` are lightweight in-order task queues (or synchronous Rayon dispatches guarded by a per-stream `Mutex<()>`), and `GpuEvent` is an `Arc<(Mutex<u64>, Condvar)>` sequence counter.
+3. **CPU Kernel Crate Layout (`crates/dinkster-kernels/src/cpu/`)**:
+   - Add `gemm` (or `matrixmultiply` + custom `AVX2+FMA+F16C` / `NEON` / macOS `Accelerate` `cblas_sgemm` kernels) + `rayon` to `crates/dinkster-kernels/Cargo.toml`:
+     - `cpu/gemm.rs`: `dk_gemm_float` (`FP32`, `FP16`, `BF16`, `BF16->FP32`), `dk_gemm_s8_s32`, `dk_gemm_fp8_bf16`, `dk_gemm_mxfp8_bf16`.
+     - `cpu/attention.rs`: Cache-tiled online-softmax FlashAttention (`Br=32, Bc=64` in L1/L2 cache per Rayon thread; `O(S)` memory, zero `O(S^2)` allocation!).
+     - `cpu/quant.rs`: Vectorized `FP8`, `MXFP8`, `NVFP4`, `GGUF` (`Q4_0..Q8_0, Q2_K..Q6_K, IQ4_NL, IQ4_XS`), `INT8 ConvRot`, and `W4A8` dequant + fused `M=1` GEMVs.
+     - `cpu/norm_rope.rs`, `cpu/elementwise.rs`, `cpu/conv_window.rs`: All Tier-1/2 norm, 1D/2D/3D RoPE, activation (`SwiGLU`/`GeGLU`/`GELU`/`SiLU`/`Snake1D`), `im2col` Conv2D/Causal-Conv3D, and N-D window ops.
+   - **Threadpool Sizing Rule**: Initialize a dedicated `rayon::ThreadPool` sized to **physical CPU cores** (capped by `DK_CPU_THREADS` / `RAYON_NUM_THREADS`) so hyperthreading contention and multi-workflow oversubscription never degrade GEMM throughput.
+4. **Hybrid CPU+GPU Stage Placement (`crates/dinkster-nn/src/orchestrator.rs`)**:
+   - Add `StagePlacementPolicy { Auto, GpuOnly, CpuTextEncoder, CpuTextEncoderAndVae }`: when `Auto` sees `< 8 GiB` total GPU VRAM and `> 24 GiB` free System RAM, allow `T5EncoderEngine` / `ClipTextEngine` to execute directly on `BackendKind::Cpu` so the DiT/UNet never has to evict its resident blocks between prompt changes!
 
-### A.6 `dinkster-inference` (ComfyUI Fork) Fallback Integration & `dinkster-hal`-Backed PyTorch Offloading
-When a workflow runs a model or custom node not yet in `dinkster-models` (or Track D), `dinkster-inference` executes it in PyTorch. Implement the following 5 integration seams (recommended as **high priority** inside Track A) so `dinkster-inference` fallback gets `dinkster-hal` zero-spill streaming **without** `comfy-aimdo`:
-1. **Replace `comfy-aimdo` with `DinksterPyTorchStreamer` (`dinkster-hal` Partial Residency + 3-Slot VMM Ring + Zero-Copy `DLPack`)**:
-   - Without `comfy-aimdo`, stock ComfyUI falls back to legacy `lowvram` per-layer `.to(cuda)` copies, which churn PyTorch's `CUDACachingAllocator` and risk WDDM shared-memory spill.
-   - Instead of enabling `comfy-aimdo` (which creates a second competing VMM governor), expose `DinksterPyTorchStreamer` via `dinkster-ffi` (`dk_pytorch_streamer_{create, register_param, apply_patches, prefetch_group, acquire_dlpack, release_group, park_all, destroy}`) and wire it into `dinkster_inference` `ModelPatcher` / `comfy.ops`:
-     - **Partial VMM Residency + 3-Slot Streaming Tail**: Keep as many layer groups permanently resident in `dinkster-hal` `VmmAllocation` as fit inside `backend.free_hardware_vram_bytes()` (`0` PCIe traffic for the resident prefix), and stream only the overflow tail layers from `dinkster-hal` `PinnedHostBuffer`s (governed by our shared WDDM NonLocal quota + evictable `.safetensors` disk-cache floor from A.1/A.3) through a 3-slot `VmmAllocation` ring.
-     - **Two-Way Hardware `GpuEvent` Ring Fences (Zero Host Stall, Zero Overwrite Race)**:
-       - Each ring slot `s in 0..3` owns **two** `GpuEvent`s (`dma_done[s]` and `compute_done[s]`).
-       - Before `dma_stream` copies layer `i + 1` into slot `s`, `dma_stream` waits on `compute_done[s]` (`dk_stream_wait_event`) so it never overwrites a slot PyTorch's compute stream is still reading from layer `i - 2`, then queues `dk_memcpy_h2d_async` and records `dma_done[s]`.
-       - When PyTorch enters layer `i + 1` on `py_stream = torch.cuda.current_stream().cuda_stream` (or `hipStream_t` / `ze_command_list_handle_t`), `acquire_dlpack` makes `py_stream` wait on `dma_done[s]` and returns a `PyCapsule("dltensor")` **`DLManagedTensor`** (`torch.from_dlpack`, with a no-op capsule deleter since the ring owns the VMM pages).
-       - In the layer's `register_forward_hook` post-hook, `release_group` records `compute_done[s]` on `py_stream` and triggers async prefetch of layer `i + 2`.
-     - **`ModelPatcher` Weight Patches / LoRAs**: Apply `ModelPatcher.calculate_weight()` patches cleanly into the `PinnedHostBuffer` mirror on patch update (marking only patched layers dirty for host-RAM eviction) or run low-rank `lora_up @ (lora_down @ x)` on GPU alongside the streamed base weight.
-2. **Unified `dinkster_inference.model_management` Hook**:
-   - Patch `dinkster_inference.model_management.get_free_memory()`, `load_models_gpu()`, and `free_memory()` in `python/dinkster_runtime/patcher.py` to query `dk_backend_free_hw_bytes` + `DkUnifiedMemoryLedger` and invoke `dk_reclaim_for_external` <-> `park_to_host()` / `dk_pytorch_streamer_park_all` so `dinkster-inference` and `dinkster-runtime` evict/park cooperatively as one memory manager.
-3. **Zero-Copy Tensor Handoff (`DLPack` + Shared-Memory `WireTensor`, Avoiding `FP32 IMAGE` Bloat)**:
-   - Wrap GPU tensor handoffs in-process via `DLPack` + `GpuEvent` stream ordering (zero D2H/H2D roundtrip), and cross-process (`dinkster-workers` <-> `dinkster-cli serve`) via `dk_ipc_alloc_exportable` (Linux/macOS) or POSIX/Win32 shared-memory `WireTensor` (`--shm-threshold 262144`), supporting `BF16`/`FP16`/`UINT8` media frames directly so 1080p video clips don't balloon to 3+ GB `FP32` `numpy` copies.
-4. **Concurrency & Optional Environment Packaging**:
-   - Isolate `dinkster-inference` Python fallback execution per worker process (or behind a per-interpreter execution lock) so ComfyUI global monkey-patches (`F.scaled_dot_product_attention`, global RNG, `current_loaded_models`) never race concurrent multi-workflow Rust `dinkster-runtime` runs.
-   - Keep `dinkster-runtime` buildable and runnable as a standalone ~40 MB zero-Python binary, treating the ~3-4.5 GB `dinkster-inference` PyTorch worker environment as an optional fallback layer spawned lazily only when a workflow graph contains unported Python nodes.
-5. **Track A.6 Verification Gate**:
-   - Add an automated integration test running an unported multi-GiB PyTorch `ModelPatcher` model (`--aimdo-arm off`) concurrently/sequentially with a native Rust `dinkster-runtime` engine under a constrained VRAM budget, asserting: (a) bit-exact output vs. full-VRAM PyTorch reference, (b) `0` bytes of `CUDACachingAllocator` growth across steps, and (c) `wddm_spill_bytes == 0`.
+### A.6 `dinkster-inference` (ComfyUI Fork) Fallback Integration & `DinksterPyTorchStreamer` (**High Priority**)
+This replaces `comfy-aimdo` (`--aimdo-arm off` stays permanently **OFF**) so unported >VRAM PyTorch models inside `dinkster-inference` stream via **`dinkster-hal`** under one unified VMM + WDDM zero-spill governor.
+
+1. **Block-Granularity Grouping (DO NOT Stream Per-`Tensor`!)**:
+   - Streaming individual weights (e.g. `q_proj.weight`, `q_proj.bias`, `norm.weight` separately) causes 40+ tiny PCIe DMAs and 40+ `GpuEvent` synchronizations per transformer block.
+   - Instead, `DinksterPyTorchStreamer` groups parameters by **module block** (`blocks.0`, `blocks.1`, ..., `input_blocks.0`, etc., ~`32-512 MiB` per group):
+     - Each group `g` packs all its parameter tensors at 256-byte-aligned sub-offsets `[off_0, off_1, ...]` inside **one** `PinnedHostBuffer` (with optional `EvictedToDisk` reload from A.3).
+     - As many whole groups `0..num_resident` as fit inside `backend.free_hardware_vram_bytes() - activation_headroom` are allocated in permanent `dinkster-hal` `VmmAllocation` chunks (`0` PCIe traffic during forward!).
+     - Only the overflow groups `num_resident..num_groups` stream through a **3-slot `VmmAllocation` ring** (`slot_bytes = max_{g >= num_resident} group_aligned_bytes(g)`).
+2. **Exact C `DLPack` ABI & `PyCapsule` Ownership Contract (Critical Bug-Prevention Spec)**:
+   - Define standard C `DLPack` structs in `crates/dinkster-ffi/src/dlpack.rs` (zero external crate needed):
+     ```rust
+     #[repr(C)]
+     pub enum DLDeviceType { kDLCPU = 1, kDLCUDA = 2, kDLVulkan = 7, kDLMetal = 8, kDLROCM = 10, kDLOneAPI = 14 }
+     #[repr(C)]
+     pub struct DLDevice { pub device_type: DLDeviceType, pub device_id: i32 }
+     #[repr(C)]
+     pub struct DLDataType { pub code: u8, pub bits: u8, pub lanes: u16 } // code: Int=0, UInt=1, Float=2, Bfloat=4
+     #[repr(C)]
+     pub struct DLTensor {
+         pub data: *mut c_void,        // VMM slot base_ptr + param.sub_offset
+         pub device: DLDevice,
+         pub ndim: i32,
+         pub dtype: DLDataType,
+         pub shape: *mut i64,          // owned by DlPackTensorBox
+         pub strides: *mut i64,        // contiguous row-major strides owned by DlPackTensorBox
+         pub byte_offset: u64,         // 0 (already baked into `data`, 256B aligned)
+     }
+     #[repr(C)]
+     pub struct DLManagedTensor {
+         pub dl_tensor: DLTensor,
+         pub manager_ctx: *mut c_void, // Box::into_raw(Box<DlPackTensorBox>)
+         pub deleter: Option<unsafe extern "C" fn(*mut DLManagedTensor)>,
+     }
+     ```
+   - **CRITICAL `PyCapsule` & Deleter Lifetime Rule**:
+     - When Python wraps `*mut DLManagedTensor` via `ctypes.pythonapi.PyCapsule_New(ptr, b"dltensor", _capsule_destructor)` and calls `torch.utils.dlpack.from_dlpack(capsule)`, PyTorch renames the capsule in-place from `"dltensor"` to `"used_dltensor"` and takes ownership of calling `DLManagedTensor.deleter(ptr)` when the `torch.Tensor` dies.
+     - Therefore:
+       1. `_capsule_destructor` in Python MUST check `PyCapsule_GetName(cap) == b"dltensor"` and call `dk_dlpack_free_unconsumed(ptr)` **only** if `from_dlpack` threw before consuming it (never double-free a `"used_dltensor"`!).
+       2. `DLManagedTensor.deleter` frees **only** the `Box<DlPackTensorBox>` metadata (`shape`/`strides` Vec), **NEVER** the ring's `VmmAllocation`!
+       3. Before `forward_post_hook` calls `dk_pytorch_streamer_release_group`, Python MUST assign `module._dk_live_views.clear()` (and must NOT attach streamed weight `Tensor`s to autograd graphs  --  run under `torch.inference_mode()` / `.detach()`!) so no lingering reference reads the ring slot after `compute_done[slot]` is recorded!
+3. **Exact Two-Way Hardware `GpuEvent` Ring Synchronization (Zero CPU Blocking)**:
+   - Each ring slot `s in 0..3` owns `dma_done[s]: GpuEvent`, `compute_done[s]: GpuEvent`, `dma_armed[s]: bool`, `compute_armed[s]: bool`.
+   - **`prefetch_group(g)`** (for `g >= num_resident`, mapped to `s = (g - num_resident) % 3`):
+     1. If `compute_armed[s]` is `true`: `compute_done[s].wait_on(backend.dma_stream())` (GPU-side wait only; CPU does NOT block!).
+     2. Queue `dk_memcpy_h2d_async(ring_vmm[s], host_group[g], group_len, backend.dma_stream())`.
+     3. `dma_done[s].record(backend.dma_stream())`; `dma_armed[s] = true`.
+   - **`acquire_group(g, py_cuda_stream_raw)`** (called in `module.register_forward_pre_hook`):
+     1. If `g < num_resident`: return `DLManagedTensor*` array pointing straight into permanent VMM (`0` event ops).
+     2. Else (`s = (g - num_resident) % 3`): if not yet prefetched, call `prefetch_group(g)`; then `dma_done[s].wait_on(py_cuda_stream_raw)` so PyTorch's stream waits on the DMA engine, kick off `prefetch_group(g + 1)` (and `g + 2` on `g == num_resident`), bind temporary `torch.nn.Parameter` / buffer `.data` views via `torch.from_dlpack`, and return.
+   - **`release_group(g, py_cuda_stream_raw)`** (called in `module.register_forward_hook` post-hook):
+     1. Replace streamed module parameter `.data` references with tiny `0`-byte `meta`/empty placeholders and clear temporary views.
+     2. `compute_done[s].record(py_cuda_stream_raw)`; `compute_armed[s] = true`.
+   - **CUDA Graph Guard**: In `acquire_group`, check `torch.cuda.is_current_stream_capturing()`  --  ring slot reuse across 3+ streamed groups is incompatible with PyTorch `CUDAGraph` capture (weights at the same VMM address change mid-graph unless all groups are resident); if `num_resident < num_groups`, automatically disable PyTorch graph capture for that fallback model.
+4. **`dinkster_inference.model_management` & Zero-Copy Tensor Handoff**:
+   - Hook `model_management.get_free_memory(dev)` -> `dk_backend_free_hw_bytes` and `model_management.free_memory(bytes, dev)` -> `dk_reclaim_for_external` + `DinksterPyTorchStreamer.park_all()` so Rust engines and PyTorch fallback models share one unified eviction queue.
+   - Add `dk_tensor_export_dlpack` / `dk_tensor_import_dlpack` (with `GpuEvent` stream handoff) for in-process `Rust <-> dinkster-inference` GPU tensor exchange, and use POSIX/Win32 shared-memory `WireTensor` (`BF16`/`FP16`/`UINT8` frames supported alongside `FP32`) across `dinkster-workers` subprocesses so 1080p video clips never incur 3+ GB `FP32` `numpy` copies.
+   - Guard all `dinkster-inference` Python fallback runs behind a per-worker-process lock so ComfyUI global monkey-patches (`F.scaled_dot_product_attention`, `comfy.ops`, global RNG) never race concurrent Rust workflows.
+5. **Track A Verification Gate**:
+   - Integration test running a 16-block PyTorch `nn.Module` wrapped in `DinksterPyTorchStreamer` (`--aimdo-arm off`, budget forcing `6` resident blocks + `10` streamed blocks) back-to-back and interleaved with a Rust `FluxEngine` / `ConvUNetEngine` on the same GPU: assert max abs diff `== 0.0` vs. full-VRAM PyTorch, `0` bytes of `torch.cuda.memory_allocated()` weight growth across 10 steps, and `wddm_spill_bytes == 0`.
 
 ---
 
-## 2. Track B  --  Cross-Generation Consumer (`40 -> 10` Series) & Datacenter (`A100 / H100 / B200`) CUDA SOTA Kernels & Zero-Toolkit Binary Scalability
-
-All work in Track B lives inside `crates/dinkster-hal/cuda/`, `crates/dinkster-kernels/cuda/`, `crates/dinkster-hal/build.rs`, `crates/dinkster-kernels/build.rs`, and `scripts/build-*`:
+## 3. Track B  --  Cross-Generation Consumer (`40 -> 10` Series) & Datacenter (`A100 / H100 / B200`) CUDA SOTA Kernels & Zero-Toolkit Packaging
 
 ### B.1 Zero-External-Toolkit Binary Scalability (`sm_61` -> `sm_121`, Driver `525+` -> `617+`)
-1. **Eliminate Dynamic Host `libcublasLt` Toolkit Dependency**:
-   - Link `libcublasLt_static.a` + `libculibos.a` on Linux (or dynamically resolve `cublasLt` from Dinkster's locked `nvidia-cublas` wheel in the shared wheel store via `$ORIGIN` / `AddDllDirectory`, matching our zero-DLL `dlopen`/`LoadLibraryW` loader on Windows), so `dinkster-cli` and `libdinkster_ffi` require **only** the OS NVIDIA driver (`libcuda.so.1` / `nvcuda.dll`) and `GLIBC >= 2.28` -- zero host CUDA Toolkit installation ever required.
-2. **Dual-Fatbin / Driver-Compatible Pascal (`sm_61`) & Legacy Driver Coverage**:
-   - Primary `CUDA 13.2` fatbin (`sm_75, sm_80, sm_86, sm_89, sm_90a, sm_100f, sm_120f` + PTX `compute_120`, `--compress-mode=size`) covers `RTX 20-series` through `RTX 50-series`, `B200`, `DGX Spark`, and `RTX Spark` on Driver `>= 580`.
-   - Embed a `CUDA 12.9`-compiled `sm_61` (`GTX 10-series` Pascal) + `sm_70` (`V100`) compressed module loaded via `cuModuleLoadData` when `sm_arch < 75`, plus an optional `cu129` packaging profile for users pinned on legacy `525-579` drivers.
+1. **CRITICAL `nvcc` 13.x vs. 12.9 Architecture Rule (Do Not Break `build.rs`!)**:
+   - **CUDA 13.x `nvcc` removed `sm_61` (Pascal) and `sm_70` (Volta) codegen** (`nvcc 13.0+` errors out if passed `-gencode arch=compute_61,code=sm_61`, and only supports `sm_75+`!).
+   - Therefore:
+     - Primary `CUDA 13.2` build (`build.rs` when `nvcc_major >= 13`) targets `sm_75, sm_80, sm_86, sm_89, sm_90a, sm_100f, sm_120f` + PTX `compute_120` (`--compress-mode=size`), respecting `TuFatbinScope`:
+       - `General` (`sm_75+`), `HopperPlus` (`fa_tma_ws.cu`: `sm_90a, sm_100f, sm_120f`), `BlackwellFp4` (`sage3_nvfp4.cu`: `sm_100f, sm_120a/sm_120f`).
+     - Pascal `sm_61` (`GTX 1060..1080 Ti`) + Volta `sm_70` (`V100`) are compiled by `CUDA 12.9` (`build-linux-docker.sh --cuda 12-9` / `cu129` leg) either as a standalone `cu129` binary profile (for legacy Driver `525-579` machines) **or** into an embedded compressed `.fatbin` blob loaded via `cuModuleLoadData` when `CUDA 13` binary detects `device_arch < 75` on Driver `580+`!
+2. **Zero Host `libcublasLt` Toolkit Dependency on Linux & Windows**:
+   - Windows already dynamically binds `nvcuda.dll` and `cublasLt64_13.dll`/`12.dll` (`crates/dinkster-hal/cuda/win_dyn_cuda.h`) with `cudart_static.lib`.
+   - Mirror that exact zero-toolkit guarantee on **Linux**: either statically link `libcublasLt_static.a + libculibos.a` inside `scripts/build-linux-docker.sh` **or** dynamically `dlopen` `libcublasLt.so.{13,12}` searching `$DK_CUBLASLT_LIB`, `$ORIGIN`, `$ORIGIN/../nvidia/cu13/lib`, `$ORIGIN/../nvidia/cublas/lib`, and system paths -- verifying via `readelf -d target/release/dinkster-cli` in CI that **no `DT_NEEDED` entry** references `libcudart.so*` or `libcublas*.so*`!
 
 ### B.2 Consumer Cross-Generation CUDA SOTA Kernels (`40-Series -> 10-Series`)
 1. **40-Series Ada (`sm_89`  --  `RTX 4060..4090`, `L40S`)**:
-   - **`f16`-Accumulated `FP8 PV` (`mma.m16n8k32.f16.e4m3.e4m3.f16`)** in `SageAttention2++` and `Spark-Attn` with per-tile `FP32` online softmax rescaling -- bypassing GeForce Ada's `2x` `FP32`-accum throttle to unlock the full **`660 TFLOPS`** (`4x` GeForce `BF16`!).
-   - Native `sm_89` CUTLASS `FP8 x FP8` + `SVD32` & `W4A8` GEMMs + `72 MB` L2 `cudaAccessPropertyPersisting` residency window for hoisted `K_ctx/V_ctx`.
+   - **Exact PTX Instruction**: `mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16` for `P @ V` in `SageAttention2++` and `Spark-Attn` (GeForce Ada throttles `.f32`-accumulated FP8 MMA by `2x`, whereas `.f16`-accumulated runs at full **`660 TFLOPS`** on 4090!).
+   - **Mandatory `FP16` Accumulator Overflow Guard**: Because unnormalized online-softmax numerator `O_tile` can exceed `65504` if `exp2(s - m)` wasn't pre-normalized or if `V` has outliers, clamp/scale `V` per channel (`V_quant_fp8` with per-head/per-channel `FP32` scale applied **after** converting the tile's `f16` MMA output to `FP32` registers for online-softmax `alpha` rescaling!), keeping the running cross-tile `O_acc` in **`FP32` registers**!
+   - Add `sm_89` CUTLASS `FP8 x FP8` + `SVD32` / `W4A8` GEMMs and `72 MB` L2 `cudaAccessPropertyPersisting` window for hoisted `K_ctx / V_ctx`.
 2. **30-Series Ampere (`sm_86`  --  `RTX 3060..3090 Ti`)**:
-   - **`284 TOPS` `INT8 QK^T` + `142 TFLOPS` `f16`-Accumulated `FP16 PV`** `SageAttention2` & `Spark-Attn` (`4x` / `2x` GeForce `sm_86`'s throttled `71 TFLOPS` `BF16`!) + `100 KB`-SMEM-tuned 3-stage `cp.async` `BF16` FA2.
-   - **Zero-Allocation In-Register `FP8 -> FP16/BF16` Tile Dequant (`PRMT` / `lop3`)**: Run community `FP8` checkpoints on 30-series at `1 B/param` VRAM with `0 B` temporary dequant buffers.
+   - **`INT8 QK^T` (`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`, `284 TOPS`) + `f16`-Accumulated `FP16 PV` (`mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16`, `142 TFLOPS`)** with `FP32` cross-tile rescaling (`4x` / `2x` GeForce `sm_86`'s throttled `71 TFLOPS` `BF16`!), plus `99 KB`-SMEM (`cudaFuncAttributeMaxDynamicSharedMemorySize = 101376`, **never** `> 101376` on `sm_86` -- `sm_80` has `164 KB`, `sm_86` has only `100 KB`!) 3-stage `cp.async` `BF16` FA2.
+   - **Zero-Buffer In-Register `FP8 E4M3 -> BF16/FP16` Dequant**: Unpack `uint32_t` (4x `e4m3`) to `2x __nv_bfloat162` / `2x __half2` inside the GEMM `cp.async` -> register fragment prologue using fast bitwise shift + `lop3` + bias multiply (`0` bytes temporary VRAM).
 3. **20-Series & `GTX 16xx` Turing (`sm_75`  --  `RTX 2060..2080 Ti`, `T4`, `GTX 1660`)**:
-   - **Overflow-Guarded `FP16` (`m16n8k8`) & `INT8` (`m8n8k16`) Tensor-Core DiT Path**: Keep `RMSNorm`, `AdaLN`, and residual streams in `FP32` with dynamic pre-MMA range scaling (`0` `65,504` `NaN` overflows on `BF16`-trained `Flux`/`Wan`/`LTX`/`H3`!) + Turing `64 KB`-SMEM register-staged FlashAttention & `Spark-Attn` (with `FP16x2` + `__dp4a` fallback on Tensor-Core-less `GTX 16xx`).
+   - **CRITICAL Hardware Limits on `sm_75`**: (a) **No `BF16` Tensor-Core MMA** (only `FP16` `mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32` and `INT8` `m8n8k16`), (b) **No `cp.async`** (must stage global -> registers -> shared memory synchronously), (c) **Max `64 KB` dynamic shared memory** per SM, and (d) **`GTX 1650/1660` (`TU116/TU117`) are `sm_75` chips whose FP16 MMA runs on emulated FMA units** (still valid ISA, and `__dp4a` `INT8` + `half2` run natively!).
+   - **Overflow-Safe `BF16`-Checkpoint Execution on Turing**: Keep residual stream, `RMSNorm`, and `AdaLN` modulation in `FP32`/`BF16`, and apply **per-row power-of-two exponent scaling** (`shift = clamp(13 - (max_exp - 127), -126, 126)`, proven in `hal_kernels.metal`) when converting `BF16` tiles into `FP16` Tensor-Core MMA fragments so `Flux` / `Wan` / `LTX` / `H3` activations (`1e5+`) never overflow `65504` to `NaN`!
 4. **10-Series Pascal (`sm_61`  --  `GTX 1060..1080 Ti`)**:
-   - **`4x`-Rate `__dp4a` (`45.2 TOPS`) `INT8`/`GGUF` GEMM/Conv/Attention** + **`FP16-Storage / FP32-FMA` Online Tiled SIMT FlashAttention** (`O(S)` memory, avoiding Pascal's `1:64` `half2` throttle trap and PyTorch's `O(S^2)` `sdp_math` OOMs) + `SlabArena` sub-allocator fallback when WDDM VMM is unavailable.
+   - **CRITICAL Pascal `half2` Trap**: `GP102 / GP104 / GP106` (`GTX 1060/1070/1080/1080 Ti`, unlike datacenter `GP100` `sm_60`) have **`1:64` throttled `FP16` (`~0.17 TFLOPS`)** -- running `half2` FMA on a 1080 Ti is **64x slower** than `FP32` (`11.3 TFLOPS`)!
+   - Always store weights/KV in `FP16`/`BF16`/`INT8`/`GGUF` to save VRAM, convert in registers to **`FP32` FMA** (for dense/attention) or **`4x`-rate `__dp4a` (`45.2 TOPS`) `INT8`** (for `INT8`/`GGUF Q8` GEMM & `QK^T`!), and add a `SlabArena` sub-allocator fallback in `cuda/hal.cu` when `cuDeviceGetAttribute(CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED)` returns `0` on older Pascal WDDM drivers.
 
 ### B.3 Cloud & Datacenter CUDA SOTA Kernels (`A100`, `H100/H200`, `B200/GB200`)
-1. **`A100` (`sm_80`  --  `40 GB / 80 GB` SXM/PCIe)**:
-   - Dedicated **`164 KB`-SMEM 4-Stage `128x128` `cp.async` `BF16` FMHA** (`312 TFLOPS` un-throttled `FP32`-accum) + `624 TOPS` `INT8` `Sage`/`Spark-Attn` + `128x256x64` large-SMEM CUTLASS `INT8`/`W4A8` + zero-buffer register `FP8 -> BF16` dequant + 4-8 GPU NVSwitch `Ulysses`/`Window`/`TP` scaling.
-2. **`H100 / H200` (`sm_90a`)**:
-   - Asynchronous **`wgmma.mma_async` + TMA Warp-Specialized Ping-Pong FlashAttention-3** (`BF16`, `FP8`, & `Spark-Attn`) + CUTLASS 3.x `sm_90a` cooperative `FP8`/`W4A8` GEMMs.
-3. **`B200 / GB200` (`sm_100a` / `sm_100f`)**:
-   - 5th-gen **`tcgen05.mma` + `TMEM` + 2-CTA Cluster FlashAttention-4** (`BF16`, `FP8`, `NVFP4`, & `Spark-Attn`) + `tcgen05` CUTLASS 4.x `NVFP4`/`MXFP8` GEMMs.
+1. **`A100` (`sm_80`  --  `164 KB` SMEM/SM, un-throttled `312 TFLOPS` `BF16` + `624 TOPS` `INT8`)**:
+   - Dispatch `160 KB`-SMEM 4-stage `128x128` `cp.async` `BF16` FMHA & `INT8` `Sage`/`Spark-Attn` specifically when `sm_arch == 80` (do NOT launch `> 99 KB` SMEM kernels on `sm_86`/`sm_89`!), plus `128x256x64` large-tile CUTLASS `INT8`/`W4A8` and 4-8 GPU NVSwitch `Ulysses`/`Window`/`TP` collectives.
+2. **`H100 / H200` (`sm_90a`  --  `228 KB` SMEM/SM, TMA + `wgmma.mma_async`)**:
+   - **Important `sm_90` vs `sm_90a` Rule**: `wgmma.mma_async` requires compiling that TU (`fa_tma_ws.cu` / `hopper_gemm.cu`) with **`code=sm_90a`** (arch-accelerated), NOT plain `sm_90`! Keep general TUs on `sm_90` and Hopper-WGMMA TUs on `sm_90a` in `build.rs` `TuFatbinScope::HopperPlus`.
+   - Implement warp-specialized Producer (TMA) / 2x Consumer (`wgmma`) Ping-Pong FlashAttention-3 (`BF16`, `FP8`, `Spark-Attn`) + CUTLASS 3.x cooperative `FP8`/`W4A8` GEMMs.
+3. **`B200 / GB200` (`sm_100a` / `sm_100f`  --  `tcgen05.mma` + `TMEM` + 2-CTA Cluster)**:
+   - Note: Consumer Blackwell `RTX 5090` (`sm_120`) uses `mma.sync` (no `tcgen05` / `TMEM`), whereas Datacenter Blackwell `B200 / GB200` (`sm_100a`) uses `tcgen05.mma` + Tensor Memory (`TMEM`)! Guard `tcgen05` kernels strictly under `#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)` (`sm_100a`), keeping `sm_120a` on its existing `mma.sync.aligned.block_scale` path.
 
 ---
 
-## 3. Track C (Optional CI Polish)  --  Windows Warm Link Cache & Conditional Cold-Build Sharding
+## 4. Track C (Optional CI Speedup)  --  Windows Warm Link Cache & Conditional Cold-Build Sharding
 
-1. **Skip 7-Minute Windows CUDA Installer on Warm Model-Only PRs**:
-   - Cache the ~40 MB `CUDA\v13.0\lib\x64` import-lib directory (`cudart_static.lib`, `cuda.lib`, `cublas.lib`, `cublasLt.lib`) alongside `.cuda-obj-cache/windows-x64`. When `.cuda-obj-cache/windows-x64` hits exact key (`steps.win-cuda-cache.outputs.cache-matched-key == cache-primary-key`), skip downloading/running `cuda_13.0.0_windows_network.exe` completely -- cutting warm Windows PR builds from `~11m 50s` down to **`~4m`**.
-2. **Conditional 4-Way Windows `.obj` Sharding on Cold Cache Misses**:
-   - Run a 4-way weight-balanced Windows compile matrix (`Shard 0`: `sage3_nvfp4`, `Shard 1`: `ck_cutlass_int8`, `Shard 2`: `ck_sage_launcher`, `Shard 3`: `fa2_fwd_hdim128` + `ck_int8_linear`, plus 7 fast TUs each) **only** when the primary Windows CUDA object cache key misses (`0` extra jobs on warm PRs -> `6` jobs total; `9` peak concurrent jobs on cold rebuilds -> **`~28m` cold wall time instead of `85m`**).
+1. **Cache `CUDA\v13.0\lib\x64` Import `.lib`s (`40 MB`) in `.github/workflows/build.yml`**:
+   - Stage `cudart_static.lib`, `cuda.lib`, `cublas.lib`, `cublasLt.lib` into `.cuda-obj-cache/windows-x64/lib/` during cold builds and pass `LIB="$PWD\.cuda-obj-cache\windows-x64\lib;$env:LIB"`. When `steps.win-cuda-cache.outputs.cache-matched-key == steps.win-cuda-cache.outputs.cache-primary-key`, **skip downloading/running `cuda_13.0.0_windows_network.exe`** (`11m 50s -> ~4m` on warm Windows PRs!).
+2. **Conditional 4-Way Weight-Balanced Windows `.obj` Shards (`DK_CUDA_TU_SHARD="idx/total"`)**:
+   - Add optional `DK_CUDA_TU_SHARD="i/4"` filtering in `crates/dinkster-kernels/build.rs` (assigning TUs round-robin after sorting descending by historical compile weight: `0: sage3_nvfp4`, `1: ck_cutlass_int8`, `2: ck_sage_launcher`, `3: fa2_fwd_hdim128`, ...). Run the 4 Windows shard jobs in `build.yml` **only** when a 15-second cache-probe job reports a primary key miss (`0` extra jobs when warm; `9` peak concurrent jobs & **`~28m` wall time** vs `85m` when cold).
 
 ---
 
-## 4. Track D  --  Zero-Overhead Declarative Block-Graph Builder (Custom Models in Node Packs Without Compiling Rust)
+## 5. Track D  --  Zero-Overhead Declarative Block-Graph Builder (`crates/dinkster-nn/src/block_graph.rs`)
 
-Allows internal and 3rd-party Python node packs to define brand-new transformer / conv / autoencoder architectures in ~100 lines of Python and execute them natively on `dinkster-runtime` across **all 6 backends (`CUDA`, `ROCm`, `XPU`, `Metal`, `Vulkan`, `CPU`)** at ~99-100% of hand-written Rust speed:
+Enables Python node packs (`python/dinkster_runtime/block_graph.py`) to define brand-new transformer / conv / VAE architectures without compiling Rust, running across **all 6 backends (`CUDA`, `ROCm`, `XPU`, `Metal`, `Vulkan`, `CPU`)**:
 
-1. **Coarse Macro-Op IR (`crates/dinkster-nn/src/block_graph.rs`)**:
-   - Python sends a declarative JSON / binary topology spec **once at load time** (`dk_block_graph_compile` over `dinkster-ffi` or `DKSV`), mapping `.safetensors` / `.gguf` key patterns onto `dinkster-nn` macro-ops (`LinearExec` with automatic `BF16`/`FP8`/`MXFP8`/`NVFP4`/`GGUF`/`INT8` + runtime `AdapterHook` LoRA sites, `FusedQkvRmsRope` with parameterized N-D RoPE axis splits, `Attention` routed through `AttentionPrecisionPolicy`, `AdaLnModulate`, `GatedResidual`, `RmsNorm`/`LayerNorm`/`GroupNorm`, `CausalConv3d`/`Conv2d`, `PatchifyNd`/`UnpatchifyNd`).
-2. **Static Liveness Buffer Packing (`ExactFootprint` + `CUgraph` Safety)**:
-   - Run an interval-coloring liveness pass at graph-compile time in Rust to pack all intermediate activations into fixed, non-overlapping byte offsets inside **one** `VmmAllocation` scratch arena -- matching hand-written Rust activation VRAM and guaranteeing fixed device pointers so step 0 captures cleanly into `CUgraph` / `hipGraph` / Level Zero command lists / `VkCommandBuffer` / `DkMtlGraph` (zero per-step interpreter overhead; graceful fallback to eager `KernelVtable` dispatch only for data-dependent dynamic-shape subgraphs).
-3. **Single-Pass Fused Pointwise Expression Kernel ("Glue" Math Without Bandwidth Penalty)**:
-   - Add one universal register-machine pointwise kernel (`dk_fused_pointwise_bytecode`, taking a compact <=64-byte op array in constant/param memory: `Load`, `Affine`, `Mul`, `Div`, `Tanh`, `SiLU`, `GELU`, `SoftCap`, `Clamp`, `AddResidual`, `CastStore`) implemented once in CUDA, HIP, OpenCL (`xpu`), Metal, Vulkan SPIR-V, and SIMD CPU so novel paper-specific gating/modulation formulas fuse into **1 VRAM roundtrip** without custom shader/CUDA code.
-
+1. **Graph Structure (`PreStem -> BlockGroup[0..G] (streamed via BlockStreamer) -> PostHead`)**:
+   - Separate the spec into:
+     - `stem_ops: Vec<MacroOp>` (permanently resident small patchify / time-embed MLPs),
+     - `block_groups: Vec<RepeatedBlockSpec>` (each block `0..num_layers` binds `.safetensors` key templates like `"blocks.{i}.attn.qkv.weight"` directly into **`BlockStreamer::build_streaming_with_caps`** so 30+ GB Python-defined models stream zero-spill automatically!),
+     - `head_ops: Vec<MacroOp>` (resident final norm + unpatchify projection).
+2. **Exact `MacroOp` Set**:
+   - `Linear { in_id, out_id, weight_slot, bias_slot, lora_site_id, act_epilogue, residual_id }` -> calls `LinearExec` (automatic `BF16`/`FP8`/`MXFP8`/`NVFP4`/`GGUF`/`INT8` + scheduled `AdapterHook` LoRA!).
+   - `RmsNorm` / `LayerNorm` / `GroupNorm` / `AdaLnModulate { x_id, scale_shift_gate_id, ... }` / `GatedResidual`.
+   - `QkRmsRope { q_id, k_id, rope_axes: SmallVec<[RopeAxisSpec; 4]> }` (supports 1D LLM, 2D Image, 3D Video `(t, h, w)`, split-half or interleaved `2x2`).
+   - `Attention { q_id, k_id, v_id, mask_id, out_id, is_causal, scale }` -> routes through `AttentionPrecisionPolicy` (`Flash` / `cuDNN` / `Sage INT8` / `Sage3 FP4` / `SOL` / `Spark`) + `StepCacheRuntime` (`EasyCache`/`LazyCache`)!
+   - `Conv2d` / `CausalConv3d` / `PatchifyNd` / `UnpatchifyNd` / `Concat` / `SplitChunk` / `TransposePermute`.
+   - `FusedPointwise { inputs: [TensorId; 4], out_id, program: PointwiseProgram }`.
+3. **Static Liveness Arena Allocator (`ExactFootprint` + `CUgraph` Pointer Invariance)**:
+   - Compute `[first_write_op_idx, last_read_op_idx]` for every virtual `TensorId` in a shape bucket.
+   - Run linear-scan interval allocation with `256`-byte alignment (`offset = align_up(offset, 256)`), reusing dead intervals greedily, and allocate **one** `VmmAllocation` of `peak_arena_bytes` per shape bucket.
+   - Because every `TensorId` resolves to `arena.base_ptr() + fixed_offset`, step 0 records cleanly into `CUgraph` / `hipGraph` / Level Zero command lists / `VkCommandBuffer` / `DkMtlGraph` and replays on steps `1..N` with **zero** Rust loop overhead! (Only subgraphs containing an explicit `DynamicFilterOp` disable graph capture for that subgraph.)
+4. **Universal 4-Register Stack-Machine Pointwise Kernel (`dk_fused_pointwise_bytecode`)**:
+   - Pass a fixed 64-byte `#[repr(C)] struct PointwiseProgram { num_ins: u8, num_ops: u8, io_dtypes: u16, ops: [u8; 28], imm_f32: [f32; 8] }` by value in kernel constant arguments (zero device pointer indirection!).
+   - Each GPU thread evaluates `ops[0..num_ops]` on a tiny **4-element `float reg[4]` register stack**:
+     - Opcodes: `PushIn(0..3)`, `PushImm(0..7)`, `Add`, `Sub`, `Mul`, `Div`, `Fma`, `Neg`, `Abs`, `Max`, `Min`, `Rsqrt`, `Exp`, `Tanh`, `SiLU`, `GeluTanh`, `SoftCap` (`imm * tanh(x / imm)`), `StoreOut`.
+   - Implemented once (~90 lines each) in CUDA, HIP, OpenCL (`xpu`), Metal, Vulkan SPIR-V, and SIMD CPU (`KernelVtable::dk_fused_pointwise_bytecode`), fusing any novel paper-specific gating/modulation formula into **1 memory-bandwidth pass** at `100%` SM occupancy!
