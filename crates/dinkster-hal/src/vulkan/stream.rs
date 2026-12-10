@@ -6,10 +6,10 @@
 //! Consecutive commands inside a batch are separated by a full memory barrier, matching the
 //! ordering a CUDA stream gives to kernels and copies.
 //!
-//! A captured graph is recorded into command buffers of at most `GRAPH_SUBMIT_COMMANDS`
-//! commands, replayed as one submission each in timeline order, so no single submission of a
-//! long replay (a whole denoising step) nears a driver's job timeout: 2 s under Windows WDDM,
-//! 5 s for xe compute. `DINKSTER_VULKAN_GRAPH_SUBMIT_COMMANDS` overrides the bound (0 keeps a
+//! Eager batches hold at most `FLUSH_COMMANDS` commands, and a captured graph is recorded into
+//! command buffers of at most `GRAPH_SUBMIT_COMMANDS` commands, replayed as one submission each
+//! in timeline order. Both bounds keep every submission far below a driver's job timeout
+//! (2 s under Windows WDDM, 5 s for xe compute): about 0.5 s at most on an Arc B570. `DINKSTER_VULKAN_GRAPH_SUBMIT_COMMANDS` overrides the bound (0 keeps a
 //! graph in one command buffer), and `DINKSTER_VULKAN_SUBMIT_TIMING=1` waits for every
 //! submission and prints each new longest one, for measuring the bound on a device.
 
@@ -25,8 +25,9 @@ use std::time::Instant;
 /// Bytes moved through one staging buffer per copy command.
 pub(crate) const STAGING_CHUNK: usize = 32 << 20;
 /// An open batch is submitted once it holds this many commands or staged bytes, so a stream
-/// that is never synchronized still makes forward progress with bounded staging memory.
-const FLUSH_COMMANDS: usize = 256;
+/// that is never synchronized still makes forward progress with bounded staging memory, and
+/// no submission nears a driver's job timeout (the bound captured graphs use too).
+const FLUSH_COMMANDS: usize = GRAPH_SUBMIT_COMMANDS;
 const FLUSH_STAGED_BYTES: usize = 128 << 20;
 /// Commands per command buffer of a captured graph (see the module documentation).
 const GRAPH_SUBMIT_COMMANDS: usize = 32;
