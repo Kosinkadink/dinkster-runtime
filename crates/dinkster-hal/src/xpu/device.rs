@@ -501,7 +501,7 @@ struct StageRing {
     events: [*mut XpuEvent; 2],
 }
 
-pub(super) struct XpuCtx {
+pub(crate) struct XpuCtx {
     g: &'static Global,
     pub device_ordinal: i32,
     pub context: Handle,
@@ -534,7 +534,7 @@ unsafe impl Send for XpuCtx {}
 unsafe impl Sync for XpuCtx {}
 
 #[inline]
-pub(super) unsafe fn ctx_ref<'a>(ctx: *mut RawCudaCtx) -> Option<&'a XpuCtx> {
+pub(crate) unsafe fn ctx_ref<'a>(ctx: *mut RawCudaCtx) -> Option<&'a XpuCtx> {
     (ctx as *const XpuCtx).as_ref()
 }
 
@@ -626,7 +626,7 @@ impl XpuCtx {
 
 /// Maps the device's IP version to whether it has XMX systolic arrays
 /// (Xe-HPG / Xe-HPC / Arrow Lake Xe-LPG+ and every Xe2 or newer part).
-pub(super) fn ip_has_xmx(ip_version: u32) -> bool {
+pub(crate) fn ip_has_xmx(ip_version: u32) -> bool {
     let arch = ip_version >> 22;
     let release = (ip_version >> 14) & 0xff;
     match arch {

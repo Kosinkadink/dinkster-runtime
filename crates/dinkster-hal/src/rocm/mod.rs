@@ -87,7 +87,7 @@ pub struct RocmBackend {
 impl RocmBackend {
     /// Number of visible HIP devices (`0` when no AMD runtime or GPU is present).
     pub fn device_count() -> usize {
-        CudaBackend::device_count()
+        CudaBackend::device_count_for(BackendKind::Rocm)
     }
 
     /// Why the HIP runtime cannot be used on this machine, or `None` when it loaded.
@@ -99,7 +99,7 @@ impl RocmBackend {
         if let Err(why) = hip::api() {
             bail!("ROCm backend unavailable: {why}");
         }
-        let inner = CudaBackend::new_on_device(device_ordinal, vram_budget_bytes)?;
+        let inner = CudaBackend::open_kind(BackendKind::Rocm, device_ordinal, vram_budget_bytes)?;
         let Some(ctx) = (unsafe { hal::ctx_ref(inner.raw.as_ptr()) }) else {
             bail!("HIP context for device {device_ordinal} is missing");
         };

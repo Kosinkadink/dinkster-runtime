@@ -29,10 +29,14 @@ pub struct MetalBackend {
 }
 
 impl MetalBackend {
+    pub fn device_count() -> usize {
+        CudaBackend::device_count_for(BackendKind::Metal)
+    }
+
     /// Opens Metal device `device_ordinal` with a `vram_budget_bytes` allocation budget, clamped
     /// to `recommendedMaxWorkingSetSize` and to the RAM macOS can hand out above its headroom.
     pub fn open(device_ordinal: usize, vram_budget_bytes: usize) -> Result<Arc<Self>> {
-        let inner = CudaBackend::new_on_device(device_ordinal, vram_budget_bytes)?;
+        let inner = CudaBackend::open_kind(BackendKind::Metal, device_ordinal, vram_budget_bytes)?;
         let (mut family, mut unified) = (0i32, 0i32);
         let rc = unsafe { dk_metal_device_info(inner.raw.as_ptr(), &mut family, &mut unified) };
         if rc != 0 {
@@ -92,7 +96,9 @@ impl DeviceBackend for MetalBackend {
         self.inner.device_ordinal()
     }
 
-    fn bind_thread(&self) {}
+    fn bind_thread(&self) {
+        self.inner.bind_thread();
+    }
 
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
@@ -164,7 +170,7 @@ fn open_dyn(device_ordinal: usize, vram_budget_bytes: usize) -> Result<Arc<dyn D
 pub(crate) fn driver_hooks() -> BackendDriverHooks {
     BackendDriverHooks {
         kind: BackendKind::Metal,
-        device_count: CudaBackend::device_count,
+        device_count: MetalBackend::device_count,
         open_device: open_dyn,
     }
 }

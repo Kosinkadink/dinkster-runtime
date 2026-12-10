@@ -133,6 +133,20 @@ impl Stream {
         &*(raw as *const Stream)
     }
 
+    /// Clones an [`Arc<Stream>`] from a live raw handle produced by [`Stream::as_raw`].
+    ///
+    /// # Safety
+    /// `raw` must be null or come from [`Stream::as_raw`] on a stream that is still alive.
+    #[inline]
+    pub unsafe fn arc_from_raw(raw: *mut c_void) -> Option<Arc<Self>> {
+        if raw.is_null() {
+            return None;
+        }
+        let ptr = raw as *const Self;
+        Arc::increment_strong_count(ptr);
+        Some(Arc::from_raw(ptr))
+    }
+
     pub fn timeline(&self) -> vk::Semaphore {
         self.timeline
     }

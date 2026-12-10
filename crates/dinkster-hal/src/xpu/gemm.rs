@@ -11,7 +11,7 @@ use std::ffi::c_void;
 
 static GEMM: Program = Program {
     name: "gemm.cl",
-    source: include_str!("../../xpu/gemm.cl"),
+    source: include_str!("gemm.cl"),
     options: "-cl-std=CL3.0",
 };
 

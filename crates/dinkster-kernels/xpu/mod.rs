@@ -1,22 +1,10 @@
-//! Intel XPU implementations of the kernel C ABI for `--no-default-features --features xpu`.
+//! Intel XPU implementations of the kernel C ABI (`--features xpu`).
 //!
-//! Each entry point has the name and signature of its CUDA counterpart in `cuda/`, so
-//! `dinkster-nn` and the models call it unchanged. Kernels are OpenCL C programs in this
-//! directory, compiled at first use for the stream's device by the shared runtime in
-//! `crates/dinkster-hal/xpu/runtime.rs` and appended to the stream's Level Zero command list,
-//! which keeps them ordered with HAL copies and recorded during graph capture.
-//!
-//! The C ABI returns nothing for most entry points, so a launch that cannot be encoded (no
-//! Level Zero or OpenCL driver, a foreign stream pointer, a program that does not compile)
-//! panics instead of leaving outputs unwritten.
+//! Kernels are OpenCL C programs in this directory, compiled at first use for the stream's
+//! device by [`dinkster_hal::xpu::runtime`] and appended to the stream's Level Zero command
+//! list, keeping them ordered with HAL copies and recorded during graph capture.
 
-#[allow(dead_code)]
-#[path = "../../dinkster-hal/src/xpu/ze.rs"]
-mod ze;
-
-#[allow(dead_code)]
-#[path = "../../dinkster-hal/xpu/runtime.rs"]
-mod runtime;
+pub(crate) use dinkster_hal::xpu::{runtime, ze};
 
 pub mod attention;
 pub mod basic;

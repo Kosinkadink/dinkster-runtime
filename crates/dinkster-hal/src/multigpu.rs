@@ -60,6 +60,7 @@ impl MultiGpuCommClique {
         if world_size == 0 || world_size > MAX_WORKGROUP_RANKS {
             bail!("MultiGpuCommClique requires 1..={MAX_WORKGROUP_RANKS} GPUs, got {world_size}");
         }
+        backends[0].bind_thread();
         let all_p2p = CudaBackend::enable_p2p_clique(&backends)?;
         let ctrl_mapped = MappedPortableBuffer::alloc(8192)?;
         ctrl_mapped.zero_host();
@@ -318,7 +319,7 @@ impl MultiGpuCommClique {
         };
         let src_be = &self.backends[src_rank];
         src_be.bind_thread();
-        let rc1 = super::dk_memcpy_d2h_async(
+        let rc1 = (src_be.hal.memcpy_d2h_async)(
             pbuf.as_mut_ptr() as *mut c_void,
             src_ptr,
             bytes,
@@ -331,7 +332,7 @@ impl MultiGpuCommClique {
 
         let dst_be = &self.backends[dst_rank];
         dst_be.bind_thread();
-        let rc2 = super::dk_memcpy_h2d_async(
+        let rc2 = (dst_be.hal.memcpy_h2d_async)(
             dst_ptr,
             pbuf.as_slice().as_ptr() as *const c_void,
             bytes,

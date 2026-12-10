@@ -6,11 +6,12 @@ license.workspace = true
 
 [features]
 default = ["cuda"]
-cuda = []
-rocm = []
-metal = []
-xpu = []
-vulkan = []
+cuda = ["dinkster-hal/cuda"]
+rocm = ["dinkster-hal/rocm"]
+metal = ["dinkster-hal/metal"]
+xpu = ["dinkster-hal/xpu"]
+vulkan = ["dinkster-hal/vulkan"]
 
 [dependencies]
 anyhow.workspace = true
+dinkster-hal = { path = "../dinkster-hal", default-features = false }

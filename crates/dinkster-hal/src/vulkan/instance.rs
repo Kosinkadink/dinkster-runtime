@@ -16,6 +16,7 @@ pub struct PhysicalDeviceInfo {
     pub limits: vk::PhysicalDeviceLimits,
     pub max_buffer_size: u64,
     pub max_memory_allocation_size: u64,
+    pub device_uuid: [u8; 16],
     pub luid: Option<[u8; 8]>,
     /// `(domain, bus, device, function)` from `VK_EXT_pci_bus_info`.
     pub pci: Option<(u32, u32, u32, u32)>,
@@ -79,6 +80,61 @@ fn rank(t: vk::PhysicalDeviceType) -> u32 {
     }
 }
 
+fn parse_gpu_uuid_token(token: &str) -> Option<[u8; 16]> {
+    let rest = token.trim().strip_prefix("GPU-")?;
+    let hex: String = rest.chars().filter(|&c| c != '-').collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Filters NVIDIA (`0x10de`) physical devices against `CUDA_VISIBLE_DEVICES` when set so
+/// GPU-lease harnesses (`CUDA_VISIBLE_DEVICES=GPU-...` or integer ordinals) isolate Vulkan
+/// devices identically to CUDA.
+fn filter_cuda_visible_nvidia_devices(devices: &mut Vec<PhysicalDeviceInfo>) {
+    let Ok(raw) = std::env::var("CUDA_VISIBLE_DEVICES") else {
+        return;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "-1" {
+        devices.retain(|d| d.vendor_id != 0x10de);
+        return;
+    }
+    let tokens: Vec<&str> = trimmed
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return;
+    }
+    let uuids: Vec<[u8; 16]> = tokens
+        .iter()
+        .filter_map(|t| parse_gpu_uuid_token(t))
+        .collect();
+    let ordinals: Vec<usize> = tokens
+        .iter()
+        .filter_map(|t| t.parse::<usize>().ok())
+        .collect();
+    if uuids.is_empty() && ordinals.is_empty() {
+        return;
+    }
+    let mut nv_ord = 0usize;
+    devices.retain(|d| {
+        if d.vendor_id != 0x10de {
+            return true;
+        }
+        let my_ord = nv_ord;
+        nv_ord += 1;
+        uuids.contains(&d.device_uuid) || ordinals.contains(&my_ord)
+    });
+}
+
 fn create() -> Result<VulkanInstance> {
     if std::env::var("DK_DISABLE_VULKAN").as_deref() == Ok("1") {
         bail!("disabled by DK_DISABLE_VULKAN=1");
@@ -114,6 +170,7 @@ fn create() -> Result<VulkanInstance> {
             .iter()
             .all(|d| d.device_type == vk::PhysicalDeviceType::CPU);
     devices.retain(|d| allow_cpu || d.device_type != vk::PhysicalDeviceType::CPU);
+    filter_cuda_visible_nvidia_devices(&mut devices);
     devices.sort_by_key(|d| rank(d.device_type));
 
     Ok(VulkanInstance {
@@ -200,6 +257,7 @@ unsafe fn describe(
         limits,
         max_buffer_size,
         max_memory_allocation_size,
+        device_uuid: id.device_uuid,
         luid: (id.device_luid_valid != 0).then_some(id.device_luid),
         pci: has_pci.then_some((
             pci.pci_domain,

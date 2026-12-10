@@ -56,6 +56,10 @@ pub(crate) fn register_pinned_range(base: usize, len: usize) {
     lock(pinned_ranges()).insert(base, len);
 }
 
+pub(crate) fn take_pinned_range_len(base: usize) -> usize {
+    lock(pinned_ranges()).get(&base).copied().unwrap_or(0)
+}
+
 /// Forgets a pinned range after every device has waited for and released its import, as
 /// `cudaFreeHost` and `cudaHostUnregister` synchronize before returning.
 pub(crate) fn unregister_pinned_range(base: usize) {
@@ -78,8 +82,10 @@ pub(crate) fn unregister_pinned_range(base: usize) {
 
 /// `(total, available)` host RAM, honoring the `DK_INTEGRATED_RAM_CAP_MIB` simulation cap.
 pub fn host_ram() -> (usize, usize) {
-    let info = crate::query_host_ram_info();
-    let (mut total, mut avail) = (info.total_bytes, info.avail_bytes);
+    let (mut total, mut avail, mut pu, mut pq) = (0usize, 0usize, 0usize, 0usize);
+    unsafe {
+        crate::cpu_stubs::dk_host_ram_info(&mut total, &mut avail, &mut pu, &mut pq);
+    }
     if let Some(cap) = std::env::var("DK_INTEGRATED_RAM_CAP_MIB")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -828,6 +834,16 @@ impl DeviceContext {
         GRANULARITY
     }
 
+    /// Largest single device buffer allocation that can be mapped and bound as a storage buffer.
+    pub fn max_single_alloc_bytes(&self) -> usize {
+        let info = self.shared.info;
+        let max_buf = info.max_buffer_size.max(1);
+        let max_mem = info.max_memory_allocation_size.max(1);
+        let max_ssbo = u64::from(info.limits.max_storage_buffer_range).max(1);
+        let raw = max_buf.min(max_mem).min(max_ssbo);
+        usize::try_from(raw).unwrap_or(usize::MAX)
+    }
+
     pub fn context_overhead_bytes(&self) -> usize {
         self.context_overhead
     }
@@ -886,7 +902,14 @@ impl DeviceContext {
     /// or one of the `code` values, which match `dk_vmm_alloc` in `hal.cu`.
     pub fn alloc(&self, req: usize) -> std::result::Result<(u64, usize), i32> {
         self.reap_deferred();
-        let aligned = req.max(256).div_ceil(GRANULARITY) * GRANULARITY;
+        let Some(aligned) = req.max(256).div_ceil(GRANULARITY).checked_mul(GRANULARITY) else {
+            return Err(code::TOO_LARGE);
+        };
+        if (aligned as u64) > self.shared.info.max_memory_allocation_size
+            || (aligned as u64) > self.shared.info.max_buffer_size
+        {
+            return Err(code::TOO_LARGE);
+        }
         let mut pre_nonlocal = self.nonlocal_baseline as u64;
         if let Some(seg) = self.wddm.as_ref().and_then(|a| a.query()) {
             pre_nonlocal = seg.nonlocal.current_usage;

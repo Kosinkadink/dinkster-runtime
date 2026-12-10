@@ -41,23 +41,36 @@ pub fn is_cancelled_error(err: &anyhow::Error) -> bool {
         || format!("{err:#}").contains(CANCELLED_ERROR_MARKER)
 }
 
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
-    Cuda,
-    Rocm,
-    Xpu,
-    Metal,
-    Vulkan,
-    Cpu,
+    Cuda = 0,
+    Rocm = 1,
+    Xpu = 2,
+    Metal = 3,
+    Vulkan = 4,
+    Cpu = 5,
 }
 
 pub mod traits;
 pub use traits::*;
 
+pub mod vtable;
+pub use vtable::{
+    active_hal_vtable, active_thread_backend_kind, bind_thread_backend_kind, hal_vtable_for,
+    has_compiled_hal_driver, HalDriverVtable,
+};
+
+#[cfg(feature = "rocm")]
+pub mod rocm;
+
+#[cfg(feature = "xpu")]
+pub mod xpu;
+
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 
-#[cfg(all(feature = "metal", not(feature = "cuda"), target_os = "macos"))]
+#[cfg(dk_has_metal_hal)]
 pub mod metal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,193 +193,12 @@ pub struct HostRamInfo {
 }
 
 #[repr(C)]
-struct RawCudaCtx {
+pub struct RawCudaCtx {
     _opaque: [u8; 0],
 }
 
-#[cfg(not(dk_no_cuda))]
-extern "C" {
-    fn dk_cuda_device_count() -> i32;
-    fn dk_cuda_bind_thread(ctx: *mut RawCudaCtx);
-    fn dk_cuda_device_ordinal(ctx: *mut RawCudaCtx) -> i32;
-    fn dk_cuda_init_device(device_ordinal: i32, budget_bytes: usize, out_ctx: *mut *mut RawCudaCtx) -> i32;
-    fn dk_cuda_enable_p2p_clique(ctxs: *const *mut RawCudaCtx, num_ctxs: i32, out_all_p2p: *mut i32) -> i32;
-    fn dk_vmm_grant_peers(ctx: *mut RawCudaCtx, ptr: *mut c_void, mapped_bytes: usize) -> i32;
-    fn dk_memcpy_peer_async(
-        dst: *mut c_void,
-        dst_ctx: *mut RawCudaCtx,
-        src: *const c_void,
-        src_ctx: *mut RawCudaCtx,
-        bytes: usize,
-        stream: *mut c_void,
-    ) -> i32;
-    fn dk_ipc_open_handle(
-        ctx: *mut RawCudaCtx,
-        handle_64: *const u8,
-        out_base_ptr: *mut *mut c_void,
-    ) -> i32;
-    fn dk_ipc_close_handle(ctx: *mut RawCudaCtx, base_ptr: *mut c_void) -> i32;
-    fn dk_ipc_alloc_exportable(
-        ctx: *mut RawCudaCtx,
-        req_bytes: usize,
-        out_ptr: *mut *mut c_void,
-        out_aligned_bytes: *mut usize,
-        out_handle_64: *mut u8,
-    ) -> i32;
-    fn dk_ipc_free_exportable(ctx: *mut RawCudaCtx, ptr: *mut c_void, aligned_bytes: usize) -> i32;
-    fn dk_host_alloc_mapped_portable(bytes: usize, out_host_ptr: *mut *mut c_void, out_dev_ptr: *mut *mut c_void) -> i32;
-    fn dk_event_create_on_ctx(ctx: *mut RawCudaCtx, out_ev: *mut *mut c_void) -> i32;
-    fn dk_cuda_destroy(ctx: *mut RawCudaCtx);
-    fn dk_cuda_nvml_delta_bytes(ctx: *mut RawCudaCtx) -> usize;
-    fn dk_cuda_wddm_pressure(
-        ctx: *mut RawCudaCtx,
-        out_local_budget: *mut usize,
-        out_local_usage: *mut usize,
-        out_nonlocal_usage: *mut usize,
-    );
-    fn dk_cuda_memory_telemetry(
-        ctx: *mut RawCudaCtx,
-        out_wddm_mode: *mut i32,
-        out_is_integrated: *mut i32,
-        out_is_tcc: *mut i32,
-        out_local_budget: *mut usize,
-        out_local_usage: *mut usize,
-        out_nonlocal_budget: *mut usize,
-        out_nonlocal_spill: *mut usize,
-        out_free_hw_bytes: *mut usize,
-        out_pinned_host_bytes: *mut usize,
-        out_pinned_quota_bytes: *mut usize,
-    );
-    fn dk_host_ram_info(
-        out_total_bytes: *mut usize,
-        out_avail_bytes: *mut usize,
-        out_pinned_used_bytes: *mut usize,
-        out_pinned_quota_bytes: *mut usize,
-    );
-    fn dk_cuda_set_budget_bytes(ctx: *mut RawCudaCtx, new_budget_bytes: usize);
-    fn dk_cuda_allocated_bytes(ctx: *mut RawCudaCtx) -> usize;
-    fn dk_cuda_free_hw_bytes(ctx: *mut RawCudaCtx) -> usize;
-    fn dk_cuda_peak_bytes(ctx: *mut RawCudaCtx) -> usize;
-    fn dk_cuda_budget_bytes(ctx: *mut RawCudaCtx) -> usize;
-    fn dk_cuda_vmm_granularity(ctx: *mut RawCudaCtx) -> usize;
-    fn dk_cuda_reset_peak(ctx: *mut RawCudaCtx);
-    fn dk_cuda_compute_stream(ctx: *mut RawCudaCtx) -> *mut c_void;
-    fn dk_cuda_dma_stream(ctx: *mut RawCudaCtx) -> *mut c_void;
-    fn dk_cuda_lt_workspace(ctx: *mut RawCudaCtx, out_bytes: *mut usize) -> *mut c_void;
-
-    fn dk_vmm_alloc(
-        ctx: *mut RawCudaCtx,
-        req_bytes: usize,
-        out_ptr: *mut *mut c_void,
-        out_mapped: *mut usize,
-        out_handle: *mut u64,
-    ) -> i32;
-    fn dk_vmm_free(ctx: *mut RawCudaCtx, ptr: *mut c_void, mapped_bytes: usize, handle: u64) -> i32;
-
-    fn dk_host_alloc_pinned(bytes: usize, out_ptr: *mut *mut c_void) -> i32;
-    fn dk_host_free_pinned(ptr: *mut c_void);
-    fn dk_host_free_pinned_sized(ptr: *mut c_void, bytes: usize);
-    fn dk_host_alloc_huge_unpinned(bytes: usize, out_ptr: *mut *mut c_void, out_mapped: *mut usize) -> i32;
-    fn dk_host_register_pinned(ptr: *mut c_void, mapped_bytes: usize) -> i32;
-    fn dk_host_free_huge(ptr: *mut c_void, mapped_bytes: usize, is_registered: i32);
-
-    fn dk_memcpy_h2d_staged(
-        ctx: *mut RawCudaCtx,
-        dst_dev: *mut c_void,
-        src_unpinned: *const c_void,
-        bytes: usize,
-        stream: *mut c_void,
-    ) -> i32;
-    fn dk_memcpy_d2h_staged(
-        ctx: *mut RawCudaCtx,
-        dst_unpinned: *mut c_void,
-        src_dev: *const c_void,
-        bytes: usize,
-        stream: *mut c_void,
-    ) -> i32;
-
-    fn dk_memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
-    fn dk_memcpy_d2h_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
-    fn dk_memcpy_d2d_async(dst: *mut c_void, src: *const c_void, bytes: usize, stream: *mut c_void) -> i32;
-    fn dk_memcpy_2d_d2d_async(
-        dst: *mut c_void,
-        dpitch: usize,
-        src: *const c_void,
-        spitch: usize,
-        width_bytes: usize,
-        height_rows: usize,
-        stream: *mut c_void,
-    ) -> i32;
-    fn dk_memset_async(dst: *mut c_void, val: i32, bytes: usize, stream: *mut c_void) -> i32;
-    fn dk_stream_sync(stream: *mut c_void) -> i32;
-
-    fn dk_event_create(out_ev: *mut *mut c_void) -> i32;
-    fn dk_event_destroy(ev: *mut c_void);
-    fn dk_event_record(ev: *mut c_void, stream: *mut c_void) -> i32;
-    fn dk_stream_wait_event(stream: *mut c_void, ev: *mut c_void) -> i32;
-    fn dk_event_sync(ev: *mut c_void) -> i32;
-
-    fn dk_graph_begin_capture(ctx: *mut RawCudaCtx) -> i32;
-    fn dk_graph_end_capture(ctx: *mut RawCudaCtx, out_exec: *mut *mut c_void) -> i32;
-    fn dk_graph_launch(ctx: *mut RawCudaCtx, exec: *mut c_void) -> i32;
-    fn dk_graph_destroy(exec: *mut c_void);
-
-    fn dk_gemm_prewarm(ctx: *mut RawCudaCtx, m: i64, n: i64, k: i64, dtype_code: i32, has_bias: i32) -> i32;
-    fn dk_gemm_float(
-        ctx: *mut RawCudaCtx,
-        a: *const c_void,
-        b: *const c_void,
-        bias: *const c_void,
-        c: *mut c_void,
-        m: i64,
-        n: i64,
-        k: i64,
-        dtype_code: i32,
-        alpha: f32,
-        beta: f32,
-    ) -> i32;
-    fn dk_gemm_s8_s32(
-        ctx: *mut RawCudaCtx,
-        a: *const i8,
-        b: *const i8,
-        c: *mut i32,
-        m: i64,
-        n: i64,
-        k: i64,
-    ) -> i32;
-    fn dk_gemm_fp8_bf16(
-        ctx: *mut RawCudaCtx,
-        a: *const c_void,
-        b: *const c_void,
-        d_scale_a: *const f32,
-        d_scale_b: *const f32,
-        bias: *const c_void,
-        c: *mut c_void,
-        m: i64,
-        n: i64,
-        k: i64,
-        alpha: f32,
-        beta: f32,
-    ) -> i32;
-    fn dk_gemm_mxfp8_bf16(
-        ctx: *mut RawCudaCtx,
-        a: *const c_void,
-        b: *const c_void,
-        d_scale_a_swiz: *const c_void,
-        d_scale_b_swiz: *const c_void,
-        bias: *const c_void,
-        c: *mut c_void,
-        m: i64,
-        n: i64,
-        k: i64,
-        alpha: f32,
-        beta: f32,
-    ) -> i32;
-}
-
-#[cfg(dk_no_cuda)]
 #[allow(dead_code)]
-mod cpu_stubs {
+pub(crate) mod cpu_stubs {
     use super::RawCudaCtx;
     use std::alloc::{alloc_zeroed, dealloc, Layout};
     use std::ffi::c_void;
@@ -600,51 +432,14 @@ mod cpu_stubs {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn dk_gemm_mxfp8_bf16(_ctx: *mut RawCudaCtx, _a: *const c_void, _b: *const c_void, _sa: *const c_void, _sb: *const c_void, _bi: *const c_void, _c: *mut c_void, _m: i64, _n: i64, _k: i64, _al: f32, _be: f32) -> i32 { -1 }
 }
-#[cfg(dk_no_cuda)]
-use cpu_stubs::*;
 
-#[cfg(all(feature = "rocm", not(feature = "cuda")))]
-pub mod rocm;
-// Named imports shadow the `cpu_stubs` glob, routing these entry points to HIP. MXFP8 GEMM keeps
-// the `cpu_stubs` refusal: its Blackwell scale layout has no AMD equivalent, so callers dequantize.
-#[cfg(all(feature = "rocm", not(feature = "cuda")))]
-use rocm::hal::{
-    dk_cuda_allocated_bytes, dk_cuda_bind_thread, dk_cuda_budget_bytes, dk_cuda_compute_stream, dk_cuda_destroy,
-    dk_cuda_device_count, dk_cuda_device_ordinal, dk_cuda_dma_stream, dk_cuda_enable_p2p_clique,
-    dk_cuda_free_hw_bytes, dk_cuda_init_device, dk_cuda_lt_workspace, dk_cuda_memory_telemetry,
-    dk_cuda_nvml_delta_bytes, dk_cuda_peak_bytes, dk_cuda_reset_peak, dk_cuda_set_budget_bytes,
-    dk_cuda_vmm_granularity, dk_cuda_wddm_pressure, dk_event_create, dk_event_create_on_ctx, dk_event_destroy,
-    dk_event_record, dk_event_sync, dk_gemm_float, dk_gemm_fp8_bf16, dk_gemm_prewarm, dk_gemm_s8_s32,
-    dk_graph_begin_capture, dk_graph_destroy, dk_graph_end_capture,
-    dk_graph_launch, dk_host_alloc_huge_unpinned, dk_host_alloc_mapped_portable, dk_host_alloc_pinned,
-    dk_host_free_huge, dk_host_free_pinned, dk_host_free_pinned_sized, dk_host_ram_info, dk_host_register_pinned,
-    dk_ipc_alloc_exportable, dk_ipc_close_handle, dk_ipc_free_exportable, dk_ipc_open_handle,
-    dk_memcpy_2d_d2d_async, dk_memcpy_d2d_async, dk_memcpy_d2h_async, dk_memcpy_d2h_staged, dk_memcpy_h2d_async,
-    dk_memcpy_h2d_staged, dk_memcpy_peer_async, dk_memset_async, dk_stream_sync, dk_stream_wait_event,
-    dk_vmm_alloc, dk_vmm_free, dk_vmm_grant_peers,
-};
-#[cfg(all(dk_no_cuda, feature = "xpu"))]
-pub mod xpu;
-// Explicit imports take precedence over the `cpu_stubs` glob, routing these entry points to
-// Level Zero; the remaining stubs (MXFP8 block-scaled GEMM, peer access) stay unsupported.
-#[cfg(all(dk_no_cuda, feature = "xpu"))]
-use xpu::device::{
-    dk_cuda_allocated_bytes, dk_cuda_bind_thread, dk_cuda_budget_bytes, dk_cuda_compute_stream, dk_cuda_destroy,
-    dk_cuda_device_count, dk_cuda_device_ordinal, dk_cuda_dma_stream, dk_cuda_free_hw_bytes, dk_cuda_init_device,
-    dk_cuda_lt_workspace, dk_cuda_memory_telemetry, dk_cuda_nvml_delta_bytes, dk_cuda_peak_bytes, dk_cuda_reset_peak,
-    dk_cuda_set_budget_bytes, dk_cuda_vmm_granularity, dk_cuda_wddm_pressure, dk_event_create, dk_event_create_on_ctx,
-    dk_event_destroy, dk_event_record, dk_event_sync, dk_graph_begin_capture, dk_graph_destroy, dk_graph_end_capture,
-    dk_graph_launch, dk_host_alloc_huge_unpinned, dk_host_alloc_mapped_portable, dk_host_alloc_pinned,
-    dk_host_free_huge, dk_host_free_pinned, dk_host_free_pinned_sized, dk_host_ram_info, dk_host_register_pinned,
-    dk_ipc_alloc_exportable, dk_ipc_close_handle, dk_ipc_free_exportable, dk_ipc_open_handle, dk_memcpy_2d_d2d_async,
-    dk_memcpy_d2d_async, dk_memcpy_d2h_async, dk_memcpy_d2h_staged, dk_memcpy_h2d_async, dk_memcpy_h2d_staged,
-    dk_memset_async, dk_stream_sync, dk_stream_wait_event, dk_vmm_alloc, dk_vmm_free,
-};
-#[cfg(all(dk_no_cuda, feature = "xpu"))]
-use xpu::gemm::{dk_gemm_float, dk_gemm_fp8_bf16, dk_gemm_prewarm, dk_gemm_s8_s32};
+/// Hardware-neutral alias for the vtable-dispatched GPU device context handle.
+pub type GpuContext = CudaBackend;
 
 pub struct CudaBackend {
     raw: NonNull<RawCudaCtx>,
+    kind: BackendKind,
+    hal: &'static HalDriverVtable,
     capturing_graph: AtomicBool,
     cancel_tripped: AtomicBool,
 }
@@ -732,9 +527,10 @@ impl Drop for CancelScope {
 
 /// Cross-platform host physical RAM and pinned-aperture quota telemetry (`GlobalMemoryStatusEx` on Windows, `/proc/meminfo` on Linux/WSL2).
 pub fn query_host_ram_info() -> HostRamInfo {
+    let hal = active_hal_vtable();
     let (mut tb, mut ab, mut pu, mut pq) = (0usize, 0usize, 0usize, 0usize);
     unsafe {
-        dk_host_ram_info(&mut tb, &mut ab, &mut pu, &mut pq);
+        (hal.host_ram_info)(&mut tb, &mut ab, &mut pu, &mut pq);
     }
     HostRamInfo {
         total_bytes: tb,
@@ -745,9 +541,19 @@ pub fn query_host_ram_info() -> HostRamInfo {
 }
 
 impl CudaBackend {
-    pub fn device_count() -> usize {
-        let n = unsafe { dk_cuda_device_count() };
+    /// Returns the visible device count for `kind` (`0` when `kind` is not compiled in or no driver is present).
+    #[inline]
+    pub fn device_count_for(kind: BackendKind) -> usize {
+        if kind == BackendKind::Cpu {
+            return 0;
+        }
+        let n = unsafe { (hal_vtable_for(kind).device_count)() };
         n.max(0) as usize
+    }
+
+    pub fn device_count() -> usize {
+        let kind = BackendRegistry::resolve_default_kind().unwrap_or(BackendKind::Cpu);
+        Self::device_count_for(kind)
     }
 
     pub fn new(vram_budget_bytes: usize) -> Result<Arc<Self>> {
@@ -755,15 +561,37 @@ impl CudaBackend {
     }
 
     pub fn new_on_device(device_ordinal: usize, vram_budget_bytes: usize) -> Result<Arc<Self>> {
-        let mut raw: *mut RawCudaCtx = std::ptr::null_mut();
-        let rc = unsafe { dk_cuda_init_device(device_ordinal as i32, vram_budget_bytes, &mut raw) };
-        if rc != 0 || raw.is_null() {
+        let kind = BackendRegistry::resolve_default_kind()?;
+        Self::open_kind(kind, device_ordinal, vram_budget_bytes)
+    }
+
+    /// Opens device `device_ordinal` on explicit hardware `kind` with `vram_budget_bytes`,
+    /// binding the calling thread and process-default worker inheritance to `kind`.
+    pub fn open_kind(
+        kind: BackendKind,
+        device_ordinal: usize,
+        vram_budget_bytes: usize,
+    ) -> Result<Arc<Self>> {
+        if kind == BackendKind::Cpu || !has_compiled_hal_driver(kind) {
             bail!(
-                "dk_cuda_init_device failed with code {rc} (device={device_ordinal}, budget={vram_budget_bytes} bytes)"
+                "No hardware HAL driver compiled or available for backend '{}' (device={device_ordinal})",
+                kind.as_str()
             );
         }
+        let hal = hal_vtable_for(kind);
+        let mut raw: *mut RawCudaCtx = std::ptr::null_mut();
+        let rc = unsafe { (hal.init_device)(device_ordinal as i32, vram_budget_bytes, &mut raw) };
+        if rc != 0 || raw.is_null() {
+            bail!(
+                "init_device failed on backend '{}' with code {rc} (device={device_ordinal}, budget={vram_budget_bytes} bytes)",
+                kind.as_str()
+            );
+        }
+        vtable::note_opened_backend_kind(kind);
         let be = Arc::new(Self {
             raw: unsafe { NonNull::new_unchecked(raw) },
+            kind,
+            hal,
             capturing_graph: AtomicBool::new(false),
             cancel_tripped: AtomicBool::new(false),
         });
@@ -771,6 +599,11 @@ impl CudaBackend {
             HAS_INTEGRATED_GPU_ACTIVE.store(true, Ordering::Relaxed);
         }
         Ok(be)
+    }
+
+    #[inline]
+    pub fn hal_vtable(&self) -> &'static HalDriverVtable {
+        self.hal
     }
 
     #[inline]
@@ -803,12 +636,13 @@ impl CudaBackend {
 
     #[inline]
     pub fn bind_thread(&self) {
-        unsafe { dk_cuda_bind_thread(self.raw.as_ptr()) };
+        bind_thread_backend_kind(self.kind);
+        unsafe { (self.hal.bind_thread)(self.raw.as_ptr()) };
     }
 
     #[inline]
     pub fn device_ordinal(&self) -> usize {
-        unsafe { dk_cuda_device_ordinal(self.raw.as_ptr()).max(0) as usize }
+        unsafe { (self.hal.device_ordinal)(self.raw.as_ptr()).max(0) as usize }
     }
 
     /// Enables peer-to-peer (`cuCtxEnablePeerAccess` + automatic VMM `cuMemSetAccess`) across a workgroup of GPUs.
@@ -817,25 +651,33 @@ impl CudaBackend {
         if backends.len() <= 1 {
             return Ok(true);
         }
+        let first_kind = backends[0].kind;
+        if backends.iter().any(|b| b.kind != first_kind) {
+            return Ok(false);
+        }
         let raw_ptrs: Vec<*mut RawCudaCtx> = backends.iter().map(|b| b.raw.as_ptr()).collect();
         let mut all_p2p = 0i32;
         let rc = unsafe {
-            dk_cuda_enable_p2p_clique(raw_ptrs.as_ptr(), raw_ptrs.len() as i32, &mut all_p2p)
+            (backends[0].hal.enable_p2p_clique)(
+                raw_ptrs.as_ptr(),
+                raw_ptrs.len() as i32,
+                &mut all_p2p,
+            )
         };
         if rc != 0 {
-            bail!("dk_cuda_enable_p2p_clique failed: {rc}");
+            bail!("enable_p2p_clique failed: {rc}");
         }
         Ok(all_p2p != 0)
     }
 
     #[inline]
     pub fn compute_stream(&self) -> *mut c_void {
-        unsafe { dk_cuda_compute_stream(self.raw.as_ptr()) }
+        unsafe { (self.hal.compute_stream)(self.raw.as_ptr()) }
     }
 
     #[inline]
     pub fn dma_stream(&self) -> *mut c_void {
-        unsafe { dk_cuda_dma_stream(self.raw.as_ptr()) }
+        unsafe { (self.hal.dma_stream)(self.raw.as_ptr()) }
     }
 
     /// Returns `(device_ptr, capacity_bytes)` of this context's persistent VMM `lt_workspace`
@@ -845,25 +687,25 @@ impl CudaBackend {
     #[inline]
     pub fn workspace_ptr_and_cap(&self) -> (*mut c_void, usize) {
         let mut bytes = 0usize;
-        let ptr = unsafe { dk_cuda_lt_workspace(self.raw.as_ptr(), &mut bytes) };
+        let ptr = unsafe { (self.hal.lt_workspace)(self.raw.as_ptr(), &mut bytes) };
         (ptr, bytes)
     }
 
     #[inline]
     pub fn vmm_granularity(&self) -> usize {
-        unsafe { dk_cuda_vmm_granularity(self.raw.as_ptr()) }
+        unsafe { (self.hal.vmm_granularity)(self.raw.as_ptr()) }
     }
 
     #[inline]
     pub fn free_hardware_vram_bytes(&self) -> usize {
-        unsafe { dk_cuda_free_hw_bytes(self.raw.as_ptr()) }
+        unsafe { (self.hal.free_hw_bytes)(self.raw.as_ptr()) }
     }
 
     #[inline]
     pub fn query_wddm_pressure(&self) -> WddmMemoryPressure {
         let (mut lb, mut lu, mut nlu) = (0usize, 0usize, 0usize);
         unsafe {
-            dk_cuda_wddm_pressure(self.raw.as_ptr(), &mut lb, &mut lu, &mut nlu);
+            (self.hal.wddm_pressure)(self.raw.as_ptr(), &mut lb, &mut lu, &mut nlu);
         }
         WddmMemoryPressure {
             local_budget_bytes: lb,
@@ -878,7 +720,7 @@ impl CudaBackend {
         let (mut lb, mut lu, mut nlb, mut nls, mut fh, mut ph, mut pq) =
             (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
         unsafe {
-            dk_cuda_memory_telemetry(
+            (self.hal.memory_telemetry)(
                 self.raw.as_ptr(),
                 &mut wm,
                 &mut integ,
@@ -909,7 +751,7 @@ impl CudaBackend {
     #[inline]
     pub fn set_budget_bytes(&self, new_budget_bytes: usize) {
         unsafe {
-            dk_cuda_set_budget_bytes(self.raw.as_ptr(), new_budget_bytes);
+            (self.hal.set_budget_bytes)(self.raw.as_ptr(), new_budget_bytes);
         }
     }
 
@@ -945,7 +787,7 @@ impl CudaBackend {
     }
 
     pub fn sync_compute(&self) -> Result<()> {
-        let rc = unsafe { dk_stream_sync(self.compute_stream()) };
+        let rc = unsafe { (self.hal.stream_sync)(self.compute_stream()) };
         if rc != 0 {
             bail!("compute stream sync failed: {rc}");
         }
@@ -953,7 +795,7 @@ impl CudaBackend {
     }
 
     pub fn sync_dma(&self) -> Result<()> {
-        let rc = unsafe { dk_stream_sync(self.dma_stream()) };
+        let rc = unsafe { (self.hal.stream_sync)(self.dma_stream()) };
         if rc != 0 {
             bail!("dma stream sync failed: {rc}");
         }
@@ -964,7 +806,12 @@ impl CudaBackend {
         if src.is_empty() {
             return Ok(());
         }
-        let rc = dk_memcpy_h2d_async(dst, src.as_ptr() as *const c_void, src.len(), self.compute_stream());
+        let rc = (self.hal.memcpy_h2d_async)(
+            dst,
+            src.as_ptr() as *const c_void,
+            src.len(),
+            self.compute_stream(),
+        );
         if rc != 0 {
             bail!("dk_memcpy_h2d_async failed ({rc})");
         }
@@ -975,7 +822,12 @@ impl CudaBackend {
         if dst.is_empty() {
             return Ok(());
         }
-        let rc = dk_memcpy_d2h_async(dst.as_mut_ptr() as *mut c_void, src, dst.len(), self.compute_stream());
+        let rc = (self.hal.memcpy_d2h_async)(
+            dst.as_mut_ptr() as *mut c_void,
+            src,
+            dst.len(),
+            self.compute_stream(),
+        );
         if rc != 0 {
             bail!("dk_memcpy_d2h_async failed ({rc})");
         }
@@ -984,7 +836,7 @@ impl CudaBackend {
 
     pub fn prewarm_gemm(&self, m: usize, n: usize, k: usize, dtype_code: i32, has_bias: bool) -> Result<()> {
         let rc = unsafe {
-            dk_gemm_prewarm(
+            (self.hal.gemm_prewarm)(
                 self.raw.as_ptr(),
                 m as i64,
                 n as i64,
@@ -1014,7 +866,7 @@ impl CudaBackend {
         alpha: f32,
         beta: f32,
     ) -> Result<()> {
-        let rc = dk_gemm_float(
+        let rc = (self.hal.gemm_float)(
             self.raw.as_ptr(),
             a,
             b,
@@ -1046,7 +898,7 @@ impl CudaBackend {
         alpha: f32,
         beta: f32,
     ) -> Result<()> {
-        let rc = dk_gemm_float(
+        let rc = (self.hal.gemm_float)(
             self.raw.as_ptr(),
             a_bf16,
             b_bf16,
@@ -1075,7 +927,7 @@ impl CudaBackend {
         n: usize,
         k: usize,
     ) -> Result<()> {
-        let rc = dk_gemm_s8_s32(self.raw.as_ptr(), a, b, c, m as i64, n as i64, k as i64);
+        let rc = (self.hal.gemm_s8_s32)(self.raw.as_ptr(), a, b, c, m as i64, n as i64, k as i64);
         if rc != 0 {
             bail!("dk_gemm_s8_s32 failed ({rc}): m={m} n={n} k={k}");
         }
@@ -1098,7 +950,7 @@ impl CudaBackend {
         alpha: f32,
         beta: f32,
     ) -> Result<()> {
-        let rc = dk_gemm_fp8_bf16(
+        let rc = (self.hal.gemm_fp8_bf16)(
             self.raw.as_ptr(),
             a,
             b,
@@ -1134,7 +986,7 @@ impl CudaBackend {
         alpha: f32,
         beta: f32,
     ) -> Result<()> {
-        let rc = dk_gemm_mxfp8_bf16(
+        let rc = (self.hal.gemm_mxfp8_bf16)(
             self.raw.as_ptr(),
             a_fp8,
             b_fp8,
@@ -1156,7 +1008,8 @@ impl CudaBackend {
 
     pub fn begin_graph_capture(&self) -> Result<()> {
         self.check_cancelled()?;
-        let rc = unsafe { dk_graph_begin_capture(self.raw.as_ptr()) };
+        self.bind_thread();
+        let rc = unsafe { (self.hal.graph_begin_capture)(self.raw.as_ptr()) };
         if rc != 0 {
             bail!("dk_graph_begin_capture failed: {rc}");
         }
@@ -1166,20 +1019,21 @@ impl CudaBackend {
 
     pub fn end_graph_capture(&self) -> Result<CudaGraph> {
         let mut exec: *mut c_void = std::ptr::null_mut();
-        let rc = unsafe { dk_graph_end_capture(self.raw.as_ptr(), &mut exec) };
+        let rc = unsafe { (self.hal.graph_end_capture)(self.raw.as_ptr(), &mut exec) };
         self.capturing_graph.store(false, Ordering::Release);
         if rc != 0 || exec.is_null() {
             bail!("dk_graph_end_capture failed: {rc}");
         }
         Ok(CudaGraph {
-            ctx: Arc::new(()),
+            hal: self.hal,
             exec,
         })
     }
 
     pub fn launch_graph(&self, graph: &CudaGraph) -> Result<()> {
         self.check_cancelled()?;
-        let rc = unsafe { dk_graph_launch(self.raw.as_ptr(), graph.exec) };
+        self.bind_thread();
+        let rc = unsafe { (self.hal.graph_launch)(self.raw.as_ptr(), graph.exec) };
         if rc != 0 {
             bail!("dk_graph_launch failed: {rc}");
         }
@@ -1189,44 +1043,47 @@ impl CudaBackend {
 
 impl ComputeBackend for CudaBackend {
     fn kind(&self) -> BackendKind {
-        BackendKind::Cuda
+        self.kind
     }
 
     fn vram_budget_bytes(&self) -> usize {
-        unsafe { dk_cuda_budget_bytes(self.raw.as_ptr()) }
+        unsafe { (self.hal.budget_bytes)(self.raw.as_ptr()) }
     }
 
     fn allocated_vram_bytes(&self) -> usize {
-        unsafe { dk_cuda_allocated_bytes(self.raw.as_ptr()) }
+        unsafe { (self.hal.allocated_bytes)(self.raw.as_ptr()) }
     }
 
     fn peak_vram_bytes(&self) -> usize {
-        unsafe { dk_cuda_peak_bytes(self.raw.as_ptr()) }
+        unsafe { (self.hal.peak_bytes)(self.raw.as_ptr()) }
     }
 
     fn hardware_used_delta_bytes(&self) -> usize {
-        unsafe { dk_cuda_nvml_delta_bytes(self.raw.as_ptr()) }
+        unsafe { (self.hal.nvml_delta_bytes)(self.raw.as_ptr()) }
     }
 
     fn reset_peak_stats(&self) {
-        unsafe { dk_cuda_reset_peak(self.raw.as_ptr()) }
+        unsafe { (self.hal.reset_peak)(self.raw.as_ptr()) }
     }
 
     fn sync_all(&self) -> Result<()> {
         self.sync_dma()?;
         self.sync_compute()
     }
+
+    fn max_single_alloc_bytes(&self) -> usize {
+        unsafe { (self.hal.max_single_alloc_bytes)(self.raw.as_ptr()) }
+    }
 }
 
 impl Drop for CudaBackend {
     fn drop(&mut self) {
-        unsafe { dk_cuda_destroy(self.raw.as_ptr()) };
+        unsafe { (self.hal.destroy)(self.raw.as_ptr()) };
     }
 }
 
 pub struct CudaGraph {
-    #[allow(dead_code)]
-    ctx: Arc<()>,
+    hal: &'static HalDriverVtable,
     exec: *mut c_void,
 }
 
@@ -1235,11 +1092,12 @@ unsafe impl Sync for CudaGraph {}
 
 impl Drop for CudaGraph {
     fn drop(&mut self) {
-        unsafe { dk_graph_destroy(self.exec) };
+        unsafe { (self.hal.graph_destroy)(self.exec) };
     }
 }
 
 pub struct GpuEvent {
+    hal: &'static HalDriverVtable,
     ev: *mut c_void,
 }
 
@@ -1248,25 +1106,27 @@ unsafe impl Sync for GpuEvent {}
 
 impl GpuEvent {
     pub fn new() -> Result<Self> {
+        let hal = active_hal_vtable();
         let mut ev = std::ptr::null_mut();
-        let rc = unsafe { dk_event_create(&mut ev) };
+        let rc = unsafe { (hal.event_create)(&mut ev) };
         if rc != 0 || ev.is_null() {
             bail!("dk_event_create failed");
         }
-        Ok(Self { ev })
+        Ok(Self { hal, ev })
     }
 
     pub fn new_on(backend: &CudaBackend) -> Result<Self> {
+        let hal = backend.hal;
         let mut ev = std::ptr::null_mut();
-        let rc = unsafe { dk_event_create_on_ctx(backend.raw.as_ptr(), &mut ev) };
+        let rc = unsafe { (hal.event_create_on_ctx)(backend.raw.as_ptr(), &mut ev) };
         if rc != 0 || ev.is_null() {
             bail!("dk_event_create_on_ctx failed on device {}", backend.device_ordinal());
         }
-        Ok(Self { ev })
+        Ok(Self { hal, ev })
     }
 
     pub fn record(&self, stream: *mut c_void) -> Result<()> {
-        let rc = unsafe { dk_event_record(self.ev, stream) };
+        let rc = unsafe { (self.hal.event_record)(self.ev, stream) };
         if rc != 0 {
             bail!("dk_event_record failed");
         }
@@ -1274,7 +1134,7 @@ impl GpuEvent {
     }
 
     pub fn wait_on(&self, stream: *mut c_void) -> Result<()> {
-        let rc = unsafe { dk_stream_wait_event(stream, self.ev) };
+        let rc = unsafe { (self.hal.stream_wait_event)(stream, self.ev) };
         if rc != 0 {
             bail!("dk_stream_wait_event failed");
         }
@@ -1282,7 +1142,7 @@ impl GpuEvent {
     }
 
     pub fn synchronize(&self) -> Result<()> {
-        let rc = unsafe { dk_event_sync(self.ev) };
+        let rc = unsafe { (self.hal.event_sync)(self.ev) };
         if rc != 0 {
             bail!("dk_event_sync failed");
         }
@@ -1292,7 +1152,7 @@ impl GpuEvent {
 
 impl Drop for GpuEvent {
     fn drop(&mut self) {
-        unsafe { dk_event_destroy(self.ev) };
+        unsafe { (self.hal.event_destroy)(self.ev) };
     }
 }
 
@@ -1314,7 +1174,9 @@ impl VmmAllocation {
         let mut ptr = std::ptr::null_mut();
         let mut mapped = 0usize;
         let mut handle = 0u64;
-        let rc = unsafe { dk_vmm_alloc(backend.raw.as_ptr(), bytes, &mut ptr, &mut mapped, &mut handle) };
+        let rc = unsafe {
+            (backend.hal.vmm_alloc)(backend.raw.as_ptr(), bytes, &mut ptr, &mut mapped, &mut handle)
+        };
         if rc != 0 || ptr.is_null() {
             bail!(
                 "VMM alloc of {:.2} MiB refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB)",
@@ -1363,7 +1225,7 @@ impl VmmAllocation {
     }
 
     pub fn zero_async(&self, stream: *mut c_void) -> Result<()> {
-        let rc = unsafe { dk_memset_async(self.ptr, 0, self.req_bytes, stream) };
+        let rc = unsafe { (self.backend.hal.memset_async)(self.ptr, 0, self.req_bytes, stream) };
         if rc != 0 {
             bail!("dk_memset_async failed");
         }
@@ -1376,7 +1238,7 @@ impl VmmAllocation {
         }
         assert!(dst_offset + src.len() <= self.mapped_bytes);
         let rc = unsafe {
-            dk_memcpy_h2d_async(
+            (self.backend.hal.memcpy_h2d_async)(
                 self.ptr_offset(dst_offset),
                 src.as_ptr() as *const c_void,
                 src.len(),
@@ -1395,7 +1257,7 @@ impl VmmAllocation {
         }
         assert!(src_offset + dst.len() <= self.mapped_bytes);
         let rc = unsafe {
-            dk_memcpy_d2h_async(
+            (self.backend.hal.memcpy_d2h_async)(
                 dst.as_mut_ptr() as *mut c_void,
                 self.ptr_offset(src_offset),
                 dst.len(),
@@ -1415,7 +1277,7 @@ impl VmmAllocation {
         assert!(src_offset + dst.len() <= self.mapped_bytes);
         let stream = self.backend.compute_stream();
         let rc = unsafe {
-            dk_memcpy_d2h_async(
+            (self.backend.hal.memcpy_d2h_async)(
                 dst.as_mut_ptr() as *mut c_void,
                 self.ptr_offset(src_offset),
                 dst.len(),
@@ -1448,7 +1310,11 @@ impl VmmAllocation {
             return Ok(());
         }
         let rc = unsafe {
-            dk_vmm_grant_peers(self.backend.raw.as_ptr(), self.ptr, self.mapped_bytes)
+            (self.backend.hal.vmm_grant_peers)(
+                self.backend.raw.as_ptr(),
+                self.ptr,
+                self.mapped_bytes,
+            )
         };
         if rc != 0 {
             bail!("dk_vmm_grant_peers failed");
@@ -1463,7 +1329,7 @@ impl VmmAllocation {
         }
         let freed = self.mapped_bytes;
         let _ = unsafe {
-            dk_vmm_free(
+            (self.backend.hal.vmm_free)(
                 self.backend.raw.as_ptr(),
                 self.ptr,
                 self.mapped_bytes,
@@ -1481,7 +1347,7 @@ impl Drop for VmmAllocation {
     fn drop(&mut self) {
         if !self.ptr.is_null() && self.mapped_bytes > 0 {
             let _ = unsafe {
-                dk_vmm_free(
+                (self.backend.hal.vmm_free)(
                     self.backend.raw.as_ptr(),
                     self.ptr,
                     self.mapped_bytes,
@@ -1500,6 +1366,7 @@ enum PinnedBacking {
 
 /// Page-locked host buffer (`cudaHostAllocPortable` or 2 MiB `MADV_HUGEPAGE` + `cudaHostRegisterPortable`) for full-speed async PCIe DMA.
 pub struct PinnedHostBuffer {
+    hal: &'static HalDriverVtable,
     ptr: *mut u8,
     len: usize,
     backing: PinnedBacking,
@@ -1510,13 +1377,15 @@ unsafe impl Sync for PinnedHostBuffer {}
 
 impl PinnedHostBuffer {
     pub fn alloc(bytes: usize) -> Result<Self> {
+        let hal = active_hal_vtable();
         let alloc_len = bytes.max(64);
         let mut ptr = std::ptr::null_mut();
-        let rc = unsafe { dk_host_alloc_pinned(alloc_len, &mut ptr) };
+        let rc = unsafe { (hal.host_alloc_pinned)(alloc_len, &mut ptr) };
         if rc != 0 || ptr.is_null() {
             bail!("dk_host_alloc_pinned({alloc_len}) failed");
         }
         Ok(Self {
+            hal,
             ptr: ptr as *mut u8,
             len: bytes,
             backing: PinnedBacking::CudaHostAlloc,
@@ -1526,13 +1395,15 @@ impl PinnedHostBuffer {
     /// Reserves a 2 MiB `MADV_HUGEPAGE` anonymous host region without faulting or pinning yet,
     /// so Rayon threads can fault 2 MiB pages in parallel while writing weights before `register_cuda()`.
     pub fn alloc_huge_unpinned(bytes: usize) -> Result<Self> {
+        let hal = active_hal_vtable();
         let mut ptr = std::ptr::null_mut();
         let mut mapped = 0usize;
-        let rc = unsafe { dk_host_alloc_huge_unpinned(bytes.max(4096), &mut ptr, &mut mapped) };
+        let rc = unsafe { (hal.host_alloc_huge_unpinned)(bytes.max(4096), &mut ptr, &mut mapped) };
         if rc != 0 || ptr.is_null() || mapped == 0 {
             bail!("dk_host_alloc_huge_unpinned({bytes}) failed");
         }
         Ok(Self {
+            hal,
             ptr: ptr as *mut u8,
             len: bytes,
             backing: PinnedBacking::HugeMmap {
@@ -1542,7 +1413,7 @@ impl PinnedHostBuffer {
         })
     }
 
-    /// Registers an `alloc_huge_unpinned` buffer with CUDA (`cudaHostRegisterPortable`) after parallel population.
+    /// Registers an `alloc_huge_unpinned` buffer with the owning HAL driver after parallel population.
     pub fn register_cuda(&mut self) -> Result<()> {
         if let PinnedBacking::HugeMmap {
             mapped_bytes,
@@ -1550,7 +1421,9 @@ impl PinnedHostBuffer {
         } = &mut self.backing
         {
             if !*registered {
-                let rc = unsafe { dk_host_register_pinned(self.ptr as *mut c_void, *mapped_bytes) };
+                let rc = unsafe {
+                    (self.hal.host_register_pinned)(self.ptr as *mut c_void, *mapped_bytes)
+                };
                 if rc != 0 {
                     bail!("dk_host_register_pinned({mapped_bytes}) refused (rc={rc})");
                 }
@@ -1592,11 +1465,11 @@ impl PinnedHostBuffer {
         }
         assert!(src_offset + len <= self.len);
         assert!(dst_offset + len <= dst.mapped_bytes());
-        if self.is_registered() {
+        if self.is_registered() && self.hal.kind == dst.backend.kind {
             dst.copy_from_host_async(dst_offset, &self.as_slice()[src_offset..src_offset + len], stream)
         } else {
             let rc = unsafe {
-                dk_memcpy_h2d_staged(
+                (dst.backend.hal.memcpy_h2d_staged)(
                     dst.backend.raw.as_ptr(),
                     dst.ptr_offset(dst_offset),
                     self.ptr.add(src_offset) as *const c_void,
@@ -1627,11 +1500,11 @@ impl PinnedHostBuffer {
         }
         assert!(dst_offset + len <= self.len);
         assert!(src_offset + len <= src.mapped_bytes());
-        if self.is_registered() {
+        if self.is_registered() && self.hal.kind == src.backend.kind {
             src.copy_to_host_async(src_offset, &mut self.as_mut_slice()[dst_offset..dst_offset + len], stream)
         } else {
             let rc = unsafe {
-                dk_memcpy_d2h_staged(
+                (src.backend.hal.memcpy_d2h_staged)(
                     src.backend.raw.as_ptr(),
                     self.ptr.add(dst_offset) as *mut c_void,
                     src.ptr_offset(src_offset) as *const c_void,
@@ -1666,14 +1539,16 @@ impl Drop for PinnedHostBuffer {
     fn drop(&mut self) {
         match self.backing {
             PinnedBacking::CudaHostAlloc => {
-                unsafe { dk_host_free_pinned_sized(self.ptr as *mut c_void, self.len.max(64)) };
+                unsafe {
+                    (self.hal.host_free_pinned_sized)(self.ptr as *mut c_void, self.len.max(64))
+                };
             }
             PinnedBacking::HugeMmap {
                 mapped_bytes,
                 registered,
             } => {
                 unsafe {
-                    dk_host_free_huge(
+                    (self.hal.host_free_huge)(
                         self.ptr as *mut c_void,
                         mapped_bytes,
                         if registered { 1 } else { 0 },
@@ -1770,7 +1645,7 @@ pub unsafe fn d2d_copy_async(dst: *mut c_void, src: *const c_void, bytes: usize,
     if bytes == 0 {
         return Ok(());
     }
-    let rc = dk_memcpy_d2d_async(dst, src, bytes, stream);
+    let rc = (active_hal_vtable().memcpy_d2d_async)(dst, src, bytes, stream);
     if rc != 0 {
         bail!("dk_memcpy_d2d_async failed");
     }
@@ -1789,7 +1664,15 @@ pub unsafe fn d2d_copy_2d_async(
     if width_bytes == 0 || height_rows == 0 {
         return Ok(());
     }
-    let rc = dk_memcpy_2d_d2d_async(dst, dpitch, src, spitch, width_bytes, height_rows, stream);
+    let rc = (active_hal_vtable().memcpy_2d_d2d_async)(
+        dst,
+        dpitch,
+        src,
+        spitch,
+        width_bytes,
+        height_rows,
+        stream,
+    );
     if rc != 0 {
         bail!("dk_memcpy_2d_d2d_async failed");
     }
@@ -1800,7 +1683,7 @@ pub unsafe fn memset_async(dst: *mut c_void, val: i32, bytes: usize, stream: *mu
     if bytes == 0 {
         return Ok(());
     }
-    let rc = dk_memset_async(dst, val, bytes, stream);
+    let rc = (active_hal_vtable().memset_async)(dst, val, bytes, stream);
     if rc != 0 {
         bail!("dk_memset_async failed");
     }
@@ -1818,7 +1701,10 @@ pub unsafe fn d2d_peer_copy_async(
     if bytes == 0 {
         return Ok(());
     }
-    let rc = dk_memcpy_peer_async(
+    if dst_backend.kind != src_backend.kind {
+        bail!("d2d_peer_copy_async across mixed backend kinds is unsupported");
+    }
+    let rc = (dst_backend.hal.memcpy_peer_async)(
         dst,
         dst_backend.raw.as_ptr(),
         src,
@@ -1835,6 +1721,7 @@ pub unsafe fn d2d_peer_copy_async(
 /// Coherent portable zero-copy host buffer (`cudaHostAllocPortable | cudaHostAllocMapped`)
 /// addressable simultaneously by the CPU AND all CUDA GPUs (including inside captured `CUgraph`s).
 pub struct MappedPortableBuffer {
+    hal: &'static HalDriverVtable,
     host_ptr: *mut u8,
     dev_ptr: *mut c_void,
     len: usize,
@@ -1845,14 +1732,16 @@ unsafe impl Sync for MappedPortableBuffer {}
 
 impl MappedPortableBuffer {
     pub fn alloc(bytes: usize) -> Result<Self> {
+        let hal = active_hal_vtable();
         let req = bytes.max(256);
         let mut hp = std::ptr::null_mut();
         let mut dp = std::ptr::null_mut();
-        let rc = unsafe { dk_host_alloc_mapped_portable(req, &mut hp, &mut dp) };
+        let rc = unsafe { (hal.host_alloc_mapped_portable)(req, &mut hp, &mut dp) };
         if rc != 0 || hp.is_null() || dp.is_null() {
             bail!("dk_host_alloc_mapped_portable({req}) failed (rc={rc})");
         }
         Ok(Self {
+            hal,
             host_ptr: hp as *mut u8,
             dev_ptr: dp,
             len: req,
@@ -1883,7 +1772,7 @@ impl MappedPortableBuffer {
 impl Drop for MappedPortableBuffer {
     fn drop(&mut self) {
         if !self.host_ptr.is_null() {
-            unsafe { dk_host_free_pinned(self.host_ptr as *mut c_void) };
+            unsafe { (self.hal.host_free_pinned)(self.host_ptr as *mut c_void) };
         }
     }
 }
@@ -1952,7 +1841,13 @@ impl CudaIpcScope {
             return Ok(unsafe { (base_ptr as *mut u8).add(offset_bytes) as *mut c_void });
         }
         let mut base_ptr: *mut c_void = std::ptr::null_mut();
-        let rc = unsafe { dk_ipc_open_handle(self.backend.raw.as_ptr(), handle.as_ptr(), &mut base_ptr) };
+        let rc = unsafe {
+            (self.backend.hal.ipc_open_handle)(
+                self.backend.raw.as_ptr(),
+                handle.as_ptr(),
+                &mut base_ptr,
+            )
+        };
         if rc != 0 || base_ptr.is_null() {
             bail!(
                 "cudaIpcOpenMemHandle failed (rc={rc}) on device {}",
@@ -1978,7 +1873,9 @@ impl Drop for CudaIpcScope {
         if !self.opened.is_empty() {
             let _ = self.backend.sync_compute();
             for &(_, base_ptr) in self.opened.iter().rev() {
-                let _ = unsafe { dk_ipc_close_handle(self.backend.raw.as_ptr(), base_ptr) };
+                let _ = unsafe {
+                    (self.backend.hal.ipc_close_handle)(self.backend.raw.as_ptr(), base_ptr)
+                };
             }
             self.opened.clear();
         }
@@ -2004,7 +1901,7 @@ impl CudaIpcExportAllocation {
         let mut aligned = 0usize;
         let mut handle = [0u8; 64];
         let rc = unsafe {
-            dk_ipc_alloc_exportable(
+            (backend.hal.ipc_alloc_exportable)(
                 backend.raw.as_ptr(),
                 req_bytes,
                 &mut ptr,
@@ -2067,7 +1964,12 @@ impl CudaIpcExportAllocation {
         }
         let stream = self.backend.compute_stream();
         let rc = unsafe {
-            dk_memcpy_h2d_async(self.ptr, src.as_ptr() as *const c_void, src.len(), stream)
+            (self.backend.hal.memcpy_h2d_async)(
+                self.ptr,
+                src.as_ptr() as *const c_void,
+                src.len(),
+                stream,
+            )
         };
         if rc != 0 {
             bail!("dk_memcpy_h2d_async failed on CudaIpcExportAllocation");
@@ -2088,7 +1990,12 @@ impl CudaIpcExportAllocation {
         }
         let stream = self.backend.compute_stream();
         let rc = unsafe {
-            dk_memcpy_d2h_async(dst.as_mut_ptr() as *mut c_void, self.ptr, dst.len(), stream)
+            (self.backend.hal.memcpy_d2h_async)(
+                dst.as_mut_ptr() as *mut c_void,
+                self.ptr,
+                dst.len(),
+                stream,
+            )
         };
         if rc != 0 {
             bail!("dk_memcpy_d2h_async failed on CudaIpcExportAllocation");
@@ -2101,7 +2008,11 @@ impl Drop for CudaIpcExportAllocation {
     fn drop(&mut self) {
         if !self.ptr.is_null() && self.aligned_bytes > 0 {
             let _ = unsafe {
-                dk_ipc_free_exportable(self.backend.raw.as_ptr(), self.ptr, self.aligned_bytes)
+                (self.backend.hal.ipc_free_exportable)(
+                    self.backend.raw.as_ptr(),
+                    self.ptr,
+                    self.aligned_bytes,
+                )
             };
         }
     }
@@ -2143,34 +2054,24 @@ mod ipc_tests {
             let p1 = scope.open_hex_offset_ptr(&child_hex, off).unwrap();
             assert_eq!(scope.unique_open_handles(), 1);
             let mut v0 = [0.0f32; 4];
-            let rc = unsafe {
-                dk_memcpy_d2h_async(
-                    v0.as_mut_ptr() as *mut c_void,
-                    p0,
-                    16,
-                    be.compute_stream(),
-                )
-            };
-            assert_eq!(rc, 0);
-            be.sync_compute().unwrap();
+            unsafe {
+                be.d2h_copy_sync(bytemuck::cast_slice_mut(&mut v0), p0)
+                    .unwrap();
+            }
             let out = [v0[0] * 3.0, v0[1] * 3.0, v0[2] * 3.0, v0[3] * 3.0];
-            let rc2 = unsafe {
-                dk_memcpy_h2d_async(p1, out.as_ptr() as *const c_void, 16, be.compute_stream())
-            };
-            assert_eq!(rc2, 0);
-            be.sync_compute().unwrap();
+            unsafe {
+                be.h2d_copy_sync(p1, bytemuck::cast_slice(&out)).unwrap();
+            }
             return;
         }
-        #[cfg(all(dk_no_cuda, feature = "xpu"))]
-        let _vram = crate::xpu::tests::shared_vram();
         if CudaBackend::device_count() == 0 {
             return;
         }
         let be = CudaBackend::new(2 << 30).unwrap();
         let before = be.allocated_vram_bytes();
-        if be.memory_telemetry().wddm_mode.is_wddm() {
-            // Legacy 64-byte cudaIpcMemHandle_t is unsupported under Windows/WSL2 WDDM; verify
-            // clean refusal with 0 leaked VMM bytes so RPC callers fall back to DKSV binary frames.
+        if be.memory_telemetry().wddm_mode.is_wddm() || !be.capabilities().supports_cross_process_ipc {
+            // Cross-process 64-byte IPC handles are unsupported under WDDM or non-IPC backends;
+            // verify clean refusal with 0 leaked VMM bytes so RPC callers fall back to DKSV frames.
             assert!(CudaIpcExportAllocation::alloc(&be, 4096).is_err());
             assert_eq!(be.allocated_vram_bytes(), before);
             return;
@@ -2205,8 +2106,6 @@ mod ipc_tests {
         assert!(ram.avail_bytes > 0, "host avail RAM must be detected");
         assert!(ram.pinned_quota_bytes >= (128 << 20), "pinned quota must be >= 128 MiB");
 
-        #[cfg(all(dk_no_cuda, feature = "xpu"))]
-        let _vram = crate::xpu::tests::shared_vram();
         if CudaBackend::device_count() == 0 {
             return;
         }

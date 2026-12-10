@@ -248,9 +248,16 @@ fn budget_pressure_demotes_and_repromotes_blocks_bit_exactly() {
     }
     assert_eq!(ctx.allocated_bytes(), base_used);
 
-    let too_big = ctx.shared.info.max_memory_allocation_size as usize + 1;
-    ctx.set_budget(base_used + too_big + (64 << 20));
-    assert_eq!(ctx.alloc(too_big), Err(code::TOO_LARGE));
+    let max_hw = ctx
+        .shared
+        .info
+        .max_memory_allocation_size
+        .min(ctx.shared.info.max_buffer_size);
+    ctx.set_budget(usize::MAX);
+    if let Some(too_big) = usize::try_from(max_hw).ok().and_then(|n| n.checked_add(1)) {
+        assert_eq!(ctx.alloc(too_big), Err(code::TOO_LARGE));
+    }
+    assert_eq!(ctx.alloc(usize::MAX), Err(code::TOO_LARGE));
     assert_eq!(ctx.allocated_bytes(), base_used);
 }
 
