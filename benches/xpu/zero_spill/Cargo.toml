@@ -1,0 +1,13 @@
+[package]
+name = "xpu-zero-spill"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+anyhow = "1.0"
+dinkster-hal = { path = "../../../crates/dinkster-hal", default-features = false, features = ["xpu"] }
+dinkster-nn = { path = "../../../crates/dinkster-nn" }
+dinkster-kernels = { path = "../../../crates/dinkster-kernels", default-features = false, features = ["xpu"] }
+serde_json = "1.0"

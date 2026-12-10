@@ -543,3 +543,127 @@ __kernel void implicit_conv_bf16(const __global ushort* x, int t_x, const __glob
         }
     }
 }
+
+// The same convolution on the XMX matrix engines when c_in is a multiple of 16, so each 16-deep
+// K chunk stays inside one filter tap and covers 16 consecutive channels of one input pixel. A
+// work-group of 8 sub-groups (16 wide) computes a 128 x 64 output tile (rows are output pixels,
+// columns output channels): per stage, work-item i gathers 16, 32 or 64 channels of row i and, for
+// i < 64, of weight row i into local memory in the layouts the DPAS operands block-read, and each
+// sub-group then multiplies its 32 x 32 sub-tile as 4 x 2 blocks of 8 x 16. Products accumulate in
+// FP32 and the epilogue matches implicit_conv_bf16.
+#if defined(cl_intel_subgroup_matrix_multiply_accumulate) && defined(cl_intel_subgroup_2d_block_io)
+#define CX_M 128
+#define CX_N 64
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__kernel void implicit_conv_xmx_bf16(const __global ushort* x, int t_x, const __global ushort* cache, int t_cache,
+                                     int t_pad_zeros, const __global ushort* w, const __global float* bias,
+                                     const __global ushort* resid, float resid_scale, __global ushort* out,
+                                     long m_total, int h_in, int w_in, int c_in, int c_out, int t_out, int h_out,
+                                     int w_out, int kt, int kh, int kw, int s_t, int sh, int sw, int pad_h_top,
+                                     int pad_w_left) {
+    // As: [chunk][row][16 channels]; Bs: [chunk][16-column block][8 channel pairs][16 columns].
+    __local ushort As[4 * CX_M * 16] __attribute__((aligned(64)));
+    __local uint Bs[4 * CX_N * 8] __attribute__((aligned(64)));
+    const int lid = get_local_id(0);
+    const int lane = get_sub_group_local_id();
+    const int sg = get_sub_group_id();
+    const long mb = (long)get_group_id(1) * CX_M;
+    const long nb = (long)get_group_id(0) * CX_N;
+    const int sm = (sg & 3) * 32;
+    const int sn = (sg >> 2) * 32;
+    const int nchunk = (c_in % 64 == 0) ? 4 : (c_in % 32 == 0) ? 2 : 1;
+
+    // Geometry of this item's A row; a row past the end fails every bounds check.
+    int g_b = 0, g_t = -(1 << 20), g_h = -(1 << 20), g_w = -(1 << 20);
+    const long gm_a = mb + lid;
+    if (gm_a < m_total) {
+        int ow = (int)(gm_a % w_out);
+        long r1 = gm_a / w_out;
+        int oh = (int)(r1 % h_out);
+        long r2 = r1 / h_out;
+        g_t = (int)(r2 % t_out) * s_t - t_pad_zeros;
+        g_b = (int)(r2 / t_out);
+        g_h = oh * sh - pad_h_top;
+        g_w = ow * sw - pad_w_left;
+    }
+    const long hw_c = (long)h_in * w_in * c_in;
+    const long k_total = (long)kt * kh * kw * c_in;
+    const long gn_b = nb + lid;
+    const bool b_row = lid < CX_N && gn_b < c_out;
+    const __global ushort* wrow = w + (b_row ? gn_b : 0) * k_total;
+
+    float8 acc[4][2];
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 2; ++j) acc[i][j] = (float8)(0.0f);
+
+    long k = 0;
+    for (int kti = 0; kti < kt; ++kti) {
+        for (int khi = 0; khi < kh; ++khi) {
+            for (int kwi = 0; kwi < kw; ++kwi) {
+                const __global ushort* src = 0;
+                {
+                    int ih = g_h + khi;
+                    int iw = g_w + kwi;
+                    int it = g_t + kti;
+                    if ((uint)ih < (uint)h_in && (uint)iw < (uint)w_in && it >= 0) {
+                        long sp = ((long)ih * w_in + iw) * c_in;
+                        if (it < t_cache) {
+                            if (cache) src = cache + ((long)g_b * t_cache + it) * hw_c + sp;
+                        } else if (it - t_cache < t_x) {
+                            src = x + ((long)g_b * t_x + (it - t_cache)) * hw_c + sp;
+                        }
+                    }
+                }
+                for (int ci0 = 0; ci0 < c_in; ci0 += 16 * nchunk, k += 16 * nchunk) {
+                    for (int c = 0; c < nchunk; ++c) {
+                        uint8 av = src ? vload8(0, (const __global uint*)(src + ci0 + 16 * c)) : (uint8)(0);
+                        vstore8(av, 0, (__local uint*)(As + (c * CX_M + lid) * 16));
+                        if (lid < CX_N) {
+                            uint8 bv = b_row ? vload8(0, (const __global uint*)(wrow + k + 16 * c)) : (uint8)(0);
+                            __local uint* bp = Bs + ((c * 4 + (lid >> 4)) * 8) * 16 + (lid & 15);
+                            bp[0] = bv.s0;
+                            bp[16] = bv.s1;
+                            bp[32] = bv.s2;
+                            bp[48] = bv.s3;
+                            bp[64] = bv.s4;
+                            bp[80] = bv.s5;
+                            bp[96] = bv.s6;
+                            bp[112] = bv.s7;
+                        }
+                    }
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                    for (int c = 0; c < nchunk; ++c) {
+                        const __local uint* bq = Bs + ((c * 4 + (sn >> 4)) * 8) * 16;
+                        int8 b0 = as_int8(intel_sub_group_block_read8(bq));
+                        int8 b1 = as_int8(intel_sub_group_block_read8(bq + 128));
+                        for (int i = 0; i < 4; ++i) {
+                            short8 a = as_short8(intel_sub_group_block_read_us8(As + (c * CX_M + sm + 8 * i) * 16));
+                            acc[i][0] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b0, acc[i][0]);
+                            acc[i][1] = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b1, acc[i][1]);
+                        }
+                    }
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                }
+            }
+        }
+    }
+
+    const bool has_resid = resid && resid_scale != 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            long gn = nb + sn + 16 * j + lane;
+            if (gn >= c_out) continue;
+            float bv = bias ? bias[gn] : 0.0f;
+            for (int r = 0; r < 8; ++r) {
+                long gm = mb + sm + 8 * i + r;
+                if (gm >= m_total) break;
+                long o = gm * c_out + gn;
+                float v = ((float*)&acc[i][j])[r] + bv;
+                if (has_resid) v += resid_scale * ldb(resid, o);
+                stb(out, o, v);
+            }
+        }
+    }
+}
+#endif

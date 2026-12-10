@@ -1,22 +1,35 @@
 {
  "backend": "xpu",
  "device": "Intel Arc B570 (Xe2 Battlemage, 16-wide subgroups, 10 GiB), LesserRipperPC, Linux, Level Zero",
- "dinkster_runtime_commit": "98ec0e1c22f688562e6cf4d5ed2b81f330a4d5b6",
- "dinkster_cli_sha256": "2d847108d5813a1993d703b74330da9d5a4919fbd8e72866c5b6ff490142c581",
+ "dinkster_runtime_commit": "f39a278c4d147080317dc5d7b0423e47f147effb",
+ "dinkster_cli_sha256": "c33a754523dc94bfc02f69a9daf4ddeceeaa7e1b52e9d7f9eef605b406b84abe",
  "budget_gib": 9.0,
  "cuda_reference_device": "NVIDIA RTX PRO 6000 Blackwell 96 GB on RipperPC (GPU-73bdaf24)",
  "comfyui_reference": "Comfy-Org/ComfyUI 40a0d32dbfa7ff33b681854dd58e11591a93f401 on CPU in FP32",
  "rulings": [
   "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7559355477",
-  "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7562158359"
+  "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7562158359",
+  "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7588907549",
+  "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7589041753"
  ],
- "method": "The captures every #2332 backend scores against: ComfyUI runs each family once on the CPU in FP32 (start latent, conditioning, sigmas, every step's denoised latent), and benches/xpu/e2e_replay.py sends that exact input to dinkster-cli serve as one diffusion_sample request, so XPU, CUDA and ComfyUI see identical inputs. Measure 1 scores one model evaluation (the model output) against CUDA's. Measure 2 runs the 4-step trajectory from the captured start and 7 starts x_init * (1 + 2^-9 * N(0, 1)) (float32 noise from numpy default_rng(1..7)); these are the inputs CUDA's 8-start mean was measured on (sha256 of all 40 start latents checked equal). Measure 3 compares greedy Qwen3 decode token ids.",
+ "method": "The captures every #2332 backend scores against: ComfyUI runs each family once on the CPU in FP32 (start latent, conditioning, sigmas, every step's denoised latent), and benches/xpu/e2e_replay.py sends that exact input to dinkster-cli serve as one diffusion_sample request, so XPU, CUDA and ComfyUI see identical inputs. Measure 1, the merge gate, scores one model evaluation (the model output) against ComfyUI FP32: cosine >= 0.9995 for exact BF16/FP16 models and >= 0.995 for FP8 weights. Where CUDA itself misses the bound for a family, XPU passes at or above CUDA's value minus 0.0005 (cuda_floor_cases lists each). The cosine against CUDA's output is information. Measure 2 runs the 4-step trajectory from the captured start and 7 starts x_init * (1 + 2^-9 * N(0, 1)) (float32 noise from numpy default_rng(1..7)); these are the inputs CUDA's 8-start mean was measured on (sha256 of all 40 start latents checked equal); it is reported, not gated. Measure 3, also a gate, compares greedy Qwen3 decode token ids.",
+ "cuda_floor_cases": [
+  {
+   "family": "wan",
+   "measure": "single model evaluation vs ComfyUI FP32",
+   "bound": 0.9995,
+   "xpu": 0.9985092,
+   "cuda": 0.9985169,
+   "floor": 0.9980169,
+   "pass": true
+  }
+ ],
  "single_op": {
   "suite": "cargo test --release -p dinkster-kernels --no-default-features --features xpu",
   "reference": "FP32 CPU references (max_abs_diff and cosine per op)",
-  "passed": 39,
+  "passed": 48,
   "failed": 0,
-  "ignored": 0
+  "ignored": 1
  },
  "diffusion": {
   "sd15": {
@@ -35,22 +48,24 @@
     "seed": 42
    },
    "measure_1_single_model_evaluation": {
-    "xpu_vs_cuda_cosine": 0.9996798,
-    "xpu_vs_comfyui_fp32_cosine": 0.9998612,
+    "xpu_vs_cuda_cosine": 0.999685,
+    "xpu_vs_comfyui_fp32_cosine": 0.9998604,
     "cuda_vs_comfyui_fp32_cosine": 0.9997888,
+    "precision_tier": "exact BF16/FP16",
+    "gate": "xpu_vs_comfyui_fp32_cosine >= gate_min",
     "gate_min": 0.9995,
     "pass": true
    },
    "measure_2_four_step_eight_starts_vs_comfyui_fp32": {
     "xpu_per_start": [
-     0.9899761,
-     0.988266,
-     0.9858571,
-     0.9929812,
-     0.9925667,
-     0.9919919,
-     0.9903459,
-     0.9907946
+     0.9907814,
+     0.9909511,
+     0.9949679,
+     0.9909632,
+     0.9901485,
+     0.9937129,
+     0.9924673,
+     0.9799298
     ],
     "cuda_per_start": [
      0.9857645,
@@ -62,30 +77,29 @@
      0.9900042,
      0.9899326
     ],
-    "xpu_mean": 0.9903475,
+    "xpu_mean": 0.9904902,
     "cuda_mean": 0.9896496,
     "xpu_range": [
-     0.9858571,
-     0.9929812
+     0.9799298,
+     0.9949679
     ],
     "cuda_range": [
      0.9857645,
      0.9937295
     ],
-    "xpu_minus_cuda": 0.0006978,
-    "xpu_below_cuda_starts": 3,
-    "allowance": 0.005,
-    "pass": true
+    "xpu_minus_cuda": 0.0008406,
+    "xpu_below_cuda_starts": 2,
+    "information_only": true
    },
    "information_four_step_captured_start": {
-    "xpu_vs_comfyui_fp32_cosine": 0.9899761,
+    "xpu_vs_comfyui_fp32_cosine": 0.9907814,
     "cuda_vs_comfyui_fp32_cosine": 0.9856826,
-    "xpu_vs_cuda_cosine": 0.9880463,
+    "xpu_vs_cuda_cosine": 0.9885999,
     "literal_0_9995": false
    },
    "exec_ms": {
-    "xpu_single_evaluation_including_load": 3777.4,
-    "xpu_4step_including_load": 2790.7,
+    "xpu_single_evaluation_including_load": 5667.0,
+    "xpu_4step_including_load": 1182.2,
     "cuda_4step_including_load": 1119.8
    },
    "per_step_model_output_from_fp32_state_vs_comfyui_fp32": {
@@ -113,22 +127,24 @@
     "seed": 42
    },
    "measure_1_single_model_evaluation": {
-    "xpu_vs_cuda_cosine": 0.9997044,
-    "xpu_vs_comfyui_fp32_cosine": 0.9998573,
+    "xpu_vs_cuda_cosine": 0.9997003,
+    "xpu_vs_comfyui_fp32_cosine": 0.9998571,
     "cuda_vs_comfyui_fp32_cosine": 0.9998244,
+    "precision_tier": "exact BF16/FP16",
+    "gate": "xpu_vs_comfyui_fp32_cosine >= gate_min",
     "gate_min": 0.9995,
     "pass": true
    },
    "measure_2_four_step_eight_starts_vs_comfyui_fp32": {
     "xpu_per_start": [
-     0.9889405,
-     0.9893398,
-     0.9896968,
-     0.9896085,
-     0.988585,
-     0.9877267,
-     0.9906074,
-     0.9907785
+     0.990717,
+     0.9891731,
+     0.988169,
+     0.9901186,
+     0.9899862,
+     0.9880661,
+     0.9902408,
+     0.9885782
     ],
     "cuda_per_start": [
      0.994193,
@@ -140,38 +156,37 @@
      0.9942713,
      0.9956115
     ],
-    "xpu_mean": 0.9894104,
+    "xpu_mean": 0.9893811,
     "cuda_mean": 0.9945311,
     "xpu_range": [
-     0.9877267,
-     0.9907785
+     0.9880661,
+     0.990717
     ],
     "cuda_range": [
      0.9933228,
      0.9957482
     ],
-    "xpu_minus_cuda": -0.0051207,
+    "xpu_minus_cuda": -0.00515,
     "xpu_below_cuda_starts": 8,
-    "allowance": 0.005,
-    "pass": false
+    "information_only": true
    },
    "information_four_step_captured_start": {
-    "xpu_vs_comfyui_fp32_cosine": 0.9889405,
+    "xpu_vs_comfyui_fp32_cosine": 0.990717,
     "cuda_vs_comfyui_fp32_cosine": 0.9884132,
-    "xpu_vs_cuda_cosine": 0.9910396,
+    "xpu_vs_cuda_cosine": 0.9914026,
     "literal_0_9995": false
    },
    "exec_ms": {
-    "xpu_single_evaluation_including_load": 4777.9,
-    "xpu_4step_including_load": 8955.4,
+    "xpu_single_evaluation_including_load": 2237.2,
+    "xpu_4step_including_load": 3564.6,
     "cuda_4step_including_load": 2161.6
    },
    "per_step_model_output_from_fp32_state_vs_comfyui_fp32": {
     "xpu": [
-     0.9998573,
-     0.9998535,
-     0.9998249,
-     0.9964844
+     0.9998571,
+     0.9998545,
+     0.999827,
+     0.9965035
     ],
     "cuda": [
      0.9998243,
@@ -181,15 +196,15 @@
     ]
    },
    "xpu_latent_after_k_steps_vs_fp32_state": [
-    0.997774,
-    0.9968287,
-    0.988779,
-    0.9889405
+    0.9977669,
+    0.9969283,
+    0.9906068,
+    0.990717
    ],
    "xpu_final_from_fp32_state": {
-    "x_step1": 0.9996241,
-    "x_step2": 0.9998095,
-    "x_step3": 0.9999971
+    "x_step1": 0.9995699,
+    "x_step2": 0.9998133,
+    "x_step3": 0.9999972
    }
   },
   "zimage": {
@@ -211,6 +226,8 @@
     "xpu_vs_cuda_cosine": 0.9998225,
     "xpu_vs_comfyui_fp32_cosine": 0.9997257,
     "cuda_vs_comfyui_fp32_cosine": 0.9998386,
+    "precision_tier": "exact BF16/FP16",
+    "gate": "xpu_vs_comfyui_fp32_cosine >= gate_min",
     "gate_min": 0.9995,
     "pass": true
    },
@@ -247,8 +264,7 @@
     ],
     "xpu_minus_cuda": -0.0030273,
     "xpu_below_cuda_starts": 6,
-    "allowance": 0.005,
-    "pass": true
+    "information_only": true
    },
    "information_four_step_captured_start": {
     "xpu_vs_comfyui_fp32_cosine": 0.9948083,
@@ -257,8 +273,8 @@
     "literal_0_9995": false
    },
    "exec_ms": {
-    "xpu_single_evaluation_including_load": 5210.5,
-    "xpu_4step_including_load": 4345.2,
+    "xpu_single_evaluation_including_load": 2299.6,
+    "xpu_4step_including_load": 3404.5,
     "cuda_4step_including_load": 1528.3
    },
    "per_step_model_output_from_fp32_state_vs_comfyui_fp32": {
@@ -289,7 +305,9 @@
     "xpu_vs_cuda_cosine": 0.9996088,
     "xpu_vs_comfyui_fp32_cosine": 0.9998863,
     "cuda_vs_comfyui_fp32_cosine": 0.9995408,
-    "gate_min": 0.9995,
+    "precision_tier": "dense quantized FP8",
+    "gate": "xpu_vs_comfyui_fp32_cosine >= gate_min",
+    "gate_min": 0.995,
     "pass": true
    },
    "measure_2_four_step_eight_starts_vs_comfyui_fp32": {
@@ -325,8 +343,7 @@
     ],
     "xpu_minus_cuda": 0.0009985,
     "xpu_below_cuda_starts": 0,
-    "allowance": 0.005,
-    "pass": true
+    "information_only": true
    },
    "information_four_step_captured_start": {
     "xpu_vs_comfyui_fp32_cosine": 0.9995654,
@@ -335,8 +352,8 @@
     "literal_0_9995": true
    },
    "exec_ms": {
-    "xpu_single_evaluation_including_load": 3070.6,
-    "xpu_4step_including_load": 7123.4,
+    "xpu_single_evaluation_including_load": 2452.8,
+    "xpu_4step_including_load": 5655.5,
     "cuda_4step_including_load": 1327.4
    }
   },
@@ -359,6 +376,8 @@
     "xpu_vs_cuda_cosine": 0.9995762,
     "xpu_vs_comfyui_fp32_cosine": 0.9985092,
     "cuda_vs_comfyui_fp32_cosine": 0.9985169,
+    "precision_tier": "exact BF16/FP16",
+    "gate": "xpu_vs_comfyui_fp32_cosine >= gate_min",
     "gate_min": 0.9995,
     "pass": true
    },
@@ -395,8 +414,7 @@
     ],
     "xpu_minus_cuda": 6.75e-05,
     "xpu_below_cuda_starts": 0,
-    "allowance": 0.005,
-    "pass": true
+    "information_only": true
    },
    "information_four_step_captured_start": {
     "xpu_vs_comfyui_fp32_cosine": 0.9963486,
@@ -405,8 +423,8 @@
     "literal_0_9995": false
    },
    "exec_ms": {
-    "xpu_single_evaluation_including_load": 2182.1,
-    "xpu_4step_including_load": 6434.6,
+    "xpu_single_evaluation_including_load": 1534.4,
+    "xpu_4step_including_load": 4072.9,
     "cuda_4step_including_load": 989.9
    }
   }
@@ -580,7 +598,7 @@
    "cuda_device": "NVIDIA RTX 5070 Ti, CUDA 13.0.2 (dinkster-runtime d11617e)",
    "matching_tokens": 64,
    "pass": true,
-   "xpu_prefill_ms": 162.0,
+   "xpu_prefill_ms": 144.4,
    "xpu_decode_tok_per_s": 14.48,
    "cuda_decode_tok_per_s": 62.53
   }

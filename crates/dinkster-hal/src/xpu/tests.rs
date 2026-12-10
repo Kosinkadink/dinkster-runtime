@@ -557,30 +557,33 @@ fn test_xpu_gemm_matches_f64_reference() {
         }
     }
 
-    // INT8 -> INT32 must be exact; K = 4099 overflows the 24-bit mantissa an f32 sum would have.
-    let k8 = 4099usize;
-    let a8: Vec<i8> = pattern(m * k8, 21).into_iter().map(|x| x as i8).collect();
-    let b8: Vec<i8> = pattern(n * k8, 22).into_iter().map(|x| x as i8).collect();
-    let (da, db) = (up(bytemuck::cast_slice(&a8)), up(bytemuck::cast_slice(&b8)));
-    let dc = up(bytemuck::cast_slice(&vec![0i32; m * n]));
-    unsafe {
-        be.gemm_s8_s32_raw(
-            da.as_ptr().cast(),
-            db.as_ptr().cast(),
-            dc.as_mut_ptr().cast(),
-            m,
-            n,
-            k8,
-        )
-        .unwrap()
-    };
-    let got = dc.download_vec::<i32>(0, m * n).unwrap();
-    for i in 0..m {
-        for j in 0..n {
-            let want: i64 = (0..k8)
-                .map(|p| a8[i * k8 + p] as i64 * b8[j * k8 + p] as i64)
-                .sum();
-            assert_eq!(got[i * n + j] as i64, want, "s8 element ({i}, {j})");
+    // INT8 -> INT32 must be exact; both K overflow the 24-bit mantissa an f32 sum would have.
+    // K = 4099 runs the SIMT kernel, K = 4128 (a multiple of 32) the XMX one with plain loads and
+    // K = 4160 (a multiple of 64) the XMX one with 2D block reads.
+    for k8 in [4099usize, 4128, 4160] {
+        let a8: Vec<i8> = pattern(m * k8, 21).into_iter().map(|x| x as i8).collect();
+        let b8: Vec<i8> = pattern(n * k8, 22).into_iter().map(|x| x as i8).collect();
+        let (da, db) = (up(bytemuck::cast_slice(&a8)), up(bytemuck::cast_slice(&b8)));
+        let dc = up(bytemuck::cast_slice(&vec![0i32; m * n]));
+        unsafe {
+            be.gemm_s8_s32_raw(
+                da.as_ptr().cast(),
+                db.as_ptr().cast(),
+                dc.as_mut_ptr().cast(),
+                m,
+                n,
+                k8,
+            )
+            .unwrap()
+        };
+        let got = dc.download_vec::<i32>(0, m * n).unwrap();
+        for i in 0..m {
+            for j in 0..n {
+                let want: i64 = (0..k8)
+                    .map(|p| a8[i * k8 + p] as i64 * b8[j * k8 + p] as i64)
+                    .sum();
+                assert_eq!(got[i * n + j] as i64, want, "s8 element ({i}, {j})");
+            }
         }
     }
 
@@ -624,6 +627,147 @@ fn test_xpu_gemm_matches_f64_reference() {
         .map(|&h| bf16::from_bits(h).to_f64())
         .collect();
     assert_close(&got, &want, 1.0 / 128.0, 1e-2, "fp8");
+}
+
+/// The large-tile XMX kernels: M, N and K tails (K a multiple of 8 but not of 32), several
+/// work-group bands, alpha / beta / bias epilogues through block writes (row pitch a multiple
+/// of 16 bytes) and per-element stores (other pitches), BF16 and FP16 inputs with 16-bit or FP32
+/// output, and a misaligned A that must take the fallback kernels and still be right. Bytes
+/// after C must stay untouched, so tails are never written past the matrix.
+#[test]
+fn test_xpu_gemm_large_tiles_match_f64_reference() {
+    let _vram = shared_vram();
+    if CudaBackend::device_count() == 0 {
+        return;
+    }
+    use half::{bf16, f16};
+    let xpu = XpuBackend::open(0, 1 << 30).unwrap();
+    let be = Arc::clone(xpu.compute_handle());
+    let s = be.compute_stream();
+    // Byte offset 0 is 64-byte aligned (VMM pages); 32 is not. Each upload is followed by 1 KiB
+    // of guard bytes.
+    const GUARD: usize = 1024;
+    static GUARD_BYTES: [u8; GUARD] = [0xa5; GUARD];
+    let up = |bytes: &[u8], offset: usize| {
+        let v = VmmAllocation::alloc(&be, offset + bytes.len() + GUARD).unwrap();
+        v.copy_from_host_async(offset, bytes, s).unwrap();
+        v.copy_from_host_async(offset + bytes.len(), &GUARD_BYTES, s)
+            .unwrap();
+        v
+    };
+    let guard_intact = |v: &VmmAllocation, len: usize| {
+        let tail = v.download_vec::<u8>(len, GUARD).unwrap();
+        tail.iter().all(|&b| b == 0xa5)
+    };
+    for (m, n, k, a_off) in [
+        (300usize, 296usize, 200usize, 0usize),
+        (1100, 530, 1032, 0),
+        (600, 520, 136, 0),
+        (33, 712, 96, 0),
+        (130, 70, 96, 32),
+    ] {
+        let a = signed_values(m * k, 41 + k as u32);
+        let b = signed_values(n * k, 42 + k as u32);
+        let c0 = signed_values(m * n, 43);
+        let bias = signed_values(n, 44);
+        for dt in [crate::DType::BF16, crate::DType::F16] {
+            let enc = |v: &[f32]| -> (Vec<u8>, Vec<f64>) {
+                if dt == crate::DType::BF16 {
+                    let h: Vec<bf16> = v.iter().map(|&x| bf16::from_f32(x)).collect();
+                    (
+                        bytemuck::cast_slice(&h).to_vec(),
+                        h.iter().map(|x| x.to_f64()).collect(),
+                    )
+                } else {
+                    let h: Vec<f16> = v.iter().map(|&x| f16::from_f32(x)).collect();
+                    (
+                        bytemuck::cast_slice(&h).to_vec(),
+                        h.iter().map(|x| x.to_f64()).collect(),
+                    )
+                }
+            };
+            let ((ab, ar), (bb, br), (cb, cr), (biasb, biasr)) =
+                (enc(&a), enc(&b), enc(&c0), enc(&bias));
+            let (da, db, dc, dbias) = (up(&ab, a_off), up(&bb, 0), up(&cb, 0), up(&biasb, 0));
+            let (alpha, beta) = (0.75f32, -0.5f32);
+            unsafe {
+                be.gemm_float_raw(
+                    da.as_ptr().byte_add(a_off),
+                    db.as_ptr(),
+                    dbias.as_ptr(),
+                    dc.as_mut_ptr(),
+                    m,
+                    n,
+                    k,
+                    dt,
+                    alpha,
+                    beta,
+                )
+                .unwrap()
+            };
+            let want = gemm_ref(
+                &ar,
+                &br,
+                &cr,
+                Some(&biasr),
+                m,
+                n,
+                k,
+                alpha as f64,
+                beta as f64,
+            );
+            let got: Vec<f64> = dc
+                .download_vec::<u16>(0, m * n)
+                .unwrap()
+                .iter()
+                .map(|&h| {
+                    if dt == crate::DType::BF16 {
+                        bf16::from_bits(h).to_f64()
+                    } else {
+                        f16::from_bits(h).to_f64()
+                    }
+                })
+                .collect();
+            let tol = if dt == crate::DType::BF16 {
+                1.0 / 128.0
+            } else {
+                1.0 / 1024.0
+            };
+            let what = format!("{dt:?} {m}x{n}x{k} a+{a_off}");
+            assert_close(&got, &want, tol, tol, &what);
+            assert!(guard_intact(&dc, m * n * 2), "{what}: wrote past C");
+
+            if dt == crate::DType::BF16 {
+                let c32: Vec<f32> = cr.iter().map(|&x| x as f32).collect();
+                let dc32 = up(bytemuck::cast_slice(&c32), 0);
+                unsafe {
+                    be.gemm_bf16_f32_raw(
+                        da.as_ptr().byte_add(a_off),
+                        db.as_ptr(),
+                        dc32.as_mut_ptr().cast(),
+                        m,
+                        n,
+                        k,
+                        2.0,
+                        0.25,
+                    )
+                    .unwrap()
+                };
+                let want = gemm_ref(&ar, &br, &cr, None, m, n, k, 2.0, 0.25);
+                let got: Vec<f64> = dc32
+                    .download_vec::<f32>(0, m * n)
+                    .unwrap()
+                    .iter()
+                    .map(|&x| x as f64)
+                    .collect();
+                assert_close(&got, &want, 1e-5, 1e-4, &format!("{what} -> f32"));
+                assert!(
+                    guard_intact(&dc32, m * n * 4),
+                    "{what} -> f32: wrote past C"
+                );
+            }
+        }
+    }
 }
 
 /// Every replay of a graph runs, including many back-to-back replays whose work depends on the

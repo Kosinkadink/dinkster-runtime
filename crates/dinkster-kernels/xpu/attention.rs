@@ -649,12 +649,11 @@ pub unsafe fn dk_softmax_rows_bf16(x_bf16: *mut c_void, rows: i32, cols: i32, st
     );
 }
 
-/// The `comfy-kitchen` INT8 attention entry point (`CkInt8` and the low-bit policies that fall
-/// back to it). XPU has no INT8-quantized attention kernel, so this runs exact non-causal
-/// attention in place of CUDA's INT8 one, with the same arguments: strided `[b, s, h, d]` Q, K, V
-/// and O in elements, query head `h` reading KV head `h / (h_q / h_kv)`, scale `1/sqrt(head_dim)`,
-/// and `dtype_code` 1 = FP16 or 2 = BF16 for inputs and output, on `dk_fa2_fwd`'s kernel (head
-/// dimensions 64, 128 and 256 among others). `scratch` is not needed.
+/// Exact non-causal attention with the arguments of the `comfy-kitchen` INT8 attention entry
+/// point, which `sage::ck_int8_sdpa_strided` runs on devices without 16-wide INT8 DPAS: strided
+/// `[b, s, h, d]` Q, K, V and O in elements, query head `h` reading KV head `h / (h_q / h_kv)`,
+/// scale `1/sqrt(head_dim)`, and `dtype_code` 1 = FP16 or 2 = BF16 for inputs and output, on
+/// `dk_fa2_fwd`'s kernel (head dimensions 64, 128 and 256 among others). `scratch` is not needed.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn ck_int8_sdpa_strided(
     q: *const c_void,
@@ -713,25 +712,6 @@ pub unsafe fn ck_int8_sdpa_strided(
         false,
         stream,
     );
-}
-
-/// SOL sparse attention is not available on XPU yet. An unsatisfiable workspace size makes the
-/// dispatcher decline SOL at every head-chunk size and run the fallback policy, so the CUDA SOL
-/// launch entry points are never reached.
-pub fn sol_attn_workspace_bytes(
-    _batch: usize,
-    _seq_len: usize,
-    _key_len: usize,
-    _num_heads: usize,
-    _n_tok: usize,
-) -> (usize, usize) {
-    (usize::MAX, 0)
-}
-
-/// Spark sparse attention is not available on XPU yet; like `sol_attn_workspace_bytes`, the
-/// unsatisfiable size makes the dispatcher fall back instead of launching it.
-pub unsafe fn spark_attn_workspace_bytes(_batch: i32, _seq_len: i32, _num_heads: i32) -> usize {
-    usize::MAX
 }
 
 /// Single-token decode attention; see `decode_attn_any`.
@@ -1671,8 +1651,9 @@ mod tests {
 
         // With an attention workspace registered, the low-bit and sparse policies pass their
         // gates (non-causal, sq and skv >= 1024). CkInt8, the non-causal Sage2Fp8 / Sage3NvFp4
-        // fallback and HybridLossless interior steps run ck_int8_sdpa_strided as exact attention;
-        // SolSparse / SparkSparse (head_dim 128, hq == hkv) decline and fall back to AutoExact.
+        // fallback and HybridLossless interior steps run ck_int8_sdpa_strided, INT8 SageAttention,
+        // whose outputs are checked against exact attention by cosine over the checked rows;
+        // SolSparse / SparkSparse run the sparse kernels, whose dispatch sol.rs tests.
         // The second CkInt8 case registers one byte less than the full INT8 scratch size, so the
         // dispatcher splits the call per batch and KV-head chunk. The last two run head_dim 256
         // under AutoExact and under Sage2Fp8, whose low-bit gate (head_dim 64 / 128) sends it
@@ -1695,8 +1676,6 @@ mod tests {
             (P::Sage2Fp8, 1, 1024, 1024, 4, 2, 128, true, false),
             (P::Sage3NvFp4, 1, 1024, 1056, 2, 1, 64, false, false),
             (P::HybridLossless, 1, 1024, 1024, 2, 1, 256, true, false),
-            (P::SolSparse, 1, 1024, 1024, 2, 2, 128, true, false),
-            (P::SparkSparse, 1, 1024, 1024, 2, 2, 128, false, false),
             (P::AutoExact, 1, 1024, 1024, 4, 2, 256, true, false),
             (P::Sage2Fp8, 1, 1024, 1024, 2, 2, 256, false, false),
         ];
@@ -1764,6 +1743,9 @@ mod tests {
             } else {
                 (1.0 / 1024.0, 6e-4)
             };
+            let int8 = matches!(policy, P::CkInt8 | P::HybridLossless)
+                || (matches!(policy, P::Sage2Fp8 | P::Sage3NvFp4) && d <= 128);
+            let (mut gw, mut ww, mut gg) = (0.0f64, 0.0f64, 0.0f64);
             let scale = 1.0 / (d as f64).sqrt();
             for bi in 0..b {
                 for h in 0..hq {
@@ -1789,16 +1771,27 @@ mod tests {
                             } else {
                                 crate::xpu::testutil::f16_val(raw[at + c])
                             };
-                            close(
-                                g as f64,
-                                want[c],
-                                rel,
-                                abs,
-                                &format!("{what} [{bi},{i},{h},{c}]"),
-                            );
+                            if int8 {
+                                gw += g as f64 * want[c];
+                                ww += want[c] * want[c];
+                                gg += g as f64 * g as f64;
+                            } else {
+                                close(
+                                    g as f64,
+                                    want[c],
+                                    rel,
+                                    abs,
+                                    &format!("{what} [{bi},{i},{h},{c}]"),
+                                );
+                            }
                         }
                     }
                 }
+            }
+            if int8 {
+                let cos = gw / (gg.sqrt() * ww.sqrt());
+                eprintln!("{what}: INT8 cosine vs exact {cos:.6}");
+                assert!(cos >= 0.999, "{what}: INT8 attention cosine {cos} vs exact");
             }
         }
     }
