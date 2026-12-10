@@ -78,6 +78,20 @@ pub struct EngineUse {
     idle_holder: std::sync::atomic::AtomicU64,
 }
 
+/// Runs one step of an engine. When the card runs short during it, the engine moves blocks off
+/// the device until the failed allocation and its other scratch fit, and the step runs once more.
+fn step_with_shrink<E: ParkableStage>(engine: &mut E, mut step: impl FnMut(&mut E) -> Result<()>) -> Result<()> {
+    let first = step(engine);
+    let Some(short) = first.as_ref().err().and_then(|e| e.downcast_ref::<dinkster_hal::DeviceMemoryShort>()) else {
+        return first;
+    };
+    let headroom = engine.transient_device_bytes() + short.bytes + (256 << 20);
+    match engine.govern_vram_pressure(headroom) {
+        Ok(freed) if freed > 0 => step(engine),
+        _ => first,
+    }
+}
+
 macro_rules! hold_engine {
     ($h:expr) => {
         if $h.is_null() {
@@ -1777,21 +1791,23 @@ pub unsafe extern "C" fn dk_unet_forward_device(
         let handle = &mut *h;
 
         sync_stream_in(&handle.backend, &handle.ext_in_ev, cuda_stream)?;
-        handle.engine.forward_device(
-            x_dev_ptr,
-            in_dt,
-            ts,
-            ctx_bf16_dev_ptr,
-            b_ctx,
-            l_ctx,
-            ctx_fp,
-            y_adm_bf16_dev_ptr,
-            out_dev_ptr,
-            out_dt,
-            n,
-            h_in,
-            w_in,
-        )?;
+        step_with_shrink(&mut handle.engine, |engine| {
+            engine.forward_device(
+                x_dev_ptr,
+                in_dt,
+                ts,
+                ctx_bf16_dev_ptr,
+                b_ctx,
+                l_ctx,
+                ctx_fp,
+                y_adm_bf16_dev_ptr,
+                out_dev_ptr,
+                out_dt,
+                n,
+                h_in,
+                w_in,
+            )
+        })?;
         sync_stream_out(&handle.backend, &handle.ext_out_ev, cuda_stream)?;
         Ok(())
     })();
@@ -2004,20 +2020,22 @@ pub unsafe extern "C" fn dk_flux_forward_device(
         let handle = &mut *h;
 
         sync_stream_in(&handle.backend, &handle.ext_in_ev, cuda_stream)?;
-        handle.engine.forward_device(
-            x_dev_ptr,
-            in_dt,
-            ts,
-            ctx_bf16_dev_ptr,
-            s_txt,
-            y_bf16_dev_ptr,
-            g_opt,
-            out_dev_ptr,
-            out_dt,
-            b,
-            h_orig,
-            w_orig,
-        )?;
+        step_with_shrink(&mut handle.engine, |engine| {
+            engine.forward_device(
+                x_dev_ptr,
+                in_dt,
+                ts,
+                ctx_bf16_dev_ptr,
+                s_txt,
+                y_bf16_dev_ptr,
+                g_opt,
+                out_dev_ptr,
+                out_dt,
+                b,
+                h_orig,
+                w_orig,
+            )
+        })?;
         sync_stream_out(&handle.backend, &handle.ext_out_ev, cuda_stream)?;
         Ok(())
     })();
@@ -2116,23 +2134,25 @@ pub unsafe extern "C" fn dk_wan_forward_device(
         let handle = &mut *h;
 
         sync_stream_in(&handle.backend, &handle.ext_in_ev, cuda_stream)?;
-        handle.engine.forward_device(
-            x_dev_ptr,
-            in_dt,
-            ts,
-            ctx_bf16_dev_ptr,
-            b_ctx,
-            s_txt,
-            ctx_fp,
-            clip_fea_bf16_dev_ptr,
-            s_clip,
-            out_dev_ptr,
-            out_dt,
-            b,
-            f_orig,
-            h_orig,
-            w_orig,
-        )?;
+        step_with_shrink(&mut handle.engine, |engine| {
+            engine.forward_device(
+                x_dev_ptr,
+                in_dt,
+                ts,
+                ctx_bf16_dev_ptr,
+                b_ctx,
+                s_txt,
+                ctx_fp,
+                clip_fea_bf16_dev_ptr,
+                s_clip,
+                out_dev_ptr,
+                out_dt,
+                b,
+                f_orig,
+                h_orig,
+                w_orig,
+            )
+        })?;
         sync_stream_out(&handle.backend, &handle.ext_out_ev, cuda_stream)?;
         Ok(())
     })();
@@ -2425,7 +2445,11 @@ macro_rules! impl_common_hooks_and_park_ffi {
                 if h.is_null() {
                     bail!("Null engine handle");
                 }
-                let mapped = (*h).engine.resume_on_gpu(headroom_bytes)?;
+                // The caller wakes the engine to run it.
+                dinkster_nn::set_resume_asks_for_memory(true);
+                let resumed = (*h).engine.resume_on_gpu(headroom_bytes);
+                dinkster_nn::set_resume_asks_for_memory(false);
+                let mapped = resumed?;
                 if !out_mapped_bytes.is_null() {
                     *out_mapped_bytes = mapped;
                 }

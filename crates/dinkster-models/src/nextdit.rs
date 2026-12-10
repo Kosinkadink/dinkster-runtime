@@ -1140,6 +1140,7 @@ impl NextDiTEngine {
             self.step_graphs.clear();
             self.streamer.invalidate_graphs();
             self.pe_vmm = None;
+            self.pe_cap_bytes = 0;
             self.pe_vmm = Some(VmmAllocation::alloc(&self.backend, needed_bytes)?);
             self.pe_cap_bytes = needed_bytes;
         }
@@ -1165,6 +1166,7 @@ impl NextDiTEngine {
             self.step_graphs.clear();
             self.streamer.invalidate_graphs();
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, aligned)?);
             self.scratch_cap = aligned;
         }

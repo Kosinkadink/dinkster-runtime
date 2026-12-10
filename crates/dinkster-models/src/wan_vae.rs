@@ -777,6 +777,7 @@ impl WanVaeEngine {
                 self.backend.sync_compute()?;
             }
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, aligned)?);
             self.scratch_cap = aligned;
         }

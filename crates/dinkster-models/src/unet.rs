@@ -2012,6 +2012,7 @@ impl ConvUNetEngine {
             }
             self.graphs.clear();
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             let alloc = VmmAllocation::alloc(&self.backend, aligned)?;
             self.scratch_cap = aligned;
             self.scratch_vmm = Some(alloc);
@@ -2026,6 +2027,7 @@ impl ConvUNetEngine {
                 self.backend.sync_compute()?;
             }
             self.window_vmm = None;
+            self.window_cap = 0;
             let alloc = VmmAllocation::alloc(&self.backend, aligned)?;
             self.window_cap = aligned;
             self.window_vmm = Some(alloc);
@@ -2117,6 +2119,7 @@ impl ConvUNetEngine {
             }
             self.graphs.clear();
             self.ctx_kv_vmm = None;
+            self.ctx_kv_cap = 0;
             self.ctx_kv_vmm = Some(VmmAllocation::alloc(&self.backend, needed)?);
             self.ctx_kv_cap = needed;
         }
@@ -5363,6 +5366,7 @@ impl UnetControlNetEngine {
                 self.backend.sync_compute()?;
             }
             self.ctx_kv_vmm = None;
+            self.ctx_kv_cap = 0;
             self.ctx_kv_vmm = Some(VmmAllocation::alloc(&self.backend, needed)?);
             self.ctx_kv_cap = needed;
         }
@@ -5546,6 +5550,7 @@ impl UnetControlNetEngine {
 
         if self.residuals_cap < res_cursor {
             self.residuals_vmm = None;
+            self.residuals_cap = 0;
             self.residuals_vmm = Some(VmmAllocation::alloc(&self.backend, res_cursor.max(4096))?);
             self.residuals_cap = res_cursor.max(4096);
         }
@@ -5577,6 +5582,7 @@ impl UnetControlNetEngine {
 
         if self.scratch_cap < sc_cursor {
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, sc_cursor.max(4096))?);
             self.scratch_cap = sc_cursor.max(4096);
         }

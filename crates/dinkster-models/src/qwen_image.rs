@@ -847,6 +847,7 @@ impl QwenImageEngine {
             self.warmed_sigs.clear();
             self.streamer.invalidate_graphs();
             self.pe_vmm = None;
+            self.pe_cap_bytes = 0;
             self.pe_vmm = Some(VmmAllocation::alloc(&self.backend, needed_bytes)?);
             self.pe_cap_bytes = needed_bytes;
         }
@@ -865,6 +866,7 @@ impl QwenImageEngine {
             self.warmed_sigs.clear();
             self.streamer.invalidate_graphs();
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             let alloc = VmmAllocation::alloc(&self.backend, aligned)?;
             self.scratch_cap = aligned;
             self.scratch_vmm = Some(alloc);
@@ -921,6 +923,7 @@ impl QwenImageEngine {
                         self.backend.sync_compute()?;
                     }
                     self.window_sub_vmm = None;
+                    self.window_sub_cap = 0;
                     self.window_sub_vmm = Some(VmmAllocation::alloc(&self.backend, need_sub)?);
                     self.window_sub_cap = need_sub;
                 }

@@ -407,6 +407,7 @@ impl T2IAdapterEngine {
         let sc_needed = max_feat * 4 + max_im2col;
         if self.scratch_cap < sc_needed {
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, sc_needed.max(4096))?);
             self.scratch_cap = sc_needed.max(4096);
         }
@@ -433,6 +434,7 @@ impl T2IAdapterEngine {
         }
         if self.residuals_cap < res_cur {
             self.residuals_vmm = None;
+            self.residuals_cap = 0;
             self.residuals_vmm = Some(VmmAllocation::alloc(&self.backend, res_cur.max(4096))?);
             self.residuals_cap = res_cur.max(4096);
         }
@@ -1094,6 +1096,7 @@ impl ControlLLLiteUnetEngine {
 
         if self.cond_cap < total_cond_bytes {
             self.cond_vmm = None;
+            self.cond_cap = 0;
             self.cond_vmm = Some(VmmAllocation::alloc(
                 &self.backend,
                 total_cond_bytes.max(4096),
@@ -1116,6 +1119,7 @@ impl ControlLLLiteUnetEngine {
         let sc_needed = (hint_buf_bytes * 2 + stage_buf_bytes * 2 + im2col_bytes).max(rt_scratch);
         if self.scratch_cap < sc_needed {
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, sc_needed.max(65536))?);
             self.scratch_cap = sc_needed.max(65536);
         }
@@ -1231,6 +1235,7 @@ impl ControlLLLiteUnetEngine {
         if self.scratch_cap < needed {
             backend.sync_compute()?;
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, needed.max(65536))?);
             self.scratch_cap = needed.max(65536);
         }
@@ -1793,6 +1798,7 @@ impl ControlLLLiteAnimaEngine {
         let out_bytes = align(b * h2 * w2 * self.cond_emb_dim * 2);
         if self.cond_cap < out_bytes {
             self.cond_vmm = None;
+            self.cond_cap = 0;
             self.cond_vmm = Some(VmmAllocation::alloc(&self.backend, out_bytes.max(4096))?);
             self.cond_cap = out_bytes.max(4096);
         }
@@ -1803,6 +1809,7 @@ impl ControlLLLiteAnimaEngine {
         let sc_need = feat_b * 3 + im2col_b;
         if self.scratch_cap < sc_need {
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, sc_need.max(4096))?);
             self.scratch_cap = sc_need.max(4096);
         }

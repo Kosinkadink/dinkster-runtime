@@ -428,6 +428,7 @@ impl Qwen3VlEncoder {
     fn ensure_ws(&mut self, needed: usize) -> Result<()> {
         if self.ws_cap < needed || self.ws_vmm.is_none() {
             self.ws_vmm = None;
+            self.ws_cap = 0;
             let cap = (needed + (2 << 20) - 1) & !((2 << 20) - 1);
             self.ws_vmm = Some(VmmAllocation::alloc(&self.backend, cap)?);
             self.ws_cap = cap;

@@ -1043,6 +1043,7 @@ impl PixelUpscaleEngine {
         let req = bytes.max(4 << 20);
         if self.scratch_cap < req || self.scratch_vmm.is_none() {
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             let alloc = VmmAllocation::alloc(&self.backend, req)?;
             self.scratch_cap = alloc.mapped_bytes();
             self.scratch_vmm = Some(alloc);
@@ -3707,6 +3708,7 @@ impl SeedVr2RestorerEngine {
 
         if self.ws_cap < req_ws || self.ws_vmm.is_none() {
             self.ws_vmm = None;
+            self.ws_cap = 0;
             let alloc = VmmAllocation::alloc(&self.backend, req_ws)?;
             self.ws_cap = alloc.mapped_bytes();
             self.ws_vmm = Some(alloc);

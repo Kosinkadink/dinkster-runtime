@@ -1076,6 +1076,7 @@ impl AutoencoderKlEngine {
         let aligned = (needed + 4095) & !4095;
         if self.scratch_cap < aligned {
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             let alloc = VmmAllocation::alloc(&self.backend, aligned)?;
             self.scratch_cap = aligned;
             self.scratch_vmm = Some(alloc);

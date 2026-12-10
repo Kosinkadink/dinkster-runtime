@@ -779,6 +779,7 @@ impl ClipTextEngine {
 
         if self.scratch_cap < total_scratch {
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, total_scratch)?);
             self.scratch_cap = total_scratch;
         }
@@ -2245,6 +2246,7 @@ impl T5EncoderEngine {
 
         if self.scratch_cap < total_scratch {
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, total_scratch)?);
             self.scratch_cap = total_scratch;
         }
