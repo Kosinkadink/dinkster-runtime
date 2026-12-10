@@ -12,6 +12,9 @@ first model evaluation (Euler from the first sigma straight to 0, which returns 
 denoised prediction) and scores it against the reference `denoised_step0`; this isolates one
 forward pass from the error growth of a multi-step trajectory.
 
+--repeat N sends the captured request N more times to the same daemon and records each run's
+`exec_ms` (the warm runs exclude the model load) as `exec_ms_runs`.
+
 --starts N runs the full trajectory from N start latents in one daemon: start 0 is the captured
 `x_init`, start s >= 1 is `x_init * (1 + 2^-9 * N(0, 1))` with the noise drawn in float32 from
 numpy `default_rng(s)`, about one BF16 rounding step. Every start is scored against the same FP32
@@ -122,6 +125,7 @@ def main():
     p.add_argument("--budget-gib", type=float, default=64.0)
     p.add_argument("--endpoint", default=None, help="use a running daemon (tcp://host:port or unix://path)")
     p.add_argument("--attention-policy", default=None, help="optional diffusion_sample attention_policy preset")
+    p.add_argument("--repeat", type=int, default=0, help="send the captured request this many more times, timed")
     p.add_argument("--starts", type=int, default=1, help="run the trajectory from this many start latents")
     p.add_argument("--ping-only", action="store_true")
     a = p.parse_args()
@@ -172,6 +176,10 @@ def main():
         t0 = time.time()
         resp = client.diffusion_sample(a.ckpt or meta["dk_ckpt"], ref["x_init"], ref["pos_c_crossattn"], sigmas, **kw)
         wall_s = time.time() - t0
+        exec_ms_runs = []
+        for _ in range(a.repeat):
+            again = client.diffusion_sample(a.ckpt or meta["dk_ckpt"], ref["x_init"], ref["pos_c_crossattn"], sigmas, **kw)
+            exec_ms_runs.append(again.header["exec_ms"])
         start_outs = []
         for s in range(1, a.starts):
             x = ref["x_init"].astype(np.float32)
@@ -190,6 +198,7 @@ def main():
         "wall_s": wall_s,
         "ignored_reference_conds": ignored,
         "first_step_only": a.first_step,
+        "exec_ms_runs": exec_ms_runs,
         "final_latent_vs_ref": metrics(target, out),
     }
     if a.first_step:
@@ -209,6 +218,15 @@ def main():
                       os.path.join(run_dir, f"{tag}_start{s}_{stamp}.safetensors"))
         cos = [metrics(target, o)["cosine_sim"] for o in [out] + start_outs]
         result["starts_vs_ref"] = {"cosine_sim": cos, "mean": float(np.mean(cos)), "min": min(cos), "max": max(cos)}
+        # When the other run also ran these starts, its start s sits beside its start 0 as
+        # dk_start<s>_<stamp>.safetensors; score start by start against it.
+        head, name = os.path.split(a.compare_to or "")
+        paths = [os.path.join(head, name.replace(f"{tag}_", f"{tag}_start{s}_", 1)) for s in range(1, a.starts)]
+        if a.compare_to and all(os.path.exists(p) for p in paths):
+            others = [other] + [load_file(p)["final_latent_model"] for p in paths]
+            cos = [metrics(o2.reshape(out.shape), o)["cosine_sim"] for o2, o in zip(others, [out] + start_outs)]
+            result["starts_vs_compare_to"] = {"cosine_sim": cos, "mean": float(np.mean(cos)), "min": min(cos),
+                                              "max": max(cos)}
     with open(os.path.join(run_dir, f"{tag}_metrics_{stamp}.json"), "w") as f:
         json.dump(result, f, indent=2)
     print(json.dumps(result, indent=2))

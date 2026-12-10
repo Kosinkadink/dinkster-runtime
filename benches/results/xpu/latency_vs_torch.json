@@ -1,0 +1,123 @@
+{
+ "device": "Intel Arc B570 (Xe2 Battlemage, 10 GiB), Linux",
+ "dinkster_runtime_commit": "f39a278c4d147080317dc5d7b0423e47f147effb",
+ "comfyui_commit": "40a0d32dbfa7ff33b681854dd58e11591a93f401",
+ "torch": "2.15.0+xpu",
+ "budget_gib": 9.0,
+ "date_utc": "2026-12-10T12:59Z",
+ "method": "4-step Euler sampling of the same captured input (seed 42 start latent, conditioning and sigmas) after one untimed run on each side; ComfyUI on PyTorch XPU at its default dtypes and memory management, dinkster-runtime on Level Zero in BF16 under the stated VRAM budget. Times cover the sampler only.",
+ "command": "python benches/xpu/latency_vs_torch.py --work-dir <dir> --repeat 3 --torch-python <python> --claim 'tools/gpu-claim run --vendor intel --'",
+ "families": {
+  "sd15": {
+   "torch_dtype": "float16",
+   "size": [
+    512,
+    512
+   ],
+   "cfg": 7.0,
+   "torch_warm_ms": [
+    251.0,
+    251.0,
+    250.0
+   ],
+   "xpu_warm_ms": [
+    344.2,
+    343.6,
+    344.0
+   ],
+   "torch_median_ms": 251.0,
+   "xpu_median_ms": 344.0,
+   "xpu_over_torch": 1.371,
+   "xpu_vs_torch_final_latent_cosine": 0.99454
+  },
+  "sdxl": {
+   "torch_dtype": "float16",
+   "size": [
+    1024,
+    1024
+   ],
+   "cfg": 7.0,
+   "torch_warm_ms": [
+    1094.0,
+    1119.0,
+    1148.0
+   ],
+   "xpu_warm_ms": [
+    1783.7,
+    1784.1,
+    1783.9
+   ],
+   "torch_median_ms": 1119.0,
+   "xpu_median_ms": 1783.9,
+   "xpu_over_torch": 1.594,
+   "xpu_vs_torch_final_latent_cosine": 0.98936
+  },
+  "zimage": {
+   "torch_dtype": "bfloat16",
+   "size": [
+    512,
+    512
+   ],
+   "cfg": 1.0,
+   "torch_warm_ms": [
+    1930.0,
+    1937.0,
+    2582.0
+   ],
+   "xpu_warm_ms": [
+    2031.5,
+    2032.3,
+    2031.4
+   ],
+   "torch_median_ms": 1937.0,
+   "xpu_median_ms": 2031.5,
+   "xpu_over_torch": 1.049,
+   "xpu_vs_torch_final_latent_cosine": 0.99492
+  },
+  "flux": {
+   "torch_dtype": "bfloat16",
+   "size": [
+    512,
+    512
+   ],
+   "cfg": 1.0,
+   "torch_warm_ms": [
+    3465.0,
+    7068.0,
+    3477.0
+   ],
+   "xpu_warm_ms": [
+    4141.3,
+    4142.6,
+    4141.6
+   ],
+   "torch_median_ms": 3477.0,
+   "xpu_median_ms": 4141.6,
+   "xpu_over_torch": 1.191,
+   "xpu_vs_torch_final_latent_cosine": 0.96219
+  },
+  "wan": {
+   "torch_dtype": "float16",
+   "size": [
+    832,
+    480,
+    9
+   ],
+   "cfg": 5.0,
+   "torch_warm_ms": [
+    2772.0,
+    2788.0,
+    2824.0
+   ],
+   "xpu_warm_ms": [
+    3747.6,
+    3741.3,
+    3750.7
+   ],
+   "torch_median_ms": 2788.0,
+   "xpu_median_ms": 3747.6,
+   "xpu_over_torch": 1.344,
+   "xpu_vs_torch_final_latent_cosine": 0.99619
+  }
+ }
+}

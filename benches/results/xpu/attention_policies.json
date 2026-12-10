@@ -1,0 +1,250 @@
+{
+ "backend": "xpu",
+ "device": "Intel Arc B570 (Xe2 Battlemage, 16-wide subgroups, 10 GiB), LesserRipperPC, Linux, Level Zero",
+ "dinkster_runtime_commit": "f39a278",
+ "dinkster_cli_sha256": "c33a754523dc94bfc02f69a9daf4ddeceeaa7e1b52e9d7f9eef605b406b84abe",
+ "budget_gib": 9.0,
+ "date_utc": "2026-12-10",
+ "ruling": "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7588907549",
+ "cuda_floor_ruling": "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7589041753",
+ "cuda_single_evaluation_source": "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7589839984",
+ "cuda_starts8_mean_source": "https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7562361216",
+ "cuda_reference_device": "NVIDIA RTX PRO 6000 Blackwell 96 GB on RipperPC (GPU-73bdaf24), dinkster-runtime 1b3503e",
+ "method": "Each policy replays the shared ComfyUI captures through benches/xpu/e2e_replay.py --attention-policy <policy> and is scored against XPU's own exact-attention (auto_exact) run of the same build from the same input, as CUDA's numbers are scored against CUDA's exact run. Single evaluation: cosine of the model output (--first-step). 8 starts: cosine of each 4-step final latent from the captured start and 7 starts x_init * (1 + 2^-9 * N(0, 1)) (--starts 8). spark_top25 is SparkSparse with top-25% routing (topk_permille 250); spark_sparse routes with the adaptive threshold. Gate (user ruling 7588907549), single evaluation only: ck_int8 is a dense quantized mode, cosine >= 0.995 against ComfyUI FP32; sparse attention is cosine >= 0.985 against exact BF16 attention. Where CUDA itself misses the bound for a family and policy, XPU passes at or above CUDA's value minus 0.0005 (cuda_floor_cases lists each). Otherwise CUDA's numbers and the 8-start means are information.",
+ "command": "python benches/xpu/e2e_replay.py --ref-dir <refs>/<family> --ckpt <checkpoint> --budget-gib 9 --attention-policy <policy> {--first-step | --starts 8} --compare-to <xpu exact run>",
+ "all_pass": true,
+ "cuda_floor_cases": [
+  {
+   "family": "zimage",
+   "policy": "spark_top25",
+   "measure": "single evaluation vs exact attention",
+   "bound": 0.985,
+   "xpu": 0.97817,
+   "cuda": 0.97354,
+   "floor": 0.97304,
+   "pass": true
+  },
+  {
+   "family": "zimage",
+   "policy": "spark_sparse",
+   "measure": "single evaluation vs exact attention",
+   "bound": 0.985,
+   "xpu": 0.97771,
+   "cuda": 0.97535,
+   "floor": 0.97485,
+   "pass": true
+  }
+ ],
+ "families": {
+  "flux": {
+   "model": "Flux.1-dev FP8",
+   "policies": {
+    "ck_int8": {
+     "gate": "single_evaluation_vs_comfyui_fp32 >= 0.995 (dense quantized)",
+     "gate_min": 0.995,
+     "pass": true,
+     "single_evaluation": 0.99997,
+     "single_evaluation_vs_comfyui_fp32": 0.99988,
+     "single_evaluation_cuda": 0.99979,
+     "starts8_mean": 0.99972,
+     "starts8_min": 0.99952,
+     "starts8_max": 0.99984,
+     "starts8": [
+      0.99972,
+      0.99959,
+      0.9998,
+      0.99972,
+      0.99952,
+      0.99977,
+      0.99984,
+      0.99983
+     ],
+     "starts8_mean_cuda": 0.99856
+    },
+    "spark_top25": {
+     "gate": "single_evaluation (vs XPU exact attention) >= 0.985 (sparse attention)",
+     "gate_min": 0.985,
+     "pass": true,
+     "single_evaluation": 0.99558,
+     "single_evaluation_vs_comfyui_fp32": 0.99559,
+     "single_evaluation_cuda": 0.99573,
+     "starts8_mean": 0.94851,
+     "starts8_min": 0.94415,
+     "starts8_max": 0.95703,
+     "starts8": [
+      0.94415,
+      0.94585,
+      0.94446,
+      0.95055,
+      0.95145,
+      0.94998,
+      0.95703,
+      0.94459
+     ],
+     "starts8_mean_cuda": 0.95273
+    },
+    "spark_sparse": {
+     "gate": "single_evaluation (vs XPU exact attention) >= 0.985 (sparse attention)",
+     "gate_min": 0.985,
+     "pass": true,
+     "single_evaluation": 0.99432,
+     "single_evaluation_vs_comfyui_fp32": 0.99459,
+     "single_evaluation_cuda": 0.99475,
+     "starts8_mean": 0.95937,
+     "starts8_min": 0.93586,
+     "starts8_max": 0.98242,
+     "starts8": [
+      0.94531,
+      0.97415,
+      0.95291,
+      0.96656,
+      0.98242,
+      0.93586,
+      0.97431,
+      0.94344
+     ]
+    }
+   }
+  },
+  "wan": {
+   "model": "Wan 2.1 1.3B",
+   "policies": {
+    "ck_int8": {
+     "gate": "single_evaluation_vs_comfyui_fp32 >= 0.995 (dense quantized)",
+     "gate_min": 0.995,
+     "pass": true,
+     "single_evaluation": 0.9992,
+     "single_evaluation_vs_comfyui_fp32": 0.99839,
+     "single_evaluation_cuda": 0.99923,
+     "starts8_mean": 0.99575,
+     "starts8_min": 0.99562,
+     "starts8_max": 0.99596,
+     "starts8": [
+      0.99567,
+      0.99585,
+      0.99596,
+      0.99581,
+      0.9957,
+      0.99574,
+      0.99562,
+      0.99567
+     ],
+     "starts8_mean_cuda": 0.9962
+    },
+    "spark_top25": {
+     "gate": "single_evaluation (vs XPU exact attention) >= 0.985 (sparse attention)",
+     "gate_min": 0.985,
+     "pass": true,
+     "single_evaluation": 0.99392,
+     "single_evaluation_vs_comfyui_fp32": 0.99439,
+     "single_evaluation_cuda": 0.99386,
+     "starts8_mean": 0.9738,
+     "starts8_min": 0.96803,
+     "starts8_max": 0.97906,
+     "starts8": [
+      0.97425,
+      0.97542,
+      0.97468,
+      0.97041,
+      0.97906,
+      0.97192,
+      0.96803,
+      0.97659
+     ],
+     "starts8_mean_cuda": 0.97341
+    },
+    "spark_sparse": {
+     "gate": "single_evaluation (vs XPU exact attention) >= 0.985 (sparse attention)",
+     "gate_min": 0.985,
+     "pass": true,
+     "single_evaluation": 0.99377,
+     "single_evaluation_vs_comfyui_fp32": 0.9943,
+     "single_evaluation_cuda": 0.9934,
+     "starts8_mean": 0.97738,
+     "starts8_min": 0.97269,
+     "starts8_max": 0.98094,
+     "starts8": [
+      0.97726,
+      0.97269,
+      0.97743,
+      0.97994,
+      0.97552,
+      0.97535,
+      0.97991,
+      0.98094
+     ]
+    }
+   }
+  },
+  "zimage": {
+   "model": "Z-Image-Turbo",
+   "policies": {
+    "ck_int8": {
+     "gate": "single_evaluation_vs_comfyui_fp32 >= 0.995 (dense quantized)",
+     "gate_min": 0.995,
+     "pass": true,
+     "single_evaluation": 0.99683,
+     "single_evaluation_vs_comfyui_fp32": 0.99639,
+     "single_evaluation_cuda": 0.99639,
+     "starts8_mean": 0.94398,
+     "starts8_min": 0.93456,
+     "starts8_max": 0.95629,
+     "starts8": [
+      0.93628,
+      0.94923,
+      0.93456,
+      0.94006,
+      0.956,
+      0.95629,
+      0.93838,
+      0.94107
+     ],
+     "starts8_mean_cuda": 0.93839
+    },
+    "spark_top25": {
+     "gate": "single_evaluation (vs XPU exact attention) >= 0.985 (sparse attention)",
+     "gate_min": 0.985,
+     "pass": true,
+     "single_evaluation": 0.97817,
+     "single_evaluation_vs_comfyui_fp32": 0.97849,
+     "single_evaluation_cuda": 0.97354,
+     "starts8_mean": 0.85835,
+     "starts8_min": 0.84113,
+     "starts8_max": 0.86929,
+     "starts8": [
+      0.86626,
+      0.86558,
+      0.86929,
+      0.85855,
+      0.84669,
+      0.86826,
+      0.84113,
+      0.85103
+     ],
+     "starts8_mean_cuda": 0.85911
+    },
+    "spark_sparse": {
+     "gate": "single_evaluation (vs XPU exact attention) >= 0.985 (sparse attention)",
+     "gate_min": 0.985,
+     "pass": true,
+     "single_evaluation": 0.97771,
+     "single_evaluation_vs_comfyui_fp32": 0.97787,
+     "single_evaluation_cuda": 0.97535,
+     "starts8_mean": 0.86341,
+     "starts8_min": 0.84875,
+     "starts8_max": 0.88613,
+     "starts8": [
+      0.86202,
+      0.85443,
+      0.87819,
+      0.85167,
+      0.84875,
+      0.85871,
+      0.86743,
+      0.88613
+     ]
+    }
+   }
+  }
+ }
+}

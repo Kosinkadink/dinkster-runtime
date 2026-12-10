@@ -15,6 +15,8 @@ pub mod conv_layout;
 pub mod elementwise;
 pub mod norm_rope;
 pub mod quant;
+pub mod sage;
+pub mod sol;
 
 #[cfg(test)]
 mod testutil;
@@ -154,8 +156,10 @@ pub static XPU_KERNEL_DISPATCH: KernelDispatch = KernelDispatch {
     backend_name: "xpu",
     tiers: KernelTierSupport {
         tier1_functional_complete: true,
-        tier2_native_lowbit_matrix: false,
-        tier3_block_sparse_spark: false,
+        // W8A8 INT8 GEMM (gemm_nt_s8_s32_xmx) and CK INT8 attention (sage.cl) run on XMX DPAS.
+        tier2_native_lowbit_matrix: true,
+        // SolSparse and SparkSparse run the four-stage block-sparse pipeline in sol.cl.
+        tier3_block_sparse_spark: true,
     },
     set_attention_workspace: xpu_set_ws,
     flash_attn_bf16_strided: crate::flash_attn_bf16_strided_out_checked,

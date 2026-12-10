@@ -1,0 +1,159 @@
+{
+ "backend": "xpu",
+ "device": "Intel Arc B570 (Xe2, 10 GiB), LesserRipperPC, Linux, xe kernel driver",
+ "dinkster_runtime_commit": "f39a278c4d147080317dc5d7b0423e47f147effb",
+ "gate": "comfy-vibe-station#2332 acceptance gate 3 for discrete GPUs: stream a model over 1.3x the VRAM budget bit-identical to full residency; under external VRAM pressure no involuntary NonLocal spill, demotion, and elastic re-promotion",
+ "streaming_vs_resident": {
+  "model": "Wan 2.1 T2V 1.3B BF16 (wan2.1_t2v_1.3B_bf16.safetensors, 2838104528 bytes)",
+  "input": "shared ComfyUI capture, 4 Euler steps, cfg 5, 9 frames at 832x480 (benches/xpu/e2e_replay.py)",
+  "streamed_budget_gib": 2.0,
+  "model_over_budget": 1.322,
+  "resident_budget_gib": 9.0,
+  "allocated_vmm_bytes": {
+   "streamed": 1600880640,
+   "resident": 3503001600
+  },
+  "final_latent_max_abs_diff": 0.0,
+  "final_latent_bytes_equal": true,
+  "exec_ms_including_load": {
+   "streamed": 4221.1,
+   "resident": 4116.5
+  }
+ },
+ "external_pressure": {
+  "program": "benches/xpu/zero_spill (BlockStreamer of 16 x 256 MiB blocks, headroom 256 MiB) with vram_hog as the other process",
+  "stages": {
+   "after_demote": {
+    "allocated_bytes": 3893428224,
+    "budget_bytes": 4363128832,
+    "deficit_bytes": 0,
+    "drm_fdinfo": {
+     "drm-resident-gtt": 547790848,
+     "drm-resident-stolen": 0,
+     "drm-resident-system": 0,
+     "drm-resident-vram0": 4034244608,
+     "drm-total-cycles-bcs": 49205206388228,
+     "drm-total-cycles-ccs": 49205206388228,
+     "drm-total-cycles-rcs": 49205206388228,
+     "drm-total-cycles-vcs": 49205206388228,
+     "drm-total-cycles-vecs": 49205206388228,
+     "drm-total-gtt": 547790848,
+     "drm-total-stolen": 0,
+     "drm-total-system": 0,
+     "drm-total-vram0": 4034244608
+    },
+    "free_hw_bytes": 469700608,
+    "num_blocks": 16,
+    "num_resident": 12
+   },
+   "after_demote_check": {
+    "checked": 12,
+    "mismatched": 0
+   },
+   "after_repromote": {
+    "allocated_bytes": 4430299136,
+    "budget_bytes": 9663676416,
+    "deficit_bytes": 0,
+    "drm_fdinfo": {
+     "drm-resident-gtt": 547790848,
+     "drm-resident-stolen": 0,
+     "drm-resident-system": 0,
+     "drm-resident-vram0": 4571115520,
+     "drm-total-cycles-bcs": 49205247210270,
+     "drm-total-cycles-ccs": 49205247210270,
+     "drm-total-cycles-rcs": 49205247210270,
+     "drm-total-cycles-vcs": 49205247210270,
+     "drm-total-cycles-vecs": 49205247210270,
+     "drm-total-gtt": 547790848,
+     "drm-total-stolen": 0,
+     "drm-total-system": 0,
+     "drm-total-vram0": 4571115520
+    },
+    "free_hw_bytes": 5935296512,
+    "num_blocks": 16,
+    "num_resident": 16
+   },
+   "after_repromote_check": {
+    "checked": 16,
+    "mismatched": 0
+   },
+   "demote": {
+    "blocks_changed": 4,
+    "ms": 252.32872499999996
+   },
+   "external_process": {
+    "pid": 1547149,
+    "report": "ready held=5799882752 free=67047424"
+   },
+   "external_released": {
+    "exit": 0,
+    "report": "released free=6403883008"
+   },
+   "initial": {
+    "allocated_bytes": 4430299136,
+    "budget_bytes": 9663676416,
+    "deficit_bytes": 0,
+    "drm_fdinfo": {
+     "drm-resident-gtt": 541368320,
+     "drm-resident-stolen": 0,
+     "drm-resident-system": 0,
+     "drm-resident-vram0": 4566233088,
+     "drm-total-cycles-bcs": 49205150122836,
+     "drm-total-cycles-ccs": 49205150122836,
+     "drm-total-cycles-rcs": 49205150122836,
+     "drm-total-cycles-vcs": 49205150122836,
+     "drm-total-cycles-vecs": 49205150122836,
+     "drm-total-gtt": 541368320,
+     "drm-total-stolen": 0,
+     "drm-total-system": 0,
+     "drm-total-vram0": 4566233088
+    },
+    "free_hw_bytes": 5940178944,
+    "num_blocks": 16,
+    "num_resident": 16
+   },
+   "initial_check": {
+    "checked": 16,
+    "mismatched": 0
+   },
+   "repromote": {
+    "blocks_changed": 4,
+    "ms": 332.88728299999997
+   },
+   "under_pressure_before_govern": {
+    "allocated_bytes": 4430299136,
+    "budget_bytes": 4363128832,
+    "deficit_bytes": 67170304,
+    "drm_fdinfo": {
+     "drm-resident-gtt": 547790848,
+     "drm-resident-stolen": 0,
+     "drm-resident-system": 0,
+     "drm-resident-vram0": 4571115520,
+     "drm-total-cycles-bcs": 49205201533748,
+     "drm-total-cycles-ccs": 49205201533748,
+     "drm-total-cycles-rcs": 49205201533748,
+     "drm-total-cycles-vcs": 49205201533748,
+     "drm-total-cycles-vecs": 49205201533748,
+     "drm-total-gtt": 547790848,
+     "drm-total-stolen": 0,
+     "drm-total-system": 0,
+     "drm-total-vram0": 4571115520
+    },
+    "free_hw_bytes": 0,
+    "num_blocks": 16,
+    "num_resident": 16
+   }
+  },
+  "summary": {
+   "other_process": "ready held=5799882752 free=67047424",
+   "deficit_before_govern_bytes": 67170304,
+   "demoted_blocks": 4,
+   "demote_ms": 252.3,
+   "repromoted_blocks": 4,
+   "repromote_ms": 332.9,
+   "blocks_mismatched": 0,
+   "drm_resident_vram_equals_total_at_every_stage": true
+  }
+ },
+ "gate_test": "cargo test -p dinkster-hal --no-default-features --features xpu test_xpu_external_pressure_demotes_and_repromotes (in-process pressure: allocation and IPC export refusal, demotion to zero deficit, bit-identical re-promotion)"
+}
