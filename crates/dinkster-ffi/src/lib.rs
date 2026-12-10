@@ -69,7 +69,32 @@ pub struct DkBackendHandle {
     pub backend: Arc<CudaBackend>,
 }
 
+/// Serialises the uses of one engine handle. Every entry point that touches the engine holds
+/// it, and a memory request only takes it when it is free, so a request never parks an engine
+/// that is running and a forward that runs short of memory never parks itself.
+#[derive(Default)]
+pub struct EngineUse {
+    lock: std::sync::Mutex<()>,
+    idle_holder: std::sync::atomic::AtomicU64,
+}
+
+macro_rules! hold_engine {
+    ($h:expr) => {
+        if $h.is_null() {
+            None
+        } else {
+            Some(
+                (*std::ptr::addr_of!((*$h).in_use))
+                    .lock
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()),
+            )
+        }
+    };
+}
+
 pub struct DkH3EngineHandle {
+    pub in_use: EngineUse,
     pub backend: Arc<CudaBackend>,
     pub engine: MiniMaxH3Model,
 }
@@ -83,6 +108,7 @@ pub struct DkLlmEngineHandle {
 }
 
 pub struct DkUnetEngineHandle {
+    pub in_use: EngineUse,
     pub backend: Arc<CudaBackend>,
     pub engine: ConvUNetEngine,
     pub ext_in_ev: GpuEvent,
@@ -97,6 +123,7 @@ pub struct DkVaeEngineHandle {
 }
 
 pub struct DkFluxEngineHandle {
+    pub in_use: EngineUse,
     pub backend: Arc<CudaBackend>,
     pub engine: FluxEngine,
     pub ext_in_ev: GpuEvent,
@@ -104,6 +131,7 @@ pub struct DkFluxEngineHandle {
 }
 
 pub struct DkWanEngineHandle {
+    pub in_use: EngineUse,
     pub backend: Arc<CudaBackend>,
     pub engine: WanEngine,
     pub ext_in_ev: GpuEvent,
@@ -532,14 +560,6 @@ pub extern "C" fn dk_ledger_set_worker_idle(idle: i32) {
     dinkster_hal::ledger::set_worker_idle(idle != 0);
 }
 
-/// Marks the engine parks this thread makes from now on as answers to a memory request (1) or
-/// as ordinary stage switches (0). A park for a request frees device memory without first
-/// copying weights to host RAM when the engine can read them again from its checkpoint.
-#[no_mangle]
-pub extern "C" fn dk_set_park_for_reclaim(on: i32) {
-    dinkster_nn::set_park_for_reclaim(on != 0);
-}
-
 /// Page-locked host bytes that live processes hold; with `include_self` 0, other processes only.
 #[no_mangle]
 pub extern "C" fn dk_ledger_pinned_bytes(include_self: i32) -> u64 {
@@ -564,7 +584,6 @@ pub type DkExternalReclaimFn = unsafe extern "C" fn(
 ) -> usize;
 
 static EXTERNAL_RECLAIMER_ID: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
-static ENGINE_RECLAIMER_ID: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
 
 /// Installs the external runtime's reclaimer for this process, replacing any earlier one; a null
 /// `cb` removes it. `user_ctx` is passed back unchanged and must stay valid until then.
@@ -574,17 +593,6 @@ pub extern "C" fn dk_register_external_memory_reclaimer(
     user_ctx: *mut c_void,
 ) {
     install_reclaimer(&EXTERNAL_RECLAIMER_ID, true, cb, user_ctx);
-}
-
-/// Installs the reclaimer of whoever owns this process's Rust engine handles, which parks the
-/// engines that are not running a forward. Unlike the external runtime's reclaimer it also runs
-/// when that runtime asks through `dk_reclaim_for_external`. Same contract otherwise.
-#[no_mangle]
-pub extern "C" fn dk_register_engine_memory_reclaimer(
-    cb: Option<DkExternalReclaimFn>,
-    user_ctx: *mut c_void,
-) {
-    install_reclaimer(&ENGINE_RECLAIMER_ID, false, cb, user_ctx);
 }
 
 fn install_reclaimer(
@@ -793,13 +801,14 @@ pub unsafe extern "C" fn dk_h3_engine_create(
             extra_vmm_headroom_bytes,
         )?;
         Ok(DkH3EngineHandle {
+            in_use: EngineUse::default(),
             backend: Arc::clone(backend),
             engine,
         })
     })();
 
     match res {
-        Ok(h) => Box::into_raw(Box::new(h)),
+        Ok(h) => register_engine(Box::into_raw(Box::new(h))),
         Err(e) => {
             set_err(&e);
             std::ptr::null_mut()
@@ -809,13 +818,12 @@ pub unsafe extern "C" fn dk_h3_engine_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_h3_engine_destroy(h: *mut DkH3EngineHandle) {
-    if !h.is_null() {
-        drop(Box::from_raw(h));
-    }
+    destroy_engine(h);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_h3_engine_num_resident(h: *const DkH3EngineHandle) -> usize {
+    let _in_use = hold_engine!(h);
     if h.is_null() {
         return 0;
     }
@@ -828,6 +836,7 @@ pub unsafe extern "C" fn dk_h3_prehoist_sigmas(
     ts_ptr: *const f32,
     ts_len: usize,
 ) -> i32 {
+    let _in_use = hold_engine!(h);
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkH3EngineHandle");
@@ -854,6 +863,7 @@ pub unsafe extern "C" fn dk_h3_refine_text(
     text_len: usize,
     out_bf16_u8_ptr: *mut u8,
 ) -> i32 {
+    let _in_use = hold_engine!(h);
     let res = (|| -> Result<()> {
         if h.is_null() || qwen_f32_ptr.is_null() || out_bf16_u8_ptr.is_null() {
             bail!("Null pointer passed to dk_h3_refine_text");
@@ -943,6 +953,7 @@ pub unsafe extern "C" fn dk_h3_forward_velocity(
     out_vel_v_ptr: *mut f32,
     out_vel_a_ptr: *mut f32,
 ) -> i32 {
+    let _in_use = hold_engine!(h);
     let res = (|| -> Result<()> {
         if h.is_null()
             || refined_bf16_ptr.is_null()
@@ -1116,6 +1127,7 @@ pub unsafe extern "C" fn dk_h3_forward_velocity_device(
     out_dtype_code: i32,
     cuda_stream: *mut c_void,
 ) -> i32 {
+    let _in_use = hold_engine!(h);
     let res = (|| -> Result<()> {
         if h.is_null()
             || refined_bf16_ptr.is_null()
@@ -1619,6 +1631,7 @@ pub unsafe extern "C" fn dk_unet_engine_create(
         let ckpt = cstr_to_str(ckpt_path)?;
         let engine = ConvUNetEngine::load(&backend, ckpt)?;
         Ok(DkUnetEngineHandle {
+            in_use: EngineUse::default(),
             backend,
             engine,
             ext_in_ev: GpuEvent::new()?,
@@ -1626,7 +1639,7 @@ pub unsafe extern "C" fn dk_unet_engine_create(
         })
     })();
     match res {
-        Ok(h) => Box::into_raw(Box::new(h)),
+        Ok(h) => register_engine(Box::into_raw(Box::new(h))),
         Err(e) => {
             set_err(&e);
             std::ptr::null_mut()
@@ -1636,13 +1649,12 @@ pub unsafe extern "C" fn dk_unet_engine_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_unet_engine_destroy(h: *mut DkUnetEngineHandle) {
-    if !h.is_null() {
-        drop(Box::from_raw(h));
-    }
+    destroy_engine(h);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_unet_reset_step_state(h: *mut DkUnetEngineHandle) {
+    let _in_use = hold_engine!(h);
     if !h.is_null() {
         (*h).engine.reset_step_state();
     }
@@ -1650,6 +1662,7 @@ pub unsafe extern "C" fn dk_unet_reset_step_state(h: *mut DkUnetEngineHandle) {
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_unet_detach_animatediff(h: *mut DkUnetEngineHandle) {
+    let _in_use = hold_engine!(h);
     if !h.is_null() {
         (*h).engine.detach_animatediff();
     }
@@ -1670,6 +1683,7 @@ pub unsafe extern "C" fn dk_unet_attach_animatediff(
     fuse_str: *const c_char,
     closed_loop: i32,
 ) -> i32 {
+    let _in_use = hold_engine!(h);
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkUnetEngineHandle");
@@ -1746,6 +1760,7 @@ pub unsafe extern "C" fn dk_unet_forward_device(
     w_in: usize,
     cuda_stream: *mut c_void,
 ) -> i32 {
+    let _in_use = hold_engine!(h);
     let res = (|| -> Result<()> {
         if h.is_null()
             || x_dev_ptr.is_null()
@@ -1917,6 +1932,7 @@ pub unsafe extern "C" fn dk_flux_engine_create(
         let ckpt = cstr_to_str(ckpt_path)?;
         let engine = FluxEngine::load(&backend, ckpt)?;
         Ok(DkFluxEngineHandle {
+            in_use: EngineUse::default(),
             backend,
             engine,
             ext_in_ev: GpuEvent::new()?,
@@ -1924,7 +1940,7 @@ pub unsafe extern "C" fn dk_flux_engine_create(
         })
     })();
     match res {
-        Ok(h) => Box::into_raw(Box::new(h)),
+        Ok(h) => register_engine(Box::into_raw(Box::new(h))),
         Err(e) => {
             set_err(&e);
             std::ptr::null_mut()
@@ -1934,13 +1950,12 @@ pub unsafe extern "C" fn dk_flux_engine_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_flux_engine_destroy(h: *mut DkFluxEngineHandle) {
-    if !h.is_null() {
-        drop(Box::from_raw(h));
-    }
+    destroy_engine(h);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_flux_engine_num_resident(h: *const DkFluxEngineHandle) -> usize {
+    let _in_use = hold_engine!(h);
     if h.is_null() {
         return 0;
     }
@@ -1967,6 +1982,7 @@ pub unsafe extern "C" fn dk_flux_forward_device(
     w_orig: usize,
     cuda_stream: *mut c_void,
 ) -> i32 {
+    let _in_use = hold_engine!(h);
     let res = (|| -> Result<()> {
         if h.is_null()
             || x_dev_ptr.is_null()
@@ -2031,6 +2047,7 @@ pub unsafe extern "C" fn dk_wan_engine_create(
         let ckpt = cstr_to_str(ckpt_path)?;
         let engine = WanEngine::load(&backend, ckpt)?;
         Ok(DkWanEngineHandle {
+            in_use: EngineUse::default(),
             backend,
             engine,
             ext_in_ev: GpuEvent::new()?,
@@ -2038,7 +2055,7 @@ pub unsafe extern "C" fn dk_wan_engine_create(
         })
     })();
     match res {
-        Ok(h) => Box::into_raw(Box::new(h)),
+        Ok(h) => register_engine(Box::into_raw(Box::new(h))),
         Err(e) => {
             set_err(&e);
             std::ptr::null_mut()
@@ -2048,13 +2065,12 @@ pub unsafe extern "C" fn dk_wan_engine_create(
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_wan_engine_destroy(h: *mut DkWanEngineHandle) {
-    if !h.is_null() {
-        drop(Box::from_raw(h));
-    }
+    destroy_engine(h);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dk_wan_engine_num_resident(h: *const DkWanEngineHandle) -> usize {
+    let _in_use = hold_engine!(h);
     if h.is_null() {
         return 0;
     }
@@ -2083,6 +2099,7 @@ pub unsafe extern "C" fn dk_wan_forward_device(
     w_orig: usize,
     cuda_stream: *mut c_void,
 ) -> i32 {
+    let _in_use = hold_engine!(h);
     let res = (|| -> Result<()> {
         if h.is_null()
             || x_dev_ptr.is_null()
@@ -2132,6 +2149,92 @@ pub unsafe extern "C" fn dk_wan_forward_device(
 // Unified Zero-Recalc Scheduled Adapter Hooks, N-D Window Plans & Stage Parking
 // ============================================================================
 
+/// A handle whose idle engine gives device memory to whoever asks the ledger.
+trait EngineHandle: Sized + 'static {
+    unsafe fn in_use<'a>(h: *const Self) -> &'a EngineUse;
+    unsafe fn backend<'a>(h: *const Self) -> &'a Arc<CudaBackend>;
+    /// Called with the use lock held.
+    unsafe fn release_vram(h: *mut Self, need_bytes: usize) -> usize;
+    /// Called with the use lock held.
+    unsafe fn release_host_ram(h: *mut Self) -> usize;
+}
+
+macro_rules! impl_engine_handle {
+    ($handle_ty:ty) => {
+        impl EngineHandle for $handle_ty {
+            unsafe fn in_use<'a>(h: *const Self) -> &'a EngineUse {
+                &*std::ptr::addr_of!((*h).in_use)
+            }
+            unsafe fn backend<'a>(h: *const Self) -> &'a Arc<CudaBackend> {
+                &*std::ptr::addr_of!((*h).backend)
+            }
+            unsafe fn release_vram(h: *mut Self, need_bytes: usize) -> usize {
+                let held = (*h).engine.mapped_vmm_bytes();
+                dinkster_nn::orchestrator::release_stage_vram(
+                    &(*h).backend,
+                    &mut (*h).engine,
+                    held,
+                    need_bytes,
+                )
+                .unwrap_or(0)
+            }
+            unsafe fn release_host_ram(h: *mut Self) -> usize {
+                if (*h).engine.is_parked() {
+                    (*h).engine.evict_host_copy()
+                } else {
+                    0
+                }
+            }
+        }
+    };
+}
+impl_engine_handle!(DkH3EngineHandle);
+impl_engine_handle!(DkUnetEngineHandle);
+impl_engine_handle!(DkFluxEngineHandle);
+impl_engine_handle!(DkWanEngineHandle);
+
+unsafe fn register_engine<H: EngineHandle>(h: *mut H) -> *mut H {
+    use dinkster_nn::orchestrator::{register_idle_holder, IdleHolder};
+    let addr = h as usize;
+    let id = register_idle_holder(IdleHolder {
+        device: Box::new(move || unsafe {
+            let be = H::backend(addr as *const H);
+            dinkster_hal::ledger::device_index_for(be.kind(), be.device_ordinal())
+        }),
+        release_vram: Box::new(move |need| unsafe {
+            let h = addr as *mut H;
+            match H::in_use(h).lock.try_lock() {
+                Ok(_held) => H::release_vram(h, need),
+                Err(_) => 0,
+            }
+        }),
+        release_host_ram: Box::new(move || unsafe {
+            let h = addr as *mut H;
+            match H::in_use(h).lock.try_lock() {
+                Ok(_held) => H::release_host_ram(h),
+                Err(_) => 0,
+            }
+        }),
+    });
+    H::in_use(h)
+        .idle_holder
+        .store(id, std::sync::atomic::Ordering::Release);
+    h
+}
+
+unsafe fn destroy_engine<H: EngineHandle>(h: *mut H) {
+    if h.is_null() {
+        return;
+    }
+    let id = H::in_use(h)
+        .idle_holder
+        .load(std::sync::atomic::Ordering::Acquire);
+    dinkster_nn::orchestrator::unregister_idle_holder(id);
+    // A use still in progress finishes first.
+    drop(H::in_use(h).lock.lock());
+    drop(Box::from_raw(h));
+}
+
 macro_rules! impl_common_hooks_and_park_ffi {
     (
         $handle_ty:ty,
@@ -2144,8 +2247,7 @@ macro_rules! impl_common_hooks_and_park_ffi {
         $fn_is_parked:ident,
         $fn_park:ident,
         $fn_resume:ident,
-        $fn_evict:ident,
-        $fn_release:ident
+        $fn_evict:ident
     ) => {
         #[no_mangle]
         pub unsafe extern "C" fn $fn_attach(
@@ -2153,6 +2255,7 @@ macro_rules! impl_common_hooks_and_park_ffi {
             hooks_json: *const c_char,
             out_matched_sites: *mut usize,
         ) -> i32 {
+            let _in_use = hold_engine!(h);
             let res = (|| -> Result<()> {
                 if h.is_null() {
                     bail!("Null engine handle");
@@ -2175,6 +2278,7 @@ macro_rules! impl_common_hooks_and_park_ffi {
 
         #[no_mangle]
         pub unsafe extern "C" fn $fn_clear(h: *mut $handle_ty) {
+            let _in_use = hold_engine!(h);
             if !h.is_null() {
                 (*h).engine.clear_adapter_hooks();
             }
@@ -2182,6 +2286,7 @@ macro_rules! impl_common_hooks_and_park_ffi {
 
         #[no_mangle]
         pub unsafe extern "C" fn $fn_reset(h: *mut $handle_ty) {
+            let _in_use = hold_engine!(h);
             if !h.is_null() {
                 (*h).engine.reset_hook_schedules();
             }
@@ -2197,6 +2302,7 @@ macro_rules! impl_common_hooks_and_park_ffi {
             lane_mults_len: usize,
             out_bitmask: *mut u64,
         ) -> i32 {
+            let _in_use = hold_engine!(h);
             let res = (|| -> Result<()> {
                 if h.is_null() {
                     bail!("Null engine handle");
@@ -2233,6 +2339,7 @@ macro_rules! impl_common_hooks_and_park_ffi {
             lane_mults_len: usize,
             out_bitmask: *mut u64,
         ) -> i32 {
+            let _in_use = hold_engine!(h);
             let res = (|| -> Result<()> {
                 if h.is_null() {
                     bail!("Null engine handle");
@@ -2266,6 +2373,7 @@ macro_rules! impl_common_hooks_and_park_ffi {
 
         #[no_mangle]
         pub unsafe extern "C" fn $fn_mapped_bytes(h: *const $handle_ty) -> usize {
+            let _in_use = hold_engine!(h);
             if h.is_null() {
                 return 0;
             }
@@ -2274,6 +2382,7 @@ macro_rules! impl_common_hooks_and_park_ffi {
 
         #[no_mangle]
         pub unsafe extern "C" fn $fn_is_parked(h: *const $handle_ty) -> i32 {
+            let _in_use = hold_engine!(h);
             if h.is_null() {
                 return 0;
             }
@@ -2285,6 +2394,7 @@ macro_rules! impl_common_hooks_and_park_ffi {
             h: *mut $handle_ty,
             out_freed_bytes: *mut usize,
         ) -> i32 {
+            let _in_use = hold_engine!(h);
             let res = (|| -> Result<()> {
                 if h.is_null() {
                     bail!("Null engine handle");
@@ -2310,6 +2420,7 @@ macro_rules! impl_common_hooks_and_park_ffi {
             headroom_bytes: usize,
             out_mapped_bytes: *mut usize,
         ) -> i32 {
+            let _in_use = hold_engine!(h);
             let res = (|| -> Result<()> {
                 if h.is_null() {
                     bail!("Null engine handle");
@@ -2333,57 +2444,13 @@ macro_rules! impl_common_hooks_and_park_ffi {
         /// its checkpoint, and returns the bytes released (0 when there is nothing to release).
         #[no_mangle]
         pub unsafe extern "C" fn $fn_evict(h: *mut $handle_ty) -> usize {
+            let _in_use = hold_engine!(h);
             if h.is_null() {
                 return 0;
             }
             (*h).engine.evict_host_copy()
         }
-
-        /// Gives up `need_bytes` of device memory for another holder and writes the bytes given
-        /// up. An engine that streams its blocks keeps the rest on the device and stays usable
-        /// at a lower speed; it is parked when asked for all it holds or when it cannot shrink.
-        #[no_mangle]
-        pub unsafe extern "C" fn $fn_release(
-            h: *mut $handle_ty,
-            need_bytes: usize,
-            out_freed_bytes: *mut usize,
-        ) -> i32 {
-            let res = (|| -> Result<()> {
-                if h.is_null() {
-                    bail!("Null engine handle");
-                }
-                let held = (*h).engine.mapped_vmm_bytes();
-                let freed =
-                    release_engine_vram(&(*h).backend, &mut (*h).engine, held, need_bytes)?;
-                if !out_freed_bytes.is_null() {
-                    *out_freed_bytes = freed;
-                }
-                Ok(())
-            })();
-            match res {
-                Ok(()) => 0,
-                Err(e) => {
-                    set_err(&e);
-                    -1
-                }
-            }
-        }
     };
-}
-
-/// Releases part or all of an idle engine's device memory for a memory request. Giving up part
-/// needs a host copy of the weights to stream from, so only a request for everything the engine
-/// holds skips that copy and frees the memory at once.
-fn release_engine_vram(
-    backend: &Arc<CudaBackend>,
-    engine: &mut dyn ParkableStage,
-    held_bytes: usize,
-    need_bytes: usize,
-) -> Result<usize> {
-    dinkster_nn::set_park_for_reclaim(need_bytes >= held_bytes);
-    let freed = engine.release_vram(need_bytes, &|| backend.free_hardware_vram_bytes());
-    dinkster_nn::set_park_for_reclaim(false);
-    freed
 }
 
 macro_rules! impl_window_plan_ffi {
@@ -2393,6 +2460,7 @@ macro_rules! impl_window_plan_ffi {
             h: *mut $handle_ty,
             plan_json: *const c_char,
         ) -> i32 {
+            let _in_use = hold_engine!(h);
             let res = (|| -> Result<()> {
                 if h.is_null() {
                     bail!("Null engine handle");
@@ -2412,6 +2480,7 @@ macro_rules! impl_window_plan_ffi {
 
         #[no_mangle]
         pub unsafe extern "C" fn $fn_clear_plan(h: *mut $handle_ty) {
+            let _in_use = hold_engine!(h);
             if !h.is_null() {
                 (*h).engine.clear_window_plan();
             }
@@ -2430,8 +2499,7 @@ impl_common_hooks_and_park_ffi!(
     dk_h3_is_parked,
     dk_h3_park_to_host,
     dk_h3_resume_on_gpu,
-    dk_h3_evict_host_copy,
-    dk_h3_release_vram
+    dk_h3_evict_host_copy
 );
 
 impl_common_hooks_and_park_ffi!(
@@ -2445,8 +2513,7 @@ impl_common_hooks_and_park_ffi!(
     dk_unet_is_parked,
     dk_unet_park_to_host,
     dk_unet_resume_on_gpu,
-    dk_unet_evict_host_copy,
-    dk_unet_release_vram
+    dk_unet_evict_host_copy
 );
 impl_window_plan_ffi!(
     DkUnetEngineHandle,
@@ -2465,8 +2532,7 @@ impl_common_hooks_and_park_ffi!(
     dk_flux_is_parked,
     dk_flux_park_to_host,
     dk_flux_resume_on_gpu,
-    dk_flux_evict_host_copy,
-    dk_flux_release_vram
+    dk_flux_evict_host_copy
 );
 impl_window_plan_ffi!(
     DkFluxEngineHandle,
@@ -2485,8 +2551,7 @@ impl_common_hooks_and_park_ffi!(
     dk_wan_is_parked,
     dk_wan_park_to_host,
     dk_wan_resume_on_gpu,
-    dk_wan_evict_host_copy,
-    dk_wan_release_vram
+    dk_wan_evict_host_copy
 );
 impl_window_plan_ffi!(
     DkWanEngineHandle,
@@ -2905,6 +2970,7 @@ pub unsafe extern "C" fn dk_flux_set_pv_skip_eps(
     enable: i32,
     eps: f32,
 ) -> i32 {
+    let _in_use = hold_engine!(h);
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkFluxEngineHandle");
@@ -2928,6 +2994,7 @@ pub unsafe extern "C" fn dk_flux_read_pv_skip_stats(
     out_skipped: *mut u64,
     out_total: *mut u64,
 ) -> i32 {
+    let _in_use = hold_engine!(h);
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkFluxEngineHandle");
@@ -2956,6 +3023,7 @@ pub unsafe extern "C" fn dk_wan_set_pv_skip_eps(
     enable: i32,
     eps: f32,
 ) -> i32 {
+    let _in_use = hold_engine!(h);
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkWanEngineHandle");
@@ -2979,6 +3047,7 @@ pub unsafe extern "C" fn dk_wan_read_pv_skip_stats(
     out_skipped: *mut u64,
     out_total: *mut u64,
 ) -> i32 {
+    let _in_use = hold_engine!(h);
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkWanEngineHandle");

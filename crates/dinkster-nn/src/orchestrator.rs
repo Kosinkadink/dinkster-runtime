@@ -486,3 +486,88 @@ mod tests {
         assert!(err.is_err());
     }
 }
+
+// ============================================================================
+// Idle holders: device memory this process can give to whoever asks the ledger
+// ============================================================================
+
+/// One owner of parkable stages, as the process's memory reclaimer sees it. Each closure must
+/// return at once with 0 when the owner is in use, so a request never waits for a forward and
+/// a forward that runs short never parks the stage it is running.
+pub struct IdleHolder {
+    /// Ledger device index of the card the stages live on.
+    pub device: Box<dyn Fn() -> Option<usize> + Send + Sync>,
+    /// Gives up to the passed number of device bytes and returns the bytes given up.
+    pub release_vram: Box<dyn Fn(usize) -> usize + Send + Sync>,
+    /// Releases host RAM copies of parked stages and returns the bytes released.
+    pub release_host_ram: Box<dyn Fn() -> usize + Send + Sync>,
+}
+
+static IDLE_HOLDERS: std::sync::Mutex<Vec<(u64, IdleHolder)>> = std::sync::Mutex::new(Vec::new());
+static NEXT_IDLE_HOLDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static IDLE_RECLAIMER: std::sync::Once = std::sync::Once::new();
+
+/// Makes `holder` answer memory requests from this process and from the other processes on the
+/// ledger, and returns its handle for `unregister_idle_holder`.
+pub fn register_idle_holder(holder: IdleHolder) -> u64 {
+    IDLE_RECLAIMER.call_once(|| {
+        dinkster_hal::ledger::register_reclaimer(false, Arc::new(reclaim_from_idle_holders));
+    });
+    let id = NEXT_IDLE_HOLDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    IDLE_HOLDERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push((id, holder));
+    id
+}
+
+/// Returns once no request is running the holder's closures.
+pub fn unregister_idle_holder(id: u64) {
+    IDLE_HOLDERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|(i, _)| *i != id);
+}
+
+fn reclaim_from_idle_holders(req: &dinkster_hal::ledger::ReclaimRequest) -> u64 {
+    let holders = IDLE_HOLDERS.lock().unwrap_or_else(|p| p.into_inner());
+    let mut freed = 0u64;
+    for (dev, need) in req.need_vram_bytes.iter().enumerate() {
+        let mut left = *need as usize;
+        for (_, holder) in holders.iter() {
+            if left == 0 {
+                break;
+            }
+            if (holder.device)() == Some(dev) {
+                let got = (holder.release_vram)(left);
+                left = left.saturating_sub(got);
+                freed += got as u64;
+            }
+        }
+    }
+    let mut ram_left = req.need_ram_bytes as usize;
+    for (_, holder) in holders.iter() {
+        if ram_left == 0 {
+            break;
+        }
+        let got = (holder.release_host_ram)();
+        ram_left = ram_left.saturating_sub(got);
+        freed += got as u64;
+    }
+    freed
+}
+
+/// Releases part or all of an idle stage's device memory for a memory request. `held_bytes` is
+/// what the stage maps now. Giving up part needs a host copy of the weights to stream from, so
+/// only a request for everything the stage holds skips that copy and frees the memory at once.
+pub fn release_stage_vram(
+    backend: &CudaBackend,
+    stage: &mut dyn ParkableStage,
+    held_bytes: usize,
+    need_bytes: usize,
+) -> Result<usize> {
+    crate::set_park_for_reclaim(need_bytes >= held_bytes);
+    let freed = stage.release_vram(need_bytes, &|| backend.free_hardware_vram_bytes());
+    crate::set_park_for_reclaim(false);
+    freed
+}
