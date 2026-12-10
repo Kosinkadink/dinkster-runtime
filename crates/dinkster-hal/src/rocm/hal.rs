@@ -521,8 +521,11 @@ pub unsafe fn dk_cuda_init_device(device_ordinal: i32, budget_bytes: usize, out_
         }
     }
 
+    // The context's own VRAM is the device-wide growth across initialization. Allocations by other
+    // contexts or processes in that window also land in it, so the charge is capped at 512 MiB
+    // (a HIP context takes about 300 MiB) rather than failing the open on someone else's memory.
     let measured = match (used_before, c.sysfs.as_ref().and_then(|s| s.vram())) {
-        (Some(before), Some((_, after))) => after.saturating_sub(before),
+        (Some(before), Some((_, after))) => after.saturating_sub(before).min(512 << 20),
         _ => (64 << 20).min(budget / 8),
     };
     let cushion = (64 << 20).min(budget / 8);

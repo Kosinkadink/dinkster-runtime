@@ -1,0 +1,758 @@
+{
+ "backend": "rocm",
+ "device": "AMD Radeon RX 9070 XT (gfx1201, wave32, 16 GiB), LesserRipperPC, Linux",
+ "toolchain": "ROCm 10.2.0 (HIP 7.17) from the AMD stable wheel index, rustc 1.100.1",
+ "cuda_reference_device": "NVIDIA RTX PRO 6000 Blackwell 96 GB on RipperPC (dinkster-cli sha256 d7738ba0c394a4400a49b8c6a1d5ae8efed1487a1b9b2945f42018974255c521, built from 1b3503e)",
+ "dinkster_runtime_commit": "e7a22de0c5de796c4009f5e06ca50b6d5908bca1",
+ "comfyui_reference": "Comfy-Org/ComfyUI 40a0d32dbfa7ff33b681854dd58e11591a93f401 on CPU with the model, text encoders and VAE in FP32",
+ "method": "Each family's ComfyUI run is captured once (start latent, conditioning, sigmas and every step's denoised latent). benches/rocm/e2e_replay.py sends that exact input to dinkster-cli serve as one diffusion_sample request, so ROCm, CUDA and ComfyUI see identical inputs. first_step_model_output scores one model evaluation; four_step_final_latent scores the whole 4-step Euler trajectory. four_step_eight_starts repeats the 4-step run from the captured start latent and 7 starts x_init * (1 + 2^-9 * N(0, 1)) (numpy default_rng(seed 1..7), float32) on both backends and compares the means. per_step_model_output starts one evaluation from each FP32 reference state. ROCm repeats bit for bit; CUDA does not (cuda_repeat_s0 lists two CUDA runs of the identical s0 input), likely because hal.cu picks cuBLASLt algorithms by timing on each run. exec_ms is one cold request per backend, including model load.",
+ "single_op": {
+  "suite": "cargo test --release --manifest-path benches/rocm/Cargo.toml",
+  "reference": "FP32 CPU references",
+  "passed": 62,
+  "failed": 0,
+  "ignored": 0
+ },
+ "diffusion": {
+  "sd15": {
+   "model": "SD1.5 (v1-5-pruned-emaonly fp16 checkpoint, BF16 compute)",
+   "reference": {
+    "steps": 4,
+    "sampler": "euler",
+    "scheduler": "normal",
+    "cfg": 7.0,
+    "guidance": null,
+    "width": 512,
+    "height": 512,
+    "frames": null,
+    "seed": 42
+   },
+   "first_step_model_output": {
+    "rocm_vs_cuda": {
+     "cosine_sim": 0.9997098,
+     "sqnr_db": 32.3626373,
+     "max_abs_diff": 0.2031252,
+     "mean_abs_diff": 0.0127384,
+     "finite": true
+    },
+    "rocm_vs_comfyui_fp32": {
+     "cosine_sim": 0.9998576,
+     "sqnr_db": 35.4553444,
+     "max_abs_diff": 0.1100035,
+     "mean_abs_diff": 0.0119623,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9997888,
+     "sqnr_db": 33.7431671,
+     "max_abs_diff": 0.167542,
+     "mean_abs_diff": 0.0143163,
+     "finite": true
+    },
+    "gate_rocm_vs_cuda_cosine_min": 0.9995,
+    "pass": true
+   },
+   "four_step_final_latent": {
+    "rocm_vs_cuda": {
+     "cosine_sim": 0.9618933,
+     "sqnr_db": 11.1923953,
+     "max_abs_diff": 4.5732452,
+     "mean_abs_diff": 0.1123179,
+     "finite": true
+    },
+    "rocm_vs_comfyui_fp32": {
+     "cosine_sim": 0.9801156,
+     "sqnr_db": 14.0223603,
+     "max_abs_diff": 5.1807357,
+     "mean_abs_diff": 0.0766011,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9856826,
+     "sqnr_db": 15.4375568,
+     "max_abs_diff": 1.7652394,
+     "mean_abs_diff": 0.0788365,
+     "finite": true
+    }
+   },
+   "four_step_eight_starts_vs_comfyui_fp32": {
+    "rocm_per_start": [
+     0.9801156,
+     0.9808922,
+     0.9889878,
+     0.9807739,
+     0.9947959,
+     0.9790389,
+     0.9805037,
+     0.9830278
+    ],
+    "cuda_per_start": [
+     0.9857645,
+     0.9891406,
+     0.9888932,
+     0.9896696,
+     0.9900627,
+     0.9937295,
+     0.9900042,
+     0.9899326
+    ],
+    "rocm_mean": 0.983517,
+    "cuda_mean": 0.9896496,
+    "rocm_range": [
+     0.9790389,
+     0.9947959
+    ],
+    "cuda_range": [
+     0.9857645,
+     0.9937295
+    ],
+    "rocm_minus_cuda": -0.0061326,
+    "allowance": 0.005,
+    "within_allowance": false
+   },
+   "cuda_repeat_s0_four_step_vs_comfyui_fp32": {
+    "captured_run": 0.9856826,
+    "eight_start_run": 0.9857645
+   },
+   "exec_ms_4step_including_load": {
+    "rocm": 2341.2,
+    "cuda": 1119.8
+   },
+   "per_step_model_output_vs_comfyui_fp32": {
+    "rocm": [
+     0.9998602,
+     0.9998574,
+     0.9997922,
+     0.9958849
+    ],
+    "cuda": [
+     0.9997901,
+     0.999786,
+     0.9997323,
+     0.9954811
+    ]
+   }
+  },
+  "sdxl": {
+   "model": "SDXL base 1.0",
+   "reference": {
+    "steps": 4,
+    "sampler": "euler",
+    "scheduler": "normal",
+    "cfg": 7.0,
+    "guidance": null,
+    "width": 1024,
+    "height": 1024,
+    "frames": null,
+    "seed": 42
+   },
+   "first_step_model_output": {
+    "rocm_vs_cuda": {
+     "cosine_sim": 0.9998041,
+     "sqnr_db": 34.0698628,
+     "max_abs_diff": 0.21875,
+     "mean_abs_diff": 0.0091372,
+     "finite": true
+    },
+    "rocm_vs_comfyui_fp32": {
+     "cosine_sim": 0.9998588,
+     "sqnr_db": 35.486597,
+     "max_abs_diff": 0.1568342,
+     "mean_abs_diff": 0.0117103,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9998244,
+     "sqnr_db": 34.5382059,
+     "max_abs_diff": 0.1790415,
+     "mean_abs_diff": 0.0129563,
+     "finite": true
+    },
+    "gate_rocm_vs_cuda_cosine_min": 0.9995,
+    "pass": true
+   },
+   "four_step_final_latent": {
+    "rocm_vs_cuda": {
+     "cosine_sim": 0.9868239,
+     "sqnr_db": 15.8205009,
+     "max_abs_diff": 2.3995764,
+     "mean_abs_diff": 0.0609055,
+     "finite": true
+    },
+    "rocm_vs_comfyui_fp32": {
+     "cosine_sim": 0.9922454,
+     "sqnr_db": 18.1029018,
+     "max_abs_diff": 1.8544387,
+     "mean_abs_diff": 0.047408,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9884132,
+     "sqnr_db": 16.351411,
+     "max_abs_diff": 2.4016706,
+     "mean_abs_diff": 0.0550819,
+     "finite": true
+    }
+   },
+   "four_step_eight_starts_vs_comfyui_fp32": {
+    "rocm_per_start": [
+     0.9922454,
+     0.9936451,
+     0.9956611,
+     0.9937147,
+     0.9970652,
+     0.9966752,
+     0.9956074,
+     0.996375
+    ],
+    "cuda_per_start": [
+     0.994193,
+     0.9933228,
+     0.9952615,
+     0.993773,
+     0.9940673,
+     0.9957482,
+     0.9942713,
+     0.9956115
+    ],
+    "rocm_mean": 0.9951236,
+    "cuda_mean": 0.9945311,
+    "rocm_range": [
+     0.9922454,
+     0.9970652
+    ],
+    "cuda_range": [
+     0.9933228,
+     0.9957482
+    ],
+    "rocm_minus_cuda": 0.0005925,
+    "allowance": 0.005,
+    "within_allowance": true
+   },
+   "cuda_repeat_s0_four_step_vs_comfyui_fp32": {
+    "captured_run": 0.9884132,
+    "eight_start_run": 0.994193
+   },
+   "exec_ms_4step_including_load": {
+    "rocm": 7603.9,
+    "cuda": 2161.6
+   },
+   "per_step_model_output_vs_comfyui_fp32": {
+    "rocm": [
+     0.9998581,
+     0.9998549,
+     0.9998264,
+     0.9965476
+    ],
+    "cuda": [
+     0.9998243,
+     0.9998031,
+     0.9997786,
+     0.9961452
+    ]
+   }
+  },
+  "zimage": {
+   "model": "Z-Image Turbo BF16 (NextDiT)",
+   "reference": {
+    "steps": 4,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "cfg": 1.0,
+    "guidance": null,
+    "width": 512,
+    "height": 512,
+    "frames": null,
+    "seed": 42
+   },
+   "first_step_model_output": {
+    "rocm_vs_cuda": {
+     "cosine_sim": 0.9998399,
+     "sqnr_db": 34.9329778,
+     "max_abs_diff": 0.234375,
+     "mean_abs_diff": 0.0158479,
+     "finite": true
+    },
+    "rocm_vs_comfyui_fp32": {
+     "cosine_sim": 0.9998164,
+     "sqnr_db": 34.3502004,
+     "max_abs_diff": 0.2231964,
+     "mean_abs_diff": 0.0182752,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9998386,
+     "sqnr_db": 34.8964331,
+     "max_abs_diff": 0.2314121,
+     "mean_abs_diff": 0.0175244,
+     "finite": true
+    },
+    "gate_rocm_vs_cuda_cosine_min": 0.9995,
+    "pass": true
+   },
+   "four_step_final_latent": {
+    "rocm_vs_cuda": {
+     "cosine_sim": 0.9932404,
+     "sqnr_db": 18.6430988,
+     "max_abs_diff": 1.3618165,
+     "mean_abs_diff": 0.0550564,
+     "finite": true
+    },
+    "rocm_vs_comfyui_fp32": {
+     "cosine_sim": 0.9942321,
+     "sqnr_db": 19.3564555,
+     "max_abs_diff": 2.3465374,
+     "mean_abs_diff": 0.0482053,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9927817,
+     "sqnr_db": 18.4160981,
+     "max_abs_diff": 1.7614544,
+     "mean_abs_diff": 0.054212,
+     "finite": true
+    }
+   },
+   "four_step_eight_starts_vs_comfyui_fp32": {
+    "rocm_per_start": [
+     0.9942321,
+     0.9932777,
+     0.9817119,
+     0.9960768,
+     0.9922303,
+     0.9827517,
+     0.9879702,
+     0.9926984
+    ],
+    "cuda_per_start": [
+     0.9928965,
+     0.9955928,
+     0.9968522,
+     0.9952692,
+     0.9966492,
+     0.9959597,
+     0.9923685,
+     0.9963566
+    ],
+    "rocm_mean": 0.9901186,
+    "cuda_mean": 0.9952431,
+    "rocm_range": [
+     0.9817119,
+     0.9960768
+    ],
+    "cuda_range": [
+     0.9923685,
+     0.9968522
+    ],
+    "rocm_minus_cuda": -0.0051244,
+    "allowance": 0.005,
+    "within_allowance": false
+   },
+   "cuda_repeat_s0_four_step_vs_comfyui_fp32": {
+    "captured_run": 0.9927817,
+    "eight_start_run": 0.9928965
+   },
+   "exec_ms_4step_including_load": {
+    "rocm": 4413.9,
+    "cuda": 1528.3
+   },
+   "per_step_model_output_vs_comfyui_fp32": {
+    "rocm": [
+     0.9998164,
+     0.9996097,
+     0.9998745,
+     0.9999341
+    ],
+    "cuda": [
+     0.9998386,
+     0.9996484,
+     0.9998588,
+     0.9999121
+    ]
+   }
+  },
+  "flux": {
+   "model": "Flux.1 dev FP8 (E4M3FN weights, dequantized to BF16 on ROCm)",
+   "reference": {
+    "steps": 4,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "cfg": 1.0,
+    "guidance": 3.5,
+    "width": 512,
+    "height": 512,
+    "frames": null,
+    "seed": 42
+   },
+   "first_step_model_output": {
+    "rocm_vs_cuda": {
+     "cosine_sim": 0.9996048,
+     "sqnr_db": 31.0162161,
+     "max_abs_diff": 0.28125,
+     "mean_abs_diff": 0.0342179,
+     "finite": true
+    },
+    "rocm_vs_comfyui_fp32": {
+     "cosine_sim": 0.9998582,
+     "sqnr_db": 35.469196,
+     "max_abs_diff": 0.089221,
+     "mean_abs_diff": 0.0216994,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9995408,
+     "sqnr_db": 30.363502,
+     "max_abs_diff": 0.265583,
+     "mean_abs_diff": 0.0372855,
+     "finite": true
+    },
+    "gate_rocm_vs_cuda_cosine_min": 0.9995,
+    "pass": true
+   },
+   "four_step_final_latent": {
+    "rocm_vs_cuda": {
+     "cosine_sim": 0.9988903,
+     "sqnr_db": 26.2324597,
+     "max_abs_diff": 1.1760174,
+     "mean_abs_diff": 0.0368525,
+     "finite": true
+    },
+    "rocm_vs_comfyui_fp32": {
+     "cosine_sim": 0.9996621,
+     "sqnr_db": 31.5459217,
+     "max_abs_diff": 0.8152521,
+     "mean_abs_diff": 0.0195212,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9988209,
+     "sqnr_db": 25.8509093,
+     "max_abs_diff": 0.5733471,
+     "mean_abs_diff": 0.0409043,
+     "finite": true
+    }
+   },
+   "four_step_eight_starts_vs_comfyui_fp32": {
+    "rocm_per_start": [
+     0.9996621,
+     0.9996146,
+     0.9996602,
+     0.999597,
+     0.9996589,
+     0.9995142,
+     0.9996495,
+     0.9996457
+    ],
+    "cuda_per_start": [
+     0.9984226,
+     0.9983594,
+     0.9985421,
+     0.9987738,
+     0.9985118,
+     0.9986253,
+     0.9984809,
+     0.998655
+    ],
+    "rocm_mean": 0.9996253,
+    "cuda_mean": 0.9985464,
+    "rocm_range": [
+     0.9995142,
+     0.9996621
+    ],
+    "cuda_range": [
+     0.9983594,
+     0.9987738
+    ],
+    "rocm_minus_cuda": 0.0010789,
+    "allowance": 0.005,
+    "within_allowance": true
+   },
+   "cuda_repeat_s0_four_step_vs_comfyui_fp32": {
+    "captured_run": 0.9988209,
+    "eight_start_run": 0.9984226
+   },
+   "exec_ms_4step_including_load": {
+    "rocm": 5446.2,
+    "cuda": 1327.4
+   }
+  },
+  "wan": {
+   "model": "Wan 2.1 T2V 1.3B BF16 (Video-DiT)",
+   "reference": {
+    "steps": 4,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "cfg": 5.0,
+    "guidance": null,
+    "width": 832,
+    "height": 480,
+    "frames": 9,
+    "seed": 42
+   },
+   "first_step_model_output": {
+    "rocm_vs_cuda": {
+     "cosine_sim": 0.9995801,
+     "sqnr_db": 30.7506804,
+     "max_abs_diff": 0.4375,
+     "mean_abs_diff": 0.0275275,
+     "finite": true
+    },
+    "rocm_vs_comfyui_fp32": {
+     "cosine_sim": 0.9985166,
+     "sqnr_db": 25.2801183,
+     "max_abs_diff": 0.3948174,
+     "mean_abs_diff": 0.0547263,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9985169,
+     "sqnr_db": 25.275732,
+     "max_abs_diff": 0.4287007,
+     "mean_abs_diff": 0.0547312,
+     "finite": true
+    },
+    "gate_rocm_vs_cuda_cosine_min": 0.9995,
+    "pass": true
+   },
+   "four_step_final_latent": {
+    "rocm_vs_cuda": {
+     "cosine_sim": 0.9982371,
+     "sqnr_db": 24.5279407,
+     "max_abs_diff": 0.1976264,
+     "mean_abs_diff": 0.023629,
+     "finite": true
+    },
+    "rocm_vs_comfyui_fp32": {
+     "cosine_sim": 0.9963406,
+     "sqnr_db": 21.3560491,
+     "max_abs_diff": 0.2591397,
+     "mean_abs_diff": 0.0348502,
+     "finite": true
+    },
+    "cuda_vs_comfyui_fp32": {
+     "cosine_sim": 0.9962836,
+     "sqnr_db": 21.2882512,
+     "max_abs_diff": 0.3095173,
+     "mean_abs_diff": 0.0351206,
+     "finite": true
+    }
+   },
+   "four_step_eight_starts_vs_comfyui_fp32": {
+    "rocm_per_start": [
+     0.9963406,
+     0.9963428,
+     0.9963619,
+     0.996335,
+     0.9963422,
+     0.9963477,
+     0.9963235,
+     0.9963336
+    ],
+    "cuda_per_start": [
+     0.9962836,
+     0.996253,
+     0.9962715,
+     0.9962924,
+     0.9962733,
+     0.9963002,
+     0.9962664,
+     0.9962946
+    ],
+    "rocm_mean": 0.9963409,
+    "cuda_mean": 0.9962794,
+    "rocm_range": [
+     0.9963235,
+     0.9963619
+    ],
+    "cuda_range": [
+     0.996253,
+     0.9963002
+    ],
+    "rocm_minus_cuda": 6.16e-05,
+    "allowance": 0.005,
+    "within_allowance": true
+   },
+   "cuda_repeat_s0_four_step_vs_comfyui_fp32": {
+    "captured_run": 0.9962836,
+    "eight_start_run": 0.9962836
+   },
+   "exec_ms_4step_including_load": {
+    "rocm": 20945.6,
+    "cuda": 989.9
+   }
+  }
+ },
+ "llm": {
+  "qwen3_4b_q8_0_gguf": {
+   "source": "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q8_0.gguf",
+   "source_sha256": "8c2f07f26af9747e41988551106f149b03eb9b5cb6df636027b6bf6278473300",
+   "renamed_sha256": "6989dd1a208287c4d39360c33719b7f1022ca6976ebcc5114a02e8462dbb920a",
+   "renamed_with": "benches/metal/qwen3_gguf_hf_names.py (dinkster-runtime e77b0fb)",
+   "prompt": "Qwen3 chat template, thinking disabled: Explain in three sentences why the sky is blue.",
+   "prompt_ids": [
+    151644,
+    872,
+    198,
+    840,
+    20772,
+    304,
+    2326,
+    22870,
+    3170,
+    279,
+    12884,
+    374,
+    6303,
+    13,
+    151645,
+    198,
+    151644,
+    77091,
+    198,
+    151667,
+    271,
+    151668,
+    271
+   ],
+   "max_new_tokens": 64,
+   "greedy": true,
+   "rocm_generated_ids": [
+    785,
+    12884,
+    7952,
+    6303,
+    1576,
+    34615,
+    304,
+    279,
+    9237,
+    594,
+    16566,
+    44477,
+    23327,
+    92859,
+    315,
+    3100,
+    11,
+    1075,
+    6303,
+    11,
+    803,
+    29720,
+    1091,
+    5021,
+    92859,
+    11,
+    1741,
+    438,
+    2518,
+    13,
+    1096,
+    71816,
+    374,
+    2598,
+    13255,
+    62969,
+    71816,
+    13,
+    3197,
+    39020,
+    28833,
+    279,
+    16566,
+    11,
+    279,
+    6303,
+    3100,
+    374,
+    36967,
+    304,
+    678,
+    17961,
+    11,
+    3259,
+    279,
+    12884,
+    4994,
+    6303,
+    311,
+    36543,
+    389,
+    279,
+    4910,
+    13
+   ],
+   "cuda_generated_ids": [
+    785,
+    12884,
+    7952,
+    6303,
+    1576,
+    34615,
+    304,
+    279,
+    9237,
+    594,
+    16566,
+    44477,
+    23327,
+    92859,
+    315,
+    3100,
+    11,
+    1075,
+    6303,
+    11,
+    803,
+    29720,
+    1091,
+    5021,
+    92859,
+    11,
+    1741,
+    438,
+    2518,
+    13,
+    1096,
+    71816,
+    374,
+    2598,
+    13255,
+    62969,
+    71816,
+    13,
+    3197,
+    39020,
+    28833,
+    279,
+    16566,
+    11,
+    279,
+    6303,
+    3100,
+    374,
+    36967,
+    304,
+    678,
+    17961,
+    11,
+    3259,
+    279,
+    12884,
+    4994,
+    6303,
+    311,
+    36543,
+    389,
+    279,
+    4910,
+    13
+   ],
+   "cuda_device": "NVIDIA RTX 5070 Ti, CUDA 13.0.2, driver 595.112.07 (dinkster-runtime d11617e)",
+   "matching_tokens": 64,
+   "exact_match": true,
+   "rocm_decode_tok_per_s": 59.78,
+   "cuda_decode_tok_per_s": 62.53
+  }
+ }
+}
