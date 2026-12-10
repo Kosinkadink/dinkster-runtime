@@ -279,6 +279,49 @@ kernel void dk_gated_residual_adaln_bf16(device ushort* x [[buffer(0)]],
     }
 }
 
+// The same update 8 channels at a time when dim, every stride and every pointer are multiples
+// of 8 elements; the host keeps total / 8 below 2^32 so rows split in 32 bits.
+kernel void dk_gated_residual_adaln_bf16_v8(device ushort* x [[buffer(0)]],
+                                            device const ushort* branch [[buffer(1)]],
+                                            device const ushort* gate [[buffer(2)]],
+                                            device const ushort* base_gate [[buffer(3)]],
+                                            constant NormGatedAdalnParams& p [[buffer(4)]],
+                                            uint gid [[thread_position_in_grid]],
+                                            uint gsz [[threads_per_grid]]) {
+    const uint dv = uint(p.dim) >> 3;
+    const uint nv = uint(p.total >> 3);
+    for (uint i = gid; i < nv; i += gsz) {
+        const uint row = i / dv;
+        const uint c = (i - row * dv) * 8u;
+        const uint b = row / uint(p.s_count);
+        const uint s = row - b * uint(p.s_count);
+        const uint ms = p.mod_s <= 1 ? 0u : s % uint(p.mod_s);
+        const uint4 br = *(device const uint4*)(branch + long(b) * p.branch_b_stride + long(s) * p.branch_s_stride + c);
+        const uint4 gt = p.has_gate != 0
+                             ? *(device const uint4*)(gate + long(b) * p.gate_b_stride + long(ms) * p.gate_s_stride + c)
+                             : uint4(0);
+        const uint4 bg = p.has_base_gate != 0 ? *(device const uint4*)(base_gate + c) : uint4(0);
+        device uint4* xp = (device uint4*)(x + ulong(i) * 8u);
+        const uint4 xv = *xp;
+        uint4 o;
+        for (int j = 0; j < 4; ++j) {
+            uint packed = 0;
+            for (int h = 0; h < 2; ++h) {
+                const int sh = 16 * h;
+                float g = 1.0f;
+                if (p.has_gate != 0 || p.has_base_gate != 0) {
+                    g = (p.has_gate != 0 ? bf16_to_f(ushort(gt[j] >> sh)) : 0.0f) +
+                        (p.has_base_gate != 0 ? bf16_to_f(ushort(bg[j] >> sh)) : 0.0f);
+                }
+                const float v = fma(bf16_to_f(ushort(br[j] >> sh)), g, bf16_to_f(ushort(xv[j] >> sh)));
+                packed |= uint(f_to_bf16(v)) << sh;
+            }
+            o[j] = packed;
+        }
+        *xp = o;
+    }
+}
+
 struct NormRmsModParams {
     long scale_b_stride;
     int s_count;

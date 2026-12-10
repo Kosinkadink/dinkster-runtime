@@ -138,6 +138,11 @@ void dk_flux_mlp_act_strided_bf16(const void* src_bf16, int64_t src_row_stride, 
     }
     ActFluxMlpParams p = {src_row_stride, dst_row_stride, (uint64_t)total, mlp_hidden_dim, act_type};
     const void* ptrs[2] = {src_bf16, dst_bf16};
+    if ((mlp_hidden_dim | src_row_stride | dst_row_stride) % 8 == 0 &&
+        (((uintptr_t)src_bf16 | (uintptr_t)dst_bf16) & 15) == 0 && p.total / 8 <= UINT32_MAX) {
+        dk_k_linear("dk_flux_mlp_act_strided_bf16_v8", stream, ptrs, 2, &p, sizeof(p), p.total / 8);
+        return;
+    }
     dk_k_linear("dk_flux_mlp_act_strided_bf16", stream, ptrs, 2, &p, sizeof(p), p.total);
 }
 

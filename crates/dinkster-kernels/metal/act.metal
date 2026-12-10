@@ -454,6 +454,43 @@ kernel void dk_flux_mlp_act_strided_bf16(device const ushort* src [[buffer(0)]],
     }
 }
 
+// The same activation 8 columns at a time when hidden, both row strides and both pointers are
+// multiples of 8 elements; the host keeps total / 8 below 2^32 so rows split in 32 bits.
+kernel void dk_flux_mlp_act_strided_bf16_v8(device const ushort* src [[buffer(0)]],
+                                            device ushort* dst [[buffer(1)]],
+                                            constant ActFluxMlpParams& p [[buffer(2)]],
+                                            uint gid [[thread_position_in_grid]],
+                                            uint gsz [[threads_per_grid]]) {
+    const uint hv = uint(p.hidden) >> 3;
+    const uint nv = uint(p.total >> 3);
+    for (uint i = gid; i < nv; i += gsz) {
+        const uint r = i / hv;
+        const uint c = (i - r * hv) * 8u;
+        device const ushort* row = src + long(r) * p.src_row_stride + c;
+        const uint4 a = *(device const uint4*)row;
+        const uint4 g = p.act_type == 1 || p.act_type == 2 ? *(device const uint4*)(row + p.hidden) : uint4(0);
+        uint4 o;
+        for (int j = 0; j < 4; ++j) {
+            uint packed = 0;
+            for (int h = 0; h < 2; ++h) {
+                const float x1 = bf16_to_f(ushort(a[j] >> (16 * h)));
+                const float x2 = bf16_to_f(ushort(g[j] >> (16 * h)));
+                float y;
+                if (p.act_type == 1) {
+                    y = silu_f(x1) * x2;
+                } else if (p.act_type == 2) {
+                    y = silu_f(x2) * x1;
+                } else {
+                    y = gelu_tanh_f(x1);
+                }
+                packed |= uint(f_to_bf16(y)) << (16 * h);
+            }
+            o[j] = packed;
+        }
+        *(device uint4*)(dst + long(r) * p.dst_row_stride + c) = o;
+    }
+}
+
 struct ActMaskedTailParams {
     ulong total;
     int s_len;

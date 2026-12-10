@@ -275,9 +275,12 @@ fn gated_activations_swiglu_geglu_flux_mlp() {
         );
     }
 
-    // Flux MLP activation between row-strided buffers; the destination starts 3 elements into
-    // its allocation and everything outside the written columns keeps its sentinel.
-    let (rows, hidden, s_stride, d_stride, d_off) = (6usize, 21usize, 47usize, 29usize, 3usize);
+    // Flux MLP activation between row-strided buffers; the destination starts d_off elements into
+    // its allocation and everything outside the written columns keeps its sentinel. The second
+    // shape is 8-element aligned throughout and takes the vector kernel.
+    for &(rows, hidden, s_stride, d_stride, d_off) in
+        &[(6usize, 21usize, 47usize, 29usize, 3usize), (6, 24, 56, 32, 8)]
+    {
     let src = rng.vec_bf16(rows * s_stride, 4.0);
     let ds = gpu.u16s(&bf16s(&src));
     let d_len = d_off + rows * d_stride;
@@ -310,12 +313,13 @@ fn gated_activations_swiglu_geglu_flux_mlp() {
             }
         }
         assert_close(
-            &format!("flux_mlp_act_strided act {act}"),
+            &format!("flux_mlp_act_strided hidden {hidden} act {act}"),
             &dst.read_bf16(d_len),
             &want,
             1e-6,
             1e-2,
         );
+    }
     }
 }
 

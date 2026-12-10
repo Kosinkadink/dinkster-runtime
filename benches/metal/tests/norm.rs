@@ -318,7 +318,7 @@ fn layernorm_adaln_and_gated_residual_adaln_strided_modulation() {
     let Some(gpu) = Gpu::open() else { return };
     let mut rng = Rng::new(3);
     let (bc, sc, eps) = (2usize, 5usize, 1e-6f32);
-    for &(dim, mod_s) in &[(300usize, 3usize), (264, 1)] {
+    for &(dim, mod_s) in &[(300usize, 3usize), (264, 1), (264, 3)] {
         let rows = bc * sc;
         let ms_rows = mod_s.max(1);
         // Modulation tables [b, mod_s, dim] with padded rows and batches.
@@ -414,8 +414,11 @@ fn layernorm_adaln_and_gated_residual_adaln_strided_modulation() {
             );
         }
 
-        // Gated residual over a strided branch [b, s] and the same gate table layout.
-        let (br_s, br_b) = (dim + 5, sc * (dim + 5) + 9);
+        // Gated residual over a strided branch [b, s] and a strided gate table. Padding by 8
+        // with dim = 264 takes the 8-channel vector kernel; padding by 5 the scalar one.
+        for pad in [5usize, 8] {
+        let (br_s, br_b) = (dim + pad, sc * (dim + pad) + 2 * pad);
+        let (m_s, m_b) = (dim + pad, ms_rows * (dim + pad) + pad);
         let branch = rng.vec_bf16(bc * br_b, 2.0);
         let gate = rng.vec_bf16(bc * m_b, 1.0);
         let bgate = rng.vec_bf16(dim, 0.5);
@@ -456,12 +459,13 @@ fn layernorm_adaln_and_gated_residual_adaln_strided_modulation() {
                 }
             }
             assert_close(
-                &format!("gated_residual_adaln dim={dim} mod_s={mod_s} gate={has_g} base={has_bg}"),
+                &format!("gated_residual_adaln dim={dim} pad={pad} mod_s={mod_s} gate={has_g} base={has_bg}"),
                 &dxr.read_bf16(rows * dim),
                 &want,
                 1e-3,
                 1e-2,
             );
+        }
         }
     }
 }

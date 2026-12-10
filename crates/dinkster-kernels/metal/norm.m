@@ -171,6 +171,12 @@ void dk_gated_residual_adaln_bf16(void* x_bf16, const void* branch_bf16, int64_t
                                 (uint64_t)total, mod_s,           s_count,           dim,
                                 gate_bf16 != NULL, base_gate_bf16 != NULL};
     const void* ptrs[4] = {x_bf16, branch_bf16, gate_bf16, base_gate_bf16};
+    if ((dim | branch_b_stride | branch_s_stride | gate_b_stride | gate_s_stride) % 8 == 0 &&
+        (((uintptr_t)x_bf16 | (uintptr_t)branch_bf16 | (uintptr_t)gate_bf16 | (uintptr_t)base_gate_bf16) & 15) == 0 &&
+        p.total / 8 <= UINT32_MAX) {
+        dk_k_linear("dk_gated_residual_adaln_bf16_v8", stream, ptrs, 4, &p, sizeof(p), p.total / 8);
+        return;
+    }
     dk_k_linear("dk_gated_residual_adaln_bf16", stream, ptrs, 4, &p, sizeof(p), p.total);
 }
 
