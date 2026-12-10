@@ -1162,6 +1162,46 @@ impl Drop for GpuEvent {
     }
 }
 
+/// A device allocation of `bytes` that failed because the card had no room for it, after this
+/// process's idle holders and the other processes on the memory ledger were asked to make room.
+#[derive(Debug)]
+pub struct DeviceMemoryShort {
+    pub bytes: usize,
+    message: String,
+}
+
+impl std::fmt::Display for DeviceMemoryShort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DeviceMemoryShort {}
+
+impl CudaBackend {
+    /// Asks this process's idle holders, then the other processes on the memory ledger, to free
+    /// `bytes` of this card's memory, and returns how much freer the card is afterwards.
+    pub fn ask_for_device_memory(&self, bytes: usize) -> usize {
+        let mut req = ledger::ReclaimRequest::default();
+        if let Some(dev) = ledger::device_index_for(self.kind, self.device_ordinal()) {
+            req.need_vram_bytes[dev] = bytes as u64;
+        }
+        let free_before = self.free_hardware_vram_bytes();
+        let gained = || self.free_hardware_vram_bytes().saturating_sub(free_before);
+        let enough = || gained() >= bytes;
+        ledger::run_local_reclaimers(&req, true);
+        if !enough() {
+            // Other processes are asked only for what this one could not free itself.
+            let local = gained();
+            for need in req.need_vram_bytes.iter_mut() {
+                *need = need.saturating_sub(local as u64);
+            }
+            ledger::request_peer_reclaim(&req, ledger::PEER_RECLAIM_WAIT, enough);
+        }
+        gained()
+    }
+}
+
 /// Physical VMM allocation (`cuMemAddressReserve` + `cuMemCreate` + `cuMemMap`) that
 /// releases 100% of physical VRAM immediately on drop (zero caching-allocator retention).
 pub struct VmmAllocation {
@@ -1185,33 +1225,23 @@ impl VmmAllocation {
         };
         let mut rc = try_alloc();
         // -102 (the driver has no memory left) and -105 (refused to avoid spilling) mean the card
-        // is short, not this backend's budget: ask this process's idle holders, then the other
-        // processes on the memory ledger, to release some, and try once more.
-        if rc == -102 || rc == -105 {
-            let mut req = ledger::ReclaimRequest::default();
-            if let Some(dev) = ledger::device_index_for(backend.kind, backend.device_ordinal()) {
-                req.need_vram_bytes[dev] = bytes as u64;
-            }
-            let free_before = backend.free_hardware_vram_bytes();
-            let enough = || backend.free_hardware_vram_bytes() >= free_before.saturating_add(bytes);
-            ledger::run_local_reclaimers(&req, true);
-            if !enough() {
-                // Other processes are asked only for what this one could not free itself.
-                let gained = backend.free_hardware_vram_bytes().saturating_sub(free_before);
-                for need in req.need_vram_bytes.iter_mut() {
-                    *need = need.saturating_sub(gained as u64);
-                }
-                ledger::request_peer_reclaim(&req, ledger::PEER_RECLAIM_WAIT, enough);
-            }
+        // is short, not this backend's budget: ask for the memory and try once more.
+        let card_short = |rc: i32| rc == -102 || rc == -105;
+        if card_short(rc) {
+            backend.ask_for_device_memory(bytes);
             rc = try_alloc();
         }
         if rc != 0 || ptr.is_null() {
-            bail!(
+            let message = format!(
                 "VMM alloc of {:.2} MiB refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB)",
                 bytes as f64 / (1024.0 * 1024.0),
                 backend.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
                 backend.vram_budget_bytes() as f64 / (1024.0 * 1024.0),
             );
+            if card_short(rc) {
+                return Err(anyhow::Error::new(DeviceMemoryShort { bytes, message }));
+            }
+            bail!(message);
         }
         Ok(Self {
             backend: Arc::clone(backend),
