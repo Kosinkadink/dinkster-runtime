@@ -1,10 +1,10 @@
 {
  "device": "AMD Radeon RX 9070 XT (gfx1201, 16 GiB), Linux",
- "dinkster_runtime_commit": "322e74b29aba9c93a7a9d2549d5f12720feca004",
+ "dinkster_runtime_commit": "49cb81e0b10649e5b25b6d9148322fee34ce58f3",
  "comfyui_commit": "40a0d32dbfa7ff33b681854dd58e11591a93f401",
  "torch": "2.15.0+rocm10.2.0",
  "budget_gib": 14.0,
- "date_utc": "2026-12-10T18:34Z",
+ "date_utc": "2026-12-10T18:44Z",
  "method": "4-step Euler sampling of the same captured input (seed 42 start latent, conditioning and sigmas) after one untimed run on each side; ComfyUI on PyTorch ROCm at its default dtypes and memory management, dinkster-runtime on HIP in BF16 under the stated VRAM budget. Times cover the sampler only. Peak VRAM is the driver's used-VRAM counter sampled every 10 ms during the warm runs.",
  "command": "python benches/rocm/latency_vs_torch.py --work-dir <dir> --repeat 3 --torch-python <python> --claim 'tools/gpu-claim run --vendor amd --'",
  "families": {
@@ -17,16 +17,16 @@
    "cfg": 7.0,
    "torch_warm_ms": [
     170.0,
-    170.0,
-    169.0
+    171.0,
+    171.0
    ],
    "rocm_warm_ms": [
-    136.6,
-    136.8,
-    136.8
+    138.0,
+    137.6,
+    137.3
    ],
-   "torch_median_ms": 170.0,
-   "rocm_median_ms": 136.8,
+   "torch_median_ms": 171.0,
+   "rocm_median_ms": 137.6,
    "rocm_over_torch": 0.805,
    "torch_peak_vram_gib": 2.83,
    "rocm_peak_vram_gib": 2.45,
@@ -43,18 +43,18 @@
    ],
    "cfg": 7.0,
    "torch_warm_ms": [
-    865.0,
-    865.0,
-    869.0
+    873.0,
+    875.0,
+    876.0
    ],
    "rocm_warm_ms": [
-    708.6,
-    708.2,
-    707.8
+    716.9,
+    718.1,
+    719.2
    ],
-   "torch_median_ms": 865.0,
-   "rocm_median_ms": 708.2,
-   "rocm_over_torch": 0.819,
+   "torch_median_ms": 875.0,
+   "rocm_median_ms": 718.1,
+   "rocm_over_torch": 0.821,
    "torch_peak_vram_gib": 8.25,
    "rocm_peak_vram_gib": 5.83,
    "rocm_over_torch_peak_vram": 0.706,
@@ -70,17 +70,17 @@
    ],
    "cfg": 1.0,
    "torch_warm_ms": [
-    504.0,
-    504.0,
-    504.0
+    507.0,
+    508.0,
+    507.0
    ],
    "rocm_warm_ms": [
-    476.8,
-    477.2,
-    478.1
+    479.7,
+    480.2,
+    480.7
    ],
-   "torch_median_ms": 504.0,
-   "rocm_median_ms": 477.2,
+   "torch_median_ms": 507.0,
+   "rocm_median_ms": 480.2,
    "rocm_over_torch": 0.947,
    "torch_peak_vram_gib": 14.19,
    "rocm_peak_vram_gib": 12.36,
@@ -97,24 +97,24 @@
    ],
    "cfg": 1.0,
    "torch_warm_ms": [
-    1248.0,
-    1239.0,
-    1240.0
+    1259.0,
+    1251.0,
+    1252.0
    ],
    "rocm_warm_ms": [
-    873.5,
-    872.1,
-    872.9
+    896.8,
+    876.2,
+    875.6
    ],
-   "torch_median_ms": 1240.0,
-   "rocm_median_ms": 872.9,
-   "rocm_over_torch": 0.704,
-   "torch_peak_vram_gib": 15.59,
+   "torch_median_ms": 1252.0,
+   "rocm_median_ms": 876.2,
+   "rocm_over_torch": 0.7,
+   "torch_peak_vram_gib": 15.33,
    "rocm_peak_vram_gib": 12.36,
-   "rocm_over_torch_peak_vram": 0.793,
+   "rocm_over_torch_peak_vram": 0.806,
    "torch_allocator_peak_allocated_gib": 13.37,
    "torch_allocator_peak_reserved_gib": 14.89,
-   "rocm_vs_torch_final_latent_cosine": 0.96136
+   "rocm_vs_torch_final_latent_cosine": 0.96133
   },
   "wan": {
    "torch_dtype": "float16",
@@ -125,24 +125,24 @@
    ],
    "cfg": 5.0,
    "torch_warm_ms": [
-    1432.0,
-    1436.0,
-    1438.0
+    1443.0,
+    1442.0,
+    1442.0
    ],
    "rocm_warm_ms": [
-    1439.4,
-    1437.9,
-    1440.0
+    1403.9,
+    1400.2,
+    1402.9
    ],
-   "torch_median_ms": 1436.0,
-   "rocm_median_ms": 1439.4,
-   "rocm_over_torch": 1.002,
+   "torch_median_ms": 1442.0,
+   "rocm_median_ms": 1402.9,
+   "rocm_over_torch": 0.973,
    "torch_peak_vram_gib": 10.56,
    "rocm_peak_vram_gib": 3.81,
    "rocm_over_torch_peak_vram": 0.361,
    "torch_allocator_peak_allocated_gib": 9.45,
    "torch_allocator_peak_reserved_gib": 9.77,
-   "rocm_vs_torch_final_latent_cosine": 0.99619
+   "rocm_vs_torch_final_latent_cosine": 0.9962
   }
  }
 }
