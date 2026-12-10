@@ -217,8 +217,8 @@ fn flash_attn_bf16_and_f16_cover_head_dims_masks_strides_and_gqa() {
         // Several query blocks and key tiles at the smallest head dim.
         FlashCase {
             b: 1,
-            sq: 150,
-            skv: 133,
+            sq: 300,
+            skv: 283,
             hq: 4,
             hkv: 1,
             d: 32,

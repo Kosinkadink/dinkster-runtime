@@ -221,7 +221,7 @@ struct FaMma<_Float16> {
     }
 };
 
-constexpr int kWmmaWaves = 8;  // 16 queries per wave
+constexpr int kWmmaWaves = 16;              // 16 queries per wave
 constexpr int kWmmaRows = kWmmaWaves * 16;  // queries per block
 constexpr int kWmmaKeys = 64;               // keys per LDS tile
 constexpr int kWmmaPad = 8;                 // LDS row padding in elements
@@ -284,38 +284,67 @@ __global__ void __launch_bounds__(kWmmaWaves * 32) dk_attn_wmma_kernel(
     if (is_causal) kv_end = min(skv, q0 + kWmmaRows + shift);
     const E* kb = k + bi * k_sb + hk * k_sh;
     const E* vb = v + bi * v_sb + hk * v_sh;
-    for (int t0 = 0; t0 < kv_end; t0 += kWmmaKeys) {
-        // K rows as they are; V transposed into channel rows. Keys past the end and channels past
-        // head_dim are zero.
-        for (int idx = tid; idx < kWmmaKeys * (DP / 8); idx += kWmmaWaves * 32) {
+    constexpr int kThreads = kWmmaWaves * 32;
+    constexpr int kLoadsK = (kWmmaKeys * (DP / 8) + kThreads - 1) / kThreads;
+    constexpr int kLoadsV = (kWmmaKeys * (HO / 8) + kThreads - 1) / kThreads;
+    // This thread's share of a K and a V tile, loaded into registers; keys past the end and
+    // channels past head_dim are zero.
+    struct Tile {
+        uint4 k[kLoadsK];
+        uint4 v[kLoadsV];
+    };
+    auto load_tile = [&](int t0) {
+        Tile t;
+#pragma unroll
+        for (int i = 0; i < kLoadsK; ++i) {
+            const int idx = tid + i * kThreads;
             const int j = idx / (DP / 8);
             const int d = (idx % (DP / 8)) * 8;
-            uint4 kv4 = make_uint4(0u, 0u, 0u, 0u);
-            if (t0 + j < skv && d < head_dim) kv4 = *reinterpret_cast<const uint4*>(kb + (int64_t)(t0 + j) * k_ss + d);
-            *reinterpret_cast<uint4*>(&ks[j * kStrideK + d]) = kv4;
+            const bool ok = idx < kWmmaKeys * (DP / 8) && t0 + j < skv && d < head_dim;
+            t.k[i] = ok ? *reinterpret_cast<const uint4*>(kb + (int64_t)(t0 + j) * k_ss + d)
+                        : make_uint4(0u, 0u, 0u, 0u);
         }
-        // Stores V^T * scale as FP16 and returns this thread's largest |V|.
-        auto stage_v = [&](float scale) {
-            float vmax = 0.0f;
-            for (int idx = tid; idx < kWmmaKeys * (HO / 8); idx += kWmmaWaves * 32) {
-                const int j = idx % kWmmaKeys;
-                const int d = (idx / kWmmaKeys) * 8;
-                uint4 vv4 = make_uint4(0u, 0u, 0u, 0u);
-                if (t0 + j < skv && c0 + d < head_dim)
-                    vv4 = *reinterpret_cast<const uint4*>(vb + (int64_t)(t0 + j) * v_ss + c0 + d);
-                const Frag vv = __builtin_bit_cast(Frag, vv4);
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const float x = static_cast<float>(vv[i]);
-                    vmax = fmaxf(vmax, fabsf(x));
-                    vt[(d + i) * kStrideV + j] = static_cast<_Float16>(x * scale);
-                }
+        for (int i = 0; i < kLoadsV; ++i) {
+            const int idx = tid + i * kThreads;
+            const int j = idx % kWmmaKeys;
+            const int d = (idx / kWmmaKeys) * 8;
+            const bool ok = idx < kWmmaKeys * (HO / 8) && t0 + j < skv && c0 + d < head_dim;
+            t.v[i] = ok ? *reinterpret_cast<const uint4*>(vb + (int64_t)(t0 + j) * v_ss + c0 + d)
+                        : make_uint4(0u, 0u, 0u, 0u);
+        }
+        return t;
+    };
+    // Stores V^T * scale as FP16 and returns this thread's largest |V|.
+    auto store_v = [&](const uint4 (&r)[kLoadsV], float scale) {
+        float vmax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kLoadsV; ++i) {
+            const int idx = tid + i * kThreads;
+            const int j = idx % kWmmaKeys;
+            const int d = (idx / kWmmaKeys) * 8;
+            const Frag vv = __builtin_bit_cast(Frag, r[i]);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float x = static_cast<float>(vv[e]);
+                vmax = fmaxf(vmax, fabsf(x));
+                if (idx < kWmmaKeys * (HO / 8)) vt[(d + e) * kStrideV + j] = static_cast<_Float16>(x * scale);
             }
-            return vmax;
-        };
+        }
+        return vmax;
+    };
+    Tile cur = load_tile(0);
+    for (int t0 = 0; t0 < kv_end; t0 += kWmmaKeys) {
+        // K rows as they are; V transposed into channel rows.
+#pragma unroll
+        for (int i = 0; i < kLoadsK; ++i) {
+            const int idx = tid + i * kThreads;
+            if (idx < kWmmaKeys * (DP / 8))
+                *reinterpret_cast<uint4*>(&ks[(idx / (DP / 8)) * kStrideK + (idx % (DP / 8)) * 8]) = cur.k[i];
+        }
         float p_scale = 1.0f;
         if constexpr (std::is_same_v<E, __bf16>) {
-            const float vmax = stage_v(1.0f);
+            const float vmax = store_v(cur.v, 1.0f);
             if (__syncthreads_or(vmax > 65504.0f)) {
                 atomicMax(&vmax_bits, __float_as_uint(vmax));
                 __syncthreads();
@@ -323,14 +352,16 @@ __global__ void __launch_bounds__(kWmmaWaves * 32) dk_attn_wmma_kernel(
                 frexpf(__uint_as_float(vmax_bits) / 65504.0f, &e);
                 e = min(max(e, 1), 15);
                 p_scale = ldexpf(1.0f, e);
-                stage_v(1.0f / p_scale);
+                store_v(cur.v, 1.0f / p_scale);
                 __syncthreads();
                 if (tid == 0) vmax_bits = 0;
             }
         } else {
-            stage_v(1.0f);
+            store_v(cur.v, 1.0f);
             __syncthreads();
         }
+        // The next tile's loads are in flight while this tile is computed.
+        if (t0 + kWmmaKeys < kv_end) cur = load_tile(t0 + kWmmaKeys);
 
         // Masking is needed only on the last tile and on causal tiles some query of the block
         // cannot fully see.
