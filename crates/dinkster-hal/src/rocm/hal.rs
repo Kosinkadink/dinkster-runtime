@@ -15,9 +15,8 @@
 //!   reserve and, on Linux, the free GTT aperture.
 
 use super::hip::{self, HipApi, HipEvent, HipStream, HIP_SUCCESS};
-use super::{blaslt, host, wddm, Fp8Format, RocmDeviceInfo};
+use super::{blaslt, host, wddm, RocmDeviceInfo};
 use crate::RawCudaCtx;
-use std::cell::Cell;
 use std::ffi::{c_int, c_void};
 use std::sync::Mutex;
 
@@ -56,22 +55,19 @@ pub(crate) struct HipCtx {
 
 const STAGE_CHUNK_BYTES: usize = 32 << 20;
 
-/// Bit `d` is set while device `d` has unmapped VMM memory since its last GPU TLB flush.
+/// Per-device lock and pending-flush flag while device `d` has unmapped VMM memory since its
+/// last GPU TLB flush.
 ///
 /// Linux amdgpu before 566ed98e48be ("drm/amdgpu: fix TLB invalidation fence handling v4",
 /// Linux 7.4) skips the TLB flush after an unmap when VRAM is CPU-visible (Resizable BAR), so
 /// kernels reach a later mapping at a reused virtual address through the old pages
 /// (ROCm/TheRock#8744). Freeing a `hipMalloc` buffer makes KFD flush, so the first map after an
-/// unmap does that first. The lock spans each whole map and unmap, so no thread can map an
-/// address that another thread unmapped after the flush.
-static TLB_FLUSH_PENDING: Mutex<u64> = Mutex::new(0);
+/// unmap does that first. Each device slot has its own lock so multi-GPU threads never serialize
+/// VMM operations across distinct GPUs.
+static TLB_FLUSH_PENDING: [Mutex<bool>; 64] = [const { Mutex::new(false) }; 64];
 
-fn device_bit(dev: c_int) -> u64 {
-    1u64 << (dev as u32 % 64)
-}
-
-thread_local! {
-    static BOUND_DEVICE: Cell<c_int> = const { Cell::new(-1) };
+fn tlb_slot(dev: c_int) -> &'static Mutex<bool> {
+    &TLB_FLUSH_PENDING[(dev.max(0) as usize) % TLB_FLUSH_PENDING.len()]
 }
 
 fn api() -> Option<&'static HipApi> {
@@ -85,12 +81,14 @@ pub(crate) unsafe fn ctx_ref<'a>(p: *mut RawCudaCtx) -> Option<&'a HipCtx> {
 }
 
 fn bind(a: &HipApi, c: &HipCtx) {
-    BOUND_DEVICE.with(|cur| {
-        if cur.get() != c.info.device_ordinal {
-            unsafe { (a.set_device)(c.info.device_ordinal) };
-            cur.set(c.info.device_ordinal);
-        }
-    });
+    let mut cur: c_int = -1;
+    let ok = unsafe { (a.get_device)(&mut cur) } == HIP_SUCCESS;
+    if !ok {
+        clear_error(a);
+    }
+    if !ok || cur != c.info.device_ordinal {
+        unsafe { (a.set_device)(c.info.device_ordinal) };
+    }
 }
 
 fn clear_error(a: &HipApi) {
@@ -245,16 +243,17 @@ impl HipCtx {
             }
             return Ok((p, 0));
         }
-        let mut pending = TLB_FLUSH_PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        let bit = device_bit(self.info.device_ordinal);
-        if *pending & bit != 0 {
+        let mut pending = tlb_slot(self.info.device_ordinal)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *pending {
             let mut p = std::ptr::null_mut();
             if (a.malloc)(&mut p, 4 << 20) != HIP_SUCCESS || p.is_null() {
                 clear_error(a);
                 return Err(-101);
             }
             (a.free)(p);
-            *pending &= !bit;
+            *pending = false;
         }
         let mut va = std::ptr::null_mut();
         if (a.mem_address_reserve)(&mut va, aligned, self.granularity, std::ptr::null_mut(), 0) != HIP_SUCCESS {
@@ -283,7 +282,7 @@ impl HipCtx {
                 (a.mem_release)(handle);
                 (a.mem_address_free)(va, aligned);
                 if cfg!(target_os = "linux") {
-                    *pending |= bit;
+                    *pending = true;
                 }
                 return Err(-104);
             }
@@ -295,12 +294,14 @@ impl HipCtx {
         if handle == 0 {
             (a.free)(ptr);
         } else {
-            let mut pending = TLB_FLUSH_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = tlb_slot(self.info.device_ordinal)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             (a.mem_unmap)(ptr, mapped);
             (a.mem_release)(handle as *mut c_void);
             (a.mem_address_free)(ptr, mapped);
             if cfg!(target_os = "linux") {
-                *pending |= device_bit(self.info.device_ordinal);
+                *pending = true;
             }
         }
         clear_error(a);
@@ -414,7 +415,6 @@ pub unsafe fn dk_cuda_init_device(device_ordinal: i32, budget_bytes: usize, out_
         clear_error(a);
         return -5;
     }
-    BOUND_DEVICE.with(|cur| cur.set(device_ordinal));
 
     let mut budget = budget_bytes;
     let (mut wddm_mode, mut wddm_adapter, mut nonlocal_baseline) = (0, 0u32, 0usize);
@@ -522,10 +522,10 @@ pub unsafe fn dk_cuda_init_device(device_ordinal: i32, budget_bytes: usize, out_
     }
 
     let measured = match (used_before, c.sysfs.as_ref().and_then(|s| s.vram())) {
-        (Some(before), Some((_, after))) if after > before => after - before,
-        _ => 320 << 20,
+        (Some(before), Some((_, after))) => after.saturating_sub(before),
+        _ => (64 << 20).min(budget / 8),
     };
-    let cushion = if budget <= (24 << 30) { 224 << 20 } else { 64 << 20 };
+    let cushion = (64 << 20).min(budget / 8);
     {
         let mut st = c.lock();
         st.allocated = measured + cushion;
@@ -786,6 +786,9 @@ pub unsafe fn dk_host_alloc_mapped_portable(
         return -1;
     }
     let req = if bytes > 0 { bytes } else { 4096 };
+    if host::pinned_bytes().saturating_add(req) > host::pinned_quota_bytes(wddm::mode()) {
+        return -106;
+    }
     let mut hp = std::ptr::null_mut();
     if (a.host_malloc)(&mut hp, req, hip::HOST_MALLOC_PORTABLE | hip::HOST_MALLOC_MAPPED) != HIP_SUCCESS || hp.is_null()
     {
@@ -1081,7 +1084,13 @@ pub unsafe fn dk_host_alloc_pinned(bytes: usize, out_ptr: *mut *mut c_void) -> i
     let Some(a) = api() else {
         return crate::cpu_stubs::dk_host_alloc_pinned(bytes, out_ptr);
     };
+    if out_ptr.is_null() {
+        return -1;
+    }
     let req = bytes.max(64);
+    if host::pinned_bytes().saturating_add(req) > host::pinned_quota_bytes(wddm::mode()) {
+        return -106;
+    }
     if (a.host_malloc)(out_ptr, req, hip::HOST_MALLOC_PORTABLE) != HIP_SUCCESS || (*out_ptr).is_null() {
         clear_error(a);
         return -1;
@@ -1385,6 +1394,11 @@ pub unsafe fn dk_event_create(out_ev: *mut *mut c_void) -> i32 {
     if out_ev.is_null() {
         return -1;
     }
+    let mut cur: c_int = -1;
+    if (a.get_device)(&mut cur) != HIP_SUCCESS || cur < 0 {
+        clear_error(a);
+        let _ = (a.set_device)(0);
+    }
     status(a, (a.event_create_with_flags)(out_ev, hip::EVENT_DISABLE_TIMING))
 }
 
@@ -1472,15 +1486,12 @@ unsafe fn with_gemm(ctx: *mut RawCudaCtx, f: impl FnOnce(&HipCtx, &mut blaslt::G
     }
 }
 
-/// FP8 GEMM needs matrix cores that read OCP E4M3FN bytes as stored in checkpoints; gfx94x FNUZ
-/// devices take the dequantize-then-GEMM path instead.
-fn ocp_fp8(c: &HipCtx) -> bool {
-    super::arch_matrix_support(&c.info.gfx_arch).2 == Fp8Format::OcpE4M3Fn
-}
-
 pub unsafe fn dk_gemm_prewarm(ctx: *mut RawCudaCtx, m: i64, n: i64, k: i64, dtype_code: i32, has_bias: i32) -> i32 {
+    if dtype_code == 4 {
+        return -1;
+    }
     with_gemm(ctx, |c, g| {
-        if (dtype_code == 4 && !ocp_fp8(c)) || !g.prewarm(m, n, k, dtype_code, has_bias != 0, c.workspace_bytes) {
+        if !g.prewarm(m, n, k, dtype_code, has_bias != 0, c.workspace_bytes) {
             -1
         } else {
             0
@@ -1550,42 +1561,23 @@ pub unsafe fn dk_gemm_s8_s32(ctx: *mut RawCudaCtx, a: *const i8, b: *const i8, c
     })
 }
 
-/// `C_bf16[M, N] = (A_fp8[M, K] * scale_a) @ (B_fp8[N, K] * scale_b)^T` with per-tensor device
-/// scales, on devices whose matrix cores read OCP E4M3FN.
+/// Declines direct hipBLASLt FP8 GEMM (`-1`) so callers use exact `dk_fp8_dequant_tile` +
+/// `hipBLASLt` BF16 WMMA/MFMA instead of passing 4-byte scalar device scale pointers to a
+/// hipBLASLt descriptor whose default scale mode expects `[M]` / `[N]` vectors.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn dk_gemm_fp8_bf16(
-    ctx: *mut RawCudaCtx,
-    a: *const c_void,
-    b: *const c_void,
-    scale_a: *const f32,
-    scale_b: *const f32,
-    bias: *const c_void,
-    c_out: *mut c_void,
-    m: i64,
-    n: i64,
-    k: i64,
-    alpha: f32,
-    beta: f32,
+    _ctx: *mut RawCudaCtx,
+    _a: *const c_void,
+    _b: *const c_void,
+    _scale_a: *const f32,
+    _scale_b: *const f32,
+    _bias: *const c_void,
+    _c_out: *mut c_void,
+    _m: i64,
+    _n: i64,
+    _k: i64,
+    _alpha: f32,
+    _beta: f32,
 ) -> i32 {
-    with_gemm(ctx, |c, g| {
-        if !ocp_fp8(c) {
-            return -1;
-        }
-        g.matmul(
-            a,
-            b,
-            bias,
-            Some((scale_a, scale_b)),
-            c_out,
-            m,
-            n,
-            k,
-            4,
-            &alpha as *const f32 as *const c_void,
-            &beta as *const f32 as *const c_void,
-            c.workspace,
-            c.workspace_bytes,
-            c.compute_stream,
-        )
-    })
+    -1
 }

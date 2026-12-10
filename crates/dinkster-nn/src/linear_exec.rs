@@ -966,7 +966,12 @@ pub unsafe fn exec_linear(
                 .map(|o| base_u8.add(o) as *const c_void)
                 .unwrap_or(std::ptr::null());
 
-            if svd.is_none() && !*full_precision_mm && *w_scale_is_scalar && act_dtype == DType::BF16 {
+            if svd.is_none()
+                && !*full_precision_mm
+                && *w_scale_is_scalar
+                && act_dtype == DType::BF16
+                && dinkster_hal::DeviceBackend::capabilities(backend).supports_fp8_matrix
+            {
                 let ck_act = match input_act {
                     InputAct::None => 0,
                     InputAct::GeluTanh => 1,

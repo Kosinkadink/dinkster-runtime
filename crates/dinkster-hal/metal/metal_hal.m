@@ -1830,3 +1830,18 @@ int dk_metal_device_info(void* ctx, int* out_apple_family, int* out_unified_memo
         return 0;
     }
 }
+
+size_t dk_metal_max_buffer_length(void* ctx) {
+    if (ctx == NULL) {
+        return SIZE_MAX;
+    }
+    @autoreleasepool {
+        id<MTLDevice> dev = dk_ctx(ctx)->_device;
+        size_t lim = (size_t)dev.maxBufferLength;
+        size_t page = dk_page_bytes();
+        if (lim == 0) {
+            return SIZE_MAX;
+        }
+        return lim >= page ? (lim & ~(page - 1)) : lim;
+    }
+}

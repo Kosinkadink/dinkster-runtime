@@ -104,6 +104,7 @@ macro_rules! hip_api {
 hip_api! {
     init = "hipInit": fn(c_uint) -> HipError;
     get_device_count = "hipGetDeviceCount": fn(*mut c_int) -> HipError;
+    get_device = "hipGetDevice": fn(*mut c_int) -> HipError;
     set_device = "hipSetDevice": fn(c_int) -> HipError;
     device_get_attribute = "hipDeviceGetAttribute": fn(*mut c_int, c_int, c_int) -> HipError;
     get_device_properties = "hipGetDevicePropertiesR0600": fn(*mut c_void, c_int) -> HipError;

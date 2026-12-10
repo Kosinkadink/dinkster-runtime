@@ -163,6 +163,11 @@ unsafe impl Sync for PinnedHost {}
 impl PinnedHost {
     pub fn alloc(bytes: usize) -> Result<Self> {
         let len = bytes.max(1).div_ceil(PINNED_ALIGN) * PINNED_ALIGN;
+        let quota = pinned_host_quota_bytes();
+        let used = pinned_host_used_bytes();
+        if used.saturating_add(len) > quota {
+            bail!("pinned host allocation of {len} bytes exceeds pinned quota ({quota} bytes)");
+        }
         let layout = Layout::from_size_align(len, PINNED_ALIGN)?;
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         if ptr.is_null() {

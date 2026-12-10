@@ -153,6 +153,10 @@ impl ComputeBackend for RocmBackend {
     fn sync_all(&self) -> Result<()> {
         self.inner.sync_all()
     }
+
+    fn max_single_alloc_bytes(&self) -> usize {
+        self.inner.max_single_alloc_bytes()
+    }
 }
 
 impl DeviceBackend for RocmBackend {
@@ -165,7 +169,7 @@ impl DeviceBackend for RocmBackend {
     }
 
     fn capabilities(&self) -> BackendCapabilities {
-        let (bf16, int8, fp8, fp4) = arch_matrix_support(&self.info.gfx_arch);
+        let (bf16, int8, _fp8, fp4) = arch_matrix_support(&self.info.gfx_arch);
         BackendCapabilities {
             kind: BackendKind::Rocm,
             device_ordinal: self.inner.device_ordinal(),
@@ -176,7 +180,7 @@ impl DeviceBackend for RocmBackend {
             supports_cross_process_ipc: self.wddm_mode == 0,
             supports_bf16_matrix: bf16,
             supports_int8_matrix: int8,
-            supports_fp8_matrix: fp8 != Fp8Format::None,
+            supports_fp8_matrix: false,
             supports_fp4_matrix: fp4,
         }
     }

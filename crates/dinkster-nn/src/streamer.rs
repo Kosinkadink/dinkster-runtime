@@ -40,12 +40,23 @@ fn plan_arena_chunks(aligned_caps: &[usize], limit: usize) -> (Vec<usize>, Vec<(
     (chunks, locs)
 }
 
+fn arena_chunk_limit(backend: &Arc<CudaBackend>) -> usize {
+    let hw_limit = backend.max_single_alloc_bytes();
+    if backend.memory_telemetry().is_integrated {
+        // Bound unified-memory resident chunks to 2 GiB so incremental park/resume releases
+        // physical DRAM per chunk instead of holding a duplicate whole-model copy.
+        hw_limit.min(2 << 30)
+    } else {
+        hw_limit
+    }
+}
+
 /// Allocates the resident chunks for blocks of sizes `aligned_caps`.
 fn alloc_var_arena(
     backend: &Arc<CudaBackend>,
     aligned_caps: &[usize],
 ) -> Result<(Vec<VmmAllocation>, Vec<(usize, usize)>)> {
-    let (chunks, locs) = plan_arena_chunks(aligned_caps, backend.max_single_alloc_bytes());
+    let (chunks, locs) = plan_arena_chunks(aligned_caps, arena_chunk_limit(backend));
     let arenas = chunks
         .iter()
         .map(|&bytes| VmmAllocation::alloc(backend, bytes))
@@ -380,6 +391,130 @@ impl BlockStreamer {
                 skip_next_entry_govern: false,
             },
         ))
+    }
+
+    /// Allocates resident chunks for `count` uniform blocks of size `blk_aligned`, honoring the
+    /// backend's `max_single_alloc_bytes()` ceiling (`<= 4 GiB` on Vulkan / Arc XPU, `<= 2 GiB`
+    /// on unified-memory devices, single allocation on discrete CUDA/ROCm).
+    pub fn alloc_chunked_uniform_arena(
+        backend: &Arc<CudaBackend>,
+        count: usize,
+        blk_aligned: usize,
+    ) -> Result<(Vec<VmmAllocation>, Vec<(usize, usize)>)> {
+        let caps = vec![blk_aligned; count];
+        alloc_var_arena(backend, &caps)
+    }
+
+    /// Builds `BlockStreamer` from chunked resident `arenas` + `locs` (populated GPU-to-GPU) plus
+    /// `tail_blobs`.
+    pub fn from_var_arena_and_tail(
+        backend: &Arc<CudaBackend>,
+        mut arenas: Vec<VmmAllocation>,
+        mut locs: Vec<(usize, usize)>,
+        mut tail_blobs: Vec<Vec<u8>>,
+        max_block_raw_len: usize,
+        headroom_bytes: usize,
+    ) -> Result<Self> {
+        let arena_count = locs.len();
+        let num_blocks = arena_count + tail_blobs.len();
+        let gran = backend.vmm_granularity();
+        let align_vmm = |b: usize| ((b.max(256) + gran - 1) / gran) * gran;
+        let max_block_aligned = align_vmm(max_block_raw_len);
+
+        let dma_done = [GpuEvent::new()?, GpuEvent::new()?, GpuEvent::new()?];
+        let compute_done = [GpuEvent::new()?, GpuEvent::new()?, GpuEvent::new()?];
+
+        if tail_blobs.is_empty() {
+            return Ok(Self {
+                backend: Arc::clone(backend),
+                num_blocks,
+                num_resident: num_blocks,
+                resident_storage: ResidentStorage::VarArena { arenas, locs },
+                stream_slots: Vec::new(),
+                host_slots: None,
+                offloaded_pinned: None,
+                offloaded_blobs: Vec::new(),
+                parked_mirror: None,
+                dma_done,
+                compute_done,
+                graph_buckets: Vec::new(),
+                graph_tick: 0,
+                residency_epoch: 0,
+                skip_next_entry_govern: false,
+            });
+        }
+
+        let stream_slots = vec![
+            VmmAllocation::alloc(backend, max_block_aligned)?,
+            VmmAllocation::alloc(backend, max_block_aligned)?,
+        ];
+        let mut ping_pong = [
+            PinnedHostBuffer::alloc(max_block_raw_len)?,
+            PinnedHostBuffer::alloc(max_block_raw_len)?,
+        ];
+
+        let used_now = backend.allocated_vram_bytes();
+        let budget = backend.vram_budget_bytes();
+        let mut rem = budget.saturating_sub(used_now).saturating_sub(headroom_bytes);
+        let mut promote_caps = Vec::new();
+        for b in &tail_blobs {
+            let sz = align_vmm(b.len());
+            if sz <= rem {
+                rem -= sz;
+                promote_caps.push(sz);
+            } else {
+                break;
+            }
+        }
+        let promote_cnt = promote_caps.len();
+        if promote_cnt > 0 {
+            let base_chunk = arenas.len();
+            let (extra_arenas, extra_locs) = alloc_var_arena(backend, &promote_caps)?;
+            arenas.extend(extra_arenas);
+            let dma_stream = backend.dma_stream();
+            for (idx, blob) in tail_blobs.drain(0..promote_cnt).enumerate() {
+                let p = idx % 2;
+                if idx >= 2 {
+                    dma_done[p].synchronize()?;
+                }
+                par_copy_bytes(&mut ping_pong[p].as_mut_slice()[..blob.len()], &blob);
+                let (rel_c, off) = extra_locs[idx];
+                let chunk_idx = base_chunk + rel_c;
+                arenas[chunk_idx].copy_from_host_async(
+                    off,
+                    &ping_pong[p].as_slice()[..blob.len()],
+                    dma_stream,
+                )?;
+                dma_done[p].record(dma_stream)?;
+                locs.push((chunk_idx, off));
+            }
+            backend.sync_dma()?;
+        }
+
+        let num_resident = locs.len();
+        let (final_stream_slots, final_host_slots) = if tail_blobs.is_empty() {
+            (Vec::new(), None)
+        } else {
+            (stream_slots, Some(ping_pong))
+        };
+
+        Ok(Self {
+            backend: Arc::clone(backend),
+            num_blocks,
+            num_resident,
+            resident_storage: ResidentStorage::VarArena { arenas, locs },
+            stream_slots: final_stream_slots,
+            host_slots: final_host_slots,
+            offloaded_pinned: None,
+            offloaded_blobs: tail_blobs,
+            parked_mirror: None,
+            dma_done,
+            compute_done,
+            graph_buckets: Vec::new(),
+            graph_tick: 0,
+            residency_epoch: 0,
+            skip_next_entry_govern: false,
+        })
     }
 
     /// Builds `BlockStreamer` from a single contiguous `resident_arena` (populated GPU-to-GPU) plus `tail_blobs`.
@@ -783,36 +918,90 @@ impl BlockStreamer {
         self.offloaded_pinned = None;
         self.offloaded_blobs.clear();
         self.host_slots = None;
-        if !self.backend.memory_telemetry().is_integrated {
+        let is_uma = self.backend.memory_telemetry().is_integrated;
+        if !is_uma {
             let _ = pbuf.try_register_cuda();
+        } else {
+            self.stream_slots.clear();
         }
 
         let dma_stream = self.backend.dma_stream();
-        for i in 0..num_res {
-            let (dst_off, len) = all_spans[i];
-            match &self.resident_storage {
-                ResidentStorage::Blocks(v) => pbuf.copy_from_vmm(dst_off, len, &v[i], 0, dma_stream)?,
-                ResidentStorage::Arena {
-                    arena,
-                    arena_count,
-                    stride,
-                    extra,
-                } => {
-                    if i < *arena_count {
-                        pbuf.copy_from_vmm(dst_off, len, arena.as_ref().unwrap(), i * *stride, dma_stream)?;
-                    } else {
-                        pbuf.copy_from_vmm(dst_off, len, &extra[i - *arena_count], 0, dma_stream)?;
+        let old_storage = std::mem::replace(
+            &mut self.resident_storage,
+            ResidentStorage::Blocks(Vec::new()),
+        );
+        match old_storage {
+            ResidentStorage::Blocks(v) => {
+                for (i, mut blk) in v.into_iter().take(num_res).enumerate() {
+                    let (dst_off, len) = all_spans[i];
+                    pbuf.copy_from_vmm(dst_off, len, &blk, 0, dma_stream)?;
+                    if is_uma {
+                        self.backend.sync_dma()?;
+                        let _ = blk.unmap();
                     }
                 }
-                ResidentStorage::VarArena { arenas, locs } => {
+            }
+            ResidentStorage::Arena {
+                mut arena,
+                arena_count,
+                stride,
+                extra,
+            } => {
+                let in_arena = num_res.min(arena_count);
+                if in_arena > 0 {
+                    let ar = arena.as_ref().unwrap();
+                    for i in 0..in_arena {
+                        let (dst_off, len) = all_spans[i];
+                        pbuf.copy_from_vmm(dst_off, len, ar, i * stride, dma_stream)?;
+                    }
+                    if is_uma {
+                        self.backend.sync_dma()?;
+                        if let Some(mut ar) = arena.take() {
+                            let _ = ar.unmap();
+                        }
+                    }
+                }
+                for (ei, mut blk) in extra.into_iter().enumerate() {
+                    let i = arena_count + ei;
+                    if i >= num_res {
+                        break;
+                    }
+                    let (dst_off, len) = all_spans[i];
+                    pbuf.copy_from_vmm(dst_off, len, &blk, 0, dma_stream)?;
+                    if is_uma {
+                        self.backend.sync_dma()?;
+                        let _ = blk.unmap();
+                    }
+                }
+            }
+            ResidentStorage::VarArena { mut arenas, locs } => {
+                let mut cur_chunk: Option<usize> = None;
+                for i in 0..num_res {
+                    let (dst_off, len) = all_spans[i];
                     let (c, off) = locs[i];
+                    if is_uma {
+                        if let Some(prev_c) = cur_chunk {
+                            if prev_c != c {
+                                self.backend.sync_dma()?;
+                                let _ = arenas[prev_c].unmap();
+                            }
+                        }
+                        cur_chunk = Some(c);
+                    }
                     pbuf.copy_from_vmm(dst_off, len, &arenas[c], off, dma_stream)?;
+                }
+                if is_uma {
+                    if let Some(last_c) = cur_chunk {
+                        self.backend.sync_dma()?;
+                        let _ = arenas[last_c].unmap();
+                    }
                 }
             }
         }
-        self.backend.sync_dma()?;
+        if !is_uma {
+            self.backend.sync_dma()?;
+        }
 
-        self.resident_storage = ResidentStorage::Blocks(Vec::new());
         self.num_resident = 0;
         self.stream_slots.clear();
         self.host_slots = None;
@@ -883,17 +1072,37 @@ impl BlockStreamer {
             stream_slots.push(VmmAllocation::alloc(&self.backend, slot_aligned)?);
         }
 
-        let (arenas, locs) = alloc_var_arena(&self.backend, &aligned_caps[..new_res])?;
-
+        let is_uma = self.backend.memory_telemetry().is_integrated;
         let dma_stream = self.backend.dma_stream();
-        if !arenas.is_empty() {
-            for i in 0..new_res {
-                let (off_i, len_i) = all_spans[i];
-                let (c, off) = locs[i];
-                pbuf.copy_to_vmm(off_i, len_i, &arenas[c], off, dma_stream)?;
+        let (arenas, locs) = if is_uma && new_res > 0 {
+            let (chunks, locs) =
+                plan_arena_chunks(&aligned_caps[..new_res], arena_chunk_limit(&self.backend));
+            let mut arenas = Vec::with_capacity(chunks.len());
+            let mut blk_idx = 0usize;
+            for (c_idx, &chunk_bytes) in chunks.iter().enumerate() {
+                let ar = VmmAllocation::alloc(&self.backend, chunk_bytes)?;
+                while blk_idx < new_res && locs[blk_idx].0 == c_idx {
+                    let (off_i, len_i) = all_spans[blk_idx];
+                    let (_, dst_off) = locs[blk_idx];
+                    pbuf.copy_to_vmm(off_i, len_i, &ar, dst_off, dma_stream)?;
+                    blk_idx += 1;
+                }
+                self.backend.sync_dma()?;
+                arenas.push(ar);
             }
-            self.backend.sync_dma()?;
-        }
+            (arenas, locs)
+        } else {
+            let (arenas, locs) = alloc_var_arena(&self.backend, &aligned_caps[..new_res])?;
+            if !arenas.is_empty() {
+                for i in 0..new_res {
+                    let (off_i, len_i) = all_spans[i];
+                    let (c, off) = locs[i];
+                    pbuf.copy_to_vmm(off_i, len_i, &arenas[c], off, dma_stream)?;
+                }
+                self.backend.sync_dma()?;
+            }
+            (arenas, locs)
+        };
 
         let need_host_slots = new_res < self.num_blocks && !pbuf.is_registered();
         let max_tail_raw = if need_host_slots {
@@ -920,9 +1129,31 @@ impl BlockStreamer {
         } else {
             None
         };
-        if self.backend.memory_telemetry().is_integrated && new_res == self.num_blocks {
-            // On unified physical RAM (DGX Spark / RTX Spark), drop the host parked mirror once
-            // 100% of blocks are back in VMM so physical LPDDR5x never holds duplicate copies.
+        if is_uma {
+            if new_res < self.num_blocks {
+                // Keep only the unpromoted tail in host DRAM and drop the full parked mirror so
+                // unified physical DRAM never retains duplicate copies of resident blocks 0..new_res.
+                let mut tail_spans = Vec::with_capacity(self.num_blocks - new_res);
+                let mut tail_cap = 0usize;
+                for &(_, len_i) in &all_spans[new_res..] {
+                    tail_spans.push((tail_cap, len_i));
+                    tail_cap += (len_i + 255) & !255;
+                }
+                let mut tail_pbuf = PinnedHostBuffer::alloc_huge_unpinned(tail_cap.max(4096))?;
+                let src_base = pbuf.as_slice().as_ptr();
+                let dst_base = tail_pbuf.as_mut_ptr();
+                for (ti, &(src_off, len_i)) in all_spans[new_res..].iter().enumerate() {
+                    let (dst_off, _) = tail_spans[ti];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_base.add(src_off),
+                            dst_base.add(dst_off),
+                            len_i,
+                        );
+                    }
+                }
+                self.offloaded_pinned = Some((tail_pbuf, tail_spans));
+            }
             self.parked_mirror = None;
         }
         Ok(self.mapped_vmm_bytes())

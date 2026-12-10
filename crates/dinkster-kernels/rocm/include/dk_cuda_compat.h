@@ -156,7 +156,7 @@ __host__ __device__ __forceinline__ float dk_e5m2_to_f32(unsigned char b) {
 __host__ __device__ __forceinline__ unsigned char dk_f32_to_e5m2_satfinite(float f) {
     if (!(f == f)) return 0x7f;
     const float a = fminf(fabsf(f), 57344.0f);
-    _Float16 h = (_Float16)(f < 0.0f ? -a : a);
+    _Float16 h = (_Float16)(signbit(f) ? -a : a);
     uint16_t bits;
     memcpy(&bits, &h, 2);
     const uint16_t rem = bits & 0xffu;

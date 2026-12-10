@@ -2770,10 +2770,7 @@ mod rocm_ffi {
         fn dk_rocm_k_dk_fp8_gemv_fused_bf16(x_bf16: *const c_void, rms_w_bf16: *const c_void, rms_eps: f32, w_fp8: *const u8, w_scales: *const f32, w_scale_is_scalar: i32, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, act_mode: i32, stream: *mut c_void);
         fn dk_rocm_k_dk_w4a8_gemv_i8act_bf16(q_act_i8: *const i8, d_row_scale: *const f32, w_q4: *const u8, s_rel_e4m3: *const u8, s_channel: *const f32, codebook16: *const f32, bias_bf16: *const c_void, residual_bf16: *const c_void, out_bf16: *mut c_void, n: i32, k: i32, group_size: i32, stream: *mut c_void);
         fn dk_rocm_k_dk_w4a8_unpack_i8_tile(w_q4: *const u8, s_rel_e4m3: *const u8, codebook16: *const f32, out_i8_tile: *mut i8, row_offset: i64, row_count: i64, k: i64, group_size: i32, stream: *mut c_void);
-        fn dk_rocm_k_dk_w4a8_mma_gemm(a_i8: *const i8, row_scales: *const f32, b_q4: *const u8, s_rel_e4m3: *const u8, s_channel: *const f32, codebook16: *const f32, bias_f32: *const f32, residual: *const c_void, gate_or_scale: *const f32, seg_ids: *const i32, out: *mut c_void, dtype_code: i32, m: i64, n: i64, k: i64, group_size: i32, epilogue_mode: i32, stream: *mut c_void) -> bool;
         fn dk_rocm_k_dk_svd_residual_m1_bf16(x_act_bf16: *const c_void, down_bf16: *const c_void, up_bf16: *const c_void, mid_f32_scratch: *mut f32, y_inout_bf16: *mut c_void, n: i32, k: i32, r: i32, stream: *mut c_void);
-        fn dk_rocm_k_dk_fp8_pvskip_attn_bf16(q: *const c_void, q_stride_b: i64, q_stride_s: i64, q_stride_h: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, k_stride_h: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, v_stride_h: i64, out: *mut c_void, o_stride_b: i64, o_stride_s: i64, o_stride_h: i64, k_fp8_scratch: *mut c_void, k_fp8_scratch_bytes: usize, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, pv_skip_eps: f32, skipped_tiles_out: *mut u64, total_tiles_out: *mut u64, stream: *mut c_void) -> bool;
-        fn dk_rocm_k_dk_nvfp4_w4a16_mma_gemm(a: *const c_void, b_fp4: *const u8, sfb: *const u8, w_scale2: *const f32, bias_f32: *const f32, out: *mut c_void, dtype_code: i32, m: i64, n: i64, k: i64, stream: *mut c_void) -> bool;
         fn dk_rocm_k_dk_quantize_f32_to_nvfp4_hi_first(w_f32: *const f32, per_tensor_scale: f32, q_hi_first_out: *mut u8, scale_unsw_out: *mut u8, n: i64, k: i64, stream: *mut c_void);
         fn dk_rocm_k_dk_quantize_f32_to_w4a8_convrot256(w_f32: *const f32, codebook16: *const f32, q_w4_out: *mut u8, s_rel_e4m3_out: *mut u8, s_channel_out: *mut f32, w_rot_scratch: *mut f32, n: i64, k: i64, stream: *mut c_void);
         fn dk_rocm_k_dk_pdd_head_combine_f32(raw_pdd: *const f32, out_f32: *mut f32, rows: i64, pdd_steps: i32, patch_dim: i32, host_weights8: *const f32, stream: *mut c_void);
@@ -2794,8 +2791,6 @@ mod rocm_ffi {
         fn dk_rocm_k_dk_masked_biased_sdpa_bf16(q_bf16: *const c_void, q_s_stride: i64, k_bf16: *const c_void, k_s_stride: i64, v_bf16: *const c_void, v_s_stride: i64, bias_f32: *const f32, bias_heads: i32, valid_lens_dev: *const i32, out_bf16: *mut c_void, b_count: i32, s_len: i32, heads: i32, head_dim: i32, sm_scale: f32, is_causal: i32, stream: *mut c_void);
         fn dk_rocm_k_dk_t5_rel_pos_bias_f32(rel_table_f32: *const f32, out_bias_f32: *mut f32, s_len: i32, heads: i32, num_buckets: i32, max_distance: i32, stream: *mut c_void);
         fn dk_rocm_k_dk_zero_masked_tail_bf16(x_bf16: *mut c_void, valid_lens_dev: *const i32, b_count: i32, s_len: i32, dim: i32, stream: *mut c_void);
-        fn dk_rocm_k_dk_implicit_gemm_conv3d_causal_bf16(x_bf16: *const c_void, b_count: i32, t_x: i32, cache_bf16: *const c_void, t_cache: i32, t_pad_zeros: i32, w_bf16: *const c_void, bias_f32: *const f32, resid_bf16: *const c_void, resid_scale: f32, out_bf16: *mut c_void, h_in: i32, w_in: i32, c_in: i32, c_out: i32, t_out: i32, h_out: i32, w_out: i32, kt: i32, kh: i32, kw: i32, st: i32, sh: i32, sw: i32, pad_h_top: i32, pad_w_left: i32, stream: *mut c_void) -> bool;
-        fn dk_rocm_k_dk_implicit_gemm_conv2d_nhwc_bf16(x_bf16: *const c_void, w_bf16: *const c_void, bias_f32: *const f32, resid_bf16: *const c_void, resid_scale: f32, out_bf16: *mut c_void, n: i32, h_in: i32, w_in: i32, c_in: i32, c_out: i32, h_out: i32, w_out: i32, kh: i32, kw: i32, stride_h: i32, stride_w: i32, pad_top: i32, pad_left: i32, stream: *mut c_void) -> bool;
         fn dk_rocm_k_dk_fused_qk_rms_rope_2x2_inplace_bf16(qkv_bf16: *mut c_void, qkv_b_stride: i64, qkv_s_stride: i64, k_elem_offset: i32, k_compact_out_bf16: *mut c_void, q_rms_w_bf16: *const c_void, k_rms_w_bf16: *const c_void, freqs_2x2: *const f32, freqs_b: i32, rot_pairs: i32, b_count: i32, s_count: i32, n_q_heads: i32, n_kv_heads: i32, head_dim: i32, eps: f32, stream: *mut c_void);
         fn dk_rocm_k_dk_rms_tanh_resid_rms_modulate_bf16(x_bf16: *mut c_void, branch_bf16: *const c_void, res_rms_w_bf16: *const c_void, gate_bf16: *const c_void, gate_b_stride: i64, mod_rms_w_bf16: *const c_void, scale_bf16: *const c_void, scale_b_stride: i64, mod_out_bf16: *mut c_void, b_count: i32, s_count: i32, dim: i32, eps: f32, stream: *mut c_void);
         fn dk_rocm_k_dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16(txt_qkv_bf16: *const c_void, txt_b_stride: i64, txt_s_stride: i64, txt_q_w_bf16: *const c_void, txt_k_w_bf16: *const c_void, pe_txt: *const f32, img_qkv_bf16: *const c_void, img_b_stride: i64, img_s_stride: i64, img_q_w_bf16: *const c_void, img_k_w_bf16: *const c_void, pe_img: *const f32, freqs_b: i32, rot_pairs: i32, joint_q_bf16: *mut c_void, joint_k_bf16: *mut c_void, joint_v_bf16: *mut c_void, joint_b_stride: i64, b_count: i32, s_txt: i32, s_img: i32, num_heads: i32, head_dim: i32, eps: f32, stream: *mut c_void);
@@ -3148,16 +3143,7 @@ mod rocm_ffi {
     unsafe fn w_dk_w4a8_unpack_i8_tile(w_q4: *const u8, s_rel_e4m3: *const u8, codebook16: *const f32, out_i8_tile: *mut i8, row_offset: i64, row_count: i64, k: i64, group_size: i32, stream: *mut c_void) { dk_rocm_k_dk_w4a8_unpack_i8_tile(w_q4, s_rel_e4m3, codebook16, out_i8_tile, row_offset, row_count, k, group_size, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    unsafe fn w_dk_w4a8_mma_gemm(a_i8: *const i8, row_scales: *const f32, b_q4: *const u8, s_rel_e4m3: *const u8, s_channel: *const f32, codebook16: *const f32, bias_f32: *const f32, residual: *const c_void, gate_or_scale: *const f32, seg_ids: *const i32, out: *mut c_void, dtype_code: i32, m: i64, n: i64, k: i64, group_size: i32, epilogue_mode: i32, stream: *mut c_void) -> bool { dk_rocm_k_dk_w4a8_mma_gemm(a_i8, row_scales, b_q4, s_rel_e4m3, s_channel, codebook16, bias_f32, residual, gate_or_scale, seg_ids, out, dtype_code, m, n, k, group_size, epilogue_mode, stream) }
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
     unsafe fn w_dk_svd_residual_m1_bf16(x_act_bf16: *const c_void, down_bf16: *const c_void, up_bf16: *const c_void, mid_f32_scratch: *mut f32, y_inout_bf16: *mut c_void, n: i32, k: i32, r: i32, stream: *mut c_void) { dk_rocm_k_dk_svd_residual_m1_bf16(x_act_bf16, down_bf16, up_bf16, mid_f32_scratch, y_inout_bf16, n, k, r, stream) }
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    unsafe fn w_dk_fp8_pvskip_attn_bf16(q: *const c_void, q_stride_b: i64, q_stride_s: i64, q_stride_h: i64, k: *const c_void, k_stride_b: i64, k_stride_s: i64, k_stride_h: i64, v: *const c_void, v_stride_b: i64, v_stride_s: i64, v_stride_h: i64, out: *mut c_void, o_stride_b: i64, o_stride_s: i64, o_stride_h: i64, k_fp8_scratch: *mut c_void, k_fp8_scratch_bytes: usize, b: i32, sq: i32, skv: i32, hq: i32, hkv: i32, head_dim: i32, is_causal: i32, pv_skip_eps: f32, skipped_tiles_out: *mut u64, total_tiles_out: *mut u64, stream: *mut c_void) -> bool { dk_rocm_k_dk_fp8_pvskip_attn_bf16(q, q_stride_b, q_stride_s, q_stride_h, k, k_stride_b, k_stride_s, k_stride_h, v, v_stride_b, v_stride_s, v_stride_h, out, o_stride_b, o_stride_s, o_stride_h, k_fp8_scratch, k_fp8_scratch_bytes, b, sq, skv, hq, hkv, head_dim, is_causal, pv_skip_eps, skipped_tiles_out, total_tiles_out, stream) }
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    unsafe fn w_dk_nvfp4_w4a16_mma_gemm(a: *const c_void, b_fp4: *const u8, sfb: *const u8, w_scale2: *const f32, bias_f32: *const f32, out: *mut c_void, dtype_code: i32, m: i64, n: i64, k: i64, stream: *mut c_void) -> bool { dk_rocm_k_dk_nvfp4_w4a16_mma_gemm(a, b_fp4, sfb, w_scale2, bias_f32, out, dtype_code, m, n, k, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
     unsafe fn w_dk_quantize_f32_to_nvfp4_hi_first(w_f32: *const f32, per_tensor_scale: f32, q_hi_first_out: *mut u8, scale_unsw_out: *mut u8, n: i64, k: i64, stream: *mut c_void) { dk_rocm_k_dk_quantize_f32_to_nvfp4_hi_first(w_f32, per_tensor_scale, q_hi_first_out, scale_unsw_out, n, k, stream) }
@@ -3218,12 +3204,6 @@ mod rocm_ffi {
     #[allow(clippy::too_many_arguments)]
     #[inline]
     unsafe fn w_dk_zero_masked_tail_bf16(x_bf16: *mut c_void, valid_lens_dev: *const i32, b_count: i32, s_len: i32, dim: i32, stream: *mut c_void) { dk_rocm_k_dk_zero_masked_tail_bf16(x_bf16, valid_lens_dev, b_count, s_len, dim, stream) }
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    unsafe fn w_dk_implicit_gemm_conv3d_causal_bf16(x_bf16: *const c_void, b_count: i32, t_x: i32, cache_bf16: *const c_void, t_cache: i32, t_pad_zeros: i32, w_bf16: *const c_void, bias_f32: *const f32, resid_bf16: *const c_void, resid_scale: f32, out_bf16: *mut c_void, h_in: i32, w_in: i32, c_in: i32, c_out: i32, t_out: i32, h_out: i32, w_out: i32, kt: i32, kh: i32, kw: i32, st: i32, sh: i32, sw: i32, pad_h_top: i32, pad_w_left: i32, stream: *mut c_void) -> bool { dk_rocm_k_dk_implicit_gemm_conv3d_causal_bf16(x_bf16, b_count, t_x, cache_bf16, t_cache, t_pad_zeros, w_bf16, bias_f32, resid_bf16, resid_scale, out_bf16, h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left, stream) }
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    unsafe fn w_dk_implicit_gemm_conv2d_nhwc_bf16(x_bf16: *const c_void, w_bf16: *const c_void, bias_f32: *const f32, resid_bf16: *const c_void, resid_scale: f32, out_bf16: *mut c_void, n: i32, h_in: i32, w_in: i32, c_in: i32, c_out: i32, h_out: i32, w_out: i32, kh: i32, kw: i32, stride_h: i32, stride_w: i32, pad_top: i32, pad_left: i32, stream: *mut c_void) -> bool { dk_rocm_k_dk_implicit_gemm_conv2d_nhwc_bf16(x_bf16, w_bf16, bias_f32, resid_bf16, resid_scale, out_bf16, n, h_in, w_in, c_in, c_out, h_out, w_out, kh, kw, stride_h, stride_w, pad_top, pad_left, stream) }
     #[allow(clippy::too_many_arguments)]
     #[inline]
     unsafe fn w_dk_fused_qk_rms_rope_2x2_inplace_bf16(qkv_bf16: *mut c_void, qkv_b_stride: i64, qkv_s_stride: i64, k_elem_offset: i32, k_compact_out_bf16: *mut c_void, q_rms_w_bf16: *const c_void, k_rms_w_bf16: *const c_void, freqs_2x2: *const f32, freqs_b: i32, rot_pairs: i32, b_count: i32, s_count: i32, n_q_heads: i32, n_kv_heads: i32, head_dim: i32, eps: f32, stream: *mut c_void) { dk_rocm_k_dk_fused_qk_rms_rope_2x2_inplace_bf16(qkv_bf16, qkv_b_stride, qkv_s_stride, k_elem_offset, k_compact_out_bf16, q_rms_w_bf16, k_rms_w_bf16, freqs_2x2, freqs_b, rot_pairs, b_count, s_count, n_q_heads, n_kv_heads, head_dim, eps, stream) }
@@ -3393,10 +3373,7 @@ mod rocm_ffi {
         dk_fp8_gemv_fused_bf16: w_dk_fp8_gemv_fused_bf16,
         dk_w4a8_gemv_i8act_bf16: w_dk_w4a8_gemv_i8act_bf16,
         dk_w4a8_unpack_i8_tile: w_dk_w4a8_unpack_i8_tile,
-        dk_w4a8_mma_gemm: w_dk_w4a8_mma_gemm,
         dk_svd_residual_m1_bf16: w_dk_svd_residual_m1_bf16,
-        dk_fp8_pvskip_attn_bf16: w_dk_fp8_pvskip_attn_bf16,
-        dk_nvfp4_w4a16_mma_gemm: w_dk_nvfp4_w4a16_mma_gemm,
         dk_quantize_f32_to_nvfp4_hi_first: w_dk_quantize_f32_to_nvfp4_hi_first,
         dk_quantize_f32_to_w4a8_convrot256: w_dk_quantize_f32_to_w4a8_convrot256,
         dk_pdd_head_combine_f32: w_dk_pdd_head_combine_f32,
@@ -3417,8 +3394,6 @@ mod rocm_ffi {
         dk_masked_biased_sdpa_bf16: w_dk_masked_biased_sdpa_bf16,
         dk_t5_rel_pos_bias_f32: w_dk_t5_rel_pos_bias_f32,
         dk_zero_masked_tail_bf16: w_dk_zero_masked_tail_bf16,
-        dk_implicit_gemm_conv3d_causal_bf16: w_dk_implicit_gemm_conv3d_causal_bf16,
-        dk_implicit_gemm_conv2d_nhwc_bf16: w_dk_implicit_gemm_conv2d_nhwc_bf16,
         dk_fused_qk_rms_rope_2x2_inplace_bf16: w_dk_fused_qk_rms_rope_2x2_inplace_bf16,
         dk_rms_tanh_resid_rms_modulate_bf16: w_dk_rms_tanh_resid_rms_modulate_bf16,
         dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16: w_dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16,
@@ -4156,7 +4131,10 @@ mod metal_ffi {
         dk_fp8_gemv_fused_bf16: w_dk_fp8_gemv_fused_bf16,
         dk_w4a8_gemv_i8act_bf16: w_dk_w4a8_gemv_i8act_bf16,
         dk_w4a8_unpack_i8_tile: w_dk_w4a8_unpack_i8_tile,
+        dk_w4a8_mma_gemm: w_dk_w4a8_mma_gemm,
         dk_svd_residual_m1_bf16: w_dk_svd_residual_m1_bf16,
+        dk_fp8_pvskip_attn_bf16: w_dk_fp8_pvskip_attn_bf16,
+        dk_nvfp4_w4a16_mma_gemm: w_dk_nvfp4_w4a16_mma_gemm,
         dk_quantize_f32_to_nvfp4_hi_first: w_dk_quantize_f32_to_nvfp4_hi_first,
         dk_quantize_f32_to_w4a8_convrot256: w_dk_quantize_f32_to_w4a8_convrot256,
         dk_pdd_head_combine_f32: w_dk_pdd_head_combine_f32,
@@ -4177,6 +4155,8 @@ mod metal_ffi {
         dk_masked_biased_sdpa_bf16: w_dk_masked_biased_sdpa_bf16,
         dk_t5_rel_pos_bias_f32: w_dk_t5_rel_pos_bias_f32,
         dk_zero_masked_tail_bf16: w_dk_zero_masked_tail_bf16,
+        dk_implicit_gemm_conv3d_causal_bf16: w_dk_implicit_gemm_conv3d_causal_bf16,
+        dk_implicit_gemm_conv2d_nhwc_bf16: w_dk_implicit_gemm_conv2d_nhwc_bf16,
         dk_fused_qk_rms_rope_2x2_inplace_bf16: w_dk_fused_qk_rms_rope_2x2_inplace_bf16,
         dk_rms_tanh_resid_rms_modulate_bf16: w_dk_rms_tanh_resid_rms_modulate_bf16,
         dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16: w_dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16,

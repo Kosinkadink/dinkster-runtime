@@ -235,9 +235,21 @@ impl Gemm {
 
     /// Builds (or finds) the plan for a shape; `false` when hipBLASLt has no algorithm for it.
     pub(crate) fn prewarm(&mut self, m: i64, n: i64, k: i64, dtype_code: i32, has_bias: bool, ws_bytes: usize) -> bool {
+        const MAX_PLANS: usize = 1024;
         let Some(api) = lt() else { return false };
         let key = (m, n, k, dtype_code, has_bias);
         if !self.plans.contains_key(&key) {
+            if self.plans.len() >= MAX_PLANS {
+                unsafe {
+                    for plan in self.plans.values().flatten() {
+                        (api.layout_destroy)(plan.a);
+                        (api.layout_destroy)(plan.b);
+                        (api.layout_destroy)(plan.c);
+                        (api.desc_destroy)(plan.desc);
+                    }
+                }
+                self.plans.clear();
+            }
             let plan = unsafe { self.build_plan(api, m, n, k, dtype_code, has_bias, ws_bytes) };
             self.plans.insert(key, plan);
         }

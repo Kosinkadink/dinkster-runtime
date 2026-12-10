@@ -89,6 +89,10 @@ impl ComputeBackend for MetalBackend {
     fn sync_all(&self) -> Result<()> {
         self.inner.sync_all()
     }
+
+    fn max_single_alloc_bytes(&self) -> usize {
+        self.inner.max_single_alloc_bytes()
+    }
 }
 
 impl DeviceBackend for MetalBackend {

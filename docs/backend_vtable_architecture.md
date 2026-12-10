@@ -42,7 +42,7 @@ and `dinkster-kernels` and tracks the 6-stage remediation pass on
       `#[path]` includes.
 - [x] Stage 3: De-Hijack `dinkster-kernels` onto `KernelVtable` (`--all-features`
       single-binary multi-backend compilation).
-- [ ] Stage 4: Fix shared `BlockStreamer` / `minimax_h3` arena chunking + ROCm + Vulkan
+- [x] Stage 4: Fix shared `BlockStreamer` / `minimax_h3` arena chunking + ROCm + Vulkan
       audited defects.
 - [ ] Stage 5: Fix Intel XPU + Apple Metal audited defects & clean up nested workspace
       artifacts.

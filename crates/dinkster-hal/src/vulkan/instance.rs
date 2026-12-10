@@ -165,10 +165,16 @@ fn create() -> Result<VulkanInstance> {
             devices.push(info);
         }
     }
-    let allow_cpu = std::env::var("DK_VULKAN_ALLOW_CPU").as_deref() == Ok("1")
-        || devices
-            .iter()
-            .all(|d| d.device_type == vk::PhysicalDeviceType::CPU);
+    let explicit_cpu_icd = ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"].iter().any(|k| {
+        std::env::var(k)
+            .ok()
+            .is_some_and(|v| {
+                let low = v.to_ascii_lowercase();
+                low.contains("lvp") || low.contains("lavapipe") || low.contains("swiftshader")
+            })
+    });
+    let allow_cpu =
+        std::env::var("DK_VULKAN_ALLOW_CPU").as_deref() == Ok("1") || explicit_cpu_icd;
     devices.retain(|d| allow_cpu || d.device_type != vk::PhysicalDeviceType::CPU);
     filter_cuda_visible_nvidia_devices(&mut devices);
     devices.sort_by_key(|d| rank(d.device_type));

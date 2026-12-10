@@ -743,13 +743,13 @@ mod cuda_ffi {
 #[cfg(feature = "rocm")]
 mod rocm_vtable {
     use super::*;
-    use crate::rocm::{arch_matrix_support, hal, Fp8Format};
+    use crate::rocm::{arch_matrix_support, hal};
 
     unsafe fn rocm_capabilities(ctx: *mut RawCudaCtx) -> BackendCapabilities {
         let Some(c) = hal::ctx_ref(ctx) else {
             return cpu_capabilities(ctx);
         };
-        let (bf16, int8, fp8, fp4) = arch_matrix_support(&c.info.gfx_arch);
+        let (bf16, int8, _fp8, fp4) = arch_matrix_support(&c.info.gfx_arch);
         BackendCapabilities {
             kind: BackendKind::Rocm,
             device_ordinal: c.info.device_ordinal.max(0) as usize,
@@ -760,7 +760,7 @@ mod rocm_vtable {
             supports_cross_process_ipc: c.wddm_mode == 0,
             supports_bf16_matrix: bf16,
             supports_int8_matrix: int8,
-            supports_fp8_matrix: fp8 != Fp8Format::None,
+            supports_fp8_matrix: false,
             supports_fp4_matrix: fp4,
         }
     }
@@ -867,7 +867,13 @@ mod xpu_vtable {
         if limit == 0 {
             usize::MAX
         } else {
-            usize::try_from(limit).unwrap_or(usize::MAX)
+            let raw = usize::try_from(limit).unwrap_or(usize::MAX);
+            let gran = device::dk_cuda_vmm_granularity(ctx).max(1);
+            if raw >= gran {
+                (raw / gran) * gran
+            } else {
+                raw
+            }
         }
     }
 
@@ -1181,6 +1187,7 @@ mod metal_ffi {
             out_apple_family: *mut i32,
             out_unified_memory: *mut i32,
         ) -> i32;
+        fn dk_metal_max_buffer_length(ctx: *mut RawCudaCtx) -> usize;
     }
 
     unsafe fn m_device_count() -> i32 { dk_metal_hal_device_count() }
@@ -1333,8 +1340,12 @@ mod metal_ffi {
         gemm_fp8_bf16: m_gemm_fp8,
         gemm_mxfp8_bf16: m_gemm_mxfp8,
         capabilities: m_capabilities,
-        max_single_alloc_bytes: unlimited_single_alloc,
+        max_single_alloc_bytes: m_max_single_alloc_bytes,
     };
+
+    unsafe fn m_max_single_alloc_bytes(ctx: *mut RawCudaCtx) -> usize {
+        dk_metal_max_buffer_length(ctx)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1550,6 +1561,11 @@ mod vulkan_vtable {
         }
         let align = vulkan::pinned_align();
         let data_len = bytes.max(64).div_ceil(align) * align;
+        if vulkan::pinned_host_used_bytes().saturating_add(data_len)
+            > vulkan::pinned_host_quota_bytes()
+        {
+            return -106;
+        }
         let total = data_len + align;
         let Ok(layout) = Layout::from_size_align(total, align) else {
             return -1;
