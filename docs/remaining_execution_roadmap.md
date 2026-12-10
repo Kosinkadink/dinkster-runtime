@@ -65,6 +65,22 @@ Thanks to `HalDriverVtable` ([crates/dinkster-hal/src/vtable.rs](file:///mnt/dat
 2. **Hybrid CPU+GPU Stage Placement & Zero-GPU Fallback**:
    - Allow `StageResidencyPlanner` to pin selected `ParkableStage` components (e.g., `T5-XXL`, `CLIP`, `Qwen3` text encoder, or `AutoencoderKL` VAE) onto `BackendKind::Cpu` on tight `4-8 GiB` GPUs so 100% of VRAM stays dedicated to the DiT/UNet with zero PCIe weight-thrashing, and fall back to `BackendKind::Cpu` automatically when no supported GPU backend reports `device_count() > 0`.
 
+### A.6 `dinkster-inference` (ComfyUI Fork) Fallback Integration & `dinkster-hal`-Backed PyTorch Offloading
+When a workflow runs a model or custom node not yet in `dinkster-models` (or Track D), `dinkster-inference` executes it in PyTorch. Implement the following 4 integration seams so `dinkster-inference` fallback gets `dinkster-hal` zero-spill streaming **without** `comfy-aimdo`:
+1. **Replace `comfy-aimdo` with `DinksterPyTorchStreamer` (`dinkster-hal` VMM Ring + Zero-Copy `DLPack`)**:
+   - Without `comfy-aimdo`, stock ComfyUI falls back to legacy `lowvram` per-layer `.to(cuda)` copies, which churn PyTorch's `CUDACachingAllocator` and risk WDDM shared-memory spill.
+   - Instead of enabling `comfy-aimdo` (which creates a second competing VMM governor), expose a 3-slot `dinkster-hal` `VmmAllocation` + `PinnedHostBuffer` weight-streaming ring via `dinkster-ffi` (`dk_pytorch_stream_ring_{create, prefetch_layer, wait_dlpack, release, destroy}`):
+     - Host weights live in `dinkster-hal` `PinnedHostBuffer`s (governed by our shared WDDM NonLocal quota and evictable `.safetensors` disk-cache floor from A.1/A.3).
+     - As PyTorch executes layer `i` on `torch.cuda.current_stream().cuda_stream`, `dinkster-hal` prefetches layer `i + 1` asynchronously on `backend.dma_stream()` into VMM slot `(i + 1) % 3`, synchronizes via `GpuEvent` (`dk_event_record` / `dk_stream_wait_event`  --  zero host stall!), and hands PyTorch a zero-copy **`DLManagedTensor` (`torch.from_dlpack`)** view over that VMM slot!
+     - Result: unported 20-40 GB PyTorch `ModelPatcher` models in `dinkster-inference` get full double-buffered async DMA streaming and strict WDDM `-105` zero-spill protection under **one single `dinkster-hal` VRAM/RAM governor**.
+2. **Unified `dinkster_inference.model_management` Hook**:
+   - Patch `dinkster_inference.model_management.get_free_memory()` and `free_memory()` in `python/dinkster_runtime/patcher.py` to query `dk_backend_free_hw_bytes` + `DkUnifiedMemoryLedger` and invoke `dk_reclaim_for_external` <-> `park_to_host()` so `dinkster-inference` and `dinkster-runtime` evict/park cooperatively as one memory manager.
+3. **Zero-Copy Tensor Handoff (`DLPack` + Shared-Memory `WireTensor`, Avoiding `FP32 IMAGE` Bloat)**:
+   - Wrap GPU tensor handoffs in-process via `DLPack` + `GpuEvent` stream ordering (zero D2H/H2D roundtrip), and cross-process (`dinkster-workers` <-> `dinkster-cli serve`) via `dk_ipc_alloc_exportable` (Linux/macOS) or POSIX/Win32 shared-memory `WireTensor` (`--shm-threshold 262144`), supporting `BF16`/`FP16`/`UINT8` media frames directly so 1080p video clips don't balloon to 3+ GB `FP32` `numpy` copies.
+4. **Concurrency & Optional Environment Packaging**:
+   - Isolate `dinkster-inference` Python fallback execution per worker process (or behind a per-interpreter execution lock) so ComfyUI global monkey-patches (`F.scaled_dot_product_attention`, global RNG, `current_loaded_models`) never race concurrent multi-workflow Rust `dinkster-runtime` runs.
+   - Keep `dinkster-runtime` buildable and runnable as a standalone ~40 MB zero-Python binary, treating the ~3-4.5 GB `dinkster-inference` PyTorch worker environment as an optional fallback layer spawned lazily only when a workflow graph contains unported Python nodes.
+
 ---
 
 ## 2. Track B  --  Cross-Generation Consumer (`40 -> 10` Series) & Datacenter (`A100 / H100 / B200`) CUDA SOTA Kernels & Zero-Toolkit Binary Scalability
