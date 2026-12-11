@@ -111,7 +111,7 @@ def peak_host_rss(pid: int) -> int:
     return 0
 
 
-async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sampler_node: str) -> dict:
+async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sampler_node: str, other_nodes: list[str]) -> dict:
     """Submits one prompt and returns its timings from the server's events."""
     client_id = uuid.uuid4().hex
     async with session.ws_connect(f"{base}/ws?clientId={client_id}", max_msg_size=0) as ws:
@@ -122,6 +122,7 @@ async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sa
                 raise RuntimeError(f"the server refused the workflow: {json.dumps(body)[:2000]}")
         prompt_id = body["prompt_id"]
         marks: list[float] = []
+        other_marks: dict[str, list[float]] = {node: [] for node in other_nodes}
         sampler_started = None
         async for msg in ws:
             if msg.type != aiohttp.WSMsgType.TEXT:
@@ -136,6 +137,8 @@ async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sa
                 sampler_started = now
             elif kind == "progress" and data.get("node") == sampler_node:
                 marks.append(now)
+            elif kind == "progress" and data.get("node") in other_marks:
+                other_marks[data["node"]].append(now)
             elif kind == "execution_error":
                 raise RuntimeError(f"the workflow failed in the server: {json.dumps(data)[:3000]}")
             elif kind == "executing" and data.get("node") is None:
@@ -152,6 +155,7 @@ async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sa
         "sampler_start_to_first_step_s": marks[0] - sampler_started,
         "step_ms_after_first": steps_ms,
         "sampler_end_to_prompt_end_s": ended - marks[-1],
+        "other_sampler_step_ms_after_first": {node: [(b - a) * 1e3 for a, b in zip(m, m[1:])] for node, m in other_marks.items()},
     }
 
 
@@ -195,7 +199,7 @@ async def measure_once(args, spec: dict, side: str, device: nvml.Device, paths_y
             prompts = []
             for k in range(2):
                 prompt[seed_node]["inputs"][seed_input] = args.seed + k
-                prompts.append(await run_prompt(session, base, prompt, spec["sampler_node"]))
+                prompts.append(await run_prompt(session, base, prompt, spec["sampler_node"], spec.get("other_sampler_nodes", [])))
     finally:
         peak_device = watch.stop() if watch.is_alive() else watch.peak
         host_rss = peak_host_rss(server.pid) if server.poll() is None else 0
@@ -225,8 +229,14 @@ async def measure_once(args, spec: dict, side: str, device: nvml.Device, paths_y
 def summarize(runs: list[dict]) -> dict:
     steady = [ms for r in runs for p in ("first_prompt", "second_prompt") for ms in r[p]["step_ms_after_first"]]
     per_run = [statistics.median(r["first_prompt"]["step_ms_after_first"] + r["second_prompt"]["step_ms_after_first"]) for r in runs]
+    others: dict[str, list[float]] = {}
+    for r in runs:
+        for p in ("first_prompt", "second_prompt"):
+            for node, ms in r[p]["other_sampler_step_ms_after_first"].items():
+                others.setdefault(node, []).extend(ms)
     return {
         "runs": len(runs),
+        "other_sampler_step_ms_median": {node: statistics.median(ms) for node, ms in others.items() if ms},
         "timed_steps": len(steady),
         "steady_step_ms_median": statistics.median(steady),
         "steady_step_ms_min": min(steady),
@@ -287,7 +297,7 @@ def main() -> None:
     paths_yaml.write_text(
         "bench:\n"
         f"  base_path: {models}\n"
-        "  diffusion_models: diffusion_models\n  text_encoders: text_encoders\n  vae: vae\n  loras: loras\n  checkpoints: checkpoints\n"
+        "  diffusion_models: diffusion_models\n  text_encoders: text_encoders\n  vae: vae\n  loras: loras\n  checkpoints: checkpoints\n  latent_upscale_models: latent_upscale_models\n"
         "route:\n"
         f"  custom_nodes: {HERE / 'custom_nodes'}\n"
     )
