@@ -503,6 +503,18 @@ pub unsafe extern "C" fn dk_backend_hardware_delta_bytes(h: *const DkBackendHand
     (*h).backend.hardware_used_delta_bytes()
 }
 
+/// Asks the models on the backend to give back `bytes` of device memory between them without
+/// parking: each keeps as much on the device as still fits. Call only while no model on the
+/// backend is running. Returns the bytes freed, which is less than `bytes` when they cannot
+/// spare that much and still run.
+#[no_mangle]
+pub unsafe extern "C" fn dk_backend_reclaim_vram(h: *const DkBackendHandle, bytes: usize) -> usize {
+    if h.is_null() {
+        return 0;
+    }
+    (*h).backend.reclaim_vram(bytes, true)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dk_backend_reset_peak_stats(h: *const DkBackendHandle) {
     if !h.is_null() {

@@ -9,7 +9,7 @@ use anyhow::{bail, Result};
 use half::{bf16, f16};
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 pub const CANCELLED_ERROR_MARKER: &str = "DK_REQUEST_CANCELLED";
@@ -479,6 +479,20 @@ pub struct CudaBackend {
     hal: &'static HalDriverVtable,
     capturing_graph: AtomicBool,
     cancel_tripped: AtomicBool,
+    /// Bytes held by live `VmmAllocation`s and the most that figure has been since
+    /// `reset_vmm_high_water`.
+    vmm_live: AtomicUsize,
+    vmm_high: AtomicUsize,
+    reclaimers: Mutex<Vec<Weak<dyn VramReclaimer>>>,
+}
+
+/// A holder of device memory that can give some back when an allocation is refused or another
+/// user of the device asks for room.
+pub trait VramReclaimer: Send + Sync {
+    /// Frees about `bytes` and returns the bytes freed, `0` when it cannot right now. `idle`
+    /// says no model is running on the backend, so memory that running code may hold addresses
+    /// of can go too.
+    fn reclaim(&self, bytes: usize, idle: bool) -> usize;
 }
 
 unsafe impl Send for CudaBackend {}
@@ -631,6 +645,9 @@ impl CudaBackend {
             hal,
             capturing_graph: AtomicBool::new(false),
             cancel_tripped: AtomicBool::new(false),
+            vmm_live: AtomicUsize::new(0),
+            vmm_high: AtomicUsize::new(0),
+            reclaimers: Mutex::new(Vec::new()),
         });
         if be.memory_telemetry().is_integrated {
             HAS_INTEGRATED_GPU_ACTIVE.store(true, Ordering::Relaxed);
@@ -795,6 +812,43 @@ impl CudaBackend {
     /// Computes live VRAM pressure deficit in bytes (`0` = healthy, `> 0` = bytes that should be
     /// demoted from cached/parkable models or `BlockStreamer` resident blocks immediately to prevent
     /// WDDM Shared GPU Memory spill or unified-memory `oom-killer`).
+    /// Registers a holder of device memory to ask when an allocation is refused.
+    pub fn register_reclaimer(&self, reclaimer: Weak<dyn VramReclaimer>) {
+        let mut list = self.reclaimers.lock().unwrap();
+        list.retain(|r| r.strong_count() > 0);
+        list.push(reclaimer);
+    }
+
+    /// Asks the registered holders, newest first, to free `bytes` between them; returns the
+    /// bytes freed. See `VramReclaimer::reclaim` for `idle`.
+    pub fn reclaim_vram(&self, bytes: usize, idle: bool) -> usize {
+        let holders: Vec<Arc<dyn VramReclaimer>> = {
+            let list = self.reclaimers.lock().unwrap();
+            list.iter().rev().filter_map(|r| r.upgrade()).collect()
+        };
+        let mut freed = 0usize;
+        for holder in holders {
+            if freed >= bytes {
+                break;
+            }
+            freed += holder.reclaim(bytes - freed, idle);
+        }
+        freed
+    }
+
+    /// How far the bytes held by `VmmAllocation`s rose above what they hold now since
+    /// `reset_vmm_high_water`: the room that work needed beyond what it kept.
+    pub fn vmm_transient_bytes(&self) -> usize {
+        self.vmm_high
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.vmm_live.load(Ordering::Relaxed))
+    }
+
+    pub fn reset_vmm_high_water(&self) {
+        self.vmm_high
+            .store(self.vmm_live.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
     pub fn vram_pressure_deficit(&self, min_free_headroom: usize) -> usize {
         let used = self.allocated_vram_bytes();
         let budget = self.vram_budget_bytes();
@@ -1211,9 +1265,16 @@ impl VmmAllocation {
         let mut ptr = std::ptr::null_mut();
         let mut mapped = 0usize;
         let mut handle = 0u64;
-        let rc = unsafe {
+        let mut rc = unsafe {
             (backend.hal.vmm_alloc)(backend.raw.as_ptr(), bytes, &mut ptr, &mut mapped, &mut handle)
         };
+        if (rc != 0 || ptr.is_null())
+            && backend.reclaim_vram(bytes + 2 * backend.vmm_granularity(), false) > 0
+        {
+            rc = unsafe {
+                (backend.hal.vmm_alloc)(backend.raw.as_ptr(), bytes, &mut ptr, &mut mapped, &mut handle)
+            };
+        }
         if rc != 0 || ptr.is_null() {
             bail!(
                 "VMM alloc of {:.2} MiB refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB)",
@@ -1222,6 +1283,8 @@ impl VmmAllocation {
                 backend.vram_budget_bytes() as f64 / (1024.0 * 1024.0),
             );
         }
+        let live = backend.vmm_live.fetch_add(mapped, Ordering::Relaxed) + mapped;
+        backend.vmm_high.fetch_max(live, Ordering::Relaxed);
         Ok(Self {
             backend: Arc::clone(backend),
             ptr,
@@ -1365,6 +1428,7 @@ impl VmmAllocation {
             return 0;
         }
         let freed = self.mapped_bytes;
+        self.backend.vmm_live.fetch_sub(freed, Ordering::Relaxed);
         let _ = unsafe {
             (self.backend.hal.vmm_free)(
                 self.backend.raw.as_ptr(),
@@ -1383,6 +1447,9 @@ impl VmmAllocation {
 impl Drop for VmmAllocation {
     fn drop(&mut self) {
         if !self.ptr.is_null() && self.mapped_bytes > 0 {
+            self.backend
+                .vmm_live
+                .fetch_sub(self.mapped_bytes, Ordering::Relaxed);
             let _ = unsafe {
                 (self.backend.hal.vmm_free)(
                     self.backend.raw.as_ptr(),
@@ -1395,226 +1462,288 @@ impl Drop for VmmAllocation {
     }
 }
 
-/// A reserved device address range whose physical memory is mapped in and out one page at a
-/// time, so data placed at an offset keeps its address whether or not it is on the device.
+/// Device memory mapped twice back to back, so a run of up to `len_bytes()` that starts at any
+/// position is contiguous in address space even where it wraps past the end.
 ///
-/// A page that is unmapped can keep its physical memory in the range's pool, where the next
-/// page mapped takes it without asking the driver for memory. Pooled pages still count as
-/// allocated; `release_pool` gives them back.
-///
-/// The caller makes sure no queued device work still reads a page before unmapping it.
-pub struct PagedVmmRange {
+/// Data streamed through it in order needs only as much memory as the longest run plus what
+/// is written ahead, where separate buffers need the longest run for each.
+pub struct VmmRing {
     backend: Arc<CudaBackend>,
     base: *mut c_void,
     page_bytes: usize,
-    /// Handle mapped at each page, `0` when the page is unmapped.
-    mapped: Vec<u64>,
-    /// Handles that hold physical memory and are mapped nowhere.
-    pool: Vec<u64>,
-    mapped_pages: usize,
+    pages: usize,
+    /// Handle of each page mapped so far.
+    handles: Vec<u64>,
+    /// Pages mapped a second time above the ring's end; they follow `handles` in order.
+    aliased: usize,
 }
 
-unsafe impl Send for PagedVmmRange {}
-unsafe impl Sync for PagedVmmRange {}
+unsafe impl Send for VmmRing {}
+unsafe impl Sync for VmmRing {}
 
-impl PagedVmmRange {
-    /// Reserves `total_bytes`, rounded up to whole pages of `page_bytes`, which must be a
-    /// multiple of the device's mapping granularity.
-    pub fn reserve(
-        backend: &Arc<CudaBackend>,
-        total_bytes: usize,
-        page_bytes: usize,
-    ) -> Result<Self> {
+impl VmmRing {
+    /// Allocates `bytes` rounded up to whole pages of `page_bytes`, a multiple of the device's
+    /// mapping granularity. Fails when the device refuses the memory or a second mapping.
+    pub fn alloc(backend: &Arc<CudaBackend>, bytes: usize, page_bytes: usize) -> Result<Self> {
         let gran = backend.vmm_granularity();
         if page_bytes == 0 || page_bytes % gran != 0 {
             bail!("page size {page_bytes} is not a multiple of the mapping granularity {gran}");
         }
-        let pages = total_bytes.div_ceil(page_bytes).max(1);
+        let pages = bytes.div_ceil(page_bytes).max(1);
+        let len = pages * page_bytes;
         let mut base = std::ptr::null_mut();
-        let rc = unsafe {
-            (backend.hal.vmm_range_reserve)(backend.raw.as_ptr(), pages * page_bytes, &mut base)
-        };
+        let rc =
+            unsafe { (backend.hal.vmm_range_reserve)(backend.raw.as_ptr(), 2 * len, &mut base) };
         if rc != 0 || base.is_null() {
-            bail!(
-                "reserving a {:.2} MiB device address range was refused (rc={rc})",
-                (pages * page_bytes) as f64 / (1024.0 * 1024.0)
-            );
+            bail!("reserving a device address range for a ring was refused (rc={rc})");
         }
-        Ok(Self {
+        let mut ring = Self {
             backend: Arc::clone(backend),
             base,
             page_bytes,
-            mapped: vec![0; pages],
-            pool: Vec::new(),
-            mapped_pages: 0,
-        })
-    }
-
-    #[inline]
-    pub fn page_bytes(&self) -> usize {
-        self.page_bytes
-    }
-
-    #[inline]
-    pub fn num_pages(&self) -> usize {
-        self.mapped.len()
-    }
-
-    #[inline]
-    pub fn len_bytes(&self) -> usize {
-        self.mapped.len() * self.page_bytes
-    }
-
-    /// The address of `byte_offset`, valid for device work only while its page is mapped.
-    #[inline]
-    pub fn ptr_offset(&self, byte_offset: usize) -> *mut c_void {
-        assert!(byte_offset <= self.len_bytes());
-        unsafe { (self.base as *mut u8).add(byte_offset) as *mut c_void }
-    }
-
-    /// The pages that hold bytes `offset..offset + len`.
-    #[inline]
-    pub fn pages_of(&self, offset: usize, len: usize) -> std::ops::Range<usize> {
-        if len == 0 {
-            return 0..0;
-        }
-        offset / self.page_bytes..(offset + len).div_ceil(self.page_bytes)
-    }
-
-    #[inline]
-    pub fn is_mapped(&self, page: usize) -> bool {
-        self.mapped[page] != 0
-    }
-
-    pub fn all_mapped(&self, pages: std::ops::Range<usize>) -> bool {
-        self.mapped[pages].iter().all(|&h| h != 0)
-    }
-
-    /// Bytes mapped into the range.
-    #[inline]
-    pub fn mapped_bytes(&self) -> usize {
-        self.mapped_pages * self.page_bytes
-    }
-
-    /// Bytes of physical memory held by unmapped pages in the pool.
-    #[inline]
-    pub fn pooled_bytes(&self) -> usize {
-        self.pool.len() * self.page_bytes
-    }
-
-    /// Maps every unmapped page in `pages`, from the pool first. Returns the bytes of new
-    /// physical memory taken from the driver. On refusal the pages mapped so far stay mapped.
-    pub fn map_pages(&mut self, pages: std::ops::Range<usize>) -> Result<usize> {
-        let mut fresh = 0usize;
-        for page in pages {
-            if self.mapped[page] != 0 {
-                continue;
-            }
-            let pooled = self.pool.pop();
-            let mut handle = pooled.unwrap_or(0);
+            pages,
+            handles: Vec::with_capacity(pages),
+            aliased: 0,
+        };
+        for i in 0..pages {
+            let mut handle = 0u64;
             let rc = unsafe {
-                (self.backend.hal.vmm_page_map)(
-                    self.backend.raw.as_ptr(),
-                    self.ptr_offset(page * self.page_bytes),
-                    self.page_bytes,
+                (backend.hal.vmm_page_map)(
+                    backend.raw.as_ptr(),
+                    (base as *mut u8).add(i * page_bytes) as *mut c_void,
+                    page_bytes,
                     &mut handle,
                 )
             };
             if rc != 0 {
-                if let Some(h) = pooled {
-                    self.pool.push(h);
-                }
                 bail!(
-                    "mapping a {:.0} MiB device page was refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB)",
-                    self.page_bytes as f64 / (1024.0 * 1024.0),
-                    self.backend.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
-                    self.backend.vram_budget_bytes() as f64 / (1024.0 * 1024.0),
+                    "a {:.0} MiB ring was refused at page {i} of {pages} (rc={rc}, used={:.2} MiB / budget={:.2} MiB)",
+                    len as f64 / (1024.0 * 1024.0),
+                    backend.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
+                    backend.vram_budget_bytes() as f64 / (1024.0 * 1024.0),
                 );
             }
-            if pooled.is_none() {
-                fresh += self.page_bytes;
-            }
-            self.mapped[page] = handle;
-            self.mapped_pages += 1;
+            ring.handles.push(handle);
         }
-        Ok(fresh)
-    }
-
-    /// Unmaps every mapped page in `pages`. With `keep_memory` the physical pages go to the
-    /// pool; otherwise they go back to the driver. Returns the bytes unmapped.
-    pub fn unmap_pages(&mut self, pages: std::ops::Range<usize>, keep_memory: bool) -> usize {
-        let mut unmapped = 0usize;
-        for page in pages {
-            let handle = self.mapped[page];
-            if handle == 0 {
-                continue;
-            }
-            let _ = unsafe {
-                (self.backend.hal.vmm_page_unmap)(
-                    self.backend.raw.as_ptr(),
-                    self.ptr_offset(page * self.page_bytes),
-                    self.page_bytes,
-                    handle,
-                    i32::from(!keep_memory),
+        for i in 0..pages {
+            let mut handle = ring.handles[i];
+            let rc = unsafe {
+                (backend.hal.vmm_page_map)(
+                    backend.raw.as_ptr(),
+                    (base as *mut u8).add(len + i * page_bytes) as *mut c_void,
+                    page_bytes,
+                    &mut handle,
                 )
             };
-            if keep_memory {
-                self.pool.push(handle);
+            if rc != 0 {
+                bail!("the device refused a second mapping of ring page {i} (rc={rc})");
             }
-            self.mapped[page] = 0;
-            self.mapped_pages -= 1;
-            unmapped += self.page_bytes;
+            ring.aliased += 1;
         }
-        unmapped
+        Ok(ring)
     }
 
-    /// Returns up to `max_bytes` of pooled physical memory to the driver; returns the bytes freed.
-    pub fn release_pool(&mut self, max_bytes: usize) -> usize {
-        let mut freed = 0usize;
-        while freed < max_bytes {
-            let Some(handle) = self.pool.pop() else { break };
-            let _ = unsafe {
-                (self.backend.hal.vmm_page_unmap)(
-                    self.backend.raw.as_ptr(),
-                    std::ptr::null_mut(),
-                    self.page_bytes,
-                    handle,
-                    1,
-                )
-            };
-            freed += self.page_bytes;
-        }
-        freed
+    #[inline]
+    pub fn len_bytes(&self) -> usize {
+        self.pages * self.page_bytes
     }
 
-    /// Copies `src` to `dst_offset`; every page it covers must be mapped.
-    pub fn copy_from_host_async(
+    /// The address of ring position `pos`, taken modulo the ring's length; `len_bytes()` bytes
+    /// from it are contiguous.
+    #[inline]
+    pub fn ptr_at(&self, pos: usize) -> *mut c_void {
+        unsafe { (self.base as *mut u8).add(pos % self.len_bytes()) as *mut c_void }
+    }
+
+    /// Queues a copy of `src` to ring position `pos` on `stream`. `pinned` says `src` is
+    /// page-locked and registered with the device; it must then stay alive until `stream` has
+    /// run the copy.
+    pub fn copy_from_host(
         &self,
-        dst_offset: usize,
+        pos: usize,
         src: &[u8],
         stream: *mut c_void,
+        pinned: bool,
     ) -> Result<()> {
         if src.is_empty() {
             return Ok(());
         }
-        assert!(self.all_mapped(self.pages_of(dst_offset, src.len())));
+        assert!(src.len() <= self.len_bytes());
         let rc = unsafe {
-            (self.backend.hal.memcpy_h2d_async)(
-                self.ptr_offset(dst_offset),
-                src.as_ptr() as *const c_void,
-                src.len(),
-                stream,
-            )
+            if pinned {
+                (self.backend.hal.memcpy_h2d_async)(
+                    self.ptr_at(pos),
+                    src.as_ptr() as *const c_void,
+                    src.len(),
+                    stream,
+                )
+            } else {
+                (self.backend.hal.memcpy_h2d_staged)(
+                    self.backend.raw.as_ptr(),
+                    self.ptr_at(pos),
+                    src.as_ptr() as *const c_void,
+                    src.len(),
+                    stream,
+                )
+            }
         };
         if rc != 0 {
-            bail!("dk_memcpy_h2d_async failed");
+            bail!("copying {} bytes to the device failed: {rc}", src.len());
         }
         Ok(())
     }
 }
 
-impl PagedVmmRange {
-    /// Queues a copy of `src` to `dst_offset` on `stream`; every page it covers must be mapped.
+impl Drop for VmmRing {
+    fn drop(&mut self) {
+        let len = self.len_bytes();
+        unsafe {
+            for i in 0..self.aliased {
+                let _ = (self.backend.hal.vmm_page_unmap)(
+                    self.backend.raw.as_ptr(),
+                    (self.base as *mut u8).add(len + i * self.page_bytes) as *mut c_void,
+                    self.page_bytes,
+                    self.handles[i],
+                    0,
+                );
+            }
+            for (i, &handle) in self.handles.iter().enumerate() {
+                let _ = (self.backend.hal.vmm_page_unmap)(
+                    self.backend.raw.as_ptr(),
+                    (self.base as *mut u8).add(i * self.page_bytes) as *mut c_void,
+                    self.page_bytes,
+                    handle,
+                    1,
+                );
+            }
+            let _ = (self.backend.hal.vmm_range_free)(
+                self.backend.raw.as_ptr(),
+                self.base,
+                2 * len,
+            );
+        }
+    }
+}
+
+/// A reserved device address range whose spans are given physical memory one at a time, so
+/// data placed at an offset keeps its address whether or not it is on the device.
+///
+/// The caller makes sure no queued device work still reads a span before unmapping it, and
+/// unmaps what it mapped; dropping the range unmaps the rest.
+pub struct VmmSpanRange {
+    backend: Arc<CudaBackend>,
+    base: *mut c_void,
+    len: usize,
+    /// Offset, length, and handle of each mapped span.
+    spans: Vec<(usize, usize, u64)>,
+}
+
+unsafe impl Send for VmmSpanRange {}
+unsafe impl Sync for VmmSpanRange {}
+
+impl VmmSpanRange {
+    /// Reserves `total_bytes` rounded up to the device's mapping granularity. Holds no memory.
+    pub fn reserve(backend: &Arc<CudaBackend>, total_bytes: usize) -> Result<Self> {
+        let gran = backend.vmm_granularity().max(1);
+        let len = total_bytes.max(1).div_ceil(gran) * gran;
+        let mut base = std::ptr::null_mut();
+        let rc = unsafe { (backend.hal.vmm_range_reserve)(backend.raw.as_ptr(), len, &mut base) };
+        if rc != 0 || base.is_null() {
+            bail!(
+                "reserving a {:.2} MiB device address range was refused (rc={rc})",
+                len as f64 / (1024.0 * 1024.0)
+            );
+        }
+        Ok(Self {
+            backend: Arc::clone(backend),
+            base,
+            len,
+            spans: Vec::new(),
+        })
+    }
+
+    #[inline]
+    pub fn len_bytes(&self) -> usize {
+        self.len
+    }
+
+    /// The address of `byte_offset`, valid for device work only while a span covers it.
+    #[inline]
+    pub fn ptr_offset(&self, byte_offset: usize) -> *mut c_void {
+        assert!(byte_offset <= self.len);
+        unsafe { (self.base as *mut u8).add(byte_offset) as *mut c_void }
+    }
+
+    /// Bytes of physical memory mapped into the range.
+    pub fn mapped_bytes(&self) -> usize {
+        self.spans.iter().map(|s| s.1).sum()
+    }
+
+    pub fn is_mapped(&self, offset: usize) -> bool {
+        self.spans.iter().any(|s| s.0 == offset)
+    }
+
+    /// Gives the span at `offset` new physical memory. `offset` and `bytes` are multiples of
+    /// the mapping granularity and the span overlaps no mapped span.
+    pub fn map(&mut self, offset: usize, bytes: usize) -> Result<()> {
+        assert!(offset + bytes <= self.len);
+        assert!(self
+            .spans
+            .iter()
+            .all(|s| offset + bytes <= s.0 || s.0 + s.1 <= offset));
+        let mut handle = 0u64;
+        let rc = unsafe {
+            (self.backend.hal.vmm_page_map)(
+                self.backend.raw.as_ptr(),
+                self.ptr_offset(offset),
+                bytes,
+                &mut handle,
+            )
+        };
+        if rc != 0 {
+            bail!(
+                "mapping {:.0} MiB of device memory was refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB)",
+                bytes as f64 / (1024.0 * 1024.0),
+                self.backend.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
+                self.backend.vram_budget_bytes() as f64 / (1024.0 * 1024.0),
+            );
+        }
+        self.spans.push((offset, bytes, handle));
+        Ok(())
+    }
+
+    /// Returns the memory of the span mapped at `offset` to the driver; returns the bytes
+    /// freed, `0` when no span starts there.
+    pub fn unmap(&mut self, offset: usize) -> usize {
+        let Some(at) = self.spans.iter().position(|s| s.0 == offset) else {
+            return 0;
+        };
+        let (_, bytes, handle) = self.spans.swap_remove(at);
+        let _ = unsafe {
+            (self.backend.hal.vmm_page_unmap)(
+                self.backend.raw.as_ptr(),
+                self.ptr_offset(offset),
+                bytes,
+                handle,
+                1,
+            )
+        };
+        bytes
+    }
+
+    pub fn unmap_all(&mut self) -> usize {
+        let offsets: Vec<usize> = self.spans.iter().map(|s| s.0).collect();
+        offsets.into_iter().map(|o| self.unmap(o)).sum()
+    }
+
+    fn assert_within_one_span(&self, offset: usize, len: usize) {
+        assert!(self
+            .spans
+            .iter()
+            .any(|s| s.0 <= offset && offset + len <= s.0 + s.1));
+    }
+
+    /// Queues a copy of `src` to `dst_offset` on `stream`; one mapped span must cover it.
     /// `pinned` says `src` is page-locked and registered with the device, which lets the copy
     /// run without a staging buffer; `src` must then stay alive until `stream` has run it.
     pub fn copy_from_host(
@@ -1624,30 +1753,36 @@ impl PagedVmmRange {
         stream: *mut c_void,
         pinned: bool,
     ) -> Result<()> {
-        if pinned {
-            return self.copy_from_host_async(dst_offset, src, stream);
-        }
         if src.is_empty() {
             return Ok(());
         }
-        assert!(self.all_mapped(self.pages_of(dst_offset, src.len())));
+        self.assert_within_one_span(dst_offset, src.len());
         let rc = unsafe {
-            (self.backend.hal.memcpy_h2d_staged)(
-                self.backend.raw.as_ptr(),
-                self.ptr_offset(dst_offset),
-                src.as_ptr() as *const c_void,
-                src.len(),
-                stream,
-            )
+            if pinned {
+                (self.backend.hal.memcpy_h2d_async)(
+                    self.ptr_offset(dst_offset),
+                    src.as_ptr() as *const c_void,
+                    src.len(),
+                    stream,
+                )
+            } else {
+                (self.backend.hal.memcpy_h2d_staged)(
+                    self.backend.raw.as_ptr(),
+                    self.ptr_offset(dst_offset),
+                    src.as_ptr() as *const c_void,
+                    src.len(),
+                    stream,
+                )
+            }
         };
         if rc != 0 {
-            bail!("dk_memcpy_h2d_staged({}) failed: {rc}", src.len());
+            bail!("copying {} bytes to the device failed: {rc}", src.len());
         }
         Ok(())
     }
 
-    /// Queues a copy of bytes `src_offset..src_offset + dst.len()` to `dst` on `stream`; every
-    /// page they cover must be mapped. With `pinned`, `dst` must stay alive and untouched until
+    /// Queues a copy of bytes `src_offset..src_offset + dst.len()` to `dst` on `stream`; one
+    /// mapped span must cover them. With `pinned`, `dst` must stay alive and untouched until
     /// `stream` has run the copy.
     pub fn copy_to_host(
         &self,
@@ -1659,7 +1794,7 @@ impl PagedVmmRange {
         if dst.is_empty() {
             return Ok(());
         }
-        assert!(self.all_mapped(self.pages_of(src_offset, dst.len())));
+        self.assert_within_one_span(src_offset, dst.len());
         let rc = unsafe {
             if pinned {
                 (self.backend.hal.memcpy_d2h_async)(
@@ -1685,16 +1820,11 @@ impl PagedVmmRange {
     }
 }
 
-impl Drop for PagedVmmRange {
+impl Drop for VmmSpanRange {
     fn drop(&mut self) {
-        self.unmap_pages(0..self.mapped.len(), false);
-        self.release_pool(usize::MAX);
+        self.unmap_all();
         let _ = unsafe {
-            (self.backend.hal.vmm_range_free)(
-                self.backend.raw.as_ptr(),
-                self.base,
-                self.len_bytes(),
-            )
+            (self.backend.hal.vmm_range_free)(self.backend.raw.as_ptr(), self.base, self.len)
         };
     }
 }
@@ -2366,53 +2496,64 @@ fn _check_pod() {
 }
 
 #[cfg(test)]
-mod paged_range_tests {
+mod vmm_range_tests {
     use super::*;
 
-    /// Data written to a page survives other pages being mapped and unmapped around it, a
-    /// pooled page is reused without new memory from the driver, and everything the range
-    /// took is returned.
+    /// A span keeps its data at its address while its neighbours are unmapped and mapped
+    /// again; a run that wraps past the end of a ring reads back contiguously and its
+    /// wrapped part is what the ring's start holds; and both return all their memory.
     #[test]
-    fn pages_keep_their_address_and_pooled_memory_is_reused() {
+    fn spans_keep_their_address_and_a_ring_run_is_contiguous_across_its_end() {
         if CudaBackend::device_count() == 0 {
             return;
         }
         let be = Arc::new(CudaBackend::new(2 << 30).unwrap());
-        // Only CUDA maps pages into a reserved range so far.
+        // Only CUDA maps memory into a reserved range so far.
         if be.kind() != BackendKind::Cuda {
             return;
         }
-        let page = be.vmm_granularity();
+        let gran = be.vmm_granularity();
         let before = be.allocated_vram_bytes();
+        let pattern = |n: usize, salt: usize| -> Vec<u8> {
+            (0..n).map(|i| ((i * 7 + i / 4099 + salt) % 251) as u8).collect()
+        };
         {
-            let mut range = PagedVmmRange::reserve(&be, 5 * page - 100, page).unwrap();
-            assert_eq!(range.num_pages(), 5);
-            assert_eq!(range.pages_of(page - 1, 2), 0..2);
-
-            assert_eq!(range.map_pages(1..3).unwrap(), 2 * page);
-            assert_eq!(be.allocated_vram_bytes(), before + 2 * page);
-            let data: Vec<u8> = (0..page + 64).map(|i| (i % 251) as u8).collect();
+            let mut range = VmmSpanRange::reserve(&be, 6 * gran).unwrap();
+            range.map(0, gran).unwrap();
+            range.map(gran, 3 * gran).unwrap();
+            assert_eq!(be.allocated_vram_bytes(), before + 4 * gran);
+            let data = pattern(2 * gran + 100, 1);
             range
-                .copy_from_host_async(page, &data, be.compute_stream())
+                .copy_from_host(gran + 64, &data, be.compute_stream(), false)
                 .unwrap();
             be.sync_compute().unwrap();
-
-            // Page 2 goes to the pool; page 4 takes its memory, so nothing new is allocated.
-            assert_eq!(range.unmap_pages(2..3, true), page);
-            assert_eq!(range.pooled_bytes(), page);
-            assert_eq!(range.map_pages(4..5).unwrap(), 0);
-            assert_eq!(be.allocated_vram_bytes(), before + 2 * page);
-            assert!(range.is_mapped(1) && !range.is_mapped(2) && range.is_mapped(4));
-
-            let mut back = vec![0u8; page];
+            assert_eq!(range.unmap(0), gran);
+            range.map(4 * gran, 2 * gran).unwrap();
+            let mut back = vec![0u8; data.len()];
             unsafe {
-                be.d2h_copy_sync(&mut back, range.ptr_offset(page)).unwrap();
+                be.d2h_copy_sync(&mut back, range.ptr_offset(gran + 64)).unwrap();
             }
-            assert_eq!(back, data[..page]);
+            assert!(back == data);
+            assert_eq!(range.mapped_bytes(), 5 * gran);
 
-            assert_eq!(range.unmap_pages(0..5, true), 2 * page);
-            assert_eq!(range.release_pool(page), page);
-            assert_eq!(be.allocated_vram_bytes(), before + page);
+            let ring = VmmRing::alloc(&be, 4 * gran, gran).unwrap();
+            assert_eq!(be.allocated_vram_bytes(), before + 9 * gran);
+            let run = pattern(3 * gran, 2);
+            let start = 2 * gran + 12345;
+            ring.copy_from_host(start, &run, be.compute_stream(), false)
+                .unwrap();
+            be.sync_compute().unwrap();
+            let mut back = vec![0u8; run.len()];
+            unsafe {
+                be.d2h_copy_sync(&mut back, ring.ptr_at(start)).unwrap();
+            }
+            assert!(back == run);
+            let wrapped = start + run.len() - ring.len_bytes();
+            let mut low = vec![0u8; wrapped];
+            unsafe {
+                be.d2h_copy_sync(&mut low, ring.ptr_at(0)).unwrap();
+            }
+            assert!(low == run[run.len() - wrapped..]);
         }
         assert_eq!(be.allocated_vram_bytes(), before);
     }

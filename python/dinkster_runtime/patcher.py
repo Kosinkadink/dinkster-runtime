@@ -99,6 +99,9 @@ def _get_ffi() -> ctypes.CDLL:
     lib.dk_backend_hardware_delta_bytes.argtypes = [ctypes.c_void_p]
     lib.dk_backend_hardware_delta_bytes.restype = ctypes.c_size_t
 
+    lib.dk_backend_reclaim_vram.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    lib.dk_backend_reclaim_vram.restype = ctypes.c_size_t
+
     lib.dk_backend_reset_peak_stats.argtypes = [ctypes.c_void_p]
     lib.dk_backend_reset_peak_stats.restype = None
 
@@ -937,6 +940,14 @@ class DinksterBackend:
 
     def reset_peak_stats(self) -> None:
         self._lib.dk_backend_reset_peak_stats(self._handle)
+
+    def reclaim_vram(self, nbytes: int) -> int:
+        """Has the models on this backend give back `nbytes` of device memory without parking.
+
+        Call only while none of them is running. Returns the bytes freed, which is less than
+        asked when they cannot spare that much and still run.
+        """
+        return int(self._lib.dk_backend_reclaim_vram(self._handle, int(nbytes)))
 
 
 class _DinksterUnifiedEngineMixin:
@@ -2886,8 +2897,22 @@ class _EngineResidency:
         return other is self
 
     def partially_unload(self, device_to: Any, memory_to_free: int = 0, force_patch_weights: bool = False) -> int:
+        # A request for part of the memory moves that many weights off the device and leaves the
+        # rest in place; the engine is parked only when that does not free enough.
+        if 0 < memory_to_free and not getattr(self.engine, "is_parked", False):
+            freed = self.engine.backend.reclaim_vram(memory_to_free)
+            if freed >= memory_to_free:
+                logging.info(
+                    "dinkster-runtime engine gave ComfyUI %.0f MiB of %.0f MiB asked and stays loaded, backend holds %.0f MiB",
+                    freed / 2**20,
+                    memory_to_free / 2**20,
+                    self.engine.backend.allocated_vmm_bytes / 2**20,
+                )
+                return freed
+        else:
+            freed = 0
         park = getattr(self.engine, "park_to_host", None)
-        freed = int(park()) if park is not None else 0
+        freed += int(park()) if park is not None else 0
         logging.info(
             "dinkster-runtime engine parked for ComfyUI: freed %.0f MiB of %.0f MiB asked, backend still holds %.0f MiB",
             freed / 2**20,
