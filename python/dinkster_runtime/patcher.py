@@ -963,7 +963,9 @@ class _DinksterUnifiedEngineMixin:
 
     def _ensure_resumed_for_forward(self) -> None:
         if getattr(self, "_handle", None) is not None and self.is_parked:
-            self.resume_on_gpu()
+            # The same activation headroom the engines leave when they first place their blocks;
+            # parking frees the scratch buffers too, and they are allocated again after this.
+            self.resume_on_gpu(1280 << 20)
 
     def attach_adapter_hooks(self, hooks: list[dict[str, Any]]) -> int:
         if not hooks:
