@@ -3336,10 +3336,12 @@ def patch_dinkster_model(
             ctx_h._step = 0
             m_opts["context_handler"] = _RustWindowFusedContextHandler(ctx_h)
 
-        # Evict any lingering PyTorch CLIP/VAE models from VRAM, and load ONLY auxiliary cond models
-        # (keeping the PyTorch UNet/DiT shell at 0 MB GPU VRAM).
+        # Ask ComfyUI for the device memory the engine does not hold yet, and no more: with room
+        # on the card the text encoder, upsampler and VAEs stay loaded for the next prompt, and
+        # when memory is short they are unloaded as before.
         residency = _comfy_engine_residency(mm, engine, model.load_device, model.offload_device)
-        mm.free_memory(1 << 40, model.load_device, keep_loaded=[residency])
+        engine_wants = max(os.path.getsize(checkpoint_path) - residency.model.loaded_size(), 0) + (2 << 30)
+        mm.free_memory(engine_wants, model.load_device, keep_loaded=[residency])
         logging.info(
             "dinkster-runtime before sampling: device free %.0f MiB, backend holds %.0f MiB, engine parked=%s, ComfyUI models loaded=%s",
             mm.get_free_memory(model.load_device) / 2**20,
