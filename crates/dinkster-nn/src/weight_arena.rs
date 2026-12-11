@@ -21,7 +21,7 @@ use dinkster_hal::{VmmRing, VmmSpanRange, VramReclaimer};
 
 const DEFAULT_PAGE_MIB: usize = 32;
 const DEFAULT_LOOKAHEAD_MIB: usize = 128;
-const DEFAULT_SLACK_MIB: usize = 128;
+const DEFAULT_SLACK_MIB: usize = 0;
 
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -68,6 +68,8 @@ pub(crate) struct WeightArena {
     wait_cursor: usize,
     /// A pass started and its last block has not been queued.
     pass_open: bool,
+    /// The first streamed block's copy for the next pass is already queued.
+    prefetched: bool,
     dma_done: Vec<GpuEvent>,
     compute_done: Vec<GpuEvent>,
     parked: bool,
@@ -132,6 +134,7 @@ impl WeightArena {
             next_copy: 0,
             wait_cursor: 0,
             pass_open: false,
+            prefetched: false,
             dma_done,
             compute_done,
             parked: true,
@@ -262,10 +265,39 @@ impl WeightArena {
             // block to carry.
             return Ok((set, 0));
         }
-        // Memory too small for one more resident block lengthens the lookahead, up to a
-        // second whole block.
-        let spare = (avail_bytes - resident_bytes - ring) / self.page * self.page;
-        let ring = (ring + spare).min(round(2 * largest_of(&set)).max(ring));
+        // Blocks come in a few sizes, so trading one resident block for one or two streamed
+        // ones can fill most of what is still left over. Only blocks no larger than the
+        // largest streamed one are traded out, which leaves the ring as it is.
+        let ring_block = largest_of(&set);
+        let room = avail_bytes - ring;
+        while n <= 256 {
+            let mut best: Option<(usize, usize, Option<usize>, usize)> = None;
+            for x in (0..n).filter(|&x| set[x] && self.dev[x].1 <= ring_block) {
+                let base = resident_bytes - self.caps[x];
+                for y in (0..n).filter(|&y| !set[y]) {
+                    let one = base + self.caps[y];
+                    if one > room {
+                        continue;
+                    }
+                    if one > best.map_or(resident_bytes, |b| b.3) {
+                        best = Some((x, y, None, one));
+                    }
+                    for z in (y + 1..n).filter(|&z| !set[z]) {
+                        let two = one + self.caps[z];
+                        if two <= room && two > best.map_or(resident_bytes, |b| b.3) {
+                            best = Some((x, y, Some(z), two));
+                        }
+                    }
+                }
+            }
+            let Some((x, y, z, bytes)) = best else { break };
+            set[x] = false;
+            set[y] = true;
+            if let Some(z) = z {
+                set[z] = true;
+            }
+            resident_bytes = bytes;
+        }
         Ok((set, ring))
     }
 
@@ -350,6 +382,7 @@ impl WeightArena {
             }
         }
         self.pass_open = false;
+        self.prefetched = false;
         self.parked = false;
         self.epoch = self.epoch.wrapping_add(1);
         Ok(())
@@ -432,6 +465,7 @@ impl WeightArena {
         self.on_device.fill(false);
         self.streamed = (0..self.dev.len()).collect();
         self.pass_open = false;
+        self.prefetched = false;
         self.parked = true;
         self.epoch = self.epoch.wrapping_add(1);
     }
@@ -478,6 +512,10 @@ impl WeightArena {
     /// Queues the copy of the `k`th streamed block into the ring. Ring bytes still read by an
     /// earlier streamed block of this pass are written only after that block's completion
     /// event.
+    ///
+    /// `k == streamed.len()` queues the first streamed block again, for the next pass, at the
+    /// next whole lap of the ring: the link then works through the end of this pass and the
+    /// time between passes, where it would otherwise idle.
     fn queue_streamed(&mut self, k: usize) -> Result<()> {
         let ring = self
             .ring
@@ -485,16 +523,22 @@ impl WeightArena {
             .ok_or_else(|| anyhow::anyhow!("weight arena has no ring for a streamed block"))?;
         let ring_len = ring.len_bytes();
         let dma_stream = self.backend.dma_stream();
-        let i = self.streamed[k];
+        let count = self.streamed.len();
+        let i = self.streamed[k % count];
         let (src, pinned) = self.host_block(i)?;
-        let start = self.ring_pos[i];
+        let start = if k < count {
+            self.ring_pos[i]
+        } else {
+            let last = self.streamed[count - 1];
+            (self.ring_pos[last] + self.dev[last].1).div_ceil(ring_len) * ring_len
+        };
         let end = start + src.len();
         let mut p = start;
         let mut j = self.wait_cursor;
         while p < end {
             // Writing position x overwrites what was at x - ring_len, so an earlier block's
             // bytes are safe below its start plus the ring length.
-            let limit = if j < k {
+            let limit = if j < k.min(count) {
                 self.ring_pos[self.streamed[j]] + ring_len
             } else {
                 usize::MAX
@@ -511,7 +555,11 @@ impl WeightArena {
         }
         self.wait_cursor = j;
         self.dma_done[i].record(dma_stream)?;
-        self.next_copy = k + 1;
+        if k < count {
+            self.next_copy = k + 1;
+        } else {
+            self.prefetched = true;
+        }
         Ok(())
     }
 
@@ -522,11 +570,14 @@ impl WeightArena {
             return Ok(());
         };
         self.backend.reset_vmm_high_water();
+        let dma_stream = self.backend.dma_stream();
         if self.pass_open {
             // The last pass stopped part way; its queued work is not covered by an event.
             self.backend.sync_all()?;
+            self.prefetched = false;
         } else {
-            self.compute_done[last].wait_on(self.backend.dma_stream())?;
+            // Nothing later in this pass may overwrite a block the last pass still reads.
+            self.compute_done[last].wait_on(dma_stream)?;
         }
         self.wait_cursor = 0;
         self.pass_open = true;
@@ -534,7 +585,13 @@ impl WeightArena {
             self.backend.sync_all()?;
             *t = std::time::Instant::now();
         }
-        self.queue_streamed(0)
+        if self.prefetched {
+            self.prefetched = false;
+            self.next_copy = 1;
+            Ok(())
+        } else {
+            self.queue_streamed(0)
+        }
     }
 
     /// Ends the pass `begin_pass` started, however it went.
@@ -561,9 +618,8 @@ impl WeightArena {
         if !self.on_device[i] {
             self.compute_done[i].record(compute_stream)?;
             let k = self.stream_idx[i];
-            if k + 1 < self.streamed.len() {
-                self.queue_streamed(k + 1)?;
-            }
+            // After the last streamed block this queues the first one for the next pass.
+            self.queue_streamed(k + 1)?;
         }
         if i + 1 == self.dev.len() && self.pass_open {
             self.pass_open = false;
@@ -574,7 +630,12 @@ impl WeightArena {
                 let streamed: usize = self.streamed.iter().map(|&b| self.dev[b].1).sum();
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 eprintln!(
-                    "weight arena pass: {} of {} blocks resident, ring {} MiB, held {} MiB, transient {} MiB; {} MiB streamed, pass {:.0} ms, link alone would take {:.0} ms at 26.5 GiB/s",
+                    "weight arena pass: budget leaves {} MiB, device reports {} MiB free; {} of {} blocks resident, ring {} MiB, held {} MiB, transient {} MiB; {} MiB streamed, pass {:.0} ms, link alone would take {:.0} ms at 26.5 GiB/s",
+                    self.backend
+                        .vram_budget_bytes()
+                        .saturating_sub(self.backend.allocated_vram_bytes())
+                        >> 20,
+                    self.backend.free_hardware_vram_bytes() >> 20,
                     self.num_resident(),
                     self.dev.len(),
                     self.ring.as_ref().map_or(0, |r| r.len_bytes()) >> 20,
