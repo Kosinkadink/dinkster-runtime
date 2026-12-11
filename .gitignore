@@ -13,3 +13,5 @@ benches/**/Cargo.lock
 *.npy
 __pycache__/
 .DS_Store
+benches/results/comfy_server/*_logs/
+benches/results/comfy_server/.sha256_cache/

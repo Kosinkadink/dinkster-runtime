@@ -1,0 +1,42 @@
+"""ComfyUI node that routes a loaded diffusion model through dinkster-runtime.
+
+Measurement tooling for `benches/comfy_server/client.py`, not a product node. The node sits
+between a model loader and its consumers; the rest of the workflow is the stock one.
+`DINKSTER_RUNTIME_PYTHON` names the directory holding the `dinkster_runtime` package and
+`DINKSTER_FFI_LIB` the built library.
+"""
+import os
+import sys
+
+import folder_paths
+
+
+class DinksterRuntimeRoute:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "unet_name": (folder_paths.get_filename_list("diffusion_models"),),
+            }
+        }
+
+    RETURN_TYPES = ("MODEL",)
+    FUNCTION = "route"
+    CATEGORY = "benchmark"
+
+    def route(self, model, unet_name):
+        package_dir = os.environ.get("DINKSTER_RUNTIME_PYTHON")
+        if package_dir and package_dir not in sys.path:
+            sys.path.insert(0, package_dir)
+        from dinkster_runtime.patcher import patch_dinkster_model
+
+        checkpoint = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
+        patched, engine = patch_dinkster_model(model, checkpoint, attn_mode=os.environ.get("DINKSTER_ATTN_MODE", "flash"))
+        # The engine lives as long as the patched model does.
+        patched.model_options.setdefault("dinkster_runtime_engine", engine)
+        return (patched,)
+
+
+NODE_CLASS_MAPPINGS = {"DinksterRuntimeRoute": DinksterRuntimeRoute}
+NODE_DISPLAY_NAME_MAPPINGS = {"DinksterRuntimeRoute": "Route Model Through dinkster-runtime"}
