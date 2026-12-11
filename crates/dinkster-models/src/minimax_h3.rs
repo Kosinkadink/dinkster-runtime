@@ -1572,6 +1572,16 @@ fn adaln_t_key(t: f32) -> u32 {
     (t.clamp(-1.0, 2.0) * 1_000_000.0).round() as i32 as u32
 }
 
+/// The cached key for timestep `t`, if any. A neighbouring key counts: the same timestep
+/// reaches the cache through different float arithmetic at warm-up and at each step, and a
+/// value at a rounding boundary would otherwise miss and evaluate every layer again.
+fn adaln_cached_key<V>(cache: &BTreeMap<u32, V>, t: f32) -> Option<u32> {
+    let k = adaln_t_key(t);
+    [k, k.wrapping_sub(1), k.wrapping_add(1)]
+        .into_iter()
+        .find(|c| cache.contains_key(c))
+}
+
 enum AdalnBackend {
     /// Curve-pruned checkpoints (`adaln_t_table` [1025, 8]): ~154 MiB in host RAM, evaluates ANY `unique_t` in <1.5 ms!
     Curve {
@@ -1630,7 +1640,7 @@ impl AdalnBackend {
         let mut missing: Vec<f32> = t_vals
             .iter()
             .copied()
-            .filter(|&t| !cache.contains_key(&adaln_t_key(t)))
+            .filter(|&t| adaln_cached_key(cache, t).is_none())
             .collect();
         missing.sort_by(|a, b| adaln_t_key(*a).cmp(&adaln_t_key(*b)));
         missing.dedup_by(|a, b| adaln_t_key(*a) == adaln_t_key(*b));
@@ -1944,7 +1954,9 @@ impl AdalnBackend {
                 };
                 let out_dim = 18 * HIDDEN_SIZE;
                 for (t_slot, &tv) in unique_t.iter().enumerate() {
-                    let (b_raw, f_raw) = &cache[&adaln_t_key(tv)];
+                    let key = adaln_cached_key(cache, tv)
+                        .expect("prehoist cached every timestep of the step");
+                    let (b_raw, f_raw) = &cache[&key];
                     for bi in 0..NUM_LAYERS {
                         let dst_blk =
                             &mut block_mods[bi * block_mod_stride..(bi + 1) * block_mod_stride];
@@ -3180,7 +3192,7 @@ impl MiniMaxH3Model {
         }
         let need_repack = match &self.adaln {
             AdalnBackend::Unpruned { cache, .. } => {
-                t_vals.iter().any(|&t| !cache.contains_key(&adaln_t_key(t)))
+                t_vals.iter().any(|&t| adaln_cached_key(cache, t).is_none())
             }
             _ => false,
         };

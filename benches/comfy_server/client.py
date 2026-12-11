@@ -327,6 +327,12 @@ def main() -> None:
         "driver_version": device.driver_version(),
         "comfyui_commit": git_head(Path(args.comfy_dir)),
         "dinkster_runtime_commit": git_head(HERE),
+        "ffi_lib_sha256": hashlib.sha256(Path(args.ffi_lib).read_bytes()).hexdigest(),
+        "ffi_lib_links": sorted(
+            line.split()[0]
+            for line in subprocess.run(["ldd", args.ffi_lib], capture_output=True, text=True).stdout.splitlines()
+            if "cublas" in line or "libcuda" in line
+        ),
         "checkpoints_sha256": checkpoints,
         "order": order,
         "device_memory_left_spread_mib": (max(left) - min(left)) * 1024,
