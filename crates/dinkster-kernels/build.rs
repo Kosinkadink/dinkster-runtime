@@ -332,6 +332,7 @@ fn is_heavy_cutlass_tu(stem: &str) -> bool {
             | "fa2_fwd_hdim96"
             | "fa2_fwd_hdim128"
             | "fa2_fwd_hdim192"
+            | "fa2_fwd_hdim256"
     )
 }
 
@@ -748,6 +749,7 @@ fn main() {
         ("fa2_fwd_hdim96", "cuda/fa2/fa2_fwd_hdim96.cu"),
         ("fa2_fwd_hdim128", "cuda/fa2/fa2_fwd_hdim128.cu"),
         ("fa2_fwd_hdim192", "cuda/fa2/fa2_fwd_hdim192.cu"),
+        ("fa2_fwd_hdim256", "cuda/fa2/fa2_fwd_hdim256.cu"),
         ("fa2_splitkv", "cuda/fa2/fa2_splitkv.cu"),
         ("fa2_splitkv_bf16_hdim128", "cuda/fa2/fa2_splitkv_bf16_hdim128.cu"),
         ("fa2_splitkv_fp16_hdim64", "cuda/fa2/fa2_splitkv_fp16_hdim64.cu"),
