@@ -31,13 +31,15 @@
 ## Current State of `main` and Open Pull Requests
 
 ### Open Pull Requests on `Kosinkadink/dinkster-runtime`
-PR `#14` (ROCm single-op parity suite, `benches/rocm`), PR `#15` (Intel XPU conv and layout kernels), PR `#17` (Intel XPU INT8 matrix kernels and sparse attention), and PR `#18` (deterministic `cuBLASLt` plan selection by default in `dk_cuda_init_device`, [crates/dinkster-hal/cuda/hal.cu](../crates/dinkster-hal/cuda/hal.cu)) are on `main` at the baseline commit. `#18` gives the CUDA parity gates below the same kernel on every run. No step in this roadmap waits for a pull request. Three pull requests are open, all for other backends. Each belongs to that backend's long-lived branch, described in the order below:
-- **PR `#19` (`rocm-wmma-int8-gemm`), AMD ROCm, ready for review**: the fused INT8 GEMM with dequant epilogue on RDNA4 matrix cores. It is contained in new ROCm files, one `benches/rocm` test, and the ROCm module of the kernel table, so it may merge now. The AMD work after it stays on the AMD branch.
-- **PR `#12` (`metal-tier23-2332`), Apple Metal, draft**: work on it continues as the Metal branch, where its audit of `fastMathEnabled = YES` integer bit-pattern NaN/Inf checks and `alignas(16)` threadgroup casts is closed. It merges with the other backend branches, and it interrupts no step in this roadmap.
-- **PR `#6` (`vulkan-kernels-2332`), Vulkan, draft, paused by the repository owner on `2026-12-10`**: its three HAL/TDR audit items stay open and its branch stays as it is until the repository owner resumes it. The owner placed the AMD and Intel work ahead of it.
+PR `#14` (ROCm single-op parity suite, `benches/rocm`), PR `#15` (Intel XPU conv and layout kernels), PR `#17` (Intel XPU INT8 matrix kernels and sparse attention), and PR `#18` (deterministic `cuBLASLt` plan selection by default in `dk_cuda_init_device`, [crates/dinkster-hal/cuda/hal.cu](../crates/dinkster-hal/cuda/hal.cu)) are on `main` at the baseline commit. PR `#19` (fused INT8 GEMM with dequant epilogue on RDNA4 matrix cores) merged after it, in `af95ed2`; it changes no file this document anchors a line in. Six pull requests are open, all drafts:
+- **PR `#20` (`shared-memory-ledger-2374`), CUDA and backend-neutral**: the cross-process ledger, reclaim handshake, and disk eviction. It also changes [crates/dinkster-nn/src/streamer.rs](../crates/dinkster-nn/src/streamer.rs) by `952` lines and edits `16` model files. See "Unified CUDA Memory System" below for which part of it stands.
+- **PR `#22` (`pytorch-fallback-streamer-2374`), stacked on `#20`, and PR `#23` (`block-graph-builder-2374`)**: held until the unified CUDA memory system has passed its gates.
+- **PR `#21` (`amd-rocm`), AMD ROCm**: the AMD long-lived branch. Outside ROCm files it changes only the ROCm module of the kernel table.
+- **PR `#12` (`metal-tier23-2332`), Apple Metal**: work on it continues as the Metal branch, where its audit of `fastMathEnabled = YES` integer bit-pattern NaN/Inf checks and `alignas(16)` threadgroup casts is closed. It merges with the other backend branches, and it interrupts no step in this roadmap.
+- **PR `#6` (`vulkan-kernels-2332`), Vulkan, paused by the repository owner on `2026-12-10`**: its three HAL/TDR audit items stay open and its branch stays as it is until the repository owner resumes it. The owner placed the AMD and Intel work ahead of it.
 
 A CUDA or backend-neutral change edits the files it shares with these branches without waiting, and each branch catches up by merging `main` into itself:
-- **`KernelVtable`** ([crates/dinkster-kernels/src/vtable.rs](../crates/dinkster-kernels/src/vtable.rs)): the ROCm, Metal, Intel XPU, and Vulkan tables on `main` end in `..CPU_STUB_KERNEL_VTABLE`, and the tables in `#6`, `#12`, and `#19` keep that ending. A new field needs an entry only in `CPU_STUB_KERNEL_VTABLE` and in the CUDA table, which lists every field; the other backends inherit the stub. Each of the three branches edits only its own backend module in that file.
+- **`KernelVtable`** ([crates/dinkster-kernels/src/vtable.rs](../crates/dinkster-kernels/src/vtable.rs)): the ROCm, Metal, Intel XPU, and Vulkan tables on `main` end in `..CPU_STUB_KERNEL_VTABLE`, and the tables in `#6`, `#12`, and `#21` keep that ending. A new field needs an entry only in `CPU_STUB_KERNEL_VTABLE` and in the CUDA table, which lists every field; the other backends inherit the stub. Each of the three branches edits only its own backend module in that file.
 - **`HalDriverVtable`** ([crates/dinkster-hal/src/vtable.rs](../crates/dinkster-hal/src/vtable.rs)): all six tables list every field, so a new field needs an entry in each table on `main`, using the `cpu_stubs` function for a backend the change does not implement. `#6` replaces `cpu_stubs` entries in the Vulkan table, so its branch resolves that conflict when it resumes.
 - **Build scripts and dispatch wrappers**: `#6` also edits [crates/dinkster-hal/build.rs](../crates/dinkster-hal/build.rs), [crates/dinkster-kernels/build.rs](../crates/dinkster-kernels/build.rs), and [crates/dinkster-kernels/src/lib.rs](../crates/dinkster-kernels/src/lib.rs). The Linux `cuBLASLt` `dlopen` switch, the Windows CUDA build caching, and the CPU kernel trace edit those files and do not wait for it.
 
@@ -69,21 +71,22 @@ Model implementations in [crates/dinkster-models/src/](../crates/dinkster-models
 
 ## Order of Work
 
-CUDA is the main purpose of this roadmap. One thread works the CUDA and backend-neutral steps in order and lands them on `main`. Every other backend is worked in parallel on its own long-lived branch and merges into `main` only after step 4 has passed its gate, so no review or merge for another backend interrupts the CUDA steps. The sections below follow the layout of the code, not this order.
+CUDA is the main purpose of this roadmap. One thread works the CUDA and backend-neutral steps in order and lands them on `main`. Every other backend is worked in parallel on its own long-lived branch and merges into `main` only after step 5 has passed its gate, so no review or merge for another backend interrupts the CUDA steps. The sections below follow the layout of the code, not this order.
 
 **CUDA and backend-neutral steps (one thread, landing on `main`)**
 
 Each step starts after the step before it has passed its acceptance gate.
 
-1. Cross-process shared memory ledger, reclaim handshake, and disk-backed host-RAM eviction, then idle GPU-worker recycling in `Kosinkadink/dinkster`.
-2. CUDA PyTorch fallback streamer. It shares one acceptance gate with step 1, measured on CUDA.
-3. Declarative block-graph builder, then the newly added upstream models (the `Ideogram 4 / 4.6` dogfood gate needs the builder; `Direct3D-V3` and `BiRefNet-v2` do not).
-4. Windows CUDA build caching and cold-compile sharding.
-5. Cross-generation CUDA packaging and kernels, one architecture at a time as its test card or RunPod instance is available. The repository owner placed this step last. Because it follows step 4, it decides how the `cu129` build uses the Windows object cache, whose manifest records one set of `NvccCaps`, and the cold-build time in the step 4 gate is measured again once this step's translation units exist.
+1. The two `MiniMax-H3` unpruned BF16 defects in "Unified CUDA Memory System" below, each a small change, followed by a rerun of the pressure table there. The rerun is what confirms or refutes the stated causes, so it comes before any larger memory work.
+2. Unified CUDA memory system (`PhysicalVmmPool` + `WeightArena`), with the cross-process shared memory ledger, reclaim handshake, and disk-backed host-RAM eviction built into it, then idle GPU-worker recycling in `Kosinkadink/dinkster`.
+3. CUDA PyTorch fallback streamer, on the memory system of step 2.
+4. Declarative block-graph builder, then the newly added upstream models (the `Ideogram 4 / 4.6` dogfood gate needs the builder; `Direct3D-V3` and `BiRefNet-v2` do not).
+5. Windows CUDA build caching and cold-compile sharding.
+6. Cross-generation CUDA packaging and kernels, one architecture at a time as its test card or RunPod instance is available. The repository owner placed this step last. Because it follows step 5, it decides how the `cu129` build uses the Windows object cache, whose manifest records one set of `NvccCaps`, and the cold-build time in the step 5 gate is measured again once this step's translation units exist.
 
 **Other backends (one long-lived branch each, worked in parallel)**
 
-- **AMD ROCm**: the RDNA4 native WMMA kernels on the `RX 9070 XT`. The ROCm follow-up for the PyTorch fallback streamer and the ROCm pinned-quota refusal of the ledger start once step 2 is on `main` and the branch has caught up. The ROCm `Vsa2` receipt follows once step 3 is on `main`.
+- **AMD ROCm**: the RDNA4 native WMMA kernels on the `RX 9070 XT`. The ROCm follow-up for the PyTorch fallback streamer and the ROCm pinned-quota refusal of the ledger start once step 3 is on `main` and the branch has caught up. The ROCm `Vsa2` receipt follows once step 4 is on `main`.
 - **CPU**: the CPU backend. Its kernel trace runs on CUDA and delays no CUDA step.
 - **Apple Metal**: PR `#12`.
 - **Intel XPU**: `#15` and `#17` are on `main`. No section of this roadmap covers further Intel work; the receipt cited below shows what is left.
@@ -92,10 +95,11 @@ Each step starts after the step before it has passed its acceptance gate.
 How a backend branch is worked:
 
 - It keeps one draft pull request open from its first commit. The CI workflows run on pull requests and on pushes to `main`, not on pushes to other branches, so the draft pull request is what gives each push a CI run. It is not a request to merge.
-- It catches up by merging `main` into itself when a CUDA step lands, and resolves the conflicts there. Nothing goes from the branch to `main` before step 4 has passed its gate.
+- It catches up by merging `main` into itself when a CUDA step lands, and resolves the conflicts there. Nothing goes from the branch to `main` before step 5 has passed its gate.
 - It may change shared code when its result needs that, for example the weight-tiling hook in `exec_linear` ([crates/dinkster-nn/src/linear_exec.rs](../crates/dinkster-nn/src/linear_exec.rs#L508)) that the fastest AMD INT8 path needs. Each change outside the backend's own directories and its own module of the kernel and HAL tables is listed in the draft pull request. Before the branch merges, the repository owner is told of every change on that list, and the merge waits until the owner has discussed them.
 - A piece of work on it is finished when its measured result is committed on the branch, not when it is merged.
-- After step 4, the branches merge into `main` one at a time, each as one pull request with its conflicts resolved against `main` as it stands then, and only after the discussion of its shared-code changes described above.
+- While step 2 is open, a backend branch adds no new device-allocation path and builds nothing on the internals of `BlockStreamer`, `exec_linear`, or `exec_conv`: step 2 replaces how all three obtain weight memory, and work built on the old form is redone.
+- After step 5, the branches merge into `main` one at a time, each as one pull request with its conflicts resolved against `main` as it stands then, and only after the discussion of its shared-code changes described above.
 
 ### Result Every Backend Reports: Step Time Against PyTorch
 
@@ -104,6 +108,91 @@ The result that counts for a backend is how it compares with PyTorch on the same
 - [benches/xpu/latency_vs_torch.py](../benches/xpu/latency_vs_torch.py) is the model for this measurement, and [benches/results/xpu/latency_vs_torch.json](../benches/results/xpu/latency_vs_torch.json) is the only such receipt on `main`. It records an `Intel Arc B570` taking `1.05x` (`Z-Image`) to `1.59x` (`SDXL`) of PyTorch's time across the five families it measures, so Intel XPU is behind PyTorch on all five.
 - ROCm and Metal have no such receipt on `main`. Their branches add one before any other result is claimed.
 - The acceptance gates in the sections below were written before this rule and measure parity and throughput. Each backend's gate also includes this comparison.
+
+---
+
+## Unified CUDA Memory System (`PhysicalVmmPool` + `WeightArena`)
+
+One mechanism in `crates/dinkster-hal` and `crates/dinkster-nn` owns weight residency, paging inside a block, workspace growth, and stage parking, so that model code holds no memory-management logic. None of `PhysicalVmmPool`, `WeightArena`, `ManagedWorkspace`, or `OpPageTape` exists on `main` or on any open branch; all four are new.
+
+What `main` does instead, counted at the baseline commit:
+
+- [crates/dinkster-models/src/](../crates/dinkster-models/src/) calls `VmmAllocation::alloc` directly `251` times in `31` files, defines `park_to_host` `77` times, and in `8` places computes free memory as `vram_budget_bytes() - allocated_vram_bytes()`. One line in the crate consults `free_hardware_vram_bytes()`. Each model decides when to park, so each can decide wrongly.
+- `dk_vmm_alloc` ([crates/dinkster-hal/cuda/hal.cu](../crates/dinkster-hal/cuda/hal.cu#L1285-L1334)) reserves an address range, creates one handle, maps it, and sets access for every allocation, and `dk_vmm_free` unmaps, releases, and frees the range.
+
+### Measured Failure: `MiniMax-H3` Unpruned BF16 Through `patch_dinkster_model`
+
+Measured on an `RTX PRO 6000 Blackwell` (RipperPC), checkpoint `minimax_h3_fl2va_bf16.safetensors` (`66280487368` bytes, `61.73 GiB`), 5 `euler` steps, `budget_gib=90.0`, against ComfyUI `9088485` with `comfy-aimdo` enabled. Another process held the rest of the card. The script was new and this was its first run.
+
+| Device memory left | ComfyUI steady step | `dinkster-runtime` steady step |
+| --- | --- | --- |
+| whole card (`89.45 GiB`) | `1008 ms` | `3496 ms` |
+| `47.45 GiB` | `1027 ms` | `3469 ms` |
+| `31.45 GiB` | `1288 ms` | fails: `VMM alloc of 506.00 MiB refused (rc=-102)` in `dk_h3_prehoist_sigmas` |
+| `15.45 GiB` | `1910 ms` | fails the same way |
+
+Two causes, read from the source and not yet confirmed by a rerun:
+
+1. **The Python wrapper warms the AdaLN cache under the wrong key, so every step misses.**
+   - The engine keys its cache on `t = 1 - sigma`: `build_step_seg_ids_and_unique_t` ([crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs#L1167-L1176)) computes `t_v = 1.0 - sigma_v` and `t_a = 1.0 - sigma_a`, and the native sampler prehoists `tv`, `ta`, and their `cond_noise_aug` clamps ([crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs#L5257-L5269)).
+   - `_diffusion_model_wrapper` ([python/dinkster_runtime/patcher.py](../python/dinkster_runtime/patcher.py#L3306-L3315)) passes the raw sigmas plus `0.0`, `0.999`, `1.0`, and the current sigma, and `dk_h3_prehoist_sigmas` ([crates/dinkster-ffi/src/lib.rs](../crates/dinkster-ffi/src/lib.rs#L594-L616)) forwards them unchanged as timesteps. The audio timestep `1 - time_shift_sigma(sigma, 12.0, 3.0)` is never sent.
+   - On each step `AdalnBackend::eval_step_mods` ([crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs#L1868-L1873)) therefore finds its timesteps missing and calls `prehoist`, which reads, packs, and uploads the `adaln_proj` weights of all `50` layers again ([crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs#L1579-L1740)): `50 x 496.5 MiB = 24.24 GiB` per step.
+   - Two observations fit this: the gap to ComfyUI is `3496 - 1008 = 2488 ms`, and the runtime used `42.47 GiB` of device memory where ComfyUI used `63.06 GiB` for the same checkpoint, which is what leaving `24.24 GiB` of weights off the device looks like.
+   - *Fix*: send the exact `1.0 - sv` and `1.0 - sa` set with the same clamps the native sampler uses, key `last_h3_prehoist` on `sample_sigmas` and not on the current sigma, and collect the `50` per-layer outputs in one device buffer with one `download_vec` in place of the `50` downloads at [crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs#L1735). `budget_gib` in `patch_dinkster_model` ([python/dinkster_runtime/patcher.py](../python/dinkster_runtime/patcher.py#L2686)) defaults to the device's physical memory in place of `24.0`.
+2. **The park decision ignores memory other processes hold, so a `506 MiB` allocation is refused.**
+   - `prehoist_timesteps` ([crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs#L2941-L2948)) parks the model first only when `vram_budget_bytes() - allocated_vram_bytes()` is under `1280 MiB`. With a `90 GiB` budget and another process on the card, that difference is tens of GiB while the device has under `506 MiB` free, so it does not park, and `VmmAllocation::alloc` of `adaln_slot_bytes` ([crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs#L1658-L1663)) is refused.
+   - The same arithmetic is at [crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs#L2566), [crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs#L2912), [crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs#L4443), and [crates/dinkster-models/src/ltx2.rs](../crates/dinkster-models/src/ltx2.rs#L1492-L1495).
+   - *Fix*: take the minimum with `free_hardware_vram_bytes()` at each of those places. Step 2 then removes the places.
+
+The table is rerun after these two fixes and before step 2 starts. If the whole-card step does not come down to ComfyUI's, cause 1 is incomplete and is investigated before any design below is built on it.
+
+### Design
+
+1. **One `PhysicalVmmPool` per GPU.**
+   - It owns the device's physical memory as `32 MiB` handles (`16 x 2 MiB`, the size `comfy-aimdo` pages at) and is the only caller of `cuMemCreate` and `cuMemRelease`.
+   - Every device allocation in `dinkster-runtime` goes through it: weights, `AnimateDiff`, `ControlNet`, `AdapterHookRuntime`, step caches, `MultiGpuCommClique`, and activation workspaces (`ManagedWorkspace`). Its free figure is the minimum of the budget, live `free_hardware_vram_bytes()`, the WDDM `D3DKMT` local budget, and the cross-process ledger.
+   - When a workspace, adapter, peer buffer, or another process needs `X` bytes that are not free, the pool reclaims `ceil(X / 32 MiB)` clean weight pages from `WeightArena`s by unmapping them, with no device-to-host copy, because the host mirror already holds them. An allocation is refused only when the workspace plus one operation's slice of weights does not fit the device.
+2. **One `WeightArena` per model, for every model.**
+   - A model packs all its weights into one reserved address range (`cuMemAddressReserve`, no physical memory up front) backed by one host mirror or file mapping: stem, repeated blocks, head, and side stages such as `adaln_proj`, `TokenRefiner`, and `TextConnector`. Every `LinearSpec`, `ConvSpec`, and norm offset stays `(base_va + offset, byte_len)`.
+   - `watermark_pages` against `total_pages` selects how it runs:
+     - *Full residency* (`watermark == total_pages`): no per-operation lock or driver call, and multi-block CUDA Graph capture and replay as today.
+     - *Partial residency*: pages `0..W` stay mapped at fixed addresses and replay CUDA Graphs; pages `W..N` stream on `dma_stream` ahead of use, in the order recorded on the first pass (`OpPageTape`).
+     - *One block larger than free memory*: `exec_linear` and `exec_conv` map only the pages of the operation they run, and a single matrix larger than the free pages is run in output-channel tiles through the `tile_n` path `exec_linear` already has ([crates/dinkster-nn/src/linear_exec.rs](../crates/dinkster-nn/src/linear_exec.rs)).
+3. **Behaviour that must not regress**: multi-GPU peer access on pooled pages (`UlyssesAttentionContext`); window-fused context windows, where each streamed region runs across all `K` windows before its pages are released, so offloaded weights cross PCIe once per step and not `K` times; per-lane LoRAs through `AdapterHookRuntime` with no repacking of base weights on page-in; cancellation checked at every graph chunk and page burst; and `NonLocal` spill of `0 MiB` under WDDM, WSL2, and RDP.
+4. **Other backends later**: `hipMemAddressReserve` on ROCm and sparse buffer binding on Vulkan mirror the CUDA calls. Backends that cannot remap device memory (Metal, Intel XPU) implement the same `WeightArena` interface with a staging ring inside `exec_linear` and `exec_conv`. A CUDA device that reports `vmm_supported == 0` ([crates/dinkster-hal/cuda/hal.cu](../crates/dinkster-hal/cuda/hal.cu#L867-L870)) needs that same staging form, so it is part of this step and not deferred.
+
+### What the CUDA Documentation and `comfy-aimdo` Source Add
+
+- **Access is set per mapping, not per handle.** `cuMemSetAccess` takes an address range, and the driver documentation says of `cuMemUnmap`: "Any new mapping to this virtual address will need to have access granted through cuMemSetAccess, as all mappings start with no accessibility setup." A pooled handle saves `cuMemCreate`; each page-in still costs `cuMemMap` plus `cuMemSetAccess` for the device and every peer. Both are timed on Linux and on WDDM before the page size is fixed.
+- **One handle is one page.** `cuMemMap` requires offset `0`, and `cuMemUnmap` must cover the whole range that was mapped, so a page is mapped and unmapped whole and cannot be carved from a larger handle.
+- **`comfy-aimdo` does not pool model pages.** At `8d6077b` its `vbar_fault` (`src/model-vbar.c`) calls `cuMemCreate`, `cuMemMap`, and `cuMemSetAccess` for each `32 MiB` page it brings in, and eviction synchronizes the context once with `cuCtxSynchronize`, then calls `cuMemUnmap` and `cuMemRelease` for each page. The ComfyUI times in the table above include that cost. Pooling handles is therefore an optimisation to measure, not something parity requires.
+- **A pooled handle that is not mapped still holds physical memory.** It is counted in the ledger as held by this process, and the pool releases such handles to the driver when another process or PyTorch needs the memory.
+- **Three allocation paths bypass VMM today** and need a home in the pool or a stated exemption: `cudaMalloc` at [crates/dinkster-hal/cuda/hal.cu](../crates/dinkster-hal/cuda/hal.cu#L1506), the `cudaMallocAsync` CUTLASS workspace at [crates/dinkster-kernels/cuda/ck/ops/cutlass_gemm_common.cuh](../crates/dinkster-kernels/cuda/ck/ops/cutlass_gemm_common.cuh#L279) (taken when the preset workspace is too small), and whatever cuBLASLt and the CUDA context allocate internally.
+- **`comfy-aimdo`'s ROCm build remaps the range `PROT_NONE` after every unmap** (`unmap_workaround` in `src/plat.h`) to work around ROCm unmap behaviour. The ROCm `WeightArena` needs the same check.
+
+### Review Invariants
+
+A change that implements this section is checked against these five before anything else:
+
+1. **No page is unmapped while a stream still has work queued against it.** `cuMemUnmap` takes effect at once on the host side. Each mapped page records the stream and event of its last use, and the pool waits on that event before unmapping. `cuCtxSynchronize` before unmapping, as `comfy-aimdo` does, is the correct slow form and the reference the fenced form is tested against.
+2. **No `cuMemCreate` or `cuMemRelease` in the step loop.** Steady-state streaming calls only `cuMemUnmap`, `cuMemMap`, and `cuMemSetAccess`. A counter of create and release calls is asserted `0` across steps `1..N` in the gates.
+3. **A captured CUDA Graph never outlives a page it reads.** Graphs may hold pointers only into pages below the watermark. Lowering the watermark invalidates every captured chunk that touches a page at or above the new value before that page is unmapped. `BlockStreamer::invalidate_graphs` ([crates/dinkster-nn/src/streamer.rs](../crates/dinkster-nn/src/streamer.rs#L1280-L1283)) is today's whole-model form of this.
+4. **The host mirror respects the pinned quota.** `compute_pinned_host_quota_bytes` ([crates/dinkster-hal/cuda/hal.cu](../crates/dinkster-hal/cuda/hal.cu#L489-L516)) allows `35%` of RAM under WDDM and WSL2 (and `45%` of the `NonLocal` budget) and `75%` on bare-metal Linux, so a `61.73 GiB` checkpoint cannot be pinned whole on a `64 GiB` machine under either. `WeightArena` pins up to the quota and streams the unpinned tail through the existing `2 x 32 MiB` staging ring, which is where `dk_host_register_pinned` already sends callers when it returns `-106` ([crates/dinkster-hal/cuda/hal.cu](../crates/dinkster-hal/cuda/hal.cu#L1603-L1608)).
+5. **Model code allocates nothing itself.** After migration, [crates/dinkster-models/src/](../crates/dinkster-models/src/) contains no `VmmAllocation::alloc` outside `WeightArena` and `ManagedWorkspace` and no `vram_budget_bytes() - allocated_vram_bytes()`. The counts start at `251` and `8`; CI fails when either is above `0` once the last family has moved, and the counts are reported per family as each moves.
+
+### Acceptance Gates (CUDA)
+
+1. **`MiniMax-H3` unpruned BF16 (`61.73 GiB`) through `patch_dinkster_model`** at whole card, `47 GiB`, `31 GiB`, and `15 GiB` of device memory left: `0` refused allocations, single-step `cosine_sim >= 0.9995`, and a steady step equal to or faster than ComfyUI with `comfy-aimdo` at every point, with both sides measured in the same session. The ComfyUI figures to beat from the first run are `1008 ms`, `1027 ms`, `1288 ms`, and `1910 ms`.
+2. **Block larger than free memory**: a synthetic or mixture-of-experts block whose bytes exceed `60%` of free physical memory runs with `0` out-of-memory errors through per-operation paging.
+3. **UNet with attachments**: `ConvUNetEngine` with `SDXL`, `ControlNet`, `AnimateDiff`, and a bypass LoRA runs with free physical memory capped below the total weight size (for example `4.5 GiB` free), and the process's device memory reported by NVML, less the pool's mapped and pooled bytes, stays within the CUDA context baseline measured before any model loads.
+4. **No regression when everything fits**: `Flux`, `Wan`, `SDXL`, and `Z-Image` full-residency steady steps within `1%` of `main` at the baseline commit, and the 2-GPU Ulysses parity and speedup test passes.
+5. **Review invariants 2 and 5** hold by their counters.
+
+### What Stands of the Open CUDA Pull Requests
+
+- **PR `#20`**: the ledger, the reclaim handshake, and disk eviction stand, and `PhysicalVmmPool` reads and writes the ledger directly. Its changes to `BlockStreamer` and to `16` model files are reviewed against this section; whatever `WeightArena` replaces is dropped and not merged first.
+- **PR `#22`** is stacked on `#20` and streams PyTorch weights through the ring streamer. It is rebuilt on `WeightArena` pages once gate 1 passes.
+- **PR `#23`** allocates per graph through `VmmAllocation`. It moves to `ManagedWorkspace` and `WeightArena` with the rest of the model code.
 
 ---
 
