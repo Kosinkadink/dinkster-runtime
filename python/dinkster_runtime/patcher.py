@@ -8,6 +8,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -214,6 +215,14 @@ def _get_ffi() -> ctypes.CDLL:
 
     lib.dk_ltx2_engine_num_resident.argtypes = [ctypes.c_void_p]
     lib.dk_ltx2_engine_num_resident.restype = ctypes.c_size_t
+    lib.dk_ltx2_mapped_vmm_bytes.argtypes = [ctypes.c_void_p]
+    lib.dk_ltx2_mapped_vmm_bytes.restype = ctypes.c_size_t
+    lib.dk_ltx2_is_parked.argtypes = [ctypes.c_void_p]
+    lib.dk_ltx2_is_parked.restype = ctypes.c_int32
+    lib.dk_ltx2_park_to_host.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+    lib.dk_ltx2_park_to_host.restype = ctypes.c_int32
+    lib.dk_ltx2_resume_on_gpu.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+    lib.dk_ltx2_resume_on_gpu.restype = ctypes.c_int32
 
     lib.dk_ltx2_prehoist_sigmas.argtypes = [
         ctypes.c_void_p,
@@ -1609,6 +1618,26 @@ class DinksterLtx2Engine:
         self._preproc_text_cache[cache_key] = cat_cpu
         return cat_cpu.to(device=context_torch.device)
 
+    @property
+    def mapped_vmm_bytes(self) -> int:
+        return int(self._lib.dk_ltx2_mapped_vmm_bytes(self._handle))
+
+    @property
+    def is_parked(self) -> bool:
+        return bool(self._lib.dk_ltx2_is_parked(self._handle) != 0)
+
+    def park_to_host(self) -> int:
+        freed = ctypes.c_size_t(0)
+        if self._lib.dk_ltx2_park_to_host(self._handle, ctypes.byref(freed)) != 0:
+            _raise_last_err(self._lib, "dk_ltx2_park_to_host")
+        return int(freed.value)
+
+    def resume_on_gpu(self, headroom_bytes: int = 256 << 20) -> int:
+        mapped = ctypes.c_size_t(0)
+        if self._lib.dk_ltx2_resume_on_gpu(self._handle, int(headroom_bytes), ctypes.byref(mapped)) != 0:
+            _raise_last_err(self._lib, "dk_ltx2_resume_on_gpu")
+        return int(mapped.value)
+
     def forward_velocity(
         self,
         video_x: Any,
@@ -1620,6 +1649,9 @@ class DinksterLtx2Engine:
         attn_meta: dict[str, Any],
     ) -> Any:
         import torch
+
+        if self.is_parked:
+            self.resume_on_gpu()
 
         dev = video_x.device
         vid_dtype = video_x.dtype
@@ -2741,7 +2773,7 @@ class _EngineResidency:
         if getattr(self.engine, "is_parked", False):
             return 0
         mapped = getattr(self.engine, "mapped_vmm_bytes", None)
-        held = int(self.engine.backend.allocated_vram_bytes()) if mapped is None else int(mapped)
+        held = int(self.engine.backend.allocated_vmm_bytes) if mapped is None else int(mapped)
         self._resident_bytes = max(self._resident_bytes, held)
         return held
 
@@ -2759,7 +2791,14 @@ class _EngineResidency:
 
     def partially_unload(self, device_to: Any, memory_to_free: int = 0, force_patch_weights: bool = False) -> int:
         park = getattr(self.engine, "park_to_host", None)
-        return int(park()) if park is not None else 0
+        freed = int(park()) if park is not None else 0
+        logging.info(
+            "dinkster-runtime engine parked for ComfyUI: freed %.0f MiB of %.0f MiB asked, backend still holds %.0f MiB",
+            freed / 2**20,
+            memory_to_free / 2**20,
+            self.engine.backend.allocated_vmm_bytes / 2**20,
+        )
+        return freed
 
     def detach(self, unpatch_all: bool = True) -> None:
         self.partially_unload(self.offload_device)
@@ -3207,6 +3246,13 @@ def patch_dinkster_model(
         # (keeping the PyTorch UNet/DiT shell at 0 MB GPU VRAM).
         residency = _comfy_engine_residency(mm, engine, model.load_device, model.offload_device)
         mm.free_memory(1 << 40, model.load_device, keep_loaded=[residency])
+        logging.info(
+            "dinkster-runtime before sampling: device free %.0f MiB, backend holds %.0f MiB, engine parked=%s, ComfyUI models loaded=%s",
+            mm.get_free_memory(model.load_device) / 2**20,
+            engine.backend.allocated_vmm_bytes / 2**20,
+            getattr(engine, "is_parked", None),
+            [type(m.model.model).__name__ for m in mm.current_loaded_models if m.model is not None],
+        )
         if hasattr(model, "match_multigpu_clones"):
             model.match_multigpu_clones()
         if hasattr(sh, "preprocess_multigpu_conds"):

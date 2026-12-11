@@ -28,11 +28,8 @@ use dinkster_models::{
     wan::{WanConditioning, WanEngine, WanMultiGpuEngine},
     wan_vae::WanVaeEngine,
 };
-use dinkster_samplers::multigpu::MultiGpuDiffusionMode;
 use dinkster_nn::{
-    adapter_hooks::{
-        AdapterHookSpec, ConditioningScope, HookKeyframe, HookKeyframeGroup,
-    },
+    adapter_hooks::{AdapterHookSpec, ConditioningScope, HookKeyframe, HookKeyframeGroup},
     orchestrator::ParkableStage,
     runtime_ext::{
         AttentionConfig, ContextFuseKind, ContextScheduleKind, ContextWindowConfig,
@@ -40,6 +37,7 @@ use dinkster_nn::{
     },
     window_plan::{SequentialWarmupConfig, WindowPlanLayer},
 };
+use dinkster_samplers::multigpu::MultiGpuDiffusionMode;
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::ffi::{c_void, CStr, CString};
@@ -109,7 +107,11 @@ pub struct DkWanEngineHandle {
     pub ext_out_ev: GpuEvent,
 }
 
-unsafe fn sync_stream_in(backend: &CudaBackend, ev: &GpuEvent, caller_stream: *mut c_void) -> Result<()> {
+unsafe fn sync_stream_in(
+    backend: &CudaBackend,
+    ev: &GpuEvent,
+    caller_stream: *mut c_void,
+) -> Result<()> {
     let stream = backend.compute_stream();
     if !caller_stream.is_null() && caller_stream != stream {
         ev.record(caller_stream)?;
@@ -118,7 +120,11 @@ unsafe fn sync_stream_in(backend: &CudaBackend, ev: &GpuEvent, caller_stream: *m
     Ok(())
 }
 
-unsafe fn sync_stream_out(backend: &CudaBackend, ev: &GpuEvent, caller_stream: *mut c_void) -> Result<()> {
+unsafe fn sync_stream_out(
+    backend: &CudaBackend,
+    ev: &GpuEvent,
+    caller_stream: *mut c_void,
+) -> Result<()> {
     let stream = backend.compute_stream();
     if !caller_stream.is_null() && caller_stream != stream {
         ev.record(stream)?;
@@ -774,7 +780,12 @@ pub unsafe extern "C" fn dk_h3_forward_velocity(
                     denoise_mask: read_buf_opt(cm.denoise_mask_buf, buf_ptrs, buf_lens, num_bufs)?,
                     denoise_mask_h: cm.denoise_mask_h,
                     denoise_mask_w: cm.denoise_mask_w,
-                    audio_denoise_mask: read_buf_opt(cm.audio_denoise_mask_buf, buf_ptrs, buf_lens, num_bufs)?,
+                    audio_denoise_mask: read_buf_opt(
+                        cm.audio_denoise_mask_buf,
+                        buf_ptrs,
+                        buf_lens,
+                        num_bufs,
+                    )?,
                     spatial_tile_view: None,
                 }
             }
@@ -794,7 +805,8 @@ pub unsafe extern "C" fn dk_h3_forward_velocity(
         let (vel_v, vel_a) = if !window_json_or_null.is_null() {
             let ws_str = cstr_to_str(window_json_or_null)?;
             if !ws_str.is_empty() {
-                let wm: FfiWindowMeta = serde_json::from_str(ws_str).context("Invalid window_json")?;
+                let wm: FfiWindowMeta =
+                    serde_json::from_str(ws_str).context("Invalid window_json")?;
                 let cw_cfg = wm.to_config()?;
                 (*h).engine.forward_windowed_velocity(
                     refined,
@@ -941,7 +953,12 @@ pub unsafe extern "C" fn dk_h3_forward_velocity_device(
                     denoise_mask: read_buf_opt(cm.denoise_mask_buf, buf_ptrs, buf_lens, num_bufs)?,
                     denoise_mask_h: cm.denoise_mask_h,
                     denoise_mask_w: cm.denoise_mask_w,
-                    audio_denoise_mask: read_buf_opt(cm.audio_denoise_mask_buf, buf_ptrs, buf_lens, num_bufs)?,
+                    audio_denoise_mask: read_buf_opt(
+                        cm.audio_denoise_mask_buf,
+                        buf_ptrs,
+                        buf_lens,
+                        num_bufs,
+                    )?,
                     spatial_tile_view: None,
                 }
             }
@@ -1012,7 +1029,14 @@ pub unsafe extern "C" fn dk_ltx2_engine_create(
                 serde_json::from_str::<FfiAttnMeta>(js)?.to_config()?
             }
         };
-        let engine = Ltx2AvModel::load(backend, ckpt, init_v_tok, init_a_tok, init_ctx_tok, &attn_cfg)?;
+        let engine = Ltx2AvModel::load(
+            backend,
+            ckpt,
+            init_v_tok,
+            init_a_tok,
+            init_ctx_tok,
+            &attn_cfg,
+        )?;
         Ok(DkLtx2EngineHandle { engine })
     })();
     match res {
@@ -1028,6 +1052,69 @@ pub unsafe extern "C" fn dk_ltx2_engine_create(
 pub unsafe extern "C" fn dk_ltx2_engine_destroy(h: *mut DkLtx2EngineHandle) {
     if !h.is_null() {
         drop(Box::from_raw(h));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_ltx2_mapped_vmm_bytes(h: *const DkLtx2EngineHandle) -> usize {
+    if h.is_null() {
+        return 0;
+    }
+    (*h).engine.mapped_vmm_bytes()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_ltx2_is_parked(h: *const DkLtx2EngineHandle) -> i32 {
+    if h.is_null() {
+        return 0;
+    }
+    i32::from(ParkableStage::is_parked(&(*h).engine))
+}
+
+/// Moves the engine's weights and workspace off the device and reports the bytes freed.
+#[no_mangle]
+pub unsafe extern "C" fn dk_ltx2_park_to_host(
+    h: *mut DkLtx2EngineHandle,
+    out_freed: *mut usize,
+) -> i32 {
+    if h.is_null() {
+        return -1;
+    }
+    match ParkableStage::park_to_host(&mut (*h).engine) {
+        Ok(freed) => {
+            if !out_freed.is_null() {
+                *out_freed = freed;
+            }
+            0
+        }
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+/// Maps a parked engine again, leaving `headroom_bytes` of device memory free.
+#[no_mangle]
+pub unsafe extern "C" fn dk_ltx2_resume_on_gpu(
+    h: *mut DkLtx2EngineHandle,
+    headroom_bytes: usize,
+    out_mapped: *mut usize,
+) -> i32 {
+    if h.is_null() {
+        return -1;
+    }
+    match ParkableStage::resume_on_gpu(&mut (*h).engine, headroom_bytes) {
+        Ok(mapped) => {
+            if !out_mapped.is_null() {
+                *out_mapped = mapped;
+            }
+            0
+        }
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
     }
 }
 
@@ -1063,7 +1150,11 @@ pub unsafe extern "C" fn dk_ltx2_preprocess_text(
     out_s_conn: *mut usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
-        if h.is_null() || raw_ctx_f32_ptr.is_null() || out_v_bf16_u8.is_null() || out_a_bf16_u8.is_null() {
+        if h.is_null()
+            || raw_ctx_f32_ptr.is_null()
+            || out_v_bf16_u8.is_null()
+            || out_a_bf16_u8.is_null()
+        {
             bail!("Null pointer passed to dk_ltx2_preprocess_text");
         }
         let raw = std::slice::from_raw_parts(raw_ctx_f32_ptr, t_in * 6144);
@@ -1095,7 +1186,11 @@ pub unsafe extern "C" fn dk_ltx2_preprocess_text_standalone(
     out_s_conn: *mut usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
-        if backend_h.is_null() || raw_ctx_f32_ptr.is_null() || out_v_bf16_u8.is_null() || out_a_bf16_u8.is_null() {
+        if backend_h.is_null()
+            || raw_ctx_f32_ptr.is_null()
+            || out_v_bf16_u8.is_null()
+            || out_a_bf16_u8.is_null()
+        {
             bail!("Null pointer passed to dk_ltx2_preprocess_text_standalone");
         }
         let ckpt = Path::new(cstr_to_str(ckpt_path)?);
@@ -1138,7 +1233,11 @@ pub unsafe extern "C" fn dk_ltx2_forward_velocity(
     out_vel_a_ptr: *mut f32,
 ) -> i32 {
     let res = (|| -> Result<()> {
-        if h.is_null() || v_ctx_bf16_ptr.is_null() || vx_f32_ptr.is_null() || out_vel_v_ptr.is_null() {
+        if h.is_null()
+            || v_ctx_bf16_ptr.is_null()
+            || vx_f32_ptr.is_null()
+            || out_vel_v_ptr.is_null()
+        {
             bail!("Null pointer passed to dk_ltx2_forward_velocity");
         }
         let v_ctx = std::slice::from_raw_parts(v_ctx_bf16_ptr, ctx_tok * 4096 * 2);
@@ -1164,19 +1263,8 @@ pub unsafe extern "C" fn dk_ltx2_forward_velocity(
             }
         };
         let (vv, va) = (*h).engine.forward_velocity(
-            v_ctx,
-            a_ctx,
-            ctx_tok,
-            vx,
-            ax,
-            vid_f,
-            vid_h,
-            vid_w,
-            aud_t,
-            v_sigma,
-            a_sigma,
-            frame_rate,
-            &attn_cfg,
+            v_ctx, a_ctx, ctx_tok, vx, ax, vid_f, vid_h, vid_w, aud_t, v_sigma, a_sigma,
+            frame_rate, &attn_cfg,
         )?;
         std::ptr::copy_nonoverlapping(vv.as_ptr(), out_vel_v_ptr, vv.len());
         if aud_t > 0 && !out_vel_a_ptr.is_null() {
@@ -1345,7 +1433,11 @@ pub unsafe extern "C" fn dk_llm_generate(
             truncate_at_eos: false,
         };
         let r = (*h).engine.generate(prompt, &sp)?;
-        std::ptr::copy_nonoverlapping(r.generated_ids.as_ptr(), out_gen_ids_ptr, r.generated_ids.len());
+        std::ptr::copy_nonoverlapping(
+            r.generated_ids.as_ptr(),
+            out_gen_ids_ptr,
+            r.generated_ids.len(),
+        );
         if !out_metrics_f64_8.is_null() {
             let m = [
                 r.load_s,
@@ -1462,7 +1554,9 @@ pub unsafe extern "C" fn dk_unet_attach_animatediff(
             };
             let fuse_method = match fuse_s {
                 "flat" => AnimateDiffFuseMethod::Flat,
-                "overlap-linear" | "overlap_linear" | "linear" => AnimateDiffFuseMethod::OverlapLinear,
+                "overlap-linear" | "overlap_linear" | "linear" => {
+                    AnimateDiffFuseMethod::OverlapLinear
+                }
                 _ => AnimateDiffFuseMethod::Pyramid,
             };
             Some(AnimateDiffContextOptions {
@@ -2047,10 +2141,7 @@ macro_rules! impl_common_hooks_and_park_ffi {
         }
 
         #[no_mangle]
-        pub unsafe extern "C" fn $fn_park(
-            h: *mut $handle_ty,
-            out_freed_bytes: *mut usize,
-        ) -> i32 {
+        pub unsafe extern "C" fn $fn_park(h: *mut $handle_ty, out_freed_bytes: *mut usize) -> i32 {
             let res = (|| -> Result<()> {
                 if h.is_null() {
                     bail!("Null engine handle");
@@ -2100,10 +2191,7 @@ macro_rules! impl_common_hooks_and_park_ffi {
 macro_rules! impl_window_plan_ffi {
     ($handle_ty:ty, $fn_set_plan:ident, $fn_clear_plan:ident) => {
         #[no_mangle]
-        pub unsafe extern "C" fn $fn_set_plan(
-            h: *mut $handle_ty,
-            plan_json: *const c_char,
-        ) -> i32 {
+        pub unsafe extern "C" fn $fn_set_plan(h: *mut $handle_ty, plan_json: *const c_char) -> i32 {
             let res = (|| -> Result<()> {
                 if h.is_null() {
                     bail!("Null engine handle");
@@ -2464,7 +2552,10 @@ pub unsafe extern "C" fn dk_mgpu_flux_forward_f32(
             w_orig,
         )?;
         if out.len() != out_len {
-            bail!("dk_mgpu_flux_forward_f32 output len {} != expected {out_len}", out.len());
+            bail!(
+                "dk_mgpu_flux_forward_f32 output len {} != expected {out_len}",
+                out.len()
+            );
         }
         std::ptr::copy_nonoverlapping(out.as_ptr(), out_ptr, out_len);
         Ok(())
@@ -2584,7 +2675,10 @@ pub unsafe extern "C" fn dk_mgpu_wan_forward_f32(
             w_orig,
         )?;
         if out.len() != out_len {
-            bail!("dk_mgpu_wan_forward_f32 output len {} != expected {out_len}", out.len());
+            bail!(
+                "dk_mgpu_wan_forward_f32 output len {} != expected {out_len}",
+                out.len()
+            );
         }
         std::ptr::copy_nonoverlapping(out.as_ptr(), out_ptr, out_len);
         Ok(())
@@ -2795,7 +2889,11 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode(
     out_len: usize,
 ) -> i32 {
     let res = (|| -> Result<()> {
-        if h.is_null() || token_ids_ptr.is_null() || modality_tags_ptr.is_null() || out_hidden_f32_ptr.is_null() {
+        if h.is_null()
+            || token_ids_ptr.is_null()
+            || modality_tags_ptr.is_null()
+            || out_hidden_f32_ptr.is_null()
+        {
             bail!("Null pointer in dk_qwen3vl_encoder_encode");
         }
         let ids = std::slice::from_raw_parts(token_ids_ptr, seq_len);
@@ -2872,7 +2970,9 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_with_prefix(
         }
         let ids = std::slice::from_raw_parts(suffix_ids_ptr, suffix_len);
         let tags = std::slice::from_raw_parts(suffix_tags_ptr, suffix_len);
-        let enc = (*h).engine.encode_with_prefix(&(*prefix_h).cache, ids, tags)?;
+        let enc = (*h)
+            .engine
+            .encode_with_prefix(&(*prefix_h).cache, ids, tags)?;
         if enc.hidden_states.len() != out_len {
             bail!(
                 "dk_qwen3vl_encoder_encode_with_prefix output len {} != expected {out_len}",
