@@ -2221,6 +2221,10 @@ mod tests {
         be.set_budget_bytes(base + 520 * mib);
         assert_pass_reads_every_block(&mut s, &lens);
         assert!(s.num_resident() > tight);
+        // With nothing changed, the next pass leaves block addresses alone.
+        let settled = s.residency_epoch();
+        assert_pass_reads_every_block(&mut s, &lens);
+        assert_eq!(s.residency_epoch(), settled);
         let unused = base + 520 * mib - be.allocated_vram_bytes();
         let other = VmmAllocation::alloc(&be, unused + 64 * mib).unwrap();
         assert!(be.allocated_vram_bytes() <= base + 520 * mib);

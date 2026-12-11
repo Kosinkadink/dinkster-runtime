@@ -372,6 +372,10 @@ impl WeightArena {
             }
         }
         self.streamed = (0..n).filter(|&i| !set[i]).collect();
+        if self.trace.is_some() {
+            let map: String = set.iter().map(|&r| if r { 'R' } else { '.' }).collect();
+            eprintln!("weight arena residency for {} MiB: {map}", avail_bytes >> 20);
+        }
         if !self.streamed.is_empty() {
             self.ring = Some(VmmRing::alloc(&self.backend, ring_bytes, self.page)?);
             let mut pos = 0usize;
@@ -410,7 +414,16 @@ impl WeightArena {
         }
         let keep_free = self.transient? + self.slack;
         let unused = self.unused_device_bytes();
-        (unused >= keep_free + 2 * self.page).then(|| self.held_bytes() + unused - keep_free)
+        if unused < keep_free + 2 * self.page {
+            return None;
+        }
+        // Worth a refit, which drops captured graphs, only when more weights end up resident.
+        let target = self.held_bytes() + unused - keep_free;
+        let (set, _) = self.plan(target).ok()?;
+        let resident = |on: &[bool]| -> usize {
+            (0..on.len()).filter(|&i| on[i]).map(|i| self.caps[i]).sum()
+        };
+        (resident(&set) > resident(&self.on_device)).then_some(target)
     }
 
     /// Takes `target_bytes` of device memory in all. No device work may be queued against the
