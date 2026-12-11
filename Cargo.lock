@@ -405,6 +405,8 @@ dependencies = [
  "dinkster-safetensors",
  "half",
  "rayon",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

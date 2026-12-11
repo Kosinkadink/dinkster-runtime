@@ -5,6 +5,7 @@
 //! - `SequenceTiler` (Auto-tiles pointwise MLPs along sequence length to cap peak activation VRAM)
 
 pub mod adapter_hooks;
+pub mod block_graph;
 pub mod control_slots;
 pub mod orchestrator;
 pub mod runtime_ext;
