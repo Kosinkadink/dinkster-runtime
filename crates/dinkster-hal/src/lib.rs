@@ -365,8 +365,45 @@ pub(crate) mod cpu_stubs {
         }
         std::ptr::null_mut()
     }
-    pub unsafe fn dk_vmm_alloc(_ctx: *mut RawCudaCtx, _req: usize, _p: *mut *mut c_void, _m: *mut usize, _h: *mut u64) -> i32 { -1 }
-    pub unsafe fn dk_vmm_free(_ctx: *mut RawCudaCtx, _p: *mut c_void, _m: usize, _h: u64) -> i32 { 0 }
+    pub unsafe fn dk_vmm_alloc(
+        _ctx: *mut RawCudaCtx,
+        _req: usize,
+        _p: *mut *mut c_void,
+        _m: *mut usize,
+        _h: *mut u64,
+    ) -> i32 {
+        -1
+    }
+    pub unsafe fn dk_vmm_free(_ctx: *mut RawCudaCtx, _p: *mut c_void, _m: usize, _h: u64) -> i32 {
+        0
+    }
+    pub unsafe fn dk_vmm_range_reserve(
+        _ctx: *mut RawCudaCtx,
+        _b: usize,
+        _p: *mut *mut c_void,
+    ) -> i32 {
+        -1
+    }
+    pub unsafe fn dk_vmm_range_free(_ctx: *mut RawCudaCtx, _p: *mut c_void, _b: usize) -> i32 {
+        0
+    }
+    pub unsafe fn dk_vmm_page_map(
+        _ctx: *mut RawCudaCtx,
+        _p: *mut c_void,
+        _b: usize,
+        _h: *mut u64,
+    ) -> i32 {
+        -1
+    }
+    pub unsafe fn dk_vmm_page_unmap(
+        _ctx: *mut RawCudaCtx,
+        _p: *mut c_void,
+        _b: usize,
+        _h: u64,
+        _r: i32,
+    ) -> i32 {
+        0
+    }
 
     pub unsafe fn dk_host_alloc_pinned(bytes: usize, out_ptr: *mut *mut c_void) -> i32 {
         let total = bytes.max(64) + 256;
@@ -1358,6 +1395,238 @@ impl Drop for VmmAllocation {
     }
 }
 
+/// A reserved device address range whose physical memory is mapped in and out one page at a
+/// time, so data placed at an offset keeps its address whether or not it is on the device.
+///
+/// A page that is unmapped can keep its physical memory in the range's pool, where the next
+/// page mapped takes it without asking the driver for memory. Pooled pages still count as
+/// allocated; `release_pool` gives them back.
+///
+/// The caller makes sure no queued device work still reads a page before unmapping it.
+pub struct PagedVmmRange {
+    backend: Arc<CudaBackend>,
+    base: *mut c_void,
+    page_bytes: usize,
+    /// Handle mapped at each page, `0` when the page is unmapped.
+    mapped: Vec<u64>,
+    /// Handles that hold physical memory and are mapped nowhere.
+    pool: Vec<u64>,
+    mapped_pages: usize,
+}
+
+unsafe impl Send for PagedVmmRange {}
+unsafe impl Sync for PagedVmmRange {}
+
+impl PagedVmmRange {
+    /// Reserves `total_bytes`, rounded up to whole pages of `page_bytes`, which must be a
+    /// multiple of the device's mapping granularity.
+    pub fn reserve(
+        backend: &Arc<CudaBackend>,
+        total_bytes: usize,
+        page_bytes: usize,
+    ) -> Result<Self> {
+        let gran = backend.vmm_granularity();
+        if page_bytes == 0 || page_bytes % gran != 0 {
+            bail!("page size {page_bytes} is not a multiple of the mapping granularity {gran}");
+        }
+        let pages = total_bytes.div_ceil(page_bytes).max(1);
+        let mut base = std::ptr::null_mut();
+        let rc = unsafe {
+            (backend.hal.vmm_range_reserve)(backend.raw.as_ptr(), pages * page_bytes, &mut base)
+        };
+        if rc != 0 || base.is_null() {
+            bail!(
+                "reserving a {:.2} MiB device address range was refused (rc={rc})",
+                (pages * page_bytes) as f64 / (1024.0 * 1024.0)
+            );
+        }
+        Ok(Self {
+            backend: Arc::clone(backend),
+            base,
+            page_bytes,
+            mapped: vec![0; pages],
+            pool: Vec::new(),
+            mapped_pages: 0,
+        })
+    }
+
+    #[inline]
+    pub fn page_bytes(&self) -> usize {
+        self.page_bytes
+    }
+
+    #[inline]
+    pub fn num_pages(&self) -> usize {
+        self.mapped.len()
+    }
+
+    #[inline]
+    pub fn len_bytes(&self) -> usize {
+        self.mapped.len() * self.page_bytes
+    }
+
+    /// The address of `byte_offset`, valid for device work only while its page is mapped.
+    #[inline]
+    pub fn ptr_offset(&self, byte_offset: usize) -> *mut c_void {
+        assert!(byte_offset <= self.len_bytes());
+        unsafe { (self.base as *mut u8).add(byte_offset) as *mut c_void }
+    }
+
+    /// The pages that hold bytes `offset..offset + len`.
+    #[inline]
+    pub fn pages_of(&self, offset: usize, len: usize) -> std::ops::Range<usize> {
+        if len == 0 {
+            return 0..0;
+        }
+        offset / self.page_bytes..(offset + len).div_ceil(self.page_bytes)
+    }
+
+    #[inline]
+    pub fn is_mapped(&self, page: usize) -> bool {
+        self.mapped[page] != 0
+    }
+
+    pub fn all_mapped(&self, pages: std::ops::Range<usize>) -> bool {
+        self.mapped[pages].iter().all(|&h| h != 0)
+    }
+
+    /// Bytes mapped into the range.
+    #[inline]
+    pub fn mapped_bytes(&self) -> usize {
+        self.mapped_pages * self.page_bytes
+    }
+
+    /// Bytes of physical memory held by unmapped pages in the pool.
+    #[inline]
+    pub fn pooled_bytes(&self) -> usize {
+        self.pool.len() * self.page_bytes
+    }
+
+    /// Maps every unmapped page in `pages`, from the pool first. Returns the bytes of new
+    /// physical memory taken from the driver. On refusal the pages mapped so far stay mapped.
+    pub fn map_pages(&mut self, pages: std::ops::Range<usize>) -> Result<usize> {
+        let mut fresh = 0usize;
+        for page in pages {
+            if self.mapped[page] != 0 {
+                continue;
+            }
+            let pooled = self.pool.pop();
+            let mut handle = pooled.unwrap_or(0);
+            let rc = unsafe {
+                (self.backend.hal.vmm_page_map)(
+                    self.backend.raw.as_ptr(),
+                    self.ptr_offset(page * self.page_bytes),
+                    self.page_bytes,
+                    &mut handle,
+                )
+            };
+            if rc != 0 {
+                if let Some(h) = pooled {
+                    self.pool.push(h);
+                }
+                bail!(
+                    "mapping a {:.0} MiB device page was refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB)",
+                    self.page_bytes as f64 / (1024.0 * 1024.0),
+                    self.backend.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
+                    self.backend.vram_budget_bytes() as f64 / (1024.0 * 1024.0),
+                );
+            }
+            if pooled.is_none() {
+                fresh += self.page_bytes;
+            }
+            self.mapped[page] = handle;
+            self.mapped_pages += 1;
+        }
+        Ok(fresh)
+    }
+
+    /// Unmaps every mapped page in `pages`. With `keep_memory` the physical pages go to the
+    /// pool; otherwise they go back to the driver. Returns the bytes unmapped.
+    pub fn unmap_pages(&mut self, pages: std::ops::Range<usize>, keep_memory: bool) -> usize {
+        let mut unmapped = 0usize;
+        for page in pages {
+            let handle = self.mapped[page];
+            if handle == 0 {
+                continue;
+            }
+            let _ = unsafe {
+                (self.backend.hal.vmm_page_unmap)(
+                    self.backend.raw.as_ptr(),
+                    self.ptr_offset(page * self.page_bytes),
+                    self.page_bytes,
+                    handle,
+                    i32::from(!keep_memory),
+                )
+            };
+            if keep_memory {
+                self.pool.push(handle);
+            }
+            self.mapped[page] = 0;
+            self.mapped_pages -= 1;
+            unmapped += self.page_bytes;
+        }
+        unmapped
+    }
+
+    /// Returns up to `max_bytes` of pooled physical memory to the driver; returns the bytes freed.
+    pub fn release_pool(&mut self, max_bytes: usize) -> usize {
+        let mut freed = 0usize;
+        while freed < max_bytes {
+            let Some(handle) = self.pool.pop() else { break };
+            let _ = unsafe {
+                (self.backend.hal.vmm_page_unmap)(
+                    self.backend.raw.as_ptr(),
+                    std::ptr::null_mut(),
+                    self.page_bytes,
+                    handle,
+                    1,
+                )
+            };
+            freed += self.page_bytes;
+        }
+        freed
+    }
+
+    /// Copies `src` to `dst_offset`; every page it covers must be mapped.
+    pub fn copy_from_host_async(
+        &self,
+        dst_offset: usize,
+        src: &[u8],
+        stream: *mut c_void,
+    ) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        assert!(self.all_mapped(self.pages_of(dst_offset, src.len())));
+        let rc = unsafe {
+            (self.backend.hal.memcpy_h2d_async)(
+                self.ptr_offset(dst_offset),
+                src.as_ptr() as *const c_void,
+                src.len(),
+                stream,
+            )
+        };
+        if rc != 0 {
+            bail!("dk_memcpy_h2d_async failed");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PagedVmmRange {
+    fn drop(&mut self) {
+        self.unmap_pages(0..self.mapped.len(), false);
+        self.release_pool(usize::MAX);
+        let _ = unsafe {
+            (self.backend.hal.vmm_range_free)(
+                self.backend.raw.as_ptr(),
+                self.base,
+                self.len_bytes(),
+            )
+        };
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PinnedBacking {
     CudaHostAlloc,
@@ -2022,6 +2291,55 @@ impl Drop for CudaIpcExportAllocation {
 fn _check_pod() {
     let _ = bf16::from_f32(1.0);
     let _ = f16::from_f32(1.0);
+}
+
+#[cfg(test)]
+mod paged_range_tests {
+    use super::*;
+
+    /// Data written to a page survives other pages being mapped and unmapped around it, a
+    /// pooled page is reused without new memory from the driver, and everything the range
+    /// took is returned.
+    #[test]
+    fn pages_keep_their_address_and_pooled_memory_is_reused() {
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = Arc::new(CudaBackend::new(2 << 30).unwrap());
+        let page = be.vmm_granularity();
+        let before = be.allocated_vram_bytes();
+        {
+            let mut range = PagedVmmRange::reserve(&be, 5 * page - 100, page).unwrap();
+            assert_eq!(range.num_pages(), 5);
+            assert_eq!(range.pages_of(page - 1, 2), 0..2);
+
+            assert_eq!(range.map_pages(1..3).unwrap(), 2 * page);
+            assert_eq!(be.allocated_vram_bytes(), before + 2 * page);
+            let data: Vec<u8> = (0..page + 64).map(|i| (i % 251) as u8).collect();
+            range
+                .copy_from_host_async(page, &data, be.compute_stream())
+                .unwrap();
+            be.sync_compute().unwrap();
+
+            // Page 2 goes to the pool; page 4 takes its memory, so nothing new is allocated.
+            assert_eq!(range.unmap_pages(2..3, true), page);
+            assert_eq!(range.pooled_bytes(), page);
+            assert_eq!(range.map_pages(4..5).unwrap(), 0);
+            assert_eq!(be.allocated_vram_bytes(), before + 2 * page);
+            assert!(range.is_mapped(1) && !range.is_mapped(2) && range.is_mapped(4));
+
+            let mut back = vec![0u8; page];
+            unsafe {
+                be.d2h_copy_sync(&mut back, range.ptr_offset(page)).unwrap();
+            }
+            assert_eq!(back, data[..page]);
+
+            assert_eq!(range.unmap_pages(0..5, true), 2 * page);
+            assert_eq!(range.release_pool(page), page);
+            assert_eq!(be.allocated_vram_bytes(), before + page);
+        }
+        assert_eq!(be.allocated_vram_bytes(), before);
+    }
 }
 
 #[cfg(test)]

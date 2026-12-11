@@ -728,6 +728,10 @@ extern "C" {
 
 int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* out_mapped, uint64_t* out_handle);
 int dk_vmm_free(DkCudaContext* ctx, void* ptr, size_t mapped_bytes, uint64_t handle);
+int dk_vmm_range_reserve(DkCudaContext* ctx, size_t bytes, void** out_ptr);
+int dk_vmm_range_free(DkCudaContext* ctx, void* ptr, size_t bytes);
+int dk_vmm_page_map(DkCudaContext* ctx, void* ptr, size_t bytes, uint64_t* inout_handle);
+int dk_vmm_page_unmap(DkCudaContext* ctx, void* ptr, size_t bytes, uint64_t handle, int release);
 size_t dk_cuda_allocated_bytes(DkCudaContext* ctx);
 int dk_memcpy_h2d_async(void* dst, const void* src, size_t bytes, void* stream);
 int dk_memcpy_d2h_async(void* dst, const void* src, size_t bytes, void* stream);
@@ -1222,13 +1226,10 @@ void* dk_cuda_lt_workspace(DkCudaContext* ctx, size_t* out_bytes) {
     return ctx->lt_workspace;
 }
 
-int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* out_mapped, uint64_t* out_handle) {
-    if (!ctx) return -1;
-    bind_ctx(ctx);
-    if (req_bytes == 0) req_bytes = 256;
-    size_t gran = ctx->vmm_granularity;
-    size_t aligned = ((req_bytes + gran - 1) / gran) * gran;
-
+// Admits `aligned` more bytes of device memory: refuses before WDDM would spill, before the
+// device runs out, and past the budget, and otherwise counts the bytes as allocated.
+// `out_pre_nonlocal` receives the WDDM NonLocal usage to compare with after mapping.
+static int vmm_admit(DkCudaContext* ctx, size_t aligned, size_t* out_pre_nonlocal) {
     size_t pre_nonlocal = ctx->nonlocal_baseline_bytes;
     if (ctx->wddm_mode != 0 && ctx->wddm_adapter != 0) {
         // Pre-flight zero-spill admission across BOTH Native Windows and WSL2 /dev/dxg:
@@ -1280,6 +1281,64 @@ int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* o
             ctx->peak_allocated_bytes = ctx->allocated_bytes;
         }
     }
+    *out_pre_nonlocal = pre_nonlocal;
+    return 0;
+}
+
+// Grants this device and every peer in the clique read-write access to a mapped range.
+static bool vmm_set_access(DkCudaContext* ctx, CUdeviceptr dptr, size_t aligned) {
+    std::vector<CUmemAccessDesc> access_list;
+    {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        access_list.reserve(1 + ctx->peer_devs.size());
+        CUmemAccessDesc self_acc{};
+        self_acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        self_acc.location.id = (int)ctx->cu_dev;
+        self_acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        access_list.push_back(self_acc);
+        for (CUdevice pdev : ctx->peer_devs) {
+            CUmemAccessDesc p_acc{};
+            p_acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+            p_acc.location.id = (int)pdev;
+            p_acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            access_list.push_back(p_acc);
+        }
+    }
+    if (cuMemSetAccess(dptr, aligned, access_list.data(), access_list.size()) != CUDA_SUCCESS) {
+        // Fallback to owner-only access if a peer topology denied VMM peer mapping
+        return cuMemSetAccess(dptr, aligned, access_list.data(), 1) == CUDA_SUCCESS;
+    }
+    return true;
+}
+
+// True when WDDM NonLocal usage rose by more than 4 MiB since `pre_nonlocal`: no pinned host
+// memory or CUDA Graph is created while mapping, so such a rise is a spill caused by a
+// concurrent RDP/DWM/external allocation.
+static bool vmm_spilled(DkCudaContext* ctx, size_t pre_nonlocal) {
+    if (ctx->wddm_mode != 0 && ctx->wddm_adapter != 0) {
+        DkD3dkmtQueryVideoMemoryInfo loc_after{}, nonloc_after{};
+        if (query_d3dkmt_segments(ctx->wddm_adapter, &loc_after, &nonloc_after)) {
+            return (size_t)nonloc_after.CurrentUsage > pre_nonlocal + (4ULL << 20);
+        }
+    }
+    return false;
+}
+
+static void vmm_unadmit(DkCudaContext* ctx, size_t aligned) {
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    ctx->allocated_bytes = ctx->allocated_bytes >= aligned ? ctx->allocated_bytes - aligned : 0;
+}
+
+int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* out_mapped, uint64_t* out_handle) {
+    if (!ctx) return -1;
+    bind_ctx(ctx);
+    if (req_bytes == 0) req_bytes = 256;
+    size_t gran = ctx->vmm_granularity;
+    size_t aligned = ((req_bytes + gran - 1) / gran) * gran;
+
+    size_t pre_nonlocal = 0;
+    int admit_rc = vmm_admit(ctx, aligned, &pre_nonlocal);
+    if (admit_rc != 0) return admit_rc;
 
     CUdeviceptr dptr = 0;
     if (cuMemAddressReserve(&dptr, aligned, gran, 0, 0) != CUDA_SUCCESS) {
@@ -1309,50 +1368,20 @@ int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* o
         return -103;
     }
 
-    std::vector<CUmemAccessDesc> access_list;
-    {
-        std::lock_guard<std::mutex> lk(ctx->mu);
-        access_list.reserve(1 + ctx->peer_devs.size());
-        CUmemAccessDesc self_acc{};
-        self_acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        self_acc.location.id = (int)ctx->cu_dev;
-        self_acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        access_list.push_back(self_acc);
-        for (CUdevice pdev : ctx->peer_devs) {
-            CUmemAccessDesc p_acc{};
-            p_acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-            p_acc.location.id = (int)pdev;
-            p_acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-            access_list.push_back(p_acc);
-        }
-    }
-    if (cuMemSetAccess(dptr, aligned, access_list.data(), access_list.size()) != CUDA_SUCCESS) {
-        // Fallback to owner-only access if a peer topology denied VMM peer mapping
-        if (cuMemSetAccess(dptr, aligned, access_list.data(), 1) != CUDA_SUCCESS) {
-            cuMemUnmap(dptr, aligned);
-            cuMemRelease(handle);
-            cuMemAddressFree(dptr, aligned);
-            std::lock_guard<std::mutex> lk(ctx->mu);
-            ctx->allocated_bytes -= aligned;
-            return -104;
-        }
+    if (!vmm_set_access(ctx, dptr, aligned)) {
+        cuMemUnmap(dptr, aligned);
+        cuMemRelease(handle);
+        cuMemAddressFree(dptr, aligned);
+        vmm_unadmit(ctx, aligned);
+        return -104;
     }
 
-    // Post-cuMemMap zero-spill verification: during cuMemCreate + cuMemMap no pinned host memory
-    // or CUDA Graph is created, so any NonLocal segment jump > 4 MiB is an actual WDDM spillover
-    // caused by a concurrent RDP/DWM/external race. Roll back immediately!
-    if (ctx->wddm_mode != 0 && ctx->wddm_adapter != 0) {
-        DkD3dkmtQueryVideoMemoryInfo loc_after{}, nonloc_after{};
-        if (query_d3dkmt_segments(ctx->wddm_adapter, &loc_after, &nonloc_after)) {
-            if ((size_t)nonloc_after.CurrentUsage > pre_nonlocal + (4ULL << 20)) {
-                cuMemUnmap(dptr, aligned);
-                cuMemRelease(handle);
-                cuMemAddressFree(dptr, aligned);
-                std::lock_guard<std::mutex> lk(ctx->mu);
-                ctx->allocated_bytes -= aligned;
-                return -105;
-            }
-        }
+    if (vmm_spilled(ctx, pre_nonlocal)) {
+        cuMemUnmap(dptr, aligned);
+        cuMemRelease(handle);
+        cuMemAddressFree(dptr, aligned);
+        vmm_unadmit(ctx, aligned);
+        return -105;
     }
 
     *out_ptr = reinterpret_cast<void*>(dptr);
@@ -1375,6 +1404,85 @@ int dk_vmm_free(DkCudaContext* ctx, void* ptr, size_t mapped_bytes, uint64_t han
     }
     return 0;
 }
+
+// A reserved address range that pages are mapped into and out of. No physical memory is
+// held until `dk_vmm_page_map`.
+int dk_vmm_range_reserve(DkCudaContext* ctx, size_t bytes, void** out_ptr) {
+    if (!ctx || !out_ptr || bytes == 0 || bytes % ctx->vmm_granularity != 0) return -1;
+    bind_ctx(ctx);
+    CUdeviceptr dptr = 0;
+    if (cuMemAddressReserve(&dptr, bytes, ctx->vmm_granularity, 0, 0) != CUDA_SUCCESS) return -101;
+    *out_ptr = reinterpret_cast<void*>(dptr);
+    return 0;
+}
+
+// Frees a reserved range. Every page in it must be unmapped first.
+int dk_vmm_range_free(DkCudaContext* ctx, void* ptr, size_t bytes) {
+    if (!ctx || !ptr || bytes == 0) return 0;
+    bind_ctx(ctx);
+    return cuMemAddressFree(reinterpret_cast<CUdeviceptr>(ptr), bytes) == CUDA_SUCCESS ? 0 : -1;
+}
+
+// Maps one page of `bytes` at `ptr` inside a reserved range. With `*inout_handle == 0` a new
+// physical page is admitted and created, and its handle is returned; otherwise the given
+// handle, which holds its memory already, is mapped. One handle backs one page: the driver
+// maps a handle only whole and at offset 0.
+int dk_vmm_page_map(DkCudaContext* ctx, void* ptr, size_t bytes, uint64_t* inout_handle) {
+    if (!ctx || !ptr || !inout_handle || bytes == 0 || bytes % ctx->vmm_granularity != 0) return -1;
+    bind_ctx(ctx);
+    CUdeviceptr dptr = reinterpret_cast<CUdeviceptr>(ptr);
+    bool created = false;
+    size_t pre_nonlocal = ctx->nonlocal_baseline_bytes;
+    CUmemGenericAllocationHandle handle = (CUmemGenericAllocationHandle)*inout_handle;
+    if (handle == 0) {
+        int admit_rc = vmm_admit(ctx, bytes, &pre_nonlocal);
+        if (admit_rc != 0) return admit_rc;
+        CUmemAllocationProp prop{};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = (int)ctx->cu_dev;
+        if (cuMemCreate(&handle, bytes, &prop, 0) != CUDA_SUCCESS) {
+            vmm_unadmit(ctx, bytes);
+            return -102;
+        }
+        created = true;
+    }
+    int rc = 0;
+    if (cuMemMap(dptr, bytes, 0, handle, 0) != CUDA_SUCCESS) {
+        rc = -103;
+    } else if (!vmm_set_access(ctx, dptr, bytes)) {
+        cuMemUnmap(dptr, bytes);
+        rc = -104;
+    } else if (created && vmm_spilled(ctx, pre_nonlocal)) {
+        cuMemUnmap(dptr, bytes);
+        rc = -105;
+    }
+    if (rc != 0) {
+        if (created) {
+            cuMemRelease(handle);
+            vmm_unadmit(ctx, bytes);
+        }
+        return rc;
+    }
+    *inout_handle = (uint64_t)handle;
+    return 0;
+}
+
+// Unmaps the page at `ptr`. The caller makes sure no queued work still reads it. With
+// `release != 0` the physical page goes back to the driver; otherwise the handle keeps its
+// memory, which stays counted as allocated, and can be mapped again.
+int dk_vmm_page_unmap(DkCudaContext* ctx, void* ptr, size_t bytes, uint64_t handle, int release) {
+    if (!ctx || bytes == 0) return 0;
+    bind_ctx(ctx);
+    int rc = 0;
+    if (ptr && cuMemUnmap(reinterpret_cast<CUdeviceptr>(ptr), bytes) != CUDA_SUCCESS) rc = -1;
+    if (release != 0 && handle != 0) {
+        if (cuMemRelease((CUmemGenericAllocationHandle)handle) != CUDA_SUCCESS) rc = -1;
+        vmm_unadmit(ctx, bytes);
+    }
+    return rc;
+}
+
 
 int dk_cuda_enable_p2p_clique(DkCudaContext** ctxs, int num_ctxs, int* out_all_p2p) {
     if (out_all_p2p) *out_all_p2p = (num_ctxs <= 1) ? 1 : 0;
