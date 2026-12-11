@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import tempfile
+import uuid
 import weakref
 from pathlib import Path
 from typing import Any
@@ -2712,6 +2713,76 @@ def _run_batch_lanes(batch: int, run_lane: Any) -> Any:
     return torch.cat(outs, dim=0)
 
 
+class _EngineResidencyModel:
+    """Stands where ComfyUI expects the torch module of a loaded model."""
+
+
+class _EngineResidency:
+    """What ComfyUI's model management needs to see of a Rust engine's device memory.
+
+    ComfyUI frees device memory by walking `current_loaded_models` and unloading entries.
+    An engine that is not in that list keeps its memory while a VAE or text encoder that
+    runs after it fails to allocate. This object is the engine's entry: it reports the
+    bytes the engine holds on the device and parks the engine when ComfyUI unloads it.
+    The engine maps itself again on its next forward call.
+    """
+
+    parent = None
+
+    def __init__(self, engine: Any, load_device: Any, offload_device: Any) -> None:
+        self.engine = engine
+        self.load_device = load_device
+        self.offload_device = offload_device
+        self.model = _EngineResidencyModel()
+        self.clone_base_uuid = uuid.uuid4()
+        self._resident_bytes = 0
+
+    def loaded_size(self) -> int:
+        if getattr(self.engine, "is_parked", False):
+            return 0
+        mapped = getattr(self.engine, "mapped_vmm_bytes", None)
+        held = int(self.engine.backend.allocated_vram_bytes()) if mapped is None else int(mapped)
+        self._resident_bytes = max(self._resident_bytes, held)
+        return held
+
+    def model_size(self) -> int:
+        return max(self._resident_bytes, self.loaded_size())
+
+    def current_loaded_device(self) -> Any:
+        return self.load_device
+
+    def is_dynamic(self) -> bool:
+        return False
+
+    def is_clone(self, other: Any) -> bool:
+        return other is self
+
+    def partially_unload(self, device_to: Any, memory_to_free: int = 0, force_patch_weights: bool = False) -> int:
+        park = getattr(self.engine, "park_to_host", None)
+        return int(park()) if park is not None else 0
+
+    def detach(self, unpatch_all: bool = True) -> None:
+        self.partially_unload(self.offload_device)
+
+
+def _comfy_engine_residency(mm: Any, engine: Any, load_device: Any, offload_device: Any) -> Any:
+    """Returns the engine's entry in ComfyUI's loaded-model list, adding it when absent."""
+    residency = getattr(engine, "_comfy_residency", None)
+    if residency is None:
+        residency = _EngineResidency(engine, load_device, offload_device)
+        engine._comfy_residency = residency
+    for loaded in mm.current_loaded_models:
+        if loaded.model is residency:
+            loaded.currently_used = True
+            return loaded
+    loaded = mm.LoadedModel(residency)
+    loaded.real_model = weakref.ref(residency.model)
+    loaded.model_finalizer = weakref.finalize(residency.model, mm.cleanup_models)
+    loaded.model_finalizer.atexit = False
+    mm.current_loaded_models.insert(0, loaded)
+    return loaded
+
+
 def patch_dinkster_model(
     model_patcher: Any,
     checkpoint_path: str | Path,
@@ -3134,7 +3205,8 @@ def patch_dinkster_model(
 
         # Evict any lingering PyTorch CLIP/VAE models from VRAM, and load ONLY auxiliary cond models
         # (keeping the PyTorch UNet/DiT shell at 0 MB GPU VRAM).
-        mm.free_memory(1 << 40, model.load_device)
+        residency = _comfy_engine_residency(mm, engine, model.load_device, model.offload_device)
+        mm.free_memory(1 << 40, model.load_device, keep_loaded=[residency])
         if hasattr(model, "match_multigpu_clones"):
             model.match_multigpu_clones()
         if hasattr(sh, "preprocess_multigpu_conds"):
