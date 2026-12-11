@@ -40,6 +40,10 @@ fn plan_arena_chunks(aligned_caps: &[usize], limit: usize) -> (Vec<usize>, Vec<(
     (chunks, locs)
 }
 
+/// Device memory left free beside the blocks once a step has shown how much working memory
+/// the model uses.
+const STEP_SLACK_BYTES: usize = 384 << 20;
+
 /// Which blocks of a partly resident streamer are copied to the device on every step, and the
 /// staging slots they share. `streamed` is ascending; every other block is resident.
 struct ResidencyPlan {
@@ -1136,6 +1140,25 @@ impl BlockStreamer {
             return all_spans.iter().map(|&(_, l)| l).collect();
         }
         let mut lens = vec![0usize; self.num_blocks];
+        // A block in a chunk ends where the next block in that chunk starts; blocks mapped
+        // later sit in later chunks, so storage order is not address order.
+        let var_arena_lens: Vec<usize> = match &self.resident_storage {
+            ResidentStorage::VarArena { arenas, locs } => {
+                let mut by_addr: Vec<usize> = (0..locs.len()).collect();
+                by_addr.sort_unstable_by_key(|&i| locs[i]);
+                let mut out = vec![0usize; locs.len()];
+                for (k, &i) in by_addr.iter().enumerate() {
+                    let (c, off) = locs[i];
+                    let end = match by_addr.get(k + 1).map(|&n| locs[n]) {
+                        Some((next_c, next_off)) if next_c == c => next_off,
+                        _ => arenas[c].len_bytes(),
+                    };
+                    out[i] = end.saturating_sub(off);
+                }
+                out
+            }
+            _ => Vec::new(),
+        };
         for (i, block) in self.resident_block_indices().into_iter().enumerate() {
             let l = match &self.resident_storage {
                 ResidentStorage::Blocks(v) => v[i].len_bytes(),
@@ -1151,14 +1174,7 @@ impl BlockStreamer {
                         extra[i - *arena_count].len_bytes()
                     }
                 }
-                ResidentStorage::VarArena { arenas, locs } => {
-                    let (c, off) = locs[i];
-                    let end = match locs.get(i + 1) {
-                        Some(&(next_c, next_off)) if next_c == c => next_off,
-                        _ => arenas[c].len_bytes(),
-                    };
-                    end.saturating_sub(off)
-                }
+                ResidentStorage::VarArena { .. } => var_arena_lens[i],
             };
             lens[block] = l;
         }
@@ -1616,6 +1632,10 @@ impl BlockStreamer {
         }
 
         self.ask_for_memory_once_slow_steps_cost_more();
+        let mapped = self.map_blocks_into_memory_the_last_step_left_free()?;
+        if mapped > 0 {
+            return Ok(mapped);
+        }
 
         // Elastic scale-back-up: if an earlier VRAM pressure spike demoted `num_resident < num_blocks`
         // (leaving a complete zero-disk-I/O `parked_mirror` in host RAM) and physical VRAM has since
@@ -1664,6 +1684,79 @@ impl BlockStreamer {
             }
         }
         Ok(0)
+    }
+
+    /// Maps more of the streamed blocks of a streamer that has not been parked since it
+    /// loaded, from the host buffer they stream from, into device memory that stayed free
+    /// through the last step. The load left a fixed headroom for working memory before any
+    /// step had shown how much the model uses; what a finished step left unused, beyond
+    /// `STEP_SLACK_BYTES`, holds blocks instead. Returns the number of blocks mapped.
+    fn map_blocks_into_memory_the_last_step_left_free(&mut self) -> Result<usize> {
+        if self.num_resident == self.num_blocks || self.parked_mirror.is_some() || self.steps_this_run < 2 {
+            return Ok(0);
+        }
+        let Some((pbuf, spans)) = &self.offloaded_pinned else { return Ok(0) };
+        if !pbuf.is_registered() || !matches!(self.resident_storage, ResidentStorage::VarArena { .. }) {
+            return Ok(0);
+        }
+        let gran = self.backend.vmm_granularity();
+        let align_vmm = |b: usize| ((b.max(256) + gran - 1) / gran) * gran;
+        let budget_free = self.backend.vram_budget_bytes().saturating_sub(self.backend.allocated_vram_bytes());
+        let spare = self.backend.free_hardware_vram_bytes().min(budget_free).saturating_sub(STEP_SLACK_BYTES);
+        let streamed = self.streamed_block_indices();
+        let m = streamed.len();
+        // Copying is what a streamed step waits on, so the most bytes that fit are mapped:
+        // largest blocks first. Among blocks of one size the picks start in the middle and halve
+        // the sequence again and again (bit-reversed order), which leaves the blocks that still stream apart from
+        // each other. One block keeps streaming; mapping the last one would leave the staging
+        // slots without a use.
+        let bits = usize::BITS - m.leading_zeros();
+        let halving_rank = |s: usize| ((s + m / 2) % m).reverse_bits() >> (usize::BITS - bits);
+        let mut by_size: Vec<usize> = (0..m).collect();
+        by_size.sort_by_key(|&s| (std::cmp::Reverse(spans[s].1), halving_rank(s)));
+        let mut left = spare;
+        let mut mapped: Vec<usize> = Vec::new();
+        for s in by_size {
+            let bytes = align_vmm(spans[s].1);
+            if bytes <= left && mapped.len() + 1 < m {
+                left -= bytes;
+                mapped.push(s);
+            }
+        }
+        if mapped.is_empty() {
+            return Ok(0);
+        }
+        mapped.sort_unstable();
+        let caps: Vec<usize> = mapped.iter().map(|&s| align_vmm(spans[s].1)).collect();
+        let (new_arenas, new_locs) = alloc_var_arena(&self.backend, &caps)?;
+        let dma_stream = self.backend.dma_stream();
+        for (k, &s) in mapped.iter().enumerate() {
+            let (off, len) = spans[s];
+            let (c, dst_off) = new_locs[k];
+            pbuf.copy_to_vmm(off, len, &new_arenas[c], dst_off, dma_stream)?;
+        }
+        self.backend.sync_dma()?;
+
+        let mapped_blocks: Vec<usize> = mapped.iter().map(|&s| streamed[s]).collect();
+        let was_resident = self.resident_block_indices();
+        let kept_spans: Vec<(usize, usize)> =
+            (0..m).filter(|s| mapped.binary_search(s).is_err()).map(|s| spans[s]).collect();
+        let ResidentStorage::VarArena { arenas, locs } = &mut self.resident_storage else { unreachable!() };
+        let first_new = arenas.len();
+        let mut placed: Vec<(usize, (usize, usize))> = was_resident.into_iter().zip(locs.drain(..)).collect();
+        placed.extend(mapped_blocks.iter().zip(&new_locs).map(|(&b, &(c, off))| (b, (first_new + c, off))));
+        placed.sort_unstable_by_key(|&(b, _)| b);
+        *locs = placed.into_iter().map(|(_, loc)| loc).collect();
+        arenas.extend(new_arenas);
+        // Whatever the layout was, the blocks that still stream now sit between resident ones.
+        self.spread_streamed = streamed.into_iter().filter(|b| mapped_blocks.binary_search(b).is_err()).collect();
+        self.num_resident += mapped_blocks.len();
+        if let Some((_, spans)) = &mut self.offloaded_pinned {
+            *spans = kept_spans;
+        }
+        self.invalidate_graphs();
+        self.residency_epoch = self.residency_epoch.wrapping_add(1);
+        Ok(mapped_blocks.len())
     }
 
     /// Called once per step. A streamer that keeps running partly resident, with no other
