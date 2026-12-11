@@ -34,8 +34,8 @@
 PR `#14` (ROCm single-op parity suite, `benches/rocm`), PR `#15` (Intel XPU conv and layout kernels), PR `#17` (Intel XPU INT8 matrix kernels and sparse attention), and PR `#18` (deterministic `cuBLASLt` plan selection by default in `dk_cuda_init_device`, [crates/dinkster-hal/cuda/hal.cu](../crates/dinkster-hal/cuda/hal.cu)) are on `main` at the baseline commit. PR `#19` (fused INT8 GEMM with dequant epilogue on RDNA4 matrix cores) merged after it, in `af95ed2`; it changes no file this document anchors a line in. Six pull requests are open, all drafts:
 - **PR `#20` (`shared-memory-ledger-2374`), CUDA and backend-neutral**: the cross-process ledger, reclaim handshake, and disk eviction. It also changes [crates/dinkster-nn/src/streamer.rs](../crates/dinkster-nn/src/streamer.rs) by `952` lines and edits `16` model files. See "Unified CUDA Memory System" below for which part of it stands.
 - **PR `#22` (`pytorch-fallback-streamer-2374`), stacked on `#20`, and PR `#23` (`block-graph-builder-2374`)**: held until the unified CUDA memory system has passed its gates.
-- **PR `#21` (`amd-rocm`), AMD ROCm**: the AMD long-lived branch. Outside ROCm files it changes only the ROCm module of the kernel table.
-- **PR `#12` (`metal-tier23-2332`), Apple Metal**: work on it continues as the Metal branch, where its audit of `fastMathEnabled = YES` integer bit-pattern NaN/Inf checks and `alignas(16)` threadgroup casts is closed. It merges with the other backend branches, and it interrupts no step in this roadmap.
+- **PR `#21` (`amd-rocm`), AMD ROCm, paused by the repository owner on `2026-12-11` until step 2 has passed its gates, so that no backend work is built on memory plumbing that step 2 replaces**: the AMD long-lived branch. Outside ROCm files it changes only the ROCm module of the kernel table.
+- **PR `#12` (`metal-tier23-2332`), Apple Metal, paused on the same terms as `#21`**: the Metal long-lived branch. Its audit of `fastMathEnabled = YES` integer bit-pattern NaN/Inf checks and `alignas(16)` threadgroup casts is still open.
 - **PR `#6` (`vulkan-kernels-2332`), Vulkan, paused by the repository owner on `2026-12-10`**: its three HAL/TDR audit items stay open and its branch stays as it is until the repository owner resumes it. The owner placed the AMD and Intel work ahead of it.
 
 A CUDA or backend-neutral change edits the files it shares with these branches without waiting, and each branch catches up by merging `main` into itself:
@@ -71,34 +71,34 @@ Model implementations in [crates/dinkster-models/src/](../crates/dinkster-models
 
 ## Order of Work
 
-CUDA is the main purpose of this roadmap. One thread works the CUDA and backend-neutral steps in order and lands them on `main`. Every other backend is worked in parallel on its own long-lived branch and merges into `main` only after step 5 has passed its gate, so no review or merge for another backend interrupts the CUDA steps. The sections below follow the layout of the code, not this order.
+CUDA is the main purpose of this roadmap. One thread works the CUDA and backend-neutral steps in order and lands them on `main`. Every other backend has its own long-lived branch, is paused until step 2 has passed its gates, and merges into `main` only after step 5 has passed its gate, so no review or merge for another backend interrupts the CUDA steps. The sections below follow the layout of the code, not this order.
 
 **CUDA and backend-neutral steps (one thread, landing on `main`)**
 
 Each step starts after the step before it has passed its acceptance gate.
 
-1. The two `MiniMax-H3` unpruned BF16 defects in "Unified CUDA Memory System" below, each a small change, followed by a rerun of the pressure table there. The rerun is what confirms or refutes the stated causes, so it comes before any larger memory work.
-2. Unified CUDA memory system (`PhysicalVmmPool` + `WeightArena`), with the cross-process shared memory ledger, reclaim handshake, and disk-backed host-RAM eviction built into it, then idle GPU-worker recycling in `Kosinkadink/dinkster`.
+1. The defects below that need no new memory system: the two `MiniMax-H3` unpruned BF16 defects, and the batch defect that makes `MiniMax-H3` and `LTX-2` return unwritten output for every batch lane after the first. A rerun of the `MiniMax-H3` pressure table follows. The rerun is what confirms or refutes the stated causes, so it comes before any larger memory work.
+2. Unified CUDA memory system (`PhysicalVmmPool` + `WeightArena`), with the cross-process shared memory ledger, reclaim handshake, and disk-backed host-RAM eviction built into it, and with the remaining `LTX-2` defects fixed as `LTX-2` moves onto it, then idle GPU-worker recycling in `Kosinkadink/dinkster`.
 3. CUDA PyTorch fallback streamer, on the memory system of step 2.
 4. Declarative block-graph builder, then the newly added upstream models (the `Ideogram 4 / 4.6` dogfood gate needs the builder; `Direct3D-V3` and `BiRefNet-v2` do not).
 5. Windows CUDA build caching and cold-compile sharding.
 6. Cross-generation CUDA packaging and kernels, one architecture at a time as its test card or RunPod instance is available. The repository owner placed this step last. Because it follows step 5, it decides how the `cu129` build uses the Windows object cache, whose manifest records one set of `NvccCaps`, and the cold-build time in the step 5 gate is measured again once this step's translation units exist.
 
-**Other backends (one long-lived branch each, worked in parallel)**
+**Other backends (one long-lived branch each, paused until step 2 has passed its gates)**
 
 - **AMD ROCm**: the RDNA4 native WMMA kernels on the `RX 9070 XT`. The ROCm follow-up for the PyTorch fallback streamer and the ROCm pinned-quota refusal of the ledger start once step 3 is on `main` and the branch has caught up. The ROCm `Vsa2` receipt follows once step 4 is on `main`.
-- **CPU**: the CPU backend. Its kernel trace runs on CUDA and delays no CUDA step.
-- **Apple Metal**: PR `#12`.
+- **CPU**: the CPU backend. It has not started, and it starts after step 2 for the same reason the others are paused: its HAL table implements the allocation interface step 2 changes. Its kernel trace runs on CUDA and delays no CUDA step.
+- **Apple Metal**: PR `#12`, paused.
 - **Intel XPU**: `#15` and `#17` are on `main`. No section of this roadmap covers further Intel work; the receipt cited below shows what is left.
 - **Vulkan**: PR `#6`, paused.
 
-How a backend branch is worked:
+How a backend branch is worked once it resumes:
 
 - It keeps one draft pull request open from its first commit. The CI workflows run on pull requests and on pushes to `main`, not on pushes to other branches, so the draft pull request is what gives each push a CI run. It is not a request to merge.
 - It catches up by merging `main` into itself when a CUDA step lands, and resolves the conflicts there. Nothing goes from the branch to `main` before step 5 has passed its gate.
 - It may change shared code when its result needs that, for example the weight-tiling hook in `exec_linear` ([crates/dinkster-nn/src/linear_exec.rs](../crates/dinkster-nn/src/linear_exec.rs#L508)) that the fastest AMD INT8 path needs. Each change outside the backend's own directories and its own module of the kernel and HAL tables is listed in the draft pull request. Before the branch merges, the repository owner is told of every change on that list, and the merge waits until the owner has discussed them.
 - A piece of work on it is finished when its measured result is committed on the branch, not when it is merged.
-- While step 2 is open, a backend branch adds no new device-allocation path and builds nothing on the internals of `BlockStreamer`, `exec_linear`, or `exec_conv`: step 2 replaces how all three obtain weight memory, and work built on the old form is redone.
+- The pause covers new work on a branch. A branch may still merge `main` into itself to stay current.
 - After step 5, the branches merge into `main` one at a time, each as one pull request with its conflicts resolved against `main` as it stands then, and only after the discussion of its shared-code changes described above.
 
 ### Result Every Backend Reports: Step Time Against PyTorch
@@ -146,6 +146,23 @@ Two causes, read from the source and not yet confirmed by a rerun:
 
 The table is rerun after these two fixes and before step 2 starts. If the whole-card step does not come down to ComfyUI's, cause 1 is incomplete and is investigated before any design below is built on it.
 
+### `LTX-2` / `LTX-2.5` Defects Fixed in the Same Pass
+
+`LTX-2` ([crates/dinkster-models/src/ltx2.rs](../crates/dinkster-models/src/ltx2.rs), [crates/dinkster-models/src/ltx_media.rs](../crates/dinkster-models/src/ltx_media.rs), and `DinksterLtx2Engine` in [python/dinkster_runtime/patcher.py](../python/dinkster_runtime/patcher.py)) predates the shared engine plumbing as `MiniMax-H3` does: `DinksterLtx2Engine` does not derive from `_DinksterUnifiedEngineMixin`, which the `MiniMax-H3`, UNet, `Flux`, and `Wan` engines do. Six defects follow. Each was read in the source at the baseline commit unless it says otherwise.
+
+1. **A batch larger than one returns unwritten output (`LTX-2` and `MiniMax-H3`).**
+   - `DinksterLtx2Engine.forward_velocity` ([python/dinkster_runtime/patcher.py](../python/dinkster_runtime/patcher.py#L1607-L1687)) and `DinksterH3Engine.forward_velocity` ([python/dinkster_runtime/patcher.py](../python/dinkster_runtime/patcher.py#L1242-L1436)) discard the batch dimension (`_, _, vid_f, vid_h, vid_w = video_x.shape`), take `ctx_cpu[0]`, pass no batch count to the C entry point, and return `torch.empty_like(vx_dev)`.
+   - Nothing splits the batch first: the lane wrapper for `calc_cond_batch` is registered only for UNet, `Flux`, and `Wan` ([python/dinkster_runtime/patcher.py](../python/dinkster_runtime/patcher.py#L3425-L3430)).
+   - When ComfyUI batches `[cond, uncond]` for `CFG > 1.0`, lane `0` is computed and every other lane is returned as uninitialized memory. This is wrong output and not a speed problem, so it is fixed in step 1, by looping lanes over device pointers or by batching in Rust.
+2. **`Ltx2AvModel` and `Embeddings1DConnector` allocate for themselves.** Moving them onto `WeightArena` and `ManagedWorkspace` removes:
+   - the two standalone allocations in `run_single_connector` ([crates/dinkster-models/src/ltx2.rs](../crates/dinkster-models/src/ltx2.rs#L330), [crates/dinkster-models/src/ltx2.rs](../crates/dinkster-models/src/ltx2.rs#L368));
+   - the `vram_budget_bytes() - allocated_vram_bytes()` check in `preprocess_text_park_aware` ([crates/dinkster-models/src/ltx2.rs](../crates/dinkster-models/src/ltx2.rs#L1492-L1495));
+   - the workspace regrow in `ensure_capacity` ([crates/dinkster-models/src/ltx2.rs](../crates/dinkster-models/src/ltx2.rs#L1508-L1536)), which unmaps `ws` and allocates a larger one after `BlockStreamer` was built with `32 MiB` of headroom ([crates/dinkster-models/src/ltx2.rs](../crates/dinkster-models/src/ltx2.rs#L1310-L1314)), with `req_ctx_tok=1024` requested from [python/dinkster_runtime/patcher.py](../python/dinkster_runtime/patcher.py#L3168).
+3. **LoRAs are switched off for `LTX-2`.** `Ltx2AvModel` implements `attach_adapter_hooks`, `clear_adapter_hooks`, and `update_hook_step_scales` ([crates/dinkster-models/src/ltx2.rs](../crates/dinkster-models/src/ltx2.rs#L1436-L1470)), but `dinkster-ffi` exports no `dk_ltx2_*` entry point for them (its eight `dk_ltx2_*` functions are at [crates/dinkster-ffi/src/lib.rs](../crates/dinkster-ffi/src/lib.rs#L991-L1198)), and `patch_dinkster_model` sets `supports_unified_hooks = not is_ltx2` ([python/dinkster_runtime/patcher.py](../python/dinkster_runtime/patcher.py#L2784)). Export the entry points and drop the exclusion, so static and scheduled LoRAs work as they do for `Flux`, `Wan`, UNet, and `MiniMax-H3`.
+4. **Image-to-video, keyframes, masks, and reference audio fall back to PyTorch.** The wrapper returns `executor(...)` whenever `keyframe_idxs`, `denoise_mask`, `ref_audio`, or a `dit` patch replacement is present ([python/dinkster_runtime/patcher.py](../python/dinkster_runtime/patcher.py#L3350-L3366)). Reported and not checked here: at that point PyTorch's `diffusion_model` is unloaded while `Ltx2AvModel` holds the device memory. Either run `denoise_mask` and `keyframe_idxs` in `Ltx2AvModel`, which already loads `keyframes_abs_pos_embedding` ([crates/dinkster-models/src/ltx2.rs](../crates/dinkster-models/src/ltx2.rs#L1278)), or park `Ltx2AvModel` and load the PyTorch model through `load_models_gpu` before delegating.
+5. **Context windows are not fused for `LTX-2`.** `supports_gpu_window_plan = is_unet or is_flux or is_wan` ([python/dinkster_runtime/patcher.py](../python/dinkster_runtime/patcher.py#L2785)), and the window-handler branch excludes `is_ltx2` ([python/dinkster_runtime/patcher.py](../python/dinkster_runtime/patcher.py#L3087)), although the Rust forward already takes `win_offsets` ([crates/dinkster-models/src/ltx2.rs](../crates/dinkster-models/src/ltx2.rs#L2984)). Route windowed `LTX-2` through `WeightArena` window-fused execution, so offloaded pages stream once per step and not once per window.
+6. **The video VAE leaves the device between layers.** `Ltx2VideoVae` ([crates/dinkster-models/src/ltx_media.rs](../crates/dinkster-models/src/ltx_media.rs#L1658-L1760)) allocates one `out_vmm` sized for the largest untiled output and runs depth-to-space in host loops; [crates/dinkster-models/src/video_vae_ext.rs](../crates/dinkster-models/src/video_vae_ext.rs#L455-L490) follows the same form. Keep the 3D feature maps on the device across `pixel_norm_silu`, the residual add, and depth-to-space, inside the spatiotemporal tiles of [crates/dinkster-models/src/tiled_nd.rs](../crates/dinkster-models/src/tiled_nd.rs). Not every layer of the decode was traced here.
+
 ### Design
 
 1. **One `PhysicalVmmPool` per GPU.**
@@ -186,7 +203,8 @@ A change that implements this section is checked against these five before anyth
 2. **Block larger than free memory**: a synthetic or mixture-of-experts block whose bytes exceed `60%` of free physical memory runs with `0` out-of-memory errors through per-operation paging.
 3. **UNet with attachments**: `ConvUNetEngine` with `SDXL`, `ControlNet`, `AnimateDiff`, and a bypass LoRA runs with free physical memory capped below the total weight size (for example `4.5 GiB` free), and the process's device memory reported by NVML, less the pool's mapped and pooled bytes, stays within the CUDA context baseline measured before any model loads.
 4. **No regression when everything fits**: `Flux`, `Wan`, `SDXL`, and `Z-Image` full-residency steady steps within `1%` of `main` at the baseline commit, and the 2-GPU Ulysses parity and speedup test passes.
-5. **Review invariants 2 and 5** hold by their counters.
+5. **`LTX-2.5` 22B through `patch_dinkster_model`**, at `CFG = 1.0` distilled and at `CFG = 3.0` with the two lanes batched, with one LoRA attached and a full `Ltx2VideoVae` decode, at whole card, `31 GiB`, `15 GiB`, and `8 GiB` of device memory left: `0` refused allocations, `cosine_sim >= 0.9995` on each lane of the batch, and both the DiT steady step and the VAE decode equal to or faster than ComfyUI with `comfy-aimdo`, measured in the same session. No ComfyUI figures exist for this gate yet; its first run records them.
+6. **Review invariants 2 and 5** hold by their counters.
 
 ### What Stands of the Open CUDA Pull Requests
 
