@@ -3712,6 +3712,34 @@ def patch_dinkster_model(
             "dinkster_runtime_calc_cond_batch",
             _calc_cond_batch_fused_lanes_wrapper,
         )
+    else:
+
+        def _calc_cond_batch_keep_lanes_wrapper(
+            executor: Any,
+            model_base: Any,
+            conds: list[Any],
+            x_in: Any,
+            timestep: Any,
+            model_options: dict[str, Any],
+        ) -> Any:
+            """Keeps the conds of one step in one call when device memory is short.
+
+            ComfyUI splits a step into one call per cond when its estimate of the torch model's
+            activation memory exceeds free memory. The engine's activations live in its own
+            workspace, and a split makes streamed weights cross to the device once per cond,
+            so the estimate is taken out of the decision for the length of the call."""
+            patcher = model_base.current_patcher
+            patcher.get_free_memory = lambda device: float(1 << 50)
+            try:
+                return executor(model_base, conds, x_in, timestep, model_options)
+            finally:
+                del patcher.get_free_memory
+
+        patched.add_wrapper_with_key(
+            pe.WrappersMP.CALC_COND_BATCH,
+            "dinkster_runtime_calc_cond_batch",
+            _calc_cond_batch_keep_lanes_wrapper,
+        )
     patched.add_wrapper_with_key(
         pe.WrappersMP.DIFFUSION_MODEL,
         "dinkster_runtime_diffusion_model",
