@@ -150,10 +150,20 @@ impl QwenImageDiffSynthBlockWiseEngine {
             let bp = format!("{pfx}controlnet_blocks.{i}");
             let x_rms_off = pack_bf16_vec(st, &format!("{bp}.x_rms.weight"), &mut builder)?;
             let y_rms_off = pack_bf16_vec(st, &format!("{bp}.y_rms.weight"), &mut builder)?;
-            let input_proj =
-                pack_linear(st, &format!("{bp}.input_proj"), DType::BF16, None, &mut builder)?;
-            let output_proj =
-                pack_linear(st, &format!("{bp}.output_proj"), DType::BF16, None, &mut builder)?;
+            let input_proj = pack_linear(
+                st,
+                &format!("{bp}.input_proj"),
+                DType::BF16,
+                None,
+                &mut builder,
+            )?;
+            let output_proj = pack_linear(
+                st,
+                &format!("{bp}.output_proj"),
+                DType::BF16,
+                None,
+                &mut builder,
+            )?;
             lowrank_dim = lowrank_dim.max(input_proj.out_features);
             blocks.push(DiffSynthBlockWiseSpec {
                 x_rms_off,
@@ -625,7 +635,13 @@ fn pack_qwen_fun_block(
     let norm_added_q_off = pack_bf16_vec(st, &format!("{bp}.attn.norm_added_q.weight"), sink)?;
     let norm_added_k_off = pack_bf16_vec(st, &format!("{bp}.attn.norm_added_k.weight"), sink)?;
     let img_out = pack_linear(st, &format!("{bp}.attn.to_out.0"), DType::BF16, None, sink)?;
-    let txt_add_out = pack_linear(st, &format!("{bp}.attn.to_add_out"), DType::BF16, None, sink)?;
+    let txt_add_out = pack_linear(
+        st,
+        &format!("{bp}.attn.to_add_out"),
+        DType::BF16,
+        None,
+        sink,
+    )?;
     let img_mlp_0 = pack_linear(
         st,
         &format!("{bp}.img_mlp.net.0.proj"),
@@ -774,7 +790,9 @@ impl QwenImageFunControlEngine {
         backend.sync_compute()?;
 
         let mut num_blocks = 0usize;
-        while st.contains(&format!("{pfx}control_blocks.{num_blocks}.after_proj.weight")) {
+        while st.contains(&format!(
+            "{pfx}control_blocks.{num_blocks}.after_proj.weight"
+        )) {
             num_blocks += 1;
         }
         if num_blocks == 0 {
@@ -946,14 +964,8 @@ impl QwenImageFunControlEngine {
         let single_res_bytes = b * s_img * d * 2;
         let r_base = self.ensure_residuals(self.num_blocks * single_res_bytes)?;
 
-        let (
-            base_stem_ptr,
-            base_img_in,
-            base_txt_norm_off,
-            base_txt_in,
-            base_time_1,
-            base_time_2,
-        ) = base_model.stem_specs();
+        let (base_stem_ptr, base_img_in, base_txt_norm_off, base_txt_in, base_time_1, base_time_2) =
+            base_model.stem_specs();
         let joint_dim = base_txt_in.in_features;
         let max_rows = b * s_tot.max(s_img).max(s_txt);
         let max_k = d.max(joint_dim).max(self.mlp_hidden_dim);
@@ -1848,7 +1860,11 @@ impl QwenImageFunControlEngine {
         }
         let single_res_bytes = self.last_b * self.last_s_img * self.dim * 2;
         let r_base = vmm.as_ptr() as *const u8;
-        for (local_i, base_i) in self.injection_layers(main_model_layers).into_iter().enumerate() {
+        for (local_i, base_i) in self
+            .injection_layers(main_model_layers)
+            .into_iter()
+            .enumerate()
+        {
             if base_i < main_model_layers {
                 let addr = unsafe { r_base.add(local_i * single_res_bytes) } as usize;
                 ops.push((
@@ -2020,7 +2036,13 @@ fn pack_zimage_fun_block(
         DType::BF16,
         sink,
     )?;
-    let ffn_w2 = pack_linear(st, &format!("{bp}.feed_forward.w2"), DType::BF16, None, sink)?;
+    let ffn_w2 = pack_linear(
+        st,
+        &format!("{bp}.feed_forward.w2"),
+        DType::BF16,
+        None,
+        sink,
+    )?;
 
     let before_proj = if st.contains(&format!("{bp}.before_proj.weight")) {
         Some(pack_linear(
@@ -2139,7 +2161,9 @@ impl NextDiTFunControlEngine {
         let head_dim = st.meta(&q_norm_key)?.shape[0];
 
         let mut n_control_layers = 0usize;
-        while st.contains(&format!("{pfx}control_layers.{n_control_layers}.after_proj.weight")) {
+        while st.contains(&format!(
+            "{pfx}control_layers.{n_control_layers}.after_proj.weight"
+        )) {
             n_control_layers += 1;
         }
         if n_control_layers == 0 {
@@ -2156,7 +2180,8 @@ impl NextDiTFunControlEngine {
             st.contains(&format!("{pfx}control_noise_refiner.0.after_proj.weight"));
         let mut broken = false;
         if refiner_control && n_control_layers == 15 {
-            let ref_w = st.read_f32_vec(&format!("{pfx}control_noise_refiner.0.after_proj.weight"))?;
+            let ref_w =
+                st.read_f32_vec(&format!("{pfx}control_noise_refiner.0.after_proj.weight"))?;
             if ref_w.iter().all(|&v| v == 0.0) {
                 broken = true;
             }
@@ -2339,7 +2364,11 @@ impl NextDiTFunControlEngine {
                     // Notice `ZImageControlPatch.encode_latent_cond` (`nodes_model_patch.py:67`):
                     // when `mask is None` and `inpaint_image is None`, `mask = torch.zeros(...)` (NOT ones)
                     // Wait: check `nodes_model_patch.py:63-67`: `mask = torch.ones(...)` ONLY when `inpaint_image is not None`, else `torch.zeros(...)`.
-                    let fill_v = if inpaint_latent_f32.is_some() { 1.0 } else { 0.0 };
+                    let fill_v = if inpaint_latent_f32.is_some() {
+                        1.0
+                    } else {
+                        0.0
+                    };
                     dst_m.fill(fill_v);
                 }
                 if let Some(il) = inpaint_latent_f32 {
@@ -3275,11 +3304,9 @@ impl MiniMaxH3FunControlEngine {
             }
         }
         let inpaint_post_norm = st.metadata_str("inpaint_masked_pixel_mode") == Some("post_norm");
-        let adaln_in_dim = st
-            .meta("control_blocks.0.adaln_proj.linear.weight")?
-            .shape[1];
-        let use_adaln_curves =
-            st.metadata_str("minimax_h3_fun_controlnet") == Some("adaln_basis") || adaln_in_dim == 8;
+        let adaln_in_dim = st.meta("control_blocks.0.adaln_proj.linear.weight")?.shape[1];
+        let use_adaln_curves = st.metadata_str("minimax_h3_fun_controlnet") == Some("adaln_basis")
+            || adaln_in_dim == 8;
         if !use_adaln_curves {
             bail!(
                 "MiniMax H3 Fun ControlNet expects `adaln_basis` (8-dim curve weights), got in_features={}",
@@ -3290,7 +3317,8 @@ impl MiniMaxH3FunControlEngine {
         let adaln_weights: Vec<(Vec<f32>, Vec<f32>)> = (0..num_blocks)
             .into_par_iter()
             .map(|bi| -> Result<(Vec<f32>, Vec<f32>)> {
-                let w = st.read_f32_vec(&format!("control_blocks.{bi}.adaln_proj.linear.weight"))?;
+                let w =
+                    st.read_f32_vec(&format!("control_blocks.{bi}.adaln_proj.linear.weight"))?;
                 let b = st.read_f32_vec(&format!("control_blocks.{bi}.adaln_proj.linear.bias"))?;
                 Ok((w, b))
             })
@@ -3308,7 +3336,11 @@ impl MiniMaxH3FunControlEngine {
             let pfx = format!("control_blocks.{bi}");
             let mut est =
                 estimate_packed_linear_bytes(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{pfx}.attn.out_proj"), DType::BF16)?
+                    + estimate_packed_linear_bytes(
+                        st,
+                        &format!("{pfx}.attn.out_proj"),
+                        DType::BF16,
+                    )?
                     + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc1"), DType::BF16)?
                     + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc2"), DType::BF16)?
                     + estimate_packed_linear_bytes(st, &format!("{pfx}.after_proj"), DType::BF16)?;
@@ -3550,7 +3582,8 @@ impl MiniMaxH3FunControlEngine {
         ExactFootprint::new(
             "minimax_h3_fun_controlnet",
             self.stem_vmm.len_bytes(),
-            scratch_override_bytes.unwrap_or(self.wsl.total_ws + self.skips_cap + self.c_stream_cap),
+            scratch_override_bytes
+                .unwrap_or(self.wsl.total_ws + self.skips_cap + self.c_stream_cap),
             self.streamer.block_caps_bytes().to_vec(),
         )
     }
@@ -3624,8 +3657,7 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         dinkster_hal::d2d_copy_async(c_ptr, h_init_bf16, single_seq_bytes, stream)?;
 
         let mut all_img_in = vec![0.0f32; total_img_rows * H3_PATCH_DIM];
-        all_img_in[cond_img_rows * H3_PATCH_DIM..]
-            .copy_from_slice(&self.prepared_target_rows_f32);
+        all_img_in[cond_img_rows * H3_PATCH_DIM..].copy_from_slice(&self.prepared_target_rows_f32);
         let off_patch_in = self.wsl.off_io_f32 + self.wsl.max_embed_rows * H3_HIDDEN * 4;
         self.ws.upload_slice(off_patch_in, &all_img_in, stream)?;
 
@@ -3719,7 +3751,12 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
                     tmp_ptr,
                     &blk_scratch,
                 )?;
-                dinkster_hal::d2d_copy_async(c_ptr, tmp_ptr, single_seq_bytes, be.compute_stream())?;
+                dinkster_hal::d2d_copy_async(
+                    c_ptr,
+                    tmp_ptr,
+                    single_seq_bytes,
+                    be.compute_stream(),
+                )?;
             }
 
             MiniMaxH3Model::exec_one_block_on_state(
@@ -4064,10 +4101,14 @@ impl WanUni3CControlEngine {
         let mut out_proj_dim = 0usize;
         for i in 0..num_layers {
             let bp = format!("{pfx}controlnet_blocks.{i}");
-            let norm1_linear =
-                pack_linear(st, &format!("{bp}.norm1.linear"), DType::BF16, None, &mut builder)?;
-            let norm1_w_off =
-                pack_bf16_vec(st, &format!("{bp}.norm1.norm.weight"), &mut builder)?;
+            let norm1_linear = pack_linear(
+                st,
+                &format!("{bp}.norm1.linear"),
+                DType::BF16,
+                None,
+                &mut builder,
+            )?;
+            let norm1_w_off = pack_bf16_vec(st, &format!("{bp}.norm1.norm.weight"), &mut builder)?;
             let norm1_b_off = pack_bf16_vec(st, &format!("{bp}.norm1.norm.bias"), &mut builder)?;
 
             let (q_k, k_k, v_k, o_k) = if st.contains(&format!("{bp}.self_attn.to_q.weight")) {
@@ -4093,10 +4134,14 @@ impl WanUni3CControlEngine {
                 pack_bf16_vec(st, &format!("{bp}.self_attn.norm_k.weight"), &mut builder)?;
             let self_o = pack_linear(st, &o_k, DType::BF16, None, &mut builder)?;
 
-            let norm2_linear =
-                pack_linear(st, &format!("{bp}.norm2.linear"), DType::BF16, None, &mut builder)?;
-            let norm2_w_off =
-                pack_bf16_vec(st, &format!("{bp}.norm2.norm.weight"), &mut builder)?;
+            let norm2_linear = pack_linear(
+                st,
+                &format!("{bp}.norm2.linear"),
+                DType::BF16,
+                None,
+                &mut builder,
+            )?;
+            let norm2_w_off = pack_bf16_vec(st, &format!("{bp}.norm2.norm.weight"), &mut builder)?;
             let norm2_b_off = pack_bf16_vec(st, &format!("{bp}.norm2.norm.bias"), &mut builder)?;
             let ffn_0 = pack_linear(st, &format!("{bp}.ffn.0"), DType::BF16, None, &mut builder)?;
             let ffn_2 = pack_linear(st, &format!("{bp}.ffn.2"), DType::BF16, None, &mut builder)?;

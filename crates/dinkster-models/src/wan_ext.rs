@@ -9,9 +9,7 @@ use dinkster_kernels::{
     dk_rms_rope_2x2_strided_bf16, dk_silu_bf16, flash_attn_bf16_strided_out_checked, EpilogueMode,
     InputAct,
 };
-use dinkster_nn::{
-    exec_linear, pack_linear, BlobSink, LinearEncoding, LinearScratch, LinearSpec,
-};
+use dinkster_nn::{exec_linear, pack_linear, BlobSink, LinearEncoding, LinearScratch, LinearSpec};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use std::ffi::c_void;
@@ -537,8 +535,7 @@ pub fn pack_wan_s2v(
         None,
         builder,
     )?;
-    let pad_f32 =
-        st.read_f32_vec(&format!("{pfx}casual_audio_encoder.encoder.padding_tokens"))?;
+    let pad_f32 = st.read_f32_vec(&format!("{pfx}casual_audio_encoder.encoder.padding_tokens"))?;
     let padding_token_bf16: Vec<bf16> = pad_f32.into_iter().map(bf16::from_f32).collect();
 
     let mut injectors = Vec::new();
@@ -1001,9 +998,11 @@ pub fn pack_wan_animate(
     pfx: &str,
     builder: &mut impl BlobSink,
 ) -> Result<Option<WanAnimateSpec>> {
-    if !st.contains(&format!("{pfx}face_adapter.fuser_blocks.0.linear1_q.weight"))
-        && !st.contains(&format!("{pfx}face_adapter.fuser_blocks.0.linear1_q.qweight"))
-    {
+    if !st.contains(&format!(
+        "{pfx}face_adapter.fuser_blocks.0.linear1_q.weight"
+    )) && !st.contains(&format!(
+        "{pfx}face_adapter.fuser_blocks.0.linear1_q.qweight"
+    )) {
         return Ok(None);
     }
     let pose_patch_embedding = if st.contains(&format!("{pfx}pose_patch_embedding.weight")) {
@@ -1011,11 +1010,8 @@ pub fn pack_wan_animate(
     } else {
         None
     };
-    let face_conv1 = CausalConv1dHostWeights::load(
-        st,
-        &format!("{pfx}face_encoder.conv1_local.conv"),
-        1,
-    )?;
+    let face_conv1 =
+        CausalConv1dHostWeights::load(st, &format!("{pfx}face_encoder.conv1_local.conv"), 1)?;
     let face_conv2 =
         CausalConv1dHostWeights::load(st, &format!("{pfx}face_encoder.conv2.conv"), 2)?;
     let face_conv3 =
@@ -1174,8 +1170,8 @@ pub unsafe fn exec_wan_animate_finalize_face_bf16(
     anim: &WanAnimateSpec,
     stem_base: *const c_void,
     pre_proj_bf16_dev: *const c_void,
-    proj_tmp_dev: *mut c_void, // [B * t3 * 4, dim]
-    pad_tok_dev: *const c_void, // [dim] BF16
+    proj_tmp_dev: *mut c_void,       // [B * t3 * 4, dim]
+    pad_tok_dev: *const c_void,      // [dim] BF16
     motion_vec_out_dev: *mut c_void, // [B * F_lat, 5, dim] (must be zero-initialized before call)
     b: usize,
     t3: usize,
@@ -1208,8 +1204,8 @@ pub unsafe fn exec_wan_animate_finalize_face_bf16(
     for bi in 0..b {
         for ti in 0..use_t {
             // Frame `ti + 1` in `[B, F_lat, 5, dim]` (since frame 0 is `pad_face = zeros`!)
-            let dst_f = (motion_vec_out_dev as *mut u8)
-                .add(((bi * f_lat + (ti + 1)) * 5) * dim * 2);
+            let dst_f =
+                (motion_vec_out_dev as *mut u8).add(((bi * f_lat + (ti + 1)) * 5) * dim * 2);
             let src_4 = (proj_tmp_dev as *const u8).add(((bi * t3 + ti) * 4) * dim * 2);
             dinkster_hal::d2d_copy_async(
                 dst_f as *mut c_void,
@@ -1301,7 +1297,7 @@ pub unsafe fn exec_wan_animate_face_fuser_bf16(
     be: &CudaBackend,
     fb: &WanAnimateFaceBlockSpec,
     stem_base: *const c_void,
-    x_vid_ptr: *mut c_void,           // [B * F_lat, H_p * W_p, dim]
+    x_vid_ptr: *mut c_void,             // [B * F_lat, H_p * W_p, dim]
     motion_vec_bf16_dev: *const c_void, // [B * F_lat, 5, dim]
     norm_feat_ptr: *mut c_void,
     norm_mot_ptr: *mut c_void,
@@ -1556,7 +1552,10 @@ pub fn warp_wan_move_latent_tracks_f32(
                     (y0_raw * (h_lat as f32)).floor() as isize,
                 )
             } else {
-                ((x0_raw / 8.0).floor() as isize, (y0_raw / 8.0).floor() as isize)
+                (
+                    (x0_raw / 8.0).floor() as isize,
+                    (y0_raw / 8.0).floor() as isize,
+                )
             };
             if xs < 0 || ys < 0 || (xs as usize) >= w_lat || (ys as usize) >= h_lat {
                 continue;
@@ -1584,7 +1583,10 @@ pub fn warp_wan_move_latent_tracks_f32(
                         (yt_raw * (h_lat as f32)).floor() as isize,
                     )
                 } else {
-                    ((xt_raw / 8.0).floor() as isize, (yt_raw / 8.0).floor() as isize)
+                    (
+                        (xt_raw / 8.0).floor() as isize,
+                        (yt_raw / 8.0).floor() as isize,
+                    )
                 };
                 if xd < 0 || yd < 0 || (xd as usize) >= w_lat || (yd as usize) >= h_lat {
                     continue;

@@ -14,8 +14,8 @@
 //!      `lab` (D65 CIELAB histogram matching), and `adain` post-decode color transfer.
 
 use crate::autoencoder_kl::{
-    exec_conv2d_nhwc_bf16, pack_conv2d_nhwc_bf16, pack_groupnorm_f32, Conv2dNhwcSpec, GroupNormSpec,
-    IM2COL_TILE_CAP_BYTES,
+    exec_conv2d_nhwc_bf16, pack_conv2d_nhwc_bf16, pack_groupnorm_f32, Conv2dNhwcSpec,
+    GroupNormSpec, IM2COL_TILE_CAP_BYTES,
 };
 use crate::tiled_nd::{should_auto_tile_vmm, tiled_scale_multidim_f32};
 use crate::video_vae_ext::SeedVr2VaeEngine;
@@ -31,9 +31,8 @@ use dinkster_nn::orchestrator::{
     park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
 };
 use dinkster_nn::{
-    estimate_packed_linear_bytes, exec_linear, pack_combined_linears,
-    pack_linear, par_copy_bytes, BlobBuilder, BlobSink, BlockStreamer,
-    LinearScratch, LinearSpec,
+    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, par_copy_bytes,
+    BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::{prepare_seed_noise_f32, SeedNoiseMode};
@@ -57,7 +56,10 @@ fn upload_blob_vmm(
         let mut off = 0usize;
         while off < blob_vec.len() {
             let take = (blob_vec.len() - off).min(chunk_cap);
-            par_copy_bytes(&mut pinned.as_mut_slice()[..take], &blob_vec[off..off + take]);
+            par_copy_bytes(
+                &mut pinned.as_mut_slice()[..take],
+                &blob_vec[off..off + take],
+            );
             weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
             backend.sync_compute()?;
             off += take;
@@ -132,7 +134,8 @@ fn pixel_shuffle_nchw(x: &[f32], b: usize, c_out: usize, r: usize, h: usize, w: 
                 for rx in 0..r {
                     let ci = (co * r + ry) * r + rx;
                     for y in 0..h {
-                        let src_row = &x[((bi * c_in + ci) * h + y) * w..((bi * c_in + ci) * h + y + 1) * w];
+                        let src_row =
+                            &x[((bi * c_in + ci) * h + y) * w..((bi * c_in + ci) * h + y + 1) * w];
                         let dy = y * r + ry;
                         let dst_base = ((bi * c_out + co) * oh + dy) * ow + rx;
                         for x_i in 0..w {
@@ -298,7 +301,13 @@ struct SwinAttnBlockSpec {
     rel_pos_bias_table: Vec<f32>, // [(2W-1)^2, heads]
     proj_w: Vec<f32>,             // [dim, dim]
     proj_b: Vec<f32>,
-    cab: Option<(Conv2dNhwcSpec, Conv2dNhwcSpec, Conv2dNhwcSpec, Conv2dNhwcSpec, f32)>,
+    cab: Option<(
+        Conv2dNhwcSpec,
+        Conv2dNhwcSpec,
+        Conv2dNhwcSpec,
+        Conv2dNhwcSpec,
+        f32,
+    )>,
     norm2_w: Vec<f32>,
     norm2_b: Vec<f32>,
     fc1_w: Vec<f32>, // [mlp_dim, dim]
@@ -543,8 +552,10 @@ impl PixelUpscaleEngine {
                 } else {
                     None
                 };
-                let cm0 = pack_conv2d_nhwc_bf16(&st, &format!("{bp}.channel_mixer.0"), &mut builder)?;
-                let cm2 = pack_conv2d_nhwc_bf16(&st, &format!("{bp}.channel_mixer.2"), &mut builder)?;
+                let cm0 =
+                    pack_conv2d_nhwc_bf16(&st, &format!("{bp}.channel_mixer.0"), &mut builder)?;
+                let cm2 =
+                    pack_conv2d_nhwc_bf16(&st, &format!("{bp}.channel_mixer.2"), &mut builder)?;
                 let lkm = st.meta(&format!("{bp}.lk.conv.weight"))?;
                 let pdim = lkm.shape[0];
                 let lk_k = lkm.shape[2];
@@ -565,7 +576,13 @@ impl PixelUpscaleEngine {
                 };
                 let refine = pack_conv2d_nhwc_bf16(&st, &format!("{bp}.refine"), &mut builder)?;
                 let group_norm = if st.contains(&format!("{bp}.norm.weight")) {
-                    Some(pack_groupnorm_f32(&st, &format!("{bp}.norm"), 4, 1e-5, &mut builder)?)
+                    Some(pack_groupnorm_f32(
+                        &st,
+                        &format!("{bp}.norm"),
+                        4,
+                        1e-5,
+                        &mut builder,
+                    )?)
                 } else {
                     None
                 };
@@ -634,21 +651,34 @@ impl PixelUpscaleEngine {
                 mean_vec.get(1).copied().unwrap_or(0.0),
                 mean_vec.get(2).copied().unwrap_or(0.0),
             ];
-            let rpb0 = st.meta("layers.0.residual_group.blocks.0.attn.relative_position_bias_table")?;
+            let rpb0 =
+                st.meta("layers.0.residual_group.blocks.0.attn.relative_position_bias_table")?;
             let num_heads = rpb0.shape[1];
             let window_size = (((rpb0.shape[0] as f64).sqrt().round() as usize) + 1) / 2;
 
             let mut groups = Vec::new();
             let mut gi = 0usize;
-            while st.contains(&format!("layers.{gi}.residual_group.blocks.0.attn.qkv.weight")) {
+            while st.contains(&format!(
+                "layers.{gi}.residual_group.blocks.0.attn.qkv.weight"
+            )) {
                 let mut blks = Vec::new();
                 let mut bi = 0usize;
-                while st.contains(&format!("layers.{gi}.residual_group.blocks.{bi}.attn.qkv.weight")) {
+                while st.contains(&format!(
+                    "layers.{gi}.residual_group.blocks.{bi}.attn.qkv.weight"
+                )) {
                     let bp = format!("layers.{gi}.residual_group.blocks.{bi}");
                     let cab = if st.contains(&format!("{bp}.conv_block.cab.0.weight")) {
                         Some((
-                            pack_conv2d_nhwc_bf16(&st, &format!("{bp}.conv_block.cab.0"), &mut builder)?,
-                            pack_conv2d_nhwc_bf16(&st, &format!("{bp}.conv_block.cab.2"), &mut builder)?,
+                            pack_conv2d_nhwc_bf16(
+                                &st,
+                                &format!("{bp}.conv_block.cab.0"),
+                                &mut builder,
+                            )?,
+                            pack_conv2d_nhwc_bf16(
+                                &st,
+                                &format!("{bp}.conv_block.cab.2"),
+                                &mut builder,
+                            )?,
                             pack_conv2d_nhwc_bf16(
                                 &st,
                                 &format!("{bp}.conv_block.cab.3.attention.1"),
@@ -720,7 +750,8 @@ impl PixelUpscaleEngine {
                 } else {
                     None
                 };
-                let res_conv = pack_conv2d_nhwc_bf16(&st, &format!("layers.{gi}.conv"), &mut builder)?;
+                let res_conv =
+                    pack_conv2d_nhwc_bf16(&st, &format!("layers.{gi}.conv"), &mut builder)?;
                 groups.push(SwinResidualGroupSpec {
                     blocks: blks,
                     ocab,
@@ -736,7 +767,11 @@ impl PixelUpscaleEngine {
                 pack_conv2d_nhwc_bf16(&st, "conv_after_body.0", &mut builder)?
             };
             let conv_before_upsample = if st.contains("conv_before_upsample.0.weight") {
-                Some(pack_conv2d_nhwc_bf16(&st, "conv_before_upsample.0", &mut builder)?)
+                Some(pack_conv2d_nhwc_bf16(
+                    &st,
+                    "conv_before_upsample.0",
+                    &mut builder,
+                )?)
             } else {
                 None
             };
@@ -791,9 +826,11 @@ impl PixelUpscaleEngine {
         }
 
         // 4. ESRGAN / RealESRGAN / BSRGAN (`RRDBNet` old-arch `model.0` or new-arch `conv_first`)
-        let is_old = st.contains("model.0.weight") && st.contains("model.1.sub.0.RDB1.conv1.0.weight");
+        let is_old =
+            st.contains("model.0.weight") && st.contains("model.1.sub.0.RDB1.conv1.0.weight");
         let is_new = st.contains("conv_first.weight")
-            && (st.contains("body.0.rdb1.conv1.weight") || st.contains("RRDB_trunk.0.RDB1.conv1.weight"));
+            && (st.contains("body.0.rdb1.conv1.weight")
+                || st.contains("RRDB_trunk.0.RDB1.conv1.weight"));
         if is_old || is_new {
             let fea_pfx = if is_old { "model.0" } else { "conv_first" };
             let fea_m = st.meta(&format!("{fea_pfx}.weight"))?;
@@ -1077,7 +1114,8 @@ impl PixelUpscaleEngine {
         }
         let tile = tile_size_opt.unwrap_or(512).max(64);
         let overlap = overlap_opt.unwrap_or(32).min(tile / 2);
-        let full_est = (b * (h * self.scale) * (w * self.scale) * 128 * 2 * 5) + IM2COL_TILE_CAP_BYTES;
+        let full_est =
+            (b * (h * self.scale) * (w * self.scale) * 128 * 2 * 5) + IM2COL_TILE_CAP_BYTES;
         let use_tiling = force_tiled
             || tile_size_opt.is_some() && (h > tile || w > tile)
             || (self.arch == PixelUpscalerArchKind::SwinIrHat && (h > 256 || w > 256))
@@ -1114,7 +1152,13 @@ impl PixelUpscaleEngine {
         Ok((out, vec![b, out_c, oh, ow]))
     }
 
-    fn forward_untiled_nchw(&mut self, x: &[f32], b: usize, h: usize, w: usize) -> Result<Vec<f32>> {
+    fn forward_untiled_nchw(
+        &mut self,
+        x: &[f32],
+        b: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<Vec<f32>> {
         match self.body.clone() {
             PixelUpscalerBody::Esrgan(spec) => self.exec_esrgan_gpu(&spec, x, b, h, w),
             PixelUpscalerBody::Span(spec) => self.exec_span_gpu(&spec, x, b, h, w),
@@ -1132,7 +1176,14 @@ impl PixelUpscaleEngine {
         orig_w: usize,
     ) -> Result<Vec<f32>> {
         let (x_feed, h0, w0) = if spec.shuffle_factor > 1 {
-            pixel_unshuffle_nchw_reflect_pad(x_nchw, b, spec.in_nc, orig_h, orig_w, spec.shuffle_factor)
+            pixel_unshuffle_nchw_reflect_pad(
+                x_nchw,
+                b,
+                spec.in_nc,
+                orig_h,
+                orig_w,
+                spec.shuffle_factor,
+            )
         } else {
             (x_nchw.to_vec(), orig_h, orig_w)
         };
@@ -1145,9 +1196,7 @@ impl PixelUpscaleEngine {
         let slot_cat = align(b * h0 * w0 * max_cat_c * 2);
         let slot_gc = align(b * h0 * w0 * spec.gc * 2);
         let im2col_b = align(IM2COL_TILE_CAP_BYTES.max(8 << 20));
-        let io_f32_b = align(
-            (x_feed.len().max(b * spec.out_nc * max_hw)) * 4,
-        );
+        let io_f32_b = align((x_feed.len().max(b * spec.out_nc * max_hw)) * 4);
         let total_ws = slot_nf * 4 + slot_cat * 2 + slot_gc * 3 + im2col_b + io_f32_b;
         let ws_base = self.ensure_scratch(total_ws)? as *mut u8;
         let w_base = self.weights_vmm.as_ptr() as *const u8;
@@ -1165,7 +1214,8 @@ impl PixelUpscaleEngine {
             let gc_tmp = ws_base.add(slot_nf * 4 + slot_cat * 2 + slot_gc) as *mut c_void;
             let gc_x2 = ws_base.add(slot_nf * 4 + slot_cat * 2 + slot_gc * 2) as *mut c_void;
             let im2col = ws_base.add(slot_nf * 4 + slot_cat * 2 + slot_gc * 3) as *mut c_void;
-            let io_f32 = ws_base.add(slot_nf * 4 + slot_cat * 2 + slot_gc * 3 + im2col_b) as *mut c_void;
+            let io_f32 =
+                ws_base.add(slot_nf * 4 + slot_cat * 2 + slot_gc * 3 + im2col_b) as *mut c_void;
 
             backend.h2d_copy_sync(io_f32, bytemuck::cast_slice::<_, u8>(&x_feed))?;
             dk_nchw_to_nhwc_bf16(
@@ -1493,7 +1543,15 @@ impl PixelUpscaleEngine {
             let io_f32 = ws_base.add(slot_nf * 7 + slot_4nf + im2col_b) as *mut c_void;
 
             backend.h2d_copy_sync(io_f32, bytemuck::cast_slice::<_, u8>(&x_pre))?;
-            dk_nchw_to_nhwc_bf16(io_f32, cur, b as i32, spec.in_ch as i32, hw as i32, 0, stream);
+            dk_nchw_to_nhwc_bf16(
+                io_f32,
+                cur,
+                b as i32,
+                spec.in_ch as i32,
+                hw as i32,
+                0,
+                stream,
+            );
             exec_conv2d_nhwc_bf16(
                 &backend,
                 &spec.conv_1,
@@ -1623,8 +1681,24 @@ impl PixelUpscaleEngine {
             )?;
             let rows = (b * hw) as i64;
             // `cat([out_feature, out_b6, out_b1, out_b5_2], dim=C)`
-            dk_concat_last_dim_bf16(out_feat, spec.nf as i32, nxt, spec.nf as i32, tmp1, rows, stream);
-            dk_concat_last_dim_bf16(out_b1, spec.nf as i32, out_b5_2, spec.nf as i32, tmp2, rows, stream);
+            dk_concat_last_dim_bf16(
+                out_feat,
+                spec.nf as i32,
+                nxt,
+                spec.nf as i32,
+                tmp1,
+                rows,
+                stream,
+            );
+            dk_concat_last_dim_bf16(
+                out_b1,
+                spec.nf as i32,
+                out_b5_2,
+                spec.nf as i32,
+                tmp2,
+                rows,
+                stream,
+            );
             // Note: `tmp1` and `tmp2` each hold `2 * nf` channels (`<= 2 * slot_nf` fits when we stage via `cat_buf`):
             // Let's make sure `tmp1` and `tmp2` don't overlap when `2 * nf > ps_ch`: do 3 sequential concats into `cat_buf` / `cat_tmp`!
             let mut host_f = vec![0u16; nf_elems];
@@ -1687,7 +1761,14 @@ impl PixelUpscaleEngine {
             dk_nhwc_bf16_to_nchw(nxt, io_f32, b as i32, ps_ch as i32, hw as i32, 0, stream);
             let mut ps_nchw = vec![0.0f32; b * ps_ch * hw];
             backend.d2h_copy_sync(bytemuck::cast_slice_mut::<_, u8>(&mut ps_nchw), io_f32)?;
-            Ok(pixel_shuffle_nchw(&ps_nchw, b, spec.out_ch, spec.scale, h, w))
+            Ok(pixel_shuffle_nchw(
+                &ps_nchw,
+                b,
+                spec.out_ch,
+                spec.scale,
+                h,
+                w,
+            ))
         }
     }
 
@@ -1720,7 +1801,15 @@ impl PixelUpscaleEngine {
             let io_f32 = ws_base.add(slot_2d * 4 + im2col_b) as *mut c_void;
 
             backend.h2d_copy_sync(io_f32, bytemuck::cast_slice::<_, u8>(x_nchw))?;
-            dk_nchw_to_nhwc_bf16(io_f32, tmp1, b as i32, spec.in_ch as i32, hw as i32, 0, stream);
+            dk_nchw_to_nhwc_bf16(
+                io_f32,
+                tmp1,
+                b as i32,
+                spec.in_ch as i32,
+                hw as i32,
+                0,
+                stream,
+            );
             exec_conv2d_nhwc_bf16(
                 &backend,
                 &spec.conv_in,
@@ -1767,11 +1856,13 @@ impl PixelUpscaleEngine {
                         }
                         let inv = 1.0f32 / (var / (dim as f32) + 1e-6).sqrt();
                         for c in 0..dim {
-                            let v = (bf16::from_bits(row[c]).to_f32() - m) * inv * ln_w[c] + ln_b[c];
+                            let v =
+                                (bf16::from_bits(row[c]).to_f32() - m) * inv * ln_w[c] + ln_b[c];
                             row[c] = bf16::from_f32(v).to_bits();
                         }
                     });
-                    backend.h2d_copy_sync(cur, bytemuck::cast_slice::<_, u8>(&host_2d[..dim_elems]))?;
+                    backend
+                        .h2d_copy_sync(cur, bytemuck::cast_slice::<_, u8>(&host_2d[..dim_elems]))?;
                 }
 
                 // 1) `DCCM`: `Conv3x3(dim -> 2*dim) -> Mish -> Conv3x3(2*dim -> dim)`
@@ -1795,7 +1886,10 @@ impl PixelUpscaleEngine {
                     1,
                 )?;
                 let elems2 = b * hw * dim * 2;
-                backend.d2h_copy_sync(bytemuck::cast_slice_mut::<_, u8>(&mut host_2d[..elems2]), tmp1)?;
+                backend.d2h_copy_sync(
+                    bytemuck::cast_slice_mut::<_, u8>(&mut host_2d[..elems2]),
+                    tmp1,
+                )?;
                 host_2d[..elems2].par_iter_mut().for_each(|u| {
                     let x = bf16::from_bits(*u).to_f32();
                     let sp = if x > 20.0 { x } else { (1.0f32 + x.exp()).ln() };
@@ -1831,36 +1925,41 @@ impl PixelUpscaleEngine {
                 let k = blk.lk_k;
                 let pad = (k / 2) as isize;
                 let mut lk_out = host_2d[..dim_elems].to_vec();
-                lk_out.par_chunks_mut(w * dim).enumerate().for_each(|(by_idx, dst_row)| {
-                    let bi = by_idx / h;
-                    let y = (by_idx % h) as isize;
-                    for x_i in 0..w {
-                        let xi = x_i as isize;
-                        for co in 0..pdim {
-                            let mut acc = blk.lk_b[co];
-                            for ky in 0..k {
-                                let sy = y + (ky as isize) - pad;
-                                if sy < 0 || sy >= (h as isize) {
-                                    continue;
-                                }
-                                for kx in 0..k {
-                                    let sx = xi + (kx as isize) - pad;
-                                    if sx < 0 || sx >= (w as isize) {
+                lk_out
+                    .par_chunks_mut(w * dim)
+                    .enumerate()
+                    .for_each(|(by_idx, dst_row)| {
+                        let bi = by_idx / h;
+                        let y = (by_idx % h) as isize;
+                        for x_i in 0..w {
+                            let xi = x_i as isize;
+                            for co in 0..pdim {
+                                let mut acc = blk.lk_b[co];
+                                for ky in 0..k {
+                                    let sy = y + (ky as isize) - pad;
+                                    if sy < 0 || sy >= (h as isize) {
                                         continue;
                                     }
-                                    let src_base = ((bi * h + (sy as usize)) * w + (sx as usize)) * dim;
-                                    let w_base_k = ((co * pdim) * k + ky) * k + kx;
-                                    for ci in 0..pdim {
-                                        let xv = bf16::from_bits(host_2d[src_base + ci]).to_f32();
-                                        let wv = blk.lk_w_oihw[w_base_k + ci * k * k];
-                                        acc += xv * wv;
+                                    for kx in 0..k {
+                                        let sx = xi + (kx as isize) - pad;
+                                        if sx < 0 || sx >= (w as isize) {
+                                            continue;
+                                        }
+                                        let src_base =
+                                            ((bi * h + (sy as usize)) * w + (sx as usize)) * dim;
+                                        let w_base_k = ((co * pdim) * k + ky) * k + kx;
+                                        for ci in 0..pdim {
+                                            let xv =
+                                                bf16::from_bits(host_2d[src_base + ci]).to_f32();
+                                            let wv = blk.lk_w_oihw[w_base_k + ci * k * k];
+                                            acc += xv * wv;
+                                        }
                                     }
                                 }
+                                dst_row[x_i * dim + co] = bf16::from_f32(acc).to_bits();
                             }
-                            dst_row[x_i * dim + co] = bf16::from_f32(acc).to_bits();
                         }
-                    }
-                });
+                    });
                 backend.h2d_copy_sync(tmp2, bytemuck::cast_slice::<_, u8>(&lk_out))?;
 
                 // 3) `EA`: `x = x * sigmoid(ea_conv(x))`
@@ -1985,10 +2084,11 @@ impl PixelUpscaleEngine {
             if spec.in_ch * r2 == ps_ch {
                 for bi in 0..b {
                     for ci in 0..spec.in_ch {
-                        let src = &x_nchw[(bi * spec.in_ch + ci) * hw..(bi * spec.in_ch + ci + 1) * hw];
+                        let src =
+                            &x_nchw[(bi * spec.in_ch + ci) * hw..(bi * spec.in_ch + ci + 1) * hw];
                         for rep in 0..r2 {
-                            let dst = &mut feats_out
-                                [(bi * ps_ch + ci * r2 + rep) * hw..(bi * ps_ch + ci * r2 + rep + 1) * hw];
+                            let dst = &mut feats_out[(bi * ps_ch + ci * r2 + rep) * hw
+                                ..(bi * ps_ch + ci * r2 + rep + 1) * hw];
                             for p in 0..hw {
                                 dst[p] += src[p];
                             }
@@ -1996,7 +2096,14 @@ impl PixelUpscaleEngine {
                     }
                 }
             }
-            Ok(pixel_shuffle_nchw(&feats_out, b, spec.out_ch, spec.scale, h, w))
+            Ok(pixel_shuffle_nchw(
+                &feats_out,
+                b,
+                spec.out_ch,
+                spec.scale,
+                h,
+                w,
+            ))
         }
     }
 
@@ -2036,7 +2143,8 @@ impl PixelUpscaleEngine {
                     for x_i in 0..wp {
                         let sx = refl(x_i, orig_w);
                         let v = x_nchw[((bi * spec.in_ch + c) * orig_h + sy) * orig_w + sx];
-                        x_pad[((bi * spec.in_ch + c) * hp + y) * wp + x_i] = (v - m) * spec.img_range;
+                        x_pad[((bi * spec.in_ch + c) * hp + y) * wp + x_i] =
+                            (v - m) * spec.img_range;
                     }
                 }
             }
@@ -2078,23 +2186,24 @@ impl PixelUpscaleEngine {
             out
         };
 
-        let linear_f32 = |x_in: &[f32], w_mat: &[f32], b_vec: &[f32], in_d: usize, out_d: usize| -> Vec<f32> {
-            let rows = x_in.len() / in_d;
-            let mut y = vec![0.0f32; rows * out_d];
-            y.par_chunks_mut(out_d)
-                .zip(x_in.par_chunks(in_d))
-                .for_each(|(dst, r_in)| {
-                    for o in 0..out_d {
-                        let w_row = &w_mat[o * in_d..(o + 1) * in_d];
-                        let mut acc = b_vec[o];
-                        for k in 0..in_d {
-                            acc += r_in[k] * w_row[k];
+        let linear_f32 =
+            |x_in: &[f32], w_mat: &[f32], b_vec: &[f32], in_d: usize, out_d: usize| -> Vec<f32> {
+                let rows = x_in.len() / in_d;
+                let mut y = vec![0.0f32; rows * out_d];
+                y.par_chunks_mut(out_d)
+                    .zip(x_in.par_chunks(in_d))
+                    .for_each(|(dst, r_in)| {
+                        for o in 0..out_d {
+                            let w_row = &w_mat[o * in_d..(o + 1) * in_d];
+                            let mut acc = b_vec[o];
+                            for k in 0..in_d {
+                                acc += r_in[k] * w_row[k];
+                            }
+                            dst[o] = acc;
                         }
-                        dst[o] = acc;
-                    }
-                });
-            y
-        };
+                    });
+                y
+            };
 
         unsafe {
             let f0_dev = ws_base as *mut c_void;
@@ -2104,7 +2213,15 @@ impl PixelUpscaleEngine {
             let io_f32 = ws_base.add(slot_b * 3 + im2col_b) as *mut c_void;
 
             backend.h2d_copy_sync(io_f32, bytemuck::cast_slice::<_, u8>(&x_pad))?;
-            dk_nchw_to_nhwc_bf16(io_f32, tmp1, b as i32, spec.in_ch as i32, hw as i32, 0, stream);
+            dk_nchw_to_nhwc_bf16(
+                io_f32,
+                tmp1,
+                b as i32,
+                spec.in_ch as i32,
+                hw as i32,
+                0,
+                stream,
+            );
             exec_conv2d_nhwc_bf16(
                 &backend,
                 &spec.conv_first,
@@ -2139,7 +2256,12 @@ impl PixelUpscaleEngine {
                     // Optional HAT `CAB` branch on `normed1`
                     let cab_feat = if let Some((c0, c2, ca1, ca3, scale_cab)) = &blk.cab {
                         backend.h2d_copy_sync(io_f32, bytemuck::cast_slice::<_, u8>(&normed1))?;
-                        dk_cast_f32_to_bf16(io_f32 as *const f32, tmp1, (b * hw * dim) as i64, stream);
+                        dk_cast_f32_to_bf16(
+                            io_f32 as *const f32,
+                            tmp1,
+                            (b * hw * dim) as i64,
+                            stream,
+                        );
                         let mid_c = c0.c_out;
                         exec_conv2d_nhwc_bf16(
                             &backend,
@@ -2162,13 +2284,23 @@ impl PixelUpscaleEngine {
                         )?;
                         let mut mid_f32 = vec![0.0f32; b * hw * mid_c];
                         dk_cast_bf16_to_f32(tmp2, io_f32 as *mut f32, mid_f32.len() as i64, stream);
-                        backend.d2h_copy_sync(bytemuck::cast_slice_mut::<_, u8>(&mut mid_f32), io_f32)?;
+                        backend.d2h_copy_sync(
+                            bytemuck::cast_slice_mut::<_, u8>(&mut mid_f32),
+                            io_f32,
+                        )?;
                         mid_f32.par_iter_mut().for_each(|v| {
                             let x = *v;
-                            *v = 0.5 * x * (1.0 + (0.7978845608f32 * (x + 0.044715 * x * x * x)).tanh());
+                            *v = 0.5
+                                * x
+                                * (1.0 + (0.7978845608f32 * (x + 0.044715 * x * x * x)).tanh());
                         });
                         backend.h2d_copy_sync(io_f32, bytemuck::cast_slice::<_, u8>(&mid_f32))?;
-                        dk_cast_f32_to_bf16(io_f32 as *const f32, tmp2, mid_f32.len() as i64, stream);
+                        dk_cast_f32_to_bf16(
+                            io_f32 as *const f32,
+                            tmp2,
+                            mid_f32.len() as i64,
+                            stream,
+                        );
                         exec_conv2d_nhwc_bf16(
                             &backend,
                             c2,
@@ -2190,7 +2322,10 @@ impl PixelUpscaleEngine {
                         )?;
                         let mut cab_out = vec![0.0f32; b * hw * dim];
                         dk_cast_bf16_to_f32(tmp1, io_f32 as *mut f32, cab_out.len() as i64, stream);
-                        backend.d2h_copy_sync(bytemuck::cast_slice_mut::<_, u8>(&mut cab_out), io_f32)?;
+                        backend.d2h_copy_sync(
+                            bytemuck::cast_slice_mut::<_, u8>(&mut cab_out),
+                            io_f32,
+                        )?;
                         // ChannelAttention (`AdaptiveAvgPool2d(1) -> ca1 -> ReLU -> ca3 -> Sigmoid`)
                         for bi in 0..b {
                             let slice = &mut cab_out[bi * hw * dim..(bi + 1) * hw * dim];
@@ -2246,7 +2381,10 @@ impl PixelUpscaleEngine {
                             )?;
                             dk_cast_bf16_to_f32(tmp1, io_f32 as *mut f32, dim as i64, stream);
                             let mut gates = vec![0.0f32; dim];
-                            backend.d2h_copy_sync(bytemuck::cast_slice_mut::<_, u8>(&mut gates), io_f32)?;
+                            backend.d2h_copy_sync(
+                                bytemuck::cast_slice_mut::<_, u8>(&mut gates),
+                                io_f32,
+                            )?;
                             for g in &mut gates {
                                 *g = (*scale_cab) * (1.0f32 / (1.0f32 + (-*g).exp()));
                             }
@@ -2338,7 +2476,8 @@ impl PixelUpscaleEngine {
                                     let qy = qi / ws;
                                     let qx = qi % ws;
                                     let mask_q = img_mask[(wy * ws + qy) * wp + (wx * ws + qx)];
-                                    let q_slice = &qkv_w[qi * 3 * dim + h_i * hd..qi * 3 * dim + (h_i + 1) * hd];
+                                    let q_slice = &qkv_w
+                                        [qi * 3 * dim + h_i * hd..qi * 3 * dim + (h_i + 1) * hd];
                                     let mut scores = vec![0.0f32; w2];
                                     let mut max_s = f32::NEG_INFINITY;
                                     for ki in 0..w2 {
@@ -2420,7 +2559,8 @@ impl PixelUpscaleEngine {
                     let mut h_mlp = linear_f32(&normed2, &blk.fc1_w, &blk.fc1_b, dim, mlp_dim);
                     h_mlp.par_iter_mut().for_each(|v| {
                         let x = *v;
-                        *v = 0.5 * x * (1.0 + (0.7978845608f32 * (x + 0.044715 * x * x * x)).tanh());
+                        *v =
+                            0.5 * x * (1.0 + (0.7978845608f32 * (x + 0.044715 * x * x * x)).tanh());
                     });
                     let mlp_out = linear_f32(&h_mlp, &blk.fc2_w, &blk.fc2_b, mlp_dim, dim);
                     for i in 0..x_cur.len() {
@@ -2471,7 +2611,8 @@ impl PixelUpscaleEngine {
                                                 scores[ki] = -1e9;
                                                 continue;
                                             }
-                                            let k_slice = &qkv_b[((kgy as usize) * wp + (kgx as usize))
+                                            let k_slice = &qkv_b[((kgy as usize) * wp
+                                                + (kgx as usize))
                                                 * 3
                                                 * dim
                                                 + dim
@@ -2486,8 +2627,8 @@ impl PixelUpscaleEngine {
                                             let ry = (qy + ows - 1) - ky;
                                             let rx = (qx + ows - 1) - kx;
                                             let r_idx = ry * (ws + ows - 1) + rx;
-                                            let bias = oca.rel_pos_bias_table
-                                                [r_idx * oca.num_heads + h_i];
+                                            let bias =
+                                                oca.rel_pos_bias_table[r_idx * oca.num_heads + h_i];
                                             let s = dot * scale_q + bias;
                                             scores[ki] = s;
                                             if s > max_s {
@@ -2540,7 +2681,8 @@ impl PixelUpscaleEngine {
                     let mut h_mlp = linear_f32(&normed2, &oca.fc1_w, &oca.fc1_b, dim, mlp_dim);
                     h_mlp.par_iter_mut().for_each(|v| {
                         let x = *v;
-                        *v = 0.5 * x * (1.0 + (0.7978845608f32 * (x + 0.044715 * x * x * x)).tanh());
+                        *v =
+                            0.5 * x * (1.0 + (0.7978845608f32 * (x + 0.044715 * x * x * x)).tanh());
                     });
                     let mlp_out = linear_f32(&h_mlp, &oca.fc2_w, &oca.fc2_b, mlp_dim, dim);
                     for i in 0..x_cur.len() {
@@ -2661,7 +2803,8 @@ impl PixelUpscaleEngine {
                     stream,
                 );
                 let mut stage_nchw = vec![0.0f32; b * up_c.c_out * cur_h * cur_w];
-                backend.d2h_copy_sync(bytemuck::cast_slice_mut::<_, u8>(&mut stage_nchw), io_f32)?;
+                backend
+                    .d2h_copy_sync(bytemuck::cast_slice_mut::<_, u8>(&mut stage_nchw), io_f32)?;
                 let shuf = pixel_shuffle_nchw(&stage_nchw, b, cur_c, r, cur_h, cur_w);
                 cur_h *= r;
                 cur_w *= r;
@@ -2747,7 +2890,11 @@ impl ParkableStage for PixelUpscaleEngine {
             freed += s.unmap();
         }
         self.scratch_cap = 0;
-        freed += park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
+        freed += park_vmm_with_mirror(
+            &self.backend,
+            &mut self.weights_vmm,
+            &mut self.weights_mirror,
+        )?;
         self.parked = true;
         Ok(freed)
     }
@@ -2832,7 +2979,14 @@ pub fn resize_bilinear_nchw_f32(
     dst
 }
 
-fn wavelet_blur_nchw(img: &[f32], _n: usize, _c: usize, h: usize, w: usize, mut radius: usize) -> Vec<f32> {
+fn wavelet_blur_nchw(
+    img: &[f32],
+    _n: usize,
+    _c: usize,
+    h: usize,
+    w: usize,
+    mut radius: usize,
+) -> Vec<f32> {
     let max_safe = (h.min(w) / 8).max(1);
     if radius > max_safe {
         radius = max_safe;
@@ -2854,7 +3008,8 @@ fn wavelet_blur_nchw(img: &[f32], _n: usize, _c: usize, h: usize, w: usize, mut 
                     for ky in 0..3isize {
                         let sy = ((y as isize) + (ky - 1) * r).clamp(0, (h - 1) as isize) as usize;
                         for kx in 0..3isize {
-                            let sx = ((x as isize) + (kx - 1) * r).clamp(0, (w - 1) as isize) as usize;
+                            let sx =
+                                ((x as isize) + (kx - 1) * r).clamp(0, (w - 1) as isize) as usize;
                             acc += s_plane[sy * w + sx] * K[ky as usize][kx as usize];
                         }
                     }
@@ -2865,7 +3020,13 @@ fn wavelet_blur_nchw(img: &[f32], _n: usize, _c: usize, h: usize, w: usize, mut 
     out
 }
 
-fn wavelet_decomposition_nchw(img: &[f32], n: usize, c: usize, h: usize, w: usize) -> (Vec<f32>, Vec<f32>) {
+fn wavelet_decomposition_nchw(
+    img: &[f32],
+    n: usize,
+    c: usize,
+    h: usize,
+    w: usize,
+) -> (Vec<f32>, Vec<f32>) {
     let mut high = vec![0.0f32; img.len()];
     let mut cur = img.to_vec();
     for lvl in 0..5usize {
@@ -2914,7 +3075,7 @@ pub fn apply_seedvr2_color_fix_pm1(
             let std_s = (vs / (hw as f64)).sqrt() + 1e-5;
             let std_r = (vr / (hw as f64)).sqrt() + 1e-5;
             for v in s.iter_mut() {
-                *v = (((( *v as f64 - ms) / std_s) * std_r + mr) as f32).clamp(-1.0, 1.0);
+                *v = ((((*v as f64 - ms) / std_s) * std_r + mr) as f32).clamp(-1.0, 1.0);
             }
         }
         return out;
@@ -3027,7 +3188,8 @@ pub fn apply_seedvr2_color_fix_pm1(
                 } else {
                     12.92 * lin
                 };
-                out_pm1[(bi * 3 + c) * hw + p] = (srgb.clamp(0.0, 1.0) * 2.0 - 1.0).clamp(-1.0, 1.0);
+                out_pm1[(bi * 3 + c) * hw + p] =
+                    (srgb.clamp(0.0, 1.0) * 2.0 - 1.0).clamp(-1.0, 1.0);
             }
         }
     }
@@ -3066,15 +3228,14 @@ fn estimate_seedvr_branch_bytes(
     has_mlp: bool,
     is_swiglu: bool,
 ) -> Result<usize> {
-    let mut total = estimate_packed_linear_bytes(
-        st,
-        &format!("blocks.{bi}.attn.proj_qkv.{tag}"),
-        DType::BF16,
-    )? + estimate_packed_linear_bytes(
-        st,
-        &format!("blocks.{bi}.attn.proj_out.{tag}"),
-        DType::BF16,
-    )? + 65536;
+    let mut total =
+        estimate_packed_linear_bytes(st, &format!("blocks.{bi}.attn.proj_qkv.{tag}"), DType::BF16)?
+            + estimate_packed_linear_bytes(
+                st,
+                &format!("blocks.{bi}.attn.proj_out.{tag}"),
+                DType::BF16,
+            )?
+            + 65536;
     if has_mlp {
         if is_swiglu {
             total += estimate_packed_linear_bytes(
@@ -3123,8 +3284,10 @@ fn pack_seedvr_branch(
     } else {
         (None, None, None)
     };
-    let norm_q_off = b.push_aligned(&st.read_bf16_bytes(&format!("blocks.{bi}.attn.norm_q.{tag}.weight"))?);
-    let norm_k_off = b.push_aligned(&st.read_bf16_bytes(&format!("blocks.{bi}.attn.norm_k.{tag}.weight"))?);
+    let norm_q_off =
+        b.push_aligned(&st.read_bf16_bytes(&format!("blocks.{bi}.attn.norm_q.{tag}.weight"))?);
+    let norm_k_off =
+        b.push_aligned(&st.read_bf16_bytes(&format!("blocks.{bi}.attn.norm_k.{tag}.weight"))?);
     let proj_qkv = pack_linear(
         st,
         &format!("blocks.{bi}.attn.proj_qkv.{tag}"),
@@ -3186,7 +3349,14 @@ fn pack_seedvr_branch(
     })
 }
 
-fn pack_seedvr_block(st: &SafetensorsFile, bi: usize, num_layers: usize, is_7b: bool, is_swiglu: bool, b: &mut impl BlobSink) -> Result<SeedVrBlockSpec> {
+fn pack_seedvr_block(
+    st: &SafetensorsFile,
+    bi: usize,
+    num_layers: usize,
+    is_7b: bool,
+    is_swiglu: bool,
+    b: &mut impl BlobSink,
+) -> Result<SeedVrBlockSpec> {
     let shared_weights = st.contains(&format!("blocks.{bi}.attn.proj_qkv.all.weight"));
     let is_last_layer = (bi + 1 == num_layers) && !is_7b;
     let rope_freqs = st.read_f32_vec(&format!("blocks.{bi}.attn.rope.rope.freqs"))?;
@@ -3204,10 +3374,10 @@ fn pack_seedvr_block(st: &SafetensorsFile, bi: usize, num_layers: usize, is_7b: 
         let vid = pack_seedvr_branch(st, bi, "vid", true, is_swiglu, b)?;
         let txt = if is_last_layer && !st.contains(&format!("blocks.{bi}.ada.txt.attn_shift")) {
             // Last layer when `vid_only = True` on `mlp`/`ada`, while `attn` still has `.txt`!
-            let norm_q_off =
-                b.push_aligned(&st.read_bf16_bytes(&format!("blocks.{bi}.attn.norm_q.txt.weight"))?);
-            let norm_k_off =
-                b.push_aligned(&st.read_bf16_bytes(&format!("blocks.{bi}.attn.norm_k.txt.weight"))?);
+            let norm_q_off = b
+                .push_aligned(&st.read_bf16_bytes(&format!("blocks.{bi}.attn.norm_q.txt.weight"))?);
+            let norm_k_off = b
+                .push_aligned(&st.read_bf16_bytes(&format!("blocks.{bi}.attn.norm_k.txt.weight"))?);
             let proj_qkv = pack_linear(
                 st,
                 &format!("blocks.{bi}.attn.proj_qkv.txt"),
@@ -3262,7 +3432,11 @@ fn seedvr_windows_3d(
     h: usize,
     w: usize,
     shifted: bool,
-) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>, std::ops::Range<usize>)> {
+) -> Vec<(
+    std::ops::Range<usize>,
+    std::ops::Range<usize>,
+    std::ops::Range<usize>,
+)> {
     const REF_AREA: f64 = (45 * 80) as f64;
     const MAX_T_WIN: usize = 30;
     let scale = (REF_AREA / ((h * w).max(1) as f64)).sqrt();
@@ -3319,19 +3493,22 @@ fn seedvr_windows_3d(
         let mut out = Vec::new();
         for iw in 0..nw {
             let w0 = (((iw as f64 - sw) * (ww as f64)) as isize).max(0) as usize;
-            let w1 = (((iw as f64 - sw + 1.0) * (ww as f64)) as isize).clamp(0, w as isize) as usize;
+            let w1 =
+                (((iw as f64 - sw + 1.0) * (ww as f64)) as isize).clamp(0, w as isize) as usize;
             if w1 <= w0 {
                 continue;
             }
             for ih in 0..nh {
                 let h0 = (((ih as f64 - sh) * (wh as f64)) as isize).max(0) as usize;
-                let h1 = (((ih as f64 - sh + 1.0) * (wh as f64)) as isize).clamp(0, h as isize) as usize;
+                let h1 =
+                    (((ih as f64 - sh + 1.0) * (wh as f64)) as isize).clamp(0, h as isize) as usize;
                 if h1 <= h0 {
                     continue;
                 }
                 for it in 0..nt {
                     let t0 = (((it as f64 - st) * (wt as f64)) as isize).max(0) as usize;
-                    let t1 = (((it as f64 - st + 1.0) * (wt as f64)) as isize).clamp(0, t as isize) as usize;
+                    let t1 = (((it as f64 - st + 1.0) * (wt as f64)) as isize).clamp(0, t as isize)
+                        as usize;
                     if t1 > t0 {
                         out.push((t0..t1, h0..h1, w0..w1));
                     }
@@ -3529,27 +3706,34 @@ impl SeedVr2RestorerEngine {
             sin_cos[i] = ang.sin();
             sin_cos[half + i] = ang.cos();
         }
-        let lin_silu = |x: &[f32], w: &[f32], b: &[f32], out_d: usize, apply_silu: bool| -> Vec<f32> {
-            let in_d = x.len();
-            let mut y = vec![0.0f32; out_d];
-            y.par_iter_mut().enumerate().for_each(|(o, dst)| {
-                let mut acc = b[o];
-                let wr = &w[o * in_d..(o + 1) * in_d];
-                for k in 0..in_d {
-                    acc += x[k] * wr[k];
-                }
-                if apply_silu {
-                    acc = acc / (1.0f32 + (-acc).exp());
-                }
-                *dst = acc;
-            });
-            y
-        };
+        let lin_silu =
+            |x: &[f32], w: &[f32], b: &[f32], out_d: usize, apply_silu: bool| -> Vec<f32> {
+                let in_d = x.len();
+                let mut y = vec![0.0f32; out_d];
+                y.par_iter_mut().enumerate().for_each(|(o, dst)| {
+                    let mut acc = b[o];
+                    let wr = &w[o * in_d..(o + 1) * in_d];
+                    for k in 0..in_d {
+                        acc += x[k] * wr[k];
+                    }
+                    if apply_silu {
+                        acc = acc / (1.0f32 + (-acc).exp());
+                    }
+                    *dst = acc;
+                });
+                y
+            };
         let mut h = lin_silu(&sin_cos, &self.emb_in_w, &self.emb_in_b, self.vid_dim, true);
         if let Some((hw, hb)) = &self.emb_hid_w_b {
             h = lin_silu(&h, hw, hb, self.vid_dim, true);
         }
-        lin_silu(&h, &self.emb_out_w, &self.emb_out_b, 6 * self.vid_dim, false)
+        lin_silu(
+            &h,
+            &self.emb_out_w,
+            &self.emb_out_b,
+            6 * self.vid_dim,
+            false,
+        )
     }
 
     /// Predicts flow velocity `v = x_t - x_0` for latent `[1, 16, T_lat, H_lat, W_lat]` given
@@ -3873,10 +4057,22 @@ impl SeedVr2RestorerEngine {
                     base.add(t_br.norm_k_off) as *const c_void,
                 )?;
             }
-            let v_nq: Vec<f32> = v_nq_bf.iter().map(|&u| bf16::from_bits(u).to_f32()).collect();
-            let v_nk: Vec<f32> = v_nk_bf.iter().map(|&u| bf16::from_bits(u).to_f32()).collect();
-            let t_nq: Vec<f32> = t_nq_bf.iter().map(|&u| bf16::from_bits(u).to_f32()).collect();
-            let t_nk: Vec<f32> = t_nk_bf.iter().map(|&u| bf16::from_bits(u).to_f32()).collect();
+            let v_nq: Vec<f32> = v_nq_bf
+                .iter()
+                .map(|&u| bf16::from_bits(u).to_f32())
+                .collect();
+            let v_nk: Vec<f32> = v_nk_bf
+                .iter()
+                .map(|&u| bf16::from_bits(u).to_f32())
+                .collect();
+            let t_nq: Vec<f32> = t_nq_bf
+                .iter()
+                .map(|&u| bf16::from_bits(u).to_f32())
+                .collect();
+            let t_nk: Vec<f32> = t_nk_bf
+                .iter()
+                .map(|&u| bf16::from_bits(u).to_f32())
+                .collect();
 
             let rms_head_inplace = |vec_hd: &mut [f32], w_hd: &[f32]| {
                 for h_i in 0..heads {
@@ -3929,7 +4125,11 @@ impl SeedVr2RestorerEngine {
             let txt_q_bf: Vec<u16> = txt_q.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
             let txt_k_bf: Vec<u16> = txt_k.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
 
-            let wins = if sp.shifted_window { &wins_odd } else { &wins_even };
+            let wins = if sp.shifted_window {
+                &wins_odd
+            } else {
+                &wins_even
+            };
             let n_wins = wins.len();
             let mut vid_attn_out = vec![0u16; l_vid * dim];
             let mut txt_attn_acc = vec![0.0f32; l_txt * dim];
@@ -3973,11 +4173,7 @@ impl SeedVr2RestorerEngine {
                                     pixel_pos(lw_i, ww),
                                 ]
                             } else {
-                                [
-                                    (l_txt + lt_i) as f32,
-                                    lh_i as f32,
-                                    lw_i as f32,
-                                ]
+                                [(l_txt + lt_i) as f32, lh_i as f32, lw_i as f32]
                             };
                             for axis in 0..3 {
                                 for fi in 0..f_len {
@@ -4382,7 +4578,11 @@ impl SeedVr2RestorerEngine {
         let wp = out_w + pad_w;
         // Pad temporal `T` to `4*k + 1` by repeating last frame if needed
         let t_rem = (t_vid.saturating_sub(1)) % 4;
-        let pad_t = if t_vid == 1 || t_rem == 0 { 0 } else { 4 - t_rem };
+        let pad_t = if t_vid == 1 || t_rem == 0 {
+            0
+        } else {
+            4 - t_rem
+        };
         let tp = t_vid + pad_t;
 
         // Convert `[1, 3, T_vid, in_h, in_w]` `[0, 1]` -> per-frame `[tp, 3, in_h, in_w]` `[-1, 1]` -> bilinear `(hp, wp)`
@@ -4392,8 +4592,8 @@ impl SeedVr2RestorerEngine {
             for c in 0..3 {
                 let src = &lq_bcthw_01
                     [(c * t_vid + sf) * in_h * in_w..(c * t_vid + sf + 1) * in_h * in_w];
-                let dst = &mut lq_tchw_pm1
-                    [(tf * 3 + c) * in_h * in_w..(tf * 3 + c + 1) * in_h * in_w];
+                let dst =
+                    &mut lq_tchw_pm1[(tf * 3 + c) * in_h * in_w..(tf * 3 + c + 1) * in_h * in_w];
                 for p in 0..(in_h * in_w) {
                     dst[p] = (src[p] * 2.0 - 1.0).clamp(-1.0, 1.0);
                 }
@@ -4405,8 +4605,9 @@ impl SeedVr2RestorerEngine {
         let mut up_bcthw_pm1 = vec![0.0f32; 3 * tp * hp * wp];
         for tf in 0..tp {
             for c in 0..3 {
-                up_bcthw_pm1[(c * tp + tf) * hp * wp..(c * tp + tf + 1) * hp * wp]
-                    .copy_from_slice(&up_tchw_pm1[(tf * 3 + c) * hp * wp..(tf * 3 + c + 1) * hp * wp]);
+                up_bcthw_pm1[(c * tp + tf) * hp * wp..(c * tp + tf + 1) * hp * wp].copy_from_slice(
+                    &up_tchw_pm1[(tf * 3 + c) * hp * wp..(tf * 3 + c + 1) * hp * wp],
+                );
             }
         }
 
@@ -4430,7 +4631,8 @@ impl SeedVr2RestorerEngine {
         for s_i in 0..n_steps {
             let sigma = 1.0f32 - (s_i as f32) / (n_steps as f32);
             let sigma_next = 1.0f32 - ((s_i + 1) as f32) / (n_steps as f32);
-            let mut vel = self.forward_velocity_5d(&x, &cond_17ch, t_lat, h_lat, w_lat, sigma, false)?;
+            let mut vel =
+                self.forward_velocity_5d(&x, &cond_17ch, t_lat, h_lat, w_lat, sigma, false)?;
             if (cfg_scale - 1.0).abs() > 1e-5 {
                 let un_vel =
                     self.forward_velocity_5d(&x, &cond_17ch, t_lat, h_lat, w_lat, sigma, true)?;
@@ -4454,28 +4656,22 @@ impl SeedVr2RestorerEngine {
         let lq_tchw_trim = &up_tchw_pm1[..t_vid * 3 * hp * wp];
         for tf in 0..t_vid {
             for c in 0..3 {
-                sr_tchw[(tf * 3 + c) * hp * wp..(tf * 3 + c + 1) * hp * wp]
-                    .copy_from_slice(&sr_bcthw_pm1[(c * tp + tf) * hp * wp..(c * tp + tf + 1) * hp * wp]);
+                sr_tchw[(tf * 3 + c) * hp * wp..(tf * 3 + c + 1) * hp * wp].copy_from_slice(
+                    &sr_bcthw_pm1[(c * tp + tf) * hp * wp..(c * tp + tf + 1) * hp * wp],
+                );
             }
         }
-        let fixed_tchw = apply_seedvr2_color_fix_pm1(
-            &sr_tchw,
-            lq_tchw_trim,
-            t_vid,
-            hp,
-            wp,
-            color_fix,
-            0.8,
-        );
+        let fixed_tchw =
+            apply_seedvr2_color_fix_pm1(&sr_tchw, lq_tchw_trim, t_vid, hp, wp, color_fix, 0.8);
 
         let mut out_bcthw_01 = vec![0.0f32; 3 * t_vid * out_h * out_w];
         for tf in 0..t_vid {
             for c in 0..3 {
                 for y in 0..out_h {
-                    let src_row =
-                        &fixed_tchw[((tf * 3 + c) * hp + y) * wp..((tf * 3 + c) * hp + y) * wp + out_w];
-                    let dst_row = &mut out_bcthw_01
-                        [((c * t_vid + tf) * out_h + y) * out_w..((c * t_vid + tf) * out_h + y + 1) * out_w];
+                    let src_row = &fixed_tchw
+                        [((tf * 3 + c) * hp + y) * wp..((tf * 3 + c) * hp + y) * wp + out_w];
+                    let dst_row = &mut out_bcthw_01[((c * t_vid + tf) * out_h + y) * out_w
+                        ..((c * t_vid + tf) * out_h + y + 1) * out_w];
                     for x_i in 0..out_w {
                         dst_row[x_i] = ((src_row[x_i] + 1.0) * 0.5).clamp(0.0, 1.0);
                     }
@@ -4514,7 +4710,9 @@ impl ParkableStage for SeedVr2RestorerEngine {
         if !self.parked {
             return Ok(self.streamer.mapped_vmm_bytes());
         }
-        let mapped = self.streamer.resume_from_pinned_host(headroom_bytes.max(512 << 20))?;
+        let mapped = self
+            .streamer
+            .resume_from_pinned_host(headroom_bytes.max(512 << 20))?;
         self.parked = false;
         Ok(mapped)
     }

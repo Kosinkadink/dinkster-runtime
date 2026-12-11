@@ -119,9 +119,7 @@ fn token_weights_inner(s: &str, current_weight: f32, out: &mut Vec<(String, f32)
 pub fn parse_comfy_prompt_weights(prompt: &str) -> Vec<(String, f32)> {
     const ESC_OPEN: char = '\u{0001}';
     const ESC_CLOSE: char = '\u{0002}';
-    let escaped = prompt
-        .replace("\\(", "\u{0001}")
-        .replace("\\)", "\u{0002}");
+    let escaped = prompt.replace("\\(", "\u{0001}").replace("\\)", "\u{0002}");
     let mut raw = Vec::new();
     token_weights_inner(&escaped, 1.0, &mut raw);
     let mut out = Vec::with_capacity(raw.len());
@@ -160,8 +158,7 @@ pub fn discover_tokenizer_dir() -> Option<PathBuf> {
             }
         }
     }
-    let manifest_cand =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/tokenizer");
+    let manifest_cand = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/tokenizer");
     if manifest_cand.is_dir() {
         return Some(manifest_cand);
     }
@@ -174,10 +171,7 @@ pub fn discover_tokenizer_dir() -> Option<PathBuf> {
 
 fn build_clip_bytes_to_unicode() -> [char; 256] {
     let mut direct = [false; 256];
-    for b in (b'!'..=b'~')
-        .chain(0xA1u8..=0xACu8)
-        .chain(0xAEu8..=0xFFu8)
-    {
+    for b in (b'!'..=b'~').chain(0xA1u8..=0xACu8).chain(0xAEu8..=0xFFu8) {
         direct[b as usize] = true;
     }
     let mut table = ['\0'; 256];
@@ -499,9 +493,8 @@ pub struct ClipTextEngine {
 
 impl ClipTextEngine {
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
-        let st = SafetensorsFile::open(ckpt_path.as_ref()).with_context(|| {
-            format!("Failed to open CLIP checkpoint {:?}", ckpt_path.as_ref())
-        })?;
+        let st = SafetensorsFile::open(ckpt_path.as_ref())
+            .with_context(|| format!("Failed to open CLIP checkpoint {:?}", ckpt_path.as_ref()))?;
         Self::from_safetensors(backend, &st)
     }
 
@@ -534,7 +527,9 @@ impl ClipTextEngine {
         let pos_embed_f32 = st.read_f32_vec(&pos_key)?;
 
         let mut num_layers = 0usize;
-        while st.contains(&format!("{pfx}encoder.layers.{num_layers}.self_attn.q_proj.weight")) {
+        while st.contains(&format!(
+            "{pfx}encoder.layers.{num_layers}.self_attn.q_proj.weight"
+        )) {
             num_layers += 1;
         }
         if num_layers < 2 {
@@ -552,8 +547,7 @@ impl ClipTextEngine {
         // OpenAI CLIP-L (768) uses quick_gelu; OpenCLIP ViT-H (1024) & ViT-bigG (1280) use exact GELU.
         let use_quick_gelu = hidden_size == 768;
 
-        let (mlp_dim, _) =
-            st.linear_logical_shape(&format!("{pfx}encoder.layers.0.mlp.fc1"))?;
+        let (mlp_dim, _) = st.linear_logical_shape(&format!("{pfx}encoder.layers.0.mlp.fc1"))?;
 
         let mut builder = BlobBuilder::with_capacity(256 << 20);
         let push_bf16 = |st: &SafetensorsFile, key: &str, b: &mut BlobBuilder| -> Result<usize> {
@@ -613,10 +607,8 @@ impl ClipTextEngine {
             });
         }
 
-        let final_ln_w_off =
-            push_bf16(st, &format!("{pfx}final_layer_norm.weight"), &mut builder)?;
-        let final_ln_b_off =
-            push_bf16(st, &format!("{pfx}final_layer_norm.bias"), &mut builder)?;
+        let final_ln_w_off = push_bf16(st, &format!("{pfx}final_layer_norm.weight"), &mut builder)?;
+        let final_ln_b_off = push_bf16(st, &format!("{pfx}final_layer_norm.bias"), &mut builder)?;
 
         let proj_root = pfx.strip_suffix("text_model.").unwrap_or(pfx);
         let proj_pfx = format!("{proj_root}text_projection");
@@ -642,7 +634,10 @@ impl ClipTextEngine {
         let mut off = 0usize;
         while off < blob_vec.len() {
             let take = (blob_vec.len() - off).min(chunk_cap);
-            par_copy_bytes(&mut pinned.as_mut_slice()[..take], &blob_vec[off..off + take]);
+            par_copy_bytes(
+                &mut pinned.as_mut_slice()[..take],
+                &blob_vec[off..off + take],
+            );
             weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
             backend.sync_compute()?;
             off += take;
@@ -731,7 +726,8 @@ impl ClipTextEngine {
                 let tok_clamped = tid.min(self.vocab_size - 1);
                 let tok_row = &self.token_embed_f32[tok_clamped * d..(tok_clamped + 1) * d];
                 let pos_row = &self.pos_embed_f32[s * d..(s + 1) * d];
-                let dst_row = &mut x_bf16_host[(b * seq_len + s) * d * 2..(b * seq_len + s + 1) * d * 2];
+                let dst_row =
+                    &mut x_bf16_host[(b * seq_len + s) * d * 2..(b * seq_len + s + 1) * d * 2];
                 for (dc, (&tv, &pv)) in dst_row
                     .chunks_exact_mut(2)
                     .zip(tok_row.iter().zip(pos_row.iter()))
@@ -993,7 +989,8 @@ impl ClipTextEngine {
 
             let mut pooled_f32 = vec![0.0f32; batch_size * d];
             for (b, &eos_i) in eos_indices.iter().enumerate() {
-                let src_row = &final_hidden_f32[(b * seq_len + eos_i) * d..(b * seq_len + eos_i + 1) * d];
+                let src_row =
+                    &final_hidden_f32[(b * seq_len + eos_i) * d..(b * seq_len + eos_i + 1) * d];
                 pooled_f32[b * d..(b + 1) * d].copy_from_slice(src_row);
             }
 
@@ -1148,7 +1145,11 @@ impl ParkableStage for ClipTextEngine {
             freed += ws.mapped_bytes();
             self.scratch_cap = 0;
         }
-        freed += park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
+        freed += park_vmm_with_mirror(
+            &self.backend,
+            &mut self.weights_vmm,
+            &mut self.weights_mirror,
+        )?;
         self.parked = true;
         Ok(freed)
     }
@@ -1157,7 +1158,8 @@ impl ParkableStage for ClipTextEngine {
         if !self.parked {
             return Ok(self.weights_vmm.mapped_bytes());
         }
-        let mapped = resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
+        let mapped =
+            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
         self.parked = false;
         Ok(mapped)
     }
@@ -1818,8 +1820,7 @@ impl T5EncoderEngine {
         let (d_ff, _) =
             st.linear_logical_shape(&format!("{pfx}block.0.layer.1.DenseReluDense.wi_0"))?;
 
-        let rb0_key =
-            format!("{pfx}block.0.layer.0.SelfAttention.relative_attention_bias.weight");
+        let rb0_key = format!("{pfx}block.0.layer.0.SelfAttention.relative_attention_bias.weight");
         let rb0_meta = st.meta(&rb0_key)?;
         let num_buckets = rb0_meta.shape[0];
         let num_heads = rb0_meta.shape[1];
@@ -2091,7 +2092,11 @@ impl T5EncoderEngine {
 
     /// Encodes a prompt string directly (using the checkpoint's embedded `spiece_model` for `UMT5-XXL`
     /// or `T5FastTokenizer::auto_discover()` for `T5-XXL`).
-    pub fn encode_prompt(&mut self, prompt: &str, min_length: Option<usize>) -> Result<T5EncodeOutput> {
+    pub fn encode_prompt(
+        &mut self,
+        prompt: &str,
+        min_length: Option<usize>,
+    ) -> Result<T5EncodeOutput> {
         let default_min = if self.is_umt5 { 512 } else { 256 };
         let min_len = min_length.unwrap_or(default_min);
         let (tokens, valid_len) = if let Some(ref sp) = self.embedded_spiece {
@@ -2174,11 +2179,7 @@ impl T5EncoderEngine {
                 },
                 zero_out_masked,
             )?;
-            let orig_mean: f64 = out
-                .hidden_states_f32
-                .iter()
-                .map(|&v| v as f64)
-                .sum::<f64>()
+            let orig_mean: f64 = out.hidden_states_f32.iter().map(|&v| v as f64).sum::<f64>()
                 / (out.hidden_states_f32.len() as f64);
             for (s, &(_, w)) in tokens.iter().enumerate() {
                 if (w - 1.0).abs() > 1e-6 {
@@ -2189,11 +2190,7 @@ impl T5EncoderEngine {
                     }
                 }
             }
-            let new_mean: f64 = out
-                .hidden_states_f32
-                .iter()
-                .map(|&v| v as f64)
-                .sum::<f64>()
+            let new_mean: f64 = out.hidden_states_f32.iter().map(|&v| v as f64).sum::<f64>()
                 / (out.hidden_states_f32.len() as f64);
             if new_mean.abs() > 1e-8 {
                 let scale = (orig_mean / new_mean) as f32;
@@ -2454,7 +2451,10 @@ impl T5EncoderEngine {
         self.backend.sync_compute()?;
 
         let mut hidden_states_f32 = vec![0.0f32; rows * d];
-        ws.copy_to_host_sync(off_out_f32, bytemuck::cast_slice_mut(&mut hidden_states_f32))?;
+        ws.copy_to_host_sync(
+            off_out_f32,
+            bytemuck::cast_slice_mut(&mut hidden_states_f32),
+        )?;
         Ok(T5EncodeOutput {
             batch_size,
             seq_len,

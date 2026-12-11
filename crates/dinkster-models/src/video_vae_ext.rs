@@ -7,7 +7,10 @@ use crate::autoencoder_kl::{
 };
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
-use dinkster_kernels::{dk_bias_add_residual_bf16, dk_groupnorm_silu_nhwc_bf16, dk_softmax_rows_bf16, dk_transpose_to_bf16};
+use dinkster_kernels::{
+    dk_bias_add_residual_bf16, dk_groupnorm_silu_nhwc_bf16, dk_softmax_rows_bf16,
+    dk_transpose_to_bf16,
+};
 use dinkster_nn::orchestrator::{
     park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
 };
@@ -18,7 +21,6 @@ use rayon::prelude::*;
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
-
 
 fn upload_blob_vmm(
     backend: &Arc<CudaBackend>,
@@ -34,7 +36,10 @@ fn upload_blob_vmm(
         let mut off = 0usize;
         while off < blob_vec.len() {
             let take = (blob_vec.len() - off).min(chunk_cap);
-            dinkster_nn::par_copy_bytes(&mut pinned.as_mut_slice()[..take], &blob_vec[off..off + take]);
+            dinkster_nn::par_copy_bytes(
+                &mut pinned.as_mut_slice()[..take],
+                &blob_vec[off..off + take],
+            );
             weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
             backend.sync_compute()?;
             off += take;
@@ -94,8 +99,7 @@ fn pack_conv3d_bf16(
             for ci in 0..c_in {
                 let src_ci = &src_co[ci * k_vol * 2..(ci + 1) * k_vol * 2];
                 for kv in 0..k_vol {
-                    row[kv * c_in + ci] =
-                        u16::from_le_bytes([src_ci[kv * 2], src_ci[kv * 2 + 1]]);
+                    row[kv * c_in + ci] = u16::from_le_bytes([src_ci[kv * 2], src_ci[kv * 2 + 1]]);
                 }
             }
         });
@@ -154,13 +158,17 @@ fn exec_conv3d_ndhwc_gpu(
         )
     {
         let m = b * t_in * h_in * w_in;
-        let max_rows = (im2col_vmm.len_bytes() / (spec.c_in * 2).max(1)).min(m).max(1);
+        let max_rows = (im2col_vmm.len_bytes() / (spec.c_in * 2).max(1))
+            .min(m)
+            .max(1);
         let mut row_off = 0usize;
         while row_off < m {
             let take = (m - row_off).min(max_rows);
             im2col_vmm.copy_from_host_async(
                 0,
-                bytemuck::cast_slice::<_, u8>(&x_ndhwc[row_off * spec.c_in..(row_off + take) * spec.c_in]),
+                bytemuck::cast_slice::<_, u8>(
+                    &x_ndhwc[row_off * spec.c_in..(row_off + take) * spec.c_in],
+                ),
                 stream,
             )?;
             unsafe {
@@ -467,7 +475,8 @@ fn exec_single_head_attn_ndhwc_gpu(
     let q_tile_max = 1024usize;
     let elem_bytes = seq_len * c * 2;
     let scores_bytes = q_tile_max.min(seq_len).max(1) * seq_len * 2;
-    let attn_ws = VmmAllocation::alloc(backend, (elem_bytes * 5 + scores_bytes + 4096).max(4 << 20))?;
+    let attn_ws =
+        VmmAllocation::alloc(backend, (elem_bytes * 5 + scores_bytes + 4096).max(4 << 20))?;
 
     let mut attn_cat = vec![0u16; batch_groups * seq_len * c];
     unsafe {
@@ -480,9 +489,30 @@ fn exec_single_head_attn_ndhwc_gpu(
 
         for bg in 0..batch_groups {
             let sl = bg * seq_len * c;
-            backend.h2d_copy_sync(q_ptr, std::slice::from_raw_parts((bytemuck::cast_slice::<_, u8>(&q[sl..sl + seq_len * c]).as_ptr() as *const c_void) as *const u8, elem_bytes))?;
-            backend.h2d_copy_sync(k_ptr, std::slice::from_raw_parts((bytemuck::cast_slice::<_, u8>(&k[sl..sl + seq_len * c]).as_ptr() as *const c_void) as *const u8, elem_bytes))?;
-            backend.h2d_copy_sync(v_ptr, std::slice::from_raw_parts((bytemuck::cast_slice::<_, u8>(&v[sl..sl + seq_len * c]).as_ptr() as *const c_void) as *const u8, elem_bytes))?;
+            backend.h2d_copy_sync(
+                q_ptr,
+                std::slice::from_raw_parts(
+                    (bytemuck::cast_slice::<_, u8>(&q[sl..sl + seq_len * c]).as_ptr()
+                        as *const c_void) as *const u8,
+                    elem_bytes,
+                ),
+            )?;
+            backend.h2d_copy_sync(
+                k_ptr,
+                std::slice::from_raw_parts(
+                    (bytemuck::cast_slice::<_, u8>(&k[sl..sl + seq_len * c]).as_ptr()
+                        as *const c_void) as *const u8,
+                    elem_bytes,
+                ),
+            )?;
+            backend.h2d_copy_sync(
+                v_ptr,
+                std::slice::from_raw_parts(
+                    (bytemuck::cast_slice::<_, u8>(&v[sl..sl + seq_len * c]).as_ptr()
+                        as *const c_void) as *const u8,
+                    elem_bytes,
+                ),
+            )?;
             dk_transpose_to_bf16(
                 v_ptr,
                 vt_ptr,
@@ -521,8 +551,14 @@ fn exec_single_head_attn_ndhwc_gpu(
                 )?;
                 q0 += bq;
             }
-            backend.d2h_copy_sync(std::slice::from_raw_parts_mut((bytemuck::cast_slice_mut::<_, u8>(&mut attn_cat[sl..sl + seq_len * c]).as_mut_ptr()
-                    as *mut c_void) as *mut u8, elem_bytes), out_ptr)?;
+            backend.d2h_copy_sync(
+                std::slice::from_raw_parts_mut(
+                    (bytemuck::cast_slice_mut::<_, u8>(&mut attn_cat[sl..sl + seq_len * c])
+                        .as_mut_ptr() as *mut c_void) as *mut u8,
+                    elem_bytes,
+                ),
+                out_ptr,
+            )?;
             backend.sync_compute()?;
         }
     }
@@ -549,7 +585,14 @@ fn exec_single_head_attn_ndhwc_gpu(
     Ok(proj)
 }
 
-fn ndhwc_bf16_to_bcthw_f32(src: &[u16], b: usize, t: usize, h: usize, w: usize, c: usize) -> Vec<f32> {
+fn ndhwc_bf16_to_bcthw_f32(
+    src: &[u16],
+    b: usize,
+    t: usize,
+    h: usize,
+    w: usize,
+    c: usize,
+) -> Vec<f32> {
     let mut dst = vec![0.0f32; b * c * t * h * w];
     for bi in 0..b {
         for ti in 0..t {
@@ -762,9 +805,19 @@ impl HunyuanVideoVaeEngine {
         let z_channels = dec_conv_in.c_in;
         let scale_factor = if is_hy15 { 1.03682f32 } else { 0.476986f32 };
 
-        let dec_mid1 = pack_hy_resblock(&st, &format!("{pfx}decoder.mid.block_1"), is_hy15, &mut builder)?;
+        let dec_mid1 = pack_hy_resblock(
+            &st,
+            &format!("{pfx}decoder.mid.block_1"),
+            is_hy15,
+            &mut builder,
+        )?;
         let dec_mid_attn = HyMidAttn3d {
-            norm: pack_hy_norm(&st, &format!("{pfx}decoder.mid.attn_1.norm"), is_hy15, &mut builder)?,
+            norm: pack_hy_norm(
+                &st,
+                &format!("{pfx}decoder.mid.attn_1.norm"),
+                is_hy15,
+                &mut builder,
+            )?,
             q: pack_conv3d_bf16(&st, &format!("{pfx}decoder.mid.attn_1.q"), &mut builder)?,
             k: pack_conv3d_bf16(&st, &format!("{pfx}decoder.mid.attn_1.k"), &mut builder)?,
             v: pack_conv3d_bf16(&st, &format!("{pfx}decoder.mid.attn_1.v"), &mut builder)?,
@@ -774,7 +827,12 @@ impl HunyuanVideoVaeEngine {
                 &mut builder,
             )?,
         };
-        let dec_mid2 = pack_hy_resblock(&st, &format!("{pfx}decoder.mid.block_2"), is_hy15, &mut builder)?;
+        let dec_mid2 = pack_hy_resblock(
+            &st,
+            &format!("{pfx}decoder.mid.block_2"),
+            is_hy15,
+            &mut builder,
+        )?;
 
         let mut num_up = 0usize;
         while has_conv3d_pfx(&st, &format!("{pfx}decoder.up.{num_up}.block.0.conv1")) {
@@ -795,7 +853,8 @@ impl HunyuanVideoVaeEngine {
                     )?);
                     bi += 1;
                 }
-                let up_op = if has_conv3d_pfx(&st, &format!("{pfx}decoder.up.{lvl}.upsample.conv")) {
+                let up_op = if has_conv3d_pfx(&st, &format!("{pfx}decoder.up.{lvl}.upsample.conv"))
+                {
                     let conv = pack_conv3d_bf16(
                         &st,
                         &format!("{pfx}decoder.up.{lvl}.upsample.conv"),
@@ -830,7 +889,8 @@ impl HunyuanVideoVaeEngine {
                     )?);
                     bi += 1;
                 }
-                let up_op = if has_conv3d_pfx(&st, &format!("{pfx}decoder.up.{lvl}.upsample.conv")) {
+                let up_op = if has_conv3d_pfx(&st, &format!("{pfx}decoder.up.{lvl}.upsample.conv"))
+                {
                     let conv = pack_conv3d_bf16(
                         &st,
                         &format!("{pfx}decoder.up.{lvl}.upsample.conv"),
@@ -845,10 +905,13 @@ impl HunyuanVideoVaeEngine {
             }
         }
         let spatial_ratio = 1usize << up_stages.iter().filter(|(_, op)| op.is_some()).count();
-        let dec_norm_out =
-            pack_hy_norm(&st, &format!("{pfx}decoder.norm_out"), is_hy15, &mut builder)?;
-        let dec_conv_out =
-            pack_conv3d_bf16(&st, &format!("{pfx}decoder.conv_out"), &mut builder)?;
+        let dec_norm_out = pack_hy_norm(
+            &st,
+            &format!("{pfx}decoder.norm_out"),
+            is_hy15,
+            &mut builder,
+        )?;
+        let dec_conv_out = pack_conv3d_bf16(&st, &format!("{pfx}decoder.conv_out"), &mut builder)?;
 
         let encoder = if has_conv3d_pfx(&st, &format!("{pfx}encoder.conv_in")) {
             let enc_conv_in =
@@ -895,8 +958,12 @@ impl HunyuanVideoVaeEngine {
                 down_stages.push((blks, down_op));
                 lvl += 1;
             }
-            let em1 =
-                pack_hy_resblock(&st, &format!("{pfx}encoder.mid.block_1"), is_hy15, &mut builder)?;
+            let em1 = pack_hy_resblock(
+                &st,
+                &format!("{pfx}encoder.mid.block_1"),
+                is_hy15,
+                &mut builder,
+            )?;
             let ema = HyMidAttn3d {
                 norm: pack_hy_norm(
                     &st,
@@ -913,13 +980,25 @@ impl HunyuanVideoVaeEngine {
                     &mut builder,
                 )?,
             };
-            let em2 =
-                pack_hy_resblock(&st, &format!("{pfx}encoder.mid.block_2"), is_hy15, &mut builder)?;
-            let en_out =
-                pack_hy_norm(&st, &format!("{pfx}encoder.norm_out"), is_hy15, &mut builder)?;
+            let em2 = pack_hy_resblock(
+                &st,
+                &format!("{pfx}encoder.mid.block_2"),
+                is_hy15,
+                &mut builder,
+            )?;
+            let en_out = pack_hy_norm(
+                &st,
+                &format!("{pfx}encoder.norm_out"),
+                is_hy15,
+                &mut builder,
+            )?;
             let ec_out = pack_conv3d_bf16(&st, &format!("{pfx}encoder.conv_out"), &mut builder)?;
             let qc = if has_conv3d_pfx(&st, &format!("{pfx}quant_conv")) {
-                Some(pack_conv3d_bf16(&st, &format!("{pfx}quant_conv"), &mut builder)?)
+                Some(pack_conv3d_bf16(
+                    &st,
+                    &format!("{pfx}quant_conv"),
+                    &mut builder,
+                )?)
             } else {
                 None
             };
@@ -1011,7 +1090,17 @@ impl HunyuanVideoVaeEngine {
         im2col_vmm: &VmmAllocation,
         out_vmm: &VmmAllocation,
     ) -> Result<Vec<u16>> {
-        let h1 = Self::apply_hy_norm(backend, &rb.norm1, w_base, x, b, t * h * w, true, im2col_vmm, out_vmm)?;
+        let h1 = Self::apply_hy_norm(
+            backend,
+            &rb.norm1,
+            w_base,
+            x,
+            b,
+            t * h * w,
+            true,
+            im2col_vmm,
+            out_vmm,
+        )?;
         let (c1, _, _, _) = exec_conv3d_ndhwc_gpu(
             backend,
             &rb.conv1,
@@ -1025,7 +1114,17 @@ impl HunyuanVideoVaeEngine {
             im2col_vmm,
             out_vmm,
         )?;
-        let h2 = Self::apply_hy_norm(backend, &rb.norm2, w_base, &c1, b, t * h * w, true, im2col_vmm, out_vmm)?;
+        let h2 = Self::apply_hy_norm(
+            backend,
+            &rb.norm2,
+            w_base,
+            &c1,
+            b,
+            t * h * w,
+            true,
+            im2col_vmm,
+            out_vmm,
+        )?;
         let (mut c2, _, _, _) = exec_conv3d_ndhwc_gpu(
             backend,
             &rb.conv2,
@@ -1094,10 +1193,7 @@ impl HunyuanVideoVaeEngine {
             1.0f32 / dec.scale_factor,
         );
 
-        let max_vox = b
-            * (4 * t_lat)
-            * (dec.spatial_ratio * h_lat)
-            * (dec.spatial_ratio * w_lat);
+        let max_vox = b * (4 * t_lat) * (dec.spatial_ratio * h_lat) * (dec.spatial_ratio * w_lat);
         let max_buf_bytes = (max_vox * 256 * 2)
             .max(b * t_lat * h_lat * w_lat * 8192 * 2)
             .max(IM2COL_TILE_CAP_BYTES);
@@ -1147,8 +1243,8 @@ impl HunyuanVideoVaeEngine {
                         let zv = bf16::from_bits(zs[ci]).to_f32();
                         for r in 0..rep {
                             let idx = ci * rep + r;
-                            dst[idx] = bf16::from_f32(bf16::from_bits(dst[idx]).to_f32() + zv)
-                                .to_bits();
+                            dst[idx] =
+                                bf16::from_f32(bf16::from_bits(dst[idx]).to_f32() + zv).to_bits();
                         }
                     }
                 });
@@ -1238,7 +1334,8 @@ impl HunyuanVideoVaeEngine {
                                 };
                                 for oy in 0..next_h {
                                     for ox in 0..next_w {
-                                        let s_off = (((bi * cur_t + it) * cur_h + (oy / 2)) * cur_w
+                                        let s_off = (((bi * cur_t + it) * cur_h + (oy / 2))
+                                            * cur_w
                                             + (ox / 2))
                                             * c;
                                         let d_off =
@@ -1298,8 +1395,8 @@ impl HunyuanVideoVaeEngine {
                                 for yi in 0..cur_h {
                                     for xi in 0..cur_w {
                                         let vox = ((bi * cur_t + ti) * cur_h + yi) * cur_w + xi;
-                                        let m_vox =
-                                            &conv_h[vox * (*out_c * fct)..(vox + 1) * (*out_c * fct)];
+                                        let m_vox = &conv_h
+                                            [vox * (*out_c * fct)..(vox + 1) * (*out_c * fct)];
                                         let s_vox = &cur[vox * (*in_c)..(vox + 1) * (*in_c)];
                                         if *tus && ti == 0 {
                                             // Frame 0 uses first half `chunk(2, dim=C)` (`4 * out_c`) -> `(c, 2, 2)`
@@ -1307,9 +1404,10 @@ impl HunyuanVideoVaeEngine {
                                                 for sy in 0..2 {
                                                     for sx in 0..2 {
                                                         let ch = (co * 2 + sy) * 2 + sx;
-                                                        let mv = bf16::from_bits(m_vox[ch]).to_f32();
-                                                        let sv =
-                                                            bf16::from_bits(s_vox[ch / rep]).to_f32();
+                                                        let mv =
+                                                            bf16::from_bits(m_vox[ch]).to_f32();
+                                                        let sv = bf16::from_bits(s_vox[ch / rep])
+                                                            .to_f32();
                                                         let d_idx = (((bi * next_t) * next_h
                                                             + (2 * yi + sy))
                                                             * next_w
@@ -1331,8 +1429,9 @@ impl HunyuanVideoVaeEngine {
                                                                 ((co * 2 + st_i) * 2 + sy) * 2 + sx;
                                                             let mv =
                                                                 bf16::from_bits(m_vox[ch]).to_f32();
-                                                            let sv = bf16::from_bits(s_vox[ch / rep])
-                                                                .to_f32();
+                                                            let sv =
+                                                                bf16::from_bits(s_vox[ch / rep])
+                                                                    .to_f32();
                                                             let d_idx = (((bi * next_t + ot)
                                                                 * next_h
                                                                 + (2 * yi + sy))
@@ -1351,9 +1450,10 @@ impl HunyuanVideoVaeEngine {
                                                 for sy in 0..2 {
                                                     for sx in 0..2 {
                                                         let ch = (co * 2 + sy) * 2 + sx;
-                                                        let mv = bf16::from_bits(m_vox[ch]).to_f32();
-                                                        let sv =
-                                                            bf16::from_bits(s_vox[ch / rep]).to_f32();
+                                                        let mv =
+                                                            bf16::from_bits(m_vox[ch]).to_f32();
+                                                        let sv = bf16::from_bits(s_vox[ch / rep])
+                                                            .to_f32();
                                                         let d_idx = (((bi * next_t + ti) * next_h
                                                             + (2 * yi + sy))
                                                             * next_w
@@ -1554,7 +1654,9 @@ impl HunyuanVideoVaeEngine {
                                             * next_w
                                             + ox)
                                             * (*out_c)
-                                            ..(((bi * next_t + ot) * next_h + oy) * next_w + ox + 1)
+                                            ..(((bi * next_t + ot) * next_h + oy) * next_w
+                                                + ox
+                                                + 1)
                                                 * (*out_c)];
                                         if *tds && ot == 0 {
                                             // Frame 0: `h0` (`4 * conv_c`) duplicated `[h0, h0]`, shortcut grouped mean over `(g, 4)`
@@ -1587,7 +1689,8 @@ impl HunyuanVideoVaeEngine {
                                                     let sy = (flat / 2) % 2;
                                                     let sx = flat % 2;
                                                     s_acc += bf16::from_bits(
-                                                        cur[(((bi * cur_t) * cur_h + (2 * oy + sy))
+                                                        cur[(((bi * cur_t) * cur_h
+                                                            + (2 * oy + sy))
                                                             * cur_w
                                                             + (2 * ox + sx))
                                                             * (*in_c)
@@ -1780,10 +1883,8 @@ impl HunyuanVideoVaeEngine {
                         for gi in 0..g {
                             s += bf16::from_bits(x_row[co * g + gi]).to_f32();
                         }
-                        m_row[co] = bf16::from_f32(
-                            bf16::from_bits(m_row[co]).to_f32() + s * inv_g,
-                        )
-                        .to_bits();
+                        m_row[co] = bf16::from_f32(bf16::from_bits(m_row[co]).to_f32() + s * inv_g)
+                            .to_bits();
                     }
                 });
         }
@@ -1809,12 +1910,13 @@ impl HunyuanVideoVaeEngine {
             for ti in 0..cur_t {
                 for yi in 0..cur_h {
                     for xi in 0..cur_w {
-                        let sb = (((bi * cur_t + ti) * cur_h + yi) * cur_w + xi)
-                            * enc.double_z_channels;
+                        let sb =
+                            (((bi * cur_t + ti) * cur_h + yi) * cur_w + xi) * enc.double_z_channels;
                         for ci in 0..enc.z_channels {
-                            z_out[(((bi * enc.z_channels + ci) * cur_t + ti) * cur_h + yi) * cur_w
-                                + xi] = bf16::from_bits(moments[sb + ci]).to_f32()
-                                * enc.scale_factor;
+                            z_out[(((bi * enc.z_channels + ci) * cur_t + ti) * cur_h + yi)
+                                * cur_w
+                                + xi] =
+                                bf16::from_bits(moments[sb + ci]).to_f32() * enc.scale_factor;
                         }
                     }
                 }
@@ -1846,8 +1948,11 @@ impl ParkableStage for HunyuanVideoVaeEngine {
         if self.parked {
             return Ok(0);
         }
-        let freed =
-            park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
+        let freed = park_vmm_with_mirror(
+            &self.backend,
+            &mut self.weights_vmm,
+            &mut self.weights_mirror,
+        )?;
         self.parked = true;
         Ok(freed)
     }
@@ -1958,7 +2063,9 @@ impl SeedVr2VaeEngine {
         while st.contains(&format!("decoder.up_blocks.{lvl}.resnets.0.conv1.weight")) {
             let mut blks = Vec::new();
             let mut bi = 0usize;
-            while st.contains(&format!("decoder.up_blocks.{lvl}.resnets.{bi}.conv1.weight")) {
+            while st.contains(&format!(
+                "decoder.up_blocks.{lvl}.resnets.{bi}.conv1.weight"
+            )) {
                 blks.push(pack_rb(
                     &format!("decoder.up_blocks.{lvl}.resnets.{bi}"),
                     &mut builder,
@@ -1994,7 +2101,8 @@ impl SeedVr2VaeEngine {
             dec_ups.push((blks, up));
             lvl += 1;
         }
-        let dec_norm_out = pack_groupnorm_f32(&st, "decoder.conv_norm_out", 32, 1e-6, &mut builder)?;
+        let dec_norm_out =
+            pack_groupnorm_f32(&st, "decoder.conv_norm_out", 32, 1e-6, &mut builder)?;
         let dec_conv_out = pack_conv3d_bf16(&st, "decoder.conv_out", &mut builder)?;
 
         let enc = if st.contains("encoder.conv_in.weight") {
@@ -2004,7 +2112,9 @@ impl SeedVr2VaeEngine {
             while st.contains(&format!("encoder.down_blocks.{dl}.resnets.0.conv1.weight")) {
                 let mut blks = Vec::new();
                 let mut bi = 0usize;
-                while st.contains(&format!("encoder.down_blocks.{dl}.resnets.{bi}.conv1.weight")) {
+                while st.contains(&format!(
+                    "encoder.down_blocks.{dl}.resnets.{bi}.conv1.weight"
+                )) {
                     blks.push(pack_rb(
                         &format!("encoder.down_blocks.{dl}.resnets.{bi}"),
                         &mut builder,
@@ -2070,7 +2180,17 @@ impl SeedVr2VaeEngine {
         im2col_vmm: &VmmAllocation,
         out_vmm: &VmmAllocation,
     ) -> Result<Vec<u16>> {
-        let h1 = run_groupnorm_3d_gpu(backend, &rb.norm1, w_base, x, b, t * h * w, true, im2col_vmm, out_vmm)?;
+        let h1 = run_groupnorm_3d_gpu(
+            backend,
+            &rb.norm1,
+            w_base,
+            x,
+            b,
+            t * h * w,
+            true,
+            im2col_vmm,
+            out_vmm,
+        )?;
         let (c1, _, _, _) = exec_conv3d_ndhwc_gpu(
             backend,
             &rb.conv1,
@@ -2084,7 +2204,17 @@ impl SeedVr2VaeEngine {
             im2col_vmm,
             out_vmm,
         )?;
-        let h2 = run_groupnorm_3d_gpu(backend, &rb.norm2, w_base, &c1, b, t * h * w, true, im2col_vmm, out_vmm)?;
+        let h2 = run_groupnorm_3d_gpu(
+            backend,
+            &rb.norm2,
+            w_base,
+            &c1,
+            b,
+            t * h * w,
+            true,
+            im2col_vmm,
+            out_vmm,
+        )?;
         let (mut c2, _, _, _) = exec_conv3d_ndhwc_gpu(
             backend,
             &rb.conv2,
@@ -2532,8 +2662,11 @@ impl ParkableStage for SeedVr2VaeEngine {
         if self.parked {
             return Ok(0);
         }
-        let freed =
-            park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
+        let freed = park_vmm_with_mirror(
+            &self.backend,
+            &mut self.weights_vmm,
+            &mut self.weights_mirror,
+        )?;
         self.parked = true;
         Ok(freed)
     }

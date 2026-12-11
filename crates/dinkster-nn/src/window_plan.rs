@@ -271,7 +271,8 @@ impl WindowPlanLayer {
         real_carry_frames: usize,
     ) -> Self {
         let ctx_lat = minimax_h3_video_latent_t(real_context_frames.max(22));
-        let ov_lat = minimax_h3_video_latent_t(real_overlap_frames.max(5)).min(ctx_lat.saturating_sub(5));
+        let ov_lat =
+            minimax_h3_video_latent_t(real_overlap_frames.max(5)).min(ctx_lat.saturating_sub(5));
         let carry_lat = minimax_h3_video_latent_t(real_carry_frames.max(5));
         Self::Temporal {
             config: ContextWindowConfig {
@@ -350,7 +351,12 @@ pub struct CompositeWindowPlan {
     spatial_layer: Option<(usize, usize, usize, usize, bool, bool, ContextFuseKind)>,
 }
 
-fn build_1d_spatial_tiles(full_ext: usize, tile: usize, overlap: usize, wrap: bool) -> Vec<Vec<usize>> {
+fn build_1d_spatial_tiles(
+    full_ext: usize,
+    tile: usize,
+    overlap: usize,
+    wrap: bool,
+) -> Vec<Vec<usize>> {
     if tile == 0 || full_ext <= tile {
         return vec![(0..full_ext).collect()];
     }
@@ -423,7 +429,9 @@ impl CompositeWindowPlan {
                             family.family_name
                         );
                     }
-                    if config.schedule == ContextScheduleKind::LoopedUniform && !family.temporal_wrappable {
+                    if config.schedule == ContextScheduleKind::LoopedUniform
+                        && !family.temporal_wrappable
+                    {
                         bail!(
                             "CompositeWindowPlan compile refusal: LoopedUniform wraps temporal axis, which is non-wrappable on '{}'",
                             family.family_name
@@ -456,7 +464,15 @@ impl CompositeWindowPlan {
                             "CompositeWindowPlan compile refusal: order-dependent 'relative' fuse is invalid in multi-layer composites"
                         );
                     }
-                    spatial_layer = Some((tile_h, tile_w, overlap_h, overlap_w, wrap_h, wrap_w, fuse_method));
+                    spatial_layer = Some((
+                        tile_h,
+                        tile_w,
+                        overlap_h,
+                        overlap_w,
+                        wrap_h,
+                        wrap_w,
+                        fuse_method,
+                    ));
                 }
             }
         }
@@ -492,7 +508,8 @@ impl CompositeWindowPlan {
             .spatial_layer
             .as_ref()
             .map(|&(th, tw, _, _, _, _, _)| {
-                (th > 0 && self.primary_shape.full_h > th) || (tw > 0 && self.primary_shape.full_w > tw)
+                (th > 0 && self.primary_shape.full_h > th)
+                    || (tw > 0 && self.primary_shape.full_w > tw)
             })
             .unwrap_or(false);
         t_sub || s_sub
@@ -510,8 +527,16 @@ impl CompositeWindowPlan {
         };
         let (max_h, max_w) = match self.spatial_layer {
             Some((th, tw, _, _, _, _, _)) => (
-                if th > 0 { th.min(self.primary_shape.full_h) } else { self.primary_shape.full_h },
-                if tw > 0 { tw.min(self.primary_shape.full_w) } else { self.primary_shape.full_w },
+                if th > 0 {
+                    th.min(self.primary_shape.full_h)
+                } else {
+                    self.primary_shape.full_h
+                },
+                if tw > 0 {
+                    tw.min(self.primary_shape.full_w)
+                } else {
+                    self.primary_shape.full_w
+                },
             ),
             None => (self.primary_shape.full_h, self.primary_shape.full_w),
         };
@@ -524,147 +549,182 @@ impl CompositeWindowPlan {
         let full_h = self.primary_shape.full_h;
         let full_w = self.primary_shape.full_w;
 
-        let t_specs: Vec<(Vec<usize>, Vec<usize>, usize, Vec<f32>, Vec<usize>, Vec<f32>)> =
-            if let Some((cfg, warmup, retain)) = &self.temporal_layer {
-                let raw_t = ContextWindowScheduler::create_windows(cfg, full_t, step_idx);
-                let mut coverage = vec![0usize; full_t.max(1)];
-                for win in &raw_t {
-                    for &ft in win {
-                        if ft < coverage.len() {
-                            coverage[ft] += 1;
+        let t_specs: Vec<(
+            Vec<usize>,
+            Vec<usize>,
+            usize,
+            Vec<f32>,
+            Vec<usize>,
+            Vec<f32>,
+        )> = if let Some((cfg, warmup, retain)) = &self.temporal_layer {
+            let raw_t = ContextWindowScheduler::create_windows(cfg, full_t, step_idx);
+            let mut coverage = vec![0usize; full_t.max(1)];
+            for win in &raw_t {
+                for &ft in win {
+                    if ft < coverage.len() {
+                        coverage[ft] += 1;
+                    }
+                }
+            }
+            let ratio = if full_t > 0 {
+                (self.secondary_t_extent as f64) / (full_t as f64)
+            } else {
+                1.0
+            };
+            let sec_ov = ((cfg.context_overlap as f64) * ratio).round().max(0.0) as usize;
+            let num_raw_wins = raw_t.len();
+            let mut v = Vec::with_capacity(num_raw_wins);
+            for (win_i, mut t_idx) in raw_t.into_iter().enumerate() {
+                if !self.family.temporal_wrappable && has_wrapped_order(&t_idx) {
+                    bail!(
+                        "Wrapped temporal window generated on non-wrappable family '{}'",
+                        self.family.family_name
+                    );
+                }
+                let mut pinned_slot_flags = vec![false; t_idx.len()];
+                for (pos, &r_idx) in retain.iter().enumerate() {
+                    if pos < t_idx.len() && r_idx < full_t {
+                        let old = t_idx[pos];
+                        if old == r_idx || coverage[old] > 1 {
+                            if old != r_idx {
+                                coverage[old] -= 1;
+                                coverage[r_idx] += 1;
+                            }
+                            t_idx[pos] = r_idx;
+                            pinned_slot_flags[pos] = true;
                         }
                     }
                 }
-                let ratio = if full_t > 0 {
-                    (self.secondary_t_extent as f64) / (full_t as f64)
-                } else {
-                    1.0
-                };
-                let sec_ov = ((cfg.context_overlap as f64) * ratio).round().max(0.0) as usize;
-                let num_raw_wins = raw_t.len();
-                let mut v = Vec::with_capacity(num_raw_wins);
-                for (win_i, mut t_idx) in raw_t.into_iter().enumerate() {
-                    if !self.family.temporal_wrappable && has_wrapped_order(&t_idx) {
-                        bail!(
-                            "Wrapped temporal window generated on non-wrappable family '{}'",
-                            self.family.family_name
-                        );
-                    }
-                    let mut pinned_slot_flags = vec![false; t_idx.len()];
-                    for (pos, &r_idx) in retain.iter().enumerate() {
-                        if pos < t_idx.len() && r_idx < full_t {
-                            let old = t_idx[pos];
-                            if old == r_idx || coverage[old] > 1 {
-                                if old != r_idx {
-                                    coverage[old] -= 1;
-                                    coverage[r_idx] += 1;
-                                }
-                                t_idx[pos] = r_idx;
-                                pinned_slot_flags[pos] = true;
+                // `Geiru` Keystone (front global anchors on windows `win_i >= 1`) & Capstone
+                // (tail structural anchors on non-final windows `win_i + 1 < num_raw_wins`):
+                // totality-preserving (`coverage[old] > 1`) & constant-window-length (`0` CUgraph miss)
+                if win_i >= 1 && !warmup.keystone_indices.is_empty() {
+                    let mut slot = 0usize;
+                    for &ks in &warmup.keystone_indices {
+                        if ks < full_t && !t_idx.contains(&ks) && slot + 2 < t_idx.len() {
+                            let old = t_idx[slot];
+                            if coverage[old] > 1 {
+                                coverage[old] -= 1;
+                                coverage[ks] += 1;
+                                t_idx[slot] = ks;
+                                pinned_slot_flags[slot] = true;
+                                slot += 1;
                             }
                         }
                     }
-                    // `Geiru` Keystone (front global anchors on windows `win_i >= 1`) & Capstone
-                    // (tail structural anchors on non-final windows `win_i + 1 < num_raw_wins`):
-                    // totality-preserving (`coverage[old] > 1`) & constant-window-length (`0` CUgraph miss)
-                    if win_i >= 1 && !warmup.keystone_indices.is_empty() {
-                        let mut slot = 0usize;
-                        for &ks in &warmup.keystone_indices {
-                            if ks < full_t && !t_idx.contains(&ks) && slot + 2 < t_idx.len() {
-                                let old = t_idx[slot];
+                }
+                if win_i + 1 < num_raw_wins && !warmup.capstone_indices.is_empty() {
+                    let mut back_off = 0usize;
+                    for &cs in warmup.capstone_indices.iter().rev() {
+                        if cs < full_t && !t_idx.contains(&cs) && back_off + 2 < t_idx.len() {
+                            let pos = t_idx.len() - 1 - back_off;
+                            if !pinned_slot_flags[pos] {
+                                let old = t_idx[pos];
                                 if coverage[old] > 1 {
                                     coverage[old] -= 1;
-                                    coverage[ks] += 1;
-                                    t_idx[slot] = ks;
-                                    pinned_slot_flags[slot] = true;
-                                    slot += 1;
+                                    coverage[cs] += 1;
+                                    t_idx[pos] = cs;
+                                    pinned_slot_flags[pos] = true;
+                                    back_off += 1;
                                 }
                             }
                         }
                     }
-                    if win_i + 1 < num_raw_wins && !warmup.capstone_indices.is_empty() {
-                        let mut back_off = 0usize;
-                        for &cs in warmup.capstone_indices.iter().rev() {
-                            if cs < full_t && !t_idx.contains(&cs) && back_off + 2 < t_idx.len() {
-                                let pos = t_idx.len() - 1 - back_off;
-                                if !pinned_slot_flags[pos] {
-                                    let old = t_idx[pos];
-                                    if coverage[old] > 1 {
-                                        coverage[old] -= 1;
-                                        coverage[cs] += 1;
-                                        t_idx[pos] = cs;
-                                        pinned_slot_flags[pos] = true;
-                                        back_off += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let anchor = if cfg.causal_window_fix && !t_idx.is_empty() && t_idx[0] > 0 {
-                        Some(t_idx[0] - 1)
-                    } else {
-                        None
-                    };
-                    let mut eval_t = Vec::with_capacity(t_idx.len() + usize::from(anchor.is_some()));
-                    if let Some(a) = anchor {
-                        eval_t.push(a);
-                    }
-                    eval_t.extend_from_slice(&t_idx);
-                    // Wrap-seam-aware weights: wrapped windows use Pyramid/Flat cleanly across seam;
-                    // remote pinned Keystone/Capstone conditioning slots contribute low non-zero fusion weight (`0.02`)
-                    // so Window 0 / final window dominate their native frames while every window attends to the anchor!
-                    let mut tw = if has_wrapped_order(&t_idx) && cfg.fuse_method == ContextFuseKind::OverlapLinear {
-                        ContextWindowScheduler::compute_weights(ContextFuseKind::Pyramid, &t_idx, full_t, cfg.context_overlap)
-                    } else {
-                        ContextWindowScheduler::compute_weights(cfg.fuse_method, &t_idx, full_t, cfg.context_overlap)
-                    };
-                    for (pos, &is_pin) in pinned_slot_flags.iter().enumerate() {
-                        if is_pin {
-                            tw[pos] = tw[pos].min(0.02).max(1e-3);
-                        }
-                    }
-                    let (sec_idx, sec_w) = if self.secondary_t_extent > 0 {
-                        let s_idx = match self.family.secondary_temporal_profile {
-                            Some(ModalityIndexProfile::MiniMaxH3Chunk5Audio) => {
-                                ContextWindowScheduler::map_h3_window_to_audio(&t_idx, full_t, self.secondary_t_extent)
-                            }
-                            Some(ModalityIndexProfile::ProportionalRange) => {
-                                ContextWindowScheduler::map_proportional_window_to_audio(&t_idx, full_t, self.secondary_t_extent)
-                            }
-                            Some(ModalityIndexProfile::IntegerAffine { scale, offset }) => t_idx
-                                .iter()
-                                .flat_map(|&i| {
-                                    let base = i.saturating_mul(scale).saturating_sub(offset);
-                                    base..(base + scale).min(self.secondary_t_extent)
-                                })
-                                .collect(),
-                            _ => Vec::new(),
-                        };
-                        let sw = ContextWindowScheduler::compute_weights(
-                            cfg.fuse_method,
-                            &s_idx,
-                            self.secondary_t_extent,
-                            sec_ov,
-                        );
-                        (s_idx, sw)
-                    } else {
-                        (Vec::new(), Vec::new())
-                    };
-                    v.push((t_idx, eval_t, usize::from(anchor.is_some()), tw, sec_idx, sec_w));
                 }
-                v
-            } else {
-                vec![(
-                    (0..full_t).collect(),
-                    (0..full_t).collect(),
-                    0usize,
-                    vec![1.0f32; full_t],
-                    (0..self.secondary_t_extent).collect(),
-                    vec![1.0f32; self.secondary_t_extent],
-                )]
-            };
+                let anchor = if cfg.causal_window_fix && !t_idx.is_empty() && t_idx[0] > 0 {
+                    Some(t_idx[0] - 1)
+                } else {
+                    None
+                };
+                let mut eval_t = Vec::with_capacity(t_idx.len() + usize::from(anchor.is_some()));
+                if let Some(a) = anchor {
+                    eval_t.push(a);
+                }
+                eval_t.extend_from_slice(&t_idx);
+                // Wrap-seam-aware weights: wrapped windows use Pyramid/Flat cleanly across seam;
+                // remote pinned Keystone/Capstone conditioning slots contribute low non-zero fusion weight (`0.02`)
+                // so Window 0 / final window dominate their native frames while every window attends to the anchor!
+                let mut tw = if has_wrapped_order(&t_idx)
+                    && cfg.fuse_method == ContextFuseKind::OverlapLinear
+                {
+                    ContextWindowScheduler::compute_weights(
+                        ContextFuseKind::Pyramid,
+                        &t_idx,
+                        full_t,
+                        cfg.context_overlap,
+                    )
+                } else {
+                    ContextWindowScheduler::compute_weights(
+                        cfg.fuse_method,
+                        &t_idx,
+                        full_t,
+                        cfg.context_overlap,
+                    )
+                };
+                for (pos, &is_pin) in pinned_slot_flags.iter().enumerate() {
+                    if is_pin {
+                        tw[pos] = tw[pos].min(0.02).max(1e-3);
+                    }
+                }
+                let (sec_idx, sec_w) = if self.secondary_t_extent > 0 {
+                    let s_idx = match self.family.secondary_temporal_profile {
+                        Some(ModalityIndexProfile::MiniMaxH3Chunk5Audio) => {
+                            ContextWindowScheduler::map_h3_window_to_audio(
+                                &t_idx,
+                                full_t,
+                                self.secondary_t_extent,
+                            )
+                        }
+                        Some(ModalityIndexProfile::ProportionalRange) => {
+                            ContextWindowScheduler::map_proportional_window_to_audio(
+                                &t_idx,
+                                full_t,
+                                self.secondary_t_extent,
+                            )
+                        }
+                        Some(ModalityIndexProfile::IntegerAffine { scale, offset }) => t_idx
+                            .iter()
+                            .flat_map(|&i| {
+                                let base = i.saturating_mul(scale).saturating_sub(offset);
+                                base..(base + scale).min(self.secondary_t_extent)
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let sw = ContextWindowScheduler::compute_weights(
+                        cfg.fuse_method,
+                        &s_idx,
+                        self.secondary_t_extent,
+                        sec_ov,
+                    );
+                    (s_idx, sw)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                v.push((
+                    t_idx,
+                    eval_t,
+                    usize::from(anchor.is_some()),
+                    tw,
+                    sec_idx,
+                    sec_w,
+                ));
+            }
+            v
+        } else {
+            vec![(
+                (0..full_t).collect(),
+                (0..full_t).collect(),
+                0usize,
+                vec![1.0f32; full_t],
+                (0..self.secondary_t_extent).collect(),
+                vec![1.0f32; self.secondary_t_extent],
+            )]
+        };
 
-        let (h_specs, w_specs) = if let Some((th, tw, ovh, ovw, wrh, wrw, fuse)) = self.spatial_layer {
+        let (h_specs, w_specs) = if let Some((th, tw, ovh, ovw, wrh, wrw, fuse)) =
+            self.spatial_layer
+        {
             let h_tiles = build_1d_spatial_tiles(full_h, th, ovh, wrh);
             let w_tiles = build_1d_spatial_tiles(full_w, tw, ovw, wrw);
             let hs: Vec<(Vec<usize>, Vec<f32>)> = h_tiles
@@ -764,7 +824,11 @@ impl CompositeWindowPlan {
 
     /// Reference deterministic CPU per-occurrence `FP32` accumulate-then-normalize over `[outer, T, mid_c, H, W]`.
     /// Every occurrence in `jw.{t,h,w}_indices` accumulates independently, fixing duplicate-index drops!
-    pub fn fuse_cpu_f32(&self, windows: &[JointWindow], raw_outputs: &[&[f32]]) -> Result<Vec<f32>> {
+    pub fn fuse_cpu_f32(
+        &self,
+        windows: &[JointWindow],
+        raw_outputs: &[&[f32]],
+    ) -> Result<Vec<f32>> {
         if windows.len() != raw_outputs.len() {
             bail!("fuse_cpu_f32: windows.len() != raw_outputs.len()");
         }
@@ -778,7 +842,12 @@ impl CompositeWindowPlan {
             let sub_w = jw.w_indices.len();
             let expected_min = sh.outer * (sub_t + jw.t_skip_front) * sh.mid_c * sub_h * sub_w;
             if raw.len() < expected_min {
-                bail!("fuse_cpu_f32: window {} output too small ({} < {})", jw.joint_idx, raw.len(), expected_min);
+                bail!(
+                    "fuse_cpu_f32: window {} output too small ({} < {})",
+                    jw.joint_idx,
+                    raw.len(),
+                    expected_min
+                );
             }
             let sub_t_raw = raw.len() / (sh.outer * sh.mid_c * sub_h * sub_w);
 
@@ -792,8 +861,14 @@ impl CompositeWindowPlan {
                         acc_w[(ft * sh.full_h + fh) * sh.full_w + fw] += w_prod;
                         for o in 0..sh.outer {
                             for mc in 0..sh.mid_c {
-                                let src_i = ((((o * sub_t_raw + raw_ti) * sh.mid_c + mc) * sub_h + hi) * sub_w) + wi;
-                                let dst_i = ((((o * sh.full_t + ft) * sh.mid_c + mc) * sh.full_h + fh) * sh.full_w) + fw;
+                                let src_i = ((((o * sub_t_raw + raw_ti) * sh.mid_c + mc) * sub_h
+                                    + hi)
+                                    * sub_w)
+                                    + wi;
+                                let dst_i = ((((o * sh.full_t + ft) * sh.mid_c + mc) * sh.full_h
+                                    + fh)
+                                    * sh.full_w)
+                                    + fw;
                                 acc_val[dst_i] += raw[src_i] * w_prod;
                             }
                         }
@@ -808,8 +883,14 @@ impl CompositeWindowPlan {
                     for fh in 0..sh.full_h {
                         for fw in 0..sh.full_w {
                             let denom = acc_w[(ft * sh.full_h + fh) * sh.full_w + fw];
-                            let dst_i = ((((o * sh.full_t + ft) * sh.mid_c + mc) * sh.full_h + fh) * sh.full_w) + fw;
-                            acc_val[dst_i] = if denom > 0.0 { acc_val[dst_i] / denom } else { 0.0 };
+                            let dst_i = ((((o * sh.full_t + ft) * sh.mid_c + mc) * sh.full_h + fh)
+                                * sh.full_w)
+                                + fw;
+                            acc_val[dst_i] = if denom > 0.0 {
+                                acc_val[dst_i] / denom
+                            } else {
+                                0.0
+                            };
                         }
                     }
                 }
@@ -858,7 +939,8 @@ impl CompositeWindowPlan {
         sec_outer: usize,
         jw: &JointWindow,
     ) -> Result<Vec<f32>> {
-        if self.secondary_t_extent == 0 || full_sec.is_empty() || jw.secondary_t_indices.is_empty() {
+        if self.secondary_t_extent == 0 || full_sec.is_empty() || jw.secondary_t_indices.is_empty()
+        {
             return Ok(Vec::new());
         }
         if full_sec.len() != sec_outer * self.secondary_t_extent {
@@ -1004,7 +1086,9 @@ impl GpuWindowMergeWorkspace {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.acc_val_vmm.mapped_bytes() + self.acc_w_vmm.mapped_bytes() + self.meta_vmm.mapped_bytes()
+        self.acc_val_vmm.mapped_bytes()
+            + self.acc_w_vmm.mapped_bytes()
+            + self.meta_vmm.mapped_bytes()
     }
 
     pub fn reset_accumulators(&self) -> Result<()> {
@@ -1038,7 +1122,10 @@ impl GpuWindowMergeWorkspace {
             + w_weights.map(|s| align16(s.len() * 4)).unwrap_or(0)
             + 64;
         if needed > self.meta_cap {
-            bail!("GpuWindowMergeWorkspace metadata op ({needed} B) exceeds ring capacity ({} B)", self.meta_cap);
+            bail!(
+                "GpuWindowMergeWorkspace metadata op ({needed} B) exceeds ring capacity ({} B)",
+                self.meta_cap
+            );
         }
         if self.meta_cursor + needed > self.meta_cap {
             // Drain in-flight async `cuMemcpyHtoDAsync` reads before wrapping the pinned host ring!
@@ -1373,7 +1460,8 @@ mod tests {
         assert_eq!(minimax_h3_video_latent_t(39), 12);
         assert_eq!(minimax_h3_video_latent_t(124), 37);
 
-        let layer = WindowPlanLayer::minimax_h3_real_frames(124, 39, ContextFuseKind::Pyramid, 4, 5);
+        let layer =
+            WindowPlanLayer::minimax_h3_real_frames(124, 39, ContextFuseKind::Pyramid, 4, 5);
         match layer {
             WindowPlanLayer::Temporal { config, warmup, .. } => {
                 assert_eq!(config.context_length, 37);

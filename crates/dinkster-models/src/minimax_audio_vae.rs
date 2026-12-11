@@ -40,7 +40,12 @@ struct AmpBlockSpec {
     acts2: [SnakeActSpec; 3],
 }
 
-fn pack_snake_act(st: &SafetensorsFile, pfx: &str, ch: usize, b: &mut BlobBuilder) -> Result<SnakeActSpec> {
+fn pack_snake_act(
+    st: &SafetensorsFile,
+    pfx: &str,
+    ch: usize,
+    b: &mut BlobBuilder,
+) -> Result<SnakeActSpec> {
     let alpha_off = b.push_pod(&st.read_f32_vec(&format!("{pfx}.act.alpha"))?);
     let beta_off = b.push_pod(&st.read_f32_vec(&format!("{pfx}.act.beta"))?);
     let up_filter_off = b.push_pod(&st.read_f32_vec(&format!("{pfx}.upsample.filter"))?);
@@ -73,7 +78,15 @@ unsafe fn exec_snake_act(
     let beta = blob_base.add(act.beta_off) as *const f32;
     let down_f = blob_base.add(act.down_filter_off) as *const f32;
 
-    dk_upsample1d_kaiser2x12_f32(x, up_f, tmp_2x, STEREO_CHANNELS as i32, ch as i32, lin as i32, stream);
+    dk_upsample1d_kaiser2x12_f32(
+        x,
+        up_f,
+        tmp_2x,
+        STEREO_CHANNELS as i32,
+        ch as i32,
+        lin as i32,
+        stream,
+    );
     dk_snake_f32(
         tmp_2x,
         alpha,
@@ -195,7 +208,11 @@ pub fn decode_minimax_audio_vae(
     // Max activation size across stages:
     // Stage 1: ch=256, L=25*t_aud -> 2x upsample = 2 * 256 * 50 * t_aud floats (`9.5 MB` at t_aud=93)
     // Final:   ch=8,   L=800*t_aud -> 2x upsample = 2 * 8 * 1600 * t_aud floats (`9.5 MB` at t_aud=93)
-    let max_elems_1x = STEREO_CHANNELS * (2048 * t_aud).max(512 * 5 * t_aud).max(256 * 25 * t_aud).max(8 * 800 * t_aud);
+    let max_elems_1x = STEREO_CHANNELS
+        * (2048 * t_aud)
+            .max(512 * 5 * t_aud)
+            .max(256 * 25 * t_aud)
+            .max(8 * 800 * t_aud);
     let max_elems_2x = 2 * max_elems_1x;
     let align = |x: usize| (x + 255) & !255;
 
@@ -300,14 +317,28 @@ pub fn decode_minimax_audio_vae(
 
             for j in 0..3 {
                 let rb = &resblocks[i * 3 + j];
-                dinkster_hal::d2d_copy_async(cur_ptr as *mut _, x_ptr as *const _, stage_elems * 4, stream)?;
+                dinkster_hal::d2d_copy_async(
+                    cur_ptr as *mut _,
+                    x_ptr as *const _,
+                    stage_elems * 4,
+                    stream,
+                )?;
 
                 for d_i in 0..3 {
                     let dil = RES_DILATIONS[d_i];
                     let pad1 = (rb.k * dil - dil) / 2;
                     let pad2 = (rb.k - 1) / 2;
 
-                    exec_snake_act(cur_ptr, xt_ptr, tmp2x_ptr, &rb.acts1[d_i], base_u8, cur_ch, cur_l, stream);
+                    exec_snake_act(
+                        cur_ptr,
+                        xt_ptr,
+                        tmp2x_ptr,
+                        &rb.acts1[d_i],
+                        base_u8,
+                        cur_ch,
+                        cur_l,
+                        stream,
+                    );
                     let (c1w, c1b) = rb.convs1[d_i];
                     dk_conv1d_f32(
                         xt_ptr,
@@ -328,7 +359,16 @@ pub fn decode_minimax_audio_vae(
                         stream,
                     );
 
-                    exec_snake_act(tmp_ptr, xt_ptr, tmp2x_ptr, &rb.acts2[d_i], base_u8, cur_ch, cur_l, stream);
+                    exec_snake_act(
+                        tmp_ptr,
+                        xt_ptr,
+                        tmp2x_ptr,
+                        &rb.acts2[d_i],
+                        base_u8,
+                        cur_ch,
+                        cur_l,
+                        stream,
+                    );
                     let (c2w, c2b) = rb.convs2[d_i];
                     dk_conv1d_f32(
                         xt_ptr,
@@ -353,18 +393,30 @@ pub fn decode_minimax_audio_vae(
                 }
 
                 if j == 0 {
-                    dinkster_hal::d2d_copy_async(xs_ptr as *mut _, cur_ptr as *const _, stage_elems * 4, stream)?;
+                    dinkster_hal::d2d_copy_async(
+                        xs_ptr as *mut _,
+                        cur_ptr as *const _,
+                        stage_elems * 4,
+                        stream,
+                    )?;
                 } else {
                     dk_add_inplace_f32(xs_ptr, cur_ptr, stage_elems as i64, stream);
                 }
             }
 
             dk_clamp_scale_f32(xs_ptr, 1.0 / 3.0, -1e30, 1e30, stage_elems as i64, stream);
-            dinkster_hal::d2d_copy_async(x_ptr as *mut _, xs_ptr as *const _, stage_elems * 4, stream)?;
+            dinkster_hal::d2d_copy_async(
+                x_ptr as *mut _,
+                xs_ptr as *const _,
+                stage_elems * 4,
+                stream,
+            )?;
         }
 
         // `activation_post` + `conv_post` (`bias = null`) + clamp `[-1, 1]`
-        exec_snake_act(x_ptr, xt_ptr, tmp2x_ptr, &act_post, base_u8, final_ch, cur_l, stream);
+        exec_snake_act(
+            x_ptr, xt_ptr, tmp2x_ptr, &act_post, base_u8, final_ch, cur_l, stream,
+        );
         dk_conv1d_f32(
             xt_ptr,
             base_u8.add(conv_post_w) as *const f32,
@@ -383,7 +435,14 @@ pub fn decode_minimax_audio_vae(
             0,
             stream,
         );
-        dk_clamp_scale_f32(x_ptr, 1.0, -1.0, 1.0, (STEREO_CHANNELS * cur_l) as i64, stream);
+        dk_clamp_scale_f32(
+            x_ptr,
+            1.0,
+            -1.0,
+            1.0,
+            (STEREO_CHANNELS * cur_l) as i64,
+            stream,
+        );
 
         ws.download_vec::<f32>(off_x, STEREO_CHANNELS * out_len)?
     };

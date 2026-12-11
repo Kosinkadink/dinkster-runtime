@@ -93,7 +93,11 @@ pub fn build_comfy_embed_nd_2x2_f32(
 }
 
 /// Sinusoidal timestep embedding (`comfy/ldm/flux/layers.py:timestep_embedding`, `time_factor = 1000.0`, `[cos, sin]`).
-pub fn build_flux_timestep_embedding_bf16(timesteps: &[f32], dim: usize, time_factor: f32) -> Vec<bf16> {
+pub fn build_flux_timestep_embedding_bf16(
+    timesteps: &[f32],
+    dim: usize,
+    time_factor: f32,
+) -> Vec<bf16> {
     let half = dim / 2;
     let ln_max = (10000.0f32).ln();
     let mut freqs = Vec::with_capacity(half);
@@ -222,7 +226,13 @@ fn pack_flux_mlp(
             DType::BF16,
             builder,
         )?;
-        let down = pack_linear(st, &format!("{prefix}.down_proj"), DType::BF16, None, builder)?;
+        let down = pack_linear(
+            st,
+            &format!("{prefix}.down_proj"),
+            DType::BF16,
+            None,
+            builder,
+        )?;
         let mlp_hidden_dim = down.in_features;
         Ok(FluxMlpSpec::Yak {
             gate_up,
@@ -255,23 +265,63 @@ fn pack_double_block(
     let img_mod = if global_modulation {
         None
     } else {
-        Some(pack_linear(st, &format!("{bp}.img_mod.lin"), DType::BF16, None, builder)?)
+        Some(pack_linear(
+            st,
+            &format!("{bp}.img_mod.lin"),
+            DType::BF16,
+            None,
+            builder,
+        )?)
     };
     let txt_mod = if global_modulation {
         None
     } else {
-        Some(pack_linear(st, &format!("{bp}.txt_mod.lin"), DType::BF16, None, builder)?)
+        Some(pack_linear(
+            st,
+            &format!("{bp}.txt_mod.lin"),
+            DType::BF16,
+            None,
+            builder,
+        )?)
     };
-    let img_qkv = pack_linear(st, &format!("{bp}.img_attn.qkv"), DType::BF16, None, builder)?;
-    let img_q_norm_off = pack_rmsnorm_weight_bf16(st, &format!("{bp}.img_attn.norm.query_norm"), builder)?;
-    let img_k_norm_off = pack_rmsnorm_weight_bf16(st, &format!("{bp}.img_attn.norm.key_norm"), builder)?;
-    let img_proj = pack_linear(st, &format!("{bp}.img_attn.proj"), DType::BF16, None, builder)?;
+    let img_qkv = pack_linear(
+        st,
+        &format!("{bp}.img_attn.qkv"),
+        DType::BF16,
+        None,
+        builder,
+    )?;
+    let img_q_norm_off =
+        pack_rmsnorm_weight_bf16(st, &format!("{bp}.img_attn.norm.query_norm"), builder)?;
+    let img_k_norm_off =
+        pack_rmsnorm_weight_bf16(st, &format!("{bp}.img_attn.norm.key_norm"), builder)?;
+    let img_proj = pack_linear(
+        st,
+        &format!("{bp}.img_attn.proj"),
+        DType::BF16,
+        None,
+        builder,
+    )?;
     let img_mlp = pack_flux_mlp(st, &format!("{bp}.img_mlp"), mlp_silu_act, yak_mlp, builder)?;
 
-    let txt_qkv = pack_linear(st, &format!("{bp}.txt_attn.qkv"), DType::BF16, None, builder)?;
-    let txt_q_norm_off = pack_rmsnorm_weight_bf16(st, &format!("{bp}.txt_attn.norm.query_norm"), builder)?;
-    let txt_k_norm_off = pack_rmsnorm_weight_bf16(st, &format!("{bp}.txt_attn.norm.key_norm"), builder)?;
-    let txt_proj = pack_linear(st, &format!("{bp}.txt_attn.proj"), DType::BF16, None, builder)?;
+    let txt_qkv = pack_linear(
+        st,
+        &format!("{bp}.txt_attn.qkv"),
+        DType::BF16,
+        None,
+        builder,
+    )?;
+    let txt_q_norm_off =
+        pack_rmsnorm_weight_bf16(st, &format!("{bp}.txt_attn.norm.query_norm"), builder)?;
+    let txt_k_norm_off =
+        pack_rmsnorm_weight_bf16(st, &format!("{bp}.txt_attn.norm.key_norm"), builder)?;
+    let txt_proj = pack_linear(
+        st,
+        &format!("{bp}.txt_attn.proj"),
+        DType::BF16,
+        None,
+        builder,
+    )?;
     let txt_mlp = pack_flux_mlp(st, &format!("{bp}.txt_mlp"), mlp_silu_act, yak_mlp, builder)?;
 
     Ok(DoubleBlockSpec {
@@ -304,7 +354,13 @@ fn pack_single_block(
     let modulation = if global_modulation {
         None
     } else {
-        Some(pack_linear(st, &format!("{bp}.modulation.lin"), DType::BF16, None, builder)?)
+        Some(pack_linear(
+            st,
+            &format!("{bp}.modulation.lin"),
+            DType::BF16,
+            None,
+            builder,
+        )?)
     };
     let linear1 = pack_linear(st, &format!("{bp}.linear1"), DType::BF16, None, builder)?;
     let linear2 = pack_linear(st, &format!("{bp}.linear2"), DType::BF16, None, builder)?;
@@ -495,11 +551,26 @@ impl FluxEngine {
         let is_chroma = st.contains(&format!("{pfx}distilled_guidance_layer.in_proj.weight"));
         let no_block_mod = is_flux2 || is_chroma;
 
-        let (axes_dim, theta, patch_size, global_modulation, mlp_silu_act, txt_ids_dims) = if is_flux2 {
-            (vec![32usize, 32, 32, 32], 2000.0, 1usize, true, true, vec![3usize])
-        } else {
-            (vec![16usize, 56, 56], 10000.0, 2usize, false, false, Vec::new())
-        };
+        let (axes_dim, theta, patch_size, global_modulation, mlp_silu_act, txt_ids_dims) =
+            if is_flux2 {
+                (
+                    vec![32usize, 32, 32, 32],
+                    2000.0,
+                    1usize,
+                    true,
+                    true,
+                    vec![3usize],
+                )
+            } else {
+                (
+                    vec![16usize, 56, 56],
+                    10000.0,
+                    2usize,
+                    false,
+                    false,
+                    Vec::new(),
+                )
+            };
         let yak_mlp = st.contains(&format!("{pfx}double_blocks.0.img_mlp.gate_proj.weight"));
         let has_txt_norm = st.contains(&format!("{pfx}txt_norm.weight"))
             || st.contains(&format!("{pfx}txt_norm.scale"));
@@ -510,18 +581,34 @@ impl FluxEngine {
         };
 
         let mut stem_builder = BlobBuilder::with_capacity(128 << 20);
-        let img_in = pack_linear(st, &format!("{pfx}img_in"), DType::BF16, None, &mut stem_builder)?;
+        let img_in = pack_linear(
+            st,
+            &format!("{pfx}img_in"),
+            DType::BF16,
+            None,
+            &mut stem_builder,
+        )?;
         let hidden_size = img_in.out_features;
         let in_channels = img_in.in_features / (patch_size * patch_size);
         let head_dim: usize = axes_dim.iter().sum();
         let num_heads = hidden_size / head_dim;
 
         let txt_norm_off = if has_txt_norm {
-            Some(pack_rmsnorm_weight_bf16(st, &format!("{pfx}txt_norm"), &mut stem_builder)?)
+            Some(pack_rmsnorm_weight_bf16(
+                st,
+                &format!("{pfx}txt_norm"),
+                &mut stem_builder,
+            )?)
         } else {
             None
         };
-        let txt_in = pack_linear(st, &format!("{pfx}txt_in"), DType::BF16, None, &mut stem_builder)?;
+        let txt_in = pack_linear(
+            st,
+            &format!("{pfx}txt_in"),
+            DType::BF16,
+            None,
+            &mut stem_builder,
+        )?;
         let context_in_dim = txt_in.in_features;
 
         let (time_in, chroma_approx) = if is_chroma {
@@ -535,7 +622,9 @@ impl FluxEngine {
             let approx_hidden_dim = in_proj.out_features;
             let mut layers = Vec::new();
             let mut li = 0usize;
-            while st.contains(&format!("{pfx}distilled_guidance_layer.layers.{li}.in_layer.weight")) {
+            while st.contains(&format!(
+                "{pfx}distilled_guidance_layer.layers.{li}.in_layer.weight"
+            )) {
                 let norm_off = pack_rmsnorm_weight_bf16(
                     st,
                     &format!("{pfx}distilled_guidance_layer.norms.{li}"),
@@ -602,27 +691,76 @@ impl FluxEngine {
             )
         };
         let (vec_in_dim, vector_in) = if st.contains(&format!("{pfx}vector_in.in_layer.weight")) {
-            let il = pack_linear(st, &format!("{pfx}vector_in.in_layer"), DType::BF16, None, &mut stem_builder)?;
-            let ol = pack_linear(st, &format!("{pfx}vector_in.out_layer"), DType::BF16, None, &mut stem_builder)?;
-            (Some(il.in_features), Some(MlpEmbedderSpec { in_layer: il, out_layer: ol }))
+            let il = pack_linear(
+                st,
+                &format!("{pfx}vector_in.in_layer"),
+                DType::BF16,
+                None,
+                &mut stem_builder,
+            )?;
+            let ol = pack_linear(
+                st,
+                &format!("{pfx}vector_in.out_layer"),
+                DType::BF16,
+                None,
+                &mut stem_builder,
+            )?;
+            (
+                Some(il.in_features),
+                Some(MlpEmbedderSpec {
+                    in_layer: il,
+                    out_layer: ol,
+                }),
+            )
         } else {
             (None, None)
         };
         let guidance_embed = is_chroma || st.contains(&format!("{pfx}guidance_in.in_layer.weight"));
         let guidance_in = if st.contains(&format!("{pfx}guidance_in.in_layer.weight")) {
             Some(MlpEmbedderSpec {
-                in_layer: pack_linear(st, &format!("{pfx}guidance_in.in_layer"), DType::BF16, None, &mut stem_builder)?,
-                out_layer: pack_linear(st, &format!("{pfx}guidance_in.out_layer"), DType::BF16, None, &mut stem_builder)?,
+                in_layer: pack_linear(
+                    st,
+                    &format!("{pfx}guidance_in.in_layer"),
+                    DType::BF16,
+                    None,
+                    &mut stem_builder,
+                )?,
+                out_layer: pack_linear(
+                    st,
+                    &format!("{pfx}guidance_in.out_layer"),
+                    DType::BF16,
+                    None,
+                    &mut stem_builder,
+                )?,
             })
         } else {
             None
         };
 
-        let (global_double_mod_img, global_double_mod_txt, global_single_mod) = if global_modulation {
+        let (global_double_mod_img, global_double_mod_txt, global_single_mod) = if global_modulation
+        {
             (
-                Some(pack_linear(st, &format!("{pfx}double_stream_modulation_img.lin"), DType::BF16, None, &mut stem_builder)?),
-                Some(pack_linear(st, &format!("{pfx}double_stream_modulation_txt.lin"), DType::BF16, None, &mut stem_builder)?),
-                Some(pack_linear(st, &format!("{pfx}single_stream_modulation.lin"), DType::BF16, None, &mut stem_builder)?),
+                Some(pack_linear(
+                    st,
+                    &format!("{pfx}double_stream_modulation_img.lin"),
+                    DType::BF16,
+                    None,
+                    &mut stem_builder,
+                )?),
+                Some(pack_linear(
+                    st,
+                    &format!("{pfx}double_stream_modulation_txt.lin"),
+                    DType::BF16,
+                    None,
+                    &mut stem_builder,
+                )?),
+                Some(pack_linear(
+                    st,
+                    &format!("{pfx}single_stream_modulation.lin"),
+                    DType::BF16,
+                    None,
+                    &mut stem_builder,
+                )?),
             )
         } else {
             (None, None, None)
@@ -657,7 +795,10 @@ impl FluxEngine {
             let mut off = 0usize;
             while off < stem_vec.len() {
                 let take = (stem_vec.len() - off).min(chunk_cap);
-                par_copy_bytes(&mut pinned.as_mut_slice()[..take], &stem_vec[off..off + take]);
+                par_copy_bytes(
+                    &mut pinned.as_mut_slice()[..take],
+                    &stem_vec[off..off + take],
+                );
                 stem_head_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
                 backend.sync_compute()?;
                 off += take;
@@ -665,7 +806,9 @@ impl FluxEngine {
         }
 
         let mut depth_double = 0usize;
-        while st.contains(&format!("{pfx}double_blocks.{depth_double}.img_attn.proj.weight")) {
+        while st.contains(&format!(
+            "{pfx}double_blocks.{depth_double}.img_attn.proj.weight"
+        )) {
             depth_double += 1;
         }
         let mut depth_single = 0usize;
@@ -680,36 +823,73 @@ impl FluxEngine {
         // Exact per-block byte capacities across Dense BF16, FP8, INT8 ConvRot, W4A8, NVFP4, and SVDQuant!
         let est_flux_mlp_bytes = |mlp_pfx: &str| -> Result<usize> {
             if yak_mlp {
-                Ok(estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.up_proj"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.gate_proj"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.down_proj"), DType::BF16)?)
+                Ok(
+                    estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.up_proj"), DType::BF16)?
+                        + estimate_packed_linear_bytes(
+                            st,
+                            &format!("{mlp_pfx}.gate_proj"),
+                            DType::BF16,
+                        )?
+                        + estimate_packed_linear_bytes(
+                            st,
+                            &format!("{mlp_pfx}.down_proj"),
+                            DType::BF16,
+                        )?,
+                )
             } else {
-                Ok(estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.0"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.2"), DType::BF16)?)
+                Ok(
+                    estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.0"), DType::BF16)?
+                        + estimate_packed_linear_bytes(st, &format!("{mlp_pfx}.2"), DType::BF16)?,
+                )
             }
         };
         let mut block_caps = Vec::with_capacity(total_blocks);
         for idx in 0..total_blocks {
             let cap_b = if idx < depth_double {
                 let bp = format!("{pfx}double_blocks.{idx}");
-                let mut sum = estimate_packed_linear_bytes(st, &format!("{bp}.img_attn.qkv"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.img_attn.proj"), DType::BF16)?
-                    + est_flux_mlp_bytes(&format!("{bp}.img_mlp"))?
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.txt_attn.qkv"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.txt_attn.proj"), DType::BF16)?
-                    + est_flux_mlp_bytes(&format!("{bp}.txt_mlp"))?;
+                let mut sum =
+                    estimate_packed_linear_bytes(st, &format!("{bp}.img_attn.qkv"), DType::BF16)?
+                        + estimate_packed_linear_bytes(
+                            st,
+                            &format!("{bp}.img_attn.proj"),
+                            DType::BF16,
+                        )?
+                        + est_flux_mlp_bytes(&format!("{bp}.img_mlp"))?
+                        + estimate_packed_linear_bytes(
+                            st,
+                            &format!("{bp}.txt_attn.qkv"),
+                            DType::BF16,
+                        )?
+                        + estimate_packed_linear_bytes(
+                            st,
+                            &format!("{bp}.txt_attn.proj"),
+                            DType::BF16,
+                        )?
+                        + est_flux_mlp_bytes(&format!("{bp}.txt_mlp"))?;
                 if !no_block_mod {
-                    sum += estimate_packed_linear_bytes(st, &format!("{bp}.img_mod.lin"), DType::BF16)?
-                        + estimate_packed_linear_bytes(st, &format!("{bp}.txt_mod.lin"), DType::BF16)?;
+                    sum += estimate_packed_linear_bytes(
+                        st,
+                        &format!("{bp}.img_mod.lin"),
+                        DType::BF16,
+                    )? + estimate_packed_linear_bytes(
+                        st,
+                        &format!("{bp}.txt_mod.lin"),
+                        DType::BF16,
+                    )?;
                 }
                 sum + (2 << 20)
             } else {
                 let si = idx - depth_double;
                 let bp = format!("{pfx}single_blocks.{si}");
-                let mut sum = estimate_packed_linear_bytes(st, &format!("{bp}.linear1"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.linear2"), DType::BF16)?;
+                let mut sum =
+                    estimate_packed_linear_bytes(st, &format!("{bp}.linear1"), DType::BF16)?
+                        + estimate_packed_linear_bytes(st, &format!("{bp}.linear2"), DType::BF16)?;
                 if !no_block_mod {
-                    sum += estimate_packed_linear_bytes(st, &format!("{bp}.modulation.lin"), DType::BF16)?;
+                    sum += estimate_packed_linear_bytes(
+                        st,
+                        &format!("{bp}.modulation.lin"),
+                        DType::BF16,
+                    )?;
                 }
                 sum + (2 << 20)
             };
@@ -779,7 +959,10 @@ impl FluxEngine {
         let mut max_mlp_hidden_dim = hidden_size * 4;
         let mut has_int8 = img_in.needs_quant_scratch()
             || txt_in.needs_quant_scratch()
-            || final_adaln.as_ref().map(|f| f.needs_quant_scratch()).unwrap_or(false)
+            || final_adaln
+                .as_ref()
+                .map(|f| f.needs_quant_scratch())
+                .unwrap_or(false)
             || chroma_approx
                 .as_ref()
                 .map(|ca| {
@@ -829,7 +1012,8 @@ impl FluxEngine {
                     has_int8 |= check_q(&sb.linear1)
                         || check_q(&sb.linear2)
                         || sb.modulation.as_ref().map(check_q).unwrap_or(false);
-                    max_mlp_in_dim = max_mlp_in_dim.max(sb.linear1.out_features.saturating_sub(3 * hidden_size));
+                    max_mlp_in_dim =
+                        max_mlp_in_dim.max(sb.linear1.out_features.saturating_sub(3 * hidden_size));
                     max_mlp_hidden_dim = max_mlp_hidden_dim.max(sb.mlp_hidden_dim);
                 }
             }
@@ -858,16 +1042,32 @@ impl FluxEngine {
                 .as_ref()
                 .map(|t| push_single("time_in.2".into(), "time_in.out_layer".into(), &t.out_layer)),
             guidance_in_0: guidance_in.as_ref().map(|g| {
-                push_single("guidance_in.0".into(), "guidance_in.in_layer".into(), &g.in_layer)
+                push_single(
+                    "guidance_in.0".into(),
+                    "guidance_in.in_layer".into(),
+                    &g.in_layer,
+                )
             }),
             guidance_in_2: guidance_in.as_ref().map(|g| {
-                push_single("guidance_in.2".into(), "guidance_in.out_layer".into(), &g.out_layer)
+                push_single(
+                    "guidance_in.2".into(),
+                    "guidance_in.out_layer".into(),
+                    &g.out_layer,
+                )
             }),
             vector_in_0: vector_in.as_ref().map(|v| {
-                push_single("vector_in.0".into(), "vector_in.in_layer".into(), &v.in_layer)
+                push_single(
+                    "vector_in.0".into(),
+                    "vector_in.in_layer".into(),
+                    &v.in_layer,
+                )
             }),
             vector_in_2: vector_in.as_ref().map(|v| {
-                push_single("vector_in.2".into(), "vector_in.out_layer".into(), &v.out_layer)
+                push_single(
+                    "vector_in.2".into(),
+                    "vector_in.out_layer".into(),
+                    &v.out_layer,
+                )
             }),
             global_d_img: global_double_mod_img.as_ref().map(|g| {
                 push_single(
@@ -883,9 +1083,9 @@ impl FluxEngine {
                     g,
                 )
             }),
-            global_s: global_single_mod.as_ref().map(|g| {
-                push_single("g_s".into(), "single_stream_modulation.lin".into(), g)
-            }),
+            global_s: global_single_mod
+                .as_ref()
+                .map(|g| push_single("g_s".into(), "single_stream_modulation.lin".into(), g)),
             final_adaln: final_adaln.as_ref().map(|fa| {
                 push_single(
                     "final_adaln".into(),
@@ -978,8 +1178,14 @@ impl FluxEngine {
                             hook_targets.push(LayerTargetDesc::fused_siblings(
                                 format!("db.{i}.img_mlp.gu"),
                                 vec![
-                                    (format!("double_blocks.{i}.img_mlp.up_proj"), *mlp_hidden_dim),
-                                    (format!("double_blocks.{i}.img_mlp.gate_proj"), *mlp_hidden_dim),
+                                    (
+                                        format!("double_blocks.{i}.img_mlp.up_proj"),
+                                        *mlp_hidden_dim,
+                                    ),
+                                    (
+                                        format!("double_blocks.{i}.img_mlp.gate_proj"),
+                                        *mlp_hidden_dim,
+                                    ),
                                 ],
                                 gate_up.in_features,
                             ));
@@ -1045,8 +1251,14 @@ impl FluxEngine {
                             hook_targets.push(LayerTargetDesc::fused_siblings(
                                 format!("db.{i}.txt_mlp.gu"),
                                 vec![
-                                    (format!("double_blocks.{i}.txt_mlp.up_proj"), *mlp_hidden_dim),
-                                    (format!("double_blocks.{i}.txt_mlp.gate_proj"), *mlp_hidden_dim),
+                                    (
+                                        format!("double_blocks.{i}.txt_mlp.up_proj"),
+                                        *mlp_hidden_dim,
+                                    ),
+                                    (
+                                        format!("double_blocks.{i}.txt_mlp.gate_proj"),
+                                        *mlp_hidden_dim,
+                                    ),
                                 ],
                                 gate_up.in_features,
                             ));
@@ -1267,11 +1479,7 @@ impl FluxEngine {
         self.uso_post_txt_prefix = None;
     }
 
-    pub fn set_kontext_refs(
-        &mut self,
-        refs: Vec<KontextRefDeviceSlot>,
-        method: KontextRefMethod,
-    ) {
+    pub fn set_kontext_refs(&mut self, refs: Vec<KontextRefDeviceSlot>, method: KontextRefMethod) {
         self.kontext_refs = refs;
         self.kontext_ref_method = method;
     }
@@ -1545,7 +1753,11 @@ impl FluxEngine {
                 }
                 other => other,
             };
-            let ref_index_scale = if self.global_modulation { 10.0f32 } else { 1.0f32 };
+            let ref_index_scale = if self.global_modulation {
+                10.0f32
+            } else {
+                1.0f32
+            };
             let mut cur_row = s_txt + s_img_target;
             let mut tile_h_px = 0usize;
             let mut tile_w_px = 0usize;
@@ -1563,7 +1775,9 @@ impl FluxEngine {
                         tile_w_px = tile_w_px.max(r.w_orig + wo_px);
                         (1.0f32, (ho_px / p) as f32, (wo_px / p) as f32)
                     }
-                    KontextRefMethod::Index => (ref_index_scale * ((ri + 1) as f32), 0.0f32, 0.0f32),
+                    KontextRefMethod::Index => {
+                        (ref_index_scale * ((ri + 1) as f32), 0.0f32, 0.0f32)
+                    }
                     KontextRefMethod::Uxo => {
                         let ho_p = ((h_len * p + tile_h_px) / p) as f32;
                         let wo_p = ((w_len * p + tile_w_px) / p) as f32;
@@ -1742,7 +1956,13 @@ impl FluxEngine {
         for bi in 0..b {
             let t_val = timesteps_host[bi.min(timesteps_host.len() - 1)];
             let g_val = guidance_host
-                .and_then(|g| if g.is_empty() { None } else { Some(g[bi.min(g.len() - 1)]) })
+                .and_then(|g| {
+                    if g.is_empty() {
+                        None
+                    } else {
+                        Some(g[bi.min(g.len() - 1)])
+                    }
+                })
                 .unwrap_or(0.0);
             let dt = build_flux_timestep_embedding_bf16(&[t_val], 16, 1000.0);
             let dg = build_flux_timestep_embedding_bf16(&[g_val], 16, 1000.0);
@@ -1878,7 +2098,8 @@ impl FluxEngine {
                         self.backend.sync_compute()?;
                     }
                     self.window_ws = None;
-                    self.window_ws = Some(GpuWindowMergeWorkspace::alloc(&self.backend, out_shape)?);
+                    self.window_ws =
+                        Some(GpuWindowMergeWorkspace::alloc(&self.backend, out_shape)?);
                 }
                 let t0 = timesteps_host.first().copied().unwrap_or(0.0);
                 let step_i = match self.window_last_t {
@@ -1932,10 +2153,12 @@ impl FluxEngine {
                         y_off,
                         x_off,
                     )?;
-                    self.window_ws
-                        .as_mut()
-                        .unwrap()
-                        .scatter_add_joint_window(jw, sub_out_ptr, 0, DType::BF16)?;
+                    self.window_ws.as_mut().unwrap().scatter_add_joint_window(
+                        jw,
+                        sub_out_ptr,
+                        0,
+                        DType::BF16,
+                    )?;
                 }
                 self.window_ws
                     .as_ref()
@@ -2074,7 +2297,8 @@ impl FluxEngine {
         };
 
         let off_norm_buf = cur;
-        let norm_buf_bytes = align((max_rows + 128 * b) * d * 2 + max_rows * (d / 8) + b * d * 16 + 65536);
+        let norm_buf_bytes =
+            align((max_rows + 128 * b) * d * 2 + max_rows * (d / 8) + b * d * 16 + 65536);
         cur += norm_buf_bytes;
         let off_lin1_out = cur; // [max_rows, 3*d + max_mlp_in_dim] (also serves as qkv / mlp_fc1!)
         cur += align(max_rows * lin1_width * 2);
@@ -2093,11 +2317,23 @@ impl FluxEngine {
         let max_k = lin2_in_width.max(self.context_in_dim);
         let max_n = lin1_width;
         let off_q_i8 = cur;
-        cur += if self.has_int8 { align(max_rows * max_k + 4096) } else { 4096 };
+        cur += if self.has_int8 {
+            align(max_rows * max_k + 4096)
+        } else {
+            4096
+        };
         let off_row_sc = cur;
-        cur += if self.has_int8 { align(max_rows * 4 + 4096) } else { 4096 };
+        cur += if self.has_int8 {
+            align(max_rows * 4 + 4096)
+        } else {
+            4096
+        };
         let off_c_i32 = cur;
-        cur += if self.has_int8 { align((max_rows * max_n * 4).max(48 << 20)) } else { 4096 };
+        cur += if self.has_int8 {
+            align((max_rows * max_n * 4).max(48 << 20))
+        } else {
+            4096
+        };
         let off_act_buf = cur;
         cur += if self.has_int8 {
             align(max_rows * (3 * max_k + max_n).max(2 * d) * 2)
@@ -2326,8 +2562,7 @@ impl FluxEngine {
                 let src_u = (uso_addr as *const u8).add(uso_bi * s_uso * d * 2) as *const c_void;
                 dinkster_hal::d2d_copy_async(dst_u, src_u, s_uso * d * 2, stream)?;
                 let dst_t = (txt_buf as *mut u8).add((bi * s_txt + s_uso) * d * 2) as *mut c_void;
-                let src_t =
-                    (txt_in_dst as *const u8).add(bi * s_txt_raw * d * 2) as *const c_void;
+                let src_t = (txt_in_dst as *const u8).add(bi * s_txt_raw * d * 2) as *const c_void;
                 dinkster_hal::d2d_copy_async(dst_t, src_t, s_txt_raw * d * 2, stream)?;
             }
         }
@@ -2398,7 +2633,10 @@ impl FluxEngine {
                         b,
                         &lscratch,
                         self.hook_rt.as_ref(),
-                        (self.stem_hook_ids.guidance_in_0, self.stem_hook_ids.guidance_in_2),
+                        (
+                            self.stem_hook_ids.guidance_in_0,
+                            self.stem_hook_ids.guidance_in_2,
+                        ),
                         hook_mid_ptr,
                     )?;
                 }
@@ -2427,7 +2665,10 @@ impl FluxEngine {
                     b,
                     &lscratch,
                     self.hook_rt.as_ref(),
-                    (self.stem_hook_ids.vector_in_0, self.stem_hook_ids.vector_in_2),
+                    (
+                        self.stem_hook_ids.vector_in_0,
+                        self.stem_hook_ids.vector_in_2,
+                    ),
                     hook_mid_ptr,
                 )?;
             }
@@ -2461,7 +2702,8 @@ impl FluxEngine {
                     s_base.add(off_mod_img) as *mut c_void,
                     &lscratch,
                 )?;
-                if let (Some(ref rt), Some(hid)) = (&self.hook_rt, self.stem_hook_ids.global_d_img) {
+                if let (Some(ref rt), Some(hid)) = (&self.hook_rt, self.stem_hook_ids.global_d_img)
+                {
                     rt.exec_site_idx_bf16(
                         hid,
                         s_base.add(off_silu_vec) as *const c_void,
@@ -2492,7 +2734,8 @@ impl FluxEngine {
                     s_base.add(off_mod_txt) as *mut c_void,
                     &lscratch,
                 )?;
-                if let (Some(ref rt), Some(hid)) = (&self.hook_rt, self.stem_hook_ids.global_d_txt) {
+                if let (Some(ref rt), Some(hid)) = (&self.hook_rt, self.stem_hook_ids.global_d_txt)
+                {
                     rt.exec_site_idx_bf16(
                         hid,
                         s_base.add(off_silu_vec) as *const c_void,
@@ -2596,600 +2839,421 @@ impl FluxEngine {
             (std::ptr::null_mut(), std::ptr::null_mut())
         };
 
-        self.streamer.run_all(graph_sig, |block_idx, blk_gpu_ptr, be| {
-            let b_stream = be.compute_stream();
-            let blk_u8 = blk_gpu_ptr as *const u8;
+        self.streamer
+            .run_all(graph_sig, |block_idx, blk_gpu_ptr, be| {
+                let b_stream = be.compute_stream();
+                let blk_u8 = blk_gpu_ptr as *const u8;
 
-            if block_idx == depth_double && b > 1 {
-                // Pack `txt_buf` `[B, S_txt, D]` and `img_buf` `[B, S_img, D]` into `joint_x` `[B, S_tot, D]`
-                dk_copy_2d_strided_bf16(
-                    txt_buf,
-                    (s_txt * d) as i64,
-                    d as i64,
-                    joint_x_ptr,
-                    (s_tot * d) as i64,
-                    d as i64,
-                    b as i32,
-                    s_txt as i32,
-                    d as i32,
-                    b_stream,
-                );
-                dk_copy_2d_strided_bf16(
-                    img_buf,
-                    (s_img * d) as i64,
-                    d as i64,
-                    (joint_x_ptr as *mut u8).add(s_txt * d * 2) as *mut c_void,
-                    (s_tot * d) as i64,
-                    d as i64,
-                    b as i32,
-                    s_img as i32,
-                    d as i32,
-                    b_stream,
-                );
-            }
-
-            match (&blocks_ref[block_idx], &block_hooks_ref[block_idx]) {
-                (FluxBlockSpec::Double(db), BlockHookIds::Double(dh)) => {
-                    if let Some(im_spec) = &db.img_mod {
-                        exec_linear(
-                            be,
-                            im_spec,
-                            blk_gpu_ptr,
-                            silu_vec_ptr,
-                            b,
-                            DType::BF16,
-                            InputAct::None,
-                            std::ptr::null(),
-                            1e-6,
-                            EpilogueMode::None,
-                            std::ptr::null_mut(),
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            mod_img_ptr as *mut c_void,
-                            &lscratch,
-                        )?;
-                        if let (Some(rt), Some(hid)) = (hook_rt_ref, dh.img_mod) {
-                            rt.exec_site_idx_bf16(
-                                hid,
-                                silu_vec_ptr,
-                                mod_img_ptr as *mut c_void,
-                                hook_mid_ptr,
-                                b,
-                                1,
-                                std::ptr::null(),
-                                false,
-                            )?;
-                        }
-                    }
-                    if let Some(tm_spec) = &db.txt_mod {
-                        exec_linear(
-                            be,
-                            tm_spec,
-                            blk_gpu_ptr,
-                            silu_vec_ptr,
-                            b,
-                            DType::BF16,
-                            InputAct::None,
-                            std::ptr::null(),
-                            1e-6,
-                            EpilogueMode::None,
-                            std::ptr::null_mut(),
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            mod_txt_ptr as *mut c_void,
-                            &lscratch,
-                        )?;
-                        if let (Some(rt), Some(hid)) = (hook_rt_ref, dh.txt_mod) {
-                            rt.exec_site_idx_bf16(
-                                hid,
-                                silu_vec_ptr,
-                                mod_txt_ptr as *mut c_void,
-                                hook_mid_ptr,
-                                b,
-                                1,
-                                std::ptr::null(),
-                                false,
-                            )?;
-                        }
-                    }
-
-                    // `mod` layout per batch item: `[shift1, scale1, gate1, shift2, scale2, gate2]`
-                    let (mod6_b_stride, img_mod_base, txt_mod_base) = if is_chroma {
-                        let di_off = (3 * depth_single + 6 * block_idx) * d * 2;
-                        let dt_off = (3 * depth_single + 6 * depth_double + 6 * block_idx) * d * 2;
-                        (
-                            (CHROMA_MOD_INDEX_LEN * d) as i64,
-                            chroma_mod_ptr.add(di_off) as *const u8,
-                            chroma_mod_ptr.add(dt_off) as *const u8,
-                        )
-                    } else {
-                        (
-                            (6 * d) as i64,
-                            mod_img_ptr as *const u8,
-                            mod_txt_ptr as *const u8,
-                        )
-                    };
-                    let img_sh1 = img_mod_base as *const c_void;
-                    let img_sc1 = img_mod_base.add(d * 2) as *const c_void;
-                    let img_gt1 = img_mod_base.add(2 * d * 2) as *const c_void;
-                    let img_sh2 = img_mod_base.add(3 * d * 2) as *const c_void;
-                    let img_sc2 = img_mod_base.add(4 * d * 2) as *const c_void;
-                    let img_gt2 = img_mod_base.add(5 * d * 2) as *const c_void;
-
-                    let txt_sh1 = txt_mod_base as *const c_void;
-                    let txt_sc1 = txt_mod_base.add(d * 2) as *const c_void;
-                    let txt_gt1 = txt_mod_base.add(2 * d * 2) as *const c_void;
-                    let txt_sh2 = txt_mod_base.add(3 * d * 2) as *const c_void;
-                    let txt_sc2 = txt_mod_base.add(4 * d * 2) as *const c_void;
-                    let txt_gt2 = txt_mod_base.add(5 * d * 2) as *const c_void;
-
-                    // 1a. Image QKV -> scatter directly into `joint_{q,k,v}[:, s_txt..s_tot]`.
-                    dk_layernorm_adaln_bf16(
-                        img_buf,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        img_sh1,
-                        mod6_b_stride,
-                        0,
-                        img_sc1,
-                        mod6_b_stride,
-                        0,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        1,
-                        norm_buf_ptr,
-                        b as i32,
-                        s_img as i32,
-                        d as i32,
-                        FLUX_LN_EPS,
-                        b_stream,
-                    );
-                    let txt_qkv_ptr = lin1_out_ptr;
-                    let img_qkv_ptr = lin1_out_ptr.add(b * s_txt * 3 * d * 2);
-                    exec_linear(
-                        be,
-                        &db.img_qkv,
-                        blk_gpu_ptr,
-                        norm_buf_ptr,
-                        b * s_img,
-                        DType::BF16,
-                        InputAct::None,
-                        std::ptr::null(),
-                        1e-6,
-                        EpilogueMode::None,
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        img_qkv_ptr as *mut c_void,
-                        &lscratch,
-                    )?;
-                    if let Some(rt) = hook_rt_ref {
-                        rt.exec_site_idx_bf16(
-                            dh.img_qkv,
-                            norm_buf_ptr,
-                            img_qkv_ptr as *mut c_void,
-                            hook_mid_ptr,
-                            b,
-                            s_img,
-                            std::ptr::null(),
-                            false,
-                        )?;
-                    }
-
-                    // 1b. Text QKV + single 4-warp fused dual-stream QK-RMSNorm + 2x2 RoPE + V joint pack!
-                    dk_layernorm_adaln_bf16(
+                if block_idx == depth_double && b > 1 {
+                    // Pack `txt_buf` `[B, S_txt, D]` and `img_buf` `[B, S_img, D]` into `joint_x` `[B, S_tot, D]`
+                    dk_copy_2d_strided_bf16(
                         txt_buf,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        txt_sh1,
-                        mod6_b_stride,
-                        0,
-                        txt_sc1,
-                        mod6_b_stride,
-                        0,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        1,
-                        norm_buf_ptr,
+                        (s_txt * d) as i64,
+                        d as i64,
+                        joint_x_ptr,
+                        (s_tot * d) as i64,
+                        d as i64,
                         b as i32,
                         s_txt as i32,
                         d as i32,
-                        FLUX_LN_EPS,
                         b_stream,
                     );
-                    exec_linear(
-                        be,
-                        &db.txt_qkv,
-                        blk_gpu_ptr,
-                        norm_buf_ptr,
-                        b * s_txt,
-                        DType::BF16,
-                        InputAct::None,
-                        std::ptr::null(),
-                        1e-6,
-                        EpilogueMode::None,
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        txt_qkv_ptr as *mut c_void,
-                        &lscratch,
-                    )?;
-                    if let Some(rt) = hook_rt_ref {
-                        rt.exec_site_idx_bf16(
-                            dh.txt_qkv,
-                            norm_buf_ptr,
-                            txt_qkv_ptr as *mut c_void,
-                            hook_mid_ptr,
-                            b,
-                            s_txt,
-                            std::ptr::null(),
-                            false,
-                        )?;
-                    }
-                    let qkv_s_stride = (3 * d) as i64;
-                    let img_qkv_b_stride = (s_img * 3 * d) as i64;
-                    let txt_qkv_b_stride = (s_txt * 3 * d) as i64;
-                    let joint_b_stride = (s_tot * d) as i64;
-                    let img_joint_byte_off = s_txt * d * 2;
-                    dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16(
-                        txt_qkv_ptr as *const c_void,
-                        txt_qkv_b_stride,
-                        qkv_s_stride,
-                        blk_u8.add(db.txt_q_norm_off) as *const c_void,
-                        blk_u8.add(db.txt_k_norm_off) as *const c_void,
-                        pe_txt_ptr,
-                        img_qkv_ptr as *const c_void,
-                        img_qkv_b_stride,
-                        qkv_s_stride,
-                        blk_u8.add(db.img_q_norm_off) as *const c_void,
-                        blk_u8.add(db.img_k_norm_off) as *const c_void,
-                        pe_img_ptr,
-                        1,
-                        rot_pairs as i32,
-                        joint_q_ptr as *mut c_void,
-                        joint_k_ptr as *mut c_void,
-                        joint_v_ptr as *mut c_void,
-                        joint_b_stride,
+                    dk_copy_2d_strided_bf16(
+                        img_buf,
+                        (s_img * d) as i64,
+                        d as i64,
+                        (joint_x_ptr as *mut u8).add(s_txt * d * 2) as *mut c_void,
+                        (s_tot * d) as i64,
+                        d as i64,
                         b as i32,
-                        s_txt as i32,
                         s_img as i32,
-                        num_heads as i32,
-                        head_dim as i32,
-                        FLUX_QK_RMS_EPS,
+                        d as i32,
                         b_stream,
                     );
+                }
 
-                    // 1c. Joint CuTe FlashAttention-2 (or FP8 QK^T + PV-Skip Sparse Attention) `[B, S_txt + S_img, H, head_dim]`.
-                    let mut ran_pv = false;
-                    if let Some(eps) = pv_skip_eps {
-                        ran_pv = dk_fp8_pvskip_attn_bf16(
-                            joint_q_ptr as *const c_void,
-                            (s_tot * d) as i64,
-                            d as i64,
-                            head_dim as i64,
-                            joint_k_ptr as *const c_void,
-                            (s_tot * d) as i64,
-                            d as i64,
-                            head_dim as i64,
-                            joint_v_ptr as *const c_void,
-                            (s_tot * d) as i64,
-                            d as i64,
-                            head_dim as i64,
-                            cat_buf_ptr as *mut c_void,
-                            (s_tot * d) as i64,
-                            d as i64,
-                            head_dim as i64,
-                            norm_buf_ptr,
-                            (b * s_tot + 128 * b) * d * 2 + b * s_tot * (d / 8) + b * d * 16 + 65536,
-                            b as i32,
-                            s_tot as i32,
-                            s_tot as i32,
-                            num_heads as i32,
-                            num_heads as i32,
-                            head_dim as i32,
+                match (&blocks_ref[block_idx], &block_hooks_ref[block_idx]) {
+                    (FluxBlockSpec::Double(db), BlockHookIds::Double(dh)) => {
+                        if let Some(im_spec) = &db.img_mod {
+                            exec_linear(
+                                be,
+                                im_spec,
+                                blk_gpu_ptr,
+                                silu_vec_ptr,
+                                b,
+                                DType::BF16,
+                                InputAct::None,
+                                std::ptr::null(),
+                                1e-6,
+                                EpilogueMode::None,
+                                std::ptr::null_mut(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                mod_img_ptr as *mut c_void,
+                                &lscratch,
+                            )?;
+                            if let (Some(rt), Some(hid)) = (hook_rt_ref, dh.img_mod) {
+                                rt.exec_site_idx_bf16(
+                                    hid,
+                                    silu_vec_ptr,
+                                    mod_img_ptr as *mut c_void,
+                                    hook_mid_ptr,
+                                    b,
+                                    1,
+                                    std::ptr::null(),
+                                    false,
+                                )?;
+                            }
+                        }
+                        if let Some(tm_spec) = &db.txt_mod {
+                            exec_linear(
+                                be,
+                                tm_spec,
+                                blk_gpu_ptr,
+                                silu_vec_ptr,
+                                b,
+                                DType::BF16,
+                                InputAct::None,
+                                std::ptr::null(),
+                                1e-6,
+                                EpilogueMode::None,
+                                std::ptr::null_mut(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                mod_txt_ptr as *mut c_void,
+                                &lscratch,
+                            )?;
+                            if let (Some(rt), Some(hid)) = (hook_rt_ref, dh.txt_mod) {
+                                rt.exec_site_idx_bf16(
+                                    hid,
+                                    silu_vec_ptr,
+                                    mod_txt_ptr as *mut c_void,
+                                    hook_mid_ptr,
+                                    b,
+                                    1,
+                                    std::ptr::null(),
+                                    false,
+                                )?;
+                            }
+                        }
+
+                        // `mod` layout per batch item: `[shift1, scale1, gate1, shift2, scale2, gate2]`
+                        let (mod6_b_stride, img_mod_base, txt_mod_base) = if is_chroma {
+                            let di_off = (3 * depth_single + 6 * block_idx) * d * 2;
+                            let dt_off =
+                                (3 * depth_single + 6 * depth_double + 6 * block_idx) * d * 2;
+                            (
+                                (CHROMA_MOD_INDEX_LEN * d) as i64,
+                                chroma_mod_ptr.add(di_off) as *const u8,
+                                chroma_mod_ptr.add(dt_off) as *const u8,
+                            )
+                        } else {
+                            (
+                                (6 * d) as i64,
+                                mod_img_ptr as *const u8,
+                                mod_txt_ptr as *const u8,
+                            )
+                        };
+                        let img_sh1 = img_mod_base as *const c_void;
+                        let img_sc1 = img_mod_base.add(d * 2) as *const c_void;
+                        let img_gt1 = img_mod_base.add(2 * d * 2) as *const c_void;
+                        let img_sh2 = img_mod_base.add(3 * d * 2) as *const c_void;
+                        let img_sc2 = img_mod_base.add(4 * d * 2) as *const c_void;
+                        let img_gt2 = img_mod_base.add(5 * d * 2) as *const c_void;
+
+                        let txt_sh1 = txt_mod_base as *const c_void;
+                        let txt_sc1 = txt_mod_base.add(d * 2) as *const c_void;
+                        let txt_gt1 = txt_mod_base.add(2 * d * 2) as *const c_void;
+                        let txt_sh2 = txt_mod_base.add(3 * d * 2) as *const c_void;
+                        let txt_sc2 = txt_mod_base.add(4 * d * 2) as *const c_void;
+                        let txt_gt2 = txt_mod_base.add(5 * d * 2) as *const c_void;
+
+                        // 1a. Image QKV -> scatter directly into `joint_{q,k,v}[:, s_txt..s_tot]`.
+                        dk_layernorm_adaln_bf16(
+                            img_buf,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            img_sh1,
+                            mod6_b_stride,
                             0,
-                            eps,
-                            pv_skip_cnt_ptr,
-                            pv_tot_cnt_ptr,
+                            img_sc1,
+                            mod6_b_stride,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            1,
+                            norm_buf_ptr,
+                            b as i32,
+                            s_img as i32,
+                            d as i32,
+                            FLUX_LN_EPS,
                             b_stream,
                         );
-                    }
-                    if !ran_pv {
-                        let _sink_hint =
-                            dinkster_kernels::AttentionSinkHintGuard::new(s_txt as u32);
-                        dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware(
-                            joint_q_ptr as *const c_void,
-                            s_tot * d,
-                            d,
-                            joint_k_ptr as *const c_void,
-                            s_tot * d,
-                            d,
-                            joint_v_ptr as *const c_void,
-                            s_tot * d,
-                            d,
-                            cat_buf_ptr as *mut c_void,
-                            b,
-                            s_tot,
-                            s_tot,
-                            num_heads,
-                            num_heads,
-                            head_dim,
-                            false,
-                            b_stream,
+                        let txt_qkv_ptr = lin1_out_ptr;
+                        let img_qkv_ptr = lin1_out_ptr.add(b * s_txt * 3 * d * 2);
+                        exec_linear(
+                            be,
+                            &db.img_qkv,
+                            blk_gpu_ptr,
+                            norm_buf_ptr,
+                            b * s_img,
+                            DType::BF16,
+                            InputAct::None,
+                            std::ptr::null(),
+                            1e-6,
+                            EpilogueMode::None,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            img_qkv_ptr as *mut c_void,
+                            &lscratch,
                         )?;
-                    }
+                        if let Some(rt) = hook_rt_ref {
+                            rt.exec_site_idx_bf16(
+                                dh.img_qkv,
+                                norm_buf_ptr,
+                                img_qkv_ptr as *mut c_void,
+                                hook_mid_ptr,
+                                b,
+                                s_img,
+                                std::ptr::null(),
+                                false,
+                            )?;
+                        }
 
-                    // 1d. Split `txt_attn` & `img_attn` (zero-copy pointers when `b == 1`) -> proj + gated residual
-                    let (txt_attn_src, img_attn_src) = if b == 1 {
-                        (
-                            cat_buf_ptr as *const c_void,
-                            cat_buf_ptr.add(img_joint_byte_off) as *const c_void,
-                        )
-                    } else {
-                        dk_copy_2d_strided_bf16(
-                            cat_buf_ptr as *const c_void,
-                            joint_b_stride,
-                            d as i64,
-                            joint_q_ptr as *mut c_void,
-                            (s_txt * d) as i64,
-                            d as i64,
+                        // 1b. Text QKV + single 4-warp fused dual-stream QK-RMSNorm + 2x2 RoPE + V joint pack!
+                        dk_layernorm_adaln_bf16(
+                            txt_buf,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            txt_sh1,
+                            mod6_b_stride,
+                            0,
+                            txt_sc1,
+                            mod6_b_stride,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            1,
+                            norm_buf_ptr,
                             b as i32,
                             s_txt as i32,
                             d as i32,
+                            FLUX_LN_EPS,
                             b_stream,
                         );
-                        dk_copy_2d_strided_bf16(
-                            cat_buf_ptr.add(img_joint_byte_off) as *const c_void,
-                            joint_b_stride,
-                            d as i64,
+                        exec_linear(
+                            be,
+                            &db.txt_qkv,
+                            blk_gpu_ptr,
+                            norm_buf_ptr,
+                            b * s_txt,
+                            DType::BF16,
+                            InputAct::None,
+                            std::ptr::null(),
+                            1e-6,
+                            EpilogueMode::None,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            txt_qkv_ptr as *mut c_void,
+                            &lscratch,
+                        )?;
+                        if let Some(rt) = hook_rt_ref {
+                            rt.exec_site_idx_bf16(
+                                dh.txt_qkv,
+                                norm_buf_ptr,
+                                txt_qkv_ptr as *mut c_void,
+                                hook_mid_ptr,
+                                b,
+                                s_txt,
+                                std::ptr::null(),
+                                false,
+                            )?;
+                        }
+                        let qkv_s_stride = (3 * d) as i64;
+                        let img_qkv_b_stride = (s_img * 3 * d) as i64;
+                        let txt_qkv_b_stride = (s_txt * 3 * d) as i64;
+                        let joint_b_stride = (s_tot * d) as i64;
+                        let img_joint_byte_off = s_txt * d * 2;
+                        dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16(
+                            txt_qkv_ptr as *const c_void,
+                            txt_qkv_b_stride,
+                            qkv_s_stride,
+                            blk_u8.add(db.txt_q_norm_off) as *const c_void,
+                            blk_u8.add(db.txt_k_norm_off) as *const c_void,
+                            pe_txt_ptr,
+                            img_qkv_ptr as *const c_void,
+                            img_qkv_b_stride,
+                            qkv_s_stride,
+                            blk_u8.add(db.img_q_norm_off) as *const c_void,
+                            blk_u8.add(db.img_k_norm_off) as *const c_void,
+                            pe_img_ptr,
+                            1,
+                            rot_pairs as i32,
+                            joint_q_ptr as *mut c_void,
                             joint_k_ptr as *mut c_void,
+                            joint_v_ptr as *mut c_void,
+                            joint_b_stride,
+                            b as i32,
+                            s_txt as i32,
+                            s_img as i32,
+                            num_heads as i32,
+                            head_dim as i32,
+                            FLUX_QK_RMS_EPS,
+                            b_stream,
+                        );
+
+                        // 1c. Joint CuTe FlashAttention-2 (or FP8 QK^T + PV-Skip Sparse Attention) `[B, S_txt + S_img, H, head_dim]`.
+                        let mut ran_pv = false;
+                        if let Some(eps) = pv_skip_eps {
+                            ran_pv = dk_fp8_pvskip_attn_bf16(
+                                joint_q_ptr as *const c_void,
+                                (s_tot * d) as i64,
+                                d as i64,
+                                head_dim as i64,
+                                joint_k_ptr as *const c_void,
+                                (s_tot * d) as i64,
+                                d as i64,
+                                head_dim as i64,
+                                joint_v_ptr as *const c_void,
+                                (s_tot * d) as i64,
+                                d as i64,
+                                head_dim as i64,
+                                cat_buf_ptr as *mut c_void,
+                                (s_tot * d) as i64,
+                                d as i64,
+                                head_dim as i64,
+                                norm_buf_ptr,
+                                (b * s_tot + 128 * b) * d * 2
+                                    + b * s_tot * (d / 8)
+                                    + b * d * 16
+                                    + 65536,
+                                b as i32,
+                                s_tot as i32,
+                                s_tot as i32,
+                                num_heads as i32,
+                                num_heads as i32,
+                                head_dim as i32,
+                                0,
+                                eps,
+                                pv_skip_cnt_ptr,
+                                pv_tot_cnt_ptr,
+                                b_stream,
+                            );
+                        }
+                        if !ran_pv {
+                            let _sink_hint =
+                                dinkster_kernels::AttentionSinkHintGuard::new(s_txt as u32);
+                            dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware(
+                                joint_q_ptr as *const c_void,
+                                s_tot * d,
+                                d,
+                                joint_k_ptr as *const c_void,
+                                s_tot * d,
+                                d,
+                                joint_v_ptr as *const c_void,
+                                s_tot * d,
+                                d,
+                                cat_buf_ptr as *mut c_void,
+                                b,
+                                s_tot,
+                                s_tot,
+                                num_heads,
+                                num_heads,
+                                head_dim,
+                                false,
+                                b_stream,
+                            )?;
+                        }
+
+                        // 1d. Split `txt_attn` & `img_attn` (zero-copy pointers when `b == 1`) -> proj + gated residual
+                        let (txt_attn_src, img_attn_src) = if b == 1 {
+                            (
+                                cat_buf_ptr as *const c_void,
+                                cat_buf_ptr.add(img_joint_byte_off) as *const c_void,
+                            )
+                        } else {
+                            dk_copy_2d_strided_bf16(
+                                cat_buf_ptr as *const c_void,
+                                joint_b_stride,
+                                d as i64,
+                                joint_q_ptr as *mut c_void,
+                                (s_txt * d) as i64,
+                                d as i64,
+                                b as i32,
+                                s_txt as i32,
+                                d as i32,
+                                b_stream,
+                            );
+                            dk_copy_2d_strided_bf16(
+                                cat_buf_ptr.add(img_joint_byte_off) as *const c_void,
+                                joint_b_stride,
+                                d as i64,
+                                joint_k_ptr as *mut c_void,
+                                (s_img * d) as i64,
+                                d as i64,
+                                b as i32,
+                                s_img as i32,
+                                d as i32,
+                                b_stream,
+                            );
+                            (joint_q_ptr as *const c_void, joint_k_ptr as *const c_void)
+                        };
+
+                        // Image & Text attention projections consume `cat_buf_ptr` FIRST, freeing `cat_buf_ptr` (`[max_rows, d + max_mlp_hidden]`)
+                        // to serve cleanly as `act_mid_buf` for both `img_mlp` and `txt_mlp`.
+                        exec_linear(
+                            be,
+                            &db.img_proj,
+                            blk_gpu_ptr,
+                            img_attn_src,
+                            b * s_img,
+                            DType::BF16,
+                            InputAct::None,
+                            std::ptr::null(),
+                            1e-6,
+                            EpilogueMode::None,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            proj_out_ptr,
+                            &lscratch,
+                        )?;
+                        if let Some(rt) = hook_rt_ref {
+                            rt.exec_site_idx_bf16(
+                                dh.img_proj,
+                                img_attn_src,
+                                proj_out_ptr,
+                                hook_mid_ptr,
+                                b,
+                                s_img,
+                                std::ptr::null(),
+                                false,
+                            )?;
+                        }
+                        dk_gated_residual_adaln_bf16(
+                            img_buf,
+                            proj_out_ptr,
                             (s_img * d) as i64,
                             d as i64,
+                            img_gt1,
+                            mod6_b_stride,
+                            0,
+                            std::ptr::null(),
+                            1,
                             b as i32,
                             s_img as i32,
                             d as i32,
                             b_stream,
                         );
-                        (joint_q_ptr as *const c_void, joint_k_ptr as *const c_void)
-                    };
 
-                    // Image & Text attention projections consume `cat_buf_ptr` FIRST, freeing `cat_buf_ptr` (`[max_rows, d + max_mlp_hidden]`)
-                    // to serve cleanly as `act_mid_buf` for both `img_mlp` and `txt_mlp`.
-                    exec_linear(
-                        be,
-                        &db.img_proj,
-                        blk_gpu_ptr,
-                        img_attn_src,
-                        b * s_img,
-                        DType::BF16,
-                        InputAct::None,
-                        std::ptr::null(),
-                        1e-6,
-                        EpilogueMode::None,
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        proj_out_ptr,
-                        &lscratch,
-                    )?;
-                    if let Some(rt) = hook_rt_ref {
-                        rt.exec_site_idx_bf16(
-                            dh.img_proj,
-                            img_attn_src,
-                            proj_out_ptr,
-                            hook_mid_ptr,
-                            b,
-                            s_img,
-                            std::ptr::null(),
-                            false,
-                        )?;
-                    }
-                    dk_gated_residual_adaln_bf16(
-                        img_buf,
-                        proj_out_ptr,
-                        (s_img * d) as i64,
-                        d as i64,
-                        img_gt1,
-                        mod6_b_stride,
-                        0,
-                        std::ptr::null(),
-                        1,
-                        b as i32,
-                        s_img as i32,
-                        d as i32,
-                        b_stream,
-                    );
-
-                    exec_linear(
-                        be,
-                        &db.txt_proj,
-                        blk_gpu_ptr,
-                        txt_attn_src,
-                        b * s_txt,
-                        DType::BF16,
-                        InputAct::None,
-                        std::ptr::null(),
-                        1e-6,
-                        EpilogueMode::None,
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        proj_out_ptr,
-                        &lscratch,
-                    )?;
-                    if let Some(rt) = hook_rt_ref {
-                        rt.exec_site_idx_bf16(
-                            dh.txt_proj,
-                            txt_attn_src,
-                            proj_out_ptr,
-                            hook_mid_ptr,
-                            b,
-                            s_txt,
-                            std::ptr::null(),
-                            false,
-                        )?;
-                    }
-                    dk_gated_residual_adaln_bf16(
-                        txt_buf,
-                        proj_out_ptr,
-                        (s_txt * d) as i64,
-                        d as i64,
-                        txt_gt1,
-                        mod6_b_stride,
-                        0,
-                        std::ptr::null(),
-                        1,
-                        b as i32,
-                        s_txt as i32,
-                        d as i32,
-                        b_stream,
-                    );
-
-                    // Image MLP
-                    dk_layernorm_adaln_bf16(
-                        img_buf,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        img_sh2,
-                        mod6_b_stride,
-                        0,
-                        img_sc2,
-                        mod6_b_stride,
-                        0,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        1,
-                        norm_buf_ptr,
-                        b as i32,
-                        s_img as i32,
-                        d as i32,
-                        FLUX_LN_EPS,
-                        b_stream,
-                    );
-                    Self::exec_flux_mlp(
-                        be,
-                        &db.img_mlp,
-                        blk_gpu_ptr,
-                        norm_buf_ptr,
-                        lin1_out_ptr as *mut c_void,
-                        cat_buf_ptr as *mut c_void,
-                        proj_out_ptr,
-                        b,
-                        s_img,
-                        &lscratch,
-                        hook_rt_ref,
-                        (dh.img_mlp_0, dh.img_mlp_2),
-                        hook_mid_ptr,
-                    )?;
-                    dk_gated_residual_adaln_bf16(
-                        img_buf,
-                        proj_out_ptr,
-                        (s_img * d) as i64,
-                        d as i64,
-                        img_gt2,
-                        mod6_b_stride,
-                        0,
-                        std::ptr::null(),
-                        1,
-                        b as i32,
-                        s_img as i32,
-                        d as i32,
-                        b_stream,
-                    );
-
-                    // Text MLP
-                    dk_layernorm_adaln_bf16(
-                        txt_buf,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        txt_sh2,
-                        mod6_b_stride,
-                        0,
-                        txt_sc2,
-                        mod6_b_stride,
-                        0,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        1,
-                        norm_buf_ptr,
-                        b as i32,
-                        s_txt as i32,
-                        d as i32,
-                        FLUX_LN_EPS,
-                        b_stream,
-                    );
-                    Self::exec_flux_mlp(
-                        be,
-                        &db.txt_mlp,
-                        blk_gpu_ptr,
-                        norm_buf_ptr,
-                        lin1_out_ptr as *mut c_void,
-                        cat_buf_ptr as *mut c_void,
-                        proj_out_ptr,
-                        b,
-                        s_txt,
-                        &lscratch,
-                        hook_rt_ref,
-                        (dh.txt_mlp_0, dh.txt_mlp_2),
-                        hook_mid_ptr,
-                    )?;
-                    dk_gated_residual_adaln_bf16(
-                        txt_buf,
-                        proj_out_ptr,
-                        (s_txt * d) as i64,
-                        d as i64,
-                        txt_gt2,
-                        mod6_b_stride,
-                        0,
-                        std::ptr::null(),
-                        1,
-                        b as i32,
-                        s_txt as i32,
-                        d as i32,
-                        b_stream,
-                    );
-                    if let Some(Some((res_addr, scale))) = ctrl_double_ref.get(block_idx) {
-                        if *res_addr != 0 && scale.abs() > 1e-12 {
-                            dk_scaled_add_bf16(
-                                img_buf,
-                                (*res_addr) as *const c_void,
-                                *scale,
-                                (b * s_img * d) as i64,
-                                b_stream,
-                            );
-                        }
-                    }
-                    if let Some(ops) = mod_double_ref.get(block_idx) {
-                        for op in ops {
-                            if op.src_bf16_addr != 0 && !op.table_ptr.is_null() {
-                                (&*op.table_ptr).accumulate_into_bf16(
-                                    op.src_bf16_addr as *const c_void,
-                                    s_img * d,
-                                    img_buf,
-                                    s_img * d,
-                                    0,
-                                    op.block_idx,
-                                    b,
-                                    op.src_b,
-                                    1,
-                                    h_len,
-                                    w_len,
-                                    d,
-                                    true,
-                                );
-                            }
-                        }
-                    }
-                    Ok(())
-                }
-                (FluxBlockSpec::Single(sb), BlockHookIds::Single(sh)) => {
-                    if let Some(sm_spec) = &sb.modulation {
                         exec_linear(
                             be,
-                            sm_spec,
+                            &db.txt_proj,
                             blk_gpu_ptr,
-                            silu_vec_ptr,
-                            b,
+                            txt_attn_src,
+                            b * s_txt,
                             DType::BF16,
                             InputAct::None,
                             std::ptr::null(),
@@ -3198,334 +3262,527 @@ impl FluxEngine {
                             std::ptr::null_mut(),
                             std::ptr::null(),
                             std::ptr::null(),
-                            mod_single_ptr as *mut c_void,
+                            proj_out_ptr,
                             &lscratch,
                         )?;
-                        if let (Some(rt), Some(hid)) = (hook_rt_ref, sh.modulation) {
+                        if let Some(rt) = hook_rt_ref {
                             rt.exec_site_idx_bf16(
-                                hid,
-                                silu_vec_ptr,
-                                mod_single_ptr as *mut c_void,
+                                dh.txt_proj,
+                                txt_attn_src,
+                                proj_out_ptr,
                                 hook_mid_ptr,
                                 b,
-                                1,
+                                s_txt,
                                 std::ptr::null(),
                                 false,
                             )?;
                         }
-                    }
-                    let single_idx = block_idx - depth_double;
-                    let (mod3_b_stride, s_mod_base) = if is_chroma {
-                        (
-                            (CHROMA_MOD_INDEX_LEN * d) as i64,
-                            chroma_mod_ptr.add(3 * single_idx * d * 2) as *const u8,
-                        )
-                    } else {
-                        ((3 * d) as i64, mod_single_ptr as *const u8)
-                    };
-                    let s_sh = s_mod_base as *const c_void;
-                    let s_sc = s_mod_base.add(d * 2) as *const c_void;
-                    let s_gt = s_mod_base.add(2 * d * 2) as *const c_void;
-
-                    dk_layernorm_adaln_bf16(
-                        joint_x_ptr,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        s_sh,
-                        mod3_b_stride,
-                        0,
-                        s_sc,
-                        mod3_b_stride,
-                        0,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        1,
-                        norm_buf_ptr,
-                        b as i32,
-                        s_tot as i32,
-                        d as i32,
-                        FLUX_LN_EPS,
-                        b_stream,
-                    );
-
-                    // `linear1` -> `[B, S_tot, 3*d + mlp_in_dim]`
-                    exec_linear(
-                        be,
-                        &sb.linear1,
-                        blk_gpu_ptr,
-                        norm_buf_ptr,
-                        b * s_tot,
-                        DType::BF16,
-                        InputAct::None,
-                        std::ptr::null(),
-                        1e-6,
-                        EpilogueMode::None,
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        lin1_out_ptr as *mut c_void,
-                        &lscratch,
-                    )?;
-                    if let Some(rt) = hook_rt_ref {
-                        rt.exec_site_idx_bf16(
-                            sh.linear1,
-                            norm_buf_ptr,
-                            lin1_out_ptr as *mut c_void,
-                            hook_mid_ptr,
-                            b,
-                            s_tot,
-                            std::ptr::null(),
-                            false,
-                        )?;
-                    }
-                    let l1_s_stride = sb.linear1.out_features;
-                    let l1_b_stride = s_tot * l1_s_stride;
-                    let cat_s_stride = d + sb.mlp_hidden_dim;
-                    let cat_b_stride = s_tot * cat_s_stride;
-
-                    // Fused 4-warp Q & K RMSNorm + 2x2 RoPE: `Q` in-place in `lin1_out`, `K` compact in `joint_k_ptr`.
-                    let inplace_ss_qk = (head_dim & 7) == 0 && (l1_s_stride & 7) == 0;
-                    let (ss_q_ptr, ss_k_ptr, ss_q_b_stride, ss_q_s_stride, ss_k_b_stride, ss_k_s_stride) = if inplace_ss_qk {
-                        dk_fused_qk_rms_rope_2x2_inplace_bf16(
-                            lin1_out_ptr as *mut c_void,
-                            l1_b_stride as i64,
-                            l1_s_stride as i64,
-                            d as i32,
-                            joint_k_ptr as *mut c_void,
-                            blk_u8.add(sb.q_norm_off) as *const c_void,
-                            blk_u8.add(sb.k_norm_off) as *const c_void,
-                            pe_txt_ptr,
-                            1,
-                            rot_pairs as i32,
-                            b as i32,
-                            s_tot as i32,
-                            num_heads as i32,
-                            num_heads as i32,
-                            head_dim as i32,
-                            FLUX_QK_RMS_EPS,
-                            b_stream,
-                        );
-                        (
-                            lin1_out_ptr as *const c_void,
-                            joint_k_ptr as *const c_void,
-                            l1_b_stride,
-                            l1_s_stride,
-                            s_tot * d,
-                            d,
-                        )
-                    } else {
-                        dk_rms_rope_2x2_strided_bf16(
-                            lin1_out_ptr as *const c_void,
-                            l1_b_stride as i64,
-                            l1_s_stride as i64,
-                            blk_u8.add(sb.q_norm_off) as *const c_void,
-                            pe_txt_ptr,
-                            1,
-                            rot_pairs as i32,
-                            joint_q_ptr as *mut c_void,
-                            (s_tot * d) as i64,
-                            d as i64,
-                            b as i32,
-                            s_tot as i32,
-                            num_heads as i32,
-                            head_dim as i32,
-                            1,
-                            FLUX_QK_RMS_EPS,
-                            b_stream,
-                        );
-                        dk_rms_rope_2x2_strided_bf16(
-                            lin1_out_ptr.add(d * 2) as *const c_void,
-                            l1_b_stride as i64,
-                            l1_s_stride as i64,
-                            blk_u8.add(sb.k_norm_off) as *const c_void,
-                            pe_txt_ptr,
-                            1,
-                            rot_pairs as i32,
-                            joint_k_ptr as *mut c_void,
-                            (s_tot * d) as i64,
-                            d as i64,
-                            b as i32,
-                            s_tot as i32,
-                            num_heads as i32,
-                            head_dim as i32,
-                            1,
-                            FLUX_QK_RMS_EPS,
-                            b_stream,
-                        );
-                        (
-                            joint_q_ptr as *const c_void,
-                            joint_k_ptr as *const c_void,
-                            s_tot * d,
-                            d,
-                            s_tot * d,
-                            d,
-                        )
-                    };
-
-                    // CuTe FA2 reads `Q`, `V` strided from `lin1_out`, `K` compact from `joint_k`, AND writes `attn`
-                    // strided directly into `cat_buf[:, :, 0..d]` (ZERO `torch.split` AND ZERO `torch.cat`)
-                    let mut ran_pv = false;
-                    if let Some(eps) = pv_skip_eps {
-                        ran_pv = dk_fp8_pvskip_attn_bf16(
-                            ss_q_ptr,
-                            ss_q_b_stride as i64,
-                            ss_q_s_stride as i64,
-                            head_dim as i64,
-                            ss_k_ptr,
-                            ss_k_b_stride as i64,
-                            ss_k_s_stride as i64,
-                            head_dim as i64,
-                            lin1_out_ptr.add(2 * d * 2) as *const c_void,
-                            l1_b_stride as i64,
-                            l1_s_stride as i64,
-                            head_dim as i64,
-                            cat_buf_ptr as *mut c_void,
-                            cat_b_stride as i64,
-                            cat_s_stride as i64,
-                            head_dim as i64,
-                            norm_buf_ptr,
-                            (b * s_tot + 128 * b) * d * 2 + b * s_tot * (d / 8) + b * d * 16 + 65536,
-                            b as i32,
-                            s_tot as i32,
-                            s_tot as i32,
-                            num_heads as i32,
-                            num_heads as i32,
-                            head_dim as i32,
-                            0,
-                            eps,
-                            pv_skip_cnt_ptr,
-                            pv_tot_cnt_ptr,
-                            b_stream,
-                        );
-                    }
-                    if !ran_pv {
-                        let _sink_hint =
-                            dinkster_kernels::AttentionSinkHintGuard::new(s_txt as u32);
-                        dinkster_nn::runtime_ext::flash_attn_bf16_strided_out_pag_aware(
-                            ss_q_ptr,
-                            ss_q_b_stride,
-                            ss_q_s_stride,
-                            ss_k_ptr,
-                            ss_k_b_stride,
-                            ss_k_s_stride,
-                            lin1_out_ptr.add(2 * d * 2) as *const c_void,
-                            l1_b_stride,
-                            l1_s_stride,
-                            cat_buf_ptr as *mut c_void,
-                            cat_b_stride,
-                            cat_s_stride,
-                            b,
-                            s_tot,
-                            s_tot,
-                            num_heads,
-                            num_heads,
-                            head_dim,
-                            false,
-                            b_stream,
-                        )?;
-                    }
-
-                    // Strided MLP activation reads `lin1_out + 3*d` and writes directly into `cat_buf[:, :, d..d+mlp_hidden]`.
-                    dk_flux_mlp_act_strided_bf16(
-                        lin1_out_ptr.add(3 * d * 2) as *const c_void,
-                        l1_s_stride as i64,
-                        cat_buf_ptr.add(d * 2) as *mut c_void,
-                        cat_s_stride as i64,
-                        (b * s_tot) as i64,
-                        sb.mlp_hidden_dim as i32,
-                        sb.act_type,
-                        b_stream,
-                    );
-
-                    exec_linear(
-                        be,
-                        &sb.linear2,
-                        blk_gpu_ptr,
-                        cat_buf_ptr as *const c_void,
-                        b * s_tot,
-                        DType::BF16,
-                        InputAct::None,
-                        std::ptr::null(),
-                        1e-6,
-                        EpilogueMode::None,
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        proj_out_ptr,
-                        &lscratch,
-                    )?;
-                    if let Some(rt) = hook_rt_ref {
-                        rt.exec_site_idx_bf16(
-                            sh.linear2,
-                            cat_buf_ptr as *const c_void,
+                        dk_gated_residual_adaln_bf16(
+                            txt_buf,
                             proj_out_ptr,
-                            hook_mid_ptr,
-                            b,
-                            s_tot,
+                            (s_txt * d) as i64,
+                            d as i64,
+                            txt_gt1,
+                            mod6_b_stride,
+                            0,
                             std::ptr::null(),
-                            false,
+                            1,
+                            b as i32,
+                            s_txt as i32,
+                            d as i32,
+                            b_stream,
+                        );
+
+                        // Image MLP
+                        dk_layernorm_adaln_bf16(
+                            img_buf,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            img_sh2,
+                            mod6_b_stride,
+                            0,
+                            img_sc2,
+                            mod6_b_stride,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            1,
+                            norm_buf_ptr,
+                            b as i32,
+                            s_img as i32,
+                            d as i32,
+                            FLUX_LN_EPS,
+                            b_stream,
+                        );
+                        Self::exec_flux_mlp(
+                            be,
+                            &db.img_mlp,
+                            blk_gpu_ptr,
+                            norm_buf_ptr,
+                            lin1_out_ptr as *mut c_void,
+                            cat_buf_ptr as *mut c_void,
+                            proj_out_ptr,
+                            b,
+                            s_img,
+                            &lscratch,
+                            hook_rt_ref,
+                            (dh.img_mlp_0, dh.img_mlp_2),
+                            hook_mid_ptr,
                         )?;
-                    }
-                    dk_gated_residual_adaln_bf16(
-                        joint_x_ptr,
-                        proj_out_ptr,
-                        (s_tot * d) as i64,
-                        d as i64,
-                        s_gt,
-                        mod3_b_stride,
-                        0,
-                        std::ptr::null(),
-                        1,
-                        b as i32,
-                        s_tot as i32,
-                        d as i32,
-                        b_stream,
-                    );
-                    if let Some(Some((res_addr, scale))) = ctrl_single_ref.get(single_idx) {
-                        if *res_addr != 0 && scale.abs() > 1e-12 {
-                            for bi in 0..b {
-                                let dst_p = (joint_x_ptr as *mut u8)
-                                    .add((bi * s_tot + s_txt) * d * 2)
-                                    as *mut c_void;
-                                let src_p = ((*res_addr) as *const u8)
-                                    .add(bi * s_img * d * 2)
-                                    as *const c_void;
+                        dk_gated_residual_adaln_bf16(
+                            img_buf,
+                            proj_out_ptr,
+                            (s_img * d) as i64,
+                            d as i64,
+                            img_gt2,
+                            mod6_b_stride,
+                            0,
+                            std::ptr::null(),
+                            1,
+                            b as i32,
+                            s_img as i32,
+                            d as i32,
+                            b_stream,
+                        );
+
+                        // Text MLP
+                        dk_layernorm_adaln_bf16(
+                            txt_buf,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            txt_sh2,
+                            mod6_b_stride,
+                            0,
+                            txt_sc2,
+                            mod6_b_stride,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            1,
+                            norm_buf_ptr,
+                            b as i32,
+                            s_txt as i32,
+                            d as i32,
+                            FLUX_LN_EPS,
+                            b_stream,
+                        );
+                        Self::exec_flux_mlp(
+                            be,
+                            &db.txt_mlp,
+                            blk_gpu_ptr,
+                            norm_buf_ptr,
+                            lin1_out_ptr as *mut c_void,
+                            cat_buf_ptr as *mut c_void,
+                            proj_out_ptr,
+                            b,
+                            s_txt,
+                            &lscratch,
+                            hook_rt_ref,
+                            (dh.txt_mlp_0, dh.txt_mlp_2),
+                            hook_mid_ptr,
+                        )?;
+                        dk_gated_residual_adaln_bf16(
+                            txt_buf,
+                            proj_out_ptr,
+                            (s_txt * d) as i64,
+                            d as i64,
+                            txt_gt2,
+                            mod6_b_stride,
+                            0,
+                            std::ptr::null(),
+                            1,
+                            b as i32,
+                            s_txt as i32,
+                            d as i32,
+                            b_stream,
+                        );
+                        if let Some(Some((res_addr, scale))) = ctrl_double_ref.get(block_idx) {
+                            if *res_addr != 0 && scale.abs() > 1e-12 {
                                 dk_scaled_add_bf16(
-                                    dst_p,
-                                    src_p,
+                                    img_buf,
+                                    (*res_addr) as *const c_void,
                                     *scale,
-                                    (s_img * d) as i64,
+                                    (b * s_img * d) as i64,
                                     b_stream,
                                 );
                             }
                         }
-                    }
-                    if let Some(ops) = mod_single_ref.get(single_idx) {
-                        for op in ops {
-                            if op.src_bf16_addr != 0 && !op.table_ptr.is_null() {
-                                (&*op.table_ptr).accumulate_into_bf16(
-                                    op.src_bf16_addr as *const c_void,
-                                    s_img * d,
-                                    joint_x_ptr,
-                                    s_tot * d,
-                                    s_txt,
-                                    op.block_idx,
-                                    b,
-                                    op.src_b,
-                                    1,
-                                    h_len,
-                                    w_len,
-                                    d,
-                                    true,
-                                );
+                        if let Some(ops) = mod_double_ref.get(block_idx) {
+                            for op in ops {
+                                if op.src_bf16_addr != 0 && !op.table_ptr.is_null() {
+                                    (&*op.table_ptr).accumulate_into_bf16(
+                                        op.src_bf16_addr as *const c_void,
+                                        s_img * d,
+                                        img_buf,
+                                        s_img * d,
+                                        0,
+                                        op.block_idx,
+                                        b,
+                                        op.src_b,
+                                        1,
+                                        h_len,
+                                        w_len,
+                                        d,
+                                        true,
+                                    );
+                                }
                             }
                         }
+                        Ok(())
                     }
-                    Ok(())
+                    (FluxBlockSpec::Single(sb), BlockHookIds::Single(sh)) => {
+                        if let Some(sm_spec) = &sb.modulation {
+                            exec_linear(
+                                be,
+                                sm_spec,
+                                blk_gpu_ptr,
+                                silu_vec_ptr,
+                                b,
+                                DType::BF16,
+                                InputAct::None,
+                                std::ptr::null(),
+                                1e-6,
+                                EpilogueMode::None,
+                                std::ptr::null_mut(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                mod_single_ptr as *mut c_void,
+                                &lscratch,
+                            )?;
+                            if let (Some(rt), Some(hid)) = (hook_rt_ref, sh.modulation) {
+                                rt.exec_site_idx_bf16(
+                                    hid,
+                                    silu_vec_ptr,
+                                    mod_single_ptr as *mut c_void,
+                                    hook_mid_ptr,
+                                    b,
+                                    1,
+                                    std::ptr::null(),
+                                    false,
+                                )?;
+                            }
+                        }
+                        let single_idx = block_idx - depth_double;
+                        let (mod3_b_stride, s_mod_base) = if is_chroma {
+                            (
+                                (CHROMA_MOD_INDEX_LEN * d) as i64,
+                                chroma_mod_ptr.add(3 * single_idx * d * 2) as *const u8,
+                            )
+                        } else {
+                            ((3 * d) as i64, mod_single_ptr as *const u8)
+                        };
+                        let s_sh = s_mod_base as *const c_void;
+                        let s_sc = s_mod_base.add(d * 2) as *const c_void;
+                        let s_gt = s_mod_base.add(2 * d * 2) as *const c_void;
+
+                        dk_layernorm_adaln_bf16(
+                            joint_x_ptr,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            s_sh,
+                            mod3_b_stride,
+                            0,
+                            s_sc,
+                            mod3_b_stride,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            1,
+                            norm_buf_ptr,
+                            b as i32,
+                            s_tot as i32,
+                            d as i32,
+                            FLUX_LN_EPS,
+                            b_stream,
+                        );
+
+                        // `linear1` -> `[B, S_tot, 3*d + mlp_in_dim]`
+                        exec_linear(
+                            be,
+                            &sb.linear1,
+                            blk_gpu_ptr,
+                            norm_buf_ptr,
+                            b * s_tot,
+                            DType::BF16,
+                            InputAct::None,
+                            std::ptr::null(),
+                            1e-6,
+                            EpilogueMode::None,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            lin1_out_ptr as *mut c_void,
+                            &lscratch,
+                        )?;
+                        if let Some(rt) = hook_rt_ref {
+                            rt.exec_site_idx_bf16(
+                                sh.linear1,
+                                norm_buf_ptr,
+                                lin1_out_ptr as *mut c_void,
+                                hook_mid_ptr,
+                                b,
+                                s_tot,
+                                std::ptr::null(),
+                                false,
+                            )?;
+                        }
+                        let l1_s_stride = sb.linear1.out_features;
+                        let l1_b_stride = s_tot * l1_s_stride;
+                        let cat_s_stride = d + sb.mlp_hidden_dim;
+                        let cat_b_stride = s_tot * cat_s_stride;
+
+                        // Fused 4-warp Q & K RMSNorm + 2x2 RoPE: `Q` in-place in `lin1_out`, `K` compact in `joint_k_ptr`.
+                        let inplace_ss_qk = (head_dim & 7) == 0 && (l1_s_stride & 7) == 0;
+                        let (
+                            ss_q_ptr,
+                            ss_k_ptr,
+                            ss_q_b_stride,
+                            ss_q_s_stride,
+                            ss_k_b_stride,
+                            ss_k_s_stride,
+                        ) = if inplace_ss_qk {
+                            dk_fused_qk_rms_rope_2x2_inplace_bf16(
+                                lin1_out_ptr as *mut c_void,
+                                l1_b_stride as i64,
+                                l1_s_stride as i64,
+                                d as i32,
+                                joint_k_ptr as *mut c_void,
+                                blk_u8.add(sb.q_norm_off) as *const c_void,
+                                blk_u8.add(sb.k_norm_off) as *const c_void,
+                                pe_txt_ptr,
+                                1,
+                                rot_pairs as i32,
+                                b as i32,
+                                s_tot as i32,
+                                num_heads as i32,
+                                num_heads as i32,
+                                head_dim as i32,
+                                FLUX_QK_RMS_EPS,
+                                b_stream,
+                            );
+                            (
+                                lin1_out_ptr as *const c_void,
+                                joint_k_ptr as *const c_void,
+                                l1_b_stride,
+                                l1_s_stride,
+                                s_tot * d,
+                                d,
+                            )
+                        } else {
+                            dk_rms_rope_2x2_strided_bf16(
+                                lin1_out_ptr as *const c_void,
+                                l1_b_stride as i64,
+                                l1_s_stride as i64,
+                                blk_u8.add(sb.q_norm_off) as *const c_void,
+                                pe_txt_ptr,
+                                1,
+                                rot_pairs as i32,
+                                joint_q_ptr as *mut c_void,
+                                (s_tot * d) as i64,
+                                d as i64,
+                                b as i32,
+                                s_tot as i32,
+                                num_heads as i32,
+                                head_dim as i32,
+                                1,
+                                FLUX_QK_RMS_EPS,
+                                b_stream,
+                            );
+                            dk_rms_rope_2x2_strided_bf16(
+                                lin1_out_ptr.add(d * 2) as *const c_void,
+                                l1_b_stride as i64,
+                                l1_s_stride as i64,
+                                blk_u8.add(sb.k_norm_off) as *const c_void,
+                                pe_txt_ptr,
+                                1,
+                                rot_pairs as i32,
+                                joint_k_ptr as *mut c_void,
+                                (s_tot * d) as i64,
+                                d as i64,
+                                b as i32,
+                                s_tot as i32,
+                                num_heads as i32,
+                                head_dim as i32,
+                                1,
+                                FLUX_QK_RMS_EPS,
+                                b_stream,
+                            );
+                            (
+                                joint_q_ptr as *const c_void,
+                                joint_k_ptr as *const c_void,
+                                s_tot * d,
+                                d,
+                                s_tot * d,
+                                d,
+                            )
+                        };
+
+                        // CuTe FA2 reads `Q`, `V` strided from `lin1_out`, `K` compact from `joint_k`, AND writes `attn`
+                        // strided directly into `cat_buf[:, :, 0..d]` (ZERO `torch.split` AND ZERO `torch.cat`)
+                        let mut ran_pv = false;
+                        if let Some(eps) = pv_skip_eps {
+                            ran_pv = dk_fp8_pvskip_attn_bf16(
+                                ss_q_ptr,
+                                ss_q_b_stride as i64,
+                                ss_q_s_stride as i64,
+                                head_dim as i64,
+                                ss_k_ptr,
+                                ss_k_b_stride as i64,
+                                ss_k_s_stride as i64,
+                                head_dim as i64,
+                                lin1_out_ptr.add(2 * d * 2) as *const c_void,
+                                l1_b_stride as i64,
+                                l1_s_stride as i64,
+                                head_dim as i64,
+                                cat_buf_ptr as *mut c_void,
+                                cat_b_stride as i64,
+                                cat_s_stride as i64,
+                                head_dim as i64,
+                                norm_buf_ptr,
+                                (b * s_tot + 128 * b) * d * 2
+                                    + b * s_tot * (d / 8)
+                                    + b * d * 16
+                                    + 65536,
+                                b as i32,
+                                s_tot as i32,
+                                s_tot as i32,
+                                num_heads as i32,
+                                num_heads as i32,
+                                head_dim as i32,
+                                0,
+                                eps,
+                                pv_skip_cnt_ptr,
+                                pv_tot_cnt_ptr,
+                                b_stream,
+                            );
+                        }
+                        if !ran_pv {
+                            let _sink_hint =
+                                dinkster_kernels::AttentionSinkHintGuard::new(s_txt as u32);
+                            dinkster_nn::runtime_ext::flash_attn_bf16_strided_out_pag_aware(
+                                ss_q_ptr,
+                                ss_q_b_stride,
+                                ss_q_s_stride,
+                                ss_k_ptr,
+                                ss_k_b_stride,
+                                ss_k_s_stride,
+                                lin1_out_ptr.add(2 * d * 2) as *const c_void,
+                                l1_b_stride,
+                                l1_s_stride,
+                                cat_buf_ptr as *mut c_void,
+                                cat_b_stride,
+                                cat_s_stride,
+                                b,
+                                s_tot,
+                                s_tot,
+                                num_heads,
+                                num_heads,
+                                head_dim,
+                                false,
+                                b_stream,
+                            )?;
+                        }
+
+                        // Strided MLP activation reads `lin1_out + 3*d` and writes directly into `cat_buf[:, :, d..d+mlp_hidden]`.
+                        dk_flux_mlp_act_strided_bf16(
+                            lin1_out_ptr.add(3 * d * 2) as *const c_void,
+                            l1_s_stride as i64,
+                            cat_buf_ptr.add(d * 2) as *mut c_void,
+                            cat_s_stride as i64,
+                            (b * s_tot) as i64,
+                            sb.mlp_hidden_dim as i32,
+                            sb.act_type,
+                            b_stream,
+                        );
+
+                        exec_linear(
+                            be,
+                            &sb.linear2,
+                            blk_gpu_ptr,
+                            cat_buf_ptr as *const c_void,
+                            b * s_tot,
+                            DType::BF16,
+                            InputAct::None,
+                            std::ptr::null(),
+                            1e-6,
+                            EpilogueMode::None,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            proj_out_ptr,
+                            &lscratch,
+                        )?;
+                        if let Some(rt) = hook_rt_ref {
+                            rt.exec_site_idx_bf16(
+                                sh.linear2,
+                                cat_buf_ptr as *const c_void,
+                                proj_out_ptr,
+                                hook_mid_ptr,
+                                b,
+                                s_tot,
+                                std::ptr::null(),
+                                false,
+                            )?;
+                        }
+                        dk_gated_residual_adaln_bf16(
+                            joint_x_ptr,
+                            proj_out_ptr,
+                            (s_tot * d) as i64,
+                            d as i64,
+                            s_gt,
+                            mod3_b_stride,
+                            0,
+                            std::ptr::null(),
+                            1,
+                            b as i32,
+                            s_tot as i32,
+                            d as i32,
+                            b_stream,
+                        );
+                        if let Some(Some((res_addr, scale))) = ctrl_single_ref.get(single_idx) {
+                            if *res_addr != 0 && scale.abs() > 1e-12 {
+                                for bi in 0..b {
+                                    let dst_p = (joint_x_ptr as *mut u8)
+                                        .add((bi * s_tot + s_txt) * d * 2)
+                                        as *mut c_void;
+                                    let src_p = ((*res_addr) as *const u8).add(bi * s_img * d * 2)
+                                        as *const c_void;
+                                    dk_scaled_add_bf16(
+                                        dst_p,
+                                        src_p,
+                                        *scale,
+                                        (s_img * d) as i64,
+                                        b_stream,
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(ops) = mod_single_ref.get(single_idx) {
+                            for op in ops {
+                                if op.src_bf16_addr != 0 && !op.table_ptr.is_null() {
+                                    (&*op.table_ptr).accumulate_into_bf16(
+                                        op.src_bf16_addr as *const c_void,
+                                        s_img * d,
+                                        joint_x_ptr,
+                                        s_tot * d,
+                                        s_txt,
+                                        op.block_idx,
+                                        b,
+                                        op.src_b,
+                                        1,
+                                        h_len,
+                                        w_len,
+                                        d,
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                    _ => unreachable!(),
                 }
-                _ => unreachable!(),
-            }
-        })?;
+            })?;
 
         if !has_ctrl {
             self.warmed_sigs.insert(sig);
@@ -4013,7 +4270,11 @@ impl FluxEngine {
         let off_joint_x = cur;
         cur += align(b * s_tot * d * 2);
         let off_txt_sep = cur;
-        cur += if b > 1 { align(b * s_txt_local * d * 2) } else { 0 };
+        cur += if b > 1 {
+            align(b * s_txt_local * d * 2)
+        } else {
+            0
+        };
         let off_img_sep = cur;
         cur += if b > 1 { align(b * s_img * d * 2) } else { 0 };
         let off_patch_in = cur;
@@ -4070,7 +4331,8 @@ impl FluxEngine {
             0
         };
         let off_norm_buf = cur;
-        let norm_buf_bytes = align((max_rows + 128 * b) * d * 2 + max_rows * (d / 8) + b * d * 16 + 65536);
+        let norm_buf_bytes =
+            align((max_rows + 128 * b) * d * 2 + max_rows * (d / 8) + b * d * 16 + 65536);
         cur += norm_buf_bytes;
         let off_lin1_out = cur;
         cur += align(max_rows * lin1_width * 2);
@@ -4088,9 +4350,17 @@ impl FluxEngine {
         let max_k = lin2_in_width.max(self.context_in_dim);
         let max_n = lin1_width;
         let off_q_i8 = cur;
-        cur += if self.has_int8 { align(max_rows * max_k + 4096) } else { 4096 };
+        cur += if self.has_int8 {
+            align(max_rows * max_k + 4096)
+        } else {
+            4096
+        };
         let off_row_sc = cur;
-        cur += if self.has_int8 { align(max_rows * 4 + 4096) } else { 4096 };
+        cur += if self.has_int8 {
+            align(max_rows * 4 + 4096)
+        } else {
+            4096
+        };
         let off_c_i32 = cur;
         cur += if self.has_int8 {
             align((max_rows * max_n * 4).max(48 << 20))
@@ -4268,7 +4538,10 @@ impl FluxEngine {
                         b,
                         &lscratch,
                         self.hook_rt.as_ref(),
-                        (self.stem_hook_ids.guidance_in_0, self.stem_hook_ids.guidance_in_2),
+                        (
+                            self.stem_hook_ids.guidance_in_0,
+                            self.stem_hook_ids.guidance_in_2,
+                        ),
                         hook_mid_ptr,
                     )?;
                 }
@@ -4297,7 +4570,10 @@ impl FluxEngine {
                     b,
                     &lscratch,
                     self.hook_rt.as_ref(),
-                    (self.stem_hook_ids.vector_in_0, self.stem_hook_ids.vector_in_2),
+                    (
+                        self.stem_hook_ids.vector_in_0,
+                        self.stem_hook_ids.vector_in_2,
+                    ),
                     hook_mid_ptr,
                 )?;
             }
@@ -4407,592 +4683,228 @@ impl FluxEngine {
         let joint_v_ptr = s_base.add(off_joint_v);
         let proj_out_ptr = s_base.add(off_proj_out) as *mut c_void;
 
-        self.streamer.run_all(graph_sig, |block_idx, blk_gpu_ptr, be| {
-            let b_stream = be.compute_stream();
-            let blk_u8 = blk_gpu_ptr as *const u8;
+        self.streamer
+            .run_all(graph_sig, |block_idx, blk_gpu_ptr, be| {
+                let b_stream = be.compute_stream();
+                let blk_u8 = blk_gpu_ptr as *const u8;
 
-            if block_idx == depth_double && b > 1 {
-                dk_copy_2d_strided_bf16(
-                    txt_buf,
-                    (s_txt_local * d) as i64,
-                    d as i64,
-                    joint_x_ptr,
-                    (s_tot * d) as i64,
-                    d as i64,
-                    b as i32,
-                    s_txt_local as i32,
-                    d as i32,
-                    b_stream,
-                );
-                dk_copy_2d_strided_bf16(
-                    img_buf,
-                    (s_img * d) as i64,
-                    d as i64,
-                    (joint_x_ptr as *mut u8).add(s_txt_local * d * 2) as *mut c_void,
-                    (s_tot * d) as i64,
-                    d as i64,
-                    b as i32,
-                    s_img as i32,
-                    d as i32,
-                    b_stream,
-                );
-            }
-
-            match (&blocks_ref[block_idx], &block_hooks_ref[block_idx]) {
-                (FluxBlockSpec::Double(db), BlockHookIds::Double(dh)) => {
-                    if let Some(im_spec) = &db.img_mod {
-                        exec_linear(
-                            be,
-                            im_spec,
-                            blk_gpu_ptr,
-                            silu_vec_ptr,
-                            b,
-                            DType::BF16,
-                            InputAct::None,
-                            std::ptr::null(),
-                            1e-6,
-                            EpilogueMode::None,
-                            std::ptr::null_mut(),
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            mod_img_ptr as *mut c_void,
-                            &lscratch,
-                        )?;
-                    }
-                    if let Some(tm_spec) = &db.txt_mod {
-                        exec_linear(
-                            be,
-                            tm_spec,
-                            blk_gpu_ptr,
-                            silu_vec_ptr,
-                            b,
-                            DType::BF16,
-                            InputAct::None,
-                            std::ptr::null(),
-                            1e-6,
-                            EpilogueMode::None,
-                            std::ptr::null_mut(),
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            mod_txt_ptr as *mut c_void,
-                            &lscratch,
-                        )?;
-                    }
-
-                    let (mod6_b_stride, img_mod_base, txt_mod_base) = if is_chroma {
-                        let di_off = (3 * depth_single + 6 * block_idx) * d * 2;
-                        let dt_off = (3 * depth_single + 6 * depth_double + 6 * block_idx) * d * 2;
-                        (
-                            (CHROMA_MOD_INDEX_LEN * d) as i64,
-                            chroma_mod_ptr.add(di_off) as *const u8,
-                            chroma_mod_ptr.add(dt_off) as *const u8,
-                        )
-                    } else {
-                        (
-                            (6 * d) as i64,
-                            mod_img_ptr as *const u8,
-                            mod_txt_ptr as *const u8,
-                        )
-                    };
-                    let img_sh1 = img_mod_base as *const c_void;
-                    let img_sc1 = img_mod_base.add(d * 2) as *const c_void;
-                    let img_gt1 = img_mod_base.add(2 * d * 2) as *const c_void;
-                    let img_sh2 = img_mod_base.add(3 * d * 2) as *const c_void;
-                    let img_sc2 = img_mod_base.add(4 * d * 2) as *const c_void;
-                    let img_gt2 = img_mod_base.add(5 * d * 2) as *const c_void;
-
-                    let txt_sh1 = txt_mod_base as *const c_void;
-                    let txt_sc1 = txt_mod_base.add(d * 2) as *const c_void;
-                    let txt_gt1 = txt_mod_base.add(2 * d * 2) as *const c_void;
-                    let txt_sh2 = txt_mod_base.add(3 * d * 2) as *const c_void;
-                    let txt_sc2 = txt_mod_base.add(4 * d * 2) as *const c_void;
-                    let txt_gt2 = txt_mod_base.add(5 * d * 2) as *const c_void;
-
-                    dk_layernorm_adaln_bf16(
-                        img_buf,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        img_sh1,
-                        mod6_b_stride,
-                        0,
-                        img_sc1,
-                        mod6_b_stride,
-                        0,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        1,
-                        norm_buf_ptr,
-                        b as i32,
-                        s_img as i32,
-                        d as i32,
-                        FLUX_LN_EPS,
-                        b_stream,
-                    );
-                    exec_linear(
-                        be,
-                        &db.img_qkv,
-                        blk_gpu_ptr,
-                        norm_buf_ptr,
-                        b * s_img,
-                        DType::BF16,
-                        InputAct::None,
-                        std::ptr::null(),
-                        1e-6,
-                        EpilogueMode::None,
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        lin1_out_ptr as *mut c_void,
-                        &lscratch,
-                    )?;
-                    let qkv_s_stride = (3 * d) as i64;
-                    let img_qkv_b_stride = (s_img * 3 * d) as i64;
-                    let joint_b_stride = (s_tot * d) as i64;
-                    let img_joint_byte_off = s_txt_local * d * 2;
-
-                    dk_rms_rope_2x2_strided_bf16(
-                        lin1_out_ptr as *const c_void,
-                        img_qkv_b_stride,
-                        qkv_s_stride,
-                        blk_u8.add(db.img_q_norm_off) as *const c_void,
-                        pe_img_ptr,
-                        1,
-                        rot_pairs as i32,
-                        joint_q_ptr.add(img_joint_byte_off) as *mut c_void,
-                        joint_b_stride,
-                        d as i64,
-                        b as i32,
-                        s_img as i32,
-                        num_heads as i32,
-                        head_dim as i32,
-                        1,
-                        FLUX_QK_RMS_EPS,
-                        b_stream,
-                    );
-                    dk_rms_rope_2x2_strided_bf16(
-                        lin1_out_ptr.add(d * 2) as *const c_void,
-                        img_qkv_b_stride,
-                        qkv_s_stride,
-                        blk_u8.add(db.img_k_norm_off) as *const c_void,
-                        pe_img_ptr,
-                        1,
-                        rot_pairs as i32,
-                        joint_k_ptr.add(img_joint_byte_off) as *mut c_void,
-                        joint_b_stride,
-                        d as i64,
-                        b as i32,
-                        s_img as i32,
-                        num_heads as i32,
-                        head_dim as i32,
-                        1,
-                        FLUX_QK_RMS_EPS,
-                        b_stream,
-                    );
+                if block_idx == depth_double && b > 1 {
                     dk_copy_2d_strided_bf16(
-                        lin1_out_ptr.add(2 * d * 2) as *const c_void,
-                        img_qkv_b_stride,
-                        qkv_s_stride,
-                        joint_v_ptr.add(img_joint_byte_off) as *mut c_void,
-                        joint_b_stride,
-                        d as i64,
-                        b as i32,
-                        s_img as i32,
-                        d as i32,
-                        b_stream,
-                    );
-
-                    dk_layernorm_adaln_bf16(
                         txt_buf,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        txt_sh1,
-                        mod6_b_stride,
-                        0,
-                        txt_sc1,
-                        mod6_b_stride,
-                        0,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        1,
-                        norm_buf_ptr,
+                        (s_txt_local * d) as i64,
+                        d as i64,
+                        joint_x_ptr,
+                        (s_tot * d) as i64,
+                        d as i64,
                         b as i32,
                         s_txt_local as i32,
                         d as i32,
-                        FLUX_LN_EPS,
-                        b_stream,
-                    );
-                    exec_linear(
-                        be,
-                        &db.txt_qkv,
-                        blk_gpu_ptr,
-                        norm_buf_ptr,
-                        b * s_txt_local,
-                        DType::BF16,
-                        InputAct::None,
-                        std::ptr::null(),
-                        1e-6,
-                        EpilogueMode::None,
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        lin1_out_ptr as *mut c_void,
-                        &lscratch,
-                    )?;
-                    let txt_qkv_b_stride = (s_txt_local * 3 * d) as i64;
-                    dk_rms_rope_2x2_strided_bf16(
-                        lin1_out_ptr as *const c_void,
-                        txt_qkv_b_stride,
-                        qkv_s_stride,
-                        blk_u8.add(db.txt_q_norm_off) as *const c_void,
-                        pe_txt_ptr,
-                        1,
-                        rot_pairs as i32,
-                        joint_q_ptr as *mut c_void,
-                        joint_b_stride,
-                        d as i64,
-                        b as i32,
-                        s_txt_local as i32,
-                        num_heads as i32,
-                        head_dim as i32,
-                        1,
-                        FLUX_QK_RMS_EPS,
-                        b_stream,
-                    );
-                    dk_rms_rope_2x2_strided_bf16(
-                        lin1_out_ptr.add(d * 2) as *const c_void,
-                        txt_qkv_b_stride,
-                        qkv_s_stride,
-                        blk_u8.add(db.txt_k_norm_off) as *const c_void,
-                        pe_txt_ptr,
-                        1,
-                        rot_pairs as i32,
-                        joint_k_ptr as *mut c_void,
-                        joint_b_stride,
-                        d as i64,
-                        b as i32,
-                        s_txt_local as i32,
-                        num_heads as i32,
-                        head_dim as i32,
-                        1,
-                        FLUX_QK_RMS_EPS,
                         b_stream,
                     );
                     dk_copy_2d_strided_bf16(
-                        lin1_out_ptr.add(2 * d * 2) as *const c_void,
-                        txt_qkv_b_stride,
-                        qkv_s_stride,
-                        joint_v_ptr as *mut c_void,
-                        joint_b_stride,
+                        img_buf,
+                        (s_img * d) as i64,
+                        d as i64,
+                        (joint_x_ptr as *mut u8).add(s_txt_local * d * 2) as *mut c_void,
+                        (s_tot * d) as i64,
                         d as i64,
                         b as i32,
-                        s_txt_local as i32,
+                        s_img as i32,
                         d as i32,
                         b_stream,
                     );
+                }
 
-                    // Ulysses Forward AllToAll: `[B, S_local, H, head_dim] -> [B, S_global, H/P, head_dim]`
-                    dk_ulysses_scatter_seq_to_heads_p2p_bf16(
-                        joint_q_ptr as *const c_void,
-                        joint_b_stride,
-                        d as i64,
-                        peer_q_ptrs.as_ptr(),
-                        rank as i32,
-                        world_size as i32,
-                        b as i32,
-                        s_tot as i32,
-                        h_local as i32,
-                        head_dim as i32,
-                        b_stream,
-                    );
-                    dk_ulysses_scatter_seq_to_heads_p2p_bf16(
-                        joint_k_ptr as *const c_void,
-                        joint_b_stride,
-                        d as i64,
-                        peer_k_ptrs.as_ptr(),
-                        rank as i32,
-                        world_size as i32,
-                        b as i32,
-                        s_tot as i32,
-                        h_local as i32,
-                        head_dim as i32,
-                        b_stream,
-                    );
-                    dk_ulysses_scatter_seq_to_heads_p2p_bf16(
-                        joint_v_ptr as *const c_void,
-                        joint_b_stride,
-                        d as i64,
-                        peer_v_ptrs.as_ptr(),
-                        rank as i32,
-                        world_size as i32,
-                        b as i32,
-                        s_tot as i32,
-                        h_local as i32,
-                        head_dim as i32,
-                        b_stream,
-                    );
-                    dk_mgpu_system_barrier(
-                        bar_seq,
-                        bar_ready,
-                        rank as i32,
-                        world_size as i32,
-                        b_stream,
-                    );
+                match (&blocks_ref[block_idx], &block_hooks_ref[block_idx]) {
+                    (FluxBlockSpec::Double(db), BlockHookIds::Double(dh)) => {
+                        if let Some(im_spec) = &db.img_mod {
+                            exec_linear(
+                                be,
+                                im_spec,
+                                blk_gpu_ptr,
+                                silu_vec_ptr,
+                                b,
+                                DType::BF16,
+                                InputAct::None,
+                                std::ptr::null(),
+                                1e-6,
+                                EpilogueMode::None,
+                                std::ptr::null_mut(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                mod_img_ptr as *mut c_void,
+                                &lscratch,
+                            )?;
+                        }
+                        if let Some(tm_spec) = &db.txt_mod {
+                            exec_linear(
+                                be,
+                                tm_spec,
+                                blk_gpu_ptr,
+                                silu_vec_ptr,
+                                b,
+                                DType::BF16,
+                                InputAct::None,
+                                std::ptr::null(),
+                                1e-6,
+                                EpilogueMode::None,
+                                std::ptr::null_mut(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                mod_txt_ptr as *mut c_void,
+                                &lscratch,
+                            )?;
+                        }
 
-                    // Global CuTe FA2 over `h_local` heads across ALL `s_tot_global` tokens!
-                    flash_attn_bf16_checked(
-                        peer_q_ptrs[rank] as *const c_void,
-                        s_tot_global * d_local,
-                        d_local,
-                        peer_k_ptrs[rank] as *const c_void,
-                        s_tot_global * d_local,
-                        d_local,
-                        peer_v_ptrs[rank] as *const c_void,
-                        s_tot_global * d_local,
-                        d_local,
-                        norm_buf_ptr,
-                        b,
-                        s_tot_global,
-                        s_tot_global,
-                        h_local,
-                        h_local,
-                        head_dim,
-                        false,
-                        b_stream,
-                    )?;
+                        let (mod6_b_stride, img_mod_base, txt_mod_base) = if is_chroma {
+                            let di_off = (3 * depth_single + 6 * block_idx) * d * 2;
+                            let dt_off =
+                                (3 * depth_single + 6 * depth_double + 6 * block_idx) * d * 2;
+                            (
+                                (CHROMA_MOD_INDEX_LEN * d) as i64,
+                                chroma_mod_ptr.add(di_off) as *const u8,
+                                chroma_mod_ptr.add(dt_off) as *const u8,
+                            )
+                        } else {
+                            (
+                                (6 * d) as i64,
+                                mod_img_ptr as *const u8,
+                                mod_txt_ptr as *const u8,
+                            )
+                        };
+                        let img_sh1 = img_mod_base as *const c_void;
+                        let img_sc1 = img_mod_base.add(d * 2) as *const c_void;
+                        let img_gt1 = img_mod_base.add(2 * d * 2) as *const c_void;
+                        let img_sh2 = img_mod_base.add(3 * d * 2) as *const c_void;
+                        let img_sc2 = img_mod_base.add(4 * d * 2) as *const c_void;
+                        let img_gt2 = img_mod_base.add(5 * d * 2) as *const c_void;
 
-                    // Ulysses Reverse AllToAll: `[B, S_global, H/P, head_dim] -> [B, S_local, H, head_dim]`
-                    dk_ulysses_scatter_heads_to_seq_p2p_bf16(
-                        norm_buf_ptr as *const c_void,
-                        peer_out_ptrs.as_ptr(),
-                        joint_b_stride,
-                        d as i64,
-                        rank as i32,
-                        world_size as i32,
-                        b as i32,
-                        s_tot as i32,
-                        h_local as i32,
-                        head_dim as i32,
-                        b_stream,
-                    );
-                    dk_mgpu_system_barrier(
-                        bar_seq,
-                        bar_ready,
-                        rank as i32,
-                        world_size as i32,
-                        b_stream,
-                    );
+                        let txt_sh1 = txt_mod_base as *const c_void;
+                        let txt_sc1 = txt_mod_base.add(d * 2) as *const c_void;
+                        let txt_gt1 = txt_mod_base.add(2 * d * 2) as *const c_void;
+                        let txt_sh2 = txt_mod_base.add(3 * d * 2) as *const c_void;
+                        let txt_sc2 = txt_mod_base.add(4 * d * 2) as *const c_void;
+                        let txt_gt2 = txt_mod_base.add(5 * d * 2) as *const c_void;
 
-                    let my_attn_out = peer_out_ptrs[rank] as *const u8;
-                    let (txt_attn_src, img_attn_src) = if b == 1 {
-                        (
-                            my_attn_out as *const c_void,
-                            my_attn_out.add(img_joint_byte_off) as *const c_void,
-                        )
-                    } else {
-                        dk_copy_2d_strided_bf16(
-                            my_attn_out as *const c_void,
+                        dk_layernorm_adaln_bf16(
+                            img_buf,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            img_sh1,
+                            mod6_b_stride,
+                            0,
+                            img_sc1,
+                            mod6_b_stride,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            1,
+                            norm_buf_ptr,
+                            b as i32,
+                            s_img as i32,
+                            d as i32,
+                            FLUX_LN_EPS,
+                            b_stream,
+                        );
+                        exec_linear(
+                            be,
+                            &db.img_qkv,
+                            blk_gpu_ptr,
+                            norm_buf_ptr,
+                            b * s_img,
+                            DType::BF16,
+                            InputAct::None,
+                            std::ptr::null(),
+                            1e-6,
+                            EpilogueMode::None,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            lin1_out_ptr as *mut c_void,
+                            &lscratch,
+                        )?;
+                        let qkv_s_stride = (3 * d) as i64;
+                        let img_qkv_b_stride = (s_img * 3 * d) as i64;
+                        let joint_b_stride = (s_tot * d) as i64;
+                        let img_joint_byte_off = s_txt_local * d * 2;
+
+                        dk_rms_rope_2x2_strided_bf16(
+                            lin1_out_ptr as *const c_void,
+                            img_qkv_b_stride,
+                            qkv_s_stride,
+                            blk_u8.add(db.img_q_norm_off) as *const c_void,
+                            pe_img_ptr,
+                            1,
+                            rot_pairs as i32,
+                            joint_q_ptr.add(img_joint_byte_off) as *mut c_void,
                             joint_b_stride,
                             d as i64,
-                            joint_q_ptr as *mut c_void,
-                            (s_txt_local * d) as i64,
+                            b as i32,
+                            s_img as i32,
+                            num_heads as i32,
+                            head_dim as i32,
+                            1,
+                            FLUX_QK_RMS_EPS,
+                            b_stream,
+                        );
+                        dk_rms_rope_2x2_strided_bf16(
+                            lin1_out_ptr.add(d * 2) as *const c_void,
+                            img_qkv_b_stride,
+                            qkv_s_stride,
+                            blk_u8.add(db.img_k_norm_off) as *const c_void,
+                            pe_img_ptr,
+                            1,
+                            rot_pairs as i32,
+                            joint_k_ptr.add(img_joint_byte_off) as *mut c_void,
+                            joint_b_stride,
                             d as i64,
                             b as i32,
-                            s_txt_local as i32,
-                            d as i32,
+                            s_img as i32,
+                            num_heads as i32,
+                            head_dim as i32,
+                            1,
+                            FLUX_QK_RMS_EPS,
                             b_stream,
                         );
                         dk_copy_2d_strided_bf16(
-                            my_attn_out.add(img_joint_byte_off) as *const c_void,
+                            lin1_out_ptr.add(2 * d * 2) as *const c_void,
+                            img_qkv_b_stride,
+                            qkv_s_stride,
+                            joint_v_ptr.add(img_joint_byte_off) as *mut c_void,
                             joint_b_stride,
-                            d as i64,
-                            joint_k_ptr as *mut c_void,
-                            (s_img * d) as i64,
                             d as i64,
                             b as i32,
                             s_img as i32,
                             d as i32,
                             b_stream,
                         );
-                        (joint_q_ptr as *const c_void, joint_k_ptr as *const c_void)
-                    };
 
-                    exec_linear(
-                        be,
-                        &db.img_proj,
-                        blk_gpu_ptr,
-                        img_attn_src,
-                        b * s_img,
-                        DType::BF16,
-                        InputAct::None,
-                        std::ptr::null(),
-                        1e-6,
-                        EpilogueMode::None,
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        proj_out_ptr,
-                        &lscratch,
-                    )?;
-                    dk_gated_residual_adaln_bf16(
-                        img_buf,
-                        proj_out_ptr,
-                        (s_img * d) as i64,
-                        d as i64,
-                        img_gt1,
-                        mod6_b_stride,
-                        0,
-                        std::ptr::null(),
-                        1,
-                        b as i32,
-                        s_img as i32,
-                        d as i32,
-                        b_stream,
-                    );
-
-                    exec_linear(
-                        be,
-                        &db.txt_proj,
-                        blk_gpu_ptr,
-                        txt_attn_src,
-                        b * s_txt_local,
-                        DType::BF16,
-                        InputAct::None,
-                        std::ptr::null(),
-                        1e-6,
-                        EpilogueMode::None,
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        proj_out_ptr,
-                        &lscratch,
-                    )?;
-                    dk_gated_residual_adaln_bf16(
-                        txt_buf,
-                        proj_out_ptr,
-                        (s_txt_local * d) as i64,
-                        d as i64,
-                        txt_gt1,
-                        mod6_b_stride,
-                        0,
-                        std::ptr::null(),
-                        1,
-                        b as i32,
-                        s_txt_local as i32,
-                        d as i32,
-                        b_stream,
-                    );
-
-                    dk_layernorm_adaln_bf16(
-                        img_buf,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        img_sh2,
-                        mod6_b_stride,
-                        0,
-                        img_sc2,
-                        mod6_b_stride,
-                        0,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        1,
-                        norm_buf_ptr,
-                        b as i32,
-                        s_img as i32,
-                        d as i32,
-                        FLUX_LN_EPS,
-                        b_stream,
-                    );
-                    Self::exec_flux_mlp(
-                        be,
-                        &db.img_mlp,
-                        blk_gpu_ptr,
-                        norm_buf_ptr,
-                        lin1_out_ptr as *mut c_void,
-                        cat_buf_ptr as *mut c_void,
-                        proj_out_ptr,
-                        b,
-                        s_img,
-                        &lscratch,
-                        hook_rt_ref,
-                        (dh.img_mlp_0, dh.img_mlp_2),
-                        hook_mid_ptr,
-                    )?;
-                    dk_gated_residual_adaln_bf16(
-                        img_buf,
-                        proj_out_ptr,
-                        (s_img * d) as i64,
-                        d as i64,
-                        img_gt2,
-                        mod6_b_stride,
-                        0,
-                        std::ptr::null(),
-                        1,
-                        b as i32,
-                        s_img as i32,
-                        d as i32,
-                        b_stream,
-                    );
-
-                    dk_layernorm_adaln_bf16(
-                        txt_buf,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        txt_sh2,
-                        mod6_b_stride,
-                        0,
-                        txt_sc2,
-                        mod6_b_stride,
-                        0,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        1,
-                        norm_buf_ptr,
-                        b as i32,
-                        s_txt_local as i32,
-                        d as i32,
-                        FLUX_LN_EPS,
-                        b_stream,
-                    );
-                    Self::exec_flux_mlp(
-                        be,
-                        &db.txt_mlp,
-                        blk_gpu_ptr,
-                        norm_buf_ptr,
-                        lin1_out_ptr as *mut c_void,
-                        cat_buf_ptr as *mut c_void,
-                        proj_out_ptr,
-                        b,
-                        s_txt_local,
-                        &lscratch,
-                        hook_rt_ref,
-                        (dh.txt_mlp_0, dh.txt_mlp_2),
-                        hook_mid_ptr,
-                    )?;
-                    dk_gated_residual_adaln_bf16(
-                        txt_buf,
-                        proj_out_ptr,
-                        (s_txt_local * d) as i64,
-                        d as i64,
-                        txt_gt2,
-                        mod6_b_stride,
-                        0,
-                        std::ptr::null(),
-                        1,
-                        b as i32,
-                        s_txt_local as i32,
-                        d as i32,
-                        b_stream,
-                    );
-                    Ok(())
-                }
-                (FluxBlockSpec::Single(sb), BlockHookIds::Single(_sh)) => {
-                    if let Some(sm_spec) = &sb.modulation {
+                        dk_layernorm_adaln_bf16(
+                            txt_buf,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            txt_sh1,
+                            mod6_b_stride,
+                            0,
+                            txt_sc1,
+                            mod6_b_stride,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            1,
+                            norm_buf_ptr,
+                            b as i32,
+                            s_txt_local as i32,
+                            d as i32,
+                            FLUX_LN_EPS,
+                            b_stream,
+                        );
                         exec_linear(
                             be,
-                            sm_spec,
+                            &db.txt_qkv,
                             blk_gpu_ptr,
-                            silu_vec_ptr,
-                            b,
+                            norm_buf_ptr,
+                            b * s_txt_local,
                             DType::BF16,
                             InputAct::None,
                             std::ptr::null(),
@@ -5001,253 +4913,619 @@ impl FluxEngine {
                             std::ptr::null_mut(),
                             std::ptr::null(),
                             std::ptr::null(),
-                            mod_single_ptr as *mut c_void,
+                            lin1_out_ptr as *mut c_void,
                             &lscratch,
                         )?;
+                        let txt_qkv_b_stride = (s_txt_local * 3 * d) as i64;
+                        dk_rms_rope_2x2_strided_bf16(
+                            lin1_out_ptr as *const c_void,
+                            txt_qkv_b_stride,
+                            qkv_s_stride,
+                            blk_u8.add(db.txt_q_norm_off) as *const c_void,
+                            pe_txt_ptr,
+                            1,
+                            rot_pairs as i32,
+                            joint_q_ptr as *mut c_void,
+                            joint_b_stride,
+                            d as i64,
+                            b as i32,
+                            s_txt_local as i32,
+                            num_heads as i32,
+                            head_dim as i32,
+                            1,
+                            FLUX_QK_RMS_EPS,
+                            b_stream,
+                        );
+                        dk_rms_rope_2x2_strided_bf16(
+                            lin1_out_ptr.add(d * 2) as *const c_void,
+                            txt_qkv_b_stride,
+                            qkv_s_stride,
+                            blk_u8.add(db.txt_k_norm_off) as *const c_void,
+                            pe_txt_ptr,
+                            1,
+                            rot_pairs as i32,
+                            joint_k_ptr as *mut c_void,
+                            joint_b_stride,
+                            d as i64,
+                            b as i32,
+                            s_txt_local as i32,
+                            num_heads as i32,
+                            head_dim as i32,
+                            1,
+                            FLUX_QK_RMS_EPS,
+                            b_stream,
+                        );
+                        dk_copy_2d_strided_bf16(
+                            lin1_out_ptr.add(2 * d * 2) as *const c_void,
+                            txt_qkv_b_stride,
+                            qkv_s_stride,
+                            joint_v_ptr as *mut c_void,
+                            joint_b_stride,
+                            d as i64,
+                            b as i32,
+                            s_txt_local as i32,
+                            d as i32,
+                            b_stream,
+                        );
+
+                        // Ulysses Forward AllToAll: `[B, S_local, H, head_dim] -> [B, S_global, H/P, head_dim]`
+                        dk_ulysses_scatter_seq_to_heads_p2p_bf16(
+                            joint_q_ptr as *const c_void,
+                            joint_b_stride,
+                            d as i64,
+                            peer_q_ptrs.as_ptr(),
+                            rank as i32,
+                            world_size as i32,
+                            b as i32,
+                            s_tot as i32,
+                            h_local as i32,
+                            head_dim as i32,
+                            b_stream,
+                        );
+                        dk_ulysses_scatter_seq_to_heads_p2p_bf16(
+                            joint_k_ptr as *const c_void,
+                            joint_b_stride,
+                            d as i64,
+                            peer_k_ptrs.as_ptr(),
+                            rank as i32,
+                            world_size as i32,
+                            b as i32,
+                            s_tot as i32,
+                            h_local as i32,
+                            head_dim as i32,
+                            b_stream,
+                        );
+                        dk_ulysses_scatter_seq_to_heads_p2p_bf16(
+                            joint_v_ptr as *const c_void,
+                            joint_b_stride,
+                            d as i64,
+                            peer_v_ptrs.as_ptr(),
+                            rank as i32,
+                            world_size as i32,
+                            b as i32,
+                            s_tot as i32,
+                            h_local as i32,
+                            head_dim as i32,
+                            b_stream,
+                        );
+                        dk_mgpu_system_barrier(
+                            bar_seq,
+                            bar_ready,
+                            rank as i32,
+                            world_size as i32,
+                            b_stream,
+                        );
+
+                        // Global CuTe FA2 over `h_local` heads across ALL `s_tot_global` tokens!
+                        flash_attn_bf16_checked(
+                            peer_q_ptrs[rank] as *const c_void,
+                            s_tot_global * d_local,
+                            d_local,
+                            peer_k_ptrs[rank] as *const c_void,
+                            s_tot_global * d_local,
+                            d_local,
+                            peer_v_ptrs[rank] as *const c_void,
+                            s_tot_global * d_local,
+                            d_local,
+                            norm_buf_ptr,
+                            b,
+                            s_tot_global,
+                            s_tot_global,
+                            h_local,
+                            h_local,
+                            head_dim,
+                            false,
+                            b_stream,
+                        )?;
+
+                        // Ulysses Reverse AllToAll: `[B, S_global, H/P, head_dim] -> [B, S_local, H, head_dim]`
+                        dk_ulysses_scatter_heads_to_seq_p2p_bf16(
+                            norm_buf_ptr as *const c_void,
+                            peer_out_ptrs.as_ptr(),
+                            joint_b_stride,
+                            d as i64,
+                            rank as i32,
+                            world_size as i32,
+                            b as i32,
+                            s_tot as i32,
+                            h_local as i32,
+                            head_dim as i32,
+                            b_stream,
+                        );
+                        dk_mgpu_system_barrier(
+                            bar_seq,
+                            bar_ready,
+                            rank as i32,
+                            world_size as i32,
+                            b_stream,
+                        );
+
+                        let my_attn_out = peer_out_ptrs[rank] as *const u8;
+                        let (txt_attn_src, img_attn_src) = if b == 1 {
+                            (
+                                my_attn_out as *const c_void,
+                                my_attn_out.add(img_joint_byte_off) as *const c_void,
+                            )
+                        } else {
+                            dk_copy_2d_strided_bf16(
+                                my_attn_out as *const c_void,
+                                joint_b_stride,
+                                d as i64,
+                                joint_q_ptr as *mut c_void,
+                                (s_txt_local * d) as i64,
+                                d as i64,
+                                b as i32,
+                                s_txt_local as i32,
+                                d as i32,
+                                b_stream,
+                            );
+                            dk_copy_2d_strided_bf16(
+                                my_attn_out.add(img_joint_byte_off) as *const c_void,
+                                joint_b_stride,
+                                d as i64,
+                                joint_k_ptr as *mut c_void,
+                                (s_img * d) as i64,
+                                d as i64,
+                                b as i32,
+                                s_img as i32,
+                                d as i32,
+                                b_stream,
+                            );
+                            (joint_q_ptr as *const c_void, joint_k_ptr as *const c_void)
+                        };
+
+                        exec_linear(
+                            be,
+                            &db.img_proj,
+                            blk_gpu_ptr,
+                            img_attn_src,
+                            b * s_img,
+                            DType::BF16,
+                            InputAct::None,
+                            std::ptr::null(),
+                            1e-6,
+                            EpilogueMode::None,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            proj_out_ptr,
+                            &lscratch,
+                        )?;
+                        dk_gated_residual_adaln_bf16(
+                            img_buf,
+                            proj_out_ptr,
+                            (s_img * d) as i64,
+                            d as i64,
+                            img_gt1,
+                            mod6_b_stride,
+                            0,
+                            std::ptr::null(),
+                            1,
+                            b as i32,
+                            s_img as i32,
+                            d as i32,
+                            b_stream,
+                        );
+
+                        exec_linear(
+                            be,
+                            &db.txt_proj,
+                            blk_gpu_ptr,
+                            txt_attn_src,
+                            b * s_txt_local,
+                            DType::BF16,
+                            InputAct::None,
+                            std::ptr::null(),
+                            1e-6,
+                            EpilogueMode::None,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            proj_out_ptr,
+                            &lscratch,
+                        )?;
+                        dk_gated_residual_adaln_bf16(
+                            txt_buf,
+                            proj_out_ptr,
+                            (s_txt_local * d) as i64,
+                            d as i64,
+                            txt_gt1,
+                            mod6_b_stride,
+                            0,
+                            std::ptr::null(),
+                            1,
+                            b as i32,
+                            s_txt_local as i32,
+                            d as i32,
+                            b_stream,
+                        );
+
+                        dk_layernorm_adaln_bf16(
+                            img_buf,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            img_sh2,
+                            mod6_b_stride,
+                            0,
+                            img_sc2,
+                            mod6_b_stride,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            1,
+                            norm_buf_ptr,
+                            b as i32,
+                            s_img as i32,
+                            d as i32,
+                            FLUX_LN_EPS,
+                            b_stream,
+                        );
+                        Self::exec_flux_mlp(
+                            be,
+                            &db.img_mlp,
+                            blk_gpu_ptr,
+                            norm_buf_ptr,
+                            lin1_out_ptr as *mut c_void,
+                            cat_buf_ptr as *mut c_void,
+                            proj_out_ptr,
+                            b,
+                            s_img,
+                            &lscratch,
+                            hook_rt_ref,
+                            (dh.img_mlp_0, dh.img_mlp_2),
+                            hook_mid_ptr,
+                        )?;
+                        dk_gated_residual_adaln_bf16(
+                            img_buf,
+                            proj_out_ptr,
+                            (s_img * d) as i64,
+                            d as i64,
+                            img_gt2,
+                            mod6_b_stride,
+                            0,
+                            std::ptr::null(),
+                            1,
+                            b as i32,
+                            s_img as i32,
+                            d as i32,
+                            b_stream,
+                        );
+
+                        dk_layernorm_adaln_bf16(
+                            txt_buf,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            txt_sh2,
+                            mod6_b_stride,
+                            0,
+                            txt_sc2,
+                            mod6_b_stride,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            1,
+                            norm_buf_ptr,
+                            b as i32,
+                            s_txt_local as i32,
+                            d as i32,
+                            FLUX_LN_EPS,
+                            b_stream,
+                        );
+                        Self::exec_flux_mlp(
+                            be,
+                            &db.txt_mlp,
+                            blk_gpu_ptr,
+                            norm_buf_ptr,
+                            lin1_out_ptr as *mut c_void,
+                            cat_buf_ptr as *mut c_void,
+                            proj_out_ptr,
+                            b,
+                            s_txt_local,
+                            &lscratch,
+                            hook_rt_ref,
+                            (dh.txt_mlp_0, dh.txt_mlp_2),
+                            hook_mid_ptr,
+                        )?;
+                        dk_gated_residual_adaln_bf16(
+                            txt_buf,
+                            proj_out_ptr,
+                            (s_txt_local * d) as i64,
+                            d as i64,
+                            txt_gt2,
+                            mod6_b_stride,
+                            0,
+                            std::ptr::null(),
+                            1,
+                            b as i32,
+                            s_txt_local as i32,
+                            d as i32,
+                            b_stream,
+                        );
+                        Ok(())
                     }
-                    let single_idx = block_idx - depth_double;
-                    let (mod3_b_stride, s_mod_base) = if is_chroma {
-                        (
-                            (CHROMA_MOD_INDEX_LEN * d) as i64,
-                            chroma_mod_ptr.add(3 * single_idx * d * 2) as *const u8,
-                        )
-                    } else {
-                        ((3 * d) as i64, mod_single_ptr as *const u8)
-                    };
-                    let s_sh = s_mod_base as *const c_void;
-                    let s_sc = s_mod_base.add(d * 2) as *const c_void;
-                    let s_gt = s_mod_base.add(2 * d * 2) as *const c_void;
+                    (FluxBlockSpec::Single(sb), BlockHookIds::Single(_sh)) => {
+                        if let Some(sm_spec) = &sb.modulation {
+                            exec_linear(
+                                be,
+                                sm_spec,
+                                blk_gpu_ptr,
+                                silu_vec_ptr,
+                                b,
+                                DType::BF16,
+                                InputAct::None,
+                                std::ptr::null(),
+                                1e-6,
+                                EpilogueMode::None,
+                                std::ptr::null_mut(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                mod_single_ptr as *mut c_void,
+                                &lscratch,
+                            )?;
+                        }
+                        let single_idx = block_idx - depth_double;
+                        let (mod3_b_stride, s_mod_base) = if is_chroma {
+                            (
+                                (CHROMA_MOD_INDEX_LEN * d) as i64,
+                                chroma_mod_ptr.add(3 * single_idx * d * 2) as *const u8,
+                            )
+                        } else {
+                            ((3 * d) as i64, mod_single_ptr as *const u8)
+                        };
+                        let s_sh = s_mod_base as *const c_void;
+                        let s_sc = s_mod_base.add(d * 2) as *const c_void;
+                        let s_gt = s_mod_base.add(2 * d * 2) as *const c_void;
 
-                    dk_layernorm_adaln_bf16(
-                        joint_x_ptr,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        s_sh,
-                        mod3_b_stride,
-                        0,
-                        s_sc,
-                        mod3_b_stride,
-                        0,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        1,
-                        norm_buf_ptr,
-                        b as i32,
-                        s_tot as i32,
-                        d as i32,
-                        FLUX_LN_EPS,
-                        b_stream,
-                    );
-                    exec_linear(
-                        be,
-                        &sb.linear1,
-                        blk_gpu_ptr,
-                        norm_buf_ptr,
-                        b * s_tot,
-                        DType::BF16,
-                        InputAct::None,
-                        std::ptr::null(),
-                        1e-6,
-                        EpilogueMode::None,
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        lin1_out_ptr as *mut c_void,
-                        &lscratch,
-                    )?;
-                    let l1_s_stride = sb.linear1.out_features;
-                    let l1_b_stride = s_tot * l1_s_stride;
-                    let cat_s_stride = d + sb.mlp_hidden_dim;
-                    let cat_b_stride = s_tot * cat_s_stride;
+                        dk_layernorm_adaln_bf16(
+                            joint_x_ptr,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            s_sh,
+                            mod3_b_stride,
+                            0,
+                            s_sc,
+                            mod3_b_stride,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            1,
+                            norm_buf_ptr,
+                            b as i32,
+                            s_tot as i32,
+                            d as i32,
+                            FLUX_LN_EPS,
+                            b_stream,
+                        );
+                        exec_linear(
+                            be,
+                            &sb.linear1,
+                            blk_gpu_ptr,
+                            norm_buf_ptr,
+                            b * s_tot,
+                            DType::BF16,
+                            InputAct::None,
+                            std::ptr::null(),
+                            1e-6,
+                            EpilogueMode::None,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            lin1_out_ptr as *mut c_void,
+                            &lscratch,
+                        )?;
+                        let l1_s_stride = sb.linear1.out_features;
+                        let l1_b_stride = s_tot * l1_s_stride;
+                        let cat_s_stride = d + sb.mlp_hidden_dim;
+                        let cat_b_stride = s_tot * cat_s_stride;
 
-                    dk_rms_rope_2x2_strided_bf16(
-                        lin1_out_ptr as *const c_void,
-                        l1_b_stride as i64,
-                        l1_s_stride as i64,
-                        blk_u8.add(sb.q_norm_off) as *const c_void,
-                        pe_txt_ptr,
-                        1,
-                        rot_pairs as i32,
-                        joint_q_ptr as *mut c_void,
-                        (s_tot * d) as i64,
-                        d as i64,
-                        b as i32,
-                        s_tot as i32,
-                        num_heads as i32,
-                        head_dim as i32,
-                        1,
-                        FLUX_QK_RMS_EPS,
-                        b_stream,
-                    );
-                    dk_rms_rope_2x2_strided_bf16(
-                        lin1_out_ptr.add(d * 2) as *const c_void,
-                        l1_b_stride as i64,
-                        l1_s_stride as i64,
-                        blk_u8.add(sb.k_norm_off) as *const c_void,
-                        pe_txt_ptr,
-                        1,
-                        rot_pairs as i32,
-                        joint_k_ptr as *mut c_void,
-                        (s_tot * d) as i64,
-                        d as i64,
-                        b as i32,
-                        s_tot as i32,
-                        num_heads as i32,
-                        head_dim as i32,
-                        1,
-                        FLUX_QK_RMS_EPS,
-                        b_stream,
-                    );
+                        dk_rms_rope_2x2_strided_bf16(
+                            lin1_out_ptr as *const c_void,
+                            l1_b_stride as i64,
+                            l1_s_stride as i64,
+                            blk_u8.add(sb.q_norm_off) as *const c_void,
+                            pe_txt_ptr,
+                            1,
+                            rot_pairs as i32,
+                            joint_q_ptr as *mut c_void,
+                            (s_tot * d) as i64,
+                            d as i64,
+                            b as i32,
+                            s_tot as i32,
+                            num_heads as i32,
+                            head_dim as i32,
+                            1,
+                            FLUX_QK_RMS_EPS,
+                            b_stream,
+                        );
+                        dk_rms_rope_2x2_strided_bf16(
+                            lin1_out_ptr.add(d * 2) as *const c_void,
+                            l1_b_stride as i64,
+                            l1_s_stride as i64,
+                            blk_u8.add(sb.k_norm_off) as *const c_void,
+                            pe_txt_ptr,
+                            1,
+                            rot_pairs as i32,
+                            joint_k_ptr as *mut c_void,
+                            (s_tot * d) as i64,
+                            d as i64,
+                            b as i32,
+                            s_tot as i32,
+                            num_heads as i32,
+                            head_dim as i32,
+                            1,
+                            FLUX_QK_RMS_EPS,
+                            b_stream,
+                        );
 
-                    // Ulysses Forward AllToAll (reading `V` strided directly from `lin1_out + 2*d`)
-                    dk_ulysses_scatter_seq_to_heads_p2p_bf16(
-                        joint_q_ptr as *const c_void,
-                        (s_tot * d) as i64,
-                        d as i64,
-                        peer_q_ptrs.as_ptr(),
-                        rank as i32,
-                        world_size as i32,
-                        b as i32,
-                        s_tot as i32,
-                        h_local as i32,
-                        head_dim as i32,
-                        b_stream,
-                    );
-                    dk_ulysses_scatter_seq_to_heads_p2p_bf16(
-                        joint_k_ptr as *const c_void,
-                        (s_tot * d) as i64,
-                        d as i64,
-                        peer_k_ptrs.as_ptr(),
-                        rank as i32,
-                        world_size as i32,
-                        b as i32,
-                        s_tot as i32,
-                        h_local as i32,
-                        head_dim as i32,
-                        b_stream,
-                    );
-                    dk_ulysses_scatter_seq_to_heads_p2p_bf16(
-                        lin1_out_ptr.add(2 * d * 2) as *const c_void,
-                        l1_b_stride as i64,
-                        l1_s_stride as i64,
-                        peer_v_ptrs.as_ptr(),
-                        rank as i32,
-                        world_size as i32,
-                        b as i32,
-                        s_tot as i32,
-                        h_local as i32,
-                        head_dim as i32,
-                        b_stream,
-                    );
-                    dk_mgpu_system_barrier(
-                        bar_seq,
-                        bar_ready,
-                        rank as i32,
-                        world_size as i32,
-                        b_stream,
-                    );
+                        // Ulysses Forward AllToAll (reading `V` strided directly from `lin1_out + 2*d`)
+                        dk_ulysses_scatter_seq_to_heads_p2p_bf16(
+                            joint_q_ptr as *const c_void,
+                            (s_tot * d) as i64,
+                            d as i64,
+                            peer_q_ptrs.as_ptr(),
+                            rank as i32,
+                            world_size as i32,
+                            b as i32,
+                            s_tot as i32,
+                            h_local as i32,
+                            head_dim as i32,
+                            b_stream,
+                        );
+                        dk_ulysses_scatter_seq_to_heads_p2p_bf16(
+                            joint_k_ptr as *const c_void,
+                            (s_tot * d) as i64,
+                            d as i64,
+                            peer_k_ptrs.as_ptr(),
+                            rank as i32,
+                            world_size as i32,
+                            b as i32,
+                            s_tot as i32,
+                            h_local as i32,
+                            head_dim as i32,
+                            b_stream,
+                        );
+                        dk_ulysses_scatter_seq_to_heads_p2p_bf16(
+                            lin1_out_ptr.add(2 * d * 2) as *const c_void,
+                            l1_b_stride as i64,
+                            l1_s_stride as i64,
+                            peer_v_ptrs.as_ptr(),
+                            rank as i32,
+                            world_size as i32,
+                            b as i32,
+                            s_tot as i32,
+                            h_local as i32,
+                            head_dim as i32,
+                            b_stream,
+                        );
+                        dk_mgpu_system_barrier(
+                            bar_seq,
+                            bar_ready,
+                            rank as i32,
+                            world_size as i32,
+                            b_stream,
+                        );
 
-                    flash_attn_bf16_checked(
-                        peer_q_ptrs[rank] as *const c_void,
-                        s_tot_global * d_local,
-                        d_local,
-                        peer_k_ptrs[rank] as *const c_void,
-                        s_tot_global * d_local,
-                        d_local,
-                        peer_v_ptrs[rank] as *const c_void,
-                        s_tot_global * d_local,
-                        d_local,
-                        norm_buf_ptr,
-                        b,
-                        s_tot_global,
-                        s_tot_global,
-                        h_local,
-                        h_local,
-                        head_dim,
-                        false,
-                        b_stream,
-                    )?;
+                        flash_attn_bf16_checked(
+                            peer_q_ptrs[rank] as *const c_void,
+                            s_tot_global * d_local,
+                            d_local,
+                            peer_k_ptrs[rank] as *const c_void,
+                            s_tot_global * d_local,
+                            d_local,
+                            peer_v_ptrs[rank] as *const c_void,
+                            s_tot_global * d_local,
+                            d_local,
+                            norm_buf_ptr,
+                            b,
+                            s_tot_global,
+                            s_tot_global,
+                            h_local,
+                            h_local,
+                            head_dim,
+                            false,
+                            b_stream,
+                        )?;
 
-                    dk_ulysses_scatter_heads_to_seq_p2p_bf16(
-                        norm_buf_ptr as *const c_void,
-                        peer_out_ptrs.as_ptr(),
-                        (s_tot * d) as i64,
-                        d as i64,
-                        rank as i32,
-                        world_size as i32,
-                        b as i32,
-                        s_tot as i32,
-                        h_local as i32,
-                        head_dim as i32,
-                        b_stream,
-                    );
-                    dk_mgpu_system_barrier(
-                        bar_seq,
-                        bar_ready,
-                        rank as i32,
-                        world_size as i32,
-                        b_stream,
-                    );
+                        dk_ulysses_scatter_heads_to_seq_p2p_bf16(
+                            norm_buf_ptr as *const c_void,
+                            peer_out_ptrs.as_ptr(),
+                            (s_tot * d) as i64,
+                            d as i64,
+                            rank as i32,
+                            world_size as i32,
+                            b as i32,
+                            s_tot as i32,
+                            h_local as i32,
+                            head_dim as i32,
+                            b_stream,
+                        );
+                        dk_mgpu_system_barrier(
+                            bar_seq,
+                            bar_ready,
+                            rank as i32,
+                            world_size as i32,
+                            b_stream,
+                        );
 
-                    dk_copy_2d_strided_bf16(
-                        peer_out_ptrs[rank] as *const c_void,
-                        (s_tot * d) as i64,
-                        d as i64,
-                        cat_buf_ptr as *mut c_void,
-                        cat_b_stride as i64,
-                        cat_s_stride as i64,
-                        b as i32,
-                        s_tot as i32,
-                        d as i32,
-                        b_stream,
-                    );
-                    dk_flux_mlp_act_strided_bf16(
-                        lin1_out_ptr.add(3 * d * 2) as *const c_void,
-                        l1_s_stride as i64,
-                        cat_buf_ptr.add(d * 2) as *mut c_void,
-                        cat_s_stride as i64,
-                        (b * s_tot) as i64,
-                        sb.mlp_hidden_dim as i32,
-                        sb.act_type,
-                        b_stream,
-                    );
-                    exec_linear(
-                        be,
-                        &sb.linear2,
-                        blk_gpu_ptr,
-                        cat_buf_ptr as *const c_void,
-                        b * s_tot,
-                        DType::BF16,
-                        InputAct::None,
-                        std::ptr::null(),
-                        1e-6,
-                        EpilogueMode::None,
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        proj_out_ptr,
-                        &lscratch,
-                    )?;
-                    dk_gated_residual_adaln_bf16(
-                        joint_x_ptr,
-                        proj_out_ptr,
-                        (s_tot * d) as i64,
-                        d as i64,
-                        s_gt,
-                        mod3_b_stride,
-                        0,
-                        std::ptr::null(),
-                        1,
-                        b as i32,
-                        s_tot as i32,
-                        d as i32,
-                        b_stream,
-                    );
-                    Ok(())
+                        dk_copy_2d_strided_bf16(
+                            peer_out_ptrs[rank] as *const c_void,
+                            (s_tot * d) as i64,
+                            d as i64,
+                            cat_buf_ptr as *mut c_void,
+                            cat_b_stride as i64,
+                            cat_s_stride as i64,
+                            b as i32,
+                            s_tot as i32,
+                            d as i32,
+                            b_stream,
+                        );
+                        dk_flux_mlp_act_strided_bf16(
+                            lin1_out_ptr.add(3 * d * 2) as *const c_void,
+                            l1_s_stride as i64,
+                            cat_buf_ptr.add(d * 2) as *mut c_void,
+                            cat_s_stride as i64,
+                            (b * s_tot) as i64,
+                            sb.mlp_hidden_dim as i32,
+                            sb.act_type,
+                            b_stream,
+                        );
+                        exec_linear(
+                            be,
+                            &sb.linear2,
+                            blk_gpu_ptr,
+                            cat_buf_ptr as *const c_void,
+                            b * s_tot,
+                            DType::BF16,
+                            InputAct::None,
+                            std::ptr::null(),
+                            1e-6,
+                            EpilogueMode::None,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            proj_out_ptr,
+                            &lscratch,
+                        )?;
+                        dk_gated_residual_adaln_bf16(
+                            joint_x_ptr,
+                            proj_out_ptr,
+                            (s_tot * d) as i64,
+                            d as i64,
+                            s_gt,
+                            mod3_b_stride,
+                            0,
+                            std::ptr::null(),
+                            1,
+                            b as i32,
+                            s_tot as i32,
+                            d as i32,
+                            b_stream,
+                        );
+                        Ok(())
+                    }
+                    _ => unreachable!(),
                 }
-                _ => unreachable!(),
-            }
-        })?;
+            })?;
 
         self.warmed_sigs.insert(ulysses_sig);
 
@@ -5394,7 +5672,11 @@ impl ParkableStage for FluxEngine {
             freed += v.mapped_bytes();
         }
         self.window_sub_cap = 0;
-        freed += park_vmm_with_mirror(&self.backend, &mut self.stem_head_vmm, &mut self.stem_head_mirror)?;
+        freed += park_vmm_with_mirror(
+            &self.backend,
+            &mut self.stem_head_vmm,
+            &mut self.stem_head_mirror,
+        )?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -5405,7 +5687,11 @@ impl ParkableStage for FluxEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += resume_vmm_from_mirror(&self.backend, &mut self.stem_head_vmm, &self.stem_head_mirror)?;
+        mapped += resume_vmm_from_mirror(
+            &self.backend,
+            &mut self.stem_head_vmm,
+            &self.stem_head_mirror,
+        )?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
@@ -5520,8 +5806,10 @@ impl FluxMultiGpuEngine {
 
         let mut senders = Vec::with_capacity(num_gpus);
         let mut handles = Vec::with_capacity(num_gpus);
-        let (ready_tx, ready_rx) =
-            std::sync::mpsc::channel::<(usize, Result<(usize, usize, usize, usize, usize, usize)>)>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<(
+            usize,
+            Result<(usize, usize, usize, usize, usize, usize)>,
+        )>();
 
         for rank in 0..num_gpus {
             let (tx, rx) = std::sync::mpsc::channel::<FluxMgpuCmd>();
@@ -5557,19 +5845,22 @@ impl FluxMultiGpuEngine {
                     // Persistent reusable per-rank I/O VMM buffers (`0` per-step VMM realloc)
                     let mut io_vmm: Option<VmmAllocation> = None;
                     let mut io_cap = 0usize;
-                    let ensure_io =
-                        |be: &Arc<CudaBackend>, vmm: &mut Option<VmmAllocation>, cap: &mut usize, need: usize| -> Result<*mut u8> {
-                            let aligned = (need + 4095) & !4095;
-                            if *cap < aligned || vmm.is_none() {
-                                if vmm.is_some() {
-                                    be.sync_compute()?;
-                                }
-                                *vmm = None;
-                                *vmm = Some(VmmAllocation::alloc(be, aligned)?);
-                                *cap = aligned;
+                    let ensure_io = |be: &Arc<CudaBackend>,
+                                     vmm: &mut Option<VmmAllocation>,
+                                     cap: &mut usize,
+                                     need: usize|
+                     -> Result<*mut u8> {
+                        let aligned = (need + 4095) & !4095;
+                        if *cap < aligned || vmm.is_none() {
+                            if vmm.is_some() {
+                                be.sync_compute()?;
                             }
-                            Ok(vmm.as_ref().unwrap().as_ptr() as *mut u8)
-                        };
+                            *vmm = None;
+                            *vmm = Some(VmmAllocation::alloc(be, aligned)?);
+                            *cap = aligned;
+                        }
+                        Ok(vmm.as_ref().unwrap().as_ptr() as *mut u8)
+                    };
 
                     while let Ok(cmd) = rx.recv() {
                         be.bind_thread();
@@ -5593,20 +5884,29 @@ impl FluxMultiGpuEngine {
                                     let off_x = 0usize;
                                     let off_ctx = align(x_nchw.len() * 4);
                                     let off_y = align(off_ctx + cond.context_bf16.len() * 2);
-                                    let y_bytes = cond.y_bf16.as_ref().map(|y| y.len() * 2).unwrap_or(0);
+                                    let y_bytes =
+                                        cond.y_bf16.as_ref().map(|y| y.len() * 2).unwrap_or(0);
                                     let off_out = align(off_y + y_bytes + 256);
                                     let total = off_out + align(out_elems * 4);
                                     let base = ensure_io(&be, &mut io_vmm, &mut io_cap, total)?;
                                     let stream = be.compute_stream();
                                     let vref = io_vmm.as_ref().unwrap();
-                                    vref.copy_from_host_async(off_x, bytemuck::cast_slice(&x_nchw), stream)?;
+                                    vref.copy_from_host_async(
+                                        off_x,
+                                        bytemuck::cast_slice(&x_nchw),
+                                        stream,
+                                    )?;
                                     vref.copy_from_host_async(
                                         off_ctx,
                                         bytemuck::cast_slice(&cond.context_bf16),
                                         stream,
                                     )?;
                                     let y_ptr = if let Some(ref yv) = cond.y_bf16 {
-                                        vref.copy_from_host_async(off_y, bytemuck::cast_slice(yv), stream)?;
+                                        vref.copy_from_host_async(
+                                            off_y,
+                                            bytemuck::cast_slice(yv),
+                                            stream,
+                                        )?;
                                         unsafe { base.add(off_y) as *const c_void }
                                     } else {
                                         std::ptr::null()
@@ -5664,10 +5964,12 @@ impl FluxMultiGpuEngine {
                                             (jw.w_indices.first().copied().unwrap_or(0) / p) as f32;
                                         let out_elems = b * eng.out_channels * sub_h * sub_w;
 
-                                        let max_ctx_len = pos_cond
-                                            .context_bf16
-                                            .len()
-                                            .max(neg_cond.as_ref().map(|n| n.context_bf16.len()).unwrap_or(0));
+                                        let max_ctx_len = pos_cond.context_bf16.len().max(
+                                            neg_cond
+                                                .as_ref()
+                                                .map(|n| n.context_bf16.len())
+                                                .unwrap_or(0),
+                                        );
                                         let max_y_len = pos_cond
                                             .y_bf16
                                             .as_ref()
@@ -5676,7 +5978,9 @@ impl FluxMultiGpuEngine {
                                             .max(
                                                 neg_cond
                                                     .as_ref()
-                                                    .and_then(|n| n.y_bf16.as_ref().map(|y| y.len()))
+                                                    .and_then(|n| {
+                                                        n.y_bf16.as_ref().map(|y| y.len())
+                                                    })
                                                     .unwrap_or(0),
                                             );
                                         let off_x = 0usize;
@@ -5778,7 +6082,8 @@ impl FluxMultiGpuEngine {
                                                     stream,
                                                 )?;
                                                 be.sync_compute()?;
-                                                for (p_val, &u_val) in vp.iter_mut().zip(vn.iter()) {
+                                                for (p_val, &u_val) in vp.iter_mut().zip(vn.iter())
+                                                {
                                                     *p_val = u_val + cfg_scale * (*p_val - u_val);
                                                 }
                                             }
@@ -6049,7 +6354,9 @@ impl FluxMultiGpuEngine {
         match eff_mode {
             MultiGpuDiffusionMode::Window => {
                 let plan = plan_opt.ok_or_else(|| {
-                    anyhow::anyhow!("MultiGpuDiffusionMode::Window requires an active CompositeWindowPlan")
+                    anyhow::anyhow!(
+                        "MultiGpuDiffusionMode::Window requires an active CompositeWindowPlan"
+                    )
                 })?;
                 let windows = plan.windows_for_step(step_idx)?;
                 let num_w = windows.len();
@@ -6103,7 +6410,9 @@ impl FluxMultiGpuEngine {
                     bail!("{m}");
                 }
                 if self.clique.any_rank_failed() {
-                    bail!("MultiGpuCommClique slot-0 rank failure detected during Flux Window gather");
+                    bail!(
+                        "MultiGpuCommClique slot-0 rank failure detected during Flux Window gather"
+                    );
                 }
                 let raw_vecs: Vec<Vec<f32>> = ordered
                     .into_iter()
@@ -6178,15 +6487,14 @@ impl FluxMultiGpuEngine {
 
                     for r in 0..p_ranks {
                         // Slice horizontal image slab `[B, C_in, h_orig_local, w_orig]` for rank `r`
-                        let mut x_band =
-                            vec![0.0f32; b * self.in_channels * h_orig_local * w_orig];
+                        let mut x_band = vec![0.0f32; b * self.in_channels * h_orig_local * w_orig];
                         for bc in 0..(b * self.in_channels) {
                             let src_plane = bc * h_orig * w_orig;
                             let dst_plane = bc * h_orig_local * w_orig;
                             let r_off = r * h_orig_local * w_orig;
                             x_band[dst_plane..dst_plane + h_orig_local * w_orig].copy_from_slice(
-                                &x_nchw[src_plane + r_off
-                                    ..src_plane + r_off + h_orig_local * w_orig],
+                                &x_nchw
+                                    [src_plane + r_off..src_plane + r_off + h_orig_local * w_orig],
                             );
                         }
                         // Slice text tokens `[B, s_txt_local, context_in_dim]` for rank `r`
@@ -6232,8 +6540,7 @@ impl FluxMultiGpuEngine {
                             let dst_plane = bc * h_orig * w_orig;
                             let src_plane = bc * h_orig_local * w_orig;
                             let r_off = r * h_orig_local * w_orig;
-                            full_out[dst_plane + r_off
-                                ..dst_plane + r_off + h_orig_local * w_orig]
+                            full_out[dst_plane + r_off..dst_plane + r_off + h_orig_local * w_orig]
                                 .copy_from_slice(
                                     &band[src_plane..src_plane + h_orig_local * w_orig],
                                 );

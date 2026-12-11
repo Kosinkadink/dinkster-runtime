@@ -8,13 +8,15 @@
 
 use crate::flux::{build_comfy_embed_nd_2x2_f32, build_flux_timestep_embedding_bf16};
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, CudaGraph, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{
+    ComputeBackend, CudaBackend, CudaGraph, DType, PinnedHostBuffer, VmmAllocation,
+};
 use dinkster_kernels::{
     dk_copy_2d_strided_bf16, dk_fused_qk_rms_rope_2x2_inplace_bf16, dk_layernorm_adaln_bf16,
     dk_negate_inplace_any, dk_patchify_3d_ex_to_bf16, dk_rms_modulate_bf16, dk_rms_norm_bf16,
     dk_rms_rope_2x2_strided_bf16, dk_rms_tanh_gated_residual_bf16,
-    dk_rms_tanh_resid_rms_modulate_bf16, dk_silu_bf16, dk_swiglu_bf16,
-    dk_unpatchify_3d_from_bf16, flash_attn_bf16_checked, EpilogueMode, InputAct,
+    dk_rms_tanh_resid_rms_modulate_bf16, dk_silu_bf16, dk_swiglu_bf16, dk_unpatchify_3d_from_bf16,
+    flash_attn_bf16_checked, EpilogueMode, InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
 use dinkster_nn::orchestrator::{
@@ -154,7 +156,9 @@ fn pack_bf16_vec(st: &SafetensorsFile, key: &str, builder: &mut impl BlobSink) -
     Ok(off)
 }
 
-fn detect_nextdit_prefix_and_variant(st: &SafetensorsFile) -> Result<(&'static str, NextDiTVariant)> {
+fn detect_nextdit_prefix_and_variant(
+    st: &SafetensorsFile,
+) -> Result<(&'static str, NextDiTVariant)> {
     for cand in ["model.diffusion_model.", "diffusion_model.", ""] {
         if st.contains(&format!("{cand}cap_embedder.1.weight"))
             && st.contains(&format!("{cand}noise_refiner.0.attention.k_norm.weight"))
@@ -176,9 +180,7 @@ fn detect_nextdit_prefix_and_variant(st: &SafetensorsFile) -> Result<(&'static s
             return Ok((cand, NextDiTVariant::OmniGen2));
         }
     }
-    bail!(
-        "Checkpoint does not match NextDiT / Z-Image / Lumina2 / OmniGen2 architecture"
-    )
+    bail!("Checkpoint does not match NextDiT / Z-Image / Lumina2 / OmniGen2 architecture")
 }
 
 fn estimate_nextdit_block_bytes(
@@ -235,11 +237,20 @@ fn pack_nextdit_block(
 ) -> Result<NextDiTBlockSpec> {
     if variant == NextDiTVariant::OmniGen2 {
         let (adaln, attn_norm1_off) = if modulated {
-            let lin = pack_linear(st, &format!("{bp}.norm1.linear"), DType::BF16, None, builder)?;
+            let lin = pack_linear(
+                st,
+                &format!("{bp}.norm1.linear"),
+                DType::BF16,
+                None,
+                builder,
+            )?;
             let n1 = pack_bf16_vec(st, &format!("{bp}.norm1.norm.weight"), builder)?;
             (Some(lin), n1)
         } else {
-            (None, pack_bf16_vec(st, &format!("{bp}.norm1.weight"), builder)?)
+            (
+                None,
+                pack_bf16_vec(st, &format!("{bp}.norm1.weight"), builder)?,
+            )
         };
         let attn_norm2_off = pack_bf16_vec(st, &format!("{bp}.norm2.weight"), builder)?;
         let ffn_norm1_off = pack_bf16_vec(st, &format!("{bp}.ffn_norm1.weight"), builder)?;
@@ -326,10 +337,22 @@ fn pack_nextdit_block(
         let attn_norm2_off = pack_bf16_vec(st, &format!("{bp}.attention_norm2.weight"), builder)?;
         let ffn_norm1_off = pack_bf16_vec(st, &format!("{bp}.ffn_norm1.weight"), builder)?;
         let ffn_norm2_off = pack_bf16_vec(st, &format!("{bp}.ffn_norm2.weight"), builder)?;
-        let qkv = pack_linear(st, &format!("{bp}.attention.qkv"), DType::BF16, None, builder)?;
+        let qkv = pack_linear(
+            st,
+            &format!("{bp}.attention.qkv"),
+            DType::BF16,
+            None,
+            builder,
+        )?;
         let q_norm_off = pack_bf16_vec(st, &format!("{bp}.attention.q_norm.weight"), builder)?;
         let k_norm_off = pack_bf16_vec(st, &format!("{bp}.attention.k_norm.weight"), builder)?;
-        let attn_out = pack_linear(st, &format!("{bp}.attention.out"), DType::BF16, None, builder)?;
+        let attn_out = pack_linear(
+            st,
+            &format!("{bp}.attention.out"),
+            DType::BF16,
+            None,
+            builder,
+        )?;
         let ffn_w13 = pack_combined_linears(
             st,
             &[
@@ -485,7 +508,9 @@ impl NextDiTEngine {
                 let hd = st
                     .meta(&format!("{pfx}layers.0.attention.q_norm.weight"))?
                     .shape[0];
-                let qkv_out = st.meta(&format!("{pfx}layers.0.attention.qkv.weight"))?.shape[0];
+                let qkv_out = st
+                    .meta(&format!("{pfx}layers.0.attention.qkv.weight"))?
+                    .shape[0];
                 let nh = dim / hd;
                 let nkv = (qkv_out - dim) / (2 * hd);
                 let pad_mult = if st.contains(&format!("{pfx}cap_pad_token")) {
@@ -509,7 +534,9 @@ impl NextDiTEngine {
                 let hd = st
                     .meta(&format!("{pfx}layers.0.attention.q_norm.weight"))?
                     .shape[0];
-                let qkv_out = st.meta(&format!("{pfx}layers.0.attention.qkv.weight"))?.shape[0];
+                let qkv_out = st
+                    .meta(&format!("{pfx}layers.0.attention.qkv.weight"))?
+                    .shape[0];
                 let nh = dim / hd;
                 let nkv = (qkv_out - dim) / (2 * hd);
                 (
@@ -525,9 +552,7 @@ impl NextDiTEngine {
                 )
             }
             NextDiTVariant::OmniGen2 => {
-                let hd = st
-                    .meta(&format!("{pfx}layers.0.attn.norm_q.weight"))?
-                    .shape[0];
+                let hd = st.meta(&format!("{pfx}layers.0.attn.norm_q.weight"))?.shape[0];
                 let nh = dim / hd;
                 let nkv = st.meta(&format!("{pfx}layers.0.attn.to_k.weight"))?.shape[0] / hd;
                 (
@@ -545,11 +570,15 @@ impl NextDiTEngine {
         };
 
         let mut n_ctx_refiner = 0usize;
-        while st.contains(&format!("{pfx}context_refiner.{n_ctx_refiner}.ffn_norm1.weight")) {
+        while st.contains(&format!(
+            "{pfx}context_refiner.{n_ctx_refiner}.ffn_norm1.weight"
+        )) {
             n_ctx_refiner += 1;
         }
         let mut n_noise_refiner = 0usize;
-        while st.contains(&format!("{pfx}noise_refiner.{n_noise_refiner}.ffn_norm1.weight")) {
+        while st.contains(&format!(
+            "{pfx}noise_refiner.{n_noise_refiner}.ffn_norm1.weight"
+        )) {
             n_noise_refiner += 1;
         }
         let mut n_joint_layers = 0usize;
@@ -562,7 +591,13 @@ impl NextDiTEngine {
 
         // Pack stem & head into persistent `stem_head_vmm`
         let mut stem_b = BlobBuilder::with_capacity(64 << 20);
-        let x_embedder = pack_linear(st, &format!("{pfx}x_embedder"), DType::BF16, None, &mut stem_b)?;
+        let x_embedder = pack_linear(
+            st,
+            &format!("{pfx}x_embedder"),
+            DType::BF16,
+            None,
+            &mut stem_b,
+        )?;
         let (cap_norm_off, cap_embedder, t_in_0, t_in_2, final_adaln, final_linear) =
             if variant == NextDiTVariant::OmniGen2 {
                 let cn = pack_bf16_vec(
@@ -591,14 +626,44 @@ impl NextDiTEngine {
                     None,
                     &mut stem_b,
                 )?;
-                let fa = pack_linear(st, &format!("{pfx}norm_out.linear_1"), DType::BF16, None, &mut stem_b)?;
-                let fl = pack_linear(st, &format!("{pfx}norm_out.linear_2"), DType::BF16, None, &mut stem_b)?;
+                let fa = pack_linear(
+                    st,
+                    &format!("{pfx}norm_out.linear_1"),
+                    DType::BF16,
+                    None,
+                    &mut stem_b,
+                )?;
+                let fl = pack_linear(
+                    st,
+                    &format!("{pfx}norm_out.linear_2"),
+                    DType::BF16,
+                    None,
+                    &mut stem_b,
+                )?;
                 (cn, ce, t0, t2, fa, fl)
             } else {
                 let cn = pack_bf16_vec(st, &format!("{pfx}cap_embedder.0.weight"), &mut stem_b)?;
-                let ce = pack_linear(st, &format!("{pfx}cap_embedder.1"), DType::BF16, None, &mut stem_b)?;
-                let t0 = pack_linear(st, &format!("{pfx}t_embedder.mlp.0"), DType::BF16, None, &mut stem_b)?;
-                let t2 = pack_linear(st, &format!("{pfx}t_embedder.mlp.2"), DType::BF16, None, &mut stem_b)?;
+                let ce = pack_linear(
+                    st,
+                    &format!("{pfx}cap_embedder.1"),
+                    DType::BF16,
+                    None,
+                    &mut stem_b,
+                )?;
+                let t0 = pack_linear(
+                    st,
+                    &format!("{pfx}t_embedder.mlp.0"),
+                    DType::BF16,
+                    None,
+                    &mut stem_b,
+                )?;
+                let t2 = pack_linear(
+                    st,
+                    &format!("{pfx}t_embedder.mlp.2"),
+                    DType::BF16,
+                    None,
+                    &mut stem_b,
+                )?;
                 let fa = pack_linear(
                     st,
                     &format!("{pfx}final_layer.adaLN_modulation.1"),
@@ -617,12 +682,20 @@ impl NextDiTEngine {
             };
 
         let cap_pad_token_off = if st.contains(&format!("{pfx}cap_pad_token")) {
-            Some(pack_bf16_vec(st, &format!("{pfx}cap_pad_token"), &mut stem_b)?)
+            Some(pack_bf16_vec(
+                st,
+                &format!("{pfx}cap_pad_token"),
+                &mut stem_b,
+            )?)
         } else {
             None
         };
         let x_pad_token_off = if st.contains(&format!("{pfx}x_pad_token")) {
-            Some(pack_bf16_vec(st, &format!("{pfx}x_pad_token"), &mut stem_b)?)
+            Some(pack_bf16_vec(
+                st,
+                &format!("{pfx}x_pad_token"),
+                &mut stem_b,
+            )?)
         } else {
             None
         };
@@ -1554,13 +1627,7 @@ impl NextDiTEngine {
                 false,
             )?;
         }
-        dk_swiglu_bf16(
-            w13_buf,
-            ffn_mid_buf,
-            rows as i64,
-            ffn_dim as i64,
-            stream,
-        );
+        dk_swiglu_bf16(w13_buf, ffn_mid_buf, rows as i64, ffn_dim as i64, stream);
         exec_linear(
             backend,
             &blk.ffn_w2,
@@ -1693,7 +1760,8 @@ impl NextDiTEngine {
                     if self.window_ws.is_some() {
                         self.backend.sync_compute()?;
                     }
-                    self.window_ws = Some(GpuWindowMergeWorkspace::alloc(&self.backend, out_shape)?);
+                    self.window_ws =
+                        Some(GpuWindowMergeWorkspace::alloc(&self.backend, out_shape)?);
                 }
                 let t0 = timesteps_host.first().copied().unwrap_or(0.0);
                 let step_i = match self.window_last_t {
@@ -1745,10 +1813,12 @@ impl NextDiTEngine {
                         sub_out_ptr,
                         DType::BF16,
                     )?;
-                    self.window_ws
-                        .as_mut()
-                        .unwrap()
-                        .scatter_add_joint_window(jw, sub_out_ptr, 0, DType::BF16)?;
+                    self.window_ws.as_mut().unwrap().scatter_add_joint_window(
+                        jw,
+                        sub_out_ptr,
+                        0,
+                        DType::BF16,
+                    )?;
                 }
                 self.window_ws
                     .as_ref()
@@ -1842,7 +1912,10 @@ impl NextDiTEngine {
 
         let off_joint = next(&mut off, max_rows * dim * 2);
         let off_patch_in = next(&mut off, b * s_img_raw * patch_dim * 2);
-        let off_cap_tmp = next(&mut off, b * s_cap_raw.max(1) * self.cap_feat_dim.max(dim) * 2);
+        let off_cap_tmp = next(
+            &mut off,
+            b * s_cap_raw.max(1) * self.cap_feat_dim.max(dim) * 2,
+        );
         let off_t_freq = next(&mut off, b * 256 * 2);
         let off_t_hid = next(&mut off, b * self.t_hidden_dim * 2);
         let off_adaln_raw = next(&mut off, b * self.adaln_dim * 2);
@@ -2039,93 +2112,33 @@ impl NextDiTEngine {
                 DType::BF16,
                 InputAct::None,
                 std::ptr::null(),
-            1e-6,
-            EpilogueMode::None,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-            t_hid_buf,
-            &lscratch,
-        )?;
-        if let Some(ref rt) = self.hook_rt {
-            rt.exec_site_idx_bf16(
-                self.stem_hook_ids.t_in_0,
-                t_freq_buf,
-                t_hid_buf,
-                hook_mid,
-                b,
-                1,
+                1e-6,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
                 std::ptr::null(),
-                false,
-            )?;
-        }
-        dk_silu_bf16(
-            t_hid_buf,
-            t_hid_buf,
-            (b * self.t_hidden_dim) as i64,
-            stream,
-        );
-        exec_linear(
-            &self.backend,
-            &self.t_in_2,
-            stem_base,
-            t_hid_buf,
-            b,
-            DType::BF16,
-            InputAct::None,
-            std::ptr::null(),
-            1e-6,
-            EpilogueMode::None,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-            adaln_raw_buf,
-            &lscratch,
-        )?;
-        if let Some(ref rt) = self.hook_rt {
-            rt.exec_site_idx_bf16(
-                self.stem_hook_ids.t_in_2,
-                t_hid_buf,
-                adaln_raw_buf,
-                hook_mid,
-                b,
-                1,
                 std::ptr::null(),
-                false,
+                t_hid_buf,
+                &lscratch,
             )?;
-        }
-        dk_silu_bf16(
-            adaln_raw_buf,
-            adaln_silu_buf,
-            (b * self.adaln_dim) as i64,
-            stream,
-        );
-
-        // 2. Caption embedding (`RMSNorm(cap_feat_dim)` -> `cap_embedder` -> pad to `s_cap_pad` using `cap_pad_token`)
-        // Keep `[B, s_cap_pad, dim]` in `norm_buf` during `context_refiner`, and `[B, s_img_pad, dim]` in `w13_buf` during `noise_refiner`?
-        // Careful: `norm_buf` & `w13_buf` are block scratch! Allocate dedicated `cap_seq_buf` and `img_seq_buf`?
-        // Look: for `b == 1`, `[cap (s_cap_pad) | img (s_img_pad)]` are ALREADY contiguous sub-slices of `joint_buf` (`cap_region` and `img_region`)!.
-        // And for `b > 1`, we can refine `cap` in `joint_buf[0 .. b * s_cap_pad * dim]`? Wait: if we refine `cap` in `final_out_buf` (Wait: let's size `off_patch_in` to `b * s_cap_pad.max(s_img_pad) * dim * 2` so `patch_in_buf` holds `cap_seq [B, s_cap_pad, dim]` and `final_out_buf` holds `img_seq [B, s_img_pad, dim]`).
-        // Even better: when `b == 1` (95% of runs), zero copy is needed (`cap_region` + `img_region` IS `joint_buf`), and when `b > 1`, two `dk_copy_2d_strided_bf16` calls assemble `[B, s_cap_pad + s_img_pad, dim]` into `joint_buf`.
-
-        // Let's compute `cap_embedder` into `cap_tmp_buf [b_ctx, s_cap_raw, dim]`:
-        if s_cap_raw > 0 {
-            dk_rms_norm_bf16(
-                context_bf16_dev,
-                stem_u8.add(self.cap_norm_off) as *const c_void,
-                cap_tmp_buf,
-                (b_ctx * s_cap_raw) as i64,
-                self.cap_feat_dim as i64,
-                self.norm_eps,
-                0,
-                stream,
-            );
+            if let Some(ref rt) = self.hook_rt {
+                rt.exec_site_idx_bf16(
+                    self.stem_hook_ids.t_in_0,
+                    t_freq_buf,
+                    t_hid_buf,
+                    hook_mid,
+                    b,
+                    1,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
+            dk_silu_bf16(t_hid_buf, t_hid_buf, (b * self.t_hidden_dim) as i64, stream);
             exec_linear(
                 &self.backend,
-                &self.cap_embedder,
+                &self.t_in_2,
                 stem_base,
-                cap_tmp_buf,
-                b_ctx * s_cap_raw,
+                t_hid_buf,
+                b,
                 DType::BF16,
                 InputAct::None,
                 std::ptr::null(),
@@ -2134,64 +2147,220 @@ impl NextDiTEngine {
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 std::ptr::null(),
-                joint_buf, // temporary `[b_ctx, s_cap_raw, dim]`
+                adaln_raw_buf,
                 &lscratch,
             )?;
             if let Some(ref rt) = self.hook_rt {
                 rt.exec_site_idx_bf16(
-                    self.stem_hook_ids.cap_embedder,
-                    cap_tmp_buf,
-                    joint_buf,
+                    self.stem_hook_ids.t_in_2,
+                    t_hid_buf,
+                    adaln_raw_buf,
                     hook_mid,
-                    b_ctx,
-                    s_cap_raw,
+                    b,
+                    1,
                     std::ptr::null(),
                     false,
                 )?;
             }
-        }
+            dk_silu_bf16(
+                adaln_raw_buf,
+                adaln_silu_buf,
+                (b * self.adaln_dim) as i64,
+                stream,
+            );
 
-        // Assemble `cap_seq [b, s_cap_pad, dim]` into `q_rot_buf` (before `context_refiner`, wait: `q_rot_buf` is used inside `exec_block`).
-        // Let's place `cap_seq` right at the start of `joint_buf` (`[b, s_cap_pad, dim]`) while running `context_refiner`.
-        // Look how clean that is:
-        // Step A: Build `cap_seq [b, s_cap_pad, dim]` in `joint_buf[0 .. b * s_cap_pad * dim]` (broadcasting `b_ctx == 1 -> b` and filling `s_cap_raw..s_cap_pad` with `cap_pad_token`), then run `context_refiner` in-place on `joint_buf`.
-        // Step B: If `b > 1`, strided-scatter `cap_seq [b, s_cap_pad, dim]` to `joint_buf[b, 0..s_cap_pad, dim]` (reverse batch order `bi = b-1 down to 1` or via `norm_buf`).
-        if b_ctx == 1 && b == 1 && s_cap_pad == s_cap_raw {
-            // `joint_buf` already holds `[1, s_cap_raw, dim]`.
-        } else {
-            // Copy raw `[b_ctx, s_cap_raw, dim]` from `joint_buf` to `norm_buf`, then scatter + pad into `joint_buf [b, s_cap_pad, dim]`
+            // 2. Caption embedding (`RMSNorm(cap_feat_dim)` -> `cap_embedder` -> pad to `s_cap_pad` using `cap_pad_token`)
+            // Keep `[B, s_cap_pad, dim]` in `norm_buf` during `context_refiner`, and `[B, s_img_pad, dim]` in `w13_buf` during `noise_refiner`?
+            // Careful: `norm_buf` & `w13_buf` are block scratch! Allocate dedicated `cap_seq_buf` and `img_seq_buf`?
+            // Look: for `b == 1`, `[cap (s_cap_pad) | img (s_img_pad)]` are ALREADY contiguous sub-slices of `joint_buf` (`cap_region` and `img_region`)!.
+            // And for `b > 1`, we can refine `cap` in `joint_buf[0 .. b * s_cap_pad * dim]`? Wait: if we refine `cap` in `final_out_buf` (Wait: let's size `off_patch_in` to `b * s_cap_pad.max(s_img_pad) * dim * 2` so `patch_in_buf` holds `cap_seq [B, s_cap_pad, dim]` and `final_out_buf` holds `img_seq [B, s_img_pad, dim]`).
+            // Even better: when `b == 1` (95% of runs), zero copy is needed (`cap_region` + `img_region` IS `joint_buf`), and when `b > 1`, two `dk_copy_2d_strided_bf16` calls assemble `[B, s_cap_pad + s_img_pad, dim]` into `joint_buf`.
+
+            // Let's compute `cap_embedder` into `cap_tmp_buf [b_ctx, s_cap_raw, dim]`:
             if s_cap_raw > 0 {
-                dinkster_hal::d2d_copy_async(
-                    norm_buf,
-                    joint_buf,
-                    b_ctx * s_cap_raw * dim * 2,
-                    stream,
-                )?;
-                dk_copy_2d_strided_bf16(
-                    norm_buf,
-                    if b_ctx == 1 { 0 } else { (s_cap_raw * dim) as i64 },
-                    dim as i64,
-                    joint_buf,
-                    (s_cap_pad * dim) as i64,
-                    dim as i64,
-                    b as i32,
-                    s_cap_raw as i32,
-                    dim as i32,
+                dk_rms_norm_bf16(
+                    context_bf16_dev,
+                    stem_u8.add(self.cap_norm_off) as *const c_void,
+                    cap_tmp_buf,
+                    (b_ctx * s_cap_raw) as i64,
+                    self.cap_feat_dim as i64,
+                    self.norm_eps,
+                    0,
                     stream,
                 );
+                exec_linear(
+                    &self.backend,
+                    &self.cap_embedder,
+                    stem_base,
+                    cap_tmp_buf,
+                    b_ctx * s_cap_raw,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    1e-6,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    joint_buf, // temporary `[b_ctx, s_cap_raw, dim]`
+                    &lscratch,
+                )?;
+                if let Some(ref rt) = self.hook_rt {
+                    rt.exec_site_idx_bf16(
+                        self.stem_hook_ids.cap_embedder,
+                        cap_tmp_buf,
+                        joint_buf,
+                        hook_mid,
+                        b_ctx,
+                        s_cap_raw,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
             }
-            if s_cap_pad > s_cap_raw {
-                let pad_extra = s_cap_pad - s_cap_raw;
-                if let Some(pad_off) = self.cap_pad_token_off {
-                    let pad_src = stem_u8.add(pad_off) as *const c_void;
-                    for bi in 0..b {
+
+            // Assemble `cap_seq [b, s_cap_pad, dim]` into `q_rot_buf` (before `context_refiner`, wait: `q_rot_buf` is used inside `exec_block`).
+            // Let's place `cap_seq` right at the start of `joint_buf` (`[b, s_cap_pad, dim]`) while running `context_refiner`.
+            // Look how clean that is:
+            // Step A: Build `cap_seq [b, s_cap_pad, dim]` in `joint_buf[0 .. b * s_cap_pad * dim]` (broadcasting `b_ctx == 1 -> b` and filling `s_cap_raw..s_cap_pad` with `cap_pad_token`), then run `context_refiner` in-place on `joint_buf`.
+            // Step B: If `b > 1`, strided-scatter `cap_seq [b, s_cap_pad, dim]` to `joint_buf[b, 0..s_cap_pad, dim]` (reverse batch order `bi = b-1 down to 1` or via `norm_buf`).
+            if b_ctx == 1 && b == 1 && s_cap_pad == s_cap_raw {
+                // `joint_buf` already holds `[1, s_cap_raw, dim]`.
+            } else {
+                // Copy raw `[b_ctx, s_cap_raw, dim]` from `joint_buf` to `norm_buf`, then scatter + pad into `joint_buf [b, s_cap_pad, dim]`
+                if s_cap_raw > 0 {
+                    dinkster_hal::d2d_copy_async(
+                        norm_buf,
+                        joint_buf,
+                        b_ctx * s_cap_raw * dim * 2,
+                        stream,
+                    )?;
+                    dk_copy_2d_strided_bf16(
+                        norm_buf,
+                        if b_ctx == 1 {
+                            0
+                        } else {
+                            (s_cap_raw * dim) as i64
+                        },
+                        dim as i64,
+                        joint_buf,
+                        (s_cap_pad * dim) as i64,
+                        dim as i64,
+                        b as i32,
+                        s_cap_raw as i32,
+                        dim as i32,
+                        stream,
+                    );
+                }
+                if s_cap_pad > s_cap_raw {
+                    let pad_extra = s_cap_pad - s_cap_raw;
+                    if let Some(pad_off) = self.cap_pad_token_off {
+                        let pad_src = stem_u8.add(pad_off) as *const c_void;
+                        for bi in 0..b {
+                            dk_copy_2d_strided_bf16(
+                                pad_src,
+                                0,
+                                0, // stride 0 repeats `[1, dim]` across `pad_extra` rows!
+                                (joint_buf as *mut u8).add(((bi * s_cap_pad + s_cap_raw) * dim) * 2)
+                                    as *mut c_void,
+                                (pad_extra * dim) as i64,
+                                dim as i64,
+                                1,
+                                pad_extra as i32,
+                                dim as i32,
+                                stream,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 3. Patchify `x_dev` (`c_innermost = 1`) -> `patch_in_buf [b, s_img_raw, patch_dim]` -> `x_embedder` -> `norm_buf` -> assemble `img_seq [b, s_img_pad, dim]`
+            dk_patchify_3d_ex_to_bf16(
+                x_dev,
+                patch_in_buf,
+                b as i32,
+                c as i32,
+                1,
+                h as i32,
+                w as i32,
+                1,
+                ps as i32,
+                ps as i32,
+                1, // `c_innermost = 1` (`(pH, pW, C)`)
+                in_code,
+                stream,
+            );
+
+            // Run all blocks (`context_refiner` + `noise_refiner` + `joint layers`) in one `BlockStreamer::run_blocks` pass!
+            // Before `noise_refiner` starts (at block `n_ctx_refiner`), we prepare `img_seq`.
+            //Wait: `BlockStreamer::run_blocks` runs `bi = 0 .. blocks.len()`.
+            // If `b == 1`:
+            //   - `cap_seq` lives at `joint_buf[0 .. s_cap_pad * dim]` (`cap_region`).
+            //   - `img_seq` lives at `joint_buf[s_cap_pad * dim .. (s_cap_pad + s_img_pad) * dim]` (`img_region`)
+            //   - `context_refiner` (`0 .. n_ctx_refiner`) operates in-place on `cap_region` (`s_len = s_cap_pad`)
+            //   - `noise_refiner` (`n_ctx_refiner .. n_ctx_refiner + n_noise_refiner`) operates in-place on `img_region` (`s_len = s_img_pad`)
+            //   - `layers` (`n_ctx_refiner + n_noise_refiner .. total`) operates in-place on `joint_buf` (`s_len = s_joint`)
+            //   ZERO copies between stages when `b == 1`.
+            // And what when `b > 1` (e.g. `b == 2` batched CFG)?
+            //   If we allocate a separate `img_stage_buf [b, s_img_pad, dim]` in scratch (only `b * s_img_pad * dim * 2` bytes = ~30 MiB), then:
+            //   - Before `run_blocks`: `cap_seq [b, s_cap_pad, dim]` is in `cap_stage_buf`, AND `img_seq [b, s_img_pad, dim]` is ALREADY embedded & padded in `img_stage_buf`.
+            //   - Right after the last refiner block (`bi + 1 == n_ctx_refiner + n_noise_refiner`), one tiny `dk_copy_2d_strided_bf16` pair interleaves `cap_stage_buf` + `img_stage_buf` into `joint_buf [b, s_cap_pad + s_img_pad, dim]` (and when `b == 1`, `cap_stage_buf == cap_region` and `img_stage_buf == img_region` so ZERO copy is needed even there!)
+
+            let need_separate_stage = b > 1;
+            let (cap_stage_ptr, img_stage_ptr) = if !need_separate_stage {
+                // Embed `x` directly into `img_region`.
+                exec_linear(
+                    &self.backend,
+                    &self.x_embedder,
+                    stem_base,
+                    patch_in_buf,
+                    s_img_raw,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    1e-6,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    if s_img_pad == s_img_raw {
+                        img_region
+                    } else {
+                        norm_buf
+                    },
+                    &lscratch,
+                )?;
+                if let Some(ref rt) = self.hook_rt {
+                    rt.exec_site_idx_bf16(
+                        self.stem_hook_ids.x_embedder,
+                        patch_in_buf,
+                        if s_img_pad == s_img_raw {
+                            img_region
+                        } else {
+                            norm_buf
+                        },
+                        hook_mid,
+                        1,
+                        s_img_raw,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
+                if s_img_pad > s_img_raw {
+                    dinkster_hal::d2d_copy_async(
+                        img_region,
+                        norm_buf,
+                        s_img_raw * dim * 2,
+                        stream,
+                    )?;
+                    let pad_extra = s_img_pad - s_img_raw;
+                    if let Some(pad_off) = self.x_pad_token_off {
                         dk_copy_2d_strided_bf16(
-                            pad_src,
+                            stem_u8.add(pad_off) as *const c_void,
                             0,
-                            0, // stride 0 repeats `[1, dim]` across `pad_extra` rows!
-                            (joint_buf as *mut u8)
-                                .add(((bi * s_cap_pad + s_cap_raw) * dim) * 2)
-                                as *mut c_void,
+                            0,
+                            (img_region as *mut u8).add(s_img_raw * dim * 2) as *mut c_void,
                             (pad_extra * dim) as i64,
                             dim as i64,
                             1,
@@ -2201,50 +2370,294 @@ impl NextDiTEngine {
                         );
                     }
                 }
+                (cap_region, img_region)
+            } else {
+                let cap_st = base.add(off_extra_stage) as *mut c_void;
+                let img_st = base.add(off_extra_stage + b * s_cap_pad * dim * 2) as *mut c_void;
+                dinkster_hal::d2d_copy_async(cap_st, joint_buf, b * s_cap_pad * dim * 2, stream)?;
+                exec_linear(
+                    &self.backend,
+                    &self.x_embedder,
+                    stem_base,
+                    patch_in_buf,
+                    b * s_img_raw,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    1e-6,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    norm_buf,
+                    &lscratch,
+                )?;
+                if let Some(ref rt) = self.hook_rt {
+                    rt.exec_site_idx_bf16(
+                        self.stem_hook_ids.x_embedder,
+                        patch_in_buf,
+                        norm_buf,
+                        hook_mid,
+                        b,
+                        s_img_raw,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
+                dk_copy_2d_strided_bf16(
+                    norm_buf,
+                    (s_img_raw * dim) as i64,
+                    dim as i64,
+                    img_st,
+                    (s_img_pad * dim) as i64,
+                    dim as i64,
+                    b as i32,
+                    s_img_raw as i32,
+                    dim as i32,
+                    stream,
+                );
+                if s_img_pad > s_img_raw {
+                    let pad_extra = s_img_pad - s_img_raw;
+                    if let Some(pad_off) = self.x_pad_token_off {
+                        let pad_src = stem_u8.add(pad_off) as *const c_void;
+                        for bi in 0..b {
+                            dk_copy_2d_strided_bf16(
+                                pad_src,
+                                0,
+                                0,
+                                (img_st as *mut u8).add(((bi * s_img_pad + s_img_raw) * dim) * 2)
+                                    as *mut c_void,
+                                (pad_extra * dim) as i64,
+                                dim as i64,
+                                1,
+                                pad_extra as i32,
+                                dim as i32,
+                                stream,
+                            );
+                        }
+                    }
+                }
+                (cap_st, img_st)
+            };
+
+            let graph_sig = if !capturing_whole_step && !has_ctrl && self.warmed_sigs.contains(&sig)
+            {
+                Some(sig)
+            } else {
+                None
+            };
+
+            let blocks_ref = &self.blocks;
+            let bhooks_ref = &self.block_hook_ids;
+            let hook_rt_ref = self.hook_rt.as_ref();
+            let ctrl_hooks_ref = &self.control_hooks;
+            let n_ctx_ref = self.n_ctx_refiner;
+            let n_nr_ref = self.n_noise_refiner;
+            let n_jl_ref = self.n_joint_layers;
+            let h_tok = (h + self.patch_size - 1) / self.patch_size;
+            let w_tok = (w + self.patch_size - 1) / self.patch_size;
+            let n_heads = self.n_heads;
+            let n_kv_heads = self.n_kv_heads;
+            let head_dim = self.head_dim;
+            let ffn_dim = self.ffn_dim;
+            let adaln_dim = self.adaln_dim;
+            let norm_eps = self.norm_eps;
+            let qk_eps = self.qk_eps;
+            let last_refiner_idx = (self.n_ctx_refiner + self.n_noise_refiner).saturating_sub(1);
+            let has_refiners = (self.n_ctx_refiner + self.n_noise_refiner) > 0;
+            let res_ptrs: Vec<Option<*const c_void>> = (0..blocks_ref.len())
+                .map(|i| self.streamer.resident_block_ptr(i))
+                .collect();
+            let mod_slots = [mod_buf0, mod_buf1];
+
+            self.streamer.run_all(graph_sig, |bi, w_ptr, be| {
+                let blk = &blocks_ref[bi];
+                let bh = &bhooks_ref[bi];
+                if has_ctrl && bi == n_ctx_ref && n_nr_ref > 0 {
+                    for &hk in ctrl_hooks_ref {
+                        (&mut *hk).on_pre_noise_refiner(
+                            be,
+                            img_stage_ptr as *const c_void,
+                            noise_pe_ptr,
+                            adaln_raw_buf,
+                            adaln_silu_buf,
+                            b,
+                            s_img_raw,
+                            s_img_pad,
+                            h_tok,
+                            w_tok,
+                        )?;
+                    }
+                }
+                if has_ctrl && bi == n_ctx_ref + n_nr_ref {
+                    for &hk in ctrl_hooks_ref {
+                        (&mut *hk).on_pre_joint_layers(
+                            be,
+                            joint_buf as *const c_void,
+                            s_cap_pad,
+                            b,
+                            s_img_raw,
+                            s_img_pad,
+                        )?;
+                    }
+                }
+                let (act_buf, s_len, pe_p) = match blk.stage {
+                    NextDiTStageKind::ContextRefiner => (cap_stage_ptr, s_cap_pad, cap_pe_ptr),
+                    NextDiTStageKind::NoiseRefiner => (img_stage_ptr, s_img_pad, noise_pe_ptr),
+                    NextDiTStageKind::JointLayer => (joint_buf, s_joint, joint_pe_ptr),
+                };
+                let fused_from_prev = !has_ctrl
+                    && bi > 0
+                    && res_ptrs[bi - 1].is_some()
+                    && res_ptrs[bi].is_some()
+                    && blocks_ref[bi - 1].stage == blk.stage;
+                let fuse_into_next = if !has_ctrl
+                    && bi + 1 < blocks_ref.len()
+                    && res_ptrs[bi].is_some()
+                    && blocks_ref[bi + 1].stage == blk.stage
+                {
+                    res_ptrs[bi + 1].map(|nw| (&blocks_ref[bi + 1], &bhooks_ref[bi + 1], nw))
+                } else {
+                    None
+                };
+                let _sink_hint = dinkster_kernels::AttentionSinkHintGuard::new(
+                    if blk.stage == NextDiTStageKind::JointLayer {
+                        s_cap_pad as u32
+                    } else {
+                        0
+                    },
+                );
+                Self::exec_block(
+                    be,
+                    blk,
+                    bh,
+                    hook_rt_ref,
+                    hook_mid,
+                    w_ptr,
+                    act_buf,
+                    s_len,
+                    b,
+                    dim,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    ffn_dim,
+                    adaln_dim,
+                    norm_eps,
+                    qk_eps,
+                    pe_p,
+                    adaln_raw_buf,
+                    adaln_silu_buf,
+                    mod_slots[bi & 1],
+                    mod_slots[(bi + 1) & 1],
+                    fused_from_prev,
+                    fuse_into_next,
+                    norm_buf,
+                    qkv_buf,
+                    q_rot_buf,
+                    k_rot_buf,
+                    attn_out_buf,
+                    w13_buf,
+                    ffn_mid_buf,
+                    &lscratch,
+                )?;
+                if has_ctrl && blk.stage == NextDiTStageKind::NoiseRefiner {
+                    let ri = bi - n_ctx_ref;
+                    for &hk in ctrl_hooks_ref {
+                        (&mut *hk).on_after_noise_refiner(
+                            be,
+                            ri,
+                            img_stage_ptr,
+                            noise_pe_ptr,
+                            adaln_raw_buf,
+                            adaln_silu_buf,
+                            b,
+                            s_img_raw,
+                            s_img_pad,
+                            h_tok,
+                            w_tok,
+                        )?;
+                    }
+                }
+                if has_ctrl && blk.stage == NextDiTStageKind::JointLayer {
+                    let li = bi - (n_ctx_ref + n_nr_ref);
+                    for &hk in ctrl_hooks_ref {
+                        (&mut *hk).on_after_joint_layer(
+                            be,
+                            li,
+                            n_jl_ref,
+                            joint_buf,
+                            s_cap_pad,
+                            noise_pe_ptr,
+                            adaln_raw_buf,
+                            adaln_silu_buf,
+                            b,
+                            s_img_raw,
+                            s_img_pad,
+                            h_tok,
+                            w_tok,
+                        )?;
+                    }
+                }
+                if need_separate_stage && has_refiners && bi == last_refiner_idx {
+                    dk_copy_2d_strided_bf16(
+                        cap_stage_ptr,
+                        (s_cap_pad * dim) as i64,
+                        dim as i64,
+                        joint_buf,
+                        (s_joint * dim) as i64,
+                        dim as i64,
+                        b as i32,
+                        s_cap_pad as i32,
+                        dim as i32,
+                        be.compute_stream(),
+                    );
+                    dk_copy_2d_strided_bf16(
+                        img_stage_ptr,
+                        (s_img_pad * dim) as i64,
+                        dim as i64,
+                        (joint_buf as *mut u8).add(s_cap_pad * dim * 2) as *mut c_void,
+                        (s_joint * dim) as i64,
+                        dim as i64,
+                        b as i32,
+                        s_img_pad as i32,
+                        dim as i32,
+                        be.compute_stream(),
+                    );
+                }
+                Ok(())
+            })?;
+            if !has_ctrl {
+                self.warmed_sigs.insert(sig);
             }
-        }
 
-        // 3. Patchify `x_dev` (`c_innermost = 1`) -> `patch_in_buf [b, s_img_raw, patch_dim]` -> `x_embedder` -> `norm_buf` -> assemble `img_seq [b, s_img_pad, dim]`
-        dk_patchify_3d_ex_to_bf16(
-            x_dev,
-            patch_in_buf,
-            b as i32,
-            c as i32,
-            1,
-            h as i32,
-            w as i32,
-            1,
-            ps as i32,
-            ps as i32,
-            1, // `c_innermost = 1` (`(pH, pW, C)`)
-            in_code,
-            stream,
-        );
+            // 4. Final Layer:
+            // Extract image slice `[B, s_img_raw, dim]` from `joint_buf[:, s_cap_pad : s_cap_pad + s_img_raw, :]`
+            let img_final_in = if b == 1 {
+                (joint_buf as *const u8).add(s_cap_pad * dim * 2) as *const c_void
+            } else {
+                dk_copy_2d_strided_bf16(
+                    (joint_buf as *const u8).add(s_cap_pad * dim * 2) as *const c_void,
+                    (s_joint * dim) as i64,
+                    dim as i64,
+                    norm_buf,
+                    (s_img_raw * dim) as i64,
+                    dim as i64,
+                    b as i32,
+                    s_img_raw as i32,
+                    dim as i32,
+                    stream,
+                );
+                norm_buf as *const c_void
+            };
 
-        // Run all blocks (`context_refiner` + `noise_refiner` + `joint layers`) in one `BlockStreamer::run_blocks` pass!
-        // Before `noise_refiner` starts (at block `n_ctx_refiner`), we prepare `img_seq`.
-        //Wait: `BlockStreamer::run_blocks` runs `bi = 0 .. blocks.len()`.
-        // If `b == 1`:
-        //   - `cap_seq` lives at `joint_buf[0 .. s_cap_pad * dim]` (`cap_region`).
-        //   - `img_seq` lives at `joint_buf[s_cap_pad * dim .. (s_cap_pad + s_img_pad) * dim]` (`img_region`)
-        //   - `context_refiner` (`0 .. n_ctx_refiner`) operates in-place on `cap_region` (`s_len = s_cap_pad`)
-        //   - `noise_refiner` (`n_ctx_refiner .. n_ctx_refiner + n_noise_refiner`) operates in-place on `img_region` (`s_len = s_img_pad`)
-        //   - `layers` (`n_ctx_refiner + n_noise_refiner .. total`) operates in-place on `joint_buf` (`s_len = s_joint`)
-        //   ZERO copies between stages when `b == 1`.
-        // And what when `b > 1` (e.g. `b == 2` batched CFG)?
-        //   If we allocate a separate `img_stage_buf [b, s_img_pad, dim]` in scratch (only `b * s_img_pad * dim * 2` bytes = ~30 MiB), then:
-        //   - Before `run_blocks`: `cap_seq [b, s_cap_pad, dim]` is in `cap_stage_buf`, AND `img_seq [b, s_img_pad, dim]` is ALREADY embedded & padded in `img_stage_buf`.
-        //   - Right after the last refiner block (`bi + 1 == n_ctx_refiner + n_noise_refiner`), one tiny `dk_copy_2d_strided_bf16` pair interleaves `cap_stage_buf` + `img_stage_buf` into `joint_buf [b, s_cap_pad + s_img_pad, dim]` (and when `b == 1`, `cap_stage_buf == cap_region` and `img_stage_buf == img_region` so ZERO copy is needed even there!)
-
-        let need_separate_stage = b > 1;
-        let (cap_stage_ptr, img_stage_ptr) = if !need_separate_stage {
-            // Embed `x` directly into `img_region`.
+            // `scale = final_adaln(SiLU(adaln_raw))` (`[B, dim]`)
             exec_linear(
                 &self.backend,
-                &self.x_embedder,
+                &self.final_adaln,
                 stem_base,
-                patch_in_buf,
-                s_img_raw,
+                adaln_silu_buf,
+                b,
                 DType::BF16,
                 InputAct::None,
                 std::ptr::null(),
@@ -2253,62 +2666,48 @@ impl NextDiTEngine {
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 std::ptr::null(),
-                if s_img_pad == s_img_raw {
-                    img_region
-                } else {
-                    norm_buf
-                },
+                mod_buf,
                 &lscratch,
             )?;
             if let Some(ref rt) = self.hook_rt {
                 rt.exec_site_idx_bf16(
-                    self.stem_hook_ids.x_embedder,
-                    patch_in_buf,
-                    if s_img_pad == s_img_raw {
-                        img_region
-                    } else {
-                        norm_buf
-                    },
+                    self.stem_hook_ids.final_adaln,
+                    adaln_silu_buf,
+                    mod_buf,
                     hook_mid,
+                    b,
                     1,
-                    s_img_raw,
                     std::ptr::null(),
                     false,
                 )?;
             }
-            if s_img_pad > s_img_raw {
-                dinkster_hal::d2d_copy_async(
-                    img_region,
-                    norm_buf,
-                    s_img_raw * dim * 2,
-                    stream,
-                )?;
-                let pad_extra = s_img_pad - s_img_raw;
-                if let Some(pad_off) = self.x_pad_token_off {
-                    dk_copy_2d_strided_bf16(
-                        stem_u8.add(pad_off) as *const c_void,
-                        0,
-                        0,
-                        (img_region as *mut u8).add(s_img_raw * dim * 2) as *mut c_void,
-                        (pad_extra * dim) as i64,
-                        dim as i64,
-                        1,
-                        pad_extra as i32,
-                        dim as i32,
-                        stream,
-                    );
-                }
-            }
-            (cap_region, img_region)
-        } else {
-            let cap_st = base.add(off_extra_stage) as *mut c_void;
-            let img_st = base.add(off_extra_stage + b * s_cap_pad * dim * 2) as *mut c_void;
-            dinkster_hal::d2d_copy_async(cap_st, joint_buf, b * s_cap_pad * dim * 2, stream)?;
+
+            // `LayerNorm(x, affine=False, eps=1e-6) * (1 + scale)` (`shift = null`)
+            dk_layernorm_adaln_bf16(
+                img_final_in,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0,
+                mod_buf,
+                dim as i64,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                q_rot_buf,
+                b as i32,
+                s_img_raw as i32,
+                dim as i32,
+                1e-6,
+                stream,
+            );
             exec_linear(
                 &self.backend,
-                &self.x_embedder,
+                &self.final_linear,
                 stem_base,
-                patch_in_buf,
+                q_rot_buf,
                 b * s_img_raw,
                 DType::BF16,
                 InputAct::None,
@@ -2318,14 +2717,14 @@ impl NextDiTEngine {
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 std::ptr::null(),
-                norm_buf,
+                final_out_buf,
                 &lscratch,
             )?;
             if let Some(ref rt) = self.hook_rt {
                 rt.exec_site_idx_bf16(
-                    self.stem_hook_ids.x_embedder,
-                    patch_in_buf,
-                    norm_buf,
+                    self.stem_hook_ids.final_linear,
+                    q_rot_buf,
+                    final_out_buf,
                     hook_mid,
                     b,
                     s_img_raw,
@@ -2333,359 +2732,31 @@ impl NextDiTEngine {
                     false,
                 )?;
             }
-            dk_copy_2d_strided_bf16(
-                norm_buf,
-                (s_img_raw * dim) as i64,
-                dim as i64,
-                img_st,
-                (s_img_pad * dim) as i64,
-                dim as i64,
-                b as i32,
-                s_img_raw as i32,
-                dim as i32,
-                stream,
-            );
-            if s_img_pad > s_img_raw {
-                let pad_extra = s_img_pad - s_img_raw;
-                if let Some(pad_off) = self.x_pad_token_off {
-                    let pad_src = stem_u8.add(pad_off) as *const c_void;
-                    for bi in 0..b {
-                        dk_copy_2d_strided_bf16(
-                            pad_src,
-                            0,
-                            0,
-                            (img_st as *mut u8)
-                                .add(((bi * s_img_pad + s_img_raw) * dim) * 2)
-                                as *mut c_void,
-                            (pad_extra * dim) as i64,
-                            dim as i64,
-                            1,
-                            pad_extra as i32,
-                            dim as i32,
-                            stream,
-                        );
-                    }
-                }
-            }
-            (cap_st, img_st)
-        };
 
-        let graph_sig = if !capturing_whole_step && !has_ctrl && self.warmed_sigs.contains(&sig) {
-            Some(sig)
-        } else {
-            None
-        };
-
-        let blocks_ref = &self.blocks;
-        let bhooks_ref = &self.block_hook_ids;
-        let hook_rt_ref = self.hook_rt.as_ref();
-        let ctrl_hooks_ref = &self.control_hooks;
-        let n_ctx_ref = self.n_ctx_refiner;
-        let n_nr_ref = self.n_noise_refiner;
-        let n_jl_ref = self.n_joint_layers;
-        let h_tok = (h + self.patch_size - 1) / self.patch_size;
-        let w_tok = (w + self.patch_size - 1) / self.patch_size;
-        let n_heads = self.n_heads;
-        let n_kv_heads = self.n_kv_heads;
-        let head_dim = self.head_dim;
-        let ffn_dim = self.ffn_dim;
-        let adaln_dim = self.adaln_dim;
-        let norm_eps = self.norm_eps;
-        let qk_eps = self.qk_eps;
-        let last_refiner_idx = (self.n_ctx_refiner + self.n_noise_refiner).saturating_sub(1);
-        let has_refiners = (self.n_ctx_refiner + self.n_noise_refiner) > 0;
-        let res_ptrs: Vec<Option<*const c_void>> = (0..blocks_ref.len())
-            .map(|i| self.streamer.resident_block_ptr(i))
-            .collect();
-        let mod_slots = [mod_buf0, mod_buf1];
-
-        self.streamer.run_all(graph_sig, |bi, w_ptr, be| {
-            let blk = &blocks_ref[bi];
-            let bh = &bhooks_ref[bi];
-            if has_ctrl && bi == n_ctx_ref && n_nr_ref > 0 {
-                for &hk in ctrl_hooks_ref {
-                    (&mut *hk).on_pre_noise_refiner(
-                        be,
-                        img_stage_ptr as *const c_void,
-                        noise_pe_ptr,
-                        adaln_raw_buf,
-                        adaln_silu_buf,
-                        b,
-                        s_img_raw,
-                        s_img_pad,
-                        h_tok,
-                        w_tok,
-                    )?;
-                }
-            }
-            if has_ctrl && bi == n_ctx_ref + n_nr_ref {
-                for &hk in ctrl_hooks_ref {
-                    (&mut *hk).on_pre_joint_layers(
-                        be,
-                        joint_buf as *const c_void,
-                        s_cap_pad,
-                        b,
-                        s_img_raw,
-                        s_img_pad,
-                    )?;
-                }
-            }
-            let (act_buf, s_len, pe_p) = match blk.stage {
-                NextDiTStageKind::ContextRefiner => (cap_stage_ptr, s_cap_pad, cap_pe_ptr),
-                NextDiTStageKind::NoiseRefiner => (img_stage_ptr, s_img_pad, noise_pe_ptr),
-                NextDiTStageKind::JointLayer => (joint_buf, s_joint, joint_pe_ptr),
-            };
-            let fused_from_prev = !has_ctrl
-                && bi > 0
-                && res_ptrs[bi - 1].is_some()
-                && res_ptrs[bi].is_some()
-                && blocks_ref[bi - 1].stage == blk.stage;
-            let fuse_into_next = if !has_ctrl
-                && bi + 1 < blocks_ref.len()
-                && res_ptrs[bi].is_some()
-                && blocks_ref[bi + 1].stage == blk.stage
-            {
-                res_ptrs[bi + 1].map(|nw| (&blocks_ref[bi + 1], &bhooks_ref[bi + 1], nw))
-            } else {
-                None
-            };
-            let _sink_hint = dinkster_kernels::AttentionSinkHintGuard::new(
-                if blk.stage == NextDiTStageKind::JointLayer {
-                    s_cap_pad as u32
-                } else {
-                    0
-                },
-            );
-            Self::exec_block(
-                be,
-                blk,
-                bh,
-                hook_rt_ref,
-                hook_mid,
-                w_ptr,
-                act_buf,
-                s_len,
-                b,
-                dim,
-                n_heads,
-                n_kv_heads,
-                head_dim,
-                ffn_dim,
-                adaln_dim,
-                norm_eps,
-                qk_eps,
-                pe_p,
-                adaln_raw_buf,
-                adaln_silu_buf,
-                mod_slots[bi & 1],
-                mod_slots[(bi + 1) & 1],
-                fused_from_prev,
-                fuse_into_next,
-                norm_buf,
-                qkv_buf,
-                q_rot_buf,
-                k_rot_buf,
-                attn_out_buf,
-                w13_buf,
-                ffn_mid_buf,
-                &lscratch,
-            )?;
-            if has_ctrl && blk.stage == NextDiTStageKind::NoiseRefiner {
-                let ri = bi - n_ctx_ref;
-                for &hk in ctrl_hooks_ref {
-                    (&mut *hk).on_after_noise_refiner(
-                        be,
-                        ri,
-                        img_stage_ptr,
-                        noise_pe_ptr,
-                        adaln_raw_buf,
-                        adaln_silu_buf,
-                        b,
-                        s_img_raw,
-                        s_img_pad,
-                        h_tok,
-                        w_tok,
-                    )?;
-                }
-            }
-            if has_ctrl && blk.stage == NextDiTStageKind::JointLayer {
-                let li = bi - (n_ctx_ref + n_nr_ref);
-                for &hk in ctrl_hooks_ref {
-                    (&mut *hk).on_after_joint_layer(
-                        be,
-                        li,
-                        n_jl_ref,
-                        joint_buf,
-                        s_cap_pad,
-                        noise_pe_ptr,
-                        adaln_raw_buf,
-                        adaln_silu_buf,
-                        b,
-                        s_img_raw,
-                        s_img_pad,
-                        h_tok,
-                        w_tok,
-                    )?;
-                }
-            }
-            if need_separate_stage && has_refiners && bi == last_refiner_idx {
-                dk_copy_2d_strided_bf16(
-                    cap_stage_ptr,
-                    (s_cap_pad * dim) as i64,
-                    dim as i64,
-                    joint_buf,
-                    (s_joint * dim) as i64,
-                    dim as i64,
-                    b as i32,
-                    s_cap_pad as i32,
-                    dim as i32,
-                    be.compute_stream(),
-                );
-                dk_copy_2d_strided_bf16(
-                    img_stage_ptr,
-                    (s_img_pad * dim) as i64,
-                    dim as i64,
-                    (joint_buf as *mut u8).add(s_cap_pad * dim * 2) as *mut c_void,
-                    (s_joint * dim) as i64,
-                    dim as i64,
-                    b as i32,
-                    s_img_pad as i32,
-                    dim as i32,
-                    be.compute_stream(),
-                );
-            }
-            Ok(())
-        })?;
-        if !has_ctrl {
-            self.warmed_sigs.insert(sig);
-        }
-
-        // 4. Final Layer:
-        // Extract image slice `[B, s_img_raw, dim]` from `joint_buf[:, s_cap_pad : s_cap_pad + s_img_raw, :]`
-        let img_final_in = if b == 1 {
-            (joint_buf as *const u8).add(s_cap_pad * dim * 2) as *const c_void
-        } else {
-            dk_copy_2d_strided_bf16(
-                (joint_buf as *const u8).add(s_cap_pad * dim * 2) as *const c_void,
-                (s_joint * dim) as i64,
-                dim as i64,
-                norm_buf,
-                (s_img_raw * dim) as i64,
-                dim as i64,
-                b as i32,
-                s_img_raw as i32,
-                dim as i32,
-                stream,
-            );
-            norm_buf as *const c_void
-        };
-
-        // `scale = final_adaln(SiLU(adaln_raw))` (`[B, dim]`)
-        exec_linear(
-            &self.backend,
-            &self.final_adaln,
-            stem_base,
-            adaln_silu_buf,
-            b,
-            DType::BF16,
-            InputAct::None,
-            std::ptr::null(),
-            1e-6,
-            EpilogueMode::None,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-            mod_buf,
-            &lscratch,
-        )?;
-        if let Some(ref rt) = self.hook_rt {
-            rt.exec_site_idx_bf16(
-                self.stem_hook_ids.final_adaln,
-                adaln_silu_buf,
-                mod_buf,
-                hook_mid,
-                b,
-                1,
-                std::ptr::null(),
-                false,
-            )?;
-        }
-
-        // `LayerNorm(x, affine=False, eps=1e-6) * (1 + scale)` (`shift = null`)
-        dk_layernorm_adaln_bf16(
-            img_final_in,
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            0,
-            mod_buf,
-            dim as i64,
-            0,
-            std::ptr::null(),
-            std::ptr::null(),
-            1,
-            q_rot_buf,
-            b as i32,
-            s_img_raw as i32,
-            dim as i32,
-            1e-6,
-            stream,
-        );
-        exec_linear(
-            &self.backend,
-            &self.final_linear,
-            stem_base,
-            q_rot_buf,
-            b * s_img_raw,
-            DType::BF16,
-            InputAct::None,
-            std::ptr::null(),
-            1e-6,
-            EpilogueMode::None,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-            final_out_buf,
-            &lscratch,
-        )?;
-        if let Some(ref rt) = self.hook_rt {
-            rt.exec_site_idx_bf16(
-                self.stem_hook_ids.final_linear,
-                q_rot_buf,
+            dk_unpatchify_3d_from_bf16(
                 final_out_buf,
-                hook_mid,
-                b,
-                s_img_raw,
-                std::ptr::null(),
-                false,
-            )?;
-        }
-
-        dk_unpatchify_3d_from_bf16(
-            final_out_buf,
-            (s_img_raw * patch_dim) as i64,
-            out_dev,
-            b as i32,
-            self.out_channels as i32,
-            1,
-            h as i32,
-            w as i32,
-            1,
-            ps as i32,
-            ps as i32,
-            1, // `c_innermost = 1`
-            out_code,
-            stream,
-        );
-        // Both `NextDiT` (`model.py:892`) and `OmniGen2` (`omnigen2.py:467`) return `-img`.
-        dk_negate_inplace_any(
-            out_dev,
-            (b * self.out_channels * h * w) as i64,
-            out_code,
-            stream,
-        );
-        Ok(())
+                (s_img_raw * patch_dim) as i64,
+                out_dev,
+                b as i32,
+                self.out_channels as i32,
+                1,
+                h as i32,
+                w as i32,
+                1,
+                ps as i32,
+                ps as i32,
+                1, // `c_innermost = 1`
+                out_code,
+                stream,
+            );
+            // Both `NextDiT` (`model.py:892`) and `OmniGen2` (`omnigen2.py:467`) return `-img`.
+            dk_negate_inplace_any(
+                out_dev,
+                (b * self.out_channels * h * w) as i64,
+                out_code,
+                stream,
+            );
+            Ok(())
         })();
 
         if capturing_whole_step {
@@ -2744,7 +2815,10 @@ impl NextDiTEngine {
         }
         let x_vmm = VmmAllocation::alloc(&self.backend, (x_f32.len() * 4).max(256))?;
         let out_vmm = VmmAllocation::alloc(&self.backend, (x_f32.len() * 4).max(256))?;
-        let ctx_bf16: Vec<half::bf16> = context_f32.iter().map(|&v| half::bf16::from_f32(v)).collect();
+        let ctx_bf16: Vec<half::bf16> = context_f32
+            .iter()
+            .map(|&v| half::bf16::from_f32(v))
+            .collect();
         let ctx_vmm = VmmAllocation::alloc(&self.backend, (ctx_bf16.len() * 2).max(256))?;
 
         let stream = self.backend.compute_stream();
@@ -2826,7 +2900,11 @@ impl ParkableStage for NextDiTEngine {
             freed += v.mapped_bytes();
         }
         self.window_sub_cap = 0;
-        freed += park_vmm_with_mirror(&self.backend, &mut self.stem_head_vmm, &mut self.stem_head_mirror)?;
+        freed += park_vmm_with_mirror(
+            &self.backend,
+            &mut self.stem_head_vmm,
+            &mut self.stem_head_mirror,
+        )?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -2837,7 +2915,11 @@ impl ParkableStage for NextDiTEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += resume_vmm_from_mirror(&self.backend, &mut self.stem_head_vmm, &self.stem_head_mirror)?;
+        mapped += resume_vmm_from_mirror(
+            &self.backend,
+            &mut self.stem_head_vmm,
+            &self.stem_head_mirror,
+        )?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)

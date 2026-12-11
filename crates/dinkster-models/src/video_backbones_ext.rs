@@ -16,14 +16,12 @@ use dinkster_kernels::{
     dk_layernorm_adaln_bf16, dk_negate_inplace_any, dk_patchify_3d_to_bf16,
     dk_qk_rms_rope_split_half_bf16, dk_rms_modulate_bf16, dk_rms_norm_bf16,
     dk_rms_rope_2x2_strided_bf16, dk_rms_tanh_gated_residual_bf16, dk_rope_per_head_bf16,
-    dk_silu_bf16, dk_swiglu_bf16, dk_unpatchify_3d_from_bf16,
-    flash_attn_bf16_checked, flash_attn_bf16_strided_out_checked, EpilogueMode, InputAct,
+    dk_silu_bf16, dk_swiglu_bf16, dk_unpatchify_3d_from_bf16, flash_attn_bf16_checked,
+    flash_attn_bf16_strided_out_checked, EpilogueMode, InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
 use dinkster_nn::orchestrator::{park_vmm_with_mirror, resume_vmm_from_mirror, ParkableStage};
-use dinkster_nn::runtime_ext::{
-    flash_attn_bf16_pag_aware, flash_attn_bf16_strided_out_pag_aware,
-};
+use dinkster_nn::runtime_ext::{flash_attn_bf16_pag_aware, flash_attn_bf16_strided_out_pag_aware};
 use dinkster_nn::window_plan::WindowPlanLayer;
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, par_copy_bytes,
@@ -114,7 +112,10 @@ fn pack_conv_as_linear(
     let wk = format!("{prefix}.weight");
     let meta = st.meta(&wk)?;
     if meta.shape.len() < 2 {
-        bail!("Expected >=2D conv/linear weight at {wk}, got {:?}", meta.shape);
+        bail!(
+            "Expected >=2D conv/linear weight at {wk}, got {:?}",
+            meta.shape
+        );
     }
     let out_features = meta.shape[0];
     let in_features: usize = meta.shape[1..].iter().product();
@@ -501,7 +502,8 @@ impl HunyuanVideoEngine {
         let pfx = detect_hyv_prefix(st)?;
         let mut stem = BlobBuilder::with_capacity(192 << 20);
 
-        let (img_in, img_w_shape) = pack_conv_as_linear(st, &format!("{pfx}img_in.proj"), &mut stem)?;
+        let (img_in, img_w_shape) =
+            pack_conv_as_linear(st, &format!("{pfx}img_in.proj"), &mut stem)?;
         if img_w_shape.len() != 5 {
             bail!("Expected 5D HunyuanVideo img_in.proj.weight, got {img_w_shape:?}");
         }
@@ -578,10 +580,7 @@ impl HunyuanVideoEngine {
             let norm1_b_off = pack_bf16_tensor(st, &format!("{rp}.norm1.bias"), &mut stem)?;
             let (qkv, _) = pack_linear_any(
                 st,
-                &[
-                    format!("{rp}.self_attn.qkv"),
-                    format!("{rp}.self_attn_qkv"),
-                ],
+                &[format!("{rp}.self_attn.qkv"), format!("{rp}.self_attn_qkv")],
                 &mut stem,
             )?;
             let (proj, _) = pack_linear_any(
@@ -623,10 +622,28 @@ impl HunyuanVideoEngine {
                 pack_bf16_tensor(st, &format!("{pfx}byt5_in.layernorm.weight"), &mut stem)?;
             let ln_b_off =
                 pack_bf16_tensor(st, &format!("{pfx}byt5_in.layernorm.bias"), &mut stem)?;
-            let fc1 = pack_linear(st, &format!("{pfx}byt5_in.fc1"), DType::BF16, None, &mut stem)?;
+            let fc1 = pack_linear(
+                st,
+                &format!("{pfx}byt5_in.fc1"),
+                DType::BF16,
+                None,
+                &mut stem,
+            )?;
             let in_dim = fc1.in_features;
-            let fc2 = pack_linear(st, &format!("{pfx}byt5_in.fc2"), DType::BF16, None, &mut stem)?;
-            let fc3 = pack_linear(st, &format!("{pfx}byt5_in.fc3"), DType::BF16, None, &mut stem)?;
+            let fc2 = pack_linear(
+                st,
+                &format!("{pfx}byt5_in.fc2"),
+                DType::BF16,
+                None,
+                &mut stem,
+            )?;
+            let fc3 = pack_linear(
+                st,
+                &format!("{pfx}byt5_in.fc3"),
+                DType::BF16,
+                None,
+                &mut stem,
+            )?;
             Some(HyvByt5Embedder {
                 ln_w_off,
                 ln_b_off,
@@ -741,11 +758,15 @@ impl HunyuanVideoEngine {
         let stem_vmm = upload_host_blob_to_vmm(backend, &stem_vec)?;
 
         let mut num_double = 0usize;
-        while st.contains(&format!("{pfx}double_blocks.{num_double}.img_attn.proj.weight"))
-            || st.contains(&format!("{pfx}double_blocks.{num_double}.img_attn_proj.weight"))
-            || st.contains(&format!("{pfx}double_blocks.{num_double}.img_attn.proj.qweight"))
-            || st.contains(&format!("{pfx}double_blocks.{num_double}.img_attn_proj.qweight"))
-        {
+        while st.contains(&format!(
+            "{pfx}double_blocks.{num_double}.img_attn.proj.weight"
+        )) || st.contains(&format!(
+            "{pfx}double_blocks.{num_double}.img_attn_proj.weight"
+        )) || st.contains(&format!(
+            "{pfx}double_blocks.{num_double}.img_attn.proj.qweight"
+        )) || st.contains(&format!(
+            "{pfx}double_blocks.{num_double}.img_attn_proj.qweight"
+        )) {
             num_double += 1;
         }
         let mut num_single = 0usize;
@@ -880,7 +901,8 @@ impl HunyuanVideoEngine {
                 }
                 HyvBlockSpec::Single(sb) => {
                     mlp_dim = mlp_dim.max(sb.mlp_dim);
-                    has_int8 |= sb.linear1.needs_quant_scratch() || sb.linear2.needs_quant_scratch();
+                    has_int8 |=
+                        sb.linear1.needs_quant_scratch() || sb.linear2.needs_quant_scratch();
                     let si = bi - num_double;
                     hook_targets.push(LayerTargetDesc::single(
                         format!("single.{si}.linear1"),
@@ -1188,12 +1210,20 @@ impl HunyuanVideoEngine {
             }
             if fp.clean_2x_f32.is_some() {
                 let (tf, th, tw) = fp.clean_2x_fhw;
-                fp_grid_2x = (tf.div_ceil(2 * pt), th.div_ceil(2 * ph), tw.div_ceil(2 * pw));
+                fp_grid_2x = (
+                    tf.div_ceil(2 * pt),
+                    th.div_ceil(2 * ph),
+                    tw.div_ceil(2 * pw),
+                );
                 fp_tokens_2x = fp_grid_2x.0 * fp_grid_2x.1 * fp_grid_2x.2;
             }
             if fp.clean_4x_f32.is_some() {
                 let (tf, th, tw) = fp.clean_4x_fhw;
-                fp_grid_4x = (tf.div_ceil(4 * pt), th.div_ceil(4 * ph), tw.div_ceil(4 * pw));
+                fp_grid_4x = (
+                    tf.div_ceil(4 * pt),
+                    th.div_ceil(4 * ph),
+                    tw.div_ceil(4 * pw),
+                );
                 fp_tokens_4x = fp_grid_4x.0 * fp_grid_4x.1 * fp_grid_4x.2;
             }
         }
@@ -1248,7 +1278,10 @@ impl HunyuanVideoEngine {
         let pe_ptr = self.ensure_pe(&ids, s_joint)?;
 
         let align = |v: usize| (v + 255) & !255;
-        let max_rows = (b * s_joint).max(b * s_img).max(b * s_txt_total.max(1)).max(16);
+        let max_rows = (b * s_joint)
+            .max(b * s_img)
+            .max(b * s_txt_total.max(1))
+            .max(16);
         let max_patch_feat = self.img_in.in_features.max(self.out_channels * 4 * 8 * 8);
         let lin1_dim = 3 * d + self.mlp_dim;
 
@@ -1294,14 +1327,28 @@ impl HunyuanVideoEngine {
         let off_misc = cur;
         cur += align(b * 16 * d.max(self.context_in_dim) * 2);
 
-        let max_k = (d + self.mlp_dim).max(self.context_in_dim).max(max_patch_feat);
+        let max_k = (d + self.mlp_dim)
+            .max(self.context_in_dim)
+            .max(max_patch_feat);
         let max_n = lin1_dim.max(6 * d);
         let off_qi8 = cur;
-        cur += if self.has_int8 { align(max_rows * max_k + 4096) } else { 4096 };
+        cur += if self.has_int8 {
+            align(max_rows * max_k + 4096)
+        } else {
+            4096
+        };
         let off_rsc = cur;
-        cur += if self.has_int8 { align(max_rows * 4 + 4096) } else { 4096 };
+        cur += if self.has_int8 {
+            align(max_rows * 4 + 4096)
+        } else {
+            4096
+        };
         let off_ci32 = cur;
-        cur += if self.has_int8 { align((max_rows * max_n * 4).max(32 << 20)) } else { 4096 };
+        cur += if self.has_int8 {
+            align((max_rows * max_n * 4).max(32 << 20))
+        } else {
+            4096
+        };
         let off_act = cur;
         cur += align(max_rows * max_k * 2 + 4096);
 
@@ -1515,7 +1562,8 @@ impl HunyuanVideoEngine {
                             let dh = ch.div_ceil(scale_ds);
                             let dw = cw.div_ceil(scale_ds);
                             let c_lat = self.out_channels;
-                            let mut pooled = vec![bf16::from_f32(0.0); self.in_channels * df * dh * dw];
+                            let mut pooled =
+                                vec![bf16::from_f32(0.0); self.in_channels * df * dh * dw];
                             for ci in 0..c_lat.min(lat.len() / (cf * ch * cw).max(1)) {
                                 for ti in 0..df {
                                     for yi in 0..dh {
@@ -1528,7 +1576,9 @@ impl HunyuanVideoEngine {
                                                         let st_t = (ti * scale_ds + dt).min(cf - 1);
                                                         let st_y = (yi * scale_ds + dy).min(ch - 1);
                                                         let st_x = (xi * scale_ds + dx).min(cw - 1);
-                                                        acc += lat[((ci * cf + st_t) * ch + st_y) * cw + st_x];
+                                                        acc += lat[((ci * cf + st_t) * ch + st_y)
+                                                            * cw
+                                                            + st_x];
                                                         cnt += 1;
                                                     }
                                                 }
@@ -1601,10 +1651,11 @@ impl HunyuanVideoEngine {
             t_b.push(if raw <= 1.0001 { raw * 1000.0 } else { raw });
         }
         let t_sin = build_flux_timestep_embedding_bf16(&t_b, 256, 1.0);
-        self.scratch_vmm
-            .as_ref()
-            .unwrap()
-            .copy_from_host_async(off_misc, bytemuck::cast_slice(&t_sin), stream)?;
+        self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+            off_misc,
+            bytemuck::cast_slice(&t_sin),
+            stream,
+        )?;
         Self::run_mlp_embedder(
             &self.backend,
             &self.time_in,
@@ -1617,7 +1668,11 @@ impl HunyuanVideoEngine {
         )?;
         if let Some(ref tr) = self.time_r_in {
             let r_sig = self.active_time_r_sigma.unwrap_or(0.0);
-            let r_t = if r_sig <= 1.0001 { r_sig * 1000.0 } else { r_sig };
+            let r_t = if r_sig <= 1.0001 {
+                r_sig * 1000.0
+            } else {
+                r_sig
+            };
             let r_sin = build_flux_timestep_embedding_bf16(&vec![r_t; b], 256, 1.0);
             self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
                 off_misc + align(b * 256 * 2),
@@ -2976,7 +3031,8 @@ impl ParkableStage for HunyuanVideoEngine {
             return Ok(0);
         }
         self.backend.sync_compute()?;
-        let mut freed = park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+        let mut freed =
+            park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
         freed += self.streamer.park_to_pinned_host()?;
         if let Some(v) = self.pe_vmm.take() {
             freed += v.mapped_bytes();
@@ -3046,8 +3102,12 @@ fn detect_cosmos_schema(st: &SafetensorsFile) -> Result<(&'static str, bool)> {
             let is_predict2 = st.contains(&format!("{pfx}blocks.0.self_attn.q_proj.weight"))
                 || st.contains(&format!("{pfx}blocks.0.self_attn.q_proj.qweight"));
             if is_predict2
-                || st.contains(&format!("{pfx}blocks.block0.blocks.0.block.attn.to_q.0.weight"))
-                || st.contains(&format!("{pfx}blocks.block0.blocks.0.block.attn.to_q.0.qweight"))
+                || st.contains(&format!(
+                    "{pfx}blocks.block0.blocks.0.block.attn.to_q.0.weight"
+                ))
+                || st.contains(&format!(
+                    "{pfx}blocks.block0.blocks.0.block.attn.to_q.0.qweight"
+                ))
             {
                 return Ok((pfx, is_predict2));
             }
@@ -3091,8 +3151,10 @@ fn pack_cosmos_block(
             DType::BF16,
             builder,
         )?;
-        let sa_q_norm_off = pack_bf16_tensor(st, &format!("{bp}.self_attn.q_norm.weight"), builder)?;
-        let sa_k_norm_off = pack_bf16_tensor(st, &format!("{bp}.self_attn.k_norm.weight"), builder)?;
+        let sa_q_norm_off =
+            pack_bf16_tensor(st, &format!("{bp}.self_attn.q_norm.weight"), builder)?;
+        let sa_k_norm_off =
+            pack_bf16_tensor(st, &format!("{bp}.self_attn.k_norm.weight"), builder)?;
         let sa_out = pack_linear(
             st,
             &format!("{bp}.self_attn.output_proj"),
@@ -3290,8 +3352,20 @@ fn pack_cosmos_block(
                 builder,
             )?,
         };
-        let mlp_1 = pack_linear(st, &format!("{bp}.2.block.layer1"), DType::BF16, None, builder)?;
-        let mlp_2 = pack_linear(st, &format!("{bp}.2.block.layer2"), DType::BF16, None, builder)?;
+        let mlp_1 = pack_linear(
+            st,
+            &format!("{bp}.2.block.layer1"),
+            DType::BF16,
+            None,
+            builder,
+        )?;
+        let mlp_2 = pack_linear(
+            st,
+            &format!("{bp}.2.block.layer2"),
+            DType::BF16,
+            None,
+            builder,
+        )?;
         Ok(CosmosBlockSpec {
             sa_adaln,
             sa_qkv,
@@ -3373,7 +3447,13 @@ impl CosmosEngine {
         let (pfx, is_predict2) = detect_cosmos_schema(st)?;
         let mut stem = BlobBuilder::with_capacity(192 << 20);
 
-        let x_embedder = pack_linear(st, &format!("{pfx}x_embedder.proj.1"), DType::BF16, None, &mut stem)?;
+        let x_embedder = pack_linear(
+            st,
+            &format!("{pfx}x_embedder.proj.1"),
+            DType::BF16,
+            None,
+            &mut stem,
+        )?;
         let dim = x_embedder.out_features;
         let head_dim = 128usize;
         let num_heads = dim / head_dim;
@@ -3449,7 +3529,9 @@ impl CosmosEngine {
         let mut num_blocks = 0usize;
         if is_predict2 {
             while st.contains(&format!("{pfx}blocks.{num_blocks}.self_attn.q_proj.weight"))
-                || st.contains(&format!("{pfx}blocks.{num_blocks}.self_attn.q_proj.qweight"))
+                || st.contains(&format!(
+                    "{pfx}blocks.{num_blocks}.self_attn.q_proj.qweight"
+                ))
             {
                 num_blocks += 1;
             }
@@ -3482,11 +3564,8 @@ impl CosmosEngine {
                     + (32 << 20)
             } else {
                 let bp = format!("{pfx}blocks.block{i}.blocks");
-                estimate_packed_linear_bytes(
-                    st,
-                    &format!("{bp}.0.block.attn.to_q.0"),
-                    DType::BF16,
-                )? * 4
+                estimate_packed_linear_bytes(st, &format!("{bp}.0.block.attn.to_q.0"), DType::BF16)?
+                    * 4
                     + estimate_packed_linear_bytes(
                         st,
                         &format!("{bp}.1.block.attn.to_q.0"),
@@ -3663,7 +3742,10 @@ impl CosmosEngine {
                 .resize_with(self.num_blocks, Vec::new);
         }
         for &(bi, op) in ops {
-            if bi < self.transfer_residuals.len() && op.src_bf16_addr != 0 && !op.table_ptr.is_null() {
+            if bi < self.transfer_residuals.len()
+                && op.src_bf16_addr != 0
+                && !op.table_ptr.is_null()
+            {
                 self.transfer_residuals[bi].push(op);
             }
         }
@@ -3705,7 +3787,12 @@ impl CosmosEngine {
         let off_extra = off_sin + align(s_vid * pairs * 4);
         let has_extra =
             self.extra_pos_t.is_some() && self.extra_pos_h.is_some() && self.extra_pos_w.is_some();
-        let total = off_extra + if has_extra { align(s_vid * self.dim * 2) } else { 0 };
+        let total = off_extra
+            + if has_extra {
+                align(s_vid * self.dim * 2)
+            } else {
+                0
+            };
 
         if self.rope_extra_key == key && self.rope_extra_vmm.is_some() {
             let base = self.rope_extra_vmm.as_ref().unwrap().as_ptr() as *const u8;
@@ -3973,11 +4060,23 @@ impl CosmosEngine {
         let max_k = self.ffn_dim.max(d).max(self.context_dim);
         let max_n = self.ffn_dim.max(3 * d);
         let off_qi8 = cur;
-        cur += if self.has_int8 { align(max_rows * max_k + 4096) } else { 4096 };
+        cur += if self.has_int8 {
+            align(max_rows * max_k + 4096)
+        } else {
+            4096
+        };
         let off_rsc = cur;
-        cur += if self.has_int8 { align(max_rows * 4 + 4096) } else { 4096 };
+        cur += if self.has_int8 {
+            align(max_rows * 4 + 4096)
+        } else {
+            4096
+        };
         let off_ci32 = cur;
-        cur += if self.has_int8 { align((max_rows * max_n * 4).max(32 << 20)) } else { 4096 };
+        cur += if self.has_int8 {
+            align((max_rows * max_n * 4).max(32 << 20))
+        } else {
+            4096
+        };
         let off_act = cur;
         cur += align(max_rows * max_k * 2 + 4096);
 
@@ -4089,10 +4188,11 @@ impl CosmosEngine {
             t_b.push(timesteps_host[bi.min(timesteps_host.len() - 1)]);
         }
         let t_sin = build_flux_timestep_embedding_bf16(&t_b, d, 1.0);
-        self.scratch_vmm
-            .as_ref()
-            .unwrap()
-            .copy_from_host_async(off_t_sin, bytemuck::cast_slice(&t_sin), stream)?;
+        self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+            off_t_sin,
+            bytemuck::cast_slice(&t_sin),
+            stream,
+        )?;
         exec_linear(
             &self.backend,
             &self.t_linear_1,
@@ -4436,7 +4536,11 @@ impl CosmosEngine {
                 v_ptr,
                 &lscratch,
             )?;
-            let kv_b_stride = if b_ctx == 1 && b > 1 { 0 } else { s_txt_eff * d };
+            let kv_b_stride = if b_ctx == 1 && b > 1 {
+                0
+            } else {
+                s_txt_eff * d
+            };
             flash_attn_bf16_strided_out_checked(
                 q_ptr,
                 s_vid * d,
@@ -4696,7 +4800,8 @@ impl ParkableStage for CosmosEngine {
             return Ok(0);
         }
         self.backend.sync_compute()?;
-        let mut freed = park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+        let mut freed =
+            park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
         freed += self.streamer.park_to_pinned_host()?;
         if let Some(v) = self.rope_extra_vmm.take() {
             freed += v.mapped_bytes();
@@ -4883,8 +4988,20 @@ impl Mochi1Engine {
         let head_dim = 128usize;
         let num_heads = dim_x / head_dim;
 
-        let t_mlp_0 = pack_linear(st, &format!("{pfx}t_embedder.mlp.0"), DType::BF16, None, &mut stem)?;
-        let t_mlp_2 = pack_linear(st, &format!("{pfx}t_embedder.mlp.2"), DType::BF16, None, &mut stem)?;
+        let t_mlp_0 = pack_linear(
+            st,
+            &format!("{pfx}t_embedder.mlp.0"),
+            DType::BF16,
+            None,
+            &mut stem,
+        )?;
+        let t_mlp_2 = pack_linear(
+            st,
+            &format!("{pfx}t_embedder.mlp.2"),
+            DType::BF16,
+            None,
+            &mut stem,
+        )?;
         let pool_to_kv = pack_linear(
             st,
             &format!("{pfx}t5_y_embedder.to_kv"),
@@ -4909,7 +5026,13 @@ impl Mochi1Engine {
         let t5_yproj = pack_linear(st, &format!("{pfx}t5_yproj"), DType::BF16, None, &mut stem)?;
         let dim_y = t5_yproj.out_features;
         let t5_dim = t5_yproj.in_features;
-        let final_mod = pack_linear(st, &format!("{pfx}final_layer.mod"), DType::BF16, None, &mut stem)?;
+        let final_mod = pack_linear(
+            st,
+            &format!("{pfx}final_layer.mod"),
+            DType::BF16,
+            None,
+            &mut stem,
+        )?;
         let final_linear = pack_linear(
             st,
             &format!("{pfx}final_layer.linear"),
@@ -5047,7 +5170,11 @@ impl Mochi1Engine {
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.stem_vmm.mapped_bytes()
             + self.streamer.mapped_vmm_bytes()
-            + self.rope_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self
+                .rope_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
             + self
                 .scratch_vmm
                 .as_ref()
@@ -5106,7 +5233,12 @@ impl Mochi1Engine {
         Ok(self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8)
     }
 
-    fn ensure_mixed_rope(&mut self, t: usize, ph: usize, pw: usize) -> Result<(*const f32, *const f32)> {
+    fn ensure_mixed_rope(
+        &mut self,
+        t: usize,
+        ph: usize,
+        pw: usize,
+    ) -> Result<(*const f32, *const f32)> {
         let key = (t, ph, pw);
         let n = t * ph * pw;
         let pairs = self.head_dim / 2;
@@ -5119,14 +5251,19 @@ impl Mochi1Engine {
         if self.rope_key == key && self.rope_vmm.is_some() {
             let base = self.rope_vmm.as_ref().unwrap().as_ptr() as *const u8;
             unsafe {
-                return Ok((base.add(off_cos) as *const f32, base.add(off_sin) as *const f32));
+                return Ok((
+                    base.add(off_cos) as *const f32,
+                    base.add(off_sin) as *const f32,
+                ));
             }
         }
 
         let scale = (36864.0f64 / ((ph * pw).max(1) as f64)).sqrt();
         let centers = |start: f64, stop: f64, num: usize| -> Vec<f64> {
             let step = (stop - start) / (num.max(1) as f64);
-            (0..num).map(|i| start + ((i as f64) + 0.5) * step).collect()
+            (0..num)
+                .map(|i| start + ((i as f64) + 0.5) * step)
+                .collect()
         };
         let hs = centers(-(ph as f64) * scale * 0.5, (ph as f64) * scale * 0.5, ph);
         let ws = centers(-(pw as f64) * scale * 0.5, (pw as f64) * scale * 0.5, pw);
@@ -5167,7 +5304,12 @@ impl Mochi1Engine {
         v.copy_from_host_async(off_sin, bytemuck::cast_slice(&sin_tab), stream)?;
         self.rope_key = key;
         let base = v.as_ptr() as *const u8;
-        unsafe { Ok((base.add(off_cos) as *const f32, base.add(off_sin) as *const f32)) }
+        unsafe {
+            Ok((
+                base.add(off_cos) as *const f32,
+                base.add(off_sin) as *const f32,
+            ))
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5235,11 +5377,23 @@ impl Mochi1Engine {
         let max_k = self.ffn_x.max(self.t5_dim).max(dx);
         let max_n = (3 * dx).max(2 * self.ffn_x).max(2 * self.t5_dim);
         let off_qi8 = cur;
-        cur += if self.has_int8 { align(max_rows * max_k + 4096) } else { 4096 };
+        cur += if self.has_int8 {
+            align(max_rows * max_k + 4096)
+        } else {
+            4096
+        };
         let off_rsc = cur;
-        cur += if self.has_int8 { align(max_rows * 4 + 4096) } else { 4096 };
+        cur += if self.has_int8 {
+            align(max_rows * 4 + 4096)
+        } else {
+            4096
+        };
         let off_ci32 = cur;
-        cur += if self.has_int8 { align((max_rows * max_n * 4).max(32 << 20)) } else { 4096 };
+        cur += if self.has_int8 {
+            align((max_rows * max_n * 4).max(32 << 20))
+        } else {
+            4096
+        };
         let off_act = cur;
         cur += align(max_rows * max_k * 2 + 4096);
 
@@ -5298,10 +5452,11 @@ impl Mochi1Engine {
             t_inv.push(1.0 - sig);
         }
         let t_sin = build_flux_timestep_embedding_bf16(&t_inv, 256, 1000.0);
-        self.scratch_vmm
-            .as_ref()
-            .unwrap()
-            .copy_from_host_async(off_mod_x, bytemuck::cast_slice(&t_sin), stream)?;
+        self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+            off_mod_x,
+            bytemuck::cast_slice(&t_sin),
+            stream,
+        )?;
         exec_linear(
             &self.backend,
             &self.t_mlp_0,
@@ -5381,10 +5536,11 @@ impl Mochi1Engine {
 
         // `AttentionPool`: build `[x_mean, x]` `[b, 1 + s_y, t5_dim]` in `off_norm_y`
         let ones_avg = vec![bf16::from_f32(1.0 / (s_y as f32)); s_y];
-        self.scratch_vmm
-            .as_ref()
-            .unwrap()
-            .copy_from_host_async(off_mod_y, bytemuck::cast_slice(&ones_avg), stream)?;
+        self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+            off_mod_y,
+            bytemuck::cast_slice(&ones_avg),
+            stream,
+        )?;
         for bi in 0..b {
             let src_bi = (ctx_b as *const u8).add(bi * s_y * self.t5_dim * 2) as *const c_void;
             let dst_bi = s_base.add(off_norm_y + bi * (s_y + 1) * self.t5_dim * 2);
@@ -5621,7 +5777,11 @@ impl Mochi1Engine {
                 mod_y_ptr as *mut c_void,
                 &lscratch,
             )?;
-            let mod_y_stride = if blk.update_y { (4 * dy) as i64 } else { dy as i64 };
+            let mod_y_stride = if blk.update_y {
+                (4 * dy) as i64
+            } else {
+                dy as i64
+            };
 
             dk_rms_modulate_bf16(
                 x_ptr,
@@ -6117,7 +6277,8 @@ impl ParkableStage for Mochi1Engine {
             return Ok(0);
         }
         self.backend.sync_compute()?;
-        let mut freed = park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+        let mut freed =
+            park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
         freed += self.streamer.park_to_pinned_host()?;
         if let Some(v) = self.rope_vmm.take() {
             freed += v.mapped_bytes();
@@ -6152,7 +6313,7 @@ struct CogVideoXBlockSpec {
     norm1_linear: LinearSpec, // [6 * dim, time_embed_dim] -> (v_shift, v_scale, v_gate, t_shift, t_scale, t_gate)
     norm1_ln_w: usize,
     norm1_ln_b: usize,
-    qkv: LinearSpec, // fused [3 * dim, dim]
+    qkv: LinearSpec,                // fused [3 * dim, dim]
     norm_q: Option<(usize, usize)>, // (w_off, b_off) LayerNorm(head_dim)
     norm_k: Option<(usize, usize)>,
     to_out: LinearSpec,
@@ -6187,7 +6348,13 @@ fn pack_cogvideox_block(
     builder: &mut impl BlobSink,
 ) -> Result<CogVideoXBlockSpec> {
     let bp = format!("{pfx}transformer_blocks.{idx}");
-    let norm1_linear = pack_linear(st, &format!("{bp}.norm1.linear"), DType::BF16, None, builder)?;
+    let norm1_linear = pack_linear(
+        st,
+        &format!("{bp}.norm1.linear"),
+        DType::BF16,
+        None,
+        builder,
+    )?;
     let norm1_ln_w = pack_bf16_tensor(st, &format!("{bp}.norm1.norm.weight"), builder)?;
     let norm1_ln_b = pack_bf16_tensor(st, &format!("{bp}.norm1.norm.bias"), builder)?;
     let qkv = pack_combined_linears(
@@ -6216,11 +6383,29 @@ fn pack_cogvideox_block(
     } else {
         None
     };
-    let to_out = pack_linear(st, &format!("{bp}.attn1.to_out.0"), DType::BF16, None, builder)?;
-    let norm2_linear = pack_linear(st, &format!("{bp}.norm2.linear"), DType::BF16, None, builder)?;
+    let to_out = pack_linear(
+        st,
+        &format!("{bp}.attn1.to_out.0"),
+        DType::BF16,
+        None,
+        builder,
+    )?;
+    let norm2_linear = pack_linear(
+        st,
+        &format!("{bp}.norm2.linear"),
+        DType::BF16,
+        None,
+        builder,
+    )?;
     let norm2_ln_w = pack_bf16_tensor(st, &format!("{bp}.norm2.norm.weight"), builder)?;
     let norm2_ln_b = pack_bf16_tensor(st, &format!("{bp}.norm2.norm.bias"), builder)?;
-    let ff_0 = pack_linear(st, &format!("{bp}.ff.net.0.proj"), DType::BF16, None, builder)?;
+    let ff_0 = pack_linear(
+        st,
+        &format!("{bp}.ff.net.0.proj"),
+        DType::BF16,
+        None,
+        builder,
+    )?;
     let ff_2 = pack_linear(st, &format!("{bp}.ff.net.2"), DType::BF16, None, builder)?;
     let is_geglu = ff_0.out_features == 2 * ff_2.in_features;
     Ok(CogVideoXBlockSpec {
@@ -6353,9 +6538,11 @@ impl CogVideoX15Engine {
         let stem_vmm = upload_host_blob_to_vmm(backend, &stem_vec)?;
 
         let mut num_layers = 0usize;
-        while st.contains(&format!("{pfx}transformer_blocks.{num_layers}.attn1.to_q.weight"))
-            || st.contains(&format!("{pfx}transformer_blocks.{num_layers}.attn1.to_q.qweight"))
-        {
+        while st.contains(&format!(
+            "{pfx}transformer_blocks.{num_layers}.attn1.to_q.weight"
+        )) || st.contains(&format!(
+            "{pfx}transformer_blocks.{num_layers}.attn1.to_q.qweight"
+        )) {
             num_layers += 1;
         }
         if num_layers == 0 {
@@ -6520,7 +6707,13 @@ impl CogVideoX15Engine {
         Ok(self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8)
     }
 
-    fn ensure_pe(&mut self, s_txt: usize, f_p: usize, h_p: usize, w_p: usize) -> Result<*const f32> {
+    fn ensure_pe(
+        &mut self,
+        s_txt: usize,
+        f_p: usize,
+        h_p: usize,
+        w_p: usize,
+    ) -> Result<*const f32> {
         let s_joint = s_txt + f_p * h_p * w_p;
         let mut ids = Vec::with_capacity(s_joint * 3);
         ids.resize(s_txt * 3, 0.0f32);
@@ -6608,11 +6801,23 @@ impl CogVideoX15Engine {
         let max_k = self.ff_dim.max(self.text_dim).max(d);
         let max_n = (6 * d).max(self.ff_dim).max(3 * d);
         let off_qi8 = cur;
-        cur += if self.has_int8 { align(max_rows * max_k + 4096) } else { 4096 };
+        cur += if self.has_int8 {
+            align(max_rows * max_k + 4096)
+        } else {
+            4096
+        };
         let off_rsc = cur;
-        cur += if self.has_int8 { align(max_rows * 4 + 4096) } else { 4096 };
+        cur += if self.has_int8 {
+            align(max_rows * 4 + 4096)
+        } else {
+            4096
+        };
         let off_ci32 = cur;
-        cur += if self.has_int8 { align((max_rows * max_n * 4).max(32 << 20)) } else { 4096 };
+        cur += if self.has_int8 {
+            align((max_rows * max_n * 4).max(32 << 20))
+        } else {
+            4096
+        };
         let off_act = cur;
         cur += align(max_rows * max_k * 2 + 4096);
 
@@ -6704,10 +6909,11 @@ impl CogVideoX15Engine {
             t_b.push(timesteps_host[bi.min(timesteps_host.len() - 1)]);
         }
         let t_sin = build_flux_timestep_embedding_bf16(&t_b, self.time_1.in_features, 1.0);
-        self.scratch_vmm
-            .as_ref()
-            .unwrap()
-            .copy_from_host_async(off_mod, bytemuck::cast_slice(&t_sin), stream)?;
+        self.scratch_vmm.as_ref().unwrap().copy_from_host_async(
+            off_mod,
+            bytemuck::cast_slice(&t_sin),
+            stream,
+        )?;
         exec_linear(
             &self.backend,
             &self.time_1,
@@ -7305,7 +7511,8 @@ impl ParkableStage for CogVideoX15Engine {
             return Ok(0);
         }
         self.backend.sync_compute()?;
-        let mut freed = park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+        let mut freed =
+            park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
         freed += self.streamer.park_to_pinned_host()?;
         if let Some(v) = self.pe_vmm.take() {
             freed += v.mapped_bytes();

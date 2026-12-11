@@ -17,8 +17,8 @@
 //!      super-resolution (`ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors`, `ltx-2.3-temporal-upscaler-x2`).
 
 use crate::autoencoder_kl::{
-    exec_conv2d_nhwc_bf16, pack_conv2d_nhwc_bf16, pack_groupnorm_f32, Conv2dNhwcSpec, GroupNormSpec,
-    IM2COL_TILE_CAP_BYTES,
+    exec_conv2d_nhwc_bf16, pack_conv2d_nhwc_bf16, pack_groupnorm_f32, Conv2dNhwcSpec,
+    GroupNormSpec, IM2COL_TILE_CAP_BYTES,
 };
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
@@ -44,7 +44,6 @@ use std::sync::Arc;
 // Shared LTX Helpers (`LinearBf16`, `Conv3dBf16`, `PixelNorm`, `Patchify(4,1)`)
 // ============================================================================
 
-
 fn upload_blob_vmm(
     backend: &Arc<CudaBackend>,
     st: &SafetensorsFile,
@@ -55,11 +54,15 @@ fn upload_blob_vmm(
     if !blob_vec.is_empty() {
         let chunk_cap = blob_vec.len().min(32 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
-        let stream = backend.compute_stream(); let _ = stream;
+        let stream = backend.compute_stream();
+        let _ = stream;
         let mut off = 0usize;
         while off < blob_vec.len() {
             let take = (blob_vec.len() - off).min(chunk_cap);
-            dinkster_nn::par_copy_bytes(&mut pinned.as_mut_slice()[..take], &blob_vec[off..off + take]);
+            dinkster_nn::par_copy_bytes(
+                &mut pinned.as_mut_slice()[..take],
+                &blob_vec[off..off + take],
+            );
             weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
             backend.sync_compute()?;
             off += take;
@@ -171,7 +174,11 @@ unsafe fn exec_linear_bf16(
         1.0,
         beta,
     )?;
-    let post_resid = if inplace { std::ptr::null() } else { resid_bf16 };
+    let post_resid = if inplace {
+        std::ptr::null()
+    } else {
+        resid_bf16
+    };
     if spec.b_f32_off.is_some() || !post_resid.is_null() {
         let b_ptr = spec
             .b_f32_off
@@ -255,8 +262,7 @@ fn pack_conv3d_ndhwc_bf16(
             for ci in 0..c_in {
                 let src_ci = &src_co[ci * k_vol * 2..(ci + 1) * k_vol * 2];
                 for kv in 0..k_vol {
-                    row[kv * c_in + ci] =
-                        u16::from_le_bytes([src_ci[kv * 2], src_ci[kv * 2 + 1]]);
+                    row[kv * c_in + ci] = u16::from_le_bytes([src_ci[kv * 2], src_ci[kv * 2 + 1]]);
                 }
             }
         });
@@ -380,17 +386,12 @@ fn exec_conv3d_ndhwc_tiled_gpu(
                             let kv = (dt * spec.kh + dy) * spec.kw + dx;
                             let dst_slice = &mut dst_row[kv * spec.c_in..(kv + 1) * spec.c_in];
                             if let Some(st_idx) = src_t_opt {
-                                if sy >= 0
-                                    && (sy as usize) < h
-                                    && sx >= 0
-                                    && (sx as usize) < w
-                                {
+                                if sy >= 0 && (sy as usize) < h && sx >= 0 && (sx as usize) < w {
                                     let src_base = (((bi * t + st_idx) * h + (sy as usize)) * w
                                         + (sx as usize))
                                         * spec.c_in;
-                                    dst_slice.copy_from_slice(
-                                        &x_ndhwc[src_base..src_base + spec.c_in],
-                                    );
+                                    dst_slice
+                                        .copy_from_slice(&x_ndhwc[src_base..src_base + spec.c_in]);
                                     continue;
                                 }
                             }
@@ -481,8 +482,8 @@ fn ltx_patchify_4x4_to_ndhwc_bf16(
                         for r in 0..4 {
                             for q in 0..4 {
                                 let ch48 = (ci * 4 + r) * 4 + q;
-                                let v = x_bcthw
-                                    [(((bi * 3 + ci) * t + fi) * h + (hy * 4 + q)) * w + (wx * 4 + r)];
+                                let v = x_bcthw[(((bi * 3 + ci) * t + fi) * h + (hy * 4 + q)) * w
+                                    + (wx * 4 + r)];
                                 out[dst_base + ch48] = bf16::from_f32(v).to_bits();
                             }
                         }
@@ -717,7 +718,18 @@ fn precompute_na_diff_shared_mod_t1000(st: &SafetensorsFile, pfx: &str) -> Resul
 
 /// Precomputes axial interleaved 3D RoPE `(cos, sin)` tables (`rope_split = (16, 24, 24)`, `theta = 10000.0`)
 /// returning `(cos_t [T, 8], sin_t [T, 8], cos_h [H, 12], sin_h [H, 12], cos_w [W, 12], sin_w [W, 12])`.
-fn build_na3d_axial_rope(t: usize, h: usize, w: usize) -> (Vec<[f32; 8]>, Vec<[f32; 8]>, Vec<[f32; 12]>, Vec<[f32; 12]>, Vec<[f32; 12]>, Vec<[f32; 12]>) {
+fn build_na3d_axial_rope(
+    t: usize,
+    h: usize,
+    w: usize,
+) -> (
+    Vec<[f32; 8]>,
+    Vec<[f32; 8]>,
+    Vec<[f32; 12]>,
+    Vec<[f32; 12]>,
+    Vec<[f32; 12]>,
+    Vec<[f32; 12]>,
+) {
     let axis_freqs_8 = |len: usize| -> (Vec<[f32; 8]>, Vec<[f32; 8]>) {
         let mut inv = [0.0f64; 8];
         for i in 0..8 {
@@ -920,13 +932,20 @@ impl LtxVideoVaeEngine {
         } else if st.contains("vae.per_channel_statistics.mean-of-means") {
             "vae."
         } else {
-            bail!("Missing per_channel_statistics.mean-of-means in {}", path.display())
+            bail!(
+                "Missing per_channel_statistics.mean-of-means in {}",
+                path.display()
+            )
         };
 
         let mean_v = st.read_f32_vec(&format!("{pfx}per_channel_statistics.mean-of-means"))?;
         let std_v = st.read_f32_vec(&format!("{pfx}per_channel_statistics.std-of-means"))?;
         if mean_v.len() != 128 || std_v.len() != 128 {
-            bail!("Expected 128-ch LTX video VAE statistics, got {}/{}", mean_v.len(), std_v.len());
+            bail!(
+                "Expected 128-ch LTX video VAE statistics, got {}/{}",
+                mean_v.len(),
+                std_v.len()
+            );
         }
         let mut latent_mean = [0.0f32; 128];
         let mut latent_std = [0.0f32; 128];
@@ -937,7 +956,8 @@ impl LtxVideoVaeEngine {
 
         // Pack Shared 3D Causal Encoder if present
         let encoder = if has_conv_pfx(&st, &format!("{pfx}encoder.conv_in")) {
-            let conv_in = pack_conv3d_ndhwc_bf16(&st, &format!("{pfx}encoder.conv_in"), &mut builder)?;
+            let conv_in =
+                pack_conv3d_ndhwc_bf16(&st, &format!("{pfx}encoder.conv_in"), &mut builder)?;
             let stride_table: &[(usize, [usize; 3], usize)] = &[
                 (1, [1, 2, 2], 256),
                 (3, [2, 1, 1], 512),
@@ -968,7 +988,11 @@ impl LtxVideoVaeEngine {
                             &mut builder,
                         )?;
                         cur_c = c2.c_out;
-                        rbs.push(LtxResBlock3dSpec { c: cur_c, conv1: c1, conv2: c2 });
+                        rbs.push(LtxResBlock3dSpec {
+                            c: cur_c,
+                            conv1: c1,
+                            conv2: c2,
+                        });
                         ri += 1;
                     }
                     stages.push(LtxConv3dEncStage::ResBlocks(rbs));
@@ -1019,7 +1043,9 @@ impl LtxVideoVaeEngine {
             for (si, &(kern, stride)) in stage_cfg.iter().enumerate() {
                 let mut blks = Vec::new();
                 let mut bi = 0usize;
-                while st.contains(&format!("{pfx}decoder.det_stages.{si}.{bi}.attn.qkv.weight")) {
+                while st.contains(&format!(
+                    "{pfx}decoder.det_stages.{si}.{bi}.attn.qkv.weight"
+                )) {
                     blks.push(pack_det_na_block(
                         &st,
                         &format!("{pfx}decoder.det_stages.{si}.{bi}"),
@@ -1035,7 +1061,14 @@ impl LtxVideoVaeEngine {
                 )?;
                 let p_vol = stride[0] * stride[1] * stride[2];
                 let c_out = proj.out_dim / p_vol;
-                det_stages.push((blks, LinearPixelShuffleUpSpec { c_out, stride, proj }));
+                det_stages.push((
+                    blks,
+                    LinearPixelShuffleUpSpec {
+                        c_out,
+                        stride,
+                        proj,
+                    },
+                ));
             }
 
             let conv_in_x_t =
@@ -1107,7 +1140,11 @@ impl LtxVideoVaeEngine {
                             &mut builder,
                         )?;
                         cur_c = c2.c_out;
-                        rbs.push(LtxResBlock3dSpec { c: cur_c, conv1: c1, conv2: c2 });
+                        rbs.push(LtxResBlock3dSpec {
+                            c: cur_c,
+                            conv1: c1,
+                            conv2: c2,
+                        });
                         ri += 1;
                     }
                     stages.push(LtxConv3dDecStage::ResBlocks(rbs));
@@ -1271,7 +1308,8 @@ impl LtxVideoVaeEngine {
         w: usize,
         qkv_host: &mut Vec<u16>,
     ) -> Result<()> {
-        let stream = backend.compute_stream(); let _ = stream;
+        let stream = backend.compute_stream();
+        let _ = stream;
         let rows = b * t * h * w;
         let c = blk.dim;
 
@@ -1290,7 +1328,14 @@ impl LtxVideoVaeEngine {
             if qkv_host.len() < elems {
                 qkv_host.resize(elems, 0);
             }
-            backend.d2h_copy_sync(std::slice::from_raw_parts_mut((bytemuck::cast_slice_mut::<_, u8>(&mut qkv_host[..elems]).as_mut_ptr() as *mut c_void) as *mut u8, elems * 2), norm_dev)?;
+            backend.d2h_copy_sync(
+                std::slice::from_raw_parts_mut(
+                    (bytemuck::cast_slice_mut::<_, u8>(&mut qkv_host[..elems]).as_mut_ptr()
+                        as *mut c_void) as *mut u8,
+                    elems * 2,
+                ),
+                norm_dev,
+            )?;
             backend.sync_compute()?;
             qkv_host[..elems].par_chunks_mut(c).for_each(|row| {
                 for d in 0..c {
@@ -1298,7 +1343,14 @@ impl LtxVideoVaeEngine {
                     row[d] = bf16::from_f32(v * (1.0f32 + scale_msa[d]) + shift_msa[d]).to_bits();
                 }
             });
-            backend.h2d_copy_sync(norm_dev, std::slice::from_raw_parts((bytemuck::cast_slice::<_, u8>(&qkv_host[..elems]).as_ptr() as *const c_void) as *const u8, elems * 2))?;
+            backend.h2d_copy_sync(
+                norm_dev,
+                std::slice::from_raw_parts(
+                    (bytemuck::cast_slice::<_, u8>(&qkv_host[..elems]).as_ptr() as *const c_void)
+                        as *const u8,
+                    elems * 2,
+                ),
+            )?;
         }
 
         exec_linear_bf16(
@@ -1315,12 +1367,28 @@ impl LtxVideoVaeEngine {
         if qkv_host.len() < qkv_elems {
             qkv_host.resize(qkv_elems, 0);
         }
-        backend.d2h_copy_sync(std::slice::from_raw_parts_mut((bytemuck::cast_slice_mut::<_, u8>(&mut qkv_host[..qkv_elems]).as_mut_ptr() as *mut c_void) as *mut u8, qkv_elems * 2), qkv_dev)?;
+        backend.d2h_copy_sync(
+            std::slice::from_raw_parts_mut(
+                (bytemuck::cast_slice_mut::<_, u8>(&mut qkv_host[..qkv_elems]).as_mut_ptr()
+                    as *mut c_void) as *mut u8,
+                qkv_elems * 2,
+            ),
+            qkv_dev,
+        )?;
         backend.sync_compute()?;
 
-        let na_out = exec_na3d_with_rope_bf16(&qkv_host[..qkv_elems], b, t, h, w, blk.heads, blk.kernel);
-        backend.h2d_copy_sync(norm_dev, std::slice::from_raw_parts((bytemuck::cast_slice::<_, u8>(&na_out).as_ptr() as *const c_void) as *const u8, na_out.len() * 2))?;
-        exec_linear_bf16(backend, &blk.proj, w_base, norm_dev, x_dev, x_dev, 1.0, rows)?;
+        let na_out =
+            exec_na3d_with_rope_bf16(&qkv_host[..qkv_elems], b, t, h, w, blk.heads, blk.kernel);
+        backend.h2d_copy_sync(
+            norm_dev,
+            std::slice::from_raw_parts(
+                (bytemuck::cast_slice::<_, u8>(&na_out).as_ptr() as *const c_void) as *const u8,
+                na_out.len() * 2,
+            ),
+        )?;
+        exec_linear_bf16(
+            backend, &blk.proj, w_base, norm_dev, x_dev, x_dev, 1.0, rows,
+        )?;
 
         dk_rms_norm_bf16(
             x_dev,
@@ -1334,7 +1402,14 @@ impl LtxVideoVaeEngine {
         );
         if let Some((scale_mlp, shift_mlp)) = mod_scale_shift_mlp {
             let elems = rows * c;
-            backend.d2h_copy_sync(std::slice::from_raw_parts_mut((bytemuck::cast_slice_mut::<_, u8>(&mut qkv_host[..elems]).as_mut_ptr() as *mut c_void) as *mut u8, elems * 2), norm_dev)?;
+            backend.d2h_copy_sync(
+                std::slice::from_raw_parts_mut(
+                    (bytemuck::cast_slice_mut::<_, u8>(&mut qkv_host[..elems]).as_mut_ptr()
+                        as *mut c_void) as *mut u8,
+                    elems * 2,
+                ),
+                norm_dev,
+            )?;
             backend.sync_compute()?;
             qkv_host[..elems].par_chunks_mut(c).for_each(|row| {
                 for d in 0..c {
@@ -1342,7 +1417,14 @@ impl LtxVideoVaeEngine {
                     row[d] = bf16::from_f32(v * (1.0f32 + scale_mlp[d]) + shift_mlp[d]).to_bits();
                 }
             });
-            backend.h2d_copy_sync(norm_dev, std::slice::from_raw_parts((bytemuck::cast_slice::<_, u8>(&qkv_host[..elems]).as_ptr() as *const c_void) as *const u8, elems * 2))?;
+            backend.h2d_copy_sync(
+                norm_dev,
+                std::slice::from_raw_parts(
+                    (bytemuck::cast_slice::<_, u8>(&qkv_host[..elems]).as_ptr() as *const c_void)
+                        as *const u8,
+                    elems * 2,
+                ),
+            )?;
         }
 
         exec_linear_bf16(
@@ -1356,7 +1438,16 @@ impl LtxVideoVaeEngine {
             rows,
         )?;
         dk_swiglu_bf16(mlp_dev, qkv_dev, rows as i64, blk.mlp_dim as i64, stream);
-        exec_linear_bf16(backend, &blk.w_down, w_base, qkv_dev, x_dev, x_dev, 1.0, rows)?;
+        exec_linear_bf16(
+            backend,
+            &blk.w_down,
+            w_base,
+            qkv_dev,
+            x_dev,
+            x_dev,
+            1.0,
+            rows,
+        )?;
         Ok(())
     }
 
@@ -1411,7 +1502,8 @@ impl LtxVideoVaeEngine {
         let total_ws = max_x_bytes * 2 + max_big_bytes * 2 + ctx_bytes;
         let ws_base = self.ensure_scratch(total_ws)?;
         let backend = Arc::clone(&self.backend);
-        let stream = backend.compute_stream(); let _ = stream;
+        let stream = backend.compute_stream();
+        let _ = stream;
         let w_base = self.weights_vmm.as_ptr() as *const u8;
         let mut host_staging: Vec<u16> = Vec::new();
 
@@ -1422,7 +1514,13 @@ impl LtxVideoVaeEngine {
             let mlp_dev = ws_base.add(max_x_bytes * 2 + max_big_bytes) as *mut c_void;
             let ctx_dev = ws_base.add(max_x_bytes * 2 + max_big_bytes * 2) as *mut c_void;
 
-            backend.h2d_copy_sync(norm_dev, std::slice::from_raw_parts((bytemuck::cast_slice::<_, u8>(&z_pad).as_ptr() as *const c_void) as *const u8, z_pad.len() * 2))?;
+            backend.h2d_copy_sync(
+                norm_dev,
+                std::slice::from_raw_parts(
+                    (bytemuck::cast_slice::<_, u8>(&z_pad).as_ptr() as *const c_void) as *const u8,
+                    z_pad.len() * 2,
+                ),
+            )?;
             exec_linear_bf16(
                 &backend,
                 &na.conv_in,
@@ -1470,8 +1568,14 @@ impl LtxVideoVaeEngine {
                 if host_staging.len() < proj_elems {
                     host_staging.resize(proj_elems, 0);
                 }
-                backend.d2h_copy_sync(std::slice::from_raw_parts_mut((bytemuck::cast_slice_mut::<_, u8>(&mut host_staging[..proj_elems]).as_mut_ptr()
-                        as *mut c_void) as *mut u8, proj_elems * 2), qkv_dev)?;
+                backend.d2h_copy_sync(
+                    std::slice::from_raw_parts_mut(
+                        (bytemuck::cast_slice_mut::<_, u8>(&mut host_staging[..proj_elems])
+                            .as_mut_ptr() as *mut c_void) as *mut u8,
+                        proj_elems * 2,
+                    ),
+                    qkv_dev,
+                )?;
                 backend.sync_compute()?;
 
                 let [p1, p2, p3] = up.stride;
@@ -1487,11 +1591,11 @@ impl LtxVideoVaeEngine {
                     for ti in 0..cur_t {
                         for yi in 0..cur_h {
                             for xi in 0..cur_w {
-                                let src = &host_staging
-                                    [(((bi * cur_t + ti) * cur_h + yi) * cur_w + xi)
-                                        * up.proj.out_dim
-                                        ..(((bi * cur_t + ti) * cur_h + yi) * cur_w + xi + 1)
-                                            * up.proj.out_dim];
+                                let src = &host_staging[(((bi * cur_t + ti) * cur_h + yi) * cur_w
+                                    + xi)
+                                    * up.proj.out_dim
+                                    ..(((bi * cur_t + ti) * cur_h + yi) * cur_w + xi + 1)
+                                        * up.proj.out_dim];
                                 for c_i in 0..co {
                                     for s1 in 0..p1 {
                                         let ot_raw = ti * p1 + s1;
@@ -1520,7 +1624,14 @@ impl LtxVideoVaeEngine {
                 cur_t = next_t;
                 cur_h = next_h;
                 cur_w = next_w;
-                backend.h2d_copy_sync(x_dev, std::slice::from_raw_parts((bytemuck::cast_slice::<_, u8>(&shuffled).as_ptr() as *const c_void) as *const u8, shuffled.len() * 2))?;
+                backend.h2d_copy_sync(
+                    x_dev,
+                    std::slice::from_raw_parts(
+                        (bytemuck::cast_slice::<_, u8>(&shuffled).as_ptr() as *const c_void)
+                            as *const u8,
+                        shuffled.len() * 2,
+                    ),
+                )?;
             }
 
             // Crop trailing `crop_frames = pad_lat * 8 = 16` frames -> `T_out = 8 * (T_lat - 1) + 1`!
@@ -1543,7 +1654,14 @@ impl LtxVideoVaeEngine {
             let px_noise = gen0.randn_vec_f32(b * 3 * cur_t * (cur_h * 4) * (cur_w * 4));
             let x_t_patched =
                 ltx_patchify_4x4_to_ndhwc_bf16(&px_noise, b, cur_t, cur_h * 4, cur_w * 4);
-            backend.h2d_copy_sync(norm_dev, std::slice::from_raw_parts((bytemuck::cast_slice::<_, u8>(&x_t_patched).as_ptr() as *const c_void) as *const u8, x_t_patched.len() * 2))?;
+            backend.h2d_copy_sync(
+                norm_dev,
+                std::slice::from_raw_parts(
+                    (bytemuck::cast_slice::<_, u8>(&x_t_patched).as_ptr() as *const c_void)
+                        as *const u8,
+                    x_t_patched.len() * 2,
+                ),
+            )?;
             exec_linear_bf16(
                 &backend,
                 &na.conv_in_x_t,
@@ -1618,10 +1736,19 @@ impl LtxVideoVaeEngine {
 
             let out_48_elems = diff_rows * 48;
             let mut out_48 = vec![0u16; out_48_elems];
-            backend.d2h_copy_sync(std::slice::from_raw_parts_mut((bytemuck::cast_slice_mut::<_, u8>(&mut out_48).as_mut_ptr() as *mut c_void) as *mut u8, out_48_elems * 2), qkv_dev)?;
+            backend.d2h_copy_sync(
+                std::slice::from_raw_parts_mut(
+                    (bytemuck::cast_slice_mut::<_, u8>(&mut out_48).as_mut_ptr() as *mut c_void)
+                        as *mut u8,
+                    out_48_elems * 2,
+                ),
+                qkv_dev,
+            )?;
             backend.sync_compute()?;
             let _ = &mut x_dev;
-            Ok(ltx_unpatchify_4x4_from_ndhwc_bf16(&out_48, b, cur_t, cur_h, cur_w))
+            Ok(ltx_unpatchify_4x4_from_ndhwc_bf16(
+                &out_48, b, cur_t, cur_h, cur_w,
+            ))
         }
     }
 
@@ -1644,8 +1771,8 @@ impl LtxVideoVaeEngine {
                     for x in 0..cur_w {
                         let dst_base = (((bi * cur_t + ti) * cur_h + y) * cur_w + x) * 128;
                         for ci in 0..128 {
-                            let v = z_bcthw
-                                [(((bi * 128 + ci) * t_lat + ti) * h_lat + y) * w_lat + x];
+                            let v =
+                                z_bcthw[(((bi * 128 + ci) * t_lat + ti) * h_lat + y) * w_lat + x];
                             cur[dst_base + ci] =
                                 bf16::from_f32(v * self.latent_std[ci] + self.latent_mean[ci])
                                     .to_bits();
@@ -1708,12 +1835,14 @@ impl LtxVideoVaeEngine {
                             &im2col_vmm,
                             &out_vmm,
                         )?;
-                        cur.par_iter_mut().zip(c2.par_iter()).for_each(|(x_s, &r_s)| {
-                            *x_s = bf16::from_f32(
-                                bf16::from_bits(*x_s).to_f32() + bf16::from_bits(r_s).to_f32(),
-                            )
-                            .to_bits();
-                        });
+                        cur.par_iter_mut()
+                            .zip(c2.par_iter())
+                            .for_each(|(x_s, &r_s)| {
+                                *x_s = bf16::from_f32(
+                                    bf16::from_bits(*x_s).to_f32() + bf16::from_bits(r_s).to_f32(),
+                                )
+                                .to_bits();
+                            });
                     }
                 }
                 LtxConv3dDecStage::DepthToSpace {
@@ -1768,17 +1897,21 @@ impl LtxVideoVaeEngine {
                                                     * next_w
                                                     + ox)
                                                     * (*out_c)
-                                                    ..(((bi * next_t + ot) * next_h + oy) * next_w
+                                                    ..(((bi * next_t + ot) * next_h + oy)
+                                                        * next_w
                                                         + ox
                                                         + 1)
                                                         * (*out_c)];
                                                 for co in 0..(*out_c) {
-                                                    let main_ch = ((co * st + s1) * sh + s2) * sw + s3;
+                                                    let main_ch =
+                                                        ((co * st + s1) * sh + s2) * sw + s3;
                                                     let short_base = co % base_short_c;
                                                     let short_ch =
-                                                        ((short_base * st + s1) * sh + s2) * sw + s3;
+                                                        ((short_base * st + s1) * sh + s2) * sw
+                                                            + s3;
                                                     let _ = mult;
-                                                    let sum = bf16::from_bits(m_in[main_ch]).to_f32()
+                                                    let sum = bf16::from_bits(m_in[main_ch])
+                                                        .to_f32()
                                                         + bf16::from_bits(s_in[short_ch]).to_f32();
                                                     dst[co] = bf16::from_f32(sum).to_bits();
                                                 }
@@ -1921,7 +2054,8 @@ impl LtxVideoVaeEngine {
                         let frame_elems = cur_h * cur_w * (*in_c);
                         let mut p = vec![0u16; b * nt * frame_elems];
                         for bi in 0..b {
-                            let src_b = &cur[bi * cur_t * frame_elems..(bi + 1) * cur_t * frame_elems];
+                            let src_b =
+                                &cur[bi * cur_t * frame_elems..(bi + 1) * cur_t * frame_elems];
                             let dst_b = &mut p[bi * nt * frame_elems..(bi + 1) * nt * frame_elems];
                             dst_b[..frame_elems].copy_from_slice(&src_b[..frame_elems]);
                             dst_b[frame_elems..].copy_from_slice(src_b);
@@ -1992,8 +2126,8 @@ impl LtxVideoVaeEngine {
                                                 + sc;
                                             g_sum += bf16::from_bits(x_pad[s_idx]).to_f32();
                                         }
-                                        let val =
-                                            bf16::from_bits(conv_res[c_idx]).to_f32() + g_sum * inv_g;
+                                        let val = bf16::from_bits(conv_res[c_idx]).to_f32()
+                                            + g_sum * inv_g;
                                         dst[co] = bf16::from_f32(val).to_bits();
                                     }
                                 }
@@ -2070,7 +2204,11 @@ impl ParkableStage for LtxVideoVaeEngine {
             freed += ws.mapped_bytes();
             self.scratch_cap = 0;
         }
-        freed += park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
+        freed += park_vmm_with_mirror(
+            &self.backend,
+            &mut self.weights_vmm,
+            &mut self.weights_mirror,
+        )?;
         self.parked = true;
         Ok(freed)
     }
@@ -2125,21 +2263,22 @@ impl LtxLatentUpscalerEngine {
         let initial_conv = pack_conv3d_ndhwc_bf16(&st, "initial_conv", &mut builder)?;
         let initial_norm = pack_groupnorm_f32(&st, "initial_norm", 32, 1e-5, &mut builder)?;
 
-        let pack_rb_list = |list_name: &str, b: &mut BlobBuilder| -> Result<Vec<LtxUpscalerResBlock>> {
-            let mut out = Vec::new();
-            let mut i = 0usize;
-            while st.contains(&format!("{list_name}.{i}.conv1.weight")) {
-                let p = format!("{list_name}.{i}");
-                out.push(LtxUpscalerResBlock {
-                    conv1: pack_conv3d_ndhwc_bf16(&st, &format!("{p}.conv1"), b)?,
-                    norm1: pack_groupnorm_f32(&st, &format!("{p}.norm1"), 32, 1e-5, b)?,
-                    conv2: pack_conv3d_ndhwc_bf16(&st, &format!("{p}.conv2"), b)?,
-                    norm2: pack_groupnorm_f32(&st, &format!("{p}.norm2"), 32, 1e-5, b)?,
-                });
-                i += 1;
-            }
-            Ok(out)
-        };
+        let pack_rb_list =
+            |list_name: &str, b: &mut BlobBuilder| -> Result<Vec<LtxUpscalerResBlock>> {
+                let mut out = Vec::new();
+                let mut i = 0usize;
+                while st.contains(&format!("{list_name}.{i}.conv1.weight")) {
+                    let p = format!("{list_name}.{i}");
+                    out.push(LtxUpscalerResBlock {
+                        conv1: pack_conv3d_ndhwc_bf16(&st, &format!("{p}.conv1"), b)?,
+                        norm1: pack_groupnorm_f32(&st, &format!("{p}.norm1"), 32, 1e-5, b)?,
+                        conv2: pack_conv3d_ndhwc_bf16(&st, &format!("{p}.conv2"), b)?,
+                        norm2: pack_groupnorm_f32(&st, &format!("{p}.norm2"), 32, 1e-5, b)?,
+                    });
+                    i += 1;
+                }
+                Ok(out)
+            };
 
         let pre_blocks = pack_rb_list("res_blocks", &mut builder)?;
         let up_pfx = if st.contains("upsampler.0.weight") {
@@ -2228,7 +2367,12 @@ impl LtxLatentUpscalerEngine {
         let w_base = self.weights_vmm.as_ptr() as *const u8;
         let stream = self.backend.compute_stream();
 
-        let run_gn = |buf: &[u16], gn: &GroupNormSpec, n_b: usize, fhw: usize, apply_silu: bool| -> Result<Vec<u16>> {
+        let run_gn = |buf: &[u16],
+                      gn: &GroupNormSpec,
+                      n_b: usize,
+                      fhw: usize,
+                      apply_silu: bool|
+         -> Result<Vec<u16>> {
             out_vmm.copy_from_host_async(0, bytemuck::cast_slice::<_, u8>(buf), stream)?;
             unsafe {
                 dk_groupnorm_silu_nhwc_bf16(
@@ -2251,7 +2395,12 @@ impl LtxLatentUpscalerEngine {
             Ok(dst)
         };
 
-        let run_resblocks = |mut x: Vec<u16>, blocks: &[LtxUpscalerResBlock], ft: usize, ht: usize, wt: usize| -> Result<Vec<u16>> {
+        let run_resblocks = |mut x: Vec<u16>,
+                             blocks: &[LtxUpscalerResBlock],
+                             ft: usize,
+                             ht: usize,
+                             wt: usize|
+         -> Result<Vec<u16>> {
             for rb in blocks {
                 let c1 = exec_conv3d_ndhwc_tiled_gpu(
                     &self.backend,
@@ -2331,7 +2480,11 @@ impl LtxLatentUpscalerEngine {
                     )?;
                 }
                 let mut raw4096 = vec![0u16; b * f_in * h_in * w_in * 4096];
-                out_vmm.copy_to_host_async(0, bytemuck::cast_slice_mut::<_, u8>(&mut raw4096), stream)?;
+                out_vmm.copy_to_host_async(
+                    0,
+                    bytemuck::cast_slice_mut::<_, u8>(&mut raw4096),
+                    stream,
+                )?;
                 self.backend.sync_compute()?;
                 // PixelShuffle(2): `[BF, H, W, 1024 * 2 * 2]` -> `[BF, 2*H, 2*W, 1024]`
                 let mut shuf = vec![0u16; b * f_in * h_out * w_out * 1024];
@@ -2344,7 +2497,8 @@ impl LtxLatentUpscalerEngine {
                                 for sy in 0..2 {
                                     for sx in 0..2 {
                                         let ch = (co * 2 + sy) * 2 + sx;
-                                        shuf[(((bf * h_out + (2 * y + sy)) * w_out + (2 * x + sx))
+                                        shuf[(((bf * h_out + (2 * y + sy)) * w_out
+                                            + (2 * x + sx))
                                             * 1024)
                                             + co] = src[ch];
                                     }
@@ -2380,12 +2534,10 @@ impl LtxLatentUpscalerEngine {
                             }
                             let ot = if f_in * 2 > 1 { ot_raw - 1 } else { 0 };
                             for pix in 0..(h_in * w_in) {
-                                let src = &raw2048
-                                    [((bi * f_in + ti) * (h_in * w_in) + pix) * 2048
-                                        ..((bi * f_in + ti) * (h_in * w_in) + pix + 1) * 2048];
-                                let dst = &mut shuf
-                                    [((bi * f_out + ot) * (h_in * w_in) + pix) * 1024
-                                        ..((bi * f_out + ot) * (h_in * w_in) + pix + 1) * 1024];
+                                let src = &raw2048[((bi * f_in + ti) * (h_in * w_in) + pix) * 2048
+                                    ..((bi * f_in + ti) * (h_in * w_in) + pix + 1) * 2048];
+                                let dst = &mut shuf[((bi * f_out + ot) * (h_in * w_in) + pix) * 1024
+                                    ..((bi * f_out + ot) * (h_in * w_in) + pix + 1) * 1024];
                                 for co in 0..1024 {
                                     dst[co] = src[co * 2 + st_i];
                                 }
@@ -2455,8 +2607,11 @@ impl ParkableStage for LtxLatentUpscalerEngine {
         if self.parked {
             return Ok(0);
         }
-        let freed =
-            park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
+        let freed = park_vmm_with_mirror(
+            &self.backend,
+            &mut self.weights_vmm,
+            &mut self.weights_mirror,
+        )?;
         self.parked = true;
         Ok(freed)
     }
@@ -2511,7 +2666,7 @@ struct LtxAudioEnc2dSpec {
 struct VocoderSnakeAct1dSpec {
     alpha_f32_off: usize,
     beta_f32_off: usize,
-    up_filter_exp_off: usize,   // [ch, 1, k_up]
+    up_filter_exp_off: usize, // [ch, 1, k_up]
     up_k: usize,
     down_filter_exp_off: usize, // [ch, 1, k_down]
     down_k: usize,
@@ -2554,8 +2709,8 @@ struct BigVGanNetSpec {
 struct VocoderBweSpec {
     base_16k: BigVGanNetSpec,
     bwe_48k: Option<BigVGanNetSpec>,
-    stft_forward_basis_off: Option<usize>, // [514, 1, 512]
-    mel_basis: Option<Vec<f32>>,           // [64, 257]
+    stft_forward_basis_off: Option<usize>,   // [514, 1, 512]
+    mel_basis: Option<Vec<f32>>,             // [64, 257]
     resampler_filter_exp_off: Option<usize>, // [2, 1, 43]
     resampler_k: usize,
 }
@@ -2785,7 +2940,10 @@ impl LtxAudioVaeEngine {
         } else if has_conv_pfx(&st, "decoder.conv_in") {
             ""
         } else {
-            bail!("Missing audio_vae.decoder.conv_in.weight in {}", path.display())
+            bail!(
+                "Missing audio_vae.decoder.conv_in.weight in {}",
+                path.display()
+            )
         };
 
         let mm = st.read_f32_vec(&format!("{ap}per_channel_statistics.mean-of-means"))?;
@@ -2799,7 +2957,8 @@ impl LtxAudioVaeEngine {
         std_of_means.copy_from_slice(&sm);
 
         let mut builder = BlobBuilder::with_capacity(256 << 20);
-        let dec_conv_in = pack_conv2d_audio_bf16(&st, &format!("{ap}decoder.conv_in"), &mut builder)?;
+        let dec_conv_in =
+            pack_conv2d_audio_bf16(&st, &format!("{ap}decoder.conv_in"), &mut builder)?;
         let dec_mid1 = pack_audio_res2d(&st, &format!("{ap}decoder.mid.block_1"), &mut builder)?;
         let dec_mid2 = pack_audio_res2d(&st, &format!("{ap}decoder.mid.block_2"), &mut builder)?;
 
@@ -2881,9 +3040,8 @@ impl LtxAudioVaeEngine {
             let (bwe_48k, stft_off, mel_b, res_off, res_k) =
                 if st.contains("vocoder.bwe_generator.conv_pre.weight") {
                     let bwe = pack_bigvgan_net(&st, "vocoder.bwe_generator", &mut builder)?;
-                    let stft = builder.push_pod(
-                        &st.read_f32_vec("vocoder.mel_stft.stft_fn.forward_basis")?,
-                    );
+                    let stft = builder
+                        .push_pod(&st.read_f32_vec("vocoder.mel_stft.stft_fn.forward_basis")?);
                     let mb = st.read_f32_vec("vocoder.mel_stft.mel_basis")?;
                     let rf: Vec<f32> = if st.contains("vocoder.resampler.filter") {
                         st.read_f32_vec("vocoder.resampler.filter")?
@@ -2970,7 +3128,8 @@ impl LtxAudioVaeEngine {
         f_in: usize,
         stride: usize,
     ) -> Result<(usize, usize)> {
-        let stream = backend.compute_stream(); let _ = stream;
+        let stream = backend.compute_stream();
+        let _ = stream;
         if spec.kh == 1 && spec.kw == 1 && stride == 1 {
             exec_conv2d_nhwc_bf16(
                 backend,
@@ -3040,12 +3199,25 @@ impl LtxAudioVaeEngine {
         elems: usize,
         c: usize,
     ) -> Result<()> {
-        let stream = backend.compute_stream(); let _ = stream;
+        let stream = backend.compute_stream();
+        let _ = stream;
         let mut h = vec![0u16; elems];
-        backend.d2h_copy_sync(std::slice::from_raw_parts_mut((bytemuck::cast_slice_mut::<_, u8>(&mut h).as_mut_ptr() as *mut c_void) as *mut u8, elems * 2), src_bf16)?;
+        backend.d2h_copy_sync(
+            std::slice::from_raw_parts_mut(
+                (bytemuck::cast_slice_mut::<_, u8>(&mut h).as_mut_ptr() as *mut c_void) as *mut u8,
+                elems * 2,
+            ),
+            src_bf16,
+        )?;
         backend.sync_compute()?;
         let normed = pixel_norm_silu_ndhwc_bf16(&h, c, 1e-6);
-        backend.h2d_copy_sync(dst_bf16, std::slice::from_raw_parts((bytemuck::cast_slice::<_, u8>(&normed).as_ptr() as *const c_void) as *const u8, elems * 2))?;
+        backend.h2d_copy_sync(
+            dst_bf16,
+            std::slice::from_raw_parts(
+                (bytemuck::cast_slice::<_, u8>(&normed).as_ptr() as *const c_void) as *const u8,
+                elems * 2,
+            ),
+        )?;
         Ok(())
     }
 
@@ -3102,19 +3274,7 @@ impl LtxAudioVaeEngine {
             x_in
         };
         Self::exec_causal_conv2d_mel_nhwc(
-            backend,
-            &rb.conv2,
-            w_base,
-            tmp1,
-            pad_buf,
-            im2col,
-            out,
-            skip_ptr,
-            1.0,
-            b,
-            t,
-            f,
-            1,
+            backend, &rb.conv2, w_base, tmp1, pad_buf, im2col, out, skip_ptr, 1.0, b, t, f, 1,
         )?;
         Ok(())
     }
@@ -3166,7 +3326,8 @@ impl LtxAudioVaeEngine {
             slot_bytes * 5 + IM2COL_TILE_CAP_BYTES + (b * 8 * max_t * max_f * 4),
         )?;
         let backend = Arc::clone(&self.backend);
-        let stream = backend.compute_stream(); let _ = stream;
+        let stream = backend.compute_stream();
+        let _ = stream;
         let w_base = self.weights_vmm.as_ptr() as *const u8;
 
         let target_t = (t_lat * 4).saturating_sub(3).max(1);
@@ -3179,7 +3340,13 @@ impl LtxAudioVaeEngine {
             let im2col = ws.ptr_offset(slot_bytes * 5);
             let io_f32 = ws.ptr_offset(slot_bytes * 5 + IM2COL_TILE_CAP_BYTES);
 
-            backend.h2d_copy_sync(io_f32, std::slice::from_raw_parts((bytemuck::cast_slice::<_, u8>(&z_nchw).as_ptr() as *const c_void) as *const u8, z_nchw.len() * 4))?;
+            backend.h2d_copy_sync(
+                io_f32,
+                std::slice::from_raw_parts(
+                    (bytemuck::cast_slice::<_, u8>(&z_nchw).as_ptr() as *const c_void) as *const u8,
+                    z_nchw.len() * 4,
+                ),
+            )?;
             let mut cur_t = t_lat;
             let mut cur_f = 16usize;
             dk_nchw_to_nhwc_bf16(io_f32, cur, b as i32, 8, (cur_t * cur_f) as i32, 0, stream);
@@ -3235,17 +3402,7 @@ impl LtxAudioVaeEngine {
             for (blks, up_opt) in &self.audio_vae.dec_ups {
                 for rb in blks {
                     Self::exec_audio_res2d(
-                        &backend,
-                        rb,
-                        w_base,
-                        cur,
-                        tmp1,
-                        tmp2,
-                        pad_buf,
-                        im2col,
-                        nxt,
-                        b,
-                        cur_t,
+                        &backend, rb, w_base, cur, tmp1, tmp2, pad_buf, im2col, nxt, b, cur_t,
                         cur_f,
                     )?;
                     std::mem::swap(&mut cur, &mut nxt);
@@ -3296,7 +3453,13 @@ impl LtxAudioVaeEngine {
             }
 
             let c_last = self.audio_vae.dec_conv_out.c_in;
-            Self::pixel_norm_silu_gpu_via_host(&backend, cur, tmp1, b * cur_t * cur_f * c_last, c_last)?;
+            Self::pixel_norm_silu_gpu_via_host(
+                &backend,
+                cur,
+                tmp1,
+                b * cur_t * cur_f * c_last,
+                c_last,
+            )?;
             Self::exec_causal_conv2d_mel_nhwc(
                 &backend,
                 &self.audio_vae.dec_conv_out,
@@ -3315,7 +3478,14 @@ impl LtxAudioVaeEngine {
             dk_nhwc_bf16_to_nchw(nxt, io_f32, b as i32, 2, (cur_t * cur_f) as i32, 0, stream);
             let raw_elems = b * 2 * cur_t * cur_f;
             let mut raw = vec![0.0f32; raw_elems];
-            backend.d2h_copy_sync(std::slice::from_raw_parts_mut((bytemuck::cast_slice_mut::<_, u8>(&mut raw).as_mut_ptr() as *mut c_void) as *mut u8, raw_elems * 4), io_f32)?;
+            backend.d2h_copy_sync(
+                std::slice::from_raw_parts_mut(
+                    (bytemuck::cast_slice_mut::<_, u8>(&mut raw).as_mut_ptr() as *mut c_void)
+                        as *mut u8,
+                    raw_elems * 4,
+                ),
+                io_f32,
+            )?;
             backend.sync_compute()?;
 
             let mut adjusted = vec![0.0f32; b * 2 * target_t * 64];
@@ -3363,7 +3533,13 @@ impl LtxAudioVaeEngine {
         let l_full = (l_pad - 1) * ratio + k;
 
         let mut host_in = vec![0.0f32; b * c * lin];
-        backend.d2h_copy_sync(std::slice::from_raw_parts_mut((host_in.as_mut_ptr() as *mut c_void) as *mut u8, host_in.len() * 4), x_ptr as *const c_void)?;
+        backend.d2h_copy_sync(
+            std::slice::from_raw_parts_mut(
+                (host_in.as_mut_ptr() as *mut c_void) as *mut u8,
+                host_in.len() * 4,
+            ),
+            x_ptr as *const c_void,
+        )?;
         let mut host_pad = vec![0.0f32; b * c * l_pad];
         for bc in 0..(b * c) {
             let s = &host_in[bc * lin..(bc + 1) * lin];
@@ -3376,7 +3552,13 @@ impl LtxAudioVaeEngine {
                 d[pad + lin + p] = s[lin - 1];
             }
         }
-        backend.h2d_copy_sync(pad_buf as *mut c_void, std::slice::from_raw_parts((host_pad.as_ptr() as *const c_void) as *const u8, host_pad.len() * 4))?;
+        backend.h2d_copy_sync(
+            pad_buf as *mut c_void,
+            std::slice::from_raw_parts(
+                (host_pad.as_ptr() as *const c_void) as *const u8,
+                host_pad.len() * 4,
+            ),
+        )?;
 
         dk_conv_transpose1d_f32(
             pad_buf,
@@ -3480,7 +3662,8 @@ impl LtxAudioVaeEngine {
         clamp_final: bool,
         backend: &Arc<CudaBackend>,
     ) -> Result<(Vec<f32>, usize)> {
-        let stream = backend.compute_stream(); let _ = stream;
+        let stream = backend.compute_stream();
+        let _ = stream;
         let total_factor: usize = net.stages.iter().map(|s| s.rate).product();
         let max_1x = b
             * (net.initial_ch * t_in)
@@ -3732,7 +3915,8 @@ impl LtxAudioVaeEngine {
         }
 
         let backend = Arc::clone(&self.backend);
-        let stream = backend.compute_stream(); let _ = stream;
+        let stream = backend.compute_stream();
+        let _ = stream;
         let w_base = self.weights_vmm.as_ptr() as *const u8;
 
         unsafe {
@@ -3838,7 +4022,8 @@ impl LtxAudioVaeEngine {
 
             // `skip = vocoder.resampler(x_low_pad)` (`ratio = 3`, `filter: [1, 1, 43]`)
             let rk = voc.resampler_k;
-            let res_ws = VmmAllocation::alloc(&backend, (b * 2 * (t_padded * 4 + 256) * 16).max(4 << 20))?;
+            let res_ws =
+                VmmAllocation::alloc(&backend, (b * 2 * (t_padded * 4 + 256) * 16).max(4 << 20))?;
             let r_in = res_ws.ptr_offset(0) as *mut f32;
             let off1 = ((b * 2 * t_padded * 4) + 255) & !255;
             let r_pad = res_ws.ptr_offset(off1) as *mut f32;
@@ -3924,7 +4109,8 @@ impl LtxAudioVaeEngine {
             slot_bytes * 5 + IM2COL_TILE_CAP_BYTES + (b * 16 * max_t * 64 * 4),
         )?;
         let backend = Arc::clone(&self.backend);
-        let stream = backend.compute_stream(); let _ = stream;
+        let stream = backend.compute_stream();
+        let _ = stream;
         let w_base = self.weights_vmm.as_ptr() as *const u8;
 
         unsafe {
@@ -3936,7 +4122,14 @@ impl LtxAudioVaeEngine {
             let im2col = ws.ptr_offset(slot_bytes * 5);
             let io_f32 = ws.ptr_offset(slot_bytes * 5 + IM2COL_TILE_CAP_BYTES);
 
-            backend.h2d_copy_sync(io_f32, std::slice::from_raw_parts((bytemuck::cast_slice::<_, u8>(log_mel_b2tf).as_ptr() as *const c_void) as *const u8, log_mel_b2tf.len() * 4))?;
+            backend.h2d_copy_sync(
+                io_f32,
+                std::slice::from_raw_parts(
+                    (bytemuck::cast_slice::<_, u8>(log_mel_b2tf).as_ptr() as *const c_void)
+                        as *const u8,
+                    log_mel_b2tf.len() * 4,
+                ),
+            )?;
             let mut cur_t = t_mel;
             let mut cur_f = 64usize;
             dk_nchw_to_nhwc_bf16(io_f32, cur, b as i32, 2, (cur_t * cur_f) as i32, 0, stream);
@@ -3961,17 +4154,7 @@ impl LtxAudioVaeEngine {
             for (blks, ds_opt) in &enc.downs {
                 for rb in blks {
                     Self::exec_audio_res2d(
-                        &backend,
-                        rb,
-                        w_base,
-                        cur,
-                        tmp1,
-                        tmp2,
-                        pad_buf,
-                        im2col,
-                        nxt,
-                        b,
-                        cur_t,
+                        &backend, rb, w_base, cur, tmp1, tmp2, pad_buf, im2col, nxt, b, cur_t,
                         cur_f,
                     )?;
                     std::mem::swap(&mut cur, &mut nxt);
@@ -4040,7 +4223,14 @@ impl LtxAudioVaeEngine {
             );
             let out_elems = b * enc.conv_out.c_out * cur_t * cur_f;
             let mut moments = vec![0.0f32; out_elems];
-            backend.d2h_copy_sync(std::slice::from_raw_parts_mut((bytemuck::cast_slice_mut::<_, u8>(&mut moments).as_mut_ptr() as *mut c_void) as *mut u8, out_elems * 4), io_f32)?;
+            backend.d2h_copy_sync(
+                std::slice::from_raw_parts_mut(
+                    (bytemuck::cast_slice_mut::<_, u8>(&mut moments).as_mut_ptr() as *mut c_void)
+                        as *mut u8,
+                    out_elems * 4,
+                ),
+                io_f32,
+            )?;
             backend.sync_compute()?;
 
             let mut z_norm = vec![0.0f32; b * 8 * cur_t * cur_f];
@@ -4085,8 +4275,11 @@ impl ParkableStage for LtxAudioVaeEngine {
         if self.parked {
             return Ok(0);
         }
-        let freed =
-            park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
+        let freed = park_vmm_with_mirror(
+            &self.backend,
+            &mut self.weights_vmm,
+            &mut self.weights_mirror,
+        )?;
         self.parked = true;
         Ok(freed)
     }

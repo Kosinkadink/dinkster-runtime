@@ -1360,6 +1360,103 @@ pub unsafe extern "C" fn dk_ltx2_forward_velocity_device(
     }
 }
 
+/// Evaluates `num_lanes` samples that share geometry and sigmas in one pass over the blocks.
+/// Each pointer argument that the single-sample call takes once is an array of `num_lanes`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dk_ltx2_forward_velocity_device_lanes(
+    h: *mut DkLtx2EngineHandle,
+    num_lanes: usize,
+    v_ctx_bf16_ptrs: *const *const u8,
+    a_ctx_bf16_ptrs: *const *const u8,
+    ctx_tok: usize,
+    vx_dev_ptrs: *const *const c_void,
+    ax_dev_ptrs: *const *const c_void,
+    in_dtype_code: i32,
+    vid_f: usize,
+    vid_h: usize,
+    vid_w: usize,
+    aud_t: usize,
+    v_sigma: f32,
+    a_sigma: f32,
+    frame_rate: f32,
+    attn_json: *const c_char,
+    out_vel_v_dev_ptrs: *const *mut c_void,
+    out_vel_a_dev_ptrs: *const *mut c_void,
+    out_dtype_code: i32,
+    cuda_stream: *mut c_void,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null()
+            || num_lanes == 0
+            || v_ctx_bf16_ptrs.is_null()
+            || a_ctx_bf16_ptrs.is_null()
+            || vx_dev_ptrs.is_null()
+            || ax_dev_ptrs.is_null()
+            || out_vel_v_dev_ptrs.is_null()
+            || out_vel_a_dev_ptrs.is_null()
+        {
+            bail!("Null pointer passed to dk_ltx2_forward_velocity_device_lanes");
+        }
+        let mut lanes = Vec::with_capacity(num_lanes);
+        for i in 0..num_lanes {
+            let v_ctx_ptr = *v_ctx_bf16_ptrs.add(i);
+            let a_ctx_ptr = *a_ctx_bf16_ptrs.add(i);
+            let vx_dev = *vx_dev_ptrs.add(i);
+            let out_vx_dev = *out_vel_v_dev_ptrs.add(i);
+            if v_ctx_ptr.is_null() || vx_dev.is_null() || out_vx_dev.is_null() {
+                bail!("Null lane pointer passed to dk_ltx2_forward_velocity_device_lanes");
+            }
+            lanes.push(dinkster_models::ltx2::Ltx2Lane {
+                v_ctx_bf16: std::slice::from_raw_parts(v_ctx_ptr, ctx_tok * 4096 * 2),
+                a_ctx_bf16: if a_ctx_ptr.is_null() {
+                    &[]
+                } else {
+                    std::slice::from_raw_parts(a_ctx_ptr, ctx_tok * 2048 * 2)
+                },
+                vx_dev,
+                ax_dev: *ax_dev_ptrs.add(i),
+                out_vx_dev,
+                out_ax_dev: *out_vel_a_dev_ptrs.add(i),
+            });
+        }
+        let in_dt = dtype_from_ffi_code(in_dtype_code)?;
+        let out_dt = dtype_from_ffi_code(out_dtype_code)?;
+        let attn_cfg = if attn_json.is_null() {
+            AttentionConfig::default()
+        } else {
+            let js = cstr_to_str(attn_json)?;
+            if js.is_empty() {
+                AttentionConfig::default()
+            } else {
+                serde_json::from_str::<FfiAttnMeta>(js)?.to_config()?
+            }
+        };
+        (*h).engine.forward_velocity_device_lanes(
+            &lanes,
+            ctx_tok,
+            in_dt,
+            out_dt,
+            vid_f,
+            vid_h,
+            vid_w,
+            aud_t,
+            v_sigma,
+            a_sigma,
+            frame_rate,
+            &attn_cfg,
+            cuda_stream,
+        )
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dk_llm_engine_create(
     backend_h: *const DkBackendHandle,

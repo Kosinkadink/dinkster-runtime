@@ -132,8 +132,11 @@ impl HookKeyframeGroup {
     pub fn add(&mut self, kf: HookKeyframe) {
         self.keyframes.push(kf);
         // Stable sort by `start_percent` matching `get_sorted_list_via_attr` in `comfy/hooks.py`.
-        self.keyframes
-            .sort_by(|a, b| a.start_percent.partial_cmp(&b.start_percent).unwrap_or(std::cmp::Ordering::Equal));
+        self.keyframes.sort_by(|a, b| {
+            a.start_percent
+                .partial_cmp(&b.start_percent)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         self.reset();
     }
 
@@ -148,7 +151,8 @@ impl HookKeyframeGroup {
         keyframes_count: usize,
     ) {
         let cnt = keyframes_count.max(2);
-        let percents = HookInterpolation::Linear.get_weights(start_percent, end_percent, cnt, false);
+        let percents =
+            HookInterpolation::Linear.get_weights(start_percent, end_percent, cnt, false);
         let strengths = interpolation.get_weights(strength_start, strength_end, cnt, false);
         for (i, (&p, &s)) in percents.iter().zip(strengths.iter()).enumerate() {
             let g = if i == 0 { 1 } else { 0 };
@@ -161,8 +165,12 @@ impl HookKeyframeGroup {
         if strengths.is_empty() {
             return;
         }
-        let percents =
-            HookInterpolation::Linear.get_weights(start_percent, end_percent, strengths.len(), false);
+        let percents = HookInterpolation::Linear.get_weights(
+            start_percent,
+            end_percent,
+            strengths.len(),
+            false,
+        );
         for (i, (&p, &s)) in percents.iter().zip(strengths.iter()).enumerate() {
             let g = if i == 0 { 1 } else { 0 };
             self.add(HookKeyframe::new(s, p, g));
@@ -385,7 +393,10 @@ impl AdapterHookRuntime {
             return Ok(None);
         }
         if hooks.len() > 64 {
-            bail!("AdapterHookRuntime supports up to 64 simultaneous dynamic adapter hooks, got {}", hooks.len());
+            bail!(
+                "AdapterHookRuntime supports up to 64 simultaneous dynamic adapter hooks, got {}",
+                hooks.len()
+            );
         }
         let archives: Vec<LoraArchive> = hooks
             .iter()
@@ -410,7 +421,10 @@ impl AdapterHookRuntime {
                 let mut sub_off = 0usize;
                 for (mod_pfx, sub_out) in &tgt.sub_modules {
                     if let Some(pair) = arch.get_pair(mod_pfx)? {
-                        if pair.in_features == in_f && pair.out_features == *sub_out && pair.rank > 0 {
+                        if pair.in_features == in_f
+                            && pair.out_features == *sub_out
+                            && pair.rank > 0
+                        {
                             let (a_bf16, b_bf16) =
                                 pair.to_bf16_ab_alpha_folded(tgt.is_nhwc_spatial_conv)?;
                             rank_sum += pair.rank;
@@ -473,7 +487,11 @@ impl AdapterHookRuntime {
         let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len())?;
         let mut stage_pin = PinnedHostBuffer::alloc(blob_vec.len())?;
         crate::par_copy_bytes(&mut stage_pin.as_mut_slice()[..blob_vec.len()], &blob_vec);
-        weights_vmm.copy_from_host_async(0, &stage_pin.as_slice()[..blob_vec.len()], backend.dma_stream())?;
+        weights_vmm.copy_from_host_async(
+            0,
+            &stage_pin.as_slice()[..blob_vec.len()],
+            backend.dma_stream(),
+        )?;
         backend.sync_dma()?;
         drop(stage_pin);
 
@@ -599,7 +617,11 @@ impl AdapterHookRuntime {
 
         for lane in 0..lanes {
             for (k, h) in self.hooks.iter().enumerate() {
-                let scope_mult = if h.scope.applies_to_lane(lane) { 1.0f32 } else { 0.0f32 };
+                let scope_mult = if h.scope.applies_to_lane(lane) {
+                    1.0f32
+                } else {
+                    0.0f32
+                };
                 let ov_mult = lane_mult_overrides
                     .and_then(|ov| ov.get(lane * na + k).copied())
                     .unwrap_or(1.0f32);
@@ -682,7 +704,8 @@ impl AdapterHookRuntime {
             0.0,
         )?;
 
-        let scales_ptr = (self.scales_vmm.as_ptr() as *const f32).add(lane_offset * self.hooks.len());
+        let scales_ptr =
+            (self.scales_vmm.as_ptr() as *const f32).add(lane_offset * self.hooks.len());
         dk_scale_bypass_lora_lanes_bf16(
             mid_scratch_bf16,
             scales_ptr,

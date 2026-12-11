@@ -197,8 +197,12 @@ impl BlockStreamer {
 
         let used_now = backend.allocated_vram_bytes();
         let budget = backend.vram_budget_bytes();
-        let budget_avail = budget.saturating_sub(used_now).saturating_sub(headroom_bytes);
-        let hw_avail = backend.free_hardware_vram_bytes().saturating_sub(headroom_bytes);
+        let budget_avail = budget
+            .saturating_sub(used_now)
+            .saturating_sub(headroom_bytes);
+        let hw_avail = backend
+            .free_hardware_vram_bytes()
+            .saturating_sub(headroom_bytes);
         let avail = budget_avail.min(hw_avail);
 
         let (num_resident, num_slots, slot_aligned) = if total_all_aligned <= avail {
@@ -241,7 +245,12 @@ impl BlockStreamer {
             stream_slots.push(VmmAllocation::alloc(backend, slot_aligned)?);
         }
 
-        let max_raw_cap = block_caps_bytes.iter().copied().max().unwrap_or(4096).max(4096);
+        let max_raw_cap = block_caps_bytes
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(4096)
+            .max(4096);
         let dma_done = [GpuEvent::new()?, GpuEvent::new()?, GpuEvent::new()?];
         let compute_done = [GpuEvent::new()?, GpuEvent::new()?, GpuEvent::new()?];
         let mut ping_pong = [
@@ -267,7 +276,11 @@ impl BlockStreamer {
                 (sp, sw.len())
             };
             let (c, off) = locs[idx];
-            arenas[c].copy_from_host_async(off, &ping_pong[p].as_slice()[..written_len], dma_stream)?;
+            arenas[c].copy_from_host_async(
+                off,
+                &ping_pong[p].as_slice()[..written_len],
+                dma_stream,
+            )?;
             dma_done[p].record(dma_stream)?;
             specs.push(sp);
         }
@@ -301,7 +314,9 @@ impl BlockStreamer {
                     .enumerate()
                     .map(|(rel_i, (off_i, cap_i))| {
                         let idx = num_resident + rel_i;
-                        let dst = unsafe { std::slice::from_raw_parts_mut((base_addr + off_i) as *mut u8, cap_i) };
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut((base_addr + off_i) as *mut u8, cap_i)
+                        };
                         let mut sw = SliceBlobWriter::new(dst);
                         let sp = pack_into_pinned(idx, &mut sw)?;
                         Ok((sp, off_i, sw.len()))
@@ -455,7 +470,9 @@ impl BlockStreamer {
 
         let used_now = backend.allocated_vram_bytes();
         let budget = backend.vram_budget_bytes();
-        let mut rem = budget.saturating_sub(used_now).saturating_sub(headroom_bytes);
+        let mut rem = budget
+            .saturating_sub(used_now)
+            .saturating_sub(headroom_bytes);
         let mut promote_caps = Vec::new();
         for b in &tail_blobs {
             let sz = align_vmm(b.len());
@@ -571,7 +588,9 @@ impl BlockStreamer {
 
         let used_now = backend.allocated_vram_bytes();
         let budget = backend.vram_budget_bytes();
-        let mut rem = budget.saturating_sub(used_now).saturating_sub(headroom_bytes);
+        let mut rem = budget
+            .saturating_sub(used_now)
+            .saturating_sub(headroom_bytes);
         let mut promote_cnt = 0usize;
         for b in &tail_blobs {
             let sz = align_vmm(b.len());
@@ -641,13 +660,21 @@ impl BlockStreamer {
         let align_vmm = |b: usize| ((b.max(256) + gran - 1) / gran) * gran;
 
         let max_raw_len = host_blobs.iter().map(|b| b.len()).max().unwrap_or(256);
-        let max_block_aligned = host_blobs.iter().map(|b| align_vmm(b.len())).max().unwrap_or(gran);
+        let max_block_aligned = host_blobs
+            .iter()
+            .map(|b| align_vmm(b.len()))
+            .max()
+            .unwrap_or(gran);
         let total_all_aligned: usize = host_blobs.iter().map(|b| align_vmm(b.len())).sum();
 
         let used_now = backend.allocated_vram_bytes();
         let budget = backend.vram_budget_bytes();
-        let budget_avail = budget.saturating_sub(used_now).saturating_sub(headroom_bytes);
-        let hw_avail = backend.free_hardware_vram_bytes().saturating_sub(headroom_bytes);
+        let budget_avail = budget
+            .saturating_sub(used_now)
+            .saturating_sub(headroom_bytes);
+        let hw_avail = backend
+            .free_hardware_vram_bytes()
+            .saturating_sub(headroom_bytes);
         let avail = budget_avail.min(hw_avail);
 
         let (num_resident, need_slots) = if total_all_aligned <= avail {
@@ -752,7 +779,9 @@ impl BlockStreamer {
                 arena.as_ref().map(|a| a.mapped_bytes()).unwrap_or(0)
                     + extra.iter().map(|v| v.mapped_bytes()).sum::<usize>()
             }
-            ResidentStorage::VarArena { arenas, .. } => arenas.iter().map(|a| a.mapped_bytes()).sum(),
+            ResidentStorage::VarArena { arenas, .. } => {
+                arenas.iter().map(|a| a.mapped_bytes()).sum()
+            }
             ResidentStorage::Blocks(v) => v.iter().map(|b| b.mapped_bytes()).sum(),
         };
         let slot_bytes: usize = self.stream_slots.iter().map(|s| s.mapped_bytes()).sum();
@@ -891,26 +920,34 @@ impl BlockStreamer {
         if num_res < self.num_blocks {
             if let Some((old_pbuf, old_spans)) = &self.offloaded_pinned {
                 let src_base = old_pbuf.as_slice().as_ptr() as usize;
-                (0..(self.num_blocks - num_res)).into_par_iter().for_each(|s_idx| {
-                    let (dst_off, len) = all_spans[num_res + s_idx];
-                    let (src_off, _) = old_spans[s_idx];
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            (src_base + src_off) as *const u8,
-                            (base_addr + dst_off) as *mut u8,
-                            len,
-                        );
-                    }
-                });
+                (0..(self.num_blocks - num_res))
+                    .into_par_iter()
+                    .for_each(|s_idx| {
+                        let (dst_off, len) = all_spans[num_res + s_idx];
+                        let (src_off, _) = old_spans[s_idx];
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                (src_base + src_off) as *const u8,
+                                (base_addr + dst_off) as *mut u8,
+                                len,
+                            );
+                        }
+                    });
             } else {
                 let blobs = &self.offloaded_blobs;
-                (0..(self.num_blocks - num_res)).into_par_iter().for_each(|s_idx| {
-                    let (dst_off, len) = all_spans[num_res + s_idx];
-                    let src = &blobs[s_idx];
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(src.as_ptr(), (base_addr + dst_off) as *mut u8, len);
-                    }
-                });
+                (0..(self.num_blocks - num_res))
+                    .into_par_iter()
+                    .for_each(|s_idx| {
+                        let (dst_off, len) = all_spans[num_res + s_idx];
+                        let src = &blobs[s_idx];
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                src.as_ptr(),
+                                (base_addr + dst_off) as *mut u8,
+                                len,
+                            );
+                        }
+                    });
             }
         }
         // Release old offloaded tail buffers BEFORE registering `pbuf` so `g_pinned_host_bytes`
@@ -1032,9 +1069,24 @@ impl BlockStreamer {
 
         let used_now = self.backend.allocated_vram_bytes();
         let budget = self.backend.vram_budget_bytes();
-        let budget_avail = budget.saturating_sub(used_now).saturating_sub(headroom_bytes);
-        let hw_avail = self.backend.free_hardware_vram_bytes().saturating_sub(headroom_bytes);
-        let avail = budget_avail.min(hw_avail);
+        let budget_avail = budget
+            .saturating_sub(used_now)
+            .saturating_sub(headroom_bytes);
+        let hw_avail = self
+            .backend
+            .free_hardware_vram_bytes()
+            .saturating_sub(headroom_bytes);
+        let mut avail = budget_avail.min(hw_avail);
+        // The headroom is a cushion for later allocations. When the two staging slots only fit
+        // without it, streaming every block with no cushion is better than refusing to run.
+        let two_slots = 2 * aligned_caps.iter().copied().max().unwrap_or(gran);
+        if total_all_aligned > avail && avail < two_slots {
+            let floor = 32usize << 20;
+            avail = budget
+                .saturating_sub(used_now)
+                .min(self.backend.free_hardware_vram_bytes())
+                .saturating_sub(floor);
+        }
 
         let (new_res, num_slots, slot_aligned) = if total_all_aligned <= avail {
             (self.num_blocks, 0usize, 0usize)
@@ -1168,7 +1220,11 @@ impl BlockStreamer {
     /// captured into ONE single `CudaGraph`.
     pub fn all_resident_ptrs(&self) -> Option<Vec<*const c_void>> {
         if self.num_resident == self.num_blocks {
-            Some((0..self.num_blocks).map(|i| self.resident_storage.block_ptr(i)).collect())
+            Some(
+                (0..self.num_blocks)
+                    .map(|i| self.resident_storage.block_ptr(i))
+                    .collect(),
+            )
         } else {
             None
         }
@@ -1232,12 +1288,16 @@ impl BlockStreamer {
                 if !is_parked && all_spans.len() == self.num_blocks {
                     let gran = self.backend.vmm_granularity();
                     let align_vmm = |b: usize| ((b.max(256) + gran - 1) / gran) * gran;
-                    let aligned_caps: Vec<usize> = all_spans.iter().map(|&(_, l)| align_vmm(l)).collect();
+                    let aligned_caps: Vec<usize> =
+                        all_spans.iter().map(|&(_, l)| align_vmm(l)).collect();
                     let total_all_aligned: usize = aligned_caps.iter().sum();
 
                     let cur_mapped = self.mapped_vmm_bytes();
                     let promote_headroom = headroom_bytes.saturating_add(512 << 20);
-                    let other_used = self.backend.allocated_vram_bytes().saturating_sub(cur_mapped);
+                    let other_used = self
+                        .backend
+                        .allocated_vram_bytes()
+                        .saturating_sub(cur_mapped);
                     let budget_avail = self
                         .backend
                         .vram_budget_bytes()
@@ -1309,7 +1369,8 @@ impl BlockStreamer {
             return lru_pos;
         }
         let pos = self.graph_buckets.len();
-        self.graph_buckets.push(GraphBucket::new(sig, tick, self.num_blocks));
+        self.graph_buckets
+            .push(GraphBucket::new(sig, tick, self.num_blocks));
         pos
     }
 
@@ -1358,11 +1419,7 @@ impl BlockStreamer {
 
     /// Executes all `0..num_blocks` in order, overlapping `dma_stream` lookahead into `slot[0..1]`
     /// with resident block execution `0..num_resident` AND replaying multi-bucket `CudaGraph`s!
-    pub fn run_all<F>(
-        &mut self,
-        graph_sig: Option<u64>,
-        mut run_block: F,
-    ) -> Result<()>
+    pub fn run_all<F>(&mut self, graph_sig: Option<u64>, mut run_block: F) -> Result<()>
     where
         F: FnMut(usize, *const c_void, &CudaBackend) -> Result<()>,
     {
@@ -1440,7 +1497,8 @@ impl BlockStreamer {
         if self.num_resident > 0 {
             let mut ran_whole_prefix = false;
             if let Some(b_idx) = bucket_idx {
-                if let Some((cap_n, ref chunks)) = self.graph_buckets[b_idx].resident_prefix_chunks {
+                if let Some((cap_n, ref chunks)) = self.graph_buckets[b_idx].resident_prefix_chunks
+                {
                     if cap_n == self.num_resident {
                         for cg in chunks {
                             self.backend.launch_graph(cg)?;
@@ -1524,7 +1582,11 @@ impl BlockStreamer {
         if k_slots > 0 && num_streamed > 0 {
             let pinned_tail_spans: Option<(*const u8, usize, Vec<(usize, usize)>)> =
                 self.pinned_tail().map(|(pbuf, spans)| {
-                    (pbuf.as_slice().as_ptr(), pbuf.as_slice().len(), spans.to_vec())
+                    (
+                        pbuf.as_slice().as_ptr(),
+                        pbuf.as_slice().len(),
+                        spans.to_vec(),
+                    )
                 });
             if let Some((p_ptr, p_len, spans)) = pinned_tail_spans {
                 // Zero-CPU-copy & zero-CPU-sync hardware PCIe DMA fast path!
@@ -1615,7 +1677,9 @@ impl BlockStreamer {
             return Ok(());
         }
         if window_sigs.len() == 1 {
-            return self.run_all(window_sigs[0], |bi, ptr, be| run_block_for_window(0, bi, ptr, be));
+            return self.run_all(window_sigs[0], |bi, ptr, be| {
+                run_block_for_window(0, bi, ptr, be)
+            });
         }
 
         if !self.backend.is_capturing_graph() {
@@ -1688,7 +1752,9 @@ impl BlockStreamer {
         for i in 0..self.num_resident {
             let ptr = self.resident_storage.block_ptr(i);
             for (w, &b_idx) in bucket_indices.iter().enumerate() {
-                let mut cb = |bi: usize, p: *const c_void, be: &CudaBackend| run_block_for_window(w, bi, p, be);
+                let mut cb = |bi: usize, p: *const c_void, be: &CudaBackend| {
+                    run_block_for_window(w, bi, p, be)
+                };
                 Self::exec_block_maybe_graphed(
                     &self.backend,
                     &mut self.graph_buckets,
@@ -1704,7 +1770,11 @@ impl BlockStreamer {
         if k_slots > 0 && num_streamed > 0 {
             let pinned_tail_spans: Option<(*const u8, usize, Vec<(usize, usize)>)> =
                 self.pinned_tail().map(|(pbuf, spans)| {
-                    (pbuf.as_slice().as_ptr(), pbuf.as_slice().len(), spans.to_vec())
+                    (
+                        pbuf.as_slice().as_ptr(),
+                        pbuf.as_slice().len(),
+                        spans.to_vec(),
+                    )
                 });
             if let Some((p_ptr, p_len, spans)) = pinned_tail_spans {
                 let p_slice = unsafe { std::slice::from_raw_parts(p_ptr, p_len) };
@@ -1715,7 +1785,9 @@ impl BlockStreamer {
 
                     self.dma_done[slot_i].wait_on(compute_stream)?;
                     for (w, &b_idx) in bucket_indices.iter().enumerate() {
-                        let mut cb = |bi: usize, p: *const c_void, be: &CudaBackend| run_block_for_window(w, bi, p, be);
+                        let mut cb = |bi: usize, p: *const c_void, be: &CudaBackend| {
+                            run_block_for_window(w, bi, p, be)
+                        };
                         Self::exec_block_maybe_graphed(
                             &self.backend,
                             &mut self.graph_buckets,
@@ -1746,7 +1818,9 @@ impl BlockStreamer {
 
                     self.dma_done[parity].wait_on(compute_stream)?;
                     for (w, &b_idx) in bucket_indices.iter().enumerate() {
-                        let mut cb = |bi: usize, p: *const c_void, be: &CudaBackend| run_block_for_window(w, bi, p, be);
+                        let mut cb = |bi: usize, p: *const c_void, be: &CudaBackend| {
+                            run_block_for_window(w, bi, p, be)
+                        };
                         Self::exec_block_maybe_graphed(
                             &self.backend,
                             &mut self.graph_buckets,

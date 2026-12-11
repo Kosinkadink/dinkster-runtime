@@ -173,7 +173,10 @@ where
     F: FnMut(&[f32], &[usize]) -> Result<(Vec<f32>, Vec<usize>)>,
 {
     if in_shape.len() < 3 {
-        bail!("tiled_scale_multidim_f32 expected [B, C, D...], got {:?}", in_shape);
+        bail!(
+            "tiled_scale_multidim_f32 expected [B, C, D...], got {:?}",
+            in_shape
+        );
     }
     let b = in_shape[0];
     let c_in = in_shape[1];
@@ -265,7 +268,8 @@ where
             );
         }
 
-        let mask = build_separable_feather_mask_f32(&tile_out_sp, &axis_is_tiled, overlap, index_formula);
+        let mask =
+            build_separable_feather_mask_f32(&tile_out_sp, &axis_is_tiled, overlap, index_formula);
         let out_starts: Vec<usize> = (0..k)
             .map(|d| ((starts[d] as f64) * index_formula[d]).round() as usize)
             .collect();

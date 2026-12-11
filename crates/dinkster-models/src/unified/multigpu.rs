@@ -163,13 +163,8 @@ impl UniversalMultiGpuEngine {
         let family_kind = detect_diffusion_family(&st_meta)?;
         drop(st_meta);
 
-        let (meta_tx, meta_rx) = std::sync::mpsc::channel::<(
-            FamilyMediaDescriptor,
-            usize,
-            usize,
-            usize,
-            usize,
-        )>();
+        let (meta_tx, meta_rx) =
+            std::sync::mpsc::channel::<(FamilyMediaDescriptor, usize, usize, usize, usize)>();
         let ords = device_ordinals.to_vec();
         let workgroup = PersistentDiffusionWorkgroup::spawn(ords.len(), move |rank| {
             let t0 = Instant::now();
@@ -552,7 +547,11 @@ pub fn sample_diffusion_gang_borrowed_f32(
         r.set_active_sample_sigmas(sigmas);
     }
 
-    let eff_aud_t = if init_secondary_f32.is_empty() { 0 } else { aud_t };
+    let eff_aud_t = if init_secondary_f32.is_empty() {
+        0
+    } else {
+        aud_t
+    };
     let out_channels = ranks[0].out_channels();
     let sec_channels = ranks[0].secondary_channels();
     let sec_spatial = ranks[0].secondary_spatial_per_t();
@@ -572,12 +571,8 @@ pub fn sample_diffusion_gang_borrowed_f32(
         ..shape
     }
     .to_canonical_5d(family_kind);
-    let plan = CompositeWindowPlan::compile(
-        media_desc,
-        out_shape_5d,
-        eff_aud_t,
-        window_layers.to_vec(),
-    )?;
+    let plan =
+        CompositeWindowPlan::compile(media_desc, out_shape_5d, eff_aud_t, window_layers.to_vec())?;
     let plan_active = plan.is_active();
     let max_sigma = sigmas[0];
     let cfg_scale = guider_template.cfg_scale;
@@ -688,8 +683,7 @@ pub fn sample_diffusion_gang_borrowed_f32(
                             None
                         };
                         if let Some(ref o) = ovr {
-                            let _ =
-                                r_neg.update_hook_step_scales(sigma, max_sigma, 2, Some(o))?;
+                            let _ = r_neg.update_hook_step_scales(sigma, max_sigma, 2, Some(o))?;
                         } else {
                             let _ = r_neg.update_hook_step_scales(
                                 sigma,

@@ -17,36 +17,38 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const WAN21_LATENTS_MEAN: [f32; 16] = [
-    -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508,
-    0.4134, -0.0715, 0.5517, -0.3632, -0.1922, -0.9497, 0.2503, -0.2921,
+    -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508, 0.4134, -0.0715, 0.5517,
+    -0.3632, -0.1922, -0.9497, 0.2503, -0.2921,
 ];
 
 pub const WAN21_LATENTS_STD: [f32; 16] = [
-    2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743,
-    3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.9160,
+    2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743, 3.2687, 2.1526, 2.8652, 1.5579,
+    1.6382, 1.1253, 2.8251, 1.9160,
 ];
 
 pub const WAN22_LATENTS_MEAN: [f32; 48] = [
-    -0.2289, -0.0052, -0.1323, -0.2339, -0.2799, 0.0174, 0.1838, 0.1557,
-    -0.1382, 0.0542, 0.2813, 0.0891, 0.1570, -0.0098, 0.0375, -0.1825,
-    -0.2246, -0.1207, -0.0698, 0.5109, 0.2665, -0.2108, -0.2158, 0.2502,
-    -0.2055, -0.0322, 0.1109, 0.1567, -0.0729, 0.0899, -0.2799, -0.1230,
-    -0.0313, -0.1649, 0.0117, 0.0723, -0.2839, -0.2083, -0.0520, 0.3748,
-    0.0152, 0.1957, 0.1433, -0.2944, 0.3573, -0.0548, -0.1681, -0.0667,
+    -0.2289, -0.0052, -0.1323, -0.2339, -0.2799, 0.0174, 0.1838, 0.1557, -0.1382, 0.0542, 0.2813,
+    0.0891, 0.1570, -0.0098, 0.0375, -0.1825, -0.2246, -0.1207, -0.0698, 0.5109, 0.2665, -0.2108,
+    -0.2158, 0.2502, -0.2055, -0.0322, 0.1109, 0.1567, -0.0729, 0.0899, -0.2799, -0.1230, -0.0313,
+    -0.1649, 0.0117, 0.0723, -0.2839, -0.2083, -0.0520, 0.3748, 0.0152, 0.1957, 0.1433, -0.2944,
+    0.3573, -0.0548, -0.1681, -0.0667,
 ];
 
 pub const WAN22_LATENTS_STD: [f32; 48] = [
-    0.4765, 1.0364, 0.4514, 1.1677, 0.5313, 0.4990, 0.4818, 0.5013,
-    0.8158, 1.0344, 0.5894, 1.0901, 0.6885, 0.6165, 0.8454, 0.4978,
-    0.5759, 0.3523, 0.7135, 0.6804, 0.5833, 1.4146, 0.8986, 0.5659,
-    0.7069, 0.5338, 0.4889, 0.4917, 0.4069, 0.4999, 0.6866, 0.4093,
-    0.5709, 0.6065, 0.6415, 0.4944, 0.5726, 1.2042, 0.5458, 1.6887,
-    0.3971, 1.0600, 0.3943, 0.5537, 0.5444, 0.4089, 0.7468, 0.7744,
+    0.4765, 1.0364, 0.4514, 1.1677, 0.5313, 0.4990, 0.4818, 0.5013, 0.8158, 1.0344, 0.5894, 1.0901,
+    0.6885, 0.6165, 0.8454, 0.4978, 0.5759, 0.3523, 0.7135, 0.6804, 0.5833, 1.4146, 0.8986, 0.5659,
+    0.7069, 0.5338, 0.4889, 0.4917, 0.4069, 0.4999, 0.6866, 0.4093, 0.5709, 0.6065, 0.6415, 0.4944,
+    0.5726, 1.2042, 0.5458, 1.6887, 0.3971, 1.0600, 0.3943, 0.5537, 0.5444, 0.4089, 0.7468, 0.7744,
 ];
 
 /// Normalizes unnormalized `Wan 2.1` (`C=16`) or `Wan 2.2` (`C=48`) VAE latents `[B, C, T, H, W]` in-place
 /// via `(z - latents_mean) / latents_std` (`comfy.latent_formats.Wan21/Wan22.process_in`).
-pub fn wan_process_latent_in_inplace(latents: &mut [f32], b: usize, c: usize, thw: usize) -> Result<()> {
+pub fn wan_process_latent_in_inplace(
+    latents: &mut [f32],
+    b: usize,
+    c: usize,
+    thw: usize,
+) -> Result<()> {
     let (mean, std): (&[f32], &[f32]) = match c {
         16 => (&WAN21_LATENTS_MEAN, &WAN21_LATENTS_STD),
         48 => (&WAN22_LATENTS_MEAN, &WAN22_LATENTS_STD),
@@ -163,7 +165,8 @@ impl ControlWeights {
                     // Linearly resample custom block curve to target depth:
                     let mut v = Vec::with_capacity(num_blocks);
                     for i in 0..num_blocks {
-                        let pos = (i as f32) * ((w.len() - 1) as f32) / ((num_blocks - 1).max(1) as f32);
+                        let pos =
+                            (i as f32) * ((w.len() - 1) as f32) / ((num_blocks - 1).max(1) as f32);
                         let i0 = (pos.floor() as usize).min(w.len() - 1);
                         let i1 = (i0 + 1).min(w.len() - 1);
                         let frac = pos - (i0 as f32);
@@ -215,7 +218,11 @@ impl ControlLatentKeyframeGroup {
     }
 
     /// Evaluates per-frame multipliers for `active_frame_indices` inside a full sequence of length `total_frames`.
-    pub fn evaluate_for_frames(&self, total_frames: usize, active_frame_indices: &[usize]) -> Vec<f32> {
+    pub fn evaluate_for_frames(
+        &self,
+        total_frames: usize,
+        active_frame_indices: &[usize],
+    ) -> Vec<f32> {
         if self.index_strengths.is_empty() {
             return vec![self.default_strength; active_frame_indices.len()];
         }
@@ -373,22 +380,23 @@ impl ControlTimestepKeyframeGroup {
             }
         }
         let cur = &self.keyframes[idx];
-        let strength = if let (Some(interp), Some(nxt)) = (cur.interpolation, self.keyframes.get(idx + 1)) {
-            let span = (nxt.start_percent - cur.start_percent).max(1e-6);
-            let t = ((p - cur.start_percent) / span).clamp(0.0, 1.0) as f64;
-            let u = match interp {
-                HookInterpolation::Linear => t,
-                HookInterpolation::EaseIn => t * t,
-                HookInterpolation::EaseOut => {
-                    let v = 1.0 - t;
-                    1.0 - v * v
-                }
-                HookInterpolation::EaseInOut => (1.0 - (t * std::f64::consts::PI).cos()) * 0.5,
-            } as f32;
-            cur.strength + u * (nxt.strength - cur.strength)
-        } else {
-            cur.strength
-        };
+        let strength =
+            if let (Some(interp), Some(nxt)) = (cur.interpolation, self.keyframes.get(idx + 1)) {
+                let span = (nxt.start_percent - cur.start_percent).max(1e-6);
+                let t = ((p - cur.start_percent) / span).clamp(0.0, 1.0) as f64;
+                let u = match interp {
+                    HookInterpolation::Linear => t,
+                    HookInterpolation::EaseIn => t * t,
+                    HookInterpolation::EaseOut => {
+                        let v = 1.0 - t;
+                        1.0 - v * v
+                    }
+                    HookInterpolation::EaseInOut => (1.0 - (t * std::f64::consts::PI).cos()) * 0.5,
+                } as f32;
+                cur.strength + u * (nxt.strength - cur.strength)
+            } else {
+                cur.strength
+            };
         (
             strength,
             cur.control_weights.as_ref(),
@@ -574,15 +582,16 @@ impl ControlSlotEnvelope {
         }
 
         let sub_f = active_frame_indices.len().max(1);
-        let frame_mults: Vec<f32> = if let Some(lkf) = lkf_override.or(self.latent_keyframes.as_ref()) {
-            if active_frame_indices.is_empty() {
-                lkf.evaluate_for_frames(total_frames.max(1), &[0])
+        let frame_mults: Vec<f32> =
+            if let Some(lkf) = lkf_override.or(self.latent_keyframes.as_ref()) {
+                if active_frame_indices.is_empty() {
+                    lkf.evaluate_for_frames(total_frames.max(1), &[0])
+                } else {
+                    lkf.evaluate_for_frames(total_frames.max(1), active_frame_indices)
+                }
             } else {
-                lkf.evaluate_for_frames(total_frames.max(1), active_frame_indices)
-            }
-        } else {
-            vec![1.0f32; sub_f]
-        };
+                vec![1.0f32; sub_f]
+            };
 
         let mut lane_frame = Vec::with_capacity(b_lanes * sub_f);
         let mut any_nonzero = false;
@@ -653,7 +662,9 @@ impl ControlScheduleDeviceTable {
         let align = |n: usize| (n + 255) & !255;
         let lf_bytes = align((lane_frame_scales.len() * 4).max(256));
         let bw_bytes = align((block_weights.len() * 4).max(256));
-        let mask_bytes = mask.map(|m| align((m.data_f32.len() * 4).max(256))).unwrap_or(0);
+        let mask_bytes = mask
+            .map(|m| align((m.data_f32.len() * 4).max(256)))
+            .unwrap_or(0);
         let total = lf_bytes + bw_bytes + mask_bytes + 512;
         if total > self.cap_bytes {
             let new_cap = total.next_power_of_two().max(64 << 10);
@@ -811,9 +822,13 @@ pub fn slice_cond_volume_f32(
         );
     }
     let y0 = ((y_norm.0 * (h as f32)).round() as usize).min(h - 1);
-    let y1 = ((y_norm.1 * (h as f32)).round() as usize).max(y0 + 1).min(h);
+    let y1 = ((y_norm.1 * (h as f32)).round() as usize)
+        .max(y0 + 1)
+        .min(h);
     let x0 = ((x_norm.0 * (w as f32)).round() as usize).min(w - 1);
-    let x1 = ((x_norm.1 * (w as f32)).round() as usize).max(x0 + 1).min(w);
+    let x1 = ((x_norm.1 * (w as f32)).round() as usize)
+        .max(x0 + 1)
+        .min(w);
     let sub_h = y1 - y0;
     let sub_w = x1 - x0;
 
@@ -830,7 +845,11 @@ pub fn slice_cond_volume_f32(
     for bi in 0..b {
         for ci in 0..c {
             for fi_local in 0..sub_f {
-                let src_f = if f == 1 { 0 } else { t_slice[fi_local].min(f - 1) };
+                let src_f = if f == 1 {
+                    0
+                } else {
+                    t_slice[fi_local].min(f - 1)
+                };
                 for yi in y0..y1 {
                     let off = (((bi * c + ci) * f + src_f) * h + yi) * w;
                     out.extend_from_slice(&src[off + x0..off + x1]);
@@ -905,7 +924,8 @@ pub fn pack_wan_structural_concat_f32(
                 let src_base = src_f * hw;
                 for i in 0..hw {
                     // `1.0 - pm`: `1.0` where pinned, `0.0` where unpinned, scaled by `step_scale`
-                    mask_4ch[dst_base + i] = (1.0f32 - pm[src_base + i]).clamp(0.0, 1.0) * step_scale;
+                    mask_4ch[dst_base + i] =
+                        (1.0f32 - pm[src_base + i]).clamp(0.0, 1.0) * step_scale;
                 }
             }
         }
@@ -1060,7 +1080,9 @@ impl DetectedControlKind {
 
 /// Inspects any `.safetensors` / `.ckpt` / `.pth` / `.gguf` archive and classifies which unified
 /// control / `MODEL_PATCH` / style / adapter engine owns it!
-pub fn detect_control_archive_kind(st: &dinkster_safetensors::SafetensorsFile) -> Result<DetectedControlKind> {
+pub fn detect_control_archive_kind(
+    st: &dinkster_safetensors::SafetensorsFile,
+) -> Result<DetectedControlKind> {
     let has_any = |keys: &[&str]| keys.iter().any(|k| st.contains(k));
     if st.contains("redux_up.weight") && st.contains("redux_down.weight") {
         return Ok(DetectedControlKind::FluxReduxProjector);
@@ -1099,7 +1121,8 @@ pub fn detect_control_archive_kind(st: &dinkster_safetensors::SafetensorsFile) -
     {
         return Ok(DetectedControlKind::QwenImage21FunControlNet);
     }
-    if st.contains("control_proj_in.weight") && st.contains("control_blocks.0.attn.qkv_proj.weight") {
+    if st.contains("control_proj_in.weight") && st.contains("control_blocks.0.attn.qkv_proj.weight")
+    {
         return Ok(DetectedControlKind::MiniMaxH3FunControlNet);
     }
     if st.contains("controlnet_patch_embedding.weight") && st.contains("proj_out.0.weight") {
@@ -1146,10 +1169,9 @@ pub fn detect_control_archive_kind(st: &dinkster_safetensors::SafetensorsFile) -
     ]) {
         return Ok(DetectedControlKind::FluxControlNet);
     }
-    if st
-        .tensor_names()
-        .any(|k| k.contains("motion_modules.") && (k.contains("input_blocks") || k.contains("down_blocks")))
-    {
+    if st.tensor_names().any(|k| {
+        k.contains("motion_modules.") && (k.contains("input_blocks") || k.contains("down_blocks"))
+    }) {
         return Ok(DetectedControlKind::SparseCtrl);
     }
     if has_any(&[
@@ -1318,9 +1340,18 @@ mod tests {
         assert!((packed[(3 * t_lat + 2) * h * w] - 1.0).abs() < 1e-6);
 
         // Window slicing test (spatial right half + temporal frames [1, 2]):
-        let (sliced, sf, sh, sw) =
-            slice_cond_volume_f32(&packed, 1, c_out, t_lat, h, w, Some(&[1, 2]), (0.0, 1.0), (0.5, 1.0))
-                .unwrap();
+        let (sliced, sf, sh, sw) = slice_cond_volume_f32(
+            &packed,
+            1,
+            c_out,
+            t_lat,
+            h,
+            w,
+            Some(&[1, 2]),
+            (0.0, 1.0),
+            (0.5, 1.0),
+        )
+        .unwrap();
         assert_eq!((sf, sh, sw), (2, 2, 1));
         assert_eq!(sliced.len(), c_out * 2 * 2 * 1);
     }

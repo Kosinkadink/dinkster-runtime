@@ -294,6 +294,29 @@ def _get_ffi() -> ctypes.CDLL:
         ctypes.c_void_p,
     ]
     lib.dk_ltx2_forward_velocity_device.restype = ctypes.c_int32
+    lib.dk_ltx2_forward_velocity_device_lanes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_int32,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_int32,
+        ctypes.c_void_p,
+    ]
+    lib.dk_ltx2_forward_velocity_device_lanes.restype = ctypes.c_int32
 
     lib.dk_llm_engine_create.argtypes = [
         ctypes.c_void_p,
@@ -1638,6 +1661,91 @@ class DinksterLtx2Engine:
             _raise_last_err(self._lib, "dk_ltx2_resume_on_gpu")
         return int(mapped.value)
 
+    def _context_bytes(self, context_bf16: Any) -> tuple[Any, Any, int]:
+        """The video and audio halves of one sample's text context as host bytes, cached."""
+        import torch
+
+        ctx_id = (int(context_bf16.data_ptr()), tuple(context_bf16.shape))
+        cached = self._cached_ctx_entries.get(ctx_id)
+        if cached is not None:
+            return cached
+        ctx_cpu = context_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+        if ctx_cpu.ndim == 3:
+            ctx_cpu = ctx_cpu[0]
+        ctx_tok = int(ctx_cpu.shape[0])
+        v_ctx_u8 = ctx_cpu[:, :4096].contiguous().view(torch.uint8).reshape(-1)
+        a_ctx_u8 = ctx_cpu[:, 4096:6144].contiguous().view(torch.uint8).reshape(-1)
+        # One entry per batch lane; the oldest goes first.
+        if len(self._cached_ctx_entries) >= 16:
+            self._cached_ctx_entries.pop(next(iter(self._cached_ctx_entries)))
+        self._cached_ctx_entries[ctx_id] = (v_ctx_u8, a_ctx_u8, ctx_tok)
+        return v_ctx_u8, a_ctx_u8, ctx_tok
+
+    def forward_velocity_lanes(
+        self,
+        video_x: Any,
+        audio_x: Any | None,
+        context_bf16: Any,
+        v_sigma: float,
+        a_sigma: float,
+        frame_rate: float,
+        attn_meta: dict[str, Any],
+    ) -> Any | None:
+        """One evaluation of a batch whose samples share sigmas, with every sample going through
+        each block before the next block runs, so streamed weights cross to the device once.
+        Returns None when the batch cannot take this path and the caller runs it per sample."""
+        import torch
+
+        batch = int(video_x.shape[0])
+        dt_code = _torch_dtype_code(video_x.dtype)
+        if not video_x.is_cuda or dt_code < 0 or int(context_bf16.shape[0]) != batch:
+            return None
+        ctxs = [self._context_bytes(context_bf16[i : i + 1]) for i in range(batch)]
+        ctx_tok = ctxs[0][2]
+        if any(c[2] != ctx_tok for c in ctxs):
+            return None
+        if self.is_parked:
+            self.resume_on_gpu()
+
+        _, _, vid_f, vid_h, vid_w = video_x.shape
+        has_audio = audio_x is not None and audio_x.numel() > 0
+        aud_t = int(audio_x.shape[2]) if has_audio else 0
+        self._ensure_loaded(req_v_tok=int(vid_f * vid_h * vid_w), req_a_tok=aud_t, req_ctx_tok=int(ctx_tok))
+
+        vx_dev = video_x.detach().contiguous()
+        out_v = torch.empty_like(vx_dev)
+        ax_dev = audio_x.detach().to(device=video_x.device, dtype=video_x.dtype).contiguous() if has_audio else None
+        out_a = torch.empty_like(ax_dev) if has_audio else None
+
+        ptrs = ctypes.c_void_p * batch
+        rc = self._lib.dk_ltx2_forward_velocity_device_lanes(
+            self._handle,
+            batch,
+            ptrs(*[c[0].data_ptr() for c in ctxs]),
+            ptrs(*[c[1].data_ptr() for c in ctxs]),
+            int(ctx_tok),
+            ptrs(*[vx_dev[i].data_ptr() for i in range(batch)]),
+            ptrs(*[ax_dev[i].data_ptr() if has_audio else None for i in range(batch)]),
+            int(dt_code),
+            int(vid_f),
+            int(vid_h),
+            int(vid_w),
+            aud_t,
+            float(v_sigma),
+            float(a_sigma),
+            float(frame_rate),
+            json.dumps(attn_meta).encode("utf-8"),
+            ptrs(*[out_v[i].data_ptr() for i in range(batch)]),
+            ptrs(*[out_a[i].data_ptr() if has_audio else None for i in range(batch)]),
+            int(dt_code),
+            ctypes.c_void_p(torch.cuda.current_stream(video_x.device).cuda_stream),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_ltx2_forward_velocity_device_lanes")
+        if out_a is None:
+            return out_v
+        return [out_v, out_a.to(dtype=audio_x.dtype) if audio_x.dtype != video_x.dtype else out_a]
+
     def forward_velocity(
         self,
         video_x: Any,
@@ -1657,21 +1765,7 @@ class DinksterLtx2Engine:
         vid_dtype = video_x.dtype
         aud_dtype = audio_x.dtype if audio_x is not None else vid_dtype
 
-        ctx_id = (int(context_bf16.data_ptr()), tuple(context_bf16.shape))
-        cached = self._cached_ctx_entries.get(ctx_id)
-        if cached is not None:
-            v_ctx_u8, a_ctx_u8, ctx_tok = cached
-        else:
-            ctx_cpu = context_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
-            if ctx_cpu.ndim == 3:
-                ctx_cpu = ctx_cpu[0]
-            ctx_tok = int(ctx_cpu.shape[0])
-            v_ctx_u8 = ctx_cpu[:, :4096].contiguous().view(torch.uint8).reshape(-1)
-            a_ctx_u8 = ctx_cpu[:, 4096:6144].contiguous().view(torch.uint8).reshape(-1)
-            # One entry per batch lane; the oldest goes first.
-            if len(self._cached_ctx_entries) >= 16:
-                self._cached_ctx_entries.pop(next(iter(self._cached_ctx_entries)))
-            self._cached_ctx_entries[ctx_id] = (v_ctx_u8, a_ctx_u8, ctx_tok)
+        v_ctx_u8, a_ctx_u8, ctx_tok = self._context_bytes(context_bf16)
 
         _, _, vid_f, vid_h, vid_w = video_x.shape
         has_audio = audio_x is not None and audio_x.numel() > 0
@@ -3553,6 +3647,26 @@ def patch_dinkster_model(
                 attn_meta=attn_meta,
             )
 
+        import torch
+
+        if batch > 1 and torch.is_tensor(context) and torch.is_tensor(v_ts_t):
+            v_sig = [float(_batch_lane(v_ts_t, i, batch).flatten()[0].item()) for i in range(batch)]
+            a_sig = [
+                float(_batch_lane(a_ts_t, i, batch).flatten()[0].item()) if a_ts_t is not None else v_sig[i]
+                for i in range(batch)
+            ]
+            if len(set(v_sig)) == 1 and len(set(a_sig)) == 1:
+                out = engine.forward_velocity_lanes(
+                    video_x=vx,
+                    audio_x=ax,
+                    context_bf16=context,
+                    v_sigma=v_sig[0],
+                    a_sigma=a_sig[0],
+                    frame_rate=float(frame_rate),
+                    attn_meta=attn_meta,
+                )
+                if out is not None:
+                    return out
         return _run_batch_lanes(batch, _ltx2_lane)
 
     if is_ltx2:

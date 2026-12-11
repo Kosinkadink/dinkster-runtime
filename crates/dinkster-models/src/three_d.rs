@@ -27,16 +27,14 @@ use anyhow::{bail, Result};
 use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_flux_mlp_act_strided_bf16, dk_gated_residual_adaln_bf16,
-    dk_gelu_exact_bf16, dk_gelu_tanh_bf16, dk_layer_norm_bf16,
-    dk_layernorm_adaln_bf16, dk_rms_norm_bf16, dk_rms_rope_2x2_strided_bf16,
-    EpilogueMode, InputAct,
+    dk_gelu_exact_bf16, dk_gelu_tanh_bf16, dk_layer_norm_bf16, dk_layernorm_adaln_bf16,
+    dk_rms_norm_bf16, dk_rms_rope_2x2_strided_bf16, EpilogueMode, InputAct,
 };
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ParkableStage,
-};
+use dinkster_nn::orchestrator::{park_vmm_with_mirror, resume_vmm_from_mirror, ParkableStage};
 use dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware;
 use dinkster_nn::{
-    exec_linear, pack_linear, par_copy_bytes, BlobBuilder, LinearEncoding, LinearScratch, LinearSpec,
+    exec_linear, pack_linear, par_copy_bytes, BlobBuilder, LinearEncoding, LinearScratch,
+    LinearSpec,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::TorchCpuGenerator;
@@ -63,7 +61,10 @@ fn upload_blob_with_mirror(
         let mut off = 0usize;
         while off < host_bytes.len() {
             let take = (host_bytes.len() - off).min(chunk_cap);
-            par_copy_bytes(&mut pinned.as_mut_slice()[..take], &host_bytes[off..off + take]);
+            par_copy_bytes(
+                &mut pinned.as_mut_slice()[..take],
+                &host_bytes[off..off + take],
+            );
             vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
             backend.sync_compute()?;
             off += take;
@@ -71,7 +72,6 @@ fn upload_blob_with_mirror(
     }
     Ok((vmm, Some((host, blob_bytes)), blob_bytes))
 }
-
 
 unsafe fn exec_scale_shift_inplace_bf16(
     x_bf16: *mut c_void,
@@ -193,7 +193,11 @@ pub enum Trellis2StageKind {
 }
 
 impl Trellis2StageKind {
-    pub fn prefix_in(st: &SafetensorsFile, requested: Option<&str>, in_ch: usize) -> Result<(Self, String)> {
+    pub fn prefix_in(
+        st: &SafetensorsFile,
+        requested: Option<&str>,
+        in_ch: usize,
+    ) -> Result<(Self, String)> {
         let pick = match requested.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             Some("structure") | Some("structure_model") | Some("ss") => Some(Self::Structure),
             Some("img2shape_512") | Some("shape_512") => Some(Self::Img2Shape512),
@@ -360,16 +364,34 @@ impl Trellis2Engine {
             let norm2_b = blob.push_pod(&n2_b_bf16);
             let proj_lin_k = format!("{bp}.cross_attn.proj_linear.weight");
             let proj_linear = if st.contains(&proj_lin_k) {
-                Some(pack_linear(st, &format!("{bp}.cross_attn.proj_linear"), DType::BF16, None, blob)?)
+                Some(pack_linear(
+                    st,
+                    &format!("{bp}.cross_attn.proj_linear"),
+                    DType::BF16,
+                    None,
+                    blob,
+                )?)
             } else {
                 None
             };
             blocks.push(Trellis2BlockSpec {
                 modulation: st.read_f32_vec(&format!("{bp}.modulation"))?,
-                self_qkv: pack_linear(st, &format!("{bp}.self_attn.to_qkv"), DType::BF16, None, blob)?,
+                self_qkv: pack_linear(
+                    st,
+                    &format!("{bp}.self_attn.to_qkv"),
+                    DType::BF16,
+                    None,
+                    blob,
+                )?,
                 self_q_gamma: st.read_f32_vec(&format!("{bp}.self_attn.q_rms_norm.gamma"))?,
                 self_k_gamma: st.read_f32_vec(&format!("{bp}.self_attn.k_rms_norm.gamma"))?,
-                self_out: pack_linear(st, &format!("{bp}.self_attn.to_out"), DType::BF16, None, blob)?,
+                self_out: pack_linear(
+                    st,
+                    &format!("{bp}.self_attn.to_out"),
+                    DType::BF16,
+                    None,
+                    blob,
+                )?,
                 norm2_w,
                 norm2_b,
                 cross_q: pack_linear(st, &format!("{cp}.to_q"), DType::BF16, None, blob)?,
@@ -468,7 +490,11 @@ impl Trellis2Engine {
 
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.weights_vmm.mapped_bytes()
-            + self.scratch_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self
+                .scratch_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
     }
 
     fn build_3d_rope_2x2(coords_xyz: &[[f32; 3]], head_dim: usize) -> Vec<f32> {
@@ -693,16 +719,28 @@ impl Trellis2Engine {
         let d_lin_sc = take(lin_sc_bytes);
 
         let sub = &self.stages[stage_idx];
-        unsafe { self.backend.h2d_copy_sync((d_in) as *mut c_void, bytemuck::cast_slice(&x_bn_c)) }?;
-        unsafe { self.backend.h2d_copy_sync((d_cond) as *mut c_void, bytemuck::cast_slice(&cond_bf16)) }?;
-        unsafe { self.backend.h2d_copy_sync((d_rope) as *mut c_void, bytemuck::cast_slice(&rope_2x2)) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_in) as *mut c_void, bytemuck::cast_slice(&x_bn_c))
+        }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_cond) as *mut c_void, bytemuck::cast_slice(&cond_bf16))
+        }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_rope) as *mut c_void, bytemuck::cast_slice(&rope_2x2))
+        }?;
         if let Some((pf, pd)) = proj_feats_f32 {
             let pf_bf16: Vec<bf16> = pf[..b * seq_len * pd]
                 .iter()
                 .copied()
                 .map(bf16::from_f32)
                 .collect();
-            unsafe { self.backend.h2d_copy_sync((d_proj) as *mut c_void, bytemuck::cast_slice(&pf_bf16)) }?;
+            unsafe {
+                self.backend
+                    .h2d_copy_sync((d_proj) as *mut c_void, bytemuck::cast_slice(&pf_bf16))
+            }?;
         }
 
         let lscratch = LinearScratch {
@@ -712,7 +750,17 @@ impl Trellis2Engine {
             act_buf: (d_lin_sc + (12 << 20)) as *mut c_void,
         };
 
-        unsafe { run_lin_bf16(&self.backend, &sub.input_layer, w_base, d_in as *const c_void, d_x as *mut c_void, b * seq_len, &lscratch) }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &sub.input_layer,
+                w_base,
+                d_in as *const c_void,
+                d_x as *mut c_void,
+                b * seq_len,
+                &lscratch,
+            )
+        }?;
 
         let ones_ptr = unsafe { w_base.add(self.ones_head_off) as *const c_void };
         let zeros_d = vec![bf16::from_f32(0.0); d];
@@ -729,7 +777,10 @@ impl Trellis2Engine {
             for &g in &blk.self_k_gamma {
                 mod_pack.push(bf16::from_f32(g - 1.0));
             }
-            unsafe { self.backend.h2d_copy_sync((d_mod) as *mut c_void, bytemuck::cast_slice(&mod_pack)) }?;
+            unsafe {
+                self.backend
+                    .h2d_copy_sync((d_mod) as *mut c_void, bytemuck::cast_slice(&mod_pack))
+            }?;
             let shift_msa = d_mod as *const c_void;
             let scale_msa = (d_mod + d * 2) as *const c_void;
             let gate_msa = (d_mod + 2 * d * 2) as *const c_void;
@@ -741,9 +792,38 @@ impl Trellis2Engine {
 
             // 1. Self-attention (`norm1` unaffine + AdaLN -> `to_qkv` -> per-head `MultiHeadRMSNorm` + 3D `2x2` RoPE -> SDPA -> `to_out` -> `gate_msa`):
             unsafe {
-                dk_layernorm_adaln_bf16(d_x as *const c_void, std::ptr::null(), std::ptr::null(), shift_msa, 0, 0, scale_msa, 0, 0, std::ptr::null(), std::ptr::null(), 1, d_norm as *mut c_void, b as i32, seq_len as i32, d as i32, 1e-6, stream);
+                dk_layernorm_adaln_bf16(
+                    d_x as *const c_void,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    shift_msa,
+                    0,
+                    0,
+                    scale_msa,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    d_norm as *mut c_void,
+                    b as i32,
+                    seq_len as i32,
+                    d as i32,
+                    1e-6,
+                    stream,
+                );
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.self_qkv, w_base, d_norm as *const c_void, d_qkv as *mut c_void, b * seq_len, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.self_qkv,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_qkv as *mut c_void,
+                    b * seq_len,
+                    &lscratch,
+                )
+            }?;
             // `MultiHeadRMSNorm`: `rms_norm(head, weight=1.0, eps=1e-6)` then per-head `gamma [nh * hd]` scale, followed by 3D 2x2 RoPE!
             // First apply unscaled RMSNorm (`ones_ptr`), scale by `(1 + (gamma - 1))`, then `dk_rms_rope_2x2_strided_bf16(..., norm_mode = 0)`:
             unsafe {
@@ -775,10 +855,29 @@ impl Trellis2Engine {
             }
             // Vectorized per-head `gamma` scaling across `[B*seq_len, D]` (`shift = 0`, `scale = gamma - 1`, `add_one = true`):
             // Upload zero shift into `d_mlp[0..d*2]`:
-            unsafe { self.backend.h2d_copy_sync((d_mlp) as *mut c_void, bytemuck::cast_slice(&zeros_d)) }?;
             unsafe {
-                exec_scale_shift_inplace_bf16(d_q as *mut c_void, sq_gm1, d_mlp as *const c_void, d_norm as *mut c_void, b * seq_len, d, stream);
-                exec_scale_shift_inplace_bf16(d_k as *mut c_void, sk_gm1, d_mlp as *const c_void, d_norm as *mut c_void, b * seq_len, d, stream);
+                self.backend
+                    .h2d_copy_sync((d_mlp) as *mut c_void, bytemuck::cast_slice(&zeros_d))
+            }?;
+            unsafe {
+                exec_scale_shift_inplace_bf16(
+                    d_q as *mut c_void,
+                    sq_gm1,
+                    d_mlp as *const c_void,
+                    d_norm as *mut c_void,
+                    b * seq_len,
+                    d,
+                    stream,
+                );
+                exec_scale_shift_inplace_bf16(
+                    d_k as *mut c_void,
+                    sk_gm1,
+                    d_mlp as *const c_void,
+                    d_norm as *mut c_void,
+                    b * seq_len,
+                    d,
+                    stream,
+                );
                 // Apply 3D 2x2 RoPE (`norm_mode = 0` = no extra norm!):
                 dk_rms_rope_2x2_strided_bf16(
                     d_q as *const c_void,
@@ -818,11 +917,57 @@ impl Trellis2Engine {
                     1e-6,
                     stream,
                 );
-                { let _abg = dinkster_nn::AttentionBlockGuard::new(bi_idx); flash_attn_bf16_pag_aware(d_q as *const c_void, (seq_len) * (d), d, d_k as *const c_void, (seq_len) * (d), d, (d_qkv + 2 * d * 2) as *const c_void, (seq_len) * ((3 * d)), 3 * d, d_norm as *mut c_void, b, seq_len, seq_len, nh, nh, hd, false, stream) }?;
+                {
+                    let _abg = dinkster_nn::AttentionBlockGuard::new(bi_idx);
+                    flash_attn_bf16_pag_aware(
+                        d_q as *const c_void,
+                        (seq_len) * (d),
+                        d,
+                        d_k as *const c_void,
+                        (seq_len) * (d),
+                        d,
+                        (d_qkv + 2 * d * 2) as *const c_void,
+                        (seq_len) * (3 * d),
+                        3 * d,
+                        d_norm as *mut c_void,
+                        b,
+                        seq_len,
+                        seq_len,
+                        nh,
+                        nh,
+                        hd,
+                        false,
+                        stream,
+                    )
+                }?;
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.self_out, w_base, d_norm as *const c_void, d_q as *mut c_void, b * seq_len, &lscratch) }?;
             unsafe {
-                dk_gated_residual_adaln_bf16(d_x as *mut c_void, d_q as *const c_void, ((seq_len) * (d)) as i64, (d) as i64, gate_msa, 0, 0, std::ptr::null(), 1, b as i32, seq_len as i32, d as i32, stream);
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.self_out,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_q as *mut c_void,
+                    b * seq_len,
+                    &lscratch,
+                )
+            }?;
+            unsafe {
+                dk_gated_residual_adaln_bf16(
+                    d_x as *mut c_void,
+                    d_q as *const c_void,
+                    ((seq_len) * (d)) as i64,
+                    (d) as i64,
+                    gate_msa,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    1,
+                    b as i32,
+                    seq_len as i32,
+                    d as i32,
+                    stream,
+                );
             }
 
             // 2. Cross-attention (`norm2` affine -> `to_q` / `to_kv` -> `MultiHeadRMSNorm` -> SDPA -> `to_out` [+ `proj_linear`]):
@@ -833,7 +978,12 @@ impl Trellis2Engine {
             for &g in &blk.cross_k_gamma {
                 cgamma_pack.push(bf16::from_f32(g - 1.0));
             }
-            unsafe { self.backend.h2d_copy_sync((d_mod + 6 * d * 2) as *mut c_void, bytemuck::cast_slice(&cgamma_pack)) }?;
+            unsafe {
+                self.backend.h2d_copy_sync(
+                    (d_mod + 6 * d * 2) as *mut c_void,
+                    bytemuck::cast_slice(&cgamma_pack),
+                )
+            }?;
             unsafe {
                 dk_layer_norm_bf16(
                     d_x as *const c_void,
@@ -846,8 +996,28 @@ impl Trellis2Engine {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.cross_q, w_base, d_norm as *const c_void, d_q as *mut c_void, b * seq_len, &lscratch) }?;
-            unsafe { run_lin_bf16(&self.backend, &blk.cross_kv, w_base, d_cond as *const c_void, d_qkv as *mut c_void, b * s_c, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.cross_q,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_q as *mut c_void,
+                    b * seq_len,
+                    &lscratch,
+                )
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.cross_kv,
+                    w_base,
+                    d_cond as *const c_void,
+                    d_qkv as *mut c_void,
+                    b * s_c,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_rms_norm_bf16(
                     d_q as *const c_void,
@@ -871,11 +1041,56 @@ impl Trellis2Engine {
                         stream,
                     );
                 }
-                exec_scale_shift_inplace_bf16(d_q as *mut c_void, sq_gm1, d_mlp as *const c_void, d_norm as *mut c_void, b * seq_len, d, stream);
-                exec_scale_shift_inplace_bf16(d_k as *mut c_void, sk_gm1, d_mlp as *const c_void, d_norm as *mut c_void, b * s_c, d, stream);
-                dinkster_kernels::flash_attn_bf16_checked(d_q as *const c_void, (seq_len) * (d), d, d_k as *const c_void, (s_c) * (d), d, (d_qkv + d * 2) as *const c_void, (s_c) * ((2 * d)), 2 * d, d_norm as *mut c_void, b, seq_len, s_c, nh, nh, hd, false, stream)?;
+                exec_scale_shift_inplace_bf16(
+                    d_q as *mut c_void,
+                    sq_gm1,
+                    d_mlp as *const c_void,
+                    d_norm as *mut c_void,
+                    b * seq_len,
+                    d,
+                    stream,
+                );
+                exec_scale_shift_inplace_bf16(
+                    d_k as *mut c_void,
+                    sk_gm1,
+                    d_mlp as *const c_void,
+                    d_norm as *mut c_void,
+                    b * s_c,
+                    d,
+                    stream,
+                );
+                dinkster_kernels::flash_attn_bf16_checked(
+                    d_q as *const c_void,
+                    (seq_len) * (d),
+                    d,
+                    d_k as *const c_void,
+                    (s_c) * (d),
+                    d,
+                    (d_qkv + d * 2) as *const c_void,
+                    (s_c) * (2 * d),
+                    2 * d,
+                    d_norm as *mut c_void,
+                    b,
+                    seq_len,
+                    s_c,
+                    nh,
+                    nh,
+                    hd,
+                    false,
+                    stream,
+                )?;
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.cross_out, w_base, d_norm as *const c_void, d_q as *mut c_void, b * seq_len, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.cross_out,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_q as *mut c_void,
+                    b * seq_len,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_add_inplace_bf16(
                     d_x as *mut c_void,
@@ -885,7 +1100,17 @@ impl Trellis2Engine {
                 );
             }
             if let (Some(plin), Some(_)) = (&blk.proj_linear, proj_feats_f32) {
-                unsafe { run_lin_bf16(&self.backend, plin, w_base, d_proj as *const c_void, d_q as *mut c_void, b * seq_len, &lscratch) }?;
+                unsafe {
+                    run_lin_bf16(
+                        &self.backend,
+                        plin,
+                        w_base,
+                        d_proj as *const c_void,
+                        d_q as *mut c_void,
+                        b * seq_len,
+                        &lscratch,
+                    )
+                }?;
                 unsafe {
                     dk_add_inplace_bf16(
                         d_x as *mut c_void,
@@ -898,9 +1123,38 @@ impl Trellis2Engine {
 
             // 3. MLP (`norm3` unaffine + AdaLN -> `mlp.0` -> `GELU(tanh)` -> `mlp.2` -> `gate_mlp`):
             unsafe {
-                dk_layernorm_adaln_bf16(d_x as *const c_void, std::ptr::null(), std::ptr::null(), shift_mlp, 0, 0, scale_mlp, 0, 0, std::ptr::null(), std::ptr::null(), 1, d_norm as *mut c_void, b as i32, seq_len as i32, d as i32, 1e-6, stream);
+                dk_layernorm_adaln_bf16(
+                    d_x as *const c_void,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    shift_mlp,
+                    0,
+                    0,
+                    scale_mlp,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    d_norm as *mut c_void,
+                    b as i32,
+                    seq_len as i32,
+                    d as i32,
+                    1e-6,
+                    stream,
+                );
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.mlp_0, w_base, d_norm as *const c_void, d_mlp as *mut c_void, b * seq_len, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.mlp_0,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_mlp as *mut c_void,
+                    b * seq_len,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_gelu_tanh_bf16(
                     d_mlp as *const c_void,
@@ -909,9 +1163,33 @@ impl Trellis2Engine {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.mlp_2, w_base, d_mlp as *const c_void, d_q as *mut c_void, b * seq_len, &lscratch) }?;
             unsafe {
-                dk_gated_residual_adaln_bf16(d_x as *mut c_void, d_q as *const c_void, ((seq_len) * (d)) as i64, (d) as i64, gate_mlp, 0, 0, std::ptr::null(), 1, b as i32, seq_len as i32, d as i32, stream);
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.mlp_2,
+                    w_base,
+                    d_mlp as *const c_void,
+                    d_q as *mut c_void,
+                    b * seq_len,
+                    &lscratch,
+                )
+            }?;
+            unsafe {
+                dk_gated_residual_adaln_bf16(
+                    d_x as *mut c_void,
+                    d_q as *const c_void,
+                    ((seq_len) * (d)) as i64,
+                    (d) as i64,
+                    gate_mlp,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    1,
+                    b as i32,
+                    seq_len as i32,
+                    d as i32,
+                    stream,
+                );
             }
         }
 
@@ -927,9 +1205,24 @@ impl Trellis2Engine {
                 stream,
             );
         }
-        unsafe { run_lin_bf16(&self.backend, &sub.out_layer, w_base, d_norm as *const c_void, d_in as *mut c_void, b * seq_len, &lscratch) }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &sub.out_layer,
+                w_base,
+                d_norm as *const c_void,
+                d_in as *mut c_void,
+                b * seq_len,
+                &lscratch,
+            )
+        }?;
         let mut out_bn_c = vec![bf16::from_f32(0.0); b * seq_len * out_ch];
-        unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut out_bn_c), (d_in) as *const c_void) }?;
+        unsafe {
+            self.backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut out_bn_c),
+                (d_in) as *const c_void,
+            )
+        }?;
         self.backend.sync_compute()?;
 
         let mut out_bcn = vec![0.0f32; b * out_ch * seq_len];
@@ -1029,11 +1322,10 @@ impl DenseConv3dHost {
                                             if sz < 0 || sz >= r as isize {
                                                 continue;
                                             }
-                                            let s_idx = ((bi * self.c_in + ic) * r + sx as usize)
-                                                * r
-                                                * r
-                                                + sy as usize * r
-                                                + sz as usize;
+                                            let s_idx =
+                                                ((bi * self.c_in + ic) * r + sx as usize) * r * r
+                                                    + sy as usize * r
+                                                    + sz as usize;
                                             let w_idx = (((oc * self.c_in + ic) * self.k + kx)
                                                 * self.k
                                                 + ky)
@@ -1069,7 +1361,11 @@ impl ResBlock3dHost {
     fn load(st: &SafetensorsFile, pfx: &str) -> Result<Self> {
         let skip_k = format!("{pfx}.skip_connection.weight");
         let skip = if st.contains(&skip_k) {
-            Some(DenseConv3dHost::load(st, &format!("{pfx}.skip_connection"), 0)?)
+            Some(DenseConv3dHost::load(
+                st,
+                &format!("{pfx}.skip_connection"),
+                0,
+            )?)
         } else {
             None
         };
@@ -1084,7 +1380,14 @@ impl ResBlock3dHost {
         })
     }
 
-    fn channel_ln_silu(x: &[f32], w: &[f32], b_vec: &[f32], b: usize, c: usize, r3: usize) -> Vec<f32> {
+    fn channel_ln_silu(
+        x: &[f32],
+        w: &[f32],
+        b_vec: &[f32],
+        b: usize,
+        c: usize,
+        r3: usize,
+    ) -> Vec<f32> {
         let mut out = vec![0.0f32; b * c * r3];
         for bi in 0..b {
             for p in 0..r3 {
@@ -1142,7 +1445,8 @@ pub struct Trellis2StructDecoder {
 
 impl Trellis2StructDecoder {
     pub fn is_struct_vae_archive(st: &SafetensorsFile) -> bool {
-        st.contains("struct_dec.input_layer.weight") || st.contains("input_layer.weight") && st.contains("middle_block.0.conv1.weight")
+        st.contains("struct_dec.input_layer.weight")
+            || st.contains("input_layer.weight") && st.contains("middle_block.0.conv1.weight")
     }
 
     pub fn load_from_archive(st: &SafetensorsFile) -> Result<Self> {
@@ -1155,7 +1459,10 @@ impl Trellis2StructDecoder {
         let mut mid = Vec::new();
         let mut mi = 0usize;
         while st.contains(&format!("{pfx}middle_block.{mi}.conv1.weight")) {
-            mid.push(ResBlock3dHost::load(st, &format!("{pfx}middle_block.{mi}"))?);
+            mid.push(ResBlock3dHost::load(
+                st,
+                &format!("{pfx}middle_block.{mi}"),
+            )?);
             mi += 1;
         }
         let mut steps = Vec::new();
@@ -1201,9 +1508,8 @@ impl Trellis2StructDecoder {
                             for hx in 0..r {
                                 for hy in 0..r {
                                     for hz in 0..r {
-                                        let v = x[((bi * c_in + ic) * r + hx) * r * r
-                                            + hy * r
-                                            + hz];
+                                        let v =
+                                            x[((bi * c_in + ic) * r + hx) * r * r + hy * r + hz];
                                         let ox = hx * 2 + sx;
                                         let oy = hy * 2 + sy;
                                         let oz = hz * 2 + sz;
@@ -1484,7 +1790,8 @@ impl Hunyuan3DEngine {
     pub fn is_hunyuan3d_archive(st: &SafetensorsFile) -> bool {
         st.contains("model.latent_in.weight")
             || st.contains("latent_in.weight") && st.contains("cond_in.weight")
-            || (st.contains("model.x_embedder.weight") && st.contains("model.blocks.0.attn1.to_q.weight"))
+            || (st.contains("model.x_embedder.weight")
+                && st.contains("model.blocks.0.attn1.to_q.weight"))
             || (st.contains("x_embedder.weight") && st.contains("blocks.0.attn1.to_q.weight"))
     }
 
@@ -1498,7 +1805,11 @@ impl Hunyuan3DEngine {
         } else {
             format!("{pfx}.weight")
         };
-        let v: Vec<bf16> = st.read_f32_vec(&k)?.into_iter().map(bf16::from_f32).collect();
+        let v: Vec<bf16> = st
+            .read_f32_vec(&k)?
+            .into_iter()
+            .map(bf16::from_f32)
+            .collect();
         Ok(blob.push_pod(&v))
     }
 
@@ -1613,21 +1924,21 @@ impl Hunyuan3DEngine {
             let in_channels = lin_sh[1];
             let context_dim = st.meta(&format!("{pfx}cond_in.weight"))?.shape[1];
             let head_dim = st
-                .meta(
-                    &if st.contains(&format!("{pfx}double_blocks.0.img_attn.norm.query_norm.scale"))
-                    {
-                        format!("{pfx}double_blocks.0.img_attn.norm.query_norm.scale")
-                    } else {
-                        format!("{pfx}double_blocks.0.img_attn.norm.query_norm.weight")
-                    },
-                )?
+                .meta(&if st.contains(&format!(
+                    "{pfx}double_blocks.0.img_attn.norm.query_norm.scale"
+                )) {
+                    format!("{pfx}double_blocks.0.img_attn.norm.query_norm.scale")
+                } else {
+                    format!("{pfx}double_blocks.0.img_attn.norm.query_norm.weight")
+                })?
                 .shape[0];
             let num_heads = hidden_size / head_dim;
             let mlp_hidden = st
                 .meta(&format!("{pfx}double_blocks.0.img_mlp.0.weight"))?
                 .shape[0];
 
-            let latent_in = pack_linear(st, &format!("{pfx}latent_in"), DType::BF16, None, &mut blob)?;
+            let latent_in =
+                pack_linear(st, &format!("{pfx}latent_in"), DType::BF16, None, &mut blob)?;
             let cond_in = pack_linear(st, &format!("{pfx}cond_in"), DType::BF16, None, &mut blob)?;
             let time_l0_w = st.read_f32_vec(&format!("{pfx}time_in.in_layer.weight"))?;
             let time_l0_b = st.read_f32_vec(&format!("{pfx}time_in.in_layer.bias"))?;
@@ -1649,8 +1960,20 @@ impl Hunyuan3DEngine {
             while st.contains(&format!("{pfx}double_blocks.{di}.img_attn.qkv.weight")) {
                 let dp = format!("{pfx}double_blocks.{di}");
                 double_blocks.push(Hy3dV20DoubleBlock {
-                    img_mod_lin: pack_linear(st, &format!("{dp}.img_mod.lin"), DType::BF16, None, &mut blob)?,
-                    img_qkv: pack_linear(st, &format!("{dp}.img_attn.qkv"), DType::BF16, None, &mut blob)?,
+                    img_mod_lin: pack_linear(
+                        st,
+                        &format!("{dp}.img_mod.lin"),
+                        DType::BF16,
+                        None,
+                        &mut blob,
+                    )?,
+                    img_qkv: pack_linear(
+                        st,
+                        &format!("{dp}.img_attn.qkv"),
+                        DType::BF16,
+                        None,
+                        &mut blob,
+                    )?,
                     img_q_norm_w: Self::pack_norm_scale_or_weight_bf16(
                         st,
                         &format!("{dp}.img_attn.norm.query_norm"),
@@ -1661,11 +1984,41 @@ impl Hunyuan3DEngine {
                         &format!("{dp}.img_attn.norm.key_norm"),
                         &mut blob,
                     )?,
-                    img_proj: pack_linear(st, &format!("{dp}.img_attn.proj"), DType::BF16, None, &mut blob)?,
-                    img_mlp0: pack_linear(st, &format!("{dp}.img_mlp.0"), DType::BF16, None, &mut blob)?,
-                    img_mlp2: pack_linear(st, &format!("{dp}.img_mlp.2"), DType::BF16, None, &mut blob)?,
-                    txt_mod_lin: pack_linear(st, &format!("{dp}.txt_mod.lin"), DType::BF16, None, &mut blob)?,
-                    txt_qkv: pack_linear(st, &format!("{dp}.txt_attn.qkv"), DType::BF16, None, &mut blob)?,
+                    img_proj: pack_linear(
+                        st,
+                        &format!("{dp}.img_attn.proj"),
+                        DType::BF16,
+                        None,
+                        &mut blob,
+                    )?,
+                    img_mlp0: pack_linear(
+                        st,
+                        &format!("{dp}.img_mlp.0"),
+                        DType::BF16,
+                        None,
+                        &mut blob,
+                    )?,
+                    img_mlp2: pack_linear(
+                        st,
+                        &format!("{dp}.img_mlp.2"),
+                        DType::BF16,
+                        None,
+                        &mut blob,
+                    )?,
+                    txt_mod_lin: pack_linear(
+                        st,
+                        &format!("{dp}.txt_mod.lin"),
+                        DType::BF16,
+                        None,
+                        &mut blob,
+                    )?,
+                    txt_qkv: pack_linear(
+                        st,
+                        &format!("{dp}.txt_attn.qkv"),
+                        DType::BF16,
+                        None,
+                        &mut blob,
+                    )?,
                     txt_q_norm_w: Self::pack_norm_scale_or_weight_bf16(
                         st,
                         &format!("{dp}.txt_attn.norm.query_norm"),
@@ -1676,9 +2029,27 @@ impl Hunyuan3DEngine {
                         &format!("{dp}.txt_attn.norm.key_norm"),
                         &mut blob,
                     )?,
-                    txt_proj: pack_linear(st, &format!("{dp}.txt_attn.proj"), DType::BF16, None, &mut blob)?,
-                    txt_mlp0: pack_linear(st, &format!("{dp}.txt_mlp.0"), DType::BF16, None, &mut blob)?,
-                    txt_mlp2: pack_linear(st, &format!("{dp}.txt_mlp.2"), DType::BF16, None, &mut blob)?,
+                    txt_proj: pack_linear(
+                        st,
+                        &format!("{dp}.txt_attn.proj"),
+                        DType::BF16,
+                        None,
+                        &mut blob,
+                    )?,
+                    txt_mlp0: pack_linear(
+                        st,
+                        &format!("{dp}.txt_mlp.0"),
+                        DType::BF16,
+                        None,
+                        &mut blob,
+                    )?,
+                    txt_mlp2: pack_linear(
+                        st,
+                        &format!("{dp}.txt_mlp.2"),
+                        DType::BF16,
+                        None,
+                        &mut blob,
+                    )?,
                 });
                 di += 1;
             }
@@ -1688,8 +2059,20 @@ impl Hunyuan3DEngine {
             while st.contains(&format!("{pfx}single_blocks.{si}.linear1.weight")) {
                 let sp = format!("{pfx}single_blocks.{si}");
                 single_blocks.push(Hy3dV20SingleBlock {
-                    mod_lin: pack_linear(st, &format!("{sp}.modulation.lin"), DType::BF16, None, &mut blob)?,
-                    linear1: pack_linear(st, &format!("{sp}.linear1"), DType::BF16, None, &mut blob)?,
+                    mod_lin: pack_linear(
+                        st,
+                        &format!("{sp}.modulation.lin"),
+                        DType::BF16,
+                        None,
+                        &mut blob,
+                    )?,
+                    linear1: pack_linear(
+                        st,
+                        &format!("{sp}.linear1"),
+                        DType::BF16,
+                        None,
+                        &mut blob,
+                    )?,
                     q_norm_w: Self::pack_norm_scale_or_weight_bf16(
                         st,
                         &format!("{sp}.norm.query_norm"),
@@ -1700,13 +2083,31 @@ impl Hunyuan3DEngine {
                         &format!("{sp}.norm.key_norm"),
                         &mut blob,
                     )?,
-                    linear2: pack_linear(st, &format!("{sp}.linear2"), DType::BF16, None, &mut blob)?,
+                    linear2: pack_linear(
+                        st,
+                        &format!("{sp}.linear2"),
+                        DType::BF16,
+                        None,
+                        &mut blob,
+                    )?,
                 });
                 si += 1;
             }
 
-            let final_mod_lin = pack_linear(st, &format!("{pfx}final_layer.adaLN_modulation.1"), DType::BF16, None, &mut blob)?;
-            let final_linear = pack_linear(st, &format!("{pfx}final_layer.linear"), DType::BF16, None, &mut blob)?;
+            let final_mod_lin = pack_linear(
+                st,
+                &format!("{pfx}final_layer.adaLN_modulation.1"),
+                DType::BF16,
+                None,
+                &mut blob,
+            )?;
+            let final_linear = pack_linear(
+                st,
+                &format!("{pfx}final_layer.linear"),
+                DType::BF16,
+                None,
+                &mut blob,
+            )?;
 
             (
                 false,
@@ -1739,9 +2140,7 @@ impl Hunyuan3DEngine {
             };
             let x_sh = &st.meta(&format!("{pfx}x_embedder.weight"))?.shape;
             let (hidden_size, in_channels) = (x_sh[0], x_sh[1]);
-            let context_dim = st
-                .meta(&format!("{pfx}blocks.0.attn2.to_k.weight"))?
-                .shape[1];
+            let context_dim = st.meta(&format!("{pfx}blocks.0.attn2.to_k.weight"))?.shape[1];
             let head_dim = st
                 .meta(
                     &if st.contains(&format!("{pfx}blocks.0.attn1.q_norm.weight")) {
@@ -1753,7 +2152,13 @@ impl Hunyuan3DEngine {
                 .shape[0];
             let num_heads = hidden_size / head_dim;
 
-            let x_embedder = pack_linear(st, &format!("{pfx}x_embedder"), DType::BF16, None, &mut blob)?;
+            let x_embedder = pack_linear(
+                st,
+                &format!("{pfx}x_embedder"),
+                DType::BF16,
+                None,
+                &mut blob,
+            )?;
             let t_l0_w = st.read_f32_vec(&format!("{pfx}t_embedder.mlp.0.weight"))?;
             let t_l0_b = st.read_f32_vec(&format!("{pfx}t_embedder.mlp.0.bias"))?;
             let t_l2_w = st.read_f32_vec(&format!("{pfx}t_embedder.mlp.2.weight"))?;
@@ -1785,7 +2190,13 @@ impl Hunyuan3DEngine {
                 let bp = format!("{pfx}blocks.{bi}");
                 let (skip_linear, skip_norm_w, skip_norm_b) =
                     if st.contains(&format!("{bp}.skip_linear.weight")) {
-                        let sl = pack_linear(st, &format!("{bp}.skip_linear"), DType::BF16, None, &mut blob)?;
+                        let sl = pack_linear(
+                            st,
+                            &format!("{bp}.skip_linear"),
+                            DType::BF16,
+                            None,
+                            &mut blob,
+                        )?;
                         let (snw, snb) = pack_ln(&format!("{bp}.skip_norm"), &mut blob)?;
                         (Some(sl), Some(snw), Some(snb))
                     } else {
@@ -1811,7 +2222,13 @@ impl Hunyuan3DEngine {
                     &format!("{bp}.attn1.k_norm"),
                     &mut blob,
                 )?;
-                let self_out = pack_linear(st, &format!("{bp}.attn1.out_proj"), DType::BF16, None, &mut blob)?;
+                let self_out = pack_linear(
+                    st,
+                    &format!("{bp}.attn1.out_proj"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?;
 
                 let cross_q = pack_linear(
                     st,
@@ -1837,7 +2254,13 @@ impl Hunyuan3DEngine {
                     &format!("{bp}.attn2.k_norm"),
                     &mut blob,
                 )?;
-                let cross_out = pack_linear(st, &format!("{bp}.attn2.out_proj"), DType::BF16, None, &mut blob)?;
+                let cross_out = pack_linear(
+                    st,
+                    &format!("{bp}.attn2.out_proj"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?;
 
                 let ffn = if st.contains(&format!("{bp}.moe.gate.weight")) {
                     let gate_sh = &st.meta(&format!("{bp}.moe.gate.weight"))?.shape;
@@ -1845,12 +2268,36 @@ impl Hunyuan3DEngine {
                     let gate_w = st.read_f32_vec(&format!("{bp}.moe.gate.weight"))?;
                     let mut experts = Vec::with_capacity(num_experts);
                     for ei in 0..num_experts {
-                        let e0 = pack_linear(st, &format!("{bp}.moe.experts.{ei}.net.0.proj"), DType::BF16, None, &mut blob)?;
-                        let e2 = pack_linear(st, &format!("{bp}.moe.experts.{ei}.net.2"), DType::BF16, None, &mut blob)?;
+                        let e0 = pack_linear(
+                            st,
+                            &format!("{bp}.moe.experts.{ei}.net.0.proj"),
+                            DType::BF16,
+                            None,
+                            &mut blob,
+                        )?;
+                        let e2 = pack_linear(
+                            st,
+                            &format!("{bp}.moe.experts.{ei}.net.2"),
+                            DType::BF16,
+                            None,
+                            &mut blob,
+                        )?;
                         experts.push((e0, e2));
                     }
-                    let shared_0 = pack_linear(st, &format!("{bp}.moe.shared_experts.net.0.proj"), DType::BF16, None, &mut blob)?;
-                    let shared_2 = pack_linear(st, &format!("{bp}.moe.shared_experts.net.2"), DType::BF16, None, &mut blob)?;
+                    let shared_0 = pack_linear(
+                        st,
+                        &format!("{bp}.moe.shared_experts.net.0.proj"),
+                        DType::BF16,
+                        None,
+                        &mut blob,
+                    )?;
+                    let shared_2 = pack_linear(
+                        st,
+                        &format!("{bp}.moe.shared_experts.net.2"),
+                        DType::BF16,
+                        None,
+                        &mut blob,
+                    )?;
                     Hy3dV21Ffn::MoE {
                         gate_w,
                         num_experts,
@@ -1861,8 +2308,20 @@ impl Hunyuan3DEngine {
                     }
                 } else {
                     Hy3dV21Ffn::Dense {
-                        fc1: pack_linear(st, &format!("{bp}.mlp.fc1"), DType::BF16, None, &mut blob)?,
-                        fc2: pack_linear(st, &format!("{bp}.mlp.fc2"), DType::BF16, None, &mut blob)?,
+                        fc1: pack_linear(
+                            st,
+                            &format!("{bp}.mlp.fc1"),
+                            DType::BF16,
+                            None,
+                            &mut blob,
+                        )?,
+                        fc2: pack_linear(
+                            st,
+                            &format!("{bp}.mlp.fc2"),
+                            DType::BF16,
+                            None,
+                            &mut blob,
+                        )?,
                     }
                 };
 
@@ -1889,8 +2348,15 @@ impl Hunyuan3DEngine {
                 });
                 bi += 1;
             }
-            let (final_norm_w, final_norm_b) = pack_ln(&format!("{pfx}final_layer.norm_final"), &mut blob)?;
-            let final_linear = pack_linear(st, &format!("{pfx}final_layer.linear"), DType::BF16, None, &mut blob)?;
+            let (final_norm_w, final_norm_b) =
+                pack_ln(&format!("{pfx}final_layer.norm_final"), &mut blob)?;
+            let final_linear = pack_linear(
+                st,
+                &format!("{pfx}final_layer.linear"),
+                DType::BF16,
+                None,
+                &mut blob,
+            )?;
 
             (
                 true,
@@ -1945,7 +2411,11 @@ impl Hunyuan3DEngine {
 
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.weights_vmm.mapped_bytes()
-            + self.scratch_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self
+                .scratch_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
     }
 
     /// Runs `Hunyuan3D` (`v2.0` or `v2.1`) on `[B, 64, N]` (`N = 4096`), returning flow velocity `[B, 64, N]`
@@ -2008,32 +2478,33 @@ impl Hunyuan3DEngine {
                 let s_joint = s_t + n_lat;
 
                 // Flux `timestep_embedding(t_inv, 256, max_period = 1000)` (note `time_factor = 1000.0` inside `flux.layers.timestep_embedding`!):
-                let eval_flux_ts = |val: f32, l0w: &[f32], l0b: &[f32], l2w: &[f32], l2b: &[f32]| -> Vec<f32> {
-                    let t_scaled = val * 1000.0;
-                    let mut emb = vec![0.0f32; 256];
-                    for i in 0..128 {
-                        let f = (-(1000.0f32.ln()) * (i as f32) / 128.0).exp();
-                        emb[i] = (t_scaled * f).cos();
-                        emb[128 + i] = (t_scaled * f).sin();
-                    }
-                    let mut h = vec![0.0f32; d];
-                    for o in 0..d {
-                        let mut s = l0b[o];
-                        for i in 0..256 {
-                            s += emb[i] * l0w[o * 256 + i];
+                let eval_flux_ts =
+                    |val: f32, l0w: &[f32], l0b: &[f32], l2w: &[f32], l2b: &[f32]| -> Vec<f32> {
+                        let t_scaled = val * 1000.0;
+                        let mut emb = vec![0.0f32; 256];
+                        for i in 0..128 {
+                            let f = (-(1000.0f32.ln()) * (i as f32) / 128.0).exp();
+                            emb[i] = (t_scaled * f).cos();
+                            emb[128 + i] = (t_scaled * f).sin();
                         }
-                        h[o] = s / (1.0 + (-s).exp());
-                    }
-                    let mut out = vec![0.0f32; d];
-                    for o in 0..d {
-                        let mut s = l2b[o];
-                        for i in 0..d {
-                            s += h[i] * l2w[o * d + i];
+                        let mut h = vec![0.0f32; d];
+                        for o in 0..d {
+                            let mut s = l0b[o];
+                            for i in 0..256 {
+                                s += emb[i] * l0w[o * 256 + i];
+                            }
+                            h[o] = s / (1.0 + (-s).exp());
                         }
-                        out[o] = s;
-                    }
-                    out
-                };
+                        let mut out = vec![0.0f32; d];
+                        for o in 0..d {
+                            let mut s = l2b[o];
+                            for i in 0..d {
+                                s += h[i] * l2w[o * d + i];
+                            }
+                            out[o] = s;
+                        }
+                        out
+                    };
                 let mut vec_f32 = eval_flux_ts(t_inv, time_l0_w, time_l0_b, time_l2_w, time_l2_b);
                 if let (Some((gl0w, gl0b, gl2w, gl2b)), Some(gv)) = (guidance_mlp, guidance) {
                     let g_vec = eval_flux_ts(gv, gl0w, gl0b, gl2w, gl2b);
@@ -2083,8 +2554,7 @@ impl Hunyuan3DEngine {
                     + mod_bytes
                     + lin_sc_bytes;
                 if self.scratch_cap < needed || self.scratch_vmm.is_none() {
-                    self.scratch_vmm =
-                        Some(VmmAllocation::alloc(&self.backend, needed)?);
+                    self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, needed)?);
                     self.scratch_cap = needed;
                 }
                 let s_base = self.scratch_vmm.as_ref().unwrap().as_ptr() as usize;
@@ -2106,26 +2576,75 @@ impl Hunyuan3DEngine {
                 let d_mod = take(mod_bytes);
                 let d_lin_sc = take(lin_sc_bytes);
 
-                unsafe { self.backend.h2d_copy_sync((d_in) as *mut c_void, bytemuck::cast_slice(&x_bnc)) }?;
-                unsafe { self.backend.h2d_copy_sync((d_cin) as *mut c_void, bytemuck::cast_slice(&txt_in_bf16)) }?;
-                unsafe { self.backend.h2d_copy_sync((d_vec) as *mut c_void, bytemuck::cast_slice(&vec_silu_bf16)) }?;
+                unsafe {
+                    self.backend
+                        .h2d_copy_sync((d_in) as *mut c_void, bytemuck::cast_slice(&x_bnc))
+                }?;
+                unsafe {
+                    self.backend
+                        .h2d_copy_sync((d_cin) as *mut c_void, bytemuck::cast_slice(&txt_in_bf16))
+                }?;
+                unsafe {
+                    self.backend
+                        .h2d_copy_sync((d_vec) as *mut c_void, bytemuck::cast_slice(&vec_silu_bf16))
+                }?;
 
                 let lscratch = LinearScratch {
-            q_act_i8: d_lin_sc as *mut i8,
-            row_scales: (d_lin_sc + (4 << 20)) as *mut f32,
-            c_i32: (d_lin_sc + (6 << 20)) as *mut i32,
-            act_buf: (d_lin_sc + (12 << 20)) as *mut c_void,
-        };
+                    q_act_i8: d_lin_sc as *mut i8,
+                    row_scales: (d_lin_sc + (4 << 20)) as *mut f32,
+                    c_i32: (d_lin_sc + (6 << 20)) as *mut i32,
+                    act_buf: (d_lin_sc + (12 << 20)) as *mut c_void,
+                };
 
                 // Keep `txt` in `d_norm[0..B*s_t*D]` and `img` in `d_attn[0..B*n_lat*D]` during double blocks:
                 let d_txt = d_norm;
                 let d_img = d_attn;
-                unsafe { run_lin_bf16(&self.backend, cond_in, w_base, d_cin as *const c_void, d_txt as *mut c_void, b * s_t, &lscratch) }?;
-                unsafe { run_lin_bf16(&self.backend, latent_in, w_base, d_in as *const c_void, d_img as *mut c_void, b * n_lat, &lscratch) }?;
+                unsafe {
+                    run_lin_bf16(
+                        &self.backend,
+                        cond_in,
+                        w_base,
+                        d_cin as *const c_void,
+                        d_txt as *mut c_void,
+                        b * s_t,
+                        &lscratch,
+                    )
+                }?;
+                unsafe {
+                    run_lin_bf16(
+                        &self.backend,
+                        latent_in,
+                        w_base,
+                        d_in as *const c_void,
+                        d_img as *mut c_void,
+                        b * n_lat,
+                        &lscratch,
+                    )
+                }?;
 
                 for (bi_idx, db) in double_blocks.iter().enumerate() {
-                    unsafe { run_lin_bf16(&self.backend, &db.img_mod_lin, w_base, d_vec as *const c_void, d_mod as *mut c_void, 1, &lscratch) }?;
-                    unsafe { run_lin_bf16(&self.backend, &db.txt_mod_lin, w_base, d_vec as *const c_void, (d_mod + 6 * d * 2) as *mut c_void, 1, &lscratch) }?;
+                    unsafe {
+                        run_lin_bf16(
+                            &self.backend,
+                            &db.img_mod_lin,
+                            w_base,
+                            d_vec as *const c_void,
+                            d_mod as *mut c_void,
+                            1,
+                            &lscratch,
+                        )
+                    }?;
+                    unsafe {
+                        run_lin_bf16(
+                            &self.backend,
+                            &db.txt_mod_lin,
+                            w_base,
+                            d_vec as *const c_void,
+                            (d_mod + 6 * d * 2) as *mut c_void,
+                            1,
+                            &lscratch,
+                        )
+                    }?;
                     let img_sh1 = d_mod as *const c_void;
                     let img_sc1 = (d_mod + d * 2) as *const c_void;
                     let img_gt1 = (d_mod + 2 * d * 2) as *const c_void;
@@ -2140,9 +2659,38 @@ impl Hunyuan3DEngine {
                     let txt_gt2 = (d_mod + 11 * d * 2) as *const c_void;
 
                     unsafe {
-                        dk_layernorm_adaln_bf16(d_txt as *const c_void, std::ptr::null(), std::ptr::null(), txt_sh1, 0, 0, txt_sc1, 0, 0, std::ptr::null(), std::ptr::null(), 1, d_joint as *mut c_void, b as i32, s_t as i32, d as i32, 1e-6, stream);
+                        dk_layernorm_adaln_bf16(
+                            d_txt as *const c_void,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            txt_sh1,
+                            0,
+                            0,
+                            txt_sc1,
+                            0,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            1,
+                            d_joint as *mut c_void,
+                            b as i32,
+                            s_t as i32,
+                            d as i32,
+                            1e-6,
+                            stream,
+                        );
                     }
-                    unsafe { run_lin_bf16(&self.backend, &db.txt_qkv, w_base, d_joint as *const c_void, d_qkv as *mut c_void, b * s_t, &lscratch) }?;
+                    unsafe {
+                        run_lin_bf16(
+                            &self.backend,
+                            &db.txt_qkv,
+                            w_base,
+                            d_joint as *const c_void,
+                            d_qkv as *mut c_void,
+                            b * s_t,
+                            &lscratch,
+                        )
+                    }?;
                     unsafe {
                         for r in 0..(b * s_t) {
                             let row = d_qkv + r * 3 * d * 2;
@@ -2167,9 +2715,38 @@ impl Hunyuan3DEngine {
                                 stream,
                             );
                         }
-                        dk_layernorm_adaln_bf16(d_img as *const c_void, std::ptr::null(), std::ptr::null(), img_sh1, 0, 0, img_sc1, 0, 0, std::ptr::null(), std::ptr::null(), 1, d_joint as *mut c_void, b as i32, n_lat as i32, d as i32, 1e-6, stream);
+                        dk_layernorm_adaln_bf16(
+                            d_img as *const c_void,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            img_sh1,
+                            0,
+                            0,
+                            img_sc1,
+                            0,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            1,
+                            d_joint as *mut c_void,
+                            b as i32,
+                            n_lat as i32,
+                            d as i32,
+                            1e-6,
+                            stream,
+                        );
                     }
-                    unsafe { run_lin_bf16(&self.backend, &db.img_qkv, w_base, d_joint as *const c_void, d_qkv2 as *mut c_void, b * n_lat, &lscratch) }?;
+                    unsafe {
+                        run_lin_bf16(
+                            &self.backend,
+                            &db.img_qkv,
+                            w_base,
+                            d_joint as *const c_void,
+                            d_qkv2 as *mut c_void,
+                            b * n_lat,
+                            &lscratch,
+                        )
+                    }?;
                     unsafe {
                         for r in 0..(b * n_lat) {
                             let row = d_qkv2 + r * 3 * d * 2;
@@ -2215,7 +2792,29 @@ impl Hunyuan3DEngine {
                         }
                     }
                     unsafe {
-                        { let _abg = dinkster_nn::AttentionBlockGuard::new(bi_idx); flash_attn_bf16_pag_aware(d_lin2_in as *const c_void, (s_joint) * ((3 * d)), 3 * d, (d_lin2_in + d * 2) as *const c_void, (s_joint) * ((3 * d)), 3 * d, (d_lin2_in + 2 * d * 2) as *const c_void, (s_joint) * ((3 * d)), 3 * d, d_joint as *mut c_void, b, s_joint, s_joint, nh, nh, hd, false, stream) }?;
+                        {
+                            let _abg = dinkster_nn::AttentionBlockGuard::new(bi_idx);
+                            flash_attn_bf16_pag_aware(
+                                d_lin2_in as *const c_void,
+                                (s_joint) * (3 * d),
+                                3 * d,
+                                (d_lin2_in + d * 2) as *const c_void,
+                                (s_joint) * (3 * d),
+                                3 * d,
+                                (d_lin2_in + 2 * d * 2) as *const c_void,
+                                (s_joint) * (3 * d),
+                                3 * d,
+                                d_joint as *mut c_void,
+                                b,
+                                s_joint,
+                                s_joint,
+                                nh,
+                                nh,
+                                hd,
+                                false,
+                                stream,
+                            )
+                        }?;
                     }
                     // Split `d_joint` back into `txt` (`d_qkv [B*s_t, D]`) and `img` (`d_qkv2 [B*n_lat, D]`):
                     for bi in 0..b {
@@ -2235,20 +2834,97 @@ impl Hunyuan3DEngine {
                             )?;
                         }
                     }
-                    unsafe { run_lin_bf16(&self.backend, &db.txt_proj, w_base, d_qkv as *const c_void, d_joint as *mut c_void, b * s_t, &lscratch) }?;
                     unsafe {
-                        dk_gated_residual_adaln_bf16(d_txt as *mut c_void, d_joint as *const c_void, ((s_t) * (d)) as i64, (d) as i64, txt_gt1, 0, 0, std::ptr::null(), 1, b as i32, s_t as i32, d as i32, stream);
+                        run_lin_bf16(
+                            &self.backend,
+                            &db.txt_proj,
+                            w_base,
+                            d_qkv as *const c_void,
+                            d_joint as *mut c_void,
+                            b * s_t,
+                            &lscratch,
+                        )
+                    }?;
+                    unsafe {
+                        dk_gated_residual_adaln_bf16(
+                            d_txt as *mut c_void,
+                            d_joint as *const c_void,
+                            ((s_t) * (d)) as i64,
+                            (d) as i64,
+                            txt_gt1,
+                            0,
+                            0,
+                            std::ptr::null(),
+                            1,
+                            b as i32,
+                            s_t as i32,
+                            d as i32,
+                            stream,
+                        );
                     }
-                    unsafe { run_lin_bf16(&self.backend, &db.img_proj, w_base, d_qkv2 as *const c_void, d_joint as *mut c_void, b * n_lat, &lscratch) }?;
                     unsafe {
-                        dk_gated_residual_adaln_bf16(d_img as *mut c_void, d_joint as *const c_void, ((n_lat) * (d)) as i64, (d) as i64, img_gt1, 0, 0, std::ptr::null(), 1, b as i32, n_lat as i32, d as i32, stream);
+                        run_lin_bf16(
+                            &self.backend,
+                            &db.img_proj,
+                            w_base,
+                            d_qkv2 as *const c_void,
+                            d_joint as *mut c_void,
+                            b * n_lat,
+                            &lscratch,
+                        )
+                    }?;
+                    unsafe {
+                        dk_gated_residual_adaln_bf16(
+                            d_img as *mut c_void,
+                            d_joint as *const c_void,
+                            ((n_lat) * (d)) as i64,
+                            (d) as i64,
+                            img_gt1,
+                            0,
+                            0,
+                            std::ptr::null(),
+                            1,
+                            b as i32,
+                            n_lat as i32,
+                            d as i32,
+                            stream,
+                        );
                     }
 
                     // txt MLP:
                     unsafe {
-                        dk_layernorm_adaln_bf16(d_txt as *const c_void, std::ptr::null(), std::ptr::null(), txt_sh2, 0, 0, txt_sc2, 0, 0, std::ptr::null(), std::ptr::null(), 1, d_joint as *mut c_void, b as i32, s_t as i32, d as i32, 1e-6, stream);
+                        dk_layernorm_adaln_bf16(
+                            d_txt as *const c_void,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            txt_sh2,
+                            0,
+                            0,
+                            txt_sc2,
+                            0,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            1,
+                            d_joint as *mut c_void,
+                            b as i32,
+                            s_t as i32,
+                            d as i32,
+                            1e-6,
+                            stream,
+                        );
                     }
-                    unsafe { run_lin_bf16(&self.backend, &db.txt_mlp0, w_base, d_joint as *const c_void, d_qkv as *mut c_void, b * s_t, &lscratch) }?;
+                    unsafe {
+                        run_lin_bf16(
+                            &self.backend,
+                            &db.txt_mlp0,
+                            w_base,
+                            d_joint as *const c_void,
+                            d_qkv as *mut c_void,
+                            b * s_t,
+                            &lscratch,
+                        )
+                    }?;
                     unsafe {
                         dk_gelu_tanh_bf16(
                             d_qkv as *const c_void,
@@ -2257,16 +2933,69 @@ impl Hunyuan3DEngine {
                             stream,
                         );
                     }
-                    unsafe { run_lin_bf16(&self.backend, &db.txt_mlp2, w_base, d_qkv as *const c_void, d_joint as *mut c_void, b * s_t, &lscratch) }?;
                     unsafe {
-                        dk_gated_residual_adaln_bf16(d_txt as *mut c_void, d_joint as *const c_void, ((s_t) * (d)) as i64, (d) as i64, txt_gt2, 0, 0, std::ptr::null(), 1, b as i32, s_t as i32, d as i32, stream);
+                        run_lin_bf16(
+                            &self.backend,
+                            &db.txt_mlp2,
+                            w_base,
+                            d_qkv as *const c_void,
+                            d_joint as *mut c_void,
+                            b * s_t,
+                            &lscratch,
+                        )
+                    }?;
+                    unsafe {
+                        dk_gated_residual_adaln_bf16(
+                            d_txt as *mut c_void,
+                            d_joint as *const c_void,
+                            ((s_t) * (d)) as i64,
+                            (d) as i64,
+                            txt_gt2,
+                            0,
+                            0,
+                            std::ptr::null(),
+                            1,
+                            b as i32,
+                            s_t as i32,
+                            d as i32,
+                            stream,
+                        );
                     }
 
                     // img MLP:
                     unsafe {
-                        dk_layernorm_adaln_bf16(d_img as *const c_void, std::ptr::null(), std::ptr::null(), img_sh2, 0, 0, img_sc2, 0, 0, std::ptr::null(), std::ptr::null(), 1, d_joint as *mut c_void, b as i32, n_lat as i32, d as i32, 1e-6, stream);
+                        dk_layernorm_adaln_bf16(
+                            d_img as *const c_void,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            img_sh2,
+                            0,
+                            0,
+                            img_sc2,
+                            0,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            1,
+                            d_joint as *mut c_void,
+                            b as i32,
+                            n_lat as i32,
+                            d as i32,
+                            1e-6,
+                            stream,
+                        );
                     }
-                    unsafe { run_lin_bf16(&self.backend, &db.img_mlp0, w_base, d_joint as *const c_void, d_qkv2 as *mut c_void, b * n_lat, &lscratch) }?;
+                    unsafe {
+                        run_lin_bf16(
+                            &self.backend,
+                            &db.img_mlp0,
+                            w_base,
+                            d_joint as *const c_void,
+                            d_qkv2 as *mut c_void,
+                            b * n_lat,
+                            &lscratch,
+                        )
+                    }?;
                     unsafe {
                         dk_gelu_tanh_bf16(
                             d_qkv2 as *const c_void,
@@ -2275,9 +3004,33 @@ impl Hunyuan3DEngine {
                             stream,
                         );
                     }
-                    unsafe { run_lin_bf16(&self.backend, &db.img_mlp2, w_base, d_qkv2 as *const c_void, d_joint as *mut c_void, b * n_lat, &lscratch) }?;
                     unsafe {
-                        dk_gated_residual_adaln_bf16(d_img as *mut c_void, d_joint as *const c_void, ((n_lat) * (d)) as i64, (d) as i64, img_gt2, 0, 0, std::ptr::null(), 1, b as i32, n_lat as i32, d as i32, stream);
+                        run_lin_bf16(
+                            &self.backend,
+                            &db.img_mlp2,
+                            w_base,
+                            d_qkv2 as *const c_void,
+                            d_joint as *mut c_void,
+                            b * n_lat,
+                            &lscratch,
+                        )
+                    }?;
+                    unsafe {
+                        dk_gated_residual_adaln_bf16(
+                            d_img as *mut c_void,
+                            d_joint as *const c_void,
+                            ((n_lat) * (d)) as i64,
+                            (d) as i64,
+                            img_gt2,
+                            0,
+                            0,
+                            std::ptr::null(),
+                            1,
+                            b as i32,
+                            n_lat as i32,
+                            d as i32,
+                            stream,
+                        );
                     }
                 }
 
@@ -2302,15 +3055,54 @@ impl Hunyuan3DEngine {
 
                 // 32 SingleStreamBlocks (`pe = None`, QK RMSNorm + parallel `linear1 [3*D + mh]` + `linear2 [D + mh -> D]`):
                 for (si_idx, sb) in single_blocks.iter().enumerate() {
-                    unsafe { run_lin_bf16(&self.backend, &sb.mod_lin, w_base, d_vec as *const c_void, d_mod as *mut c_void, 1, &lscratch) }?;
+                    unsafe {
+                        run_lin_bf16(
+                            &self.backend,
+                            &sb.mod_lin,
+                            w_base,
+                            d_vec as *const c_void,
+                            d_mod as *mut c_void,
+                            1,
+                            &lscratch,
+                        )
+                    }?;
                     let sh = d_mod as *const c_void;
                     let sc = (d_mod + d * 2) as *const c_void;
                     let gt = (d_mod + 2 * d * 2) as *const c_void;
                     unsafe {
-                        dk_layernorm_adaln_bf16(d_joint as *const c_void, std::ptr::null(), std::ptr::null(), sh, 0, 0, sc, 0, 0, std::ptr::null(), std::ptr::null(), 1, d_norm as *mut c_void, b as i32, s_joint as i32, d as i32, 1e-6, stream);
+                        dk_layernorm_adaln_bf16(
+                            d_joint as *const c_void,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            sh,
+                            0,
+                            0,
+                            sc,
+                            0,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            1,
+                            d_norm as *mut c_void,
+                            b as i32,
+                            s_joint as i32,
+                            d as i32,
+                            1e-6,
+                            stream,
+                        );
                     }
                     let l1_out_d = 3 * d + mh;
-                    unsafe { run_lin_bf16(&self.backend, &sb.linear1, w_base, d_norm as *const c_void, d_qkv as *mut c_void, b * s_joint, &lscratch) }?;
+                    unsafe {
+                        run_lin_bf16(
+                            &self.backend,
+                            &sb.linear1,
+                            w_base,
+                            d_norm as *const c_void,
+                            d_qkv as *mut c_void,
+                            b * s_joint,
+                            &lscratch,
+                        )
+                    }?;
                     unsafe {
                         for r in 0..(b * s_joint) {
                             let row = d_qkv + r * l1_out_d * 2;
@@ -2335,7 +3127,32 @@ impl Hunyuan3DEngine {
                                 stream,
                             );
                         }
-                        { let _abg = dinkster_nn::AttentionBlockGuard::new(double_blocks.len() + si_idx); dinkster_nn::runtime_ext::flash_attn_bf16_strided_out_pag_aware(d_qkv as *const c_void, (s_joint) * (l1_out_d), l1_out_d, (d_qkv + d * 2) as *const c_void, (s_joint) * (l1_out_d), l1_out_d, (d_qkv + 2 * d * 2) as *const c_void, (s_joint) * (l1_out_d), l1_out_d, d_lin2_in as *mut c_void, (s_joint) * ((d + mh)), d + mh, b, s_joint, s_joint, nh, nh, hd, false, stream) }?;
+                        {
+                            let _abg =
+                                dinkster_nn::AttentionBlockGuard::new(double_blocks.len() + si_idx);
+                            dinkster_nn::runtime_ext::flash_attn_bf16_strided_out_pag_aware(
+                                d_qkv as *const c_void,
+                                (s_joint) * (l1_out_d),
+                                l1_out_d,
+                                (d_qkv + d * 2) as *const c_void,
+                                (s_joint) * (l1_out_d),
+                                l1_out_d,
+                                (d_qkv + 2 * d * 2) as *const c_void,
+                                (s_joint) * (l1_out_d),
+                                l1_out_d,
+                                d_lin2_in as *mut c_void,
+                                (s_joint) * (d + mh),
+                                d + mh,
+                                b,
+                                s_joint,
+                                s_joint,
+                                nh,
+                                nh,
+                                hd,
+                                false,
+                                stream,
+                            )
+                        }?;
                         dk_flux_mlp_act_strided_bf16(
                             (d_qkv + 3 * d * 2) as *const c_void,
                             l1_out_d as i64,
@@ -2347,9 +3164,33 @@ impl Hunyuan3DEngine {
                             stream,
                         );
                     }
-                    unsafe { run_lin_bf16(&self.backend, &sb.linear2, w_base, d_lin2_in as *const c_void, d_norm as *mut c_void, b * s_joint, &lscratch) }?;
                     unsafe {
-                        dk_gated_residual_adaln_bf16(d_joint as *mut c_void, d_norm as *const c_void, ((s_joint) * (d)) as i64, (d) as i64, gt, 0, 0, std::ptr::null(), 1, b as i32, s_joint as i32, d as i32, stream);
+                        run_lin_bf16(
+                            &self.backend,
+                            &sb.linear2,
+                            w_base,
+                            d_lin2_in as *const c_void,
+                            d_norm as *mut c_void,
+                            b * s_joint,
+                            &lscratch,
+                        )
+                    }?;
+                    unsafe {
+                        dk_gated_residual_adaln_bf16(
+                            d_joint as *mut c_void,
+                            d_norm as *const c_void,
+                            ((s_joint) * (d)) as i64,
+                            (d) as i64,
+                            gt,
+                            0,
+                            0,
+                            std::ptr::null(),
+                            1,
+                            b as i32,
+                            s_joint as i32,
+                            d as i32,
+                            stream,
+                        );
                     }
                 }
 
@@ -2364,13 +3205,57 @@ impl Hunyuan3DEngine {
                         )?;
                     }
                 }
-                unsafe { run_lin_bf16(&self.backend, final_mod_lin, w_base, d_vec as *const c_void, d_mod as *mut c_void, 1, &lscratch) }?;
                 unsafe {
-                    dk_layernorm_adaln_bf16(d_img as *const c_void, std::ptr::null(), std::ptr::null(), d_mod as *const c_void, 0, 0, (d_mod + d * 2) as *const c_void, 0, 0, std::ptr::null(), std::ptr::null(), 1, d_norm as *mut c_void, b as i32, n_lat as i32, d as i32, 1e-6, stream);
+                    run_lin_bf16(
+                        &self.backend,
+                        final_mod_lin,
+                        w_base,
+                        d_vec as *const c_void,
+                        d_mod as *mut c_void,
+                        1,
+                        &lscratch,
+                    )
+                }?;
+                unsafe {
+                    dk_layernorm_adaln_bf16(
+                        d_img as *const c_void,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        d_mod as *const c_void,
+                        0,
+                        0,
+                        (d_mod + d * 2) as *const c_void,
+                        0,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        1,
+                        d_norm as *mut c_void,
+                        b as i32,
+                        n_lat as i32,
+                        d as i32,
+                        1e-6,
+                        stream,
+                    );
                 }
-                unsafe { run_lin_bf16(&self.backend, final_linear, w_base, d_norm as *const c_void, d_in as *mut c_void, b * n_lat, &lscratch) }?;
+                unsafe {
+                    run_lin_bf16(
+                        &self.backend,
+                        final_linear,
+                        w_base,
+                        d_norm as *const c_void,
+                        d_in as *mut c_void,
+                        b * n_lat,
+                        &lscratch,
+                    )
+                }?;
                 let mut out_bnc = vec![bf16::from_f32(0.0); b * n_lat * c];
-                unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut out_bnc), (d_in) as *const c_void) }?;
+                unsafe {
+                    self.backend.d2h_copy_sync(
+                        bytemuck::cast_slice_mut(&mut out_bnc),
+                        (d_in) as *const c_void,
+                    )
+                }?;
                 self.backend.sync_compute()?;
                 let mut out_b64n = vec![0.0f32; b * c * n_lat];
                 for bi in 0..b {
@@ -2480,8 +3365,7 @@ impl Hunyuan3DEngine {
                     + skip_stack_bytes
                     + lin_sc_bytes;
                 if self.scratch_cap < needed || self.scratch_vmm.is_none() {
-                    self.scratch_vmm =
-                        Some(VmmAllocation::alloc(&self.backend, needed)?);
+                    self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, needed)?);
                     self.scratch_cap = needed;
                 }
                 let s_base = self.scratch_vmm.as_ref().unwrap().as_ptr() as usize;
@@ -2502,21 +3386,42 @@ impl Hunyuan3DEngine {
                 let d_skips = take(skip_stack_bytes);
                 let d_lin_sc = take(lin_sc_bytes);
 
-                unsafe { self.backend.h2d_copy_sync((d_in) as *mut c_void, bytemuck::cast_slice(&x_bnc)) }?;
-                unsafe { self.backend.h2d_copy_sync((d_txt) as *mut c_void, bytemuck::cast_slice(&txt_bf16)) }?;
+                unsafe {
+                    self.backend
+                        .h2d_copy_sync((d_in) as *mut c_void, bytemuck::cast_slice(&x_bnc))
+                }?;
+                unsafe {
+                    self.backend
+                        .h2d_copy_sync((d_txt) as *mut c_void, bytemuck::cast_slice(&txt_bf16))
+                }?;
 
                 let lscratch = LinearScratch {
-            q_act_i8: d_lin_sc as *mut i8,
-            row_scales: (d_lin_sc + (4 << 20)) as *mut f32,
-            c_i32: (d_lin_sc + (6 << 20)) as *mut i32,
-            act_buf: (d_lin_sc + (12 << 20)) as *mut c_void,
-        };
+                    q_act_i8: d_lin_sc as *mut i8,
+                    row_scales: (d_lin_sc + (4 << 20)) as *mut f32,
+                    c_i32: (d_lin_sc + (6 << 20)) as *mut i32,
+                    act_buf: (d_lin_sc + (12 << 20)) as *mut c_void,
+                };
 
                 // `x_embedder` `[B*N, 64] -> [B*N, D]`, then prepend `t_tok_bf16` at position 0 of each batch item:
-                unsafe { run_lin_bf16(&self.backend, x_embedder, w_base, d_in as *const c_void, d_norm as *mut c_void, b * n_lat, &lscratch) }?;
+                unsafe {
+                    run_lin_bf16(
+                        &self.backend,
+                        x_embedder,
+                        w_base,
+                        d_in as *const c_void,
+                        d_norm as *mut c_void,
+                        b * n_lat,
+                        &lscratch,
+                    )
+                }?;
                 for bi in 0..b {
                     let dst_b = d_x + bi * seq_comb * d * 2;
-                    unsafe { self.backend.h2d_copy_sync((dst_b) as *mut c_void, bytemuck::cast_slice(&t_tok_bf16)) }?;
+                    unsafe {
+                        self.backend.h2d_copy_sync(
+                            (dst_b) as *mut c_void,
+                            bytemuck::cast_slice(&t_tok_bf16),
+                        )
+                    }?;
                     unsafe {
                         dinkster_hal::d2d_copy_async(
                             (dst_b + d * 2) as *mut c_void,
@@ -2546,7 +3451,17 @@ impl Hunyuan3DEngine {
                                 stream,
                             );
                         }
-                        unsafe { run_lin_bf16(&self.backend, sl, w_base, d_cat2 as *const c_void, d_norm as *mut c_void, b * seq_comb, &lscratch) }?;
+                        unsafe {
+                            run_lin_bf16(
+                                &self.backend,
+                                sl,
+                                w_base,
+                                d_cat2 as *const c_void,
+                                d_norm as *mut c_void,
+                                b * seq_comb,
+                                &lscratch,
+                            )
+                        }?;
                         unsafe {
                             dk_layer_norm_bf16(
                                 d_norm as *const c_void,
@@ -2574,7 +3489,17 @@ impl Hunyuan3DEngine {
                             stream,
                         );
                     }
-                    unsafe { run_lin_bf16(&self.backend, &blk.self_qkv_uninterleaved, w_base, d_norm as *const c_void, d_qkv as *mut c_void, b * seq_comb, &lscratch) }?;
+                    unsafe {
+                        run_lin_bf16(
+                            &self.backend,
+                            &blk.self_qkv_uninterleaved,
+                            w_base,
+                            d_norm as *const c_void,
+                            d_qkv as *mut c_void,
+                            b * seq_comb,
+                            &lscratch,
+                        )
+                    }?;
                     unsafe {
                         for r in 0..(b * seq_comb) {
                             let row = d_qkv + r * 3 * d * 2;
@@ -2599,9 +3524,41 @@ impl Hunyuan3DEngine {
                                 stream,
                             );
                         }
-                        { let _abg = dinkster_nn::AttentionBlockGuard::new(li); flash_attn_bf16_pag_aware(d_qkv as *const c_void, (seq_comb) * ((3 * d)), 3 * d, (d_qkv + d * 2) as *const c_void, (seq_comb) * ((3 * d)), 3 * d, (d_qkv + 2 * d * 2) as *const c_void, (seq_comb) * ((3 * d)), 3 * d, d_attn as *mut c_void, b, seq_comb, seq_comb, nh, nh, hd, false, stream) }?;
+                        {
+                            let _abg = dinkster_nn::AttentionBlockGuard::new(li);
+                            flash_attn_bf16_pag_aware(
+                                d_qkv as *const c_void,
+                                (seq_comb) * (3 * d),
+                                3 * d,
+                                (d_qkv + d * 2) as *const c_void,
+                                (seq_comb) * (3 * d),
+                                3 * d,
+                                (d_qkv + 2 * d * 2) as *const c_void,
+                                (seq_comb) * (3 * d),
+                                3 * d,
+                                d_attn as *mut c_void,
+                                b,
+                                seq_comb,
+                                seq_comb,
+                                nh,
+                                nh,
+                                hd,
+                                false,
+                                stream,
+                            )
+                        }?;
                     }
-                    unsafe { run_lin_bf16(&self.backend, &blk.self_out, w_base, d_attn as *const c_void, d_norm as *mut c_void, b * seq_comb, &lscratch) }?;
+                    unsafe {
+                        run_lin_bf16(
+                            &self.backend,
+                            &blk.self_out,
+                            w_base,
+                            d_attn as *const c_void,
+                            d_norm as *mut c_void,
+                            b * seq_comb,
+                            &lscratch,
+                        )
+                    }?;
                     unsafe {
                         dk_add_inplace_bf16(
                             d_x as *mut c_void,
@@ -2624,8 +3581,28 @@ impl Hunyuan3DEngine {
                             stream,
                         );
                     }
-                    unsafe { run_lin_bf16(&self.backend, &blk.cross_q, w_base, d_norm as *const c_void, d_attn as *mut c_void, b * seq_comb, &lscratch) }?;
-                    unsafe { run_lin_bf16(&self.backend, &blk.cross_kv_uninterleaved, w_base, d_txt as *const c_void, d_qkv as *mut c_void, b * s_t, &lscratch) }?;
+                    unsafe {
+                        run_lin_bf16(
+                            &self.backend,
+                            &blk.cross_q,
+                            w_base,
+                            d_norm as *const c_void,
+                            d_attn as *mut c_void,
+                            b * seq_comb,
+                            &lscratch,
+                        )
+                    }?;
+                    unsafe {
+                        run_lin_bf16(
+                            &self.backend,
+                            &blk.cross_kv_uninterleaved,
+                            w_base,
+                            d_txt as *const c_void,
+                            d_qkv as *mut c_void,
+                            b * s_t,
+                            &lscratch,
+                        )
+                    }?;
                     unsafe {
                         dk_rms_norm_bf16(
                             d_attn as *const c_void,
@@ -2650,9 +3627,38 @@ impl Hunyuan3DEngine {
                                 stream,
                             );
                         }
-                        dinkster_kernels::flash_attn_bf16_checked(d_attn as *const c_void, (seq_comb) * (d), d, d_qkv as *const c_void, (s_t) * ((2 * d)), 2 * d, (d_qkv + d * 2) as *const c_void, (s_t) * ((2 * d)), 2 * d, d_norm as *mut c_void, b, seq_comb, s_t, nh, nh, hd, false, stream)?;
+                        dinkster_kernels::flash_attn_bf16_checked(
+                            d_attn as *const c_void,
+                            (seq_comb) * (d),
+                            d,
+                            d_qkv as *const c_void,
+                            (s_t) * (2 * d),
+                            2 * d,
+                            (d_qkv + d * 2) as *const c_void,
+                            (s_t) * (2 * d),
+                            2 * d,
+                            d_norm as *mut c_void,
+                            b,
+                            seq_comb,
+                            s_t,
+                            nh,
+                            nh,
+                            hd,
+                            false,
+                            stream,
+                        )?;
                     }
-                    unsafe { run_lin_bf16(&self.backend, &blk.cross_out, w_base, d_norm as *const c_void, d_attn as *mut c_void, b * seq_comb, &lscratch) }?;
+                    unsafe {
+                        run_lin_bf16(
+                            &self.backend,
+                            &blk.cross_out,
+                            w_base,
+                            d_norm as *const c_void,
+                            d_attn as *mut c_void,
+                            b * seq_comb,
+                            &lscratch,
+                        )
+                    }?;
                     unsafe {
                         dk_add_inplace_bf16(
                             d_x as *mut c_void,
@@ -2677,7 +3683,17 @@ impl Hunyuan3DEngine {
                     }
                     match &blk.ffn {
                         Hy3dV21Ffn::Dense { fc1, fc2 } => {
-                            unsafe { run_lin_bf16(&self.backend, fc1, w_base, d_norm as *const c_void, d_ff as *mut c_void, b * seq_comb, &lscratch) }?;
+                            unsafe {
+                                run_lin_bf16(
+                                    &self.backend,
+                                    fc1,
+                                    w_base,
+                                    d_norm as *const c_void,
+                                    d_ff as *mut c_void,
+                                    b * seq_comb,
+                                    &lscratch,
+                                )
+                            }?;
                             unsafe {
                                 dk_gelu_exact_bf16(
                                     d_ff as *const c_void,
@@ -2686,7 +3702,17 @@ impl Hunyuan3DEngine {
                                     stream,
                                 );
                             }
-                            unsafe { run_lin_bf16(&self.backend, fc2, w_base, d_ff as *const c_void, d_attn as *mut c_void, b * seq_comb, &lscratch) }?;
+                            unsafe {
+                                run_lin_bf16(
+                                    &self.backend,
+                                    fc2,
+                                    w_base,
+                                    d_ff as *const c_void,
+                                    d_attn as *mut c_void,
+                                    b * seq_comb,
+                                    &lscratch,
+                                )
+                            }?;
                             unsafe {
                                 dk_add_inplace_bf16(
                                     d_x as *mut c_void,
@@ -2706,7 +3732,17 @@ impl Hunyuan3DEngine {
                         } => {
                             let n_toks = b * seq_comb;
                             // 1. Shared expert on all tokens:
-                            unsafe { run_lin_bf16(&self.backend, shared_0, w_base, d_norm as *const c_void, d_ff as *mut c_void, n_toks, &lscratch) }?;
+                            unsafe {
+                                run_lin_bf16(
+                                    &self.backend,
+                                    shared_0,
+                                    w_base,
+                                    d_norm as *const c_void,
+                                    d_ff as *mut c_void,
+                                    n_toks,
+                                    &lscratch,
+                                )
+                            }?;
                             unsafe {
                                 dk_gelu_exact_bf16(
                                     d_ff as *const c_void,
@@ -2715,7 +3751,17 @@ impl Hunyuan3DEngine {
                                     stream,
                                 );
                             }
-                            unsafe { run_lin_bf16(&self.backend, shared_2, w_base, d_ff as *const c_void, d_attn as *mut c_void, n_toks, &lscratch) }?;
+                            unsafe {
+                                run_lin_bf16(
+                                    &self.backend,
+                                    shared_2,
+                                    w_base,
+                                    d_ff as *const c_void,
+                                    d_attn as *mut c_void,
+                                    n_toks,
+                                    &lscratch,
+                                )
+                            }?;
                             unsafe {
                                 dk_add_inplace_bf16(
                                     d_x as *mut c_void,
@@ -2727,7 +3773,12 @@ impl Hunyuan3DEngine {
 
                             // 2. Routed top-2 experts: compute softmax top-2 routing, bucket tokens per expert, run batched GPU GEMMs per active expert!
                             let mut h_norm = vec![bf16::from_f32(0.0); n_toks * d];
-                            unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut h_norm), (d_norm) as *const c_void) }?;
+                            unsafe {
+                                self.backend.d2h_copy_sync(
+                                    bytemuck::cast_slice_mut(&mut h_norm),
+                                    (d_norm) as *const c_void,
+                                )
+                            }?;
                             self.backend.sync_compute()?;
 
                             let mut buckets: Vec<Vec<(usize, f32)>> =
@@ -2780,8 +3831,23 @@ impl Hunyuan3DEngine {
                                 for &(ti, _) in items {
                                     gathered.extend_from_slice(&h_norm[ti * d..(ti + 1) * d]);
                                 }
-                                unsafe { self.backend.h2d_copy_sync((d_cat2) as *mut c_void, bytemuck::cast_slice(&gathered)) }?;
-                                unsafe { run_lin_bf16(&self.backend, &experts[ei].0, w_base, d_cat2 as *const c_void, d_ff as *mut c_void, m_e, &lscratch) }?;
+                                unsafe {
+                                    self.backend.h2d_copy_sync(
+                                        (d_cat2) as *mut c_void,
+                                        bytemuck::cast_slice(&gathered),
+                                    )
+                                }?;
+                                unsafe {
+                                    run_lin_bf16(
+                                        &self.backend,
+                                        &experts[ei].0,
+                                        w_base,
+                                        d_cat2 as *const c_void,
+                                        d_ff as *mut c_void,
+                                        m_e,
+                                        &lscratch,
+                                    )
+                                }?;
                                 unsafe {
                                     dk_gelu_exact_bf16(
                                         d_ff as *const c_void,
@@ -2790,9 +3856,24 @@ impl Hunyuan3DEngine {
                                         stream,
                                     );
                                 }
-                                unsafe { run_lin_bf16(&self.backend, &experts[ei].1, w_base, d_ff as *const c_void, d_attn as *mut c_void, m_e, &lscratch) }?;
+                                unsafe {
+                                    run_lin_bf16(
+                                        &self.backend,
+                                        &experts[ei].1,
+                                        w_base,
+                                        d_ff as *const c_void,
+                                        d_attn as *mut c_void,
+                                        m_e,
+                                        &lscratch,
+                                    )
+                                }?;
                                 let mut e_out = vec![bf16::from_f32(0.0); m_e * d];
-                                unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut e_out), (d_attn) as *const c_void) }?;
+                                unsafe {
+                                    self.backend.d2h_copy_sync(
+                                        bytemuck::cast_slice_mut(&mut e_out),
+                                        (d_attn) as *const c_void,
+                                    )
+                                }?;
                                 self.backend.sync_compute()?;
                                 for (ri, &(ti, wt)) in items.iter().enumerate() {
                                     let dst = &mut moe_acc[ti * d..(ti + 1) * d];
@@ -2804,7 +3885,12 @@ impl Hunyuan3DEngine {
                             }
                             let moe_bf16: Vec<bf16> =
                                 moe_acc.into_iter().map(bf16::from_f32).collect();
-                            unsafe { self.backend.h2d_copy_sync((d_attn) as *mut c_void, bytemuck::cast_slice(&moe_bf16)) }?;
+                            unsafe {
+                                self.backend.h2d_copy_sync(
+                                    (d_attn) as *mut c_void,
+                                    bytemuck::cast_slice(&moe_bf16),
+                                )
+                            }?;
                             unsafe {
                                 dk_add_inplace_bf16(
                                     d_x as *mut c_void,
@@ -2854,9 +3940,24 @@ impl Hunyuan3DEngine {
                         )?;
                     }
                 }
-                unsafe { run_lin_bf16(&self.backend, final_linear, w_base, d_attn as *const c_void, d_in as *mut c_void, b * n_lat, &lscratch) }?;
+                unsafe {
+                    run_lin_bf16(
+                        &self.backend,
+                        final_linear,
+                        w_base,
+                        d_attn as *const c_void,
+                        d_in as *mut c_void,
+                        b * n_lat,
+                        &lscratch,
+                    )
+                }?;
                 let mut out_bnc = vec![bf16::from_f32(0.0); b * n_lat * c];
-                unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut out_bnc), (d_in) as *const c_void) }?;
+                unsafe {
+                    self.backend.d2h_copy_sync(
+                        bytemuck::cast_slice_mut(&mut out_bnc),
+                        (d_in) as *const c_void,
+                    )
+                }?;
                 self.backend.sync_compute()?;
                 let mut out_b64n = vec![0.0f32; b * c * n_lat];
                 for bi in 0..b {
@@ -2973,7 +4074,9 @@ impl Hunyuan3DShapeVaeDecoder {
             ))?
             .shape[0];
         let heads = width / head_dim;
-        let fourier_dim = st.meta(&format!("{pfx}geo_decoder.query_proj.weight"))?.shape[1];
+        let fourier_dim = st
+            .meta(&format!("{pfx}geo_decoder.query_proj.weight"))?
+            .shape[1];
         let num_freqs = (fourier_dim / 3 - 1) / 2;
         let scale_factor = if st.contains("model.x_embedder.weight")
             || st.contains(&format!("{pfx}encoder.input_proj.weight"))
@@ -3069,14 +4172,14 @@ impl Hunyuan3DShapeVaeDecoder {
         let post_kl = pack_linear(st, &format!("{pfx}post_kl"), DType::BF16, None, &mut blob)?;
         let mut resblocks = Vec::new();
         let mut ri = 0usize;
-        while st.contains(&format!("{pfx}transformer.resblocks.{ri}.attn.c_qkv.weight")) {
+        while st.contains(&format!(
+            "{pfx}transformer.resblocks.{ri}.attn.c_qkv.weight"
+        )) {
             let rp = format!("{pfx}transformer.resblocks.{ri}");
             let (ln1_w, ln1_b) = pack_ln(&format!("{rp}.ln_1"), &mut blob)?;
             let (ln2_w, ln2_b) = pack_ln(&format!("{rp}.ln_2"), &mut blob)?;
-            let (q_norm_w, q_norm_b) =
-                pack_ln(&format!("{rp}.attn.attention.q_norm"), &mut blob)?;
-            let (k_norm_w, k_norm_b) =
-                pack_ln(&format!("{rp}.attn.attention.k_norm"), &mut blob)?;
+            let (q_norm_w, q_norm_b) = pack_ln(&format!("{rp}.attn.attention.q_norm"), &mut blob)?;
+            let (k_norm_w, k_norm_b) = pack_ln(&format!("{rp}.attn.attention.k_norm"), &mut blob)?;
             resblocks.push(ShapeVaeSelfBlock {
                 ln1_w,
                 ln1_b,
@@ -3085,11 +4188,23 @@ impl Hunyuan3DShapeVaeDecoder {
                 q_norm_b,
                 k_norm_w,
                 k_norm_b,
-                c_proj: pack_linear(st, &format!("{rp}.attn.c_proj"), DType::BF16, None, &mut blob)?,
+                c_proj: pack_linear(
+                    st,
+                    &format!("{rp}.attn.c_proj"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
                 ln2_w,
                 ln2_b,
                 c_fc: pack_linear(st, &format!("{rp}.mlp.c_fc"), DType::BF16, None, &mut blob)?,
-                c_mlp_proj: pack_linear(st, &format!("{rp}.mlp.c_proj"), DType::BF16, None, &mut blob)?,
+                c_mlp_proj: pack_linear(
+                    st,
+                    &format!("{rp}.mlp.c_proj"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
             });
             ri += 1;
         }
@@ -3105,19 +4220,31 @@ impl Hunyuan3DShapeVaeDecoder {
             pack_ln(&format!("{cap}.attn.attention.q_norm"), &mut blob)?;
         let (ca_k_norm_w, ca_k_norm_b) =
             pack_ln(&format!("{cap}.attn.attention.k_norm"), &mut blob)?;
-        let ca_q = pack_linear(
+        let ca_q = pack_linear(st, &format!("{cap}.attn.c_q"), DType::BF16, None, &mut blob)?;
+        let ca_kv = pack_vae_kv(&format!("{cap}.attn.c_kv"), &mut blob)?;
+        let ca_proj = pack_linear(
             st,
-            &format!("{cap}.attn.c_q"),
+            &format!("{cap}.attn.c_proj"),
             DType::BF16,
             None,
             &mut blob,
         )?;
-        let ca_kv = pack_vae_kv(&format!("{cap}.attn.c_kv"), &mut blob)?;
-        let ca_proj = pack_linear(st, &format!("{cap}.attn.c_proj"), DType::BF16, None, &mut blob)?;
         let ca_fc = pack_linear(st, &format!("{cap}.mlp.c_fc"), DType::BF16, None, &mut blob)?;
-        let ca_mlp_proj = pack_linear(st, &format!("{cap}.mlp.c_proj"), DType::BF16, None, &mut blob)?;
+        let ca_mlp_proj = pack_linear(
+            st,
+            &format!("{cap}.mlp.c_proj"),
+            DType::BF16,
+            None,
+            &mut blob,
+        )?;
         let (ln_post_w, ln_post_b) = pack_ln(&format!("{gp}.ln_post"), &mut blob)?;
-        let output_proj = pack_linear(st, &format!("{gp}.output_proj"), DType::BF16, None, &mut blob)?;
+        let output_proj = pack_linear(
+            st,
+            &format!("{gp}.output_proj"),
+            DType::BF16,
+            None,
+            &mut blob,
+        )?;
 
         let host_bytes = blob.finish_vec();
         let (vmm, host_mirror, blob_bytes) = upload_blob_with_mirror(&backend, &host_bytes)?;
@@ -3237,8 +4364,14 @@ impl Hunyuan3DShapeVaeDecoder {
         let ff_bytes = align(b * max_s * 4 * w * 2);
         let out_bytes = align(b * chunk_q * 2);
         let lin_sc_bytes = align(b * max_s * 4 * w * 2 + (8 << 20));
-        let total =
-            in_bytes + lat_bytes + kv_bytes + 3 * q_bytes + qkv_bytes + ff_bytes + out_bytes + lin_sc_bytes;
+        let total = in_bytes
+            + lat_bytes
+            + kv_bytes
+            + 3 * q_bytes
+            + qkv_bytes
+            + ff_bytes
+            + out_bytes
+            + lin_sc_bytes;
         let sc_vmm = VmmAllocation::alloc(&self.backend, total)?;
         let mut cur = sc_vmm.as_ptr() as usize;
         let mut take = |sz: usize| -> usize {
@@ -3264,8 +4397,21 @@ impl Hunyuan3DShapeVaeDecoder {
             act_buf: (d_lin_sc + (12 << 20)) as *mut c_void,
         };
 
-        unsafe { self.backend.h2d_copy_sync((d_in) as *mut c_void, bytemuck::cast_slice(&lat_bn64)) }?;
-        unsafe { run_lin_bf16(&self.backend, &self.post_kl, w_base, d_in as *const c_void, d_lat as *mut c_void, b * n_lat, &lscratch) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_in) as *mut c_void, bytemuck::cast_slice(&lat_bn64))
+        }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &self.post_kl,
+                w_base,
+                d_in as *const c_void,
+                d_lat as *mut c_void,
+                b * n_lat,
+                &lscratch,
+            )
+        }?;
 
         for rb in &self.resblocks {
             unsafe {
@@ -3280,7 +4426,17 @@ impl Hunyuan3DShapeVaeDecoder {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &rb.c_qkv, w_base, d_norm as *const c_void, d_qkv as *mut c_void, b * n_lat, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &rb.c_qkv,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_qkv as *mut c_void,
+                    b * n_lat,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 for r in 0..(b * n_lat) {
                     let row = d_qkv + r * 3 * w * 2;
@@ -3305,9 +4461,38 @@ impl Hunyuan3DShapeVaeDecoder {
                         stream,
                     );
                 }
-                dinkster_kernels::flash_attn_bf16_checked(d_qkv as *const c_void, (n_lat) * ((3 * w)), 3 * w, (d_qkv + w * 2) as *const c_void, (n_lat) * ((3 * w)), 3 * w, (d_qkv + 2 * w * 2) as *const c_void, (n_lat) * ((3 * w)), 3 * w, d_attn as *mut c_void, b, n_lat, n_lat, nh, nh, hd, false, stream)?;
+                dinkster_kernels::flash_attn_bf16_checked(
+                    d_qkv as *const c_void,
+                    (n_lat) * (3 * w),
+                    3 * w,
+                    (d_qkv + w * 2) as *const c_void,
+                    (n_lat) * (3 * w),
+                    3 * w,
+                    (d_qkv + 2 * w * 2) as *const c_void,
+                    (n_lat) * (3 * w),
+                    3 * w,
+                    d_attn as *mut c_void,
+                    b,
+                    n_lat,
+                    n_lat,
+                    nh,
+                    nh,
+                    hd,
+                    false,
+                    stream,
+                )?;
             }
-            unsafe { run_lin_bf16(&self.backend, &rb.c_proj, w_base, d_attn as *const c_void, d_norm as *mut c_void, b * n_lat, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &rb.c_proj,
+                    w_base,
+                    d_attn as *const c_void,
+                    d_norm as *mut c_void,
+                    b * n_lat,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_add_inplace_bf16(
                     d_lat as *mut c_void,
@@ -3326,7 +4511,17 @@ impl Hunyuan3DShapeVaeDecoder {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &rb.c_fc, w_base, d_norm as *const c_void, d_ff as *mut c_void, b * n_lat, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &rb.c_fc,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_ff as *mut c_void,
+                    b * n_lat,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_gelu_exact_bf16(
                     d_ff as *const c_void,
@@ -3335,7 +4530,17 @@ impl Hunyuan3DShapeVaeDecoder {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &rb.c_mlp_proj, w_base, d_ff as *const c_void, d_norm as *mut c_void, b * n_lat, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &rb.c_mlp_proj,
+                    w_base,
+                    d_ff as *const c_void,
+                    d_norm as *mut c_void,
+                    b * n_lat,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_add_inplace_bf16(
                     d_lat as *mut c_void,
@@ -3359,7 +4564,17 @@ impl Hunyuan3DShapeVaeDecoder {
                 stream,
             );
         }
-        unsafe { run_lin_bf16(&self.backend, &self.ca_kv, w_base, d_norm as *const c_void, d_kv as *mut c_void, b * n_lat, &lscratch) }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &self.ca_kv,
+                w_base,
+                d_norm as *const c_void,
+                d_kv as *mut c_void,
+                b * n_lat,
+                &lscratch,
+            )
+        }?;
         unsafe {
             for r in 0..(b * n_lat) {
                 let row = d_kv + r * 2 * w * 2;
@@ -3407,7 +4622,12 @@ impl Hunyuan3DShapeVaeDecoder {
                 }
             }
             for bi in 0..b {
-                unsafe { self.backend.h2d_copy_sync((d_q + bi * cq * w * 2) as *mut c_void, bytemuck::cast_slice(&q_emb_single)) }?;
+                unsafe {
+                    self.backend.h2d_copy_sync(
+                        (d_q + bi * cq * w * 2) as *mut c_void,
+                        bytemuck::cast_slice(&q_emb_single),
+                    )
+                }?;
             }
 
             unsafe {
@@ -3422,7 +4642,17 @@ impl Hunyuan3DShapeVaeDecoder {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &self.ca_q, w_base, d_norm as *const c_void, d_attn as *mut c_void, b * cq, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &self.ca_q,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_attn as *mut c_void,
+                    b * cq,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_layer_norm_bf16(
                     d_attn as *const c_void,
@@ -3434,9 +4664,38 @@ impl Hunyuan3DShapeVaeDecoder {
                     1e-6,
                     stream,
                 );
-                dinkster_kernels::flash_attn_bf16_checked(d_attn as *const c_void, (cq) * (w), w, d_kv as *const c_void, (n_lat) * ((2 * w)), 2 * w, (d_kv + w * 2) as *const c_void, (n_lat) * ((2 * w)), 2 * w, d_norm as *mut c_void, b, cq, n_lat, nh, nh, hd, false, stream)?;
+                dinkster_kernels::flash_attn_bf16_checked(
+                    d_attn as *const c_void,
+                    (cq) * (w),
+                    w,
+                    d_kv as *const c_void,
+                    (n_lat) * (2 * w),
+                    2 * w,
+                    (d_kv + w * 2) as *const c_void,
+                    (n_lat) * (2 * w),
+                    2 * w,
+                    d_norm as *mut c_void,
+                    b,
+                    cq,
+                    n_lat,
+                    nh,
+                    nh,
+                    hd,
+                    false,
+                    stream,
+                )?;
             }
-            unsafe { run_lin_bf16(&self.backend, &self.ca_proj, w_base, d_norm as *const c_void, d_attn as *mut c_void, b * cq, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &self.ca_proj,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_attn as *mut c_void,
+                    b * cq,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_add_inplace_bf16(
                     d_q as *mut c_void,
@@ -3455,7 +4714,17 @@ impl Hunyuan3DShapeVaeDecoder {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &self.ca_fc, w_base, d_norm as *const c_void, d_ff as *mut c_void, b * cq, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &self.ca_fc,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_ff as *mut c_void,
+                    b * cq,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_gelu_exact_bf16(
                     d_ff as *const c_void,
@@ -3464,7 +4733,17 @@ impl Hunyuan3DShapeVaeDecoder {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &self.ca_mlp_proj, w_base, d_ff as *const c_void, d_attn as *mut c_void, b * cq, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &self.ca_mlp_proj,
+                    w_base,
+                    d_ff as *const c_void,
+                    d_attn as *mut c_void,
+                    b * cq,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_add_inplace_bf16(
                     d_q as *mut c_void,
@@ -3483,14 +4762,28 @@ impl Hunyuan3DShapeVaeDecoder {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &self.output_proj, w_base, d_norm as *const c_void, d_out as *mut c_void, b * cq, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &self.output_proj,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_out as *mut c_void,
+                    b * cq,
+                    &lscratch,
+                )
+            }?;
             let mut chunk_bf16 = vec![bf16::from_f32(0.0); b * cq];
-            unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut chunk_bf16), (d_out) as *const c_void) }?;
+            unsafe {
+                self.backend.d2h_copy_sync(
+                    bytemuck::cast_slice_mut(&mut chunk_bf16),
+                    (d_out) as *const c_void,
+                )
+            }?;
             self.backend.sync_compute()?;
             for bi in 0..b {
                 for qi in 0..cq {
-                    all_logits[bi * queries.len() + start + qi] =
-                        chunk_bf16[bi * cq + qi].to_f32();
+                    all_logits[bi * queries.len() + start + qi] = chunk_bf16[bi * cq + qi].to_f32();
                 }
             }
             start = end;
@@ -3585,7 +4878,12 @@ pub struct TripoSplatEngine {
     scratch_cap: usize,
 }
 
-fn pcd_abs_pos_embed(points_xyz: &[[f32; 3]], channels: usize, max_res: usize, pow2_sched: bool) -> Vec<f32> {
+fn pcd_abs_pos_embed(
+    points_xyz: &[[f32; 3]],
+    channels: usize,
+    max_res: usize,
+    pow2_sched: bool,
+) -> Vec<f32> {
     let freq_dim = channels / 3 / 2;
     let freqs: Vec<f32> = if pow2_sched {
         let mut f = Vec::with_capacity(freq_dim);
@@ -3660,7 +4958,11 @@ impl TripoSplatEngine {
             || st.contains("noise_repo_layers.0.final_map.weight")
     }
 
-    fn load_repo_layer(st: &SafetensorsFile, pfx: &str, blob: &mut BlobBuilder) -> Result<TripoRepoLayer> {
+    fn load_repo_layer(
+        st: &SafetensorsFile,
+        pfx: &str,
+        blob: &mut BlobBuilder,
+    ) -> Result<TripoRepoLayer> {
         let nw: Vec<bf16> = st
             .read_f32_vec(&format!("{pfx}.norm.weight"))?
             .into_iter()
@@ -3752,9 +5054,7 @@ impl TripoSplatEngine {
         let (model_channels, in_channels) = (in_sh[0], in_sh[1]);
         let cond_channels = st.meta(&format!("{pfx}cond_embedder.weight"))?.shape[1];
         let cam_channels = st.meta(&format!("{pfx}cam_out_layer.weight"))?.shape[0];
-        let qg_sh = &st
-            .meta(&format!("{pfx}blocks.0.attn.q_norm.gamma"))?
-            .shape;
+        let qg_sh = &st.meta(&format!("{pfx}blocks.0.attn.q_norm.gamma"))?.shape;
         let (num_heads, head_dim) = (qg_sh[0], qg_sh[1]);
         let q_token_length = 8192usize;
 
@@ -3776,15 +5076,45 @@ impl TripoSplatEngine {
         let ones_bf16 = vec![bf16::from_f32(1.0); head_dim];
         let ones_head_off = blob.push_pod(&ones_bf16);
 
-        let input_layer = pack_linear(st, &format!("{pfx}input_layer"), DType::BF16, None, &mut blob)?;
-        let cond_embedder = pack_linear(st, &format!("{pfx}cond_embedder"), DType::BF16, None, &mut blob)?;
+        let input_layer = pack_linear(
+            st,
+            &format!("{pfx}input_layer"),
+            DType::BF16,
+            None,
+            &mut blob,
+        )?;
+        let cond_embedder = pack_linear(
+            st,
+            &format!("{pfx}cond_embedder"),
+            DType::BF16,
+            None,
+            &mut blob,
+        )?;
         let cond_embedder2 = if st.contains(&format!("{pfx}cond_embedder2.weight")) {
-            Some(pack_linear(st, &format!("{pfx}cond_embedder2"), DType::BF16, None, &mut blob)?)
+            Some(pack_linear(
+                st,
+                &format!("{pfx}cond_embedder2"),
+                DType::BF16,
+                None,
+                &mut blob,
+            )?)
         } else {
             None
         };
-        let cam_mlp0 = pack_linear(st, &format!("{pfx}cam_refiner.mlp.0"), DType::BF16, None, &mut blob)?;
-        let cam_mlp2 = pack_linear(st, &format!("{pfx}cam_refiner.mlp.2"), DType::BF16, None, &mut blob)?;
+        let cam_mlp0 = pack_linear(
+            st,
+            &format!("{pfx}cam_refiner.mlp.0"),
+            DType::BF16,
+            None,
+            &mut blob,
+        )?;
+        let cam_mlp2 = pack_linear(
+            st,
+            &format!("{pfx}cam_refiner.mlp.2"),
+            DType::BF16,
+            None,
+            &mut blob,
+        )?;
 
         let mut noise_repos = Vec::new();
         let mut noise_refiners = Vec::new();
@@ -3838,7 +5168,13 @@ impl TripoSplatEngine {
             i += 1;
         }
         let out_layer = pack_linear(st, &format!("{pfx}out_layer"), DType::BF16, None, &mut blob)?;
-        let cam_out_layer = pack_linear(st, &format!("{pfx}cam_out_layer"), DType::BF16, None, &mut blob)?;
+        let cam_out_layer = pack_linear(
+            st,
+            &format!("{pfx}cam_out_layer"),
+            DType::BF16,
+            None,
+            &mut blob,
+        )?;
 
         let host_bytes = blob.finish_vec();
         let (vmm, host_mirror, blob_bytes) = upload_blob_with_mirror(&backend, &host_bytes)?;
@@ -3888,7 +5224,11 @@ impl TripoSplatEngine {
 
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.weights_vmm.mapped_bytes()
-            + self.scratch_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self
+                .scratch_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3932,11 +5272,53 @@ impl TripoSplatEngine {
                 stream,
             );
         }
-        unsafe { run_lin_bf16(backend, &repo.gate_map, w_base, d_norm as *const c_void, d_repo_h as *mut c_void, b * seq, lscratch) }?;
-        unsafe { run_lin_bf16(backend, &repo.content_map, w_base, d_norm as *const c_void, (d_repo_h + b * seq * repo_hid * 2) as *mut c_void, b * seq, lscratch) }?;
         unsafe {
-            dinkster_kernels::dk_copy_2d_strided_bf16(d_repo_h as *const c_void, 0, repo_hid as i64, d_mlp as *mut c_void, 0, (2 * repo_hid) as i64, 1, ((b * seq)) as i32, (repo_hid) as i32, stream);
-            dinkster_kernels::dk_copy_2d_strided_bf16((d_repo_h + b * seq * repo_hid * 2) as *const c_void, 0, repo_hid as i64, (d_mlp + repo_hid * 2) as *mut c_void, 0, (2 * repo_hid) as i64, 1, ((b * seq)) as i32, (repo_hid) as i32, stream);
+            run_lin_bf16(
+                backend,
+                &repo.gate_map,
+                w_base,
+                d_norm as *const c_void,
+                d_repo_h as *mut c_void,
+                b * seq,
+                lscratch,
+            )
+        }?;
+        unsafe {
+            run_lin_bf16(
+                backend,
+                &repo.content_map,
+                w_base,
+                d_norm as *const c_void,
+                (d_repo_h + b * seq * repo_hid * 2) as *mut c_void,
+                b * seq,
+                lscratch,
+            )
+        }?;
+        unsafe {
+            dinkster_kernels::dk_copy_2d_strided_bf16(
+                d_repo_h as *const c_void,
+                0,
+                repo_hid as i64,
+                d_mlp as *mut c_void,
+                0,
+                (2 * repo_hid) as i64,
+                1,
+                (b * seq) as i32,
+                (repo_hid) as i32,
+                stream,
+            );
+            dinkster_kernels::dk_copy_2d_strided_bf16(
+                (d_repo_h + b * seq * repo_hid * 2) as *const c_void,
+                0,
+                repo_hid as i64,
+                (d_mlp + repo_hid * 2) as *mut c_void,
+                0,
+                (2 * repo_hid) as i64,
+                1,
+                (b * seq) as i32,
+                (repo_hid) as i32,
+                stream,
+            );
             dinkster_kernels::dk_swiglu_bf16(
                 d_mlp as *const c_void,
                 d_repo_h as *mut c_void,
@@ -3945,9 +5327,24 @@ impl TripoSplatEngine {
                 stream,
             );
         }
-        unsafe { run_lin_bf16(backend, &repo.final_map, w_base, d_repo_h as *const c_void, d_repo_out as *mut c_void, b * seq, lscratch) }?;
+        unsafe {
+            run_lin_bf16(
+                backend,
+                &repo.final_map,
+                w_base,
+                d_repo_h as *const c_void,
+                d_repo_out as *mut c_void,
+                b * seq,
+                lscratch,
+            )
+        }?;
         let mut delta_pos = vec![bf16::from_f32(0.0); b * seq * nh * 3];
-        unsafe { backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut delta_pos), (d_repo_out) as *const c_void) }?;
+        unsafe {
+            backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut delta_pos),
+                (d_repo_out) as *const c_void,
+            )
+        }?;
 
         // 2. Norm1 + QKV projection:
         let mut mod_pack = Vec::with_capacity(8 * d);
@@ -3968,7 +5365,26 @@ impl TripoSplatEngine {
 
         if blk.modulated {
             unsafe {
-                dk_layernorm_adaln_bf16(d_x as *const c_void, std::ptr::null(), std::ptr::null(), d_mod as *const c_void, 0, 0, (d_mod + d * 2) as *const c_void, 0, 0, std::ptr::null(), std::ptr::null(), 1, d_norm as *mut c_void, b as i32, seq as i32, d as i32, 1e-6, stream);
+                dk_layernorm_adaln_bf16(
+                    d_x as *const c_void,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    d_mod as *const c_void,
+                    0,
+                    0,
+                    (d_mod + d * 2) as *const c_void,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    d_norm as *mut c_void,
+                    b as i32,
+                    seq as i32,
+                    d as i32,
+                    1e-6,
+                    stream,
+                );
             }
         } else {
             unsafe {
@@ -3984,13 +5400,28 @@ impl TripoSplatEngine {
                 );
             }
         }
-        unsafe { run_lin_bf16(backend, &blk.qkv, w_base, d_norm as *const c_void, d_qkv as *mut c_void, b * seq, lscratch) }?;
+        unsafe {
+            run_lin_bf16(
+                backend,
+                &blk.qkv,
+                w_base,
+                d_norm as *const c_void,
+                d_qkv as *mut c_void,
+                b * seq,
+                lscratch,
+            )
+        }?;
 
         // In TripoSplat `RopeMultiHeadAttention.forward` (`triposplat/model.py:150-154`), per-head dynamic `apply_rope(q, k, rope_emb)`
         // runs FIRST, and `MultiHeadRMSNorm` runs AFTER RoPE! And since `rope_emb` is `(B, L, heads, hd/2, 2, 2)` (per-head!),
         // apply dynamic 2x2 rotation to Q and K, then GPU `MultiHeadRMSNorm` + `flash_attn_bf16_pag_aware`!
         let mut host_qkv = vec![bf16::from_f32(0.0); b * seq * 3 * d];
-        unsafe { backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut host_qkv), (d_qkv) as *const c_void) }?;
+        unsafe {
+            backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut host_qkv),
+                (d_qkv) as *const c_void,
+            )
+        }?;
         backend.sync_compute()?;
 
         let mut host_q = vec![bf16::from_f32(0.0); b * seq * d];
@@ -4052,15 +5483,96 @@ impl TripoSplatEngine {
                 0,
                 stream,
             );
-            exec_scale_shift_inplace_bf16(d_q as *mut c_void, (d_mod + 6 * d * 2) as *const c_void, d_mlp as *const c_void, d_norm as *mut c_void, b * seq, d, stream);
-            exec_scale_shift_inplace_bf16(d_k as *mut c_void, (d_mod + 7 * d * 2) as *const c_void, d_mlp as *const c_void, d_norm as *mut c_void, b * seq, d, stream);
-            { let _abg = dinkster_nn::AttentionBlockGuard::new(block_idx); flash_attn_bf16_pag_aware(d_q as *const c_void, (seq) * (d), d, d_k as *const c_void, (seq) * (d), d, (d_qkv + 2 * d * 2) as *const c_void, (seq) * ((3 * d)), 3 * d, d_norm as *mut c_void, b, seq, seq, nh, nh, hd, false, stream) }?;
+            exec_scale_shift_inplace_bf16(
+                d_q as *mut c_void,
+                (d_mod + 6 * d * 2) as *const c_void,
+                d_mlp as *const c_void,
+                d_norm as *mut c_void,
+                b * seq,
+                d,
+                stream,
+            );
+            exec_scale_shift_inplace_bf16(
+                d_k as *mut c_void,
+                (d_mod + 7 * d * 2) as *const c_void,
+                d_mlp as *const c_void,
+                d_norm as *mut c_void,
+                b * seq,
+                d,
+                stream,
+            );
+            {
+                let _abg = dinkster_nn::AttentionBlockGuard::new(block_idx);
+                flash_attn_bf16_pag_aware(
+                    d_q as *const c_void,
+                    (seq) * (d),
+                    d,
+                    d_k as *const c_void,
+                    (seq) * (d),
+                    d,
+                    (d_qkv + 2 * d * 2) as *const c_void,
+                    (seq) * (3 * d),
+                    3 * d,
+                    d_norm as *mut c_void,
+                    b,
+                    seq,
+                    seq,
+                    nh,
+                    nh,
+                    hd,
+                    false,
+                    stream,
+                )
+            }?;
         }
-        unsafe { run_lin_bf16(backend, &blk.out, w_base, d_norm as *const c_void, d_q as *mut c_void, b * seq, lscratch) }?;
+        unsafe {
+            run_lin_bf16(
+                backend,
+                &blk.out,
+                w_base,
+                d_norm as *const c_void,
+                d_q as *mut c_void,
+                b * seq,
+                lscratch,
+            )
+        }?;
         if blk.modulated {
             unsafe {
-                dk_gated_residual_adaln_bf16(d_x as *mut c_void, d_q as *const c_void, ((seq) * (d)) as i64, (d) as i64, (d_mod + 2 * d * 2) as *const c_void, 0, 0, std::ptr::null(), 1, b as i32, seq as i32, d as i32, stream);
-                dk_layernorm_adaln_bf16(d_x as *const c_void, std::ptr::null(), std::ptr::null(), (d_mod + 3 * d * 2) as *const c_void, 0, 0, (d_mod + 4 * d * 2) as *const c_void, 0, 0, std::ptr::null(), std::ptr::null(), 1, d_norm as *mut c_void, b as i32, seq as i32, d as i32, 1e-6, stream);
+                dk_gated_residual_adaln_bf16(
+                    d_x as *mut c_void,
+                    d_q as *const c_void,
+                    ((seq) * (d)) as i64,
+                    (d) as i64,
+                    (d_mod + 2 * d * 2) as *const c_void,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    1,
+                    b as i32,
+                    seq as i32,
+                    d as i32,
+                    stream,
+                );
+                dk_layernorm_adaln_bf16(
+                    d_x as *const c_void,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    (d_mod + 3 * d * 2) as *const c_void,
+                    0,
+                    0,
+                    (d_mod + 4 * d * 2) as *const c_void,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    d_norm as *mut c_void,
+                    b as i32,
+                    seq as i32,
+                    d as i32,
+                    1e-6,
+                    stream,
+                );
             }
         } else {
             unsafe {
@@ -4083,7 +5595,17 @@ impl TripoSplatEngine {
             }
         }
         let mlp_h = blk.mlp_0.out_features;
-        unsafe { run_lin_bf16(backend, &blk.mlp_0, w_base, d_norm as *const c_void, d_mlp as *mut c_void, b * seq, lscratch) }?;
+        unsafe {
+            run_lin_bf16(
+                backend,
+                &blk.mlp_0,
+                w_base,
+                d_norm as *const c_void,
+                d_mlp as *mut c_void,
+                b * seq,
+                lscratch,
+            )
+        }?;
         unsafe {
             dk_gelu_tanh_bf16(
                 d_mlp as *const c_void,
@@ -4092,10 +5614,34 @@ impl TripoSplatEngine {
                 stream,
             );
         }
-        unsafe { run_lin_bf16(backend, &blk.mlp_2, w_base, d_mlp as *const c_void, d_q as *mut c_void, b * seq, lscratch) }?;
+        unsafe {
+            run_lin_bf16(
+                backend,
+                &blk.mlp_2,
+                w_base,
+                d_mlp as *const c_void,
+                d_q as *mut c_void,
+                b * seq,
+                lscratch,
+            )
+        }?;
         if blk.modulated {
             unsafe {
-                dk_gated_residual_adaln_bf16(d_x as *mut c_void, d_q as *const c_void, ((seq) * (d)) as i64, (d) as i64, (d_mod + 5 * d * 2) as *const c_void, 0, 0, std::ptr::null(), 1, b as i32, seq as i32, d as i32, stream);
+                dk_gated_residual_adaln_bf16(
+                    d_x as *mut c_void,
+                    d_q as *const c_void,
+                    ((seq) * (d)) as i64,
+                    (d) as i64,
+                    (d_mod + 5 * d * 2) as *const c_void,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    1,
+                    b as i32,
+                    seq as i32,
+                    d as i32,
+                    stream,
+                );
             }
         } else {
             unsafe {
@@ -4257,13 +5803,34 @@ impl TripoSplatEngine {
             act_buf: (d_lin_sc + (12 << 20)) as *mut c_void,
         };
 
-        unsafe { self.backend.h2d_copy_sync((d_zin) as *mut c_void, bytemuck::cast_slice(&z_bnc)) }?;
-        unsafe { self.backend.h2d_copy_sync((d_cin) as *mut c_void, bytemuck::cast_slice(&cond_bf16)) }?;
-        unsafe { run_lin_bf16(&self.backend, &self.input_layer, w_base, d_zin as *const c_void, d_hx as *mut c_void, b * n_tok, &lscratch) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_zin) as *mut c_void, bytemuck::cast_slice(&z_bnc))
+        }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_cin) as *mut c_void, bytemuck::cast_slice(&cond_bf16))
+        }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &self.input_layer,
+                w_base,
+                d_zin as *const c_void,
+                d_hx as *mut c_void,
+                b * n_tok,
+                &lscratch,
+            )
+        }?;
         // Add precomputed `pos_emb` (`[1, q_token_length, D]`):
         let pe_len = n_tok.min(self.q_token_length) * d;
         for bi in 0..b {
-            unsafe { self.backend.h2d_copy_sync((d_norm) as *mut c_void, bytemuck::cast_slice(&self.pos_emb_bf16[..pe_len])) }?;
+            unsafe {
+                self.backend.h2d_copy_sync(
+                    (d_norm) as *mut c_void,
+                    bytemuck::cast_slice(&self.pos_emb_bf16[..pe_len]),
+                )
+            }?;
             unsafe {
                 dk_add_inplace_bf16(
                     (d_hx + bi * n_tok * d * 2) as *mut c_void,
@@ -4274,7 +5841,17 @@ impl TripoSplatEngine {
             }
         }
 
-        unsafe { run_lin_bf16(&self.backend, &self.cond_embedder, w_base, d_cin as *const c_void, d_hcond as *mut c_void, b * s_c, &lscratch) }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &self.cond_embedder,
+                w_base,
+                d_cin as *const c_void,
+                d_hcond as *mut c_void,
+                b * s_c,
+                &lscratch,
+            )
+        }?;
         if let (Some(ce2), Some((ref_f32, ref_tokens))) = (&self.cond_embedder2, flux2_ref_f32) {
             // Front-zero-padded `[B, s_c, 128]` -> `cond_embedder2`:
             let pad_front = s_c.saturating_sub(ref_tokens);
@@ -4291,8 +5868,21 @@ impl TripoSplatEngine {
                     }
                 }
             }
-            unsafe { self.backend.h2d_copy_sync((d_norm) as *mut c_void, bytemuck::cast_slice(&feat2)) }?;
-            unsafe { run_lin_bf16(&self.backend, ce2, w_base, d_norm as *const c_void, d_q as *mut c_void, b * s_c, &lscratch) }?;
+            unsafe {
+                self.backend
+                    .h2d_copy_sync((d_norm) as *mut c_void, bytemuck::cast_slice(&feat2))
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    ce2,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_q as *mut c_void,
+                    b * s_c,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_add_inplace_bf16(
                     d_hcond as *mut c_void,
@@ -4358,8 +5948,21 @@ impl TripoSplatEngine {
         }
 
         // Camera refiner `[B, 1, 5] -> [B, 1, D]`:
-        unsafe { self.backend.h2d_copy_sync((d_zin) as *mut c_void, bytemuck::cast_slice(&cam_bf16)) }?;
-        unsafe { run_lin_bf16(&self.backend, &self.cam_mlp0, w_base, d_zin as *const c_void, d_norm as *mut c_void, b, &lscratch) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_zin) as *mut c_void, bytemuck::cast_slice(&cam_bf16))
+        }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &self.cam_mlp0,
+                w_base,
+                d_zin as *const c_void,
+                d_norm as *mut c_void,
+                b,
+                &lscratch,
+            )
+        }?;
         unsafe {
             dk_gelu_tanh_bf16(
                 d_norm as *const c_void,
@@ -4368,7 +5971,17 @@ impl TripoSplatEngine {
                 stream,
             );
         }
-        unsafe { run_lin_bf16(&self.backend, &self.cam_mlp2, w_base, d_norm as *const c_void, d_q as *mut c_void, b, &lscratch) }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &self.cam_mlp2,
+                w_base,
+                d_norm as *const c_void,
+                d_q as *mut c_void,
+                b,
+                &lscratch,
+            )
+        }?;
 
         // Concatenate `[h_x (n_tok), h_cond (s_c), h_cam (1)]` per batch item into `d_joint`:
         for bi in 0..b {
@@ -4443,17 +6056,88 @@ impl TripoSplatEngine {
         let fin_mod: Vec<bf16> = (0..2 * d)
             .map(|i| bf16::from_f32(self.final_shift_table[i] + t_emb[i % d]))
             .collect();
-        unsafe { self.backend.h2d_copy_sync((d_mod) as *mut c_void, bytemuck::cast_slice(&fin_mod)) }?;
         unsafe {
-            dk_layernorm_adaln_bf16(d_hx as *const c_void, std::ptr::null(), std::ptr::null(), d_mod as *const c_void, 0, 0, (d_mod + d * 2) as *const c_void, 0, 0, std::ptr::null(), std::ptr::null(), 1, d_norm as *mut c_void, b as i32, n_tok as i32, d as i32, 1e-5, stream);
-            dk_layernorm_adaln_bf16(d_hcond as *const c_void, std::ptr::null(), std::ptr::null(), d_mod as *const c_void, 0, 0, (d_mod + d * 2) as *const c_void, 0, 0, std::ptr::null(), std::ptr::null(), 1, d_q as *mut c_void, b as i32, 1, d as i32, 1e-5, stream);
+            self.backend
+                .h2d_copy_sync((d_mod) as *mut c_void, bytemuck::cast_slice(&fin_mod))
+        }?;
+        unsafe {
+            dk_layernorm_adaln_bf16(
+                d_hx as *const c_void,
+                std::ptr::null(),
+                std::ptr::null(),
+                d_mod as *const c_void,
+                0,
+                0,
+                (d_mod + d * 2) as *const c_void,
+                0,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                d_norm as *mut c_void,
+                b as i32,
+                n_tok as i32,
+                d as i32,
+                1e-5,
+                stream,
+            );
+            dk_layernorm_adaln_bf16(
+                d_hcond as *const c_void,
+                std::ptr::null(),
+                std::ptr::null(),
+                d_mod as *const c_void,
+                0,
+                0,
+                (d_mod + d * 2) as *const c_void,
+                0,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                d_q as *mut c_void,
+                b as i32,
+                1,
+                d as i32,
+                1e-5,
+                stream,
+            );
         }
-        unsafe { run_lin_bf16(&self.backend, &self.out_layer, w_base, d_norm as *const c_void, d_zin as *mut c_void, b * n_tok, &lscratch) }?;
-        unsafe { run_lin_bf16(&self.backend, &self.cam_out_layer, w_base, d_q as *const c_void, d_repo_out as *mut c_void, b, &lscratch) }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &self.out_layer,
+                w_base,
+                d_norm as *const c_void,
+                d_zin as *mut c_void,
+                b * n_tok,
+                &lscratch,
+            )
+        }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &self.cam_out_layer,
+                w_base,
+                d_q as *const c_void,
+                d_repo_out as *mut c_void,
+                b,
+                &lscratch,
+            )
+        }?;
         let mut out_z_bnc = vec![bf16::from_f32(0.0); b * n_tok * ic];
         let mut out_cam = vec![bf16::from_f32(0.0); b * cc];
-        unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut out_z_bnc), (d_zin) as *const c_void) }?;
-        unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut out_cam), (d_repo_out) as *const c_void) }?;
+        unsafe {
+            self.backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut out_z_bnc),
+                (d_zin) as *const c_void,
+            )
+        }?;
+        unsafe {
+            self.backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut out_cam),
+                (d_repo_out) as *const c_void,
+            )
+        }?;
         self.backend.sync_compute()?;
 
         let mut out_z_b16_n = vec![0.0f32; b * ic * n_tok];
@@ -4584,11 +6268,29 @@ impl TripoSplatGaussianDecoder {
         while st.contains(&format!("octree.blocks.{bi}.cross_attn.to_q.weight")) {
             let bp = format!("octree.blocks.{bi}");
             oct_blocks.push(TripoOctreeBlock {
-                cross_q: pack_linear(st, &format!("{bp}.cross_attn.to_q"), DType::BF16, None, &mut blob)?,
-                cross_kv: pack_linear(st, &format!("{bp}.cross_attn.to_kv"), DType::BF16, None, &mut blob)?,
+                cross_q: pack_linear(
+                    st,
+                    &format!("{bp}.cross_attn.to_q"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
+                cross_kv: pack_linear(
+                    st,
+                    &format!("{bp}.cross_attn.to_kv"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
                 q_gamma: st.read_f32_vec(&format!("{bp}.cross_attn.q_rms_norm.gamma"))?,
                 k_gamma: st.read_f32_vec(&format!("{bp}.cross_attn.k_rms_norm.gamma"))?,
-                cross_out: pack_linear(st, &format!("{bp}.cross_attn.to_out"), DType::BF16, None, &mut blob)?,
+                cross_out: pack_linear(
+                    st,
+                    &format!("{bp}.cross_attn.to_out"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
                 mlp_0: pack_linear(st, &format!("{bp}.mlp.mlp.0"), DType::BF16, None, &mut blob)?,
                 mlp_2: pack_linear(st, &format!("{bp}.mlp.mlp.2"), DType::BF16, None, &mut blob)?,
             });
@@ -4616,15 +6318,45 @@ impl TripoSplatGaussianDecoder {
             gs_blocks.push(TripoGsBlock {
                 norm2_w: blob.push_pod(&n2w),
                 norm2_b: blob.push_pod(&n2b),
-                self_qkv: pack_linear(st, &format!("{bp}.self_attn.to_qkv"), DType::BF16, None, &mut blob)?,
+                self_qkv: pack_linear(
+                    st,
+                    &format!("{bp}.self_attn.to_qkv"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
                 self_q_gamma: st.read_f32_vec(&format!("{bp}.self_attn.q_rms_norm.gamma"))?,
                 self_k_gamma: st.read_f32_vec(&format!("{bp}.self_attn.k_rms_norm.gamma"))?,
-                self_out: pack_linear(st, &format!("{bp}.self_attn.to_out"), DType::BF16, None, &mut blob)?,
-                cross_q: pack_linear(st, &format!("{bp}.cross_attn.to_q"), DType::BF16, None, &mut blob)?,
-                cross_kv: pack_linear(st, &format!("{bp}.cross_attn.to_kv"), DType::BF16, None, &mut blob)?,
+                self_out: pack_linear(
+                    st,
+                    &format!("{bp}.self_attn.to_out"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
+                cross_q: pack_linear(
+                    st,
+                    &format!("{bp}.cross_attn.to_q"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
+                cross_kv: pack_linear(
+                    st,
+                    &format!("{bp}.cross_attn.to_kv"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
                 cross_q_gamma: st.read_f32_vec(&format!("{bp}.cross_attn.q_rms_norm.gamma"))?,
                 cross_k_gamma: st.read_f32_vec(&format!("{bp}.cross_attn.k_rms_norm.gamma"))?,
-                cross_out: pack_linear(st, &format!("{bp}.cross_attn.to_out"), DType::BF16, None, &mut blob)?,
+                cross_out: pack_linear(
+                    st,
+                    &format!("{bp}.cross_attn.to_out"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
                 mlp_0: pack_linear(st, &format!("{bp}.mlp.mlp.0"), DType::BF16, None, &mut blob)?,
                 mlp_2: pack_linear(st, &format!("{bp}.mlp.mlp.2"), DType::BF16, None, &mut blob)?,
             });
@@ -4737,7 +6469,10 @@ impl TripoSplatGaussianDecoder {
         let mod_bytes = align(8 * d * 2);
         let out_bytes = align(max_pts * 480 * 2);
         let lin_sc_bytes = align(max_s * 4 * d * 2 + (8 << 20));
-        let sc_vmm = VmmAllocation::alloc(&self.backend, cond_bytes + 4 * x_bytes + qkv_bytes + mlp_bytes + mod_bytes + out_bytes + lin_sc_bytes)?;
+        let sc_vmm = VmmAllocation::alloc(
+            &self.backend,
+            cond_bytes + 4 * x_bytes + qkv_bytes + mlp_bytes + mod_bytes + out_bytes + lin_sc_bytes,
+        )?;
         let mut cur = sc_vmm.as_ptr() as usize;
         let mut take = |sz: usize| -> usize {
             let p = cur;
@@ -4761,7 +6496,10 @@ impl TripoSplatGaussianDecoder {
             c_i32: (d_lin_sc + (6 << 20)) as *mut i32,
             act_buf: (d_lin_sc + (12 << 20)) as *mut c_void,
         };
-        unsafe { self.backend.h2d_copy_sync((d_cond) as *mut c_void, bytemuck::cast_slice(&cond_bf16)) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_cond) as *mut c_void, bytemuck::cast_slice(&cond_bf16))
+        }?;
         let ones_ptr = unsafe { w_base.add(self.ones_head_off) as *const c_void };
         let zeros_d = vec![bf16::from_f32(0.0); d];
 
@@ -4785,7 +6523,13 @@ impl TripoSplatGaussianDecoder {
             let l_pts = prev_coords.len();
             let parent_norm: Vec<[f32; 3]> = prev_coords
                 .iter()
-                .map(|&[x, y, z]| [(x as f32 + 0.5) / res_p, (y as f32 + 0.5) / res_p, (z as f32 + 0.5) / res_p])
+                .map(|&[x, y, z]| {
+                    [
+                        (x as f32 + 0.5) / res_p,
+                        (y as f32 + 0.5) / res_p,
+                        (z as f32 + 0.5) / res_p,
+                    ]
+                })
                 .collect();
             let pos_emb = pcd_abs_pos_embed(&parent_norm, d, 10, false);
             let mut h_in = vec![bf16::from_f32(0.0); l_pts * d];
@@ -4800,8 +6544,21 @@ impl TripoSplatGaussianDecoder {
                     h_in[pi * d + o] = bf16::from_f32(s);
                 }
             }
-            unsafe { self.backend.h2d_copy_sync((d_norm) as *mut c_void, bytemuck::cast_slice(&h_in)) }?;
-            unsafe { run_lin_bf16(&self.backend, &self.oct_input_layer, w_base, d_norm as *const c_void, d_x as *mut c_void, l_pts, &lscratch) }?;
+            unsafe {
+                self.backend
+                    .h2d_copy_sync((d_norm) as *mut c_void, bytemuck::cast_slice(&h_in))
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &self.oct_input_layer,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_x as *mut c_void,
+                    l_pts,
+                    &lscratch,
+                )
+            }?;
 
             // LevelEmbedder (`max_period = 1024`, `* 2 * pi`):
             let mut lf = vec![0.0f32; 256];
@@ -4847,13 +6604,58 @@ impl TripoSplatGaussianDecoder {
                 for &g in &blk.k_gamma {
                     mpack.push(bf16::from_f32(g - 1.0));
                 }
-                unsafe { self.backend.h2d_copy_sync((d_mod) as *mut c_void, bytemuck::cast_slice(&mpack)) }?;
-                unsafe { self.backend.h2d_copy_sync((d_mlp) as *mut c_void, bytemuck::cast_slice(&zeros_d)) }?;
                 unsafe {
-                    dk_layernorm_adaln_bf16(d_x as *const c_void, std::ptr::null(), std::ptr::null(), d_mod as *const c_void, 0, 0, (d_mod + d * 2) as *const c_void, 0, 0, std::ptr::null(), std::ptr::null(), 1, d_norm as *mut c_void, 1, l_pts as i32, d as i32, 1e-6, stream);
+                    self.backend
+                        .h2d_copy_sync((d_mod) as *mut c_void, bytemuck::cast_slice(&mpack))
+                }?;
+                unsafe {
+                    self.backend
+                        .h2d_copy_sync((d_mlp) as *mut c_void, bytemuck::cast_slice(&zeros_d))
+                }?;
+                unsafe {
+                    dk_layernorm_adaln_bf16(
+                        d_x as *const c_void,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        d_mod as *const c_void,
+                        0,
+                        0,
+                        (d_mod + d * 2) as *const c_void,
+                        0,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        1,
+                        d_norm as *mut c_void,
+                        1,
+                        l_pts as i32,
+                        d as i32,
+                        1e-6,
+                        stream,
+                    );
                 }
-                unsafe { run_lin_bf16(&self.backend, &blk.cross_q, w_base, d_norm as *const c_void, d_q as *mut c_void, l_pts, &lscratch) }?;
-                unsafe { run_lin_bf16(&self.backend, &blk.cross_kv, w_base, d_cond as *const c_void, d_qkv as *mut c_void, n_cond, &lscratch) }?;
+                unsafe {
+                    run_lin_bf16(
+                        &self.backend,
+                        &blk.cross_q,
+                        w_base,
+                        d_norm as *const c_void,
+                        d_q as *mut c_void,
+                        l_pts,
+                        &lscratch,
+                    )
+                }?;
+                unsafe {
+                    run_lin_bf16(
+                        &self.backend,
+                        &blk.cross_kv,
+                        w_base,
+                        d_cond as *const c_void,
+                        d_qkv as *mut c_void,
+                        n_cond,
+                        &lscratch,
+                    )
+                }?;
                 unsafe {
                     dk_rms_norm_bf16(
                         d_q as *const c_void,
@@ -4877,16 +6679,104 @@ impl TripoSplatGaussianDecoder {
                             stream,
                         );
                     }
-                    exec_scale_shift_inplace_bf16(d_q as *mut c_void, (d_mod + 6 * d * 2) as *const c_void, d_mlp as *const c_void, d_norm as *mut c_void, l_pts, d, stream);
-                    exec_scale_shift_inplace_bf16(d_k as *mut c_void, (d_mod + 7 * d * 2) as *const c_void, d_mlp as *const c_void, d_norm as *mut c_void, n_cond, d, stream);
-                    dinkster_kernels::flash_attn_bf16_checked(d_q as *const c_void, (l_pts) * (d), d, d_k as *const c_void, (n_cond) * (d), d, (d_qkv + d * 2) as *const c_void, (n_cond) * ((2 * d)), 2 * d, d_norm as *mut c_void, 1, l_pts, n_cond, nh, nh, hd, false, stream)?;
+                    exec_scale_shift_inplace_bf16(
+                        d_q as *mut c_void,
+                        (d_mod + 6 * d * 2) as *const c_void,
+                        d_mlp as *const c_void,
+                        d_norm as *mut c_void,
+                        l_pts,
+                        d,
+                        stream,
+                    );
+                    exec_scale_shift_inplace_bf16(
+                        d_k as *mut c_void,
+                        (d_mod + 7 * d * 2) as *const c_void,
+                        d_mlp as *const c_void,
+                        d_norm as *mut c_void,
+                        n_cond,
+                        d,
+                        stream,
+                    );
+                    dinkster_kernels::flash_attn_bf16_checked(
+                        d_q as *const c_void,
+                        (l_pts) * (d),
+                        d,
+                        d_k as *const c_void,
+                        (n_cond) * (d),
+                        d,
+                        (d_qkv + d * 2) as *const c_void,
+                        (n_cond) * (2 * d),
+                        2 * d,
+                        d_norm as *mut c_void,
+                        1,
+                        l_pts,
+                        n_cond,
+                        nh,
+                        nh,
+                        hd,
+                        false,
+                        stream,
+                    )?;
                 }
-                unsafe { run_lin_bf16(&self.backend, &blk.cross_out, w_base, d_norm as *const c_void, d_q as *mut c_void, l_pts, &lscratch) }?;
                 unsafe {
-                    dk_gated_residual_adaln_bf16(d_x as *mut c_void, d_q as *const c_void, ((l_pts) * (d)) as i64, (d) as i64, (d_mod + 2 * d * 2) as *const c_void, 0, 0, std::ptr::null(), 1, 1, l_pts as i32, d as i32, stream);
-                    dk_layernorm_adaln_bf16(d_x as *const c_void, std::ptr::null(), std::ptr::null(), (d_mod + 3 * d * 2) as *const c_void, 0, 0, (d_mod + 4 * d * 2) as *const c_void, 0, 0, std::ptr::null(), std::ptr::null(), 1, d_norm as *mut c_void, 1, l_pts as i32, d as i32, 1e-6, stream);
+                    run_lin_bf16(
+                        &self.backend,
+                        &blk.cross_out,
+                        w_base,
+                        d_norm as *const c_void,
+                        d_q as *mut c_void,
+                        l_pts,
+                        &lscratch,
+                    )
+                }?;
+                unsafe {
+                    dk_gated_residual_adaln_bf16(
+                        d_x as *mut c_void,
+                        d_q as *const c_void,
+                        ((l_pts) * (d)) as i64,
+                        (d) as i64,
+                        (d_mod + 2 * d * 2) as *const c_void,
+                        0,
+                        0,
+                        std::ptr::null(),
+                        1,
+                        1,
+                        l_pts as i32,
+                        d as i32,
+                        stream,
+                    );
+                    dk_layernorm_adaln_bf16(
+                        d_x as *const c_void,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        (d_mod + 3 * d * 2) as *const c_void,
+                        0,
+                        0,
+                        (d_mod + 4 * d * 2) as *const c_void,
+                        0,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        1,
+                        d_norm as *mut c_void,
+                        1,
+                        l_pts as i32,
+                        d as i32,
+                        1e-6,
+                        stream,
+                    );
                 }
-                unsafe { run_lin_bf16(&self.backend, &blk.mlp_0, w_base, d_norm as *const c_void, d_mlp as *mut c_void, l_pts, &lscratch) }?;
+                unsafe {
+                    run_lin_bf16(
+                        &self.backend,
+                        &blk.mlp_0,
+                        w_base,
+                        d_norm as *const c_void,
+                        d_mlp as *mut c_void,
+                        l_pts,
+                        &lscratch,
+                    )
+                }?;
                 unsafe {
                     dk_gelu_tanh_bf16(
                         d_mlp as *const c_void,
@@ -4895,9 +6785,33 @@ impl TripoSplatGaussianDecoder {
                         stream,
                     );
                 }
-                unsafe { run_lin_bf16(&self.backend, &blk.mlp_2, w_base, d_mlp as *const c_void, d_q as *mut c_void, l_pts, &lscratch) }?;
                 unsafe {
-                    dk_gated_residual_adaln_bf16(d_x as *mut c_void, d_q as *const c_void, ((l_pts) * (d)) as i64, (d) as i64, (d_mod + 5 * d * 2) as *const c_void, 0, 0, std::ptr::null(), 1, 1, l_pts as i32, d as i32, stream);
+                    run_lin_bf16(
+                        &self.backend,
+                        &blk.mlp_2,
+                        w_base,
+                        d_mlp as *const c_void,
+                        d_q as *mut c_void,
+                        l_pts,
+                        &lscratch,
+                    )
+                }?;
+                unsafe {
+                    dk_gated_residual_adaln_bf16(
+                        d_x as *mut c_void,
+                        d_q as *const c_void,
+                        ((l_pts) * (d)) as i64,
+                        (d) as i64,
+                        (d_mod + 5 * d * 2) as *const c_void,
+                        0,
+                        0,
+                        std::ptr::null(),
+                        1,
+                        1,
+                        l_pts as i32,
+                        d as i32,
+                        stream,
+                    );
                 }
             }
             unsafe {
@@ -4912,9 +6826,24 @@ impl TripoSplatGaussianDecoder {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &self.oct_out_proj, w_base, d_norm as *const c_void, d_out as *mut c_void, l_pts, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &self.oct_out_proj,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_out as *mut c_void,
+                    l_pts,
+                    &lscratch,
+                )
+            }?;
             let mut logits_bf16 = vec![bf16::from_f32(0.0); l_pts * 8];
-            unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut logits_bf16), (d_out) as *const c_void) }?;
+            unsafe {
+                self.backend.d2h_copy_sync(
+                    bytemuck::cast_slice_mut(&mut logits_bf16),
+                    (d_out) as *const c_void,
+                )
+            }?;
             self.backend.sync_compute()?;
 
             // Systematic CDF resampling (`sample_probs`):
@@ -4996,8 +6925,21 @@ impl TripoSplatGaussianDecoder {
                 gs_in[pi * d + o] = bf16::from_f32(s);
             }
         }
-        unsafe { self.backend.h2d_copy_sync((d_norm) as *mut c_void, bytemuck::cast_slice(&gs_in)) }?;
-        unsafe { run_lin_bf16(&self.backend, &self.gs_input_layer, w_base, d_norm as *const c_void, d_x as *mut c_void, n_pts, &lscratch) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_norm) as *mut c_void, bytemuck::cast_slice(&gs_in))
+        }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &self.gs_input_layer,
+                w_base,
+                d_norm as *const c_void,
+                d_x as *mut c_void,
+                n_pts,
+                &lscratch,
+            )
+        }?;
 
         for blk in &self.gs_blocks {
             // Self-attention:
@@ -5014,8 +6956,14 @@ impl TripoSplatGaussianDecoder {
             for &g in &blk.cross_k_gamma {
                 gpack.push(bf16::from_f32(g - 1.0));
             }
-            unsafe { self.backend.h2d_copy_sync((d_mod) as *mut c_void, bytemuck::cast_slice(&gpack)) }?;
-            unsafe { self.backend.h2d_copy_sync((d_mlp) as *mut c_void, bytemuck::cast_slice(&zeros_d)) }?;
+            unsafe {
+                self.backend
+                    .h2d_copy_sync((d_mod) as *mut c_void, bytemuck::cast_slice(&gpack))
+            }?;
+            unsafe {
+                self.backend
+                    .h2d_copy_sync((d_mlp) as *mut c_void, bytemuck::cast_slice(&zeros_d))
+            }?;
             unsafe {
                 dk_layer_norm_bf16(
                     d_x as *const c_void,
@@ -5028,7 +6976,17 @@ impl TripoSplatGaussianDecoder {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.self_qkv, w_base, d_norm as *const c_void, d_qkv as *mut c_void, n_pts, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.self_qkv,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_qkv as *mut c_void,
+                    n_pts,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 for si in 0..n_pts {
                     let row = d_qkv + si * 3 * d * 2;
@@ -5053,11 +7011,56 @@ impl TripoSplatGaussianDecoder {
                         stream,
                     );
                 }
-                exec_scale_shift_inplace_bf16(d_q as *mut c_void, d_mod as *const c_void, d_mlp as *const c_void, d_norm as *mut c_void, n_pts, d, stream);
-                exec_scale_shift_inplace_bf16(d_k as *mut c_void, (d_mod + d * 2) as *const c_void, d_mlp as *const c_void, d_norm as *mut c_void, n_pts, d, stream);
-                dinkster_kernels::flash_attn_bf16_checked(d_q as *const c_void, (n_pts) * (d), d, d_k as *const c_void, (n_pts) * (d), d, (d_qkv + 2 * d * 2) as *const c_void, (n_pts) * ((3 * d)), 3 * d, d_norm as *mut c_void, 1, n_pts, n_pts, nh, nh, hd, false, stream)?;
+                exec_scale_shift_inplace_bf16(
+                    d_q as *mut c_void,
+                    d_mod as *const c_void,
+                    d_mlp as *const c_void,
+                    d_norm as *mut c_void,
+                    n_pts,
+                    d,
+                    stream,
+                );
+                exec_scale_shift_inplace_bf16(
+                    d_k as *mut c_void,
+                    (d_mod + d * 2) as *const c_void,
+                    d_mlp as *const c_void,
+                    d_norm as *mut c_void,
+                    n_pts,
+                    d,
+                    stream,
+                );
+                dinkster_kernels::flash_attn_bf16_checked(
+                    d_q as *const c_void,
+                    (n_pts) * (d),
+                    d,
+                    d_k as *const c_void,
+                    (n_pts) * (d),
+                    d,
+                    (d_qkv + 2 * d * 2) as *const c_void,
+                    (n_pts) * (3 * d),
+                    3 * d,
+                    d_norm as *mut c_void,
+                    1,
+                    n_pts,
+                    n_pts,
+                    nh,
+                    nh,
+                    hd,
+                    false,
+                    stream,
+                )?;
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.self_out, w_base, d_norm as *const c_void, d_q as *mut c_void, n_pts, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.self_out,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_q as *mut c_void,
+                    n_pts,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_add_inplace_bf16(
                     d_x as *mut c_void,
@@ -5076,8 +7079,28 @@ impl TripoSplatGaussianDecoder {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.cross_q, w_base, d_norm as *const c_void, d_q as *mut c_void, n_pts, &lscratch) }?;
-            unsafe { run_lin_bf16(&self.backend, &blk.cross_kv, w_base, d_cond as *const c_void, d_qkv as *mut c_void, n_cond, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.cross_q,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_q as *mut c_void,
+                    n_pts,
+                    &lscratch,
+                )
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.cross_kv,
+                    w_base,
+                    d_cond as *const c_void,
+                    d_qkv as *mut c_void,
+                    n_cond,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_rms_norm_bf16(
                     d_q as *const c_void,
@@ -5101,11 +7124,56 @@ impl TripoSplatGaussianDecoder {
                         stream,
                     );
                 }
-                exec_scale_shift_inplace_bf16(d_q as *mut c_void, (d_mod + 2 * d * 2) as *const c_void, d_mlp as *const c_void, d_norm as *mut c_void, n_pts, d, stream);
-                exec_scale_shift_inplace_bf16(d_k as *mut c_void, (d_mod + 3 * d * 2) as *const c_void, d_mlp as *const c_void, d_norm as *mut c_void, n_cond, d, stream);
-                dinkster_kernels::flash_attn_bf16_checked(d_q as *const c_void, (n_pts) * (d), d, d_k as *const c_void, (n_cond) * (d), d, (d_qkv + d * 2) as *const c_void, (n_cond) * ((2 * d)), 2 * d, d_norm as *mut c_void, 1, n_pts, n_cond, nh, nh, hd, false, stream)?;
+                exec_scale_shift_inplace_bf16(
+                    d_q as *mut c_void,
+                    (d_mod + 2 * d * 2) as *const c_void,
+                    d_mlp as *const c_void,
+                    d_norm as *mut c_void,
+                    n_pts,
+                    d,
+                    stream,
+                );
+                exec_scale_shift_inplace_bf16(
+                    d_k as *mut c_void,
+                    (d_mod + 3 * d * 2) as *const c_void,
+                    d_mlp as *const c_void,
+                    d_norm as *mut c_void,
+                    n_cond,
+                    d,
+                    stream,
+                );
+                dinkster_kernels::flash_attn_bf16_checked(
+                    d_q as *const c_void,
+                    (n_pts) * (d),
+                    d,
+                    d_k as *const c_void,
+                    (n_cond) * (d),
+                    d,
+                    (d_qkv + d * 2) as *const c_void,
+                    (n_cond) * (2 * d),
+                    2 * d,
+                    d_norm as *mut c_void,
+                    1,
+                    n_pts,
+                    n_cond,
+                    nh,
+                    nh,
+                    hd,
+                    false,
+                    stream,
+                )?;
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.cross_out, w_base, d_norm as *const c_void, d_q as *mut c_void, n_pts, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.cross_out,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_q as *mut c_void,
+                    n_pts,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_add_inplace_bf16(
                     d_x as *mut c_void,
@@ -5124,7 +7192,17 @@ impl TripoSplatGaussianDecoder {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.mlp_0, w_base, d_norm as *const c_void, d_mlp as *mut c_void, n_pts, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.mlp_0,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_mlp as *mut c_void,
+                    n_pts,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_gelu_tanh_bf16(
                     d_mlp as *const c_void,
@@ -5133,7 +7211,17 @@ impl TripoSplatGaussianDecoder {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.mlp_2, w_base, d_mlp as *const c_void, d_q as *mut c_void, n_pts, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.mlp_2,
+                    w_base,
+                    d_mlp as *const c_void,
+                    d_q as *mut c_void,
+                    n_pts,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_add_inplace_bf16(
                     d_x as *mut c_void,
@@ -5155,9 +7243,24 @@ impl TripoSplatGaussianDecoder {
                 stream,
             );
         }
-        unsafe { run_lin_bf16(&self.backend, &self.gs_out_proj, w_base, d_norm as *const c_void, d_out as *mut c_void, n_pts, &lscratch) }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &self.gs_out_proj,
+                w_base,
+                d_norm as *const c_void,
+                d_out as *mut c_void,
+                n_pts,
+                &lscratch,
+            )
+        }?;
         let mut raw_480 = vec![bf16::from_f32(0.0); n_pts * 480];
-        unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut raw_480), (d_out) as *const c_void) }?;
+        unsafe {
+            self.backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut raw_480),
+                (d_out) as *const c_void,
+            )
+        }?;
         self.backend.sync_compute()?;
 
         // Unpack `[n_pts, 480]` -> `[n_pts * 32, 14]` (`xyz(3), features_dc(3), scaling(3), rotation(4), opacity(1)`):

@@ -417,15 +417,21 @@ mod tests {
     #[test]
     fn test_exact_stage_planner_heterogeneous_and_coactive() {
         let gran = 2 << 20; // 2 MiB VMM granularity
-        // Simulate Flux.1 heterogeneous blocks: 4 DoubleStream (650 MiB) + 8 SingleStream (272 MiB)
+                            // Simulate Flux.1 heterogeneous blocks: 4 DoubleStream (650 MiB) + 8 SingleStream (272 MiB)
         let mut flux_caps = vec![650 << 20; 4];
         flux_caps.extend(vec![272 << 20; 8]);
         let base_fp = ExactFootprint::new("flux_base", 256 << 20, 768 << 20, flux_caps);
-        let lora_hook_fp = ExactFootprint::new("scheduled_bypass_lora", 128 << 20, 64 << 20, Vec::new());
+        let lora_hook_fp =
+            ExactFootprint::new("scheduled_bypass_lora", 128 << 20, 64 << 20, Vec::new());
 
         // Under 8 GiB (8192 MiB):
-        let plan_8g = plan_stage_allocations(8192 << 20, gran, true, &[base_fp.clone(), lora_hook_fp.clone()])
-            .expect("8 GiB plan must succeed");
+        let plan_8g = plan_stage_allocations(
+            8192 << 20,
+            gran,
+            true,
+            &[base_fp.clone(), lora_hook_fp.clone()],
+        )
+        .expect("8 GiB plan must succeed");
         assert_eq!(plan_8g.reserved_scratch_vmm_bytes, (768 + 64) << 20);
         assert!(plan_8g.total_assigned_vmm_bytes <= 8192 << 20);
         assert_eq!(plan_8g.participants[1].fixed_vmm_bytes, 128 << 20);
@@ -435,8 +441,13 @@ mod tests {
         assert_eq!(plan_8g.participants[0].stream_slots, 0);
 
         // Under tighter 4.5 GiB (4608 MiB): must stream cleanly with smaller SingleStream tail slots (272 MiB * 3)
-        let plan_4_5g = plan_stage_allocations(4608 << 20, gran, true, &[base_fp.clone(), lora_hook_fp.clone()])
-            .expect("4.5 GiB streaming plan must succeed");
+        let plan_4_5g = plan_stage_allocations(
+            4608 << 20,
+            gran,
+            true,
+            &[base_fp.clone(), lora_hook_fp.clone()],
+        )
+        .expect("4.5 GiB streaming plan must succeed");
         assert!(plan_4_5g.total_assigned_vmm_bytes <= 4608 << 20);
         assert_eq!(plan_4_5g.participants[0].num_resident, 4);
         // Since all 4 DoubleStream blocks fit resident (2600 MiB), offloaded tail is strictly 272 MiB SingleStream blocks (2 * 272 = 544 MiB, 248 MiB headroom)
