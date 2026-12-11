@@ -13,7 +13,7 @@ static double now_us() { return std::chrono::duration<double, std::micro>(std::c
 struct Stat { std::vector<double> v; void add(double x) { v.push_back(x); } double med() { std::sort(v.begin(), v.end()); return v[v.size() / 2]; } double p99() { std::sort(v.begin(), v.end()); return v[v.size() * 99 / 100]; } double sum() { double s = 0; for (double x : v) s += x; return s; } };
 int main(int argc, char** argv) {
   size_t total = (argc > 1 ? atoll(argv[1]) : 8) << 30;
-  CK(cuInit(0)); CUdevice dev; CK(cuDeviceGet(&dev, 0)); CUcontext ctx; CK(cuCtxCreate(&ctx, 0, dev));
+  CK(cuInit(0)); CUdevice dev; CK(cuDeviceGet(&dev, 0)); CUcontext ctx; CK(cuDevicePrimaryCtxRetain(&ctx, dev)); CK(cuCtxSetCurrent(ctx));
   CUmemAllocationProp prop = {}; prop.type = CU_MEM_ALLOCATION_TYPE_PINNED; prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE; prop.location.id = 0;
   size_t gran; CK(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
   CUmemAccessDesc acc = {}; acc.location = prop.location; acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
@@ -39,12 +39,15 @@ int main(int argc, char** argv) {
       CK(cuMemMap(base + i * page, page, 0, h[i], 0)); CK(cuMemSetAccess(base + i * page, page, &acc, 1)); double t2 = now_us();
       um.add(t1 - t); pooled.add(t2 - t);
     }
+    // first use after the remap, against a second use: a cost the driver defers to first touch shows as the difference
+    double tt = now_us(); CK(cuMemsetD8Async(base, 2, total, st)); CK(cuStreamSynchronize(st)); double touch1 = now_us() - tt;
+    tt = now_us(); CK(cuMemsetD8Async(base, 3, total, st)); CK(cuStreamSynchronize(st)); double touch2 = now_us() - tt;
     for (size_t i = 0; i < n; i++) CK(cuMemUnmap(base + i * page, page));
     for (size_t i = 0; i < n; i++) { double t = now_us(); CK(cuMemRelease(h[i])); rl.add(now_us() - t); }
     CK(cuMemAddressFree(base, total));
     double per_gib = double(size_t(1) << 30) / page / 1000.0;
     double fresh = cr.med() + mp.med() + sa.med() + um.med() + rl.med();
-    printf("%5zu MiB %6zu | %9.1f %9.1f %9.1f %9.1f %9.1f | %9.1f %9.1f | pooled %.2f ms/GiB (p99 page %.0f us), fresh %.2f ms/GiB\n", page >> 20, n, cr.med(), mp.med(), sa.med(), um.med(), rl.med(), pooled.med(), fresh, pooled.med() * per_gib, pooled.p99(), fresh * per_gib);
+    printf("%5zu MiB %6zu | %9.1f %9.1f %9.1f %9.1f %9.1f | %9.1f %9.1f | pooled %.2f ms/GiB (p99 page %.0f us), fresh %.2f ms/GiB, first touch after remap %.1f ms, second touch %.1f ms\n", page >> 20, n, cr.med(), mp.med(), sa.med(), um.med(), rl.med(), pooled.med(), fresh, pooled.med() * per_gib, pooled.p99(), fresh * per_gib, touch1 / 1000.0, touch2 / 1000.0);
   }
   // reference: what copying a GiB from pinned host memory costs
   CUdeviceptr d; CK(cuMemAlloc(&d, 256 << 20));
