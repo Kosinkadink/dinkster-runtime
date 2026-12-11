@@ -19,3 +19,5 @@ dinkster-kernels = { path = "../dinkster-kernels", default-features = false }
 dinkster-safetensors = { path = "../dinkster-safetensors" }
 half.workspace = true
 rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
