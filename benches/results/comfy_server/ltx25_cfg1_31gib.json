@@ -1,0 +1,392 @@
+{
+ "workflow": "LTX-2.5 22B distilled text to video with audio, the stock template (blueprints/Text to Video (LTX-2.5).json) with prompt enhancement off: 5 s, 640x360 then upsampled to 1280x720",
+ "date_utc": "2026-12-11T18:12:32Z",
+ "command": "benches/comfy_server/client.py --comfy-dir ../ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow benches/comfy_server/workflows/ltx25_distilled.json --ffi-lib target/release/libdinkster_ffi.so --left-gib 31 --out benches/results/comfy_server/ltx25_cfg1_31gib.json",
+ "gpu_uuid": "GPU-66e690fe-c321-d3f3-5192-17a757c711f5",
+ "driver_version": "595.99.02",
+ "comfyui_commit": "9088485f9e8b7df968a10e4a5d6b80266285e596",
+ "dinkster_runtime_commit": "bc9cffc5b033509e54b5672859e70bdd4bbc5c6f",
+ "checkpoints_sha256": {
+  "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors": "c4279eeff115cbeaca494bd2183e7d768c38fe85a184dc6afbb7159157c44334"
+ },
+ "order": [
+  "comfy",
+  "runtime",
+  "runtime",
+  "comfy",
+  "comfy",
+  "runtime"
+ ],
+ "device_memory_left_spread_mib": 0.0,
+ "summary": {
+  "comfy": {
+   "runs": 3,
+   "other_sampler_step_ms_median": {
+    "sampler_2": 1321.7384109739214
+   },
+   "timed_steps": 42,
+   "steady_step_ms_median": 453.94095650408417,
+   "steady_step_ms_min": 405.5077820084989,
+   "steady_step_ms_max": 615.1014119386673,
+   "steady_step_ms_median_per_run": [
+    417.8534795064479,
+    437.0999049860984,
+    540.7308619469404
+   ],
+   "first_prompt_total_s_median": 29.40033764904365,
+   "second_prompt_total_s_median": 18.735951661132276,
+   "load_plus_first_step_s_median": 10.12760220700875,
+   "peak_device_gib": 30.892578125,
+   "peak_host_rss_gib": 7.098392486572266,
+   "device_memory_left_gib": [
+    30.99847412109375,
+    30.99847412109375,
+    30.99847412109375
+   ]
+  },
+  "runtime": {
+   "runs": 3,
+   "other_sampler_step_ms_median": {
+    "sampler_2": 1224.1513495100662
+   },
+   "timed_steps": 42,
+   "steady_step_ms_median": 237.42711951490492,
+   "steady_step_ms_min": 234.98353082686663,
+   "steady_step_ms_max": 241.74868501722813,
+   "steady_step_ms_median_per_run": [
+    237.54135402850807,
+    237.5208919402212,
+    237.09110403433442
+   ],
+   "first_prompt_total_s_median": 30.020214675925672,
+   "second_prompt_total_s_median": 17.64443849399686,
+   "load_plus_first_step_s_median": 11.703526552999392,
+   "peak_device_gib": 27.728515625,
+   "peak_host_rss_gib": 23.752445220947266,
+   "device_memory_left_gib": [
+    30.99847412109375,
+    30.99847412109375,
+    30.99847412109375
+   ]
+  }
+ },
+ "runs": {
+  "comfy": [
+   {
+    "side": "comfy",
+    "device_memory_left_bytes": 33284358144,
+    "peak_device_bytes": 33120321536,
+    "peak_host_rss_bytes": 7621840896,
+    "first_prompt": {
+     "total_s": 28.7577161048539,
+     "submit_to_sampler_s": 6.509742476046085,
+     "sampler_start_to_first_step_s": 3.2896281278226525,
+     "step_ms_after_first": [
+      416.6826179716736,
+      407.67710912041366,
+      408.206514082849,
+      406.0387699864805,
+      407.38426288589835,
+      406.50256001390517,
+      405.5077820084989
+     ],
+     "sampler_end_to_prompt_end_s": 16.10034588491544,
+     "other_sampler_step_ms_after_first": {
+      "sampler_2": [
+       1348.9969270303845,
+       1323.4396479092538
+      ]
+     }
+    },
+    "second_prompt": {
+     "total_s": 18.735951661132276,
+     "submit_to_sampler_s": 0.009017662145197392,
+     "sampler_start_to_first_step_s": 0.7256787088699639,
+     "step_ms_after_first": [
+      424.25582907162607,
+      419.0243410412222,
+      431.31569493561983,
+      453.1214719172567,
+      436.73908500932157,
+      445.27717609889805,
+      454.7604410909116
+     ],
+     "sampler_end_to_prompt_end_s": 14.936761250952259,
+     "other_sampler_step_ms_after_first": {
+      "sampler_2": [
+       1327.4679649621248,
+       1328.4082862082869
+      ]
+     }
+    },
+    "server_command": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/../venv/bin/python main.py --port 8199 --extra-model-paths-config /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/ltx25_cfg1_31gib_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_txbend3z",
+    "server_log": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/ltx25_cfg1_31gib_logs/00_comfy.server.log",
+    "pytorch_version": "2.15.0+cu132",
+    "comfyui_version": "0.48.0"
+   },
+   {
+    "side": "comfy",
+    "device_memory_left_bytes": 33284358144,
+    "peak_device_bytes": 33153875968,
+    "peak_host_rss_bytes": 7603261440,
+    "first_prompt": {
+     "total_s": 29.40033764904365,
+     "submit_to_sampler_s": 6.881918420083821,
+     "sampler_start_to_first_step_s": 3.2456837869249284,
+     "step_ms_after_first": [
+      490.84366695024073,
+      509.79681708849967,
+      475.5019270814955,
+      471.2872300297022,
+      474.0617838688195,
+      475.0290799420327,
+      446.78553007543087
+     ],
+     "sampler_end_to_prompt_end_s": 15.929429406998679,
+     "other_sampler_step_ms_after_first": {
+      "sampler_2": [
+       1314.3510350491852,
+       1167.2072079963982
+      ]
+     }
+    },
+    "second_prompt": {
+     "total_s": 18.01986916316673,
+     "submit_to_sampler_s": 0.01053568022325635,
+     "sampler_start_to_first_step_s": 0.7374615417793393,
+     "step_ms_after_first": [
+      418.96903701126575,
+      416.2882592063397,
+      427.41427989676595,
+      419.9531520716846,
+      416.9443938881159,
+      419.069014955312,
+      417.97729418613017
+     ],
+     "sampler_end_to_prompt_end_s": 14.335256509948522,
+     "other_sampler_step_ms_after_first": {
+      "sampler_2": [
+       1320.9913040045649,
+       1323.2253009919077
+      ]
+     }
+    },
+    "server_command": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/../venv/bin/python main.py --port 8199 --extra-model-paths-config /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/ltx25_cfg1_31gib_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_nlvmr3ug",
+    "server_log": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/ltx25_cfg1_31gib_logs/03_comfy.server.log",
+    "pytorch_version": "2.15.0+cu132",
+    "comfyui_version": "0.48.0"
+   },
+   {
+    "side": "comfy",
+    "device_memory_left_bytes": 33284358144,
+    "peak_device_bytes": 33170653184,
+    "peak_host_rss_bytes": 7605043200,
+    "first_prompt": {
+     "total_s": 30.287810273002833,
+     "submit_to_sampler_s": 7.018264938145876,
+     "sampler_start_to_first_step_s": 3.3037102438975126,
+     "step_ms_after_first": [
+      559.6551229245961,
+      508.78726900555193,
+      487.9908210132271,
+      490.77216698788106,
+      532.7391941100359,
+      501.02894799783826,
+      497.5342168472707
+     ],
+     "sampler_end_to_prompt_end_s": 16.387327352073044,
+     "other_sampler_step_ms_after_first": {
+      "sampler_2": [
+       1315.5463428702205,
+       1168.198426021263
+      ]
+     }
+    },
+    "second_prompt": {
+     "total_s": 19.85168141196482,
+     "submit_to_sampler_s": 0.013788220006972551,
+     "sampler_start_to_first_step_s": 0.9822807589080185,
+     "step_ms_after_first": [
+      588.3039799518883,
+      613.4708791505545,
+      615.1014119386673,
+      598.2122279237956,
+      567.3815121408552,
+      548.722529783845,
+      521.1269720457494
+     ],
+     "sampler_end_to_prompt_end_s": 14.803292920114473,
+     "other_sampler_step_ms_after_first": {
+      "sampler_2": [
+       1319.9178481008857,
+       1322.485517943278
+      ]
+     }
+    },
+    "server_command": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/../venv/bin/python main.py --port 8199 --extra-model-paths-config /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/ltx25_cfg1_31gib_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_pm8_0s55",
+    "server_log": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/ltx25_cfg1_31gib_logs/04_comfy.server.log",
+    "pytorch_version": "2.15.0+cu132",
+    "comfyui_version": "0.48.0"
+   }
+  ],
+  "runtime": [
+   {
+    "side": "runtime",
+    "device_memory_left_bytes": 33284358144,
+    "peak_device_bytes": 29773266944,
+    "peak_host_rss_bytes": 25503195136,
+    "first_prompt": {
+     "total_s": 30.020214675925672,
+     "submit_to_sampler_s": 6.899537716992199,
+     "sampler_start_to_first_step_s": 4.713951862882823,
+     "step_ms_after_first": [
+      239.19298592954874,
+      237.40091500803828,
+      240.03999400883913,
+      236.14965099841356,
+      237.03757603652775,
+      236.4689060486853,
+      236.7664019111544
+     ],
+     "sampler_end_to_prompt_end_s": 16.743668666109443,
+     "other_sampler_step_ms_after_first": {
+      "sampler_2": [
+       1220.2555951662362,
+       1223.2828380074352
+      ]
+     }
+    },
+    "second_prompt": {
+     "total_s": 18.739296092884615,
+     "submit_to_sampler_s": 0.01183056808076799,
+     "sampler_start_to_first_step_s": 1.453992284834385,
+     "step_ms_after_first": [
+      236.2442461308092,
+      239.33516000397503,
+      241.3799709174782,
+      237.34004492871463,
+      237.68179304897785,
+      237.8897180315107,
+      238.13432198949158
+     ],
+     "sampler_end_to_prompt_end_s": 15.605467984918505,
+     "other_sampler_step_ms_after_first": {
+      "sampler_2": [
+       1225.9017329197377,
+       1228.5069560166448
+      ]
+     }
+    },
+    "server_command": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/../venv/bin/python main.py --port 8199 --extra-model-paths-config /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/ltx25_cfg1_31gib_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_83j2ac0s",
+    "server_log": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/ltx25_cfg1_31gib_logs/01_runtime.server.log",
+    "pytorch_version": "2.15.0+cu132",
+    "comfyui_version": "0.48.0"
+   },
+   {
+    "side": "runtime",
+    "device_memory_left_bytes": 33284358144,
+    "peak_device_bytes": 29773266944,
+    "peak_host_rss_bytes": 25498255360,
+    "first_prompt": {
+     "total_s": 30.115771406097338,
+     "submit_to_sampler_s": 7.142998562194407,
+     "sampler_start_to_first_step_s": 4.729337082942948,
+     "step_ms_after_first": [
+      239.14814600721002,
+      237.54902300424874,
+      239.89627603441477,
+      235.20942288450897,
+      236.06580798514187,
+      236.30261700600386,
+      236.14556901156902
+     ],
+     "sampler_end_to_prompt_end_s": 16.583118899026886,
+     "other_sampler_step_ms_after_first": {
+      "sampler_2": [
+       1217.9860859178007,
+       1221.2969770189375
+      ]
+     }
+    },
+    "second_prompt": {
+     "total_s": 17.606993973022327,
+     "submit_to_sampler_s": 0.01011414104141295,
+     "sampler_start_to_first_step_s": 1.3904313798993826,
+     "step_ms_after_first": [
+      235.7381721958518,
+      239.1635118983686,
+      240.78277288936079,
+      237.33154614455998,
+      237.49276087619364,
+      237.69490397535264,
+      237.8502602223307
+     ],
+     "sampler_end_to_prompt_end_s": 14.540394523879513,
+     "other_sampler_step_ms_after_first": {
+      "sampler_2": [
+       1225.0198610126972,
+       1227.1221890114248
+      ]
+     }
+    },
+    "server_command": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/../venv/bin/python main.py --port 8199 --extra-model-paths-config /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/ltx25_cfg1_31gib_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out__16az4gi",
+    "server_log": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/ltx25_cfg1_31gib_logs/02_runtime.server.log",
+    "pytorch_version": "2.15.0+cu132",
+    "comfyui_version": "0.48.0"
+   },
+   {
+    "side": "runtime",
+    "device_memory_left_bytes": 33284358144,
+    "peak_device_bytes": 29773266944,
+    "peak_host_rss_bytes": 25503993856,
+    "first_prompt": {
+     "total_s": 28.99444246618077,
+     "submit_to_sampler_s": 6.901078428141773,
+     "sampler_start_to_first_step_s": 4.802448124857619,
+     "step_ms_after_first": [
+      237.24482208490372,
+      236.4946089219302,
+      239.01017219759524,
+      234.98353082686663,
+      235.50416016951203,
+      236.00100190378726,
+      236.00781499408185
+     ],
+     "sampler_end_to_prompt_end_s": 15.635669802082703,
+     "other_sampler_step_ms_after_first": {
+      "sampler_2": [
+       1217.4748089164495,
+       1220.4057481139898
+      ]
+     }
+    },
+    "second_prompt": {
+     "total_s": 17.64443849399686,
+     "submit_to_sampler_s": 0.009813850047066808,
+     "sampler_start_to_first_step_s": 1.3177002239972353,
+     "step_ms_after_first": [
+      236.93738598376513,
+      238.87480096891522,
+      241.74868501722813,
+      236.87692102976143,
+      237.51661484129727,
+      237.45332402177155,
+      239.18943898752332
+     ],
+     "sampler_end_to_prompt_end_s": 14.648327249102294,
+     "other_sampler_step_ms_after_first": {
+      "sampler_2": [
+       1225.656968075782,
+       1226.8219469115138
+      ]
+     }
+    },
+    "server_command": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/../venv/bin/python main.py --port 8199 --extra-model-paths-config /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/ltx25_cfg1_31gib_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_5ods8wov",
+    "server_log": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/ltx25_cfg1_31gib_logs/05_runtime.server.log",
+    "pytorch_version": "2.15.0+cu132",
+    "comfyui_version": "0.48.0"
+   }
+  ]
+ },
+ "verdict": "runtime faster"
+}
