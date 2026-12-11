@@ -78,7 +78,7 @@ CUDA is the main purpose of this roadmap. One thread works the CUDA and backend-
 Each step starts after the step before it has passed its acceptance gate.
 
 1. The defects below that need no new memory system: the two `MiniMax-H3` unpruned BF16 defects, and the batch defect that makes `MiniMax-H3` and `LTX-2` return unwritten output for every batch lane after the first. A rerun of the `MiniMax-H3` pressure table follows. The rerun is what confirms or refutes the stated causes, so it comes before any larger memory work.
-2. Unified CUDA memory system (`PhysicalVmmPool` + `WeightArena`), with the cross-process shared memory ledger, reclaim handshake, and disk-backed host-RAM eviction built into it, and with the remaining `LTX-2` defects fixed as `LTX-2` moves onto it, then idle GPU-worker recycling in `Kosinkadink/dinkster`.
+2. Unified CUDA memory system (`PhysicalVmmPool` + `WeightArena`), with the cross-process shared memory ledger, reclaim handshake, and disk-backed host-RAM eviction built into it, and with the remaining `LTX-2` defects fixed as `LTX-2` moves onto it. Text encoders and LLMs move onto it with the image and video models, after their comparison numbers against ComfyUI, `llama.cpp`, and `vLLM` are recorded. Idle GPU-worker recycling in `Kosinkadink/dinkster` follows.
 3. CUDA PyTorch fallback streamer, on the memory system of step 2.
 4. Declarative block-graph builder, then the newly added upstream models (the `Ideogram 4 / 4.6` dogfood gate needs the builder; `Direct3D-V3` and `BiRefNet-v2` do not).
 5. Windows CUDA build caching and cold-compile sharding.
@@ -177,6 +177,28 @@ Two causes, read from the source and not yet confirmed by a rerun:
 5. **Context windows are not fused for `LTX-2`.** `supports_gpu_window_plan = is_unet or is_flux or is_wan` ([python/dinkster_runtime/patcher.py](../python/dinkster_runtime/patcher.py#L2785)), and the window-handler branch excludes `is_ltx2` ([python/dinkster_runtime/patcher.py](../python/dinkster_runtime/patcher.py#L3087)), although the Rust forward already takes `win_offsets` ([crates/dinkster-models/src/ltx2.rs](../crates/dinkster-models/src/ltx2.rs#L2984)). Route windowed `LTX-2` through `WeightArena` window-fused execution, so offloaded pages stream once per step and not once per window.
 6. **The video VAE leaves the device between layers.** `Ltx2VideoVae` ([crates/dinkster-models/src/ltx_media.rs](../crates/dinkster-models/src/ltx_media.rs#L1658-L1760)) allocates one `out_vmm` sized for the largest untiled output and runs depth-to-space in host loops; [crates/dinkster-models/src/video_vae_ext.rs](../crates/dinkster-models/src/video_vae_ext.rs#L455-L490) follows the same form. Keep the 3D feature maps on the device across `pixel_norm_silu`, the residual add, and depth-to-space, inside the spatiotemporal tiles of [crates/dinkster-models/src/tiled_nd.rs](../crates/dinkster-models/src/tiled_nd.rs). Not every layer of the decode was traced here.
 
+### Text Encoders and LLMs on the Same Memory System
+
+The point of one memory system is that image, video, and text models share it: a text encoder, a diffusion model, and a VAE in one workflow give memory to each other through `PhysicalVmmPool` with no model deciding when to park. [crates/dinkster-models/src/llm.rs](../crates/dinkster-models/src/llm.rs), [crates/dinkster-models/src/qwen3_vl.rs](../crates/dinkster-models/src/qwen3_vl.rs), and [crates/dinkster-models/src/text_encoders.rs](../crates/dinkster-models/src/text_encoders.rs) hold `19`, `6`, and `10` of today's direct allocation, streamer, and park sites, and move onto `WeightArena` with the other families.
+
+What is measured today, from the receipts committed on `2026-12-07` under [benches/results/matrix_v4/](../benches/results/matrix_v4/) (`128` prompt tokens, `256` generated, greedy, one sequence; `python` is `dinkster-inference` on PyTorch):
+
+| Model | Device budget | PyTorch decode | Runtime decode | Runtime prefill |
+| --- | --- | --- | --- | --- |
+| `Qwen3-0.6B` BF16 | `24 GiB` | `56.7 tok/s` | `731.5 tok/s` | `60492 tok/s` |
+| `Qwen3-4B` BF16 | `24 GiB` | `43.7 tok/s` | `161.2 tok/s` | `17049 tok/s` |
+| `Qwen3-4B` BF16 | `8 GiB` | `9.6 tok/s` | `13.6 tok/s` | `1723 tok/s` |
+| `Qwen3-VL-8B` INT8 | `24 GiB` | `22.4 tok/s` | `155.3 tok/s` | `17221 tok/s` |
+| `Qwen3-VL-8B` INT8 | `8 GiB` | `8.4 tok/s` | `12.5 tok/s` | `1641 tok/s` |
+
+- With the model resident the runtime decodes `3.7x` to `12.9x` faster than PyTorch. When the model does not fit (`8 GiB`), decode falls by a factor of `12` and the lead over PyTorch shrinks to `1.4x` to `1.5x`. That row is the one a shared memory system is for.
+- No receipt compares the runtime with `llama.cpp` or `vLLM`, and none times `CLIP-L`, `CLIP-G`, `T5-XXL`, or `UMT5-XXL` against ComfyUI as a text encoder in a workflow.
+
+Numbers to produce, before the text engines move onto `WeightArena` (so the move has a reference) and again after:
+
+1. The table above rerun on the current head against ComfyUI at the reference commit, with the encoder families added: `CLIP-L`, `CLIP-G`, `T5-XXL`, `UMT5-XXL`, and `Qwen3-VL` as used for conditioning (encode time for a `77`-token and a `512`-token prompt, cold and warm).
+2. `Qwen3-0.6B`, `Qwen3-4B`, and `Qwen3-VL-8B` against `llama.cpp` and `vLLM` on the same card: the same GGUF file for `llama.cpp` (`Q8_0` and `Q4_K_M`), the same BF16 weights for `vLLM`, `128` prompt and `256` generated tokens, greedy, one sequence. Report prefill and decode tokens per second, time to first token, and peak device memory for each, with the version of each engine. The comparison is single-sequence; batched serving throughput is not claimed.
+
 ### Design
 
 1. **One `PhysicalVmmPool` per GPU.**
@@ -218,7 +240,9 @@ A change that implements this section is checked against these five before anyth
 3. **UNet with attachments**: `ConvUNetEngine` with `SDXL`, `ControlNet`, `AnimateDiff`, and a bypass LoRA runs with free physical memory capped below the total weight size (for example `4.5 GiB` free), and the process's device memory reported by NVML, less the pool's mapped and pooled bytes, stays within the CUDA context baseline measured before any model loads.
 4. **No regression when everything fits**: `Flux`, `Wan`, `SDXL`, and `Z-Image` full-residency steady steps within `1%` of `main` at the baseline commit, and the 2-GPU Ulysses parity and speedup test passes.
 5. **`LTX-2.5` 22B through `patch_dinkster_model`**, at `CFG = 1.0` distilled and at `CFG = 3.0` with the two lanes batched, with one LoRA attached and a full `Ltx2VideoVae` decode, at whole card, `31 GiB`, `15 GiB`, and `8 GiB` of device memory left: `0` refused allocations, `cosine_sim >= 0.9995` on each lane of the batch, and both the DiT steady step and the VAE decode equal to or faster than ComfyUI with `comfy-aimdo`, measured in the same session. No ComfyUI figures exist for this gate yet; its first run records them.
-6. **Review invariants 2 and 5** hold by their counters.
+6. **Text, image, and video in one workflow**: a text encoder (`Qwen3-VL-8B` or `T5-XXL`), a diffusion model (`Flux.1-dev` and `MiniMax-H3`), and its VAE run as one prompt-to-pixels job with device memory left set below the sum of the three: `0` refused allocations, no `park_to_host` called from model code, the encoder's pages reclaimed by the pool when the diffusion model needs them, and total time equal to or faster than ComfyUI with `comfy-aimdo` in the same session. A second job with the same prompt does not reload the encoder from disk.
+7. **Text engines do not regress**: resident decode and prefill for the three `Qwen3` rows within `1%` of the reference measured before the move, and the `8 GiB` rows faster than that reference.
+8. **Review invariants 2 and 5** hold by their counters.
 
 ### What Stands of the Open CUDA Pull Requests
 
