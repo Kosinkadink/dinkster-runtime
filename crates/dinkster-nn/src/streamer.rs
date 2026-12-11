@@ -371,40 +371,43 @@ impl BlockStreamer {
         let hw_avail = backend.free_hardware_vram_bytes().saturating_sub(headroom_bytes);
         let avail = budget_avail.min(hw_avail);
 
-        let (num_resident, num_slots, slot_aligned) = if total_all_aligned <= avail {
-            (num_blocks, 0usize, 0usize)
-        } else {
-            let mut suffix_max = vec![gran; num_blocks + 1];
-            for i in (0..num_blocks).rev() {
-                suffix_max[i] = aligned_caps[i].max(suffix_max[i + 1]);
-            }
-            if avail < 2 * suffix_max[0] {
-                bail!(
-                    "VRAM budget too tight even for 2 block staging slots: avail={:.2} MiB, need={:.2} MiB",
-                    avail as f64 / 1048576.0,
-                    (2 * suffix_max[0]) as f64 / 1048576.0
-                );
-            }
-            let mut prefix_sum = 0usize;
-            let mut best_res = 0usize;
-            let mut best_res_prefix = 0usize;
-            for r in 0..num_blocks {
-                prefix_sum += aligned_caps[r];
-                let tail_slot = suffix_max[r + 1];
-                if r + 1 < num_blocks && prefix_sum + 2 * tail_slot <= avail {
-                    best_res = r + 1;
-                    best_res_prefix = prefix_sum;
-                }
-            }
-            let s_align = suffix_max[best_res];
-            let rem_after_res = avail.saturating_sub(best_res_prefix);
-            let k_slots = if num_blocks - best_res >= 3 && rem_after_res >= 3 * s_align {
-                3usize
-            } else {
-                2usize
-            };
-            (best_res, k_slots, s_align)
+        let is_uma = backend.memory_telemetry().is_integrated;
+        let too_tight = || {
+            let largest = aligned_caps.iter().copied().max().unwrap_or(gran);
+            anyhow::anyhow!(
+                "VRAM budget too tight even for 2 block staging slots: avail={:.2} MiB, need={:.2} MiB",
+                avail as f64 / 1048576.0,
+                (2 * largest) as f64 / 1048576.0
+            )
         };
+        let (mut plan, mut spread) = if total_all_aligned <= avail {
+            (ResidencyPlan { streamed: Vec::new(), num_slots: 0, slot_bytes: 0 }, false)
+        } else {
+            plan_partial_residency(&aligned_caps, avail, gran, !is_uma).ok_or_else(too_tight)?
+        };
+        // The streamed blocks are packed into one host buffer when host RAM permits; each block's
+        // `(offset, capacity)` in it is disjoint and 256-byte aligned.
+        let host_avail = available_host_ram_bytes();
+        let alloc_host_copy = |plan: &ResidencyPlan| {
+            let cap: usize = plan.streamed.iter().map(|&i| (block_caps_bytes[i] + 255) & !255).sum();
+            if cap > 0 && host_avail >= cap + (8 << 30) {
+                PinnedHostBuffer::alloc_huge_unpinned(cap).ok()
+            } else {
+                None
+            }
+        };
+        let mut huge_opt = alloc_host_copy(&plan);
+        if spread && huge_opt.is_none() {
+            // Spread blocks are copied straight from that buffer; without it the tail streams.
+            plan = plan_tail_streaming(&aligned_caps, avail, gran).ok_or_else(too_tight)?;
+            spread = false;
+            huge_opt = alloc_host_copy(&plan);
+        }
+        let (num_slots, slot_aligned) = (plan.num_slots, plan.slot_bytes);
+        let resident_blocks: Vec<usize> =
+            (0..num_blocks).filter(|i| plan.streamed.binary_search(i).is_err()).collect();
+        let num_resident = resident_blocks.len();
+        let resident_caps: Vec<usize> = resident_blocks.iter().map(|&i| aligned_caps[i]).collect();
 
         let mut stream_slots = Vec::with_capacity(num_slots);
         for _ in 0..num_slots {
@@ -420,14 +423,15 @@ impl BlockStreamer {
         ];
 
         let dma_stream = backend.dma_stream();
-        let mut specs = Vec::with_capacity(num_blocks);
+        // Filled in upload order, which is not block order when the streamed blocks are spread.
+        let mut specs: Vec<Option<Spec>> = (0..num_blocks).map(|_| None).collect();
         // Resident blocks share as few VMM allocations as the backend allows (one on CUDA: 1
         // cuMemCreate/cuMemMap/cuMemUnmap instead of 56).
-        let (arenas, locs) = alloc_var_arena(backend, &aligned_caps[..num_resident])?;
+        let (arenas, locs) = alloc_var_arena(backend, &resident_caps)?;
 
-        for idx in 0..num_resident {
-            let p = idx % 2;
-            if idx >= 2 {
+        for (r, &idx) in resident_blocks.iter().enumerate() {
+            let p = r % 2;
+            if r >= 2 {
                 dma_done[p].synchronize()?;
             }
             let cap_i = block_caps_bytes[idx];
@@ -436,33 +440,29 @@ impl BlockStreamer {
                 let sp = pack_into_pinned(idx, &mut sw)?;
                 (sp, sw.len())
             };
-            let (c, off) = locs[idx];
+            let (c, off) = locs[r];
             arenas[c].copy_from_host_async(off, &ping_pong[p].as_slice()[..written_len], dma_stream)?;
             dma_done[p].record(dma_stream)?;
-            specs.push(sp);
+            specs[idx] = Some(sp);
         }
+        let in_block_order = |specs: Vec<Option<Spec>>| -> Vec<Spec> {
+            specs.into_iter().map(|sp| sp.expect("every block is packed once")).collect()
+        };
 
         let mut offloaded_pinned = None;
         let mut offloaded_blobs = Vec::new();
         let mut need_host_slots = false;
 
         if num_resident < num_blocks {
-            // Precompute strictly disjoint 256-byte-aligned `[off_i .. off_i + cap_i]` slices
-            // so all Rayon worker threads can fault 2 MiB HugePages and pack weights concurrently
-            // while `dma_stream` finishes transferring the tail resident blocks!
-            let mut slice_layout = Vec::with_capacity(num_blocks - num_resident);
+            // All Rayon worker threads fault 2 MiB HugePages and pack weights concurrently
+            // while `dma_stream` finishes transferring the last resident blocks.
+            let mut slice_layout = Vec::with_capacity(plan.streamed.len());
             let mut total_offload_cap = 0usize;
-            for &c in &block_caps_bytes[num_resident..] {
-                let cap_i = (c + 255) & !255;
+            for &i in &plan.streamed {
+                let cap_i = (block_caps_bytes[i] + 255) & !255;
                 slice_layout.push((total_offload_cap, cap_i));
                 total_offload_cap += cap_i;
             }
-            let host_avail = available_host_ram_bytes();
-            let huge_opt = if total_offload_cap > 0 && host_avail >= total_offload_cap + (8 << 30) {
-                PinnedHostBuffer::alloc_huge_unpinned(total_offload_cap).ok()
-            } else {
-                None
-            };
 
             if let Some(mut pbuf) = huge_opt {
                 let base_addr = pbuf.as_mut_ptr() as usize;
@@ -470,7 +470,7 @@ impl BlockStreamer {
                     .into_par_iter()
                     .enumerate()
                     .map(|(rel_i, (off_i, cap_i))| {
-                        let idx = num_resident + rel_i;
+                        let idx = plan.streamed[rel_i];
                         let dst = unsafe { std::slice::from_raw_parts_mut((base_addr + off_i) as *mut u8, cap_i) };
                         let mut sw = SliceBlobWriter::new(dst);
                         let sp = pack_into_pinned(idx, &mut sw)?;
@@ -478,15 +478,11 @@ impl BlockStreamer {
                     })
                     .collect::<Result<Vec<_>>>()?;
 
-                let registered = if backend.memory_telemetry().is_integrated {
-                    false
-                } else {
-                    pbuf.try_register_cuda()
-                };
+                let registered = if is_uma { false } else { pbuf.try_register_cuda() };
                 backend.sync_dma()?;
                 let mut spans = Vec::with_capacity(packed_tail.len());
-                for (sp, off_i, wlen) in packed_tail {
-                    specs.push(sp);
+                for (&idx, (sp, off_i, wlen)) in plan.streamed.iter().zip(packed_tail) {
+                    specs[idx] = Some(sp);
                     spans.push((off_i, wlen));
                 }
                 offloaded_pinned = Some((pbuf, spans));
@@ -499,15 +495,13 @@ impl BlockStreamer {
                     // blocks through the 2 small pinned `ping_pong` DMA slots.
                     Some(ping_pong)
                 };
-                return Ok((
-                    specs,
-                    Self {
+                let mut streamer = Self {
                         backend: Arc::clone(backend),
                         num_blocks,
                         num_resident,
                         resident_storage: ResidentStorage::VarArena { arenas, locs },
                         stream_slots,
-                        spread_streamed: Vec::new(),
+                        spread_streamed: if spread { plan.streamed } else { Vec::new() },
                         host_slots,
                         offloaded_pinned,
                         offloaded_blobs,
@@ -527,8 +521,14 @@ impl BlockStreamer {
                         last_resume_time: std::time::Duration::ZERO,
                         steps_this_run: 0,
                         steps_last_run: None,
-                    },
-                ));
+                };
+                if spread && !registered {
+                    // Spread blocks cannot stream from a host buffer the device cannot read
+                    // directly, so the blocks are laid out again with the tail streaming.
+                    streamer.park_to_pinned_host()?;
+                    streamer.resume_from_pinned_host(headroom_bytes)?;
+                }
+                return Ok((in_block_order(specs), streamer));
             } else {
                 need_host_slots = true;
                 let tail: Vec<(Spec, Vec<u8>)> = (num_resident..num_blocks)
@@ -536,8 +536,8 @@ impl BlockStreamer {
                     .map(&pack_offloaded_vec)
                     .collect::<Result<Vec<_>>>()?;
                 offloaded_blobs.reserve(tail.len());
-                for (sp, bl) in tail {
-                    specs.push(sp);
+                for (idx, (sp, bl)) in (num_resident..num_blocks).zip(tail) {
+                    specs[idx] = Some(sp);
                     offloaded_blobs.push(bl);
                 }
             }
@@ -552,7 +552,7 @@ impl BlockStreamer {
         };
 
         Ok((
-            specs,
+            in_block_order(specs),
             Self {
                 backend: Arc::clone(backend),
                 num_blocks,
@@ -1110,6 +1110,24 @@ impl BlockStreamer {
         }
     }
 
+    /// The block held at each position of the resident storage.
+    fn resident_block_indices(&self) -> Vec<usize> {
+        if self.spread_streamed.is_empty() {
+            (0..self.num_resident).collect()
+        } else {
+            (0..self.num_blocks).filter(|i| self.spread_streamed.binary_search(i).is_err()).collect()
+        }
+    }
+
+    /// The streamed blocks in the order their host copies are stored.
+    fn streamed_block_indices(&self) -> Vec<usize> {
+        if self.spread_streamed.is_empty() {
+            (self.num_resident..self.num_blocks).collect()
+        } else {
+            self.spread_streamed.clone()
+        }
+    }
+
     pub fn block_caps_bytes(&self) -> Vec<usize> {
         if let Some((_, all_spans, _)) = &self.parked_mirror {
             return all_spans.iter().map(|&(_, l)| l).collect();
@@ -1117,8 +1135,8 @@ impl BlockStreamer {
         if let Some(all_spans) = &self.evicted_spans {
             return all_spans.iter().map(|&(_, l)| l).collect();
         }
-        let mut lens = Vec::with_capacity(self.num_blocks);
-        for i in 0..self.num_resident {
+        let mut lens = vec![0usize; self.num_blocks];
+        for (i, block) in self.resident_block_indices().into_iter().enumerate() {
             let l = match &self.resident_storage {
                 ResidentStorage::Blocks(v) => v[i].len_bytes(),
                 ResidentStorage::Arena {
@@ -1142,15 +1160,15 @@ impl BlockStreamer {
                     end.saturating_sub(off)
                 }
             };
-            lens.push(l);
+            lens[block] = l;
         }
-        for s_idx in 0..(self.num_blocks - self.num_resident) {
+        for (s_idx, block) in self.streamed_block_indices().into_iter().enumerate() {
             let l = if let Some((_, spans)) = &self.offloaded_pinned {
                 spans[s_idx].1
             } else {
                 self.offloaded_blobs[s_idx].len()
             };
-            lens.push(l);
+            lens[block] = l;
         }
         lens
     }
@@ -1193,6 +1211,7 @@ impl BlockStreamer {
             // Nothing is queued on the DMA stream here, so the device blocks can go at once.
             self.resident_storage = ResidentStorage::Blocks(Vec::new());
             self.num_resident = 0;
+            self.spread_streamed.clear();
             self.stream_slots.clear();
             self.host_slots = None;
             self.offloaded_pinned = None;
@@ -1206,7 +1225,9 @@ impl BlockStreamer {
 
         // Fault 2 MiB hugepages in parallel across all CPU cores (and copy any host tail blocks at the same time).
         let num_res = self.num_resident;
-        let res_byte_end = if num_res < all_spans.len() {
+        let resident = self.resident_block_indices();
+        let streamed = self.streamed_block_indices();
+        let res_byte_end = if num_res < all_spans.len() && self.spread_streamed.is_empty() {
             all_spans[num_res].0
         } else {
             total_cap
@@ -1222,8 +1243,8 @@ impl BlockStreamer {
         if num_res < self.num_blocks {
             if let Some((old_pbuf, old_spans)) = &self.offloaded_pinned {
                 let src_base = old_pbuf.as_slice().as_ptr() as usize;
-                (0..(self.num_blocks - num_res)).into_par_iter().for_each(|s_idx| {
-                    let (dst_off, len) = all_spans[num_res + s_idx];
+                (0..streamed.len()).into_par_iter().for_each(|s_idx| {
+                    let (dst_off, len) = all_spans[streamed[s_idx]];
                     let (src_off, _) = old_spans[s_idx];
                     unsafe {
                         std::ptr::copy_nonoverlapping(
@@ -1235,8 +1256,8 @@ impl BlockStreamer {
                 });
             } else {
                 let blobs = &self.offloaded_blobs;
-                (0..(self.num_blocks - num_res)).into_par_iter().for_each(|s_idx| {
-                    let (dst_off, len) = all_spans[num_res + s_idx];
+                (0..streamed.len()).into_par_iter().for_each(|s_idx| {
+                    let (dst_off, len) = all_spans[streamed[s_idx]];
                     let src = &blobs[s_idx];
                     unsafe {
                         std::ptr::copy_nonoverlapping(src.as_ptr(), (base_addr + dst_off) as *mut u8, len);
@@ -1266,7 +1287,7 @@ impl BlockStreamer {
         match &mut old_storage {
             ResidentStorage::Blocks(v) => {
                 for (i, blk) in v.iter_mut().take(num_res).enumerate() {
-                    let (dst_off, len) = all_spans[i];
+                    let (dst_off, len) = all_spans[resident[i]];
                     pbuf.copy_from_vmm(dst_off, len, blk, 0, dma_stream)?;
                     if is_uma {
                         self.backend.sync_dma()?;
@@ -1285,7 +1306,7 @@ impl BlockStreamer {
                 if in_arena > 0 {
                     let ar = arena.as_ref().unwrap();
                     for i in 0..in_arena {
-                        let (dst_off, len) = all_spans[i];
+                        let (dst_off, len) = all_spans[resident[i]];
                         pbuf.copy_from_vmm(dst_off, len, ar, i * stride, dma_stream)?;
                     }
                     if is_uma {
@@ -1300,7 +1321,7 @@ impl BlockStreamer {
                     if i >= num_res {
                         break;
                     }
-                    let (dst_off, len) = all_spans[i];
+                    let (dst_off, len) = all_spans[resident[i]];
                     pbuf.copy_from_vmm(dst_off, len, blk, 0, dma_stream)?;
                     if is_uma {
                         self.backend.sync_dma()?;
@@ -1311,7 +1332,7 @@ impl BlockStreamer {
             ResidentStorage::VarArena { arenas, locs } => {
                 let mut cur_chunk: Option<usize> = None;
                 for i in 0..num_res {
-                    let (dst_off, len) = all_spans[i];
+                    let (dst_off, len) = all_spans[resident[i]];
                     let (c, off) = locs[i];
                     if is_uma {
                         if let Some(prev_c) = cur_chunk {
@@ -1338,6 +1359,7 @@ impl BlockStreamer {
         drop(old_storage);
 
         self.num_resident = 0;
+        self.spread_streamed.clear();
         self.stream_slots.clear();
         self.host_slots = None;
         self.offloaded_pinned = None;
