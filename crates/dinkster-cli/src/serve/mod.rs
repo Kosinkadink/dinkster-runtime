@@ -51,7 +51,7 @@ use dinkster_nn::{
         ControlLatentKeyframeGroup, ControlScheduleDeviceTable, ControlSlotEnvelope,
         ControlTimestepKeyframe, ControlTimestepKeyframeGroup, ControlWeightCurve, ControlWeights,
     },
-    orchestrator::ParkableStage,
+    orchestrator::{release_stage_vram, ParkableStage},
     runtime_ext::{
         AttentionConfig, ContextFuseKind, ContextScheduleKind, ContextWindowConfig,
         DenseAttentionKind, StepCacheConfig, StepCacheKind, StepCacheStats,
@@ -495,6 +495,61 @@ impl DaemonState {
             }
         }
         Ok(freed)
+    }
+
+    /// Gives up to `need_bytes` of this card's device memory to another process that asked
+    /// the memory ledger, and returns the bytes given up. Diffusion engines that stream their
+    /// blocks shrink first and stay loaded; if that is not enough every stage is parked.
+    fn release_vram_for_request(&mut self, need_bytes: usize) -> usize {
+        let Some(backend) = self.backend.clone() else {
+            return 0;
+        };
+        let mut freed = 0usize;
+        macro_rules! shrink {
+            ($map:expr) => {
+                for s in $map.values_mut() {
+                    if freed >= need_bytes {
+                        break;
+                    }
+                    let held = backend.allocated_vram_bytes();
+                    let stage: &mut dyn ParkableStage = &mut s.engine;
+                    freed += release_stage_vram(&backend, stage, held, need_bytes - freed).unwrap_or(0);
+                }
+            };
+        }
+        for s in self.unified_diffusion_engines.values_mut() {
+            if freed >= need_bytes {
+                break;
+            }
+            let held = backend.allocated_vram_bytes();
+            let stage: &mut dyn ParkableStage = s.engine.as_mut();
+            freed += release_stage_vram(&backend, stage, held, need_bytes - freed).unwrap_or(0);
+        }
+        shrink!(self.flux_engines);
+        shrink!(self.wan_engines);
+        shrink!(self.unet_engines);
+        shrink!(self.h3_engines);
+        if freed < need_bytes {
+            freed += self.force_park_other_stages("", "").unwrap_or(0);
+        }
+        freed
+    }
+
+    /// Releases the host RAM copies of parked diffusion engines that can read their weights
+    /// again from the checkpoint, and returns the bytes released.
+    fn evict_parked_host_copies(&mut self) -> usize {
+        let mut freed = 0usize;
+        for s in self.unified_diffusion_engines.values_mut() {
+            if s.engine.is_parked() {
+                freed += s.engine.evict_host_copy();
+            }
+        }
+        for s in self.flux_engines.values_mut() {
+            if s.engine.is_parked() {
+                freed += s.engine.evict_host_copy();
+            }
+        }
+        freed
     }
 
     fn is_stage_hot(&self, kind: &str, digest: &str) -> bool {

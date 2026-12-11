@@ -90,6 +90,40 @@ using NvmlGetByPciFn = int (*)(const char*, void**);
 using NvmlGetByIdxFn = int (*)(unsigned int, void**);
 using NvmlGetMemFn = int (*)(void*, NvmlMemInfo*);
 
+// nvmlProcessInfo_t as taken by nvmlDeviceGetComputeRunningProcesses_v3.
+struct NvmlProcessInfo {
+    unsigned int pid;
+    unsigned long long used_gpu_memory;
+    unsigned int gpu_instance_id;
+    unsigned int compute_instance_id;
+};
+using NvmlGetProcsFn = int (*)(void*, unsigned int*, NvmlProcessInfo*);
+
+// Device bytes NVML attributes to this process on `dev`. False when the driver does not report
+// per-process memory (WDDM) or does not list this process: it has no context on the card yet,
+// or it runs in a PID namespace NVML does not see into.
+static bool query_own_nvml_used_bytes(NvmlGetProcsFn fn, void* dev, size_t* out_bytes) {
+    if (!fn || !dev) return false;
+    static NvmlProcessInfo infos[1024];
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    unsigned int count = 1024;
+    if (fn(dev, &count, infos) != 0) return false;
+#ifdef _WIN32
+    const unsigned int self = (unsigned int)GetCurrentProcessId();
+#else
+    const unsigned int self = (unsigned int)getpid();
+#endif
+    for (unsigned int i = 0; i < count && i < 1024; ++i) {
+        if (infos[i].pid == self) {
+            if (infos[i].used_gpu_memory == ~0ULL) return false;
+            *out_bytes = (size_t)infos[i].used_gpu_memory;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void* load_dyn_symbol(void* lib, const char* sym) {
 #ifdef _WIN32
     return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(lib), sym));
@@ -447,7 +481,44 @@ static uint32_t open_wddm_adapter_for_cuda_dev(CUdevice cu_dev, int* out_mode) {
 // ============================================================================
 
 static std::atomic<size_t> g_pinned_host_bytes{0};
+
+// The shared memory ledger learns this process's page-locked total, and reports what other
+// live processes hold, through two callbacks installed by dk_cuda_set_pinned_ledger_hooks.
+typedef uint64_t (*DkPeerPinnedBytesFn)(void);
+typedef void (*DkPublishPinnedBytesFn)(uint64_t);
+static std::atomic<DkPeerPinnedBytesFn> g_peer_pinned_fn{nullptr};
+static std::atomic<DkPublishPinnedBytesFn> g_publish_pinned_fn{nullptr};
+
+// Signed change of the device bytes one context holds, keyed by the ledger index of its card.
+typedef void (*DkPublishVramDeltaFn)(int, int64_t);
+static std::atomic<DkPublishVramDeltaFn> g_publish_vram_delta_fn{nullptr};
+
+static void publish_pinned_host_bytes() {
+    if (DkPublishPinnedBytesFn fn = g_publish_pinned_fn.load(std::memory_order_acquire)) {
+        // Read and store under one lock so the last store always carries the latest count.
+        static std::mutex mu;
+        std::lock_guard<std::mutex> lk(mu);
+        fn((uint64_t)g_pinned_host_bytes.load(std::memory_order_relaxed));
+    }
+}
+
+static void pinned_host_bytes_add(size_t n) {
+    g_pinned_host_bytes.fetch_add(n, std::memory_order_relaxed);
+    publish_pinned_host_bytes();
+}
+
+static void pinned_host_bytes_sub(size_t n) {
+    size_t prev = g_pinned_host_bytes.load(std::memory_order_relaxed);
+    while (prev > 0) {
+        size_t next = (prev > n) ? (prev - n) : 0;
+        if (g_pinned_host_bytes.compare_exchange_weak(prev, next, std::memory_order_relaxed)) break;
+    }
+    publish_pinned_host_bytes();
+}
 static std::atomic<size_t> g_wddm_nonlocal_budget_hint{0};
+// WDDM adapter of the most recently initialised discrete device, for checks made without a
+// context (0 on bare-metal Linux and after that device is destroyed).
+static std::atomic<uint32_t> g_wddm_adapter_hint{0};
 
 static void query_os_host_ram(size_t* out_total, size_t* out_avail) {
     size_t total_b = 0;
@@ -689,10 +760,15 @@ struct DkCudaContext {
     size_t context_overhead_bytes;
     size_t allocated_bytes;
     size_t peak_allocated_bytes;
+    int ledger_dev_idx = -1;
 
     void* nvml_lib;
     void* nvml_dev;
     NvmlGetMemFn nvml_get_mem;
+    NvmlGetProcsFn nvml_get_procs = nullptr;
+    // True when NVML reports this process's own bytes on the card; the overhead and the
+    // hardware delta then exclude what other processes take on the same card.
+    bool nvml_per_process = false;
     size_t nvml_baseline_used;
 
     int wddm_mode; // 0 = bare-metal/TCC, 1 = Windows D3DKMT, 2 = WSL2 /dev/dxg D3DKMT
@@ -739,8 +815,53 @@ int dk_cuda_device_count() {
     return count;
 }
 
+// Writes the PCI address of the card this process enumerates as `ordinal`, without creating a
+// context on it. Nonzero when there is no such card or the driver reports no PCI address.
+int dk_cuda_ordinal_pci_bus_id(int ordinal, char* out, int len) {
+    if (!out || len < 13 || ordinal < 0) return -1;
+    if (cuInit(0) != CUDA_SUCCESS) return -2;
+    CUdevice dev = 0;
+    if (cuDeviceGet(&dev, ordinal) != CUDA_SUCCESS) return -3;
+    return cuDeviceGetPCIBusId(out, len, dev) == CUDA_SUCCESS ? 0 : 1;
+}
+
 void dk_cuda_bind_thread(DkCudaContext* ctx) {
     bind_ctx(ctx);
+}
+
+static void publish_vram_delta(DkCudaContext* ctx, int64_t delta) {
+    if (ctx->ledger_dev_idx < 0 || delta == 0) return;
+    if (DkPublishVramDeltaFn fn = g_publish_vram_delta_fn.load(std::memory_order_acquire)) {
+        fn(ctx->ledger_dev_idx, delta);
+    }
+}
+
+void dk_cuda_set_vram_ledger_hook(DkPublishVramDeltaFn publish) {
+    g_publish_vram_delta_fn.store(publish, std::memory_order_release);
+}
+
+// Writes the card's PCI address as "dddd:bb:dd.f" and its 16-byte device UUID. Returns nonzero
+// when the driver reports no PCI address (the UUID is then the only key), -1 on bad arguments.
+int dk_cuda_device_identity(DkCudaContext* ctx, char* out_pci, int pci_len, uint8_t* out_uuid) {
+    if (!ctx || !out_pci || pci_len < 13 || !out_uuid) return -1;
+    memset(out_uuid, 0, 16);
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, ctx->device_ordinal) == cudaSuccess) {
+        memcpy(out_uuid, prop.uuid.bytes, 16);
+    } else {
+        (void)cudaGetLastError();
+    }
+    return cuDeviceGetPCIBusId(out_pci, pci_len, ctx->cu_dev) == CUDA_SUCCESS ? 0 : 1;
+}
+
+// Starts reporting this context's device bytes under ledger device `dev_idx`, beginning with
+// what it holds now. A negative index stops reporting and withdraws what was reported.
+void dk_cuda_set_ledger_device(DkCudaContext* ctx, int dev_idx) {
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    publish_vram_delta(ctx, -(int64_t)ctx->allocated_bytes);
+    ctx->ledger_dev_idx = dev_idx;
+    publish_vram_delta(ctx, (int64_t)ctx->allocated_bytes);
 }
 
 int dk_cuda_device_ordinal(DkCudaContext* ctx) {
@@ -766,6 +887,8 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
     void* nvml_dev = nullptr;
     NvmlGetMemFn nvml_get_mem = nullptr;
     size_t nvml_base = 0;
+    NvmlGetProcsFn nvml_get_procs = nullptr;
+    size_t own_base = 0;
     if (nvml_lib) {
         auto fn_init = reinterpret_cast<NvmlInitFn>(load_dyn_symbol(nvml_lib, "nvmlInit_v2"));
         auto fn_pci = reinterpret_cast<NvmlGetByPciFn>(load_dyn_symbol(nvml_lib, "nvmlDeviceGetHandleByPciBusId_v2"));
@@ -814,6 +937,10 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
                 if (nvml_get_mem(nvml_dev, &info) == 0) {
                     nvml_base = (size_t)info.used;
                 }
+                nvml_get_procs = reinterpret_cast<NvmlGetProcsFn>(
+                    load_dyn_symbol(nvml_lib, "nvmlDeviceGetComputeRunningProcesses_v3"));
+                // Not listed yet means no context on this card yet: 0 bytes.
+                (void)query_own_nvml_used_bytes(nvml_get_procs, nvml_dev, &own_base);
             }
         }
     }
@@ -878,6 +1005,7 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
                 ctx->nonlocal_baseline_bytes = (size_t)nonloc.CurrentUsage;
                 if (nonloc.Budget > 0) {
                     g_wddm_nonlocal_budget_hint.store((size_t)nonloc.Budget, std::memory_order_relaxed);
+                    g_wddm_adapter_hint.store(ctx->wddm_adapter, std::memory_order_relaxed);
                 }
                 if (ctx->is_integrated == 0 && loc.Budget > 0) {
                     size_t wddm_safe = (loc.Budget > ctx->wddm_headroom_bytes)
@@ -941,6 +1069,16 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
             cur_nvml = (size_t)info.used;
         }
     }
+    // Prefer this process's own bytes: the device-wide reading also moves when another process
+    // allocates on the card while this context is being created.
+    size_t own_now = 0;
+    if (query_own_nvml_used_bytes(nvml_get_procs, ctx->nvml_dev, &own_now)) {
+        ctx->nvml_get_procs = nvml_get_procs;
+        ctx->nvml_per_process = true;
+        ctx->nvml_baseline_used = own_base;
+        cur_nvml = own_now;
+        nvml_base = own_base;
+    }
     size_t measured_ctx = (cur_nvml > nvml_base) ? (cur_nvml - nvml_base) : (320ULL << 20);
     // Reserve extra cushion for CUDA driver page-tables/module lazy loading under tight VRAM budgets
     // so external NVML delta never creeps above `budget_bytes`.
@@ -971,6 +1109,7 @@ int dk_cuda_init(size_t budget_bytes, DkCudaContext** out_ctx) {
 
 void dk_cuda_destroy(DkCudaContext* ctx) {
     if (!ctx) return;
+    dk_cuda_set_ledger_device(ctx, -1);
     bind_ctx(ctx);
     cudaStreamSynchronize(ctx->compute_stream);
     cudaStreamSynchronize(ctx->dma_stream);
@@ -987,7 +1126,7 @@ void dk_cuda_destroy(DkCudaContext* ctx) {
         if (ctx->stage_ring_ev[s]) cudaEventDestroy(ctx->stage_ring_ev[s]);
         if (ctx->stage_ring_buf[s]) {
             cudaFreeHost(ctx->stage_ring_buf[s]);
-            g_pinned_host_bytes.fetch_sub(ctx->stage_ring_chunk_bytes, std::memory_order_relaxed);
+            pinned_host_bytes_sub(ctx->stage_ring_chunk_bytes);
         }
     }
     if (ctx->lt_workspace) {
@@ -1001,6 +1140,8 @@ void dk_cuda_destroy(DkCudaContext* ctx) {
     if (ctx->wddm_adapter != 0) {
         const WddmD3dkmtApi& w = get_wddm_api();
         if (w.close_adapter) {
+            uint32_t hinted = ctx->wddm_adapter;
+            g_wddm_adapter_hint.compare_exchange_strong(hinted, 0, std::memory_order_relaxed);
             DkD3dkmtCloseAdapter ca{ctx->wddm_adapter};
             w.close_adapter(&ca);
         }
@@ -1015,6 +1156,13 @@ void dk_cuda_destroy(DkCudaContext* ctx) {
 
 size_t dk_cuda_nvml_delta_bytes(DkCudaContext* ctx) {
     if (!ctx || !ctx->nvml_dev || !ctx->nvml_get_mem) return ctx ? ctx->allocated_bytes : 0;
+    if (ctx->nvml_per_process) {
+        size_t own = 0;
+        if (query_own_nvml_used_bytes(ctx->nvml_get_procs, ctx->nvml_dev, &own)) {
+            return (own > ctx->nvml_baseline_used) ? (own - ctx->nvml_baseline_used) : 0;
+        }
+        return ctx->allocated_bytes;
+    }
     NvmlMemInfo info{};
     if (ctx->nvml_get_mem(ctx->nvml_dev, &info) != 0) return ctx->allocated_bytes;
     return (info.used > ctx->nvml_baseline_used) ? (size_t)(info.used - ctx->nvml_baseline_used) : 0;
@@ -1276,6 +1424,7 @@ int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* o
             return -100; // Hard VRAM budget exceeded!
         }
         ctx->allocated_bytes += aligned;
+        publish_vram_delta(ctx, (int64_t)aligned);
         if (ctx->allocated_bytes > ctx->peak_allocated_bytes) {
             ctx->peak_allocated_bytes = ctx->allocated_bytes;
         }
@@ -1285,6 +1434,7 @@ int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* o
     if (cuMemAddressReserve(&dptr, aligned, gran, 0, 0) != CUDA_SUCCESS) {
         std::lock_guard<std::mutex> lk(ctx->mu);
         ctx->allocated_bytes -= aligned;
+        publish_vram_delta(ctx, -(int64_t)aligned);
         return -101;
     }
 
@@ -1298,6 +1448,7 @@ int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* o
         cuMemAddressFree(dptr, aligned);
         std::lock_guard<std::mutex> lk(ctx->mu);
         ctx->allocated_bytes -= aligned;
+        publish_vram_delta(ctx, -(int64_t)aligned);
         return -102;
     }
 
@@ -1306,6 +1457,7 @@ int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* o
         cuMemAddressFree(dptr, aligned);
         std::lock_guard<std::mutex> lk(ctx->mu);
         ctx->allocated_bytes -= aligned;
+        publish_vram_delta(ctx, -(int64_t)aligned);
         return -103;
     }
 
@@ -1334,6 +1486,7 @@ int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* o
             cuMemAddressFree(dptr, aligned);
             std::lock_guard<std::mutex> lk(ctx->mu);
             ctx->allocated_bytes -= aligned;
+            publish_vram_delta(ctx, -(int64_t)aligned);
             return -104;
         }
     }
@@ -1350,6 +1503,7 @@ int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* o
                 cuMemAddressFree(dptr, aligned);
                 std::lock_guard<std::mutex> lk(ctx->mu);
                 ctx->allocated_bytes -= aligned;
+            publish_vram_delta(ctx, -(int64_t)aligned);
                 return -105;
             }
         }
@@ -1372,6 +1526,7 @@ int dk_vmm_free(DkCudaContext* ctx, void* ptr, size_t mapped_bytes, uint64_t han
     std::lock_guard<std::mutex> lk(ctx->mu);
     if (ctx->allocated_bytes >= mapped_bytes) {
         ctx->allocated_bytes -= mapped_bytes;
+        publish_vram_delta(ctx, -(int64_t)mapped_bytes);
     }
     return 0;
 }
@@ -1498,6 +1653,7 @@ int dk_ipc_alloc_exportable(
             return -100;
         }
         ctx->allocated_bytes += aligned;
+        publish_vram_delta(ctx, (int64_t)aligned);
         if (ctx->allocated_bytes > ctx->peak_allocated_bytes) {
             ctx->peak_allocated_bytes = ctx->allocated_bytes;
         }
@@ -1507,6 +1663,7 @@ int dk_ipc_alloc_exportable(
         (void)cudaGetLastError();
         std::lock_guard<std::mutex> lk(ctx->mu);
         ctx->allocated_bytes -= aligned;
+        publish_vram_delta(ctx, -(int64_t)aligned);
         return -101;
     }
     cudaIpcMemHandle_t h{};
@@ -1515,6 +1672,7 @@ int dk_ipc_alloc_exportable(
         cudaFree(dptr);
         std::lock_guard<std::mutex> lk(ctx->mu);
         ctx->allocated_bytes -= aligned;
+        publish_vram_delta(ctx, -(int64_t)aligned);
         return -102;
     }
     memcpy(out_handle_64, &h, 64);
@@ -1530,8 +1688,15 @@ int dk_ipc_free_exportable(DkCudaContext* ctx, void* ptr, size_t aligned_bytes) 
     std::lock_guard<std::mutex> lk(ctx->mu);
     if (ctx->allocated_bytes >= aligned_bytes) {
         ctx->allocated_bytes -= aligned_bytes;
+        publish_vram_delta(ctx, -(int64_t)aligned_bytes);
     }
     return 0;
+}
+
+void dk_cuda_set_pinned_ledger_hooks(DkPeerPinnedBytesFn peer, DkPublishPinnedBytesFn publish) {
+    g_peer_pinned_fn.store(peer, std::memory_order_release);
+    g_publish_pinned_fn.store(publish, std::memory_order_release);
+    publish_pinned_host_bytes();
 }
 
 int dk_host_alloc_mapped_portable(size_t bytes, void** out_host_ptr, void** out_dev_ptr) {
@@ -1560,7 +1725,7 @@ int dk_host_alloc_pinned(size_t bytes, void** out_ptr) {
         (void)cudaGetLastError();
         return -1;
     }
-    g_pinned_host_bytes.fetch_add(req, std::memory_order_relaxed);
+    pinned_host_bytes_add(req);
     return 0;
 }
 
@@ -1568,11 +1733,7 @@ void dk_host_free_pinned_sized(void* ptr, size_t bytes) {
     if (ptr) {
         cudaFreeHost(ptr);
         size_t req = (bytes > 0) ? bytes : 64;
-        size_t prev = g_pinned_host_bytes.load(std::memory_order_relaxed);
-        while (prev > 0) {
-            size_t next = (prev > req) ? (prev - req) : 0;
-            if (g_pinned_host_bytes.compare_exchange_weak(prev, next, std::memory_order_relaxed)) break;
-        }
+        pinned_host_bytes_sub(req);
     }
 }
 
@@ -1603,14 +1764,26 @@ int dk_host_register_pinned(void* ptr, size_t mapped_bytes) {
     if (!ptr || mapped_bytes == 0) return -1;
     size_t quota = compute_pinned_host_quota_bytes();
     size_t used = g_pinned_host_bytes.load(std::memory_order_relaxed);
+    if (DkPeerPinnedBytesFn peer = g_peer_pinned_fn.load(std::memory_order_acquire)) {
+        used += (size_t)peer();
+    }
     if (used + mapped_bytes > quota) {
         return -106; // Pinned host aperture quota reached; caller uses double-buffered staging ring!
+    }
+    // Under WDDM, page-locked memory is charged to the adapter's NonLocal segment whoever
+    // pinned it; stop at 85% of that budget so the driver never fails a later DMA mapping.
+    if (uint32_t adapter = g_wddm_adapter_hint.load(std::memory_order_relaxed)) {
+        DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
+        if (query_d3dkmt_segments(adapter, &loc, &nonloc) && nonloc.Budget > 0 &&
+            nonloc.CurrentUsage + mapped_bytes > (nonloc.Budget / 100) * 85) {
+            return -106;
+        }
     }
     if (cudaHostRegister(ptr, mapped_bytes, cudaHostRegisterPortable) != cudaSuccess) {
         (void)cudaGetLastError();
         return -1;
     }
-    g_pinned_host_bytes.fetch_add(mapped_bytes, std::memory_order_relaxed);
+    pinned_host_bytes_add(mapped_bytes);
     return 0;
 }
 
@@ -1619,11 +1792,7 @@ void dk_host_free_huge(void* ptr, size_t mapped_bytes, int is_registered) {
     if (is_registered) {
         cudaHostUnregister(ptr);
         (void)cudaGetLastError();
-        size_t prev = g_pinned_host_bytes.load(std::memory_order_relaxed);
-        while (prev > 0) {
-            size_t next = (prev > mapped_bytes) ? (prev - mapped_bytes) : 0;
-            if (g_pinned_host_bytes.compare_exchange_weak(prev, next, std::memory_order_relaxed)) break;
-        }
+        pinned_host_bytes_sub(mapped_bytes);
     }
 #ifdef _WIN32
     VirtualFree(ptr, 0, MEM_RELEASE);
@@ -1641,7 +1810,7 @@ static bool ensure_stage_ring(DkCudaContext* ctx) {
                 (void)cudaGetLastError();
                 return false;
             }
-            g_pinned_host_bytes.fetch_add(ctx->stage_ring_chunk_bytes, std::memory_order_relaxed);
+            pinned_host_bytes_add(ctx->stage_ring_chunk_bytes);
         }
         if (!ctx->stage_ring_ev[s]) {
             if (cudaEventCreateWithFlags(&ctx->stage_ring_ev[s], cudaEventDisableTiming) != cudaSuccess) {

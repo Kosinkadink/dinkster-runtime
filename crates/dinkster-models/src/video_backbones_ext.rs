@@ -1065,6 +1065,7 @@ impl HunyuanVideoEngine {
             }
             self.streamer.invalidate_graphs();
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, aligned)?);
             self.scratch_cap = aligned;
         }
@@ -1080,6 +1081,7 @@ impl HunyuanVideoEngine {
             }
             self.streamer.invalidate_graphs();
             self.pe_vmm = None;
+            self.pe_cap = 0;
             self.pe_vmm = Some(VmmAllocation::alloc(&self.backend, bytes)?);
             self.pe_cap = bytes;
         }
@@ -3681,6 +3683,7 @@ impl CosmosEngine {
             }
             self.streamer.invalidate_graphs();
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, aligned)?);
             self.scratch_cap = aligned;
         }
@@ -3809,6 +3812,7 @@ impl CosmosEngine {
             }
             self.streamer.invalidate_graphs();
             self.rope_extra_vmm = None;
+            self.rope_extra_cap = 0;
             self.rope_extra_vmm = Some(VmmAllocation::alloc(&self.backend, total.max(256))?);
             self.rope_extra_cap = total.max(256);
         }
@@ -5100,6 +5104,7 @@ impl Mochi1Engine {
             }
             self.streamer.invalidate_graphs();
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, aligned)?);
             self.scratch_cap = aligned;
         }
@@ -5158,6 +5163,7 @@ impl Mochi1Engine {
             }
             self.streamer.invalidate_graphs();
             self.rope_vmm = None;
+            self.rope_cap = 0;
             self.rope_vmm = Some(VmmAllocation::alloc(&self.backend, total)?);
             self.rope_cap = total;
         }
@@ -6514,6 +6520,7 @@ impl CogVideoX15Engine {
             }
             self.streamer.invalidate_graphs();
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, aligned)?);
             self.scratch_cap = aligned;
         }
@@ -6542,6 +6549,7 @@ impl CogVideoX15Engine {
             }
             self.streamer.invalidate_graphs();
             self.pe_vmm = None;
+            self.pe_cap = 0;
             self.pe_vmm = Some(VmmAllocation::alloc(&self.backend, bytes)?);
             self.pe_cap = bytes;
         }

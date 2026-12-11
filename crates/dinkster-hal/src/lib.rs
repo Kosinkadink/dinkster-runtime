@@ -52,6 +52,8 @@ pub enum BackendKind {
     Cpu = 5,
 }
 
+pub mod ledger;
+
 pub mod traits;
 pub use traits::*;
 
@@ -588,6 +590,10 @@ impl CudaBackend {
             );
         }
         vtable::note_opened_backend_kind(kind);
+        #[cfg(dk_has_cuda_hal)]
+        if kind == BackendKind::Cuda {
+            ledger::bind_cuda_context(raw, device_ordinal);
+        }
         let be = Arc::new(Self {
             raw: unsafe { NonNull::new_unchecked(raw) },
             kind,
@@ -1156,6 +1162,46 @@ impl Drop for GpuEvent {
     }
 }
 
+/// A device allocation of `bytes` that failed because the card had no room for it, after this
+/// process's idle holders and the other processes on the memory ledger were asked to make room.
+#[derive(Debug)]
+pub struct DeviceMemoryShort {
+    pub bytes: usize,
+    message: String,
+}
+
+impl std::fmt::Display for DeviceMemoryShort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DeviceMemoryShort {}
+
+impl CudaBackend {
+    /// Asks this process's idle holders, then the other processes on the memory ledger, to free
+    /// `bytes` of this card's memory, and returns how much freer the card is afterwards.
+    pub fn ask_for_device_memory(&self, bytes: usize) -> usize {
+        let mut req = ledger::ReclaimRequest::default();
+        if let Some(dev) = ledger::device_index_for(self.kind, self.device_ordinal()) {
+            req.need_vram_bytes[dev] = bytes as u64;
+        }
+        let free_before = self.free_hardware_vram_bytes();
+        let gained = || self.free_hardware_vram_bytes().saturating_sub(free_before);
+        let enough = || gained() >= bytes;
+        ledger::run_local_reclaimers(&req, true);
+        if !enough() {
+            // Other processes are asked only for what this one could not free itself.
+            let local = gained();
+            for need in req.need_vram_bytes.iter_mut() {
+                *need = need.saturating_sub(local as u64);
+            }
+            ledger::request_peer_reclaim(&req, ledger::PEER_RECLAIM_WAIT, enough);
+        }
+        gained()
+    }
+}
+
 /// Physical VMM allocation (`cuMemAddressReserve` + `cuMemCreate` + `cuMemMap`) that
 /// releases 100% of physical VRAM immediately on drop (zero caching-allocator retention).
 pub struct VmmAllocation {
@@ -1174,16 +1220,28 @@ impl VmmAllocation {
         let mut ptr = std::ptr::null_mut();
         let mut mapped = 0usize;
         let mut handle = 0u64;
-        let rc = unsafe {
+        let mut try_alloc = || unsafe {
             (backend.hal.vmm_alloc)(backend.raw.as_ptr(), bytes, &mut ptr, &mut mapped, &mut handle)
         };
+        let mut rc = try_alloc();
+        // -102 (the driver has no memory left) and -105 (refused to avoid spilling) mean the card
+        // is short, not this backend's budget: ask for the memory and try once more.
+        let card_short = |rc: i32| rc == -102 || rc == -105;
+        if card_short(rc) {
+            backend.ask_for_device_memory(bytes);
+            rc = try_alloc();
+        }
         if rc != 0 || ptr.is_null() {
-            bail!(
+            let message = format!(
                 "VMM alloc of {:.2} MiB refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB)",
                 bytes as f64 / (1024.0 * 1024.0),
                 backend.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
                 backend.vram_budget_bytes() as f64 / (1024.0 * 1024.0),
             );
+            if card_short(rc) {
+                return Err(anyhow::Error::new(DeviceMemoryShort { bytes, message }));
+            }
+            bail!(message);
         }
         Ok(Self {
             backend: Arc::clone(backend),
@@ -2110,6 +2168,14 @@ mod ipc_tests {
             return;
         }
         let be = CudaBackend::new(2 << 30).unwrap();
+        #[cfg(dk_has_cuda_hal)]
+        if be.kind() == BackendKind::Cuda {
+            let counted: u64 = ledger::totals().vram_bytes.iter().sum();
+            assert!(
+                counted >= be.allocated_vram_bytes() as u64,
+                "a live context's device bytes must be in this process's ledger slot"
+            );
+        }
         let tel = be.memory_telemetry();
         assert_eq!(
             tel.nonlocal_spill_bytes, 0,

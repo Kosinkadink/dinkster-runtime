@@ -213,6 +213,7 @@ impl QwenImageDiffSynthBlockWiseEngine {
                 self.backend.sync_compute()?;
             }
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             let v = VmmAllocation::alloc(&self.backend, aligned)?;
             self.scratch_cap = aligned;
             self.scratch_vmm = Some(v);
@@ -290,6 +291,7 @@ impl QwenImageDiffSynthBlockWiseEngine {
                 self.backend.sync_compute()?;
             }
             self.y_vmm = None;
+            self.y_cap = 0;
             self.y_vmm = Some(VmmAllocation::alloc(&self.backend, y_bytes)?);
             self.y_cap = y_bytes;
         }
@@ -874,6 +876,7 @@ impl QwenImageFunControlEngine {
                 self.backend.sync_compute()?;
             }
             self.pe_vmm = None;
+            self.pe_cap_bytes = 0;
             self.pe_vmm = Some(VmmAllocation::alloc(&self.backend, needed)?);
             self.pe_cap_bytes = needed;
         }
@@ -893,6 +896,7 @@ impl QwenImageFunControlEngine {
                 self.backend.sync_compute()?;
             }
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, aligned)?);
             self.scratch_cap = aligned;
         }
@@ -906,6 +910,7 @@ impl QwenImageFunControlEngine {
                 self.backend.sync_compute()?;
             }
             self.residuals_vmm = None;
+            self.residuals_cap = 0;
             self.residuals_vmm = Some(VmmAllocation::alloc(&self.backend, aligned)?);
             self.residuals_cap = aligned;
         }
@@ -2255,6 +2260,7 @@ impl NextDiTFunControlEngine {
                 self.backend.sync_compute()?;
             }
             self.state_vmm = None;
+            self.state_cap = 0;
             self.state_vmm = Some(VmmAllocation::alloc(&self.backend, aligned)?);
             self.state_cap = aligned;
         }
@@ -2366,6 +2372,7 @@ impl NextDiTFunControlEngine {
                 self.backend.sync_compute()?;
             }
             self.cond_embed_vmm = None;
+            self.cond_embed_cap = 0;
             self.cond_embed_vmm = Some(VmmAllocation::alloc(&self.backend, embed_bytes)?);
             self.cond_embed_cap = embed_bytes;
         }

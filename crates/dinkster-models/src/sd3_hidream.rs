@@ -887,6 +887,7 @@ impl Sd3MmditEngine {
             self.warmed_sigs.clear();
             self.streamer.invalidate_graphs();
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, aligned)?);
             self.scratch_cap = aligned;
         }

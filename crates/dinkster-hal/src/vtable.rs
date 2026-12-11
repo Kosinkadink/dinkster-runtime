@@ -579,7 +579,7 @@ mod cuda_ffi {
     unsafe fn w_device_count() -> i32 { dk_cuda_device_count() }
     unsafe fn w_bind_thread(ctx: *mut RawCudaCtx) { dk_cuda_bind_thread(ctx) }
     unsafe fn w_device_ordinal(ctx: *mut RawCudaCtx) -> i32 { dk_cuda_device_ordinal(ctx) }
-    unsafe fn w_init_device(ord: i32, b: usize, out: *mut *mut RawCudaCtx) -> i32 { dk_cuda_init_device(ord, b, out) }
+    unsafe fn w_init_device(ord: i32, b: usize, out: *mut *mut RawCudaCtx) -> i32 { crate::ledger::ensure_cuda_pinned_hooks(); dk_cuda_init_device(ord, b, out) }
     unsafe fn w_destroy(ctx: *mut RawCudaCtx) { dk_cuda_destroy(ctx) }
     unsafe fn w_enable_p2p(ctxs: *const *mut RawCudaCtx, n: i32, out: *mut i32) -> i32 { dk_cuda_enable_p2p_clique(ctxs, n, out) }
     unsafe fn w_vmm_grant_peers(ctx: *mut RawCudaCtx, p: *mut c_void, m: usize) -> i32 { dk_vmm_grant_peers(ctx, p, m) }
@@ -609,11 +609,11 @@ mod cuda_ffi {
     unsafe fn w_lt_workspace(ctx: *mut RawCudaCtx, ob: *mut usize) -> *mut c_void { dk_cuda_lt_workspace(ctx, ob) }
     unsafe fn w_vmm_alloc(ctx: *mut RawCudaCtx, req: usize, p: *mut *mut c_void, m: *mut usize, h: *mut u64) -> i32 { dk_vmm_alloc(ctx, req, p, m, h) }
     unsafe fn w_vmm_free(ctx: *mut RawCudaCtx, p: *mut c_void, m: usize, h: u64) -> i32 { dk_vmm_free(ctx, p, m, h) }
-    unsafe fn w_host_alloc(b: usize, p: *mut *mut c_void) -> i32 { dk_host_alloc_pinned(b, p) }
+    unsafe fn w_host_alloc(b: usize, p: *mut *mut c_void) -> i32 { crate::ledger::ensure_cuda_pinned_hooks(); dk_host_alloc_pinned(b, p) }
     unsafe fn w_host_free(p: *mut c_void) { dk_host_free_pinned(p) }
     unsafe fn w_host_free_sized(p: *mut c_void, b: usize) { dk_host_free_pinned_sized(p, b) }
     unsafe fn w_host_huge(b: usize, p: *mut *mut c_void, m: *mut usize) -> i32 { dk_host_alloc_huge_unpinned(b, p, m) }
-    unsafe fn w_host_reg(p: *mut c_void, m: usize) -> i32 { dk_host_register_pinned(p, m) }
+    unsafe fn w_host_reg(p: *mut c_void, m: usize) -> i32 { crate::ledger::ensure_cuda_pinned_hooks(); dk_host_register_pinned(p, m) }
     unsafe fn w_host_free_huge(p: *mut c_void, m: usize, reg: i32) { dk_host_free_huge(p, m, reg) }
     unsafe fn w_h2d_staged(ctx: *mut RawCudaCtx, d: *mut c_void, s: *const c_void, b: usize, st: *mut c_void) -> i32 { dk_memcpy_h2d_staged(ctx, d, s, b, st) }
     unsafe fn w_d2h_staged(ctx: *mut RawCudaCtx, d: *mut c_void, s: *const c_void, b: usize, st: *mut c_void) -> i32 { dk_memcpy_d2h_staged(ctx, d, s, b, st) }

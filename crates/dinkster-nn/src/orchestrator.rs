@@ -313,6 +313,47 @@ pub trait ParkableStage: Send {
     fn park_to_host(&mut self) -> Result<usize>;
     /// Re-maps GPU VMM pages from pinned host RAM within `headroom_bytes`, returning bytes mapped on GPU.
     fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize>;
+    /// Releases the host RAM copy of a parked stage whose weights can be read again from its
+    /// checkpoint, returning the host bytes released. Stages that cannot reload release nothing.
+    fn evict_host_copy(&mut self) -> usize {
+        0
+    }
+    /// Device bytes the stage maps on demand while it runs (scratch, positional tables), which a
+    /// park releases and the next forward maps again.
+    fn transient_device_bytes(&self) -> usize {
+        0
+    }
+    /// Gives up `need_bytes` of device memory for another holder and returns the bytes given up.
+    /// `free_device_bytes` reads the card's free memory. A stage that can run with fewer of its
+    /// blocks on the device keeps the rest there and stays usable at a lower speed; one that
+    /// cannot, or that is asked for everything it holds, ends up parked.
+    fn release_vram(&mut self, need_bytes: usize, free_device_bytes: &dyn Fn() -> usize) -> Result<usize> {
+        if self.is_parked() {
+            return Ok(0);
+        }
+        let transient = self.transient_device_bytes();
+        let freed = self.park_to_host()?;
+        let weights = freed.saturating_sub(transient);
+        if need_bytes >= weights {
+            return Ok(freed);
+        }
+        // The resume may map `weights - need_bytes`, however much of the freed memory the other
+        // holder has taken by now.
+        let keep_free = free_device_bytes().saturating_sub(weights - need_bytes);
+        crate::set_resume_block_bytes_cap(weights - need_bytes);
+        let resumed = self.resume_on_gpu(keep_free);
+        crate::set_resume_block_bytes_cap(usize::MAX);
+        match resumed {
+            Ok(mapped) if mapped <= weights - need_bytes => Ok(weights - mapped),
+            // The stage maps all of itself or nothing.
+            Ok(_) => {
+                self.park_to_host()?;
+                Ok(freed)
+            }
+            // Too little would be left to run on: it stays parked.
+            Err(_) => Ok(freed),
+        }
+    }
     /// Dynamically shrinks GPU VMM residency under live hardware/WDDM/cross-OS pressure without disk I/O
     /// by parking to the persistent host mirror and immediately resuming within `headroom_bytes`.
     fn govern_vram_pressure(&mut self, headroom_bytes: usize) -> Result<usize> {
@@ -447,4 +488,86 @@ mod tests {
         let err = plan_stage_allocations(1200 << 20, gran, true, &[base_fp, lora_hook_fp]);
         assert!(err.is_err());
     }
+}
+
+// ============================================================================
+// Idle holders: device memory this process can give to whoever asks the ledger
+// ============================================================================
+
+/// One owner of parkable stages, as the process's memory reclaimer sees it. Each closure must
+/// return at once with 0 when the owner is in use, so a request never waits for a forward and
+/// a forward that runs short never parks the stage it is running.
+pub struct IdleHolder {
+    /// Gives up to the passed number of bytes on the card with the passed ledger device index,
+    /// and returns the bytes given up (0 for stages on another card).
+    pub release_vram: Box<dyn Fn(usize, usize) -> usize + Send + Sync>,
+    /// Releases host RAM copies of parked stages and returns the bytes released.
+    pub release_host_ram: Box<dyn Fn() -> usize + Send + Sync>,
+}
+
+static IDLE_HOLDERS: std::sync::Mutex<Vec<(u64, IdleHolder)>> = std::sync::Mutex::new(Vec::new());
+static NEXT_IDLE_HOLDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static IDLE_RECLAIMER: std::sync::Once = std::sync::Once::new();
+
+/// Makes `holder` answer memory requests from this process and from the other processes on the
+/// ledger, and returns its handle for `unregister_idle_holder`.
+pub fn register_idle_holder(holder: IdleHolder) -> u64 {
+    IDLE_RECLAIMER.call_once(|| {
+        dinkster_hal::ledger::register_reclaimer(false, Arc::new(reclaim_from_idle_holders));
+    });
+    let id = NEXT_IDLE_HOLDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    IDLE_HOLDERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push((id, holder));
+    id
+}
+
+/// Returns once no request is running the holder's closures.
+pub fn unregister_idle_holder(id: u64) {
+    IDLE_HOLDERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|(i, _)| *i != id);
+}
+
+fn reclaim_from_idle_holders(req: &dinkster_hal::ledger::ReclaimRequest) -> u64 {
+    let holders = IDLE_HOLDERS.lock().unwrap_or_else(|p| p.into_inner());
+    let mut freed = 0u64;
+    for (dev, need) in req.need_vram_bytes.iter().enumerate() {
+        let mut left = *need as usize;
+        for (_, holder) in holders.iter() {
+            if left == 0 {
+                break;
+            }
+            let got = (holder.release_vram)(dev, left);
+            left = left.saturating_sub(got);
+            freed += got as u64;
+        }
+    }
+    let mut ram_left = req.need_ram_bytes as usize;
+    for (_, holder) in holders.iter() {
+        if ram_left == 0 {
+            break;
+        }
+        let got = (holder.release_host_ram)();
+        ram_left = ram_left.saturating_sub(got);
+        freed += got as u64;
+    }
+    freed
+}
+
+/// Releases part or all of an idle stage's device memory for a memory request. `held_bytes` is
+/// what the stage maps now. Giving up part needs a host copy of the weights to stream from, so
+/// only a request for everything the stage holds skips that copy and frees the memory at once.
+pub fn release_stage_vram(
+    backend: &CudaBackend,
+    stage: &mut dyn ParkableStage,
+    held_bytes: usize,
+    need_bytes: usize,
+) -> Result<usize> {
+    crate::set_park_for_reclaim(need_bytes >= held_bytes);
+    let freed = stage.release_vram(need_bytes, &|| backend.free_hardware_vram_bytes());
+    crate::set_park_for_reclaim(false);
+    freed
 }

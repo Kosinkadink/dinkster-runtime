@@ -82,6 +82,27 @@ def _get_ffi() -> ctypes.CDLL:
     lib.dk_last_error_message.argtypes = []
     lib.dk_last_error_message.restype = ctypes.c_char_p
 
+    lib.dk_ledger_attach_shm.argtypes = [ctypes.c_char_p]
+    lib.dk_ledger_attach_shm.restype = ctypes.c_int
+    lib.dk_ledger_report_external.argtypes = [ctypes.c_int, ctypes.c_int] + [ctypes.c_size_t] * 4
+    lib.dk_ledger_report_external.restype = ctypes.c_int
+    lib.dk_ledger_device_vram_bytes.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    lib.dk_ledger_device_vram_bytes.restype = ctypes.c_uint64
+    lib.dk_ledger_pinned_bytes.argtypes = [ctypes.c_int]
+    lib.dk_ledger_pinned_bytes.restype = ctypes.c_uint64
+    lib.dk_ledger_set_worker_idle.argtypes = [ctypes.c_int]
+    lib.dk_ledger_set_worker_idle.restype = None
+    lib.dk_register_external_memory_reclaimer.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.dk_register_external_memory_reclaimer.restype = None
+    lib.dk_reclaim_for_external.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.dk_reclaim_for_external.restype = ctypes.c_int
+
     lib.dk_backend_create.argtypes = [ctypes.c_size_t]
     lib.dk_backend_create.restype = ctypes.c_void_p
 
@@ -1070,6 +1091,16 @@ class _DinksterUnifiedEngineMixin:
         if rc != 0:
             _raise_last_err(self._lib, f"dk_{self._ffi_prefix}_park_to_host")
         return int(freed.value)
+
+    def evict_host_copy(self) -> int:
+        """Releases the host RAM copy of this engine while it is parked, when it can read its
+        weights again from the checkpoint. Returns the host bytes released."""
+        if getattr(self, "_handle", None) is None:
+            return 0
+        fn = getattr(self._lib, f"dk_{self._ffi_prefix}_evict_host_copy")
+        fn.argtypes = [ctypes.c_void_p]
+        fn.restype = ctypes.c_size_t
+        return int(fn(self._handle))
 
     def resume_on_gpu(self, headroom_bytes: int = 0) -> int:
         if getattr(self, "_handle", None) is None:

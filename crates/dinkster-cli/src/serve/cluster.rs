@@ -39,6 +39,8 @@ impl<'c> Drop for ActiveRequestGuard<'c> {
     fn drop(&mut self) {
         if let Ok(mut map) = self.cluster.active_requests.lock() {
             map.remove(&self.req_id);
+            // Other processes wait for an idle server's answer to a memory request.
+            dinkster_hal::ledger::set_worker_idle(map.is_empty());
         }
     }
 }
@@ -55,6 +57,53 @@ impl<'c> Drop for ClusterLeaseGuard<'c> {
 }
 
 impl DaemonCluster {
+    /// Lets other processes on the memory ledger, and allocations in this one, take device
+    /// memory from the cards whose state no request is using.
+    fn answer_memory_requests(self: &Arc<Self>) {
+        let for_vram = Arc::downgrade(self);
+        let for_ram = Arc::downgrade(self);
+        dinkster_hal::ledger::set_worker_idle(true);
+        dinkster_nn::orchestrator::register_idle_holder(dinkster_nn::orchestrator::IdleHolder {
+            release_vram: Box::new(move |device, need| {
+                let Some(cluster) = for_vram.upgrade() else {
+                    return 0;
+                };
+                let Ok(slots) = cluster.slots.try_read() else {
+                    return 0;
+                };
+                let mut freed = 0usize;
+                for state in slots.values() {
+                    let Ok(mut state) = state.try_lock() else {
+                        continue;
+                    };
+                    let on_device = state.backend.as_ref().is_some_and(|be| {
+                        dinkster_hal::ledger::device_index_for(be.kind(), be.device_ordinal())
+                            == Some(device)
+                    });
+                    if on_device && freed < need {
+                        freed += state.release_vram_for_request(need - freed);
+                    }
+                }
+                freed
+            }),
+            release_host_ram: Box::new(move || {
+                let Some(cluster) = for_ram.upgrade() else {
+                    return 0;
+                };
+                let Ok(slots) = cluster.slots.try_read() else {
+                    return 0;
+                };
+                let mut freed = 0usize;
+                for state in slots.values() {
+                    if let Ok(mut state) = state.try_lock() {
+                        freed += state.evict_parked_host_copies();
+                    }
+                }
+                freed
+            }),
+        });
+    }
+
     fn new(
         budget_gib: f64,
         qwen_tokenizer_override: Option<PathBuf>,
@@ -170,6 +219,7 @@ impl DaemonCluster {
             .lock()
             .unwrap()
             .insert(req_id.clone(), Arc::clone(&tok));
+        dinkster_hal::ledger::set_worker_idle(false);
         (
             req_id.clone(),
             tok,
@@ -1266,6 +1316,7 @@ pub fn run_serve(args: &ServeArgs) -> Result<()> {
     if args.eager_cuda_init {
         cluster.eager_init_all()?;
     }
+    cluster.answer_memory_requests();
 
     if let Some(ref sock_path) = args.unix_socket {
         #[cfg(not(unix))]

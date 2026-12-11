@@ -329,6 +329,7 @@ impl QwenImageControlNetEngine {
         let needed = (pe_f32.len() * 4).max(256);
         if self.pe_cap_bytes < needed || self.pe_vmm.is_none() {
             self.pe_vmm = None;
+            self.pe_cap_bytes = 0;
             self.pe_vmm = Some(VmmAllocation::alloc(&self.backend, needed)?);
             self.pe_cap_bytes = needed;
         }
@@ -376,6 +377,7 @@ impl QwenImageControlNetEngine {
         let total_res_bytes = (single_res_bytes * self.num_layers).max(4096);
         if self.residuals_cap < total_res_bytes {
             self.residuals_vmm = None;
+            self.residuals_cap = 0;
             self.residuals_vmm = Some(VmmAllocation::alloc(&self.backend, total_res_bytes)?);
             self.residuals_cap = total_res_bytes;
         }
@@ -434,6 +436,7 @@ impl QwenImageControlNetEngine {
 
         if self.scratch_cap < cursor {
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, cursor.max(4096))?);
             self.scratch_cap = cursor.max(4096);
         }
@@ -2168,6 +2171,7 @@ impl FluxControlNetEngine {
         let needed = (pe_f32.len() * 4).max(256);
         if self.pe_cap_bytes < needed || self.pe_vmm.is_none() {
             self.pe_vmm = None;
+            self.pe_cap_bytes = 0;
             self.pe_vmm = Some(VmmAllocation::alloc(&self.backend, needed)?);
             self.pe_cap_bytes = needed;
         }
@@ -2224,6 +2228,7 @@ impl FluxControlNetEngine {
         let total_res_bytes = (single_res_bytes * total_res_blocks).max(4096);
         if self.residuals_cap < total_res_bytes {
             self.residuals_vmm = None;
+            self.residuals_cap = 0;
             self.residuals_vmm = Some(VmmAllocation::alloc(&self.backend, total_res_bytes)?);
             self.residuals_cap = total_res_bytes;
         }
@@ -2284,6 +2289,7 @@ impl FluxControlNetEngine {
 
         if self.scratch_cap < cursor {
             self.scratch_vmm = None;
+            self.scratch_cap = 0;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, cursor.max(4096))?);
             self.scratch_cap = cursor.max(4096);
         }
