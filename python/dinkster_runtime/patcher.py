@@ -3342,6 +3342,10 @@ def patch_dinkster_model(
         residency = _comfy_engine_residency(mm, engine, model.load_device, model.offload_device)
         engine_wants = max(os.path.getsize(checkpoint_path) - residency.model.loaded_size(), 0) + (2 << 30)
         mm.free_memory(engine_wants, model.load_device, keep_loaded=[residency])
+        if residency.model.loaded_size() == 0:
+            # Memory torch cached for the previous prompt's decode is of no use to it now, and
+            # the engine about to map itself can need all of it.
+            mm.soft_empty_cache()
         logging.info(
             "dinkster-runtime before sampling: device free %.0f MiB, backend holds %.0f MiB, engine parked=%s, ComfyUI models loaded=%s",
             mm.get_free_memory(model.load_device) / 2**20,
