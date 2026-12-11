@@ -1534,7 +1534,21 @@ impl Ltx2AvModel {
             attn_cfg,
         );
         let _ = self.ws.unmap();
-        self.ws = VmmAllocation::alloc(&self.backend, new_wsl.total_bytes)?;
+        let free = self
+            .backend
+            .vram_budget_bytes()
+            .saturating_sub(self.backend.allocated_vram_bytes())
+            .min(self.backend.free_hardware_vram_bytes());
+        if new_wsl.total_bytes > free && !self.parked {
+            // The blocks were placed before these token counts were known and fill the card.
+            // They come off, the workspace is mapped, and as many blocks as fit beside it are
+            // mapped again; the rest stream.
+            self.streamer.park_to_pinned_host()?;
+            self.ws = VmmAllocation::alloc(&self.backend, new_wsl.total_bytes)?;
+            self.streamer.resume_from_pinned_host(256 << 20)?;
+        } else {
+            self.ws = VmmAllocation::alloc(&self.backend, new_wsl.total_bytes)?;
+        }
         unsafe {
             dinkster_hal::memset_async(
                 self.ws.ptr_offset(new_wsl.off_zero_seg),
