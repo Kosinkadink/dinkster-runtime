@@ -109,6 +109,60 @@ The result that counts for a backend is how it compares with PyTorch on the same
 - ROCm and Metal have no such receipt on `main`. Their branches add one before any other result is claimed.
 - The acceptance gates in the sections below were written before this rule and measure parity and throughput. Each backend's gate also includes this comparison.
 
+### How a Comparison Against ComfyUI Is Run
+
+A number is a result only when every item below holds. A number that misses one is reported as provisional, with the missing item named.
+
+1. **Speed is measured in the ComfyUI server, for both sides.** ComfyUI at the reference commit is started with `python main.py` and no flag that changes memory management, precision, or attention. A client submits a workflow over the HTTP API. The ComfyUI side is the stock workflow. The runtime side is the same workflow with one added node, MODEL in and MODEL out, that calls `patch_dinkster_model`. No script calls ComfyUI's loader or sampler to produce a speed number, so there is no hand-built setup to get wrong.
+   - **Step times come from the server's own progress events.** ComfyUI sends one `progress` event per sampler step over its websocket; the client stamps each on arrival. Nothing is added to ComfyUI to time it, so nothing we add can slow it.
+   - **Total time is from prompt submitted to the `executing` event that ends the prompt**, with text encoding, every model load and swap, sampling, VAE decode, and saving inside it.
+   - **Memory is read from NVML by the client**, by process, every `100 ms`, for the server process.
+   - **Each measurement is a fresh server**, with the first prompt and the second prompt reported separately.
+2. **Same inputs, same precision, same work.** The card by UUID, the checkpoint by SHA-256, and the same sampler, scheduler, steps, CFG, seed, latent size, and batch. Conditioning is captured once and loaded by both sides. The headline row for a model has both sides running the weights at the same precision and doing the same work inside the timer. A row where they differ, such as a LoRA on quantized weights that each side applies its own way, or a smaller quantization on one side, is labeled with what each side ran, carries the fidelity of both, and is never the headline.
+3. **Same memory.** A memory level is produced by a separate process that holds the rest of the card. "Device memory left" is the free reading from NVML before either side loads, equal for both sides within `128 MiB`. Everything a side holds counts against it, including headroom it reserves and does not use.
+4. **Same session.** Both sides run back to back in the order A, B, B, A, on a card claimed through `tools/gpu-claim` that no other job uses.
+5. **What is measured.** The steady step is the median of the steps after the first, over at least `8` timed steps and `3` runs, reported with its minimum and maximum. Beside it: load plus first step, peak device memory of the process from NVML, and peak host resident memory. A gate that names total time measures prompt to output.
+6. **Fidelity before speed.** Every speed number is reported with a fidelity number from the same build: one step on captured inputs (latent, sigma, conditioning) against full-precision math on the same weights, for both sides. With a LoRA attached, the reference has the LoRA added to the full-precision weights in float. The runtime's `cosine_sim` is at least the gate's bound and at least ComfyUI's less `0.0005`. Every batch lane of the output is checked for NaN and Inf. Cosine against ComfyUI after several steps is reported and not gated, because close trajectories part: two outputs that differ say nothing about which is right until each is measured against the reference.
+7. **What may be claimed.** "Faster" or "slower" only when the two medians differ by more than the larger of the two min-to-max spreads. Otherwise the result is "equal".
+8. **Scripts are for accuracy, not speed.** The single-step fidelity test of item 6 calls the model directly on captured inputs, because it compares numbers and not time. A script may also time the runtime alone while building. Neither is a comparison against ComfyUI and neither is reported as one.
+9. **Where it lives.** The client, the workflows, the routing node, and the fidelity scripts are under `benches/` and take every path by argument or environment variable. A receipt is JSON under `benches/results/` with both commits, the PyTorch and driver versions, the command line, and every number above. `benches/results/scoreboard.md` is generated from the receipts, one row per model family and memory level, and is regenerated in the change that alters a number.
+
+### Work Queue for Steps 1 and 2
+
+The owning thread works this queue from the top and does not wait to be told which item is next. When an item's done-condition holds, the result goes on the issue and the next item starts. A choice between two ways of doing an item is settled by the measurement the item names. A question only the repository owner can answer becomes a decision issue with a default; the default is applied and the queue continues. A turn that ends with items left schedules its own resumption.
+
+No item waits for CI, for a verifier, or for a landing. The work of step 2 stacks on one branch of the owning thread, each item on the one before it. A CI failure is fixed when its result arrives, in the turn that receives it, and does not pause the item under way. Verification and landing are asked for where the queue says so and run beside the next item.
+
+No item waits for a GPU. When `tools/gpu-claim` reports no free card, the thread takes the nearest item or part of an item that needs none, and returns to the measurement when a card frees.
+
+Nothing lands slower than it was. The rows frozen by item 6 are the "before" of every later comparison. An increment that makes a row slower than its before row, lowers its fidelity, or raises its peak device memory is fixed before the next increment starts. The owning thread does not waive a regression; a trade it believes is worth making goes to the repository owner as a decision issue, and the default is to keep the faster row.
+
+Finish step 1:
+
+1. **The measuring harness.** Under `benches/`: the routing node, a client that starts a ComfyUI server, holds the rest of the card with a separate process, submits a workflow, and writes the receipt from the progress events and NVML; and workflows for `MiniMax-H3` and `Flux`. *Done when* one command produces a receipt with both sides for `MiniMax-H3` at whole card.
+2. **`MiniMax-H3` receipt.** The four-level table and the batch of two from the harness, and the single-step fidelity number. Then the LoRA row, which no receipt settles yet: the INT8 checkpoint with one LoRA at strength `1.0` and at `0.25`, one step, both sides against the BF16 checkpoint with the LoRA added in float, with each side's device memory. *Done when* the receipt and the scoreboard rows are committed.
+3. **`LTX-2.5` 22B on a real checkpoint, through the harness**, at `CFG = 1.0` and at `CFG = 3.0` with the lanes batched, at whole card, `31 GiB`, `15 GiB`, and `8 GiB` left. This verifies the batch and free-memory fixes and records the first ComfyUI figures for the `LTX-2.5` gate. A failure that needs `WeightArena` (defects 2 to 6) is recorded and not fixed here. *Done when* the receipt exists and no lane holds NaN.
+4. **The step 1 pull request is offered for verification and landing** once items 1 to 3 hold. Item 5 starts at once.
+
+Measure before building step 2:
+
+5. **Time the driver calls.** Linux is done: the table under "What the CUDA Documentation and `comfy-aimdo` Source Add" has `cuMemCreate`, `cuMemMap`, `cuMemSetAccess`, `cuMemUnmap`, and `cuMemRelease` on the `RTX PRO 6000`. Two measurements remain. First, whether these calls on one thread delay kernel launches on another through the driver's lock: the step time of a resident model while a second thread maps and unmaps `32 MiB` pages without pause, against the same step with that thread idle. Second, the same table on a Windows WDDM card with `cuMemSetAccess` for one peer added, through a machine worker, which does not hold up the queue. *Done when* the lock measurement is in the roadmap and the WDDM worker is commissioned.
+6. **Reference scoreboard at `main`.** `Flux`, `Wan`, `SDXL`, and `Z-Image` at whole card and under pressure from the harness, and the `Qwen3` decode and prefill rows, resident and at `8 GiB`. With the `MiniMax-H3` and `LTX-2.5` rows of items 2 and 3, these are frozen as the "before" rows. This is what gates 4 and 7 and every later item compare with. *Done when* the scoreboard is committed.
+
+Build step 2, one increment at a time, with the scoreboard rerun after each:
+
+7. **Check the design against the code and the timings.** Read the section below against PR `#20` and correct it where they disagree. The Linux timings settle how streamed pages arrive: a pooled page-in costs `6%` of the copy it precedes at `32 MiB` and `3%` at `64 MiB`, so streamed pages are remapped as designed, on a thread of their own that runs ahead of the copies. The page size is `32 MiB` or `64 MiB`, whichever gives the faster `Flux` pressure rows in item 9. One result reverses this: if the lock measurement of item 5 shows the calls slow a resident step by more than the step's run-to-run spread, or the WDDM page-in costs more than `10%` of its copy, the streamed tail is copied into buffers that stay mapped and are sized to one operation's weights, while resident pages keep fixed addresses. Either form sits behind the `WeightArena` interface, so the choice changes no model file. *Done when* the section below matches the code and names the form chosen.
+8. **`PhysicalVmmPool` and `ManagedWorkspace`, with `VmmAllocation::alloc` routed through the pool.** All `251` existing call sites are then counted and a short allocation reclaims weight pages, before any model file changes. Many of those sites ask for a few MiB, so the pool serves sizes below a page without rounding each to `32 MiB`. *Done when* the test suite passes, the scoreboard shows no row slower, and the unaccounted-memory check of gate 3 holds at whole card.
+9. **`WeightArena` on `Flux` first.** Its remaining loss to ComfyUI has one known cause, two staging slots the size of its largest block (`2 x 652 MiB`), and it does not load at `2.65 GiB`. *Done when* every `Flux` pressure row is equal to or faster than ComfyUI, it loads at `2.65 GiB`, and the whole-card step is within `1%`.
+10. **`MiniMax-H3`, with `adaln_proj` as a side stage of its arena, then `LTX-2` with its defects 2 to 6.** *Done when* gates 1 and 5 pass.
+11. **UNet with attachments, the block larger than free memory, then `Wan`, `Z-Image`, `Qwen-Image`, and the VAEs.** *Done when* gates 2 and 3 pass.
+12. **Text engines.** Before they move: the `Qwen3` rows and the text encoders against ComfyUI, and `Qwen3` against `llama.cpp` and `vLLM`, added to the scoreboard. Then the move. *Done when* gates 6 and 7 pass.
+13. **The remaining families, the ledger from PR `#20`, and the multi-GPU check.** *Done when* gates 4 and 8 pass and the counts of review invariant 5 are `0`.
+14. **Regression check on the finished branch.** Every scoreboard row is rerun at the head that will land, in one session per model. *Done when* no row is slower than its before row by item 7 of the standard, no fidelity number is lower, no peak device memory is higher by more than `128 MiB`, and the landing report carries one table with before, after, and ComfyUI for every row.
+15. **Step 2 is offered for landing.** Steps 3 and 4 resume from PR `#22` and PR `#23`.
+
+Wiring the Rust engines into the Dinkster app is not in this queue. The routing node that item 1 adds lives under `benches/` and is not a product node.
+
 ---
 
 ## Unified CUDA Memory System (`PhysicalVmmPool` + `WeightArena`)
