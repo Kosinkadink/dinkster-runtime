@@ -144,7 +144,21 @@ Two causes, read from the source and not yet confirmed by a rerun:
    - The same arithmetic is at [crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs#L2566), [crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs#L2912), [crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs#L4443), and [crates/dinkster-models/src/ltx2.rs](../crates/dinkster-models/src/ltx2.rs#L1492-L1495).
    - *Fix*: take the minimum with `free_hardware_vram_bytes()` at each of those places. Step 2 then removes the places.
 
-The table is rerun after these two fixes and before step 2 starts. If the whole-card step does not come down to ComfyUI's, cause 1 is incomplete and is investigated before any design below is built on it.
+**Rerun, 2026-12-10, branch `h3-step-defects-2374`.** Same card, checkpoint, script, and ComfyUI commit as the table above. Both causes are confirmed, and two more defects stood between the fixes and a result:
+
+| Device memory left | ComfyUI steady step | `dinkster-runtime` before | `dinkster-runtime` after | Blocks on the device |
+| --- | --- | --- | --- | --- |
+| whole card | `1008 ms` | `3496 ms` | `974 ms` | `50` of `50` |
+| `47.45 GiB` | `1027 ms` | `3469 ms` | `979 ms` | `50` |
+| `31.45 GiB` | `1288 ms` | fails | `1109 ms` | `32` |
+| `15.45 GiB` | `1910 ms` | fails | `1295 ms` | `10` |
+
+- Cause 1 alone moved the whole-card step from `3496 ms` to `974 ms`. `dk_h3_prehoist_sigmas` now converts sigmas to the timesteps the engine keys on, in Rust, so Python and Rust cannot round differently, and the wrapper keys its call on the schedule alone. The `50` per-layer downloads were left as they are: they run once per sampling run now.
+- Cause 2 was necessary and not sufficient. With the park decision corrected, the park itself failed with `dma stream sync failed: -1`: on `main` the block streamer frees each resident block before its queued device-to-host copy has run. That fix existed only on `#20` (`9b38f89`) and is cherry-picked onto this branch.
+- A third defect then refused a `6242 MiB` allocation in `dk_h3_forward_velocity_device`: `ensure_workspace_capacity` ([crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs#L2973-L3015)) grows the workspace after the blocks were placed with `32 MiB` of headroom and makes no room for it. It now takes the blocks off, maps the workspace, and maps again as many blocks as fit. This is the same shape as the `LTX-2` workspace regrow listed below, and `ManagedWorkspace` in step 2 replaces both.
+- The runtime holds `42.5 GiB` on the whole card where ComfyUI holds `63.1 GiB`, with every block resident: the `adaln_proj` weights (`24.24 GiB`) are evaluated once per schedule and never kept on the device. That is why it still has all `50` blocks resident at `47 GiB`.
+- Output against ComfyUI after `2` steps: cosine `0.99971` (video) and `0.99964` (audio). After `5` steps the cosine is `0.991`, and two runs of the runtime that differ only in how many timesteps one AdaLN call evaluates agree with each other to `0.994`, so the 5-step figure measures how fast two close trajectories part and not an error in either. A single-step gate against captured inputs is what the acceptance gates below should use.
+- A batch of two identical samples returned `NaN` in the second lane before the batch fix and bit-identical lanes after it (`MiniMax-H3`; the same wrapper change is applied to `LTX-2` and has not been run there).
 
 ### `LTX-2` / `LTX-2.5` Defects Fixed in the Same Pass
 
