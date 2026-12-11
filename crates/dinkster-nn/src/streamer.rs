@@ -452,18 +452,67 @@ impl BlockStreamer {
         if !weight_arena_enabled() || backend.memory_telemetry().is_integrated {
             return Ok(None);
         }
-        let Ok(mut arena) = WeightArena::reserve(backend, aligned_caps) else {
+        let Ok(mut arena) = WeightArena::reserve(backend, aligned_caps, block_caps_bytes) else {
             return Ok(None);
         };
         let num_blocks = block_caps_bytes.len();
-        let mut specs = Vec::with_capacity(num_blocks);
-        if arena.total_bytes() <= avail {
+        let fits = arena.total_bytes() <= avail;
+        if !fits {
+            // The streamed blocks need host copies; without room for them, or for a ring
+            // mapped twice, the staging-slot streamer takes over before anything is packed.
+            let streamed_upper: usize = block_caps_bytes.iter().sum();
+            if !arena.can_run_in(avail)
+                || available_host_ram_bytes() < streamed_upper + (8 << 30)
+                || dinkster_hal::VmmRing::alloc(backend, 1, backend.vmm_granularity()).is_err()
+            {
+                return Ok(None);
+            }
+        }
+        let resident = if fits {
             if arena.map_all().is_err() {
                 return Ok(None);
             }
-            let max_raw_cap = block_caps_bytes
-                .iter()
-                .copied()
+            vec![true; num_blocks]
+        } else {
+            arena.begin_load(avail)?
+        };
+
+        // File pages of weights already packed are dropped as the load goes, so the process
+        // does not hold the checkpoint file beside its packed copy.
+        let packed_since_release = std::sync::atomic::AtomicUsize::new(0);
+        let note_packed = |bytes: usize| {
+            use std::sync::atomic::Ordering::Relaxed;
+            if packed_since_release.fetch_add(bytes, Relaxed) + bytes >= (1 << 30) {
+                packed_since_release.store(0, Relaxed);
+                dinkster_safetensors::release_open_file_pages();
+            }
+        };
+
+        // Streamed blocks are packed into their host buffers on the thread pool while this
+        // thread packs resident blocks through two pinned buffers onto the device.
+        let streamed_idx: Vec<usize> = (0..num_blocks).filter(|&i| !resident[i]).collect();
+        let pack_streamed = || -> Result<Vec<(usize, Spec, PinnedHostBuffer, usize)>> {
+            streamed_idx
+                .par_iter()
+                .map(|&idx| {
+                    let mut buf = PinnedHostBuffer::alloc_huge_unpinned(
+                        block_caps_bytes[idx].max(4096),
+                    )?;
+                    let (sp, len) = {
+                        let mut sw =
+                            SliceBlobWriter::new(&mut buf.as_mut_slice()[..block_caps_bytes[idx]]);
+                        let sp = pack_into_pinned(idx, &mut sw)?;
+                        (sp, sw.len())
+                    };
+                    note_packed(len);
+                    Ok((idx, sp, buf, len))
+                })
+                .collect()
+        };
+        let mut pack_resident = || -> Result<Vec<(usize, Spec)>> {
+            let max_raw_cap = (0..num_blocks)
+                .filter(|&i| resident[i])
+                .map(|i| block_caps_bytes[i])
                 .max()
                 .unwrap_or(4096)
                 .max(4096);
@@ -473,9 +522,10 @@ impl BlockStreamer {
                 PinnedHostBuffer::alloc(max_raw_cap)?,
             ];
             let dma_stream = backend.dma_stream();
-            for idx in 0..num_blocks {
-                let p = idx % 2;
-                if idx >= 2 {
+            let mut out = Vec::new();
+            for (n, idx) in (0..num_blocks).filter(|&i| resident[i]).enumerate() {
+                let p = n % 2;
+                if n >= 2 {
                     done[p].synchronize()?;
                 }
                 let cap_i = block_caps_bytes[idx];
@@ -486,48 +536,37 @@ impl BlockStreamer {
                 };
                 arena.copy_block_in(idx, &ping_pong[p].as_slice()[..written_len], dma_stream)?;
                 done[p].record(dma_stream)?;
-                specs.push(sp);
+                note_packed(written_len);
+                out.push((idx, sp));
             }
             backend.sync_dma()?;
-        } else {
-            let mut offsets = Vec::with_capacity(num_blocks);
-            let mut total_host = 0usize;
-            for &c in block_caps_bytes {
-                offsets.push(total_host);
-                total_host += (c + 255) & !255;
-            }
-            if !arena.can_run_in(avail)
-                || available_host_ram_bytes() < total_host + (8 << 30)
-            {
-                return Ok(None);
-            }
-            let Ok(mut pbuf) = PinnedHostBuffer::alloc_huge_unpinned(total_host.max(4096)) else {
-                return Ok(None);
-            };
-            let base_addr = pbuf.as_mut_ptr() as usize;
-            let packed: Vec<(Spec, usize)> = (0..num_blocks)
-                .into_par_iter()
-                .map(|idx| {
-                    let dst = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            (base_addr + offsets[idx]) as *mut u8,
-                            block_caps_bytes[idx],
-                        )
-                    };
-                    let mut sw = SliceBlobWriter::new(dst);
-                    let sp = pack_into_pinned(idx, &mut sw)?;
-                    Ok((sp, sw.len()))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            pbuf.try_register_cuda();
-            let mut lens = Vec::with_capacity(num_blocks);
-            for (sp, len) in packed {
-                specs.push(sp);
-                lens.push(len);
-            }
-            arena.attach_host(pbuf, offsets, &lens);
-            arena.resume(avail)?;
+            Ok(out)
+        };
+        // The resident copies need this thread's device context, so only the host-side packing
+        // leaves it.
+        let (res_packed, str_packed) = std::thread::scope(|scope| {
+            let streamed = scope.spawn(pack_streamed);
+            let res = pack_resident();
+            (res, streamed.join())
+        });
+        let res_packed = res_packed?;
+        let str_packed = str_packed
+            .map_err(|_| anyhow::anyhow!("packing streamed weight blocks panicked"))??;
+        let mut slots: Vec<Option<Spec>> = (0..num_blocks).map(|_| None).collect();
+        for (idx, sp) in res_packed {
+            slots[idx] = Some(sp);
         }
+        for (idx, sp, mut buf, len) in str_packed {
+            // Registration is done here, on the thread that owns the device context.
+            buf.try_register_cuda();
+            arena.set_host_block(idx, buf, len);
+            slots[idx] = Some(sp);
+        }
+        dinkster_safetensors::release_open_file_pages();
+        if !fits {
+            arena.finish_load();
+        }
+        let specs: Vec<Spec> = slots.into_iter().map(|s| s.unwrap()).collect();
         let num_resident = arena.resident_prefix();
         let arena_epoch = arena.epoch();
         let arena = Arc::new(SharedArena(Mutex::new(arena)));

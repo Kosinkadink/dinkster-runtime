@@ -147,7 +147,7 @@ impl SafetensorsFile {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let cache_dir = Self::configured_dkst_cache_dir();
-        Self::open_inner(path.as_ref(), cache_dir.as_deref()).map(|(st, _)| st)
+        Self::open_inner(path.as_ref(), cache_dir.as_deref()).map(|(st, _)| st.listed())
     }
 
     /// Opens a weight archive using an explicit `.dkst` fast-mmap sidecar cache directory.
@@ -156,7 +156,18 @@ impl SafetensorsFile {
         path: impl AsRef<Path>,
         cache_dir: impl AsRef<Path>,
     ) -> Result<(Self, bool)> {
-        Self::open_inner(path.as_ref(), Some(cache_dir.as_ref()))
+        Self::open_inner(path.as_ref(), Some(cache_dir.as_ref())).map(|(st, hit)| (st.listed(), hit))
+    }
+
+    /// Lists the file's mapping for `release_open_file_pages`.
+    fn listed(self) -> Self {
+        if !self.mmap.is_empty() {
+            OPEN_MAPPINGS
+                .lock()
+                .unwrap()
+                .push((self.mmap.as_ptr() as usize, self.mmap.len()));
+        }
+        self
     }
 
     fn open_inner(path: &Path, dkst_cache_dir: Option<&Path>) -> Result<(Self, bool)> {
@@ -1675,8 +1686,34 @@ mod tests {
 
 impl Drop for SafetensorsFile {
     fn drop(&mut self) {
+        let addr = self.mmap.as_ptr() as usize;
+        OPEN_MAPPINGS.lock().unwrap().retain(|m| m.0 != addr);
         if dinkster_hal::has_integrated_gpu_active() {
             self.evict_os_page_cache();
+        }
+    }
+}
+
+/// Address and length of the mapping of every open weight file.
+static OPEN_MAPPINGS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Drops the file pages that open weight files have brought into this process. A loader calls
+/// it as it goes: weights already packed for the device are not read from the file again, and
+/// without this a load holds the whole file in memory beside its packed copy. Pages still
+/// needed come back from the system's file cache on the next read. Unix only.
+pub fn release_open_file_pages() {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
+        const MADV_DONTNEED: i32 = 4;
+        // The lock is held across the calls so a file cannot be unmapped under them.
+        let open = OPEN_MAPPINGS.lock().unwrap();
+        for &(addr, len) in open.iter() {
+            unsafe {
+                let _ = madvise(addr as *mut std::ffi::c_void, len, MADV_DONTNEED);
+            }
         }
     }
 }

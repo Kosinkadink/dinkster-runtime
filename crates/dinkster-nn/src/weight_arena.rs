@@ -47,9 +47,9 @@ pub(crate) struct WeightArena {
     dev: Vec<(usize, usize)>,
     /// Bytes of address space each block has, a multiple of the mapping granularity.
     caps: Vec<usize>,
-    /// Host copy of every block and each block's offset in it. `None` only while every block
-    /// has stayed on the device since it was packed.
-    host: Option<(PinnedHostBuffer, Vec<usize>)>,
+    /// Host copy of each block that has ever been off the device. A block that has stayed on
+    /// the device since it was packed has none, so host memory follows what is streamed.
+    host: Vec<Option<PinnedHostBuffer>>,
     /// Whether each block is mapped in `range`.
     on_device: Vec<bool>,
     /// The blocks that are not, in order.
@@ -100,15 +100,20 @@ impl VramReclaimer for SharedArena {
 }
 
 impl WeightArena {
-    /// Reserves addresses for blocks of `aligned_caps` bytes, in order. Maps nothing.
-    pub(crate) fn reserve(backend: &Arc<CudaBackend>, aligned_caps: &[usize]) -> Result<Self> {
+    /// Reserves addresses for blocks of `aligned_caps` bytes, in order. Maps nothing. A block
+    /// is taken to be `raw_caps[i]` bytes long until it is packed.
+    pub(crate) fn reserve(
+        backend: &Arc<CudaBackend>,
+        aligned_caps: &[usize],
+        raw_caps: &[usize],
+    ) -> Result<Self> {
         let gran = backend.vmm_granularity().max(1);
         let page =
             (env_usize("DK_ARENA_PAGE_MIB", DEFAULT_PAGE_MIB).max(1) << 20).div_ceil(gran) * gran;
         let mut dev = Vec::with_capacity(aligned_caps.len());
         let mut total = 0usize;
-        for &cap in aligned_caps {
-            dev.push((total, 0usize));
+        for (&cap, &raw) in aligned_caps.iter().zip(raw_caps) {
+            dev.push((total, raw));
             total += cap;
         }
         let range = VmmSpanRange::reserve(backend, total)?;
@@ -129,7 +134,7 @@ impl WeightArena {
             stream_idx: vec![0; dev.len()],
             caps: aligned_caps.to_vec(),
             dev,
-            host: None,
+            host: (0..aligned_caps.len()).map(|_| None).collect(),
             ring: None,
             next_copy: 0,
             wait_cursor: 0,
@@ -218,7 +223,60 @@ impl WeightArena {
     }
 
     /// Which blocks stay resident and how long the ring is for `avail_bytes` of memory.
+    ///
+    /// From nothing on the device this is `fresh_plan`. Otherwise the resident set is changed
+    /// as little as the memory allows, toward that plan: a block that leaves the device for
+    /// the first time has to be copied to the host, and one that returns has to be loaded.
     fn plan(&self, avail_bytes: usize) -> Result<(Vec<bool>, usize)> {
+        let (ideal, ideal_ring) = self.fresh_plan(avail_bytes)?;
+        if self.parked || !self.on_device.contains(&true) || !ideal.contains(&false) {
+            return Ok((ideal, ideal_ring));
+        }
+        let n = self.dev.len();
+        let round = |b: usize| b.div_ceil(self.page) * self.page;
+        let ring_for = |set: &[bool]| {
+            let largest = (0..n)
+                .filter(|&i| !set[i])
+                .map(|i| self.dev[i].1)
+                .max()
+                .unwrap_or(0);
+            round(largest + self.lookahead)
+        };
+        let mut set = self.on_device.clone();
+        let mut bytes: usize = (0..n).filter(|&i| set[i]).map(|i| self.caps[i]).sum();
+        // Too much: blocks the fresh plan would not keep go first, and among those the ones
+        // that already have a host copy, then the largest.
+        while bytes + ring_for(&set) > avail_bytes {
+            let Some(drop) = (0..n)
+                .filter(|&i| set[i])
+                .max_by_key(|&i| (!ideal[i], self.host[i].is_some(), self.caps[i]))
+            else {
+                return Ok((ideal, ideal_ring));
+            };
+            set[drop] = false;
+            bytes -= self.caps[drop];
+        }
+        // Room: blocks the fresh plan keeps come first, then the largest that fit.
+        loop {
+            let ring = ring_for(&set);
+            let Some(add) = (0..n)
+                .filter(|&i| !set[i] && bytes + self.caps[i] + ring <= avail_bytes)
+                .max_by_key(|&i| (ideal[i], self.caps[i]))
+            else {
+                break;
+            };
+            set[add] = true;
+            bytes += self.caps[add];
+        }
+        if !set.contains(&false) {
+            return Ok((ideal, ideal_ring));
+        }
+        let ring = ring_for(&set);
+        Ok((set, ring))
+    }
+
+    /// The plan for a model with nothing on the device.
+    fn fresh_plan(&self, avail_bytes: usize) -> Result<(Vec<bool>, usize)> {
         let n = self.dev.len();
         if self.total_bytes() <= avail_bytes {
             return Ok((vec![true; n], 0));
@@ -325,24 +383,98 @@ impl WeightArena {
         self.range.copy_from_host(self.dev[i].0, src, stream, true)
     }
 
-    /// Adopts `pbuf` as the host copy; block `i` is `lens[i]` bytes at `offsets[i]`.
-    pub(crate) fn attach_host(&mut self, pbuf: PinnedHostBuffer, offsets: Vec<usize>, lens: &[usize]) {
-        for (d, &len) in self.dev.iter_mut().zip(lens) {
-            d.1 = len;
-        }
-        self.host = Some((pbuf, offsets));
+    /// A host buffer for a block of `len` bytes, page-locked for the device when the quota
+    /// allows.
+    fn host_buffer(len: usize) -> Result<PinnedHostBuffer> {
+        let mut buf = PinnedHostBuffer::alloc_huge_unpinned(len.max(4096))?;
+        // Touched on every core first: page-locking untouched memory faults it in on one.
+        let base = buf.as_mut_ptr() as usize;
+        (0..len.div_ceil(4096)).into_par_iter().for_each(|pi| {
+            unsafe { std::ptr::write_volatile((base + pi * 4096) as *mut u8, 0) };
+        });
+        buf.try_register_cuda();
+        Ok(buf)
+    }
+
+    /// Adopts `buf`, whose first `len` bytes are block `i` as packed, as its host copy.
+    pub(crate) fn set_host_block(&mut self, i: usize, buf: PinnedHostBuffer, len: usize) {
+        self.dev[i].1 = len;
+        self.host[i] = Some(buf);
     }
 
     fn host_block(&self, i: usize) -> Result<(&[u8], bool)> {
-        let (pbuf, offsets) = self
-            .host
+        let buf = self.host[i]
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("weight arena has no host copy to load from"))?;
-        let len = self.dev[i].1;
-        Ok((
-            &pbuf.as_slice()[offsets[i]..offsets[i] + len],
-            pbuf.is_registered(),
-        ))
+            .ok_or_else(|| anyhow::anyhow!("weight block {i} has no host copy to load from"))?;
+        Ok((&buf.as_slice()[..self.dev[i].1], buf.is_registered()))
+    }
+
+    /// Queues a copy to a new host buffer of each resident block that `leaves` and has no
+    /// host copy. The copies have run once `dma_stream` is synchronized.
+    fn save_to_host(&mut self, leaves: impl Fn(usize) -> bool) -> Result<()> {
+        let unsaved: Vec<usize> = (0..self.dev.len())
+            .filter(|&i| self.on_device[i] && self.host[i].is_none() && leaves(i))
+            .collect();
+        // Host buffers are made side by side: page-locking one takes from tens of
+        // milliseconds to over a second.
+        let bufs: Vec<Result<PinnedHostBuffer>> = unsaved
+            .par_iter()
+            .map(|&i| Self::host_buffer(self.dev[i].1))
+            .collect();
+        for (i, buf) in unsaved.into_iter().zip(bufs) {
+            self.save_block(i, buf?)?;
+        }
+        Ok(())
+    }
+
+    fn save_block(&mut self, i: usize, mut buf: PinnedHostBuffer) -> Result<()> {
+        let (d0, len) = self.dev[i];
+        let pinned = buf.is_registered();
+        self.range.copy_to_host(
+            d0,
+            &mut buf.as_mut_slice()[..len],
+            self.backend.dma_stream(),
+            pinned,
+        )?;
+        self.host[i] = Some(buf);
+        Ok(())
+    }
+
+    /// Decides what stays resident in `avail_bytes`, maps those blocks, and sets up the ring,
+    /// before any block is packed. Returns which blocks are resident: the caller copies those
+    /// in with `copy_block_in`, gives the others to `set_host_block`, then calls
+    /// `finish_load`.
+    pub(crate) fn begin_load(&mut self, avail_bytes: usize) -> Result<Vec<bool>> {
+        let (set, ring_bytes) = self.plan(avail_bytes)?;
+        for i in 0..self.dev.len() {
+            if set[i] {
+                self.range.map(self.dev[i].0, self.caps[i])?;
+                self.on_device[i] = true;
+            }
+        }
+        self.streamed = (0..self.dev.len()).filter(|&i| !set[i]).collect();
+        if !self.streamed.is_empty() {
+            self.ring = Some(VmmRing::alloc(&self.backend, ring_bytes, self.page)?);
+        }
+        Ok(set)
+    }
+
+    /// Places the streamed blocks in the ring now that their packed lengths are known.
+    pub(crate) fn finish_load(&mut self) {
+        self.place_streamed();
+        self.pass_open = false;
+        self.prefetched = false;
+        self.parked = false;
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    fn place_streamed(&mut self) {
+        let mut pos = 0usize;
+        for (k, &i) in self.streamed.iter().enumerate() {
+            self.stream_idx[i] = k;
+            self.ring_pos[i] = pos;
+            pos += (self.dev[i].1 + 255) & !255;
+        }
     }
 
     /// Changes the memory held to fit `avail_bytes`: unmaps blocks that stop being resident,
@@ -351,9 +483,10 @@ impl WeightArena {
     fn refit(&mut self, avail_bytes: usize) -> Result<()> {
         let n = self.dev.len();
         let (set, ring_bytes) = self.plan(avail_bytes)?;
-        if set.contains(&false) && self.host.is_none() {
-            self.build_host_copy()?;
-        }
+        // A block leaving the device for the first time is copied to the host before its
+        // memory goes.
+        self.save_to_host(|i| !set[i])?;
+        self.backend.sync_dma()?;
         self.ring = None;
         for i in 0..n {
             if self.on_device[i] && !set[i] {
@@ -378,12 +511,7 @@ impl WeightArena {
         }
         if !self.streamed.is_empty() {
             self.ring = Some(VmmRing::alloc(&self.backend, ring_bytes, self.page)?);
-            let mut pos = 0usize;
-            for (k, &i) in self.streamed.iter().enumerate() {
-                self.stream_idx[i] = k;
-                self.ring_pos[i] = pos;
-                pos += (self.dev[i].1 + 255) & !255;
-            }
+            self.place_streamed();
         }
         self.pass_open = false;
         self.prefetched = false;
@@ -448,30 +576,6 @@ impl WeightArena {
         self.shrink(bytes).unwrap_or(0)
     }
 
-    /// Copies every block to a new host buffer. Every block must be resident.
-    fn build_host_copy(&mut self) -> Result<()> {
-        let mut offsets = Vec::with_capacity(self.dev.len());
-        let mut total = 0usize;
-        for &(_, len) in &self.dev {
-            offsets.push(total);
-            total += (len + 255) & !255;
-        }
-        let mut pbuf = PinnedHostBuffer::alloc_huge_unpinned(total.max(4096))?;
-        let base_addr = pbuf.as_mut_ptr() as usize;
-        (0..total.div_ceil(4096)).into_par_iter().for_each(|pi| {
-            unsafe { std::ptr::write_volatile((base_addr + pi * 4096) as *mut u8, 0) };
-        });
-        let pinned = pbuf.try_register_cuda();
-        let dma_stream = self.backend.dma_stream();
-        for (i, &(d0, len)) in self.dev.iter().enumerate() {
-            let dst = &mut pbuf.as_mut_slice()[offsets[i]..offsets[i] + len];
-            self.range.copy_to_host(d0, dst, dma_stream, pinned)?;
-        }
-        self.backend.sync_dma()?;
-        self.host = Some((pbuf, offsets));
-        Ok(())
-    }
-
     fn release_all(&mut self) {
         self.ring = None;
         self.range.unmap_all();
@@ -490,9 +594,8 @@ impl WeightArena {
             return Ok(0);
         }
         let freed = self.held_bytes();
-        if self.host.is_none() {
-            self.build_host_copy()?;
-        }
+        self.save_to_host(|_| true)?;
+        self.backend.sync_dma()?;
         self.release_all();
         Ok(freed)
     }
@@ -510,7 +613,7 @@ impl WeightArena {
     }
 
     /// Gives back at least `bytes` of device memory by moving the resident boundary down,
-    /// without copying anything off the device once a host copy exists. Returns the bytes
+    /// copying a block off the device only the first time it leaves. Returns the bytes
     /// freed. No device work may be queued against the arena.
     pub(crate) fn shrink(&mut self, bytes: usize) -> Result<usize> {
         if self.parked || bytes == 0 {
