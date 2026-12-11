@@ -3098,6 +3098,7 @@ pub fn pack_linear_row_sharded(
 
 pub mod linear_exec;
 pub mod streamer;
+mod weight_arena;
 
 pub use linear_exec::*;
 pub use streamer::*;

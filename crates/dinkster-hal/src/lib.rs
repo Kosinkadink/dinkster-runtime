@@ -1613,6 +1613,78 @@ impl PagedVmmRange {
     }
 }
 
+impl PagedVmmRange {
+    /// Queues a copy of `src` to `dst_offset` on `stream`; every page it covers must be mapped.
+    /// `pinned` says `src` is page-locked and registered with the device, which lets the copy
+    /// run without a staging buffer; `src` must then stay alive until `stream` has run it.
+    pub fn copy_from_host(
+        &self,
+        dst_offset: usize,
+        src: &[u8],
+        stream: *mut c_void,
+        pinned: bool,
+    ) -> Result<()> {
+        if pinned {
+            return self.copy_from_host_async(dst_offset, src, stream);
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        assert!(self.all_mapped(self.pages_of(dst_offset, src.len())));
+        let rc = unsafe {
+            (self.backend.hal.memcpy_h2d_staged)(
+                self.backend.raw.as_ptr(),
+                self.ptr_offset(dst_offset),
+                src.as_ptr() as *const c_void,
+                src.len(),
+                stream,
+            )
+        };
+        if rc != 0 {
+            bail!("dk_memcpy_h2d_staged({}) failed: {rc}", src.len());
+        }
+        Ok(())
+    }
+
+    /// Queues a copy of bytes `src_offset..src_offset + dst.len()` to `dst` on `stream`; every
+    /// page they cover must be mapped. With `pinned`, `dst` must stay alive and untouched until
+    /// `stream` has run the copy.
+    pub fn copy_to_host(
+        &self,
+        src_offset: usize,
+        dst: &mut [u8],
+        stream: *mut c_void,
+        pinned: bool,
+    ) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        assert!(self.all_mapped(self.pages_of(src_offset, dst.len())));
+        let rc = unsafe {
+            if pinned {
+                (self.backend.hal.memcpy_d2h_async)(
+                    dst.as_mut_ptr() as *mut c_void,
+                    self.ptr_offset(src_offset),
+                    dst.len(),
+                    stream,
+                )
+            } else {
+                (self.backend.hal.memcpy_d2h_staged)(
+                    self.backend.raw.as_ptr(),
+                    dst.as_mut_ptr() as *mut c_void,
+                    self.ptr_offset(src_offset),
+                    dst.len(),
+                    stream,
+                )
+            }
+        };
+        if rc != 0 {
+            bail!("copying {} bytes from the device failed: {rc}", dst.len());
+        }
+        Ok(())
+    }
+}
+
 impl Drop for PagedVmmRange {
     fn drop(&mut self) {
         self.unmap_pages(0..self.mapped.len(), false);
@@ -2306,6 +2378,10 @@ mod paged_range_tests {
             return;
         }
         let be = Arc::new(CudaBackend::new(2 << 30).unwrap());
+        // Only CUDA maps pages into a reserved range so far.
+        if be.kind() != BackendKind::Cuda {
+            return;
+        }
         let page = be.vmm_granularity();
         let before = be.allocated_vram_bytes();
         {
