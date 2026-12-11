@@ -2565,6 +2565,7 @@ impl MiniMaxH3Model {
             let avail_with_merger = backend
                 .vram_budget_bytes()
                 .saturating_sub(backend.allocated_vram_bytes())
+                .min(backend.free_hardware_vram_bytes())
                 .saturating_sub(headroom);
             let num_gpu_direct = (avail_with_merger / blk_aligned).min(NUM_LAYERS);
 
@@ -2910,7 +2911,8 @@ impl MiniMaxH3Model {
         let avail = self
             .backend
             .vram_budget_bytes()
-            .saturating_sub(self.backend.allocated_vram_bytes());
+            .saturating_sub(self.backend.allocated_vram_bytes())
+            .min(self.backend.free_hardware_vram_bytes());
         let temp_park = !self.parked && avail < (2048 << 20);
         if temp_park {
             self.park_to_host()?;
@@ -2925,6 +2927,20 @@ impl MiniMaxH3Model {
 
     /// Batch-prehoists all trajectory `t_vals` (`[0, 1]` sigmas + `0.0` held-frame mask) in a single pass.
     /// Automatically parks/resumes via `ParkableStage` if an unpruned checkpoint needs transient VMM under a tight budget!
+    /// Prehoists the AdaLN rows a sampler will ask for when it steps through `sigmas`: the
+    /// video timestep `1 - sigma`, the audio timestep at the audio shift, and both clamped to
+    /// the default conditioning timesteps, the same set the native sampler prehoists.
+    pub fn prehoist_sigmas(&mut self, sigmas: &[f32]) -> Result<()> {
+        let mut t_vals = Vec::with_capacity(sigmas.len() * 4);
+        for &s in sigmas {
+            let sv = s.max(1e-6);
+            let sa = time_shift_sigma(sv, SHIFT_VIDEO, SHIFT_AUDIO);
+            let (tv, ta) = (1.0 - sv, 1.0 - sa);
+            t_vals.extend([tv, ta, tv.max(VISUAL_COND_TIMESTEP), ta.max(AUDIO_COND_TIMESTEP)]);
+        }
+        self.prehoist_timesteps(&t_vals)
+    }
+
     pub fn prehoist_timesteps(&mut self, t_vals: &[f32]) -> Result<()> {
         if t_vals.is_empty() || !matches!(self.adaln, AdalnBackend::Unpruned { .. }) {
             return Ok(());
@@ -2941,7 +2957,8 @@ impl MiniMaxH3Model {
         let avail = self
             .backend
             .vram_budget_bytes()
-            .saturating_sub(self.backend.allocated_vram_bytes());
+            .saturating_sub(self.backend.allocated_vram_bytes())
+            .min(self.backend.free_hardware_vram_bytes());
         let temp_park = !self.parked && avail < (1280 << 20);
         if temp_park {
             self.park_to_host()?;
@@ -2992,7 +3009,21 @@ impl MiniMaxH3Model {
         );
         // Unmap old `ws` BEFORE allocating larger `ws` so VMM never spikes!
         let _ = self.ws.unmap();
-        self.ws = VmmAllocation::alloc(&self.backend, new_wsl.total_ws)?;
+        let free = self
+            .backend
+            .vram_budget_bytes()
+            .saturating_sub(self.backend.allocated_vram_bytes())
+            .min(self.backend.free_hardware_vram_bytes());
+        if new_wsl.total_ws > free && !self.parked {
+            // The blocks were placed before this sequence length was known and fill the card.
+            // They come off, the workspace is mapped, and as many blocks as fit beside it are
+            // mapped again; the rest stream.
+            self.streamer.park_to_pinned_host()?;
+            self.ws = VmmAllocation::alloc(&self.backend, new_wsl.total_ws)?;
+            self.streamer.resume_from_pinned_host(256 << 20)?;
+        } else {
+            self.ws = VmmAllocation::alloc(&self.backend, new_wsl.total_ws)?;
+        }
         self.wsl = new_wsl;
         Ok(())
     }
@@ -4441,7 +4472,8 @@ impl MiniMaxH3Model {
             let avail = self
                 .backend
                 .vram_budget_bytes()
-                .saturating_sub(self.backend.allocated_vram_bytes());
+                .saturating_sub(self.backend.allocated_vram_bytes())
+                .min(self.backend.free_hardware_vram_bytes());
             if k_wins <= 8 && needed_vmm + (16 << 20) <= avail {
                 if let Ok(buf) = VmmAllocation::alloc(&self.backend, needed_vmm) {
                     win_storage = Some(WindowStateStorage::Vmm {

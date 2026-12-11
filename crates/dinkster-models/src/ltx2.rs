@@ -1492,7 +1492,8 @@ impl Ltx2AvModel {
         let avail = self
             .backend
             .vram_budget_bytes()
-            .saturating_sub(self.backend.allocated_vram_bytes());
+            .saturating_sub(self.backend.allocated_vram_bytes())
+            .min(self.backend.free_hardware_vram_bytes());
         let temp_park = !self.parked && avail < (2560 << 20);
         if temp_park {
             self.park_to_host()?;

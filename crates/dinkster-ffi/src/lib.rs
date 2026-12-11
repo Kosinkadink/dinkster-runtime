@@ -603,8 +603,8 @@ pub unsafe extern "C" fn dk_h3_prehoist_sigmas(
         if ts_ptr.is_null() || ts_len == 0 {
             return Ok(());
         }
-        let ts = std::slice::from_raw_parts(ts_ptr, ts_len);
-        (*h).engine.prehoist_timesteps(ts)
+        let sigmas = std::slice::from_raw_parts(ts_ptr, ts_len);
+        (*h).engine.prehoist_sigmas(sigmas)
     })();
     match res {
         Ok(()) => 0,

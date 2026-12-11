@@ -1111,6 +1111,7 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         self._init_max_t_slots = int(init_max_t_slots)
         self._attn_meta = dict(attn_meta or {})
         self._prehoist_ts = list(prehoist_ts) if prehoist_ts else None
+        self._queued_sigmas: set[float] = set()
         self._extra_vmm_headroom_bytes = int(extra_vmm_headroom_bytes)
         self._handle = None
         self._cached_ctx_entry: dict[Any, tuple[Any, int]] = {}
@@ -1162,6 +1163,9 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         if not self._handle:
             _raise_last_err(self._lib, "dk_h3_engine_create")
         self._apply_pending_unified_state()
+        if self._queued_sigmas:
+            queued, self._queued_sigmas = sorted(self._queued_sigmas), set()
+            self.prehoist_sigmas(queued)
 
     def close(self) -> None:
         if getattr(self, "_handle", None):
@@ -1182,9 +1186,9 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
             return
         vals = sorted({round(float(v), 7) for v in sigmas})
         if self._handle is None:
-            cur = set(self._prehoist_ts or [])
-            cur.update(vals)
-            self._prehoist_ts = sorted(cur)
+            # `prehoist_ts` at creation are timesteps; sigmas wait for the engine, which
+            # converts them.
+            self._queued_sigmas.update(vals)
             return
         arr = (ctypes.c_float * len(vals))(*vals)
         rc = self._lib.dk_h3_prehoist_sigmas(
@@ -1504,7 +1508,7 @@ class DinksterLtx2Engine:
         self._init_ctx_tok = int(init_ctx_tok)
         self._attn_meta = dict(attn_meta or {})
         self._handle = None
-        self._cached_ctx_entry: tuple[Any, Any, Any, int] | None = None
+        self._cached_ctx_entries: dict[Any, tuple[Any, Any, int]] = {}
         self._preproc_text_cache: dict[Any, Any] = {}
         self._pending_sigmas: list[float] | None = None
 
@@ -1621,8 +1625,9 @@ class DinksterLtx2Engine:
         aud_dtype = audio_x.dtype if audio_x is not None else vid_dtype
 
         ctx_id = (int(context_bf16.data_ptr()), tuple(context_bf16.shape))
-        if self._cached_ctx_entry is not None and self._cached_ctx_entry[0] == ctx_id:
-            _, v_ctx_u8, a_ctx_u8, ctx_tok = self._cached_ctx_entry
+        cached = self._cached_ctx_entries.get(ctx_id)
+        if cached is not None:
+            v_ctx_u8, a_ctx_u8, ctx_tok = cached
         else:
             ctx_cpu = context_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
             if ctx_cpu.ndim == 3:
@@ -1630,7 +1635,10 @@ class DinksterLtx2Engine:
             ctx_tok = int(ctx_cpu.shape[0])
             v_ctx_u8 = ctx_cpu[:, :4096].contiguous().view(torch.uint8).reshape(-1)
             a_ctx_u8 = ctx_cpu[:, 4096:6144].contiguous().view(torch.uint8).reshape(-1)
-            self._cached_ctx_entry = (ctx_id, v_ctx_u8, a_ctx_u8, ctx_tok)
+            # One entry per batch lane; the oldest goes first.
+            if len(self._cached_ctx_entries) >= 16:
+                self._cached_ctx_entries.pop(next(iter(self._cached_ctx_entries)))
+            self._cached_ctx_entries[ctx_id] = (v_ctx_u8, a_ctx_u8, ctx_tok)
 
         _, _, vid_f, vid_h, vid_w = video_x.shape
         has_audio = audio_x is not None and audio_x.numel() > 0
@@ -2677,13 +2685,40 @@ def _extract_attn_meta(default_attn_meta: dict[str, Any], transformer_options: d
     return meta
 
 
+def _batch_lane(value: Any, lane: int, batch: int) -> Any:
+    """Lane `lane` of a tensor batched over `batch` samples, keeping its batch dimension. A
+    tensor shared by every lane (or `None`) is returned as it is."""
+    if batch <= 1 or value is None or not hasattr(value, "shape"):
+        return value
+    if value.ndim == 0 or int(value.shape[0]) != batch:
+        return value
+    return value[lane : lane + 1]
+
+
+def _run_batch_lanes(batch: int, run_lane: Any) -> Any:
+    """Runs an engine that computes one sample per call once per sample and joins the results.
+    `MiniMax-H3` and `LTX-2` take no batch count, so a batched call would otherwise compute
+    lane 0 and return the other lanes unwritten."""
+    if batch <= 1:
+        return run_lane(0)
+    import torch
+
+    outs = [run_lane(i) for i in range(batch)]
+    if isinstance(outs[0], (list, tuple)):
+        return [
+            None if outs[0][k] is None else torch.cat([o[k] for o in outs], dim=0)
+            for k in range(len(outs[0]))
+        ]
+    return torch.cat(outs, dim=0)
+
+
 def patch_dinkster_model(
     model_patcher: Any,
     checkpoint_path: str | Path,
     *,
     lora_path: str | Path | None = None,
     lora_strength: float = 1.0,
-    budget_gib: float = 24.0,
+    budget_gib: float | None = None,
     backend: DinksterBackend | None = None,
     attn_mode: str = "ck_int8",
     sol_tau: float = 1.0,
@@ -2700,6 +2735,12 @@ def patch_dinkster_model(
     """
     mm, pe, sh = _resolve_host_modules(model_patcher)
 
+    if backend is None and budget_gib is None:
+        # The device's whole memory: free memory on the card limits each allocation, and a
+        # fixed 24 GiB would hold a larger card's engine to a fraction of it.
+        import torch
+
+        budget_gib = torch.cuda.mem_get_info(mm.get_torch_device())[1] / (1024**3)
     owned_backend = backend if backend is not None else DinksterBackend(budget_gib=budget_gib)
     use_sol = attn_mode in ("sol_flash", "sol_sdpa", "sol_ck_int8", "sol_comfy_kitchen_int8")
     dense_str = "ck_int8" if "ck_int8" in attn_mode or "comfy_kitchen" in attn_mode else "flash"
@@ -3303,12 +3344,12 @@ def patch_dinkster_model(
                 **kwargs,
             )
 
-        sigma = float(timestep.flatten()[0].item()) / 1000.0
         sample_sigs = t_opts.get("sample_sigmas")
         if sample_sigs is not None and hasattr(sample_sigs, "detach"):
             raw_s = [float(v) for v in sample_sigs.detach().cpu().reshape(-1).tolist() if float(v) > 0.0]
-            # Normalize whether `sample_sigmas` is `[0..1]` or `[0..1000]` and include `0.0` + `cond_noise_aug`
-            norm_s = [v / 1000.0 if v > 1.5 else v for v in raw_s] + [0.0, 0.999, 1.0, sigma]
+            # `sample_sigmas` is in `[0..1]` or `[0..1000]`. The key is the schedule alone, so
+            # the engine is asked once per sampling run and not once per step.
+            norm_s = [v / 1000.0 if v > 1.5 else v for v in raw_s]
             sig_key = tuple(round(v, 6) for v in norm_s)
             if run_state.get("last_h3_prehoist") != sig_key:
                 run_state["last_h3_prehoist"] = sig_key
@@ -3321,18 +3362,24 @@ def patch_dinkster_model(
             win_meta, step_idx = None, 0
 
         attn_meta = _extract_attn_meta(default_attn_meta, t_opts)
-        return engine.forward_velocity(
-            video_x=x[0],
-            audio_x=x[1] if len(x) > 1 else None,
-            context_bf16=context,
-            sigma=sigma,
-            step_idx=step_idx,
-            payload=minimax_payload,
-            denoise_mask=denoise_mask,
-            audio_denoise_mask=audio_denoise_mask,
-            attn_meta=attn_meta,
-            window_meta=win_meta,
-        )
+        audio = x[1] if len(x) > 1 else None
+        batch = int(x[0].shape[0])
+
+        def _h3_lane(i: int) -> Any:
+            return engine.forward_velocity(
+                video_x=_batch_lane(x[0], i, batch),
+                audio_x=_batch_lane(audio, i, batch),
+                context_bf16=_batch_lane(context, i, batch),
+                sigma=float(_batch_lane(timestep, i, batch).flatten()[0].item()) / 1000.0,
+                step_idx=step_idx,
+                payload=minimax_payload,
+                denoise_mask=_batch_lane(denoise_mask, i, batch),
+                audio_denoise_mask=_batch_lane(audio_denoise_mask, i, batch),
+                attn_meta=attn_meta,
+                window_meta=win_meta,
+            )
+
+        return _run_batch_lanes(batch, _h3_lane)
 
     def _ltx2_diffusion_model_wrapper(
         executor: Any,
@@ -3370,20 +3417,25 @@ def patch_dinkster_model(
         else:
             v_ts_t = timestep
             a_ts_t = kwargs.get("a_timestep", timestep)
-        v_sigma = float(v_ts_t.flatten()[0].item())
-        a_sigma = float(a_ts_t.flatten()[0].item()) if a_ts_t is not None else v_sigma
         attn_meta = _extract_attn_meta(default_attn_meta, t_opts)
         vx = x[0] if isinstance(x, (list, tuple)) else x
         ax = x[1] if isinstance(x, (list, tuple)) and len(x) > 1 else None
-        return engine.forward_velocity(
-            video_x=vx,
-            audio_x=ax,
-            context_bf16=context,
-            v_sigma=v_sigma,
-            a_sigma=a_sigma,
-            frame_rate=float(frame_rate),
-            attn_meta=attn_meta,
-        )
+        batch = int(vx.shape[0])
+
+        def _ltx2_lane(i: int) -> Any:
+            v_sigma = float(_batch_lane(v_ts_t, i, batch).flatten()[0].item())
+            a_lane = _batch_lane(a_ts_t, i, batch)
+            return engine.forward_velocity(
+                video_x=_batch_lane(vx, i, batch),
+                audio_x=_batch_lane(ax, i, batch),
+                context_bf16=_batch_lane(context, i, batch),
+                v_sigma=v_sigma,
+                a_sigma=float(a_lane.flatten()[0].item()) if a_lane is not None else v_sigma,
+                frame_rate=float(frame_rate),
+                attn_meta=attn_meta,
+            )
+
+        return _run_batch_lanes(batch, _ltx2_lane)
 
     if is_ltx2:
         def _ltx2_outer_sample_wrapper(
@@ -3441,7 +3493,7 @@ def load_dinkster_model(
     *,
     lora_path: str | Path | None = None,
     lora_strength: float = 1.0,
-    budget_gib: float = 24.0,
+    budget_gib: float | None = None,
     backend: DinksterBackend | None = None,
     attn_mode: str = "ck_int8",
     sol_tau: float = 1.0,
