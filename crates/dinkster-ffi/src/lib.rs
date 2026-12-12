@@ -515,6 +515,32 @@ pub unsafe extern "C" fn dk_backend_reclaim_vram(h: *const DkBackendHandle, byte
     (*h).backend.reclaim_vram(bytes, true)
 }
 
+/// Sets the function the backend calls when an allocation is refused while a model runs:
+/// it frees about the given bytes of device memory the calling application holds and returns
+/// the bytes freed. It is called on the thread that made the allocation. Null removes it.
+#[no_mangle]
+pub unsafe extern "C" fn dk_backend_set_host_reclaimer(
+    h: *const DkBackendHandle,
+    reclaim: Option<extern "C" fn(usize) -> usize>,
+) {
+    if h.is_null() {
+        return;
+    }
+    (*h).backend.set_host_reclaimer(
+        reclaim.map(|f| std::sync::Arc::new(move |bytes| f(bytes)) as dinkster_hal::HostReclaimer),
+    );
+}
+
+/// Starts reading the weight file at `path` into the system's file cache and returns at once.
+/// Call it as soon as the file is known, so that the disk works while the caller does what
+/// comes before the engine is created.
+#[no_mangle]
+pub unsafe extern "C" fn dk_read_file_ahead(path: *const c_char) {
+    if let Ok(p) = cstr_to_str(path) {
+        dinkster_nn::read_file_ahead(std::path::Path::new(p));
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dk_backend_reset_peak_stats(h: *const DkBackendHandle) {
     if !h.is_null() {

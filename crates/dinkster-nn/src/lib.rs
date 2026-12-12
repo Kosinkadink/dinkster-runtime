@@ -39,6 +39,7 @@ use dinkster_kernels::{
     launch_cutlass_int8_dequant, launch_cutlass_int8_dequant_residual,
     launch_quantize_int8_rowwise_convrot64_kernel, EpilogueMode, InputAct,
 };
+pub use dinkster_safetensors::read_file_ahead;
 use dinkster_safetensors::{
     deterministic_layer_seed, gguf::ggml_type_block_info, swap_nibbles_into,
     unswizzle_nvfp4_block_scales, LoraArchive, LoraPair, QuantSpec, SafetensorsFile,

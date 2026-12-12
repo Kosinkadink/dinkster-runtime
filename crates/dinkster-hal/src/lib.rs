@@ -484,7 +484,12 @@ pub struct CudaBackend {
     vmm_live: AtomicUsize,
     vmm_high: AtomicUsize,
     reclaimers: Mutex<Vec<Weak<dyn VramReclaimer>>>,
+    host_reclaimer: Mutex<Option<HostReclaimer>>,
 }
+
+/// Frees about the given bytes of device memory held by the application the backend shares
+/// the device with, and returns the bytes freed.
+pub type HostReclaimer = Arc<dyn Fn(usize) -> usize + Send + Sync>;
 
 /// A holder of device memory that can give some back when an allocation is refused or another
 /// user of the device asks for room.
@@ -648,6 +653,7 @@ impl CudaBackend {
             vmm_live: AtomicUsize::new(0),
             vmm_high: AtomicUsize::new(0),
             reclaimers: Mutex::new(Vec::new()),
+            host_reclaimer: Mutex::new(None),
         });
         if be.memory_telemetry().is_integrated {
             HAS_INTEGRATED_GPU_ACTIVE.store(true, Ordering::Relaxed);
@@ -819,14 +825,29 @@ impl CudaBackend {
         list.push(reclaimer);
     }
 
-    /// Asks the registered holders, newest first, to free `bytes` between them; returns the
-    /// bytes freed. See `VramReclaimer::reclaim` for `idle`.
+    /// Sets what frees device memory held by the application the backend shares the device
+    /// with, such as models that application keeps loaded and is not running.
+    pub fn set_host_reclaimer(&self, reclaimer: Option<HostReclaimer>) {
+        *self.host_reclaimer.lock().unwrap() = reclaimer;
+    }
+
+    /// Asks for `bytes` to be freed and returns the bytes freed. See `VramReclaimer::reclaim`
+    /// for `idle`. While a model runs on the backend (`idle` false) the host application is
+    /// asked first: what it keeps loaded is not in use, and giving it up costs the running
+    /// model nothing. With the backend idle it is the host that asks, so only the registered
+    /// holders are asked, newest first.
     pub fn reclaim_vram(&self, bytes: usize, idle: bool) -> usize {
         let holders: Vec<Arc<dyn VramReclaimer>> = {
             let list = self.reclaimers.lock().unwrap();
             list.iter().rev().filter_map(|r| r.upgrade()).collect()
         };
         let mut freed = 0usize;
+        if !idle {
+            let host = self.host_reclaimer.lock().unwrap().clone();
+            if let Some(host) = host {
+                freed += host(bytes);
+            }
+        }
         for holder in holders {
             if freed >= bytes {
                 break;
@@ -2811,5 +2832,37 @@ mod ipc_tests {
         be.sync_dma().unwrap();
 
         assert_eq!(unpinned_src.as_slice(), unpinned_dst.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod host_reclaimer_tests {
+    use super::*;
+
+    /// An allocation the device would refuse is granted out of memory the host application
+    /// gives up, and the host is not asked when it is the one asking the backend for memory.
+    #[test]
+    fn a_refused_allocation_takes_memory_the_host_gives_up() {
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new(2 << 30).unwrap();
+        if be.kind() != BackendKind::Cuda {
+            return;
+        }
+        let eighth = (be.vram_budget_bytes() - be.allocated_vram_bytes()) / 8;
+        let held = Arc::new(Mutex::new(Some(VmmAllocation::alloc(&be, 5 * eighth).unwrap())));
+        let host_holds = Arc::clone(&held);
+        be.set_host_reclaimer(Some(Arc::new(move |_bytes| {
+            host_holds.lock().unwrap().take().map_or(0, |a| a.mapped_bytes())
+        })));
+
+        assert_eq!(be.reclaim_vram(eighth, true), 0);
+        assert!(held.lock().unwrap().is_some());
+
+        let wanted = VmmAllocation::alloc(&be, 5 * eighth).unwrap();
+        assert!(held.lock().unwrap().is_none());
+        drop(wanted);
+        be.set_host_reclaimer(None);
     }
 }

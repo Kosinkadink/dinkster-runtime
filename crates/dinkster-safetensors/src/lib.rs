@@ -1766,6 +1766,30 @@ impl Drop for OpenFileReadAhead {
     }
 }
 
+/// Starts reading `path` into the system's file cache on threads of their own and returns at
+/// once. A caller that knows a weight file will be loaded soon, but cannot load it yet, gets
+/// the disk's work done while it does something else. Unix only; elsewhere it does nothing.
+pub fn read_file_ahead(path: &Path) {
+    #[cfg(unix)]
+    {
+        let files = std::sync::Arc::new(vec![path.to_path_buf()]);
+        let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for _ in 0..READ_AHEAD_THREADS {
+            let (files, next, stop) = (
+                std::sync::Arc::clone(&files),
+                std::sync::Arc::clone(&next),
+                std::sync::Arc::clone(&stop),
+            );
+            let _ = std::thread::Builder::new()
+                .name("dk-file-read-ahead".into())
+                .spawn(move || read_ahead_files(&files, &next, &stop));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 #[cfg(unix)]
 const READ_AHEAD_THREADS: usize = 8;
 #[cfg(unix)]

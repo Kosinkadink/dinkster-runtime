@@ -75,6 +75,9 @@ def _find_ffi_library() -> Path:
     )
 
 
+_HOST_RECLAIM_FN = ctypes.CFUNCTYPE(ctypes.c_size_t, ctypes.c_size_t)
+
+
 def _get_ffi() -> ctypes.CDLL:
     global _LIB_CACHE
     if _LIB_CACHE is not None:
@@ -99,6 +102,12 @@ def _get_ffi() -> ctypes.CDLL:
 
     lib.dk_backend_hardware_delta_bytes.argtypes = [ctypes.c_void_p]
     lib.dk_backend_hardware_delta_bytes.restype = ctypes.c_size_t
+
+    lib.dk_backend_set_host_reclaimer.argtypes = [ctypes.c_void_p, _HOST_RECLAIM_FN]
+    lib.dk_backend_set_host_reclaimer.restype = None
+
+    lib.dk_read_file_ahead.argtypes = [ctypes.c_char_p]
+    lib.dk_read_file_ahead.restype = None
 
     lib.dk_backend_reclaim_vram.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
     lib.dk_backend_reclaim_vram.restype = ctypes.c_size_t
@@ -941,6 +950,21 @@ class DinksterBackend:
 
     def reset_peak_stats(self) -> None:
         self._lib.dk_backend_reset_peak_stats(self._handle)
+
+    def set_host_reclaimer(self, reclaim: Any) -> None:
+        """Sets what the backend calls when an allocation is refused while a model runs:
+        `reclaim(nbytes)` frees device memory the application holds and returns the bytes freed.
+        """
+
+        def guarded(nbytes: int) -> int:
+            try:
+                return max(int(reclaim(int(nbytes))), 0)
+            except Exception:
+                logging.exception("dinkster-runtime: freeing the application's device memory failed")
+                return 0
+
+        self._host_reclaim_cb = _HOST_RECLAIM_FN(guarded)
+        self._lib.dk_backend_set_host_reclaimer(self._handle, self._host_reclaim_cb)
 
     def reclaim_vram(self, nbytes: int) -> int:
         """Has the models on this backend give back `nbytes` of device memory without parking.
@@ -3024,6 +3048,10 @@ def patch_dinkster_model(
     through `dinkster-runtime` (`MiniMaxH3`, `LTXAV`, `UNetModel` + `AnimateDiff`, `Flux`, `WanModel`).
     """
     mm, pe, sh = _resolve_host_modules(model_patcher)
+    # The engine is created at the first sampler call, when the shape is known. The disk reads
+    # the checkpoint into the file cache from now, while the text encoder and the rest of the
+    # graph run.
+    _get_ffi().dk_read_file_ahead(str(checkpoint_path).encode("utf-8"))
 
     if backend is None and budget_gib is None:
         # The device's whole memory: free memory on the card limits each allocation, and a
@@ -3032,6 +3060,22 @@ def patch_dinkster_model(
 
         budget_gib = torch.cuda.mem_get_info(mm.get_torch_device())[1] / (1024**3)
     owned_backend = backend if backend is not None else DinksterBackend(budget_gib=budget_gib)
+
+    def _free_host_models(nbytes: int) -> int:
+        # An engine was refused memory part way through a call: the models ComfyUI keeps loaded
+        # are idle while it runs, so they go before the engine gives up weights of its own.
+        import torch
+
+        device = mm.get_torch_device()
+        before = torch.cuda.mem_get_info(device)[0]
+        engines = [m for m in mm.current_loaded_models if isinstance(m.model, _EngineResidency)]
+        mm.free_memory(mm.get_free_memory(device) + nbytes, device, keep_loaded=engines)
+        mm.soft_empty_cache()
+        freed = max(torch.cuda.mem_get_info(device)[0] - before, 0)
+        logging.info("dinkster-runtime asked ComfyUI for %.0f MiB while an engine ran and got %.0f MiB", nbytes / 2**20, freed / 2**20)
+        return freed
+
+    owned_backend.set_host_reclaimer(_free_host_models)
     use_sol = attn_mode in ("sol_flash", "sol_sdpa", "sol_ck_int8", "sol_comfy_kitchen_int8")
     dense_str = "ck_int8" if "ck_int8" in attn_mode or "comfy_kitchen" in attn_mode else "flash"
     default_attn_meta = {
