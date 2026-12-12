@@ -404,6 +404,7 @@ dependencies = [
  "dinkster-kernels",
  "dinkster-safetensors",
  "half",
+ "memmap2",
  "rayon",
 ]
 

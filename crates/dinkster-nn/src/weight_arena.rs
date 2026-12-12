@@ -46,6 +46,197 @@ struct HostPiece {
     buf: PinnedHostBuffer,
 }
 
+/// The start of every block as packed, in a file mapped into the process.
+///
+/// What is resident of a block has to be on the host as well by the time the device memory
+/// is given back. Read back into host buffers it stays in memory for good; in a file the
+/// kernel writes it out and gives the memory to whoever needs it.
+///
+/// The file is kept in the directory `DK_WEIGHT_FILE_DIR` names and found again by what the
+/// model's first packed block holds, so a later load of the same weights writes nothing.
+/// Each block is checked against a hash of it as packed, so a file that holds other weights
+/// under the same name is overwritten, never read.
+struct HostFile {
+    map: memmap2::MmapMut,
+    /// Held for its lock: one process writes a file at a time.
+    _file: std::fs::File,
+    /// Offset of each block in the file.
+    off: Vec<usize>,
+    /// Bytes of each block, from its start, that the file holds and this load has checked
+    /// against the block as packed.
+    have: Vec<usize>,
+    /// The same as the file's table has it, from whichever load wrote it.
+    stored: Vec<usize>,
+    wrote: bool,
+}
+
+const HOST_FILE_MAGIC: u64 = 0x314b_5754_4853_4b44;
+/// Header words before the table: magic, block count, whether a writer is still at work.
+const HOST_FILE_HEAD: usize = 3;
+/// Table words a block: bytes held, packed length, hash of the block as packed.
+const HOST_FILE_ROW: usize = 3;
+const DEFAULT_HOST_FILE_LIMIT_GIB: usize = 100;
+
+/// A hash of `bytes` for telling one packing of a block from another; not for adversaries.
+fn hash_packed(bytes: &[u8]) -> u64 {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(K).rotate_left(29);
+    bytes
+        .par_chunks(1 << 20)
+        .map(|chunk| {
+            let mut h = chunk.len() as u64;
+            let mut words = chunk.chunks_exact(8);
+            for w in &mut words {
+                h = mix(h, u64::from_le_bytes(w.try_into().unwrap()));
+            }
+            for &b in words.remainder() {
+                h = mix(h, b as u64);
+            }
+            h
+        })
+        .collect::<Vec<u64>>()
+        .into_iter()
+        .fold(bytes.len() as u64, mix)
+}
+
+impl HostFile {
+    fn word(&self, w: usize) -> u64 {
+        u64::from_le_bytes(self.map[w * 8..w * 8 + 8].try_into().unwrap())
+    }
+
+    fn set_word(&mut self, w: usize, v: u64) {
+        self.map[w * 8..w * 8 + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn row(i: usize) -> usize {
+        HOST_FILE_HEAD + i * HOST_FILE_ROW
+    }
+
+    /// Removes the oldest files in `dir` while the others and `adding` bytes pass the limit
+    /// `DK_WEIGHT_FILE_MAX_GIB` sets.
+    fn make_room(dir: &std::path::Path, keep: &std::path::Path, adding: u64) {
+        let limit = (env_usize("DK_WEIGHT_FILE_MAX_GIB", DEFAULT_HOST_FILE_LIMIT_GIB) as u64) << 30;
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = entries
+            .flatten()
+            .filter(|e| e.path() != keep && e.path().extension().is_some_and(|x| x == "dkw"))
+            .filter_map(|e| {
+                let meta = e.metadata().ok()?;
+                Some((meta.modified().ok()?, meta.len(), e.path()))
+            })
+            .collect();
+        files.sort();
+        let mut total: u64 = adding + files.iter().map(|f| f.1).sum::<u64>();
+        for (_, len, path) in files {
+            if total <= limit {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total -= len;
+            }
+        }
+    }
+
+    /// The file for a model of blocks of at most `raw_caps` bytes whose block `first` packs
+    /// to `packed`, made when there is none. `None` without a directory, or when another
+    /// process has the file.
+    fn open(raw_caps: &[usize], first: usize, packed: &[u8]) -> Option<Self> {
+        let dir = std::path::PathBuf::from(std::env::var_os("DK_WEIGHT_FILE_DIR")?);
+        let n = raw_caps.len();
+        let table = ((HOST_FILE_HEAD + n * HOST_FILE_ROW) * 8).div_ceil(4096) * 4096;
+        let mut off = Vec::with_capacity(n);
+        let mut total = table;
+        let mut key = hash_packed(packed) ^ (first as u64).wrapping_mul(0x100_0000_01b3);
+        for &cap in raw_caps {
+            off.push(total);
+            total += cap.div_ceil(4096) * 4096;
+            key = (key ^ cap as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31);
+        }
+        let path = dir.join(format!("weights-{key:016x}.dkw"));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .ok()?;
+        file.try_lock().ok()?;
+        let fresh = file.metadata().ok()?.len() != total as u64;
+        if fresh {
+            Self::make_room(&dir, &path, total as u64);
+            file.set_len(0).ok()?;
+            file.set_len(total as u64).ok()?;
+        }
+        let _ = file.set_modified(std::time::SystemTime::now());
+        // SAFETY: the lock keeps other processes of this program from changing the file.
+        let map = unsafe { memmap2::MmapMut::map_mut(&file) }.ok()?;
+        let mut this = Self {
+            map,
+            _file: file,
+            off,
+            have: vec![0; n],
+            stored: vec![0; n],
+            wrote: false,
+        };
+        // A file a writer did not finish may hold a table ahead of its blocks.
+        if !fresh && this.word(0) == HOST_FILE_MAGIC && this.word(1) == n as u64 && this.word(2) == 0 {
+            for i in 0..n {
+                this.stored[i] = (this.word(Self::row(i)) as usize).min(raw_caps[i]);
+            }
+        } else {
+            for w in 0..HOST_FILE_HEAD + n * HOST_FILE_ROW {
+                this.set_word(w, 0);
+            }
+            this.set_word(0, HOST_FILE_MAGIC);
+            this.set_word(1, n as u64);
+        }
+        Some(this)
+    }
+
+    /// Makes the file hold the first `resident` bytes of block `i`, which packs to `packed`.
+    fn put(&mut self, i: usize, packed: &[u8], resident: usize) -> Result<()> {
+        let hash = hash_packed(packed);
+        let row = Self::row(i);
+        let same = self.stored[i] > 0
+            && self.word(row + 1) == packed.len() as u64
+            && self.word(row + 2) == hash;
+        let from = if same { self.stored[i].min(resident) } else { 0 };
+        if same && from == resident {
+            self.have[i] = self.stored[i].min(packed.len());
+            return Ok(());
+        }
+        if !self.wrote {
+            self.wrote = true;
+            self.set_word(2, 1);
+            self.map.flush_range(0, 4096)?;
+        }
+        let at = self.off[i];
+        par_copy_bytes(&mut self.map[at + from..at + resident], &packed[from..resident]);
+        self.have[i] = resident;
+        self.stored[i] = resident;
+        self.set_word(row, resident as u64);
+        self.set_word(row + 1, packed.len() as u64);
+        self.set_word(row + 2, hash);
+        Ok(())
+    }
+
+    fn bytes(&self, i: usize, from: usize, to: usize) -> &[u8] {
+        &self.map[self.off[i] + from..self.off[i] + to]
+    }
+}
+
+impl Drop for HostFile {
+    fn drop(&mut self) {
+        // The table says the blocks are whole only once they are on the disk.
+        if self.wrote && self.map.flush().is_ok() {
+            self.set_word(2, 0);
+            let _ = self.map.flush_range(0, 4096);
+        }
+    }
+}
+
 /// What stays resident of each block, and the ring for the rest.
 struct Plan {
     /// Ring pages each block's tail takes; `0` for a block that is resident whole.
@@ -89,6 +280,13 @@ pub(crate) struct WeightArena {
     /// order that reach the block's end. A block that has stayed on the device whole since
     /// it was packed has none, so host memory follows what is streamed.
     host: Vec<Vec<HostPiece>>,
+    /// The start of each block as it was packed, when a directory for it is set.
+    file: Option<HostFile>,
+    /// The file has been looked for; a model has one from its first resident block on or
+    /// not at all.
+    file_tried: bool,
+    /// The most bytes each block packs to.
+    raw_caps: Vec<usize>,
     /// The blocks with a tail, in order.
     streamed: Vec<usize>,
     /// Each streamed block's index in `streamed`.
@@ -210,6 +408,9 @@ impl WeightArena {
             caps: aligned_caps.to_vec(),
             dev,
             host: (0..n).map(|_| Vec::new()).collect(),
+            file: None,
+            file_tried: false,
+            raw_caps: raw_caps.to_vec(),
             ring: None,
             next_copy: 0,
             wait_cursor: 0,
@@ -414,6 +615,15 @@ impl WeightArena {
     pub(crate) fn copy_block_in(&mut self, i: usize, src: &[u8], stream: *mut c_void) -> Result<()> {
         self.dev[i].1 = src.len();
         let resident = self.prefix[i].min(src.len());
+        if !self.file_tried {
+            self.file_tried = true;
+            self.file = HostFile::open(&self.raw_caps, i, src);
+        }
+        if let Some(file) = &mut self.file {
+            if resident > 0 && file.put(i, src, resident).is_err() {
+                self.file = None;
+            }
+        }
         self.range
             .copy_from_host(self.dev[i].0, &src[..resident], stream, true)
     }
@@ -457,18 +667,72 @@ impl WeightArena {
         if from >= to {
             return Ok(Vec::new());
         }
-        if self.host_start(i) > from {
-            bail!("weight block {i} has no host copy of byte {from} to load from");
+        let mut out = Vec::new();
+        let buffered_from = self.host_start(i);
+        if buffered_from > from {
+            let upto = to.min(buffered_from);
+            match &self.file {
+                Some(file) if file.have[i] >= upto => out.push((file.bytes(i, from, upto), false)),
+                _ => bail!("weight block {i} has no host copy of byte {from} to load from"),
+            }
         }
-        Ok(self.host[i]
-            .iter()
-            .filter(|p| p.start < to && from < p.start + p.len)
-            .map(|p| {
-                let a = from.max(p.start) - p.start;
-                let b = to.min(p.start + p.len) - p.start;
-                (&p.buf.as_slice()[a..b], p.buf.is_registered())
+        out.extend(
+            self.host[i]
+                .iter()
+                .filter(|p| p.start < to && from < p.start + p.len)
+                .map(|p| {
+                    let a = from.max(p.start) - p.start;
+                    let b = to.min(p.start + p.len) - p.start;
+                    (&p.buf.as_slice()[a..b], p.buf.is_registered())
+                }),
+        );
+        Ok(out)
+    }
+
+    /// Bytes of block `i`, from its start, that the file holds.
+    fn filed(&self, i: usize) -> usize {
+        self.file.as_ref().map_or(0, |f| f.have[i])
+    }
+
+    /// Copies from the file to page-locked buffers what the blocks stream and the host has
+    /// only in the file, which the link reads slowly. Weights that left the device while
+    /// nothing ran, and are back before the next pass, never take such a buffer.
+    fn buffer_filed_tails(&mut self) -> Result<()> {
+        let wanted: Vec<(usize, usize, usize)> = (0..self.dev.len())
+            .filter_map(|i| {
+                let from = self.prefix[i];
+                let to = self.host_start(i).min(self.filed(i)).min(self.dev[i].1);
+                (from < to).then_some((i, from, to))
             })
-            .collect())
+            .collect();
+        let bufs: Vec<Result<PinnedHostBuffer>> = wanted
+            .par_iter()
+            .map(|&(_, from, to)| Self::host_buffer(to - from))
+            .collect();
+        for ((i, from, to), buf) in wanted.into_iter().zip(bufs) {
+            let mut buf = buf?;
+            if let Some(file) = &self.file {
+                par_copy_bytes(&mut buf.as_mut_slice()[..to - from], file.bytes(i, from, to));
+            }
+            self.host[i].insert(
+                0,
+                HostPiece {
+                    start: from,
+                    len: to - from,
+                    buf,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Frees the host buffers of weights that are resident and in the file. No device work
+    /// may be queued against the arena.
+    fn drop_buffers_of_filed_resident(&mut self) {
+        for i in 0..self.dev.len() {
+            let covered = self.prefix[i].min(self.filed(i));
+            self.host[i].retain(|p| p.start + p.len > covered);
+        }
     }
 
     /// Queues copies to new host buffers of what the host lacks of each block from
@@ -476,7 +740,7 @@ impl WeightArena {
     fn save_to_host(&mut self, keep: impl Fn(usize) -> usize) -> Result<()> {
         let unsaved: Vec<(usize, usize, usize)> = (0..self.dev.len())
             .filter_map(|i| {
-                let from = keep(i);
+                let from = keep(i).max(self.filed(i).min(self.host_start(i)));
                 let to = self.prefix[i].min(self.host_start(i)).min(self.dev[i].1);
                 (from < to).then_some((i, from, to))
             })
@@ -595,6 +859,10 @@ impl WeightArena {
         let Some(&(src, pinned)) = pieces.first() else {
             return Ok(());
         };
+        if !pinned && self.file.is_some() {
+            // The first pass copies this tail to a page-locked buffer; the link is timed then.
+            return Ok(());
+        }
         let len = src.len().min(128 << 20).min(ring.len_bytes());
         if len < (16 << 20) {
             return Ok(());
@@ -740,6 +1008,7 @@ impl WeightArena {
         let target: Vec<usize> = (0..n)
             .map(|i| self.prefix_for(i, plan.tail_pages[i]))
             .collect();
+        self.drop_buffers_of_filed_resident();
         self.save_to_host(|i| target[i])?;
         self.backend.sync_dma()?;
         self.range.unmap_ring_pages();
@@ -978,6 +1247,9 @@ impl WeightArena {
         let Some(&last) = self.streamed.last() else {
             return Ok(());
         };
+        if self.file.is_some() {
+            self.buffer_filed_tails()?;
+        }
         self.backend.reset_vmm_high_water();
         let dma_stream = self.backend.dma_stream();
         if self.pass_open {
