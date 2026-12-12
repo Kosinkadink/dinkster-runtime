@@ -2013,6 +2013,28 @@ impl PinnedHostBuffer {
         })
     }
 
+    /// Has an `alloc_huge_unpinned` buffer that is not yet touched backed by ordinary pages.
+    /// A buffer on huge pages is page-locked faster when the system has them to hand
+    /// (`0.2 s` for `4.3 GiB`) and several times slower when it does not (`1.7` to `3.3 s`,
+    /// three times in seven); on ordinary pages it took `0.46` to `0.73 s` six times in six.
+    /// For a buffer made while something waits for it. Linux only; elsewhere it does nothing.
+    pub fn use_ordinary_pages(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let PinnedBacking::HugeMmap {
+            mapped_bytes,
+            registered: false,
+        } = &self.backing
+        {
+            extern "C" {
+                fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+            }
+            const MADV_NOHUGEPAGE: i32 = 15;
+            unsafe {
+                madvise(self.ptr as *mut c_void, *mapped_bytes, MADV_NOHUGEPAGE);
+            }
+        }
+    }
+
     /// Registers an `alloc_huge_unpinned` buffer with the owning HAL driver after parallel population.
     pub fn register_cuda(&mut self) -> Result<()> {
         if let PinnedBacking::HugeMmap {
