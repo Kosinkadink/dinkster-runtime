@@ -49,6 +49,9 @@ pub const LTX2_A_HEADS: usize = 32;
 pub const LTX2_AD_HEAD: usize = 64;
 pub const LTX2_A_FF: usize = 8192;
 
+/// A workspace larger than the shape in hand needs by less than this is kept: two pages of
+/// the weight arena, below which no further weight becomes resident.
+const WORKSPACE_SHRINK_MIN: usize = 64 << 20;
 const CONN_LAYERS: usize = 8;
 const CONN_REGISTERS: usize = 128;
 const STD_NORM_EPS: f32 = 1e-6;
@@ -1806,13 +1809,27 @@ impl Ltx2AvModel {
             .as_ref()
             .map(|h| h.max_rank_sum())
             .unwrap_or(64);
-        if !self.ws.is_unmapped()
+        let fits = !self.ws.is_unmapped()
             && v_tok <= self.wsl.cap_v
             && a_tok <= self.wsl.cap_a
             && ctx_tok <= self.wsl.cap_ctx
             && req_hook_rank <= self.wsl.max_hook_rank
-            && self.want_lanes <= self.wsl.lanes
-        {
+            && self.want_lanes <= self.wsl.lanes;
+        // While weights stream, workspace an earlier, larger shape left behind is memory
+        // weights could be resident in: the second stage of a two-stage workflow needs
+        // several GiB more than the first, and the next prompt starts at the first again.
+        let streaming = self.streamer.num_resident() < self.streamer.num_blocks();
+        let exact = Ltx2Workspace::plan(
+            v_tok,
+            a_tok,
+            ctx_tok,
+            req_hook_rank.max(self.wsl.max_hook_rank).max(256),
+            self.want_lanes.max(self.wsl.lanes),
+            attn_cfg,
+        );
+        let oversized =
+            streaming && exact.total_bytes + WORKSPACE_SHRINK_MIN <= self.wsl.total_bytes;
+        if fits && !oversized {
             return Ok(());
         }
         self.backend.sync_all()?;
@@ -1821,14 +1838,18 @@ impl Ltx2AvModel {
         self.warmed_graph_sigs.clear();
         self.cached_rope_key = None;
         self.cached_ctx_key = None;
-        let new_wsl = Ltx2Workspace::plan(
-            v_tok.max(self.wsl.cap_v),
-            a_tok.max(self.wsl.cap_a),
-            ctx_tok.max(self.wsl.cap_ctx),
-            req_hook_rank.max(self.wsl.max_hook_rank).max(256),
-            self.want_lanes.max(self.wsl.lanes),
-            attn_cfg,
-        );
+        let new_wsl = if streaming {
+            exact
+        } else {
+            Ltx2Workspace::plan(
+                v_tok.max(self.wsl.cap_v),
+                a_tok.max(self.wsl.cap_a),
+                ctx_tok.max(self.wsl.cap_ctx),
+                req_hook_rank.max(self.wsl.max_hook_rank).max(256),
+                self.want_lanes.max(self.wsl.lanes),
+                attn_cfg,
+            )
+        };
         let _ = self.ws.unmap();
         let free = self
             .backend

@@ -89,15 +89,28 @@ def routed(spec: dict) -> dict:
 
 
 class MemoryWatch(threading.Thread):
-    """Peak device memory NVML attributes to a process, sampled every 100 ms."""
+    """Peak device memory NVML attributes to a process, and the process's peak host memory
+    that is not a mapped file, both sampled every 100 ms.
+
+    The kernel's own peak (`VmHWM`) counts pages of mapped model files, which it can drop at
+    any time; anonymous and shared memory, which holds page-locked buffers, it cannot."""
 
     def __init__(self, device: nvml.Device, pid: int) -> None:
         super().__init__(daemon=True)
         self.device, self.pid, self.peak, self._stop_event = device, pid, 0, threading.Event()
+        self.peak_host_unevictable = 0
+
+    def host_unevictable(self) -> int:
+        try:
+            fields = dict(line.split(":", 1) for line in Path(f"/proc/{self.pid}/status").read_text().splitlines())
+        except OSError:
+            return 0
+        return sum(int(fields.get(k, "0 kB").split()[0]) for k in ("RssAnon", "RssShmem")) * 1024
 
     def run(self) -> None:
         while not self._stop_event.is_set():
             self.peak = max(self.peak, self.device.process_bytes(self.pid))
+            self.peak_host_unevictable = max(self.peak_host_unevictable, self.host_unevictable())
             self._stop_event.wait(0.1)
 
     def stop(self) -> int:
@@ -126,6 +139,7 @@ async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sa
         marks: list[float] = []
         other_marks: dict[str, list[float]] = {node: [] for node in other_nodes}
         sampler_started = None
+        node_marks: list[tuple[str | None, float]] = []
         async for msg in ws:
             if msg.type != aiohttp.WSMsgType.TEXT:
                 continue
@@ -135,6 +149,8 @@ async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sa
             if data.get("prompt_id") != prompt_id:
                 continue
             kind = event["type"]
+            if kind == "executing":
+                node_marks.append((data.get("node"), now))
             if kind == "executing" and data.get("node") == sampler_node:
                 sampler_started = now
             elif kind == "progress" and data.get("node") == sampler_node:
@@ -157,6 +173,11 @@ async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sa
         "sampler_start_to_first_step_s": marks[0] - sampler_started,
         "step_ms_after_first": steps_ms,
         "sampler_end_to_prompt_end_s": ended - marks[-1],
+        "node_s": [
+            {"node": node, "class_type": prompt[node]["class_type"], "seconds": after - at}
+            for (node, at), (_, after) in zip(node_marks, node_marks[1:])
+            if node in prompt
+        ],
         "other_sampler_step_ms_after_first": {node: [(b - a) * 1e3 for a, b in zip(m, m[1:])] for node, m in other_marks.items()},
     }
 
@@ -251,6 +272,7 @@ async def measure_once(args, spec: dict, side: str, device: nvml.Device, paths_y
         "device_memory_left_bytes": free_before,
         "peak_device_bytes": peak_device,
         "peak_host_rss_bytes": host_rss,
+        "peak_host_unevictable_bytes": watch.peak_host_unevictable,
         "first_prompt": prompts[0],
         "second_prompt": prompts[1],
         "server_command": shlex.join(cmd),
@@ -283,6 +305,7 @@ def summarize(runs: list[dict]) -> dict:
         ),
         "peak_device_gib": max(r["peak_device_bytes"] for r in runs) / GIB,
         "peak_host_rss_gib": max(r["peak_host_rss_bytes"] for r in runs) / GIB,
+        "peak_host_unevictable_gib": max(r.get("peak_host_unevictable_bytes", 0) for r in runs) / GIB,
         "device_memory_left_gib": [r["device_memory_left_bytes"] / GIB for r in runs],
     }
 
