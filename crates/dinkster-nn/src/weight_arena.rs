@@ -884,15 +884,30 @@ impl WeightArena {
         self.backend.sync_dma()
     }
 
-    /// Gives back at least `bytes` of device memory, copying weights off the device only the
-    /// first time they leave. Returns the bytes freed. No device work may be queued against
-    /// the arena.
+    /// The least device memory the model runs in: a ring for the longest tail, with no
+    /// lookahead, and what each block keeps resident beside it.
+    fn min_bytes(&self) -> usize {
+        let n = self.dev.len();
+        let top = (0..n).map(|i| self.max_tail_pages(i)).max().unwrap_or(0);
+        let resident: usize = (0..n)
+            .map(|i| self.prefix_for(i, self.tail_under(i, top)))
+            .sum();
+        resident + top * self.page
+    }
+
+    /// Gives back `bytes` of device memory or more, or as much as leaves the model able to
+    /// run, copying weights off the device only the first time they leave. Returns the bytes
+    /// freed. No device work may be queued against the arena.
     pub(crate) fn shrink(&mut self, bytes: usize) -> Result<usize> {
         if self.parked || bytes == 0 {
             return Ok(0);
         }
         let held = self.held_bytes();
-        self.refit(held.saturating_sub(bytes))?;
+        let target = held.saturating_sub(bytes).max(self.min_bytes());
+        if target >= held {
+            return Ok(0);
+        }
+        self.refit(target)?;
         self.backend.sync_dma()?;
         Ok(held.saturating_sub(self.held_bytes()))
     }
