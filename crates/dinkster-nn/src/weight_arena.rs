@@ -26,9 +26,6 @@ const DEFAULT_SLACK_MIB: usize = 0;
 /// Device memory left for the driver, which allocates for captured graphs and library
 /// handles outside the backend's accounting; a graph launch fails when it finds none.
 const DRIVER_FLOOR: usize = 64 << 20;
-/// The most a fall in free memory between passes is taken to be the driver's doing; another
-/// user of the device can cause a larger one.
-const DRIVER_NEED_CAP: usize = 256 << 20;
 
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -119,18 +116,6 @@ pub(crate) struct WeightArena {
     epoch: u64,
     /// The most device memory a pass has needed beyond what it kept, once one has finished.
     transient: Option<usize>,
-    /// Free device memory when the first and the last pass since a change of residency had
-    /// queued their work.
-    free_at_pass_end: Option<(usize, usize)>,
-    /// How far free memory fell from the first pass to a later one while residency last
-    /// stayed unchanged for three passes or more: what the driver took outside the backend's
-    /// accounting, mostly for the graphs a model captures over its first passes.
-    driver_need: usize,
-    /// The same for the residency in place now, and its passes so far.
-    fall_since_change: usize,
-    passes_since_change: usize,
-    /// Passes in all.
-    passes: usize,
     /// Device memory left unused after growing, on top of `transient`.
     slack: usize,
     /// Under `DK_ARENA_TRACE=1`: when the pass began. Tracing waits for the device at both
@@ -224,11 +209,6 @@ impl WeightArena {
             busy: false,
             epoch: 0,
             transient: None,
-            free_at_pass_end: None,
-            driver_need: 0,
-            fall_since_change: 0,
-            passes_since_change: 0,
-            passes: 0,
             slack: env_usize("DK_ARENA_SLACK_MIB", DEFAULT_SLACK_MIB) << 20,
             trace: (std::env::var("DK_ARENA_TRACE").as_deref() == Ok("1"))
                 .then(std::time::Instant::now),
@@ -557,13 +537,6 @@ impl WeightArena {
         self.parked = false;
         // The time since the last pass now includes this change.
         self.pass_began = None;
-        self.free_at_pass_end = None;
-        // A fall another user of the device caused is forgotten at the change after next.
-        if self.passes_since_change >= 3 {
-            self.driver_need = self.fall_since_change;
-        }
-        self.fall_since_change = 0;
-        self.passes_since_change = 0;
         self.epoch = self.epoch.wrapping_add(1);
     }
 
@@ -780,6 +753,14 @@ impl WeightArena {
         self.epoch
     }
 
+    /// Device memory nothing holds, as the smaller of what the budget and the device allow.
+    fn unused_device_bytes(&self) -> usize {
+        self.backend
+            .vram_budget_bytes()
+            .saturating_sub(self.backend.allocated_vram_bytes())
+            .min(self.backend.free_hardware_vram_bytes())
+    }
+
     /// Bytes to give back so the driver has twice its floor, once the device has less than
     /// half of it free: what took the memory may take more.
     pub(crate) fn driver_deficit(&self) -> usize {
@@ -799,25 +780,7 @@ impl WeightArena {
             return None;
         }
         let keep_free = self.transient? + self.slack + DRIVER_FLOOR;
-        // The driver takes memory outside the backend's accounting for the graphs a model
-        // captures over its first passes (`MiniMax-H3`: 100 MiB over three passes), frees it
-        // when a change of residency drops them, and takes it again. Growing after the first
-        // pass left the third nothing. So a model's first three passes only show what the
-        // driver takes, that much stays free beside the floor from then on, and no more is
-        // taken than was free with the last pass queued.
-        if self.passes < 3 {
-            return None;
-        }
-        // The driver's memory comes out of what the device has free and is no part of the
-        // budget. The floor covers a need of up to half of itself.
-        let need = self.driver_need.max(self.fall_since_change);
-        let need = if need > DRIVER_FLOOR / 2 { need } else { 0 };
-        let last = self.free_at_pass_end.map_or(usize::MAX, |(_, last)| last);
-        let unused = self
-            .backend
-            .vram_budget_bytes()
-            .saturating_sub(self.backend.allocated_vram_bytes())
-            .min(self.backend.free_hardware_vram_bytes().min(last).saturating_sub(need));
+        let unused = self.unused_device_bytes();
         if unused < keep_free + 2 * self.page {
             return None;
         }
@@ -1030,15 +993,6 @@ impl WeightArena {
             self.pass_open = false;
             let needed = self.backend.vmm_transient_bytes();
             self.transient = Some(self.transient.map_or(needed, |t| t.max(needed)));
-            let free = self.backend.free_hardware_vram_bytes();
-            let first = self.free_at_pass_end.map_or(free, |(first, _)| first);
-            self.fall_since_change = self
-                .fall_since_change
-                .max(first.saturating_sub(free))
-                .min(DRIVER_NEED_CAP);
-            self.passes_since_change += 1;
-            self.free_at_pass_end = Some((first, free));
-            self.passes += 1;
             if let Some(t) = self.trace {
                 self.backend.sync_all()?;
                 let streamed: usize = self

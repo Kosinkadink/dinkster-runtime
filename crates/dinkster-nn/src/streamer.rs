@@ -2343,10 +2343,8 @@ mod tests {
         assert_pass_reads_every_block(&mut s, &lens);
         assert!(be.allocated_vram_bytes() <= base + 320 * mib);
 
-        // Once three passes have shown what the driver takes beside the model, memory that
-        // frees up is taken at the next pass, and given back when an allocation elsewhere on
-        // the backend would otherwise be refused.
-        assert_pass_reads_every_block(&mut s, &lens);
+        // Memory that frees up is taken at the next pass, and given back when an allocation
+        // elsewhere on the backend would otherwise be refused.
         let tight = s.mapped_vmm_bytes();
         be.set_budget_bytes(base + 520 * mib);
         assert_pass_reads_every_block(&mut s, &lens);

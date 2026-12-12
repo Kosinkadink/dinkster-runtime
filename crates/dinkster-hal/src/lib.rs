@@ -1020,7 +1020,12 @@ impl CudaBackend {
     ) -> Result<()> {
         let rc = (self.hal.gemm_s8_s32)(self.raw.as_ptr(), a, b, c, m as i64, n as i64, k as i64);
         if rc != 0 {
-            bail!("dk_gemm_s8_s32 failed ({rc}): m={m} n={n} k={k}");
+            bail!(
+                "dk_gemm_s8_s32 failed ({rc}): m={m} n={n} k={k}; device free {} MiB, backend holds {} MiB, capturing a graph: {}",
+                self.free_hardware_vram_bytes() >> 20,
+                self.allocated_vram_bytes() >> 20,
+                self.is_capturing_graph()
+            );
         }
         Ok(())
     }
