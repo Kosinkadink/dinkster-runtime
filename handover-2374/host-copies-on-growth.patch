@@ -1,0 +1,21 @@
+diff --git a/crates/dinkster-nn/src/weight_arena.rs b/crates/dinkster-nn/src/weight_arena.rs
+index f6cedf2..683af15 100644
+--- a/crates/dinkster-nn/src/weight_arena.rs
++++ b/crates/dinkster-nn/src/weight_arena.rs
+@@ -819,7 +819,15 @@ impl WeightArena {
+     /// arena.
+     pub(crate) fn grow_to(&mut self, target_bytes: usize) -> Result<()> {
+         self.refit(target_bytes)?;
+-        self.backend.sync_dma()
++        self.backend.sync_dma()?;
++        // The memory taken here was free through whole passes, so what it made resident is
++        // likely to stay. The host keeps a copy only of what is not on the device; weights
++        // that leave it again are copied back first.
++        for i in 0..self.dev.len() {
++            let resident = self.prefix[i];
++            self.host[i].retain(|piece| piece.start + piece.len > resident);
++        }
++        Ok(())
+     }
+ 
+     /// Keeps the arena from giving memory back until the lease is dropped, for code that

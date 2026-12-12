@@ -1,0 +1,503 @@
+diff --git a/crates/dinkster-nn/src/resident_weights.rs b/crates/dinkster-nn/src/resident_weights.rs
+index 07bea1b..7f1507f 100644
+--- a/crates/dinkster-nn/src/resident_weights.rs
++++ b/crates/dinkster-nn/src/resident_weights.rs
+@@ -2,24 +2,63 @@
+ //!
+ //! They keep one device address for the life of the model, so addresses held by captured
+ //! graphs stay valid, and hold device memory only while that helps: when an allocation is
+-//! refused or another user of the device asks for room, weights that no pass is using are
+-//! copied to the host once and unmapped. The next pass maps and loads them again.
++//! refused or another user of the device asks for room, pages of weights that no pass is
++//! reading are unmapped, after the weights are copied to the host once. A pass maps and loads
++//! what it reads again.
+ //!
+-//! The address is reachable only through `pin`, so a model cannot run on weights that have
+-//! left the device.
++//! A pass takes the address with `pin`, which holds all the weights on the device, or with
++//! `pin_paged`, which holds only the part the pass names as it goes, so a model larger than
++//! the room on the device still runs. A model cannot run on weights that have left the
++//! device through either.
+ 
+ use super::*;
+ use dinkster_hal::{VmmSpanRange, VramReclaimer};
+ 
++/// Weights enter and leave the device in pieces of this size.
++const PAGE_BYTES: usize = 32 << 20;
++// TRACE
++static TR: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
++fn tr(i: usize, v: u64) { TR[i].fetch_add(v, std::sync::atomic::Ordering::Relaxed); }
++
++
+ struct State {
+     range: VmmSpanRange,
+-    /// The weights as loaded, kept from the first time they leave the device.
++    /// The weights as loaded. Present from the first time any page leaves the device, or from
++    /// `alloc` when the device had no room for all of them.
+     host: Option<PinnedHostBuffer>,
+-    /// Passes using the weights now.
++    /// Passes using the weights now, of either kind.
+     pins: usize,
++    /// Of `pins`, the passes that name the pages they read with `PagedWeights::need`.
++    paged_pins: usize,
+     /// Set once the model first uses or parks the weights. Until then the caller is still
+     /// filling them, and they hold nothing worth copying to the host.
+     filled: bool,
++    page: usize,
++    mapped: Vec<bool>,
++    /// Pages the running paged pass may read now.
++    window: std::ops::Range<usize>,
++    /// Whether the running paged pass has asked other holders for room.
++    asked_others: bool,
++}
++
++impl State {
++    fn pages(&self) -> usize {
++        self.mapped.len()
++    }
++
++    fn page_span(&self, p: usize) -> (usize, usize) {
++        let off = p * self.page;
++        (off, self.page.min(self.range.len_bytes() - off))
++    }
++
++    fn missing_bytes(&self) -> usize {
++        self.range.len_bytes() - self.range.mapped_bytes()
++    }
++
++    fn unmap_page(&mut self, p: usize) -> usize {
++        self.mapped[p] = false;
++        self.range.unmap(p * self.page)
++    }
+ }
+ 
+ struct Shared {
+@@ -29,60 +68,125 @@ struct Shared {
+ }
+ 
+ impl Shared {
+-    /// Copies the weights to the host unless a copy exists, then unmaps them. Returns the
+-    /// bytes freed. Waits for all queued device work, which may still read them.
+-    fn unload(&self, st: &mut State) -> Result<usize> {
+-        if st.range.mapped_bytes() == 0 {
++    /// Makes sure the host holds a copy of the weights, so pages can leave the device.
++    fn ensure_host(&self, st: &mut State) -> Result<()> {
++        if st.host.is_some() {
++            return Ok(());
++        }
++        // Without a host copy no page has left the device, so all of them can be read.
++        let mut buf = PinnedHostBuffer::alloc_huge_unpinned(self.len.max(4096))?;
++        buf.try_register_cuda();
++        let pinned = buf.is_registered();
++        st.range.copy_to_host(
++            0,
++            &mut buf.as_mut_slice()[..self.len],
++            self.backend.dma_stream(),
++            pinned,
++        )?;
++        self.backend.sync_dma()?;
++        st.host = Some(buf);
++        Ok(())
++    }
++
++    /// Unmaps pages no pass may read until `bytes` are freed, starting with the page whose
++    /// next read is furthest away. A pass reads the weights from the start to the end, so
++    /// that is the page just behind the one being read, or the last page between passes; the
++    /// start of the weights then stays on the device from pass to pass and only the rest is
++    /// loaded again. Returns the bytes freed. Waits for all queued device work, which may
++    /// still read the pages.
++    fn evict(&self, st: &mut State, bytes: usize) -> Result<usize> {
++        if st.pins > st.paged_pins {
+             return Ok(0);
+         }
++        let window = if st.paged_pins > 0 {
++            st.window.clone()
++        } else {
++            0..0
++        };
++        let mut order: Vec<usize> = (0..st.pages())
++            .filter(|p| st.mapped[*p] && !window.contains(p))
++            .collect();
++        if order.is_empty() {
++            return Ok(0);
++        }
++        let (pages, at) = (st.pages(), window.start);
++        order.sort_by_key(|&p| std::cmp::Reverse((p + pages - at) % pages));
++        let t0 = std::time::Instant::now();
+         self.backend.sync_all()?;
+-        if st.host.is_none() {
+-            let mut buf = PinnedHostBuffer::alloc_huge_unpinned(self.len.max(4096))?;
+-            buf.try_register_cuda();
+-            let pinned = buf.is_registered();
+-            st.range.copy_to_host(
+-                0,
+-                &mut buf.as_mut_slice()[..self.len],
+-                self.backend.dma_stream(),
+-                pinned,
+-            )?;
+-            self.backend.sync_dma()?;
+-            st.host = Some(buf);
+-        }
+-        Ok(st.range.unmap_all())
++        tr(3, t0.elapsed().as_micros() as u64);
++        tr(4, 1);
++        self.ensure_host(st)?;
++        let mut freed = 0usize;
++        for p in order {
++            if freed >= bytes {
++                break;
++            }
++            freed += st.unmap_page(p);
++        }
++        Ok(freed)
+     }
+ 
+-    fn load(&self, st: &mut State) -> Result<()> {
+-        if st.range.mapped_bytes() != 0 {
+-            return Ok(());
+-        }
+-        let span = st.range.len_bytes();
+-        if st.range.map(0, span).is_err() {
+-            self.backend.reclaim_vram(span, false);
+-            st.range.map(0, span)?;
++    /// Maps page `p` and queues its load. With `make_room`, a refused mapping first asks the
++    /// other holders of device memory, once per pass, then takes pages of these weights
++    /// outside the window.
++    fn load_page(&self, st: &mut State, p: usize, make_room: bool) -> Result<()> {
++        let (off, bytes) = st.page_span(p);
++        while let Err(e) = st.range.map(off, bytes) {
++            if !make_room {
++                return Err(e);
++            }
++            if !st.asked_others {
++                st.asked_others = true;
++                self.backend.reclaim_vram(bytes, false);
++                continue;
++            }
++            if self.evict(st, bytes)? == 0 {
++                return Err(e);
++            }
+         }
++        st.mapped[p] = true;
+         if let Some(host) = st.host.as_ref() {
+-            st.range.copy_from_host(
+-                0,
+-                &host.as_slice()[..self.len],
+-                self.backend.dma_stream(),
+-                host.is_registered(),
+-            )?;
+-            self.backend.sync_dma()?;
++            let end = (off + bytes).min(self.len);
++            if off < end {
++                st.range.copy_from_host(
++                    off,
++                    &host.as_slice()[off..end],
++                    self.backend.dma_stream(),
++                    host.is_registered(),
++                )?;
++            }
+         }
+         Ok(())
+     }
++
++    /// Puts every page on the device, asking other holders for room when refused.
++    fn load(&self, st: &mut State) -> Result<()> {
++        if st.missing_bytes() == 0 {
++            return Ok(());
++        }
++        st.asked_others = false;
++        for p in 0..st.pages() {
++            if !st.mapped[p] {
++                let (_, bytes) = st.page_span(p);
++                if self.load_page(st, p, false).is_err() {
++                    self.backend.reclaim_vram(bytes, false);
++                    self.load_page(st, p, false)?;
++                }
++            }
++        }
++        self.backend.sync_dma()
++    }
+ }
+ 
+ impl VramReclaimer for Shared {
+-    fn reclaim(&self, _bytes: usize, _idle: bool) -> usize {
++    fn reclaim(&self, bytes: usize, _idle: bool) -> usize {
+         let Ok(mut st) = self.state.try_lock() else {
+             return 0;
+         };
+-        if st.pins > 0 || !st.filled || self.backend.is_capturing_graph() {
++        if !st.filled || self.backend.is_capturing_graph() {
+             return 0;
+         }
+-        self.unload(&mut st).unwrap_or(0)
++        self.evict(&mut st, bytes).unwrap_or(0)
+     }
+ }
+ 
+@@ -92,25 +196,61 @@ pub struct ResidentWeights(Arc<Shared>);
+ /// Keeps the weights on the device at `as_ptr` until dropped.
+ pub struct PinnedWeights(Arc<Shared>, *const c_void);
+ 
++/// A pass that reads the weights at `as_ptr` a part at a time, so they need not all fit on the
++/// device. Each `need` names the part the device work queued after it reads, up to the next
++/// `need`; everything else may leave the device meanwhile. A pass names the parts in the
++/// order they lie in the weights.
++pub struct PagedWeights(Arc<Shared>, *const c_void);
++
+ impl ResidentWeights {
+-    /// Maps device memory for `bytes` of weights, which the caller then fills with
+-    /// `copy_from_host_async`.
++    /// Reserves the address of `bytes` of weights, which the caller then fills with
++    /// `copy_from_host_async`. They go to the device when it has room for all of them and
++    /// are kept on the host otherwise.
+     pub fn alloc(backend: &Arc<CudaBackend>, bytes: usize) -> Result<Self> {
+-        let mut range = VmmSpanRange::reserve(backend, bytes)?;
+-        let span = range.len_bytes();
+-        if range.map(0, span).is_err() {
+-            backend.reclaim_vram(span, false);
+-            range.map(0, span)?;
++        let range = VmmSpanRange::reserve(backend, bytes)?;
++        let gran = backend.vmm_granularity().max(1);
++        let page = PAGE_BYTES.div_ceil(gran) * gran;
++        let pages = range.len_bytes().div_ceil(page);
++        let mut st = State {
++            range,
++            host: None,
++            pins: 0,
++            paged_pins: 0,
++            filled: false,
++            page,
++            mapped: vec![false; pages],
++            window: 0..0,
++            asked_others: false,
++        };
++        let map_all = |st: &mut State| -> bool {
++            for p in 0..pages {
++                let (off, len) = st.page_span(p);
++                if !st.mapped[p] {
++                    if st.range.map(off, len).is_err() {
++                        return false;
++                    }
++                    st.mapped[p] = true;
++                }
++            }
++            true
++        };
++        if !map_all(&mut st) {
++            backend.reclaim_vram(st.missing_bytes(), false);
++            if !map_all(&mut st) {
++                for p in 0..pages {
++                    if st.mapped[p] {
++                        st.unmap_page(p);
++                    }
++                }
++                let mut buf = PinnedHostBuffer::alloc_huge_unpinned(bytes.max(4096))?;
++                buf.try_register_cuda();
++                st.host = Some(buf);
++            }
+         }
+         let shared = Arc::new(Shared {
+             backend: Arc::clone(backend),
+             len: bytes,
+-            state: Mutex::new(State {
+-                range,
+-                host: None,
+-                pins: 0,
+-                filled: false,
+-            }),
++            state: Mutex::new(st),
+         });
+         let weak: std::sync::Weak<dyn VramReclaimer> = Arc::downgrade(&shared) as _;
+         backend.register_reclaimer(weak);
+@@ -125,8 +265,14 @@ impl ResidentWeights {
+         src: &[u8],
+         stream: *mut c_void,
+     ) -> Result<()> {
+-        let st = self.0.state.lock().unwrap();
+-        st.range.copy_from_host(dst_offset, src, stream, false)
++        let mut st = self.0.state.lock().unwrap();
++        match st.host.as_mut() {
++            Some(host) => {
++                host.as_mut_slice()[dst_offset..dst_offset + src.len()].copy_from_slice(src);
++                Ok(())
++            }
++            None => st.range.copy_from_host(dst_offset, src, stream, false),
++        }
+     }
+ 
+     /// Puts the weights on the device if they have left it and keeps them there until the
+@@ -142,6 +288,22 @@ impl ResidentWeights {
+         ))
+     }
+ 
++    /// Starts a pass that names what it reads with `PagedWeights::need`. Loads nothing.
++    pub fn pin_paged(&self) -> PagedWeights {
++        let mut st = self.0.state.lock().unwrap();
++        st.filled = true;
++        if st.paged_pins == 0 {
++            st.window = 0..0;
++            st.asked_others = false;
++        }
++        st.pins += 1;
++        st.paged_pins += 1;
++        PagedWeights(
++            Arc::clone(&self.0),
++            st.range.ptr_offset(0) as *const c_void,
++        )
++    }
++
+     #[inline]
+     pub fn len_bytes(&self) -> usize {
+         self.0.len
+@@ -164,7 +326,7 @@ impl ResidentWeights {
+             bail!("weights are in use by a running pass");
+         }
+         st.filled = true;
+-        self.0.unload(&mut st)
++        self.0.evict(&mut st, usize::MAX)
+     }
+ 
+     /// Puts the weights back on the device; returns the bytes they hold.
+@@ -188,6 +350,93 @@ impl Drop for PinnedWeights {
+     }
+ }
+ 
++impl PagedWeights {
++    /// The address of the weights. Device work may read `offset..offset + len` of it only
++    /// after the `need` that names it and before the next one.
++    #[inline]
++    pub fn as_ptr(&self) -> *const c_void {
++        self.1
++    }
++
++    /// Puts `offset..offset + len` on the device and keeps it there until the next `need` of
++    /// any pass over these weights. Makes room by taking other parts of these weights off
++    /// the device once the work that reads them has run.
++    pub fn need(&self, offset: usize, len: usize) -> Result<()> {
++        let mut st = self.0.state.lock().unwrap();
++        let first = offset / st.page;
++        let end = (offset + len).div_ceil(st.page).min(st.pages());
++        st.window = first..end;
++        let t0 = std::time::Instant::now();
++        let mut loaded = false;
++        for p in first..end {
++            if !st.mapped[p] {
++                self.0.load_page(&mut st, p, true)?;
++                tr(0, 1);
++                loaded = true;
++            }
++        }
++        if loaded {
++            self.0.backend.sync_dma()?;
++            tr(1, t0.elapsed().as_micros() as u64);
++        }
++        Ok(())
++    }
++
++    /// `need` for part `k` of weights laid out as consecutive parts ending at `ends`.
++    pub fn need_section(&self, ends: &[usize], k: usize) -> Result<()> {
++        let start = if k == 0 { 0 } else { ends[k - 1] };
++        self.need(start, ends[k] - start)
++    }
++
++    /// Puts all the weights on the device when it has room for them without taking any from
++    /// another holder, and keeps them there until the next `need`. Returns whether it did;
++    /// the weights are as before when it did not.
++    pub fn need_all_if_room(&self) -> Result<bool> {
++        let mut st = self.0.state.lock().unwrap();
++        let missing = st.missing_bytes();
++        if missing > 0 {
++            let backend = &self.0.backend;
++            let room = backend
++                .vram_budget_bytes()
++                .saturating_sub(backend.allocated_vram_bytes())
++                .min(backend.free_hardware_vram_bytes());
++            if missing > room {
++                return Ok(false);
++            }
++            let before: Vec<bool> = st.mapped.clone();
++            for p in 0..st.pages() {
++                if !st.mapped[p] && self.0.load_page(&mut st, p, false).is_err() {
++                    backend.sync_dma()?;
++                    for q in 0..p {
++                        if !before[q] {
++                            st.unmap_page(q);
++                        }
++                    }
++                    return Ok(false);
++                }
++            }
++            backend.sync_dma()?;
++        }
++        st.window = 0..st.pages();
++        Ok(true)
++    }
++}
++
++impl Drop for PagedWeights {
++    fn drop(&mut self) {
++        let mut st = self.0.state.lock().unwrap();
++        st.pins -= 1;
++        st.paged_pins -= 1;
++        if st.paged_pins == 0 && std::env::var_os("DK_MEM_TRACE").is_some() {
++            let g = |i: usize| TR[i].swap(0, std::sync::atomic::Ordering::Relaxed);
++            let (a, b, c, d) = (g(0), g(1), g(3), g(4));
++            if a > 0 {
++                eprintln!("TRACE paged pass: loaded {a} pages, need {} ms, evict calls {d} sync {} ms, mapped {} MiB of {} MiB, card used {} MiB", b / 1000, c / 1000, st.range.mapped_bytes() >> 20, st.range.len_bytes() >> 20, self.0.backend.allocated_vram_bytes() >> 20);
++            }
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -247,4 +496,48 @@ mod tests {
+         assert!(a.park().unwrap() > 0);
+         assert_eq!(read_back(&a), pattern(1, len));
+     }
++
++    /// Weights larger than the room on the device are read correctly a part at a time, never
++    /// hold more than the room, and give the parts the pass is not reading to an allocation
++    /// made during the pass.
++    #[test]
++    fn weights_larger_than_the_device_room_are_read_a_part_at_a_time() {
++        if CudaBackend::device_count() == 0 {
++            return;
++        }
++        let be = CudaBackend::new(1 << 30).unwrap();
++        if be.kind() != dinkster_hal::BackendKind::Cuda {
++            return;
++        }
++        let room = be.vram_budget_bytes() - be.allocated_vram_bytes();
++        let len = room + room / 2;
++        let data = pattern(3, len);
++        let w = ResidentWeights::alloc(&be, len).unwrap();
++        w.copy_from_host_async(0, &data, be.compute_stream()).unwrap();
++        assert!(w.is_unmapped());
++
++        let part = len / 6;
++        let pass = w.pin_paged();
++        assert!(!pass.need_all_if_room().unwrap());
++        for round in 0..2 {
++            for i in 0..6 {
++                let off = i * part + 1000;
++                let take = part - 2000;
++                pass.need(off, take).unwrap();
++                if round == 1 && i == 3 {
++                    // Fits only in room the earlier parts still hold.
++                    drop(VmmAllocation::alloc(&be, room / 2).unwrap());
++                }
++                let st = pass.0.state.lock().unwrap();
++                assert!(st.range.mapped_bytes() <= room);
++                let mut out = vec![0u8; take];
++                st.range
++                    .copy_to_host(off, &mut out, be.dma_stream(), false)
++                    .unwrap();
++                be.sync_dma().unwrap();
++                assert!(out == data[off..off + take], "part {i} of round {round}");
++            }
++        }
++        assert!(w.pin().is_err());
++    }
+ }
