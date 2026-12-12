@@ -479,6 +479,7 @@ impl BlockStreamer {
         };
         let whole_on_host = |i: usize| placed[i] == (0, true);
 
+        let _read_ahead = dinkster_safetensors::OpenFileReadAhead::start();
         // File pages of weights already packed are dropped as the load goes, so the process
         // does not hold the checkpoint file beside its packed copy.
         let packed_since_release = std::sync::atomic::AtomicUsize::new(0);
