@@ -265,7 +265,12 @@ struct LlmWorkspaceLayout {
 }
 
 impl LlmWorkspaceLayout {
-    fn plan(cfg: &LlmArchConfig, max_prefill: usize, max_seq_len: usize, max_gen_steps: usize) -> Self {
+    fn plan(
+        cfg: &LlmArchConfig,
+        max_prefill: usize,
+        max_seq_len: usize,
+        max_gen_steps: usize,
+    ) -> Self {
         let align = |x: usize| (x + 255) & !255;
         let q_dim = cfg.num_q_heads * cfg.head_dim;
         let kv_dim = cfg.num_kv_heads * cfg.head_dim;
@@ -339,22 +344,31 @@ fn detect_llm_arch(st: &SafetensorsFile, opts: &LlmLoadOptions) -> Result<LlmArc
     } else if st.contains("embed_tokens.weight") {
         String::new()
     } else {
-        bail!("Could not find `embed_tokens.weight` in {}", st.path().display());
+        bail!(
+            "Could not find `embed_tokens.weight` in {}",
+            st.path().display()
+        );
     };
 
-    let (vocab_size, hidden_size) = st.linear_logical_shape(&format!("{key_prefix}embed_tokens"))?;
+    let (vocab_size, hidden_size) =
+        st.linear_logical_shape(&format!("{key_prefix}embed_tokens"))?;
 
     let mut num_layers = 0usize;
-    while st.contains(&format!("{key_prefix}layers.{num_layers}.self_attn.q_proj.weight")) {
+    while st.contains(&format!(
+        "{key_prefix}layers.{num_layers}.self_attn.q_proj.weight"
+    )) {
         num_layers += 1;
     }
     if num_layers == 0 {
         bail!("Found 0 transformer layers under `{key_prefix}layers.*`");
     }
 
-    let (q_out_dim, _) = st.linear_logical_shape(&format!("{key_prefix}layers.0.self_attn.q_proj"))?;
-    let (k_out_dim, _) = st.linear_logical_shape(&format!("{key_prefix}layers.0.self_attn.k_proj"))?;
-    let (intermediate_size, _) = st.linear_logical_shape(&format!("{key_prefix}layers.0.mlp.gate_proj"))?;
+    let (q_out_dim, _) =
+        st.linear_logical_shape(&format!("{key_prefix}layers.0.self_attn.q_proj"))?;
+    let (k_out_dim, _) =
+        st.linear_logical_shape(&format!("{key_prefix}layers.0.self_attn.k_proj"))?;
+    let (intermediate_size, _) =
+        st.linear_logical_shape(&format!("{key_prefix}layers.0.mlp.gate_proj"))?;
 
     let qn_key = format!("{key_prefix}layers.0.self_attn.q_norm.weight");
     let has_qk_norm = st.contains(&qn_key);
@@ -366,7 +380,8 @@ fn detect_llm_arch(st: &SafetensorsFile, opts: &LlmLoadOptions) -> Result<LlmArc
     let num_q_heads = q_out_dim / head_dim;
     let num_kv_heads = k_out_dim / head_dim;
 
-    let lm_head_exists = st.contains("lm_head.weight") || st.contains(&format!("{key_prefix}lm_head.weight"));
+    let lm_head_exists =
+        st.contains("lm_head.weight") || st.contains(&format!("{key_prefix}lm_head.weight"));
     let tie_word_embeddings = !lm_head_exists;
 
     let is_int8_blocks = matches!(
@@ -376,25 +391,27 @@ fn detect_llm_arch(st: &SafetensorsFile, opts: &LlmLoadOptions) -> Result<LlmArc
 
     let has_visual = st.contains("model.visual.patch_embed.proj.weight")
         || st.contains("visual.patch_embed.proj.weight");
-    let rope_theta = opts
-        .rope_theta_override
-        .unwrap_or(if has_visual { 5_000_000.0 } else { 1_000_000.0 });
+    let rope_theta =
+        opts.rope_theta_override
+            .unwrap_or(if has_visual { 5_000_000.0 } else { 1_000_000.0 });
     let rms_norm_eps = opts.rms_norm_eps_override.unwrap_or(1e-6);
 
     // Compute exact active LLM parameter bytes across BF16, FP8, INT8, W4A8, NVFP4, and SVDQuant!
     let mut layer_weight_sum = 0usize;
     for li in 0..num_layers {
         let lp = format!("{key_prefix}layers.{li}");
-        layer_weight_sum += estimate_packed_linear_bytes(st, &format!("{lp}.self_attn.q_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{lp}.self_attn.k_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{lp}.self_attn.v_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{lp}.self_attn.o_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{lp}.mlp.gate_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{lp}.mlp.up_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{lp}.mlp.down_proj"), DType::BF16)?
-            + (2 * hidden_size + 2 * head_dim) * 2;
+        layer_weight_sum +=
+            estimate_packed_linear_bytes(st, &format!("{lp}.self_attn.q_proj"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{lp}.self_attn.k_proj"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{lp}.self_attn.v_proj"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{lp}.self_attn.o_proj"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{lp}.mlp.gate_proj"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{lp}.mlp.up_proj"), DType::BF16)?
+                + estimate_packed_linear_bytes(st, &format!("{lp}.mlp.down_proj"), DType::BF16)?
+                + (2 * hidden_size + 2 * head_dim) * 2;
     }
-    let embed_bytes = estimate_packed_linear_bytes(st, &format!("{key_prefix}embed_tokens"), DType::BF16)?;
+    let embed_bytes =
+        estimate_packed_linear_bytes(st, &format!("{key_prefix}embed_tokens"), DType::BF16)?;
     let lm_head_bytes = if tie_word_embeddings {
         0
     } else {
@@ -425,7 +442,11 @@ fn detect_llm_arch(st: &SafetensorsFile, opts: &LlmLoadOptions) -> Result<LlmArc
     })
 }
 
-fn build_rope_tables_1d(max_seq_len: usize, head_dim: usize, rope_theta: f32) -> (Vec<f32>, Vec<f32>) {
+fn build_rope_tables_1d(
+    max_seq_len: usize,
+    head_dim: usize,
+    rope_theta: f32,
+) -> (Vec<f32>, Vec<f32>) {
     let pairs = head_dim / 2;
     let mut inv_freq = vec![0.0f32; pairs];
     for p in 0..pairs {
@@ -451,7 +472,8 @@ fn pack_llm_block(
     b: &mut impl BlobSink,
 ) -> Result<LlmBlockSpec> {
     let pfx = format!("{}layers.{bi}", cfg.key_prefix);
-    let in_norm_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.input_layernorm.weight"))?);
+    let in_norm_off =
+        b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.input_layernorm.weight"))?);
     let post_norm_off =
         b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.post_attention_layernorm.weight"))?);
     let (q_norm_off, k_norm_off) = if cfg.has_qk_norm {
@@ -585,13 +607,34 @@ impl Qwen3LlmModel {
         let mut block_caps = Vec::with_capacity(cfg.num_layers);
         for bi in 0..cfg.num_layers {
             let lp = format!("{}layers.{bi}", cfg.key_prefix);
-            let lb = estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.q_proj"), DType::BF16)?
-                + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.k_proj"), DType::BF16)?
-                + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.v_proj"), DType::BF16)?
-                + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.o_proj"), DType::BF16)?
-                + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.gate_proj"), DType::BF16)?
-                + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.up_proj"), DType::BF16)?
-                + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.down_proj"), DType::BF16)?;
+            let lb =
+                estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.q_proj"), DType::BF16)?
+                    + estimate_packed_linear_bytes(
+                        &st,
+                        &format!("{lp}.self_attn.k_proj"),
+                        DType::BF16,
+                    )?
+                    + estimate_packed_linear_bytes(
+                        &st,
+                        &format!("{lp}.self_attn.v_proj"),
+                        DType::BF16,
+                    )?
+                    + estimate_packed_linear_bytes(
+                        &st,
+                        &format!("{lp}.self_attn.o_proj"),
+                        DType::BF16,
+                    )?
+                    + estimate_packed_linear_bytes(
+                        &st,
+                        &format!("{lp}.mlp.gate_proj"),
+                        DType::BF16,
+                    )?
+                    + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.up_proj"), DType::BF16)?
+                    + estimate_packed_linear_bytes(
+                        &st,
+                        &format!("{lp}.mlp.down_proj"),
+                        DType::BF16,
+                    )?;
             block_caps.push(lb + (2 << 20));
         }
 
@@ -661,7 +704,9 @@ impl Qwen3LlmModel {
         let layer_bytes = 2 * self.layer_kv_stride_elems * 2;
         let half_bytes = self.layer_kv_stride_elems * 2;
         let k_ptr = self.kv_cache_gpu.ptr_offset(layer_idx * layer_bytes);
-        let v_ptr = self.kv_cache_gpu.ptr_offset(layer_idx * layer_bytes + half_bytes);
+        let v_ptr = self
+            .kv_cache_gpu
+            .ptr_offset(layer_idx * layer_bytes + half_bytes);
         (k_ptr, v_ptr)
     }
 
@@ -763,7 +808,8 @@ impl Qwen3LlmModel {
             }
         }
         unsafe {
-            let fn_ptr = (self.embed_gpu.as_ptr() as *const u8).add(self.embed_spec.final_norm_off) as *const c_void;
+            let fn_ptr = (self.embed_gpu.as_ptr() as *const u8).add(self.embed_spec.final_norm_off)
+                as *const c_void;
             exec_linear_gemv_m1(
                 &self.backend,
                 &self.lm_head_spec,
@@ -943,8 +989,14 @@ impl Qwen3LlmModel {
         );
     }
 
-    unsafe fn emit_lm_head_and_sample(&self, last_h_ptr: *const c_void, sampling: &LlmSamplingParams, scratch: &LinearScratch) -> Result<()> {
-        let fn_ptr = (self.embed_gpu.as_ptr() as *const u8).add(self.embed_spec.final_norm_off) as *const c_void;
+    unsafe fn emit_lm_head_and_sample(
+        &self,
+        last_h_ptr: *const c_void,
+        sampling: &LlmSamplingParams,
+        scratch: &LinearScratch,
+    ) -> Result<()> {
+        let fn_ptr = (self.embed_gpu.as_ptr() as *const u8).add(self.embed_spec.final_norm_off)
+            as *const c_void;
         exec_linear_gemv_m1(
             &self.backend,
             &self.lm_head_spec,
@@ -977,7 +1029,11 @@ impl Qwen3LlmModel {
     }
 
     /// Generates up to `sampling.max_new_tokens` tokens from `prompt_ids` (`i32` token IDs).
-    pub fn generate(&mut self, prompt_ids: &[i32], sampling: &LlmSamplingParams) -> Result<LlmGenerateResult> {
+    pub fn generate(
+        &mut self,
+        prompt_ids: &[i32],
+        sampling: &LlmSamplingParams,
+    ) -> Result<LlmGenerateResult> {
         if prompt_ids.is_empty() {
             bail!("prompt_ids must contain at least 1 token");
         }
@@ -1080,7 +1136,10 @@ impl Qwen3LlmModel {
                 self.backend.sync_all()?;
                 self.backend.begin_graph_capture()?;
                 unsafe {
-                    self.emit_embed_cur_token(self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32, 1);
+                    self.emit_embed_cur_token(
+                        self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32,
+                        1,
+                    );
                     for (bi, &blob_ptr) in ptrs.iter().enumerate() {
                         let (kc, vc) = self.layer_kv_ptrs(bi);
                         Self::exec_one_decode_layer(
@@ -1096,7 +1155,11 @@ impl Qwen3LlmModel {
                             &scratch,
                         )?;
                     }
-                    self.emit_lm_head_and_sample(self.ws.ptr_offset(self.wsl.off_h), sampling, &scratch)?;
+                    self.emit_lm_head_and_sample(
+                        self.ws.ptr_offset(self.wsl.off_h),
+                        sampling,
+                        &scratch,
+                    )?;
                 }
                 let graph = self.backend.end_graph_capture()?;
                 self.cached_decode_graph = Some((g_key, graph));
@@ -1110,16 +1173,23 @@ impl Qwen3LlmModel {
         let t_wall0 = Instant::now();
         self.ev_prefill_start.record(stream)?;
 
-        self.ws.upload_slice(self.wsl.off_prompt_ids, prompt_ids, stream)?;
+        self.ws
+            .upload_slice(self.wsl.off_prompt_ids, prompt_ids, stream)?;
         let init_step_idx = [0i32];
         let init_cache_pos = [(p_len as i32) - 1];
         let init_rng = [sampling.seed ^ 0x9e37_79b9_7f4a_7c15u64];
-        self.ws.upload_slice(self.wsl.off_step_idx, &init_step_idx, stream)?;
-        self.ws.upload_slice(self.wsl.off_cache_pos, &init_cache_pos, stream)?;
-        self.ws.upload_slice(self.wsl.off_rng_state, &init_rng, stream)?;
+        self.ws
+            .upload_slice(self.wsl.off_step_idx, &init_step_idx, stream)?;
+        self.ws
+            .upload_slice(self.wsl.off_cache_pos, &init_cache_pos, stream)?;
+        self.ws
+            .upload_slice(self.wsl.off_rng_state, &init_rng, stream)?;
 
         unsafe {
-            self.emit_embed_cur_token(self.ws.ptr_offset(self.wsl.off_prompt_ids) as *const i32, p_len);
+            self.emit_embed_cur_token(
+                self.ws.ptr_offset(self.wsl.off_prompt_ids) as *const i32,
+                p_len,
+            );
         }
 
         let cfg_ref = &self.cfg;
@@ -1286,7 +1356,8 @@ impl Qwen3LlmModel {
 
         unsafe {
             let last_h = (self.ws.ptr_offset(self.wsl.off_h) as *const u8)
-                .add((p_len - 1) * self.cfg.hidden_size * 2) as *const c_void;
+                .add((p_len - 1) * self.cfg.hidden_size * 2)
+                as *const c_void;
             self.emit_lm_head_and_sample(last_h, sampling, &scratch)?;
         }
         self.ev_prefill_end.record(stream)?;
@@ -1319,29 +1390,21 @@ impl Qwen3LlmModel {
                     let wsl_r = &self.wsl;
                     let kv_r = &self.kv_cache_gpu;
                     let kv_se = self.layer_kv_stride_elems;
-                    self.streamer.run_all(Some(0xDEC0_DE01), |bi, blob_ptr, be| unsafe {
-                        let layer_bytes = 2 * kv_se * 2;
-                        let kc = kv_r.ptr_offset(bi * layer_bytes);
-                        let vc = kv_r.ptr_offset(bi * layer_bytes + kv_se * 2);
-                        let sc = LinearScratch {
-                            q_act_i8: ws_r.ptr_offset(wsl_r.off_qi8) as *mut i8,
-                            row_scales: ws_r.ptr_offset(wsl_r.off_rsc) as *mut f32,
-                            c_i32: ws_r.ptr_offset(wsl_r.off_ci32) as *mut i32,
-                            act_buf: ws_r.ptr_offset(wsl_r.off_act),
-                        };
-                        Self::exec_one_decode_layer(
-                            be,
-                            cfg_r,
-                            &sp_r[bi],
-                            blob_ptr,
-                            kc,
-                            vc,
-                            max_seq,
-                            ws_r,
-                            wsl_r,
-                            &sc,
-                        )
-                    })?;
+                    self.streamer
+                        .run_all(Some(0xDEC0_DE01), |bi, blob_ptr, be| unsafe {
+                            let layer_bytes = 2 * kv_se * 2;
+                            let kc = kv_r.ptr_offset(bi * layer_bytes);
+                            let vc = kv_r.ptr_offset(bi * layer_bytes + kv_se * 2);
+                            let sc = LinearScratch {
+                                q_act_i8: ws_r.ptr_offset(wsl_r.off_qi8) as *mut i8,
+                                row_scales: ws_r.ptr_offset(wsl_r.off_rsc) as *mut f32,
+                                c_i32: ws_r.ptr_offset(wsl_r.off_ci32) as *mut i32,
+                                act_buf: ws_r.ptr_offset(wsl_r.off_act),
+                            };
+                            Self::exec_one_decode_layer(
+                                be, cfg_r, &sp_r[bi], blob_ptr, kc, vc, max_seq, ws_r, wsl_r, &sc,
+                            )
+                        })?;
                     unsafe {
                         self.emit_lm_head_and_sample(
                             self.ws.ptr_offset(self.wsl.off_h),
@@ -1359,7 +1422,10 @@ impl Qwen3LlmModel {
 
         let mut gen_ids = self.ws.download_vec::<i32>(self.wsl.off_gen_ids, max_new)?;
         if sampling.truncate_at_eos && !sampling.stop_tokens.is_empty() {
-            if let Some(pos) = gen_ids.iter().position(|t| sampling.stop_tokens.contains(t)) {
+            if let Some(pos) = gen_ids
+                .iter()
+                .position(|t| sampling.stop_tokens.contains(t))
+            {
                 gen_ids.truncate(pos + 1);
             }
         }
@@ -1410,12 +1476,19 @@ impl Qwen3LlmModel {
         }
         let p_len = prefix_ids.len();
         if p_len > self.wsl.max_prefill {
-            bail!("prefix length {p_len} exceeds max_prefill_len {}", self.wsl.max_prefill);
+            bail!(
+                "prefix length {p_len} exceeds max_prefill_len {}",
+                self.wsl.max_prefill
+            );
         }
         let stream = self.backend.compute_stream();
-        self.ws.upload_slice(self.wsl.off_prompt_ids, prefix_ids, stream)?;
+        self.ws
+            .upload_slice(self.wsl.off_prompt_ids, prefix_ids, stream)?;
         unsafe {
-            self.emit_embed_cur_token(self.ws.ptr_offset(self.wsl.off_prompt_ids) as *const i32, p_len);
+            self.emit_embed_cur_token(
+                self.ws.ptr_offset(self.wsl.off_prompt_ids) as *const i32,
+                p_len,
+            );
         }
         let cfg_ref = &self.cfg;
         let specs_ref = &self.specs;
@@ -1442,48 +1515,135 @@ impl Qwen3LlmModel {
                 act_buf: ws_ref.ptr_offset(wsl_ref.off_act),
             };
             exec_linear(
-                be, &sp.qkv, blob_ptr, h_ptr, p_len, DType::BF16,
-                InputAct::RmsNorm, base_u8.add(sp.in_norm_off) as *const c_void, cfg_ref.rms_norm_eps,
-                EpilogueMode::None, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(),
-                qkv_ptr, &sc,
+                be,
+                &sp.qkv,
+                blob_ptr,
+                h_ptr,
+                p_len,
+                DType::BF16,
+                InputAct::RmsNorm,
+                base_u8.add(sp.in_norm_off) as *const c_void,
+                cfg_ref.rms_norm_eps,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                qkv_ptr,
+                &sc,
             )?;
             let q_ptr = qkv_ptr;
             let k_ptr = (qkv_ptr as *mut u8).add(q_dim * 2) as *mut c_void;
             let v_ptr = (qkv_ptr as *const u8).add((q_dim + kv_dim) * 2) as *const c_void;
-            let qn_ptr = sp.q_norm_off.map(|o| base_u8.add(o) as *const c_void).unwrap_or(std::ptr::null());
-            let kn_ptr = sp.k_norm_off.map(|o| base_u8.add(o) as *const c_void).unwrap_or(std::ptr::null());
+            let qn_ptr = sp
+                .q_norm_off
+                .map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null());
+            let kn_ptr = sp
+                .k_norm_off
+                .map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null());
             dk_qk_rms_rope_split_half_bf16(
-                q_ptr, qkv_dim as i64, k_ptr, qkv_dim as i64, qn_ptr, kn_ptr,
+                q_ptr,
+                qkv_dim as i64,
+                k_ptr,
+                qkv_dim as i64,
+                qn_ptr,
+                kn_ptr,
                 ws_ref.ptr_offset(wsl_ref.off_cos) as *const f32,
                 ws_ref.ptr_offset(wsl_ref.off_sin) as *const f32,
-                p_len as i64, cfg_ref.num_q_heads as i32, cfg_ref.num_kv_heads as i32,
-                cfg_ref.head_dim as i32, cfg_ref.head_dim as i32, cfg_ref.rms_norm_eps, 0, s_ptr,
+                p_len as i64,
+                cfg_ref.num_q_heads as i32,
+                cfg_ref.num_kv_heads as i32,
+                cfg_ref.head_dim as i32,
+                cfg_ref.head_dim as i32,
+                cfg_ref.rms_norm_eps,
+                0,
+                s_ptr,
             );
             let layer_bytes = 2 * kv_stride_elems * 2;
             let kc_ptr = kv_ref.ptr_offset(bi * layer_bytes);
             let vc_ptr = kv_ref.ptr_offset(bi * layer_bytes + kv_stride_elems * 2);
             dk_kv_cache_write_prefill_bf16(
-                k_ptr, v_ptr, qkv_dim as i64, kc_ptr, vc_ptr, 0, p_len as i32, kv_dim as i32, s_ptr,
+                k_ptr,
+                v_ptr,
+                qkv_dim as i64,
+                kc_ptr,
+                vc_ptr,
+                0,
+                p_len as i32,
+                kv_dim as i32,
+                s_ptr,
             );
             flash_attn_bf16_checked(
-                q_ptr, p_len * qkv_dim, qkv_dim, k_ptr, p_len * qkv_dim, qkv_dim, v_ptr, p_len * qkv_dim, qkv_dim,
-                attn_ptr, 1, p_len, p_len, cfg_ref.num_q_heads, cfg_ref.num_kv_heads, cfg_ref.head_dim, true, s_ptr,
+                q_ptr,
+                p_len * qkv_dim,
+                qkv_dim,
+                k_ptr,
+                p_len * qkv_dim,
+                qkv_dim,
+                v_ptr,
+                p_len * qkv_dim,
+                qkv_dim,
+                attn_ptr,
+                1,
+                p_len,
+                p_len,
+                cfg_ref.num_q_heads,
+                cfg_ref.num_kv_heads,
+                cfg_ref.head_dim,
+                true,
+                s_ptr,
             )?;
             exec_linear(
-                be, &sp.o_proj, blob_ptr, attn_ptr, p_len, DType::BF16,
-                InputAct::None, std::ptr::null(), 0.0, EpilogueMode::AddResidual, h_ptr,
-                std::ptr::null(), std::ptr::null(), h_ptr, &sc,
+                be,
+                &sp.o_proj,
+                blob_ptr,
+                attn_ptr,
+                p_len,
+                DType::BF16,
+                InputAct::None,
+                std::ptr::null(),
+                0.0,
+                EpilogueMode::AddResidual,
+                h_ptr,
+                std::ptr::null(),
+                std::ptr::null(),
+                h_ptr,
+                &sc,
             )?;
             exec_linear(
-                be, &sp.gate_up, blob_ptr, h_ptr, p_len, DType::BF16,
-                InputAct::RmsNorm, base_u8.add(sp.post_norm_off) as *const c_void, cfg_ref.rms_norm_eps,
-                EpilogueMode::None, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(),
-                gate_up_ptr, &sc,
+                be,
+                &sp.gate_up,
+                blob_ptr,
+                h_ptr,
+                p_len,
+                DType::BF16,
+                InputAct::RmsNorm,
+                base_u8.add(sp.post_norm_off) as *const c_void,
+                cfg_ref.rms_norm_eps,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                gate_up_ptr,
+                &sc,
             )?;
             exec_linear(
-                be, &sp.down_proj, blob_ptr, gate_up_ptr, p_len, DType::BF16,
-                InputAct::SwiGlu, std::ptr::null(), 0.0, EpilogueMode::AddResidual, h_ptr,
-                std::ptr::null(), std::ptr::null(), h_ptr, &sc,
+                be,
+                &sp.down_proj,
+                blob_ptr,
+                gate_up_ptr,
+                p_len,
+                DType::BF16,
+                InputAct::SwiGlu,
+                std::ptr::null(),
+                0.0,
+                EpilogueMode::AddResidual,
+                h_ptr,
+                std::ptr::null(),
+                std::ptr::null(),
+                h_ptr,
+                &sc,
             )
         })?;
         self.backend.sync_compute()?;
@@ -1492,8 +1652,12 @@ impl Qwen3LlmModel {
         let layer_bytes = 2 * kv_stride_elems * 2;
         let mut layer_kv = Vec::with_capacity(self.cfg.num_layers);
         for bi in 0..self.cfg.num_layers {
-            let k_vec = self.kv_cache_gpu.download_vec::<u8>(bi * layer_bytes, slice_bytes)?;
-            let v_vec = self.kv_cache_gpu.download_vec::<u8>(bi * layer_bytes + kv_stride_elems * 2, slice_bytes)?;
+            let k_vec = self
+                .kv_cache_gpu
+                .download_vec::<u8>(bi * layer_bytes, slice_bytes)?;
+            let v_vec = self
+                .kv_cache_gpu
+                .download_vec::<u8>(bi * layer_bytes + kv_stride_elems * 2, slice_bytes)?;
             layer_kv.push((k_vec, v_vec));
         }
         Ok(LlmPrefixKvSnapshot {
@@ -1514,17 +1678,27 @@ impl Qwen3LlmModel {
             bail!("suffix_ids must contain at least 1 token");
         }
         if snap.layer_kv.len() != self.cfg.num_layers {
-            bail!("Prefix KV snapshot layer count {} != model layers {}", snap.layer_kv.len(), self.cfg.num_layers);
+            bail!(
+                "Prefix KV snapshot layer count {} != model layers {}",
+                snap.layer_kv.len(),
+                self.cfg.num_layers
+            );
         }
         let prefix_len = snap.prefix_ids.len();
         let s_len = suffix_ids.len();
         let total_p_len = prefix_len + s_len;
         let max_new = sampling.max_new_tokens;
         if s_len > self.wsl.max_prefill {
-            bail!("suffix length {s_len} exceeds max_prefill_len {}", self.wsl.max_prefill);
+            bail!(
+                "suffix length {s_len} exceeds max_prefill_len {}",
+                self.wsl.max_prefill
+            );
         }
         if total_p_len + max_new > self.wsl.max_seq_len {
-            bail!("prefix+suffix ({total_p_len}) + max_new ({max_new}) exceeds max_seq_len ({})", self.wsl.max_seq_len);
+            bail!(
+                "prefix+suffix ({total_p_len}) + max_new ({max_new}) exceeds max_seq_len ({})",
+                self.wsl.max_seq_len
+            );
         }
 
         let stream = self.backend.compute_stream();
@@ -1552,15 +1726,30 @@ impl Qwen3LlmModel {
                 self.backend.sync_all()?;
                 self.backend.begin_graph_capture()?;
                 unsafe {
-                    self.emit_embed_cur_token(self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32, 1);
+                    self.emit_embed_cur_token(
+                        self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32,
+                        1,
+                    );
                     for (bi, &blob_ptr) in ptrs.iter().enumerate() {
                         let (kc, vc) = self.layer_kv_ptrs(bi);
                         Self::exec_one_decode_layer(
-                            &self.backend, &self.cfg, &self.specs[bi], blob_ptr, kc, vc,
-                            self.wsl.max_seq_len, &self.ws, &self.wsl, &scratch,
+                            &self.backend,
+                            &self.cfg,
+                            &self.specs[bi],
+                            blob_ptr,
+                            kc,
+                            vc,
+                            self.wsl.max_seq_len,
+                            &self.ws,
+                            &self.wsl,
+                            &scratch,
                         )?;
                     }
-                    self.emit_lm_head_and_sample(self.ws.ptr_offset(self.wsl.off_h), sampling, &scratch)?;
+                    self.emit_lm_head_and_sample(
+                        self.ws.ptr_offset(self.wsl.off_h),
+                        sampling,
+                        &scratch,
+                    )?;
                 }
                 let graph = self.backend.end_graph_capture()?;
                 self.cached_decode_graph = Some((g_key, graph));
@@ -1569,22 +1758,34 @@ impl Qwen3LlmModel {
 
         let layer_bytes = 2 * self.layer_kv_stride_elems * 2;
         for (bi, (k_bytes, v_bytes)) in snap.layer_kv.iter().enumerate() {
-            self.kv_cache_gpu.copy_from_host_async(bi * layer_bytes, k_bytes, stream)?;
-            self.kv_cache_gpu.copy_from_host_async(bi * layer_bytes + self.layer_kv_stride_elems * 2, v_bytes, stream)?;
+            self.kv_cache_gpu
+                .copy_from_host_async(bi * layer_bytes, k_bytes, stream)?;
+            self.kv_cache_gpu.copy_from_host_async(
+                bi * layer_bytes + self.layer_kv_stride_elems * 2,
+                v_bytes,
+                stream,
+            )?;
         }
         self.backend.sync_all()?;
 
         let t_wall0 = Instant::now();
         self.ev_prefill_start.record(stream)?;
-        self.ws.upload_slice(self.wsl.off_prompt_ids, suffix_ids, stream)?;
+        self.ws
+            .upload_slice(self.wsl.off_prompt_ids, suffix_ids, stream)?;
         let init_step_idx = [0i32];
         let init_cache_pos = [(total_p_len as i32) - 1];
         let init_rng = [sampling.seed ^ 0x9e37_79b9_7f4a_7c15u64];
-        self.ws.upload_slice(self.wsl.off_step_idx, &init_step_idx, stream)?;
-        self.ws.upload_slice(self.wsl.off_cache_pos, &init_cache_pos, stream)?;
-        self.ws.upload_slice(self.wsl.off_rng_state, &init_rng, stream)?;
+        self.ws
+            .upload_slice(self.wsl.off_step_idx, &init_step_idx, stream)?;
+        self.ws
+            .upload_slice(self.wsl.off_cache_pos, &init_cache_pos, stream)?;
+        self.ws
+            .upload_slice(self.wsl.off_rng_state, &init_rng, stream)?;
         unsafe {
-            self.emit_embed_cur_token(self.ws.ptr_offset(self.wsl.off_prompt_ids) as *const i32, s_len);
+            self.emit_embed_cur_token(
+                self.ws.ptr_offset(self.wsl.off_prompt_ids) as *const i32,
+                s_len,
+            );
         }
 
         let cfg_ref = &self.cfg;
@@ -1610,55 +1811,141 @@ impl Qwen3LlmModel {
                 act_buf: ws_ref.ptr_offset(wsl_ref.off_act),
             };
             exec_linear(
-                be, &sp.qkv, blob_ptr, h_ptr, s_len, DType::BF16,
-                InputAct::RmsNorm, base_u8.add(sp.in_norm_off) as *const c_void, cfg_ref.rms_norm_eps,
-                EpilogueMode::None, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(),
-                qkv_ptr, &sc,
+                be,
+                &sp.qkv,
+                blob_ptr,
+                h_ptr,
+                s_len,
+                DType::BF16,
+                InputAct::RmsNorm,
+                base_u8.add(sp.in_norm_off) as *const c_void,
+                cfg_ref.rms_norm_eps,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                qkv_ptr,
+                &sc,
             )?;
             let q_ptr = qkv_ptr;
             let k_ptr = (qkv_ptr as *mut u8).add(q_dim * 2) as *mut c_void;
             let v_ptr = (qkv_ptr as *const u8).add((q_dim + kv_dim) * 2) as *const c_void;
-            let qn_ptr = sp.q_norm_off.map(|o| base_u8.add(o) as *const c_void).unwrap_or(std::ptr::null());
-            let kn_ptr = sp.k_norm_off.map(|o| base_u8.add(o) as *const c_void).unwrap_or(std::ptr::null());
+            let qn_ptr = sp
+                .q_norm_off
+                .map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null());
+            let kn_ptr = sp
+                .k_norm_off
+                .map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null());
             dk_qk_rms_rope_split_half_bf16(
-                q_ptr, qkv_dim as i64, k_ptr, qkv_dim as i64, qn_ptr, kn_ptr,
+                q_ptr,
+                qkv_dim as i64,
+                k_ptr,
+                qkv_dim as i64,
+                qn_ptr,
+                kn_ptr,
                 (ws_ref.ptr_offset(wsl_ref.off_cos) as *const f32).add(rope_pair_off),
                 (ws_ref.ptr_offset(wsl_ref.off_sin) as *const f32).add(rope_pair_off),
-                s_len as i64, cfg_ref.num_q_heads as i32, cfg_ref.num_kv_heads as i32,
-                cfg_ref.head_dim as i32, cfg_ref.head_dim as i32, cfg_ref.rms_norm_eps, 0, s_ptr,
+                s_len as i64,
+                cfg_ref.num_q_heads as i32,
+                cfg_ref.num_kv_heads as i32,
+                cfg_ref.head_dim as i32,
+                cfg_ref.head_dim as i32,
+                cfg_ref.rms_norm_eps,
+                0,
+                s_ptr,
             );
             let kc_ptr = kv_ref.ptr_offset(bi * layer_bytes);
             let vc_ptr = kv_ref.ptr_offset(bi * layer_bytes + kv_stride_elems * 2);
             dk_kv_cache_write_prefill_bf16(
-                k_ptr, v_ptr, qkv_dim as i64, kc_ptr, vc_ptr, prefix_len as i32, s_len as i32, kv_dim as i32, s_ptr,
+                k_ptr,
+                v_ptr,
+                qkv_dim as i64,
+                kc_ptr,
+                vc_ptr,
+                prefix_len as i32,
+                s_len as i32,
+                kv_dim as i32,
+                s_ptr,
             );
             flash_attn_bf16_checked(
-                q_ptr, s_len * qkv_dim, qkv_dim,
-                kc_ptr, total_p_len * kv_dim, kv_dim,
-                vc_ptr, total_p_len * kv_dim, kv_dim,
-                attn_ptr, 1, s_len, total_p_len, cfg_ref.num_q_heads, cfg_ref.num_kv_heads, cfg_ref.head_dim, true, s_ptr,
+                q_ptr,
+                s_len * qkv_dim,
+                qkv_dim,
+                kc_ptr,
+                total_p_len * kv_dim,
+                kv_dim,
+                vc_ptr,
+                total_p_len * kv_dim,
+                kv_dim,
+                attn_ptr,
+                1,
+                s_len,
+                total_p_len,
+                cfg_ref.num_q_heads,
+                cfg_ref.num_kv_heads,
+                cfg_ref.head_dim,
+                true,
+                s_ptr,
             )?;
             exec_linear(
-                be, &sp.o_proj, blob_ptr, attn_ptr, s_len, DType::BF16,
-                InputAct::None, std::ptr::null(), 0.0, EpilogueMode::AddResidual, h_ptr,
-                std::ptr::null(), std::ptr::null(), h_ptr, &sc,
+                be,
+                &sp.o_proj,
+                blob_ptr,
+                attn_ptr,
+                s_len,
+                DType::BF16,
+                InputAct::None,
+                std::ptr::null(),
+                0.0,
+                EpilogueMode::AddResidual,
+                h_ptr,
+                std::ptr::null(),
+                std::ptr::null(),
+                h_ptr,
+                &sc,
             )?;
             exec_linear(
-                be, &sp.gate_up, blob_ptr, h_ptr, s_len, DType::BF16,
-                InputAct::RmsNorm, base_u8.add(sp.post_norm_off) as *const c_void, cfg_ref.rms_norm_eps,
-                EpilogueMode::None, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(),
-                gate_up_ptr, &sc,
+                be,
+                &sp.gate_up,
+                blob_ptr,
+                h_ptr,
+                s_len,
+                DType::BF16,
+                InputAct::RmsNorm,
+                base_u8.add(sp.post_norm_off) as *const c_void,
+                cfg_ref.rms_norm_eps,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                gate_up_ptr,
+                &sc,
             )?;
             exec_linear(
-                be, &sp.down_proj, blob_ptr, gate_up_ptr, s_len, DType::BF16,
-                InputAct::SwiGlu, std::ptr::null(), 0.0, EpilogueMode::AddResidual, h_ptr,
-                std::ptr::null(), std::ptr::null(), h_ptr, &sc,
+                be,
+                &sp.down_proj,
+                blob_ptr,
+                gate_up_ptr,
+                s_len,
+                DType::BF16,
+                InputAct::SwiGlu,
+                std::ptr::null(),
+                0.0,
+                EpilogueMode::AddResidual,
+                h_ptr,
+                std::ptr::null(),
+                std::ptr::null(),
+                h_ptr,
+                &sc,
             )
         })?;
 
         unsafe {
             let last_h = (self.ws.ptr_offset(self.wsl.off_h) as *const u8)
-                .add((s_len - 1) * self.cfg.hidden_size * 2) as *const c_void;
+                .add((s_len - 1) * self.cfg.hidden_size * 2)
+                as *const c_void;
             self.emit_lm_head_and_sample(last_h, sampling, &scratch)?;
         }
         self.ev_prefill_end.record(stream)?;
@@ -1676,7 +1963,10 @@ impl Qwen3LlmModel {
                 let max_seq = self.wsl.max_seq_len;
                 for _ in 0..decode_steps {
                     unsafe {
-                        self.emit_embed_cur_token(self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32, 1);
+                        self.emit_embed_cur_token(
+                            self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32,
+                            1,
+                        );
                     }
                     let cfg_r = &self.cfg;
                     let sp_r = &self.specs;
@@ -1684,19 +1974,26 @@ impl Qwen3LlmModel {
                     let wsl_r = &self.wsl;
                     let kv_r = &self.kv_cache_gpu;
                     let kv_se = self.layer_kv_stride_elems;
-                    self.streamer.run_all(Some(0xDEC0_DE01), |bi, blob_ptr, be| unsafe {
-                        let kc = kv_r.ptr_offset(bi * layer_bytes);
-                        let vc = kv_r.ptr_offset(bi * layer_bytes + kv_se * 2);
-                        let sc = LinearScratch {
-                            q_act_i8: ws_r.ptr_offset(wsl_r.off_qi8) as *mut i8,
-                            row_scales: ws_r.ptr_offset(wsl_r.off_rsc) as *mut f32,
-                            c_i32: ws_r.ptr_offset(wsl_r.off_ci32) as *mut i32,
-                            act_buf: ws_r.ptr_offset(wsl_r.off_act),
-                        };
-                        Self::exec_one_decode_layer(be, cfg_r, &sp_r[bi], blob_ptr, kc, vc, max_seq, ws_r, wsl_r, &sc)
-                    })?;
+                    self.streamer
+                        .run_all(Some(0xDEC0_DE01), |bi, blob_ptr, be| unsafe {
+                            let kc = kv_r.ptr_offset(bi * layer_bytes);
+                            let vc = kv_r.ptr_offset(bi * layer_bytes + kv_se * 2);
+                            let sc = LinearScratch {
+                                q_act_i8: ws_r.ptr_offset(wsl_r.off_qi8) as *mut i8,
+                                row_scales: ws_r.ptr_offset(wsl_r.off_rsc) as *mut f32,
+                                c_i32: ws_r.ptr_offset(wsl_r.off_ci32) as *mut i32,
+                                act_buf: ws_r.ptr_offset(wsl_r.off_act),
+                            };
+                            Self::exec_one_decode_layer(
+                                be, cfg_r, &sp_r[bi], blob_ptr, kc, vc, max_seq, ws_r, wsl_r, &sc,
+                            )
+                        })?;
                     unsafe {
-                        self.emit_lm_head_and_sample(self.ws.ptr_offset(self.wsl.off_h), sampling, &scratch)?;
+                        self.emit_lm_head_and_sample(
+                            self.ws.ptr_offset(self.wsl.off_h),
+                            sampling,
+                            &scratch,
+                        )?;
                     }
                 }
             }
@@ -1708,13 +2005,23 @@ impl Qwen3LlmModel {
 
         let mut gen_ids = self.ws.download_vec::<i32>(self.wsl.off_gen_ids, max_new)?;
         if sampling.truncate_at_eos && !sampling.stop_tokens.is_empty() {
-            if let Some(pos) = gen_ids.iter().position(|t| sampling.stop_tokens.contains(t)) {
+            if let Some(pos) = gen_ids
+                .iter()
+                .position(|t| sampling.stop_tokens.contains(t))
+            {
                 gen_ids.truncate(pos + 1);
             }
         }
-        let prefill_tok_per_s = if prefill_ms > 0.0 { (s_len as f64) / (prefill_ms / 1000.0) } else { 0.0 };
+        let prefill_tok_per_s = if prefill_ms > 0.0 {
+            (s_len as f64) / (prefill_ms / 1000.0)
+        } else {
+            0.0
+        };
         let (decode_tok_per_s, decode_ms_per_tok) = if decode_steps > 0 && decode_ms > 0.0 {
-            ((decode_steps as f64) / (decode_ms / 1000.0), decode_ms / (decode_steps as f64))
+            (
+                (decode_steps as f64) / (decode_ms / 1000.0),
+                decode_ms / (decode_steps as f64),
+            )
         } else {
             (0.0, 0.0)
         };
@@ -1784,7 +2091,8 @@ fn pack_llm_block_tp(
     b: &mut impl BlobSink,
 ) -> Result<LlmBlockSpec> {
     let pfx = format!("{}layers.{bi}", cfg.key_prefix);
-    let in_norm_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.input_layernorm.weight"))?);
+    let in_norm_off =
+        b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.input_layernorm.weight"))?);
     let post_norm_off =
         b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.post_attention_layernorm.weight"))?);
     let (q_norm_off, k_norm_off) = if cfg.has_qk_norm {
@@ -1853,7 +2161,10 @@ fn load_embed_and_lm_head_on_rank(
     cfg: &LlmArchConfig,
     need_embed: bool,
     need_lm_head: bool,
-) -> Result<(Option<(VmmAllocation, EmbedTableSpec)>, Option<(Option<VmmAllocation>, LinearSpec, usize)>)> {
+) -> Result<(
+    Option<(VmmAllocation, EmbedTableSpec)>,
+    Option<(Option<VmmAllocation>, LinearSpec, usize)>,
+)> {
     backend.bind_thread();
     let embed_pfx = format!("{}embed_tokens", cfg.key_prefix);
     let final_norm_bytes = st.read_bf16_bytes(&format!("{}norm.weight", cfg.key_prefix))?;
@@ -1942,7 +2253,8 @@ impl TpRankWorkerState {
         let half_bytes = self.layer_kv_stride_elems * 2;
         (
             self.kv_cache_gpu.ptr_offset(layer_idx * layer_bytes),
-            self.kv_cache_gpu.ptr_offset(layer_idx * layer_bytes + half_bytes),
+            self.kv_cache_gpu
+                .ptr_offset(layer_idx * layer_bytes + half_bytes),
         )
     }
 
@@ -2303,10 +2615,7 @@ impl TpRankWorkerState {
                     self.backend.sync_all()?;
                     self.backend.begin_graph_capture()?;
                     unsafe {
-                        self.emit_embed(
-                            self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32,
-                            1,
-                        );
+                        self.emit_embed(self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32, 1);
                         for (bi, &blob_ptr) in ptrs.iter().enumerate() {
                             let (kc, vc) = self.layer_kv_ptrs(bi);
                             Self::exec_one_tp_decode_layer(
@@ -2349,8 +2658,10 @@ impl TpRankWorkerState {
 
         // Stage 1: Batched TP Prefill
         let t_wall0 = Instant::now();
-        self.ws.upload_slice(self.wsl.off_prompt_ids, prompt_ids, stream)?;
-        self.ws.upload_slice(self.wsl.off_step_idx, &[0i32], stream)?;
+        self.ws
+            .upload_slice(self.wsl.off_prompt_ids, prompt_ids, stream)?;
+        self.ws
+            .upload_slice(self.wsl.off_step_idx, &[0i32], stream)?;
         self.ws
             .upload_slice(self.wsl.off_cache_pos, &[(p_len as i32) - 1], stream)?;
         self.ws.upload_slice(
@@ -2555,7 +2866,8 @@ impl TpRankWorkerState {
 
         unsafe {
             let last_h = (self.ws.ptr_offset(self.wsl.off_h) as *const u8)
-                .add((p_len - 1) * self.local_cfg.hidden_size * 2) as *const c_void;
+                .add((p_len - 1) * self.local_cfg.hidden_size * 2)
+                as *const c_void;
             self.emit_rank0_lm_head_and_bcast(last_h, sampling, &scratch)?;
         }
         self.backend.sync_compute()?;
@@ -2574,10 +2886,7 @@ impl TpRankWorkerState {
                 let max_seq = self.wsl.max_seq_len;
                 for _ in 0..decode_steps {
                     unsafe {
-                        self.emit_embed(
-                            self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32,
-                            1,
-                        );
+                        self.emit_embed(self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32, 1);
                     }
                     let cfg_r = &self.local_cfg;
                     let sp_r = &self.specs;
@@ -2586,32 +2895,22 @@ impl TpRankWorkerState {
                     let kv_r = &self.kv_cache_gpu;
                     let kv_se = self.layer_kv_stride_elems;
                     let cl_r = &self.clique;
-                    self.streamer.run_all(Some(0xDEC0_DE02), |bi, blob_ptr, be| unsafe {
-                        let layer_bytes = 2 * kv_se * 2;
-                        let kc = kv_r.ptr_offset(bi * layer_bytes);
-                        let vc = kv_r.ptr_offset(bi * layer_bytes + kv_se * 2);
-                        let sc = LinearScratch {
-                            q_act_i8: ws_r.ptr_offset(wsl_r.off_qi8) as *mut i8,
-                            row_scales: ws_r.ptr_offset(wsl_r.off_rsc) as *mut f32,
-                            c_i32: ws_r.ptr_offset(wsl_r.off_ci32) as *mut i32,
-                            act_buf: ws_r.ptr_offset(wsl_r.off_act),
-                        };
-                        Self::exec_one_tp_decode_layer(
-                            be,
-                            cl_r,
-                            rank,
-                            world_size,
-                            cfg_r,
-                            &sp_r[bi],
-                            blob_ptr,
-                            kc,
-                            vc,
-                            max_seq,
-                            ws_r,
-                            wsl_r,
-                            &sc,
-                        )
-                    })?;
+                    self.streamer
+                        .run_all(Some(0xDEC0_DE02), |bi, blob_ptr, be| unsafe {
+                            let layer_bytes = 2 * kv_se * 2;
+                            let kc = kv_r.ptr_offset(bi * layer_bytes);
+                            let vc = kv_r.ptr_offset(bi * layer_bytes + kv_se * 2);
+                            let sc = LinearScratch {
+                                q_act_i8: ws_r.ptr_offset(wsl_r.off_qi8) as *mut i8,
+                                row_scales: ws_r.ptr_offset(wsl_r.off_rsc) as *mut f32,
+                                c_i32: ws_r.ptr_offset(wsl_r.off_ci32) as *mut i32,
+                                act_buf: ws_r.ptr_offset(wsl_r.off_act),
+                            };
+                            Self::exec_one_tp_decode_layer(
+                                be, cl_r, rank, world_size, cfg_r, &sp_r[bi], blob_ptr, kc, vc,
+                                max_seq, ws_r, wsl_r, &sc,
+                            )
+                        })?;
                     unsafe {
                         self.emit_rank0_lm_head_and_bcast(
                             self.ws.ptr_offset(self.wsl.off_h),
@@ -2648,7 +2947,8 @@ enum TpWorkerCmd {
         prompt_ids: Arc<Vec<i32>>,
         sampling: LlmSamplingParams,
         barrier: Arc<std::sync::Barrier>,
-        reply_rank0: Option<std::sync::mpsc::Sender<Result<(Vec<i32>, f64, f64, f64, bool, usize)>>>,
+        reply_rank0:
+            Option<std::sync::mpsc::Sender<Result<(Vec<i32>, f64, f64, f64, bool, usize)>>>,
         reply_other: Option<std::sync::mpsc::Sender<Result<()>>>,
     },
     Shutdown,
@@ -2810,13 +3110,35 @@ impl Qwen3MultiGpuEngine {
                                 let mut block_caps = Vec::with_capacity(local_cfg.num_layers);
                                 for bi in 0..local_cfg.num_layers {
                                     let lp = format!("{}layers.{bi}", cfg_clone.key_prefix);
-                                    let full_lb = estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.q_proj"), DType::BF16)?
-                                        + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.k_proj"), DType::BF16)?
-                                        + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.v_proj"), DType::BF16)?
-                                        + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.o_proj"), DType::BF16)?
-                                        + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.gate_proj"), DType::BF16)?
-                                        + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.up_proj"), DType::BF16)?
-                                        + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.down_proj"), DType::BF16)?;
+                                    let full_lb = estimate_packed_linear_bytes(
+                                        &st,
+                                        &format!("{lp}.self_attn.q_proj"),
+                                        DType::BF16,
+                                    )? + estimate_packed_linear_bytes(
+                                        &st,
+                                        &format!("{lp}.self_attn.k_proj"),
+                                        DType::BF16,
+                                    )? + estimate_packed_linear_bytes(
+                                        &st,
+                                        &format!("{lp}.self_attn.v_proj"),
+                                        DType::BF16,
+                                    )? + estimate_packed_linear_bytes(
+                                        &st,
+                                        &format!("{lp}.self_attn.o_proj"),
+                                        DType::BF16,
+                                    )? + estimate_packed_linear_bytes(
+                                        &st,
+                                        &format!("{lp}.mlp.gate_proj"),
+                                        DType::BF16,
+                                    )? + estimate_packed_linear_bytes(
+                                        &st,
+                                        &format!("{lp}.mlp.up_proj"),
+                                        DType::BF16,
+                                    )? + estimate_packed_linear_bytes(
+                                        &st,
+                                        &format!("{lp}.mlp.down_proj"),
+                                        DType::BF16,
+                                    )?;
                                     block_caps.push(full_lb / num_gpus + (3 << 20));
                                 }
 
@@ -2825,9 +3147,7 @@ impl Qwen3MultiGpuEngine {
                                     &block_caps,
                                     16 << 20,
                                     |bi, sw| {
-                                        pack_llm_block_tp(
-                                            &st, &cfg_clone, bi, rank, num_gpus, sw,
-                                        )
+                                        pack_llm_block_tp(&st, &cfg_clone, bi, rank, num_gpus, sw)
                                     },
                                     |bi| {
                                         let mut b = BlobBuilder::with_capacity(block_caps[bi]);
@@ -2898,10 +3218,13 @@ impl Qwen3MultiGpuEngine {
                                             &scratch,
                                         )?;
                                         let kc0 = kv_cache_gpu.ptr_offset(0);
-                                        let vc0 = kv_cache_gpu.ptr_offset(layer_kv_stride_elems * 2);
+                                        let vc0 =
+                                            kv_cache_gpu.ptr_offset(layer_kv_stride_elems * 2);
                                         let q_ptr = ws.ptr_offset(wsl.off_qkv);
-                                        let k_ptr = (q_ptr as *mut u8).add(q_dim * 2) as *const c_void;
-                                        let v_ptr = (q_ptr as *mut u8).add((q_dim + kv_dim) * 2) as *const c_void;
+                                        let k_ptr =
+                                            (q_ptr as *mut u8).add(q_dim * 2) as *const c_void;
+                                        let v_ptr = (q_ptr as *mut u8).add((q_dim + kv_dim) * 2)
+                                            as *const c_void;
                                         let _ = dk_fa2_splitkv_decode(
                                             q_ptr,
                                             kc0,
@@ -2971,7 +3294,8 @@ impl Qwen3MultiGpuEngine {
                                         reply_rank0,
                                         reply_other,
                                     } => {
-                                        let res = state.run_generate(&prompt_ids, &sampling, &barrier);
+                                        let res =
+                                            state.run_generate(&prompt_ids, &sampling, &barrier);
                                         match res {
                                             Ok(Some(r0_data)) => {
                                                 if let Some(tx0) = reply_rank0 {
@@ -3049,10 +3373,7 @@ impl Qwen3MultiGpuEngine {
             }
             LlmParallelMode::PipelineParallel => {
                 if cfg.num_layers < num_gpus {
-                    bail!(
-                        "PP={num_gpus} exceeds total layers {}",
-                        cfg.num_layers
-                    );
+                    bail!("PP={num_gpus} exceeds total layers {}", cfg.num_layers);
                 }
                 // Parallel stage initialization across all `num_gpus` devices!
                 let stage_results: Vec<Result<PpStageState>> = std::thread::scope(|s| {
@@ -3099,11 +3420,8 @@ impl Qwen3MultiGpuEngine {
                             let ws = VmmAllocation::alloc(&be, wsl.total_bytes)?;
                             ws.zero_async(be.compute_stream())?;
 
-                            let (cos_tab, sin_tab) = build_rope_tables_1d(
-                                max_seq_len,
-                                cfg_c.head_dim,
-                                cfg_c.rope_theta,
-                            );
+                            let (cos_tab, sin_tab) =
+                                build_rope_tables_1d(max_seq_len, cfg_c.head_dim, cfg_c.rope_theta);
                             ws.upload_slice(wsl.off_cos, &cos_tab, be.compute_stream())?;
                             ws.upload_slice(wsl.off_sin, &sin_tab, be.compute_stream())?;
 
@@ -3111,14 +3429,37 @@ impl Qwen3MultiGpuEngine {
                             let kv_dim = cfg_c.num_kv_heads * cfg_c.head_dim;
                             let mut block_caps = Vec::with_capacity(l_cnt);
                             for local_bi in 0..l_cnt {
-                                let lp = format!("{}layers.{}", cfg_c.key_prefix, l_start + local_bi);
-                                let lb = estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.q_proj"), DType::BF16)?
-                                    + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.k_proj"), DType::BF16)?
-                                    + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.v_proj"), DType::BF16)?
-                                    + estimate_packed_linear_bytes(&st, &format!("{lp}.self_attn.o_proj"), DType::BF16)?
-                                    + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.gate_proj"), DType::BF16)?
-                                    + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.up_proj"), DType::BF16)?
-                                    + estimate_packed_linear_bytes(&st, &format!("{lp}.mlp.down_proj"), DType::BF16)?;
+                                let lp =
+                                    format!("{}layers.{}", cfg_c.key_prefix, l_start + local_bi);
+                                let lb = estimate_packed_linear_bytes(
+                                    &st,
+                                    &format!("{lp}.self_attn.q_proj"),
+                                    DType::BF16,
+                                )? + estimate_packed_linear_bytes(
+                                    &st,
+                                    &format!("{lp}.self_attn.k_proj"),
+                                    DType::BF16,
+                                )? + estimate_packed_linear_bytes(
+                                    &st,
+                                    &format!("{lp}.self_attn.v_proj"),
+                                    DType::BF16,
+                                )? + estimate_packed_linear_bytes(
+                                    &st,
+                                    &format!("{lp}.self_attn.o_proj"),
+                                    DType::BF16,
+                                )? + estimate_packed_linear_bytes(
+                                    &st,
+                                    &format!("{lp}.mlp.gate_proj"),
+                                    DType::BF16,
+                                )? + estimate_packed_linear_bytes(
+                                    &st,
+                                    &format!("{lp}.mlp.up_proj"),
+                                    DType::BF16,
+                                )? + estimate_packed_linear_bytes(
+                                    &st,
+                                    &format!("{lp}.mlp.down_proj"),
+                                    DType::BF16,
+                                )?;
                                 block_caps.push(lb + (2 << 20));
                             }
 
@@ -3198,7 +3539,8 @@ impl Qwen3MultiGpuEngine {
                                     let vc0 = kv_cache_gpu.ptr_offset(layer_kv_stride_elems * 2);
                                     let q_ptr = ws.ptr_offset(wsl.off_qkv);
                                     let k_ptr = (q_ptr as *mut u8).add(q_dim * 2) as *const c_void;
-                                    let v_ptr = (q_ptr as *mut u8).add((q_dim + kv_dim) * 2) as *const c_void;
+                                    let v_ptr = (q_ptr as *mut u8).add((q_dim + kv_dim) * 2)
+                                        as *const c_void;
                                     let _ = dk_fa2_splitkv_decode(
                                         q_ptr,
                                         kc0,
@@ -3225,7 +3567,8 @@ impl Qwen3MultiGpuEngine {
                                     );
                                 }
                             }
-                            let stage_decode_graph = if let Some(ptrs) = streamer.all_resident_ptrs()
+                            let stage_decode_graph = if let Some(ptrs) =
+                                streamer.all_resident_ptrs()
                             {
                                 be.sync_all()?;
                                 be.begin_graph_capture()?;
@@ -3462,160 +3805,161 @@ impl Qwen3MultiGpuEngine {
 
                             st_r.streamer
                                 .run_all(None, |local_bi, blob_ptr, be| unsafe {
-                                let sp = &specs_r[local_bi];
-                                let s_ptr = be.compute_stream();
-                                let base_u8 = blob_ptr as *const u8;
-                                let h_ptr = ws_r.ptr_offset(wsl_r.off_h);
-                                let qkv_ptr = ws_r.ptr_offset(wsl_r.off_qkv);
-                                let attn_ptr = ws_r.ptr_offset(wsl_r.off_attn);
-                                let gate_up_ptr = ws_r.ptr_offset(wsl_r.off_gate_up);
-                                let sc = LinearScratch {
-                                    q_act_i8: ws_r.ptr_offset(wsl_r.off_qi8) as *mut i8,
-                                    row_scales: ws_r.ptr_offset(wsl_r.off_rsc) as *mut f32,
-                                    c_i32: ws_r.ptr_offset(wsl_r.off_ci32) as *mut i32,
-                                    act_buf: ws_r.ptr_offset(wsl_r.off_act),
-                                };
+                                    let sp = &specs_r[local_bi];
+                                    let s_ptr = be.compute_stream();
+                                    let base_u8 = blob_ptr as *const u8;
+                                    let h_ptr = ws_r.ptr_offset(wsl_r.off_h);
+                                    let qkv_ptr = ws_r.ptr_offset(wsl_r.off_qkv);
+                                    let attn_ptr = ws_r.ptr_offset(wsl_r.off_attn);
+                                    let gate_up_ptr = ws_r.ptr_offset(wsl_r.off_gate_up);
+                                    let sc = LinearScratch {
+                                        q_act_i8: ws_r.ptr_offset(wsl_r.off_qi8) as *mut i8,
+                                        row_scales: ws_r.ptr_offset(wsl_r.off_rsc) as *mut f32,
+                                        c_i32: ws_r.ptr_offset(wsl_r.off_ci32) as *mut i32,
+                                        act_buf: ws_r.ptr_offset(wsl_r.off_act),
+                                    };
 
-                                exec_linear(
-                                    be,
-                                    &sp.qkv,
-                                    blob_ptr,
-                                    h_ptr,
-                                    p_len,
-                                    DType::BF16,
-                                    InputAct::RmsNorm,
-                                    base_u8.add(sp.in_norm_off) as *const c_void,
-                                    cfg_r.rms_norm_eps,
-                                    EpilogueMode::None,
-                                    std::ptr::null_mut(),
-                                    std::ptr::null(),
-                                    std::ptr::null(),
-                                    qkv_ptr,
-                                    &sc,
-                                )?;
+                                    exec_linear(
+                                        be,
+                                        &sp.qkv,
+                                        blob_ptr,
+                                        h_ptr,
+                                        p_len,
+                                        DType::BF16,
+                                        InputAct::RmsNorm,
+                                        base_u8.add(sp.in_norm_off) as *const c_void,
+                                        cfg_r.rms_norm_eps,
+                                        EpilogueMode::None,
+                                        std::ptr::null_mut(),
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        qkv_ptr,
+                                        &sc,
+                                    )?;
 
-                                let q_ptr = qkv_ptr;
-                                let k_ptr = (qkv_ptr as *mut u8).add(q_dim * 2) as *mut c_void;
-                                let v_ptr =
-                                    (qkv_ptr as *const u8).add((q_dim + kv_dim) * 2) as *const c_void;
-                                let qn_ptr = sp
-                                    .q_norm_off
-                                    .map(|o| base_u8.add(o) as *const c_void)
-                                    .unwrap_or(std::ptr::null());
-                                let kn_ptr = sp
-                                    .k_norm_off
-                                    .map(|o| base_u8.add(o) as *const c_void)
-                                    .unwrap_or(std::ptr::null());
+                                    let q_ptr = qkv_ptr;
+                                    let k_ptr = (qkv_ptr as *mut u8).add(q_dim * 2) as *mut c_void;
+                                    let v_ptr = (qkv_ptr as *const u8).add((q_dim + kv_dim) * 2)
+                                        as *const c_void;
+                                    let qn_ptr = sp
+                                        .q_norm_off
+                                        .map(|o| base_u8.add(o) as *const c_void)
+                                        .unwrap_or(std::ptr::null());
+                                    let kn_ptr = sp
+                                        .k_norm_off
+                                        .map(|o| base_u8.add(o) as *const c_void)
+                                        .unwrap_or(std::ptr::null());
 
-                                dk_qk_rms_rope_split_half_bf16(
-                                    q_ptr,
-                                    qkv_dim as i64,
-                                    k_ptr,
-                                    qkv_dim as i64,
-                                    qn_ptr,
-                                    kn_ptr,
-                                    ws_r.ptr_offset(wsl_r.off_cos) as *const f32,
-                                    ws_r.ptr_offset(wsl_r.off_sin) as *const f32,
-                                    p_len as i64,
-                                    cfg_r.num_q_heads as i32,
-                                    cfg_r.num_kv_heads as i32,
-                                    cfg_r.head_dim as i32,
-                                    cfg_r.head_dim as i32,
-                                    cfg_r.rms_norm_eps,
-                                    0,
-                                    s_ptr,
-                                );
+                                    dk_qk_rms_rope_split_half_bf16(
+                                        q_ptr,
+                                        qkv_dim as i64,
+                                        k_ptr,
+                                        qkv_dim as i64,
+                                        qn_ptr,
+                                        kn_ptr,
+                                        ws_r.ptr_offset(wsl_r.off_cos) as *const f32,
+                                        ws_r.ptr_offset(wsl_r.off_sin) as *const f32,
+                                        p_len as i64,
+                                        cfg_r.num_q_heads as i32,
+                                        cfg_r.num_kv_heads as i32,
+                                        cfg_r.head_dim as i32,
+                                        cfg_r.head_dim as i32,
+                                        cfg_r.rms_norm_eps,
+                                        0,
+                                        s_ptr,
+                                    );
 
-                                let layer_bytes = 2 * kv_se * 2;
-                                let kc_ptr = kv_r.ptr_offset(local_bi * layer_bytes);
-                                let vc_ptr = kv_r.ptr_offset(local_bi * layer_bytes + kv_se * 2);
-                                dk_kv_cache_write_prefill_bf16(
-                                    k_ptr,
-                                    v_ptr,
-                                    qkv_dim as i64,
-                                    kc_ptr,
-                                    vc_ptr,
-                                    0,
-                                    p_len as i32,
-                                    kv_dim as i32,
-                                    s_ptr,
-                                );
+                                    let layer_bytes = 2 * kv_se * 2;
+                                    let kc_ptr = kv_r.ptr_offset(local_bi * layer_bytes);
+                                    let vc_ptr =
+                                        kv_r.ptr_offset(local_bi * layer_bytes + kv_se * 2);
+                                    dk_kv_cache_write_prefill_bf16(
+                                        k_ptr,
+                                        v_ptr,
+                                        qkv_dim as i64,
+                                        kc_ptr,
+                                        vc_ptr,
+                                        0,
+                                        p_len as i32,
+                                        kv_dim as i32,
+                                        s_ptr,
+                                    );
 
-                                flash_attn_bf16_checked(
-                                    q_ptr,
-                                    p_len * qkv_dim,
-                                    qkv_dim,
-                                    k_ptr,
-                                    p_len * qkv_dim,
-                                    qkv_dim,
-                                    v_ptr,
-                                    p_len * qkv_dim,
-                                    qkv_dim,
-                                    attn_ptr,
-                                    1,
-                                    p_len,
-                                    p_len,
-                                    cfg_r.num_q_heads,
-                                    cfg_r.num_kv_heads,
-                                    cfg_r.head_dim,
-                                    true,
-                                    s_ptr,
-                                )?;
+                                    flash_attn_bf16_checked(
+                                        q_ptr,
+                                        p_len * qkv_dim,
+                                        qkv_dim,
+                                        k_ptr,
+                                        p_len * qkv_dim,
+                                        qkv_dim,
+                                        v_ptr,
+                                        p_len * qkv_dim,
+                                        qkv_dim,
+                                        attn_ptr,
+                                        1,
+                                        p_len,
+                                        p_len,
+                                        cfg_r.num_q_heads,
+                                        cfg_r.num_kv_heads,
+                                        cfg_r.head_dim,
+                                        true,
+                                        s_ptr,
+                                    )?;
 
-                                exec_linear(
-                                    be,
-                                    &sp.o_proj,
-                                    blob_ptr,
-                                    attn_ptr,
-                                    p_len,
-                                    DType::BF16,
-                                    InputAct::None,
-                                    std::ptr::null(),
-                                    0.0,
-                                    EpilogueMode::AddResidual,
-                                    h_ptr,
-                                    std::ptr::null(),
-                                    std::ptr::null(),
-                                    h_ptr,
-                                    &sc,
-                                )?;
+                                    exec_linear(
+                                        be,
+                                        &sp.o_proj,
+                                        blob_ptr,
+                                        attn_ptr,
+                                        p_len,
+                                        DType::BF16,
+                                        InputAct::None,
+                                        std::ptr::null(),
+                                        0.0,
+                                        EpilogueMode::AddResidual,
+                                        h_ptr,
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        h_ptr,
+                                        &sc,
+                                    )?;
 
-                                exec_linear(
-                                    be,
-                                    &sp.gate_up,
-                                    blob_ptr,
-                                    h_ptr,
-                                    p_len,
-                                    DType::BF16,
-                                    InputAct::RmsNorm,
-                                    base_u8.add(sp.post_norm_off) as *const c_void,
-                                    cfg_r.rms_norm_eps,
-                                    EpilogueMode::None,
-                                    std::ptr::null_mut(),
-                                    std::ptr::null(),
-                                    std::ptr::null(),
-                                    gate_up_ptr,
-                                    &sc,
-                                )?;
+                                    exec_linear(
+                                        be,
+                                        &sp.gate_up,
+                                        blob_ptr,
+                                        h_ptr,
+                                        p_len,
+                                        DType::BF16,
+                                        InputAct::RmsNorm,
+                                        base_u8.add(sp.post_norm_off) as *const c_void,
+                                        cfg_r.rms_norm_eps,
+                                        EpilogueMode::None,
+                                        std::ptr::null_mut(),
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        gate_up_ptr,
+                                        &sc,
+                                    )?;
 
-                                exec_linear(
-                                    be,
-                                    &sp.down_proj,
-                                    blob_ptr,
-                                    gate_up_ptr,
-                                    p_len,
-                                    DType::BF16,
-                                    InputAct::SwiGlu,
-                                    std::ptr::null(),
-                                    0.0,
-                                    EpilogueMode::AddResidual,
-                                    h_ptr,
-                                    std::ptr::null(),
-                                    std::ptr::null(),
-                                    h_ptr,
-                                    &sc,
-                                )
-                            })?;
+                                    exec_linear(
+                                        be,
+                                        &sp.down_proj,
+                                        blob_ptr,
+                                        gate_up_ptr,
+                                        p_len,
+                                        DType::BF16,
+                                        InputAct::SwiGlu,
+                                        std::ptr::null(),
+                                        0.0,
+                                        EpilogueMode::AddResidual,
+                                        h_ptr,
+                                        std::ptr::null(),
+                                        std::ptr::null(),
+                                        h_ptr,
+                                        &sc,
+                                    )
+                                })?;
                         }
 
                         if r + 1 < n_stages {
@@ -3657,7 +4001,10 @@ impl Qwen3MultiGpuEngine {
                             } else {
                                 let ev = stages[0].embed_gpu.as_ref().unwrap();
                                 let eo = stages[0].embed_spec.as_ref().unwrap().final_norm_off;
-                                (ev.as_ptr(), (ev.as_ptr() as *const u8).add(eo) as *const c_void)
+                                (
+                                    ev.as_ptr(),
+                                    (ev.as_ptr() as *const u8).add(eo) as *const c_void,
+                                )
                             };
                             let last_h = (last.ws.ptr_offset(last.wsl.off_h) as *const u8)
                                 .add((p_len - 1) * last.cfg.hidden_size * 2)
@@ -3733,7 +4080,8 @@ impl Qwen3MultiGpuEngine {
                                 stages[n_stages - 1].stage_done_ev.wait_on(s0)?;
                             }
                             unsafe {
-                                let emb_base = st0.embed_gpu.as_ref().unwrap().as_ptr() as *const u8;
+                                let emb_base =
+                                    st0.embed_gpu.as_ref().unwrap().as_ptr() as *const u8;
                                 let esp = st0.embed_spec.as_ref().unwrap();
                                 esp.launch_gather(
                                     emb_base,
@@ -3847,7 +4195,10 @@ impl Qwen3MultiGpuEngine {
                             } else {
                                 let ev = stages[0].embed_gpu.as_ref().unwrap();
                                 let eo = stages[0].embed_spec.as_ref().unwrap().final_norm_off;
-                                (ev.as_ptr(), (ev.as_ptr() as *const u8).add(eo) as *const c_void)
+                                (
+                                    ev.as_ptr(),
+                                    (ev.as_ptr() as *const u8).add(eo) as *const c_void,
+                                )
                             };
                             exec_linear_gemv_m1(
                                 &last.backend,
@@ -3946,7 +4297,10 @@ impl Qwen3MultiGpuEngine {
             };
 
         if sampling.truncate_at_eos && !sampling.stop_tokens.is_empty() {
-            if let Some(pos) = gen_ids.iter().position(|t| sampling.stop_tokens.contains(t)) {
+            if let Some(pos) = gen_ids
+                .iter()
+                .position(|t| sampling.stop_tokens.contains(t))
+            {
                 gen_ids.truncate(pos + 1);
             }
         }

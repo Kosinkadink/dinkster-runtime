@@ -154,6 +154,26 @@ pub struct HalDriverVtable {
     ) -> i32,
     pub vmm_free:
         unsafe fn(ctx: *mut RawCudaCtx, ptr: *mut c_void, mapped_bytes: usize, handle: u64) -> i32,
+    /// Reserves a device address range that pages are mapped into; holds no physical memory.
+    pub vmm_range_reserve:
+        unsafe fn(ctx: *mut RawCudaCtx, bytes: usize, out_ptr: *mut *mut c_void) -> i32,
+    pub vmm_range_free: unsafe fn(ctx: *mut RawCudaCtx, ptr: *mut c_void, bytes: usize) -> i32,
+    /// Maps one page at `ptr`. `*inout_handle == 0` creates the physical page and returns its
+    /// handle; a nonzero handle is one that was unmapped without release.
+    pub vmm_page_map: unsafe fn(
+        ctx: *mut RawCudaCtx,
+        ptr: *mut c_void,
+        bytes: usize,
+        inout_handle: *mut u64,
+    ) -> i32,
+    /// Unmaps the page at `ptr`; `release != 0` also returns its physical memory.
+    pub vmm_page_unmap: unsafe fn(
+        ctx: *mut RawCudaCtx,
+        ptr: *mut c_void,
+        bytes: usize,
+        handle: u64,
+        release: i32,
+    ) -> i32,
     pub host_alloc_pinned: unsafe fn(bytes: usize, out_ptr: *mut *mut c_void) -> i32,
     pub host_free_pinned: unsafe fn(ptr: *mut c_void),
     pub host_free_pinned_sized: unsafe fn(ptr: *mut c_void, bytes: usize),
@@ -316,6 +336,10 @@ pub static CPU_STUB_HAL_VTABLE: HalDriverVtable = HalDriverVtable {
     lt_workspace: cpu_stubs::dk_cuda_lt_workspace,
     vmm_alloc: cpu_stubs::dk_vmm_alloc,
     vmm_free: cpu_stubs::dk_vmm_free,
+    vmm_range_reserve: cpu_stubs::dk_vmm_range_reserve,
+    vmm_range_free: cpu_stubs::dk_vmm_range_free,
+    vmm_page_map: cpu_stubs::dk_vmm_page_map,
+    vmm_page_unmap: cpu_stubs::dk_vmm_page_unmap,
     host_alloc_pinned: cpu_stubs::dk_host_alloc_pinned,
     host_free_pinned: cpu_stubs::dk_host_free_pinned,
     host_free_pinned_sized: cpu_stubs::dk_host_free_pinned_sized,
@@ -454,6 +478,10 @@ mod cuda_ffi {
             mapped_bytes: usize,
             handle: u64,
         ) -> i32;
+        fn dk_vmm_range_reserve(ctx: *mut RawCudaCtx, bytes: usize, out_ptr: *mut *mut c_void) -> i32;
+        fn dk_vmm_range_free(ctx: *mut RawCudaCtx, ptr: *mut c_void, bytes: usize) -> i32;
+        fn dk_vmm_page_map(ctx: *mut RawCudaCtx, ptr: *mut c_void, bytes: usize, inout_handle: *mut u64) -> i32;
+        fn dk_vmm_page_unmap(ctx: *mut RawCudaCtx, ptr: *mut c_void, bytes: usize, handle: u64, release: i32) -> i32;
         fn dk_host_alloc_pinned(bytes: usize, out_ptr: *mut *mut c_void) -> i32;
         fn dk_host_free_pinned(ptr: *mut c_void);
         fn dk_host_free_pinned_sized(ptr: *mut c_void, bytes: usize);
@@ -609,6 +637,10 @@ mod cuda_ffi {
     unsafe fn w_lt_workspace(ctx: *mut RawCudaCtx, ob: *mut usize) -> *mut c_void { dk_cuda_lt_workspace(ctx, ob) }
     unsafe fn w_vmm_alloc(ctx: *mut RawCudaCtx, req: usize, p: *mut *mut c_void, m: *mut usize, h: *mut u64) -> i32 { dk_vmm_alloc(ctx, req, p, m, h) }
     unsafe fn w_vmm_free(ctx: *mut RawCudaCtx, p: *mut c_void, m: usize, h: u64) -> i32 { dk_vmm_free(ctx, p, m, h) }
+    unsafe fn w_vmm_range_reserve(ctx: *mut RawCudaCtx, b: usize, p: *mut *mut c_void) -> i32 { dk_vmm_range_reserve(ctx, b, p) }
+    unsafe fn w_vmm_range_free(ctx: *mut RawCudaCtx, p: *mut c_void, b: usize) -> i32 { dk_vmm_range_free(ctx, p, b) }
+    unsafe fn w_vmm_page_map(ctx: *mut RawCudaCtx, p: *mut c_void, b: usize, h: *mut u64) -> i32 { dk_vmm_page_map(ctx, p, b, h) }
+    unsafe fn w_vmm_page_unmap(ctx: *mut RawCudaCtx, p: *mut c_void, b: usize, h: u64, r: i32) -> i32 { dk_vmm_page_unmap(ctx, p, b, h, r) }
     unsafe fn w_host_alloc(b: usize, p: *mut *mut c_void) -> i32 { dk_host_alloc_pinned(b, p) }
     unsafe fn w_host_free(p: *mut c_void) { dk_host_free_pinned(p) }
     unsafe fn w_host_free_sized(p: *mut c_void, b: usize) { dk_host_free_pinned_sized(p, b) }
@@ -703,6 +735,10 @@ mod cuda_ffi {
         lt_workspace: w_lt_workspace,
         vmm_alloc: w_vmm_alloc,
         vmm_free: w_vmm_free,
+        vmm_range_reserve: w_vmm_range_reserve,
+        vmm_range_free: w_vmm_range_free,
+        vmm_page_map: w_vmm_page_map,
+        vmm_page_unmap: w_vmm_page_unmap,
         host_alloc_pinned: w_host_alloc,
         host_free_pinned: w_host_free,
         host_free_pinned_sized: w_host_free_sized,
@@ -797,6 +833,10 @@ mod rocm_vtable {
         lt_workspace: hal::dk_cuda_lt_workspace,
         vmm_alloc: hal::dk_vmm_alloc,
         vmm_free: hal::dk_vmm_free,
+        vmm_range_reserve: cpu_stubs::dk_vmm_range_reserve,
+        vmm_range_free: cpu_stubs::dk_vmm_range_free,
+        vmm_page_map: cpu_stubs::dk_vmm_page_map,
+        vmm_page_unmap: cpu_stubs::dk_vmm_page_unmap,
         host_alloc_pinned: hal::dk_host_alloc_pinned,
         host_free_pinned: hal::dk_host_free_pinned,
         host_free_pinned_sized: hal::dk_host_free_pinned_sized,
@@ -909,6 +949,10 @@ mod xpu_vtable {
         lt_workspace: device::dk_cuda_lt_workspace,
         vmm_alloc: device::dk_vmm_alloc,
         vmm_free: device::dk_vmm_free,
+        vmm_range_reserve: cpu_stubs::dk_vmm_range_reserve,
+        vmm_range_free: cpu_stubs::dk_vmm_range_free,
+        vmm_page_map: cpu_stubs::dk_vmm_page_map,
+        vmm_page_unmap: cpu_stubs::dk_vmm_page_unmap,
         host_alloc_pinned: device::dk_host_alloc_pinned,
         host_free_pinned: device::dk_host_free_pinned,
         host_free_pinned_sized: device::dk_host_free_pinned_sized,
@@ -1311,6 +1355,10 @@ mod metal_ffi {
         lt_workspace: m_lt_workspace,
         vmm_alloc: m_vmm_alloc,
         vmm_free: m_vmm_free,
+        vmm_range_reserve: cpu_stubs::dk_vmm_range_reserve,
+        vmm_range_free: cpu_stubs::dk_vmm_range_free,
+        vmm_page_map: cpu_stubs::dk_vmm_page_map,
+        vmm_page_unmap: cpu_stubs::dk_vmm_page_unmap,
         host_alloc_pinned: m_host_alloc,
         host_free_pinned: m_host_free,
         host_free_pinned_sized: m_host_free_sized,
@@ -1900,6 +1948,10 @@ mod vulkan_vtable {
         lt_workspace: vk_lt_workspace,
         vmm_alloc: vk_vmm_alloc,
         vmm_free: vk_vmm_free,
+        vmm_range_reserve: cpu_stubs::dk_vmm_range_reserve,
+        vmm_range_free: cpu_stubs::dk_vmm_range_free,
+        vmm_page_map: cpu_stubs::dk_vmm_page_map,
+        vmm_page_unmap: cpu_stubs::dk_vmm_page_unmap,
         host_alloc_pinned: vk_host_alloc_pinned,
         host_free_pinned: vk_host_free_pinned,
         host_free_pinned_sized: vk_host_free_pinned_sized,

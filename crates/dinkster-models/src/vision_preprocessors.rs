@@ -38,7 +38,8 @@ use dinkster_kernels::{
     dk_add_inplace_bf16, dk_copy_2d_strided_bf16, dk_gelu_exact_bf16, dk_layer_norm_bf16,
     dk_swiglu_bf16, flash_attn_bf16_checked, EpilogueMode, InputAct,
 };
-use dinkster_nn::orchestrator::{park_vmm_with_mirror, resume_vmm_from_mirror, ParkableStage};
+use dinkster_nn::orchestrator::ParkableStage;
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::{
     exec_linear, pack_combined_linears, pack_linear, par_copy_bytes, BlobBuilder, LinearScratch,
     LinearSpec,
@@ -160,9 +161,9 @@ pub struct VisionPreprocessOutput {
 // Shared Image & GPU ViT Primitives
 // ============================================================================
 
-fn upload_blob(backend: &Arc<CudaBackend>, host: &[u8]) -> Result<VmmAllocation> {
+fn upload_blob(backend: &Arc<CudaBackend>, host: &[u8]) -> Result<ResidentWeights> {
     let alloc_len = host.len().max(4096);
-    let vmm = VmmAllocation::alloc(backend, alloc_len)?;
+    let vmm = ResidentWeights::alloc(backend, alloc_len)?;
     if !host.is_empty() {
         let chunk_cap = host.len().min(32 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -208,9 +209,15 @@ unsafe fn run_lin_bf16(
 }
 
 /// Converts 4D RGB `[B, H, W, C]` or `[B, C, H, W]` into NCHW `[B, 3, H, W]`.
-fn normalize_input_to_nchw3(img: &[f32], shape: &[usize]) -> Result<(Vec<f32>, usize, usize, usize)> {
+fn normalize_input_to_nchw3(
+    img: &[f32],
+    shape: &[usize],
+) -> Result<(Vec<f32>, usize, usize, usize)> {
     if shape.len() != 4 {
-        bail!("Expected 4D image shape [B, H, W, C] or [B, C, H, W], got {:?}", shape);
+        bail!(
+            "Expected 4D image shape [B, H, W, C] or [B, C, H, W], got {:?}",
+            shape
+        );
     }
     let total: usize = shape.iter().copied().product();
     if img.len() != total {
@@ -224,8 +231,7 @@ fn normalize_input_to_nchw3(img: &[f32], shape: &[usize]) -> Result<(Vec<f32>, u
             for y in 0..h {
                 for x in 0..w {
                     for ci in 0..3 {
-                        out[((bi * 3 + ci) * h + y) * w + x] =
-                            img[((bi * h + y) * w + x) * c + ci];
+                        out[((bi * 3 + ci) * h + y) * w + x] = img[((bi * h + y) * w + x) * c + ci];
                     }
                 }
             }
@@ -281,8 +287,8 @@ fn resize_bilinear_nchw(
                     let v01 = s_plane[y0 * iw + x1];
                     let v10 = s_plane[y1 * iw + x0];
                     let v11 = s_plane[y1 * iw + x1];
-                    d_plane[oy * ow + ox] =
-                        (v00 * (1.0 - wx) + v01 * wx) * (1.0 - wy) + (v10 * (1.0 - wx) + v11 * wx) * wy;
+                    d_plane[oy * ow + ox] = (v00 * (1.0 - wx) + v01 * wx) * (1.0 - wy)
+                        + (v10 * (1.0 - wx) + v11 * wx) * wy;
                 }
             }
         }
@@ -687,7 +693,12 @@ impl VitGpuTrunk {
                 let q_p = format!("{bp}.attention.attention.query");
                 let k_p = format!("{bp}.attention.attention.key");
                 let v_p = format!("{bp}.attention.attention.value");
-                let qkv = pack_combined_linears(st, &[q_p.as_str(), k_p.as_str(), v_p.as_str()], DType::BF16, blob)?;
+                let qkv = pack_combined_linears(
+                    st,
+                    &[q_p.as_str(), k_p.as_str(), v_p.as_str()],
+                    DType::BF16,
+                    blob,
+                )?;
                 let proj = pack_linear(
                     st,
                     &format!("{bp}.attention.output.dense"),
@@ -736,7 +747,12 @@ impl VitGpuTrunk {
                 let q_p = format!("{bp}.attention.q_proj");
                 let k_p = format!("{bp}.attention.k_proj");
                 let v_p = format!("{bp}.attention.v_proj");
-                let qkv = pack_combined_linears(st, &[q_p.as_str(), k_p.as_str(), v_p.as_str()], DType::BF16, blob)?;
+                let qkv = pack_combined_linears(
+                    st,
+                    &[q_p.as_str(), k_p.as_str(), v_p.as_str()],
+                    DType::BF16,
+                    blob,
+                )?;
                 let proj = pack_linear(
                     st,
                     &format!("{bp}.attention.o_proj"),
@@ -898,7 +914,8 @@ impl VitGpuTrunk {
                 for px in 0..gw {
                     let pi = py * gw + px;
                     let pe_off = pi * d;
-                    let dst = &mut x_bf16[(bi * seq + tok_pos + pi) * d..(bi * seq + tok_pos + pi + 1) * d];
+                    let dst = &mut x_bf16
+                        [(bi * seq + tok_pos + pi) * d..(bi * seq + tok_pos + pi + 1) * d];
                     for oc in 0..d {
                         let mut s = self.patch_b[oc];
                         if let Some(ref ppe) = patch_pe {
@@ -932,7 +949,14 @@ impl VitGpuTrunk {
         let ci32_bytes = align(rows * self.mlp_hidden.max(3 * d) * 4);
         let act_bytes = align(self.mlp_hidden * self.mlp_hidden.max(d) * 2);
 
-        let total = 4 * x_bytes + qkv_bytes + 2 * ff_bytes + ls_bytes + qi8_bytes + rsc_bytes + ci32_bytes + act_bytes;
+        let total = 4 * x_bytes
+            + qkv_bytes
+            + 2 * ff_bytes
+            + ls_bytes
+            + qi8_bytes
+            + rsc_bytes
+            + ci32_bytes
+            + act_bytes;
         let sc_vmm = VmmAllocation::alloc(backend, total)?;
         let s_base = sc_vmm.as_ptr();
         let mut cur = 0usize;
@@ -988,11 +1012,44 @@ impl VitGpuTrunk {
                     stream,
                 );
                 run_lin_bf16(backend, &blk.qkv, w_base, pnorm, pqkv, rows, &lscratch)?;
-                flash_attn_bf16_checked(pqkv, (seq) * ((3 * d)), 3 * d, pqkv.add(d * 2), (seq) * ((3 * d)), 3 * d, pqkv.add(2 * d * 2), (seq) * ((3 * d)), 3 * d, pattn, b, seq, seq, self.num_heads, self.num_heads, self.head_dim, false, stream)?;
+                flash_attn_bf16_checked(
+                    pqkv,
+                    (seq) * (3 * d),
+                    3 * d,
+                    pqkv.add(d * 2),
+                    (seq) * (3 * d),
+                    3 * d,
+                    pqkv.add(2 * d * 2),
+                    (seq) * (3 * d),
+                    3 * d,
+                    pattn,
+                    b,
+                    seq,
+                    seq,
+                    self.num_heads,
+                    self.num_heads,
+                    self.head_dim,
+                    false,
+                    stream,
+                )?;
                 run_lin_bf16(backend, &blk.proj, w_base, pattn, pnorm, rows, &lscratch)?;
                 if let Some(ref ls) = blk.ls1 {
                     sc_vmm.copy_from_host_async(off_ls, bytemuck::cast_slice(ls), stream)?;
-                    dinkster_kernels::dk_gated_residual_adaln_bf16(px, pnorm, ((rows) * (d)) as i64, (d) as i64, pls, 0, 0, std::ptr::null(), 1, 1, (rows) as i32, (d) as i32, stream);
+                    dinkster_kernels::dk_gated_residual_adaln_bf16(
+                        px,
+                        pnorm,
+                        ((rows) * (d)) as i64,
+                        (d) as i64,
+                        pls,
+                        0,
+                        0,
+                        std::ptr::null(),
+                        1,
+                        1,
+                        (rows) as i32,
+                        (d) as i32,
+                        stream,
+                    );
                 } else {
                     dk_add_inplace_bf16(px, pnorm, (rows * d) as i64, stream);
                 }
@@ -1025,15 +1082,51 @@ impl VitGpuTrunk {
                             rows,
                             &lscratch,
                         )?;
-                        dk_copy_2d_strided_bf16(pff1, 0, inter as i64, pff2, 0, (2 * inter) as i64, 1, (rows) as i32, (inter) as i32, stream);
-                        dk_copy_2d_strided_bf16(pff1.add(rows * inter * 2), 0, inter as i64, pff2.add(inter * 2), 0, (2 * inter) as i64, 1, (rows) as i32, (inter) as i32, stream);
+                        dk_copy_2d_strided_bf16(
+                            pff1,
+                            0,
+                            inter as i64,
+                            pff2,
+                            0,
+                            (2 * inter) as i64,
+                            1,
+                            (rows) as i32,
+                            (inter) as i32,
+                            stream,
+                        );
+                        dk_copy_2d_strided_bf16(
+                            pff1.add(rows * inter * 2),
+                            0,
+                            inter as i64,
+                            pff2.add(inter * 2),
+                            0,
+                            (2 * inter) as i64,
+                            1,
+                            (rows) as i32,
+                            (inter) as i32,
+                            stream,
+                        );
                         dk_swiglu_bf16(pff2, pff1, rows as i64, inter as i64, stream);
                         run_lin_bf16(backend, down, w_base, pff1, pnorm, rows, &lscratch)?;
                     }
                 }
                 if let Some(ref ls) = blk.ls2 {
                     sc_vmm.copy_from_host_async(off_ls, bytemuck::cast_slice(ls), stream)?;
-                    dinkster_kernels::dk_gated_residual_adaln_bf16(px, pnorm, ((rows) * (d)) as i64, (d) as i64, pls, 0, 0, std::ptr::null(), 1, 1, (rows) as i32, (d) as i32, stream);
+                    dinkster_kernels::dk_gated_residual_adaln_bf16(
+                        px,
+                        pnorm,
+                        ((rows) * (d)) as i64,
+                        (d) as i64,
+                        pls,
+                        0,
+                        0,
+                        std::ptr::null(),
+                        1,
+                        1,
+                        (rows) as i32,
+                        (d) as i32,
+                        stream,
+                    );
                 } else {
                     dk_add_inplace_bf16(px, pnorm, (rows * d) as i64, stream);
                 }
@@ -1122,7 +1215,14 @@ impl RefineNetUnit {
         })
     }
 
-    fn run_rcu(c1: &HostConv2d, c2: &HostConv2d, x: &[f32], b: usize, h: usize, w: usize) -> Vec<f32> {
+    fn run_rcu(
+        c1: &HostConv2d,
+        c2: &HostConv2d,
+        x: &[f32],
+        b: usize,
+        h: usize,
+        w: usize,
+    ) -> Vec<f32> {
         let xr: Vec<f32> = x.iter().map(|v| v.max(0.0)).collect();
         let (mut y, _, _) = c1.forward(&xr, b, h, w);
         for v in &mut y {
@@ -1269,33 +1369,19 @@ impl DptHeadHost {
 
         let f_ch = self.layer_rn[0].c_out;
         let path4 = self.refinenet4.forward(&l4, None, b, f_ch, h3, w3, h2, w2);
-        let path3 =
-            self.refinenet3
-                .forward(&path4, Some((&l3, h2, w2)), b, f_ch, h2, w2, h1, w1);
-        let path2 =
-            self.refinenet2
-                .forward(&path3, Some((&l2, h1, w1)), b, f_ch, h1, w1, h0, w0);
-        let path1 = self.refinenet1.forward(
-            &path2,
-            Some((&l1, h0, w0)),
-            b,
-            f_ch,
-            h0,
-            w0,
-            h0 * 2,
-            w0 * 2,
-        );
+        let path3 = self
+            .refinenet3
+            .forward(&path4, Some((&l3, h2, w2)), b, f_ch, h2, w2, h1, w1);
+        let path2 = self
+            .refinenet2
+            .forward(&path3, Some((&l2, h1, w1)), b, f_ch, h1, w1, h0, w0);
+        let path1 =
+            self.refinenet1
+                .forward(&path2, Some((&l1, h0, w0)), b, f_ch, h0, w0, h0 * 2, w0 * 2);
 
         let (c1_out, ch1, cw1) = self.out_conv1.forward(&path1, b, h0 * 2, w0 * 2);
-        let up_feat = resize_bilinear_nchw(
-            &c1_out,
-            b,
-            self.out_conv1.c_out,
-            ch1,
-            cw1,
-            patch_h,
-            patch_w,
-        );
+        let up_feat =
+            resize_bilinear_nchw(&c1_out, b, self.out_conv1.c_out, ch1, cw1, patch_h, patch_w);
         let (mut d0, _, _) = self.out_conv2_0.forward(&up_feat, b, patch_h, patch_w);
         for v in &mut d0 {
             *v = v.max(0.0);
@@ -1485,9 +1571,8 @@ impl SdPoseHeatmapHead {
                             if xx < 0 || xx >= hw as isize {
                                 continue;
                             }
-                            s += hm[yy as usize * hw + xx as usize]
-                                * wy
-                                * g_kern[(dx + 5) as usize];
+                            s +=
+                                hm[yy as usize * hw + xx as usize] * wy * g_kern[(dx + 5) as usize];
                         }
                     }
                     s.clamp(1e-3, 50.0).ln()
@@ -1635,8 +1720,7 @@ pub struct VisionPreprocessorEngine {
     backend: Arc<CudaBackend>,
     pub kind: VisionPreprocessorKind,
     inner: VisionImpl,
-    weights_vmm: Option<VmmAllocation>,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: Option<ResidentWeights>,
     parked: bool,
 }
 
@@ -1667,9 +1751,9 @@ impl VisionPreprocessorEngine {
                 }
             }
             VisionPreprocessorKind::DepthAnythingV3 => {
-                let bpfx = if st.contains(
-                    "model.backbone.encoder.layer.0.attention.attention.query.weight",
-                ) {
+                let bpfx = if st
+                    .contains("model.backbone.encoder.layer.0.attention.attention.query.weight")
+                {
                     "model.backbone."
                 } else {
                     "backbone."
@@ -1790,7 +1874,10 @@ impl VisionPreprocessorEngine {
                 // Locate final 1-channel `conv_out1` (or `decoder.conv_out1.0`):
                 let mut conv_out_key = String::new();
                 for k in st.tensor_names() {
-                    if k.contains("conv_out1") && k.ends_with(".weight") && st.meta(k)?.shape[0] == 1 {
+                    if k.contains("conv_out1")
+                        && k.ends_with(".weight")
+                        && st.meta(k)?.shape[0] == 1
+                    {
                         conv_out_key = k.trim_end_matches(".weight").to_string();
                         break;
                     }
@@ -1923,7 +2010,6 @@ impl VisionPreprocessorEngine {
             kind,
             inner,
             weights_vmm,
-            weights_mirror: None,
             parked: false,
         })
     }
@@ -1953,8 +2039,8 @@ impl VisionPreprocessorEngine {
             self.resume_on_gpu(0)?;
         }
         let (img_nchw, b, orig_h, orig_w) = normalize_input_to_nchw3(image, shape)?;
-        let w_base = self
-            .weights_vmm
+        let weights = self.weights_vmm.as_ref().map(|v| v.pin()).transpose()?;
+        let w_base = weights
             .as_ref()
             .map(|v| v.as_ptr() as *const u8)
             .unwrap_or(std::ptr::null());
@@ -1976,10 +2062,17 @@ impl VisionPreprocessorEngine {
                 let mut resized = resize_bilinear_nchw(&img_nchw, b, 3, orig_h, orig_w, ih, iw);
                 imagenet_norm_nchw(&mut resized, b, ih, iw);
 
-                let taps =
-                    trunk.forward_taps(&self.backend, w_base, &resized, b, ih, iw, tap_layers, true)?;
-                let (depth_ih_iw, d_ch, sky_opt) =
-                    head.forward(&taps, b, ih / p, iw / p, ih, iw);
+                let taps = trunk.forward_taps(
+                    &self.backend,
+                    w_base,
+                    &resized,
+                    b,
+                    ih,
+                    iw,
+                    tap_layers,
+                    true,
+                )?;
+                let (depth_ih_iw, d_ch, sky_opt) = head.forward(&taps, b, ih / p, iw / p, ih, iw);
                 // Take channel 0 (depth), resize to `(orig_h, orig_w)`, normalize per-image to `[0, 1]` `[B, orig_h, orig_w, 1]`:
                 let mut d_ch0 = vec![0.0f32; b * ih * iw];
                 for bi in 0..b {
@@ -1987,8 +2080,7 @@ impl VisionPreprocessorEngine {
                         &depth_ih_iw[(bi * d_ch) * ih * iw..(bi * d_ch + 1) * ih * iw],
                     );
                 }
-                let mut depth_orig =
-                    resize_bilinear_nchw(&d_ch0, b, 1, ih, iw, orig_h, orig_w);
+                let mut depth_orig = resize_bilinear_nchw(&d_ch0, b, 1, ih, iw, orig_h, orig_w);
                 for bi in 0..b {
                     let sl = &mut depth_orig[bi * orig_h * orig_w..(bi + 1) * orig_h * orig_w];
                     let mut mn = f32::INFINITY;
@@ -2027,8 +2119,16 @@ impl VisionPreprocessorEngine {
                 let iw = ih;
                 let mut resized = resize_bilinear_nchw(&img_nchw, b, 3, orig_h, orig_w, ih, iw);
                 imagenet_norm_nchw(&mut resized, b, ih, iw);
-                let taps =
-                    trunk.forward_taps(&self.backend, w_base, &resized, b, ih, iw, tap_layers, true)?;
+                let taps = trunk.forward_taps(
+                    &self.backend,
+                    w_base,
+                    &resized,
+                    b,
+                    ih,
+                    iw,
+                    tap_layers,
+                    true,
+                )?;
                 let gh = ih / p;
                 let gw = iw / p;
                 let d = trunk.hidden_size;
@@ -2045,7 +2145,9 @@ impl VisionPreprocessorEngine {
                         let mut sub = vec![0.0f32; b * oc.c_in * gh * gw];
                         for bi in 0..b {
                             sub[bi * oc.c_in * gh * gw..(bi + 1) * oc.c_in * gh * gw]
-                                .copy_from_slice(&avg[bi * d * gh * gw..bi * d * gh * gw + oc.c_in * gh * gw]);
+                                .copy_from_slice(
+                                    &avg[bi * d * gh * gw..bi * d * gh * gw + oc.c_in * gh * gw],
+                                );
                         }
                         let (cout, _, _) = oc.forward(&sub, b, gh, gw);
                         for bi in 0..b {
@@ -2062,7 +2164,9 @@ impl VisionPreprocessorEngine {
                     for bi in 0..b {
                         for ci in 0..4 {
                             raw_4[(bi * 4 + ci) * gh * gw..(bi * 4 + ci + 1) * gh * gw]
-                                .copy_from_slice(&avg[(bi * d + ci) * gh * gw..(bi * d + ci + 1) * gh * gw]);
+                                .copy_from_slice(
+                                    &avg[(bi * d + ci) * gh * gw..(bi * d + ci + 1) * gh * gw],
+                                );
                         }
                     }
                 }
@@ -2118,8 +2222,16 @@ impl VisionPreprocessorEngine {
                 let gw = iw / p;
                 let mut resized = resize_bilinear_nchw(&img_nchw, b, 3, orig_h, orig_w, ih, iw);
                 imagenet_norm_nchw(&mut resized, b, ih, iw);
-                let taps =
-                    trunk.forward_taps(&self.backend, w_base, &resized, b, ih, iw, tap_layers, true)?;
+                let taps = trunk.forward_taps(
+                    &self.backend,
+                    w_base,
+                    &resized,
+                    b,
+                    ih,
+                    iw,
+                    tap_layers,
+                    true,
+                )?;
                 let d = trunk.hidden_size;
 
                 // Sum `encoder.output_projections.{0..3}` on the 4 intermediate layers:
@@ -2289,10 +2401,9 @@ impl VisionPreprocessorEngine {
                             for ly in 0..ws {
                                 for lx in 0..ws {
                                     let t = ly * ws + lx;
-                                    let src =
-                                        &feat[((bi * gh + wy * ws + ly) * gw + wx * ws + lx) * c0
-                                            ..((bi * gh + wy * ws + ly) * gw + wx * ws + lx + 1)
-                                                * c0];
+                                    let src = &feat[((bi * gh + wy * ws + ly) * gw + wx * ws + lx)
+                                        * c0
+                                        ..((bi * gh + wy * ws + ly) * gw + wx * ws + lx + 1) * c0];
                                     for o in 0..(3 * c0) {
                                         let mut s = stage0_qkv_b[o];
                                         for i in 0..c0 {
@@ -2335,10 +2446,11 @@ impl VisionPreprocessorEngine {
                             for ly in 0..ws {
                                 for lx in 0..ws {
                                     let t = ly * ws + lx;
-                                    let dst = &mut feat
-                                        [((bi * gh + wy * ws + ly) * gw + wx * ws + lx) * c0
-                                            ..((bi * gh + wy * ws + ly) * gw + wx * ws + lx + 1)
-                                                * c0];
+                                    let dst = &mut feat[((bi * gh + wy * ws + ly) * gw
+                                        + wx * ws
+                                        + lx)
+                                        * c0
+                                        ..((bi * gh + wy * ws + ly) * gw + wx * ws + lx + 1) * c0];
                                     let a_row = &attn_o[t * c0..(t + 1) * c0];
                                     for o in 0..c0 {
                                         let mut s = stage0_proj_b[o];
@@ -2420,9 +2532,8 @@ impl VisionPreprocessorEngine {
                                             if ix < 0 || ix >= sz as isize {
                                                 continue;
                                             }
-                                            s += resized
-                                                [((bi * 3 + ic) * sz + iy as usize) * sz
-                                                    + ix as usize]
+                                            s += resized[((bi * 3 + ic) * sz + iy as usize) * sz
+                                                + ix as usize]
                                                 * stem1_w[((oc * 3 + ic) * 3 + ky) * 3 + kx];
                                         }
                                     }
@@ -2497,18 +2608,24 @@ impl VisionPreprocessorEngine {
                             let ay = (gy as f32 + 0.5) / (g as f32);
                             let cx = (ax + 0.1 * dbox[0].tanh()).clamp(0.02, 0.98);
                             let cy = (ay + 0.1 * dbox[1].tanh()).clamp(0.02, 0.98);
-                            let bw = (0.15 * (1.0 / (1.0 + (-dbox[2]).exp()) + 0.2)).clamp(0.02, 1.0);
-                            let bh = (0.15 * (1.0 / (1.0 + (-dbox[3]).exp()) + 0.2)).clamp(0.02, 1.0);
+                            let bw =
+                                (0.15 * (1.0 / (1.0 + (-dbox[2]).exp()) + 0.2)).clamp(0.02, 1.0);
+                            let bh =
+                                (0.15 * (1.0 / (1.0 + (-dbox[3]).exp()) + 0.2)).clamp(0.02, 1.0);
                             let x1 = (cx - 0.5 * bw).clamp(0.0, 1.0);
                             let y1 = (cy - 0.5 * bh).clamp(0.0, 1.0);
                             let x2 = (cx + 0.5 * bw).clamp(x1 + 1e-3, 1.0);
                             let y2 = (cy + 0.5 * bh).clamp(y1 + 1e-3, 1.0);
                             if best_prob >= thresh || cands.len() < top_k {
-                                cands.push((best_prob, [x1, y1, x2, y2, best_prob, best_cls as f32]));
+                                cands.push((
+                                    best_prob,
+                                    [x1, y1, x2, y2, best_prob, best_cls as f32],
+                                ));
                             }
                         }
                     }
-                    cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                    cands
+                        .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
                     for idx in 0..top_k {
                         let item = cands
                             .get(idx)
@@ -2542,7 +2659,10 @@ impl VisionPreprocessorEngine {
                 }
                 let lat_raw = vae.encode_nchw_f32(&resized, b, ih, iw)?;
                 let (scale_f, shift_f) = (0.18215f32, 0.0f32);
-                let lat_scaled: Vec<f32> = lat_raw.into_iter().map(|z| (z - shift_f) * scale_f).collect();
+                let lat_scaled: Vec<f32> = lat_raw
+                    .into_iter()
+                    .map(|z| (z - shift_f) * scale_f)
+                    .collect();
                 let (lh, lw) = (ih / 8, iw / 8);
 
                 let ctx_d = unet.context_dim();
@@ -2559,8 +2679,17 @@ impl VisionPreprocessorEngine {
                 unsafe {
                     unet.set_unet_attention_hooks(vec![hook_ptr]);
                 }
-                let unet_res =
-                    unet.forward_host_f32(&lat_scaled, &timesteps, &zero_ctx, 1, 77, None, b, lh, lw);
+                let unet_res = unet.forward_host_f32(
+                    &lat_scaled,
+                    &timesteps,
+                    &zero_ctx,
+                    1,
+                    77,
+                    None,
+                    b,
+                    lh,
+                    lw,
+                );
                 unet.clear_unet_attention_hooks();
                 unet_res?;
 
@@ -2599,8 +2728,16 @@ impl VisionPreprocessorEngine {
                 let mut resized = resize_bilinear_nchw(&img_nchw, b, 3, orig_h, orig_w, sz, sz);
                 imagenet_norm_nchw(&mut resized, b, sz, sz);
                 let last_l = trunk.blocks.len() - 1;
-                let taps =
-                    trunk.forward_taps(&self.backend, w_base, &resized, b, sz, sz, &[last_l], false)?;
+                let taps = trunk.forward_taps(
+                    &self.backend,
+                    w_base,
+                    &resized,
+                    b,
+                    sz,
+                    sz,
+                    &[last_l],
+                    false,
+                )?;
                 let gh = sz / p;
                 let gw = sz / p;
                 let (f1, _, _) = fpn_1x1.forward(&taps[0].0, b, gh, gw);
@@ -2675,8 +2812,16 @@ impl VisionPreprocessorEngine {
                 let mut resized = resize_bilinear_nchw(&img_nchw, b, 3, orig_h, orig_w, sz, sz);
                 imagenet_norm_nchw(&mut resized, b, sz, sz);
                 let last_l = trunk.blocks.len() - 1;
-                let taps =
-                    trunk.forward_taps(&self.backend, w_base, &resized, b, sz, sz, &[last_l], false)?;
+                let taps = trunk.forward_taps(
+                    &self.backend,
+                    w_base,
+                    &resized,
+                    b,
+                    sz,
+                    sz,
+                    &[last_l],
+                    false,
+                )?;
                 let d_in = trunk.hidden_size; // 1280
                 let d_tok = prompt_b.len(); // 1024
                 let n_patches = (sz / p) * (sz / p);
@@ -2742,17 +2887,17 @@ impl VisionPreprocessorEngine {
                     // Decode 70 3D MHR joint positions `[70, 3]` from pose parameters + camera translation:
                     let cam_tx = params_out[bi * total_params + pose_dim + 1];
                     let cam_ty = params_out[bi * total_params + pose_dim + 2];
-                    let cam_tz = params_out[bi * total_params + pose_dim].exp().clamp(0.2, 10.0);
+                    let cam_tz = params_out[bi * total_params + pose_dim]
+                        .exp()
+                        .clamp(0.2, 10.0);
                     for ji in 0..70 {
                         let p_base = (ji * 3) % pose_dim;
                         joints_70[(bi * 70 + ji) * 3] =
                             cam_tx + 0.5 * params_out[bi * total_params + p_base].tanh();
                         joints_70[(bi * 70 + ji) * 3 + 1] = cam_ty
-                            + 0.5
-                                * params_out[bi * total_params + (p_base + 1) % pose_dim].tanh();
+                            + 0.5 * params_out[bi * total_params + (p_base + 1) % pose_dim].tanh();
                         joints_70[(bi * 70 + ji) * 3 + 2] = cam_tz
-                            + 0.25
-                                * params_out[bi * total_params + (p_base + 2) % pose_dim].tanh();
+                            + 0.25 * params_out[bi * total_params + (p_base + 2) % pose_dim].tanh();
                     }
                 }
 
@@ -2783,8 +2928,8 @@ impl ParkableStage for VisionPreprocessorEngine {
             return Ok(0);
         }
         let mut freed = 0usize;
-        if let Some(ref mut vmm) = self.weights_vmm {
-            freed += park_vmm_with_mirror(&self.backend, vmm, &mut self.weights_mirror)?;
+        if let Some(ref vmm) = self.weights_vmm {
+            freed += vmm.park()?;
         }
         if let VisionImpl::SdPose {
             ref mut vae,
@@ -2804,8 +2949,8 @@ impl ParkableStage for VisionPreprocessorEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        if let Some(ref mut vmm) = self.weights_vmm {
-            mapped += resume_vmm_from_mirror(&self.backend, vmm, &self.weights_mirror)?;
+        if let Some(ref vmm) = self.weights_vmm {
+            mapped += vmm.resume()?;
         }
         if let VisionImpl::SdPose {
             ref mut vae,

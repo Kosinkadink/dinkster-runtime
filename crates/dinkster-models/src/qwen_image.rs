@@ -14,13 +14,12 @@ use dinkster_kernels::{
     dk_add_inplace_bf16, dk_copy_2d_strided_bf16, dk_flux_mlp_act_strided_bf16,
     dk_fp8_pvskip_attn_bf16, dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16,
     dk_gated_residual_adaln_bf16, dk_layernorm_adaln_bf16, dk_patchify_3d_to_bf16,
-    dk_rms_norm_bf16, dk_scaled_add_bf16, dk_silu_bf16, dk_unpatchify_3d_from_bf16,
-    EpilogueMode, InputAct,
+    dk_rms_norm_bf16, dk_scaled_add_bf16, dk_silu_bf16, dk_unpatchify_3d_from_bf16, EpilogueMode,
+    InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::{PinnedWeights, ResidentWeights};
 use dinkster_nn::window_plan::{
     Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
     WindowPlanLayer,
@@ -115,8 +114,20 @@ pub(crate) fn pack_qwen_image_block(
         pack_bf16_vec_weight(st, &format!("{bp}.attn.norm_added_q.weight"), builder)?;
     let norm_added_k_off =
         pack_bf16_vec_weight(st, &format!("{bp}.attn.norm_added_k.weight"), builder)?;
-    let img_out = pack_linear(st, &format!("{bp}.attn.to_out.0"), DType::BF16, None, builder)?;
-    let txt_add_out = pack_linear(st, &format!("{bp}.attn.to_add_out"), DType::BF16, None, builder)?;
+    let img_out = pack_linear(
+        st,
+        &format!("{bp}.attn.to_out.0"),
+        DType::BF16,
+        None,
+        builder,
+    )?;
+    let txt_add_out = pack_linear(
+        st,
+        &format!("{bp}.attn.to_add_out"),
+        DType::BF16,
+        None,
+        builder,
+    )?;
     let img_mlp_0 = pack_linear(
         st,
         &format!("{bp}.img_mlp.net.0.proj"),
@@ -124,7 +135,13 @@ pub(crate) fn pack_qwen_image_block(
         None,
         builder,
     )?;
-    let img_mlp_2 = pack_linear(st, &format!("{bp}.img_mlp.net.2"), DType::BF16, None, builder)?;
+    let img_mlp_2 = pack_linear(
+        st,
+        &format!("{bp}.img_mlp.net.2"),
+        DType::BF16,
+        None,
+        builder,
+    )?;
     let txt_mlp_0 = pack_linear(
         st,
         &format!("{bp}.txt_mlp.net.0.proj"),
@@ -132,7 +149,13 @@ pub(crate) fn pack_qwen_image_block(
         None,
         builder,
     )?;
-    let txt_mlp_2 = pack_linear(st, &format!("{bp}.txt_mlp.net.2"), DType::BF16, None, builder)?;
+    let txt_mlp_2 = pack_linear(
+        st,
+        &format!("{bp}.txt_mlp.net.2"),
+        DType::BF16,
+        None,
+        builder,
+    )?;
     let mlp_hidden_dim = img_mlp_2.in_features;
 
     Ok(QwenImageBlockSpec {
@@ -203,8 +226,7 @@ struct QwenImageBlockHookIds {
 
 pub struct QwenImageEngine {
     backend: Arc<CudaBackend>,
-    stem_head_vmm: VmmAllocation,
-    stem_head_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_head_vmm: ResidentWeights,
     parked: bool,
 
     in_channels: usize,
@@ -280,7 +302,10 @@ pub trait QwenBlockWiseControlHook: Send {
 impl QwenImageEngine {
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
         let st = SafetensorsFile::open(ckpt_path.as_ref()).with_context(|| {
-            format!("Failed to open Qwen-Image checkpoint {:?}", ckpt_path.as_ref())
+            format!(
+                "Failed to open Qwen-Image checkpoint {:?}",
+                ckpt_path.as_ref()
+            )
         })?;
         Self::from_archive(backend, &st)
     }
@@ -292,7 +317,13 @@ impl QwenImageEngine {
         let theta = 10000.0f64;
 
         let mut stem_builder = BlobBuilder::with_capacity(128 << 20);
-        let img_in = pack_linear(st, &format!("{pfx}img_in"), DType::BF16, None, &mut stem_builder)?;
+        let img_in = pack_linear(
+            st,
+            &format!("{pfx}img_in"),
+            DType::BF16,
+            None,
+            &mut stem_builder,
+        )?;
         let dim = img_in.out_features;
         let in_channels = img_in.in_features / (patch_size * patch_size);
 
@@ -306,7 +337,13 @@ impl QwenImageEngine {
 
         let txt_norm_off =
             pack_bf16_vec_weight(st, &format!("{pfx}txt_norm.weight"), &mut stem_builder)?;
-        let txt_in = pack_linear(st, &format!("{pfx}txt_in"), DType::BF16, None, &mut stem_builder)?;
+        let txt_in = pack_linear(
+            st,
+            &format!("{pfx}txt_in"),
+            DType::BF16,
+            None,
+            &mut stem_builder,
+        )?;
         let joint_attention_dim = txt_in.in_features;
 
         let time_linear_1 = pack_linear(
@@ -347,7 +384,7 @@ impl QwenImageEngine {
         let out_channels = proj_out.out_features / (patch_size * patch_size);
 
         let stem_vec = stem_builder.finish_vec();
-        let stem_head_vmm = VmmAllocation::alloc(backend, stem_vec.len())?;
+        let stem_head_vmm = ResidentWeights::alloc(backend, stem_vec.len())?;
         {
             let chunk_cap = stem_vec.len().min(32 << 20).max(4096);
             let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -355,7 +392,10 @@ impl QwenImageEngine {
             let mut off = 0usize;
             while off < stem_vec.len() {
                 let take = (stem_vec.len() - off).min(chunk_cap);
-                par_copy_bytes(&mut pinned.as_mut_slice()[..take], &stem_vec[off..off + take]);
+                par_copy_bytes(
+                    &mut pinned.as_mut_slice()[..take],
+                    &stem_vec[off..off + take],
+                );
                 stem_head_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
                 backend.sync_compute()?;
                 off += take;
@@ -363,7 +403,9 @@ impl QwenImageEngine {
         }
 
         let mut num_layers = 0usize;
-        while st.contains(&format!("{pfx}transformer_blocks.{num_layers}.attn.to_q.weight")) {
+        while st.contains(&format!(
+            "{pfx}transformer_blocks.{num_layers}.attn.to_q.weight"
+        )) {
             num_layers += 1;
         }
         if num_layers == 0 {
@@ -417,18 +459,21 @@ impl QwenImageEngine {
         }
 
         let mut hook_targets = Vec::with_capacity(8 + num_layers * 10);
-        let push_single =
-            |targets: &mut Vec<LayerTargetDesc>, site: String, pfx_s: String, sp: &LinearSpec| -> usize {
-                let idx = targets.len();
-                targets.push(LayerTargetDesc::single(
-                    site,
-                    pfx_s,
-                    sp.in_features,
-                    sp.out_features,
-                    false,
-                ));
-                idx
-            };
+        let push_single = |targets: &mut Vec<LayerTargetDesc>,
+                           site: String,
+                           pfx_s: String,
+                           sp: &LinearSpec|
+         -> usize {
+            let idx = targets.len();
+            targets.push(LayerTargetDesc::single(
+                site,
+                pfx_s,
+                sp.in_features,
+                sp.out_features,
+                false,
+            ));
+            idx
+        };
         let stem_hook_ids = QwenImageStemHookIds {
             img_in: push_single(&mut hook_targets, "img_in".into(), "img_in".into(), &img_in),
             txt_in: push_single(&mut hook_targets, "txt_in".into(), "txt_in".into(), &txt_in),
@@ -450,7 +495,12 @@ impl QwenImageEngine {
                 "norm_out.linear".into(),
                 &norm_out_linear,
             ),
-            proj_out: push_single(&mut hook_targets, "proj_out".into(), "proj_out".into(), &proj_out),
+            proj_out: push_single(
+                &mut hook_targets,
+                "proj_out".into(),
+                "proj_out".into(),
+                &proj_out,
+            ),
         };
         let mut block_hook_ids = Vec::with_capacity(num_layers);
         for (li, blk) in blocks.iter().enumerate() {
@@ -545,7 +595,6 @@ impl QwenImageEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_head_vmm,
-            stem_head_mirror: None,
             parked: false,
             in_channels,
             out_channels,
@@ -631,22 +680,22 @@ impl QwenImageEngine {
 
     pub(crate) fn stem_specs(
         &self,
-    ) -> (
-        *const c_void,
+    ) -> Result<(
+        PinnedWeights,
         &LinearSpec,
         usize,
         &LinearSpec,
         &LinearSpec,
         &LinearSpec,
-    ) {
-        (
-            self.stem_head_vmm.as_ptr(),
+    )> {
+        Ok((
+            self.stem_head_vmm.pin()?,
             &self.img_in,
             self.txt_norm_off,
             &self.txt_in,
             &self.time_linear_1,
             &self.time_linear_2,
-        )
+        ))
     }
 
     pub fn set_control_residual_slots(&mut self, slots: Vec<Option<(*const c_void, f32)>>) {
@@ -851,7 +900,11 @@ impl QwenImageEngine {
             self.pe_cap_bytes = needed_bytes;
         }
         let vmm = self.pe_vmm.as_ref().unwrap();
-        vmm.copy_from_host_async(0, bytemuck::cast_slice(&pe_f32), self.backend.compute_stream())?;
+        vmm.copy_from_host_async(
+            0,
+            bytemuck::cast_slice(&pe_f32),
+            self.backend.compute_stream(),
+        )?;
         self.pe_key = key;
         Ok(vmm.as_ptr() as *const f32)
     }
@@ -934,7 +987,8 @@ impl QwenImageEngine {
                         self.backend.sync_compute()?;
                     }
                     self.window_ws = None;
-                    self.window_ws = Some(GpuWindowMergeWorkspace::alloc(&self.backend, out_shape)?);
+                    self.window_ws =
+                        Some(GpuWindowMergeWorkspace::alloc(&self.backend, out_shape)?);
                 }
 
                 let t0 = timesteps_host[0];
@@ -988,10 +1042,12 @@ impl QwenImageEngine {
                         y_off,
                         x_off,
                     )?;
-                    self.window_ws
-                        .as_mut()
-                        .unwrap()
-                        .scatter_add_joint_window(jw, sub_out_ptr, 0, DType::BF16)?;
+                    self.window_ws.as_mut().unwrap().scatter_add_joint_window(
+                        jw,
+                        sub_out_ptr,
+                        0,
+                        DType::BF16,
+                    )?;
                 }
                 self.window_ws
                     .as_ref()
@@ -1037,6 +1093,8 @@ impl QwenImageEngine {
         y_patch_off: f32,
         x_patch_off: f32,
     ) -> Result<()> {
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_head_vmm.pin()?;
         let p = self.patch_size;
         let h_len = (h_orig + (p / 2)) / p;
         let w_len = (w_orig + (p / 2)) / p;
@@ -1132,7 +1190,7 @@ impl QwenImageEngine {
             .unwrap_or(4096);
 
         let s_base = self.ensure_scratch(cur)?;
-        let stem_base = self.stem_head_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
         let hook_mid_ptr = s_base.add(off_hook_mid) as *mut c_void;
 
@@ -1380,654 +1438,655 @@ impl QwenImageEngine {
             (std::ptr::null_mut(), std::ptr::null_mut())
         };
 
-        self.streamer.run_all(graph_sig, |block_idx, blk_gpu_ptr, be| {
-            let b_stream = be.compute_stream();
-            let blk_u8 = blk_gpu_ptr as *const u8;
-            let blk = &blocks_ref[block_idx];
-            let bh = &block_hooks_ref[block_idx];
+        self.streamer
+            .run_all(graph_sig, |block_idx, blk_gpu_ptr, be| {
+                let b_stream = be.compute_stream();
+                let blk_u8 = blk_gpu_ptr as *const u8;
+                let blk = &blocks_ref[block_idx];
+                let bh = &block_hooks_ref[block_idx];
 
-            // 4a. `img_mod(silu_temb)` & `txt_mod(silu_temb)` -> `[shift1, scale1, gate1, shift2, scale2, gate2]`
-            exec_linear(
-                be,
-                &blk.img_mod,
-                blk_gpu_ptr,
-                silu_temb_ptr,
-                b,
-                DType::BF16,
-                InputAct::None,
-                std::ptr::null(),
-                1e-6,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                mod_img_ptr as *mut c_void,
-                &lscratch,
-            )?;
-            if let Some(rt) = hook_rt_ref {
-                rt.exec_site_idx_bf16(
-                    bh.img_mod,
+                // 4a. `img_mod(silu_temb)` & `txt_mod(silu_temb)` -> `[shift1, scale1, gate1, shift2, scale2, gate2]`
+                exec_linear(
+                    be,
+                    &blk.img_mod,
+                    blk_gpu_ptr,
                     silu_temb_ptr,
+                    b,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    1e-6,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
                     mod_img_ptr as *mut c_void,
-                    hook_mid_ptr,
-                    b,
-                    1,
-                    std::ptr::null(),
-                    false,
+                    &lscratch,
                 )?;
-            }
-            exec_linear(
-                be,
-                &blk.txt_mod,
-                blk_gpu_ptr,
-                silu_temb_ptr,
-                b,
-                DType::BF16,
-                InputAct::None,
-                std::ptr::null(),
-                1e-6,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                mod_txt_ptr as *mut c_void,
-                &lscratch,
-            )?;
-            if let Some(rt) = hook_rt_ref {
-                rt.exec_site_idx_bf16(
-                    bh.txt_mod,
+                if let Some(rt) = hook_rt_ref {
+                    rt.exec_site_idx_bf16(
+                        bh.img_mod,
+                        silu_temb_ptr,
+                        mod_img_ptr as *mut c_void,
+                        hook_mid_ptr,
+                        b,
+                        1,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
+                exec_linear(
+                    be,
+                    &blk.txt_mod,
+                    blk_gpu_ptr,
                     silu_temb_ptr,
+                    b,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    1e-6,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
                     mod_txt_ptr as *mut c_void,
-                    hook_mid_ptr,
-                    b,
-                    1,
-                    std::ptr::null(),
-                    false,
+                    &lscratch,
                 )?;
-            }
+                if let Some(rt) = hook_rt_ref {
+                    rt.exec_site_idx_bf16(
+                        bh.txt_mod,
+                        silu_temb_ptr,
+                        mod_txt_ptr as *mut c_void,
+                        hook_mid_ptr,
+                        b,
+                        1,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
 
-            let mod6_b_stride = (6 * d) as i64;
-            let img_sh1 = mod_img_ptr as *const c_void;
-            let img_sc1 = mod_img_ptr.add(d * 2) as *const c_void;
-            let img_gt1 = mod_img_ptr.add(2 * d * 2) as *const c_void;
-            let img_sh2 = mod_img_ptr.add(3 * d * 2) as *const c_void;
-            let img_sc2 = mod_img_ptr.add(4 * d * 2) as *const c_void;
-            let img_gt2 = mod_img_ptr.add(5 * d * 2) as *const c_void;
+                let mod6_b_stride = (6 * d) as i64;
+                let img_sh1 = mod_img_ptr as *const c_void;
+                let img_sc1 = mod_img_ptr.add(d * 2) as *const c_void;
+                let img_gt1 = mod_img_ptr.add(2 * d * 2) as *const c_void;
+                let img_sh2 = mod_img_ptr.add(3 * d * 2) as *const c_void;
+                let img_sc2 = mod_img_ptr.add(4 * d * 2) as *const c_void;
+                let img_gt2 = mod_img_ptr.add(5 * d * 2) as *const c_void;
 
-            let txt_sh1 = mod_txt_ptr as *const c_void;
-            let txt_sc1 = mod_txt_ptr.add(d * 2) as *const c_void;
-            let txt_gt1 = mod_txt_ptr.add(2 * d * 2) as *const c_void;
-            let txt_sh2 = mod_txt_ptr.add(3 * d * 2) as *const c_void;
-            let txt_sc2 = mod_txt_ptr.add(4 * d * 2) as *const c_void;
-            let txt_gt2 = mod_txt_ptr.add(5 * d * 2) as *const c_void;
+                let txt_sh1 = mod_txt_ptr as *const c_void;
+                let txt_sc1 = mod_txt_ptr.add(d * 2) as *const c_void;
+                let txt_gt1 = mod_txt_ptr.add(2 * d * 2) as *const c_void;
+                let txt_sh2 = mod_txt_ptr.add(3 * d * 2) as *const c_void;
+                let txt_sc2 = mod_txt_ptr.add(4 * d * 2) as *const c_void;
+                let txt_gt2 = mod_txt_ptr.add(5 * d * 2) as *const c_void;
 
-            let qkv_s_stride = (3 * d) as i64;
-            let joint_b_stride = (s_tot * d) as i64;
-            let img_joint_byte_off = s_txt * d * 2;
+                let qkv_s_stride = (3 * d) as i64;
+                let joint_b_stride = (s_tot * d) as i64;
+                let img_joint_byte_off = s_txt * d * 2;
 
-            let txt_qkv_ptr = qkv_out_ptr;
-            let img_qkv_ptr = qkv_out_ptr.add(b * s_txt * 3 * d * 2);
+                let txt_qkv_ptr = qkv_out_ptr;
+                let img_qkv_ptr = qkv_out_ptr.add(b * s_txt * 3 * d * 2);
 
-            // 4b. Image QKV + Text QKV -> single 4-warp fused dual-stream QK-RMSNorm + 2x2 RoPE + V joint pack!
-            dk_layernorm_adaln_bf16(
-                img_buf,
-                std::ptr::null(),
-                std::ptr::null(),
-                img_sh1,
-                mod6_b_stride,
-                0,
-                img_sc1,
-                mod6_b_stride,
-                0,
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-                norm_buf_ptr,
-                b as i32,
-                s_img as i32,
-                d as i32,
-                QWEN_IMAGE_EPS,
-                b_stream,
-            );
-            exec_linear(
-                be,
-                &blk.img_qkv,
-                blk_gpu_ptr,
-                norm_buf_ptr,
-                b * s_img,
-                DType::BF16,
-                InputAct::None,
-                std::ptr::null(),
-                1e-6,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                img_qkv_ptr as *mut c_void,
-                &lscratch,
-            )?;
-            if let Some(rt) = hook_rt_ref {
-                rt.exec_site_idx_bf16(
-                    bh.img_qkv,
-                    norm_buf_ptr,
-                    img_qkv_ptr as *mut c_void,
-                    hook_mid_ptr,
-                    b,
-                    s_img,
+                // 4b. Image QKV + Text QKV -> single 4-warp fused dual-stream QK-RMSNorm + 2x2 RoPE + V joint pack!
+                dk_layernorm_adaln_bf16(
+                    img_buf,
                     std::ptr::null(),
-                    false,
-                )?;
-            }
-
-            // 4c. Text QKV -> fused dual-stream joint pack into `joint_{q,k,v}[:, 0..s_tot]`
-            dk_layernorm_adaln_bf16(
-                txt_buf,
-                std::ptr::null(),
-                std::ptr::null(),
-                txt_sh1,
-                mod6_b_stride,
-                0,
-                txt_sc1,
-                mod6_b_stride,
-                0,
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-                norm_buf_ptr,
-                b as i32,
-                s_txt as i32,
-                d as i32,
-                QWEN_IMAGE_EPS,
-                b_stream,
-            );
-            exec_linear(
-                be,
-                &blk.txt_qkv,
-                blk_gpu_ptr,
-                norm_buf_ptr,
-                b * s_txt,
-                DType::BF16,
-                InputAct::None,
-                std::ptr::null(),
-                1e-6,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                txt_qkv_ptr as *mut c_void,
-                &lscratch,
-            )?;
-            if let Some(rt) = hook_rt_ref {
-                rt.exec_site_idx_bf16(
-                    bh.txt_qkv,
-                    norm_buf_ptr,
-                    txt_qkv_ptr as *mut c_void,
-                    hook_mid_ptr,
-                    b,
-                    s_txt,
                     std::ptr::null(),
-                    false,
-                )?;
-            }
-            let img_qkv_b_stride = (s_img * 3 * d) as i64;
-            let txt_qkv_b_stride = (s_txt * 3 * d) as i64;
-            dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16(
-                txt_qkv_ptr as *const c_void,
-                txt_qkv_b_stride,
-                qkv_s_stride,
-                blk_u8.add(blk.norm_added_q_off) as *const c_void,
-                blk_u8.add(blk.norm_added_k_off) as *const c_void,
-                pe_txt_ptr,
-                img_qkv_ptr as *const c_void,
-                img_qkv_b_stride,
-                qkv_s_stride,
-                blk_u8.add(blk.norm_q_off) as *const c_void,
-                blk_u8.add(blk.norm_k_off) as *const c_void,
-                pe_img_ptr,
-                1,
-                rot_pairs as i32,
-                joint_q_ptr as *mut c_void,
-                joint_k_ptr as *mut c_void,
-                joint_v_ptr as *mut c_void,
-                joint_b_stride,
-                b as i32,
-                s_txt as i32,
-                s_img as i32,
-                num_heads as i32,
-                head_dim as i32,
-                QWEN_IMAGE_EPS,
-                b_stream,
-            );
-
-            // 4d. Joint CuTe FlashAttention-2 (or FP8 + PV-Skip) `[B, S_txt + S_img, H, head_dim]`
-            let mut ran_pv = false;
-            if let Some(eps) = pv_skip_eps {
-                ran_pv = dk_fp8_pvskip_attn_bf16(
-                    joint_q_ptr as *const c_void,
-                    (s_tot * d) as i64,
-                    d as i64,
-                    head_dim as i64,
-                    joint_k_ptr as *const c_void,
-                    (s_tot * d) as i64,
-                    d as i64,
-                    head_dim as i64,
-                    joint_v_ptr as *const c_void,
-                    (s_tot * d) as i64,
-                    d as i64,
-                    head_dim as i64,
-                    attn_cat_ptr as *mut c_void,
-                    (s_tot * d) as i64,
-                    d as i64,
-                    head_dim as i64,
-                    norm_buf_ptr,
-                    (b * s_tot + 128 * b) * d * 2 + b * s_tot * (d / 8) + b * d * 16 + 65536,
-                    b as i32,
-                    s_tot as i32,
-                    s_tot as i32,
-                    num_heads as i32,
-                    num_heads as i32,
-                    head_dim as i32,
+                    img_sh1,
+                    mod6_b_stride,
                     0,
-                    eps,
-                    pv_skip_cnt_ptr,
-                    pv_tot_cnt_ptr,
+                    img_sc1,
+                    mod6_b_stride,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    norm_buf_ptr,
+                    b as i32,
+                    s_img as i32,
+                    d as i32,
+                    QWEN_IMAGE_EPS,
                     b_stream,
                 );
-            }
-            if !ran_pv {
-                let _sink_hint = dinkster_kernels::AttentionSinkHintGuard::new(s_txt as u32);
-                dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware(
-                    joint_q_ptr as *const c_void,
-                    s_tot * d,
-                    d,
-                    joint_k_ptr as *const c_void,
-                    s_tot * d,
-                    d,
-                    joint_v_ptr as *const c_void,
-                    s_tot * d,
-                    d,
-                    attn_cat_ptr as *mut c_void,
-                    b,
-                    s_tot,
-                    s_tot,
-                    num_heads,
-                    num_heads,
-                    head_dim,
-                    false,
-                    b_stream,
+                exec_linear(
+                    be,
+                    &blk.img_qkv,
+                    blk_gpu_ptr,
+                    norm_buf_ptr,
+                    b * s_img,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    1e-6,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    img_qkv_ptr as *mut c_void,
+                    &lscratch,
                 )?;
-            }
+                if let Some(rt) = hook_rt_ref {
+                    rt.exec_site_idx_bf16(
+                        bh.img_qkv,
+                        norm_buf_ptr,
+                        img_qkv_ptr as *mut c_void,
+                        hook_mid_ptr,
+                        b,
+                        s_img,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
 
-            let (txt_attn_src, img_attn_src) = if b == 1 {
-                (
-                    attn_cat_ptr as *const c_void,
-                    attn_cat_ptr.add(img_joint_byte_off) as *const c_void,
-                )
-            } else {
-                dk_copy_2d_strided_bf16(
-                    attn_cat_ptr as *const c_void,
-                    joint_b_stride,
-                    d as i64,
-                    joint_q_ptr as *mut c_void,
-                    (s_txt * d) as i64,
-                    d as i64,
+                // 4c. Text QKV -> fused dual-stream joint pack into `joint_{q,k,v}[:, 0..s_tot]`
+                dk_layernorm_adaln_bf16(
+                    txt_buf,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    txt_sh1,
+                    mod6_b_stride,
+                    0,
+                    txt_sc1,
+                    mod6_b_stride,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    norm_buf_ptr,
                     b as i32,
                     s_txt as i32,
                     d as i32,
+                    QWEN_IMAGE_EPS,
                     b_stream,
                 );
-                dk_copy_2d_strided_bf16(
-                    attn_cat_ptr.add(img_joint_byte_off) as *const c_void,
-                    joint_b_stride,
-                    d as i64,
+                exec_linear(
+                    be,
+                    &blk.txt_qkv,
+                    blk_gpu_ptr,
+                    norm_buf_ptr,
+                    b * s_txt,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    1e-6,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    txt_qkv_ptr as *mut c_void,
+                    &lscratch,
+                )?;
+                if let Some(rt) = hook_rt_ref {
+                    rt.exec_site_idx_bf16(
+                        bh.txt_qkv,
+                        norm_buf_ptr,
+                        txt_qkv_ptr as *mut c_void,
+                        hook_mid_ptr,
+                        b,
+                        s_txt,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
+                let img_qkv_b_stride = (s_img * 3 * d) as i64;
+                let txt_qkv_b_stride = (s_txt * 3 * d) as i64;
+                dk_fused_dual_qkv_qk_rms_rope_joint_pack_bf16(
+                    txt_qkv_ptr as *const c_void,
+                    txt_qkv_b_stride,
+                    qkv_s_stride,
+                    blk_u8.add(blk.norm_added_q_off) as *const c_void,
+                    blk_u8.add(blk.norm_added_k_off) as *const c_void,
+                    pe_txt_ptr,
+                    img_qkv_ptr as *const c_void,
+                    img_qkv_b_stride,
+                    qkv_s_stride,
+                    blk_u8.add(blk.norm_q_off) as *const c_void,
+                    blk_u8.add(blk.norm_k_off) as *const c_void,
+                    pe_img_ptr,
+                    1,
+                    rot_pairs as i32,
+                    joint_q_ptr as *mut c_void,
                     joint_k_ptr as *mut c_void,
+                    joint_v_ptr as *mut c_void,
+                    joint_b_stride,
+                    b as i32,
+                    s_txt as i32,
+                    s_img as i32,
+                    num_heads as i32,
+                    head_dim as i32,
+                    QWEN_IMAGE_EPS,
+                    b_stream,
+                );
+
+                // 4d. Joint CuTe FlashAttention-2 (or FP8 + PV-Skip) `[B, S_txt + S_img, H, head_dim]`
+                let mut ran_pv = false;
+                if let Some(eps) = pv_skip_eps {
+                    ran_pv = dk_fp8_pvskip_attn_bf16(
+                        joint_q_ptr as *const c_void,
+                        (s_tot * d) as i64,
+                        d as i64,
+                        head_dim as i64,
+                        joint_k_ptr as *const c_void,
+                        (s_tot * d) as i64,
+                        d as i64,
+                        head_dim as i64,
+                        joint_v_ptr as *const c_void,
+                        (s_tot * d) as i64,
+                        d as i64,
+                        head_dim as i64,
+                        attn_cat_ptr as *mut c_void,
+                        (s_tot * d) as i64,
+                        d as i64,
+                        head_dim as i64,
+                        norm_buf_ptr,
+                        (b * s_tot + 128 * b) * d * 2 + b * s_tot * (d / 8) + b * d * 16 + 65536,
+                        b as i32,
+                        s_tot as i32,
+                        s_tot as i32,
+                        num_heads as i32,
+                        num_heads as i32,
+                        head_dim as i32,
+                        0,
+                        eps,
+                        pv_skip_cnt_ptr,
+                        pv_tot_cnt_ptr,
+                        b_stream,
+                    );
+                }
+                if !ran_pv {
+                    let _sink_hint = dinkster_kernels::AttentionSinkHintGuard::new(s_txt as u32);
+                    dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware(
+                        joint_q_ptr as *const c_void,
+                        s_tot * d,
+                        d,
+                        joint_k_ptr as *const c_void,
+                        s_tot * d,
+                        d,
+                        joint_v_ptr as *const c_void,
+                        s_tot * d,
+                        d,
+                        attn_cat_ptr as *mut c_void,
+                        b,
+                        s_tot,
+                        s_tot,
+                        num_heads,
+                        num_heads,
+                        head_dim,
+                        false,
+                        b_stream,
+                    )?;
+                }
+
+                let (txt_attn_src, img_attn_src) = if b == 1 {
+                    (
+                        attn_cat_ptr as *const c_void,
+                        attn_cat_ptr.add(img_joint_byte_off) as *const c_void,
+                    )
+                } else {
+                    dk_copy_2d_strided_bf16(
+                        attn_cat_ptr as *const c_void,
+                        joint_b_stride,
+                        d as i64,
+                        joint_q_ptr as *mut c_void,
+                        (s_txt * d) as i64,
+                        d as i64,
+                        b as i32,
+                        s_txt as i32,
+                        d as i32,
+                        b_stream,
+                    );
+                    dk_copy_2d_strided_bf16(
+                        attn_cat_ptr.add(img_joint_byte_off) as *const c_void,
+                        joint_b_stride,
+                        d as i64,
+                        joint_k_ptr as *mut c_void,
+                        (s_img * d) as i64,
+                        d as i64,
+                        b as i32,
+                        s_img as i32,
+                        d as i32,
+                        b_stream,
+                    );
+                    (joint_q_ptr as *const c_void, joint_k_ptr as *const c_void)
+                };
+
+                // 4e. Output projections + gated residuals
+                exec_linear(
+                    be,
+                    &blk.img_out,
+                    blk_gpu_ptr,
+                    img_attn_src,
+                    b * s_img,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    1e-6,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    proj_out_ptr,
+                    &lscratch,
+                )?;
+                if let Some(rt) = hook_rt_ref {
+                    rt.exec_site_idx_bf16(
+                        bh.img_out,
+                        img_attn_src,
+                        proj_out_ptr,
+                        hook_mid_ptr,
+                        b,
+                        s_img,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
+                dk_gated_residual_adaln_bf16(
+                    img_buf,
+                    proj_out_ptr,
                     (s_img * d) as i64,
                     d as i64,
+                    img_gt1,
+                    mod6_b_stride,
+                    0,
+                    std::ptr::null(),
+                    1,
                     b as i32,
                     s_img as i32,
                     d as i32,
                     b_stream,
                 );
-                (joint_q_ptr as *const c_void, joint_k_ptr as *const c_void)
-            };
 
-            // 4e. Output projections + gated residuals
-            exec_linear(
-                be,
-                &blk.img_out,
-                blk_gpu_ptr,
-                img_attn_src,
-                b * s_img,
-                DType::BF16,
-                InputAct::None,
-                std::ptr::null(),
-                1e-6,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                proj_out_ptr,
-                &lscratch,
-            )?;
-            if let Some(rt) = hook_rt_ref {
-                rt.exec_site_idx_bf16(
-                    bh.img_out,
-                    img_attn_src,
-                    proj_out_ptr,
-                    hook_mid_ptr,
-                    b,
-                    s_img,
-                    std::ptr::null(),
-                    false,
-                )?;
-            }
-            dk_gated_residual_adaln_bf16(
-                img_buf,
-                proj_out_ptr,
-                (s_img * d) as i64,
-                d as i64,
-                img_gt1,
-                mod6_b_stride,
-                0,
-                std::ptr::null(),
-                1,
-                b as i32,
-                s_img as i32,
-                d as i32,
-                b_stream,
-            );
-
-            exec_linear(
-                be,
-                &blk.txt_add_out,
-                blk_gpu_ptr,
-                txt_attn_src,
-                b * s_txt,
-                DType::BF16,
-                InputAct::None,
-                std::ptr::null(),
-                1e-6,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                proj_out_ptr,
-                &lscratch,
-            )?;
-            if let Some(rt) = hook_rt_ref {
-                rt.exec_site_idx_bf16(
-                    bh.txt_add_out,
+                exec_linear(
+                    be,
+                    &blk.txt_add_out,
+                    blk_gpu_ptr,
                     txt_attn_src,
+                    b * s_txt,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    1e-6,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
                     proj_out_ptr,
-                    hook_mid_ptr,
-                    b,
-                    s_txt,
-                    std::ptr::null(),
-                    false,
+                    &lscratch,
                 )?;
-            }
-            dk_gated_residual_adaln_bf16(
-                txt_buf,
-                proj_out_ptr,
-                (s_txt * d) as i64,
-                d as i64,
-                txt_gt1,
-                mod6_b_stride,
-                0,
-                std::ptr::null(),
-                1,
-                b as i32,
-                s_txt as i32,
-                d as i32,
-                b_stream,
-            );
-
-            // 4f. Image FeedForward (`GELU(approximate="tanh")` + `net.2`)
-            dk_layernorm_adaln_bf16(
-                img_buf,
-                std::ptr::null(),
-                std::ptr::null(),
-                img_sh2,
-                mod6_b_stride,
-                0,
-                img_sc2,
-                mod6_b_stride,
-                0,
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-                norm_buf_ptr,
-                b as i32,
-                s_img as i32,
-                d as i32,
-                QWEN_IMAGE_EPS,
-                b_stream,
-            );
-            exec_linear(
-                be,
-                &blk.img_mlp_0,
-                blk_gpu_ptr,
-                norm_buf_ptr,
-                b * s_img,
-                DType::BF16,
-                InputAct::None,
-                std::ptr::null(),
-                1e-6,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                qkv_out_ptr as *mut c_void,
-                &lscratch,
-            )?;
-            if let Some(rt) = hook_rt_ref {
-                rt.exec_site_idx_bf16(
-                    bh.img_mlp_0,
-                    norm_buf_ptr,
-                    qkv_out_ptr as *mut c_void,
-                    hook_mid_ptr,
-                    b,
-                    s_img,
-                    std::ptr::null(),
-                    false,
-                )?;
-            }
-            dk_flux_mlp_act_strided_bf16(
-                qkv_out_ptr as *const c_void,
-                blk.mlp_hidden_dim as i64,
-                mlp_act_ptr,
-                blk.mlp_hidden_dim as i64,
-                (b * s_img) as i64,
-                blk.mlp_hidden_dim as i32,
-                0, // GELU(approximate="tanh")
-                b_stream,
-            );
-            exec_linear(
-                be,
-                &blk.img_mlp_2,
-                blk_gpu_ptr,
-                mlp_act_ptr,
-                b * s_img,
-                DType::BF16,
-                InputAct::None,
-                std::ptr::null(),
-                1e-6,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                proj_out_ptr,
-                &lscratch,
-            )?;
-            if let Some(rt) = hook_rt_ref {
-                rt.exec_site_idx_bf16(
-                    bh.img_mlp_2,
-                    mlp_act_ptr,
-                    proj_out_ptr,
-                    hook_mid_ptr,
-                    b,
-                    s_img,
-                    std::ptr::null(),
-                    false,
-                )?;
-            }
-            dk_gated_residual_adaln_bf16(
-                img_buf,
-                proj_out_ptr,
-                (s_img * d) as i64,
-                d as i64,
-                img_gt2,
-                mod6_b_stride,
-                0,
-                std::ptr::null(),
-                1,
-                b as i32,
-                s_img as i32,
-                d as i32,
-                b_stream,
-            );
-
-            // 4g. Text FeedForward (`GELU(approximate="tanh")` + `net.2`)
-            dk_layernorm_adaln_bf16(
-                txt_buf,
-                std::ptr::null(),
-                std::ptr::null(),
-                txt_sh2,
-                mod6_b_stride,
-                0,
-                txt_sc2,
-                mod6_b_stride,
-                0,
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-                norm_buf_ptr,
-                b as i32,
-                s_txt as i32,
-                d as i32,
-                QWEN_IMAGE_EPS,
-                b_stream,
-            );
-            exec_linear(
-                be,
-                &blk.txt_mlp_0,
-                blk_gpu_ptr,
-                norm_buf_ptr,
-                b * s_txt,
-                DType::BF16,
-                InputAct::None,
-                std::ptr::null(),
-                1e-6,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                qkv_out_ptr as *mut c_void,
-                &lscratch,
-            )?;
-            if let Some(rt) = hook_rt_ref {
-                rt.exec_site_idx_bf16(
-                    bh.txt_mlp_0,
-                    norm_buf_ptr,
-                    qkv_out_ptr as *mut c_void,
-                    hook_mid_ptr,
-                    b,
-                    s_txt,
-                    std::ptr::null(),
-                    false,
-                )?;
-            }
-            dk_flux_mlp_act_strided_bf16(
-                qkv_out_ptr as *const c_void,
-                blk.mlp_hidden_dim as i64,
-                mlp_act_ptr,
-                blk.mlp_hidden_dim as i64,
-                (b * s_txt) as i64,
-                blk.mlp_hidden_dim as i32,
-                0,
-                b_stream,
-            );
-            exec_linear(
-                be,
-                &blk.txt_mlp_2,
-                blk_gpu_ptr,
-                mlp_act_ptr,
-                b * s_txt,
-                DType::BF16,
-                InputAct::None,
-                std::ptr::null(),
-                1e-6,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                proj_out_ptr,
-                &lscratch,
-            )?;
-            if let Some(rt) = hook_rt_ref {
-                rt.exec_site_idx_bf16(
-                    bh.txt_mlp_2,
-                    mlp_act_ptr,
-                    proj_out_ptr,
-                    hook_mid_ptr,
-                    b,
-                    s_txt,
-                    std::ptr::null(),
-                    false,
-                )?;
-            }
-            dk_gated_residual_adaln_bf16(
-                txt_buf,
-                proj_out_ptr,
-                (s_txt * d) as i64,
-                d as i64,
-                txt_gt2,
-                mod6_b_stride,
-                0,
-                std::ptr::null(),
-                1,
-                b as i32,
-                s_txt as i32,
-                d as i32,
-                b_stream,
-            );
-
-            // 4h. Optional ControlNet / DiffSynth BlockWise / Fun ControlNet residual injection
-            for &hk_ptr in bw_hooks_ref {
-                (&mut *hk_ptr).on_after_block(be, block_idx, img_buf, b, h_len, w_len, d)?;
-            }
-            if let Some(Some((res_addr, scale))) = ctrl_ref.get(block_idx) {
-                if *res_addr != 0 && scale.abs() > 1e-12 {
-                    dk_scaled_add_bf16(
-                        img_buf,
-                        (*res_addr) as *const c_void,
-                        *scale,
-                        (b * s_img * d) as i64,
-                        b_stream,
-                    );
-                }
-            }
-            if let Some(ops) = mod_ctrl_ref.get(block_idx) {
-                for op in ops {
-                    (&*op.table_ptr).accumulate_into_bf16(
-                        op.src_bf16_addr as *const c_void,
-                        s_img * d,
-                        img_buf,
-                        s_img * d,
-                        0,
-                        op.block_idx,
+                if let Some(rt) = hook_rt_ref {
+                    rt.exec_site_idx_bf16(
+                        bh.txt_add_out,
+                        txt_attn_src,
+                        proj_out_ptr,
+                        hook_mid_ptr,
                         b,
-                        op.src_b,
-                        1,
-                        h_len,
-                        w_len,
-                        d,
-                        true,
-                    );
+                        s_txt,
+                        std::ptr::null(),
+                        false,
+                    )?;
                 }
-            }
-            Ok(())
-        })?;
+                dk_gated_residual_adaln_bf16(
+                    txt_buf,
+                    proj_out_ptr,
+                    (s_txt * d) as i64,
+                    d as i64,
+                    txt_gt1,
+                    mod6_b_stride,
+                    0,
+                    std::ptr::null(),
+                    1,
+                    b as i32,
+                    s_txt as i32,
+                    d as i32,
+                    b_stream,
+                );
+
+                // 4f. Image FeedForward (`GELU(approximate="tanh")` + `net.2`)
+                dk_layernorm_adaln_bf16(
+                    img_buf,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    img_sh2,
+                    mod6_b_stride,
+                    0,
+                    img_sc2,
+                    mod6_b_stride,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    norm_buf_ptr,
+                    b as i32,
+                    s_img as i32,
+                    d as i32,
+                    QWEN_IMAGE_EPS,
+                    b_stream,
+                );
+                exec_linear(
+                    be,
+                    &blk.img_mlp_0,
+                    blk_gpu_ptr,
+                    norm_buf_ptr,
+                    b * s_img,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    1e-6,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    qkv_out_ptr as *mut c_void,
+                    &lscratch,
+                )?;
+                if let Some(rt) = hook_rt_ref {
+                    rt.exec_site_idx_bf16(
+                        bh.img_mlp_0,
+                        norm_buf_ptr,
+                        qkv_out_ptr as *mut c_void,
+                        hook_mid_ptr,
+                        b,
+                        s_img,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
+                dk_flux_mlp_act_strided_bf16(
+                    qkv_out_ptr as *const c_void,
+                    blk.mlp_hidden_dim as i64,
+                    mlp_act_ptr,
+                    blk.mlp_hidden_dim as i64,
+                    (b * s_img) as i64,
+                    blk.mlp_hidden_dim as i32,
+                    0, // GELU(approximate="tanh")
+                    b_stream,
+                );
+                exec_linear(
+                    be,
+                    &blk.img_mlp_2,
+                    blk_gpu_ptr,
+                    mlp_act_ptr,
+                    b * s_img,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    1e-6,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    proj_out_ptr,
+                    &lscratch,
+                )?;
+                if let Some(rt) = hook_rt_ref {
+                    rt.exec_site_idx_bf16(
+                        bh.img_mlp_2,
+                        mlp_act_ptr,
+                        proj_out_ptr,
+                        hook_mid_ptr,
+                        b,
+                        s_img,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
+                dk_gated_residual_adaln_bf16(
+                    img_buf,
+                    proj_out_ptr,
+                    (s_img * d) as i64,
+                    d as i64,
+                    img_gt2,
+                    mod6_b_stride,
+                    0,
+                    std::ptr::null(),
+                    1,
+                    b as i32,
+                    s_img as i32,
+                    d as i32,
+                    b_stream,
+                );
+
+                // 4g. Text FeedForward (`GELU(approximate="tanh")` + `net.2`)
+                dk_layernorm_adaln_bf16(
+                    txt_buf,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    txt_sh2,
+                    mod6_b_stride,
+                    0,
+                    txt_sc2,
+                    mod6_b_stride,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    norm_buf_ptr,
+                    b as i32,
+                    s_txt as i32,
+                    d as i32,
+                    QWEN_IMAGE_EPS,
+                    b_stream,
+                );
+                exec_linear(
+                    be,
+                    &blk.txt_mlp_0,
+                    blk_gpu_ptr,
+                    norm_buf_ptr,
+                    b * s_txt,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    1e-6,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    qkv_out_ptr as *mut c_void,
+                    &lscratch,
+                )?;
+                if let Some(rt) = hook_rt_ref {
+                    rt.exec_site_idx_bf16(
+                        bh.txt_mlp_0,
+                        norm_buf_ptr,
+                        qkv_out_ptr as *mut c_void,
+                        hook_mid_ptr,
+                        b,
+                        s_txt,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
+                dk_flux_mlp_act_strided_bf16(
+                    qkv_out_ptr as *const c_void,
+                    blk.mlp_hidden_dim as i64,
+                    mlp_act_ptr,
+                    blk.mlp_hidden_dim as i64,
+                    (b * s_txt) as i64,
+                    blk.mlp_hidden_dim as i32,
+                    0,
+                    b_stream,
+                );
+                exec_linear(
+                    be,
+                    &blk.txt_mlp_2,
+                    blk_gpu_ptr,
+                    mlp_act_ptr,
+                    b * s_txt,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    1e-6,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    proj_out_ptr,
+                    &lscratch,
+                )?;
+                if let Some(rt) = hook_rt_ref {
+                    rt.exec_site_idx_bf16(
+                        bh.txt_mlp_2,
+                        mlp_act_ptr,
+                        proj_out_ptr,
+                        hook_mid_ptr,
+                        b,
+                        s_txt,
+                        std::ptr::null(),
+                        false,
+                    )?;
+                }
+                dk_gated_residual_adaln_bf16(
+                    txt_buf,
+                    proj_out_ptr,
+                    (s_txt * d) as i64,
+                    d as i64,
+                    txt_gt2,
+                    mod6_b_stride,
+                    0,
+                    std::ptr::null(),
+                    1,
+                    b as i32,
+                    s_txt as i32,
+                    d as i32,
+                    b_stream,
+                );
+
+                // 4h. Optional ControlNet / DiffSynth BlockWise / Fun ControlNet residual injection
+                for &hk_ptr in bw_hooks_ref {
+                    (&mut *hk_ptr).on_after_block(be, block_idx, img_buf, b, h_len, w_len, d)?;
+                }
+                if let Some(Some((res_addr, scale))) = ctrl_ref.get(block_idx) {
+                    if *res_addr != 0 && scale.abs() > 1e-12 {
+                        dk_scaled_add_bf16(
+                            img_buf,
+                            (*res_addr) as *const c_void,
+                            *scale,
+                            (b * s_img * d) as i64,
+                            b_stream,
+                        );
+                    }
+                }
+                if let Some(ops) = mod_ctrl_ref.get(block_idx) {
+                    for op in ops {
+                        (&*op.table_ptr).accumulate_into_bf16(
+                            op.src_bf16_addr as *const c_void,
+                            s_img * d,
+                            img_buf,
+                            s_img * d,
+                            0,
+                            op.block_idx,
+                            b,
+                            op.src_b,
+                            1,
+                            h_len,
+                            w_len,
+                            d,
+                            true,
+                        );
+                    }
+                }
+                Ok(())
+            })?;
 
         if !has_ctrl {
             self.warmed_sigs.insert(sig);
@@ -2232,7 +2291,7 @@ impl ParkableStage for QwenImageEngine {
             freed += v.mapped_bytes();
         }
         self.window_sub_cap = 0;
-        freed += park_vmm_with_mirror(&self.backend, &mut self.stem_head_vmm, &mut self.stem_head_mirror)?;
+        freed += self.stem_head_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -2243,7 +2302,7 @@ impl ParkableStage for QwenImageEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += resume_vmm_from_mirror(&self.backend, &mut self.stem_head_vmm, &self.stem_head_mirror)?;
+        mapped += self.stem_head_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)

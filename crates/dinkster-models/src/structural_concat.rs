@@ -34,7 +34,15 @@ pub fn flux_process_latent_in_inplace(latents: &mut [f32]) {
 }
 
 #[inline]
-fn sample_mask_3d(mask: &ControlMaskVolume, fi: usize, f_tot: usize, yi: usize, h_tot: usize, xi: usize, w_tot: usize) -> f32 {
+fn sample_mask_3d(
+    mask: &ControlMaskVolume,
+    fi: usize,
+    f_tot: usize,
+    yi: usize,
+    h_tot: usize,
+    xi: usize,
+    w_tot: usize,
+) -> f32 {
     if mask.data_f32.is_empty() || mask.frames == 0 || mask.height == 0 || mask.width == 0 {
         return 1.0;
     }
@@ -711,7 +719,18 @@ mod tests {
         // Two CFG lanes (`b_lanes = 2`, `c_noisy = 16` -> output `[2, 52, 3, 2, 2]`):
         let x_noisy = vec![0.25f32; 2 * 16 * thw];
         let cat_active = runner
-            .concat_with_noisy_x(&x_noisy, 2, 16, t_lat, h_lat, w_lat, 0.3, None, (0.0, 1.0), (0.0, 1.0))
+            .concat_with_noisy_x(
+                &x_noisy,
+                2,
+                16,
+                t_lat,
+                h_lat,
+                w_lat,
+                0.3,
+                None,
+                (0.0, 1.0),
+                (0.0, 1.0),
+            )
             .unwrap();
         assert_eq!(cat_active.len(), 2 * 52 * thw);
         // Lane 0: channels 0..16 = 0.25 (`x_noisy`), channels 16..32 = 0.0 (`Zero-VAE` control),
@@ -731,7 +750,18 @@ mod tests {
 
         // Past `end_percent = 0.6` (`percent = 0.8`): both lanes release extra conditioning cleanly to `0.0`.
         let cat_past = runner
-            .concat_with_noisy_x(&x_noisy, 2, 16, t_lat, h_lat, w_lat, 0.8, None, (0.0, 1.0), (0.0, 1.0))
+            .concat_with_noisy_x(
+                &x_noisy,
+                2,
+                16,
+                t_lat,
+                h_lat,
+                w_lat,
+                0.8,
+                None,
+                (0.0, 1.0),
+                (0.0, 1.0),
+            )
             .unwrap();
         assert!(cat_past[32 * thw].abs() < 1e-6);
         assert!(cat_past[36 * thw].abs() < 1e-6);

@@ -21,15 +21,14 @@ use crate::qwen_image::{
     estimate_qwen_image_block_cap, pack_qwen_image_block, QwenImageBlockSpec, QwenImageEngine,
 };
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
 use dinkster_kernels::{
     dk_copy_2d_strided_bf16, dk_flux_mlp_act_strided_bf16, dk_gated_residual_adaln_bf16,
     dk_layernorm_adaln_bf16, dk_patchify_3d_to_bf16, dk_rms_norm_bf16,
     dk_rms_rope_2x2_strided_bf16, dk_silu_bf16, flash_attn_bf16_checked, EpilogueMode, InputAct,
 };
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobBuilder,
     BlobSink, BlockStreamer, LinearScratch, LinearSpec, SliceBlobWriter,
@@ -62,8 +61,7 @@ struct QwenControlBlockEntry {
 
 pub struct QwenImageControlNetEngine {
     backend: Arc<CudaBackend>,
-    stem_vmm: VmmAllocation,
-    stem_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_vmm: ResidentWeights,
     streamer: BlockStreamer,
     parked: bool,
     in_channels: usize,
@@ -139,8 +137,7 @@ impl QwenImageControlNetEngine {
         let dim = img_in.out_features;
         let in_channels = img_in.in_features / (patch_size * patch_size);
         let hint_channels = controlnet_x_embedder.in_features / (patch_size * patch_size);
-        let txt_norm_off =
-            pack_vec_bf16(st, &format!("{pfx}txt_norm.weight"), &mut stem_builder)?;
+        let txt_norm_off = pack_vec_bf16(st, &format!("{pfx}txt_norm.weight"), &mut stem_builder)?;
         let txt_in = pack_linear(
             st,
             &format!("{pfx}txt_in"),
@@ -170,13 +167,14 @@ impl QwenImageControlNetEngine {
         let num_heads = dim / head_dim;
 
         let stem_vec = stem_builder.finish_vec();
-        let stem_vmm = VmmAllocation::alloc(backend, stem_vec.len().max(4096))?;
+        let stem_vmm = ResidentWeights::alloc(backend, stem_vec.len().max(4096))?;
         stem_vmm.copy_from_host_async(0, &stem_vec, backend.compute_stream())?;
         backend.sync_compute()?;
 
         let mut num_layers = 0usize;
-        while st.contains(&format!("{pfx}transformer_blocks.{num_layers}.attn.to_q.weight"))
-            && st.contains(&format!("{pfx}controlnet_blocks.{num_layers}.weight"))
+        while st.contains(&format!(
+            "{pfx}transformer_blocks.{num_layers}.attn.to_q.weight"
+        )) && st.contains(&format!("{pfx}controlnet_blocks.{num_layers}.weight"))
         {
             num_layers += 1;
         }
@@ -235,7 +233,6 @@ impl QwenImageControlNetEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_vmm,
-            stem_mirror: None,
             streamer,
             parked: false,
             in_channels,
@@ -333,7 +330,11 @@ impl QwenImageControlNetEngine {
             self.pe_cap_bytes = needed;
         }
         let vmm = self.pe_vmm.as_ref().unwrap();
-        vmm.copy_from_host_async(0, bytemuck::cast_slice(&pe_f32), self.backend.compute_stream())?;
+        vmm.copy_from_host_async(
+            0,
+            bytemuck::cast_slice(&pe_f32),
+            self.backend.compute_stream(),
+        )?;
         self.pe_key = key;
         Ok(vmm.as_ptr() as *const f32)
     }
@@ -360,6 +361,8 @@ impl QwenImageControlNetEngine {
         if self.parked {
             self.resume_on_gpu(0)?;
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_vmm.pin()?;
         let p = self.patch_size;
         let h_len = (h_orig + (p / 2)) / p;
         let w_len = (w_orig + (p / 2)) / p;
@@ -388,7 +391,10 @@ impl QwenImageControlNetEngine {
             .max(d)
             .max(self.controlnet_x_embedder.in_features);
         let max_n = ffn.max(6 * d).max(3 * d);
-        let patch_max_in = self.img_in.in_features.max(self.controlnet_x_embedder.in_features);
+        let patch_max_in = self
+            .img_in
+            .in_features
+            .max(self.controlnet_x_embedder.in_features);
 
         let mut cursor = 0usize;
         let off_patch_in = cursor;
@@ -440,7 +446,7 @@ impl QwenImageControlNetEngine {
 
         let s_base = self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8;
         let r_base = self.residuals_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-        let stem_base = self.stem_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
 
         let lscratch = LinearScratch {
@@ -1329,7 +1335,7 @@ impl ParkableStage for QwenImageControlNetEngine {
         }
         self.pe_cap_bytes = 0;
         self.pe_key = (0, 0, 0);
-        freed += park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+        freed += self.stem_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -1340,7 +1346,7 @@ impl ParkableStage for QwenImageControlNetEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += resume_vmm_from_mirror(&self.backend, &mut self.stem_vmm, &self.stem_mirror)?;
+        mapped += self.stem_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
@@ -1662,8 +1668,7 @@ fn pack_flux_ctrl_block_into(
 
 pub struct FluxControlNetEngine {
     backend: Arc<CudaBackend>,
-    stem_vmm: VmmAllocation,
-    stem_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_vmm: ResidentWeights,
     streamer: BlockStreamer,
     parked: bool,
     latent_input: bool,
@@ -1800,9 +1805,7 @@ impl FluxControlNetEngine {
                 None,
                 &mut stem_builder,
             )?;
-            let hd = st
-                .meta("transformer_blocks.0.attn.norm_q.weight")?
-                .shape[0];
+            let hd = st.meta("transformer_blocks.0.attn.norm_q.weight")?.shape[0];
             (img, pos, txt, t0, t2, g_opt, (v0, v2), hd, true)
         } else {
             let img = pack_linear(
@@ -1905,14 +1908,15 @@ impl FluxControlNetEngine {
         };
 
         let stem_vec = stem_builder.finish_vec();
-        let stem_vmm = VmmAllocation::alloc(backend, stem_vec.len().max(4096))?;
+        let stem_vmm = ResidentWeights::alloc(backend, stem_vec.len().max(4096))?;
         stem_vmm.copy_from_host_async(0, &stem_vec, backend.compute_stream())?;
         backend.sync_compute()?;
 
         let mut depth_double = 0usize;
         if is_diffusers {
-            while st.contains(&format!("transformer_blocks.{depth_double}.attn.to_q.weight"))
-                && st.contains(&format!("controlnet_blocks.{depth_double}.weight"))
+            while st.contains(&format!(
+                "transformer_blocks.{depth_double}.attn.to_q.weight"
+            )) && st.contains(&format!("controlnet_blocks.{depth_double}.weight"))
             {
                 depth_double += 1;
             }
@@ -1941,13 +1945,12 @@ impl FluxControlNetEngine {
                 depth_single += 1;
             }
         } else {
-            while st.contains(&format!(
-                "{pfx}single_blocks.{depth_single}.linear1.weight"
-            )) && (st.contains(&format!(
-                "{pfx}controlnet_single_blocks.{depth_single}.weight"
-            )) || st.contains(&format!(
-                "{pfx}single_controlnet_blocks.{depth_single}.weight"
-            )))
+            while st.contains(&format!("{pfx}single_blocks.{depth_single}.linear1.weight"))
+                && (st.contains(&format!(
+                    "{pfx}controlnet_single_blocks.{depth_single}.weight"
+                )) || st.contains(&format!(
+                    "{pfx}single_controlnet_blocks.{depth_single}.weight"
+                )))
             {
                 depth_single += 1;
             }
@@ -1964,20 +1967,12 @@ impl FluxControlNetEngine {
                         &format!("{bp}.norm1_context.linear"),
                         DType::BF16,
                     )?
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.attn.to_q"), DType::BF16)?
-                        * 6
-                    + estimate_packed_linear_bytes(
-                        st,
-                        &format!("{bp}.attn.to_out.0"),
-                        DType::BF16,
-                    )? * 2
-                    + estimate_packed_linear_bytes(
-                        st,
-                        &format!("{bp}.ff.net.0.proj"),
-                        DType::BF16,
-                    )? * 2
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.ff.net.2"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.attn.to_q"), DType::BF16)? * 6
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.attn.to_out.0"), DType::BF16)?
                         * 2
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.ff.net.0.proj"), DType::BF16)?
+                        * 2
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.ff.net.2"), DType::BF16)? * 2
                     + estimate_packed_linear_bytes(
                         st,
                         &format!("controlnet_blocks.{i}"),
@@ -1987,20 +1982,12 @@ impl FluxControlNetEngine {
             } else {
                 let bp = format!("{pfx}double_blocks.{i}");
                 estimate_packed_linear_bytes(st, &format!("{bp}.img_mod.lin"), DType::BF16)? * 2
-                    + estimate_packed_linear_bytes(
-                        st,
-                        &format!("{bp}.img_attn.qkv"),
-                        DType::BF16,
-                    )? * 2
-                    + estimate_packed_linear_bytes(
-                        st,
-                        &format!("{bp}.img_attn.proj"),
-                        DType::BF16,
-                    )? * 2
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.img_mlp.0"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.img_attn.qkv"), DType::BF16)?
                         * 2
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.img_mlp.2"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.img_attn.proj"), DType::BF16)?
                         * 2
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.img_mlp.0"), DType::BF16)? * 2
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.img_mlp.2"), DType::BF16)? * 2
                     + dim * dim * 2
                     + (2 << 20)
             };
@@ -2010,8 +1997,7 @@ impl FluxControlNetEngine {
             let cap = if is_diffusers {
                 let bp = format!("single_transformer_blocks.{si}");
                 estimate_packed_linear_bytes(st, &format!("{bp}.norm.linear"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.attn.to_q"), DType::BF16)?
-                        * 3
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.attn.to_q"), DType::BF16)? * 3
                     + estimate_packed_linear_bytes(st, &format!("{bp}.proj_mlp"), DType::BF16)?
                     + estimate_packed_linear_bytes(st, &format!("{bp}.proj_out"), DType::BF16)?
                     + dim * dim * 2
@@ -2033,15 +2019,7 @@ impl FluxControlNetEngine {
             &block_caps,
             headroom,
             |idx, writer: &mut SliceBlobWriter<'_>| {
-                pack_flux_ctrl_block_into(
-                    st,
-                    pfx,
-                    is_diffusers,
-                    depth_double,
-                    dim,
-                    idx,
-                    writer,
-                )
+                pack_flux_ctrl_block_into(st, pfx, is_diffusers, depth_double, dim, idx, writer)
             },
             |idx| {
                 let mut b = BlobBuilder::with_capacity(block_caps[idx]);
@@ -2070,7 +2048,6 @@ impl FluxControlNetEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_vmm,
-            stem_mirror: None,
             streamer,
             parked: false,
             latent_input,
@@ -2172,7 +2149,11 @@ impl FluxControlNetEngine {
             self.pe_cap_bytes = needed;
         }
         let vmm = self.pe_vmm.as_ref().unwrap();
-        vmm.copy_from_host_async(0, bytemuck::cast_slice(&pe_f32), self.backend.compute_stream())?;
+        vmm.copy_from_host_async(
+            0,
+            bytemuck::cast_slice(&pe_f32),
+            self.backend.compute_stream(),
+        )?;
         self.pe_key = key;
         Ok(vmm.as_ptr() as *const f32)
     }
@@ -2205,6 +2186,8 @@ impl FluxControlNetEngine {
         if self.parked {
             self.resume_on_gpu(0)?;
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_vmm.pin()?;
         let p = self.patch_size;
         let h_len = (h_orig + (p / 2)) / p;
         let w_len = (w_orig + (p / 2)) / p;
@@ -2234,7 +2217,10 @@ impl FluxControlNetEngine {
             .max(self.vec_in_dim)
             .max(self.pos_embed_input.in_features);
         let max_n = (3 * d + ffn).max(6 * d);
-        let patch_max_in = self.img_in.in_features.max(self.pos_embed_input.in_features);
+        let patch_max_in = self
+            .img_in
+            .in_features
+            .max(self.pos_embed_input.in_features);
 
         let mut cursor = 0usize;
         let off_patch_in = cursor;
@@ -2290,7 +2276,7 @@ impl FluxControlNetEngine {
 
         let s_base = self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8;
         let r_base = self.residuals_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-        let stem_base = self.stem_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
 
         let lscratch = LinearScratch {
@@ -3477,10 +3463,7 @@ impl FluxControlNetEngine {
         let Some(ref vmm) = self.residuals_vmm else {
             return (d_ops, s_ops);
         };
-        if self.last_b == 0
-            || self.last_s_img == 0
-            || self.depth_double == 0
-            || table_ptr.is_null()
+        if self.last_b == 0 || self.last_s_img == 0 || self.depth_double == 0 || table_ptr.is_null()
         {
             return (d_ops, s_ops);
         }
@@ -3530,9 +3513,8 @@ impl FluxControlNetEngine {
             let mut si = 0usize;
             if self.latent_input {
                 for sbi in 0..self.depth_single {
-                    let addr = unsafe {
-                        r_base.add((self.depth_double + sbi) * single_res_bytes)
-                    } as usize;
+                    let addr = unsafe { r_base.add((self.depth_double + sbi) * single_res_bytes) }
+                        as usize;
                     for _ in 0..rep_s {
                         if si < main_single_layers {
                             s_ops.push((
@@ -3552,9 +3534,9 @@ impl FluxControlNetEngine {
                 for _ in 0..rep_s {
                     for sbi in 0..self.depth_single {
                         if si < main_single_layers {
-                            let addr = unsafe {
-                                r_base.add((self.depth_double + sbi) * single_res_bytes)
-                            } as usize;
+                            let addr =
+                                unsafe { r_base.add((self.depth_double + sbi) * single_res_bytes) }
+                                    as usize;
                             s_ops.push((
                                 si,
                                 UnetModulatedResidualOp {
@@ -3695,7 +3677,7 @@ impl ParkableStage for FluxControlNetEngine {
         }
         self.pe_cap_bytes = 0;
         self.pe_key = (0, 0, 0);
-        freed += park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+        freed += self.stem_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -3706,7 +3688,7 @@ impl ParkableStage for FluxControlNetEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += resume_vmm_from_mirror(&self.backend, &mut self.stem_vmm, &self.stem_mirror)?;
+        mapped += self.stem_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)

@@ -31,7 +31,8 @@ use dinkster_kernels::{
     dk_unpatchify_3d_from_bf16, flash_attn_bf16_checked, EpilogueMode, InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
-use dinkster_nn::orchestrator::{park_vmm_with_mirror, resume_vmm_from_mirror, ParkableStage};
+use dinkster_nn::orchestrator::ParkableStage;
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware;
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, par_copy_bytes,
@@ -44,8 +45,8 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
 
-fn upload_vmm_blob(backend: &Arc<CudaBackend>, bytes: &[u8]) -> Result<VmmAllocation> {
-    let vmm = VmmAllocation::alloc(backend, bytes.len().max(4096))?;
+fn upload_vmm_blob(backend: &Arc<CudaBackend>, bytes: &[u8]) -> Result<ResidentWeights> {
+    let vmm = ResidentWeights::alloc(backend, bytes.len().max(4096))?;
     if !bytes.is_empty() {
         let chunk_cap = bytes.len().min(32 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -112,7 +113,8 @@ struct GligenPositionNetHost {
 impl GligenPositionNetHost {
     fn load(st: &SafetensorsFile, pfx: &str) -> Result<Self> {
         let null_pos_feat = st.read_f32_vec(&format!("{pfx}position_net.null_positive_feature"))?;
-        let null_xyxy_feat = st.read_f32_vec(&format!("{pfx}position_net.null_position_feature"))?;
+        let null_xyxy_feat =
+            st.read_f32_vec(&format!("{pfx}position_net.null_position_feature"))?;
         let in_dim = null_pos_feat.len();
         let pos_dim = null_xyxy_feat.len();
         if pos_dim == 0 || pos_dim % 8 != 0 {
@@ -148,7 +150,12 @@ impl GligenPositionNetHost {
         })
     }
 
-    fn encode_objs_bf16(&self, batch: usize, max_objs: usize, boxes: &[GligenBoxPrompt]) -> Vec<bf16> {
+    fn encode_objs_bf16(
+        &self,
+        batch: usize,
+        max_objs: usize,
+        boxes: &[GligenBoxPrompt],
+    ) -> Vec<bf16> {
         let pos_dim = self.fourier_freqs * 8;
         let cat_dim = self.in_dim + pos_dim;
         let silu = |v: f32| v / (1.0 + (-v).exp());
@@ -193,7 +200,14 @@ impl GligenPositionNetHost {
             }
             let h0 = dense(&cat, &self.l0_w, &self.l0_b, cat_dim, self.l0_out, true);
             let h2 = dense(&h0, &self.l2_w, &self.l2_b, self.l0_out, self.l2_out, true);
-            let h4 = dense(&h2, &self.l4_w, &self.l4_b, self.l2_out, self.out_dim, false);
+            let h4 = dense(
+                &h2,
+                &self.l4_w,
+                &self.l4_b,
+                self.l2_out,
+                self.out_dim,
+                false,
+            );
             for v in h4 {
                 single_objs.push(bf16::from_f32(v));
             }
@@ -228,9 +242,7 @@ struct GligenFuserModuleSpec {
 
 pub struct GligenFuserEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
     pos_net: GligenPositionNetHost,
     fusers: Vec<GligenFuserModuleSpec>,
     key_to_fuser: HashMap<String, usize>,
@@ -337,8 +349,6 @@ impl GligenFuserEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             pos_net,
             fusers,
             key_to_fuser,
@@ -403,7 +413,11 @@ impl GligenFuserEngine {
 
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.weights_vmm.mapped_bytes()
-            + self.objs_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self
+                .objs_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
             + self
                 .scratch_vmm
                 .as_ref()
@@ -429,30 +443,19 @@ impl ParkableStage for GligenFuserEngine {
         "gligen_fuser"
     }
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
             freed += v.mapped_bytes();
         }
         self.scratch_cap = 0;
-        freed +=
-            park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 
@@ -514,8 +517,10 @@ impl UnetAttentionHook for GligenFuserEngine {
         let off_ff_1x = cur;
         cur += align(n_eff * n_vis * fuser.ff_inter * 2);
 
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let s_base = self.ensure_scratch(cur)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = backend.compute_stream();
         let objs_src = self.objs_vmm.as_ref().unwrap().as_ptr() as *const u8;
 
@@ -949,7 +954,11 @@ impl PhotoMakerEncoder {
         self.embed_dim
     }
 
-    pub fn project_id_states(&self, raw_id_embeds: &[f32], num_id_images: usize) -> Result<Vec<f32>> {
+    pub fn project_id_states(
+        &self,
+        raw_id_embeds: &[f32],
+        num_id_images: usize,
+    ) -> Result<Vec<f32>> {
         if num_id_images == 0 {
             return Ok(Vec::new());
         }
@@ -1109,8 +1118,7 @@ pub struct AuraFlowEngine {
     has_quant: bool,
     max_inter_dim: usize,
 
-    stem_vmm: VmmAllocation,
-    stem_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_vmm: ResidentWeights,
     parked: bool,
     t_fc0: LinearSpec,
     t_fc2: LinearSpec,
@@ -1557,7 +1565,6 @@ impl AuraFlowEngine {
             has_quant,
             max_inter_dim,
             stem_vmm,
-            stem_mirror: None,
             parked: false,
             t_fc0,
             t_fc2,
@@ -1752,6 +1759,8 @@ impl AuraFlowEngine {
         if self.parked {
             self.resume_on_gpu(512 << 20)?;
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_vmm.pin()?;
         let p = self.patch_size;
         let h_p = h_orig / p;
         let w_p = w_orig / p;
@@ -1836,7 +1845,7 @@ impl AuraFlowEngine {
             .unwrap_or(4096);
 
         let s_base = self.ensure_scratch(cur)?;
-        let stem_base = self.stem_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
         let hook_mid = s_base.add(off_hook_mid) as *mut c_void;
         let lscratch = LinearScratch {
@@ -2762,8 +2771,20 @@ impl AuraFlowEngine {
                             b_stream,
                         );
                     }
-                    apply_qk_ln(jq as *mut c_void, b * s_tot, *q_norm1_off, blk_ptr, b_stream);
-                    apply_qk_ln(jk as *mut c_void, b * s_tot, *k_norm1_off, blk_ptr, b_stream);
+                    apply_qk_ln(
+                        jq as *mut c_void,
+                        b * s_tot,
+                        *q_norm1_off,
+                        blk_ptr,
+                        b_stream,
+                    );
+                    apply_qk_ln(
+                        jk as *mut c_void,
+                        b * s_tot,
+                        *k_norm1_off,
+                        blk_ptr,
+                        b_stream,
+                    );
                     flash_attn_bf16_pag_aware(
                         jq as *const c_void,
                         s_tot * d,
@@ -3069,7 +3090,7 @@ impl ParkableStage for AuraFlowEngine {
             freed += v.mapped_bytes();
         }
         self.scratch_cap = 0;
-        freed += park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+        freed += self.stem_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -3079,7 +3100,7 @@ impl ParkableStage for AuraFlowEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.stem_vmm, &self.stem_mirror)?;
+            self.stem_vmm.resume()?;
         mapped += self
             .streamer
             .resume_from_pinned_host(headroom_bytes.max(512 << 20))?;
@@ -3348,22 +3369,8 @@ pub(crate) unsafe fn exec_glumbconv_bf16(
             );
         }
         dk_conv1d_f32(
-            f32_nchw_a,
-            w_f32,
-            b_f32,
-            f32_nchw_b,
-            b as i32,
-            c2 as i32,
-            s as i32,
-            c2 as i32,
-            s as i32,
-            3,
-            1,
-            1,
-            1,
-            c2 as i32,
-            0,
-            stream,
+            f32_nchw_a, w_f32, b_f32, f32_nchw_b, b as i32, c2 as i32, s as i32, c2 as i32,
+            s as i32, 3, 1, 1, 1, c2 as i32, 0, stream,
         );
         let mut conv_out = vec![0.0f32; b * c2 * s];
         backend.d2h_copy_sync(
@@ -3415,7 +3422,8 @@ pub(crate) unsafe fn exec_glumbconv_bf16(
                                     continue;
                                 }
                                 let k_idx = (ky as usize) * 3 + (kx as usize);
-                                let in_base = (bi * s + (sy as usize) * w_grid + (sx as usize)) * c2;
+                                let in_base =
+                                    (bi * s + (sy as usize) * w_grid + (sx as usize)) * c2;
                                 acc_u +=
                                     bf16::from_bits(h_in[in_base + c]).to_f32() * dw[c * 9 + k_idx];
                                 acc_g += bf16::from_bits(h_in[in_base + ch + c]).to_f32()
@@ -3478,8 +3486,7 @@ pub struct SanaImageEngine {
     has_quant: bool,
     max_mb_hidden: usize,
 
-    stem_vmm: VmmAllocation,
-    stem_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_vmm: ResidentWeights,
     parked: bool,
     patch_embed: LinearSpec,
     t_fc1: LinearSpec,
@@ -3522,7 +3529,9 @@ impl SanaImageEngine {
         let patch_size = if pm.shape.len() == 4 { pm.shape[2] } else { 1 };
 
         let mut depth = 0usize;
-        while st.contains(&format!("{pfx}transformer_blocks.{depth}.scale_shift_table")) {
+        while st.contains(&format!(
+            "{pfx}transformer_blocks.{depth}.scale_shift_table"
+        )) {
             depth += 1;
         }
         if depth == 0 {
@@ -3544,16 +3553,13 @@ impl SanaImageEngine {
         };
         let q1_m = st.meta(&format!("{pfx}transformer_blocks.0.{a1_pfx}.to_q.weight"))?;
         let self_inner = q1_m.shape[0];
-        let self_head_dim = if st.contains(&format!(
-            "{pfx}transformer_blocks.0.{a1_pfx}.norm_q.weight"
-        )) {
-            st.meta(&format!(
-                "{pfx}transformer_blocks.0.{a1_pfx}.norm_q.weight"
-            ))?
-            .shape[0]
-        } else {
-            32
-        };
+        let self_head_dim =
+            if st.contains(&format!("{pfx}transformer_blocks.0.{a1_pfx}.norm_q.weight")) {
+                st.meta(&format!("{pfx}transformer_blocks.0.{a1_pfx}.norm_q.weight"))?
+                    .shape[0]
+            } else {
+                32
+            };
         let self_heads = self_inner / self_head_dim;
 
         let q2_m = st.meta(&format!("{pfx}transformer_blocks.0.{a2_pfx}.to_q.weight"))?;
@@ -3675,24 +3681,22 @@ impl SanaImageEngine {
                 DType::BF16,
                 &mut sink,
             )?;
-            let attn1_q_norm_off = if st.contains(&format!("{bp}.{a1_pfx}.norm_q.weight")) {
-                Some(
-                    sink.push_aligned(&st.read_bf16_bytes(&format!(
-                        "{bp}.{a1_pfx}.norm_q.weight"
-                    ))?),
-                )
-            } else {
-                None
-            };
-            let attn1_k_norm_off = if st.contains(&format!("{bp}.{a1_pfx}.norm_k.weight")) {
-                Some(
-                    sink.push_aligned(&st.read_bf16_bytes(&format!(
-                        "{bp}.{a1_pfx}.norm_k.weight"
-                    ))?),
-                )
-            } else {
-                None
-            };
+            let attn1_q_norm_off =
+                if st.contains(&format!("{bp}.{a1_pfx}.norm_q.weight")) {
+                    Some(sink.push_aligned(
+                        &st.read_bf16_bytes(&format!("{bp}.{a1_pfx}.norm_q.weight"))?,
+                    ))
+                } else {
+                    None
+                };
+            let attn1_k_norm_off =
+                if st.contains(&format!("{bp}.{a1_pfx}.norm_k.weight")) {
+                    Some(sink.push_aligned(
+                        &st.read_bf16_bytes(&format!("{bp}.{a1_pfx}.norm_k.weight"))?,
+                    ))
+                } else {
+                    None
+                };
             let attn1_out = pack_linear(
                 st,
                 &format!("{bp}.{a1_pfx}.to_out.0"),
@@ -3764,7 +3768,6 @@ impl SanaImageEngine {
             has_quant,
             max_mb_hidden,
             stem_vmm,
-            stem_mirror: None,
             parked: false,
             patch_embed,
             t_fc1,
@@ -3840,6 +3843,8 @@ impl SanaImageEngine {
         if self.parked {
             self.resume_on_gpu(512 << 20)?;
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_vmm.pin()?;
         let p = self.patch_size;
         let h_p = h_orig / p;
         let w_p = w_orig / p;
@@ -3919,7 +3924,7 @@ impl SanaImageEngine {
         cur += align(max_rows * max_k.max(2 * d) * 2 + 65536);
 
         let s_base = self.ensure_scratch(cur)?;
-        let stem_base = self.stem_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
         let lscratch = LinearScratch {
             q_act_i8: s_base.add(off_q_i8) as *mut i8,
@@ -4057,7 +4062,12 @@ impl SanaImageEngine {
             mod_6 as *mut c_void,
             &lscratch,
         )?;
-        dk_silu_bf16(mod_6 as *const c_void, mod_6 as *mut c_void, (b * d) as i64, stream);
+        dk_silu_bf16(
+            mod_6 as *const c_void,
+            mod_6 as *mut c_void,
+            (b * d) as i64,
+            stream,
+        );
         exec_linear(
             &self.backend,
             &self.t_fc2,
@@ -4204,15 +4214,7 @@ impl SanaImageEngine {
                 );
             }
             exec_lite_linear_attn_bf16(
-                be_ref,
-                q_ptr,
-                k_ptr,
-                v_ptr,
-                attn_ptr,
-                b,
-                s_img,
-                self_heads,
-                self_hd,
+                be_ref, q_ptr, k_ptr, v_ptr, attn_ptr, b, s_img, self_heads, self_hd,
             )?;
             exec_linear(
                 be_ref,
@@ -4483,7 +4485,7 @@ impl ParkableStage for SanaImageEngine {
             freed += v.mapped_bytes();
         }
         self.scratch_cap = 0;
-        freed += park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+        freed += self.stem_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -4493,7 +4495,7 @@ impl ParkableStage for SanaImageEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.stem_vmm, &self.stem_mirror)?;
+            self.stem_vmm.resume()?;
         mapped += self
             .streamer
             .resume_from_pinned_host(headroom_bytes.max(512 << 20))?;
@@ -4537,14 +4539,18 @@ enum CascadeOpSpec {
 enum CascadeScalerKind {
     Identity,
     DownConvStride2(Conv2dNhwcSpec),
-    DownConv1x1 { conv: Conv2dNhwcSpec },
+    DownConv1x1 {
+        conv: Conv2dNhwcSpec,
+    },
     UpConvTranspose2x2 {
         w_f32_off: usize,
         b_f32_off: Option<usize>,
         c_in: usize,
         c_out: usize,
     },
-    UpConv1x1 { conv: Conv2dNhwcSpec },
+    UpConv1x1 {
+        conv: Conv2dNhwcSpec,
+    },
 }
 
 pub struct StableCascadeEngine {
@@ -4556,9 +4562,7 @@ pub struct StableCascadeEngine {
     c_cond: usize,
     c_clip_seq: usize,
     c_hidden: Vec<usize>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
 
     embed_conv: Conv2dNhwcSpec,
     clf_conv: Conv2dNhwcSpec,
@@ -4844,8 +4848,6 @@ impl StableCascadeEngine {
             c_clip_seq,
             c_hidden,
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             embed_conv,
             clf_conv,
             clip_txt_mapper,
@@ -4956,9 +4958,8 @@ impl StableCascadeEngine {
         s_txt: usize,
         clip_pooled_f32: Option<&[f32]>,
     ) -> Result<Vec<f32>> {
-        if self.parked {
-            self.resume_on_gpu(512 << 20)?;
-        }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let p = self.patch_size;
         let mut h = h_orig / p;
         let mut w = w_orig / p;
@@ -5002,7 +5003,7 @@ impl StableCascadeEngine {
         }
 
         let s_base = self.ensure_scratch(cur)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let be = Arc::clone(&self.backend);
         let stream = be.compute_stream();
 
@@ -5020,8 +5021,10 @@ impl StableCascadeEngine {
                                     let sy = y * p + ry;
                                     let sx = x * p + rx;
                                     let ch_out = (ci * p + ry) * p + rx;
-                                    let v = x_nchw_f32
-                                        [((bi * self.in_channels + ci) * h_orig + sy) * w_orig + sx];
+                                    let v = x_nchw_f32[((bi * self.in_channels + ci) * h_orig
+                                        + sy)
+                                        * w_orig
+                                        + sx];
                                     dst[ch_out] = bf16::from_f32(v).to_bits();
                                 }
                             }
@@ -5105,8 +5108,8 @@ impl StableCascadeEngine {
                                     let dst = &mut out_e[((bi * h + oy) * w + ox) * ec
                                         ..((bi * h + oy) * w + ox + 1) * ec];
                                     for ci in 0..ec {
-                                        let pl =
-                                            &ef[(sb * ec + ci) * eh * ew..(sb * ec + ci + 1) * eh * ew];
+                                        let pl = &ef[(sb * ec + ci) * eh * ew
+                                            ..(sb * ec + ci + 1) * eh * ew];
                                         let v = pl[y0 * ew + x0] * (1.0 - wy) * (1.0 - wx)
                                             + pl[y0 * ew + x1] * (1.0 - wy) * wx
                                             + pl[y1 * ew + x0] * wy * (1.0 - wx)
@@ -5322,10 +5325,8 @@ impl StableCascadeEngine {
                                                         + ch],
                                                 )
                                                 .to_f32();
-                                                acc += v
-                                                    * dw[ch * 9
-                                                        + (ky as usize) * 3
-                                                        + (kx as usize)];
+                                                acc += v * dw
+                                                    [ch * 9 + (ky as usize) * 3 + (kx as usize)];
                                             }
                                         }
                                         dst[ch] = bf16::from_f32(acc).to_bits();
@@ -5452,11 +5453,11 @@ impl StableCascadeEngine {
                             let aa = &a_acc[bi * c..(bi + 1) * c];
                             let bb = &b_acc[bi * c..(bi + 1) * c];
                             for p_i in 0..hw {
-                                let row =
-                                    &mut x_h[(bi * hw + p_i) * c..(bi * hw + p_i + 1) * c];
+                                let row = &mut x_h[(bi * hw + p_i) * c..(bi * hw + p_i + 1) * c];
                                 for ch in 0..*c {
                                     let xv = bf16::from_bits(row[ch]).to_f32();
-                                    row[ch] = bf16::from_f32(xv * (1.0 + aa[ch]) + bb[ch]).to_bits();
+                                    row[ch] =
+                                        bf16::from_f32(xv * (1.0 + aa[ch]) + bb[ch]).to_bits();
                                 }
                             }
                         }
@@ -5566,7 +5567,16 @@ impl StableCascadeEngine {
                             false,
                             stream,
                         )?;
-                        exec_dense_mat_bf16(&be, out_proj, w_base, tmp1, x_cur, x_cur, 1.0, b * hw)?;
+                        exec_dense_mat_bf16(
+                            &be,
+                            out_proj,
+                            w_base,
+                            tmp1,
+                            x_cur,
+                            x_cur,
+                            1.0,
+                            b * hw,
+                        )?;
                     }
                 }
                 Ok(())
@@ -5769,8 +5779,9 @@ impl StableCascadeEngine {
                             w_base.add(*w_f32_off) as *const f32,
                             ci_u * co_u * 4,
                         );
-                        let bf = b_f32_off
-                            .map(|o| std::slice::from_raw_parts(w_base.add(o) as *const f32, *co_u));
+                        let bf = b_f32_off.map(|o| {
+                            std::slice::from_raw_parts(w_base.add(o) as *const f32, *co_u)
+                        });
                         let nh = h * 2;
                         let nw = w * 2;
                         let mut u_out = vec![0u16; b * nh * nw * co_u];
@@ -5868,29 +5879,18 @@ impl ParkableStage for StableCascadeEngine {
         }
     }
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
             freed += v.mapped_bytes();
         }
         self.scratch_cap = 0;
-        freed +=
-            park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }

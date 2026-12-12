@@ -23,20 +23,20 @@ use crate::{
     image_backbones_ext::{
         AuraFlowEngine, GligenBoxPrompt, GligenFuserEngine, SanaImageEngine, StableCascadeEngine,
     },
-    ltx2::{Ltx2AvModel, LTX2_A_CH, LTX2_A_DIM, LTX2_A_FREQ, LTX2_NUM_LAYERS, LTX2_V_DIM, LTX2_V_IN_CH},
+    ltx2::{
+        Ltx2AvModel, LTX2_A_CH, LTX2_A_DIM, LTX2_A_FREQ, LTX2_NUM_LAYERS, LTX2_V_DIM, LTX2_V_IN_CH,
+    },
     minimax_h3::{H3Conditioning, MiniMaxH3ControlHook, MiniMaxH3Model},
     nextdit::{NextDiTControlHook, NextDiTEngine},
     qwen_image::{QwenBlockWiseControlHook, QwenImageEngine},
     sd3_hidream::{HiDreamEngine, Sd3MmditEngine},
-    three_d::{Hunyuan3DEngine, Trellis2Engine, TripoSplatEngine},
     structural_concat::{
         build_wan_start_end_subframe_mask_f32, build_wan_vace_context_f32,
         FluxStructuralConcatRunner, WanStructuralConcatRunner,
     },
+    three_d::{Hunyuan3DEngine, Trellis2Engine, TripoSplatEngine},
     unet::{ConvUNetEngine, UnetAttentionHook},
-    unet_control_ext::{
-        ControlLLLiteUnetEngine, T2IAdapterEngine, T2IAdapterResidualSlots,
-    },
+    unet_control_ext::{ControlLLLiteUnetEngine, T2IAdapterEngine, T2IAdapterResidualSlots},
     video_backbones_ext::{
         CogVideoX15Engine, CosmosEngine, HunyuanFramePackInput, HunyuanVideoEngine, Mochi1Engine,
     },
@@ -57,7 +57,9 @@ use dinkster_nn::{
     },
     orchestrator::ParkableStage,
     runtime_ext::AttentionConfig,
-    window_plan::{Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, JointWindow, WindowPlanLayer},
+    window_plan::{
+        Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, JointWindow, WindowPlanLayer,
+    },
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::{
@@ -559,7 +561,10 @@ impl Default for ControlSlotSpec {
 }
 
 /// Converts a 4D pixel hint `[N, H, W, C]` (ComfyUI NHWC) or `[N, C, H, W]` (PyTorch NCHW) into NCHW `[N, C, H, W]`.
-fn image_4d_to_nchw(data: &[f32], shape: &[usize]) -> Result<(Vec<f32>, usize, usize, usize, usize)> {
+fn image_4d_to_nchw(
+    data: &[f32],
+    shape: &[usize],
+) -> Result<(Vec<f32>, usize, usize, usize, usize)> {
     if shape.len() != 4 {
         bail!("Expected 4D image hint shape, got {:?}", shape);
     }
@@ -595,7 +600,10 @@ fn image_4d_to_nchw(data: &[f32], shape: &[usize]) -> Result<(Vec<f32>, usize, u
 }
 
 /// Converts a 4D RGB image (`[B, H, W, C]` or `[B, C, H, W]`) into NHWC `[B, H, W, C]` for `VisionEncoderEngine`.
-fn image_4d_to_nhwc(data: &[f32], shape: &[usize]) -> Result<(Vec<f32>, usize, usize, usize, usize)> {
+fn image_4d_to_nhwc(
+    data: &[f32],
+    shape: &[usize],
+) -> Result<(Vec<f32>, usize, usize, usize, usize)> {
     if shape.len() != 4 {
         bail!("Expected 4D RGB image shape, got {:?}", shape);
     }
@@ -632,7 +640,11 @@ fn image_4d_to_nhwc(data: &[f32], shape: &[usize]) -> Result<(Vec<f32>, usize, u
 
 /// Maps `(family, curr_sigma, max_sigma)` to ComfyUI normalized denoising progress `percent in [0.0, 1.0]`
 /// (`0.0` = noisy start, `1.0` = clean end).
-pub fn family_sigma_to_percent(family: DiffusionFamilyKind, curr_sigma: f32, max_sigma: f32) -> f32 {
+pub fn family_sigma_to_percent(
+    family: DiffusionFamilyKind,
+    curr_sigma: f32,
+    max_sigma: f32,
+) -> f32 {
     match family {
         DiffusionFamilyKind::ConvUNet | DiffusionFamilyKind::CogVideoX => {
             (1.0 - discrete_eps_sigma_to_timestep(curr_sigma) / 999.0).clamp(0.0, 1.0)
@@ -725,11 +737,17 @@ fn upload_slot_schedule_for_step(
             envelope.evaluate_step_grid(percent, 2, tot_f, t_slice, num_blocks, split_idx);
         let sf = t_slice.len().max(1);
         let uc_slice = lf2[sf..2 * sf].to_vec();
-        let any_nz = uc_slice.iter().any(|&v| v.abs() > 1e-8)
-            && bw.iter().any(|&v| v.abs() > 1e-8);
+        let any_nz = uc_slice.iter().any(|&v| v.abs() > 1e-8) && bw.iter().any(|&v| v.abs() > 1e-8);
         (uc_slice, bw, any_nz)
     } else {
-        envelope.evaluate_step_grid(percent, b_lanes.max(1), tot_f, t_slice, num_blocks, split_idx)
+        envelope.evaluate_step_grid(
+            percent,
+            b_lanes.max(1),
+            tot_f,
+            t_slice,
+            num_blocks,
+            split_idx,
+        )
     };
 
     if !active {
@@ -777,7 +795,10 @@ unsafe fn download_device_tensor_to_f32(
             backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut tmp), ptr)?;
             Ok(tmp.into_iter().map(|v| v.to_f32()).collect())
         }
-        other => bail!("download_device_tensor_to_f32: unsupported dtype {:?}", other),
+        other => bail!(
+            "download_device_tensor_to_f32: unsupported dtype {:?}",
+            other
+        ),
     }
 }
 
@@ -849,7 +870,10 @@ impl CondDeviceCache {
         }
         let bf: Vec<bf16> = vals.iter().map(|&v| bf16::from_f32(v)).collect();
         let need = (bf.len() * 2).max(256);
-        let realloc = slot_vmm.as_ref().map(|v| v.mapped_bytes() < need).unwrap_or(true);
+        let realloc = slot_vmm
+            .as_ref()
+            .map(|v| v.mapped_bytes() < need)
+            .unwrap_or(true);
         if realloc {
             *slot_vmm = None;
             *slot_vmm = Some(VmmAllocation::alloc(backend, need)?);
@@ -867,7 +891,13 @@ impl CondDeviceCache {
         &mut self,
         backend: &Arc<CudaBackend>,
         cond: &DiffusionConditioning,
-    ) -> Result<(*const c_void, u64, *const c_void, *const c_void, *const c_void)> {
+    ) -> Result<(
+        *const c_void,
+        u64,
+        *const c_void,
+        *const c_void,
+        *const c_void,
+    )> {
         let (ctx_ptr, ctx_fp) = Self::ensure_bf16_slot(
             backend,
             &mut self.ctx_fp,
@@ -914,7 +944,11 @@ impl CondDeviceCache {
                 }
                 let vmm = self.vace_vmm.as_ref().unwrap();
                 if !vc.is_empty() {
-                    vmm.copy_from_host_async(0, bytemuck::cast_slice(vc), backend.compute_stream())?;
+                    vmm.copy_from_host_async(
+                        0,
+                        bytemuck::cast_slice(vc),
+                        backend.compute_stream(),
+                    )?;
                 }
                 self.vace_fp = fp;
                 self.vace_len = vc.len();
@@ -1092,7 +1126,11 @@ pub trait DiffusionModel: ParkableStage + Send + 'static {
                 )
             }
             DiffusionFamilyKind::Wan | DiffusionFamilyKind::HunyuanVideo => {
-                let t = if sigma <= 1.0001 { sigma * 1000.0 } else { sigma };
+                let t = if sigma <= 1.0001 {
+                    sigma * 1000.0
+                } else {
+                    sigma
+                };
                 let ts = vec![t; shape.b.max(1)];
                 self.forward_raw_host_f32(
                     x_f32,
@@ -1318,7 +1356,9 @@ pub fn detect_diffusion_family(st: &SafetensorsFile) -> Result<DiffusionFamilyKi
         return Ok(DiffusionFamilyKind::StableCascade);
     }
 
-    if has_any("double_blocks.0.img_attn.qkv.weight") && !has_any("txt_in.individual_token_refiner.blocks.0.self_attn.qkv.weight") {
+    if has_any("double_blocks.0.img_attn.qkv.weight")
+        && !has_any("txt_in.individual_token_refiner.blocks.0.self_attn.qkv.weight")
+    {
         if has_any("distilled_guidance_layer.in_proj.weight") {
             return Ok(DiffusionFamilyKind::Chroma);
         }
@@ -1388,7 +1428,10 @@ pub fn load_any_diffusion_model_from_archive(
         }
         DiffusionFamilyKind::AuraFlow => {
             let eng = AuraFlowEngine::from_archive(backend, st)?;
-            Ok(Box::new(UnifiedAuraFlowModel::new(Arc::clone(backend), eng)))
+            Ok(Box::new(UnifiedAuraFlowModel::new(
+                Arc::clone(backend),
+                eng,
+            )))
         }
         DiffusionFamilyKind::Sana => {
             let eng = SanaImageEngine::from_archive(backend, st)?;
@@ -1407,7 +1450,10 @@ pub fn load_any_diffusion_model_from_archive(
         }
         DiffusionFamilyKind::QwenImage => {
             let eng = QwenImageEngine::from_archive(backend, st)?;
-            Ok(Box::new(UnifiedQwenImageModel::new(Arc::clone(backend), eng)))
+            Ok(Box::new(UnifiedQwenImageModel::new(
+                Arc::clone(backend),
+                eng,
+            )))
         }
         DiffusionFamilyKind::Wan => {
             let eng = WanEngine::from_archive(backend, st)?;
@@ -1437,7 +1483,10 @@ pub fn load_any_diffusion_model_from_archive(
         }
         DiffusionFamilyKind::ConvUNet => {
             let eng = ConvUNetEngine::from_archive(backend, st)?;
-            Ok(Box::new(UnifiedConvUNetModel::new(Arc::clone(backend), eng)))
+            Ok(Box::new(UnifiedConvUNetModel::new(
+                Arc::clone(backend),
+                eng,
+            )))
         }
         DiffusionFamilyKind::MiniMaxH3 => {
             let h3_headroom = (2560 << 20).min(backend.vram_budget_bytes() / 5);
@@ -1618,7 +1667,11 @@ pub fn sample_diffusion_model_dual_f32(
     }
     model.set_active_sample_sigmas(sigmas);
     let max_sigma = sigmas[0];
-    let eff_aud_t = if init_secondary_f32.is_empty() { 0 } else { aud_t };
+    let eff_aud_t = if init_secondary_f32.is_empty() {
+        0
+    } else {
+        aud_t
+    };
     let geo = shape.to_dual_latent_geometry(
         model.out_channels(),
         model.secondary_channels(),
@@ -1697,7 +1750,12 @@ pub fn sample_diffusion_model_dual_f32(
                         None
                     };
                     if let Some(ref ovr) = lane_ovr {
-                        let _ = self.model.update_hook_step_scales(sigma, self.max_sigma, 2, Some(ovr))?;
+                        let _ = self.model.update_hook_step_scales(
+                            sigma,
+                            self.max_sigma,
+                            2,
+                            Some(ovr),
+                        )?;
                     } else {
                         let _ = self.model.update_hook_step_scales(
                             sigma,
@@ -1790,100 +1848,105 @@ pub fn sample_diffusion_model_dual_f32(
                     let mut eff_v_holder: Option<Vec<f32>> = None;
                     let mut eff_a_holder: Option<Vec<f32>> = None;
                     // Crop MiniMax-H3 window keyframes/refs/masks (+ sequential warmup carry) when evaluating temporal sub-window:
-                    let cropped_cond_holder: Option<DiffusionConditioning> =
-                        if let Some(ref ext) = cond.h3_ext {
-                            if sub_f < self.full_frames || warmup_carry.is_some() {
-                                let mut c_ext = (**ext).clone();
-                                if sub_f < self.full_frames {
-                                    let pw = dinkster_nn::runtime_ext::PreparedMultimodalWindow {
-                                        video_indices: window.t_indices.clone(),
-                                        causal_anchor: if window.t_skip_front > 0 {
-                                            Some(window.eval_t_indices[0])
-                                        } else {
-                                            None
-                                        },
-                                        eval_video_indices: window.eval_t_indices.clone(),
-                                        audio_indices: window.secondary_t_indices.clone(),
-                                        audio_overlap: 0,
-                                    };
-                                    c_ext.h3_cond = crate::minimax_h3::crop_conditioning_for_window(
-                                        &c_ext.h3_cond,
-                                        &pw,
-                                        self.full_frames,
-                                        self.full_aud_t,
-                                    );
-                                }
-                                if let Some(carry) = warmup_carry {
-                                    let mut ev = x_win_primary.to_vec();
-                                    let mut ea = x_win_secondary.to_vec();
-                                    let hw = sub_h * sub_w;
-                                    if let Some(pm) = carry.primary_mask_1d {
-                                        for (ti, &m) in pm.iter().enumerate() {
-                                            if m < 0.5 && ti < sub_f {
-                                                for c in 0..24 {
-                                                    let base = (c * sub_f + ti) * hw;
-                                                    for px in 0..hw {
-                                                        ev[base + px] = crate::minimax_h3::VISUAL_COND_TIMESTEP
+                    let cropped_cond_holder: Option<DiffusionConditioning> = if let Some(ref ext) =
+                        cond.h3_ext
+                    {
+                        if sub_f < self.full_frames || warmup_carry.is_some() {
+                            let mut c_ext = (**ext).clone();
+                            if sub_f < self.full_frames {
+                                let pw = dinkster_nn::runtime_ext::PreparedMultimodalWindow {
+                                    video_indices: window.t_indices.clone(),
+                                    causal_anchor: if window.t_skip_front > 0 {
+                                        Some(window.eval_t_indices[0])
+                                    } else {
+                                        None
+                                    },
+                                    eval_video_indices: window.eval_t_indices.clone(),
+                                    audio_indices: window.secondary_t_indices.clone(),
+                                    audio_overlap: 0,
+                                };
+                                c_ext.h3_cond = crate::minimax_h3::crop_conditioning_for_window(
+                                    &c_ext.h3_cond,
+                                    &pw,
+                                    self.full_frames,
+                                    self.full_aud_t,
+                                );
+                            }
+                            if let Some(carry) = warmup_carry {
+                                let mut ev = x_win_primary.to_vec();
+                                let mut ea = x_win_secondary.to_vec();
+                                let hw = sub_h * sub_w;
+                                if let Some(pm) = carry.primary_mask_1d {
+                                    for (ti, &m) in pm.iter().enumerate() {
+                                        if m < 0.5 && ti < sub_f {
+                                            for c in 0..24 {
+                                                let base = (c * sub_f + ti) * hw;
+                                                for px in 0..hw {
+                                                    ev[base + px] = crate::minimax_h3::VISUAL_COND_TIMESTEP
                                                             * carry.clean_primary[base + px]
                                                             + (1.0 - crate::minimax_h3::VISUAL_COND_TIMESTEP)
                                                                 * carry.noise_primary[base + px];
-                                                    }
                                                 }
                                             }
-                                        }
-                                        if let Some(ref mut dm) = c_ext.h3_cond.denoise_mask {
-                                            let mhw = c_ext.h3_cond.denoise_mask_h * c_ext.h3_cond.denoise_mask_w;
-                                            for (ti, &m) in pm.iter().enumerate() {
-                                                if ti < sub_f {
-                                                    for px in 0..mhw {
-                                                        dm[ti * mhw + px] *= m;
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            c_ext.h3_cond.denoise_mask = Some(pm.to_vec());
-                                            c_ext.h3_cond.denoise_mask_h = 1;
-                                            c_ext.h3_cond.denoise_mask_w = 1;
                                         }
                                     }
-                                    if let Some(sm) = carry.secondary_mask_1d {
-                                        for (ti, &m) in sm.iter().enumerate() {
-                                            if m < 0.5 && ti < sub_aud_t {
-                                                for ch in 0..64 {
-                                                    let idx = ch * sub_aud_t + ti;
-                                                    if idx < ea.len() && idx < carry.clean_secondary.len() {
-                                                        ea[idx] = carry.clean_secondary[idx] / crate::minimax_h3::AUDIO_SCALE;
-                                                    }
+                                    if let Some(ref mut dm) = c_ext.h3_cond.denoise_mask {
+                                        let mhw = c_ext.h3_cond.denoise_mask_h
+                                            * c_ext.h3_cond.denoise_mask_w;
+                                        for (ti, &m) in pm.iter().enumerate() {
+                                            if ti < sub_f {
+                                                for px in 0..mhw {
+                                                    dm[ti * mhw + px] *= m;
                                                 }
                                             }
                                         }
-                                        if let Some(ref mut adm) = c_ext.h3_cond.audio_denoise_mask {
-                                            if adm.len() == 2 * sub_aud_t {
-                                                for (ti, &m) in sm.iter().enumerate() {
-                                                    adm[ti] *= m;
-                                                    adm[sub_aud_t + ti] *= m;
-                                                }
-                                            } else if adm.len() == sub_aud_t {
-                                                for (ti, &m) in sm.iter().enumerate() {
-                                                    adm[ti] *= m;
-                                                }
-                                            }
-                                        } else {
-                                            c_ext.h3_cond.audio_denoise_mask = Some(sm.to_vec());
-                                        }
+                                    } else {
+                                        c_ext.h3_cond.denoise_mask = Some(pm.to_vec());
+                                        c_ext.h3_cond.denoise_mask_h = 1;
+                                        c_ext.h3_cond.denoise_mask_w = 1;
                                     }
-                                    eff_v_holder = Some(ev);
-                                    eff_a_holder = Some(ea);
                                 }
-                                let mut cc = cond.clone();
-                                cc.h3_ext = Some(Arc::new(c_ext));
-                                Some(cc)
-                            } else {
-                                None
+                                if let Some(sm) = carry.secondary_mask_1d {
+                                    for (ti, &m) in sm.iter().enumerate() {
+                                        if m < 0.5 && ti < sub_aud_t {
+                                            for ch in 0..64 {
+                                                let idx = ch * sub_aud_t + ti;
+                                                if idx < ea.len()
+                                                    && idx < carry.clean_secondary.len()
+                                                {
+                                                    ea[idx] = carry.clean_secondary[idx]
+                                                        / crate::minimax_h3::AUDIO_SCALE;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(ref mut adm) = c_ext.h3_cond.audio_denoise_mask {
+                                        if adm.len() == 2 * sub_aud_t {
+                                            for (ti, &m) in sm.iter().enumerate() {
+                                                adm[ti] *= m;
+                                                adm[sub_aud_t + ti] *= m;
+                                            }
+                                        } else if adm.len() == sub_aud_t {
+                                            for (ti, &m) in sm.iter().enumerate() {
+                                                adm[ti] *= m;
+                                            }
+                                        }
+                                    } else {
+                                        c_ext.h3_cond.audio_denoise_mask = Some(sm.to_vec());
+                                    }
+                                }
+                                eff_v_holder = Some(ev);
+                                eff_a_holder = Some(ea);
                             }
+                            let mut cc = cond.clone();
+                            cc.h3_ext = Some(Arc::new(c_ext));
+                            Some(cc)
                         } else {
                             None
-                        };
+                        }
+                    } else {
+                        None
+                    };
                     let eff_cond = cropped_cond_holder.as_ref().unwrap_or(cond);
                     let eff_vp = eff_v_holder.as_deref().unwrap_or(x_win_primary);
                     let eff_vs = eff_a_holder.as_deref().unwrap_or(x_win_secondary);
@@ -1923,7 +1986,8 @@ pub fn sample_diffusion_model_dual_f32(
                 pos_cond,
                 neg_cond: tagged_neg.as_ref(),
             };
-            let res = guider.sample_windowed(&mut win_eval, &plan, &noise_p, &noise_s, sigmas, &geo);
+            let res =
+                guider.sample_windowed(&mut win_eval, &plan, &noise_p, &noise_s, sigmas, &geo);
             model.clear_window_plan();
             return res;
         }

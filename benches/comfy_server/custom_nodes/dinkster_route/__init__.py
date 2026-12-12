@@ -1,0 +1,90 @@
+"""ComfyUI nodes for measuring dinkster-runtime in the ComfyUI server.
+
+Measurement tooling for `benches/comfy_server/`, not product nodes. The route node sits
+between a model loader and its consumers; the rest of the workflow is the stock one.
+`DINKSTER_RUNTIME_PYTHON` names the directory holding the `dinkster_runtime` package and
+`DINKSTER_FFI_LIB` the built library.
+"""
+import os
+import sys
+
+import folder_paths
+
+
+class DinksterRuntimeRoute:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {"model": ("MODEL",)},
+            # `unet_name` alone names a file under diffusion_models; `folder` and `name`
+            # name one under either model folder.
+            "optional": {
+                "unet_name": ("STRING", {"default": ""}),
+                "folder": (["diffusion_models", "checkpoints"],),
+                "name": ("STRING", {"default": ""}),
+            },
+        }
+
+    RETURN_TYPES = ("MODEL",)
+    FUNCTION = "route"
+    CATEGORY = "benchmark"
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, unet_name="", folder="diffusion_models", name=""):
+        # ComfyUI validates a workflow before it runs any node, and this node runs after the
+        # text encoder. The disk starts on the checkpoint here, while the encoder works.
+        checkpoint = folder_paths.get_full_path(folder, name or unet_name)
+        if checkpoint is None:
+            return f"{name or unet_name} is not in {folder}"
+        _runtime().read_file_ahead(checkpoint)
+        return True
+
+    def route(self, model, unet_name="", folder="diffusion_models", name=""):
+        patch_dinkster_model = _runtime().patch_dinkster_model
+
+        checkpoint = folder_paths.get_full_path_or_raise(folder, name or unet_name)
+        patched, engine = patch_dinkster_model(model, checkpoint, attn_mode=os.environ.get("DINKSTER_ATTN_MODE", "flash"))
+        # The engine lives as long as the patched model does.
+        patched.model_options.setdefault("dinkster_runtime_engine", engine)
+        return (patched,)
+
+
+class DinksterSaveLatentTensors:
+    """Saves a latent's tensors for `benches/comfy_server/fidelity.py`. Unlike `SaveLatent` it
+    takes a latent with several tensors, such as video with audio."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"samples": ("LATENT",), "filename": ("STRING", {"default": "latent.safetensors"})}}
+
+    RETURN_TYPES = ()
+    FUNCTION = "save"
+    OUTPUT_NODE = True
+    CATEGORY = "benchmark"
+
+    def save(self, samples, filename):
+        from safetensors.torch import save_file
+
+        latent = samples["samples"]
+        tensors = latent.tensors if getattr(latent, "is_nested", False) else [latent]
+        save_file(
+            {f"tensor_{i}": t.detach().float().cpu().contiguous() for i, t in enumerate(tensors)},
+            os.path.join(folder_paths.get_output_directory(), filename),
+        )
+        return {}
+
+
+def _runtime():
+    package_dir = os.environ.get("DINKSTER_RUNTIME_PYTHON")
+    if package_dir and package_dir not in sys.path:
+        sys.path.insert(0, package_dir)
+    from dinkster_runtime import patcher
+
+    return patcher
+
+
+NODE_CLASS_MAPPINGS = {"DinksterRuntimeRoute": DinksterRuntimeRoute, "DinksterSaveLatentTensors": DinksterSaveLatentTensors}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "DinksterRuntimeRoute": "Route Model Through dinkster-runtime",
+    "DinksterSaveLatentTensors": "Save Latent Tensors For Fidelity",
+}

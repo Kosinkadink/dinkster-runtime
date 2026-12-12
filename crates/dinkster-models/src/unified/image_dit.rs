@@ -139,8 +139,15 @@ impl DiffusionModel for UnifiedFluxModel {
     fn mapped_vmm_bytes(&self) -> usize {
         let mut tot = self.engine.mapped_vmm_bytes();
         for slot in &self.control_slots {
-            if let FluxLoadedSlot::FluxControlNet { engine, table, hint_vmm, .. } = slot {
-                tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes() + hint_vmm.mapped_bytes();
+            if let FluxLoadedSlot::FluxControlNet {
+                engine,
+                table,
+                hint_vmm,
+                ..
+            } = slot
+            {
+                tot +=
+                    engine.mapped_vmm_bytes() + table.mapped_vmm_bytes() + hint_vmm.mapped_bytes();
             }
         }
         tot
@@ -198,7 +205,8 @@ impl DiffusionModel for UnifiedFluxModel {
                     } else {
                         hint.as_ref().clone()
                     };
-                    let hint_vmm = VmmAllocation::alloc(&self.backend, (hint_nchw.len() * 4).max(256))?;
+                    let hint_vmm =
+                        VmmAllocation::alloc(&self.backend, (hint_nchw.len() * 4).max(256))?;
                     hint_vmm.copy_from_host_async(
                         0,
                         bytemuck::cast_slice(&hint_nchw),
@@ -224,7 +232,8 @@ impl DiffusionModel for UnifiedFluxModel {
                         .as_ref()
                         .context("FluxRedux slot requires 'hint' image or SigLIP features")?;
                     let mut proj = FluxReduxProjector::load(&self.backend, ckpt)?;
-                    let (siglip_f32, b_redux, s_redux) = if let Some(ref vp) = spec.vision_ckpt_path {
+                    let (siglip_f32, b_redux, s_redux) = if let Some(ref vp) = spec.vision_ckpt_path
+                    {
                         let mut ve = VisionEncoderEngine::load(&self.backend, vp)?;
                         let (nhwc, b_i, h_i, w_i, c_i) = image_4d_to_nhwc(hint, &spec.hint_shape)?;
                         let vout = ve.encode_rgb_nhwc_f32(&nhwc, b_i, h_i, w_i, c_i, true)?;
@@ -233,7 +242,10 @@ impl DiffusionModel for UnifiedFluxModel {
                         let (b_r, s_r) = match spec.hint_shape.as_slice() {
                             &[b, s, _] => (b, s),
                             &[s, _] => (1, s),
-                            other => bail!("FluxRedux pre-encoded hint expected [B, S, D], got {:?}", other),
+                            other => bail!(
+                                "FluxRedux pre-encoded hint expected [B, S, D], got {:?}",
+                                other
+                            ),
                         };
                         (hint.as_ref().clone(), b_r, s_r)
                     };
@@ -262,9 +274,9 @@ impl DiffusionModel for UnifiedFluxModel {
                         let mut ve = VisionEncoderEngine::load(&self.backend, vp)?;
                         let (nhwc, b_i, h_i, w_i, c_i) = image_4d_to_nhwc(hint, &spec.hint_shape)?;
                         let vout = ve.encode_rgb_nhwc_f32(&nhwc, b_i, h_i, w_i, c_i, true)?;
-                        let layers = vout
-                            .uso_hidden_states
-                            .context("VisionEncoderEngine did not produce SigLIP USO hidden states")?;
+                        let layers = vout.uso_hidden_states.context(
+                            "VisionEncoderEngine did not produce SigLIP USO hidden states",
+                        )?;
                         (layers, vout.batch_size)
                     } else if spec.hint_shape.len() == 4 && spec.hint_shape[0] == 3 {
                         let b_i = spec.hint_shape[1];
@@ -331,18 +343,20 @@ impl DiffusionModel for UnifiedFluxModel {
                     });
                 }
                 "kontext_ref" | "kontext" | "reference_latent" => {
-                    let hint = spec
-                        .hint_f32
-                        .as_ref()
-                        .context("Flux kontext_ref slot requires 'hint' latent [B, 16, H_r, W_r]")?;
-                    if spec.hint_shape.len() != 4 || spec.hint_shape[1] != self.engine.out_channels() {
+                    let hint = spec.hint_f32.as_ref().context(
+                        "Flux kontext_ref slot requires 'hint' latent [B, 16, H_r, W_r]",
+                    )?;
+                    if spec.hint_shape.len() != 4
+                        || spec.hint_shape[1] != self.engine.out_channels()
+                    {
                         bail!(
                             "Flux kontext_ref hint expected [B, {}, H_r, W_r], got {:?}",
                             self.engine.out_channels(),
                             spec.hint_shape
                         );
                     }
-                    let (b_r, h_r, w_r) = (spec.hint_shape[0], spec.hint_shape[2], spec.hint_shape[3]);
+                    let (b_r, h_r, w_r) =
+                        (spec.hint_shape[0], spec.hint_shape[2], spec.hint_shape[3]);
                     let mut ref_data = hint.as_ref().clone();
                     if spec.apply_process_in {
                         if self.kind == DiffusionFamilyKind::Flux1 {
@@ -351,7 +365,8 @@ impl DiffusionModel for UnifiedFluxModel {
                             }
                         }
                     }
-                    let ref_vmm = VmmAllocation::alloc(&self.backend, (ref_data.len() * 4).max(256))?;
+                    let ref_vmm =
+                        VmmAllocation::alloc(&self.backend, (ref_data.len() * 4).max(256))?;
                     ref_vmm.copy_from_host_async(
                         0,
                         bytemuck::cast_slice(&ref_data),
@@ -426,8 +441,14 @@ impl DiffusionModel for UnifiedFluxModel {
             let p = self.engine.patch_size();
             let y0 = (tile_yx_patch_offset.0 * (p as f32)) / (fh.max(1) as f32);
             let x0 = (tile_yx_patch_offset.1 * (p as f32)) / (fw.max(1) as f32);
-            step_ss.y_norm = (y0.clamp(0.0, 1.0), (y0 + (shape.h as f32) / (fh.max(1) as f32)).clamp(0.0, 1.0));
-            step_ss.x_norm = (x0.clamp(0.0, 1.0), (x0 + (shape.w as f32) / (fw.max(1) as f32)).clamp(0.0, 1.0));
+            step_ss.y_norm = (
+                y0.clamp(0.0, 1.0),
+                (y0 + (shape.h as f32) / (fh.max(1) as f32)).clamp(0.0, 1.0),
+            );
+            step_ss.x_norm = (
+                x0.clamp(0.0, 1.0),
+                (x0 + (shape.w as f32) / (fw.max(1) as f32)).clamp(0.0, 1.0),
+            );
         }
 
         // 1. Optional Flux.1-Redux T5 context token extension & StructuralConcat channel expansion
@@ -445,7 +466,8 @@ impl DiffusionModel for UnifiedFluxModel {
                     envelope,
                 } => {
                     let (lf, bw, active) = if b_lanes == 1 && cond.is_uncond_lane {
-                        let (lf2, bw, _) = envelope.evaluate_step_grid(percent, 2, 1, &[0], 1, None);
+                        let (lf2, bw, _) =
+                            envelope.evaluate_step_grid(percent, 2, 1, &[0], 1, None);
                         let sc = lf2[1] * bw[0];
                         (vec![sc], vec![1.0], sc.abs() > 1e-8)
                     } else {
@@ -462,7 +484,9 @@ impl DiffusionModel for UnifiedFluxModel {
                             for li in 0..b_txt {
                                 let si = li % base_c.b_ctx.max(1);
                                 let chunk = base_c.s_txt * base_c.txt_dim;
-                                v.extend_from_slice(&base_c.context_f32[si * chunk..(si + 1) * chunk]);
+                                v.extend_from_slice(
+                                    &base_c.context_f32[si * chunk..(si + 1) * chunk],
+                                );
                             }
                             v
                         };
@@ -470,8 +494,8 @@ impl DiffusionModel for UnifiedFluxModel {
                         for li in 0..b_txt {
                             let ri = li % (*b_redux).max(1);
                             let sc = lf[li.min(lf.len() - 1)] * bw0;
-                            let r_slice =
-                                &redux_tokens_f32[ri * (*s_redux) * (*txt_dim)..(ri + 1) * (*s_redux) * (*txt_dim)];
+                            let r_slice = &redux_tokens_f32
+                                [ri * (*s_redux) * (*txt_dim)..(ri + 1) * (*s_redux) * (*txt_dim)];
                             for &rv in r_slice {
                                 scaled_redux.push(rv * sc);
                             }
@@ -535,7 +559,11 @@ impl DiffusionModel for UnifiedFluxModel {
                             )?
                         };
                         let need = (cat_f32.len() * 4).max(256);
-                        if concat_vmm.as_ref().map(|v| v.mapped_bytes() < need).unwrap_or(true) {
+                        if concat_vmm
+                            .as_ref()
+                            .map(|v| v.mapped_bytes() < need)
+                            .unwrap_or(true)
+                        {
                             *concat_vmm = Some(VmmAllocation::alloc(&self.backend, need)?);
                         }
                         let cv = concat_vmm.as_ref().unwrap();
@@ -604,8 +632,11 @@ impl DiffusionModel for UnifiedFluxModel {
                             n_single,
                             1.0,
                         )?;
-                        let (d_ops, s_ops) =
-                            cn.modulated_ops(n_double, n_single, table as *const ControlScheduleDeviceTable);
+                        let (d_ops, s_ops) = cn.modulated_ops(
+                            n_double,
+                            n_single,
+                            table as *const ControlScheduleDeviceTable,
+                        );
                         self.engine.add_modulated_control_ops(&d_ops, &s_ops);
                     }
                 }
@@ -616,7 +647,8 @@ impl DiffusionModel for UnifiedFluxModel {
                     envelope,
                 } => {
                     let (lf, bw, active) = if b_lanes == 1 && active_cond.is_uncond_lane {
-                        let (lf2, bw, _) = envelope.evaluate_step_grid(percent, 2, 1, &[0], 1, None);
+                        let (lf2, bw, _) =
+                            envelope.evaluate_step_grid(percent, 2, 1, &[0], 1, None);
                         let sc = lf2[1] * bw[0];
                         (vec![sc], vec![1.0], sc.abs() > 1e-8)
                     } else {
@@ -639,7 +671,8 @@ impl DiffusionModel for UnifiedFluxModel {
                     envelope,
                 } => {
                     let (_, _, active) = if b_lanes == 1 && active_cond.is_uncond_lane {
-                        let (lf2, bw, _) = envelope.evaluate_step_grid(percent, 2, 1, &[0], 1, None);
+                        let (lf2, bw, _) =
+                            envelope.evaluate_step_grid(percent, 2, 1, &[0], 1, None);
                         let sc = lf2[1] * bw[0];
                         (vec![sc], vec![1.0], sc.abs() > 1e-8)
                     } else {
@@ -730,8 +763,6 @@ impl DiffusionModel for UnifiedFluxModel {
         self.host_io.finish(&self.backend, out_elems)
     }
 }
-
-
 
 struct NextDiTLoadedSlot {
     engine: NextDiTFunControlEngine,
@@ -863,14 +894,30 @@ impl DiffusionModel for UnifiedNextDiTModel {
             let mut eng = NextDiTFunControlEngine::load(&self.backend, ckpt)?;
             let (b_c, c_c, h_lat, w_lat) = if !spec.hint_shape.is_empty() {
                 if spec.hint_shape.len() != 4 {
-                    bail!("NextDiT Fun control 'hint' expected 4D [B, C, H, W], got {:?}", spec.hint_shape);
+                    bail!(
+                        "NextDiT Fun control 'hint' expected 4D [B, C, H, W], got {:?}",
+                        spec.hint_shape
+                    );
                 }
-                (spec.hint_shape[0], spec.hint_shape[1], spec.hint_shape[2], spec.hint_shape[3])
+                (
+                    spec.hint_shape[0],
+                    spec.hint_shape[1],
+                    spec.hint_shape[2],
+                    spec.hint_shape[3],
+                )
             } else if !spec.inpaint_shape.is_empty() {
                 if spec.inpaint_shape.len() != 4 {
-                    bail!("NextDiT Fun control 'inpaint' expected 4D [B, C, H, W], got {:?}", spec.inpaint_shape);
+                    bail!(
+                        "NextDiT Fun control 'inpaint' expected 4D [B, C, H, W], got {:?}",
+                        spec.inpaint_shape
+                    );
                 }
-                (spec.inpaint_shape[0], 0, spec.inpaint_shape[2], spec.inpaint_shape[3])
+                (
+                    spec.inpaint_shape[0],
+                    0,
+                    spec.inpaint_shape[2],
+                    spec.inpaint_shape[3],
+                )
             } else {
                 bail!("NextDiT Fun control slot requires 'hint' or 'inpaint' latent tensor");
             };
@@ -1006,18 +1053,8 @@ impl DiffusionModel for UnifiedNextDiTModel {
             )
         } else {
             self.engine.forward_device(
-                x_dev,
-                b,
-                shape.c,
-                shape.h,
-                shape.w,
-                x_dtype,
-                timesteps,
-                ctx_ptr,
-                b_ctx,
-                cond.s_txt,
-                out_dev,
-                out_dtype,
+                x_dev, b, shape.c, shape.h, shape.w, x_dtype, timesteps, ctx_ptr, b_ctx,
+                cond.s_txt, out_dev, out_dtype,
             )
         };
         self.engine.clear_control_hooks();
@@ -1050,8 +1087,6 @@ impl DiffusionModel for UnifiedNextDiTModel {
         self.host_io.finish(&self.backend, out_elems)
     }
 }
-
-
 
 enum QwenLoadedSlot {
     InstantXControlNet {
@@ -1183,14 +1218,28 @@ impl DiffusionModel for UnifiedQwenImageModel {
         let mut tot = self.engine.mapped_vmm_bytes();
         for slot in &self.control_slots {
             match slot {
-                QwenLoadedSlot::InstantXControlNet { engine, table, hint_vmm, .. } => {
-                    tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes() + hint_vmm.mapped_bytes();
+                QwenLoadedSlot::InstantXControlNet {
+                    engine,
+                    table,
+                    hint_vmm,
+                    ..
+                } => {
+                    tot += engine.mapped_vmm_bytes()
+                        + table.mapped_vmm_bytes()
+                        + hint_vmm.mapped_bytes();
                 }
                 QwenLoadedSlot::DiffSynthBlockWise { engine, table, .. } => {
                     tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes();
                 }
-                QwenLoadedSlot::FunControl { engine, table, hint_vmm, .. } => {
-                    tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes() + hint_vmm.mapped_bytes();
+                QwenLoadedSlot::FunControl {
+                    engine,
+                    table,
+                    hint_vmm,
+                    ..
+                } => {
+                    tot += engine.mapped_vmm_bytes()
+                        + table.mapped_vmm_bytes()
+                        + hint_vmm.mapped_bytes();
                 }
             }
         }
@@ -1267,7 +1316,8 @@ impl DiffusionModel for UnifiedQwenImageModel {
                             other
                         ),
                     };
-                    let mut eng = QwenImageDiffSynthBlockWiseEngine::from_archive(&self.backend, &st)?;
+                    let mut eng =
+                        QwenImageDiffSynthBlockWiseEngine::from_archive(&self.backend, &st)?;
                     eng.prepare_latent_hint_host_f32(
                         hint,
                         spec.mask_f32.as_deref().map(|v| v.as_slice()),
@@ -1294,7 +1344,9 @@ impl DiffusionModel for UnifiedQwenImageModel {
                             _ => None,
                         }
                     };
-                    let (b_h, hint_c_raw, h_lat, w_lat) = if let Some(d4) = norm_4d(&spec.hint_shape) {
+                    let (b_h, hint_c_raw, h_lat, w_lat) = if let Some(d4) =
+                        norm_4d(&spec.hint_shape)
+                    {
                         d4
                     } else if let Some((b, _c, h, w)) = norm_4d(&spec.inpaint_shape) {
                         (b, 0, h, w)
@@ -1306,14 +1358,13 @@ impl DiffusionModel for UnifiedQwenImageModel {
                         || spec.mask_f32.is_some()
                         || hint_c_raw == 33
                     {
-                        if hint_c_raw == 33
-                            && spec.inpaint_f32.is_none()
-                            && spec.mask_f32.is_none()
+                        if hint_c_raw == 33 && spec.inpaint_f32.is_none() && spec.mask_f32.is_none()
                         {
                             let mut h33 = spec.hint_f32.as_ref().unwrap().as_ref().clone();
                             if spec.apply_process_in {
                                 for bi in 0..b_h {
-                                    let mut c16 = h33[bi * 33 * hw..bi * 33 * hw + 16 * hw].to_vec();
+                                    let mut c16 =
+                                        h33[bi * 33 * hw..bi * 33 * hw + 16 * hw].to_vec();
                                     wan_process_latent_in_inplace(&mut c16, 1, 16, hw)?;
                                     h33[bi * 33 * hw..bi * 33 * hw + 16 * hw].copy_from_slice(&c16);
                                     let mut i16 =
@@ -1337,12 +1388,17 @@ impl DiffusionModel for UnifiedQwenImageModel {
                                 }
                             }
                             for bi in 0..b_h {
-                                let m_dst = &mut full33[bi * 33 * hw + 16 * hw..bi * 33 * hw + 17 * hw];
+                                let m_dst =
+                                    &mut full33[bi * 33 * hw + 16 * hw..bi * 33 * hw + 17 * hw];
                                 if let Some(ref mf) = spec.mask_f32 {
                                     let m_bi = (bi * hw).min(mf.len().saturating_sub(hw));
                                     for p in 0..hw {
                                         let mv = mf[m_bi + p];
-                                        m_dst[p] = if spec.inpaint_mask_is_regen { 1.0 - mv } else { mv };
+                                        m_dst[p] = if spec.inpaint_mask_is_regen {
+                                            1.0 - mv
+                                        } else {
+                                            mv
+                                        };
                                     }
                                 } else if spec.inpaint_f32.is_some() {
                                     m_dst.fill(1.0);
@@ -1504,9 +1560,10 @@ impl DiffusionModel for UnifiedQwenImageModel {
                             main_layers,
                             1.0,
                         )?;
-                        mod_ops_accum.extend(
-                            cn.modulated_ops(main_layers, table as *const ControlScheduleDeviceTable),
-                        );
+                        mod_ops_accum.extend(cn.modulated_ops(
+                            main_layers,
+                            table as *const ControlScheduleDeviceTable,
+                        ));
                     }
                 }
                 QwenLoadedSlot::DiffSynthBlockWise {
@@ -1570,9 +1627,10 @@ impl DiffusionModel for UnifiedQwenImageModel {
                             shape.w,
                             1.0,
                         )?;
-                        mod_ops_accum.extend(
-                            fc.modulated_ops(main_layers, table as *const ControlScheduleDeviceTable),
-                        );
+                        mod_ops_accum.extend(fc.modulated_ops(
+                            main_layers,
+                            table as *const ControlScheduleDeviceTable,
+                        ));
                     }
                 }
             }
@@ -1610,15 +1668,7 @@ impl DiffusionModel for UnifiedQwenImageModel {
             )
         } else {
             self.engine.forward_device(
-                x_dev,
-                x_dtype,
-                timesteps,
-                ctx_ptr,
-                cond.s_txt,
-                out_dev,
-                out_dtype,
-                b,
-                shape.h,
+                x_dev, x_dtype, timesteps, ctx_ptr, cond.s_txt, out_dev, out_dtype, b, shape.h,
                 shape.w,
             )
         };
@@ -1910,18 +1960,19 @@ impl DiffusionModel for UnifiedHiDreamModel {
                 .to_ascii_lowercase();
             match kind.as_str() {
                 "edit_image_cond" | "image_cond" | "reference_latent" | "structural_concat" => {
-                    let hint = spec
-                        .hint_f32
-                        .as_ref()
-                        .context("HiDream-E1 edit_image_cond requires 'hint' latent [B, 16, H, W]")?;
-                    if spec.hint_shape.len() != 4 || spec.hint_shape[1] != self.engine.in_channels() {
+                    let hint = spec.hint_f32.as_ref().context(
+                        "HiDream-E1 edit_image_cond requires 'hint' latent [B, 16, H, W]",
+                    )?;
+                    if spec.hint_shape.len() != 4 || spec.hint_shape[1] != self.engine.in_channels()
+                    {
                         bail!(
                             "HiDream-E1 edit_image_cond expected [B, {}, H, W], got {:?}",
                             self.engine.in_channels(),
                             spec.hint_shape
                         );
                     }
-                    let (b_r, h_r, w_r) = (spec.hint_shape[0], spec.hint_shape[2], spec.hint_shape[3]);
+                    let (b_r, h_r, w_r) =
+                        (spec.hint_shape[0], spec.hint_shape[2], spec.hint_shape[3]);
                     let mut data = hint.as_ref().clone();
                     if spec.apply_process_in {
                         for v in &mut data {
@@ -1960,8 +2011,9 @@ impl DiffusionModel for UnifiedHiDreamModel {
     ) -> Result<()> {
         self.step_state.sigma = curr_sigma;
         self.step_state.max_sigma = max_sigma;
-        self.step_state.percent = step_percent_override
-            .unwrap_or_else(|| family_sigma_to_percent(DiffusionFamilyKind::HiDream, curr_sigma, max_sigma));
+        self.step_state.percent = step_percent_override.unwrap_or_else(|| {
+            family_sigma_to_percent(DiffusionFamilyKind::HiDream, curr_sigma, max_sigma)
+        });
         self.step_state.percent_explicit = step_percent_override.is_some();
         Ok(())
     }
@@ -1982,7 +2034,9 @@ impl DiffusionModel for UnifiedHiDreamModel {
         let b_lanes = (shape.b * shape.f).max(1);
         self.engine.clear_edit_image_cond();
         if let Some((ref vmm, b_r, h_r, w_r, ref env)) = self.edit_cond_vmm {
-            let pct = self.step_state.effective_percent(DiffusionFamilyKind::HiDream, timesteps);
+            let pct = self
+                .step_state
+                .effective_percent(DiffusionFamilyKind::HiDream, timesteps);
             let (_, _, active) = if b_lanes == 1 && cond.is_uncond_lane {
                 let (lf2, bw, _) = env.evaluate_step_grid(pct, 2, 1, &[0], 1, None);
                 let sc = lf2[1] * bw[0];
@@ -1996,17 +2050,8 @@ impl DiffusionModel for UnifiedHiDreamModel {
             }
         }
         let res = self.engine.forward_device(
-            x_dev,
-            x_dtype,
-            timesteps,
-            ctx_ptr,
-            cond.s_txt,
-            y_ptr,
-            out_dev,
-            out_dtype,
-            b_lanes,
-            shape.h,
-            shape.w,
+            x_dev, x_dtype, timesteps, ctx_ptr, cond.s_txt, y_ptr, out_dev, out_dtype, b_lanes,
+            shape.h, shape.w,
         );
         self.engine.clear_edit_image_cond();
         res
@@ -2143,15 +2188,7 @@ impl DiffusionModel for UnifiedAuraFlowModel {
         let (ctx_ptr, _, _, _, _) = self.cond_cache.ensure_cond(&self.backend, cond)?;
         let b_lanes = (shape.b * shape.f).max(1);
         self.engine.forward_device(
-            x_dev,
-            x_dtype,
-            timesteps,
-            ctx_ptr,
-            cond.s_txt,
-            out_dev,
-            out_dtype,
-            b_lanes,
-            shape.h,
+            x_dev, x_dtype, timesteps, ctx_ptr, cond.s_txt, out_dev, out_dtype, b_lanes, shape.h,
             shape.w,
         )
     }
@@ -2284,15 +2321,7 @@ impl DiffusionModel for UnifiedSanaModel {
         let (ctx_ptr, _, _, _, _) = self.cond_cache.ensure_cond(&self.backend, cond)?;
         let b_lanes = (shape.b * shape.f).max(1);
         self.engine.forward_device(
-            x_dev,
-            x_dtype,
-            timesteps,
-            ctx_ptr,
-            cond.s_txt,
-            out_dev,
-            out_dtype,
-            b_lanes,
-            shape.h,
+            x_dev, x_dtype, timesteps, ctx_ptr, cond.s_txt, out_dev, out_dtype, b_lanes, shape.h,
             shape.w,
         )
     }
@@ -2406,7 +2435,10 @@ impl DiffusionModel for UnifiedStableCascadeModel {
                 .as_ref()
                 .context("StableCascade StageB effnet slot requires 'hint' [B, 16, H_p, W_p]")?;
             if spec.hint_shape.len() != 4 {
-                bail!("StableCascade effnet expected 4D shape, got {:?}", spec.hint_shape);
+                bail!(
+                    "StableCascade effnet expected 4D shape, got {:?}",
+                    spec.hint_shape
+                );
             }
             self.engine.set_stage_b_effnet(
                 hint.as_ref().clone(),

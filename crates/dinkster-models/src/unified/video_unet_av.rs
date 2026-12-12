@@ -206,7 +206,10 @@ impl DiffusionModel for UnifiedWanModel {
                         .as_ref()
                         .context("WanUni3C slot requires 'hint' render latent tensor")?;
                     if spec.hint_shape.len() != 5 {
-                        bail!("WanUni3C hint expected 5D [B, C, F, H, W], got {:?}", spec.hint_shape);
+                        bail!(
+                            "WanUni3C hint expected 5D [B, C, F, H, W], got {:?}",
+                            spec.hint_shape
+                        );
                     }
                     let (b_c, c_r, f_l, h_l, w_l) = (
                         spec.hint_shape[0],
@@ -240,7 +243,10 @@ impl DiffusionModel for UnifiedWanModel {
                         .as_ref()
                         .context("WanVace slot requires 'hint' (96-ch VACE context or 16-ch inactive latent)")?;
                     if spec.hint_shape.len() != 5 {
-                        bail!("WanVace hint expected 5D [B, C, T, H, W], got {:?}", spec.hint_shape);
+                        bail!(
+                            "WanVace hint expected 5D [B, C, T, H, W], got {:?}",
+                            spec.hint_shape
+                        );
                     }
                     let (b_v, c_v, t_l, h_l, w_l) = (
                         spec.hint_shape[0],
@@ -287,9 +293,19 @@ impl DiffusionModel for UnifiedWanModel {
                         bail!("Wan model in_dim == out_dim (no Fun Control extra channels)");
                     }
                     let (b_c, t_l, h_l, w_l) = if spec.hint_shape.len() == 5 {
-                        (spec.hint_shape[0], spec.hint_shape[2], spec.hint_shape[3], spec.hint_shape[4])
+                        (
+                            spec.hint_shape[0],
+                            spec.hint_shape[2],
+                            spec.hint_shape[3],
+                            spec.hint_shape[4],
+                        )
                     } else if spec.inpaint_shape.len() == 5 {
-                        (spec.inpaint_shape[0], spec.inpaint_shape[2], spec.inpaint_shape[3], spec.inpaint_shape[4])
+                        (
+                            spec.inpaint_shape[0],
+                            spec.inpaint_shape[2],
+                            spec.inpaint_shape[3],
+                            spec.inpaint_shape[4],
+                        )
                     } else {
                         bail!("wan_fun_control slot requires 5D 'hint' (control_video_latent) or 'inpaint' (start_latent)");
                     };
@@ -326,7 +342,10 @@ impl DiffusionModel for UnifiedWanModel {
                         concat_vmm: None,
                     });
                 }
-                "structural_concat" | "wan_structural_concat" | "wan_i2v" | "wan_flf2v"
+                "structural_concat"
+                | "wan_structural_concat"
+                | "wan_i2v"
+                | "wan_flf2v"
                 | "wan_inpaint" => {
                     if extra_ch == 0 {
                         bail!("Wan model in_dim == out_dim (no structural_concat extra channels)");
@@ -391,16 +410,16 @@ impl DiffusionModel for UnifiedWanModel {
                         } else {
                             None
                         };
-                        let mask_pair: Option<(&[f32], usize)> =
-                            if let Some(ref mf) = spec.mask_f32 {
-                                let hw = (h_l * w_l).max(1);
-                                let f_m = mf.len() / hw;
-                                Some((mf.as_slice(), f_m))
-                            } else if let Some(ref sm) = synth_mask {
-                                Some((sm.as_slice(), t_l * 4))
-                            } else {
-                                None
-                            };
+                        let mask_pair: Option<(&[f32], usize)> = if let Some(ref mf) = spec.mask_f32
+                        {
+                            let hw = (h_l * w_l).max(1);
+                            let f_m = mf.len() / hw;
+                            Some((mf.as_slice(), f_m))
+                        } else if let Some(ref sm) = synth_mask {
+                            Some((sm.as_slice(), t_l * 4))
+                        } else {
+                            None
+                        };
                         let mask_idx = if spec.concat_mask_index > 0 {
                             spec.concat_mask_index
                         } else if c_img == 2 * lat_dim && extra_ch == 2 * lat_dim + 4 {
@@ -429,10 +448,9 @@ impl DiffusionModel for UnifiedWanModel {
                     });
                 }
                 "wan_camera" | "camera" => {
-                    let rays = spec
-                        .hint_f32
-                        .as_ref()
-                        .context("WanCamera slot requires 'hint' Plucker ray tensor [B, 6|24|1536, F, H, W]")?;
+                    let rays = spec.hint_f32.as_ref().context(
+                        "WanCamera slot requires 'hint' Plucker ray tensor [B, 6|24|1536, F, H, W]",
+                    )?;
                     if spec.hint_shape.len() != 5 {
                         bail!(
                             "WanCamera hint expected 5D [B, C, F, H, W], got {:?}",
@@ -483,10 +501,9 @@ impl DiffusionModel for UnifiedWanModel {
                     if extra_ch == 0 {
                         bail!("WanMove requires an I2V Wan checkpoint with extra concat channels");
                     }
-                    let concat_lat = spec
-                        .hint_f32
-                        .as_ref()
-                        .context("WanMove slot requires 'hint' 5D concat_latent_image [B, 16, F, H, W]")?;
+                    let concat_lat = spec.hint_f32.as_ref().context(
+                        "WanMove slot requires 'hint' 5D concat_latent_image [B, 16, F, H, W]",
+                    )?;
                     if spec.hint_shape.len() != 5 {
                         bail!(
                             "WanMove hint expected 5D [B, C, F, H, W], got {:?}",
@@ -670,12 +687,11 @@ impl DiffusionModel for UnifiedWanModel {
                             tmp_r.envelope.start_percent = 0.0;
                             tmp_r.envelope.end_percent = 1.0;
                             tmp_r.envelope.timestep_keyframes = None;
-                            tmp_r.envelope.latent_keyframes = Some(
-                                dinkster_nn::control_slots::ControlLatentKeyframeGroup {
+                            tmp_r.envelope.latent_keyframes =
+                                Some(dinkster_nn::control_slots::ControlLatentKeyframeGroup {
                                     index_strengths: lkf,
                                     default_strength: 0.0,
-                                },
-                            );
+                                });
                             tmp_r.concat_with_noisy_x(
                                 &x_host,
                                 b_lanes,
@@ -703,7 +719,11 @@ impl DiffusionModel for UnifiedWanModel {
                             )?
                         };
                         let need = (cat_f32.len() * 4).max(256);
-                        if concat_vmm.as_ref().map(|v| v.mapped_bytes() < need).unwrap_or(true) {
+                        if concat_vmm
+                            .as_ref()
+                            .map(|v| v.mapped_bytes() < need)
+                            .unwrap_or(true)
+                        {
                             *concat_vmm = Some(VmmAllocation::alloc(&self.backend, need)?);
                         }
                         let cv = concat_vmm.as_ref().unwrap();
@@ -787,12 +807,17 @@ impl DiffusionModel for UnifiedWanModel {
                                 let r_take = (*c_render).min(c_need - x_take);
                                 let r_off = ri * (*c_render) * fhw;
                                 let d_r = d_l + (c_need - r_take) * fhw;
-                                packed[d_r..d_r + r_take * fhw]
-                                    .copy_from_slice(&render_latent_f32[r_off..r_off + r_take * fhw]);
+                                packed[d_r..d_r + r_take * fhw].copy_from_slice(
+                                    &render_latent_f32[r_off..r_off + r_take * fhw],
+                                );
                             }
                         }
                         let need = (packed.len() * 4).max(256);
-                        if ctrl_in_vmm.as_ref().map(|v| v.mapped_bytes() < need).unwrap_or(true) {
+                        if ctrl_in_vmm
+                            .as_ref()
+                            .map(|v| v.mapped_bytes() < need)
+                            .unwrap_or(true)
+                        {
                             *ctrl_in_vmm = Some(VmmAllocation::alloc(&self.backend, need)?);
                         }
                         let cv = ctrl_in_vmm.as_ref().unwrap();
@@ -849,9 +874,7 @@ impl DiffusionModel for UnifiedWanModel {
                         && envelope.strength.abs() > 1e-8
                     {
                         let aud = if cond.is_uncond_lane {
-                            audio_f32
-                                .as_ref()
-                                .map(|a| Arc::new(vec![0.0f32; a.len()]))
+                            audio_f32.as_ref().map(|a| Arc::new(vec![0.0f32; a.len()]))
                         } else {
                             audio_f32.clone()
                         };
@@ -981,7 +1004,6 @@ impl DiffusionModel for UnifiedWanModel {
         self.host_io.finish(&self.backend, out_elems)
     }
 }
-
 
 enum ConvUnetLoadedSlot {
     UnetControlNet {
@@ -1164,8 +1186,15 @@ impl DiffusionModel for UnifiedConvUNetModel {
         let mut tot = self.engine.mapped_vmm_bytes();
         for slot in &self.control_slots {
             match slot {
-                ConvUnetLoadedSlot::UnetControlNet { engine, table, hint_vmm, .. } => {
-                    tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes() + hint_vmm.mapped_bytes();
+                ConvUnetLoadedSlot::UnetControlNet {
+                    engine,
+                    table,
+                    hint_vmm,
+                    ..
+                } => {
+                    tot += engine.mapped_vmm_bytes()
+                        + table.mapped_vmm_bytes()
+                        + hint_vmm.mapped_bytes();
                 }
                 ConvUnetLoadedSlot::T2IAdapter { engine, table, .. } => {
                     tot += engine.mapped_vmm_bytes() + table.mapped_vmm_bytes();
@@ -1235,7 +1264,8 @@ impl DiffusionModel for UnifiedConvUNetModel {
                         .hint_f32
                         .as_ref()
                         .context("UnetControlNet slot requires 'hint' image tensor")?;
-                    let (hint_nchw, n_h, _c_h, h_h, w_h) = image_4d_to_nchw(hint, &spec.hint_shape)?;
+                    let (hint_nchw, n_h, _c_h, h_h, w_h) =
+                        image_4d_to_nchw(hint, &spec.hint_shape)?;
                     let mut eng = UnetControlNetEngine::load(&self.backend, ckpt)?;
                     eng.set_union_control_type(spec.union_control_type);
                     eng.set_zero_noisy_x(spec.zero_noisy_x);
@@ -1318,41 +1348,41 @@ impl DiffusionModel for UnifiedConvUNetModel {
                         .as_ref()
                         .context("IpAdapter slot requires 'hint' RGB image or CLIP features")?;
                     let mut eng = IpAdapterEngine::load(&self.backend, ckpt)?;
-                    let (cond_clip, uncond_clip_opt, b_prompt, s_in) =
-                        if let Some(ref vp) = spec.vision_ckpt_path {
-                            let mut ve = VisionEncoderEngine::load(&self.backend, vp)?;
-                            let (nhwc, b_i, h_i, w_i, c_i) =
-                                image_4d_to_nhwc(hint, &spec.hint_shape)?;
-                            let vout = ve.encode_rgb_nhwc_f32(&nhwc, b_i, h_i, w_i, c_i, true)?;
-                            if eng.is_plus() {
-                                let uc = if let Some(ref uh) = spec.uncond_hint_f32 {
-                                    if spec.uncond_hint_shape.len() == 4 {
-                                        let (u_nhwc, ub, uh_i, uw_i, uc_i) =
-                                            image_4d_to_nhwc(uh, &spec.uncond_hint_shape)?;
-                                        ve.encode_rgb_nhwc_f32(&u_nhwc, ub, uh_i, uw_i, uc_i, true)?
-                                            .penultimate_hidden_states
-                                    } else {
-                                        uh.as_ref().clone()
-                                    }
-                                } else {
-                                    // `IP-Adapter-Plus` uncond = black `[1, img_sz, img_sz, 3]` zero image through `CLIPVision`.
-                                    let sz = ve.image_size();
-                                    let black = vec![0.0f32; sz * sz * 3];
-                                    ve.encode_rgb_nhwc_f32(&black, 1, sz, sz, 3, true)?
+                    let (cond_clip, uncond_clip_opt, b_prompt, s_in) = if let Some(ref vp) =
+                        spec.vision_ckpt_path
+                    {
+                        let mut ve = VisionEncoderEngine::load(&self.backend, vp)?;
+                        let (nhwc, b_i, h_i, w_i, c_i) = image_4d_to_nhwc(hint, &spec.hint_shape)?;
+                        let vout = ve.encode_rgb_nhwc_f32(&nhwc, b_i, h_i, w_i, c_i, true)?;
+                        if eng.is_plus() {
+                            let uc = if let Some(ref uh) = spec.uncond_hint_f32 {
+                                if spec.uncond_hint_shape.len() == 4 {
+                                    let (u_nhwc, ub, uh_i, uw_i, uc_i) =
+                                        image_4d_to_nhwc(uh, &spec.uncond_hint_shape)?;
+                                    ve.encode_rgb_nhwc_f32(&u_nhwc, ub, uh_i, uw_i, uc_i, true)?
                                         .penultimate_hidden_states
-                                };
-                                (
-                                    vout.penultimate_hidden_states,
-                                    Some(uc),
-                                    vout.batch_size,
-                                    vout.seq_len,
-                                )
+                                } else {
+                                    uh.as_ref().clone()
+                                }
                             } else {
-                                let uc = spec.uncond_hint_f32.as_ref().map(|u| u.as_ref().clone());
-                                (vout.image_embeds, uc, vout.batch_size, 1usize)
-                            }
+                                // `IP-Adapter-Plus` uncond = black `[1, img_sz, img_sz, 3]` zero image through `CLIPVision`.
+                                let sz = ve.image_size();
+                                let black = vec![0.0f32; sz * sz * 3];
+                                ve.encode_rgb_nhwc_f32(&black, 1, sz, sz, 3, true)?
+                                    .penultimate_hidden_states
+                            };
+                            (
+                                vout.penultimate_hidden_states,
+                                Some(uc),
+                                vout.batch_size,
+                                vout.seq_len,
+                            )
                         } else {
-                            let (bp, sin) = match spec.hint_shape.as_slice() {
+                            let uc = spec.uncond_hint_f32.as_ref().map(|u| u.as_ref().clone());
+                            (vout.image_embeds, uc, vout.batch_size, 1usize)
+                        }
+                    } else {
+                        let (bp, sin) = match spec.hint_shape.as_slice() {
                                 &[b, s, _] => (b, s),
                                 &[b, _] => (b, 1),
                                 other => bail!(
@@ -1360,9 +1390,9 @@ impl DiffusionModel for UnifiedConvUNetModel {
                                     other
                                 ),
                             };
-                            let uc = spec.uncond_hint_f32.as_ref().map(|u| u.as_ref().clone());
-                            (hint.as_ref().clone(), uc, bp, sin)
-                        };
+                        let uc = spec.uncond_hint_f32.as_ref().map(|u| u.as_ref().clone());
+                        (hint.as_ref().clone(), uc, bp, sin)
+                    };
                     eng.prepare_for_unet(
                         &self.engine,
                         &cond_clip,
@@ -1379,10 +1409,9 @@ impl DiffusionModel for UnifiedConvUNetModel {
                     });
                 }
                 "reference_only" | "reference" => {
-                    let hint = spec
-                        .hint_f32
-                        .as_ref()
-                        .context("ReferenceOnly slot requires 'hint' reference latent [B, 4, H, W]")?;
+                    let hint = spec.hint_f32.as_ref().context(
+                        "ReferenceOnly slot requires 'hint' reference latent [B, 4, H, W]",
+                    )?;
                     if spec.hint_shape.len() != 4 {
                         bail!(
                             "ReferenceOnly 'hint' expected 4D [B, 4, H, W] latent, got {:?}",
@@ -1735,7 +1764,8 @@ impl DiffusionModel for UnifiedConvUNetModel {
                         gligen_eng.resume_on_gpu(256 << 20)?;
                     }
                     let (lf, bw, active) = if b_lanes == 1 && cond.is_uncond_lane {
-                        let (lf2, bw, _) = envelope.evaluate_step_grid(percent, 2, 1, &[0], 1, None);
+                        let (lf2, bw, _) =
+                            envelope.evaluate_step_grid(percent, 2, 1, &[0], 1, None);
                         let sc = lf2[1] * bw[0];
                         (vec![sc], vec![1.0], sc.abs() > 1e-8)
                     } else {
@@ -2257,9 +2287,9 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
         }
         let sigma = timesteps.first().copied().unwrap_or(1.0);
         if !self.step_state.percent_explicit {
-            self.step_state.percent =
-                self.step_state
-                    .effective_percent(DiffusionFamilyKind::MiniMaxH3, timesteps);
+            self.step_state.percent = self
+                .step_state
+                .effective_percent(DiffusionFamilyKind::MiniMaxH3, timesteps);
         }
         let (refined, tags, mut h3_cond, attn) = self.resolve_refined_text_and_tags(cond)?;
         if let Some((fh, fw)) = full_spatial_hw {

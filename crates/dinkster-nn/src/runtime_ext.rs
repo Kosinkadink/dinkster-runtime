@@ -54,11 +54,12 @@ impl SequenceLayout {
         if mode == SinkConditioning::Off {
             return ((0, 0), (0, 0));
         }
-        let Some(vid) = self
-            .segments
-            .iter()
-            .find(|s| matches!(s.kind, SegmentKind::Video3D { .. } | SegmentKind::Image2D { .. }))
-        else {
+        let Some(vid) = self.segments.iter().find(|s| {
+            matches!(
+                s.kind,
+                SegmentKind::Video3D { .. } | SegmentKind::Image2D { .. }
+            )
+        }) else {
             return ((0, 0), (0, 0));
         };
         if vid.start == 0 {
@@ -89,8 +90,13 @@ pub enum NormRecipe {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModulationRecipe {
     None,
-    AdaLnSingle { num_params: usize },
-    AdaLnSegmented { num_segments: usize, hoisted_proj: bool },
+    AdaLnSingle {
+        num_params: usize,
+    },
+    AdaLnSegmented {
+        num_segments: usize,
+        hoisted_proj: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,7 +239,9 @@ impl AttentionConfig {
     pub fn to_attention_options(&self) -> Option<dinkster_kernels::AttentionOptions> {
         let base_pol = match self.dense {
             DenseAttentionKind::FlashBf16 => dinkster_kernels::AttentionPrecisionPolicy::AutoExact,
-            DenseAttentionKind::ComfyKitchenInt8 => dinkster_kernels::AttentionPrecisionPolicy::CkInt8,
+            DenseAttentionKind::ComfyKitchenInt8 => {
+                dinkster_kernels::AttentionPrecisionPolicy::CkInt8
+            }
         };
         if let Some(ref sol) = self.sol_sparse {
             let mut opts = dinkster_kernels::AttentionOptions::from_policy(
@@ -424,7 +432,14 @@ impl StepCacheRuntime {
     }
 
     /// Subsamples a 5D video tensor `[1, C, T, H, W]` as `[..., ::S, ::S]` along `(H, W)` (`EasyCache`).
-    pub fn subsample_spatial_5d(x: &[f32], c: usize, t: usize, h: usize, w: usize, sub: usize) -> Vec<f32> {
+    pub fn subsample_spatial_5d(
+        x: &[f32],
+        c: usize,
+        t: usize,
+        h: usize,
+        w: usize,
+        sub: usize,
+    ) -> Vec<f32> {
         if sub <= 1 {
             return x.to_vec();
         }
@@ -479,7 +494,11 @@ impl StepCacheRuntime {
         if a.is_empty() {
             return 0.0;
         }
-        let sum: f64 = a.iter().zip(b.iter()).map(|(&x, &y)| (x as f64 - y as f64).abs()).sum();
+        let sum: f64 = a
+            .iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| (x as f64 - y as f64).abs())
+            .sum();
         sum / (a.len() as f64)
     }
 
@@ -536,7 +555,8 @@ impl StepCacheRuntime {
                 &self.cache_diff_secondary,
             ) {
                 if prev_norm > 0.0 {
-                    self.cumulative_change_rate += self.relative_transformation_rate * ic / prev_norm;
+                    self.cumulative_change_rate +=
+                        self.relative_transformation_rate * ic / prev_norm;
                     if self.cumulative_change_rate < self.cfg.reuse_threshold {
                         self.stats.total_steps_skipped += 1;
                         self.stats.skipped_step_indices.push(step_idx);
@@ -547,7 +567,11 @@ impl StepCacheRuntime {
                                 .map(|(&xv, &dv)| bf16::from_f32(xv).to_f32() + dv)
                                 .collect()
                         } else {
-                            x_primary.iter().zip(dp.iter()).map(|(&xv, &dv)| xv + dv).collect()
+                            x_primary
+                                .iter()
+                                .zip(dp.iter())
+                                .map(|(&xv, &dv)| xv + dv)
+                                .collect()
                         };
                         let out_s: Vec<f32> = if self.cfg.kind == StepCacheKind::EasyCache {
                             x_secondary
@@ -556,7 +580,11 @@ impl StepCacheRuntime {
                                 .map(|(&xa, &da)| bf16::from_f32(xa).to_f32() + da)
                                 .collect()
                         } else {
-                            x_secondary.iter().zip(ds.iter()).map(|(&xa, &da)| xa + da).collect()
+                            x_secondary
+                                .iter()
+                                .zip(ds.iter())
+                                .map(|(&xa, &da)| xa + da)
+                                .collect()
                         };
                         return Ok((out_p, out_s));
                     } else {
@@ -584,10 +612,13 @@ impl StepCacheRuntime {
         if self.is_past_end(sigma) {
             return;
         }
-        if let (Some(ref prev_out_sub), Some(prev_norm)) = (&self.out_prev_sub, self.out_prev_norm) {
+        if let (Some(ref prev_out_sub), Some(prev_norm)) = (&self.out_prev_sub, self.out_prev_norm)
+        {
             let output_change = Self::mean_abs_diff(&out_sub, prev_out_sub);
             if prev_norm > 0.0 {
-                self.stats.output_change_rates.push(output_change / prev_norm);
+                self.stats
+                    .output_change_rates
+                    .push(output_change / prev_norm);
                 if self.has_rel_rate {
                     if let Some(ic) = pending_input_change {
                         self.stats
@@ -611,7 +642,11 @@ impl StepCacheRuntime {
                 .map(|(&o, &x)| o - bf16::from_f32(x).to_f32())
                 .collect()
         } else {
-            out_primary.iter().zip(x_primary.iter()).map(|(&o, &x)| o - x).collect()
+            out_primary
+                .iter()
+                .zip(x_primary.iter())
+                .map(|(&o, &x)| o - x)
+                .collect()
         };
         let ds: Vec<f32> = if self.cfg.kind == StepCacheKind::EasyCache {
             out_secondary
@@ -620,13 +655,20 @@ impl StepCacheRuntime {
                 .map(|(&o, &x)| o - bf16::from_f32(x).to_f32())
                 .collect()
         } else {
-            out_secondary.iter().zip(x_secondary.iter()).map(|(&o, &x)| o - x).collect()
+            out_secondary
+                .iter()
+                .zip(x_secondary.iter())
+                .map(|(&o, &x)| o - x)
+                .collect()
         };
 
         self.cache_diff_primary = Some(dp);
         self.cache_diff_secondary = Some(ds);
         self.x_prev_sub = Some(if self.cfg.kind == StepCacheKind::EasyCache {
-            x_sub.into_iter().map(|v| bf16::from_f32(v).to_f32()).collect()
+            x_sub
+                .into_iter()
+                .map(|v| bf16::from_f32(v).to_f32())
+                .collect()
         } else {
             x_sub
         });
@@ -666,7 +708,11 @@ pub struct ActivationCheckpointRing {
 }
 
 impl ActivationCheckpointRing {
-    pub fn alloc(backend: &Arc<CudaBackend>, num_blocks: usize, bytes_per_block: usize) -> Result<Self> {
+    pub fn alloc(
+        backend: &Arc<CudaBackend>,
+        num_blocks: usize,
+        bytes_per_block: usize,
+    ) -> Result<Self> {
         let aligned = (bytes_per_block + 255) & !255;
         let mut host_checkpoints = Vec::with_capacity(num_blocks);
         for _ in 0..num_blocks {
@@ -685,7 +731,11 @@ impl ActivationCheckpointRing {
     }
 
     /// Asynchronously offloads block `block_idx`'s input activation `[seq_len, hidden]` on `dma_stream` during forward.
-    pub unsafe fn save_forward_async(&mut self, block_idx: usize, dev_act_ptr: *const c_void) -> Result<()> {
+    pub unsafe fn save_forward_async(
+        &mut self,
+        block_idx: usize,
+        dev_act_ptr: *const c_void,
+    ) -> Result<()> {
         let dma = self.backend.dma_stream();
         dinkster_hal::d2d_copy_async(
             self.dev_slots[block_idx % 2].as_mut_ptr(),
@@ -883,9 +933,15 @@ impl ContextWindowScheduler {
     }
 
     /// Generates primary modality window index lists for `step_idx` (`0-based`) matching `context_windows.py`.
-    pub fn create_windows(cfg: &ContextWindowConfig, num_frames: usize, step_idx: usize) -> Vec<Vec<usize>> {
+    pub fn create_windows(
+        cfg: &ContextWindowConfig,
+        num_frames: usize,
+        step_idx: usize,
+    ) -> Vec<Vec<usize>> {
         if num_frames <= cfg.context_length {
-            if cfg.schedule == ContextScheduleKind::LoopedUniform && num_frames == cfg.context_length {
+            if cfg.schedule == ContextScheduleKind::LoopedUniform
+                && num_frames == cfg.context_length
+            {
                 // `create_windows_uniform_looped` checks `num_frames < context_length`
             } else {
                 return vec![(0..num_frames).collect()];
@@ -893,7 +949,10 @@ impl ContextWindowScheduler {
         }
         match cfg.schedule {
             ContextScheduleKind::StandardStatic => {
-                let delta = cfg.context_length.saturating_sub(cfg.context_overlap).max(1);
+                let delta = cfg
+                    .context_length
+                    .saturating_sub(cfg.context_overlap)
+                    .max(1);
                 let mut windows = Vec::new();
                 let mut start_idx = 0usize;
                 while start_idx < num_frames {
@@ -922,7 +981,10 @@ impl ContextWindowScheduler {
                 if num_frames < cfg.context_length {
                     return vec![(0..num_frames).collect()];
                 }
-                let max_stride = ((num_frames as f64 / cfg.context_length as f64).log2().ceil() as usize) + 1;
+                let max_stride = ((num_frames as f64 / cfg.context_length as f64)
+                    .log2()
+                    .ceil() as usize)
+                    + 1;
                 let stride_limit = cfg.context_stride.min(max_stride);
                 let oh = ordered_halving(step_idx);
                 let mut windows = Vec::new();
@@ -950,7 +1012,10 @@ impl ContextWindowScheduler {
                 windows
             }
             ContextScheduleKind::StandardUniform => {
-                let max_stride = ((num_frames as f64 / cfg.context_length as f64).log2().ceil() as usize) + 1;
+                let max_stride = ((num_frames as f64 / cfg.context_length as f64)
+                    .log2()
+                    .ceil() as usize)
+                    + 1;
                 let stride_limit = cfg.context_stride.min(max_stride);
                 let oh = ordered_halving(step_idx);
                 let mut windows = Vec::new();
@@ -978,8 +1043,13 @@ impl ContextWindowScheduler {
                         let roll_val = windows[win_i][roll_idx];
                         shift_window_to_end(&mut windows[win_i], num_frames);
                         let next_i = (win_i + 1) % windows.len();
-                        if !windows[next_i].contains(&roll_val) && roll_val + cfg.context_length <= num_frames {
-                            windows.insert(win_i + 1, (roll_val..roll_val + cfg.context_length).collect());
+                        if !windows[next_i].contains(&roll_val)
+                            && roll_val + cfg.context_length <= num_frames
+                        {
+                            windows.insert(
+                                win_i + 1,
+                                (roll_val..roll_val + cfg.context_length).collect(),
+                            );
                         }
                     }
                     for pre_i in 0..win_i {
@@ -1000,7 +1070,11 @@ impl ContextWindowScheduler {
 
     /// Maps MiniMax H3 video window indices (`FRAME_PER_TOKEN = (1, 4, 4, 4, 4)`) to audio latent indices,
     /// matching `MiniMaxH3Model.map_context_window_to_modalities` (`model_base.py:2384-2392`).
-    pub fn map_h3_window_to_audio(video_indices: &[usize], vid_total: usize, aud_total: usize) -> Vec<usize> {
+    pub fn map_h3_window_to_audio(
+        video_indices: &[usize],
+        vid_total: usize,
+        aud_total: usize,
+    ) -> Vec<usize> {
         if vid_total == 0 || aud_total == 0 {
             return Vec::new();
         }
@@ -1015,7 +1089,10 @@ impl ContextWindowScheduler {
         let total_px = *starts.last().unwrap() as f64;
         let edges: Vec<usize> = starts
             .iter()
-            .map(|&s| round_ties_even_f64((s as f64) * (aud_total as f64) / total_px).clamp(0, aud_total as isize) as usize)
+            .map(|&s| {
+                round_ties_even_f64((s as f64) * (aud_total as f64) / total_px)
+                    .clamp(0, aud_total as isize) as usize
+            })
             .collect();
         let mut aud_idx = Vec::new();
         for &k in video_indices {
@@ -1029,12 +1106,19 @@ impl ContextWindowScheduler {
     }
 
     /// Maps proportional multimodal window indices (e.g. LTX-2.5 video -> audio) via rounded linear edges.
-    pub fn map_proportional_window_to_audio(video_indices: &[usize], vid_total: usize, aud_total: usize) -> Vec<usize> {
+    pub fn map_proportional_window_to_audio(
+        video_indices: &[usize],
+        vid_total: usize,
+        aud_total: usize,
+    ) -> Vec<usize> {
         if vid_total == 0 || aud_total == 0 {
             return Vec::new();
         }
         let edges: Vec<usize> = (0..=vid_total)
-            .map(|k| round_ties_even_f64((k as f64) * (aud_total as f64) / (vid_total as f64)).clamp(0, aud_total as isize) as usize)
+            .map(|k| {
+                round_ties_even_f64((k as f64) * (aud_total as f64) / (vid_total as f64))
+                    .clamp(0, aud_total as isize) as usize
+            })
             .collect();
         let mut aud_idx = Vec::new();
         for &k in video_indices {
@@ -1064,16 +1148,19 @@ impl ContextWindowScheduler {
         } else {
             1.0
         };
-        let audio_overlap = round_ties_even_f64((cfg.context_overlap as f64) * ratio).max(0) as usize;
+        let audio_overlap =
+            round_ties_even_f64((cfg.context_overlap as f64) * ratio).max(0) as usize;
         raw_windows
             .into_iter()
             .map(|video_indices| {
-                let causal_anchor = if cfg.causal_window_fix && !video_indices.is_empty() && video_indices[0] > 0 {
-                    Some(video_indices[0] - 1)
-                } else {
-                    None
-                };
-                let mut eval_video_indices = Vec::with_capacity(video_indices.len() + usize::from(causal_anchor.is_some()));
+                let causal_anchor =
+                    if cfg.causal_window_fix && !video_indices.is_empty() && video_indices[0] > 0 {
+                        Some(video_indices[0] - 1)
+                    } else {
+                        None
+                    };
+                let mut eval_video_indices =
+                    Vec::with_capacity(video_indices.len() + usize::from(causal_anchor.is_some()));
                 if let Some(anc) = causal_anchor {
                     eval_video_indices.push(anc);
                 }
@@ -1147,7 +1234,8 @@ impl ContextWindowScheduler {
                             w[length - 1] = 1e-37;
                         } else {
                             for k in 0..ov {
-                                w[length - ov + k] = 1.0 + (1e-37 - 1.0) * (k as f32) / ((ov - 1) as f32);
+                                w[length - ov + k] =
+                                    1.0 + (1e-37 - 1.0) * (k as f32) / ((ov - 1) as f32);
                             }
                         }
                     }
@@ -1158,7 +1246,13 @@ impl ContextWindowScheduler {
     }
 
     /// Slices `[1, C, T_full, H, W]` along `dim = 2` (`T`) at `indices` into `[1, C, indices.len(), H, W]`.
-    pub fn slice_5d_temporal(src: &[f32], c: usize, t_full: usize, hw: usize, indices: &[usize]) -> Vec<f32> {
+    pub fn slice_5d_temporal(
+        src: &[f32],
+        c: usize,
+        t_full: usize,
+        hw: usize,
+        indices: &[usize],
+    ) -> Vec<f32> {
         let wt = indices.len();
         let mut out = vec![0.0f32; c * wt * hw];
         for ci in 0..c {
@@ -1215,7 +1309,11 @@ impl ContextWindowScheduler {
         }
         for ci in 0..c {
             for ti in 0..t_full {
-                let inv = if counts[ti] > 0.0 { 1.0 / counts[ti] } else { 0.0 };
+                let inv = if counts[ti] > 0.0 {
+                    1.0 / counts[ti]
+                } else {
+                    0.0
+                };
                 let dst_off = (ci * t_full + ti) * hw;
                 for p in 0..hw {
                     accum[dst_off + p] *= inv;
@@ -1249,7 +1347,11 @@ impl ContextWindowScheduler {
         for r in 0..cm {
             let row = r * t_full;
             for ti in 0..t_full {
-                let inv = if counts[ti] > 0.0 { 1.0 / counts[ti] } else { 0.0 };
+                let inv = if counts[ti] > 0.0 {
+                    1.0 / counts[ti]
+                } else {
+                    0.0
+                };
                 accum[row + ti] *= inv;
             }
         }
@@ -1321,7 +1423,11 @@ impl GuidancePerturbation {
         mix(&mut h, self.identity_self_attn_mask as u64);
         mix(&mut h, (self.identity_self_attn_mask >> 64) as u64);
         mix(&mut h, u64::from(self.skip_cross_modality_attn));
-        if h == 0 { 1 } else { h }
+        if h == 0 {
+            1
+        } else {
+            h
+        }
     }
 }
 
@@ -1506,14 +1612,24 @@ mod tests {
                     start: 290,
                     end: 6126,
                     mod_id: 0,
-                    kind: SegmentKind::Video3D { t: 17, h: 15, w: 26 },
+                    kind: SegmentKind::Video3D {
+                        t: 17,
+                        h: 15,
+                        w: 26,
+                    },
                 },
             ],
         };
         assert_eq!(layout.sol_sinks(SinkConditioning::Off), ((0, 0), (0, 0)));
         // 290 / 64 ceil = 5 blocks; audio starts at 196 / 64 = 3 -> q_sinks = (3, 5)
-        assert_eq!(layout.sol_sinks(SinkConditioning::ExactKv), ((0, 5), (0, 0)));
-        assert_eq!(layout.sol_sinks(SinkConditioning::ExactKvAndRows), ((0, 5), (3, 5)));
+        assert_eq!(
+            layout.sol_sinks(SinkConditioning::ExactKv),
+            ((0, 5), (0, 0))
+        );
+        assert_eq!(
+            layout.sol_sinks(SinkConditioning::ExactKvAndRows),
+            ((0, 5), (3, 5))
+        );
     }
 
     #[test]
@@ -1569,7 +1685,10 @@ mod tests {
                     *a -= 0.005;
                 }
             }
-            assert!(rt.stats.total_steps_skipped >= 4, "{kind:?} should skip smooth middle steps");
+            assert!(
+                rt.stats.total_steps_skipped >= 4,
+                "{kind:?} should skip smooth middle steps"
+            );
             assert!(!rt.stats.skipped_step_indices.contains(&0));
             assert!(!rt.stats.skipped_step_indices.contains(&19));
         }
@@ -1620,19 +1739,40 @@ mod tests {
 
         // Verify exact identity reconstruction under Pyramid & OverlapLinear fusion!
         let orig_v: Vec<f32> = (0..(2 * 37 * 3)).map(|i| (i as f32) * 0.125).collect();
-        for fm in [ContextFuseKind::Pyramid, ContextFuseKind::OverlapLinear, ContextFuseKind::Flat] {
+        for fm in [
+            ContextFuseKind::Pyramid,
+            ContextFuseKind::OverlapLinear,
+            ContextFuseKind::Flat,
+        ] {
             let sliced: Vec<Vec<f32>> = wins
                 .iter()
-                .map(|w| ContextWindowScheduler::slice_5d_temporal(&orig_v, 2, 37, 3, &w.eval_video_indices))
+                .map(|w| {
+                    ContextWindowScheduler::slice_5d_temporal(
+                        &orig_v,
+                        2,
+                        37,
+                        3,
+                        &w.eval_video_indices,
+                    )
+                })
                 .collect();
             let refs: Vec<(&[usize], usize, &[f32])> = wins
                 .iter()
                 .zip(sliced.iter())
-                .map(|(w, s)| (w.video_indices.as_slice(), usize::from(w.causal_anchor.is_some()), s.as_slice()))
+                .map(|(w, s)| {
+                    (
+                        w.video_indices.as_slice(),
+                        usize::from(w.causal_anchor.is_some()),
+                        s.as_slice(),
+                    )
+                })
                 .collect();
             let fused = ContextWindowScheduler::fuse_5d_temporal(fm, 2, 37, 3, 5, &refs);
             for (a, b) in orig_v.iter().zip(fused.iter()) {
-                assert!((a - b).abs() < 1e-5, "fusion mismatch for {fm:?}: {a} vs {b}");
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "fusion mismatch for {fm:?}: {a} vs {b}"
+                );
             }
         }
     }

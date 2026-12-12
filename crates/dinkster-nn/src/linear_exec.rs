@@ -87,8 +87,8 @@ pub unsafe fn exec_attention_bf16_strided_out(
 ) -> Result<()> {
     let Some(uc) = ulysses.filter(|c| c.world_size > 1) else {
         return flash_attn_bf16_strided_out_checked(
-            q, q_stride_b, q_stride_s, k, k_stride_b, k_stride_s, v, v_stride_b, v_stride_s,
-            out, o_stride_b, o_stride_s, b, sq, skv, hq, hkv, head_dim, is_causal, stream,
+            q, q_stride_b, q_stride_s, k, k_stride_b, k_stride_s, v, v_stride_b, v_stride_s, out,
+            o_stride_b, o_stride_s, b, sq, skv, hq, hkv, head_dim, is_causal, stream,
         );
     };
 
@@ -233,17 +233,17 @@ pub unsafe fn exec_attention_bf16(
     let o_stride_s = hq * head_dim;
     let o_stride_b = sq * o_stride_s;
     exec_attention_bf16_strided_out(
-        q, q_stride_b, q_stride_s, k, k_stride_b, k_stride_s, v, v_stride_b, v_stride_s,
-        out, o_stride_b, o_stride_s, b, sq, skv, hq, hkv, head_dim, is_causal, ulysses, stream,
+        q, q_stride_b, q_stride_s, k, k_stride_b, k_stride_s, v, v_stride_b, v_stride_s, out,
+        o_stride_b, o_stride_s, b, sq, skv, hq, hkv, head_dim, is_causal, ulysses, stream,
     )
 }
 
 /// Scratch workspace required by `exec_linear` when running INT8 or unfused input activations.
 pub struct LinearScratch {
-    pub q_act_i8: *mut i8,       // [max_M, max_K]
-    pub row_scales: *mut f32,    // [max_M]
-    pub c_i32: *mut i32,         // [max_M, max_N]
-    pub act_buf: *mut c_void,    // [max_M, max_K] for dense fallback input_act
+    pub q_act_i8: *mut i8,    // [max_M, max_K]
+    pub row_scales: *mut f32, // [max_M]
+    pub c_i32: *mut i32,      // [max_M, max_N]
+    pub act_buf: *mut c_void, // [max_M, max_K] for dense fallback input_act
 }
 
 /// Pre-warms cached cuBLASLt plans for `spec` at batch/row count `m` outside CUDA Graph capture.
@@ -255,9 +255,15 @@ pub fn prewarm_linear(backend: &CudaBackend, spec: &LinearSpec, m: usize) -> Res
         LinearEncoding::Int8ConvRot { .. } | LinearEncoding::W4A8ConvRot { .. } => {
             backend.prewarm_gemm(m, spec.out_features, spec.in_features, 3, false)
         }
-        LinearEncoding::Dense { dtype, bias_off, .. } => {
-            backend.prewarm_gemm(m, spec.out_features, spec.in_features, dtype.gemm_code(), bias_off.is_some())
-        }
+        LinearEncoding::Dense {
+            dtype, bias_off, ..
+        } => backend.prewarm_gemm(
+            m,
+            spec.out_features,
+            spec.in_features,
+            dtype.gemm_code(),
+            bias_off.is_some(),
+        ),
         LinearEncoding::Fp8E4M3 {
             w_scale_is_scalar,
             bias_out_off,
@@ -266,45 +272,121 @@ pub fn prewarm_linear(backend: &CudaBackend, spec: &LinearSpec, m: usize) -> Res
             ..
         } => {
             if *w_scale_is_scalar && !*full_precision_mm {
-                let _ = backend.prewarm_gemm(m, spec.out_features, spec.in_features, 4, bias_out_off.is_some());
+                let _ = backend.prewarm_gemm(
+                    m,
+                    spec.out_features,
+                    spec.in_features,
+                    4,
+                    bias_out_off.is_some(),
+                );
             } else {
-                let _ = backend.prewarm_gemm(m, spec.out_features, spec.in_features, DType::BF16.gemm_code(), bias_out_off.is_some());
+                let _ = backend.prewarm_gemm(
+                    m,
+                    spec.out_features,
+                    spec.in_features,
+                    DType::BF16.gemm_code(),
+                    bias_out_off.is_some(),
+                );
             }
             if let Some(sv) = svd {
-                let _ = backend.prewarm_gemm(m, sv.rank, spec.in_features, DType::BF16.gemm_code(), false);
-                let _ = backend.prewarm_gemm(m, spec.out_features, sv.rank, DType::BF16.gemm_code(), false);
+                let _ = backend.prewarm_gemm(
+                    m,
+                    sv.rank,
+                    spec.in_features,
+                    DType::BF16.gemm_code(),
+                    false,
+                );
+                let _ = backend.prewarm_gemm(
+                    m,
+                    spec.out_features,
+                    sv.rank,
+                    DType::BF16.gemm_code(),
+                    false,
+                );
             }
             Ok(())
         }
-        LinearEncoding::MxFp8 { bias_out_off, svd, .. } => {
+        LinearEncoding::MxFp8 {
+            bias_out_off, svd, ..
+        } => {
             if m >= 32 && m % 32 == 0 && spec.in_features % 32 == 0 && spec.out_features % 8 == 0 {
                 if backend
-                    .prewarm_gemm(m, spec.out_features, spec.in_features, 6, bias_out_off.is_some())
+                    .prewarm_gemm(
+                        m,
+                        spec.out_features,
+                        spec.in_features,
+                        6,
+                        bias_out_off.is_some(),
+                    )
                     .is_ok()
                 {
                     if let Some(sv) = svd {
-                        let _ = backend.prewarm_gemm(m, sv.rank, spec.in_features, DType::BF16.gemm_code(), false);
-                        let _ = backend.prewarm_gemm(m, spec.out_features, sv.rank, DType::BF16.gemm_code(), false);
+                        let _ = backend.prewarm_gemm(
+                            m,
+                            sv.rank,
+                            spec.in_features,
+                            DType::BF16.gemm_code(),
+                            false,
+                        );
+                        let _ = backend.prewarm_gemm(
+                            m,
+                            spec.out_features,
+                            sv.rank,
+                            DType::BF16.gemm_code(),
+                            false,
+                        );
                     }
                     return Ok(());
                 }
             }
             let max_tile_bytes = 24usize << 20;
-            let tile_n = ((max_tile_bytes / (spec.in_features * 2).max(1)).max(64)).min(spec.out_features);
-            let _ = backend.prewarm_gemm(m, tile_n, spec.in_features, DType::BF16.gemm_code(), bias_out_off.is_some());
+            let tile_n =
+                ((max_tile_bytes / (spec.in_features * 2).max(1)).max(64)).min(spec.out_features);
+            let _ = backend.prewarm_gemm(
+                m,
+                tile_n,
+                spec.in_features,
+                DType::BF16.gemm_code(),
+                bias_out_off.is_some(),
+            );
             if let Some(sv) = svd {
-                let _ = backend.prewarm_gemm(m, sv.rank, spec.in_features, DType::BF16.gemm_code(), false);
-                let _ = backend.prewarm_gemm(m, spec.out_features, sv.rank, DType::BF16.gemm_code(), false);
+                let _ = backend.prewarm_gemm(
+                    m,
+                    sv.rank,
+                    spec.in_features,
+                    DType::BF16.gemm_code(),
+                    false,
+                );
+                let _ = backend.prewarm_gemm(
+                    m,
+                    spec.out_features,
+                    sv.rank,
+                    DType::BF16.gemm_code(),
+                    false,
+                );
             }
             Ok(())
         }
         LinearEncoding::Gguf { bias_out_off, .. } => {
             if spec.out_features * spec.in_features * 2 <= (36usize << 20) {
-                let _ = backend.prewarm_gemm(m, spec.out_features, spec.in_features, DType::BF16.gemm_code(), bias_out_off.is_some());
+                let _ = backend.prewarm_gemm(
+                    m,
+                    spec.out_features,
+                    spec.in_features,
+                    DType::BF16.gemm_code(),
+                    bias_out_off.is_some(),
+                );
             } else {
                 let max_tile_bytes = 24usize << 20;
-                let tile_n = (((max_tile_bytes / (spec.in_features * 2).max(1)) & !15).max(64)).min(spec.out_features);
-                let _ = backend.prewarm_gemm(m, tile_n, spec.in_features, DType::BF16.gemm_code(), bias_out_off.is_some());
+                let tile_n = (((max_tile_bytes / (spec.in_features * 2).max(1)) & !15).max(64))
+                    .min(spec.out_features);
+                let _ = backend.prewarm_gemm(
+                    m,
+                    tile_n,
+                    spec.in_features,
+                    DType::BF16.gemm_code(),
+                    bias_out_off.is_some(),
+                );
             }
             Ok(())
         }
@@ -316,8 +398,20 @@ pub fn prewarm_linear(backend: &CudaBackend, spec: &LinearSpec, m: usize) -> Res
         }
         LinearEncoding::NvFp4 { svd, .. } => {
             if let Some(sv) = svd {
-                let _ = backend.prewarm_gemm(m, sv.rank, spec.in_features, DType::BF16.gemm_code(), false);
-                let _ = backend.prewarm_gemm(m, spec.out_features, sv.rank, DType::BF16.gemm_code(), false);
+                let _ = backend.prewarm_gemm(
+                    m,
+                    sv.rank,
+                    spec.in_features,
+                    DType::BF16.gemm_code(),
+                    false,
+                );
+                let _ = backend.prewarm_gemm(
+                    m,
+                    spec.out_features,
+                    sv.rank,
+                    DType::BF16.gemm_code(),
+                    false,
+                );
             }
             Ok(())
         }
@@ -341,24 +435,36 @@ unsafe fn eval_dense_input_act_into(
         InputAct::None => Ok((x, 0)),
         InputAct::SwiGlu => {
             match act_dtype {
-                DType::BF16 => dinkster_kernels::dk_swiglu_bf16(x, dst_buf, m as i64, k as i64, stream),
-                DType::F16 => dinkster_kernels::dk_swiglu_f16(x, dst_buf, m as i64, k as i64, stream),
+                DType::BF16 => {
+                    dinkster_kernels::dk_swiglu_bf16(x, dst_buf, m as i64, k as i64, stream)
+                }
+                DType::F16 => {
+                    dinkster_kernels::dk_swiglu_f16(x, dst_buf, m as i64, k as i64, stream)
+                }
                 _ => bail!("SwiGLU requires BF16 or FP16"),
             }
             Ok((dst_buf as *const c_void, (m * k * elem_sz + 255) & !255))
         }
         InputAct::GeluTanh => {
             match act_dtype {
-                DType::BF16 => dinkster_kernels::dk_gelu_tanh_bf16(x, dst_buf, (m * k) as i64, stream),
-                DType::F16 => dinkster_kernels::dk_gelu_tanh_f16(x, dst_buf, (m * k) as i64, stream),
+                DType::BF16 => {
+                    dinkster_kernels::dk_gelu_tanh_bf16(x, dst_buf, (m * k) as i64, stream)
+                }
+                DType::F16 => {
+                    dinkster_kernels::dk_gelu_tanh_f16(x, dst_buf, (m * k) as i64, stream)
+                }
                 _ => bail!("GeluTanh requires BF16 or FP16"),
             }
             Ok((dst_buf as *const c_void, (m * k * elem_sz + 255) & !255))
         }
         InputAct::RmsNorm => {
             match act_dtype {
-                DType::BF16 => dinkster_kernels::dk_rms_norm_bf16(x, rms_w_ptr, dst_buf, m as i64, k as i64, rms_eps, 0, stream),
-                DType::F16 => dinkster_kernels::dk_rms_norm_f16(x, rms_w_ptr, dst_buf, m as i64, k as i64, rms_eps, 0, stream),
+                DType::BF16 => dinkster_kernels::dk_rms_norm_bf16(
+                    x, rms_w_ptr, dst_buf, m as i64, k as i64, rms_eps, 0, stream,
+                ),
+                DType::F16 => dinkster_kernels::dk_rms_norm_f16(
+                    x, rms_w_ptr, dst_buf, m as i64, k as i64, rms_eps, 0, stream,
+                ),
                 _ => bail!("RMSNorm requires BF16 or FP16"),
             }
             Ok((dst_buf as *const c_void, (m * k * elem_sz + 255) & !255))
@@ -392,9 +498,18 @@ unsafe fn apply_post_gemm_epilogue(
                 dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * elem_sz, stream)?;
             }
             match act_dtype {
-                DType::BF16 => dinkster_kernels::dk_add_inplace_bf16(out, epi_src, (m * n) as i64, stream),
-                DType::F16 => dinkster_kernels::dk_add_inplace_f16(out, epi_src, (m * n) as i64, stream),
-                DType::F32 => dinkster_kernels::dk_add_inplace_f32(out as *mut f32, epi_src as *const f32, (m * n) as i64, stream),
+                DType::BF16 => {
+                    dinkster_kernels::dk_add_inplace_bf16(out, epi_src, (m * n) as i64, stream)
+                }
+                DType::F16 => {
+                    dinkster_kernels::dk_add_inplace_f16(out, epi_src, (m * n) as i64, stream)
+                }
+                DType::F32 => dinkster_kernels::dk_add_inplace_f32(
+                    out as *mut f32,
+                    epi_src as *const f32,
+                    (m * n) as i64,
+                    stream,
+                ),
                 _ => bail!("Unsupported epilogue dtype {act_dtype:?}"),
             }
             Ok(())
@@ -403,14 +518,29 @@ unsafe fn apply_post_gemm_epilogue(
             if out != residual_in_out {
                 dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * elem_sz, stream)?;
             }
-            dk_gated_residual_segmented_bf16(out, epi_src, gate_or_scale, seg_ids, m as i64, n as i64, stream);
+            dk_gated_residual_segmented_bf16(
+                out,
+                epi_src,
+                gate_or_scale,
+                seg_ids,
+                m as i64,
+                n as i64,
+                stream,
+            );
             Ok(())
         }
         EpilogueMode::UniformGateBf16 => {
             if out != residual_in_out {
                 dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * elem_sz, stream)?;
             }
-            dk_uniform_gated_residual_bf16(out, epi_src, gate_or_scale as *const c_void, m as i64, n as i64, stream);
+            dk_uniform_gated_residual_bf16(
+                out,
+                epi_src,
+                gate_or_scale as *const c_void,
+                m as i64,
+                n as i64,
+                stream,
+            );
             Ok(())
         }
         EpilogueMode::ChannelScale => {
@@ -567,7 +697,11 @@ pub unsafe fn exec_linear(
             bias_f32_off,
             bias_out_off,
         } => {
-            if *group_size == 256 && k % 256 == 0 && k <= 16384 && (act_dtype == DType::BF16 || act_dtype == DType::F16) {
+            if *group_size == 256
+                && k % 256 == 0
+                && k <= 16384
+                && (act_dtype == DType::BF16 || act_dtype == DType::F16)
+            {
                 let ck_act = match input_act {
                     InputAct::None => 0,
                     InputAct::GeluTanh => 1,
@@ -668,7 +802,12 @@ pub unsafe fn exec_linear(
                             stream,
                         ) {
                             if out != residual_in_out {
-                                dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * 2, stream)?;
+                                dinkster_hal::d2d_copy_async(
+                                    out,
+                                    residual_in_out,
+                                    m * n * 2,
+                                    stream,
+                                )?;
                             }
                             dk_gated_residual_segmented_bf16(
                                 out,
@@ -698,9 +837,21 @@ pub unsafe fn exec_linear(
                             stream,
                         ) {
                             if out != residual_in_out {
-                                dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * 2, stream)?;
+                                dinkster_hal::d2d_copy_async(
+                                    out,
+                                    residual_in_out,
+                                    m * n * 2,
+                                    stream,
+                                )?;
                             }
-                            dk_scaled_residual_f16(out, epi_tmp, gate_or_scale, m as i64, n as i64, stream);
+                            dk_scaled_residual_f16(
+                                out,
+                                epi_tmp,
+                                gate_or_scale,
+                                m as i64,
+                                n as i64,
+                                stream,
+                            );
                             return Ok(());
                         }
                     }
@@ -739,11 +890,26 @@ pub unsafe fn exec_linear(
                             stream,
                         ) {
                             if out != residual_in_out {
-                                dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * 2, stream)?;
+                                dinkster_hal::d2d_copy_async(
+                                    out,
+                                    residual_in_out,
+                                    m * n * 2,
+                                    stream,
+                                )?;
                             }
                             match act_dtype {
-                                DType::BF16 => dinkster_kernels::dk_add_inplace_bf16(out, epi_tmp, (m * n) as i64, stream),
-                                DType::F16 => dinkster_kernels::dk_add_inplace_f16(out, epi_tmp, (m * n) as i64, stream),
+                                DType::BF16 => dinkster_kernels::dk_add_inplace_bf16(
+                                    out,
+                                    epi_tmp,
+                                    (m * n) as i64,
+                                    stream,
+                                ),
+                                DType::F16 => dinkster_kernels::dk_add_inplace_f16(
+                                    out,
+                                    epi_tmp,
+                                    (m * n) as i64,
+                                    stream,
+                                ),
                                 _ => unreachable!(),
                             }
                             return Ok(());
@@ -805,20 +971,44 @@ pub unsafe fn exec_linear(
             }
             Ok(())
         }
-        LinearEncoding::Dense { dtype, w_off, bias_off } => {
+        LinearEncoding::Dense {
+            dtype,
+            w_off,
+            bias_off,
+        } => {
             let w_ptr = base_u8.add(*w_off) as *const c_void;
-            let b_ptr = bias_off.map(|o| base_u8.add(o) as *const c_void).unwrap_or(std::ptr::null());
+            let b_ptr = bias_off
+                .map(|o| base_u8.add(o) as *const c_void)
+                .unwrap_or(std::ptr::null());
 
             // Mixed-precision per-layer `FP32` compute inside a 16-bit (`BF16`/`FP16`) activation stream
             // (ComfyUI `manual_cast` mixed-precision semantics: upcast input -> IEEE `FP32` GEMM + `FP32` bias -> downcast output):
             if *dtype == DType::F32 && act_dtype != DType::F32 {
                 let (x_act, act_used) = eval_dense_input_act_into(
-                    x, m, k, act_dtype, input_act, rms_w_ptr, rms_eps, scratch.act_buf, stream,
+                    x,
+                    m,
+                    k,
+                    act_dtype,
+                    input_act,
+                    rms_w_ptr,
+                    rms_eps,
+                    scratch.act_buf,
+                    stream,
                 )?;
                 let x_f32_buf = (scratch.act_buf as *mut u8).add(act_used) as *mut f32;
                 match act_dtype {
-                    DType::BF16 => dinkster_kernels::dk_cast_bf16_to_f32(x_act, x_f32_buf, (m * k) as i64, stream),
-                    DType::F16 => dinkster_kernels::dk_cast_f16_to_f32(x_act, x_f32_buf, (m * k) as i64, stream),
+                    DType::BF16 => dinkster_kernels::dk_cast_bf16_to_f32(
+                        x_act,
+                        x_f32_buf,
+                        (m * k) as i64,
+                        stream,
+                    ),
+                    DType::F16 => dinkster_kernels::dk_cast_f16_to_f32(
+                        x_act,
+                        x_f32_buf,
+                        (m * k) as i64,
+                        stream,
+                    ),
                     _ => bail!("Unsupported activation dtype {act_dtype:?} for mixed FP32 linear"),
                 }
                 let y_f32_buf = scratch.c_i32 as *mut c_void;
@@ -872,24 +1062,64 @@ pub unsafe fn exec_linear(
                 InputAct::None => x,
                 InputAct::SwiGlu => {
                     match *dtype {
-                        DType::BF16 => dinkster_kernels::dk_swiglu_bf16(x, scratch.act_buf, m as i64, k as i64, stream),
-                        DType::F16 => dinkster_kernels::dk_swiglu_f16(x, scratch.act_buf, m as i64, k as i64, stream),
+                        DType::BF16 => dinkster_kernels::dk_swiglu_bf16(
+                            x,
+                            scratch.act_buf,
+                            m as i64,
+                            k as i64,
+                            stream,
+                        ),
+                        DType::F16 => dinkster_kernels::dk_swiglu_f16(
+                            x,
+                            scratch.act_buf,
+                            m as i64,
+                            k as i64,
+                            stream,
+                        ),
                         _ => bail!("SwiGLU dense requires BF16 or FP16"),
                     }
                     scratch.act_buf as *const c_void
                 }
                 InputAct::GeluTanh => {
                     match *dtype {
-                        DType::BF16 => dinkster_kernels::dk_gelu_tanh_bf16(x, scratch.act_buf, (m * k) as i64, stream),
-                        DType::F16 => dinkster_kernels::dk_gelu_tanh_f16(x, scratch.act_buf, (m * k) as i64, stream),
+                        DType::BF16 => dinkster_kernels::dk_gelu_tanh_bf16(
+                            x,
+                            scratch.act_buf,
+                            (m * k) as i64,
+                            stream,
+                        ),
+                        DType::F16 => dinkster_kernels::dk_gelu_tanh_f16(
+                            x,
+                            scratch.act_buf,
+                            (m * k) as i64,
+                            stream,
+                        ),
                         _ => bail!("GeluTanh dense requires BF16 or FP16"),
                     }
                     scratch.act_buf as *const c_void
                 }
                 InputAct::RmsNorm => {
                     match *dtype {
-                        DType::BF16 => dinkster_kernels::dk_rms_norm_bf16(x, rms_w_ptr, scratch.act_buf, m as i64, k as i64, rms_eps, 0, stream),
-                        DType::F16 => dinkster_kernels::dk_rms_norm_f16(x, rms_w_ptr, scratch.act_buf, m as i64, k as i64, rms_eps, 0, stream),
+                        DType::BF16 => dinkster_kernels::dk_rms_norm_bf16(
+                            x,
+                            rms_w_ptr,
+                            scratch.act_buf,
+                            m as i64,
+                            k as i64,
+                            rms_eps,
+                            0,
+                            stream,
+                        ),
+                        DType::F16 => dinkster_kernels::dk_rms_norm_f16(
+                            x,
+                            rms_w_ptr,
+                            scratch.act_buf,
+                            m as i64,
+                            k as i64,
+                            rms_eps,
+                            0,
+                            stream,
+                        ),
                         _ => bail!("RMSNorm dense requires BF16 or FP16"),
                     }
                     scratch.act_buf as *const c_void
@@ -909,41 +1139,107 @@ pub unsafe fn exec_linear(
                 }
                 EpilogueMode::AddResidual => {
                     if out == residual_in_out && b_ptr.is_null() {
-                        backend.gemm_float_raw(x_eff, w_ptr, std::ptr::null(), out, m, n, k, *dtype, 1.0, 1.0)
+                        backend.gemm_float_raw(
+                            x_eff,
+                            w_ptr,
+                            std::ptr::null(),
+                            out,
+                            m,
+                            n,
+                            k,
+                            *dtype,
+                            1.0,
+                            1.0,
+                        )
                     } else {
-                        backend.gemm_float_raw(x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 1.0, 0.0)?;
+                        backend.gemm_float_raw(
+                            x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 1.0, 0.0,
+                        )?;
                         if out != residual_in_out {
-                            dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * dtype.byte_size(), stream)?;
+                            dinkster_hal::d2d_copy_async(
+                                out,
+                                residual_in_out,
+                                m * n * dtype.byte_size(),
+                                stream,
+                            )?;
                         }
                         match *dtype {
-                            DType::BF16 => dinkster_kernels::dk_add_inplace_bf16(out, epi_tmp, (m * n) as i64, stream),
-                            DType::F16 => dinkster_kernels::dk_add_inplace_f16(out, epi_tmp, (m * n) as i64, stream),
-                            DType::F32 => dinkster_kernels::dk_add_inplace_f32(out as *mut f32, epi_tmp as *const f32, (m * n) as i64, stream),
+                            DType::BF16 => dinkster_kernels::dk_add_inplace_bf16(
+                                out,
+                                epi_tmp,
+                                (m * n) as i64,
+                                stream,
+                            ),
+                            DType::F16 => dinkster_kernels::dk_add_inplace_f16(
+                                out,
+                                epi_tmp,
+                                (m * n) as i64,
+                                stream,
+                            ),
+                            DType::F32 => dinkster_kernels::dk_add_inplace_f32(
+                                out as *mut f32,
+                                epi_tmp as *const f32,
+                                (m * n) as i64,
+                                stream,
+                            ),
                             _ => unreachable!(),
                         }
                         Ok(())
                     }
                 }
                 EpilogueMode::SegmentedGate => {
-                    backend.gemm_float_raw(x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 1.0, 0.0)?;
+                    backend
+                        .gemm_float_raw(x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 1.0, 0.0)?;
                     if out != residual_in_out {
-                        dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * dtype.byte_size(), stream)?;
+                        dinkster_hal::d2d_copy_async(
+                            out,
+                            residual_in_out,
+                            m * n * dtype.byte_size(),
+                            stream,
+                        )?;
                     }
-                    dk_gated_residual_segmented_bf16(out, epi_tmp, gate_or_scale, seg_ids, m as i64, n as i64, stream);
+                    dk_gated_residual_segmented_bf16(
+                        out,
+                        epi_tmp,
+                        gate_or_scale,
+                        seg_ids,
+                        m as i64,
+                        n as i64,
+                        stream,
+                    );
                     Ok(())
                 }
                 EpilogueMode::UniformGateBf16 => {
-                    backend.gemm_float_raw(x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 1.0, 0.0)?;
+                    backend
+                        .gemm_float_raw(x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 1.0, 0.0)?;
                     if out != residual_in_out {
-                        dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * dtype.byte_size(), stream)?;
+                        dinkster_hal::d2d_copy_async(
+                            out,
+                            residual_in_out,
+                            m * n * dtype.byte_size(),
+                            stream,
+                        )?;
                     }
-                    dk_uniform_gated_residual_bf16(out, epi_tmp, gate_or_scale as *const c_void, m as i64, n as i64, stream);
+                    dk_uniform_gated_residual_bf16(
+                        out,
+                        epi_tmp,
+                        gate_or_scale as *const c_void,
+                        m as i64,
+                        n as i64,
+                        stream,
+                    );
                     Ok(())
                 }
                 EpilogueMode::ChannelScale => {
-                    backend.gemm_float_raw(x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 1.0, 0.0)?;
+                    backend
+                        .gemm_float_raw(x_eff, w_ptr, b_ptr, epi_tmp, m, n, k, *dtype, 1.0, 0.0)?;
                     if out != residual_in_out {
-                        dinkster_hal::d2d_copy_async(out, residual_in_out, m * n * dtype.byte_size(), stream)?;
+                        dinkster_hal::d2d_copy_async(
+                            out,
+                            residual_in_out,
+                            m * n * dtype.byte_size(),
+                            stream,
+                        )?;
                     }
                     dk_scaled_residual_f16(out, epi_tmp, gate_or_scale, m as i64, n as i64, stream);
                     Ok(())
@@ -1000,7 +1296,11 @@ pub unsafe fn exec_linear(
                 } else {
                     scratch.row_scales as *const f32
                 };
-                let gemm_dst = if epilogue == EpilogueMode::None { out } else { scratch.act_buf };
+                let gemm_dst = if epilogue == EpilogueMode::None {
+                    out
+                } else {
+                    scratch.act_buf
+                };
                 if backend
                     .gemm_fp8_bf16_raw(
                         scratch.q_act_i8 as *const c_void,
@@ -1034,7 +1334,15 @@ pub unsafe fn exec_linear(
 
             // L2-tiled FP8 -> BF16/FP16 dequant + cuBLASLt (+ optional SVD residual)
             let (x_for_svd, mut act_used) = eval_dense_input_act_into(
-                x, m, k, act_dtype, input_act, rms_w_ptr, rms_eps, scratch.act_buf, stream,
+                x,
+                m,
+                k,
+                act_dtype,
+                input_act,
+                rms_w_ptr,
+                rms_eps,
+                scratch.act_buf,
+                stream,
             )?;
             let elem_sz = act_dtype.byte_size();
             let smooth_ptr = svd
@@ -1114,7 +1422,16 @@ pub unsafe fn exec_linear(
                         (b_out_ptr as *const u8).add(r0 * elem_sz) as *const c_void
                     };
                     backend.gemm_float_raw(
-                        x_eff, tile_w_buf as *const c_void, b_tile, tile_out_buf, m, rn, k, act_dtype, 1.0, 0.0,
+                        x_eff,
+                        tile_w_buf as *const c_void,
+                        b_tile,
+                        tile_out_buf,
+                        m,
+                        rn,
+                        k,
+                        act_dtype,
+                        1.0,
+                        0.0,
                     )?;
                     dk_copy_2d_strided_bf16(
                         tile_out_buf as *const c_void,
@@ -1146,7 +1463,16 @@ pub unsafe fn exec_linear(
                 )?;
             }
             apply_post_gemm_epilogue(
-                epi_dst as *const c_void, m, n, act_dtype, epilogue, residual_in_out, gate_or_scale, seg_ids, out, stream,
+                epi_dst as *const c_void,
+                m,
+                n,
+                act_dtype,
+                epilogue,
+                residual_in_out,
+                gate_or_scale,
+                seg_ids,
+                out,
+                stream,
             )
         }
         LinearEncoding::MxFp8 {
@@ -1168,7 +1494,16 @@ pub unsafe fn exec_linear(
                     std::ptr::null_mut()
                 };
                 return exec_linear_gemv_m1(
-                    backend, spec, blob_gpu_base, x, input_act, rms_w_ptr, rms_eps, res_ptr, out, scratch,
+                    backend,
+                    spec,
+                    blob_gpu_base,
+                    x,
+                    input_act,
+                    rms_w_ptr,
+                    rms_eps,
+                    res_ptr,
+                    out,
+                    scratch,
                 );
             }
             let w_ptr = base_u8.add(*w_e4m3_off);
@@ -1207,7 +1542,11 @@ pub unsafe fn exec_linear(
                         stream,
                     )?;
                 }
-                let fused_act = if input_act == InputAct::GeluTanh { 1 } else { 0 };
+                let fused_act = if input_act == InputAct::GeluTanh {
+                    1
+                } else {
+                    0
+                };
                 dinkster_kernels::dk_mxfp8_quantize_act_swizzled(
                     x,
                     act_dtype.gemm_code(),
@@ -1255,7 +1594,15 @@ pub unsafe fn exec_linear(
             }
 
             let (x_for_svd, mut act_used) = eval_dense_input_act_into(
-                x, m, k, act_dtype, input_act, rms_w_ptr, rms_eps, scratch.act_buf, stream,
+                x,
+                m,
+                k,
+                act_dtype,
+                input_act,
+                rms_w_ptr,
+                rms_eps,
+                scratch.act_buf,
+                stream,
             )?;
             let x_eff = if !smooth_ptr.is_null() {
                 let sm_buf = (scratch.act_buf as *mut u8).add(act_used) as *mut c_void;
@@ -1282,12 +1629,18 @@ pub unsafe fn exec_linear(
 
             // Fast path on Blackwell (`sm_120+`) for pre-evaluated input activations (`SwiGlu` / `RmsNorm` / `SVD`):
             let mut ran_hw_mxfp8 = false;
-            if act_dtype == DType::BF16 && m >= 32 && (m & 31) == 0 && (k & 31) == 0 && (n & 7) == 0 {
+            if act_dtype == DType::BF16 && m >= 32 && (m & 31) == 0 && (k & 31) == 0 && (n & 7) == 0
+            {
                 let kb = k >> 5;
                 let sc_rows = ((m + 127) >> 7) << 7;
                 let sc_cols = ((kb + 3) >> 2) << 2;
                 if sc_rows != m {
-                    dinkster_hal::memset_async(scratch.c_i32 as *mut c_void, 0, sc_rows * sc_cols, stream)?;
+                    dinkster_hal::memset_async(
+                        scratch.c_i32 as *mut c_void,
+                        0,
+                        sc_rows * sc_cols,
+                        stream,
+                    )?;
                 }
                 dinkster_kernels::dk_mxfp8_quantize_act_swizzled(
                     x_eff,
@@ -1334,7 +1687,16 @@ pub unsafe fn exec_linear(
                         stream,
                     );
                     backend.gemm_float_raw(
-                        x_eff, scratch.c_i32 as *const c_void, b_out_ptr, epi_dst, m, n, k, act_dtype, 1.0, 0.0,
+                        x_eff,
+                        scratch.c_i32 as *const c_void,
+                        b_out_ptr,
+                        epi_dst,
+                        m,
+                        n,
+                        k,
+                        act_dtype,
+                        1.0,
+                        0.0,
                     )?;
                 } else {
                     let tile_w_buf = scratch.c_i32 as *mut c_void;
@@ -1344,7 +1706,14 @@ pub unsafe fn exec_linear(
                     while r0 < n {
                         let rn = (n - r0).min(tile_n);
                         dk_mxfp8_dequant_tile(
-                            w_ptr, sc_ptr, tile_w_buf, act_dtype.gemm_code(), r0 as i64, rn as i64, k as i64, stream,
+                            w_ptr,
+                            sc_ptr,
+                            tile_w_buf,
+                            act_dtype.gemm_code(),
+                            r0 as i64,
+                            rn as i64,
+                            k as i64,
+                            stream,
                         );
                         let b_tile = if b_out_ptr.is_null() {
                             std::ptr::null()
@@ -1352,7 +1721,16 @@ pub unsafe fn exec_linear(
                             (b_out_ptr as *const u8).add(r0 * elem_sz) as *const c_void
                         };
                         backend.gemm_float_raw(
-                            x_eff, tile_w_buf as *const c_void, b_tile, tile_out_buf, m, rn, k, act_dtype, 1.0, 0.0,
+                            x_eff,
+                            tile_w_buf as *const c_void,
+                            b_tile,
+                            tile_out_buf,
+                            m,
+                            rn,
+                            k,
+                            act_dtype,
+                            1.0,
+                            0.0,
                         )?;
                         dk_copy_2d_strided_bf16(
                             tile_out_buf as *const c_void,
@@ -1372,11 +1750,29 @@ pub unsafe fn exec_linear(
             }
             if let Some(sv) = svd {
                 accumulate_svd_residual_gemm(
-                    backend, sv, base_u8, x_for_svd, m, n, k, act_dtype, scratch.c_i32 as *mut c_void, epi_dst,
+                    backend,
+                    sv,
+                    base_u8,
+                    x_for_svd,
+                    m,
+                    n,
+                    k,
+                    act_dtype,
+                    scratch.c_i32 as *mut c_void,
+                    epi_dst,
                 )?;
             }
             apply_post_gemm_epilogue(
-                epi_dst as *const c_void, m, n, act_dtype, epilogue, residual_in_out, gate_or_scale, seg_ids, out, stream,
+                epi_dst as *const c_void,
+                m,
+                n,
+                act_dtype,
+                epilogue,
+                residual_in_out,
+                gate_or_scale,
+                seg_ids,
+                out,
+                stream,
             )
         }
         LinearEncoding::Gguf {
@@ -1395,7 +1791,16 @@ pub unsafe fn exec_linear(
                     std::ptr::null_mut()
                 };
                 return exec_linear_gemv_m1(
-                    backend, spec, blob_gpu_base, x, input_act, rms_w_ptr, rms_eps, res_ptr, out, scratch,
+                    backend,
+                    spec,
+                    blob_gpu_base,
+                    x,
+                    input_act,
+                    rms_w_ptr,
+                    rms_eps,
+                    res_ptr,
+                    out,
+                    scratch,
                 );
             }
             let w_ptr = base_u8.add(*w_blocks_off);
@@ -1403,7 +1808,15 @@ pub unsafe fn exec_linear(
                 .map(|o| base_u8.add(o) as *const c_void)
                 .unwrap_or(std::ptr::null());
             let (x_eff, act_used) = eval_dense_input_act_into(
-                x, m, k, act_dtype, input_act, rms_w_ptr, rms_eps, scratch.act_buf, stream,
+                x,
+                m,
+                k,
+                act_dtype,
+                input_act,
+                rms_w_ptr,
+                rms_eps,
+                scratch.act_buf,
+                stream,
             )?;
             let elem_sz = act_dtype.byte_size();
             let epi_dst = if epilogue == EpilogueMode::None {
@@ -1432,7 +1845,16 @@ pub unsafe fn exec_linear(
                     bail!("dk_gguf_dequant_tile failed for ggml_type={ggml_type}, N={n}, K={k}");
                 }
                 backend.gemm_float_raw(
-                    x_eff, scratch.c_i32 as *const c_void, b_out_ptr, epi_dst, m, n, k, act_dtype, 1.0, 0.0,
+                    x_eff,
+                    scratch.c_i32 as *const c_void,
+                    b_out_ptr,
+                    epi_dst,
+                    m,
+                    n,
+                    k,
+                    act_dtype,
+                    1.0,
+                    0.0,
                 )?;
             } else {
                 let tile_w_buf = scratch.c_i32 as *mut c_void;
@@ -1459,7 +1881,16 @@ pub unsafe fn exec_linear(
                         (b_out_ptr as *const u8).add(r0 * elem_sz) as *const c_void
                     };
                     backend.gemm_float_raw(
-                        x_eff, tile_w_buf as *const c_void, b_tile, tile_out_buf, m, rn, k, act_dtype, 1.0, 0.0,
+                        x_eff,
+                        tile_w_buf as *const c_void,
+                        b_tile,
+                        tile_out_buf,
+                        m,
+                        rn,
+                        k,
+                        act_dtype,
+                        1.0,
+                        0.0,
                     )?;
                     dk_copy_2d_strided_bf16(
                         tile_out_buf as *const c_void,
@@ -1477,7 +1908,16 @@ pub unsafe fn exec_linear(
                 }
             }
             apply_post_gemm_epilogue(
-                epi_dst as *const c_void, m, n, act_dtype, epilogue, residual_in_out, gate_or_scale, seg_ids, out, stream,
+                epi_dst as *const c_void,
+                m,
+                n,
+                act_dtype,
+                epilogue,
+                residual_in_out,
+                gate_or_scale,
+                seg_ids,
+                out,
+                stream,
             )
         }
         LinearEncoding::MixedSiblings { parts } => {
@@ -1485,7 +1925,15 @@ pub unsafe fn exec_linear(
                 bail!("MixedSiblings requires 16-bit BF16/FP16 activations, got {act_dtype:?}");
             }
             let (x_eff, act_used) = eval_dense_input_act_into(
-                x, m, k, act_dtype, input_act, rms_w_ptr, rms_eps, scratch.act_buf, stream,
+                x,
+                m,
+                k,
+                act_dtype,
+                input_act,
+                rms_w_ptr,
+                rms_eps,
+                scratch.act_buf,
+                stream,
             )?;
             let elem_sz = act_dtype.byte_size();
             let align = |v: usize| (v + 255) & !255;
@@ -1500,7 +1948,9 @@ pub unsafe fn exec_linear(
             for part in parts {
                 let part_n = part.spec.out_features;
                 let part_out = (scratch.act_buf as *mut u8).add(sub_off) as *mut c_void;
-                let child_act = (scratch.act_buf as *mut u8).add(sub_off + align(m * part_n * elem_sz)) as *mut c_void;
+                let child_act = (scratch.act_buf as *mut u8)
+                    .add(sub_off + align(m * part_n * elem_sz))
+                    as *mut c_void;
                 let child_scratch = LinearScratch {
                     q_act_i8: scratch.q_act_i8,
                     row_scales: scratch.row_scales,
@@ -1538,7 +1988,16 @@ pub unsafe fn exec_linear(
                 );
             }
             apply_post_gemm_epilogue(
-                epi_dst as *const c_void, m, n, act_dtype, epilogue, residual_in_out, gate_or_scale, seg_ids, out, stream,
+                epi_dst as *const c_void,
+                m,
+                n,
+                act_dtype,
+                epilogue,
+                residual_in_out,
+                gate_or_scale,
+                seg_ids,
+                out,
+                stream,
             )
         }
         LinearEncoding::NvFp4 {
@@ -1570,7 +2029,10 @@ pub unsafe fn exec_linear(
                 .unwrap_or(std::ptr::null());
 
             // Fast path: Native Blackwell sm_120a NVFP4 x NVFP4 Tensor Core GEMM!
-            if !*full_precision_mm && (k & 63) == 0 && (act_dtype == DType::BF16 || act_dtype == DType::F16) {
+            if !*full_precision_mm
+                && (k & 63) == 0
+                && (act_dtype == DType::BF16 || act_dtype == DType::F16)
+            {
                 let ck_act = match input_act {
                     InputAct::None => 0,
                     InputAct::GeluTanh => 1,
@@ -1694,7 +2156,15 @@ pub unsafe fn exec_linear(
 
             // Weight-only AWQ (`full_precision_mm == true`) or pre-Blackwell L2-tiled dequant + cuBLASLt GEMM!
             let (x_raw_act, mut act_used) = eval_dense_input_act_into(
-                x, m, k, act_dtype, input_act, rms_w_ptr, rms_eps, scratch.act_buf, stream,
+                x,
+                m,
+                k,
+                act_dtype,
+                input_act,
+                rms_w_ptr,
+                rms_eps,
+                scratch.act_buf,
+                stream,
             )?;
             let elem_sz = act_dtype.byte_size();
             let x_for_svd = if !pqs_ptr.is_null() {
@@ -1809,7 +2279,16 @@ pub unsafe fn exec_linear(
                         (b_out_ptr as *const u8).add(r0 * elem_sz) as *const c_void
                     };
                     backend.gemm_float_raw(
-                        x_for_main, tile_w_buf as *const c_void, b_tile, tile_out_buf, m, rn, k, act_dtype, 1.0, 0.0,
+                        x_for_main,
+                        tile_w_buf as *const c_void,
+                        b_tile,
+                        tile_out_buf,
+                        m,
+                        rn,
+                        k,
+                        act_dtype,
+                        1.0,
+                        0.0,
                     )?;
                     dk_copy_2d_strided_bf16(
                         tile_out_buf as *const c_void,
@@ -1842,7 +2321,16 @@ pub unsafe fn exec_linear(
                 )?;
             }
             apply_post_gemm_epilogue(
-                epi_dst as *const c_void, m, n, act_dtype, epilogue, residual_in_out, gate_or_scale, seg_ids, out, stream,
+                epi_dst as *const c_void,
+                m,
+                n,
+                act_dtype,
+                epilogue,
+                residual_in_out,
+                gate_or_scale,
+                seg_ids,
+                out,
+                stream,
             )
         }
         LinearEncoding::W4A8ConvRot {
@@ -1860,7 +2348,15 @@ pub unsafe fn exec_linear(
             let elem_sz = act_dtype.byte_size();
             let (x_for_convrot, convrot_act, x_for_svd) = if let Some(sv) = svd {
                 let (xa, used) = eval_dense_input_act_into(
-                    x, m, k, act_dtype, input_act, rms_w_ptr, rms_eps, scratch.act_buf, stream,
+                    x,
+                    m,
+                    k,
+                    act_dtype,
+                    input_act,
+                    rms_w_ptr,
+                    rms_eps,
+                    scratch.act_buf,
+                    stream,
                 )?;
                 act_used = used;
                 if let Some(sm_off) = sv.smooth_off {
@@ -1884,7 +2380,11 @@ pub unsafe fn exec_linear(
                 (x, input_act, std::ptr::null())
             };
 
-            if *convrot_groupsize == 256 && k % 256 == 0 && k <= 16384 && (act_dtype == DType::BF16 || act_dtype == DType::F16) {
+            if *convrot_groupsize == 256
+                && k % 256 == 0
+                && k <= 16384
+                && (act_dtype == DType::BF16 || act_dtype == DType::F16)
+            {
                 let ck_act = match convrot_act {
                     InputAct::None => 0,
                     InputAct::GeluTanh => 1,
@@ -1909,12 +2409,28 @@ pub unsafe fn exec_linear(
             } else {
                 match act_dtype {
                     DType::BF16 => dk_hadamard_quant_int8_bf16(
-                        x_for_convrot, rms_w_ptr, scratch.q_act_i8, scratch.row_scales,
-                        m as i64, k as i64, *convrot_groupsize as i32, convrot_act as i32, rms_eps, stream,
+                        x_for_convrot,
+                        rms_w_ptr,
+                        scratch.q_act_i8,
+                        scratch.row_scales,
+                        m as i64,
+                        k as i64,
+                        *convrot_groupsize as i32,
+                        convrot_act as i32,
+                        rms_eps,
+                        stream,
                     ),
                     DType::F16 => dk_hadamard_quant_int8_f16(
-                        x_for_convrot, rms_w_ptr, scratch.q_act_i8, scratch.row_scales,
-                        m as i64, k as i64, *convrot_groupsize as i32, convrot_act as i32, rms_eps, stream,
+                        x_for_convrot,
+                        rms_w_ptr,
+                        scratch.q_act_i8,
+                        scratch.row_scales,
+                        m as i64,
+                        k as i64,
+                        *convrot_groupsize as i32,
+                        convrot_act as i32,
+                        rms_eps,
+                        stream,
                     ),
                     other => bail!("W4A8ConvRot unsupported activation dtype {other:?}"),
                 }
@@ -1960,10 +2476,28 @@ pub unsafe fn exec_linear(
                         stream,
                     ) {
                         accumulate_svd_residual_gemm(
-                            backend, sv, base_u8, x_for_svd, m, n, k, act_dtype, scratch.c_i32 as *mut c_void, epi_dst,
+                            backend,
+                            sv,
+                            base_u8,
+                            x_for_svd,
+                            m,
+                            n,
+                            k,
+                            act_dtype,
+                            scratch.c_i32 as *mut c_void,
+                            epi_dst,
                         )?;
                         return apply_post_gemm_epilogue(
-                            epi_dst as *const c_void, m, n, act_dtype, epilogue, residual_in_out, gate_or_scale, seg_ids, out, stream,
+                            epi_dst as *const c_void,
+                            m,
+                            n,
+                            act_dtype,
+                            epilogue,
+                            residual_in_out,
+                            gate_or_scale,
+                            seg_ids,
+                            out,
+                            stream,
                         );
                     }
                 } else if dk_w4a8_mma_gemm(
@@ -1992,7 +2526,8 @@ pub unsafe fn exec_linear(
 
             // Fast path 2 (M > 128, N*K <= 24 MiB): unpack W4 -> L2-resident INT8 + CUTLASS INT8 Tensor Core GEMM!
             let unpack_i8_ptr = scratch.c_i32 as *mut i8;
-            let cutlass_ws_ptr = (scratch.c_i32 as *mut u8).add((n * k + 255) & !255) as *mut c_void;
+            let cutlass_ws_ptr =
+                (scratch.c_i32 as *mut u8).add((n * k + 255) & !255) as *mut c_void;
             dk_w4a8_unpack_i8_tile(
                 w_q4_ptr,
                 s_rel_ptr,
@@ -2025,11 +2560,29 @@ pub unsafe fn exec_linear(
             ) {
                 if let Some(sv) = svd {
                     accumulate_svd_residual_gemm(
-                        backend, sv, base_u8, x_for_svd, m, n, k, act_dtype, cutlass_ws_ptr, epi_dst,
+                        backend,
+                        sv,
+                        base_u8,
+                        x_for_svd,
+                        m,
+                        n,
+                        k,
+                        act_dtype,
+                        cutlass_ws_ptr,
+                        epi_dst,
                     )?;
                 }
                 return apply_post_gemm_epilogue(
-                    epi_dst as *const c_void, m, n, act_dtype, epilogue, residual_in_out, gate_or_scale, seg_ids, out, stream,
+                    epi_dst as *const c_void,
+                    m,
+                    n,
+                    act_dtype,
+                    epilogue,
+                    residual_in_out,
+                    gate_or_scale,
+                    seg_ids,
+                    out,
+                    stream,
                 );
             }
 
@@ -2317,8 +2870,21 @@ pub unsafe fn exec_linear_gemv_m1(
                 EpilogueMode::AddResidual
             };
             exec_linear(
-                backend, spec, blob_gpu_base, x_bf16, 1, DType::BF16, input_act, rms_w_ptr, rms_eps,
-                epi, residual_bf16, std::ptr::null(), std::ptr::null(), out_bf16, scratch,
+                backend,
+                spec,
+                blob_gpu_base,
+                x_bf16,
+                1,
+                DType::BF16,
+                input_act,
+                rms_w_ptr,
+                rms_eps,
+                epi,
+                residual_bf16,
+                std::ptr::null(),
+                std::ptr::null(),
+                out_bf16,
+                scratch,
             )
         }
         LinearEncoding::W4A8ConvRot {

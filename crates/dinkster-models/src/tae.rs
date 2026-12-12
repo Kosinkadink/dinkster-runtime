@@ -17,24 +17,21 @@ use dinkster_kernels::{
     dk_nhwc_bf16_to_nchw, dk_relu_bf16, dk_scale_bf16, dk_scaled_add_bf16, dk_silu_bf16,
     dk_upsample2x_nearest_nhwc_bf16,
 };
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
-use dinkster_nn::{BlobBuilder, BlobSink};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::{BlobBuilder, BlobSink, ResidentWeights};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
 
-
 fn upload_blob_vmm(
     backend: &Arc<CudaBackend>,
     st: &SafetensorsFile,
     builder: BlobBuilder,
-) -> Result<VmmAllocation> {
+) -> Result<ResidentWeights> {
     let blob_vec = builder.finish_vec();
-    let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len().max(256))?;
+    let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len().max(256))?;
     if !blob_vec.is_empty() {
         let chunk_cap = blob_vec.len().min(32 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -42,7 +39,10 @@ fn upload_blob_vmm(
         let mut off = 0usize;
         while off < blob_vec.len() {
             let take = (blob_vec.len() - off).min(chunk_cap);
-            dinkster_nn::par_copy_bytes(&mut pinned.as_mut_slice()[..take], &blob_vec[off..off + take]);
+            dinkster_nn::par_copy_bytes(
+                &mut pinned.as_mut_slice()[..take],
+                &blob_vec[off..off + take],
+            );
             weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
             backend.sync_compute()?;
             off += take;
@@ -283,9 +283,23 @@ fn pack_tiny_block(
     let has_pool = st.contains(&format!("{prefix}.pool.0.weight"));
     let (pool_in, pool_gn, pool_out) = if has_pool {
         (
-            Some(pack_conv2d_nhwc_bf16(st, &format!("{prefix}.pool.0"), builder)?),
-            Some(pack_gn_spec(st, &format!("{prefix}.pool.1"), 4, 1e-6, builder)?),
-            Some(pack_conv2d_nhwc_bf16(st, &format!("{prefix}.pool.3"), builder)?),
+            Some(pack_conv2d_nhwc_bf16(
+                st,
+                &format!("{prefix}.pool.0"),
+                builder,
+            )?),
+            Some(pack_gn_spec(
+                st,
+                &format!("{prefix}.pool.1"),
+                4,
+                1e-6,
+                builder,
+            )?),
+            Some(pack_conv2d_nhwc_bf16(
+                st,
+                &format!("{prefix}.pool.3"),
+                builder,
+            )?),
         )
     } else {
         (None, None, None)
@@ -294,7 +308,11 @@ fn pack_tiny_block(
     let conv2 = pack_conv2d_nhwc_bf16(st, &format!("{prefix}.conv.2"), builder)?;
     let conv4 = pack_conv2d_nhwc_bf16(st, &format!("{prefix}.conv.4"), builder)?;
     let skip = if st.contains(&format!("{prefix}.skip.weight")) {
-        Some(pack_conv2d_nhwc_bf16(st, &format!("{prefix}.skip"), builder)?)
+        Some(pack_conv2d_nhwc_bf16(
+            st,
+            &format!("{prefix}.skip"),
+            builder,
+        )?)
     } else {
         None
     };
@@ -320,7 +338,11 @@ fn pack_taehv_mem_block(
     let conv2 = pack_conv2d_nhwc_bf16(st, &format!("{prefix}.conv.2"), builder)?;
     let conv4 = pack_conv2d_nhwc_bf16(st, &format!("{prefix}.conv.4"), builder)?;
     let skip = if st.contains(&format!("{prefix}.skip.weight")) {
-        Some(pack_conv2d_nhwc_bf16(st, &format!("{prefix}.skip"), builder)?)
+        Some(pack_conv2d_nhwc_bf16(
+            st,
+            &format!("{prefix}.skip"),
+            builder,
+        )?)
     } else {
         None
     };
@@ -348,11 +370,9 @@ pub struct TinyAutoEncoderEngine {
     dec_2d: Option<Tae2dDecoderSpec>,
     enc_2d: Option<Tae2dEncoderSpec>,
     dec_3d: Option<TaehvDecoderSpec>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
-    parked: bool,
 }
 
 impl TinyAutoEncoderEngine {
@@ -378,8 +398,11 @@ impl TinyAutoEncoderEngine {
 
         // Case 1: HuggingFace `fal/FLUX.2-Tiny-AutoEncoder.safetensors`
         if st.contains("extra_decoder.weight") && st.contains("tiny_vae.decoder.layers.0.weight") {
-            let extra_dec =
-                pack_conv_transpose2d_k4s2p1_as_ps2_conv3x3_nhwc_bf16(&st, "extra_decoder", &mut builder)?;
+            let extra_dec = pack_conv_transpose2d_k4s2p1_as_ps2_conv3x3_nhwc_bf16(
+                &st,
+                "extra_decoder",
+                &mut builder,
+            )?;
             let res_dec_conv0 = pack_conv2d_nhwc_bf16(&st, "residual_decoder.0", &mut builder)?;
             let res_dec_gn = pack_gn_spec(&st, "residual_decoder.1", 8, 1e-5, &mut builder)?;
             let res_dec_conv3 = pack_conv2d_nhwc_bf16(&st, "residual_decoder.3", &mut builder)?;
@@ -387,9 +410,23 @@ impl TinyAutoEncoderEngine {
             let (extra_enc, re0, regn, re3) = if st.contains("extra_encoder.weight") {
                 (
                     Some(pack_conv2d_nhwc_bf16(&st, "extra_encoder", &mut builder)?),
-                    Some(pack_conv2d_nhwc_bf16(&st, "residual_encoder.0", &mut builder)?),
-                    Some(pack_gn_spec(&st, "residual_encoder.1", 8, 1e-5, &mut builder)?),
-                    Some(pack_conv2d_nhwc_bf16(&st, "residual_encoder.3", &mut builder)?),
+                    Some(pack_conv2d_nhwc_bf16(
+                        &st,
+                        "residual_encoder.0",
+                        &mut builder,
+                    )?),
+                    Some(pack_gn_spec(
+                        &st,
+                        "residual_encoder.1",
+                        8,
+                        1e-5,
+                        &mut builder,
+                    )?),
+                    Some(pack_conv2d_nhwc_bf16(
+                        &st,
+                        "residual_encoder.3",
+                        &mut builder,
+                    )?),
                 )
             } else {
                 (None, None, None, None)
@@ -404,7 +441,11 @@ impl TinyAutoEncoderEngine {
                         pack_tiny_block(&st, &format!("{dp}.3"), TaeAct::Silu, &mut builder)?,
                         pack_tiny_block(&st, &format!("{dp}.4"), TaeAct::Silu, &mut builder)?,
                     ],
-                    upsample_conv: Some(pack_conv2d_nhwc_bf16(&st, &format!("{dp}.6"), &mut builder)?),
+                    upsample_conv: Some(pack_conv2d_nhwc_bf16(
+                        &st,
+                        &format!("{dp}.6"),
+                        &mut builder,
+                    )?),
                 },
                 Tae2dDecoderStage {
                     blocks: vec![
@@ -412,7 +453,11 @@ impl TinyAutoEncoderEngine {
                         pack_tiny_block(&st, &format!("{dp}.8"), TaeAct::Silu, &mut builder)?,
                         pack_tiny_block(&st, &format!("{dp}.9"), TaeAct::Silu, &mut builder)?,
                     ],
-                    upsample_conv: Some(pack_conv2d_nhwc_bf16(&st, &format!("{dp}.11"), &mut builder)?),
+                    upsample_conv: Some(pack_conv2d_nhwc_bf16(
+                        &st,
+                        &format!("{dp}.11"),
+                        &mut builder,
+                    )?),
                 },
                 Tae2dDecoderStage {
                     blocks: vec![
@@ -420,10 +465,15 @@ impl TinyAutoEncoderEngine {
                         pack_tiny_block(&st, &format!("{dp}.13"), TaeAct::Silu, &mut builder)?,
                         pack_tiny_block(&st, &format!("{dp}.14"), TaeAct::Silu, &mut builder)?,
                     ],
-                    upsample_conv: Some(pack_conv2d_nhwc_bf16(&st, &format!("{dp}.16"), &mut builder)?),
+                    upsample_conv: Some(pack_conv2d_nhwc_bf16(
+                        &st,
+                        &format!("{dp}.16"),
+                        &mut builder,
+                    )?),
                 },
             ];
-            let final_block = pack_tiny_block(&st, &format!("{dp}.17"), TaeAct::Silu, &mut builder)?;
+            let final_block =
+                pack_tiny_block(&st, &format!("{dp}.17"), TaeAct::Silu, &mut builder)?;
             let conv_out = pack_conv2d_nhwc_bf16(&st, &format!("{dp}.18"), &mut builder)?;
 
             let enc_2d = if st.contains("tiny_vae.encoder.layers.0.weight") {
@@ -434,30 +484,92 @@ impl TinyAutoEncoderEngine {
                     patch_size: 1,
                     act: TaeAct::Silu,
                     conv_in: pack_conv2d_nhwc_bf16(&st, &format!("{ep}.0"), &mut builder)?,
-                    first_block: pack_tiny_block(&st, &format!("{ep}.1"), TaeAct::Silu, &mut builder)?,
+                    first_block: pack_tiny_block(
+                        &st,
+                        &format!("{ep}.1"),
+                        TaeAct::Silu,
+                        &mut builder,
+                    )?,
                     stages: vec![
                         Tae2dEncoderStage {
-                            downsample_conv: Some(pack_conv2d_nhwc_bf16(&st, &format!("{ep}.2"), &mut builder)?),
+                            downsample_conv: Some(pack_conv2d_nhwc_bf16(
+                                &st,
+                                &format!("{ep}.2"),
+                                &mut builder,
+                            )?),
                             blocks: vec![
-                                pack_tiny_block(&st, &format!("{ep}.3"), TaeAct::Silu, &mut builder)?,
-                                pack_tiny_block(&st, &format!("{ep}.4"), TaeAct::Silu, &mut builder)?,
-                                pack_tiny_block(&st, &format!("{ep}.5"), TaeAct::Silu, &mut builder)?,
+                                pack_tiny_block(
+                                    &st,
+                                    &format!("{ep}.3"),
+                                    TaeAct::Silu,
+                                    &mut builder,
+                                )?,
+                                pack_tiny_block(
+                                    &st,
+                                    &format!("{ep}.4"),
+                                    TaeAct::Silu,
+                                    &mut builder,
+                                )?,
+                                pack_tiny_block(
+                                    &st,
+                                    &format!("{ep}.5"),
+                                    TaeAct::Silu,
+                                    &mut builder,
+                                )?,
                             ],
                         },
                         Tae2dEncoderStage {
-                            downsample_conv: Some(pack_conv2d_nhwc_bf16(&st, &format!("{ep}.6"), &mut builder)?),
+                            downsample_conv: Some(pack_conv2d_nhwc_bf16(
+                                &st,
+                                &format!("{ep}.6"),
+                                &mut builder,
+                            )?),
                             blocks: vec![
-                                pack_tiny_block(&st, &format!("{ep}.7"), TaeAct::Silu, &mut builder)?,
-                                pack_tiny_block(&st, &format!("{ep}.8"), TaeAct::Silu, &mut builder)?,
-                                pack_tiny_block(&st, &format!("{ep}.9"), TaeAct::Silu, &mut builder)?,
+                                pack_tiny_block(
+                                    &st,
+                                    &format!("{ep}.7"),
+                                    TaeAct::Silu,
+                                    &mut builder,
+                                )?,
+                                pack_tiny_block(
+                                    &st,
+                                    &format!("{ep}.8"),
+                                    TaeAct::Silu,
+                                    &mut builder,
+                                )?,
+                                pack_tiny_block(
+                                    &st,
+                                    &format!("{ep}.9"),
+                                    TaeAct::Silu,
+                                    &mut builder,
+                                )?,
                             ],
                         },
                         Tae2dEncoderStage {
-                            downsample_conv: Some(pack_conv2d_nhwc_bf16(&st, &format!("{ep}.10"), &mut builder)?),
+                            downsample_conv: Some(pack_conv2d_nhwc_bf16(
+                                &st,
+                                &format!("{ep}.10"),
+                                &mut builder,
+                            )?),
                             blocks: vec![
-                                pack_tiny_block(&st, &format!("{ep}.11"), TaeAct::Silu, &mut builder)?,
-                                pack_tiny_block(&st, &format!("{ep}.12"), TaeAct::Silu, &mut builder)?,
-                                pack_tiny_block(&st, &format!("{ep}.13"), TaeAct::Silu, &mut builder)?,
+                                pack_tiny_block(
+                                    &st,
+                                    &format!("{ep}.11"),
+                                    TaeAct::Silu,
+                                    &mut builder,
+                                )?,
+                                pack_tiny_block(
+                                    &st,
+                                    &format!("{ep}.12"),
+                                    TaeAct::Silu,
+                                    &mut builder,
+                                )?,
+                                pack_tiny_block(
+                                    &st,
+                                    &format!("{ep}.13"),
+                                    TaeAct::Silu,
+                                    &mut builder,
+                                )?,
                             ],
                         },
                     ],
@@ -532,10 +644,12 @@ impl TinyAutoEncoderEngine {
                         &mut builder,
                     )?);
                 }
-                let tgrow = pack_conv2d_nhwc_bf16(&st, &format!("decoder.{tgrow_idx}.conv"), &mut builder)?;
+                let tgrow =
+                    pack_conv2d_nhwc_bf16(&st, &format!("decoder.{tgrow_idx}.conv"), &mut builder)?;
                 let tf = (tgrow.c_out / tgrow.c_in).max(1);
                 t_upscale_total *= tf;
-                let sconv = pack_conv2d_nhwc_bf16(&st, &format!("decoder.{sconv_idx}"), &mut builder)?;
+                let sconv =
+                    pack_conv2d_nhwc_bf16(&st, &format!("decoder.{sconv_idx}"), &mut builder)?;
                 stages.push(TaehvUpStage {
                     mem_blocks: mbs,
                     tgrow_conv: tgrow,
@@ -548,7 +662,12 @@ impl TinyAutoEncoderEngine {
             let mut tail_mbs = Vec::new();
             let mut cursor = 21usize;
             while st.contains(&format!("decoder.{cursor}.conv.0.weight")) {
-                tail_mbs.push(pack_taehv_mem_block(&st, &format!("decoder.{cursor}"), act, &mut builder)?);
+                tail_mbs.push(pack_taehv_mem_block(
+                    &st,
+                    &format!("decoder.{cursor}"),
+                    act,
+                    &mut builder,
+                )?);
                 cursor += 1;
             }
             let conv_out_idx = if st.contains(&format!("decoder.{cursor}.weight")) {
@@ -556,7 +675,8 @@ impl TinyAutoEncoderEngine {
             } else {
                 cursor + 1
             };
-            let conv_out = pack_conv2d_nhwc_bf16(&st, &format!("decoder.{conv_out_idx}"), &mut builder)?;
+            let conv_out =
+                pack_conv2d_nhwc_bf16(&st, &format!("decoder.{conv_out_idx}"), &mut builder)?;
             let patch_sq = (conv_out.c_out / 3).max(1);
             let patch_size = (patch_sq as f64).sqrt().round() as usize;
             let spatial_ratio = 8 * patch_size;
@@ -607,10 +727,7 @@ impl TinyAutoEncoderEngine {
         } else if st.contains("1.weight") {
             ""
         } else {
-            bail!(
-                "Unrecognized TAE* checkpoint layout in {}",
-                path.display()
-            );
+            bail!("Unrecognized TAE* checkpoint layout in {}", path.display());
         };
 
         let conv_in = pack_conv2d_nhwc_bf16(&st, &format!("{dec_pfx}1"), &mut builder)?;
@@ -622,7 +739,11 @@ impl TinyAutoEncoderEngine {
                     pack_tiny_block(&st, &format!("{dec_pfx}4"), TaeAct::Relu, &mut builder)?,
                     pack_tiny_block(&st, &format!("{dec_pfx}5"), TaeAct::Relu, &mut builder)?,
                 ],
-                upsample_conv: Some(pack_conv2d_nhwc_bf16(&st, &format!("{dec_pfx}7"), &mut builder)?),
+                upsample_conv: Some(pack_conv2d_nhwc_bf16(
+                    &st,
+                    &format!("{dec_pfx}7"),
+                    &mut builder,
+                )?),
             },
             Tae2dDecoderStage {
                 blocks: vec![
@@ -630,7 +751,11 @@ impl TinyAutoEncoderEngine {
                     pack_tiny_block(&st, &format!("{dec_pfx}9"), TaeAct::Relu, &mut builder)?,
                     pack_tiny_block(&st, &format!("{dec_pfx}10"), TaeAct::Relu, &mut builder)?,
                 ],
-                upsample_conv: Some(pack_conv2d_nhwc_bf16(&st, &format!("{dec_pfx}12"), &mut builder)?),
+                upsample_conv: Some(pack_conv2d_nhwc_bf16(
+                    &st,
+                    &format!("{dec_pfx}12"),
+                    &mut builder,
+                )?),
             },
             Tae2dDecoderStage {
                 blocks: vec![
@@ -638,10 +763,15 @@ impl TinyAutoEncoderEngine {
                     pack_tiny_block(&st, &format!("{dec_pfx}14"), TaeAct::Relu, &mut builder)?,
                     pack_tiny_block(&st, &format!("{dec_pfx}15"), TaeAct::Relu, &mut builder)?,
                 ],
-                upsample_conv: Some(pack_conv2d_nhwc_bf16(&st, &format!("{dec_pfx}17"), &mut builder)?),
+                upsample_conv: Some(pack_conv2d_nhwc_bf16(
+                    &st,
+                    &format!("{dec_pfx}17"),
+                    &mut builder,
+                )?),
             },
         ];
-        let final_block = pack_tiny_block(&st, &format!("{dec_pfx}18"), TaeAct::Relu, &mut builder)?;
+        let final_block =
+            pack_tiny_block(&st, &format!("{dec_pfx}18"), TaeAct::Relu, &mut builder)?;
         let conv_out = pack_conv2d_nhwc_bf16(&st, &format!("{dec_pfx}19"), &mut builder)?;
 
         let has_gn_pool = stages[0].blocks[0].pool_gn.is_some();
@@ -721,7 +851,6 @@ impl TinyAutoEncoderEngine {
         dec_3d: Option<TaehvDecoderSpec>,
     ) -> Result<Self> {
         let weights_vmm = upload_blob_vmm(backend, st, builder)?;
-        let weights_mirror = None;
         Ok(Self {
             backend: Arc::clone(backend),
             variant,
@@ -736,10 +865,8 @@ impl TinyAutoEncoderEngine {
             enc_2d,
             dec_3d,
             weights_vmm,
-            weights_mirror,
             scratch_vmm: None,
             scratch_cap: 0,
-            parked: false,
         })
     }
 
@@ -772,26 +899,30 @@ impl TinyAutoEncoderEngine {
 
     /// Decodes 2D `[B, C_z, H_lat, W_lat]` or 3D `[B, C_z, T_lat, H_lat, W_lat]` latents into
     /// `[0, 1]` RGB/RGBA pixels (`[B, C_out, H_px, W_px]` or `[B, C_out, T_px, H_px, W_px]`).
-    pub fn decode_f32(&mut self, latent: &[f32], shape: &[usize]) -> Result<(Vec<f32>, Vec<usize>)> {
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
+    pub fn decode_f32(
+        &mut self,
+        latent: &[f32],
+        shape: &[usize],
+    ) -> Result<(Vec<f32>, Vec<usize>)> {
         match self.variant {
             TaeVariantKind::FalFlux2Tiny | TaeVariantKind::ComfyTaesd2d => {
                 let (b, c, h, w) = match shape {
                     &[b, c, h, w] => (b, c, h, w),
                     &[b, c, 1, h, w] => (b, c, h, w),
-                    other => bail!("2D TAE decode expected 4D [B,C,H,W] (or F=1 5D), got {:?}", other),
+                    other => bail!(
+                        "2D TAE decode expected 4D [B,C,H,W] (or F=1 5D), got {:?}",
+                        other
+                    ),
                 };
                 if c != self.z_channels {
-                    bail!(
-                        "TAE expected z_channels={}, got {c}",
-                        self.z_channels
-                    );
+                    bail!("TAE expected z_channels={}, got {c}", self.z_channels);
                 }
                 let out = self.decode_2d_inner(latent, b, h, w)?;
                 let out_c = self.dec_2d.as_ref().unwrap().out_channels;
-                Ok((out, vec![b, out_c, h * self.spatial_ratio, w * self.spatial_ratio]))
+                Ok((
+                    out,
+                    vec![b, out_c, h * self.spatial_ratio, w * self.spatial_ratio],
+                ))
             }
             TaeVariantKind::VideoTaehv3d => {
                 let (b, c, t, h, w) = match shape {
@@ -884,23 +1015,7 @@ impl TinyAutoEncoderEngine {
             );
             Self::apply_act_gpu_bf16(backend, tmp2, tmp1, n * hw * pgn.channels, TaeAct::Relu);
             exec_conv2d_nhwc_bf16(
-                backend,
-                p_out,
-                w_base,
-                tmp2,
-                im2col,
-                tmp1,
-                cur,
-                1.0,
-                n,
-                h,
-                w,
-                h,
-                w,
-                1,
-                1,
-                0,
-                0,
+                backend, p_out, w_base, tmp2, im2col, tmp1, cur, 1.0, n, h, w, h, w, 1, 1, 0, 0,
             )?;
             tmp1
         } else {
@@ -974,22 +1089,7 @@ impl TinyAutoEncoderEngine {
         };
 
         exec_conv2d_nhwc_bf16(
-            backend,
-            &blk.conv4,
-            w_base,
-            out,
-            im2col,
-            tmp1,
-            skip_ptr,
-            1.0,
-            n,
-            h,
-            w,
-            h,
-            w,
-            1,
-            1,
-            1,
+            backend, &blk.conv4, w_base, out, im2col, tmp1, skip_ptr, 1.0, n, h, w, h, w, 1, 1, 1,
             1,
         )?;
         dinkster_hal::d2d_copy_async(out, tmp1, n * hw * blk.conv4.c_out * 2, stream)?;
@@ -997,7 +1097,13 @@ impl TinyAutoEncoderEngine {
         Ok(())
     }
 
-    fn decode_2d_inner(&mut self, latent: &[f32], b: usize, h_lat: usize, w_lat: usize) -> Result<Vec<f32>> {
+    fn decode_2d_inner(
+        &mut self,
+        latent: &[f32],
+        b: usize,
+        h_lat: usize,
+        w_lat: usize,
+    ) -> Result<Vec<f32>> {
         let dec = self.dec_2d.as_ref().unwrap().clone();
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
@@ -1021,7 +1127,8 @@ impl TinyAutoEncoderEngine {
                                         - self.vae_shift)
                                         * self.vae_scale;
                                     let clamped = (v / 3.0).tanh() * 3.0;
-                                    z_pre[((bi * dec.z_raw_channels + co) * cur_h + (2 * y + py))
+                                    z_pre[((bi * dec.z_raw_channels + co) * cur_h
+                                        + (2 * y + py))
                                         * cur_w
                                         + (2 * x + px)] = clamped;
                                 }
@@ -1057,8 +1164,10 @@ impl TinyAutoEncoderEngine {
         let in_f32_bytes = align(z_pre.len() * 4);
         let out_f32_bytes = align(b * dec.out_channels * out_h * out_w * 4);
         let total_ws = slot_bytes * 4 + im2col_bytes + in_f32_bytes.max(out_f32_bytes);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let ws_base = self.ensure_scratch(total_ws)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let mut host_staging: Vec<u16> = Vec::new();
 
         unsafe {
@@ -1069,11 +1178,25 @@ impl TinyAutoEncoderEngine {
             let im2col = ws_base.add(slot_bytes * 4) as *mut c_void;
             let io_f32 = ws_base.add(slot_bytes * 4 + im2col_bytes) as *mut c_void;
 
-            backend.h2d_copy_sync(io_f32, std::slice::from_raw_parts((bytemuck::cast_slice::<_, u8>(&z_pre).as_ptr() as *const c_void) as *const u8, z_pre.len() * 4))?;
+            backend.h2d_copy_sync(
+                io_f32,
+                std::slice::from_raw_parts(
+                    (bytemuck::cast_slice::<_, u8>(&z_pre).as_ptr() as *const c_void) as *const u8,
+                    z_pre.len() * 4,
+                ),
+            )?;
 
             if let Some(fal) = &dec.fal_extra {
                 // `z` is `[B, 128, h_lat, w_lat]` -> NHWC -> `extra_decoder_ps2` -> PixelShuffle(2) `[B, 2*h_lat, 2*w_lat, 32]`
-                dk_nchw_to_nhwc_bf16(io_f32, cur, b as i32, 128, (h_lat * w_lat) as i32, 0, stream);
+                dk_nchw_to_nhwc_bf16(
+                    io_f32,
+                    cur,
+                    b as i32,
+                    128,
+                    (h_lat * w_lat) as i32,
+                    0,
+                    stream,
+                );
                 exec_conv2d_nhwc_bf16(
                     &backend,
                     &fal.extra_decoder_ps2,
@@ -1096,7 +1219,14 @@ impl TinyAutoEncoderEngine {
                 // Rearrange NHWC `[B, h_lat, w_lat, 32*2*2]` -> `[B, 2*h_lat, 2*w_lat, 32]` on host staging cleanly
                 let ps_elems = b * h_lat * w_lat * 128;
                 host_staging.resize(ps_elems, 0);
-                backend.d2h_copy_sync(std::slice::from_raw_parts_mut((bytemuck::cast_slice_mut::<_, u8>(&mut host_staging[..ps_elems]).as_mut_ptr() as *mut c_void) as *mut u8, ps_elems * 2), nxt)?;
+                backend.d2h_copy_sync(
+                    std::slice::from_raw_parts_mut(
+                        (bytemuck::cast_slice_mut::<_, u8>(&mut host_staging[..ps_elems])
+                            .as_mut_ptr() as *mut c_void) as *mut u8,
+                        ps_elems * 2,
+                    ),
+                    nxt,
+                )?;
                 backend.sync_compute()?;
                 cur_h = h_lat * 2;
                 cur_w = w_lat * 2;
@@ -1104,13 +1234,15 @@ impl TinyAutoEncoderEngine {
                 for bi in 0..b {
                     for y in 0..h_lat {
                         for x in 0..w_lat {
-                            let src_pix = &host_staging
-                                [((bi * h_lat + y) * w_lat + x) * 128..((bi * h_lat + y) * w_lat + x + 1) * 128];
+                            let src_pix = &host_staging[((bi * h_lat + y) * w_lat + x) * 128
+                                ..((bi * h_lat + y) * w_lat + x + 1) * 128];
                             for co in 0..32 {
                                 for sy in 0..2 {
                                     for sx in 0..2 {
                                         let ch = (co * 2 + sy) * 2 + sx;
-                                        unshuf[(((bi * cur_h + (2 * y + sy)) * cur_w + (2 * x + sx)) * 32)
+                                        unshuf[(((bi * cur_h + (2 * y + sy)) * cur_w
+                                            + (2 * x + sx))
+                                            * 32)
                                             + co] = src_pix[ch];
                                     }
                                 }
@@ -1118,7 +1250,14 @@ impl TinyAutoEncoderEngine {
                         }
                     }
                 }
-                backend.h2d_copy_sync(cur, std::slice::from_raw_parts((bytemuck::cast_slice::<_, u8>(&unshuf).as_ptr() as *const c_void) as *const u8, ps_elems * 2))?;
+                backend.h2d_copy_sync(
+                    cur,
+                    std::slice::from_raw_parts(
+                        (bytemuck::cast_slice::<_, u8>(&unshuf).as_ptr() as *const c_void)
+                            as *const u8,
+                        ps_elems * 2,
+                    ),
+                )?;
                 // `residual_decoder`: `conv0 -> GN(8,32)+SiLU -> conv3 + decompressed -> tanh(x/3)*3`
                 exec_conv2d_nhwc_bf16(
                     &backend,
@@ -1172,13 +1311,27 @@ impl TinyAutoEncoderEngine {
                     1,
                 )?;
                 let enh_elems = b * cur_h * cur_w * 32;
-                backend.d2h_copy_sync(std::slice::from_raw_parts_mut((bytemuck::cast_slice_mut::<_, u8>(&mut unshuf[..enh_elems]).as_mut_ptr() as *mut c_void) as *mut u8, enh_elems * 2), nxt)?;
+                backend.d2h_copy_sync(
+                    std::slice::from_raw_parts_mut(
+                        (bytemuck::cast_slice_mut::<_, u8>(&mut unshuf[..enh_elems]).as_mut_ptr()
+                            as *mut c_void) as *mut u8,
+                        enh_elems * 2,
+                    ),
+                    nxt,
+                )?;
                 backend.sync_compute()?;
                 for slot in &mut unshuf[..enh_elems] {
                     let v = bf16::from_bits(*slot).to_f32();
                     *slot = bf16::from_f32((v / 3.0).tanh() * 3.0).to_bits();
                 }
-                backend.h2d_copy_sync(cur, std::slice::from_raw_parts((bytemuck::cast_slice::<_, u8>(&unshuf[..enh_elems]).as_ptr() as *const c_void) as *const u8, enh_elems * 2))?;
+                backend.h2d_copy_sync(
+                    cur,
+                    std::slice::from_raw_parts(
+                        (bytemuck::cast_slice::<_, u8>(&unshuf[..enh_elems]).as_ptr()
+                            as *const c_void) as *const u8,
+                        enh_elems * 2,
+                    ),
+                )?;
             } else {
                 dk_nchw_to_nhwc_bf16(
                     io_f32,
@@ -1223,17 +1376,7 @@ impl TinyAutoEncoderEngine {
             for stg in &dec.stages {
                 for blk in &stg.blocks {
                     Self::exec_tiny_block(
-                        &backend,
-                        blk,
-                        w_base,
-                        cur,
-                        tmp1,
-                        tmp2,
-                        im2col,
-                        nxt,
-                        b,
-                        cur_h,
-                        cur_w,
+                        &backend, blk, w_base, cur, tmp1, tmp2, im2col, nxt, b, cur_h, cur_w,
                     )?;
                     std::mem::swap(&mut cur, &mut nxt);
                 }
@@ -1317,7 +1460,14 @@ impl TinyAutoEncoderEngine {
             );
             let out_elems = b * dec.out_channels * cur_h * cur_w;
             let mut rgb = vec![0.0f32; out_elems];
-            backend.d2h_copy_sync(std::slice::from_raw_parts_mut((bytemuck::cast_slice_mut::<_, u8>(&mut rgb).as_mut_ptr() as *mut c_void) as *mut u8, out_elems * 4), io_f32)?;
+            backend.d2h_copy_sync(
+                std::slice::from_raw_parts_mut(
+                    (bytemuck::cast_slice_mut::<_, u8>(&mut rgb).as_mut_ptr() as *mut c_void)
+                        as *mut u8,
+                    out_elems * 4,
+                ),
+                io_f32,
+            )?;
             backend.sync_compute()?;
             for v in &mut rgb {
                 *v = v.clamp(0.0, 1.0);
@@ -1365,8 +1515,10 @@ impl TinyAutoEncoderEngine {
         let im2col_bytes = ((IM2COL_TILE_CAP_BYTES + 255) & !255).max(8 << 20);
         let io_f32_bytes = ((expected.max(b * self.z_channels * h_img * w_img) * 4) + 255) & !255;
         let total_ws = slot_bytes * 4 + im2col_bytes + io_f32_bytes;
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let ws_base = self.ensure_scratch(total_ws)? as *mut u8;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
 
         let mut cur_h = h_img;
         let mut cur_w = w_img;
@@ -1454,17 +1606,7 @@ impl TinyAutoEncoderEngine {
                 }
                 for blk in &stg.blocks {
                     Self::exec_tiny_block(
-                        &backend,
-                        blk,
-                        w_base,
-                        cur,
-                        tmp1,
-                        tmp2,
-                        im2col,
-                        nxt,
-                        b,
-                        cur_h,
-                        cur_w,
+                        &backend, blk, w_base, cur, tmp1, tmp2, im2col, nxt, b, cur_h, cur_w,
                     )?;
                     std::mem::swap(&mut cur, &mut nxt);
                 }
@@ -1555,23 +1697,8 @@ impl TinyAutoEncoderEngine {
                         stream,
                     );
                     exec_conv2d_nhwc_bf16(
-                        &backend,
-                        re3,
-                        w_base,
-                        tmp2,
-                        im2col,
-                        nxt,
-                        cur,
-                        1.0,
-                        b,
-                        cur_h,
-                        cur_w,
-                        cur_h,
-                        cur_w,
-                        1,
-                        1,
-                        1,
-                        1,
+                        &backend, re3, w_base, tmp2, im2col, nxt, cur, 1.0, b, cur_h, cur_w, cur_h,
+                        cur_w, 1, 1, 1, 1,
                     )?;
                     dk_nhwc_bf16_to_nchw(
                         nxt,
@@ -1613,7 +1740,8 @@ impl TinyAutoEncoderEngine {
                                 let ci = (co * 2 + py) * 2 + px;
                                 for y in 0..oh {
                                     for x in 0..ow {
-                                        let v = z_raw[((bi * enc.z_raw_channels + co) * cur_h + (2 * y + py))
+                                        let v = z_raw[((bi * enc.z_raw_channels + co) * cur_h
+                                            + (2 * y + py))
                                             * cur_w
                                             + (2 * x + px)];
                                         z_out[((bi * self.z_channels + ci) * oh + y) * ow + x] =
@@ -1792,9 +1920,11 @@ impl TinyAutoEncoderEngine {
             for ti in 0..t_lat {
                 for y in 0..h_lat {
                     for x in 0..w_lat {
-                        let dst_base = (((bi * t_lat + ti) * h_lat + y) * w_lat + x) * dec.z_channels;
+                        let dst_base =
+                            (((bi * t_lat + ti) * h_lat + y) * w_lat + x) * dec.z_channels;
                         for ci in 0..dec.z_channels {
-                            let src_idx = (((bi * dec.z_channels + ci) * t_lat + ti) * h_lat + y) * w_lat + x;
+                            let src_idx =
+                                (((bi * dec.z_channels + ci) * t_lat + ti) * h_lat + y) * w_lat + x;
                             let v = (latent[src_idx] * inv_scale - self.vae_shift) / 3.0;
                             z_nhwc[dst_base + ci] = bf16::from_f32(v.tanh() * 3.0).to_bits();
                         }
@@ -1810,8 +1940,10 @@ impl TinyAutoEncoderEngine {
         let align = |x: usize| (x + 4095) & !4095;
         let slot_bytes = align(max_elems * 2);
         let im2col_bytes = align(IM2COL_TILE_CAP_BYTES);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let ws_base = self.ensure_scratch(slot_bytes * 5 + im2col_bytes)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let mut host_staging: Vec<u16> = Vec::new();
 
         let (mut cur_t, mut cur_h, mut cur_w) = (t_lat, h_lat, w_lat);
@@ -1823,7 +1955,13 @@ impl TinyAutoEncoderEngine {
             let tmp_mid = ws_base.add(slot_bytes * 4) as *mut c_void;
             let im2col = ws_base.add(slot_bytes * 5) as *mut c_void;
 
-            backend.h2d_copy_sync(cur, std::slice::from_raw_parts((bytemuck::cast_slice::<_, u8>(&z_nhwc).as_ptr() as *const c_void) as *const u8, z_nhwc.len() * 2))?;
+            backend.h2d_copy_sync(
+                cur,
+                std::slice::from_raw_parts(
+                    (bytemuck::cast_slice::<_, u8>(&z_nhwc).as_ptr() as *const c_void) as *const u8,
+                    z_nhwc.len() * 2,
+                ),
+            )?;
 
             exec_conv2d_nhwc_bf16(
                 &backend,
@@ -1856,19 +1994,8 @@ impl TinyAutoEncoderEngine {
             for stg in &dec.stages {
                 for mb in &stg.mem_blocks {
                     Self::exec_taehv_mem_block(
-                        &backend,
-                        mb,
-                        w_base,
-                        cur,
-                        tmp_past,
-                        tmp_cat,
-                        tmp_mid,
-                        im2col,
-                        nxt,
-                        b,
-                        cur_t,
-                        cur_h,
-                        cur_w,
+                        &backend, mb, w_base, cur, tmp_past, tmp_cat, tmp_mid, im2col, nxt, b,
+                        cur_t, cur_h, cur_w,
                     )?;
                     std::mem::swap(&mut cur, &mut nxt);
                 }
@@ -1912,21 +2039,38 @@ impl TinyAutoEncoderEngine {
                     let tf = stg.t_factor;
                     let elems = b * cur_t * cur_h * cur_w * (tf * c_cur);
                     host_staging.resize(elems, 0);
-                    backend.d2h_copy_sync(std::slice::from_raw_parts_mut((bytemuck::cast_slice_mut::<_, u8>(&mut host_staging[..elems]).as_mut_ptr() as *mut c_void) as *mut u8, elems * 2), nxt)?;
+                    backend.d2h_copy_sync(
+                        std::slice::from_raw_parts_mut(
+                            (bytemuck::cast_slice_mut::<_, u8>(&mut host_staging[..elems])
+                                .as_mut_ptr() as *mut c_void)
+                                as *mut u8,
+                            elems * 2,
+                        ),
+                        nxt,
+                    )?;
                     backend.sync_compute()?;
                     let mut grown = vec![0u16; elems];
                     let hw = cur_h * cur_w;
                     for bt in 0..(b * cur_t) {
                         for pix in 0..hw {
-                            let src_p = &host_staging[(bt * hw + pix) * tf * c_cur..(bt * hw + pix + 1) * tf * c_cur];
+                            let src_p = &host_staging
+                                [(bt * hw + pix) * tf * c_cur..(bt * hw + pix + 1) * tf * c_cur];
                             for sub_t in 0..tf {
                                 let dst_bt = bt * tf + sub_t;
-                                let dst_p = &mut grown[(dst_bt * hw + pix) * c_cur..(dst_bt * hw + pix + 1) * c_cur];
+                                let dst_p = &mut grown
+                                    [(dst_bt * hw + pix) * c_cur..(dst_bt * hw + pix + 1) * c_cur];
                                 dst_p.copy_from_slice(&src_p[sub_t * c_cur..(sub_t + 1) * c_cur]);
                             }
                         }
                     }
-                    backend.h2d_copy_sync(tmp_mid, std::slice::from_raw_parts((bytemuck::cast_slice::<_, u8>(&grown).as_ptr() as *const c_void) as *const u8, elems * 2))?;
+                    backend.h2d_copy_sync(
+                        tmp_mid,
+                        std::slice::from_raw_parts(
+                            (bytemuck::cast_slice::<_, u8>(&grown).as_ptr() as *const c_void)
+                                as *const u8,
+                            elems * 2,
+                        ),
+                    )?;
                     cur_t *= tf;
                 } else {
                     dinkster_hal::d2d_copy_async(
@@ -1960,19 +2104,8 @@ impl TinyAutoEncoderEngine {
 
             for mb in &dec.tail_mem_blocks {
                 Self::exec_taehv_mem_block(
-                    &backend,
-                    mb,
-                    w_base,
-                    cur,
-                    tmp_past,
-                    tmp_cat,
-                    tmp_mid,
-                    im2col,
-                    nxt,
-                    b,
-                    cur_t,
-                    cur_h,
-                    cur_w,
+                    &backend, mb, w_base, cur, tmp_past, tmp_cat, tmp_mid, im2col, nxt, b, cur_t,
+                    cur_h, cur_w,
                 )?;
                 std::mem::swap(&mut cur, &mut nxt);
             }
@@ -2006,7 +2139,14 @@ impl TinyAutoEncoderEngine {
 
             let out_elems = b * cur_t * cur_h * cur_w * dec.conv_out.c_out;
             let mut out_u16 = vec![0u16; out_elems];
-            backend.d2h_copy_sync(std::slice::from_raw_parts_mut((bytemuck::cast_slice_mut::<_, u8>(&mut out_u16).as_mut_ptr() as *mut c_void) as *mut u8, out_elems * 2), nxt)?;
+            backend.d2h_copy_sync(
+                std::slice::from_raw_parts_mut(
+                    (bytemuck::cast_slice_mut::<_, u8>(&mut out_u16).as_mut_ptr() as *mut c_void)
+                        as *mut u8,
+                    out_elems * 2,
+                ),
+                nxt,
+            )?;
             backend.sync_compute()?;
             out_u16
         };
@@ -2026,9 +2166,8 @@ impl TinyAutoEncoderEngine {
                 let ti = trim + to;
                 for y in 0..cur_h {
                     for x in 0..cur_w {
-                        let pix = &raw_nhwc
-                            [(((bi * cur_t + ti) * cur_h + y) * cur_w + x) * c_raw
-                                ..(((bi * cur_t + ti) * cur_h + y) * cur_w + x + 1) * c_raw];
+                        let pix = &raw_nhwc[(((bi * cur_t + ti) * cur_h + y) * cur_w + x) * c_raw
+                            ..(((bi * cur_t + ti) * cur_h + y) * cur_w + x + 1) * c_raw];
                         for co in 0..3 {
                             for py in 0..p {
                                 for px in 0..p {
@@ -2037,7 +2176,8 @@ impl TinyAutoEncoderEngine {
                                     if dec.output_is_pm1 {
                                         v = (v + 1.0) * 0.5;
                                     }
-                                    vid[(((bi * 3 + co) * t_out + to) * h_px + (y * p + py)) * w_px
+                                    vid[(((bi * 3 + co) * t_out + to) * h_px + (y * p + py))
+                                        * w_px
                                         + (x * p + px)] = v.clamp(0.0, 1.0);
                                 }
                             }
@@ -2067,30 +2207,20 @@ impl ParkableStage for TinyAutoEncoderEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         if let Some(ws) = self.scratch_vmm.take() {
             freed += ws.mapped_bytes();
             self.scratch_cap = 0;
         }
-        freed += park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.weights_vmm.mapped_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }

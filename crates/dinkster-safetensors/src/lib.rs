@@ -147,7 +147,7 @@ impl SafetensorsFile {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let cache_dir = Self::configured_dkst_cache_dir();
-        Self::open_inner(path.as_ref(), cache_dir.as_deref()).map(|(st, _)| st)
+        Self::open_inner(path.as_ref(), cache_dir.as_deref()).map(|(st, _)| st.listed())
     }
 
     /// Opens a weight archive using an explicit `.dkst` fast-mmap sidecar cache directory.
@@ -156,7 +156,18 @@ impl SafetensorsFile {
         path: impl AsRef<Path>,
         cache_dir: impl AsRef<Path>,
     ) -> Result<(Self, bool)> {
-        Self::open_inner(path.as_ref(), Some(cache_dir.as_ref()))
+        Self::open_inner(path.as_ref(), Some(cache_dir.as_ref())).map(|(st, hit)| (st.listed(), hit))
+    }
+
+    /// Lists the file's mapping for `release_open_file_pages`.
+    fn listed(self) -> Self {
+        if !self.mmap.is_empty() {
+            OPEN_MAPPINGS
+                .lock()
+                .unwrap()
+                .push((self.mmap.as_ptr() as usize, self.mmap.len(), self.path.clone()));
+        }
+        self
     }
 
     fn open_inner(path: &Path, dkst_cache_dir: Option<&Path>) -> Result<(Self, bool)> {
@@ -1675,9 +1686,152 @@ mod tests {
 
 impl Drop for SafetensorsFile {
     fn drop(&mut self) {
+        let addr = self.mmap.as_ptr() as usize;
+        OPEN_MAPPINGS.lock().unwrap().retain(|m| m.0 != addr);
         if dinkster_hal::has_integrated_gpu_active() {
             self.evict_os_page_cache();
         }
+    }
+}
+
+/// Address and length of the mapping of every open weight file, and the file's path.
+static OPEN_MAPPINGS: std::sync::Mutex<Vec<(usize, usize, PathBuf)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Drops the file pages that open weight files have brought into this process. A loader calls
+/// it as it goes: weights already packed for the device are not read from the file again, and
+/// without this a load holds the whole file in memory beside its packed copy. Pages still
+/// needed come back from the system's file cache on the next read. Unix only.
+pub fn release_open_file_pages() {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
+        const MADV_DONTNEED: i32 = 4;
+        // The lock is held across the calls so a file cannot be unmapped under them.
+        let open = OPEN_MAPPINGS.lock().unwrap();
+        for &(addr, len, _) in open.iter() {
+            unsafe {
+                let _ = madvise(addr as *mut std::ffi::c_void, len, MADV_DONTNEED);
+            }
+        }
+    }
+}
+
+/// Reads every open weight file into the system's file cache from threads of its own, until
+/// dropped. A loader that copies out of a mapping reads the disk on the copying thread, one
+/// request at a time; an NVMe disk gives close to twice that to four readers. Unix only;
+/// elsewhere it does nothing.
+pub struct OpenFileReadAhead {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl OpenFileReadAhead {
+    pub fn start() -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(not(unix))]
+        let threads = Vec::new();
+        #[cfg(unix)]
+        let threads = {
+            let files: std::sync::Arc<Vec<PathBuf>> = std::sync::Arc::new(
+                OPEN_MAPPINGS.lock().unwrap().iter().map(|m| m.2.clone()).collect(),
+            );
+            let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            (0..READ_AHEAD_THREADS)
+                .filter_map(|_| {
+                    let (stop, files, next) = (
+                        std::sync::Arc::clone(&stop),
+                        std::sync::Arc::clone(&files),
+                        std::sync::Arc::clone(&next),
+                    );
+                    std::thread::Builder::new()
+                        .name("dk-file-read-ahead".into())
+                        .spawn(move || read_ahead_files(&files, &next, &stop))
+                        .ok()
+                })
+                .collect()
+        };
+        Self { stop, threads }
+    }
+}
+
+impl Drop for OpenFileReadAhead {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Starts reading `path` into the system's file cache on threads of their own and returns at
+/// once. A caller that knows a weight file will be loaded soon, but cannot load it yet, gets
+/// the disk's work done while it does something else. Unix only; elsewhere it does nothing.
+pub fn read_file_ahead(path: &Path) {
+    #[cfg(unix)]
+    {
+        let files = std::sync::Arc::new(vec![path.to_path_buf()]);
+        let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for _ in 0..READ_AHEAD_THREADS {
+            let (files, next, stop) = (
+                std::sync::Arc::clone(&files),
+                std::sync::Arc::clone(&next),
+                std::sync::Arc::clone(&stop),
+            );
+            let _ = std::thread::Builder::new()
+                .name("dk-file-read-ahead".into())
+                .spawn(move || read_ahead_files(&files, &next, &stop));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+#[cfg(unix)]
+const READ_AHEAD_THREADS: usize = 8;
+#[cfg(unix)]
+const READ_AHEAD_CHUNK: usize = 8 << 20;
+
+/// Reads the files in chunks, each thread taking the next chunk not yet taken, and discards
+/// what it reads: the pages stay in the file cache for the mapping.
+#[cfg(unix)]
+fn read_ahead_files(
+    files: &[PathBuf],
+    next: &std::sync::atomic::AtomicUsize,
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::Ordering::Relaxed;
+    let opened: Vec<(File, u64)> = files
+        .iter()
+        .filter_map(|p| {
+            let f = File::open(p).ok()?;
+            let len = f.metadata().ok()?.len();
+            Some((f, len))
+        })
+        .collect();
+    let chunk = READ_AHEAD_CHUNK as u64;
+    let chunks_of = |len: u64| len.div_ceil(chunk) as usize;
+    let mut buf = vec![0u8; READ_AHEAD_CHUNK];
+    while !stop.load(Relaxed) {
+        let mut n = next.fetch_add(1, Relaxed);
+        let Some((file, len)) = opened.iter().find(|(_, len)| {
+            let c = chunks_of(*len);
+            if n < c {
+                true
+            } else {
+                n -= c;
+                false
+            }
+        }) else {
+            return;
+        };
+        let off = n as u64 * chunk;
+        let take = chunk.min(len - off) as usize;
+        let _ = file.read_exact_at(&mut buf[..take], off);
     }
 }
 

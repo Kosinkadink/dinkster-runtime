@@ -94,7 +94,9 @@ impl QwenEncoderArch {
         let (vocab_size, hidden_size) =
             st.linear_logical_shape(&format!("{key_prefix}embed_tokens"))?;
         let mut num_layers = 0usize;
-        while st.contains(&format!("{key_prefix}layers.{num_layers}.self_attn.q_proj.weight")) {
+        while st.contains(&format!(
+            "{key_prefix}layers.{num_layers}.self_attn.q_proj.weight"
+        )) {
             num_layers += 1;
         }
         if num_layers == 0 {
@@ -303,7 +305,8 @@ fn pack_qwen_block(
     b: &mut impl BlobSink,
 ) -> Result<QwenBlockSpec> {
     let pfx = format!("{}layers.{i}", arch.key_prefix);
-    let in_norm_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.input_layernorm.weight"))?);
+    let in_norm_off =
+        b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.input_layernorm.weight"))?);
     let post_norm_off =
         b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.post_attention_layernorm.weight"))?);
     let q_norm_off = if arch.has_qk_norm {
@@ -786,7 +789,10 @@ impl Qwen3VlEncoder {
         ExactFootprint::new(
             "qwen3_vl_encoder",
             0,
-            self.ws_vmm.as_ref().map(|v| v.len_bytes()).unwrap_or(128 << 20),
+            self.ws_vmm
+                .as_ref()
+                .map(|v| v.len_bytes())
+                .unwrap_or(128 << 20),
             self.streamer.block_caps_bytes().to_vec(),
         )
     }

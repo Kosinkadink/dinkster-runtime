@@ -17,15 +17,14 @@ use crate::unet::{
     DenseMatSpec, LayerNormBf16Spec, UnetAttentionHook, UnetModulatedResidualOp,
 };
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{CudaBackend, DType, VmmAllocation};
 use dinkster_kernels::{
     dk_add_emb_nhwc_bf16, dk_add_inplace_bf16, dk_avgpool2x_nhwc_bf16, dk_concat_last_dim_bf16,
     dk_copy_2d_strided_bf16, dk_nchw_to_nhwc_bf16, dk_relu_bf16, dk_silu_bf16,
 };
 use dinkster_nn::control_slots::ControlScheduleDeviceTable;
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::{par_copy_bytes, BlobBuilder};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
@@ -117,21 +116,21 @@ impl T2IAdapterResidualSlots {
                 },
             ));
         }
-        let mid_op = self.middle_slot.map(|(ptr, shape)| UnetModulatedResidualOp {
-            src_bf16_addr: ptr as usize,
-            src_b: shape[0],
-            table_ptr: table as *const ControlScheduleDeviceTable,
-            block_idx: self.input_block_slots.len(),
-        });
+        let mid_op = self
+            .middle_slot
+            .map(|(ptr, shape)| UnetModulatedResidualOp {
+                src_bf16_addr: ptr as usize,
+                src_b: shape[0],
+                table_ptr: table as *const ControlScheduleDeviceTable,
+                block_idx: self.input_block_slots.len(),
+            });
         unet.add_modulated_residual_ops(&in_ops, mid_op, &[]);
     }
 }
 
 pub struct T2IAdapterEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
     is_xl: bool,
     unshuffle: usize,
     input_channels: usize,
@@ -146,151 +145,150 @@ pub struct T2IAdapterEngine {
 
 impl T2IAdapterEngine {
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
-        let st = SafetensorsFile::open(ckpt_path.as_ref()).with_context(|| {
-            format!("Failed to open T2I-Adapter {:?}", ckpt_path.as_ref())
-        })?;
+        let st = SafetensorsFile::open(ckpt_path.as_ref())
+            .with_context(|| format!("Failed to open T2I-Adapter {:?}", ckpt_path.as_ref()))?;
         Self::from_archive(backend, &st)
     }
 
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
         let mut builder = BlobBuilder::with_capacity(128 << 20);
         let is_diffusers = st.contains("adapter.body.0.resnets.0.block1.weight");
-        let pfx = if is_diffusers || st.contains("adapter.conv_in.weight") || st.contains("adapter.body.0.in_conv.weight") {
+        let pfx = if is_diffusers
+            || st.contains("adapter.conv_in.weight")
+            || st.contains("adapter.body.0.in_conv.weight")
+        {
             "adapter."
         } else {
             ""
         };
 
-        let (arch, is_xl, unshuffle, cin_unshuffled, stage_channels) =
-            if !is_diffusers && st.contains(&format!("{pfx}body.0.in_conv.weight")) && !st.contains(&format!("{pfx}conv_in.weight")) {
-                // `Adapter_light` (`channels = [320, 640, 1280, 1280]`, `nums_rb = 4`, `unshuffle = 8`)
-                let in0 = pack_conv2d_nhwc_bf16(st, &format!("{pfx}body.0.in_conv"), &mut builder)?;
-                let cin = in0.c_in;
-                let mut stages = Vec::with_capacity(4);
-                let mut chs = [0usize; 4];
-                for si in 0..4 {
-                    let in_c = if si == 0 {
-                        in0.clone()
-                    } else {
-                        pack_conv2d_nhwc_bf16(st, &format!("{pfx}body.{si}.in_conv"), &mut builder)?
-                    };
-                    let mut blks = Vec::new();
-                    let mut bi = 0usize;
-                    while st.contains(&format!("{pfx}body.{si}.body.{bi}.block1.weight")) {
-                        let b1 = pack_conv2d_nhwc_bf16(
-                            st,
-                            &format!("{pfx}body.{si}.body.{bi}.block1"),
-                            &mut builder,
-                        )?;
-                        let b2 = pack_conv2d_nhwc_bf16(
-                            st,
-                            &format!("{pfx}body.{si}.body.{bi}.block2"),
-                            &mut builder,
-                        )?;
-                        blks.push((b1, b2));
-                        bi += 1;
-                    }
-                    let out_c = pack_conv2d_nhwc_bf16(
+        let (arch, is_xl, unshuffle, cin_unshuffled, stage_channels) = if !is_diffusers
+            && st.contains(&format!("{pfx}body.0.in_conv.weight"))
+            && !st.contains(&format!("{pfx}conv_in.weight"))
+        {
+            // `Adapter_light` (`channels = [320, 640, 1280, 1280]`, `nums_rb = 4`, `unshuffle = 8`)
+            let in0 = pack_conv2d_nhwc_bf16(st, &format!("{pfx}body.0.in_conv"), &mut builder)?;
+            let cin = in0.c_in;
+            let mut stages = Vec::with_capacity(4);
+            let mut chs = [0usize; 4];
+            for si in 0..4 {
+                let in_c = if si == 0 {
+                    in0.clone()
+                } else {
+                    pack_conv2d_nhwc_bf16(st, &format!("{pfx}body.{si}.in_conv"), &mut builder)?
+                };
+                let mut blks = Vec::new();
+                let mut bi = 0usize;
+                while st.contains(&format!("{pfx}body.{si}.body.{bi}.block1.weight")) {
+                    let b1 = pack_conv2d_nhwc_bf16(
                         st,
-                        &format!("{pfx}body.{si}.out_conv"),
+                        &format!("{pfx}body.{si}.body.{bi}.block1"),
                         &mut builder,
                     )?;
-                    chs[si] = out_c.c_out;
-                    stages.push(T2ILightStageSpec {
-                        down_avgpool: si > 0,
-                        in_conv: in_c,
-                        blocks: blks,
-                        out_conv: out_c,
+                    let b2 = pack_conv2d_nhwc_bf16(
+                        st,
+                        &format!("{pfx}body.{si}.body.{bi}.block2"),
+                        &mut builder,
+                    )?;
+                    blks.push((b1, b2));
+                    bi += 1;
+                }
+                let out_c =
+                    pack_conv2d_nhwc_bf16(st, &format!("{pfx}body.{si}.out_conv"), &mut builder)?;
+                chs[si] = out_c.c_out;
+                stages.push(T2ILightStageSpec {
+                    down_avgpool: si > 0,
+                    in_conv: in_c,
+                    blocks: blks,
+                    out_conv: out_c,
+                });
+            }
+            (T2IArchitecture::Light { stages }, false, 8usize, cin, chs)
+        } else {
+            let conv_in = pack_conv2d_nhwc_bf16(st, &format!("{pfx}conv_in"), &mut builder)?;
+            let cin = conv_in.c_in;
+            let c0 = conv_in.c_out;
+            let xl = cin == 256 || cin == 768;
+            let unshuf = if xl { 16usize } else { 8usize };
+            let chs = [c0, c0 * 2, c0 * 4, c0 * 4];
+            let down_stages: &[usize] = if xl { &[2] } else { &[1, 2, 3] };
+            let nums_rb = 2usize;
+            let mut stages = Vec::with_capacity(4);
+            for si in 0..4 {
+                let mut stage_rbs = Vec::with_capacity(nums_rb);
+                for rj in 0..nums_rb {
+                    let (rb_pfx, in_conv_pfx, down_pfx) = if is_diffusers {
+                        (
+                            format!("adapter.body.{si}.resnets.{rj}"),
+                            if rj == 0 {
+                                format!("adapter.body.{si}.in_conv")
+                            } else {
+                                format!("adapter.body.{si}.resnets.{rj}.in_conv")
+                            },
+                            format!("adapter.body.{si}.down_opt.op"),
+                        )
+                    } else {
+                        let flat = si * nums_rb + rj;
+                        (
+                            format!("{pfx}body.{flat}"),
+                            format!("{pfx}body.{flat}.in_conv"),
+                            format!("{pfx}body.{flat}.down_opt.op"),
+                        )
+                    };
+                    let has_down = rj == 0 && down_stages.contains(&si);
+                    let down_conv = if has_down && st.contains(&format!("{down_pfx}.weight")) {
+                        Some(pack_conv2d_nhwc_bf16(st, &down_pfx, &mut builder)?)
+                    } else {
+                        None
+                    };
+                    let down_avgpool = has_down && down_conv.is_none();
+                    let in_conv = if st.contains(&format!("{in_conv_pfx}.weight")) {
+                        Some(pack_conv2d_nhwc_bf16(st, &in_conv_pfx, &mut builder)?)
+                    } else {
+                        None
+                    };
+                    let block1 =
+                        pack_conv2d_nhwc_bf16(st, &format!("{rb_pfx}.block1"), &mut builder)?;
+                    let block2 =
+                        pack_conv2d_nhwc_bf16(st, &format!("{rb_pfx}.block2"), &mut builder)?;
+                    let skep = if st.contains(&format!("{rb_pfx}.skep.weight")) {
+                        Some(pack_conv2d_nhwc_bf16(
+                            st,
+                            &format!("{rb_pfx}.skep"),
+                            &mut builder,
+                        )?)
+                    } else {
+                        None
+                    };
+                    stage_rbs.push(T2IResBlockSpec {
+                        down_conv,
+                        down_avgpool,
+                        in_conv,
+                        block1,
+                        block2,
+                        skep,
                     });
                 }
-                (T2IArchitecture::Light { stages }, false, 8usize, cin, chs)
-            } else {
-                let conv_in = pack_conv2d_nhwc_bf16(st, &format!("{pfx}conv_in"), &mut builder)?;
-                let cin = conv_in.c_in;
-                let c0 = conv_in.c_out;
-                let xl = cin == 256 || cin == 768;
-                let unshuf = if xl { 16usize } else { 8usize };
-                let chs = [c0, c0 * 2, c0 * 4, c0 * 4];
-                let down_stages: &[usize] = if xl { &[2] } else { &[1, 2, 3] };
-                let nums_rb = 2usize;
-                let mut stages = Vec::with_capacity(4);
-                for si in 0..4 {
-                    let mut stage_rbs = Vec::with_capacity(nums_rb);
-                    for rj in 0..nums_rb {
-                        let (rb_pfx, in_conv_pfx, down_pfx) = if is_diffusers {
-                            (
-                                format!("adapter.body.{si}.resnets.{rj}"),
-                                if rj == 0 {
-                                    format!("adapter.body.{si}.in_conv")
-                                } else {
-                                    format!("adapter.body.{si}.resnets.{rj}.in_conv")
-                                },
-                                format!("adapter.body.{si}.down_opt.op"),
-                            )
-                        } else {
-                            let flat = si * nums_rb + rj;
-                            (
-                                format!("{pfx}body.{flat}"),
-                                format!("{pfx}body.{flat}.in_conv"),
-                                format!("{pfx}body.{flat}.down_opt.op"),
-                            )
-                        };
-                        let has_down = rj == 0 && down_stages.contains(&si);
-                        let down_conv = if has_down && st.contains(&format!("{down_pfx}.weight")) {
-                            Some(pack_conv2d_nhwc_bf16(st, &down_pfx, &mut builder)?)
-                        } else {
-                            None
-                        };
-                        let down_avgpool = has_down && down_conv.is_none();
-                        let in_conv = if st.contains(&format!("{in_conv_pfx}.weight")) {
-                            Some(pack_conv2d_nhwc_bf16(st, &in_conv_pfx, &mut builder)?)
-                        } else {
-                            None
-                        };
-                        let block1 =
-                            pack_conv2d_nhwc_bf16(st, &format!("{rb_pfx}.block1"), &mut builder)?;
-                        let block2 =
-                            pack_conv2d_nhwc_bf16(st, &format!("{rb_pfx}.block2"), &mut builder)?;
-                        let skep = if st.contains(&format!("{rb_pfx}.skep.weight")) {
-                            Some(pack_conv2d_nhwc_bf16(
-                                st,
-                                &format!("{rb_pfx}.skep"),
-                                &mut builder,
-                            )?)
-                        } else {
-                            None
-                        };
-                        stage_rbs.push(T2IResBlockSpec {
-                            down_conv,
-                            down_avgpool,
-                            in_conv,
-                            block1,
-                            block2,
-                            skep,
-                        });
-                    }
-                    stages.push(stage_rbs);
-                }
-                (
-                    T2IArchitecture::Standard { conv_in, stages },
-                    xl,
-                    unshuf,
-                    cin,
-                    chs,
-                )
-            };
+                stages.push(stage_rbs);
+            }
+            (
+                T2IArchitecture::Standard { conv_in, stages },
+                xl,
+                unshuf,
+                cin,
+                chs,
+            )
+        };
 
         let input_channels = (cin_unshuffled / (unshuffle * unshuffle)).max(1);
         let blob_vec = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len().max(4096))?;
         weights_vmm.copy_from_host_async(0, &blob_vec, backend.compute_stream())?;
         backend.sync_compute()?;
 
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             is_xl,
             unshuffle,
             input_channels,
@@ -346,9 +344,6 @@ impl T2IAdapterEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<T2IAdapterResidualSlots> {
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
         if hint_nchw_f32.len() != n_hint * c_hint * h_hint * w_hint {
             bail!(
                 "T2IAdapterEngine: hint len {} != {}*{}*{}*{}",
@@ -403,8 +398,13 @@ impl T2IAdapterEngine {
         let align = |v: usize| (v + 255) & !255;
         let max_c = *self.stage_channels.iter().max().unwrap_or(&1280);
         let max_feat = align(n_hint * hu * wu * max_c.max(self.cin_unshuffled) * 2);
-        let max_im2col = align((n_hint * hu * wu * 9 * max_c.max(self.cin_unshuffled) * 2).min(IM2COL_TILE_CAP_BYTES + 4096));
+        let max_im2col = align(
+            (n_hint * hu * wu * 9 * max_c.max(self.cin_unshuffled) * 2)
+                .min(IM2COL_TILE_CAP_BYTES + 4096),
+        );
         let sc_needed = max_feat * 4 + max_im2col;
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if self.scratch_cap < sc_needed {
             self.scratch_vmm = None;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, sc_needed.max(4096))?);
@@ -447,7 +447,7 @@ impl T2IAdapterEngine {
         unsafe {
             let s_base = self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8;
             let r_base = self.residuals_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-            let w_base = self.weights_vmm.as_ptr() as *const u8;
+            let w_base = weights.as_ptr() as *const u8;
             let mut cur_buf = s_base as *mut c_void;
             let mut alt_buf = s_base.add(max_feat) as *mut c_void;
             let tmp1 = s_base.add(max_feat * 2) as *mut c_void;
@@ -517,7 +517,8 @@ impl T2IAdapterEngine {
                                     rb.in_conv
                                         .as_ref()
                                         .map(|c| c.c_in)
-                                        .unwrap_or(rb.block1.c_in) as i32,
+                                        .unwrap_or(rb.block1.c_in)
+                                        as i32,
                                     stream,
                                 );
                                 std::mem::swap(&mut cur_buf, &mut alt_buf);
@@ -745,7 +746,10 @@ impl T2IAdapterEngine {
 
             let ptr_at = |si: usize| -> (*const c_void, [usize; 4]) {
                 let (sh, sw, sc) = stage_dims[si];
-                (r_base.add(res_offs[si]) as *const c_void, [n_hint, sh, sw, sc])
+                (
+                    r_base.add(res_offs[si]) as *const c_void,
+                    [n_hint, sh, sw, sc],
+                )
             };
             if self.is_xl {
                 let (p0, s0) = ptr_at(0);
@@ -787,13 +791,10 @@ impl ParkableStage for T2IAdapterEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
             freed += v.mapped_bytes();
@@ -803,19 +804,12 @@ impl ParkableStage for T2IAdapterEngine {
             freed += v.mapped_bytes();
         }
         self.residuals_cap = 0;
-        freed += park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 
@@ -845,9 +839,7 @@ struct LlliteBlockTargets {
 
 pub struct ControlLLLiteUnetEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
     modules: Vec<(String, LlliteUnetModuleSpec)>,
     name_to_idx: HashMap<String, usize>,
     bound_blocks: Vec<LlliteBlockTargets>, // indexed by `ctx_kv_slot`
@@ -864,16 +856,18 @@ unsafe impl Send for ControlLLLiteUnetEngine {}
 
 impl ControlLLLiteUnetEngine {
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
-        let st = SafetensorsFile::open(ckpt_path.as_ref()).with_context(|| {
-            format!("Failed to open ControlLLLite {:?}", ckpt_path.as_ref())
-        })?;
+        let st = SafetensorsFile::open(ckpt_path.as_ref())
+            .with_context(|| format!("Failed to open ControlLLLite {:?}", ckpt_path.as_ref()))?;
         Self::from_archive(backend, &st)
     }
 
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
         let mut mod_names: Vec<String> = st
             .tensor_names()
-            .filter_map(|k| k.strip_suffix(".conditioning1.0.weight").map(str::to_string))
+            .filter_map(|k| {
+                k.strip_suffix(".conditioning1.0.weight")
+                    .map(str::to_string)
+            })
             .collect();
         mod_names.sort();
         mod_names.dedup();
@@ -938,15 +932,13 @@ impl ControlLLLiteUnetEngine {
         }
 
         let blob = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
         weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
         backend.sync_compute()?;
 
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             modules,
             name_to_idx,
             bound_blocks: Vec::new(),
@@ -970,7 +962,11 @@ impl ControlLLLiteUnetEngine {
 
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.weights_vmm.mapped_bytes()
-            + self.cond_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self
+                .cond_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
             + self
                 .scratch_vmm
                 .as_ref()
@@ -1018,9 +1014,6 @@ impl ControlLLLiteUnetEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<()> {
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
         if self.bound_blocks.is_empty() {
             self.bind_to_unet(unet);
         }
@@ -1092,6 +1085,8 @@ impl ControlLLLiteUnetEngine {
             max_in_dim = max_in_dim.max(m.in_dim);
         }
 
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if self.cond_cap < total_cond_bytes {
             self.cond_vmm = None;
             self.cond_vmm = Some(VmmAllocation::alloc(
@@ -1130,7 +1125,7 @@ impl ControlLLLiteUnetEngine {
         unsafe {
             let s_base = sc_vmm.as_ptr() as *mut u8;
             let c_base = self.cond_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-            let w_base = self.weights_vmm.as_ptr() as *const u8;
+            let w_base = weights.as_ptr() as *const u8;
             let buf_a = s_base.add(hint_buf_bytes * 2) as *mut c_void;
             let buf_b = s_base.add(hint_buf_bytes * 2 + stage_buf_bytes) as *mut c_void;
             let im2col = s_base.add(hint_buf_bytes * 2 + stage_buf_bytes * 2) as *mut c_void;
@@ -1228,6 +1223,8 @@ impl ControlLLLiteUnetEngine {
         let b_up = align(rows * m.in_dim * 2);
         let b_tmp = align(rows * m.in_dim * 2);
         let needed = b_down + b_cat + b_up + b_tmp;
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if self.scratch_cap < needed {
             backend.sync_compute()?;
             self.scratch_vmm = None;
@@ -1240,7 +1237,7 @@ impl ControlLLLiteUnetEngine {
         let cat_ptr = s_base.add(b_down) as *mut c_void;
         let up_ptr = s_base.add(b_down + b_cat) as *mut c_void;
         let tmp_ptr = s_base.add(b_down + b_cat + b_up) as *mut c_void;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let c_base = self.cond_vmm.as_ref().unwrap().as_ptr() as *const u8;
         let stream = backend.compute_stream();
 
@@ -1488,13 +1485,10 @@ impl ParkableStage for ControlLLLiteUnetEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
             freed += v.mapped_bytes();
@@ -1504,19 +1498,12 @@ impl ParkableStage for ControlLLLiteUnetEngine {
             freed += v.mapped_bytes();
         }
         self.cond_cap = 0;
-        freed += park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 
@@ -1554,9 +1541,7 @@ fn anima_group_count(channels: usize) -> usize {
 
 pub struct ControlLLLiteAnimaEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
     cond_in_channels: usize,
     cond_dim: usize,
     cond_emb_dim: usize,
@@ -1581,7 +1566,10 @@ pub struct ControlLLLiteAnimaEngine {
 impl ControlLLLiteAnimaEngine {
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
         let st = SafetensorsFile::open(ckpt_path.as_ref()).with_context(|| {
-            format!("Failed to open Anima ControlLLLite {:?}", ckpt_path.as_ref())
+            format!(
+                "Failed to open Anima ControlLLLite {:?}",
+                ckpt_path.as_ref()
+            )
         })?;
         Self::from_archive(backend, &st)
     }
@@ -1706,7 +1694,7 @@ impl ControlLLLiteAnimaEngine {
         }
 
         let blob = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
         par_copy_bytes(&mut vec![0u8; 0], &[]);
         weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
         backend.sync_compute()?;
@@ -1714,8 +1702,6 @@ impl ControlLLLiteAnimaEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             cond_in_channels,
             cond_dim,
             cond_emb_dim,
@@ -1764,7 +1750,11 @@ impl ControlLLLiteAnimaEngine {
 
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.weights_vmm.mapped_bytes()
-            + self.cond_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self
+                .cond_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
             + self
                 .scratch_vmm
                 .as_ref()
@@ -1782,21 +1772,23 @@ impl ControlLLLiteAnimaEngine {
         h_pix: usize,
         w_pix: usize,
     ) -> Result<*const c_void> {
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
         let h1 = h_pix / 4;
         let w1 = w_pix / 4;
         let h2 = h1 / 4;
         let w2 = w1 / 4;
         let align = |v: usize| (v + 255) & !255;
         let out_bytes = align(b * h2 * w2 * self.cond_emb_dim * 2);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if self.cond_cap < out_bytes {
             self.cond_vmm = None;
             self.cond_vmm = Some(VmmAllocation::alloc(&self.backend, out_bytes.max(4096))?);
             self.cond_cap = out_bytes.max(4096);
         }
-        let max_c = self.cond_dim.max(self.cond_emb_dim).max(self.cond_in_channels);
+        let max_c = self
+            .cond_dim
+            .max(self.cond_emb_dim)
+            .max(self.cond_in_channels);
         let feat_b = align(b * h_pix * w_pix * self.cond_in_channels * 2)
             .max(align(b * h1 * w1 * max_c * 2));
         let im2col_b = align((b * h1 * w1 * 16 * max_c * 2).min(IM2COL_TILE_CAP_BYTES + 4096));
@@ -1812,7 +1804,7 @@ impl ControlLLLiteAnimaEngine {
         let buf1 = s_base.add(feat_b) as *mut c_void;
         let buf2 = s_base.add(feat_b * 2) as *mut c_void;
         let im2col = s_base.add(feat_b * 3) as *mut c_void;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream();
 
         let in_code = match img_dtype {
@@ -1848,7 +1840,16 @@ impl ControlLLLiteAnimaEngine {
             0,
             0,
         )?;
-        exec_groupnorm_nhwc_bf16(&self.backend, &self.norm1, w_base, buf1, buf0, b, h1 * w1, true);
+        exec_groupnorm_nhwc_bf16(
+            &self.backend,
+            &self.norm1,
+            w_base,
+            buf1,
+            buf0,
+            b,
+            h1 * w1,
+            true,
+        );
         exec_conv2d_nhwc_bf16(
             &self.backend,
             &self.conv2,
@@ -1868,7 +1869,16 @@ impl ControlLLLiteAnimaEngine {
             1,
             1,
         )?;
-        exec_groupnorm_nhwc_bf16(&self.backend, &self.norm2, w_base, buf1, buf0, b, h1 * w1, true);
+        exec_groupnorm_nhwc_bf16(
+            &self.backend,
+            &self.norm2,
+            w_base,
+            buf1,
+            buf0,
+            b,
+            h1 * w1,
+            true,
+        );
         exec_conv2d_nhwc_bf16(
             &self.backend,
             &self.conv3,
@@ -1888,11 +1898,29 @@ impl ControlLLLiteAnimaEngine {
             0,
             0,
         )?;
-        exec_groupnorm_nhwc_bf16(&self.backend, &self.norm3, w_base, buf1, buf0, b, h2 * w2, true);
+        exec_groupnorm_nhwc_bf16(
+            &self.backend,
+            &self.norm3,
+            w_base,
+            buf1,
+            buf0,
+            b,
+            h2 * w2,
+            true,
+        );
         let mut cur = buf0;
         let mut alt = buf1;
         for rb in &self.resblocks {
-            exec_groupnorm_nhwc_bf16(&self.backend, &rb.norm1, w_base, cur, buf2, b, h2 * w2, true);
+            exec_groupnorm_nhwc_bf16(
+                &self.backend,
+                &rb.norm1,
+                w_base,
+                cur,
+                buf2,
+                b,
+                h2 * w2,
+                true,
+            );
             exec_conv2d_nhwc_bf16(
                 &self.backend,
                 &rb.conv1,
@@ -1912,7 +1940,16 @@ impl ControlLLLiteAnimaEngine {
                 1,
                 1,
             )?;
-            exec_groupnorm_nhwc_bf16(&self.backend, &rb.norm2, w_base, alt, buf2, b, h2 * w2, true);
+            exec_groupnorm_nhwc_bf16(
+                &self.backend,
+                &rb.norm2,
+                w_base,
+                alt,
+                buf2,
+                b,
+                h2 * w2,
+                true,
+            );
             exec_conv2d_nhwc_bf16(
                 &self.backend,
                 &rb.conv2,
@@ -1975,13 +2012,10 @@ impl ParkableStage for ControlLLLiteAnimaEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
             freed += v.mapped_bytes();
@@ -1991,18 +2025,11 @@ impl ParkableStage for ControlLLLiteAnimaEngine {
             freed += v.mapped_bytes();
         }
         self.cond_cap = 0;
-        freed += park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }

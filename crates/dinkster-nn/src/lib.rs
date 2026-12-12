@@ -15,23 +15,6 @@ use dinkster_hal::{
     multigpu::MultiGpuCommClique, ComputeBackend, CudaBackend, CudaGraph, DType, GpuEvent,
     PinnedHostBuffer, VmmAllocation,
 };
-use dinkster_kernels::{
-    dk_apply_prequant_or_smooth, dk_bf16_gemv_fused, dk_cast_bf16_to_f32, dk_cast_f16_to_bf16,
-    dk_cast_f16_to_f32, dk_cast_f32_to_bf16, dk_copy_2d_strided_bf16, dk_dequant_convrot_i8_to_f32,
-    dk_fp8_dequant_tile, dk_fp8_gemv_fused_bf16, dk_fp8_quant_act, dk_gated_residual_segmented_bf16,
-    dk_gguf_dequant_tile, dk_gguf_gemv_fused_bf16, dk_hadamard_quant_int8_bf16,
-    dk_hadamard_quant_int8_f16, dk_int8_dequant_epilogue_bf16, dk_int8_dequant_epilogue_f16,
-    dk_int8_gemv_convrot_fused, dk_mgpu_system_barrier, dk_mxfp8_dequant_tile,
-    dk_mxfp8_gemv_fused_bf16, dk_nvfp4_dequant_tile, dk_nvfp4_gemm, dk_nvfp4_gemv_fused_bf16,
-    dk_nvfp4_quant_act, dk_nvfp4_w4a16_mma_gemm, dk_rotate_quant_f32_to_i8, dk_scaled_residual_f16,
-    dk_set_attention_workspace, dk_set_cutlass_workspace, dk_svd_residual_m1_bf16,
-    dk_transpose_to_bf16, dk_transpose_to_f32, dk_ulysses_scatter_heads_to_seq_p2p_bf16,
-    dk_ulysses_scatter_seq_to_heads_p2p_bf16, dk_uniform_gated_residual_bf16,
-    dk_w4a8_gemv_i8act_bf16, dk_w4a8_mma_gemm, dk_w4a8_unpack_i8_tile, flash_attn_bf16_checked,
-    flash_attn_bf16_strided_out_checked, launch_cutlass_int8_dequant,
-    launch_cutlass_int8_dequant_residual, launch_quantize_int8_rowwise_convrot64_kernel,
-    EpilogueMode, InputAct,
-};
 pub use dinkster_kernels::{
     current_attention_block_index, current_attention_sink_hint, current_attention_step_context,
     current_effective_attention_graph_tag, current_effective_attention_policy,
@@ -39,6 +22,24 @@ pub use dinkster_kernels::{
     set_default_attention_policy, AttentionBlockGuard, AttentionOptions, AttentionPrecisionPolicy,
     AttentionSinkHintGuard, AttentionStepContext, AttentionStepGuard,
 };
+use dinkster_kernels::{
+    dk_apply_prequant_or_smooth, dk_bf16_gemv_fused, dk_cast_bf16_to_f32, dk_cast_f16_to_bf16,
+    dk_cast_f16_to_f32, dk_cast_f32_to_bf16, dk_copy_2d_strided_bf16, dk_dequant_convrot_i8_to_f32,
+    dk_fp8_dequant_tile, dk_fp8_gemv_fused_bf16, dk_fp8_quant_act,
+    dk_gated_residual_segmented_bf16, dk_gguf_dequant_tile, dk_gguf_gemv_fused_bf16,
+    dk_hadamard_quant_int8_bf16, dk_hadamard_quant_int8_f16, dk_int8_dequant_epilogue_bf16,
+    dk_int8_dequant_epilogue_f16, dk_int8_gemv_convrot_fused, dk_mgpu_system_barrier,
+    dk_mxfp8_dequant_tile, dk_mxfp8_gemv_fused_bf16, dk_nvfp4_dequant_tile, dk_nvfp4_gemm,
+    dk_nvfp4_gemv_fused_bf16, dk_nvfp4_quant_act, dk_nvfp4_w4a16_mma_gemm,
+    dk_rotate_quant_f32_to_i8, dk_scaled_residual_f16, dk_set_attention_workspace,
+    dk_set_cutlass_workspace, dk_svd_residual_m1_bf16, dk_transpose_to_bf16, dk_transpose_to_f32,
+    dk_ulysses_scatter_heads_to_seq_p2p_bf16, dk_ulysses_scatter_seq_to_heads_p2p_bf16,
+    dk_uniform_gated_residual_bf16, dk_w4a8_gemv_i8act_bf16, dk_w4a8_mma_gemm,
+    dk_w4a8_unpack_i8_tile, flash_attn_bf16_checked, flash_attn_bf16_strided_out_checked,
+    launch_cutlass_int8_dequant, launch_cutlass_int8_dequant_residual,
+    launch_quantize_int8_rowwise_convrot64_kernel, EpilogueMode, InputAct,
+};
+pub use dinkster_safetensors::read_file_ahead;
 use dinkster_safetensors::{
     deterministic_layer_seed, gguf::ggml_type_block_info, swap_nibbles_into,
     unswizzle_nvfp4_block_scales, LoraArchive, LoraPair, QuantSpec, SafetensorsFile,
@@ -66,6 +67,9 @@ pub fn par_copy_bytes(dst: &mut [u8], src: &[u8]) {
 /// or directly into a pre-allocated page-locked DMA staging slice (`SliceBlobWriter`, zero heap allocs).
 pub trait BlobSink {
     fn alloc_aligned_slice(&mut self, len: usize) -> (usize, &mut [u8]);
+
+    /// The offset the next `alloc_aligned_slice` returns.
+    fn next_offset(&self) -> usize;
 
     fn push_aligned(&mut self, bytes: &[u8]) -> usize {
         let (off, dst) = self.alloc_aligned_slice(bytes.len());
@@ -96,6 +100,10 @@ impl<'a> SliceBlobWriter<'a> {
 }
 
 impl<'a> BlobSink for SliceBlobWriter<'a> {
+    fn next_offset(&self) -> usize {
+        self.len()
+    }
+
     fn alloc_aligned_slice(&mut self, len: usize) -> (usize, &mut [u8]) {
         let pad = (256 - (self.pos % 256)) % 256;
         if pad > 0 {
@@ -103,7 +111,12 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
             self.pos += pad;
         }
         let off = self.pos;
-        assert!(off + len <= self.buf.len(), "SliceBlobWriter overflow: {} > {}", off + len, self.buf.len());
+        assert!(
+            off + len <= self.buf.len(),
+            "SliceBlobWriter overflow: {} > {}",
+            off + len,
+            self.buf.len()
+        );
         self.pos += len;
         (off, &mut self.buf[off..off + len])
     }
@@ -115,6 +128,10 @@ pub struct BlobBuilder {
 }
 
 impl BlobSink for BlobBuilder {
+    fn next_offset(&self) -> usize {
+        self.len()
+    }
+
     fn alloc_aligned_slice(&mut self, len: usize) -> (usize, &mut [u8]) {
         BlobBuilder::alloc_aligned_slice(self, len)
     }
@@ -327,7 +344,9 @@ impl LinearSpec {
                     *b += delta;
                 }
             }
-            LinearEncoding::Dense { w_off, bias_off, .. } => {
+            LinearEncoding::Dense {
+                w_off, bias_off, ..
+            } => {
                 *w_off += delta;
                 if let Some(b) = bias_off {
                     *b += delta;
@@ -523,7 +542,11 @@ pub fn estimate_packed_linear_bytes(
         let key = format!("{prefix}.{dk}");
         if st.contains(&key) {
             let m = st.meta(&key)?;
-            let r = if m.shape[0] == k { m.shape[1] } else { m.shape[0] };
+            let r = if m.shape[0] == k {
+                m.shape[1]
+            } else {
+                m.shape[0]
+            };
             total += align(r * k * 2) + align(n * r * 2) + align(k * 2);
             break;
         }
@@ -545,15 +568,20 @@ fn read_optional_svd_residual(
     compute_dtype: DType,
     builder: &mut impl BlobSink,
 ) -> Result<Option<SvdResidualSpec>> {
-    let (down_key, up_key) = if st.contains(&format!("{prefix}.svd_down")) && st.contains(&format!("{prefix}.svd_up")) {
-        (format!("{prefix}.svd_down"), format!("{prefix}.svd_up"))
-    } else if st.contains(&format!("{prefix}.proj_down")) && st.contains(&format!("{prefix}.proj_up")) {
-        (format!("{prefix}.proj_down"), format!("{prefix}.proj_up"))
-    } else if st.contains(&format!("{prefix}.lora_down")) && st.contains(&format!("{prefix}.lora_up")) {
-        (format!("{prefix}.lora_down"), format!("{prefix}.lora_up"))
-    } else {
-        return Ok(None);
-    };
+    let (down_key, up_key) =
+        if st.contains(&format!("{prefix}.svd_down")) && st.contains(&format!("{prefix}.svd_up")) {
+            (format!("{prefix}.svd_down"), format!("{prefix}.svd_up"))
+        } else if st.contains(&format!("{prefix}.proj_down"))
+            && st.contains(&format!("{prefix}.proj_up"))
+        {
+            (format!("{prefix}.proj_down"), format!("{prefix}.proj_up"))
+        } else if st.contains(&format!("{prefix}.lora_down"))
+            && st.contains(&format!("{prefix}.lora_up"))
+        {
+            (format!("{prefix}.lora_down"), format!("{prefix}.lora_up"))
+        } else {
+            return Ok(None);
+        };
 
     let dm = st.meta(&down_key)?;
     let um = st.meta(&up_key)?;
@@ -577,7 +605,10 @@ fn read_optional_svd_residual(
         }
         (r, tr)
     } else {
-        bail!("SVDQuant down shape {:?} incompatible with in_features={in_features}", dm.shape);
+        bail!(
+            "SVDQuant down shape {:?} incompatible with in_features={in_features}",
+            dm.shape
+        );
     };
 
     // Normalize `up` to `[out_features, rank]` BF16
@@ -594,7 +625,10 @@ fn read_optional_svd_residual(
         }
         tr
     } else {
-        bail!("SVDQuant up shape {:?} incompatible with ({out_features}, {rank})", um.shape);
+        bail!(
+            "SVDQuant up shape {:?} incompatible with ({out_features}, {rank})",
+            um.shape
+        );
     };
 
     let down_bf16_off = builder.push_pod(&down_bf16);
@@ -663,7 +697,12 @@ impl GpuLoraMerger {
     }
 
     /// Uploads host bytes of any size (`<= 336 MiB`) into `dst_vmm[dst_off..]` via pinned staging on `compute_stream`.
-    pub fn upload_small_to_vmm(&self, dst_vmm: &VmmAllocation, dst_off: usize, bytes: &[u8]) -> Result<()> {
+    pub fn upload_small_to_vmm(
+        &self,
+        dst_vmm: &VmmAllocation,
+        dst_off: usize,
+        bytes: &[u8],
+    ) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
@@ -683,7 +722,11 @@ impl GpuLoraMerger {
             p
         };
         par_copy_bytes(&mut st.slots[parity].as_mut_slice()[0..bytes.len()], bytes);
-        dst_vmm.copy_from_host_async(dst_off, &st.slots[parity].as_slice()[0..bytes.len()], stream)?;
+        dst_vmm.copy_from_host_async(
+            dst_off,
+            &st.slots[parity].as_slice()[0..bytes.len()],
+            stream,
+        )?;
         st.h2d_done[parity].record(stream)?;
         st.slot_in_flight[parity] = true;
         Ok(())
@@ -732,7 +775,10 @@ impl GpuLoraMerger {
         let p_sc = align(p_w + w_i8.len());
         let p_a = align(p_sc + sc_bytes.len());
         let p_b = align(p_a + a_len);
-        assert!(p_b + b_len <= st.slots[parity].as_slice().len(), "pinned slot too small for INT8 LoRA merge");
+        assert!(
+            p_b + b_len <= st.slots[parity].as_slice().len(),
+            "pinned slot too small for INT8 LoRA merge"
+        );
 
         {
             let ps = st.slots[parity].as_mut_slice();
@@ -742,13 +788,21 @@ impl GpuLoraMerger {
             ps[p_b..p_b + b_len].copy_from_slice(lora.lora_b_bytes);
         }
 
-        let b_dst_off = if lora.lora_b_dtype == DType::F32 { off_b_f32 } else { off_tmp_b };
+        let b_dst_off = if lora.lora_b_dtype == DType::F32 {
+            off_b_f32
+        } else {
+            off_tmp_b
+        };
         {
             let ps = st.slots[parity].as_slice();
-            self.scratch.copy_from_host_async(off_qi8, &ps[p_w..p_w + w_i8.len()], stream)?;
-            self.scratch.copy_from_host_async(off_sc, &ps[p_sc..p_sc + sc_bytes.len()], stream)?;
-            self.scratch.copy_from_host_async(off_tmp_a, &ps[p_a..p_a + a_len], stream)?;
-            self.scratch.copy_from_host_async(b_dst_off, &ps[p_b..p_b + b_len], stream)?;
+            self.scratch
+                .copy_from_host_async(off_qi8, &ps[p_w..p_w + w_i8.len()], stream)?;
+            self.scratch
+                .copy_from_host_async(off_sc, &ps[p_sc..p_sc + sc_bytes.len()], stream)?;
+            self.scratch
+                .copy_from_host_async(off_tmp_a, &ps[p_a..p_a + a_len], stream)?;
+            self.scratch
+                .copy_from_host_async(b_dst_off, &ps[p_b..p_b + b_len], stream)?;
         }
         st.h2d_done[parity].record(stream)?;
         st.slot_in_flight[parity] = true;
@@ -775,7 +829,12 @@ impl GpuLoraMerger {
             );
 
             if lora.lora_b_dtype != DType::F32 {
-                self.cast_raw_to_f32_on_gpu(off_tmp_b, off_b_f32, lora.lora_b_dtype, n * lora.rank)?;
+                self.cast_raw_to_f32_on_gpu(
+                    off_tmp_b,
+                    off_b_f32,
+                    lora.lora_b_dtype,
+                    n * lora.rank,
+                )?;
             }
 
             self.backend.gemm_float_raw(
@@ -803,13 +862,29 @@ impl GpuLoraMerger {
                 stream,
             );
 
-            dinkster_hal::d2d_copy_async(dst_vmm.ptr_offset(w_off), self.scratch.ptr_offset(off_qi8), n * k, stream)?;
-            dinkster_hal::d2d_copy_async(dst_vmm.ptr_offset(scale_off), self.scratch.ptr_offset(off_sc_out), n * 4, stream)?;
+            dinkster_hal::d2d_copy_async(
+                dst_vmm.ptr_offset(w_off),
+                self.scratch.ptr_offset(off_qi8),
+                n * k,
+                stream,
+            )?;
+            dinkster_hal::d2d_copy_async(
+                dst_vmm.ptr_offset(scale_off),
+                self.scratch.ptr_offset(off_sc_out),
+                n * 4,
+                stream,
+            )?;
         }
         Ok(())
     }
 
-    unsafe fn cast_raw_to_f32_on_gpu(&self, src_off: usize, dst_off: usize, dtype: DType, elem_count: usize) -> Result<()> {
+    unsafe fn cast_raw_to_f32_on_gpu(
+        &self,
+        src_off: usize,
+        dst_off: usize,
+        dtype: DType,
+        elem_count: usize,
+    ) -> Result<()> {
         let stream = self.backend.compute_stream();
         match dtype {
             DType::F32 => {
@@ -845,7 +920,13 @@ impl GpuLoraMerger {
         }
     }
 
-    unsafe fn cast_raw_to_bf16_on_gpu(&self, src_off: usize, dst_off: usize, dtype: DType, elem_count: usize) -> Result<()> {
+    unsafe fn cast_raw_to_bf16_on_gpu(
+        &self,
+        src_off: usize,
+        dst_off: usize,
+        dtype: DType,
+        elem_count: usize,
+    ) -> Result<()> {
         let stream = self.backend.compute_stream();
         match dtype {
             DType::BF16 => {
@@ -921,7 +1002,10 @@ impl GpuLoraMerger {
         let p_a = align(p_sc + sc_bytes.len());
         let p_b = align(p_a + a_len);
         let p_total_in = p_b + b_len;
-        assert!(p_total_in <= pinned.as_slice().len(), "pinned_io too small for INT8 LoRA merge");
+        assert!(
+            p_total_in <= pinned.as_slice().len(),
+            "pinned_io too small for INT8 LoRA merge"
+        );
 
         {
             let ps = pinned.as_mut_slice();
@@ -931,13 +1015,21 @@ impl GpuLoraMerger {
             ps[p_b..p_b + b_len].copy_from_slice(lora.lora_b_bytes);
         }
 
-        let b_dst_off = if lora.lora_b_dtype == DType::F32 { off_b_f32 } else { off_tmp_b };
+        let b_dst_off = if lora.lora_b_dtype == DType::F32 {
+            off_b_f32
+        } else {
+            off_tmp_b
+        };
         {
             let ps = pinned.as_slice();
-            self.scratch.copy_from_host_async(off_qi8, &ps[p_w..p_w + w_i8.len()], stream)?;
-            self.scratch.copy_from_host_async(off_sc, &ps[p_sc..p_sc + sc_bytes.len()], stream)?;
-            self.scratch.copy_from_host_async(off_tmp_a, &ps[p_a..p_a + a_len], stream)?;
-            self.scratch.copy_from_host_async(b_dst_off, &ps[p_b..p_b + b_len], stream)?;
+            self.scratch
+                .copy_from_host_async(off_qi8, &ps[p_w..p_w + w_i8.len()], stream)?;
+            self.scratch
+                .copy_from_host_async(off_sc, &ps[p_sc..p_sc + sc_bytes.len()], stream)?;
+            self.scratch
+                .copy_from_host_async(off_tmp_a, &ps[p_a..p_a + a_len], stream)?;
+            self.scratch
+                .copy_from_host_async(b_dst_off, &ps[p_b..p_b + b_len], stream)?;
         }
 
         unsafe {
@@ -962,7 +1054,12 @@ impl GpuLoraMerger {
             );
 
             if lora.lora_b_dtype != DType::F32 {
-                self.cast_raw_to_f32_on_gpu(off_tmp_b, off_b_f32, lora.lora_b_dtype, n * lora.rank)?;
+                self.cast_raw_to_f32_on_gpu(
+                    off_tmp_b,
+                    off_b_f32,
+                    lora.lora_b_dtype,
+                    n * lora.rank,
+                )?;
             }
 
             self.backend.gemm_float_raw(
@@ -996,8 +1093,13 @@ impl GpuLoraMerger {
         let p_sc_out = align(q_len);
         {
             let ps = pinned.as_mut_slice();
-            self.scratch.copy_to_host_async(off_qi8, &mut ps[0..q_len], stream)?;
-            self.scratch.copy_to_host_async(off_sc_out, &mut ps[p_sc_out..p_sc_out + out_sc_bytes], stream)?;
+            self.scratch
+                .copy_to_host_async(off_qi8, &mut ps[0..q_len], stream)?;
+            self.scratch.copy_to_host_async(
+                off_sc_out,
+                &mut ps[p_sc_out..p_sc_out + out_sc_bytes],
+                stream,
+            )?;
         }
         self.backend.sync_compute()?;
 
@@ -1040,7 +1142,10 @@ impl GpuLoraMerger {
         let p_w = 0usize;
         let p_a = align(p_w + w_bf16.len());
         let p_b = align(p_a + a_len);
-        assert!(p_b + b_len <= pinned.as_slice().len(), "pinned_io too small for BF16 LoRA merge");
+        assert!(
+            p_b + b_len <= pinned.as_slice().len(),
+            "pinned_io too small for BF16 LoRA merge"
+        );
 
         {
             let ps = pinned.as_mut_slice();
@@ -1048,12 +1153,19 @@ impl GpuLoraMerger {
             ps[p_a..p_a + a_len].copy_from_slice(lora.lora_a_bytes);
             ps[p_b..p_b + b_len].copy_from_slice(lora.lora_b_bytes);
         }
-        let b_dst_off = if lora.lora_b_dtype == DType::BF16 { off_b_bf16 } else { off_tmp_b };
+        let b_dst_off = if lora.lora_b_dtype == DType::BF16 {
+            off_b_bf16
+        } else {
+            off_tmp_b
+        };
         {
             let ps = pinned.as_slice();
-            self.scratch.copy_from_host_async(off_wbf16, &ps[p_w..p_w + w_bf16.len()], stream)?;
-            self.scratch.copy_from_host_async(off_tmp_a, &ps[p_a..p_a + a_len], stream)?;
-            self.scratch.copy_from_host_async(b_dst_off, &ps[p_b..p_b + b_len], stream)?;
+            self.scratch
+                .copy_from_host_async(off_wbf16, &ps[p_w..p_w + w_bf16.len()], stream)?;
+            self.scratch
+                .copy_from_host_async(off_tmp_a, &ps[p_a..p_a + a_len], stream)?;
+            self.scratch
+                .copy_from_host_async(b_dst_off, &ps[p_b..p_b + b_len], stream)?;
         }
 
         unsafe {
@@ -1072,7 +1184,12 @@ impl GpuLoraMerger {
                 stream,
             );
             if lora.lora_b_dtype != DType::BF16 {
-                self.cast_raw_to_bf16_on_gpu(off_tmp_b, off_b_bf16, lora.lora_b_dtype, n * lora.rank)?;
+                self.cast_raw_to_bf16_on_gpu(
+                    off_tmp_b,
+                    off_b_bf16,
+                    lora.lora_b_dtype,
+                    n * lora.rank,
+                )?;
             }
 
             self.backend.gemm_bf16_f32_raw(
@@ -1094,7 +1211,11 @@ impl GpuLoraMerger {
         }
 
         let out_bytes = n * k * 2;
-        self.scratch.copy_to_host_async(off_wbf16, &mut pinned.as_mut_slice()[0..out_bytes], stream)?;
+        self.scratch.copy_to_host_async(
+            off_wbf16,
+            &mut pinned.as_mut_slice()[0..out_bytes],
+            stream,
+        )?;
         self.backend.sync_compute()?;
 
         par_copy_bytes(dst_bf16, &pinned.as_slice()[0..out_bytes]);
@@ -1130,7 +1251,10 @@ impl GpuLoraMerger {
         let p_w = 0usize;
         let p_a = align(p_w + w_bf16.len());
         let p_b = align(p_a + a_len);
-        assert!(p_b + b_len <= st.slots[0].as_slice().len(), "pinned_io too small for BF16 LoRA merge");
+        assert!(
+            p_b + b_len <= st.slots[0].as_slice().len(),
+            "pinned_io too small for BF16 LoRA merge"
+        );
 
         {
             let ps = st.slots[0].as_mut_slice();
@@ -1138,12 +1262,19 @@ impl GpuLoraMerger {
             ps[p_a..p_a + a_len].copy_from_slice(lora.lora_a_bytes);
             ps[p_b..p_b + b_len].copy_from_slice(lora.lora_b_bytes);
         }
-        let b_dst_off = if lora.lora_b_dtype == DType::F32 { off_b_f32 } else { off_tmp_b };
+        let b_dst_off = if lora.lora_b_dtype == DType::F32 {
+            off_b_f32
+        } else {
+            off_tmp_b
+        };
         {
             let ps = st.slots[0].as_slice();
-            self.scratch.copy_from_host_async(off_wbf16, &ps[p_w..p_w + w_bf16.len()], stream)?;
-            self.scratch.copy_from_host_async(off_tmp_a, &ps[p_a..p_a + a_len], stream)?;
-            self.scratch.copy_from_host_async(b_dst_off, &ps[p_b..p_b + b_len], stream)?;
+            self.scratch
+                .copy_from_host_async(off_wbf16, &ps[p_w..p_w + w_bf16.len()], stream)?;
+            self.scratch
+                .copy_from_host_async(off_tmp_a, &ps[p_a..p_a + a_len], stream)?;
+            self.scratch
+                .copy_from_host_async(b_dst_off, &ps[p_b..p_b + b_len], stream)?;
         }
         st.h2d_done[0].record(stream)?;
         st.slot_in_flight[0] = true;
@@ -1164,7 +1295,12 @@ impl GpuLoraMerger {
                 stream,
             );
             if lora.lora_b_dtype != DType::F32 {
-                self.cast_raw_to_f32_on_gpu(off_tmp_b, off_b_f32, lora.lora_b_dtype, n * lora.rank)?;
+                self.cast_raw_to_f32_on_gpu(
+                    off_tmp_b,
+                    off_b_f32,
+                    lora.lora_b_dtype,
+                    n * lora.rank,
+                )?;
             }
 
             self.backend.gemm_float_raw(
@@ -1296,16 +1432,28 @@ pub fn pack_linear_to_vmm_at(
                 merger.upload_small_to_vmm(dst_vmm, block_base_off + w_off, raw_q)?;
                 if raw_sc.len() == 1 {
                     let expanded = vec![raw_sc[0]; out_features];
-                    merger.upload_small_to_vmm(dst_vmm, block_base_off + scale_off, bytemuck::cast_slice(&expanded))?;
+                    merger.upload_small_to_vmm(
+                        dst_vmm,
+                        block_base_off + scale_off,
+                        bytemuck::cast_slice(&expanded),
+                    )?;
                 } else {
-                    merger.upload_small_to_vmm(dst_vmm, block_base_off + scale_off, bytemuck::cast_slice(&raw_sc))?;
+                    merger.upload_small_to_vmm(
+                        dst_vmm,
+                        block_base_off + scale_off,
+                        bytemuck::cast_slice(&raw_sc),
+                    )?;
                 }
             }
             let (bias_f32_off, bias_out_off) = if has_bias {
                 let b = st.read_f32_vec(&bias_key)?;
                 let boff = align256(*cur_pos);
                 *cur_pos = boff + b.len() * 4;
-                merger.upload_small_to_vmm(dst_vmm, block_base_off + boff, bytemuck::cast_slice(&b))?;
+                merger.upload_small_to_vmm(
+                    dst_vmm,
+                    block_base_off + boff,
+                    bytemuck::cast_slice(&b),
+                )?;
                 let out_boff = match compute_dtype {
                     DType::BF16 => {
                         let bb = st.read_bf16_bytes(&bias_key)?;
@@ -1347,7 +1495,14 @@ pub fn pack_linear_to_vmm_at(
             let w_off = align256(*cur_pos);
             *cur_pos = w_off + out_features * in_features * 2;
             if let Some(pair) = &lora_pair {
-                merger.merge_bf16_to_vmm(&base, out_features, in_features, pair, dst_vmm, block_base_off + w_off)?;
+                merger.merge_bf16_to_vmm(
+                    &base,
+                    out_features,
+                    in_features,
+                    pair,
+                    dst_vmm,
+                    block_base_off + w_off,
+                )?;
             } else {
                 merger.upload_small_to_vmm(dst_vmm, block_base_off + w_off, &base)?;
             }
@@ -1463,7 +1618,8 @@ pub fn pack_linear(
                     let w_key = format!("{prefix}.weight");
                     if let (Some(pair), Some((_, merger))) = (&lora_pair, lora) {
                         let base = st.read_bf16_bytes(&w_key)?;
-                        let (off, dst_bf16) = builder.alloc_aligned_slice(out_features * in_features * 2);
+                        let (off, dst_bf16) =
+                            builder.alloc_aligned_slice(out_features * in_features * 2);
                         merger.merge_bf16(&base, out_features, in_features, pair, dst_bf16)?;
                         off
                     } else {
@@ -1534,8 +1690,8 @@ pub fn pack_linear(
             let w_sc_vec = read_fp8_weight_scale_vec(st, prefix)?;
             let w_scale_is_scalar = w_sc_vec.len() == 1;
             let w_scale_f32_off = builder.push_pod(&w_sc_vec);
-            let input_scale_f32_off = read_fp8_input_scale_scalar(st, prefix)?
-                .map(|isc| builder.push_pod(&[isc]));
+            let input_scale_f32_off =
+                read_fp8_input_scale_scalar(st, prefix)?.map(|isc| builder.push_pod(&[isc]));
             let (bias_f32_off, bias_out_off) = if has_bias {
                 let bf32 = builder.push_pod(&st.read_f32_vec(&bias_key)?);
                 let bout = match compute_dtype {
@@ -1546,7 +1702,14 @@ pub fn pack_linear(
             } else {
                 (None, None)
             };
-            let svd = read_optional_svd_residual(st, prefix, out_features, in_features, compute_dtype, builder)?;
+            let svd = read_optional_svd_residual(
+                st,
+                prefix,
+                out_features,
+                in_features,
+                compute_dtype,
+                builder,
+            )?;
             Ok(LinearSpec {
                 out_features,
                 in_features,
@@ -1584,7 +1747,8 @@ pub fn pack_linear(
                 for r in 0..out_features {
                     for c in 0..in_features {
                         let sc = e8m0_u8_to_f32_host(unsw_full[r * stor_k_blks + (c / 32)]);
-                        let val = dinkster_safetensors::fp8_e4m3fn_to_f32(raw_w[r * stor_cols + c]) * sc;
+                        let val =
+                            dinkster_safetensors::fp8_e4m3fn_to_f32(raw_w[r * stor_cols + c]) * sc;
                         dense_bf16[r * in_features + c] = bf16::from_f32(val);
                     }
                 }
@@ -1639,7 +1803,14 @@ pub fn pack_linear(
             } else {
                 (None, None)
             };
-            let svd = read_optional_svd_residual(st, prefix, out_features, in_features, compute_dtype, builder)?;
+            let svd = read_optional_svd_residual(
+                st,
+                prefix,
+                out_features,
+                in_features,
+                compute_dtype,
+                builder,
+            )?;
             Ok(LinearSpec {
                 out_features,
                 in_features,
@@ -1655,15 +1826,18 @@ pub fn pack_linear(
         }
         QuantSpec::Gguf { ggml_type } => {
             let (blk_elems, _) = ggml_type_block_info(ggml_type)?;
-            let gpu_supported = matches!(ggml_type, 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 20 | 23)
-                && (in_features % blk_elems == 0)
+            let gpu_supported = matches!(
+                ggml_type,
+                2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 20 | 23
+            ) && (in_features % blk_elems == 0)
                 && lora_pair.is_none();
             if !gpu_supported {
                 // Static LoRA merge or exotic GGUF type fallback: dequantize on CPU into Dense
                 let w_key = format!("{prefix}.weight");
                 let w_off = if let (Some(pair), Some((_, merger))) = (&lora_pair, lora) {
                     let base = st.read_bf16_bytes(&w_key)?;
-                    let (off, dst_bf16) = builder.alloc_aligned_slice(out_features * in_features * 2);
+                    let (off, dst_bf16) =
+                        builder.alloc_aligned_slice(out_features * in_features * 2);
                     merger.merge_bf16(&base, out_features, in_features, pair, dst_bf16)?;
                     off
                 } else {
@@ -1745,7 +1919,14 @@ pub fn pack_linear(
                 (None, None)
             };
 
-            let svd = read_optional_svd_residual(st, prefix, out_features, in_features, compute_dtype, builder)?;
+            let svd = read_optional_svd_residual(
+                st,
+                prefix,
+                out_features,
+                in_features,
+                compute_dtype,
+                builder,
+            )?;
             Ok(LinearSpec {
                 out_features,
                 in_features,
@@ -1794,7 +1975,14 @@ pub fn pack_linear(
                 (None, None)
             };
 
-            let svd = read_optional_svd_residual(st, prefix, out_features, in_features, compute_dtype, builder)?;
+            let svd = read_optional_svd_residual(
+                st,
+                prefix,
+                out_features,
+                in_features,
+                compute_dtype,
+                builder,
+            )?;
             Ok(LinearSpec {
                 out_features,
                 in_features,
@@ -1951,7 +2139,9 @@ pub fn pack_combined_linears<S: BlobSink>(
     let (_, in_features) = st.linear_logical_shape(prefixes[0])?;
     let any_bias = prefixes.iter().any(|p| st.contains(&format!("{p}.bias")));
 
-    let pack_opt_biases = |total_out: usize, builder: &mut S| -> Result<(Option<usize>, Option<usize>)> {
+    let pack_opt_biases = |total_out: usize,
+                           builder: &mut S|
+     -> Result<(Option<usize>, Option<usize>)> {
         if !any_bias {
             return Ok((None, None));
         }
@@ -2549,8 +2739,12 @@ pub fn pack_combined_linears_col_sharded(
                     let (out_n, _) = st.linear_logical_shape(p)?;
                     let local_n = out_n / world_size;
                     let row_start = rank * local_n;
-                    let raw_q = &st.bytes(&format!("{p}.weight"))?[row_start * k_half..(row_start + local_n) * k_half];
-                    swap_nibbles_into(raw_q, &mut dst_w[cur_row * k_half..(cur_row + local_n) * k_half]);
+                    let raw_q = &st.bytes(&format!("{p}.weight"))?
+                        [row_start * k_half..(row_start + local_n) * k_half];
+                    swap_nibbles_into(
+                        raw_q,
+                        &mut dst_w[cur_row * k_half..(cur_row + local_n) * k_half],
+                    );
                     cur_row += local_n;
                 }
                 off
@@ -2564,7 +2758,11 @@ pub fn pack_combined_linears_col_sharded(
                     let (out_n, _) = st.linear_logical_shape(p)?;
                     let local_n = out_n / world_size;
                     let row_start = rank * local_n;
-                    let unsw = unswizzle_nvfp4_block_scales(st.bytes(&format!("{p}.weight_scale"))?, out_n, k_blks);
+                    let unsw = unswizzle_nvfp4_block_scales(
+                        st.bytes(&format!("{p}.weight_scale"))?,
+                        out_n,
+                        k_blks,
+                    );
                     par_copy_bytes(
                         &mut dst_sf[cur_row * k_blks..(cur_row + local_n) * k_blks],
                         &unsw[row_start * k_blks..(row_start + local_n) * k_blks],
@@ -2703,7 +2901,10 @@ pub fn pack_combined_linears_col_sharded(
                 let full_bf16 = st.read_bf16_bytes(&format!("{p}.weight"))?;
                 let byte_start = row_start * in_features * 2;
                 let byte_len = local_n * in_features * 2;
-                par_copy_bytes(&mut dst_w[cur_w..cur_w + byte_len], &full_bf16[byte_start..byte_start + byte_len]);
+                par_copy_bytes(
+                    &mut dst_w[cur_w..cur_w + byte_len],
+                    &full_bf16[byte_start..byte_start + byte_len],
+                );
                 cur_w += byte_len;
                 if any_bias {
                     let bk = format!("{p}.bias");
@@ -2771,7 +2972,10 @@ pub fn pack_linear_row_sharded(
                 .enumerate()
                 .for_each(|(row, dst_row)| {
                     let src_off = row * full_k_half + k_start_half;
-                    for (o, &b) in dst_row.iter_mut().zip(&raw_q[src_off..src_off + local_k_half]) {
+                    for (o, &b) in dst_row
+                        .iter_mut()
+                        .zip(&raw_q[src_off..src_off + local_k_half])
+                    {
                         *o = (b << 4) | (b >> 4);
                     }
                 });
@@ -2779,7 +2983,11 @@ pub fn pack_linear_row_sharded(
             let full_k_blks = in_features / 16;
             let local_k_blks = local_k / 16;
             let k_start_blks = k_start / 16;
-            let unsw = unswizzle_nvfp4_block_scales(st.bytes(&format!("{prefix}.weight_scale"))?, out_features, full_k_blks);
+            let unsw = unswizzle_nvfp4_block_scales(
+                st.bytes(&format!("{prefix}.weight_scale"))?,
+                out_features,
+                full_k_blks,
+            );
             let (sfb_ue4m3_off, dst_sf) = builder.alloc_aligned_slice(out_features * local_k_blks);
             dst_sf
                 .par_chunks_mut(local_k_blks)
@@ -2902,8 +3110,11 @@ pub fn pack_linear_row_sharded(
 
 pub mod linear_exec;
 pub mod streamer;
+mod resident_weights;
+mod weight_arena;
 
 pub use linear_exec::*;
+pub use resident_weights::{PinnedWeights, ResidentWeights};
 pub use streamer::*;
 
 #[cfg(test)]

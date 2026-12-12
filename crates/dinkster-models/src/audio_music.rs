@@ -31,14 +31,12 @@ use anyhow::{bail, Context, Result};
 use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_add_inplace_f32, dk_cast_bf16_to_f32, dk_cast_f32_to_bf16,
-    dk_conv1d_f32, dk_conv_transpose1d_f32, dk_layer_norm_bf16,
-    dk_masked_biased_sdpa_bf16, dk_qk_rms_rope_split_half_bf16, dk_rms_norm_bf16,
-    dk_silu_bf16, dk_silu_f32, dk_snake_f32, dk_swiglu_bf16,
-    EpilogueMode, InputAct,
+    dk_conv1d_f32, dk_conv_transpose1d_f32, dk_layer_norm_bf16, dk_masked_biased_sdpa_bf16,
+    dk_qk_rms_rope_split_half_bf16, dk_rms_norm_bf16, dk_silu_bf16, dk_silu_f32, dk_snake_f32,
+    dk_swiglu_bf16, EpilogueMode, InputAct,
 };
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ParkableStage,
-};
+use dinkster_nn::orchestrator::ParkableStage;
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware;
 use dinkster_nn::{
     exec_linear, pack_linear, par_copy_bytes, BlobBuilder, BlobSink, LinearScratch, LinearSpec,
@@ -49,17 +47,12 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
 
-fn upload_blob_with_mirror(
+fn upload_blob(
     backend: &Arc<CudaBackend>,
     host_bytes: &[u8],
-) -> Result<(VmmAllocation, Option<(PinnedHostBuffer, usize)>, usize)> {
+) -> Result<(ResidentWeights, usize)> {
     let blob_bytes = host_bytes.len().max(4096);
-    let mut host = PinnedHostBuffer::alloc_huge_unpinned(blob_bytes)?;
-    let _ = host.try_register_cuda();
-    if !host_bytes.is_empty() {
-        par_copy_bytes(&mut host.as_mut_slice()[..host_bytes.len()], host_bytes);
-    }
-    let vmm = VmmAllocation::alloc(backend, blob_bytes)?;
+    let vmm = ResidentWeights::alloc(backend, blob_bytes)?;
     if !host_bytes.is_empty() {
         let chunk_cap = host_bytes.len().min(32 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -67,15 +60,17 @@ fn upload_blob_with_mirror(
         let mut off = 0usize;
         while off < host_bytes.len() {
             let take = (host_bytes.len() - off).min(chunk_cap);
-            par_copy_bytes(&mut pinned.as_mut_slice()[..take], &host_bytes[off..off + take]);
+            par_copy_bytes(
+                &mut pinned.as_mut_slice()[..take],
+                &host_bytes[off..off + take],
+            );
             vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
             backend.sync_compute()?;
             off += take;
         }
     }
-    Ok((vmm, Some((host, blob_bytes)), blob_bytes))
+    Ok((vmm, blob_bytes))
 }
-
 
 unsafe fn exec_scale_shift_inplace_bf16(
     x_bf16: *mut c_void,
@@ -301,7 +296,16 @@ fn pack_oobleck_res_unit(
     let pad = (dilation * 6) / 2;
     Ok(OobleckResUnit {
         act1: pack_oobleck_snake(st, &format!("{pfx}.layers.0"), sink)?,
-        conv1: pack_wn_conv1d(st, &format!("{pfx}.layers.1"), 1, pad, dilation, 1, false, sink)?,
+        conv1: pack_wn_conv1d(
+            st,
+            &format!("{pfx}.layers.1"),
+            1,
+            pad,
+            dilation,
+            1,
+            false,
+            sink,
+        )?,
         act2: pack_oobleck_snake(st, &format!("{pfx}.layers.2"), sink)?,
         conv2: pack_wn_conv1d(st, &format!("{pfx}.layers.3"), 1, 0, 1, 1, false, sink)?,
     })
@@ -341,8 +345,7 @@ pub struct AudioOobleckVaeEngine {
     dec_blocks: Vec<OobleckDecBlock>,
     dec_act_out: OobleckSnakeSpec,
     dec_out: WnConv1dSpec,
-    weights_vmm: VmmAllocation,
-    host_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     pub blob_bytes: usize,
 }
 
@@ -520,7 +523,7 @@ impl AudioOobleckVaeEngine {
         };
 
         let host_bytes = blob.finish_vec();
-        let (vmm, host_mirror, blob_bytes) = upload_blob_with_mirror(&backend, &host_bytes)?;
+        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
 
         let variant = if hop_length == 1920 {
             "ace_1_5_oobleck_vae"
@@ -545,16 +548,8 @@ impl AudioOobleckVaeEngine {
             dec_act_out,
             dec_out,
             weights_vmm: vmm,
-            host_mirror,
             blob_bytes,
         })
-    }
-
-    fn ensure_resident(&mut self) -> Result<usize> {
-        if self.weights_vmm.is_unmapped() {
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)?;
-        }
-        Ok(self.weights_vmm.as_ptr() as usize)
     }
 
     unsafe fn run_conv1d(
@@ -696,10 +691,18 @@ impl AudioOobleckVaeEngine {
         let max_chunk_lat = 256usize;
         let overlap_lat = 32usize;
         if t_lat > max_chunk_lat + overlap_lat {
-            return self.decode_latent_tiled_f32(latent, b, c_lat, t_lat, max_chunk_lat, overlap_lat);
+            return self.decode_latent_tiled_f32(
+                latent,
+                b,
+                c_lat,
+                t_lat,
+                max_chunk_lat,
+                overlap_lat,
+            );
         }
 
-        let w_base = self.ensure_resident()? as *const u8;
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
 
         // Compute max intermediate [B, C, L] capacity across stages:
@@ -716,7 +719,12 @@ impl AudioOobleckVaeEngine {
         let buf_a = VmmAllocation::alloc(&self.backend, buf_bytes)?;
         let buf_b = VmmAllocation::alloc(&self.backend, buf_bytes)?;
 
-        unsafe { self.backend.h2d_copy_sync((buf_a.as_ptr() as usize) as *mut c_void, bytemuck::cast_slice(latent)) }?;
+        unsafe {
+            self.backend.h2d_copy_sync(
+                (buf_a.as_ptr() as usize) as *mut c_void,
+                bytemuck::cast_slice(latent),
+            )
+        }?;
 
         let mut l = t_lat;
         unsafe {
@@ -738,7 +746,12 @@ impl AudioOobleckVaeEngine {
 
         let out_elems = b * self.audio_channels * l;
         let mut out = vec![0.0f32; out_elems];
-        unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut out), (buf_x.as_ptr() as usize) as *const c_void) }?;
+        unsafe {
+            self.backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut out),
+                (buf_x.as_ptr() as usize) as *const c_void,
+            )
+        }?;
         self.backend.sync_compute()?;
         Ok((out, [b, self.audio_channels, l]))
     }
@@ -767,10 +780,12 @@ impl AudioOobleckVaeEngine {
                 for ci in 0..c_lat {
                     let src_off = (bi * c_lat + ci) * t_lat + pos;
                     let dst_off = (bi * c_lat + ci) * cur_t;
-                    chunk[dst_off..dst_off + cur_t].copy_from_slice(&latent[src_off..src_off + cur_t]);
+                    chunk[dst_off..dst_off + cur_t]
+                        .copy_from_slice(&latent[src_off..src_off + cur_t]);
                 }
             }
-            let (wav_chunk, [_, _, chunk_samples]) = self.decode_latent_f32(&chunk, b, c_lat, cur_t)?;
+            let (wav_chunk, [_, _, chunk_samples]) =
+                self.decode_latent_f32(&chunk, b, c_lat, cur_t)?;
             let wav_start = pos * self.hop_length;
             let fade_samples = overlap_lat * self.hop_length;
             for s in 0..chunk_samples {
@@ -800,7 +815,8 @@ impl AudioOobleckVaeEngine {
         }
         for bi in 0..b {
             for ci in 0..ch {
-                let row = &mut acc[(bi * ch + ci) * total_samples..(bi * ch + ci + 1) * total_samples];
+                let row =
+                    &mut acc[(bi * ch + ci) * total_samples..(bi * ch + ci + 1) * total_samples];
                 for (v, &w) in row.iter_mut().zip(wsum.iter()) {
                     if w > 1e-8 {
                         *v /= w;
@@ -820,7 +836,10 @@ impl AudioOobleckVaeEngine {
         samples: usize,
     ) -> Result<(Vec<f32>, [usize; 3])> {
         let Some(enc_in) = self.enc_in else {
-            bail!("{} archive does not contain Oobleck encoder weights", self.name);
+            bail!(
+                "{} archive does not contain Oobleck encoder weights",
+                self.name
+            );
         };
         let enc_act_out = self.enc_act_out.unwrap();
         let enc_out = self.enc_out.unwrap();
@@ -859,7 +878,8 @@ impl AudioOobleckVaeEngine {
             wav_ref
         };
 
-        let w_base = self.ensure_resident()? as *const u8;
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
 
         let mut max_elems = b * self.audio_channels * padded_samples;
@@ -875,7 +895,12 @@ impl AudioOobleckVaeEngine {
         let buf_a = VmmAllocation::alloc(&self.backend, buf_bytes)?;
         let buf_b = VmmAllocation::alloc(&self.backend, buf_bytes)?;
 
-        unsafe { self.backend.h2d_copy_sync((buf_a.as_ptr() as usize) as *mut c_void, bytemuck::cast_slice(in_slice)) }?;
+        unsafe {
+            self.backend.h2d_copy_sync(
+                (buf_a.as_ptr() as usize) as *mut c_void,
+                bytemuck::cast_slice(in_slice),
+            )
+        }?;
 
         let enc_blocks = self.enc_blocks.clone();
         let mut l = padded_samples;
@@ -898,7 +923,12 @@ impl AudioOobleckVaeEngine {
 
         let raw_elems = b * enc_out.c_out * l;
         let mut raw_stats = vec![0.0f32; raw_elems];
-        unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut raw_stats), (buf_x.as_ptr() as usize) as *const c_void) }?;
+        unsafe {
+            self.backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut raw_stats),
+                (buf_x.as_ptr() as usize) as *const c_void,
+            )
+        }?;
         self.backend.sync_compute()?;
 
         // First half along channel dim is `mean` (`[B, 64, L]` from `[B, 128, L]`).
@@ -909,7 +939,8 @@ impl AudioOobleckVaeEngine {
             for ci in 0..self.latent_dim {
                 let src_off = (bi * enc_out.c_out + ci) * l;
                 let dst_off = (bi * self.latent_dim + ci) * out_l;
-                mean[dst_off..dst_off + out_l].copy_from_slice(&raw_stats[src_off..src_off + out_l]);
+                mean[dst_off..dst_off + out_l]
+                    .copy_from_slice(&raw_stats[src_off..src_off + out_l]);
             }
         }
         Ok((mean, [b, self.latent_dim, out_l]))
@@ -926,11 +957,11 @@ impl ParkableStage for AudioOobleckVaeEngine {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.host_mirror)
+        self.weights_vmm.park()
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)
+        self.weights_vmm.resume()
     }
 }
 
@@ -1150,8 +1181,9 @@ pub struct MusicDcaeVocoderEngine {
     hifi_resblocks: Vec<VocoderResBlock1>,
     hifi_num_kernels: usize,
     hifi_post: WnConv1dSpec,
-    weights_vmm: VmmAllocation,
-    host_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
+    /// Host copy of the weights; the vocoder backbone runs on the CPU from it.
+    host_blob: PinnedHostBuffer,
     pub blob_bytes: usize,
 }
 
@@ -1269,14 +1301,16 @@ impl MusicDcaeVocoderEngine {
             "vocoder."
         };
 
-        let dec_conv_in = DcaeConv2dHost::load(st, &format!("{dpfx}decoder.conv_in"), 1, 1, 1, 1, 1)?;
+        let dec_conv_in =
+            DcaeConv2dHost::load(st, &format!("{dpfx}decoder.conv_in"), 1, 1, 1, 1, 1)?;
         let mut num_up_stages = 0usize;
-        while st.contains(&format!("{dpfx}decoder.up_blocks.{num_up_stages}.0.conv1.weight"))
-            || st.contains(&format!("{dpfx}decoder.up_blocks.{num_up_stages}.0.conv.weight"))
-            || st.contains(&format!(
-                "{dpfx}decoder.up_blocks.{num_up_stages}.0.attn.to_q.weight"
-            ))
-        {
+        while st.contains(&format!(
+            "{dpfx}decoder.up_blocks.{num_up_stages}.0.conv1.weight"
+        )) || st.contains(&format!(
+            "{dpfx}decoder.up_blocks.{num_up_stages}.0.conv.weight"
+        )) || st.contains(&format!(
+            "{dpfx}decoder.up_blocks.{num_up_stages}.0.attn.to_q.weight"
+        )) {
             num_up_stages += 1;
         }
         // Note: AutoencoderDC Decoder runs `for up_block in reversed(self.up_blocks):`
@@ -1291,10 +1325,8 @@ impl MusicDcaeVocoderEngine {
                     let in_ch = c.c_in;
                     // When interpolate=True, conv out_channels == target out_ch; when pixel_shuffle, conv out_channels == 4 * out_ch.
                     let next_k = format!("{dpfx}decoder.up_blocks.{si}.{}.conv1.weight", li + 1);
-                    let next_ak = format!(
-                        "{dpfx}decoder.up_blocks.{si}.{}.attn.to_q.weight",
-                        li + 1
-                    );
+                    let next_ak =
+                        format!("{dpfx}decoder.up_blocks.{si}.{}.attn.to_q.weight", li + 1);
                     let target_out = if st.contains(&next_k) {
                         st.meta(&next_k)?.shape[0]
                     } else if st.contains(&next_ak) {
@@ -1326,52 +1358,51 @@ impl MusicDcaeVocoderEngine {
         let dec_conv_out =
             DcaeConv2dHost::load(st, &format!("{dpfx}decoder.conv_out"), 1, 1, 1, 1, 1)?;
 
-        let (enc_conv_in, enc_stages, enc_conv_out) =
-            if st.contains(&format!("{dpfx}encoder.conv_in.weight")) {
-                let e_in =
-                    DcaeConv2dHost::load(st, &format!("{dpfx}encoder.conv_in"), 1, 1, 1, 1, 1)?;
-                let mut e_stages = Vec::new();
-                let mut si = 0usize;
+        let (enc_conv_in, enc_stages, enc_conv_out) = if st
+            .contains(&format!("{dpfx}encoder.conv_in.weight"))
+        {
+            let e_in = DcaeConv2dHost::load(st, &format!("{dpfx}encoder.conv_in"), 1, 1, 1, 1, 1)?;
+            let mut e_stages = Vec::new();
+            let mut si = 0usize;
+            loop {
+                let spfx = format!("{dpfx}encoder.down_blocks.{si}");
+                if !st.contains(&format!("{spfx}.0.conv1.weight"))
+                    && !st.contains(&format!("{spfx}.0.attn.to_q.weight"))
+                {
+                    break;
+                }
+                let mut items = Vec::new();
+                let mut li = 0usize;
                 loop {
-                    let spfx = format!("{dpfx}encoder.down_blocks.{si}");
-                    if !st.contains(&format!("{spfx}.0.conv1.weight"))
-                        && !st.contains(&format!("{spfx}.0.attn.to_q.weight"))
-                    {
+                    let ipfx = format!("{spfx}.{li}");
+                    if st.contains(&format!("{ipfx}.conv.weight")) {
+                        let c = DcaeConv2dHost::load(st, &format!("{ipfx}.conv"), 2, 2, 1, 1, 1)?;
+                        let (in_ch, out_ch) = (c.c_in, c.c_out);
+                        items.push(DcaeStageItem::Down {
+                            conv: c,
+                            in_ch,
+                            out_ch,
+                        });
+                    } else if st.contains(&format!("{ipfx}.conv1.weight")) {
+                        let ch = st.meta(&format!("{ipfx}.conv1.weight"))?.shape[0];
+                        items.push(Self::load_dcae_block(st, &ipfx, ch)?);
+                    } else if st.contains(&format!("{ipfx}.attn.to_q.weight")) {
+                        let ch = st.meta(&format!("{ipfx}.attn.to_q.weight"))?.shape[1];
+                        items.push(Self::load_dcae_block(st, &ipfx, ch)?);
+                    } else {
                         break;
                     }
-                    let mut items = Vec::new();
-                    let mut li = 0usize;
-                    loop {
-                        let ipfx = format!("{spfx}.{li}");
-                        if st.contains(&format!("{ipfx}.conv.weight")) {
-                            let c =
-                                DcaeConv2dHost::load(st, &format!("{ipfx}.conv"), 2, 2, 1, 1, 1)?;
-                            let (in_ch, out_ch) = (c.c_in, c.c_out);
-                            items.push(DcaeStageItem::Down {
-                                conv: c,
-                                in_ch,
-                                out_ch,
-                            });
-                        } else if st.contains(&format!("{ipfx}.conv1.weight")) {
-                            let ch = st.meta(&format!("{ipfx}.conv1.weight"))?.shape[0];
-                            items.push(Self::load_dcae_block(st, &ipfx, ch)?);
-                        } else if st.contains(&format!("{ipfx}.attn.to_q.weight")) {
-                            let ch = st.meta(&format!("{ipfx}.attn.to_q.weight"))?.shape[1];
-                            items.push(Self::load_dcae_block(st, &ipfx, ch)?);
-                        } else {
-                            break;
-                        }
-                        li += 1;
-                    }
-                    e_stages.push(items);
-                    si += 1;
+                    li += 1;
                 }
-                let e_out =
-                    DcaeConv2dHost::load(st, &format!("{dpfx}encoder.conv_out"), 1, 1, 1, 1, 1)?;
-                (Some(e_in), e_stages, Some(e_out))
-            } else {
-                (None, Vec::new(), None)
-            };
+                e_stages.push(items);
+                si += 1;
+            }
+            let e_out =
+                DcaeConv2dHost::load(st, &format!("{dpfx}encoder.conv_out"), 1, 1, 1, 1, 1)?;
+            (Some(e_in), e_stages, Some(e_out))
+        } else {
+            (None, Vec::new(), None)
+        };
 
         // Pack `ADaMoSHiFiGANV1` 1D vocoder onto GPU VMM blob:
         let mut blob = BlobBuilder::with_capacity(128 << 20);
@@ -1393,8 +1424,9 @@ impl MusicDcaeVocoderEngine {
         let mut bb_mid_lns = Vec::new();
         let mut ci = 1usize;
         while st.contains(&format!("{vpfx}backbone.channel_layers.{ci}.0.weight")) {
-            let lw = blob
-                .push_pod(&st.read_f32_vec(&format!("{vpfx}backbone.channel_layers.{ci}.0.weight"))?);
+            let lw = blob.push_pod(
+                &st.read_f32_vec(&format!("{vpfx}backbone.channel_layers.{ci}.0.weight"))?,
+            );
             let lb = blob
                 .push_pod(&st.read_f32_vec(&format!("{vpfx}backbone.channel_layers.{ci}.0.bias"))?);
             let mc = pack_wn_conv1d(
@@ -1488,11 +1520,8 @@ impl MusicDcaeVocoderEngine {
         }
 
         let mut total_rb = 0usize;
-        while wn_or_plain_weight_key(
-            st,
-            &format!("{vpfx}head.resblocks.{total_rb}.convs1.0"),
-        )
-        .is_some()
+        while wn_or_plain_weight_key(st, &format!("{vpfx}head.resblocks.{total_rb}.convs1.0"))
+            .is_some()
         {
             total_rb += 1;
         }
@@ -1538,9 +1567,36 @@ impl MusicDcaeVocoderEngine {
             ];
             let pad2 = (rk - 1) / 2;
             let convs2 = [
-                pack_wn_conv1d(st, &format!("{rp}.convs2.0"), 1, pad2, 1, 1, false, &mut blob)?,
-                pack_wn_conv1d(st, &format!("{rp}.convs2.1"), 1, pad2, 1, 1, false, &mut blob)?,
-                pack_wn_conv1d(st, &format!("{rp}.convs2.2"), 1, pad2, 1, 1, false, &mut blob)?,
+                pack_wn_conv1d(
+                    st,
+                    &format!("{rp}.convs2.0"),
+                    1,
+                    pad2,
+                    1,
+                    1,
+                    false,
+                    &mut blob,
+                )?,
+                pack_wn_conv1d(
+                    st,
+                    &format!("{rp}.convs2.1"),
+                    1,
+                    pad2,
+                    1,
+                    1,
+                    false,
+                    &mut blob,
+                )?,
+                pack_wn_conv1d(
+                    st,
+                    &format!("{rp}.convs2.2"),
+                    1,
+                    pad2,
+                    1,
+                    1,
+                    false,
+                    &mut blob,
+                )?,
             ];
             hifi_resblocks.push(VocoderResBlock1 { convs1, convs2 });
         }
@@ -1560,7 +1616,14 @@ impl MusicDcaeVocoderEngine {
         )?;
 
         let host_bytes = blob.finish_vec();
-        let (vmm, host_mirror, blob_bytes) = upload_blob_with_mirror(&backend, &host_bytes)?;
+        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
+        let mut host_blob = PinnedHostBuffer::alloc_huge_unpinned(blob_bytes)?;
+        if !host_bytes.is_empty() {
+            par_copy_bytes(
+                &mut host_blob.as_mut_slice()[..host_bytes.len()],
+                &host_bytes,
+            );
+        }
 
         Ok(Self {
             backend,
@@ -1587,7 +1650,7 @@ impl MusicDcaeVocoderEngine {
             hifi_num_kernels,
             hifi_post,
             weights_vmm: vmm,
-            host_mirror,
+            host_blob,
             blob_bytes,
         })
     }
@@ -1787,7 +1850,8 @@ impl MusicDcaeVocoderEngine {
                                             let sc = oc * 4 + dy * 2 + dx;
                                             ps[((bi * *out_ch + oc) * oh + iy * 2 + dy) * ow
                                                 + ix * 2
-                                                + dx] = cv[((bi * conv.c_out + sc) * h + iy) * w + ix];
+                                                + dx] =
+                                                cv[((bi * conv.c_out + sc) * h + iy) * w + ix];
                                         }
                                     }
                                 }
@@ -1834,8 +1898,8 @@ impl MusicDcaeVocoderEngine {
                                     let ic = flat_c / 4;
                                     let dy = (flat_c % 4) / 2;
                                     let dx = flat_c % 2;
-                                    sum += x
-                                        [((bi * *in_ch + ic) * h + oy * 2 + dy) * w + ox * 2 + dx];
+                                    sum +=
+                                        x[((bi * *in_ch + ic) * h + oy * 2 + dy) * w + ox * 2 + dx];
                                 }
                                 main_out[((bi * *out_ch + oc) * oh + oy) * ow + ox] +=
                                     sum / (group_size as f32);
@@ -1848,16 +1912,18 @@ impl MusicDcaeVocoderEngine {
         }
     }
 
-    fn run_vocoder_mel_to_wav(&mut self, mel_2_128_t: &[f32], n_mel_frames: usize) -> Result<Vec<f32>> {
-        if self.weights_vmm.is_unmapped() {
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)?;
-        }
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+    fn run_vocoder_mel_to_wav(
+        &mut self,
+        mel_2_128_t: &[f32],
+        n_mel_frames: usize,
+    ) -> Result<Vec<f32>> {
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
         let b = 2usize; // stereo channels processed as batch=2
 
         // Run ConvNeXt backbone on CPU/GPU hybrid (T_mel is tiny, e.g. 64..1024 frames, then HiFiGAN upsamples 512x on GPU!):
-        let host_blob = self.host_mirror.as_ref().unwrap().0.as_slice();
+        let host_blob = self.host_blob.as_slice();
         let read_host_f32 = |off: usize, len: usize| -> &[f32] {
             bytemuck::cast_slice(&host_blob[off..off + len * 4])
         };
@@ -1894,7 +1960,12 @@ impl MusicDcaeVocoderEngine {
         let buf_b = VmmAllocation::alloc(&self.backend, gpu_bytes)?;
         let buf_acc = VmmAllocation::alloc(&self.backend, gpu_bytes)?;
 
-        unsafe { self.backend.h2d_copy_sync((buf_a.as_ptr() as usize) as *mut c_void, bytemuck::cast_slice(mel_2_128_t)) }?;
+        unsafe {
+            self.backend.h2d_copy_sync(
+                (buf_a.as_ptr() as usize) as *mut c_void,
+                bytemuck::cast_slice(mel_2_128_t),
+            )
+        }?;
 
         // Stem conv1d with replicate pad_mode=1:
         unsafe {
@@ -1924,7 +1995,12 @@ impl MusicDcaeVocoderEngine {
         }
         let mut cur_ch = self.bb_stem_conv.c_out;
         let mut cur_host = vec![0.0f32; b * cur_ch * n_mel_frames];
-        unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut cur_host), (buf_x.as_ptr() as usize) as *const c_void) }?;
+        unsafe {
+            self.backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut cur_host),
+                (buf_x.as_ptr() as usize) as *const c_void,
+            )
+        }?;
         self.backend.sync_compute()?;
         apply_cf_ln(
             &mut cur_host,
@@ -2012,8 +2088,7 @@ impl MusicDcaeVocoderEngine {
                             // Exact GELU
                             hid[m] = 0.5
                                 * s
-                                * (1.0
-                                    + (0.7978845608f32 * (s + 0.044715f32 * s * s * s)).tanh());
+                                * (1.0 + (0.7978845608f32 * (s + 0.044715f32 * s * s * s)).tanh());
                         }
                         for c in 0..blk.dim {
                             let mut s = pw2_b[c];
@@ -2038,7 +2113,12 @@ impl MusicDcaeVocoderEngine {
         );
 
         // Upload backbone features `[2, 512, n_mel_frames]` and run 512x HiFiGAN upsampler on GPU!
-        unsafe { self.backend.h2d_copy_sync((buf_a.as_ptr() as usize) as *mut c_void, bytemuck::cast_slice(&cur_host)) }?;
+        unsafe {
+            self.backend.h2d_copy_sync(
+                (buf_a.as_ptr() as usize) as *mut c_void,
+                bytemuck::cast_slice(&cur_host),
+            )
+        }?;
 
         let mut l = n_mel_frames;
         let inv_nk = 1.0f32 / (self.hifi_num_kernels as f32);
@@ -2133,7 +2213,12 @@ impl MusicDcaeVocoderEngine {
         }
 
         let mut wav = vec![0.0f32; b * l];
-        unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut wav), (buf_x.as_ptr() as usize) as *const c_void) }?;
+        unsafe {
+            self.backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut wav),
+                (buf_x.as_ptr() as usize) as *const c_void,
+            )
+        }?;
         self.backend.sync_compute()?;
         for v in &mut wav {
             *v = v.tanh();
@@ -2151,9 +2236,7 @@ impl MusicDcaeVocoderEngine {
         t_lat: usize,
     ) -> Result<(Vec<f32>, [usize; 3])> {
         if c != 8 || h != 16 {
-            bail!(
-                "MusicDCAE expected [B, 8, 16, T] latent, got [{b}, {c}, {h}, {t_lat}]"
-            );
+            bail!("MusicDCAE expected [B, 8, 16, T] latent, got [{b}, {c}, {h}, {t_lat}]");
         }
         let samples_per_item = t_lat * 8 * 512;
         let mut all_wavs = Vec::with_capacity(b * 2 * samples_per_item);
@@ -2184,7 +2267,8 @@ impl MusicDcaeVocoderEngine {
                     ch_w = nw;
                 }
             }
-            self.dec_norm_out.apply_nchw(&mut cur, 1, cur_c, ch_h * ch_w);
+            self.dec_norm_out
+                .apply_nchw(&mut cur, 1, cur_c, ch_h * ch_w);
             for v in &mut cur {
                 *v = v.max(0.0);
             }
@@ -2243,8 +2327,8 @@ impl MusicDcaeVocoderEngine {
                         s += cur[(bi * cur_c + oc * group_size + g) * hw + p];
                     }
                     let idx = (bi * enc_out.c_out + oc) * hw + p;
-                    z[idx] = (z[idx] + s / (group_size as f32) - self.shift_factor)
-                        * self.scale_factor;
+                    z[idx] =
+                        (z[idx] + s / (group_size as f32) - self.shift_factor) * self.scale_factor;
                 }
             }
         }
@@ -2262,11 +2346,11 @@ impl ParkableStage for MusicDcaeVocoderEngine {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.host_mirror)
+        self.weights_vmm.park()
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)
+        self.weights_vmm.resume()
     }
 }
 
@@ -2320,8 +2404,7 @@ pub struct StableAudioOpenEngine {
     proj_in: LinearSpec,
     proj_out: LinearSpec,
     blocks: Vec<StableAudioBlockSpec>,
-    weights_vmm: VmmAllocation,
-    host_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     pub blob_bytes: usize,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
@@ -2335,7 +2418,11 @@ impl StableAudioOpenEngine {
 
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.weights_vmm.mapped_bytes()
-            + self.scratch_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self
+                .scratch_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
     }
 
     pub fn is_stable_audio_archive(st: &SafetensorsFile) -> bool {
@@ -2437,7 +2524,11 @@ impl StableAudioOpenEngine {
             } else {
                 format!("{pfx}.weight")
             };
-            let g_bf16: Vec<bf16> = st.read_f32_vec(&gk)?.into_iter().map(bf16::from_f32).collect();
+            let g_bf16: Vec<bf16> = st
+                .read_f32_vec(&gk)?
+                .into_iter()
+                .map(bf16::from_f32)
+                .collect();
             let w_off = b.push_pod(&g_bf16);
             let bk_beta = format!("{pfx}.beta");
             let bk_bias = format!("{pfx}.bias");
@@ -2461,8 +2552,20 @@ impl StableAudioOpenEngine {
             Ok((w_off, b_off))
         };
 
-        let proj_in = pack_linear(st, &format!("{mpfx}transformer.project_in"), DType::BF16, None, &mut blob)?;
-        let proj_out = pack_linear(st, &format!("{mpfx}transformer.project_out"), DType::BF16, None, &mut blob)?;
+        let proj_in = pack_linear(
+            st,
+            &format!("{mpfx}transformer.project_in"),
+            DType::BF16,
+            None,
+            &mut blob,
+        )?;
+        let proj_out = pack_linear(
+            st,
+            &format!("{mpfx}transformer.project_out"),
+            DType::BF16,
+            None,
+            &mut blob,
+        )?;
 
         let mut blocks = Vec::with_capacity(depth);
         for li in 0..depth {
@@ -2480,22 +2583,58 @@ impl StableAudioOpenEngine {
             blocks.push(StableAudioBlockSpec {
                 pre_norm_w,
                 pre_norm_b,
-                to_qkv: pack_linear(st, &format!("{lp}.self_attn.to_qkv"), DType::BF16, None, &mut blob)?,
-                to_out: pack_linear(st, &format!("{lp}.self_attn.to_out"), DType::BF16, None, &mut blob)?,
+                to_qkv: pack_linear(
+                    st,
+                    &format!("{lp}.self_attn.to_qkv"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
+                to_out: pack_linear(
+                    st,
+                    &format!("{lp}.self_attn.to_out"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
                 cross_norm_w,
                 cross_norm_b,
-                cross_q: pack_linear(st, &format!("{lp}.cross_attn.to_q"), DType::BF16, None, &mut blob)?,
-                cross_kv: pack_linear(st, &format!("{lp}.cross_attn.to_kv"), DType::BF16, None, &mut blob)?,
-                cross_out: pack_linear(st, &format!("{lp}.cross_attn.to_out"), DType::BF16, None, &mut blob)?,
+                cross_q: pack_linear(
+                    st,
+                    &format!("{lp}.cross_attn.to_q"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
+                cross_kv: pack_linear(
+                    st,
+                    &format!("{lp}.cross_attn.to_kv"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
+                cross_out: pack_linear(
+                    st,
+                    &format!("{lp}.cross_attn.to_out"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
                 ff_norm_w,
                 ff_norm_b,
-                ff_in: pack_linear(st, &format!("{lp}.ff.ff.0.proj"), DType::BF16, None, &mut blob)?,
+                ff_in: pack_linear(
+                    st,
+                    &format!("{lp}.ff.ff.0.proj"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
                 ff_out: pack_linear(st, &format!("{lp}.ff.ff.2"), DType::BF16, None, &mut blob)?,
             });
         }
 
         let host_bytes = blob.finish_vec();
-        let (vmm, host_mirror, blob_bytes) = upload_blob_with_mirror(&backend, &host_bytes)?;
+        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
 
         Ok(Self {
             backend,
@@ -2528,7 +2667,6 @@ impl StableAudioOpenEngine {
             proj_out,
             blocks,
             weights_vmm: vmm,
-            host_mirror,
             blob_bytes,
             scratch_vmm: None,
             scratch_cap: 0,
@@ -2595,10 +2733,8 @@ impl StableAudioOpenEngine {
         seconds_start: f32,
         seconds_total: f32,
     ) -> Result<Vec<f32>> {
-        if self.weights_vmm.is_unmapped() {
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)?;
-        }
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
         let d = self.embed_dim;
         let c = self.io_channels;
@@ -2761,10 +2897,22 @@ impl StableAudioOpenEngine {
         let d_sin = take(rope_bytes);
         let d_lin_sc = take(lin_scratch_bytes);
 
-        unsafe { self.backend.h2d_copy_sync((d_in) as *mut c_void, bytemuck::cast_slice(&x_bt64_bf16)) }?;
-        unsafe { self.backend.h2d_copy_sync((d_cond) as *mut c_void, bytemuck::cast_slice(&cond_bf16)) }?;
-        unsafe { self.backend.h2d_copy_sync((d_cos) as *mut c_void, bytemuck::cast_slice(&cos_tab)) }?;
-        unsafe { self.backend.h2d_copy_sync((d_sin) as *mut c_void, bytemuck::cast_slice(&sin_tab)) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_in) as *mut c_void, bytemuck::cast_slice(&x_bt64_bf16))
+        }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_cond) as *mut c_void, bytemuck::cast_slice(&cond_bf16))
+        }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_cos) as *mut c_void, bytemuck::cast_slice(&cos_tab))
+        }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_sin) as *mut c_void, bytemuck::cast_slice(&sin_tab))
+        }?;
 
         let lscratch = LinearScratch {
             q_act_i8: d_lin_sc as *mut i8,
@@ -2774,10 +2922,23 @@ impl StableAudioOpenEngine {
         };
 
         // Project `d_in [B*T, 64]` -> `d_norm [B*T, 1536]`, then assemble `[prepend(1), x(T)]` per batch item into `d_x`:
-        unsafe { run_lin_bf16(&self.backend, &self.proj_in, w_base, d_in as *const c_void, d_norm as *mut c_void, b * t_len, &lscratch) }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &self.proj_in,
+                w_base,
+                d_in as *const c_void,
+                d_norm as *mut c_void,
+                b * t_len,
+                &lscratch,
+            )
+        }?;
         for bi in 0..b {
             let dst_b = d_x + bi * seq_total * d * 2;
-            unsafe { self.backend.h2d_copy_sync((dst_b) as *mut c_void, bytemuck::cast_slice(&prepend_bf16)) }?;
+            unsafe {
+                self.backend
+                    .h2d_copy_sync((dst_b) as *mut c_void, bytemuck::cast_slice(&prepend_bf16))
+            }?;
             unsafe {
                 dinkster_hal::d2d_copy_async(
                     (dst_b + d * 2) as *mut c_void,
@@ -2805,7 +2966,17 @@ impl StableAudioOpenEngine {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.to_qkv, w_base, d_norm as *const c_void, d_qkv as *mut c_void, b * seq_total, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.to_qkv,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_qkv as *mut c_void,
+                    b * seq_total,
+                    &lscratch,
+                )
+            }?;
             for item_b in 0..b {
                 let qkv_b = d_qkv + item_b * seq_total * 3 * d * 2;
                 unsafe {
@@ -2830,9 +3001,41 @@ impl StableAudioOpenEngine {
                 }
             }
             unsafe {
-                { let _abg = dinkster_nn::AttentionBlockGuard::new(bi_idx); flash_attn_bf16_pag_aware(d_qkv as *const c_void, (seq_total) * ((3 * d)), 3 * d, (d_qkv + d * 2) as *const c_void, (seq_total) * ((3 * d)), 3 * d, (d_qkv + 2 * d * 2) as *const c_void, (seq_total) * ((3 * d)), 3 * d, d_attn as *mut c_void, b, seq_total, seq_total, self.num_heads, self.num_heads, self.head_dim, false, stream) }?;
+                {
+                    let _abg = dinkster_nn::AttentionBlockGuard::new(bi_idx);
+                    flash_attn_bf16_pag_aware(
+                        d_qkv as *const c_void,
+                        (seq_total) * (3 * d),
+                        3 * d,
+                        (d_qkv + d * 2) as *const c_void,
+                        (seq_total) * (3 * d),
+                        3 * d,
+                        (d_qkv + 2 * d * 2) as *const c_void,
+                        (seq_total) * (3 * d),
+                        3 * d,
+                        d_attn as *mut c_void,
+                        b,
+                        seq_total,
+                        seq_total,
+                        self.num_heads,
+                        self.num_heads,
+                        self.head_dim,
+                        false,
+                        stream,
+                    )
+                }?;
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.to_out, w_base, d_attn as *const c_void, d_norm as *mut c_void, b * seq_total, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.to_out,
+                    w_base,
+                    d_attn as *const c_void,
+                    d_norm as *mut c_void,
+                    b * seq_total,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_add_inplace_bf16(
                     d_x as *mut c_void,
@@ -2855,12 +3058,61 @@ impl StableAudioOpenEngine {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.cross_q, w_base, d_norm as *const c_void, d_qkv as *mut c_void, b * seq_total, &lscratch) }?;
-            unsafe { run_lin_bf16(&self.backend, &blk.cross_kv, w_base, d_cond as *const c_void, d_ckv as *mut c_void, b * s_cond, &lscratch) }?;
             unsafe {
-                dinkster_kernels::flash_attn_bf16_checked(d_qkv as *const c_void, (seq_total) * (d), d, d_ckv as *const c_void, (s_cond) * ((2 * kv_dim)), 2 * kv_dim, (d_ckv + kv_dim * 2) as *const c_void, (s_cond) * ((2 * kv_dim)), 2 * kv_dim, d_attn as *mut c_void, b, seq_total, s_cond, self.num_heads, self.cross_kv_heads, self.head_dim, false, stream)?;
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.cross_q,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_qkv as *mut c_void,
+                    b * seq_total,
+                    &lscratch,
+                )
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.cross_kv,
+                    w_base,
+                    d_cond as *const c_void,
+                    d_ckv as *mut c_void,
+                    b * s_cond,
+                    &lscratch,
+                )
+            }?;
+            unsafe {
+                dinkster_kernels::flash_attn_bf16_checked(
+                    d_qkv as *const c_void,
+                    (seq_total) * (d),
+                    d,
+                    d_ckv as *const c_void,
+                    (s_cond) * (2 * kv_dim),
+                    2 * kv_dim,
+                    (d_ckv + kv_dim * 2) as *const c_void,
+                    (s_cond) * (2 * kv_dim),
+                    2 * kv_dim,
+                    d_attn as *mut c_void,
+                    b,
+                    seq_total,
+                    s_cond,
+                    self.num_heads,
+                    self.cross_kv_heads,
+                    self.head_dim,
+                    false,
+                    stream,
+                )?;
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.cross_out, w_base, d_attn as *const c_void, d_norm as *mut c_void, b * seq_total, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.cross_out,
+                    w_base,
+                    d_attn as *const c_void,
+                    d_norm as *mut c_void,
+                    b * seq_total,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_add_inplace_bf16(
                     d_x as *mut c_void,
@@ -2883,12 +3135,44 @@ impl StableAudioOpenEngine {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.ff_in, w_base, d_norm as *const c_void, d_ff_in as *mut c_void, b * seq_total, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.ff_in,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_ff_in as *mut c_void,
+                    b * seq_total,
+                    &lscratch,
+                )
+            }?;
             let ff_half = blk.ff_out.in_features;
             // Stable Audio `GLU(SiLU)` splits `[x, gate] = chunk(2)` and computes `x * SiLU(gate)`.
             unsafe {
-                dinkster_kernels::dk_copy_2d_strided_bf16((d_ff_in + ff_half * 2) as *const c_void, 0, (2 * ff_half) as i64, d_ff_swap as *mut c_void, 0, (2 * ff_half) as i64, 1, ((b * seq_total)) as i32, (ff_half) as i32, stream);
-                dinkster_kernels::dk_copy_2d_strided_bf16(d_ff_in as *const c_void, 0, (2 * ff_half) as i64, (d_ff_swap + ff_half * 2) as *mut c_void, 0, (2 * ff_half) as i64, 1, ((b * seq_total)) as i32, (ff_half) as i32, stream);
+                dinkster_kernels::dk_copy_2d_strided_bf16(
+                    (d_ff_in + ff_half * 2) as *const c_void,
+                    0,
+                    (2 * ff_half) as i64,
+                    d_ff_swap as *mut c_void,
+                    0,
+                    (2 * ff_half) as i64,
+                    1,
+                    (b * seq_total) as i32,
+                    (ff_half) as i32,
+                    stream,
+                );
+                dinkster_kernels::dk_copy_2d_strided_bf16(
+                    d_ff_in as *const c_void,
+                    0,
+                    (2 * ff_half) as i64,
+                    (d_ff_swap + ff_half * 2) as *mut c_void,
+                    0,
+                    (2 * ff_half) as i64,
+                    1,
+                    (b * seq_total) as i32,
+                    (ff_half) as i32,
+                    stream,
+                );
                 dk_swiglu_bf16(
                     d_ff_swap as *const c_void,
                     d_ff_mid as *mut c_void,
@@ -2897,7 +3181,17 @@ impl StableAudioOpenEngine {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.ff_out, w_base, d_ff_mid as *const c_void, d_norm as *mut c_void, b * seq_total, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.ff_out,
+                    w_base,
+                    d_ff_mid as *const c_void,
+                    d_norm as *mut c_void,
+                    b * seq_total,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_add_inplace_bf16(
                     d_x as *mut c_void,
@@ -2932,10 +3226,25 @@ impl StableAudioOpenEngine {
                 stream,
             );
         }
-        unsafe { run_lin_bf16(&self.backend, &self.proj_out, w_base, d_attn as *const c_void, d_in as *mut c_void, b * t_len, &lscratch) }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &self.proj_out,
+                w_base,
+                d_attn as *const c_void,
+                d_in as *mut c_void,
+                b * t_len,
+                &lscratch,
+            )
+        }?;
 
         let mut out_bt64 = vec![bf16::from_f32(0.0); b * t_len * c];
-        unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut out_bt64), (d_in) as *const c_void) }?;
+        unsafe {
+            self.backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut out_bt64),
+                (d_in) as *const c_void,
+            )
+        }?;
         self.backend.sync_compute()?;
 
         // Residual 1x1 `postprocess_conv` + transpose `[B, T, 64]` -> `[B, 64, T]` F32:
@@ -2967,7 +3276,7 @@ impl ParkableStage for StableAudioOpenEngine {
 
     fn park_to_host(&mut self) -> Result<usize> {
         let mut freed =
-            park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.host_mirror)?;
+            self.weights_vmm.park()?;
         if let Some(sc) = self.scratch_vmm.take() {
             freed += sc.mapped_bytes();
             self.scratch_cap = 0;
@@ -2976,7 +3285,7 @@ impl ParkableStage for StableAudioOpenEngine {
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)
+        self.weights_vmm.resume()
     }
 }
 
@@ -3029,8 +3338,7 @@ pub struct AceStepV1Engine {
     final_table: Vec<f32>, // [2, D]
     final_linear: LinearSpec,
     blocks: Vec<AceV1BlockSpec>,
-    weights_vmm: VmmAllocation,
-    host_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     pub blob_bytes: usize,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
@@ -3039,7 +3347,11 @@ pub struct AceStepV1Engine {
 impl AceStepV1Engine {
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.weights_vmm.mapped_bytes()
-            + self.scratch_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self
+                .scratch_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
     }
 
     pub fn is_ace_v1_archive(st: &SafetensorsFile) -> bool {
@@ -3088,7 +3400,13 @@ impl AceStepV1Engine {
         let final_table = st.read_f32_vec(&format!("{pfx}final_layer.scale_shift_table"))?;
 
         let mut blob = BlobBuilder::with_capacity(4 << 30);
-        let final_linear = pack_linear(st, &format!("{pfx}final_layer.linear"), DType::BF16, None, &mut blob)?;
+        let final_linear = pack_linear(
+            st,
+            &format!("{pfx}final_layer.linear"),
+            DType::BF16,
+            None,
+            &mut blob,
+        )?;
 
         let mut blocks = Vec::with_capacity(num_layers);
         for li in 0..num_layers {
@@ -3102,21 +3420,63 @@ impl AceStepV1Engine {
                 self_q: pack_linear(st, &format!("{bp}.attn.to_q"), DType::BF16, None, &mut blob)?,
                 self_k: pack_linear(st, &format!("{bp}.attn.to_k"), DType::BF16, None, &mut blob)?,
                 self_v: pack_linear(st, &format!("{bp}.attn.to_v"), DType::BF16, None, &mut blob)?,
-                self_out: pack_linear(st, &format!("{bp}.attn.to_out.0"), DType::BF16, None, &mut blob)?,
-                cross_q: pack_linear(st, &format!("{bp}.cross_attn.to_q"), DType::BF16, None, &mut blob)?,
-                cross_k: pack_linear(st, &format!("{bp}.cross_attn.to_k"), DType::BF16, None, &mut blob)?,
-                cross_v: pack_linear(st, &format!("{bp}.cross_attn.to_v"), DType::BF16, None, &mut blob)?,
-                cross_out: pack_linear(st, &format!("{bp}.cross_attn.to_out.0"), DType::BF16, None, &mut blob)?,
-                glu_inv: pack_linear(st, &format!("{bp}.ff.inverted_conv.conv"), DType::BF16, None, &mut blob)?,
+                self_out: pack_linear(
+                    st,
+                    &format!("{bp}.attn.to_out.0"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
+                cross_q: pack_linear(
+                    st,
+                    &format!("{bp}.cross_attn.to_q"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
+                cross_k: pack_linear(
+                    st,
+                    &format!("{bp}.cross_attn.to_k"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
+                cross_v: pack_linear(
+                    st,
+                    &format!("{bp}.cross_attn.to_v"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
+                cross_out: pack_linear(
+                    st,
+                    &format!("{bp}.cross_attn.to_out.0"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
+                glu_inv: pack_linear(
+                    st,
+                    &format!("{bp}.ff.inverted_conv.conv"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
                 glu_dep_w,
                 glu_dep_b,
-                glu_pnt: pack_linear(st, &format!("{bp}.ff.point_conv.conv"), DType::BF16, None, &mut blob)?,
+                glu_pnt: pack_linear(
+                    st,
+                    &format!("{bp}.ff.point_conv.conv"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
                 hidden_features,
             });
         }
 
         let host_bytes = blob.finish_vec();
-        let (vmm, host_mirror, blob_bytes) = upload_blob_with_mirror(&backend, &host_bytes)?;
+        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
 
         Ok(Self {
             backend,
@@ -3147,7 +3507,6 @@ impl AceStepV1Engine {
             final_linear,
             blocks,
             weights_vmm: vmm,
-            host_mirror,
             blob_bytes,
             scratch_vmm: None,
             scratch_cap: 0,
@@ -3173,8 +3532,7 @@ impl AceStepV1Engine {
                     for p in 0..(head_dim / 2) {
                         let xr = buf[base + 2 * p].to_f32();
                         let xi = buf[base + 2 * p + 1].to_f32();
-                        buf[base + 2 * p] =
-                            bf16::from_f32(xr * c_row[2 * p] - xi * s_row[2 * p]);
+                        buf[base + 2 * p] = bf16::from_f32(xr * c_row[2 * p] - xi * s_row[2 * p]);
                         buf[base + 2 * p + 1] =
                             bf16::from_f32(xi * c_row[2 * p + 1] + xr * s_row[2 * p + 1]);
                     }
@@ -3195,10 +3553,8 @@ impl AceStepV1Engine {
         ctx_dim: usize,
         speaker_f32: Option<&[f32]>,
     ) -> Result<Vec<f32>> {
-        if self.weights_vmm.is_unmapped() {
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)?;
-        }
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
         let d = self.inner_dim;
 
@@ -3257,7 +3613,8 @@ impl AceStepV1Engine {
                 for oc in 0..d {
                     let mut s = self.early_conv2_b[oc];
                     for ic in 0..mid_c {
-                        s += mid[(bi * mid_c + ic) * t_width + t] * self.early_conv2_w[oc * mid_c + ic];
+                        s += mid[(bi * mid_c + ic) * t_width + t]
+                            * self.early_conv2_w[oc * mid_c + ic];
                     }
                     x_btd_bf16[(bi * t_width + t) * d + oc] = bf16::from_f32(s);
                 }
@@ -3372,8 +3729,10 @@ impl AceStepV1Engine {
         let mut rope_sin = vec![0.0f32; t_width * self.head_dim];
         for pos in 0..t_width {
             for j in 0..half_hd {
-                let inv_f =
-                    1.0f32 / self.rope_theta.powf((2 * j) as f32 / (self.head_dim as f32));
+                let inv_f = 1.0f32
+                    / self
+                        .rope_theta
+                        .powf((2 * j) as f32 / (self.head_dim as f32));
                 let ang = (pos as f32) * inv_f;
                 let (c_v, s_v) = (ang.cos(), ang.sin());
                 rope_cos[pos * self.head_dim + j] = c_v;
@@ -3431,8 +3790,14 @@ impl AceStepV1Engine {
         let d_ff1 = take(ff1_bytes);
         let d_lin_sc = take(lin_sc_bytes);
 
-        unsafe { self.backend.h2d_copy_sync((d_x) as *mut c_void, bytemuck::cast_slice(&x_btd_bf16)) }?;
-        unsafe { self.backend.h2d_copy_sync((d_enc) as *mut c_void, bytemuck::cast_slice(&enc_bf16)) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_x) as *mut c_void, bytemuck::cast_slice(&x_btd_bf16))
+        }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_enc) as *mut c_void, bytemuck::cast_slice(&enc_bf16))
+        }?;
 
         let lscratch = LinearScratch {
             q_act_i8: d_lin_sc as *mut i8,
@@ -3450,7 +3815,10 @@ impl AceStepV1Engine {
             let mod_bf16: Vec<bf16> = (0..6 * d)
                 .map(|i| bf16::from_f32(blk.scale_shift_table[i] + temb_6d[i]))
                 .collect();
-            unsafe { self.backend.h2d_copy_sync((d_mod) as *mut c_void, bytemuck::cast_slice(&mod_bf16)) }?;
+            unsafe {
+                self.backend
+                    .h2d_copy_sync((d_mod) as *mut c_void, bytemuck::cast_slice(&mod_bf16))
+            }?;
             let shift_msa = d_mod as *const c_void;
             let scale_msa = (d_mod + d * 2) as *const c_void;
             let gate_msa = (d_mod + 2 * d * 2) as *const c_void;
@@ -3459,15 +3827,67 @@ impl AceStepV1Engine {
             let gate_mlp = (d_mod + 5 * d * 2) as *const c_void;
 
             unsafe {
-                exec_rms_adaln_sana_bf16(d_x as *const c_void, scale_msa, shift_msa, 0, d_norm as *mut c_void, d_ff1 as *mut c_void, b, t_width, d, 1e-6, stream);
+                exec_rms_adaln_sana_bf16(
+                    d_x as *const c_void,
+                    scale_msa,
+                    shift_msa,
+                    0,
+                    d_norm as *mut c_void,
+                    d_ff1 as *mut c_void,
+                    b,
+                    t_width,
+                    d,
+                    1e-6,
+                    stream,
+                );
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.self_q, w_base, d_norm as *const c_void, d_q as *mut c_void, b * t_width, &lscratch) }?;
-            unsafe { run_lin_bf16(&self.backend, &blk.self_k, w_base, d_norm as *const c_void, d_k as *mut c_void, b * t_width, &lscratch) }?;
-            unsafe { run_lin_bf16(&self.backend, &blk.self_v, w_base, d_norm as *const c_void, d_v as *mut c_void, b * t_width, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.self_q,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_q as *mut c_void,
+                    b * t_width,
+                    &lscratch,
+                )
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.self_k,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_k as *mut c_void,
+                    b * t_width,
+                    &lscratch,
+                )
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.self_v,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_v as *mut c_void,
+                    b * t_width,
+                    &lscratch,
+                )
+            }?;
 
             // Apply ACE-Step v1 interleaved Qwen2 RoPE to Q and K before ReLU linear attention:
-            unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut host_q), (d_q) as *const c_void) }?;
-            unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut host_k), (d_k) as *const c_void) }?;
+            unsafe {
+                self.backend.d2h_copy_sync(
+                    bytemuck::cast_slice_mut(&mut host_q),
+                    (d_q) as *const c_void,
+                )
+            }?;
+            unsafe {
+                self.backend.d2h_copy_sync(
+                    bytemuck::cast_slice_mut(&mut host_k),
+                    (d_k) as *const c_void,
+                )
+            }?;
             self.backend.sync_compute()?;
             Self::apply_ace_v1_interleaved_rope_bf16(
                 &mut host_q,
@@ -3487,8 +3907,14 @@ impl AceStepV1Engine {
                 &rope_cos,
                 &rope_sin,
             );
-            unsafe { self.backend.h2d_copy_sync((d_q) as *mut c_void, bytemuck::cast_slice(&host_q)) }?;
-            unsafe { self.backend.h2d_copy_sync((d_k) as *mut c_void, bytemuck::cast_slice(&host_k)) }?;
+            unsafe {
+                self.backend
+                    .h2d_copy_sync((d_q) as *mut c_void, bytemuck::cast_slice(&host_q))
+            }?;
+            unsafe {
+                self.backend
+                    .h2d_copy_sync((d_k) as *mut c_void, bytemuck::cast_slice(&host_k))
+            }?;
 
             unsafe {
                 exec_lite_linear_attn_bf16(
@@ -3503,16 +3929,55 @@ impl AceStepV1Engine {
                     self.head_dim,
                 )?;
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.self_out, w_base, d_norm as *const c_void, d_q as *mut c_void, b * t_width, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.self_out,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_q as *mut c_void,
+                    b * t_width,
+                    &lscratch,
+                )
+            }?;
             for bi in 0..b {
                 unsafe {
-                    dinkster_kernels::dk_gated_residual_adaln_bf16((d_x + bi * t_width * d * 2) as *mut c_void, (d_q + bi * t_width * d * 2) as *const c_void, ((t_width) * (d)) as i64, (d) as i64, gate_msa, 0, 0, std::ptr::null(), 1, 1, (t_width) as i32, (d) as i32, stream);
+                    dinkster_kernels::dk_gated_residual_adaln_bf16(
+                        (d_x + bi * t_width * d * 2) as *mut c_void,
+                        (d_q + bi * t_width * d * 2) as *const c_void,
+                        ((t_width) * (d)) as i64,
+                        (d) as i64,
+                        gate_msa,
+                        0,
+                        0,
+                        std::ptr::null(),
+                        1,
+                        1,
+                        (t_width) as i32,
+                        (d) as i32,
+                        stream,
+                    );
                 }
             }
 
             // Cross-attention (`CustomerAttnProcessor2_0`: unnormed `hidden_states`, RoPE applied to `query`!):
-            unsafe { run_lin_bf16(&self.backend, &blk.cross_q, w_base, d_x as *const c_void, d_q as *mut c_void, b * t_width, &lscratch) }?;
-            unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut host_q), (d_q) as *const c_void) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.cross_q,
+                    w_base,
+                    d_x as *const c_void,
+                    d_q as *mut c_void,
+                    b * t_width,
+                    &lscratch,
+                )
+            }?;
+            unsafe {
+                self.backend.d2h_copy_sync(
+                    bytemuck::cast_slice_mut(&mut host_q),
+                    (d_q) as *const c_void,
+                )
+            }?;
             self.backend.sync_compute()?;
             Self::apply_ace_v1_interleaved_rope_bf16(
                 &mut host_q,
@@ -3523,13 +3988,65 @@ impl AceStepV1Engine {
                 &rope_cos,
                 &rope_sin,
             );
-            unsafe { self.backend.h2d_copy_sync((d_q) as *mut c_void, bytemuck::cast_slice(&host_q)) }?;
-            unsafe { run_lin_bf16(&self.backend, &blk.cross_k, w_base, d_enc as *const c_void, d_k as *mut c_void, b * s_enc, &lscratch) }?;
-            unsafe { run_lin_bf16(&self.backend, &blk.cross_v, w_base, d_enc as *const c_void, d_v as *mut c_void, b * s_enc, &lscratch) }?;
             unsafe {
-                dinkster_kernels::flash_attn_bf16_checked(d_q as *const c_void, (t_width) * (d), d, d_k as *const c_void, (s_enc) * (d), d, d_v as *const c_void, (s_enc) * (d), d, d_norm as *mut c_void, b, t_width, s_enc, self.num_heads, self.num_heads, self.head_dim, false, stream)?;
+                self.backend
+                    .h2d_copy_sync((d_q) as *mut c_void, bytemuck::cast_slice(&host_q))
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.cross_k,
+                    w_base,
+                    d_enc as *const c_void,
+                    d_k as *mut c_void,
+                    b * s_enc,
+                    &lscratch,
+                )
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.cross_v,
+                    w_base,
+                    d_enc as *const c_void,
+                    d_v as *mut c_void,
+                    b * s_enc,
+                    &lscratch,
+                )
+            }?;
+            unsafe {
+                dinkster_kernels::flash_attn_bf16_checked(
+                    d_q as *const c_void,
+                    (t_width) * (d),
+                    d,
+                    d_k as *const c_void,
+                    (s_enc) * (d),
+                    d,
+                    d_v as *const c_void,
+                    (s_enc) * (d),
+                    d,
+                    d_norm as *mut c_void,
+                    b,
+                    t_width,
+                    s_enc,
+                    self.num_heads,
+                    self.num_heads,
+                    self.head_dim,
+                    false,
+                    stream,
+                )?;
             }
-            unsafe { run_lin_bf16(&self.backend, &blk.cross_out, w_base, d_norm as *const c_void, d_q as *mut c_void, b * t_width, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.cross_out,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_q as *mut c_void,
+                    b * t_width,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_add_inplace_bf16(
                     d_x as *mut c_void,
@@ -3541,10 +4058,32 @@ impl AceStepV1Engine {
 
             // 1D GLUMBConv FFN:
             unsafe {
-                exec_rms_adaln_sana_bf16(d_x as *const c_void, scale_mlp, shift_mlp, 0, d_norm as *mut c_void, d_ff1 as *mut c_void, b, t_width, d, 1e-6, stream);
+                exec_rms_adaln_sana_bf16(
+                    d_x as *const c_void,
+                    scale_mlp,
+                    shift_mlp,
+                    0,
+                    d_norm as *mut c_void,
+                    d_ff1 as *mut c_void,
+                    b,
+                    t_width,
+                    d,
+                    1e-6,
+                    stream,
+                );
             }
             let h_ff = blk.hidden_features;
-            unsafe { run_lin_bf16(&self.backend, &blk.glu_inv, w_base, d_norm as *const c_void, d_ff2 as *mut c_void, b * t_width, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.glu_inv,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_ff2 as *mut c_void,
+                    b * t_width,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_silu_bf16(
                     d_ff2 as *const c_void,
@@ -3553,7 +4092,12 @@ impl AceStepV1Engine {
                     stream,
                 );
             }
-            unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut host_ff2[..b * t_width * 2 * h_ff]), (d_ff2) as *const c_void) }?;
+            unsafe {
+                self.backend.d2h_copy_sync(
+                    bytemuck::cast_slice_mut(&mut host_ff2[..b * t_width * 2 * h_ff]),
+                    (d_ff2) as *const c_void,
+                )
+            }?;
             self.backend.sync_compute()?;
             for bi in 0..b {
                 for t in 0..t_width {
@@ -3574,11 +4118,40 @@ impl AceStepV1Engine {
                     }
                 }
             }
-            unsafe { self.backend.h2d_copy_sync((d_ff1) as *mut c_void, bytemuck::cast_slice(&host_ff1[..b * t_width * h_ff])) }?;
-            unsafe { run_lin_bf16(&self.backend, &blk.glu_pnt, w_base, d_ff1 as *const c_void, d_q as *mut c_void, b * t_width, &lscratch) }?;
+            unsafe {
+                self.backend.h2d_copy_sync(
+                    (d_ff1) as *mut c_void,
+                    bytemuck::cast_slice(&host_ff1[..b * t_width * h_ff]),
+                )
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &blk.glu_pnt,
+                    w_base,
+                    d_ff1 as *const c_void,
+                    d_q as *mut c_void,
+                    b * t_width,
+                    &lscratch,
+                )
+            }?;
             for bi in 0..b {
                 unsafe {
-                    dinkster_kernels::dk_gated_residual_adaln_bf16((d_x + bi * t_width * d * 2) as *mut c_void, (d_q + bi * t_width * d * 2) as *const c_void, ((t_width) * (d)) as i64, (d) as i64, gate_mlp, 0, 0, std::ptr::null(), 1, 1, (t_width) as i32, (d) as i32, stream);
+                    dinkster_kernels::dk_gated_residual_adaln_bf16(
+                        (d_x + bi * t_width * d * 2) as *mut c_void,
+                        (d_q + bi * t_width * d * 2) as *const c_void,
+                        ((t_width) * (d)) as i64,
+                        (d) as i64,
+                        gate_mlp,
+                        0,
+                        0,
+                        std::ptr::null(),
+                        1,
+                        1,
+                        (t_width) as i32,
+                        (d) as i32,
+                        stream,
+                    );
                 }
             }
         }
@@ -3587,13 +4160,43 @@ impl AceStepV1Engine {
         let final_mod: Vec<bf16> = (0..2 * d)
             .map(|i| bf16::from_f32(self.final_table[i] + emb_t2[i % d]))
             .collect();
-        unsafe { self.backend.h2d_copy_sync((d_mod) as *mut c_void, bytemuck::cast_slice(&final_mod)) }?;
         unsafe {
-            exec_rms_adaln_sana_bf16(d_x as *const c_void, (d_mod + d * 2) as *const c_void, d_mod as *const c_void, 0, d_norm as *mut c_void, d_ff1 as *mut c_void, b, t_width, d, 1e-6, stream);
+            self.backend
+                .h2d_copy_sync((d_mod) as *mut c_void, bytemuck::cast_slice(&final_mod))
+        }?;
+        unsafe {
+            exec_rms_adaln_sana_bf16(
+                d_x as *const c_void,
+                (d_mod + d * 2) as *const c_void,
+                d_mod as *const c_void,
+                0,
+                d_norm as *mut c_void,
+                d_ff1 as *mut c_void,
+                b,
+                t_width,
+                d,
+                1e-6,
+                stream,
+            );
         }
-        unsafe { run_lin_bf16(&self.backend, &self.final_linear, w_base, d_norm as *const c_void, d_q as *mut c_void, b * t_width, &lscratch) }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &self.final_linear,
+                w_base,
+                d_norm as *const c_void,
+                d_q as *mut c_void,
+                b * t_width,
+                &lscratch,
+            )
+        }?;
         let mut raw_128 = vec![bf16::from_f32(0.0); b * t_width * 128];
-        unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut raw_128), (d_q) as *const c_void) }?;
+        unsafe {
+            self.backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut raw_128),
+                (d_q) as *const c_void,
+            )
+        }?;
         self.backend.sync_compute()?;
 
         // Unpatchify: `[B, 1, T, 16, 1, 8]` einsum("nhwpqc->nchpwq") -> `[B, 8, 16, T]`:
@@ -3623,7 +4226,7 @@ impl ParkableStage for AceStepV1Engine {
 
     fn park_to_host(&mut self) -> Result<usize> {
         let mut freed =
-            park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.host_mirror)?;
+            self.weights_vmm.park()?;
         if let Some(sc) = self.scratch_vmm.take() {
             freed += sc.mapped_bytes();
             self.scratch_cap = 0;
@@ -3632,7 +4235,7 @@ impl ParkableStage for AceStepV1Engine {
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)
+        self.weights_vmm.resume()
     }
 }
 
@@ -3727,8 +4330,7 @@ pub struct AceStepV15Engine {
     norm_out_w: usize,
     out_scale_shift: Vec<f32>, // [2, D]
     ones_head_w: usize,
-    weights_vmm: VmmAllocation,
-    host_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     pub blob_bytes: usize,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
@@ -3742,7 +4344,11 @@ impl AceStepV15Engine {
 
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.weights_vmm.mapped_bytes()
-            + self.scratch_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self
+                .scratch_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
     }
 
     pub fn text_in_dim(&self) -> usize {
@@ -3750,7 +4356,11 @@ impl AceStepV15Engine {
     }
 
     fn pack_rms_bf16(st: &SafetensorsFile, key: &str, blob: &mut BlobBuilder) -> Result<usize> {
-        let v: Vec<bf16> = st.read_f32_vec(key)?.into_iter().map(bf16::from_f32).collect();
+        let v: Vec<bf16> = st
+            .read_f32_vec(key)?
+            .into_iter()
+            .map(bf16::from_f32)
+            .collect();
         Ok(blob.push_pod(&v))
     }
 
@@ -3764,10 +4374,34 @@ impl AceStepV15Engine {
     ) -> Result<Ace15GqaLayer> {
         Ok(Ace15GqaLayer {
             in_norm_w: Self::pack_rms_bf16(st, &format!("{lp}.{norm1_key}.weight"), blob)?,
-            q_proj: pack_linear(st, &format!("{lp}.self_attn.q_proj"), DType::BF16, None, blob)?,
-            k_proj: pack_linear(st, &format!("{lp}.self_attn.k_proj"), DType::BF16, None, blob)?,
-            v_proj: pack_linear(st, &format!("{lp}.self_attn.v_proj"), DType::BF16, None, blob)?,
-            o_proj: pack_linear(st, &format!("{lp}.self_attn.o_proj"), DType::BF16, None, blob)?,
+            q_proj: pack_linear(
+                st,
+                &format!("{lp}.self_attn.q_proj"),
+                DType::BF16,
+                None,
+                blob,
+            )?,
+            k_proj: pack_linear(
+                st,
+                &format!("{lp}.self_attn.k_proj"),
+                DType::BF16,
+                None,
+                blob,
+            )?,
+            v_proj: pack_linear(
+                st,
+                &format!("{lp}.self_attn.v_proj"),
+                DType::BF16,
+                None,
+                blob,
+            )?,
+            o_proj: pack_linear(
+                st,
+                &format!("{lp}.self_attn.o_proj"),
+                DType::BF16,
+                None,
+                blob,
+            )?,
             q_norm_w: Self::pack_rms_bf16(st, &format!("{lp}.self_attn.q_norm.weight"), blob)?,
             k_norm_w: Self::pack_rms_bf16(st, &format!("{lp}.self_attn.k_norm.weight"), blob)?,
             post_norm_w: Self::pack_rms_bf16(st, &format!("{lp}.{norm2_key}.weight"), blob)?,
@@ -3805,7 +4439,9 @@ impl AceStepV15Engine {
             num_layers += 1;
         }
 
-        let tp_sh = &st.meta(&format!("{pfx}encoder.text_projector.weight"))?.shape;
+        let tp_sh = &st
+            .meta(&format!("{pfx}encoder.text_projector.weight"))?
+            .shape;
         let enc_hidden_size = tp_sh[0];
         let text_in_dim = tp_sh[1];
         let enc_num_heads = st
@@ -3845,8 +4481,11 @@ impl AceStepV15Engine {
             )?);
             li += 1;
         }
-        let lyric_norm_w =
-            Self::pack_rms_bf16(st, &format!("{pfx}encoder.lyric_encoder.norm.weight"), &mut blob)?;
+        let lyric_norm_w = Self::pack_rms_bf16(
+            st,
+            &format!("{pfx}encoder.lyric_encoder.norm.weight"),
+            &mut blob,
+        )?;
 
         let timbre_embed_w =
             st.read_f32_vec(&format!("{pfx}encoder.timbre_encoder.embed_tokens.weight"))?;
@@ -3879,7 +4518,13 @@ impl AceStepV15Engine {
             st.read_f32_vec(&format!("{pfx}tokenizer.audio_acoustic_proj.weight"))?;
         let tok_acoustic_b =
             st.read_f32_vec(&format!("{pfx}tokenizer.audio_acoustic_proj.bias"))?;
-        let tok_pool_embed = pack_linear(st, &format!("{pfx}tokenizer.attention_pooler.embed_tokens"), DType::BF16, None, &mut blob)?;
+        let tok_pool_embed = pack_linear(
+            st,
+            &format!("{pfx}tokenizer.attention_pooler.embed_tokens"),
+            DType::BF16,
+            None,
+            &mut blob,
+        )?;
         let tok_pool_special =
             st.read_f32_vec(&format!("{pfx}tokenizer.attention_pooler.special_token"))?;
         let mut tok_pool_layers = Vec::new();
@@ -3912,7 +4557,13 @@ impl AceStepV15Engine {
         let fsq_out_w = st.read_f32_vec(&format!("{fsq_pfx}.project_out.weight"))?;
         let fsq_out_b = st.read_f32_vec(&format!("{fsq_pfx}.project_out.bias"))?;
 
-        let detok_embed = pack_linear(st, &format!("{pfx}detokenizer.embed_tokens"), DType::BF16, None, &mut blob)?;
+        let detok_embed = pack_linear(
+            st,
+            &format!("{pfx}detokenizer.embed_tokens"),
+            DType::BF16,
+            None,
+            &mut blob,
+        )?;
         let detok_special = st.read_f32_vec(&format!("{pfx}detokenizer.special_tokens"))?;
         let mut detok_layers = Vec::new();
         let mut di = 0usize;
@@ -3956,7 +4607,13 @@ impl AceStepV15Engine {
         let time_r_proj_b =
             st.read_f32_vec(&format!("{pfx}decoder.time_embed_r.time_proj.bias"))?;
 
-        let cond_embedder = pack_linear(st, &format!("{pfx}decoder.condition_embedder"), DType::BF16, None, &mut blob)?;
+        let cond_embedder = pack_linear(
+            st,
+            &format!("{pfx}decoder.condition_embedder"),
+            DType::BF16,
+            None,
+            &mut blob,
+        )?;
 
         let mut dit_layers = Vec::with_capacity(num_layers);
         for li in 0..num_layers {
@@ -3977,10 +4634,34 @@ impl AceStepV15Engine {
                     &format!("{lp}.cross_attn_norm.weight"),
                     &mut blob,
                 )?,
-                cross_q: pack_linear(st, &format!("{lp}.cross_attn.q_proj"), DType::BF16, None, &mut blob)?,
-                cross_k: pack_linear(st, &format!("{lp}.cross_attn.k_proj"), DType::BF16, None, &mut blob)?,
-                cross_v: pack_linear(st, &format!("{lp}.cross_attn.v_proj"), DType::BF16, None, &mut blob)?,
-                cross_o: pack_linear(st, &format!("{lp}.cross_attn.o_proj"), DType::BF16, None, &mut blob)?,
+                cross_q: pack_linear(
+                    st,
+                    &format!("{lp}.cross_attn.q_proj"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
+                cross_k: pack_linear(
+                    st,
+                    &format!("{lp}.cross_attn.k_proj"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
+                cross_v: pack_linear(
+                    st,
+                    &format!("{lp}.cross_attn.v_proj"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
+                cross_o: pack_linear(
+                    st,
+                    &format!("{lp}.cross_attn.o_proj"),
+                    DType::BF16,
+                    None,
+                    &mut blob,
+                )?,
                 cross_q_norm_w: Self::pack_rms_bf16(
                     st,
                     &format!("{lp}.cross_attn.q_norm.weight"),
@@ -3998,7 +4679,7 @@ impl AceStepV15Engine {
         let out_scale_shift = st.read_f32_vec(&format!("{pfx}decoder.scale_shift_table"))?;
 
         let host_bytes = blob.finish_vec();
-        let (vmm, host_mirror, blob_bytes) = upload_blob_with_mirror(&backend, &host_bytes)?;
+        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
 
         Ok(Self {
             backend,
@@ -4061,7 +4742,6 @@ impl AceStepV15Engine {
             out_scale_shift,
             ones_head_w,
             weights_vmm: vmm,
-            host_mirror,
             blob_bytes,
             scratch_vmm: None,
             scratch_cap: 0,
@@ -4174,9 +4854,39 @@ impl AceStepV15Engine {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(backend, &lyr.q_proj, w_base, d_norm as *const c_void, d_q as *mut c_void, b * seq, lscratch) }?;
-            unsafe { run_lin_bf16(backend, &lyr.k_proj, w_base, d_norm as *const c_void, d_k as *mut c_void, b * seq, lscratch) }?;
-            unsafe { run_lin_bf16(backend, &lyr.v_proj, w_base, d_norm as *const c_void, d_v as *mut c_void, b * seq, lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    backend,
+                    &lyr.q_proj,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_q as *mut c_void,
+                    b * seq,
+                    lscratch,
+                )
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    backend,
+                    &lyr.k_proj,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_k as *mut c_void,
+                    b * seq,
+                    lscratch,
+                )
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    backend,
+                    &lyr.v_proj,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_v as *mut c_void,
+                    b * seq,
+                    lscratch,
+                )
+            }?;
             for bi in 0..b {
                 unsafe {
                     dk_qk_rms_rope_split_half_bf16(
@@ -4206,8 +4916,30 @@ impl AceStepV15Engine {
                         for r in 0..gqa_rep {
                             let q_h = kv_h * gqa_rep + r;
                             unsafe {
-                                dinkster_kernels::dk_copy_2d_strided_bf16((d_k + kv_h * head_dim * 2) as *const c_void, 0, kv_dim as i64, (d_k_exp + q_h * head_dim * 2) as *mut c_void, 0, q_dim as i64, 1, ((b * seq)) as i32, (head_dim) as i32, stream);
-                                dinkster_kernels::dk_copy_2d_strided_bf16((d_v + kv_h * head_dim * 2) as *const c_void, 0, kv_dim as i64, (d_v_exp + q_h * head_dim * 2) as *mut c_void, 0, q_dim as i64, 1, ((b * seq)) as i32, (head_dim) as i32, stream);
+                                dinkster_kernels::dk_copy_2d_strided_bf16(
+                                    (d_k + kv_h * head_dim * 2) as *const c_void,
+                                    0,
+                                    kv_dim as i64,
+                                    (d_k_exp + q_h * head_dim * 2) as *mut c_void,
+                                    0,
+                                    q_dim as i64,
+                                    1,
+                                    (b * seq) as i32,
+                                    (head_dim) as i32,
+                                    stream,
+                                );
+                                dinkster_kernels::dk_copy_2d_strided_bf16(
+                                    (d_v + kv_h * head_dim * 2) as *const c_void,
+                                    0,
+                                    kv_dim as i64,
+                                    (d_v_exp + q_h * head_dim * 2) as *mut c_void,
+                                    0,
+                                    q_dim as i64,
+                                    1,
+                                    (b * seq) as i32,
+                                    (head_dim) as i32,
+                                    stream,
+                                );
                             }
                         }
                     }
@@ -4234,15 +4966,69 @@ impl AceStepV15Engine {
                     }
                 } else {
                     unsafe {
-                        { let _abg = dinkster_nn::AttentionBlockGuard::new(li); flash_attn_bf16_pag_aware(d_q as *const c_void, (seq) * (q_dim), q_dim, d_k as *const c_void, (seq) * (kv_dim), kv_dim, d_v as *const c_void, (seq) * (kv_dim), kv_dim, d_norm as *mut c_void, b, seq, seq, n_heads, n_kv_heads, head_dim, false, stream) }?;
+                        {
+                            let _abg = dinkster_nn::AttentionBlockGuard::new(li);
+                            flash_attn_bf16_pag_aware(
+                                d_q as *const c_void,
+                                (seq) * (q_dim),
+                                q_dim,
+                                d_k as *const c_void,
+                                (seq) * (kv_dim),
+                                kv_dim,
+                                d_v as *const c_void,
+                                (seq) * (kv_dim),
+                                kv_dim,
+                                d_norm as *mut c_void,
+                                b,
+                                seq,
+                                seq,
+                                n_heads,
+                                n_kv_heads,
+                                head_dim,
+                                false,
+                                stream,
+                            )
+                        }?;
                     }
                 }
             } else {
                 unsafe {
-                    { let _abg = dinkster_nn::AttentionBlockGuard::new(li); flash_attn_bf16_pag_aware(d_q as *const c_void, (seq) * (q_dim), q_dim, d_k as *const c_void, (seq) * (kv_dim), kv_dim, d_v as *const c_void, (seq) * (kv_dim), kv_dim, d_norm as *mut c_void, b, seq, seq, n_heads, n_kv_heads, head_dim, false, stream) }?;
+                    {
+                        let _abg = dinkster_nn::AttentionBlockGuard::new(li);
+                        flash_attn_bf16_pag_aware(
+                            d_q as *const c_void,
+                            (seq) * (q_dim),
+                            q_dim,
+                            d_k as *const c_void,
+                            (seq) * (kv_dim),
+                            kv_dim,
+                            d_v as *const c_void,
+                            (seq) * (kv_dim),
+                            kv_dim,
+                            d_norm as *mut c_void,
+                            b,
+                            seq,
+                            seq,
+                            n_heads,
+                            n_kv_heads,
+                            head_dim,
+                            false,
+                            stream,
+                        )
+                    }?;
                 }
             }
-            unsafe { run_lin_bf16(backend, &lyr.o_proj, w_base, d_norm as *const c_void, d_q as *mut c_void, b * seq, lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    backend,
+                    &lyr.o_proj,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_q as *mut c_void,
+                    b * seq,
+                    lscratch,
+                )
+            }?;
             unsafe {
                 dk_add_inplace_bf16(
                     d_x as *mut c_void,
@@ -4262,12 +5048,54 @@ impl AceStepV15Engine {
                 );
             }
             let inter = lyr.gate_proj.out_features;
-            unsafe { run_lin_bf16(backend, &lyr.gate_proj, w_base, d_norm as *const c_void, d_ff_mid as *mut c_void, b * seq, lscratch) }?;
-            unsafe { run_lin_bf16(backend, &lyr.up_proj, w_base, d_norm as *const c_void, (d_ff_mid + b * seq * inter * 2) as *mut c_void, b * seq, lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    backend,
+                    &lyr.gate_proj,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_ff_mid as *mut c_void,
+                    b * seq,
+                    lscratch,
+                )
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    backend,
+                    &lyr.up_proj,
+                    w_base,
+                    d_norm as *const c_void,
+                    (d_ff_mid + b * seq * inter * 2) as *mut c_void,
+                    b * seq,
+                    lscratch,
+                )
+            }?;
             // Interleave `[gate, up]` rows into `d_ff_gate_up [B*seq, 2*inter]` for `dk_swiglu_bf16`:
             unsafe {
-                dinkster_kernels::dk_copy_2d_strided_bf16(d_ff_mid as *const c_void, 0, inter as i64, d_ff_gate_up as *mut c_void, 0, (2 * inter) as i64, 1, ((b * seq)) as i32, (inter) as i32, stream);
-                dinkster_kernels::dk_copy_2d_strided_bf16((d_ff_mid + b * seq * inter * 2) as *const c_void, 0, inter as i64, (d_ff_gate_up + inter * 2) as *mut c_void, 0, (2 * inter) as i64, 1, ((b * seq)) as i32, (inter) as i32, stream);
+                dinkster_kernels::dk_copy_2d_strided_bf16(
+                    d_ff_mid as *const c_void,
+                    0,
+                    inter as i64,
+                    d_ff_gate_up as *mut c_void,
+                    0,
+                    (2 * inter) as i64,
+                    1,
+                    (b * seq) as i32,
+                    (inter) as i32,
+                    stream,
+                );
+                dinkster_kernels::dk_copy_2d_strided_bf16(
+                    (d_ff_mid + b * seq * inter * 2) as *const c_void,
+                    0,
+                    inter as i64,
+                    (d_ff_gate_up + inter * 2) as *mut c_void,
+                    0,
+                    (2 * inter) as i64,
+                    1,
+                    (b * seq) as i32,
+                    (inter) as i32,
+                    stream,
+                );
                 dk_swiglu_bf16(
                     d_ff_gate_up as *const c_void,
                     d_ff_mid as *mut c_void,
@@ -4276,7 +5104,17 @@ impl AceStepV15Engine {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(backend, &lyr.down_proj, w_base, d_ff_mid as *const c_void, d_q as *mut c_void, b * seq, lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    backend,
+                    &lyr.down_proj,
+                    w_base,
+                    d_ff_mid as *const c_void,
+                    d_q as *mut c_void,
+                    b * seq,
+                    lscratch,
+                )
+            }?;
             unsafe {
                 dk_add_inplace_bf16(
                     d_x as *mut c_void,
@@ -4314,10 +5152,8 @@ impl AceStepV15Engine {
         lyric_f32: Option<(&[f32], usize)>,
         refer_audio_b64t: Option<(&[f32], usize)>,
     ) -> Result<Vec<f32>> {
-        if self.weights_vmm.is_unmapped() {
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)?;
-        }
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
         let d = self.hidden_size;
         let ed = self.enc_hidden_size;
@@ -4359,8 +5195,13 @@ impl AceStepV15Engine {
         });
         let mod_bytes = align(6 * max_dim * 2);
         let lin_sc_bytes = align(b.max(n_5hz) * max_seq.max(6) * 2 * max_inter * 2 + (16 << 20));
-        let needed =
-            3 * buf_main + 5 * q_bytes + 2 * ff_bytes + 2 * rope_bytes + slide_bytes + mod_bytes + lin_sc_bytes;
+        let needed = 3 * buf_main
+            + 5 * q_bytes
+            + 2 * ff_bytes
+            + 2 * rope_bytes
+            + slide_bytes
+            + mod_bytes
+            + lin_sc_bytes;
         if self.scratch_cap < needed || self.scratch_vmm.is_none() {
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, needed)?);
             self.scratch_cap = needed;
@@ -4396,8 +5237,14 @@ impl AceStepV15Engine {
         };
 
         let (cos_tab, sin_tab) = Self::build_rope_tables(max_seq, self.head_dim, 1_000_000.0);
-        unsafe { self.backend.h2d_copy_sync((d_cos) as *mut c_void, bytemuck::cast_slice(&cos_tab)) }?;
-        unsafe { self.backend.h2d_copy_sync((d_sin) as *mut c_void, bytemuck::cast_slice(&sin_tab)) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_cos) as *mut c_void, bytemuck::cast_slice(&cos_tab))
+        }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_sin) as *mut c_void, bytemuck::cast_slice(&sin_tab))
+        }?;
 
         // 1. Condition Encoder (`text_projector` + `lyric_encoder` + `timbre_encoder`):
         let b_in_txt = if s_txt > 0 && ctx_dim > 0 {
@@ -4446,7 +5293,10 @@ impl AceStepV15Engine {
                 }
             }
         }
-        unsafe { self.backend.h2d_copy_sync((d_x) as *mut c_void, bytemuck::cast_slice(&lyr_in)) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_x) as *mut c_void, bytemuck::cast_slice(&lyr_in))
+        }?;
         if s_lyr > 128 {
             let mut sbias = vec![0.0f32; s_lyr * s_lyr];
             for qi in 0..s_lyr {
@@ -4456,7 +5306,10 @@ impl AceStepV15Engine {
                     }
                 }
             }
-            unsafe { self.backend.h2d_copy_sync((d_slide) as *mut c_void, bytemuck::cast_slice(&sbias)) }?;
+            unsafe {
+                self.backend
+                    .h2d_copy_sync((d_slide) as *mut c_void, bytemuck::cast_slice(&sbias))
+            }?;
         }
         Self::run_unmodulated_gqa_stack(
             &self.backend,
@@ -4484,7 +5337,12 @@ impl AceStepV15Engine {
             &mut lscratch,
         )?;
         let mut lyr_out = vec![bf16::from_f32(0.0); b * s_lyr * ed];
-        unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut lyr_out), (d_x) as *const c_void) }?;
+        unsafe {
+            self.backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut lyr_out),
+                (d_x) as *const c_void,
+            )
+        }?;
 
         // Timbre encoder (runs on `[1, t_ref, 64]` reference audio, takes `hidden[:, 0, :]` unpacked per batch item):
         let mut tim_in = vec![bf16::from_f32(0.0); t_ref * ed];
@@ -4502,7 +5360,10 @@ impl AceStepV15Engine {
                 tim_in[ti * ed + o] = bf16::from_f32(acc);
             }
         }
-        unsafe { self.backend.h2d_copy_sync((d_x) as *mut c_void, bytemuck::cast_slice(&tim_in)) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_x) as *mut c_void, bytemuck::cast_slice(&tim_in))
+        }?;
         if t_ref > 128 {
             let mut sbias = vec![0.0f32; t_ref * t_ref];
             for qi in 0..t_ref {
@@ -4512,7 +5373,10 @@ impl AceStepV15Engine {
                     }
                 }
             }
-            unsafe { self.backend.h2d_copy_sync((d_slide) as *mut c_void, bytemuck::cast_slice(&sbias)) }?;
+            unsafe {
+                self.backend
+                    .h2d_copy_sync((d_slide) as *mut c_void, bytemuck::cast_slice(&sbias))
+            }?;
         }
         Self::run_unmodulated_gqa_stack(
             &self.backend,
@@ -4540,7 +5404,12 @@ impl AceStepV15Engine {
             &mut lscratch,
         )?;
         let mut tim_tok0 = vec![bf16::from_f32(0.0); ed];
-        unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut tim_tok0), (d_x) as *const c_void) }?;
+        unsafe {
+            self.backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut tim_tok0),
+                (d_x) as *const c_void,
+            )
+        }?;
         self.backend.sync_compute()?;
 
         // Pack `[lyric_out (s_lyr), timbre (1), text_emb (s_text)]`:
@@ -4584,10 +5453,28 @@ impl AceStepV15Engine {
                 }
             }
         }
-        unsafe { self.backend.h2d_copy_sync((d_norm) as *mut c_void, bytemuck::cast_slice(&pool_in)) }?;
-        unsafe { run_lin_bf16(&self.backend, &self.tok_pool_embed, w_base, d_norm as *const c_void, d_q as *mut c_void, n_5hz * 5, &lscratch) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_norm) as *mut c_void, bytemuck::cast_slice(&pool_in))
+        }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &self.tok_pool_embed,
+                w_base,
+                d_norm as *const c_void,
+                d_q as *mut c_void,
+                n_5hz * 5,
+                &lscratch,
+            )
+        }?;
         let mut pool_emb = vec![bf16::from_f32(0.0); n_5hz * 5 * ed];
-        unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut pool_emb), (d_q) as *const c_void) }?;
+        unsafe {
+            self.backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut pool_emb),
+                (d_q) as *const c_void,
+            )
+        }?;
         self.backend.sync_compute()?;
         let sp_bf16: Vec<bf16> = self
             .tok_pool_special
@@ -4601,11 +5488,20 @@ impl AceStepV15Engine {
             pool_6[(w5 * 6 + 1) * ed..(w5 + 1) * 6 * ed]
                 .copy_from_slice(&pool_emb[w5 * 5 * ed..(w5 + 1) * 5 * ed]);
         }
-        unsafe { self.backend.h2d_copy_sync((d_x) as *mut c_void, bytemuck::cast_slice(&pool_6)) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_x) as *mut c_void, bytemuck::cast_slice(&pool_6))
+        }?;
         // Note: AttentionPooler and Detokenizer use default `RotaryEmbedding(base=10000.0)`!
         let (cos_10k, sin_10k) = Self::build_rope_tables(16, self.head_dim, 10_000.0);
-        unsafe { self.backend.h2d_copy_sync((d_cos) as *mut c_void, bytemuck::cast_slice(&cos_10k)) }?;
-        unsafe { self.backend.h2d_copy_sync((d_sin) as *mut c_void, bytemuck::cast_slice(&sin_10k)) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_cos) as *mut c_void, bytemuck::cast_slice(&cos_10k))
+        }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_sin) as *mut c_void, bytemuck::cast_slice(&sin_10k))
+        }?;
         Self::run_unmodulated_gqa_stack(
             &self.backend,
             &self.tok_pool_layers,
@@ -4632,7 +5528,12 @@ impl AceStepV15Engine {
             &mut lscratch,
         )?;
         let mut pool_out = vec![bf16::from_f32(0.0); n_5hz * 6 * ed];
-        unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut pool_out), (d_x) as *const c_void) }?;
+        unsafe {
+            self.backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut pool_out),
+                (d_x) as *const c_void,
+            )
+        }?;
         self.backend.sync_compute()?;
 
         // FSQ (`levels = [8, 8, 8, 5, 5, 5]`):
@@ -4666,10 +5567,28 @@ impl AceStepV15Engine {
         }
 
         // Detokenizer: `embed_tokens [n_5hz, ed]` -> repeat 5 + `special_tokens [5, ed]` -> 2 layers -> `proj_out -> [n_5hz * 5, 64]`:
-        unsafe { self.backend.h2d_copy_sync((d_norm) as *mut c_void, bytemuck::cast_slice(&fsq_5hz)) }?;
-        unsafe { run_lin_bf16(&self.backend, &self.detok_embed, w_base, d_norm as *const c_void, d_q as *mut c_void, n_5hz, &lscratch) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_norm) as *mut c_void, bytemuck::cast_slice(&fsq_5hz))
+        }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &self.detok_embed,
+                w_base,
+                d_norm as *const c_void,
+                d_q as *mut c_void,
+                n_5hz,
+                &lscratch,
+            )
+        }?;
         let mut detok_e = vec![bf16::from_f32(0.0); n_5hz * ed];
-        unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut detok_e), (d_q) as *const c_void) }?;
+        unsafe {
+            self.backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut detok_e),
+                (d_q) as *const c_void,
+            )
+        }?;
         self.backend.sync_compute()?;
         let mut detok_in = vec![bf16::from_f32(0.0); n_5hz * 5 * ed];
         for w5 in 0..n_5hz {
@@ -4680,7 +5599,10 @@ impl AceStepV15Engine {
                 }
             }
         }
-        unsafe { self.backend.h2d_copy_sync((d_x) as *mut c_void, bytemuck::cast_slice(&detok_in)) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_x) as *mut c_void, bytemuck::cast_slice(&detok_in))
+        }?;
         Self::run_unmodulated_gqa_stack(
             &self.backend,
             &self.detok_layers,
@@ -4707,7 +5629,12 @@ impl AceStepV15Engine {
             &mut lscratch,
         )?;
         let mut detok_h = vec![bf16::from_f32(0.0); n_5hz * 5 * ed];
-        unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut detok_h), (d_x) as *const c_void) }?;
+        unsafe {
+            self.backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut detok_h),
+                (d_x) as *const c_void,
+            )
+        }?;
         self.backend.sync_compute()?;
         let lm_len = n_5hz * 5;
         let mut lm_hints = vec![0.0f32; lm_len * 64];
@@ -4722,8 +5649,14 @@ impl AceStepV15Engine {
         }
 
         // Restore 1e6 RoPE tables for main DiT:
-        unsafe { self.backend.h2d_copy_sync((d_cos) as *mut c_void, bytemuck::cast_slice(&cos_tab)) }?;
-        unsafe { self.backend.h2d_copy_sync((d_sin) as *mut c_void, bytemuck::cast_slice(&sin_tab)) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_cos) as *mut c_void, bytemuck::cast_slice(&cos_tab))
+        }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_sin) as *mut c_void, bytemuck::cast_slice(&sin_tab))
+        }?;
         if seq_dit > 128 {
             let mut sbias = vec![0.0f32; seq_dit * seq_dit];
             for qi in 0..seq_dit {
@@ -4733,7 +5666,10 @@ impl AceStepV15Engine {
                     }
                 }
             }
-            unsafe { self.backend.h2d_copy_sync((d_slide) as *mut c_void, bytemuck::cast_slice(&sbias)) }?;
+            unsafe {
+                self.backend
+                    .h2d_copy_sync((d_slide) as *mut c_void, bytemuck::cast_slice(&sbias))
+            }?;
         }
 
         // 3. `proj_in.1` `Conv1d(192 -> D, k=2, s=2)` on `cat([src_latents(64), chunk_masks=1.0(64), noisy_x(64)])`:
@@ -4763,11 +5699,27 @@ impl AceStepV15Engine {
                 }
             }
         }
-        unsafe { self.backend.h2d_copy_sync((d_x) as *mut c_void, bytemuck::cast_slice(&dit_in)) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_x) as *mut c_void, bytemuck::cast_slice(&dit_in))
+        }?;
 
         // Project `enc_packed [B*s_enc_total, ed]` -> `d_enc [B*s_enc_total, d]` via `condition_embedder`:
-        unsafe { self.backend.h2d_copy_sync((d_norm) as *mut c_void, bytemuck::cast_slice(&enc_packed)) }?;
-        unsafe { run_lin_bf16(&self.backend, &self.cond_embedder, w_base, d_norm as *const c_void, d_enc as *mut c_void, b * s_enc_total, &lscratch) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_norm) as *mut c_void, bytemuck::cast_slice(&enc_packed))
+        }?;
+        unsafe {
+            run_lin_bf16(
+                &self.backend,
+                &self.cond_embedder,
+                w_base,
+                d_norm as *const c_void,
+                d_enc as *mut c_void,
+                b * s_enc_total,
+                &lscratch,
+            )
+        }?;
 
         // Dual timestep embed (`timestep = sigma`, `timestep - timestep_r = 0.0`):
         let (temb_t, proj_t) = Self::eval_ace15_timestep(
@@ -4801,7 +5753,10 @@ impl AceStepV15Engine {
             let mod_bf16: Vec<bf16> = (0..6 * d)
                 .map(|i| bf16::from_f32(lyr.scale_shift_table[i] + tproj[i]))
                 .collect();
-            unsafe { self.backend.h2d_copy_sync((d_mod) as *mut c_void, bytemuck::cast_slice(&mod_bf16)) }?;
+            unsafe {
+                self.backend
+                    .h2d_copy_sync((d_mod) as *mut c_void, bytemuck::cast_slice(&mod_bf16))
+            }?;
             let shift_msa = d_mod as *const c_void;
             let scale_msa = (d_mod + d * 2) as *const c_void;
             let gate_msa = (d_mod + 2 * d * 2) as *const c_void;
@@ -4824,12 +5779,50 @@ impl AceStepV15Engine {
             }
             for bi in 0..b {
                 unsafe {
-                    exec_scale_shift_inplace_bf16((d_norm + bi * seq_dit * d * 2) as *mut c_void, scale_msa, shift_msa, d_ff_mid as *mut c_void, seq_dit, d, stream);
+                    exec_scale_shift_inplace_bf16(
+                        (d_norm + bi * seq_dit * d * 2) as *mut c_void,
+                        scale_msa,
+                        shift_msa,
+                        d_ff_mid as *mut c_void,
+                        seq_dit,
+                        d,
+                        stream,
+                    );
                 }
             }
-            unsafe { run_lin_bf16(&self.backend, &lyr.self_attn.q_proj, w_base, d_norm as *const c_void, d_q as *mut c_void, b * seq_dit, &lscratch) }?;
-            unsafe { run_lin_bf16(&self.backend, &lyr.self_attn.k_proj, w_base, d_norm as *const c_void, d_k as *mut c_void, b * seq_dit, &lscratch) }?;
-            unsafe { run_lin_bf16(&self.backend, &lyr.self_attn.v_proj, w_base, d_norm as *const c_void, d_v as *mut c_void, b * seq_dit, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &lyr.self_attn.q_proj,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_q as *mut c_void,
+                    b * seq_dit,
+                    &lscratch,
+                )
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &lyr.self_attn.k_proj,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_k as *mut c_void,
+                    b * seq_dit,
+                    &lscratch,
+                )
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &lyr.self_attn.v_proj,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_v as *mut c_void,
+                    b * seq_dit,
+                    &lscratch,
+                )
+            }?;
             for bi in 0..b {
                 unsafe {
                     dk_qk_rms_rope_split_half_bf16(
@@ -4857,8 +5850,30 @@ impl AceStepV15Engine {
                     for r in 0..gqa_rep {
                         let q_h = kv_h * gqa_rep + r;
                         unsafe {
-                            dinkster_kernels::dk_copy_2d_strided_bf16((d_k + kv_h * self.head_dim * 2) as *const c_void, 0, kv_dim as i64, (d_k_exp + q_h * self.head_dim * 2) as *mut c_void, 0, q_dim as i64, 1, ((b * seq_dit)) as i32, (self.head_dim) as i32, stream);
-                            dinkster_kernels::dk_copy_2d_strided_bf16((d_v + kv_h * self.head_dim * 2) as *const c_void, 0, kv_dim as i64, (d_v_exp + q_h * self.head_dim * 2) as *mut c_void, 0, q_dim as i64, 1, ((b * seq_dit)) as i32, (self.head_dim) as i32, stream);
+                            dinkster_kernels::dk_copy_2d_strided_bf16(
+                                (d_k + kv_h * self.head_dim * 2) as *const c_void,
+                                0,
+                                kv_dim as i64,
+                                (d_k_exp + q_h * self.head_dim * 2) as *mut c_void,
+                                0,
+                                q_dim as i64,
+                                1,
+                                (b * seq_dit) as i32,
+                                (self.head_dim) as i32,
+                                stream,
+                            );
+                            dinkster_kernels::dk_copy_2d_strided_bf16(
+                                (d_v + kv_h * self.head_dim * 2) as *const c_void,
+                                0,
+                                kv_dim as i64,
+                                (d_v_exp + q_h * self.head_dim * 2) as *mut c_void,
+                                0,
+                                q_dim as i64,
+                                1,
+                                (b * seq_dit) as i32,
+                                (self.head_dim) as i32,
+                                stream,
+                            );
                         }
                     }
                 }
@@ -4885,13 +5900,59 @@ impl AceStepV15Engine {
                 }
             } else {
                 unsafe {
-                    { let _abg = dinkster_nn::AttentionBlockGuard::new(li); flash_attn_bf16_pag_aware(d_q as *const c_void, (seq_dit) * (q_dim), q_dim, d_k as *const c_void, (seq_dit) * (kv_dim), kv_dim, d_v as *const c_void, (seq_dit) * (kv_dim), kv_dim, d_norm as *mut c_void, b, seq_dit, seq_dit, self.num_heads, self.num_kv_heads, self.head_dim, false, stream) }?;
+                    {
+                        let _abg = dinkster_nn::AttentionBlockGuard::new(li);
+                        flash_attn_bf16_pag_aware(
+                            d_q as *const c_void,
+                            (seq_dit) * (q_dim),
+                            q_dim,
+                            d_k as *const c_void,
+                            (seq_dit) * (kv_dim),
+                            kv_dim,
+                            d_v as *const c_void,
+                            (seq_dit) * (kv_dim),
+                            kv_dim,
+                            d_norm as *mut c_void,
+                            b,
+                            seq_dit,
+                            seq_dit,
+                            self.num_heads,
+                            self.num_kv_heads,
+                            self.head_dim,
+                            false,
+                            stream,
+                        )
+                    }?;
                 }
             }
-            unsafe { run_lin_bf16(&self.backend, &lyr.self_attn.o_proj, w_base, d_norm as *const c_void, d_q as *mut c_void, b * seq_dit, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &lyr.self_attn.o_proj,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_q as *mut c_void,
+                    b * seq_dit,
+                    &lscratch,
+                )
+            }?;
             for bi in 0..b {
                 unsafe {
-                    dinkster_kernels::dk_gated_residual_adaln_bf16((d_x + bi * seq_dit * d * 2) as *mut c_void, (d_q + bi * seq_dit * d * 2) as *const c_void, ((seq_dit) * (d)) as i64, (d) as i64, gate_msa, 0, 0, std::ptr::null(), 1, 1, (seq_dit) as i32, (d) as i32, stream);
+                    dinkster_kernels::dk_gated_residual_adaln_bf16(
+                        (d_x + bi * seq_dit * d * 2) as *mut c_void,
+                        (d_q + bi * seq_dit * d * 2) as *const c_void,
+                        ((seq_dit) * (d)) as i64,
+                        (d) as i64,
+                        gate_msa,
+                        0,
+                        0,
+                        std::ptr::null(),
+                        1,
+                        1,
+                        (seq_dit) as i32,
+                        (d) as i32,
+                        stream,
+                    );
                 }
             }
 
@@ -4908,9 +5969,39 @@ impl AceStepV15Engine {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &lyr.cross_q, w_base, d_norm as *const c_void, d_q as *mut c_void, b * seq_dit, &lscratch) }?;
-            unsafe { run_lin_bf16(&self.backend, &lyr.cross_k, w_base, d_enc as *const c_void, d_k as *mut c_void, b * s_enc_total, &lscratch) }?;
-            unsafe { run_lin_bf16(&self.backend, &lyr.cross_v, w_base, d_enc as *const c_void, d_v as *mut c_void, b * s_enc_total, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &lyr.cross_q,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_q as *mut c_void,
+                    b * seq_dit,
+                    &lscratch,
+                )
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &lyr.cross_k,
+                    w_base,
+                    d_enc as *const c_void,
+                    d_k as *mut c_void,
+                    b * s_enc_total,
+                    &lscratch,
+                )
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &lyr.cross_v,
+                    w_base,
+                    d_enc as *const c_void,
+                    d_v as *mut c_void,
+                    b * s_enc_total,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_rms_norm_bf16(
                     d_q as *const c_void,
@@ -4932,9 +6023,38 @@ impl AceStepV15Engine {
                     0,
                     stream,
                 );
-                dinkster_kernels::flash_attn_bf16_checked(d_q as *const c_void, (seq_dit) * (q_dim), q_dim, d_k as *const c_void, (s_enc_total) * (kv_dim), kv_dim, d_v as *const c_void, (s_enc_total) * (kv_dim), kv_dim, d_norm as *mut c_void, b, seq_dit, s_enc_total, self.num_heads, self.num_kv_heads, self.head_dim, false, stream)?;
+                dinkster_kernels::flash_attn_bf16_checked(
+                    d_q as *const c_void,
+                    (seq_dit) * (q_dim),
+                    q_dim,
+                    d_k as *const c_void,
+                    (s_enc_total) * (kv_dim),
+                    kv_dim,
+                    d_v as *const c_void,
+                    (s_enc_total) * (kv_dim),
+                    kv_dim,
+                    d_norm as *mut c_void,
+                    b,
+                    seq_dit,
+                    s_enc_total,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    false,
+                    stream,
+                )?;
             }
-            unsafe { run_lin_bf16(&self.backend, &lyr.cross_o, w_base, d_norm as *const c_void, d_q as *mut c_void, b * seq_dit, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &lyr.cross_o,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_q as *mut c_void,
+                    b * seq_dit,
+                    &lscratch,
+                )
+            }?;
             unsafe {
                 dk_add_inplace_bf16(
                     d_x as *mut c_void,
@@ -4959,15 +6079,65 @@ impl AceStepV15Engine {
             }
             for bi in 0..b {
                 unsafe {
-                    exec_scale_shift_inplace_bf16((d_norm + bi * seq_dit * d * 2) as *mut c_void, c_scale_mlp, c_shift_mlp, d_ff_mid as *mut c_void, seq_dit, d, stream);
+                    exec_scale_shift_inplace_bf16(
+                        (d_norm + bi * seq_dit * d * 2) as *mut c_void,
+                        c_scale_mlp,
+                        c_shift_mlp,
+                        d_ff_mid as *mut c_void,
+                        seq_dit,
+                        d,
+                        stream,
+                    );
                 }
             }
             let inter = self.intermediate_size;
-            unsafe { run_lin_bf16(&self.backend, &lyr.self_attn.gate_proj, w_base, d_norm as *const c_void, d_ff_mid as *mut c_void, b * seq_dit, &lscratch) }?;
-            unsafe { run_lin_bf16(&self.backend, &lyr.self_attn.up_proj, w_base, d_norm as *const c_void, (d_ff_mid + b * seq_dit * inter * 2) as *mut c_void, b * seq_dit, &lscratch) }?;
             unsafe {
-                dinkster_kernels::dk_copy_2d_strided_bf16(d_ff_mid as *const c_void, 0, inter as i64, d_ff_gu as *mut c_void, 0, (2 * inter) as i64, 1, ((b * seq_dit)) as i32, (inter) as i32, stream);
-                dinkster_kernels::dk_copy_2d_strided_bf16((d_ff_mid + b * seq_dit * inter * 2) as *const c_void, 0, inter as i64, (d_ff_gu + inter * 2) as *mut c_void, 0, (2 * inter) as i64, 1, ((b * seq_dit)) as i32, (inter) as i32, stream);
+                run_lin_bf16(
+                    &self.backend,
+                    &lyr.self_attn.gate_proj,
+                    w_base,
+                    d_norm as *const c_void,
+                    d_ff_mid as *mut c_void,
+                    b * seq_dit,
+                    &lscratch,
+                )
+            }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &lyr.self_attn.up_proj,
+                    w_base,
+                    d_norm as *const c_void,
+                    (d_ff_mid + b * seq_dit * inter * 2) as *mut c_void,
+                    b * seq_dit,
+                    &lscratch,
+                )
+            }?;
+            unsafe {
+                dinkster_kernels::dk_copy_2d_strided_bf16(
+                    d_ff_mid as *const c_void,
+                    0,
+                    inter as i64,
+                    d_ff_gu as *mut c_void,
+                    0,
+                    (2 * inter) as i64,
+                    1,
+                    (b * seq_dit) as i32,
+                    (inter) as i32,
+                    stream,
+                );
+                dinkster_kernels::dk_copy_2d_strided_bf16(
+                    (d_ff_mid + b * seq_dit * inter * 2) as *const c_void,
+                    0,
+                    inter as i64,
+                    (d_ff_gu + inter * 2) as *mut c_void,
+                    0,
+                    (2 * inter) as i64,
+                    1,
+                    (b * seq_dit) as i32,
+                    (inter) as i32,
+                    stream,
+                );
                 dk_swiglu_bf16(
                     d_ff_gu as *const c_void,
                     d_ff_mid as *mut c_void,
@@ -4976,10 +6146,34 @@ impl AceStepV15Engine {
                     stream,
                 );
             }
-            unsafe { run_lin_bf16(&self.backend, &lyr.self_attn.down_proj, w_base, d_ff_mid as *const c_void, d_q as *mut c_void, b * seq_dit, &lscratch) }?;
+            unsafe {
+                run_lin_bf16(
+                    &self.backend,
+                    &lyr.self_attn.down_proj,
+                    w_base,
+                    d_ff_mid as *const c_void,
+                    d_q as *mut c_void,
+                    b * seq_dit,
+                    &lscratch,
+                )
+            }?;
             for bi in 0..b {
                 unsafe {
-                    dinkster_kernels::dk_gated_residual_adaln_bf16((d_x + bi * seq_dit * d * 2) as *mut c_void, (d_q + bi * seq_dit * d * 2) as *const c_void, ((seq_dit) * (d)) as i64, (d) as i64, gate_mlp, 0, 0, std::ptr::null(), 1, 1, (seq_dit) as i32, (d) as i32, stream);
+                    dinkster_kernels::dk_gated_residual_adaln_bf16(
+                        (d_x + bi * seq_dit * d * 2) as *mut c_void,
+                        (d_q + bi * seq_dit * d * 2) as *const c_void,
+                        ((seq_dit) * (d)) as i64,
+                        (d) as i64,
+                        gate_mlp,
+                        0,
+                        0,
+                        std::ptr::null(),
+                        1,
+                        1,
+                        (seq_dit) as i32,
+                        (d) as i32,
+                        stream,
+                    );
                 }
             }
         }
@@ -4988,7 +6182,10 @@ impl AceStepV15Engine {
         let out_mod: Vec<bf16> = (0..2 * d)
             .map(|i| bf16::from_f32(self.out_scale_shift[i] + temb[i % d]))
             .collect();
-        unsafe { self.backend.h2d_copy_sync((d_mod) as *mut c_void, bytemuck::cast_slice(&out_mod)) }?;
+        unsafe {
+            self.backend
+                .h2d_copy_sync((d_mod) as *mut c_void, bytemuck::cast_slice(&out_mod))
+        }?;
         unsafe {
             dk_rms_norm_bf16(
                 d_x as *const c_void,
@@ -5003,11 +6200,24 @@ impl AceStepV15Engine {
         }
         for bi in 0..b {
             unsafe {
-                exec_scale_shift_inplace_bf16((d_norm + bi * seq_dit * d * 2) as *mut c_void, (d_mod + d * 2) as *const c_void, d_mod as *const c_void, d_ff_mid as *mut c_void, seq_dit, d, stream);
+                exec_scale_shift_inplace_bf16(
+                    (d_norm + bi * seq_dit * d * 2) as *mut c_void,
+                    (d_mod + d * 2) as *const c_void,
+                    d_mod as *const c_void,
+                    d_ff_mid as *mut c_void,
+                    seq_dit,
+                    d,
+                    stream,
+                );
             }
         }
         let mut final_h = vec![bf16::from_f32(0.0); b * seq_dit * d];
-        unsafe { self.backend.d2h_copy_sync(bytemuck::cast_slice_mut(&mut final_h), (d_norm) as *const c_void) }?;
+        unsafe {
+            self.backend.d2h_copy_sync(
+                bytemuck::cast_slice_mut(&mut final_h),
+                (d_norm) as *const c_void,
+            )
+        }?;
         self.backend.sync_compute()?;
 
         let _ = (
@@ -5053,7 +6263,7 @@ impl ParkableStage for AceStepV15Engine {
 
     fn park_to_host(&mut self) -> Result<usize> {
         let mut freed =
-            park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.host_mirror)?;
+            self.weights_vmm.park()?;
         if let Some(sc) = self.scratch_vmm.take() {
             freed += sc.mapped_bytes();
             self.scratch_cap = 0;
@@ -5062,6 +6272,6 @@ impl ParkableStage for AceStepV15Engine {
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)
+        self.weights_vmm.resume()
     }
 }

@@ -27,15 +27,14 @@ use dinkster_kernels::{
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
 use dinkster_nn::control_slots::ControlScheduleDeviceTable;
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::runtime_ext::{ContextFuseKind, ContextScheduleKind, ContextWindowConfig};
 use dinkster_nn::window_plan::{
     Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
     SequentialWarmupConfig, WindowPlanLayer,
 };
-use dinkster_nn::{par_copy_bytes, BlobBuilder, BlobSink};
+use dinkster_nn::{par_copy_bytes, BlobBuilder, BlobSink, BlockPass, BlockStreamer};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use std::collections::HashMap;
@@ -47,6 +46,61 @@ const UNET_GN_GROUPS: usize = 32;
 const RESBLOCK_GN_EPS: f32 = 1e-5;
 const TRANSFORMER_GN_EPS: f32 = 1e-6;
 const LAYERNORM_EPS: f32 = 1e-5;
+/// Device memory left beside the weights for activations when the weights are first placed
+/// or put back; they give up more when a pass needs it.
+const UNET_ACTIVATION_HEADROOM: usize = 1280 << 20;
+
+/// A projection of a context into the cross-attention `K_ctx, V_ctx` of every transformer
+/// block, which `ConvUNetEngine::prepare_context_kv` found is due.
+struct KvProjection {
+    context: *const c_void,
+    rows: usize,
+    eff_lanes: usize,
+    tok_per_lane: usize,
+    /// Where the hooks' scratch starts in the buffer that holds the projections.
+    hook_mid_off: usize,
+    b_ctx: usize,
+    l_ctx: usize,
+    ctx_fingerprint: u64,
+}
+
+/// Hands a pass the weights of each unit as the pass reaches it. See
+/// `ConvUNetEngine::unit_starts`.
+struct PassWeights<'a> {
+    unit_starts: &'a [usize],
+    source: UnitSource<'a>,
+    /// The unit last asked for and the address its layer specs are relative to.
+    current: Option<(usize, *const u8)>,
+    /// Set when the pass projects the context as it goes. Streamed weights cross to the
+    /// device once a pass, so a projection of its own would double that.
+    project: Option<&'a KvProjection>,
+}
+
+enum UnitSource<'a> {
+    /// Every unit is on the device, at these addresses.
+    Resident(&'a [*const c_void]),
+    Streamed(BlockPass),
+}
+
+impl PassWeights<'_> {
+    /// The address the layer specs of unit `u` are relative to. Device work queued from now
+    /// until another unit is asked for may read the unit. Units are asked for in ascending
+    /// order.
+    fn unit(&mut self, u: usize) -> Result<*const u8> {
+        if let Some((cur, base)) = self.current {
+            if cur == u {
+                return Ok(base);
+            }
+        }
+        let at = match &mut self.source {
+            UnitSource::Resident(units) => units[u],
+            UnitSource::Streamed(pass) => pass.block(u)?,
+        };
+        let base = (at as *const u8).wrapping_sub(self.unit_starts[u]);
+        self.current = Some((u, base));
+        Ok(base)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DenseMatSpec {
@@ -253,6 +307,11 @@ struct SpatialTransformerSpec {
     blocks: Vec<BasicTransformerBlockSpec>,
     proj_out: Conv2dNhwcSpec,
     hook_proj_out: usize,
+    /// Where each block's weights start in the packed blob, then where `proj_out` starts.
+    block_starts: Vec<usize>,
+    /// The engine's unit that holds `norm` and `proj_in`. Each block is the next unit in
+    /// turn, and `proj_out` starts the one after the last block.
+    first_unit: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -260,7 +319,9 @@ struct SpatialTransformerSpec {
 enum InputBlockKind {
     ConvStem(Conv2dNhwcSpec, usize),
     DownsampleConv(Conv2dNhwcSpec, usize),
-    DownsampleAvgPool { channels: usize },
+    DownsampleAvgPool {
+        channels: usize,
+    },
     Stage {
         resblock: UnetResBlockSpec,
         transformer: Option<SpatialTransformerSpec>,
@@ -427,8 +488,7 @@ struct TemporalModuleSpec {
 struct LoadedAnimateDiff {
     info: AnimateDiffInfo,
     config: AnimateDiffConfig,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     modules: Vec<TemporalModuleSpec>, // indexed by `ad_slot`
     step_counter: usize,
     last_step_t: Option<f32>,
@@ -683,8 +743,12 @@ fn pack_spatial_transformer(
     };
 
     let mut blocks = Vec::new();
+    let mut block_starts = Vec::new();
     let mut bi = 0usize;
-    while st.contains(&format!("{prefix}.transformer_blocks.{bi}.attn1.to_q.weight")) {
+    while st.contains(&format!(
+        "{prefix}.transformer_blocks.{bi}.attn1.to_q.weight"
+    )) {
+        block_starts.push(builder.next_offset());
         let bpfx = format!("{prefix}.transformer_blocks.{bi}");
         let ldm_b = format!("{ldm_bare}.transformer_blocks.{bi}");
         let diff_b = format!("{diff_bare}.transformer_blocks.{bi}");
@@ -701,9 +765,18 @@ fn pack_spatial_transformer(
         hook_targets.push(LayerTargetDesc::fused_siblings(
             format!("{ldm_b}.attn1.qkv"),
             vec![
-                (format!("{ldm_b}.attn1.to_q|{diff_b}.attn1.to_q|{diff_b}.attn1.processor.to_q"), inner_dim),
-                (format!("{ldm_b}.attn1.to_k|{diff_b}.attn1.to_k|{diff_b}.attn1.processor.to_k"), inner_dim),
-                (format!("{ldm_b}.attn1.to_v|{diff_b}.attn1.to_v|{diff_b}.attn1.processor.to_v"), inner_dim),
+                (
+                    format!("{ldm_b}.attn1.to_q|{diff_b}.attn1.to_q|{diff_b}.attn1.processor.to_q"),
+                    inner_dim,
+                ),
+                (
+                    format!("{ldm_b}.attn1.to_k|{diff_b}.attn1.to_k|{diff_b}.attn1.processor.to_k"),
+                    inner_dim,
+                ),
+                (
+                    format!("{ldm_b}.attn1.to_v|{diff_b}.attn1.to_v|{diff_b}.attn1.processor.to_v"),
+                    inner_dim,
+                ),
             ],
             inner_dim,
         ));
@@ -711,7 +784,9 @@ fn pack_spatial_transformer(
         let hook_attn1_out = hook_targets.len();
         hook_targets.push(LayerTargetDesc::single(
             format!("{ldm_b}.attn1.out"),
-            format!("{ldm_b}.attn1.to_out.0|{diff_b}.attn1.to_out.0|{diff_b}.attn1.processor.to_out"),
+            format!(
+                "{ldm_b}.attn1.to_out.0|{diff_b}.attn1.to_out.0|{diff_b}.attn1.processor.to_out"
+            ),
             attn1_out.in_features,
             attn1_out.out_features,
             false,
@@ -749,7 +824,9 @@ fn pack_spatial_transformer(
         let hook_attn2_out = hook_targets.len();
         hook_targets.push(LayerTargetDesc::single(
             format!("{ldm_b}.attn2.out"),
-            format!("{ldm_b}.attn2.to_out.0|{diff_b}.attn2.to_out.0|{diff_b}.attn2.processor.to_out"),
+            format!(
+                "{ldm_b}.attn2.to_out.0|{diff_b}.attn2.to_out.0|{diff_b}.attn2.processor.to_out"
+            ),
             attn2_out.in_features,
             attn2_out.out_features,
             false,
@@ -812,6 +889,7 @@ fn pack_spatial_transformer(
         bi += 1;
     }
 
+    block_starts.push(builder.next_offset());
     let proj_out = pack_conv2d_nhwc_bf16(st, &format!("{prefix}.proj_out"), builder)?;
     let hook_proj_out = hook_targets.len();
     hook_targets.push(LayerTargetDesc::single(
@@ -830,6 +908,8 @@ fn pack_spatial_transformer(
         blocks,
         proj_out,
         hook_proj_out,
+        block_starts,
+        first_unit: 0,
     })
 }
 
@@ -966,9 +1046,18 @@ struct UnetStemHookIds {
 
 pub struct ConvUNetEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    /// The weights, cut into the units a pass reads one after another. A section of the
+    /// pass is an input block (the first with the embeddings), the middle block, an output
+    /// block, or the output layers. A section without a transformer is one unit. One with a
+    /// transformer is a unit up to its first transformer block, a unit for each block, and
+    /// a unit for the rest, so the largest unit is a transformer block or a ResBlock and the
+    /// model runs in little more device memory than that.
+    streamer: BlockStreamer,
+    /// Where each unit starts in the offsets the layer specs carry, and where the last
+    /// ends: the specs were packed as one blob, cut into the units at these offsets.
+    unit_starts: Vec<usize>,
+    /// The first unit of each section.
+    section_unit: Vec<usize>,
     in_channels: usize,
     out_channels: usize,
     model_channels: usize,
@@ -1119,6 +1208,8 @@ impl ConvUNetEngine {
             kind: InputBlockKind::ConvStem(stem, hook_stem),
         }];
         let mut cur_ds = 1usize;
+        // Where each section after the first starts; the last is the output layers.
+        let mut section_starts = vec![builder.len()];
 
         let mut ib_idx = 1usize;
         let mut down_level = 0usize;
@@ -1135,7 +1226,9 @@ impl ConvUNetEngine {
                 let hook_ds = hook_targets.len();
                 hook_targets.push(LayerTargetDesc::single(
                     format!("input_blocks.{ib_idx}.0.op"),
-                    format!("input_blocks.{ib_idx}.0.op|down_blocks.{down_level}.downsamplers.0.conv"),
+                    format!(
+                        "input_blocks.{ib_idx}.0.op|down_blocks.{down_level}.downsamplers.0.conv"
+                    ),
                     ds_conv.kh * ds_conv.kw * ds_conv.c_in,
                     ds_conv.c_out,
                     ds_conv.kh * ds_conv.kw > 1,
@@ -1148,6 +1241,7 @@ impl ConvUNetEngine {
                     ds_factor: cur_ds,
                     kind: InputBlockKind::DownsampleConv(ds_conv, hook_ds),
                 });
+                section_starts.push(builder.len());
                 down_level += 1;
                 stage_in_level = 0;
             } else {
@@ -1163,7 +1257,9 @@ impl ConvUNetEngine {
                 )?;
                 let cur_ch = rb.c_out;
                 max_channel = max_channel.max(cur_ch);
-                let transformer = if st.contains(&format!("{pfx}input_blocks.{ib_idx}.1.norm.weight")) {
+                let transformer = if st
+                    .contains(&format!("{pfx}input_blocks.{ib_idx}.1.norm.weight"))
+                {
                     let ldm_tr = format!("input_blocks.{ib_idx}.1");
                     let diff_tr = format!("down_blocks.{down_level}.attentions.{stage_in_level}");
                     let st_spec = pack_spatial_transformer(
@@ -1193,6 +1289,7 @@ impl ConvUNetEngine {
                         ad_slot: None,
                     },
                 });
+                section_starts.push(builder.len());
                 stage_in_level += 1;
             }
             ib_idx += 1;
@@ -1251,6 +1348,7 @@ impl ConvUNetEngine {
             resblock2: mid_rb2,
         };
 
+        section_starts.push(builder.len());
         let num_in = input_blocks.len();
         let mut output_blocks = Vec::with_capacity(num_in);
         let mut up_level = 0usize;
@@ -1325,6 +1423,7 @@ impl ConvUNetEngine {
                 ad_slot: None,
                 upsample,
             });
+            section_starts.push(builder.len());
             if had_upsample || up_in_level == 2 {
                 up_level += 1;
                 up_in_level = 0;
@@ -1373,24 +1472,49 @@ impl ConvUNetEngine {
         middle_block.ad_slot = Some(next_ad_slot);
 
         let blob_vec = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len())?;
-        let chunk_cap = blob_vec.len().min(64 << 20).max(4096);
-        let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
-        let stream = backend.compute_stream();
-        let mut off = 0usize;
-        while off < blob_vec.len() {
-            let take = (blob_vec.len() - off).min(chunk_cap);
-            par_copy_bytes(&mut pinned.as_mut_slice()[..take], &blob_vec[off..off + take]);
-            weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
-            backend.sync_compute()?;
-            off += take;
+        section_starts.insert(0, 0);
+        let mut unit_starts = Vec::new();
+        let mut section_unit = Vec::with_capacity(section_starts.len());
+        {
+            let transformers = input_blocks
+                .iter_mut()
+                .map(|ib| match &mut ib.kind {
+                    InputBlockKind::Stage { transformer, .. } => transformer.as_mut(),
+                    _ => None,
+                })
+                .chain([middle_block.transformer.as_mut()])
+                .chain(output_blocks.iter_mut().map(|ob| ob.transformer.as_mut()))
+                .chain([None]);
+            for (start, transformer) in section_starts.iter().zip(transformers) {
+                section_unit.push(unit_starts.len());
+                unit_starts.push(*start);
+                if let Some(tr) = transformer {
+                    tr.first_unit = unit_starts.len() - 1;
+                    unit_starts.extend_from_slice(&tr.block_starts);
+                }
+            }
         }
+        unit_starts.push(blob_vec.len());
+        let unit = |u: usize| &blob_vec[unit_starts[u]..unit_starts[u + 1]];
+        let caps: Vec<usize> = (0..unit_starts.len() - 1).map(|u| unit(u).len()).collect();
+        let (_, streamer) = BlockStreamer::build_streaming_with_caps(
+            backend,
+            &caps,
+            UNET_ACTIVATION_HEADROOM,
+            |u, sink| {
+                let (_, dst) = sink.alloc_aligned_slice(unit(u).len());
+                par_copy_bytes(dst, unit(u));
+                Ok(())
+            },
+            |u| Ok(((), unit(u).to_vec())),
+        )?;
+        drop(blob_vec);
 
         Ok(Self {
             backend: Arc::clone(backend),
-            weights_vmm,
-            weights_mirror: None,
-            parked: false,
+            streamer,
+            unit_starts,
+            section_unit,
             in_channels,
             out_channels,
             model_channels,
@@ -1489,11 +1613,7 @@ impl ConvUNetEngine {
                 }
             }
         }
-        let mid_ds = self
-            .input_blocks
-            .last()
-            .map(|b| b.ds_factor)
-            .unwrap_or(8);
+        let mid_ds = self.input_blocks.last().map(|b| b.ds_factor).unwrap_or(8);
         if let Some(tr) = &self.middle_block.transformer {
             for b in &tr.blocks {
                 out.push((
@@ -1535,7 +1655,7 @@ impl ConvUNetEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.weights_vmm.mapped_bytes()
+        self.streamer.mapped_vmm_bytes()
             + self
                 .animatediff
                 .as_ref()
@@ -1707,7 +1827,10 @@ impl ConvUNetEngine {
                 .resize_with(self.input_blocks.len(), Vec::new);
         }
         for &(idx, op) in input_ops {
-            if idx < self.modulated_input_ops.len() && op.src_bf16_addr != 0 && !op.table_ptr.is_null() {
+            if idx < self.modulated_input_ops.len()
+                && op.src_bf16_addr != 0
+                && !op.table_ptr.is_null()
+            {
                 self.modulated_input_ops[idx].push(op);
             }
         }
@@ -1850,9 +1973,9 @@ impl ConvUNetEngine {
 
         let mut builder = BlobBuilder::with_capacity(256 << 20);
         let mut pack_one_tm = |section: &str,
-                           blk_idx: Option<usize>,
-                           mod_idx: usize,
-                           builder: &mut BlobBuilder|
+                               blk_idx: Option<usize>,
+                               mod_idx: usize,
+                               builder: &mut BlobBuilder|
          -> Result<TemporalModuleSpec> {
             let base = match (blk_idx, is_hotshot) {
                 (Some(b), true) => format!("{section}.{b}.temporal_attentions.{mod_idx}"),
@@ -1921,8 +2044,7 @@ impl ConvUNetEngine {
                 }
                 let ff_norm =
                     pack_layernorm_bf16(&st, &format!("{tbp}.ff_norm"), LAYERNORM_EPS, builder)?;
-                let ff_proj =
-                    pack_dense_mat(&st, &format!("{tbp}.ff.net.0.proj"), builder)?;
+                let ff_proj = pack_dense_mat(&st, &format!("{tbp}.ff.net.0.proj"), builder)?;
                 let ff_out = pack_dense_mat(&st, &format!("{tbp}.ff.net.2"), builder)?;
                 self.max_ff_dim = self.max_ff_dim.max(ff_out.in_features);
                 blocks.push(TemporalBlockSpec {
@@ -1961,14 +2083,17 @@ impl ConvUNetEngine {
         }
 
         let blob_vec = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(&self.backend, blob_vec.len())?;
+        let weights_vmm = ResidentWeights::alloc(&self.backend, blob_vec.len())?;
         let chunk_cap = blob_vec.len().min(64 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
         let stream = self.backend.compute_stream();
         let mut off = 0usize;
         while off < blob_vec.len() {
             let take = (blob_vec.len() - off).min(chunk_cap);
-            par_copy_bytes(&mut pinned.as_mut_slice()[..take], &blob_vec[off..off + take]);
+            par_copy_bytes(
+                &mut pinned.as_mut_slice()[..take],
+                &blob_vec[off..off + take],
+            );
             weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
             self.backend.sync_compute()?;
             off += take;
@@ -1988,7 +2113,6 @@ impl ConvUNetEngine {
             info: info.clone(),
             config,
             weights_vmm,
-            weights_mirror: None,
             modules,
             step_counter: 0,
             last_step_t: None,
@@ -2071,17 +2195,18 @@ impl ConvUNetEngine {
         false
     }
 
-    /// Projects static cross-attention `K_ctx, V_ctx` across all `BasicTransformerBlock`s whenever `context` changes
-    /// (or dynamically every step into the exact same `ctx_kv_vmm` device addresses when `attn2.to_k`/`to_v` hooks are active,
-    /// preserving 100% Whole-UNet `CudaGraph` replay).
-    unsafe fn ensure_hoisted_context_kv(
+    /// Makes room for the cross-attention `K_ctx, V_ctx` of every `BasicTransformerBlock` and
+    /// returns what projects them when `context` changed, or when `attn2.to_k`/`to_v` hooks
+    /// are active and they are projected every pass. They keep their device addresses
+    /// across passes, so a captured Whole-UNet `CudaGraph` replays on new ones.
+    fn prepare_context_kv(
         &mut self,
         context_bf16_dev: *const c_void,
         b_ctx: usize,
         l_ctx: usize,
         b_lanes: usize,
         ctx_fingerprint: u64,
-    ) -> Result<()> {
+    ) -> Result<Option<KvProjection>> {
         let dynamic_kv_hooks = self.has_active_cross_kv_hooks();
         if !dynamic_kv_hooks
             && self.cached_ctx_fingerprint == ctx_fingerprint
@@ -2090,7 +2215,7 @@ impl ConvUNetEngine {
             && self.cached_l_ctx == l_ctx
             && self.ctx_kv_vmm.is_some()
         {
-            return Ok(());
+            return Ok(None);
         }
 
         let align = |x: usize| (x + 255) & !255;
@@ -2120,90 +2245,81 @@ impl ConvUNetEngine {
             self.ctx_kv_vmm = Some(VmmAllocation::alloc(&self.backend, needed)?);
             self.ctx_kv_cap = needed;
         }
-
-        let kv_base = self.ctx_kv_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-        let hook_mid_ptr = kv_base.add(hook_mid_off) as *mut c_void;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
-        let backend = &self.backend;
-        let hook_rt_ref = self.hook_rt.as_ref();
-        let eff_lanes = b_lanes.max(1).min(rows.max(1));
-        let tok_per_lane = rows / eff_lanes;
-
-        let project_st = |st_spec: &SpatialTransformerSpec| -> Result<()> {
-            for blk in &st_spec.blocks {
-                let (k_off, v_off) = offsets[blk.ctx_kv_slot];
-                let k_dst = kv_base.add(k_off) as *mut c_void;
-                let v_dst = kv_base.add(v_off) as *mut c_void;
-                exec_dense_mat_bf16(
-                    backend,
-                    &blk.attn2_k,
-                    w_base,
-                    context_bf16_dev,
-                    k_dst,
-                    std::ptr::null(),
-                    0.0,
-                    rows,
-                )?;
-                if let Some(rt) = hook_rt_ref {
-                    rt.exec_site_idx_bf16(
-                        blk.hook_attn2_k,
-                        context_bf16_dev,
-                        k_dst,
-                        hook_mid_ptr,
-                        eff_lanes,
-                        tok_per_lane,
-                        std::ptr::null(),
-                        false,
-                    )?;
-                }
-                exec_dense_mat_bf16(
-                    backend,
-                    &blk.attn2_v,
-                    w_base,
-                    context_bf16_dev,
-                    v_dst,
-                    std::ptr::null(),
-                    0.0,
-                    rows,
-                )?;
-                if let Some(rt) = hook_rt_ref {
-                    rt.exec_site_idx_bf16(
-                        blk.hook_attn2_v,
-                        context_bf16_dev,
-                        v_dst,
-                        hook_mid_ptr,
-                        eff_lanes,
-                        tok_per_lane,
-                        std::ptr::null(),
-                        false,
-                    )?;
-                }
-            }
-            Ok(())
-        };
-
-        for ib in &self.input_blocks {
-            if let InputBlockKind::Stage {
-                transformer: Some(tr),
-                ..
-            } = &ib.kind
-            {
-                project_st(tr)?;
-            }
-        }
-        if let Some(tr) = &self.middle_block.transformer {
-            project_st(tr)?;
-        }
-        for ob in &self.output_blocks {
-            if let Some(tr) = &ob.transformer {
-                project_st(tr)?;
-            }
-        }
-
         self.ctx_kv_offsets = offsets;
-        self.cached_ctx_fingerprint = ctx_fingerprint;
-        self.cached_b_ctx = b_ctx;
-        self.cached_l_ctx = l_ctx;
+        // What the buffer holds is for no context until every section is projected.
+        self.cached_ctx_fingerprint = 0;
+        let eff_lanes = b_lanes.max(1).min(rows.max(1));
+        Ok(Some(KvProjection {
+            context: context_bf16_dev,
+            rows,
+            eff_lanes,
+            tok_per_lane: rows / eff_lanes,
+            hook_mid_off,
+            b_ctx,
+            l_ctx,
+            ctx_fingerprint,
+        }))
+    }
+
+    /// Records that every section's `K_ctx, V_ctx` are projected for `p`.
+    fn finish_context_kv(&mut self, p: &KvProjection) {
+        self.cached_ctx_fingerprint = p.ctx_fingerprint;
+        self.cached_b_ctx = p.b_ctx;
+        self.cached_l_ctx = p.l_ctx;
+    }
+
+    /// Every transformer, in the order a pass runs them.
+    fn transformers(&self) -> impl Iterator<Item = &SpatialTransformerSpec> {
+        self.input_blocks
+            .iter()
+            .filter_map(|ib| match &ib.kind {
+                InputBlockKind::Stage { transformer, .. } => transformer.as_ref(),
+                _ => None,
+            })
+            .chain(self.middle_block.transformer.as_ref())
+            .chain(self.output_blocks.iter().filter_map(|ob| ob.transformer.as_ref()))
+    }
+
+    /// Projects the `K_ctx, V_ctx` of transformer block `blk`, whose layer specs are
+    /// relative to `w_base`.
+    unsafe fn project_block_kv(
+        &self,
+        blk: &BasicTransformerBlockSpec,
+        w_base: *const u8,
+        p: &KvProjection,
+    ) -> Result<()> {
+        let backend = &self.backend;
+        let kv_base = self.ctx_kv_vmm.as_ref().unwrap().as_ptr() as *mut u8;
+        let hook_mid_ptr = kv_base.add(p.hook_mid_off) as *mut c_void;
+        let (k_off, v_off) = self.ctx_kv_offsets[blk.ctx_kv_slot];
+        for (mat, hook, off) in [
+            (&blk.attn2_k, blk.hook_attn2_k, k_off),
+            (&blk.attn2_v, blk.hook_attn2_v, v_off),
+        ] {
+            let dst = kv_base.add(off) as *mut c_void;
+            exec_dense_mat_bf16(
+                backend,
+                mat,
+                w_base,
+                p.context,
+                dst,
+                std::ptr::null(),
+                0.0,
+                p.rows,
+            )?;
+            if let Some(rt) = self.hook_rt.as_ref() {
+                rt.exec_site_idx_bf16(
+                    hook,
+                    p.context,
+                    dst,
+                    hook_mid_ptr,
+                    p.eff_lanes,
+                    p.tok_per_lane,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -2368,11 +2484,14 @@ impl ConvUNetEngine {
         Ok(())
     }
 
+    /// `weights(0)` is the address the specs of `norm` and `proj_in` are relative to,
+    /// `weights(1 + i)` that of block `i` and `weights(1 + blocks.len())` that of `proj_out`.
+    /// Each is asked for as the pass reaches it, and `project` runs on each block first.
     #[allow(clippy::too_many_arguments)]
     unsafe fn exec_spatial_transformer(
         backend: &CudaBackend,
         st_spec: &SpatialTransformerSpec,
-        w_base: *const u8,
+        weights: &mut dyn FnMut(usize) -> Result<*const u8>,
         kv_base: *const u8,
         kv_offsets: &[(usize, usize)],
         ctx_in_bf16: *const c_void,
@@ -2392,6 +2511,7 @@ impl ConvUNetEngine {
         hook_rt: Option<&AdapterHookRuntime>,
         hook_mid: *mut c_void,
         attn_hooks: &[*mut (dyn UnetAttentionHook + 'static)],
+        project: Option<&dyn Fn(&BasicTransformerBlockSpec, *const u8) -> Result<()>>,
     ) -> Result<()> {
         let s = h * w;
         let rows = n * s;
@@ -2399,6 +2519,7 @@ impl ConvUNetEngine {
         let tok_per_lane = rows / bl;
         let stream = backend.compute_stream();
 
+        let w_base = weights(0)?;
         exec_groupnorm_nhwc_bf16(backend, &st_spec.norm, w_base, x_in, seq_tmp, n, s, false);
         exec_conv2d_nhwc_bf16_hooked(
             backend,
@@ -2421,7 +2542,11 @@ impl ConvUNetEngine {
             hook_rt.map(|rt| (rt, st_spec.hook_proj_in, hook_mid, bl)),
         )?;
 
-        for blk in &st_spec.blocks {
+        for (bi, blk) in st_spec.blocks.iter().enumerate() {
+            let w_base = weights(1 + bi)?;
+            if let Some(project) = project {
+                project(blk, w_base)?;
+            }
             let dim = blk.dim;
             // 1. Self-Attention (`attn1`) with fused `[3 * dim, dim]` QKV GEMM
             exec_layernorm_bf16(backend, &blk.norm1, w_base, seq_cur, seq_tmp, rows);
@@ -2764,7 +2889,13 @@ impl ConvUNetEngine {
                     false,
                 )?;
             }
-            dk_geglu_bf16(qkv_or_ff_buf, geglu_buf, rows as i64, blk.ff_dim as i32, stream);
+            dk_geglu_bf16(
+                qkv_or_ff_buf,
+                geglu_buf,
+                rows as i64,
+                blk.ff_dim as i32,
+                stream,
+            );
             exec_dense_mat_bf16(
                 backend,
                 &blk.ff_out,
@@ -2789,6 +2920,7 @@ impl ConvUNetEngine {
             }
         }
 
+        let w_base = weights(1 + st_spec.blocks.len())?;
         exec_conv2d_nhwc_bf16_hooked(
             backend,
             &st_spec.proj_out,
@@ -2922,7 +3054,11 @@ impl ConvUNetEngine {
                     dk_scale_bf16(bsfc_k, scale_mult, (rows * c) as i64, stream);
                     (bsfc_k as *const c_void, (f * c) as i64, c as i64)
                 } else {
-                    (qkv_u8.add(c * 2) as *const c_void, qkv_b_stride, qkv_s_stride)
+                    (
+                        qkv_u8.add(c * 2) as *const c_void,
+                        qkv_b_stride,
+                        qkv_s_stride,
+                    )
                 };
                 if !dk_fa2_fwd(
                     qkv_u8 as *const c_void,
@@ -2990,14 +3126,7 @@ impl ConvUNetEngine {
             )?;
             dk_geglu_bf16(bsfc_v_or_ff, geglu_buf, rows as i64, ff_dim as i32, stream);
             exec_dense_mat_bf16(
-                backend,
-                &tb.ff_out,
-                ad_w_base,
-                geglu_buf,
-                cur_bfsc,
-                cur_bfsc,
-                1.0,
-                rows,
+                backend, &tb.ff_out, ad_w_base, geglu_buf, cur_bfsc, cur_bfsc, 1.0, rows,
             )?;
         }
 
@@ -3052,6 +3181,7 @@ impl ConvUNetEngine {
     #[allow(clippy::too_many_arguments)]
     unsafe fn run_core_nhwc_body(
         &self,
+        weights: &mut PassWeights<'_>,
         s_base: *mut u8,
         off_in_nhwc: usize,
         off_out_nhwc: usize,
@@ -3073,7 +3203,16 @@ impl ConvUNetEngine {
     ) -> Result<()> {
         let backend = &self.backend;
         let stream = backend.compute_stream();
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let num_in = self.input_blocks.len();
+        // The address the layer specs of the unit being run are relative to.
+        let mut w_base = weights.unit(0)?;
+        let kv_projection = weights.project;
+        let project_block = |blk: &BasicTransformerBlockSpec, w_base: *const u8| match kv_projection {
+            Some(p) => self.project_block_kv(blk, w_base, p),
+            None => Ok(()),
+        };
+        let project: Option<&dyn Fn(&BasicTransformerBlockSpec, *const u8) -> Result<()>> =
+            kv_projection.map(|_| &project_block as _);
         let kv_base = self
             .ctx_kv_vmm
             .as_ref()
@@ -3146,9 +3285,20 @@ impl ConvUNetEngine {
             )?;
         }
 
-        if let (Some(y_off), Some(l0), Some(l2)) = (off_y_adm_bf16, &self.label_emb_0, &self.label_emb_2) {
+        if let (Some(y_off), Some(l0), Some(l2)) =
+            (off_y_adm_bf16, &self.label_emb_0, &self.label_emb_2)
+        {
             let y_ptr = s_base.add(y_off) as *const c_void;
-            exec_dense_mat_bf16(backend, l0, w_base, y_ptr, emb_a, std::ptr::null(), 0.0, n_t)?;
+            exec_dense_mat_bf16(
+                backend,
+                l0,
+                w_base,
+                y_ptr,
+                emb_a,
+                std::ptr::null(),
+                0.0,
+                n_t,
+            )?;
             if let (Some(rt), Some(hid0)) = (hook_rt_ref, self.stem_hook_ids.label_0) {
                 rt.exec_site_idx_bf16(
                     hid0,
@@ -3181,8 +3331,10 @@ impl ConvUNetEngine {
         let silu_emb = emb_a as *const c_void;
 
         let ad_ref = self.animatediff.as_ref();
-        let ad_w_base = ad_ref
-            .map(|a| a.weights_vmm.as_ptr() as *const u8)
+        let ad_weights = ad_ref.map(|a| a.weights_vmm.pin()).transpose()?;
+        let ad_w_base = ad_weights
+            .as_ref()
+            .map(|a| a.as_ptr() as *const u8)
             .unwrap_or(std::ptr::null());
         let ad_effect = ad_ref.map(|a| a.config.effect_multival).unwrap_or(0.0);
         let ad_scale = ad_ref.map(|a| a.config.scale_multival).unwrap_or(1.0);
@@ -3195,6 +3347,7 @@ impl ConvUNetEngine {
         let mut cur_h = h_in;
         let mut cur_w = w_in;
         for (id, ib) in self.input_blocks.iter().enumerate() {
+            w_base = weights.unit(self.section_unit[id])?;
             let hs_dst = s_base.add(hs_offsets[id]) as *mut c_void;
             match &ib.kind {
                 InputBlockKind::ConvStem(stem, h_stem) => {
@@ -3297,7 +3450,7 @@ impl ConvUNetEngine {
                         Self::exec_spatial_transformer(
                             backend,
                             tr,
-                            w_base,
+                            &mut |part| weights.unit(tr.first_unit + part),
                             kv_base,
                             &self.ctx_kv_offsets,
                             ctx_in_ptr,
@@ -3317,6 +3470,7 @@ impl ConvUNetEngine {
                             hook_rt_ref,
                             hook_mid,
                             &self.attn_hooks,
+                            project,
                         )?;
                         stage_cur = tr_dst;
                     }
@@ -3374,7 +3528,11 @@ impl ConvUNetEngine {
                 for op in ops {
                     (&*op.table_ptr).accumulate_into_bf16(
                         op.src_bf16_addr as *const c_void,
-                        if op.src_b == n { f_eff * s_elems } else { s_elems },
+                        if op.src_b == n {
+                            f_eff * s_elems
+                        } else {
+                            s_elems
+                        },
                         hs_dst,
                         f_eff * s_elems,
                         0,
@@ -3393,6 +3551,7 @@ impl ConvUNetEngine {
         }
 
         // 3. `middle_block`: `ResBlock1 -> (optional SpatialTransformer) -> (optional AnimateDiff mid) -> ResBlock2`
+        w_base = weights.unit(self.section_unit[num_in])?;
         Self::exec_unet_resblock(
             backend,
             &self.middle_block.resblock1,
@@ -3418,7 +3577,7 @@ impl ConvUNetEngine {
             Self::exec_spatial_transformer(
                 backend,
                 tr,
-                w_base,
+                &mut |part| weights.unit(tr.first_unit + part),
                 kv_base,
                 &self.ctx_kv_offsets,
                 ctx_in_ptr,
@@ -3438,7 +3597,9 @@ impl ConvUNetEngine {
                 hook_rt_ref,
                 hook_mid,
                 &self.attn_hooks,
+                project,
             )?;
+            w_base = weights.unit(tr.first_unit + tr.blocks.len() + 1)?;
             std::mem::swap(&mut mid_cur, &mut mid_alt);
         }
         if let (Some(ad), Some(si)) = (ad_ref, self.middle_block.ad_slot) {
@@ -3527,7 +3688,11 @@ impl ConvUNetEngine {
             let s_elems = cur_h * cur_w * cur_c;
             (&*op.table_ptr).accumulate_into_bf16(
                 op.src_bf16_addr as *const c_void,
-                if op.src_b == n { f_eff * s_elems } else { s_elems },
+                if op.src_b == n {
+                    f_eff * s_elems
+                } else {
+                    s_elems
+                },
                 mid_cur,
                 f_eff * s_elems,
                 0,
@@ -3542,7 +3707,8 @@ impl ConvUNetEngine {
             );
         }
 
-        for ob in &self.output_blocks {
+        for (ob_idx, ob) in self.output_blocks.iter().enumerate() {
+            w_base = weights.unit(self.section_unit[num_in + 1 + ob_idx])?;
             let skip_mut_ptr = s_base.add(hs_offsets[ob.skip_idx]) as *mut c_void;
             if let Some(Some((ctrl_out_addr, ctrl_out_scale))) =
                 self.control_output_slots.get(ob.skip_idx)
@@ -3561,7 +3727,11 @@ impl ConvUNetEngine {
                 for op in ops {
                     (&*op.table_ptr).accumulate_into_bf16(
                         op.src_bf16_addr as *const c_void,
-                        if op.src_b == n { f_eff * s_elems } else { s_elems },
+                        if op.src_b == n {
+                            f_eff * s_elems
+                        } else {
+                            s_elems
+                        },
                         skip_mut_ptr,
                         f_eff * s_elems,
                         0,
@@ -3612,7 +3782,7 @@ impl ConvUNetEngine {
                 Self::exec_spatial_transformer(
                     backend,
                     tr,
-                    w_base,
+                    &mut |part| weights.unit(tr.first_unit + part),
                     kv_base,
                     &self.ctx_kv_offsets,
                     ctx_in_ptr,
@@ -3632,7 +3802,9 @@ impl ConvUNetEngine {
                     hook_rt_ref,
                     hook_mid,
                     &self.attn_hooks,
+                    project,
                 )?;
+                w_base = weights.unit(tr.first_unit + tr.blocks.len() + 1)?;
                 std::mem::swap(&mut mid_cur, &mut mid_alt);
             }
             for &hk_ptr in &self.attn_hooks {
@@ -3718,6 +3890,7 @@ impl ConvUNetEngine {
         }
 
         // 5. Final `out.0` (`GroupNorm`) + `SiLU` + `out.2` (`3x3` Conv2d) -> `out_nhwc`
+        w_base = weights.unit(self.section_unit[num_in + 1 + self.output_blocks.len()])?;
         exec_groupnorm_nhwc_bf16(
             backend,
             &self.out_norm,
@@ -3772,7 +3945,8 @@ impl ConvUNetEngine {
     ) -> Result<()> {
         let b_lanes = (n / video_frames.max(1)).max(1);
         self.last_ctx_bf16_addr = context_bf16_dev as usize;
-        self.ensure_hoisted_context_kv(context_bf16_dev, b_ctx, l_ctx, b_lanes, ctx_fingerprint)?;
+        let kv_due =
+            self.prepare_context_kv(context_bf16_dev, b_ctx, l_ctx, b_lanes, ctx_fingerprint)?;
 
         let align = |x: usize| (x + 255) & !255;
         let hw0 = h_in * w_in;
@@ -3806,11 +3980,26 @@ impl ConvUNetEngine {
         let mut max_ff_proj_bytes = 0usize;
         let mut max_geglu_bytes = 0usize;
 
-        let tr_bounds = |hw: usize, tr_opt: &Option<SpatialTransformerSpec>, c_stage: usize| -> (usize, usize, usize, usize) {
+        let tr_bounds = |hw: usize,
+                         tr_opt: &Option<SpatialTransformerSpec>,
+                         c_stage: usize|
+         -> (usize, usize, usize, usize) {
             let mut fb = 0usize;
-            let cb = if video_frames > 1 { align(n * hw * c_stage * 2) } else { 0 };
-            let mut fpb = if video_frames > 1 { align(n * hw * (c_stage * 8) * 2) } else { 0 };
-            let mut gb = if video_frames > 1 { align(n * hw * (c_stage * 4) * 2) } else { 0 };
+            let cb = if video_frames > 1 {
+                align(n * hw * c_stage * 2)
+            } else {
+                0
+            };
+            let mut fpb = if video_frames > 1 {
+                align(n * hw * (c_stage * 8) * 2)
+            } else {
+                0
+            };
+            let mut gb = if video_frames > 1 {
+                align(n * hw * (c_stage * 4) * 2)
+            } else {
+                0
+            };
             if let Some(tr) = tr_opt {
                 fb = fb.max(align(n * hw * tr.inner_dim.max(tr.c_in) * 2));
                 for blk in &tr.blocks {
@@ -3871,7 +4060,11 @@ impl ConvUNetEngine {
         // Middle block bounds at `(sim_h, sim_w)`
         {
             let hw = sim_h * sim_w;
-            let c1 = self.middle_block.resblock1.c_in.max(self.middle_block.resblock1.c_out);
+            let c1 = self
+                .middle_block
+                .resblock1
+                .c_in
+                .max(self.middle_block.resblock1.c_out);
             let c2 = self
                 .middle_block
                 .resblock2
@@ -3923,7 +4116,9 @@ impl ConvUNetEngine {
             .map(|a| (a.config.scale_multival - 1.0).abs() > 1e-6)
             .unwrap_or(false);
         max_im2col_bytes = max_im2col_bytes
-            .max(align(n * hw0 * 9 * self.out_conv.c_in.max(self.out_conv.c_out) * 2))
+            .max(align(
+                n * hw0 * 9 * self.out_conv.c_in.max(self.out_conv.c_out) * 2,
+            ))
             .min(align(IM2COL_TILE_CAP_BYTES + 4096))
             .max(if video_frames > 1 && ad_scale_nonunit {
                 max_concat_bytes
@@ -4044,8 +4239,9 @@ impl ConvUNetEngine {
             || self.modulated_output_ops.iter().any(|v| !v.is_empty())
             || !self.attn_hooks.is_empty();
 
-        if has_control {
-            self.run_core_nhwc_body(
+        let body = |this: &Self, weights: &mut PassWeights<'_>| {
+            this.run_core_nhwc_body(
+                weights,
                 s_base,
                 off_in_nhwc,
                 off_out_nhwc,
@@ -4064,60 +4260,57 @@ impl ConvUNetEngine {
                 b_ctx,
                 l_ctx,
                 video_frames,
-            )?;
-        } else if let Some(graph) = self.graphs.get(&gkey) {
-            self.backend.launch_graph(graph)?;
-        } else {
-            // 1st pass: warm cuBLASLt & kernels eagerly, then capture Whole-UNet `CudaGraph`.
-            self.run_core_nhwc_body(
-                s_base,
-                off_in_nhwc,
-                off_out_nhwc,
-                off_t_sin_bf16,
-                off_y_adm_bf16,
-                &hs_offsets,
-                off_work,
-                off_im2col,
-                off_emb_a,
-                off_emb_b,
-                off_hook_mid,
-                n,
-                n_t,
-                h_in,
-                w_in,
-                b_ctx,
-                l_ctx,
-                video_frames,
-            )?;
-            self.backend.sync_compute()?;
-            if self.backend.begin_graph_capture().is_ok() {
-                let body_res = self.run_core_nhwc_body(
-                    s_base,
-                    off_in_nhwc,
-                    off_out_nhwc,
-                    off_t_sin_bf16,
-                    off_y_adm_bf16,
-                    &hs_offsets,
-                    off_work,
-                    off_im2col,
-                    off_emb_a,
-                    off_emb_b,
-                    off_hook_mid,
-                    n,
-                    n_t,
-                    h_in,
-                    w_in,
-                    b_ctx,
-                    l_ctx,
-                    video_frames,
-                );
-                let cap_res = self.backend.end_graph_capture();
-                if body_res.is_ok() {
-                    if let Ok(g) = cap_res {
-                        self.graphs.insert(gkey, g);
+            )
+        };
+        // Asked after this pass's allocations, which the weights make room for by starting
+        // to stream. While `resident` lives they stay where they are.
+        if let Some(resident) = self.streamer.all_resident_ptrs() {
+            let mut weights = PassWeights {
+                unit_starts: &self.unit_starts,
+                source: UnitSource::Resident(&resident),
+                current: None,
+                project: None,
+            };
+            if let Some(p) = &kv_due {
+                for tr in self.transformers() {
+                    for (bi, blk) in tr.blocks.iter().enumerate() {
+                        let w_base = weights.unit(tr.first_unit + 1 + bi)?;
+                        self.project_block_kv(blk, w_base, p)?;
                     }
                 }
             }
+            if has_control {
+                body(self, &mut weights)?;
+            } else if let Some(graph) = self.graphs.get(&gkey) {
+                self.backend.launch_graph(graph)?;
+            } else {
+                // 1st pass: warm cuBLASLt & kernels eagerly, then capture Whole-UNet `CudaGraph`.
+                body(self, &mut weights)?;
+                self.backend.sync_compute()?;
+                if self.backend.begin_graph_capture().is_ok() {
+                    let body_res = body(self, &mut weights);
+                    let cap_res = self.backend.end_graph_capture();
+                    if body_res.is_ok() {
+                        if let Ok(g) = cap_res {
+                            self.graphs.insert(gkey, g);
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut weights = PassWeights {
+                unit_starts: &self.unit_starts,
+                source: UnitSource::Streamed(self.streamer.begin_pass()?),
+                current: None,
+                project: kv_due.as_ref(),
+            };
+            body(self, &mut weights)?;
+            if let UnitSource::Streamed(pass) = weights.source {
+                pass.finish()?;
+            }
+        }
+        if let Some(p) = &kv_due {
+            self.finish_context_kv(p);
         }
 
         let out_code = match out_dtype {
@@ -4157,9 +4350,10 @@ impl ConvUNetEngine {
         h_in: usize,
         w_in: usize,
     ) -> Result<()> {
-        if self.parked {
-            self.resume_on_gpu(512 << 20)?;
-        }
+        let _ad_weights = match self.animatediff.as_ref() {
+            Some(ad) => Some(ad.weights_vmm.pin()?),
+            None => None,
+        };
         let t0 = timesteps_host.first().copied().unwrap_or(0.0);
         let (video_frames, ad_temporal_layer, ad_step) = match &mut self.animatediff {
             Some(ad) => {
@@ -4285,7 +4479,8 @@ impl ConvUNetEngine {
                         self.backend.sync_compute()?;
                     }
                     self.window_ws = None;
-                    self.window_ws = Some(GpuWindowMergeWorkspace::alloc(&self.backend, out_shape)?);
+                    self.window_ws =
+                        Some(GpuWindowMergeWorkspace::alloc(&self.backend, out_shape)?);
                 }
                 self.window_ws.as_ref().unwrap().reset_accumulators()?;
                 let stream = self.backend.compute_stream();
@@ -4385,10 +4580,12 @@ impl ConvUNetEngine {
                         sub_f,
                     )?;
 
-                    self.window_ws
-                        .as_mut()
-                        .unwrap()
-                        .scatter_add_joint_window(jw, sub_out_ptr, 0, DType::BF16)?;
+                    self.window_ws.as_mut().unwrap().scatter_add_joint_window(
+                        jw,
+                        sub_out_ptr,
+                        0,
+                        DType::BF16,
+                    )?;
                 }
 
                 self.window_ws
@@ -4511,7 +4708,7 @@ impl ConvUNetEngine {
             .unwrap_or(0);
         ExactFootprint::new(
             "conv_unet_engine",
-            self.weights_vmm.len_bytes() + ad_bytes,
+            self.unit_starts.last().copied().unwrap_or(0) + ad_bytes,
             scratch_estimate_bytes,
             Vec::new(),
         )
@@ -4524,13 +4721,10 @@ impl ParkableStage for ConvUNetEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.streamer.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         self.graphs.clear();
         if let Some(v) = self.scratch_vmm.take() {
@@ -4549,24 +4743,25 @@ impl ParkableStage for ConvUNetEngine {
         if let Some(w) = self.window_ws.take() {
             freed += w.mapped_vmm_bytes();
         }
-        freed += park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
+        freed += self.streamer.park_to_pinned_host()?;
         if let Some(ref mut ad) = self.animatediff {
-            freed += park_vmm_with_mirror(&self.backend, &mut ad.weights_vmm, &mut ad.weights_mirror)?;
+            freed +=
+                ad.weights_vmm.park()?;
         }
-        self.parked = true;
         Ok(freed)
     }
 
-    fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mut mapped = 0usize;
-        mapped += resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
+    fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
+        let mut mapped = if self.streamer.is_parked() {
+            self.streamer
+                .resume_from_pinned_host(headroom_bytes.max(UNET_ACTIVATION_HEADROOM))?
+        } else {
+            self.streamer.mapped_vmm_bytes()
+        };
         if let Some(ref mut ad) = self.animatediff {
-            mapped += resume_vmm_from_mirror(&self.backend, &mut ad.weights_vmm, &ad.weights_mirror)?;
+            mapped +=
+                ad.weights_vmm.resume()?;
         }
-        self.parked = false;
         Ok(mapped)
     }
 }
@@ -4589,7 +4784,10 @@ impl UnetControlResidualSlots {
     pub fn to_engine_slots(
         &self,
         strength: f32,
-    ) -> (Option<(*const c_void, f32)>, Vec<Option<(*const c_void, f32)>>) {
+    ) -> (
+        Option<(*const c_void, f32)>,
+        Vec<Option<(*const c_void, f32)>>,
+    ) {
         let mid = Some((self.middle_bf16_ptr, strength));
         let outs = self
             .output_bf16_ptrs
@@ -4729,12 +4927,9 @@ fn try_pack_union_control_spec(
         LAYERNORM_EPS,
         builder,
     )?;
-    let tr_mlp_fc =
-        pack_dense_mat(st, &format!("{pfx}transformer_layes.0.mlp.c_fc"), builder)?;
-    let tr_mlp_proj =
-        pack_dense_mat(st, &format!("{pfx}transformer_layes.0.mlp.c_proj"), builder)?;
-    let spatial_ch_projs =
-        pack_dense_mat(st, &format!("{pfx}spatial_ch_projs"), builder)?;
+    let tr_mlp_fc = pack_dense_mat(st, &format!("{pfx}transformer_layes.0.mlp.c_fc"), builder)?;
+    let tr_mlp_proj = pack_dense_mat(st, &format!("{pfx}transformer_layes.0.mlp.c_proj"), builder)?;
+    let spatial_ch_projs = pack_dense_mat(st, &format!("{pfx}spatial_ch_projs"), builder)?;
     Ok(Some(UnionControlNetSpec {
         num_control_type,
         add_in_dim,
@@ -4834,9 +5029,7 @@ fn pack_diffusers_resblock(
 
 pub struct UnetControlNetEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
     in_channels: usize,
     hint_channels: usize,
     model_channels: usize,
@@ -4870,9 +5063,8 @@ pub struct UnetControlNetEngine {
 
 impl UnetControlNetEngine {
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
-        let st = SafetensorsFile::open(ckpt_path.as_ref()).with_context(|| {
-            format!("Failed to open UNet ControlNet {:?}", ckpt_path.as_ref())
-        })?;
+        let st = SafetensorsFile::open(ckpt_path.as_ref())
+            .with_context(|| format!("Failed to open UNet ControlNet {:?}", ckpt_path.as_ref()))?;
         Self::from_archive(backend, &st)
     }
 
@@ -5068,7 +5260,11 @@ impl UnetControlNetEngine {
                 let hk = format!("{pfx}input_hint_block.{hi}");
                 if st.contains(&format!("{hk}.weight")) {
                     let apply_silu = pos + 1 < hint_indices.len();
-                    hc.push((pack_conv2d_nhwc_bf16(st, &hk, &mut builder)?, hs, apply_silu));
+                    hc.push((
+                        pack_conv2d_nhwc_bf16(st, &hk, &mut builder)?,
+                        hs,
+                        apply_silu,
+                    ));
                 }
             }
             if hc.is_empty() {
@@ -5210,11 +5406,8 @@ impl UnetControlNetEngine {
                 ad_slot: None,
                 resblock2: mid_rb2,
             };
-            let mid_out = pack_conv2d_nhwc_bf16(
-                st,
-                &format!("{pfx}middle_block_out.0"),
-                &mut builder,
-            )?;
+            let mid_out =
+                pack_conv2d_nhwc_bf16(st, &format!("{pfx}middle_block_out.0"), &mut builder)?;
             let uspec = try_pack_union_control_spec(st, pfx, &mut builder)?;
             (t0, t2, adm_c, l0, l2, hc, ibs, zcs, mid, mid_out, uspec)
         };
@@ -5228,14 +5421,17 @@ impl UnetControlNetEngine {
         let time_embed_dim = time_embed_0.out_features;
 
         let blob_vec = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len().max(4096))?;
         let chunk_cap = blob_vec.len().min(64 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
         let stream = backend.compute_stream();
         let mut off = 0usize;
         while off < blob_vec.len() {
             let take = (blob_vec.len() - off).min(chunk_cap);
-            par_copy_bytes(&mut pinned.as_mut_slice()[..take], &blob_vec[off..off + take]);
+            par_copy_bytes(
+                &mut pinned.as_mut_slice()[..take],
+                &blob_vec[off..off + take],
+            );
             weights_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
             backend.sync_compute()?;
             off += take;
@@ -5244,8 +5440,6 @@ impl UnetControlNetEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             in_channels,
             hint_channels,
             model_channels,
@@ -5318,7 +5512,11 @@ impl UnetControlNetEngine {
 
     pub fn mapped_vmm_bytes(&self) -> usize {
         self.weights_vmm.mapped_bytes()
-            + self.ctx_kv_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self
+                .ctx_kv_vmm
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
             + self
                 .residuals_vmm
                 .as_ref()
@@ -5338,6 +5536,8 @@ impl UnetControlNetEngine {
         l_ctx: usize,
         ctx_fingerprint: u64,
     ) -> Result<()> {
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if self.cached_ctx_fingerprint == ctx_fingerprint
             && ctx_fingerprint != 0
             && self.cached_b_ctx == b_ctx
@@ -5367,7 +5567,7 @@ impl UnetControlNetEngine {
             self.ctx_kv_cap = needed;
         }
         let kv_base = self.ctx_kv_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let backend = &self.backend;
         let project_st = |st_spec: &SpatialTransformerSpec| -> Result<()> {
             for blk in &st_spec.blocks {
@@ -5436,9 +5636,8 @@ impl UnetControlNetEngine {
         h_in: usize,
         w_in: usize,
     ) -> Result<UnetControlResidualSlots> {
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if h_hint != h_in * 8 || w_hint != w_in * 8 {
             bail!(
                 "UnetControlNetEngine: expected 8x spatial hint {}x{}, got {}x{}",
@@ -5463,9 +5662,8 @@ impl UnetControlNetEngine {
         let mut sim_h = h_in;
         let mut sim_w = w_in;
         let mut max_feat_bytes = align(n * h_hint * w_hint * 32 * 2);
-        let mut max_im2col_bytes = align(
-            (n_hint * h_hint * w_hint * 9 * 16 * 2).min(IM2COL_TILE_CAP_BYTES + 4096),
-        );
+        let mut max_im2col_bytes =
+            align((n_hint * h_hint * w_hint * 9 * 16 * 2).min(IM2COL_TILE_CAP_BYTES + 4096));
         let mut max_ff_proj_bytes = 4096usize;
         let mut max_geglu_bytes = 4096usize;
 
@@ -5583,7 +5781,7 @@ impl UnetControlNetEngine {
 
         let s_base = self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8;
         let r_base = self.residuals_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let kv_base = self
             .ctx_kv_vmm
             .as_ref()
@@ -5680,7 +5878,12 @@ impl UnetControlNetEngine {
                 1,
             )?;
             if *apply_silu {
-                dk_silu_bf16(dst, dst, (n_hint * next_h * next_w * hc.c_out) as i64, stream);
+                dk_silu_bf16(
+                    dst,
+                    dst,
+                    (n_hint * next_h * next_w * hc.c_out) as i64,
+                    stream,
+                );
             }
             h_cur = next_h;
             w_cur = next_w;
@@ -5805,7 +6008,16 @@ impl UnetControlNetEngine {
                 ch as i32,
                 stream,
             );
-            exec_dense_mat_bf16(backend, &uspec.tr_out_proj, w_base, u_tmp1, u_feat, u_feat, 1.0, n)?;
+            exec_dense_mat_bf16(
+                backend,
+                &uspec.tr_out_proj,
+                w_base,
+                u_tmp1,
+                u_feat,
+                u_feat,
+                1.0,
+                n,
+            )?;
             // 2) `x = x + c_proj(QuickGELU(c_fc(ln_2(x))))` where `QuickGELU(z) == SiLU(1.702 * z) / 1.702`.
             exec_layernorm_bf16(backend, &uspec.tr_ln2, w_base, u_feat, u_tmp1, n);
             exec_dense_mat_bf16(
@@ -5822,7 +6034,16 @@ impl UnetControlNetEngine {
             dk_scale_bf16(u_tmp2, 1.702, mlp_elems, stream);
             dk_silu_bf16(u_tmp2, u_tmp2, mlp_elems, stream);
             dk_scale_bf16(u_tmp2, 1.0f32 / 1.702f32, mlp_elems, stream);
-            exec_dense_mat_bf16(backend, &uspec.tr_mlp_proj, w_base, u_tmp2, u_feat, u_feat, 1.0, n)?;
+            exec_dense_mat_bf16(
+                backend,
+                &uspec.tr_mlp_proj,
+                w_base,
+                u_tmp2,
+                u_feat,
+                u_feat,
+                1.0,
+                n,
+            )?;
             // 3) `alpha = spatial_ch_projs(x) [n, 320]`, broadcast-add across `(h_in, w_in)` of `guided_hint`.
             exec_dense_mat_bf16(
                 backend,
@@ -5897,7 +6118,16 @@ impl UnetControlNetEngine {
                 n_t,
             )?;
             dk_silu_bf16(emb_a, emb_a, (n_t * self.time_embed_dim) as i64, stream);
-            exec_dense_mat_bf16(backend, &uspec.control_add_2, w_base, emb_a, emb_b, emb_b, 1.0, n_t)?;
+            exec_dense_mat_bf16(
+                backend,
+                &uspec.control_add_2,
+                w_base,
+                emb_a,
+                emb_b,
+                emb_b,
+                1.0,
+                n_t,
+            )?;
         }
         if let (Some(l0), Some(l2)) = (&self.label_emb_0, &self.label_emb_2) {
             if !y_adm_bf16_dev.is_null() {
@@ -5923,7 +6153,12 @@ impl UnetControlNetEngine {
         let mut feat_alt = work1;
         let mut cur_h = h_in;
         let mut cur_w = w_in;
-        for (id, (ib, zc)) in self.input_blocks.iter().zip(self.zero_convs.iter()).enumerate() {
+        for (id, (ib, zc)) in self
+            .input_blocks
+            .iter()
+            .zip(self.zero_convs.iter())
+            .enumerate()
+        {
             let src_ptr = if id == 0 {
                 s_base.add(off_in_nhwc) as *const c_void
             } else {
@@ -6020,7 +6255,7 @@ impl UnetControlNetEngine {
                         ConvUNetEngine::exec_spatial_transformer(
                             backend,
                             tr,
-                            w_base,
+                            &mut |_| Ok(w_base),
                             kv_base,
                             &self.ctx_kv_offsets,
                             std::ptr::null(),
@@ -6040,6 +6275,7 @@ impl UnetControlNetEngine {
                             None,
                             std::ptr::null_mut(),
                             &[],
+                            None,
                         )?;
                         std::mem::swap(&mut feat_cur, &mut feat_alt);
                     }
@@ -6093,7 +6329,7 @@ impl UnetControlNetEngine {
             ConvUNetEngine::exec_spatial_transformer(
                 backend,
                 tr,
-                w_base,
+                &mut |_| Ok(w_base),
                 kv_base,
                 &self.ctx_kv_offsets,
                 std::ptr::null(),
@@ -6113,6 +6349,7 @@ impl UnetControlNetEngine {
                 None,
                 std::ptr::null_mut(),
                 &[],
+                None,
             )?;
             std::mem::swap(&mut feat_cur, &mut feat_alt);
         }
@@ -6282,13 +6519,10 @@ impl ParkableStage for UnetControlNetEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
             freed += v.mapped_bytes();
@@ -6303,17 +6537,11 @@ impl ParkableStage for UnetControlNetEngine {
         }
         self.ctx_kv_cap = 0;
         self.cached_ctx_fingerprint = 0;
-        freed += park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped = resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }

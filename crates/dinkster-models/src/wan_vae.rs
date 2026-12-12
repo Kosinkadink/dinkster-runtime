@@ -20,9 +20,8 @@ use dinkster_kernels::{
     dk_wan_dup_up_3d_bf16, dk_wan_ncthw_to_nthwc_patchify_bf16, dk_wan_nthwc_unpatchify_to_ncthw,
     dk_wan_rms_norm_nthwc_bf16, dk_wan_time_upsample2x_interleave_bf16,
 };
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::{par_copy_bytes, BlobBuilder, BlobSink};
 use dinkster_safetensors::SafetensorsFile;
 use rayon::prelude::*;
@@ -49,7 +48,10 @@ fn pack_causal_conv3d_bf16(
     let w_key = format!("{prefix}.weight");
     let meta = st.meta(&w_key)?;
     if meta.shape.len() != 5 {
-        bail!("Expected 5D CausalConv3d weight at {w_key}, got {:?}", meta.shape);
+        bail!(
+            "Expected 5D CausalConv3d weight at {w_key}, got {:?}",
+            meta.shape
+        );
     }
     let c_out = meta.shape[0];
     let c_in = meta.shape[1];
@@ -139,7 +141,11 @@ fn pack_wan_vae_resblock(
     let conv2 = pack_causal_conv3d_bf16(st, &format!("{prefix}.residual.6"), builder)?;
     let sc_key = format!("{prefix}.shortcut.weight");
     let shortcut = if st.contains(&sc_key) {
-        Some(pack_causal_conv3d_bf16(st, &format!("{prefix}.shortcut"), builder)?)
+        Some(pack_causal_conv3d_bf16(
+            st,
+            &format!("{prefix}.shortcut"),
+            builder,
+        )?)
     } else {
         None
     };
@@ -248,14 +254,15 @@ fn pack_wan_vae_resample(
     let conv2d = pack_conv2d_nhwc_bf16(st, &format!("{prefix}.resample.1"), builder)?;
     let tc_key = format!("{prefix}.time_conv.weight");
     let time_conv = if st.contains(&tc_key) {
-        Some(pack_causal_conv3d_bf16(st, &format!("{prefix}.time_conv"), builder)?)
+        Some(pack_causal_conv3d_bf16(
+            st,
+            &format!("{prefix}.time_conv"),
+            builder,
+        )?)
     } else {
         None
     };
-    Ok(WanVaeResampleSpec {
-        conv2d,
-        time_conv,
-    })
+    Ok(WanVaeResampleSpec { conv2d, time_conv })
 }
 
 #[derive(Debug, Clone)]
@@ -332,7 +339,11 @@ struct GpuCausalCacheSlot {
 }
 
 impl GpuCausalCacheSlot {
-    fn alloc(backend: &Arc<CudaBackend>, max_two_frame_bytes: usize, with_deferred: bool) -> Result<Self> {
+    fn alloc(
+        backend: &Arc<CudaBackend>,
+        max_two_frame_bytes: usize,
+        with_deferred: bool,
+    ) -> Result<Self> {
         let cap = max_two_frame_bytes.max(4096);
         let b0 = VmmAllocation::alloc(backend, cap)?;
         let b1 = VmmAllocation::alloc(backend, cap)?;
@@ -361,7 +372,11 @@ impl GpuCausalCacheSlot {
     fn mapped_bytes(&self) -> usize {
         self.bufs[0].mapped_bytes()
             + self.bufs[1].mapped_bytes()
-            + self.deferred.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+            + self
+                .deferred
+                .as_ref()
+                .map(|v| v.mapped_bytes())
+                .unwrap_or(0)
     }
 
     fn cur_ptr(&self) -> *const c_void {
@@ -375,9 +390,7 @@ impl GpuCausalCacheSlot {
 
 pub struct WanVaeEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
 
     is_wan22: bool,
     z_dim: usize,
@@ -415,7 +428,9 @@ impl WanVaeEngine {
             bail!("Checkpoint does not match Wan 2.1 / 2.2 3D VAE (missing decoder.conv1.weight)")
         };
 
-        let is_wan22 = st.contains(&format!("{pfx}decoder.upsamples.0.upsamples.0.residual.2.weight"));
+        let is_wan22 = st.contains(&format!(
+            "{pfx}decoder.upsamples.0.upsamples.0.residual.2.weight"
+        ));
         let mut builder = BlobBuilder::with_capacity(256 << 20);
 
         let conv1 = pack_causal_conv3d_bf16(st, &format!("{pfx}conv1"), &mut builder)?;
@@ -426,8 +441,7 @@ impl WanVaeEngine {
         let dec_conv1 = pack_causal_conv3d_bf16(st, &format!("{pfx}decoder.conv1"), &mut builder)?;
         let dec_mid_res0 =
             pack_wan_vae_resblock(st, &format!("{pfx}decoder.middle.0"), &mut builder)?;
-        let dec_mid_attn =
-            pack_wan_vae_attn(st, &format!("{pfx}decoder.middle.1"), &mut builder)?;
+        let dec_mid_attn = pack_wan_vae_attn(st, &format!("{pfx}decoder.middle.1"), &mut builder)?;
         let dec_mid_res2 =
             pack_wan_vae_resblock(st, &format!("{pfx}decoder.middle.2"), &mut builder)?;
         let mut dec_max_ch = dec_conv1.c_out;
@@ -524,7 +538,9 @@ impl WanVaeEngine {
         };
         let image_channels = dec_head_conv.c_out / (patch_size * patch_size);
         let num_spatial_upsamples = match &dec_stages {
-            WanDecoderStages::Wan22(stages) => stages.iter().filter(|s| s.resample.is_some()).count(),
+            WanDecoderStages::Wan22(stages) => {
+                stages.iter().filter(|s| s.resample.is_some()).count()
+            }
             WanDecoderStages::Wan21(ops) => ops
                 .iter()
                 .filter(|op| matches!(op, Wan21OpSpec::Resample(_)))
@@ -656,7 +672,7 @@ impl WanVaeEngine {
         };
 
         let blob = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
         {
             let chunk_cap = blob.len().min(32 << 20).max(4096);
             let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -674,8 +690,6 @@ impl WanVaeEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             is_wan22,
             z_dim,
             image_channels,
@@ -721,8 +735,16 @@ impl WanVaeEngine {
                 .as_ref()
                 .map(|v| v.mapped_bytes())
                 .unwrap_or(0)
-            + self.dec_caches.iter().map(|c| c.mapped_bytes()).sum::<usize>()
-            + self.enc_caches.iter().map(|c| c.mapped_bytes()).sum::<usize>()
+            + self
+                .dec_caches
+                .iter()
+                .map(|c| c.mapped_bytes())
+                .sum::<usize>()
+            + self
+                .enc_caches
+                .iter()
+                .map(|c| c.mapped_bytes())
+                .sum::<usize>()
     }
 
     fn ensure_dec_caches(&mut self, max_two_frame_bytes: usize) -> Result<()> {
@@ -748,7 +770,12 @@ impl WanVaeEngine {
         Ok(())
     }
 
-    fn ensure_enc_caches(&mut self, count: usize, max_two_frame_bytes: usize, with_deferred: bool) -> Result<()> {
+    fn ensure_enc_caches(
+        &mut self,
+        count: usize,
+        max_two_frame_bytes: usize,
+        with_deferred: bool,
+    ) -> Result<()> {
         if self.enc_caches.len() != count || self.enc_cache_cap < max_two_frame_bytes {
             if !self.enc_caches.is_empty() {
                 self.backend.sync_compute()?;
@@ -982,12 +1009,12 @@ impl WanVaeEngine {
                 let next_act = 1 - slot.active;
                 let frame_bytes = h * w * spec.c_in * 2;
                 let take_x = t_x.min(2);
-                let x_tail = (x_ptr as *const u8).add((t_x - take_x) * frame_bytes) as *const c_void;
+                let x_tail =
+                    (x_ptr as *const u8).add((t_x - take_x) * frame_bytes) as *const c_void;
                 let next_len = if is_wan22 && take_x < 2 && prev_len > 0 {
                     // Prepend last frame of previous cache (`vae2_2.py:184-193`)
-                    let prev_last = (prev_ptr as *const u8)
-                        .add((prev_len - 1) * frame_bytes)
-                        as *const c_void;
+                    let prev_last =
+                        (prev_ptr as *const u8).add((prev_len - 1) * frame_bytes) as *const c_void;
                     dinkster_hal::d2d_copy_async(
                         slot.bufs[next_act].ptr_offset(0),
                         prev_last,
@@ -1125,37 +1152,13 @@ impl WanVaeEngine {
                 0,
             )?;
             Self::exec_cached_conv3d(
-                backend,
-                &rb.conv2,
-                w_base,
-                tmp_a,
-                t_x,
-                h,
-                w,
-                im2col_buf,
-                out_ptr,
-                tmp_b,
-                1.0,
-                caches,
-                cache_idx,
-                is_wan22,
+                backend, &rb.conv2, w_base, tmp_a, t_x, h, w, im2col_buf, out_ptr, tmp_b, 1.0,
+                caches, cache_idx, is_wan22,
             )?;
         } else {
             Self::exec_cached_conv3d(
-                backend,
-                &rb.conv2,
-                w_base,
-                tmp_a,
-                t_x,
-                h,
-                w,
-                im2col_buf,
-                out_ptr,
-                x_in,
-                1.0,
-                caches,
-                cache_idx,
-                is_wan22,
+                backend, &rb.conv2, w_base, tmp_a, t_x, h, w, im2col_buf, out_ptr, x_in, 1.0,
+                caches, cache_idx, is_wan22,
             )?;
         }
         Ok(())
@@ -1360,7 +1363,8 @@ impl WanVaeEngine {
                 // Prepare next 2-frame cache in `slot.bufs[1 - slot.active]`
                 let next_act = 1 - slot.active;
                 let take_x = t_in.min(2);
-                let x_tail = (x_in as *const u8).add((t_in - take_x) * frame_bytes) as *const c_void;
+                let x_tail =
+                    (x_in as *const u8).add((t_in - take_x) * frame_bytes) as *const c_void;
                 let next_len = if is_wan22 && take_x < 2 {
                     if prev_is_rep {
                         // `torch.cat([torch.zeros_like(cache_x), cache_x], dim=2)` (`vae2_2.py:80-88`)
@@ -1371,8 +1375,7 @@ impl WanVaeEngine {
                             stream,
                         )?;
                     } else if prev_len > 0 {
-                        let prev_last = (prev_ptr as *const u8)
-                            .add((prev_len - 1) * frame_bytes)
+                        let prev_last = (prev_ptr as *const u8).add((prev_len - 1) * frame_bytes)
                             as *const c_void;
                         dinkster_hal::d2d_copy_async(
                             slot.bufs[next_act].ptr_offset(0),
@@ -1402,7 +1405,11 @@ impl WanVaeEngine {
                 let (tc_cache_ptr, tc_cache_len, tc_pad_zeros) = if prev_is_rep {
                     (std::ptr::null(), 0, pad_tc)
                 } else {
-                    (prev_ptr, prev_len.min(pad_tc), pad_tc.saturating_sub(prev_len))
+                    (
+                        prev_ptr,
+                        prev_len.min(pad_tc),
+                        pad_tc.saturating_sub(prev_len),
+                    )
                 };
                 Self::exec_causal_conv3d_raw(
                     backend,
@@ -1569,7 +1576,11 @@ impl WanVaeEngine {
                     w_base,
                     spatial_dst,
                     t_in,
-                    if prev_used > 0 { prev_ptr } else { std::ptr::null() },
+                    if prev_used > 0 {
+                        prev_ptr
+                    } else {
+                        std::ptr::null()
+                    },
                     prev_used,
                     0,
                     im2col_buf,
@@ -1739,18 +1750,8 @@ impl WanVaeEngine {
                     stream,
                 )?;
                 Self::exec_attn(
-                    backend,
-                    ab,
-                    w_base,
-                    level_out,
-                    tmp_a,
-                    q_buf,
-                    k_buf,
-                    vt_buf,
-                    scores_buf,
-                    t_cur,
-                    h_cur,
-                    w_cur,
+                    backend, ab, w_base, level_out, tmp_a, q_buf, k_buf, vt_buf, scores_buf, t_cur,
+                    h_cur, w_cur,
                 )?;
                 Self::run_wan21_up_recursive(
                     backend,
@@ -1891,9 +1892,6 @@ impl WanVaeEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<()> {
-        if self.parked {
-            self.resume_on_gpu(256 << 20)?;
-        }
         if b == 0 || t_lat == 0 || h_lat == 0 || w_lat == 0 {
             bail!("WanVaeEngine::decode_device requires non-zero dimensions");
         }
@@ -1979,8 +1977,10 @@ impl WanVaeEngine {
         let off_im2col = cur;
         cur += align(IM2COL_TILE_CAP_BYTES);
 
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let s_base = self.ensure_scratch(cur)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream();
 
         let in_code = match in_dtype {
@@ -2422,9 +2422,6 @@ impl WanVaeEngine {
         h_vid: usize,
         w_vid: usize,
     ) -> Result<()> {
-        if self.parked {
-            self.resume_on_gpu(256 << 20)?;
-        }
         let enc = self
             .encoder
             .as_ref()
@@ -2446,7 +2443,8 @@ impl WanVaeEngine {
         let w_lat = w_p / sp_up;
         let enc_in_c = self.image_channels * p * p;
         let peak_enc_hw_ch = {
-            let mut ch = (h_p * w_p * enc_in_c.max(enc.conv1.c_out)).max(h_lat * w_lat * enc.max_channels);
+            let mut ch =
+                (h_p * w_p * enc_in_c.max(enc.conv1.c_out)).max(h_lat * w_lat * enc.max_channels);
             let mut cur_h = h_p;
             let mut cur_w = w_p;
             match &enc.stages {
@@ -2531,8 +2529,10 @@ impl WanVaeEngine {
         let off_im2col = cur;
         cur += align(IM2COL_TILE_CAP_BYTES);
 
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let s_base = self.ensure_scratch(cur)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream();
 
         let in_code = match in_dtype {
@@ -3093,13 +3093,10 @@ impl ParkableStage for WanVaeEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
@@ -3114,18 +3111,11 @@ impl ParkableStage for WanVaeEngine {
             freed += c.mapped_bytes();
         }
         self.enc_cache_cap = 0;
-        freed += park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.weights_mirror)?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }

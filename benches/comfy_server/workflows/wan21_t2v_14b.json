@@ -1,0 +1,138 @@
+{
+ "name": "Wan 2.1 text to video 14B (fp8 scaled), ComfyUI's Wan 2.1 example settings: 832x480, 33 frames, 20 steps, cfg 6",
+ "model_loader": "unet",
+ "sampler_node": "sampler",
+ "seed": [
+  "sampler",
+  "seed"
+ ],
+ "checkpoints": {
+  "diffusion_models": "wan2.1_t2v_14B_fp8_scaled.safetensors"
+ },
+ "prompt": {
+  "unet": {
+   "class_type": "UNETLoader",
+   "inputs": {
+    "unet_name": "wan2.1_t2v_14B_fp8_scaled.safetensors",
+    "weight_dtype": "default"
+   }
+  },
+  "clip": {
+   "class_type": "CLIPLoader",
+   "inputs": {
+    "clip_name": "umt5_xxl_fp16.safetensors",
+    "type": "wan",
+    "device": "default"
+   }
+  },
+  "vae": {
+   "class_type": "VAELoader",
+   "inputs": {
+    "vae_name": "wan_2.1_vae.safetensors"
+   }
+  },
+  "shift": {
+   "class_type": "ModelSamplingSD3",
+   "inputs": {
+    "model": [
+     "unet",
+     0
+    ],
+    "shift": 8.0
+   }
+  },
+  "positive": {
+   "class_type": "CLIPTextEncode",
+   "inputs": {
+    "clip": [
+     "clip",
+     0
+    ],
+    "text": "A red fox trots along a mossy log in a misty pine forest at dawn, soft light through the trees, the camera follows it from the side."
+   }
+  },
+  "negative": {
+   "class_type": "CLIPTextEncode",
+   "inputs": {
+    "clip": [
+     "clip",
+     0
+    ],
+    "text": "blurry, static, overexposed, low quality, jpeg artifacts, deformed, extra limbs, text, watermark"
+   }
+  },
+  "latent": {
+   "class_type": "EmptyHunyuanLatentVideo",
+   "inputs": {
+    "width": 832,
+    "height": 480,
+    "length": 33,
+    "batch_size": 1
+   }
+  },
+  "sampler": {
+   "class_type": "KSampler",
+   "inputs": {
+    "model": [
+     "shift",
+     0
+    ],
+    "positive": [
+     "positive",
+     0
+    ],
+    "negative": [
+     "negative",
+     0
+    ],
+    "latent_image": [
+     "latent",
+     0
+    ],
+    "seed": 1,
+    "steps": 20,
+    "cfg": 6.0,
+    "sampler_name": "uni_pc",
+    "scheduler": "simple",
+    "denoise": 1.0
+   }
+  },
+  "decode": {
+   "class_type": "VAEDecode",
+   "inputs": {
+    "samples": [
+     "sampler",
+     0
+    ],
+    "vae": [
+     "vae",
+     0
+    ]
+   }
+  },
+  "video": {
+   "class_type": "CreateVideo",
+   "inputs": {
+    "images": [
+     "decode",
+     0
+    ],
+    "fps": 16.0,
+    "bit_depth": 8,
+    "color_space": "sRGB"
+   }
+  },
+  "save": {
+   "class_type": "SaveVideo",
+   "inputs": {
+    "video": [
+     "video",
+     0
+    ],
+    "filename_prefix": "wan21_t2v",
+    "format": "auto",
+    "codec": "auto"
+   }
+  }
+ }
+}

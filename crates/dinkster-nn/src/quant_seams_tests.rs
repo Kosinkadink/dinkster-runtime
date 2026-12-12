@@ -325,8 +325,7 @@ fn test_mxfp8_fp8svd_gguf_and_mixed_siblings_gpu_parity() {
     let mut gg_builder = BlobBuilder::with_capacity(0);
     let q8_spec = pack_linear(&gg_st, "q", DType::BF16, None, &mut gg_builder).unwrap();
     let comb_spec =
-        pack_combined_linears(&gg_st, &["q", "k", "v"], DType::BF16, &mut gg_builder)
-            .unwrap();
+        pack_combined_linears(&gg_st, &["q", "k", "v"], DType::BF16, &mut gg_builder).unwrap();
     assert!(matches!(q8_spec.encoding, LinearEncoding::Gguf { .. }));
     assert!(matches!(
         comb_spec.encoding,
@@ -377,8 +376,7 @@ fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
         return;
     }
     let be = CudaBackend::new(2 << 30).unwrap();
-    let dir =
-        std::env::temp_dir().join(format!("dk_nn_v13_mixed_test_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("dk_nn_v13_mixed_test_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
     // 1. Per-layer FP32 compute inside a mixed checkpoint:
@@ -405,8 +403,18 @@ fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
     write_safetensors(
         &mixed_st_path,
         &[
-            ("f32_lin.weight", "F32", &[n, k], bytemuck::cast_slice(&w_f32)),
-            ("bf16_lin.weight", "BF16", &[n, k], bytemuck::cast_slice(&w_bf16)),
+            (
+                "f32_lin.weight",
+                "F32",
+                &[n, k],
+                bytemuck::cast_slice(&w_f32),
+            ),
+            (
+                "bf16_lin.weight",
+                "BF16",
+                &[n, k],
+                bytemuck::cast_slice(&w_bf16),
+            ),
             ("fp8_lin.weight", "F8_E4M3", &[n, k], &w_fp8),
             (
                 "fp8_lin.weight_scale",
@@ -420,8 +428,7 @@ fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
     let mixed_st = SafetensorsFile::open(&mixed_st_path).unwrap();
     assert!(mixed_st.has_mixed_non_f32_weights());
     let mut builder = BlobBuilder::with_capacity(0);
-    let f32_spec =
-        pack_linear(&mixed_st, "f32_lin", DType::BF16, None, &mut builder).unwrap();
+    let f32_spec = pack_linear(&mixed_st, "f32_lin", DType::BF16, None, &mut builder).unwrap();
     assert!(
         matches!(
             f32_spec.encoding,
@@ -574,10 +581,8 @@ fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
         ],
     );
 
-    let ref_q2k =
-        dinkster_safetensors::gguf::dequantize_gguf_to_f32(10, &q2k_raw, n * k).unwrap();
-    let ref_q3k =
-        dinkster_safetensors::gguf::dequantize_gguf_to_f32(11, &q3k_raw, n * k).unwrap();
+    let ref_q2k = dinkster_safetensors::gguf::dequantize_gguf_to_f32(10, &q2k_raw, n * k).unwrap();
+    let ref_q3k = dinkster_safetensors::gguf::dequantize_gguf_to_f32(11, &q3k_raw, n * k).unwrap();
     let ref_iq4nl =
         dinkster_safetensors::gguf::dequantize_gguf_to_f32(20, &iq4nl_raw, n * k).unwrap();
     let ref_iq4xs =
@@ -605,7 +610,10 @@ fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
             ..
         }
     ));
-    assert!(matches!(s_comb.encoding, LinearEncoding::MixedSiblings { .. }));
+    assert!(matches!(
+        s_comb.encoding,
+        LinearEncoding::MixedSiblings { .. }
+    ));
 
     let dyn_blob = dyn_b.finish_vec();
     let dyn_vmm = VmmAllocation::alloc(&be, dyn_blob.len().max(256)).unwrap();
@@ -639,10 +647,7 @@ fn test_per_layer_fp32_compute_and_dynamic_gguf_q2k_q3k_iq4nl_iq4xs_mix() {
                 }
             }
             let cs = cos_sim(&y, &ref_y);
-            assert!(
-                cs > 0.9999,
-                "Dynamic GGUF {tag} M={m} cos={cs} < 0.9999"
-            );
+            assert!(cs > 0.9999, "Dynamic GGUF {tag} M={m} cos={cs} < 0.9999");
         }
         // Verify 5-way MixedSiblings (F32 + Q2_K + Q3_K + IQ4_NL + IQ4_XS):
         let y_all = run_spec_m(&be, &s_comb, &dyn_vmm, &x_bf, m, k);

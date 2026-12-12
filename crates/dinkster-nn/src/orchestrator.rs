@@ -15,55 +15,9 @@
 //!    DMA resumes with zero disk reload and zero allocator fragmentation.
 
 use anyhow::{bail, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-
-/// Parks a fixed `VmmAllocation` (`stem_head_vmm`, `ConvUNetEngine::weights_vmm`, etc.) into a cached
-/// 2 MiB hugepage `PinnedHostBuffer` mirror and unmaps 100% of its GPU VMM pages (`0` bytes residual).
-/// Repeat parks skip D2H completely and unmap in `< 0.1 ms`.
-pub fn park_vmm_with_mirror(
-    backend: &Arc<CudaBackend>,
-    vmm: &mut VmmAllocation,
-    mirror: &mut Option<(PinnedHostBuffer, usize)>,
-) -> Result<usize> {
-    if vmm.is_unmapped() {
-        return Ok(0);
-    }
-    let byte_len = vmm.len_bytes().max(64);
-    if mirror.is_none() {
-        backend.sync_all()?;
-        let mut host = PinnedHostBuffer::alloc_huge_unpinned(byte_len)?;
-        let _ = host.try_register_cuda();
-        host.copy_from_vmm(0, byte_len, vmm, 0, backend.dma_stream())?;
-        backend.sync_dma()?;
-        *mirror = Some((host, byte_len));
-    } else {
-        backend.sync_all()?;
-    }
-    Ok(vmm.unmap())
-}
-
-/// Resumes a parked `VmmAllocation` from its 2 MiB hugepage `PinnedHostBuffer` mirror via async PCIe DMA
-/// (or via `backend`'s double-buffered `2 x 32 MiB` pinned staging ring when under WDDM aperture caps).
-pub fn resume_vmm_from_mirror(
-    backend: &Arc<CudaBackend>,
-    vmm: &mut VmmAllocation,
-    mirror: &Option<(PinnedHostBuffer, usize)>,
-) -> Result<usize> {
-    if !vmm.is_unmapped() {
-        return Ok(vmm.mapped_bytes());
-    }
-    let Some((host, byte_len)) = mirror.as_ref() else {
-        bail!("Cannot resume unmapped VmmAllocation without pinned host mirror");
-    };
-    let fresh = VmmAllocation::alloc(backend, *byte_len)?;
-    host.copy_to_vmm(0, *byte_len, &fresh, 0, backend.dma_stream())?;
-    backend.sync_dma()?;
-    let mapped = fresh.mapped_bytes();
-    *vmm = fresh;
-    Ok(mapped)
-}
 
 /// Exact byte-accurate memory footprint declared by any model or attached adapter before execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,15 +371,21 @@ mod tests {
     #[test]
     fn test_exact_stage_planner_heterogeneous_and_coactive() {
         let gran = 2 << 20; // 2 MiB VMM granularity
-        // Simulate Flux.1 heterogeneous blocks: 4 DoubleStream (650 MiB) + 8 SingleStream (272 MiB)
+                            // Simulate Flux.1 heterogeneous blocks: 4 DoubleStream (650 MiB) + 8 SingleStream (272 MiB)
         let mut flux_caps = vec![650 << 20; 4];
         flux_caps.extend(vec![272 << 20; 8]);
         let base_fp = ExactFootprint::new("flux_base", 256 << 20, 768 << 20, flux_caps);
-        let lora_hook_fp = ExactFootprint::new("scheduled_bypass_lora", 128 << 20, 64 << 20, Vec::new());
+        let lora_hook_fp =
+            ExactFootprint::new("scheduled_bypass_lora", 128 << 20, 64 << 20, Vec::new());
 
         // Under 8 GiB (8192 MiB):
-        let plan_8g = plan_stage_allocations(8192 << 20, gran, true, &[base_fp.clone(), lora_hook_fp.clone()])
-            .expect("8 GiB plan must succeed");
+        let plan_8g = plan_stage_allocations(
+            8192 << 20,
+            gran,
+            true,
+            &[base_fp.clone(), lora_hook_fp.clone()],
+        )
+        .expect("8 GiB plan must succeed");
         assert_eq!(plan_8g.reserved_scratch_vmm_bytes, (768 + 64) << 20);
         assert!(plan_8g.total_assigned_vmm_bytes <= 8192 << 20);
         assert_eq!(plan_8g.participants[1].fixed_vmm_bytes, 128 << 20);
@@ -435,8 +395,13 @@ mod tests {
         assert_eq!(plan_8g.participants[0].stream_slots, 0);
 
         // Under tighter 4.5 GiB (4608 MiB): must stream cleanly with smaller SingleStream tail slots (272 MiB * 3)
-        let plan_4_5g = plan_stage_allocations(4608 << 20, gran, true, &[base_fp.clone(), lora_hook_fp.clone()])
-            .expect("4.5 GiB streaming plan must succeed");
+        let plan_4_5g = plan_stage_allocations(
+            4608 << 20,
+            gran,
+            true,
+            &[base_fp.clone(), lora_hook_fp.clone()],
+        )
+        .expect("4.5 GiB streaming plan must succeed");
         assert!(plan_4_5g.total_assigned_vmm_bytes <= 4608 << 20);
         assert_eq!(plan_4_5g.participants[0].num_resident, 4);
         // Since all 4 DoubleStream blocks fit resident (2600 MiB), offloaded tail is strictly 272 MiB SingleStream blocks (2 * 272 = 544 MiB, 248 MiB headroom)

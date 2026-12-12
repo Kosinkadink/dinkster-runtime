@@ -8,9 +8,12 @@ from __future__ import annotations
 import atexit
 import ctypes
 import json
+import logging
 import os
 import sys
 import tempfile
+import time
+import uuid
 import weakref
 from pathlib import Path
 from typing import Any
@@ -72,6 +75,9 @@ def _find_ffi_library() -> Path:
     )
 
 
+_HOST_RECLAIM_FN = ctypes.CFUNCTYPE(ctypes.c_size_t, ctypes.c_size_t)
+
+
 def _get_ffi() -> ctypes.CDLL:
     global _LIB_CACHE
     if _LIB_CACHE is not None:
@@ -96,6 +102,15 @@ def _get_ffi() -> ctypes.CDLL:
 
     lib.dk_backend_hardware_delta_bytes.argtypes = [ctypes.c_void_p]
     lib.dk_backend_hardware_delta_bytes.restype = ctypes.c_size_t
+
+    lib.dk_backend_set_host_reclaimer.argtypes = [ctypes.c_void_p, _HOST_RECLAIM_FN]
+    lib.dk_backend_set_host_reclaimer.restype = None
+
+    lib.dk_read_file_ahead.argtypes = [ctypes.c_char_p]
+    lib.dk_read_file_ahead.restype = None
+
+    lib.dk_backend_reclaim_vram.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    lib.dk_backend_reclaim_vram.restype = ctypes.c_size_t
 
     lib.dk_backend_reset_peak_stats.argtypes = [ctypes.c_void_p]
     lib.dk_backend_reset_peak_stats.restype = None
@@ -213,6 +228,14 @@ def _get_ffi() -> ctypes.CDLL:
 
     lib.dk_ltx2_engine_num_resident.argtypes = [ctypes.c_void_p]
     lib.dk_ltx2_engine_num_resident.restype = ctypes.c_size_t
+    lib.dk_ltx2_mapped_vmm_bytes.argtypes = [ctypes.c_void_p]
+    lib.dk_ltx2_mapped_vmm_bytes.restype = ctypes.c_size_t
+    lib.dk_ltx2_is_parked.argtypes = [ctypes.c_void_p]
+    lib.dk_ltx2_is_parked.restype = ctypes.c_int32
+    lib.dk_ltx2_park_to_host.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+    lib.dk_ltx2_park_to_host.restype = ctypes.c_int32
+    lib.dk_ltx2_resume_on_gpu.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+    lib.dk_ltx2_resume_on_gpu.restype = ctypes.c_int32
 
     lib.dk_ltx2_prehoist_sigmas.argtypes = [
         ctypes.c_void_p,
@@ -284,6 +307,29 @@ def _get_ffi() -> ctypes.CDLL:
         ctypes.c_void_p,
     ]
     lib.dk_ltx2_forward_velocity_device.restype = ctypes.c_int32
+    lib.dk_ltx2_forward_velocity_device_lanes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_int32,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_int32,
+        ctypes.c_void_p,
+    ]
+    lib.dk_ltx2_forward_velocity_device_lanes.restype = ctypes.c_int32
 
     lib.dk_llm_engine_create.argtypes = [
         ctypes.c_void_p,
@@ -905,6 +951,29 @@ class DinksterBackend:
     def reset_peak_stats(self) -> None:
         self._lib.dk_backend_reset_peak_stats(self._handle)
 
+    def set_host_reclaimer(self, reclaim: Any) -> None:
+        """Sets what the backend calls when an allocation is refused while a model runs:
+        `reclaim(nbytes)` frees device memory the application holds and returns the bytes freed.
+        """
+
+        def guarded(nbytes: int) -> int:
+            try:
+                return max(int(reclaim(int(nbytes))), 0)
+            except Exception:
+                logging.exception("dinkster-runtime: freeing the application's device memory failed")
+                return 0
+
+        self._host_reclaim_cb = _HOST_RECLAIM_FN(guarded)
+        self._lib.dk_backend_set_host_reclaimer(self._handle, self._host_reclaim_cb)
+
+    def reclaim_vram(self, nbytes: int) -> int:
+        """Has the models on this backend give back `nbytes` of device memory without parking.
+
+        Call only while none of them is running. Returns the bytes freed, which is less than
+        asked when they cannot spare that much and still run.
+        """
+        return int(self._lib.dk_backend_reclaim_vram(self._handle, int(nbytes)))
+
 
 class _DinksterUnifiedEngineMixin:
     """Shared C-ABI mixin for zero-recalc `AdapterHookRuntime`, N-D `CompositeWindowPlan`,
@@ -930,7 +999,9 @@ class _DinksterUnifiedEngineMixin:
 
     def _ensure_resumed_for_forward(self) -> None:
         if getattr(self, "_handle", None) is not None and self.is_parked:
-            self.resume_on_gpu()
+            # The same activation headroom the engines leave when they first place their blocks;
+            # parking frees the scratch buffers too, and they are allocated again after this.
+            self.resume_on_gpu(1280 << 20)
 
     def attach_adapter_hooks(self, hooks: list[dict[str, Any]]) -> int:
         if not hooks:
@@ -1111,6 +1182,7 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         self._init_max_t_slots = int(init_max_t_slots)
         self._attn_meta = dict(attn_meta or {})
         self._prehoist_ts = list(prehoist_ts) if prehoist_ts else None
+        self._queued_sigmas: set[float] = set()
         self._extra_vmm_headroom_bytes = int(extra_vmm_headroom_bytes)
         self._handle = None
         self._cached_ctx_entry: dict[Any, tuple[Any, int]] = {}
@@ -1162,6 +1234,9 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         if not self._handle:
             _raise_last_err(self._lib, "dk_h3_engine_create")
         self._apply_pending_unified_state()
+        if self._queued_sigmas:
+            queued, self._queued_sigmas = sorted(self._queued_sigmas), set()
+            self.prehoist_sigmas(queued)
 
     def close(self) -> None:
         if getattr(self, "_handle", None):
@@ -1182,9 +1257,9 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
             return
         vals = sorted({round(float(v), 7) for v in sigmas})
         if self._handle is None:
-            cur = set(self._prehoist_ts or [])
-            cur.update(vals)
-            self._prehoist_ts = sorted(cur)
+            # `prehoist_ts` at creation are timesteps; sigmas wait for the engine, which
+            # converts them.
+            self._queued_sigmas.update(vals)
             return
         arr = (ctypes.c_float * len(vals))(*vals)
         rc = self._lib.dk_h3_prehoist_sigmas(
@@ -1504,7 +1579,7 @@ class DinksterLtx2Engine:
         self._init_ctx_tok = int(init_ctx_tok)
         self._attn_meta = dict(attn_meta or {})
         self._handle = None
-        self._cached_ctx_entry: tuple[Any, Any, Any, int] | None = None
+        self._cached_ctx_entries: dict[Any, tuple[Any, Any, int]] = {}
         self._preproc_text_cache: dict[Any, Any] = {}
         self._pending_sigmas: list[float] | None = None
 
@@ -1604,6 +1679,111 @@ class DinksterLtx2Engine:
         self._preproc_text_cache[cache_key] = cat_cpu
         return cat_cpu.to(device=context_torch.device)
 
+    @property
+    def mapped_vmm_bytes(self) -> int:
+        return int(self._lib.dk_ltx2_mapped_vmm_bytes(self._handle))
+
+    @property
+    def is_parked(self) -> bool:
+        return bool(self._lib.dk_ltx2_is_parked(self._handle) != 0)
+
+    def park_to_host(self) -> int:
+        freed = ctypes.c_size_t(0)
+        if self._lib.dk_ltx2_park_to_host(self._handle, ctypes.byref(freed)) != 0:
+            _raise_last_err(self._lib, "dk_ltx2_park_to_host")
+        return int(freed.value)
+
+    def resume_on_gpu(self, headroom_bytes: int = 256 << 20) -> int:
+        mapped = ctypes.c_size_t(0)
+        if self._lib.dk_ltx2_resume_on_gpu(self._handle, int(headroom_bytes), ctypes.byref(mapped)) != 0:
+            _raise_last_err(self._lib, "dk_ltx2_resume_on_gpu")
+        return int(mapped.value)
+
+    def _context_bytes(self, context_bf16: Any) -> tuple[Any, Any, int]:
+        """The video and audio halves of one sample's text context as host bytes, cached."""
+        import torch
+
+        ctx_id = (int(context_bf16.data_ptr()), tuple(context_bf16.shape))
+        cached = self._cached_ctx_entries.get(ctx_id)
+        if cached is not None:
+            return cached
+        ctx_cpu = context_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+        if ctx_cpu.ndim == 3:
+            ctx_cpu = ctx_cpu[0]
+        ctx_tok = int(ctx_cpu.shape[0])
+        v_ctx_u8 = ctx_cpu[:, :4096].contiguous().view(torch.uint8).reshape(-1)
+        a_ctx_u8 = ctx_cpu[:, 4096:6144].contiguous().view(torch.uint8).reshape(-1)
+        # One entry per batch lane; the oldest goes first.
+        if len(self._cached_ctx_entries) >= 16:
+            self._cached_ctx_entries.pop(next(iter(self._cached_ctx_entries)))
+        self._cached_ctx_entries[ctx_id] = (v_ctx_u8, a_ctx_u8, ctx_tok)
+        return v_ctx_u8, a_ctx_u8, ctx_tok
+
+    def forward_velocity_lanes(
+        self,
+        video_x: Any,
+        audio_x: Any | None,
+        context_bf16: Any,
+        v_sigma: float,
+        a_sigma: float,
+        frame_rate: float,
+        attn_meta: dict[str, Any],
+    ) -> Any | None:
+        """One evaluation of a batch whose samples share sigmas, with every sample going through
+        each block before the next block runs, so streamed weights cross to the device once.
+        Returns None when the batch cannot take this path and the caller runs it per sample."""
+        import torch
+
+        batch = int(video_x.shape[0])
+        dt_code = _torch_dtype_code(video_x.dtype)
+        if not video_x.is_cuda or dt_code < 0 or int(context_bf16.shape[0]) != batch:
+            return None
+        ctxs = [self._context_bytes(context_bf16[i : i + 1]) for i in range(batch)]
+        ctx_tok = ctxs[0][2]
+        if any(c[2] != ctx_tok for c in ctxs):
+            return None
+        if self.is_parked:
+            self.resume_on_gpu()
+
+        _, _, vid_f, vid_h, vid_w = video_x.shape
+        has_audio = audio_x is not None and audio_x.numel() > 0
+        aud_t = int(audio_x.shape[2]) if has_audio else 0
+        self._ensure_loaded(req_v_tok=int(vid_f * vid_h * vid_w), req_a_tok=aud_t, req_ctx_tok=int(ctx_tok))
+
+        vx_dev = video_x.detach().contiguous()
+        out_v = torch.empty_like(vx_dev)
+        ax_dev = audio_x.detach().to(device=video_x.device, dtype=video_x.dtype).contiguous() if has_audio else None
+        out_a = torch.empty_like(ax_dev) if has_audio else None
+
+        ptrs = ctypes.c_void_p * batch
+        rc = self._lib.dk_ltx2_forward_velocity_device_lanes(
+            self._handle,
+            batch,
+            ptrs(*[c[0].data_ptr() for c in ctxs]),
+            ptrs(*[c[1].data_ptr() for c in ctxs]),
+            int(ctx_tok),
+            ptrs(*[vx_dev[i].data_ptr() for i in range(batch)]),
+            ptrs(*[ax_dev[i].data_ptr() if has_audio else None for i in range(batch)]),
+            int(dt_code),
+            int(vid_f),
+            int(vid_h),
+            int(vid_w),
+            aud_t,
+            float(v_sigma),
+            float(a_sigma),
+            float(frame_rate),
+            json.dumps(attn_meta).encode("utf-8"),
+            ptrs(*[out_v[i].data_ptr() for i in range(batch)]),
+            ptrs(*[out_a[i].data_ptr() if has_audio else None for i in range(batch)]),
+            int(dt_code),
+            ctypes.c_void_p(torch.cuda.current_stream(video_x.device).cuda_stream),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_ltx2_forward_velocity_device_lanes")
+        if out_a is None:
+            return out_v
+        return [out_v, out_a.to(dtype=audio_x.dtype) if audio_x.dtype != video_x.dtype else out_a]
+
     def forward_velocity(
         self,
         video_x: Any,
@@ -1616,21 +1796,14 @@ class DinksterLtx2Engine:
     ) -> Any:
         import torch
 
+        if self.is_parked:
+            self.resume_on_gpu()
+
         dev = video_x.device
         vid_dtype = video_x.dtype
         aud_dtype = audio_x.dtype if audio_x is not None else vid_dtype
 
-        ctx_id = (int(context_bf16.data_ptr()), tuple(context_bf16.shape))
-        if self._cached_ctx_entry is not None and self._cached_ctx_entry[0] == ctx_id:
-            _, v_ctx_u8, a_ctx_u8, ctx_tok = self._cached_ctx_entry
-        else:
-            ctx_cpu = context_bf16.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
-            if ctx_cpu.ndim == 3:
-                ctx_cpu = ctx_cpu[0]
-            ctx_tok = int(ctx_cpu.shape[0])
-            v_ctx_u8 = ctx_cpu[:, :4096].contiguous().view(torch.uint8).reshape(-1)
-            a_ctx_u8 = ctx_cpu[:, 4096:6144].contiguous().view(torch.uint8).reshape(-1)
-            self._cached_ctx_entry = (ctx_id, v_ctx_u8, a_ctx_u8, ctx_tok)
+        v_ctx_u8, a_ctx_u8, ctx_tok = self._context_bytes(context_bf16)
 
         _, _, vid_f, vid_h, vid_w = video_x.shape
         has_audio = audio_x is not None and audio_x.numel() > 0
@@ -2677,13 +2850,199 @@ def _extract_attn_meta(default_attn_meta: dict[str, Any], transformer_options: d
     return meta
 
 
+def _batch_lane(value: Any, lane: int, batch: int) -> Any:
+    """Lane `lane` of a tensor batched over `batch` samples, keeping its batch dimension. A
+    tensor shared by every lane (or `None`) is returned as it is."""
+    if batch <= 1 or value is None or not hasattr(value, "shape"):
+        return value
+    if value.ndim == 0 or int(value.shape[0]) != batch:
+        return value
+    return value[lane : lane + 1]
+
+
+def _run_batch_lanes(batch: int, run_lane: Any) -> Any:
+    """Runs an engine that computes one sample per call once per sample and joins the results.
+    `MiniMax-H3` and `LTX-2` take no batch count, so a batched call would otherwise compute
+    lane 0 and return the other lanes unwritten."""
+    if batch <= 1:
+        return run_lane(0)
+    import torch
+
+    outs = [run_lane(i) for i in range(batch)]
+    if isinstance(outs[0], (list, tuple)):
+        return [
+            None if outs[0][k] is None else torch.cat([o[k] for o in outs], dim=0)
+            for k in range(len(outs[0]))
+        ]
+    return torch.cat(outs, dim=0)
+
+
+_AIMDO_POLL_WARNED = False
+
+
+def _aimdo_read_free_memory_again(device: Any) -> None:
+    """Makes comfy-aimdo read the device's free memory on its next allocation.
+
+    comfy-aimdo reads free device memory at most once every 2 s and in between adds up only
+    the allocations it makes itself. Memory a Rust engine gives back is not one of those,
+    so a model loaded within 2 s of the last reading is held to the memory that was free
+    while the engine still had the card: each page it maps costs it one off its limit.
+    Measured on MiniMax-H3 at 8 GiB, the video VAE ran in 1.5 GiB of 7 GiB free and its
+    decode took 7.6 s where stock ComfyUI takes 4.0 s.
+
+    comfy-aimdo 0.6 has no call for this, so the time of its last reading is cleared in its
+    device context after the fields around it are checked against values it reports.
+    Linux only: the Windows build decides from the WDDM budget on its own timer.
+    """
+    global _AIMDO_POLL_WARNED
+    try:
+        if not sys.platform.startswith("linux"):
+            return
+        import comfy_aimdo.control as control
+        import torch
+
+        if control.lib is None:
+            return
+        index = device.index if getattr(device, "index", None) is not None else torch.cuda.current_device()
+        ctx = control.get_devctx(index)
+        # int device id, then eight 8-byte fields from offset 8: capacity, two headrooms, the
+        # async clamp, recorded usage, usage at the last reading, the deficit then, its time.
+        fields = (ctypes.c_uint64 * 8).from_address(ctx + 8)
+        device_id = ctypes.c_int.from_address(ctx).value
+        capacity, recorded, read_at = fields[0], fields[4], fields[7]
+        now_ms = int(time.time() * 1000)
+        if (
+            device_id != index
+            or capacity != torch.cuda.get_device_properties(index).total_memory
+            or recorded != control.lib.get_total_vram_usage(ctx)
+            or not (read_at == 0 or now_ms - 7 * 86400 * 1000 < read_at <= now_ms + 1000)
+        ):
+            raise RuntimeError("its device context is not laid out as in comfy-aimdo 0.6")
+        fields[7] = 0
+    except Exception as exc:
+        if not _AIMDO_POLL_WARNED:
+            _AIMDO_POLL_WARNED = True
+            logging.warning(
+                "dinkster-runtime could not make comfy-aimdo read free device memory again (%s); "
+                "a model loaded right after the engine gives memory back may run short of it",
+                exc,
+            )
+
+
+class _EngineResidencyModel:
+    """Stands where ComfyUI expects the torch module of a loaded model."""
+
+
+class _EngineResidency:
+    """What ComfyUI's model management needs to see of a Rust engine's device memory.
+
+    ComfyUI frees device memory by walking `current_loaded_models` and unloading entries.
+    An engine that is not in that list keeps its memory while a VAE or text encoder that
+    runs after it fails to allocate. This object is the engine's entry: it reports the
+    bytes the engine holds on the device and parks the engine when ComfyUI unloads it.
+    The engine maps itself again on its next forward call.
+    """
+
+    parent = None
+
+    def __init__(self, engine: Any, load_device: Any, offload_device: Any) -> None:
+        self.engine = engine
+        self.load_device = load_device
+        self.offload_device = offload_device
+        self.model = _EngineResidencyModel()
+        self.clone_base_uuid = uuid.uuid4()
+        self._resident_bytes = 0
+
+    def loaded_size(self) -> int:
+        if getattr(self.engine, "is_parked", False):
+            return 0
+        mapped = getattr(self.engine, "mapped_vmm_bytes", None)
+        held = int(self.engine.backend.allocated_vmm_bytes) if mapped is None else int(mapped)
+        self._resident_bytes = max(self._resident_bytes, held)
+        return held
+
+    def model_size(self) -> int:
+        return max(self._resident_bytes, self.loaded_size())
+
+    def current_loaded_device(self) -> Any:
+        return self.load_device
+
+    def is_dynamic(self) -> bool:
+        return False
+
+    def is_clone(self, other: Any) -> bool:
+        return other is self
+
+    def partially_unload(self, device_to: Any, memory_to_free: int = 0, force_patch_weights: bool = False) -> int:
+        # A request for part of the memory moves that many weights off the device and leaves the
+        # rest in place; the engine is parked only when that does not free enough.
+        began = time.perf_counter()
+        if 0 < memory_to_free and not getattr(self.engine, "is_parked", False):
+            freed = self.engine.backend.reclaim_vram(memory_to_free)
+            if freed >= memory_to_free:
+                _aimdo_read_free_memory_again(self.load_device)
+                logging.info(
+                    "dinkster-runtime engine gave ComfyUI %.0f MiB of %.0f MiB asked in %.2f s and stays loaded, backend holds %.0f MiB",
+                    freed / 2**20,
+                    memory_to_free / 2**20,
+                    time.perf_counter() - began,
+                    self.engine.backend.allocated_vmm_bytes / 2**20,
+                )
+                return freed
+        else:
+            freed = 0
+        park = getattr(self.engine, "park_to_host", None)
+        freed += int(park()) if park is not None else 0
+        if freed > 0:
+            _aimdo_read_free_memory_again(self.load_device)
+        logging.info(
+            "dinkster-runtime engine parked for ComfyUI: freed %.0f MiB of %.0f MiB asked in %.2f s, backend still holds %.0f MiB",
+            freed / 2**20,
+            memory_to_free / 2**20,
+            time.perf_counter() - began,
+            self.engine.backend.allocated_vmm_bytes / 2**20,
+        )
+        return freed
+
+    def detach(self, unpatch_all: bool = True) -> None:
+        self.partially_unload(self.offload_device)
+
+
+def _comfy_engine_residency(mm: Any, engine: Any, load_device: Any, offload_device: Any) -> Any:
+    """Returns the engine's entry in ComfyUI's loaded-model list, adding it when absent."""
+    residency = getattr(engine, "_comfy_residency", None)
+    if residency is None:
+        residency = _EngineResidency(engine, load_device, offload_device)
+        engine._comfy_residency = residency
+    for loaded in mm.current_loaded_models:
+        if loaded.model is residency:
+            loaded.currently_used = True
+            return loaded
+    loaded = mm.LoadedModel(residency)
+    loaded.real_model = weakref.ref(residency.model)
+    loaded.model_finalizer = weakref.finalize(residency.model, mm.cleanup_models)
+    loaded.model_finalizer.atexit = False
+    mm.current_loaded_models.insert(0, loaded)
+    return loaded
+
+
+def read_file_ahead(checkpoint_path: str | Path) -> None:
+    """Starts reading a checkpoint into the system's file cache and returns at once.
+
+    An engine is created at the first sampler call, when the shape is known, and reads its
+    checkpoint then. Called as soon as the file is known, such as when a workflow is validated,
+    this has the disk read it while the text encoder and the rest of the graph run.
+    """
+    _get_ffi().dk_read_file_ahead(str(checkpoint_path).encode("utf-8"))
+
+
 def patch_dinkster_model(
     model_patcher: Any,
     checkpoint_path: str | Path,
     *,
     lora_path: str | Path | None = None,
     lora_strength: float = 1.0,
-    budget_gib: float = 24.0,
+    budget_gib: float | None = None,
     backend: DinksterBackend | None = None,
     attn_mode: str = "ck_int8",
     sol_tau: float = 1.0,
@@ -2699,8 +3058,31 @@ def patch_dinkster_model(
     through `dinkster-runtime` (`MiniMaxH3`, `LTXAV`, `UNetModel` + `AnimateDiff`, `Flux`, `WanModel`).
     """
     mm, pe, sh = _resolve_host_modules(model_patcher)
+    read_file_ahead(checkpoint_path)
 
+    if backend is None and budget_gib is None:
+        # The device's whole memory: free memory on the card limits each allocation, and a
+        # fixed 24 GiB would hold a larger card's engine to a fraction of it.
+        import torch
+
+        budget_gib = torch.cuda.mem_get_info(mm.get_torch_device())[1] / (1024**3)
     owned_backend = backend if backend is not None else DinksterBackend(budget_gib=budget_gib)
+
+    def _free_host_models(nbytes: int) -> int:
+        # An engine was refused memory part way through a call: the models ComfyUI keeps loaded
+        # are idle while it runs, so they go before the engine gives up weights of its own.
+        import torch
+
+        device = mm.get_torch_device()
+        before = torch.cuda.mem_get_info(device)[0]
+        engines = [m for m in mm.current_loaded_models if isinstance(m.model, _EngineResidency)]
+        mm.free_memory(mm.get_free_memory(device) + nbytes, device, keep_loaded=engines)
+        mm.soft_empty_cache()
+        freed = max(torch.cuda.mem_get_info(device)[0] - before, 0)
+        logging.info("dinkster-runtime asked ComfyUI for %.0f MiB while an engine ran and got %.0f MiB", nbytes / 2**20, freed / 2**20)
+        return freed
+
+    owned_backend.set_host_reclaimer(_free_host_models)
     use_sol = attn_mode in ("sol_flash", "sol_sdpa", "sol_ck_int8", "sol_comfy_kitchen_int8")
     dense_str = "ck_int8" if "ck_int8" in attn_mode or "comfy_kitchen" in attn_mode else "flash"
     default_attn_meta = {
@@ -2893,6 +3275,29 @@ def patch_dinkster_model(
 
     run_state: dict[str, Any] = {"seq": 0, "single_cond_pair": False, "uniform_frame_ctx": False}
 
+    def _calc_cond_batch_counting_engine_memory(
+        executor: Any,
+        model_base: Any,
+        conds: list[Any],
+        x_in: Any,
+        timestep: Any,
+        model_options: dict[str, Any],
+    ) -> Any:
+        """Counts the device memory the engine's weights hold as free when ComfyUI decides
+        whether the conds of a step run in one call.
+
+        ComfyUI splits a step into one call per cond when its estimate of activation memory
+        exceeds free memory. The engine's weights give way to its workspace, as the weights
+        of ComfyUI's own dynamic loader do, which it counts the same way; and a split makes
+        streamed weights cross to the device once per cond."""
+        patcher = model_base.current_patcher
+        held = int(getattr(engine, "mapped_vmm_bytes", 0))
+        patcher.get_free_memory = lambda device: mm.get_free_memory(device) + held
+        try:
+            return executor(model_base, conds, x_in, timestep, model_options)
+        finally:
+            del patcher.get_free_memory
+
     def _calc_cond_batch_fused_lanes_wrapper(
         executor: Any,
         model_base: Any,
@@ -2913,11 +3318,11 @@ def patch_dinkster_model(
             or len(conds[0]) != 1
             or len(conds[1]) != 1
         ):
-            return executor(model_base, conds, x_in, timestep, model_options)
+            return _calc_cond_batch_counting_engine_memory(executor, model_base, conds, x_in, timestep, model_options)
 
         c0, c1 = conds[0][0], conds[1][0]
         if "default" in c0 or "default" in c1:
-            return executor(model_base, conds, x_in, timestep, model_options)
+            return _calc_cond_batch_counting_engine_memory(executor, model_base, conds, x_in, timestep, model_options)
 
         try:
             import comfy.hooks as c_hooks
@@ -2929,7 +3334,7 @@ def patch_dinkster_model(
         p0 = c_samp.get_area_and_mult(c0, x_in, timestep)
         p1 = c_samp.get_area_and_mult(c1, x_in, timestep)
         if p0 is None or p1 is None or p0.hooks == p1.hooks:
-            return executor(model_base, conds, x_in, timestep, model_options)
+            return _calc_cond_batch_counting_engine_memory(executor, model_base, conds, x_in, timestep, model_options)
         import torch
 
         if (
@@ -2942,16 +3347,16 @@ def patch_dinkster_model(
             or torch.is_tensor(p0.mult)
             or torch.is_tensor(p1.mult)
         ):
-            return executor(model_base, conds, x_in, timestep, model_options)
+            return _calc_cond_batch_counting_engine_memory(executor, model_base, conds, x_in, timestep, model_options)
         # Ensure no non-Weight hooks (`TransformerOptionsHook`) differ between lanes
         for hg in (p0.hooks, p1.hooks):
             if hg is not None and hg.get_type(c_hooks.EnumHookType.TransformerOptions):
-                return executor(model_base, conds, x_in, timestep, model_options)
+                return _calc_cond_batch_counting_engine_memory(executor, model_base, conds, x_in, timestep, model_options)
 
         p0_no_hook = p0._replace(hooks=None)
         p1_no_hook = p1._replace(hooks=None)
         if not c_samp.can_concat_cond(p0_no_hook, p1_no_hook):
-            return executor(model_base, conds, x_in, timestep, model_options)
+            return _calc_cond_batch_counting_engine_memory(executor, model_base, conds, x_in, timestep, model_options)
 
         mp_cur = getattr(model_base, "current_patcher", patched)
         if p0.hooks is not None:
@@ -3091,9 +3496,23 @@ def patch_dinkster_model(
             ctx_h._step = 0
             m_opts["context_handler"] = _RustWindowFusedContextHandler(ctx_h)
 
-        # Evict any lingering PyTorch CLIP/VAE models from VRAM, and load ONLY auxiliary cond models
-        # (keeping the PyTorch UNet/DiT shell at 0 MB GPU VRAM).
-        mm.free_memory(1 << 40, model.load_device)
+        # Ask ComfyUI for the device memory the engine does not hold yet, and no more: with room
+        # on the card the text encoder, upsampler and VAEs stay loaded for the next prompt, and
+        # when memory is short they are unloaded as before.
+        residency = _comfy_engine_residency(mm, engine, model.load_device, model.offload_device)
+        engine_wants = max(os.path.getsize(checkpoint_path) - residency.model.loaded_size(), 0) + (2 << 30)
+        mm.free_memory(engine_wants, model.load_device, keep_loaded=[residency])
+        if residency.model.loaded_size() == 0:
+            # Memory torch cached for the previous prompt's decode is of no use to it now, and
+            # the engine about to map itself can need all of it.
+            mm.soft_empty_cache()
+        logging.info(
+            "dinkster-runtime before sampling: device free %.0f MiB, backend holds %.0f MiB, engine parked=%s, ComfyUI models loaded=%s",
+            mm.get_free_memory(model.load_device) / 2**20,
+            engine.backend.allocated_vmm_bytes / 2**20,
+            getattr(engine, "is_parked", None),
+            [type(m.model.model).__name__ for m in mm.current_loaded_models if m.model is not None],
+        )
         if hasattr(model, "match_multigpu_clones"):
             model.match_multigpu_clones()
         if hasattr(sh, "preprocess_multigpu_conds"):
@@ -3303,12 +3722,12 @@ def patch_dinkster_model(
                 **kwargs,
             )
 
-        sigma = float(timestep.flatten()[0].item()) / 1000.0
         sample_sigs = t_opts.get("sample_sigmas")
         if sample_sigs is not None and hasattr(sample_sigs, "detach"):
             raw_s = [float(v) for v in sample_sigs.detach().cpu().reshape(-1).tolist() if float(v) > 0.0]
-            # Normalize whether `sample_sigmas` is `[0..1]` or `[0..1000]` and include `0.0` + `cond_noise_aug`
-            norm_s = [v / 1000.0 if v > 1.5 else v for v in raw_s] + [0.0, 0.999, 1.0, sigma]
+            # `sample_sigmas` is in `[0..1]` or `[0..1000]`. The key is the schedule alone, so
+            # the engine is asked once per sampling run and not once per step.
+            norm_s = [v / 1000.0 if v > 1.5 else v for v in raw_s]
             sig_key = tuple(round(v, 6) for v in norm_s)
             if run_state.get("last_h3_prehoist") != sig_key:
                 run_state["last_h3_prehoist"] = sig_key
@@ -3321,18 +3740,24 @@ def patch_dinkster_model(
             win_meta, step_idx = None, 0
 
         attn_meta = _extract_attn_meta(default_attn_meta, t_opts)
-        return engine.forward_velocity(
-            video_x=x[0],
-            audio_x=x[1] if len(x) > 1 else None,
-            context_bf16=context,
-            sigma=sigma,
-            step_idx=step_idx,
-            payload=minimax_payload,
-            denoise_mask=denoise_mask,
-            audio_denoise_mask=audio_denoise_mask,
-            attn_meta=attn_meta,
-            window_meta=win_meta,
-        )
+        audio = x[1] if len(x) > 1 else None
+        batch = int(x[0].shape[0])
+
+        def _h3_lane(i: int) -> Any:
+            return engine.forward_velocity(
+                video_x=_batch_lane(x[0], i, batch),
+                audio_x=_batch_lane(audio, i, batch),
+                context_bf16=_batch_lane(context, i, batch),
+                sigma=float(_batch_lane(timestep, i, batch).flatten()[0].item()) / 1000.0,
+                step_idx=step_idx,
+                payload=minimax_payload,
+                denoise_mask=_batch_lane(denoise_mask, i, batch),
+                audio_denoise_mask=_batch_lane(audio_denoise_mask, i, batch),
+                attn_meta=attn_meta,
+                window_meta=win_meta,
+            )
+
+        return _run_batch_lanes(batch, _h3_lane)
 
     def _ltx2_diffusion_model_wrapper(
         executor: Any,
@@ -3370,20 +3795,45 @@ def patch_dinkster_model(
         else:
             v_ts_t = timestep
             a_ts_t = kwargs.get("a_timestep", timestep)
-        v_sigma = float(v_ts_t.flatten()[0].item())
-        a_sigma = float(a_ts_t.flatten()[0].item()) if a_ts_t is not None else v_sigma
         attn_meta = _extract_attn_meta(default_attn_meta, t_opts)
         vx = x[0] if isinstance(x, (list, tuple)) else x
         ax = x[1] if isinstance(x, (list, tuple)) and len(x) > 1 else None
-        return engine.forward_velocity(
-            video_x=vx,
-            audio_x=ax,
-            context_bf16=context,
-            v_sigma=v_sigma,
-            a_sigma=a_sigma,
-            frame_rate=float(frame_rate),
-            attn_meta=attn_meta,
-        )
+        batch = int(vx.shape[0])
+
+        def _ltx2_lane(i: int) -> Any:
+            v_sigma = float(_batch_lane(v_ts_t, i, batch).flatten()[0].item())
+            a_lane = _batch_lane(a_ts_t, i, batch)
+            return engine.forward_velocity(
+                video_x=_batch_lane(vx, i, batch),
+                audio_x=_batch_lane(ax, i, batch),
+                context_bf16=_batch_lane(context, i, batch),
+                v_sigma=v_sigma,
+                a_sigma=float(a_lane.flatten()[0].item()) if a_lane is not None else v_sigma,
+                frame_rate=float(frame_rate),
+                attn_meta=attn_meta,
+            )
+
+        import torch
+
+        if batch > 1 and torch.is_tensor(context) and torch.is_tensor(v_ts_t):
+            v_sig = [float(_batch_lane(v_ts_t, i, batch).flatten()[0].item()) for i in range(batch)]
+            a_sig = [
+                float(_batch_lane(a_ts_t, i, batch).flatten()[0].item()) if a_ts_t is not None else v_sig[i]
+                for i in range(batch)
+            ]
+            if len(set(v_sig)) == 1 and len(set(a_sig)) == 1:
+                out = engine.forward_velocity_lanes(
+                    video_x=vx,
+                    audio_x=ax,
+                    context_bf16=context,
+                    v_sigma=v_sig[0],
+                    a_sigma=a_sig[0],
+                    frame_rate=float(frame_rate),
+                    attn_meta=attn_meta,
+                )
+                if out is not None:
+                    return out
+        return _run_batch_lanes(batch, _ltx2_lane)
 
     if is_ltx2:
         def _ltx2_outer_sample_wrapper(
@@ -3428,6 +3878,34 @@ def patch_dinkster_model(
             "dinkster_runtime_calc_cond_batch",
             _calc_cond_batch_fused_lanes_wrapper,
         )
+    else:
+
+        def _calc_cond_batch_keep_lanes_wrapper(
+            executor: Any,
+            model_base: Any,
+            conds: list[Any],
+            x_in: Any,
+            timestep: Any,
+            model_options: dict[str, Any],
+        ) -> Any:
+            """Keeps the conds of one step in one call when device memory is short.
+
+            ComfyUI splits a step into one call per cond when its estimate of the torch model's
+            activation memory exceeds free memory. The engine's activations live in its own
+            workspace, and a split makes streamed weights cross to the device once per cond,
+            so the estimate is taken out of the decision for the length of the call."""
+            patcher = model_base.current_patcher
+            patcher.get_free_memory = lambda device: float(1 << 50)
+            try:
+                return executor(model_base, conds, x_in, timestep, model_options)
+            finally:
+                del patcher.get_free_memory
+
+        patched.add_wrapper_with_key(
+            pe.WrappersMP.CALC_COND_BATCH,
+            "dinkster_runtime_calc_cond_batch",
+            _calc_cond_batch_keep_lanes_wrapper,
+        )
     patched.add_wrapper_with_key(
         pe.WrappersMP.DIFFUSION_MODEL,
         "dinkster_runtime_diffusion_model",
@@ -3441,7 +3919,7 @@ def load_dinkster_model(
     *,
     lora_path: str | Path | None = None,
     lora_strength: float = 1.0,
-    budget_gib: float = 24.0,
+    budget_gib: float | None = None,
     backend: DinksterBackend | None = None,
     attn_mode: str = "ck_int8",
     sol_tau: float = 1.0,

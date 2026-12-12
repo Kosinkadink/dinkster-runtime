@@ -72,7 +72,9 @@ struct VitVaeArch {
 impl VitVaeArch {
     fn detect(st: &SafetensorsFile) -> Result<Self> {
         let mut num_layers = 0usize;
-        while st.contains(&format!("decoder.transformer_blocks.{num_layers}.norm1.weight")) {
+        while st.contains(&format!(
+            "decoder.transformer_blocks.{num_layers}.norm1.weight"
+        )) {
             num_layers += 1;
         }
         if num_layers == 0 {
@@ -137,7 +139,8 @@ fn pack_deinterleaved_qkv(
     b: &mut impl BlobSink,
 ) -> Result<LinearSpec> {
     let heads = arch.heads;
-    let map_row = |qkv_i: usize, h: usize, d: usize| -> usize { (h * 3 + qkv_i) * VIT_HEAD_DIM + d };
+    let map_row =
+        |qkv_i: usize, h: usize, d: usize| -> usize { (h * 3 + qkv_i) * VIT_HEAD_DIM + d };
     let out_n = arch.qkv_dim;
     let in_k = arch.dim;
 
@@ -156,7 +159,11 @@ fn pack_deinterleaved_qkv(
                         let src_r = map_row(qkv_i, h, d);
                         pq[dst_r * in_k..(dst_r + 1) * in_k]
                             .copy_from_slice(&raw_q[src_r * in_k..(src_r + 1) * in_k]);
-                        psc[dst_r] = if raw_sc.len() == 1 { raw_sc[0] } else { raw_sc[src_r] };
+                        psc[dst_r] = if raw_sc.len() == 1 {
+                            raw_sc[0]
+                        } else {
+                            raw_sc[src_r]
+                        };
                         pb[dst_r] = raw_b[src_r];
                     }
                 }
@@ -279,7 +286,8 @@ fn decode_output_frames(t_lat: usize) -> usize {
         return 1;
     }
     let tokens_chunk_size = (CLIP_LENGTH + VIDEO_VAE_RATIO_T - 1) / VIDEO_VAE_RATIO_T; // 5
-    let frame_pre_padding = (VIDEO_VAE_RATIO_T - (CLIP_LENGTH % VIDEO_VAE_RATIO_T)) % VIDEO_VAE_RATIO_T; // 3
+    let frame_pre_padding =
+        (VIDEO_VAE_RATIO_T - (CLIP_LENGTH % VIDEO_VAE_RATIO_T)) % VIDEO_VAE_RATIO_T; // 3
     let token_overlap = (tokens_chunk_size - (TOKEN_DROP % tokens_chunk_size)) % tokens_chunk_size; // 2
     let chunk_dec = tokens_chunk_size * VIDEO_VAE_RATIO_T; // 20
     let split_count = usize::from(TOKEN_DROP > 0) + 1; // 2
@@ -530,7 +538,8 @@ fn blend_f(a: &Tensor4D, b: &Tensor4D, extent: usize) -> Tensor4D {
                 let wa = f16::from_f32(1.0 - wb).to_f32();
                 let sa = (ci * a_f + a_f0 + fi) * plane;
                 for p in 0..plane {
-                    dst_plane[p] = f16::from_f32(a.data[sa + p] * wa + b.data[sb + p] * wb).to_f32();
+                    dst_plane[p] =
+                        f16::from_f32(a.data[sa + p] * wa + b.data[sb + p] * wb).to_f32();
                 }
             } else {
                 dst_plane.copy_from_slice(&b.data[sb..sb + plane]);
@@ -590,20 +599,35 @@ pub fn decode_minimax_video_vae(
 
     // 1. Denormalize `z = z * latents_std + latents_mean` & apply `post_quant_conv` (`1x1` or `1x1x1` [24, 24]) on CPU in parallel!
     const DEFAULT_H3_LATENTS_MEAN: [f32; 24] = [
-        0.85809034, -0.96065915, 1.0661640, -0.50903255,
-        -0.2727582, -1.3675414, -0.2553255, -0.26907554,
-        -0.5376841, -0.04640973, 0.66573703, 0.19690128,
-        -0.5460608, -0.4035342, -0.23683025, 0.25928453,
-        -0.30133945, 0.21134199, -1.1206849, 0.35819334,
-        -0.042251438, 0.260483, 0.22864093, 0.7056032,
+        0.85809034,
+        -0.96065915,
+        1.0661640,
+        -0.50903255,
+        -0.2727582,
+        -1.3675414,
+        -0.2553255,
+        -0.26907554,
+        -0.5376841,
+        -0.04640973,
+        0.66573703,
+        0.19690128,
+        -0.5460608,
+        -0.4035342,
+        -0.23683025,
+        0.25928453,
+        -0.30133945,
+        0.21134199,
+        -1.1206849,
+        0.35819334,
+        -0.042251438,
+        0.260483,
+        0.22864093,
+        0.7056032,
     ];
     const DEFAULT_H3_LATENTS_STD: [f32; 24] = [
-        1.2223774, 1.2767264, 1.6831775, 1.7549455,
-        1.5636216, 2.1941435, 0.9653138, 1.0569886,
-        0.8419489, 0.7729953, 1.8955938, 0.94684184,
-        0.79968095, 0.449889, 0.71973997, 0.6936293,
-        2.961095, 2.7694199, 3.0496185, 2.1088054,
-        3.2762263, 3.1627357, 2.2816813, 2.6127844,
+        1.2223774, 1.2767264, 1.6831775, 1.7549455, 1.5636216, 2.1941435, 0.9653138, 1.0569886,
+        0.8419489, 0.7729953, 1.8955938, 0.94684184, 0.79968095, 0.449889, 0.71973997, 0.6936293,
+        2.961095, 2.7694199, 3.0496185, 2.1088054, 3.2762263, 3.1627357, 2.2816813, 2.6127844,
     ];
     let l_mean = if st.contains("latents_mean") {
         st.read_f32_vec("latents_mean")?
@@ -745,8 +769,22 @@ pub fn decode_minimax_video_vae(
     let off_sin = align(off_cos + max_m * arch.rot_pairs * 4);
     let off_act = align(off_sin + max_m * arch.rot_pairs * 4);
     let off_qi8 = align(off_act + max_m * (3 * arch.ffn_inner + qkv_or_w1) * 2 + 4096);
-    let off_rsc = align(off_qi8 + if needs_q_scratch { max_m * arch.ffn_inner + 4096 } else { 256 });
-    let off_ci32 = align(off_rsc + if needs_q_scratch { max_m * 4 + 4096 } else { 256 });
+    let off_rsc = align(
+        off_qi8
+            + if needs_q_scratch {
+                max_m * arch.ffn_inner + 4096
+            } else {
+                256
+            },
+    );
+    let off_ci32 = align(
+        off_rsc
+            + if needs_q_scratch {
+                max_m * 4 + 4096
+            } else {
+                256
+            },
+    );
     let total_ws = align(
         off_ci32
             + if needs_q_scratch {
@@ -1166,7 +1204,10 @@ pub fn decode_minimax_video_vae(
             for j in 0..x_idx.len() {
                 let mut tile = decoded_tiles[i * x_idx.len() + j].take().unwrap();
                 if i > 0 {
-                    let st_ref = strip.as_ref().unwrap().slice_w(x_idx[j], x_idx[j] + x_len[j]);
+                    let st_ref = strip
+                        .as_ref()
+                        .unwrap()
+                        .slice_w(x_idx[j], x_idx[j] + x_len[j]);
                     tile = blend_h(&st_ref, &tile, y_overlap[i - 1]);
                 }
                 if j > 0 {
@@ -1182,9 +1223,8 @@ pub fn decode_minimax_video_vae(
                 let keep_h = if i < y_idx.len() - 1 {
                     let ov_h = y_overlap[i];
                     let h0 = tile.h - ov_h;
-                    let ns = new_strip.get_or_insert_with(|| {
-                        Tensor4D::zeros(OUT_CHANNELS, clip_f, ov_h, out_w)
-                    });
+                    let ns = new_strip
+                        .get_or_insert_with(|| Tensor4D::zeros(OUT_CHANNELS, clip_f, ov_h, out_w));
                     let ns_plane = ov_h * out_w;
                     let tile_plane = tile.h * tile.w;
                     ns.data

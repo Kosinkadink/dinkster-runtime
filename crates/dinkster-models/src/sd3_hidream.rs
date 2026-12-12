@@ -19,14 +19,12 @@ use dinkster_kernels::{
     EpilogueMode, InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware;
 use dinkster_nn::{
-    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear,
-    par_copy_bytes, BlobBuilder, BlobSink, BlockStreamer, LinearEncoding, LinearScratch,
-    LinearSpec,
+    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, par_copy_bytes,
+    BlobBuilder, BlobSink, BlockStreamer, LinearEncoding, LinearScratch, LinearSpec,
 };
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
@@ -40,8 +38,8 @@ const SD3_QK_RMS_EPS: f32 = 1e-6;
 const HIDREAM_LN_EPS: f32 = 1e-6;
 const HIDREAM_RMS_EPS: f32 = 1e-5;
 
-fn upload_stem_vmm(backend: &Arc<CudaBackend>, stem_bytes: &[u8]) -> Result<VmmAllocation> {
-    let vmm = VmmAllocation::alloc(backend, stem_bytes.len().max(4096))?;
+fn upload_stem_vmm(backend: &Arc<CudaBackend>, stem_bytes: &[u8]) -> Result<ResidentWeights> {
+    let vmm = ResidentWeights::alloc(backend, stem_bytes.len().max(4096))?;
     if !stem_bytes.is_empty() {
         let chunk_cap = stem_bytes.len().min(32 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -90,7 +88,10 @@ fn pack_conv2d_patch_embed_as_linear(
         return pack_linear(st, prefix, DType::BF16, None, builder);
     }
     if meta.shape.len() != 4 {
-        bail!("Expected 2D or 4D patch embed weight at {w_key}, got {:?}", meta.shape);
+        bail!(
+            "Expected 2D or 4D patch embed weight at {w_key}, got {:?}",
+            meta.shape
+        );
     }
     let out_features = meta.shape[0];
     let in_features = meta.shape[1] * meta.shape[2] * meta.shape[3];
@@ -189,7 +190,12 @@ struct Sd3StemHooks {
 }
 
 pub fn detect_sd3_prefix(st: &SafetensorsFile) -> Option<&'static str> {
-    for cand in ["model.diffusion_model.", "diffusion_model.", "transformer.", ""] {
+    for cand in [
+        "model.diffusion_model.",
+        "diffusion_model.",
+        "transformer.",
+        "",
+    ] {
         if st.contains(&format!("{cand}x_embedder.proj.weight"))
             && st.contains(&format!("{cand}joint_blocks.0.x_block.attn.qkv.weight"))
             && st.contains(&format!("{cand}context_embedder.weight"))
@@ -235,8 +241,7 @@ fn build_sd3_2d_sincos_pos_embed_bf16(h_p: usize, w_p: usize, dim: usize) -> Vec
 
 pub struct Sd3MmditEngine {
     backend: Arc<CudaBackend>,
-    stem_head_vmm: VmmAllocation,
-    stem_head_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_head_vmm: ResidentWeights,
     parked: bool,
 
     in_channels: usize,
@@ -316,21 +321,29 @@ impl Sd3MmditEngine {
 
         let mut stem_builder = BlobBuilder::with_capacity(64 << 20);
         let mut hook_targets = Vec::new();
-        let push_single = |targets: &mut Vec<LayerTargetDesc>, name: String, sp: &LinearSpec| -> usize {
-            let id = targets.len();
-            targets.push(LayerTargetDesc::single(
-                name.clone(),
-                name,
-                sp.in_features,
-                sp.out_features,
-                false,
-            ));
-            id
-        };
+        let push_single =
+            |targets: &mut Vec<LayerTargetDesc>, name: String, sp: &LinearSpec| -> usize {
+                let id = targets.len();
+                targets.push(LayerTargetDesc::single(
+                    name.clone(),
+                    name,
+                    sp.in_features,
+                    sp.out_features,
+                    false,
+                ));
+                id
+            };
 
-        let x_embedder =
-            pack_conv2d_patch_embed_as_linear(st, &format!("{pfx}x_embedder.proj"), &mut stem_builder)?;
-        let hk_x_emb = push_single(&mut hook_targets, "x_embedder.proj".to_string(), &x_embedder);
+        let x_embedder = pack_conv2d_patch_embed_as_linear(
+            st,
+            &format!("{pfx}x_embedder.proj"),
+            &mut stem_builder,
+        )?;
+        let hk_x_emb = push_single(
+            &mut hook_targets,
+            "x_embedder.proj".to_string(),
+            &x_embedder,
+        );
 
         let context_embedder = pack_linear(
             st,
@@ -362,7 +375,10 @@ impl Sd3MmditEngine {
         )?;
         let hk_t0 = push_single(&mut hook_targets, "t_embedder.mlp.0".to_string(), &t_fc0);
         let hk_t2 = push_single(&mut hook_targets, "t_embedder.mlp.2".to_string(), &t_fc2);
-        let t_embedder = Sd3MlpEmbedder { fc0: t_fc0, fc2: t_fc2 };
+        let t_embedder = Sd3MlpEmbedder {
+            fc0: t_fc0,
+            fc2: t_fc2,
+        };
 
         let (adm_in_channels, y_embedder, hk_y0, hk_y2) =
             if st.contains(&format!("{pfx}y_embedder.mlp.0.weight")) {
@@ -433,7 +449,9 @@ impl Sd3MmditEngine {
         let stem_head_vmm = upload_stem_vmm(backend, &stem_vec)?;
 
         let mut depth = 0usize;
-        while st.contains(&format!("{pfx}joint_blocks.{depth}.x_block.attn.qkv.weight")) {
+        while st.contains(&format!(
+            "{pfx}joint_blocks.{depth}.x_block.attn.qkv.weight"
+        )) {
             depth += 1;
         }
         if depth == 0 {
@@ -516,56 +534,51 @@ impl Sd3MmditEngine {
                 &mut w,
             )?;
 
-            let (x_attn2, hk_a2_qkv, hk_a2_proj) =
-                if st.contains(&format!("{bp}.x_block.attn2.qkv.weight")) {
-                    has_dual_self_attn = true;
-                    let qkv2 = pack_linear(
-                        st,
-                        &format!("{bp}.x_block.attn2.qkv"),
-                        DType::BF16,
-                        None,
-                        &mut w,
-                    )?;
-                    let lq2 = pack_optional_rmsnorm_bf16(
-                        st,
-                        &format!("{bp}.x_block.attn2.ln_q"),
-                        &mut w,
-                    )?;
-                    let lk2 = pack_optional_rmsnorm_bf16(
-                        st,
-                        &format!("{bp}.x_block.attn2.ln_k"),
-                        &mut w,
-                    )?;
-                    let pr2 = pack_linear(
-                        st,
-                        &format!("{bp}.x_block.attn2.proj"),
-                        DType::BF16,
-                        None,
-                        &mut w,
-                    )?;
-                    let hq = push_single(
-                        &mut hook_targets,
-                        format!("joint_blocks.{bi}.x_block.attn2.qkv"),
-                        &qkv2,
-                    );
-                    let hp = push_single(
-                        &mut hook_targets,
-                        format!("joint_blocks.{bi}.x_block.attn2.proj"),
-                        &pr2,
-                    );
-                    (
-                        Some(Sd3SelfAttn2Spec {
-                            qkv: qkv2,
-                            ln_q_off: lq2,
-                            ln_k_off: lk2,
-                            proj: pr2,
-                        }),
-                        Some(hq),
-                        Some(hp),
-                    )
-                } else {
-                    (None, None, None)
-                };
+            let (x_attn2, hk_a2_qkv, hk_a2_proj) = if st
+                .contains(&format!("{bp}.x_block.attn2.qkv.weight"))
+            {
+                has_dual_self_attn = true;
+                let qkv2 = pack_linear(
+                    st,
+                    &format!("{bp}.x_block.attn2.qkv"),
+                    DType::BF16,
+                    None,
+                    &mut w,
+                )?;
+                let lq2 =
+                    pack_optional_rmsnorm_bf16(st, &format!("{bp}.x_block.attn2.ln_q"), &mut w)?;
+                let lk2 =
+                    pack_optional_rmsnorm_bf16(st, &format!("{bp}.x_block.attn2.ln_k"), &mut w)?;
+                let pr2 = pack_linear(
+                    st,
+                    &format!("{bp}.x_block.attn2.proj"),
+                    DType::BF16,
+                    None,
+                    &mut w,
+                )?;
+                let hq = push_single(
+                    &mut hook_targets,
+                    format!("joint_blocks.{bi}.x_block.attn2.qkv"),
+                    &qkv2,
+                );
+                let hp = push_single(
+                    &mut hook_targets,
+                    format!("joint_blocks.{bi}.x_block.attn2.proj"),
+                    &pr2,
+                );
+                (
+                    Some(Sd3SelfAttn2Spec {
+                        qkv: qkv2,
+                        ln_q_off: lq2,
+                        ln_k_off: lk2,
+                        proj: pr2,
+                    }),
+                    Some(hq),
+                    Some(hp),
+                )
+            } else {
+                (None, None, None)
+            };
 
             let ctx_adaln = pack_linear(
                 st,
@@ -626,7 +639,14 @@ impl Sd3MmditEngine {
                     format!("joint_blocks.{bi}.context_block.mlp.fc2"),
                     &cf2,
                 );
-                (Some(cp), Some(cf1), Some(cf2), Some(hcp), Some(hf1), Some(hf2))
+                (
+                    Some(cp),
+                    Some(cf1),
+                    Some(cf2),
+                    Some(hcp),
+                    Some(hf1),
+                    Some(hf2),
+                )
             };
 
             host_blobs.push(w.finish_vec());
@@ -705,7 +725,6 @@ impl Sd3MmditEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_head_vmm,
-            stem_head_mirror: None,
             parked: false,
             in_channels,
             out_channels,
@@ -824,7 +843,12 @@ impl Sd3MmditEngine {
         full_hp: usize,
         full_wp: usize,
     ) -> Result<*const c_void> {
-        let key = (h_p ^ (full_hp << 16), w_p ^ (full_wp << 16), y_off_p, x_off_p);
+        let key = (
+            h_p ^ (full_hp << 16),
+            w_p ^ (full_wp << 16),
+            y_off_p,
+            x_off_p,
+        );
         if self.pos_crop_key == key && self.pos_crop_vmm.is_some() {
             return Ok(self.pos_crop_vmm.as_ref().unwrap().as_ptr());
         }
@@ -913,6 +937,8 @@ impl Sd3MmditEngine {
         if self.parked {
             self.resume_on_gpu(512 << 20)?;
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_head_vmm.pin()?;
         let p = self.patch_size;
         let h_p = h_orig / p;
         let w_p = w_orig / p;
@@ -1009,7 +1035,7 @@ impl Sd3MmditEngine {
             .unwrap_or(4096);
 
         let s_base = self.ensure_scratch(cur)?;
-        let stem_base = self.stem_head_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
         let hook_mid = s_base.add(off_hook_mid) as *mut c_void;
         let lscratch = LinearScratch {
@@ -1246,8 +1272,11 @@ impl Sd3MmditEngine {
             .as_ref()
             .map(|h| h.active_hook_bitmask() & 0xFFFF)
             .unwrap_or(0);
-        let sig =
-            (hook_mask << 48) | ((b as u64) << 44) | ((s_txt as u64) << 28) | ((h_p as u64) << 14) | (w_p as u64);
+        let sig = (hook_mask << 48)
+            | ((b as u64) << 44)
+            | ((s_txt as u64) << 28)
+            | ((h_p as u64) << 14)
+            | (w_p as u64);
         let graph_sig = if self.warmed_sigs.contains(&sig) {
             Some(sig)
         } else {
@@ -1307,7 +1336,8 @@ impl Sd3MmditEngine {
             }
             if let Some(wq) = ln_q {
                 for bi in 0..rows_b {
-                    let qp = dst_q.add((bi * dst_b_stride_elems + dst_tok_off_elems) * 2) as *mut c_void;
+                    let qp =
+                        dst_q.add((bi * dst_b_stride_elems + dst_tok_off_elems) * 2) as *mut c_void;
                     dk_rms_norm_bf16(
                         qp,
                         wq,
@@ -1322,7 +1352,8 @@ impl Sd3MmditEngine {
             }
             if let Some(wk) = ln_k {
                 for bi in 0..rows_b {
-                    let kp = dst_k.add((bi * dst_b_stride_elems + dst_tok_off_elems) * 2) as *mut c_void;
+                    let kp =
+                        dst_k.add((bi * dst_b_stride_elems + dst_tok_off_elems) * 2) as *mut c_void;
                     dk_rms_norm_bf16(
                         kp,
                         wk,
@@ -1832,7 +1863,12 @@ impl Sd3MmditEngine {
                     false,
                 )?;
             }
-            dk_gelu_tanh_bf16(mlp_mid_ptr, mlp_mid_ptr, (b * s_img * mlp_d) as i64, b_stream);
+            dk_gelu_tanh_bf16(
+                mlp_mid_ptr,
+                mlp_mid_ptr,
+                (b * s_img * mlp_d) as i64,
+                b_stream,
+            );
             exec_linear(
                 be,
                 &blk.x_mlp_fc2,
@@ -2191,11 +2227,7 @@ impl ParkableStage for Sd3MmditEngine {
         }
         self.pos_crop_key = (0, 0, 0, 0);
         freed += self.streamer.park_to_pinned_host()?;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.stem_head_vmm,
-            &mut self.stem_head_mirror,
-        )?;
+        freed += self.stem_head_vmm.park()?;
         self.parked = true;
         Ok(freed)
     }
@@ -2203,11 +2235,7 @@ impl ParkableStage for Sd3MmditEngine {
         if !self.parked {
             return Ok(self.mapped_vmm_bytes());
         }
-        let mut mapped = resume_vmm_from_mirror(
-            &self.backend,
-            &mut self.stem_head_vmm,
-            &self.stem_head_mirror,
-        )?;
+        let mut mapped = self.stem_head_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
@@ -2270,8 +2298,9 @@ enum HiDreamBlockSpec {
 
 pub fn detect_hidream_prefix(st: &SafetensorsFile) -> Option<&'static str> {
     for cand in ["model.diffusion_model.", "diffusion_model.", ""] {
-        if st.contains(&format!("{cand}double_stream_blocks.0.block.attn1.to_q.weight"))
-            && st.contains(&format!("{cand}caption_projection.0.linear.weight"))
+        if st.contains(&format!(
+            "{cand}double_stream_blocks.0.block.attn1.to_q.weight"
+        )) && st.contains(&format!("{cand}caption_projection.0.linear.weight"))
         {
             return Some(cand);
         }
@@ -2320,8 +2349,7 @@ fn pack_hidream_moe(
 
 pub struct HiDreamEngine {
     backend: Arc<CudaBackend>,
-    stem_head_vmm: VmmAllocation,
-    stem_head_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_head_vmm: ResidentWeights,
     parked: bool,
 
     in_channels: usize,
@@ -2557,8 +2585,13 @@ impl HiDreamEngine {
             let k_rms_t_off =
                 pack_optional_rmsnorm_bf16(st, &format!("{bp}.attn1.k_rms_norm_t"), &mut w)?
                     .context("Missing k_rms_norm_t in HiDream double block")?;
-            let out_t =
-                pack_linear(st, &format!("{bp}.attn1.to_out_t"), DType::BF16, None, &mut w)?;
+            let out_t = pack_linear(
+                st,
+                &format!("{bp}.attn1.to_out_t"),
+                DType::BF16,
+                None,
+                &mut w,
+            )?;
 
             let ff_t = pack_hidream_swiglu(st, &format!("{bp}.ff_t"), &mut w)?;
             let ff_i = pack_hidream_moe(st, &format!("{bp}.ff_i"), &mut w)?;
@@ -2627,7 +2660,6 @@ impl HiDreamEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_head_vmm,
-            stem_head_mirror: None,
             parked: false,
             in_channels,
             out_channels,
@@ -2845,7 +2877,7 @@ impl HiDreamEngine {
         x_norm_dev: *const c_void, // [rows, D] BF16
         rows: usize,
         d: usize,
-        gate_out_dev: *mut c_void, // [rows, 4] BF16
+        gate_out_dev: *mut c_void,   // [rows, 4] BF16
         expert_out_dev: *mut c_void, // [rows, D] BF16
         mid_2x: *mut c_void,
         mid_1x: *mut c_void,
@@ -2896,14 +2928,8 @@ impl HiDreamEngine {
             bytemuck::cast_slice_mut::<u16, u8>(&mut gate_host),
             gate_out_dev,
         )?;
-        be.d2h_copy_sync(
-            bytemuck::cast_slice_mut::<u16, u8>(&mut x_host),
-            x_norm_dev,
-        )?;
-        be.d2h_copy_sync(
-            bytemuck::cast_slice_mut::<u16, u8>(&mut out_host),
-            out_dev,
-        )?;
+        be.d2h_copy_sync(bytemuck::cast_slice_mut::<u16, u8>(&mut x_host), x_norm_dev)?;
+        be.d2h_copy_sync(bytemuck::cast_slice_mut::<u16, u8>(&mut out_host), out_dev)?;
         be.sync_compute()?;
 
         let mut buckets: Vec<Vec<(usize, f32)>> = vec![Vec::with_capacity(rows / 2 + 16); n_exp];
@@ -2957,10 +2983,7 @@ impl HiDreamEngine {
             for &(r, _) in items {
                 gather_in.extend_from_slice(&x_host[r * d..(r + 1) * d]);
             }
-            be.h2d_copy_sync(
-                expert_out_dev,
-                bytemuck::cast_slice::<u16, u8>(&gather_in),
-            )?;
+            be.h2d_copy_sync(expert_out_dev, bytemuck::cast_slice::<u16, u8>(&gather_in))?;
             Self::exec_swiglu_spec(
                 be,
                 &moe.experts[ei],
@@ -3012,6 +3035,8 @@ impl HiDreamEngine {
         if self.parked {
             self.resume_on_gpu(512 << 20)?;
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_head_vmm.pin()?;
         let p = self.patch_size;
         let has_edit = self.edit_image_cond.is_some();
         let w_cat = if has_edit { w_orig * 2 } else { w_orig };
@@ -3130,7 +3155,7 @@ impl HiDreamEngine {
         cur += align(max_rows * max_k.max(2 * d) * 2 + 65536);
 
         let s_base = self.ensure_scratch(cur)?;
-        let stem_base = self.stem_head_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
         let lscratch = LinearScratch {
             q_act_i8: s_base.add(off_q_i8) as *mut i8,
@@ -3157,8 +3182,9 @@ impl HiDreamEngine {
                 let cbi = bi.min(cb.saturating_sub(1));
                 for ci in 0..self.in_channels {
                     for yi in 0..h_orig {
-                        let dst_row = s_base
-                            .add(off_x_cat + ((bi * self.in_channels + ci) * h_orig + yi) * (2 * row_b));
+                        let dst_row = s_base.add(
+                            off_x_cat + ((bi * self.in_channels + ci) * h_orig + yi) * (2 * row_b),
+                        );
                         let src_x = (x_dev as *const u8)
                             .add(((bi * self.in_channels + ci) * h_orig + yi) * row_b);
                         let src_c = (cond_addr as *const u8)
@@ -3436,120 +3462,121 @@ impl HiDreamEngine {
         let mid_1x_ptr = s_base.add(off_mid_1x) as *mut c_void;
 
         // Full-dim `RMSNorm(2560, eps=1e-5)` + `EmbedND` 2x2 RoPE (`has_weight=0`) + V copy
-        let prep_qkv_full_rms_rope = |be: &CudaBackend,
-                                      qkv_src: *const u8,
-                                      rows_b: usize,
-                                      seq_s: usize,
-                                      q_rms_w: *const c_void,
-                                      k_rms_w: *const c_void,
-                                      pe_sub_ptr: *const f32,
-                                      tmp_norm: *mut c_void,
-                                      dst_q: *mut u8,
-                                      dst_k: *mut u8,
-                                      dst_v: *mut u8,
-                                      dst_b_stride_elems: usize,
-                                      dst_tok_off_elems: usize| {
-            let st_s = be.compute_stream();
-            // Q -> `tmp_norm` -> full-dim RMSNorm -> RoPE into `dst_q`
-            dk_copy_2d_strided_bf16(
-                qkv_src as *const c_void,
-                (seq_s * 3 * d) as i64,
-                (3 * d) as i64,
-                tmp_norm,
-                (seq_s * d) as i64,
-                d as i64,
-                rows_b as i32,
-                seq_s as i32,
-                d as i32,
-                st_s,
-            );
-            dk_rms_norm_bf16(
-                tmp_norm,
-                q_rms_w,
-                tmp_norm,
-                (rows_b * seq_s) as i64,
-                d as i64,
-                HIDREAM_RMS_EPS,
-                0,
-                st_s,
-            );
-            dk_rms_rope_2x2_strided_bf16(
-                tmp_norm,
-                (seq_s * d) as i64,
-                d as i64,
-                std::ptr::null(),
-                pe_sub_ptr,
-                1,
-                rot_pairs as i32,
-                dst_q.add(dst_tok_off_elems * 2) as *mut c_void,
-                dst_b_stride_elems as i64,
-                d as i64,
-                rows_b as i32,
-                seq_s as i32,
-                num_heads as i32,
-                head_dim as i32,
-                0,
-                HIDREAM_RMS_EPS,
-                st_s,
-            );
+        let prep_qkv_full_rms_rope =
+            |be: &CudaBackend,
+             qkv_src: *const u8,
+             rows_b: usize,
+             seq_s: usize,
+             q_rms_w: *const c_void,
+             k_rms_w: *const c_void,
+             pe_sub_ptr: *const f32,
+             tmp_norm: *mut c_void,
+             dst_q: *mut u8,
+             dst_k: *mut u8,
+             dst_v: *mut u8,
+             dst_b_stride_elems: usize,
+             dst_tok_off_elems: usize| {
+                let st_s = be.compute_stream();
+                // Q -> `tmp_norm` -> full-dim RMSNorm -> RoPE into `dst_q`
+                dk_copy_2d_strided_bf16(
+                    qkv_src as *const c_void,
+                    (seq_s * 3 * d) as i64,
+                    (3 * d) as i64,
+                    tmp_norm,
+                    (seq_s * d) as i64,
+                    d as i64,
+                    rows_b as i32,
+                    seq_s as i32,
+                    d as i32,
+                    st_s,
+                );
+                dk_rms_norm_bf16(
+                    tmp_norm,
+                    q_rms_w,
+                    tmp_norm,
+                    (rows_b * seq_s) as i64,
+                    d as i64,
+                    HIDREAM_RMS_EPS,
+                    0,
+                    st_s,
+                );
+                dk_rms_rope_2x2_strided_bf16(
+                    tmp_norm,
+                    (seq_s * d) as i64,
+                    d as i64,
+                    std::ptr::null(),
+                    pe_sub_ptr,
+                    1,
+                    rot_pairs as i32,
+                    dst_q.add(dst_tok_off_elems * 2) as *mut c_void,
+                    dst_b_stride_elems as i64,
+                    d as i64,
+                    rows_b as i32,
+                    seq_s as i32,
+                    num_heads as i32,
+                    head_dim as i32,
+                    0,
+                    HIDREAM_RMS_EPS,
+                    st_s,
+                );
 
-            // K -> `tmp_norm` -> full-dim RMSNorm -> RoPE into `dst_k`
-            dk_copy_2d_strided_bf16(
-                qkv_src.add(d * 2) as *const c_void,
-                (seq_s * 3 * d) as i64,
-                (3 * d) as i64,
-                tmp_norm,
-                (seq_s * d) as i64,
-                d as i64,
-                rows_b as i32,
-                seq_s as i32,
-                d as i32,
-                st_s,
-            );
-            dk_rms_norm_bf16(
-                tmp_norm,
-                k_rms_w,
-                tmp_norm,
-                (rows_b * seq_s) as i64,
-                d as i64,
-                HIDREAM_RMS_EPS,
-                0,
-                st_s,
-            );
-            dk_rms_rope_2x2_strided_bf16(
-                tmp_norm,
-                (seq_s * d) as i64,
-                d as i64,
-                std::ptr::null(),
-                pe_sub_ptr,
-                1,
-                rot_pairs as i32,
-                dst_k.add(dst_tok_off_elems * 2) as *mut c_void,
-                dst_b_stride_elems as i64,
-                d as i64,
-                rows_b as i32,
-                seq_s as i32,
-                num_heads as i32,
-                head_dim as i32,
-                0,
-                HIDREAM_RMS_EPS,
-                st_s,
-            );
+                // K -> `tmp_norm` -> full-dim RMSNorm -> RoPE into `dst_k`
+                dk_copy_2d_strided_bf16(
+                    qkv_src.add(d * 2) as *const c_void,
+                    (seq_s * 3 * d) as i64,
+                    (3 * d) as i64,
+                    tmp_norm,
+                    (seq_s * d) as i64,
+                    d as i64,
+                    rows_b as i32,
+                    seq_s as i32,
+                    d as i32,
+                    st_s,
+                );
+                dk_rms_norm_bf16(
+                    tmp_norm,
+                    k_rms_w,
+                    tmp_norm,
+                    (rows_b * seq_s) as i64,
+                    d as i64,
+                    HIDREAM_RMS_EPS,
+                    0,
+                    st_s,
+                );
+                dk_rms_rope_2x2_strided_bf16(
+                    tmp_norm,
+                    (seq_s * d) as i64,
+                    d as i64,
+                    std::ptr::null(),
+                    pe_sub_ptr,
+                    1,
+                    rot_pairs as i32,
+                    dst_k.add(dst_tok_off_elems * 2) as *mut c_void,
+                    dst_b_stride_elems as i64,
+                    d as i64,
+                    rows_b as i32,
+                    seq_s as i32,
+                    num_heads as i32,
+                    head_dim as i32,
+                    0,
+                    HIDREAM_RMS_EPS,
+                    st_s,
+                );
 
-            // V -> `dst_v`
-            dk_copy_2d_strided_bf16(
-                qkv_src.add(2 * d * 2) as *const c_void,
-                (seq_s * 3 * d) as i64,
-                (3 * d) as i64,
-                dst_v.add(dst_tok_off_elems * 2) as *mut c_void,
-                dst_b_stride_elems as i64,
-                d as i64,
-                rows_b as i32,
-                seq_s as i32,
-                d as i32,
-                st_s,
-            );
-        };
+                // V -> `dst_v`
+                dk_copy_2d_strided_bf16(
+                    qkv_src.add(2 * d * 2) as *const c_void,
+                    (seq_s * 3 * d) as i64,
+                    (3 * d) as i64,
+                    dst_v.add(dst_tok_off_elems * 2) as *mut c_void,
+                    dst_b_stride_elems as i64,
+                    d as i64,
+                    rows_b as i32,
+                    seq_s as i32,
+                    d as i32,
+                    st_s,
+                );
+            };
 
         // 4. Stream all `16` double + `32` single blocks on `BlockStreamer` (`None` graph_sig because MoE routes dynamically on host)
         self.streamer.run_all(None, |bi, blk_ptr, be| {
@@ -4338,11 +4365,7 @@ impl ParkableStage for HiDreamEngine {
         self.pe_cap_bytes = 0;
         self.pe_key = (0, 0, 0);
         freed += self.streamer.park_to_pinned_host()?;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.stem_head_vmm,
-            &mut self.stem_head_mirror,
-        )?;
+        freed += self.stem_head_vmm.park()?;
         self.parked = true;
         Ok(freed)
     }
@@ -4350,11 +4373,7 @@ impl ParkableStage for HiDreamEngine {
         if !self.parked {
             return Ok(self.mapped_vmm_bytes());
         }
-        let mut mapped = resume_vmm_from_mirror(
-            &self.backend,
-            &mut self.stem_head_vmm,
-            &self.stem_head_mirror,
-        )?;
+        let mut mapped = self.stem_head_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)

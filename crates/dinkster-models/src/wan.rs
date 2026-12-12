@@ -17,7 +17,6 @@ use crate::wan_ext::{
     WanS2vSpec,
 };
 use anyhow::{bail, Context, Result};
-use dinkster_nn::control_slots::ControlScheduleDeviceTable;
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_flux_mlp_act_strided_bf16, dk_fp8_pvskip_attn_bf16,
@@ -26,9 +25,9 @@ use dinkster_kernels::{
     dk_unpatchify_3d_from_bf16, flash_attn_bf16_strided_out_checked, EpilogueMode, InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::control_slots::ControlScheduleDeviceTable;
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::{PinnedWeights, ResidentWeights};
 use dinkster_nn::window_plan::{
     Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
     WindowPlanLayer,
@@ -115,7 +114,10 @@ fn pack_wan_patch_embedding(
     let w_key = format!("{prefix}.weight");
     let meta = st.meta(&w_key)?;
     if meta.shape.len() != 5 {
-        bail!("Expected 5D Wan patch_embedding.weight, got {:?}", meta.shape);
+        bail!(
+            "Expected 5D Wan patch_embedding.weight, got {:?}",
+            meta.shape
+        );
     }
     let dim = meta.shape[0];
     let in_dim = meta.shape[1];
@@ -169,7 +171,11 @@ fn pack_wan_block_at_prefix(
 
     let (norm3_w_off, norm3_b_off) = if st.contains(&format!("{bp}.norm3.weight")) {
         (
-            Some(pack_bf16_tensor(st, &format!("{bp}.norm3.weight"), builder)?),
+            Some(pack_bf16_tensor(
+                st,
+                &format!("{bp}.norm3.weight"),
+                builder,
+            )?),
             if st.contains(&format!("{bp}.norm3.bias")) {
                 Some(pack_bf16_tensor(st, &format!("{bp}.norm3.bias"), builder)?)
             } else {
@@ -180,11 +186,31 @@ fn pack_wan_block_at_prefix(
         (None, None)
     };
 
-    let cross_q = pack_linear(st, &format!("{bp}.cross_attn.q"), DType::BF16, None, builder)?;
-    let cross_norm_q_off = pack_bf16_tensor(st, &format!("{bp}.cross_attn.norm_q.weight"), builder)?;
-    let cross_k = pack_linear(st, &format!("{bp}.cross_attn.k"), DType::BF16, None, builder)?;
-    let cross_norm_k_off = pack_bf16_tensor(st, &format!("{bp}.cross_attn.norm_k.weight"), builder)?;
-    let cross_v = pack_linear(st, &format!("{bp}.cross_attn.v"), DType::BF16, None, builder)?;
+    let cross_q = pack_linear(
+        st,
+        &format!("{bp}.cross_attn.q"),
+        DType::BF16,
+        None,
+        builder,
+    )?;
+    let cross_norm_q_off =
+        pack_bf16_tensor(st, &format!("{bp}.cross_attn.norm_q.weight"), builder)?;
+    let cross_k = pack_linear(
+        st,
+        &format!("{bp}.cross_attn.k"),
+        DType::BF16,
+        None,
+        builder,
+    )?;
+    let cross_norm_k_off =
+        pack_bf16_tensor(st, &format!("{bp}.cross_attn.norm_k.weight"), builder)?;
+    let cross_v = pack_linear(
+        st,
+        &format!("{bp}.cross_attn.v"),
+        DType::BF16,
+        None,
+        builder,
+    )?;
 
     let (cross_k_img, cross_norm_k_img_off, cross_v_img) =
         if st.contains(&format!("{bp}.cross_attn.k_img.weight")) {
@@ -213,7 +239,13 @@ fn pack_wan_block_at_prefix(
             (None, None, None)
         };
 
-    let cross_o = pack_linear(st, &format!("{bp}.cross_attn.o"), DType::BF16, None, builder)?;
+    let cross_o = pack_linear(
+        st,
+        &format!("{bp}.cross_attn.o"),
+        DType::BF16,
+        None,
+        builder,
+    )?;
     let ffn_0 = pack_linear(st, &format!("{bp}.ffn.0"), DType::BF16, None, builder)?;
     let ffn_2 = pack_linear(st, &format!("{bp}.ffn.2"), DType::BF16, None, builder)?;
 
@@ -299,8 +331,7 @@ struct WanBlockHookIds {
 
 pub struct WanEngine {
     backend: Arc<CudaBackend>,
-    stem_head_vmm: VmmAllocation,
-    stem_head_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_head_vmm: ResidentWeights,
     parked: bool,
     in_dim: usize,
     out_dim: usize,
@@ -436,8 +467,11 @@ impl WanEngine {
 
         let is_i2v = st.contains(&format!("{pfx}img_emb.proj.1.weight"));
         let img_emb = if is_i2v {
-            let norm_in_w_off =
-                pack_bf16_tensor(st, &format!("{pfx}img_emb.proj.0.weight"), &mut stem_builder)?;
+            let norm_in_w_off = pack_bf16_tensor(
+                st,
+                &format!("{pfx}img_emb.proj.0.weight"),
+                &mut stem_builder,
+            )?;
             let norm_in_b_off =
                 pack_bf16_tensor(st, &format!("{pfx}img_emb.proj.0.bias"), &mut stem_builder)?;
             let fc1 = pack_linear(
@@ -454,13 +488,17 @@ impl WanEngine {
                 None,
                 &mut stem_builder,
             )?;
-            let norm_out_w_off =
-                pack_bf16_tensor(st, &format!("{pfx}img_emb.proj.4.weight"), &mut stem_builder)?;
+            let norm_out_w_off = pack_bf16_tensor(
+                st,
+                &format!("{pfx}img_emb.proj.4.weight"),
+                &mut stem_builder,
+            )?;
             let norm_out_b_off =
                 pack_bf16_tensor(st, &format!("{pfx}img_emb.proj.4.bias"), &mut stem_builder)?;
             let emb_pos_off = if st.contains(&format!("{pfx}img_emb.emb_pos")) {
                 let m = st.meta(&format!("{pfx}img_emb.emb_pos"))?;
-                let off = pack_bf16_tensor(st, &format!("{pfx}img_emb.emb_pos"), &mut stem_builder)?;
+                let off =
+                    pack_bf16_tensor(st, &format!("{pfx}img_emb.emb_pos"), &mut stem_builder)?;
                 Some((off, m.shape[1]))
             } else {
                 None
@@ -510,7 +548,7 @@ impl WanEngine {
         let animate_spec = pack_wan_animate(st, pfx, &mut stem_builder)?;
 
         let stem_vec = stem_builder.finish_vec();
-        let stem_head_vmm = VmmAllocation::alloc(backend, stem_vec.len())?;
+        let stem_head_vmm = ResidentWeights::alloc(backend, stem_vec.len())?;
         {
             let chunk_cap = stem_vec.len().min(32 << 20).max(4096);
             let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -518,7 +556,10 @@ impl WanEngine {
             let mut off = 0usize;
             while off < stem_vec.len() {
                 let take = (stem_vec.len() - off).min(chunk_cap);
-                par_copy_bytes(&mut pinned.as_mut_slice()[..take], &stem_vec[off..off + take]);
+                par_copy_bytes(
+                    &mut pinned.as_mut_slice()[..take],
+                    &stem_vec[off..off + take],
+                );
                 stem_head_vmm.copy_from_host_async(off, &pinned.as_slice()[..take], stream)?;
                 backend.sync_compute()?;
                 off += take;
@@ -557,19 +598,27 @@ impl WanEngine {
         let mut block_caps = Vec::with_capacity(num_layers);
         for idx in 0..num_layers {
             let bp = format!("{pfx}blocks.{idx}");
-            let mut sum = estimate_packed_linear_bytes(st, &format!("{bp}.self_attn.q"), DType::BF16)?
-                + estimate_packed_linear_bytes(st, &format!("{bp}.self_attn.k"), DType::BF16)?
-                + estimate_packed_linear_bytes(st, &format!("{bp}.self_attn.v"), DType::BF16)?
-                + estimate_packed_linear_bytes(st, &format!("{bp}.self_attn.o"), DType::BF16)?
-                + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.q"), DType::BF16)?
-                + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.k"), DType::BF16)?
-                + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.v"), DType::BF16)?
-                + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.o"), DType::BF16)?
-                + estimate_packed_linear_bytes(st, &format!("{bp}.ffn.0"), DType::BF16)?
-                + estimate_packed_linear_bytes(st, &format!("{bp}.ffn.2"), DType::BF16)?;
+            let mut sum =
+                estimate_packed_linear_bytes(st, &format!("{bp}.self_attn.q"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.self_attn.k"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.self_attn.v"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.self_attn.o"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.q"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.k"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.v"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.o"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.ffn.0"), DType::BF16)?
+                    + estimate_packed_linear_bytes(st, &format!("{bp}.ffn.2"), DType::BF16)?;
             if st.contains(&format!("{bp}.cross_attn.k_img.weight")) {
-                sum += estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.k_img"), DType::BF16)?
-                    + estimate_packed_linear_bytes(st, &format!("{bp}.cross_attn.v_img"), DType::BF16)?;
+                sum += estimate_packed_linear_bytes(
+                    st,
+                    &format!("{bp}.cross_attn.k_img"),
+                    DType::BF16,
+                )? + estimate_packed_linear_bytes(
+                    st,
+                    &format!("{bp}.cross_attn.v_img"),
+                    DType::BF16,
+                )?;
             }
             if let Some(vi) = vace_idx_for_layer(idx) {
                 let vp = format!("{pfx}vace_blocks.{vi}");
@@ -585,7 +634,11 @@ impl WanEngine {
                     + estimate_packed_linear_bytes(st, &format!("{vp}.ffn.2"), DType::BF16)?
                     + estimate_packed_linear_bytes(st, &format!("{vp}.after_proj"), DType::BF16)?;
                 if st.contains(&format!("{vp}.before_proj.weight")) {
-                    sum += estimate_packed_linear_bytes(st, &format!("{vp}.before_proj"), DType::BF16)?;
+                    sum += estimate_packed_linear_bytes(
+                        st,
+                        &format!("{vp}.before_proj"),
+                        DType::BF16,
+                    )?;
                 }
             }
             block_caps.push(sum + (4 << 20));
@@ -617,9 +670,9 @@ impl WanEngine {
                 .as_ref()
                 .map(|s| {
                     s.final_linear.needs_quant_scratch()
-                        || s.injectors
-                            .iter()
-                            .any(|inj| inj.q.needs_quant_scratch() || inj.adain_linear.needs_quant_scratch())
+                        || s.injectors.iter().any(|inj| {
+                            inj.q.needs_quant_scratch() || inj.adain_linear.needs_quant_scratch()
+                        })
                 })
                 .unwrap_or(false)
             || animate_spec
@@ -640,8 +693,16 @@ impl WanEngine {
                 || blk.cross_o.needs_quant_scratch()
                 || blk.ffn_0.needs_quant_scratch()
                 || blk.ffn_2.needs_quant_scratch()
-                || blk.cross_k_img.as_ref().map(|x| x.needs_quant_scratch()).unwrap_or(false)
-                || blk.cross_v_img.as_ref().map(|x| x.needs_quant_scratch()).unwrap_or(false)
+                || blk
+                    .cross_k_img
+                    .as_ref()
+                    .map(|x| x.needs_quant_scratch())
+                    .unwrap_or(false)
+                || blk
+                    .cross_v_img
+                    .as_ref()
+                    .map(|x| x.needs_quant_scratch())
+                    .unwrap_or(false)
             {
                 has_int8 = true;
                 break;
@@ -661,7 +722,11 @@ impl WanEngine {
             idx
         };
         let stem_hook_ids = WanStemHookIds {
-            patch_emb: push_single("patch_emb".into(), "patch_embedding".into(), &patch_embedding),
+            patch_emb: push_single(
+                "patch_emb".into(),
+                "patch_embedding".into(),
+                &patch_embedding,
+            ),
             text_0: push_single("text.0".into(), "text_embedding.0".into(), &text_emb_0),
             text_2: push_single("text.2".into(), "text_embedding.2".into(), &text_emb_2),
             time_0: push_single("time.0".into(), "time_embedding.0".into(), &time_emb_0),
@@ -800,7 +865,6 @@ impl WanEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_head_vmm,
-            stem_head_mirror: None,
             parked: false,
             in_dim,
             out_dim,
@@ -936,15 +1000,18 @@ impl WanEngine {
         self.vace_in_dim
     }
 
-    pub(crate) fn stem_time_specs(&self) -> (*const c_void, &LinearSpec, &LinearSpec) {
-        (
-            self.stem_head_vmm.as_ptr(),
+    pub(crate) fn stem_time_specs(&self) -> Result<(PinnedWeights, &LinearSpec, &LinearSpec)> {
+        Ok((
+            self.stem_head_vmm.pin()?,
             &self.time_emb_0,
             &self.time_emb_2,
-        )
+        ))
     }
 
-    pub unsafe fn set_vace_schedule_tables(&mut self, tables: Vec<*const ControlScheduleDeviceTable>) {
+    pub unsafe fn set_vace_schedule_tables(
+        &mut self,
+        tables: Vec<*const ControlScheduleDeviceTable>,
+    ) {
         self.vace_schedule_tables = tables;
     }
 
@@ -954,7 +1021,10 @@ impl WanEngine {
                 .resize_with(self.num_layers, Vec::new);
         }
         for &(bi, op) in ops {
-            if bi < self.modulated_block_ops.len() && op.src_bf16_addr != 0 && !op.table_ptr.is_null() {
+            if bi < self.modulated_block_ops.len()
+                && op.src_bf16_addr != 0
+                && !op.table_ptr.is_null()
+            {
                 self.modulated_block_ops[bi].push(op);
             }
         }
@@ -1162,13 +1232,7 @@ impl WanEngine {
         y_patch_off: f32,
         x_patch_off: f32,
     ) -> Result<*const f32> {
-        let full_key = (
-            f_p,
-            h_p,
-            w_p,
-            y_patch_off.to_bits(),
-            x_patch_off.to_bits(),
-        );
+        let full_key = (f_p, h_p, w_p, y_patch_off.to_bits(), x_patch_off.to_bits());
         if self.pe_key == full_key && self.pe_vmm.is_some() {
             return Ok(self.pe_vmm.as_ref().unwrap().as_ptr() as *const f32);
         }
@@ -1240,6 +1304,8 @@ impl WanEngine {
         hook_mid_ptr: *mut c_void,
         lscratch: &LinearScratch,
     ) -> Result<()> {
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_head_vmm.pin()?;
         let active_cross_hooks = self.has_active_cross_kv_hooks();
         let active_text_emb_hooks = self
             .hook_rt
@@ -1295,7 +1361,8 @@ impl WanEngine {
         } else {
             0
         };
-        let total_needed = (txt_bytes + clip_bytes + self.num_layers * per_layer_kv_bytes).max(4096);
+        let total_needed =
+            (txt_bytes + clip_bytes + self.num_layers * per_layer_kv_bytes).max(4096);
         if self.ctx_cache_cap < total_needed {
             if self.ctx_cache_vmm.is_some() {
                 self.backend.sync_compute()?;
@@ -1308,7 +1375,7 @@ impl WanEngine {
         }
 
         let c_base = self.ctx_cache_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-        let stem_base = self.stem_head_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
 
         // 1. `ctx_emb = text_embedding.2(gelu_tanh(text_embedding.0(context)))` -> `c_base[0..txt_bytes]`
@@ -1407,7 +1474,12 @@ impl WanEngine {
                 let stem_u8 = stem_base as *const u8;
                 let clip_in = if let Some((ep_off, max_tok)) = ie.emb_pos_off {
                     let use_tok = s_clip.min(max_tok);
-                    dinkster_hal::d2d_copy_async(tmp_buf_a, clip_fea_bf16_dev, b_ctx * s_clip * 1280 * 2, stream)?;
+                    dinkster_hal::d2d_copy_async(
+                        tmp_buf_a,
+                        clip_fea_bf16_dev,
+                        b_ctx * s_clip * 1280 * 2,
+                        stream,
+                    )?;
                     for bi in 0..b_ctx {
                         dk_add_inplace_bf16(
                             (tmp_buf_a as *mut u8).add(bi * s_clip * 1280 * 2) as *mut c_void,
@@ -1703,7 +1775,8 @@ impl WanEngine {
                         self.backend.sync_compute()?;
                     }
                     self.window_ws = None;
-                    self.window_ws = Some(GpuWindowMergeWorkspace::alloc(&self.backend, out_shape)?);
+                    self.window_ws =
+                        Some(GpuWindowMergeWorkspace::alloc(&self.backend, out_shape)?);
                 }
                 let t0 = timesteps_host.first().copied().unwrap_or(0.0);
                 let step_i = match self.window_last_t {
@@ -1783,10 +1856,12 @@ impl WanEngine {
                         y_off,
                         x_off,
                     )?;
-                    self.window_ws
-                        .as_mut()
-                        .unwrap()
-                        .scatter_add_joint_window(jw, sub_out_ptr, 0, DType::BF16)?;
+                    self.window_ws.as_mut().unwrap().scatter_add_joint_window(
+                        jw,
+                        sub_out_ptr,
+                        0,
+                        DType::BF16,
+                    )?;
                 }
                 self.window_ws
                     .as_ref()
@@ -2649,6 +2724,8 @@ impl WanEngine {
         y_patch_off: f32,
         x_patch_off: f32,
     ) -> Result<()> {
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_head_vmm.pin()?;
         let (pt, ph, pw) = self.patch_size;
         let f_p = f_orig.div_ceil(pt);
         let h_p = h_orig.div_ceil(ph);
@@ -2689,17 +2766,23 @@ impl WanEngine {
         };
 
         let n_vace = vace_opt.as_ref().map(|(_, _, s)| s.len()).unwrap_or(0);
-        let max_patch_in_feat = self
-            .patch_embedding
-            .in_features
-            .max(self.vace_patch_embedding.as_ref().map(|v| v.in_features).unwrap_or(0));
+        let max_patch_in_feat = self.patch_embedding.in_features.max(
+            self.vace_patch_embedding
+                .as_ref()
+                .map(|v| v.in_features)
+                .unwrap_or(0),
+        );
 
         let max_rows = (b * s_vid).max(b_ctx * s_txt.max(s_clip).max(1));
         let mut cur = 0usize;
         let off_x = cur;
         cur += align(b * s_vid * d * 2);
         let off_x_orig = cur;
-        cur += if n_vace > 0 { align(b * s_vid * d * 2) } else { 0 };
+        cur += if n_vace > 0 {
+            align(b * s_vid * d * 2)
+        } else {
+            0
+        };
         let off_vace_c = cur;
         cur += if n_vace > 0 {
             align(n_vace * b * s_vid * d * 2)
@@ -2719,7 +2802,9 @@ impl WanEngine {
 
         let off_norm_buf = cur;
         let norm_d = d.max(1280);
-        cur += align((max_rows + 128 * b) * norm_d * 2 + max_rows * (norm_d / 8) + b * norm_d * 16 + 65536);
+        cur += align(
+            (max_rows + 128 * b) * norm_d * 2 + max_rows * (norm_d / 8) + b * norm_d * 16 + 65536,
+        );
         let off_qkv_or_ff = cur; // [max_rows, max(3*d, ffn_dim)]
         cur += align(max_rows * (3 * d).max(self.ffn_dim) * 2);
         let off_q_buf = cur;
@@ -2734,11 +2819,23 @@ impl WanEngine {
         let max_k = self.ffn_dim.max(self.text_dim).max(d);
         let max_n = (3 * d).max(self.ffn_dim).max(6 * d);
         let off_q_i8 = cur;
-        cur += if self.has_int8 { align(max_rows * max_k + 4096) } else { 4096 };
+        cur += if self.has_int8 {
+            align(max_rows * max_k + 4096)
+        } else {
+            4096
+        };
         let off_row_sc = cur;
-        cur += if self.has_int8 { align(max_rows * 4 + 4096) } else { 4096 };
+        cur += if self.has_int8 {
+            align(max_rows * 4 + 4096)
+        } else {
+            4096
+        };
         let off_c_i32 = cur;
-        cur += if self.has_int8 { align((max_rows * max_n * 4).max(48 << 20)) } else { 4096 };
+        cur += if self.has_int8 {
+            align((max_rows * max_n * 4).max(48 << 20))
+        } else {
+            4096
+        };
         let off_act_buf = cur;
         cur += if self.has_int8 {
             align(max_rows * (3 * max_k + max_n).max(2 * d) * 2)
@@ -2753,8 +2850,7 @@ impl WanEngine {
             .unwrap_or(4096);
         let has_cam_active =
             self.camera_adapter.is_some() && self.active_camera_nhwc_bf16.is_some();
-        let has_s2v_audio_active =
-            self.s2v_spec.is_some() && self.active_s2v_audio_f32.is_some();
+        let has_s2v_audio_active = self.s2v_spec.is_some() && self.active_s2v_audio_f32.is_some();
         let has_anim_face_active =
             self.animate_spec.is_some() && self.active_animate_face_f32.is_some();
         let off_cam_in = cur;
@@ -2811,7 +2907,7 @@ impl WanEngine {
             &lscratch,
         )?;
 
-        let stem_base = self.stem_head_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
 
         // 2. Patchify 3D `x_dev` `[B, C_in, F, H, W]` -> `patch_embedding` -> `x_buf` `[B, S_vid, dim]`
@@ -3040,7 +3136,9 @@ impl WanEngine {
         }
 
         // 2b. Optional VACE patchification (`vace_ctx [B, N_vace, vace_in_dim, F, H, W]` -> `c[0..N_vace] [B, S_vid, dim]`)
-        if let (Some((vace_dev, vace_dt, _)), Some(ref vpe)) = (vace_opt, &self.vace_patch_embedding) {
+        if let (Some((vace_dev, vace_dt, _)), Some(ref vpe)) =
+            (vace_opt, &self.vace_patch_embedding)
+        {
             dinkster_hal::d2d_copy_async(
                 s_base.add(off_x_orig) as *mut c_void,
                 s_base.add(off_x) as *const c_void,
@@ -3783,7 +3881,7 @@ impl ParkableStage for WanEngine {
             freed += v.mapped_bytes();
         }
         self.window_sub_cap = 0;
-        freed += park_vmm_with_mirror(&self.backend, &mut self.stem_head_vmm, &mut self.stem_head_mirror)?;
+        freed += self.stem_head_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -3794,7 +3892,7 @@ impl ParkableStage for WanEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += resume_vmm_from_mirror(&self.backend, &mut self.stem_head_vmm, &self.stem_head_mirror)?;
+        mapped += self.stem_head_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
@@ -3835,7 +3933,8 @@ impl WanConditioning {
             b_ctx,
             s_txt,
             ctx_fp: fp,
-            clip_fea_bf16: clip_f32.map(|cf| Arc::new(cf.iter().map(|&v| bf16::from_f32(v)).collect())),
+            clip_fea_bf16: clip_f32
+                .map(|cf| Arc::new(cf.iter().map(|&v| bf16::from_f32(v)).collect())),
             s_clip,
         }
     }
@@ -3892,7 +3991,11 @@ impl dinkster_samplers::multigpu::MultiGpuRankEvaluator for WanRankWorker {
         let off_x = 0usize;
         let off_ctx = align(primary_x.len() * 4);
         let off_clip = align(off_ctx + cond.context_bf16.len() * 2);
-        let clip_bytes = cond.clip_fea_bf16.as_ref().map(|c| c.len() * 2).unwrap_or(0);
+        let clip_bytes = cond
+            .clip_fea_bf16
+            .as_ref()
+            .map(|c| c.len() * 2)
+            .unwrap_or(0);
         let off_out = align(off_clip + clip_bytes + 256);
         let total = off_out + align(out_primary.len() * 4);
         let aligned_cap = (total + 4095) & !4095;
@@ -3971,11 +4074,14 @@ impl WanMultiGpuEngine {
         let pw = pe_meta.shape[4];
         let head_meta = st_probe.meta(&format!("{pfx}head.head.weight"))?;
         let out_dim = head_meta.shape[0] / (pt * ph * pw);
-        let text_dim = st_probe.meta(&format!("{pfx}text_embedding.0.weight"))?.shape[1];
+        let text_dim = st_probe
+            .meta(&format!("{pfx}text_embedding.0.weight"))?
+            .shape[1];
         drop(st_probe);
 
-        let workgroup =
-            dinkster_samplers::multigpu::PersistentDiffusionWorkgroup::spawn(num_gpus, move |rank| {
+        let workgroup = dinkster_samplers::multigpu::PersistentDiffusionWorkgroup::spawn(
+            num_gpus,
+            move |rank| {
                 let t0 = std::time::Instant::now();
                 let be = CudaBackend::new_on_device(rank, per_gpu_budget_bytes)?;
                 be.bind_thread();
@@ -3987,7 +4093,8 @@ impl WanMultiGpuEngine {
                     io_cap: 0,
                     load_s: t0.elapsed().as_secs_f64(),
                 })
-            })?;
+            },
+        )?;
 
         Ok(Self {
             workgroup,

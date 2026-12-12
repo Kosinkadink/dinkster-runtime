@@ -19,20 +19,19 @@
 
 use crate::unet::{ConvUNetEngine, UnetAttentionHook};
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{CudaBackend, DType, VmmAllocation};
 use dinkster_kernels::{
     dk_adain_spatial_blend_bf16, dk_add_inplace_f32, dk_cast_bf16_to_f32, dk_cast_f32_to_bf16,
     dk_copy_2d_strided_bf16, dk_gelu_exact_bf16, dk_layer_norm_f32, dk_layernorm_adaln_bf16,
     dk_patchify_2d_nchw_f32, dk_scale_bf16, dk_scaled_add_bf16, dk_silu_bf16, dk_strided_sdpa_f32,
     dk_vision_act_f32, flash_attn_bf16_checked, EpilogueMode, InputAct,
 };
-use dinkster_nn::control_slots::{ControlMaskVolume, ControlScheduleDeviceTable, ControlSlotEnvelope};
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
+use dinkster_nn::control_slots::{
+    ControlMaskVolume, ControlScheduleDeviceTable, ControlSlotEnvelope,
 };
-use dinkster_nn::{
-    exec_linear, pack_linear, BlobBuilder, BlobSink, LinearScratch, LinearSpec,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
+use dinkster_nn::{exec_linear, pack_linear, BlobBuilder, BlobSink, LinearScratch, LinearSpec};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use std::collections::HashMap;
@@ -62,7 +61,9 @@ fn pack_dense_f32_linear_raw(
     bias_f32: Option<&[f32]>,
     sink: &mut impl BlobSink,
 ) -> DenseF32Linear {
-    let w_off = sink.push_aligned(bytemuck::cast_slice(&rows_f32[..out_features * in_features]));
+    let w_off = sink.push_aligned(bytemuck::cast_slice(
+        &rows_f32[..out_features * in_features],
+    ));
     let bias_off = bias_f32.map(|b| sink.push_aligned(bytemuck::cast_slice(&b[..out_features])));
     DenseF32Linear {
         out_features,
@@ -292,8 +293,16 @@ pub fn clip_preprocess_nhwc_to_nchw_f32(
                     w_sum += w;
                 }
             }
-            let inv_sum = if w_sum.abs() > 1e-12 { 1.0 / w_sum } else { 1.0 };
-            all.push(taps.into_iter().map(|(i, w)| (i, (w * inv_sum) as f32)).collect());
+            let inv_sum = if w_sum.abs() > 1e-12 {
+                1.0 / w_sum
+            } else {
+                1.0
+            };
+            all.push(
+                taps.into_iter()
+                    .map(|(i, w)| (i, (w * inv_sum) as f32))
+                    .collect(),
+            );
         }
         all
     };
@@ -372,9 +381,7 @@ pub fn clip_preprocess_nhwc_to_nchw_f32(
 
 pub struct VisionEncoderEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
 
     arch: VisionArchKind,
     is_siglip: bool,
@@ -485,7 +492,8 @@ impl VisionEncoderEngine {
                     Some(&in_b),
                     &mut builder,
                 );
-                let out_proj = pack_dense_f32_linear(st, &format!("{rp}.attn.out_proj"), &mut builder)?;
+                let out_proj =
+                    pack_dense_f32_linear(st, &format!("{rp}.attn.out_proj"), &mut builder)?;
                 let ln2_w_off = pack_f32_vec(st, &format!("{rp}.ln_2.weight"), &mut builder)?;
                 let ln2_b_off = pack_f32_vec(st, &format!("{rp}.ln_2.bias"), &mut builder)?;
                 let fc1 = pack_dense_f32_linear(st, &format!("{rp}.mlp.c_fc"), &mut builder)?;
@@ -525,15 +533,13 @@ impl VisionEncoderEngine {
             };
 
             let blob = builder.finish_vec();
-            let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+            let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
             weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
             backend.sync_compute()?;
 
             return Ok(Self {
                 backend: Arc::clone(backend),
                 weights_vmm,
-                weights_mirror: None,
-                parked: false,
                 arch,
                 is_siglip: false,
                 act,
@@ -629,7 +635,9 @@ impl VisionEncoderEngine {
         );
 
         let mut num_layers = 0usize;
-        while st.contains(&format!("{pfx}encoder.layers.{num_layers}.layer_norm1.weight")) {
+        while st.contains(&format!(
+            "{pfx}encoder.layers.{num_layers}.layer_norm1.weight"
+        )) {
             num_layers += 1;
         }
         if num_layers == 0 {
@@ -687,7 +695,8 @@ impl VisionEncoderEngine {
                 ],
                 &mut builder,
             )?;
-            let out_proj = pack_dense_f32_linear(st, &format!("{lp}.self_attn.out_proj"), &mut builder)?;
+            let out_proj =
+                pack_dense_f32_linear(st, &format!("{lp}.self_attn.out_proj"), &mut builder)?;
             let ln2_w_off = pack_f32_vec(st, &format!("{lp}.layer_norm2.weight"), &mut builder)?;
             let ln2_b_off = pack_f32_vec(st, &format!("{lp}.layer_norm2.bias"), &mut builder)?;
             let fc1 = pack_dense_f32_linear(st, &format!("{lp}.mlp.fc1"), &mut builder)?;
@@ -714,15 +723,13 @@ impl VisionEncoderEngine {
         };
 
         let blob = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
         weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
         backend.sync_compute()?;
 
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             arch,
             is_siglip,
             act,
@@ -825,9 +832,6 @@ impl VisionEncoderEngine {
         pixel_values_nchw_f32: &[f32],
         b: usize,
     ) -> Result<VisionEncodeOutput> {
-        if self.parked {
-            bail!("VisionEncoderEngine is parked");
-        }
         let img_sz = self.image_size;
         if pixel_values_nchw_f32.len() != b * 3 * img_sz * img_sz {
             bail!(
@@ -859,9 +863,17 @@ impl VisionEncoderEngine {
         let off_penult = cur;
         cur += align(rows * d * 4);
         let off_uso_low = cur;
-        cur += if self.is_siglip { align(rows * d * 4) } else { 0 };
+        cur += if self.is_siglip {
+            align(rows * d * 4)
+        } else {
+            0
+        };
         let off_uso_mid = cur;
-        cur += if self.is_siglip { align(rows * d * 4) } else { 0 };
+        cur += if self.is_siglip {
+            align(rows * d * 4)
+        } else {
+            0
+        };
         let off_norm = cur;
         cur += align(rows * d * 4);
         let off_qkv = cur;
@@ -874,6 +886,8 @@ impl VisionEncoderEngine {
         cur += align(b * d * 4);
         let off_proj_f32 = cur;
         cur += align(b * self.proj_dim * 4);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let s_base = self.ensure_scratch(cur)?;
         let stream = self.backend.compute_stream();
 
@@ -900,11 +914,7 @@ impl VisionEncoderEngine {
             bytemuck::cast_slice(pixel_values_nchw_f32),
             stream,
         )?;
-        vmm_ref.copy_from_host_async(
-            off_pos_f32,
-            bytemuck::cast_slice(&init_pos_f32),
-            stream,
-        )?;
+        vmm_ref.copy_from_host_async(off_pos_f32, bytemuck::cast_slice(&init_pos_f32), stream)?;
 
         let n_layers = self.layers.len();
         let penult_idx = n_layers.saturating_sub(2);
@@ -918,7 +928,7 @@ impl VisionEncoderEngine {
         };
 
         unsafe {
-            let w_u8 = self.weights_vmm.as_ptr() as *const u8;
+            let w_u8 = weights.as_ptr() as *const u8;
 
             // 1. Patchify `[B, 3, H, W]` -> `[B * np, 3 * p * p]` matching `Conv2d` weight `[D, 3, p, p]`
             dk_patchify_2d_nchw_f32(
@@ -1009,7 +1019,14 @@ impl VisionEncoderEngine {
                     0,
                     stream,
                 );
-                exec_f32_linear(&self.backend, &layer.out_proj, w_u8, attn_ptr, rows, norm_ptr)?;
+                exec_f32_linear(
+                    &self.backend,
+                    &layer.out_proj,
+                    w_u8,
+                    attn_ptr,
+                    rows,
+                    norm_ptr,
+                )?;
                 dk_add_inplace_f32(x_ptr, norm_ptr, (rows * d) as i64, stream);
 
                 dk_layer_norm_f32(
@@ -1023,7 +1040,13 @@ impl VisionEncoderEngine {
                     stream,
                 );
                 exec_f32_linear(&self.backend, &layer.fc1, w_u8, norm_ptr, rows, mlp_ptr)?;
-                dk_vision_act_f32(mlp_ptr, mlp_ptr, (rows * self.mlp_dim) as i64, act_mode, stream);
+                dk_vision_act_f32(
+                    mlp_ptr,
+                    mlp_ptr,
+                    (rows * self.mlp_dim) as i64,
+                    act_mode,
+                    stream,
+                );
                 exec_f32_linear(&self.backend, &layer.fc2, w_u8, mlp_ptr, rows, norm_ptr)?;
                 dk_add_inplace_f32(x_ptr, norm_ptr, (rows * d) as i64, stream);
 
@@ -1158,34 +1181,20 @@ impl ParkableStage for VisionEncoderEngine {
         "vision_encoder"
     }
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
             freed += v.mapped_bytes();
         }
         self.scratch_cap = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 
@@ -1195,7 +1204,7 @@ impl ParkableStage for VisionEncoderEngine {
 
 pub struct FluxReduxProjector {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
+    weights_vmm: ResidentWeights,
     in_dim: usize,  // 1152
     mid_dim: usize, // 12288
     out_dim: usize, // 4096
@@ -1224,7 +1233,7 @@ impl FluxReduxProjector {
         let redux_up = pack_linear(st, "redux_up", DType::BF16, None, &mut b)?;
         let redux_down = pack_linear(st, "redux_down", DType::BF16, None, &mut b)?;
         let blob = b.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
         weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
         backend.sync_compute()?;
         Ok(Self {
@@ -1282,6 +1291,8 @@ impl FluxReduxProjector {
         let off_rsc = cur;
         cur += align(rows * 4);
 
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if self.scratch_cap < cur || self.scratch_vmm.is_none() {
             if self.scratch_vmm.is_some() {
                 self.backend.sync_compute()?;
@@ -1314,7 +1325,7 @@ impl FluxReduxProjector {
             exec_linear(
                 &self.backend,
                 &self.redux_up,
-                self.weights_vmm.as_ptr(),
+                weights.as_ptr(),
                 s_base.add(off_in_bf16) as *const c_void,
                 rows,
                 DType::BF16,
@@ -1337,7 +1348,7 @@ impl FluxReduxProjector {
             exec_linear(
                 &self.backend,
                 &self.redux_down,
-                self.weights_vmm.as_ptr(),
+                weights.as_ptr(),
                 s_base.add(off_mid_bf16) as *const c_void,
                 rows,
                 DType::BF16,
@@ -1409,7 +1420,7 @@ struct UsoBranchHostWeights {
 /// `USO` `SigLIPMultiFeatProjModel` (`uso-flux1-projector-v1.safetensors`).
 pub struct UsoStyleProjector {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
+    weights_vmm: ResidentWeights,
     siglip_tokens: usize, // 729
     style_tokens: usize,  // 64 (3 branches -> 192 total tokens!)
     siglip_dim: usize,    // 1152
@@ -1459,8 +1470,13 @@ impl UsoStyleProjector {
             let embed_b = st.read_f32_vec(&format!("{pfx}{name}_embedding_linear.0.bias"))?;
             let ln_w_off = pack_bf16_vec(st, &format!("{pfx}{name}_layer_norm.weight"), sink)?;
             let ln_b_off = pack_bf16_vec(st, &format!("{pfx}{name}_layer_norm.bias"), sink)?;
-            let proj =
-                pack_linear(st, &format!("{pfx}{name}_projection"), DType::BF16, None, sink)?;
+            let proj = pack_linear(
+                st,
+                &format!("{pfx}{name}_projection"),
+                DType::BF16,
+                None,
+                sink,
+            )?;
             Ok(UsoBranchHostWeights {
                 embed_w,
                 embed_b,
@@ -1474,7 +1490,7 @@ impl UsoStyleProjector {
         let low = load_branch("low", &mut b)?;
 
         let blob = b.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
         weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
         backend.sync_compute()?;
 
@@ -1550,14 +1566,12 @@ impl UsoStyleProjector {
             && self.cached_lane_scales.as_slice() == lane_scales
             && self.out_vmm.is_some()
         {
-            return Ok((
-                self.out_vmm.as_ref().unwrap().as_ptr(),
-                b_lanes,
-                tot_tok,
-            ));
+            return Ok((self.out_vmm.as_ref().unwrap().as_ptr(), b_lanes, tot_tok));
         }
 
         let out_bytes = (b_lanes * tot_tok * h_dim * 2).max(4096);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if self.out_cap < out_bytes || self.out_vmm.is_none() {
             if self.out_vmm.is_some() {
                 self.backend.sync_compute()?;
@@ -1591,37 +1605,36 @@ impl UsoStyleProjector {
         let svmm = self.scratch_vmm.as_ref().unwrap();
         let s_base = svmm.as_ptr() as *mut u8;
         let out_base = self.out_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-        let w_void = self.weights_vmm.as_ptr();
+        let w_void = weights.as_ptr();
         let w_u8 = w_void as *const u8;
         let stream = self.backend.compute_stream();
 
         let need_branches = self.cached_branch_fp != Some(input_fp);
         if need_branches {
             // `[high (layer -2), mid (layer -11), low (layer -20)]` (`nodes_model_patch.py:144-171`)
-            let eval_token_mix_silu_bf16 =
-                |feat: &[f32], br: &UsoBranchHostWeights| -> Vec<bf16> {
-                    let mut out = vec![bf16::ZERO; b_img * st * sl_dim];
-                    for bi in 0..b_img {
-                        let img_s = &feat[bi * sl_tok * sl_dim..(bi + 1) * sl_tok * sl_dim];
-                        for k in 0..st {
-                            let w_row = &br.embed_w[k * sl_tok..(k + 1) * sl_tok];
-                            let bk = bf16::from_f32(br.embed_b[k]).to_f32();
-                            let dst_row = &mut out[(bi * st + k) * sl_dim..(bi * st + k + 1) * sl_dim];
-                            for d in 0..sl_dim {
-                                let mut acc = bk;
-                                for t in 0..sl_tok {
-                                    let x_bf = bf16::from_f32(img_s[t * sl_dim + d]).to_f32();
-                                    let w_bf = bf16::from_f32(w_row[t]).to_f32();
-                                    acc += x_bf * w_bf;
-                                }
-                                let a_bf = bf16::from_f32(acc).to_f32();
-                                let silu = a_bf / (1.0 + (-a_bf).exp());
-                                dst_row[d] = bf16::from_f32(silu);
+            let eval_token_mix_silu_bf16 = |feat: &[f32], br: &UsoBranchHostWeights| -> Vec<bf16> {
+                let mut out = vec![bf16::ZERO; b_img * st * sl_dim];
+                for bi in 0..b_img {
+                    let img_s = &feat[bi * sl_tok * sl_dim..(bi + 1) * sl_tok * sl_dim];
+                    for k in 0..st {
+                        let w_row = &br.embed_w[k * sl_tok..(k + 1) * sl_tok];
+                        let bk = bf16::from_f32(br.embed_b[k]).to_f32();
+                        let dst_row = &mut out[(bi * st + k) * sl_dim..(bi * st + k + 1) * sl_dim];
+                        for d in 0..sl_dim {
+                            let mut acc = bk;
+                            for t in 0..sl_tok {
+                                let x_bf = bf16::from_f32(img_s[t * sl_dim + d]).to_f32();
+                                let w_bf = bf16::from_f32(w_row[t]).to_f32();
+                                acc += x_bf * w_bf;
                             }
+                            let a_bf = bf16::from_f32(acc).to_f32();
+                            let silu = a_bf / (1.0 + (-a_bf).exp());
+                            dst_row[d] = bf16::from_f32(silu);
                         }
                     }
-                    out
-                };
+                }
+                out
+            };
 
             let high_mix = eval_token_mix_silu_bf16(&uso_layers_low_mid_high[2], &self.high);
             let mid_mix = eval_token_mix_silu_bf16(&uso_layers_low_mid_high[1], &self.mid);
@@ -1634,7 +1647,11 @@ impl UsoStyleProjector {
                     c_i32: std::ptr::null_mut(),
                     act_buf: std::ptr::null_mut(),
                 };
-                let branches = [(&high_mix, &self.high), (&mid_mix, &self.mid), (&low_mix, &self.low)];
+                let branches = [
+                    (&high_mix, &self.high),
+                    (&mid_mix, &self.mid),
+                    (&low_mix, &self.low),
+                ];
                 for (bi_br, (mix_bf, br)) in branches.iter().enumerate() {
                     svmm.copy_from_host_async(off_mix, bytemuck::cast_slice(mix_bf), stream)?;
                     dk_layernorm_adaln_bf16(
@@ -1682,7 +1699,6 @@ impl UsoStyleProjector {
         }
 
         unsafe {
-
             // Pack `[B_lanes, 192, 3072]` = `[high(64), mid(64), low(64)]` per lane, modulated by `lane_scales[lane]`.
             for lane in 0..b_lanes {
                 let src_bi = lane % b_img;
@@ -1698,9 +1714,9 @@ impl UsoStyleProjector {
                 } else {
                     for bi_br in 0..3 {
                         let dst_seg = lane_dst.add(bi_br * st * h_dim * 2) as *mut c_void;
-                        let src_seg = s_base.add(
-                            off_br_proj + (bi_br * rows_br + src_bi * st) * h_dim * 2,
-                        ) as *const c_void;
+                        let src_seg = s_base
+                            .add(off_br_proj + (bi_br * rows_br + src_bi * st) * h_dim * 2)
+                            as *const c_void;
                         dinkster_hal::d2d_copy_async(dst_seg, src_seg, st * h_dim * 2, stream)?;
                     }
                     if (sc - 1.0).abs() > 1e-7 {
@@ -1716,11 +1732,7 @@ impl UsoStyleProjector {
         }
         self.cached_lane_scales.clear();
         self.cached_lane_scales.extend_from_slice(lane_scales);
-        Ok((
-            self.out_vmm.as_ref().unwrap().as_ptr(),
-            b_lanes,
-            tot_tok,
-        ))
+        Ok((self.out_vmm.as_ref().unwrap().as_ptr(), b_lanes, tot_tok))
     }
 
     pub fn download_last_projected_f32(&mut self, b_lanes: usize) -> Result<Vec<f32>> {
@@ -1804,9 +1816,7 @@ struct IpKvLayerSpec {
 
 pub struct IpAdapterEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
 
     is_plus: bool,
     is_sdxl: bool,
@@ -1834,7 +1844,10 @@ unsafe impl Send for IpAdapterEngine {}
 impl IpAdapterEngine {
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
         let st = SafetensorsFile::open(ckpt_path.as_ref()).with_context(|| {
-            format!("Failed to open IP-Adapter checkpoint {:?}", ckpt_path.as_ref())
+            format!(
+                "Failed to open IP-Adapter checkpoint {:?}",
+                ckpt_path.as_ref()
+            )
         })?;
         Self::from_archive(backend, &st)
     }
@@ -1988,15 +2001,13 @@ impl IpAdapterEngine {
         }
 
         let blob = b.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
         weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
         backend.sync_compute()?;
 
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             is_plus,
             is_sdxl,
             clip_in_dim,
@@ -2068,9 +2079,6 @@ impl IpAdapterEngine {
         s_in: usize,
         has_uncond_lane: bool,
     ) -> Result<usize> {
-        if self.parked {
-            bail!("IpAdapterEngine is parked");
-        }
         if cond_clip_f32.len() != b_prompt * s_in * self.clip_in_dim {
             bail!(
                 "IpAdapterEngine::prepare_for_unet: cond_clip len {} != B({b_prompt})*S({s_in})*D({})",
@@ -2078,7 +2086,11 @@ impl IpAdapterEngine {
                 self.clip_in_dim
             );
         }
-        let b_lanes = if has_uncond_lane { 2 * b_prompt } else { b_prompt };
+        let b_lanes = if has_uncond_lane {
+            2 * b_prompt
+        } else {
+            b_prompt
+        };
         let mut all_in = Vec::with_capacity(b_lanes * s_in * self.clip_in_dim);
         all_in.extend_from_slice(cond_clip_f32);
         if has_uncond_lane {
@@ -2150,6 +2162,8 @@ impl IpAdapterEngine {
         if matched == 0 {
             bail!("IpAdapterEngine matched 0 UNet cross-attention blocks");
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if self.kv_bank_cap < bank_cur || self.kv_bank_vmm.is_none() {
             if self.kv_bank_vmm.is_some() {
                 self.backend.sync_compute()?;
@@ -2159,10 +2173,7 @@ impl IpAdapterEngine {
         }
 
         // Project `all_in` `[b_lanes, s_in, clip_in_dim]` -> `prompt_embeds` `[b_lanes, s_ip, output_cross_dim]` BF16!
-        let max_dim = self
-            .clip_in_dim
-            .max(self.output_cross_dim)
-            .max(4096);
+        let max_dim = self.clip_in_dim.max(self.output_cross_dim).max(4096);
         let max_s = s_in.max(s_ip) + s_ip;
         let mut cur = 0usize;
         let off_in_f32 = cur;
@@ -2199,7 +2210,7 @@ impl IpAdapterEngine {
         )?;
 
         unsafe {
-            let w_void = self.weights_vmm.as_ptr();
+            let w_void = weights.as_ptr();
             let w_u8 = w_void as *const u8;
             let lscratch = LinearScratch {
                 q_act_i8: s_base.add(off_qi8) as *mut i8,
@@ -2827,12 +2838,9 @@ impl ParkableStage for IpAdapterEngine {
         "ip_adapter"
     }
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
@@ -2843,22 +2851,11 @@ impl ParkableStage for IpAdapterEngine {
             freed += v.mapped_bytes();
         }
         self.kv_bank_cap = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 
@@ -3113,14 +3110,9 @@ impl ReferenceOnlyEngine {
         // - cond lane (`lane == 0`): `eff_adain = lane_scales[0] * adain_strength`
         // - uncond lane (`lane >= 1`): `eff_adain_uc = lane_scales[lane] * adain_strength * (1.0 - sf_eff)`
         let sf_eff = self.effective_style_fidelity();
-        let (ls_2, bw_2, _) = self.envelope.evaluate_step_grid(
-            percent,
-            b_lanes_read.max(2),
-            1,
-            &[0],
-            64,
-            None,
-        );
+        let (ls_2, bw_2, _) =
+            self.envelope
+                .evaluate_step_grid(percent, b_lanes_read.max(2), 1, &[0], 64, None);
         let mut adain_lane_scales = Vec::with_capacity(ls_2.len());
         for (lane, &ls) in ls_2.iter().enumerate() {
             let mut v = ls * self.adain_strength;
@@ -3184,7 +3176,10 @@ impl ReferenceOnlyEngine {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.bank_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
+        self.bank_vmm
+            .as_ref()
+            .map(|v| v.mapped_bytes())
+            .unwrap_or(0)
             + self.adain_table.mapped_vmm_bytes()
             + self
                 .scratch_vmm
@@ -3264,8 +3259,7 @@ impl UnetAttentionHook for ReferenceOnlyEngine {
         cur += align(rows_self * dim * 2);
         let s_base = self.ensure_scratch(cur)?;
 
-        let bank_ptr =
-            (self.bank_vmm.as_ref().unwrap().as_ptr() as *const u8).add(bank_off);
+        let bank_ptr = (self.bank_vmm.as_ref().unwrap().as_ptr() as *const u8).add(bank_off);
         let ref_in_ptr = s_base.add(off_ref_in);
 
         // 1. Broadcast `bank_norm1` (`[b_ref, s, dim]`) across `n` lanes, and when `eff_attn != 1.0`
@@ -3465,8 +3459,8 @@ impl UnetAttentionHook for ReferenceOnlyEngine {
         if banked.c != c {
             return Ok(());
         }
-        let ref_ptr =
-            (self.bank_vmm.as_ref().unwrap().as_ptr() as *const u8).add(banked.off) as *const c_void;
+        let ref_ptr = (self.bank_vmm.as_ref().unwrap().as_ptr() as *const u8).add(banked.off)
+            as *const c_void;
         let (mask_ptr, _mf, mh, mw) = self.adain_table.d_mask_f32();
 
         // Single-kernel spatial AdaIN + `style_fidelity` cond/uncond blend!
@@ -3561,7 +3555,9 @@ impl ParkableStage for ReferenceOnlyEngine {
 }
 
 /// Convenience helper returning `ControlMaskVolume` from optional `(shape, data)`.
-pub fn mask_volume_from_opt(opt: &Option<(Vec<usize>, Vec<f32>)>) -> Result<Option<ControlMaskVolume>> {
+pub fn mask_volume_from_opt(
+    opt: &Option<(Vec<usize>, Vec<f32>)>,
+) -> Result<Option<ControlMaskVolume>> {
     let Some((ref dims, ref data)) = opt else {
         return Ok(None);
     };
