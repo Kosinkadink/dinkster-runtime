@@ -571,6 +571,13 @@ impl WeightArena {
             .collect())
     }
 
+    /// Starts a load that leaves the arena parked, for a device with no room to run the
+    /// model now. The caller gives every block to `set_host_block`; `resume` places them.
+    pub(crate) fn begin_load_parked(&mut self) -> Vec<(usize, bool)> {
+        self.release_all();
+        vec![(0, true); self.dev.len()]
+    }
+
     /// Ends the load `begin_load` started, once every block has been handed over.
     pub(crate) fn finish_load(&mut self) {
         self.settle();

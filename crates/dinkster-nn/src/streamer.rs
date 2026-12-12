@@ -472,13 +472,18 @@ impl BlockStreamer {
         };
         let num_blocks = block_caps_bytes.len();
         let fits = arena.total_bytes() <= avail;
+        // The device may be too full to run the model now and have room by its first pass,
+        // once the host application has unloaded what ran before it. The model is then
+        // loaded to the host only, parked, and placed when it is resumed.
+        let parked = !fits && !arena.can_run_in(avail);
         if !fits {
             // The streamed blocks need host copies; without room for them, or for a ring
             // mapped twice, the staging-slot streamer takes over before anything is packed.
             let streamed_upper: usize = block_caps_bytes.iter().sum();
-            if !arena.can_run_in(avail)
-                || available_host_ram_bytes() < streamed_upper + (8 << 30)
-                || dinkster_hal::VmmRing::alloc(backend, 1, backend.vmm_granularity()).is_err()
+            if available_host_ram_bytes() < streamed_upper + (8 << 30)
+                || (!parked
+                    && dinkster_hal::VmmRing::alloc(backend, 1, backend.vmm_granularity())
+                        .is_err())
             {
                 return Ok(None);
             }
@@ -489,6 +494,8 @@ impl BlockStreamer {
                 return Ok(None);
             }
             aligned_caps.iter().map(|&cap| (cap, false)).collect()
+        } else if parked {
+            arena.begin_load_parked()
         } else {
             arena.begin_load(avail)?
         };
@@ -610,7 +617,7 @@ impl BlockStreamer {
             }
         }
         dinkster_safetensors::release_open_file_pages();
-        if !fits {
+        if !fits && !parked {
             arena.finish_load();
         }
         let specs: Vec<Spec> = slots.into_iter().map(|s| s.unwrap()).collect();
@@ -2333,8 +2340,8 @@ mod tests {
     /// A model's blocks read back as packed whether it was loaded into less memory than it
     /// needs, grew into memory that freed up, gave memory back to another allocation, was
     /// parked and resumed into more, made room while fully resident, squeezed by a budget cut
-    /// between passes, or loaded whole and resumed into less; it never holds more than the budget, and a park returns
-    /// everything.
+    /// between passes, loaded whole and resumed into less, or loaded with no room to run and
+    /// resumed into some; it never holds more than the budget, and a park returns everything.
     #[test]
     fn blocks_read_back_as_packed_however_much_of_the_model_is_on_the_device() {
         if CudaBackend::device_count() == 0 {
@@ -2424,6 +2431,17 @@ mod tests {
         s.resume_from_pinned_host(0).unwrap();
         assert!(s.num_resident() < caps.len());
         assert_pass_reads_every_block(&mut s, &lens);
+        assert_pass_reads_every_block(&mut s, &lens);
+        drop(s);
+
+        // With no room to run it, a model loads holding no device memory and is placed
+        // when it is resumed into room.
+        be.set_budget_bytes(base + 16 * mib);
+        let mut s = build(&be);
+        assert!(s.is_parked());
+        assert_eq!(be.allocated_vram_bytes(), base);
+        be.set_budget_bytes(base + 320 * mib);
+        s.resume_from_pinned_host(0).unwrap();
         assert_pass_reads_every_block(&mut s, &lens);
     }
 
