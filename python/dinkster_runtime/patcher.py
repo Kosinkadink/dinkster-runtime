@@ -12,6 +12,7 @@ import logging
 import os
 import sys
 import tempfile
+import time
 import uuid
 import weakref
 from pathlib import Path
@@ -2899,13 +2900,15 @@ class _EngineResidency:
     def partially_unload(self, device_to: Any, memory_to_free: int = 0, force_patch_weights: bool = False) -> int:
         # A request for part of the memory moves that many weights off the device and leaves the
         # rest in place; the engine is parked only when that does not free enough.
+        began = time.perf_counter()
         if 0 < memory_to_free and not getattr(self.engine, "is_parked", False):
             freed = self.engine.backend.reclaim_vram(memory_to_free)
             if freed >= memory_to_free:
                 logging.info(
-                    "dinkster-runtime engine gave ComfyUI %.0f MiB of %.0f MiB asked and stays loaded, backend holds %.0f MiB",
+                    "dinkster-runtime engine gave ComfyUI %.0f MiB of %.0f MiB asked in %.2f s and stays loaded, backend holds %.0f MiB",
                     freed / 2**20,
                     memory_to_free / 2**20,
+                    time.perf_counter() - began,
                     self.engine.backend.allocated_vmm_bytes / 2**20,
                 )
                 return freed
@@ -2914,9 +2917,10 @@ class _EngineResidency:
         park = getattr(self.engine, "park_to_host", None)
         freed += int(park()) if park is not None else 0
         logging.info(
-            "dinkster-runtime engine parked for ComfyUI: freed %.0f MiB of %.0f MiB asked, backend still holds %.0f MiB",
+            "dinkster-runtime engine parked for ComfyUI: freed %.0f MiB of %.0f MiB asked in %.2f s, backend still holds %.0f MiB",
             freed / 2**20,
             memory_to_free / 2**20,
+            time.perf_counter() - began,
             self.engine.backend.allocated_vmm_bytes / 2**20,
         )
         return freed

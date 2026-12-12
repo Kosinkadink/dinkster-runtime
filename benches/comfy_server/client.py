@@ -7,6 +7,8 @@ precision or attention. The client submits the workflow over HTTP twice (the sec
 the next seed), stamps the server's own `progress` events as they arrive on its websocket,
 and reads the server process's device memory from NVML every 100 ms. A separate process
 holds the rest of the card when `--left-gib` is given. The two sides alternate A, B, B, A, ...
+Before each server starts, the workflow's model files are dropped from the operating system's
+file cache (`--file-cache cold`, the default) or read into it (`warm`).
 
 The runtime side is the same workflow with one node added between the model loader and its
 consumers (`dinkster_route`). Nothing is added to the stock side.
@@ -159,7 +161,39 @@ async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sa
     }
 
 
+MODEL_FOLDERS = ("diffusion_models", "text_encoders", "vae", "loras", "checkpoints", "latent_upscale_models")
+
+
+def model_files(spec: dict, models: Path) -> list[Path]:
+    """Every model file the workflow names, wherever it sits under the model folders."""
+    names = {
+        value
+        for node in spec["prompt"].values()
+        for value in node.get("inputs", {}).values()
+        if isinstance(value, str) and value.endswith((".safetensors", ".sft", ".gguf", ".pt", ".pth"))
+    }
+    found = {(models / folder / name).resolve() for name in names for folder in MODEL_FOLDERS if (models / folder / name).is_file()}
+    return sorted(found)
+
+
+def set_file_cache(files: list[Path], state: str) -> None:
+    """Puts the model files in or out of the operating system's file cache.
+
+    Stock ComfyUI drops parts of a model file from the cache as it loads, so a server that
+    starts after a stock run reads from disk and one that starts after a runtime run does
+    not. Each measurement starts from the same state instead.
+    """
+    for path in files:
+        with open(path, "rb") as f:
+            if state == "cold":
+                os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            elif state == "warm":
+                while f.read(64 << 20):
+                    pass
+
+
 async def measure_once(args, spec: dict, side: str, device: nvml.Device, paths_yaml: Path, log_dir: Path, tag: str) -> dict:
+    set_file_cache(model_files(spec, Path(args.models_dir).resolve()), args.file_cache)
     ballast = None
     if args.left_gib is not None:
         ballast = subprocess.Popen(
@@ -276,6 +310,8 @@ def main() -> None:
     ap.add_argument("--sides", default="comfy,runtime")
     ap.add_argument("--port", type=int, default=8199)
     ap.add_argument("--seed", type=int, default=1064)
+    ap.add_argument("--file-cache", choices=("cold", "warm", "as-is"), default="cold",
+                    help="state of the model files in the operating system's file cache before each server starts")
     ap.add_argument("--set", action="append", default=[], metavar="NODE.INPUT=VALUE", help="override a workflow input, JSON value")
     args = ap.parse_args()
 
@@ -335,6 +371,8 @@ def main() -> None:
         ),
         "checkpoints_sha256": checkpoints,
         "order": order,
+        "file_cache": args.file_cache,
+        "model_files": [str(p) for p in model_files(spec, models)],
         "device_memory_left_spread_mib": (max(left) - min(left)) * 1024,
         "summary": summary,
         "runs": runs,
