@@ -1938,7 +1938,10 @@ int dk_graph_end_capture(DkCudaContext* ctx, void** out_exec) {
 
 int dk_graph_launch(DkCudaContext* ctx, void* exec) {
     bind_ctx(ctx);
-    return (cudaGraphLaunch(reinterpret_cast<cudaGraphExec_t>(exec), ctx->compute_stream) == cudaSuccess) ? 0 : -1;
+    // The negated CUDA error code, so the caller's message says why the launch failed.
+    cudaError_t err = cudaGraphLaunch(reinterpret_cast<cudaGraphExec_t>(exec), ctx->compute_stream);
+    if (err != cudaSuccess) (void)cudaGetLastError();
+    return -static_cast<int>(err);
 }
 
 void dk_graph_destroy(void* exec) {

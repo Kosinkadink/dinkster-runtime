@@ -2346,7 +2346,15 @@ impl WorkspaceLayout {
     ) -> Self {
         let align = |x: usize| (x + 255) & !255;
         let hook_rank = max_hook_rank.max(64);
-        let budget_gib = backend.vram_budget_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+        // What this backend holds plus what it could still take: the budget alone says nothing
+        // when another user of the device holds most of the card.
+        let held = backend.allocated_vram_bytes();
+        let reachable = held
+            + backend
+                .vram_budget_bytes()
+                .saturating_sub(held)
+                .min(backend.free_hardware_vram_bytes());
+        let budget_gib = reachable as f64 / (1024.0 * 1024.0 * 1024.0);
         let mlp_tile_m = if budget_gib >= 11.0 {
             cap_s_len
         } else {
@@ -5574,7 +5582,13 @@ pub fn sample_minimax_h3_with_options(
                     .max(g.total_audio_embed_rows);
             }
             // Reserve VMM headroom for `wins.len()` window states when budget >= 11 GiB so `win_storage` stays 100% on GPU!
-            let budget_gib = backend.vram_budget_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+            let held = backend.allocated_vram_bytes();
+            let reachable = held
+                + backend
+                    .vram_budget_bytes()
+                    .saturating_sub(held)
+                    .min(backend.free_hardware_vram_bytes());
+            let budget_gib = reachable as f64 / (1024.0 * 1024.0 * 1024.0);
             let win_bytes = if budget_gib >= 11.0 && wins.len() <= 8 {
                 wins.len() * (ms * HIDDEN_SIZE * 2 + (64 << 20))
             } else {

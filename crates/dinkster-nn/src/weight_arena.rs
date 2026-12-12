@@ -22,6 +22,9 @@ use dinkster_hal::{VmmRing, VmmSpanRange, VramReclaimer};
 const DEFAULT_PAGE_MIB: usize = 32;
 const DEFAULT_LOOKAHEAD_MIB: usize = 128;
 const DEFAULT_SLACK_MIB: usize = 0;
+/// Device memory left for the driver, which allocates for captured graphs and library
+/// handles outside the backend's accounting; a graph launch fails when it finds none.
+const DRIVER_FLOOR: usize = 64 << 20;
 
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -43,6 +46,14 @@ pub(crate) struct WeightArena {
     /// Ring bytes beyond the largest streamed block: what the link copies of the next block
     /// while the current one computes.
     lookahead: usize,
+    /// `lookahead` is chosen from what passes measure unless the environment set it.
+    tune_lookahead: bool,
+    /// Bytes a second the link copied into the ring when last measured.
+    link_rate: Option<f64>,
+    /// When the last pass began, and the shortest time from one pass's start to the next
+    /// since the resident set last changed, with how many such times were seen.
+    pass_began: Option<std::time::Instant>,
+    pass_period: Option<(f64, u32)>,
     /// Device byte offset in `range` and length of each block.
     dev: Vec<(usize, usize)>,
     /// Bytes of address space each block has, a multiple of the mapping granularity.
@@ -128,6 +139,10 @@ impl WeightArena {
             range,
             page,
             lookahead: env_usize("DK_ARENA_LOOKAHEAD_MIB", DEFAULT_LOOKAHEAD_MIB) << 20,
+            tune_lookahead: std::env::var_os("DK_ARENA_LOOKAHEAD_MIB").is_none(),
+            link_rate: None,
+            pass_began: None,
+            pass_period: None,
             ring_pos: vec![0; dev.len()],
             on_device: vec![false; dev.len()],
             streamed: Vec::new(),
@@ -465,7 +480,100 @@ impl WeightArena {
         self.pass_open = false;
         self.prefetched = false;
         self.parked = false;
+        self.pass_began = None;
+        self.pass_period = None;
         self.epoch = self.epoch.wrapping_add(1);
+        let _ = self.measure_link();
+    }
+
+    /// Times a copy into the empty ring once, for `wanted_lookahead`.
+    fn measure_link(&mut self) -> Result<()> {
+        let (Some(ring), Some(&first), None) = (&self.ring, self.streamed.first(), self.link_rate)
+        else {
+            return Ok(());
+        };
+        let (src, pinned) = self.host_block(first)?;
+        let len = src.len().min(128 << 20).min(ring.len_bytes());
+        if len < (16 << 20) {
+            return Ok(());
+        }
+        self.backend.sync_dma()?;
+        let t = std::time::Instant::now();
+        ring.copy_from_host(0, &src[..len], self.backend.dma_stream(), pinned)?;
+        self.backend.sync_dma()?;
+        self.link_rate = Some(len as f64 / t.elapsed().as_secs_f64().max(1e-6));
+        Ok(())
+    }
+
+    /// The lookahead that suits how passes have run, when it differs from the current one.
+    ///
+    /// A pass that takes at least twice as long as the link needs for the streamed blocks is
+    /// bound by compute: weights kept resident save it nothing, but each streamed block waits
+    /// for the part of it the ring could not take while the block before was in use. Such a
+    /// model gets a whole block of lookahead. A pass close to what the link needs is bound by
+    /// the link, and gets the short lookahead so more weights stay resident.
+    fn wanted_lookahead(&self) -> Option<usize> {
+        if !self.tune_lookahead || self.streamed.is_empty() {
+            return None;
+        }
+        let (period, seen) = self.pass_period?;
+        if seen < 2 {
+            return None;
+        }
+        let streamed: usize = self.streamed.iter().map(|&b| self.dev[b].1).sum();
+        let link = streamed as f64 / self.link_rate?;
+        let short = DEFAULT_LOOKAHEAD_MIB << 20;
+        let whole = self
+            .streamed
+            .iter()
+            .map(|&b| self.dev[b].1)
+            .max()
+            .unwrap_or(0)
+            .max(short);
+        let want = if period >= 2.0 * link {
+            whole
+        } else if period <= 1.25 * link {
+            short
+        } else {
+            return None;
+        };
+        // A whole block of a smaller size than before is still a whole block.
+        let settled = if want == short {
+            self.lookahead == short
+        } else {
+            self.lookahead >= want
+        };
+        (!settled).then_some(want)
+    }
+
+    pub(crate) fn wanted_lookahead_pending(&self) -> bool {
+        !self.parked && !self.busy && self.wanted_lookahead().is_some()
+    }
+
+    /// Applies `wanted_lookahead` within the memory held now. Returns whether the resident
+    /// set changed. No device work may be queued against the arena.
+    pub(crate) fn retune(&mut self) -> Result<bool> {
+        if self.parked || self.busy {
+            return Ok(false);
+        }
+        let Some(want) = self.wanted_lookahead() else {
+            return Ok(false);
+        };
+        let before = self.lookahead;
+        self.lookahead = want;
+        if let Err(e) = self.refit(self.held_bytes()) {
+            self.lookahead = before;
+            return Err(e);
+        }
+        self.backend.sync_dma()?;
+        if self.trace.is_some() {
+            eprintln!(
+                "weight arena lookahead {} MiB -> {} MiB",
+                before >> 20,
+                want >> 20
+            );
+        }
+        Ok(true)
     }
 
     fn place_streamed(&mut self) {
@@ -516,8 +624,10 @@ impl WeightArena {
         self.pass_open = false;
         self.prefetched = false;
         self.parked = false;
+        self.pass_began = None;
+        self.pass_period = None;
         self.epoch = self.epoch.wrapping_add(1);
-        Ok(())
+        self.measure_link()
     }
 
     #[inline]
@@ -533,6 +643,17 @@ impl WeightArena {
             .min(self.backend.free_hardware_vram_bytes())
     }
 
+    /// Bytes to give back so the driver has its floor again, once the device has less than
+    /// half of it free.
+    pub(crate) fn driver_deficit(&self) -> usize {
+        let free = self.backend.free_hardware_vram_bytes();
+        if self.parked || free >= DRIVER_FLOOR / 2 {
+            0
+        } else {
+            DRIVER_FLOOR - free
+        }
+    }
+
     /// The memory to take when free memory exceeds what a pass has been seen to need: the
     /// allowance a model leaves at load is a guess, and every spare GiB kept off the device
     /// costs about 45 ms a step on a PCIe 4 link.
@@ -540,7 +661,7 @@ impl WeightArena {
         if self.parked || self.busy || self.streamed.is_empty() {
             return None;
         }
-        let keep_free = self.transient? + self.slack;
+        let keep_free = self.transient? + self.slack + DRIVER_FLOOR;
         let unused = self.unused_device_bytes();
         if unused < keep_free + 2 * self.page {
             return None;
@@ -697,6 +818,14 @@ impl WeightArena {
         }
         self.wait_cursor = 0;
         self.pass_open = true;
+        let now = std::time::Instant::now();
+        if let Some(began) = self.pass_began.replace(now) {
+            let period = (now - began).as_secs_f64();
+            self.pass_period = Some(match self.pass_period {
+                Some((least, seen)) => (least.min(period), seen + 1),
+                None => (period, 1),
+            });
+        }
         if let Some(t) = &mut self.trace {
             self.backend.sync_all()?;
             *t = std::time::Instant::now();

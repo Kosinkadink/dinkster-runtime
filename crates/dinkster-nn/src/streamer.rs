@@ -1540,9 +1540,15 @@ impl BlockStreamer {
                 return Ok(0);
             }
             let prev_res = self.num_resident;
+            let deficit = deficit.max(a.driver_deficit());
             if deficit == 0 {
+                if a.wanted_lookahead_pending() {
+                    self.backend.sync_all()?;
+                    a.retune()?;
+                    self.num_resident = a.resident_prefix();
+                }
                 let Some(target) = a.growth_target() else {
-                    return Ok(0);
+                    return Ok(prev_res.abs_diff(self.num_resident));
                 };
                 self.backend.sync_all()?;
                 a.grow_to(target)?;
