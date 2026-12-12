@@ -2853,6 +2853,58 @@ def _run_batch_lanes(batch: int, run_lane: Any) -> Any:
     return torch.cat(outs, dim=0)
 
 
+_AIMDO_POLL_WARNED = False
+
+
+def _aimdo_read_free_memory_again(device: Any) -> None:
+    """Makes comfy-aimdo read the device's free memory on its next allocation.
+
+    comfy-aimdo reads free device memory at most once every 2 s and in between adds up only
+    the allocations it makes itself. Memory a Rust engine gives back is not one of those,
+    so a model loaded within 2 s of the last reading is held to the memory that was free
+    while the engine still had the card: each page it maps costs it one off its limit.
+    Measured on MiniMax-H3 at 8 GiB, the video VAE ran in 1.5 GiB of 7 GiB free and its
+    decode took 7.6 s where stock ComfyUI takes 4.0 s.
+
+    comfy-aimdo 0.6 has no call for this, so the time of its last reading is cleared in its
+    device context after the fields around it are checked against values it reports.
+    Linux only: the Windows build decides from the WDDM budget on its own timer.
+    """
+    global _AIMDO_POLL_WARNED
+    try:
+        if not sys.platform.startswith("linux"):
+            return
+        import comfy_aimdo.control as control
+        import torch
+
+        if control.lib is None:
+            return
+        index = device.index if getattr(device, "index", None) is not None else torch.cuda.current_device()
+        ctx = control.get_devctx(index)
+        # int device id, then eight 8-byte fields from offset 8: capacity, two headrooms, the
+        # async clamp, recorded usage, usage at the last reading, the deficit then, its time.
+        fields = (ctypes.c_uint64 * 8).from_address(ctx + 8)
+        device_id = ctypes.c_int.from_address(ctx).value
+        capacity, recorded, read_at = fields[0], fields[4], fields[7]
+        now_ms = int(time.time() * 1000)
+        if (
+            device_id != index
+            or capacity != torch.cuda.get_device_properties(index).total_memory
+            or recorded != control.lib.get_total_vram_usage(ctx)
+            or not (read_at == 0 or now_ms - 7 * 86400 * 1000 < read_at <= now_ms + 1000)
+        ):
+            raise RuntimeError("its device context is not laid out as in comfy-aimdo 0.6")
+        fields[7] = 0
+    except Exception as exc:
+        if not _AIMDO_POLL_WARNED:
+            _AIMDO_POLL_WARNED = True
+            logging.warning(
+                "dinkster-runtime could not make comfy-aimdo read free device memory again (%s); "
+                "a model loaded right after the engine gives memory back may run short of it",
+                exc,
+            )
+
+
 class _EngineResidencyModel:
     """Stands where ComfyUI expects the torch module of a loaded model."""
 
@@ -2904,6 +2956,7 @@ class _EngineResidency:
         if 0 < memory_to_free and not getattr(self.engine, "is_parked", False):
             freed = self.engine.backend.reclaim_vram(memory_to_free)
             if freed >= memory_to_free:
+                _aimdo_read_free_memory_again(self.load_device)
                 logging.info(
                     "dinkster-runtime engine gave ComfyUI %.0f MiB of %.0f MiB asked in %.2f s and stays loaded, backend holds %.0f MiB",
                     freed / 2**20,
@@ -2916,6 +2969,8 @@ class _EngineResidency:
             freed = 0
         park = getattr(self.engine, "park_to_host", None)
         freed += int(park()) if park is not None else 0
+        if freed > 0:
+            _aimdo_read_free_memory_again(self.load_device)
         logging.info(
             "dinkster-runtime engine parked for ComfyUI: freed %.0f MiB of %.0f MiB asked in %.2f s, backend still holds %.0f MiB",
             freed / 2**20,

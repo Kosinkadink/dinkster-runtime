@@ -68,10 +68,14 @@ pub(crate) struct WeightArena {
     tune_lookahead: bool,
     /// Bytes a second the link copied into the ring when last measured.
     link_rate: Option<f64>,
-    /// When the last pass began, and the shortest time from one pass's start to the next
-    /// since the lookahead was last chosen, with how many such times were seen.
+    /// When the last pass began.
     pass_began: Option<std::time::Instant>,
-    pass_period: Option<(f64, u32)>,
+    /// What passes of the shape being run have measured.
+    timing: ShapeTiming,
+    /// The same for other shapes run lately. A workflow that alternates between shapes, as
+    /// a two-stage one does on every prompt, meets each with the lookahead its own passes
+    /// showed to be faster, where a stage of three passes is over before both can be timed.
+    other_shapes: Vec<ShapeTiming>,
     /// Device byte offset in `range` and packed length of each block.
     dev: Vec<(usize, usize)>,
     /// Bytes of device memory each block takes when resident whole, a multiple of the
@@ -119,6 +123,24 @@ pub(crate) struct WeightArena {
     trace: Option<std::time::Instant>,
 }
 
+/// What passes of one shape have measured.
+#[derive(Clone, Copy, Default)]
+struct ShapeTiming {
+    shape: u64,
+    /// The shortest time from one pass's start to the next since the lookahead was last
+    /// changed, with how many such times were seen.
+    pass_period: Option<(f64, u32)>,
+    /// That time with room in the ring for a whole further tail, and with the short
+    /// lookahead.
+    whole_s: Option<f64>,
+    short_s: Option<f64>,
+    /// Bytes streamed a pass when those were measured.
+    streamed: usize,
+}
+
+/// Shapes whose timing is kept besides the one in hand.
+const SHAPES_KEPT: usize = 8;
+
 /// A `WeightArena` shared between the streamer that runs it and the backend, which asks it
 /// for memory when an allocation is refused.
 pub(crate) struct SharedArena(pub(crate) Mutex<WeightArena>);
@@ -162,11 +184,12 @@ impl WeightArena {
             range,
             page,
             lookahead: env_usize("DK_ARENA_LOOKAHEAD_MIB", DEFAULT_LOOKAHEAD_MIB) << 20,
-            whole_lookahead: false,
+            whole_lookahead: std::env::var_os("DK_ARENA_LOOKAHEAD_MIB").is_none(),
             tune_lookahead: std::env::var_os("DK_ARENA_LOOKAHEAD_MIB").is_none(),
             link_rate: None,
             pass_began: None,
-            pass_period: None,
+            timing: ShapeTiming::default(),
+            other_shapes: Vec::new(),
             ring_pos: vec![0; n],
             prefix: vec![0; n],
             tail_pages: vec![0; n],
@@ -562,36 +585,83 @@ impl WeightArena {
         Ok(())
     }
 
-    /// Whether passes are bound by compute, by the link, or neither clearly; `None` until
-    /// enough passes have been timed.
+    /// The lookahead the shape in hand should run with, when it is not the one in use.
     ///
-    /// A pass that takes at least twice as long as the link needs for the tails is bound by
-    /// compute: weights kept resident save it nothing, but each tail waits for the part of
-    /// it the ring could not take while the block before was in use. Such a model gets room
-    /// in the ring for a whole further tail. A pass close to what the link needs is bound by
-    /// the link, and gets the short lookahead so more weights stay resident.
+    /// Each shape is timed both ways and keeps the faster. With room in the ring for a whole
+    /// further tail no block waits for the part of its tail the ring could not take while
+    /// the block before was in use; with the short lookahead more weights stay resident.
+    /// Which wins is not told by how the pass compares with the link: on LTX-2.5 at 8 GiB
+    /// the whole tail is 16% faster where compute takes twice what the link does, 10% slower
+    /// on the first stage without guidance and 15% faster on the same stage with it.
     fn wanted_whole_lookahead(&self) -> Option<bool> {
         if !self.tune_lookahead || self.streamed.is_empty() {
             return None;
         }
-        let (period, seen) = self.pass_period?;
-        if seen < 2 {
-            return None;
-        }
-        let streamed: usize = self
-            .streamed
-            .iter()
-            .map(|&i| self.dev[i].1.saturating_sub(self.prefix[i]))
-            .sum();
-        let link = streamed as f64 / self.link_rate?;
-        let want = if period >= 2.0 * link {
-            true
-        } else if period <= 1.25 * link {
-            false
-        } else {
-            return None;
+        let want = match (self.timing.whole_s, self.timing.short_s) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(whole), Some(short)) => whole <= short,
         };
         (want != self.whole_lookahead).then_some(want)
+    }
+
+    fn streamed_bytes(&self) -> usize {
+        self.streamed
+            .iter()
+            .map(|&i| self.dev[i].1.saturating_sub(self.prefix[i]))
+            .sum()
+    }
+
+    /// Says which shape the passes from here on have. Each shape keeps its own timing.
+    pub(crate) fn set_shape(&mut self, shape: u64) {
+        if shape == self.timing.shape {
+            return;
+        }
+        // The pass that began last had the shape being left.
+        self.close_pass_period(std::time::Instant::now());
+        let known = self.other_shapes.iter().position(|t| t.shape == shape);
+        let timing = match known {
+            Some(at) => self.other_shapes.remove(at),
+            None => ShapeTiming {
+                shape,
+                ..ShapeTiming::default()
+            },
+        };
+        if self.other_shapes.len() == SHAPES_KEPT {
+            self.other_shapes.remove(0);
+        }
+        self.other_shapes.push(std::mem::replace(&mut self.timing, timing));
+    }
+
+    /// Counts the time since the last pass began, if one did, as one pass of the shape in
+    /// hand under the lookahead in use.
+    fn close_pass_period(&mut self, now: std::time::Instant) {
+        let Some(began) = self.pass_began.take() else {
+            return;
+        };
+        let period = (now - began).as_secs_f64();
+        let (least, seen) = match self.timing.pass_period {
+            Some((least, seen)) => (least.min(period), seen + 1),
+            None => (period, 1),
+        };
+        self.timing.pass_period = Some((least, seen));
+        // The first time after a change takes in the change.
+        if seen < 2 || !self.tune_lookahead {
+            return;
+        }
+        // A quarter more or fewer bytes to stream is another trade: both are timed again.
+        let streamed = self.streamed_bytes();
+        if self.timing.streamed.abs_diff(streamed) * 4 > self.timing.streamed {
+            self.timing.whole_s = None;
+            self.timing.short_s = None;
+            self.timing.streamed = streamed;
+        }
+        let slot = if self.whole_lookahead {
+            &mut self.timing.whole_s
+        } else {
+            &mut self.timing.short_s
+        };
+        *slot = Some(slot.map_or(least, |s: f64| s.min(least)));
     }
 
     pub(crate) fn wanted_lookahead_pending(&self) -> bool {
@@ -614,7 +684,7 @@ impl WeightArena {
             return Err(e);
         }
         self.backend.sync_dma()?;
-        self.pass_period = None;
+        self.timing.pass_period = None;
         if self.trace.is_some() {
             eprintln!(
                 "weight arena lookahead: {}",
@@ -877,13 +947,8 @@ impl WeightArena {
         self.wait_cursor = 0;
         self.pass_open = true;
         let now = std::time::Instant::now();
-        if let Some(began) = self.pass_began.replace(now) {
-            let period = (now - began).as_secs_f64();
-            self.pass_period = Some(match self.pass_period {
-                Some((least, seen)) => (least.min(period), seen + 1),
-                None => (period, 1),
-            });
-        }
+        self.close_pass_period(now);
+        self.pass_began = Some(now);
         if let Some(t) = &mut self.trace {
             self.backend.sync_all()?;
             *t = std::time::Instant::now();

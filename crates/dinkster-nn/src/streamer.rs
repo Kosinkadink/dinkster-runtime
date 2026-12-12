@@ -992,6 +992,21 @@ impl BlockStreamer {
 
     /// Takes up what another user of the device changed in the arena since the last look.
     /// Captured graphs stay: a block keeps its address whatever part of it is resident.
+    /// Tells the arena the shape of the passes to come, before it is asked what it wants
+    /// changed for them. The shape is what the backend holds besides the weights, to 64 MiB:
+    /// the model's workspace, which follows the token counts. A graph signature would not
+    /// do, as a model gives none for the first passes of a shape.
+    fn note_pass_shape(&self) {
+        if let ResidentStorage::Paged(a) = &self.resident_storage {
+            let mut a = a.0.lock().unwrap();
+            let beside = self
+                .backend
+                .allocated_vram_bytes()
+                .saturating_sub(a.held_bytes());
+            a.set_shape((beside >> 26) as u64);
+        }
+    }
+
     fn begin_arena_pass(&mut self) -> Result<Option<ArenaPass>> {
         self.sync_arena_view();
         let ResidentStorage::Paged(a) = &self.resident_storage else {
@@ -1556,6 +1571,7 @@ impl BlockStreamer {
     /// `resident_block_ptr` / `all_resident_ptrs` before entering `run_all`, ensuring `run_all` will
     /// not remap `resident_storage` mid-step while caller block-pointer snapshots are live on stack.
     pub fn govern_before_pointer_snapshot(&mut self, headroom_bytes: usize) -> Result<usize> {
+        self.note_pass_shape();
         let demoted = self.govern_wddm_spillover(headroom_bytes)?;
         self.skip_next_entry_govern = true;
         Ok(demoted)
@@ -1749,6 +1765,7 @@ impl BlockStreamer {
             bail!("BlockStreamer is currently parked on host; call resume_from_pinned_host before run_all");
         }
         self.backend.check_cancelled()?;
+        self.note_pass_shape();
         if !self.backend.is_capturing_graph() {
             if self.skip_next_entry_govern {
                 self.skip_next_entry_govern = false;
@@ -2022,6 +2039,7 @@ impl BlockStreamer {
             });
         }
 
+        self.note_pass_shape();
         if !self.backend.is_capturing_graph() {
             if self.skip_next_entry_govern {
                 self.skip_next_entry_govern = false;
