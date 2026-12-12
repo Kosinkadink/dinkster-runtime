@@ -145,6 +145,10 @@ pub struct HalDriverVtable {
     pub compute_stream: unsafe fn(ctx: *mut RawCudaCtx) -> *mut c_void,
     pub dma_stream: unsafe fn(ctx: *mut RawCudaCtx) -> *mut c_void,
     pub lt_workspace: unsafe fn(ctx: *mut RawCudaCtx, out_bytes: *mut usize) -> *mut c_void,
+    /// Hands the context the workspace its library calls use, of the length `lt_workspace`
+    /// reports. Called when `lt_workspace` returns no address: the context then takes its
+    /// workspace from the device's memory pool and does not allocate one.
+    pub set_lt_workspace: unsafe fn(ctx: *mut RawCudaCtx, ptr: *mut c_void) -> i32,
     pub vmm_alloc: unsafe fn(
         ctx: *mut RawCudaCtx,
         req_bytes: usize,
@@ -334,6 +338,7 @@ pub static CPU_STUB_HAL_VTABLE: HalDriverVtable = HalDriverVtable {
     compute_stream: cpu_stubs::dk_cuda_compute_stream,
     dma_stream: cpu_stubs::dk_cuda_dma_stream,
     lt_workspace: cpu_stubs::dk_cuda_lt_workspace,
+    set_lt_workspace: cpu_stubs::dk_cuda_set_lt_workspace,
     vmm_alloc: cpu_stubs::dk_vmm_alloc,
     vmm_free: cpu_stubs::dk_vmm_free,
     vmm_range_reserve: cpu_stubs::dk_vmm_range_reserve,
@@ -465,6 +470,7 @@ mod cuda_ffi {
         fn dk_cuda_compute_stream(ctx: *mut RawCudaCtx) -> *mut c_void;
         fn dk_cuda_dma_stream(ctx: *mut RawCudaCtx) -> *mut c_void;
         fn dk_cuda_lt_workspace(ctx: *mut RawCudaCtx, out_bytes: *mut usize) -> *mut c_void;
+        fn dk_cuda_set_lt_workspace(ctx: *mut RawCudaCtx, ptr: *mut c_void) -> i32;
         fn dk_vmm_alloc(
             ctx: *mut RawCudaCtx,
             req_bytes: usize,
@@ -635,6 +641,7 @@ mod cuda_ffi {
     unsafe fn w_compute_stream(ctx: *mut RawCudaCtx) -> *mut c_void { dk_cuda_compute_stream(ctx) }
     unsafe fn w_dma_stream(ctx: *mut RawCudaCtx) -> *mut c_void { dk_cuda_dma_stream(ctx) }
     unsafe fn w_lt_workspace(ctx: *mut RawCudaCtx, ob: *mut usize) -> *mut c_void { dk_cuda_lt_workspace(ctx, ob) }
+    unsafe fn w_set_lt_workspace(ctx: *mut RawCudaCtx, p: *mut c_void) -> i32 { dk_cuda_set_lt_workspace(ctx, p) }
     unsafe fn w_vmm_alloc(ctx: *mut RawCudaCtx, req: usize, p: *mut *mut c_void, m: *mut usize, h: *mut u64) -> i32 { dk_vmm_alloc(ctx, req, p, m, h) }
     unsafe fn w_vmm_free(ctx: *mut RawCudaCtx, p: *mut c_void, m: usize, h: u64) -> i32 { dk_vmm_free(ctx, p, m, h) }
     unsafe fn w_vmm_range_reserve(ctx: *mut RawCudaCtx, b: usize, p: *mut *mut c_void) -> i32 { dk_vmm_range_reserve(ctx, b, p) }
@@ -733,6 +740,7 @@ mod cuda_ffi {
         compute_stream: w_compute_stream,
         dma_stream: w_dma_stream,
         lt_workspace: w_lt_workspace,
+        set_lt_workspace: w_set_lt_workspace,
         vmm_alloc: w_vmm_alloc,
         vmm_free: w_vmm_free,
         vmm_range_reserve: w_vmm_range_reserve,
@@ -831,6 +839,7 @@ mod rocm_vtable {
         compute_stream: hal::dk_cuda_compute_stream,
         dma_stream: hal::dk_cuda_dma_stream,
         lt_workspace: hal::dk_cuda_lt_workspace,
+        set_lt_workspace: cpu_stubs::dk_cuda_set_lt_workspace,
         vmm_alloc: hal::dk_vmm_alloc,
         vmm_free: hal::dk_vmm_free,
         vmm_range_reserve: cpu_stubs::dk_vmm_range_reserve,
@@ -947,6 +956,7 @@ mod xpu_vtable {
         compute_stream: device::dk_cuda_compute_stream,
         dma_stream: device::dk_cuda_dma_stream,
         lt_workspace: device::dk_cuda_lt_workspace,
+        set_lt_workspace: cpu_stubs::dk_cuda_set_lt_workspace,
         vmm_alloc: device::dk_vmm_alloc,
         vmm_free: device::dk_vmm_free,
         vmm_range_reserve: cpu_stubs::dk_vmm_range_reserve,
@@ -1353,6 +1363,7 @@ mod metal_ffi {
         compute_stream: m_compute_stream,
         dma_stream: m_dma_stream,
         lt_workspace: m_lt_workspace,
+        set_lt_workspace: cpu_stubs::dk_cuda_set_lt_workspace,
         vmm_alloc: m_vmm_alloc,
         vmm_free: m_vmm_free,
         vmm_range_reserve: cpu_stubs::dk_vmm_range_reserve,
@@ -1946,6 +1957,7 @@ mod vulkan_vtable {
         compute_stream: vk_compute_stream,
         dma_stream: vk_dma_stream,
         lt_workspace: vk_lt_workspace,
+        set_lt_workspace: cpu_stubs::dk_cuda_set_lt_workspace,
         vmm_alloc: vk_vmm_alloc,
         vmm_free: vk_vmm_free,
         vmm_range_reserve: cpu_stubs::dk_vmm_range_reserve,

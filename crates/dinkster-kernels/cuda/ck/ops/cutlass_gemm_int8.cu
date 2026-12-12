@@ -346,6 +346,10 @@ void dk_set_cutlass_workspace(void* ptr, size_t cap) {
     comfy_cutlass::g_dk_cutlass_ws_cap = cap;
 }
 
+uint64_t dk_cutlass_fallback_workspace_bytes() {
+    return comfy_cutlass::g_dk_cutlass_fallback_bytes.load(std::memory_order_relaxed);
+}
+
 int cutlass_int8_selected_config(int64_t M, int64_t N, int64_t K) {
     return choose_fused_int8_config(static_cast<int>(M), static_cast<int>(N), static_cast<int>(K));
 }
@@ -457,6 +461,7 @@ extern "C" bool launch_cutlass_int8_dequant_residual(
 }
 
 extern "C" void dk_set_cutlass_workspace(void*, size_t) {}
+extern "C" uint64_t dk_cutlass_fallback_workspace_bytes() { return 0; }
 extern "C" int cutlass_int8_selected_config(int64_t, int64_t, int64_t) { return -1; }
 
 #endif

@@ -479,6 +479,40 @@ pub unsafe extern "C" fn dk_backend_destroy(h: *mut DkBackendHandle) {
     }
 }
 
+/// Writes the state of the backend's device memory pool to `out`, up to `cap` values, and
+/// returns how many there are: bytes held for weights, the weight ring, workspaces, the
+/// library workspace, exportable memory, and unclassified allocations; spare bytes; peak
+/// bytes; driver memory calls; refused requests; bytes reclaimed; bytes kernels allocated
+/// outside the pool; and bytes the backend can take now without anything giving way.
+#[no_mangle]
+pub unsafe extern "C" fn dk_backend_pool_stats(
+    h: *const DkBackendHandle,
+    out: *mut u64,
+    cap: usize,
+) -> usize {
+    if h.is_null() {
+        return 0;
+    }
+    let backend = &(*h).backend;
+    let stats = dinkster_nn::pool_stats(backend);
+    let mut values: Vec<u64> = stats.held.iter().map(|&b| b as u64).collect();
+    values.extend([
+        stats.spare_bytes as u64,
+        stats.peak_bytes as u64,
+        stats.driver_calls,
+        stats.refused,
+        stats.reclaimed_bytes,
+        stats.kernel_fallback_bytes,
+        backend.free_device_bytes() as u64,
+    ]);
+    if !out.is_null() {
+        for (i, v) in values.iter().take(cap).enumerate() {
+            *out.add(i) = *v;
+        }
+    }
+    values.len()
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dk_backend_peak_vram_bytes(h: *const DkBackendHandle) -> usize {
     if h.is_null() {

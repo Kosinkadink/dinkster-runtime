@@ -1,0 +1,762 @@
+//! `PhysicalVmmPool`: the one owner of a device's memory.
+//!
+//! Every allocation the runtime makes on a device is taken from that device's pool, which is
+//! shared by every backend opened on the device in this process. The pool is the only code
+//! that creates, maps, unmaps, and releases physical device memory, so it knows what is held
+//! and for what, how much is free, and how many driver memory calls were made.
+//!
+//! Memory is handed out as spans of a reserved address range: a first span that brings the
+//! length to a whole number of pages, then pages of `POOL_PAGE_BYTES`. The driver maps a
+//! handle only whole and at offset zero, so one handle backs one span. Spans of equal size
+//! are interchangeable, which lets a page taken back from weights back a workspace without
+//! going through the driver's allocator.
+//!
+//! When a request does not fit, the pool asks the holders registered with it to give memory
+//! back (`VramReclaimer`), and before them the application the process shares the device
+//! with. A request is refused only when that leaves too little.
+//!
+//! Two kinds of device memory cannot be taken from the pool. What the driver and its
+//! libraries allocate for themselves (the context, `cuBLASLt` plans, captured graphs) is
+//! the device memory the process holds, as NVML reports it by process, less
+//! `PoolStats::held_bytes`; it lowers `free_bytes` through the device's own free figure.
+//! The temporary workspace a CUTLASS kernel allocates when the workspace it was given is
+//! too small is counted by the kernel and reported as `PoolStats::kernel_fallback_bytes`.
+
+use super::*;
+use std::sync::atomic::AtomicU64;
+
+/// Size of the pages large allocations are made of.
+pub const POOL_PAGE_BYTES: usize = 32 << 20;
+
+/// What a span of device memory is held for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum PoolUse {
+    /// Model weights at their address in a weight arena. These give way to other uses.
+    Weights = 0,
+    /// The ring a weight arena streams weights through.
+    WeightRing = 1,
+    /// A model's scratch memory.
+    Workspace = 2,
+    /// The backend's own workspace for library calls.
+    Library = 3,
+    /// Memory another process opens by handle, which the driver cannot map by page.
+    Exportable = 4,
+    /// An allocation whose owner does not say what it is for.
+    Unclassified = 5,
+}
+
+const USES: usize = 6;
+
+/// A snapshot of one device's pool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolStats {
+    /// Bytes held for each `PoolUse`, indexed by its value.
+    pub held: [usize; USES],
+    /// Bytes in handles that are created and mapped nowhere, kept for a request in progress.
+    pub spare_bytes: usize,
+    /// The most the pool has held at once.
+    pub peak_bytes: usize,
+    /// Calls made to the driver that create, release, map, unmap, or set access on memory.
+    pub driver_calls: u64,
+    /// Requests refused after every holder was asked for memory.
+    pub refused: u64,
+    /// Bytes holders gave back when asked.
+    pub reclaimed_bytes: u64,
+    /// Bytes CUTLASS kernels have allocated for themselves since the process started.
+    pub kernel_fallback_bytes: u64,
+}
+
+impl PoolStats {
+    #[inline]
+    pub fn held_for(&self, usage: PoolUse) -> usize {
+        self.held[usage as usize]
+    }
+
+    /// Bytes of physical device memory the pool holds, mapped or spare.
+    pub fn held_bytes(&self) -> usize {
+        self.held.iter().sum::<usize>() + self.spare_bytes
+    }
+}
+
+struct Spare {
+    ctx: usize,
+    bytes: usize,
+    handle: u64,
+}
+
+#[derive(Default)]
+struct State {
+    held: [usize; USES],
+    spare: Vec<Spare>,
+    /// Context of the request in progress and the bytes it still wants; pages that context
+    /// unmaps meanwhile are kept as spares up to this much.
+    wanted: Option<(usize, usize)>,
+    peak: usize,
+}
+
+impl State {
+    fn total(&self) -> usize {
+        self.held.iter().sum::<usize>() + self.spare.iter().map(|s| s.bytes).sum::<usize>()
+    }
+}
+
+struct Holder {
+    ctx: usize,
+    reclaimer: Weak<dyn VramReclaimer>,
+}
+
+pub struct PhysicalVmmPool {
+    kind: BackendKind,
+    device_ordinal: usize,
+    /// Whether the device maps memory into a reserved address range page by page. Without
+    /// it an allocation is one piece the driver places.
+    maps_pages: std::sync::OnceLock<bool>,
+    state: Mutex<State>,
+    driver_calls: AtomicU64,
+    refused: AtomicU64,
+    reclaimed: AtomicU64,
+    holders: Mutex<Vec<Holder>>,
+    host_reclaimer: Mutex<Option<HostReclaimer>>,
+}
+
+static POOLS: Mutex<Vec<Weak<PhysicalVmmPool>>> = Mutex::new(Vec::new());
+
+/// Reports the bytes kernels have allocated for themselves, bypassing the pool. Set once by
+/// the crate that links the kernels.
+static KERNEL_FALLBACK_PROBE: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
+
+pub fn set_kernel_fallback_probe(probe: fn() -> u64) {
+    let _ = KERNEL_FALLBACK_PROBE.set(probe);
+}
+
+#[inline]
+fn ctx_key(be: &CudaBackend) -> usize {
+    be.raw.as_ptr() as usize
+}
+
+impl PhysicalVmmPool {
+    /// The pool of device `device_ordinal` of `kind`, created on first use.
+    pub(crate) fn for_device(kind: BackendKind, device_ordinal: usize) -> Arc<Self> {
+        let mut pools = POOLS.lock().unwrap();
+        pools.retain(|p| p.strong_count() > 0);
+        if let Some(pool) = pools
+            .iter()
+            .filter_map(|p| p.upgrade())
+            .find(|p| p.kind == kind && p.device_ordinal == device_ordinal)
+        {
+            return pool;
+        }
+        let pool = Arc::new(Self {
+            kind,
+            device_ordinal,
+            maps_pages: std::sync::OnceLock::new(),
+            state: Mutex::new(State::default()),
+            driver_calls: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+            reclaimed: AtomicU64::new(0),
+            holders: Mutex::new(Vec::new()),
+            host_reclaimer: Mutex::new(None),
+        });
+        pools.push(Arc::downgrade(&pool));
+        pool
+    }
+
+    #[inline]
+    pub fn device_ordinal(&self) -> usize {
+        self.device_ordinal
+    }
+
+    /// The page size on `be`: `POOL_PAGE_BYTES` rounded up to its mapping granularity.
+    #[inline]
+    pub fn page_bytes(&self, be: &CudaBackend) -> usize {
+        let gran = be.vmm_granularity().max(1);
+        POOL_PAGE_BYTES.div_ceil(gran) * gran
+    }
+
+    fn maps_pages(&self, be: &CudaBackend) -> bool {
+        *self.maps_pages.get_or_init(|| {
+            let gran = be.vmm_granularity().max(1);
+            let mut base = std::ptr::null_mut();
+            let rc = unsafe { (be.hal.vmm_range_reserve)(be.raw.as_ptr(), gran, &mut base) };
+            if rc != 0 || base.is_null() {
+                return false;
+            }
+            unsafe { (be.hal.vmm_range_free)(be.raw.as_ptr(), base, gran) };
+            true
+        })
+    }
+
+    #[inline]
+    fn count_calls(&self, n: u64) {
+        self.driver_calls.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn add_held(&self, usage: PoolUse, bytes: usize) {
+        let mut st = self.state.lock().unwrap();
+        st.held[usage as usize] += bytes;
+        st.peak = st.peak.max(st.total());
+    }
+
+    fn sub_held(&self, usage: PoolUse, bytes: usize) {
+        let mut st = self.state.lock().unwrap();
+        let held = &mut st.held[usage as usize];
+        *held = held.saturating_sub(bytes);
+    }
+
+    /// Device memory `be` can take without anything giving way: what its budget leaves and
+    /// what the device has free, whichever is less.
+    pub fn free_bytes(&self, be: &CudaBackend) -> usize {
+        be.vram_budget_bytes()
+            .saturating_sub(be.allocated_vram_bytes())
+            .min(be.free_hardware_vram_bytes())
+    }
+
+    pub fn stats(&self) -> PoolStats {
+        let (held, spare_bytes, peak_bytes) = {
+            let st = self.state.lock().unwrap();
+            (st.held, st.spare.iter().map(|s| s.bytes).sum(), st.peak)
+        };
+        PoolStats {
+            held,
+            spare_bytes,
+            peak_bytes,
+            driver_calls: self.driver_calls.load(Ordering::Relaxed),
+            refused: self.refused.load(Ordering::Relaxed),
+            reclaimed_bytes: self.reclaimed.load(Ordering::Relaxed),
+            kernel_fallback_bytes: KERNEL_FALLBACK_PROBE.get().map_or(0, |probe| probe()),
+        }
+    }
+
+    pub(crate) fn register_reclaimer(&self, be: &CudaBackend, reclaimer: Weak<dyn VramReclaimer>) {
+        let mut holders = self.holders.lock().unwrap();
+        holders.retain(|h| h.reclaimer.strong_count() > 0);
+        holders.push(Holder {
+            ctx: ctx_key(be),
+            reclaimer,
+        });
+    }
+
+    pub(crate) fn set_host_reclaimer(&self, reclaimer: Option<HostReclaimer>) {
+        *self.host_reclaimer.lock().unwrap() = reclaimer;
+    }
+
+    /// Asks for `bytes` to be freed and returns the bytes freed. `only_ctx` limits the
+    /// holders asked to one backend's, for a request its own budget refused. See
+    /// `VramReclaimer::reclaim` for `idle`. While a model runs (`idle` false) the host
+    /// application is asked first: what it keeps loaded is not in use, and giving it up
+    /// costs the running model nothing. With the device idle it is the host that asks, so
+    /// only the registered holders are asked, newest first.
+    pub(crate) fn reclaim(&self, bytes: usize, idle: bool, only_ctx: Option<usize>) -> usize {
+        let holders: Vec<Arc<dyn VramReclaimer>> = {
+            let list = self.holders.lock().unwrap();
+            list.iter()
+                .rev()
+                .filter(|h| only_ctx.map_or(true, |ctx| h.ctx == ctx))
+                .filter_map(|h| h.reclaimer.upgrade())
+                .collect()
+        };
+        let mut freed = 0usize;
+        if !idle && only_ctx.is_none() {
+            let host = self.host_reclaimer.lock().unwrap().clone();
+            if let Some(host) = host {
+                freed += host(bytes);
+            }
+        }
+        for holder in holders {
+            if freed >= bytes {
+                break;
+            }
+            freed += holder.reclaim(bytes - freed, idle);
+        }
+        self.reclaimed.fetch_add(freed as u64, Ordering::Relaxed);
+        freed
+    }
+
+    /// Starts a request by `be` for `bytes` in all. When they are not free, holders are
+    /// asked to give way first, and pages `be`'s own holders unmap go straight to the
+    /// request. Dropping the request returns what it did not use to the driver.
+    pub(crate) fn request<'a>(&'a self, be: &'a CudaBackend, bytes: usize) -> PoolRequest<'a> {
+        let free = self.free_bytes(be);
+        if bytes > free {
+            self.make_room(be, bytes - free, bytes, None);
+        }
+        PoolRequest { pool: self, be }
+    }
+
+    /// Asks holders for `short` bytes and keeps up to `keep` bytes of the pages `be`
+    /// unmaps meanwhile as spares. Returns the bytes freed.
+    fn make_room(&self, be: &CudaBackend, short: usize, keep: usize, only_ctx: Option<usize>) -> usize {
+        self.state.lock().unwrap().wanted = Some((ctx_key(be), keep));
+        let freed = self.reclaim(short, false, only_ctx);
+        // Pages unmapped from here on are not part of the request.
+        self.state.lock().unwrap().wanted = None;
+        freed
+    }
+
+    fn take_spare(&self, be: &CudaBackend, bytes: usize) -> Option<u64> {
+        let mut st = self.state.lock().unwrap();
+        let ctx = ctx_key(be);
+        let at = st.spare.iter().position(|s| s.ctx == ctx && s.bytes == bytes)?;
+        Some(st.spare.swap_remove(at).handle)
+    }
+
+    fn release_handle(&self, be: &CudaBackend, bytes: usize, handle: u64) {
+        unsafe {
+            (be.hal.vmm_page_unmap)(be.raw.as_ptr(), std::ptr::null_mut(), bytes, handle, 1);
+        }
+        self.count_calls(1);
+    }
+
+    /// Returns every spare handle `be` created to the driver.
+    pub(crate) fn release_spares(&self, be: &CudaBackend) {
+        let ctx = ctx_key(be);
+        let spares: Vec<Spare> = {
+            let mut st = self.state.lock().unwrap();
+            if st.wanted.is_some_and(|(c, _)| c == ctx) {
+                st.wanted = None;
+            }
+            let (mine, rest) = std::mem::take(&mut st.spare)
+                .into_iter()
+                .partition(|s| s.ctx == ctx);
+            st.spare = rest;
+            mine
+        };
+        for s in spares {
+            self.release_handle(be, s.bytes, s.handle);
+        }
+    }
+
+    /// Reserves `bytes` of device address space, a multiple of the mapping granularity.
+    /// Holds no memory.
+    pub(crate) fn reserve_range(&self, be: &CudaBackend, bytes: usize) -> Result<*mut c_void> {
+        let mut base = std::ptr::null_mut();
+        let rc = unsafe { (be.hal.vmm_range_reserve)(be.raw.as_ptr(), bytes, &mut base) };
+        if rc != 0 || base.is_null() {
+            bail!(
+                "reserving a {:.2} MiB device address range was refused (rc={rc})",
+                bytes as f64 / (1024.0 * 1024.0)
+            );
+        }
+        Ok(base)
+    }
+
+    /// Frees a reserved range in which nothing is mapped.
+    pub(crate) fn free_range(&self, be: &CudaBackend, base: *mut c_void, bytes: usize) {
+        let _ = unsafe { (be.hal.vmm_range_free)(be.raw.as_ptr(), base, bytes) };
+    }
+
+    /// Gives the span of `bytes` at `ptr`, inside a reserved range, physical memory for
+    /// `usage`, and returns its handle. Holders are asked for memory when the device or the
+    /// budget refuses.
+    pub(crate) fn map_new(
+        &self,
+        be: &CudaBackend,
+        ptr: *mut c_void,
+        bytes: usize,
+        usage: PoolUse,
+    ) -> Result<u64> {
+        let mut asked = 0u32;
+        let mapped = self.map_new_in_request(be, ptr, bytes, usage, &mut asked);
+        if asked > 0 {
+            self.release_spares(be);
+        }
+        mapped
+    }
+
+    /// `map_new` for a caller that holds a `PoolRequest`, which returns unused spares.
+    /// `asked` counts the times holders were asked for memory.
+    fn map_new_in_request(
+        &self,
+        be: &CudaBackend,
+        ptr: *mut c_void,
+        bytes: usize,
+        usage: PoolUse,
+        asked: &mut u32,
+    ) -> Result<u64> {
+        loop {
+            if let Some(spare) = self.take_spare(be, bytes) {
+                let mut handle = spare;
+                let rc = unsafe { (be.hal.vmm_page_map)(be.raw.as_ptr(), ptr, bytes, &mut handle) };
+                self.count_calls(2);
+                if rc == 0 {
+                    self.add_held(usage, bytes);
+                    return Ok(handle);
+                }
+                self.release_handle(be, bytes, spare);
+                bail!("mapping a pooled span of {bytes} bytes failed (rc={rc})");
+            }
+            let mut handle = 0u64;
+            let rc = unsafe { (be.hal.vmm_page_map)(be.raw.as_ptr(), ptr, bytes, &mut handle) };
+            if rc == 0 {
+                self.count_calls(3);
+                self.add_held(usage, bytes);
+                return Ok(handle);
+            }
+            self.count_calls(1);
+            // A budget refusal is answered only by this backend's own holders.
+            let only_ctx = (rc == -100).then(|| ctx_key(be));
+            let freed = if *asked < 4 {
+                self.make_room(be, bytes + 2 * be.vmm_granularity(), bytes, only_ctx)
+            } else {
+                0
+            };
+            *asked += 1;
+            if freed == 0 {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                bail!(
+                    "{:.0} MiB of device memory was refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB, device reports {:.2} MiB free)",
+                    bytes as f64 / (1024.0 * 1024.0),
+                    be.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
+                    be.vram_budget_bytes() as f64 / (1024.0 * 1024.0),
+                    be.free_hardware_vram_bytes() as f64 / (1024.0 * 1024.0),
+                );
+            }
+        }
+    }
+
+    /// Maps `handle`, which is mapped elsewhere already, a further time at `ptr`. The new
+    /// mapping holds no memory of its own.
+    pub(crate) fn map_alias(
+        &self,
+        be: &CudaBackend,
+        ptr: *mut c_void,
+        bytes: usize,
+        handle: u64,
+    ) -> Result<()> {
+        let mut handle = handle;
+        let rc = unsafe { (be.hal.vmm_page_map)(be.raw.as_ptr(), ptr, bytes, &mut handle) };
+        self.count_calls(2);
+        if rc != 0 {
+            bail!("the device refused a further mapping of a span (rc={rc})");
+        }
+        Ok(())
+    }
+
+    /// Removes a mapping `map_alias` made. No queued device work may still read through it.
+    pub(crate) fn unmap_alias(&self, be: &CudaBackend, ptr: *mut c_void, bytes: usize) {
+        let _ = unsafe { (be.hal.vmm_page_unmap)(be.raw.as_ptr(), ptr, bytes, 0, 0) };
+        self.count_calls(1);
+    }
+
+    /// Takes the physical memory away from the span `map_new` mapped at `ptr`. `last_use`,
+    /// when given, is an event recorded after the last device work that reads the span; the
+    /// pool waits for it. Without it the caller has made sure no such work is queued.
+    pub(crate) fn unmap(
+        &self,
+        be: &CudaBackend,
+        ptr: *mut c_void,
+        bytes: usize,
+        handle: u64,
+        usage: PoolUse,
+        last_use: Option<&GpuEvent>,
+    ) {
+        if let Some(event) = last_use {
+            let _ = event.synchronize();
+        }
+        let keep = {
+            let mut st = self.state.lock().unwrap();
+            let held = &mut st.held[usage as usize];
+            *held = held.saturating_sub(bytes);
+            match st.wanted {
+                Some((ctx, left)) if ctx == ctx_key(be) && left >= bytes => {
+                    st.wanted = Some((ctx, left - bytes));
+                    st.spare.push(Spare {
+                        ctx,
+                        bytes,
+                        handle,
+                    });
+                    true
+                }
+                _ => false,
+            }
+        };
+        let _ = unsafe {
+            (be.hal.vmm_page_unmap)(be.raw.as_ptr(), ptr, bytes, handle, i32::from(!keep))
+        };
+        self.count_calls(if keep { 1 } else { 2 });
+    }
+
+    /// An allocation of `bytes` in one piece the driver places, on a device that does not
+    /// map pages into a reserved range. Returns its address, mapped length, and handle.
+    fn alloc_whole(
+        &self,
+        be: &CudaBackend,
+        bytes: usize,
+        usage: PoolUse,
+    ) -> Result<(*mut c_void, usize, u64)> {
+        let mut ptr = std::ptr::null_mut();
+        let mut mapped = 0usize;
+        let mut handle = 0u64;
+        let mut rc = -1;
+        for attempt in 0..2 {
+            rc = unsafe {
+                (be.hal.vmm_alloc)(be.raw.as_ptr(), bytes, &mut ptr, &mut mapped, &mut handle)
+            };
+            if (rc == 0 && !ptr.is_null())
+                || attempt == 1
+                || self.reclaim(bytes + 2 * be.vmm_granularity(), false, None) == 0
+            {
+                break;
+            }
+        }
+        if rc != 0 || ptr.is_null() {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+            bail!(
+                "VMM alloc of {:.2} MiB refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB)",
+                bytes as f64 / (1024.0 * 1024.0),
+                be.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
+                be.vram_budget_bytes() as f64 / (1024.0 * 1024.0),
+            );
+        }
+        self.count_calls(3);
+        self.add_held(usage, mapped);
+        Ok((ptr, mapped, handle))
+    }
+
+    /// Allocates `bytes` for `usage` at one address. See `PoolSpan`.
+    pub(crate) fn alloc(&self, be: &CudaBackend, bytes: usize, usage: PoolUse) -> Result<PoolSpan> {
+        if !self.maps_pages(be) {
+            let (ptr, mapped, handle) = self.alloc_whole(be, bytes, usage)?;
+            return Ok(PoolSpan {
+                ptr,
+                mapped_bytes: mapped,
+                usage,
+                backing: SpanBacking::Whole(handle),
+            });
+        }
+        let gran = be.vmm_granularity().max(1);
+        let len = bytes.max(1).div_ceil(gran) * gran;
+        let page = self.page_bytes(be);
+        let req = self.request(be, len);
+        let base = self.reserve_range(be, len)?;
+        let mut handles = Vec::with_capacity(len.div_ceil(page));
+        let mut at = 0usize;
+        while at < len {
+            let span = span_len(len, page, at);
+            let ptr = unsafe { (base as *mut u8).add(at) as *mut c_void };
+            let mut asked = 0u32;
+            match self.map_new_in_request(be, ptr, span, usage, &mut asked) {
+                Ok(handle) => handles.push(handle),
+                Err(e) => {
+                    let mut span = PoolSpan {
+                        ptr: base,
+                        mapped_bytes: len,
+                        usage,
+                        backing: SpanBacking::Paged(handles),
+                    };
+                    self.free(be, &mut span);
+                    return Err(e);
+                }
+            }
+            at += span;
+        }
+        drop(req);
+        Ok(PoolSpan {
+            ptr: base,
+            mapped_bytes: len,
+            usage,
+            backing: SpanBacking::Paged(handles),
+        })
+    }
+
+    /// Returns the memory and the addresses of `span`, which nothing queued may still use.
+    pub(crate) fn free(&self, be: &CudaBackend, span: &mut PoolSpan) {
+        if span.ptr.is_null() {
+            return;
+        }
+        match std::mem::replace(&mut span.backing, SpanBacking::Paged(Vec::new())) {
+            SpanBacking::Whole(handle) => {
+                let _ = unsafe {
+                    (be.hal.vmm_free)(be.raw.as_ptr(), span.ptr, span.mapped_bytes, handle)
+                };
+                self.count_calls(2);
+                self.sub_held(span.usage, span.mapped_bytes);
+            }
+            SpanBacking::Paged(handles) => {
+                let page = self.page_bytes(be);
+                let mut at = 0usize;
+                for handle in handles {
+                    let len = span_len(span.mapped_bytes, page, at);
+                    let ptr = unsafe { (span.ptr as *mut u8).add(at) as *mut c_void };
+                    self.unmap(be, ptr, len, handle, span.usage, None);
+                    at += len;
+                }
+                self.free_range(be, span.ptr, span.mapped_bytes);
+            }
+        }
+        span.ptr = std::ptr::null_mut();
+        span.mapped_bytes = 0;
+    }
+
+    /// Counts `bytes` the driver allocated for `usage` by a call that cannot take pool
+    /// memory. `admit` makes the call; when it fails, holders are asked for memory and it is
+    /// made once more.
+    pub(crate) fn admit_external<T>(
+        &self,
+        be: &CudaBackend,
+        bytes: usize,
+        usage: PoolUse,
+        mut admit: impl FnMut() -> Result<(T, usize)>,
+    ) -> Result<T> {
+        let req = self.request(be, bytes);
+        let first = admit();
+        let out = match first {
+            Ok(out) => Ok(out),
+            Err(e) => {
+                if self.reclaim(bytes + 2 * be.vmm_granularity(), false, None) > 0 {
+                    admit()
+                } else {
+                    Err(e)
+                }
+            }
+        };
+        drop(req);
+        match out {
+            Ok((value, counted)) => {
+                self.add_held(usage, counted);
+                Ok(value)
+            }
+            Err(e) => {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) fn release_external(&self, bytes: usize, usage: PoolUse) {
+        self.sub_held(usage, bytes);
+    }
+}
+
+/// Length of the span that starts at `at` in an allocation of `len` bytes made of `page`
+/// pages: the first span takes what `len` has beyond whole pages.
+#[inline]
+pub(crate) fn span_len(len: usize, page: usize, at: usize) -> usize {
+    let odd = len % page;
+    if at == 0 && odd > 0 {
+        odd
+    } else {
+        page
+    }
+}
+
+/// A request in progress. See `PhysicalVmmPool::request`.
+pub(crate) struct PoolRequest<'a> {
+    pool: &'a PhysicalVmmPool,
+    be: &'a CudaBackend,
+}
+
+impl Drop for PoolRequest<'_> {
+    fn drop(&mut self) {
+        self.pool.release_spares(self.be);
+    }
+}
+
+enum SpanBacking {
+    /// One piece the driver placed, with its handle.
+    Whole(u64),
+    /// Handles of the spans mapped into a reserved range, in address order.
+    Paged(Vec<u64>),
+}
+
+/// Device memory at one address, taken from a pool with `PhysicalVmmPool::alloc` and given
+/// back with `PhysicalVmmPool::free`.
+pub(crate) struct PoolSpan {
+    pub(crate) ptr: *mut c_void,
+    pub(crate) mapped_bytes: usize,
+    usage: PoolUse,
+    backing: SpanBacking,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cuda_backend(budget: usize) -> Option<Arc<CudaBackend>> {
+        if CudaBackend::device_count() == 0 {
+            return None;
+        }
+        let be = CudaBackend::new(budget).unwrap();
+        // Only CUDA maps memory into a reserved range so far.
+        (be.kind() == BackendKind::Cuda).then_some(be)
+    }
+
+    /// An allocation made of a short first span and several pages is one run of memory: a
+    /// pattern written across it reads back the same, and dropping it returns every byte.
+    #[test]
+    fn an_allocation_of_several_spans_reads_back_whole_and_returns_its_memory() {
+        let Some(be) = cuda_backend(2 << 30) else {
+            return;
+        };
+        let before = be.allocated_vram_bytes();
+        let page = be.pool().page_bytes(&be);
+        let len = 3 * page + be.vmm_granularity() + 4096;
+        {
+            let ws = VmmAllocation::alloc_for(&be, len, PoolUse::Workspace).unwrap();
+            assert!(ws.mapped_bytes() >= len);
+            assert_eq!(be.allocated_vram_bytes(), before + ws.mapped_bytes());
+            let data: Vec<u8> = (0..len).map(|i| ((i * 13 + i / 8191) % 251) as u8).collect();
+            ws.copy_from_host_async(0, &data, be.compute_stream()).unwrap();
+            be.sync_compute().unwrap();
+            let back: Vec<u8> = ws.download_vec(0, len).unwrap();
+            assert!(back == data);
+        }
+        assert_eq!(be.allocated_vram_bytes(), before);
+    }
+
+    /// Pages held as weights, which give `count` pages back when asked.
+    struct WeightPages {
+        range: Mutex<VmmSpanRange>,
+        page: usize,
+    }
+
+    impl VramReclaimer for WeightPages {
+        fn reclaim(&self, bytes: usize, _idle: bool) -> usize {
+            let mut range = self.range.lock().unwrap();
+            let mut freed = 0usize;
+            let mut at = 0usize;
+            while freed < bytes && at < range.len_bytes() {
+                freed += range.unmap(at);
+                at += self.page;
+            }
+            freed
+        }
+    }
+
+    /// A workspace that does not fit beside the weights on the device is granted out of
+    /// pages the weights give back, and a request nothing can make room for is refused and
+    /// leaves nothing held.
+    #[test]
+    fn a_workspace_that_does_not_fit_takes_pages_the_weights_give_back() {
+        let Some(be) = cuda_backend(1 << 30) else {
+            return;
+        };
+        let before = be.allocated_vram_bytes();
+        let page = be.pool().page_bytes(&be);
+        let pages = (be.vram_budget_bytes() - before) / page - 1;
+        let mut range = VmmSpanRange::reserve(&be, pages * page).unwrap();
+        for i in 0..pages {
+            range.map(i * page, page).unwrap();
+        }
+        let weights = Arc::new(WeightPages {
+            range: Mutex::new(range),
+            page,
+        });
+        let holder: Arc<dyn VramReclaimer> = weights.clone();
+        be.register_reclaimer(Arc::downgrade(&holder));
+
+        let refused_before = be.pool().stats().refused;
+        let ws = VmmAllocation::alloc_for(&be, 5 * page, PoolUse::Workspace).unwrap();
+        assert!(be.allocated_vram_bytes() <= be.vram_budget_bytes());
+        assert!(weights.range.lock().unwrap().mapped_bytes() <= (pages - 4) * page);
+        assert_eq!(be.pool().stats().refused, refused_before);
+
+        // More than the whole budget: the weights give everything and it is still refused.
+        assert!(VmmAllocation::alloc_for(&be, 2 << 30, PoolUse::Workspace).is_err());
+        assert_eq!(weights.range.lock().unwrap().mapped_bytes(), 0);
+        assert_eq!(be.allocated_vram_bytes(), before + ws.mapped_bytes());
+        drop(ws);
+        assert_eq!(be.allocated_vram_bytes(), before);
+    }
+}

@@ -959,11 +959,8 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
         return -10;
     }
 
-    // Allocate persistent 32 MiB cuBLASLt workspace via VMM (zero `cudaMalloc` calls in the entire runtime)
-    if (dk_vmm_alloc(ctx, ctx->lt_workspace_bytes, &ctx->lt_workspace, &ctx->lt_workspace_mapped, &ctx->lt_workspace_handle) != 0) {
-        delete ctx;
-        return -9;
-    }
+    // The cuBLASLt workspace of `lt_workspace_bytes` is allocated by the caller from the
+    // device's memory pool and handed over with `dk_cuda_set_lt_workspace`.
 
     *out_ctx = ctx;
     return 0;
@@ -1217,6 +1214,16 @@ void dk_cuda_reset_peak(DkCudaContext* ctx) {
 
 void* dk_cuda_compute_stream(DkCudaContext* ctx) { return reinterpret_cast<void*>(ctx->compute_stream); }
 void* dk_cuda_dma_stream(DkCudaContext* ctx) { return reinterpret_cast<void*>(ctx->dma_stream); }
+// Sets the workspace library calls on this context use, `lt_workspace_bytes` long. The
+// caller owns it and keeps it alive until the context is destroyed.
+int dk_cuda_set_lt_workspace(DkCudaContext* ctx, void* ptr) {
+    if (!ctx) return -1;
+    ctx->lt_workspace = ptr;
+    ctx->lt_workspace_mapped = 0;
+    ctx->lt_workspace_handle = 0;
+    return 0;
+}
+
 void* dk_cuda_lt_workspace(DkCudaContext* ctx, size_t* out_bytes) {
     if (!ctx) {
         if (out_bytes) *out_bytes = 0;

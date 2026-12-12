@@ -55,6 +55,10 @@ pub enum BackendKind {
 pub mod traits;
 pub use traits::*;
 
+pub mod pool;
+pub use pool::{PhysicalVmmPool, PoolStats, PoolUse, POOL_PAGE_BYTES};
+use pool::PoolSpan;
+
 pub mod vtable;
 pub use vtable::{
     active_hal_vtable, active_thread_backend_kind, bind_thread_backend_kind, hal_vtable_for,
@@ -365,6 +369,9 @@ pub(crate) mod cpu_stubs {
         }
         std::ptr::null_mut()
     }
+    pub unsafe fn dk_cuda_set_lt_workspace(_ctx: *mut RawCudaCtx, _ptr: *mut c_void) -> i32 {
+        -1
+    }
     pub unsafe fn dk_vmm_alloc(
         _ctx: *mut RawCudaCtx,
         _req: usize,
@@ -483,8 +490,10 @@ pub struct CudaBackend {
     /// `reset_vmm_high_water`.
     vmm_live: AtomicUsize,
     vmm_high: AtomicUsize,
-    reclaimers: Mutex<Vec<Weak<dyn VramReclaimer>>>,
-    host_reclaimer: Mutex<Option<HostReclaimer>>,
+    /// The owner of this device's memory, shared by every backend opened on the device.
+    pool: Arc<PhysicalVmmPool>,
+    /// The workspace library calls use, on a backend that takes it from the pool.
+    library_workspace: Mutex<Option<PoolSpan>>,
 }
 
 /// Frees about the given bytes of device memory held by the application the backend shares
@@ -652,9 +661,18 @@ impl CudaBackend {
             cancel_tripped: AtomicBool::new(false),
             vmm_live: AtomicUsize::new(0),
             vmm_high: AtomicUsize::new(0),
-            reclaimers: Mutex::new(Vec::new()),
-            host_reclaimer: Mutex::new(None),
+            pool: PhysicalVmmPool::for_device(kind, device_ordinal),
+            library_workspace: Mutex::new(None),
         });
+        let (ws_ptr, ws_bytes) = be.workspace_ptr_and_cap();
+        if ws_ptr.is_null() && ws_bytes > 0 {
+            let span = be.pool.alloc(&be, ws_bytes, PoolUse::Library)?;
+            let rc = unsafe { (hal.set_lt_workspace)(raw, span.ptr) };
+            *be.library_workspace.lock().unwrap() = Some(span);
+            if rc != 0 {
+                bail!("backend '{}' refused its library workspace (rc={rc})", kind.as_str());
+            }
+        }
         if be.memory_telemetry().is_integrated {
             HAS_INTEGRATED_GPU_ACTIVE.store(true, Ordering::Relaxed);
         }
@@ -818,17 +836,28 @@ impl CudaBackend {
     /// Computes live VRAM pressure deficit in bytes (`0` = healthy, `> 0` = bytes that should be
     /// demoted from cached/parkable models or `BlockStreamer` resident blocks immediately to prevent
     /// WDDM Shared GPU Memory spill or unified-memory `oom-killer`).
-    /// Registers a holder of device memory to ask when an allocation is refused.
-    pub fn register_reclaimer(&self, reclaimer: Weak<dyn VramReclaimer>) {
-        let mut list = self.reclaimers.lock().unwrap();
-        list.retain(|r| r.strong_count() > 0);
-        list.push(reclaimer);
+    /// The owner of this device's memory.
+    #[inline]
+    pub fn pool(&self) -> &Arc<PhysicalVmmPool> {
+        &self.pool
     }
 
-    /// Sets what frees device memory held by the application the backend shares the device
+    /// Device memory this backend can take without anything giving way.
+    #[inline]
+    pub fn free_device_bytes(&self) -> usize {
+        self.pool.free_bytes(self)
+    }
+
+    /// Registers a holder of device memory with the device's pool, which asks it when a
+    /// request does not fit.
+    pub fn register_reclaimer(&self, reclaimer: Weak<dyn VramReclaimer>) {
+        self.pool.register_reclaimer(self, reclaimer);
+    }
+
+    /// Sets what frees device memory held by the application the process shares the device
     /// with, such as models that application keeps loaded and is not running.
     pub fn set_host_reclaimer(&self, reclaimer: Option<HostReclaimer>) {
-        *self.host_reclaimer.lock().unwrap() = reclaimer;
+        self.pool.set_host_reclaimer(reclaimer);
     }
 
     /// Asks for `bytes` to be freed and returns the bytes freed. See `VramReclaimer::reclaim`
@@ -837,24 +866,7 @@ impl CudaBackend {
     /// model nothing. With the backend idle it is the host that asks, so only the registered
     /// holders are asked, newest first.
     pub fn reclaim_vram(&self, bytes: usize, idle: bool) -> usize {
-        let holders: Vec<Arc<dyn VramReclaimer>> = {
-            let list = self.reclaimers.lock().unwrap();
-            list.iter().rev().filter_map(|r| r.upgrade()).collect()
-        };
-        let mut freed = 0usize;
-        if !idle {
-            let host = self.host_reclaimer.lock().unwrap().clone();
-            if let Some(host) = host {
-                freed += host(bytes);
-            }
-        }
-        for holder in holders {
-            if freed >= bytes {
-                break;
-            }
-            freed += holder.reclaim(bytes - freed, idle);
-        }
-        freed
+        self.pool.reclaim(bytes, idle, None)
     }
 
     /// How far the bytes held by `VmmAllocation`s rose above what they hold now since
@@ -1195,6 +1207,11 @@ impl ComputeBackend for CudaBackend {
 
 impl Drop for CudaBackend {
     fn drop(&mut self) {
+        let _ = self.sync_all();
+        if let Some(mut span) = self.library_workspace.lock().unwrap().take() {
+            self.pool.free(self, &mut span);
+        }
+        self.pool.release_spares(self);
         unsafe { (self.hal.destroy)(self.raw.as_ptr()) };
     }
 }
@@ -1273,14 +1290,14 @@ impl Drop for GpuEvent {
     }
 }
 
-/// Physical VMM allocation (`cuMemAddressReserve` + `cuMemCreate` + `cuMemMap`) that
-/// releases 100% of physical VRAM immediately on drop (zero caching-allocator retention).
+/// Device memory at one address, taken from the device's pool and returned to the driver
+/// on drop.
 pub struct VmmAllocation {
     backend: Arc<CudaBackend>,
     ptr: *mut c_void,
     req_bytes: usize,
     mapped_bytes: usize,
-    handle: u64,
+    span: PoolSpan,
 }
 
 unsafe impl Send for VmmAllocation {}
@@ -1288,35 +1305,21 @@ unsafe impl Sync for VmmAllocation {}
 
 impl VmmAllocation {
     pub fn alloc(backend: &Arc<CudaBackend>, bytes: usize) -> Result<Self> {
-        let mut ptr = std::ptr::null_mut();
-        let mut mapped = 0usize;
-        let mut handle = 0u64;
-        let mut rc = unsafe {
-            (backend.hal.vmm_alloc)(backend.raw.as_ptr(), bytes, &mut ptr, &mut mapped, &mut handle)
-        };
-        if (rc != 0 || ptr.is_null())
-            && backend.reclaim_vram(bytes + 2 * backend.vmm_granularity(), false) > 0
-        {
-            rc = unsafe {
-                (backend.hal.vmm_alloc)(backend.raw.as_ptr(), bytes, &mut ptr, &mut mapped, &mut handle)
-            };
-        }
-        if rc != 0 || ptr.is_null() {
-            bail!(
-                "VMM alloc of {:.2} MiB refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB)",
-                bytes as f64 / (1024.0 * 1024.0),
-                backend.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
-                backend.vram_budget_bytes() as f64 / (1024.0 * 1024.0),
-            );
-        }
+        Self::alloc_for(backend, bytes, PoolUse::Unclassified)
+    }
+
+    /// Allocates `bytes` that the pool counts under `usage`.
+    pub fn alloc_for(backend: &Arc<CudaBackend>, bytes: usize, usage: PoolUse) -> Result<Self> {
+        let span = backend.pool.alloc(backend, bytes, usage)?;
+        let mapped = span.mapped_bytes;
         let live = backend.vmm_live.fetch_add(mapped, Ordering::Relaxed) + mapped;
         backend.vmm_high.fetch_max(live, Ordering::Relaxed);
         Ok(Self {
             backend: Arc::clone(backend),
-            ptr,
+            ptr: span.ptr,
             req_bytes: bytes,
             mapped_bytes: mapped,
-            handle,
+            span,
         })
     }
 
@@ -1448,43 +1451,23 @@ impl VmmAllocation {
         Ok(())
     }
 
-    /// Unmaps physical VMM pages in place (`0` bytes residual VMM), returning freed mapped bytes.
+    /// Returns the memory to the device now; returns the bytes freed.
     pub fn unmap(&mut self) -> usize {
         if self.ptr.is_null() || self.mapped_bytes == 0 {
             return 0;
         }
         let freed = self.mapped_bytes;
         self.backend.vmm_live.fetch_sub(freed, Ordering::Relaxed);
-        let _ = unsafe {
-            (self.backend.hal.vmm_free)(
-                self.backend.raw.as_ptr(),
-                self.ptr,
-                self.mapped_bytes,
-                self.handle,
-            )
-        };
+        self.backend.pool.free(&self.backend, &mut self.span);
         self.ptr = std::ptr::null_mut();
         self.mapped_bytes = 0;
-        self.handle = 0;
         freed
     }
 }
 
 impl Drop for VmmAllocation {
     fn drop(&mut self) {
-        if !self.ptr.is_null() && self.mapped_bytes > 0 {
-            self.backend
-                .vmm_live
-                .fetch_sub(self.mapped_bytes, Ordering::Relaxed);
-            let _ = unsafe {
-                (self.backend.hal.vmm_free)(
-                    self.backend.raw.as_ptr(),
-                    self.ptr,
-                    self.mapped_bytes,
-                    self.handle,
-                )
-            };
-        }
+        self.unmap();
     }
 }
 
@@ -1517,12 +1500,9 @@ impl VmmRing {
         }
         let pages = bytes.div_ceil(page_bytes).max(1);
         let len = pages * page_bytes;
-        let mut base = std::ptr::null_mut();
-        let rc =
-            unsafe { (backend.hal.vmm_range_reserve)(backend.raw.as_ptr(), 2 * len, &mut base) };
-        if rc != 0 || base.is_null() {
-            bail!("reserving a device address range for a ring was refused (rc={rc})");
-        }
+        let pool = Arc::clone(&backend.pool);
+        let _request = pool.request(backend, len);
+        let base = pool.reserve_range(backend, 2 * len)?;
         let mut ring = Self {
             backend: Arc::clone(backend),
             base,
@@ -1532,38 +1512,20 @@ impl VmmRing {
             aliased: 0,
         };
         for i in 0..pages {
-            let mut handle = 0u64;
-            let rc = unsafe {
-                (backend.hal.vmm_page_map)(
-                    backend.raw.as_ptr(),
-                    (base as *mut u8).add(i * page_bytes) as *mut c_void,
-                    page_bytes,
-                    &mut handle,
-                )
-            };
-            if rc != 0 {
-                bail!(
-                    "a {:.0} MiB ring was refused at page {i} of {pages} (rc={rc}, used={:.2} MiB / budget={:.2} MiB)",
-                    len as f64 / (1024.0 * 1024.0),
-                    backend.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
-                    backend.vram_budget_bytes() as f64 / (1024.0 * 1024.0),
-                );
-            }
+            let at = unsafe { (base as *mut u8).add(i * page_bytes) as *mut c_void };
+            let handle = pool
+                .map_new(backend, at, page_bytes, PoolUse::WeightRing)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "a {:.0} MiB ring was refused at page {i} of {pages}: {e}",
+                        len as f64 / (1024.0 * 1024.0)
+                    )
+                })?;
             ring.handles.push(handle);
         }
         for i in 0..pages {
-            let mut handle = ring.handles[i];
-            let rc = unsafe {
-                (backend.hal.vmm_page_map)(
-                    backend.raw.as_ptr(),
-                    (base as *mut u8).add(len + i * page_bytes) as *mut c_void,
-                    page_bytes,
-                    &mut handle,
-                )
-            };
-            if rc != 0 {
-                bail!("the device refused a second mapping of ring page {i} (rc={rc})");
-            }
+            let at = unsafe { (base as *mut u8).add(len + i * page_bytes) as *mut c_void };
+            pool.map_alias(backend, at, page_bytes, ring.handles[i])?;
             ring.aliased += 1;
         }
         Ok(ring)
@@ -1628,31 +1590,16 @@ impl VmmRing {
 impl Drop for VmmRing {
     fn drop(&mut self) {
         let len = self.len_bytes();
-        unsafe {
-            for i in 0..self.aliased {
-                let _ = (self.backend.hal.vmm_page_unmap)(
-                    self.backend.raw.as_ptr(),
-                    (self.base as *mut u8).add(len + i * self.page_bytes) as *mut c_void,
-                    self.page_bytes,
-                    self.handles[i],
-                    0,
-                );
-            }
-            for (i, &handle) in self.handles.iter().enumerate() {
-                let _ = (self.backend.hal.vmm_page_unmap)(
-                    self.backend.raw.as_ptr(),
-                    (self.base as *mut u8).add(i * self.page_bytes) as *mut c_void,
-                    self.page_bytes,
-                    handle,
-                    1,
-                );
-            }
-            let _ = (self.backend.hal.vmm_range_free)(
-                self.backend.raw.as_ptr(),
-                self.base,
-                2 * len,
-            );
+        let pool = &self.backend.pool;
+        for i in 0..self.aliased {
+            let at = unsafe { (self.base as *mut u8).add(len + i * self.page_bytes) as *mut c_void };
+            pool.unmap_alias(&self.backend, at, self.page_bytes);
         }
+        for (i, &handle) in self.handles.iter().enumerate() {
+            let at = unsafe { (self.base as *mut u8).add(i * self.page_bytes) as *mut c_void };
+            pool.unmap(&self.backend, at, self.page_bytes, handle, PoolUse::WeightRing, None);
+        }
+        pool.free_range(&self.backend, self.base, 2 * len);
     }
 }
 
@@ -1679,14 +1626,7 @@ impl VmmSpanRange {
     pub fn reserve(backend: &Arc<CudaBackend>, total_bytes: usize) -> Result<Self> {
         let gran = backend.vmm_granularity().max(1);
         let len = total_bytes.max(1).div_ceil(gran) * gran;
-        let mut base = std::ptr::null_mut();
-        let rc = unsafe { (backend.hal.vmm_range_reserve)(backend.raw.as_ptr(), len, &mut base) };
-        if rc != 0 || base.is_null() {
-            bail!(
-                "reserving a {:.2} MiB device address range was refused (rc={rc})",
-                len as f64 / (1024.0 * 1024.0)
-            );
-        }
+        let base = backend.pool.reserve_range(backend, len)?;
         Ok(Self {
             backend: Arc::clone(backend),
             base,
@@ -1725,23 +1665,12 @@ impl VmmSpanRange {
             .spans
             .iter()
             .all(|s| offset + bytes <= s.0 || s.0 + s.1 <= offset));
-        let mut handle = 0u64;
-        let rc = unsafe {
-            (self.backend.hal.vmm_page_map)(
-                self.backend.raw.as_ptr(),
-                self.ptr_offset(offset),
-                bytes,
-                &mut handle,
-            )
-        };
-        if rc != 0 {
-            bail!(
-                "mapping {:.0} MiB of device memory was refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB)",
-                bytes as f64 / (1024.0 * 1024.0),
-                self.backend.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
-                self.backend.vram_budget_bytes() as f64 / (1024.0 * 1024.0),
-            );
-        }
+        let handle = self.backend.pool.map_new(
+            &self.backend,
+            self.ptr_offset(offset),
+            bytes,
+            PoolUse::Weights,
+        )?;
         self.spans.push((offset, bytes, handle));
         Ok(())
     }
@@ -1753,15 +1682,14 @@ impl VmmSpanRange {
             return 0;
         };
         let (_, bytes, handle) = self.spans.swap_remove(at);
-        let _ = unsafe {
-            (self.backend.hal.vmm_page_unmap)(
-                self.backend.raw.as_ptr(),
-                self.ptr_offset(offset),
-                bytes,
-                handle,
-                1,
-            )
-        };
+        self.backend.pool.unmap(
+            &self.backend,
+            self.ptr_offset(offset),
+            bytes,
+            handle,
+            PoolUse::Weights,
+            None,
+        );
         bytes
     }
 
@@ -1784,18 +1712,10 @@ impl VmmSpanRange {
         assert!(offset + count * page <= self.len);
         for j in 0..count {
             let at = offset + j * page;
-            let mut handle = ring.handles[(first_page + j) % ring.pages];
-            let rc = unsafe {
-                (self.backend.hal.vmm_page_map)(
-                    self.backend.raw.as_ptr(),
-                    self.ptr_offset(at),
-                    page,
-                    &mut handle,
-                )
-            };
-            if rc != 0 {
-                bail!("the device refused a further mapping of a ring page (rc={rc})");
-            }
+            let handle = ring.handles[(first_page + j) % ring.pages];
+            self.backend
+                .pool
+                .map_alias(&self.backend, self.ptr_offset(at), page, handle)?;
             self.ring_pages.push((at, page));
         }
         Ok(())
@@ -1805,15 +1725,9 @@ impl VmmSpanRange {
     /// work still reads through them.
     pub fn unmap_ring_pages(&mut self) {
         for (at, bytes) in std::mem::take(&mut self.ring_pages) {
-            let _ = unsafe {
-                (self.backend.hal.vmm_page_unmap)(
-                    self.backend.raw.as_ptr(),
-                    self.ptr_offset(at),
-                    bytes,
-                    0,
-                    0,
-                )
-            };
+            self.backend
+                .pool
+                .unmap_alias(&self.backend, self.ptr_offset(at), bytes);
         }
     }
 
@@ -1914,9 +1828,7 @@ impl Drop for VmmSpanRange {
     fn drop(&mut self) {
         self.unmap_ring_pages();
         self.unmap_all();
-        let _ = unsafe {
-            (self.backend.hal.vmm_range_free)(self.backend.raw.as_ptr(), self.base, self.len)
-        };
+        self.backend.pool.free_range(&self.backend, self.base, self.len);
     }
 }
 
@@ -2522,18 +2434,23 @@ impl CudaIpcExportAllocation {
         let mut ptr: *mut c_void = std::ptr::null_mut();
         let mut aligned = 0usize;
         let mut handle = [0u8; 64];
-        let rc = unsafe {
-            (backend.hal.ipc_alloc_exportable)(
-                backend.raw.as_ptr(),
-                req_bytes,
-                &mut ptr,
-                &mut aligned,
-                handle.as_mut_ptr(),
-            )
-        };
-        if rc != 0 || ptr.is_null() {
-            bail!("dk_ipc_alloc_exportable({req_bytes}) failed (rc={rc})");
-        }
+        backend
+            .pool
+            .admit_external(backend, req_bytes, PoolUse::Exportable, || {
+                let rc = unsafe {
+                    (backend.hal.ipc_alloc_exportable)(
+                        backend.raw.as_ptr(),
+                        req_bytes,
+                        &mut ptr,
+                        &mut aligned,
+                        handle.as_mut_ptr(),
+                    )
+                };
+                if rc != 0 || ptr.is_null() {
+                    bail!("dk_ipc_alloc_exportable({req_bytes}) failed (rc={rc})");
+                }
+                Ok(((), aligned))
+            })?;
         Ok(Self {
             backend: Arc::clone(backend),
             ptr,
@@ -2636,6 +2553,9 @@ impl Drop for CudaIpcExportAllocation {
                     self.aligned_bytes,
                 )
             };
+            self.backend
+                .pool
+                .release_external(self.aligned_bytes, PoolUse::Exportable);
         }
     }
 }

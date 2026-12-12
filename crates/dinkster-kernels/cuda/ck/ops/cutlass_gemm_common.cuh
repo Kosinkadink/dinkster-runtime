@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
@@ -244,6 +245,9 @@ struct ConfigList {
 
 inline thread_local void* g_dk_cutlass_ws = nullptr;
 inline thread_local size_t g_dk_cutlass_ws_cap = 0;
+// Bytes allocated below because the workspace set for the thread was missing or too small.
+// The device's memory pool reports this figure: it is memory the pool did not hand out.
+inline std::atomic<uint64_t> g_dk_cutlass_fallback_bytes{0};
 
 // GemmUniversal launch tail: A [M,K] row-major x B [N,K] (column-major view),
 // can_implement / workspace / initialize / run. Stream-K takes one extra argument.
@@ -277,6 +281,7 @@ bool launch_universal(const ElementA* A, const ElementB* B, const Callback& cb,
             workspace = g_dk_cutlass_ws;
         } else {
             if (cudaMallocAsync(&workspace, workspace_size, stream) != cudaSuccess) return false;
+            g_dk_cutlass_fallback_bytes.fetch_add(workspace_size, std::memory_order_relaxed);
             owned_ws = true;
         }
     }

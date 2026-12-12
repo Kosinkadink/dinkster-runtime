@@ -3184,6 +3184,12 @@ pub fn pack_linear_row_sharded(
     }
 }
 
+/// The state of `backend`'s device memory pool, with the bytes kernels allocated outside it.
+pub fn pool_stats(backend: &CudaBackend) -> dinkster_hal::PoolStats {
+    dinkster_hal::pool::set_kernel_fallback_probe(dinkster_kernels::cutlass_fallback_workspace_bytes);
+    backend.pool().stats()
+}
+
 pub mod linear_exec;
 pub mod streamer;
 mod resident_weights;

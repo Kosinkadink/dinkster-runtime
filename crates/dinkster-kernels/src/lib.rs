@@ -44,6 +44,23 @@ pub unsafe fn cutlass_int8_selected_config(m: i64, n: i64, k: i64) -> i32 {
     (active_kernel_vtable().cutlass_int8_selected_config)(m, n, k)
 }
 
+/// Bytes CUTLASS kernels have allocated for themselves since the process started, because
+/// the workspace set with `dk_set_cutlass_workspace` was missing or too small. Device
+/// memory taken this way does not come from the device's memory pool.
+pub fn cutlass_fallback_workspace_bytes() -> u64 {
+    #[cfg(dk_has_cuda_kernels)]
+    {
+        extern "C" {
+            fn dk_cutlass_fallback_workspace_bytes() -> u64;
+        }
+        unsafe { dk_cutlass_fallback_workspace_bytes() }
+    }
+    #[cfg(not(dk_has_cuda_kernels))]
+    {
+        0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub unsafe fn dk_set_cutlass_workspace(ptr: *mut c_void, cap: usize) {
