@@ -124,39 +124,45 @@ pub fn pack_conv2d_nhwc_bf16(
     let w_off = if kh == 1 && kw == 1 {
         let len = st.bf16_byte_len(&w_key)?;
         let (off, dst) = builder.alloc_aligned_slice(len);
-        st.write_bf16_into(&w_key, dst)?;
+        if !dst.is_empty() {
+            st.write_bf16_into(&w_key, dst)?;
+        }
         off
     } else {
-        let src_bf16_bytes = st.read_bf16_bytes(&w_key)?;
-        let src_raw: &[u8] = &src_bf16_bytes;
         let k_area = kh * kw;
         let row_elems = k_area * c_in;
         let (off, dst_bytes) = builder.alloc_aligned_slice(c_out * row_elems * 2);
-        let dst_u16: &mut [u16] = bytemuck::cast_slice_mut(dst_bytes);
-        dst_u16
-            .par_chunks_mut(row_elems)
-            .enumerate()
-            .for_each(|(co, dst_row)| {
-                let src_co = &src_raw[co * row_elems * 2..(co + 1) * row_elems * 2];
-                for ci in 0..c_in {
-                    let src_ci = &src_co[ci * k_area * 2..(ci + 1) * k_area * 2];
-                    for r in 0..kh {
-                        for s in 0..kw {
-                            let k_idx = r * kw + s;
-                            let b0 = src_ci[k_idx * 2];
-                            let b1 = src_ci[k_idx * 2 + 1];
-                            dst_row[k_idx * c_in + ci] = u16::from_le_bytes([b0, b1]);
+        // A sink that does not keep these bytes returns none to fill.
+        if !dst_bytes.is_empty() {
+            let src_bf16_bytes = st.read_bf16_bytes(&w_key)?;
+            let src_raw: &[u8] = &src_bf16_bytes;
+            let dst_u16: &mut [u16] = bytemuck::cast_slice_mut(dst_bytes);
+            dst_u16
+                .par_chunks_mut(row_elems)
+                .enumerate()
+                .for_each(|(co, dst_row)| {
+                    let src_co = &src_raw[co * row_elems * 2..(co + 1) * row_elems * 2];
+                    for ci in 0..c_in {
+                        let src_ci = &src_co[ci * k_area * 2..(ci + 1) * k_area * 2];
+                        for r in 0..kh {
+                            for s in 0..kw {
+                                let k_idx = r * kw + s;
+                                let b0 = src_ci[k_idx * 2];
+                                let b1 = src_ci[k_idx * 2 + 1];
+                                dst_row[k_idx * c_in + ci] = u16::from_le_bytes([b0, b1]);
+                            }
                         }
                     }
-                }
-            });
+                });
+        }
         off
     };
 
     let b_key = format!("{prefix}.bias");
     let bias_f32_off = if st.contains(&b_key) {
-        let b_f32 = st.read_f32_vec(&b_key)?;
-        Some(builder.push_pod(&b_f32))
+        Some(builder.push_made(c_out * 4, || {
+            st.read_f32_vec(&b_key).map(|b| bytemuck::cast_slice::<f32, u8>(&b).to_vec())
+        })?)
     } else {
         None
     };
@@ -178,14 +184,18 @@ pub fn pack_groupnorm_f32(
     eps: f32,
     builder: &mut impl BlobSink,
 ) -> Result<GroupNormSpec> {
-    let w = st.read_f32_vec(&format!("{prefix}.weight"))?;
-    let b = st.read_f32_vec(&format!("{prefix}.bias"))?;
-    let channels = w.len();
+    let channels = st.meta(&format!("{prefix}.weight"))?.numel();
     if channels % num_groups != 0 {
         bail!("GroupNorm {prefix}: channels {channels} not divisible by {num_groups}");
     }
-    let w_f32_off = builder.push_pod(&w);
-    let b_f32_off = builder.push_pod(&b);
+    let mut push = |name: &str| {
+        builder.push_made(channels * 4, || {
+            st.read_f32_vec(&format!("{prefix}.{name}"))
+                .map(|v| bytemuck::cast_slice::<f32, u8>(&v).to_vec())
+        })
+    };
+    let w_f32_off = push("weight")?;
+    let b_f32_off = push("bias")?;
     Ok(GroupNormSpec {
         channels,
         num_groups,

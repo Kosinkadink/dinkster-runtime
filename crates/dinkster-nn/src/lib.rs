@@ -66,6 +66,9 @@ pub fn par_copy_bytes(dst: &mut [u8], src: &[u8]) {
 /// Common trait for writing 256-byte aligned weight/parameter slices into either a `Vec<u8>` (`BlobBuilder`)
 /// or directly into a pre-allocated page-locked DMA staging slice (`SliceBlobWriter`, zero heap allocs).
 pub trait BlobSink {
+    /// Reserves `len` bytes at the next aligned offset and returns the offset and the bytes
+    /// to fill. A sink that keeps only part of the blob (`WindowBlobSink`) returns an empty
+    /// slice for bytes it does not keep; the caller then skips producing them.
     fn alloc_aligned_slice(&mut self, len: usize) -> (usize, &mut [u8]);
 
     /// The offset the next `alloc_aligned_slice` returns.
@@ -73,12 +76,85 @@ pub trait BlobSink {
 
     fn push_aligned(&mut self, bytes: &[u8]) -> usize {
         let (off, dst) = self.alloc_aligned_slice(bytes.len());
-        par_copy_bytes(dst, bytes);
+        if !dst.is_empty() {
+            par_copy_bytes(dst, bytes);
+        }
         off
     }
 
     fn push_pod<T: bytemuck::Pod>(&mut self, slice: &[T]) -> usize {
         self.push_aligned(bytemuck::cast_slice(slice))
+    }
+
+    /// Reserves `len` bytes and, when the sink keeps them, fills them with what `make`
+    /// returns, which is `len` bytes. Returns their offset. For bytes that cost a read to
+    /// produce.
+    fn push_made<B: AsRef<[u8]>>(
+        &mut self,
+        len: usize,
+        make: impl FnOnce() -> anyhow::Result<B>,
+    ) -> anyhow::Result<usize> {
+        let (off, dst) = self.alloc_aligned_slice(len);
+        if !dst.is_empty() {
+            dst.copy_from_slice(make()?.as_ref());
+        }
+        Ok(off)
+    }
+}
+
+/// Lays a blob out as `BlobBuilder` does and keeps only its bytes from `start` on, as many as
+/// `window` holds. Packing code run against one writes a part of a blob that is never held
+/// whole, and with an empty window measures the blob. A window starts and ends where an
+/// allocation does.
+pub struct WindowBlobSink<'a> {
+    window: &'a mut [u8],
+    start: usize,
+    pos: usize,
+}
+
+impl<'a> WindowBlobSink<'a> {
+    pub fn new(window: &'a mut [u8], start: usize) -> Self {
+        Self {
+            window,
+            start,
+            pos: 0,
+        }
+    }
+
+    /// A sink that keeps nothing.
+    pub fn measure() -> Self {
+        Self::new(&mut [], 0)
+    }
+
+    /// Bytes laid out so far.
+    pub fn len(&self) -> usize {
+        self.pos
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pos == 0
+    }
+}
+
+impl BlobSink for WindowBlobSink<'_> {
+    fn next_offset(&self) -> usize {
+        self.pos.next_multiple_of(256)
+    }
+
+    fn alloc_aligned_slice(&mut self, len: usize) -> (usize, &mut [u8]) {
+        let off = self.next_offset();
+        self.pos = off + len;
+        let end = self.start + self.window.len();
+        if off >= end || off + len <= self.start {
+            return (off, &mut []);
+        }
+        assert!(
+            off >= self.start && off + len <= end,
+            "blob allocation {off}..{} crosses the window {}..{end}",
+            off + len,
+            self.start
+        );
+        (off, &mut self.window[off - self.start..off - self.start + len])
     }
 }
 

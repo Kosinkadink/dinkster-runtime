@@ -34,7 +34,7 @@ use dinkster_nn::window_plan::{
     Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
     SequentialWarmupConfig, WindowPlanLayer,
 };
-use dinkster_nn::{par_copy_bytes, BlobBuilder, BlobSink, BlockPass, BlockStreamer};
+use dinkster_nn::{par_copy_bytes, BlobBuilder, BlobSink, BlockPass, BlockStreamer, WindowBlobSink};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use std::collections::HashMap;
@@ -527,10 +527,14 @@ pub(crate) fn pack_dense_mat(
     let in_features = meta.shape[1];
     let w_len = st.bf16_byte_len(&w_key)?;
     let (w_bf16_off, dst) = builder.alloc_aligned_slice(w_len);
-    st.write_bf16_into(&w_key, dst)?;
+    if !dst.is_empty() {
+        st.write_bf16_into(&w_key, dst)?;
+    }
     let b_key = format!("{prefix}.bias");
     let bias_f32_off = if st.contains(&b_key) {
-        Some(builder.push_pod(&st.read_f32_vec(&b_key)?))
+        Some(builder.push_made(out_features * 4, || {
+            st.read_f32_vec(&b_key).map(|b| bytemuck::cast_slice::<f32, u8>(&b).to_vec())
+        })?)
     } else {
         None
     };
@@ -559,31 +563,35 @@ pub(crate) fn pack_fused_qkv_mat(
     let kl = st.bf16_byte_len(&k_key)?;
     let vl = st.bf16_byte_len(&v_key)?;
     let (w_bf16_off, dst) = builder.alloc_aligned_slice(ql + kl + vl);
-    st.write_bf16_into(&q_key, &mut dst[..ql])?;
-    st.write_bf16_into(&k_key, &mut dst[ql..ql + kl])?;
-    st.write_bf16_into(&v_key, &mut dst[ql + kl..])?;
+    if !dst.is_empty() {
+        st.write_bf16_into(&q_key, &mut dst[..ql])?;
+        st.write_bf16_into(&k_key, &mut dst[ql..ql + kl])?;
+        st.write_bf16_into(&v_key, &mut dst[ql + kl..])?;
+    }
 
     let has_bq = st.contains(&format!("{q_pfx}.bias"));
     let has_bk = st.contains(&format!("{k_pfx}.bias"));
     let has_bv = st.contains(&format!("{v_pfx}.bias"));
     let bias_f32_off = if has_bq || has_bk || has_bv {
-        let mut b_all = Vec::with_capacity(out_single * 3);
-        if has_bq {
-            b_all.extend_from_slice(&st.read_f32_vec(&format!("{q_pfx}.bias"))?);
-        } else {
-            b_all.resize(out_single, 0.0);
-        }
-        if has_bk {
-            b_all.extend_from_slice(&st.read_f32_vec(&format!("{k_pfx}.bias"))?);
-        } else {
-            b_all.resize(out_single * 2, 0.0);
-        }
-        if has_bv {
-            b_all.extend_from_slice(&st.read_f32_vec(&format!("{v_pfx}.bias"))?);
-        } else {
-            b_all.resize(out_single * 3, 0.0);
-        }
-        Some(builder.push_pod(&b_all))
+        Some(builder.push_made(out_single * 3 * 4, || -> Result<Vec<u8>> {
+            let mut b_all = Vec::with_capacity(out_single * 3);
+            if has_bq {
+                b_all.extend_from_slice(&st.read_f32_vec(&format!("{q_pfx}.bias"))?);
+            } else {
+                b_all.resize(out_single, 0.0);
+            }
+            if has_bk {
+                b_all.extend_from_slice(&st.read_f32_vec(&format!("{k_pfx}.bias"))?);
+            } else {
+                b_all.resize(out_single * 2, 0.0);
+            }
+            if has_bv {
+                b_all.extend_from_slice(&st.read_f32_vec(&format!("{v_pfx}.bias"))?);
+            } else {
+                b_all.resize(out_single * 3, 0.0);
+            }
+            Ok(bytemuck::cast_slice::<f32, u8>(&b_all).to_vec())
+        })?)
     } else {
         None
     };
@@ -604,10 +612,10 @@ pub(crate) fn pack_layernorm_bf16(
 ) -> Result<LayerNormBf16Spec> {
     let w_key = format!("{prefix}.weight");
     let dim = st.meta(&w_key)?.shape[0];
-    let w_bf16_off = builder.push_aligned(&st.read_bf16_bytes(&w_key)?);
+    let w_bf16_off = builder.push_made(dim * 2, || st.read_bf16_bytes(&w_key))?;
     let b_key = format!("{prefix}.bias");
     let b_bf16_off = if st.contains(&b_key) {
-        Some(builder.push_aligned(&st.read_bf16_bytes(&b_key)?))
+        Some(builder.push_made(dim * 2, || st.read_bf16_bytes(&b_key))?)
     } else {
         None
     };
@@ -1120,6 +1128,401 @@ pub struct ConvUNetEngine {
     graphs: HashMap<UnetGraphKey, CudaGraph>,
 }
 
+/// What packing a UNet checkpoint's weights into a blob yields beside the blob.
+struct PackedUnet {
+    in_channels: usize,
+    out_channels: usize,
+    model_channels: usize,
+    time_embed_dim: usize,
+    adm_in_channels: Option<usize>,
+    max_context_dim: usize,
+    max_channel: usize,
+    max_ff_dim: usize,
+    time_embed_0: DenseMatSpec,
+    time_embed_2: DenseMatSpec,
+    label_emb_0: Option<DenseMatSpec>,
+    label_emb_2: Option<DenseMatSpec>,
+    input_blocks: Vec<InputBlockSpec>,
+    middle_block: MiddleBlockSpec,
+    output_blocks: Vec<OutputBlockSpec>,
+    out_norm: GroupNormSpec,
+    out_conv: Conv2dNhwcSpec,
+    ctx_kv_slots: Vec<usize>,
+    hook_targets: Vec<LayerTargetDesc>,
+    stem_hook_ids: UnetStemHookIds,
+    /// Where each section of a pass after the first starts in the blob; the last is the
+    /// output layers.
+    section_starts: Vec<usize>,
+}
+
+/// Packs the weights of the UNet under `pfx` into `builder`, in the order a pass reads them.
+/// The layout does not depend on the sink, so the blob can be measured first and then
+/// written a part at a time.
+fn pack_unet(st: &SafetensorsFile, pfx: &str, builder: &mut impl BlobSink) -> Result<PackedUnet> {
+    let mut hook_targets = Vec::with_capacity(320);
+
+    let time_embed_0 = pack_dense_mat(st, &format!("{pfx}time_embed.0"), builder)?;
+    let hook_time_0 = hook_targets.len();
+    hook_targets.push(LayerTargetDesc::single(
+        "time_embed.0",
+        "time_embed.0|time_embedding.linear_1",
+        time_embed_0.in_features,
+        time_embed_0.out_features,
+        false,
+    ));
+    let time_embed_2 = pack_dense_mat(st, &format!("{pfx}time_embed.2"), builder)?;
+    let hook_time_2 = hook_targets.len();
+    hook_targets.push(LayerTargetDesc::single(
+        "time_embed.2",
+        "time_embed.2|time_embedding.linear_2",
+        time_embed_2.in_features,
+        time_embed_2.out_features,
+        false,
+    ));
+    let model_channels = time_embed_0.in_features;
+    let time_embed_dim = time_embed_0.out_features;
+
+    let (adm_in_channels, label_emb_0, hook_label_0, label_emb_2, hook_label_2) =
+        if st.contains(&format!("{pfx}label_emb.0.0.weight")) {
+            let l0 = pack_dense_mat(st, &format!("{pfx}label_emb.0.0"), builder)?;
+            let hl0 = hook_targets.len();
+            hook_targets.push(LayerTargetDesc::single(
+                "label_emb.0.0",
+                "label_emb.0.0|add_embedding.linear_1",
+                l0.in_features,
+                l0.out_features,
+                false,
+            ));
+            let l2 = pack_dense_mat(st, &format!("{pfx}label_emb.0.2"), builder)?;
+            let hl2 = hook_targets.len();
+            hook_targets.push(LayerTargetDesc::single(
+                "label_emb.0.2",
+                "label_emb.0.2|add_embedding.linear_2",
+                l2.in_features,
+                l2.out_features,
+                false,
+            ));
+            (
+                Some(l0.in_features),
+                Some(l0),
+                Some(hl0),
+                Some(l2),
+                Some(hl2),
+            )
+        } else {
+            (None, None, None, None, None)
+        };
+
+    let mut ctx_kv_counter = 0usize;
+    let mut max_context_dim = 768usize;
+    let mut max_channel = model_channels;
+    let mut max_ff_dim = model_channels * 4;
+    let mut ctx_kv_slots = Vec::new();
+
+    let stem = pack_conv2d_nhwc_bf16(st, &format!("{pfx}input_blocks.0.0"), builder)?;
+    let hook_stem = hook_targets.len();
+    hook_targets.push(LayerTargetDesc::single(
+        "input_blocks.0.0",
+        "input_blocks.0.0|conv_in",
+        stem.kh * stem.kw * stem.c_in,
+        stem.c_out,
+        stem.kh * stem.kw > 1,
+    ));
+    let in_channels = stem.c_in;
+    let mut input_blocks = vec![InputBlockSpec {
+        c_out: stem.c_out,
+        ds_factor: 1,
+        kind: InputBlockKind::ConvStem(stem, hook_stem),
+    }];
+    let mut cur_ds = 1usize;
+    // Where each section after the first starts; the last is the output layers.
+    let mut section_starts = vec![builder.next_offset()];
+
+    let mut ib_idx = 1usize;
+    let mut down_level = 0usize;
+    let mut stage_in_level = 0usize;
+    while st.contains(&format!("{pfx}input_blocks.{ib_idx}.0.in_layers.2.weight"))
+        || st.contains(&format!("{pfx}input_blocks.{ib_idx}.0.op.weight"))
+    {
+        if st.contains(&format!("{pfx}input_blocks.{ib_idx}.0.op.weight")) {
+            let ds_conv = pack_conv2d_nhwc_bf16(
+                st,
+                &format!("{pfx}input_blocks.{ib_idx}.0.op"),
+                builder,
+            )?;
+            let hook_ds = hook_targets.len();
+            hook_targets.push(LayerTargetDesc::single(
+                format!("input_blocks.{ib_idx}.0.op"),
+                format!(
+                    "input_blocks.{ib_idx}.0.op|down_blocks.{down_level}.downsamplers.0.conv"
+                ),
+                ds_conv.kh * ds_conv.kw * ds_conv.c_in,
+                ds_conv.c_out,
+                ds_conv.kh * ds_conv.kw > 1,
+            ));
+            let cur_ch = ds_conv.c_out;
+            cur_ds *= 2;
+            max_channel = max_channel.max(cur_ch);
+            input_blocks.push(InputBlockSpec {
+                c_out: cur_ch,
+                ds_factor: cur_ds,
+                kind: InputBlockKind::DownsampleConv(ds_conv, hook_ds),
+            });
+            section_starts.push(builder.next_offset());
+            down_level += 1;
+            stage_in_level = 0;
+        } else {
+            let ldm_rb = format!("input_blocks.{ib_idx}.0");
+            let diff_rb = format!("down_blocks.{down_level}.resnets.{stage_in_level}");
+            let rb = pack_unet_resblock(
+                st,
+                &format!("{pfx}{ldm_rb}"),
+                &ldm_rb,
+                &diff_rb,
+                &mut hook_targets,
+                builder,
+            )?;
+            let cur_ch = rb.c_out;
+            max_channel = max_channel.max(cur_ch);
+            let transformer = if st
+                .contains(&format!("{pfx}input_blocks.{ib_idx}.1.norm.weight"))
+            {
+                let ldm_tr = format!("input_blocks.{ib_idx}.1");
+                let diff_tr = format!("down_blocks.{down_level}.attentions.{stage_in_level}");
+                let st_spec = pack_spatial_transformer(
+                    st,
+                    &format!("{pfx}{ldm_tr}"),
+                    &ldm_tr,
+                    &diff_tr,
+                    &mut ctx_kv_counter,
+                    &mut max_context_dim,
+                    &mut hook_targets,
+                    builder,
+                )?;
+                for b in &st_spec.blocks {
+                    ctx_kv_slots.push(b.dim);
+                    max_ff_dim = max_ff_dim.max(b.ff_dim);
+                }
+                Some(st_spec)
+            } else {
+                None
+            };
+            input_blocks.push(InputBlockSpec {
+                c_out: cur_ch,
+                ds_factor: cur_ds,
+                kind: InputBlockKind::Stage {
+                    resblock: rb,
+                    transformer,
+                    ad_slot: None,
+                },
+            });
+            section_starts.push(builder.next_offset());
+            stage_in_level += 1;
+        }
+        ib_idx += 1;
+    }
+
+    let mid_rb1 = pack_unet_resblock(
+        st,
+        &format!("{pfx}middle_block.0"),
+        "middle_block.0",
+        "mid_block.resnets.0",
+        &mut hook_targets,
+        builder,
+    )?;
+    max_channel = max_channel.max(mid_rb1.c_out);
+    let (mid_tr, mid_rb2) = if st.contains(&format!("{pfx}middle_block.1.norm.weight")) {
+        let st_spec = pack_spatial_transformer(
+            st,
+            &format!("{pfx}middle_block.1"),
+            "middle_block.1",
+            "mid_block.attentions.0",
+            &mut ctx_kv_counter,
+            &mut max_context_dim,
+            &mut hook_targets,
+            builder,
+        )?;
+        for b in &st_spec.blocks {
+            ctx_kv_slots.push(b.dim);
+            max_ff_dim = max_ff_dim.max(b.ff_dim);
+        }
+        let rb2 = pack_unet_resblock(
+            st,
+            &format!("{pfx}middle_block.2"),
+            "middle_block.2",
+            "mid_block.resnets.1",
+            &mut hook_targets,
+            builder,
+        )?;
+        (Some(st_spec), Some(rb2))
+    } else if st.contains(&format!("{pfx}middle_block.1.in_layers.2.weight")) {
+        let rb2 = pack_unet_resblock(
+            st,
+            &format!("{pfx}middle_block.1"),
+            "middle_block.1",
+            "mid_block.resnets.1",
+            &mut hook_targets,
+            builder,
+        )?;
+        (None, Some(rb2))
+    } else {
+        (None, None)
+    };
+    let mut middle_block = MiddleBlockSpec {
+        resblock1: mid_rb1,
+        transformer: mid_tr,
+        ad_slot: None,
+        resblock2: mid_rb2,
+    };
+
+    section_starts.push(builder.next_offset());
+    let num_in = input_blocks.len();
+    let mut output_blocks = Vec::with_capacity(num_in);
+    let mut up_level = 0usize;
+    let mut up_in_level = 0usize;
+    for ob_idx in 0..num_in {
+        if !st.contains(&format!("{pfx}output_blocks.{ob_idx}.0.in_layers.2.weight")) {
+            break;
+        }
+        let skip_idx = num_in - 1 - ob_idx;
+        let skip_c = input_blocks[skip_idx].c_out;
+        let ldm_rb = format!("output_blocks.{ob_idx}.0");
+        let diff_rb = format!("up_blocks.{up_level}.resnets.{up_in_level}");
+        let rb = pack_unet_resblock(
+            st,
+            &format!("{pfx}{ldm_rb}"),
+            &ldm_rb,
+            &diff_rb,
+            &mut hook_targets,
+            builder,
+        )?;
+        max_channel = max_channel.max(rb.c_in).max(rb.c_out);
+        let has_tr = st.contains(&format!("{pfx}output_blocks.{ob_idx}.1.norm.weight"));
+        let transformer = if has_tr {
+            let ldm_tr = format!("output_blocks.{ob_idx}.1");
+            let diff_tr = format!("up_blocks.{up_level}.attentions.{up_in_level}");
+            let st_spec = pack_spatial_transformer(
+                st,
+                &format!("{pfx}{ldm_tr}"),
+                &ldm_tr,
+                &diff_tr,
+                &mut ctx_kv_counter,
+                &mut max_context_dim,
+                &mut hook_targets,
+                builder,
+            )?;
+            for b in &st_spec.blocks {
+                ctx_kv_slots.push(b.dim);
+                max_ff_dim = max_ff_dim.max(b.ff_dim);
+            }
+            Some(st_spec)
+        } else {
+            None
+        };
+        let up_layer_idx = if has_tr { 2 } else { 1 };
+        let upsample = if st.contains(&format!(
+            "{pfx}output_blocks.{ob_idx}.{up_layer_idx}.conv.weight"
+        )) {
+            let uc = pack_conv2d_nhwc_bf16(
+                st,
+                &format!("{pfx}output_blocks.{ob_idx}.{up_layer_idx}.conv"),
+                builder,
+            )?;
+            let h_uc = hook_targets.len();
+            hook_targets.push(LayerTargetDesc::single(
+                format!("output_blocks.{ob_idx}.{up_layer_idx}.conv"),
+                format!("output_blocks.{ob_idx}.{up_layer_idx}.conv|up_blocks.{up_level}.upsamplers.0.conv"),
+                uc.kh * uc.kw * uc.c_in,
+                uc.c_out,
+                uc.kh * uc.kw > 1,
+            ));
+            Some(Some((uc, h_uc)))
+        } else {
+            None
+        };
+        let had_upsample = upsample.is_some();
+        output_blocks.push(OutputBlockSpec {
+            skip_idx,
+            skip_c,
+            c_out: rb.c_out,
+            resblock: rb,
+            transformer,
+            ad_slot: None,
+            upsample,
+        });
+        section_starts.push(builder.next_offset());
+        if had_upsample || up_in_level == 2 {
+            up_level += 1;
+            up_in_level = 0;
+        } else {
+            up_in_level += 1;
+        }
+    }
+
+    let out_norm = pack_groupnorm_f32(
+        st,
+        &format!("{pfx}out.0"),
+        UNET_GN_GROUPS,
+        RESBLOCK_GN_EPS,
+        builder,
+    )?;
+    let out_conv = pack_conv2d_nhwc_bf16(st, &format!("{pfx}out.2"), builder)?;
+    let hook_out_conv = hook_targets.len();
+    hook_targets.push(LayerTargetDesc::single(
+        "out.2",
+        "out.2|conv_out",
+        out_conv.kh * out_conv.kw * out_conv.c_in,
+        out_conv.c_out,
+        out_conv.kh * out_conv.kw > 1,
+    ));
+    let out_channels = out_conv.c_out;
+    let stem_hook_ids = UnetStemHookIds {
+        time_0: hook_time_0,
+        time_2: hook_time_2,
+        label_0: hook_label_0,
+        label_2: hook_label_2,
+        out_conv: hook_out_conv,
+    };
+
+    // Assign deterministic AnimateDiff injection slot indices matching `AnimateDiffModel._inject`.
+    let mut next_ad_slot = 0usize;
+    for ib in &mut input_blocks {
+        if let InputBlockKind::Stage { ad_slot, .. } = &mut ib.kind {
+            *ad_slot = Some(next_ad_slot);
+            next_ad_slot += 1;
+        }
+    }
+    for ob in &mut output_blocks {
+        ob.ad_slot = Some(next_ad_slot);
+        next_ad_slot += 1;
+    }
+    middle_block.ad_slot = Some(next_ad_slot);
+
+    Ok(PackedUnet {
+        in_channels,
+        out_channels,
+        model_channels,
+        time_embed_dim,
+        adm_in_channels,
+        max_context_dim,
+        max_channel,
+        max_ff_dim,
+        time_embed_0,
+        time_embed_2,
+        label_emb_0,
+        label_emb_2,
+        input_blocks,
+        middle_block,
+        output_blocks,
+        out_norm,
+        out_conv,
+        ctx_kv_slots,
+        hook_targets,
+        stem_hook_ids,
+        section_starts,
+    })
+}
+
 unsafe impl Send for ConvUNetEngine {}
 
 impl ConvUNetEngine {
@@ -1131,347 +1534,31 @@ impl ConvUNetEngine {
 
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
         let pfx = detect_unet_prefix(st)?;
-        let mut builder = BlobBuilder::with_capacity(512 << 20);
-        let mut hook_targets = Vec::with_capacity(320);
-
-        let time_embed_0 = pack_dense_mat(st, &format!("{pfx}time_embed.0"), &mut builder)?;
-        let hook_time_0 = hook_targets.len();
-        hook_targets.push(LayerTargetDesc::single(
-            "time_embed.0",
-            "time_embed.0|time_embedding.linear_1",
-            time_embed_0.in_features,
-            time_embed_0.out_features,
-            false,
-        ));
-        let time_embed_2 = pack_dense_mat(st, &format!("{pfx}time_embed.2"), &mut builder)?;
-        let hook_time_2 = hook_targets.len();
-        hook_targets.push(LayerTargetDesc::single(
-            "time_embed.2",
-            "time_embed.2|time_embedding.linear_2",
-            time_embed_2.in_features,
-            time_embed_2.out_features,
-            false,
-        ));
-        let model_channels = time_embed_0.in_features;
-        let time_embed_dim = time_embed_0.out_features;
-
-        let (adm_in_channels, label_emb_0, hook_label_0, label_emb_2, hook_label_2) =
-            if st.contains(&format!("{pfx}label_emb.0.0.weight")) {
-                let l0 = pack_dense_mat(st, &format!("{pfx}label_emb.0.0"), &mut builder)?;
-                let hl0 = hook_targets.len();
-                hook_targets.push(LayerTargetDesc::single(
-                    "label_emb.0.0",
-                    "label_emb.0.0|add_embedding.linear_1",
-                    l0.in_features,
-                    l0.out_features,
-                    false,
-                ));
-                let l2 = pack_dense_mat(st, &format!("{pfx}label_emb.0.2"), &mut builder)?;
-                let hl2 = hook_targets.len();
-                hook_targets.push(LayerTargetDesc::single(
-                    "label_emb.0.2",
-                    "label_emb.0.2|add_embedding.linear_2",
-                    l2.in_features,
-                    l2.out_features,
-                    false,
-                ));
-                (
-                    Some(l0.in_features),
-                    Some(l0),
-                    Some(hl0),
-                    Some(l2),
-                    Some(hl2),
-                )
-            } else {
-                (None, None, None, None, None)
-            };
-
-        let mut ctx_kv_counter = 0usize;
-        let mut max_context_dim = 768usize;
-        let mut max_channel = model_channels;
-        let mut max_ff_dim = model_channels * 4;
-        let mut ctx_kv_slots = Vec::new();
-
-        let stem = pack_conv2d_nhwc_bf16(st, &format!("{pfx}input_blocks.0.0"), &mut builder)?;
-        let hook_stem = hook_targets.len();
-        hook_targets.push(LayerTargetDesc::single(
-            "input_blocks.0.0",
-            "input_blocks.0.0|conv_in",
-            stem.kh * stem.kw * stem.c_in,
-            stem.c_out,
-            stem.kh * stem.kw > 1,
-        ));
-        let in_channels = stem.c_in;
-        let mut input_blocks = vec![InputBlockSpec {
-            c_out: stem.c_out,
-            ds_factor: 1,
-            kind: InputBlockKind::ConvStem(stem, hook_stem),
-        }];
-        let mut cur_ds = 1usize;
-        // Where each section after the first starts; the last is the output layers.
-        let mut section_starts = vec![builder.len()];
-
-        let mut ib_idx = 1usize;
-        let mut down_level = 0usize;
-        let mut stage_in_level = 0usize;
-        while st.contains(&format!("{pfx}input_blocks.{ib_idx}.0.in_layers.2.weight"))
-            || st.contains(&format!("{pfx}input_blocks.{ib_idx}.0.op.weight"))
-        {
-            if st.contains(&format!("{pfx}input_blocks.{ib_idx}.0.op.weight")) {
-                let ds_conv = pack_conv2d_nhwc_bf16(
-                    st,
-                    &format!("{pfx}input_blocks.{ib_idx}.0.op"),
-                    &mut builder,
-                )?;
-                let hook_ds = hook_targets.len();
-                hook_targets.push(LayerTargetDesc::single(
-                    format!("input_blocks.{ib_idx}.0.op"),
-                    format!(
-                        "input_blocks.{ib_idx}.0.op|down_blocks.{down_level}.downsamplers.0.conv"
-                    ),
-                    ds_conv.kh * ds_conv.kw * ds_conv.c_in,
-                    ds_conv.c_out,
-                    ds_conv.kh * ds_conv.kw > 1,
-                ));
-                let cur_ch = ds_conv.c_out;
-                cur_ds *= 2;
-                max_channel = max_channel.max(cur_ch);
-                input_blocks.push(InputBlockSpec {
-                    c_out: cur_ch,
-                    ds_factor: cur_ds,
-                    kind: InputBlockKind::DownsampleConv(ds_conv, hook_ds),
-                });
-                section_starts.push(builder.len());
-                down_level += 1;
-                stage_in_level = 0;
-            } else {
-                let ldm_rb = format!("input_blocks.{ib_idx}.0");
-                let diff_rb = format!("down_blocks.{down_level}.resnets.{stage_in_level}");
-                let rb = pack_unet_resblock(
-                    st,
-                    &format!("{pfx}{ldm_rb}"),
-                    &ldm_rb,
-                    &diff_rb,
-                    &mut hook_targets,
-                    &mut builder,
-                )?;
-                let cur_ch = rb.c_out;
-                max_channel = max_channel.max(cur_ch);
-                let transformer = if st
-                    .contains(&format!("{pfx}input_blocks.{ib_idx}.1.norm.weight"))
-                {
-                    let ldm_tr = format!("input_blocks.{ib_idx}.1");
-                    let diff_tr = format!("down_blocks.{down_level}.attentions.{stage_in_level}");
-                    let st_spec = pack_spatial_transformer(
-                        st,
-                        &format!("{pfx}{ldm_tr}"),
-                        &ldm_tr,
-                        &diff_tr,
-                        &mut ctx_kv_counter,
-                        &mut max_context_dim,
-                        &mut hook_targets,
-                        &mut builder,
-                    )?;
-                    for b in &st_spec.blocks {
-                        ctx_kv_slots.push(b.dim);
-                        max_ff_dim = max_ff_dim.max(b.ff_dim);
-                    }
-                    Some(st_spec)
-                } else {
-                    None
-                };
-                input_blocks.push(InputBlockSpec {
-                    c_out: cur_ch,
-                    ds_factor: cur_ds,
-                    kind: InputBlockKind::Stage {
-                        resblock: rb,
-                        transformer,
-                        ad_slot: None,
-                    },
-                });
-                section_starts.push(builder.len());
-                stage_in_level += 1;
-            }
-            ib_idx += 1;
-        }
-
-        let mid_rb1 = pack_unet_resblock(
-            st,
-            &format!("{pfx}middle_block.0"),
-            "middle_block.0",
-            "mid_block.resnets.0",
-            &mut hook_targets,
-            &mut builder,
-        )?;
-        max_channel = max_channel.max(mid_rb1.c_out);
-        let (mid_tr, mid_rb2) = if st.contains(&format!("{pfx}middle_block.1.norm.weight")) {
-            let st_spec = pack_spatial_transformer(
-                st,
-                &format!("{pfx}middle_block.1"),
-                "middle_block.1",
-                "mid_block.attentions.0",
-                &mut ctx_kv_counter,
-                &mut max_context_dim,
-                &mut hook_targets,
-                &mut builder,
-            )?;
-            for b in &st_spec.blocks {
-                ctx_kv_slots.push(b.dim);
-                max_ff_dim = max_ff_dim.max(b.ff_dim);
-            }
-            let rb2 = pack_unet_resblock(
-                st,
-                &format!("{pfx}middle_block.2"),
-                "middle_block.2",
-                "mid_block.resnets.1",
-                &mut hook_targets,
-                &mut builder,
-            )?;
-            (Some(st_spec), Some(rb2))
-        } else if st.contains(&format!("{pfx}middle_block.1.in_layers.2.weight")) {
-            let rb2 = pack_unet_resblock(
-                st,
-                &format!("{pfx}middle_block.1"),
-                "middle_block.1",
-                "mid_block.resnets.1",
-                &mut hook_targets,
-                &mut builder,
-            )?;
-            (None, Some(rb2))
-        } else {
-            (None, None)
-        };
-        let mut middle_block = MiddleBlockSpec {
-            resblock1: mid_rb1,
-            transformer: mid_tr,
-            ad_slot: None,
-            resblock2: mid_rb2,
-        };
-
-        section_starts.push(builder.len());
-        let num_in = input_blocks.len();
-        let mut output_blocks = Vec::with_capacity(num_in);
-        let mut up_level = 0usize;
-        let mut up_in_level = 0usize;
-        for ob_idx in 0..num_in {
-            if !st.contains(&format!("{pfx}output_blocks.{ob_idx}.0.in_layers.2.weight")) {
-                break;
-            }
-            let skip_idx = num_in - 1 - ob_idx;
-            let skip_c = input_blocks[skip_idx].c_out;
-            let ldm_rb = format!("output_blocks.{ob_idx}.0");
-            let diff_rb = format!("up_blocks.{up_level}.resnets.{up_in_level}");
-            let rb = pack_unet_resblock(
-                st,
-                &format!("{pfx}{ldm_rb}"),
-                &ldm_rb,
-                &diff_rb,
-                &mut hook_targets,
-                &mut builder,
-            )?;
-            max_channel = max_channel.max(rb.c_in).max(rb.c_out);
-            let has_tr = st.contains(&format!("{pfx}output_blocks.{ob_idx}.1.norm.weight"));
-            let transformer = if has_tr {
-                let ldm_tr = format!("output_blocks.{ob_idx}.1");
-                let diff_tr = format!("up_blocks.{up_level}.attentions.{up_in_level}");
-                let st_spec = pack_spatial_transformer(
-                    st,
-                    &format!("{pfx}{ldm_tr}"),
-                    &ldm_tr,
-                    &diff_tr,
-                    &mut ctx_kv_counter,
-                    &mut max_context_dim,
-                    &mut hook_targets,
-                    &mut builder,
-                )?;
-                for b in &st_spec.blocks {
-                    ctx_kv_slots.push(b.dim);
-                    max_ff_dim = max_ff_dim.max(b.ff_dim);
-                }
-                Some(st_spec)
-            } else {
-                None
-            };
-            let up_layer_idx = if has_tr { 2 } else { 1 };
-            let upsample = if st.contains(&format!(
-                "{pfx}output_blocks.{ob_idx}.{up_layer_idx}.conv.weight"
-            )) {
-                let uc = pack_conv2d_nhwc_bf16(
-                    st,
-                    &format!("{pfx}output_blocks.{ob_idx}.{up_layer_idx}.conv"),
-                    &mut builder,
-                )?;
-                let h_uc = hook_targets.len();
-                hook_targets.push(LayerTargetDesc::single(
-                    format!("output_blocks.{ob_idx}.{up_layer_idx}.conv"),
-                    format!("output_blocks.{ob_idx}.{up_layer_idx}.conv|up_blocks.{up_level}.upsamplers.0.conv"),
-                    uc.kh * uc.kw * uc.c_in,
-                    uc.c_out,
-                    uc.kh * uc.kw > 1,
-                ));
-                Some(Some((uc, h_uc)))
-            } else {
-                None
-            };
-            let had_upsample = upsample.is_some();
-            output_blocks.push(OutputBlockSpec {
-                skip_idx,
-                skip_c,
-                c_out: rb.c_out,
-                resblock: rb,
-                transformer,
-                ad_slot: None,
-                upsample,
-            });
-            section_starts.push(builder.len());
-            if had_upsample || up_in_level == 2 {
-                up_level += 1;
-                up_in_level = 0;
-            } else {
-                up_in_level += 1;
-            }
-        }
-
-        let out_norm = pack_groupnorm_f32(
-            st,
-            &format!("{pfx}out.0"),
-            UNET_GN_GROUPS,
-            RESBLOCK_GN_EPS,
-            &mut builder,
-        )?;
-        let out_conv = pack_conv2d_nhwc_bf16(st, &format!("{pfx}out.2"), &mut builder)?;
-        let hook_out_conv = hook_targets.len();
-        hook_targets.push(LayerTargetDesc::single(
-            "out.2",
-            "out.2|conv_out",
-            out_conv.kh * out_conv.kw * out_conv.c_in,
-            out_conv.c_out,
-            out_conv.kh * out_conv.kw > 1,
-        ));
-        let out_channels = out_conv.c_out;
-        let stem_hook_ids = UnetStemHookIds {
-            time_0: hook_time_0,
-            time_2: hook_time_2,
-            label_0: hook_label_0,
-            label_2: hook_label_2,
-            out_conv: hook_out_conv,
-        };
-
-        // Assign deterministic AnimateDiff injection slot indices matching `AnimateDiffModel._inject`.
-        let mut next_ad_slot = 0usize;
-        for ib in &mut input_blocks {
-            if let InputBlockKind::Stage { ad_slot, .. } = &mut ib.kind {
-                *ad_slot = Some(next_ad_slot);
-                next_ad_slot += 1;
-            }
-        }
-        for ob in &mut output_blocks {
-            ob.ad_slot = Some(next_ad_slot);
-            next_ad_slot += 1;
-        }
-        middle_block.ad_slot = Some(next_ad_slot);
-
-        let blob_vec = builder.finish_vec();
+        let mut measure = WindowBlobSink::measure();
+        let PackedUnet {
+            in_channels,
+            out_channels,
+            model_channels,
+            time_embed_dim,
+            adm_in_channels,
+            max_context_dim,
+            max_channel,
+            max_ff_dim,
+            time_embed_0,
+            time_embed_2,
+            label_emb_0,
+            label_emb_2,
+            mut input_blocks,
+            mut middle_block,
+            mut output_blocks,
+            out_norm,
+            out_conv,
+            ctx_kv_slots,
+            hook_targets,
+            stem_hook_ids,
+            mut section_starts,
+        } = pack_unet(st, pfx, &mut measure)?;
+        let blob_len = measure.next_offset();
         section_starts.insert(0, 0);
         let mut unit_starts = Vec::new();
         let mut section_unit = Vec::with_capacity(section_starts.len());
@@ -1494,21 +1581,25 @@ impl ConvUNetEngine {
                 }
             }
         }
-        unit_starts.push(blob_vec.len());
-        let unit = |u: usize| &blob_vec[unit_starts[u]..unit_starts[u + 1]];
-        let caps: Vec<usize> = (0..unit_starts.len() - 1).map(|u| unit(u).len()).collect();
+        unit_starts.push(blob_len);
+        let caps: Vec<usize> = unit_starts.windows(2).map(|w| w[1] - w[0]).collect();
+        // The blob is never held whole: each unit is packed where the streamer wants it, by
+        // packing the model again into a sink that keeps only that unit's bytes. Weights
+        // outside the unit are laid out and not read.
+        let pack_unit = |u: usize, dst: &mut [u8]| -> Result<()> {
+            pack_unet(st, pfx, &mut WindowBlobSink::new(dst, unit_starts[u])).map(|_| ())
+        };
         let (_, streamer) = BlockStreamer::build_streaming_with_caps(
             backend,
             &caps,
             UNET_ACTIVATION_HEADROOM,
-            |u, sink| {
-                let (_, dst) = sink.alloc_aligned_slice(unit(u).len());
-                par_copy_bytes(dst, unit(u));
-                Ok(())
+            |u, sink| pack_unit(u, sink.alloc_aligned_slice(caps[u]).1),
+            |u| {
+                let mut unit = vec![0u8; caps[u]];
+                pack_unit(u, &mut unit)?;
+                Ok(((), unit))
             },
-            |u| Ok(((), unit(u).to_vec())),
         )?;
-        drop(blob_vec);
 
         Ok(Self {
             backend: Arc::clone(backend),
