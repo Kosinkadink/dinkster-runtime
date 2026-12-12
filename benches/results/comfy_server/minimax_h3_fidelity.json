@@ -1,0 +1,31 @@
+{
+  "workflow": "MiniMax-H3 text to video with audio, the stock template (blueprints/Image to Video (MiniMax H3).json) with no keyframes, 2 s at 1344x768, 20 steps",
+  "date_utc": "2026-12-12T17:28:22Z",
+  "command": "benches/comfy_server/fidelity.py --comfy-dir ../ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow benches/comfy_server/workflows/minimax_h3.json --reference minimax_h3_fl2va_bf16.safetensors --ffi-lib ../scratch/arena/lib_x29.so --port 8299 --set sigmas.steps=1 --set 'unet.unet_name=\"minimax_h3_fl2va_int8_convrot.safetensors\"' --out benches/results/comfy_server/minimax_h3_fidelity.json",
+  "reference_checkpoint": "minimax_h3_fl2va_bf16.safetensors",
+  "checkpoint": "minimax_h3_fl2va_int8_convrot.safetensors",
+  "lora": null,
+  "seed": 1064,
+  "fidelity": {
+    "comfy": [
+      {
+        "cosine_similarity": 0.9965656311549814,
+        "relative_rms_error": 0.08961269531544667
+      },
+      {
+        "cosine_similarity": 0.9915209187005323,
+        "relative_rms_error": 0.1299533099091374
+      }
+    ],
+    "runtime": [
+      {
+        "cosine_similarity": 0.9996885997166012,
+        "relative_rms_error": 0.025463811878058764
+      },
+      {
+        "cosine_similarity": 0.9915235528349696,
+        "relative_rms_error": 0.1988138020990418
+      }
+    ]
+  }
+}

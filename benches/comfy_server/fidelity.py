@@ -9,8 +9,9 @@ saves the sampler's latent. Give the workflow one step (`--set`) and the latent 
 prediction from one call. With `--lora`, every side loads the LoRA with ComfyUI's
 `LoraLoaderModelOnly`, so the reference has it added to the full-precision weights.
 
-The receipt has, for each side, the cosine similarity with the reference latent and the
-root mean square error relative to the reference's root mean square.
+The receipt has, for each side and each tensor of the latent (video and audio are separate
+tensors), the cosine similarity with the reference and the root mean square error relative
+to the reference's root mean square.
 
     fidelity.py --comfy-dir ~/ComfyUI --models-dir ~/Models --workflow workflows/minimax_h3.json \
         --reference minimax_h3_fl2va_bf16.safetensors --set sigmas.steps=1 \
@@ -68,13 +69,13 @@ def fidelity_prompt(spec: dict, side: str, lora: tuple[str, float] | None) -> di
     keep = ancestors(prompt, spec["sampler_node"])
     prompt = {k: v for k, v in prompt.items() if k in keep}
     prompt["fidelity_save"] = {
-        "class_type": "SaveLatent",
-        "inputs": {"samples": [spec["sampler_node"], 0], "filename_prefix": "fidelity"},
+        "class_type": "DinksterSaveLatentTensors",
+        "inputs": {"samples": [spec["sampler_node"], 0], "filename": "fidelity.safetensors"},
     }
     return prompt
 
 
-async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: str) -> torch.Tensor:
+async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: str) -> list[torch.Tensor]:
     env = dict(os.environ)
     if side == "runtime":
         env["DINKSTER_FFI_LIB"] = str(Path(args.ffi_lib).resolve())
@@ -122,10 +123,8 @@ async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: s
                 server.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 os.killpg(server.pid, signal.SIGKILL)
-    saved = sorted(out_dir.glob("fidelity*.latent"))
-    if len(saved) != 1:
-        raise RuntimeError(f"expected one saved latent in {out_dir}, found {len(saved)}")
-    return load_file(saved[0])["latent_tensor"].double().flatten()
+    saved = load_file(out_dir / "fidelity.safetensors")
+    return [saved[f"tensor_{i}"].double().flatten() for i in range(len(saved))]
 
 
 def main() -> None:
@@ -178,17 +177,19 @@ def main() -> None:
             side_spec["prompt"][spec["model_loader"]]["inputs"][file_input] = args.reference
         prompt = fidelity_prompt(side_spec, side, lora)
         latents[side] = asyncio.run(run_side(args, prompt, paths_yaml, log_dir / f"{side}.server.log", side))
-        print(f"{side}: latent of {latents[side].numel()} values", flush=True)
+        print(f"{side}: latent tensors of {[t.numel() for t in latents[side]]} values", flush=True)
 
-    ref = latents["reference"]
     result = {}
     for side in ("comfy", "runtime"):
-        x = latents[side]
-        result[side] = {
-            "cosine_similarity": float(torch.dot(x, ref) / (x.norm() * ref.norm())),
-            "relative_rms_error": float((x - ref).norm() / ref.norm()),
-        }
-        print(f"{side}: cosine similarity {result[side]['cosine_similarity']:.5f}, relative error {result[side]['relative_rms_error']:.4f}")
+        result[side] = [
+            {
+                "cosine_similarity": float(torch.dot(x, ref) / (x.norm() * ref.norm())),
+                "relative_rms_error": float((x - ref).norm() / ref.norm()),
+            }
+            for x, ref in zip(latents[side], latents["reference"])
+        ]
+        for i, r in enumerate(result[side]):
+            print(f"{side}, latent tensor {i}: cosine similarity {r['cosine_similarity']:.5f}, relative error {r['relative_rms_error']:.4f}")
     receipt = {
         "workflow": spec["name"],
         "date_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

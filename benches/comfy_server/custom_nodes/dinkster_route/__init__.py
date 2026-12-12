@@ -1,6 +1,6 @@
-"""ComfyUI node that routes a loaded diffusion model through dinkster-runtime.
+"""ComfyUI nodes for measuring dinkster-runtime in the ComfyUI server.
 
-Measurement tooling for `benches/comfy_server/client.py`, not a product node. The node sits
+Measurement tooling for `benches/comfy_server/`, not product nodes. The route node sits
 between a model loader and its consumers; the rest of the workflow is the stock one.
 `DINKSTER_RUNTIME_PYTHON` names the directory holding the `dinkster_runtime` package and
 `DINKSTER_FFI_LIB` the built library.
@@ -49,6 +49,31 @@ class DinksterRuntimeRoute:
         return (patched,)
 
 
+class DinksterSaveLatentTensors:
+    """Saves a latent's tensors for `benches/comfy_server/fidelity.py`. Unlike `SaveLatent` it
+    takes a latent with several tensors, such as video with audio."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"samples": ("LATENT",), "filename": ("STRING", {"default": "latent.safetensors"})}}
+
+    RETURN_TYPES = ()
+    FUNCTION = "save"
+    OUTPUT_NODE = True
+    CATEGORY = "benchmark"
+
+    def save(self, samples, filename):
+        from safetensors.torch import save_file
+
+        latent = samples["samples"]
+        tensors = latent.tensors if getattr(latent, "is_nested", False) else [latent]
+        save_file(
+            {f"tensor_{i}": t.detach().float().cpu().contiguous() for i, t in enumerate(tensors)},
+            os.path.join(folder_paths.get_output_directory(), filename),
+        )
+        return {}
+
+
 def _runtime():
     package_dir = os.environ.get("DINKSTER_RUNTIME_PYTHON")
     if package_dir and package_dir not in sys.path:
@@ -58,5 +83,8 @@ def _runtime():
     return patcher
 
 
-NODE_CLASS_MAPPINGS = {"DinksterRuntimeRoute": DinksterRuntimeRoute}
-NODE_DISPLAY_NAME_MAPPINGS = {"DinksterRuntimeRoute": "Route Model Through dinkster-runtime"}
+NODE_CLASS_MAPPINGS = {"DinksterRuntimeRoute": DinksterRuntimeRoute, "DinksterSaveLatentTensors": DinksterSaveLatentTensors}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "DinksterRuntimeRoute": "Route Model Through dinkster-runtime",
+    "DinksterSaveLatentTensors": "Save Latent Tensors For Fidelity",
+}

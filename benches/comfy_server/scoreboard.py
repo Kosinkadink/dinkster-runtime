@@ -20,7 +20,7 @@ def main() -> None:
     print("| Workflow | Memory left (GiB) | ComfyUI step (ms) | Runtime step (ms) | ComfyUI first prompt (s) | Runtime first prompt (s) | File cache | ComfyUI second prompt (s) | Runtime second prompt (s) | ComfyUI peak (GiB) | Runtime peak (GiB) | Verdict | Library (sha256) | Receipt |")
     print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in receipts:
-        s = r["summary"]
+        s = r.get("summary", {})
         if "comfy" not in s or "runtime" not in s:
             continue
         c, d = s["comfy"], s["runtime"]
