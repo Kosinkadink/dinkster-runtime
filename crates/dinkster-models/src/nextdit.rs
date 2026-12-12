@@ -19,9 +19,8 @@ use dinkster_kernels::{
     flash_attn_bf16_checked, EpilogueMode, InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::window_plan::{
     Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
     WindowPlanLayer,
@@ -408,8 +407,7 @@ struct NextDiTStepGraphKey {
 pub struct NextDiTEngine {
     backend: Arc<CudaBackend>,
     variant: NextDiTVariant,
-    stem_head_vmm: VmmAllocation,
-    stem_head_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_head_vmm: ResidentWeights,
     parked: bool,
 
     in_channels: usize,
@@ -705,7 +703,7 @@ impl NextDiTEngine {
         let adaln_dim = t_in_2.out_features;
 
         let stem_blob = stem_b.finish_vec();
-        let stem_head_vmm = VmmAllocation::alloc(backend, stem_blob.len().max(4096))?;
+        let stem_head_vmm = ResidentWeights::alloc(backend, stem_blob.len().max(4096))?;
         stem_head_vmm.copy_from_host_async(0, &stem_blob, backend.compute_stream())?;
         backend.sync_compute()?;
 
@@ -928,7 +926,6 @@ impl NextDiTEngine {
             backend: Arc::clone(backend),
             variant,
             stem_head_vmm,
-            stem_head_mirror: None,
             parked: false,
             in_channels,
             out_channels,
@@ -1863,6 +1860,8 @@ impl NextDiTEngine {
         out_dev: *mut c_void,
         out_dtype: DType,
     ) -> Result<()> {
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_head_vmm.pin()?;
         if c != self.in_channels {
             bail!(
                 "NextDiT expected in_channels={}, got c={c}",
@@ -2003,7 +2002,7 @@ impl NextDiTEngine {
         };
 
         let stream = self.backend.compute_stream();
-        let stem_base = self.stem_head_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stem_u8 = stem_base as *const u8;
 
         let in_code = match x_dtype {
@@ -2900,11 +2899,7 @@ impl ParkableStage for NextDiTEngine {
             freed += v.mapped_bytes();
         }
         self.window_sub_cap = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.stem_head_vmm,
-            &mut self.stem_head_mirror,
-        )?;
+        freed += self.stem_head_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -2915,11 +2910,7 @@ impl ParkableStage for NextDiTEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += resume_vmm_from_mirror(
-            &self.backend,
-            &mut self.stem_head_vmm,
-            &self.stem_head_mirror,
-        )?;
+        mapped += self.stem_head_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)

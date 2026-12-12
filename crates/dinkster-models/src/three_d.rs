@@ -30,7 +30,8 @@ use dinkster_kernels::{
     dk_gelu_exact_bf16, dk_gelu_tanh_bf16, dk_layer_norm_bf16, dk_layernorm_adaln_bf16,
     dk_rms_norm_bf16, dk_rms_rope_2x2_strided_bf16, EpilogueMode, InputAct,
 };
-use dinkster_nn::orchestrator::{park_vmm_with_mirror, resume_vmm_from_mirror, ParkableStage};
+use dinkster_nn::orchestrator::ParkableStage;
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware;
 use dinkster_nn::{
     exec_linear, pack_linear, par_copy_bytes, BlobBuilder, LinearEncoding, LinearScratch,
@@ -43,17 +44,12 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-fn upload_blob_with_mirror(
+fn upload_blob(
     backend: &Arc<CudaBackend>,
     host_bytes: &[u8],
-) -> Result<(VmmAllocation, Option<(PinnedHostBuffer, usize)>, usize)> {
+) -> Result<(ResidentWeights, usize)> {
     let blob_bytes = host_bytes.len().max(4096);
-    let mut host = PinnedHostBuffer::alloc_huge_unpinned(blob_bytes)?;
-    let _ = host.try_register_cuda();
-    if !host_bytes.is_empty() {
-        par_copy_bytes(&mut host.as_mut_slice()[..host_bytes.len()], host_bytes);
-    }
-    let vmm = VmmAllocation::alloc(backend, blob_bytes)?;
+    let vmm = ResidentWeights::alloc(backend, blob_bytes)?;
     if !host_bytes.is_empty() {
         let chunk_cap = host_bytes.len().min(32 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -70,7 +66,7 @@ fn upload_blob_with_mirror(
             off += take;
         }
     }
-    Ok((vmm, Some((host, blob_bytes)), blob_bytes))
+    Ok((vmm, blob_bytes))
 }
 
 unsafe fn exec_scale_shift_inplace_bf16(
@@ -287,8 +283,7 @@ pub struct Trellis2Engine {
     backend: Arc<CudaBackend>,
     stages: Vec<Trellis2SubModel>,
     ones_head_off: usize,
-    weights_vmm: VmmAllocation,
-    host_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     pub blob_bytes: usize,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
@@ -461,14 +456,13 @@ impl Trellis2Engine {
         }
 
         let host_bytes = blob.finish_vec();
-        let (vmm, host_mirror, blob_bytes) = upload_blob_with_mirror(&backend, &host_bytes)?;
+        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
 
         Ok(Self {
             backend,
             stages,
             ones_head_off,
             weights_vmm: vmm,
-            host_mirror,
             blob_bytes,
             scratch_vmm: None,
             scratch_cap: 0,
@@ -540,10 +534,8 @@ impl Trellis2Engine {
         proj_feats_f32: Option<(&[f32], usize)>,
         stage_override: Option<Trellis2StageKind>,
     ) -> Result<Vec<f32>> {
-        if self.weights_vmm.is_unmapped() {
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)?;
-        }
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
 
         let stage_idx = self
@@ -1249,7 +1241,7 @@ impl ParkableStage for Trellis2Engine {
 
     fn park_to_host(&mut self) -> Result<usize> {
         let mut freed =
-            park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.host_mirror)?;
+            self.weights_vmm.park()?;
         if let Some(sc) = self.scratch_vmm.take() {
             freed += sc.mapped_bytes();
             self.scratch_cap = 0;
@@ -1258,7 +1250,7 @@ impl ParkableStage for Trellis2Engine {
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)
+        self.weights_vmm.resume()
     }
 }
 
@@ -1779,8 +1771,7 @@ pub struct Hunyuan3DEngine {
     pub in_channels: usize,
     pub context_dim: usize,
     arch: Hy3dArch,
-    weights_vmm: VmmAllocation,
-    host_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     pub blob_bytes: usize,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
@@ -2382,7 +2373,7 @@ impl Hunyuan3DEngine {
         };
 
         let host_bytes = blob.finish_vec();
-        let (vmm, host_mirror, blob_bytes) = upload_blob_with_mirror(&backend, &host_bytes)?;
+        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
 
         Ok(Self {
             backend,
@@ -2391,7 +2382,6 @@ impl Hunyuan3DEngine {
             context_dim,
             arch,
             weights_vmm: vmm,
-            host_mirror,
             blob_bytes,
             scratch_vmm: None,
             scratch_cap: 0,
@@ -2431,10 +2421,8 @@ impl Hunyuan3DEngine {
         ctx_dim: usize,
         guidance: Option<f32>,
     ) -> Result<Vec<f32>> {
-        if self.weights_vmm.is_unmapped() {
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)?;
-        }
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
         let c = self.in_channels;
 
@@ -3989,7 +3977,7 @@ impl ParkableStage for Hunyuan3DEngine {
 
     fn park_to_host(&mut self) -> Result<usize> {
         let mut freed =
-            park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.host_mirror)?;
+            self.weights_vmm.park()?;
         if let Some(sc) = self.scratch_vmm.take() {
             freed += sc.mapped_bytes();
             self.scratch_cap = 0;
@@ -3998,7 +3986,7 @@ impl ParkableStage for Hunyuan3DEngine {
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)
+        self.weights_vmm.resume()
     }
 }
 
@@ -4049,8 +4037,7 @@ pub struct Hunyuan3DShapeVaeDecoder {
     ln_post_w: usize,
     ln_post_b: usize,
     output_proj: LinearSpec,
-    weights_vmm: VmmAllocation,
-    host_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     pub blob_bytes: usize,
 }
 
@@ -4247,7 +4234,7 @@ impl Hunyuan3DShapeVaeDecoder {
         )?;
 
         let host_bytes = blob.finish_vec();
-        let (vmm, host_mirror, blob_bytes) = upload_blob_with_mirror(&backend, &host_bytes)?;
+        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
 
         Ok(Self {
             backend,
@@ -4280,7 +4267,6 @@ impl Hunyuan3DShapeVaeDecoder {
             ln_post_b,
             output_proj,
             weights_vmm: vmm,
-            host_mirror,
             blob_bytes,
         })
     }
@@ -4331,10 +4317,8 @@ impl Hunyuan3DShapeVaeDecoder {
         n_lat: usize,
         queries: &[[f32; 3]],
     ) -> Result<Vec<f32>> {
-        if self.weights_vmm.is_unmapped() {
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)?;
-        }
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
         let w = self.width;
         let ed = self.embed_dim;
@@ -4802,11 +4786,11 @@ impl ParkableStage for Hunyuan3DShapeVaeDecoder {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.host_mirror)
+        self.weights_vmm.park()
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)
+        self.weights_vmm.resume()
     }
 }
 
@@ -4871,8 +4855,7 @@ pub struct TripoSplatEngine {
     out_layer: LinearSpec,
     cam_out_layer: LinearSpec,
     ones_head_off: usize,
-    weights_vmm: VmmAllocation,
-    host_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     pub blob_bytes: usize,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
@@ -5177,7 +5160,7 @@ impl TripoSplatEngine {
         )?;
 
         let host_bytes = blob.finish_vec();
-        let (vmm, host_mirror, blob_bytes) = upload_blob_with_mirror(&backend, &host_bytes)?;
+        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
 
         Ok(Self {
             backend,
@@ -5211,7 +5194,6 @@ impl TripoSplatEngine {
             cam_out_layer,
             ones_head_off,
             weights_vmm: vmm,
-            host_mirror,
             blob_bytes,
             scratch_vmm: None,
             scratch_cap: 0,
@@ -5669,10 +5651,8 @@ impl TripoSplatEngine {
         ctx_dim: usize,
         flux2_ref_f32: Option<(&[f32], usize)>,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        if self.weights_vmm.is_unmapped() {
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)?;
-        }
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
         let d = self.model_channels;
         let ic = self.in_channels;
@@ -6165,7 +6145,7 @@ impl ParkableStage for TripoSplatEngine {
 
     fn park_to_host(&mut self) -> Result<usize> {
         let mut freed =
-            park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.host_mirror)?;
+            self.weights_vmm.park()?;
         if let Some(sc) = self.scratch_vmm.take() {
             freed += sc.mapped_bytes();
             self.scratch_cap = 0;
@@ -6174,7 +6154,7 @@ impl ParkableStage for TripoSplatEngine {
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)
+        self.weights_vmm.resume()
     }
 }
 
@@ -6231,8 +6211,7 @@ pub struct TripoSplatGaussianDecoder {
     perturbation_32x3: Vec<[f32; 3]>,
     base_offset_scale: f32,
     ones_head_off: usize,
-    weights_vmm: VmmAllocation,
-    host_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     pub blob_bytes: usize,
 }
 
@@ -6399,7 +6378,7 @@ impl TripoSplatGaussianDecoder {
         };
 
         let host_bytes = blob.finish_vec();
-        let (vmm, host_mirror, blob_bytes) = upload_blob_with_mirror(&backend, &host_bytes)?;
+        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
 
         Ok(Self {
             backend,
@@ -6427,7 +6406,6 @@ impl TripoSplatGaussianDecoder {
             base_offset_scale,
             ones_head_off,
             weights_vmm: vmm,
-            host_mirror,
             blob_bytes,
         })
     }
@@ -6442,10 +6420,8 @@ impl TripoSplatGaussianDecoder {
         octree_levels: usize,
         seed: u64,
     ) -> Result<(Vec<f32>, [usize; 2])> {
-        if self.weights_vmm.is_unmapped() {
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)?;
-        }
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
         let d = self.model_channels;
         let cc = self.cond_channels;
@@ -7324,10 +7300,10 @@ impl ParkableStage for TripoSplatGaussianDecoder {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.host_mirror)
+        self.weights_vmm.park()
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)
+        self.weights_vmm.resume()
     }
 }

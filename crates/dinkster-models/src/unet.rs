@@ -27,9 +27,8 @@ use dinkster_kernels::{
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
 use dinkster_nn::control_slots::ControlScheduleDeviceTable;
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::runtime_ext::{ContextFuseKind, ContextScheduleKind, ContextWindowConfig};
 use dinkster_nn::window_plan::{
     Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
@@ -429,8 +428,7 @@ struct TemporalModuleSpec {
 struct LoadedAnimateDiff {
     info: AnimateDiffInfo,
     config: AnimateDiffConfig,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     modules: Vec<TemporalModuleSpec>, // indexed by `ad_slot`
     step_counter: usize,
     last_step_t: Option<f32>,
@@ -983,9 +981,7 @@ struct UnetStemHookIds {
 
 pub struct ConvUNetEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
     in_channels: usize,
     out_channels: usize,
     model_channels: usize,
@@ -1394,7 +1390,7 @@ impl ConvUNetEngine {
         middle_block.ad_slot = Some(next_ad_slot);
 
         let blob_vec = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len())?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len())?;
         let chunk_cap = blob_vec.len().min(64 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
         let stream = backend.compute_stream();
@@ -1413,8 +1409,6 @@ impl ConvUNetEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             in_channels,
             out_channels,
             model_channels,
@@ -1983,7 +1977,7 @@ impl ConvUNetEngine {
         }
 
         let blob_vec = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(&self.backend, blob_vec.len())?;
+        let weights_vmm = ResidentWeights::alloc(&self.backend, blob_vec.len())?;
         let chunk_cap = blob_vec.len().min(64 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
         let stream = self.backend.compute_stream();
@@ -2013,7 +2007,6 @@ impl ConvUNetEngine {
             info: info.clone(),
             config,
             weights_vmm,
-            weights_mirror: None,
             modules,
             step_counter: 0,
             last_step_t: None,
@@ -2107,6 +2100,8 @@ impl ConvUNetEngine {
         b_lanes: usize,
         ctx_fingerprint: u64,
     ) -> Result<()> {
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let dynamic_kv_hooks = self.has_active_cross_kv_hooks();
         if !dynamic_kv_hooks
             && self.cached_ctx_fingerprint == ctx_fingerprint
@@ -2148,7 +2143,7 @@ impl ConvUNetEngine {
 
         let kv_base = self.ctx_kv_vmm.as_ref().unwrap().as_ptr() as *mut u8;
         let hook_mid_ptr = kv_base.add(hook_mid_off) as *mut c_void;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let backend = &self.backend;
         let hook_rt_ref = self.hook_rt.as_ref();
         let eff_lanes = b_lanes.max(1).min(rows.max(1));
@@ -3101,7 +3096,8 @@ impl ConvUNetEngine {
     ) -> Result<()> {
         let backend = &self.backend;
         let stream = backend.compute_stream();
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let kv_base = self
             .ctx_kv_vmm
             .as_ref()
@@ -3220,8 +3216,10 @@ impl ConvUNetEngine {
         let silu_emb = emb_a as *const c_void;
 
         let ad_ref = self.animatediff.as_ref();
-        let ad_w_base = ad_ref
-            .map(|a| a.weights_vmm.as_ptr() as *const u8)
+        let ad_weights = ad_ref.map(|a| a.weights_vmm.pin()).transpose()?;
+        let ad_w_base = ad_weights
+            .as_ref()
+            .map(|a| a.as_ptr() as *const u8)
             .unwrap_or(std::ptr::null());
         let ad_effect = ad_ref.map(|a| a.config.effect_multival).unwrap_or(0.0);
         let ad_scale = ad_ref.map(|a| a.config.scale_multival).unwrap_or(1.0);
@@ -4229,9 +4227,12 @@ impl ConvUNetEngine {
         h_in: usize,
         w_in: usize,
     ) -> Result<()> {
-        if self.parked {
-            self.resume_on_gpu(512 << 20)?;
-        }
+        // Held for the whole pass: a captured graph replays without taking the addresses again.
+        let _weights = self.weights_vmm.pin()?;
+        let _ad_weights = match self.animatediff.as_ref() {
+            Some(ad) => Some(ad.weights_vmm.pin()?),
+            None => None,
+        };
         let t0 = timesteps_host.first().copied().unwrap_or(0.0);
         let (video_frames, ad_temporal_layer, ad_step) = match &mut self.animatediff {
             Some(ad) => {
@@ -4599,13 +4600,10 @@ impl ParkableStage for ConvUNetEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         self.graphs.clear();
         if let Some(v) = self.scratch_vmm.take() {
@@ -4624,31 +4622,22 @@ impl ParkableStage for ConvUNetEngine {
         if let Some(w) = self.window_ws.take() {
             freed += w.mapped_vmm_bytes();
         }
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
+        freed += self.weights_vmm.park()?;
         if let Some(ref mut ad) = self.animatediff {
             freed +=
-                park_vmm_with_mirror(&self.backend, &mut ad.weights_vmm, &mut ad.weights_mirror)?;
+                ad.weights_vmm.park()?;
         }
-        self.parked = true;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
         let mut mapped = 0usize;
         mapped +=
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
+            self.weights_vmm.resume()?;
         if let Some(ref mut ad) = self.animatediff {
             mapped +=
-                resume_vmm_from_mirror(&self.backend, &mut ad.weights_vmm, &ad.weights_mirror)?;
+                ad.weights_vmm.resume()?;
         }
-        self.parked = false;
         Ok(mapped)
     }
 }
@@ -4916,9 +4905,7 @@ fn pack_diffusers_resblock(
 
 pub struct UnetControlNetEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
     in_channels: usize,
     hint_channels: usize,
     model_channels: usize,
@@ -5310,7 +5297,7 @@ impl UnetControlNetEngine {
         let time_embed_dim = time_embed_0.out_features;
 
         let blob_vec = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len().max(4096))?;
         let chunk_cap = blob_vec.len().min(64 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
         let stream = backend.compute_stream();
@@ -5329,8 +5316,6 @@ impl UnetControlNetEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             in_channels,
             hint_channels,
             model_channels,
@@ -5427,6 +5412,8 @@ impl UnetControlNetEngine {
         l_ctx: usize,
         ctx_fingerprint: u64,
     ) -> Result<()> {
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if self.cached_ctx_fingerprint == ctx_fingerprint
             && ctx_fingerprint != 0
             && self.cached_b_ctx == b_ctx
@@ -5456,7 +5443,7 @@ impl UnetControlNetEngine {
             self.ctx_kv_cap = needed;
         }
         let kv_base = self.ctx_kv_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let backend = &self.backend;
         let project_st = |st_spec: &SpatialTransformerSpec| -> Result<()> {
             for blk in &st_spec.blocks {
@@ -5525,9 +5512,8 @@ impl UnetControlNetEngine {
         h_in: usize,
         w_in: usize,
     ) -> Result<UnetControlResidualSlots> {
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if h_hint != h_in * 8 || w_hint != w_in * 8 {
             bail!(
                 "UnetControlNetEngine: expected 8x spatial hint {}x{}, got {}x{}",
@@ -5671,7 +5657,7 @@ impl UnetControlNetEngine {
 
         let s_base = self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8;
         let r_base = self.residuals_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let kv_base = self
             .ctx_kv_vmm
             .as_ref()
@@ -6407,13 +6393,10 @@ impl ParkableStage for UnetControlNetEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
             freed += v.mapped_bytes();
@@ -6428,22 +6411,11 @@ impl ParkableStage for UnetControlNetEngine {
         }
         self.ctx_kv_cap = 0;
         self.cached_ctx_fingerprint = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }

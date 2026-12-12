@@ -35,7 +35,8 @@ use dinkster_kernels::{
     dk_qk_rms_rope_split_half_bf16, dk_rms_norm_bf16, dk_silu_bf16, dk_silu_f32, dk_snake_f32,
     dk_swiglu_bf16, EpilogueMode, InputAct,
 };
-use dinkster_nn::orchestrator::{park_vmm_with_mirror, resume_vmm_from_mirror, ParkableStage};
+use dinkster_nn::orchestrator::ParkableStage;
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware;
 use dinkster_nn::{
     exec_linear, pack_linear, par_copy_bytes, BlobBuilder, BlobSink, LinearScratch, LinearSpec,
@@ -46,17 +47,12 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
 
-fn upload_blob_with_mirror(
+fn upload_blob(
     backend: &Arc<CudaBackend>,
     host_bytes: &[u8],
-) -> Result<(VmmAllocation, Option<(PinnedHostBuffer, usize)>, usize)> {
+) -> Result<(ResidentWeights, usize)> {
     let blob_bytes = host_bytes.len().max(4096);
-    let mut host = PinnedHostBuffer::alloc_huge_unpinned(blob_bytes)?;
-    let _ = host.try_register_cuda();
-    if !host_bytes.is_empty() {
-        par_copy_bytes(&mut host.as_mut_slice()[..host_bytes.len()], host_bytes);
-    }
-    let vmm = VmmAllocation::alloc(backend, blob_bytes)?;
+    let vmm = ResidentWeights::alloc(backend, blob_bytes)?;
     if !host_bytes.is_empty() {
         let chunk_cap = host_bytes.len().min(32 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -73,7 +69,7 @@ fn upload_blob_with_mirror(
             off += take;
         }
     }
-    Ok((vmm, Some((host, blob_bytes)), blob_bytes))
+    Ok((vmm, blob_bytes))
 }
 
 unsafe fn exec_scale_shift_inplace_bf16(
@@ -349,8 +345,7 @@ pub struct AudioOobleckVaeEngine {
     dec_blocks: Vec<OobleckDecBlock>,
     dec_act_out: OobleckSnakeSpec,
     dec_out: WnConv1dSpec,
-    weights_vmm: VmmAllocation,
-    host_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     pub blob_bytes: usize,
 }
 
@@ -528,7 +523,7 @@ impl AudioOobleckVaeEngine {
         };
 
         let host_bytes = blob.finish_vec();
-        let (vmm, host_mirror, blob_bytes) = upload_blob_with_mirror(&backend, &host_bytes)?;
+        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
 
         let variant = if hop_length == 1920 {
             "ace_1_5_oobleck_vae"
@@ -553,16 +548,8 @@ impl AudioOobleckVaeEngine {
             dec_act_out,
             dec_out,
             weights_vmm: vmm,
-            host_mirror,
             blob_bytes,
         })
-    }
-
-    fn ensure_resident(&mut self) -> Result<usize> {
-        if self.weights_vmm.is_unmapped() {
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)?;
-        }
-        Ok(self.weights_vmm.as_ptr() as usize)
     }
 
     unsafe fn run_conv1d(
@@ -714,7 +701,8 @@ impl AudioOobleckVaeEngine {
             );
         }
 
-        let w_base = self.ensure_resident()? as *const u8;
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
 
         // Compute max intermediate [B, C, L] capacity across stages:
@@ -890,7 +878,8 @@ impl AudioOobleckVaeEngine {
             wav_ref
         };
 
-        let w_base = self.ensure_resident()? as *const u8;
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
 
         let mut max_elems = b * self.audio_channels * padded_samples;
@@ -968,11 +957,11 @@ impl ParkableStage for AudioOobleckVaeEngine {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.host_mirror)
+        self.weights_vmm.park()
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)
+        self.weights_vmm.resume()
     }
 }
 
@@ -1192,8 +1181,9 @@ pub struct MusicDcaeVocoderEngine {
     hifi_resblocks: Vec<VocoderResBlock1>,
     hifi_num_kernels: usize,
     hifi_post: WnConv1dSpec,
-    weights_vmm: VmmAllocation,
-    host_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
+    /// Host copy of the weights; the vocoder backbone runs on the CPU from it.
+    host_blob: PinnedHostBuffer,
     pub blob_bytes: usize,
 }
 
@@ -1626,7 +1616,14 @@ impl MusicDcaeVocoderEngine {
         )?;
 
         let host_bytes = blob.finish_vec();
-        let (vmm, host_mirror, blob_bytes) = upload_blob_with_mirror(&backend, &host_bytes)?;
+        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
+        let mut host_blob = PinnedHostBuffer::alloc_huge_unpinned(blob_bytes)?;
+        if !host_bytes.is_empty() {
+            par_copy_bytes(
+                &mut host_blob.as_mut_slice()[..host_bytes.len()],
+                &host_bytes,
+            );
+        }
 
         Ok(Self {
             backend,
@@ -1653,7 +1650,7 @@ impl MusicDcaeVocoderEngine {
             hifi_num_kernels,
             hifi_post,
             weights_vmm: vmm,
-            host_mirror,
+            host_blob,
             blob_bytes,
         })
     }
@@ -1920,15 +1917,13 @@ impl MusicDcaeVocoderEngine {
         mel_2_128_t: &[f32],
         n_mel_frames: usize,
     ) -> Result<Vec<f32>> {
-        if self.weights_vmm.is_unmapped() {
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)?;
-        }
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
         let b = 2usize; // stereo channels processed as batch=2
 
         // Run ConvNeXt backbone on CPU/GPU hybrid (T_mel is tiny, e.g. 64..1024 frames, then HiFiGAN upsamples 512x on GPU!):
-        let host_blob = self.host_mirror.as_ref().unwrap().0.as_slice();
+        let host_blob = self.host_blob.as_slice();
         let read_host_f32 = |off: usize, len: usize| -> &[f32] {
             bytemuck::cast_slice(&host_blob[off..off + len * 4])
         };
@@ -2351,11 +2346,11 @@ impl ParkableStage for MusicDcaeVocoderEngine {
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.host_mirror)
+        self.weights_vmm.park()
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)
+        self.weights_vmm.resume()
     }
 }
 
@@ -2409,8 +2404,7 @@ pub struct StableAudioOpenEngine {
     proj_in: LinearSpec,
     proj_out: LinearSpec,
     blocks: Vec<StableAudioBlockSpec>,
-    weights_vmm: VmmAllocation,
-    host_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     pub blob_bytes: usize,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
@@ -2640,7 +2634,7 @@ impl StableAudioOpenEngine {
         }
 
         let host_bytes = blob.finish_vec();
-        let (vmm, host_mirror, blob_bytes) = upload_blob_with_mirror(&backend, &host_bytes)?;
+        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
 
         Ok(Self {
             backend,
@@ -2673,7 +2667,6 @@ impl StableAudioOpenEngine {
             proj_out,
             blocks,
             weights_vmm: vmm,
-            host_mirror,
             blob_bytes,
             scratch_vmm: None,
             scratch_cap: 0,
@@ -2740,10 +2733,8 @@ impl StableAudioOpenEngine {
         seconds_start: f32,
         seconds_total: f32,
     ) -> Result<Vec<f32>> {
-        if self.weights_vmm.is_unmapped() {
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)?;
-        }
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
         let d = self.embed_dim;
         let c = self.io_channels;
@@ -3285,7 +3276,7 @@ impl ParkableStage for StableAudioOpenEngine {
 
     fn park_to_host(&mut self) -> Result<usize> {
         let mut freed =
-            park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.host_mirror)?;
+            self.weights_vmm.park()?;
         if let Some(sc) = self.scratch_vmm.take() {
             freed += sc.mapped_bytes();
             self.scratch_cap = 0;
@@ -3294,7 +3285,7 @@ impl ParkableStage for StableAudioOpenEngine {
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)
+        self.weights_vmm.resume()
     }
 }
 
@@ -3347,8 +3338,7 @@ pub struct AceStepV1Engine {
     final_table: Vec<f32>, // [2, D]
     final_linear: LinearSpec,
     blocks: Vec<AceV1BlockSpec>,
-    weights_vmm: VmmAllocation,
-    host_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     pub blob_bytes: usize,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
@@ -3486,7 +3476,7 @@ impl AceStepV1Engine {
         }
 
         let host_bytes = blob.finish_vec();
-        let (vmm, host_mirror, blob_bytes) = upload_blob_with_mirror(&backend, &host_bytes)?;
+        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
 
         Ok(Self {
             backend,
@@ -3517,7 +3507,6 @@ impl AceStepV1Engine {
             final_linear,
             blocks,
             weights_vmm: vmm,
-            host_mirror,
             blob_bytes,
             scratch_vmm: None,
             scratch_cap: 0,
@@ -3564,10 +3553,8 @@ impl AceStepV1Engine {
         ctx_dim: usize,
         speaker_f32: Option<&[f32]>,
     ) -> Result<Vec<f32>> {
-        if self.weights_vmm.is_unmapped() {
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)?;
-        }
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
         let d = self.inner_dim;
 
@@ -4239,7 +4226,7 @@ impl ParkableStage for AceStepV1Engine {
 
     fn park_to_host(&mut self) -> Result<usize> {
         let mut freed =
-            park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.host_mirror)?;
+            self.weights_vmm.park()?;
         if let Some(sc) = self.scratch_vmm.take() {
             freed += sc.mapped_bytes();
             self.scratch_cap = 0;
@@ -4248,7 +4235,7 @@ impl ParkableStage for AceStepV1Engine {
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)
+        self.weights_vmm.resume()
     }
 }
 
@@ -4343,8 +4330,7 @@ pub struct AceStepV15Engine {
     norm_out_w: usize,
     out_scale_shift: Vec<f32>, // [2, D]
     ones_head_w: usize,
-    weights_vmm: VmmAllocation,
-    host_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     pub blob_bytes: usize,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
@@ -4693,7 +4679,7 @@ impl AceStepV15Engine {
         let out_scale_shift = st.read_f32_vec(&format!("{pfx}decoder.scale_shift_table"))?;
 
         let host_bytes = blob.finish_vec();
-        let (vmm, host_mirror, blob_bytes) = upload_blob_with_mirror(&backend, &host_bytes)?;
+        let (vmm, blob_bytes) = upload_blob(&backend, &host_bytes)?;
 
         Ok(Self {
             backend,
@@ -4756,7 +4742,6 @@ impl AceStepV15Engine {
             out_scale_shift,
             ones_head_w,
             weights_vmm: vmm,
-            host_mirror,
             blob_bytes,
             scratch_vmm: None,
             scratch_cap: 0,
@@ -5167,10 +5152,8 @@ impl AceStepV15Engine {
         lyric_f32: Option<(&[f32], usize)>,
         refer_audio_b64t: Option<(&[f32], usize)>,
     ) -> Result<Vec<f32>> {
-        if self.weights_vmm.is_unmapped() {
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)?;
-        }
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream() as *mut c_void;
         let d = self.hidden_size;
         let ed = self.enc_hidden_size;
@@ -6280,7 +6263,7 @@ impl ParkableStage for AceStepV15Engine {
 
     fn park_to_host(&mut self) -> Result<usize> {
         let mut freed =
-            park_vmm_with_mirror(&self.backend, &mut self.weights_vmm, &mut self.host_mirror)?;
+            self.weights_vmm.park()?;
         if let Some(sc) = self.scratch_vmm.take() {
             freed += sc.mapped_bytes();
             self.scratch_cap = 0;
@@ -6289,6 +6272,6 @@ impl ParkableStage for AceStepV15Engine {
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.host_mirror)
+        self.weights_vmm.resume()
     }
 }

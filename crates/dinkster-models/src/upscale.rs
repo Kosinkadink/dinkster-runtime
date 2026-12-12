@@ -27,9 +27,8 @@ use dinkster_kernels::{
     dk_scaled_add_bf16, dk_silu_bf16, dk_swiglu_bf16, dk_upsample2x_nearest_nhwc_bf16,
     flash_attn_bf16_checked, has_cutlass_int8, EpilogueMode, InputAct,
 };
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, par_copy_bytes,
     BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec,
@@ -46,9 +45,9 @@ fn upload_blob_vmm(
     backend: &Arc<CudaBackend>,
     st: &SafetensorsFile,
     builder: BlobBuilder,
-) -> Result<VmmAllocation> {
+) -> Result<ResidentWeights> {
     let blob_vec = builder.finish_vec();
-    let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len().max(256))?;
+    let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len().max(256))?;
     if !blob_vec.is_empty() {
         let chunk_cap = blob_vec.len().min(32 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -376,11 +375,9 @@ pub struct PixelUpscaleEngine {
     in_channels: usize,
     out_channels: usize,
     body: PixelUpscalerBody,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
-    parked: bool,
 }
 
 /// Folds `Conv3XC` (`conv.0` `1x1` -> `conv.1` `3x3` -> `conv.2` `1x1` + `sk` `1x1`) into an exact
@@ -524,10 +521,8 @@ impl PixelUpscaleEngine {
                     upsampler_conv,
                 }),
                 weights_vmm,
-                weights_mirror: None,
                 scratch_vmm: None,
                 scratch_cap: 0,
-                parked: false,
             });
         }
 
@@ -626,10 +621,8 @@ impl PixelUpscaleEngine {
                     conv_out,
                 }),
                 weights_vmm,
-                weights_mirror: None,
                 scratch_vmm: None,
                 scratch_cap: 0,
-                parked: false,
             });
         }
 
@@ -818,10 +811,8 @@ impl PixelUpscaleEngine {
                     conv_last,
                 }),
                 weights_vmm,
-                weights_mirror: None,
                 scratch_vmm: None,
                 scratch_cap: 0,
-                parked: false,
             });
         }
 
@@ -971,10 +962,8 @@ impl PixelUpscaleEngine {
                         conv_last,
                     }),
                     weights_vmm,
-                    weights_mirror: None,
                     scratch_vmm: None,
                     scratch_cap: 0,
-                    parked: false,
                 });
             } else {
                 let mut ui = 1usize;
@@ -1032,10 +1021,8 @@ impl PixelUpscaleEngine {
                         conv_last,
                     }),
                     weights_vmm,
-                    weights_mirror: None,
                     scratch_vmm: None,
                     scratch_cap: 0,
-                    parked: false,
                 });
             }
         }
@@ -1074,9 +1061,6 @@ impl PixelUpscaleEngine {
     }
 
     fn ensure_scratch(&mut self, bytes: usize) -> Result<*mut c_void> {
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
         let req = bytes.max(4 << 20);
         if self.scratch_cap < req || self.scratch_vmm.is_none() {
             self.scratch_vmm = None;
@@ -1198,8 +1182,10 @@ impl PixelUpscaleEngine {
         let im2col_b = align(IM2COL_TILE_CAP_BYTES.max(8 << 20));
         let io_f32_b = align((x_feed.len().max(b * spec.out_nc * max_hw)) * 4);
         let total_ws = slot_nf * 4 + slot_cat * 2 + slot_gc * 3 + im2col_b + io_f32_b;
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let ws_base = self.ensure_scratch(total_ws)? as *mut u8;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
 
@@ -1525,8 +1511,10 @@ impl PixelUpscaleEngine {
         let im2col_b = align(IM2COL_TILE_CAP_BYTES.max(8 << 20));
         let io_f32_b = align((x_pre.len().max(b * ps_ch * hw)) * 4);
         let total_ws = slot_nf * 7 + slot_4nf + im2col_b + io_f32_b;
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let ws_base = self.ensure_scratch(total_ws)? as *mut u8;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
 
@@ -1787,8 +1775,10 @@ impl PixelUpscaleEngine {
         let im2col_b = align(IM2COL_TILE_CAP_BYTES.max(8 << 20));
         let io_f32_b = align((x_nchw.len().max(b * ps_ch * hw)) * 4);
         let total_ws = slot_2d * 4 + im2col_b + io_f32_b;
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let ws_base = self.ensure_scratch(total_ws)? as *mut u8;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
 
@@ -2158,8 +2148,10 @@ impl PixelUpscaleEngine {
         let im2col_b = align(IM2COL_TILE_CAP_BYTES.max(8 << 20));
         let io_f32_b = align((b * dim.max(256) * max_up_hw) * 4);
         let total_ws = slot_b * 3 + im2col_b + io_f32_b;
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let ws_base = self.ensure_scratch(total_ws)? as *mut u8;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
 
@@ -2877,36 +2869,22 @@ impl ParkableStage for PixelUpscaleEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         if let Some(mut s) = self.scratch_vmm.take() {
             freed += s.unmap();
         }
         self.scratch_cap = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.weights_vmm.mapped_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 

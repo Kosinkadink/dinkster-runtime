@@ -19,9 +19,8 @@ use dinkster_kernels::{
     EpilogueMode, InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware;
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, par_copy_bytes,
@@ -39,8 +38,8 @@ const SD3_QK_RMS_EPS: f32 = 1e-6;
 const HIDREAM_LN_EPS: f32 = 1e-6;
 const HIDREAM_RMS_EPS: f32 = 1e-5;
 
-fn upload_stem_vmm(backend: &Arc<CudaBackend>, stem_bytes: &[u8]) -> Result<VmmAllocation> {
-    let vmm = VmmAllocation::alloc(backend, stem_bytes.len().max(4096))?;
+fn upload_stem_vmm(backend: &Arc<CudaBackend>, stem_bytes: &[u8]) -> Result<ResidentWeights> {
+    let vmm = ResidentWeights::alloc(backend, stem_bytes.len().max(4096))?;
     if !stem_bytes.is_empty() {
         let chunk_cap = stem_bytes.len().min(32 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -242,8 +241,7 @@ fn build_sd3_2d_sincos_pos_embed_bf16(h_p: usize, w_p: usize, dim: usize) -> Vec
 
 pub struct Sd3MmditEngine {
     backend: Arc<CudaBackend>,
-    stem_head_vmm: VmmAllocation,
-    stem_head_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_head_vmm: ResidentWeights,
     parked: bool,
 
     in_channels: usize,
@@ -727,7 +725,6 @@ impl Sd3MmditEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_head_vmm,
-            stem_head_mirror: None,
             parked: false,
             in_channels,
             out_channels,
@@ -940,6 +937,8 @@ impl Sd3MmditEngine {
         if self.parked {
             self.resume_on_gpu(512 << 20)?;
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_head_vmm.pin()?;
         let p = self.patch_size;
         let h_p = h_orig / p;
         let w_p = w_orig / p;
@@ -1036,7 +1035,7 @@ impl Sd3MmditEngine {
             .unwrap_or(4096);
 
         let s_base = self.ensure_scratch(cur)?;
-        let stem_base = self.stem_head_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
         let hook_mid = s_base.add(off_hook_mid) as *mut c_void;
         let lscratch = LinearScratch {
@@ -2228,11 +2227,7 @@ impl ParkableStage for Sd3MmditEngine {
         }
         self.pos_crop_key = (0, 0, 0, 0);
         freed += self.streamer.park_to_pinned_host()?;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.stem_head_vmm,
-            &mut self.stem_head_mirror,
-        )?;
+        freed += self.stem_head_vmm.park()?;
         self.parked = true;
         Ok(freed)
     }
@@ -2240,11 +2235,7 @@ impl ParkableStage for Sd3MmditEngine {
         if !self.parked {
             return Ok(self.mapped_vmm_bytes());
         }
-        let mut mapped = resume_vmm_from_mirror(
-            &self.backend,
-            &mut self.stem_head_vmm,
-            &self.stem_head_mirror,
-        )?;
+        let mut mapped = self.stem_head_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
@@ -2358,8 +2349,7 @@ fn pack_hidream_moe(
 
 pub struct HiDreamEngine {
     backend: Arc<CudaBackend>,
-    stem_head_vmm: VmmAllocation,
-    stem_head_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_head_vmm: ResidentWeights,
     parked: bool,
 
     in_channels: usize,
@@ -2670,7 +2660,6 @@ impl HiDreamEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_head_vmm,
-            stem_head_mirror: None,
             parked: false,
             in_channels,
             out_channels,
@@ -3046,6 +3035,8 @@ impl HiDreamEngine {
         if self.parked {
             self.resume_on_gpu(512 << 20)?;
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_head_vmm.pin()?;
         let p = self.patch_size;
         let has_edit = self.edit_image_cond.is_some();
         let w_cat = if has_edit { w_orig * 2 } else { w_orig };
@@ -3164,7 +3155,7 @@ impl HiDreamEngine {
         cur += align(max_rows * max_k.max(2 * d) * 2 + 65536);
 
         let s_base = self.ensure_scratch(cur)?;
-        let stem_base = self.stem_head_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
         let lscratch = LinearScratch {
             q_act_i8: s_base.add(off_q_i8) as *mut i8,
@@ -4374,11 +4365,7 @@ impl ParkableStage for HiDreamEngine {
         self.pe_cap_bytes = 0;
         self.pe_key = (0, 0, 0);
         freed += self.streamer.park_to_pinned_host()?;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.stem_head_vmm,
-            &mut self.stem_head_mirror,
-        )?;
+        freed += self.stem_head_vmm.park()?;
         self.parked = true;
         Ok(freed)
     }
@@ -4386,11 +4373,7 @@ impl ParkableStage for HiDreamEngine {
         if !self.parked {
             return Ok(self.mapped_vmm_bytes());
         }
-        let mut mapped = resume_vmm_from_mirror(
-            &self.backend,
-            &mut self.stem_head_vmm,
-            &self.stem_head_mirror,
-        )?;
+        let mut mapped = self.stem_head_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)

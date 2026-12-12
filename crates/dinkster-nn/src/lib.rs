@@ -3098,9 +3098,11 @@ pub fn pack_linear_row_sharded(
 
 pub mod linear_exec;
 pub mod streamer;
+mod resident_weights;
 mod weight_arena;
 
 pub use linear_exec::*;
+pub use resident_weights::{PinnedWeights, ResidentWeights};
 pub use streamer::*;
 
 #[cfg(test)]

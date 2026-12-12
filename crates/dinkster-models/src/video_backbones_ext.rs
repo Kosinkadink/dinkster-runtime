@@ -20,7 +20,8 @@ use dinkster_kernels::{
     flash_attn_bf16_strided_out_checked, EpilogueMode, InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
-use dinkster_nn::orchestrator::{park_vmm_with_mirror, resume_vmm_from_mirror, ParkableStage};
+use dinkster_nn::orchestrator::ParkableStage;
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::runtime_ext::{flash_attn_bf16_pag_aware, flash_attn_bf16_strided_out_pag_aware};
 use dinkster_nn::window_plan::WindowPlanLayer;
 use dinkster_nn::{
@@ -85,9 +86,9 @@ fn estimate_linear_any_bytes(st: &SafetensorsFile, candidates: &[String]) -> Res
     bail!("Missing linear layer for byte estimate across {candidates:?}")
 }
 
-fn upload_host_blob_to_vmm(backend: &Arc<CudaBackend>, host: &[u8]) -> Result<VmmAllocation> {
+fn upload_host_blob_to_vmm(backend: &Arc<CudaBackend>, host: &[u8]) -> Result<ResidentWeights> {
     let alloc_len = host.len().max(4096);
-    let vmm = VmmAllocation::alloc(backend, alloc_len)?;
+    let vmm = ResidentWeights::alloc(backend, alloc_len)?;
     if !host.is_empty() {
         let chunk_cap = host.len().min(32 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -429,8 +430,7 @@ fn pack_hyv_single_block(
 
 pub struct HunyuanVideoEngine {
     backend: Arc<CudaBackend>,
-    stem_vmm: VmmAllocation,
-    stem_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_vmm: ResidentWeights,
     parked: bool,
 
     in_channels: usize,
@@ -925,7 +925,6 @@ impl HunyuanVideoEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_vmm,
-            stem_mirror: None,
             parked: false,
             in_channels,
             out_channels,
@@ -1187,6 +1186,8 @@ impl HunyuanVideoEngine {
         if self.parked {
             self.resume_on_gpu(512 << 20)?;
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_vmm.pin()?;
         let (pt, ph, pw) = self.patch_size;
         let f_p = f_orig.div_ceil(pt);
         let h_p = h_orig.div_ceil(ph);
@@ -1360,7 +1361,7 @@ impl HunyuanVideoEngine {
             act_buf: s_base.add(off_act) as *mut c_void,
         };
         let stream = self.backend.compute_stream();
-        let stem_ptr = self.stem_vmm.as_ptr();
+        let stem_ptr = stem.as_ptr();
         let stem_u8 = stem_ptr as *const u8;
 
         // 1. Patchify input video (zero-padding extra conditioning channels on 65-ch 1.5 T2V/I2V or 98-ch 1.5 SR / 33-ch 1.0 I2V if raw noisy latent was passed)
@@ -3032,7 +3033,7 @@ impl ParkableStage for HunyuanVideoEngine {
         }
         self.backend.sync_compute()?;
         let mut freed =
-            park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+            self.stem_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         if let Some(v) = self.pe_vmm.take() {
             freed += v.mapped_bytes();
@@ -3050,7 +3051,7 @@ impl ParkableStage for HunyuanVideoEngine {
             return Ok(0);
         }
         let mut mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.stem_vmm, &self.stem_mirror)?;
+            self.stem_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
@@ -3388,8 +3389,7 @@ fn pack_cosmos_block(
 
 pub struct CosmosEngine {
     backend: Arc<CudaBackend>,
-    stem_vmm: VmmAllocation,
-    stem_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_vmm: ResidentWeights,
     parked: bool,
 
     is_predict2: bool,
@@ -3629,7 +3629,6 @@ impl CosmosEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_vmm,
-            stem_mirror: None,
             parked: false,
             is_predict2,
             raw_in_channels,
@@ -4011,6 +4010,8 @@ impl CosmosEngine {
         if self.parked {
             self.resume_on_gpu(512 << 20)?;
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_vmm.pin()?;
         let (pt, ph, pw) = self.patch_size;
         let f_p = f_orig.div_ceil(pt);
         let h_p = h_orig.div_ceil(ph);
@@ -4088,7 +4089,7 @@ impl CosmosEngine {
             act_buf: s_base.add(off_act) as *mut c_void,
         };
         let stream = self.backend.compute_stream();
-        let stem_ptr = self.stem_vmm.as_ptr();
+        let stem_ptr = stem.as_ptr();
         let stem_u8 = stem_ptr as *const u8;
 
         // 1. Append zero `padding_mask` channel(s) when caller passed 16-ch noisy latent into `concat_padding_mask=True` 17-ch/18-ch Cosmos
@@ -4801,7 +4802,7 @@ impl ParkableStage for CosmosEngine {
         }
         self.backend.sync_compute()?;
         let mut freed =
-            park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+            self.stem_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         if let Some(v) = self.rope_extra_vmm.take() {
             freed += v.mapped_bytes();
@@ -4820,7 +4821,7 @@ impl ParkableStage for CosmosEngine {
             return Ok(0);
         }
         let mut mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.stem_vmm, &self.stem_mirror)?;
+            self.stem_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
@@ -4925,8 +4926,7 @@ fn pack_mochi_block(
 
 pub struct Mochi1Engine {
     backend: Arc<CudaBackend>,
-    stem_vmm: VmmAllocation,
-    stem_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_vmm: ResidentWeights,
     parked: bool,
 
     in_channels: usize,
@@ -5112,7 +5112,6 @@ impl Mochi1Engine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_vmm,
-            stem_mirror: None,
             parked: false,
             in_channels,
             out_channels,
@@ -5331,6 +5330,8 @@ impl Mochi1Engine {
         if self.parked {
             self.resume_on_gpu(512 << 20)?;
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_vmm.pin()?;
         let ps = self.patch_size;
         let h_p = h_orig.div_ceil(ps);
         let w_p = w_orig.div_ceil(ps);
@@ -5405,7 +5406,7 @@ impl Mochi1Engine {
             act_buf: s_base.add(off_act) as *mut c_void,
         };
         let stream = self.backend.compute_stream();
-        let stem_ptr = self.stem_vmm.as_ptr();
+        let stem_ptr = stem.as_ptr();
 
         // 1. Patchify `(B, C, T, H, W)` per-frame (`pt = 1, ph = 2, pw = 2`)
         let in_code = match x_dtype {
@@ -6278,7 +6279,7 @@ impl ParkableStage for Mochi1Engine {
         }
         self.backend.sync_compute()?;
         let mut freed =
-            park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+            self.stem_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         if let Some(v) = self.rope_vmm.take() {
             freed += v.mapped_bytes();
@@ -6297,7 +6298,7 @@ impl ParkableStage for Mochi1Engine {
             return Ok(0);
         }
         let mut mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.stem_vmm, &self.stem_mirror)?;
+            self.stem_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
@@ -6427,8 +6428,7 @@ fn pack_cogvideox_block(
 
 pub struct CogVideoX15Engine {
     backend: Arc<CudaBackend>,
-    stem_vmm: VmmAllocation,
-    stem_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_vmm: ResidentWeights,
     parked: bool,
 
     in_channels: usize,
@@ -6592,7 +6592,6 @@ impl CogVideoX15Engine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_vmm,
-            stem_mirror: None,
             parked: false,
             in_channels,
             out_channels,
@@ -6762,6 +6761,8 @@ impl CogVideoX15Engine {
         if self.parked {
             self.resume_on_gpu(512 << 20)?;
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_vmm.pin()?;
         let (pt, ph, pw) = self.patch_size;
         let f_p = f_orig.div_ceil(pt);
         let h_p = h_orig.div_ceil(ph);
@@ -6829,7 +6830,7 @@ impl CogVideoX15Engine {
             act_buf: s_base.add(off_act) as *mut c_void,
         };
         let stream = self.backend.compute_stream();
-        let stem_ptr = self.stem_vmm.as_ptr();
+        let stem_ptr = stem.as_ptr();
         let stem_u8 = stem_ptr as *const u8;
 
         let in_code = match x_dtype {
@@ -7512,7 +7513,7 @@ impl ParkableStage for CogVideoX15Engine {
         }
         self.backend.sync_compute()?;
         let mut freed =
-            park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+            self.stem_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         if let Some(v) = self.pe_vmm.take() {
             freed += v.mapped_bytes();
@@ -7530,7 +7531,7 @@ impl ParkableStage for CogVideoX15Engine {
             return Ok(0);
         }
         let mut mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.stem_vmm, &self.stem_mirror)?;
+            self.stem_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)

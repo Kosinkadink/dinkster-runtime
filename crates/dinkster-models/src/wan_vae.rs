@@ -20,9 +20,8 @@ use dinkster_kernels::{
     dk_wan_dup_up_3d_bf16, dk_wan_ncthw_to_nthwc_patchify_bf16, dk_wan_nthwc_unpatchify_to_ncthw,
     dk_wan_rms_norm_nthwc_bf16, dk_wan_time_upsample2x_interleave_bf16,
 };
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::{par_copy_bytes, BlobBuilder, BlobSink};
 use dinkster_safetensors::SafetensorsFile;
 use rayon::prelude::*;
@@ -391,9 +390,7 @@ impl GpuCausalCacheSlot {
 
 pub struct WanVaeEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
 
     is_wan22: bool,
     z_dim: usize,
@@ -675,7 +672,7 @@ impl WanVaeEngine {
         };
 
         let blob = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
         {
             let chunk_cap = blob.len().min(32 << 20).max(4096);
             let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -693,8 +690,6 @@ impl WanVaeEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             is_wan22,
             z_dim,
             image_channels,
@@ -1897,9 +1892,6 @@ impl WanVaeEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<()> {
-        if self.parked {
-            self.resume_on_gpu(256 << 20)?;
-        }
         if b == 0 || t_lat == 0 || h_lat == 0 || w_lat == 0 {
             bail!("WanVaeEngine::decode_device requires non-zero dimensions");
         }
@@ -1985,8 +1977,10 @@ impl WanVaeEngine {
         let off_im2col = cur;
         cur += align(IM2COL_TILE_CAP_BYTES);
 
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let s_base = self.ensure_scratch(cur)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream();
 
         let in_code = match in_dtype {
@@ -2428,9 +2422,6 @@ impl WanVaeEngine {
         h_vid: usize,
         w_vid: usize,
     ) -> Result<()> {
-        if self.parked {
-            self.resume_on_gpu(256 << 20)?;
-        }
         let enc = self
             .encoder
             .as_ref()
@@ -2538,8 +2529,10 @@ impl WanVaeEngine {
         let off_im2col = cur;
         cur += align(IM2COL_TILE_CAP_BYTES);
 
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let s_base = self.ensure_scratch(cur)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream();
 
         let in_code = match in_dtype {
@@ -3100,13 +3093,10 @@ impl ParkableStage for WanVaeEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
@@ -3121,22 +3111,11 @@ impl ParkableStage for WanVaeEngine {
             freed += c.mapped_bytes();
         }
         self.enc_cache_cap = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }

@@ -23,7 +23,7 @@ use dinkster_kernels::{
 use dinkster_nn::{
     adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc},
     estimate_packed_linear_bytes, exec_linear,
-    orchestrator::{park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage},
+    orchestrator::{ExactFootprint, ParkableStage},
     pack_linear, pack_linear_to_vmm_at, prewarm_linear, prewarm_linear_exec,
     runtime_ext::{
         AttentionConfig, ContextWindowConfig, ContextWindowScheduler, PreparedMultimodalWindow,
@@ -34,6 +34,7 @@ use dinkster_nn::{
         SequentialWarmupConfig, WindowPlanLayer,
     },
     BlobBuilder, BlobSink, BlockStreamer, GpuLoraMerger, LinearScratch, LinearSpec,
+    ResidentWeights,
     SliceBlobWriter,
 };
 use dinkster_safetensors::{LoraArchive, SafetensorsFile};
@@ -2558,8 +2559,7 @@ pub struct MiniMaxH3Model {
     lora_strength: f32,
     inv_freq: Vec<f32>,
     adaln: AdalnBackend,
-    head_gpu: VmmAllocation,
-    head_mirror: Option<(PinnedHostBuffer, usize)>,
+    head_gpu: ResidentWeights,
     parked: bool,
     v_patch_spec: LinearSpec,
     a_patch_spec: Option<LinearSpec>,
@@ -2689,7 +2689,7 @@ impl MiniMaxH3Model {
         let pdd_steps = (v_out_spec.out_features / VIDEO_PATCH_DIM).max(1);
         let pdd_sigmas = parse_h3_pdd_sigmas(st);
         let head_blob = head_builder.finish_vec();
-        let head_gpu = VmmAllocation::alloc(backend, head_blob.len())?;
+        let head_gpu = ResidentWeights::alloc(backend, head_blob.len())?;
         head_gpu.copy_from_host_async(0, &head_blob, backend.compute_stream())?;
 
         let inv_freq = st.read_f32_vec("rope.inv_freq")?;
@@ -2936,7 +2936,6 @@ impl MiniMaxH3Model {
             inv_freq,
             adaln,
             head_gpu,
-            head_mirror: None,
             parked: false,
             v_patch_spec,
             a_patch_spec,
@@ -3421,6 +3420,8 @@ impl MiniMaxH3Model {
         aud_t: usize,
         dst_h_ptr: *mut c_void,
     ) -> Result<()> {
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let head = self.head_gpu.pin()?;
         let stream = self.backend.compute_stream();
         let scratch = LinearScratch {
             q_act_i8: self.ws.ptr_offset(self.wsl.off_qi8) as *mut i8,
@@ -3457,7 +3458,7 @@ impl MiniMaxH3Model {
                 exec_linear(
                     &self.backend,
                     ap,
-                    self.head_gpu.as_ptr(),
+                    head.as_ptr(),
                     self.ws.ptr_offset(off_patch_in),
                     geo.total_audio_embed_rows,
                     DType::F32,
@@ -3500,7 +3501,7 @@ impl MiniMaxH3Model {
             exec_linear(
                 &self.backend,
                 &self.v_patch_spec,
-                self.head_gpu.as_ptr(),
+                head.as_ptr(),
                 self.ws.ptr_offset(off_patch_in),
                 geo.total_video_embed_rows,
                 DType::F32,
@@ -3871,6 +3872,8 @@ impl MiniMaxH3Model {
         aud_t: usize,
         sigma: f32,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let head = self.head_gpu.pin()?;
         let stream = self.backend.compute_stream();
         let scratch = LinearScratch {
             q_act_i8: self.ws.ptr_offset(self.wsl.off_qi8) as *mut i8,
@@ -3884,7 +3887,7 @@ impl MiniMaxH3Model {
             .upload_slice(self.wsl.off_final_seg, final_seg_ids, stream)?;
 
         let (v_pred_rows, a_pred_rows) = unsafe {
-            let head_base_u8 = self.head_gpu.as_ptr() as *const u8;
+            let head_base_u8 = head.as_ptr() as *const u8;
             let f_shift = self.ws.ptr_offset(self.wsl.off_final_mods) as *const f32;
             let f_scale = f_shift.add(num_t_slots * HIDDEN_SIZE);
             let v_seg_ptr = self.ws.ptr_offset(self.wsl.off_final_seg) as *const i32;
@@ -3908,7 +3911,7 @@ impl MiniMaxH3Model {
             exec_linear(
                 &self.backend,
                 &self.v_out_spec,
-                self.head_gpu.as_ptr(),
+                head.as_ptr(),
                 self.ws.ptr_offset(self.wsl.off_io_f32),
                 geo.target_video_rows,
                 DType::F32,
@@ -3961,7 +3964,7 @@ impl MiniMaxH3Model {
                     exec_linear(
                         &self.backend,
                         ao,
-                        self.head_gpu.as_ptr(),
+                        head.as_ptr(),
                         self.ws.ptr_offset(self.wsl.off_io_f32),
                         geo.target_audio_rows,
                         DType::F32,
@@ -4018,6 +4021,8 @@ impl MiniMaxH3Model {
         in_dtype: DType,
         dst_h_ptr: *mut c_void,
     ) -> Result<()> {
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let head = self.head_gpu.pin()?;
         let stream = self.backend.compute_stream();
         let scratch = LinearScratch {
             q_act_i8: self.ws.ptr_offset(self.wsl.off_qi8) as *mut i8,
@@ -4056,7 +4061,7 @@ impl MiniMaxH3Model {
             exec_linear(
                 &self.backend,
                 ap,
-                self.head_gpu.as_ptr(),
+                head.as_ptr(),
                 self.ws.ptr_offset(off_patch_in),
                 geo.total_audio_embed_rows,
                 DType::F32,
@@ -4105,7 +4110,7 @@ impl MiniMaxH3Model {
         exec_linear(
             &self.backend,
             &self.v_patch_spec,
-            self.head_gpu.as_ptr(),
+            head.as_ptr(),
             self.ws.ptr_offset(off_patch_in),
             geo.total_video_embed_rows,
             DType::F32,
@@ -4152,6 +4157,8 @@ impl MiniMaxH3Model {
         out_ax_dev: *mut c_void,
         out_dtype: DType,
     ) -> Result<()> {
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let head = self.head_gpu.pin()?;
         let stream = self.backend.compute_stream();
         let scratch = LinearScratch {
             q_act_i8: self.ws.ptr_offset(self.wsl.off_qi8) as *mut i8,
@@ -4164,7 +4171,7 @@ impl MiniMaxH3Model {
         self.ws
             .upload_slice(self.wsl.off_final_seg, final_seg_ids, stream)?;
 
-        let head_base_u8 = self.head_gpu.as_ptr() as *const u8;
+        let head_base_u8 = head.as_ptr() as *const u8;
         let f_shift = self.ws.ptr_offset(self.wsl.off_final_mods) as *const f32;
         let f_scale = f_shift.add(num_t_slots * HIDDEN_SIZE);
         let v_seg_ptr = self.ws.ptr_offset(self.wsl.off_final_seg) as *const i32;
@@ -4187,7 +4194,7 @@ impl MiniMaxH3Model {
         exec_linear(
             &self.backend,
             &self.v_out_spec,
-            self.head_gpu.as_ptr(),
+            head.as_ptr(),
             self.ws.ptr_offset(self.wsl.off_io_f32),
             geo.target_video_rows,
             DType::F32,
@@ -4245,7 +4252,7 @@ impl MiniMaxH3Model {
                 exec_linear(
                     &self.backend,
                     ao,
-                    self.head_gpu.as_ptr(),
+                    head.as_ptr(),
                     self.ws.ptr_offset(self.wsl.off_io_f32),
                     geo.target_audio_rows,
                     DType::F32,
@@ -5333,7 +5340,7 @@ impl ParkableStage for MiniMaxH3Model {
             freed += buf.mapped_bytes();
         }
         freed += self.ws.unmap();
-        freed += park_vmm_with_mirror(&self.backend, &mut self.head_gpu, &mut self.head_mirror)?;
+        freed += self.head_gpu.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -5344,7 +5351,7 @@ impl ParkableStage for MiniMaxH3Model {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += resume_vmm_from_mirror(&self.backend, &mut self.head_gpu, &self.head_mirror)?;
+        mapped += self.head_gpu.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)

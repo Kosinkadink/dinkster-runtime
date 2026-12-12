@@ -28,9 +28,8 @@ use dinkster_kernels::{
     dk_nhwc_bf16_to_nchw, dk_rms_norm_bf16, dk_snake_f32, dk_swiglu_bf16,
     dk_upsample2x_nearest_nhwc_bf16,
 };
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::{BlobBuilder, BlobSink};
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::TorchCpuGenerator;
@@ -48,9 +47,9 @@ fn upload_blob_vmm(
     backend: &Arc<CudaBackend>,
     st: &SafetensorsFile,
     builder: BlobBuilder,
-) -> Result<VmmAllocation> {
+) -> Result<ResidentWeights> {
     let blob_vec = builder.finish_vec();
-    let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len().max(256))?;
+    let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len().max(256))?;
     if !blob_vec.is_empty() {
         let chunk_cap = blob_vec.len().min(32 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -915,11 +914,9 @@ pub struct LtxVideoVaeEngine {
     latent_std: [f32; 128],
     decoder: LtxVideoDecoderVariant,
     encoder: Option<LtxConv3dEncoderSpec>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
-    parked: bool,
 }
 
 impl LtxVideoVaeEngine {
@@ -1189,7 +1186,6 @@ impl LtxVideoVaeEngine {
         };
 
         let weights_vmm = upload_blob_vmm(backend, &st, builder)?;
-        let weights_mirror = None;
 
         Ok(Self {
             backend: Arc::clone(backend),
@@ -1198,10 +1194,8 @@ impl LtxVideoVaeEngine {
             decoder,
             encoder,
             weights_vmm,
-            weights_mirror,
             scratch_vmm: None,
             scratch_cap: 0,
-            parked: false,
         })
     }
 
@@ -1218,9 +1212,6 @@ impl LtxVideoVaeEngine {
     }
 
     fn ensure_scratch(&mut self, needed: usize) -> Result<*mut u8> {
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
         let aligned = (needed + 4095) & !4095;
         if self.scratch_cap < aligned || self.scratch_vmm.is_none() {
             self.scratch_vmm = None;
@@ -1500,11 +1491,13 @@ impl LtxVideoVaeEngine {
         );
         let ctx_bytes = align(max_rows * 256 * 2);
         let total_ws = max_x_bytes * 2 + max_big_bytes * 2 + ctx_bytes;
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let ws_base = self.ensure_scratch(total_ws)?;
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
         let _ = stream;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let mut host_staging: Vec<u16> = Vec::new();
 
         unsafe {
@@ -1785,9 +1778,11 @@ impl LtxVideoVaeEngine {
         let max_out_bytes = (b * (8 * t_lat) * (8 * h_lat) * (8 * w_lat) * 512 * 2)
             .max(b * t_lat * h_lat * w_lat * 4096 * 2)
             .max(16 << 20);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let im2col_vmm = VmmAllocation::alloc(&self.backend, IM2COL_TILE_CAP_BYTES)?;
         let out_vmm = VmmAllocation::alloc(&self.backend, max_out_bytes)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
 
         cur = exec_conv3d_ndhwc_tiled_gpu(
             &self.backend,
@@ -1972,9 +1967,6 @@ impl LtxVideoVaeEngine {
         if h_px % 32 != 0 || w_px % 32 != 0 {
             bail!("LTX Video VAE encode requires H ({h_px}) and W ({w_px}) divisible by 32");
         }
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
 
         let mut cur_t = t_px;
         let mut cur_h = h_px / 4;
@@ -1984,9 +1976,11 @@ impl LtxVideoVaeEngine {
         let max_out_bytes = (b * cur_t * cur_h * cur_w * 256 * 2)
             .max(b * cur_t * (cur_h / 2).max(1) * (cur_w / 2).max(1) * 512 * 2)
             .max(16 << 20);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let im2col_vmm = VmmAllocation::alloc(&self.backend, IM2COL_TILE_CAP_BYTES)?;
         let out_vmm = VmmAllocation::alloc(&self.backend, max_out_bytes)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
 
         cur = exec_conv3d_ndhwc_tiled_gpu(
             &self.backend,
@@ -2192,35 +2186,21 @@ impl ParkableStage for LtxVideoVaeEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         if let Some(ws) = self.scratch_vmm.take() {
             freed += ws.mapped_bytes();
             self.scratch_cap = 0;
         }
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.weights_vmm.mapped_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 
@@ -2250,9 +2230,7 @@ pub struct LtxLatentUpscalerEngine {
     mid: LtxMidUpsampler,
     post_blocks: Vec<LtxUpscalerResBlock>,
     final_conv: Conv3dNdhwcSpec,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
 }
 
 impl LtxLatentUpscalerEngine {
@@ -2298,7 +2276,6 @@ impl LtxLatentUpscalerEngine {
         let final_conv = pack_conv3d_ndhwc_bf16(&st, "final_conv", &mut builder)?;
 
         let weights_vmm = upload_blob_vmm(backend, &st, builder)?;
-        let weights_mirror = None;
 
         Ok(Self {
             backend: Arc::clone(backend),
@@ -2309,8 +2286,6 @@ impl LtxLatentUpscalerEngine {
             post_blocks,
             final_conv,
             weights_vmm,
-            weights_mirror,
-            parked: false,
         })
     }
 
@@ -2331,9 +2306,6 @@ impl LtxLatentUpscalerEngine {
     ) -> Result<(Vec<f32>, [usize; 5])> {
         if z_bcthw.len() != b * 128 * f_in * h_in * w_in {
             bail!("LtxLatentUpscalerEngine input len mismatch");
-        }
-        if self.parked {
-            self.resume_on_gpu(0)?;
         }
 
         let mut cur = vec![0u16; b * f_in * h_in * w_in * 128];
@@ -2361,10 +2333,12 @@ impl LtxLatentUpscalerEngine {
             (f_in, h_in * 2, w_in * 2)
         };
         let max_vox = (b * f_out * h_out * w_out).max(b * f_in * h_in * w_in);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let im2col_vmm = VmmAllocation::alloc(&self.backend, IM2COL_TILE_CAP_BYTES)?;
         let out_vmm = VmmAllocation::alloc(&self.backend, (max_vox * 4096 * 2).max(16 << 20))?;
         let gn_vmm = VmmAllocation::alloc(&self.backend, (max_vox * 1024 * 2).max(4 << 20))?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream();
 
         let run_gn = |buf: &[u16],
@@ -2600,30 +2574,15 @@ impl ParkableStage for LtxLatentUpscalerEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
-        let freed = park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
-        Ok(freed)
+        self.weights_vmm.park()
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.weights_vmm.mapped_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 
@@ -2925,9 +2884,7 @@ pub struct LtxAudioVaeEngine {
     backend: Arc<CudaBackend>,
     audio_vae: LtxAudioVae2dSpec,
     vocoder: Option<VocoderBweSpec>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
 }
 
 impl LtxAudioVaeEngine {
@@ -3089,7 +3046,6 @@ impl LtxAudioVaeEngine {
         };
 
         let weights_vmm = upload_blob_vmm(backend, &st, builder)?;
-        let weights_mirror = None;
 
         Ok(Self {
             backend: Arc::clone(backend),
@@ -3105,8 +3061,6 @@ impl LtxAudioVaeEngine {
             },
             vocoder,
             weights_vmm,
-            weights_mirror,
-            parked: false,
         })
     }
 
@@ -3294,9 +3248,6 @@ impl LtxAudioVaeEngine {
                 z_audio.len()
             );
         }
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
 
         // Un-normalize via `AudioPatchifier` `[B, T_lat, (C=8, F=16)]` -> `[B, 8, T_lat, 16]`
         let mut z_nchw = vec![0.0f32; b * 8 * t_lat * 16];
@@ -3321,6 +3272,8 @@ impl LtxAudioVaeEngine {
         let max_t = (t_lat * 4 + 8).max(16);
         let max_f = 64usize;
         let slot_bytes = ((b * max_t * max_f * 512 * 2) + 4095) & !4095;
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let ws = VmmAllocation::alloc(
             &self.backend,
             slot_bytes * 5 + IM2COL_TILE_CAP_BYTES + (b * 8 * max_t * max_f * 4),
@@ -3328,7 +3281,7 @@ impl LtxAudioVaeEngine {
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
         let _ = stream;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
 
         let target_t = (t_lat * 4).saturating_sub(3).max(1);
         let mel_out = unsafe {
@@ -3917,7 +3870,9 @@ impl LtxAudioVaeEngine {
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
         let _ = stream;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
+        let w_base = weights.as_ptr() as *const u8;
 
         unsafe {
             let (x_low, t_low) = Self::exec_bigvgan_net_gpu(
@@ -4098,12 +4053,11 @@ impl LtxAudioVaeEngine {
         if log_mel_b2tf.len() != b * 2 * t_mel * 64 {
             bail!("LtxAudioVaeEngine::encode_mel_host_f32 expected [B, 2, T_mel, 64]");
         }
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
 
         let max_t = t_mel + 8;
         let slot_bytes = ((b * max_t * 64 * 512 * 2) + 4095) & !4095;
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let ws = VmmAllocation::alloc(
             &self.backend,
             slot_bytes * 5 + IM2COL_TILE_CAP_BYTES + (b * 16 * max_t * 64 * 4),
@@ -4111,7 +4065,7 @@ impl LtxAudioVaeEngine {
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
         let _ = stream;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
 
         unsafe {
             let mut cur = ws.ptr_offset(0);
@@ -4268,29 +4222,14 @@ impl ParkableStage for LtxAudioVaeEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
-        let freed = park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
-        Ok(freed)
+        self.weights_vmm.park()
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.weights_vmm.mapped_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }

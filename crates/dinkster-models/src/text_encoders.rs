@@ -21,9 +21,8 @@ use dinkster_kernels::{
     dk_masked_biased_sdpa_bf16, dk_quick_gelu_bf16, dk_rms_modulate_bf16, dk_t5_rel_pos_bias_f32,
     dk_zero_masked_tail_bf16, EpilogueMode, InputAct,
 };
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, par_copy_bytes,
     BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec, SliceBlobWriter,
@@ -470,9 +469,7 @@ struct ClipLayerSpec {
 
 pub struct ClipTextEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
     vocab_size: usize,
     max_positions: usize,
     hidden_size: usize,
@@ -627,7 +624,7 @@ impl ClipTextEngine {
         };
 
         let blob_vec = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len().max(4096))?;
         let chunk_cap = blob_vec.len().min(64 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
         let stream = backend.compute_stream();
@@ -646,8 +643,6 @@ impl ClipTextEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             vocab_size,
             max_positions,
             hidden_size,
@@ -690,9 +685,6 @@ impl ClipTextEngine {
         batch_size: usize,
         seq_len: usize,
     ) -> Result<ClipEncodeOutput> {
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
         if batch_size == 0 || seq_len == 0 {
             bail!("ClipTextEngine::encode_ids: empty batch or seq_len");
         }
@@ -773,6 +765,8 @@ impl ClipTextEngine {
         let off_lin_scratch = align(off_proj_f32 + batch_size * d * 4);
         let total_scratch = align(off_lin_scratch + lin_scratch_bytes);
 
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if self.scratch_cap < total_scratch {
             self.scratch_vmm = None;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, total_scratch)?);
@@ -782,7 +776,7 @@ impl ClipTextEngine {
         let stream = self.backend.compute_stream();
         ws.copy_from_host_async(off_x, x_bf16_host, stream)?;
 
-        let w_base_void = self.weights_vmm.as_ptr();
+        let w_base_void = weights.as_ptr();
         let w_base = w_base_void as *const u8;
         let x_ptr = ws.ptr_offset(off_x);
         let penult_ptr = ws.ptr_offset(off_penult);
@@ -1132,36 +1126,22 @@ impl ParkableStage for ClipTextEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         if let Some(ws) = self.scratch_vmm.take() {
             freed += ws.mapped_bytes();
             self.scratch_cap = 0;
         }
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.weights_vmm.mapped_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 
@@ -1647,8 +1627,7 @@ pub struct T5EncoderEngine {
     st: SafetensorsFile,
     embed_key: String,
     embed_scale: f32,
-    fixed_vmm: VmmAllocation,
-    fixed_mirror: Option<(PinnedHostBuffer, usize)>,
+    fixed_vmm: ResidentWeights,
     streamer: BlockStreamer,
     parked: bool,
     is_umt5: bool,
@@ -1881,7 +1860,7 @@ impl T5EncoderEngine {
         st.write_bf16_into(&final_ln_key, final_ln_dst)?;
 
         let fixed_blob = fixed_builder.finish_vec();
-        let fixed_vmm = VmmAllocation::alloc(backend, fixed_blob.len().max(4096))?;
+        let fixed_vmm = ResidentWeights::alloc(backend, fixed_blob.len().max(4096))?;
         let stream = backend.compute_stream();
         fixed_vmm.copy_from_host_async(0, &fixed_blob, stream)?;
         backend.sync_compute()?;
@@ -1951,7 +1930,6 @@ impl T5EncoderEngine {
             embed_key,
             embed_scale,
             fixed_vmm,
-            fixed_mirror: None,
             streamer,
             parked: false,
             is_umt5,
@@ -2240,6 +2218,8 @@ impl T5EncoderEngine {
         let off_lin_scratch = align(off_out_f32 + rows * d * 4);
         let total_scratch = align(off_lin_scratch + lin_scratch_bytes);
 
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let fixed = self.fixed_vmm.pin()?;
         if self.scratch_cap < total_scratch {
             self.scratch_vmm = None;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, total_scratch)?);
@@ -2257,7 +2237,7 @@ impl T5EncoderEngine {
             std::ptr::null()
         };
 
-        let fixed_base = self.fixed_vmm.as_ptr() as *const u8;
+        let fixed_base = fixed.as_ptr() as *const u8;
         let x_ptr = ws.ptr_offset(off_x);
         let qkv_ptr = ws.ptr_offset(off_qkv);
         let attn_out_ptr = ws.ptr_offset(off_attn_out);
@@ -2503,7 +2483,7 @@ impl ParkableStage for T5EncoderEngine {
             freed += ws.mapped_bytes();
             self.scratch_cap = 0;
         }
-        freed += park_vmm_with_mirror(&self.backend, &mut self.fixed_vmm, &mut self.fixed_mirror)?;
+        freed += self.fixed_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -2514,7 +2494,7 @@ impl ParkableStage for T5EncoderEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += resume_vmm_from_mirror(&self.backend, &mut self.fixed_vmm, &self.fixed_mirror)?;
+        mapped += self.fixed_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)

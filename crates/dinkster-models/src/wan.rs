@@ -26,9 +26,8 @@ use dinkster_kernels::{
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
 use dinkster_nn::control_slots::ControlScheduleDeviceTable;
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::{PinnedWeights, ResidentWeights};
 use dinkster_nn::window_plan::{
     Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
     WindowPlanLayer,
@@ -332,8 +331,7 @@ struct WanBlockHookIds {
 
 pub struct WanEngine {
     backend: Arc<CudaBackend>,
-    stem_head_vmm: VmmAllocation,
-    stem_head_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_head_vmm: ResidentWeights,
     parked: bool,
     in_dim: usize,
     out_dim: usize,
@@ -550,7 +548,7 @@ impl WanEngine {
         let animate_spec = pack_wan_animate(st, pfx, &mut stem_builder)?;
 
         let stem_vec = stem_builder.finish_vec();
-        let stem_head_vmm = VmmAllocation::alloc(backend, stem_vec.len())?;
+        let stem_head_vmm = ResidentWeights::alloc(backend, stem_vec.len())?;
         {
             let chunk_cap = stem_vec.len().min(32 << 20).max(4096);
             let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -867,7 +865,6 @@ impl WanEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_head_vmm,
-            stem_head_mirror: None,
             parked: false,
             in_dim,
             out_dim,
@@ -1003,12 +1000,12 @@ impl WanEngine {
         self.vace_in_dim
     }
 
-    pub(crate) fn stem_time_specs(&self) -> (*const c_void, &LinearSpec, &LinearSpec) {
-        (
-            self.stem_head_vmm.as_ptr(),
+    pub(crate) fn stem_time_specs(&self) -> Result<(PinnedWeights, &LinearSpec, &LinearSpec)> {
+        Ok((
+            self.stem_head_vmm.pin()?,
             &self.time_emb_0,
             &self.time_emb_2,
-        )
+        ))
     }
 
     pub unsafe fn set_vace_schedule_tables(
@@ -1307,6 +1304,8 @@ impl WanEngine {
         hook_mid_ptr: *mut c_void,
         lscratch: &LinearScratch,
     ) -> Result<()> {
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_head_vmm.pin()?;
         let active_cross_hooks = self.has_active_cross_kv_hooks();
         let active_text_emb_hooks = self
             .hook_rt
@@ -1376,7 +1375,7 @@ impl WanEngine {
         }
 
         let c_base = self.ctx_cache_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-        let stem_base = self.stem_head_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
 
         // 1. `ctx_emb = text_embedding.2(gelu_tanh(text_embedding.0(context)))` -> `c_base[0..txt_bytes]`
@@ -2725,6 +2724,8 @@ impl WanEngine {
         y_patch_off: f32,
         x_patch_off: f32,
     ) -> Result<()> {
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_head_vmm.pin()?;
         let (pt, ph, pw) = self.patch_size;
         let f_p = f_orig.div_ceil(pt);
         let h_p = h_orig.div_ceil(ph);
@@ -2906,7 +2907,7 @@ impl WanEngine {
             &lscratch,
         )?;
 
-        let stem_base = self.stem_head_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
 
         // 2. Patchify 3D `x_dev` `[B, C_in, F, H, W]` -> `patch_embedding` -> `x_buf` `[B, S_vid, dim]`
@@ -3880,11 +3881,7 @@ impl ParkableStage for WanEngine {
             freed += v.mapped_bytes();
         }
         self.window_sub_cap = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.stem_head_vmm,
-            &mut self.stem_head_mirror,
-        )?;
+        freed += self.stem_head_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -3895,11 +3892,7 @@ impl ParkableStage for WanEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += resume_vmm_from_mirror(
-            &self.backend,
-            &mut self.stem_head_vmm,
-            &self.stem_head_mirror,
-        )?;
+        mapped += self.stem_head_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)

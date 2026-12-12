@@ -13,10 +13,8 @@ use dinkster_kernels::{
 
 /// 48 MiB L2-resident `im2col` tile cap (stays inside 96 MiB GPU L2 cache and eliminates multi-GiB HBM workspaces).
 pub const IM2COL_TILE_CAP_BYTES: usize = 48 << 20;
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
-use dinkster_nn::{par_copy_bytes, BlobBuilder, BlobSink};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::{par_copy_bytes, BlobBuilder, BlobSink, ResidentWeights};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use rayon::prelude::*;
@@ -731,9 +729,7 @@ pub unsafe fn exec_groupnorm_nhwc_bf16(
 
 pub struct AutoencoderKlEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
     decoder: VaeDecoderSpec,
     encoder: Option<VaeEncoderSpec>,
     patchified_bn: Option<PatchifiedBatchNorm2d>,
@@ -1097,7 +1093,7 @@ impl AutoencoderKlEngine {
         };
 
         let blob_vec = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len())?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len())?;
         let chunk_cap = blob_vec.len().min(32 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
         let stream = backend.compute_stream();
@@ -1119,8 +1115,6 @@ impl AutoencoderKlEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             decoder,
             encoder,
             patchified_bn,
@@ -1162,9 +1156,6 @@ impl AutoencoderKlEngine {
     }
 
     fn ensure_scratch(&mut self, needed: usize) -> Result<*mut u8> {
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
         let aligned = (needed + 4095) & !4095;
         if self.scratch_cap < aligned {
             self.scratch_vmm = None;
@@ -1437,8 +1428,10 @@ impl AutoencoderKlEngine {
         let off_im2col = off_tmp2 + tmp2_act_bytes.max(attn_scores_bytes + vt_bytes);
         let total_scratch = off_im2col + im2col_bytes;
 
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let s_base = self.ensure_scratch(total_scratch)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
 
@@ -1916,8 +1909,10 @@ impl AutoencoderKlEngine {
         let off_im2col = off_tmp2 + act_bytes.max(vt_bytes + attn_scores_bytes);
         let total_scratch = off_im2col + im2col_bytes;
 
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let s_base = self.ensure_scratch(total_scratch)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let backend = Arc::clone(&self.backend);
         let stream = backend.compute_stream();
 
@@ -2137,35 +2132,21 @@ impl ParkableStage for AutoencoderKlEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         if let Some(ws) = self.scratch_vmm.take() {
             freed += ws.mapped_bytes();
             self.scratch_cap = 0;
         }
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.weights_vmm.mapped_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 

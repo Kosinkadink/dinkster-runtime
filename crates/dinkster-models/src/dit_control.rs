@@ -19,7 +19,7 @@ use crate::qwen_image::{QwenBlockWiseControlHook, QwenImageBlockSpec, QwenImageE
 use crate::unet::UnetModulatedResidualOp;
 use crate::wan::WanEngine;
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_cast_f32_to_bf16, dk_copy_2d_strided_bf16,
     dk_flux_mlp_act_strided_bf16, dk_gated_residual_adaln_bf16, dk_gelu_exact_bf16,
@@ -28,9 +28,8 @@ use dinkster_kernels::{
     EpilogueMode, InputAct,
 };
 use dinkster_nn::control_slots::{wan_process_latent_in_inplace, ControlScheduleDeviceTable};
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::runtime_ext::{AttentionConfig, DenseAttentionKind, SequenceLayout};
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobBuilder,
@@ -84,9 +83,7 @@ struct DiffSynthBlockWiseSpec {
 
 pub struct QwenImageDiffSynthBlockWiseEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
     dim: usize,
     lowrank_dim: usize,
     in_features: usize,
@@ -174,15 +171,13 @@ impl QwenImageDiffSynthBlockWiseEngine {
         }
 
         let blob = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
         weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
         backend.sync_compute()?;
 
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             dim,
             lowrank_dim,
             in_features,
@@ -244,9 +239,8 @@ impl QwenImageDiffSynthBlockWiseEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<()> {
-        if self.parked {
-            bail!("QwenImageDiffSynthBlockWiseEngine is parked");
-        }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let hw = h_lat * w_lat;
         if latent_nchw_f32.len() < b * c_in * hw || c_in < 16 {
             bail!(
@@ -350,7 +344,7 @@ impl QwenImageDiffSynthBlockWiseEngine {
             exec_linear(
                 &self.backend,
                 &self.img_in,
-                self.weights_vmm.as_ptr(),
+                weights.as_ptr(),
                 s_base.add(off_patch_bf16) as *const c_void,
                 b * s_img,
                 DType::BF16,
@@ -435,11 +429,13 @@ impl QwenBlockWiseControlHook for QwenImageDiffSynthBlockWiseEngine {
         cur += align(rows * max_blk_k * 4);
         let off_act = cur;
         cur += align(2 * rows * max_blk_k * 2);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let s_base = self.ensure_scratch(cur)?;
         let stream = backend.compute_stream();
 
         let blk = &self.blocks[block_idx];
-        let w_base = self.weights_vmm.as_ptr();
+        let w_base = weights.as_ptr();
         let w_u8 = w_base as *const u8;
         let y_ptr = self.y_vmm.as_ref().unwrap().as_ptr() as *const c_void;
         let x_norm_ptr = s_base.add(off_x_norm) as *mut c_void;
@@ -554,13 +550,10 @@ impl ParkableStage for QwenImageDiffSynthBlockWiseEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
@@ -571,23 +564,12 @@ impl ParkableStage for QwenImageDiffSynthBlockWiseEngine {
             freed += v.mapped_bytes();
         }
         self.y_cap = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 
@@ -720,8 +702,7 @@ fn estimate_qwen_fun_block_cap(st: &SafetensorsFile, pfx: &str, idx: usize) -> R
 
 pub struct QwenImageFunControlEngine {
     backend: Arc<CudaBackend>,
-    stem_vmm: VmmAllocation,
-    stem_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_vmm: ResidentWeights,
     streamer: BlockStreamer,
     parked: bool,
     dim: usize,
@@ -785,7 +766,7 @@ impl QwenImageFunControlEngine {
         let num_heads = dim / head_dim;
 
         let stem_vec = stem_builder.finish_vec();
-        let stem_vmm = VmmAllocation::alloc(backend, stem_vec.len().max(4096))?;
+        let stem_vmm = ResidentWeights::alloc(backend, stem_vec.len().max(4096))?;
         stem_vmm.copy_from_host_async(0, &stem_vec, backend.compute_stream())?;
         backend.sync_compute()?;
 
@@ -824,7 +805,6 @@ impl QwenImageFunControlEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_vmm,
-            stem_mirror: None,
             streamer,
             parked: false,
             dim,
@@ -954,6 +934,11 @@ impl QwenImageFunControlEngine {
         if self.parked {
             bail!("QwenImageFunControlEngine is parked");
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_vmm.pin()?;
+        let (base_stem, base_img_in, base_txt_norm_off, base_txt_in, base_time_1, base_time_2) =
+            base_model.stem_specs()?;
+        let base_stem_ptr = base_stem.as_ptr();
         let h_len = (h_lat + 1) / 2;
         let w_len = (w_lat + 1) / 2;
         let s_img = h_len * w_len;
@@ -964,8 +949,6 @@ impl QwenImageFunControlEngine {
         let single_res_bytes = b * s_img * d * 2;
         let r_base = self.ensure_residuals(self.num_blocks * single_res_bytes)?;
 
-        let (base_stem_ptr, base_img_in, base_txt_norm_off, base_txt_in, base_time_1, base_time_2) =
-            base_model.stem_specs();
         let joint_dim = base_txt_in.in_features;
         let max_rows = b * s_tot.max(s_img).max(s_txt);
         let max_k = d.max(joint_dim).max(self.mlp_hidden_dim);
@@ -1143,7 +1126,7 @@ impl QwenImageFunControlEngine {
         exec_linear(
             &self.backend,
             &self.control_img_in,
-            self.stem_vmm.as_ptr(),
+            stem.as_ptr(),
             s_base.add(off_hint_patch) as *const c_void,
             b * s_img,
             DType::BF16,
@@ -1935,7 +1918,7 @@ impl ParkableStage for QwenImageFunControlEngine {
         }
         self.pe_cap_bytes = 0;
         self.pe_key = (0, 0, 0);
-        freed += park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+        freed += self.stem_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -1946,7 +1929,7 @@ impl ParkableStage for QwenImageFunControlEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.stem_vmm, &self.stem_mirror)?;
+            self.stem_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
@@ -2090,9 +2073,7 @@ fn pack_zimage_fun_block(
 
 pub struct NextDiTFunControlEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
     dim: usize,
     n_heads: usize,
     n_kv_heads: usize,
@@ -2220,15 +2201,13 @@ impl NextDiTFunControlEngine {
             .unwrap_or(256);
 
         let blob = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
         weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
         backend.sync_compute()?;
 
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             dim,
             n_heads,
             n_kv_heads,
@@ -2302,9 +2281,8 @@ impl NextDiTFunControlEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<()> {
-        if self.parked {
-            bail!("NextDiTFunControlEngine is parked");
-        }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let hw = h_lat * w_lat;
         let full_c = self.hint_channels;
         let mut cond = vec![0.0f32; b * full_c * hw];
@@ -2448,7 +2426,7 @@ impl NextDiTFunControlEngine {
             exec_linear(
                 &self.backend,
                 &self.x_embedder,
-                self.weights_vmm.as_ptr(),
+                weights.as_ptr(),
                 s_base.add(off_patch) as *const c_void,
                 b * s_img,
                 DType::BF16,
@@ -2566,6 +2544,8 @@ impl NextDiTFunControlEngine {
         b_lanes: usize,
         s_img_raw: usize,
     ) -> Result<()> {
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let (
             off_c,
             _,
@@ -2621,7 +2601,7 @@ impl NextDiTFunControlEngine {
                     &dummy_hooks,
                     None,
                     std::ptr::null_mut(),
-                    self.weights_vmm.as_ptr(),
+                    weights.as_ptr(),
                     s_base.add(off_c) as *mut c_void,
                     s_img_raw,
                     b_lanes,
@@ -2668,6 +2648,7 @@ impl NextDiTFunControlEngine {
         b_lanes: usize,
         s_img_raw: usize,
     ) -> Result<()> {
+        let weights = self.weights_vmm.pin()?;
         let (
             off_c,
             off_x_pre,
@@ -2692,7 +2673,7 @@ impl NextDiTFunControlEngine {
         } else {
             &self.control_layers[idx]
         };
-        let w_base = self.weights_vmm.as_ptr();
+        let w_base = weights.as_ptr();
         let c_ptr = s_base.add(off_c) as *mut c_void;
         let x_pre_ptr = s_base.add(off_x_pre) as *mut c_void;
         let skip_ptr = s_base.add(off_skip) as *mut c_void;
@@ -3137,13 +3118,10 @@ impl ParkableStage for NextDiTFunControlEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         if let Some(v) = self.state_vmm.take() {
@@ -3154,23 +3132,12 @@ impl ParkableStage for NextDiTFunControlEngine {
             freed += v.mapped_bytes();
         }
         self.cond_embed_cap = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 
@@ -3235,8 +3202,7 @@ fn pack_h3_fun_block(
 
 pub struct MiniMaxH3FunControlEngine {
     backend: Arc<CudaBackend>,
-    stem_vmm: VmmAllocation,
-    stem_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_vmm: ResidentWeights,
     streamer: BlockStreamer,
     parked: bool,
     control_proj_in: LinearSpec, // F32 `[5376, 196]`
@@ -3328,7 +3294,7 @@ impl MiniMaxH3FunControlEngine {
         let control_proj_in =
             pack_linear(st, "control_proj_in", DType::F32, None, &mut stem_builder)?;
         let stem_blob = stem_builder.finish_vec();
-        let stem_vmm = VmmAllocation::alloc(backend, stem_blob.len().max(4096))?;
+        let stem_vmm = ResidentWeights::alloc(backend, stem_blob.len().max(4096))?;
         stem_vmm.copy_from_host_async(0, &stem_blob, backend.compute_stream())?;
 
         let mut block_caps = Vec::with_capacity(num_blocks);
@@ -3381,7 +3347,6 @@ impl MiniMaxH3FunControlEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_vmm,
-            stem_mirror: None,
             streamer,
             parked: false,
             control_proj_in,
@@ -3613,6 +3578,8 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         if self.parked || self.prepared_target_rows_f32.is_empty() {
             return Ok(());
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_vmm.pin()?;
         let (curve_tbl, grid_n, t_dim) = adaln_curve.context(
             "MiniMaxH3FunControlEngine requires a curve-pruned MiniMax H3 base checkpoint (`adaln_t_table`)",
         )?;
@@ -3670,7 +3637,7 @@ impl MiniMaxH3ControlHook for MiniMaxH3FunControlEngine {
         exec_linear(
             backend,
             &self.control_proj_in,
-            self.stem_vmm.as_ptr(),
+            stem.as_ptr(),
             self.ws.ptr_offset(off_patch_in),
             total_img_rows,
             DType::F32,
@@ -3928,7 +3895,7 @@ impl ParkableStage for MiniMaxH3FunControlEngine {
         }
         self.c_stream_cap = 0;
         freed += self.ws.unmap();
-        freed += park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+        freed += self.stem_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -3939,7 +3906,7 @@ impl ParkableStage for MiniMaxH3FunControlEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.stem_vmm, &self.stem_mirror)?;
+            self.stem_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
@@ -3968,9 +3935,7 @@ struct Uni3CBlockSpec {
 
 pub struct WanUni3CControlEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
     in_channels: usize, // typically 36 (`20` x-prefix + `16` render_latent)
     conv_out_dim: usize,
     dim: usize,
@@ -4173,15 +4138,13 @@ impl WanUni3CControlEngine {
         }
 
         let blob = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
         weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
         backend.sync_compute()?;
 
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             in_channels,
             conv_out_dim,
             dim,
@@ -4291,9 +4254,10 @@ impl WanUni3CControlEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<()> {
-        if self.parked {
-            bail!("WanUni3CControlEngine is parked");
-        }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
+        let (wan_stem, wan_time_0, wan_time_2) = base_wan.stem_time_specs()?;
+        let wan_stem_ptr = wan_stem.as_ptr();
         let h_tok = h_lat / 2;
         let w_tok = w_lat / 2;
         let s_tok = f_lat * h_tok * w_tok;
@@ -4302,7 +4266,6 @@ impl WanUni3CControlEngine {
         let single_res_bytes = rows * self.out_proj_dim * 2;
         let r_base = self.ensure_residuals(self.num_layers * single_res_bytes)?;
 
-        let (wan_stem_ptr, wan_time_0, wan_time_2) = base_wan.stem_time_specs();
         let time_dim = wan_time_2.out_features;
         let max_k = self
             .conv_out_dim
@@ -4376,7 +4339,7 @@ impl WanUni3CControlEngine {
             in_code,
             stream,
         );
-        let w_base = self.weights_vmm.as_ptr();
+        let w_base = weights.as_ptr();
         let w_u8 = w_base as *const u8;
         let pe_dst = if self.proj_in.is_some() {
             s_base.add(off_conv_out) as *mut c_void
@@ -4820,13 +4783,10 @@ impl ParkableStage for WanUni3CControlEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
@@ -4842,22 +4802,11 @@ impl ParkableStage for WanUni3CControlEngine {
         }
         self.pe_cap_bytes = 0;
         self.pe_key = (0, 0, 0);
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }

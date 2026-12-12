@@ -38,7 +38,8 @@ use dinkster_kernels::{
     dk_add_inplace_bf16, dk_copy_2d_strided_bf16, dk_gelu_exact_bf16, dk_layer_norm_bf16,
     dk_swiglu_bf16, flash_attn_bf16_checked, EpilogueMode, InputAct,
 };
-use dinkster_nn::orchestrator::{park_vmm_with_mirror, resume_vmm_from_mirror, ParkableStage};
+use dinkster_nn::orchestrator::ParkableStage;
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::{
     exec_linear, pack_combined_linears, pack_linear, par_copy_bytes, BlobBuilder, LinearScratch,
     LinearSpec,
@@ -160,9 +161,9 @@ pub struct VisionPreprocessOutput {
 // Shared Image & GPU ViT Primitives
 // ============================================================================
 
-fn upload_blob(backend: &Arc<CudaBackend>, host: &[u8]) -> Result<VmmAllocation> {
+fn upload_blob(backend: &Arc<CudaBackend>, host: &[u8]) -> Result<ResidentWeights> {
     let alloc_len = host.len().max(4096);
-    let vmm = VmmAllocation::alloc(backend, alloc_len)?;
+    let vmm = ResidentWeights::alloc(backend, alloc_len)?;
     if !host.is_empty() {
         let chunk_cap = host.len().min(32 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -1719,8 +1720,7 @@ pub struct VisionPreprocessorEngine {
     backend: Arc<CudaBackend>,
     pub kind: VisionPreprocessorKind,
     inner: VisionImpl,
-    weights_vmm: Option<VmmAllocation>,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: Option<ResidentWeights>,
     parked: bool,
 }
 
@@ -2010,7 +2010,6 @@ impl VisionPreprocessorEngine {
             kind,
             inner,
             weights_vmm,
-            weights_mirror: None,
             parked: false,
         })
     }
@@ -2040,8 +2039,8 @@ impl VisionPreprocessorEngine {
             self.resume_on_gpu(0)?;
         }
         let (img_nchw, b, orig_h, orig_w) = normalize_input_to_nchw3(image, shape)?;
-        let w_base = self
-            .weights_vmm
+        let weights = self.weights_vmm.as_ref().map(|v| v.pin()).transpose()?;
+        let w_base = weights
             .as_ref()
             .map(|v| v.as_ptr() as *const u8)
             .unwrap_or(std::ptr::null());
@@ -2929,8 +2928,8 @@ impl ParkableStage for VisionPreprocessorEngine {
             return Ok(0);
         }
         let mut freed = 0usize;
-        if let Some(ref mut vmm) = self.weights_vmm {
-            freed += park_vmm_with_mirror(&self.backend, vmm, &mut self.weights_mirror)?;
+        if let Some(ref vmm) = self.weights_vmm {
+            freed += vmm.park()?;
         }
         if let VisionImpl::SdPose {
             ref mut vae,
@@ -2950,8 +2949,8 @@ impl ParkableStage for VisionPreprocessorEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        if let Some(ref mut vmm) = self.weights_vmm {
-            mapped += resume_vmm_from_mirror(&self.backend, vmm, &self.weights_mirror)?;
+        if let Some(ref vmm) = self.weights_vmm {
+            mapped += vmm.resume()?;
         }
         if let VisionImpl::SdPose {
             ref mut vae,

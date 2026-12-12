@@ -16,10 +16,11 @@ use dinkster_kernels::{
 use dinkster_nn::{
     adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc},
     estimate_packed_linear_bytes, exec_linear,
-    orchestrator::{park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage},
+    orchestrator::{ExactFootprint, ParkableStage},
     pack_combined_linears, pack_linear, prewarm_linear, prewarm_linear_exec,
     runtime_ext::{AttentionConfig, ContextWindowConfig, StepCacheConfig, StepCacheStats},
-    BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec, SliceBlobWriter,
+    BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec, ResidentWeights,
+    SliceBlobWriter,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::{
@@ -1355,8 +1356,7 @@ pub struct Ltx2AvModel {
     backend: Arc<CudaBackend>,
     ckpt_path: PathBuf,
     ada_bank: Ltx2AdaBank,
-    head_gpu: VmmAllocation,
-    head_mirror: Option<(PinnedHostBuffer, usize)>,
+    head_gpu: ResidentWeights,
     parked: bool,
     v_patch_proj: LinearSpec,
     a_patch_proj: LinearSpec,
@@ -1460,7 +1460,7 @@ impl Ltx2AvModel {
             None
         };
         let head_vec = hb.finish_vec();
-        let head_gpu = VmmAllocation::alloc(backend, head_vec.len())?;
+        let head_gpu = ResidentWeights::alloc(backend, head_vec.len())?;
         head_gpu.copy_from_host_async(0, &head_vec, backend.compute_stream())?;
 
         let wsl = Ltx2Workspace::plan(
@@ -1656,7 +1656,6 @@ impl Ltx2AvModel {
             ckpt_path: path_buf,
             ada_bank,
             head_gpu,
-            head_mirror: None,
             parked: false,
             v_patch_proj,
             a_patch_proj,
@@ -2630,6 +2629,8 @@ impl Ltx2AvModel {
         has_global_frame0: bool,
         attn_cfg: &AttentionConfig,
     ) -> Result<()> {
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let head = self.head_gpu.pin()?;
         let stream = self.backend.compute_stream();
         let wsl: &Ltx2Workspace = match phase {
             CorePhase::Enter(lane) | CorePhase::Exit(lane) => &lane_wsls[lane],
@@ -2648,7 +2649,7 @@ impl Ltx2AvModel {
                 exec_linear(
                     &self.backend,
                     &self.v_patch_proj,
-                    self.head_gpu.as_ptr(),
+                    head.as_ptr(),
                     self.ws.ptr_offset(wsl.off_act),
                     v_tok,
                     DType::BF16,
@@ -2665,7 +2666,7 @@ impl Ltx2AvModel {
                 if has_global_frame0 {
                     if let Some(kf_off) = self.kf_abs_pos_off {
                         let kf_ptr =
-                            (self.head_gpu.as_ptr() as *const u8).add(kf_off) as *const c_void;
+                            (head.as_ptr() as *const u8).add(kf_off) as *const c_void;
                         let frame0_toks = vid_h * vid_w;
                         for r in 0..frame0_toks {
                             dk_add_inplace_bf16(
@@ -2682,7 +2683,7 @@ impl Ltx2AvModel {
                     exec_linear(
                         &self.backend,
                         &self.a_patch_proj,
-                        self.head_gpu.as_ptr(),
+                        head.as_ptr(),
                         self.ws.ptr_offset(wsl.off_norm_a),
                         a_tok,
                         DType::BF16,
@@ -3294,7 +3295,7 @@ impl Ltx2AvModel {
             exec_linear(
                 &self.backend,
                 &self.v_proj_out,
-                self.head_gpu.as_ptr(),
+                head.as_ptr(),
                 self.ws.ptr_offset(wsl.off_norm_v),
                 v_tok,
                 DType::BF16,
@@ -3334,7 +3335,7 @@ impl Ltx2AvModel {
                 exec_linear(
                     &self.backend,
                     &self.a_proj_out,
-                    self.head_gpu.as_ptr(),
+                    head.as_ptr(),
                     self.ws.ptr_offset(wsl.off_ax_norm3),
                     a_tok,
                     DType::BF16,
@@ -3863,7 +3864,7 @@ impl ParkableStage for Ltx2AvModel {
         self.cached_rope_key = None;
         self.cached_ctx_key = None;
         freed += self.ws.unmap();
-        freed += park_vmm_with_mirror(&self.backend, &mut self.head_gpu, &mut self.head_mirror)?;
+        freed += self.head_gpu.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -3874,7 +3875,7 @@ impl ParkableStage for Ltx2AvModel {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += resume_vmm_from_mirror(&self.backend, &mut self.head_gpu, &self.head_mirror)?;
+        mapped += self.head_gpu.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)

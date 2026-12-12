@@ -20,9 +20,8 @@ use dinkster_kernels::{
     EpilogueMode, InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::window_plan::{
     Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
     WindowPlanLayer,
@@ -465,8 +464,7 @@ pub struct KontextRefDeviceSlot {
 
 pub struct FluxEngine {
     backend: Arc<CudaBackend>,
-    stem_head_vmm: VmmAllocation,
-    stem_head_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_head_vmm: ResidentWeights,
     parked: bool,
     in_channels: usize,
     out_channels: usize,
@@ -787,7 +785,7 @@ impl FluxEngine {
         let out_channels = final_linear.out_features / (patch_size * patch_size);
 
         let stem_vec = stem_builder.finish_vec();
-        let stem_head_vmm = VmmAllocation::alloc(backend, stem_vec.len())?;
+        let stem_head_vmm = ResidentWeights::alloc(backend, stem_vec.len())?;
         {
             let chunk_cap = stem_vec.len().min(32 << 20).max(4096);
             let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -1333,7 +1331,6 @@ impl FluxEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_head_vmm,
-            stem_head_mirror: None,
             parked: false,
             in_channels,
             out_channels,
@@ -2203,6 +2200,8 @@ impl FluxEngine {
         y_patch_off: f32,
         x_patch_off: f32,
     ) -> Result<()> {
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_head_vmm.pin()?;
         let p = self.patch_size;
         let h_len = (h_orig + (p / 2)) / p;
         let w_len = (w_orig + (p / 2)) / p;
@@ -2348,7 +2347,7 @@ impl FluxEngine {
             .unwrap_or(4096);
 
         let s_base = self.ensure_scratch(cur)?;
-        let stem_base = self.stem_head_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
         let hook_mid_ptr = s_base.add(off_hook_mid) as *mut c_void;
 
@@ -4219,6 +4218,8 @@ impl FluxEngine {
         if self.parked {
             self.resume_on_gpu(512 << 20)?;
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_head_vmm.pin()?;
         if self.num_heads % world_size != 0 {
             bail!(
                 "Flux Ulysses SP={world_size} requires num_heads ({}) divisible by {world_size}",
@@ -4381,7 +4382,7 @@ impl FluxEngine {
             .unwrap_or(4096);
 
         let s_base = self.ensure_scratch(cur)?;
-        let stem_base = self.stem_head_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
         let hook_mid_ptr = s_base.add(off_hook_mid) as *mut c_void;
         let lscratch = LinearScratch {
@@ -5672,11 +5673,7 @@ impl ParkableStage for FluxEngine {
             freed += v.mapped_bytes();
         }
         self.window_sub_cap = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.stem_head_vmm,
-            &mut self.stem_head_mirror,
-        )?;
+        freed += self.stem_head_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -5687,11 +5684,7 @@ impl ParkableStage for FluxEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += resume_vmm_from_mirror(
-            &self.backend,
-            &mut self.stem_head_vmm,
-            &self.stem_head_mirror,
-        )?;
+        mapped += self.stem_head_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)

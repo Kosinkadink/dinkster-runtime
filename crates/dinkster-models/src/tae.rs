@@ -17,10 +17,8 @@ use dinkster_kernels::{
     dk_nhwc_bf16_to_nchw, dk_relu_bf16, dk_scale_bf16, dk_scaled_add_bf16, dk_silu_bf16,
     dk_upsample2x_nearest_nhwc_bf16,
 };
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
-use dinkster_nn::{BlobBuilder, BlobSink};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::{BlobBuilder, BlobSink, ResidentWeights};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use std::ffi::c_void;
@@ -31,9 +29,9 @@ fn upload_blob_vmm(
     backend: &Arc<CudaBackend>,
     st: &SafetensorsFile,
     builder: BlobBuilder,
-) -> Result<VmmAllocation> {
+) -> Result<ResidentWeights> {
     let blob_vec = builder.finish_vec();
-    let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len().max(256))?;
+    let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len().max(256))?;
     if !blob_vec.is_empty() {
         let chunk_cap = blob_vec.len().min(32 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -372,11 +370,9 @@ pub struct TinyAutoEncoderEngine {
     dec_2d: Option<Tae2dDecoderSpec>,
     enc_2d: Option<Tae2dEncoderSpec>,
     dec_3d: Option<TaehvDecoderSpec>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
+    weights_vmm: ResidentWeights,
     scratch_vmm: Option<VmmAllocation>,
     scratch_cap: usize,
-    parked: bool,
 }
 
 impl TinyAutoEncoderEngine {
@@ -855,7 +851,6 @@ impl TinyAutoEncoderEngine {
         dec_3d: Option<TaehvDecoderSpec>,
     ) -> Result<Self> {
         let weights_vmm = upload_blob_vmm(backend, st, builder)?;
-        let weights_mirror = None;
         Ok(Self {
             backend: Arc::clone(backend),
             variant,
@@ -870,10 +865,8 @@ impl TinyAutoEncoderEngine {
             enc_2d,
             dec_3d,
             weights_vmm,
-            weights_mirror,
             scratch_vmm: None,
             scratch_cap: 0,
-            parked: false,
         })
     }
 
@@ -911,9 +904,6 @@ impl TinyAutoEncoderEngine {
         latent: &[f32],
         shape: &[usize],
     ) -> Result<(Vec<f32>, Vec<usize>)> {
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
         match self.variant {
             TaeVariantKind::FalFlux2Tiny | TaeVariantKind::ComfyTaesd2d => {
                 let (b, c, h, w) = match shape {
@@ -1174,8 +1164,10 @@ impl TinyAutoEncoderEngine {
         let in_f32_bytes = align(z_pre.len() * 4);
         let out_f32_bytes = align(b * dec.out_channels * out_h * out_w * 4);
         let total_ws = slot_bytes * 4 + im2col_bytes + in_f32_bytes.max(out_f32_bytes);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let ws_base = self.ensure_scratch(total_ws)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let mut host_staging: Vec<u16> = Vec::new();
 
         unsafe {
@@ -1523,8 +1515,10 @@ impl TinyAutoEncoderEngine {
         let im2col_bytes = ((IM2COL_TILE_CAP_BYTES + 255) & !255).max(8 << 20);
         let io_f32_bytes = ((expected.max(b * self.z_channels * h_img * w_img) * 4) + 255) & !255;
         let total_ws = slot_bytes * 4 + im2col_bytes + io_f32_bytes;
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let ws_base = self.ensure_scratch(total_ws)? as *mut u8;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
 
         let mut cur_h = h_img;
         let mut cur_w = w_img;
@@ -1946,8 +1940,10 @@ impl TinyAutoEncoderEngine {
         let align = |x: usize| (x + 4095) & !4095;
         let slot_bytes = align(max_elems * 2);
         let im2col_bytes = align(IM2COL_TILE_CAP_BYTES);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let ws_base = self.ensure_scratch(slot_bytes * 5 + im2col_bytes)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let mut host_staging: Vec<u16> = Vec::new();
 
         let (mut cur_t, mut cur_h, mut cur_w) = (t_lat, h_lat, w_lat);
@@ -2211,34 +2207,20 @@ impl ParkableStage for TinyAutoEncoderEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         if let Some(ws) = self.scratch_vmm.take() {
             freed += ws.mapped_bytes();
             self.scratch_cap = 0;
         }
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.weights_vmm.mapped_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }

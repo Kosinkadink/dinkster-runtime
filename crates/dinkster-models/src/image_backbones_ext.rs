@@ -31,7 +31,8 @@ use dinkster_kernels::{
     dk_unpatchify_3d_from_bf16, flash_attn_bf16_checked, EpilogueMode, InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
-use dinkster_nn::orchestrator::{park_vmm_with_mirror, resume_vmm_from_mirror, ParkableStage};
+use dinkster_nn::orchestrator::ParkableStage;
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware;
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, par_copy_bytes,
@@ -44,8 +45,8 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
 
-fn upload_vmm_blob(backend: &Arc<CudaBackend>, bytes: &[u8]) -> Result<VmmAllocation> {
-    let vmm = VmmAllocation::alloc(backend, bytes.len().max(4096))?;
+fn upload_vmm_blob(backend: &Arc<CudaBackend>, bytes: &[u8]) -> Result<ResidentWeights> {
+    let vmm = ResidentWeights::alloc(backend, bytes.len().max(4096))?;
     if !bytes.is_empty() {
         let chunk_cap = bytes.len().min(32 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -241,9 +242,7 @@ struct GligenFuserModuleSpec {
 
 pub struct GligenFuserEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
     pos_net: GligenPositionNetHost,
     fusers: Vec<GligenFuserModuleSpec>,
     key_to_fuser: HashMap<String, usize>,
@@ -350,8 +349,6 @@ impl GligenFuserEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             pos_net,
             fusers,
             key_to_fuser,
@@ -446,33 +443,19 @@ impl ParkableStage for GligenFuserEngine {
         "gligen_fuser"
     }
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
             freed += v.mapped_bytes();
         }
         self.scratch_cap = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 
@@ -534,8 +517,10 @@ impl UnetAttentionHook for GligenFuserEngine {
         let off_ff_1x = cur;
         cur += align(n_eff * n_vis * fuser.ff_inter * 2);
 
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let s_base = self.ensure_scratch(cur)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = backend.compute_stream();
         let objs_src = self.objs_vmm.as_ref().unwrap().as_ptr() as *const u8;
 
@@ -1133,8 +1118,7 @@ pub struct AuraFlowEngine {
     has_quant: bool,
     max_inter_dim: usize,
 
-    stem_vmm: VmmAllocation,
-    stem_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_vmm: ResidentWeights,
     parked: bool,
     t_fc0: LinearSpec,
     t_fc2: LinearSpec,
@@ -1581,7 +1565,6 @@ impl AuraFlowEngine {
             has_quant,
             max_inter_dim,
             stem_vmm,
-            stem_mirror: None,
             parked: false,
             t_fc0,
             t_fc2,
@@ -1776,6 +1759,8 @@ impl AuraFlowEngine {
         if self.parked {
             self.resume_on_gpu(512 << 20)?;
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_vmm.pin()?;
         let p = self.patch_size;
         let h_p = h_orig / p;
         let w_p = w_orig / p;
@@ -1860,7 +1845,7 @@ impl AuraFlowEngine {
             .unwrap_or(4096);
 
         let s_base = self.ensure_scratch(cur)?;
-        let stem_base = self.stem_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
         let hook_mid = s_base.add(off_hook_mid) as *mut c_void;
         let lscratch = LinearScratch {
@@ -3105,7 +3090,7 @@ impl ParkableStage for AuraFlowEngine {
             freed += v.mapped_bytes();
         }
         self.scratch_cap = 0;
-        freed += park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+        freed += self.stem_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -3115,7 +3100,7 @@ impl ParkableStage for AuraFlowEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.stem_vmm, &self.stem_mirror)?;
+            self.stem_vmm.resume()?;
         mapped += self
             .streamer
             .resume_from_pinned_host(headroom_bytes.max(512 << 20))?;
@@ -3501,8 +3486,7 @@ pub struct SanaImageEngine {
     has_quant: bool,
     max_mb_hidden: usize,
 
-    stem_vmm: VmmAllocation,
-    stem_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_vmm: ResidentWeights,
     parked: bool,
     patch_embed: LinearSpec,
     t_fc1: LinearSpec,
@@ -3784,7 +3768,6 @@ impl SanaImageEngine {
             has_quant,
             max_mb_hidden,
             stem_vmm,
-            stem_mirror: None,
             parked: false,
             patch_embed,
             t_fc1,
@@ -3860,6 +3843,8 @@ impl SanaImageEngine {
         if self.parked {
             self.resume_on_gpu(512 << 20)?;
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_vmm.pin()?;
         let p = self.patch_size;
         let h_p = h_orig / p;
         let w_p = w_orig / p;
@@ -3939,7 +3924,7 @@ impl SanaImageEngine {
         cur += align(max_rows * max_k.max(2 * d) * 2 + 65536);
 
         let s_base = self.ensure_scratch(cur)?;
-        let stem_base = self.stem_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
         let lscratch = LinearScratch {
             q_act_i8: s_base.add(off_q_i8) as *mut i8,
@@ -4500,7 +4485,7 @@ impl ParkableStage for SanaImageEngine {
             freed += v.mapped_bytes();
         }
         self.scratch_cap = 0;
-        freed += park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+        freed += self.stem_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -4510,7 +4495,7 @@ impl ParkableStage for SanaImageEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.stem_vmm, &self.stem_mirror)?;
+            self.stem_vmm.resume()?;
         mapped += self
             .streamer
             .resume_from_pinned_host(headroom_bytes.max(512 << 20))?;
@@ -4577,9 +4562,7 @@ pub struct StableCascadeEngine {
     c_cond: usize,
     c_clip_seq: usize,
     c_hidden: Vec<usize>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
 
     embed_conv: Conv2dNhwcSpec,
     clf_conv: Conv2dNhwcSpec,
@@ -4865,8 +4848,6 @@ impl StableCascadeEngine {
             c_clip_seq,
             c_hidden,
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             embed_conv,
             clf_conv,
             clip_txt_mapper,
@@ -4977,9 +4958,8 @@ impl StableCascadeEngine {
         s_txt: usize,
         clip_pooled_f32: Option<&[f32]>,
     ) -> Result<Vec<f32>> {
-        if self.parked {
-            self.resume_on_gpu(512 << 20)?;
-        }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let p = self.patch_size;
         let mut h = h_orig / p;
         let mut w = w_orig / p;
@@ -5023,7 +5003,7 @@ impl StableCascadeEngine {
         }
 
         let s_base = self.ensure_scratch(cur)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let be = Arc::clone(&self.backend);
         let stream = be.compute_stream();
 
@@ -5899,32 +5879,18 @@ impl ParkableStage for StableCascadeEngine {
         }
     }
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
             freed += v.mapped_bytes();
         }
         self.scratch_cap = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }

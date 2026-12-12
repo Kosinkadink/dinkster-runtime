@@ -19,7 +19,7 @@
 
 use crate::unet::{ConvUNetEngine, UnetAttentionHook};
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{CudaBackend, DType, VmmAllocation};
 use dinkster_kernels::{
     dk_adain_spatial_blend_bf16, dk_add_inplace_f32, dk_cast_bf16_to_f32, dk_cast_f32_to_bf16,
     dk_copy_2d_strided_bf16, dk_gelu_exact_bf16, dk_layer_norm_f32, dk_layernorm_adaln_bf16,
@@ -29,9 +29,8 @@ use dinkster_kernels::{
 use dinkster_nn::control_slots::{
     ControlMaskVolume, ControlScheduleDeviceTable, ControlSlotEnvelope,
 };
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::{exec_linear, pack_linear, BlobBuilder, BlobSink, LinearScratch, LinearSpec};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
@@ -382,9 +381,7 @@ pub fn clip_preprocess_nhwc_to_nchw_f32(
 
 pub struct VisionEncoderEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
 
     arch: VisionArchKind,
     is_siglip: bool,
@@ -536,15 +533,13 @@ impl VisionEncoderEngine {
             };
 
             let blob = builder.finish_vec();
-            let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+            let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
             weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
             backend.sync_compute()?;
 
             return Ok(Self {
                 backend: Arc::clone(backend),
                 weights_vmm,
-                weights_mirror: None,
-                parked: false,
                 arch,
                 is_siglip: false,
                 act,
@@ -728,15 +723,13 @@ impl VisionEncoderEngine {
         };
 
         let blob = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
         weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
         backend.sync_compute()?;
 
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             arch,
             is_siglip,
             act,
@@ -839,9 +832,6 @@ impl VisionEncoderEngine {
         pixel_values_nchw_f32: &[f32],
         b: usize,
     ) -> Result<VisionEncodeOutput> {
-        if self.parked {
-            bail!("VisionEncoderEngine is parked");
-        }
         let img_sz = self.image_size;
         if pixel_values_nchw_f32.len() != b * 3 * img_sz * img_sz {
             bail!(
@@ -896,6 +886,8 @@ impl VisionEncoderEngine {
         cur += align(b * d * 4);
         let off_proj_f32 = cur;
         cur += align(b * self.proj_dim * 4);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let s_base = self.ensure_scratch(cur)?;
         let stream = self.backend.compute_stream();
 
@@ -936,7 +928,7 @@ impl VisionEncoderEngine {
         };
 
         unsafe {
-            let w_u8 = self.weights_vmm.as_ptr() as *const u8;
+            let w_u8 = weights.as_ptr() as *const u8;
 
             // 1. Patchify `[B, 3, H, W]` -> `[B * np, 3 * p * p]` matching `Conv2d` weight `[D, 3, p, p]`
             dk_patchify_2d_nchw_f32(
@@ -1189,34 +1181,20 @@ impl ParkableStage for VisionEncoderEngine {
         "vision_encoder"
     }
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
             freed += v.mapped_bytes();
         }
         self.scratch_cap = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 
@@ -1226,7 +1204,7 @@ impl ParkableStage for VisionEncoderEngine {
 
 pub struct FluxReduxProjector {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
+    weights_vmm: ResidentWeights,
     in_dim: usize,  // 1152
     mid_dim: usize, // 12288
     out_dim: usize, // 4096
@@ -1255,7 +1233,7 @@ impl FluxReduxProjector {
         let redux_up = pack_linear(st, "redux_up", DType::BF16, None, &mut b)?;
         let redux_down = pack_linear(st, "redux_down", DType::BF16, None, &mut b)?;
         let blob = b.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
         weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
         backend.sync_compute()?;
         Ok(Self {
@@ -1313,6 +1291,8 @@ impl FluxReduxProjector {
         let off_rsc = cur;
         cur += align(rows * 4);
 
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if self.scratch_cap < cur || self.scratch_vmm.is_none() {
             if self.scratch_vmm.is_some() {
                 self.backend.sync_compute()?;
@@ -1345,7 +1325,7 @@ impl FluxReduxProjector {
             exec_linear(
                 &self.backend,
                 &self.redux_up,
-                self.weights_vmm.as_ptr(),
+                weights.as_ptr(),
                 s_base.add(off_in_bf16) as *const c_void,
                 rows,
                 DType::BF16,
@@ -1368,7 +1348,7 @@ impl FluxReduxProjector {
             exec_linear(
                 &self.backend,
                 &self.redux_down,
-                self.weights_vmm.as_ptr(),
+                weights.as_ptr(),
                 s_base.add(off_mid_bf16) as *const c_void,
                 rows,
                 DType::BF16,
@@ -1440,7 +1420,7 @@ struct UsoBranchHostWeights {
 /// `USO` `SigLIPMultiFeatProjModel` (`uso-flux1-projector-v1.safetensors`).
 pub struct UsoStyleProjector {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
+    weights_vmm: ResidentWeights,
     siglip_tokens: usize, // 729
     style_tokens: usize,  // 64 (3 branches -> 192 total tokens!)
     siglip_dim: usize,    // 1152
@@ -1510,7 +1490,7 @@ impl UsoStyleProjector {
         let low = load_branch("low", &mut b)?;
 
         let blob = b.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
         weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
         backend.sync_compute()?;
 
@@ -1590,6 +1570,8 @@ impl UsoStyleProjector {
         }
 
         let out_bytes = (b_lanes * tot_tok * h_dim * 2).max(4096);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if self.out_cap < out_bytes || self.out_vmm.is_none() {
             if self.out_vmm.is_some() {
                 self.backend.sync_compute()?;
@@ -1623,7 +1605,7 @@ impl UsoStyleProjector {
         let svmm = self.scratch_vmm.as_ref().unwrap();
         let s_base = svmm.as_ptr() as *mut u8;
         let out_base = self.out_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-        let w_void = self.weights_vmm.as_ptr();
+        let w_void = weights.as_ptr();
         let w_u8 = w_void as *const u8;
         let stream = self.backend.compute_stream();
 
@@ -1834,9 +1816,7 @@ struct IpKvLayerSpec {
 
 pub struct IpAdapterEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
 
     is_plus: bool,
     is_sdxl: bool,
@@ -2021,15 +2001,13 @@ impl IpAdapterEngine {
         }
 
         let blob = b.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
         weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
         backend.sync_compute()?;
 
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             is_plus,
             is_sdxl,
             clip_in_dim,
@@ -2101,9 +2079,6 @@ impl IpAdapterEngine {
         s_in: usize,
         has_uncond_lane: bool,
     ) -> Result<usize> {
-        if self.parked {
-            bail!("IpAdapterEngine is parked");
-        }
         if cond_clip_f32.len() != b_prompt * s_in * self.clip_in_dim {
             bail!(
                 "IpAdapterEngine::prepare_for_unet: cond_clip len {} != B({b_prompt})*S({s_in})*D({})",
@@ -2187,6 +2162,8 @@ impl IpAdapterEngine {
         if matched == 0 {
             bail!("IpAdapterEngine matched 0 UNet cross-attention blocks");
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if self.kv_bank_cap < bank_cur || self.kv_bank_vmm.is_none() {
             if self.kv_bank_vmm.is_some() {
                 self.backend.sync_compute()?;
@@ -2233,7 +2210,7 @@ impl IpAdapterEngine {
         )?;
 
         unsafe {
-            let w_void = self.weights_vmm.as_ptr();
+            let w_void = weights.as_ptr();
             let w_u8 = w_void as *const u8;
             let lscratch = LinearScratch {
                 q_act_i8: s_base.add(off_qi8) as *mut i8,
@@ -2861,12 +2838,9 @@ impl ParkableStage for IpAdapterEngine {
         "ip_adapter"
     }
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         self.backend.sync_compute()?;
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
@@ -2877,22 +2851,11 @@ impl ParkableStage for IpAdapterEngine {
             freed += v.mapped_bytes();
         }
         self.kv_bank_cap = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 

@@ -17,15 +17,14 @@ use crate::unet::{
     DenseMatSpec, LayerNormBf16Spec, UnetAttentionHook, UnetModulatedResidualOp,
 };
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{CudaBackend, DType, VmmAllocation};
 use dinkster_kernels::{
     dk_add_emb_nhwc_bf16, dk_add_inplace_bf16, dk_avgpool2x_nhwc_bf16, dk_concat_last_dim_bf16,
     dk_copy_2d_strided_bf16, dk_nchw_to_nhwc_bf16, dk_relu_bf16, dk_silu_bf16,
 };
 use dinkster_nn::control_slots::ControlScheduleDeviceTable;
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::{par_copy_bytes, BlobBuilder};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
@@ -131,9 +130,7 @@ impl T2IAdapterResidualSlots {
 
 pub struct T2IAdapterEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
     is_xl: bool,
     unshuffle: usize,
     input_channels: usize,
@@ -285,15 +282,13 @@ impl T2IAdapterEngine {
 
         let input_channels = (cin_unshuffled / (unshuffle * unshuffle)).max(1);
         let blob_vec = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len().max(4096))?;
         weights_vmm.copy_from_host_async(0, &blob_vec, backend.compute_stream())?;
         backend.sync_compute()?;
 
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             is_xl,
             unshuffle,
             input_channels,
@@ -349,9 +344,6 @@ impl T2IAdapterEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<T2IAdapterResidualSlots> {
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
         if hint_nchw_f32.len() != n_hint * c_hint * h_hint * w_hint {
             bail!(
                 "T2IAdapterEngine: hint len {} != {}*{}*{}*{}",
@@ -411,6 +403,8 @@ impl T2IAdapterEngine {
                 .min(IM2COL_TILE_CAP_BYTES + 4096),
         );
         let sc_needed = max_feat * 4 + max_im2col;
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if self.scratch_cap < sc_needed {
             self.scratch_vmm = None;
             self.scratch_vmm = Some(VmmAllocation::alloc(&self.backend, sc_needed.max(4096))?);
@@ -453,7 +447,7 @@ impl T2IAdapterEngine {
         unsafe {
             let s_base = self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8;
             let r_base = self.residuals_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-            let w_base = self.weights_vmm.as_ptr() as *const u8;
+            let w_base = weights.as_ptr() as *const u8;
             let mut cur_buf = s_base as *mut c_void;
             let mut alt_buf = s_base.add(max_feat) as *mut c_void;
             let tmp1 = s_base.add(max_feat * 2) as *mut c_void;
@@ -797,13 +791,10 @@ impl ParkableStage for T2IAdapterEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
             freed += v.mapped_bytes();
@@ -813,23 +804,12 @@ impl ParkableStage for T2IAdapterEngine {
             freed += v.mapped_bytes();
         }
         self.residuals_cap = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 
@@ -859,9 +839,7 @@ struct LlliteBlockTargets {
 
 pub struct ControlLLLiteUnetEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
     modules: Vec<(String, LlliteUnetModuleSpec)>,
     name_to_idx: HashMap<String, usize>,
     bound_blocks: Vec<LlliteBlockTargets>, // indexed by `ctx_kv_slot`
@@ -954,15 +932,13 @@ impl ControlLLLiteUnetEngine {
         }
 
         let blob = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
         weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
         backend.sync_compute()?;
 
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             modules,
             name_to_idx,
             bound_blocks: Vec::new(),
@@ -1038,9 +1014,6 @@ impl ControlLLLiteUnetEngine {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<()> {
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
         if self.bound_blocks.is_empty() {
             self.bind_to_unet(unet);
         }
@@ -1112,6 +1085,8 @@ impl ControlLLLiteUnetEngine {
             max_in_dim = max_in_dim.max(m.in_dim);
         }
 
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if self.cond_cap < total_cond_bytes {
             self.cond_vmm = None;
             self.cond_vmm = Some(VmmAllocation::alloc(
@@ -1150,7 +1125,7 @@ impl ControlLLLiteUnetEngine {
         unsafe {
             let s_base = sc_vmm.as_ptr() as *mut u8;
             let c_base = self.cond_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-            let w_base = self.weights_vmm.as_ptr() as *const u8;
+            let w_base = weights.as_ptr() as *const u8;
             let buf_a = s_base.add(hint_buf_bytes * 2) as *mut c_void;
             let buf_b = s_base.add(hint_buf_bytes * 2 + stage_buf_bytes) as *mut c_void;
             let im2col = s_base.add(hint_buf_bytes * 2 + stage_buf_bytes * 2) as *mut c_void;
@@ -1248,6 +1223,8 @@ impl ControlLLLiteUnetEngine {
         let b_up = align(rows * m.in_dim * 2);
         let b_tmp = align(rows * m.in_dim * 2);
         let needed = b_down + b_cat + b_up + b_tmp;
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if self.scratch_cap < needed {
             backend.sync_compute()?;
             self.scratch_vmm = None;
@@ -1260,7 +1237,7 @@ impl ControlLLLiteUnetEngine {
         let cat_ptr = s_base.add(b_down) as *mut c_void;
         let up_ptr = s_base.add(b_down + b_cat) as *mut c_void;
         let tmp_ptr = s_base.add(b_down + b_cat + b_up) as *mut c_void;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let c_base = self.cond_vmm.as_ref().unwrap().as_ptr() as *const u8;
         let stream = backend.compute_stream();
 
@@ -1508,13 +1485,10 @@ impl ParkableStage for ControlLLLiteUnetEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
             freed += v.mapped_bytes();
@@ -1524,23 +1498,12 @@ impl ParkableStage for ControlLLLiteUnetEngine {
             freed += v.mapped_bytes();
         }
         self.cond_cap = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 
@@ -1578,9 +1541,7 @@ fn anima_group_count(channels: usize) -> usize {
 
 pub struct ControlLLLiteAnimaEngine {
     backend: Arc<CudaBackend>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
     cond_in_channels: usize,
     cond_dim: usize,
     cond_emb_dim: usize,
@@ -1733,7 +1694,7 @@ impl ControlLLLiteAnimaEngine {
         }
 
         let blob = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob.len().max(4096))?;
+        let weights_vmm = ResidentWeights::alloc(backend, blob.len().max(4096))?;
         par_copy_bytes(&mut vec![0u8; 0], &[]);
         weights_vmm.copy_from_host_async(0, &blob, backend.compute_stream())?;
         backend.sync_compute()?;
@@ -1741,8 +1702,6 @@ impl ControlLLLiteAnimaEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             weights_vmm,
-            weights_mirror: None,
-            parked: false,
             cond_in_channels,
             cond_dim,
             cond_emb_dim,
@@ -1813,15 +1772,14 @@ impl ControlLLLiteAnimaEngine {
         h_pix: usize,
         w_pix: usize,
     ) -> Result<*const c_void> {
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
         let h1 = h_pix / 4;
         let w1 = w_pix / 4;
         let h2 = h1 / 4;
         let w2 = w1 / 4;
         let align = |v: usize| (v + 255) & !255;
         let out_bytes = align(b * h2 * w2 * self.cond_emb_dim * 2);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         if self.cond_cap < out_bytes {
             self.cond_vmm = None;
             self.cond_vmm = Some(VmmAllocation::alloc(&self.backend, out_bytes.max(4096))?);
@@ -1846,7 +1804,7 @@ impl ControlLLLiteAnimaEngine {
         let buf1 = s_base.add(feat_b) as *mut c_void;
         let buf2 = s_base.add(feat_b * 2) as *mut c_void;
         let im2col = s_base.add(feat_b * 3) as *mut c_void;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
         let stream = self.backend.compute_stream();
 
         let in_code = match img_dtype {
@@ -2054,13 +2012,10 @@ impl ParkableStage for ControlLLLiteAnimaEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
         let mut freed = 0usize;
         if let Some(v) = self.scratch_vmm.take() {
             freed += v.mapped_bytes();
@@ -2070,22 +2025,11 @@ impl ParkableStage for ControlLLLiteAnimaEngine {
             freed += v.mapped_bytes();
         }
         self.cond_cap = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
+        freed += self.weights_vmm.park()?;
         Ok(freed)
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.mapped_vmm_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }

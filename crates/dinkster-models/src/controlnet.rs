@@ -21,15 +21,14 @@ use crate::qwen_image::{
     estimate_qwen_image_block_cap, pack_qwen_image_block, QwenImageBlockSpec, QwenImageEngine,
 };
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
 use dinkster_kernels::{
     dk_copy_2d_strided_bf16, dk_flux_mlp_act_strided_bf16, dk_gated_residual_adaln_bf16,
     dk_layernorm_adaln_bf16, dk_patchify_3d_to_bf16, dk_rms_norm_bf16,
     dk_rms_rope_2x2_strided_bf16, dk_silu_bf16, flash_attn_bf16_checked, EpilogueMode, InputAct,
 };
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobBuilder,
     BlobSink, BlockStreamer, LinearScratch, LinearSpec, SliceBlobWriter,
@@ -62,8 +61,7 @@ struct QwenControlBlockEntry {
 
 pub struct QwenImageControlNetEngine {
     backend: Arc<CudaBackend>,
-    stem_vmm: VmmAllocation,
-    stem_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_vmm: ResidentWeights,
     streamer: BlockStreamer,
     parked: bool,
     in_channels: usize,
@@ -169,7 +167,7 @@ impl QwenImageControlNetEngine {
         let num_heads = dim / head_dim;
 
         let stem_vec = stem_builder.finish_vec();
-        let stem_vmm = VmmAllocation::alloc(backend, stem_vec.len().max(4096))?;
+        let stem_vmm = ResidentWeights::alloc(backend, stem_vec.len().max(4096))?;
         stem_vmm.copy_from_host_async(0, &stem_vec, backend.compute_stream())?;
         backend.sync_compute()?;
 
@@ -235,7 +233,6 @@ impl QwenImageControlNetEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_vmm,
-            stem_mirror: None,
             streamer,
             parked: false,
             in_channels,
@@ -364,6 +361,8 @@ impl QwenImageControlNetEngine {
         if self.parked {
             self.resume_on_gpu(0)?;
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_vmm.pin()?;
         let p = self.patch_size;
         let h_len = (h_orig + (p / 2)) / p;
         let w_len = (w_orig + (p / 2)) / p;
@@ -447,7 +446,7 @@ impl QwenImageControlNetEngine {
 
         let s_base = self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8;
         let r_base = self.residuals_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-        let stem_base = self.stem_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
 
         let lscratch = LinearScratch {
@@ -1336,7 +1335,7 @@ impl ParkableStage for QwenImageControlNetEngine {
         }
         self.pe_cap_bytes = 0;
         self.pe_key = (0, 0, 0);
-        freed += park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+        freed += self.stem_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -1347,7 +1346,7 @@ impl ParkableStage for QwenImageControlNetEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += resume_vmm_from_mirror(&self.backend, &mut self.stem_vmm, &self.stem_mirror)?;
+        mapped += self.stem_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
@@ -1669,8 +1668,7 @@ fn pack_flux_ctrl_block_into(
 
 pub struct FluxControlNetEngine {
     backend: Arc<CudaBackend>,
-    stem_vmm: VmmAllocation,
-    stem_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_vmm: ResidentWeights,
     streamer: BlockStreamer,
     parked: bool,
     latent_input: bool,
@@ -1910,7 +1908,7 @@ impl FluxControlNetEngine {
         };
 
         let stem_vec = stem_builder.finish_vec();
-        let stem_vmm = VmmAllocation::alloc(backend, stem_vec.len().max(4096))?;
+        let stem_vmm = ResidentWeights::alloc(backend, stem_vec.len().max(4096))?;
         stem_vmm.copy_from_host_async(0, &stem_vec, backend.compute_stream())?;
         backend.sync_compute()?;
 
@@ -2050,7 +2048,6 @@ impl FluxControlNetEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_vmm,
-            stem_mirror: None,
             streamer,
             parked: false,
             latent_input,
@@ -2189,6 +2186,8 @@ impl FluxControlNetEngine {
         if self.parked {
             self.resume_on_gpu(0)?;
         }
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_vmm.pin()?;
         let p = self.patch_size;
         let h_len = (h_orig + (p / 2)) / p;
         let w_len = (w_orig + (p / 2)) / p;
@@ -2277,7 +2276,7 @@ impl FluxControlNetEngine {
 
         let s_base = self.scratch_vmm.as_ref().unwrap().as_ptr() as *mut u8;
         let r_base = self.residuals_vmm.as_ref().unwrap().as_ptr() as *mut u8;
-        let stem_base = self.stem_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
 
         let lscratch = LinearScratch {
@@ -3678,7 +3677,7 @@ impl ParkableStage for FluxControlNetEngine {
         }
         self.pe_cap_bytes = 0;
         self.pe_key = (0, 0, 0);
-        freed += park_vmm_with_mirror(&self.backend, &mut self.stem_vmm, &mut self.stem_mirror)?;
+        freed += self.stem_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -3689,7 +3688,7 @@ impl ParkableStage for FluxControlNetEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += resume_vmm_from_mirror(&self.backend, &mut self.stem_vmm, &self.stem_mirror)?;
+        mapped += self.stem_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)

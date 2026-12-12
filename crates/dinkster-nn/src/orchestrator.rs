@@ -15,55 +15,9 @@
 //!    DMA resumes with zero disk reload and zero allocator fragmentation.
 
 use anyhow::{bail, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-
-/// Parks a fixed `VmmAllocation` (`stem_head_vmm`, `ConvUNetEngine::weights_vmm`, etc.) into a cached
-/// 2 MiB hugepage `PinnedHostBuffer` mirror and unmaps 100% of its GPU VMM pages (`0` bytes residual).
-/// Repeat parks skip D2H completely and unmap in `< 0.1 ms`.
-pub fn park_vmm_with_mirror(
-    backend: &Arc<CudaBackend>,
-    vmm: &mut VmmAllocation,
-    mirror: &mut Option<(PinnedHostBuffer, usize)>,
-) -> Result<usize> {
-    if vmm.is_unmapped() {
-        return Ok(0);
-    }
-    let byte_len = vmm.len_bytes().max(64);
-    if mirror.is_none() {
-        backend.sync_all()?;
-        let mut host = PinnedHostBuffer::alloc_huge_unpinned(byte_len)?;
-        let _ = host.try_register_cuda();
-        host.copy_from_vmm(0, byte_len, vmm, 0, backend.dma_stream())?;
-        backend.sync_dma()?;
-        *mirror = Some((host, byte_len));
-    } else {
-        backend.sync_all()?;
-    }
-    Ok(vmm.unmap())
-}
-
-/// Resumes a parked `VmmAllocation` from its 2 MiB hugepage `PinnedHostBuffer` mirror via async PCIe DMA
-/// (or via `backend`'s double-buffered `2 x 32 MiB` pinned staging ring when under WDDM aperture caps).
-pub fn resume_vmm_from_mirror(
-    backend: &Arc<CudaBackend>,
-    vmm: &mut VmmAllocation,
-    mirror: &Option<(PinnedHostBuffer, usize)>,
-) -> Result<usize> {
-    if !vmm.is_unmapped() {
-        return Ok(vmm.mapped_bytes());
-    }
-    let Some((host, byte_len)) = mirror.as_ref() else {
-        bail!("Cannot resume unmapped VmmAllocation without pinned host mirror");
-    };
-    let fresh = VmmAllocation::alloc(backend, *byte_len)?;
-    host.copy_to_vmm(0, *byte_len, &fresh, 0, backend.dma_stream())?;
-    backend.sync_dma()?;
-    let mapped = fresh.mapped_bytes();
-    *vmm = fresh;
-    Ok(mapped)
-}
 
 /// Exact byte-accurate memory footprint declared by any model or attached adapter before execution.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -11,9 +11,8 @@ use dinkster_kernels::{
     dk_bias_add_residual_bf16, dk_groupnorm_silu_nhwc_bf16, dk_softmax_rows_bf16,
     dk_transpose_to_bf16,
 };
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::ResidentWeights;
 use dinkster_nn::{BlobBuilder, BlobSink};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
@@ -26,9 +25,9 @@ fn upload_blob_vmm(
     backend: &Arc<CudaBackend>,
     st: &SafetensorsFile,
     builder: BlobBuilder,
-) -> Result<VmmAllocation> {
+) -> Result<ResidentWeights> {
     let blob_vec = builder.finish_vec();
-    let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len().max(256))?;
+    let weights_vmm = ResidentWeights::alloc(backend, blob_vec.len().max(256))?;
     if !blob_vec.is_empty() {
         let chunk_cap = blob_vec.len().min(32 << 20).max(4096);
         let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -771,9 +770,7 @@ pub struct HunyuanVideoVaeEngine {
     backend: Arc<CudaBackend>,
     decoder: HyDecoderSpec,
     encoder: Option<HyEncoderSpec>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
 }
 
 impl HunyuanVideoVaeEngine {
@@ -1021,7 +1018,6 @@ impl HunyuanVideoVaeEngine {
         };
 
         let weights_vmm = upload_blob_vmm(backend, &st, builder)?;
-        let weights_mirror = None;
 
         Ok(Self {
             backend: Arc::clone(backend),
@@ -1041,8 +1037,6 @@ impl HunyuanVideoVaeEngine {
             },
             encoder,
             weights_vmm,
-            weights_mirror,
-            parked: false,
         })
     }
 
@@ -1176,9 +1170,6 @@ impl HunyuanVideoVaeEngine {
         if z_bcthw.len() != b * dec.z_channels * t_lat * h_lat * w_lat {
             bail!("HunyuanVideoVaeEngine::decode_host_f32 input len mismatch");
         }
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
 
         let mut cur_t = t_lat;
         let mut cur_h = h_lat;
@@ -1197,9 +1188,11 @@ impl HunyuanVideoVaeEngine {
         let max_buf_bytes = (max_vox * 256 * 2)
             .max(b * t_lat * h_lat * w_lat * 8192 * 2)
             .max(IM2COL_TILE_CAP_BYTES);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let im2col_vmm = VmmAllocation::alloc(&self.backend, max_buf_bytes)?;
         let out_vmm = VmmAllocation::alloc(&self.backend, max_buf_bytes)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
 
         if let Some(pqc) = &dec.post_quant_conv {
             cur = exec_conv3d_ndhwc_gpu(
@@ -1556,9 +1549,6 @@ impl HunyuanVideoVaeEngine {
         if x_bcthw.len() != b * 3 * t_px * h_px * w_px {
             bail!("HunyuanVideoVaeEngine::encode_host_f32 input len mismatch");
         }
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
 
         let mut cur_t = t_px;
         let mut cur_h = h_px;
@@ -1566,9 +1556,11 @@ impl HunyuanVideoVaeEngine {
         let mut cur = bcthw_f32_to_ndhwc_bf16(x_bcthw, b, 3, t_px, h_px, w_px, 1.0);
 
         let max_buf_bytes = (b * t_px * h_px * w_px * 128 * 2).max(IM2COL_TILE_CAP_BYTES);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let im2col_vmm = VmmAllocation::alloc(&self.backend, max_buf_bytes)?;
         let out_vmm = VmmAllocation::alloc(&self.backend, max_buf_bytes)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
 
         cur = exec_conv3d_ndhwc_gpu(
             &self.backend,
@@ -1941,30 +1933,15 @@ impl ParkableStage for HunyuanVideoVaeEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
-        let freed = park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
-        Ok(freed)
+        self.weights_vmm.park()
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.weights_vmm.mapped_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }
 
@@ -2017,9 +1994,7 @@ pub struct SeedVr2VaeEngine {
         GroupNormSpec,
         Conv3dSpec,
     )>,
-    weights_vmm: VmmAllocation,
-    weights_mirror: Option<(PinnedHostBuffer, usize)>,
-    parked: bool,
+    weights_vmm: ResidentWeights,
 }
 
 impl SeedVr2VaeEngine {
@@ -2148,7 +2123,6 @@ impl SeedVr2VaeEngine {
         };
 
         let weights_vmm = upload_blob_vmm(backend, &st, builder)?;
-        let weights_mirror = None;
         let _ = std::mem::size_of::<Conv2dNhwcSpec>();
 
         Ok(Self {
@@ -2162,8 +2136,6 @@ impl SeedVr2VaeEngine {
             dec_conv_out,
             enc,
             weights_vmm,
-            weights_mirror,
-            parked: false,
         })
     }
 
@@ -2264,9 +2236,6 @@ impl SeedVr2VaeEngine {
         if z_bcthw.len() != b * 16 * t_lat * h_lat * w_lat {
             bail!("SeedVr2VaeEngine::decode_host_f32 expected [B, 16, T, H, W]");
         }
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
 
         let mut cur_t = t_lat;
         let mut cur_h = h_lat;
@@ -2285,9 +2254,11 @@ impl SeedVr2VaeEngine {
         let max_buf = (max_vox * 256 * 2)
             .max(b * t_lat * h_lat * w_lat * 4096 * 2)
             .max(IM2COL_TILE_CAP_BYTES);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let im2col_vmm = VmmAllocation::alloc(&self.backend, max_buf)?;
         let out_vmm = VmmAllocation::alloc(&self.backend, max_buf)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
 
         cur = exec_conv3d_ndhwc_gpu(
             &self.backend,
@@ -2483,18 +2454,17 @@ impl SeedVr2VaeEngine {
         if x_bcthw.len() != b * 3 * t_px * h_px * w_px {
             bail!("SeedVr2VaeEngine::encode_host_f32 input len mismatch");
         }
-        if self.parked {
-            self.resume_on_gpu(0)?;
-        }
 
         let mut cur_t = t_px;
         let mut cur_h = h_px;
         let mut cur_w = w_px;
         let mut cur = bcthw_f32_to_ndhwc_bf16(x_bcthw, b, 3, t_px, h_px, w_px, 1.0);
         let max_buf = (b * t_px * h_px * w_px * 128 * 2).max(IM2COL_TILE_CAP_BYTES);
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let weights = self.weights_vmm.pin()?;
         let im2col_vmm = VmmAllocation::alloc(&self.backend, max_buf)?;
         let out_vmm = VmmAllocation::alloc(&self.backend, max_buf)?;
-        let w_base = self.weights_vmm.as_ptr() as *const u8;
+        let w_base = weights.as_ptr() as *const u8;
 
         cur = exec_conv3d_ndhwc_gpu(
             &self.backend,
@@ -2655,29 +2625,14 @@ impl ParkableStage for SeedVr2VaeEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.parked
+        self.weights_vmm.is_unmapped()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
-        if self.parked {
-            return Ok(0);
-        }
-        let freed = park_vmm_with_mirror(
-            &self.backend,
-            &mut self.weights_vmm,
-            &mut self.weights_mirror,
-        )?;
-        self.parked = true;
-        Ok(freed)
+        self.weights_vmm.park()
     }
 
     fn resume_on_gpu(&mut self, _headroom_bytes: usize) -> Result<usize> {
-        if !self.parked {
-            return Ok(self.weights_vmm.mapped_bytes());
-        }
-        let mapped =
-            resume_vmm_from_mirror(&self.backend, &mut self.weights_vmm, &self.weights_mirror)?;
-        self.parked = false;
-        Ok(mapped)
+        self.weights_vmm.resume()
     }
 }

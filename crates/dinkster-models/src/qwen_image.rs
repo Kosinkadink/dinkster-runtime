@@ -18,9 +18,8 @@ use dinkster_kernels::{
     InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
-use dinkster_nn::orchestrator::{
-    park_vmm_with_mirror, resume_vmm_from_mirror, ExactFootprint, ParkableStage,
-};
+use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
+use dinkster_nn::{PinnedWeights, ResidentWeights};
 use dinkster_nn::window_plan::{
     Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
     WindowPlanLayer,
@@ -227,8 +226,7 @@ struct QwenImageBlockHookIds {
 
 pub struct QwenImageEngine {
     backend: Arc<CudaBackend>,
-    stem_head_vmm: VmmAllocation,
-    stem_head_mirror: Option<(PinnedHostBuffer, usize)>,
+    stem_head_vmm: ResidentWeights,
     parked: bool,
 
     in_channels: usize,
@@ -386,7 +384,7 @@ impl QwenImageEngine {
         let out_channels = proj_out.out_features / (patch_size * patch_size);
 
         let stem_vec = stem_builder.finish_vec();
-        let stem_head_vmm = VmmAllocation::alloc(backend, stem_vec.len())?;
+        let stem_head_vmm = ResidentWeights::alloc(backend, stem_vec.len())?;
         {
             let chunk_cap = stem_vec.len().min(32 << 20).max(4096);
             let mut pinned = PinnedHostBuffer::alloc(chunk_cap)?;
@@ -597,7 +595,6 @@ impl QwenImageEngine {
         Ok(Self {
             backend: Arc::clone(backend),
             stem_head_vmm,
-            stem_head_mirror: None,
             parked: false,
             in_channels,
             out_channels,
@@ -683,22 +680,22 @@ impl QwenImageEngine {
 
     pub(crate) fn stem_specs(
         &self,
-    ) -> (
-        *const c_void,
+    ) -> Result<(
+        PinnedWeights,
         &LinearSpec,
         usize,
         &LinearSpec,
         &LinearSpec,
         &LinearSpec,
-    ) {
-        (
-            self.stem_head_vmm.as_ptr(),
+    )> {
+        Ok((
+            self.stem_head_vmm.pin()?,
             &self.img_in,
             self.txt_norm_off,
             &self.txt_in,
             &self.time_linear_1,
             &self.time_linear_2,
-        )
+        ))
     }
 
     pub fn set_control_residual_slots(&mut self, slots: Vec<Option<(*const c_void, f32)>>) {
@@ -1096,6 +1093,8 @@ impl QwenImageEngine {
         y_patch_off: f32,
         x_patch_off: f32,
     ) -> Result<()> {
+        // Pinned before the scratch allocation, which may ask idle weights for memory.
+        let stem = self.stem_head_vmm.pin()?;
         let p = self.patch_size;
         let h_len = (h_orig + (p / 2)) / p;
         let w_len = (w_orig + (p / 2)) / p;
@@ -1191,7 +1190,7 @@ impl QwenImageEngine {
             .unwrap_or(4096);
 
         let s_base = self.ensure_scratch(cur)?;
-        let stem_base = self.stem_head_vmm.as_ptr();
+        let stem_base = stem.as_ptr();
         let stream = self.backend.compute_stream();
         let hook_mid_ptr = s_base.add(off_hook_mid) as *mut c_void;
 
@@ -2292,11 +2291,7 @@ impl ParkableStage for QwenImageEngine {
             freed += v.mapped_bytes();
         }
         self.window_sub_cap = 0;
-        freed += park_vmm_with_mirror(
-            &self.backend,
-            &mut self.stem_head_vmm,
-            &mut self.stem_head_mirror,
-        )?;
+        freed += self.stem_head_vmm.park()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -2307,11 +2302,7 @@ impl ParkableStage for QwenImageEngine {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += resume_vmm_from_mirror(
-            &self.backend,
-            &mut self.stem_head_vmm,
-            &self.stem_head_mirror,
-        )?;
+        mapped += self.stem_head_vmm.resume()?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
