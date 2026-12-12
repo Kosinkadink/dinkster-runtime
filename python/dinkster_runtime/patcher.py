@@ -3275,6 +3275,29 @@ def patch_dinkster_model(
 
     run_state: dict[str, Any] = {"seq": 0, "single_cond_pair": False, "uniform_frame_ctx": False}
 
+    def _calc_cond_batch_counting_engine_memory(
+        executor: Any,
+        model_base: Any,
+        conds: list[Any],
+        x_in: Any,
+        timestep: Any,
+        model_options: dict[str, Any],
+    ) -> Any:
+        """Counts the device memory the engine's weights hold as free when ComfyUI decides
+        whether the conds of a step run in one call.
+
+        ComfyUI splits a step into one call per cond when its estimate of activation memory
+        exceeds free memory. The engine's weights give way to its workspace, as the weights
+        of ComfyUI's own dynamic loader do, which it counts the same way; and a split makes
+        streamed weights cross to the device once per cond."""
+        patcher = model_base.current_patcher
+        held = int(getattr(engine, "mapped_vmm_bytes", 0))
+        patcher.get_free_memory = lambda device: mm.get_free_memory(device) + held
+        try:
+            return executor(model_base, conds, x_in, timestep, model_options)
+        finally:
+            del patcher.get_free_memory
+
     def _calc_cond_batch_fused_lanes_wrapper(
         executor: Any,
         model_base: Any,
@@ -3295,11 +3318,11 @@ def patch_dinkster_model(
             or len(conds[0]) != 1
             or len(conds[1]) != 1
         ):
-            return executor(model_base, conds, x_in, timestep, model_options)
+            return _calc_cond_batch_counting_engine_memory(executor, model_base, conds, x_in, timestep, model_options)
 
         c0, c1 = conds[0][0], conds[1][0]
         if "default" in c0 or "default" in c1:
-            return executor(model_base, conds, x_in, timestep, model_options)
+            return _calc_cond_batch_counting_engine_memory(executor, model_base, conds, x_in, timestep, model_options)
 
         try:
             import comfy.hooks as c_hooks
@@ -3311,7 +3334,7 @@ def patch_dinkster_model(
         p0 = c_samp.get_area_and_mult(c0, x_in, timestep)
         p1 = c_samp.get_area_and_mult(c1, x_in, timestep)
         if p0 is None or p1 is None or p0.hooks == p1.hooks:
-            return executor(model_base, conds, x_in, timestep, model_options)
+            return _calc_cond_batch_counting_engine_memory(executor, model_base, conds, x_in, timestep, model_options)
         import torch
 
         if (
@@ -3324,16 +3347,16 @@ def patch_dinkster_model(
             or torch.is_tensor(p0.mult)
             or torch.is_tensor(p1.mult)
         ):
-            return executor(model_base, conds, x_in, timestep, model_options)
+            return _calc_cond_batch_counting_engine_memory(executor, model_base, conds, x_in, timestep, model_options)
         # Ensure no non-Weight hooks (`TransformerOptionsHook`) differ between lanes
         for hg in (p0.hooks, p1.hooks):
             if hg is not None and hg.get_type(c_hooks.EnumHookType.TransformerOptions):
-                return executor(model_base, conds, x_in, timestep, model_options)
+                return _calc_cond_batch_counting_engine_memory(executor, model_base, conds, x_in, timestep, model_options)
 
         p0_no_hook = p0._replace(hooks=None)
         p1_no_hook = p1._replace(hooks=None)
         if not c_samp.can_concat_cond(p0_no_hook, p1_no_hook):
-            return executor(model_base, conds, x_in, timestep, model_options)
+            return _calc_cond_batch_counting_engine_memory(executor, model_base, conds, x_in, timestep, model_options)
 
         mp_cur = getattr(model_base, "current_patcher", patched)
         if p0.hooks is not None:
