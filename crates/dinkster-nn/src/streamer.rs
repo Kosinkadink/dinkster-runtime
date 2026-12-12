@@ -468,14 +468,16 @@ impl BlockStreamer {
                 return Ok(None);
             }
         }
-        let resident = if fits {
+        // Bytes of each block that are resident, and whether the rest is streamed.
+        let placed: Vec<(usize, bool)> = if fits {
             if arena.map_all().is_err() {
                 return Ok(None);
             }
-            vec![true; num_blocks]
+            aligned_caps.iter().map(|&cap| (cap, false)).collect()
         } else {
             arena.begin_load(avail)?
         };
+        let whole_on_host = |i: usize| placed[i] == (0, true);
 
         // File pages of weights already packed are dropped as the load goes, so the process
         // does not hold the checkpoint file beside its packed copy.
@@ -488,9 +490,9 @@ impl BlockStreamer {
             }
         };
 
-        // Streamed blocks are packed into their host buffers on the thread pool while this
-        // thread packs resident blocks through two pinned buffers onto the device.
-        let streamed_idx: Vec<usize> = (0..num_blocks).filter(|&i| !resident[i]).collect();
+        // Blocks with nothing resident are packed into their host buffers on the thread pool
+        // while this thread packs the others through two pinned buffers onto the device.
+        let streamed_idx: Vec<usize> = (0..num_blocks).filter(|&i| whole_on_host(i)).collect();
         let pack_streamed = || -> Result<Vec<(usize, Spec, PinnedHostBuffer, usize)>> {
             streamed_idx
                 .par_iter()
@@ -509,9 +511,12 @@ impl BlockStreamer {
                 })
                 .collect()
         };
-        let mut pack_resident = || -> Result<Vec<(usize, Spec)>> {
+        // Blocks with a resident part go through two page-locked buffers on this thread, which
+        // owns the device context. What is not resident of one is copied to a host buffer of
+        // its own, page-locked later with the others.
+        let mut pack_resident = || -> Result<Vec<(usize, Spec, Option<PinnedHostBuffer>)>> {
             let max_raw_cap = (0..num_blocks)
-                .filter(|&i| resident[i])
+                .filter(|&i| !whole_on_host(i))
                 .map(|i| block_caps_bytes[i])
                 .max()
                 .unwrap_or(4096)
@@ -523,7 +528,7 @@ impl BlockStreamer {
             ];
             let dma_stream = backend.dma_stream();
             let mut out = Vec::new();
-            for (n, idx) in (0..num_blocks).filter(|&i| resident[i]).enumerate() {
+            for (n, idx) in (0..num_blocks).filter(|&i| !whole_on_host(i)).enumerate() {
                 let p = n % 2;
                 if n >= 2 {
                     done[p].synchronize()?;
@@ -534,10 +539,22 @@ impl BlockStreamer {
                     let sp = pack_into_pinned(idx, &mut sw)?;
                     (sp, sw.len())
                 };
-                arena.copy_block_in(idx, &ping_pong[p].as_slice()[..written_len], dma_stream)?;
+                let packed = &ping_pong[p].as_slice()[..written_len];
+                let (resident, has_tail) = placed[idx];
+                let tail = if has_tail && written_len > resident {
+                    let mut tail = PinnedHostBuffer::alloc_huge_unpinned(written_len - resident)?;
+                    par_copy_bytes(
+                        &mut tail.as_mut_slice()[..written_len - resident],
+                        &packed[resident..],
+                    );
+                    Some(tail)
+                } else {
+                    None
+                };
+                arena.copy_block_in(idx, packed, dma_stream)?;
                 done[p].record(dma_stream)?;
                 note_packed(written_len);
-                out.push((idx, sp));
+                out.push((idx, sp, tail));
             }
             backend.sync_dma()?;
             Ok(out)
@@ -553,14 +570,28 @@ impl BlockStreamer {
         let str_packed = str_packed
             .map_err(|_| anyhow::anyhow!("packing streamed weight blocks panicked"))??;
         let mut slots: Vec<Option<Spec>> = (0..num_blocks).map(|_| None).collect();
-        for (idx, sp) in res_packed {
+        // Page-locking a buffer takes from tens of milliseconds to over a second, so the
+        // buffers are locked side by side, each thread bound to the device context.
+        let mut host_bufs: Vec<(usize, PinnedHostBuffer, Option<usize>)> = Vec::new();
+        for (idx, sp, tail) in res_packed {
             slots[idx] = Some(sp);
+            if let Some(buf) = tail {
+                host_bufs.push((idx, buf, None));
+            }
         }
-        for (idx, sp, mut buf, len) in str_packed {
-            // Registration is done here, on the thread that owns the device context.
-            buf.try_register_cuda();
-            arena.set_host_block(idx, buf, len);
+        for (idx, sp, buf, len) in str_packed {
             slots[idx] = Some(sp);
+            host_bufs.push((idx, buf, Some(len)));
+        }
+        host_bufs.par_iter_mut().for_each(|(_, buf, _)| {
+            backend.bind_thread();
+            buf.try_register_cuda();
+        });
+        for (idx, buf, whole_len) in host_bufs {
+            match whole_len {
+                Some(len) => arena.set_host_block(idx, buf, len),
+                None => arena.set_host_tail(idx, buf),
+            }
         }
         dinkster_safetensors::release_open_file_pages();
         if !fits {
@@ -959,8 +990,8 @@ impl BlockStreamer {
         }
     }
 
-    /// Takes up what another user of the device changed in the arena since the last look:
-    /// graphs captured over blocks that moved are dropped.
+    /// Takes up what another user of the device changed in the arena since the last look.
+    /// Captured graphs stay: a block keeps its address whatever part of it is resident.
     fn begin_arena_pass(&mut self) -> Result<Option<ArenaPass>> {
         self.sync_arena_view();
         let ResidentStorage::Paged(a) = &self.resident_storage else {
@@ -976,8 +1007,6 @@ impl BlockStreamer {
             let a = a.0.lock().unwrap();
             if a.epoch() != self.arena_epoch {
                 self.arena_epoch = a.epoch();
-                self.graph_buckets.clear();
-                self.graph_tick = 0;
                 self.residency_epoch = self.residency_epoch.wrapping_add(1);
             }
             self.num_resident = a.resident_prefix();
@@ -2262,10 +2291,10 @@ mod tests {
 
         // Memory that frees up is taken at the next pass, and given back when an allocation
         // elsewhere on the backend would otherwise be refused.
-        let tight = s.num_resident();
+        let tight = s.mapped_vmm_bytes();
         be.set_budget_bytes(base + 520 * mib);
         assert_pass_reads_every_block(&mut s, &lens);
-        assert!(s.num_resident() > tight);
+        assert!(s.mapped_vmm_bytes() > tight);
         // With nothing changed, the next pass leaves block addresses alone.
         let settled = s.residency_epoch();
         assert_pass_reads_every_block(&mut s, &lens);

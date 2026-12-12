@@ -1548,6 +1548,11 @@ impl VmmRing {
         self.pages * self.page_bytes
     }
 
+    #[inline]
+    pub fn page_bytes(&self) -> usize {
+        self.page_bytes
+    }
+
     /// The address of ring position `pos`, taken modulo the ring's length; `len_bytes()` bytes
     /// from it are contiguous.
     #[inline]
@@ -1636,6 +1641,8 @@ pub struct VmmSpanRange {
     len: usize,
     /// Offset, length, and handle of each mapped span.
     spans: Vec<(usize, usize, u64)>,
+    /// Offset and length of each ring page mapped into the range by `map_ring_pages`.
+    ring_pages: Vec<(usize, usize)>,
 }
 
 unsafe impl Send for VmmSpanRange {}
@@ -1659,6 +1666,7 @@ impl VmmSpanRange {
             base,
             len,
             spans: Vec::new(),
+            ring_pages: Vec::new(),
         })
     }
 
@@ -1736,14 +1744,70 @@ impl VmmSpanRange {
         offsets.into_iter().map(|o| self.unmap(o)).sum()
     }
 
-    fn assert_within_one_span(&self, offset: usize, len: usize) {
-        assert!(self
-            .spans
-            .iter()
-            .any(|s| s.0 <= offset && offset + len <= s.0 + s.1));
+    /// Maps `count` pages of `ring`, from page `first_page` on and wrapping at its end, a
+    /// further time at `offset`. They hold no memory of their own: what is copied into the
+    /// ring is read here too. `unmap_ring_pages` must run before `ring` is dropped.
+    pub fn map_ring_pages(
+        &mut self,
+        offset: usize,
+        ring: &VmmRing,
+        first_page: usize,
+        count: usize,
+    ) -> Result<()> {
+        let page = ring.page_bytes;
+        assert!(offset + count * page <= self.len);
+        for j in 0..count {
+            let at = offset + j * page;
+            let mut handle = ring.handles[(first_page + j) % ring.pages];
+            let rc = unsafe {
+                (self.backend.hal.vmm_page_map)(
+                    self.backend.raw.as_ptr(),
+                    self.ptr_offset(at),
+                    page,
+                    &mut handle,
+                )
+            };
+            if rc != 0 {
+                bail!("the device refused a further mapping of a ring page (rc={rc})");
+            }
+            self.ring_pages.push((at, page));
+        }
+        Ok(())
     }
 
-    /// Queues a copy of `src` to `dst_offset` on `stream`; one mapped span must cover it.
+    /// Removes every mapping `map_ring_pages` made. The caller makes sure no queued device
+    /// work still reads through them.
+    pub fn unmap_ring_pages(&mut self) {
+        for (at, bytes) in std::mem::take(&mut self.ring_pages) {
+            let _ = unsafe {
+                (self.backend.hal.vmm_page_unmap)(
+                    self.backend.raw.as_ptr(),
+                    self.ptr_offset(at),
+                    bytes,
+                    0,
+                    0,
+                )
+            };
+        }
+    }
+
+    /// Panics unless spans and ring pages cover `offset..offset + len` without a gap.
+    fn assert_mapped(&self, offset: usize, len: usize) {
+        let end = offset + len;
+        let mut pos = offset;
+        while pos < end {
+            let next = self
+                .spans
+                .iter()
+                .map(|s| (s.0, s.1))
+                .chain(self.ring_pages.iter().copied())
+                .find(|&(o, l)| o <= pos && pos < o + l)
+                .map(|(o, l)| o + l);
+            pos = next.expect("copy reaches device addresses with no memory behind them");
+        }
+    }
+
+    /// Queues a copy of `src` to `dst_offset` on `stream`; mapped memory must cover it.
     /// `pinned` says `src` is page-locked and registered with the device, which lets the copy
     /// run without a staging buffer; `src` must then stay alive until `stream` has run it.
     pub fn copy_from_host(
@@ -1756,7 +1820,7 @@ impl VmmSpanRange {
         if src.is_empty() {
             return Ok(());
         }
-        self.assert_within_one_span(dst_offset, src.len());
+        self.assert_mapped(dst_offset, src.len());
         let rc = unsafe {
             if pinned {
                 (self.backend.hal.memcpy_h2d_async)(
@@ -1781,8 +1845,8 @@ impl VmmSpanRange {
         Ok(())
     }
 
-    /// Queues a copy of bytes `src_offset..src_offset + dst.len()` to `dst` on `stream`; one
-    /// mapped span must cover them. With `pinned`, `dst` must stay alive and untouched until
+    /// Queues a copy of bytes `src_offset..src_offset + dst.len()` to `dst` on `stream`;
+    /// mapped memory must cover them. With `pinned`, `dst` must stay alive and untouched until
     /// `stream` has run the copy.
     pub fn copy_to_host(
         &self,
@@ -1794,7 +1858,7 @@ impl VmmSpanRange {
         if dst.is_empty() {
             return Ok(());
         }
-        self.assert_within_one_span(src_offset, dst.len());
+        self.assert_mapped(src_offset, dst.len());
         let rc = unsafe {
             if pinned {
                 (self.backend.hal.memcpy_d2h_async)(
@@ -1822,6 +1886,7 @@ impl VmmSpanRange {
 
 impl Drop for VmmSpanRange {
     fn drop(&mut self) {
+        self.unmap_ring_pages();
         self.unmap_all();
         let _ = unsafe {
             (self.backend.hal.vmm_range_free)(self.backend.raw.as_ptr(), self.base, self.len)
@@ -2501,7 +2566,8 @@ mod vmm_range_tests {
 
     /// A span keeps its data at its address while its neighbours are unmapped and mapped
     /// again; a run that wraps past the end of a ring reads back contiguously and its
-    /// wrapped part is what the ring's start holds; and both return all their memory.
+    /// wrapped part is what the ring's start holds; ring pages mapped after a span read back
+    /// as one run with it; and all of it returns its memory.
     #[test]
     fn spans_keep_their_address_and_a_ring_run_is_contiguous_across_its_end() {
         if CudaBackend::device_count() == 0 {
@@ -2554,6 +2620,29 @@ mod vmm_range_tests {
                 be.d2h_copy_sync(&mut low, ring.ptr_at(0)).unwrap();
             }
             assert!(low == run[run.len() - wrapped..]);
+
+            // Ring pages 3, 0 and 1 mapped after a span read back as the ring holds them,
+            // across the span's end, and hold no memory of their own.
+            range.unmap_all();
+            range.map(0, gran).unwrap();
+            let head = pattern(gran, 3);
+            range
+                .copy_from_host(0, &head, be.compute_stream(), false)
+                .unwrap();
+            let held = be.allocated_vram_bytes();
+            range.map_ring_pages(gran, &ring, 3, 3).unwrap();
+            assert_eq!(be.allocated_vram_bytes(), held);
+            let tail = pattern(3 * gran, 4);
+            ring.copy_from_host(3 * gran, &tail, be.compute_stream(), false)
+                .unwrap();
+            be.sync_compute().unwrap();
+            let mut back = vec![0u8; gran + 3 * gran];
+            range
+                .copy_to_host(0, &mut back, be.compute_stream(), false)
+                .unwrap();
+            be.sync_compute().unwrap();
+            assert!(back[..gran] == head[..] && back[gran..] == tail[..]);
+            range.unmap_ring_pages();
         }
         assert_eq!(be.allocated_vram_bytes(), before);
     }
