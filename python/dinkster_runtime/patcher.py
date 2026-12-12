@@ -3404,6 +3404,23 @@ def patch_dinkster_model(
 
         return [out_chunks[0], out_chunks[1]]
 
+    def _stock_forward(executor: Any, *args: Any, **kwargs: Any) -> Any:
+        """Runs a call the engine does not take on ComfyUI's own model.
+
+        Sampling was prepared for the engine, which leaves the stock model's weights unloaded,
+        so the first such call of a run loads them the way ComfyUI does; the engine gives up
+        all its device memory to it.
+        """
+        patcher = run_state.get("patcher")
+        if patcher is not None and not run_state.get("stock_loaded"):
+            # The engine computes nothing while the stock model runs, so it holds no device
+            # memory beside it.
+            if hasattr(engine, "park_to_host") and not getattr(engine, "is_parked", True):
+                engine.park_to_host()
+            mm.load_models_gpu([patcher])
+            run_state["stock_loaded"] = True
+        return executor(*args, **kwargs)
+
     def _prepare_sampling_wrapper(
         executor: Any,
         model: Any,
@@ -3414,8 +3431,22 @@ def patch_dinkster_model(
         **kwargs: Any,
     ) -> Any:
         m_opts = model_options if model_options is not None else model.model_options
-        # If a custom per-block Python ControlNet patch is attached, delegate to stock PyTorch prepare_sampling.
-        if m_opts.get("transformer_options", {}).get("patches_replace", {}).get("dit"):
+        run_state["patcher"] = model
+        run_state["stock_loaded"] = False
+        # A per-block patch on the stock model, or a ControlNet on a model whose engine takes no
+        # residuals, means the stock model computes every call: ComfyUI prepares it as usual
+        # and the engine holds no device memory beside it.
+        t_opts_prep = m_opts.get("transformer_options", {})
+        has_control = (is_unet or is_flux) and isinstance(conds, dict) and any(
+            isinstance(c_item, dict) and c_item.get("control") is not None
+            for cond_list in conds.values()
+            if isinstance(cond_list, (list, tuple))
+            for c_item in cond_list
+        )
+        if t_opts_prep.get("patches_replace", {}).get("dit") or has_control:
+            run_state["stock_loaded"] = True
+            if has_control and hasattr(engine, "park_to_host") and not getattr(engine, "is_parked", True):
+                engine.park_to_host()
             return executor(model, noise_shape, conds, model_options=model_options, *args, **kwargs)
 
         # Ensure static `LoraLoader` / `LoraLoaderBypass` patches are compiled even if no per-cond `WeightHook` was present!
@@ -3621,7 +3652,7 @@ def patch_dinkster_model(
     ) -> Any:
         t_opts = transformer_options if transformer_options is not None else {}
         if control is not None or t_opts.get("patches") or t_opts.get("patches_replace"):
-            return executor(x, timesteps, context, y, control, t_opts, **kwargs)
+            return _stock_forward(executor, x, timesteps, context, y, control, t_opts, **kwargs)
         cou = tuple(int(v) for v in (t_opts.get("cond_or_uncond") or ()))
         # Collapse ComfyUI's frame-repeated `[B_cond * F, L, D]` context back to `[B_cond, L, D]`
         # whenever each conditioning lane has a uniform (`shape[0] == 1`) text embedding, enabling
@@ -3667,7 +3698,7 @@ def patch_dinkster_model(
             or t_opts.get("patches_replace")
             or kwargs.get("attention_mask") is not None
         ):
-            return executor(x, timestep, context, y, guidance, ref_latents, control, t_opts, **kwargs)
+            return _stock_forward(executor, x, timestep, context, y, guidance, ref_latents, control, t_opts, **kwargs)
         return engine.forward(x, timestep, context, y=y, guidance=guidance)
 
     def _wan_diffusion_model_wrapper(
@@ -3687,7 +3718,7 @@ def patch_dinkster_model(
             or t_opts.get("patches")
             or t_opts.get("patches_replace")
         ):
-            return executor(x, timestep, context, clip_fea, time_dim_concat, t_opts, **kwargs)
+            return _stock_forward(executor, x, timestep, context, clip_fea, time_dim_concat, t_opts, **kwargs)
         cou = tuple(int(v) for v in (t_opts.get("cond_or_uncond") or ()))
         b_ctx = 1 if context.ndim == 2 else int(context.shape[0])
         l_ctx = int(context.shape[-2])
@@ -3711,7 +3742,8 @@ def patch_dinkster_model(
     ) -> Any:
         t_opts = transformer_options if transformer_options is not None else {}
         if t_opts.get("patches_replace", {}).get("dit"):
-            return executor(
+            return _stock_forward(
+                executor,
                 x,
                 timestep,
                 context,
@@ -3778,7 +3810,8 @@ def patch_dinkster_model(
             or denoise_mask is not None
             or kwargs.get("ref_audio") is not None
         ):
-            return executor(
+            return _stock_forward(
+                executor,
                 x,
                 timestep,
                 context,

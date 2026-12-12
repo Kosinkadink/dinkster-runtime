@@ -196,7 +196,7 @@ def per_step_ms(marks: list[tuple[float, int]]) -> list[float]:
     return out
 
 
-MODEL_FOLDERS = ("diffusion_models", "text_encoders", "vae", "loras", "checkpoints", "latent_upscale_models")
+MODEL_FOLDERS = ("diffusion_models", "text_encoders", "vae", "loras", "checkpoints", "latent_upscale_models", "controlnet")
 
 
 def model_files(spec: dict, models: Path) -> list[Path]:
@@ -370,7 +370,7 @@ def main() -> None:
     paths_yaml.write_text(
         "bench:\n"
         f"  base_path: {models}\n"
-        "  diffusion_models: diffusion_models\n  text_encoders: text_encoders\n  vae: vae\n  loras: loras\n  checkpoints: checkpoints\n  latent_upscale_models: latent_upscale_models\n"
+        "  diffusion_models: diffusion_models\n  text_encoders: text_encoders\n  vae: vae\n  loras: loras\n  checkpoints: checkpoints\n  latent_upscale_models: latent_upscale_models\n  controlnet: controlnet\n"
         "route:\n"
         f"  custom_nodes: {HERE / 'custom_nodes'}\n"
     )
