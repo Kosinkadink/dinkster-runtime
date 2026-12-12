@@ -103,6 +103,36 @@ impl Drop for ArenaPass {
     }
 }
 
+/// A pass over a model's blocks in order, for a model whose pass cannot be written as one
+/// closure a block, as `BlockStreamer::run_all` takes it. See `BlockStreamer::begin_pass`.
+pub struct BlockPass {
+    arena: Arc<SharedArena>,
+    _pass: ArenaPass,
+    compute_stream: *mut c_void,
+    /// The block the work being queued reads.
+    open: Option<usize>,
+}
+
+impl BlockPass {
+    /// Returns the address of block `i`, readable by work queued on the compute stream from
+    /// now until the next call. Blocks are asked for in ascending order, each once.
+    pub fn block(&mut self, i: usize) -> Result<*const c_void> {
+        let mut a = self.arena.0.lock().unwrap();
+        if let Some(prev) = self.open.replace(i) {
+            a.done(prev, self.compute_stream)?;
+        }
+        a.acquire(i, self.compute_stream)
+    }
+
+    /// Ends the pass once the work that reads the last block is queued.
+    pub fn finish(mut self) -> Result<()> {
+        match self.open.take() {
+            Some(last) => self.arena.0.lock().unwrap().done(last, self.compute_stream),
+            None => Ok(()),
+        }
+    }
+}
+
 const MAX_GRAPH_BUCKETS: usize = 8;
 const PREFIX_GRAPH_CHUNK_BLOCKS: usize = 8;
 
@@ -1827,6 +1857,39 @@ impl BlockStreamer {
             run_block(block_idx, ptr, backend)?;
         }
         Ok(())
+    }
+
+    /// Starts a pass in which the caller asks for each block in turn, where `run_all` calls
+    /// the caller back for each. Weights off the device are streamed as in `run_all`; no
+    /// graphs are captured. Only a model whose weights are in the weight arena has such a
+    /// pass.
+    pub fn begin_pass(&mut self) -> Result<BlockPass> {
+        if self.is_parked() {
+            bail!("BlockStreamer is currently parked on host; call resume_from_pinned_host before begin_pass");
+        }
+        self.backend.check_cancelled()?;
+        self.note_pass_shape();
+        if !self.backend.is_capturing_graph() {
+            let _ = self.govern_wddm_spillover(64 << 20)?;
+        }
+        let ResidentStorage::Paged(arena) = &self.resident_storage else {
+            bail!("this model's weights do not all fit on the device and are not in the weight arena, which a pass that asks for its blocks needs");
+        };
+        let arena = Arc::clone(arena);
+        let Some(pass) = self.begin_arena_pass()? else {
+            unreachable!()
+        };
+        let (ws_ptr, ws_cap) = self.backend.workspace_ptr_and_cap();
+        unsafe {
+            dk_set_attention_workspace(ws_ptr, ws_cap);
+        }
+        prewarm_attention_kernels();
+        Ok(BlockPass {
+            arena,
+            _pass: pass,
+            compute_stream: self.backend.compute_stream(),
+            open: None,
+        })
     }
 
     /// Executes all `0..num_blocks` in order, overlapping `dma_stream` lookahead into `slot[0..1]`

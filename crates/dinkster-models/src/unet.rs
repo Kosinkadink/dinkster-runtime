@@ -34,7 +34,7 @@ use dinkster_nn::window_plan::{
     Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
     SequentialWarmupConfig, WindowPlanLayer,
 };
-use dinkster_nn::{par_copy_bytes, BlobBuilder, BlobSink, BlockStreamer};
+use dinkster_nn::{par_copy_bytes, BlobBuilder, BlobSink, BlockPass, BlockStreamer};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use std::collections::HashMap;
@@ -64,13 +64,42 @@ struct KvProjection {
     ctx_fingerprint: u64,
 }
 
-/// Where a pass finds the weights of each section.
-enum SectionWeights<'a> {
-    /// All on the device, at these addresses.
+/// Hands a pass the weights of each unit as the pass reaches it. See
+/// `ConvUNetEngine::unit_starts`.
+struct PassWeights<'a> {
+    unit_starts: &'a [usize],
+    source: UnitSource<'a>,
+    /// The unit last asked for and the address its layer specs are relative to.
+    current: Option<(usize, *const u8)>,
+    /// Set when the pass projects the context as it goes. Streamed weights cross to the
+    /// device once a pass, so a projection of its own would double that.
+    project: Option<&'a KvProjection>,
+}
+
+enum UnitSource<'a> {
+    /// Every unit is on the device, at these addresses.
     Resident(&'a [*const c_void]),
-    /// Some are streamed. The pass also projects the context where one is due: a separate
-    /// projection would stream the weights a second time.
-    Streamed(&'a mut BlockStreamer, Option<&'a KvProjection>),
+    Streamed(BlockPass),
+}
+
+impl PassWeights<'_> {
+    /// The address the layer specs of unit `u` are relative to. Device work queued from now
+    /// until another unit is asked for may read the unit. Units are asked for in ascending
+    /// order.
+    fn unit(&mut self, u: usize) -> Result<*const u8> {
+        if let Some((cur, base)) = self.current {
+            if cur == u {
+                return Ok(base);
+            }
+        }
+        let at = match &mut self.source {
+            UnitSource::Resident(units) => units[u],
+            UnitSource::Streamed(pass) => pass.block(u)?,
+        };
+        let base = (at as *const u8).wrapping_sub(self.unit_starts[u]);
+        self.current = Some((u, base));
+        Ok(base)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -278,6 +307,11 @@ struct SpatialTransformerSpec {
     blocks: Vec<BasicTransformerBlockSpec>,
     proj_out: Conv2dNhwcSpec,
     hook_proj_out: usize,
+    /// Where each block's weights start in the packed blob, then where `proj_out` starts.
+    block_starts: Vec<usize>,
+    /// The engine's unit that holds `norm` and `proj_in`. Each block is the next unit in
+    /// turn, and `proj_out` starts the one after the last block.
+    first_unit: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -709,10 +743,12 @@ fn pack_spatial_transformer(
     };
 
     let mut blocks = Vec::new();
+    let mut block_starts = Vec::new();
     let mut bi = 0usize;
     while st.contains(&format!(
         "{prefix}.transformer_blocks.{bi}.attn1.to_q.weight"
     )) {
+        block_starts.push(builder.next_offset());
         let bpfx = format!("{prefix}.transformer_blocks.{bi}");
         let ldm_b = format!("{ldm_bare}.transformer_blocks.{bi}");
         let diff_b = format!("{diff_bare}.transformer_blocks.{bi}");
@@ -853,6 +889,7 @@ fn pack_spatial_transformer(
         bi += 1;
     }
 
+    block_starts.push(builder.next_offset());
     let proj_out = pack_conv2d_nhwc_bf16(st, &format!("{prefix}.proj_out"), builder)?;
     let hook_proj_out = hook_targets.len();
     hook_targets.push(LayerTargetDesc::single(
@@ -871,6 +908,8 @@ fn pack_spatial_transformer(
         blocks,
         proj_out,
         hook_proj_out,
+        block_starts,
+        first_unit: 0,
     })
 }
 
@@ -1007,13 +1046,18 @@ struct UnetStemHookIds {
 
 pub struct ConvUNetEngine {
     backend: Arc<CudaBackend>,
-    /// The weights, one streamed block per section of a pass: each input block (the first
-    /// with the embeddings), the middle block, each output block, then the output layers.
-    /// `None` only while a pass has taken it out to run.
-    streamer: Option<BlockStreamer>,
-    /// Where each section starts in the offsets the layer specs carry, and where the last
-    /// ends: the specs were packed as one blob, cut into the sections at these offsets.
-    section_bounds: Vec<usize>,
+    /// The weights, cut into the units a pass reads one after another. A section of the
+    /// pass is an input block (the first with the embeddings), the middle block, an output
+    /// block, or the output layers. A section without a transformer is one unit. One with a
+    /// transformer is a unit up to its first transformer block, a unit for each block, and
+    /// a unit for the rest, so the largest unit is a transformer block or a ResBlock and the
+    /// model runs in little more device memory than that.
+    streamer: BlockStreamer,
+    /// Where each unit starts in the offsets the layer specs carry, and where the last
+    /// ends: the specs were packed as one blob, cut into the units at these offsets.
+    unit_starts: Vec<usize>,
+    /// The first unit of each section.
+    section_unit: Vec<usize>,
     in_channels: usize,
     out_channels: usize,
     model_channels: usize,
@@ -1164,9 +1208,8 @@ impl ConvUNetEngine {
             kind: InputBlockKind::ConvStem(stem, hook_stem),
         }];
         let mut cur_ds = 1usize;
-        // The next weight starts at the next multiple of 256, so a section cut there starts
-        // with its first weight at the start of its block.
-        let mut section_bounds = vec![0, builder.len().next_multiple_of(256)];
+        // Where each section after the first starts; the last is the output layers.
+        let mut section_starts = vec![builder.len()];
 
         let mut ib_idx = 1usize;
         let mut down_level = 0usize;
@@ -1198,7 +1241,7 @@ impl ConvUNetEngine {
                     ds_factor: cur_ds,
                     kind: InputBlockKind::DownsampleConv(ds_conv, hook_ds),
                 });
-                section_bounds.push(builder.len().next_multiple_of(256));
+                section_starts.push(builder.len());
                 down_level += 1;
                 stage_in_level = 0;
             } else {
@@ -1246,7 +1289,7 @@ impl ConvUNetEngine {
                         ad_slot: None,
                     },
                 });
-                section_bounds.push(builder.len().next_multiple_of(256));
+                section_starts.push(builder.len());
                 stage_in_level += 1;
             }
             ib_idx += 1;
@@ -1305,7 +1348,7 @@ impl ConvUNetEngine {
             resblock2: mid_rb2,
         };
 
-        section_bounds.push(builder.len().next_multiple_of(256));
+        section_starts.push(builder.len());
         let num_in = input_blocks.len();
         let mut output_blocks = Vec::with_capacity(num_in);
         let mut up_level = 0usize;
@@ -1380,7 +1423,7 @@ impl ConvUNetEngine {
                 ad_slot: None,
                 upsample,
             });
-            section_bounds.push(builder.len().next_multiple_of(256));
+            section_starts.push(builder.len());
             if had_upsample || up_in_level == 2 {
                 up_level += 1;
                 up_in_level = 0;
@@ -1429,28 +1472,49 @@ impl ConvUNetEngine {
         middle_block.ad_slot = Some(next_ad_slot);
 
         let blob_vec = builder.finish_vec();
-        section_bounds.push(blob_vec.len());
-        let section = |k: usize| &blob_vec[section_bounds[k]..section_bounds[k + 1]];
-        let caps: Vec<usize> = (0..section_bounds.len() - 1)
-            .map(|k| section(k).len())
-            .collect();
+        section_starts.insert(0, 0);
+        let mut unit_starts = Vec::new();
+        let mut section_unit = Vec::with_capacity(section_starts.len());
+        {
+            let transformers = input_blocks
+                .iter_mut()
+                .map(|ib| match &mut ib.kind {
+                    InputBlockKind::Stage { transformer, .. } => transformer.as_mut(),
+                    _ => None,
+                })
+                .chain([middle_block.transformer.as_mut()])
+                .chain(output_blocks.iter_mut().map(|ob| ob.transformer.as_mut()))
+                .chain([None]);
+            for (start, transformer) in section_starts.iter().zip(transformers) {
+                section_unit.push(unit_starts.len());
+                unit_starts.push(*start);
+                if let Some(tr) = transformer {
+                    tr.first_unit = unit_starts.len() - 1;
+                    unit_starts.extend_from_slice(&tr.block_starts);
+                }
+            }
+        }
+        unit_starts.push(blob_vec.len());
+        let unit = |u: usize| &blob_vec[unit_starts[u]..unit_starts[u + 1]];
+        let caps: Vec<usize> = (0..unit_starts.len() - 1).map(|u| unit(u).len()).collect();
         let (_, streamer) = BlockStreamer::build_streaming_with_caps(
             backend,
             &caps,
             UNET_ACTIVATION_HEADROOM,
-            |k, sink| {
-                let (_, dst) = sink.alloc_aligned_slice(section(k).len());
-                par_copy_bytes(dst, section(k));
+            |u, sink| {
+                let (_, dst) = sink.alloc_aligned_slice(unit(u).len());
+                par_copy_bytes(dst, unit(u));
                 Ok(())
             },
-            |k| Ok(((), section(k).to_vec())),
+            |u| Ok(((), unit(u).to_vec())),
         )?;
         drop(blob_vec);
 
         Ok(Self {
             backend: Arc::clone(backend),
-            streamer: Some(streamer),
-            section_bounds,
+            streamer,
+            unit_starts,
+            section_unit,
             in_channels,
             out_channels,
             model_channels,
@@ -1590,16 +1654,8 @@ impl ConvUNetEngine {
         }
     }
 
-    fn streamer(&self) -> &BlockStreamer {
-        self.streamer.as_ref().expect("no pass is running")
-    }
-
-    fn streamer_mut(&mut self) -> &mut BlockStreamer {
-        self.streamer.as_mut().expect("no pass is running")
-    }
-
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.streamer().mapped_vmm_bytes()
+        self.streamer.mapped_vmm_bytes()
             + self
                 .animatediff
                 .as_ref()
@@ -2212,67 +2268,56 @@ impl ConvUNetEngine {
         self.cached_l_ctx = p.l_ctx;
     }
 
-    /// The transformer of section `k`, if it has one.
-    fn section_transformer(&self, k: usize) -> Option<&SpatialTransformerSpec> {
-        let num_in = self.input_blocks.len();
-        if k < num_in {
-            match &self.input_blocks[k].kind {
+    /// Every transformer, in the order a pass runs them.
+    fn transformers(&self) -> impl Iterator<Item = &SpatialTransformerSpec> {
+        self.input_blocks
+            .iter()
+            .filter_map(|ib| match &ib.kind {
                 InputBlockKind::Stage { transformer, .. } => transformer.as_ref(),
                 _ => None,
-            }
-        } else if k == num_in {
-            self.middle_block.transformer.as_ref()
-        } else {
-            self.output_blocks
-                .get(k - num_in - 1)
-                .and_then(|ob| ob.transformer.as_ref())
-        }
+            })
+            .chain(self.middle_block.transformer.as_ref())
+            .chain(self.output_blocks.iter().filter_map(|ob| ob.transformer.as_ref()))
     }
 
-    /// The address the layer specs of section `k` are relative to, when the section's
-    /// weights are at `block`.
-    fn section_base(&self, k: usize, block: *const c_void) -> *const u8 {
-        (block as *const u8).wrapping_sub(self.section_bounds[k])
-    }
-
-    /// Projects the `K_ctx, V_ctx` of section `k`, whose weights are relative to `w_base`.
-    unsafe fn project_context_kv(&self, k: usize, w_base: *const u8, p: &KvProjection) -> Result<()> {
-        let Some(st_spec) = self.section_transformer(k) else {
-            return Ok(());
-        };
+    /// Projects the `K_ctx, V_ctx` of transformer block `blk`, whose layer specs are
+    /// relative to `w_base`.
+    unsafe fn project_block_kv(
+        &self,
+        blk: &BasicTransformerBlockSpec,
+        w_base: *const u8,
+        p: &KvProjection,
+    ) -> Result<()> {
         let backend = &self.backend;
         let kv_base = self.ctx_kv_vmm.as_ref().unwrap().as_ptr() as *mut u8;
         let hook_mid_ptr = kv_base.add(p.hook_mid_off) as *mut c_void;
-        let hook_rt_ref = self.hook_rt.as_ref();
-        for blk in &st_spec.blocks {
-            let (k_off, v_off) = self.ctx_kv_offsets[blk.ctx_kv_slot];
-            for (mat, hook, off) in [
-                (&blk.attn2_k, blk.hook_attn2_k, k_off),
-                (&blk.attn2_v, blk.hook_attn2_v, v_off),
-            ] {
-                let dst = kv_base.add(off) as *mut c_void;
-                exec_dense_mat_bf16(
-                    backend,
-                    mat,
-                    w_base,
+        let (k_off, v_off) = self.ctx_kv_offsets[blk.ctx_kv_slot];
+        for (mat, hook, off) in [
+            (&blk.attn2_k, blk.hook_attn2_k, k_off),
+            (&blk.attn2_v, blk.hook_attn2_v, v_off),
+        ] {
+            let dst = kv_base.add(off) as *mut c_void;
+            exec_dense_mat_bf16(
+                backend,
+                mat,
+                w_base,
+                p.context,
+                dst,
+                std::ptr::null(),
+                0.0,
+                p.rows,
+            )?;
+            if let Some(rt) = self.hook_rt.as_ref() {
+                rt.exec_site_idx_bf16(
+                    hook,
                     p.context,
                     dst,
+                    hook_mid_ptr,
+                    p.eff_lanes,
+                    p.tok_per_lane,
                     std::ptr::null(),
-                    0.0,
-                    p.rows,
+                    false,
                 )?;
-                if let Some(rt) = hook_rt_ref {
-                    rt.exec_site_idx_bf16(
-                        hook,
-                        p.context,
-                        dst,
-                        hook_mid_ptr,
-                        p.eff_lanes,
-                        p.tok_per_lane,
-                        std::ptr::null(),
-                        false,
-                    )?;
-                }
             }
         }
         Ok(())
@@ -2439,11 +2484,14 @@ impl ConvUNetEngine {
         Ok(())
     }
 
+    /// `weights(0)` is the address the specs of `norm` and `proj_in` are relative to,
+    /// `weights(1 + i)` that of block `i` and `weights(1 + blocks.len())` that of `proj_out`.
+    /// Each is asked for as the pass reaches it, and `project` runs on each block first.
     #[allow(clippy::too_many_arguments)]
     unsafe fn exec_spatial_transformer(
         backend: &CudaBackend,
         st_spec: &SpatialTransformerSpec,
-        w_base: *const u8,
+        weights: &mut dyn FnMut(usize) -> Result<*const u8>,
         kv_base: *const u8,
         kv_offsets: &[(usize, usize)],
         ctx_in_bf16: *const c_void,
@@ -2463,6 +2511,7 @@ impl ConvUNetEngine {
         hook_rt: Option<&AdapterHookRuntime>,
         hook_mid: *mut c_void,
         attn_hooks: &[*mut (dyn UnetAttentionHook + 'static)],
+        project: Option<&dyn Fn(&BasicTransformerBlockSpec, *const u8) -> Result<()>>,
     ) -> Result<()> {
         let s = h * w;
         let rows = n * s;
@@ -2470,6 +2519,7 @@ impl ConvUNetEngine {
         let tok_per_lane = rows / bl;
         let stream = backend.compute_stream();
 
+        let w_base = weights(0)?;
         exec_groupnorm_nhwc_bf16(backend, &st_spec.norm, w_base, x_in, seq_tmp, n, s, false);
         exec_conv2d_nhwc_bf16_hooked(
             backend,
@@ -2492,7 +2542,11 @@ impl ConvUNetEngine {
             hook_rt.map(|rt| (rt, st_spec.hook_proj_in, hook_mid, bl)),
         )?;
 
-        for blk in &st_spec.blocks {
+        for (bi, blk) in st_spec.blocks.iter().enumerate() {
+            let w_base = weights(1 + bi)?;
+            if let Some(project) = project {
+                project(blk, w_base)?;
+            }
             let dim = blk.dim;
             // 1. Self-Attention (`attn1`) with fused `[3 * dim, dim]` QKV GEMM
             exec_layernorm_bf16(backend, &blk.norm1, w_base, seq_cur, seq_tmp, rows);
@@ -2866,6 +2920,7 @@ impl ConvUNetEngine {
             }
         }
 
+        let w_base = weights(1 + st_spec.blocks.len())?;
         exec_conv2d_nhwc_bf16_hooked(
             backend,
             &st_spec.proj_out,
@@ -3126,7 +3181,7 @@ impl ConvUNetEngine {
     #[allow(clippy::too_many_arguments)]
     unsafe fn run_core_nhwc_body(
         &self,
-        weights: SectionWeights<'_>,
+        weights: &mut PassWeights<'_>,
         s_base: *mut u8,
         off_in_nhwc: usize,
         off_out_nhwc: usize,
@@ -3148,6 +3203,16 @@ impl ConvUNetEngine {
     ) -> Result<()> {
         let backend = &self.backend;
         let stream = backend.compute_stream();
+        let num_in = self.input_blocks.len();
+        // The address the layer specs of the unit being run are relative to.
+        let mut w_base = weights.unit(0)?;
+        let kv_projection = weights.project;
+        let project_block = |blk: &BasicTransformerBlockSpec, w_base: *const u8| match kv_projection {
+            Some(p) => self.project_block_kv(blk, w_base, p),
+            None => Ok(()),
+        };
+        let project: Option<&dyn Fn(&BasicTransformerBlockSpec, *const u8) -> Result<()>> =
+            kv_projection.map(|_| &project_block as _);
         let kv_base = self
             .ctx_kv_vmm
             .as_ref()
@@ -3173,6 +3238,96 @@ impl ConvUNetEngine {
         let im2col = s_base.add(off_im2col) as *mut c_void;
 
         let t_lanes = b_lanes.min(n_t.max(1));
+        // 1. Timestep (+ optional SDXL ADM `y`) embedding -> `silu_emb` in `emb_a`
+        exec_dense_mat_bf16(
+            backend,
+            &self.time_embed_0,
+            w_base,
+            t_sin,
+            emb_a,
+            std::ptr::null(),
+            0.0,
+            n_t,
+        )?;
+        if let Some(rt) = hook_rt_ref {
+            rt.exec_site_idx_bf16(
+                self.stem_hook_ids.time_0,
+                t_sin,
+                emb_a,
+                hook_mid,
+                t_lanes,
+                n_t / t_lanes,
+                std::ptr::null(),
+                false,
+            )?;
+        }
+        dk_silu_bf16(emb_a, emb_a, (n_t * self.time_embed_dim) as i64, stream);
+        exec_dense_mat_bf16(
+            backend,
+            &self.time_embed_2,
+            w_base,
+            emb_a,
+            emb_b,
+            std::ptr::null(),
+            0.0,
+            n_t,
+        )?;
+        if let Some(rt) = hook_rt_ref {
+            rt.exec_site_idx_bf16(
+                self.stem_hook_ids.time_2,
+                emb_a,
+                emb_b,
+                hook_mid,
+                t_lanes,
+                n_t / t_lanes,
+                std::ptr::null(),
+                false,
+            )?;
+        }
+
+        if let (Some(y_off), Some(l0), Some(l2)) =
+            (off_y_adm_bf16, &self.label_emb_0, &self.label_emb_2)
+        {
+            let y_ptr = s_base.add(y_off) as *const c_void;
+            exec_dense_mat_bf16(
+                backend,
+                l0,
+                w_base,
+                y_ptr,
+                emb_a,
+                std::ptr::null(),
+                0.0,
+                n_t,
+            )?;
+            if let (Some(rt), Some(hid0)) = (hook_rt_ref, self.stem_hook_ids.label_0) {
+                rt.exec_site_idx_bf16(
+                    hid0,
+                    y_ptr,
+                    emb_a,
+                    hook_mid,
+                    t_lanes,
+                    n_t / t_lanes,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
+            dk_silu_bf16(emb_a, emb_a, (n_t * self.time_embed_dim) as i64, stream);
+            exec_dense_mat_bf16(backend, l2, w_base, emb_a, emb_b, emb_b, 1.0, n_t)?;
+            if let (Some(rt), Some(hid2)) = (hook_rt_ref, self.stem_hook_ids.label_2) {
+                rt.exec_site_idx_bf16(
+                    hid2,
+                    emb_a,
+                    emb_b,
+                    hook_mid,
+                    t_lanes,
+                    n_t / t_lanes,
+                    std::ptr::null(),
+                    false,
+                )?;
+            }
+        }
+        // Precompute `silu(emb)` once for all 25 ResBlocks!
+        dk_silu_bf16(emb_b, emb_a, (n_t * self.time_embed_dim) as i64, stream);
         let silu_emb = emb_a as *const c_void;
 
         let ad_ref = self.animatediff.as_ref();
@@ -3191,404 +3346,97 @@ impl ConvUNetEngine {
         let mut cur_ptr = in_nhwc;
         let mut cur_h = h_in;
         let mut cur_w = w_in;
-        let mut mid_cur: *mut c_void = work0;
-        let mut mid_alt: *mut c_void = work1;
-        let mut cur_c = 0usize;
-        let num_in = self.input_blocks.len();
-        let num_out = self.output_blocks.len();
-        let hoist = match &weights {
-            SectionWeights::Streamed(_, hoist) => *hoist,
-            SectionWeights::Resident(_) => None,
-        };
-
-        // Section `k` of the pass, with its layer specs relative to `w_base`. The sections
-        // run in order, each once.
-        let mut run_section = |k: usize, w_base: *const u8| -> Result<()> {
-            if let Some(p) = hoist {
-                self.project_context_kv(k, w_base, p)?;
-            }
-            if k == 0 {
-                // 1. Timestep (+ optional SDXL ADM `y`) embedding -> `silu_emb` in `emb_a`
-                exec_dense_mat_bf16(
-                    backend,
-                    &self.time_embed_0,
-                    w_base,
-                    t_sin,
-                    emb_a,
-                    std::ptr::null(),
-                    0.0,
-                    n_t,
-                )?;
-                if let Some(rt) = hook_rt_ref {
-                    rt.exec_site_idx_bf16(
-                        self.stem_hook_ids.time_0,
-                        t_sin,
-                        emb_a,
-                        hook_mid,
-                        t_lanes,
-                        n_t / t_lanes,
-                        std::ptr::null(),
-                        false,
-                    )?;
-                }
-                dk_silu_bf16(emb_a, emb_a, (n_t * self.time_embed_dim) as i64, stream);
-                exec_dense_mat_bf16(
-                    backend,
-                    &self.time_embed_2,
-                    w_base,
-                    emb_a,
-                    emb_b,
-                    std::ptr::null(),
-                    0.0,
-                    n_t,
-                )?;
-                if let Some(rt) = hook_rt_ref {
-                    rt.exec_site_idx_bf16(
-                        self.stem_hook_ids.time_2,
-                        emb_a,
-                        emb_b,
-                        hook_mid,
-                        t_lanes,
-                        n_t / t_lanes,
-                        std::ptr::null(),
-                        false,
-                    )?;
-                }
-
-                if let (Some(y_off), Some(l0), Some(l2)) =
-                    (off_y_adm_bf16, &self.label_emb_0, &self.label_emb_2)
-                {
-                    let y_ptr = s_base.add(y_off) as *const c_void;
-                    exec_dense_mat_bf16(
+        for (id, ib) in self.input_blocks.iter().enumerate() {
+            w_base = weights.unit(self.section_unit[id])?;
+            let hs_dst = s_base.add(hs_offsets[id]) as *mut c_void;
+            match &ib.kind {
+                InputBlockKind::ConvStem(stem, h_stem) => {
+                    exec_conv2d_nhwc_bf16_hooked(
                         backend,
-                        l0,
+                        stem,
                         w_base,
-                        y_ptr,
-                        emb_a,
+                        cur_ptr,
+                        im2col,
+                        hs_dst,
                         std::ptr::null(),
                         0.0,
-                        n_t,
-                    )?;
-                    if let (Some(rt), Some(hid0)) = (hook_rt_ref, self.stem_hook_ids.label_0) {
-                        rt.exec_site_idx_bf16(
-                            hid0,
-                            y_ptr,
-                            emb_a,
-                            hook_mid,
-                            t_lanes,
-                            n_t / t_lanes,
-                            std::ptr::null(),
-                            false,
-                        )?;
-                    }
-                    dk_silu_bf16(emb_a, emb_a, (n_t * self.time_embed_dim) as i64, stream);
-                    exec_dense_mat_bf16(backend, l2, w_base, emb_a, emb_b, emb_b, 1.0, n_t)?;
-                    if let (Some(rt), Some(hid2)) = (hook_rt_ref, self.stem_hook_ids.label_2) {
-                        rt.exec_site_idx_bf16(
-                            hid2,
-                            emb_a,
-                            emb_b,
-                            hook_mid,
-                            t_lanes,
-                            n_t / t_lanes,
-                            std::ptr::null(),
-                            false,
-                        )?;
-                    }
-                }
-                // Precompute `silu(emb)` once for all 25 ResBlocks!
-                dk_silu_bf16(emb_b, emb_a, (n_t * self.time_embed_dim) as i64, stream);
-            }
-            if k < num_in {
-                let (id, ib) = (k, &self.input_blocks[k]);
-                let hs_dst = s_base.add(hs_offsets[id]) as *mut c_void;
-                match &ib.kind {
-                    InputBlockKind::ConvStem(stem, h_stem) => {
-                        exec_conv2d_nhwc_bf16_hooked(
-                            backend,
-                            stem,
-                            w_base,
-                            cur_ptr,
-                            im2col,
-                            hs_dst,
-                            std::ptr::null(),
-                            0.0,
-                            n,
-                            cur_h,
-                            cur_w,
-                            cur_h,
-                            cur_w,
-                            1,
-                            1,
-                            1,
-                            1,
-                            hook_rt_ref.map(|rt| (rt, *h_stem, hook_mid, b_lanes)),
-                        )?;
-                    }
-                    InputBlockKind::DownsampleConv(ds_conv, h_ds) => {
-                        let next_h = (cur_h + 1) / 2;
-                        let next_w = (cur_w + 1) / 2;
-                        exec_conv2d_nhwc_bf16_hooked(
-                            backend,
-                            ds_conv,
-                            w_base,
-                            cur_ptr,
-                            im2col,
-                            hs_dst,
-                            std::ptr::null(),
-                            0.0,
-                            n,
-                            cur_h,
-                            cur_w,
-                            next_h,
-                            next_w,
-                            2,
-                            2,
-                            1,
-                            1,
-                            hook_rt_ref.map(|rt| (rt, *h_ds, hook_mid, b_lanes)),
-                        )?;
-                        cur_h = next_h;
-                        cur_w = next_w;
-                    }
-                    InputBlockKind::DownsampleAvgPool { channels } => {
-                        dk_avgpool2x_nhwc_bf16(
-                            cur_ptr,
-                            hs_dst,
-                            n as i32,
-                            cur_h as i32,
-                            cur_w as i32,
-                            *channels as i32,
-                            stream,
-                        );
-                        cur_h /= 2;
-                        cur_w /= 2;
-                    }
-                    InputBlockKind::Stage {
-                        resblock,
-                        transformer,
-                        ad_slot,
-                    } => {
-                        let has_ad = ad_ref
-                            .and_then(|a| ad_slot.and_then(|si| a.modules.get(si)))
-                            .is_some()
-                            && video_frames > 1;
-                        let rb_dst = if transformer.is_some() || has_ad {
-                            work0
-                        } else {
-                            hs_dst
-                        };
-                        Self::exec_unet_resblock(
-                            backend,
-                            resblock,
-                            w_base,
-                            cur_ptr,
-                            silu_emb,
-                            n_t,
-                            emb_b,
-                            work1,
-                            work2,
-                            im2col,
-                            rb_dst,
-                            n,
-                            cur_h,
-                            cur_w,
-                            b_lanes,
-                            hook_rt_ref,
-                            hook_mid,
-                        )?;
-                        let mut stage_cur = rb_dst;
-                        if let Some(tr) = transformer {
-                            let tr_dst = if has_ad { work1 } else { hs_dst };
-                            Self::exec_spatial_transformer(
-                                backend,
-                                tr,
-                                w_base,
-                                kv_base,
-                                &self.ctx_kv_offsets,
-                                ctx_in_ptr,
-                                b_ctx,
-                                l_ctx,
-                                stage_cur,
-                                work2,
-                                work3,
-                                work5,
-                                work6,
-                                tr_dst,
-                                n,
-                                cur_h,
-                                cur_w,
-                                b_lanes,
-                                video_frames,
-                                hook_rt_ref,
-                                hook_mid,
-                                &self.attn_hooks,
-                            )?;
-                            stage_cur = tr_dst;
-                        }
-                        if has_ad {
-                            let tm = &ad_ref.unwrap().modules[ad_slot.unwrap()];
-                            Self::exec_temporal_module(
-                                backend,
-                                tm,
-                                ad_w_base,
-                                ad_effect,
-                                ad_scale,
-                                video_frames,
-                                stage_cur,
-                                work2,
-                                work3,
-                                work4,
-                                im2col,
-                                work5,
-                                work6,
-                                hs_dst,
-                                n,
-                                cur_h,
-                                cur_w,
-                            )?;
-                        }
-                        for &hk_ptr in &self.attn_hooks {
-                            (&mut *hk_ptr).on_stage_adain(
-                                backend,
-                                stage_adain_idx,
-                                hs_dst,
-                                n,
-                                cur_h,
-                                cur_w,
-                                ib.c_out,
-                                b_lanes,
-                                video_frames,
-                            )?;
-                        }
-                        stage_adain_idx += 1;
-                    }
-                }
-                // Optional `T2I-Adapter` / `input` control residual injection (`openaimodel.py:880` right before `hs.append(h)`)
-                if let Some(Some((ctrl_in_addr, ctrl_in_scale))) = self.control_input_slots.get(id) {
-                    dk_scaled_add_bf16(
-                        hs_dst,
-                        *ctrl_in_addr as *const c_void,
-                        *ctrl_in_scale,
-                        (n * cur_h * cur_w * ib.c_out) as i64,
-                        stream,
-                    );
-                }
-                if let Some(ops) = self.modulated_input_ops.get(id) {
-                    let f_eff = video_frames.max(1);
-                    let s_elems = cur_h * cur_w * ib.c_out;
-                    for op in ops {
-                        (&*op.table_ptr).accumulate_into_bf16(
-                            op.src_bf16_addr as *const c_void,
-                            if op.src_b == n {
-                                f_eff * s_elems
-                            } else {
-                                s_elems
-                            },
-                            hs_dst,
-                            f_eff * s_elems,
-                            0,
-                            op.block_idx,
-                            b_lanes,
-                            if op.src_b == n { b_lanes } else { 1 },
-                            f_eff,
-                            cur_h,
-                            cur_w,
-                            ib.c_out,
-                            true,
-                        );
-                    }
-                }
-                cur_ptr = hs_dst as *const c_void;
-            } else if k == num_in {
-                // 3. `middle_block`: `ResBlock1 -> (optional SpatialTransformer) -> (optional AnimateDiff mid) -> ResBlock2`
-                Self::exec_unet_resblock(
-                    backend,
-                    &self.middle_block.resblock1,
-                    w_base,
-                    cur_ptr,
-                    silu_emb,
-                    n_t,
-                    emb_b,
-                    work1,
-                    work2,
-                    im2col,
-                    work0,
-                    n,
-                    cur_h,
-                    cur_w,
-                    b_lanes,
-                    hook_rt_ref,
-                    hook_mid,
-                )?;
-                mid_cur = work0;
-                mid_alt = work1;
-                if let Some(tr) = &self.middle_block.transformer {
-                    Self::exec_spatial_transformer(
-                        backend,
-                        tr,
-                        w_base,
-                        kv_base,
-                        &self.ctx_kv_offsets,
-                        ctx_in_ptr,
-                        b_ctx,
-                        l_ctx,
-                        mid_cur,
-                        work2,
-                        work3,
-                        work5,
-                        work6,
-                        mid_alt,
                         n,
                         cur_h,
                         cur_w,
-                        b_lanes,
-                        video_frames,
-                        hook_rt_ref,
-                        hook_mid,
-                        &self.attn_hooks,
+                        cur_h,
+                        cur_w,
+                        1,
+                        1,
+                        1,
+                        1,
+                        hook_rt_ref.map(|rt| (rt, *h_stem, hook_mid, b_lanes)),
                     )?;
-                    std::mem::swap(&mut mid_cur, &mut mid_alt);
                 }
-                if let (Some(ad), Some(si)) = (ad_ref, self.middle_block.ad_slot) {
-                    if let Some(tm) = ad.modules.get(si) {
-                        if video_frames > 1 {
-                            Self::exec_temporal_module(
-                                backend,
-                                tm,
-                                ad_w_base,
-                                ad_effect,
-                                ad_scale,
-                                video_frames,
-                                mid_cur,
-                                work2,
-                                work3,
-                                work4,
-                                im2col,
-                                work5,
-                                work6,
-                                mid_alt,
-                                n,
-                                cur_h,
-                                cur_w,
-                            )?;
-                            std::mem::swap(&mut mid_cur, &mut mid_alt);
-                        }
-                    }
+                InputBlockKind::DownsampleConv(ds_conv, h_ds) => {
+                    let next_h = (cur_h + 1) / 2;
+                    let next_w = (cur_w + 1) / 2;
+                    exec_conv2d_nhwc_bf16_hooked(
+                        backend,
+                        ds_conv,
+                        w_base,
+                        cur_ptr,
+                        im2col,
+                        hs_dst,
+                        std::ptr::null(),
+                        0.0,
+                        n,
+                        cur_h,
+                        cur_w,
+                        next_h,
+                        next_w,
+                        2,
+                        2,
+                        1,
+                        1,
+                        hook_rt_ref.map(|rt| (rt, *h_ds, hook_mid, b_lanes)),
+                    )?;
+                    cur_h = next_h;
+                    cur_w = next_w;
                 }
-                if let Some(rb2) = &self.middle_block.resblock2 {
+                InputBlockKind::DownsampleAvgPool { channels } => {
+                    dk_avgpool2x_nhwc_bf16(
+                        cur_ptr,
+                        hs_dst,
+                        n as i32,
+                        cur_h as i32,
+                        cur_w as i32,
+                        *channels as i32,
+                        stream,
+                    );
+                    cur_h /= 2;
+                    cur_w /= 2;
+                }
+                InputBlockKind::Stage {
+                    resblock,
+                    transformer,
+                    ad_slot,
+                } => {
+                    let has_ad = ad_ref
+                        .and_then(|a| ad_slot.and_then(|si| a.modules.get(si)))
+                        .is_some()
+                        && video_frames > 1;
+                    let rb_dst = if transformer.is_some() || has_ad {
+                        work0
+                    } else {
+                        hs_dst
+                    };
                     Self::exec_unet_resblock(
                         backend,
-                        rb2,
+                        resblock,
                         w_base,
-                        mid_cur,
+                        cur_ptr,
                         silu_emb,
                         n_t,
                         emb_b,
+                        work1,
                         work2,
-                        work3,
                         im2col,
-                        mid_alt,
+                        rb_dst,
                         n,
                         cur_h,
                         cur_w,
@@ -3596,44 +3444,88 @@ impl ConvUNetEngine {
                         hook_rt_ref,
                         hook_mid,
                     )?;
-                    std::mem::swap(&mut mid_cur, &mut mid_alt);
+                    let mut stage_cur = rb_dst;
+                    if let Some(tr) = transformer {
+                        let tr_dst = if has_ad { work1 } else { hs_dst };
+                        Self::exec_spatial_transformer(
+                            backend,
+                            tr,
+                            &mut |part| weights.unit(tr.first_unit + part),
+                            kv_base,
+                            &self.ctx_kv_offsets,
+                            ctx_in_ptr,
+                            b_ctx,
+                            l_ctx,
+                            stage_cur,
+                            work2,
+                            work3,
+                            work5,
+                            work6,
+                            tr_dst,
+                            n,
+                            cur_h,
+                            cur_w,
+                            b_lanes,
+                            video_frames,
+                            hook_rt_ref,
+                            hook_mid,
+                            &self.attn_hooks,
+                            project,
+                        )?;
+                        stage_cur = tr_dst;
+                    }
+                    if has_ad {
+                        let tm = &ad_ref.unwrap().modules[ad_slot.unwrap()];
+                        Self::exec_temporal_module(
+                            backend,
+                            tm,
+                            ad_w_base,
+                            ad_effect,
+                            ad_scale,
+                            video_frames,
+                            stage_cur,
+                            work2,
+                            work3,
+                            work4,
+                            im2col,
+                            work5,
+                            work6,
+                            hs_dst,
+                            n,
+                            cur_h,
+                            cur_w,
+                        )?;
+                    }
+                    for &hk_ptr in &self.attn_hooks {
+                        (&mut *hk_ptr).on_stage_adain(
+                            backend,
+                            stage_adain_idx,
+                            hs_dst,
+                            n,
+                            cur_h,
+                            cur_w,
+                            ib.c_out,
+                            b_lanes,
+                            video_frames,
+                        )?;
+                    }
+                    stage_adain_idx += 1;
                 }
-
-                // 4. `output_blocks`: `cat(h, hs.pop()) -> ResBlock -> (optional SpatialTransformer) -> (optional AnimateDiff) -> (optional Upsample)`
-                cur_c = self
-                    .middle_block
-                    .resblock2
-                    .as_ref()
-                    .map(|r| r.c_out)
-                    .unwrap_or(self.middle_block.resblock1.c_out);
-
-                for &hk_ptr in &self.attn_hooks {
-                    (&mut *hk_ptr).on_stage_adain(
-                        backend,
-                        stage_adain_idx,
-                        mid_cur,
-                        n,
-                        cur_h,
-                        cur_w,
-                        cur_c,
-                        b_lanes,
-                        video_frames,
-                    )?;
-                }
-                stage_adain_idx += 1;
-
-                if let Some((ctrl_mid_addr, ctrl_mid_scale)) = self.control_middle_slot {
-                    dk_scaled_add_bf16(
-                        mid_cur,
-                        ctrl_mid_addr as *const c_void,
-                        ctrl_mid_scale,
-                        (n * cur_h * cur_w * cur_c) as i64,
-                        stream,
-                    );
-                }
-                for op in &self.modulated_middle_ops {
-                    let f_eff = video_frames.max(1);
-                    let s_elems = cur_h * cur_w * cur_c;
+            }
+            // Optional `T2I-Adapter` / `input` control residual injection (`openaimodel.py:880` right before `hs.append(h)`)
+            if let Some(Some((ctrl_in_addr, ctrl_in_scale))) = self.control_input_slots.get(id) {
+                dk_scaled_add_bf16(
+                    hs_dst,
+                    *ctrl_in_addr as *const c_void,
+                    *ctrl_in_scale,
+                    (n * cur_h * cur_w * ib.c_out) as i64,
+                    stream,
+                );
+            }
+            if let Some(ops) = self.modulated_input_ops.get(id) {
+                let f_eff = video_frames.max(1);
+                let s_elems = cur_h * cur_w * ib.c_out;
+                for op in ops {
                     (&*op.table_ptr).accumulate_into_bf16(
                         op.src_bf16_addr as *const c_void,
                         if op.src_b == n {
@@ -3641,7 +3533,7 @@ impl ConvUNetEngine {
                         } else {
                             s_elems
                         },
-                        mid_cur,
+                        hs_dst,
                         f_eff * s_elems,
                         0,
                         op.block_idx,
@@ -3650,241 +3542,385 @@ impl ConvUNetEngine {
                         f_eff,
                         cur_h,
                         cur_w,
-                        cur_c,
+                        ib.c_out,
                         true,
                     );
                 }
-            } else if k <= num_in + num_out {
-                let ob = &self.output_blocks[k - num_in - 1];
-                let skip_mut_ptr = s_base.add(hs_offsets[ob.skip_idx]) as *mut c_void;
-                if let Some(Some((ctrl_out_addr, ctrl_out_scale))) =
-                    self.control_output_slots.get(ob.skip_idx)
-                {
-                    dk_scaled_add_bf16(
-                        skip_mut_ptr,
-                        *ctrl_out_addr as *const c_void,
-                        *ctrl_out_scale,
-                        (n * cur_h * cur_w * ob.skip_c) as i64,
-                        stream,
-                    );
-                }
-                if let Some(ops) = self.modulated_output_ops.get(ob.skip_idx) {
-                    let f_eff = video_frames.max(1);
-                    let s_elems = cur_h * cur_w * ob.skip_c;
-                    for op in ops {
-                        (&*op.table_ptr).accumulate_into_bf16(
-                            op.src_bf16_addr as *const c_void,
-                            if op.src_b == n {
-                                f_eff * s_elems
-                            } else {
-                                s_elems
-                            },
-                            skip_mut_ptr,
-                            f_eff * s_elems,
-                            0,
-                            op.block_idx,
-                            b_lanes,
-                            if op.src_b == n { b_lanes } else { 1 },
-                            f_eff,
-                            cur_h,
-                            cur_w,
-                            ob.skip_c,
-                            true,
-                        );
-                    }
-                }
-                let skip_ptr = skip_mut_ptr as *const c_void;
-                dk_concat_last_dim_bf16(
-                    mid_cur,
-                    cur_c as i32,
-                    skip_ptr,
-                    ob.skip_c as i32,
-                    work4,
-                    (n * cur_h * cur_w) as i64,
-                    stream,
-                );
-                Self::exec_unet_resblock(
-                    backend,
-                    &ob.resblock,
-                    w_base,
-                    work4,
-                    silu_emb,
-                    n_t,
-                    emb_b,
-                    work2,
-                    work3,
-                    im2col,
-                    mid_alt,
-                    n,
-                    cur_h,
-                    cur_w,
-                    b_lanes,
-                    hook_rt_ref,
-                    hook_mid,
-                )?;
-                std::mem::swap(&mut mid_cur, &mut mid_alt);
-                cur_c = ob.c_out;
+            }
+            cur_ptr = hs_dst as *const c_void;
+        }
 
-                if let Some(tr) = &ob.transformer {
-                    Self::exec_spatial_transformer(
+        // 3. `middle_block`: `ResBlock1 -> (optional SpatialTransformer) -> (optional AnimateDiff mid) -> ResBlock2`
+        w_base = weights.unit(self.section_unit[num_in])?;
+        Self::exec_unet_resblock(
+            backend,
+            &self.middle_block.resblock1,
+            w_base,
+            cur_ptr,
+            silu_emb,
+            n_t,
+            emb_b,
+            work1,
+            work2,
+            im2col,
+            work0,
+            n,
+            cur_h,
+            cur_w,
+            b_lanes,
+            hook_rt_ref,
+            hook_mid,
+        )?;
+        let mut mid_cur: *mut c_void = work0;
+        let mut mid_alt: *mut c_void = work1;
+        if let Some(tr) = &self.middle_block.transformer {
+            Self::exec_spatial_transformer(
+                backend,
+                tr,
+                &mut |part| weights.unit(tr.first_unit + part),
+                kv_base,
+                &self.ctx_kv_offsets,
+                ctx_in_ptr,
+                b_ctx,
+                l_ctx,
+                mid_cur,
+                work2,
+                work3,
+                work5,
+                work6,
+                mid_alt,
+                n,
+                cur_h,
+                cur_w,
+                b_lanes,
+                video_frames,
+                hook_rt_ref,
+                hook_mid,
+                &self.attn_hooks,
+                project,
+            )?;
+            w_base = weights.unit(tr.first_unit + tr.blocks.len() + 1)?;
+            std::mem::swap(&mut mid_cur, &mut mid_alt);
+        }
+        if let (Some(ad), Some(si)) = (ad_ref, self.middle_block.ad_slot) {
+            if let Some(tm) = ad.modules.get(si) {
+                if video_frames > 1 {
+                    Self::exec_temporal_module(
                         backend,
-                        tr,
-                        w_base,
-                        kv_base,
-                        &self.ctx_kv_offsets,
-                        ctx_in_ptr,
-                        b_ctx,
-                        l_ctx,
+                        tm,
+                        ad_w_base,
+                        ad_effect,
+                        ad_scale,
+                        video_frames,
                         mid_cur,
                         work2,
                         work3,
+                        work4,
+                        im2col,
                         work5,
                         work6,
                         mid_alt,
                         n,
                         cur_h,
                         cur_w,
-                        b_lanes,
-                        video_frames,
-                        hook_rt_ref,
-                        hook_mid,
-                        &self.attn_hooks,
                     )?;
                     std::mem::swap(&mut mid_cur, &mut mid_alt);
-                }
-                for &hk_ptr in &self.attn_hooks {
-                    (&mut *hk_ptr).on_stage_adain(
-                        backend,
-                        stage_adain_idx,
-                        mid_cur,
-                        n,
-                        cur_h,
-                        cur_w,
-                        cur_c,
-                        b_lanes,
-                        video_frames,
-                    )?;
-                }
-                stage_adain_idx += 1;
-
-                if let (Some(ad), Some(si)) = (ad_ref, ob.ad_slot) {
-                    if let Some(tm) = ad.modules.get(si) {
-                        if video_frames > 1 {
-                            Self::exec_temporal_module(
-                                backend,
-                                tm,
-                                ad_w_base,
-                                ad_effect,
-                                ad_scale,
-                                video_frames,
-                                mid_cur,
-                                work2,
-                                work3,
-                                work4,
-                                im2col,
-                                work5,
-                                work6,
-                                mid_alt,
-                                n,
-                                cur_h,
-                                cur_w,
-                            )?;
-                            std::mem::swap(&mut mid_cur, &mut mid_alt);
-                        }
-                    }
-                }
-
-                if let Some(up_opt) = &ob.upsample {
-                    dk_upsample2x_nearest_nhwc_bf16(
-                        mid_cur,
-                        mid_alt,
-                        n as i32,
-                        cur_h as i32,
-                        cur_w as i32,
-                        cur_c as i32,
-                        stream,
-                    );
-                    std::mem::swap(&mut mid_cur, &mut mid_alt);
-                    cur_h *= 2;
-                    cur_w *= 2;
-                    if let Some((up_conv, h_up)) = up_opt {
-                        exec_conv2d_nhwc_bf16_hooked(
-                            backend,
-                            up_conv,
-                            w_base,
-                            mid_cur,
-                            im2col,
-                            mid_alt,
-                            std::ptr::null(),
-                            0.0,
-                            n,
-                            cur_h,
-                            cur_w,
-                            cur_h,
-                            cur_w,
-                            1,
-                            1,
-                            1,
-                            1,
-                            hook_rt_ref.map(|rt| (rt, *h_up, hook_mid, b_lanes)),
-                        )?;
-                        std::mem::swap(&mut mid_cur, &mut mid_alt);
-                        cur_c = up_conv.c_out;
-                    }
-                }
-            } else {
-                // 5. Final `out.0` (`GroupNorm`) + `SiLU` + `out.2` (`3x3` Conv2d) -> `out_nhwc`
-                exec_groupnorm_nhwc_bf16(
-                    backend,
-                    &self.out_norm,
-                    w_base,
-                    mid_cur,
-                    mid_alt,
-                    n,
-                    cur_h * cur_w,
-                    true,
-                );
-                exec_conv2d_nhwc_bf16_hooked(
-                    backend,
-                    &self.out_conv,
-                    w_base,
-                    mid_alt,
-                    im2col,
-                    out_nhwc,
-                    std::ptr::null(),
-                    0.0,
-                    n,
-                    cur_h,
-                    cur_w,
-                    cur_h,
-                    cur_w,
-                    1,
-                    1,
-                    1,
-                    1,
-                    hook_rt_ref.map(|rt| (rt, self.stem_hook_ids.out_conv, hook_mid, b_lanes)),
-                )?;
-            }
-            Ok(())
-        };
-
-        match weights {
-            SectionWeights::Resident(blocks) => {
-                for (k, &block) in blocks.iter().enumerate() {
-                    run_section(k, self.section_base(k, block))?;
-                }
-            }
-            SectionWeights::Streamed(streamer, _) => {
-                let mut ran = 0usize;
-                streamer.run_all(None, |k, block, _| {
-                    ran += 1;
-                    run_section(k, self.section_base(k, block))
-                })?;
-                if ran != num_in + num_out + 2 {
-                    bail!("the UNet ran {ran} of its {} sections", num_in + num_out + 2);
                 }
             }
         }
+        if let Some(rb2) = &self.middle_block.resblock2 {
+            Self::exec_unet_resblock(
+                backend,
+                rb2,
+                w_base,
+                mid_cur,
+                silu_emb,
+                n_t,
+                emb_b,
+                work2,
+                work3,
+                im2col,
+                mid_alt,
+                n,
+                cur_h,
+                cur_w,
+                b_lanes,
+                hook_rt_ref,
+                hook_mid,
+            )?;
+            std::mem::swap(&mut mid_cur, &mut mid_alt);
+        }
+
+        // 4. `output_blocks`: `cat(h, hs.pop()) -> ResBlock -> (optional SpatialTransformer) -> (optional AnimateDiff) -> (optional Upsample)`
+        let mut cur_c = self
+            .middle_block
+            .resblock2
+            .as_ref()
+            .map(|r| r.c_out)
+            .unwrap_or(self.middle_block.resblock1.c_out);
+
+        for &hk_ptr in &self.attn_hooks {
+            (&mut *hk_ptr).on_stage_adain(
+                backend,
+                stage_adain_idx,
+                mid_cur,
+                n,
+                cur_h,
+                cur_w,
+                cur_c,
+                b_lanes,
+                video_frames,
+            )?;
+        }
+        stage_adain_idx += 1;
+
+        if let Some((ctrl_mid_addr, ctrl_mid_scale)) = self.control_middle_slot {
+            dk_scaled_add_bf16(
+                mid_cur,
+                ctrl_mid_addr as *const c_void,
+                ctrl_mid_scale,
+                (n * cur_h * cur_w * cur_c) as i64,
+                stream,
+            );
+        }
+        for op in &self.modulated_middle_ops {
+            let f_eff = video_frames.max(1);
+            let s_elems = cur_h * cur_w * cur_c;
+            (&*op.table_ptr).accumulate_into_bf16(
+                op.src_bf16_addr as *const c_void,
+                if op.src_b == n {
+                    f_eff * s_elems
+                } else {
+                    s_elems
+                },
+                mid_cur,
+                f_eff * s_elems,
+                0,
+                op.block_idx,
+                b_lanes,
+                if op.src_b == n { b_lanes } else { 1 },
+                f_eff,
+                cur_h,
+                cur_w,
+                cur_c,
+                true,
+            );
+        }
+
+        for (ob_idx, ob) in self.output_blocks.iter().enumerate() {
+            w_base = weights.unit(self.section_unit[num_in + 1 + ob_idx])?;
+            let skip_mut_ptr = s_base.add(hs_offsets[ob.skip_idx]) as *mut c_void;
+            if let Some(Some((ctrl_out_addr, ctrl_out_scale))) =
+                self.control_output_slots.get(ob.skip_idx)
+            {
+                dk_scaled_add_bf16(
+                    skip_mut_ptr,
+                    *ctrl_out_addr as *const c_void,
+                    *ctrl_out_scale,
+                    (n * cur_h * cur_w * ob.skip_c) as i64,
+                    stream,
+                );
+            }
+            if let Some(ops) = self.modulated_output_ops.get(ob.skip_idx) {
+                let f_eff = video_frames.max(1);
+                let s_elems = cur_h * cur_w * ob.skip_c;
+                for op in ops {
+                    (&*op.table_ptr).accumulate_into_bf16(
+                        op.src_bf16_addr as *const c_void,
+                        if op.src_b == n {
+                            f_eff * s_elems
+                        } else {
+                            s_elems
+                        },
+                        skip_mut_ptr,
+                        f_eff * s_elems,
+                        0,
+                        op.block_idx,
+                        b_lanes,
+                        if op.src_b == n { b_lanes } else { 1 },
+                        f_eff,
+                        cur_h,
+                        cur_w,
+                        ob.skip_c,
+                        true,
+                    );
+                }
+            }
+            let skip_ptr = skip_mut_ptr as *const c_void;
+            dk_concat_last_dim_bf16(
+                mid_cur,
+                cur_c as i32,
+                skip_ptr,
+                ob.skip_c as i32,
+                work4,
+                (n * cur_h * cur_w) as i64,
+                stream,
+            );
+            Self::exec_unet_resblock(
+                backend,
+                &ob.resblock,
+                w_base,
+                work4,
+                silu_emb,
+                n_t,
+                emb_b,
+                work2,
+                work3,
+                im2col,
+                mid_alt,
+                n,
+                cur_h,
+                cur_w,
+                b_lanes,
+                hook_rt_ref,
+                hook_mid,
+            )?;
+            std::mem::swap(&mut mid_cur, &mut mid_alt);
+            cur_c = ob.c_out;
+
+            if let Some(tr) = &ob.transformer {
+                Self::exec_spatial_transformer(
+                    backend,
+                    tr,
+                    &mut |part| weights.unit(tr.first_unit + part),
+                    kv_base,
+                    &self.ctx_kv_offsets,
+                    ctx_in_ptr,
+                    b_ctx,
+                    l_ctx,
+                    mid_cur,
+                    work2,
+                    work3,
+                    work5,
+                    work6,
+                    mid_alt,
+                    n,
+                    cur_h,
+                    cur_w,
+                    b_lanes,
+                    video_frames,
+                    hook_rt_ref,
+                    hook_mid,
+                    &self.attn_hooks,
+                    project,
+                )?;
+                w_base = weights.unit(tr.first_unit + tr.blocks.len() + 1)?;
+                std::mem::swap(&mut mid_cur, &mut mid_alt);
+            }
+            for &hk_ptr in &self.attn_hooks {
+                (&mut *hk_ptr).on_stage_adain(
+                    backend,
+                    stage_adain_idx,
+                    mid_cur,
+                    n,
+                    cur_h,
+                    cur_w,
+                    cur_c,
+                    b_lanes,
+                    video_frames,
+                )?;
+            }
+            stage_adain_idx += 1;
+
+            if let (Some(ad), Some(si)) = (ad_ref, ob.ad_slot) {
+                if let Some(tm) = ad.modules.get(si) {
+                    if video_frames > 1 {
+                        Self::exec_temporal_module(
+                            backend,
+                            tm,
+                            ad_w_base,
+                            ad_effect,
+                            ad_scale,
+                            video_frames,
+                            mid_cur,
+                            work2,
+                            work3,
+                            work4,
+                            im2col,
+                            work5,
+                            work6,
+                            mid_alt,
+                            n,
+                            cur_h,
+                            cur_w,
+                        )?;
+                        std::mem::swap(&mut mid_cur, &mut mid_alt);
+                    }
+                }
+            }
+
+            if let Some(up_opt) = &ob.upsample {
+                dk_upsample2x_nearest_nhwc_bf16(
+                    mid_cur,
+                    mid_alt,
+                    n as i32,
+                    cur_h as i32,
+                    cur_w as i32,
+                    cur_c as i32,
+                    stream,
+                );
+                std::mem::swap(&mut mid_cur, &mut mid_alt);
+                cur_h *= 2;
+                cur_w *= 2;
+                if let Some((up_conv, h_up)) = up_opt {
+                    exec_conv2d_nhwc_bf16_hooked(
+                        backend,
+                        up_conv,
+                        w_base,
+                        mid_cur,
+                        im2col,
+                        mid_alt,
+                        std::ptr::null(),
+                        0.0,
+                        n,
+                        cur_h,
+                        cur_w,
+                        cur_h,
+                        cur_w,
+                        1,
+                        1,
+                        1,
+                        1,
+                        hook_rt_ref.map(|rt| (rt, *h_up, hook_mid, b_lanes)),
+                    )?;
+                    std::mem::swap(&mut mid_cur, &mut mid_alt);
+                    cur_c = up_conv.c_out;
+                }
+            }
+        }
+
+        // 5. Final `out.0` (`GroupNorm`) + `SiLU` + `out.2` (`3x3` Conv2d) -> `out_nhwc`
+        w_base = weights.unit(self.section_unit[num_in + 1 + self.output_blocks.len()])?;
+        exec_groupnorm_nhwc_bf16(
+            backend,
+            &self.out_norm,
+            w_base,
+            mid_cur,
+            mid_alt,
+            n,
+            cur_h * cur_w,
+            true,
+        );
+        exec_conv2d_nhwc_bf16_hooked(
+            backend,
+            &self.out_conv,
+            w_base,
+            mid_alt,
+            im2col,
+            out_nhwc,
+            std::ptr::null(),
+            0.0,
+            n,
+            cur_h,
+            cur_w,
+            cur_h,
+            cur_w,
+            1,
+            1,
+            1,
+            1,
+            hook_rt_ref.map(|rt| (rt, self.stem_hook_ids.out_conv, hook_mid, b_lanes)),
+        )?;
         Ok(())
     }
 
@@ -4203,7 +4239,7 @@ impl ConvUNetEngine {
             || self.modulated_output_ops.iter().any(|v| !v.is_empty())
             || !self.attn_hooks.is_empty();
 
-        let body = |this: &Self, weights: SectionWeights<'_>| {
+        let body = |this: &Self, weights: &mut PassWeights<'_>| {
             this.run_core_nhwc_body(
                 weights,
                 s_base,
@@ -4228,40 +4264,51 @@ impl ConvUNetEngine {
         };
         // Asked after this pass's allocations, which the weights make room for by starting
         // to stream. While `resident` lives they stay where they are.
-        let mut streamer = self.streamer.take().expect("no pass is running");
-        let resident = streamer.all_resident_ptrs();
-        let run = |this: &mut Self, streamer: &mut BlockStreamer| -> Result<()> {
-            let Some(blocks) = resident.as_deref() else {
-                return body(this, SectionWeights::Streamed(streamer, kv_due.as_ref()));
+        if let Some(resident) = self.streamer.all_resident_ptrs() {
+            let mut weights = PassWeights {
+                unit_starts: &self.unit_starts,
+                source: UnitSource::Resident(&resident),
+                current: None,
+                project: None,
             };
             if let Some(p) = &kv_due {
-                for (k, &block) in blocks.iter().enumerate() {
-                    this.project_context_kv(k, this.section_base(k, block), p)?;
+                for tr in self.transformers() {
+                    for (bi, blk) in tr.blocks.iter().enumerate() {
+                        let w_base = weights.unit(tr.first_unit + 1 + bi)?;
+                        self.project_block_kv(blk, w_base, p)?;
+                    }
                 }
             }
             if has_control {
-                body(this, SectionWeights::Resident(blocks))?;
-            } else if let Some(graph) = this.graphs.get(&gkey) {
-                this.backend.launch_graph(graph)?;
+                body(self, &mut weights)?;
+            } else if let Some(graph) = self.graphs.get(&gkey) {
+                self.backend.launch_graph(graph)?;
             } else {
                 // 1st pass: warm cuBLASLt & kernels eagerly, then capture Whole-UNet `CudaGraph`.
-                body(this, SectionWeights::Resident(blocks))?;
-                this.backend.sync_compute()?;
-                if this.backend.begin_graph_capture().is_ok() {
-                    let body_res = body(this, SectionWeights::Resident(blocks));
-                    let cap_res = this.backend.end_graph_capture();
+                body(self, &mut weights)?;
+                self.backend.sync_compute()?;
+                if self.backend.begin_graph_capture().is_ok() {
+                    let body_res = body(self, &mut weights);
+                    let cap_res = self.backend.end_graph_capture();
                     if body_res.is_ok() {
                         if let Ok(g) = cap_res {
-                            this.graphs.insert(gkey, g);
+                            self.graphs.insert(gkey, g);
                         }
                     }
                 }
             }
-            Ok(())
-        };
-        let ran = run(self, &mut streamer);
-        self.streamer = Some(streamer);
-        ran?;
+        } else {
+            let mut weights = PassWeights {
+                unit_starts: &self.unit_starts,
+                source: UnitSource::Streamed(self.streamer.begin_pass()?),
+                current: None,
+                project: kv_due.as_ref(),
+            };
+            body(self, &mut weights)?;
+            if let UnitSource::Streamed(pass) = weights.source {
+                pass.finish()?;
+            }
+        }
         if let Some(p) = &kv_due {
             self.finish_context_kv(p);
         }
@@ -4661,7 +4708,7 @@ impl ConvUNetEngine {
             .unwrap_or(0);
         ExactFootprint::new(
             "conv_unet_engine",
-            self.section_bounds.last().copied().unwrap_or(0) + ad_bytes,
+            self.unit_starts.last().copied().unwrap_or(0) + ad_bytes,
             scratch_estimate_bytes,
             Vec::new(),
         )
@@ -4674,7 +4721,7 @@ impl ParkableStage for ConvUNetEngine {
     }
 
     fn is_parked(&self) -> bool {
-        self.streamer().is_parked()
+        self.streamer.is_parked()
     }
 
     fn park_to_host(&mut self) -> Result<usize> {
@@ -4696,7 +4743,7 @@ impl ParkableStage for ConvUNetEngine {
         if let Some(w) = self.window_ws.take() {
             freed += w.mapped_vmm_bytes();
         }
-        freed += self.streamer_mut().park_to_pinned_host()?;
+        freed += self.streamer.park_to_pinned_host()?;
         if let Some(ref mut ad) = self.animatediff {
             freed +=
                 ad.weights_vmm.park()?;
@@ -4705,11 +4752,11 @@ impl ParkableStage for ConvUNetEngine {
     }
 
     fn resume_on_gpu(&mut self, headroom_bytes: usize) -> Result<usize> {
-        let mut mapped = if self.streamer().is_parked() {
-            self.streamer_mut()
+        let mut mapped = if self.streamer.is_parked() {
+            self.streamer
                 .resume_from_pinned_host(headroom_bytes.max(UNET_ACTIVATION_HEADROOM))?
         } else {
-            self.streamer().mapped_vmm_bytes()
+            self.streamer.mapped_vmm_bytes()
         };
         if let Some(ref mut ad) = self.animatediff {
             mapped +=
@@ -6208,7 +6255,7 @@ impl UnetControlNetEngine {
                         ConvUNetEngine::exec_spatial_transformer(
                             backend,
                             tr,
-                            w_base,
+                            &mut |_| Ok(w_base),
                             kv_base,
                             &self.ctx_kv_offsets,
                             std::ptr::null(),
@@ -6228,6 +6275,7 @@ impl UnetControlNetEngine {
                             None,
                             std::ptr::null_mut(),
                             &[],
+                            None,
                         )?;
                         std::mem::swap(&mut feat_cur, &mut feat_alt);
                     }
@@ -6281,7 +6329,7 @@ impl UnetControlNetEngine {
             ConvUNetEngine::exec_spatial_transformer(
                 backend,
                 tr,
-                w_base,
+                &mut |_| Ok(w_base),
                 kv_base,
                 &self.ctx_kv_offsets,
                 std::ptr::null(),
@@ -6301,6 +6349,7 @@ impl UnetControlNetEngine {
                 None,
                 std::ptr::null_mut(),
                 &[],
+                None,
             )?;
             std::mem::swap(&mut feat_cur, &mut feat_alt);
         }

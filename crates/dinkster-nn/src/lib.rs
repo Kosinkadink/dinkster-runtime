@@ -68,6 +68,9 @@ pub fn par_copy_bytes(dst: &mut [u8], src: &[u8]) {
 pub trait BlobSink {
     fn alloc_aligned_slice(&mut self, len: usize) -> (usize, &mut [u8]);
 
+    /// The offset the next `alloc_aligned_slice` returns.
+    fn next_offset(&self) -> usize;
+
     fn push_aligned(&mut self, bytes: &[u8]) -> usize {
         let (off, dst) = self.alloc_aligned_slice(bytes.len());
         par_copy_bytes(dst, bytes);
@@ -97,6 +100,10 @@ impl<'a> SliceBlobWriter<'a> {
 }
 
 impl<'a> BlobSink for SliceBlobWriter<'a> {
+    fn next_offset(&self) -> usize {
+        self.len()
+    }
+
     fn alloc_aligned_slice(&mut self, len: usize) -> (usize, &mut [u8]) {
         let pad = (256 - (self.pos % 256)) % 256;
         if pad > 0 {
@@ -121,6 +128,10 @@ pub struct BlobBuilder {
 }
 
 impl BlobSink for BlobBuilder {
+    fn next_offset(&self) -> usize {
+        self.len()
+    }
+
     fn alloc_aligned_slice(&mut self, len: usize) -> (usize, &mut [u8]) {
         BlobBuilder::alloc_aligned_slice(self, len)
     }
