@@ -26,6 +26,9 @@ const DEFAULT_SLACK_MIB: usize = 0;
 /// Device memory left for the driver, which allocates for captured graphs and library
 /// handles outside the backend's accounting; a graph launch fails when it finds none.
 const DRIVER_FLOOR: usize = 64 << 20;
+/// The most a fall in free memory between passes is taken to be the driver's doing; another
+/// user of the device can cause a larger one.
+const DRIVER_NEED_CAP: usize = 256 << 20;
 
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -116,15 +119,15 @@ pub(crate) struct WeightArena {
     epoch: u64,
     /// The most device memory a pass has needed beyond what it kept, once one has finished.
     transient: Option<usize>,
-    /// Free device memory, and the backend's count of graph captures, when each of the last
-    /// two passes since a change of residency had queued its work, the earlier first.
-    free_at_pass_end: [Option<(usize, usize)>; 2],
-    /// Passes since a change of residency, and the count of graph captures at the change.
-    passes_since_change: usize,
-    captures_at_change: usize,
-    /// Passes in all, and whether any of them captured a graph.
+    /// Free device memory when the first and the last pass since a change of residency had
+    /// queued their work.
+    free_at_pass_end: Option<(usize, usize)>,
+    /// The most that free memory has fallen from one pass to a later one with residency
+    /// unchanged: what the driver took outside the backend's accounting, mostly for the
+    /// graphs a model captures over its first passes.
+    driver_need: usize,
+    /// Passes in all.
     passes: usize,
-    has_captured: bool,
     /// Device memory left unused after growing, on top of `transient`.
     slack: usize,
     /// Under `DK_ARENA_TRACE=1`: when the pass began. Tracing waits for the device at both
@@ -218,11 +221,9 @@ impl WeightArena {
             busy: false,
             epoch: 0,
             transient: None,
-            free_at_pass_end: [None; 2],
-            passes_since_change: 0,
-            captures_at_change: 0,
+            free_at_pass_end: None,
+            driver_need: 0,
             passes: 0,
-            has_captured: false,
             slack: env_usize("DK_ARENA_SLACK_MIB", DEFAULT_SLACK_MIB) << 20,
             trace: (std::env::var("DK_ARENA_TRACE").as_deref() == Ok("1"))
                 .then(std::time::Instant::now),
@@ -551,9 +552,7 @@ impl WeightArena {
         self.parked = false;
         // The time since the last pass now includes this change.
         self.pass_began = None;
-        self.free_at_pass_end = [None; 2];
-        self.passes_since_change = 0;
-        self.captures_at_change = self.backend.graph_captures_begun();
+        self.free_at_pass_end = None;
         self.epoch = self.epoch.wrapping_add(1);
     }
 
@@ -800,27 +799,15 @@ impl WeightArena {
         // The driver takes memory outside the backend's accounting for the graphs a model
         // captures over its first passes (`MiniMax-H3`: 100 MiB over three passes), frees it
         // when a change of residency drops them, and takes it again. Growing after the first
-        // pass left the third nothing. So a model that captures graphs grows once it has
-        // captured them again and a pass has neither captured nor left less free than the
-        // pass before (or after eight passes without a capture), and takes no more than was
-        // free with those passes queued. A model that has run four passes without ever
-        // capturing grows after any pass.
-        let (last, captures_last) = self.free_at_pass_end[1]?;
-        let spare = if self.has_captured {
-            let (earlier, captures_earlier) = self.free_at_pass_end[0]?;
-            if (captures_last == self.captures_at_change && self.passes_since_change < 8)
-                || captures_last > captures_earlier
-                || last < earlier
-            {
-                return None;
-            }
-            earlier
-        } else if self.passes >= 4 {
-            last
-        } else {
+        // pass left the third nothing. So a model's first three passes only show what the
+        // driver takes, that much stays free beside the floor from then on, and no more is
+        // taken than was free with the last pass queued.
+        if self.passes < 3 {
             return None;
-        };
-        let unused = self.unused_device_bytes().min(spare);
+        }
+        let (_, last) = self.free_at_pass_end?;
+        let keep_free = keep_free + self.driver_need;
+        let unused = self.unused_device_bytes().min(last);
         if unused < keep_free + 2 * self.page {
             return None;
         }
@@ -1033,14 +1020,13 @@ impl WeightArena {
             self.pass_open = false;
             let needed = self.backend.vmm_transient_bytes();
             self.transient = Some(self.transient.map_or(needed, |t| t.max(needed)));
-            let captures = self.backend.graph_captures_begun();
-            let before = self.free_at_pass_end[1].map_or(self.captures_at_change, |r| r.1);
-            self.has_captured |= captures > before;
-            self.free_at_pass_end = [
-                self.free_at_pass_end[1],
-                Some((self.backend.free_hardware_vram_bytes(), captures)),
-            ];
-            self.passes_since_change += 1;
+            let free = self.backend.free_hardware_vram_bytes();
+            let first = self.free_at_pass_end.map_or(free, |(first, _)| first);
+            self.driver_need = self
+                .driver_need
+                .max(first.saturating_sub(free))
+                .min(DRIVER_NEED_CAP);
+            self.free_at_pass_end = Some((first, free));
             self.passes += 1;
             if let Some(t) = self.trace {
                 self.backend.sync_all()?;

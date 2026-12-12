@@ -483,7 +483,6 @@ pub struct CudaBackend {
     /// `reset_vmm_high_water`.
     vmm_live: AtomicUsize,
     vmm_high: AtomicUsize,
-    graph_captures: AtomicUsize,
     reclaimers: Mutex<Vec<Weak<dyn VramReclaimer>>>,
 }
 
@@ -648,7 +647,6 @@ impl CudaBackend {
             cancel_tripped: AtomicBool::new(false),
             vmm_live: AtomicUsize::new(0),
             vmm_high: AtomicUsize::new(0),
-            graph_captures: AtomicUsize::new(0),
             reclaimers: Mutex::new(Vec::new()),
         });
         if be.memory_telemetry().is_integrated {
@@ -1107,14 +1105,7 @@ impl CudaBackend {
             bail!("dk_graph_begin_capture failed: {rc}");
         }
         self.capturing_graph.store(true, Ordering::Release);
-        self.graph_captures.fetch_add(1, Ordering::Relaxed);
         Ok(())
-    }
-
-    /// Graph captures begun on this backend since it was created. The driver allocates for
-    /// each graph outside the backend's accounting.
-    pub fn graph_captures_begun(&self) -> usize {
-        self.graph_captures.load(Ordering::Relaxed)
     }
 
     pub fn end_graph_capture(&self) -> Result<CudaGraph> {
