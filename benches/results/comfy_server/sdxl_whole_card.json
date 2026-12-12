@@ -1,0 +1,828 @@
+{
+ "workflow": "SDXL text to image (Juggernaut XL v9 Lightning checkpoint): 1024x1024, 20 steps, cfg 2",
+ "date_utc": "2026-12-12T15:09:55Z",
+ "command": "benches/comfy_server/client.py --comfy-dir ../ComfyUI --models-dir /home/kosin/Dinkster/Models --ffi-lib ../scratch/arena/lib_x24.so --workflow benches/comfy_server/workflows/sdxl.json --out benches/results/comfy_server/sdxl_whole_card.json",
+ "gpu_uuid": "GPU-66e690fe-c321-d3f3-5192-17a757c711f5",
+ "driver_version": "595.99.02",
+ "comfyui_commit": "9088485f9e8b7df968a10e4a5d6b80266285e596",
+ "dinkster_runtime_commit": "7c63f5d80e1bb625dc5fb7f2e33cc590b243d101",
+ "ffi_lib_sha256": "a97565e3281b969dd24d8aec76b3ae0e14503503643654b3e3bccb4659b9c30d",
+ "ffi_lib_links": [
+  "libcublasLt.so.13",
+  "libcuda.so.1"
+ ],
+ "checkpoints_sha256": {
+  "checkpoints/juggernautXL_v9Rdphoto2Lightning.safetensors": "c8df560d2992ac04299412be6a36fa53a4e7a1b74f27b94867ad3f84f4b425a5"
+ },
+ "order": [
+  "comfy",
+  "runtime",
+  "runtime",
+  "comfy",
+  "comfy",
+  "runtime"
+ ],
+ "file_cache": "cold",
+ "model_files": [
+  "/home/kosin/Dinkster/Models/checkpoints/juggernautXL_v9Rdphoto2Lightning.safetensors"
+ ],
+ "device_memory_left_spread_mib": 0.0,
+ "summary": {
+  "comfy": {
+   "runs": 3,
+   "other_sampler_step_ms_median": {},
+   "timed_steps": 114,
+   "steady_step_ms_median": 118.43635304830968,
+   "steady_step_ms_min": 100.56445398367941,
+   "steady_step_ms_max": 143.19590502418578,
+   "steady_step_ms_median_per_run": [
+    109.87617645878345,
+    119.6097806096077,
+    120.29225600417703
+   ],
+   "first_prompt_total_s_median": 7.81858787802048,
+   "second_prompt_total_s_median": 2.744498709915206,
+   "load_plus_first_step_s_median": 4.7087502889335155,
+   "peak_device_gib": 10.017578125,
+   "peak_host_rss_gib": 2.8491287231445312,
+   "peak_host_unevictable_gib": 2.229450225830078,
+   "device_memory_left_gib": [
+    94.95556640625,
+    94.95556640625,
+    94.95556640625
+   ]
+  },
+  "runtime": {
+   "runs": 3,
+   "other_sampler_step_ms_median": {},
+   "timed_steps": 114,
+   "steady_step_ms_median": 54.77340694051236,
+   "steady_step_ms_min": 50.5227018147707,
+   "steady_step_ms_max": 64.1190989408642,
+   "steady_step_ms_median_per_run": [
+    54.76428248221055,
+    54.55913976766169,
+    55.0245747435838
+   ],
+   "first_prompt_total_s_median": 7.476189563050866,
+   "second_prompt_total_s_median": 1.3852626150473952,
+   "load_plus_first_step_s_median": 5.693425281904638,
+   "peak_device_gib": 10.642578125,
+   "peak_host_rss_gib": 11.423099517822266,
+   "peak_host_unevictable_gib": 6.228305816650391,
+   "device_memory_left_gib": [
+    94.95556640625,
+    94.95556640625,
+    94.95556640625
+   ]
+  }
+ },
+ "runs": {
+  "comfy": [
+   {
+    "side": "comfy",
+    "device_memory_left_bytes": 101957763072,
+    "peak_device_bytes": 10756292608,
+    "peak_host_rss_bytes": 3058950144,
+    "peak_host_unevictable_bytes": 2393804800,
+    "first_prompt": {
+     "total_s": 7.341531799174845,
+     "submit_to_sampler_s": 1.835787788964808,
+     "sampler_start_to_first_step_s": 2.694056654116139,
+     "step_ms_after_first": [
+      110.45313999056816,
+      101.69224604032934,
+      100.56445398367941,
+      100.56445398367941,
+      103.66959311068058,
+      102.03540697693825,
+      101.41443880274892,
+      103.42903807759285,
+      102.08004107698798,
+      103.34250400774181,
+      104.57338695414364,
+      110.20549992099404,
+      112.4239950440824,
+      110.30994891189039,
+      114.0327441971749,
+      121.01369397714734,
+      105.66867189481854,
+      130.93266310170293,
+      107.92040987871587
+     ],
+     "sampler_end_to_prompt_end_s": 0.7653610261622816,
+     "node_s": [
+      {
+       "node": "ckpt",
+       "class_type": "CheckpointLoaderSimple",
+       "seconds": 0.6641608169302344
+      },
+      {
+       "node": "latent",
+       "class_type": "EmptyLatentImage",
+       "seconds": 0.0012339591048657894
+      },
+      {
+       "node": "negative",
+       "class_type": "CLIPTextEncode",
+       "seconds": 1.071563872974366
+      },
+      {
+       "node": "positive",
+       "class_type": "CLIPTextEncode",
+       "seconds": 0.09525770088657737
+      },
+      {
+       "node": "sampler",
+       "class_type": "KSampler",
+       "seconds": 4.744969907216728
+      },
+      {
+       "node": "decode",
+       "class_type": "VAEDecode",
+       "seconds": 0.3433859418146312
+      },
+      {
+       "node": "save",
+       "class_type": "SaveImage",
+       "seconds": 0.4173881611786783
+      }
+     ],
+     "other_sampler_step_ms_after_first": {}
+    },
+    "second_prompt": {
+     "total_s": 2.7027325150556862,
+     "submit_to_sampler_s": 0.002307092072442174,
+     "sampler_start_to_first_step_s": 0.25079621793702245,
+     "step_ms_after_first": [
+      107.19717899337411,
+      100.72814906015992,
+      102.35974192619324,
+      118.53614915162325,
+      114.5751120056957,
+      120.35242095589638,
+      109.54685299657285,
+      120.76195701956749,
+      121.54343887232244,
+      120.25755108334124,
+      105.26190185919404,
+      121.83629418723285,
+      121.4511429425329,
+      121.09345593489707,
+      105.08891404606402,
+      103.11907110735774,
+      118.7148077879101,
+      120.04995811730623,
+      120.1410610228777
+     ],
+     "sampler_end_to_prompt_end_s": 0.27701404597610235,
+     "node_s": [
+      {
+       "node": "sampler",
+       "class_type": "KSampler",
+       "seconds": 2.4277433769311756
+      },
+      {
+       "node": "decode",
+       "class_type": "VAEDecode",
+       "seconds": 0.13946522399783134
+      },
+      {
+       "node": "save",
+       "class_type": "SaveImage",
+       "seconds": 0.13321682205423713
+      }
+     ],
+     "other_sampler_step_ms_after_first": {}
+    },
+    "server_command": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/../venv/bin/python main.py --port 8199 --extra-model-paths-config /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/sdxl_whole_card_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_bap9lso2",
+    "server_log": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/sdxl_whole_card_logs/00_comfy.server.log",
+    "pytorch_version": "2.15.0+cu132",
+    "comfyui_version": "0.48.0"
+   },
+   {
+    "side": "comfy",
+    "device_memory_left_bytes": 101957763072,
+    "peak_device_bytes": 10722738176,
+    "peak_host_rss_bytes": 3059126272,
+    "peak_host_unevictable_bytes": 2393853952,
+    "first_prompt": {
+     "total_s": 7.917142339982092,
+     "submit_to_sampler_s": 1.8994823510292917,
+     "sampler_start_to_first_step_s": 2.9016923520248383,
+     "step_ms_after_first": [
+      124.3985160253942,
+      121.95439403876662,
+      121.08042696490884,
+      121.49714794941247,
+      122.10977799259126,
+      140.70020196959376,
+      126.82798109017313,
+      117.2981089912355,
+      115.2905139606446,
+      114.00304408743978,
+      116.98324303142726,
+      115.73401396162808,
+      140.08564804680645,
+      126.65747688151896,
+      123.52297711186111,
+      120.72648690082133,
+      115.92204100452363,
+      120.62710896134377,
+      119.86582609824836
+     ],
+     "sampler_end_to_prompt_end_s": 0.7906827018596232,
+     "node_s": [
+      {
+       "node": "ckpt",
+       "class_type": "CheckpointLoaderSimple",
+       "seconds": 0.6622882268857211
+      },
+      {
+       "node": "latent",
+       "class_type": "EmptyLatentImage",
+       "seconds": 0.0012095021083950996
+      },
+      {
+       "node": "negative",
+       "class_type": "CLIPTextEncode",
+       "seconds": 1.1223767278715968
+      },
+      {
+       "node": "positive",
+       "class_type": "CLIPTextEncode",
+       "seconds": 0.10944371204823256
+      },
+      {
+       "node": "sampler",
+       "class_type": "KSampler",
+       "seconds": 5.2313246061094105
+      },
+      {
+       "node": "decode",
+       "class_type": "VAEDecode",
+       "seconds": 0.3321418920531869
+      },
+      {
+       "node": "save",
+       "class_type": "SaveImage",
+       "seconds": 0.4541934907902032
+      }
+     ],
+     "other_sampler_step_ms_after_first": {}
+    },
+    "second_prompt": {
+     "total_s": 2.744498709915206,
+     "submit_to_sampler_s": 0.0030041139107197523,
+     "sampler_start_to_first_step_s": 0.2620657701045275,
+     "step_ms_after_first": [
+      107.29850782081485,
+      109.94734801352024,
+      111.38572404161096,
+      111.49938893504441,
+      110.56178319267929,
+      112.69835196435452,
+      118.33655694499612,
+      139.06910200603306,
+      120.19916693679988,
+      121.45968712866306,
+      112.36227490007877,
+      114.23890199512243,
+      119.35373512096703,
+      118.1449149735272,
+      122.2866140305996,
+      121.14712479524314,
+      112.12244001217186,
+      119.0399311017245,
+      119.90902805700898
+     ],
+     "sampler_end_to_prompt_end_s": 0.2583682439289987,
+     "node_s": [
+      {
+       "node": "sampler",
+       "class_type": "KSampler",
+       "seconds": 2.486855268944055
+      },
+      {
+       "node": "decode",
+       "class_type": "VAEDecode",
+       "seconds": 0.11770533211529255
+      },
+      {
+       "node": "save",
+       "class_type": "SaveImage",
+       "seconds": 0.1369339949451387
+      }
+     ],
+     "other_sampler_step_ms_after_first": {}
+    },
+    "server_command": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/../venv/bin/python main.py --port 8199 --extra-model-paths-config /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/sdxl_whole_card_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_36kxtmxw",
+    "server_log": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/sdxl_whole_card_logs/03_comfy.server.log",
+    "pytorch_version": "2.15.0+cu132",
+    "comfyui_version": "0.48.0"
+   },
+   {
+    "side": "comfy",
+    "device_memory_left_bytes": 101957763072,
+    "peak_device_bytes": 9078571008,
+    "peak_host_rss_bytes": 3059228672,
+    "peak_host_unevictable_bytes": 2393837568,
+    "first_prompt": {
+     "total_s": 7.81858787802048,
+     "submit_to_sampler_s": 1.8862989631015807,
+     "sampler_start_to_first_step_s": 2.822451325831935,
+     "step_ms_after_first": [
+      127.14259908534586,
+      120.17650692723691,
+      116.29481916315854,
+      142.70258997566998,
+      122.03172291629016,
+      123.3366159722209,
+      116.32081912830472,
+      119.03549381531775,
+      120.79113209620118,
+      121.27504893578589,
+      123.20022704079747,
+      119.18846401385963,
+      117.93253407813609,
+      113.29170898534358,
+      108.6873619351536,
+      120.40800508111715,
+      117.90419998578727,
+      112.12962586432695,
+      110.44655600562692
+     ],
+     "sampler_end_to_prompt_end_s": 0.8375415580812842,
+     "node_s": [
+      {
+       "node": "ckpt",
+       "class_type": "CheckpointLoaderSimple",
+       "seconds": 0.6826997450552881
+      },
+      {
+       "node": "latent",
+       "class_type": "EmptyLatentImage",
+       "seconds": 0.0012068969663232565
+      },
+      {
+       "node": "negative",
+       "class_type": "CLIPTextEncode",
+       "seconds": 1.090769095113501
+      },
+      {
+       "node": "positive",
+       "class_type": "CLIPTextEncode",
+       "seconds": 0.1079103690572083
+      },
+      {
+       "node": "sampler",
+       "class_type": "KSampler",
+       "seconds": 5.098918742965907
+      },
+      {
+       "node": "decode",
+       "class_type": "VAEDecode",
+       "seconds": 0.3604130898602307
+      },
+      {
+       "node": "save",
+       "class_type": "SaveImage",
+       "seconds": 0.472957082092762
+      }
+     ],
+     "other_sampler_step_ms_after_first": {}
+    },
+    "second_prompt": {
+     "total_s": 2.901988859055564,
+     "submit_to_sampler_s": 0.002429915126413107,
+     "sampler_start_to_first_step_s": 0.284840360051021,
+     "step_ms_after_first": [
+      110.44107587076724,
+      109.51170395128429,
+      129.04244102537632,
+      125.4973211325705,
+      132.7913359273225,
+      130.11833908967674,
+      122.96718684956431,
+      118.09270712547004,
+      113.87351201847196,
+      132.17381481081247,
+      122.19652603380382,
+      116.65982217527926,
+      119.73429890349507,
+      143.19590502418578,
+      136.12057594582438,
+      135.02278504893184,
+      122.98988993279636,
+      118.16066596657038,
+      117.4026511143893
+     ],
+     "sampler_end_to_prompt_end_s": 0.25872602593153715,
+     "node_s": [
+      {
+       "node": "sampler",
+       "class_type": "KSampler",
+       "seconds": 2.644799144938588
+      },
+      {
+       "node": "decode",
+       "class_type": "VAEDecode",
+       "seconds": 0.11656150594353676
+      },
+      {
+       "node": "save",
+       "class_type": "SaveImage",
+       "seconds": 0.1381982930470258
+      }
+     ],
+     "other_sampler_step_ms_after_first": {}
+    },
+    "server_command": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/../venv/bin/python main.py --port 8199 --extra-model-paths-config /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/sdxl_whole_card_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_bl0ohsc4",
+    "server_log": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/sdxl_whole_card_logs/04_comfy.server.log",
+    "pytorch_version": "2.15.0+cu132",
+    "comfyui_version": "0.48.0"
+   }
+  ],
+  "runtime": [
+   {
+    "side": "runtime",
+    "device_memory_left_bytes": 101957763072,
+    "peak_device_bytes": 10924064768,
+    "peak_host_rss_bytes": 12263366656,
+    "peak_host_unevictable_bytes": 6687006720,
+    "first_prompt": {
+     "total_s": 7.476189563050866,
+     "submit_to_sampler_s": 1.8201581339817494,
+     "sampler_start_to_first_step_s": 3.8661116901785135,
+     "step_ms_after_first": [
+      54.31367096025497,
+      54.31367096025497,
+      54.4781475327909,
+      54.4781475327909,
+      54.76315796840936,
+      54.76315796840936,
+      54.58744999486953,
+      54.58744999486953,
+      54.64472295716405,
+      54.64472295716405,
+      54.765406996011734,
+      54.765406996011734,
+      54.4208490755409,
+      54.4208490755409,
+      55.34352792892605,
+      55.34352792892605,
+      56.53123848605901,
+      56.53123848605901,
+      54.92226011119783
+     ],
+     "sampler_end_to_prompt_end_s": 0.7473011349793524,
+     "node_s": [
+      {
+       "node": "ckpt",
+       "class_type": "CheckpointLoaderSimple",
+       "seconds": 0.6091730277985334
+      },
+      {
+       "node": "latent",
+       "class_type": "EmptyLatentImage",
+       "seconds": 0.0010648681782186031
+      },
+      {
+       "node": "negative",
+       "class_type": "CLIPTextEncode",
+       "seconds": 1.07510099792853
+      },
+      {
+       "node": "positive",
+       "class_type": "CLIPTextEncode",
+       "seconds": 0.09502563299611211
+      },
+      {
+       "node": "dinkster_route",
+       "class_type": "DinksterRuntimeRoute",
+       "seconds": 0.035704687936231494
+      },
+      {
+       "node": "sampler",
+       "class_type": "KSampler",
+       "seconds": 4.9105276700574905
+      },
+      {
+       "node": "decode",
+       "class_type": "VAEDecode",
+       "seconds": 0.34135031211189926
+      },
+      {
+       "node": "save",
+       "class_type": "SaveImage",
+       "seconds": 0.404153446899727
+      }
+     ],
+     "other_sampler_step_ms_after_first": {}
+    },
+    "second_prompt": {
+     "total_s": 1.389854382025078,
+     "submit_to_sampler_s": 0.0024030841886997223,
+     "sampler_start_to_first_step_s": 0.0588630479760468,
+     "step_ms_after_first": [
+      54.23901497852057,
+      54.23901497852057,
+      64.1190989408642,
+      64.1190989408642,
+      59.068066999316216,
+      59.068066999316216,
+      54.314868059009314,
+      54.314868059009314,
+      58.69660305324942,
+      58.69660305324942,
+      59.04126539826393,
+      59.04126539826393,
+      54.426014074124396,
+      54.426014074124396,
+      54.79137145448476,
+      54.79137145448476,
+      59.477287461049855,
+      59.477287461049855,
+      54.73658721894026
+     ],
+     "sampler_end_to_prompt_end_s": 0.23750448180362582,
+     "node_s": [
+      {
+       "node": "sampler",
+       "class_type": "KSampler",
+       "seconds": 1.1516520879231393
+      },
+      {
+       "node": "decode",
+       "class_type": "VAEDecode",
+       "seconds": 0.11162567511200905
+      },
+      {
+       "node": "save",
+       "class_type": "SaveImage",
+       "seconds": 0.12417353480122983
+      }
+     ],
+     "other_sampler_step_ms_after_first": {}
+    },
+    "server_command": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/../venv/bin/python main.py --port 8199 --extra-model-paths-config /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/sdxl_whole_card_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_oo7jpj33",
+    "server_log": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/sdxl_whole_card_logs/01_runtime.server.log",
+    "pytorch_version": "2.15.0+cu132",
+    "comfyui_version": "0.48.0"
+   },
+   {
+    "side": "runtime",
+    "device_memory_left_bytes": 101957763072,
+    "peak_device_bytes": 11393826816,
+    "peak_host_rss_bytes": 12265459712,
+    "peak_host_unevictable_bytes": 6687494144,
+    "first_prompt": {
+     "total_s": 7.456166954012588,
+     "submit_to_sampler_s": 1.8282502149231732,
+     "sampler_start_to_first_step_s": 3.8651750669814646,
+     "step_ms_after_first": [
+      54.31810510344803,
+      54.31810510344803,
+      54.20054239220917,
+      54.20054239220917,
+      54.51201810501516,
+      54.51201810501516,
+      54.45718893315643,
+      54.45718893315643,
+      54.47494750842452,
+      54.47494750842452,
+      54.58954500500113,
+      54.58954500500113,
+      59.42105653230101,
+      59.42105653230101,
+      54.721585009247065,
+      54.721585009247065,
+      54.49998495168984,
+      54.49998495168984,
+      54.709136951714754
+     ],
+     "sampler_end_to_prompt_end_s": 0.7176425880752504,
+     "node_s": [
+      {
+       "node": "ckpt",
+       "class_type": "CheckpointLoaderSimple",
+       "seconds": 0.6175749730318785
+      },
+      {
+       "node": "latent",
+       "class_type": "EmptyLatentImage",
+       "seconds": 0.0011175679974257946
+      },
+      {
+       "node": "negative",
+       "class_type": "CLIPTextEncode",
+       "seconds": 1.0736707979813218
+      },
+      {
+       "node": "positive",
+       "class_type": "CLIPTextEncode",
+       "seconds": 0.09625885193236172
+      },
+      {
+       "node": "dinkster_route",
+       "class_type": "DinksterRuntimeRoute",
+       "seconds": 0.035332493018358946
+      },
+      {
+       "node": "sampler",
+       "class_type": "KSampler",
+       "seconds": 4.9119461490772665
+      },
+      {
+       "node": "decode",
+       "class_type": "VAEDecode",
+       "seconds": 0.31748761306516826
+      },
+      {
+       "node": "save",
+       "class_type": "SaveImage",
+       "seconds": 0.39848297694697976
+      }
+     ],
+     "other_sampler_step_ms_after_first": {}
+    },
+    "second_prompt": {
+     "total_s": 1.3852626150473952,
+     "submit_to_sampler_s": 0.0024675759486854076,
+     "sampler_start_to_first_step_s": 0.06073618005029857,
+     "step_ms_after_first": [
+      54.123581503517926,
+      54.123581503517926,
+      59.13990898989141,
+      59.13990898989141,
+      52.38080851268023,
+      52.38080851268023,
+      54.531930945813656,
+      54.531930945813656,
+      54.586348589509726,
+      54.586348589509726,
+      61.25231250189245,
+      61.25231250189245,
+      58.550326502881944,
+      58.550326502881944,
+      59.47699793614447,
+      59.47699793614447,
+      60.715976054780185,
+      60.715976054780185,
+      50.5227018147707
+     ],
+     "sampler_end_to_prompt_end_s": 0.24201977415941656,
+     "node_s": [
+      {
+       "node": "sampler",
+       "class_type": "KSampler",
+       "seconds": 1.1424695460591465
+      },
+      {
+       "node": "decode",
+       "class_type": "VAEDecode",
+       "seconds": 0.11297968309372663
+      },
+      {
+       "node": "save",
+       "class_type": "SaveImage",
+       "seconds": 0.12734580994583666
+      }
+     ],
+     "other_sampler_step_ms_after_first": {}
+    },
+    "server_command": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/../venv/bin/python main.py --port 8199 --extra-model-paths-config /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/sdxl_whole_card_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_36tayqum",
+    "server_log": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/sdxl_whole_card_logs/02_runtime.server.log",
+    "pytorch_version": "2.15.0+cu132",
+    "comfyui_version": "0.48.0"
+   },
+   {
+    "side": "runtime",
+    "device_memory_left_bytes": 101957763072,
+    "peak_device_bytes": 11427381248,
+    "peak_host_rss_bytes": 12264157184,
+    "peak_host_unevictable_bytes": 6687592448,
+    "first_prompt": {
+     "total_s": 7.861727170879021,
+     "submit_to_sampler_s": 1.9495744549203664,
+     "sampler_start_to_first_step_s": 4.084484847029671,
+     "step_ms_after_first": [
+      55.05919794086367,
+      55.05919794086367,
+      55.132036097347736,
+      55.132036097347736,
+      54.59792900364846,
+      54.59792900364846,
+      59.69659693073481,
+      59.69659693073481,
+      61.975526507012546,
+      61.975526507012546,
+      54.88202255219221,
+      54.88202255219221,
+      55.07516290526837,
+      55.07516290526837,
+      55.20905752200633,
+      55.20905752200633,
+      54.98995154630393,
+      54.98995154630393,
+      54.781406885012984
+     ],
+     "sampler_end_to_prompt_end_s": 0.7596515000332147,
+     "node_s": [
+      {
+       "node": "ckpt",
+       "class_type": "CheckpointLoaderSimple",
+       "seconds": 0.689398295013234
+      },
+      {
+       "node": "latent",
+       "class_type": "EmptyLatentImage",
+       "seconds": 0.001268964959308505
+      },
+      {
+       "node": "negative",
+       "class_type": "CLIPTextEncode",
+       "seconds": 1.0828038090839982
+      },
+      {
+       "node": "positive",
+       "class_type": "CLIPTextEncode",
+       "seconds": 0.10532064293511212
+      },
+      {
+       "node": "dinkster_route",
+       "class_type": "DinksterRuntimeRoute",
+       "seconds": 0.03587627597153187
+      },
+      {
+       "node": "sampler",
+       "class_type": "KSampler",
+       "seconds": 5.154208892956376
+      },
+      {
+       "node": "decode",
+       "class_type": "VAEDecode",
+       "seconds": 0.3313512159511447
+      },
+      {
+       "node": "save",
+       "class_type": "SaveImage",
+       "seconds": 0.4265926070511341
+      }
+     ],
+     "other_sampler_step_ms_after_first": {}
+    },
+    "second_prompt": {
+     "total_s": 1.3565222341567278,
+     "submit_to_sampler_s": 0.002549351193010807,
+     "sampler_start_to_first_step_s": 0.06015312788076699,
+     "step_ms_after_first": [
+      54.49174251407385,
+      54.49174251407385,
+      54.589482955634594,
+      54.589482955634594,
+      54.850858519785106,
+      54.850858519785106,
+      54.697813000530005,
+      54.697813000530005,
+      57.83455353230238,
+      57.83455353230238,
+      54.6955339377746,
+      54.6955339377746,
+      54.9752990482375,
+      54.9752990482375,
+      55.079060955904424,
+      55.079060955904424,
+      55.343597079627216,
+      55.343597079627216,
+      55.2805729676038
+     ],
+     "sampler_end_to_prompt_end_s": 0.24542329902760684,
+     "node_s": [
+      {
+       "node": "sampler",
+       "class_type": "KSampler",
+       "seconds": 1.1104085869155824
+      },
+      {
+       "node": "decode",
+       "class_type": "VAEDecode",
+       "seconds": 0.11386558902449906
+      },
+      {
+       "node": "save",
+       "class_type": "SaveImage",
+       "seconds": 0.1296987070236355
+      }
+     ],
+     "other_sampler_step_ms_after_first": {}
+    },
+    "server_command": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/../venv/bin/python main.py --port 8199 --extra-model-paths-config /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/sdxl_whole_card_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_3_6inue0",
+    "server_log": "/mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-runtime/benches/results/comfy_server/sdxl_whole_card_logs/05_runtime.server.log",
+    "pytorch_version": "2.15.0+cu132",
+    "comfyui_version": "0.48.0"
+   }
+  ]
+ },
+ "verdict": "runtime faster"
+}
