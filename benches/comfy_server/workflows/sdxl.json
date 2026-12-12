@@ -1,0 +1,102 @@
+{
+ "name": "SDXL text to image (Juggernaut XL v9 Lightning checkpoint): 1024x1024, 20 steps, cfg 2",
+ "model_loader": "ckpt",
+ "model_file": {
+  "folder": "checkpoints",
+  "input": "ckpt_name"
+ },
+ "sampler_node": "sampler",
+ "seed": [
+  "sampler",
+  "seed"
+ ],
+ "checkpoints": {
+  "checkpoints": "juggernautXL_v9Rdphoto2Lightning.safetensors"
+ },
+ "prompt": {
+  "ckpt": {
+   "class_type": "CheckpointLoaderSimple",
+   "inputs": {
+    "ckpt_name": "juggernautXL_v9Rdphoto2Lightning.safetensors"
+   }
+  },
+  "positive": {
+   "class_type": "CLIPTextEncode",
+   "inputs": {
+    "clip": [
+     "ckpt",
+     1
+    ],
+    "text": "A red fox sitting on a mossy log in a misty pine forest at dawn, soft light through the trees, detailed fur, shallow depth of field."
+   }
+  },
+  "negative": {
+   "class_type": "CLIPTextEncode",
+   "inputs": {
+    "clip": [
+     "ckpt",
+     1
+    ],
+    "text": "blurry, low quality, deformed, text, watermark"
+   }
+  },
+  "latent": {
+   "class_type": "EmptyLatentImage",
+   "inputs": {
+    "width": 1024,
+    "height": 1024,
+    "batch_size": 1
+   }
+  },
+  "sampler": {
+   "class_type": "KSampler",
+   "inputs": {
+    "model": [
+     "ckpt",
+     0
+    ],
+    "positive": [
+     "positive",
+     0
+    ],
+    "negative": [
+     "negative",
+     0
+    ],
+    "latent_image": [
+     "latent",
+     0
+    ],
+    "seed": 1,
+    "steps": 20,
+    "cfg": 2.0,
+    "sampler_name": "euler",
+    "scheduler": "sgm_uniform",
+    "denoise": 1.0
+   }
+  },
+  "decode": {
+   "class_type": "VAEDecode",
+   "inputs": {
+    "samples": [
+     "sampler",
+     0
+    ],
+    "vae": [
+     "ckpt",
+     2
+    ]
+   }
+  },
+  "save": {
+   "class_type": "SaveImage",
+   "inputs": {
+    "images": [
+     "decode",
+     0
+    ],
+    "filename_prefix": "sdxl"
+   }
+  }
+ }
+}

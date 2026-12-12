@@ -15,23 +15,27 @@ class DinksterRuntimeRoute:
     @classmethod
     def INPUT_TYPES(cls):
         return {
-            "required": {
-                "model": ("MODEL",),
-                "unet_name": (folder_paths.get_filename_list("diffusion_models"),),
-            }
+            "required": {"model": ("MODEL",)},
+            # `unet_name` alone names a file under diffusion_models; `folder` and `name`
+            # name one under either model folder.
+            "optional": {
+                "unet_name": ("STRING", {"default": ""}),
+                "folder": (["diffusion_models", "checkpoints"],),
+                "name": ("STRING", {"default": ""}),
+            },
         }
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "route"
     CATEGORY = "benchmark"
 
-    def route(self, model, unet_name):
+    def route(self, model, unet_name="", folder="diffusion_models", name=""):
         package_dir = os.environ.get("DINKSTER_RUNTIME_PYTHON")
         if package_dir and package_dir not in sys.path:
             sys.path.insert(0, package_dir)
         from dinkster_runtime.patcher import patch_dinkster_model
 
-        checkpoint = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
+        checkpoint = folder_paths.get_full_path_or_raise(folder, name or unet_name)
         patched, engine = patch_dinkster_model(model, checkpoint, attn_mode=os.environ.get("DINKSTER_ATTN_MODE", "flash"))
         # The engine lives as long as the patched model does.
         patched.model_options.setdefault("dinkster_runtime_engine", engine)

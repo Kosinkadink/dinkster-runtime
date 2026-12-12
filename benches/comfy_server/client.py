@@ -71,9 +71,11 @@ def routed(spec: dict) -> dict:
     prompt = json.loads(json.dumps(spec["prompt"]))
     loader = spec["model_loader"]
     route_id = "dinkster_route"
+    # The loader input that names the model file, and the model folder it is looked up in.
+    file = spec.get("model_file", {"folder": "diffusion_models", "input": "unet_name"})
     prompt[route_id] = {
         "class_type": "DinksterRuntimeRoute",
-        "inputs": {"model": [loader, 0], "unet_name": prompt[loader]["inputs"]["unet_name"]},
+        "inputs": {"model": [loader, 0], "folder": file["folder"], "name": prompt[loader]["inputs"][file["input"]]},
     }
     rewired = 0
     for node_id, node in prompt.items():
@@ -136,8 +138,10 @@ async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sa
             if resp.status != 200:
                 raise RuntimeError(f"the server refused the workflow: {json.dumps(body)[:2000]}")
         prompt_id = body["prompt_id"]
-        marks: list[float] = []
-        other_marks: dict[str, list[float]] = {node: [] for node in other_nodes}
+        # (arrival time, steps done). ComfyUI sends at most one progress event per 100 ms,
+        # so an event can cover several steps.
+        marks: list[tuple[float, int]] = []
+        other_marks: dict[str, list[tuple[float, int]]] = {node: [] for node in other_nodes}
         sampler_started = None
         node_marks: list[tuple[str | None, float]] = []
         async for msg in ws:
@@ -154,9 +158,9 @@ async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sa
             if kind == "executing" and data.get("node") == sampler_node:
                 sampler_started = now
             elif kind == "progress" and data.get("node") == sampler_node:
-                marks.append(now)
+                marks.append((now, int(data["value"])))
             elif kind == "progress" and data.get("node") in other_marks:
-                other_marks[data["node"]].append(now)
+                other_marks[data["node"]].append((now, int(data["value"])))
             elif kind == "execution_error":
                 raise RuntimeError(f"the workflow failed in the server: {json.dumps(data)[:3000]}")
             elif kind == "executing" and data.get("node") is None:
@@ -166,20 +170,30 @@ async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sa
             raise RuntimeError("the server closed the websocket before the prompt ended")
     if sampler_started is None or len(marks) < 2:
         raise RuntimeError(f"expected progress events from sampler node {sampler_node}, got {len(marks)}")
-    steps_ms = [(b - a) * 1e3 for a, b in zip(marks, marks[1:])]
+    steps_ms = per_step_ms(marks)
     return {
         "total_s": ended - submitted,
         "submit_to_sampler_s": sampler_started - submitted,
-        "sampler_start_to_first_step_s": marks[0] - sampler_started,
+        "sampler_start_to_first_step_s": marks[0][0] - sampler_started,
         "step_ms_after_first": steps_ms,
-        "sampler_end_to_prompt_end_s": ended - marks[-1],
+        "sampler_end_to_prompt_end_s": ended - marks[-1][0],
         "node_s": [
             {"node": node, "class_type": prompt[node]["class_type"], "seconds": after - at}
             for (node, at), (_, after) in zip(node_marks, node_marks[1:])
             if node in prompt
         ],
-        "other_sampler_step_ms_after_first": {node: [(b - a) * 1e3 for a, b in zip(m, m[1:])] for node, m in other_marks.items()},
+        "other_sampler_step_ms_after_first": {node: per_step_ms(m) for node, m in other_marks.items()},
     }
+
+
+def per_step_ms(marks: list[tuple[float, int]]) -> list[float]:
+    """One entry per step after the first event: the time between two events spread evenly
+    over the steps the later one covers."""
+    out: list[float] = []
+    for (at, done), (after, done_after) in zip(marks, marks[1:]):
+        steps = max(done_after - done, 1)
+        out += [(after - at) * 1e3 / steps] * steps
+    return out
 
 
 MODEL_FOLDERS = ("diffusion_models", "text_encoders", "vae", "loras", "checkpoints", "latent_upscale_models")
