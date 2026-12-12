@@ -2817,7 +2817,11 @@ impl WanEngine {
         cur += align(max_rows * self.head_linear.out_features.max(d) * 2);
 
         let max_k = self.ffn_dim.max(self.text_dim).max(d);
-        let max_n = (3 * d).max(self.ffn_dim).max(6 * d);
+        // The widest output of a layer that runs on `max_rows` rows. The timestep projection
+        // is wider, `6 * d`, and runs on `b * mod_s` rows: one a sample unless every token
+        // has a timestep of its own.
+        let max_n = (3 * d).max(self.ffn_dim);
+        let mod_rows = b * mod_s;
         let off_q_i8 = cur;
         cur += if self.has_int8 {
             align(max_rows * max_k + 4096)
@@ -2832,13 +2836,15 @@ impl WanEngine {
         };
         let off_c_i32 = cur;
         cur += if self.has_int8 {
-            align((max_rows * max_n * 4).max(48 << 20))
+            align(((max_rows * max_n).max(mod_rows * 6 * d) * 4).max(48 << 20))
         } else {
             4096
         };
         let off_act_buf = cur;
         cur += if self.has_int8 {
-            align(max_rows * (3 * max_k + max_n).max(2 * d) * 2)
+            align(
+                (max_rows * (3 * max_k + max_n).max(2 * d)).max(mod_rows * (3 * max_k + 6 * d)) * 2,
+            )
         } else {
             align(max_rows * max_k * 2)
         };
