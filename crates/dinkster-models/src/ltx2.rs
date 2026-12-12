@@ -49,9 +49,6 @@ pub const LTX2_A_HEADS: usize = 32;
 pub const LTX2_AD_HEAD: usize = 64;
 pub const LTX2_A_FF: usize = 8192;
 
-/// A workspace larger than the shape in hand needs by less than this is kept: two pages of
-/// the weight arena, below which no further weight becomes resident.
-const WORKSPACE_SHRINK_MIN: usize = 64 << 20;
 const CONN_LAYERS: usize = 8;
 const CONN_REGISTERS: usize = 128;
 const STD_NORM_EPS: f32 = 1e-6;
@@ -1815,10 +1812,8 @@ impl Ltx2AvModel {
             && ctx_tok <= self.wsl.cap_ctx
             && req_hook_rank <= self.wsl.max_hook_rank
             && self.want_lanes <= self.wsl.lanes;
-        // While weights stream, workspace an earlier, larger shape left behind is memory
-        // weights could be resident in: the second stage of a two-stage workflow needs
-        // several GiB more than the first, and the next prompt starts at the first again.
-        let streaming = self.streamer.num_resident() < self.streamer.num_blocks();
+        // While weights stream the workspace follows the shape in hand.
+        let streaming = self.streamer.streams_weights();
         let exact = Ltx2Workspace::plan(
             v_tok,
             a_tok,
@@ -1827,8 +1822,9 @@ impl Ltx2AvModel {
             self.want_lanes.max(self.wsl.lanes),
             attn_cfg,
         );
-        let oversized =
-            streaming && exact.total_bytes + WORKSPACE_SHRINK_MIN <= self.wsl.total_bytes;
+        let oversized = self
+            .streamer
+            .workspace_is_oversized(exact.total_bytes, self.wsl.total_bytes);
         if fits && !oversized {
             return Ok(());
         }
@@ -1850,22 +1846,8 @@ impl Ltx2AvModel {
                 attn_cfg,
             )
         };
-        let _ = self.ws.unmap();
-        let free = self
-            .backend
-            .vram_budget_bytes()
-            .saturating_sub(self.backend.allocated_vram_bytes())
-            .min(self.backend.free_hardware_vram_bytes());
-        if new_wsl.total_bytes > free && !self.parked {
-            // The blocks were placed before these token counts were known and fill the card.
-            // They come off, the workspace is mapped, and as many blocks as fit beside it are
-            // mapped again; the rest stream.
-            self.streamer.park_to_pinned_host()?;
-            self.ws = VmmAllocation::alloc(&self.backend, new_wsl.total_bytes)?;
-            self.streamer.resume_from_pinned_host(256 << 20)?;
-        } else {
-            self.ws = VmmAllocation::alloc(&self.backend, new_wsl.total_bytes)?;
-        }
+        self.streamer
+            .remap_workspace(&mut self.ws, new_wsl.total_bytes)?;
         unsafe {
             dinkster_hal::memset_async(
                 self.ws.ptr_offset(new_wsl.off_zero_seg),

@@ -3234,22 +3234,47 @@ impl MiniMaxH3Model {
             .as_ref()
             .map(|h| h.max_rank_sum())
             .unwrap_or(64);
-        if !self.ws.is_unmapped()
+        let fits = !self.ws.is_unmapped()
             && s_len <= self.wsl.cap_s_len
             && embed_rows <= self.wsl.max_embed_rows
             && t_slots <= self.wsl.max_t_slots
-            && req_hook_rank <= self.wsl.max_hook_rank
-        {
-            return Ok(());
+            && req_hook_rank <= self.wsl.max_hook_rank;
+        let new_hr = req_hook_rank.max(self.wsl.max_hook_rank).max(256);
+        // While weights stream the workspace follows the shape in hand.
+        let streaming = self.streamer.streams_weights();
+        if fits {
+            if !streaming {
+                return Ok(());
+            }
+            let exact = WorkspaceLayout::plan(
+                &self.backend,
+                s_len.max(1024),
+                embed_rows.max(1024),
+                t_slots.max(4),
+                new_hr,
+                self.v_out_spec.out_features,
+                attn_cfg,
+            );
+            if !self
+                .streamer
+                .workspace_is_oversized(exact.total_ws, self.wsl.total_ws)
+            {
+                return Ok(());
+            }
         }
         self.backend.sync_all()?;
         self.streamer.invalidate_graphs();
         self.prewarmed_s_lens.clear();
         self.cached_rope_uploaded_key = None;
-        let new_s = s_len.max(self.wsl.cap_s_len).max(1024);
-        let new_e = embed_rows.max(self.wsl.max_embed_rows).max(1024);
-        let new_t = t_slots.max(self.wsl.max_t_slots).max(4);
-        let new_hr = req_hook_rank.max(self.wsl.max_hook_rank).max(256);
+        let (new_s, new_e, new_t) = if streaming {
+            (s_len.max(1024), embed_rows.max(1024), t_slots.max(4))
+        } else {
+            (
+                s_len.max(self.wsl.cap_s_len).max(1024),
+                embed_rows.max(self.wsl.max_embed_rows).max(1024),
+                t_slots.max(self.wsl.max_t_slots).max(4),
+            )
+        };
         let new_wsl = WorkspaceLayout::plan(
             &self.backend,
             new_s,
@@ -3259,23 +3284,8 @@ impl MiniMaxH3Model {
             self.v_out_spec.out_features,
             attn_cfg,
         );
-        // Unmap old `ws` BEFORE allocating larger `ws` so VMM never spikes!
-        let _ = self.ws.unmap();
-        let free = self
-            .backend
-            .vram_budget_bytes()
-            .saturating_sub(self.backend.allocated_vram_bytes())
-            .min(self.backend.free_hardware_vram_bytes());
-        if new_wsl.total_ws > free && !self.parked {
-            // The blocks were placed before this sequence length was known and fill the card.
-            // They come off, the workspace is mapped, and as many blocks as fit beside it are
-            // mapped again; the rest stream.
-            self.streamer.park_to_pinned_host()?;
-            self.ws = VmmAllocation::alloc(&self.backend, new_wsl.total_ws)?;
-            self.streamer.resume_from_pinned_host(256 << 20)?;
-        } else {
-            self.ws = VmmAllocation::alloc(&self.backend, new_wsl.total_ws)?;
-        }
+        self.streamer
+            .remap_workspace(&mut self.ws, new_wsl.total_ws)?;
         self.wsl = new_wsl;
         Ok(())
     }

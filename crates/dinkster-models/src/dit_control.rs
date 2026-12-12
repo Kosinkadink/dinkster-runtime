@@ -3450,25 +3450,36 @@ impl MiniMaxH3FunControlEngine {
         t_slots: usize,
         attn_cfg: &AttentionConfig,
     ) -> Result<()> {
-        if !self.ws.is_unmapped()
+        let fits = !self.ws.is_unmapped()
             && s_len <= self.wsl.cap_s_len
             && embed_rows <= self.wsl.max_embed_rows
-            && t_slots <= self.wsl.max_t_slots
+            && t_slots <= self.wsl.max_t_slots;
+        // While weights stream the workspace follows the shape in hand.
+        let streaming = self.streamer.streams_weights();
+        let (new_s, new_e, new_t) = if streaming {
+            (s_len.max(1024), embed_rows.max(1024), t_slots.max(4))
+        } else {
+            (
+                s_len.max(self.wsl.cap_s_len).max(1024),
+                embed_rows.max(self.wsl.max_embed_rows).max(1024),
+                t_slots.max(self.wsl.max_t_slots).max(4),
+            )
+        };
+        if fits && !streaming {
+            return Ok(());
+        }
+        let new_wsl = WorkspaceLayout::plan(&self.backend, new_s, new_e, new_t, 64, 96, attn_cfg);
+        if fits
+            && !self
+                .streamer
+                .workspace_is_oversized(new_wsl.total_ws, self.wsl.total_ws)
         {
             return Ok(());
         }
         self.backend.sync_all()?;
         self.streamer.invalidate_graphs();
-        let new_wsl = WorkspaceLayout::plan(
-            &self.backend,
-            s_len.max(self.wsl.cap_s_len).max(1024),
-            embed_rows.max(self.wsl.max_embed_rows).max(1024),
-            t_slots.max(self.wsl.max_t_slots).max(4),
-            64,
-            96,
-            attn_cfg,
-        );
-        self.ws = VmmAllocation::alloc(&self.backend, new_wsl.total_ws)?;
+        self.streamer
+            .remap_workspace(&mut self.ws, new_wsl.total_ws)?;
         self.wsl = new_wsl;
         Ok(())
     }

@@ -1032,6 +1032,41 @@ impl BlockStreamer {
         self.num_blocks
     }
 
+    /// Whether some weights are off the device, so that memory left unused is weights not
+    /// resident.
+    pub fn streams_weights(&self) -> bool {
+        self.num_resident < self.num_blocks
+    }
+
+    /// Whether a model whose workspace has `mapped` bytes should plan it again for a shape
+    /// that needs `needed`. A workspace that only grows keeps weights off the device: the
+    /// second stage of a two-stage workflow needs several GiB more than the first, and the
+    /// next prompt starts at the first again. Below two pages of the weight arena no further
+    /// weight would become resident, so a smaller difference is left alone.
+    pub fn workspace_is_oversized(&self, needed: usize, mapped: usize) -> bool {
+        self.streams_weights() && needed + (64 << 20) <= mapped
+    }
+
+    /// Replaces `ws` by an allocation of `bytes`. The old one is unmapped first, and when
+    /// the new one still does not fit beside the weights they come off the device, the
+    /// workspace is mapped, and as many weights as fit beside it are mapped again.
+    pub fn remap_workspace(&mut self, ws: &mut VmmAllocation, bytes: usize) -> Result<()> {
+        let _ = ws.unmap();
+        let free = self
+            .backend
+            .vram_budget_bytes()
+            .saturating_sub(self.backend.allocated_vram_bytes())
+            .min(self.backend.free_hardware_vram_bytes());
+        if bytes > free && !self.is_parked() {
+            self.park_to_pinned_host()?;
+            *ws = VmmAllocation::alloc(&self.backend, bytes)?;
+            self.resume_from_pinned_host(256 << 20)?;
+        } else {
+            *ws = VmmAllocation::alloc(&self.backend, bytes)?;
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn is_parked(&self) -> bool {
         if let ResidentStorage::Paged(a) = &self.resident_storage {
