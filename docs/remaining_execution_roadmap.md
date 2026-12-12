@@ -78,9 +78,13 @@ CUDA is the main purpose of this roadmap. One thread works the CUDA and backend-
 Each step starts after the step before it has passed its acceptance gate.
 
 1. The defects below that need no new memory system: the two `MiniMax-H3` unpruned BF16 defects, and the batch defect that makes `MiniMax-H3` and `LTX-2` return unwritten output for every batch lane after the first. A rerun of the `MiniMax-H3` pressure table follows. The rerun is what confirms or refutes the stated causes, so it comes before any larger memory work.
-2. Unified CUDA memory system (`PhysicalVmmPool` + `WeightArena`), with the cross-process shared memory ledger, reclaim handshake, and disk-backed host-RAM eviction built into it, and with the remaining `LTX-2` defects fixed as `LTX-2` moves onto it. Text encoders and LLMs move onto it with the image and video models, after their comparison numbers against ComfyUI, `llama.cpp`, and `vLLM` are recorded. Idle GPU-worker recycling in `Kosinkadink/dinkster` follows.
+2. Unified CUDA memory system (`PhysicalVmmPool` + `WeightArena` + `ManagedWorkspace`), built once and proven on one model before any other moves onto it. Its parts come in this order, each after the one before has landed:
+   1. The system itself, proven on the `MiniMax-H3` diffusion model alone. "Plan: the Memory System, Proven on `MiniMax-H3`" below is the whole of this part. No other model family is built on the system, run, or measured until it has landed.
+   2. The rest of the `MiniMax-H3` pipeline on the system and routed into ComfyUI in place of ComfyUI's own: the `Qwen3-VL` text encoder, the video VAE, and the audio VAE. Their Rust engines exist ([crates/dinkster-models/src/qwen3_vl.rs](../crates/dinkster-models/src/qwen3_vl.rs), [crates/dinkster-models/src/minimax_video_vae.rs](../crates/dinkster-models/src/minimax_video_vae.rs), [crates/dinkster-models/src/minimax_audio_vae.rs](../crates/dinkster-models/src/minimax_audio_vae.rs)); the wrapper routes only the diffusion model today. This is the first workflow in which text, video, and VAE models take turns on one device under one owner of its memory.
+   3. `Ideogram 4 / 4.6` through the declarative block-graph builder (PR `#23`), with the builder's allocations moved onto the system. It uses the same text encoder as `MiniMax-H3`.
+   4. The other model families, one at a time, each as a change of its own. The remaining `LTX-2` defects are fixed as `LTX-2` moves. Text engines move after their comparison numbers against ComfyUI, `llama.cpp`, and `vLLM` are recorded. The cross-process shared memory ledger, the reclaim handshake, and disk-backed host-RAM eviction are built into the system here. Idle GPU-worker recycling in `Kosinkadink/dinkster` follows.
 3. CUDA PyTorch fallback streamer, on the memory system of step 2.
-4. Declarative block-graph builder, then the newly added upstream models (the `Ideogram 4 / 4.6` dogfood gate needs the builder; `Direct3D-V3` and `BiRefNet-v2` do not).
+4. The rest of the declarative block-graph builder, then the newly added upstream models. The builder's `Ideogram 4 / 4.6` gate is part 3 of step 2; `Direct3D-V3` and `BiRefNet-v2` do not need the builder.
 5. Windows CUDA build caching and cold-compile sharding.
 6. Cross-generation CUDA packaging and kernels, one architecture at a time as its test card or RunPod instance is available. The repository owner placed this step last. Because it follows step 5, it decides how the `cu129` build uses the Windows object cache, whose manifest records one set of `NvccCaps`, and the cold-build time in the step 5 gate is measured again once this step's translation units exist.
 
@@ -127,7 +131,45 @@ A number is a result only when every item below holds. A number that misses one 
 8. **Scripts are for accuracy, not speed.** The single-step fidelity test of item 6 calls the model directly on captured inputs, because it compares numbers and not time. A script may also time the runtime alone while building. Neither is a comparison against ComfyUI and neither is reported as one.
 9. **Where it lives.** The client, the workflows, the routing node, and the fidelity scripts are under `benches/` and take every path by argument or environment variable. A receipt is JSON under `benches/results/` with both commits, the PyTorch and driver versions, the command line, and every number above. `benches/results/scoreboard.md` is generated from the receipts, one row per model family and memory level, and is regenerated in the change that alters a number.
 
-### Work Queue for Steps 1 and 2
+### Plan: the Memory System, Proven on `MiniMax-H3`
+
+The memory system serves weights and scratch memory without knowing which model it serves, so it needs one test subject to be finished. That subject is the `MiniMax-H3` diffusion model, the part of the `MiniMax-H3` workflow that `patch_dinkster_model` routes. Until this plan has landed, no other model family is built on the system, run, or measured. This plan replaces the order and the rules of the earlier work queue below.
+
+The system is `comfy-aimdo` and `BlockStreamer` in one mechanism, not two side by side. From `comfy-aimdo`: a fixed address for every weight, residency in `32 MiB` pages, weights that give way as soon as anything else needs device memory, and a model that runs when one of its blocks is larger than the free memory. From `BlockStreamer`: the order of use is known, so the weights needed next are copied while the current ones compute, and a model that fits whole pays nothing. Beyond both: `comfy-aimdo` counts only the weights it manages, and here every device byte is counted.
+
+What is built, in order. It starts on a new branch from `d34f8e8`, the head of PR `#24`, which holds the weight arena ([crates/dinkster-nn/src/weight_arena.rs](https://github.com/Kosinkadink/dinkster-runtime/blob/d34f8e8c0fd53300f90eba3548dcdfc20c25ec3e/crates/dinkster-nn/src/weight_arena.rs)) and the ComfyUI server harness (`benches/comfy_server/`).
+
+1. **`PhysicalVmmPool`, one per GPU.** The one owner of device memory and the one place that knows how much is free. Every device allocation the runtime makes is counted by it, the three paths that bypass VMM today included (listed under "What the CUDA Documentation and `comfy-aimdo` Source Add"). `VmmAllocation::alloc` takes its memory from the pool, so model files that still call it keep working without an edit.
+2. **`WeightArena` on the pool.** The arena exists and gives pages back through a reclaimer registered beside the backend (`VramReclaimer`). The pool becomes what asks it.
+3. **`ManagedWorkspace` on the pool.** A model's scratch memory. When the device is short, the pool takes weight pages back from an arena and the request is served; it is refused only when the workspace plus one operation's slice of weights does not fit the device.
+4. **Paging by single operation.** The arena's floor today is its longest streamed tail (`min_bytes`), so a block larger than the free memory does not run. `exec_linear` and `exec_conv` bring in the pages of the operation they run, as "Design" below describes. Whether such a block can still replay a captured graph is measured, not assumed.
+5. **`MiniMax-H3` on the three parts.** [crates/dinkster-models/src/minimax_h3.rs](../crates/dinkster-models/src/minimax_h3.rs) calls `VmmAllocation::alloc` in `7` places at `d34f8e8` (workspaces, two AdaLN weight slots, the reference blob, window state) and computes free memory for itself. Afterwards it calls it in none: its weights, `adaln_proj` included, are in its arena, and everything else is a `ManagedWorkspace`.
+6. **The test below passes, one independent review, and the landing.**
+
+**The test.** One command under `benches/comfy_server/`, the stock `MiniMax-H3` workflow in the ComfyUI server as "How a Comparison Against ComfyUI Is Run" requires, at whole card, `31 GiB`, `15 GiB`, and `8 GiB` of device memory left, and at one further level at which a single block of the model is larger than the free memory. That level is worked out from the block size and named in the receipt.
+
+- Two prompts in a row finish at every level, the VAE decode included, with `0` refused allocations.
+- Single-step fidelity is no lower than `minimax_h3_fidelity.json` records on PR `#24`.
+- At the four named levels the steady step is equal to or faster than ComfyUI's and not slower than PR `#24`'s (`2514`, `2515`, `2520`, and `2540 ms` against ComfyUI's `2624`, `2621`, `2625`, and `2626 ms`). At the further level the step time is reported.
+- `minimax_h3.rs` contains no `VmmAllocation::alloc` and no arithmetic on free or budgeted device memory. The command counts both and fails on a count above `0`.
+
+**No shortcuts.**
+
+- Every device byte the `MiniMax-H3` diffusion model uses comes from the pool, through its arena or a workspace. There is no second path: no switch that routes the model around them, no allocation left out of the count, and no hook beside the pool that does the pool's job.
+- A level or a condition of the test that fails is fixed in the system. It is not removed, narrowed, or recorded as a known gap.
+- A condition that cannot be met as written goes to the repository owner with the measurement that shows why. Nothing nearer is put in its place meanwhile.
+
+**Rules of work.**
+
+- One model. Only the `MiniMax-H3` diffusion model is built on the system, run, or measured. The other families must compile and pass the test suite that exists; nothing else is done for them.
+- One measurement. The test above is the only comparison that is run. A defect or a slower figure found anywhere else gets one line on the issue and is left, unless it stops the test from passing.
+- Out of this plan, each to be taken up after it has landed: every other model family, the text encoder and VAEs of `MiniMax-H3`, ControlNet in the engine, host memory against ComfyUI's, a saved file of packed weights (the branch `packed-weights-file-and-lane-state-2374` holds an unfinished one and is not built on), first-prompt time, Windows, and the other backends.
+- Linux and one device.
+- Before the landing, the scoreboard rows that exist on PR `#24` are rerun once, unattended. A row that is worse is listed for the repository owner and not fixed. The owner decides the landing.
+
+### Earlier Work Queue for Steps 1 and 2, Kept for Its Measurements
+
+The plan above replaces the order and the rules of this queue. Its items stay because the measurements taken under them are recorded here and other sections cite them by item number.
 
 The owning thread works this queue from the top and does not wait to be told which item is next. When an item's done-condition holds, the result goes on the issue and the next item starts. A choice between two ways of doing an item is settled by the measurement the item names. A question only the repository owner can answer becomes a decision issue with a default; the default is applied and the queue continues. A turn that ends with items left schedules its own resumption.
 
