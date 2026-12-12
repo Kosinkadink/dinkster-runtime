@@ -522,10 +522,15 @@ impl BlockStreamer {
                 .unwrap_or(4096)
                 .max(4096);
             let done = [GpuEvent::new()?, GpuEvent::new()?];
-            let mut ping_pong = [
-                PinnedHostBuffer::alloc(max_raw_cap)?,
-                PinnedHostBuffer::alloc(max_raw_cap)?,
-            ];
+            // Made side by side from pages touched on every core: the driver's own
+            // page-locked allocation takes a third of a second for a buffer this size.
+            let mut ping_pong: Vec<PinnedHostBuffer> = (0..2)
+                .into_par_iter()
+                .map(|_| {
+                    backend.bind_thread();
+                    WeightArena::host_buffer(max_raw_cap)
+                })
+                .collect::<Result<_>>()?;
             let dma_stream = backend.dma_stream();
             let mut out = Vec::new();
             for (n, idx) in (0..num_blocks).filter(|&i| !whole_on_host(i)).enumerate() {

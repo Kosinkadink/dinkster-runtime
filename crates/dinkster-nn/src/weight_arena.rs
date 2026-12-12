@@ -394,7 +394,7 @@ impl WeightArena {
     }
 
     /// A host buffer of `len` bytes, page-locked for the device when the quota allows.
-    fn host_buffer(len: usize) -> Result<PinnedHostBuffer> {
+    pub(crate) fn host_buffer(len: usize) -> Result<PinnedHostBuffer> {
         let mut buf = PinnedHostBuffer::alloc_huge_unpinned(len.max(4096))?;
         // Touched on every core first: page-locking untouched memory faults it in on one.
         let base = buf.as_mut_ptr() as usize;
