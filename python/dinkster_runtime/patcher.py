@@ -3404,6 +3404,13 @@ def patch_dinkster_model(
 
         return [out_chunks[0], out_chunks[1]]
 
+    def _park_engine_for_stock_model(device: Any) -> None:
+        """The engine computes nothing while the stock model runs, so it holds no device memory
+        beside it, and ComfyUI's loader is made to see the memory that frees."""
+        if hasattr(engine, "park_to_host") and not getattr(engine, "is_parked", True):
+            engine.park_to_host()
+            _aimdo_read_free_memory_again(device)
+
     def _stock_forward(executor: Any, *args: Any, **kwargs: Any) -> Any:
         """Runs a call the engine does not take on ComfyUI's own model.
 
@@ -3413,10 +3420,7 @@ def patch_dinkster_model(
         """
         patcher = run_state.get("patcher")
         if patcher is not None and not run_state.get("stock_loaded"):
-            # The engine computes nothing while the stock model runs, so it holds no device
-            # memory beside it.
-            if hasattr(engine, "park_to_host") and not getattr(engine, "is_parked", True):
-                engine.park_to_host()
+            _park_engine_for_stock_model(patcher.load_device)
             mm.load_models_gpu([patcher])
             run_state["stock_loaded"] = True
         return executor(*args, **kwargs)
@@ -3445,8 +3449,8 @@ def patch_dinkster_model(
         )
         if t_opts_prep.get("patches_replace", {}).get("dit") or has_control:
             run_state["stock_loaded"] = True
-            if has_control and hasattr(engine, "park_to_host") and not getattr(engine, "is_parked", True):
-                engine.park_to_host()
+            if has_control:
+                _park_engine_for_stock_model(model.load_device)
             return executor(model, noise_shape, conds, model_options=model_options, *args, **kwargs)
 
         # Ensure static `LoraLoader` / `LoraLoaderBypass` patches are compiled even if no per-cond `WeightHook` was present!
