@@ -3026,6 +3026,16 @@ def _comfy_engine_residency(mm: Any, engine: Any, load_device: Any, offload_devi
     return loaded
 
 
+def read_file_ahead(checkpoint_path: str | Path) -> None:
+    """Starts reading a checkpoint into the system's file cache and returns at once.
+
+    An engine is created at the first sampler call, when the shape is known, and reads its
+    checkpoint then. Called as soon as the file is known, such as when a workflow is validated,
+    this has the disk read it while the text encoder and the rest of the graph run.
+    """
+    _get_ffi().dk_read_file_ahead(str(checkpoint_path).encode("utf-8"))
+
+
 def patch_dinkster_model(
     model_patcher: Any,
     checkpoint_path: str | Path,
@@ -3048,10 +3058,7 @@ def patch_dinkster_model(
     through `dinkster-runtime` (`MiniMaxH3`, `LTXAV`, `UNetModel` + `AnimateDiff`, `Flux`, `WanModel`).
     """
     mm, pe, sh = _resolve_host_modules(model_patcher)
-    # The engine is created at the first sampler call, when the shape is known. The disk reads
-    # the checkpoint into the file cache from now, while the text encoder and the rest of the
-    # graph run.
-    _get_ffi().dk_read_file_ahead(str(checkpoint_path).encode("utf-8"))
+    read_file_ahead(checkpoint_path)
 
     if backend is None and budget_gib is None:
         # The device's whole memory: free memory on the card limits each allocation, and a

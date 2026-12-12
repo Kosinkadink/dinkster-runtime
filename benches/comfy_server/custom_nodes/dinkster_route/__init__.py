@@ -29,17 +29,33 @@ class DinksterRuntimeRoute:
     FUNCTION = "route"
     CATEGORY = "benchmark"
 
+    @classmethod
+    def VALIDATE_INPUTS(cls, unet_name="", folder="diffusion_models", name=""):
+        # ComfyUI validates a workflow before it runs any node, and this node runs after the
+        # text encoder. The disk starts on the checkpoint here, while the encoder works.
+        checkpoint = folder_paths.get_full_path(folder, name or unet_name)
+        if checkpoint is None:
+            return f"{name or unet_name} is not in {folder}"
+        _runtime().read_file_ahead(checkpoint)
+        return True
+
     def route(self, model, unet_name="", folder="diffusion_models", name=""):
-        package_dir = os.environ.get("DINKSTER_RUNTIME_PYTHON")
-        if package_dir and package_dir not in sys.path:
-            sys.path.insert(0, package_dir)
-        from dinkster_runtime.patcher import patch_dinkster_model
+        patch_dinkster_model = _runtime().patch_dinkster_model
 
         checkpoint = folder_paths.get_full_path_or_raise(folder, name or unet_name)
         patched, engine = patch_dinkster_model(model, checkpoint, attn_mode=os.environ.get("DINKSTER_ATTN_MODE", "flash"))
         # The engine lives as long as the patched model does.
         patched.model_options.setdefault("dinkster_runtime_engine", engine)
         return (patched,)
+
+
+def _runtime():
+    package_dir = os.environ.get("DINKSTER_RUNTIME_PYTHON")
+    if package_dir and package_dir not in sys.path:
+        sys.path.insert(0, package_dir)
+    from dinkster_runtime import patcher
+
+    return patcher
 
 
 NODE_CLASS_MAPPINGS = {"DinksterRuntimeRoute": DinksterRuntimeRoute}
