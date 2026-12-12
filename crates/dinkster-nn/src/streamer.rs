@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::weight_arena::{weight_arena_enabled, SharedArena, WeightArena};
+pub use crate::weight_arena::AddressLease;
 
 enum ResidentStorage {
     Arena {
@@ -140,6 +141,20 @@ fn available_host_ram_bytes() -> usize {
 
 /// Hybrid VMM-Resident + Multi-Slot Async DMA Block Streamer with Zero-Copy Pinned Offload Arena,
 /// Multi-Bucket `CUgraph` Replay, and Window-Fused Multimodal Context Window Streaming (`run_windows`).
+/// The device address of every block of a fully resident model. See
+/// `BlockStreamer::all_resident_ptrs`.
+pub struct ResidentPtrs {
+    ptrs: Vec<*const c_void>,
+    _lease: Option<AddressLease>,
+}
+
+impl std::ops::Deref for ResidentPtrs {
+    type Target = Vec<*const c_void>;
+    fn deref(&self) -> &Self::Target {
+        &self.ptrs
+    }
+}
+
 pub struct BlockStreamer {
     backend: Arc<CudaBackend>,
     num_blocks: usize,
@@ -1558,15 +1573,31 @@ impl BlockStreamer {
     /// When all `num_blocks` reside in VMM (`num_resident == num_blocks`), returns their fixed VMM
     /// device pointers so whole-model execution (e.g. 36-layer autoregressive LLM decode) can be
     /// captured into ONE single `CudaGraph`.
-    pub fn all_resident_ptrs(&self) -> Option<Vec<*const c_void>> {
+    ///
+    /// The model stays fully resident for as long as the returned value lives: an allocation
+    /// that would otherwise take weights off the device is answered by other holders or
+    /// refused. Drop it before allocating a workspace that the weights should make room for.
+    pub fn all_resident_ptrs(&self) -> Option<ResidentPtrs> {
+        // The lease is taken first, so the arena cannot shrink between the check and it.
+        let lease = self.hold_addresses();
         if self.num_resident() == self.num_blocks {
-            Some(
-                (0..self.num_blocks)
+            Some(ResidentPtrs {
+                ptrs: (0..self.num_blocks)
                     .map(|i| self.resident_storage.block_ptr(i))
                     .collect(),
-            )
+                _lease: lease,
+            })
         } else {
             None
+        }
+    }
+
+    /// Keeps the weights where they are until the returned value is dropped, for code that
+    /// reads `resident_block_ptr` and uses the addresses outside `run_all`.
+    pub fn hold_addresses(&self) -> Option<AddressLease> {
+        match &self.resident_storage {
+            ResidentStorage::Paged(a) => Some(a.0.lock().unwrap().lease_addresses()),
+            _ => None,
         }
     }
 
@@ -2301,8 +2332,8 @@ mod tests {
 
     /// A model's blocks read back as packed whether it was loaded into less memory than it
     /// needs, grew into memory that freed up, gave memory back to another allocation, was
-    /// parked and resumed into more, squeezed by a budget cut between passes, or loaded whole
-    /// and resumed into less; it never holds more than the budget, and a park returns
+    /// parked and resumed into more, made room while fully resident, squeezed by a budget cut
+    /// between passes, or loaded whole and resumed into less; it never holds more than the budget, and a park returns
     /// everything.
     #[test]
     fn blocks_read_back_as_packed_however_much_of_the_model_is_on_the_device() {
@@ -2365,6 +2396,16 @@ mod tests {
         s.resume_from_pinned_host(0).unwrap();
         assert_eq!(s.num_resident(), caps.len());
         assert_pass_reads_every_block(&mut s, &lens);
+
+        // A fully resident model keeps its memory while its block addresses are held, and
+        // starts streaming to make room for an allocation once they are not.
+        let held = s.all_resident_ptrs().unwrap();
+        assert!(VmmAllocation::alloc(&be, 256 * mib).is_err());
+        drop(held);
+        let workspace = VmmAllocation::alloc(&be, 256 * mib).unwrap();
+        assert_pass_reads_every_block(&mut s, &lens);
+        assert!(s.num_resident() < caps.len());
+        drop(workspace);
 
         be.set_budget_bytes(base + 400 * mib);
         assert_pass_reads_every_block(&mut s, &lens);

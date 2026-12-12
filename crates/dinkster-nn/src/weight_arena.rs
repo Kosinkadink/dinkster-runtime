@@ -112,6 +112,9 @@ pub(crate) struct WeightArena {
     parked: bool,
     /// A pass is running; memory is not given back until it ends.
     busy: bool,
+    /// Leases on block addresses held outside a pass; memory is not given back while one
+    /// is alive.
+    leases: Arc<std::sync::atomic::AtomicUsize>,
     /// Counts changes of what is resident, so holders of block addresses can tell.
     epoch: u64,
     /// The most device memory a pass has needed beyond what it kept, once one has finished.
@@ -144,6 +147,15 @@ const SHAPES_KEPT: usize = 8;
 /// A `WeightArena` shared between the streamer that runs it and the backend, which asks it
 /// for memory when an allocation is refused.
 pub(crate) struct SharedArena(pub(crate) Mutex<WeightArena>);
+
+/// While alive, the arena it was taken from gives no memory back.
+pub struct AddressLease(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for AddressLease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
 
 impl VramReclaimer for SharedArena {
     fn reclaim(&self, bytes: usize, idle: bool) -> usize {
@@ -207,6 +219,7 @@ impl WeightArena {
             compute_done,
             parked: true,
             busy: false,
+            leases: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             epoch: 0,
             transient: None,
             slack: env_usize("DK_ARENA_SLACK_MIB", DEFAULT_SLACK_MIB) << 20,
@@ -802,14 +815,21 @@ impl WeightArena {
         self.backend.sync_dma()
     }
 
-    /// Frees about `bytes` for another user of the device. Refuses during a pass, and, unless
-    /// the backend is idle, for a fully resident model, whose block addresses running code may
-    /// hold.
-    fn reclaim(&mut self, bytes: usize, idle: bool) -> usize {
+    /// Keeps the arena from giving memory back until the lease is dropped, for code that
+    /// holds block addresses outside a pass.
+    pub(crate) fn lease_addresses(&self) -> AddressLease {
+        self.leases.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        AddressLease(Arc::clone(&self.leases))
+    }
+
+    /// Frees about `bytes` for another user of the device. Refuses during a pass and while
+    /// block addresses are leased. A fully resident model starts streaming when it gives
+    /// memory back: its blocks keep their addresses and what it holds is told by `epoch`.
+    fn reclaim(&mut self, bytes: usize, _idle: bool) -> usize {
         if self.parked
             || self.busy
+            || self.leases.load(std::sync::atomic::Ordering::Acquire) > 0
             || self.backend.is_capturing_graph()
-            || (!idle && self.streamed.is_empty())
             || self.backend.sync_all().is_err()
         {
             return 0;
