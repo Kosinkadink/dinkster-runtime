@@ -1731,27 +1731,28 @@ pub struct OpenFileReadAhead {
 impl OpenFileReadAhead {
     pub fn start() -> Self {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut threads = Vec::new();
+        #[cfg(not(unix))]
+        let threads = Vec::new();
         #[cfg(unix)]
-        {
+        let threads = {
             let files: std::sync::Arc<Vec<PathBuf>> = std::sync::Arc::new(
                 OPEN_MAPPINGS.lock().unwrap().iter().map(|m| m.2.clone()).collect(),
             );
             let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            for _ in 0..READ_AHEAD_THREADS {
-                let (stop, files, next) = (
-                    std::sync::Arc::clone(&stop),
-                    std::sync::Arc::clone(&files),
-                    std::sync::Arc::clone(&next),
-                );
-                let spawned = std::thread::Builder::new()
-                    .name("dk-file-read-ahead".into())
-                    .spawn(move || read_ahead_files(&files, &next, &stop));
-                if let Ok(t) = spawned {
-                    threads.push(t);
-                }
-            }
-        }
+            (0..READ_AHEAD_THREADS)
+                .filter_map(|_| {
+                    let (stop, files, next) = (
+                        std::sync::Arc::clone(&stop),
+                        std::sync::Arc::clone(&files),
+                        std::sync::Arc::clone(&next),
+                    );
+                    std::thread::Builder::new()
+                        .name("dk-file-read-ahead".into())
+                        .spawn(move || read_ahead_files(&files, &next, &stop))
+                        .ok()
+                })
+                .collect()
+        };
         Self { stop, threads }
     }
 }
