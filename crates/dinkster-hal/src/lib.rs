@@ -1913,6 +1913,16 @@ unsafe impl Sync for PinnedHostBuffer {}
 
 impl PinnedHostBuffer {
     pub fn alloc(bytes: usize) -> Result<Self> {
+        // The driver's page-locked allocator takes about a third of a second for 650 MiB.
+        // Pages touched on several cores and then registered are ready in a tenth of that.
+        if bytes >= Self::TOUCH_THEN_REGISTER_BYTES {
+            if let Ok(mut buf) = Self::alloc_huge_unpinned(bytes) {
+                buf.touch_on_every_core();
+                if buf.register_cuda().is_ok() {
+                    return Ok(buf);
+                }
+            }
+        }
         let hal = active_hal_vtable();
         let alloc_len = bytes.max(64);
         let mut ptr = std::ptr::null_mut();
@@ -1926,6 +1936,34 @@ impl PinnedHostBuffer {
             len: bytes,
             backing: PinnedBacking::CudaHostAlloc,
         })
+    }
+
+    const TOUCH_THEN_REGISTER_BYTES: usize = 64 << 20;
+
+    /// Faults the buffer's pages in from several threads; registering untouched memory
+    /// faults it in on one.
+    pub fn touch_on_every_core(&mut self) {
+        const PIECE: usize = 32 << 20;
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(16)
+            .min(self.len.div_ceil(PIECE))
+            .max(1);
+        let per = self.len.div_ceil(threads);
+        let base = self.ptr as usize;
+        let len = self.len;
+        std::thread::scope(|scope| {
+            for t in 0..threads {
+                scope.spawn(move || {
+                    let end = ((t + 1) * per).min(len);
+                    let mut at = t * per;
+                    while at < end {
+                        unsafe { std::ptr::write_volatile((base + at) as *mut u8, 0) };
+                        at += 4096;
+                    }
+                });
+            }
+        });
     }
 
     /// Reserves a 2 MiB `MADV_HUGEPAGE` anonymous host region without faulting or pinning yet,

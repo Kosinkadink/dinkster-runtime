@@ -394,13 +394,9 @@ impl WeightArena {
     }
 
     /// A host buffer of `len` bytes, page-locked for the device when the quota allows.
-    pub(crate) fn host_buffer(len: usize) -> Result<PinnedHostBuffer> {
+    fn host_buffer(len: usize) -> Result<PinnedHostBuffer> {
         let mut buf = PinnedHostBuffer::alloc_huge_unpinned(len.max(4096))?;
-        // Touched on every core first: page-locking untouched memory faults it in on one.
-        let base = buf.as_mut_ptr() as usize;
-        (0..len.div_ceil(4096)).into_par_iter().for_each(|pi| {
-            unsafe { std::ptr::write_volatile((base + pi * 4096) as *mut u8, 0) };
-        });
+        buf.touch_on_every_core();
         buf.try_register_cuda();
         Ok(buf)
     }
