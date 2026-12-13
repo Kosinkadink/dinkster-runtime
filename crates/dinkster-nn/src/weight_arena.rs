@@ -1276,6 +1276,28 @@ impl WeightArena {
         }
     }
 
+    /// The least device memory the model runs in with every operation's weights on the
+    /// device whole while it runs. Below it layers are read in row tiles, which takes
+    /// scratch memory for their output.
+    fn min_bytes_whole_ops(&self) -> usize {
+        let small = self.backend.vmm_granularity().max(1);
+        let (kept, _) = self.by_op_floor();
+        let ring = (0..self.dev.len())
+            .flat_map(|i| self.ops[i].iter())
+            .map(|&(start, end, _)| end.div_ceil(small) - start / small)
+            .max()
+            .unwrap_or(0);
+        (kept + ring * small).max(self.min_bytes())
+    }
+
+    /// `shrink` for memory the arena gives up of its own accord, to leave the driver room:
+    /// it stops where layers would have to be read in row tiles, because the scratch that
+    /// takes is more than the memory given up.
+    pub(crate) fn shrink_of_own_accord(&mut self, bytes: usize) -> Result<usize> {
+        let spare = self.held_bytes().saturating_sub(self.min_bytes_whole_ops());
+        self.shrink(bytes.min(spare))
+    }
+
     /// Gives back `bytes` of device memory or more, or as much as leaves the model able to
     /// run, copying weights off the device only the first time they leave. Returns the bytes
     /// freed. No device work may be queued against the arena.
@@ -1561,6 +1583,22 @@ impl WeightArena {
         let res = self.op_announce(&mut op, i, p0, p1, compute_stream);
         self.by_op = Some(op);
         res
+    }
+
+    /// Whether some operation is larger than the ring it is streamed through, so that its
+    /// executor reads it in row tiles.
+    pub(crate) fn reads_row_tiles(&self) -> bool {
+        let Some(op) = self.by_op.as_ref() else {
+            return false;
+        };
+        (0..self.dev.len()).any(|i| {
+            self.ops[i].iter().any(|&(start, end, _)| {
+                (start / op.small..end.div_ceil(op.small))
+                    .filter(|&p| !op.kept[i][p])
+                    .count()
+                    > op.ring_pages
+            })
+        })
     }
 
     /// Bytes of the weight at `addr` that can be on the device at once, when its operation

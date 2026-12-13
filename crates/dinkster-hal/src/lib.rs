@@ -499,6 +499,8 @@ pub struct CudaBackend {
     library_workspace: Mutex<Option<PoolSpan>>,
     /// See `kernel_workspace`.
     kernel_workspace: Mutex<KernelWorkspace>,
+    /// See `note_row_tile_scratch`.
+    row_tile_scratch: std::sync::atomic::AtomicUsize,
 }
 
 /// Frees about the given bytes of device memory held by the application the backend shares
@@ -683,6 +685,7 @@ impl CudaBackend {
             pool: PhysicalVmmPool::for_device(kind, device_ordinal),
             library_workspace: Mutex::new(None),
             kernel_workspace: Mutex::new(KernelWorkspace::default()),
+            row_tile_scratch: std::sync::atomic::AtomicUsize::new(0),
         });
         let (ws_ptr, ws_bytes) = be.workspace_ptr_and_cap();
         if ws_ptr.is_null() && ws_bytes > 0 {
@@ -788,6 +791,22 @@ impl CudaBackend {
         let mut bytes = 0usize;
         let ptr = unsafe { (self.hal.lt_workspace)(self.raw.as_ptr(), &mut bytes) };
         (ptr, bytes)
+    }
+
+    /// Records that a layer run on this backend would need `bytes` of kernel workspace if it
+    /// had to read its weight matrix in row tiles. The workspace is mapped for it before a
+    /// pass in which that happens (`row_tile_scratch`), while weights can still give way.
+    #[inline]
+    pub fn note_row_tile_scratch(&self, bytes: usize) {
+        self.row_tile_scratch
+            .fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The most `note_row_tile_scratch` was given.
+    #[inline]
+    pub fn row_tile_scratch(&self) -> usize {
+        self.row_tile_scratch
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Scratch memory of at least `bytes` for kernels that need some for the length of

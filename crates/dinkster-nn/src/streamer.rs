@@ -1122,6 +1122,13 @@ impl BlockStreamer {
         let ResidentStorage::Paged(a) = &self.resident_storage else {
             return Ok(None);
         };
+        // A layer read in row tiles stages its output in the kernel workspace. That is
+        // mapped now, while the weights can still give way for it.
+        let wanted = self.backend.row_tile_scratch();
+        let tiles = wanted > 0 && a.0.lock().unwrap().reads_row_tiles();
+        if tiles {
+            self.backend.kernel_workspace(wanted)?;
+        }
         let pass = ArenaPass(Arc::clone(a));
         a.0.lock().unwrap().begin_pass()?;
         Ok(Some(pass))
@@ -1764,7 +1771,7 @@ impl BlockStreamer {
                 return Ok(prev_res.abs_diff(self.num_resident));
             }
             self.backend.sync_all()?;
-            a.shrink(deficit)?;
+            a.shrink_of_own_accord(deficit)?;
             self.num_resident = a.resident_prefix();
             self.graph_buckets.clear();
             self.graph_tick = 0;

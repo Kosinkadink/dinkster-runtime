@@ -632,6 +632,12 @@ pub unsafe fn prewarm_linear_exec(
     )
 }
 
+/// An upper bound of the kernel workspace `exec_linear_row_tiles` takes for `m` rows of
+/// `n` outputs: the kernel's own scratch, the whole output, a tile of it, and per-row parts.
+fn row_tile_scratch_bytes(m: usize, n: usize) -> usize {
+    (64 << 20) + 2 * (m * n * 2 + 4096) + 2 * (n * 4 + 4096)
+}
+
 /// Runs a linear layer whose weight matrix is larger than the device memory it is streamed
 /// through, `at_once` bytes of the matrix at a time: each run of output rows is announced,
 /// multiplied into a tile of the output, and the tile copied into its columns. The output
@@ -914,6 +920,9 @@ pub unsafe fn exec_linear(
         if at_once.is_none() {
             crate::weights_in_use(w, stream)?;
         }
+    }
+    if spec.reads_weight_in_row_tiles() {
+        backend.note_row_tile_scratch(row_tile_scratch_bytes(m, n));
     }
     if let Some(at_once) = at_once {
         return exec_linear_row_tiles(
