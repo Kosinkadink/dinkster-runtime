@@ -1,0 +1,37 @@
+{
+  "workflow": "MiniMax-H3 text to video with audio, the stock template (blueprints/Image to Video (MiniMax H3).json) with no keyframes, 2 s at 1344x768, 20 steps",
+  "date_utc": "2026-12-13T07:17:03Z",
+  "command": "benches/comfy_server/fidelity.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow benches/comfy_server/workflows/minimax_h3.json --reference minimax_h3_fl2va_bf16.safetensors --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --port 8699 --set sigmas.steps=1 --set 'unet.unet_name=\"minimax_h3_fl2va_int8_convrot.safetensors\"' --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_d34f8e8.so --runtime-python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/base-d34f8e8/python --no-pool-stats --lora /home/kosin/Dinkster/Models/loras/ComfyUI2/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors --lora-strength 1.0 --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/smoke/real_base.json",
+  "reference_checkpoint": "minimax_h3_fl2va_bf16.safetensors",
+  "checkpoint": "minimax_h3_fl2va_int8_convrot.safetensors",
+  "lora": {
+    "file": "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+    "strength": 1.0
+  },
+  "context_windows": null,
+  "runtime_pool": {},
+  "seed": 1064,
+  "fidelity": {
+    "comfy": [
+      {
+        "cosine_similarity": 0.9931040941948441,
+        "relative_rms_error": 0.12367020287448391
+      },
+      {
+        "cosine_similarity": 0.9945379014857285,
+        "relative_rms_error": 0.10626044277139031
+      }
+    ],
+    "runtime": [
+      {
+        "cosine_similarity": 0.7845160796813471,
+        "relative_rms_error": 0.6203059823723673
+      },
+      {
+        "cosine_similarity": 0.8619292014994869,
+        "relative_rms_error": 0.6353254509439128
+      }
+    ]
+  },
+  "against_whole_card": {}
+}

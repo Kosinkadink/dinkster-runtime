@@ -1,0 +1,52 @@
+{
+  "workflow": "MiniMax-H3 text to video with audio, the stock template (blueprints/Image to Video (MiniMax H3).json) with no keyframes, 2 s at 1344x768, 20 steps",
+  "date_utc": "2026-12-13T07:53:35Z",
+  "command": "benches/comfy_server/fidelity.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow benches/comfy_server/workflows/minimax_h3.json --reference minimax_h3_fl2va_bf16.safetensors --reference-server-args=--fp32-unet --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --port 8597 --set sigmas.steps=1 --set 'unet.unet_name=\"minimax_h3_fl2va_int8_convrot.safetensors\"' --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_head.so --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/smoke/base32.json",
+  "reference_checkpoint": "minimax_h3_fl2va_bf16.safetensors",
+  "reference_server_args": "--fp32-unet",
+  "checkpoint": "minimax_h3_fl2va_int8_convrot.safetensors",
+  "lora": null,
+  "context_windows": null,
+  "runtime_pool": {
+    "runtime": {
+      "weights_bytes": 19509805056,
+      "weight_ring_bytes": 0,
+      "workspace_bytes": 5735710720,
+      "library_bytes": 134217728,
+      "exportable_bytes": 0,
+      "unclassified_bytes": 0,
+      "spare_bytes": 0,
+      "peak_bytes": 33225179136,
+      "driver_calls": 4855,
+      "refused": 0,
+      "reclaimed_bytes": 0,
+      "kernel_fallback_bytes": 0,
+      "free_bytes": 61046390784,
+      "context_allocated_bytes": 25448939520
+    }
+  },
+  "seed": 1064,
+  "fidelity": {
+    "comfy": [
+      {
+        "cosine_similarity": 0.9969715493227111,
+        "relative_rms_error": 0.0842873195186557
+      },
+      {
+        "cosine_similarity": 0.9921479341274159,
+        "relative_rms_error": 0.12518230506029596
+      }
+    ],
+    "runtime": [
+      {
+        "cosine_similarity": 0.9997263493047969,
+        "relative_rms_error": 0.02450054758725509
+      },
+      {
+        "cosine_similarity": 0.9908954642784314,
+        "relative_rms_error": 0.20865694425166822
+      }
+    ]
+  },
+  "against_whole_card": {}
+}

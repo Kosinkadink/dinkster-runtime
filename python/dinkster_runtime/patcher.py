@@ -10,6 +10,7 @@ import ctypes
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import time
@@ -1194,6 +1195,7 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         self._ckpt_b = str(checkpoint_path).encode("utf-8")
         self._lora_b = str(lora_path).encode("utf-8") if lora_path else None
         self._lora_strength = float(lora_strength)
+        self._refiner_lora_b: bytes | None = None
         self._init_cap_s_len = int(init_cap_s_len)
         self._init_max_embed_rows = int(init_max_embed_rows)
         self._init_max_t_slots = int(init_max_t_slots)
@@ -1287,6 +1289,15 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         if rc != 0:
             _raise_last_err(self._lib, "dk_h3_prehoist_sigmas")
 
+    def set_refiner_lora(self, archive_path: str | None) -> None:
+        """Sets the low-rank pairs merged into the text refiner's weights, at strength 1."""
+        if archive_path and self._lora_b:
+            raise RuntimeError(
+                "MiniMax H3 engine: a LoRA on the text refiner was given both when the engine was "
+                "created and as a ComfyUI patch; the engine merges one of them"
+            )
+        self._refiner_lora_b = archive_path.encode("utf-8") if archive_path else None
+
     def refine_text(self, qwen_hidden_torch: Any) -> Any:
         import torch
 
@@ -1298,18 +1309,19 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         n_el = int(flat.numel())
         head_b = flat[: min(16, n_el)].numpy().tobytes()
         tail_b = flat[max(0, n_el - 16) :].numpy().tobytes()
-        cache_key = (tuple(t_cpu.shape), head_b, tail_b)
+        cache_key = (tuple(t_cpu.shape), head_b, tail_b, self._refiner_lora_b)
         if cache_key in self._refined_text_cache:
             return self._refined_text_cache[cache_key].to(device=qwen_hidden_torch.device)
 
         text_len = int(t_cpu.shape[0])
         out_u8 = torch.empty((text_len * 5376 * 2,), dtype=torch.uint8, device="cpu")
-        if self._handle is None:
+        if self._handle is None or self._refiner_lora_b is not None:
+            # The engine refines with the LoRA it was created with; any other goes by path.
             rc = self._lib.dk_h3_refine_text_standalone(
                 self.backend._handle,
                 self._ckpt_b,
-                self._lora_b,
-                self._lora_strength,
+                self._refiner_lora_b or self._lora_b,
+                1.0 if self._refiner_lora_b is not None else self._lora_strength,
                 ctypes.cast(t_cpu.data_ptr(), ctypes.POINTER(ctypes.c_float)),
                 text_len,
                 ctypes.cast(out_u8.data_ptr(), ctypes.POINTER(ctypes.c_uint8)),
@@ -2852,6 +2864,99 @@ def _extract_patcher_static_adapters(model_patcher: Any) -> list[tuple[str, floa
     return out
 
 
+_H3_HOOKED_LINEAR = re.compile(r"^blocks\.\d+\.(attn\.qkv_proj|attn\.out_proj|mlp\.fc1|mlp\.fc2)$")
+_H3_REFINER_LINEAR = re.compile(
+    r"^(condition_proj|token_refiner\.blocks\.\d+\.(attn\.qkv_proj|attn\.out_proj|mlp\.fc1|mlp\.fc2))$"
+)
+
+
+def _plain_lora_factors(adapter: Any) -> tuple[Any, Any, Any] | None:
+    """Returns `(up, down, alpha)` when `adapter` is a low-rank pair with nothing else attached."""
+    import torch
+
+    w_tup = getattr(adapter, "weights", None)
+    if not isinstance(w_tup, (tuple, list)) or len(w_tup) < 2:
+        return None
+    up_t, down_t = w_tup[0], w_tup[1]
+    if not isinstance(up_t, torch.Tensor) or not isinstance(down_t, torch.Tensor):
+        return None
+    # A mid tensor, a DoRA scale or a reshape changes the patch beyond `up @ down`.
+    if any(extra is not None for extra in w_tup[3:6]):
+        return None
+    return up_t, down_t, (w_tup[2] if len(w_tup) > 2 else None)
+
+
+def _classify_h3_static_patches(model_patcher: Any) -> tuple[str | None, list[str]]:
+    """Accounts for every static patch on a MiniMax H3 `ModelPatcher`.
+
+    The engine applies a low-rank pair on a block's four linears as an adapter hook, and one on
+    the text refiner's linears by merging it into the refiner's weights. Returns the archive of
+    the refiner's pairs (`None` when there are none) and a description of each patch the engine
+    cannot apply; the caller runs ComfyUI's own model when that list is not empty.
+    """
+    import torch
+
+    unsupported: list[str] = []
+    refiner: dict[str, list[tuple[Any, Any, float]]] = {}
+    ident: list[Any] = []
+    patches = getattr(model_patcher, "patches", None) or {}
+    for target_k, plist in patches.items():
+        if not isinstance(target_k, str):
+            unsupported.append(f"{target_k!r}: patch on a slice of a weight")
+            continue
+        bare = target_k[len("diffusion_model.") :] if target_k.startswith("diffusion_model.") else target_k
+        if not bare.endswith(".weight"):
+            unsupported.append(f"{target_k}: not a linear weight")
+            continue
+        bare = bare[: -len(".weight")]
+        hooked = _H3_HOOKED_LINEAR.match(bare) is not None
+        in_refiner = _H3_REFINER_LINEAR.match(bare) is not None
+        if not hooked and not in_refiner:
+            unsupported.append(f"{target_k}: not a weight the engine patches")
+            continue
+        for entry in plist:
+            factors = _plain_lora_factors(entry[1]) if isinstance(entry, (tuple, list)) and len(entry) > 1 else None
+            if factors is None:
+                unsupported.append(f"{target_k}: {type(entry[1]).__name__ if len(entry) > 1 else 'patch'} is not a plain low-rank pair")
+                continue
+            if any(extra is not None for extra in entry[3:5]):
+                unsupported.append(f"{target_k}: patch with an offset or a weight function")
+                continue
+            if not in_refiner:
+                continue
+            up_t, down_t, alpha_v = factors
+            rank = int(down_t.shape[0])
+            alpha = float(alpha_v) if alpha_v is not None else float(rank)
+            scale = float(entry[0]) * float(entry[2] if len(entry) > 2 else 1.0) * alpha / rank
+            refiner.setdefault(bare, []).append((up_t, down_t, scale))
+            ident.append((bare, id(up_t), id(down_t), round(scale, 9)))
+    for inj in getattr(model_patcher, "injections", {}).get("bypass_lora") or []:
+        for cell in getattr(getattr(inj, "inject", None), "__closure__", None) or ():
+            adapters_map = getattr(cell.cell_contents, "adapters", None)
+            if not isinstance(adapters_map, dict):
+                continue
+            for target_k, (adapter, _strength) in adapters_map.items():
+                bare = str(target_k)
+                bare = bare[len("diffusion_model.") :] if bare.startswith("diffusion_model.") else bare
+                bare = bare[: -len(".weight")] if bare.endswith(".weight") else bare
+                if _H3_HOOKED_LINEAR.match(bare) is None:
+                    unsupported.append(f"{target_k}: bypass adapter outside the blocks' linears")
+                elif _plain_lora_factors(adapter) is None:
+                    unsupported.append(f"{target_k}: bypass {type(adapter).__name__} is not a plain low-rank pair")
+    if unsupported or not refiner:
+        return None, unsupported
+
+    # Several pairs on one weight add up to one pair of the summed rank, with each pair's
+    # strength and alpha folded into its up factor.
+    tensors: dict[str, Any] = {}
+    for bare, pairs in refiner.items():
+        ups = [up_t.detach().to(device="cpu", dtype=torch.float32).flatten(1) * scale for up_t, _, scale in pairs]
+        downs = [down_t.detach().to(device="cpu", dtype=torch.float32).flatten(1) for _, down_t, _ in pairs]
+        tensors[f"diffusion_model.{bare}.lora_up.weight"] = torch.cat(ups, dim=1)
+        tensors[f"diffusion_model.{bare}.lora_down.weight"] = torch.cat(downs, dim=0)
+    return _serialize_tensors_to_cached_safetensors(hash(("h3_refiner", tuple(ident))), tensors), []
+
+
 def _extract_attn_meta(default_attn_meta: dict[str, Any], transformer_options: dict[str, Any]) -> dict[str, Any]:
     meta = dict(default_attn_meta)
     # Auto-detect `BlockSparseAttention` (`SparseAttnPatch`) if attached to `transformer_options`.
@@ -3121,6 +3226,7 @@ def patch_dinkster_model(
     is_unet = cls_name == "UNetModel" or "openaimodel" in mod_name
     is_flux = cls_name == "Flux" or ".flux." in mod_name
     is_wan = "WanModel" in cls_name or ".wan." in mod_name
+    is_h3 = not (is_ltx2 or is_unet or is_flux or is_wan)
     orig_preprocess = None
 
     if is_unet:
@@ -3173,6 +3279,8 @@ def patch_dinkster_model(
         def _rust_preprocess_text_embeds(text_states: Any, *args: Any, **kwargs: Any) -> Any:
             if text_states.shape[-1] == diff_model.hidden_size:
                 return text_states
+            if run_state.get("stock_reason"):
+                return orig_preprocess(text_states, *args, **kwargs)
             return engine.refine_text(text_states)
 
         diff_model.preprocess_text_embeds = _rust_preprocess_text_embeds
@@ -3454,6 +3562,19 @@ def patch_dinkster_model(
         m_opts = model_options if model_options is not None else model.model_options
         run_state["patcher"] = model
         run_state["stock_loaded"] = False
+        run_state["stock_reason"] = None
+        if is_h3:
+            refiner_archive, unsupported = _classify_h3_static_patches(model)
+            if unsupported:
+                run_state["stock_reason"] = unsupported
+                logging.warning(
+                    "dinkster-runtime: ComfyUI's own MiniMax H3 model runs this sampling, because the engine "
+                    "cannot apply %d patch(es): %s%s",
+                    len(unsupported),
+                    "; ".join(unsupported[:8]),
+                    " ..." if len(unsupported) > 8 else "",
+                )
+            engine.set_refiner_lora(refiner_archive)
         # A per-block patch on the stock model, or a ControlNet on a model whose engine takes no
         # residuals, means the stock model computes every call: ComfyUI prepares it as usual
         # and the engine holds no device memory beside it.
@@ -3464,9 +3585,9 @@ def patch_dinkster_model(
             if isinstance(cond_list, (list, tuple))
             for c_item in cond_list
         )
-        if t_opts_prep.get("patches_replace", {}).get("dit") or has_control:
+        if t_opts_prep.get("patches_replace", {}).get("dit") or has_control or run_state["stock_reason"]:
             run_state["stock_loaded"] = True
-            if has_control:
+            if has_control or run_state["stock_reason"]:
                 _park_engine_for_stock_model(model.load_device)
             return executor(model, noise_shape, conds, model_options=model_options, *args, **kwargs)
 
@@ -3762,7 +3883,7 @@ def patch_dinkster_model(
         **kwargs: Any,
     ) -> Any:
         t_opts = transformer_options if transformer_options is not None else {}
-        if t_opts.get("patches_replace", {}).get("dit"):
+        if t_opts.get("patches_replace", {}).get("dit") or run_state.get("stock_reason"):
             return _stock_forward(
                 executor,
                 x,

@@ -117,6 +117,8 @@ async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: s
     pool = None
     out_dir = Path(tempfile.mkdtemp(prefix="comfy_fidelity_out_"))
     cmd = [args.python, "main.py", "--port", str(args.port), "--extra-model-paths-config", str(paths_yaml), "--output-directory", str(out_dir)]
+    if side == "reference":
+        cmd += shlex.split(args.reference_server_args)
     server = subprocess.Popen(cmd, cwd=str(Path(args.comfy_dir).resolve()), env=env, stdout=open(log_path, "w"), stderr=subprocess.STDOUT, start_new_session=True)
     base = f"http://127.0.0.1:{args.port}"
     try:
@@ -174,6 +176,9 @@ def main() -> None:
     ap.add_argument("--models-dir", required=True)
     ap.add_argument("--workflow", required=True)
     ap.add_argument("--reference", required=True, help="full-precision checkpoint, as the model loader names it")
+    ap.add_argument("--reference-server-args", default="",
+                    help="extra arguments for the reference's ComfyUI server, such as --fp32-unet so a LoRA is added to "
+                         "32-bit weights and not rounded into the checkpoint's 16-bit ones")
     ap.add_argument("--ffi-lib", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--python", default=sys.executable)
@@ -267,6 +272,7 @@ def main() -> None:
         "date_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "command": shlex.join(sys.argv),
         "reference_checkpoint": args.reference,
+        "reference_server_args": args.reference_server_args,
         "checkpoint": spec["prompt"][spec["model_loader"]]["inputs"][file_input],
         "lora": {"file": lora[0], "strength": lora[1]} if lora else None,
         "context_windows": {"length": windows[0], "overlap": windows[1], "dim": 2} if windows else None,
