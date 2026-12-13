@@ -1,0 +1,72 @@
+{
+  "date_utc": "2026-12-13T18:44:22Z",
+  "machine": "SidePC (Windows 11 Pro WDDM, Ryzen 9 9900X, 61.6 GiB RAM)",
+  "gpu": "NVIDIA GeForce RTX 4090 (24564 MiB, sm_89)",
+  "driver_version": "610.88",
+  "cuda_toolkit": "13.0",
+  "msvc_toolset": "14.40.33807",
+  "cutlass_version": "v4.2.1 (enabled with -Xcompiler=/permissive on Windows x64)",
+  "dinkster_runtime_commit": "41a0f0538c56ec8fa82b9bfe638884b522339150",
+  "ffi_dll_sha256": "d57aa365dbbb800cb88010f21e2f36b2308159a8efc84fcbcc62be8330836b30",
+  "wddm_mode": "WindowsD3dkmt (D3DKMTQueryVideoMemoryInfo via gdi32.dll)",
+  "python_ctypes_dll_smoke": {
+    "python": "3.11 (Windows x64)",
+    "wall_s": 0.34,
+    "pool_stats_count": 14,
+    "library_bytes": 67108864,
+    "unclassified_bytes": 0,
+    "refused": 0,
+    "free_device_bytes": 23446196224,
+    "context_allocated_bytes": 656371712,
+    "gpu_used_mib_before": 726,
+    "gpu_used_mib_after": 726
+  },
+  "cargo_test_suites": {
+    "dinkster_safetensors_lib": {
+      "passed": 6,
+      "failed": 0,
+      "wall_s": 0.01
+    },
+    "dinkster_hal_lib_cuda": {
+      "passed": 11,
+      "failed": 0,
+      "wall_s": 0.96,
+      "verified_wddm_cases": [
+        "ipc_tests::test_wddm_telemetry_and_staged_unpinned_dma_roundtrip",
+        "pool::tests::wddm_ceiling_reclaims_weights_and_refuses_spill_with_concurrent_pinned_host",
+        "pool::tests::a_workspace_that_does_not_fit_takes_pages_the_weights_give_back",
+        "pool::tests::an_allocation_of_several_spans_reads_back_whole_and_returns_its_memory",
+        "pool::tests::two_backends_on_one_device_are_counted_by_one_pool",
+        "vmm_range_tests::spans_keep_their_address_and_a_ring_run_is_contiguous_across_its_end",
+        "host_reclaimer_tests::a_refused_allocation_takes_memory_the_host_gives_up"
+      ],
+      "peak_nonlocal_spill_bytes": 0
+    },
+    "dinkster_nn_lib_cuda_5_consecutive_rounds": {
+      "rounds": 5,
+      "passed_per_round": 22,
+      "total_passed": 110,
+      "total_failed": 0,
+      "round_wall_s": [
+        25.23,
+        25.36,
+        25.22,
+        24.77,
+        24.88
+      ],
+      "total_gpu_run_wall_s": 127.61,
+      "verified_memory_and_cutlass_cases": [
+        "streamer::tests::blocks_read_back_as_packed_however_much_of_the_model_is_on_the_device",
+        "streamer::tests::a_block_larger_than_the_memory_left_is_read_one_operation_at_a_time",
+        "streamer::tests::a_matrix_larger_than_the_memory_left_is_multiplied_in_row_tiles",
+        "resident_weights::tests::idle_weights_give_way_to_an_allocation_and_read_back_as_loaded",
+        "linear_exec::tests::a_residual_below_the_bf16_step_survives_adding_before_rounding"
+      ]
+    }
+  },
+  "sidepc_logs": [
+    "C:\\Users\\kosin\\comfy-vibe-station\\lanes\\work-2374-wddm-ring-remap-20261212T0301Z\\logs\\hal-nn-cutlass-41a0f05.log",
+    "C:\\Users\\kosin\\comfy-vibe-station\\lanes\\work-2374-wddm-ring-remap-20261212T0301Z\\logs\\ffi-dll-smoke-41a0f05.log"
+  ],
+  "passed": true
+}
