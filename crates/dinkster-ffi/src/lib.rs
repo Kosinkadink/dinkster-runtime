@@ -570,15 +570,6 @@ pub unsafe extern "C" fn dk_backend_set_host_reclaimer(
     );
 }
 
-/// Sets the device memory kept free on the backend's device for the calling application,
-/// which takes memory the runtime is never asked for.
-#[no_mangle]
-pub unsafe extern "C" fn dk_backend_set_host_reserve(h: *const DkBackendHandle, bytes: usize) {
-    if !h.is_null() {
-        (*h).backend.set_host_reserve(bytes);
-    }
-}
-
 /// Starts reading the weight file at `path` into the system's file cache and returns at once.
 /// Call it as soon as the file is known, so that the disk works while the caller does what
 /// comes before the engine is created.

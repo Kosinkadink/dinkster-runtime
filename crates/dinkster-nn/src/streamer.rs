@@ -1153,9 +1153,6 @@ impl BlockStreamer {
                     self.backend.reclaim_vram_to_run(want - unused);
                     unused = self.backend.free_device_bytes();
                 }
-                if !a.can_run_in(want.min(unused)) {
-                    unused = self.backend.free_device_bytes_with_reserve();
-                }
                 a.resume(want.min(unused))?;
             } else if a.held_bytes() > want {
                 let over = a.held_bytes() - want;
@@ -1593,16 +1590,10 @@ impl BlockStreamer {
                 unused = self.backend.free_device_bytes();
             }
             let mut avail = unused.saturating_sub(headroom_bytes);
-            // The headroom is a cushion for later allocations, and so is the host's reserve;
-            // running with none is better than refusing to run.
+            // The headroom is a cushion for later allocations; running with none is better
+            // than refusing to run.
             if !a.can_run_in(avail) {
                 avail = unused.saturating_sub(32 << 20);
-            }
-            if !a.can_run_in(avail) {
-                avail = self
-                    .backend
-                    .free_device_bytes_with_reserve()
-                    .saturating_sub(32 << 20);
             }
             a.resume(avail)?;
             self.num_resident = a.resident_prefix();
