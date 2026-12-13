@@ -2189,6 +2189,9 @@ fn run_hoisted_token_refiner(
 ///   holds nothing outside a block.
 /// - The output projection's and the MLP's temporaries lie in the QKV region behind the
 ///   MLP tile's first projection (`off_mlp_out`), which is dead once attention has run.
+/// - With `seq_q_in_scratch`, the int8 input of a projection of a whole sequence lies in
+///   scratch that is idle while it runs (`seq_scratch`), and `off_qi8` holds a tile of the
+///   MLP's only.
 pub(crate) struct WorkspaceLayout {
     pub(crate) cap_s_len: usize,
     pub(crate) max_t_slots: usize,
@@ -2213,10 +2216,44 @@ pub(crate) struct WorkspaceLayout {
     pub(crate) off_io_f32: usize,
     pub(crate) off_hook_mid: usize,
     pub(crate) max_embed_rows: usize,
+    /// Both projections of a whole sequence are int8, which need no activation scratch of
+    /// their own while they quantize their input.
+    pub(crate) seq_q_in_scratch: bool,
     pub(crate) total_ws: usize,
 }
 
 impl WorkspaceLayout {
+    /// Scratch for the QKV projection and for the output projection of `s_len` rows. The
+    /// first quantizes its input into the activation scratch, which nothing else uses
+    /// then; the second runs when attention has read Q, K and V, and its result, its
+    /// temporaries and its int8 input take their place.
+    pub(crate) unsafe fn seq_scratch(
+        &self,
+        ws: &dinkster_hal::VmmAllocation,
+        s_len: usize,
+    ) -> (LinearScratch, LinearScratch) {
+        let base = |q_act_i8: *mut i8, act_buf: *mut c_void| LinearScratch {
+            q_act_i8,
+            row_scales: ws.ptr_offset(self.off_rsc) as *mut f32,
+            c_i32: ws.ptr_offset(self.off_ci32) as *mut i32,
+            act_buf,
+        };
+        let qkv = ws.ptr_offset(self.off_qkv) as *mut u8;
+        let h_bytes = (s_len * HIDDEN_SIZE * 2 + 255) & !255;
+        let (act, qi8) = (
+            ws.ptr_offset(self.off_act),
+            ws.ptr_offset(self.off_qi8) as *mut i8,
+        );
+        if self.seq_q_in_scratch {
+            (
+                base(act as *mut i8, act),
+                base(qkv.add(2 * h_bytes) as *mut i8, qkv.add(h_bytes) as *mut c_void),
+            )
+        } else {
+            (base(qi8, act), base(qi8, qkv.add(h_bytes) as *mut c_void))
+        }
+    }
+
     /// The layout for a shape: the one that runs the MLP over all rows at once, or the one
     /// that runs it in tiles of rows where the device is small for the first.
     pub(crate) fn plan(
@@ -2299,8 +2336,13 @@ impl WorkspaceLayout {
         let off_qi8 = align(off_final_seg + cap_s_len * 4);
         // One projection's input rows as int8: all rows of the widest input a whole
         // sequence is projected from, or a tile of rows of the MLP's.
-        let off_rsc =
-            align(off_qi8 + (cap_s_len * ATTN_INNER).max(mlp_tile_m * max_k) + 4096);
+        let seq_q_in_scratch = !seq_input_copy;
+        let seq_q_bytes = if seq_q_in_scratch {
+            0
+        } else {
+            cap_s_len * ATTN_INNER
+        };
+        let off_rsc = align(off_qi8 + seq_q_bytes.max(mlp_tile_m * max_k) + 4096);
         let off_ci32 = align(off_rsc + cap_s_len.max(mlp_tile_m) * 4);
         let off_act = align(off_ci32 + shared_scratch_bytes);
         // An MLP tile's activation and its output before the residual, and the latents a
@@ -2310,7 +2352,8 @@ impl WorkspaceLayout {
         let seq_copy_bytes = if seq_input_copy {
             cap_s_len * HIDDEN_SIZE * 2
         } else {
-            0
+            // The QKV projection's int8 input.
+            cap_s_len * HIDDEN_SIZE
         };
         let off_hook_mid = align(
             off_act
@@ -2344,6 +2387,7 @@ impl WorkspaceLayout {
             off_io_f32,
             off_hook_mid,
             max_embed_rows,
+            seq_q_in_scratch,
             total_ws,
         }
     }
@@ -3070,7 +3114,7 @@ impl MiniMaxH3Model {
             return Ok(());
         }
         let (new_s, new_e, new_t) = if streaming {
-            (s_len.max(1024), embed_rows.max(1024), t_slots.max(4))
+            (s_len.max(1024), embed_rows.max(1024), t_slots.max(1))
         } else {
             (
                 s_len.max(self.wsl.cap_s_len).max(1024),
@@ -3087,7 +3131,9 @@ impl MiniMaxH3Model {
             self.v_out_spec.out_features,
             attn_cfg,
             self.specs.iter().any(|b| {
-                !matches!(b.qkv_proj.encoding, dinkster_nn::LinearEncoding::Int8ConvRot { .. })
+                [&b.qkv_proj, &b.out_proj].iter().any(|sp| {
+                    !matches!(sp.encoding, dinkster_nn::LinearEncoding::Int8ConvRot { .. })
+                })
             }),
         );
         // A workspace that fits the shape is replaced only when `fit` gives memory back to
@@ -3150,6 +3196,7 @@ impl MiniMaxH3Model {
                     self.wsl.off_seg_ids,
                     self.backend.compute_stream(),
                 )?;
+                let (qkv_proj_scratch, out_proj_scratch) = self.wsl.seq_scratch(&self.ws, s_len);
                 prewarm_linear_exec(
                     &self.backend,
                     &self.specs[0].qkv_proj,
@@ -3160,7 +3207,7 @@ impl MiniMaxH3Model {
                     InputAct::None,
                     std::ptr::null(),
                     self.ws.ptr_offset(self.wsl.off_qkv),
-                    &scratch,
+                    &qkv_proj_scratch,
                 )?;
                 prewarm_linear_exec(
                     &self.backend,
@@ -3172,7 +3219,7 @@ impl MiniMaxH3Model {
                     InputAct::None,
                     std::ptr::null(),
                     self.ws.ptr_offset(self.wsl.off_qkv),
-                    &scratch,
+                    &out_proj_scratch,
                 )?;
                 let mut m_rem = s_len;
                 while m_rem > 0 {
@@ -3428,13 +3475,7 @@ impl MiniMaxH3Model {
             c_i32: ws.ptr_offset(wsl.off_ci32) as *mut i32,
             act_buf: ws.ptr_offset(wsl.off_act),
         };
-        // The output projection runs when attention has read Q, K and V: its output and its
-        // temporaries take their place. See `WorkspaceLayout`.
-        let out_proj_tmp_off = (s_len * HIDDEN_SIZE * 2 + 255) & !255;
-        let out_proj_scratch = LinearScratch {
-            act_buf: (qkv_ptr as *mut u8).add(out_proj_tmp_off) as *mut c_void,
-            ..scratch
-        };
+        let (qkv_proj_scratch, out_proj_scratch) = wsl.seq_scratch(ws, s_len);
 
         let block_mod_stride = 6 * num_mod_segs * HIDDEN_SIZE;
         let blk_mods = step_mods_base.add(bi * block_mod_stride);
@@ -3475,7 +3516,7 @@ impl MiniMaxH3Model {
             std::ptr::null(),
             std::ptr::null(),
             qkv_ptr,
-            &scratch,
+            &qkv_proj_scratch,
         )?;
         if let Some(rt) = hook_rt {
             rt.exec_site_idx_bf16(
