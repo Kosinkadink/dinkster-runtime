@@ -724,7 +724,7 @@ impl MiniMaxVideoVaeDecoder {
             block_caps.push(lb + (2 << 20));
         }
 
-        let (specs, mut streamer) = BlockStreamer::build_streaming_with_caps(
+        let (specs, streamer) = BlockStreamer::build_streaming_with_caps(
             backend,
             &block_caps,
             0,
@@ -749,7 +749,7 @@ impl MiniMaxVideoVaeDecoder {
             norm_out_w_off,
             norm_out_b_off,
             proj_out_spec,
-            reg_tokens_f16,
+            reg_tokens_f16: reg_tokens_f16.into_owned(),
             needs_q_scratch,
             specs,
             streamer,
