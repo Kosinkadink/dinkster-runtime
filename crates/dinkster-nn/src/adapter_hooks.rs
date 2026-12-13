@@ -563,7 +563,11 @@ impl AdapterHookRuntime {
         let scale_elems = MAX_HOOK_LANES * hooks.len();
         let scale_bytes = (scale_elems * std::mem::size_of::<f32>()).max(256);
         let scales_slot_bytes = (scale_bytes + 63) & !63;
-        let scales_vmm = ManagedWorkspace::with_bytes(backend, scales_slot_bytes)?;
+        // Experiment: after the scales, room for one run of rows' rank-space product in f32.
+        let scales_vmm = ManagedWorkspace::with_bytes(
+            backend,
+            scales_slot_bytes + HOOK_ROW_CHUNK * max_rank_sum.max(1) * 4,
+        )?;
         let scales_pinned = PinnedHostBuffer::alloc(scales_slot_bytes * SCALES_RING_SLOTS)?;
 
         let mut rt = Self {
@@ -890,18 +894,41 @@ impl AdapterHookRuntime {
         let b_ptr = base_u8.add(site.b_cat_off) as *const c_void;
         let ids_ptr = base_u8.add(site.adapter_ids_off) as *const i32;
 
-        self.backend.gemm_float_raw(
-            x_bf16,
-            a_ptr,
-            std::ptr::null(),
-            mid_scratch_bf16,
-            m,
-            site.rank_sum,
-            site.in_features,
-            DType::BF16,
-            1.0,
-            0.0,
-        )?;
+        // Experiment: a run of at most HOOK_ROW_CHUNK rows writes X @ A^T in f32, then rounds
+        // it to bf16 once before the scales; longer runs keep the bf16 product.
+        if m <= HOOK_ROW_CHUNK {
+            let mid_f32 = self.scales_vmm.ptr_offset(self.scales_slot_bytes) as *mut f32;
+            self.backend.gemm_bf16_f32_raw(
+                x_bf16,
+                a_ptr,
+                std::ptr::null(),
+                mid_f32,
+                m,
+                site.rank_sum,
+                site.in_features,
+                1.0,
+                0.0,
+            )?;
+            dinkster_kernels::dk_cast_f32_to_bf16(
+                mid_f32,
+                mid_scratch_bf16,
+                (m * site.rank_sum) as i64,
+                self.backend.compute_stream(),
+            );
+        } else {
+            self.backend.gemm_float_raw(
+                x_bf16,
+                a_ptr,
+                std::ptr::null(),
+                mid_scratch_bf16,
+                m,
+                site.rank_sum,
+                site.in_features,
+                DType::BF16,
+                1.0,
+                0.0,
+            )?;
+        }
 
         let scales_ptr =
             (self.scales_vmm.as_ptr() as *const f32).add(lane_offset * self.hooks.len());
