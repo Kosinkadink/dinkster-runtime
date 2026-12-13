@@ -1,7 +1,7 @@
 //! GPU VMM Block Residency, Hugepage Pinned Parking, and Chunked CUDA Graph Replay (`dinkster-nn::streamer`).
 
 use super::*;
-use crate::weight_arena::{weight_arena_enabled, SharedArena, WeightArena};
+use crate::weight_arena::{weight_arena_enabled, PagingScope, SharedArena, WeightArena};
 pub use crate::weight_arena::AddressLease;
 
 enum ResidentStorage {
@@ -107,6 +107,9 @@ impl Drop for ArenaPass {
 /// closure a block, as `BlockStreamer::run_all` takes it. See `BlockStreamer::begin_pass`.
 pub struct BlockPass {
     arena: Arc<SharedArena>,
+    /// Lets the operations of a block streamed by operation announce their weights; set
+    /// before `_pass`, so it is dropped first.
+    _paging: Option<PagingScope>,
     _pass: ArenaPass,
     compute_stream: *mut c_void,
     /// The block the work being queued reads.
@@ -497,7 +500,7 @@ impl BlockStreamer {
         // The device may be too full to run the model now and have room by its first pass,
         // once the host application has unloaded what ran before it. The model is then
         // loaded to the host only, parked, and placed when it is resumed.
-        let parked = !fits && !arena.can_run_in(avail);
+        let parked = !fits && !arena.can_load_in(avail);
         if !fits {
             // The streamed blocks need host copies; without room for them, or for a ring
             // mapped twice, the staging-slot streamer takes over before anything is packed.
@@ -538,6 +541,8 @@ impl BlockStreamer {
         // Blocks with nothing resident are packed into their host buffers on the thread pool
         // while this thread packs the others through two pinned buffers onto the device.
         let streamed_idx: Vec<usize> = (0..num_blocks).filter(|&i| whole_on_host(i)).collect();
+        // What each block's operations cover, as its pack call reports it.
+        let block_ops: Mutex<Vec<Vec<(usize, usize)>>> = Mutex::new(vec![Vec::new(); num_blocks]);
         let pack_streamed = || -> Result<Vec<(usize, Spec, PinnedHostBuffer, usize)>> {
             streamed_idx
                 .par_iter()
@@ -549,6 +554,7 @@ impl BlockStreamer {
                         let mut sw =
                             SliceBlobWriter::new(&mut buf.as_mut_slice()[..block_caps_bytes[idx]]);
                         let sp = pack_into_pinned(idx, &mut sw)?;
+                        block_ops.lock().unwrap()[idx] = sw.take_ops();
                         (sp, sw.len())
                     };
                     note_packed(len);
@@ -582,6 +588,7 @@ impl BlockStreamer {
                 let (sp, written_len) = {
                     let mut sw = SliceBlobWriter::new(&mut ping_pong[p].as_mut_slice()[..cap_i]);
                     let sp = pack_into_pinned(idx, &mut sw)?;
+                    block_ops.lock().unwrap()[idx] = sw.take_ops();
                     (sp, sw.len())
                 };
                 let packed = &ping_pong[p].as_slice()[..written_len];
@@ -637,6 +644,9 @@ impl BlockStreamer {
                 Some(len) => arena.set_host_block(idx, buf, len),
                 None => arena.set_host_tail(idx, buf),
             }
+        }
+        for (idx, ops) in block_ops.into_inner().unwrap().into_iter().enumerate() {
+            arena.set_block_ops(idx, ops);
         }
         dinkster_safetensors::release_open_file_pages();
         if !fits && !parked {
@@ -1872,7 +1882,9 @@ impl BlockStreamer {
             dk_set_attention_workspace(ws_ptr, ws_cap);
         }
         prewarm_attention_kernels();
+        let by_op = arena.0.lock().unwrap().pages_by_op();
         Ok(BlockPass {
+            _paging: by_op.then(|| PagingScope::enter(&arena)),
             arena,
             _pass: pass,
             compute_stream: self.backend.compute_stream(),
@@ -2044,9 +2056,14 @@ impl BlockStreamer {
         }
 
         if let ResidentStorage::Paged(a) = &self.resident_storage {
-            let mut a = a.0.lock().unwrap();
+            // A block streamed by operation is run as written: each operation announces its
+            // weights as it is queued, which a replayed graph would not do. The arena is
+            // locked only for each call so that the announcements can lock it.
+            let by_op = a.0.lock().unwrap().pages_by_op();
+            let _paging = by_op.then(|| PagingScope::enter(a));
+            let bucket_idx = if by_op { None } else { bucket_idx };
             for i in self.num_resident..self.num_blocks {
-                let ptr = a.acquire(i, compute_stream)?;
+                let ptr = a.0.lock().unwrap().acquire(i, compute_stream)?;
                 Self::exec_block_maybe_graphed(
                     &self.backend,
                     &mut self.graph_buckets,
@@ -2055,7 +2072,7 @@ impl BlockStreamer {
                     ptr,
                     &mut run_block,
                 )?;
-                a.done(i, compute_stream)?;
+                a.0.lock().unwrap().done(i, compute_stream)?;
             }
             return Ok(());
         }
@@ -2251,9 +2268,12 @@ impl BlockStreamer {
         }
 
         if let ResidentStorage::Paged(a) = &self.resident_storage {
-            let mut a = a.0.lock().unwrap();
+            // As in `run_all`. Streamed by operation, a block's weights pass through the
+            // ring once for each window, where a whole tail serves every window.
+            let by_op = a.0.lock().unwrap().pages_by_op();
+            let _paging = by_op.then(|| PagingScope::enter(a));
             for i in self.num_resident..self.num_blocks {
-                let ptr = a.acquire(i, compute_stream)?;
+                let ptr = a.0.lock().unwrap().acquire(i, compute_stream)?;
                 for (w, &b_idx) in bucket_indices.iter().enumerate() {
                     let mut cb = |bi: usize, p: *const c_void, be: &CudaBackend| {
                         run_block_for_window(w, bi, p, be)
@@ -2261,13 +2281,13 @@ impl BlockStreamer {
                     Self::exec_block_maybe_graphed(
                         &self.backend,
                         &mut self.graph_buckets,
-                        b_idx,
+                        if by_op { None } else { b_idx },
                         i,
                         ptr,
                         &mut cb,
                     )?;
                 }
-                a.done(i, compute_stream)?;
+                a.0.lock().unwrap().done(i, compute_stream)?;
             }
             return Ok(());
         }
@@ -2506,6 +2526,120 @@ mod tests {
         be.set_budget_bytes(base + 320 * mib);
         s.resume_from_pinned_host(0).unwrap();
         assert_pass_reads_every_block(&mut s, &lens);
+    }
+
+    /// A model whose largest block does not fit the memory left runs with its blocks streamed
+    /// by operation. Every operation's bytes, read by work queued without waiting, and the
+    /// bytes no operation covers are what was packed: in the first pass, in the passes that
+    /// copy ahead from the order the pass before recorded, and when that order changes. The
+    /// weights give up no more than leaves a ring for the largest operation, and when memory
+    /// frees up whole blocks are read again.
+    #[test]
+    fn a_block_larger_than_the_memory_left_is_read_one_operation_at_a_time() {
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let mib = 1usize << 20;
+        let head = 4096usize;
+        let op_mib = [24usize, 10, 40, 16];
+        let blocks = 6usize;
+        let len = head + op_mib.iter().sum::<usize>() * mib;
+        let caps = vec![len; blocks];
+        let ops: Vec<(usize, usize)> = op_mib
+            .iter()
+            .scan(head, |at, m| {
+                let start = *at;
+                *at += m * mib;
+                Some((start, m * mib))
+            })
+            .collect();
+        let be = CudaBackend::new(8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        let base = be.allocated_vram_bytes();
+        be.set_budget_bytes(base + 16 * mib);
+        let mut s = BlockStreamer::build_streaming_with_caps(
+            &be,
+            &caps,
+            0,
+            |i, w: &mut SliceBlobWriter<'_>| {
+                let bytes = block_pattern(i, len);
+                w.push_aligned(&bytes[..head]);
+                for &(start, n) in &ops {
+                    let at = w.push_aligned(&bytes[start..start + n]);
+                    w.note_op(at, at + n);
+                }
+                Ok(())
+            },
+            |i| Ok(((), block_pattern(i, len))),
+        )
+        .unwrap()
+        .1;
+        assert!(s.is_parked());
+
+        let mut host: Vec<PinnedHostBuffer> = (0..blocks)
+            .map(|_| PinnedHostBuffer::alloc(len).unwrap())
+            .collect();
+        // Reads the head and each operation of every block with copies queued behind the
+        // announcements, in the given order of operations, and compares once all have run.
+        let mut pass = |s: &mut BlockStreamer, order: &[usize]| {
+            for h in host.iter_mut() {
+                h.as_mut_slice().fill(0);
+            }
+            let dst: Vec<usize> = host.iter_mut().map(|h| h.as_mut_slice().as_mut_ptr() as usize).collect();
+            s.run_all(None, |i, ptr, be| {
+                let stream = be.compute_stream();
+                let copy = |at: usize, n: usize| unsafe {
+                    (be.hal_vtable().memcpy_d2h_async)(
+                        (dst[i] + at) as *mut c_void,
+                        (ptr as *const u8).add(at) as *const c_void,
+                        n,
+                        stream,
+                    )
+                };
+                assert_eq!(copy(0, head), 0);
+                for &k in order {
+                    let (start, n) = ops[k];
+                    crate::weights_in_use(unsafe { (ptr as *const u8).add(start) } as *const c_void, stream)?;
+                    assert_eq!(copy(start, n), 0);
+                }
+                Ok(())
+            })
+            .unwrap();
+            be.sync_all().unwrap();
+            for (i, h) in host.iter().enumerate() {
+                assert!(h.as_slice()[..len] == block_pattern(i, len)[..], "block {i} read back wrong");
+            }
+        };
+
+        // Room for the heads and a ring of 60 MiB: less than a block, more than an operation.
+        be.set_budget_bytes(base + 60 * mib + blocks * be.vmm_granularity());
+        s.resume_from_pinned_host(0).unwrap();
+        assert_eq!(s.num_resident(), 0);
+        assert!(be.allocated_vram_bytes() <= base + 60 * mib + blocks * be.vmm_granularity());
+        let in_order = [0usize, 1, 2, 3];
+        pass(&mut s, &in_order);
+        pass(&mut s, &in_order);
+        pass(&mut s, &in_order);
+        pass(&mut s, &[2, 0, 3, 1]);
+        pass(&mut s, &[2, 0, 3, 1]);
+        pass(&mut s, &in_order);
+
+        // Another allocation gets what leaves a ring for the 40 MiB operation, and no more.
+        let other = VmmAllocation::alloc(&be, 16 * mib).unwrap();
+        assert!(VmmAllocation::alloc(&be, 16 * mib).is_err());
+        pass(&mut s, &in_order);
+        pass(&mut s, &in_order);
+        drop(other);
+
+        be.set_budget_bytes(base + blocks * len + 256 * mib);
+        pass(&mut s, &in_order);
+        pass(&mut s, &in_order);
+        assert_eq!(s.num_resident(), blocks);
+        assert_pass_reads_every_block(&mut s, &caps);
+        drop(s);
+        assert_eq!(be.allocated_vram_bytes(), base);
     }
 
     /// A backend that maps at most 6 bytes at once gets several chunks of whole blocks, packed in

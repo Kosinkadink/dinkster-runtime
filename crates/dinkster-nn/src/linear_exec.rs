@@ -656,6 +656,9 @@ pub unsafe fn exec_linear(
     let n = spec.out_features;
     let k = spec.in_features;
     let base_u8 = blob_gpu_base as *const u8;
+    if let Some(w_off) = spec.weight_offset() {
+        crate::weights_in_use(base_u8.add(w_off) as *const c_void, stream)?;
+    }
 
     if m == 1
         && act_dtype == DType::BF16

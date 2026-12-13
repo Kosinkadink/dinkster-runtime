@@ -16,6 +16,18 @@
 //!
 //! Nothing in a pass waits on the host: a copy that would overwrite a tail still in use is
 //! queued behind that block's completion event.
+//!
+//! When the device cannot hold a ring for the largest block, the arena streams by operation
+//! (`OpPaging`). Every block is then read through a ring smaller than the block: page `j` of
+//! a block reads ring page `(first + j) % ring pages`, so each byte still has one address.
+//! The code that runs an operation announces its weights (`weights_in_use`) and the arena
+//! copies in the pages the ring does not hold, behind the completion of whatever read those
+//! ring pages last. The order of announcements is recorded each pass and replayed in the
+//! next, so the pages of the operations to come are copied while the current one computes.
+//! Bytes that no operation announces, such as norm weights a model reads itself, sit in
+//! pages that stay resident. The pack functions say which bytes belong to an operation
+//! (`BlobSink::note_op`); bytes of a block packed any other way are never streamed this
+//! way.
 
 use super::*;
 use dinkster_hal::{VmmRing, VmmSpanRange, VramReclaimer};
@@ -49,6 +61,56 @@ struct Plan {
     /// Ring pages each block's tail takes; `0` for a block that is resident whole.
     tail_pages: Vec<usize>,
     ring_pages: usize,
+    /// Set when blocks are streamed by operation: `ring_pages` then counts pages of the
+    /// device's mapping granularity and `tail_pages` is every block whole.
+    by_op: bool,
+}
+
+const NONE: u32 = u32::MAX;
+
+/// State of streaming by operation; see the module documentation.
+struct OpPaging {
+    /// Page size: the device's mapping granularity.
+    small: usize,
+    ring_pages: usize,
+    /// Ring page behind page `0` of each block.
+    first: Vec<usize>,
+    /// Pages of each block that hold bytes no operation announces and stay resident.
+    kept: Vec<Vec<bool>>,
+    /// Offset in the arena's range of each resident run mapped for `kept` pages.
+    kept_spans: Vec<usize>,
+    /// Block and page each ring page holds or is queued to hold.
+    content: Vec<Option<(u32, u32)>>,
+    /// Number in the pass of the announcement that last read each ring page.
+    reader: Vec<u32>,
+    /// Number in the pass of the copy that last wrote each ring page.
+    filled: Vec<u32>,
+    /// Position in the sequence of all announcements of the one each ring page is copied
+    /// for; a position at or after `consumed` is still to be read.
+    claim: Vec<u64>,
+    compute_ev: Vec<GpuEvent>,
+    dma_ev: Vec<GpuEvent>,
+    /// Announcements and copies made in this pass.
+    anns: u32,
+    batches: u32,
+    /// The announcement whose work is being queued.
+    open: Option<u32>,
+    /// The latest announcement the copy stream waits on, and the latest copy the compute
+    /// stream waits on.
+    dma_waited: u32,
+    compute_waited: u32,
+    last_compute: u32,
+    last_batch: u32,
+    /// Block and page range of each announcement of the last finished pass, and of this one.
+    tape: Vec<(u32, u32, u32)>,
+    cur: Vec<(u32, u32, u32)>,
+    /// This pass has followed `tape` so far.
+    tape_ok: bool,
+    /// Position of this pass's first announcement, of the one that is open, and index in
+    /// `tape` of the first one not copied ahead.
+    pass_abs: u64,
+    consumed: u64,
+    ahead: usize,
 }
 
 pub(crate) struct WeightArena {
@@ -74,6 +136,10 @@ pub(crate) struct WeightArena {
     /// a two-stage one does on every prompt, meets each with the lookahead its own passes
     /// showed to be faster, where a stage of three passes is over before both can be timed.
     other_shapes: Vec<ShapeTiming>,
+    /// Present while blocks are streamed by operation.
+    by_op: Option<OpPaging>,
+    /// Byte ranges of each block that belong to one operation each, in address order.
+    ops: Vec<Vec<(usize, usize)>>,
     /// Device byte offset in `range` and packed length of each block.
     dev: Vec<(usize, usize)>,
     /// Bytes of device memory each block takes when resident whole, a multiple of the
@@ -146,6 +212,42 @@ const SHAPES_KEPT: usize = 8;
 /// for memory when an allocation is refused.
 pub(crate) struct SharedArena(pub(crate) Mutex<WeightArena>);
 
+thread_local! {
+    /// The arena whose pass this thread is running, while it streams by operation.
+    static PAGING: std::cell::Cell<*const SharedArena> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// While alive, `weights_in_use` on this thread reaches the arena it was made for.
+pub(crate) struct PagingScope(*const SharedArena);
+
+impl PagingScope {
+    /// The arena must outlive the scope and must not be locked by this thread while an
+    /// operation runs.
+    pub(crate) fn enter(arena: &Arc<SharedArena>) -> Self {
+        Self(PAGING.with(|p| p.replace(Arc::as_ptr(arena))))
+    }
+}
+
+impl Drop for PagingScope {
+    fn drop(&mut self) {
+        PAGING.with(|p| p.set(self.0));
+    }
+}
+
+/// Announces that work about to be queued on `compute_stream` reads the weights of the
+/// operation at `addr`, the address of its weight matrix. Every executor of an operation
+/// whose pack function calls `BlobSink::note_op` calls this first. It costs one thread-local
+/// read unless the model on this thread is streamed by operation.
+#[inline]
+pub fn weights_in_use(addr: *const c_void, compute_stream: *mut c_void) -> Result<()> {
+    let arena = PAGING.with(|p| p.get());
+    if arena.is_null() {
+        return Ok(());
+    }
+    // SAFETY: `PagingScope` keeps the arena alive while the pointer is set.
+    unsafe { (*arena).0.lock().unwrap().bring_in(addr, compute_stream) }
+}
+
 /// While alive, the arena it was taken from gives no memory back.
 pub struct AddressLease(Arc<std::sync::atomic::AtomicUsize>);
 
@@ -207,6 +309,8 @@ impl WeightArena {
             pass_began: None,
             timing: ShapeTiming::default(),
             other_shapes: Vec::new(),
+            by_op: None,
+            ops: vec![Vec::new(); n],
             ring_pos: vec![0; n],
             prefix: vec![0; n],
             tail_pages: vec![0; n],
@@ -311,14 +415,96 @@ impl WeightArena {
         }
     }
 
-    /// What stays resident in `avail_bytes`: the lowest tail limit that fits, then the pages
-    /// left over handed to blocks at the limit, spread through the model.
+    /// What stays resident in `avail_bytes`. Blocks are streamed whole tails at a time
+    /// when a ring for that fits, and by operation when it does not.
     fn plan(&self, avail_bytes: usize) -> Result<Plan> {
+        match self.plan_blocks(avail_bytes) {
+            Ok(plan) => Ok(plan),
+            Err(e) => self.plan_by_op(avail_bytes).ok_or(e),
+        }
+    }
+
+    /// Records which bytes of block `i` belong to one operation each: `(start, end)` in
+    /// address order, as the block was packed.
+    pub(crate) fn set_block_ops(&mut self, i: usize, mut ops: Vec<(usize, usize)>) {
+        ops.sort_unstable();
+        self.ops[i] = ops;
+    }
+
+    /// Pages of the mapping granularity `small` in block `i` that hold bytes outside every
+    /// operation's range.
+    fn kept_pages(&self, i: usize, small: usize) -> Vec<bool> {
+        let pages = self.caps[i].div_ceil(small);
+        let mut kept = vec![false; pages];
+        let mut mark = |from: usize, to: usize| {
+            if from < to {
+                for k in kept.iter_mut().take(to.div_ceil(small)).skip(from / small) {
+                    *k = true;
+                }
+            }
+        };
+        let len = self.dev[i].1;
+        let mut at = 0usize;
+        for &(start, end) in &self.ops[i] {
+            mark(at, start.min(len));
+            at = at.max(end);
+        }
+        mark(at, len);
+        kept
+    }
+
+    /// The most pages of `small` one operation of block `i` reads through the ring.
+    fn largest_op_pages(&self, i: usize, small: usize) -> usize {
+        self.ops[i]
+            .iter()
+            .map(|&(start, end)| end.div_ceil(small) - start / small)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Bytes kept resident and the least ring pages when streaming by operation.
+    fn by_op_floor(&self) -> (usize, usize) {
+        let small = self.backend.vmm_granularity().max(1);
+        let n = self.dev.len();
+        let kept: usize = (0..n)
+            .map(|i| self.kept_pages(i, small).iter().filter(|&&k| k).count() * small)
+            .sum();
+        let ring = (0..n).map(|i| self.largest_op_pages(i, small)).max().unwrap_or(0);
+        (kept, ring)
+    }
+
+    /// The plan that streams by operation in `avail_bytes`, when the pages that must stay
+    /// resident and a ring for the largest operation fit.
+    fn plan_by_op(&self, avail_bytes: usize) -> Option<Plan> {
+        let small = self.backend.vmm_granularity().max(1);
+        let n = self.dev.len();
+        let (kept, least_ring) = self.by_op_floor();
+        if least_ring == 0 {
+            return None;
+        }
+        let ring = avail_bytes.checked_sub(kept)? / small;
+        if ring < least_ring {
+            return None;
+        }
+        // A ring of two blocks holds all of the next block while one computes.
+        let top = (0..n).map(|i| self.caps[i].div_ceil(small)).max().unwrap_or(0);
+        Some(Plan {
+            tail_pages: (0..n).map(|i| self.max_tail_pages(i)).collect(),
+            ring_pages: ring.min(2 * top),
+            by_op: true,
+        })
+    }
+
+    /// What stays resident in `avail_bytes` with whole tails streamed: the lowest tail limit
+    /// that fits, then the pages left over handed to blocks at the limit, spread through
+    /// the model.
+    fn plan_blocks(&self, avail_bytes: usize) -> Result<Plan> {
         let n = self.dev.len();
         if self.total_bytes() <= avail_bytes {
             return Ok(Plan {
                 tail_pages: vec![0; n],
                 ring_pages: 0,
+                by_op: false,
             });
         }
         let top = (0..n).map(|i| self.max_tail_pages(i)).max().unwrap_or(0);
@@ -359,12 +545,25 @@ impl WeightArena {
         Ok(Plan {
             tail_pages,
             ring_pages: limit + ahead,
+            by_op: false,
         })
     }
 
     /// Whether `avail_bytes` can run this model at all.
     pub(crate) fn can_run_in(&self, avail_bytes: usize) -> bool {
         self.plan(avail_bytes).is_ok()
+    }
+
+    /// Whether a model can be loaded straight into `avail_bytes`. Streaming by operation
+    /// needs the blocks packed first, so a model that would need it loads parked.
+    pub(crate) fn can_load_in(&self, avail_bytes: usize) -> bool {
+        self.plan_blocks(avail_bytes).is_ok()
+    }
+
+    /// Whether blocks are streamed by operation.
+    #[inline]
+    pub(crate) fn pages_by_op(&self) -> bool {
+        self.by_op.is_some()
     }
 
     /// Offset in the block and length of each span that backs bytes `from..to` of block
@@ -566,7 +765,7 @@ impl WeightArena {
     /// rest of it, when it has a tail, to `set_host_tail`; a block with nothing resident goes
     /// to `set_host_block`. Then it calls `finish_load`.
     pub(crate) fn begin_load(&mut self, avail_bytes: usize) -> Result<Vec<(usize, bool)>> {
-        let plan = self.plan(avail_bytes)?;
+        let plan = self.plan_blocks(avail_bytes)?;
         for i in 0..self.dev.len() {
             self.map_prefix(i, self.prefix_for(i, plan.tail_pages[i]))?;
         }
@@ -592,6 +791,9 @@ impl WeightArena {
     /// Times a copy into the ring once, for `wanted_lookahead`. Nothing may be queued that
     /// reads the ring.
     fn measure_link(&mut self) -> Result<()> {
+        if self.by_op.is_some() {
+            return Ok(());
+        }
         let (Some(ring), Some(&first), None) = (&self.ring, self.streamed.first(), self.link_rate)
         else {
             return Ok(());
@@ -621,7 +823,7 @@ impl WeightArena {
     /// the whole tail is 16% faster where compute takes twice what the link does, 10% slower
     /// on the first stage without guidance and 15% faster on the same stage with it.
     fn wanted_whole_lookahead(&self) -> Option<bool> {
-        if !self.tune_lookahead || self.streamed.is_empty() {
+        if !self.tune_lookahead || self.streamed.is_empty() || self.by_op.is_some() {
             return None;
         }
         let want = match (self.timing.whole_s, self.timing.short_s) {
@@ -731,8 +933,7 @@ impl WeightArena {
         if moved.is_err() && !self.parked {
             // Part way through, the tails have no ring behind them. Everything goes to the
             // host so the arena is whole again, parked.
-            self.range.unmap_ring_pages();
-            self.ring = None;
+            self.clear_ring();
             if self.save_to_host(|_| 0).is_ok() && self.backend.sync_dma().is_ok() {
                 self.release_all();
             }
@@ -747,12 +948,25 @@ impl WeightArena {
             .collect();
         self.save_to_host(|i| target[i])?;
         self.backend.sync_dma()?;
-        self.range.unmap_ring_pages();
-        self.ring = None;
+        self.clear_ring();
         for i in 0..n {
             if target[i] < self.prefix[i] {
                 self.unmap_prefix(i, target[i]);
             }
+        }
+        if plan.by_op {
+            self.place_by_op(plan.ring_pages)?;
+            if self.trace.is_some() {
+                let op = self.by_op.as_ref().unwrap();
+                eprintln!(
+                    "weight arena residency for {} MiB: by operation, {} MiB resident, ring {} MiB",
+                    avail_bytes >> 20,
+                    self.range.mapped_bytes() >> 20,
+                    (op.ring_pages * op.small) >> 20
+                );
+            }
+            self.settle();
+            return Ok(());
         }
         for i in 0..n {
             let from = self.prefix[i];
@@ -840,9 +1054,85 @@ impl WeightArena {
         self.shrink(bytes).unwrap_or(0)
     }
 
-    fn release_all(&mut self) {
+    /// Takes the ring and what streaming by operation keeps resident off the device. No
+    /// device work may be queued against the arena.
+    fn clear_ring(&mut self) {
         self.range.unmap_ring_pages();
         self.ring = None;
+        if let Some(op) = self.by_op.take() {
+            for at in op.kept_spans {
+                self.range.unmap(at);
+            }
+        }
+    }
+
+    /// Sets up streaming by operation through a ring of `ring_pages` pages of the mapping
+    /// granularity. Nothing of any block is mapped and the host holds every block whole.
+    fn place_by_op(&mut self, ring_pages: usize) -> Result<()> {
+        let small = self.backend.vmm_granularity().max(1);
+        let n = self.dev.len();
+        let ring = VmmRing::alloc(&self.backend, ring_pages * small, small)?;
+        let mut first = Vec::with_capacity(n);
+        let mut kept = Vec::with_capacity(n);
+        let mut kept_spans = Vec::new();
+        let mut at_ring = 0usize;
+        for i in 0..n {
+            let k = self.kept_pages(i, small);
+            first.push(at_ring);
+            let mut p = 0usize;
+            while p < k.len() {
+                let q = (p..k.len()).find(|&j| k[j] != k[p]).unwrap_or(k.len());
+                let at = self.dev[i].0 + p * small;
+                if k[p] {
+                    self.range.map(at, (q - p) * small)?;
+                    kept_spans.push(at);
+                    self.load_from_host(i, p * small, q * small)?;
+                } else {
+                    self.range
+                        .map_ring_pages(at, &ring, (at_ring + p) % ring_pages, q - p)?;
+                }
+                p = q;
+            }
+            at_ring = (at_ring + k.len()) % ring_pages;
+            kept.push(k);
+        }
+        for i in 0..n {
+            self.tail_pages[i] = self.max_tail_pages(i);
+            self.stream_idx[i] = i;
+        }
+        self.streamed = (0..n).collect();
+        self.ring = Some(ring);
+        self.by_op = Some(OpPaging {
+            small,
+            ring_pages,
+            first,
+            kept,
+            kept_spans,
+            content: vec![None; ring_pages],
+            reader: vec![NONE; ring_pages],
+            filled: vec![NONE; ring_pages],
+            claim: vec![0; ring_pages],
+            compute_ev: Vec::new(),
+            dma_ev: Vec::new(),
+            anns: 0,
+            batches: 0,
+            open: None,
+            dma_waited: NONE,
+            compute_waited: NONE,
+            last_compute: NONE,
+            last_batch: NONE,
+            tape: Vec::new(),
+            cur: Vec::new(),
+            tape_ok: false,
+            pass_abs: 1,
+            consumed: 1,
+            ahead: 0,
+        });
+        Ok(())
+    }
+
+    fn release_all(&mut self) {
+        self.clear_ring();
         self.range.unmap_all();
         self.prefix.fill(0);
         for i in 0..self.dev.len() {
@@ -888,7 +1178,11 @@ impl WeightArena {
         let resident: usize = (0..n)
             .map(|i| self.prefix_for(i, self.tail_under(i, top)))
             .sum();
-        resident + top * self.page
+        let by_block = resident + top * self.page;
+        match self.by_op_floor() {
+            (_, 0) => by_block,
+            (kept, ring) => by_block.min(kept + ring * self.backend.vmm_granularity().max(1)),
+        }
     }
 
     /// Gives back `bytes` of device memory or more, or as much as leaves the model able to
@@ -968,9 +1262,269 @@ impl WeightArena {
         Ok(())
     }
 
+    /// Starts a pass in which blocks are streamed by operation.
+    fn op_begin_pass(&mut self) -> Result<()> {
+        let aborted = self.pass_open;
+        if aborted {
+            // The last pass stopped part way; its queued work is not covered by an event.
+            self.backend.sync_all()?;
+        }
+        let dma_stream = self.backend.dma_stream();
+        let compute_stream = self.backend.compute_stream();
+        let op = self.by_op.as_mut().unwrap();
+        if aborted {
+            op.pass_abs += (op.cur.len() + op.tape.len() + 1) as u64;
+            op.consumed = op.pass_abs;
+            op.tape.clear();
+            op.tape_ok = false;
+            op.ahead = 0;
+        } else {
+            // Every copy queued from here on follows all that the last pass read, and all
+            // work queued from here on follows every copy queued so far.
+            if op.last_compute != NONE {
+                op.compute_ev[op.last_compute as usize].wait_on(dma_stream)?;
+            }
+            if op.last_batch != NONE {
+                op.dma_ev[op.last_batch as usize].wait_on(compute_stream)?;
+            }
+        }
+        op.reader.fill(NONE);
+        op.filled.fill(NONE);
+        op.cur.clear();
+        op.anns = 0;
+        op.batches = 0;
+        op.open = None;
+        op.dma_waited = NONE;
+        op.compute_waited = NONE;
+        op.last_compute = NONE;
+        op.last_batch = NONE;
+        self.pass_open = true;
+        let now = std::time::Instant::now();
+        self.close_pass_period(now);
+        self.pass_began = Some(now);
+        if let Some(t) = &mut self.trace {
+            self.backend.sync_all()?;
+            *t = std::time::Instant::now();
+        }
+        Ok(())
+    }
+
+    /// Records the completion of the open announcement's work on `compute_stream`.
+    fn op_close(op: &mut OpPaging, compute_stream: *mut c_void) -> Result<()> {
+        if let Some(n) = op.open.take() {
+            while op.compute_ev.len() <= n as usize {
+                op.compute_ev.push(GpuEvent::new()?);
+            }
+            op.compute_ev[n as usize].record(compute_stream)?;
+            op.last_compute = n;
+        }
+        Ok(())
+    }
+
+    /// Queues the copies that put pages `p0..p1` of block `i` in the ring for the
+    /// announcement at position `claim` and returns the number of the latest copy those
+    /// pages depend on, `NONE` when they were in place from an earlier pass.
+    ///
+    /// With `ahead` the pages are for an announcement still to come: nothing is queued and
+    /// `None` is returned when a ring page they need is still to be read by an announcement
+    /// at or after `op.consumed`.
+    fn op_fill(
+        &self,
+        op: &mut OpPaging,
+        i: usize,
+        p0: usize,
+        p1: usize,
+        claim: u64,
+        ahead: bool,
+    ) -> Result<Option<u32>> {
+        let ring = self
+            .ring
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("weight arena has no ring to stream an operation through"))?;
+        let dma_stream = self.backend.dma_stream();
+        let rp_of = |p: usize| (op.first[i] + p) % op.ring_pages;
+        let holds = |op: &OpPaging, p: usize| op.content[rp_of(p)] == Some((i as u32, p as u32));
+        if ahead {
+            for p in p0..p1 {
+                if !op.kept[i][p] && !holds(op, p) && op.claim[rp_of(p)] >= op.consumed {
+                    return Ok(None);
+                }
+            }
+        }
+        let len = self.dev[i].1;
+        let mut depends = NONE;
+        let mut queued = false;
+        let mut p = p0;
+        while p < p1 {
+            if op.kept[i][p] {
+                p += 1;
+                continue;
+            }
+            if holds(op, p) {
+                let f = op.filled[rp_of(p)];
+                if f != NONE && (depends == NONE || f > depends) {
+                    depends = f;
+                }
+                op.claim[rp_of(p)] = claim;
+                p += 1;
+                continue;
+            }
+            // A run of pages the ring lacks, as long as the ring is.
+            let mut q = p;
+            while q < p1 && q - p < op.ring_pages && !op.kept[i][q] && !holds(op, q) {
+                q += 1;
+            }
+            let mut wait = NONE;
+            for j in p..q {
+                let r = op.reader[rp_of(j)];
+                if r != NONE && (wait == NONE || r > wait) {
+                    wait = r;
+                }
+            }
+            if wait != NONE && (op.dma_waited == NONE || wait > op.dma_waited) {
+                op.compute_ev[wait as usize].wait_on(dma_stream)?;
+                op.dma_waited = wait;
+            }
+            let from = p * op.small;
+            let to = (q * op.small).min(len);
+            let mut at = from;
+            for (src, pinned) in self.host_bytes(i, from, to)? {
+                ring.copy_from_host(
+                    rp_of(p) * op.small + (at - from),
+                    src,
+                    dma_stream,
+                    pinned,
+                )?;
+                at += src.len();
+            }
+            for j in p..q {
+                let rp = rp_of(j);
+                op.content[rp] = Some((i as u32, j as u32));
+                op.filled[rp] = op.batches;
+                op.reader[rp] = NONE;
+                op.claim[rp] = claim;
+            }
+            queued = true;
+            p = q;
+        }
+        if queued {
+            while op.dma_ev.len() <= op.batches as usize {
+                op.dma_ev.push(GpuEvent::new()?);
+            }
+            op.dma_ev[op.batches as usize].record(dma_stream)?;
+            depends = op.batches;
+            op.last_batch = op.batches;
+            op.batches += 1;
+        }
+        Ok(Some(depends))
+    }
+
+    /// Copies ahead the pages of the announcements `tape` says come next, for as long as
+    /// the ring has pages no pending announcement needs.
+    fn op_copy_ahead(&self, op: &mut OpPaging) -> Result<()> {
+        while op.tape_ok && op.ahead < op.tape.len() {
+            let (i, p0, p1) = op.tape[op.ahead];
+            let claim = op.pass_abs + op.ahead as u64;
+            if self
+                .op_fill(op, i as usize, p0 as usize, p1 as usize, claim, true)?
+                .is_none()
+            {
+                break;
+            }
+            op.ahead += 1;
+        }
+        Ok(())
+    }
+
+    /// Makes the weights of the operation at `addr` readable by work queued on
+    /// `compute_stream` from now until the next call or the end of the pass. Does nothing
+    /// unless blocks are streamed by operation and `addr` is in one of an operation's
+    /// ranges.
+    pub(crate) fn bring_in(&mut self, addr: *const c_void, compute_stream: *mut c_void) -> Result<()> {
+        let Some(small) = self.by_op.as_ref().map(|op| op.small) else {
+            return Ok(());
+        };
+        let base = self.range.ptr_offset(0) as usize;
+        let addr = addr as usize;
+        if addr < base || addr >= base + self.range.len_bytes() {
+            return Ok(());
+        }
+        let off = addr - base;
+        let i = self.dev.partition_point(|d| d.0 <= off) - 1;
+        let rel = off - self.dev[i].0;
+        let at = self.ops[i].partition_point(|r| r.1 <= rel);
+        let Some(&(start, end)) = self.ops[i].get(at).filter(|r| r.0 <= rel) else {
+            return Ok(());
+        };
+        let (p0, p1) = (start / small, end.div_ceil(small));
+        let mut op = self.by_op.take().unwrap();
+        let res = self.op_announce(&mut op, i, p0, p1, compute_stream);
+        self.by_op = Some(op);
+        res
+    }
+
+    fn op_announce(
+        &self,
+        op: &mut OpPaging,
+        i: usize,
+        p0: usize,
+        p1: usize,
+        compute_stream: *mut c_void,
+    ) -> Result<()> {
+        let through_ring = (p0..p1).filter(|&p| !op.kept[i][p]).count();
+        if through_ring > op.ring_pages {
+            bail!(
+                "one operation's weights ({} MiB) do not fit the {} MiB of device memory left for streaming weights",
+                (through_ring * op.small) >> 20,
+                (op.ring_pages * op.small) >> 20
+            );
+        }
+        Self::op_close(op, compute_stream)?;
+        let entry = (i as u32, p0 as u32, p1 as u32);
+        let t = op.cur.len();
+        if op.tape_ok && op.tape.get(t) != Some(&entry) {
+            op.tape_ok = false;
+        }
+        op.cur.push(entry);
+        op.consumed = op.pass_abs + t as u64;
+        let depends = self
+            .op_fill(op, i, p0, p1, op.consumed, false)?
+            .unwrap_or(NONE);
+        if depends != NONE && (op.compute_waited == NONE || depends > op.compute_waited) {
+            op.dma_ev[depends as usize].wait_on(compute_stream)?;
+            op.compute_waited = depends;
+        }
+        let n = op.anns;
+        op.anns += 1;
+        op.open = Some(n);
+        for p in p0..p1 {
+            if !op.kept[i][p] {
+                op.reader[(op.first[i] + p) % op.ring_pages] = n;
+            }
+        }
+        op.ahead = op.ahead.max(t + 1);
+        self.op_copy_ahead(op)
+    }
+
+    /// Ends a pass in which blocks were streamed by operation, once the work that reads the
+    /// last block is queued, and starts copying for the next pass.
+    fn op_end_pass(&self, op: &mut OpPaging, compute_stream: *mut c_void) -> Result<()> {
+        Self::op_close(op, compute_stream)?;
+        op.pass_abs += op.cur.len() as u64 + 1;
+        op.consumed = op.pass_abs;
+        op.tape = std::mem::take(&mut op.cur);
+        op.tape_ok = true;
+        op.ahead = 0;
+        self.op_copy_ahead(op)
+    }
+
     /// Starts a pass over the blocks and starts loading the first tail.
     pub(crate) fn begin_pass(&mut self) -> Result<()> {
         self.busy = true;
+        if self.by_op.is_some() {
+            self.backend.reset_vmm_high_water();
+            return self.op_begin_pass();
+        }
         let Some(&last) = self.streamed.last() else {
             return Ok(());
         };
@@ -1010,6 +1564,10 @@ impl WeightArena {
     /// Makes block `i` readable by work queued on `compute_stream` from now until `done(i)`,
     /// and returns its address.
     pub(crate) fn acquire(&mut self, i: usize, compute_stream: *mut c_void) -> Result<*const c_void> {
+        if self.by_op.is_some() {
+            // The code that runs the block's operations announces each one.
+            return Ok(self.block_ptr(i));
+        }
         if self.tail_pages[i] > 0 {
             let k = self.stream_idx[i];
             if self.next_copy <= k {
@@ -1023,7 +1581,14 @@ impl WeightArena {
     /// Marks block `i`'s work as queued on `compute_stream` and, after a streamed block,
     /// starts loading the next tail.
     pub(crate) fn done(&mut self, i: usize, compute_stream: *mut c_void) -> Result<()> {
-        if self.tail_pages[i] > 0 {
+        if self.by_op.is_some() {
+            if i + 1 == self.dev.len() && self.pass_open {
+                let mut op = self.by_op.take().unwrap();
+                let res = self.op_end_pass(&mut op, compute_stream);
+                self.by_op = Some(op);
+                res?;
+            }
+        } else if self.tail_pages[i] > 0 {
             self.compute_done[i].record(compute_stream)?;
             let k = self.stream_idx[i];
             // After the last tail this queues the first one for the next pass.

@@ -74,6 +74,12 @@ pub trait BlobSink {
     /// The offset the next `alloc_aligned_slice` returns.
     fn next_offset(&self) -> usize;
 
+    /// Says that bytes `start..end` were written for one operation, whose executor announces
+    /// them with `weights_in_use` before it reads them. A sink whose blob goes into a weight
+    /// arena keeps the ranges; the arena may then hold those bytes off the device until they
+    /// are announced.
+    fn note_op(&mut self, _start: usize, _end: usize) {}
+
     fn push_aligned(&mut self, bytes: &[u8]) -> usize {
         let (off, dst) = self.alloc_aligned_slice(bytes.len());
         if !dst.is_empty() {
@@ -162,11 +168,21 @@ impl BlobSink for WindowBlobSink<'_> {
 pub struct SliceBlobWriter<'a> {
     buf: &'a mut [u8],
     pos: usize,
+    ops: Vec<(usize, usize)>,
 }
 
 impl<'a> SliceBlobWriter<'a> {
     pub fn new(buf: &'a mut [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self {
+            buf,
+            pos: 0,
+            ops: Vec::new(),
+        }
+    }
+
+    /// The ranges `note_op` was given.
+    pub(crate) fn take_ops(&mut self) -> Vec<(usize, usize)> {
+        std::mem::take(&mut self.ops)
     }
 
     pub fn len(&self) -> usize {
@@ -178,6 +194,12 @@ impl<'a> SliceBlobWriter<'a> {
 impl<'a> BlobSink for SliceBlobWriter<'a> {
     fn next_offset(&self) -> usize {
         self.len()
+    }
+
+    fn note_op(&mut self, start: usize, end: usize) {
+        if start < end {
+            self.ops.push((start, end));
+        }
     }
 
     fn alloc_aligned_slice(&mut self, len: usize) -> (usize, &mut [u8]) {
@@ -399,6 +421,21 @@ impl LinearSpec {
             // `Dense { dtype: DType::F32 }` inside a 16-bit activation stream uses `c_i32` (`[M, N]` f32)
             // and `act_buf` (`[M, K]` f32) for full IEEE FP32 matmul upcast/downcast!
             _ => true,
+        }
+    }
+
+    /// Offset of the weight matrix, the address `exec_linear` announces this operation by.
+    /// `None` for a spec made of parts, each of which has its own.
+    pub fn weight_offset(&self) -> Option<usize> {
+        match &self.encoding {
+            LinearEncoding::Int8ConvRot { w_off, .. }
+            | LinearEncoding::Dense { w_off, .. }
+            | LinearEncoding::Fp8E4M3 { w_off, .. } => Some(*w_off),
+            LinearEncoding::MxFp8 { w_e4m3_off, .. } => Some(*w_e4m3_off),
+            LinearEncoding::NvFp4 { w_fp4_off, .. } => Some(*w_fp4_off),
+            LinearEncoding::W4A8ConvRot { w_q4_off, .. } => Some(*w_q4_off),
+            LinearEncoding::Gguf { w_blocks_off, .. } => Some(*w_blocks_off),
+            LinearEncoding::MixedSiblings { .. } => None,
         }
     }
 
@@ -1617,6 +1654,23 @@ pub fn pack_linear_to_vmm_at(
 
 /// Packs a linear layer from `.safetensors` (+ optional LoRA merge) into any `BlobSink`.
 pub fn pack_linear(
+    st: &SafetensorsFile,
+    prefix: &str,
+    compute_dtype: DType,
+    lora: Option<(&LoraArchive, &GpuLoraMerger)>,
+    builder: &mut impl BlobSink,
+) -> Result<LinearSpec> {
+    let start = builder.next_offset();
+    let spec = pack_linear_pieces(st, prefix, compute_dtype, lora, builder)?;
+    // `exec_linear` announces a spec by its weight; a spec without one is never streamed
+    // by operation.
+    if spec.weight_offset().is_some() {
+        builder.note_op(start, builder.next_offset());
+    }
+    Ok(spec)
+}
+
+fn pack_linear_pieces(
     st: &SafetensorsFile,
     prefix: &str,
     compute_dtype: DType,
@@ -3194,6 +3248,7 @@ pub mod linear_exec;
 pub mod streamer;
 mod resident_weights;
 mod weight_arena;
+pub use weight_arena::weights_in_use;
 
 pub use linear_exec::*;
 pub use resident_weights::{PinnedWeights, ResidentWeights};
