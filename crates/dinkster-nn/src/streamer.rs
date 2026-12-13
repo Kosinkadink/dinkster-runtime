@@ -189,6 +189,9 @@ pub struct ResidentPtrs {
     _lease: Option<AddressLease>,
 }
 
+// The addresses are device addresses: nothing on the host reads through them.
+unsafe impl Send for ResidentPtrs {}
+
 impl std::ops::Deref for ResidentPtrs {
     type Target = Vec<*const c_void>;
     fn deref(&self) -> &Self::Target {

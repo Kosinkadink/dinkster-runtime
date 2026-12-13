@@ -30,17 +30,6 @@ impl ManagedWorkspace {
         Ok(ws)
     }
 
-    /// A workspace of `bytes` when the device has them free; weights are not asked to give
-    /// way. For memory a model can do without, such as state it would otherwise keep on the
-    /// host.
-    pub fn with_free_bytes(backend: &Arc<CudaBackend>, bytes: usize) -> Option<Self> {
-        let page = backend.pool().page_bytes(backend);
-        if backend.free_device_bytes() < bytes.saturating_add(page) {
-            return None;
-        }
-        Self::with_bytes(backend, bytes).ok()
-    }
-
     /// Picks one of several layouts of a model's scratch memory, given by their sizes in
     /// bytes, largest first, and returns its index. A larger layout runs an operation in
     /// fewer pieces; it is picked only while it takes no more than `1 / ROOMY_SHARE` of the

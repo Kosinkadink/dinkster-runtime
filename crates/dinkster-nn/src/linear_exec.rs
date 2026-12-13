@@ -649,7 +649,7 @@ pub fn reserve_linear_kernel_scratch(
     // Never read: a probed launch returns before it touches its arguments.
     let p = std::ptr::NonNull::<u8>::dangling().as_ptr() as *mut c_void;
     let stream = backend.compute_stream();
-    let bytes = cutlass_int8_workspace_bytes(m, n, k, out_code, || unsafe {
+    let bytes = cutlass_int8_workspace_bytes(backend, m, n, k, out_code, || unsafe {
         launch_cutlass_int8_dequant(p, p, p, p, p, p, m as i64, n as i64, k as i64, out_code, stream);
         launch_cutlass_int8_dequant_residual(
             p, p, p, p, p, p, p, p, m as i64, n as i64, k as i64, out_code, stream,
@@ -659,6 +659,17 @@ pub fn reserve_linear_kernel_scratch(
         backend.kernel_workspace(bytes)?;
     }
     Ok(())
+}
+
+/// Tells the backend the kernel workspace `spec` would need at `m` rows if its weight
+/// matrix had to be read in row tiles, as `exec_linear` does when it runs the layer. A
+/// model calls this for its layers before the first pass of a shape, so that a pass which
+/// starts in row tiles has its scratch mapped before it begins, while weights can still
+/// give way, and not part way through.
+pub fn note_linear_row_tile_scratch(backend: &CudaBackend, spec: &LinearSpec, m: usize) {
+    if spec.reads_weight_in_row_tiles() {
+        backend.note_row_tile_scratch(row_tile_scratch_bytes(m, spec.out_features));
+    }
 }
 
 /// An upper bound of the kernel workspace `exec_linear_row_tiles` takes for `m` rows of
@@ -906,13 +917,15 @@ unsafe fn exec_linear_row_tiles(
 
 thread_local! {
     /// What `cutlass_int8_workspace_bytes` has found, by shape and output type.
-    static CUTLASS_INT8_WORKSPACE: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, i32), usize>> =
+    static CUTLASS_INT8_WORKSPACE: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, usize, i32), usize>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// Bytes of scratch memory the fused int8 kernels ask for at this shape. `launches` makes
-/// the launches in question; it runs once per shape and queues no work.
+/// Bytes of scratch memory the fused int8 kernels ask for at this shape on `backend`'s
+/// device. `launches` makes the launches in question; it runs once per shape and device and
+/// queues no work.
 fn cutlass_int8_workspace_bytes(
+    backend: &CudaBackend,
     m: usize,
     n: usize,
     k: usize,
@@ -923,7 +936,7 @@ fn cutlass_int8_workspace_bytes(
     if dinkster_hal::active_thread_backend_kind() != dinkster_hal::BackendKind::Cuda {
         return 0;
     }
-    let key = (m, n, k, out_code);
+    let key = (backend.device_ordinal(), m, n, k, out_code);
     if let Some(bytes) = CUTLASS_INT8_WORKSPACE.with(|c| c.borrow().get(&key).copied()) {
         return bytes;
     }
@@ -966,9 +979,7 @@ pub unsafe fn exec_linear(
             crate::weights_in_use(w, stream)?;
         }
     }
-    if spec.reads_weight_in_row_tiles() {
-        backend.note_row_tile_scratch(row_tile_scratch_bytes(m, n));
-    }
+    note_linear_row_tile_scratch(backend, spec, m);
     if let Some(at_once) = at_once {
         return exec_linear_row_tiles(
             backend,
@@ -1101,7 +1112,7 @@ pub unsafe fn exec_linear(
                     .unwrap_or(std::ptr::null());
                 // The kernel's own scratch: the model's when it is large enough, else the
                 // backend's kernel workspace, so the kernel never allocates for itself.
-                let ws_bytes = cutlass_int8_workspace_bytes(m, n, k, out_code, || {
+                let ws_bytes = cutlass_int8_workspace_bytes(backend, m, n, k, out_code, || {
                     launch_cutlass_int8_dequant(
                         scratch.q_act_i8 as *const c_void,
                         w_i8_ptr,

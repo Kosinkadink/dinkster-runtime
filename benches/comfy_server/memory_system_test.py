@@ -24,9 +24,13 @@ device memory left for weights. Then runs the single-step fidelity comparison
   and not slower than the earlier figure for that level (`EARLIER_STEP_MS`). Two medians are
   equal when they differ by no more than the larger min-to-max spread of the per-run medians,
   as in `client.py`. Stock ComfyUI is measured once at each level and the runtime three
-  times, so the spread is the runtime's. At the further level the step time is reported.
-- `crates/dinkster-models/src/minimax_h3.rs` contains no `VmmAllocation::alloc` and no use of
-  free or budgeted device memory, and the streamer, arena, and workspace code its path goes
+  times, so the spread is the runtime's. At the further level the step time is reported,
+  beside one run of stock ComfyUI there, which is not a condition and may not finish.
+- With a LoRA attached (`--lora`, strength 1.0), on the whole card and with 8 GiB left, the
+  pool held nothing unclassified, refused nothing, and single-step fidelity is no lower than
+  `--lora-floor` records for that level.
+- `crates/dinkster-models/src/minimax_h3.rs` and the adapter hooks it attaches contain no
+  `VmmAllocation::alloc`, the model makes no use of free or budgeted device memory, and the streamer, arena, and workspace code its path goes
   through reads no budget, allocated, or free counter of the backend itself.
 
 The further level is worked out from the run at 8 GiB: the device memory the workflow
@@ -110,6 +114,8 @@ def raw_counter_reads(path: Path) -> list[str]:
 def source_counts() -> dict[str, int]:
     text = MODEL_SOURCE.read_text()
     counts = {name: len(pattern.findall(text)) for name, pattern in SOURCE_COUNTS.items()}
+    hooks = (REPO / "crates" / "dinkster-nn" / "src" / "adapter_hooks.rs").read_text()
+    counts["VmmAllocation::alloc in the adapter hooks the model attaches"] = hooks.count("VmmAllocation::alloc")
     reads = [r for path in SYSTEM_SOURCES for r in raw_counter_reads(path)]
     counts["budget, allocated or free counters read on the arena's path" + (": " + ", ".join(sorted(set(reads))) if reads else "")] = len(reads)
     return counts
@@ -147,6 +153,9 @@ def main() -> None:
     ap.add_argument("--fidelity-checkpoint", required=True, help="quantized checkpoint the fidelity floor was measured on")
     ap.add_argument("--fidelity-floor", default=str(HERE.parent / "results" / "comfy_server" / "minimax_h3_fidelity_floor.json"),
                     help="fidelity receipt whose runtime cosine similarities are the floor")
+    ap.add_argument("--lora", required=True, help="LoRA file for the run with a LoRA attached")
+    ap.add_argument("--lora-floor", default=str(HERE.parent / "results" / "comfy_server" / "minimax_h3_fidelity_lora_floor.json"),
+                    help="fidelity receipt of that LoRA at strength 1.0 whose runtime cosine similarities are the floor")
     ap.add_argument("--out-dir", required=True, help="directory for the receipts")
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--runs", type=int, default=3, help="fresh servers per side at each named level")
@@ -180,6 +189,15 @@ def main() -> None:
             cmd += ["--left-gib", str(left_gib)]
         run(cmd)
         return json.loads(level_receipt(name).read_text())
+
+    def check_fidelity(what: str, fidelity: dict, sides: list[str], floor: dict) -> None:
+        for side in sides:
+            # A floor receipt without this level holds the side to the whole-card figures.
+            was_side = floor["fidelity"].get(side, floor["fidelity"]["runtime"])
+            for n, (now, was) in enumerate(zip(fidelity["fidelity"][side], was_side, strict=True)):
+                if not now["cosine_similarity"] >= was["cosine_similarity"]:
+                    failures.append(f"{what}, {side}, tensor {n}: cosine similarity {now['cosine_similarity']:.10f} is below the floor {was['cosine_similarity']:.10f}")
+            check_samples(f"{what}, {side}", fidelity["runtime_pool"][side], [])
 
     def check_samples(where: str, end: dict, mid: list[dict]) -> None:
         """`end` is the pool after the work, `mid` its state while a sampler ran."""
@@ -245,6 +263,14 @@ def main() -> None:
     further_gib = round(further_bytes / GIB, 2)
     further = run_level("one_block_does_not_fit", further_gib, 1, "runtime")
     check_pool("one_block_does_not_fit", further)
+    # Stock ComfyUI at the same level, for the record: not a condition of the test, and it
+    # may not run there at all.
+    try:
+        further_comfy = run_level("one_block_does_not_fit_comfy", further_gib, 1, "comfy")
+        further_comfy_step_ms = further_comfy["summary"]["comfy"]["steady_step_ms_median"]
+    except subprocess.CalledProcessError as e:
+        further_comfy_step_ms = None
+        print(f"stock ComfyUI did not finish at {further_gib} GiB left: {e}", flush=True)
     log = Path(further["runs"]["runtime"][0]["server_log"]).read_text(errors="replace")
     # Said by the arena of the transformer blocks, not by a smaller one in the process: its
     # largest block is the checkpoint's, to within the packing overhead.
@@ -264,6 +290,8 @@ def main() -> None:
             "rule": "held beside the weights + (largest block + largest operation) / 2",
         },
         "runtime_step_ms": further["summary"]["runtime"]["steady_step_ms_median"],
+        "comfy_step_ms": further_comfy_step_ms,
+        "comfy_finished": further_comfy_step_ms is not None,
         "runtime_pool_refused": [r["runtime_pool"]["refused"] for r in further["runs"]["runtime"]],
         "server_said": by_operation[-1:] ,
     }
@@ -278,14 +306,24 @@ def main() -> None:
     ])
     fidelity = json.loads(fidelity_out.read_text())
     fidelity_sides = ["runtime", "runtime_8gib_left", f"runtime_{further_gib:g}gib_left"]
-    for side in fidelity_sides:
-        for n, (now, was) in enumerate(zip(fidelity["fidelity"][side], floor["fidelity"]["runtime"], strict=True)):
-            if not now["cosine_similarity"] >= was["cosine_similarity"]:
-                failures.append(f"fidelity, {side}, tensor {n}: cosine similarity {now['cosine_similarity']:.10f} is below the floor {was['cosine_similarity']:.10f}")
-        check_samples(f"fidelity, {side}", fidelity["runtime_pool"][side], [])
+    check_fidelity("fidelity", fidelity, fidelity_sides, floor)
     further_log = (fidelity_out.parent / (fidelity_out.stem + "_logs") / f"{fidelity_sides[2]}.server.log").read_text(errors="replace")
     if "weights are read one operation at a time" not in further_log:
         failures.append(f"fidelity at {further_gib} GiB left did not read weights one operation at a time")
+
+    # With a LoRA attached, on the whole card and at 8 GiB left: its weights are the model's,
+    # so the pool must hold nothing unclassified, and the output must be what it was.
+    lora_floor = json.loads(Path(args.lora_floor).read_text())
+    lora_out = out_dir / "minimax_h3_fidelity_lora_1.json"
+    run([
+        args.python, str(HERE / "fidelity.py"), "--comfy-dir", args.comfy_dir, "--models-dir", args.models_dir,
+        "--workflow", str(workflow), "--reference", args.reference, "--ffi-lib", args.ffi_lib, "--port", str(args.port + 100),
+        "--set", "sigmas.steps=1", "--set", f"unet.unet_name={json.dumps(args.fidelity_checkpoint)}", "--out", str(lora_out),
+        "--lora", args.lora, "--lora-strength", "1.0", "--runtime-left-gib", "8",
+    ])
+    lora_fidelity = json.loads(lora_out.read_text())
+    lora_sides = ["runtime", "runtime_8gib_left"]
+    check_fidelity("fidelity with a LoRA", lora_fidelity, lora_sides, lora_floor)
 
     result = {
         "test": "the device memory system on the MiniMax-H3 diffusion model",
@@ -300,6 +338,12 @@ def main() -> None:
             **{side: fidelity["fidelity"][side] for side in fidelity_sides},
             "floor": floor["fidelity"]["runtime"],
             "floor_receipt": str(Path(args.fidelity_floor).name),
+        },
+        "fidelity_with_a_lora": {
+            **{side: lora_fidelity["fidelity"][side] for side in lora_sides},
+            "pool": {side: lora_fidelity["runtime_pool"][side] for side in lora_sides},
+            "floor": {side: lora_floor["fidelity"][side] for side in lora_sides},
+            "floor_receipt": str(Path(args.lora_floor).name),
         },
         "failures": failures,
         "passed": not failures,

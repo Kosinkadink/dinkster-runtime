@@ -2906,6 +2906,11 @@ impl MiniMaxH3Model {
         self.prewarmed_s_lens.clear();
         self.streamer.invalidate_graphs();
         self.hook_rt = AdapterHookRuntime::compile(&self.backend, hooks, &self.hook_targets)?;
+        if self.parked {
+            if let Some(hooks) = self.hook_rt.as_mut() {
+                hooks.park()?;
+            }
+        }
         Ok(self
             .hook_rt
             .as_ref()
@@ -3068,6 +3073,12 @@ impl MiniMaxH3Model {
             c_i32: self.ws.ptr_offset(self.wsl.off_ci32) as *mut i32,
             act_buf: self.ws.ptr_offset(self.wsl.off_act),
         };
+        // What row tiles would stage for this shape is known before its first pass.
+        for b in &self.specs {
+            for sp in [&b.qkv_proj, &b.out_proj, &b.fc1, &b.fc2] {
+                dinkster_nn::note_linear_row_tile_scratch(&self.backend, sp, s_len);
+            }
+        }
         // The kernels' own scratch is mapped first, then the lease keeps the block where it
         // is while kernels are warmed on its address.
         for sp in self.specs.first().into_iter().flat_map(|b| {
@@ -4563,10 +4574,12 @@ impl MiniMaxH3Model {
         };
         if need_alloc {
             win_storage = None;
-            // Window state stays on the device when the device has the room free and on the
-            // host otherwise; weights are not asked to give way for it.
-            if k_wins <= 8 {
-                if let Some(buf) = ManagedWorkspace::with_free_bytes(&self.backend, needed_vmm) {
+            // Window state stays on the device, weights giving way for it, while it is a
+            // small share of the memory within reach: on the host every block of every
+            // window copies its state both ways, which costs far more than the weights the
+            // state displaces. Beyond that share, or when it is refused, it is on the host.
+            if k_wins <= 8 && ManagedWorkspace::pick(&self.backend, &[needed_vmm, 0]) == 0 {
+                if let Ok(buf) = ManagedWorkspace::with_bytes(&self.backend, needed_vmm) {
                     win_storage = Some(WindowStateStorage::Vmm {
                         buf,
                         slot_stride_bytes: slot_stride,
@@ -5133,6 +5146,9 @@ impl ParkableStage for MiniMaxH3Model {
         }
         freed += self.ws.release()?;
         freed += self.head.park_to_pinned_host()?;
+        if let Some(hooks) = self.hook_rt.as_mut() {
+            freed += hooks.park()?;
+        }
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -5144,6 +5160,9 @@ impl ParkableStage for MiniMaxH3Model {
         }
         let mut mapped = 0usize;
         mapped += self.head.resume_from_pinned_host(0)?;
+        if let Some(hooks) = self.hook_rt.as_mut() {
+            mapped += hooks.resume()?;
+        }
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)

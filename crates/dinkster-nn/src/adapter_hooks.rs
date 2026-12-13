@@ -12,9 +12,9 @@
 //!   keyframe ramps while batching different per-lane `HookGroup`s in ONE forward pass!
 
 use crate::orchestrator::ExactFootprint;
-use crate::BlobBuilder;
-use anyhow::{bail, Result};
-use dinkster_hal::{CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use crate::{BlobBuilder, BlobSink, BlockStreamer, ResidentPtrs};
+use anyhow::{bail, Context, Result};
+use dinkster_hal::{CudaBackend, DType, ManagedWorkspace, PinnedHostBuffer};
 use dinkster_kernels::dk_scale_bypass_lora_lanes_bf16;
 use dinkster_safetensors::LoraArchive;
 use half::bf16;
@@ -369,8 +369,13 @@ const SCALES_RING_SLOTS: usize = 256;
 pub struct AdapterHookRuntime {
     backend: Arc<CudaBackend>,
     hooks: Vec<AdapterHookSpec>,
-    weights_vmm: VmmAllocation,
-    scales_vmm: VmmAllocation, // f32 [MAX_HOOK_LANES, num_adapters] (fixed device address for CUgraph!)
+    /// The adapters' matrices, one block in a weight arena.
+    weights: BlockStreamer,
+    /// Keeps `weights` on the device at one address; `None` while parked.
+    weights_held: Option<ResidentPtrs>,
+    /// f32 `[MAX_HOOK_LANES, num_adapters]`, written every step. Its address is in captured
+    /// graphs, so it is sized once and never refitted.
+    scales_vmm: ManagedWorkspace,
     scales_pinned: PinnedHostBuffer, // 256-slot host ring buffer so async step updates never race DMA!
     scales_slot_bytes: usize,
     scales_ring_idx: usize,
@@ -484,27 +489,30 @@ impl AdapterHookRuntime {
         }
 
         let blob_vec = builder.finish_vec();
-        let weights_vmm = VmmAllocation::alloc(backend, blob_vec.len())?;
-        let mut stage_pin = PinnedHostBuffer::alloc(blob_vec.len())?;
-        crate::par_copy_bytes(&mut stage_pin.as_mut_slice()[..blob_vec.len()], &blob_vec);
-        weights_vmm.copy_from_host_async(
+        let (_, weights) = BlockStreamer::build_streaming_with_caps(
+            backend,
+            &[blob_vec.len() + 4096],
             0,
-            &stage_pin.as_slice()[..blob_vec.len()],
-            backend.dma_stream(),
-        )?;
-        backend.sync_dma()?;
-        drop(stage_pin);
+            |_, sw| {
+                sw.push_aligned(&blob_vec);
+                Ok(())
+            },
+            |_| Ok(((), blob_vec.clone())),
+        )
+        .context("Failed to load the adapter hook weights")?;
+        let weights_held = Some(Self::hold(&weights)?);
 
         let scale_elems = MAX_HOOK_LANES * hooks.len();
         let scale_bytes = (scale_elems * std::mem::size_of::<f32>()).max(256);
         let scales_slot_bytes = (scale_bytes + 63) & !63;
-        let scales_vmm = VmmAllocation::alloc(backend, scales_slot_bytes)?;
+        let scales_vmm = ManagedWorkspace::with_bytes(backend, scales_slot_bytes)?;
         let scales_pinned = PinnedHostBuffer::alloc(scales_slot_bytes * SCALES_RING_SLOTS)?;
 
         let mut rt = Self {
             backend: Arc::clone(backend),
             hooks,
-            weights_vmm,
+            weights,
+            weights_held,
             scales_vmm,
             scales_pinned,
             scales_slot_bytes,
@@ -518,6 +526,35 @@ impl AdapterHookRuntime {
         // Default initial scales before step 0
         rt.upload_scales_for_lanes(2, None)?;
         Ok(Some(rt))
+    }
+
+    /// The address of the adapters' matrices, kept on the device until the returned value
+    /// is dropped.
+    fn hold(weights: &BlockStreamer) -> Result<ResidentPtrs> {
+        if weights.in_weight_arena() {
+            weights.hold_resident()
+        } else {
+            weights
+                .all_resident_ptrs()
+                .context("the adapter hook weights are not on the device")
+        }
+    }
+
+    /// Takes the adapters' matrices off the device; returns the bytes freed. The hooks
+    /// cannot run until `resume`.
+    pub fn park(&mut self) -> Result<usize> {
+        self.weights_held = None;
+        self.weights.park_to_pinned_host()
+    }
+
+    /// Puts the adapters' matrices back on the device, at the address they had; returns
+    /// the bytes they hold.
+    pub fn resume(&mut self) -> Result<usize> {
+        if self.weights_held.is_none() {
+            self.weights.resume_from_pinned_host(0)?;
+            self.weights_held = Some(Self::hold(&self.weights)?);
+        }
+        Ok(self.weights.mapped_vmm_bytes())
     }
 
     pub fn num_adapters(&self) -> usize {
@@ -536,7 +573,7 @@ impl AdapterHookRuntime {
     pub fn exact_footprint(&self, max_rows: usize) -> ExactFootprint {
         ExactFootprint::new(
             "adapter_hook_runtime",
-            self.weights_vmm.mapped_bytes() + self.scales_vmm.mapped_bytes(),
+            self.weights.mapped_vmm_bytes() + self.scales_vmm.mapped_bytes(),
             self.scratch_bytes_for_rows(max_rows),
             Vec::new(),
         )
@@ -686,7 +723,10 @@ impl AdapterHookRuntime {
             return Ok(());
         }
         let m = b_lanes * s_tokens;
-        let base_u8 = self.weights_vmm.as_ptr() as *const u8;
+        let Some(held) = &self.weights_held else {
+            bail!("the adapter hook weights are parked on the host");
+        };
+        let base_u8 = held[0] as *const u8;
         let a_ptr = base_u8.add(site.a_cat_off) as *const c_void;
         let b_ptr = base_u8.add(site.b_cat_off) as *const c_void;
         let ids_ptr = base_u8.add(site.adapter_ids_off) as *const i32;
