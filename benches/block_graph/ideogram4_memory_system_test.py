@@ -213,7 +213,7 @@ def worker_level(
     samples = []
     step_ms = []
     out = None
-    for step in range(5):
+    for step in range(9):
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         with torch.inference_mode():
@@ -246,8 +246,8 @@ def worker_level(
                 "num_resident_blocks": num_resident,
                 "step_ms": step_ms,
                 "steady_step_ms_median": sorted(step_ms[1:])[len(step_ms[1:]) // 2],
-                "mid_sample": samples[2],
-                "late_sample": samples[4],
+                "mid_sample": samples[6],
+                "late_sample": samples[8],
                 "parked_sample": parked_stats,
                 "resumed_max_abs_difference": resumed_max_abs_diff,
                 "end_pool": end_stats,
@@ -390,7 +390,11 @@ def main() -> None:
         failures.append(f"6gib_left did not stream blocks (num_resident={six_data['num_resident_blocks']})")
     if tight_data["num_resident_blocks"] >= 34:
         failures.append(f"2.5gib_left_unreserved did not stream blocks (num_resident={tight_data['num_resident_blocks']})")
-    if tight_data["parked_sample"]["weights_bytes"] != 0 or tight_data["parked_sample"]["workspace_bytes"] != 0:
+    if (
+        tight_data["parked_sample"]["weights_bytes"] != 0
+        or tight_data["parked_sample"]["weight_ring_bytes"] != 0
+        or tight_data["parked_sample"]["workspace_bytes"] != 0
+    ):
         failures.append(f"park() left device memory mapped: {tight_data['parked_sample']}")
     if tight_data["resumed_max_abs_difference"] != 0.0:
         failures.append(f"resume after park() differed by {tight_data['resumed_max_abs_difference']}")
@@ -416,7 +420,7 @@ def main() -> None:
             failures.append(f"{tag}: context overhead varied across samples: {sorted(beside)}")
         steady_calls = late["driver_calls"] - mid["driver_calls"]
         if steady_calls != 0:
-            failures.append(f"{tag}: {steady_calls} driver memory calls between step 3 and step 5")
+            failures.append(f"{tag}: {steady_calls} driver memory calls between step 7 and step 9")
         if tag != "whole_card":
             diff = float((tensor - whole_tensor).abs().max().item())
             equal = diff == 0.0
