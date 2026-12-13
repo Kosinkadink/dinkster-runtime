@@ -41,7 +41,26 @@ REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 from client import GIB, routed, tolerance_ms, verdict  # noqa: E402
 from fidelity import ancestors, run_side  # noqa: E402
-from pieces_fidelity import compare, same_values  # noqa: E402
+
+
+def compare(a, b) -> dict[str, float]:
+    import torch
+
+    af = a.double().flatten()
+    bf = b.double().flatten()
+    cos = float(torch.nn.functional.cosine_similarity(af, bf, dim=0).item())
+    denom = float(bf.pow(2).mean().sqrt().item()) or 1.0
+    rel = float((af - bf).pow(2).mean().sqrt().item()) / denom
+    return {"cosine_similarity": cos, "relative_rms_error": rel}
+
+
+def same_values(a, b) -> dict[str, object]:
+    af = a.double().flatten()
+    bf = b.double().flatten()
+    diff = float((af - bf).abs().max().item())
+    denom = float(bf.pow(2).mean().sqrt().item()) or 1.0
+    rel = float((af - bf).pow(2).mean().sqrt().item()) / denom
+    return {"equal": diff == 0.0, "max_abs_difference": diff, "relative_rms_error": rel}
 from memory_system_test import (  # noqa: E402
     HELD,
     SOURCE_COUNTS,
