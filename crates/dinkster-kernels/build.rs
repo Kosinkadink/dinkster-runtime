@@ -1117,12 +1117,10 @@ fn main() {
                             "-Xcompiler=/MD",
                             "-Xcompiler=/Zc:preprocessor",
                             "-Xcompiler=/Zc:__cplusplus",
+                            "-Xcompiler=/permissive",
                             "--diag-suppress=177",
                             "--diag-suppress=2908",
                         ]);
-                        if target_arch_ref == "aarch64" {
-                            cmd.arg("-Xcompiler=/permissive");
-                        }
                     } else {
                         cmd.args(["--diag-suppress=2908", "-Xcompiler", "-fPIC"]);
                     }
