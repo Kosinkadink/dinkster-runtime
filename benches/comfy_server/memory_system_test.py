@@ -14,6 +14,8 @@ device memory left for weights. Then runs the single-step fidelity comparison
 - In every runtime run the pool's own count of held bytes and the backend's count of
   allocated bytes moved together: their difference, what the device context itself takes,
   is the same at every sample.
+- In every runtime run the driver was asked to create, release, map, or unmap no memory
+  between the middle of each sampler and its last step.
 - Single-step fidelity is no lower than `--fidelity-floor` records, with the whole card, with
   8 GiB left, and at the further level, so that streamed weights, weights read one operation
   at a time, and a model that fits are each checked for a right answer and not only for an
@@ -161,6 +163,9 @@ def main() -> None:
             where = f"{name}, runtime run {n}"
             check_samples(where, r["runtime_pool"], [r[p]["mid_sampler"] for p in ("first_prompt", "second_prompt")])
             for p in ("first_prompt", "second_prompt"):
+                calls = r[p]["late_sampler"]["driver_calls"] - r[p]["mid_sampler"]["driver_calls"]
+                if calls:
+                    failures.append(f"{where}, {p}: {calls} driver memory calls between the middle and the last step of the sampler")
                 decoded = {node["class_type"] for node in r[p]["node_s"]}
                 if not DECODE_CLASSES <= decoded:
                     failures.append(f"{where}, {p}: the VAE decodes did not run")

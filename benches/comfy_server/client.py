@@ -130,9 +130,10 @@ def peak_host_rss(pid: int) -> int:
 
 async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sampler_node: str, other_nodes: list[str], mid_sampler=None) -> dict:
     """Submits one prompt and returns its timings from the server's events. `mid_sampler`,
-    when given, is awaited once, half way through the sampler's steps, and its result returned
-    as `mid_sampler`."""
+    when given, is awaited half way through the sampler's steps and again one step before its
+    end, and the results returned as `mid_sampler` and `late_sampler`."""
     mid_task = None
+    late_task = None
     client_id = uuid.uuid4().hex
     async with session.ws_connect(f"{base}/ws?clientId={client_id}", max_msg_size=0) as ws:
         submitted = time.perf_counter()
@@ -164,6 +165,9 @@ async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sa
                 marks.append((now, int(data["value"])))
                 if mid_sampler is not None and mid_task is None and 2 * int(data["value"]) >= int(data["max"]):
                     mid_task = asyncio.ensure_future(mid_sampler())
+                if mid_sampler is not None and late_task is None and mid_task is not None and int(data["value"]) >= int(data["max"]) - 1:
+                    await mid_task
+                    late_task = asyncio.ensure_future(mid_sampler())
             elif kind == "progress" and data.get("node") in other_marks:
                 other_marks[data["node"]].append((now, int(data["value"])))
             elif kind == "execution_error":
@@ -189,6 +193,7 @@ async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sa
         ],
         "other_sampler_step_ms_after_first": {node: per_step_ms(m) for node, m in other_marks.items()},
         "mid_sampler": await mid_task if mid_task is not None else None,
+        "late_sampler": await late_task if late_task is not None else None,
     }
 
 
