@@ -5,6 +5,8 @@
 //! `MiniMaxH3AddGuide`, `MiniMaxH3ReferenceToVideo`, and `LTXAVModel`) to execute directly on
 //! `dinkster-runtime` across any Python 3.10+ interpreter via zero-dependency `ctypes`.
 
+mod block_graph;
+
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent};
 use dinkster_models::{

@@ -1,5 +1,6 @@
 """Python workflow bridge and persistent daemon client for `dinkster-runtime`."""
 
+from .block_graph import BlockGraphBuilder, BlockGraphEngine, BlockGraphValidationError
 from .client import (
     DaemonResponse,
     DinksterCancelledError,
@@ -39,6 +40,9 @@ from .patcher import (
 __version__ = "0.1.0"
 
 __all__ = [
+    "BlockGraphBuilder",
+    "BlockGraphEngine",
+    "BlockGraphValidationError",
     "DaemonResponse",
     "DinksterBackend",
     "DinksterCancelledError",

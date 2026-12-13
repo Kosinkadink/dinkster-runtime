@@ -356,7 +356,7 @@ bool dk_fa2_fwd(
     void* stream
 ) {
 #ifdef COMFY_HAVE_CUTLASS
-    if (head_dim <= 0 || head_dim > 192 || (head_dim % 8) != 0 || b <= 0 || sq <= 0 || skv <= 0 || hq <= 0 || hkv <= 0 || (hq % hkv) != 0) {
+    if (head_dim <= 0 || head_dim > 256 || (head_dim % 8) != 0 || b <= 0 || sq <= 0 || skv <= 0 || hq <= 0 || hkv <= 0 || (hq % hkv) != 0) {
         return false;
     }
     auto [cc_major, cc_minor] = get_compute_capability(get_current_device());
@@ -415,7 +415,7 @@ bool dk_fa2_fwd(
         return true;
     }
 
-    const int d_rounded = (head_dim <= 64) ? 64 : ((head_dim <= 96) ? 96 : ((head_dim <= 128) ? 128 : 192));
+    const int d_rounded = (head_dim <= 64) ? 64 : ((head_dim <= 96) ? 96 : ((head_dim <= 128) ? 128 : ((head_dim <= 192) ? 192 : 256)));
 
     dk_fa2::Flash_fwd_params params = {};
     params.is_bf16 = (is_bf16 != 0);
@@ -531,6 +531,20 @@ bool dk_fa2_fwd(
                     dk_fa2::run_mha_fwd_<cutlass::half_t, 192, true>(params, cu_stream);
                 } else {
                     dk_fa2::run_mha_fwd_<cutlass::half_t, 192, false>(params, cu_stream);
+                }
+            }
+        } else if (d_rounded == 256) {
+            if (params.is_bf16) {
+                if (params.is_causal) {
+                    dk_fa2::run_mha_fwd_<cutlass::bfloat16_t, 256, true>(params, cu_stream);
+                } else {
+                    dk_fa2::run_mha_fwd_<cutlass::bfloat16_t, 256, false>(params, cu_stream);
+                }
+            } else {
+                if (params.is_causal) {
+                    dk_fa2::run_mha_fwd_<cutlass::half_t, 256, true>(params, cu_stream);
+                } else {
+                    dk_fa2::run_mha_fwd_<cutlass::half_t, 256, false>(params, cu_stream);
                 }
             }
         } else {
