@@ -1,10 +1,10 @@
 {
  "test": "the device memory system on the MiniMax-H3 diffusion model",
- "date_utc": "2026-12-13T11:21:23Z",
- "command": "benches/comfy_server/memory_system_test.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_r2.so --reference minimax_h3_fl2va_bf16.safetensors --fidelity-checkpoint minimax_h3_fl2va_int8_convrot.safetensors --out-dir benches/results/comfy_server --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --lora /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/scratch/loras/h3_random_rank16.safetensors --port 8399",
- "dinkster_runtime_commit": "b4d6c13d25e798147ac0c14ffa6ed4c360395846",
+ "date_utc": "2026-12-13T13:40:39Z",
+ "command": "benches/comfy_server/memory_system_test.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_r3.so --reference minimax_h3_fl2va_bf16.safetensors --fidelity-checkpoint minimax_h3_fl2va_int8_convrot.safetensors --out-dir benches/results/comfy_server --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --lora /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/scratch/loras/h3_random_rank16.safetensors --port 8399",
+ "dinkster_runtime_commit": "206997ca02e6e70d51ea671a1af7360de90fbca6",
  "comfyui_commit": "9088485f9e8b7df968a10e4a5d6b80266285e596",
- "ffi_lib_sha256": "679be2b802544f70e0842f2ee8141911f0c898f75e04cd5e06cd6240d17ecda4",
+ "ffi_lib_sha256": "dcdcc1f963739b334548311f3e360fd1a3c598891354564758e82504b5ed4a38",
  "source_counts": {
   "VmmAllocation::alloc": 0,
   "free or budgeted device memory": 0,
@@ -14,10 +14,10 @@
  "levels": {
   "8gib": {
    "device_memory_left_gib": 8.0,
-   "comfy_step_ms": 2565.1414919411764,
-   "runtime_step_ms": 2530.1328080240637,
+   "comfy_step_ms": 2567.988849012181,
+   "runtime_step_ms": 2523.732324829325,
    "earlier_runtime_step_ms": 2540.0,
-   "tolerance_ms": 25.651414919411764,
+   "tolerance_ms": 25.67988849012181,
    "verdict": "runtime faster",
    "runtime_pool_refused": [
     0
@@ -25,10 +25,10 @@
   },
   "whole_card": {
    "device_memory_left_gib": null,
-   "comfy_step_ms": 2614.920877967961,
-   "runtime_step_ms": 2510.800488991663,
+   "comfy_step_ms": 2616.083874483593,
+   "runtime_step_ms": 2509.1910880291834,
    "earlier_runtime_step_ms": 2514.0,
-   "tolerance_ms": 26.14920877967961,
+   "tolerance_ms": 26.160838744835928,
    "verdict": "runtime faster",
    "runtime_pool_refused": [
     0
@@ -36,10 +36,10 @@
   },
   "31gib": {
    "device_memory_left_gib": 31.0,
-   "comfy_step_ms": 2621.8891565222293,
-   "runtime_step_ms": 2528.2843394670635,
+   "comfy_step_ms": 2624.2556114448234,
+   "runtime_step_ms": 2512.944281916134,
    "earlier_runtime_step_ms": 2515.0,
-   "tolerance_ms": 26.218891565222293,
+   "tolerance_ms": 26.242556114448234,
    "verdict": "runtime faster",
    "runtime_pool_refused": [
     0
@@ -47,24 +47,24 @@
   },
   "15gib": {
    "device_memory_left_gib": 15.0,
-   "comfy_step_ms": 2625.093787093647,
-   "runtime_step_ms": 2512.3693140922114,
+   "comfy_step_ms": 2627.7529500657693,
+   "runtime_step_ms": 2519.40079650376,
    "earlier_runtime_step_ms": 2520.0,
-   "tolerance_ms": 26.25093787093647,
+   "tolerance_ms": 26.277529500657693,
    "verdict": "runtime faster",
    "runtime_pool_refused": [
     0
    ]
   },
   "one_block_does_not_fit": {
-   "device_memory_left_gib": 3.05,
+   "device_memory_left_gib": 2.81,
    "worked_out_from": {
-    "held_beside_the_weights_at_8gib_bytes": 3003514880,
+    "held_beside_the_weights_at_8gib_bytes": 2750742528,
     "largest_block_bytes": 385617696,
     "largest_operation_bytes": 154140672,
     "rule": "held beside the weights + (largest block + largest operation) / 2"
    },
-   "runtime_step_ms": 4216.84994304087,
+   "runtime_step_ms": 4230.776104959659,
    "comfy_step_ms": null,
    "comfy_finished": false,
    "runtime_pool_refused": [
@@ -77,19 +77,19 @@
  },
  "lowest_level_stock_comfyui_finishes": {
   "device_memory_left_gib": 3.1,
-  "stock_comfyui_did_not_finish_at_gib": 3.05,
+  "stock_comfyui_did_not_finish_at_gib": 3.0,
   "stock_comfyui_probes_finished": {
-   "5.5": true,
-   "4.3": true,
-   "3.7": true,
-   "3.4": true,
+   "5.4": true,
+   "4.1": true,
+   "3.5": true,
    "3.2": true,
+   "3": false,
    "3.1": true
   },
-  "comfy_step_ms": 2628.3115714322776,
-  "runtime_step_ms": 3911.4754468901083,
-  "tolerance_ms": 39.11475446890108,
-  "verdict": "runtime slower"
+  "comfy_step_ms": 2615.237894002348,
+  "runtime_step_ms": 2553.4114100737497,
+  "tolerance_ms": 26.152378940023482,
+  "verdict": "runtime faster"
  },
  "fidelity": {
   "runtime": [
@@ -112,7 +112,7 @@
     "relative_rms_error": 0.1988138020990418
    }
   ],
-  "runtime_3.05gib_left": [
+  "runtime_2.81gib_left": [
    {
     "cosine_similarity": 0.9996885997166012,
     "relative_rms_error": 0.025463811878058764
@@ -135,7 +135,7 @@
      "relative_rms_error": 0.0
     }
    ],
-   "runtime_3.05gib_left": [
+   "runtime_2.81gib_left": [
     {
      "equal": true,
      "max_abs_difference": 0.0,
@@ -181,7 +181,7 @@
     "relative_rms_error": 0.23947151691008903
    }
   ],
-  "runtime_3.05gib_left": [
+  "runtime_2.81gib_left": [
    {
     "cosine_similarity": 0.9994473692384475,
     "relative_rms_error": 0.03372236652472189
@@ -204,7 +204,7 @@
      "relative_rms_error": 0.0
     }
    ],
-   "runtime_3.05gib_left": [
+   "runtime_2.81gib_left": [
     {
      "equal": true,
      "max_abs_difference": 0.0,
@@ -231,40 +231,40 @@
     "refused": 0,
     "reclaimed_bytes": 0,
     "kernel_fallback_bytes": 0,
-    "free_bytes": 60622766080,
+    "free_bytes": 60891201536,
     "context_allocated_bytes": 25602031616
    },
    "runtime_8gib_left": {
-    "weights_bytes": 5031067648,
+    "weights_bytes": 5165285376,
     "weight_ring_bytes": 603979776,
     "workspace_bytes": 1434451968,
     "library_bytes": 134217728,
     "exportable_bytes": 0,
     "unclassified_bytes": 0,
     "spare_bytes": 0,
-    "peak_bytes": 7258243072,
-    "driver_calls": 35639,
+    "peak_bytes": 7526678528,
+    "driver_calls": 37797,
     "refused": 0,
-    "reclaimed_bytes": 7201619968,
+    "reclaimed_bytes": 7470055424,
     "kernel_fallback_bytes": 0,
-    "free_bytes": 40960000,
-    "context_allocated_bytes": 7272923136
+    "free_bytes": 175177728,
+    "context_allocated_bytes": 7407140864
    },
-   "runtime_3.05gib_left": {
+   "runtime_2.81gib_left": {
     "weights_bytes": 262144000,
-    "weight_ring_bytes": 58720256,
+    "weight_ring_bytes": 69206016,
     "workspace_bytes": 1434451968,
     "library_bytes": 234881024,
     "exportable_bytes": 0,
     "unclassified_bytes": 0,
     "spare_bytes": 0,
-    "peak_bytes": 1990197248,
-    "driver_calls": 82989,
+    "peak_bytes": 2000683008,
+    "driver_calls": 84350,
     "refused": 0,
     "reclaimed_bytes": 1906311168,
     "kernel_fallback_bytes": 0,
     "free_bytes": 0,
-    "context_allocated_bytes": 2059403264
+    "context_allocated_bytes": 2069889024
    }
   },
   "floor": [
@@ -279,8 +279,6 @@
   ],
   "floor_receipt": "minimax_h3_fidelity_lora_floor.json"
  },
- "failures": [
-  "at 3.1 GiB left, the lowest level stock ComfyUI finishes at, the runtime's step is 3911 ms and ComfyUI's 2628 ms"
- ],
- "passed": false
+ "failures": [],
+ "passed": true
 }
