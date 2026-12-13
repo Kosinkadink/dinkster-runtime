@@ -115,6 +115,9 @@ def _get_ffi() -> ctypes.CDLL:
     lib.dk_backend_reset_peak_stats.argtypes = [ctypes.c_void_p]
     lib.dk_backend_reset_peak_stats.restype = None
 
+    lib.dk_backend_pool_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
+    lib.dk_backend_pool_stats.restype = ctypes.c_size_t
+
     lib.dk_h3_engine_create.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -947,6 +950,19 @@ class DinksterBackend:
     @property
     def hardware_delta_bytes(self) -> int:
         return int(self._lib.dk_backend_hardware_delta_bytes(self._handle))
+
+    def pool_stats(self) -> dict[str, int]:
+        """The state of the device memory pool this backend takes its memory from."""
+        names = (
+            "weights_bytes", "weight_ring_bytes", "workspace_bytes", "library_bytes", "exportable_bytes",
+            "unclassified_bytes", "spare_bytes", "peak_bytes", "driver_calls", "refused", "reclaimed_bytes",
+            "kernel_fallback_bytes", "free_bytes",
+        )
+        values = (ctypes.c_uint64 * len(names))()
+        count = int(self._lib.dk_backend_pool_stats(self._handle, values, len(names)))
+        if count != len(names):
+            raise RuntimeError(f"dk_backend_pool_stats returned {count} values, expected {len(names)}")
+        return dict(zip(names, (int(v) for v in values)))
 
     def reset_peak_stats(self) -> None:
         self._lib.dk_backend_reset_peak_stats(self._handle)

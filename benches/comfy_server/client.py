@@ -128,8 +128,11 @@ def peak_host_rss(pid: int) -> int:
     return 0
 
 
-async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sampler_node: str, other_nodes: list[str]) -> dict:
-    """Submits one prompt and returns its timings from the server's events."""
+async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sampler_node: str, other_nodes: list[str], mid_sampler=None) -> dict:
+    """Submits one prompt and returns its timings from the server's events. `mid_sampler`,
+    when given, is awaited once, half way through the sampler's steps, and its result returned
+    as `mid_sampler`."""
+    mid_task = None
     client_id = uuid.uuid4().hex
     async with session.ws_connect(f"{base}/ws?clientId={client_id}", max_msg_size=0) as ws:
         submitted = time.perf_counter()
@@ -159,6 +162,8 @@ async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sa
                 sampler_started = now
             elif kind == "progress" and data.get("node") == sampler_node:
                 marks.append((now, int(data["value"])))
+                if mid_sampler is not None and mid_task is None and 2 * int(data["value"]) >= int(data["max"]):
+                    mid_task = asyncio.ensure_future(mid_sampler())
             elif kind == "progress" and data.get("node") in other_marks:
                 other_marks[data["node"]].append((now, int(data["value"])))
             elif kind == "execution_error":
@@ -183,6 +188,7 @@ async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict, sa
             if node in prompt
         ],
         "other_sampler_step_ms_after_first": {node: per_step_ms(m) for node, m in other_marks.items()},
+        "mid_sampler": await mid_task if mid_task is not None else None,
     }
 
 
@@ -266,9 +272,17 @@ async def measure_once(args, spec: dict, side: str, device: nvml.Device, paths_y
             prompt = routed(spec) if side == "runtime" else json.loads(json.dumps(spec["prompt"]))
             seed_node, seed_input = spec["seed"]
             prompts = []
+            async def pool_stats():
+                async with session.get(f"{base}/dinkster_runtime/pool_stats") as resp:
+                    return await resp.json()
+
             for k in range(2):
                 prompt[seed_node]["inputs"][seed_input] = args.seed + k
-                prompts.append(await run_prompt(session, base, prompt, spec["sampler_node"], spec.get("other_sampler_nodes", [])))
+                prompts.append(await run_prompt(
+                    session, base, prompt, spec["sampler_node"], spec.get("other_sampler_nodes", []),
+                    mid_sampler=pool_stats if side == "runtime" else None,
+                ))
+            pool = await pool_stats() if side == "runtime" else None
     finally:
         peak_device = watch.stop() if watch.is_alive() else watch.peak
         host_rss = peak_host_rss(server.pid) if server.poll() is None else 0
@@ -289,6 +303,9 @@ async def measure_once(args, spec: dict, side: str, device: nvml.Device, paths_y
         "peak_host_unevictable_bytes": watch.peak_host_unevictable,
         "first_prompt": prompts[0],
         "second_prompt": prompts[1],
+        # The runtime's device memory pool after both prompts; each prompt has its state half
+        # way through the sampler as `mid_sampler`.
+        "runtime_pool": pool,
         "server_command": shlex.join(cmd),
         "server_log": str(log_path),
         "pytorch_version": stats.get("system", {}).get("pytorch_version"),

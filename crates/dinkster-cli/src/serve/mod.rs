@@ -2407,7 +2407,7 @@ impl DaemonState {
                 let refined_bf16 = if let Some(cached) = self.h3_refined_text_cache.get(&cache_key) {
                     cached.clone()
                 } else {
-                    let r = st.engine.refine_text_embeds_park_aware(&qwen_hidden, text_len)?;
+                    let r = st.engine.refine_text_embeds(&qwen_hidden, text_len)?;
                     if self.h3_refined_text_cache.len() >= 16 {
                         self.h3_refined_text_cache.clear();
                     }

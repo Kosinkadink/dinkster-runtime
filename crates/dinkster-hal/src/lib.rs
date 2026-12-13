@@ -511,6 +511,14 @@ pub trait VramReclaimer: Send + Sync {
     /// of can go too.
     fn reclaim(&self, bytes: usize, idle: bool) -> usize;
 
+    /// Frees everything this holder has on the device when it is not running, and returns
+    /// the bytes freed. Asked only after every holder has given what it can and stay able
+    /// to run, and the request is still short; the holder comes back to the device the next
+    /// time it runs.
+    fn give_way(&self) -> usize {
+        0
+    }
+
     /// Bytes this holder keeps off the device for lack of room and would bring back if it
     /// had it.
     fn waiting_bytes(&self) -> usize {

@@ -160,7 +160,10 @@ impl BlobSink for WindowBlobSink<'_> {
             off + len,
             self.start
         );
-        (off, &mut self.window[off - self.start..off - self.start + len])
+        (
+            off,
+            &mut self.window[off - self.start..off - self.start + len],
+        )
     }
 }
 
@@ -787,7 +790,8 @@ pub struct GpuLoraMerger {
 
 impl GpuLoraMerger {
     pub fn new(backend: &Arc<CudaBackend>, max_scratch_bytes: usize) -> Result<Self> {
-        let scratch = VmmAllocation::alloc(backend, max_scratch_bytes)?;
+        let scratch =
+            VmmAllocation::alloc_for(backend, max_scratch_bytes, dinkster_hal::PoolUse::Workspace)?;
         // Slot 0 (336 MiB) handles both BF16 & INT8 merges; Slot 1 (184 MiB) ping-pongs H2D across all 200 INT8 merges!
         let state = LoraPinnedState {
             slots: [
@@ -3240,13 +3244,15 @@ pub fn pack_linear_row_sharded(
 
 /// The state of `backend`'s device memory pool, with the bytes kernels allocated outside it.
 pub fn pool_stats(backend: &CudaBackend) -> dinkster_hal::PoolStats {
-    dinkster_hal::pool::set_kernel_fallback_probe(dinkster_kernels::cutlass_fallback_workspace_bytes);
+    dinkster_hal::pool::set_kernel_fallback_probe(
+        dinkster_kernels::cutlass_fallback_workspace_bytes,
+    );
     backend.pool().stats()
 }
 
 pub mod linear_exec;
-pub mod streamer;
 mod resident_weights;
+pub mod streamer;
 mod weight_arena;
 pub use weight_arena::weights_in_use;
 

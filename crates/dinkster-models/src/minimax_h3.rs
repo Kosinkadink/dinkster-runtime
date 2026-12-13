@@ -12,7 +12,9 @@
 //!   (`run_windows`: streams each offloaded block over PCIe ONCE per step across all `K` windows instead of `K`x).
 
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, GpuEvent, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{
+    ComputeBackend, CudaBackend, DType, GpuEvent, ManagedWorkspace, PinnedHostBuffer,
+};
 use dinkster_kernels::{
     dk_cast_f32_to_bf16, dk_gated_residual_segmented_bf16, dk_h3_pack_audio_to_f32,
     dk_h3_patchify_video_to_f32, dk_h3_unpack_neg_audio_from_f32,
@@ -24,7 +26,7 @@ use dinkster_nn::{
     adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc},
     estimate_packed_linear_bytes, exec_linear,
     orchestrator::{ExactFootprint, ParkableStage},
-    pack_linear, pack_linear_to_vmm_at, prewarm_linear, prewarm_linear_exec,
+    pack_linear, prewarm_linear, prewarm_linear_exec,
     runtime_ext::{
         AttentionConfig, ContextWindowConfig, ContextWindowScheduler, PreparedMultimodalWindow,
         SegmentKind, SequenceLayout, SequenceSegment, StepCacheConfig, StepCacheStats,
@@ -33,9 +35,7 @@ use dinkster_nn::{
         Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, JointWindow,
         SequentialWarmupConfig, WindowPlanLayer,
     },
-    BlobBuilder, BlobSink, BlockStreamer, GpuLoraMerger, LinearScratch, LinearSpec,
-    ResidentWeights,
-    SliceBlobWriter,
+    BlobBuilder, BlobSink, BlockStreamer, GpuLoraMerger, LinearScratch, LinearSpec, ResidentPtrs,
 };
 use dinkster_safetensors::{LoraArchive, SafetensorsFile};
 use dinkster_samplers::{
@@ -1702,32 +1702,32 @@ impl AdalnBackend {
         let off_act = align(off_ci32 + (m_rows * out_dim * 4).max(48 << 20));
         let ws_bytes = align(off_act + m_rows * (3 * t_dim + out_dim) * 2 + 4096);
 
-        let mut max_adaln_bytes = 0usize;
-        for bi in 0..NUM_LAYERS {
-            let b_est = estimate_packed_linear_bytes(
-                &st,
-                &format!("blocks.{bi}.adaln_proj.linear"),
-                DType::BF16,
-            )?;
-            if b_est > max_adaln_bytes {
-                max_adaln_bytes = b_est;
+        // The projections of the 50 blocks and of the final layer are the blocks of one pass
+        // of a weight arena of their own, which keeps on the device what fits there.
+        let name = |i: usize| {
+            if i < NUM_LAYERS {
+                format!("blocks.{i}.adaln_proj.linear")
+            } else {
+                "final_layer.adaln_proj.linear".to_string()
             }
-        }
-        let adaln_slot_bytes = ((max_adaln_bytes + (8 << 20)) + ((2 << 20) - 1)) & !((2 << 20) - 1);
-
-        let ws = VmmAllocation::alloc(backend, ws_bytes)?;
-        let weight_slots = [
-            VmmAllocation::alloc(backend, adaln_slot_bytes)?,
-            VmmAllocation::alloc(backend, adaln_slot_bytes)?,
-        ];
-        let mut pinned_slots = [
-            PinnedHostBuffer::alloc(adaln_slot_bytes)?,
-            PinnedHostBuffer::alloc(adaln_slot_bytes)?,
-        ];
-        let h2d_done = [GpuEvent::new()?, GpuEvent::new()?];
-        let compute_done = [GpuEvent::new()?, GpuEvent::new()?];
+        };
+        let caps = (0..=NUM_LAYERS)
+            .map(|i| Ok(estimate_packed_linear_bytes(&st, &name(i), DType::BF16)? + (8 << 20)))
+            .collect::<Result<Vec<usize>>>()?;
+        let ws = ManagedWorkspace::with_bytes(backend, ws_bytes)?;
+        let (specs, mut weights) = BlockStreamer::build_streaming_with_caps(
+            backend,
+            &caps,
+            0,
+            |i, sw| pack_linear(&st, &name(i), DType::BF16, None, sw),
+            |i| {
+                let mut b = BlobBuilder::with_capacity(caps[i]);
+                let sp = pack_linear(&st, &name(i), DType::BF16, None, &mut b)?;
+                Ok((sp, b.finish_vec()))
+            },
+        )
+        .context("Failed to load the MiniMax H3 adaln_proj weights")?;
         let stream = backend.compute_stream();
-        let dma = backend.dma_stream();
         ws.copy_from_host_async(off_te, bytemuck::cast_slice(&t_emb_silu_bf16), stream)?;
 
         let scratch = LinearScratch {
@@ -1737,54 +1737,16 @@ impl AdalnBackend {
             act_buf: ws.ptr_offset(off_act),
         };
 
+        let fout_dim = 2 * HIDDEN_SIZE;
         let mut per_row_blocks = vec![vec![0.0f32; NUM_LAYERS * out_dim]; m_rows];
-        let mut specs_50 = Vec::with_capacity(NUM_LAYERS);
-        {
-            let mut sw0 = SliceBlobWriter::new(pinned_slots[0].as_mut_slice());
-            let sp0 = pack_linear(
-                &st,
-                "blocks.0.adaln_proj.linear",
-                DType::BF16,
-                None,
-                &mut sw0,
-            )?;
-            let len0 = sw0.len();
-            weight_slots[0].copy_from_host_async(0, &pinned_slots[0].as_slice()[0..len0], dma)?;
-            h2d_done[0].record(dma)?;
-            specs_50.push(sp0);
-        }
-
-        for bi in 0..NUM_LAYERS {
-            let cur_p = bi % 2;
-            let nxt_p = (bi + 1) % 2;
-            if bi + 1 < NUM_LAYERS {
-                if bi + 1 >= 2 {
-                    h2d_done[nxt_p].synchronize()?;
-                    compute_done[nxt_p].wait_on(dma)?;
-                }
-                let mut sw = SliceBlobWriter::new(pinned_slots[nxt_p].as_mut_slice());
-                let sp_nxt = pack_linear(
-                    &st,
-                    &format!("blocks.{}.adaln_proj.linear", bi + 1),
-                    DType::BF16,
-                    None,
-                    &mut sw,
-                )?;
-                let len_nxt = sw.len();
-                weight_slots[nxt_p].copy_from_host_async(
-                    0,
-                    &pinned_slots[nxt_p].as_slice()[0..len_nxt],
-                    dma,
-                )?;
-                h2d_done[nxt_p].record(dma)?;
-                specs_50.push(sp_nxt);
-            }
-            h2d_done[cur_p].wait_on(stream)?;
+        let mut fraw = Vec::new();
+        weights.run_all(None, |bi, base, be| {
+            let cols = if bi < NUM_LAYERS { out_dim } else { fout_dim };
             unsafe {
                 exec_linear(
-                    backend,
-                    &specs_50[bi],
-                    weight_slots[cur_p].as_ptr(),
+                    be,
+                    &specs[bi],
+                    base,
                     ws.ptr_offset(off_te),
                     m_rows,
                     DType::BF16,
@@ -1801,59 +1763,24 @@ impl AdalnBackend {
                 dinkster_kernels::dk_cast_bf16_to_f32(
                     ws.ptr_offset(off_out_bf16),
                     ws.ptr_offset(off_out_f32) as *mut f32,
-                    (m_rows * out_dim) as i64,
+                    (m_rows * cols) as i64,
                     stream,
                 );
             }
-            compute_done[cur_p].record(stream)?;
-            let raw = ws.download_vec::<f32>(off_out_f32, m_rows * out_dim)?;
-            for r in 0..m_rows {
-                per_row_blocks[r][bi * out_dim..(bi + 1) * out_dim]
-                    .copy_from_slice(&raw[r * out_dim..(r + 1) * out_dim]);
+            let raw = ws.download_vec::<f32>(off_out_f32, m_rows * cols)?;
+            if bi < NUM_LAYERS {
+                for r in 0..m_rows {
+                    per_row_blocks[r][bi * out_dim..(bi + 1) * out_dim]
+                        .copy_from_slice(&raw[r * out_dim..(r + 1) * out_dim]);
+                }
+            } else {
+                fraw = raw;
             }
-        }
-
-        let mut swf = SliceBlobWriter::new(pinned_slots[0].as_mut_slice());
-        let fspec = pack_linear(
-            &st,
-            "final_layer.adaln_proj.linear",
-            DType::BF16,
-            None,
-            &mut swf,
-        )?;
-        let flen = swf.len();
-        weight_slots[0].copy_from_host_async(0, &pinned_slots[0].as_slice()[0..flen], stream)?;
-        let fout_dim = 2 * HIDDEN_SIZE;
-        unsafe {
-            exec_linear(
-                backend,
-                &fspec,
-                weight_slots[0].as_ptr(),
-                ws.ptr_offset(off_te),
-                m_rows,
-                DType::BF16,
-                InputAct::None,
-                std::ptr::null(),
-                0.0,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                ws.ptr_offset(off_out_bf16),
-                &scratch,
-            )?;
-            dinkster_kernels::dk_cast_bf16_to_f32(
-                ws.ptr_offset(off_out_bf16),
-                ws.ptr_offset(off_out_f32) as *mut f32,
-                (m_rows * fout_dim) as i64,
-                stream,
-            );
-        }
-        let fraw = ws.download_vec::<f32>(off_out_f32, m_rows * fout_dim)?;
-        drop(weight_slots);
-        drop(pinned_slots);
-        drop(ws);
+            Ok(())
+        })?;
         backend.sync_all()?;
+        drop(weights);
+        drop(ws);
 
         for (r, &tv) in missing.iter().enumerate() {
             let fvec = fraw[r * fout_dim..(r + 1) * fout_dim].to_vec();
@@ -2000,90 +1927,22 @@ fn run_hoisted_token_refiner(
             + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc2"), DType::BF16)?
             + (2 << 20);
     }
-    let blob_gpu = VmmAllocation::alloc(backend, ref_cap)?;
-    let stream = backend.compute_stream();
-
-    let (cond_proj, ref_blocks, final_norm_off) = if let Some((la, mg)) = lora {
-        let mut pos = 0usize;
-        let cond_proj = pack_linear_to_vmm_at(
-            st,
-            "condition_proj",
-            DType::BF16,
-            (la, mg),
-            &blob_gpu,
-            0,
-            &mut pos,
-        )?;
-        let mut ref_blocks = Vec::with_capacity(REFINER_LAYERS);
-        for i in 0..REFINER_LAYERS {
-            let pfx = format!("token_refiner.blocks.{i}");
-            let mut nb = BlobBuilder::with_capacity(64 << 10);
-            let n1_rel = nb.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm1.weight"))?);
-            let n2_rel = nb.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm2.weight"))?);
-            let qn_rel =
-                nb.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.q_norm.weight"))?);
-            let kn_rel =
-                nb.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.k_norm.weight"))?);
-            let nvec = nb.finish_vec();
-            let nbase = (pos + 255) & !255;
-            pos = nbase + nvec.len();
-            mg.upload_small_to_vmm(&blob_gpu, nbase, &nvec)?;
-
-            let qkv = pack_linear_to_vmm_at(
-                st,
-                &format!("{pfx}.attn.qkv_proj"),
-                DType::BF16,
-                (la, mg),
-                &blob_gpu,
-                0,
-                &mut pos,
-            )?;
-            let out_p = pack_linear_to_vmm_at(
-                st,
-                &format!("{pfx}.attn.out_proj"),
-                DType::BF16,
-                (la, mg),
-                &blob_gpu,
-                0,
-                &mut pos,
-            )?;
-            let fc1 = pack_linear_to_vmm_at(
-                st,
-                &format!("{pfx}.mlp.fc1"),
-                DType::BF16,
-                (la, mg),
-                &blob_gpu,
-                0,
-                &mut pos,
-            )?;
-            let fc2 = pack_linear_to_vmm_at(
-                st,
-                &format!("{pfx}.mlp.fc2"),
-                DType::BF16,
-                (la, mg),
-                &blob_gpu,
-                0,
-                &mut pos,
-            )?;
-            ref_blocks.push((
-                nbase + n1_rel,
-                nbase + n2_rel,
-                nbase + qn_rel,
-                nbase + kn_rel,
-                qkv,
-                out_p,
-                fc1,
-                fc2,
-            ));
-        }
-        let fn_bytes = st.read_bf16_bytes("token_refiner.final_norm.weight")?;
-        let final_norm_off = (pos + 255) & !255;
-        mg.upload_small_to_vmm(&blob_gpu, final_norm_off, &fn_bytes)?;
-        (cond_proj, ref_blocks, final_norm_off)
-    } else {
-        let mut pinned = PinnedHostBuffer::alloc(ref_cap)?;
-        let mut sw = SliceBlobWriter::new(pinned.as_mut_slice());
-        let cond_proj = pack_linear(st, "condition_proj", DType::BF16, None, &mut sw)?;
+    type RefinerBlock = (
+        usize,
+        usize,
+        usize,
+        usize,
+        LinearSpec,
+        LinearSpec,
+        LinearSpec,
+        LinearSpec,
+    );
+    fn pack_refiner(
+        st: &SafetensorsFile,
+        lora: Option<(&LoraArchive, &GpuLoraMerger)>,
+        sw: &mut impl BlobSink,
+    ) -> Result<(LinearSpec, Vec<RefinerBlock>, usize)> {
+        let cond_proj = pack_linear(st, "condition_proj", DType::BF16, lora, sw)?;
         let mut ref_blocks = Vec::with_capacity(REFINER_LAYERS);
         for i in 0..REFINER_LAYERS {
             let pfx = format!("token_refiner.blocks.{i}");
@@ -2091,31 +1950,36 @@ fn run_hoisted_token_refiner(
             let n2 = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm2.weight"))?);
             let qn = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.q_norm.weight"))?);
             let kn = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.k_norm.weight"))?);
-            let qkv = pack_linear(
-                st,
-                &format!("{pfx}.attn.qkv_proj"),
-                DType::BF16,
-                None,
-                &mut sw,
-            )?;
-            let out_p = pack_linear(
-                st,
-                &format!("{pfx}.attn.out_proj"),
-                DType::BF16,
-                None,
-                &mut sw,
-            )?;
-            let fc1 = pack_linear(st, &format!("{pfx}.mlp.fc1"), DType::BF16, None, &mut sw)?;
-            let fc2 = pack_linear(st, &format!("{pfx}.mlp.fc2"), DType::BF16, None, &mut sw)?;
+            let qkv = pack_linear(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16, lora, sw)?;
+            let out_p = pack_linear(st, &format!("{pfx}.attn.out_proj"), DType::BF16, lora, sw)?;
+            let fc1 = pack_linear(st, &format!("{pfx}.mlp.fc1"), DType::BF16, lora, sw)?;
+            let fc2 = pack_linear(st, &format!("{pfx}.mlp.fc2"), DType::BF16, lora, sw)?;
             ref_blocks.push((n1, n2, qn, kn, qkv, out_p, fc1, fc2));
         }
         let final_norm_off =
             sw.push_aligned(&st.read_bf16_bytes("token_refiner.final_norm.weight")?);
-        let len = sw.len();
-        blob_gpu.copy_from_host_async(0, &pinned.as_slice()[..len], stream)?;
-        backend.sync_compute()?;
-        (cond_proj, ref_blocks, final_norm_off)
-    };
+        Ok((cond_proj, ref_blocks, final_norm_off))
+    }
+    // The refiner's weights are one block of a weight arena of their own. A LoRA merge runs
+    // on the device, so the thread that packs is bound to it.
+    let (mut packed, mut weights) = BlockStreamer::build_streaming_with_caps(
+        backend,
+        &[ref_cap],
+        0,
+        |_, sw| {
+            backend.bind_thread();
+            pack_refiner(st, lora, sw)
+        },
+        |_| {
+            backend.bind_thread();
+            let mut b = BlobBuilder::with_capacity(ref_cap);
+            let sp = pack_refiner(st, lora, &mut b)?;
+            Ok((sp, b.finish_vec()))
+        },
+    )
+    .context("Failed to load the MiniMax H3 token refiner")?;
+    let (cond_proj, ref_blocks, final_norm_off) = packed.pop().unwrap();
+    let stream = backend.compute_stream();
 
     let align = |x: usize| (x + 255) & !255;
     let off_in_f32 = 0usize;
@@ -2129,7 +1993,7 @@ fn run_hoisted_token_refiner(
     let off_act = align(off_ci32 + (text_len * FFN_FC1_OUT * 4).max(32 << 20));
     let total_ws = align(off_act + text_len * (FFN_HIDDEN + HIDDEN_SIZE) * 2 + 4096);
 
-    let ws = VmmAllocation::alloc(backend, total_ws)?;
+    let ws = ManagedWorkspace::with_bytes(backend, total_ws)?;
     ws.upload_slice(off_in_f32, qwen_hidden, stream)?;
 
     let scratch = LinearScratch {
@@ -2139,172 +2003,176 @@ fn run_hoisted_token_refiner(
         act_buf: ws.ptr_offset(off_act),
     };
 
-    unsafe {
-        dk_cast_f32_to_bf16(
-            ws.ptr_offset(off_in_f32) as *const f32,
-            ws.ptr_offset(off_in_bf16),
-            (text_len * TEXT_DIM) as i64,
-            stream,
-        );
-        exec_linear(
-            backend,
-            &cond_proj,
-            blob_gpu.as_ptr(),
-            ws.ptr_offset(off_in_bf16),
-            text_len,
-            DType::BF16,
-            InputAct::None,
-            std::ptr::null(),
-            0.0,
-            EpilogueMode::None,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-            ws.ptr_offset(off_h),
-            &scratch,
-        )?;
-
-        let base_u8 = blob_gpu.as_ptr() as *const u8;
-        for (n1, n2, qn, kn, qkv, out_p, fc1, fc2) in &ref_blocks {
-            exec_linear(
-                backend,
-                qkv,
-                blob_gpu.as_ptr(),
-                ws.ptr_offset(off_h),
-                text_len,
-                DType::BF16,
-                InputAct::RmsNorm,
-                base_u8.add(*n1) as *const c_void,
-                NORM_EPS,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                ws.ptr_offset(off_qkv),
-                &scratch,
-            )?;
-
-            let q_ptr = ws.ptr_offset(off_qkv);
-            let k_ptr = (q_ptr as *mut u8).add(ATTN_INNER * 2) as *mut c_void;
-            let v_ptr = (q_ptr as *const u8).add(2 * ATTN_INNER * 2) as *const c_void;
-
-            dk_qk_rms_rope_split_half_bf16(
-                q_ptr,
-                QKV_DIM as i64,
-                k_ptr,
-                QKV_DIM as i64,
-                base_u8.add(*qn) as *const c_void,
-                base_u8.add(*kn) as *const c_void,
-                std::ptr::null(),
-                std::ptr::null(),
-                text_len as i64,
-                NUM_HEADS as i32,
-                NUM_HEADS as i32,
-                HEAD_DIM as i32,
-                0,
-                NORM_EPS,
-                0,
+    weights.run_all(None, |_, blob_ptr, _| {
+        unsafe {
+            dk_cast_f32_to_bf16(
+                ws.ptr_offset(off_in_f32) as *const f32,
+                ws.ptr_offset(off_in_bf16),
+                (text_len * TEXT_DIM) as i64,
                 stream,
             );
-
-            {
-                let _exact_attn = dinkster_kernels::AttentionStepGuard::new(
-                    dinkster_kernels::AttentionPrecisionPolicy::AutoExact,
-                    0,
-                    1,
-                );
-                flash_attn_bf16_checked(
-                    q_ptr,
-                    text_len * QKV_DIM,
-                    QKV_DIM,
-                    k_ptr,
-                    text_len * QKV_DIM,
-                    QKV_DIM,
-                    v_ptr,
-                    text_len * QKV_DIM,
-                    QKV_DIM,
-                    ws.ptr_offset(off_attn),
-                    1,
-                    text_len,
-                    text_len,
-                    NUM_HEADS,
-                    NUM_HEADS,
-                    HEAD_DIM,
-                    false,
-                    stream,
-                )?;
-            }
-
             exec_linear(
                 backend,
-                out_p,
-                blob_gpu.as_ptr(),
-                ws.ptr_offset(off_attn),
+                &cond_proj,
+                blob_ptr,
+                ws.ptr_offset(off_in_bf16),
                 text_len,
                 DType::BF16,
                 InputAct::None,
                 std::ptr::null(),
                 0.0,
-                EpilogueMode::AddResidual,
-                ws.ptr_offset(off_h),
-                std::ptr::null(),
-                std::ptr::null(),
-                ws.ptr_offset(off_h),
-                &scratch,
-            )?;
-
-            exec_linear(
-                backend,
-                fc1,
-                blob_gpu.as_ptr(),
-                ws.ptr_offset(off_h),
-                text_len,
-                DType::BF16,
-                InputAct::RmsNorm,
-                base_u8.add(*n2) as *const c_void,
-                NORM_EPS,
                 EpilogueMode::None,
                 std::ptr::null_mut(),
                 std::ptr::null(),
                 std::ptr::null(),
-                ws.ptr_offset(off_qkv),
+                ws.ptr_offset(off_h),
                 &scratch,
             )?;
 
-            exec_linear(
-                backend,
-                fc2,
-                blob_gpu.as_ptr(),
-                ws.ptr_offset(off_qkv),
-                text_len,
-                DType::BF16,
-                InputAct::SwiGlu,
-                std::ptr::null(),
-                0.0,
-                EpilogueMode::AddResidual,
+            let base_u8 = blob_ptr as *const u8;
+            for (n1, n2, qn, kn, qkv, out_p, fc1, fc2) in &ref_blocks {
+                exec_linear(
+                    backend,
+                    qkv,
+                    blob_ptr,
+                    ws.ptr_offset(off_h),
+                    text_len,
+                    DType::BF16,
+                    InputAct::RmsNorm,
+                    base_u8.add(*n1) as *const c_void,
+                    NORM_EPS,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    ws.ptr_offset(off_qkv),
+                    &scratch,
+                )?;
+
+                let q_ptr = ws.ptr_offset(off_qkv);
+                let k_ptr = (q_ptr as *mut u8).add(ATTN_INNER * 2) as *mut c_void;
+                let v_ptr = (q_ptr as *const u8).add(2 * ATTN_INNER * 2) as *const c_void;
+
+                dk_qk_rms_rope_split_half_bf16(
+                    q_ptr,
+                    QKV_DIM as i64,
+                    k_ptr,
+                    QKV_DIM as i64,
+                    base_u8.add(*qn) as *const c_void,
+                    base_u8.add(*kn) as *const c_void,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    text_len as i64,
+                    NUM_HEADS as i32,
+                    NUM_HEADS as i32,
+                    HEAD_DIM as i32,
+                    0,
+                    NORM_EPS,
+                    0,
+                    stream,
+                );
+
+                {
+                    let _exact_attn = dinkster_kernels::AttentionStepGuard::new(
+                        dinkster_kernels::AttentionPrecisionPolicy::AutoExact,
+                        0,
+                        1,
+                    );
+                    flash_attn_bf16_checked(
+                        q_ptr,
+                        text_len * QKV_DIM,
+                        QKV_DIM,
+                        k_ptr,
+                        text_len * QKV_DIM,
+                        QKV_DIM,
+                        v_ptr,
+                        text_len * QKV_DIM,
+                        QKV_DIM,
+                        ws.ptr_offset(off_attn),
+                        1,
+                        text_len,
+                        text_len,
+                        NUM_HEADS,
+                        NUM_HEADS,
+                        HEAD_DIM,
+                        false,
+                        stream,
+                    )?;
+                }
+
+                exec_linear(
+                    backend,
+                    out_p,
+                    blob_ptr,
+                    ws.ptr_offset(off_attn),
+                    text_len,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    0.0,
+                    EpilogueMode::AddResidual,
+                    ws.ptr_offset(off_h),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    ws.ptr_offset(off_h),
+                    &scratch,
+                )?;
+
+                exec_linear(
+                    backend,
+                    fc1,
+                    blob_ptr,
+                    ws.ptr_offset(off_h),
+                    text_len,
+                    DType::BF16,
+                    InputAct::RmsNorm,
+                    base_u8.add(*n2) as *const c_void,
+                    NORM_EPS,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    ws.ptr_offset(off_qkv),
+                    &scratch,
+                )?;
+
+                exec_linear(
+                    backend,
+                    fc2,
+                    blob_ptr,
+                    ws.ptr_offset(off_qkv),
+                    text_len,
+                    DType::BF16,
+                    InputAct::SwiGlu,
+                    std::ptr::null(),
+                    0.0,
+                    EpilogueMode::AddResidual,
+                    ws.ptr_offset(off_h),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    ws.ptr_offset(off_h),
+                    &scratch,
+                )?;
+            }
+
+            dk_rms_norm_bf16(
                 ws.ptr_offset(off_h),
-                std::ptr::null(),
-                std::ptr::null(),
+                base_u8.add(final_norm_off) as *const c_void,
                 ws.ptr_offset(off_h),
-                &scratch,
-            )?;
+                text_len as i64,
+                HIDDEN_SIZE as i64,
+                NORM_EPS,
+                0,
+                stream,
+            );
         }
-
-        dk_rms_norm_bf16(
-            ws.ptr_offset(off_h),
-            base_u8.add(final_norm_off) as *const c_void,
-            ws.ptr_offset(off_h),
-            text_len as i64,
-            HIDDEN_SIZE as i64,
-            NORM_EPS,
-            0,
-            stream,
-        );
-    }
+        Ok(())
+    })?;
 
     let out_bf16 = ws.download_vec::<u8>(off_h, text_len * HIDDEN_SIZE * 2)?;
+    backend.sync_all()?;
+    drop(weights);
     drop(ws);
-    drop(blob_gpu);
     backend.sync_all()?;
     Ok(out_bf16)
 }
@@ -2335,6 +2203,8 @@ pub(crate) struct WorkspaceLayout {
 }
 
 impl WorkspaceLayout {
+    /// The layout for a shape: the one that runs the MLP over all rows at once, or the one
+    /// that runs it in tiles of rows where the device is small for the first.
     pub(crate) fn plan(
         backend: &CudaBackend,
         cap_s_len: usize,
@@ -2344,22 +2214,41 @@ impl WorkspaceLayout {
         max_out_proj_dim: usize,
         attn_cfg: &AttentionConfig,
     ) -> Self {
+        let with_tile = |mlp_tile_m: usize| {
+            Self::plan_with_tile(
+                cap_s_len,
+                max_embed_rows,
+                max_t_slots,
+                max_hook_rank,
+                max_out_proj_dim,
+                attn_cfg,
+                mlp_tile_m,
+            )
+        };
+        let whole = with_tile(cap_s_len);
+        let tile_m = 3072.max(MLP_TILE_M);
+        if tile_m >= cap_s_len {
+            return whole;
+        }
+        let tiled = with_tile(tile_m);
+        if ManagedWorkspace::pick(backend, &[whole.total_ws, tiled.total_ws]) == 0 {
+            whole
+        } else {
+            tiled
+        }
+    }
+
+    fn plan_with_tile(
+        cap_s_len: usize,
+        max_embed_rows: usize,
+        max_t_slots: usize,
+        max_hook_rank: usize,
+        max_out_proj_dim: usize,
+        attn_cfg: &AttentionConfig,
+        mlp_tile_m: usize,
+    ) -> Self {
         let align = |x: usize| (x + 255) & !255;
         let hook_rank = max_hook_rank.max(64);
-        // What this backend holds plus what it could still take: the budget alone says nothing
-        // when another user of the device holds most of the card.
-        let held = backend.allocated_vram_bytes();
-        let reachable = held
-            + backend
-                .vram_budget_bytes()
-                .saturating_sub(held)
-                .min(backend.free_hardware_vram_bytes());
-        let budget_gib = reachable as f64 / (1024.0 * 1024.0 * 1024.0);
-        let mlp_tile_m = if budget_gib >= 11.0 {
-            cap_s_len
-        } else {
-            3072.max(MLP_TILE_M)
-        };
         let max_k = FFN_HIDDEN;
         let _ = attn_cfg;
         let cutlass_or_cublas_bytes = if has_cutlass_int8() {
@@ -2424,7 +2313,7 @@ impl WorkspaceLayout {
 
 enum WindowStateStorage {
     Vmm {
-        buf: VmmAllocation,
+        buf: ManagedWorkspace,
         slot_stride_bytes: usize,
     },
     HostPinned {
@@ -2567,7 +2456,8 @@ pub struct MiniMaxH3Model {
     lora_strength: f32,
     inv_freq: Vec<f32>,
     adaln: AdalnBackend,
-    head_gpu: ResidentWeights,
+    /// The first and last layers' weights, one block of a weight arena of their own.
+    head: BlockStreamer,
     parked: bool,
     v_patch_spec: LinearSpec,
     a_patch_spec: Option<LinearSpec>,
@@ -2582,7 +2472,7 @@ pub struct MiniMaxH3Model {
     hook_targets: Vec<LayerTargetDesc>,
     hook_rt: Option<AdapterHookRuntime>,
     active_sample_max_sigma: Option<f32>,
-    ws: VmmAllocation,
+    ws: ManagedWorkspace,
     wsl: WorkspaceLayout,
     win_storage: Option<WindowStateStorage>,
     prewarmed_s_lens: Vec<usize>,
@@ -2652,7 +2542,8 @@ impl MiniMaxH3Model {
         init_max_t_slots: usize,
         attn_cfg: &AttentionConfig,
         prehoist_t_vals: Option<&[f32]>,
-        extra_vmm_headroom_bytes: usize,
+        // Unused: the model keeps no headroom, and a workspace asks the pool when it grows.
+        _extra_vmm_headroom_bytes: usize,
         t_load0: Instant,
     ) -> Result<Self> {
         let mut adaln = AdalnBackend::from_safetensors(st)?;
@@ -2697,8 +2588,17 @@ impl MiniMaxH3Model {
         let pdd_steps = (v_out_spec.out_features / VIDEO_PATCH_DIM).max(1);
         let pdd_sigmas = parse_h3_pdd_sigmas(st);
         let head_blob = head_builder.finish_vec();
-        let head_gpu = ResidentWeights::alloc(backend, head_blob.len())?;
-        head_gpu.copy_from_host_async(0, &head_blob, backend.compute_stream())?;
+        let (_, head) = BlockStreamer::build_streaming_with_caps(
+            backend,
+            &[head_blob.len() + 4096],
+            0,
+            |_, sw| {
+                sw.push_aligned(&head_blob);
+                Ok(())
+            },
+            |_| Ok(((), head_blob.clone())),
+        )
+        .context("Failed to load the MiniMax H3 first and last layers")?;
 
         let inv_freq = st.read_f32_vec("rope.inv_freq")?;
         let wsl = WorkspaceLayout::plan(
@@ -2710,7 +2610,9 @@ impl MiniMaxH3Model {
             v_out_spec.out_features,
             attn_cfg,
         );
-        let ws = VmmAllocation::alloc(backend, wsl.total_ws)?;
+        // The workspace takes its memory at the first forward pass, sized for the shape in
+        // hand; the capacities given at load are only a first layout.
+        let ws = ManagedWorkspace::new(backend);
 
         let mut block_caps = Vec::with_capacity(NUM_LAYERS);
         for bi in 0..NUM_LAYERS {
@@ -2726,8 +2628,6 @@ impl MiniMaxH3Model {
                     + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.fc2"), DType::BF16)?;
             block_caps.push(((est + (4 << 20)) + ((2 << 20) - 1)) & !((2 << 20) - 1));
         }
-        let dit_block_cap = block_caps.iter().copied().max().unwrap_or(64 << 20);
-        let headroom = (32 << 20) + extra_vmm_headroom_bytes;
 
         fn pack_dit_sink(
             st: &SafetensorsFile,
@@ -2772,131 +2672,37 @@ impl MiniMaxH3Model {
             })
         }
 
-        let (specs, streamer) = if let Some(la) = lora_archive {
-            let mg = GpuLoraMerger::new(backend, 1024 << 20)?;
-            let gran = backend.vmm_granularity();
-            let align_vmm = |b: usize| ((b.max(256) + gran - 1) / gran) * gran;
-            let blk_aligned = align_vmm(dit_block_cap);
-            let avail_with_merger = backend
-                .vram_budget_bytes()
-                .saturating_sub(backend.allocated_vram_bytes())
-                .min(backend.free_hardware_vram_bytes())
-                .saturating_sub(headroom);
-            let num_gpu_direct = (avail_with_merger / blk_aligned).min(NUM_LAYERS);
-
-            let (arenas, locs) =
-                BlockStreamer::alloc_chunked_uniform_arena(backend, num_gpu_direct, blk_aligned)?;
-
-            let mut specs = Vec::with_capacity(NUM_LAYERS);
-            let mut norms_stage = BlobBuilder::with_capacity(64 << 10);
-            for i in 0..num_gpu_direct {
-                let (chunk_idx, blk_base) = locs[i];
-                let arena_ref = &arenas[chunk_idx];
-                let pfx = format!("blocks.{i}");
-
-                norms_stage = BlobBuilder::from_vec(norms_stage.finish_vec());
-                let norm1_off =
-                    norms_stage.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm1.weight"))?);
-                let norm2_off =
-                    norms_stage.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm2.weight"))?);
-                let q_norm_off = norms_stage
-                    .push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.q_norm.weight"))?);
-                let k_norm_off = norms_stage
-                    .push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.k_norm.weight"))?);
-                let norms_vec = norms_stage.finish_vec();
-                mg.upload_small_to_vmm(arena_ref, blk_base, &norms_vec)?;
-                let mut pos = norms_vec.len();
-                norms_stage = BlobBuilder::from_vec(norms_vec);
-
-                let qkv_proj = pack_linear_to_vmm_at(
-                    st,
-                    &format!("{pfx}.attn.qkv_proj"),
-                    DType::BF16,
-                    (la, &mg),
-                    arena_ref,
-                    blk_base,
-                    &mut pos,
-                )?;
-                let out_proj = pack_linear_to_vmm_at(
-                    st,
-                    &format!("{pfx}.attn.out_proj"),
-                    DType::BF16,
-                    (la, &mg),
-                    arena_ref,
-                    blk_base,
-                    &mut pos,
-                )?;
-                let fc1 = pack_linear_to_vmm_at(
-                    st,
-                    &format!("{pfx}.mlp.fc1"),
-                    DType::BF16,
-                    (la, &mg),
-                    arena_ref,
-                    blk_base,
-                    &mut pos,
-                )?;
-                let fc2 = pack_linear_to_vmm_at(
-                    st,
-                    &format!("{pfx}.mlp.fc2"),
-                    DType::BF16,
-                    (la, &mg),
-                    arena_ref,
-                    blk_base,
-                    &mut pos,
-                )?;
-
-                specs.push(DitBlockSpec {
-                    norm1_off,
-                    norm2_off,
-                    q_norm_off,
-                    k_norm_off,
-                    qkv_proj,
-                    out_proj,
-                    fc1,
-                    fc2,
-                });
-            }
-            mg.sync()?;
-
-            let mut tail_blobs = Vec::with_capacity(NUM_LAYERS - num_gpu_direct);
-            if num_gpu_direct < NUM_LAYERS {
-                let tail_builders: Vec<BlobBuilder> = (num_gpu_direct..NUM_LAYERS)
-                    .into_par_iter()
-                    .map(|_| BlobBuilder::from_vec(vec![0u8; dit_block_cap]))
-                    .collect();
-                for (idx, mut b) in tail_builders.into_iter().enumerate() {
-                    let bi = num_gpu_direct + idx;
-                    let sp = pack_dit_sink(st, bi, Some((la, &mg)), &mut b)?;
-                    specs.push(sp);
-                    tail_blobs.push(b.finish_vec());
-                }
-                mg.sync()?;
-            }
-            drop(mg);
-
-            let streamer = BlockStreamer::from_var_arena_and_tail(
-                backend,
-                arenas,
-                locs,
-                tail_blobs,
-                dit_block_cap,
-                headroom,
-            )?;
-            (specs, streamer)
-        } else {
-            BlockStreamer::build_streaming_with_caps(
-                backend,
-                &block_caps,
-                headroom,
-                |i, sw| pack_dit_sink(st, i, None, sw),
-                |i| {
-                    let mut b = BlobBuilder::with_capacity(block_caps[i]);
-                    let sp = pack_dit_sink(st, i, None, &mut b)?;
-                    Ok((sp, b.finish_vec()))
-                },
-            )
-            .context("Failed to stream-build MiniMax H3 DiT blocks")?
+        // A LoRA is merged on the device as each block is packed, so the thread that packs
+        // is bound to it.
+        let merger = match lora_archive {
+            Some(_) => Some(GpuLoraMerger::new(backend, 1024 << 20)?),
+            None => None,
         };
+        let lora_opt = lora_archive.zip(merger.as_ref());
+        let (specs, streamer) = BlockStreamer::build_streaming_with_caps(
+            backend,
+            &block_caps,
+            0,
+            |i, sw| {
+                if lora_opt.is_some() {
+                    backend.bind_thread();
+                }
+                pack_dit_sink(st, i, lora_opt, sw)
+            },
+            |i| {
+                if lora_opt.is_some() {
+                    backend.bind_thread();
+                }
+                let mut b = BlobBuilder::with_capacity(block_caps[i]);
+                let sp = pack_dit_sink(st, i, lora_opt, &mut b)?;
+                Ok((sp, b.finish_vec()))
+            },
+        )
+        .context("Failed to stream-build MiniMax H3 DiT blocks")?;
+        if let Some(mg) = &merger {
+            mg.sync()?;
+        }
+        drop(merger);
 
         let mut hook_targets = Vec::with_capacity(NUM_LAYERS * 4);
         for bi in 0..NUM_LAYERS {
@@ -2943,7 +2749,7 @@ impl MiniMaxH3Model {
             lora_strength,
             inv_freq,
             adaln,
-            head_gpu,
+            head,
             parked: false,
             v_patch_spec,
             a_patch_spec,
@@ -2973,6 +2779,18 @@ impl MiniMaxH3Model {
 
     pub fn num_resident_blocks(&self) -> usize {
         self.streamer.num_resident()
+    }
+
+    /// The address of the first and last layers' weights, kept on the device until the
+    /// returned value is dropped.
+    fn head_weights(&self) -> Result<ResidentPtrs> {
+        if self.head.in_weight_arena() {
+            self.head.hold_resident()
+        } else {
+            self.head
+                .all_resident_ptrs()
+                .context("the MiniMax H3 first and last layers are not on the device")
+        }
     }
 
     pub fn is_image_model(&self) -> bool {
@@ -3062,7 +2880,7 @@ impl MiniMaxH3Model {
             .as_ref()
             .map(|h| h.exact_footprint(0).fixed_resident_bytes)
             .unwrap_or(0);
-        self.head_gpu.mapped_bytes()
+        self.head.mapped_vmm_bytes()
             + self.streamer.mapped_vmm_bytes()
             + self.ws.mapped_bytes()
             + win_bytes
@@ -3077,7 +2895,7 @@ impl MiniMaxH3Model {
             .unwrap_or(0);
         ExactFootprint::new(
             "minimax_h3_engine",
-            self.head_gpu.len_bytes() + hook_bytes,
+            self.head.block_caps_bytes().iter().sum::<usize>() + hook_bytes,
             scratch_override_bytes.unwrap_or(self.wsl.total_ws),
             self.streamer.block_caps_bytes().to_vec(),
         )
@@ -3147,33 +2965,7 @@ impl MiniMaxH3Model {
         )
     }
 
-    /// Park-aware `refine_text_embeds`: automatically parks/resumes via `ParkableStage` if free VMM
-    /// headroom is below the transient 2-layer `TokenRefiner` footprint (`~1.7 GiB`), preventing OOM
-    /// under tight consumer 16-24 GiB VRAM budgets!
-    pub fn refine_text_embeds_park_aware(
-        &mut self,
-        qwen_hidden: &[f32],
-        text_len: usize,
-    ) -> Result<Vec<u8>> {
-        let avail = self
-            .backend
-            .vram_budget_bytes()
-            .saturating_sub(self.backend.allocated_vram_bytes())
-            .min(self.backend.free_hardware_vram_bytes());
-        let temp_park = !self.parked && avail < (2048 << 20);
-        if temp_park {
-            self.park_to_host()?;
-        }
-        let res = self.refine_text_embeds(qwen_hidden, text_len);
-        if temp_park {
-            let ws_headroom = self.wsl.total_ws.max(256 << 20);
-            self.resume_on_gpu(ws_headroom)?;
-        }
-        res
-    }
-
     /// Batch-prehoists all trajectory `t_vals` (`[0, 1]` sigmas + `0.0` held-frame mask) in a single pass.
-    /// Automatically parks/resumes via `ParkableStage` if an unpruned checkpoint needs transient VMM under a tight budget!
     /// Prehoists the AdaLN rows a sampler will ask for when it steps through `sigmas`: the
     /// video timestep `1 - sigma`, the audio timestep at the audio shift, and both clamped to
     /// the default conditioning timesteps, the same set the native sampler prehoists.
@@ -3206,20 +2998,7 @@ impl MiniMaxH3Model {
         if !need_repack {
             return Ok(());
         }
-        let avail = self
-            .backend
-            .vram_budget_bytes()
-            .saturating_sub(self.backend.allocated_vram_bytes())
-            .min(self.backend.free_hardware_vram_bytes());
-        let temp_park = !self.parked && avail < (1280 << 20);
-        if temp_park {
-            self.park_to_host()?;
-        }
-        let res = self.adaln.prehoist(&self.backend, t_vals);
-        if temp_park {
-            self.resume_on_gpu(0)?;
-        }
-        res
+        self.adaln.prehoist(&self.backend, t_vals)
     }
 
     fn ensure_workspace_capacity(
@@ -3240,32 +3019,12 @@ impl MiniMaxH3Model {
             && t_slots <= self.wsl.max_t_slots
             && req_hook_rank <= self.wsl.max_hook_rank;
         let new_hr = req_hook_rank.max(self.wsl.max_hook_rank).max(256);
-        // While weights stream the workspace follows the shape in hand.
+        // While weights stream the workspace follows the shape in hand; otherwise it only
+        // grows.
         let streaming = self.streamer.streams_weights();
-        if fits {
-            if !streaming {
-                return Ok(());
-            }
-            let exact = WorkspaceLayout::plan(
-                &self.backend,
-                s_len.max(1024),
-                embed_rows.max(1024),
-                t_slots.max(4),
-                new_hr,
-                self.v_out_spec.out_features,
-                attn_cfg,
-            );
-            if !self
-                .streamer
-                .workspace_is_oversized(exact.total_ws, self.wsl.total_ws)
-            {
-                return Ok(());
-            }
+        if fits && !streaming {
+            return Ok(());
         }
-        self.backend.sync_all()?;
-        self.streamer.invalidate_graphs();
-        self.prewarmed_s_lens.clear();
-        self.cached_rope_uploaded_key = None;
         let (new_s, new_e, new_t) = if streaming {
             (s_len.max(1024), embed_rows.max(1024), t_slots.max(4))
         } else {
@@ -3284,8 +3043,16 @@ impl MiniMaxH3Model {
             self.v_out_spec.out_features,
             attn_cfg,
         );
-        self.streamer
-            .remap_workspace(&mut self.ws, new_wsl.total_ws)?;
+        // A workspace that fits the shape is replaced only when `fit` gives memory back to
+        // weights that wait for it; its layout stands otherwise.
+        let moved = self.ws.fit(new_wsl.total_ws)?;
+        if fits && !moved {
+            return Ok(());
+        }
+        self.backend.sync_all()?;
+        self.streamer.invalidate_graphs();
+        self.prewarmed_s_lens.clear();
+        self.cached_rope_uploaded_key = None;
         self.wsl = new_wsl;
         Ok(())
     }
@@ -3438,8 +3205,7 @@ impl MiniMaxH3Model {
         aud_t: usize,
         dst_h_ptr: *mut c_void,
     ) -> Result<()> {
-        // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let head = self.head_gpu.pin()?;
+        let head = self.head_weights()?;
         let stream = self.backend.compute_stream();
         let scratch = LinearScratch {
             q_act_i8: self.ws.ptr_offset(self.wsl.off_qi8) as *mut i8,
@@ -3476,7 +3242,7 @@ impl MiniMaxH3Model {
                 exec_linear(
                     &self.backend,
                     ap,
-                    head.as_ptr(),
+                    head[0],
                     self.ws.ptr_offset(off_patch_in),
                     geo.total_audio_embed_rows,
                     DType::F32,
@@ -3519,7 +3285,7 @@ impl MiniMaxH3Model {
             exec_linear(
                 &self.backend,
                 &self.v_patch_spec,
-                head.as_ptr(),
+                head[0],
                 self.ws.ptr_offset(off_patch_in),
                 geo.total_video_embed_rows,
                 DType::F32,
@@ -3555,7 +3321,7 @@ impl MiniMaxH3Model {
     pub(crate) unsafe fn exec_one_block_on_state(
         specs: &[DitBlockSpec],
         wsl: &WorkspaceLayout,
-        ws: &VmmAllocation,
+        ws: &dinkster_hal::VmmAllocation,
         hook_rt: Option<&AdapterHookRuntime>,
         bi: usize,
         blob_ptr: *const c_void,
@@ -3890,8 +3656,7 @@ impl MiniMaxH3Model {
         aud_t: usize,
         sigma: f32,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let head = self.head_gpu.pin()?;
+        let head = self.head_weights()?;
         let stream = self.backend.compute_stream();
         let scratch = LinearScratch {
             q_act_i8: self.ws.ptr_offset(self.wsl.off_qi8) as *mut i8,
@@ -3905,7 +3670,7 @@ impl MiniMaxH3Model {
             .upload_slice(self.wsl.off_final_seg, final_seg_ids, stream)?;
 
         let (v_pred_rows, a_pred_rows) = unsafe {
-            let head_base_u8 = head.as_ptr() as *const u8;
+            let head_base_u8 = head[0] as *const u8;
             let f_shift = self.ws.ptr_offset(self.wsl.off_final_mods) as *const f32;
             let f_scale = f_shift.add(num_t_slots * HIDDEN_SIZE);
             let v_seg_ptr = self.ws.ptr_offset(self.wsl.off_final_seg) as *const i32;
@@ -3929,7 +3694,7 @@ impl MiniMaxH3Model {
             exec_linear(
                 &self.backend,
                 &self.v_out_spec,
-                head.as_ptr(),
+                head[0],
                 self.ws.ptr_offset(self.wsl.off_io_f32),
                 geo.target_video_rows,
                 DType::F32,
@@ -3982,7 +3747,7 @@ impl MiniMaxH3Model {
                     exec_linear(
                         &self.backend,
                         ao,
-                        head.as_ptr(),
+                        head[0],
                         self.ws.ptr_offset(self.wsl.off_io_f32),
                         geo.target_audio_rows,
                         DType::F32,
@@ -4039,8 +3804,7 @@ impl MiniMaxH3Model {
         in_dtype: DType,
         dst_h_ptr: *mut c_void,
     ) -> Result<()> {
-        // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let head = self.head_gpu.pin()?;
+        let head = self.head_weights()?;
         let stream = self.backend.compute_stream();
         let scratch = LinearScratch {
             q_act_i8: self.ws.ptr_offset(self.wsl.off_qi8) as *mut i8,
@@ -4079,7 +3843,7 @@ impl MiniMaxH3Model {
             exec_linear(
                 &self.backend,
                 ap,
-                head.as_ptr(),
+                head[0],
                 self.ws.ptr_offset(off_patch_in),
                 geo.total_audio_embed_rows,
                 DType::F32,
@@ -4128,7 +3892,7 @@ impl MiniMaxH3Model {
         exec_linear(
             &self.backend,
             &self.v_patch_spec,
-            head.as_ptr(),
+            head[0],
             self.ws.ptr_offset(off_patch_in),
             geo.total_video_embed_rows,
             DType::F32,
@@ -4175,8 +3939,7 @@ impl MiniMaxH3Model {
         out_ax_dev: *mut c_void,
         out_dtype: DType,
     ) -> Result<()> {
-        // Pinned before the scratch allocation, which may ask idle weights for memory.
-        let head = self.head_gpu.pin()?;
+        let head = self.head_weights()?;
         let stream = self.backend.compute_stream();
         let scratch = LinearScratch {
             q_act_i8: self.ws.ptr_offset(self.wsl.off_qi8) as *mut i8,
@@ -4189,7 +3952,7 @@ impl MiniMaxH3Model {
         self.ws
             .upload_slice(self.wsl.off_final_seg, final_seg_ids, stream)?;
 
-        let head_base_u8 = head.as_ptr() as *const u8;
+        let head_base_u8 = head[0] as *const u8;
         let f_shift = self.ws.ptr_offset(self.wsl.off_final_mods) as *const f32;
         let f_scale = f_shift.add(num_t_slots * HIDDEN_SIZE);
         let v_seg_ptr = self.ws.ptr_offset(self.wsl.off_final_seg) as *const i32;
@@ -4212,7 +3975,7 @@ impl MiniMaxH3Model {
         exec_linear(
             &self.backend,
             &self.v_out_spec,
-            head.as_ptr(),
+            head[0],
             self.ws.ptr_offset(self.wsl.off_io_f32),
             geo.target_video_rows,
             DType::F32,
@@ -4270,7 +4033,7 @@ impl MiniMaxH3Model {
                 exec_linear(
                     &self.backend,
                     ao,
-                    head.as_ptr(),
+                    head[0],
                     self.ws.ptr_offset(self.wsl.off_io_f32),
                     geo.target_audio_rows,
                     DType::F32,
@@ -4786,13 +4549,10 @@ impl MiniMaxH3Model {
         };
         if need_alloc {
             win_storage = None;
-            let avail = self
-                .backend
-                .vram_budget_bytes()
-                .saturating_sub(self.backend.allocated_vram_bytes())
-                .min(self.backend.free_hardware_vram_bytes());
-            if k_wins <= 8 && needed_vmm + (16 << 20) <= avail {
-                if let Ok(buf) = VmmAllocation::alloc(&self.backend, needed_vmm) {
+            // Window state stays on the device when the device has the room free and on the
+            // host otherwise; weights are not asked to give way for it.
+            if k_wins <= 8 {
+                if let Some(buf) = ManagedWorkspace::with_free_bytes(&self.backend, needed_vmm) {
                     win_storage = Some(WindowStateStorage::Vmm {
                         buf,
                         slot_stride_bytes: slot_stride,
@@ -5357,8 +5117,8 @@ impl ParkableStage for MiniMaxH3Model {
         if let Some(WindowStateStorage::Vmm { buf, .. }) = self.win_storage.take() {
             freed += buf.mapped_bytes();
         }
-        freed += self.ws.unmap();
-        freed += self.head_gpu.park()?;
+        freed += self.ws.release()?;
+        freed += self.head.park_to_pinned_host()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         Ok(freed)
@@ -5369,7 +5129,7 @@ impl ParkableStage for MiniMaxH3Model {
             return Ok(self.mapped_vmm_bytes());
         }
         let mut mapped = 0usize;
-        mapped += self.head_gpu.resume()?;
+        mapped += self.head.resume_from_pinned_host(0)?;
         mapped += self.streamer.resume_from_pinned_host(headroom_bytes)?;
         self.parked = false;
         Ok(mapped)
@@ -5591,20 +5351,7 @@ pub fn sample_minimax_h3_with_options(
                     .max(g.total_video_embed_rows)
                     .max(g.total_audio_embed_rows);
             }
-            // Reserve VMM headroom for `wins.len()` window states when budget >= 11 GiB so `win_storage` stays 100% on GPU!
-            let held = backend.allocated_vram_bytes();
-            let reachable = held
-                + backend
-                    .vram_budget_bytes()
-                    .saturating_sub(held)
-                    .min(backend.free_hardware_vram_bytes());
-            let budget_gib = reachable as f64 / (1024.0 * 1024.0 * 1024.0);
-            let win_bytes = if budget_gib >= 11.0 && wins.len() <= 8 {
-                wins.len() * (ms * HIDDEN_SIZE * 2 + (64 << 20))
-            } else {
-                0
-            };
-            (ms, me, win_bytes)
+            (ms, me, 0)
         } else {
             let g = build_general_packed_geometry(
                 text_len,

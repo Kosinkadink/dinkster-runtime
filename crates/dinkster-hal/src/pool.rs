@@ -216,6 +216,11 @@ impl PhysicalVmmPool {
             .min(be.free_hardware_vram_bytes())
     }
 
+    /// Device memory `be` holds or could take without another process giving way.
+    pub fn reachable_bytes(&self, be: &CudaBackend) -> usize {
+        be.allocated_vram_bytes() + self.free_bytes(be)
+    }
+
     /// Bytes holders should give back so the driver has twice its floor, once the device
     /// has less than half of it free: what took the memory may take more.
     pub fn driver_deficit(&self, be: &CudaBackend) -> usize {
@@ -291,11 +296,17 @@ impl PhysicalVmmPool {
                 freed += host(bytes);
             }
         }
-        for holder in holders {
+        for holder in &holders {
             if freed >= bytes {
                 break;
             }
             freed += holder.reclaim(bytes - freed, idle);
+        }
+        for holder in &holders {
+            if freed >= bytes {
+                break;
+            }
+            freed += holder.give_way();
         }
         self.reclaimed.fetch_add(freed as u64, Ordering::Relaxed);
         freed
@@ -314,7 +325,13 @@ impl PhysicalVmmPool {
 
     /// Asks holders for `short` bytes and keeps up to `keep` bytes of the pages `be`
     /// unmaps meanwhile as spares. Returns the bytes freed.
-    fn make_room(&self, be: &CudaBackend, short: usize, keep: usize, only_ctx: Option<usize>) -> usize {
+    fn make_room(
+        &self,
+        be: &CudaBackend,
+        short: usize,
+        keep: usize,
+        only_ctx: Option<usize>,
+    ) -> usize {
         self.state.lock().unwrap().wanted = Some((ctx_key(be), keep));
         let freed = self.reclaim(short, false, only_ctx);
         // Pages unmapped from here on are not part of the request.
@@ -325,7 +342,10 @@ impl PhysicalVmmPool {
     fn take_spare(&self, be: &CudaBackend, bytes: usize) -> Option<u64> {
         let mut st = self.state.lock().unwrap();
         let ctx = ctx_key(be);
-        let at = st.spare.iter().position(|s| s.ctx == ctx && s.bytes == bytes)?;
+        let at = st
+            .spare
+            .iter()
+            .position(|s| s.ctx == ctx && s.bytes == bytes)?;
         Some(st.spare.swap_remove(at).handle)
     }
 
@@ -484,11 +504,7 @@ impl PhysicalVmmPool {
             match st.wanted {
                 Some((ctx, left)) if ctx == ctx_key(be) && left >= bytes => {
                     st.wanted = Some((ctx, left - bytes));
-                    st.spare.push(Spare {
-                        ctx,
-                        bytes,
-                        handle,
-                    });
+                    st.spare.push(Spare { ctx, bytes, handle });
                     true
                 }
                 _ => false,
@@ -731,8 +747,11 @@ mod tests {
             let ws = VmmAllocation::alloc_for(&be, len, PoolUse::Workspace).unwrap();
             assert!(ws.mapped_bytes() >= len);
             assert_eq!(be.allocated_vram_bytes(), before + ws.mapped_bytes());
-            let data: Vec<u8> = (0..len).map(|i| ((i * 13 + i / 8191) % 251) as u8).collect();
-            ws.copy_from_host_async(0, &data, be.compute_stream()).unwrap();
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((i * 13 + i / 8191) % 251) as u8)
+                .collect();
+            ws.copy_from_host_async(0, &data, be.compute_stream())
+                .unwrap();
             be.sync_compute().unwrap();
             let back: Vec<u8> = ws.download_vec(0, len).unwrap();
             assert!(back == data);

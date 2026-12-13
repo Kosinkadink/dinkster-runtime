@@ -8,6 +8,9 @@
 
 use super::*;
 
+/// See `ManagedWorkspace::pick`.
+const ROOMY_SHARE: usize = 4;
+
 pub struct ManagedWorkspace {
     mem: VmmAllocation,
 }
@@ -38,6 +41,19 @@ impl ManagedWorkspace {
         Self::with_bytes(backend, bytes).ok()
     }
 
+    /// Picks one of several layouts of a model's scratch memory, given by their sizes in
+    /// bytes, largest first, and returns its index. A larger layout runs an operation in
+    /// fewer pieces; it is picked only while it takes no more than `1 / ROOMY_SHARE` of the
+    /// device memory the process holds or can take, because beyond that the weights it
+    /// keeps off the device cost more than the pieces do. The last layout is the fallback.
+    pub fn pick(backend: &CudaBackend, layouts: &[usize]) -> usize {
+        let reachable = backend.pool().reachable_bytes(backend);
+        layouts
+            .iter()
+            .position(|&bytes| bytes.saturating_mul(ROOMY_SHARE) <= reachable)
+            .unwrap_or(layouts.len().saturating_sub(1))
+    }
+
     /// Makes the workspace hold at least `bytes` and returns whether its address changed,
     /// in which case what was in it is gone and addresses taken from it are stale.
     ///
@@ -57,6 +73,13 @@ impl ManagedWorkspace {
         backend.sync_all()?;
         self.mem.unmap();
         self.mem = VmmAllocation::alloc_for(&backend, bytes, PoolUse::Workspace)?;
+        if std::env::var("DK_ARENA_TRACE").as_deref() == Ok("1") {
+            eprintln!(
+                "workspace: {} MiB, pool has {} MiB free",
+                bytes >> 20,
+                backend.free_device_bytes() >> 20
+            );
+        }
         Ok(true)
     }
 

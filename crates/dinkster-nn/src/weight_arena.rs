@@ -265,6 +265,13 @@ impl VramReclaimer for SharedArena {
         }
     }
 
+    fn give_way(&self) -> usize {
+        match self.0.try_lock() {
+            Ok(mut arena) => arena.give_way(),
+            Err(_) => 0,
+        }
+    }
+
     fn waiting_bytes(&self) -> usize {
         match self.0.try_lock() {
             Ok(arena) if !arena.parked => arena.streamed_bytes(),
@@ -469,7 +476,10 @@ impl WeightArena {
         let kept: usize = (0..n)
             .map(|i| self.kept_pages(i, small).iter().filter(|&&k| k).count() * small)
             .sum();
-        let ring = (0..n).map(|i| self.largest_op_pages(i, small)).max().unwrap_or(0);
+        let ring = (0..n)
+            .map(|i| self.largest_op_pages(i, small))
+            .max()
+            .unwrap_or(0);
         (kept, ring)
     }
 
@@ -487,7 +497,10 @@ impl WeightArena {
             return None;
         }
         // A ring of two blocks holds all of the next block while one computes.
-        let top = (0..n).map(|i| self.caps[i].div_ceil(small)).max().unwrap_or(0);
+        let top = (0..n)
+            .map(|i| self.caps[i].div_ceil(small))
+            .max()
+            .unwrap_or(0);
         Some(Plan {
             tail_pages: (0..n).map(|i| self.max_tail_pages(i)).collect(),
             ring_pages: ring.min(2 * top),
@@ -615,7 +628,12 @@ impl WeightArena {
 
     /// Copies what is resident of block `i` from `src`, the block as packed in page-locked
     /// memory, which must stay alive until `stream` has run the copy.
-    pub(crate) fn copy_block_in(&mut self, i: usize, src: &[u8], stream: *mut c_void) -> Result<()> {
+    pub(crate) fn copy_block_in(
+        &mut self,
+        i: usize,
+        src: &[u8],
+        stream: *mut c_void,
+    ) -> Result<()> {
         self.dev[i].1 = src.len();
         let resident = self.prefix[i].min(src.len());
         self.range
@@ -717,8 +735,12 @@ impl WeightArena {
         let to = to.min(self.dev[i].1);
         let mut at = from;
         for (src, pinned) in self.host_bytes(i, from, to)? {
-            self.range
-                .copy_from_host(self.dev[i].0 + at, src, self.backend.dma_stream(), pinned)?;
+            self.range.copy_from_host(
+                self.dev[i].0 + at,
+                src,
+                self.backend.dma_stream(),
+                pinned,
+            )?;
             at += src.len();
         }
         Ok(())
@@ -859,7 +881,8 @@ impl WeightArena {
         if self.other_shapes.len() == SHAPES_KEPT {
             self.other_shapes.remove(0);
         }
-        self.other_shapes.push(std::mem::replace(&mut self.timing, timing));
+        self.other_shapes
+            .push(std::mem::replace(&mut self.timing, timing));
     }
 
     /// Counts the time since the last pass began, if one did, as one pass of the shape in
@@ -956,15 +979,16 @@ impl WeightArena {
         }
         if plan.by_op {
             self.place_by_op(plan.ring_pages)?;
-            if self.trace.is_some() {
-                let op = self.by_op.as_ref().unwrap();
-                eprintln!(
-                    "weight arena residency for {} MiB: by operation, {} MiB resident, ring {} MiB",
-                    avail_bytes >> 20,
-                    self.range.mapped_bytes() >> 20,
-                    (op.ring_pages * op.small) >> 20
-                );
-            }
+            // Said at each such change, traced or not: a model in this state runs slower than
+            // one whose blocks fit, and whoever runs it should be able to tell why.
+            let op = self.by_op.as_ref().unwrap();
+            eprintln!(
+                "weight arena: {} MiB of device memory is less than the largest block of {} MiB, so weights are read one operation at a time: {} MiB resident, ring {} MiB",
+                avail_bytes >> 20,
+                self.caps.iter().copied().max().unwrap_or(0) >> 20,
+                self.range.mapped_bytes() >> 20,
+                (op.ring_pages * op.small) >> 20
+            );
             self.settle();
             return Ok(());
         }
@@ -993,7 +1017,6 @@ impl WeightArena {
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch
     }
-
 
     /// Bytes to give back so the driver has room for its own allocations.
     pub(crate) fn driver_deficit(&self) -> usize {
@@ -1035,7 +1058,8 @@ impl WeightArena {
     /// Keeps the arena from giving memory back until the lease is dropped, for code that
     /// holds block addresses outside a pass.
     pub(crate) fn lease_addresses(&self) -> AddressLease {
-        self.leases.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.leases
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         AddressLease(Arc::clone(&self.leases))
     }
 
@@ -1052,6 +1076,30 @@ impl WeightArena {
             return 0;
         }
         self.shrink(bytes).unwrap_or(0)
+    }
+
+    /// Gives all device memory back when no pass is running; the next pass puts back what
+    /// then fits.
+    fn give_way(&mut self) -> usize {
+        if self.parked
+            || self.busy
+            || self.leases.load(std::sync::atomic::Ordering::Acquire) > 0
+            || self.backend.is_capturing_graph()
+            || self.backend.sync_all().is_err()
+        {
+            return 0;
+        }
+        self.park().unwrap_or(0)
+    }
+
+    /// Makes every block resident. No device work may be queued against the arena.
+    pub(crate) fn hold_whole(&mut self) -> Result<()> {
+        let total = self.total_bytes();
+        if self.parked {
+            self.resume(total)
+        } else {
+            self.grow_to(total)
+        }
     }
 
     /// Takes the ring and what streaming by operation keeps resident off the device. No
@@ -1337,10 +1385,9 @@ impl WeightArena {
         claim: u64,
         ahead: bool,
     ) -> Result<Option<u32>> {
-        let ring = self
-            .ring
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("weight arena has no ring to stream an operation through"))?;
+        let ring = self.ring.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("weight arena has no ring to stream an operation through")
+        })?;
         let dma_stream = self.backend.dma_stream();
         let rp_of = |p: usize| (op.first[i] + p) % op.ring_pages;
         let holds = |op: &OpPaging, p: usize| op.content[rp_of(p)] == Some((i as u32, p as u32));
@@ -1389,12 +1436,7 @@ impl WeightArena {
             let to = (q * op.small).min(len);
             let mut at = from;
             for (src, pinned) in self.host_bytes(i, from, to)? {
-                ring.copy_from_host(
-                    rp_of(p) * op.small + (at - from),
-                    src,
-                    dma_stream,
-                    pinned,
-                )?;
+                ring.copy_from_host(rp_of(p) * op.small + (at - from), src, dma_stream, pinned)?;
                 at += src.len();
             }
             for j in p..q {
@@ -1440,7 +1482,11 @@ impl WeightArena {
     /// `compute_stream` from now until the next call or the end of the pass. Does nothing
     /// unless blocks are streamed by operation and `addr` is in one of an operation's
     /// ranges.
-    pub(crate) fn bring_in(&mut self, addr: *const c_void, compute_stream: *mut c_void) -> Result<()> {
+    pub(crate) fn bring_in(
+        &mut self,
+        addr: *const c_void,
+        compute_stream: *mut c_void,
+    ) -> Result<()> {
         let Some(small) = self.by_op.as_ref().map(|op| op.small) else {
             return Ok(());
         };
@@ -1563,7 +1609,11 @@ impl WeightArena {
 
     /// Makes block `i` readable by work queued on `compute_stream` from now until `done(i)`,
     /// and returns its address.
-    pub(crate) fn acquire(&mut self, i: usize, compute_stream: *mut c_void) -> Result<*const c_void> {
+    pub(crate) fn acquire(
+        &mut self,
+        i: usize,
+        compute_stream: *mut c_void,
+    ) -> Result<*const c_void> {
         if self.by_op.is_some() {
             // The code that runs the block's operations announces each one.
             return Ok(self.block_ptr(i));

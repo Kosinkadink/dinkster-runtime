@@ -46,6 +46,7 @@ class DinksterRuntimeRoute:
         patched, engine = patch_dinkster_model(model, checkpoint, attn_mode=os.environ.get("DINKSTER_ATTN_MODE", "flash"))
         # The engine lives as long as the patched model does.
         patched.model_options.setdefault("dinkster_runtime_engine", engine)
+        _BACKENDS.append(engine.backend)
         return (patched,)
 
 
@@ -72,6 +73,23 @@ class DinksterSaveLatentTensors:
             os.path.join(folder_paths.get_output_directory(), filename),
         )
         return {}
+
+
+# Backends of the engines routed so far, for the pool statistics route below.
+_BACKENDS = []
+
+
+def _register_pool_stats_route():
+    from aiohttp import web
+    from server import PromptServer
+
+    @PromptServer.instance.routes.get("/dinkster_runtime/pool_stats")
+    async def pool_stats(request):
+        # One pool serves every backend on a device, so the last backend's view is the pool's.
+        return web.json_response(_BACKENDS[-1].pool_stats() if _BACKENDS else None)
+
+
+_register_pool_stats_route()
 
 
 def _runtime():

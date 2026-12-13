@@ -1934,7 +1934,7 @@ impl UnifiedMiniMaxH3Model {
             } else {
                 let bytes = Arc::new(
                     self.engine
-                        .refine_text_embeds_park_aware(&cond.context_f32, cond.s_txt)?,
+                        .refine_text_embeds(&cond.context_f32, cond.s_txt)?,
                 );
                 if self.refined_cache.len() >= 16 {
                     self.refined_cache.remove(0);

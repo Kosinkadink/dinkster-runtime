@@ -1,8 +1,8 @@
 //! GPU VMM Block Residency, Hugepage Pinned Parking, and Chunked CUDA Graph Replay (`dinkster-nn::streamer`).
 
 use super::*;
-use crate::weight_arena::{weight_arena_enabled, PagingScope, SharedArena, WeightArena};
 pub use crate::weight_arena::AddressLease;
+use crate::weight_arena::{weight_arena_enabled, PagingScope, SharedArena, WeightArena};
 
 enum ResidentStorage {
     Arena {
@@ -427,7 +427,7 @@ impl BlockStreamer {
                         graph_tick: 0,
                         residency_epoch: 0,
                         skip_next_entry_govern: false,
-                arena_epoch: 0,
+                        arena_epoch: 0,
                     },
                 ));
             } else {
@@ -496,6 +496,13 @@ impl BlockStreamer {
             return Ok(None);
         };
         let num_blocks = block_caps_bytes.len();
+        // Weights about to run come before weights that are not running: other holders in
+        // this process give way before this model is planned into what is left.
+        let mut avail = avail;
+        if arena.total_bytes() > avail {
+            avail += backend.reclaim_vram(arena.total_bytes() - avail, true);
+            avail = avail.min(backend.free_device_bytes());
+        }
         let fits = arena.total_bytes() <= avail;
         // The device may be too full to run the model now and have room by its first pass,
         // once the host application has unloaded what ran before it. The model is then
@@ -507,8 +514,7 @@ impl BlockStreamer {
             let streamed_upper: usize = block_caps_bytes.iter().sum();
             if available_host_ram_bytes() < streamed_upper + (8 << 30)
                 || (!parked
-                    && dinkster_hal::VmmRing::alloc(backend, 1, backend.vmm_granularity())
-                        .is_err())
+                    && dinkster_hal::VmmRing::alloc(backend, 1, backend.vmm_granularity()).is_err())
             {
                 return Ok(None);
             }
@@ -547,9 +553,8 @@ impl BlockStreamer {
             streamed_idx
                 .par_iter()
                 .map(|&idx| {
-                    let mut buf = PinnedHostBuffer::alloc_huge_unpinned(
-                        block_caps_bytes[idx].max(4096),
-                    )?;
+                    let mut buf =
+                        PinnedHostBuffer::alloc_huge_unpinned(block_caps_bytes[idx].max(4096))?;
                     let (sp, len) = {
                         let mut sw =
                             SliceBlobWriter::new(&mut buf.as_mut_slice()[..block_caps_bytes[idx]]);
@@ -805,7 +810,7 @@ impl BlockStreamer {
             graph_tick: 0,
             residency_epoch: 0,
             skip_next_entry_govern: false,
-                arena_epoch: 0,
+            arena_epoch: 0,
         })
     }
 
@@ -921,7 +926,7 @@ impl BlockStreamer {
             graph_tick: 0,
             residency_epoch: 0,
             skip_next_entry_govern: false,
-                arena_epoch: 0,
+            arena_epoch: 0,
         })
     }
 
@@ -1034,7 +1039,7 @@ impl BlockStreamer {
             graph_tick: 0,
             residency_epoch: 0,
             skip_next_entry_govern: false,
-                arena_epoch: 0,
+            arena_epoch: 0,
         })
     }
 
@@ -1060,6 +1065,48 @@ impl BlockStreamer {
                 .saturating_sub(a.held_bytes());
             a.set_shape((beside >> 26) as u64);
         }
+    }
+
+    /// Puts weights that gave all their device memory to another user back on the device
+    /// before a pass. A streamer outside the weight arena is resumed by its owner.
+    fn place_if_parked(&mut self) -> Result<()> {
+        if matches!(self.resident_storage, ResidentStorage::Paged(_)) && self.is_parked() {
+            self.resume_from_pinned_host(0)?;
+        }
+        if self.is_parked() {
+            bail!("BlockStreamer is currently parked on host; call resume_from_pinned_host before a pass");
+        }
+        Ok(())
+    }
+
+    /// Whether the blocks are in a weight arena.
+    pub fn in_weight_arena(&self) -> bool {
+        matches!(self.resident_storage, ResidentStorage::Paged(_))
+    }
+
+    /// Puts every block on the device, asking other holders for the memory they need, and
+    /// keeps them there until the returned value is dropped. For weights read outside a pass
+    /// over the blocks, such as a model's first and last layers held as one block. Only for
+    /// blocks in a weight arena.
+    pub fn hold_resident(&self) -> Result<ResidentPtrs> {
+        let ResidentStorage::Paged(a) = &self.resident_storage else {
+            bail!("hold_resident needs blocks in the weight arena");
+        };
+        let mut a = a.0.lock().unwrap();
+        if a.num_resident() < self.num_blocks {
+            self.backend.sync_all()?;
+            let total = a.total_bytes();
+            let short = total.saturating_sub(a.held_bytes() + self.backend.free_device_bytes());
+            if short > 0 {
+                self.backend.reclaim_vram(short, false);
+            }
+            a.hold_whole()?;
+        }
+        let lease = a.lease_addresses();
+        Ok(ResidentPtrs {
+            ptrs: (0..self.num_blocks).map(|i| a.block_ptr(i)).collect(),
+            _lease: Some(lease),
+        })
     }
 
     fn begin_arena_pass(&mut self) -> Result<Option<ArenaPass>> {
@@ -1434,7 +1481,13 @@ impl BlockStreamer {
             if !a.is_parked() {
                 return Ok(0);
             }
-            let unused = self.backend.free_device_bytes();
+            let mut unused = self.backend.free_device_bytes();
+            let wanted = a.total_bytes() + headroom_bytes;
+            if wanted > unused {
+                // The lock is held, so this arena is not among the holders asked.
+                self.backend.reclaim_vram(wanted - unused, true);
+                unused = self.backend.free_device_bytes();
+            }
             let mut avail = unused.saturating_sub(headroom_bytes);
             // The headroom is a cushion for later allocations; running with none is better
             // than refusing to run.
@@ -1862,9 +1915,7 @@ impl BlockStreamer {
     /// graphs are captured. Only a model whose weights are in the weight arena has such a
     /// pass.
     pub fn begin_pass(&mut self) -> Result<BlockPass> {
-        if self.is_parked() {
-            bail!("BlockStreamer is currently parked on host; call resume_from_pinned_host before begin_pass");
-        }
+        self.place_if_parked()?;
         self.backend.check_cancelled()?;
         self.note_pass_shape();
         if !self.backend.is_capturing_graph() {
@@ -1898,9 +1949,7 @@ impl BlockStreamer {
     where
         F: FnMut(usize, *const c_void, &CudaBackend) -> Result<()>,
     {
-        if self.is_parked() {
-            bail!("BlockStreamer is currently parked on host; call resume_from_pinned_host before run_all");
-        }
+        self.place_if_parked()?;
         self.backend.check_cancelled()?;
         self.note_pass_shape();
         if !self.backend.is_capturing_graph() {
@@ -2168,9 +2217,7 @@ impl BlockStreamer {
     where
         F: FnMut(usize, usize, *const c_void, &CudaBackend) -> Result<()>,
     {
-        if self.is_parked() {
-            bail!("BlockStreamer is currently parked on host; call resume_from_pinned_host before run_windows");
-        }
+        self.place_if_parked()?;
         self.backend.check_cancelled()?;
         if window_sigs.is_empty() {
             return Ok(());
@@ -2400,7 +2447,10 @@ mod tests {
             .run_all(None, |i, ptr, be| {
                 let mut back = vec![0u8; lens[i]];
                 unsafe { be.d2h_copy_sync(&mut back, ptr)? };
-                assert!(back == block_pattern(i, lens[i]), "block {i} read back wrong");
+                assert!(
+                    back == block_pattern(i, lens[i]),
+                    "block {i} read back wrong"
+                );
                 seen += 1;
                 Ok(())
             })
@@ -2587,7 +2637,10 @@ mod tests {
             for h in host.iter_mut() {
                 h.as_mut_slice().fill(0);
             }
-            let dst: Vec<usize> = host.iter_mut().map(|h| h.as_mut_slice().as_mut_ptr() as usize).collect();
+            let dst: Vec<usize> = host
+                .iter_mut()
+                .map(|h| h.as_mut_slice().as_mut_ptr() as usize)
+                .collect();
             s.run_all(None, |i, ptr, be| {
                 let stream = be.compute_stream();
                 let copy = |at: usize, n: usize| unsafe {
@@ -2601,7 +2654,10 @@ mod tests {
                 assert_eq!(copy(0, head), 0);
                 for &k in order {
                     let (start, n) = ops[k];
-                    crate::weights_in_use(unsafe { (ptr as *const u8).add(start) } as *const c_void, stream)?;
+                    crate::weights_in_use(
+                        unsafe { (ptr as *const u8).add(start) } as *const c_void,
+                        stream,
+                    )?;
                     assert_eq!(copy(start, n), 0);
                 }
                 Ok(())
@@ -2609,7 +2665,10 @@ mod tests {
             .unwrap();
             be.sync_all().unwrap();
             for (i, h) in host.iter().enumerate() {
-                assert!(h.as_slice()[..len] == block_pattern(i, len)[..], "block {i} read back wrong");
+                assert!(
+                    h.as_slice()[..len] == block_pattern(i, len)[..],
+                    "block {i} read back wrong"
+                );
             }
         };
 
@@ -2626,9 +2685,14 @@ mod tests {
         pass(&mut s, &[2, 0, 3, 1]);
         pass(&mut s, &in_order);
 
-        // Another allocation gets what leaves a ring for the 40 MiB operation, and no more.
+        // Another allocation gets what leaves a ring for the 40 MiB operation. A further one
+        // takes the weights off the device whole, and the next pass puts them back.
         let other = VmmAllocation::alloc(&be, 16 * mib).unwrap();
-        assert!(VmmAllocation::alloc(&be, 16 * mib).is_err());
+        assert!(!s.is_parked());
+        pass(&mut s, &in_order);
+        let further = VmmAllocation::alloc(&be, 16 * mib).unwrap();
+        assert!(s.is_parked());
+        drop(further);
         pass(&mut s, &in_order);
         pass(&mut s, &in_order);
         drop(other);
