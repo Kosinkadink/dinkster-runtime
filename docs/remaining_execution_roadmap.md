@@ -133,6 +133,8 @@ A number is a result only when every item below holds. A number that misses one 
 
 ### Plan: the Memory System, Proven on `MiniMax-H3`
 
+Where this plan stands, what remains before the landing, and the rules of work are in [memory_system_handoff.md](memory_system_handoff.md).
+
 The memory system serves weights and scratch memory without knowing which model it serves, so it needs one test subject to be finished. That subject is the `MiniMax-H3` diffusion model, the part of the `MiniMax-H3` workflow that `patch_dinkster_model` routes. Until this plan has landed, no other model family is built on the system, run, or measured. This plan replaces the order and the rules of the earlier work queue below.
 
 The system is `comfy-aimdo` and `BlockStreamer` in one mechanism, not two side by side. From `comfy-aimdo`: a fixed address for every weight, residency in `32 MiB` pages, weights that give way as soon as anything else needs device memory, and a model that runs when one of its blocks is larger than the free memory. From `BlockStreamer`: the order of use is known, so the weights needed next are copied while the current ones compute, and a model that fits whole pays nothing. Beyond both: `comfy-aimdo` counts only the weights it manages, and here every device byte is counted.
