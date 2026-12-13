@@ -90,6 +90,18 @@ def routed(spec: dict) -> dict:
     return prompt
 
 
+def with_lora(prompt: dict, model: str, name: str, strength: float) -> None:
+    """Puts ComfyUI's `LoraLoaderModelOnly` between `model` and every node that takes it."""
+    for node in prompt.values():
+        for input_name, value in node["inputs"].items():
+            if isinstance(value, list) and value[:2] == [model, 0]:
+                node["inputs"][input_name] = ["bench_lora", 0]
+    prompt["bench_lora"] = {
+        "class_type": "LoraLoaderModelOnly",
+        "inputs": {"model": [model, 0], "lora_name": name, "strength_model": strength},
+    }
+
+
 class MemoryWatch(threading.Thread):
     """Peak device memory NVML attributes to a process, and the process's peak host memory
     that is not a mapped file, both sampled every 100 ms.
@@ -275,6 +287,8 @@ async def measure_once(args, spec: dict, side: str, device: nvml.Device, paths_y
                     await asyncio.sleep(0.25)
             watch.start()
             prompt = routed(spec) if side == "runtime" else json.loads(json.dumps(spec["prompt"]))
+            if args.lora:
+                with_lora(prompt, "dinkster_route" if side == "runtime" else spec["model_loader"], Path(args.lora).name, args.lora_strength)
             seed_node, seed_input = spec["seed"]
             prompts = []
             async def pool_stats():
@@ -384,6 +398,8 @@ def main() -> None:
     ap.add_argument("--file-cache", choices=("cold", "warm", "as-is"), default="cold",
                     help="state of the model files in the operating system's file cache before each server starts")
     ap.add_argument("--set", action="append", default=[], metavar="NODE.INPUT=VALUE", help="override a workflow input, JSON value")
+    ap.add_argument("--lora", help="LoRA file each side loads with ComfyUI's LoraLoaderModelOnly; its directory is added to the server's LoRA folders")
+    ap.add_argument("--lora-strength", type=float, default=1.0)
     args = ap.parse_args()
 
     gpu_uuid = os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")[0]
@@ -407,6 +423,7 @@ def main() -> None:
         "  diffusion_models: diffusion_models\n  text_encoders: text_encoders\n  vae: vae\n  loras: loras\n  checkpoints: checkpoints\n  latent_upscale_models: latent_upscale_models\n  controlnet: controlnet\n"
         "route:\n"
         f"  custom_nodes: {HERE / 'custom_nodes'}\n"
+        + (f"lora:\n  loras: {Path(args.lora).resolve().parent}\n" if args.lora else "")
     )
     checkpoints = {}
     for folder, name in spec.get("checkpoints", {}).items():
@@ -442,6 +459,7 @@ def main() -> None:
             if "cublas" in line or "libcuda" in line
         ),
         "checkpoints_sha256": checkpoints,
+        "lora": {"file": Path(args.lora).name, "sha256": sha256_of(Path(args.lora).resolve(), out.parent / ".sha256_cache"), "strength": args.lora_strength} if args.lora else None,
         "order": order,
         "file_cache": args.file_cache,
         "model_files": [str(p) for p in model_files(spec, models)],
