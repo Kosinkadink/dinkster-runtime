@@ -3043,6 +3043,26 @@ def _comfy_engine_residency(mm: Any, engine: Any, load_device: Any, offload_devi
     return loaded
 
 
+def _host_model_reclaimer(mm: Any) -> Any:
+    """What a backend calls when it is refused device memory while one of its models runs."""
+
+    def _free_host_models(nbytes: int) -> int:
+        # An engine was refused memory part way through a call: the models ComfyUI keeps loaded
+        # are idle while it runs, so they go before the engine gives up weights of its own.
+        import torch
+
+        device = mm.get_torch_device()
+        before = torch.cuda.mem_get_info(device)[0]
+        engines = [m for m in mm.current_loaded_models if isinstance(m.model, _EngineResidency)]
+        mm.free_memory(mm.get_free_memory(device) + nbytes, device, keep_loaded=engines)
+        mm.soft_empty_cache()
+        freed = max(torch.cuda.mem_get_info(device)[0] - before, 0)
+        logging.info("dinkster-runtime asked ComfyUI for %.0f MiB while an engine ran and got %.0f MiB", nbytes / 2**20, freed / 2**20)
+        return freed
+
+    return _free_host_models
+
+
 def read_file_ahead(checkpoint_path: str | Path) -> None:
     """Starts reading a checkpoint into the system's file cache and returns at once.
 
@@ -3085,21 +3105,7 @@ def patch_dinkster_model(
         budget_gib = torch.cuda.mem_get_info(mm.get_torch_device())[1] / (1024**3)
     owned_backend = backend if backend is not None else DinksterBackend(budget_gib=budget_gib)
 
-    def _free_host_models(nbytes: int) -> int:
-        # An engine was refused memory part way through a call: the models ComfyUI keeps loaded
-        # are idle while it runs, so they go before the engine gives up weights of its own.
-        import torch
-
-        device = mm.get_torch_device()
-        before = torch.cuda.mem_get_info(device)[0]
-        engines = [m for m in mm.current_loaded_models if isinstance(m.model, _EngineResidency)]
-        mm.free_memory(mm.get_free_memory(device) + nbytes, device, keep_loaded=engines)
-        mm.soft_empty_cache()
-        freed = max(torch.cuda.mem_get_info(device)[0] - before, 0)
-        logging.info("dinkster-runtime asked ComfyUI for %.0f MiB while an engine ran and got %.0f MiB", nbytes / 2**20, freed / 2**20)
-        return freed
-
-    owned_backend.set_host_reclaimer(_free_host_models)
+    owned_backend.set_host_reclaimer(_host_model_reclaimer(mm))
     use_sol = attn_mode in ("sol_flash", "sol_sdpa", "sol_ck_int8", "sol_comfy_kitchen_int8")
     dense_str = "ck_int8" if "ck_int8" in attn_mode or "comfy_kitchen" in attn_mode else "flash"
     default_attn_meta = {

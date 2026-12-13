@@ -9,7 +9,7 @@
 //!   prefix-cached prompt conditioning) and `ParkableStage` integration with `VramOrchestrator`.
 
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, ManagedWorkspace};
 use dinkster_kernels::{
     dk_cast_bf16_to_f32, dk_kv_cache_write_prefill_bf16, dk_qk_rms_rope_split_half_bf16,
     flash_attn_bf16_checked, EpilogueMode, InputAct,
@@ -378,8 +378,7 @@ pub struct Qwen3VlEncoder {
     arch: QwenEncoderArch,
     specs: Vec<QwenBlockSpec>,
     streamer: BlockStreamer,
-    ws_vmm: Option<VmmAllocation>,
-    ws_cap: usize,
+    ws: ManagedWorkspace,
     parked: bool,
 }
 
@@ -389,11 +388,10 @@ impl Qwen3VlEncoder {
         let st = SafetensorsFile::open(&ckpt_buf)?;
         let arch = QwenEncoderArch::detect(&st)?;
         let block_caps = estimate_qwen_block_caps(&st, &arch)?;
-        let headroom = (512 << 20).min(backend.vram_budget_bytes() / 4);
         let (specs, streamer) = BlockStreamer::build_streaming_with_caps(
             backend,
             &block_caps,
-            headroom,
+            0,
             |i, sw| pack_qwen_block(&st, &arch, i, sw),
             |i| {
                 let mut b = BlobBuilder::with_capacity(block_caps[i]);
@@ -409,8 +407,7 @@ impl Qwen3VlEncoder {
             arch,
             specs,
             streamer,
-            ws_vmm: None,
-            ws_cap: 0,
+            ws: ManagedWorkspace::new(backend),
             parked: false,
         })
     }
@@ -424,18 +421,7 @@ impl Qwen3VlEncoder {
     }
 
     pub fn mapped_vmm_bytes(&self) -> usize {
-        self.streamer.mapped_vmm_bytes()
-            + self.ws_vmm.as_ref().map(|v| v.mapped_bytes()).unwrap_or(0)
-    }
-
-    fn ensure_ws(&mut self, needed: usize) -> Result<()> {
-        if self.ws_cap < needed || self.ws_vmm.is_none() {
-            self.ws_vmm = None;
-            let cap = (needed + (2 << 20) - 1) & !((2 << 20) - 1);
-            self.ws_vmm = Some(VmmAllocation::alloc(&self.backend, cap)?);
-            self.ws_cap = cap;
-        }
-        Ok(())
+        self.streamer.mapped_vmm_bytes() + self.ws.mapped_bytes()
     }
 
     pub fn encode(&mut self, token_ids: &[i64], token_tags: &[i64]) -> Result<TextEncodeOutput> {
@@ -540,8 +526,8 @@ impl Qwen3VlEncoder {
         let off_v_full = align(off_k_full + kv_buf_bytes);
         let total_ws = align(off_v_full + kv_buf_bytes);
 
-        self.ensure_ws(total_ws)?;
-        let ws = self.ws_vmm.as_ref().unwrap();
+        self.ws.fit(total_ws)?;
+        let ws = &self.ws;
         let stream = self.backend.compute_stream();
         ws.copy_from_host_async(off_h, &embed_bf16, stream)?;
         let (cos_tab, sin_tab) = build_rope_tables_1d_range(
@@ -789,10 +775,11 @@ impl Qwen3VlEncoder {
         ExactFootprint::new(
             "qwen3_vl_encoder",
             0,
-            self.ws_vmm
-                .as_ref()
-                .map(|v| v.len_bytes())
-                .unwrap_or(128 << 20),
+            if self.ws.is_unmapped() {
+                128 << 20
+            } else {
+                self.ws.mapped_bytes()
+            },
             self.streamer.block_caps_bytes().to_vec(),
         )
     }
@@ -812,10 +799,7 @@ impl ParkableStage for Qwen3VlEncoder {
             return Ok(0);
         }
         let mut freed = 0usize;
-        if let Some(mut ws) = self.ws_vmm.take() {
-            freed += ws.unmap();
-        }
-        self.ws_cap = 0;
+        freed += self.ws.release()?;
         freed += self.streamer.park_to_pinned_host()?;
         self.parked = true;
         let _ = self.ckpt_path.as_path();

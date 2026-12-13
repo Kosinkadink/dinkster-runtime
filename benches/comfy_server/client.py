@@ -67,7 +67,7 @@ def sha256_of(path: Path, cache_dir: Path) -> str:
 
 
 def routed(spec: dict) -> dict:
-    """The workflow with the routing node between the model loader and its consumers."""
+    """The workflow with a routing node between each routed loader and its consumers."""
     prompt = json.loads(json.dumps(spec["prompt"]))
     loader = spec["model_loader"]
     route_id = "dinkster_route"
@@ -87,6 +87,24 @@ def routed(spec: dict) -> dict:
                 rewired += 1
     if rewired == 0:
         raise SystemExit(f"no node takes its model from loader {loader}")
+    # A workflow that names its text encoder's loader has the encoder routed as well.
+    clip_loader = spec.get("text_encoder_loader")
+    if clip_loader is not None:
+        clip_route_id = "dinkster_route_text_encoder"
+        prompt[clip_route_id] = {
+            "class_type": "DinksterRuntimeRouteTextEncoder",
+            "inputs": {"clip": [clip_loader, 0], "clip_name": prompt[clip_loader]["inputs"]["clip_name"]},
+        }
+        rewired = 0
+        for node_id, node in prompt.items():
+            if node_id == clip_route_id:
+                continue
+            for name, value in node["inputs"].items():
+                if isinstance(value, list) and value[:2] == [clip_loader, 0]:
+                    node["inputs"][name] = [clip_route_id, 0]
+                    rewired += 1
+        if rewired == 0:
+            raise SystemExit(f"no node takes its text encoder from loader {clip_loader}")
     return prompt
 
 

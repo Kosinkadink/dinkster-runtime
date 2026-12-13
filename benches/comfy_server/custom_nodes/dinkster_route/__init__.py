@@ -11,6 +11,10 @@ import sys
 import folder_paths
 
 
+# Backends of the engines routed so far, for the pool statistics route below.
+_BACKENDS = []
+
+
 class DinksterRuntimeRoute:
     @classmethod
     def INPUT_TYPES(cls):
@@ -50,6 +54,25 @@ class DinksterRuntimeRoute:
         return (patched,)
 
 
+class DinksterRuntimeRouteTextEncoder:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"clip": ("CLIP",), "clip_name": ("STRING", {"default": ""})}}
+
+    RETURN_TYPES = ("CLIP",)
+    FUNCTION = "route"
+    CATEGORY = "benchmark"
+
+    def route(self, clip, clip_name):
+        _runtime()
+        from dinkster_runtime.minimax_h3_comfy import route_minimax_h3_text_encoder
+
+        checkpoint = folder_paths.get_full_path_or_raise("text_encoders", clip_name)
+        routed = route_minimax_h3_text_encoder(clip, checkpoint)
+        _BACKENDS.append(routed._dinkster_runtime_engine.backend)
+        return (routed,)
+
+
 class DinksterSaveLatentTensors:
     """Saves a latent's tensors for `benches/comfy_server/fidelity.py`. Unlike `SaveLatent` it
     takes a latent with several tensors, such as video with audio."""
@@ -75,8 +98,6 @@ class DinksterSaveLatentTensors:
         return {}
 
 
-# Backends of the engines routed so far, for the pool statistics route below.
-_BACKENDS = []
 
 
 def _register_pool_stats_route():
@@ -101,8 +122,13 @@ def _runtime():
     return patcher
 
 
-NODE_CLASS_MAPPINGS = {"DinksterRuntimeRoute": DinksterRuntimeRoute, "DinksterSaveLatentTensors": DinksterSaveLatentTensors}
+NODE_CLASS_MAPPINGS = {
+    "DinksterRuntimeRoute": DinksterRuntimeRoute,
+    "DinksterRuntimeRouteTextEncoder": DinksterRuntimeRouteTextEncoder,
+    "DinksterSaveLatentTensors": DinksterSaveLatentTensors,
+}
 NODE_DISPLAY_NAME_MAPPINGS = {
     "DinksterRuntimeRoute": "Route Model Through dinkster-runtime",
+    "DinksterRuntimeRouteTextEncoder": "Route Text Encoder Through dinkster-runtime",
     "DinksterSaveLatentTensors": "Save Latent Tensors For Fidelity",
 }
