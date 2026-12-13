@@ -1,7 +1,7 @@
 {
   "workflow": "MiniMax-H3 text to video with audio, the stock template (blueprints/Image to Video (MiniMax H3).json) with no keyframes, 2 s at 1344x768, 20 steps",
-  "date_utc": "2026-12-13T09:42:18Z",
-  "command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/fidelity.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/workflows/minimax_h3.json --reference minimax_h3_fl2va_bf16.safetensors --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_h3.so --port 8499 --set sigmas.steps=1 --set 'unet.unet_name=\"minimax_h3_fl2va_int8_convrot.safetensors\"' --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_fidelity.json --runtime-left-gib 8 --runtime-left-gib 2.81",
+  "date_utc": "2026-12-13T11:19:28Z",
+  "command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/fidelity.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/workflows/minimax_h3.json --reference minimax_h3_fl2va_bf16.safetensors --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_r2.so --port 8499 --set sigmas.steps=1 --set 'unet.unet_name=\"minimax_h3_fl2va_int8_convrot.safetensors\"' --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_fidelity.json --runtime-left-gib 8 --runtime-left-gib 3.05",
   "reference_checkpoint": "minimax_h3_fl2va_bf16.safetensors",
   "reference_server_args": "",
   "checkpoint": "minimax_h3_fl2va_int8_convrot.safetensors",
@@ -21,40 +21,40 @@
       "refused": 0,
       "reclaimed_bytes": 0,
       "kernel_fallback_bytes": 0,
-      "free_bytes": 61046390784,
+      "free_bytes": 60777955328,
       "context_allocated_bytes": 25448939520
     },
     "runtime_8gib_left": {
-      "weights_bytes": 5148508160,
+      "weights_bytes": 5014290432,
       "weight_ring_bytes": 603979776,
       "workspace_bytes": 1432354816,
       "library_bytes": 134217728,
       "exportable_bytes": 0,
       "unclassified_bytes": 0,
       "spare_bytes": 0,
-      "peak_bytes": 7524581376,
-      "driver_calls": 37791,
+      "peak_bytes": 7256145920,
+      "driver_calls": 35625,
       "refused": 0,
-      "reclaimed_bytes": 7470055424,
+      "reclaimed_bytes": 7201619968,
       "kernel_fallback_bytes": 0,
-      "free_bytes": 198246400,
-      "context_allocated_bytes": 7388266496
+      "free_bytes": 64028672,
+      "context_allocated_bytes": 7254048768
     },
-    "runtime_2.81gib_left": {
+    "runtime_3.05gib_left": {
       "weights_bytes": 111149056,
-      "weight_ring_bytes": 157286400,
+      "weight_ring_bytes": 213909504,
       "workspace_bytes": 1432354816,
       "library_bytes": 134217728,
       "exportable_bytes": 0,
       "unclassified_bytes": 0,
       "spare_bytes": 0,
       "peak_bytes": 1954545664,
-      "driver_calls": 83303,
+      "driver_calls": 82102,
       "refused": 0,
-      "reclaimed_bytes": 1900019712,
+      "reclaimed_bytes": 1906311168,
       "kernel_fallback_bytes": 0,
-      "free_bytes": 110166016,
-      "context_allocated_bytes": 1904214016
+      "free_bytes": 43057152,
+      "context_allocated_bytes": 1960837120
     }
   },
   "seed": 1064,
@@ -89,7 +89,7 @@
         "relative_rms_error": 0.1988138020990418
       }
     ],
-    "runtime_2.81gib_left": [
+    "runtime_3.05gib_left": [
       {
         "cosine_similarity": 0.9996885997166012,
         "relative_rms_error": 0.025463811878058764
@@ -113,7 +113,7 @@
         "relative_rms_error": 0.0
       }
     ],
-    "runtime_2.81gib_left": [
+    "runtime_3.05gib_left": [
       {
         "equal": true,
         "max_abs_difference": 0.0,
