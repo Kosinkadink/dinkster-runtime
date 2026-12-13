@@ -1,0 +1,265 @@
+{
+ "test": "opt-in static LoRA merge modes (on_arrival and merged_host) and per-LoRA node selection on MiniMax-H3",
+ "date_utc": "2026-12-13T22:29:11Z",
+ "command": "benches/comfy_server/lora_merge_modes_test.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_lora_merge.so --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --port 8580 --out-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server",
+ "dinkster_runtime_commit": "a6ff47570e71ba642a9af55422a69686d30d676a",
+ "comfyui_commit": "9088485f9e8b7df968a10e4a5d6b80266285e596",
+ "ffi_lib_sha256": "5b920ab2c3cb88e542dd59ab47658522655bdecf43516097b95f7fe3f6b64f13",
+ "source_counts": {
+  "crates/dinkster-nn/src/static_lora.rs: VmmAllocation::alloc": 0,
+  "crates/dinkster-nn/src/static_lora.rs: free or budgeted device memory": 0,
+  "crates/dinkster-nn/src/adapter_hooks.rs: VmmAllocation::alloc": 0,
+  "crates/dinkster-nn/src/adapter_hooks.rs: free or budgeted device memory": 0,
+  "crates/dinkster-models/src/minimax_h3.rs: VmmAllocation::alloc": 0,
+  "crates/dinkster-models/src/minimax_h3.rs: free or budgeted device memory": 0,
+  "budget, allocated or free counters read on the arena's path": 0
+ },
+ "storage_modes_streaming_8gib": {
+  "num_resident_blocks_at_8gib": 0,
+  "on_arrival_zero_disk_reads_with_unlinked_checkpoint": true,
+  "merged_host_re_reads_checkpoint": true,
+  "matched_sites": {
+   "on_arrival_1.0": 200,
+   "on_arrival_0.5": 200,
+   "merged_host_1.0": 200,
+   "merged_host_0.5": 200
+  },
+  "lora_effect_max_diff_from_unmerged": 2.5804991722106934,
+  "on_arrival_clear_vs_base_max_abs_diff": 0.0,
+  "merged_host_1.0_vs_on_arrival_1.0_max_abs_diff": 0.0,
+  "merged_host_0.5_vs_on_arrival_0.5_max_abs_diff": 0.0,
+  "merged_host_clear_vs_base_max_abs_diff": 0.0,
+  "end_pool": {
+   "weights_bytes": 6893338624,
+   "weight_ring_bytes": 536870912,
+   "workspace_bytes": 224395264,
+   "library_bytes": 67108864,
+   "exportable_bytes": 0,
+   "unclassified_bytes": 0,
+   "spare_bytes": 0,
+   "peak_bytes": 7860125696,
+   "driver_calls": 62918,
+   "refused": 0,
+   "reclaimed_bytes": 8141144064,
+   "kernel_fallback_bytes": 0,
+   "free_bytes": 92995584,
+   "context_allocated_bytes": 7793016832
+  }
+ },
+ "mixed_per_lora_server_fidelity": {
+  "comparisons": {
+   "comfy_int8_vs_fp32_ref": [
+    {
+     "cosine_similarity": 0.844124460772774,
+     "relative_rms_error": 0.7069046645163166
+    },
+    {
+     "cosine_similarity": 0.910535459904062,
+     "relative_rms_error": 0.41366534503695324
+    }
+   ],
+   "bypass_whole_card_vs_fp32_ref": [
+    {
+     "cosine_similarity": 0.9943333805450323,
+     "relative_rms_error": 0.10678878471764312
+    },
+    {
+     "cosine_similarity": 0.9742500092061435,
+     "relative_rms_error": 0.22553646077305028
+    }
+   ],
+   "bypass_whole_card_vs_comfy_int8": [
+    {
+     "cosine_similarity": 0.8475668950296106,
+     "relative_rms_error": 0.5363561373345928
+    },
+    {
+     "cosine_similarity": 0.8600525762731241,
+     "relative_rms_error": 0.5557951189359168
+    }
+   ],
+   "bypass_8gib_left_vs_fp32_ref": [
+    {
+     "cosine_similarity": 0.9943333805450323,
+     "relative_rms_error": 0.10678878471764312
+    },
+    {
+     "cosine_similarity": 0.9742500092061435,
+     "relative_rms_error": 0.22553646077305028
+    }
+   ],
+   "bypass_8gib_left_vs_comfy_int8": [
+    {
+     "cosine_similarity": 0.8475668950296106,
+     "relative_rms_error": 0.5363561373345928
+    },
+    {
+     "cosine_similarity": 0.8600525762731241,
+     "relative_rms_error": 0.5557951189359168
+    }
+   ],
+   "on_arrival_whole_card_vs_fp32_ref": [
+    {
+     "cosine_similarity": 0.8477927344805875,
+     "relative_rms_error": 0.7393459169835682
+    },
+    {
+     "cosine_similarity": 0.9238926220087321,
+     "relative_rms_error": 0.3843148349708981
+    }
+   ],
+   "on_arrival_whole_card_vs_comfy_int8": [
+    {
+     "cosine_similarity": 0.9950603328295788,
+     "relative_rms_error": 0.11091579369278147
+    },
+    {
+     "cosine_similarity": 0.9863721143430718,
+     "relative_rms_error": 0.1645839402032832
+    }
+   ],
+   "on_arrival_8gib_left_vs_fp32_ref": [
+    {
+     "cosine_similarity": 0.8477927344805875,
+     "relative_rms_error": 0.7393459169835682
+    },
+    {
+     "cosine_similarity": 0.9238926220087321,
+     "relative_rms_error": 0.3843148349708981
+    }
+   ],
+   "on_arrival_8gib_left_vs_comfy_int8": [
+    {
+     "cosine_similarity": 0.9950603328295788,
+     "relative_rms_error": 0.11091579369278147
+    },
+    {
+     "cosine_similarity": 0.9863721143430718,
+     "relative_rms_error": 0.1645839402032832
+    }
+   ],
+   "merged_host_whole_card_vs_fp32_ref": [
+    {
+     "cosine_similarity": 0.8477927344805875,
+     "relative_rms_error": 0.7393459169835682
+    },
+    {
+     "cosine_similarity": 0.9238926220087321,
+     "relative_rms_error": 0.3843148349708981
+    }
+   ],
+   "merged_host_whole_card_vs_comfy_int8": [
+    {
+     "cosine_similarity": 0.9950603328295788,
+     "relative_rms_error": 0.11091579369278147
+    },
+    {
+     "cosine_similarity": 0.9863721143430718,
+     "relative_rms_error": 0.1645839402032832
+    }
+   ],
+   "merged_host_8gib_left_vs_fp32_ref": [
+    {
+     "cosine_similarity": 0.8477927344805875,
+     "relative_rms_error": 0.7393459169835682
+    },
+    {
+     "cosine_similarity": 0.9238926220087321,
+     "relative_rms_error": 0.3843148349708981
+    }
+   ],
+   "merged_host_8gib_left_vs_comfy_int8": [
+    {
+     "cosine_similarity": 0.9950603328295788,
+     "relative_rms_error": 0.11091579369278147
+    },
+    {
+     "cosine_similarity": 0.9863721143430718,
+     "relative_rms_error": 0.1645839402032832
+    }
+   ]
+  },
+  "equality": {
+   "bypass_8gib_vs_whole_card": [
+    {
+     "equal": true,
+     "max_abs_difference": 0.0,
+     "relative_rms_error": 0.0
+    },
+    {
+     "equal": true,
+     "max_abs_difference": 0.0,
+     "relative_rms_error": 0.0
+    }
+   ],
+   "on_arrival_8gib_vs_whole_card": [
+    {
+     "equal": true,
+     "max_abs_difference": 0.0,
+     "relative_rms_error": 0.0
+    },
+    {
+     "equal": true,
+     "max_abs_difference": 0.0,
+     "relative_rms_error": 0.0
+    }
+   ],
+   "merged_host_8gib_vs_whole_card": [
+    {
+     "equal": true,
+     "max_abs_difference": 0.0,
+     "relative_rms_error": 0.0
+    },
+    {
+     "equal": true,
+     "max_abs_difference": 0.0,
+     "relative_rms_error": 0.0
+    }
+   ],
+   "merged_host_vs_on_arrival_whole_card": [
+    {
+     "equal": true,
+     "max_abs_difference": 0.0,
+     "relative_rms_error": 0.0
+    },
+    {
+     "equal": true,
+     "max_abs_difference": 0.0,
+     "relative_rms_error": 0.0
+    }
+   ],
+   "merged_host_vs_on_arrival_8gib": [
+    {
+     "equal": true,
+     "max_abs_difference": 0.0,
+     "relative_rms_error": 0.0
+    },
+    {
+     "equal": true,
+     "max_abs_difference": 0.0,
+     "relative_rms_error": 0.0
+    }
+   ]
+  }
+ },
+ "server_step_times_turbo_8step": {
+  "whole_card": {
+   "device_memory_left_gib": null,
+   "comfy_step_ms": 2400.49749345053,
+   "on_arrival_step_ms": 2338.912812410854,
+   "merged_host_step_ms": 2340.835122973658,
+   "on_arrival_verdict_vs_comfy": "runtime faster",
+   "merged_host_verdict_vs_comfy": "runtime faster"
+  },
+  "8gib": {
+   "device_memory_left_gib": 8.0,
+   "comfy_step_ms": 2742.9580229800195,
+   "on_arrival_step_ms": 2757.47559661977,
+   "merged_host_step_ms": 2378.373747575097,
+   "on_arrival_verdict_vs_comfy": "equal",
+   "merged_host_verdict_vs_comfy": "runtime faster"
+  }
+ },
+ "failures": [],
+ "passed": true
+}

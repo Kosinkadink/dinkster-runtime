@@ -1,0 +1,32 @@
+{
+ "num_resident_blocks_at_8gib": 0,
+ "on_arrival_zero_disk_reads_with_unlinked_checkpoint": true,
+ "merged_host_re_reads_checkpoint": true,
+ "matched_sites": {
+  "on_arrival_1.0": 200,
+  "on_arrival_0.5": 200,
+  "merged_host_1.0": 200,
+  "merged_host_0.5": 200
+ },
+ "lora_effect_max_diff_from_unmerged": 2.5804991722106934,
+ "on_arrival_clear_vs_base_max_abs_diff": 0.0,
+ "merged_host_1.0_vs_on_arrival_1.0_max_abs_diff": 0.0,
+ "merged_host_0.5_vs_on_arrival_0.5_max_abs_diff": 0.0,
+ "merged_host_clear_vs_base_max_abs_diff": 0.0,
+ "end_pool": {
+  "weights_bytes": 6893338624,
+  "weight_ring_bytes": 536870912,
+  "workspace_bytes": 224395264,
+  "library_bytes": 67108864,
+  "exportable_bytes": 0,
+  "unclassified_bytes": 0,
+  "spare_bytes": 0,
+  "peak_bytes": 7860125696,
+  "driver_calls": 62918,
+  "refused": 0,
+  "reclaimed_bytes": 8141144064,
+  "kernel_fallback_bytes": 0,
+  "free_bytes": 92995584,
+  "context_allocated_bytes": 7793016832
+ }
+}

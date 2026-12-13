@@ -1,0 +1,232 @@
+{
+ "test": "MiniMax-H3 end-to-end route through dinkster-inference on the device memory system",
+ "date_utc": "2026-12-13T22:11:10Z",
+ "command": "benches/comfy_server/dinkster_inference_route_test.py --inference-dir /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-inference --models-dir /home/kosin/Dinkster/Models --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_lora_merge.so --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_dinkster_inference_route.json",
+ "dinkster_runtime_commit": "a6ff47570e71ba642a9af55422a69686d30d676a",
+ "dinkster_inference_commit": "1fad27218c8d9392aecd88331b9d8d6e870011e4",
+ "ffi_lib_sha256": "5b920ab2c3cb88e542dd59ab47658522655bdecf43516097b95f7fe3f6b64f13",
+ "levels": {
+  "whole_card": {
+   "model_patcher_module": "dinkster_inference.model_patcher",
+   "resolved_host_modules": [
+    "dinkster_inference.model_management",
+    "dinkster_inference.patcher_extension",
+    "dinkster_inference.sampler_helpers"
+   ],
+   "shared_single_backend": true,
+   "num_resident_dit_blocks": 50,
+   "sample_s": 2.4684734728652984,
+   "output_shapes": {
+    "conditioning": [
+     1,
+     32,
+     5120
+    ],
+    "video_latent": [
+     1,
+     24,
+     6,
+     20,
+     32
+    ],
+    "audio_latent": [
+     1,
+     32,
+     2,
+     30
+    ],
+    "frames": [
+     1,
+     18,
+     320,
+     512,
+     3
+    ],
+    "waveform": [
+     1,
+     2,
+     24000
+    ]
+   },
+   "finite_and_nonzero": {
+    "conditioning": true,
+    "video_latent": true,
+    "audio_latent": true,
+    "frames": true,
+    "waveform": true
+   },
+   "non_runtime_loaded_models": [],
+   "pool_after_te": {
+    "weights_bytes": 19100860416,
+    "weight_ring_bytes": 0,
+    "workspace_bytes": 73400320,
+    "library_bytes": 67108864,
+    "exportable_bytes": 0,
+    "unclassified_bytes": 0,
+    "spare_bytes": 0,
+    "peak_bytes": 19241369600,
+    "driver_calls": 1932,
+    "refused": 0,
+    "reclaimed_bytes": 0,
+    "kernel_fallback_bytes": 0,
+    "free_bytes": 81749475328,
+    "context_allocated_bytes": 19310575616
+   },
+   "pool_after_sample": {
+    "weights_bytes": 38610665472,
+    "weight_ring_bytes": 0,
+    "workspace_bytes": 5809111040,
+    "library_bytes": 67108864,
+    "exportable_bytes": 0,
+    "unclassified_bytes": 0,
+    "spare_bytes": 0,
+    "peak_bytes": 44486885376,
+    "driver_calls": 4503,
+    "refused": 0,
+    "reclaimed_bytes": 0,
+    "kernel_fallback_bytes": 0,
+    "free_bytes": 56533319680,
+    "context_allocated_bytes": 44556091392
+   },
+   "pool_end": {
+    "weights_bytes": 38610665472,
+    "weight_ring_bytes": 0,
+    "workspace_bytes": 6272581632,
+    "library_bytes": 67108864,
+    "exportable_bytes": 0,
+    "unclassified_bytes": 0,
+    "spare_bytes": 0,
+    "peak_bytes": 44950355968,
+    "driver_calls": 4548,
+    "refused": 0,
+    "reclaimed_bytes": 0,
+    "kernel_fallback_bytes": 0,
+    "free_bytes": 56067751936,
+    "context_allocated_bytes": 45019561984
+   }
+  },
+  "8gib_left": {
+   "model_patcher_module": "dinkster_inference.model_patcher",
+   "resolved_host_modules": [
+    "dinkster_inference.model_management",
+    "dinkster_inference.patcher_extension",
+    "dinkster_inference.sampler_helpers"
+   ],
+   "shared_single_backend": true,
+   "num_resident_dit_blocks": 0,
+   "sample_s": 5.992362457094714,
+   "output_shapes": {
+    "conditioning": [
+     1,
+     32,
+     5120
+    ],
+    "video_latent": [
+     1,
+     24,
+     6,
+     20,
+     32
+    ],
+    "audio_latent": [
+     1,
+     32,
+     2,
+     30
+    ],
+    "frames": [
+     1,
+     18,
+     320,
+     512,
+     3
+    ],
+    "waveform": [
+     1,
+     2,
+     24000
+    ]
+   },
+   "finite_and_nonzero": {
+    "conditioning": true,
+    "video_latent": true,
+    "audio_latent": true,
+    "frames": true,
+    "waveform": true
+   },
+   "non_runtime_loaded_models": [],
+   "pool_after_te": {
+    "weights_bytes": 6752829440,
+    "weight_ring_bytes": 603979776,
+    "workspace_bytes": 73400320,
+    "library_bytes": 67108864,
+    "exportable_bytes": 0,
+    "unclassified_bytes": 0,
+    "spare_bytes": 0,
+    "peak_bytes": 7633633280,
+    "driver_calls": 5109,
+    "refused": 0,
+    "reclaimed_bytes": 5370806272,
+    "kernel_fallback_bytes": 0,
+    "free_bytes": 137428992,
+    "context_allocated_bytes": 7566524416
+   },
+   "pool_after_sample": {
+    "weights_bytes": 6692012032,
+    "weight_ring_bytes": 536870912,
+    "workspace_bytes": 228589568,
+    "library_bytes": 67108864,
+    "exportable_bytes": 0,
+    "unclassified_bytes": 0,
+    "spare_bytes": 0,
+    "peak_bytes": 7633633280,
+    "driver_calls": 11894,
+    "refused": 0,
+    "reclaimed_bytes": 5611978752,
+    "kernel_fallback_bytes": 0,
+    "free_bytes": 61931520,
+    "context_allocated_bytes": 7593787392
+   },
+   "pool_end": {
+    "weights_bytes": 5236588544,
+    "weight_ring_bytes": 847249408,
+    "workspace_bytes": 692060160,
+    "library_bytes": 67108864,
+    "exportable_bytes": 0,
+    "unclassified_bytes": 0,
+    "spare_bytes": 0,
+    "peak_bytes": 7633633280,
+    "driver_calls": 37540,
+    "refused": 0,
+    "reclaimed_bytes": 11949572096,
+    "kernel_fallback_bytes": 0,
+    "free_bytes": 735117312,
+    "context_allocated_bytes": 6912212992
+   }
+  }
+ },
+ "against_whole_card": {
+  "cond": {
+   "equal": true,
+   "max_abs_difference": 0.0
+  },
+  "v_lat": {
+   "equal": true,
+   "max_abs_difference": 0.0
+  },
+  "a_lat": {
+   "equal": true,
+   "max_abs_difference": 0.0
+  },
+  "frames": {
+   "equal": true,
+   "max_abs_difference": 0.0
+  },
+  "waveform": {
+   "equal": true,
+   "max_abs_difference": 0.0
+  }
+ },
+ "failures": [],
+ "passed": true
+}
