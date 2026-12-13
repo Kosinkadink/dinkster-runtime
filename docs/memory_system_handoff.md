@@ -49,9 +49,8 @@ Known and left alone: the CLI sample path (`sample_minimax_h3_with_options` in `
 
 ## Stacked branch: MiniMax-H3 text encoder and VAEs
 
-Head `d0be05c` (uncompiled merge, see above). Against ComfyUI's own pieces, one step, stock template: text encoder 0.99998 without keyframes; video and audio VAE decode 1.000000 and 0.999999; keyframe latents 0.99998. Open:
+Head `d0be05c` (uncompiled merge, see above). Against ComfyUI's own pieces, one step, stock template: text encoder 0.99998 without keyframes; video and audio VAE decode 1.000000 and 0.999999; keyframe latents 0.99998. Routed pieces give way to ComfyUI (`0922056`): the text encoder's and VAE decoders' engines join ComfyUI's list of loaded models when they are routed, so ComfyUI can ask them for memory, and torch's first kernel and matrix product (about 226 MiB) run before the engines place their weights. Open:
 
-- **Routed pieces give way to ComfyUI** (`0922056`): the text encoder's and VAE decoders' engines join ComfyUI's list of loaded models when they are routed, so ComfyUI can ask them for memory, and torch's first kernel and matrix product (about 226 MiB) run before the engines place their weights.
 - **The text encoder does not fit at 3.1 GiB left**: the language model's workspace holds whole-sequence activation buffers (about 430 to 540 MiB). Fix: run the large layers in fixed-size token chunks, the same at every level so values do not depend on memory. Marking the combined q/k/v and gate/up layers as operations is done (`776682b`); the token chunking in `qwen3_vl.rs`, whose workspace sizes buffers by the whole `seq_len`, is not started.
 - **The video decoder's frames at 8 GiB differ from the whole card's** (largest difference 0.00635), because it picks its tile batch from free memory. Fix the same way as the frame encoder: fixed tile batch (`minimax_video_vae.rs`, `ManagedWorkspace::pick`). Not started.
 - **The text encoder's keyframe gap is ComfyUI's**: the runtime's vision tower matches a float64 CPU reference to 1e-4, while ComfyUI's live run is 2% off. The exact reference is ComfyUI with `--fp32-text-enc`; ask the owner before making it the test's reference.
