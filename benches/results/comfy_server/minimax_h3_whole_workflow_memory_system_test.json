@@ -1,0 +1,320 @@
+{
+ "test": "the device memory system on the whole MiniMax-H3 workflow (text encoder, vision tower, diffusion model, video VAE, audio VAE)",
+ "date_utc": "2026-12-13T20:29:48Z",
+ "command": "benches/comfy_server/whole_workflow_memory_system_test.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_te_vae.so --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --port 8540 --out-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/te-vae/benches/results/comfy_server --reuse-pieces-receipts",
+ "dinkster_runtime_commit": "3c12a2d3a0115d2356447e379fd69f9d24092336",
+ "comfyui_commit": "9088485f9e8b7df968a10e4a5d6b80266285e596",
+ "ffi_lib_sha256": "6dc2ea6718e1ab52180cfbcbb6a11dc74a72c464876f8010983efcd752232f35",
+ "source_counts": {
+  "minimax_h3.rs: VmmAllocation::alloc": 0,
+  "minimax_h3.rs: free or budgeted device memory": 0,
+  "qwen3_vl.rs: VmmAllocation::alloc": 0,
+  "qwen3_vl.rs: free or budgeted device memory": 0,
+  "qwen3_vl_vision.rs: VmmAllocation::alloc": 0,
+  "qwen3_vl_vision.rs: free or budgeted device memory": 0,
+  "minimax_video_vae.rs: VmmAllocation::alloc": 0,
+  "minimax_video_vae.rs: free or budgeted device memory": 0,
+  "minimax_video_vae_encode.rs: VmmAllocation::alloc": 0,
+  "minimax_video_vae_encode.rs: free or budgeted device memory": 0,
+  "minimax_audio_vae.rs: VmmAllocation::alloc": 0,
+  "minimax_audio_vae.rs: free or budgeted device memory": 0,
+  "adapter_hooks.rs: VmmAllocation::alloc": 0,
+  "budget, allocated or free counters read on the arena's path": 0
+ },
+ "levels": {
+  "8gib": {
+   "device_memory_left_gib": 8.0,
+   "comfy_step_ms": 2404.800037969835,
+   "runtime_step_ms": 2359.7126520471647,
+   "comfy_second_prompt_s": 54.85622774111107,
+   "runtime_second_prompt_s": 57.702096672030166,
+   "tolerance_ms": 24.04800037969835,
+   "verdict": "runtime faster",
+   "runtime_pool_refused": [
+    0
+   ]
+  },
+  "whole_card": {
+   "device_memory_left_gib": null,
+   "comfy_step_ms": 2453.8772609084845,
+   "runtime_step_ms": 2340.3951940126717,
+   "comfy_second_prompt_s": 54.027694585965946,
+   "runtime_second_prompt_s": 55.23688055900857,
+   "tolerance_ms": 24.538772609084845,
+   "verdict": "runtime faster",
+   "runtime_pool_refused": [
+    0
+   ]
+  },
+  "31gib": {
+   "device_memory_left_gib": 31.0,
+   "comfy_step_ms": 2458.1951844738796,
+   "runtime_step_ms": 2343.596144928597,
+   "comfy_second_prompt_s": 54.20528914500028,
+   "runtime_second_prompt_s": 55.81725195096806,
+   "tolerance_ms": 24.581951844738796,
+   "verdict": "runtime faster",
+   "runtime_pool_refused": [
+    0
+   ]
+  },
+  "15gib": {
+   "device_memory_left_gib": 15.0,
+   "comfy_step_ms": 2470.0432964600623,
+   "runtime_step_ms": 2378.404389601201,
+   "comfy_second_prompt_s": 55.38201358681545,
+   "runtime_second_prompt_s": 55.83749026898295,
+   "tolerance_ms": 24.700432964600623,
+   "verdict": "runtime faster",
+   "runtime_pool_refused": [
+    0
+   ]
+  },
+  "3.1gib": {
+   "device_memory_left_gib": 3.1,
+   "comfy_step_ms": 2469.9831599136814,
+   "runtime_step_ms": 2387.4811644200236,
+   "comfy_second_prompt_s": 56.79582186904736,
+   "runtime_second_prompt_s": 63.5021962900646,
+   "tolerance_ms": 24.699831599136814,
+   "verdict": "runtime faster",
+   "runtime_pool_refused": [
+    0
+   ]
+  },
+  "one_block_does_not_fit": {
+   "device_memory_left_gib": 2.84,
+   "worked_out_from": {
+    "held_beside_the_weights_at_8gib_bytes": 2780102656,
+    "largest_block_bytes": 385617696,
+    "largest_operation_bytes": 154140672
+   },
+   "runtime_step_ms": 4152.439656550996,
+   "runtime_second_prompt_s": 96.64794293814339,
+   "runtime_pool_refused": [
+    0
+   ],
+   "server_said": [
+    "weight arena: 132 MiB of device memory is less than the largest block of 372 MiB, so weights are read one operation at a time: 100 MiB resident, ring 32 MiB"
+   ]
+  }
+ },
+ "pieces_fidelity": {
+  "no_keyframes": {
+   "pieces": {
+    "text_encoder": {
+     "cosine_similarity": 0.9999774215869237,
+     "relative_rms_error": 0.011503680735236561
+    },
+    "video_vae": {
+     "cosine_similarity": 0.9999999450604925,
+     "relative_rms_error": 0.00033560623425913776
+    },
+    "audio_vae": {
+     "cosine_similarity": 0.9999990768851362,
+     "relative_rms_error": 0.0013649358568077914
+    },
+    "all_pieces": {
+     "conditioning": {
+      "cosine_similarity": 0.9999774215869237,
+      "relative_rms_error": 0.011503680735236561
+     },
+     "frames": {
+      "cosine_similarity": 0.9996391086992233,
+      "relative_rms_error": 0.030570457982259158
+     },
+     "waveform": {
+      "cosine_similarity": 0.9873549040302915,
+      "relative_rms_error": 0.4211005392619397
+     }
+    },
+    "all_pieces_8gib_left": {
+     "conditioning": {
+      "cosine_similarity": 0.9999774215869237,
+      "relative_rms_error": 0.011503680735236561
+     },
+     "frames": {
+      "cosine_similarity": 0.9996391086992233,
+      "relative_rms_error": 0.030570457982259158
+     },
+     "waveform": {
+      "cosine_similarity": 0.9873549040302915,
+      "relative_rms_error": 0.4211005392619397
+     }
+    },
+    "all_pieces_3.1gib_left": {
+     "conditioning": {
+      "cosine_similarity": 0.9999774215869237,
+      "relative_rms_error": 0.011503680735236561
+     },
+     "frames": {
+      "cosine_similarity": 0.9996391086992233,
+      "relative_rms_error": 0.030570457982259158
+     },
+     "waveform": {
+      "cosine_similarity": 0.9873549040302915,
+      "relative_rms_error": 0.4211005392619397
+     }
+    }
+   },
+   "against_whole_card": {
+    "all_pieces_8gib_left": {
+     "conditioning": {
+      "equal": true,
+      "max_abs_difference": 0.0,
+      "relative_rms_error": 0.0
+     },
+     "frames": {
+      "equal": true,
+      "max_abs_difference": 0.0,
+      "relative_rms_error": 0.0
+     },
+     "waveform": {
+      "equal": true,
+      "max_abs_difference": 0.0,
+      "relative_rms_error": 0.0
+     }
+    },
+    "all_pieces_3.1gib_left": {
+     "conditioning": {
+      "equal": true,
+      "max_abs_difference": 0.0,
+      "relative_rms_error": 0.0
+     },
+     "frames": {
+      "equal": true,
+      "max_abs_difference": 0.0,
+      "relative_rms_error": 0.0
+     },
+     "waveform": {
+      "equal": true,
+      "max_abs_difference": 0.0,
+      "relative_rms_error": 0.0
+     }
+    }
+   }
+  },
+  "keyframes_against_fp32_text_enc": {
+   "pieces": {
+    "text_encoder": {
+     "cosine_similarity": 0.9984416690415125,
+     "relative_rms_error": 0.057052964647755486
+    },
+    "video_vae": {
+     "cosine_similarity": 0.9991149295279942,
+     "relative_rms_error": 0.04206910947888118
+    },
+    "audio_vae": {
+     "cosine_similarity": 0.9999750640532706,
+     "relative_rms_error": 0.007062234135248094
+    },
+    "video_vae_keyframes": {
+     "cosine_similarity": 0.9999778322622517,
+     "relative_rms_error": 0.006737453762676254
+    },
+    "all_pieces": {
+     "conditioning": {
+      "cosine_similarity": 0.9984416690415125,
+      "relative_rms_error": 0.057052964647755486
+     },
+     "frames": {
+      "cosine_similarity": 0.9988804309949035,
+      "relative_rms_error": 0.0477380764531615
+     },
+     "waveform": {
+      "cosine_similarity": 0.9314985650700207,
+      "relative_rms_error": 0.3681229679750797
+     },
+     "keyframe_latents": {
+      "cosine_similarity": 0.9999778322622517,
+      "relative_rms_error": 0.006737453762676254
+     }
+    },
+    "all_pieces_8gib_left": {
+     "conditioning": {
+      "cosine_similarity": 0.9984416690415125,
+      "relative_rms_error": 0.057052964647755486
+     },
+     "frames": {
+      "cosine_similarity": 0.9988804309949035,
+      "relative_rms_error": 0.0477380764531615
+     },
+     "waveform": {
+      "cosine_similarity": 0.9314985650700207,
+      "relative_rms_error": 0.3681229679750797
+     },
+     "keyframe_latents": {
+      "cosine_similarity": 0.9999778322622517,
+      "relative_rms_error": 0.006737453762676254
+     }
+    },
+    "all_pieces_3.1gib_left": {
+     "conditioning": {
+      "cosine_similarity": 0.9984416690415125,
+      "relative_rms_error": 0.057052964647755486
+     },
+     "frames": {
+      "cosine_similarity": 0.9988804309949035,
+      "relative_rms_error": 0.0477380764531615
+     },
+     "waveform": {
+      "cosine_similarity": 0.9314985650700207,
+      "relative_rms_error": 0.3681229679750797
+     },
+     "keyframe_latents": {
+      "cosine_similarity": 0.9999778322622517,
+      "relative_rms_error": 0.006737453762676254
+     }
+    }
+   },
+   "against_whole_card": {
+    "all_pieces_8gib_left": {
+     "conditioning": {
+      "equal": true,
+      "max_abs_difference": 0.0,
+      "relative_rms_error": 0.0
+     },
+     "frames": {
+      "equal": true,
+      "max_abs_difference": 0.0,
+      "relative_rms_error": 0.0
+     },
+     "waveform": {
+      "equal": true,
+      "max_abs_difference": 0.0,
+      "relative_rms_error": 0.0
+     },
+     "keyframe_latents": {
+      "equal": true,
+      "max_abs_difference": 0.0,
+      "relative_rms_error": 0.0
+     }
+    },
+    "all_pieces_3.1gib_left": {
+     "conditioning": {
+      "equal": true,
+      "max_abs_difference": 0.0,
+      "relative_rms_error": 0.0
+     },
+     "frames": {
+      "equal": true,
+      "max_abs_difference": 0.0,
+      "relative_rms_error": 0.0
+     },
+     "waveform": {
+      "equal": true,
+      "max_abs_difference": 0.0,
+      "relative_rms_error": 0.0
+     },
+     "keyframe_latents": {
+      "equal": true,
+      "max_abs_difference": 0.0,
+      "relative_rms_error": 0.0
+     }
+    }
+   }
+  }
+ },
+ "failures": [],
+ "passed": true
+}
