@@ -1698,8 +1698,14 @@ pub fn pack_linear(
 ) -> Result<LinearSpec> {
     let start = builder.next_offset();
     let spec = pack_linear_pieces(st, prefix, compute_dtype, lora, builder)?;
-    // `exec_linear` announces a spec by its weight; a spec without one is never streamed
-    // by operation.
+    note_linear_op(builder, start, &spec);
+    Ok(spec)
+}
+
+/// Marks what was packed from `start` as the operation `spec` runs, so that a weight arena
+/// can read it on its own. `exec_linear` announces a spec by its weight; a spec without one
+/// is never streamed by operation.
+fn note_linear_op(builder: &mut impl BlobSink, start: usize, spec: &LinearSpec) {
     if spec.weight_offset().is_some() {
         if spec.reads_weight_in_row_tiles() {
             builder.note_row_tiled_op(start, builder.next_offset());
@@ -1707,7 +1713,6 @@ pub fn pack_linear(
             builder.note_op(start, builder.next_offset());
         }
     }
-    Ok(spec)
 }
 
 fn pack_linear_pieces(
@@ -2305,6 +2310,18 @@ pub fn pack_combined_linears<S: BlobSink>(
     if prefixes.len() == 1 {
         return pack_linear(st, prefixes[0], compute_dtype, None, builder);
     }
+    let start = builder.next_offset();
+    let spec = pack_combined_linear_pieces(st, prefixes, compute_dtype, builder)?;
+    note_linear_op(builder, start, &spec);
+    Ok(spec)
+}
+
+fn pack_combined_linear_pieces<S: BlobSink>(
+    st: &SafetensorsFile,
+    prefixes: &[&str],
+    compute_dtype: DType,
+    builder: &mut S,
+) -> Result<LinearSpec> {
     let first_spec = st.module_quant_spec(prefixes[0])?;
     let (_, in_features) = st.linear_logical_shape(prefixes[0])?;
     let any_bias = prefixes.iter().any(|p| st.contains(&format!("{p}.bias")));
