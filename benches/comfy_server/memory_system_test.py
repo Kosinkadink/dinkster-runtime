@@ -25,9 +25,12 @@ device memory left for weights. Then runs the single-step fidelity comparison
   measured once at each level, and two medians are equal when they differ by no more than 1%
   of the larger (`client.tolerance_ms`). At the further level the step time is reported,
   beside one run of stock ComfyUI there, which is not a condition and may not finish.
-- With a LoRA attached (`--lora`, strength 1.0), on the whole card and with 8 GiB left, the
-  pool held nothing unclassified, refused nothing, and single-step fidelity is no lower than
-  `--lora-floor` records for that level.
+- With a LoRA attached (`--lora`, strength 1.0), on the whole card, with 8 GiB left, and at
+  the further level, the pool held nothing unclassified, refused nothing, and single-step
+  fidelity is no lower than `--lora-floor` records.
+- With and without the LoRA, the runtime's single-step output with 8 GiB left and at the
+  further level is equal, value for value, to its output with the whole card: how much
+  device memory is left decides where weights are and never what is computed.
 - `crates/dinkster-models/src/minimax_h3.rs` and the adapter hooks it attaches contain no
   `VmmAllocation::alloc`, the model makes no use of free or budgeted device memory, and the streamer, arena, and workspace code its path goes
   through reads no budget, allocated, or free counter of the backend itself.
@@ -199,6 +202,12 @@ def main() -> None:
                     failures.append(f"{what}, {side}, tensor {n}: cosine similarity {now['cosine_similarity']:.10f} is below the floor {was['cosine_similarity']:.10f}")
             check_samples(f"{what}, {side}", fidelity["runtime_pool"][side], [])
 
+    def check_same_at_every_level(what: str, fidelity: dict) -> None:
+        for side, tensors in fidelity["against_whole_card"].items():
+            for n, t in enumerate(tensors):
+                if not t["equal"]:
+                    failures.append(f"{what}, {side}, tensor {n}: differs from the whole card's output, by up to {t['max_abs_difference']:.3g}")
+
     def check_samples(where: str, end: dict, mid: list[dict]) -> None:
         """`end` is the pool after the work, `mid` its state while a sampler ran."""
         if end["refused"]:
@@ -307,23 +316,25 @@ def main() -> None:
     fidelity = json.loads(fidelity_out.read_text())
     fidelity_sides = ["runtime", "runtime_8gib_left", f"runtime_{further_gib:g}gib_left"]
     check_fidelity("fidelity", fidelity, fidelity_sides, floor)
+    check_same_at_every_level("fidelity", fidelity)
     further_log = (fidelity_out.parent / (fidelity_out.stem + "_logs") / f"{fidelity_sides[2]}.server.log").read_text(errors="replace")
     if "weights are read one operation at a time" not in further_log:
         failures.append(f"fidelity at {further_gib} GiB left did not read weights one operation at a time")
 
-    # With a LoRA attached, on the whole card and at 8 GiB left: its weights are the model's,
-    # so the pool must hold nothing unclassified, and the output must be what it was.
+    # With a LoRA attached, at the same levels: its weights are the model's, so the pool must
+    # hold nothing unclassified, and the output must be what it was.
     lora_floor = json.loads(Path(args.lora_floor).read_text())
     lora_out = out_dir / "minimax_h3_fidelity_lora_1.json"
     run([
         args.python, str(HERE / "fidelity.py"), "--comfy-dir", args.comfy_dir, "--models-dir", args.models_dir,
         "--workflow", str(workflow), "--reference", args.reference, "--ffi-lib", args.ffi_lib, "--port", str(args.port + 100),
         "--set", "sigmas.steps=1", "--set", f"unet.unet_name={json.dumps(args.fidelity_checkpoint)}", "--out", str(lora_out),
-        "--lora", args.lora, "--lora-strength", "1.0", "--runtime-left-gib", "8",
+        "--lora", args.lora, "--lora-strength", "1.0", "--runtime-left-gib", "8", "--runtime-left-gib", str(further_gib),
     ])
     lora_fidelity = json.loads(lora_out.read_text())
-    lora_sides = ["runtime", "runtime_8gib_left"]
+    lora_sides = fidelity_sides
     check_fidelity("fidelity with a LoRA", lora_fidelity, lora_sides, lora_floor)
+    check_same_at_every_level("fidelity with a LoRA", lora_fidelity)
 
     result = {
         "test": "the device memory system on the MiniMax-H3 diffusion model",
@@ -336,13 +347,15 @@ def main() -> None:
         "levels": levels,
         "fidelity": {
             **{side: fidelity["fidelity"][side] for side in fidelity_sides},
+            "against_whole_card": fidelity["against_whole_card"],
             "floor": floor["fidelity"]["runtime"],
             "floor_receipt": str(Path(args.fidelity_floor).name),
         },
         "fidelity_with_a_lora": {
             **{side: lora_fidelity["fidelity"][side] for side in lora_sides},
+            "against_whole_card": lora_fidelity["against_whole_card"],
             "pool": {side: lora_fidelity["runtime_pool"][side] for side in lora_sides},
-            "floor": {side: lora_floor["fidelity"][side] for side in lora_sides},
+            "floor": lora_floor["fidelity"]["runtime"],
             "floor_receipt": str(Path(args.lora_floor).name),
         },
         "failures": failures,
