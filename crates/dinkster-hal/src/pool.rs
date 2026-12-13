@@ -293,7 +293,13 @@ impl PhysicalVmmPool {
     /// application is asked first: what it keeps loaded is not in use, and giving it up
     /// costs the running model nothing. With the device idle it is the host that asks, so
     /// only the registered holders are asked, newest first.
-    pub(crate) fn reclaim(&self, bytes: usize, idle: bool, only_ctx: Option<usize>) -> usize {
+    pub(crate) fn reclaim(
+        &self,
+        bytes: usize,
+        idle: bool,
+        only_be: Option<&CudaBackend>,
+    ) -> usize {
+        let only_ctx = only_be.map(ctx_key);
         let holders: Vec<Arc<dyn VramReclaimer>> = {
             let list = self.holders.lock().unwrap();
             list.iter()
@@ -303,10 +309,17 @@ impl PhysicalVmmPool {
                 .collect()
         };
         let mut freed = 0usize;
-        if !idle && only_ctx.is_none() {
+        if !idle {
             let host = self.host_reclaimer.lock().unwrap().clone();
             if let Some(host) = host {
-                freed += host(bytes);
+                match only_be {
+                    None => freed += host(bytes),
+                    Some(be) => {
+                        let before = be.allocated_vram_bytes();
+                        let _ = host(bytes);
+                        freed += before.saturating_sub(be.allocated_vram_bytes());
+                    }
+                }
             }
         }
         for holder in &holders {
@@ -331,8 +344,8 @@ impl PhysicalVmmPool {
         let budget_left = be
             .vram_budget_bytes()
             .saturating_sub(be.allocated_vram_bytes());
-        let only_ctx = (budget_left < be.free_hardware_vram_bytes()).then(|| ctx_key(be));
-        self.reclaim(bytes, idle, only_ctx)
+        let only_be = (budget_left < be.free_hardware_vram_bytes()).then_some(be);
+        self.reclaim(bytes, idle, only_be)
     }
 
     /// Asks for `bytes` for a model of `be` that is about to run and holds no addresses yet.
@@ -381,14 +394,14 @@ impl PhysicalVmmPool {
             let budget_left = be
                 .vram_budget_bytes()
                 .saturating_sub(be.allocated_vram_bytes());
-            let only_ctx = (budget_left < be.free_hardware_vram_bytes()).then(|| ctx_key(be));
+            let only_be = (budget_left < be.free_hardware_vram_bytes()).then_some(be);
             let page = self.page_bytes(be);
             let keep = if span_bytes == page {
                 (bytes / page) * page
             } else {
                 0
             };
-            self.make_room(be, bytes - free, keep, only_ctx);
+            self.make_room(be, bytes - free, keep, only_be);
         }
         PoolRequest { pool: self, be }
     }
@@ -400,10 +413,10 @@ impl PhysicalVmmPool {
         be: &CudaBackend,
         short: usize,
         keep: usize,
-        only_ctx: Option<usize>,
+        only_be: Option<&CudaBackend>,
     ) -> usize {
         self.state.lock().unwrap().wanted = Some((ctx_key(be), keep));
-        let freed = self.reclaim(short, false, only_ctx);
+        let freed = self.reclaim(short, false, only_be);
         // Pages unmapped from here on are not part of the request.
         self.state.lock().unwrap().wanted = None;
         freed
@@ -535,11 +548,11 @@ impl PhysicalVmmPool {
                 continue;
             }
             // A budget refusal is answered only by this backend's own holders.
-            let only_ctx = (rc == -100).then(|| ctx_key(be));
+            let only_be = (rc == -100).then_some(be);
             let page = self.page_bytes(be);
             let keep = if bytes == page { bytes } else { 0 };
             let freed = if *asked < 4 {
-                self.make_room(be, bytes + 2 * be.vmm_granularity(), keep, only_ctx)
+                self.make_room(be, bytes + 2 * be.vmm_granularity(), keep, only_be)
             } else {
                 0
             };
