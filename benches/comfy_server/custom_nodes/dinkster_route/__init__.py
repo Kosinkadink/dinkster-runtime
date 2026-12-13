@@ -106,3 +106,65 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "DinksterRuntimeRoute": "Route Model Through dinkster-runtime",
     "DinksterSaveLatentTensors": "Save Latent Tensors For Fidelity",
 }
+
+
+def _trace_stock_memory(path: str) -> None:
+    """Writes, every 50 ms, what stock ComfyUI holds on the device: comfy-aimdo's total, the
+    model weights resident in its address ranges, the buffers weights pass through on
+    their way to an operation, the memory its compiled model graphs own (activations), and
+    PyTorch's own allocations. The total less the resident weights and the transit buffers
+    is what ComfyUI holds beside the weights, the figure the runtime's workspace is compared
+    with.
+
+    A compiled model graph is read by the thread that owns it, when it closes a scope:
+    another thread that held the graph could become the one that destroys it, outside the
+    device context it was made in."""
+    import threading
+    import time
+
+    import comfy.model_prefetch as prefetch
+
+    graphs: dict[int, tuple[int, int]] = {}
+    end_scope = prefetch.malloc_graph_end
+
+    def end_scope_and_note() -> None:
+        graph = prefetch.MALLOC_GRAPHS.get(threading.get_ident())
+        if graph is not None:
+            graphs[threading.get_ident()] = (graph.physical_bytes, graph.peak_used)
+        end_scope()
+
+    prefetch.malloc_graph_end = end_scope_and_note
+
+    def run() -> None:
+        import comfy.model_management as mm
+        import comfy_aimdo.control
+        import torch
+
+        with open(path, "w", buffering=1) as out:
+            out.write("t_s,aimdo_total,weights_resident,transit_buffers,graph_physical,graph_peak_used,torch_allocated,torch_reserved,models\n")
+            while True:
+                weights, names = 0, []
+                try:
+                    for loaded in list(mm.current_loaded_models):
+                        patcher = loaded.model
+                        if patcher is None:
+                            continue
+                        for vbar in getattr(patcher.model, "dynamic_vbars", {}).values():
+                            size = vbar.loaded_size()
+                            weights += size
+                            names.append(f"{type(patcher.model).__name__}={size}")
+                    loaded = patcher = None
+                    transit = sum(b.size() for b in list(mm.STREAM_AIMDO_CAST_BUFFERS.values()))
+                    noted = list(graphs.values())
+                    out.write(f"{time.time():.3f},{comfy_aimdo.control.get_total_vram_usage()},{weights},{transit},"
+                              f"{sum(g[0] for g in noted)},{sum(g[1] for g in noted)},"
+                              f"{torch.cuda.memory_allocated()},{torch.cuda.memory_reserved()},{' '.join(names)}\n")
+                except Exception as e:  # a model unloading mid-read; the next sample is whole
+                    out.write(f"{time.time():.3f},error,{type(e).__name__}: {e}\n")
+                time.sleep(0.05)
+
+    threading.Thread(target=run, name="stock-memory-trace", daemon=True).start()
+
+
+if os.environ.get("DINKSTER_BENCH_STOCK_MEMORY_TRACE"):
+    _trace_stock_memory(os.environ["DINKSTER_BENCH_STOCK_MEMORY_TRACE"])

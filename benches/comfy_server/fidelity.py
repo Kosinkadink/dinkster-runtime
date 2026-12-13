@@ -183,6 +183,8 @@ def main() -> None:
     ap.add_argument("--lora-strength", type=float, default=1.0)
     ap.add_argument("--runtime-left-gib", type=float, action="append", default=[],
                     help="also run the runtime side with this much device memory left; may be given more than once")
+    ap.add_argument("--runtime-only", action="store_true",
+                    help="skip the reference and stock ComfyUI; only compare the runtime's levels with its whole-card output")
     ap.add_argument("--context-windows", metavar="LENGTH,OVERLAP",
                     help="every side samples in context windows over the latent's frames (ContextWindowsManual)")
     ap.add_argument("--runtime-python", default=str(HERE.parent.parent / "python"),
@@ -223,7 +225,8 @@ def main() -> None:
     latents = {}
     pools = {}
     # (name in the receipt, side, device memory left)
-    runs = [("reference", "reference", None), ("comfy", "comfy", None), ("runtime", "runtime", None)]
+    runs = [] if args.runtime_only else [("reference", "reference", None), ("comfy", "comfy", None)]
+    runs.append(("runtime", "runtime", None))
     runs += [(f"runtime_{left:g}gib_left", "runtime", left) for left in args.runtime_left_gib]
     for name, side, left in runs:
         side_spec = json.loads(json.dumps(spec))
@@ -234,7 +237,7 @@ def main() -> None:
         print(f"{name}: latent tensors of {[t.numel() for t in latents[name]]} values", flush=True)
 
     result = {}
-    for side in [name for name, _, _ in runs[1:]]:
+    for side in [name for name, _, _ in runs if name != "reference" and not args.runtime_only]:
         result[side] = [
             {
                 "cosine_similarity": float(torch.dot(x, ref) / (x.norm() * ref.norm())),
@@ -244,6 +247,21 @@ def main() -> None:
         ]
         for i, r in enumerate(result[side]):
             print(f"{side}, latent tensor {i}: cosine similarity {r['cosine_similarity']:.5f}, relative error {r['relative_rms_error']:.4f}")
+    # How much device memory is left decides where weights are, never what is computed: each
+    # level's output is compared with the whole card's value for value.
+    against_whole_card = {}
+    for side in [name for name, _, left in runs if left is not None]:
+        against_whole_card[side] = [
+            {
+                "equal": bool(torch.equal(x, whole)),
+                "max_abs_difference": float((x - whole).abs().max()),
+                "relative_rms_error": float((x - whole).norm() / whole.norm()),
+            }
+            for x, whole in zip(latents[side], latents["runtime"])
+        ]
+        for i, r in enumerate(against_whole_card[side]):
+            print(f"{side}, latent tensor {i}: {'equal to' if r['equal'] else 'DIFFERS from'} the whole card's, "
+                  f"largest difference {r['max_abs_difference']:.3g}, relative error {r['relative_rms_error']:.3g}")
     receipt = {
         "workflow": spec["name"],
         "date_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -255,6 +273,7 @@ def main() -> None:
         "runtime_pool": {name: pool for name, pool in pools.items() if pool is not None},
         "seed": args.seed,
         "fidelity": result,
+        "against_whole_card": against_whole_card,
     }
     out.write_text(json.dumps(receipt, indent=2) + "\n")
 
