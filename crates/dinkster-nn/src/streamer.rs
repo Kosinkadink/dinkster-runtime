@@ -328,8 +328,16 @@ impl BlockStreamer {
             .max()
             .unwrap_or(4096)
             .max(4096);
-        let dma_done = [GpuEvent::new()?, GpuEvent::new()?, GpuEvent::new()?];
-        let compute_done = [GpuEvent::new()?, GpuEvent::new()?, GpuEvent::new()?];
+        let dma_done = [
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+        ];
+        let compute_done = [
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+        ];
         let mut ping_pong = [
             PinnedHostBuffer::alloc(max_raw_cap)?,
             PinnedHostBuffer::alloc(max_raw_cap)?,
@@ -603,7 +611,7 @@ impl BlockStreamer {
                 .max()
                 .unwrap_or(4096)
                 .max(4096);
-            let done = [GpuEvent::new()?, GpuEvent::new()?];
+            let done = [GpuEvent::new_on(backend)?, GpuEvent::new_on(backend)?];
             let mut ping_pong = [
                 PinnedHostBuffer::alloc(max_raw_cap)?,
                 PinnedHostBuffer::alloc(max_raw_cap)?,
@@ -701,8 +709,16 @@ impl BlockStreamer {
                 offloaded_pinned: None,
                 offloaded_blobs: Vec::new(),
                 parked_mirror: None,
-                dma_done: [GpuEvent::new()?, GpuEvent::new()?, GpuEvent::new()?],
-                compute_done: [GpuEvent::new()?, GpuEvent::new()?, GpuEvent::new()?],
+                dma_done: [
+                    GpuEvent::new_on(backend)?,
+                    GpuEvent::new_on(backend)?,
+                    GpuEvent::new_on(backend)?,
+                ],
+                compute_done: [
+                    GpuEvent::new_on(backend)?,
+                    GpuEvent::new_on(backend)?,
+                    GpuEvent::new_on(backend)?,
+                ],
                 graph_buckets: Vec::new(),
                 graph_tick: 0,
                 residency_epoch: 0,
@@ -740,8 +756,16 @@ impl BlockStreamer {
         let align_vmm = |b: usize| ((b.max(256) + gran - 1) / gran) * gran;
         let max_block_aligned = align_vmm(max_block_raw_len);
 
-        let dma_done = [GpuEvent::new()?, GpuEvent::new()?, GpuEvent::new()?];
-        let compute_done = [GpuEvent::new()?, GpuEvent::new()?, GpuEvent::new()?];
+        let dma_done = [
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+        ];
+        let compute_done = [
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+        ];
 
         if tail_blobs.is_empty() {
             return Ok(Self {
@@ -855,8 +879,16 @@ impl BlockStreamer {
         let align_vmm = |b: usize| ((b.max(256) + gran - 1) / gran) * gran;
         let max_block_aligned = align_vmm(max_block_raw_len);
 
-        let dma_done = [GpuEvent::new()?, GpuEvent::new()?, GpuEvent::new()?];
-        let compute_done = [GpuEvent::new()?, GpuEvent::new()?, GpuEvent::new()?];
+        let dma_done = [
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+        ];
+        let compute_done = [
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+        ];
 
         if tail_blobs.is_empty() {
             return Ok(Self {
@@ -1019,8 +1051,16 @@ impl BlockStreamer {
             Vec::new()
         };
 
-        let dma_done = [GpuEvent::new()?, GpuEvent::new()?, GpuEvent::new()?];
-        let compute_done = [GpuEvent::new()?, GpuEvent::new()?, GpuEvent::new()?];
+        let dma_done = [
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+        ];
+        let compute_done = [
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+        ];
 
         let mut ping_pong = [
             PinnedHostBuffer::alloc(max_raw_len)?,
@@ -1223,6 +1263,8 @@ impl BlockStreamer {
             if a.epoch() != self.arena_epoch {
                 self.arena_epoch = a.epoch();
                 self.residency_epoch = self.residency_epoch.wrapping_add(1);
+                self.graph_buckets.clear();
+                self.graph_tick = 0;
             }
             self.num_resident = a.resident_prefix();
         }

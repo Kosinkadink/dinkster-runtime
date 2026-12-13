@@ -2425,7 +2425,7 @@ impl MappedPortableBuffer {
 impl Drop for MappedPortableBuffer {
     fn drop(&mut self) {
         if !self.host_ptr.is_null() {
-            unsafe { (self.hal.host_free_pinned)(self.host_ptr as *mut c_void) };
+            unsafe { (self.hal.host_free_pinned_sized)(self.host_ptr as *mut c_void, self.len) };
         }
     }
 }

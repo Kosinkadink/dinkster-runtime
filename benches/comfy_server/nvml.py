@@ -1,5 +1,6 @@
 """The two NVML readings the comparison needs, through the driver's library and no package."""
 import ctypes
+import os
 
 
 class _Memory(ctypes.Structure):
@@ -15,11 +16,29 @@ class _Process(ctypes.Structure):
     ]
 
 
+_NVML_VALUE_NOT_AVAILABLE = 0xFFFFFFFFFFFFFFFF
+
+
+def _load_nvml() -> ctypes.CDLL:
+    if os.name == "nt":
+        for cand in (
+            "nvml.dll",
+            r"C:\Windows\System32\nvml.dll",
+            r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll",
+        ):
+            try:
+                return ctypes.CDLL(cand)
+            except OSError:
+                continue
+        raise RuntimeError("Could not load nvml.dll on Windows")
+    return ctypes.CDLL("libnvidia-ml.so.1")
+
+
 class Device:
     """One GPU, by the UUID `nvidia-smi -L` prints (`GPU-...`)."""
 
     def __init__(self, uuid: str) -> None:
-        self._lib = ctypes.CDLL("libnvidia-ml.so.1")
+        self._lib = _load_nvml()
         self._check(self._lib.nvmlInit_v2())
         self._handle = ctypes.c_void_p()
         self._check(self._lib.nvmlDeviceGetHandleByUUID(uuid.encode(), ctypes.byref(self._handle)))
@@ -39,7 +58,11 @@ class Device:
         count = ctypes.c_uint(64)
         procs = (_Process * 64)()
         self._check(self._lib.nvmlDeviceGetComputeRunningProcesses_v3(self._handle, ctypes.byref(count), procs))
-        return sum(int(p.used) for p in procs[: count.value] if p.pid == pid)
+        return sum(
+            int(p.used)
+            for p in procs[: count.value]
+            if p.pid == pid and int(p.used) != _NVML_VALUE_NOT_AVAILABLE
+        )
 
     def driver_version(self) -> str:
         buf = ctypes.create_string_buffer(96)

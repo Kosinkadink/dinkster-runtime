@@ -1010,6 +1010,10 @@ class _DinksterUnifiedEngineMixin:
             hooks = self._pending_adapter_hooks
             self._pending_adapter_hooks = None
             self.attach_adapter_hooks(hooks)
+        if getattr(self, "_pending_explicit_hook_strengths", None) is not None:
+            strengths, b_lanes, lane_mults = self._pending_explicit_hook_strengths
+            self._pending_explicit_hook_strengths = None
+            self.set_explicit_hook_strengths(strengths, b_lanes=b_lanes, lane_mult_overrides=lane_mults)
 
     def _ensure_resumed_for_forward(self) -> None:
         if getattr(self, "_handle", None) is not None and self.is_parked:
@@ -1045,6 +1049,7 @@ class _DinksterUnifiedEngineMixin:
     def clear_adapter_hooks(self) -> None:
         self._pending_adapter_hooks = None
         self._pending_adapter_keepalive = None
+        self._pending_explicit_hook_strengths = None
         self._last_matched_hook_sites = 0
         if getattr(self, "_handle", None) is not None:
             getattr(self._lib, f"dk_{self._ffi_prefix}_clear_adapter_hooks")(self._handle)
@@ -1092,6 +1097,11 @@ class _DinksterUnifiedEngineMixin:
         lane_mult_overrides: list[float] | None = None,
     ) -> int:
         if getattr(self, "_handle", None) is None:
+            self._pending_explicit_hook_strengths = (
+                [float(v) for v in strengths],
+                int(b_lanes),
+                [float(v) for v in lane_mult_overrides] if lane_mult_overrides else None,
+            )
             return 0
         if strengths:
             s_arr = (ctypes.c_float * len(strengths))(*(float(v) for v in strengths))

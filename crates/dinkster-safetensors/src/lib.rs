@@ -1044,40 +1044,53 @@ impl<'a> LoraPair<'a> {
             let row_len = ci * k_area;
             match self.lora_a_dtype {
                 DType::F32 => {
-                    let src: &[f32] = bytemuck::cast_slice(self.lora_a_bytes);
                     for ri in 0..r {
-                        let src_r = &src[ri * row_len..(ri + 1) * row_len];
+                        let base = ri * row_len * 4;
                         let dst_r = &mut dst_a[ri * row_len..(ri + 1) * row_len];
                         for c in 0..ci {
                             for k in 0..k_area {
-                                dst_r[k * ci + c] =
-                                    bf16::from_f32(src_r[c * k_area + k] * alpha_over_r);
+                                let off = base + (c * k_area + k) * 4;
+                                let v = f32::from_le_bytes([
+                                    self.lora_a_bytes[off],
+                                    self.lora_a_bytes[off + 1],
+                                    self.lora_a_bytes[off + 2],
+                                    self.lora_a_bytes[off + 3],
+                                ]);
+                                dst_r[k * ci + c] = bf16::from_f32(v * alpha_over_r);
                             }
                         }
                     }
                 }
                 DType::BF16 => {
-                    let src: &[u16] = bytemuck::cast_slice(self.lora_a_bytes);
                     for ri in 0..r {
-                        let src_r = &src[ri * row_len..(ri + 1) * row_len];
+                        let base = ri * row_len * 2;
                         let dst_r = &mut dst_a[ri * row_len..(ri + 1) * row_len];
                         for c in 0..ci {
                             for k in 0..k_area {
-                                let v = bf16::from_bits(src_r[c * k_area + k]).to_f32();
-                                dst_r[k * ci + c] = bf16::from_f32(v * alpha_over_r);
+                                let off = base + (c * k_area + k) * 2;
+                                let u = u16::from_le_bytes([
+                                    self.lora_a_bytes[off],
+                                    self.lora_a_bytes[off + 1],
+                                ]);
+                                dst_r[k * ci + c] =
+                                    bf16::from_f32(bf16::from_bits(u).to_f32() * alpha_over_r);
                             }
                         }
                     }
                 }
                 DType::F16 => {
-                    let src: &[u16] = bytemuck::cast_slice(self.lora_a_bytes);
                     for ri in 0..r {
-                        let src_r = &src[ri * row_len..(ri + 1) * row_len];
+                        let base = ri * row_len * 2;
                         let dst_r = &mut dst_a[ri * row_len..(ri + 1) * row_len];
                         for c in 0..ci {
                             for k in 0..k_area {
-                                let v = f16::from_bits(src_r[c * k_area + k]).to_f32();
-                                dst_r[k * ci + c] = bf16::from_f32(v * alpha_over_r);
+                                let off = base + (c * k_area + k) * 2;
+                                let u = u16::from_le_bytes([
+                                    self.lora_a_bytes[off],
+                                    self.lora_a_bytes[off + 1],
+                                ]);
+                                dst_r[k * ci + c] =
+                                    bf16::from_f32(f16::from_bits(u).to_f32() * alpha_over_r);
                             }
                         }
                     }
@@ -1089,25 +1102,33 @@ impl<'a> LoraPair<'a> {
 
         match self.lora_a_dtype {
             DType::BF16 if alpha_over_r == 1.0 => {
-                let src: &[u16] = bytemuck::cast_slice(self.lora_a_bytes);
-                let dst: &mut [u16] = bytemuck::cast_slice_mut(dst_a);
-                dst.copy_from_slice(src);
+                let dst_bytes: &mut [u8] = bytemuck::cast_slice_mut(dst_a);
+                dst_bytes.copy_from_slice(&self.lora_a_bytes[..expected * 2]);
             }
             DType::BF16 => {
-                let src: &[u16] = bytemuck::cast_slice(self.lora_a_bytes);
-                for (d, &u) in dst_a.iter_mut().zip(src.iter()) {
+                for (d, chunk) in dst_a
+                    .iter_mut()
+                    .zip(self.lora_a_bytes[..expected * 2].chunks_exact(2))
+                {
+                    let u = u16::from_le_bytes([chunk[0], chunk[1]]);
                     *d = bf16::from_f32(bf16::from_bits(u).to_f32() * alpha_over_r);
                 }
             }
             DType::F32 => {
-                let src: &[f32] = bytemuck::cast_slice(self.lora_a_bytes);
-                for (d, &v) in dst_a.iter_mut().zip(src.iter()) {
+                for (d, chunk) in dst_a
+                    .iter_mut()
+                    .zip(self.lora_a_bytes[..expected * 4].chunks_exact(4))
+                {
+                    let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     *d = bf16::from_f32(v * alpha_over_r);
                 }
             }
             DType::F16 => {
-                let src: &[u16] = bytemuck::cast_slice(self.lora_a_bytes);
-                for (d, &u) in dst_a.iter_mut().zip(src.iter()) {
+                for (d, chunk) in dst_a
+                    .iter_mut()
+                    .zip(self.lora_a_bytes[..expected * 2].chunks_exact(2))
+                {
+                    let u = u16::from_le_bytes([chunk[0], chunk[1]]);
                     *d = bf16::from_f32(f16::from_bits(u).to_f32() * alpha_over_r);
                 }
             }
@@ -1134,39 +1155,37 @@ impl<'a> LoraPair<'a> {
         }
         match self.lora_b_dtype {
             DType::BF16 if dst_row_stride == r && dst_col_offset == 0 => {
-                let src: &[u16] = bytemuck::cast_slice(self.lora_b_bytes);
-                let dst: &mut [u16] = bytemuck::cast_slice_mut(&mut dst_b[..out_f * r]);
-                dst.copy_from_slice(src);
+                let dst_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut dst_b[..out_f * r]);
+                dst_bytes.copy_from_slice(&self.lora_b_bytes[..out_f * r * 2]);
             }
             DType::BF16 => {
-                let src: &[u16] = bytemuck::cast_slice(self.lora_b_bytes);
                 for row in 0..out_f {
-                    let dst_row: &mut [u16] = bytemuck::cast_slice_mut(
+                    let dst_row_bytes: &mut [u8] = bytemuck::cast_slice_mut(
                         &mut dst_b[row * dst_row_stride + dst_col_offset
                             ..row * dst_row_stride + dst_col_offset + r],
                     );
-                    let src_row = &src[row * r..(row + 1) * r];
-                    dst_row.copy_from_slice(src_row);
+                    let src_row_bytes = &self.lora_b_bytes[row * r * 2..(row + 1) * r * 2];
+                    dst_row_bytes.copy_from_slice(src_row_bytes);
                 }
             }
             DType::F32 => {
-                let src: &[f32] = bytemuck::cast_slice(self.lora_b_bytes);
                 for row in 0..out_f {
                     let dst_row = &mut dst_b[row * dst_row_stride + dst_col_offset
                         ..row * dst_row_stride + dst_col_offset + r];
-                    let src_row = &src[row * r..(row + 1) * r];
-                    for (d, &v) in dst_row.iter_mut().zip(src_row.iter()) {
+                    let src_row = &self.lora_b_bytes[row * r * 4..(row + 1) * r * 4];
+                    for (d, chunk) in dst_row.iter_mut().zip(src_row.chunks_exact(4)) {
+                        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                         *d = bf16::from_f32(v);
                     }
                 }
             }
             DType::F16 => {
-                let src: &[u16] = bytemuck::cast_slice(self.lora_b_bytes);
                 for row in 0..out_f {
                     let dst_row = &mut dst_b[row * dst_row_stride + dst_col_offset
                         ..row * dst_row_stride + dst_col_offset + r];
-                    let src_row = &src[row * r..(row + 1) * r];
-                    for (d, &u) in dst_row.iter_mut().zip(src_row.iter()) {
+                    let src_row = &self.lora_b_bytes[row * r * 2..(row + 1) * r * 2];
+                    for (d, chunk) in dst_row.iter_mut().zip(src_row.chunks_exact(2)) {
+                        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
                         *d = bf16::from_f32(f16::from_bits(u).to_f32());
                     }
                 }
@@ -1936,6 +1955,64 @@ mod tests {
         drop(st3);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn test_unaligned_lora_pair_direct_pack_and_in_memory_archive() {
+        // 1-byte-misaligned buffers for F32, BF16, and F16 LoRA tensors.
+        let a_vals = [1.0f32, -2.0, 0.5, 4.0, -0.25, 3.0];
+        let b_vals = [2.0f32, -1.0, 0.25, 0.75, -3.0, 1.5];
+
+        let mut a_f32_misaligned = vec![0xAAu8];
+        for v in a_vals {
+            a_f32_misaligned.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut b_bf16_misaligned = vec![0xBBu8];
+        for v in b_vals {
+            b_bf16_misaligned.extend_from_slice(&bf16::from_f32(v).to_bits().to_le_bytes());
+        }
+
+        let a_slice = &a_f32_misaligned[1..];
+        let b_slice = &b_bf16_misaligned[1..];
+        assert_ne!(a_slice.as_ptr() as usize % 4, 0);
+        assert_ne!(b_slice.as_ptr() as usize % 2, 0);
+
+        let arch = InMemoryLoraArchive::new(
+            vec![(
+                "diffusion_model.blocks.0.attn.qkv_proj.weight".to_string(),
+                InMemoryLoraPairEntry {
+                    lora_a_ptr: a_slice.as_ptr() as usize,
+                    lora_a_len: a_slice.len(),
+                    lora_a_dtype: DType::F32,
+                    lora_a_shape: vec![2, 3],
+                    lora_b_ptr: b_slice.as_ptr() as usize,
+                    lora_b_len: b_slice.len(),
+                    lora_b_dtype: DType::BF16,
+                    lora_b_shape: vec![3, 2],
+                    alpha: Some(4.0), // alpha / rank = 2.0
+                },
+            )],
+            1.0,
+        );
+
+        let pair = unsafe { arch.get_pair("blocks.0.attn.qkv_proj").unwrap().unwrap() };
+        let (a_out, b_out) = pair.to_bf16_ab_alpha_folded(false).unwrap();
+        for (got, &src) in a_out.iter().zip(a_vals.iter()) {
+            assert_eq!(*got, bf16::from_f32(src * 2.0));
+        }
+        for (got, &src) in b_out.iter().zip(b_vals.iter()) {
+            assert_eq!(*got, bf16::from_f32(src));
+        }
+
+        // Strided B write into wider rank_sum = 4 at col_offset = 1
+        let mut b_wide = vec![bf16::ZERO; 3 * 4];
+        pair.write_bf16_b_strided_into(&mut b_wide, 4, 1).unwrap();
+        for row in 0..3 {
+            assert_eq!(b_wide[row * 4], bf16::ZERO);
+            assert_eq!(b_wide[row * 4 + 1], bf16::from_f32(b_vals[row * 2]));
+            assert_eq!(b_wide[row * 4 + 2], bf16::from_f32(b_vals[row * 2 + 1]));
+            assert_eq!(b_wide[row * 4 + 3], bf16::ZERO);
+        }
+    }
 }
 
 impl Drop for SafetensorsFile {
@@ -1988,9 +2065,14 @@ pub fn release_file_backed_ranges(ranges: &[(usize, usize)]) {
     {
         extern "C" {
             fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+            fn sysconf(name: i32) -> isize;
         }
         const MADV_DONTNEED: i32 = 4;
-        const PAGE: usize = 4096;
+        const SC_PAGESIZE: i32 = 30;
+        let page = {
+            let ps = unsafe { sysconf(SC_PAGESIZE) };
+            if ps > 0 { ps as usize } else { 4096usize }
+        };
 
         let Ok(maps_txt) = std::fs::read_to_string("/proc/self/maps") else {
             return;
@@ -2059,7 +2141,7 @@ pub fn release_file_backed_ranges(ranges: &[(usize, usize)]) {
         let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
         for (s, e) in sorted {
             if let Some(last) = merged.last_mut() {
-                if s <= last.1.saturating_add(PAGE) {
+                if s <= last.1.saturating_add(page) {
                     last.1 = last.1.max(e);
                     continue;
                 }
@@ -2076,8 +2158,8 @@ pub fn release_file_backed_ranges(ranges: &[(usize, usize)]) {
             while k < file_vmas.len() && file_vmas[k].0 < re {
                 let lo = rs.max(file_vmas[k].0);
                 let hi = re.min(file_vmas[k].1);
-                let aligned_lo = lo.div_ceil(PAGE) * PAGE;
-                let aligned_hi = (hi / PAGE) * PAGE;
+                let aligned_lo = lo.div_ceil(page) * page;
+                let aligned_hi = (hi / page) * page;
                 if aligned_lo < aligned_hi {
                     unsafe {
                         let _ = madvise(

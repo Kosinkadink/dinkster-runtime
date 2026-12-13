@@ -96,6 +96,9 @@ struct State {
     /// Context of the request in progress and the bytes it still wants; pages that context
     /// unmaps meanwhile are kept as spares up to this much.
     wanted: Option<(usize, usize)>,
+    /// Active `PoolRequest` nesting depth per context `(ctx, depth)`, so nested requests
+    /// inside a reclaimer do not release an outer request's spare handles prematurely.
+    request_depth: Vec<(usize, usize)>,
     peak: usize,
 }
 
@@ -389,15 +392,30 @@ impl PhysicalVmmPool {
         bytes: usize,
         span_bytes: usize,
     ) -> PoolRequest<'a> {
-        let free = self.free_bytes(be);
+        let ctx = ctx_key(be);
+        let matching_spares = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(entry) = st.request_depth.iter_mut().find(|e| e.0 == ctx) {
+                entry.1 += 1;
+            } else {
+                st.request_depth.push((ctx, 1));
+            }
+            st.spare
+                .iter()
+                .filter(|s| s.ctx == ctx && s.bytes == span_bytes)
+                .map(|s| s.bytes)
+                .sum::<usize>()
+        };
+        let free = self.free_bytes(be) + matching_spares;
         if bytes > free {
             let budget_left = be
                 .vram_budget_bytes()
-                .saturating_sub(be.allocated_vram_bytes());
-            let only_be = (budget_left < be.free_hardware_vram_bytes()).then_some(be);
+                .saturating_sub(be.allocated_vram_bytes())
+                + matching_spares;
+            let only_be = (budget_left < be.free_hardware_vram_bytes() + matching_spares).then_some(be);
             let page = self.page_bytes(be);
             let keep = if span_bytes == page {
-                (bytes / page) * page
+                ((bytes - matching_spares) / page) * page
             } else {
                 0
             };
@@ -415,10 +433,13 @@ impl PhysicalVmmPool {
         keep: usize,
         only_be: Option<&CudaBackend>,
     ) -> usize {
-        self.state.lock().unwrap().wanted = Some((ctx_key(be), keep));
+        let prev_wanted = {
+            let mut st = self.state.lock().unwrap();
+            std::mem::replace(&mut st.wanted, Some((ctx_key(be), keep)))
+        };
         let freed = self.reclaim(short, false, only_be);
-        // Pages unmapped from here on are not part of the request.
-        self.state.lock().unwrap().wanted = None;
+        // Restore any enclosing request's `wanted` target.
+        self.state.lock().unwrap().wanted = prev_wanted;
         freed
     }
 
@@ -456,6 +477,26 @@ impl PhysicalVmmPool {
         self.count_calls(1);
     }
 
+    fn finish_request(&self, be: &CudaBackend) {
+        let ctx = ctx_key(be);
+        let outermost = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(pos) = st.request_depth.iter().position(|e| e.0 == ctx) {
+                if st.request_depth[pos].1 > 1 {
+                    st.request_depth[pos].1 -= 1;
+                    false
+                } else {
+                    st.request_depth.swap_remove(pos);
+                    true
+                }
+            } else {
+                true
+            }
+        };
+        if outermost {
+            self.release_spares(be);
+        }
+    }
     /// Returns every spare handle `be` created to the driver.
     pub(crate) fn release_spares(&self, be: &CudaBackend) {
         let ctx = ctx_key(be);
@@ -798,7 +839,7 @@ pub(crate) struct PoolRequest<'a> {
 
 impl Drop for PoolRequest<'_> {
     fn drop(&mut self) {
-        self.pool.release_spares(self.be);
+        self.pool.finish_request(self.be);
     }
 }
 

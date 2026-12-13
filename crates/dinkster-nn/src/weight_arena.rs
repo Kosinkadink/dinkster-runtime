@@ -362,8 +362,8 @@ impl WeightArena {
         let mut dma_done = Vec::with_capacity(n);
         let mut compute_done = Vec::with_capacity(n);
         for _ in 0..n {
-            dma_done.push(GpuEvent::new()?);
-            compute_done.push(GpuEvent::new()?);
+            dma_done.push(GpuEvent::new_on(backend)?);
+            compute_done.push(GpuEvent::new_on(backend)?);
         }
         Ok(Self {
             backend: Arc::clone(backend),
@@ -852,20 +852,20 @@ impl WeightArena {
         if self.streamed.is_empty() {
             return Ok(());
         }
-        let ring = VmmRing::alloc(&self.backend, plan.ring_pages * self.page, self.page)?;
+        self.ring = Some(VmmRing::alloc(&self.backend, plan.ring_pages * self.page, self.page)?);
+        let ring = self.ring.as_ref().unwrap();
         let mut pos = 0usize;
         for (k, &i) in self.streamed.iter().enumerate() {
             self.stream_idx[i] = k;
             self.ring_pos[i] = pos;
             self.range.map_ring_pages(
                 self.dev[i].0 + self.prefix[i],
-                &ring,
+                ring,
                 pos / self.page,
                 self.tail_pages[i],
             )?;
             pos += self.tail_pages[i] * self.page;
         }
-        self.ring = Some(ring);
         Ok(())
     }
 
@@ -1227,7 +1227,7 @@ impl WeightArena {
     fn place_by_op(&mut self, ring_pages: usize) -> Result<()> {
         let small = self.backend.vmm_granularity().max(1);
         let n = self.dev.len();
-        let ring = VmmRing::alloc(&self.backend, ring_pages * small, small)?;
+        self.ring = Some(VmmRing::alloc(&self.backend, ring_pages * small, small)?);
         let mut first = Vec::with_capacity(n);
         let mut kept = Vec::with_capacity(n);
         let mut kept_spans = Vec::new();
@@ -1244,8 +1244,9 @@ impl WeightArena {
                     kept_spans.push(at);
                     self.load_from_host(i, p * small, q * small)?;
                 } else {
+                    let ring = self.ring.as_ref().unwrap();
                     self.range
-                        .map_ring_pages(at, &ring, (at_ring + p) % ring_pages, q - p)?;
+                        .map_ring_pages(at, ring, (at_ring + p) % ring_pages, q - p)?;
                 }
                 p = q;
             }
@@ -1257,7 +1258,6 @@ impl WeightArena {
             self.stream_idx[i] = i;
         }
         self.streamed = (0..n).collect();
-        self.ring = Some(ring);
         self.by_op = Some(OpPaging {
             small,
             ring_pages,
@@ -1493,10 +1493,10 @@ impl WeightArena {
     }
 
     /// Records the completion of the open announcement's work on `compute_stream`.
-    fn op_close(op: &mut OpPaging, compute_stream: *mut c_void) -> Result<()> {
+    fn op_close(&self, op: &mut OpPaging, compute_stream: *mut c_void) -> Result<()> {
         if let Some(n) = op.open.take() {
             while op.compute_ev.len() <= n as usize {
-                op.compute_ev.push(GpuEvent::new()?);
+                op.compute_ev.push(GpuEvent::new_on(&self.backend)?);
             }
             op.compute_ev[n as usize].record(compute_stream)?;
             op.last_compute = n;
@@ -1590,7 +1590,7 @@ impl WeightArena {
         }
         if queued {
             while op.dma_ev.len() <= op.batches as usize {
-                op.dma_ev.push(GpuEvent::new()?);
+                op.dma_ev.push(GpuEvent::new_on(&self.backend)?);
             }
             op.dma_ev[op.batches as usize].record(dma_stream)?;
             depends = op.batches;
@@ -1703,7 +1703,7 @@ impl WeightArena {
                 (op.ring_pages * op.small) >> 20
             );
         }
-        Self::op_close(op, compute_stream)?;
+        self.op_close(op, compute_stream)?;
         let entry = (i as u32, p0 as u32, p1 as u32);
         let t = op.cur.len();
         if op.tape_ok && op.tape.get(t) != Some(&entry) {
@@ -1733,7 +1733,7 @@ impl WeightArena {
     /// Ends a pass in which blocks were streamed by operation, once the work that reads the
     /// last block is queued, and starts copying for the next pass.
     fn op_end_pass(&self, op: &mut OpPaging, compute_stream: *mut c_void) -> Result<()> {
-        Self::op_close(op, compute_stream)?;
+        self.op_close(op, compute_stream)?;
         op.pass_abs += op.cur.len() as u64 + 1;
         op.consumed = op.pass_abs;
         op.tape = std::mem::take(&mut op.cur);
@@ -1860,5 +1860,17 @@ impl WeightArena {
             }
         }
         Ok(())
+    }
+}
+
+impl Drop for WeightArena {
+    fn drop(&mut self) {
+        // A pass queues prefetches onto `dma_stream` after its last block (`queue_streamed`
+        // and `op_copy_ahead`), and `self.range` aliases `self.ring`. Drain both streams and
+        // unmap ring aliases before `range`, `host`, and `ring` drop.
+        if !self.parked || self.pass_open || self.prefetched || self.ring.is_some() {
+            let _ = self.backend.sync_all();
+        }
+        self.clear_ring();
     }
 }

@@ -830,7 +830,7 @@ impl GpuLoraMerger {
                 PinnedHostBuffer::alloc(336 << 20)?,
                 PinnedHostBuffer::alloc(184 << 20)?,
             ],
-            h2d_done: [GpuEvent::new()?, GpuEvent::new()?],
+            h2d_done: [GpuEvent::new_on(backend)?, GpuEvent::new_on(backend)?],
             slot_in_flight: [false, false],
             next_parity: 0,
         };

@@ -1920,6 +1920,7 @@ fn run_hoisted_token_refiner(
     qwen_hidden: &[f32],
     text_len: usize,
 ) -> Result<Vec<u8>> {
+    backend.bind_thread();
     let mut ref_cap = estimate_packed_linear_bytes(st, "condition_proj", DType::BF16)? + (16 << 20);
     for i in 0..REFINER_LAYERS {
         let pfx = format!("token_refiner.blocks.{i}");
@@ -2710,6 +2711,7 @@ impl MiniMaxH3Model {
         _extra_vmm_headroom_bytes: usize,
         t_load0: Instant,
     ) -> Result<Self> {
+        backend.bind_thread();
         let mut adaln = AdalnBackend::from_safetensors(st)?;
         if let Some(t_vals) = prehoist_t_vals {
             adaln.prehoist(backend, t_vals)?;
@@ -2901,8 +2903,8 @@ impl MiniMaxH3Model {
             ));
         }
 
-        let ext_in_ev = GpuEvent::new()?;
-        let ext_out_ev = GpuEvent::new()?;
+        let ext_in_ev = GpuEvent::new_on(backend)?;
+        let ext_out_ev = GpuEvent::new_on(backend)?;
 
         backend.sync_all()?;
         let load_s = t_load0.elapsed().as_secs_f64();
@@ -3068,6 +3070,9 @@ impl MiniMaxH3Model {
 
     /// Compiles and attaches zero-recalc dynamic/scheduled/conditioning-scoped LoRA hooks (`AdapterHookRuntime`).
     pub fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.backend.bind_thread();
+        let _ = self.backend.sync_all();
+        self.hook_rt = None;
         self.prewarmed_s_lens.clear();
         self.streamer.invalidate_graphs();
         self.hook_rt = AdapterHookRuntime::compile_paged(&self.backend, hooks, &self.hook_targets)?;
@@ -3085,6 +3090,7 @@ impl MiniMaxH3Model {
 
     pub fn clear_adapter_hooks(&mut self) {
         if self.hook_rt.is_some() {
+            let _ = self.backend.sync_all();
             self.hook_rt = None;
             self.streamer.invalidate_graphs();
         }
@@ -3159,6 +3165,7 @@ impl MiniMaxH3Model {
         if t_vals.is_empty() || !matches!(self.adaln, AdalnBackend::Unpruned { .. }) {
             return Ok(());
         }
+        self.backend.bind_thread();
         let need_repack = match &self.adaln {
             AdalnBackend::Unpruned { cache, .. } => {
                 t_vals.iter().any(|&t| adaln_cached_key(cache, t).is_none())
@@ -4285,6 +4292,7 @@ impl MiniMaxH3Model {
         attn_cfg: &AttentionConfig,
         caller_stream: *mut c_void,
     ) -> Result<()> {
+        self.backend.bind_thread();
         let text_len = token_tags.len();
         let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond);
         if self.cached_geo.as_ref().map(|(k, _)| *k) != Some(gkey) {
@@ -4539,6 +4547,7 @@ impl MiniMaxH3Model {
         cond: &H3Conditioning,
         attn_cfg: &AttentionConfig,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.backend.bind_thread();
         let v_elems = VIDEO_CHANNELS * vid_t * orig_h * orig_w;
         let a_elems = AUDIO_CHANNELS * 2 * aud_t;
         let align256 = |x: usize| (x + 255) & !255;
@@ -5493,6 +5502,12 @@ pub fn sample_minimax_h3(
         steps,
         &H3SampleOptions::default(),
     )
+}
+
+impl Drop for MiniMaxH3Model {
+    fn drop(&mut self) {
+        let _ = self.backend.sync_all();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
