@@ -350,6 +350,18 @@ uint64_t dk_cutlass_fallback_workspace_bytes() {
     return comfy_cutlass::g_dk_cutlass_fallback_bytes.load(std::memory_order_relaxed);
 }
 
+static thread_local size_t g_dk_cutlass_probe_bytes = 0;
+
+void dk_cutlass_workspace_probe_begin() {
+    g_dk_cutlass_probe_bytes = 0;
+    comfy_cutlass::g_dk_cutlass_ws_probe = &g_dk_cutlass_probe_bytes;
+}
+
+size_t dk_cutlass_workspace_probe_end() {
+    comfy_cutlass::g_dk_cutlass_ws_probe = nullptr;
+    return g_dk_cutlass_probe_bytes;
+}
+
 int cutlass_int8_selected_config(int64_t M, int64_t N, int64_t K) {
     return choose_fused_int8_config(static_cast<int>(M), static_cast<int>(N), static_cast<int>(K));
 }

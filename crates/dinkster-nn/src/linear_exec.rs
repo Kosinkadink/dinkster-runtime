@@ -632,6 +632,255 @@ pub unsafe fn prewarm_linear_exec(
     )
 }
 
+/// Runs a linear layer whose weight matrix is larger than the device memory it is streamed
+/// through, `at_once` bytes of the matrix at a time: each run of output rows is announced,
+/// multiplied into a tile of the output, and the tile copied into its columns. The output
+/// and the small per-row parts of the operation are staged in the backend's kernel
+/// workspace, and the epilogue runs once on the whole output.
+#[allow(clippy::too_many_arguments)]
+unsafe fn exec_linear_row_tiles(
+    backend: &CudaBackend,
+    spec: &LinearSpec,
+    base_u8: *const u8,
+    x: *const c_void,
+    m: usize,
+    act_dtype: DType,
+    input_act: InputAct,
+    rms_w_ptr: *const c_void,
+    rms_eps: f32,
+    epilogue: EpilogueMode,
+    residual_in_out: *mut c_void,
+    gate_or_scale: *const f32,
+    seg_ids: *const i32,
+    out: *mut c_void,
+    scratch: &LinearScratch,
+    at_once: usize,
+) -> Result<()> {
+    let stream = backend.compute_stream();
+    let n = spec.out_features;
+    let k = spec.in_features;
+    if !matches!(act_dtype, DType::BF16 | DType::F16) || !spec.reads_weight_in_row_tiles() {
+        bail!(
+            "a {n} x {k} weight matrix does not fit the device memory left for streaming weights, and this layer cannot be run in row tiles"
+        );
+    }
+    let elem = act_dtype.byte_size();
+    let align = |b: usize| (b + 4095) & !4095;
+    // Bytes of one weight row, and what else of the operation a tile needs, by row.
+    let (w_ptr, row_bytes, parts): (*const u8, usize, [Option<(*const u8, usize)>; 2]) =
+        match &spec.encoding {
+            LinearEncoding::Int8ConvRot {
+                w_off,
+                scale_off,
+                bias_out_off,
+                ..
+            } => (
+                base_u8.add(*w_off),
+                k,
+                [
+                    Some((base_u8.add(*scale_off), 4)),
+                    bias_out_off.map(|o| (base_u8.add(o), elem)),
+                ],
+            ),
+            LinearEncoding::Dense {
+                dtype,
+                w_off,
+                bias_off,
+            } if *dtype == act_dtype => (
+                base_u8.add(*w_off),
+                k * elem,
+                [bias_off.map(|o| (base_u8.add(o), elem)), None],
+            ),
+            _ => bail!("this layer cannot be run in row tiles at activation type {act_dtype:?}"),
+        };
+    let tile_n = ((at_once / row_bytes) & !15).min(n);
+    if tile_n == 0 {
+        bail!(
+            "16 rows of a {n} x {k} weight matrix do not fit the {} MiB of device memory left for streaming weights",
+            at_once >> 20
+        );
+    }
+    let is_int8 = matches!(&spec.encoding, LinearEncoding::Int8ConvRot { .. });
+    let out_code = act_dtype.gemm_code();
+    // The kernel workspace: the fused kernel's own scratch, the whole output, one tile of
+    // it, and the per-row parts.
+    let kernel_bytes = if is_int8 {
+        align(
+            dinkster_kernels::cutlass_workspace_bytes(|| {
+                launch_cutlass_int8_dequant(
+                    scratch.q_act_i8 as *const c_void,
+                    w_ptr as *const c_void,
+                    scratch.row_scales as *const c_void,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    out,
+                    m as i64,
+                    tile_n as i64,
+                    k as i64,
+                    out_code,
+                    stream,
+                );
+            })
+            .max(4096),
+        )
+    } else {
+        0
+    };
+    let off_whole = kernel_bytes;
+    let off_tile = off_whole + align(m * n * elem);
+    let mut off_parts = [off_tile + align(m * tile_n * elem); 2];
+    off_parts[1] = off_parts[0] + align(n * parts[0].map_or(0, |p| p.1));
+    let total = off_parts[1] + align(n * parts[1].map_or(0, |p| p.1));
+    let (ws, _) = backend.kernel_workspace(total)?;
+    let ws = ws as *mut u8;
+    let whole = ws.add(off_whole) as *mut c_void;
+    let tile = ws.add(off_tile) as *mut c_void;
+    let mut staged = [std::ptr::null::<u8>(); 2];
+    for (j, part) in parts.iter().enumerate() {
+        if let Some((ptr, per_row)) = *part {
+            crate::weight_bytes_in_use(ptr as *const c_void, n * per_row, stream)?;
+            let dst = ws.add(off_parts[j]);
+            dinkster_hal::d2d_copy_async(
+                dst as *mut c_void,
+                ptr as *const c_void,
+                n * per_row,
+                stream,
+            )?;
+            staged[j] = dst;
+        }
+    }
+
+    let x_eff = if is_int8 {
+        let ck_act = match input_act {
+            InputAct::None => 0,
+            InputAct::GeluTanh => 1,
+            InputAct::SwiGlu => 2,
+            InputAct::RmsNorm => 3,
+        };
+        let LinearEncoding::Int8ConvRot { group_size, .. } = &spec.encoding else {
+            unreachable!()
+        };
+        if *group_size != 256 || k % 256 != 0 || k > 16384 {
+            bail!("an int8 layer of {k} inputs in groups of {group_size} cannot be run in row tiles");
+        }
+        launch_quantize_int8_rowwise_convrot64_kernel(
+            x,
+            scratch.q_act_i8 as *mut c_void,
+            scratch.row_scales as *mut c_void,
+            m as i64,
+            k as i64,
+            256,
+            out_code,
+            false,
+            ck_act,
+            0,
+            rms_w_ptr,
+            rms_eps,
+            stream,
+        );
+        dk_set_cutlass_workspace(ws as *mut c_void, kernel_bytes);
+        std::ptr::null()
+    } else {
+        eval_dense_input_act_into(
+            x,
+            m,
+            k,
+            act_dtype,
+            input_act,
+            rms_w_ptr,
+            rms_eps,
+            scratch.act_buf,
+            stream,
+        )?
+        .0
+    };
+
+    let mut r0 = 0usize;
+    while r0 < n {
+        let rn = (n - r0).min(tile_n);
+        let w_tile = w_ptr.add(r0 * row_bytes) as *const c_void;
+        crate::weight_bytes_in_use(w_tile, rn * row_bytes, stream)?;
+        let part_at = |j: usize| -> *const c_void {
+            match parts[j] {
+                Some((_, per_row)) => staged[j].add(r0 * per_row) as *const c_void,
+                None => std::ptr::null(),
+            }
+        };
+        if is_int8 {
+            if !launch_cutlass_int8_dequant(
+                scratch.q_act_i8 as *const c_void,
+                w_tile,
+                scratch.row_scales as *const c_void,
+                part_at(0),
+                part_at(1),
+                tile,
+                m as i64,
+                rn as i64,
+                k as i64,
+                out_code,
+                stream,
+            ) {
+                bail!("the fused int8 kernel refused a tile of {rn} rows");
+            }
+        } else {
+            backend.gemm_float_raw(x_eff, w_tile, part_at(0), tile, m, rn, k, act_dtype, 1.0, 0.0)?;
+        }
+        dk_copy_2d_strided_bf16(
+            tile as *const c_void,
+            (m * rn) as i64,
+            rn as i64,
+            (whole as *mut u8).add(r0 * elem) as *mut c_void,
+            (m * n) as i64,
+            n as i64,
+            1,
+            m as i32,
+            rn as i32,
+            stream,
+        );
+        r0 += rn;
+    }
+    apply_post_gemm_epilogue(
+        whole as *const c_void,
+        m,
+        n,
+        act_dtype,
+        epilogue,
+        residual_in_out,
+        gate_or_scale,
+        seg_ids,
+        out,
+        stream,
+    )
+}
+
+thread_local! {
+    /// What `cutlass_int8_workspace_bytes` has found, by shape and output type.
+    static CUTLASS_INT8_WORKSPACE: std::cell::RefCell<std::collections::HashMap<(usize, usize, usize, i32), usize>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Bytes of scratch memory the fused int8 kernels ask for at this shape. `launches` makes
+/// the launches in question; it runs once per shape and queues no work.
+fn cutlass_int8_workspace_bytes(
+    m: usize,
+    n: usize,
+    k: usize,
+    out_code: i32,
+    launches: impl FnOnce(),
+) -> usize {
+    // Only the CUDA kernels answer without launching.
+    if dinkster_hal::active_thread_backend_kind() != dinkster_hal::BackendKind::Cuda {
+        return 0;
+    }
+    let key = (m, n, k, out_code);
+    if let Some(bytes) = CUTLASS_INT8_WORKSPACE.with(|c| c.borrow().get(&key).copied()) {
+        return bytes;
+    }
+    let bytes = dinkster_kernels::cutlass_workspace_bytes(launches);
+    CUTLASS_INT8_WORKSPACE.with(|c| c.borrow_mut().insert(key, bytes));
+    bytes
+}
+
 /// Executes any `LinearSpec` (INT8 ConvRot OR Dense BF16/FP16/FP32) with fused input activation
 /// (`None`, `SwiGlu`, `RmsNorm`) and fused residual epilogue (`None`, `SegmentedGate`, `ChannelScale`, `AddResidual`).
 #[allow(clippy::too_many_arguments)]
@@ -656,8 +905,35 @@ pub unsafe fn exec_linear(
     let n = spec.out_features;
     let k = spec.in_features;
     let base_u8 = blob_gpu_base as *const u8;
+    // Set when the weight matrix is larger than the device memory it is streamed through:
+    // the bytes of it that can be read at once.
+    let mut at_once = None;
     if let Some(w_off) = spec.weight_offset() {
-        crate::weights_in_use(base_u8.add(w_off) as *const c_void, stream)?;
+        let w = base_u8.add(w_off) as *const c_void;
+        at_once = crate::weights_at_once(w);
+        if at_once.is_none() {
+            crate::weights_in_use(w, stream)?;
+        }
+    }
+    if let Some(at_once) = at_once {
+        return exec_linear_row_tiles(
+            backend,
+            spec,
+            base_u8,
+            x,
+            m,
+            act_dtype,
+            input_act,
+            rms_w_ptr,
+            rms_eps,
+            epilogue,
+            residual_in_out,
+            gate_or_scale,
+            seg_ids,
+            out,
+            scratch,
+            at_once,
+        );
     }
 
     if m == 1
@@ -765,11 +1041,49 @@ pub unsafe fn exec_linear(
 
             // Fast path: CUTLASS Fused INT8 Dequant GEMM (zero 703 MiB int32 DRAM write/read)
             if !*scale_is_scalar && (act_dtype == DType::BF16 || act_dtype == DType::F16) {
-                dk_set_cutlass_workspace(scratch.c_i32 as *mut c_void, 32 << 20);
                 let out_code = act_dtype.gemm_code();
                 let bias_out_ptr = bias_out_off
                     .map(|o| base_u8.add(o) as *const c_void)
                     .unwrap_or(std::ptr::null());
+                // The kernel's own scratch: the model's when it is large enough, else the
+                // backend's kernel workspace, so the kernel never allocates for itself.
+                let ws_bytes = cutlass_int8_workspace_bytes(m, n, k, out_code, || {
+                    launch_cutlass_int8_dequant(
+                        scratch.q_act_i8 as *const c_void,
+                        w_i8_ptr,
+                        scratch.row_scales as *const c_void,
+                        w_sc_ptr as *const c_void,
+                        bias_out_ptr,
+                        out,
+                        m as i64,
+                        n as i64,
+                        k as i64,
+                        out_code,
+                        stream,
+                    );
+                    launch_cutlass_int8_dequant_residual(
+                        scratch.q_act_i8 as *const c_void,
+                        w_i8_ptr,
+                        scratch.row_scales as *const c_void,
+                        w_sc_ptr as *const c_void,
+                        bias_out_ptr,
+                        gate_or_scale as *const c_void,
+                        residual_in_out as *const c_void,
+                        out,
+                        m as i64,
+                        n as i64,
+                        k as i64,
+                        out_code,
+                        stream,
+                    );
+                });
+                let own = (ws_bytes > (32 << 20))
+                    .then(|| backend.kernel_workspace(ws_bytes).ok())
+                    .flatten();
+                match own {
+                    Some((ptr, cap)) => dk_set_cutlass_workspace(ptr, cap),
+                    None => dk_set_cutlass_workspace(scratch.c_i32 as *mut c_void, 32 << 20),
+                }
 
                 match epilogue {
                     EpilogueMode::None => {

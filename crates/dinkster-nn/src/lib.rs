@@ -80,6 +80,12 @@ pub trait BlobSink {
     /// are announced.
     fn note_op(&mut self, _start: usize, _end: usize) {}
 
+    /// `note_op` for an operation whose executor can read its weight matrix a few rows at
+    /// a time (`weights_at_once`), so that less of it than the whole need fit the device.
+    fn note_row_tiled_op(&mut self, start: usize, end: usize) {
+        self.note_op(start, end)
+    }
+
     fn push_aligned(&mut self, bytes: &[u8]) -> usize {
         let (off, dst) = self.alloc_aligned_slice(bytes.len());
         if !dst.is_empty() {
@@ -171,7 +177,8 @@ impl BlobSink for WindowBlobSink<'_> {
 pub struct SliceBlobWriter<'a> {
     buf: &'a mut [u8],
     pos: usize,
-    ops: Vec<(usize, usize)>,
+    /// Start, end, and whether the executor reads the weight in row tiles.
+    ops: Vec<(usize, usize, bool)>,
 }
 
 impl<'a> SliceBlobWriter<'a> {
@@ -184,7 +191,7 @@ impl<'a> SliceBlobWriter<'a> {
     }
 
     /// The ranges `note_op` was given.
-    pub(crate) fn take_ops(&mut self) -> Vec<(usize, usize)> {
+    pub(crate) fn take_ops(&mut self) -> Vec<(usize, usize, bool)> {
         std::mem::take(&mut self.ops)
     }
 
@@ -201,7 +208,13 @@ impl<'a> BlobSink for SliceBlobWriter<'a> {
 
     fn note_op(&mut self, start: usize, end: usize) {
         if start < end {
-            self.ops.push((start, end));
+            self.ops.push((start, end, false));
+        }
+    }
+
+    fn note_row_tiled_op(&mut self, start: usize, end: usize) {
+        if start < end {
+            self.ops.push((start, end, true));
         }
     }
 
@@ -424,6 +437,18 @@ impl LinearSpec {
             // `Dense { dtype: DType::F32 }` inside a 16-bit activation stream uses `c_i32` (`[M, N]` f32)
             // and `act_buf` (`[M, K]` f32) for full IEEE FP32 matmul upcast/downcast!
             _ => true,
+        }
+    }
+
+    /// Whether `exec_linear` can run this spec a few output rows at a time when its weight
+    /// matrix is larger than the device memory left for weights.
+    pub fn reads_weight_in_row_tiles(&self) -> bool {
+        match &self.encoding {
+            LinearEncoding::Int8ConvRot {
+                scale_is_scalar, ..
+            } => !*scale_is_scalar,
+            LinearEncoding::Dense { dtype, .. } => matches!(dtype, DType::BF16 | DType::F16),
+            _ => false,
         }
     }
 
@@ -1669,7 +1694,11 @@ pub fn pack_linear(
     // `exec_linear` announces a spec by its weight; a spec without one is never streamed
     // by operation.
     if spec.weight_offset().is_some() {
-        builder.note_op(start, builder.next_offset());
+        if spec.reads_weight_in_row_tiles() {
+            builder.note_row_tiled_op(start, builder.next_offset());
+        } else {
+            builder.note_op(start, builder.next_offset());
+        }
     }
     Ok(spec)
 }
@@ -3254,7 +3283,7 @@ pub mod linear_exec;
 mod resident_weights;
 pub mod streamer;
 mod weight_arena;
-pub use weight_arena::weights_in_use;
+pub use weight_arena::{weight_bytes_in_use, weights_at_once, weights_in_use};
 
 pub use linear_exec::*;
 pub use resident_weights::{PinnedWeights, ResidentWeights};

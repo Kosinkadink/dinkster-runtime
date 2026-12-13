@@ -94,6 +94,13 @@ impl ResidentStorage {
     }
 }
 
+/// `DK_BLOCK_GRAPHS=0` runs every block without capturing or replaying a graph, to measure
+/// what the graphs are worth.
+fn block_graphs_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("DK_BLOCK_GRAPHS").as_deref() != Ok("0"))
+}
+
 /// Ends the arena's pass when the run that started it returns.
 struct ArenaPass(Arc<SharedArena>);
 
@@ -548,7 +555,8 @@ impl BlockStreamer {
         // while this thread packs the others through two pinned buffers onto the device.
         let streamed_idx: Vec<usize> = (0..num_blocks).filter(|&i| whole_on_host(i)).collect();
         // What each block's operations cover, as its pack call reports it.
-        let block_ops: Mutex<Vec<Vec<(usize, usize)>>> = Mutex::new(vec![Vec::new(); num_blocks]);
+        let block_ops: Mutex<Vec<Vec<(usize, usize, bool)>>> =
+            Mutex::new(vec![Vec::new(); num_blocks]);
         let pack_streamed = || -> Result<Vec<(usize, Spec, PinnedHostBuffer, usize)>> {
             streamed_idx
                 .par_iter()
@@ -1967,7 +1975,7 @@ impl BlockStreamer {
         prewarm_attention_kernels();
         let attn_tag = current_effective_attention_graph_tag();
         let guid_tag = crate::runtime_ext::current_guidance_graph_tag();
-        let mixed_sig = graph_sig.map(|sig| {
+        let mixed_sig = graph_sig.filter(|_| block_graphs_enabled()).map(|sig| {
             sig ^ attn_tag.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17)
                 ^ guid_tag.wrapping_mul(0xbf58476d1ce4e5b9).rotate_left(31)
         });
@@ -2618,7 +2626,7 @@ mod tests {
                 w.push_aligned(&bytes[..head]);
                 for &(start, n) in &ops {
                     let at = w.push_aligned(&bytes[start..start + n]);
-                    w.note_op(at, at + n);
+                    w.note_row_tiled_op(at, at + n);
                 }
                 Ok(())
             },
@@ -2633,6 +2641,8 @@ mod tests {
             .collect();
         // Reads the head and each operation of every block with copies queued behind the
         // announcements, in the given order of operations, and compares once all have run.
+        // An operation larger than the ring is read in the runs `weights_at_once` allows.
+        let runs = std::cell::Cell::new(0usize);
         let mut pass = |s: &mut BlockStreamer, order: &[usize]| {
             for h in host.iter_mut() {
                 h.as_mut_slice().fill(0);
@@ -2654,11 +2664,27 @@ mod tests {
                 assert_eq!(copy(0, head), 0);
                 for &k in order {
                     let (start, n) = ops[k];
-                    crate::weights_in_use(
-                        unsafe { (ptr as *const u8).add(start) } as *const c_void,
-                        stream,
-                    )?;
-                    assert_eq!(copy(start, n), 0);
+                    let at = unsafe { (ptr as *const u8).add(start) };
+                    match crate::weights_at_once(at as *const c_void) {
+                        None => {
+                            crate::weights_in_use(at as *const c_void, stream)?;
+                            assert_eq!(copy(start, n), 0);
+                        }
+                        Some(limit) => {
+                            let mut done = 0usize;
+                            while done < n {
+                                let len = (n - done).min(limit);
+                                crate::weight_bytes_in_use(
+                                    unsafe { at.add(done) } as *const c_void,
+                                    len,
+                                    stream,
+                                )?;
+                                assert_eq!(copy(start + done, len), 0);
+                                done += len;
+                                runs.set(runs.get() + 1);
+                            }
+                        }
+                    }
                 }
                 Ok(())
             })
@@ -2696,6 +2722,15 @@ mod tests {
         pass(&mut s, &in_order);
         pass(&mut s, &in_order);
         drop(other);
+        assert_eq!(runs.get(), 0);
+
+        // With less left than the 40 MiB operation, that one is read in runs of rows.
+        s.park_to_pinned_host().unwrap();
+        be.set_budget_bytes(base + 36 * mib + blocks * be.vmm_granularity());
+        pass(&mut s, &in_order);
+        pass(&mut s, &in_order);
+        pass(&mut s, &[2, 0, 3, 1]);
+        assert!(runs.get() > 0);
 
         be.set_budget_bytes(base + blocks * len + 256 * mib);
         pass(&mut s, &in_order);
@@ -2709,6 +2744,143 @@ mod tests {
     /// A backend that maps at most 6 bytes at once gets several chunks of whole blocks, packed in
     /// order without overlap, and the same resident total as one unlimited arena; a block larger
     /// than the limit gets a chunk of its own.
+    /// A linear layer gives the same output whether its weight matrix is on the device
+    /// whole or is larger than the memory left and read a run of rows at a time, for a dense
+    /// layer and for an int8 one.
+    #[test]
+    fn a_matrix_larger_than_the_memory_left_is_multiplied_in_row_tiles() {
+        use crate::{exec_linear, EpilogueMode, InputAct, LinearEncoding, LinearScratch, LinearSpec};
+        use half::bf16;
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new(8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda || !dinkster_kernels::has_cutlass_int8() {
+            return;
+        }
+        let mib = 1usize << 20;
+        let (m, k) = (16usize, 8192usize);
+        // A dense layer and an int8 layer, 64 MiB of weights each.
+        let rows = [4096usize, 8192];
+        let cap = 64 * mib + mib;
+        let pack = |i: usize, w: &mut SliceBlobWriter<'_>| -> Result<LinearSpec> {
+            let n = rows[i];
+            let start = w.next_offset();
+            let bias: Vec<bf16> = (0..n).map(|r| bf16::from_f32((r % 7) as f32 / 8.0)).collect();
+            let encoding = if i == 0 {
+                let weight: Vec<bf16> = (0..n * k)
+                    .map(|j| bf16::from_f32((((j / k) * 31 + (j % k) * 17) % 13) as f32 / 64.0 - 0.09))
+                    .collect();
+                LinearEncoding::Dense {
+                    dtype: DType::BF16,
+                    w_off: w.push_aligned(bytemuck::cast_slice(&weight)),
+                    bias_off: Some(w.push_aligned(bytemuck::cast_slice(&bias))),
+                }
+            } else {
+                let weight: Vec<u8> = (0..n * k)
+                    .map(|j| ((((j / k) * 29 + (j % k) * 11) % 255) as i32 - 127) as i8 as u8)
+                    .collect();
+                let scale: Vec<f32> = (0..n).map(|r| 0.001 + (r % 5) as f32 * 0.0005).collect();
+                let bias_f32: Vec<f32> = bias.iter().map(|b| b.to_f32()).collect();
+                LinearEncoding::Int8ConvRot {
+                    group_size: 256,
+                    w_off: w.push_aligned(&weight),
+                    scale_off: w.push_aligned(bytemuck::cast_slice(&scale)),
+                    scale_is_scalar: false,
+                    bias_f32_off: Some(w.push_aligned(bytemuck::cast_slice(&bias_f32))),
+                    bias_out_off: Some(w.push_aligned(bytemuck::cast_slice(&bias))),
+                }
+            };
+            w.note_row_tiled_op(start, w.next_offset());
+            Ok(LinearSpec {
+                out_features: n,
+                in_features: k,
+                encoding,
+            })
+        };
+        let base = be.allocated_vram_bytes();
+        be.set_budget_bytes(base + 16 * mib);
+        let (specs, mut s) = BlockStreamer::build_streaming_with_caps(
+            &be,
+            &[cap, cap],
+            0,
+            pack,
+            |_| unreachable!("blocks of a weight arena are packed into host buffers"),
+        )
+        .unwrap();
+        assert!(s.is_parked());
+
+        be.set_budget_bytes(8 << 30);
+        let max_n = rows[1];
+        let align = |b: usize| (b + 4095) & !4095;
+        let off_out = align(m * k * 2);
+        let off_q = off_out + align(m * max_n * 2);
+        let off_rs = off_q + align(m * k);
+        let off_c = off_rs + align(m * 4);
+        let off_act = off_c + (m * max_n * 4).max(32 * mib);
+        let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, off_act + align(m * k * 4)).unwrap();
+        let x: Vec<bf16> = (0..m * k)
+            .map(|j| bf16::from_f32((((j / k) * 7 + (j % k) * 3) % 5) as f32 / 4.0 - 0.5))
+            .collect();
+        ws.upload_slice(0, &x, be.compute_stream()).unwrap();
+        let scratch = LinearScratch {
+            q_act_i8: ws.ptr_offset(off_q) as *mut i8,
+            row_scales: ws.ptr_offset(off_rs) as *mut f32,
+            c_i32: ws.ptr_offset(off_c) as *mut i32,
+            act_buf: ws.ptr_offset(off_act),
+        };
+        let run = |s: &mut BlockStreamer| -> Vec<Vec<bf16>> {
+            let mut outs = Vec::new();
+            s.run_all(None, |i, ptr, be| {
+                unsafe {
+                    exec_linear(
+                        be,
+                        &specs[i],
+                        ptr,
+                        ws.ptr_offset(0),
+                        m,
+                        DType::BF16,
+                        InputAct::None,
+                        std::ptr::null(),
+                        0.0,
+                        EpilogueMode::None,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        ws.ptr_offset(off_out),
+                        &scratch,
+                    )?;
+                }
+                outs.push(ws.download_vec::<bf16>(off_out, m * rows[i])?);
+                Ok(())
+            })
+            .unwrap();
+            outs
+        };
+
+        // The kernels' own scratch is mapped up front, so that everything beside the weights
+        // is held by now and the weights get exactly what the budget adds.
+        be.kernel_workspace(64 * mib).unwrap();
+        let beside = be.allocated_vram_bytes();
+        be.set_budget_bytes(beside + 2 * cap + 256 * mib);
+        let whole = run(&mut s);
+        assert_eq!(s.num_resident(), 2);
+        // A ring of 40 MiB: less than either matrix.
+        s.park_to_pinned_host().unwrap();
+        be.set_budget_bytes(beside + 40 * mib + 2 * be.vmm_granularity());
+        let tiled = run(&mut s);
+        assert_eq!(s.num_resident(), 0);
+        for (i, (a, b)) in whole.iter().zip(&tiled).enumerate() {
+            assert!(a.iter().any(|v| v.to_f32() != 0.0), "layer {i} gave no output");
+            let worst = a
+                .iter()
+                .zip(b)
+                .map(|(a, b)| (a.to_f32() - b.to_f32()).abs() / a.to_f32().abs().max(1.0))
+                .fold(0.0f32, f32::max);
+            assert!(worst <= 0.02, "layer {i} differs by {worst} in row tiles");
+        }
+    }
+
     #[test]
     fn resident_arena_splits_into_whole_block_chunks_under_the_backend_limit() {
         let caps = [3usize, 2, 4, 1, 5, 8, 1];

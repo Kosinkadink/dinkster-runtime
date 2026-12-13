@@ -248,6 +248,9 @@ inline thread_local size_t g_dk_cutlass_ws_cap = 0;
 // Bytes allocated below because the workspace set for the thread was missing or too small.
 // The device's memory pool reports this figure: it is memory the pool did not hand out.
 inline std::atomic<uint64_t> g_dk_cutlass_fallback_bytes{0};
+// While set, a launch runs nothing: it records the workspace it would need here, when that
+// is more than what is recorded, and reports success.
+inline thread_local size_t* g_dk_cutlass_ws_probe = nullptr;
 
 // GemmUniversal launch tail: A [M,K] row-major x B [N,K] (column-major view),
 // can_implement / workspace / initialize / run. Stream-K takes one extra argument.
@@ -274,6 +277,10 @@ bool launch_universal(const ElementA* A, const ElementB* B, const Callback& cb,
     Gemm gemm;
     if (gemm.can_implement(args) != cutlass::Status::kSuccess) return false;
     const size_t workspace_size = Gemm::get_workspace_size(args);
+    if (g_dk_cutlass_ws_probe != nullptr) {
+        if (workspace_size > *g_dk_cutlass_ws_probe) *g_dk_cutlass_ws_probe = workspace_size;
+        return true;
+    }
     void* workspace = nullptr;
     bool owned_ws = false;
     if (workspace_size != 0) {

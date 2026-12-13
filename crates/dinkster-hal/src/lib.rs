@@ -497,6 +497,8 @@ pub struct CudaBackend {
     pool: Arc<PhysicalVmmPool>,
     /// The workspace library calls use, on a backend that takes it from the pool.
     library_workspace: Mutex<Option<PoolSpan>>,
+    /// See `kernel_workspace`.
+    kernel_workspace: Mutex<KernelWorkspace>,
 }
 
 /// Frees about the given bytes of device memory held by the application the backend shares
@@ -680,6 +682,7 @@ impl CudaBackend {
             vmm_high: AtomicUsize::new(0),
             pool: PhysicalVmmPool::for_device(kind, device_ordinal),
             library_workspace: Mutex::new(None),
+            kernel_workspace: Mutex::new(KernelWorkspace::default()),
         });
         let (ws_ptr, ws_bytes) = be.workspace_ptr_and_cap();
         if ws_ptr.is_null() && ws_bytes > 0 {
@@ -785,6 +788,31 @@ impl CudaBackend {
         let mut bytes = 0usize;
         let ptr = unsafe { (self.hal.lt_workspace)(self.raw.as_ptr(), &mut bytes) };
         (ptr, bytes)
+    }
+
+    /// Scratch memory of at least `bytes` for kernels that need some for the length of
+    /// their own run, such as a GEMM that splits its work along `K`. Kernels on the compute
+    /// stream run one after another and share it. It comes from the device's pool, its
+    /// address is fixed for the life of the backend, so captured graphs keep reading it, and
+    /// it only grows. Refused on a device that cannot map pages into a reserved range.
+    pub fn kernel_workspace(&self, bytes: usize) -> Result<(*mut c_void, usize)> {
+        let mut ws = self.kernel_workspace.lock().unwrap();
+        if bytes > KERNEL_WORKSPACE_RANGE {
+            bail!("a kernel asked for {} MiB of scratch memory", bytes >> 20);
+        }
+        if ws.base.is_null() {
+            ws.base = self.pool.reserve_range(self, KERNEL_WORKSPACE_RANGE)?;
+        }
+        if ws.mapped < bytes {
+            let page = self.pool.page_bytes(self);
+            let grow = (bytes - ws.mapped).div_ceil(page) * page;
+            let at = ws.mapped;
+            let ptr = unsafe { (ws.base as *mut u8).add(at) } as *mut c_void;
+            let handle = self.pool.map_new(self, ptr, grow, PoolUse::Library)?;
+            ws.spans.push((at, grow, handle));
+            ws.mapped += grow;
+        }
+        Ok((ws.base, ws.mapped))
     }
 
     #[inline]
@@ -1223,11 +1251,40 @@ impl ComputeBackend for CudaBackend {
     }
 }
 
+/// Address space reserved for a backend's kernel workspace.
+const KERNEL_WORKSPACE_RANGE: usize = 4 << 30;
+
+/// See `CudaBackend::kernel_workspace`.
+struct KernelWorkspace {
+    base: *mut c_void,
+    mapped: usize,
+    /// Offset, length, and pool handle of each mapped span.
+    spans: Vec<(usize, usize, u64)>,
+}
+
+impl Default for KernelWorkspace {
+    fn default() -> Self {
+        Self {
+            base: std::ptr::null_mut(),
+            mapped: 0,
+            spans: Vec::new(),
+        }
+    }
+}
+
 impl Drop for CudaBackend {
     fn drop(&mut self) {
         let _ = self.sync_all();
         if let Some(mut span) = self.library_workspace.lock().unwrap().take() {
             self.pool.free(self, &mut span);
+        }
+        let ws = std::mem::take(&mut *self.kernel_workspace.lock().unwrap());
+        for (at, bytes, handle) in ws.spans {
+            let ptr = unsafe { (ws.base as *mut u8).add(at) } as *mut c_void;
+            self.pool.unmap(self, ptr, bytes, handle, PoolUse::Library);
+        }
+        if !ws.base.is_null() {
+            self.pool.free_range(self, ws.base, KERNEL_WORKSPACE_RANGE);
         }
         self.pool.release_spares(self);
         unsafe { (self.hal.destroy)(self.raw.as_ptr()) };

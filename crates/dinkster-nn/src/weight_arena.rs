@@ -68,6 +68,9 @@ struct Plan {
 
 const NONE: u32 = u32::MAX;
 
+/// The least ring an operation read in row tiles runs through.
+const ROW_TILE_RING_BYTES: usize = 32 << 20;
+
 /// State of streaming by operation; see the module documentation.
 struct OpPaging {
     /// Page size: the device's mapping granularity.
@@ -139,7 +142,8 @@ pub(crate) struct WeightArena {
     /// Present while blocks are streamed by operation.
     by_op: Option<OpPaging>,
     /// Byte ranges of each block that belong to one operation each, in address order.
-    ops: Vec<Vec<(usize, usize)>>,
+    /// The flag says the operation's executor reads its weight in row tiles.
+    ops: Vec<Vec<(usize, usize, bool)>>,
     /// Device byte offset in `range` and packed length of each block.
     dev: Vec<(usize, usize)>,
     /// Bytes of device memory each block takes when resident whole, a multiple of the
@@ -245,7 +249,38 @@ pub fn weights_in_use(addr: *const c_void, compute_stream: *mut c_void) -> Resul
         return Ok(());
     }
     // SAFETY: `PagingScope` keeps the arena alive while the pointer is set.
-    unsafe { (*arena).0.lock().unwrap().bring_in(addr, compute_stream) }
+    unsafe { (*arena).0.lock().unwrap().bring_in(addr, None, compute_stream) }
+}
+
+/// Bytes of the weight matrix at `addr` that can be on the device at once, when the model on
+/// this thread is streamed by operation through a ring smaller than the operation. The
+/// executor then reads the matrix in runs of rows no longer than this, each announced with
+/// `weight_bytes_in_use`, and any other part of the operation it needs the same way. `None`
+/// when `weights_in_use` makes all of the operation readable.
+#[inline]
+pub fn weights_at_once(addr: *const c_void) -> Option<usize> {
+    let arena = PAGING.with(|p| p.get());
+    if arena.is_null() {
+        return None;
+    }
+    // SAFETY: `PagingScope` keeps the arena alive while the pointer is set.
+    unsafe { (*arena).0.lock().unwrap().at_once(addr) }
+}
+
+/// Announces that work about to be queued on `compute_stream` reads the `len` bytes of
+/// weights at `addr`, part of one operation. What an earlier call made readable may be gone.
+#[inline]
+pub fn weight_bytes_in_use(
+    addr: *const c_void,
+    len: usize,
+    compute_stream: *mut c_void,
+) -> Result<()> {
+    let arena = PAGING.with(|p| p.get());
+    if arena.is_null() {
+        return Ok(());
+    }
+    // SAFETY: `PagingScope` keeps the arena alive while the pointer is set.
+    unsafe { (*arena).0.lock().unwrap().bring_in(addr, Some(len), compute_stream) }
 }
 
 /// While alive, the arena it was taken from gives no memory back.
@@ -433,7 +468,7 @@ impl WeightArena {
 
     /// Records which bytes of block `i` belong to one operation each: `(start, end)` in
     /// address order, as the block was packed.
-    pub(crate) fn set_block_ops(&mut self, i: usize, mut ops: Vec<(usize, usize)>) {
+    pub(crate) fn set_block_ops(&mut self, i: usize, mut ops: Vec<(usize, usize, bool)>) {
         ops.sort_unstable();
         self.ops[i] = ops;
     }
@@ -452,7 +487,7 @@ impl WeightArena {
         };
         let len = self.dev[i].1;
         let mut at = 0usize;
-        for &(start, end) in &self.ops[i] {
+        for &(start, end, _) in &self.ops[i] {
             mark(at, start.min(len));
             at = at.max(end);
         }
@@ -460,11 +495,19 @@ impl WeightArena {
         kept
     }
 
-    /// The most pages of `small` one operation of block `i` reads through the ring.
+    /// The least ring pages of `small` block `i` runs with: all of its largest operation,
+    /// or `ROW_TILE_RING_BYTES` of an operation that is read in row tiles.
     fn largest_op_pages(&self, i: usize, small: usize) -> usize {
         self.ops[i]
             .iter()
-            .map(|&(start, end)| end.div_ceil(small) - start / small)
+            .map(|&(start, end, row_tiles)| {
+                let pages = end.div_ceil(small) - start / small;
+                if row_tiles {
+                    pages.min(ROW_TILE_RING_BYTES.div_ceil(small))
+                } else {
+                    pages
+                }
+            })
             .max()
             .unwrap_or(0)
     }
@@ -1478,35 +1521,58 @@ impl WeightArena {
         Ok(())
     }
 
-    /// Makes the weights of the operation at `addr` readable by work queued on
-    /// `compute_stream` from now until the next call or the end of the pass. Does nothing
-    /// unless blocks are streamed by operation and `addr` is in one of an operation's
-    /// ranges.
-    pub(crate) fn bring_in(
-        &mut self,
-        addr: *const c_void,
-        compute_stream: *mut c_void,
-    ) -> Result<()> {
-        let Some(small) = self.by_op.as_ref().map(|op| op.small) else {
-            return Ok(());
-        };
+    /// The operation whose range holds `addr`: its block and its bytes in the block.
+    fn op_at(&self, addr: *const c_void) -> Option<(usize, usize, usize, usize)> {
         let base = self.range.ptr_offset(0) as usize;
         let addr = addr as usize;
         if addr < base || addr >= base + self.range.len_bytes() {
-            return Ok(());
+            return None;
         }
         let off = addr - base;
         let i = self.dev.partition_point(|d| d.0 <= off) - 1;
         let rel = off - self.dev[i].0;
         let at = self.ops[i].partition_point(|r| r.1 <= rel);
-        let Some(&(start, end)) = self.ops[i].get(at).filter(|r| r.0 <= rel) else {
+        let &(start, end, _) = self.ops[i].get(at).filter(|r| r.0 <= rel)?;
+        Some((i, rel, start, end))
+    }
+
+    /// Makes weights readable by work queued on `compute_stream` from now until the next
+    /// call or the end of the pass: all of the operation whose range holds `addr`, or with
+    /// `len` the bytes `addr..addr + len` of it. Does nothing unless blocks are streamed by
+    /// operation and `addr` is in one of an operation's ranges.
+    pub(crate) fn bring_in(
+        &mut self,
+        addr: *const c_void,
+        len: Option<usize>,
+        compute_stream: *mut c_void,
+    ) -> Result<()> {
+        let Some(small) = self.by_op.as_ref().map(|op| op.small) else {
             return Ok(());
         };
-        let (p0, p1) = (start / small, end.div_ceil(small));
+        let Some((i, rel, start, end)) = self.op_at(addr) else {
+            return Ok(());
+        };
+        let (from, to) = match len {
+            Some(len) => (rel, (rel + len).min(end)),
+            None => (start, end),
+        };
+        let (p0, p1) = (from / small, to.div_ceil(small));
         let mut op = self.by_op.take().unwrap();
         let res = self.op_announce(&mut op, i, p0, p1, compute_stream);
         self.by_op = Some(op);
         res
+    }
+
+    /// Bytes of the weight at `addr` that can be on the device at once, when its operation
+    /// is larger than the ring it is streamed through. `None` when all of it can.
+    pub(crate) fn at_once(&self, addr: *const c_void) -> Option<usize> {
+        let op = self.by_op.as_ref()?;
+        let (i, _, start, end) = self.op_at(addr)?;
+        let through_ring = (start / op.small..end.div_ceil(op.small))
+            .filter(|&p| !op.kept[i][p])
+            .count();
+        // A run of bytes covers up to two pages more than its length in pages.
+        (through_ring > op.ring_pages).then(|| op.ring_pages.saturating_sub(2) * op.small)
     }
 
     fn op_announce(

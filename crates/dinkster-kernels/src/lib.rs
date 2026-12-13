@@ -61,6 +61,29 @@ pub fn cutlass_fallback_workspace_bytes() -> u64 {
     }
 }
 
+/// The largest workspace the CUTLASS launches made by `launches` would ask for, in bytes.
+/// Nothing is launched: each call in `launches` returns `true` without queueing work. `0`
+/// without CUDA kernels.
+pub fn cutlass_workspace_bytes(launches: impl FnOnce()) -> usize {
+    #[cfg(dk_has_cuda_kernels)]
+    {
+        extern "C" {
+            fn dk_cutlass_workspace_probe_begin();
+            fn dk_cutlass_workspace_probe_end() -> usize;
+        }
+        unsafe {
+            dk_cutlass_workspace_probe_begin();
+            launches();
+            dk_cutlass_workspace_probe_end()
+        }
+    }
+    #[cfg(not(dk_has_cuda_kernels))]
+    {
+        let _ = launches;
+        0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub unsafe fn dk_set_cutlass_workspace(ptr: *mut c_void, cap: usize) {
