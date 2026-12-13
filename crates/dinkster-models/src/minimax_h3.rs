@@ -3501,6 +3501,21 @@ impl MiniMaxH3Model {
             s_ptr,
         );
 
+        // An active adapter writes its product into the output first and the layer adds its
+        // own output to it before rounding.
+        let qkv_epilogue = match hook_rt {
+            Some(rt) => rt.write_site_idx_bf16(
+                site_base,
+                norm_ptr,
+                qkv_ptr,
+                hook_mid_ptr,
+                1,
+                s_len,
+                std::ptr::null(),
+                false,
+            )?,
+            None => EpilogueMode::None,
+        };
         exec_linear(
             be,
             &sp.qkv_proj,
@@ -3511,25 +3526,13 @@ impl MiniMaxH3Model {
             InputAct::None,
             std::ptr::null(),
             0.0,
-            EpilogueMode::None,
-            std::ptr::null_mut(),
+            qkv_epilogue,
+            qkv_ptr,
             std::ptr::null(),
             std::ptr::null(),
             qkv_ptr,
             &qkv_proj_scratch,
         )?;
-        if let Some(rt) = hook_rt {
-            rt.exec_site_idx_bf16(
-                site_base,
-                norm_ptr,
-                qkv_ptr,
-                hook_mid_ptr,
-                1,
-                s_len,
-                std::ptr::null(),
-                false,
-            )?;
-        }
 
         let q_ptr = qkv_ptr;
         let k_ptr = (q_ptr as *mut u8).add(ATTN_INNER * 2) as *mut c_void;
@@ -3581,7 +3584,17 @@ impl MiniMaxH3Model {
         let out_proj_hooked = hook_rt
             .map(|rt| rt.has_active_site_idx(site_base + 1))
             .unwrap_or(false);
-        if out_proj_hooked {
+        if let (true, Some(rt)) = (out_proj_hooked, hook_rt) {
+            let epilogue = rt.write_site_idx_bf16(
+                site_base + 1,
+                attn_ptr,
+                qkv_ptr,
+                hook_mid_ptr,
+                1,
+                s_len,
+                std::ptr::null(),
+                false,
+            )?;
             exec_linear(
                 be,
                 &sp.out_proj,
@@ -3592,25 +3605,13 @@ impl MiniMaxH3Model {
                 InputAct::None,
                 std::ptr::null(),
                 0.0,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
+                epilogue,
+                qkv_ptr,
                 std::ptr::null(),
                 std::ptr::null(),
                 qkv_ptr,
                 &out_proj_scratch,
             )?;
-            if let Some(rt) = hook_rt {
-                rt.exec_site_idx_bf16(
-                    site_base + 1,
-                    attn_ptr,
-                    qkv_ptr,
-                    hook_mid_ptr,
-                    1,
-                    s_len,
-                    std::ptr::null(),
-                    false,
-                )?;
-            }
             dk_gated_residual_segmented_bf16(
                 h_ptr,
                 qkv_ptr,
@@ -3664,6 +3665,19 @@ impl MiniMaxH3Model {
             let h_tile = (h_ptr as *mut u8).add(row0 * HIDDEN_SIZE * 2) as *mut c_void;
             let seg_tile = seg_ptr.add(row0);
 
+            let fc1_epilogue = match hook_rt {
+                Some(rt) => rt.write_site_idx_bf16(
+                    site_base + 2,
+                    norm_tile,
+                    qkv_ptr,
+                    hook_mid_ptr,
+                    1,
+                    tm,
+                    std::ptr::null(),
+                    false,
+                )?,
+                None => EpilogueMode::None,
+            };
             exec_linear(
                 be,
                 &sp.fc1,
@@ -3674,27 +3688,15 @@ impl MiniMaxH3Model {
                 InputAct::None,
                 std::ptr::null(),
                 0.0,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
+                fc1_epilogue,
+                qkv_ptr,
                 std::ptr::null(),
                 std::ptr::null(),
                 qkv_ptr,
                 &scratch,
             )?;
-            if let Some(rt) = hook_rt {
-                rt.exec_site_idx_bf16(
-                    site_base + 2,
-                    norm_tile,
-                    qkv_ptr,
-                    hook_mid_ptr,
-                    1,
-                    tm,
-                    std::ptr::null(),
-                    false,
-                )?;
-            }
 
-            if fc2_hooked {
+            if let (true, Some(rt)) = (fc2_hooked, hook_rt) {
                 dk_swiglu_bf16(
                     qkv_ptr,
                     scratch.act_buf,
@@ -3702,6 +3704,16 @@ impl MiniMaxH3Model {
                     FFN_HIDDEN as i64,
                     s_ptr,
                 );
+                let epilogue = rt.write_site_idx_bf16(
+                    site_base + 3,
+                    scratch.act_buf,
+                    mlp_out_ptr,
+                    hook_mid_ptr,
+                    1,
+                    tm,
+                    std::ptr::null(),
+                    false,
+                )?;
                 exec_linear(
                     be,
                     &sp.fc2,
@@ -3712,25 +3724,13 @@ impl MiniMaxH3Model {
                     InputAct::None,
                     std::ptr::null(),
                     0.0,
-                    EpilogueMode::None,
-                    std::ptr::null_mut(),
+                    epilogue,
+                    mlp_out_ptr,
                     std::ptr::null(),
                     std::ptr::null(),
                     mlp_out_ptr,
                     &scratch,
                 )?;
-                if let Some(rt) = hook_rt {
-                    rt.exec_site_idx_bf16(
-                        site_base + 3,
-                        scratch.act_buf,
-                        mlp_out_ptr,
-                        hook_mid_ptr,
-                        1,
-                        tm,
-                        std::ptr::null(),
-                        false,
-                    )?;
-                }
                 dk_gated_residual_segmented_bf16(
                     h_tile,
                     mlp_out_ptr,

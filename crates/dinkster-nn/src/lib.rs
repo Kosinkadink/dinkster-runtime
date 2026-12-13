@@ -1344,6 +1344,7 @@ impl GpuLoraMerger {
             self.backend.gemm_bf16_f32_raw(
                 self.scratch.ptr_offset(off_b_bf16),
                 self.scratch.ptr_offset(off_at_bf16),
+                std::ptr::null(),
                 self.scratch.ptr_offset(off_wf32) as *mut f32,
                 n,
                 k,

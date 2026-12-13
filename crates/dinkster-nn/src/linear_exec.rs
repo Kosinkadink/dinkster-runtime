@@ -550,7 +550,127 @@ unsafe fn apply_post_gemm_epilogue(
             dk_scaled_residual_f16(out, epi_src, gate_or_scale, m as i64, n as i64, stream);
             Ok(())
         }
+        EpilogueMode::AddBeforeRound => {
+            bail!("adding before rounding needs the GEMM itself to add the residual")
+        }
     }
+}
+
+/// Where a GEMM serving `epilogue` writes, the beta it runs with, and the epilogue left for
+/// `apply_post_gemm_epilogue`. `AddBeforeRound` seeds `out` with the residual and runs the
+/// GEMM with beta = 1, so the residual joins the FP32 result before its one rounding. `None`
+/// writes `out`; every other mode writes `tmp` and finishes after the GEMM.
+unsafe fn gemm_target(
+    epilogue: EpilogueMode,
+    residual_in_out: *mut c_void,
+    out: *mut c_void,
+    tmp: *mut c_void,
+    out_bytes: usize,
+    stream: *mut c_void,
+) -> Result<(*mut c_void, f32, EpilogueMode)> {
+    match epilogue {
+        EpilogueMode::None => Ok((out, 0.0, EpilogueMode::None)),
+        EpilogueMode::AddBeforeRound => {
+            if out != residual_in_out {
+                dinkster_hal::d2d_copy_async(out, residual_in_out, out_bytes, stream)?;
+            }
+            Ok((out, 1.0, EpilogueMode::None))
+        }
+        other => Ok((tmp, 0.0, other)),
+    }
+}
+
+/// Bytes of FP32 product `gemm_float_beta` sums at once.
+const BIAS_BEFORE_ROUND_BYTES: usize = 16 << 20;
+
+/// `backend.gemm_float_raw` with alpha 1 that rounds `a @ b^T + bias + beta * c` into `c` once
+/// even with a bias and beta not 0, where cuBLASLt rounds the product to the 16-bit output type
+/// before its bias epilogue. Then the product, bias and `c` are summed in FP32, a run of rows
+/// at a time, in `f32_ws` (pointer and bytes) or else the backend's kernel workspace.
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_float_beta(
+    backend: &CudaBackend,
+    a: *const c_void,
+    b: *const c_void,
+    bias: *const c_void,
+    c: *mut c_void,
+    m: usize,
+    n: usize,
+    k: usize,
+    dtype: DType,
+    beta: f32,
+    f32_ws: Option<(*mut c_void, usize)>,
+) -> Result<()> {
+    // An FP32 output loses nothing to that rounding.
+    if beta == 0.0 || bias.is_null() || dtype == DType::F32 {
+        return backend.gemm_float_raw(a, b, bias, c, m, n, k, dtype, 1.0, beta);
+    }
+    if dtype != DType::BF16 {
+        bail!("adding a residual before rounding through a layer with a bias needs BF16, got {dtype:?}");
+    }
+    let stream = backend.compute_stream();
+    let bias_bytes = (n * 4 + 255) & !255;
+    let (ws, cap) = match f32_ws {
+        Some(ws) => ws,
+        None => backend.kernel_workspace(bias_bytes + f32_product_rows(m, n) * n * 4)?,
+    };
+    let rows = ((cap - bias_bytes) / (n * 4)).min(m);
+    if rows == 0 {
+        bail!("{cap} bytes of scratch hold no row of a {n}-wide FP32 product");
+    }
+    let bias_f32 = ws as *mut f32;
+    let acc = (ws as *mut u8).add(bias_bytes) as *mut f32;
+    dinkster_kernels::dk_cast_bf16_to_f32(bias, bias_f32, n as i64, stream);
+    let mut r0 = 0usize;
+    while r0 < m {
+        let rn = (m - r0).min(rows);
+        let c_rows = (c as *mut u8).add(r0 * n * 2) as *mut c_void;
+        dinkster_kernels::dk_cast_bf16_to_f32(c_rows, acc, (rn * n) as i64, stream);
+        backend.gemm_bf16_f32_raw(
+            (a as *const u8).add(r0 * k * 2) as *const c_void,
+            b,
+            bias_f32,
+            acc,
+            rn,
+            n,
+            k,
+            1.0,
+            beta,
+        )?;
+        dinkster_kernels::dk_cast_f32_to_bf16(acc, c_rows, (rn * n) as i64, stream);
+        r0 += rn;
+    }
+    Ok(())
+}
+
+/// Rows of an `n`-wide FP32 product `gemm_float_beta` sums at once.
+fn f32_product_rows(m: usize, n: usize) -> usize {
+    (BIAS_BEFORE_ROUND_BYTES / (n * 4)).clamp(1, m.max(1))
+}
+
+/// Copies columns `[c0, c0 + cols)` of the 16-bit `[m, n]` matrix `whole` into the packed
+/// `[m, cols]` `tile`: the inverse of the copy that places a finished tile.
+unsafe fn load_column_tile(
+    whole: *const c_void,
+    m: usize,
+    n: usize,
+    c0: usize,
+    cols: usize,
+    tile: *mut c_void,
+    stream: *mut c_void,
+) {
+    dk_copy_2d_strided_bf16(
+        (whole as *const u8).add(c0 * 2) as *const c_void,
+        (m * n) as i64,
+        n as i64,
+        tile,
+        (m * cols) as i64,
+        cols as i64,
+        1,
+        m as i32,
+        cols as i32,
+        stream,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -762,21 +882,11 @@ unsafe fn exec_linear_row_tiles(
     let kernel_bytes = if is_int8 {
         align(
             dinkster_kernels::cutlass_workspace_bytes(|| {
-                launch_cutlass_int8_dequant(
-                    scratch.q_act_i8 as *const c_void,
-                    w_ptr as *const c_void,
-                    scratch.row_scales as *const c_void,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    out,
-                    m as i64,
-                    tile_n as i64,
-                    k as i64,
-                    out_code,
-                    stream,
-                );
                 // The last tile is shorter and the kernel may pick another configuration.
-                if n % tile_n != 0 {
+                for rows in [tile_n, n % tile_n] {
+                    if rows == 0 {
+                        continue;
+                    }
                     launch_cutlass_int8_dequant(
                         scratch.q_act_i8 as *const c_void,
                         w_ptr as *const c_void,
@@ -785,11 +895,28 @@ unsafe fn exec_linear_row_tiles(
                         std::ptr::null(),
                         out,
                         m as i64,
-                        (n % tile_n) as i64,
+                        rows as i64,
                         k as i64,
                         out_code,
                         stream,
                     );
+                    if epilogue == EpilogueMode::AddBeforeRound {
+                        launch_cutlass_int8_dequant_residual(
+                            scratch.q_act_i8 as *const c_void,
+                            w_ptr as *const c_void,
+                            scratch.row_scales as *const c_void,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            out,
+                            out,
+                            m as i64,
+                            rows as i64,
+                            k as i64,
+                            out_code,
+                            stream,
+                        );
+                    }
                 }
             })
             .max(4096),
@@ -800,7 +927,14 @@ unsafe fn exec_linear_row_tiles(
     let off_tile = kernel_bytes;
     let mut off_parts = [off_tile + align(m * tile_n * elem); 2];
     off_parts[1] = off_parts[0] + align(n * parts[0].map_or(0, |p| p.1));
-    let total = off_parts[1] + align(n * parts[1].map_or(0, |p| p.1));
+    let off_f32 = off_parts[1] + align(n * parts[1].map_or(0, |p| p.1));
+    // A dense tile with a bias that adds before rounding sums in FP32 (`gemm_float_beta`).
+    let f32_bytes = if epilogue == EpilogueMode::AddBeforeRound && !is_int8 && parts[0].is_some() {
+        align(tile_n * 4) + f32_product_rows(m, tile_n) * tile_n * 4
+    } else {
+        0
+    };
+    let total = off_f32 + f32_bytes;
     let (ws, _) = backend.kernel_workspace(total)?;
     let ws = ws as *mut u8;
     let tile = ws.add(off_tile) as *mut c_void;
@@ -863,11 +997,14 @@ unsafe fn exec_linear_row_tiles(
         )?
     };
     let (x_eff, act_used) = x_eff;
-    let whole = if epilogue == EpilogueMode::None {
-        out
-    } else {
-        (scratch.act_buf as *mut u8).add(act_used) as *mut c_void
-    };
+    let (whole, beta, post) = gemm_target(
+        epilogue,
+        residual_in_out,
+        out,
+        (scratch.act_buf as *mut u8).add(act_used) as *mut c_void,
+        m * n * elem,
+        stream,
+    )?;
 
     let mut r0 = 0usize;
     while r0 < n {
@@ -880,24 +1017,58 @@ unsafe fn exec_linear_row_tiles(
                 None => std::ptr::null(),
             }
         };
+        if beta != 0.0 {
+            load_column_tile(whole, m, n, r0, rn, tile, stream);
+        }
         if is_int8 {
-            if !launch_cutlass_int8_dequant(
-                scratch.q_act_i8 as *const c_void,
-                w_tile,
-                scratch.row_scales as *const c_void,
-                part_at(0),
-                part_at(1),
-                tile,
-                m as i64,
-                rn as i64,
-                k as i64,
-                out_code,
-                stream,
-            ) {
+            let ran = if beta != 0.0 {
+                launch_cutlass_int8_dequant_residual(
+                    scratch.q_act_i8 as *const c_void,
+                    w_tile,
+                    scratch.row_scales as *const c_void,
+                    part_at(0),
+                    part_at(1),
+                    std::ptr::null(),
+                    tile,
+                    tile,
+                    m as i64,
+                    rn as i64,
+                    k as i64,
+                    out_code,
+                    stream,
+                )
+            } else {
+                launch_cutlass_int8_dequant(
+                    scratch.q_act_i8 as *const c_void,
+                    w_tile,
+                    scratch.row_scales as *const c_void,
+                    part_at(0),
+                    part_at(1),
+                    tile,
+                    m as i64,
+                    rn as i64,
+                    k as i64,
+                    out_code,
+                    stream,
+                )
+            };
+            if !ran {
                 bail!("the fused int8 kernel refused a tile of {rn} rows");
             }
         } else {
-            backend.gemm_float_raw(x_eff, w_tile, part_at(0), tile, m, rn, k, act_dtype, 1.0, 0.0)?;
+            gemm_float_beta(
+                backend,
+                x_eff,
+                w_tile,
+                part_at(0),
+                tile,
+                m,
+                rn,
+                k,
+                act_dtype,
+                beta,
+                Some((ws.add(off_f32) as *mut c_void, total - off_f32)),
+            )?;
         }
         dk_copy_2d_strided_bf16(
             tile as *const c_void,
@@ -918,7 +1089,7 @@ unsafe fn exec_linear_row_tiles(
         m,
         n,
         act_dtype,
-        epilogue,
+        post,
         residual_in_out,
         gate_or_scale,
         seg_ids,
@@ -958,7 +1129,8 @@ fn cutlass_int8_workspace_bytes(
 }
 
 /// Executes any `LinearSpec` (INT8 ConvRot OR Dense BF16/FP16/FP32) with fused input activation
-/// (`None`, `SwiGlu`, `RmsNorm`) and fused residual epilogue (`None`, `SegmentedGate`, `ChannelScale`, `AddResidual`).
+/// (`None`, `SwiGlu`, `RmsNorm`) and fused residual epilogue (`None`, `SegmentedGate`, `ChannelScale`, `AddResidual`,
+/// `UniformGateBf16`, `AddBeforeRound`).
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn exec_linear(
     backend: &CudaBackend,
@@ -1153,6 +1325,21 @@ pub unsafe fn exec_linear(
                         out_code,
                         stream,
                     );
+                    launch_cutlass_int8_dequant_residual(
+                        scratch.q_act_i8 as *const c_void,
+                        w_i8_ptr,
+                        scratch.row_scales as *const c_void,
+                        w_sc_ptr as *const c_void,
+                        bias_out_ptr,
+                        std::ptr::null(),
+                        residual_in_out as *const c_void,
+                        out,
+                        m as i64,
+                        n as i64,
+                        k as i64,
+                        out_code,
+                        stream,
+                    );
                 });
                 let own = (ws_bytes > (32 << 20))
                     .then(|| backend.kernel_workspace(ws_bytes).ok())
@@ -1246,6 +1433,25 @@ pub unsafe fn exec_linear(
                                 n as i64,
                                 stream,
                             );
+                            return Ok(());
+                        }
+                    }
+                    EpilogueMode::AddBeforeRound => {
+                        if launch_cutlass_int8_dequant_residual(
+                            scratch.q_act_i8 as *const c_void,
+                            w_i8_ptr,
+                            scratch.row_scales as *const c_void,
+                            w_sc_ptr as *const c_void,
+                            bias_out_ptr,
+                            std::ptr::null(),
+                            residual_in_out as *const c_void,
+                            out,
+                            m as i64,
+                            n as i64,
+                            k as i64,
+                            out_code,
+                            stream,
+                        ) {
                             return Ok(());
                         }
                     }
@@ -1406,7 +1612,29 @@ pub unsafe fn exec_linear(
                     _ => bail!("Unsupported activation dtype {act_dtype:?} for mixed FP32 linear"),
                 }
                 let y_f32_buf = scratch.c_i32 as *mut c_void;
-                backend.gemm_float_raw(
+                // Adding before rounding: the residual joins the FP32 result through beta = 1.
+                let beta = if epilogue == EpilogueMode::AddBeforeRound {
+                    match act_dtype {
+                        DType::BF16 => dinkster_kernels::dk_cast_bf16_to_f32(
+                            residual_in_out as *const c_void,
+                            y_f32_buf as *mut f32,
+                            (m * n) as i64,
+                            stream,
+                        ),
+                        DType::F16 => dinkster_kernels::dk_cast_f16_to_f32(
+                            residual_in_out as *const c_void,
+                            y_f32_buf as *mut f32,
+                            (m * n) as i64,
+                            stream,
+                        ),
+                        _ => unreachable!(),
+                    }
+                    1.0
+                } else {
+                    0.0
+                };
+                gemm_float_beta(
+                    backend,
                     x_f32_buf as *const c_void,
                     w_ptr,
                     b_ptr,
@@ -1415,13 +1643,12 @@ pub unsafe fn exec_linear(
                     n,
                     k,
                     DType::F32,
-                    1.0,
-                    0.0,
+                    beta,
+                    None,
                 )?;
-                let epi_dst = if epilogue == EpilogueMode::None {
-                    out
-                } else {
-                    scratch.act_buf
+                let (epi_dst, post) = match epilogue {
+                    EpilogueMode::None | EpilogueMode::AddBeforeRound => (out, EpilogueMode::None),
+                    other => (scratch.act_buf, other),
                 };
                 match act_dtype {
                     DType::BF16 => dinkster_kernels::dk_cast_f32_to_bf16(
@@ -1443,7 +1670,7 @@ pub unsafe fn exec_linear(
                     m,
                     n,
                     act_dtype,
-                    epilogue,
+                    post,
                     residual_in_out,
                     gate_or_scale,
                     seg_ids,
@@ -1530,6 +1757,19 @@ pub unsafe fn exec_linear(
             match epilogue {
                 EpilogueMode::None => {
                     backend.gemm_float_raw(x_eff, w_ptr, b_ptr, out, m, n, k, *dtype, 1.0, 0.0)
+                }
+                EpilogueMode::AddBeforeRound => {
+                    let (dst, beta, _) = gemm_target(
+                        epilogue,
+                        residual_in_out,
+                        out,
+                        epi_tmp,
+                        m * n * dtype.byte_size(),
+                        stream,
+                    )?;
+                    gemm_float_beta(
+                        backend, x_eff, w_ptr, b_ptr, dst, m, n, k, *dtype, beta, None,
+                    )
                 }
                 EpilogueMode::AddResidual => {
                     if out == residual_in_out && b_ptr.is_null() {
@@ -1690,11 +1930,14 @@ pub unsafe fn exec_linear(
                 } else {
                     scratch.row_scales as *const f32
                 };
-                let gemm_dst = if epilogue == EpilogueMode::None {
-                    out
-                } else {
-                    scratch.act_buf
-                };
+                let (gemm_dst, beta, post) = gemm_target(
+                    epilogue,
+                    residual_in_out,
+                    out,
+                    scratch.act_buf,
+                    m * n * act_dtype.byte_size(),
+                    stream,
+                )?;
                 if backend
                     .gemm_fp8_bf16_raw(
                         scratch.q_act_i8 as *const c_void,
@@ -1707,7 +1950,7 @@ pub unsafe fn exec_linear(
                         n,
                         k,
                         1.0,
-                        0.0,
+                        beta,
                     )
                     .is_ok()
                 {
@@ -1716,7 +1959,7 @@ pub unsafe fn exec_linear(
                         m,
                         n,
                         act_dtype,
-                        epilogue,
+                        post,
                         residual_in_out,
                         gate_or_scale,
                         seg_ids,
@@ -1761,11 +2004,14 @@ pub unsafe fn exec_linear(
             } else {
                 x_for_svd
             };
-            let epi_dst = if epilogue == EpilogueMode::None {
-                out
-            } else {
-                (scratch.act_buf as *mut u8).add(act_used) as *mut c_void
-            };
+            let (epi_dst, beta, post) = gemm_target(
+                epilogue,
+                residual_in_out,
+                out,
+                (scratch.act_buf as *mut u8).add(act_used) as *mut c_void,
+                m * n * act_dtype.byte_size(),
+                stream,
+            )?;
             let max_tile_bytes = 24usize << 20;
             let tile_n = ((max_tile_bytes / (k * elem_sz).max(1)).max(64)).min(n);
             if tile_n == n {
@@ -1780,7 +2026,8 @@ pub unsafe fn exec_linear(
                     k as i64,
                     stream,
                 );
-                backend.gemm_float_raw(
+                gemm_float_beta(
+                    backend,
                     x_eff,
                     scratch.c_i32 as *const c_void,
                     b_out_ptr,
@@ -1789,8 +2036,8 @@ pub unsafe fn exec_linear(
                     n,
                     k,
                     act_dtype,
-                    1.0,
-                    0.0,
+                    beta,
+                    None,
                 )?;
             } else {
                 let tile_w_buf = scratch.c_i32 as *mut c_void;
@@ -1815,7 +2062,11 @@ pub unsafe fn exec_linear(
                     } else {
                         (b_out_ptr as *const u8).add(r0 * elem_sz) as *const c_void
                     };
-                    backend.gemm_float_raw(
+                    if beta != 0.0 {
+                        load_column_tile(epi_dst, m, n, r0, rn, tile_out_buf, stream);
+                    }
+                    gemm_float_beta(
+                        backend,
                         x_eff,
                         tile_w_buf as *const c_void,
                         b_tile,
@@ -1824,8 +2075,8 @@ pub unsafe fn exec_linear(
                         rn,
                         k,
                         act_dtype,
-                        1.0,
-                        0.0,
+                        beta,
+                        None,
                     )?;
                     dk_copy_2d_strided_bf16(
                         tile_out_buf as *const c_void,
@@ -1861,7 +2112,7 @@ pub unsafe fn exec_linear(
                 m,
                 n,
                 act_dtype,
-                epilogue,
+                post,
                 residual_in_out,
                 gate_or_scale,
                 seg_ids,
@@ -1951,11 +2202,14 @@ pub unsafe fn exec_linear(
                     k as i64,
                     stream,
                 );
-                let epi_dst = if epilogue == EpilogueMode::None {
-                    out
-                } else {
-                    scratch.act_buf
-                };
+                let (epi_dst, beta, post) = gemm_target(
+                    epilogue,
+                    residual_in_out,
+                    out,
+                    scratch.act_buf,
+                    m * n * act_dtype.byte_size(),
+                    stream,
+                )?;
                 if backend
                     .gemm_mxfp8_bf16_raw(
                         scratch.q_act_i8 as *const c_void,
@@ -1968,7 +2222,7 @@ pub unsafe fn exec_linear(
                         n,
                         k,
                         1.0,
-                        0.0,
+                        beta,
                     )
                     .is_ok()
                 {
@@ -1977,7 +2231,7 @@ pub unsafe fn exec_linear(
                         m,
                         n,
                         act_dtype,
-                        epilogue,
+                        post,
                         residual_in_out,
                         gate_or_scale,
                         seg_ids,
@@ -2015,11 +2269,14 @@ pub unsafe fn exec_linear(
             } else {
                 x_for_svd
             };
-            let epi_dst = if epilogue == EpilogueMode::None {
-                out
-            } else {
-                (scratch.act_buf as *mut u8).add(act_used) as *mut c_void
-            };
+            let (epi_dst, beta, post) = gemm_target(
+                epilogue,
+                residual_in_out,
+                out,
+                (scratch.act_buf as *mut u8).add(act_used) as *mut c_void,
+                m * n * act_dtype.byte_size(),
+                stream,
+            )?;
 
             // Fast path on Blackwell (`sm_120+`) for pre-evaluated input activations (`SwiGlu` / `RmsNorm` / `SVD`):
             let mut ran_hw_mxfp8 = false;
@@ -2058,7 +2315,7 @@ pub unsafe fn exec_linear(
                         n,
                         k,
                         1.0,
-                        0.0,
+                        beta,
                     )
                     .is_ok()
                 {
@@ -2080,7 +2337,8 @@ pub unsafe fn exec_linear(
                         k as i64,
                         stream,
                     );
-                    backend.gemm_float_raw(
+                    gemm_float_beta(
+                        backend,
                         x_eff,
                         scratch.c_i32 as *const c_void,
                         b_out_ptr,
@@ -2089,8 +2347,8 @@ pub unsafe fn exec_linear(
                         n,
                         k,
                         act_dtype,
-                        1.0,
-                        0.0,
+                        beta,
+                        None,
                     )?;
                 } else {
                     let tile_w_buf = scratch.c_i32 as *mut c_void;
@@ -2114,7 +2372,11 @@ pub unsafe fn exec_linear(
                         } else {
                             (b_out_ptr as *const u8).add(r0 * elem_sz) as *const c_void
                         };
-                        backend.gemm_float_raw(
+                        if beta != 0.0 {
+                            load_column_tile(epi_dst, m, n, r0, rn, tile_out_buf, stream);
+                        }
+                        gemm_float_beta(
+                            backend,
                             x_eff,
                             tile_w_buf as *const c_void,
                             b_tile,
@@ -2123,8 +2385,8 @@ pub unsafe fn exec_linear(
                             rn,
                             k,
                             act_dtype,
-                            1.0,
-                            0.0,
+                            beta,
+                            None,
                         )?;
                         dk_copy_2d_strided_bf16(
                             tile_out_buf as *const c_void,
@@ -2161,7 +2423,7 @@ pub unsafe fn exec_linear(
                 m,
                 n,
                 act_dtype,
-                epilogue,
+                post,
                 residual_in_out,
                 gate_or_scale,
                 seg_ids,
@@ -2213,11 +2475,14 @@ pub unsafe fn exec_linear(
                 stream,
             )?;
             let elem_sz = act_dtype.byte_size();
-            let epi_dst = if epilogue == EpilogueMode::None {
-                out
-            } else {
-                (scratch.act_buf as *mut u8).add(act_used) as *mut c_void
-            };
+            let (epi_dst, beta, post) = gemm_target(
+                epilogue,
+                residual_in_out,
+                out,
+                (scratch.act_buf as *mut u8).add(act_used) as *mut c_void,
+                m * n * act_dtype.byte_size(),
+                stream,
+            )?;
             let max_tile_bytes = 24usize << 20;
             let single_shot = n * k * elem_sz <= (36usize << 20);
             let tile_n = if single_shot {
@@ -2238,7 +2503,8 @@ pub unsafe fn exec_linear(
                 ) {
                     bail!("dk_gguf_dequant_tile failed for ggml_type={ggml_type}, N={n}, K={k}");
                 }
-                backend.gemm_float_raw(
+                gemm_float_beta(
+                    backend,
                     x_eff,
                     scratch.c_i32 as *const c_void,
                     b_out_ptr,
@@ -2247,8 +2513,8 @@ pub unsafe fn exec_linear(
                     n,
                     k,
                     act_dtype,
-                    1.0,
-                    0.0,
+                    beta,
+                    None,
                 )?;
             } else {
                 let tile_w_buf = scratch.c_i32 as *mut c_void;
@@ -2274,7 +2540,11 @@ pub unsafe fn exec_linear(
                     } else {
                         (b_out_ptr as *const u8).add(r0 * elem_sz) as *const c_void
                     };
-                    backend.gemm_float_raw(
+                    if beta != 0.0 {
+                        load_column_tile(epi_dst, m, n, r0, rn, tile_out_buf, stream);
+                    }
+                    gemm_float_beta(
+                        backend,
                         x_eff,
                         tile_w_buf as *const c_void,
                         b_tile,
@@ -2283,8 +2553,8 @@ pub unsafe fn exec_linear(
                         rn,
                         k,
                         act_dtype,
-                        1.0,
-                        0.0,
+                        beta,
+                        None,
                     )?;
                     dk_copy_2d_strided_bf16(
                         tile_out_buf as *const c_void,
@@ -2306,7 +2576,7 @@ pub unsafe fn exec_linear(
                 m,
                 n,
                 act_dtype,
-                epilogue,
+                post,
                 residual_in_out,
                 gate_or_scale,
                 seg_ids,
@@ -2332,12 +2602,17 @@ pub unsafe fn exec_linear(
             let elem_sz = act_dtype.byte_size();
             let align = |v: usize| (v + 255) & !255;
             let mut sub_off = act_used;
-            let epi_dst = if epilogue == EpilogueMode::None {
-                out
-            } else {
-                let ptr = (scratch.act_buf as *mut u8).add(sub_off) as *mut c_void;
+            let tmp = (scratch.act_buf as *mut u8).add(sub_off) as *mut c_void;
+            let (epi_dst, beta, post) =
+                gemm_target(epilogue, residual_in_out, out, tmp, m * n * elem_sz, stream)?;
+            if epi_dst == tmp {
                 sub_off += align(m * n * elem_sz);
-                ptr
+            }
+            // Adding before rounding: each part adds its slice of the residual itself.
+            let part_epilogue = if beta != 0.0 {
+                EpilogueMode::AddBeforeRound
+            } else {
+                EpilogueMode::None
             };
             for part in parts {
                 let part_n = part.spec.out_features;
@@ -2351,6 +2626,9 @@ pub unsafe fn exec_linear(
                     c_i32: scratch.c_i32,
                     act_buf: child_act,
                 };
+                if beta != 0.0 {
+                    load_column_tile(epi_dst, m, n, part.col_offset, part_n, part_out, stream);
+                }
                 exec_linear(
                     backend,
                     &part.spec,
@@ -2361,8 +2639,8 @@ pub unsafe fn exec_linear(
                     InputAct::None,
                     std::ptr::null(),
                     rms_eps,
-                    EpilogueMode::None,
-                    std::ptr::null_mut(),
+                    part_epilogue,
+                    part_out,
                     std::ptr::null(),
                     std::ptr::null(),
                     part_out,
@@ -2386,7 +2664,7 @@ pub unsafe fn exec_linear(
                 m,
                 n,
                 act_dtype,
-                epilogue,
+                post,
                 residual_in_out,
                 gate_or_scale,
                 seg_ids,
@@ -2473,12 +2751,15 @@ pub unsafe fn exec_linear(
 
                 if let Some(sv) = svd {
                     let elem_sz = act_dtype.byte_size();
-                    let epi_dst = if epilogue == EpilogueMode::None {
-                        out
-                    } else {
-                        let off = align(m * k * elem_sz);
-                        (scratch.act_buf as *mut u8).add(off) as *mut c_void
-                    };
+                    let off = align(m * k * elem_sz);
+                    let (epi_dst, beta, post) = gemm_target(
+                        epilogue,
+                        residual_in_out,
+                        out,
+                        (scratch.act_buf as *mut u8).add(off) as *mut c_void,
+                        m * n * act_dtype.byte_size(),
+                        stream,
+                    )?;
                     if dk_nvfp4_gemm(
                         q_fp4_act,
                         w_fp4_ptr,
@@ -2496,7 +2777,11 @@ pub unsafe fn exec_linear(
                         m_pad as i64,
                         n as i64,
                         k as i64,
-                        EpilogueMode::None as i32,
+                        if beta != 0.0 {
+                            EpilogueMode::AddBeforeRound as i32
+                        } else {
+                            EpilogueMode::None as i32
+                        },
                         stream,
                     ) {
                         accumulate_svd_residual_gemm(
@@ -2516,7 +2801,7 @@ pub unsafe fn exec_linear(
                             m,
                             n,
                             act_dtype,
-                            epilogue,
+                            post,
                             residual_in_out,
                             gate_or_scale,
                             seg_ids,
@@ -2596,11 +2881,14 @@ pub unsafe fn exec_linear(
                 x_for_svd
             };
 
-            let epi_dst = if epilogue == EpilogueMode::None {
-                out
-            } else {
-                (scratch.act_buf as *mut u8).add(act_used) as *mut c_void
-            };
+            let (epi_dst, beta, post) = gemm_target(
+                epilogue,
+                residual_in_out,
+                out,
+                (scratch.act_buf as *mut u8).add(act_used) as *mut c_void,
+                m * n * act_dtype.byte_size(),
+                stream,
+            )?;
 
             // Fast W4A16 Tensor-Core MMA (`M <= 64`): reads 4-bit weights ONCE directly from HBM (`0` global BF16 tile writes)
             let ran_w4a16 = if m <= 64 && (act_dtype == DType::BF16 || act_dtype == DType::F16) {
@@ -2637,7 +2925,8 @@ pub unsafe fn exec_linear(
                     k as i64,
                     stream,
                 );
-                backend.gemm_float_raw(
+                gemm_float_beta(
+                    backend,
                     x_for_main,
                     scratch.c_i32 as *const c_void,
                     b_out_ptr,
@@ -2646,8 +2935,8 @@ pub unsafe fn exec_linear(
                     n,
                     k,
                     act_dtype,
-                    1.0,
-                    0.0,
+                    beta,
+                    None,
                 )?;
             } else {
                 let tile_w_buf = scratch.c_i32 as *mut c_void;
@@ -2672,7 +2961,11 @@ pub unsafe fn exec_linear(
                     } else {
                         (b_out_ptr as *const u8).add(r0 * elem_sz) as *const c_void
                     };
-                    backend.gemm_float_raw(
+                    if beta != 0.0 {
+                        load_column_tile(epi_dst, m, n, r0, rn, tile_out_buf, stream);
+                    }
+                    gemm_float_beta(
+                        backend,
                         x_for_main,
                         tile_w_buf as *const c_void,
                         b_tile,
@@ -2681,8 +2974,8 @@ pub unsafe fn exec_linear(
                         rn,
                         k,
                         act_dtype,
-                        1.0,
-                        0.0,
+                        beta,
+                        None,
                     )?;
                     dk_copy_2d_strided_bf16(
                         tile_out_buf as *const c_void,
@@ -2719,7 +3012,7 @@ pub unsafe fn exec_linear(
                 m,
                 n,
                 act_dtype,
-                epilogue,
+                post,
                 residual_in_out,
                 gate_or_scale,
                 seg_ids,
@@ -2844,11 +3137,14 @@ pub unsafe fn exec_linear(
             // Fast path 1 (M <= 128 or large N*K): on-the-fly W4 -> smem INT8 + m16n8k32.s32.s8.s8.s32 Tensor Core MMA!
             if (m <= 128 || n * k > (24 << 20)) && *group_size == 16 && (k & 31) == 0 {
                 if let Some(sv) = svd {
-                    let epi_dst = if epilogue == EpilogueMode::None {
-                        out
-                    } else {
-                        (scratch.act_buf as *mut u8).add(act_used) as *mut c_void
-                    };
+                    let (epi_dst, beta, post) = gemm_target(
+                        epilogue,
+                        residual_in_out,
+                        out,
+                        (scratch.act_buf as *mut u8).add(act_used) as *mut c_void,
+                        m * n * act_dtype.byte_size(),
+                        stream,
+                    )?;
                     if dk_w4a8_mma_gemm(
                         scratch.q_act_i8,
                         scratch.row_scales,
@@ -2866,7 +3162,11 @@ pub unsafe fn exec_linear(
                         n as i64,
                         k as i64,
                         *group_size as i32,
-                        EpilogueMode::None as i32,
+                        if beta != 0.0 {
+                            EpilogueMode::AddBeforeRound as i32
+                        } else {
+                            EpilogueMode::None as i32
+                        },
                         stream,
                     ) {
                         accumulate_svd_residual_gemm(
@@ -2886,7 +3186,7 @@ pub unsafe fn exec_linear(
                             m,
                             n,
                             act_dtype,
-                            epilogue,
+                            post,
                             residual_in_out,
                             gate_or_scale,
                             seg_ids,
@@ -2934,24 +3234,46 @@ pub unsafe fn exec_linear(
                 stream,
             );
             dk_set_cutlass_workspace(cutlass_ws_ptr, 8 << 20);
-            let epi_dst = if epilogue == EpilogueMode::None {
-                out
-            } else {
-                (scratch.act_buf as *mut u8).add(act_used) as *mut c_void
-            };
-            if launch_cutlass_int8_dequant(
-                scratch.q_act_i8 as *const c_void,
-                unpack_i8_ptr as *const c_void,
-                scratch.row_scales as *const c_void,
-                s_chan_ptr as *const c_void,
-                b_out_ptr,
-                epi_dst,
-                m as i64,
-                n as i64,
-                k as i64,
-                act_dtype.gemm_code(),
+            let (epi_dst, beta, post) = gemm_target(
+                epilogue,
+                residual_in_out,
+                out,
+                (scratch.act_buf as *mut u8).add(act_used) as *mut c_void,
+                m * n * act_dtype.byte_size(),
                 stream,
-            ) {
+            )?;
+            let ran = if beta != 0.0 {
+                launch_cutlass_int8_dequant_residual(
+                    scratch.q_act_i8 as *const c_void,
+                    unpack_i8_ptr as *const c_void,
+                    scratch.row_scales as *const c_void,
+                    s_chan_ptr as *const c_void,
+                    b_out_ptr,
+                    std::ptr::null(),
+                    epi_dst,
+                    epi_dst,
+                    m as i64,
+                    n as i64,
+                    k as i64,
+                    act_dtype.gemm_code(),
+                    stream,
+                )
+            } else {
+                launch_cutlass_int8_dequant(
+                    scratch.q_act_i8 as *const c_void,
+                    unpack_i8_ptr as *const c_void,
+                    scratch.row_scales as *const c_void,
+                    s_chan_ptr as *const c_void,
+                    b_out_ptr,
+                    epi_dst,
+                    m as i64,
+                    n as i64,
+                    k as i64,
+                    act_dtype.gemm_code(),
+                    stream,
+                )
+            };
+            if ran {
                 if let Some(sv) = svd {
                     accumulate_svd_residual_gemm(
                         backend,
@@ -2971,7 +3293,7 @@ pub unsafe fn exec_linear(
                     m,
                     n,
                     act_dtype,
-                    epilogue,
+                    post,
                     residual_in_out,
                     gate_or_scale,
                     seg_ids,
@@ -3363,6 +3685,164 @@ pub unsafe fn exec_linear_gemv_m1(
                 out_bf16,
                 scratch,
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use half::bf16;
+
+    /// A residual of 0.3 of the BF16 step at each output survives `AddBeforeRound`: the sum
+    /// rounds once, so part of the outputs move one step away from zero and none move
+    /// further. Added after the layer rounds, it would move none. For a dense layer without
+    /// and with a bias, and an int8 one.
+    #[test]
+    fn a_residual_below_the_bf16_step_survives_adding_before_rounding() {
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new(4 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        // More rows than one run of the FP32 sum holds for the dense layer with a bias.
+        let (m, n, k) = (4160usize, 1024usize, 256usize);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5
+        };
+        let x: Vec<bf16> = (0..m * k).map(|_| bf16::from_f32(next())).collect();
+        let dense_w: Vec<bf16> = (0..n * k).map(|_| bf16::from_f32(next() * 0.1)).collect();
+        let int8_w: Vec<i8> = (0..n * k).map(|_| (next() * 254.0) as i8).collect();
+        let scale: Vec<f32> = (0..n).map(|r| 0.001 + (r % 5) as f32 * 0.0003).collect();
+        let bias: Vec<bf16> = (0..n).map(|_| bf16::from_f32(next())).collect();
+        let bias_f32: Vec<f32> = bias.iter().map(|b| b.to_f32()).collect();
+
+        let align = |b: usize| (b + 4095) & !4095;
+        let mut at = 0usize;
+        let mut place = |bytes: usize| {
+            let o = at;
+            at += align(bytes);
+            o
+        };
+        let (o_x, o_dw, o_iw, o_sc, o_b, o_bf) = (
+            place(m * k * 2),
+            place(n * k * 2),
+            place(n * k),
+            place(n * 4),
+            place(n * 2),
+            place(n * 4),
+        );
+        let (o_base, o_out, o_q, o_rs, o_c, o_act) = (
+            place(m * n * 2),
+            place(m * n * 2),
+            place(m * k),
+            place(m * 4),
+            place((m * n * 4).max(32 << 20)),
+            place(m * k * 8 + m * n * 4),
+        );
+        let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, at).unwrap();
+        let s = be.compute_stream();
+        ws.upload_slice(o_x, &x, s).unwrap();
+        ws.upload_slice(o_dw, &dense_w, s).unwrap();
+        ws.upload_slice(o_iw, &int8_w, s).unwrap();
+        ws.upload_slice(o_sc, &scale, s).unwrap();
+        ws.upload_slice(o_b, &bias, s).unwrap();
+        ws.upload_slice(o_bf, &bias_f32, s).unwrap();
+        let scratch = LinearScratch {
+            q_act_i8: ws.ptr_offset(o_q) as *mut i8,
+            row_scales: ws.ptr_offset(o_rs) as *mut f32,
+            c_i32: ws.ptr_offset(o_c) as *mut i32,
+            act_buf: ws.ptr_offset(o_act),
+        };
+        let specs = [
+            LinearSpec {
+                out_features: n,
+                in_features: k,
+                encoding: LinearEncoding::Dense {
+                    dtype: DType::BF16,
+                    w_off: o_dw,
+                    bias_off: None,
+                },
+            },
+            LinearSpec {
+                out_features: n,
+                in_features: k,
+                encoding: LinearEncoding::Dense {
+                    dtype: DType::BF16,
+                    w_off: o_dw,
+                    bias_off: Some(o_b),
+                },
+            },
+            LinearSpec {
+                out_features: n,
+                in_features: k,
+                encoding: LinearEncoding::Int8ConvRot {
+                    group_size: 256,
+                    w_off: o_iw,
+                    scale_off: o_sc,
+                    scale_is_scalar: false,
+                    bias_f32_off: Some(o_bf),
+                    bias_out_off: Some(o_b),
+                },
+            },
+        ];
+        let run = |spec: &LinearSpec, epilogue: EpilogueMode, out: usize| unsafe {
+            exec_linear(
+                &be,
+                spec,
+                ws.ptr_offset(0),
+                ws.ptr_offset(o_x),
+                m,
+                DType::BF16,
+                InputAct::None,
+                std::ptr::null(),
+                0.0,
+                epilogue,
+                ws.ptr_offset(out),
+                std::ptr::null(),
+                std::ptr::null(),
+                ws.ptr_offset(out),
+                &scratch,
+            )
+            .unwrap();
+            be.sync_compute().unwrap();
+            ws.download_vec::<bf16>(out, m * n).unwrap()
+        };
+        for spec in &specs {
+            let base = run(spec, EpilogueMode::None, o_base);
+            // 0.3 of the step from each rounded output to the next BF16 value away from zero.
+            let residual: Vec<bf16> = base
+                .iter()
+                .map(|b| {
+                    let up = bf16::from_bits(b.to_bits() + 1);
+                    bf16::from_f32((up.to_f32() - b.to_f32()) * 0.3)
+                })
+                .collect();
+            ws.upload_slice(o_out, &residual, s).unwrap();
+            let got = run(spec, EpilogueMode::AddBeforeRound, o_out);
+            let mut moved = 0usize;
+            for i in 0..m * n {
+                // Sign and magnitude: a step away from zero adds one to the bits.
+                let step = got[i].to_bits() as i32 - base[i].to_bits() as i32;
+                assert!(
+                    step == 0 || step == 1,
+                    "{:?}: output {i} moved {step} steps",
+                    spec.encoding
+                );
+                moved += step as usize;
+            }
+            assert!(
+                (m * n / 8..=m * n / 2).contains(&moved),
+                "{:?}: {moved} of {} outputs moved up a step",
+                spec.encoding,
+                m * n
+            );
         }
     }
 }

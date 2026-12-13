@@ -463,6 +463,8 @@ __global__ void __launch_bounds__(128, 4) nvfp4_gemm_sm120_kernel(
             float res = to_f32_q4(residual[idx]);
             float qv = to_f32_q4(from_f32_q4<OutT>(val));
             C[idx] = from_f32_q4<OutT>(res + qv * g);
+        } else if (epilogue_mode == 5) {
+            C[idx] = from_f32_q4<OutT>(to_f32_q4(residual[idx]) + val);
         }
     };
 
@@ -1568,6 +1570,8 @@ __global__ void __launch_bounds__(128) w4a8_mma_gemm_kernel(
             float res = to_f32_q4(residual[idx]);
             float qv = to_f32_q4(from_f32_q4<OutT>(val));
             C[idx] = from_f32_q4<OutT>(res + qv * g);
+        } else if (epilogue_mode == 5) {
+            C[idx] = from_f32_q4<OutT>(to_f32_q4(residual[idx]) + val);
         }
     };
 

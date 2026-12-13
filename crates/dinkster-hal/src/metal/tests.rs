@@ -104,6 +104,7 @@ fn test_metal_bf16_gemm_beyond_half_range() {
         be.gemm_bf16_f32_raw(
             a.as_ptr(),
             b.as_ptr(),
+            std::ptr::null(),
             c.as_mut_ptr() as *mut f32,
             m,
             n,
@@ -232,6 +233,7 @@ fn test_metal_gemm_matches_fp64_reference() {
             be.gemm_bf16_f32_raw(
                 a.as_ptr(),
                 b.as_ptr(),
+                std::ptr::null(),
                 cf.as_mut_ptr() as *mut f32,
                 m,
                 n,

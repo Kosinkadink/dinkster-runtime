@@ -1165,6 +1165,8 @@ __global__ void __launch_bounds__(256) hadamard_quant_int8_rowwise_fallback_kern
 // 1 = out[m, n] = residual[m, n] + gate_table[seg_ids[m] * N + n] * val
 // 2 = out[m, n] = residual[m, n] + res_scale[n] * val
 // 3 = out[m, n] = residual[m, n] + val
+// 4 = out[m, n] = residual[m, n] + gate_out[n] * val
+// 5 = out[m, n] = residual[m, n] + val, with val unrounded so the sum rounds once
 template <typename OutT>
 __global__ void int8_dequant_epilogue_kernel(
     const int32_t* __restrict__ c_i32,
@@ -1188,6 +1190,10 @@ __global__ void int8_dequant_epilogue_kernel(
         float ws = w_scale_is_scalar ? w_scales[0] : w_scales[n];
         float val = (float)c_i32[idx] * row_scales[m] * ws;
         if (bias_f32) val += to_f32<OutT>(from_f32<OutT>(bias_f32[n]));
+        if (epilogue_mode == 5) {
+            out[idx] = from_f32<OutT>(to_f32<OutT>(residual[idx]) + val);
+            return;
+        }
         val = to_f32<OutT>(from_f32<OutT>(val));
 
         if (epilogue_mode == 1) {

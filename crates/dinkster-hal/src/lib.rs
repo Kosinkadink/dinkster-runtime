@@ -1082,12 +1082,14 @@ impl CudaBackend {
         Ok(())
     }
 
-    /// Tensor-Core `C_f32[M, N] = alpha * (A_bf16[M, K] @ B_bf16[N, K]^T) + beta * C_f32[M, N]`.
+    /// Tensor-Core `C_f32[M, N] = alpha * (A_bf16[M, K] @ B_bf16[N, K]^T) + beta * C_f32[M, N]
+    /// (+ bias_f32[N])`; `bias_f32` may be null.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gemm_bf16_f32_raw(
         &self,
         a_bf16: *const c_void,
         b_bf16: *const c_void,
+        bias_f32: *const f32,
         c_f32: *mut f32,
         m: usize,
         n: usize,
@@ -1099,7 +1101,7 @@ impl CudaBackend {
             self.raw.as_ptr(),
             a_bf16,
             b_bf16,
-            std::ptr::null(),
+            bias_f32 as *const c_void,
             c_f32 as *mut c_void,
             m as i64,
             n as i64,

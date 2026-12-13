@@ -421,7 +421,8 @@ struct LowbitEpilogueParams {
     int has_bias;
 };
 
-// out = epilogue(c_i32 * row_scale * w_scale + bias), rounded to the output dtype first.
+// out = epilogue(c_i32 * row_scale * w_scale + bias), rounded to the output dtype first,
+// except mode 5, which adds the residual before the one rounding.
 kernel void dk_int8_dequant_epilogue(device const int* c [[buffer(0)]], device const float* row_scales [[buffer(1)]],
                                      device const float* w_scales [[buffer(2)]], device const float* bias [[buffer(3)]],
                                      device const uchar* residual [[buffer(4)]],
@@ -437,6 +438,10 @@ kernel void dk_int8_dequant_epilogue(device const int* c [[buffer(0)]], device c
         float val = float(c[idx]) * row_scales[m] * ws;
         if (p.has_bias != 0) {
             val += lowbit_round(bias[n], dt);
+        }
+        if (p.mode == 5) {
+            store_any(out, idx, dt, load_any(residual, idx, dt) + val);
+            continue;
         }
         val = lowbit_round(val, dt);
         if (p.mode == 1) {

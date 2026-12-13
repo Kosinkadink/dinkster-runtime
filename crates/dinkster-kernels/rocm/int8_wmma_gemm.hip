@@ -7,6 +7,8 @@
 //   t[m, n] = out(acc[m, n] * x_scale[m] * w_scale[n] + bias[n])
 //   D[m, n] = t                                   (launch_cutlass_int8_dequant)
 //   D[m, n] = out(t * rscale[n] + resid[m, n])    (launch_cutlass_int8_dequant_residual)
+//   D[m, n] = out(acc[m, n] * x_scale[m] * w_scale[n] + bias[n] + resid[m, n])
+//                                                 (the same with rscale null: one rounding)
 //
 // with acc = sum_k A[m, k] * B[n, k] in exact int32, A the row-major activation codes, B the
 // weight in its natural [N, K] layout, bias / rscale / resid in the output dtype, and out()
@@ -83,7 +85,7 @@ struct DequantEpi {
     const float* x_scale;  // [M]
     const float* w_scale;  // [N]
     const OutT* bias;      // [N] or null
-    const OutT* rscale;    // [N], residual variant only
+    const OutT* rscale;    // [N], residual variant only; null adds resid before rounding
     const OutT* resid;     // [M, N] row stride ldc, residual variant only, else null
     int ldc;
 
@@ -92,6 +94,9 @@ struct DequantEpi {
         float v = static_cast<float>(acc) * x_scale[row];
         v = v * w_scale[col];
         if (bias) v = v + static_cast<float>(bias[col]);
+        if (resid && !rscale) {
+            return static_cast<OutT>(v + static_cast<float>(resid[static_cast<int64_t>(row) * ldc + col]));
+        }
         OutT t = static_cast<OutT>(v);
         if (resid) {
             const float r = static_cast<float>(t) * static_cast<float>(rscale[col]);
@@ -442,6 +447,6 @@ extern "C" bool launch_cutlass_int8_dequant_residual(const void* a, const void* 
                                                      int64_t K, int out_dtype_code, hipStream_t stream) {
     if (M == 0 || N == 0) return true;
     // K == 0 is declined so the caller's eager residual and bias path stays the one that runs.
-    if (K == 0 || rscale == nullptr || resid == nullptr) return false;
+    if (K == 0 || resid == nullptr) return false;
     return launch(a, b, xs, ws, bias, rscale, resid, d, M, N, K, out_dtype_code, stream);
 }

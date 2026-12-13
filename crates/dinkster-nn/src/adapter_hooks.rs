@@ -806,6 +806,7 @@ impl AdapterHookRuntime {
             .unwrap_or(false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn exec_compiled_site_bf16(
         &self,
         site: &CompiledBypassSite,
@@ -817,6 +818,7 @@ impl AdapterHookRuntime {
         s_tokens: usize,
         spatial_mask_f32: *const f32,
         mask_has_lane_dim: bool,
+        accumulate: bool,
     ) -> Result<()> {
         if (site.adapter_mask & self.active_bitmask) == 0 {
             return Ok(());
@@ -842,6 +844,7 @@ impl AdapterHookRuntime {
             s_tokens,
             spatial_mask_f32,
             mask_has_lane_dim,
+            accumulate,
         )
     }
 
@@ -858,6 +861,7 @@ impl AdapterHookRuntime {
         s_tokens: usize,
         spatial_mask_f32: *const f32,
         mask_has_lane_dim: bool,
+        accumulate: bool,
     ) -> Result<()> {
         if b_lanes == 1 && spatial_mask_f32.is_null() && s_tokens > HOOK_ROW_CHUNK {
             let (in_row, out_row) = (site.in_features * 2, site.out_features * 2);
@@ -875,6 +879,7 @@ impl AdapterHookRuntime {
                     rows,
                     std::ptr::null(),
                     mask_has_lane_dim,
+                    accumulate,
                 )?;
                 row += rows;
             }
@@ -923,7 +928,7 @@ impl AdapterHookRuntime {
             site.rank_sum,
             DType::BF16,
             1.0,
-            1.0,
+            if accumulate { 1.0 } else { 0.0 },
         )
     }
 
@@ -958,7 +963,47 @@ impl AdapterHookRuntime {
             s_tokens,
             spatial_mask_f32,
             mask_has_lane_dim,
+            true,
         )
+    }
+
+    /// Writes the bypass branch `sum_k scale[lane, k] * (X @ A_k^T) @ B_k^T` of `site_idx` into
+    /// `y_bf16`, replacing its contents, so the base layer can add its own output to it before
+    /// rounding with `EpilogueMode::AddBeforeRound`. A branch smaller than the spacing of BF16
+    /// at the layer's output survives that add; added after the layer rounds, it is lost.
+    /// Returns the epilogue the base layer runs with: `AddBeforeRound`, or `None` when no
+    /// adapter is active at the site and nothing was written.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn write_site_idx_bf16(
+        &self,
+        site_idx: usize,
+        x_bf16: *const c_void,
+        y_bf16: *mut c_void,
+        mid_scratch_bf16: *mut c_void,
+        b_lanes: usize,
+        s_tokens: usize,
+        spatial_mask_f32: *const f32,
+        mask_has_lane_dim: bool,
+    ) -> Result<crate::EpilogueMode> {
+        if b_lanes == 0 || s_tokens == 0 || !self.has_active_site_idx(site_idx) {
+            return Ok(crate::EpilogueMode::None);
+        }
+        let Some(Some(site)) = self.indexed_sites.get(site_idx) else {
+            return Ok(crate::EpilogueMode::None);
+        };
+        self.exec_compiled_site_bf16(
+            site,
+            x_bf16,
+            y_bf16,
+            mid_scratch_bf16,
+            b_lanes,
+            0,
+            s_tokens,
+            spatial_mask_f32,
+            mask_has_lane_dim,
+            false,
+        )?;
+        Ok(crate::EpilogueMode::AddBeforeRound)
     }
 
     /// Zero-alloc `O(1)` indexed bypass LoRA execution (`site_idx` matches index in `targets`).
@@ -1019,6 +1064,7 @@ impl AdapterHookRuntime {
             s_tokens,
             spatial_mask_f32,
             mask_has_lane_dim,
+            true,
         )
     }
 }
