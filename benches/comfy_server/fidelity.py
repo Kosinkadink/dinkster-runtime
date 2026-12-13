@@ -101,7 +101,7 @@ def fidelity_prompt(spec: dict, side: str, lora: tuple[str, float] | None, windo
     return prompt
 
 
-async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: str, left_gib: float | None = None) -> tuple[list[torch.Tensor], dict | None]:
+async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: str, left_gib: float | None = None, extra_server_args: str = "") -> tuple[list[torch.Tensor], dict | None]:
     """Runs the prompt in a fresh server and returns the saved latent's tensors and, for the
     runtime side, the state of its device memory pool once the prompt has ended. With
     `left_gib`, another process holds the rest of the card meanwhile."""
@@ -122,6 +122,8 @@ async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: s
     cmd = [args.python, "main.py", "--port", str(args.port), "--extra-model-paths-config", str(paths_yaml), "--output-directory", str(out_dir)]
     if side == "reference":
         cmd += shlex.split(args.reference_server_args)
+    if extra_server_args:
+        cmd += shlex.split(extra_server_args)
     server = subprocess.Popen(cmd, cwd=str(Path(args.comfy_dir).resolve()), env=env, stdout=open(log_path, "w"), stderr=subprocess.STDOUT, start_new_session=True)
     base = f"http://127.0.0.1:{args.port}"
     try:

@@ -653,6 +653,7 @@ impl Qwen3VlVisionTower {
         })?;
 
         let all = ws.download_vec::<f32>(off_out, (slots + 1) * tokens * out_d)?;
+        self.ws.leave_idle();
         let mut parts = all.chunks_exact(tokens * out_d).map(<[f32]>::to_vec);
         let merged = parts.next().unwrap();
         Ok(VisionTowerOutput {

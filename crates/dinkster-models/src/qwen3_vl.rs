@@ -653,18 +653,21 @@ impl Qwen3VlEncoder {
             }
         }
 
+        const TOKEN_CHUNK: usize = 256;
+        let chunk_cap = seq_len.min(TOKEN_CHUNK);
+
         let off_h = 0usize;
         let off_qkv = align(off_h + seq_len * d * 2);
         let off_attn_out = align(off_qkv + seq_len * qkv_dim * 2);
         let off_mlp_mid = align(off_attn_out + seq_len * q_dim * 2);
-        let off_cos = align(off_mlp_mid + seq_len * max_n * 2);
+        let off_cos = align(off_mlp_mid + chunk_cap * max_n * 2);
         let off_sin = align(off_cos + seq_len * (self.arch.head_dim / 2) * 4);
         let off_qi8 = align(off_sin + seq_len * (self.arch.head_dim / 2) * 4);
-        let off_row_sc = align(off_qi8 + seq_len * max_k + 4096);
-        let off_ci32 = align(off_row_sc + seq_len * 4 + 4096);
-        let off_act_buf = align(off_ci32 + (48 << 20).max(seq_len * max_n * 4));
-        let off_out_f32 = align(off_act_buf + (seq_len * (3 * max_k + max_n) * 2).max(16 << 20));
-        let off_k_full = align(off_out_f32 + seq_len * d * 4);
+        let off_row_sc = align(off_qi8 + chunk_cap * max_k + 4096);
+        let off_ci32 = align(off_row_sc + chunk_cap * 4 + 4096);
+        let off_act_buf = align(off_ci32 + (48 << 20).max(chunk_cap * max_n * 4));
+        let off_out_f32 = align(off_act_buf + (chunk_cap * (3 * max_k + max_n) * 2).max(16 << 20));
+        let off_k_full = align(off_out_f32 + chunk_cap * d * 4);
         let kv_buf_bytes = if prefix.is_some() || capture_kv {
             align(total_kv_len * kv_dim * 2)
         } else {
@@ -675,140 +678,114 @@ impl Qwen3VlEncoder {
         let total_ws = align(off_deepstack + deepstack_bf16.len().max(256));
 
         self.ws.fit(total_ws)?;
-        let ws = &self.ws;
-        let stream = self.backend.compute_stream();
-        ws.copy_from_host_async(off_h, &embed_bf16, stream)?;
-        if !deepstack_bf16.is_empty() {
-            ws.copy_from_host_async(off_deepstack, &deepstack_bf16, stream)?;
-        }
-        let (cos_tab, sin_tab) = if vision.is_empty() {
-            build_rope_tables_1d_range(
-                prefix_len,
-                seq_len,
-                self.arch.head_dim,
-                self.arch.rope_theta,
-            )
-        } else {
-            build_mrope_tables(seq_len, vision, self.arch.head_dim, self.arch.rope_theta)?
-        };
-        ws.upload_slice(off_cos, &cos_tab, stream)?;
-        ws.upload_slice(off_sin, &sin_tab, stream)?;
+        let res = (|| -> Result<(TextEncodeOutput, Option<Vec<(Vec<u8>, Vec<u8>)>>)> {
+            let ws = &self.ws;
+            let stream = self.backend.compute_stream();
+            ws.copy_from_host_async(off_h, &embed_bf16, stream)?;
+            if !deepstack_bf16.is_empty() {
+                ws.copy_from_host_async(off_deepstack, &deepstack_bf16, stream)?;
+            }
+            let (cos_tab, sin_tab) = if vision.is_empty() {
+                build_rope_tables_1d_range(
+                    prefix_len,
+                    seq_len,
+                    self.arch.head_dim,
+                    self.arch.rope_theta,
+                )
+            } else {
+                build_mrope_tables(seq_len, vision, self.arch.head_dim, self.arch.rope_theta)?
+            };
+            ws.upload_slice(off_cos, &cos_tab, stream)?;
+            ws.upload_slice(off_sin, &sin_tab, stream)?;
 
-        prewarm_linear(&self.backend, &self.specs[0].qkv, seq_len)?;
-        prewarm_linear(&self.backend, &self.specs[0].o_proj, seq_len)?;
-        prewarm_linear(&self.backend, &self.specs[0].gate_up, seq_len)?;
-        prewarm_linear(&self.backend, &self.specs[0].down_proj, seq_len)?;
+            for m in [chunk_cap, seq_len % TOKEN_CHUNK] {
+                if m == 0 {
+                    continue;
+                }
+                prewarm_linear(&self.backend, &self.specs[0].qkv, m)?;
+                prewarm_linear(&self.backend, &self.specs[0].o_proj, m)?;
+                prewarm_linear(&self.backend, &self.specs[0].gate_up, m)?;
+                prewarm_linear(&self.backend, &self.specs[0].down_proj, m)?;
+            }
 
-        let scratch = LinearScratch {
-            q_act_i8: ws.ptr_offset(off_qi8) as *mut i8,
-            row_scales: ws.ptr_offset(off_row_sc) as *mut f32,
-            c_i32: ws.ptr_offset(off_ci32) as *mut i32,
-            act_buf: ws.ptr_offset(off_act_buf),
-        };
-        let specs_ref = &self.specs;
-        let arch_ref = &self.arch;
-        let mut captured_kv = if capture_kv {
-            Vec::with_capacity(self.arch.num_layers)
-        } else {
-            Vec::new()
-        };
+            let scratch = LinearScratch {
+                q_act_i8: ws.ptr_offset(off_qi8) as *mut i8,
+                row_scales: ws.ptr_offset(off_row_sc) as *mut f32,
+                c_i32: ws.ptr_offset(off_ci32) as *mut i32,
+                act_buf: ws.ptr_offset(off_act_buf),
+            };
+            let specs_ref = &self.specs;
+            let arch_ref = &self.arch;
+            let mut captured_kv = if capture_kv {
+                Vec::with_capacity(self.arch.num_layers)
+            } else {
+                Vec::new()
+            };
 
-        self.streamer.run_all(None, |i, blob_ptr, be| unsafe {
-            let sp = &specs_ref[i];
-            let s_ptr = be.compute_stream();
-            let base_u8 = blob_ptr as *const u8;
-            let h_ptr = ws.ptr_offset(off_h);
-            let qkv_ptr = ws.ptr_offset(off_qkv);
-            let attn_out_ptr = ws.ptr_offset(off_attn_out);
-            let mlp_mid_ptr = ws.ptr_offset(off_mlp_mid);
+            self.streamer.run_all(None, |i, blob_ptr, be| unsafe {
+                let sp = &specs_ref[i];
+                let s_ptr = be.compute_stream();
+                let base_u8 = blob_ptr as *const u8;
+                let h_ptr = ws.ptr_offset(off_h);
+                let qkv_ptr = ws.ptr_offset(off_qkv);
+                let attn_out_ptr = ws.ptr_offset(off_attn_out);
+                let mlp_mid_ptr = ws.ptr_offset(off_mlp_mid);
 
-            exec_linear(
-                be,
-                &sp.qkv,
-                blob_ptr,
-                h_ptr,
-                seq_len,
-                DType::BF16,
-                InputAct::RmsNorm,
-                base_u8.add(sp.in_norm_off) as *const c_void,
-                RMS_EPS,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                qkv_ptr,
-                &scratch,
-            )?;
+                for t0 in (0..seq_len).step_by(TOKEN_CHUNK) {
+                    let m = (seq_len - t0).min(TOKEN_CHUNK);
+                    exec_linear(
+                        be,
+                        &sp.qkv,
+                        blob_ptr,
+                        (h_ptr as *const u8).add(t0 * d * 2) as *const c_void,
+                        m,
+                        DType::BF16,
+                        InputAct::RmsNorm,
+                        base_u8.add(sp.in_norm_off) as *const c_void,
+                        RMS_EPS,
+                        EpilogueMode::None,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        (qkv_ptr as *mut u8).add(t0 * qkv_dim * 2) as *mut c_void,
+                        &scratch,
+                    )?;
+                }
 
-            let q_ptr = qkv_ptr;
-            let k_ptr = (qkv_ptr as *mut u8).add(q_dim * 2) as *mut c_void;
-            let v_ptr = (qkv_ptr as *const u8).add((q_dim + kv_dim) * 2) as *const c_void;
-            let qn_ptr = sp
-                .q_norm_off
-                .map(|o| base_u8.add(o) as *const c_void)
-                .unwrap_or(std::ptr::null());
-            let kn_ptr = sp
-                .k_norm_off
-                .map(|o| base_u8.add(o) as *const c_void)
-                .unwrap_or(std::ptr::null());
-            dk_qk_rms_rope_split_half_bf16(
-                q_ptr,
-                qkv_dim as i64,
-                k_ptr,
-                qkv_dim as i64,
-                qn_ptr,
-                kn_ptr,
-                ws.ptr_offset(off_cos) as *const f32,
-                ws.ptr_offset(off_sin) as *const f32,
-                seq_len as i64,
-                arch_ref.num_q_heads as i32,
-                arch_ref.num_kv_heads as i32,
-                arch_ref.head_dim as i32,
-                arch_ref.head_dim as i32,
-                RMS_EPS,
-                0,
-                s_ptr,
-            );
-
-            if let Some(pfx_cache) = prefix {
-                let (ref pk, ref pv) = pfx_cache.layer_kv_bf16[i];
-                ws.copy_from_host_async(off_k_full, pk, s_ptr)?;
-                ws.copy_from_host_async(off_v_full, pv, s_ptr)?;
-                let kf_ptr = ws.ptr_offset(off_k_full);
-                let vf_ptr = ws.ptr_offset(off_v_full);
-                dk_kv_cache_write_prefill_bf16(
-                    k_ptr,
-                    v_ptr,
+                let q_ptr = qkv_ptr;
+                let k_ptr = (qkv_ptr as *mut u8).add(q_dim * 2) as *mut c_void;
+                let v_ptr = (qkv_ptr as *const u8).add((q_dim + kv_dim) * 2) as *const c_void;
+                let qn_ptr = sp
+                    .q_norm_off
+                    .map(|o| base_u8.add(o) as *const c_void)
+                    .unwrap_or(std::ptr::null());
+                let kn_ptr = sp
+                    .k_norm_off
+                    .map(|o| base_u8.add(o) as *const c_void)
+                    .unwrap_or(std::ptr::null());
+                dk_qk_rms_rope_split_half_bf16(
+                    q_ptr,
                     qkv_dim as i64,
-                    kf_ptr,
-                    vf_ptr,
-                    prefix_len as i32,
-                    seq_len as i32,
-                    kv_dim as i32,
+                    k_ptr,
+                    qkv_dim as i64,
+                    qn_ptr,
+                    kn_ptr,
+                    ws.ptr_offset(off_cos) as *const f32,
+                    ws.ptr_offset(off_sin) as *const f32,
+                    seq_len as i64,
+                    arch_ref.num_q_heads as i32,
+                    arch_ref.num_kv_heads as i32,
+                    arch_ref.head_dim as i32,
+                    arch_ref.head_dim as i32,
+                    RMS_EPS,
+                    0,
                     s_ptr,
                 );
-                flash_attn_bf16_checked(
-                    q_ptr,
-                    seq_len * qkv_dim,
-                    qkv_dim,
-                    kf_ptr,
-                    total_kv_len * kv_dim,
-                    kv_dim,
-                    vf_ptr,
-                    total_kv_len * kv_dim,
-                    kv_dim,
-                    attn_out_ptr,
-                    1,
-                    seq_len,
-                    total_kv_len,
-                    arch_ref.num_q_heads,
-                    arch_ref.num_kv_heads,
-                    arch_ref.head_dim,
-                    true,
-                    s_ptr,
-                )?;
-            } else {
-                if capture_kv {
+
+                if let Some(pfx_cache) = prefix {
+                    let (ref pk, ref pv) = pfx_cache.layer_kv_bf16[i];
+                    ws.copy_from_host_async(off_k_full, pk, s_ptr)?;
+                    ws.copy_from_host_async(off_v_full, pv, s_ptr)?;
                     let kf_ptr = ws.ptr_offset(off_k_full);
                     let vf_ptr = ws.ptr_offset(off_v_full);
                     dk_kv_cache_write_prefill_bf16(
@@ -817,127 +794,177 @@ impl Qwen3VlEncoder {
                         qkv_dim as i64,
                         kf_ptr,
                         vf_ptr,
-                        0,
+                        prefix_len as i32,
                         seq_len as i32,
                         kv_dim as i32,
                         s_ptr,
                     );
-                    let slice_b = seq_len * kv_dim * 2;
-                    let k_host = ws.download_vec::<u8>(off_k_full, slice_b)?;
-                    let v_host = ws.download_vec::<u8>(off_v_full, slice_b)?;
-                    captured_kv.push((k_host, v_host));
-                }
-                flash_attn_bf16_checked(
-                    q_ptr,
-                    seq_len * qkv_dim,
-                    qkv_dim,
-                    k_ptr,
-                    seq_len * qkv_dim,
-                    qkv_dim,
-                    v_ptr,
-                    seq_len * qkv_dim,
-                    qkv_dim,
-                    attn_out_ptr,
-                    1,
-                    seq_len,
-                    seq_len,
-                    arch_ref.num_q_heads,
-                    arch_ref.num_kv_heads,
-                    arch_ref.head_dim,
-                    true,
-                    s_ptr,
-                )?;
-            }
-
-            exec_linear(
-                be,
-                &sp.o_proj,
-                blob_ptr,
-                attn_out_ptr,
-                seq_len,
-                DType::BF16,
-                InputAct::None,
-                std::ptr::null(),
-                0.0,
-                EpilogueMode::AddResidual,
-                h_ptr,
-                std::ptr::null(),
-                std::ptr::null(),
-                h_ptr,
-                &scratch,
-            )?;
-
-            exec_linear(
-                be,
-                &sp.gate_up,
-                blob_ptr,
-                h_ptr,
-                seq_len,
-                DType::BF16,
-                InputAct::RmsNorm,
-                base_u8.add(sp.post_norm_off) as *const c_void,
-                RMS_EPS,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                mlp_mid_ptr,
-                &scratch,
-            )?;
-
-            exec_linear(
-                be,
-                &sp.down_proj,
-                blob_ptr,
-                mlp_mid_ptr,
-                seq_len,
-                DType::BF16,
-                InputAct::SwiGlu,
-                std::ptr::null(),
-                0.0,
-                EpilogueMode::AddResidual,
-                h_ptr,
-                std::ptr::null(),
-                std::ptr::null(),
-                h_ptr,
-                &scratch,
-            )?;
-
-            if i < deepstack_layers {
-                let mut row = i * vision_tokens;
-                for e in vision {
-                    dk_add_inplace_bf16(
-                        ws.ptr_offset(off_h + e.index * d * 2),
-                        ws.ptr_offset(off_deepstack + row * d * 2),
-                        (e.size() * d) as i64,
+                    flash_attn_bf16_checked(
+                        q_ptr,
+                        seq_len * qkv_dim,
+                        qkv_dim,
+                        kf_ptr,
+                        total_kv_len * kv_dim,
+                        kv_dim,
+                        vf_ptr,
+                        total_kv_len * kv_dim,
+                        kv_dim,
+                        attn_out_ptr,
+                        1,
+                        seq_len,
+                        total_kv_len,
+                        arch_ref.num_q_heads,
+                        arch_ref.num_kv_heads,
+                        arch_ref.head_dim,
+                        true,
                         s_ptr,
-                    );
-                    row += e.size();
+                    )?;
+                } else {
+                    if capture_kv {
+                        let kf_ptr = ws.ptr_offset(off_k_full);
+                        let vf_ptr = ws.ptr_offset(off_v_full);
+                        dk_kv_cache_write_prefill_bf16(
+                            k_ptr,
+                            v_ptr,
+                            qkv_dim as i64,
+                            kf_ptr,
+                            vf_ptr,
+                            0,
+                            seq_len as i32,
+                            kv_dim as i32,
+                            s_ptr,
+                        );
+                        let slice_b = seq_len * kv_dim * 2;
+                        let k_host = ws.download_vec::<u8>(off_k_full, slice_b)?;
+                        let v_host = ws.download_vec::<u8>(off_v_full, slice_b)?;
+                        captured_kv.push((k_host, v_host));
+                    }
+                    flash_attn_bf16_checked(
+                        q_ptr,
+                        seq_len * qkv_dim,
+                        qkv_dim,
+                        k_ptr,
+                        seq_len * qkv_dim,
+                        qkv_dim,
+                        v_ptr,
+                        seq_len * qkv_dim,
+                        qkv_dim,
+                        attn_out_ptr,
+                        1,
+                        seq_len,
+                        seq_len,
+                        arch_ref.num_q_heads,
+                        arch_ref.num_kv_heads,
+                        arch_ref.head_dim,
+                        true,
+                        s_ptr,
+                    )?;
                 }
+
+                for t0 in (0..seq_len).step_by(TOKEN_CHUNK) {
+                    let m = (seq_len - t0).min(TOKEN_CHUNK);
+                    let h_chunk = (h_ptr as *mut u8).add(t0 * d * 2) as *mut c_void;
+                    exec_linear(
+                        be,
+                        &sp.o_proj,
+                        blob_ptr,
+                        (attn_out_ptr as *const u8).add(t0 * q_dim * 2) as *const c_void,
+                        m,
+                        DType::BF16,
+                        InputAct::None,
+                        std::ptr::null(),
+                        0.0,
+                        EpilogueMode::AddResidual,
+                        h_chunk,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        h_chunk,
+                        &scratch,
+                    )?;
+                }
+
+                for t0 in (0..seq_len).step_by(TOKEN_CHUNK) {
+                    let m = (seq_len - t0).min(TOKEN_CHUNK);
+                    let h_chunk = (h_ptr as *mut u8).add(t0 * d * 2) as *mut c_void;
+                    exec_linear(
+                        be,
+                        &sp.gate_up,
+                        blob_ptr,
+                        h_chunk,
+                        m,
+                        DType::BF16,
+                        InputAct::RmsNorm,
+                        base_u8.add(sp.post_norm_off) as *const c_void,
+                        RMS_EPS,
+                        EpilogueMode::None,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        mlp_mid_ptr,
+                        &scratch,
+                    )?;
+
+                    exec_linear(
+                        be,
+                        &sp.down_proj,
+                        blob_ptr,
+                        mlp_mid_ptr,
+                        m,
+                        DType::BF16,
+                        InputAct::SwiGlu,
+                        std::ptr::null(),
+                        0.0,
+                        EpilogueMode::AddResidual,
+                        h_chunk,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        h_chunk,
+                        &scratch,
+                    )?;
+                }
+
+                if i < deepstack_layers {
+                    let mut row = i * vision_tokens;
+                    for e in vision {
+                        dk_add_inplace_bf16(
+                            ws.ptr_offset(off_h + e.index * d * 2),
+                            ws.ptr_offset(off_deepstack + row * d * 2),
+                            (e.size() * d) as i64,
+                            s_ptr,
+                        );
+                        row += e.size();
+                    }
+                }
+
+                Ok(())
+            })?;
+
+            let mut hidden_states = Vec::with_capacity(seq_len * d);
+            for t0 in (0..seq_len).step_by(TOKEN_CHUNK) {
+                let m = (seq_len - t0).min(TOKEN_CHUNK);
+                unsafe {
+                    dk_cast_bf16_to_f32(
+                        ws.ptr_offset(off_h + t0 * d * 2),
+                        ws.ptr_offset(off_out_f32) as *mut f32,
+                        (m * d) as i64,
+                        self.backend.compute_stream(),
+                    );
+                }
+                hidden_states.extend_from_slice(&ws.download_vec::<f32>(off_out_f32, m * d)?);
             }
 
-            Ok(())
-        })?;
-
-        unsafe {
-            dk_cast_bf16_to_f32(
-                ws.ptr_offset(off_h),
-                ws.ptr_offset(off_out_f32) as *mut f32,
-                (seq_len * d) as i64,
-                self.backend.compute_stream(),
-            );
-        }
-        let hidden_states = ws.download_vec::<f32>(off_out_f32, seq_len * d)?;
-
-        Ok((
-            TextEncodeOutput {
-                token_ids: token_ids.to_vec(),
-                token_tags: token_tags.to_vec(),
-                hidden_states,
-                seq_len,
-            },
-            if capture_kv { Some(captured_kv) } else { None },
-        ))
+            Ok((
+                TextEncodeOutput {
+                    token_ids: token_ids.to_vec(),
+                    token_tags: token_tags.to_vec(),
+                    hidden_states,
+                    seq_len,
+                },
+                if capture_kv { Some(captured_kv) } else { None },
+            ))
+        })();
+        self.ws.leave_idle();
+        res
     }
     pub fn exact_footprint(&self) -> ExactFootprint {
         ExactFootprint::new(

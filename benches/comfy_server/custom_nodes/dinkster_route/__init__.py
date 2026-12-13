@@ -165,7 +165,34 @@ def _register_pool_stats_route():
     @PromptServer.instance.routes.get("/dinkster_runtime/pool_stats")
     async def pool_stats(request):
         # One pool serves every backend on a device, so the last backend's view is the pool's.
-        return web.json_response(_BACKENDS[-1].pool_stats() if _BACKENDS else None)
+        if not _BACKENDS:
+            return web.json_response(None)
+        stats = dict(_BACKENDS[-1].pool_stats())
+        try:
+            import comfy.model_management as mm
+            from dinkster_runtime.patcher import _EngineResidency
+
+            non_rt = []
+            vbar_bytes = 0
+            for loaded in list(mm.current_loaded_models):
+                m = getattr(loaded, "model", None)
+                if m is not None and not isinstance(m, _EngineResidency):
+                    inner = getattr(m, "model", m)
+                    non_rt.append(type(inner).__name__)
+                    for vbar in getattr(inner, "dynamic_vbars", {}).values():
+                        vbar_bytes += int(vbar.loaded_size())
+            stats["comfy_non_runtime_loaded_models"] = non_rt
+            stats["comfy_model_vbar_loaded_bytes"] = vbar_bytes
+        except Exception:
+            stats["comfy_non_runtime_loaded_models"] = []
+            stats["comfy_model_vbar_loaded_bytes"] = 0
+        try:
+            import comfy_aimdo.control
+
+            stats["comfy_aimdo_vram_bytes"] = int(comfy_aimdo.control.get_total_vram_usage())
+        except Exception:
+            stats["comfy_aimdo_vram_bytes"] = 0
+        return web.json_response(stats)
 
 
 _register_pool_stats_route()

@@ -3178,6 +3178,10 @@ impl MiniMaxH3Model {
         self.adaln.prehoist(&self.backend, t_vals)
     }
 
+    pub fn leave_workspace_idle(&mut self) {
+        self.ws.leave_idle();
+    }
+
     fn ensure_workspace_capacity(
         &mut self,
         s_len: usize,
@@ -3185,6 +3189,9 @@ impl MiniMaxH3Model {
         t_slots: usize,
         attn_cfg: &AttentionConfig,
     ) -> Result<()> {
+        if !self.ws.take_active() {
+            self.cached_rope_uploaded_key = None;
+        }
         let req_hook_rank = self
             .hook_rt
             .as_ref()

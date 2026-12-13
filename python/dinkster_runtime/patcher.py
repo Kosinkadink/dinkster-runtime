@@ -3366,6 +3366,38 @@ def _host_model_reclaimer(mm: Any) -> Any:
     return _free_host_models
 
 
+_SHARED_DEVICE_BACKENDS: dict[int, DinksterBackend] = {}
+
+
+def shared_device_backend(mm: Any, device: Any | None = None) -> DinksterBackend:
+    """Returns the shared whole-card `DinksterBackend` for `device` (defaulting to
+    `mm.get_torch_device()`), warming torch's first kernel and matrix multiplications once
+    before the first engine places weights on that device."""
+    import torch
+
+    if device is None:
+        device = mm.get_torch_device()
+    dev = torch.device(device)
+    idx = 0 if dev.index is None else int(dev.index)
+    existing = _SHARED_DEVICE_BACKENDS.get(idx)
+    if existing is not None and getattr(existing, "_handle", None):
+        return existing
+
+    x = torch.ones((64, 64), device=dev)
+    torch.count_nonzero(x)
+    for dtype in (torch.float32, torch.bfloat16):
+        y = x.to(dtype)
+        torch.matmul(y, y)
+    torch.cuda.synchronize(dev)
+    del x, y
+
+    budget_gib = torch.cuda.mem_get_info(dev)[1] / (1024**3)
+    be = DinksterBackend(budget_gib=budget_gib)
+    be.set_host_reclaimer(_host_model_reclaimer(mm))
+    _SHARED_DEVICE_BACKENDS[idx] = be
+    return be
+
+
 def read_file_ahead(checkpoint_path: str | Path) -> None:
     """Starts reading a checkpoint into the system's file cache and returns at once.
 
@@ -3400,15 +3432,14 @@ def patch_dinkster_model(
     mm, pe, sh = _resolve_host_modules(model_patcher)
     read_file_ahead(checkpoint_path)
 
-    if backend is None and budget_gib is None:
-        # The device's whole memory: free memory on the card limits each allocation, and a
-        # fixed 24 GiB would hold a larger card's engine to a fraction of it.
-        import torch
-
-        budget_gib = torch.cuda.mem_get_info(mm.get_torch_device())[1] / (1024**3)
-    owned_backend = backend if backend is not None else DinksterBackend(budget_gib=budget_gib)
-
-    owned_backend.set_host_reclaimer(_host_model_reclaimer(mm))
+    if backend is not None:
+        owned_backend = backend
+        owned_backend.set_host_reclaimer(_host_model_reclaimer(mm))
+    elif budget_gib is None:
+        owned_backend = shared_device_backend(mm, mm.get_torch_device())
+    else:
+        owned_backend = DinksterBackend(budget_gib=budget_gib)
+        owned_backend.set_host_reclaimer(_host_model_reclaimer(mm))
     use_sol = attn_mode in ("sol_flash", "sol_sdpa", "sol_ck_int8", "sol_comfy_kitchen_int8")
     dense_str = "ck_int8" if "ck_int8" in attn_mode or "comfy_kitchen" in attn_mode else "flash"
     default_attn_meta = {

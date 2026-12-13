@@ -24,8 +24,8 @@ from .patcher import (
     DinksterMiniMaxVideoVaeDecoder,
     DinksterQwen3VlEncoder,
     _comfy_engine_residency,
-    _host_model_reclaimer,
     read_file_ahead,
+    shared_device_backend,
 )
 
 # The key ComfyUI's MiniMax-H3 tokenizer puts its tokens under.
@@ -177,26 +177,9 @@ def route_minimax_h3_text_encoder(
 
 
 def _device_backend(mm: Any, device: Any) -> DinksterBackend:
-    """A backend whose budget is the whole card and which asks ComfyUI for memory when the
-    device refuses it.
-
-    torch takes device memory that no allocator is asked for the first time it runs a
-    kernel and the first time it multiplies matrices: 126 MiB and 100 MiB, measured in a
-    fresh process. Stock ComfyUI has run its text encoder in torch before it samples, so
-    that memory is taken before its diffusion model is placed. With the text encoder and
-    the VAEs routed, torch may not have run anything yet, so it does both here, before the
-    routed engines place their weights in what is left."""
-    import torch
-
-    x = torch.ones((64, 64), device=device)
-    torch.count_nonzero(x)
-    for dtype in (torch.float32, torch.bfloat16):
-        y = x.to(dtype)
-        torch.matmul(y, y)
-    torch.cuda.synchronize(device)
-    backend = DinksterBackend(budget_gib=torch.cuda.mem_get_info(device)[1] / (1024**3))
-    backend.set_host_reclaimer(_host_model_reclaimer(mm))
-    return backend
+    """The shared whole-card backend for `device`, shared across every routed piece of the
+    workflow so one pool, one library workspace, and one host reclaimer serve all of them."""
+    return shared_device_backend(mm, device)
 
 
 def _route_vae_decode(mm: Any, vae: Any, decoder: Any) -> Any:

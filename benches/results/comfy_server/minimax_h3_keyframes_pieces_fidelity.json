@@ -1,0 +1,244 @@
+{
+ "workflow": "MiniMax-H3 text to video with audio, the stock template (blueprints/Image to Video (MiniMax H3).json) with a first and a last keyframe, 2 s at 1344x768, 20 steps; the text encoder and both VAEs are named, so they are routed with the diffusion model",
+ "device_memory_left_gib": null,
+ "reference_server_args": "--fp32-text-enc",
+ "compared_with": "ComfyUI's own text encoder and VAEs, with the diffusion model routed through dinkster-runtime in every run",
+ "pieces": {
+  "text_encoder": {
+   "cosine_similarity": 0.9984416690415125,
+   "relative_rms_error": 0.057052964647755486
+  },
+  "video_vae": {
+   "cosine_similarity": 0.9991149295279942,
+   "relative_rms_error": 0.04206910947888118
+  },
+  "audio_vae": {
+   "cosine_similarity": 0.9999750640532706,
+   "relative_rms_error": 0.007062234135248094
+  },
+  "video_vae_keyframes": {
+   "cosine_similarity": 0.9999778322622517,
+   "relative_rms_error": 0.006737453762676254
+  },
+  "all_pieces": {
+   "conditioning": {
+    "cosine_similarity": 0.9984416690415125,
+    "relative_rms_error": 0.057052964647755486
+   },
+   "frames": {
+    "cosine_similarity": 0.9988804309949035,
+    "relative_rms_error": 0.0477380764531615
+   },
+   "waveform": {
+    "cosine_similarity": 0.9314985650700207,
+    "relative_rms_error": 0.3681229679750797
+   },
+   "keyframe_latents": {
+    "cosine_similarity": 0.9999778322622517,
+    "relative_rms_error": 0.006737453762676254
+   }
+  },
+  "all_pieces_8gib_left": {
+   "conditioning": {
+    "cosine_similarity": 0.9984416690415125,
+    "relative_rms_error": 0.057052964647755486
+   },
+   "frames": {
+    "cosine_similarity": 0.9988804309949035,
+    "relative_rms_error": 0.0477380764531615
+   },
+   "waveform": {
+    "cosine_similarity": 0.9314985650700207,
+    "relative_rms_error": 0.3681229679750797
+   },
+   "keyframe_latents": {
+    "cosine_similarity": 0.9999778322622517,
+    "relative_rms_error": 0.006737453762676254
+   }
+  },
+  "all_pieces_3.1gib_left": {
+   "conditioning": {
+    "cosine_similarity": 0.9984416690415125,
+    "relative_rms_error": 0.057052964647755486
+   },
+   "frames": {
+    "cosine_similarity": 0.9988804309949035,
+    "relative_rms_error": 0.0477380764531615
+   },
+   "waveform": {
+    "cosine_similarity": 0.9314985650700207,
+    "relative_rms_error": 0.3681229679750797
+   },
+   "keyframe_latents": {
+    "cosine_similarity": 0.9999778322622517,
+    "relative_rms_error": 0.006737453762676254
+   }
+  }
+ },
+ "comfyui_against_itself": null,
+ "runtime_pool": {
+  "text_encoder": {
+   "weights_bytes": 34626076672,
+   "weight_ring_bytes": 0,
+   "workspace_bytes": 6484393984,
+   "library_bytes": 134217728,
+   "exportable_bytes": 0,
+   "unclassified_bytes": 0,
+   "spare_bytes": 0,
+   "peak_bytes": 41244688384,
+   "driver_calls": 4209,
+   "refused": 0,
+   "reclaimed_bytes": 0,
+   "kernel_fallback_bytes": 0,
+   "free_bytes": 53995765760,
+   "context_allocated_bytes": 41313894400,
+   "comfy_non_runtime_loaded_models": [
+    "MiniMaxH3VideoVAE",
+    "MiniMaxH3AudioVAE"
+   ],
+   "comfy_aimdo_vram_bytes": 5739773824
+  },
+  "video_vae": {
+   "weights_bytes": 24628953088,
+   "weight_ring_bytes": 0,
+   "workspace_bytes": 6325010432,
+   "library_bytes": 134217728,
+   "exportable_bytes": 0,
+   "unclassified_bytes": 0,
+   "spare_bytes": 0,
+   "peak_bytes": 31088181248,
+   "driver_calls": 3282,
+   "refused": 0,
+   "reclaimed_bytes": 0,
+   "kernel_fallback_bytes": 0,
+   "free_bytes": 53681192960,
+   "context_allocated_bytes": 31157387264,
+   "comfy_non_runtime_loaded_models": [
+    "MiniMaxH3AudioVAE",
+    "MiniMaxH3TEModel_"
+   ],
+   "comfy_aimdo_vram_bytes": 16212790016
+  },
+  "audio_vae": {
+   "weights_bytes": 19771949056,
+   "weight_ring_bytes": 0,
+   "workspace_bytes": 5769265152,
+   "library_bytes": 134217728,
+   "exportable_bytes": 0,
+   "unclassified_bytes": 0,
+   "spare_bytes": 0,
+   "peak_bytes": 25675431936,
+   "driver_calls": 2697,
+   "refused": 0,
+   "reclaimed_bytes": 0,
+   "kernel_fallback_bytes": 0,
+   "free_bytes": 54264201216,
+   "context_allocated_bytes": 25744637952,
+   "comfy_non_runtime_loaded_models": [
+    "MiniMaxH3VideoVAE",
+    "MiniMaxH3TEModel_"
+   ],
+   "comfy_aimdo_vram_bytes": 21010769536
+  },
+  "all_pieces": {
+   "weights_bytes": 40007368704,
+   "weight_ring_bytes": 0,
+   "workspace_bytes": 7107248128,
+   "library_bytes": 134217728,
+   "exportable_bytes": 0,
+   "unclassified_bytes": 0,
+   "spare_bytes": 0,
+   "peak_bytes": 47248834560,
+   "driver_calls": 4848,
+   "refused": 0,
+   "reclaimed_bytes": 0,
+   "kernel_fallback_bytes": 0,
+   "free_bytes": 53704261632,
+   "context_allocated_bytes": 47318040576,
+   "comfy_non_runtime_loaded_models": [],
+   "comfy_aimdo_vram_bytes": 67278080
+  },
+  "all_pieces_8gib_left": {
+   "weights_bytes": 4968153088,
+   "weight_ring_bytes": 100663296,
+   "workspace_bytes": 2214592512,
+   "library_bytes": 134217728,
+   "exportable_bytes": 0,
+   "unclassified_bytes": 0,
+   "spare_bytes": 0,
+   "peak_bytes": 7566524416,
+   "driver_calls": 67780,
+   "refused": 0,
+   "reclaimed_bytes": 14839447552,
+   "kernel_fallback_bytes": 0,
+   "free_bytes": 91291648,
+   "context_allocated_bytes": 7486832640,
+   "comfy_non_runtime_loaded_models": [],
+   "comfy_aimdo_vram_bytes": 67278080
+  },
+  "all_pieces_3.1gib_left": {
+   "weights_bytes": 1373634560,
+   "weight_ring_bytes": 201326592,
+   "workspace_bytes": 450887680,
+   "library_bytes": 134217728,
+   "exportable_bytes": 0,
+   "unclassified_bytes": 0,
+   "spare_bytes": 0,
+   "peak_bytes": 2332033024,
+   "driver_calls": 192890,
+   "refused": 0,
+   "reclaimed_bytes": 9164554240,
+   "kernel_fallback_bytes": 0,
+   "free_bytes": 89194496,
+   "context_allocated_bytes": 2229272576,
+   "comfy_non_runtime_loaded_models": [],
+   "comfy_aimdo_vram_bytes": 67278080
+  }
+ },
+ "against_whole_card": {
+  "all_pieces_8gib_left": {
+   "conditioning": {
+    "equal": true,
+    "max_abs_difference": 0.0,
+    "relative_rms_error": 0.0
+   },
+   "frames": {
+    "equal": true,
+    "max_abs_difference": 0.0,
+    "relative_rms_error": 0.0
+   },
+   "waveform": {
+    "equal": true,
+    "max_abs_difference": 0.0,
+    "relative_rms_error": 0.0
+   },
+   "keyframe_latents": {
+    "equal": true,
+    "max_abs_difference": 0.0,
+    "relative_rms_error": 0.0
+   }
+  },
+  "all_pieces_3.1gib_left": {
+   "conditioning": {
+    "equal": true,
+    "max_abs_difference": 0.0,
+    "relative_rms_error": 0.0
+   },
+   "frames": {
+    "equal": true,
+    "max_abs_difference": 0.0,
+    "relative_rms_error": 0.0
+   },
+   "waveform": {
+    "equal": true,
+    "max_abs_difference": 0.0,
+    "relative_rms_error": 0.0
+   },
+   "keyframe_latents": {
+    "equal": true,
+    "max_abs_difference": 0.0,
+    "relative_rms_error": 0.0
+   }
+  }
+ }
+}

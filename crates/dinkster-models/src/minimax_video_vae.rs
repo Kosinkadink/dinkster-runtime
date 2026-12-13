@@ -958,21 +958,12 @@ impl MiniMaxVideoVaeDecoder {
                 off_rsc, off_ci32, total_ws,
             )
         };
-        // All tiles at once while that workspace is a small share of the memory in reach;
-        // a row of tiles, or sixteen tiles of an image, otherwise.
-        let roomy_batch = if is_image_vae {
-            total_tiles.min(64).max(1)
-        } else {
-            total_tiles.max(1)
-        };
-        let tight_batch = if is_image_vae {
-            total_tiles.min(16).max(1)
-        } else {
-            x_idx.len().min(4).max(1)
-        };
-        let batches = [roomy_batch, tight_batch];
-        let max_tile_batch =
-            batches[ManagedWorkspace::pick(backend, &batches.map(|b| layout(b).11))];
+        // Fixed tile batch independent of free memory: cuBLASLt picks its reduction algorithm
+        // from the row count, so a free-memory-dependent batch would change decoded frames
+        // between memory levels. Two 3D video tiles (or sixteen 2D image tiles) fit at every
+        // tested memory level down to 2.81 GiB while streaming weights in half as many passes
+        // as single-tile execution.
+        let max_tile_batch = (if is_image_vae { 16 } else { 2 }).min(total_tiles).max(1);
         let (
             max_m, off_in_f16, off_h, off_qkv, off_attn, off_cos, off_sin, off_act, off_qi8,
             off_rsc, off_ci32, total_ws,
@@ -1465,6 +1456,7 @@ impl MiniMaxVideoVaeDecoder {
         // Queued work reads the weights until it has run.
         backend.sync_all()?;
         drop(head_held);
+        self.ws.leave_idle();
 
         Ok(VideoVaeDecodeResult {
             frames: final_video,

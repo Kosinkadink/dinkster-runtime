@@ -521,6 +521,7 @@ impl MiniMaxAudioVaeDecoder {
         // Queued work reads the weights until it has run.
         self.backend.sync_all()?;
         drop(held);
+        self.ws.leave_idle();
 
         // Interleave `[2, out_len]` -> `[1, out_len, 2]` (`movedim(1, -1)`)
         let mut waveform = vec![0.0f32; out_len * STEREO_CHANNELS];

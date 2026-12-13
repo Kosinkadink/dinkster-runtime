@@ -687,6 +687,7 @@ impl MiniMaxVideoVaeFrameEncoder {
             done += n;
         }
         drop(held);
+        self.ws.leave_idle();
         Ok(moments)
     }
 }

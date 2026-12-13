@@ -73,6 +73,10 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8199)
     ap.add_argument("--seed", type=int, default=1064)
     ap.add_argument("--left-gib", type=float, default=None, help="device memory to leave free; the whole card when omitted")
+    ap.add_argument("--runtime-left-gib", type=float, action="append", default=[],
+                    help="also run all routed pieces together at this GiB left and check value-for-value equality against the whole card")
+    ap.add_argument("--reference-server-args", default="",
+                    help="extra arguments passed to the reference ComfyUI server (for example --fp32-text-enc)")
     ap.add_argument("--runtime-python", default=str(HERE.parent.parent / "python"))
     ap.add_argument("--set", action="append", default=[], metavar="NODE.INPUT=VALUE", help="override a workflow input, JSON value")
     ap.add_argument("--repeat-reference", action="store_true",
@@ -104,17 +108,17 @@ def main() -> None:
         f"  custom_nodes: {HERE / 'custom_nodes'}\n"
     )
 
-    def run(name: str, route_keys: list[str]) -> tuple[list[torch.Tensor], dict | None]:
+    def run(name: str, route_keys: list[str], left_gib: float | None = args.left_gib, extra_server_args: str = "") -> tuple[list[torch.Tensor], dict | None]:
         side_spec = {k: v for k, v in spec.items() if k not in {key for key, _ in PIECES.values()} or k in route_keys}
         prompt = pieces_prompt(side_spec, args)
-        tensors, pool = asyncio.run(run_side(args, prompt, paths_yaml, log_dir / f"{name}.server.log", "runtime", args.left_gib))
+        tensors, pool = asyncio.run(run_side(args, prompt, paths_yaml, log_dir / f"{name}.server.log", "runtime", left_gib, extra_server_args))
         print(f"{name}: tensors of {[t.numel() for t in tensors]} values", flush=True)
         if args.keep_tensors:
             Path(args.keep_tensors).mkdir(parents=True, exist_ok=True)
             torch.save(tensors, Path(args.keep_tensors) / f"{name}.pt")
         return tensors, pool
 
-    reference, _ = run("comfy_pieces", [])
+    reference, _ = run("comfy_pieces", [], extra_server_args=args.reference_server_args)
     result = {}
 
     def compare(x: torch.Tensor, ref: torch.Tensor) -> dict:
@@ -123,9 +127,17 @@ def main() -> None:
             "relative_rms_error": float((x - ref).norm() / ref.norm()),
         }
 
+    def same_values(x: torch.Tensor, ref: torch.Tensor) -> dict:
+        diff = (x - ref).abs()
+        return {
+            "equal": bool(torch.equal(x, ref)),
+            "max_abs_difference": float(diff.max()),
+            "relative_rms_error": float((x - ref).norm() / ref.norm()),
+        }
+
     repeat = None
     if args.repeat_reference:
-        again, _ = run("comfy_pieces_again", [])
+        again, _ = run("comfy_pieces_again", [], extra_server_args=args.reference_server_args)
         names = ["conditioning", "frames", "waveform", "keyframe_latents"]
         repeat = {names[i]: compare(again[i], reference[i]) for i in range(len(reference))}
         for name, r in repeat.items():
@@ -144,14 +156,41 @@ def main() -> None:
         result[name] = compare(x, ref)
         print(f"{name}: cosine similarity {result[name]['cosine_similarity']:.6f}, relative error {result[name]['relative_rms_error']:.4f}", flush=True)
 
-    out.write_text(json.dumps({
+    all_keys = [key for key, _ in PIECES.values()]
+    against_whole_card = {}
+    if args.runtime_left_gib:
+        whole_all, pools["all_pieces"] = run("all_pieces", all_keys, left_gib=None)
+        tensor_names = ["conditioning", "frames", "waveform", "keyframe_latents"][:len(whole_all)]
+        result["all_pieces"] = {
+            tensor_names[i]: compare(whole_all[i], reference[i]) for i in range(len(whole_all))
+        }
+        for gib in args.runtime_left_gib:
+            tag = f"all_pieces_{gib:g}gib_left"
+            lvl_tensors, pools[tag] = run(tag, all_keys, left_gib=gib)
+            result[tag] = {
+                tensor_names[i]: compare(lvl_tensors[i], reference[i]) for i in range(len(lvl_tensors))
+            }
+            against_whole_card[tag] = {
+                tensor_names[i]: same_values(lvl_tensors[i], whole_all[i]) for i in range(len(lvl_tensors))
+            }
+            for tname, eq in against_whole_card[tag].items():
+                print(
+                    f"{tag}, {tname}: equal={eq['equal']}, max_abs_diff={eq['max_abs_difference']:.6g}, rel_err={eq['relative_rms_error']:.4g}",
+                    flush=True,
+                )
+
+    payload = {
         "workflow": spec.get("name"),
         "device_memory_left_gib": args.left_gib,
+        "reference_server_args": args.reference_server_args or None,
         "compared_with": "ComfyUI's own text encoder and VAEs, with the diffusion model routed through dinkster-runtime in every run",
         "pieces": result,
         "comfyui_against_itself": repeat,
         "runtime_pool": pools,
-    }, indent=1) + "\n")
+    }
+    if against_whole_card:
+        payload["against_whole_card"] = against_whole_card
+    out.write_text(json.dumps(payload, indent=1) + "\n")
     print("->", out)
 
 

@@ -11,15 +11,40 @@ use super::*;
 /// See `ManagedWorkspace::pick`.
 const ROOMY_SHARE: usize = 4;
 
+struct IdleWorkspace {
+    slot: Mutex<Option<VmmAllocation>>,
+}
+
+impl VramReclaimer for IdleWorkspace {
+    fn reclaim(&self, _bytes: usize, _idle: bool) -> usize {
+        0
+    }
+
+    fn give_way(&self) -> usize {
+        let Some(mut alloc) = self.slot.lock().unwrap().take() else {
+            return 0;
+        };
+        let _ = alloc.backend().sync_all();
+        alloc.unmap()
+    }
+}
+
 pub struct ManagedWorkspace {
     mem: VmmAllocation,
+    idle: Arc<IdleWorkspace>,
 }
 
 impl ManagedWorkspace {
     /// A workspace that holds no memory yet.
     pub fn new(backend: &Arc<CudaBackend>) -> Self {
+        let idle = Arc::new(IdleWorkspace {
+            slot: Mutex::new(None),
+        });
+        let holder: Arc<dyn VramReclaimer> = Arc::clone(&idle) as _;
+        backend.register_reclaimer(Arc::downgrade(&holder));
         Self {
             mem: VmmAllocation::unmapped(backend, PoolUse::Workspace),
+            idle,
         }
     }
 
@@ -28,6 +53,56 @@ impl ManagedWorkspace {
         let mut ws = Self::new(backend);
         ws.fit(bytes)?;
         Ok(ws)
+    }
+
+    /// Moves any idle-parked span back into active ownership so it cannot give way while its
+    /// owner runs. Returns `true` when the workspace holds mapped memory afterwards.
+    pub fn take_active(&mut self) -> bool {
+        if let Some(prev) = self.idle.slot.lock().unwrap().take() {
+            self.mem = prev;
+        }
+        !self.mem.is_unmapped()
+    }
+
+    /// Marks the workspace idle between calls so `PhysicalVmmPool` may reclaim its pages via
+    /// `VramReclaimer::give_way` if another model needs device memory. Costs zero driver calls
+    /// while device memory is roomy.
+    pub fn leave_idle(&mut self) {
+        if self.mem.is_unmapped() {
+            return;
+        }
+        let backend = Arc::clone(self.mem.backend());
+        let active = std::mem::replace(
+            &mut self.mem,
+            VmmAllocation::unmapped(&backend, PoolUse::Workspace),
+        );
+        *self.idle.slot.lock().unwrap() = Some(active);
+    }
+
+    #[inline]
+    pub fn is_unmapped(&self) -> bool {
+        self.mem.is_unmapped()
+            && self
+                .idle
+                .slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(true, VmmAllocation::is_unmapped)
+    }
+
+    #[inline]
+    pub fn mapped_bytes(&self) -> usize {
+        if !self.mem.is_unmapped() {
+            self.mem.mapped_bytes()
+        } else {
+            self.idle
+                .slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(0, VmmAllocation::mapped_bytes)
+        }
     }
 
     /// Picks one of several layouts of a model's scratch memory, given by their sizes in
@@ -51,6 +126,7 @@ impl ManagedWorkspace {
     /// the device after a larger piece of work is over. Device work queued against the old
     /// workspace is waited for first.
     pub fn fit(&mut self, bytes: usize) -> Result<bool> {
+        self.take_active();
         let backend = Arc::clone(self.mem.backend());
         if !self.mem.is_unmapped() && bytes <= self.mem.mapped_bytes() {
             let over = self.mem.mapped_bytes() - bytes;
@@ -75,6 +151,7 @@ impl ManagedWorkspace {
     /// Gives all of the workspace's memory back; returns the bytes freed. Device work
     /// queued against it is waited for first.
     pub fn release(&mut self) -> Result<usize> {
+        self.take_active();
         if self.mem.is_unmapped() {
             return Ok(0);
         }

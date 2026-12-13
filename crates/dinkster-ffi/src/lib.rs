@@ -1025,6 +1025,9 @@ pub unsafe extern "C" fn dk_h3_forward_velocity(
         }
         Ok(())
     })();
+    if !h.is_null() {
+        (*h).engine.leave_workspace_idle();
+    }
 
     match res {
         Ok(()) => 0,
@@ -1159,6 +1162,9 @@ pub unsafe extern "C" fn dk_h3_forward_velocity_device(
             cuda_stream,
         )
     })();
+    if !h.is_null() {
+        (*h).engine.leave_workspace_idle();
+    }
 
     match res {
         Ok(()) => 0,
