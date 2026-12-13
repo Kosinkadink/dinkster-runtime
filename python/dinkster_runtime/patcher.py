@@ -698,6 +698,27 @@ def _get_ffi() -> ctypes.CDLL:
     ]
     lib.dk_minimax_image_vae_decode_f32.restype = ctypes.c_int32
 
+    # Absent from a library built before the audio VAE decoder had an engine of its own.
+    if hasattr(lib, "dk_minimax_audio_vae_create"):
+        lib.dk_minimax_audio_vae_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.dk_minimax_audio_vae_create.restype = ctypes.c_void_p
+        lib.dk_minimax_audio_vae_destroy.argtypes = [ctypes.c_void_p]
+        lib.dk_minimax_audio_vae_destroy.restype = None
+        lib.dk_minimax_audio_vae_decode_f32.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+        ]
+        lib.dk_minimax_audio_vae_decode_f32.restype = ctypes.c_int32
+        lib.dk_minimax_audio_vae_mapped_vmm_bytes.argtypes = [ctypes.c_void_p]
+        lib.dk_minimax_audio_vae_mapped_vmm_bytes.restype = ctypes.c_size_t
+        lib.dk_minimax_audio_vae_is_parked.argtypes = [ctypes.c_void_p]
+        lib.dk_minimax_audio_vae_is_parked.restype = ctypes.c_int32
+        lib.dk_minimax_audio_vae_park_to_host.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+        lib.dk_minimax_audio_vae_park_to_host.restype = ctypes.c_int32
     lib.dk_qwen3vl_encoder_create.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     lib.dk_qwen3vl_encoder_create.restype = ctypes.c_void_p
     lib.dk_qwen3vl_encoder_destroy.argtypes = [ctypes.c_void_p]
@@ -4407,6 +4428,62 @@ def decode_minimax_image_vae(
     if rc != 0:
         _raise_last_err(lib, "dk_minimax_image_vae_decode_f32")
     return out_rgb
+
+
+class DinksterMiniMaxAudioVaeDecoder:
+    """The MiniMax-H3 audio VAE decoder, loaded once: its weights give way to other users of
+    the device between decodes."""
+
+    def __init__(self, backend: DinksterBackend, checkpoint_path: str | Path) -> None:
+        self._lib = _get_ffi()
+        self.backend = backend
+        self._handle = self._lib.dk_minimax_audio_vae_create(backend._handle, str(checkpoint_path).encode("utf-8"))
+        if not self._handle:
+            _raise_last_err(self._lib, "dk_minimax_audio_vae_create")
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.dk_minimax_audio_vae_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def decode(self, latent: Any) -> Any:
+        """Decodes a latent `[1, 32, 2, T]` to a waveform `[1, 800 * T, 2]`, float32 on the host."""
+        import torch
+
+        lat = latent.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        if lat.ndim != 4 or lat.shape[:3] != (1, 32, 2):
+            raise ValueError(f"MiniMax-H3 audio latent has shape {tuple(lat.shape)}, expected [1, 32, 2, T]")
+        t_aud = int(lat.shape[3])
+        out = torch.empty((1, 800 * t_aud, 2), dtype=torch.float32)
+        rc = self._lib.dk_minimax_audio_vae_decode_f32(
+            self._handle,
+            ctypes.cast(lat.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            lat.numel(),
+            t_aud,
+            ctypes.cast(out.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            out.numel(),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_minimax_audio_vae_decode_f32")
+        return out
+
+    @property
+    def mapped_vmm_bytes(self) -> int:
+        return int(self._lib.dk_minimax_audio_vae_mapped_vmm_bytes(self._handle))
+
+    @property
+    def is_parked(self) -> bool:
+        return bool(self._lib.dk_minimax_audio_vae_is_parked(self._handle) != 0)
+
+    def park_to_host(self) -> int:
+        freed = ctypes.c_size_t(0)
+        rc = self._lib.dk_minimax_audio_vae_park_to_host(self._handle, ctypes.byref(freed))
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_minimax_audio_vae_park_to_host")
+        return int(freed.value)
 
 
 class DinksterQwen3VlPrefixCache:

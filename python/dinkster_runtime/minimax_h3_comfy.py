@@ -1,4 +1,5 @@
-"""MiniMax-H3's text encoder in ComfyUI, run by dinkster-runtime in place of ComfyUI's own.
+"""MiniMax-H3's text encoder and audio VAE in ComfyUI, run by dinkster-runtime in place of
+ComfyUI's own.
 
 `route_minimax_h3_text_encoder` returns an object ComfyUI's nodes use as a `comfy.sd.CLIP`.
 ComfyUI's tokenizer is kept: it is host code and holds no device memory. The encoder's
@@ -7,6 +8,9 @@ ComfyUI's list of loaded models so that ComfyUI can ask it to give memory back.
 
 A prompt with pictures or video needs the encoder's vision tower, which the runtime does not
 have yet. Such a prompt is encoded by ComfyUI's own encoder, and that is logged each time.
+
+`route_minimax_h3_audio_vae` returns an object ComfyUI's nodes use as a `comfy.sd.VAE` whose
+`decode` is the runtime's. Encoding audio and tiled decoding stay ComfyUI's.
 """
 from __future__ import annotations
 
@@ -16,6 +20,7 @@ from typing import Any
 
 from .patcher import (
     DinksterBackend,
+    DinksterMiniMaxAudioVaeDecoder,
     DinksterQwen3VlEncoder,
     _comfy_engine_residency,
     _host_model_reclaimer,
@@ -89,14 +94,12 @@ def route_minimax_h3_text_encoder(
     """
     import comfy.model_management as mm
     import comfy.sd
-    import torch
 
     read_file_ahead(checkpoint_path)
     load_device = clip.patcher.load_device
     offload_device = clip.patcher.offload_device
     if backend is None:
-        backend = DinksterBackend(budget_gib=torch.cuda.mem_get_info(load_device)[1] / (1024**3))
-        backend.set_host_reclaimer(_host_model_reclaimer(mm))
+        backend = _device_backend(mm, load_device)
     engine = _RuntimeEncoder(backend, checkpoint_path)
 
     class RoutedClip(comfy.sd.CLIP):
@@ -133,4 +136,43 @@ def route_minimax_h3_text_encoder(
     routed.use_clip_schedule = False
     routed.apply_hooks_to_conds = None
     routed._dinkster_runtime_engine = engine
+    return routed
+
+
+def _device_backend(mm: Any, device: Any) -> DinksterBackend:
+    """A backend whose budget is the whole card and which asks ComfyUI for memory when the
+    device refuses it."""
+    import torch
+
+    backend = DinksterBackend(budget_gib=torch.cuda.mem_get_info(device)[1] / (1024**3))
+    backend.set_host_reclaimer(_host_model_reclaimer(mm))
+    return backend
+
+
+def route_minimax_h3_audio_vae(
+    vae: Any,
+    checkpoint_path: str | Path,
+    *,
+    backend: DinksterBackend | None = None,
+) -> Any:
+    """Returns a `comfy.sd.VAE` like `vae`, ComfyUI's own MiniMax-H3 audio VAE for
+    `checkpoint_path`, whose `decode` is run by dinkster-runtime."""
+    import copy
+
+    import comfy.model_management as mm
+    import torch
+
+    if backend is None:
+        backend = _device_backend(mm, vae.device)
+    decoder = DinksterMiniMaxAudioVaeDecoder(backend, checkpoint_path)
+
+    def decode(samples_in: Any, vae_options: dict[str, Any] = {}) -> Any:
+        # [B, 32, 2, T] -> [B, 800 * T, 2], as ComfyUI's decode returns it.
+        _comfy_engine_residency(mm, decoder, vae.device, vae.patcher.offload_device)
+        waves = [decoder.decode(samples_in[i:i + 1]) for i in range(samples_in.shape[0])]
+        return torch.cat(waves, dim=0).to(device=vae.output_device, dtype=vae.vae_output_dtype())
+
+    routed = copy.copy(vae)
+    routed.decode = decode
+    routed._dinkster_runtime_engine = decoder
     return routed

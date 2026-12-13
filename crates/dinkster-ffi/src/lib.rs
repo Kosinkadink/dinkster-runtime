@@ -16,6 +16,7 @@ use dinkster_models::{
         refine_minimax_h3_text_embeds, H3Conditioning, H3Keyframe, H3RefBlock, H3RefKind,
         MiniMaxH3Model,
     },
+    minimax_audio_vae::MiniMaxAudioVaeDecoder,
     minimax_video_vae::decode_minimax_image_vae,
     nextdit::NextDiTEngine,
     qwen3_vl::{Qwen3VlEncoder, Qwen3VlPrefixCache},
@@ -3199,6 +3200,120 @@ pub unsafe extern "C" fn dk_qwen3vl_resume_on_gpu(
         let mapped = (*h).engine.resume_on_gpu(headroom_bytes)?;
         if !out_mapped_bytes.is_null() {
             *out_mapped_bytes = mapped;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+// ============================================================================
+// MiniMax-H3 audio VAE decoder C-ABI
+// ============================================================================
+
+pub struct DkMiniMaxAudioVaeHandle {
+    pub decoder: MiniMaxAudioVaeDecoder,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_audio_vae_create(
+    backend_h: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+) -> *mut DkMiniMaxAudioVaeHandle {
+    let res = (|| -> Result<DkMiniMaxAudioVaeHandle> {
+        if backend_h.is_null() {
+            bail!("Null DkBackendHandle");
+        }
+        let ckpt = cstr_to_str(ckpt_path)?;
+        let decoder = MiniMaxAudioVaeDecoder::load(&(*backend_h).backend, ckpt)?;
+        Ok(DkMiniMaxAudioVaeHandle { decoder })
+    })();
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_audio_vae_destroy(h: *mut DkMiniMaxAudioVaeHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+/// Decodes a latent `[1, 32, 2, t_aud]` into `out_waveform_f32_ptr`, `[1, 800 * t_aud, 2]`.
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_audio_vae_decode_f32(
+    h: *mut DkMiniMaxAudioVaeHandle,
+    latent_f32_ptr: *const f32,
+    latent_len: usize,
+    t_aud: usize,
+    out_waveform_f32_ptr: *mut f32,
+    out_len: usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() || latent_f32_ptr.is_null() || out_waveform_f32_ptr.is_null() {
+            bail!("Null pointer in dk_minimax_audio_vae_decode_f32");
+        }
+        if latent_len != 32 * 2 * t_aud {
+            bail!("dk_minimax_audio_vae_decode_f32 latent len {latent_len} != 64 * {t_aud}");
+        }
+        let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
+        let dec = (*h).decoder.decode(latent, t_aud)?;
+        if dec.waveform.len() != out_len {
+            bail!(
+                "dk_minimax_audio_vae_decode_f32 output len {} != expected {out_len}",
+                dec.waveform.len()
+            );
+        }
+        std::ptr::copy_nonoverlapping(dec.waveform.as_ptr(), out_waveform_f32_ptr, out_len);
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_audio_vae_mapped_vmm_bytes(h: *const DkMiniMaxAudioVaeHandle) -> usize {
+    if h.is_null() {
+        return 0;
+    }
+    (*h).decoder.mapped_vmm_bytes()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_audio_vae_is_parked(h: *const DkMiniMaxAudioVaeHandle) -> i32 {
+    if h.is_null() {
+        return 0;
+    }
+    i32::from((*h).decoder.is_parked())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_audio_vae_park_to_host(
+    h: *mut DkMiniMaxAudioVaeHandle,
+    out_freed_bytes: *mut usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkMiniMaxAudioVaeHandle");
+        }
+        let freed = (*h).decoder.park_to_host()?;
+        if !out_freed_bytes.is_null() {
+            *out_freed_bytes = freed;
         }
         Ok(())
     })();

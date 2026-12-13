@@ -73,6 +73,24 @@ class DinksterRuntimeRouteTextEncoder:
         return (routed,)
 
 
+class DinksterRuntimeRouteAudioVae:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"vae": ("VAE",), "vae_name": ("STRING", {"default": ""})}}
+
+    RETURN_TYPES = ("VAE",)
+    FUNCTION = "route"
+    CATEGORY = "benchmark"
+
+    def route(self, vae, vae_name):
+        _runtime()
+        from dinkster_runtime.minimax_h3_comfy import route_minimax_h3_audio_vae
+
+        routed = route_minimax_h3_audio_vae(vae, folder_paths.get_full_path_or_raise("vae", vae_name))
+        _BACKENDS.append(routed._dinkster_runtime_engine.backend)
+        return (routed,)
+
+
 class DinksterSaveLatentTensors:
     """Saves a latent's tensors for `benches/comfy_server/fidelity.py`. Unlike `SaveLatent` it
     takes a latent with several tensors, such as video with audio."""
@@ -125,10 +143,12 @@ def _runtime():
 NODE_CLASS_MAPPINGS = {
     "DinksterRuntimeRoute": DinksterRuntimeRoute,
     "DinksterRuntimeRouteTextEncoder": DinksterRuntimeRouteTextEncoder,
+    "DinksterRuntimeRouteAudioVae": DinksterRuntimeRouteAudioVae,
     "DinksterSaveLatentTensors": DinksterSaveLatentTensors,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "DinksterRuntimeRoute": "Route Model Through dinkster-runtime",
     "DinksterRuntimeRouteTextEncoder": "Route Text Encoder Through dinkster-runtime",
+    "DinksterRuntimeRouteAudioVae": "Route Audio VAE Through dinkster-runtime",
     "DinksterSaveLatentTensors": "Save Latent Tensors For Fidelity",
 }

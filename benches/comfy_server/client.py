@@ -87,24 +87,29 @@ def routed(spec: dict) -> dict:
                 rewired += 1
     if rewired == 0:
         raise SystemExit(f"no node takes its model from loader {loader}")
-    # A workflow that names its text encoder's loader has the encoder routed as well.
-    clip_loader = spec.get("text_encoder_loader")
-    if clip_loader is not None:
-        clip_route_id = "dinkster_route_text_encoder"
-        prompt[clip_route_id] = {
-            "class_type": "DinksterRuntimeRouteTextEncoder",
-            "inputs": {"clip": [clip_loader, 0], "clip_name": prompt[clip_loader]["inputs"]["clip_name"]},
+    # A workflow that names the loader of its text encoder or audio VAE has that routed too.
+    for key, class_type, kind, name_input in (
+        ("text_encoder_loader", "DinksterRuntimeRouteTextEncoder", "clip", "clip_name"),
+        ("audio_vae_loader", "DinksterRuntimeRouteAudioVae", "vae", "vae_name"),
+    ):
+        other = spec.get(key)
+        if other is None:
+            continue
+        other_route = f"dinkster_route_{key}"
+        prompt[other_route] = {
+            "class_type": class_type,
+            "inputs": {kind: [other, 0], name_input: prompt[other]["inputs"][name_input]},
         }
         rewired = 0
         for node_id, node in prompt.items():
-            if node_id == clip_route_id:
+            if node_id == other_route:
                 continue
             for name, value in node["inputs"].items():
-                if isinstance(value, list) and value[:2] == [clip_loader, 0]:
-                    node["inputs"][name] = [clip_route_id, 0]
+                if isinstance(value, list) and value[:2] == [other, 0]:
+                    node["inputs"][name] = [other_route, 0]
                     rewired += 1
         if rewired == 0:
-            raise SystemExit(f"no node takes its text encoder from loader {clip_loader}")
+            raise SystemExit(f"no node takes its input from loader {other}")
     return prompt
 
 
