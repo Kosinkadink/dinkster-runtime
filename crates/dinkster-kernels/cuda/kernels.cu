@@ -2254,6 +2254,23 @@ void dk_qk_rms_rope_split_half_f16(
     );
 }
 
+void dk_qk_rms_rope_split_half_f32(
+    void* q_base, int64_t q_stride_s,
+    void* k_base, int64_t k_stride_s,
+    const void* q_norm_w, const void* k_norm_w,
+    const float* cos_table, const float* sin_table,
+    int64_t seq_len, int h_q, int h_k, int head_dim, int rot_dim,
+    float eps, int add_one, void* stream
+) {
+    if (seq_len <= 0) return;
+    dim3 grid((unsigned int)seq_len, (unsigned int)(h_q + h_k));
+    qk_rms_rope_split_half_inplace_kernel<float, float><<<grid, 32, 0, (cudaStream_t)stream>>>(
+        (float*)q_base, q_stride_s, (float*)k_base, k_stride_s,
+        (const float*)q_norm_w, (const float*)k_norm_w,
+        cos_table, sin_table, h_q, h_k, head_dim, rot_dim, eps, add_one
+    );
+}
+
 bool dk_fa2_fwd(
     const void* q, int64_t q_stride_b, int64_t q_stride_s, int64_t q_stride_h,
     const void* k, int64_t k_stride_b, int64_t k_stride_s, int64_t k_stride_h,

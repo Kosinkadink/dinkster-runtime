@@ -5,19 +5,20 @@
 //! paged like any model's: block 0 is the patch embedding, blocks `1..=depth` are the
 //! transformer blocks (a block followed by a DeepStack merger carries it), and the last
 //! block is the patch merger. Activations are in a `ManagedWorkspace`.
+//!
+//! The tower computes in 32-bit floats, as ComfyUI runs it: in 16-bit floats the embeddings
+//! it returns differ from ComfyUI's by a tenth of their size after 27 blocks. The matrices
+//! stay 16-bit in the arena, as the checkpoint stores them, and each is widened into the
+//! workspace for the layer that reads it.
 
 use anyhow::{bail, ensure, Context, Result};
 use dinkster_hal::{CudaBackend, DType, ManagedWorkspace};
 use dinkster_kernels::{
-    dk_add_inplace_bf16, dk_cast_bf16_to_f32, dk_cast_f32_to_bf16, dk_gelu_exact_bf16,
-    dk_layer_norm_bf16, dk_qk_rms_rope_split_half_bf16, flash_attn_bf16_checked, EpilogueMode,
-    InputAct,
+    dk_add_inplace_f32, dk_cast_bf16_to_f32, dk_layer_norm_f32, dk_qk_rms_rope_split_half_f32,
+    dk_strided_sdpa_f32, dk_vision_act_f32,
 };
 use dinkster_nn::orchestrator::ParkableStage;
-use dinkster_nn::{
-    estimate_packed_linear_bytes, exec_linear, pack_linear, BlobBuilder, BlobSink, BlockStreamer,
-    LinearScratch, LinearSpec,
-};
+use dinkster_nn::{weights_in_use, BlobBuilder, BlobSink, BlockStreamer};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use std::ffi::c_void;
@@ -31,6 +32,50 @@ const PATCH_SIZE: usize = 16;
 const TEMPORAL_PATCH_SIZE: usize = 2;
 const MERGE_SIZE: usize = 2;
 const MERGE_UNIT: usize = MERGE_SIZE * MERGE_SIZE;
+/// `dk_vision_act_f32` modes.
+const GELU_EXACT: i32 = 0;
+const GELU_TANH: i32 = 2;
+
+/// A linear layer: its matrix `[out, in]` in 16-bit floats and its bias in 32-bit.
+struct WideLinear {
+    out_features: usize,
+    in_features: usize,
+    w_off: usize,
+    bias_off: usize,
+}
+
+/// Packs the layer at `prefix` as one operation of the weight arena. A convolution whose
+/// kernel is its stride packs as the linear layer over the flattened patch that it is.
+fn pack_wide_linear(
+    st: &SafetensorsFile,
+    prefix: &str,
+    b: &mut impl BlobSink,
+) -> Result<WideLinear> {
+    let w_key = format!("{prefix}.weight");
+    let shape = st.meta(&w_key)?.shape.clone();
+    let out_features = shape[0];
+    let in_features = shape[1..].iter().product();
+    let start = b.next_offset();
+    let w_off = b.push_aligned(&st.read_bf16_bytes(&w_key)?);
+    let bias_off = b.push_pod(&st.read_f32_vec(&format!("{prefix}.bias"))?);
+    b.note_op(start, b.next_offset());
+    Ok(WideLinear {
+        out_features,
+        in_features,
+        w_off,
+        bias_off,
+    })
+}
+
+fn wide_linear_bytes(st: &SafetensorsFile, prefix: &str) -> Result<usize> {
+    let shape = &st.meta(&format!("{prefix}.weight"))?.shape;
+    let elems: usize = shape.iter().product();
+    Ok(elems * 2 + shape[0] * 4 + 1024)
+}
+
+fn pack_f32(st: &SafetensorsFile, key: &str, b: &mut impl BlobSink) -> Result<usize> {
+    Ok(b.push_pod(&st.read_f32_vec(key)?))
+}
 
 /// Shape of a Qwen3-VL vision tower, read from its checkpoint.
 #[derive(Debug, Clone)]
@@ -116,8 +161,8 @@ impl Qwen3VlVisionArch {
 struct MergerSpec {
     norm_w: usize,
     norm_b: usize,
-    fc1: LinearSpec,
-    fc2: LinearSpec,
+    fc1: WideLinear,
+    fc2: WideLinear,
 }
 
 struct VitBlockSpec {
@@ -125,34 +170,32 @@ struct VitBlockSpec {
     norm1_b: usize,
     norm2_w: usize,
     norm2_b: usize,
-    qkv: LinearSpec,
-    proj: LinearSpec,
-    fc1: LinearSpec,
-    fc2: LinearSpec,
+    qkv: WideLinear,
+    proj: WideLinear,
+    fc1: WideLinear,
+    fc2: WideLinear,
     deepstack: Option<MergerSpec>,
 }
 
 enum VisionBlockSpec {
-    PatchEmbed(LinearSpec),
+    PatchEmbed(WideLinear),
     Vit(Box<VitBlockSpec>),
     Merger(MergerSpec),
 }
 
 fn pack_merger(st: &SafetensorsFile, pfx: &str, b: &mut impl BlobSink) -> Result<MergerSpec> {
     Ok(MergerSpec {
-        norm_w: b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm.weight"))?),
-        norm_b: b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm.bias"))?),
-        fc1: pack_linear(st, &format!("{pfx}.linear_fc1"), DType::BF16, None, b)?,
-        fc2: pack_linear(st, &format!("{pfx}.linear_fc2"), DType::BF16, None, b)?,
+        norm_w: pack_f32(st, &format!("{pfx}.norm.weight"), b)?,
+        norm_b: pack_f32(st, &format!("{pfx}.norm.bias"), b)?,
+        fc1: pack_wide_linear(st, &format!("{pfx}.linear_fc1"), b)?,
+        fc2: pack_wide_linear(st, &format!("{pfx}.linear_fc2"), b)?,
     })
 }
 
 fn merger_bytes(st: &SafetensorsFile, pfx: &str) -> Result<usize> {
-    Ok(
-        estimate_packed_linear_bytes(st, &format!("{pfx}.linear_fc1"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{pfx}.linear_fc2"), DType::BF16)?
-            + (1 << 20),
-    )
+    Ok(wide_linear_bytes(st, &format!("{pfx}.linear_fc1"))?
+        + wide_linear_bytes(st, &format!("{pfx}.linear_fc2"))?
+        + (1 << 20))
 }
 
 fn deepstack_slot(arch: &Qwen3VlVisionArch, vit_block: usize) -> Option<usize> {
@@ -167,9 +210,7 @@ fn pack_vision_block(
 ) -> Result<VisionBlockSpec> {
     let p = &arch.key_prefix;
     if i == 0 {
-        // The patch embedding is a convolution whose kernel is its stride: a linear layer
-        // over the flattened patch.
-        let spec = pack_linear(st, &format!("{p}patch_embed.proj"), DType::BF16, None, b)?;
+        let spec = pack_wide_linear(st, &format!("{p}patch_embed.proj"), b)?;
         ensure!(
             spec.in_features == arch.patch_values() && spec.out_features == arch.hidden_size,
             "vision patch embedding has an unexpected shape"
@@ -185,14 +226,14 @@ fn pack_vision_block(
     }
     let l = i - 1;
     let pfx = format!("{p}blocks.{l}");
-    let norm1_w = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm1.weight"))?);
-    let norm1_b = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm1.bias"))?);
-    let norm2_w = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm2.weight"))?);
-    let norm2_b = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm2.bias"))?);
-    let qkv = pack_linear(st, &format!("{pfx}.attn.qkv"), DType::BF16, None, b)?;
-    let proj = pack_linear(st, &format!("{pfx}.attn.proj"), DType::BF16, None, b)?;
-    let fc1 = pack_linear(st, &format!("{pfx}.mlp.linear_fc1"), DType::BF16, None, b)?;
-    let fc2 = pack_linear(st, &format!("{pfx}.mlp.linear_fc2"), DType::BF16, None, b)?;
+    let norm1_w = pack_f32(st, &format!("{pfx}.norm1.weight"), b)?;
+    let norm1_b = pack_f32(st, &format!("{pfx}.norm1.bias"), b)?;
+    let norm2_w = pack_f32(st, &format!("{pfx}.norm2.weight"), b)?;
+    let norm2_b = pack_f32(st, &format!("{pfx}.norm2.bias"), b)?;
+    let qkv = pack_wide_linear(st, &format!("{pfx}.attn.qkv"), b)?;
+    let proj = pack_wide_linear(st, &format!("{pfx}.attn.proj"), b)?;
+    let fc1 = pack_wide_linear(st, &format!("{pfx}.mlp.linear_fc1"), b)?;
+    let fc2 = pack_wide_linear(st, &format!("{pfx}.mlp.linear_fc2"), b)?;
     let deepstack = match deepstack_slot(arch, l) {
         Some(slot) => Some(pack_merger(
             st,
@@ -216,7 +257,7 @@ fn pack_vision_block(
 
 fn vision_block_caps(st: &SafetensorsFile, arch: &Qwen3VlVisionArch) -> Result<Vec<usize>> {
     let p = &arch.key_prefix;
-    let lin = |name: &str| estimate_packed_linear_bytes(st, name, DType::BF16);
+    let lin = |name: &str| wide_linear_bytes(st, name);
     let mut caps = Vec::with_capacity(arch.depth + 2);
     caps.push(lin(&format!("{p}patch_embed.proj"))? + (1 << 20));
     for l in 0..arch.depth {
@@ -424,62 +465,75 @@ impl Qwen3VlVisionTower {
         let tokens = n / MERGE_UNIT;
         let slots = self.arch.deepstack_blocks.len();
         let pairs = self.arch.head_dim() / 2;
-        let max_k = pv.max(mid).max(md);
-        let max_n = (3 * d).max(mid).max(md).max(out_d);
+        // The largest matrix, widened to 32-bit floats for the layer that reads it.
+        let widest = [pv * d, 3 * d * d, mid * d, md * md, md * out_d]
+            .into_iter()
+            .max()
+            .unwrap();
 
         let align = |x: usize| (x + 255) & !255;
+        let f = std::mem::size_of::<f32>();
         let off_x = 0usize;
-        let off_norm = align(off_x + n * d * 2);
-        let off_qkv = align(off_norm + n * d * 2);
-        let off_attn = align(off_qkv + n * 3 * d * 2);
-        let off_mid = align(off_attn + n * d * 2);
-        let off_cos = align(off_mid + n * mid * 2);
-        let off_sin = align(off_cos + n * pairs * 4);
-        // Patches as given, then as 16-bit; the position embeddings share the area after
-        // the patch embedding has read it.
-        let off_in_f32 = align(off_sin + n * pairs * 4);
-        let off_in = align(off_in_f32 + n * pv.max(d) * 4);
-        let off_m1 = align(off_in + n * pv.max(d) * 2);
-        let off_m2 = align(off_m1 + tokens * md * 2);
-        let off_mout = align(off_m2 + tokens * md * 2);
-        let off_out_f32 = align(off_mout + tokens * out_d * 2);
-        let off_qi8 = align(off_out_f32 + (slots + 1) * tokens * out_d * 4);
-        let off_row_sc = align(off_qi8 + n * max_k + 4096);
-        let off_ci32 = align(off_row_sc + n * 4 + 4096);
-        let off_act = align(off_ci32 + n * max_n * 4);
-        let total = align(off_act + n * (3 * max_k + max_n) * 2);
+        let off_norm = align(off_x + n * d * f);
+        let off_qkv = align(off_norm + n * d * f);
+        let off_attn = align(off_qkv + n * 3 * d * f);
+        let off_mid = align(off_attn + n * d * f);
+        let off_cos = align(off_mid + n * mid * f);
+        let off_sin = align(off_cos + n * pairs * f);
+        // The patches, then the position embeddings once the patch embedding has read them.
+        let off_in = align(off_sin + n * pairs * f);
+        let off_m1 = align(off_in + n * pv.max(d) * f);
+        let off_m2 = align(off_m1 + tokens * md * f);
+        let off_out = align(off_m2 + tokens * md * f);
+        let off_w = align(off_out + (slots + 1) * tokens * out_d * f);
+        let total = align(off_w + widest * f);
 
         self.ws.fit(total)?;
         let ws = &self.ws;
         let stream = self.backend.compute_stream();
-        ws.upload_slice(off_in_f32, patches, stream)?;
-        unsafe {
-            dk_cast_f32_to_bf16(
-                ws.ptr_offset(off_in_f32) as *const f32,
-                ws.ptr_offset(off_in),
-                (n * pv) as i64,
-                stream,
-            );
-        }
+        ws.upload_slice(off_in, patches, stream)?;
         let (cos, sin) = self.rotary_tables(grid_h, grid_w);
         ws.upload_slice(off_cos, &cos, stream)?;
         ws.upload_slice(off_sin, &sin, stream)?;
         let pos = self.position_embeddings(grid_h, grid_w);
 
-        let scratch = LinearScratch {
-            q_act_i8: ws.ptr_offset(off_qi8) as *mut i8,
-            row_scales: ws.ptr_offset(off_row_sc) as *mut f32,
-            c_i32: ws.ptr_offset(off_ci32) as *mut i32,
-            act_buf: ws.ptr_offset(off_act),
-        };
         let specs = &self.specs;
         let arch = &self.arch;
         let head_dim = arch.head_dim();
-        let null = std::ptr::null::<c_void>();
+        let at = |off: usize| ws.ptr_offset(off) as *mut f32;
 
-        // `fc2(gelu(fc1(norm(x))))` of a merger over `[tokens, merge_dim]` rows at `src`,
-        // written as f32 to output slot `slot`. `norm_dim` is the width the norm runs over:
-        // the patch width before merging for the main merger, the merged width for DeepStack.
+        // `out = x @ W^T + bias` over `m` rows, with the matrix widened into the workspace.
+        let linear = |be: &CudaBackend,
+                      l: &WideLinear,
+                      blob: *const c_void,
+                      x: *const f32,
+                      m: usize,
+                      out: *mut f32|
+         -> Result<()> {
+            unsafe {
+                let s = be.compute_stream();
+                let base = blob as *const u8;
+                let w = base.add(l.w_off) as *const c_void;
+                weights_in_use(w, s)?;
+                dk_cast_bf16_to_f32(w, at(off_w), (l.out_features * l.in_features) as i64, s);
+                be.gemm_float_raw(
+                    x as *const c_void,
+                    at(off_w) as *const c_void,
+                    base.add(l.bias_off) as *const c_void,
+                    out as *mut c_void,
+                    m,
+                    l.out_features,
+                    l.in_features,
+                    DType::F32,
+                    1.0,
+                    0.0,
+                )
+            }
+        };
+
+        // `fc2(gelu(fc1(norm(x))))` of a merger, written to output slot `slot`. `norm_dim`
+        // is the width the norm runs over: the patch width before merging for the main
+        // merger, the merged width for DeepStack. Either way `fc1` reads `[tokens, merge_dim]`.
         let run_merger = |be: &CudaBackend,
                           m: &MergerSpec,
                           blob: *const c_void,
@@ -489,232 +543,105 @@ impl Qwen3VlVisionTower {
             unsafe {
                 let s = be.compute_stream();
                 let base = blob as *const u8;
-                dk_layer_norm_bf16(
-                    ws.ptr_offset(off_x),
-                    base.add(m.norm_w) as *const c_void,
-                    base.add(m.norm_b) as *const c_void,
-                    ws.ptr_offset(off_m1),
+                dk_layer_norm_f32(
+                    at(off_x),
+                    base.add(m.norm_w) as *const f32,
+                    base.add(m.norm_b) as *const f32,
+                    at(off_m1),
                     (tokens * md / norm_dim) as i64,
                     norm_dim as i64,
                     LAYER_NORM_EPS,
                     s,
                 );
-                exec_linear(
-                    be,
-                    &m.fc1,
-                    blob,
-                    ws.ptr_offset(off_m1),
-                    tokens,
-                    DType::BF16,
-                    InputAct::None,
-                    null,
-                    0.0,
-                    EpilogueMode::None,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    ws.ptr_offset(off_m2),
-                    &scratch,
-                )?;
-                dk_gelu_exact_bf16(
-                    ws.ptr_offset(off_m2),
-                    ws.ptr_offset(off_m2),
-                    (tokens * md) as i64,
-                    s,
-                );
-                exec_linear(
+                linear(be, &m.fc1, blob, at(off_m1), tokens, at(off_m2))?;
+                dk_vision_act_f32(at(off_m2), at(off_m2), (tokens * md) as i64, GELU_EXACT, s);
+                linear(
                     be,
                     &m.fc2,
                     blob,
-                    ws.ptr_offset(off_m2),
+                    at(off_m2),
                     tokens,
-                    DType::BF16,
-                    InputAct::None,
-                    null,
-                    0.0,
-                    EpilogueMode::None,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    ws.ptr_offset(off_mout),
-                    &scratch,
-                )?;
-                dk_cast_bf16_to_f32(
-                    ws.ptr_offset(off_mout),
-                    ws.ptr_offset(off_out_f32 + slot * tokens * out_d * 4) as *mut f32,
-                    (tokens * out_d) as i64,
-                    s,
-                );
+                    at(off_out + slot * tokens * out_d * f),
+                )
             }
-            Ok(())
         };
 
         self.streamer.run_all(None, |i, blob, be| unsafe {
             let s = be.compute_stream();
             let base = blob as *const u8;
-            let x = ws.ptr_offset(off_x);
+            let x = at(off_x);
             match &specs[i] {
                 VisionBlockSpec::PatchEmbed(embed) => {
-                    exec_linear(
-                        be,
-                        embed,
-                        blob,
-                        ws.ptr_offset(off_in),
-                        n,
-                        DType::BF16,
-                        InputAct::None,
-                        null,
-                        0.0,
-                        EpilogueMode::None,
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        x,
-                        &scratch,
-                    )?;
-                    ws.upload_slice(off_in_f32, &pos, s)?;
-                    dk_cast_f32_to_bf16(
-                        ws.ptr_offset(off_in_f32) as *const f32,
-                        ws.ptr_offset(off_in),
-                        (n * d) as i64,
-                        s,
-                    );
-                    dk_add_inplace_bf16(x, ws.ptr_offset(off_in), (n * d) as i64, s);
+                    linear(be, embed, blob, at(off_in), n, x)?;
+                    ws.upload_slice(off_in, &pos, s)?;
+                    dk_add_inplace_f32(x, at(off_in), (n * d) as i64, s);
                 }
                 VisionBlockSpec::Vit(sp) => {
-                    let normed = ws.ptr_offset(off_norm);
-                    let qkv = ws.ptr_offset(off_qkv);
-                    dk_layer_norm_bf16(
+                    let normed = at(off_norm);
+                    let qkv = at(off_qkv);
+                    dk_layer_norm_f32(
                         x,
-                        base.add(sp.norm1_w) as *const c_void,
-                        base.add(sp.norm1_b) as *const c_void,
+                        base.add(sp.norm1_w) as *const f32,
+                        base.add(sp.norm1_b) as *const f32,
                         normed,
                         n as i64,
                         d as i64,
                         LAYER_NORM_EPS,
                         s,
                     );
-                    exec_linear(
-                        be,
-                        &sp.qkv,
-                        blob,
-                        normed,
-                        n,
-                        DType::BF16,
-                        InputAct::None,
-                        null,
-                        0.0,
-                        EpilogueMode::None,
-                        std::ptr::null_mut(),
+                    linear(be, &sp.qkv, blob, normed, n, qkv)?;
+                    // No weights and no epsilon: the queries and keys are turned, not
+                    // normalized.
+                    dk_qk_rms_rope_split_half_f32(
+                        qkv as *mut c_void,
+                        (3 * d) as i64,
+                        qkv.add(d) as *mut c_void,
+                        (3 * d) as i64,
                         std::ptr::null(),
                         std::ptr::null(),
-                        qkv,
-                        &scratch,
-                    )?;
-                    let q = qkv;
-                    let k = (qkv as *mut u8).add(d * 2) as *mut c_void;
-                    let v = (qkv as *const u8).add(2 * d * 2) as *const c_void;
-                    dk_qk_rms_rope_split_half_bf16(
-                        q,
-                        (3 * d) as i64,
-                        k,
-                        (3 * d) as i64,
-                        null,
-                        null,
-                        ws.ptr_offset(off_cos) as *const f32,
-                        ws.ptr_offset(off_sin) as *const f32,
+                        at(off_cos),
+                        at(off_sin),
                         n as i64,
                         NUM_HEADS as i32,
                         NUM_HEADS as i32,
                         head_dim as i32,
                         head_dim as i32,
-                        // No weights and no epsilon: the queries and keys are turned, not
-                        // normalized.
                         0.0,
                         0,
                         s,
                     );
-                    flash_attn_bf16_checked(
-                        q,
-                        n * 3 * d,
-                        3 * d,
-                        k,
-                        n * 3 * d,
-                        3 * d,
-                        v,
-                        n * 3 * d,
-                        3 * d,
-                        ws.ptr_offset(off_attn),
+                    dk_strided_sdpa_f32(
+                        qkv,
+                        (3 * d) as i64,
+                        qkv.add(d),
+                        (3 * d) as i64,
+                        qkv.add(2 * d),
+                        (3 * d) as i64,
+                        at(off_attn),
                         1,
-                        n,
-                        n,
-                        NUM_HEADS,
-                        NUM_HEADS,
-                        head_dim,
-                        false,
+                        n as i32,
+                        NUM_HEADS as i32,
+                        head_dim as i32,
+                        1.0 / (head_dim as f32).sqrt(),
+                        0,
                         s,
-                    )?;
-                    exec_linear(
-                        be,
-                        &sp.proj,
-                        blob,
-                        ws.ptr_offset(off_attn),
-                        n,
-                        DType::BF16,
-                        InputAct::None,
-                        null,
-                        0.0,
-                        EpilogueMode::AddResidual,
+                    );
+                    linear(be, &sp.proj, blob, at(off_attn), n, normed)?;
+                    dk_add_inplace_f32(x, normed, (n * d) as i64, s);
+                    dk_layer_norm_f32(
                         x,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        x,
-                        &scratch,
-                    )?;
-                    dk_layer_norm_bf16(
-                        x,
-                        base.add(sp.norm2_w) as *const c_void,
-                        base.add(sp.norm2_b) as *const c_void,
+                        base.add(sp.norm2_w) as *const f32,
+                        base.add(sp.norm2_b) as *const f32,
                         normed,
                         n as i64,
                         d as i64,
                         LAYER_NORM_EPS,
                         s,
                     );
-                    exec_linear(
-                        be,
-                        &sp.fc1,
-                        blob,
-                        normed,
-                        n,
-                        DType::BF16,
-                        InputAct::None,
-                        null,
-                        0.0,
-                        EpilogueMode::None,
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        ws.ptr_offset(off_mid),
-                        &scratch,
-                    )?;
-                    exec_linear(
-                        be,
-                        &sp.fc2,
-                        blob,
-                        ws.ptr_offset(off_mid),
-                        n,
-                        DType::BF16,
-                        InputAct::GeluTanh,
-                        null,
-                        0.0,
-                        EpilogueMode::AddResidual,
-                        x,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        x,
-                        &scratch,
-                    )?;
+                    linear(be, &sp.fc1, blob, normed, n, at(off_mid))?;
+                    dk_vision_act_f32(at(off_mid), at(off_mid), (n * mid) as i64, GELU_TANH, s);
+                    linear(be, &sp.fc2, blob, at(off_mid), n, normed)?;
+                    dk_add_inplace_f32(x, normed, (n * d) as i64, s);
                     if let Some(m) = &sp.deepstack {
                         let slot = deepstack_slot(arch, i - 1).unwrap();
                         run_merger(be, m, blob, md, 1 + slot)?;
@@ -725,7 +652,7 @@ impl Qwen3VlVisionTower {
             Ok(())
         })?;
 
-        let all = ws.download_vec::<f32>(off_out_f32, (slots + 1) * tokens * out_d)?;
+        let all = ws.download_vec::<f32>(off_out, (slots + 1) * tokens * out_d)?;
         let mut parts = all.chunks_exact(tokens * out_d).map(<[f32]>::to_vec);
         let merged = parts.next().unwrap();
         Ok(VisionTowerOutput {

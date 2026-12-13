@@ -128,6 +128,7 @@ inline void norm_qk_split_half(device uchar* q, device uchar* k, device const uc
 
 NORM_QK_SPLIT_KERNEL(dk_qk_rms_rope_split_half_bf16, 2u)
 NORM_QK_SPLIT_KERNEL(dk_qk_rms_rope_split_half_f16, 1u)
+NORM_QK_SPLIT_KERNEL(dk_qk_rms_rope_split_half_f32, 0u)
 
 struct NormStridedRopeParams {
     long src_stride;

@@ -75,6 +75,9 @@ def main() -> None:
     ap.add_argument("--left-gib", type=float, default=None, help="device memory to leave free; the whole card when omitted")
     ap.add_argument("--runtime-python", default=str(HERE.parent.parent / "python"))
     ap.add_argument("--set", action="append", default=[], metavar="NODE.INPUT=VALUE", help="override a workflow input, JSON value")
+    ap.add_argument("--repeat-reference", action="store_true",
+                    help="run ComfyUI's own pieces a second time and report how far its outputs are from the first run's: the difference a piece cannot be held under")
+    ap.add_argument("--keep-tensors", help="directory to save each run's tensors in, as <run>.pt, for a closer look")
     args = ap.parse_args()
     args.pool_stats = True
 
@@ -106,10 +109,27 @@ def main() -> None:
         prompt = pieces_prompt(side_spec, args)
         tensors, pool = asyncio.run(run_side(args, prompt, paths_yaml, log_dir / f"{name}.server.log", "runtime", args.left_gib))
         print(f"{name}: tensors of {[t.numel() for t in tensors]} values", flush=True)
+        if args.keep_tensors:
+            Path(args.keep_tensors).mkdir(parents=True, exist_ok=True)
+            torch.save(tensors, Path(args.keep_tensors) / f"{name}.pt")
         return tensors, pool
 
     reference, _ = run("comfy_pieces", [])
     result = {}
+
+    def compare(x: torch.Tensor, ref: torch.Tensor) -> dict:
+        return {
+            "cosine_similarity": float(torch.dot(x, ref) / (x.norm() * ref.norm())),
+            "relative_rms_error": float((x - ref).norm() / ref.norm()),
+        }
+
+    repeat = None
+    if args.repeat_reference:
+        again, _ = run("comfy_pieces_again", [])
+        names = ["conditioning", "frames", "waveform", "keyframe_latents"]
+        repeat = {names[i]: compare(again[i], reference[i]) for i in range(len(reference))}
+        for name, r in repeat.items():
+            print(f"ComfyUI against itself, {name}: cosine similarity {r['cosine_similarity']:.6f}, relative error {r['relative_rms_error']:.4f}", flush=True)
     pools = {}
     comparisons = [(name, key, index) for name, (key, index) in PIECES.items()]
     if len(reference) > KEYFRAME_LATENTS:
@@ -121,10 +141,7 @@ def main() -> None:
         x, ref = ran[key][index], reference[index]
         if x.numel() != ref.numel():
             raise SystemExit(f"{name}: {x.numel()} values against ComfyUI's {ref.numel()}")
-        result[name] = {
-            "cosine_similarity": float(torch.dot(x, ref) / (x.norm() * ref.norm())),
-            "relative_rms_error": float((x - ref).norm() / ref.norm()),
-        }
+        result[name] = compare(x, ref)
         print(f"{name}: cosine similarity {result[name]['cosine_similarity']:.6f}, relative error {result[name]['relative_rms_error']:.4f}", flush=True)
 
     out.write_text(json.dumps({
@@ -132,6 +149,7 @@ def main() -> None:
         "device_memory_left_gib": args.left_gib,
         "compared_with": "ComfyUI's own text encoder and VAEs, with the diffusion model routed through dinkster-runtime in every run",
         "pieces": result,
+        "comfyui_against_itself": repeat,
         "runtime_pool": pools,
     }, indent=1) + "\n")
     print("->", out)

@@ -354,6 +354,14 @@ void dk_qk_rms_rope_split_half_f16(void* q_base, int64_t q_stride_s, void* k_bas
                      cos_table, sin_table, seq_len, h_q, h_k, head_dim, rot_dim, eps, add_one, stream);
 }
 
+void dk_qk_rms_rope_split_half_f32(void* q_base, int64_t q_stride_s, void* k_base, int64_t k_stride_s,
+                                   const void* q_norm_w, const void* k_norm_w, const float* cos_table,
+                                   const float* sin_table, int64_t seq_len, int h_q, int h_k, int head_dim,
+                                   int rot_dim, float eps, int add_one, void* stream) {
+    dk_norm_qk_split("dk_qk_rms_rope_split_half_f32", q_base, q_stride_s, k_base, k_stride_s, q_norm_w, k_norm_w,
+                     cos_table, sin_table, seq_len, h_q, h_k, head_dim, rot_dim, eps, add_one, stream);
+}
+
 typedef struct {
     int64_t src_stride;
     int64_t dim;

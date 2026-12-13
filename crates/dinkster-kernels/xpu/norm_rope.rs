@@ -2,7 +2,7 @@
 //! AdaLN modulation, gated residuals, NHWC GroupNorm and the Wan channel RMSNorm.
 
 use super::runtime::Arg;
-use super::{groups_for, program, run, run_1d, run_rows, BF16, F16};
+use super::{groups_for, program, run, run_1d, run_rows, BF16, F16, F32};
 use std::ffi::c_void;
 
 program!(NORM_ROPE, "norm_rope.cl");
@@ -179,6 +179,31 @@ pub unsafe fn dk_qk_rms_rope_split_half_f16(
     qk_rms_rope_split_half(
         q_base, q_stride_s, k_base, k_stride_s, q_norm_w, k_norm_w, cos_table, sin_table, seq_len,
         h_q, h_k, head_dim, rot_dim, eps, add_one, F16, stream,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn dk_qk_rms_rope_split_half_f32(
+    q_base: *mut c_void,
+    q_stride_s: i64,
+    k_base: *mut c_void,
+    k_stride_s: i64,
+    q_norm_w: *const c_void,
+    k_norm_w: *const c_void,
+    cos_table: *const f32,
+    sin_table: *const f32,
+    seq_len: i64,
+    h_q: i32,
+    h_k: i32,
+    head_dim: i32,
+    rot_dim: i32,
+    eps: f32,
+    add_one: i32,
+    stream: *mut c_void,
+) {
+    qk_rms_rope_split_half(
+        q_base, q_stride_s, k_base, k_stride_s, q_norm_w, k_norm_w, cos_table, sin_table, seq_len,
+        h_q, h_k, head_dim, rot_dim, eps, add_one, F32, stream,
     );
 }
 
