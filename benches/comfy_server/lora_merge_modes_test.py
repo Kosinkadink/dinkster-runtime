@@ -356,7 +356,9 @@ def make_turbo_lora_workflow(base_workflow: Path, lora_name: str, dst: Path) -> 
         for k, v in node["inputs"].items():
             if isinstance(v, list) and v[:2] == [model_id, 0]:
                 node["inputs"][k] = ["turbo_lora", 0]
-    prompt["sigmas"]["inputs"]["steps"] = 8
+    # Use 12 steps so `client.py`'s `mid_sampler` (step 6) and `late_sampler` (step 9) sample
+    # steady-state execution after `WeightArena`'s step-4 one-time lookahead auto-tune.
+    prompt["sigmas"]["inputs"]["steps"] = 12
     spec["checkpoints"].setdefault("loras", lora_name)
     dst.write_text(json.dumps(spec, indent=1) + "\n")
     return dst

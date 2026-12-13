@@ -1239,12 +1239,22 @@ impl BlockStreamer {
         let ResidentStorage::Paged(a) = &self.resident_storage else {
             return Ok(false);
         };
-        let (ws_need, df_need, mut ws, mut df) = {
+        let (ws_need, df_need, prev_uploaded, mut ws, mut df) = {
             let mut guard = a.0.lock().unwrap();
             let Some((ws_need, df_need)) = guard.prepare_on_arrival_scratch() else {
                 return Ok(false);
             };
             let ctrl = guard.static_lora.as_mut().unwrap();
+            let prev_up = if let Some((_, _, _, oa)) = ctrl.on_arrival_plan_mut() {
+                let p = oa.dev_factors_uploaded;
+                // Mark false while `ws` and `dev_factors` are checked out so any re-entrant
+                // `SharedArena::reclaim -> shrink -> sync_on_arrival_resident` during `fit`
+                // skips merging until `ws` and `dev_factors` are returned below.
+                oa.dev_factors_uploaded = false;
+                p
+            } else {
+                false
+            };
             let ws = std::mem::replace(
                 &mut ctrl.ws,
                 dinkster_hal::ManagedWorkspace::new(&self.backend),
@@ -1253,7 +1263,7 @@ impl BlockStreamer {
                 &mut ctrl.dev_factors,
                 dinkster_hal::ManagedWorkspace::new(&self.backend),
             );
-            (ws_need, df_need, ws, df)
+            (ws_need, df_need, prev_up, ws, df)
         };
         let _ = ws.take_active();
         let ws_res = if ws_need > 0 { ws.fit(ws_need) } else { Ok(false) };
@@ -1266,22 +1276,28 @@ impl BlockStreamer {
         let upload_res = {
             let mut guard = a.0.lock().unwrap();
             let mut up = Ok(());
+            let mut need_sync = false;
             if let Some(ctrl) = guard.static_lora.as_mut() {
                 ctrl.ws = ws;
                 ctrl.dev_factors = df;
-                if ws_res.is_ok() && df_res.is_ok() {
-                    let df_moved = *df_res.as_ref().unwrap();
+                if let (Ok(ws_m), Ok(df_m)) = (&ws_res, &df_res) {
                     if let Some((be, _, df_ref, oa)) = ctrl.on_arrival_plan_mut() {
-                        if (!df_was_active || df_moved || !oa.dev_factors_uploaded) && df_need > 0 {
+                        if (!df_was_active || *df_m || !prev_uploaded) && df_need > 0 {
                             let p_slice = &oa.pinned.as_slice()[..oa.factors_bytes_len];
                             up = df_ref
                                 .copy_from_host_async(0, p_slice, be.compute_stream())
                                 .map(|()| {
                                     oa.dev_factors_uploaded = true;
                                 });
+                        } else {
+                            oa.dev_factors_uploaded = prev_uploaded || df_need == 0;
                         }
                     }
+                    need_sync = (*ws_m || *df_m) && up.is_ok();
                 }
+            }
+            if need_sync {
+                up = guard.sync_on_arrival_resident(false);
             }
             up
         };
@@ -1473,8 +1489,20 @@ impl BlockStreamer {
                 self.sync_arena_view();
             }
         }
-        if self.ensure_on_arrival_scratch_unlocked()? && self.is_parked() {
-            self.resume_from_pinned_host(0)?;
+        if self.ensure_on_arrival_scratch_unlocked()? {
+            if self.is_parked() {
+                self.resume_from_pinned_host(64 << 20)?;
+            } else {
+                let ResidentStorage::Paged(a) = &self.resident_storage else {
+                    unreachable!()
+                };
+                let mut guard = a.0.lock().unwrap();
+                let driver_def = guard.driver_deficit();
+                if driver_def > 0 {
+                    self.backend.sync_all()?;
+                    guard.shrink_of_own_accord(driver_def)?;
+                }
+            }
             self.sync_arena_view();
         }
         let ResidentStorage::Paged(a) = &self.resident_storage else {

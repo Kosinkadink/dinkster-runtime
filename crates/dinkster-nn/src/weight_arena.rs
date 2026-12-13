@@ -1977,11 +1977,12 @@ impl WeightArena {
         if self.parked {
             return Ok(());
         }
-        let has_oa = self
+        let ready = self
             .static_lora
-            .as_ref()
-            .is_some_and(|c| c.has_on_arrival());
-        if !has_oa {
+            .as_mut()
+            .and_then(|c| c.on_arrival_plan_mut())
+            .is_some_and(|(_, _, _, oa)| oa.dev_factors_uploaded);
+        if !ready {
             return Ok(());
         }
         self.backend.sync_dma()?;

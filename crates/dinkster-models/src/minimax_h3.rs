@@ -2069,6 +2069,15 @@ fn run_hoisted_token_refiner(
         act_buf: ws.ptr_offset(off_act),
     };
 
+    for dt in [DType::BF16, DType::F32] {
+        dinkster_nn::reserve_linear_kernel_scratch(backend, &cond_proj, text_len, dt)?;
+        if let Some((_, _, _, _, qkv, out_p, fc1, fc2)) = ref_blocks.first() {
+            for sp in [qkv, out_p, fc1, fc2] {
+                dinkster_nn::reserve_linear_kernel_scratch(backend, sp, text_len, dt)?;
+            }
+        }
+    }
+
     weights.run_all(None, |_, blob_ptr, _| {
         unsafe {
             let h = ws.ptr_offset(off_h);
@@ -3339,14 +3348,17 @@ impl MiniMaxH3Model {
         for sp in self.specs.first().into_iter().flat_map(|b| {
             [&b.qkv_proj, &b.out_proj, &b.fc1, &b.fc2]
         }) {
-            dinkster_nn::reserve_linear_kernel_scratch(&self.backend, sp, s_len, DType::BF16)?;
-            dinkster_nn::reserve_linear_kernel_scratch(
-                &self.backend,
-                sp,
-                self.wsl.mlp_tile_m.min(s_len),
-                DType::BF16,
-            )?;
+            let tile_m = self.wsl.mlp_tile_m.min(s_len);
+            let rem_m = s_len % self.wsl.mlp_tile_m;
+            for dt in [DType::BF16, DType::F32] {
+                dinkster_nn::reserve_linear_kernel_scratch(&self.backend, sp, s_len, dt)?;
+                dinkster_nn::reserve_linear_kernel_scratch(&self.backend, sp, tile_m, dt)?;
+                if rem_m > 0 {
+                    dinkster_nn::reserve_linear_kernel_scratch(&self.backend, sp, rem_m, dt)?;
+                }
+            }
         }
+        let _ = self.streamer.govern_wddm_spillover(64 << 20)?;
         let _held = self.streamer.hold_addresses();
         if let Some(dummy_blob) = self.streamer.any_block_or_slot_ptr() {
             unsafe {
