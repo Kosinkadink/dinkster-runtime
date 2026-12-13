@@ -1,0 +1,768 @@
+//! Optional ComfyUI-compatible static LoRA weight merging (`dinkster-nn::static_lora`).
+//!
+//! Default LoRA execution in `dinkster-runtime` is low-rank bypass (`AdapterHookRuntime`).
+//! When static LoRA merging is opted into for unscheduled `ModelPatcher` patches, two storage
+//! modes are supported on `WeightArena`:
+//!
+//! 1. `StaticLoraStorageMode::OnArrival` (ComfyUI's dynamic-VRAM way, `resolve_cast_module_with_vbar`
+//!    in `comfy/ops.py`): unmerged packed weights stay in `WeightArena`'s host copy alongside
+//!    pre-converted BF16 LoRA factors in host memory. Resident blocks are merged once when
+//!    placed on the device; streamed blocks (or streamed operations under `OpPaging`) are
+//!    merged in place on the GPU each time they arrive from the unmerged host copy. Changing or
+//!    removing LoRAs reads zero bytes from disk.
+//! 2. `StaticLoraStorageMode::MergedHost`: merges into `WeightArena`'s host copy (and any
+//!    resident device slices) and frees the LoRA factors immediately after merging so streaming
+//!    pays zero per-step merge cost and holds zero LoRA memory. Changing or removing LoRAs
+//!    re-reads only the affected linear weights from the checkpoint `SafetensorsFile`.
+
+use crate::adapter_hooks::AdapterHookSpec;
+use crate::{par_copy_bytes, read_fp8_weight_scale_vec, LinearEncoding, LinearSpec};
+use anyhow::{bail, Result};
+use dinkster_hal::{CudaBackend, DType, ManagedWorkspace, PinnedHostBuffer};
+use dinkster_kernels::{
+    dk_cast_bf16_to_f32, dk_cast_f32_to_bf16, dk_dequant_convrot_i8_to_f32,
+    dk_rotate_quant_f32_to_i8,
+};
+use dinkster_safetensors::{
+    deterministic_layer_seed, release_file_backed_ranges, release_open_file_pages,
+    InMemoryLoraArchive, LoraArchive, LoraPair, QuantSpec, SafetensorsFile,
+};
+use half::{bf16, f16};
+use rayon::prelude::*;
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::c_void;
+use std::path::Path;
+use std::sync::Arc;
+
+/// Row chunk height used for in-place GPU LoRA merging. At `ROW_CHUNK = 1024` and `K <= 16384`,
+/// `wf32` + `wbf16` scratch stays under `100 MiB`, fitting inside L2 cache and tight `2.8-3.1 GiB`
+/// device budgets with zero refused allocations.
+const MERGE_ROW_CHUNK: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaticLoraStorageMode {
+    OnArrival,
+    MergedHost,
+}
+
+impl StaticLoraStorageMode {
+    pub fn from_name(name: &str) -> Result<Option<Self>> {
+        match name.trim() {
+            "" | "bypass" | "none" | "off" => Ok(None),
+            "on_arrival" | "comfy" | "arrival" => Ok(Some(Self::OnArrival)),
+            "merged_host" | "host" => Ok(Some(Self::MergedHost)),
+            other => bail!(
+                "unknown static LoRA merge mode '{other}' (expected 'bypass', 'on_arrival', or 'merged_host')"
+            ),
+        }
+    }
+}
+
+/// Describes one packed linear layer inside a `WeightArena` block eligible for static LoRA merge.
+#[derive(Debug, Clone)]
+pub struct StaticLoraLayerSite {
+    pub block_idx: usize,
+    pub checkpoint_prefix: String,
+    pub spec: LinearSpec,
+}
+
+impl StaticLoraLayerSite {
+    /// `(span_start, span_end)` of all bytes this layer's merge modifies inside its block.
+    pub fn modified_span(&self) -> Option<(usize, usize)> {
+        let n = self.spec.out_features;
+        let k = self.spec.in_features;
+        match self.spec.encoding {
+            LinearEncoding::Int8ConvRot {
+                w_off, scale_off, ..
+            } => {
+                let w_end = w_off + n * k;
+                let sc_end = scale_off + n * 4;
+                Some((w_off.min(scale_off), w_end.max(sc_end)))
+            }
+            LinearEncoding::Dense {
+                dtype: DType::BF16,
+                w_off,
+                ..
+            } => Some((w_off, w_off + n * k * 2)),
+            _ => None,
+        }
+    }
+}
+
+enum OpenedLoraSource {
+    File(LoraArchive),
+    InMemory(Arc<InMemoryLoraArchive>),
+}
+
+impl OpenedLoraSource {
+    fn get_pair(&self, module_prefix: &str) -> Result<Option<LoraPair<'_>>> {
+        match self {
+            Self::File(arch) => arch.get_pair(module_prefix),
+            Self::InMemory(mem) => unsafe { mem.get_pair(module_prefix) },
+        }
+    }
+}
+
+fn open_sources(hooks: &[AdapterHookSpec]) -> Result<(Vec<OpenedLoraSource>, Vec<(usize, usize)>, bool)> {
+    let mut in_mem_ranges = Vec::new();
+    let mut opened_files = false;
+    let mut out = Vec::with_capacity(hooks.len());
+    for h in hooks {
+        match &h.in_memory {
+            Some(mem) => {
+                in_mem_ranges.extend(mem.source_byte_ranges());
+                out.push(OpenedLoraSource::InMemory(Arc::clone(mem)));
+            }
+            None => {
+                opened_files = true;
+                out.push(OpenedLoraSource::File(LoraArchive::open(&h.path, 1.0)?));
+            }
+        }
+    }
+    Ok((out, in_mem_ranges, opened_files))
+}
+
+/// Converts `pair.lora_a` (`[rank, k]`) into row-major `a_t_bf16` (`[k, rank]`, `down^T` in BF16
+/// without folding `alpha / rank`) and `pair.lora_b` (`[n, rank]`) into row-major `b_bf16`
+/// (`[n, rank]`, `up` in BF16).
+fn extract_unfolded_bf16_b_and_at(pair: &LoraPair<'_>, dst_b: &mut [u8], dst_at: &mut [u8]) -> Result<()> {
+    let r = pair.rank;
+    let n = pair.out_features;
+    let k = pair.in_features;
+    if dst_b.len() < n * r * 2 || dst_at.len() < k * r * 2 {
+        bail!("LoRA factor destination slice too small");
+    }
+    let b_bf16: &mut [bf16] = bytemuck::cast_slice_mut(&mut dst_b[..n * r * 2]);
+    pair.write_bf16_b_strided_into(b_bf16, r, 0)?;
+
+    let at_bf16: &mut [bf16] = bytemuck::cast_slice_mut(&mut dst_at[..k * r * 2]);
+    match pair.lora_a_dtype {
+        DType::BF16 => {
+            let src: &[bf16] = bytemuck::cast_slice(&pair.lora_a_bytes[..r * k * 2]);
+            for rr in 0..r {
+                let src_row = &src[rr * k..(rr + 1) * k];
+                for col in 0..k {
+                    at_bf16[col * r + rr] = src_row[col];
+                }
+            }
+        }
+        DType::F16 => {
+            let src: &[f16] = bytemuck::cast_slice(&pair.lora_a_bytes[..r * k * 2]);
+            for rr in 0..r {
+                let src_row = &src[rr * k..(rr + 1) * k];
+                for col in 0..k {
+                    at_bf16[col * r + rr] = bf16::from_f32(src_row[col].to_f32());
+                }
+            }
+        }
+        DType::F32 => {
+            let src: &[f32] = bytemuck::cast_slice(&pair.lora_a_bytes[..r * k * 4]);
+            for rr in 0..r {
+                let src_row = &src[rr * k..(rr + 1) * k];
+                for col in 0..k {
+                    at_bf16[col * r + rr] = bf16::from_f32(src_row[col]);
+                }
+            }
+        }
+        other => bail!("Unsupported LoRA A dtype {other:?}"),
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FactorSlice {
+    pub rank: usize,
+    pub scale: f32,
+    pub b_off: usize,
+    pub at_off: usize,
+    pub at_len: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveOnArrivalSite {
+    pub site_idx: usize,
+    pub checkpoint_prefix: String,
+    pub spec: LinearSpec,
+    pub span_start: usize,
+    pub span_end: usize,
+    pub factors: Vec<FactorSlice>,
+}
+
+pub(crate) struct OnArrivalPlan {
+    pub pinned: PinnedHostBuffer,
+    pub sites_by_block: Vec<Vec<ActiveOnArrivalSite>>,
+    /// Indexed by `site_idx`: whether the resident device copy currently holds merged bytes.
+    pub resident_merged: Vec<bool>,
+    /// Indexed by `site_idx`: last `OpPaging` page generation merged for this site.
+    pub op_merged_gen: Vec<u64>,
+    pub max_scratch_bytes: usize,
+}
+
+fn scratch_bytes_for_site(spec: &LinearSpec, factors: &[FactorSlice]) -> usize {
+    let align = |v: usize| (v + 255) & !255;
+    let rows = spec.out_features.min(MERGE_ROW_CHUNK).max(1);
+    let k = spec.in_features;
+    let max_r = factors.iter().map(|f| f.rank).max().unwrap_or(1);
+    let wf32 = align(rows * k * 4);
+    let wbf16 = align(rows * k * 2);
+    let at = align(k * max_r * 2);
+    let b_chunk = align(rows * max_r * 2);
+    wf32 + wbf16 + at + b_chunk + 4096
+}
+
+/// Runs ComfyUI-compatible LoRA merging in place on `(block_dev_ptr + w_off, + scale_off)`
+/// on `stream`, using row-chunked `ManagedWorkspace` scratch (`< 100 MiB`).
+pub(crate) unsafe fn merge_site_in_place_on_gpu(
+    backend: &CudaBackend,
+    ws: &mut ManagedWorkspace,
+    pinned_factors: &[u8],
+    block_dev_ptr: *mut u8,
+    checkpoint_prefix: &str,
+    spec: &LinearSpec,
+    factors: &[FactorSlice],
+    stream: *mut c_void,
+) -> Result<()> {
+    if factors.is_empty() {
+        return Ok(());
+    }
+    let need = scratch_bytes_for_site(spec, factors);
+    ws.fit(need)?;
+
+    let align = |v: usize| (v + 255) & !255;
+    let n = spec.out_features;
+    let k = spec.in_features;
+    let chunk_cap = n.min(MERGE_ROW_CHUNK).max(1);
+    let max_r = factors.iter().map(|f| f.rank).max().unwrap_or(1);
+
+    let off_wf32 = 0usize;
+    let off_wbf16 = off_wf32 + align(chunk_cap * k * 4);
+    let off_at = off_wbf16 + align(chunk_cap * k * 2);
+    let off_b = off_at + align(k * max_r * 2);
+
+    match spec.encoding {
+        LinearEncoding::Int8ConvRot {
+            group_size,
+            w_off,
+            scale_off,
+            ..
+        } => {
+            let base_seed = deterministic_layer_seed(checkpoint_prefix);
+            // Fast single-factor path uploads `A^T` once across all row chunks.
+            let single_at_uploaded = if factors.len() == 1 {
+                let f = &factors[0];
+                ws.copy_from_host_async(off_at, &pinned_factors[f.at_off..f.at_off + f.at_len], stream)?;
+                true
+            } else {
+                false
+            };
+
+            let mut r0 = 0usize;
+            while r0 < n {
+                let rows = (n - r0).min(chunk_cap);
+                let elems = rows * k;
+                let w_ptr = block_dev_ptr.add(w_off + r0 * k);
+                let sc_ptr = block_dev_ptr.add(scale_off + r0 * 4) as *mut f32;
+
+                dk_dequant_convrot_i8_to_f32(
+                    w_ptr as *const i8,
+                    sc_ptr as *const f32,
+                    0,
+                    ws.ptr_offset(off_wf32) as *mut f32,
+                    rows as i64,
+                    k as i64,
+                    group_size as i32,
+                    stream,
+                );
+                // Match ComfyUI `to_dequant(orig, bf16)` intermediate rounding.
+                dk_cast_f32_to_bf16(
+                    ws.ptr_offset(off_wf32) as *const f32,
+                    ws.ptr_offset(off_wbf16),
+                    elems as i64,
+                    stream,
+                );
+                dk_cast_bf16_to_f32(
+                    ws.ptr_offset(off_wbf16),
+                    ws.ptr_offset(off_wf32) as *mut f32,
+                    elems as i64,
+                    stream,
+                );
+
+                for f in factors {
+                    if f.scale == 0.0 {
+                        continue;
+                    }
+                    if !single_at_uploaded {
+                        ws.copy_from_host_async(
+                            off_at,
+                            &pinned_factors[f.at_off..f.at_off + f.at_len],
+                            stream,
+                        )?;
+                    }
+                    let b_row_off = f.b_off + r0 * f.rank * 2;
+                    let b_row_len = rows * f.rank * 2;
+                    ws.copy_from_host_async(
+                        off_b,
+                        &pinned_factors[b_row_off..b_row_off + b_row_len],
+                        stream,
+                    )?;
+                    backend.gemm_bf16_f32_raw(
+                        ws.ptr_offset(off_b),
+                        ws.ptr_offset(off_at),
+                        std::ptr::null(),
+                        ws.ptr_offset(off_wf32) as *mut f32,
+                        rows,
+                        k,
+                        f.rank,
+                        f.scale,
+                        1.0,
+                    )?;
+                    dk_cast_f32_to_bf16(
+                        ws.ptr_offset(off_wf32) as *const f32,
+                        ws.ptr_offset(off_wbf16),
+                        elems as i64,
+                        stream,
+                    );
+                    dk_cast_bf16_to_f32(
+                        ws.ptr_offset(off_wbf16),
+                        ws.ptr_offset(off_wf32) as *mut f32,
+                        elems as i64,
+                        stream,
+                    );
+                }
+
+                let chunk_seed = if base_seed == 0 {
+                    0
+                } else {
+                    base_seed.wrapping_add((r0 * k) as u64)
+                };
+                dk_rotate_quant_f32_to_i8(
+                    ws.ptr_offset(off_wf32) as *const f32,
+                    w_ptr as *mut i8,
+                    sc_ptr,
+                    rows as i64,
+                    k as i64,
+                    group_size as i32,
+                    chunk_seed,
+                    stream,
+                );
+                r0 += rows;
+            }
+        }
+        LinearEncoding::Dense {
+            dtype: DType::BF16,
+            w_off,
+            ..
+        } => {
+            let single_at_uploaded = if factors.len() == 1 {
+                let f = &factors[0];
+                ws.copy_from_host_async(off_at, &pinned_factors[f.at_off..f.at_off + f.at_len], stream)?;
+                true
+            } else {
+                false
+            };
+
+            let mut r0 = 0usize;
+            while r0 < n {
+                let rows = (n - r0).min(chunk_cap);
+                let elems = rows * k;
+                let w_ptr = block_dev_ptr.add(w_off + r0 * k * 2) as *mut c_void;
+
+                dk_cast_bf16_to_f32(w_ptr, ws.ptr_offset(off_wf32) as *mut f32, elems as i64, stream);
+                for (fi, f) in factors.iter().enumerate() {
+                    if f.scale == 0.0 {
+                        continue;
+                    }
+                    if !single_at_uploaded {
+                        ws.copy_from_host_async(
+                            off_at,
+                            &pinned_factors[f.at_off..f.at_off + f.at_len],
+                            stream,
+                        )?;
+                    }
+                    let b_row_off = f.b_off + r0 * f.rank * 2;
+                    let b_row_len = rows * f.rank * 2;
+                    ws.copy_from_host_async(
+                        off_b,
+                        &pinned_factors[b_row_off..b_row_off + b_row_len],
+                        stream,
+                    )?;
+                    backend.gemm_bf16_f32_raw(
+                        ws.ptr_offset(off_b),
+                        ws.ptr_offset(off_at),
+                        std::ptr::null(),
+                        ws.ptr_offset(off_wf32) as *mut f32,
+                        rows,
+                        k,
+                        f.rank,
+                        f.scale,
+                        1.0,
+                    )?;
+                    dk_cast_f32_to_bf16(ws.ptr_offset(off_wf32) as *const f32, w_ptr, elems as i64, stream);
+                    if fi + 1 < factors.len() {
+                        dk_cast_bf16_to_f32(
+                            w_ptr,
+                            ws.ptr_offset(off_wf32) as *mut f32,
+                            elems as i64,
+                            stream,
+                        );
+                    }
+                }
+                r0 += rows;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Controller owned by `WeightArena` to manage `OnArrival` and `MergedHost` static LoRA states.
+pub(crate) struct StaticLoraArenaController {
+    backend: Arc<CudaBackend>,
+    num_blocks: usize,
+    sites: Vec<StaticLoraLayerSite>,
+    on_arrival: Option<OnArrivalPlan>,
+    merged_host_dirty: HashSet<usize>,
+    pub(crate) ws: ManagedWorkspace,
+}
+
+impl StaticLoraArenaController {
+    pub(crate) fn new(
+        backend: &Arc<CudaBackend>,
+        num_blocks: usize,
+        sites: Vec<StaticLoraLayerSite>,
+    ) -> Self {
+        Self {
+            backend: Arc::clone(backend),
+            num_blocks,
+            sites,
+            on_arrival: None,
+            merged_host_dirty: HashSet::new(),
+            ws: ManagedWorkspace::new(backend),
+        }
+    }
+
+    pub(crate) fn has_on_arrival(&self) -> bool {
+        self.on_arrival.is_some()
+    }
+
+    pub(crate) fn has_merged_host_dirty(&self) -> bool {
+        !self.merged_host_dirty.is_empty()
+    }
+
+    pub(crate) fn take_merged_host_dirty(&mut self) -> HashSet<usize> {
+        std::mem::take(&mut self.merged_host_dirty)
+    }
+
+    pub(crate) fn set_merged_host_dirty(&mut self, dirty: HashSet<usize>) {
+        self.merged_host_dirty = dirty;
+    }
+
+    pub(crate) fn clear_on_arrival(&mut self) -> Option<OnArrivalPlan> {
+        self.ws.leave_idle();
+        self.on_arrival.take()
+    }
+
+    pub(crate) fn leave_idle(&mut self) {
+        self.ws.leave_idle();
+    }
+
+    pub(crate) fn on_arrival_plan_mut(&mut self) -> Option<(&CudaBackend, &mut ManagedWorkspace, &mut OnArrivalPlan)> {
+        let be = &*self.backend;
+        let ws = &mut self.ws;
+        self.on_arrival.as_mut().map(|p| (be, ws, p))
+    }
+
+    /// Compiles `hooks` into a compact `OnArrivalPlan` (or `None` when `hooks` matches zero sites).
+    pub(crate) fn compile_on_arrival(&self, hooks: &[AdapterHookSpec]) -> Result<(Option<OnArrivalPlan>, usize)> {
+        if hooks.is_empty() || self.sites.is_empty() {
+            return Ok((None, 0));
+        }
+        let (sources, in_mem_ranges, opened_files) = open_sources(hooks)?;
+        let align = |v: usize| (v + 255) & !255;
+
+        struct RawJob<'a> {
+            pair: LoraPair<'a>,
+            b_off: usize,
+            b_len: usize,
+            at_off: usize,
+            at_len: usize,
+        }
+
+        let mut total_bytes = 0usize;
+        let mut active_sites_by_block: Vec<Vec<ActiveOnArrivalSite>> =
+            (0..self.num_blocks).map(|_| Vec::new()).collect();
+        let mut jobs: Vec<RawJob<'_>> = Vec::new();
+        let mut matched_sites = 0usize;
+        let mut max_scratch = 0usize;
+
+        for (site_idx, site) in self.sites.iter().enumerate() {
+            let Some((span_start, span_end)) = site.modified_span() else {
+                continue;
+            };
+            let n = site.spec.out_features;
+            let k = site.spec.in_features;
+            let mut factors = Vec::new();
+            for (src, h) in sources.iter().zip(hooks.iter()) {
+                if h.strength_model == 0.0 {
+                    continue;
+                }
+                if let Some(pair) = src.get_pair(&site.checkpoint_prefix)? {
+                    if pair.in_features == k && pair.out_features == n && pair.rank > 0 {
+                        let scale = h.strength_model * pair.scale;
+                        if scale == 0.0 {
+                            continue;
+                        }
+                        let b_len = n * pair.rank * 2;
+                        let at_len = k * pair.rank * 2;
+                        let b_off = total_bytes;
+                        total_bytes = align(b_off + b_len);
+                        let at_off = total_bytes;
+                        total_bytes = align(at_off + at_len);
+                        factors.push(FactorSlice {
+                            rank: pair.rank,
+                            scale,
+                            b_off,
+                            at_off,
+                            at_len,
+                        });
+                        jobs.push(RawJob {
+                            pair,
+                            b_off,
+                            b_len,
+                            at_off,
+                            at_len,
+                        });
+                    }
+                }
+            }
+            if !factors.is_empty() {
+                matched_sites += 1;
+                max_scratch = max_scratch.max(scratch_bytes_for_site(&site.spec, &factors));
+                active_sites_by_block[site.block_idx].push(ActiveOnArrivalSite {
+                    site_idx,
+                    checkpoint_prefix: site.checkpoint_prefix.clone(),
+                    spec: site.spec.clone(),
+                    span_start,
+                    span_end,
+                    factors,
+                });
+            }
+        }
+
+        if matched_sites == 0 {
+            if !in_mem_ranges.is_empty() {
+                release_file_backed_ranges(&in_mem_ranges);
+            }
+            if opened_files {
+                release_open_file_pages();
+            }
+            return Ok((None, 0));
+        }
+
+        let mut pinned = PinnedHostBuffer::alloc_huge_unpinned(total_bytes.max(4096))?;
+        let base_addr = pinned.as_mut_slice().as_mut_ptr() as usize;
+        jobs.par_iter().try_for_each(|job| -> Result<()> {
+            unsafe {
+                let dst_b = std::slice::from_raw_parts_mut((base_addr + job.b_off) as *mut u8, job.b_len);
+                let dst_at = std::slice::from_raw_parts_mut((base_addr + job.at_off) as *mut u8, job.at_len);
+                extract_unfolded_bf16_b_and_at(&job.pair, dst_b, dst_at)
+            }
+        })?;
+        self.backend.bind_thread();
+        pinned.try_register_cuda();
+
+        drop(jobs);
+        drop(sources);
+        if !in_mem_ranges.is_empty() {
+            release_file_backed_ranges(&in_mem_ranges);
+        }
+        if opened_files {
+            release_open_file_pages();
+        }
+
+        Ok((
+            Some(OnArrivalPlan {
+                pinned,
+                sites_by_block: active_sites_by_block,
+                resident_merged: vec![false; self.sites.len()],
+                op_merged_gen: vec![0; self.sites.len()],
+                max_scratch_bytes: max_scratch,
+            }),
+            matched_sites,
+        ))
+    }
+
+    pub(crate) fn install_on_arrival(&mut self, plan: Option<OnArrivalPlan>) {
+        self.on_arrival = plan;
+    }
+
+    /// Computes merged (or restored unmerged) host byte replacements for `MergedHost` mode,
+    /// freeing all LoRA factors and file pages before returning.
+    ///
+    /// Returns `(matched_sites, new_dirty_site_indices, Vec<(block_idx, offset_in_block, Vec<u8>)>)`.
+    pub(crate) fn compute_merged_host_updates(
+        &mut self,
+        ckpt_path: &Path,
+        hooks: &[AdapterHookSpec],
+        prev_dirty: &HashSet<usize>,
+    ) -> Result<(usize, HashSet<usize>, Vec<(usize, usize, Vec<u8>)>)> {
+        self.backend.bind_thread();
+        let (plan_opt, matched) = self.compile_on_arrival(hooks)?;
+        let mut new_dirty = HashSet::new();
+        let mut site_factors: Vec<Option<(&[u8], Vec<FactorSlice>)>> = vec![None; self.sites.len()];
+        if let Some(ref plan) = plan_opt {
+            let p_slice = plan.pinned.as_slice();
+            for blk_sites in &plan.sites_by_block {
+                for s in blk_sites {
+                    new_dirty.insert(s.site_idx);
+                    site_factors[s.site_idx] = Some((p_slice, s.factors.clone()));
+                }
+            }
+        }
+
+        let to_touch: BTreeSet<usize> = prev_dirty.union(&new_dirty).copied().collect();
+        if to_touch.is_empty() {
+            return Ok((0, new_dirty, Vec::new()));
+        }
+
+        let st = SafetensorsFile::open(ckpt_path)?;
+        let stream = self.backend.compute_stream();
+        let mut dev_stage = ManagedWorkspace::new(&self.backend);
+        let mut host_io: Option<PinnedHostBuffer> = None;
+        let mut updates: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(to_touch.len() * 2);
+
+        for site_idx in to_touch {
+            let site = &self.sites[site_idx];
+            let prefix = &site.checkpoint_prefix;
+            let n = site.spec.out_features;
+            let k = site.spec.in_features;
+
+            match (st.module_quant_spec(prefix)?, &site.spec.encoding) {
+                (
+                    QuantSpec::Int8Tensorwise { .. },
+                    LinearEncoding::Int8ConvRot {
+                        w_off, scale_off, ..
+                    },
+                ) => {
+                    let raw_q = st.bytes(&format!("{prefix}.weight"))?;
+                    let raw_sc = read_fp8_weight_scale_vec(&st, prefix)?;
+                    let full_sc: Vec<f32> = if raw_sc.len() == 1 {
+                        vec![raw_sc[0]; n]
+                    } else {
+                        raw_sc
+                    };
+
+                    if let Some((p_bytes, ref factors)) = site_factors[site_idx] {
+                        let w_len = n * k;
+                        let sc_len = n * 4;
+                        let align = |v: usize| (v + 255) & !255;
+                        let total_io = align(w_len) + align(sc_len);
+                        if host_io.as_ref().map_or(true, |b| b.as_slice().len() < total_io) {
+                            host_io = Some(PinnedHostBuffer::alloc(total_io.max(1 << 20))?);
+                        }
+                        let io_buf = host_io.as_mut().unwrap();
+                        par_copy_bytes(&mut io_buf.as_mut_slice()[..w_len], raw_q);
+                        io_buf.as_mut_slice()[align(w_len)..align(w_len) + sc_len]
+                            .copy_from_slice(bytemuck::cast_slice(&full_sc));
+
+                        dev_stage.fit(total_io)?;
+                        dev_stage.copy_from_host_async(0, &io_buf.as_slice()[..total_io], stream)?;
+
+                        let mut local_spec = site.spec.clone();
+                        if let LinearEncoding::Int8ConvRot {
+                            w_off: lw,
+                            scale_off: lsc,
+                            ..
+                        } = &mut local_spec.encoding
+                        {
+                            *lw = 0;
+                            *lsc = align(w_len);
+                        }
+                        unsafe {
+                            merge_site_in_place_on_gpu(
+                                &self.backend,
+                                &mut self.ws,
+                                p_bytes,
+                                dev_stage.as_ptr() as *mut u8,
+                                prefix,
+                                &local_spec,
+                                factors,
+                                stream,
+                            )?;
+                        }
+                        dev_stage.copy_to_host_async(0, &mut io_buf.as_mut_slice()[..total_io], stream)?;
+                        self.backend.sync_compute()?;
+
+                        let mut w_out = vec![0u8; w_len];
+                        par_copy_bytes(&mut w_out, &io_buf.as_slice()[..w_len]);
+                        let mut sc_out = vec![0u8; sc_len];
+                        sc_out.copy_from_slice(&io_buf.as_slice()[align(w_len)..align(w_len) + sc_len]);
+                        updates.push((site.block_idx, *w_off, w_out));
+                        updates.push((site.block_idx, *scale_off, sc_out));
+                    } else {
+                        let mut w_out = vec![0u8; raw_q.len()];
+                        par_copy_bytes(&mut w_out, raw_q);
+                        let sc_out = bytemuck::cast_slice::<f32, u8>(&full_sc).to_vec();
+                        updates.push((site.block_idx, *w_off, w_out));
+                        updates.push((site.block_idx, *scale_off, sc_out));
+                    }
+                }
+                (
+                    QuantSpec::Unquantized(_),
+                    LinearEncoding::Dense {
+                        dtype: DType::BF16,
+                        w_off,
+                        ..
+                    },
+                ) => {
+                    let w_key = format!("{prefix}.weight");
+                    let w_len = n * k * 2;
+                    let mut w_out = vec![0u8; w_len];
+                    st.write_bf16_into(&w_key, &mut w_out)?;
+
+                    if let Some((p_bytes, ref factors)) = site_factors[site_idx] {
+                        if host_io.as_ref().map_or(true, |b| b.as_slice().len() < w_len) {
+                            host_io = Some(PinnedHostBuffer::alloc(w_len.max(1 << 20))?);
+                        }
+                        let io_buf = host_io.as_mut().unwrap();
+                        par_copy_bytes(&mut io_buf.as_mut_slice()[..w_len], &w_out);
+                        dev_stage.fit(w_len)?;
+                        dev_stage.copy_from_host_async(0, &io_buf.as_slice()[..w_len], stream)?;
+
+                        let mut local_spec = site.spec.clone();
+                        if let LinearEncoding::Dense { w_off: lw, .. } = &mut local_spec.encoding {
+                            *lw = 0;
+                        }
+                        unsafe {
+                            merge_site_in_place_on_gpu(
+                                &self.backend,
+                                &mut self.ws,
+                                p_bytes,
+                                dev_stage.as_ptr() as *mut u8,
+                                prefix,
+                                &local_spec,
+                                factors,
+                                stream,
+                            )?;
+                        }
+                        dev_stage.copy_to_host_async(0, &mut io_buf.as_mut_slice()[..w_len], stream)?;
+                        self.backend.sync_compute()?;
+                        par_copy_bytes(&mut w_out, &io_buf.as_slice()[..w_len]);
+                    }
+                    updates.push((site.block_idx, *w_off, w_out));
+                }
+                _ => {}
+            }
+        }
+
+        drop(site_factors);
+        drop(plan_opt);
+        drop(host_io);
+        dev_stage.release()?;
+        self.ws.release()?;
+        drop(st);
+        release_open_file_pages();
+
+        Ok((matched, new_dirty, updates))
+    }
+}

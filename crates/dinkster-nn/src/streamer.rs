@@ -1211,6 +1211,7 @@ impl BlockStreamer {
     /// over the blocks, such as a model's first and last layers held as one block. Only for
     /// blocks in a weight arena.
     pub fn hold_resident(&self) -> Result<ResidentPtrs> {
+        self.ensure_on_arrival_scratch_unlocked()?;
         let ResidentStorage::Paged(a) = &self.resident_storage else {
             bail!("hold_resident needs blocks in the weight arena");
         };
@@ -1231,6 +1232,195 @@ impl BlockStreamer {
         })
     }
 
+    fn ensure_on_arrival_scratch_unlocked(&self) -> Result<bool> {
+        let ResidentStorage::Paged(a) = &self.resident_storage else {
+            return Ok(false);
+        };
+        let (need, ws_opt) = {
+            let mut guard = a.0.lock().unwrap();
+            let need = guard.prepare_on_arrival_scratch()?;
+            if need == 0 {
+                return Ok(false);
+            }
+            let ctrl = guard.static_lora.as_mut().unwrap();
+            let ws = std::mem::replace(&mut ctrl.ws, dinkster_hal::ManagedWorkspace::new(&self.backend));
+            (need, Some(ws))
+        };
+        let mut ws = ws_opt.unwrap();
+        let fit_res = ws.fit(need);
+        {
+            let mut guard = a.0.lock().unwrap();
+            if let Some(ctrl) = guard.static_lora.as_mut() {
+                ctrl.ws = ws;
+            }
+        }
+        fit_res
+    }
+
+    pub fn register_static_lora_sites(
+        &mut self,
+        sites: Vec<crate::static_lora::StaticLoraLayerSite>,
+    ) {
+        if let ResidentStorage::Paged(a) = &self.resident_storage {
+            a.0.lock().unwrap().register_static_lora_sites(sites);
+        }
+    }
+
+    pub fn apply_static_lora_merge(
+        &mut self,
+        mode: Option<crate::static_lora::StaticLoraStorageMode>,
+        hooks: &[crate::adapter_hooks::AdapterHookSpec],
+        ckpt_path: Option<&std::path::Path>,
+    ) -> Result<usize> {
+        let ResidentStorage::Paged(a) = &self.resident_storage else {
+            bail!("static LoRA arena merge requires WeightArena storage");
+        };
+        let arc_a = Arc::clone(a);
+        let clear_merged_host_if_dirty = |arc_a: &Arc<SharedArena>| -> Result<()> {
+            let (mut ctrl, prev_dirty) = {
+                let mut guard = arc_a.0.lock().unwrap();
+                let Some(c) = guard.static_lora.as_mut() else {
+                    return Ok(());
+                };
+                if !c.has_merged_host_dirty() {
+                    return Ok(());
+                }
+                let prev = c.take_merged_host_dirty();
+                let taken = guard.static_lora.take().unwrap();
+                (taken, prev)
+            };
+            let ckpt = ckpt_path.ok_or_else(|| {
+                anyhow::anyhow!("checkpoint path required to restore MergedHost weights")
+            })?;
+            let res = ctrl.compute_merged_host_updates(ckpt, &[], &prev_dirty);
+            let (_, new_dirty, updates) = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    ctrl.set_merged_host_dirty(prev_dirty);
+                    arc_a.0.lock().unwrap().static_lora = Some(ctrl);
+                    return Err(e);
+                }
+            };
+            ctrl.set_merged_host_dirty(new_dirty);
+            let mut guard = arc_a.0.lock().unwrap();
+            guard.static_lora = Some(ctrl);
+            guard.apply_block_byte_updates(&updates)
+        };
+
+        let matched = match mode {
+            None => {
+                {
+                    let mut guard = arc_a.0.lock().unwrap();
+                    let old = guard
+                        .static_lora
+                        .as_mut()
+                        .and_then(|c| c.clear_on_arrival());
+                    if let Some(old_plan) = old {
+                        guard.restore_on_arrival_resident(&old_plan)?;
+                    }
+                }
+                clear_merged_host_if_dirty(&arc_a)?;
+                0
+            }
+            Some(crate::static_lora::StaticLoraStorageMode::OnArrival) => {
+                clear_merged_host_if_dirty(&arc_a)?;
+                let (plan_opt, matched) = {
+                    let guard = arc_a.0.lock().unwrap();
+                    let Some(ctrl) = guard.static_lora.as_ref() else {
+                        bail!("static LoRA sites were not registered on this BlockStreamer");
+                    };
+                    ctrl.compile_on_arrival(hooks)?
+                };
+                if let Some(plan) = plan_opt {
+                    {
+                        let mut guard = arc_a.0.lock().unwrap();
+                        let had_oa = guard
+                            .static_lora
+                            .as_ref()
+                            .is_some_and(|c| c.has_on_arrival());
+                        if !had_oa {
+                            guard.ensure_full_host_backing()?;
+                        }
+                        let old = guard
+                            .static_lora
+                            .as_mut()
+                            .and_then(|c| c.clear_on_arrival());
+                        if let Some(old_plan) = old {
+                            guard.restore_on_arrival_resident(&old_plan)?;
+                        }
+                        guard
+                            .static_lora
+                            .as_mut()
+                            .unwrap()
+                            .install_on_arrival(Some(plan));
+                    }
+                    self.ensure_on_arrival_scratch_unlocked()?;
+                    if self.is_parked() {
+                        // Resident sync will run when `resume_from_pinned_host` places blocks.
+                    } else {
+                        arc_a.0.lock().unwrap().sync_on_arrival_resident(true)?;
+                    }
+                } else {
+                    let mut guard = arc_a.0.lock().unwrap();
+                    let old = guard
+                        .static_lora
+                        .as_mut()
+                        .and_then(|c| c.clear_on_arrival());
+                    if let Some(old_plan) = old {
+                        guard.restore_on_arrival_resident(&old_plan)?;
+                    }
+                }
+                matched
+            }
+            Some(crate::static_lora::StaticLoraStorageMode::MergedHost) => {
+                {
+                    let mut guard = arc_a.0.lock().unwrap();
+                    let old = guard
+                        .static_lora
+                        .as_mut()
+                        .and_then(|c| c.clear_on_arrival());
+                    if let Some(old_plan) = old {
+                        guard.restore_on_arrival_resident(&old_plan)?;
+                    }
+                }
+                let (mut ctrl, prev_dirty) = {
+                    let mut guard = arc_a.0.lock().unwrap();
+                    let Some(c) = guard.static_lora.as_mut() else {
+                        bail!("static LoRA sites were not registered on this BlockStreamer");
+                    };
+                    if !c.has_merged_host_dirty() && hooks.is_empty() {
+                        return Ok(0);
+                    }
+                    let prev = c.take_merged_host_dirty();
+                    let taken = guard.static_lora.take().unwrap();
+                    (taken, prev)
+                };
+                let ckpt = ckpt_path.ok_or_else(|| {
+                    anyhow::anyhow!("checkpoint path required for MergedHost LoRA merge")
+                })?;
+                let res = ctrl.compute_merged_host_updates(ckpt, hooks, &prev_dirty);
+                let (matched, new_dirty, updates) = match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        ctrl.set_merged_host_dirty(prev_dirty);
+                        arc_a.0.lock().unwrap().static_lora = Some(ctrl);
+                        return Err(e);
+                    }
+                };
+                ctrl.set_merged_host_dirty(new_dirty);
+                {
+                    let mut guard = arc_a.0.lock().unwrap();
+                    guard.static_lora = Some(ctrl);
+                    guard.apply_block_byte_updates(&updates)?;
+                }
+                matched
+            }
+        };
+        self.graph_buckets.clear();
+        self.sync_arena_view();
+        Ok(matched)
+    }
+
     fn begin_arena_pass(&mut self) -> Result<Option<ArenaPass>> {
         self.sync_arena_view();
         let ResidentStorage::Paged(a) = &self.resident_storage else {
@@ -1248,6 +1438,10 @@ impl BlockStreamer {
                 self.resume_from_pinned_host(0)?;
                 self.sync_arena_view();
             }
+        }
+        if self.ensure_on_arrival_scratch_unlocked()? && self.is_parked() {
+            self.resume_from_pinned_host(0)?;
+            self.sync_arena_view();
         }
         let ResidentStorage::Paged(a) = &self.resident_storage else {
             unreachable!()
@@ -1616,6 +1810,9 @@ impl BlockStreamer {
     /// Resumes a `park_to_pinned_host` streamer back onto GPU VMM at full PCIe DMA bandwidth (`0` disk I/O),
     /// dynamically adapting `num_resident` and 2/3-slot lookahead to current available VRAM!
     pub fn resume_from_pinned_host(&mut self, headroom_bytes: usize) -> Result<usize> {
+        if matches!(self.resident_storage, ResidentStorage::Paged(_)) {
+            let _ = self.ensure_on_arrival_scratch_unlocked()?;
+        }
         if let ResidentStorage::Paged(a) = &self.resident_storage {
             let mut a = a.0.lock().unwrap();
             if !a.is_parked() {

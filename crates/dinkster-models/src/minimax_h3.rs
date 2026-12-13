@@ -31,6 +31,7 @@ use dinkster_nn::{
         AttentionConfig, ContextWindowConfig, ContextWindowScheduler, PreparedMultimodalWindow,
         SegmentKind, SequenceLayout, SequenceSegment, StepCacheConfig, StepCacheStats,
     },
+    static_lora::{StaticLoraLayerSite, StaticLoraStorageMode},
     window_plan::{
         Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, JointWindow,
         SequentialWarmupConfig, WindowPlanLayer,
@@ -1979,7 +1980,36 @@ fn run_hoisted_token_refiner(
     let stream = backend.compute_stream();
 
     // Hook site 0 is `condition_proj`; block i's four linears are sites 1 + 4 i onwards.
-    let hook_rt = if lora_hooks.is_empty() {
+    let (bypass_hooks, merge_hooks): (Vec<AdapterHookSpec>, Vec<AdapterHookSpec>) =
+        lora_hooks.into_iter().partition(|h| h.force_bypass);
+    if !merge_hooks.is_empty() && weights.in_weight_arena() {
+        let mut ref_sites = vec![StaticLoraLayerSite {
+            block_idx: 0,
+            checkpoint_prefix: "condition_proj".to_string(),
+            spec: cond_proj.clone(),
+        }];
+        for (i, (_, _, _, _, qkv, out_p, fc1, fc2)) in ref_blocks.iter().enumerate() {
+            for (name, spec) in [
+                ("attn.qkv_proj", qkv),
+                ("attn.out_proj", out_p),
+                ("mlp.fc1", fc1),
+                ("mlp.fc2", fc2),
+            ] {
+                ref_sites.push(StaticLoraLayerSite {
+                    block_idx: 0,
+                    checkpoint_prefix: format!("token_refiner.blocks.{i}.{name}"),
+                    spec: spec.clone(),
+                });
+            }
+        }
+        weights.register_static_lora_sites(ref_sites);
+        weights.apply_static_lora_merge(
+            Some(StaticLoraStorageMode::OnArrival),
+            &merge_hooks,
+            None,
+        )?;
+    }
+    let hook_rt = if bypass_hooks.is_empty() {
         None
     } else {
         let mut targets = vec![LayerTargetDesc::single(
@@ -2006,7 +2036,7 @@ fn run_hoisted_token_refiner(
                 ));
             }
         }
-        AdapterHookRuntime::compile(backend, lora_hooks, &targets)?
+        AdapterHookRuntime::compile(backend, bypass_hooks, &targets)?
     };
 
     let align = |x: usize| (x + 255) & !255;
@@ -2846,7 +2876,7 @@ impl MiniMaxH3Model {
             None => None,
         };
         let lora_opt = lora_archive.zip(merger.as_ref());
-        let (specs, streamer) = BlockStreamer::build_streaming_with_caps(
+        let (specs, mut streamer) = BlockStreamer::build_streaming_with_caps(
             backend,
             &block_caps,
             0,
@@ -2870,6 +2900,25 @@ impl MiniMaxH3Model {
             mg.sync()?;
         }
         drop(merger);
+
+        if streamer.in_weight_arena() {
+            let mut static_sites = Vec::with_capacity(NUM_LAYERS * 4);
+            for (bi, sp) in specs.iter().enumerate() {
+                for (name, lspec) in [
+                    ("attn.qkv_proj", &sp.qkv_proj),
+                    ("attn.out_proj", &sp.out_proj),
+                    ("mlp.fc1", &sp.fc1),
+                    ("mlp.fc2", &sp.fc2),
+                ] {
+                    static_sites.push(StaticLoraLayerSite {
+                        block_idx: bi,
+                        checkpoint_prefix: format!("blocks.{bi}.{name}"),
+                        spec: lspec.clone(),
+                    });
+                }
+            }
+            streamer.register_static_lora_sites(static_sites);
+        }
 
         let mut hook_targets = Vec::with_capacity(NUM_LAYERS * 4);
         for bi in 0..NUM_LAYERS {
@@ -3127,6 +3176,21 @@ impl MiniMaxH3Model {
         if let Some(ref mut rt) = self.hook_rt {
             rt.reset_schedules();
         }
+    }
+
+    pub fn set_static_lora_merge(
+        &mut self,
+        mode: Option<StaticLoraStorageMode>,
+        hooks: Vec<AdapterHookSpec>,
+    ) -> Result<usize> {
+        self.streamer
+            .apply_static_lora_merge(mode, &hooks, Some(&self.ckpt_path))
+    }
+
+    pub fn clear_static_lora_merge(&mut self) -> Result<()> {
+        self.streamer
+            .apply_static_lora_merge(None, &[], Some(&self.ckpt_path))
+            .map(|_| ())
     }
 
     /// Runs `condition_proj + token_refiner` on raw `[text_len, 5120]` Qwen3-VL embeddings, returning `[text_len, 5376]` BF16 bytes.

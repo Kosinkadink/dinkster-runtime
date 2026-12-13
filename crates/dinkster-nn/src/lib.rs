@@ -9,6 +9,7 @@ pub mod block_graph;
 pub mod control_slots;
 pub mod orchestrator;
 pub mod runtime_ext;
+pub mod static_lora;
 pub mod window_plan;
 
 use anyhow::{bail, Result};
@@ -1477,7 +1478,7 @@ impl GpuLoraMerger {
     }
 }
 
-fn read_fp8_weight_scale_vec(st: &SafetensorsFile, prefix: &str) -> Result<Vec<f32>> {
+pub(crate) fn read_fp8_weight_scale_vec(st: &SafetensorsFile, prefix: &str) -> Result<Vec<f32>> {
     for suffix in ["weight_scale", "scale_weight"] {
         let k = format!("{prefix}.{suffix}");
         if st.contains(&k) {

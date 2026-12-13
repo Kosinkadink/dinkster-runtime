@@ -26,6 +26,7 @@ class DinksterRuntimeRoute:
                 "unet_name": ("STRING", {"default": ""}),
                 "folder": (["diffusion_models", "checkpoints"],),
                 "name": ("STRING", {"default": ""}),
+                "lora_merge_mode": (["bypass", "on_arrival", "merged_host"], {"default": "bypass"}),
             },
         }
 
@@ -34,7 +35,7 @@ class DinksterRuntimeRoute:
     CATEGORY = "benchmark"
 
     @classmethod
-    def VALIDATE_INPUTS(cls, unet_name="", folder="diffusion_models", name=""):
+    def VALIDATE_INPUTS(cls, unet_name="", folder="diffusion_models", name="", lora_merge_mode="bypass"):
         # ComfyUI validates a workflow before it runs any node, and this node runs after the
         # text encoder. The disk starts on the checkpoint here, while the encoder works.
         checkpoint = folder_paths.get_full_path(folder, name or unet_name)
@@ -43,11 +44,17 @@ class DinksterRuntimeRoute:
         _runtime().read_file_ahead(checkpoint)
         return True
 
-    def route(self, model, unet_name="", folder="diffusion_models", name=""):
+    def route(self, model, unet_name="", folder="diffusion_models", name="", lora_merge_mode="bypass"):
         patch_dinkster_model = _runtime().patch_dinkster_model
 
         checkpoint = folder_paths.get_full_path_or_raise(folder, name or unet_name)
-        patched, engine = patch_dinkster_model(model, checkpoint, attn_mode=os.environ.get("DINKSTER_ATTN_MODE", "flash"))
+        eff_merge = os.environ.get("DINKSTER_LORA_MERGE_MODE") or lora_merge_mode or "bypass"
+        patched, engine = patch_dinkster_model(
+            model,
+            checkpoint,
+            attn_mode=os.environ.get("DINKSTER_ATTN_MODE", "flash"),
+            lora_merge_mode=eff_merge,
+        )
         # The engine lives as long as the patched model does.
         patched.model_options.setdefault("dinkster_runtime_engine", engine)
         _BACKENDS.append(engine.backend)

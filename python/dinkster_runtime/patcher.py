@@ -162,6 +162,17 @@ def _get_ffi() -> ctypes.CDLL:
     ]
     lib.dk_h3_refine_text_with_hooks.restype = ctypes.c_int32
 
+    lib.dk_h3_set_static_lora_merge.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.dk_h3_set_static_lora_merge.restype = ctypes.c_int32
+
+    lib.dk_h3_clear_static_lora_merge.argtypes = [ctypes.c_void_p]
+    lib.dk_h3_clear_static_lora_merge.restype = ctypes.c_int32
+
     lib.dk_h3_forward_velocity.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_uint8),
@@ -1070,14 +1081,20 @@ class _DinksterUnifiedEngineMixin:
 
     def _init_unified_state(self) -> None:
         self._pending_adapter_hooks: list[dict[str, Any]] | None = None
+        self._pending_static_lora_merge: tuple[str, list[dict[str, Any]], list[Any] | None] | None = None
         self._pending_window_plan: dict[str, Any] | None = None
         self._last_matched_hook_sites: int = 0
+        self._last_matched_merge_sites: int = 0
 
     def _apply_pending_unified_state(self) -> None:
         if getattr(self, "_pending_window_plan", None) is not None and self._supports_window_plan:
             plan = self._pending_window_plan
             self._pending_window_plan = None
             self.set_window_plan(plan)
+        if getattr(self, "_pending_static_lora_merge", None) is not None and hasattr(self, "set_static_lora_merge"):
+            m_mode, m_hooks, m_keep = self._pending_static_lora_merge
+            self._pending_static_lora_merge = None
+            self.set_static_lora_merge(m_mode, m_hooks, keepalive=m_keep)
         if getattr(self, "_pending_adapter_hooks", None) is not None:
             hooks = self._pending_adapter_hooks
             self._pending_adapter_hooks = None
@@ -1377,8 +1394,48 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
         if rc != 0:
             _raise_last_err(self._lib, "dk_h3_prehoist_sigmas")
 
-    def set_refiner_lora(self, refiner_entries: list[tuple["_LoraHookSource", float]] | str | None) -> None:
-        """Sets the low-rank pairs the text refiner applies beside its weights."""
+    def set_static_lora_merge(
+        self,
+        mode: str,
+        hooks: list[dict[str, Any]],
+        keepalive: list[Any] | None = None,
+    ) -> int:
+        if not hooks or mode in ("", "bypass", "none", "off"):
+            self.clear_static_lora_merge()
+            return 0
+        if getattr(self, "_handle", None) is None:
+            self._pending_static_lora_merge = (
+                str(mode),
+                list(hooks),
+                list(keepalive) if keepalive else None,
+            )
+            return 0
+        _pin_refs = keepalive
+        mode_b = str(mode).encode("utf-8")
+        js_b = json.dumps(hooks).encode("utf-8")
+        matched = ctypes.c_size_t(0)
+        rc = self._lib.dk_h3_set_static_lora_merge(
+            self._handle, mode_b, js_b, ctypes.byref(matched)
+        )
+        del _pin_refs
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_h3_set_static_lora_merge")
+        self._last_matched_merge_sites = int(matched.value)
+        return self._last_matched_merge_sites
+
+    def clear_static_lora_merge(self) -> None:
+        self._pending_static_lora_merge = None
+        self._last_matched_merge_sites = 0
+        if getattr(self, "_handle", None) is not None:
+            rc = self._lib.dk_h3_clear_static_lora_merge(self._handle)
+            if rc != 0:
+                _raise_last_err(self._lib, "dk_h3_clear_static_lora_merge")
+
+    def set_refiner_lora(
+        self,
+        refiner_entries: list[Any] | str | None,
+    ) -> None:
+        """Sets the low-rank pairs the text refiner applies (merged or beside its weights)."""
         if refiner_entries and self._lora_b:
             raise RuntimeError(
                 "MiniMax H3 engine: a LoRA on the text refiner was given both when the engine was "
@@ -1388,17 +1445,23 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
             self._refiner_lora_state = None
             return
         if isinstance(refiner_entries, str):
-            js_b = json.dumps([{"path": refiner_entries, "strength_model": 1.0}]).encode("utf-8")
-            self._refiner_lora_state = ((refiner_entries, 1.0), js_b, [])
+            js_b = json.dumps([{"path": refiner_entries, "strength_model": 1.0, "force_bypass": True}]).encode("utf-8")
+            self._refiner_lora_state = ((refiner_entries, 1.0, True), js_b, [])
             return
         specs: list[dict[str, Any]] = []
         sigs: list[Any] = []
         keepalive: list[Any] = []
-        for src, sm in refiner_entries:
+        for item in refiner_entries:
+            if len(item) == 3:
+                src, sm, force_bypass = item
+            else:
+                src, sm = item
+                force_bypass = True
             sp = dict(src.spec)
             sp["strength_model"] = float(sm)
+            sp["force_bypass"] = bool(force_bypass)
             specs.append(sp)
-            sigs.append((src.sig_key, float(sm)))
+            sigs.append((src.sig_key, float(sm), bool(force_bypass)))
             keepalive.extend(src.keepalive)
         self._refiner_lora_state = (tuple(sigs), json.dumps(specs).encode("utf-8"), keepalive)
 
@@ -3025,13 +3088,19 @@ def _group_adapter_pairs_by_strength(
     return out
 
 
-def _extract_patcher_static_adapters(model_patcher: Any) -> list[tuple[_LoraHookSource, float]]:
-    """Extracts static `LoraLoader` (`model.patches`) or `LoraLoaderBypass` (`model.injections['bypass_lora']`)
-    attached onto a `ModelPatcher` as zero-copy in-memory descriptors for `AdapterHookRuntime`."""
+def _extract_patcher_static_adapters(
+    model_patcher: Any,
+    *,
+    include_patches: bool = True,
+    include_bypass_injections: bool = True,
+) -> list[tuple[_LoraHookSource, float]]:
+    """Extracts static `LoraLoader` (`model.patches`) and/or `LoraLoaderBypass`
+    (`model.injections['bypass_lora']`) attached onto a `ModelPatcher` as zero-copy in-memory
+    descriptors."""
     import torch
 
     out: list[tuple[_LoraHookSource, float]] = []
-    patches = getattr(model_patcher, "patches", None)
+    patches = getattr(model_patcher, "patches", None) if include_patches else None
     if isinstance(patches, dict) and patches:
         items: list[tuple[str, float, Any, Any, Any]] = []
         for target_k, plist in patches.items():
@@ -3049,7 +3118,7 @@ def _extract_patcher_static_adapters(model_patcher: Any) -> list[tuple[_LoraHook
                         items.append((base_k, strength, up_t, down_t, alpha_v))
         out.extend(_group_adapter_pairs_by_strength(("patches", getattr(model_patcher, "patches_uuid", None)), items))
 
-    injs = getattr(model_patcher, "injections", {}).get("bypass_lora") or []
+    injs = (getattr(model_patcher, "injections", {}).get("bypass_lora") or []) if include_bypass_injections else []
     for inj_i, inj in enumerate(injs):
         fn_inj = getattr(inj, "inject", None)
         closure = getattr(fn_inj, "__closure__", None) or ()
@@ -3094,16 +3163,18 @@ def _plain_lora_factors(adapter: Any) -> tuple[Any, Any, Any] | None:
 
 def _classify_h3_static_patches(
     model_patcher: Any,
-) -> tuple[list[tuple[_LoraHookSource, float]] | None, list[str]]:
+    *,
+    merge_static_patches: bool = False,
+) -> tuple[list[tuple[_LoraHookSource, float, bool]] | None, list[str]]:
     """Accounts for every static patch on a MiniMax H3 `ModelPatcher`.
 
-    The engine applies a low-rank pair on a block's four linears, and on the text refiner's
-    linears, as an adapter hook beside the weights. Returns the in-memory hook descriptors of
-    the refiner's pairs (`None` when there are none) and a description of each patch the engine
-    cannot apply; the caller runs ComfyUI's own model when that list is not empty.
+    Returns the in-memory descriptors of the text refiner's pairs (`None` when there are none),
+    tagging normal `model.patches` with `force_bypass = not merge_static_patches` and
+    `Load LoRA (Bypass)` injections with `force_bypass = True`, plus any unsupported patch reasons.
     """
     unsupported: list[str] = []
-    refiner_items: list[tuple[str, float, Any, Any, Any]] = []
+    refiner_patch_items: list[tuple[str, float, Any, Any, Any]] = []
+    refiner_bypass_items: list[tuple[str, float, Any, Any, Any]] = []
     patches = getattr(model_patcher, "patches", None) or {}
     for target_k, plist in patches.items():
         if not isinstance(target_k, str):
@@ -3131,28 +3202,45 @@ def _classify_h3_static_patches(
                 continue
             up_t, down_t, alpha_v = factors
             strength = float(entry[0]) * float(entry[2] if len(entry) > 2 else 1.0)
-            refiner_items.append((bare, strength, up_t, down_t, alpha_v))
+            refiner_patch_items.append((bare, strength, up_t, down_t, alpha_v))
     for inj in getattr(model_patcher, "injections", {}).get("bypass_lora") or []:
         for cell in getattr(getattr(inj, "inject", None), "__closure__", None) or ():
             adapters_map = getattr(cell.cell_contents, "adapters", None)
             if not isinstance(adapters_map, dict):
                 continue
-            for target_k, (adapter, _strength) in adapters_map.items():
+            for target_k, (adapter, strength) in adapters_map.items():
                 bare = str(target_k)
                 bare = bare[len("diffusion_model.") :] if bare.startswith("diffusion_model.") else bare
                 bare = bare[: -len(".weight")] if bare.endswith(".weight") else bare
-                if _H3_HOOKED_LINEAR.match(bare) is None:
-                    unsupported.append(f"{target_k}: bypass adapter outside the blocks' linears")
-                elif _plain_lora_factors(adapter) is None:
+                hooked = _H3_HOOKED_LINEAR.match(bare) is not None
+                in_refiner = _H3_REFINER_LINEAR.match(bare) is not None
+                if not hooked and not in_refiner:
+                    unsupported.append(f"{target_k}: bypass adapter outside the blocks' and refiner's linears")
+                    continue
+                factors = _plain_lora_factors(adapter)
+                if factors is None:
                     unsupported.append(f"{target_k}: bypass {type(adapter).__name__} is not a plain low-rank pair")
-    if unsupported or not refiner_items:
+                    continue
+                if in_refiner:
+                    up_t, down_t, alpha_v = factors
+                    refiner_bypass_items.append((bare, float(strength), up_t, down_t, alpha_v))
+    if unsupported or (not refiner_patch_items and not refiner_bypass_items):
         return None, unsupported
 
-    grouped = _group_adapter_pairs_by_strength(
-        ("h3_refiner", getattr(model_patcher, "patches_uuid", None)),
-        refiner_items,
-    )
-    return (grouped or None), []
+    out: list[tuple[_LoraHookSource, float, bool]] = []
+    if refiner_patch_items:
+        for src, sm in _group_adapter_pairs_by_strength(
+            ("h3_refiner_patches", getattr(model_patcher, "patches_uuid", None)),
+            refiner_patch_items,
+        ):
+            out.append((src, sm, not merge_static_patches))
+    if refiner_bypass_items:
+        for src, sm in _group_adapter_pairs_by_strength(
+            ("h3_refiner_bypass", getattr(model_patcher, "patches_uuid", None)),
+            refiner_bypass_items,
+        ):
+            out.append((src, sm, True))
+    return (out or None), []
 
 
 def _extract_attn_meta(default_attn_meta: dict[str, Any], transformer_options: dict[str, Any]) -> dict[str, Any]:
@@ -3425,10 +3513,20 @@ def patch_dinkster_model(
     extra_vmm_headroom_bytes: int = 0,
     animatediff_path: str | Path | None = None,
     animatediff_config: dict[str, Any] | None = None,
+    lora_merge_mode: str | None = None,
 ) -> tuple[Any, Any]:
     """Clones a `dinkster-inference` or `ComfyUI` (`comfy`) `ModelPatcher` and routes execution
     through `dinkster-runtime` (`MiniMaxH3`, `LTXAV`, `UNetModel` + `AnimateDiff`, `Flux`, `WanModel`).
     """
+    default_lora_merge_mode = (
+        lora_merge_mode
+        if lora_merge_mode is not None
+        else os.environ.get("DINKSTER_LORA_MERGE_MODE", "bypass")
+    ).strip()
+    if default_lora_merge_mode not in ("bypass", "on_arrival", "merged_host"):
+        raise ValueError(
+            f"Unsupported lora_merge_mode={default_lora_merge_mode!r}; expected 'bypass', 'on_arrival', or 'merged_host'"
+        )
     mm, pe, sh = _resolve_host_modules(model_patcher)
     read_file_ahead(checkpoint_path)
 
@@ -3524,15 +3622,66 @@ def patch_dinkster_model(
     patched._dinkster_orig_preprocess = orig_preprocess
 
     supports_unified_hooks = not is_ltx2
+    supports_static_lora_merge = hasattr(engine, "set_static_lora_merge")
     supports_gpu_window_plan = is_unet or is_flux or is_wan
     hook_state: dict[str, Any] = {
-        "static_entries": [],   # list[(path, strength)]
-        "weight_hooks": [],     # list[(WeightHook, path)]
+        "merge_mode": default_lora_merge_mode,
+        "merge_entries": [],    # list[(_LoraHookSource, strength)] for static weight merge
+        "compiled_merge_sig": None,
+        "static_entries": [],   # list[(_LoraHookSource, strength)] for bypass AdapterHookRuntime
+        "weight_hooks": [],     # list[(WeightHook, _LoraHookSource)]
         "compiled_sig": None,
         "fused_lane_active": False,
     }
 
+    def _resolve_merge_mode(m_opts: dict[str, Any] | None = None) -> str:
+        raw = (
+            (m_opts or {}).get("dinkster_lora_merge_mode")
+            or default_lora_merge_mode
+            or "bypass"
+        )
+        mode = str(raw).strip()
+        if mode not in ("bypass", "on_arrival", "merged_host"):
+            raise ValueError(f"Unsupported dinkster_lora_merge_mode={mode!r}")
+        return mode if supports_static_lora_merge else "bypass"
+
+    def _extract_split_static_adapters(
+        mp: Any, merge_mode: str
+    ) -> tuple[list[tuple[_LoraHookSource, float]], list[tuple[_LoraHookSource, float]]]:
+        if merge_mode in ("on_arrival", "merged_host"):
+            merged = _extract_patcher_static_adapters(
+                mp, include_patches=True, include_bypass_injections=False
+            )
+            bypassed = _extract_patcher_static_adapters(
+                mp, include_patches=False, include_bypass_injections=True
+            )
+            return merged, bypassed
+        return [], _extract_patcher_static_adapters(
+            mp, include_patches=True, include_bypass_injections=True
+        )
+
     def _sync_compiled_hooks_if_needed() -> None:
+        if supports_static_lora_merge:
+            m_mode = hook_state["merge_mode"]
+            m_specs: list[dict[str, Any]] = []
+            m_sig_items: list[tuple[Any, float]] = []
+            m_keepalive: list[Any] = []
+            if m_mode in ("on_arrival", "merged_host"):
+                for src, sm in hook_state["merge_entries"]:
+                    sp = dict(src.spec)
+                    sp["strength_model"] = float(sm)
+                    sp["force_bypass"] = False
+                    m_specs.append(sp)
+                    m_sig_items.append((src.sig_key, float(sm)))
+                    m_keepalive.extend(src.keepalive)
+            m_sig = (m_mode if m_specs else "bypass", tuple(m_sig_items))
+            if m_sig != hook_state["compiled_merge_sig"]:
+                if m_specs:
+                    engine.set_static_lora_merge(m_mode, m_specs, keepalive=m_keepalive)
+                elif hook_state["compiled_merge_sig"] and hook_state["compiled_merge_sig"][0] != "bypass":
+                    engine.clear_static_lora_merge()
+                hook_state["compiled_merge_sig"] = m_sig
+
         if not supports_unified_hooks:
             return
         specs: list[dict[str, Any]] = []
@@ -3575,7 +3724,11 @@ def patch_dinkster_model(
             except ImportError:
                 import dinkster_inference.hooks as c_hooks
 
-            hook_state["static_entries"] = _extract_patcher_static_adapters(mp)
+            m_mode = _resolve_merge_mode(model_options if model_options is not None else mp.model_options)
+            hook_state["merge_mode"] = m_mode
+            m_entries, s_entries = _extract_split_static_adapters(mp, m_mode)
+            hook_state["merge_entries"] = m_entries
+            hook_state["static_entries"] = s_entries
             wh_list: list[tuple[Any, _LoraHookSource]] = []
             if hooks is not None:
                 for hook in hooks.get_type(c_hooks.EnumHookType.Weight):
@@ -3805,8 +3958,12 @@ def patch_dinkster_model(
         run_state["patcher"] = model
         run_state["stock_loaded"] = False
         run_state["stock_reason"] = None
+        m_mode = _resolve_merge_mode(m_opts)
         if is_h3:
-            refiner_archive, unsupported = _classify_h3_static_patches(model)
+            refiner_archive, unsupported = _classify_h3_static_patches(
+                model,
+                merge_static_patches=(m_mode in ("on_arrival", "merged_host")),
+            )
             if unsupported:
                 run_state["stock_reason"] = unsupported
                 logging.warning(
@@ -3835,8 +3992,14 @@ def patch_dinkster_model(
 
         # Ensure static `LoraLoader` / `LoraLoaderBypass` patches are compiled even if no per-cond `WeightHook` was present!
         if supports_unified_hooks and not hook_state["weight_hooks"]:
-            static_ad = _extract_patcher_static_adapters(model)
-            if static_ad != hook_state["static_entries"]:
+            m_entries, static_ad = _extract_split_static_adapters(model, m_mode)
+            if (
+                m_mode != hook_state["merge_mode"]
+                or m_entries != hook_state["merge_entries"]
+                or static_ad != hook_state["static_entries"]
+            ):
+                hook_state["merge_mode"] = m_mode
+                hook_state["merge_entries"] = m_entries
                 hook_state["static_entries"] = static_ad
                 _sync_compiled_hooks_if_needed()
                 if static_ad:

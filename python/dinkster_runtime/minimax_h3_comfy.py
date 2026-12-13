@@ -98,14 +98,33 @@ class _CondStageModel:
         return hidden.unsqueeze(0), None, {"minimax_token_tags": torch.tensor(tags, dtype=torch.long)}
 
 
+def _host_pkg(obj: Any = None) -> str:
+    if obj is not None and type(obj).__module__.startswith("dinkster_inference"):
+        return "dinkster_inference"
+    import sys
+
+    if "dinkster_inference" in sys.modules and "comfy" not in sys.modules:
+        return "dinkster_inference"
+    try:
+        import importlib
+
+        importlib.import_module("comfy.model_management")
+        return "comfy"
+    except ImportError:
+        return "dinkster_inference"
+
+
 def _image_patches(entry: dict[str, Any]) -> tuple[Any, int, int]:
     """The normalized patches of one image or frame pair of a prompt and its patch grid.
 
     Resizing, normalizing and cutting into patches is ComfyUI's own host code, so the
     vision tower is given exactly what ComfyUI's would be.
     """
-    import comfy.text_encoders.minimax as minimax
-    import comfy.text_encoders.qwen_vl as qwen_vl
+    import importlib
+
+    pkg = _host_pkg()
+    minimax = importlib.import_module(f"{pkg}.text_encoders.minimax")
+    qwen_vl = importlib.import_module(f"{pkg}.text_encoders.qwen_vl")
 
     if entry.get("type") != "image":
         raise ValueError(f"a MiniMax-H3 prompt entry of type {entry.get('type')!r} is not supported through dinkster-runtime")
@@ -132,8 +151,11 @@ def route_minimax_h3_text_encoder(
 
     `clip` is ComfyUI's own MiniMax-H3 `CLIP` for `checkpoint_path`; its tokenizer is used.
     """
-    import comfy.model_management as mm
-    import comfy.sd
+    import importlib
+
+    pkg = _host_pkg(clip)
+    mm = importlib.import_module(f"{pkg}.model_management")
+    sd_mod = importlib.import_module(f"{pkg}.sd")
 
     read_file_ahead(checkpoint_path)
     load_device = clip.patcher.load_device
@@ -145,7 +167,7 @@ def route_minimax_h3_text_encoder(
     # so that a model ComfyUI loads before the first prompt is encoded can ask for them.
     _comfy_engine_residency(mm, engine, load_device, offload_device)
 
-    class RoutedClip(comfy.sd.CLIP):
+    class RoutedClip(sd_mod.CLIP):
         def clone(self, disable_dynamic: bool = False) -> Any:
             n = RoutedClip(no_init=True)
             n.__dict__.update(self.__dict__)
@@ -214,7 +236,9 @@ def route_minimax_h3_audio_vae(
     """Returns a `comfy.sd.VAE` like `vae`, ComfyUI's own MiniMax-H3 audio VAE for
     `checkpoint_path`, whose `decode` is run by dinkster-runtime: `[B, 32, 2, T]` to
     `[B, 800 * T, 2]`."""
-    import comfy.model_management as mm
+    import importlib
+
+    mm = importlib.import_module(f"{_host_pkg(vae)}.model_management")
 
     if backend is None:
         backend = _device_backend(mm, vae.device)
@@ -232,9 +256,10 @@ def route_minimax_h3_video_vae(
     `[B, frames, 16 * H, 16 * W, 3]`, and whose `encode` of a single frame, as a keyframe is
     encoded, is too. A clip of several frames is encoded by ComfyUI's own encoder, and that
     is logged each time."""
+    import importlib
     import logging
 
-    import comfy.model_management as mm
+    mm = importlib.import_module(f"{_host_pkg(vae)}.model_management")
 
     read_file_ahead(checkpoint_path)
     if backend is None:

@@ -87,6 +87,9 @@ struct OpPaging {
     /// Position in the sequence of all announcements of the one each ring page is copied
     /// for; a position at or after `consumed` is still to be read.
     claim: Vec<u64>,
+    /// Monotonic generation stamped on each ring page whenever `op_fill` copies from host.
+    page_gen: Vec<u64>,
+    next_gen: u64,
     compute_ev: Vec<GpuEvent>,
     dma_ev: Vec<GpuEvent>,
     /// Announcements and copies made in this pass.
@@ -193,6 +196,7 @@ pub(crate) struct WeightArena {
     copied_ahead: std::cell::Cell<usize>,
     copied_late: std::cell::Cell<usize>,
     traced_copies: (usize, usize),
+    pub(crate) static_lora: Option<crate::static_lora::StaticLoraArenaController>,
 }
 
 /// What passes of one shape have measured.
@@ -402,6 +406,7 @@ impl WeightArena {
             copied_ahead: std::cell::Cell::new(0),
             copied_late: std::cell::Cell::new(0),
             traced_copies: (0, 0),
+            static_lora: None,
             trace: (std::env::var("DK_ARENA_TRACE").as_deref() == Ok("1"))
                 .then(std::time::Instant::now),
         })
@@ -829,15 +834,21 @@ impl WeightArena {
 
     /// Queues the load of bytes `from..to` of block `i`, which are mapped, from the host.
     fn load_from_host(&self, i: usize, from: usize, to: usize) -> Result<()> {
+        self.load_from_host_on_stream(i, from, to, self.backend.dma_stream())
+    }
+
+    fn load_from_host_on_stream(
+        &self,
+        i: usize,
+        from: usize,
+        to: usize,
+        stream: *mut c_void,
+    ) -> Result<()> {
         let to = to.min(self.dev[i].1);
         let mut at = from;
         for (src, pinned) in self.host_bytes(i, from, to)? {
-            self.range.copy_from_host(
-                self.dev[i].0 + at,
-                src,
-                self.backend.dma_stream(),
-                pinned,
-            )?;
+            self.range
+                .copy_from_host(self.dev[i].0 + at, src, stream, pinned)?;
             at += src.len();
         }
         Ok(())
@@ -1076,6 +1087,12 @@ impl WeightArena {
         }
         if plan.by_op {
             self.place_by_op(plan.ring_pages)?;
+            if let Some(ctrl) = self.static_lora.as_mut() {
+                if let Some((_, _, oa)) = ctrl.on_arrival_plan_mut() {
+                    oa.resident_merged.fill(false);
+                    oa.op_merged_gen.fill(0);
+                }
+            }
             // Said at each such change, traced or not: whoever runs a model whose step time
             // changed should be able to tell why.
             let op = self.by_op.as_ref().unwrap();
@@ -1117,6 +1134,7 @@ impl WeightArena {
             );
         }
         self.place_tails(plan)?;
+        self.sync_on_arrival_resident(false)?;
         self.settle();
         self.measure_link()
     }
@@ -1268,6 +1286,8 @@ impl WeightArena {
             reader: vec![NONE; ring_pages],
             filled: vec![NONE; ring_pages],
             claim: vec![0; ring_pages],
+            page_gen: vec![1; ring_pages],
+            next_gen: 2,
             compute_ev: Vec::new(),
             dma_ev: Vec::new(),
             anns: 0,
@@ -1298,6 +1318,12 @@ impl WeightArena {
         self.pass_open = false;
         self.prefetched = false;
         self.parked = true;
+        if let Some(ctrl) = self.static_lora.as_mut() {
+            if let Some((_, _, oa)) = ctrl.on_arrival_plan_mut() {
+                oa.resident_merged.fill(false);
+                oa.op_merged_gen.fill(0);
+            }
+        }
         self.epoch = self.epoch.wrapping_add(1);
     }
 
@@ -1584,7 +1610,9 @@ impl WeightArena {
                 op.filled[rp] = op.batches;
                 op.reader[rp] = NONE;
                 op.claim[rp] = claim;
+                op.page_gen[rp] = op.next_gen;
             }
+            op.next_gen = op.next_gen.wrapping_add(1);
             queued = true;
             p = q;
         }
@@ -1656,7 +1684,11 @@ impl WeightArena {
         let mut op = self.by_op.take().unwrap();
         let res = self.op_announce(&mut op, i, p0, p1, compute_stream);
         self.by_op = Some(op);
-        res
+        res?;
+        if len.is_none() && self.static_lora.as_ref().is_some_and(|c| c.has_on_arrival()) {
+            self.merge_on_arrival_op(i, start, end, compute_stream)?;
+        }
+        Ok(())
     }
 
     /// Whether some operation is larger than the ring it is streamed through, so that its
@@ -1783,6 +1815,9 @@ impl WeightArena {
     /// Ends the pass `begin_pass` started, however it went.
     pub(crate) fn end_pass(&mut self) {
         self.busy = false;
+        if let Some(ctrl) = self.static_lora.as_mut() {
+            ctrl.leave_idle();
+        }
     }
 
     /// Makes block `i` readable by work queued on `compute_stream` from now until `done(i)`,
@@ -1802,8 +1837,346 @@ impl WeightArena {
                 self.queue_streamed(k)?;
             }
             self.dma_done[i].wait_on(compute_stream)?;
+            if self.static_lora.as_ref().is_some_and(|c| c.has_on_arrival()) {
+                self.merge_on_arrival_streamed_block(i, compute_stream)?;
+            }
         }
         Ok(self.block_ptr(i))
+    }
+
+    pub(crate) fn register_static_lora_sites(
+        &mut self,
+        sites: Vec<crate::static_lora::StaticLoraLayerSite>,
+    ) {
+        self.static_lora = Some(crate::static_lora::StaticLoraArenaController::new(
+            &self.backend,
+            self.dev.len(),
+            sites,
+        ));
+    }
+
+    /// Ensures `StaticLoraArenaController`'s scratch workspace is sized before `begin_pass`
+    /// sets `busy = true`, so `acquire` / `bring_in` never allocate during a pass.
+    pub(crate) fn prepare_on_arrival_scratch(&mut self) -> Result<usize> {
+        let Some(ctrl) = self.static_lora.as_mut() else {
+            return Ok(0);
+        };
+        let Some((_, _, oa)) = ctrl.on_arrival_plan_mut() else {
+            return Ok(0);
+        };
+        Ok(oa.max_scratch_bytes)
+    }
+
+    /// Saves full unmerged block copies onto `self.host` (`0..dev[i].1`) before any in-place
+    /// `OnArrival` merge touches resident device pages, so `self.host` remains the authoritative
+    /// unmerged host copy and LoRA changes never read from disk.
+    pub(crate) fn ensure_full_host_backing(&mut self) -> Result<()> {
+        self.save_to_host(|_| 0)?;
+        self.backend.sync_dma()
+    }
+
+    /// Restores any currently resident device spans modified by a previous `OnArrivalPlan`
+    /// directly from `self.host` (zero disk reads).
+    pub(crate) fn restore_on_arrival_resident(
+        &mut self,
+        old_plan: &crate::static_lora::OnArrivalPlan,
+    ) -> Result<()> {
+        if self.parked || self.by_op.is_some() {
+            return Ok(());
+        }
+        let dma = self.backend.dma_stream();
+        let mut any = false;
+        for (i, blk_sites) in old_plan.sites_by_block.iter().enumerate() {
+            let pfx = self.prefix[i];
+            if pfx == 0 {
+                continue;
+            }
+            for s in blk_sites {
+                if old_plan.resident_merged[s.site_idx] && s.span_start < pfx {
+                    self.load_from_host_on_stream(i, s.span_start, s.span_end.min(pfx), dma)?;
+                    any = true;
+                }
+            }
+        }
+        if any {
+            self.backend.sync_dma()?;
+        }
+        Ok(())
+    }
+
+    /// Syncs resident layers on the device with the active `OnArrivalPlan` after initial
+    /// installation (`force_refresh = true`) or after a `WeightArena::apply` residency change.
+    pub(crate) fn sync_on_arrival_resident(&mut self, force_refresh: bool) -> Result<()> {
+        if self.parked || self.by_op.is_some() {
+            return Ok(());
+        }
+        let has_oa = self
+            .static_lora
+            .as_ref()
+            .is_some_and(|c| c.has_on_arrival());
+        if !has_oa {
+            return Ok(());
+        }
+        self.backend.sync_dma()?;
+        let stream = self.backend.compute_stream();
+        let n_blocks = self.dev.len();
+
+        // Collect copy-refresh ranges first so we don't borrow `self` while borrowing `static_lora`.
+        let mut refreshes: Vec<(usize, usize, usize)> = Vec::new();
+        {
+            let ctrl = self.static_lora.as_mut().unwrap();
+            let (_, _, oa) = ctrl.on_arrival_plan_mut().unwrap();
+            for i in 0..n_blocks {
+                let pfx = self.prefix[i];
+                for s in &oa.sites_by_block[i] {
+                    if s.span_end <= pfx {
+                        if force_refresh || !oa.resident_merged[s.site_idx] {
+                            refreshes.push((i, s.span_start, s.span_end));
+                        }
+                    } else {
+                        if oa.resident_merged[s.site_idx] && s.span_start < pfx {
+                            refreshes.push((i, s.span_start, pfx));
+                        }
+                        oa.resident_merged[s.site_idx] = false;
+                    }
+                }
+            }
+        }
+        for (i, from, to) in refreshes {
+            self.load_from_host_on_stream(i, from, to, stream)?;
+        }
+
+        let block_ptrs: Vec<*mut u8> = (0..n_blocks)
+            .map(|i| self.block_ptr(i) as *mut u8)
+            .collect();
+        let prefixes = self.prefix.clone();
+        let mut merged_any = false;
+        {
+            let ctrl = self.static_lora.as_mut().unwrap();
+            let (be, ws, oa) = ctrl.on_arrival_plan_mut().unwrap();
+            let p_bytes = oa.pinned.as_slice();
+            for i in 0..n_blocks {
+                let pfx = prefixes[i];
+                for s in &oa.sites_by_block[i] {
+                    if s.span_end <= pfx && (force_refresh || !oa.resident_merged[s.site_idx]) {
+                        unsafe {
+                            crate::static_lora::merge_site_in_place_on_gpu(
+                                be,
+                                ws,
+                                p_bytes,
+                                block_ptrs[i],
+                                &s.checkpoint_prefix,
+                                &s.spec,
+                                &s.factors,
+                                stream,
+                            )?;
+                        }
+                        oa.resident_merged[s.site_idx] = true;
+                        merged_any = true;
+                    }
+                }
+            }
+        }
+        if merged_any {
+            self.backend.sync_compute()?;
+        }
+        if let Some(ctrl) = self.static_lora.as_mut() {
+            ctrl.leave_idle();
+        }
+        Ok(())
+    }
+
+    fn merge_on_arrival_streamed_block(
+        &mut self,
+        i: usize,
+        compute_stream: *mut c_void,
+    ) -> Result<()> {
+        let pfx = self.prefix[i];
+        let mut straddle_refreshes: Vec<(usize, usize)> = Vec::new();
+        if let Some(ctrl) = self.static_lora.as_mut() {
+            if let Some((_, _, oa)) = ctrl.on_arrival_plan_mut() {
+                for s in &oa.sites_by_block[i] {
+                    if s.span_end > pfx && s.span_start < pfx {
+                        straddle_refreshes.push((s.span_start, pfx));
+                    }
+                }
+            }
+        }
+        for (from, to) in straddle_refreshes {
+            self.load_from_host_on_stream(i, from, to, compute_stream)?;
+        }
+        let b_ptr = self.block_ptr(i) as *mut u8;
+        if let Some(ctrl) = self.static_lora.as_mut() {
+            if let Some((be, ws, oa)) = ctrl.on_arrival_plan_mut() {
+                let p_bytes = oa.pinned.as_slice();
+                for s in &oa.sites_by_block[i] {
+                    if s.span_end > pfx {
+                        unsafe {
+                            crate::static_lora::merge_site_in_place_on_gpu(
+                                be,
+                                ws,
+                                p_bytes,
+                                b_ptr,
+                                &s.checkpoint_prefix,
+                                &s.spec,
+                                &s.factors,
+                                compute_stream,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_on_arrival_op(
+        &mut self,
+        i: usize,
+        op_start: usize,
+        op_end: usize,
+        compute_stream: *mut c_void,
+    ) -> Result<()> {
+        let Some(op) = self.by_op.as_ref() else {
+            return Ok(());
+        };
+        let small = op.small;
+        let p0 = op_start / small;
+        let p1 = op_end.div_ceil(small);
+        let mut cur_gen = 0u64;
+        let mut kept_refreshes: Vec<(usize, usize)> = Vec::new();
+        for p in p0..p1 {
+            if op.kept[i][p] {
+                let a = (p * small).max(op_start);
+                let b = ((p + 1) * small).min(op_end);
+                if a < b {
+                    kept_refreshes.push((a, b));
+                }
+            } else {
+                let rp = (op.first[i] + p) % op.ring_pages;
+                cur_gen = cur_gen.max(op.page_gen[rp]);
+            }
+        }
+        if cur_gen == 0 {
+            cur_gen = 1;
+        }
+
+        let need_merge = if let Some(ctrl) = self.static_lora.as_mut() {
+            if let Some((_, _, oa)) = ctrl.on_arrival_plan_mut() {
+                oa.sites_by_block[i].iter().any(|s| {
+                    s.span_start >= op_start
+                        && s.span_end <= op_end
+                        && oa.op_merged_gen[s.site_idx] != cur_gen
+                })
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !need_merge {
+            return Ok(());
+        }
+        for (from, to) in kept_refreshes {
+            self.load_from_host_on_stream(i, from, to, compute_stream)?;
+        }
+        let b_ptr = self.block_ptr(i) as *mut u8;
+        if let Some(ctrl) = self.static_lora.as_mut() {
+            if let Some((be, ws, oa)) = ctrl.on_arrival_plan_mut() {
+                let p_bytes = oa.pinned.as_slice();
+                for s in &oa.sites_by_block[i] {
+                    if s.span_start >= op_start
+                        && s.span_end <= op_end
+                        && oa.op_merged_gen[s.site_idx] != cur_gen
+                    {
+                        unsafe {
+                            crate::static_lora::merge_site_in_place_on_gpu(
+                                be,
+                                ws,
+                                p_bytes,
+                                b_ptr,
+                                &s.checkpoint_prefix,
+                                &s.spec,
+                                &s.factors,
+                                compute_stream,
+                            )?;
+                        }
+                        oa.op_merged_gen[s.site_idx] = cur_gen;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes `updates` (`(block_idx, offset_in_block, bytes)`) into both `self.host` and any
+    /// mapped resident device pages for `MergedHost` static LoRA merging.
+    pub(crate) fn apply_block_byte_updates(
+        &mut self,
+        updates: &[(usize, usize, Vec<u8>)],
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        self.backend.sync_all()?;
+        let dma = self.backend.dma_stream();
+        let mut any_dev = false;
+        for (i, off, data) in updates {
+            let (i, off) = (*i, *off);
+            let end = (off + data.len()).min(self.dev[i].1);
+            if off >= end {
+                continue;
+            }
+            let slice = &data[..end - off];
+            for p in &mut self.host[i] {
+                if p.start < end && off < p.start + p.len {
+                    let a = off.max(p.start) - p.start;
+                    let b = end.min(p.start + p.len) - p.start;
+                    let sa = off.max(p.start) - off;
+                    crate::par_copy_bytes(&mut p.buf.as_mut_slice()[a..b], &slice[sa..sa + (b - a)]);
+                }
+            }
+            if !self.parked {
+                if let Some(op) = self.by_op.as_mut() {
+                    let small = op.small;
+                    for pg in (off / small)..end.div_ceil(small) {
+                        if op.kept[i][pg] {
+                            let a = off.max(pg * small);
+                            let b = end.min((pg + 1) * small);
+                            if a < b {
+                                self.range.copy_from_host(
+                                    self.dev[i].0 + a,
+                                    &slice[a - off..b - off],
+                                    dma,
+                                    false,
+                                )?;
+                                any_dev = true;
+                            }
+                        }
+                    }
+                } else if off < self.prefix[i] {
+                    let dev_end = end.min(self.prefix[i]);
+                    self.range.copy_from_host(
+                        self.dev[i].0 + off,
+                        &slice[..dev_end - off],
+                        dma,
+                        false,
+                    )?;
+                    any_dev = true;
+                }
+            }
+        }
+        if let Some(op) = self.by_op.as_mut() {
+            op.content.fill(None);
+            op.tape_ok = false;
+            op.ahead = 0;
+            op.next_gen = op.next_gen.wrapping_add(1);
+        }
+        self.prefetched = false;
+        if any_dev {
+            self.backend.sync_dma()?;
+        }
+        Ok(())
     }
 
     /// Marks block `i`'s work as queued on `compute_stream` and, after a streamed block,

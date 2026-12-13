@@ -377,6 +377,8 @@ struct FfiAdapterHookDesc {
     scope_bitmask: Option<u64>,
     #[serde(default)]
     keyframes: Vec<FfiHookKeyframeDesc>,
+    #[serde(default = "default_true")]
+    force_bypass: bool,
 }
 
 fn parse_ffi_adapter_hooks(json_cstr: *const c_char) -> Result<Vec<AdapterHookSpec>> {
@@ -423,7 +425,9 @@ fn parse_ffi_adapter_hooks(json_cstr: *const c_char) -> Result<Vec<AdapterHookSp
         } else {
             AdapterHookSpec::new_bypass(PathBuf::from(d.path), d.strength_model)
         };
-        out.push(base_spec.with_keyframes(kfg).with_scope(scope));
+        let mut spec = base_spec.with_keyframes(kfg).with_scope(scope);
+        spec.force_bypass = d.force_bypass;
+        out.push(spec);
     }
     Ok(out)
 }
@@ -2500,6 +2504,52 @@ impl_common_hooks_and_park_ffi!(
     dk_h3_park_to_host,
     dk_h3_resume_on_gpu
 );
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_set_static_lora_merge(
+    h: *mut DkH3EngineHandle,
+    mode_cstr: *const c_char,
+    hooks_json: *const c_char,
+    out_matched_sites: *mut usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null engine handle");
+        }
+        let mode_str = cstr_to_str(mode_cstr)?;
+        let mode = dinkster_nn::static_lora::StaticLoraStorageMode::from_name(mode_str)?;
+        let specs = parse_ffi_adapter_hooks(hooks_json)?;
+        let matched = (*h).engine.set_static_lora_merge(mode, specs)?;
+        if !out_matched_sites.is_null() {
+            *out_matched_sites = matched;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_clear_static_lora_merge(h: *mut DkH3EngineHandle) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null engine handle");
+        }
+        (*h).engine.clear_static_lora_merge()
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
 
 impl_common_hooks_and_park_ffi!(
     DkUnetEngineHandle,
