@@ -1,0 +1,216 @@
+[32m[INFO][0m setup plugin alembic.autogenerate.schemas
+[32m[INFO][0m setup plugin alembic.autogenerate.tables
+[32m[INFO][0m setup plugin alembic.autogenerate.types
+[32m[INFO][0m setup plugin alembic.autogenerate.constraints
+[32m[INFO][0m setup plugin alembic.autogenerate.defaults
+[32m[INFO][0m setup plugin alembic.autogenerate.comments
+[32m[INFO][0m setup plugin alembic.ext.checkconstraint_byname
+[32m[INFO][0m Adding extra search path diffusion_models /home/kosin/Dinkster/Models/diffusion_models
+[32m[INFO][0m Adding extra search path text_encoders /home/kosin/Dinkster/Models/text_encoders
+[32m[INFO][0m Adding extra search path vae /home/kosin/Dinkster/Models/vae
+[32m[INFO][0m Adding extra search path loras /home/kosin/Dinkster/Models/loras
+[32m[INFO][0m Adding extra search path checkpoints /home/kosin/Dinkster/Models/checkpoints
+[32m[INFO][0m Adding extra search path latent_upscale_models /home/kosin/Dinkster/Models/latent_upscale_models
+[32m[INFO][0m Adding extra search path controlnet /home/kosin/Dinkster/Models/controlnet
+[32m[INFO][0m Adding extra search path custom_nodes /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/custom_nodes
+[32m[INFO][0m Adding extra search path loras /home/kosin/Dinkster/Models/loras/research-data3
+[32m[INFO][0m Setting output directory to: /tmp/comfy_server_out__ow89pld
+[32m[INFO][0m Found comfy_kitchen backend triton: {'available': True, 'disabled': True, 'unavailable_reason': None, 'capabilities': ['adaln', 'apply_rope', 'apply_rope1', 'apply_rope1_', 'apply_rope_', 'apply_rope_split_half', 'apply_rope_split_half1', 'apply_rope_split_half1_', 'apply_rope_split_half_', 'channel_scale', 'channel_scale_backward', 'dequantize_nvfp4', 'dequantize_per_tensor_fp8', 'int8_linear', 'loha_bypass', 'loha_bypass_backward', 'loha_merge', 'loha_merge_backward', 'lokr_bypass', 'lokr_bypass_backward', 'lokr_merge', 'lokr_merge_backward', 'lora_bypass', 'lora_bypass_backward', 'lora_merge', 'lora_merge_backward', 'na3d', 'oft_apply', 'oft_apply_backward', 'quantize_and_rotate_rowwise', 'quantize_int8_rowwise', 'quantize_mxfp8', 'quantize_nvfp4', 'quantize_per_tensor_fp8', 'rms_adaln', 'rms_rope', 'rms_rope1', 'rms_rope1_', 'rms_rope_', 'rms_rope_split_half', 'rms_rope_split_half1', 'rms_rope_split_half1_', 'rms_rope_split_half_', 'w4a8_int8_linear', 'weight_decompose', 'weight_decompose_backward']}
+[32m[INFO][0m Found comfy_kitchen backend eager: {'available': True, 'disabled': False, 'unavailable_reason': None, 'capabilities': ['adaln', 'apply_rope', 'apply_rope1', 'apply_rope1_', 'apply_rope_', 'apply_rope_split_half', 'apply_rope_split_half1', 'apply_rope_split_half1_', 'apply_rope_split_half_', 'channel_scale', 'channel_scale_backward', 'convrot_w4a4_linear', 'dequantize_convrot_w4a4_weight', 'dequantize_int8_convrot_weight', 'dequantize_int8_convrot_weight_dtype', 'dequantize_int8_embedding', 'dequantize_int8_simple', 'dequantize_int8_simple_dtype', 'dequantize_mxfp8', 'dequantize_nvfp4', 'dequantize_per_tensor_fp8', 'dequantize_w4a8_int8_weight', 'fp16_conv3d', 'fp16_conv3d_out', 'fp16_linear', 'gemv_awq_w4a16', 'group_norm_silu_pad3d', 'group_norm_silu_pad3d_out', 'group_norm_stats3d', 'int8_linear', 'int8_linear_modulated', 'int8_linear_rms_modulated', 'loha_bypass', 'loha_bypass_backward', 'loha_merge', 'loha_merge_backward', 'lokr_bypass', 'lokr_bypass_backward', 'lokr_merge', 'lokr_merge_backward', 'lora_bypass', 'lora_bypass_backward', 'lora_merge', 'lora_merge_backward', 'na3d', 'oft_apply', 'oft_apply_backward', 'prepare_int4_weight_for_int8_linear', 'quantize_and_rotate_rowwise', 'quantize_convrot_w4a4_weight', 'quantize_int8_convrot_weight', 'quantize_int8_rowwise', 'quantize_int8_tensorwise', 'quantize_mxfp8', 'quantize_nvfp4', 'quantize_per_tensor_fp8', 'quantize_svdquant_w4a4', 'quantize_w4a8_int8_weight', 'rms_adaln', 'rms_gated_residual', 'rms_rope', 'rms_rope1', 'rms_rope1_', 'rms_rope_', 'rms_rope_split_half', 'rms_rope_split_half1', 'rms_rope_split_half1_', 'rms_rope_split_half_', 'rotate_int8_convrot_weight', 'scaled_mm_mxfp8', 'scaled_mm_nvfp4', 'scaled_mm_svdquant_w4a4', 'sol_attn', 'stochastic_rounding_fp8', 'vsa2_attn', 'w4a8_int8_linear', 'w4a8_packed_linear', 'weight_decompose', 'weight_decompose_backward', 'window_attention']}
+[32m[INFO][0m Found comfy_kitchen backend hip: {'available': False, 'disabled': False, 'unavailable_reason': 'PyTorch ROCm/HIP runtime not available', 'capabilities': []}
+[32m[INFO][0m Found comfy_kitchen backend ascend: {'available': False, 'disabled': False, 'unavailable_reason': "torch-npu is not installed: No module named 'torch_npu'", 'capabilities': []}
+[32m[INFO][0m Found comfy_kitchen backend cuda: {'available': True, 'disabled': False, 'unavailable_reason': None, 'capabilities': ['adaln', 'apply_rope', 'apply_rope1', 'apply_rope1_', 'apply_rope_', 'apply_rope_split_half', 'apply_rope_split_half1', 'apply_rope_split_half1_', 'apply_rope_split_half_', 'closest_hit_on_mesh', 'closest_point_on_mesh', 'connected_components', 'convrot_w4a4_linear', 'delaunay3d', 'dequantize_convrot_w4a4_weight', 'dequantize_int8_convrot_weight', 'dequantize_int8_convrot_weight_dtype', 'dequantize_int8_simple', 'dequantize_int8_simple_dtype', 'dequantize_nvfp4', 'dequantize_per_tensor_fp8', 'dequantize_w4a8_int8_weight', 'edge_collapse_checks', 'fp16_conv3d', 'fp16_conv3d_out', 'fp16_linear', 'gemv_awq_w4a16', 'group_norm_silu_pad3d', 'group_norm_silu_pad3d_out', 'group_norm_stats3d', 'int8_linear', 'mesh_bvh', 'min_cut', 'na3d', 'prepare_int4_weight_for_int8_linear', 'quantize_and_rotate_rowwise', 'quantize_convrot_w4a4_weight', 'quantize_int8_convrot_weight', 'quantize_int8_rowwise', 'quantize_int8_tensorwise', 'quantize_mxfp8', 'quantize_nvfp4', 'quantize_per_tensor_fp8', 'quantize_svdquant_w4a4', 'quantize_w4a8_int8_weight', 'rms_adaln', 'rms_rope', 'rms_rope1', 'rms_rope1_', 'rms_rope_', 'rms_rope_split_half', 'rms_rope_split_half1', 'rms_rope_split_half1_', 'rms_rope_split_half_', 'rotate_int8_convrot_weight', 'scaled_mm_nvfp4', 'scaled_mm_svdquant_w4a4', 'sol_attn', 'stochastic_rounding_fp8', 'vsa2_attn', 'w4a8_int8_linear', 'w4a8_packed_linear', 'window_attention']}
+[32m[INFO][0m Found comfy_kitchen backend tilelang: {'available': False, 'disabled': False, 'unavailable_reason': 'TileLang is not installed', 'capabilities': []}
+[32m[INFO][0m Checkpoint files will always be loaded safely.
+[32m[INFO][0m Total VRAM 97250 MB, total RAM 515560 MB
+[32m[INFO][0m pytorch version: 2.15.0+cu132
+[32m[INFO][0m Set vram state to: NORMAL_VRAM
+[32m[INFO][0m Device: cuda:0 NVIDIA RTX PRO 6000 Blackwell Workstation Edition : cudaMallocAsync
+[32m[INFO][0m Using async weight offloading with 2 streams
+[32m[INFO][0m Enabled pinned memory 464004.0
+[32m[INFO][0m Using pytorch attention
+[32m[INFO][0m aimdo: /project/src/control.c:283:INFO:comfy-aimdo inited for GPU: NVIDIA RTX PRO 6000 Blackwell Workstation Edition (VRAM: 97249 MB)
+[32m[INFO][0m DynamicVRAM support detected and enabled
+[32m[INFO][0m Python version: 3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]
+[32m[INFO][0m ComfyUI version: 0.48.0
+[32m[INFO][0m comfy-aimdo version: 0.6.2
+[32m[INFO][0m comfy-kitchen version: 0.2.43
+[32m[INFO][0m comfyui-frontend-package version: 1.61.17
+[32m[INFO][0m comfyui-workflow-templates version: 0.11.131
+[32m[INFO][0m comfyui-embedded-docs version: 0.5.19
+[32m[INFO][0m comfy-aimdo version: 0.6.2
+[32m[INFO][0m comfy-kitchen version: 0.2.43
+[32m[INFO][0m [Prompt Server] web root: /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/lib/python3.12/site-packages/comfyui_frontend_package/static
+[32m[INFO][0m Asset seeder disabled
+[32m[INFO][0m No OpenGL_accelerate module loaded: No module named 'OpenGL_accelerate'
+[32m[INFO][0m 
+Import times for custom nodes:
+[32m[INFO][0m    0.0 seconds: /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/custom_nodes/websocket_image_save.py
+[32m[INFO][0m    0.0 seconds: /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/custom_nodes/dinkster_route
+[32m[INFO][0m 
+[32m[INFO][0m Using RAM pressure cache.
+[32m[INFO][0m ComfyUI is developed by Comfy Org. We also offer commercial products to deploy ComfyUI as scalable cloud endpoints. Visit platform.comfy.org/ascii for more information.
+[32m[INFO][0m Starting server
+
+[32m[INFO][0m To see the GUI go to: http://127.0.0.1:8399
+[32m[INFO][0m got prompt
+[32m[INFO][0m Model storage policy: fast_disk=True paths=['/home/kosin/Dinkster/Models/vae/minimax_h3_audio_vae_fp32.safetensors']
+[32m[INFO][0m VAE load device: cuda:0, offload device: cpu, dtype: torch.float32
+[32m[INFO][0m Model storage policy: fast_disk=True paths=['/home/kosin/Dinkster/Models/vae/minimax_h3_video_vae_fp16.safetensors']
+[32m[INFO][0m VAE load device: cuda:0, offload device: cpu, dtype: torch.float16
+[32m[INFO][0m Found quantization metadata version 1
+[32m[INFO][0m Using MixedPrecisionOps for text encoder
+[32m[INFO][0m Model storage policy: fast_disk=True paths=['/home/kosin/Dinkster/Models/text_encoders/ComfyUI2/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors']
+[32m[INFO][0m CLIP/text encoder model load device: cuda:0, offload device: cpu, current: cpu, dtype: torch.float16
+[32m[INFO][0m Requested to load MiniMaxH3TEModel_
+[32m[INFO][0m Model MiniMaxH3TEModel_ prepared for dynamic VRAM loading. 14956MB Staged. 0 patches attached. Force pre-loaded 410 weights: 4572 KB.
+/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/lib/python3.12/site-packages/triton/knobs.py:504: UserWarning: TRITON_DEFAULT_FP_FUSION is unset: defaulting to FP fusion ENABLED for backward compatibility in Triton 3.9. The default will change to DISABLED in Triton 3.10; set TRITON_DEFAULT_FP_FUSION=1 to keep fusion enabled or =0 to adopt the new default early and silence this warning.
+  warn_once(FP_FUSION_DEFAULT_WARNING)
+[32m[INFO][0m Found quantization metadata version 1
+[32m[INFO][0m Detected mixed precision quantization
+[32m[INFO][0m Using mixed precision operations
+[32m[INFO][0m Native ops: w6a8_int8, w3a8_int8, float8_e5m2, nvfp4, int8_tensorwise, float8_e4m3fn, asym_w4a8_int8, mxfp8, convrot_w4a4, w5a8_int8 
+[32m[INFO][0m model weight dtype torch.bfloat16, manual cast: torch.bfloat16
+[32m[INFO][0m model_type FLOW_AV
+[32m[INFO][0m Model storage policy: fast_disk=True paths=['/home/kosin/Dinkster/Models/diffusion_models/ComfyUI2/minimax_h3_fl2va_pruned_int8_convrot.safetensors']
+[32m[INFO][0m dinkster-runtime before sampling: device free 2397 MiB, backend holds 130 MiB, engine parked=False, ComfyUI models loaded=['_EngineResidencyModel']
+[32m[INFO][0m dinkster-runtime asked ComfyUI for 409 MiB while an engine ran and got 0 MiB
+weight arena: 1135 MiB of device memory is less than the largest block of 1544 MiB, so weights are read one operation at a time: 6 MiB resident, ring 1128 MiB
+weight arena: 1007 MiB of device memory is less than the largest block of 1544 MiB, so weights are read one operation at a time: 6 MiB resident, ring 1000 MiB
+[32m[INFO][0m dinkster-runtime asked ComfyUI for 2 MiB while an engine ran and got 0 MiB
+  0%|          | 0/20 [00:00<?, ?it/s]  0%|          | 0/20 [00:00<?, ?it/s,   Model Initializing ...  ][32m[INFO][0m dinkster-runtime asked ComfyUI for 1370 MiB while an engine ran and got 0 MiB
+weight arena: 814 MiB of device memory keeps no block resident beside a ring, so weights are read one operation at a time: 100 MiB resident, ring 714 MiB
+[32m[INFO][0m dinkster-runtime asked ComfyUI for 6 MiB while an engine ran and got 0 MiB
+weight arena: 808 MiB of device memory keeps no block resident beside a ring, so weights are read one operation at a time: 100 MiB resident, ring 708 MiB
+[32m[INFO][0m dinkster-runtime asked ComfyUI for 88 MiB while an engine ran and got 0 MiB
+weight arena: 720 MiB of device memory keeps no block resident beside a ring, so weights are read one operation at a time: 100 MiB resident, ring 620 MiB
+  0%|          | 0/20 [00:03<?, ?it/s,   Model Initializing ...  ]
+[32m[INFO][0m Comfy model compiler graph breaks: 0, rogues: 2
+[1m[31m[ERROR][0m !!! Exception during processing !!! dinkster-runtime (dk_h3_forward_velocity_device): device memory too tight for the largest block: 0 MiB available, 1824 MiB needed
+[1m[31m[ERROR][0m Traceback (most recent call last):
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/execution.py", line 571, in execute
+    output_data, output_ui, has_subgraph, has_pending_tasks = await get_output_data(prompt_id, unique_id, obj, input_data_all, execution_block_cb=execution_block_cb, pre_execute_cb=pre_execute_cb, v3_data=v3_data)
+                                                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/execution.py", line 354, in get_output_data
+    return_values = await _async_map_node_over_list(prompt_id, unique_id, obj, input_data_all, obj.FUNCTION, allow_interrupt=True, execution_block_cb=execution_block_cb, pre_execute_cb=pre_execute_cb, v3_data=v3_data)
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/execution.py", line 328, in _async_map_node_over_list
+    await process_inputs(input_dict, i)
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/execution.py", line 316, in process_inputs
+    result = f(**inputs)
+             ^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy_api/internal/__init__.py", line 149, in wrapped_func
+    return method(locked_class, **inputs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy_api/latest/_io.py", line 2226, in EXECUTE_NORMALIZED
+    to_return = cls.execute(*args, **kwargs)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy_extras/nodes_custom_sampler.py", line 1055, in execute
+    samples = guider.sample(noise.generate_noise(latent), latent_image, sampler, sigmas, denoise_mask=noise_mask, callback=callback, disable_pbar=disable_pbar, seed=noise.seed)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/samplers.py", line 1353, in sample
+    output = executor.execute(noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes=latent_shapes)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/patcher_extension.py", line 114, in execute
+    return self.original(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/samplers.py", line 1280, in outer_sample
+    output = self.inner_sample(noise, latent_image, device, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes=latent_shapes)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/samplers.py", line 1255, in inner_sample
+    samples = executor.execute(self, sigmas, extra_args, callback, noise, latent_image, denoise_mask, disable_pbar)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/patcher_extension.py", line 114, in execute
+    return self.original(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/samplers.py", line 1016, in sample
+    samples = self.sampler_function(model_k, noise, sigmas, extra_args=extra_args, callback=k_callback, disable=disable_pbar, **self.extra_options)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/lib/python3.12/site-packages/torch/utils/_contextlib.py", line 158, in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/k_diffusion/sampling.py", line 1528, in sample_res_multistep
+    return res_multistep(model, x, sigmas, extra_args=extra_args, callback=callback, disable=disable, s_noise=s_noise, noise_sampler=noise_sampler, eta=0., cfg_pp=False)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/lib/python3.12/site-packages/torch/utils/_contextlib.py", line 158, in no_grad
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/k_diffusion/sampling.py", line 1486, in res_multistep
+    denoised = model(x, sigmas[i] * s_in, **extra_args)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/samplers.py", line 651, in __call__
+    out = self.inner_model(x, sigma, model_options=model_options, seed=seed)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/samplers.py", line 1219, in __call__
+    return self.outer_predict_noise(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/samplers.py", line 1226, in outer_predict_noise
+    ).execute(x, timestep, model_options, seed)
+      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/patcher_extension.py", line 114, in execute
+    return self.original(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/samplers.py", line 1229, in predict_noise
+    return sampling_function(self.inner_model, x, timestep, self.conds.get("negative", None), self.conds.get("positive", None), self.cfg, model_options=model_options, seed=seed)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/samplers.py", line 631, in sampling_function
+    out = calc_cond_batch(model, conds, x, timestep, model_options)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/samplers.py", line 214, in calc_cond_batch
+    return _calc_cond_batch_outer(model, conds, x_in, timestep, model_options)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/samplers.py", line 222, in _calc_cond_batch_outer
+    return executor.execute(model, conds, x_in, timestep, model_options)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/patcher_extension.py", line 115, in execute
+    return self.wrappers[self.idx](self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/python/dinkster_runtime/patcher.py", line 4075, in _calc_cond_batch_keep_lanes_wrapper
+    return executor(model_base, conds, x_in, timestep, model_options)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/patcher_extension.py", line 107, in __call__
+    return new_executor.execute(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/patcher_extension.py", line 114, in execute
+    return self.original(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/samplers.py", line 335, in _calc_cond_batch
+    output = model.apply_model(input_x, timestep_, **c).chunk(batch_chunks)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/model_base.py", line 218, in apply_model
+    return comfy.patcher_extension.WrapperExecutor.new_class_executor(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/patcher_extension.py", line 114, in execute
+    return self.original(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/model_base.py", line 262, in _apply_model
+    model_output = self.diffusion_model(xc, t, context=context, control=control, transformer_options=transformer_options, **extra_conds)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1787, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1798, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/ldm/minimax/model.py", line 697, in forward
+    graph_out = comfy.patcher_extension.WrapperExecutor.new_class_executor(
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI/comfy/patcher_extension.py", line 115, in execute
+    return self.wrappers[self.idx](self, *args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/python/dinkster_runtime/patcher.py", line 3934, in _diffusion_model_wrapper
+    return _run_batch_lanes(batch, _h3_lane)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/python/dinkster_runtime/patcher.py", line 2990, in _run_batch_lanes
+    return run_lane(0)
+           ^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/python/dinkster_runtime/patcher.py", line 3921, in _h3_lane
+    return engine.forward_velocity(
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/python/dinkster_runtime/patcher.py", line 1537, in forward_velocity
+    _raise_last_err(self._lib, "dk_h3_forward_velocity_device")
+  File "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/python/dinkster_runtime/patcher.py", line 909, in _raise_last_err
+    raise RuntimeError(f"dinkster-runtime ({context}): {msg}")
+RuntimeError: dinkster-runtime (dk_h3_forward_velocity_device): device memory too tight for the largest block: 0 MiB available, 1824 MiB needed
+
+[32m[INFO][0m [32mPrompt executed in 23.14 seconds[0m

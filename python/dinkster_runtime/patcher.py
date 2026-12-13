@@ -1362,7 +1362,7 @@ class DinksterH3Engine(_DinksterUnifiedEngineMixin):
             _raise_last_err(self._lib, "dk_h3_prehoist_sigmas")
 
     def set_refiner_lora(self, archive_path: str | None) -> None:
-        """Sets the low-rank pairs merged into the text refiner's weights, at strength 1."""
+        """Sets the low-rank pairs the text refiner applies beside its weights, at strength 1."""
         if archive_path and self._lora_b:
             raise RuntimeError(
                 "MiniMax H3 engine: a LoRA on the text refiner was given both when the engine was "
@@ -2961,8 +2961,8 @@ def _plain_lora_factors(adapter: Any) -> tuple[Any, Any, Any] | None:
 def _classify_h3_static_patches(model_patcher: Any) -> tuple[str | None, list[str]]:
     """Accounts for every static patch on a MiniMax H3 `ModelPatcher`.
 
-    The engine applies a low-rank pair on a block's four linears as an adapter hook, and one on
-    the text refiner's linears by merging it into the refiner's weights. Returns the archive of
+    The engine applies a low-rank pair on a block's four linears, and on the text refiner's
+    linears, as an adapter hook beside the weights. Returns the archive of
     the refiner's pairs (`None` when there are none) and a description of each patch the engine
     cannot apply; the caller runs ComfyUI's own model when that list is not empty.
     """

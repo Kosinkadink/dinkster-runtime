@@ -552,6 +552,10 @@ __kernel void int8_dequant_epilogue(const __global int* c, const __global float*
     long n = idx % N;
     float val = (float)c[idx] * row_scales[m] * (ws_scalar ? ws[0] : ws[n]);
     if (bias) val += round_to(bias[n], code);
+    if (mode == 5) {
+        st(out, idx, code, ld(residual, idx, code) + val);
+        return;
+    }
     val = round_to(val, code);
     if (mode == 1) {
         val = fma(round_to(gate[(long)seg_ids[m] * N + n], code), val, ld(residual, idx, code));
@@ -978,7 +982,8 @@ inline int8 mad_i8_k32(short8 a, int8 b, int8 acc) {
 #endif
 
 // D = T(acc * xs[m] * ws[n] + bias[n]) with the bias in the output dtype (0 when absent); the
-// residual form is D = T(resid[m, n] + rscale[n] * T(...)). A: [M, K] row-major, B: [N, K]
+// residual form is D = T(resid[m, n] + rscale[n] * T(...)), or D = T(resid[m, n] + ...) rounded
+// once when rscale is null. A: [M, K] row-major, B: [N, K]
 // row-major, D: [M, N]. Each sub-group owns 32 rows x 16 columns; K % 8 == 0.
 __attribute__((reqd_work_group_size(64, 1, 1))) __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void int8_gemm_dequant(const __global char* A, const __global char* B, const __global float* xs,
@@ -1020,7 +1025,11 @@ __kernel void int8_gemm_dequant(const __global char* A, const __global char* B, 
             if (row >= M) break;
             long o = (long)row * N + n;
             float v = fma((float)c[r] * xs[row], wsn, bn);
-            if (rscale) v = fma(round_to(v, code), ld(rscale, n, code), ld(resid, o, code));
+            if (rscale) {
+                v = fma(round_to(v, code), ld(rscale, n, code), ld(resid, o, code));
+            } else if (resid) {
+                v = v + ld(resid, o, code);
+            }
             st(D, o, code, v);
         }
     }

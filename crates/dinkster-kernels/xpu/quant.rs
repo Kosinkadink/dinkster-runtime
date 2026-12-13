@@ -1431,8 +1431,9 @@ pub unsafe fn launch_cutlass_int8_dequant(
     )
 }
 
-/// `D = T(resid + rscale[N] * T(A . B^T * xs * ws + bias))`; `D` may alias `resid`. Declines
-/// K == 0 and a missing `rscale` or `resid`, so the caller's own residual path runs.
+/// `D = T(resid + rscale[N] * T(A . B^T * xs * ws + bias))`, or `D = T(resid + A . B^T * xs *
+/// ws + bias)` rounded once when `rscale` is null; `D` may alias `resid`. Declines K == 0 and a
+/// missing `resid`, so the caller's own residual path runs.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn launch_cutlass_int8_dequant_residual(
     a: *const c_void,
@@ -1452,7 +1453,7 @@ pub unsafe fn launch_cutlass_int8_dequant_residual(
     if m == 0 || n == 0 {
         return true;
     }
-    if k == 0 || rscale.is_null() || resid.is_null() {
+    if k == 0 || resid.is_null() {
         return false;
     }
     int8_gemm_dequant(
@@ -3734,6 +3735,7 @@ mod tests {
         let (m, n, k) = (9usize, 16usize, 48usize);
         let (a, b) = (ints(m * k, 91), ints(n * k, 92));
         let (da, db) = (gpu.upload(&a), gpu.upload(&b));
+        let (a_host, b_host) = (a.clone(), b.clone());
         let (dxs, dws) = (gpu.upload(&vec![0.5f32; m]), gpu.upload(&vec![0.25f32; n]));
         let ones = up_out(&gpu, &vec![1.0f32; n], 2);
         let d = up_out(&gpu, &vec![2.0f32; m * n], 2);
@@ -3815,7 +3817,7 @@ mod tests {
             assert!(!launch_cutlass_int8_dequant(
                 a, b, x, w, p0, dm, 4, 16, 32, 3, s
             ));
-            // The residual form declines K == 0 and a missing rscale or residual.
+            // The residual form declines K == 0 and a missing residual.
             let r = ones.ptr();
             assert!(!launch_cutlass_int8_dequant_residual(
                 a,
@@ -3833,21 +3835,6 @@ mod tests {
                 s
             ));
             assert!(!launch_cutlass_int8_dequant_residual(
-                a,
-                b,
-                x,
-                w,
-                p0,
-                p0,
-                d.ptr(),
-                dm,
-                4,
-                16,
-                32,
-                2,
-                s
-            ));
-            assert!(!launch_cutlass_int8_dequant_residual(
                 a, b, x, w, p0, r, p0, dm, 4, 16, 32, 2, s
             ));
             assert_eq!(
@@ -3855,6 +3842,35 @@ mod tests {
                 got2,
                 "declined calls write nothing"
             );
+            // Without rscale the residual joins the FP32 product before the one rounding.
+            assert!(launch_cutlass_int8_dequant_residual(
+                da.ptr(),
+                db.ptr(),
+                dxs.ptr(),
+                dws.ptr(),
+                p0,
+                p0,
+                d.ptr(),
+                d.ptr_mut(),
+                mm,
+                nn,
+                kk,
+                2,
+                s
+            ));
+            let got3 = down_out(&gpu, &d, m * n, 2);
+            for r in 0..m {
+                for c in 0..n {
+                    let acc: i32 = (0..k)
+                        .map(|i| a_host[r * k + i] as i32 * b_host[c * k + i] as i32)
+                        .sum();
+                    assert_eq!(
+                        got3[r * n + c],
+                        bf16r(acc as f32 * 0.125 + got2[r * n + c]),
+                        "residual added before rounding"
+                    );
+                }
+            }
         }
     }
 

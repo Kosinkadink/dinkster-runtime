@@ -1,10 +1,10 @@
 {
  "test": "the device memory system on the MiniMax-H3 diffusion model",
- "date_utc": "2026-12-13T09:44:28Z",
- "command": "benches/comfy_server/memory_system_test.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_h3.so --reference minimax_h3_fl2va_bf16.safetensors --fidelity-checkpoint minimax_h3_fl2va_int8_convrot.safetensors --out-dir benches/results/comfy_server --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --lora /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/scratch/loras/h3_random_rank16.safetensors --port 8399",
- "dinkster_runtime_commit": "aa06fce1210b3dd02b07031297f33c1ef481310a",
+ "date_utc": "2026-12-13T13:40:39Z",
+ "command": "benches/comfy_server/memory_system_test.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_r3.so --reference minimax_h3_fl2va_bf16.safetensors --fidelity-checkpoint minimax_h3_fl2va_int8_convrot.safetensors --out-dir benches/results/comfy_server --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --lora /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/scratch/loras/h3_random_rank16.safetensors --port 8399",
+ "dinkster_runtime_commit": "206997ca02e6e70d51ea671a1af7360de90fbca6",
  "comfyui_commit": "9088485f9e8b7df968a10e4a5d6b80266285e596",
- "ffi_lib_sha256": "6b88046b4563472ce0961d5faa32af2f50413b14c56b1d430ace3e4800f1fd34",
+ "ffi_lib_sha256": "dcdcc1f963739b334548311f3e360fd1a3c598891354564758e82504b5ed4a38",
  "source_counts": {
   "VmmAllocation::alloc": 0,
   "free or budgeted device memory": 0,
@@ -14,10 +14,10 @@
  "levels": {
   "8gib": {
    "device_memory_left_gib": 8.0,
-   "comfy_step_ms": 2558.4750910056755,
-   "runtime_step_ms": 2509.3208079924807,
+   "comfy_step_ms": 2567.988849012181,
+   "runtime_step_ms": 2523.732324829325,
    "earlier_runtime_step_ms": 2540.0,
-   "tolerance_ms": 25.584750910056755,
+   "tolerance_ms": 25.67988849012181,
    "verdict": "runtime faster",
    "runtime_pool_refused": [
     0
@@ -25,10 +25,10 @@
   },
   "whole_card": {
    "device_memory_left_gib": null,
-   "comfy_step_ms": 2607.6674250653014,
-   "runtime_step_ms": 2493.0770995561033,
+   "comfy_step_ms": 2616.083874483593,
+   "runtime_step_ms": 2509.1910880291834,
    "earlier_runtime_step_ms": 2514.0,
-   "tolerance_ms": 26.076674250653014,
+   "tolerance_ms": 26.160838744835928,
    "verdict": "runtime faster",
    "runtime_pool_refused": [
     0
@@ -36,10 +36,10 @@
   },
   "31gib": {
    "device_memory_left_gib": 31.0,
-   "comfy_step_ms": 2606.2012440524995,
-   "runtime_step_ms": 2491.7266635457054,
+   "comfy_step_ms": 2624.2556114448234,
+   "runtime_step_ms": 2512.944281916134,
    "earlier_runtime_step_ms": 2515.0,
-   "tolerance_ms": 26.062012440524995,
+   "tolerance_ms": 26.242556114448234,
    "verdict": "runtime faster",
    "runtime_pool_refused": [
     0
@@ -47,10 +47,10 @@
   },
   "15gib": {
    "device_memory_left_gib": 15.0,
-   "comfy_step_ms": 2614.2487468896434,
-   "runtime_step_ms": 2507.877583964728,
+   "comfy_step_ms": 2627.7529500657693,
+   "runtime_step_ms": 2519.40079650376,
    "earlier_runtime_step_ms": 2520.0,
-   "tolerance_ms": 26.142487468896434,
+   "tolerance_ms": 26.277529500657693,
    "verdict": "runtime faster",
    "runtime_pool_refused": [
     0
@@ -64,7 +64,7 @@
     "largest_operation_bytes": 154140672,
     "rule": "held beside the weights + (largest block + largest operation) / 2"
    },
-   "runtime_step_ms": 4221.082418574952,
+   "runtime_step_ms": 4230.776104959659,
    "comfy_step_ms": null,
    "comfy_finished": false,
    "runtime_pool_refused": [
@@ -86,9 +86,9 @@
    "3": false,
    "3.1": true
   },
-  "comfy_step_ms": 2597.5910279667005,
-  "runtime_step_ms": 2536.6211575455964,
-  "tolerance_ms": 25.975910279667005,
+  "comfy_step_ms": 2615.237894002348,
+  "runtime_step_ms": 2553.4114100737497,
+  "tolerance_ms": 26.152378940023482,
   "verdict": "runtime faster"
  },
  "fidelity": {

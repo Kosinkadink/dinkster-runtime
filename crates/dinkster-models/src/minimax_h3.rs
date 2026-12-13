@@ -1911,10 +1911,12 @@ impl AdalnBackend {
 }
 
 /// Runs `condition_proj` + 2-layer `TokenRefiner` once on GPU and immediately drops all refiner VRAM!
+/// `lora` is a LoRA file and its strength. It is applied beside the refiner's weights through
+/// adapter hooks, each adapter's product added before the linear rounds its output.
 fn run_hoisted_token_refiner(
     backend: &Arc<CudaBackend>,
     st: &SafetensorsFile,
-    lora: Option<(&LoraArchive, &GpuLoraMerger)>,
+    lora: Option<(&Path, f32)>,
     qwen_hidden: &[f32],
     text_len: usize,
 ) -> Result<Vec<u8>> {
@@ -1939,10 +1941,9 @@ fn run_hoisted_token_refiner(
     );
     fn pack_refiner(
         st: &SafetensorsFile,
-        lora: Option<(&LoraArchive, &GpuLoraMerger)>,
         sw: &mut impl BlobSink,
     ) -> Result<(LinearSpec, Vec<RefinerBlock>, usize)> {
-        let cond_proj = pack_linear(st, "condition_proj", DType::BF16, lora, sw)?;
+        let cond_proj = pack_linear(st, "condition_proj", DType::BF16, None, sw)?;
         let mut ref_blocks = Vec::with_capacity(REFINER_LAYERS);
         for i in 0..REFINER_LAYERS {
             let pfx = format!("token_refiner.blocks.{i}");
@@ -1950,36 +1951,62 @@ fn run_hoisted_token_refiner(
             let n2 = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm2.weight"))?);
             let qn = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.q_norm.weight"))?);
             let kn = sw.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.k_norm.weight"))?);
-            let qkv = pack_linear(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16, lora, sw)?;
-            let out_p = pack_linear(st, &format!("{pfx}.attn.out_proj"), DType::BF16, lora, sw)?;
-            let fc1 = pack_linear(st, &format!("{pfx}.mlp.fc1"), DType::BF16, lora, sw)?;
-            let fc2 = pack_linear(st, &format!("{pfx}.mlp.fc2"), DType::BF16, lora, sw)?;
+            let qkv = pack_linear(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16, None, sw)?;
+            let out_p = pack_linear(st, &format!("{pfx}.attn.out_proj"), DType::BF16, None, sw)?;
+            let fc1 = pack_linear(st, &format!("{pfx}.mlp.fc1"), DType::BF16, None, sw)?;
+            let fc2 = pack_linear(st, &format!("{pfx}.mlp.fc2"), DType::BF16, None, sw)?;
             ref_blocks.push((n1, n2, qn, kn, qkv, out_p, fc1, fc2));
         }
         let final_norm_off =
             sw.push_aligned(&st.read_bf16_bytes("token_refiner.final_norm.weight")?);
         Ok((cond_proj, ref_blocks, final_norm_off))
     }
-    // The refiner's weights are one block of a weight arena of their own. A LoRA merge runs
-    // on the device, so the thread that packs is bound to it.
+    // The refiner's weights are one block of a weight arena of their own.
     let (mut packed, mut weights) = BlockStreamer::build_streaming_with_caps(
         backend,
         &[ref_cap],
         0,
-        |_, sw| {
-            backend.bind_thread();
-            pack_refiner(st, lora, sw)
-        },
+        |_, sw| pack_refiner(st, sw),
         |_| {
-            backend.bind_thread();
             let mut b = BlobBuilder::with_capacity(ref_cap);
-            let sp = pack_refiner(st, lora, &mut b)?;
+            let sp = pack_refiner(st, &mut b)?;
             Ok((sp, b.finish_vec()))
         },
     )
     .context("Failed to load the MiniMax H3 token refiner")?;
     let (cond_proj, ref_blocks, final_norm_off) = packed.pop().unwrap();
     let stream = backend.compute_stream();
+
+    // Hook site 0 is `condition_proj`; block i's four linears are sites 1 + 4 i onwards.
+    let hook_rt = match lora {
+        Some((path, strength)) => {
+            let mut targets = vec![LayerTargetDesc::single(
+                "condition_proj".to_string(),
+                "condition_proj".to_string(),
+                cond_proj.in_features,
+                cond_proj.out_features,
+                false,
+            )];
+            for (i, (_, _, _, _, qkv, out_p, fc1, fc2)) in ref_blocks.iter().enumerate() {
+                for (name, spec) in [("attn.qkv_proj", qkv), ("attn.out_proj", out_p), ("mlp.fc1", fc1), ("mlp.fc2", fc2)] {
+                    let id = format!("token_refiner.blocks.{i}.{name}");
+                    targets.push(LayerTargetDesc::single(
+                        id.clone(),
+                        id,
+                        spec.in_features,
+                        spec.out_features,
+                        false,
+                    ));
+                }
+            }
+            AdapterHookRuntime::compile(
+                backend,
+                vec![AdapterHookSpec::new_bypass(path, strength)],
+                &targets,
+            )?
+        }
+        None => None,
+    };
 
     let align = |x: usize| (x + 255) & !255;
     let off_in_f32 = 0usize;
@@ -1991,7 +2018,15 @@ fn run_hoisted_token_refiner(
     let off_rsc = align(off_qi8 + text_len * FFN_HIDDEN);
     let off_ci32 = align(off_rsc + text_len * 4);
     let off_act = align(off_ci32 + (text_len * FFN_FC1_OUT * 4).max(32 << 20));
-    let total_ws = align(off_act + text_len * (FFN_HIDDEN + HIDDEN_SIZE) * 2 + 4096);
+    // With adapter hooks: a hooked linear's activated input, its output before it joins the
+    // residual stream, and the adapters' rank-space product.
+    let off_lora_x = align(off_act + text_len * (FFN_HIDDEN + HIDDEN_SIZE) * 2 + 4096);
+    let off_lora_y = align(off_lora_x + text_len * FFN_HIDDEN * 2);
+    let off_lora_mid = align(off_lora_y + text_len * HIDDEN_SIZE * 2);
+    let total_ws = match &hook_rt {
+        Some(rt) => align(off_lora_mid + rt.scratch_bytes_for_rows(text_len)),
+        None => off_lora_x,
+    };
 
     let ws = ManagedWorkspace::with_bytes(backend, total_ws)?;
     ws.upload_slice(off_in_f32, qwen_hidden, stream)?;
@@ -2005,50 +2040,123 @@ fn run_hoisted_token_refiner(
 
     weights.run_all(None, |_, blob_ptr, _| {
         unsafe {
+            let h = ws.ptr_offset(off_h);
+            // One of the refiner's linears; `into_h` adds its output into the residual stream.
+            // With an adapter active at `site` the input is activated first, the adapter
+            // writes its product, and the linear adds its own output to it before rounding.
+            let linear = |spec: &LinearSpec,
+                          x: *const c_void,
+                          act: InputAct,
+                          act_w: *const c_void,
+                          site: usize,
+                          out: *mut c_void,
+                          into_h: bool|
+             -> Result<()> {
+                let Some(rt) = hook_rt.as_ref().filter(|rt| rt.has_active_site_idx(site)) else {
+                    let (epilogue, residual) = if into_h {
+                        (EpilogueMode::AddResidual, h)
+                    } else {
+                        (EpilogueMode::None, std::ptr::null_mut())
+                    };
+                    return exec_linear(
+                        backend,
+                        spec,
+                        blob_ptr,
+                        x,
+                        text_len,
+                        DType::BF16,
+                        act,
+                        act_w,
+                        NORM_EPS,
+                        epilogue,
+                        residual,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        out,
+                        &scratch,
+                    );
+                };
+                let k = spec.in_features;
+                let xa = ws.ptr_offset(off_lora_x);
+                let x_in = match act {
+                    InputAct::None => x,
+                    InputAct::RmsNorm => {
+                        dk_rms_norm_bf16(x, act_w, xa, text_len as i64, k as i64, NORM_EPS, 0, stream);
+                        xa as *const c_void
+                    }
+                    InputAct::SwiGlu => {
+                        dk_swiglu_bf16(x, xa, text_len as i64, k as i64, stream);
+                        xa as *const c_void
+                    }
+                    InputAct::GeluTanh => bail!("the token refiner has no GELU input"),
+                };
+                let dst = if into_h { ws.ptr_offset(off_lora_y) } else { out };
+                let epilogue = rt.write_site_idx_bf16(
+                    site,
+                    x_in,
+                    dst,
+                    ws.ptr_offset(off_lora_mid),
+                    1,
+                    text_len,
+                    std::ptr::null(),
+                    false,
+                )?;
+                exec_linear(
+                    backend,
+                    spec,
+                    blob_ptr,
+                    x_in,
+                    text_len,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    0.0,
+                    epilogue,
+                    dst,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    dst,
+                    &scratch,
+                )?;
+                if into_h {
+                    dinkster_kernels::dk_add_inplace_bf16(
+                        h,
+                        dst,
+                        (text_len * spec.out_features) as i64,
+                        stream,
+                    );
+                }
+                Ok(())
+            };
+
             dk_cast_f32_to_bf16(
                 ws.ptr_offset(off_in_f32) as *const f32,
                 ws.ptr_offset(off_in_bf16),
                 (text_len * TEXT_DIM) as i64,
                 stream,
             );
-            exec_linear(
-                backend,
+            linear(
                 &cond_proj,
-                blob_ptr,
                 ws.ptr_offset(off_in_bf16),
-                text_len,
-                DType::BF16,
                 InputAct::None,
                 std::ptr::null(),
-                0.0,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                ws.ptr_offset(off_h),
-                &scratch,
+                0,
+                h,
+                false,
             )?;
 
             let base_u8 = blob_ptr as *const u8;
-            for (n1, n2, qn, kn, qkv, out_p, fc1, fc2) in &ref_blocks {
-                exec_linear(
-                    backend,
+            for (i, (n1, n2, qn, kn, qkv, out_p, fc1, fc2)) in ref_blocks.iter().enumerate() {
+                let site = 1 + 4 * i;
+                linear(
                     qkv,
-                    blob_ptr,
-                    ws.ptr_offset(off_h),
-                    text_len,
-                    DType::BF16,
+                    h,
                     InputAct::RmsNorm,
                     base_u8.add(*n1) as *const c_void,
-                    NORM_EPS,
-                    EpilogueMode::None,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
+                    site,
                     ws.ptr_offset(off_qkv),
-                    &scratch,
+                    false,
                 )?;
-
                 let q_ptr = ws.ptr_offset(off_qkv);
                 let k_ptr = (q_ptr as *mut u8).add(ATTN_INNER * 2) as *mut c_void;
                 let v_ptr = (q_ptr as *const u8).add(2 * ATTN_INNER * 2) as *const c_void;
@@ -2100,58 +2208,32 @@ fn run_hoisted_token_refiner(
                     )?;
                 }
 
-                exec_linear(
-                    backend,
+                linear(
                     out_p,
-                    blob_ptr,
                     ws.ptr_offset(off_attn),
-                    text_len,
-                    DType::BF16,
                     InputAct::None,
                     std::ptr::null(),
-                    0.0,
-                    EpilogueMode::AddResidual,
-                    ws.ptr_offset(off_h),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    ws.ptr_offset(off_h),
-                    &scratch,
+                    site + 1,
+                    h,
+                    true,
                 )?;
-
-                exec_linear(
-                    backend,
+                linear(
                     fc1,
-                    blob_ptr,
-                    ws.ptr_offset(off_h),
-                    text_len,
-                    DType::BF16,
+                    h,
                     InputAct::RmsNorm,
                     base_u8.add(*n2) as *const c_void,
-                    NORM_EPS,
-                    EpilogueMode::None,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
+                    site + 2,
                     ws.ptr_offset(off_qkv),
-                    &scratch,
+                    false,
                 )?;
-
-                exec_linear(
-                    backend,
+                linear(
                     fc2,
-                    blob_ptr,
                     ws.ptr_offset(off_qkv),
-                    text_len,
-                    DType::BF16,
                     InputAct::SwiGlu,
                     std::ptr::null(),
-                    0.0,
-                    EpilogueMode::AddResidual,
-                    ws.ptr_offset(off_h),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    ws.ptr_offset(off_h),
-                    &scratch,
+                    site + 3,
+                    h,
+                    true,
                 )?;
             }
 
@@ -3501,6 +3583,21 @@ impl MiniMaxH3Model {
             s_ptr,
         );
 
+        // An active adapter writes its product into the output first and the layer adds its
+        // own output to it before rounding.
+        let qkv_epilogue = match hook_rt {
+            Some(rt) => rt.write_site_idx_bf16(
+                site_base,
+                norm_ptr,
+                qkv_ptr,
+                hook_mid_ptr,
+                1,
+                s_len,
+                std::ptr::null(),
+                false,
+            )?,
+            None => EpilogueMode::None,
+        };
         exec_linear(
             be,
             &sp.qkv_proj,
@@ -3511,25 +3608,13 @@ impl MiniMaxH3Model {
             InputAct::None,
             std::ptr::null(),
             0.0,
-            EpilogueMode::None,
-            std::ptr::null_mut(),
+            qkv_epilogue,
+            qkv_ptr,
             std::ptr::null(),
             std::ptr::null(),
             qkv_ptr,
             &qkv_proj_scratch,
         )?;
-        if let Some(rt) = hook_rt {
-            rt.exec_site_idx_bf16(
-                site_base,
-                norm_ptr,
-                qkv_ptr,
-                hook_mid_ptr,
-                1,
-                s_len,
-                std::ptr::null(),
-                false,
-            )?;
-        }
 
         let q_ptr = qkv_ptr;
         let k_ptr = (q_ptr as *mut u8).add(ATTN_INNER * 2) as *mut c_void;
@@ -3581,7 +3666,17 @@ impl MiniMaxH3Model {
         let out_proj_hooked = hook_rt
             .map(|rt| rt.has_active_site_idx(site_base + 1))
             .unwrap_or(false);
-        if out_proj_hooked {
+        if let (true, Some(rt)) = (out_proj_hooked, hook_rt) {
+            let epilogue = rt.write_site_idx_bf16(
+                site_base + 1,
+                attn_ptr,
+                qkv_ptr,
+                hook_mid_ptr,
+                1,
+                s_len,
+                std::ptr::null(),
+                false,
+            )?;
             exec_linear(
                 be,
                 &sp.out_proj,
@@ -3592,25 +3687,13 @@ impl MiniMaxH3Model {
                 InputAct::None,
                 std::ptr::null(),
                 0.0,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
+                epilogue,
+                qkv_ptr,
                 std::ptr::null(),
                 std::ptr::null(),
                 qkv_ptr,
                 &out_proj_scratch,
             )?;
-            if let Some(rt) = hook_rt {
-                rt.exec_site_idx_bf16(
-                    site_base + 1,
-                    attn_ptr,
-                    qkv_ptr,
-                    hook_mid_ptr,
-                    1,
-                    s_len,
-                    std::ptr::null(),
-                    false,
-                )?;
-            }
             dk_gated_residual_segmented_bf16(
                 h_ptr,
                 qkv_ptr,
@@ -3664,6 +3747,19 @@ impl MiniMaxH3Model {
             let h_tile = (h_ptr as *mut u8).add(row0 * HIDDEN_SIZE * 2) as *mut c_void;
             let seg_tile = seg_ptr.add(row0);
 
+            let fc1_epilogue = match hook_rt {
+                Some(rt) => rt.write_site_idx_bf16(
+                    site_base + 2,
+                    norm_tile,
+                    qkv_ptr,
+                    hook_mid_ptr,
+                    1,
+                    tm,
+                    std::ptr::null(),
+                    false,
+                )?,
+                None => EpilogueMode::None,
+            };
             exec_linear(
                 be,
                 &sp.fc1,
@@ -3674,27 +3770,15 @@ impl MiniMaxH3Model {
                 InputAct::None,
                 std::ptr::null(),
                 0.0,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
+                fc1_epilogue,
+                qkv_ptr,
                 std::ptr::null(),
                 std::ptr::null(),
                 qkv_ptr,
                 &scratch,
             )?;
-            if let Some(rt) = hook_rt {
-                rt.exec_site_idx_bf16(
-                    site_base + 2,
-                    norm_tile,
-                    qkv_ptr,
-                    hook_mid_ptr,
-                    1,
-                    tm,
-                    std::ptr::null(),
-                    false,
-                )?;
-            }
 
-            if fc2_hooked {
+            if let (true, Some(rt)) = (fc2_hooked, hook_rt) {
                 dk_swiglu_bf16(
                     qkv_ptr,
                     scratch.act_buf,
@@ -3702,6 +3786,16 @@ impl MiniMaxH3Model {
                     FFN_HIDDEN as i64,
                     s_ptr,
                 );
+                let epilogue = rt.write_site_idx_bf16(
+                    site_base + 3,
+                    scratch.act_buf,
+                    mlp_out_ptr,
+                    hook_mid_ptr,
+                    1,
+                    tm,
+                    std::ptr::null(),
+                    false,
+                )?;
                 exec_linear(
                     be,
                     &sp.fc2,
@@ -3712,25 +3806,13 @@ impl MiniMaxH3Model {
                     InputAct::None,
                     std::ptr::null(),
                     0.0,
-                    EpilogueMode::None,
-                    std::ptr::null_mut(),
+                    epilogue,
+                    mlp_out_ptr,
                     std::ptr::null(),
                     std::ptr::null(),
                     mlp_out_ptr,
                     &scratch,
                 )?;
-                if let Some(rt) = hook_rt {
-                    rt.exec_site_idx_bf16(
-                        site_base + 3,
-                        scratch.act_buf,
-                        mlp_out_ptr,
-                        hook_mid_ptr,
-                        1,
-                        tm,
-                        std::ptr::null(),
-                        false,
-                    )?;
-                }
                 dk_gated_residual_segmented_bf16(
                     h_tile,
                     mlp_out_ptr,
@@ -5447,12 +5529,13 @@ pub fn sample_minimax_h3_with_options(
     } else {
         None
     };
-    let refined_text_bf16 = if let Some(ref la) = lora_archive {
-        let mg = GpuLoraMerger::new(backend, 1024 << 20)?;
-        run_hoisted_token_refiner(backend, &st, Some((la, &mg)), qwen_hidden, text_len)?
-    } else {
-        run_hoisted_token_refiner(backend, &st, None, qwen_hidden, text_len)?
-    };
+    let refined_text_bf16 = run_hoisted_token_refiner(
+        backend,
+        &st,
+        lora_ckpt.map(|lp| (lp, lora_strength)),
+        qwen_hidden,
+        text_len,
+    )?;
 
     // 2. Compute exact initial workspace bounds (sizing to a single tile when `spatial_window_layers` is active)
     let dummy_inv = [1.0f32; 16];
@@ -5648,13 +5731,8 @@ pub fn refine_minimax_h3_text_embeds(
     text_len: usize,
 ) -> Result<Vec<u8>> {
     let st = SafetensorsFile::open(ckpt_path)?;
-    if let Some(lp) = lora_ckpt {
-        let la = LoraArchive::open(lp, lora_strength)?;
-        let mg = GpuLoraMerger::new(backend, 1024 << 20)?;
-        run_hoisted_token_refiner(backend, &st, Some((&la, &mg)), qwen_hidden, text_len)
-    } else {
-        run_hoisted_token_refiner(backend, &st, None, qwen_hidden, text_len)
-    }
+    let lora = lora_ckpt.map(|lp| (lp, lora_strength));
+    run_hoisted_token_refiner(backend, &st, lora, qwen_hidden, text_len)
 }
 
 #[cfg(test)]

@@ -542,6 +542,7 @@ fn test_xpu_gemm_matches_f64_reference() {
                 be.gemm_bf16_f32_raw(
                     da.as_ptr(),
                     db.as_ptr(),
+                    std::ptr::null(),
                     dc32.as_mut_ptr().cast(),
                     m,
                     n,
@@ -744,6 +745,7 @@ fn test_xpu_gemm_large_tiles_match_f64_reference() {
                     be.gemm_bf16_f32_raw(
                         da.as_ptr().byte_add(a_off),
                         db.as_ptr(),
+                        std::ptr::null(),
                         dc32.as_mut_ptr().cast(),
                         m,
                         n,

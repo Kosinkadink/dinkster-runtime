@@ -1,0 +1,13 @@
+bench:
+  base_path: /home/kosin/Dinkster/Models
+  diffusion_models: diffusion_models
+  text_encoders: text_encoders
+  vae: vae
+  loras: loras
+  checkpoints: checkpoints
+  latent_upscale_models: latent_upscale_models
+  controlnet: controlnet
+route:
+  custom_nodes: /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/custom_nodes
+lora:
+  loras: /home/kosin/Dinkster/Models/loras/research-data3

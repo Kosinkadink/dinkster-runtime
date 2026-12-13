@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cmath>
 #include <algorithm>
+#include <type_traits>
 
 #ifdef COMFY_HAVE_CUTLASS
 
@@ -121,10 +122,13 @@ struct FusedInt8Gemm {
 
 // FusedInt8Gemm with the pre-norm block's addcmul in the epilogue:
 //   D = residual + rscale[n] * (acc * xs * ws + bias); rscale and residual in the output dtype.
+// With AddBeforeRound the bias sum stays FP32 and rscale is null (broadcast 1), so
+//   D = residual + (acc * xs * ws + bias) rounds once.
 template <typename ElementOutput, int TBM, int TBN, int TBK, int WM, int WN, int WK, int NumStages,
           typename ArchTag = cutlass::arch::Sm80,
           bool ScalarWeightScale = false, int AlignmentAB = 16,
-          typename ThreadblockSwizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>>
+          typename ThreadblockSwizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>,
+          bool AddBeforeRound = false>
 struct FusedInt8GemmResidual {
     using ElementA = int8_t; using ElementB = int8_t;
     using ElementC = ElementOutput;
@@ -151,7 +155,8 @@ struct FusedInt8GemmResidual {
     using Mul1 = cutlass::epilogue::threadblock::VisitorCompute<cutlass::multiplies, ElementCompute, ElementCompute, cutlass::FloatRoundStyle::round_to_nearest>;
     using EVT1 = cutlass::epilogue::threadblock::Sm80EVT<Mul1, EVT0, WScale>;
     // bias add rounds to ElementOutput like the plain kernel; only the addcmul stays fp32
-    using Add2 = cutlass::epilogue::threadblock::VisitorCompute<cutlass::plus, ElementOutput, ElementCompute, cutlass::FloatRoundStyle::round_to_nearest>;
+    using Add2Out = std::conditional_t<AddBeforeRound, ElementCompute, ElementOutput>;
+    using Add2 = cutlass::epilogue::threadblock::VisitorCompute<cutlass::plus, Add2Out, ElementCompute, cutlass::FloatRoundStyle::round_to_nearest>;
     using EVT2 = cutlass::epilogue::threadblock::Sm80EVT<Add2, EVT1, Bias>;
     using Mul3 = cutlass::epilogue::threadblock::VisitorCompute<cutlass::multiplies, ElementCompute, ElementCompute, cutlass::FloatRoundStyle::round_to_nearest>;
     using EVT3 = cutlass::epilogue::threadblock::Sm80EVT<Mul3, EVT2, RScale>;
@@ -179,7 +184,7 @@ struct FusedInt8GemmResidual {
             { { { {  { {}, {const_cast<float*>(xs), 0.f, {_1{}, _0{}, M}}, {} },
                      weight_scale_args, {} },
                   {const_cast<ElementOutput*>(bias), ElementOutput(0), {_0{}, _1{}, N}}, {} },
-                {const_cast<ElementOutput*>(rscale), ElementOutput(0), {_0{}, _1{}, N}}, {} },
+                {const_cast<ElementOutput*>(rscale), ElementOutput(AddBeforeRound ? 1 : 0), {_0{}, _1{}, N}}, {} },
               {const_cast<ElementOutput*>(resid), ElementOutput(0), {int64_t(N), _1{}, int64_t(M) * N}}, {} },
             {D, {int64_t(N), _1{}, int64_t(M) * N}} };
         return comfy_cutlass::launch_universal<Gemm>(
@@ -273,10 +278,11 @@ template <typename OutT, typename C>
 using PlainGemm = FusedInt8Gemm<OutT, C::TBM, C::TBN, C::TBK, C::WM, C::WN, C::WK, C::NumStages,
                                 cutlass::arch::Sm80, false, C::AlignmentAB,
                                 typename C::ThreadblockSwizzle>;
-template <typename OutT, typename C>
+template <typename OutT, typename C, bool AddBeforeRound = false>
 using ResidualGemm = FusedInt8GemmResidual<OutT, C::TBM, C::TBN, C::TBK, C::WM, C::WN, C::WK,
                                            C::NumStages, cutlass::arch::Sm80, false,
-                                           C::AlignmentAB, typename C::ThreadblockSwizzle>;
+                                           C::AlignmentAB, typename C::ThreadblockSwizzle,
+                                           AddBeforeRound>;
 
 // One run_strided table (stride == N is the plain case) serves every entry
 // point; bias may be nullptr (the RowBroadcast visitor broadcasts 0).
@@ -294,9 +300,10 @@ const FusedFn<OutT>* make_fused_runners(ConfigList<Cs...>) {
     return runners;
 }
 
-template <typename OutT, typename... Cs>
+template <typename OutT, bool AddBeforeRound, typename... Cs>
 const FusedResidualFn<OutT>* make_fused_residual_runners(ConfigList<Cs...>) {
-    static const FusedResidualFn<OutT> runners[sizeof...(Cs)] = {&ResidualGemm<OutT, Cs>::run...};
+    static const FusedResidualFn<OutT> runners[sizeof...(Cs)] = {
+        &ResidualGemm<OutT, Cs, AddBeforeRound>::run...};
     return runners;
 }
 
@@ -332,7 +339,9 @@ template <typename OutT>
 bool dispatch_fused_residual(const int8_t* A, const int8_t* B, const float* xs, const float* ws,
                              const OutT* bias, const OutT* rscale, const OutT* resid,
                              OutT* D, int M, int N, int K, cudaStream_t stream) {
-    const FusedResidualFn<OutT>* runners = make_fused_residual_runners<OutT>(FusedInt8Configs{});
+    const FusedResidualFn<OutT>* runners =
+        rscale ? make_fused_residual_runners<OutT, false>(FusedInt8Configs{})
+               : make_fused_residual_runners<OutT, true>(FusedInt8Configs{});
     return launch_fused_int8_heuristic(M, N, K, [&](int config) {
         return runners[config](A, B, xs, ws, bias, rscale, resid, D, M, N, K, stream);
     });
@@ -374,8 +383,9 @@ bool launch_cutlass_int8_dequant_residual(
     if (M == 0 || N == 0) return true;
     // Declining K == 0 keeps the caller's eager residual+bias fallback correct.
     if (K == 0) return false;
-    // bias may be nullptr: the RowBroadcast visitor broadcasts null_default(0).
-    if (rscale == nullptr || resid == nullptr) return false;
+    // bias may be nullptr: the RowBroadcast visitor broadcasts null_default(0). rscale
+    // nullptr selects D = resid + (acc * xs * ws + bias), rounded once.
+    if (resid == nullptr) return false;
     const int8_t* a = static_cast<const int8_t*>(A);
     const int8_t* b = static_cast<const int8_t*>(B);
     const float* x = static_cast<const float*>(xs);

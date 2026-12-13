@@ -36,6 +36,10 @@ pub enum EpilogueMode {
     ChannelScale = 2,
     AddResidual = 3,
     UniformGateBf16 = 4,
+    /// `out = residual + linear`, the linear output kept in FP32 so the sum is rounded to the
+    /// output dtype once. An adapter's product placed in `residual` survives this add even
+    /// when it is smaller than the output dtype's spacing.
+    AddBeforeRound = 5,
 }
 
 #[allow(clippy::too_many_arguments)]

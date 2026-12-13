@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Measures how much of a LoRA survives being added to a checkpoint's 16-bit weights.
 
-ComfyUI adds a LoRA to a weight and stores the sum in the weight's own type
+ComfyUI adds a LoRA to a weight in 16 bits and stores the sum in the weight's own type
 (`ModelPatcher.patch_weight_to_device`, `LowVramPatch`). An update smaller than half the
-spacing of the 16-bit values around a weight rounds away. For each layer named, this adds
+spacing of the 16-bit values around a weight rounds away. An int8 weight is dequantized to
+16 bits, the LoRA added, and the sum requantized to int8 with a recalculated scale and
+stochastic rounding (`resolve_cast_module_with_vbar` in `comfy/ops.py`), so the patched model
+stays int8 size; this script measures the 16-bit rounding only. For each layer named, this adds
 the LoRA's update `strength * alpha / rank * up @ down` to the checkpoint's weight in 32
 bits, rounds the sum to the checkpoint's type, and compares what the weight actually moved
 by with the update: the share of entries that moved, the ratio of the norms, and the cosine
