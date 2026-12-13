@@ -860,7 +860,6 @@ fn main() {
             let cuda_inc_ref = &cuda_inc;
             let cutlass_inc_ref = cutlass_inc.as_deref();
             let arch_ref = arch.as_str();
-            let target_arch_ref = target_arch.as_str();
             let msvc_bin_ref = msvc_bin.as_deref();
             let win_shim_ref = win_cuda_shim.as_deref();
             let nvcc_path_ref = nvcc_path_env.as_deref();
@@ -1117,12 +1116,10 @@ fn main() {
                             "-Xcompiler=/MD",
                             "-Xcompiler=/Zc:preprocessor",
                             "-Xcompiler=/Zc:__cplusplus",
+                            "-Xcompiler=/permissive",
                             "--diag-suppress=177",
                             "--diag-suppress=2908",
                         ]);
-                        if target_arch_ref == "aarch64" {
-                            cmd.arg("-Xcompiler=/permissive");
-                        }
                     } else {
                         cmd.args(["--diag-suppress=2908", "-Xcompiler", "-fPIC"]);
                     }

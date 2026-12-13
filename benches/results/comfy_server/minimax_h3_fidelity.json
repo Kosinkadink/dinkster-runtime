@@ -1,7 +1,7 @@
 {
   "workflow": "MiniMax-H3 text to video with audio, the stock template (blueprints/Image to Video (MiniMax H3).json) with no keyframes, 2 s at 1344x768, 20 steps",
-  "date_utc": "2026-12-13T13:38:40Z",
-  "command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/fidelity.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/workflows/minimax_h3.json --reference minimax_h3_fl2va_bf16.safetensors --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_r3.so --port 8499 --set sigmas.steps=1 --set 'unet.unet_name=\"minimax_h3_fl2va_int8_convrot.safetensors\"' --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_fidelity.json --runtime-left-gib 8 --runtime-left-gib 2.81",
+  "date_utc": "2026-12-13T18:09:12Z",
+  "command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/fidelity.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/workflows/minimax_h3.json --reference minimax_h3_fl2va_bf16.safetensors --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_final.so --port 8499 --set sigmas.steps=1 --set 'unet.unet_name=\"minimax_h3_fl2va_int8_convrot.safetensors\"' --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_fidelity.json --runtime-left-gib 8 --runtime-left-gib 2.81",
   "reference_checkpoint": "minimax_h3_fl2va_bf16.safetensors",
   "reference_server_args": "",
   "checkpoint": "minimax_h3_fl2va_int8_convrot.safetensors",
@@ -37,7 +37,7 @@
       "refused": 0,
       "reclaimed_bytes": 7470055424,
       "kernel_fallback_bytes": 0,
-      "free_bytes": 198246400,
+      "free_bytes": 196149248,
       "context_allocated_bytes": 7388266496
     },
     "runtime_2.81gib_left": {
@@ -53,7 +53,7 @@
       "refused": 0,
       "reclaimed_bytes": 1900019712,
       "kernel_fallback_bytes": 0,
-      "free_bytes": 110166016,
+      "free_bytes": 108068864,
       "context_allocated_bytes": 1904214016
     }
   },

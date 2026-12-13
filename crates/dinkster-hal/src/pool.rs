@@ -96,6 +96,9 @@ struct State {
     /// Context of the request in progress and the bytes it still wants; pages that context
     /// unmaps meanwhile are kept as spares up to this much.
     wanted: Option<(usize, usize)>,
+    /// Active `PoolRequest` nesting depth per context `(ctx, depth)`, so nested requests
+    /// inside a reclaimer do not release an outer request's spare handles prematurely.
+    request_depth: Vec<(usize, usize)>,
     peak: usize,
 }
 
@@ -293,7 +296,13 @@ impl PhysicalVmmPool {
     /// application is asked first: what it keeps loaded is not in use, and giving it up
     /// costs the running model nothing. With the device idle it is the host that asks, so
     /// only the registered holders are asked, newest first.
-    pub(crate) fn reclaim(&self, bytes: usize, idle: bool, only_ctx: Option<usize>) -> usize {
+    pub(crate) fn reclaim(
+        &self,
+        bytes: usize,
+        idle: bool,
+        only_be: Option<&CudaBackend>,
+    ) -> usize {
+        let only_ctx = only_be.map(ctx_key);
         let holders: Vec<Arc<dyn VramReclaimer>> = {
             let list = self.holders.lock().unwrap();
             list.iter()
@@ -303,10 +312,17 @@ impl PhysicalVmmPool {
                 .collect()
         };
         let mut freed = 0usize;
-        if !idle && only_ctx.is_none() {
+        if !idle {
             let host = self.host_reclaimer.lock().unwrap().clone();
             if let Some(host) = host {
-                freed += host(bytes);
+                match only_be {
+                    None => freed += host(bytes),
+                    Some(be) => {
+                        let before = be.allocated_vram_bytes();
+                        let _ = host(bytes);
+                        freed += before.saturating_sub(be.allocated_vram_bytes());
+                    }
+                }
             }
         }
         for holder in &holders {
@@ -331,8 +347,8 @@ impl PhysicalVmmPool {
         let budget_left = be
             .vram_budget_bytes()
             .saturating_sub(be.allocated_vram_bytes());
-        let only_ctx = (budget_left < be.free_hardware_vram_bytes()).then(|| ctx_key(be));
-        self.reclaim(bytes, idle, only_ctx)
+        let only_be = (budget_left < be.free_hardware_vram_bytes()).then_some(be);
+        self.reclaim(bytes, idle, only_be)
     }
 
     /// Asks for `bytes` for a model of `be` that is about to run and holds no addresses yet.
@@ -363,13 +379,47 @@ impl PhysicalVmmPool {
     /// does not raise its budget, and the holders of other models would lose weights for
     /// nothing.
     pub(crate) fn request<'a>(&'a self, be: &'a CudaBackend, bytes: usize) -> PoolRequest<'a> {
-        let free = self.free_bytes(be);
+        let page = self.page_bytes(be);
+        self.request_with_page(be, bytes, page)
+    }
+
+    /// Starts a request by `be` for `bytes` made of spans of `span_bytes`. Spans unmapped
+    /// while making room are kept as spares only as far as `span_bytes` equals the pool's page
+    /// size, so smaller-granularity requests release freed pages directly to the driver.
+    pub(crate) fn request_with_page<'a>(
+        &'a self,
+        be: &'a CudaBackend,
+        bytes: usize,
+        span_bytes: usize,
+    ) -> PoolRequest<'a> {
+        let ctx = ctx_key(be);
+        let matching_spares = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(entry) = st.request_depth.iter_mut().find(|e| e.0 == ctx) {
+                entry.1 += 1;
+            } else {
+                st.request_depth.push((ctx, 1));
+            }
+            st.spare
+                .iter()
+                .filter(|s| s.ctx == ctx && s.bytes == span_bytes)
+                .map(|s| s.bytes)
+                .sum::<usize>()
+        };
+        let free = self.free_bytes(be) + matching_spares;
         if bytes > free {
             let budget_left = be
                 .vram_budget_bytes()
-                .saturating_sub(be.allocated_vram_bytes());
-            let only_ctx = (budget_left < be.free_hardware_vram_bytes()).then(|| ctx_key(be));
-            self.make_room(be, bytes - free, bytes, only_ctx);
+                .saturating_sub(be.allocated_vram_bytes())
+                + matching_spares;
+            let only_be = (budget_left < be.free_hardware_vram_bytes() + matching_spares).then_some(be);
+            let page = self.page_bytes(be);
+            let keep = if span_bytes == page {
+                ((bytes - matching_spares) / page) * page
+            } else {
+                0
+            };
+            self.make_room(be, bytes - free, keep, only_be);
         }
         PoolRequest { pool: self, be }
     }
@@ -381,12 +431,15 @@ impl PhysicalVmmPool {
         be: &CudaBackend,
         short: usize,
         keep: usize,
-        only_ctx: Option<usize>,
+        only_be: Option<&CudaBackend>,
     ) -> usize {
-        self.state.lock().unwrap().wanted = Some((ctx_key(be), keep));
-        let freed = self.reclaim(short, false, only_ctx);
-        // Pages unmapped from here on are not part of the request.
-        self.state.lock().unwrap().wanted = None;
+        let prev_wanted = {
+            let mut st = self.state.lock().unwrap();
+            std::mem::replace(&mut st.wanted, Some((ctx_key(be), keep)))
+        };
+        let freed = self.reclaim(short, false, only_be);
+        // Restore any enclosing request's `wanted` target.
+        self.state.lock().unwrap().wanted = prev_wanted;
         freed
     }
 
@@ -400,6 +453,23 @@ impl PhysicalVmmPool {
         Some(st.spare.swap_remove(at).handle)
     }
 
+    fn release_one_other_spare(&self, be: &CudaBackend, wanted_bytes: usize) -> bool {
+        let other = {
+            let mut st = self.state.lock().unwrap();
+            let ctx = ctx_key(be);
+            st.spare
+                .iter()
+                .position(|s| s.ctx == ctx && s.bytes != wanted_bytes)
+                .map(|at| st.spare.swap_remove(at))
+        };
+        if let Some(s) = other {
+            self.release_handle(be, s.bytes, s.handle);
+            true
+        } else {
+            false
+        }
+    }
+
     fn release_handle(&self, be: &CudaBackend, bytes: usize, handle: u64) {
         unsafe {
             (be.hal.vmm_page_unmap)(be.raw.as_ptr(), std::ptr::null_mut(), bytes, handle, 1);
@@ -407,6 +477,26 @@ impl PhysicalVmmPool {
         self.count_calls(1);
     }
 
+    fn finish_request(&self, be: &CudaBackend) {
+        let ctx = ctx_key(be);
+        let outermost = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(pos) = st.request_depth.iter().position(|e| e.0 == ctx) {
+                if st.request_depth[pos].1 > 1 {
+                    st.request_depth[pos].1 -= 1;
+                    false
+                } else {
+                    st.request_depth.swap_remove(pos);
+                    true
+                }
+            } else {
+                true
+            }
+        };
+        if outermost {
+            self.release_spares(be);
+        }
+    }
     /// Returns every spare handle `be` created to the driver.
     pub(crate) fn release_spares(&self, be: &CudaBackend) {
         let ctx = ctx_key(be);
@@ -493,10 +583,17 @@ impl PhysicalVmmPool {
                 return Ok(handle);
             }
             self.count_calls(1);
+            // If this request holds a spare of another size (such as a 32 MiB page while
+            // mapping a short first span), return it to the driver before asking holders again.
+            if self.release_one_other_spare(be, bytes) {
+                continue;
+            }
             // A budget refusal is answered only by this backend's own holders.
-            let only_ctx = (rc == -100).then(|| ctx_key(be));
+            let only_be = (rc == -100).then_some(be);
+            let page = self.page_bytes(be);
+            let keep = if bytes == page { bytes } else { 0 };
             let freed = if *asked < 4 {
-                self.make_room(be, bytes + 2 * be.vmm_granularity(), bytes, only_ctx)
+                self.make_room(be, bytes + 2 * be.vmm_granularity(), keep, only_be)
             } else {
                 0
             };
@@ -742,7 +839,7 @@ pub(crate) struct PoolRequest<'a> {
 
 impl Drop for PoolRequest<'_> {
     fn drop(&mut self) {
-        self.pool.release_spares(self.be);
+        self.pool.finish_request(self.be);
     }
 }
 
@@ -897,5 +994,119 @@ mod tests {
         assert_eq!(be.allocated_vram_bytes(), before + ws.mapped_bytes());
         drop(ws);
         assert_eq!(be.allocated_vram_bytes(), before);
+    }
+
+    /// Concurrent pinned and mapped host buffers are tracked so WDDM NonLocal aperture usage is
+    /// never mistaken for VRAM spillover, and pushing up to and past the hardware WDDM ceiling
+    /// reclaims weight pages first and refuses before spilling a byte into Shared GPU Memory.
+    #[test]
+    fn wddm_ceiling_reclaims_weights_and_refuses_spill_with_concurrent_pinned_host() {
+        let _device = crate::device_test_guard();
+        let Some(probe) = cuda_backend(1 << 30) else {
+            return;
+        };
+        let probe_tel = probe.memory_telemetry();
+        let is_discrete_wddm =
+            probe_tel.wddm_mode != WddmDriverMode::None && !probe_tel.is_integrated;
+        drop(probe);
+
+        // On Windows/WSL2 WDDM, open with an unbounded software budget so the ceiling comes
+        // purely from real D3DKMT Local.Budget and physical hardware free VRAM.
+        let target_budget = if is_discrete_wddm {
+            usize::MAX
+        } else {
+            2 << 30
+        };
+        let be = CudaBackend::new(target_budget).unwrap();
+        let before = be.allocated_vram_bytes();
+        let pin0 = be.memory_telemetry().pinned_host_bytes;
+
+        let pin_buf = PinnedHostBuffer::alloc(128 << 20).unwrap();
+        let map_buf = MappedPortableBuffer::alloc(16 << 20).unwrap();
+        let tel_pin = be.memory_telemetry();
+        if pin_buf.is_registered() {
+            assert!(
+                tel_pin.pinned_host_bytes >= pin0 + (128 << 20) + (16 << 20),
+                "pinned_host_bytes ({}) did not track registered + mapped host buffers above baseline ({pin0})",
+                tel_pin.pinned_host_bytes
+            );
+        }
+        assert_eq!(
+            tel_pin.nonlocal_spill_bytes, 0,
+            "concurrent pinned/mapped host buffers caused false WDDM NonLocal spill"
+        );
+
+        let page = be.pool().page_bytes(&be);
+        let weight_pages = 16usize; // 512 MiB of reclaimable weights
+        let mut range = VmmSpanRange::reserve(&be, weight_pages * page).unwrap();
+        for i in 0..weight_pages {
+            range.map(i * page, page).unwrap();
+        }
+        let weights = Arc::new(WeightPages {
+            range: Mutex::new(range),
+            page,
+        });
+        let holder: Arc<dyn VramReclaimer> = weights.clone();
+        be.register_reclaimer(Arc::downgrade(&holder));
+
+        // Fill remaining free VRAM with 128 MiB workspace chunks until less than 128 MiB is free.
+        let chunk = 4 * page;
+        let max_chunks = (be.vram_budget_bytes() / chunk) + 16;
+        let mut fillers = Vec::new();
+        while be.pool().free_bytes(&be) >= chunk && fillers.len() < max_chunks {
+            match VmmAllocation::alloc_for(&be, chunk, PoolUse::Workspace) {
+                Ok(a) => fillers.push(a),
+                Err(_) => break,
+            }
+        }
+        assert_eq!(be.memory_telemetry().nonlocal_spill_bytes, 0);
+
+        // Request 384 MiB of workspace past the remaining free space: WeightPages must give way
+        // with zero refused requests and zero WDDM NonLocal spill.
+        let refused_before = be.pool().stats().refused;
+        let ws_over = VmmAllocation::alloc_for(&be, 12 * page, PoolUse::Workspace).unwrap();
+        assert_eq!(be.pool().stats().refused, refused_before);
+        assert!(weights.range.lock().unwrap().mapped_bytes() < weight_pages * page);
+        assert_eq!(be.memory_telemetry().nonlocal_spill_bytes, 0);
+
+        // Push past all remaining reclaimable weights until the ceiling refuses cleanly.
+        let mut hit_refusal = false;
+        for _ in 0..max_chunks {
+            match VmmAllocation::alloc_for(&be, chunk, PoolUse::Workspace) {
+                Ok(a) => fillers.push(a),
+                Err(_) => {
+                    hit_refusal = true;
+                    break;
+                }
+            }
+        }
+        assert!(hit_refusal, "expected ceiling refusal once physical VRAM / budget was exhausted");
+        assert_eq!(weights.range.lock().unwrap().mapped_bytes(), 0);
+        let tel_ceil = be.memory_telemetry();
+        assert_eq!(
+            tel_ceil.nonlocal_spill_bytes, 0,
+            "WDDM spilled {} bytes into Shared GPU Memory at physical VRAM ceiling",
+            tel_ceil.nonlocal_spill_bytes
+        );
+        if is_discrete_wddm && tel_ceil.local_budget_bytes > 0 {
+            assert!(
+                tel_ceil.local_usage_bytes <= tel_ceil.local_budget_bytes,
+                "WDDM Local usage ({}) exceeded Local budget ({})",
+                tel_ceil.local_usage_bytes,
+                tel_ceil.local_budget_bytes
+            );
+        }
+
+        drop(ws_over);
+        drop(fillers);
+        drop(holder);
+        drop(weights);
+        assert_eq!(be.allocated_vram_bytes(), before);
+
+        drop(pin_buf);
+        drop(map_buf);
+        let tel_end = be.memory_telemetry();
+        assert_eq!(tel_end.pinned_host_bytes, pin0);
+        assert_eq!(tel_end.nonlocal_spill_bytes, 0);
     }
 }

@@ -161,9 +161,41 @@ class MemoryWatch(threading.Thread):
 
 
 def peak_host_rss(pid: int) -> int:
-    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
-        if line.startswith("VmHWM:"):
-            return int(line.split()[1]) * 1024
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        h = ctypes.windll.kernel32.OpenProcess(0x0410, False, pid)
+        if not h:
+            return 0
+        try:
+            pmc = _PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(pmc)
+            if ctypes.windll.psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+                return int(pmc.PeakWorkingSetSize)
+            return 0
+        finally:
+            ctypes.windll.kernel32.CloseHandle(h)
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) * 1024
+    except OSError:
+        return 0
     return 0
 
 
@@ -271,7 +303,8 @@ def set_file_cache(files: list[Path], state: str) -> None:
     for path in files:
         with open(path, "rb") as f:
             if state == "cold":
-                os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
             elif state == "warm":
                 while f.read(64 << 20):
                     pass
@@ -336,11 +369,15 @@ async def measure_once(args, spec: dict, side: str, device: nvml.Device, paths_y
         peak_device = watch.stop() if watch.is_alive() else watch.peak
         host_rss = peak_host_rss(server.pid) if server.poll() is None else 0
         if server.poll() is None:
-            os.killpg(server.pid, signal.SIGTERM)
-            try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(server.pid)], capture_output=True)
                 server.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                os.killpg(server.pid, signal.SIGKILL)
+            else:
+                os.killpg(server.pid, signal.SIGTERM)
+                try:
+                    server.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    os.killpg(server.pid, signal.SIGKILL)
         if ballast is not None:
             ballast.stdin.close()
             ballast.wait()
@@ -483,7 +520,7 @@ def main() -> None:
         "comfyui_commit": git_head(Path(args.comfy_dir)),
         "dinkster_runtime_commit": git_head(HERE),
         "ffi_lib_sha256": hashlib.sha256(Path(args.ffi_lib).read_bytes()).hexdigest(),
-        "ffi_lib_links": sorted(
+        "ffi_lib_links": [] if os.name == "nt" else sorted(
             line.split()[0]
             for line in subprocess.run(["ldd", args.ffi_lib], capture_output=True, text=True).stdout.splitlines()
             if "cublas" in line or "libcuda" in line

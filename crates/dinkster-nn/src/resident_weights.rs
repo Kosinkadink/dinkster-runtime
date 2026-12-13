@@ -212,6 +212,7 @@ mod tests {
     /// keep their memory.
     #[test]
     fn idle_weights_give_way_to_an_allocation_and_read_back_as_loaded() {
+        let _device = dinkster_hal::device_test_guard();
         if CudaBackend::device_count() == 0 {
             return;
         }

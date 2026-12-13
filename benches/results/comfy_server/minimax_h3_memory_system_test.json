@@ -1,10 +1,10 @@
 {
  "test": "the device memory system on the MiniMax-H3 diffusion model",
- "date_utc": "2026-12-13T13:40:39Z",
- "command": "benches/comfy_server/memory_system_test.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_r3.so --reference minimax_h3_fl2va_bf16.safetensors --fidelity-checkpoint minimax_h3_fl2va_int8_convrot.safetensors --out-dir benches/results/comfy_server --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --lora /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/scratch/loras/h3_random_rank16.safetensors --port 8399",
- "dinkster_runtime_commit": "206997ca02e6e70d51ea671a1af7360de90fbca6",
+ "date_utc": "2026-12-13T18:11:29Z",
+ "command": "benches/comfy_server/memory_system_test.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_final.so --reference minimax_h3_fl2va_bf16.safetensors --fidelity-checkpoint minimax_h3_fl2va_int8_convrot.safetensors --out-dir benches/results/comfy_server --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --lora /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/scratch/loras/h3_random_rank16.safetensors --port 8399",
+ "dinkster_runtime_commit": "1607155b25d48ebf667c3b76be1e69177be116e5",
  "comfyui_commit": "9088485f9e8b7df968a10e4a5d6b80266285e596",
- "ffi_lib_sha256": "dcdcc1f963739b334548311f3e360fd1a3c598891354564758e82504b5ed4a38",
+ "ffi_lib_sha256": "f2dd17712a6b333d610ea7ba3b5dee53eafe07300fd57eb91dd561c46ca0f69a",
  "source_counts": {
   "VmmAllocation::alloc": 0,
   "free or budgeted device memory": 0,
@@ -14,10 +14,10 @@
  "levels": {
   "8gib": {
    "device_memory_left_gib": 8.0,
-   "comfy_step_ms": 2567.988849012181,
-   "runtime_step_ms": 2523.732324829325,
+   "comfy_step_ms": 2549.834558623843,
+   "runtime_step_ms": 2518.654510495253,
    "earlier_runtime_step_ms": 2540.0,
-   "tolerance_ms": 25.67988849012181,
+   "tolerance_ms": 25.49834558623843,
    "verdict": "runtime faster",
    "runtime_pool_refused": [
     0
@@ -25,10 +25,10 @@
   },
   "whole_card": {
    "device_memory_left_gib": null,
-   "comfy_step_ms": 2616.083874483593,
-   "runtime_step_ms": 2509.1910880291834,
+   "comfy_step_ms": 2618.310299119912,
+   "runtime_step_ms": 2511.980981566012,
    "earlier_runtime_step_ms": 2514.0,
-   "tolerance_ms": 26.160838744835928,
+   "tolerance_ms": 26.18310299119912,
    "verdict": "runtime faster",
    "runtime_pool_refused": [
     0
@@ -36,10 +36,10 @@
   },
   "31gib": {
    "device_memory_left_gib": 31.0,
-   "comfy_step_ms": 2624.2556114448234,
-   "runtime_step_ms": 2512.944281916134,
+   "comfy_step_ms": 2623.5117809846997,
+   "runtime_step_ms": 2512.7338995225728,
    "earlier_runtime_step_ms": 2515.0,
-   "tolerance_ms": 26.242556114448234,
+   "tolerance_ms": 26.235117809846997,
    "verdict": "runtime faster",
    "runtime_pool_refused": [
     0
@@ -47,10 +47,10 @@
   },
   "15gib": {
    "device_memory_left_gib": 15.0,
-   "comfy_step_ms": 2627.7529500657693,
-   "runtime_step_ms": 2519.40079650376,
+   "comfy_step_ms": 2628.860770142637,
+   "runtime_step_ms": 2519.5813889149576,
    "earlier_runtime_step_ms": 2520.0,
-   "tolerance_ms": 26.277529500657693,
+   "tolerance_ms": 26.288607701426372,
    "verdict": "runtime faster",
    "runtime_pool_refused": [
     0
@@ -64,7 +64,7 @@
     "largest_operation_bytes": 154140672,
     "rule": "held beside the weights + (largest block + largest operation) / 2"
    },
-   "runtime_step_ms": 4230.776104959659,
+   "runtime_step_ms": 4227.200726978481,
    "comfy_step_ms": null,
    "comfy_finished": false,
    "runtime_pool_refused": [
@@ -86,9 +86,9 @@
    "3": false,
    "3.1": true
   },
-  "comfy_step_ms": 2615.237894002348,
-  "runtime_step_ms": 2553.4114100737497,
-  "tolerance_ms": 26.152378940023482,
+  "comfy_step_ms": 2600.2213404281065,
+  "runtime_step_ms": 2544.6735044242814,
+  "tolerance_ms": 26.002213404281065,
   "verdict": "runtime faster"
  },
  "fidelity": {
@@ -163,32 +163,32 @@
  "fidelity_with_a_lora": {
   "runtime": [
    {
-    "cosine_similarity": 0.9994473692384475,
-    "relative_rms_error": 0.03372236652472189
+    "cosine_similarity": 0.9992913120114442,
+    "relative_rms_error": 0.037907479520217766
    },
    {
-    "cosine_similarity": 0.9725989843355939,
-    "relative_rms_error": 0.23947151691008903
+    "cosine_similarity": 0.9889446955933473,
+    "relative_rms_error": 0.15882111336163454
    }
   ],
   "runtime_8gib_left": [
    {
-    "cosine_similarity": 0.9994473692384475,
-    "relative_rms_error": 0.03372236652472189
+    "cosine_similarity": 0.9992913120114442,
+    "relative_rms_error": 0.037907479520217766
    },
    {
-    "cosine_similarity": 0.9725989843355939,
-    "relative_rms_error": 0.23947151691008903
+    "cosine_similarity": 0.9889446955933473,
+    "relative_rms_error": 0.15882111336163454
    }
   ],
   "runtime_2.81gib_left": [
    {
-    "cosine_similarity": 0.9994473692384475,
-    "relative_rms_error": 0.03372236652472189
+    "cosine_similarity": 0.9992913120114442,
+    "relative_rms_error": 0.037907479520217766
    },
    {
-    "cosine_similarity": 0.9725989843355939,
-    "relative_rms_error": 0.23947151691008903
+    "cosine_similarity": 0.9889446955933473,
+    "relative_rms_error": 0.15882111336163454
    }
   ],
   "against_whole_card": {
@@ -269,12 +269,12 @@
   },
   "floor": [
    {
-    "cosine_similarity": 0.9994473692384475,
-    "relative_rms_error": 0.03372236652472189
+    "cosine_similarity": 0.9992913120114442,
+    "relative_rms_error": 0.037907479520217766
    },
    {
-    "cosine_similarity": 0.9725989843355939,
-    "relative_rms_error": 0.23947151691008903
+    "cosine_similarity": 0.9889446955933473,
+    "relative_rms_error": 0.15882111336163454
    }
   ],
   "floor_receipt": "minimax_h3_fidelity_lora_floor.json"

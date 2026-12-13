@@ -1177,9 +1177,10 @@ void dk_cuda_set_budget_bytes(DkCudaContext* ctx, size_t new_budget_bytes) {
     if (ctx->wddm_mode != 0 && ctx->wddm_adapter != 0) {
         DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
         if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc) && loc.Budget > 0) {
-            size_t wddm_safe = (loc.Budget > ctx->wddm_headroom_bytes)
-                ? (size_t)(loc.Budget - ctx->wddm_headroom_bytes)
-                : (size_t)loc.Budget;
+            uint64_t seg_total = (ctx->is_integrated == 0) ? loc.Budget : (loc.Budget + nonloc.Budget);
+            size_t wddm_safe = (seg_total > ctx->wddm_headroom_bytes)
+                ? (size_t)(seg_total - ctx->wddm_headroom_bytes)
+                : (size_t)seg_total;
             if (wddm_safe > 0 && wddm_safe < new_budget_bytes) {
                 new_budget_bytes = wddm_safe;
             }
@@ -1236,8 +1237,14 @@ void* dk_cuda_lt_workspace(DkCudaContext* ctx, size_t* out_bytes) {
 // Admits `aligned` more bytes of device memory: refuses before WDDM would spill, before the
 // device runs out, and past the budget, and otherwise counts the bytes as allocated.
 // `out_pre_nonlocal` receives the WDDM NonLocal usage to compare with after mapping.
-static int vmm_admit(DkCudaContext* ctx, size_t aligned, size_t* out_pre_nonlocal) {
+static int vmm_admit(
+    DkCudaContext* ctx,
+    size_t aligned,
+    size_t* out_pre_nonlocal,
+    size_t* out_pre_pinned
+) {
     size_t pre_nonlocal = ctx->nonlocal_baseline_bytes;
+    size_t pre_pinned = g_pinned_host_bytes.load(std::memory_order_relaxed);
     if (ctx->wddm_mode != 0 && ctx->wddm_adapter != 0) {
         // Pre-flight zero-spill admission across BOTH Native Windows and WSL2 /dev/dxg:
         // verify per-process WDDM Local.Budget AND system-wide physical free VRAM (DWM, RDP, apps).
@@ -1289,6 +1296,7 @@ static int vmm_admit(DkCudaContext* ctx, size_t aligned, size_t* out_pre_nonloca
         }
     }
     *out_pre_nonlocal = pre_nonlocal;
+    *out_pre_pinned = pre_pinned;
     return 0;
 }
 
@@ -1318,14 +1326,17 @@ static bool vmm_set_access(DkCudaContext* ctx, CUdeviceptr dptr, size_t aligned)
     return true;
 }
 
-// True when WDDM NonLocal usage rose by more than 4 MiB since `pre_nonlocal`: no pinned host
-// memory or CUDA Graph is created while mapping, so such a rise is a spill caused by a
-// concurrent RDP/DWM/external allocation.
-static bool vmm_spilled(DkCudaContext* ctx, size_t pre_nonlocal) {
+// True when WDDM NonLocal usage rose by more than 4 MiB beyond any concurrent pinned-host
+// growth since `pre_nonlocal`: such a rise is a spill caused by a concurrent RDP/DWM/external
+// allocation.
+static bool vmm_spilled(DkCudaContext* ctx, size_t pre_nonlocal, size_t pre_pinned) {
     if (ctx->wddm_mode != 0 && ctx->wddm_adapter != 0) {
         DkD3dkmtQueryVideoMemoryInfo loc_after{}, nonloc_after{};
         if (query_d3dkmt_segments(ctx->wddm_adapter, &loc_after, &nonloc_after)) {
-            return (size_t)nonloc_after.CurrentUsage > pre_nonlocal + (4ULL << 20);
+            size_t post_pinned = g_pinned_host_bytes.load(std::memory_order_relaxed);
+            size_t pinned_delta = (post_pinned > pre_pinned) ? (post_pinned - pre_pinned) : 0;
+            size_t pinned_aligned = (pinned_delta + ((2ULL << 20) - 1)) & ~((2ULL << 20) - 1);
+            return (size_t)nonloc_after.CurrentUsage > pre_nonlocal + pinned_aligned + (4ULL << 20);
         }
     }
     return false;
@@ -1343,8 +1354,8 @@ int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* o
     size_t gran = ctx->vmm_granularity;
     size_t aligned = ((req_bytes + gran - 1) / gran) * gran;
 
-    size_t pre_nonlocal = 0;
-    int admit_rc = vmm_admit(ctx, aligned, &pre_nonlocal);
+    size_t pre_nonlocal = 0, pre_pinned = 0;
+    int admit_rc = vmm_admit(ctx, aligned, &pre_nonlocal, &pre_pinned);
     if (admit_rc != 0) return admit_rc;
 
     CUdeviceptr dptr = 0;
@@ -1383,7 +1394,7 @@ int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* o
         return -104;
     }
 
-    if (vmm_spilled(ctx, pre_nonlocal)) {
+    if (vmm_spilled(ctx, pre_nonlocal, pre_pinned)) {
         cuMemUnmap(dptr, aligned);
         cuMemRelease(handle);
         cuMemAddressFree(dptr, aligned);
@@ -1440,9 +1451,10 @@ int dk_vmm_page_map(DkCudaContext* ctx, void* ptr, size_t bytes, uint64_t* inout
     CUdeviceptr dptr = reinterpret_cast<CUdeviceptr>(ptr);
     bool created = false;
     size_t pre_nonlocal = ctx->nonlocal_baseline_bytes;
+    size_t pre_pinned = g_pinned_host_bytes.load(std::memory_order_relaxed);
     CUmemGenericAllocationHandle handle = (CUmemGenericAllocationHandle)*inout_handle;
     if (handle == 0) {
-        int admit_rc = vmm_admit(ctx, bytes, &pre_nonlocal);
+        int admit_rc = vmm_admit(ctx, bytes, &pre_nonlocal, &pre_pinned);
         if (admit_rc != 0) return admit_rc;
         CUmemAllocationProp prop{};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -1460,7 +1472,7 @@ int dk_vmm_page_map(DkCudaContext* ctx, void* ptr, size_t bytes, uint64_t* inout
     } else if (!vmm_set_access(ctx, dptr, bytes)) {
         cuMemUnmap(dptr, bytes);
         rc = -104;
-    } else if (created && vmm_spilled(ctx, pre_nonlocal)) {
+    } else if (created && vmm_spilled(ctx, pre_nonlocal, pre_pinned)) {
         cuMemUnmap(dptr, bytes);
         rc = -105;
     }
@@ -1666,6 +1678,7 @@ int dk_host_alloc_mapped_portable(size_t bytes, void** out_host_ptr, void** out_
     }
     *out_host_ptr = hp;
     *out_dev_ptr = dp;
+    g_pinned_host_bytes.fetch_add(req, std::memory_order_relaxed);
     return 0;
 }
 
