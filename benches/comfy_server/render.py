@@ -3,11 +3,13 @@
 
 For looking at an output, where fidelity.py compares numbers: the whole workflow runs, on
 stock ComfyUI or routed to the runtime (`--side runtime`), optionally with a LoRA loaded by
-`LoraLoaderModelOnly` after the model, and every file the server writes to its output
+`LoraLoaderModelOnly` after the model, optionally with only `--left-gib` of device memory
+left to it, and every file the server writes to its output
 directory is copied to `--out-dir`.
 
 usage: render.py --comfy-dir ComfyUI --models-dir Models --workflow workflows/minimax_h3.json \
         --side comfy|runtime --out-dir DIR [--ffi-lib LIB] [--lora FILE] [--server-args "--fp32-unet"] \
+        [--left-gib N] \
         [--set node.input=json ...]
 """
 import argparse
@@ -36,6 +38,14 @@ async def run(args, prompt: dict, paths_yaml: Path, log_path: Path, server_out: 
     if args.side == "runtime":
         env["DINKSTER_FFI_LIB"] = str(Path(args.ffi_lib).resolve())
         env["DINKSTER_RUNTIME_PYTHON"] = str(Path(args.runtime_python).resolve())
+    ballast = None
+    if args.left_gib is not None:
+        ballast = subprocess.Popen(
+            [args.python, str(HERE / "ballast.py"), str(int(args.left_gib * (1 << 30)))],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        if not ballast.stdout.readline().startswith("ready"):
+            raise RuntimeError("the process that holds the rest of the card did not start")
     cmd = [args.python, "main.py", "--port", str(args.port), "--extra-model-paths-config", str(paths_yaml),
            "--output-directory", str(server_out)] + shlex.split(args.server_args)
     server = subprocess.Popen(cmd, cwd=str(Path(args.comfy_dir).resolve()), env=env, stdout=open(log_path, "w"),
@@ -80,6 +90,9 @@ async def run(args, prompt: dict, paths_yaml: Path, log_path: Path, server_out: 
                 server.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 os.killpg(server.pid, signal.SIGKILL)
+        if ballast is not None:
+            ballast.stdin.close()
+            ballast.wait()
 
 
 def main() -> None:
@@ -97,6 +110,7 @@ def main() -> None:
     ap.add_argument("--lora", help="LoRA file; its directory is added to the server's LoRA folders")
     ap.add_argument("--lora-strength", type=float, default=1.0)
     ap.add_argument("--server-args", default="", help="extra arguments for the ComfyUI server, such as --fp32-unet")
+    ap.add_argument("--left-gib", type=float, help="device memory left to the server; another process holds the rest")
     ap.add_argument("--set", action="append", default=[], metavar="node.input=json")
     args = ap.parse_args()
     if args.side == "runtime" and not args.ffi_lib:
@@ -143,6 +157,7 @@ def main() -> None:
     (out_dir / "render.json").write_text(json.dumps({
         "command": shlex.join(sys.argv), "side": args.side, "server_args": args.server_args,
         "lora": args.lora, "lora_strength": args.lora_strength, "seed": args.seed,
+        "device_memory_left_gib": args.left_gib,
         "prompt_seconds": seconds, "saved": saved, "prompt": prompt,
     }, indent=2) + "\n")
     print(f"{args.side}: prompt took {seconds:.1f} s, saved {saved} in {out_dir}", flush=True)

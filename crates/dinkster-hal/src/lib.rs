@@ -929,9 +929,11 @@ impl CudaBackend {
     /// for `idle`. While a model runs on the backend (`idle` false) the host application is
     /// asked first: what it keeps loaded is not in use, and giving it up costs the running
     /// model nothing. With the backend idle it is the host that asks, so only the registered
-    /// holders are asked, newest first.
+    /// holders are asked, newest first. A backend whose own budget leaves less than the
+    /// device has free gains nothing from what another backend gives up, so only its own
+    /// holders are asked then.
     pub fn reclaim_vram(&self, bytes: usize, idle: bool) -> usize {
-        self.pool.reclaim(bytes, idle, None)
+        self.pool.reclaim_for(self, bytes, idle)
     }
 
     /// How far the bytes held by `VmmAllocation`s rose above what they hold now since

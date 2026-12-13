@@ -12,7 +12,7 @@
 //!   keyframe ramps while batching different per-lane `HookGroup`s in ONE forward pass!
 
 use crate::orchestrator::ExactFootprint;
-use crate::{BlobBuilder, BlobSink, BlockStreamer, ResidentPtrs};
+use crate::{BlobBuilder, BlobSink, BlockPass, BlockStreamer, ResidentPtrs};
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{CudaBackend, DType, ManagedWorkspace, PinnedHostBuffer};
 use dinkster_kernels::dk_scale_bypass_lora_lanes_bf16;
@@ -372,14 +372,24 @@ const SCALES_RING_SLOTS: usize = 256;
 /// multiples of this.
 const HOOK_ROW_CHUNK: usize = 1024;
 
+/// Sites' weights the ring holds when the adapters stream beside a model: the site that
+/// runs and the next ones, copied in while it does.
+const STREAM_RING_SITES: usize = 4;
+
 /// GPU-resident fused Bypass Adapter Hook Runtime.
 pub struct AdapterHookRuntime {
     backend: Arc<CudaBackend>,
     hooks: Vec<AdapterHookSpec>,
     /// The adapters' matrices, one block in a weight arena.
     weights: BlockStreamer,
-    /// Keeps `weights` on the device at one address; `None` while parked.
+    /// Keeps `weights` on the device at one address; `None` while parked or streamed.
     weights_held: Option<ResidentPtrs>,
+    /// The matrices take device memory only as the model that reads them leaves it: whole
+    /// when that model is whole on the device and they fit beside it, else streamed a site
+    /// at a time during its pass (`begin_pass`).
+    paged: bool,
+    /// Address of the matrices during a pass that streams them.
+    stream_base: Option<usize>,
     /// f32 `[MAX_HOOK_LANES, num_adapters]`, written every step. Its address is in captured
     /// graphs, so it is sized once and never refitted.
     scales_vmm: ManagedWorkspace,
@@ -401,6 +411,27 @@ impl AdapterHookRuntime {
         hooks: Vec<AdapterHookSpec>,
         targets: &[LayerTargetDesc],
     ) -> Result<Option<Self>> {
+        Self::compile_as(backend, hooks, targets, false)
+    }
+
+    /// `compile` for a model that calls `begin_pass` around each of its passes. Loading the
+    /// adapters then takes no device memory from the model: they are held whole only when
+    /// the model is whole on the device and they fit beside it, and are streamed a site at
+    /// a time otherwise.
+    pub fn compile_paged(
+        backend: &Arc<CudaBackend>,
+        hooks: Vec<AdapterHookSpec>,
+        targets: &[LayerTargetDesc],
+    ) -> Result<Option<Self>> {
+        Self::compile_as(backend, hooks, targets, true)
+    }
+
+    fn compile_as(
+        backend: &Arc<CudaBackend>,
+        hooks: Vec<AdapterHookSpec>,
+        targets: &[LayerTargetDesc],
+        paged: bool,
+    ) -> Result<Option<Self>> {
         if hooks.is_empty() {
             return Ok(None);
         }
@@ -419,6 +450,8 @@ impl AdapterHookRuntime {
         let mut sites = HashMap::with_capacity(targets.len());
         let mut indexed_sites = Vec::with_capacity(targets.len());
         let mut max_rank_sum = 0usize;
+        // Bytes of the blob each site reads, one operation to the weight arena.
+        let mut site_spans: Vec<(usize, usize)> = Vec::new();
 
         for tgt in targets {
             let total_out = tgt.total_out_features();
@@ -477,6 +510,7 @@ impl AdapterHookRuntime {
             let a_cat_off = builder.push_pod(&a_cat);
             let b_cat_off = builder.push_pod(&b_cat);
             let adapter_ids_off = builder.push_pod(&adapter_ids);
+            site_spans.push((a_cat_off, adapter_ids_off + adapter_ids.len() * 4));
 
             let compiled = CompiledBypassSite {
                 in_features: in_f,
@@ -496,18 +530,35 @@ impl AdapterHookRuntime {
         }
 
         let blob_vec = builder.finish_vec();
-        let (_, weights) = BlockStreamer::build_streaming_with_caps(
-            backend,
-            &[blob_vec.len() + 4096],
-            0,
-            |_, sw| {
-                sw.push_aligned(&blob_vec);
-                Ok(())
-            },
-            |_| Ok(((), blob_vec.clone())),
-        )
-        .context("Failed to load the adapter hook weights")?;
-        let weights_held = Some(Self::hold(&weights)?);
+        let pack = |_: usize, sw: &mut crate::SliceBlobWriter<'_>| -> Result<()> {
+            let at = sw.push_aligned(&blob_vec);
+            for &(start, end) in &site_spans {
+                sw.note_op(at + start, at + end);
+            }
+            Ok(())
+        };
+        let parked = if paged {
+            BlockStreamer::build_parked_with_caps(backend, &[blob_vec.len() + 4096], &pack)
+                .context("Failed to load the adapter hook weights")?
+        } else {
+            None
+        };
+        let paged = parked.is_some();
+        let (weights, weights_held) = match parked {
+            Some((_, weights)) => (weights, None),
+            None => {
+                let (_, weights) = BlockStreamer::build_streaming_with_caps(
+                    backend,
+                    &[blob_vec.len() + 4096],
+                    0,
+                    &pack,
+                    |_| Ok(((), blob_vec.clone())),
+                )
+                .context("Failed to load the adapter hook weights")?;
+                let held = Self::hold(&weights)?;
+                (weights, Some(held))
+            }
+        };
 
         let scale_elems = MAX_HOOK_LANES * hooks.len();
         let scale_bytes = (scale_elems * std::mem::size_of::<f32>()).max(256);
@@ -520,6 +571,8 @@ impl AdapterHookRuntime {
             hooks,
             weights,
             weights_held,
+            paged,
+            stream_base: None,
             scales_vmm,
             scales_pinned,
             scales_slot_bytes,
@@ -551,12 +604,51 @@ impl AdapterHookRuntime {
     /// cannot run until `resume`.
     pub fn park(&mut self) -> Result<usize> {
         self.weights_held = None;
+        self.stream_base = None;
         self.weights.park_to_pinned_host()
+    }
+
+    /// Places the matrices for a pass of the model that reads them, and starts their own
+    /// pass when they are streamed; the caller then finishes the returned pass once the
+    /// model's last block is queued. `model_streams` says whether some of the model's own
+    /// weights are off the device. Nothing to do, and `None`, unless the runtime was made
+    /// with `compile_paged`.
+    ///
+    /// The matrices are held whole when the model is whole on the device and they fit in
+    /// the memory free beside it. Otherwise device memory is short, and it goes to the
+    /// model: the matrices keep a ring of a few sites and are copied in site by site, each
+    /// while the sites before it compute. Work that reads streamed matrices cannot be
+    /// replayed from a captured graph, so the caller captures none for such a pass.
+    pub fn begin_pass(&mut self, model_streams: bool) -> Result<Option<BlockPass>> {
+        self.stream_base = None;
+        if !self.paged {
+            return Ok(None);
+        }
+        if self.weights_held.is_some() && !model_streams {
+            return Ok(None);
+        }
+        self.weights_held = None;
+        // Held whole only out of memory nobody else holds: asking the model for it would
+        // make the model stream, and the next pass would give it back.
+        if model_streams || !self.weights.fits_in_free_memory() {
+            self.weights.place_for_op_ring(STREAM_RING_SITES)?;
+        }
+        if self.weights.is_all_resident() || (!model_streams && self.weights.fits_in_free_memory()) {
+            self.weights_held = Some(self.weights.hold_resident()?);
+            return Ok(None);
+        }
+        let mut pass = self.weights.begin_pass()?;
+        self.stream_base = Some(pass.block(0)? as usize);
+        Ok(Some(pass))
     }
 
     /// Puts the adapters' matrices back on the device, at the address they had; returns
     /// the bytes they hold.
     pub fn resume(&mut self) -> Result<usize> {
+        if self.paged {
+            // `begin_pass` places them, once the model that reads them is back.
+            return Ok(self.weights.mapped_vmm_bytes());
+        }
         if self.weights_held.is_none() {
             self.weights.resume_from_pinned_host(0)?;
             self.weights_held = Some(Self::hold(&self.weights)?);
@@ -729,13 +821,52 @@ impl AdapterHookRuntime {
         if (site.adapter_mask & self.active_bitmask) == 0 {
             return Ok(());
         }
+        let base_u8 = match (&self.weights_held, self.stream_base) {
+            (Some(held), _) => held[0] as *const u8,
+            (None, Some(base)) => base as *const u8,
+            (None, None) => bail!("the adapter hook weights are not on the device"),
+        };
+        // One announcement covers the site's matrices for all the work queued below.
+        crate::weights_in_use(
+            base_u8.add(site.a_cat_off) as *const c_void,
+            self.backend.compute_stream(),
+        )?;
+        self.exec_site_rows_bf16(
+            site,
+            base_u8,
+            x_bf16,
+            y_bf16,
+            mid_scratch_bf16,
+            b_lanes,
+            lane_offset,
+            s_tokens,
+            spatial_mask_f32,
+            mask_has_lane_dim,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn exec_site_rows_bf16(
+        &self,
+        site: &CompiledBypassSite,
+        base_u8: *const u8,
+        x_bf16: *const c_void,
+        y_bf16: *mut c_void,
+        mid_scratch_bf16: *mut c_void,
+        b_lanes: usize,
+        lane_offset: usize,
+        s_tokens: usize,
+        spatial_mask_f32: *const f32,
+        mask_has_lane_dim: bool,
+    ) -> Result<()> {
         if b_lanes == 1 && spatial_mask_f32.is_null() && s_tokens > HOOK_ROW_CHUNK {
             let (in_row, out_row) = (site.in_features * 2, site.out_features * 2);
             let mut row = 0usize;
             while row < s_tokens {
                 let rows = (s_tokens - row).min(HOOK_ROW_CHUNK);
-                self.exec_compiled_site_bf16(
+                self.exec_site_rows_bf16(
                     site,
+                    base_u8,
                     (x_bf16 as *const u8).add(row * in_row) as *const c_void,
                     (y_bf16 as *mut u8).add(row * out_row) as *mut c_void,
                     mid_scratch_bf16,
@@ -750,10 +881,6 @@ impl AdapterHookRuntime {
             return Ok(());
         }
         let m = b_lanes * s_tokens;
-        let Some(held) = &self.weights_held else {
-            bail!("the adapter hook weights are parked on the host");
-        };
-        let base_u8 = held[0] as *const u8;
         let a_ptr = base_u8.add(site.a_cat_off) as *const c_void;
         let b_ptr = base_u8.add(site.b_cat_off) as *const c_void;
         let ids_ptr = base_u8.add(site.adapter_ids_off) as *const i32;

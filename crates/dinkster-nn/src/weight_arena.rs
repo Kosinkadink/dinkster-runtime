@@ -218,25 +218,55 @@ const SHAPES_KEPT: usize = 8;
 pub(crate) struct SharedArena(pub(crate) Mutex<WeightArena>);
 
 thread_local! {
-    /// The arena whose pass this thread is running, while it streams by operation.
-    static PAGING: std::cell::Cell<*const SharedArena> = const { std::cell::Cell::new(std::ptr::null()) };
+    /// The arenas whose passes this thread is running, while they stream by operation: a
+    /// model's, and beside it those of weights it reads during its pass, such as adapters.
+    static PAGING: std::cell::Cell<[*const SharedArena; PAGING_SLOTS]> =
+        const { std::cell::Cell::new([std::ptr::null(); PAGING_SLOTS]) };
 }
 
+const PAGING_SLOTS: usize = 4;
+
 /// While alive, `weights_in_use` on this thread reaches the arena it was made for.
-pub(crate) struct PagingScope(*const SharedArena);
+pub(crate) struct PagingScope(Option<usize>);
 
 impl PagingScope {
     /// The arena must outlive the scope and must not be locked by this thread while an
     /// operation runs.
     pub(crate) fn enter(arena: &Arc<SharedArena>) -> Self {
-        Self(PAGING.with(|p| p.replace(Arc::as_ptr(arena))))
+        let ptr = Arc::as_ptr(arena);
+        PAGING.with(|p| {
+            let mut slots = p.get();
+            if slots.contains(&ptr) {
+                return Self(None);
+            }
+            let free = slots
+                .iter()
+                .position(|s| s.is_null())
+                .expect("more weight arenas page on one thread than there are slots for");
+            slots[free] = ptr;
+            p.set(slots);
+            Self(Some(free))
+        })
     }
 }
 
 impl Drop for PagingScope {
     fn drop(&mut self) {
-        PAGING.with(|p| p.set(self.0));
+        if let Some(slot) = self.0 {
+            PAGING.with(|p| {
+                let mut slots = p.get();
+                slots[slot] = std::ptr::null();
+                p.set(slots);
+            });
+        }
     }
+}
+
+/// The arenas paging on this thread. An address belongs to at most one of them, and an
+/// arena does nothing for an address outside its range.
+#[inline]
+fn paging_arenas() -> impl Iterator<Item = *const SharedArena> {
+    PAGING.with(|p| p.get()).into_iter().filter(|a| !a.is_null())
 }
 
 /// Announces that work about to be queued on `compute_stream` reads the weights of the
@@ -245,12 +275,11 @@ impl Drop for PagingScope {
 /// read unless the model on this thread is streamed by operation.
 #[inline]
 pub fn weights_in_use(addr: *const c_void, compute_stream: *mut c_void) -> Result<()> {
-    let arena = PAGING.with(|p| p.get());
-    if arena.is_null() {
-        return Ok(());
+    for arena in paging_arenas() {
+        // SAFETY: `PagingScope` keeps the arena alive while the pointer is set.
+        unsafe { (*arena).0.lock().unwrap().bring_in(addr, None, compute_stream)? };
     }
-    // SAFETY: `PagingScope` keeps the arena alive while the pointer is set.
-    unsafe { (*arena).0.lock().unwrap().bring_in(addr, None, compute_stream) }
+    Ok(())
 }
 
 /// Bytes of the weight matrix at `addr` that can be on the device at once, when the model on
@@ -260,12 +289,8 @@ pub fn weights_in_use(addr: *const c_void, compute_stream: *mut c_void) -> Resul
 /// when `weights_in_use` makes all of the operation readable.
 #[inline]
 pub fn weights_at_once(addr: *const c_void) -> Option<usize> {
-    let arena = PAGING.with(|p| p.get());
-    if arena.is_null() {
-        return None;
-    }
     // SAFETY: `PagingScope` keeps the arena alive while the pointer is set.
-    unsafe { (*arena).0.lock().unwrap().at_once(addr) }
+    paging_arenas().find_map(|arena| unsafe { (*arena).0.lock().unwrap().at_once(addr) })
 }
 
 /// Announces that work about to be queued on `compute_stream` reads the `len` bytes of
@@ -276,12 +301,11 @@ pub fn weight_bytes_in_use(
     len: usize,
     compute_stream: *mut c_void,
 ) -> Result<()> {
-    let arena = PAGING.with(|p| p.get());
-    if arena.is_null() {
-        return Ok(());
+    for arena in paging_arenas() {
+        // SAFETY: `PagingScope` keeps the arena alive while the pointer is set.
+        unsafe { (*arena).0.lock().unwrap().bring_in(addr, Some(len), compute_stream)? };
     }
-    // SAFETY: `PagingScope` keeps the arena alive while the pointer is set.
-    unsafe { (*arena).0.lock().unwrap().bring_in(addr, Some(len), compute_stream) }
+    Ok(())
 }
 
 /// While alive, the arena it was taken from gives no memory back.
@@ -541,6 +565,14 @@ impl WeightArena {
             .max()
             .unwrap_or(0);
         (kept, ring)
+    }
+
+    /// Device memory that streams by operation through a ring of `ring_ops` times the
+    /// largest operation. `None` when no bytes of a block were packed as operations.
+    pub(crate) fn bytes_for_op_ring(&self, ring_ops: usize) -> Option<usize> {
+        let (kept, least_ring) = self.by_op_floor();
+        (least_ring > 0)
+            .then(|| kept + ring_ops * least_ring * self.backend.vmm_granularity().max(1))
     }
 
     /// The plan that streams by operation in `avail_bytes`, when the pages that must stay
@@ -1044,13 +1076,24 @@ impl WeightArena {
         }
         if plan.by_op {
             self.place_by_op(plan.ring_pages)?;
-            // Said at each such change, traced or not: a model in this state runs slower than
-            // one whose blocks fit, and whoever runs it should be able to tell why.
+            // Said at each such change, traced or not: whoever runs a model whose step time
+            // changed should be able to tell why.
             let op = self.by_op.as_ref().unwrap();
+            let largest = self.caps.iter().copied().max().unwrap_or(0);
+            let why = if avail_bytes < largest {
+                format!(
+                    "{} MiB of device memory is less than the largest block of {} MiB",
+                    avail_bytes >> 20,
+                    largest >> 20
+                )
+            } else {
+                format!(
+                    "{} MiB of device memory keeps no block resident beside a ring",
+                    avail_bytes >> 20
+                )
+            };
             eprintln!(
-                "weight arena: {} MiB of device memory is less than the largest block of {} MiB, so weights are read one operation at a time: {} MiB resident, ring {} MiB",
-                avail_bytes >> 20,
-                self.caps.iter().copied().max().unwrap_or(0) >> 20,
+                "weight arena: {why}, so weights are read one operation at a time: {} MiB resident, ring {} MiB",
                 self.range.mapped_bytes() >> 20,
                 (op.ring_pages * op.small) >> 20
             );
