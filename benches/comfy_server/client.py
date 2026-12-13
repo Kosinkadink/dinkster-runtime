@@ -262,6 +262,9 @@ async def measure_once(args, spec: dict, side: str, device: nvml.Device, paths_y
             raise RuntimeError("the process that holds the rest of the card did not start")
     free_before = device.free_bytes()
     env = dict(os.environ)
+    # The server log is committed with the receipt, which must be ASCII; tqdm's default
+    # progress bar draws with block characters.
+    env["TQDM_ASCII"] = " #"
     if side == "runtime":
         env["DINKSTER_FFI_LIB"] = str(Path(args.ffi_lib).resolve())
         env["DINKSTER_RUNTIME_PYTHON"] = str((HERE.parent.parent / "python").resolve())

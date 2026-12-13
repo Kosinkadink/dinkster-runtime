@@ -73,16 +73,41 @@ Import times for custom nodes:
 [32m[INFO][0m model_type FLOW_AV
 [32m[INFO][0m Model storage policy: fast_disk=True paths=['/home/kosin/Dinkster/Models/diffusion_models/ComfyUI2/minimax_h3_fl2va_pruned_int8_convrot.safetensors']
 [32m[INFO][0m dinkster-runtime before sampling: device free 2397 MiB, backend holds 130 MiB, engine parked=False, ComfyUI models loaded=['_EngineResidencyModel']
-  0%|          | 0/20 [00:00<?, ?it/s]  0%|          | 0/20 [00:00<?, ?it/s,   Model Initializing ...  ][32m[INFO][0m dinkster-runtime asked ComfyUI for 1366 MiB while an engine ran and got 0 MiB
+
+  0%|          | 0/20 [00:00<?, ?it/s]
+  0%|          | 0/20 [00:00<?, ?it/s,   Model Initializing ...  ][32m[INFO][0m dinkster-runtime asked ComfyUI for 1366 MiB while an engine ran and got 0 MiB
 weight arena: 850 MiB of device memory keeps no block resident beside a ring, so weights are read one operation at a time: 100 MiB resident, ring 744 MiB
 [32m[INFO][0m dinkster-runtime asked ComfyUI for 6 MiB while an engine ran and got 0 MiB
 [32m[INFO][0m dinkster-runtime asked ComfyUI for 17 MiB while an engine ran and got 0 MiB
 weight arena: 838 MiB of device memory keeps no block resident beside a ring, so weights are read one operation at a time: 100 MiB resident, ring 738 MiB
 weight arena: 710 MiB of device memory keeps no block resident beside a ring, so weights are read one operation at a time: 100 MiB resident, ring 610 MiB
-  0%|          | 0/20 [00:05<?, ?it/s,  Model Initialization complete!  ]  5%|▌         | 1/20 [00:05<01:48,  5.70s/it,  Model Initialization complete!  ][32m[INFO][0m dinkster-runtime asked ComfyUI for 13 MiB while an engine ran and got 0 MiB
+
+  0%|          | 0/20 [00:05<?, ?it/s,  Model Initialization complete!  ]
+  5%|#         | 1/20 [00:05<01:48,  5.70s/it,  Model Initialization complete!  ][32m[INFO][0m dinkster-runtime asked ComfyUI for 13 MiB while an engine ran and got 0 MiB
 weight arena: 697 MiB of device memory keeps no block resident beside a ring, so weights are read one operation at a time: 100 MiB resident, ring 596 MiB
 weight arena: 569 MiB of device memory keeps no block resident beside a ring, so weights are read one operation at a time: 100 MiB resident, ring 468 MiB
-  5%|▌         | 1/20 [00:08<01:48,  5.70s/it]                                    10%|█         | 2/20 [00:08<01:20,  4.48s/it] 15%|█▌        | 3/20 [00:11<00:41,  2.46s/it] 20%|██        | 4/20 [00:13<00:39,  2.47s/it] 25%|██▌       | 5/20 [00:16<00:37,  2.48s/it] 30%|███       | 6/20 [00:18<00:34,  2.48s/it] 35%|███▌      | 7/20 [00:21<00:32,  2.49s/it] 40%|████      | 8/20 [00:23<00:29,  2.49s/it] 45%|████▌     | 9/20 [00:26<00:27,  2.50s/it] 50%|█████     | 10/20 [00:28<00:24,  2.50s/it] 55%|█████▌    | 11/20 [00:31<00:22,  2.50s/it] 60%|██████    | 12/20 [00:33<00:20,  2.51s/it] 65%|██████▌   | 13/20 [00:36<00:17,  2.51s/it] 70%|███████   | 14/20 [00:38<00:15,  2.52s/it] 75%|███████▌  | 15/20 [00:41<00:12,  2.52s/it] 80%|████████  | 16/20 [00:43<00:10,  2.52s/it] 85%|████████▌ | 17/20 [00:46<00:07,  2.53s/it] 90%|█████████ | 18/20 [00:48<00:05,  2.53s/it] 95%|█████████▌| 19/20 [00:51<00:02,  2.53s/it]100%|██████████| 20/20 [00:54<00:00,  2.53s/it]100%|██████████| 20/20 [00:54<00:00,  2.70s/it]
+
+  5%|#         | 1/20 [00:08<01:48,  5.70s/it]                                   
+ 10%|#         | 2/20 [00:08<01:20,  4.48s/it]
+ 15%|##        | 3/20 [00:11<00:41,  2.46s/it]
+ 20%|##        | 4/20 [00:13<00:39,  2.47s/it]
+ 25%|###       | 5/20 [00:16<00:37,  2.48s/it]
+ 30%|###       | 6/20 [00:18<00:34,  2.48s/it]
+ 35%|####      | 7/20 [00:21<00:32,  2.49s/it]
+ 40%|####      | 8/20 [00:23<00:29,  2.49s/it]
+ 45%|#####     | 9/20 [00:26<00:27,  2.50s/it]
+ 50%|#####     | 10/20 [00:28<00:24,  2.50s/it]
+ 55%|######    | 11/20 [00:31<00:22,  2.50s/it]
+ 60%|######    | 12/20 [00:33<00:20,  2.51s/it]
+ 65%|#######   | 13/20 [00:36<00:17,  2.51s/it]
+ 70%|#######   | 14/20 [00:38<00:15,  2.52s/it]
+ 75%|########  | 15/20 [00:41<00:12,  2.52s/it]
+ 80%|########  | 16/20 [00:43<00:10,  2.52s/it]
+ 85%|######### | 17/20 [00:46<00:07,  2.53s/it]
+ 90%|######### | 18/20 [00:48<00:05,  2.53s/it]
+ 95%|##########| 19/20 [00:51<00:02,  2.53s/it]
+100%|##########| 20/20 [00:54<00:00,  2.53s/it]
+100%|##########| 20/20 [00:54<00:00,  2.70s/it]
 [32m[INFO][0m Comfy model compiler graph breaks: 0, rogues: 0
 [32m[INFO][0m Requested to load MiniMaxH3AudioVAE
 weight arena: 132 MiB of device memory is less than the largest block of 372 MiB, so weights are read one operation at a time: 100 MiB resident, ring 32 MiB
@@ -94,14 +119,39 @@ weight arena: 132 MiB of device memory is less than the largest block of 372 MiB
 [32m[INFO][0m [32mPrompt executed in 79.18 seconds[0m
 [32m[INFO][0m got prompt
 [32m[INFO][0m dinkster-runtime before sampling: device free 2277 MiB, backend holds 194 MiB, engine parked=True, ComfyUI models loaded=['_EngineResidencyModel']
-  0%|          | 0/20 [00:00<?, ?it/s]  0%|          | 0/20 [00:00<?, ?it/s,   Model Initializing ...  ][32m[INFO][0m dinkster-runtime asked ComfyUI for 17801 MiB while an engine ran and got 0 MiB
+
+  0%|          | 0/20 [00:00<?, ?it/s]
+  0%|          | 0/20 [00:00<?, ?it/s,   Model Initializing ...  ][32m[INFO][0m dinkster-runtime asked ComfyUI for 17801 MiB while an engine ran and got 0 MiB
 weight arena: 805 MiB of device memory keeps no block resident beside a ring, so weights are read one operation at a time: 100 MiB resident, ring 704 MiB
 [32m[INFO][0m dinkster-runtime asked ComfyUI for 93 MiB while an engine ran and got 0 MiB
 weight arena: 711 MiB of device memory keeps no block resident beside a ring, so weights are read one operation at a time: 100 MiB resident, ring 610 MiB
 [32m[INFO][0m dinkster-runtime asked ComfyUI for 5 MiB while an engine ran and got 0 MiB
 weight arena: 705 MiB of device memory keeps no block resident beside a ring, so weights are read one operation at a time: 100 MiB resident, ring 604 MiB
 weight arena: 577 MiB of device memory keeps no block resident beside a ring, so weights are read one operation at a time: 100 MiB resident, ring 476 MiB
-  0%|          | 0/20 [00:06<?, ?it/s,  Model Initialization complete!  ]  5%|▌         | 1/20 [00:06<02:02,  6.43s/it,  Model Initialization complete!  ]  5%|▌         | 1/20 [00:05<02:02,  6.43s/it]                                    10%|█         | 2/20 [00:05<00:45,  2.52s/it] 15%|█▌        | 3/20 [00:07<00:42,  2.51s/it] 20%|██        | 4/20 [00:10<00:40,  2.51s/it] 25%|██▌       | 5/20 [00:12<00:37,  2.52s/it] 30%|███       | 6/20 [00:15<00:35,  2.52s/it] 35%|███▌      | 7/20 [00:17<00:32,  2.53s/it] 40%|████      | 8/20 [00:20<00:30,  2.53s/it] 45%|████▌     | 9/20 [00:22<00:27,  2.53s/it] 50%|█████     | 10/20 [00:25<00:25,  2.53s/it] 55%|█████▌    | 11/20 [00:27<00:22,  2.54s/it] 60%|██████    | 12/20 [00:30<00:20,  2.54s/it] 65%|██████▌   | 13/20 [00:32<00:17,  2.54s/it] 70%|███████   | 14/20 [00:35<00:15,  2.55s/it] 75%|███████▌  | 15/20 [00:37<00:12,  2.55s/it] 80%|████████  | 16/20 [00:40<00:10,  2.58s/it] 85%|████████▌ | 17/20 [00:43<00:07,  2.55s/it] 90%|█████████ | 18/20 [00:45<00:05,  2.55s/it] 95%|█████████▌| 19/20 [00:48<00:02,  2.55s/it]100%|██████████| 20/20 [00:50<00:00,  2.55s/it]100%|██████████| 20/20 [00:50<00:00,  2.54s/it]
+
+  0%|          | 0/20 [00:06<?, ?it/s,  Model Initialization complete!  ]
+  5%|#         | 1/20 [00:06<02:02,  6.43s/it,  Model Initialization complete!  ]
+  5%|#         | 1/20 [00:05<02:02,  6.43s/it]                                   
+ 10%|#         | 2/20 [00:05<00:45,  2.52s/it]
+ 15%|##        | 3/20 [00:07<00:42,  2.51s/it]
+ 20%|##        | 4/20 [00:10<00:40,  2.51s/it]
+ 25%|###       | 5/20 [00:12<00:37,  2.52s/it]
+ 30%|###       | 6/20 [00:15<00:35,  2.52s/it]
+ 35%|####      | 7/20 [00:17<00:32,  2.53s/it]
+ 40%|####      | 8/20 [00:20<00:30,  2.53s/it]
+ 45%|#####     | 9/20 [00:22<00:27,  2.53s/it]
+ 50%|#####     | 10/20 [00:25<00:25,  2.53s/it]
+ 55%|######    | 11/20 [00:27<00:22,  2.54s/it]
+ 60%|######    | 12/20 [00:30<00:20,  2.54s/it]
+ 65%|#######   | 13/20 [00:32<00:17,  2.54s/it]
+ 70%|#######   | 14/20 [00:35<00:15,  2.55s/it]
+ 75%|########  | 15/20 [00:37<00:12,  2.55s/it]
+ 80%|########  | 16/20 [00:40<00:10,  2.58s/it]
+ 85%|######### | 17/20 [00:43<00:07,  2.55s/it]
+ 90%|######### | 18/20 [00:45<00:05,  2.55s/it]
+ 95%|##########| 19/20 [00:48<00:02,  2.55s/it]
+100%|##########| 20/20 [00:50<00:00,  2.55s/it]
+100%|##########| 20/20 [00:50<00:00,  2.54s/it]
 [32m[INFO][0m Comfy model compiler graph breaks: 0, rogues: 0
 [32m[INFO][0m Requested to load MiniMaxH3AudioVAE
 weight arena: 132 MiB of device memory is less than the largest block of 372 MiB, so weights are read one operation at a time: 100 MiB resident, ring 32 MiB
