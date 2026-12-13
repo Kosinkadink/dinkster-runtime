@@ -998,3 +998,27 @@ pub fn encode_qwen3vl_tokens(
     backend.sync_all()?;
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{mrope_positions, VisionSpan};
+
+    /// A prompt of 15 tokens with an image of 2 rows by 3 columns at token 2 and one of
+    /// 3 rows by 1 column at token 10: the positions `qwen2vl_mrope_position_ids` of
+    /// ComfyUI `9088485` gives it.
+    #[test]
+    fn positions_of_a_prompt_with_two_images_match_the_reference() {
+        let span = |index, rows, cols| VisionSpan {
+            index,
+            rows,
+            cols,
+            merged: Vec::new(),
+            deepstack: Vec::new(),
+        };
+        let pos = mrope_positions(15, &[span(2, 2, 3), span(10, 3, 1)]);
+        let ints = |axis: &[f32]| axis.iter().map(|v| *v as i64).collect::<Vec<_>>();
+        assert_eq!(ints(&pos[0]), [0, 1, 2, 2, 2, 2, 2, 2, 5, 6, 7, 7, 7, 10, 11]);
+        assert_eq!(ints(&pos[1]), [0, 1, 2, 2, 2, 3, 3, 3, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(ints(&pos[2]), [0, 1, 2, 3, 4, 2, 3, 4, 5, 6, 7, 7, 7, 10, 11]);
+    }
+}

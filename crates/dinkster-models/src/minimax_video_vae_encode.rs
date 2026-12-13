@@ -759,3 +759,21 @@ unsafe fn reflect_pad(
         copy_col(pc - 3, pc - 1);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::split_tiles;
+
+    /// Tile starts and overlaps for a 768 by 1344 frame and for a side just over one tile,
+    /// as `MiniMaxH3VideoVAE.split_tiles` of ComfyUI `9088485` returns them.
+    #[test]
+    fn tiles_start_and_overlap_where_the_reference_puts_them() {
+        assert_eq!(split_tiles(768, 16), (vec![0, 160, 336, 512], 256, vec![96, 80, 80]));
+        assert_eq!(
+            split_tiles(1344, 16),
+            (vec![0, 176, 352, 528, 704, 896, 1088], 256, vec![80, 80, 80, 80, 64, 64])
+        );
+        assert_eq!(split_tiles(272, 16), (vec![0, 16], 256, vec![240]));
+        assert_eq!(split_tiles(200, 16), (vec![0], 200, vec![]));
+    }
+}
