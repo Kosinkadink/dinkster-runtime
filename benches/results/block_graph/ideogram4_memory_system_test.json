@@ -1,0 +1,290 @@
+{
+ "test": "Ideogram 4 through Python BlockGraphBuilder on the device memory system",
+ "date_utc": "2026-12-13T20:19:09Z",
+ "command": "benches/block_graph/ideogram4_memory_system_test.py --checkpoint /home/kosin/Dinkster/Models/diffusion_models/ideogram4_fp8_scaled.safetensors --inference-dir /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/dinkster-inference --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_ideogram4.so --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/block_graph/ideogram4_memory_system_test.json",
+ "dinkster_runtime_commit": "5ab2db68ec1ad009a6f8df767aad49d43569e2ff",
+ "dinkster_inference_commit": "1fad27218c8d9392aecd88331b9d8d6e870011e4",
+ "ffi_lib_sha256": "e454288e9f26dc66dc1f91d5f0da8004ffadd62d69b2c4d18ed694b69441905e",
+ "checkpoint": "/home/kosin/Dinkster/Models/diffusion_models/ideogram4_fp8_scaled.safetensors",
+ "latent_side": 64,
+ "source_counts": {
+  "crates/dinkster-nn/src/block_graph.rs: VmmAllocation::alloc": 0,
+  "crates/dinkster-nn/src/block_graph.rs: free or budgeted device memory": 0,
+  "crates/dinkster-ffi/src/block_graph.rs: VmmAllocation::alloc": 0,
+  "crates/dinkster-ffi/src/block_graph.rs: free or budgeted device memory": 0,
+  "budget, allocated or free counters read on the arena's path": 0
+ },
+ "validation": {
+  "uninitialized": "UninitializedTensor",
+  "missing_key": "MissingWeightKey",
+  "valid_ideogram4": "ok"
+ },
+ "fidelity_against_pytorch_bf16": {
+  "1.0": {
+   "pytorch_bf16_ref_ms": 252.22336407750845,
+   "pytorch_shipped_fp8_ms": 171.11490899696946,
+   "pytorch_shipped_fp8_cosine": 0.996423602104187,
+   "block_graph_fp8_ms": 170.65062001347542,
+   "block_graph_fp8_cosine": 0.9959548115730286,
+   "block_graph_full_precision_ms": 315.4666209593415,
+   "block_graph_full_precision_cosine": 0.9998005628585815
+  },
+  "0.75": {
+   "pytorch_bf16_ref_ms": 254.31892997585237,
+   "pytorch_shipped_fp8_ms": 172.70924313925207,
+   "pytorch_shipped_fp8_cosine": 0.9968764781951904,
+   "block_graph_fp8_ms": 171.47300206124783,
+   "block_graph_fp8_cosine": 0.9969892501831055,
+   "block_graph_full_precision_ms": 317.4727591685951,
+   "block_graph_full_precision_cosine": 0.9998437166213989
+  },
+  "0.5": {
+   "pytorch_bf16_ref_ms": 255.8645629324019,
+   "pytorch_shipped_fp8_ms": 173.97263902239501,
+   "pytorch_shipped_fp8_cosine": 0.9994152784347534,
+   "block_graph_fp8_ms": 172.8215089533478,
+   "block_graph_fp8_cosine": 0.9994410276412964,
+   "block_graph_full_precision_ms": 319.9753959197551,
+   "block_graph_full_precision_cosine": 0.999978244304657
+  },
+  "0.25": {
+   "pytorch_bf16_ref_ms": 257.6476561371237,
+   "pytorch_shipped_fp8_ms": 175.25844904594123,
+   "pytorch_shipped_fp8_cosine": 0.9999098777770996,
+   "block_graph_fp8_ms": 173.754540970549,
+   "block_graph_fp8_cosine": 0.9999195337295532,
+   "block_graph_full_precision_ms": 321.8334708362818,
+   "block_graph_full_precision_cosine": 0.9999967813491821
+  }
+ },
+ "levels": {
+  "whole_card": {
+   "free_before_bytes": 101343166464,
+   "use_reserve": true,
+   "num_resident_blocks": 34,
+   "step_ms": [
+    391.51070499792695,
+    164.76947790943086,
+    170.45274307020009,
+    172.01194493100047,
+    172.21337696537375,
+    172.3642630968243,
+    172.61732183396816,
+    172.71189182065427,
+    172.898966120556
+   ],
+   "steady_step_ms_median": 172.3642630968243,
+   "mid_sample": {
+    "weights_bytes": 9353297920,
+    "weight_ring_bytes": 0,
+    "workspace_bytes": 731906048,
+    "library_bytes": 67108864,
+    "exportable_bytes": 0,
+    "unclassified_bytes": 0,
+    "spare_bytes": 0,
+    "peak_bytes": 10152312832,
+    "driver_calls": 915,
+    "refused": 0,
+    "reclaimed_bytes": 0,
+    "kernel_fallback_bytes": 0,
+    "free_bytes": 90842726400,
+    "context_allocated_bytes": 10223616000
+   },
+   "late_sample": {
+    "weights_bytes": 9353297920,
+    "weight_ring_bytes": 0,
+    "workspace_bytes": 731906048,
+    "library_bytes": 67108864,
+    "exportable_bytes": 0,
+    "unclassified_bytes": 0,
+    "spare_bytes": 0,
+    "peak_bytes": 10152312832,
+    "driver_calls": 915,
+    "refused": 0,
+    "reclaimed_bytes": 0,
+    "kernel_fallback_bytes": 0,
+    "free_bytes": 90842726400,
+    "context_allocated_bytes": 10223616000
+   },
+   "parked_sample": null,
+   "resumed_max_abs_difference": null,
+   "end_pool": {
+    "weights_bytes": 9353297920,
+    "weight_ring_bytes": 0,
+    "workspace_bytes": 731906048,
+    "library_bytes": 67108864,
+    "exportable_bytes": 0,
+    "unclassified_bytes": 0,
+    "spare_bytes": 0,
+    "peak_bytes": 10152312832,
+    "driver_calls": 915,
+    "refused": 0,
+    "reclaimed_bytes": 0,
+    "kernel_fallback_bytes": 0,
+    "free_bytes": 90842726400,
+    "context_allocated_bytes": 10223616000
+   }
+  },
+  "6gib_left": {
+   "free_before_bytes": 5829099520,
+   "use_reserve": true,
+   "num_resident_blocks": 0,
+   "step_ms": [
+    433.3993240725249,
+    186.51955807581544,
+    186.67556415311992,
+    252.24478892050683,
+    184.7537129651755,
+    183.50758403539658,
+    183.17023408599198,
+    183.40649199672043,
+    183.4786389954388
+   ],
+   "steady_step_ms_median": 184.7537129651755,
+   "mid_sample": {
+    "weights_bytes": 4286578688,
+    "weight_ring_bytes": 301989888,
+    "workspace_bytes": 731906048,
+    "library_bytes": 67108864,
+    "exportable_bytes": 0,
+    "unclassified_bytes": 0,
+    "spare_bytes": 0,
+    "peak_bytes": 5689573376,
+    "driver_calls": 2503,
+    "refused": 0,
+    "reclaimed_bytes": 167772160,
+    "kernel_fallback_bytes": 0,
+    "free_bytes": 82903040,
+    "context_allocated_bytes": 5458886656
+   },
+   "late_sample": {
+    "weights_bytes": 4286578688,
+    "weight_ring_bytes": 301989888,
+    "workspace_bytes": 731906048,
+    "library_bytes": 67108864,
+    "exportable_bytes": 0,
+    "unclassified_bytes": 0,
+    "spare_bytes": 0,
+    "peak_bytes": 5689573376,
+    "driver_calls": 2503,
+    "refused": 0,
+    "reclaimed_bytes": 167772160,
+    "kernel_fallback_bytes": 0,
+    "free_bytes": 82903040,
+    "context_allocated_bytes": 5458886656
+   },
+   "parked_sample": null,
+   "resumed_max_abs_difference": null,
+   "end_pool": {
+    "weights_bytes": 4286578688,
+    "weight_ring_bytes": 301989888,
+    "workspace_bytes": 731906048,
+    "library_bytes": 67108864,
+    "exportable_bytes": 0,
+    "unclassified_bytes": 0,
+    "spare_bytes": 0,
+    "peak_bytes": 5689573376,
+    "driver_calls": 2503,
+    "refused": 0,
+    "reclaimed_bytes": 167772160,
+    "kernel_fallback_bytes": 0,
+    "free_bytes": 82903040,
+    "context_allocated_bytes": 5458886656
+   }
+  },
+  "2.5gib_left_unreserved": {
+   "free_before_bytes": 2071003136,
+   "use_reserve": false,
+   "num_resident_blocks": 0,
+   "step_ms": [
+    998.9971220493317,
+    323.0840750038624,
+    323.05389805696905,
+    322.9670140426606,
+    322.7548520080745,
+    324.322602013126,
+    323.18819407373667,
+    322.93985318392515,
+    323.1436300557107
+   ],
+   "steady_step_ms_median": 323.0840750038624,
+   "mid_sample": {
+    "weights_bytes": 369098752,
+    "weight_ring_bytes": 417333248,
+    "workspace_bytes": 731906048,
+    "library_bytes": 67108864,
+    "exportable_bytes": 0,
+    "unclassified_bytes": 0,
+    "spare_bytes": 0,
+    "peak_bytes": 1904214016,
+    "driver_calls": 25814,
+    "refused": 0,
+    "reclaimed_bytes": 935329792,
+    "kernel_fallback_bytes": 0,
+    "free_bytes": 118554624,
+    "context_allocated_bytes": 1656750080
+   },
+   "late_sample": {
+    "weights_bytes": 369098752,
+    "weight_ring_bytes": 417333248,
+    "workspace_bytes": 731906048,
+    "library_bytes": 67108864,
+    "exportable_bytes": 0,
+    "unclassified_bytes": 0,
+    "spare_bytes": 0,
+    "peak_bytes": 1904214016,
+    "driver_calls": 25814,
+    "refused": 0,
+    "reclaimed_bytes": 935329792,
+    "kernel_fallback_bytes": 0,
+    "free_bytes": 118554624,
+    "context_allocated_bytes": 1656750080
+   },
+   "parked_sample": {
+    "weights_bytes": 0,
+    "weight_ring_bytes": 0,
+    "workspace_bytes": 0,
+    "library_bytes": 67108864,
+    "exportable_bytes": 0,
+    "unclassified_bytes": 0,
+    "spare_bytes": 0,
+    "peak_bytes": 1904214016,
+    "driver_calls": 30825,
+    "refused": 0,
+    "reclaimed_bytes": 935329792,
+    "kernel_fallback_bytes": 0,
+    "free_bytes": 1636892672,
+    "context_allocated_bytes": 138412032
+   },
+   "resumed_max_abs_difference": 0.0,
+   "end_pool": {
+    "weights_bytes": 369098752,
+    "weight_ring_bytes": 400556032,
+    "workspace_bytes": 731906048,
+    "library_bytes": 67108864,
+    "exportable_bytes": 0,
+    "unclassified_bytes": 0,
+    "spare_bytes": 0,
+    "peak_bytes": 1904214016,
+    "driver_calls": 55597,
+    "refused": 0,
+    "reclaimed_bytes": 935329792,
+    "kernel_fallback_bytes": 0,
+    "free_bytes": 135331840,
+    "context_allocated_bytes": 1639972864
+   }
+  }
+ },
+ "against_whole_card": {
+  "6gib_left": {
+   "equal": true,
+   "max_abs_difference": 0.0
+  },
+  "2.5gib_left_unreserved": {
+   "equal": true,
+   "max_abs_difference": 0.0
+  }
+ },
+ "failures": [],
+ "passed": true
+}
