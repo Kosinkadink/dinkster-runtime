@@ -1,0 +1,106 @@
+{
+  "workflow": "MiniMax-H3 text to video with audio, the stock template (blueprints/Image to Video (MiniMax H3).json) with no keyframes, 2 s at 1344x768, 20 steps",
+  "date_utc": "2026-12-13T04:08:26Z",
+  "command": "benches/comfy_server/fidelity.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow benches/comfy_server/workflows/minimax_h3.json --reference minimax_h3_fl2va_bf16.safetensors --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --port 8499 --set sigmas.steps=1 --set 'unet.unet_name=\"minimax_h3_fl2va_int8_convrot.safetensors\"' --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_head.so --context-windows 4,1 --runtime-left-gib 8 --runtime-left-gib 3.85 --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/smoke/fid_win_head.json",
+  "reference_checkpoint": "minimax_h3_fl2va_bf16.safetensors",
+  "checkpoint": "minimax_h3_fl2va_int8_convrot.safetensors",
+  "lora": null,
+  "context_windows": {
+    "length": 4,
+    "overlap": 1,
+    "dim": 2
+  },
+  "runtime_pool": {
+    "runtime": {
+      "weights_bytes": 19509805056,
+      "weight_ring_bytes": 0,
+      "workspace_bytes": 2956984320,
+      "library_bytes": 134217728,
+      "exportable_bytes": 0,
+      "unclassified_bytes": 0,
+      "spare_bytes": 0,
+      "peak_bytes": 33225179136,
+      "driver_calls": 4609,
+      "refused": 0,
+      "reclaimed_bytes": 0,
+      "kernel_fallback_bytes": 0,
+      "free_bytes": 63823020032,
+      "context_allocated_bytes": 22670213120
+    },
+    "runtime_8gib_left": {
+      "weights_bytes": 5114953728,
+      "weight_ring_bytes": 603979776,
+      "workspace_bytes": 1486880768,
+      "library_bytes": 134217728,
+      "exportable_bytes": 0,
+      "unclassified_bytes": 0,
+      "spare_bytes": 0,
+      "peak_bytes": 7524581376,
+      "driver_calls": 37792,
+      "refused": 0,
+      "reclaimed_bytes": 7470055424,
+      "kernel_fallback_bytes": 0,
+      "free_bytes": 175177728,
+      "context_allocated_bytes": 7409238016
+    },
+    "runtime_3.85gib_left": {
+      "weights_bytes": 6291456,
+      "weight_ring_bytes": 805306368,
+      "workspace_bytes": 1321205760,
+      "library_bytes": 134217728,
+      "exportable_bytes": 0,
+      "unclassified_bytes": 0,
+      "spare_bytes": 0,
+      "peak_bytes": 3095396352,
+      "driver_calls": 36641,
+      "refused": 0,
+      "reclaimed_bytes": 3040870400,
+      "kernel_fallback_bytes": 0,
+      "free_bytes": 793837568,
+      "context_allocated_bytes": 2336227328
+    }
+  },
+  "seed": 1064,
+  "fidelity": {
+    "comfy": [
+      {
+        "cosine_similarity": 0.9987193628629064,
+        "relative_rms_error": 0.05133875792123791
+      },
+      {
+        "cosine_similarity": 0.9975236665547708,
+        "relative_rms_error": 0.07090836965247813
+      }
+    ],
+    "runtime": [
+      {
+        "cosine_similarity": 0.9995207753816407,
+        "relative_rms_error": 0.031074614575891977
+      },
+      {
+        "cosine_similarity": 0.998155333707414,
+        "relative_rms_error": 0.06482691266810026
+      }
+    ],
+    "runtime_8gib_left": [
+      {
+        "cosine_similarity": 0.9995207753816407,
+        "relative_rms_error": 0.031074614575891977
+      },
+      {
+        "cosine_similarity": 0.998155333707414,
+        "relative_rms_error": 0.06482691266810026
+      }
+    ],
+    "runtime_3.85gib_left": [
+      {
+        "cosine_similarity": 0.9995207753816407,
+        "relative_rms_error": 0.031074614575891977
+      },
+      {
+        "cosine_similarity": 0.998155333707414,
+        "relative_rms_error": 0.06482691266810026
+      }
+    ]
+  }
+}

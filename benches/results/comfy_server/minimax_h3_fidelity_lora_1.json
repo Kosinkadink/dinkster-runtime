@@ -1,12 +1,47 @@
 {
   "workflow": "MiniMax-H3 text to video with audio, the stock template (blueprints/Image to Video (MiniMax H3).json) with no keyframes, 2 s at 1344x768, 20 steps",
-  "date_utc": "2026-12-12T17:29:16Z",
-  "command": "benches/comfy_server/fidelity.py --comfy-dir ../ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow benches/comfy_server/workflows/minimax_h3.json --reference minimax_h3_fl2va_bf16.safetensors --ffi-lib ../scratch/arena/lib_x29.so --port 8299 --set sigmas.steps=1 --set 'unet.unet_name=\"minimax_h3_fl2va_int8_convrot.safetensors\"' --lora ../scratch/loras/h3_random_rank16.safetensors --lora-strength 1.0 --out benches/results/comfy_server/minimax_h3_fidelity_lora_1.json",
+  "date_utc": "2026-12-13T05:00:19Z",
+  "command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/fidelity.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/workflows/minimax_h3.json --reference minimax_h3_fl2va_bf16.safetensors --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_head.so --port 8499 --set sigmas.steps=1 --set 'unet.unet_name=\"minimax_h3_fl2va_int8_convrot.safetensors\"' --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_fidelity_lora_1.json --lora /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/scratch/loras/h3_random_rank16.safetensors --lora-strength 1.0 --runtime-left-gib 8",
   "reference_checkpoint": "minimax_h3_fl2va_bf16.safetensors",
   "checkpoint": "minimax_h3_fl2va_int8_convrot.safetensors",
   "lora": {
     "file": "h3_random_rank16.safetensors",
     "strength": 1.0
+  },
+  "context_windows": null,
+  "runtime_pool": {
+    "runtime": {
+      "weights_bytes": 19660800000,
+      "weight_ring_bytes": 0,
+      "workspace_bytes": 6549405696,
+      "library_bytes": 134217728,
+      "exportable_bytes": 0,
+      "unclassified_bytes": 0,
+      "spare_bytes": 0,
+      "peak_bytes": 33378271232,
+      "driver_calls": 4948,
+      "refused": 0,
+      "reclaimed_bytes": 0,
+      "kernel_fallback_bytes": 0,
+      "free_bytes": 60079603712,
+      "context_allocated_bytes": 26413629440
+    },
+    "runtime_8gib_left": {
+      "weights_bytes": 4192206848,
+      "weight_ring_bytes": 671088640,
+      "workspace_bytes": 2332033024,
+      "library_bytes": 134217728,
+      "exportable_bytes": 0,
+      "unclassified_bytes": 0,
+      "spare_bytes": 0,
+      "peak_bytes": 7524581376,
+      "driver_calls": 39307,
+      "refused": 0,
+      "reclaimed_bytes": 7470055424,
+      "kernel_fallback_bytes": 0,
+      "free_bytes": 185663488,
+      "context_allocated_bytes": 7398752256
+    }
   },
   "seed": 1064,
   "fidelity": {
@@ -28,6 +63,16 @@
       {
         "cosine_similarity": 0.978367252375375,
         "relative_rms_error": 0.20817075475118563
+      }
+    ],
+    "runtime_8gib_left": [
+      {
+        "cosine_similarity": 0.9993398301470384,
+        "relative_rms_error": 0.03678962302840695
+      },
+      {
+        "cosine_similarity": 0.9863539592608759,
+        "relative_rms_error": 0.16635028915331931
       }
     ]
   }
