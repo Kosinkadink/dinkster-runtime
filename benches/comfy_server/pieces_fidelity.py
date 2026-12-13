@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Compares the MiniMax-H3 text encoder and VAE decoders run by dinkster-runtime with
+ComfyUI's own, in the real ComfyUI server.
+
+Every run routes the diffusion model through dinkster-runtime and samples one step, so the
+sampler's latent is the same wherever the text encoder's output is the same. The first run
+routes nothing else. Each further run routes one more piece, named by the workflow's
+`text_encoder_loader`, `video_vae_loader` or `audio_vae_loader`, and its output is compared
+with the first run's:
+
+- the text encoder's conditioning,
+- the frames the video VAE decodes,
+- the waveform the audio VAE decodes.
+
+The receipt has, for each piece, the cosine similarity with ComfyUI's output and the root
+mean square error relative to the root mean square of ComfyUI's output, and the state of the
+runtime's device memory pool after the run.
+
+    pieces_fidelity.py --comfy-dir ~/ComfyUI --models-dir ~/Models --workflow workflows/minimax_h3.json \
+        --conditioning-node cond --frames-node decode_video --audio-node decode_audio \
+        --ffi-lib target/release/libdinkster_ffi.so --out results/comfy_server/minimax_h3_pieces_fidelity.json
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+import torch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from client import routed  # noqa: E402
+from fidelity import ancestors, run_side  # noqa: E402
+
+# Workflow key that routes a piece, and the saved tensor that is the piece's output.
+PIECES = {"text_encoder": ("text_encoder_loader", 0), "video_vae": ("video_vae_loader", 1), "audio_vae": ("audio_vae_loader", 2)}
+
+
+def pieces_prompt(spec: dict, args: argparse.Namespace) -> dict:
+    prompt = routed(spec)
+    save = {
+        "class_type": "DinksterSaveWorkflowTensors",
+        "inputs": {
+            "conditioning": [args.conditioning_node, 0],
+            "images": [args.frames_node, 0],
+            "audio": [args.audio_node, 0],
+            "filename": "fidelity.safetensors",
+        },
+    }
+    keep = set().union(*(ancestors(prompt, n) for n in (args.conditioning_node, args.frames_node, args.audio_node)))
+    prompt = {k: v for k, v in prompt.items() if k in keep}
+    prompt["fidelity_save"] = save
+    return prompt
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--comfy-dir", required=True)
+    ap.add_argument("--models-dir", required=True)
+    ap.add_argument("--workflow", required=True)
+    ap.add_argument("--conditioning-node", required=True, help="node whose first output is the conditioning")
+    ap.add_argument("--frames-node", required=True, help="the video VAE's decode node")
+    ap.add_argument("--audio-node", required=True, help="the audio VAE's decode node")
+    ap.add_argument("--ffi-lib", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--python", default=sys.executable)
+    ap.add_argument("--port", type=int, default=8199)
+    ap.add_argument("--seed", type=int, default=1064)
+    ap.add_argument("--left-gib", type=float, default=None, help="device memory to leave free; the whole card when omitted")
+    ap.add_argument("--runtime-python", default=str(HERE.parent.parent / "python"))
+    ap.add_argument("--set", action="append", default=[], metavar="NODE.INPUT=VALUE", help="override a workflow input, JSON value")
+    args = ap.parse_args()
+    args.pool_stats = True
+
+    spec = json.loads(Path(args.workflow).read_text())
+    for item in args.set:
+        target, value = item.split("=", 1)
+        node_id, input_name = target.split(".", 1)
+        spec["prompt"][node_id]["inputs"][input_name] = json.loads(value)
+    seed_node, seed_input = spec["seed"]
+    spec["prompt"][seed_node]["inputs"][seed_input] = args.seed
+    missing = [key for key, _ in PIECES.values() if key not in spec]
+    if missing:
+        raise SystemExit(f"the workflow does not name: {', '.join(missing)}")
+
+    out = Path(args.out).resolve()
+    log_dir = out.parent / (out.stem + "_logs")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    paths_yaml = log_dir / "extra_model_paths.yaml"
+    paths_yaml.write_text(
+        "bench:\n"
+        f"  base_path: {Path(args.models_dir).resolve()}\n"
+        "  diffusion_models: diffusion_models\n  text_encoders: text_encoders\n  vae: vae\n  loras: loras\n  checkpoints: checkpoints\n  latent_upscale_models: latent_upscale_models\n"
+        "route:\n"
+        f"  custom_nodes: {HERE / 'custom_nodes'}\n"
+    )
+
+    def run(name: str, route_keys: list[str]) -> tuple[list[torch.Tensor], dict | None]:
+        side_spec = {k: v for k, v in spec.items() if k not in {key for key, _ in PIECES.values()} or k in route_keys}
+        prompt = pieces_prompt(side_spec, args)
+        tensors, pool = asyncio.run(run_side(args, prompt, paths_yaml, log_dir / f"{name}.server.log", "runtime", args.left_gib))
+        print(f"{name}: tensors of {[t.numel() for t in tensors]} values", flush=True)
+        return tensors, pool
+
+    reference, _ = run("comfy_pieces", [])
+    result = {}
+    pools = {}
+    for name, (key, index) in PIECES.items():
+        tensors, pools[name] = run(name, [key])
+        x, ref = tensors[index], reference[index]
+        if x.numel() != ref.numel():
+            raise SystemExit(f"{name}: {x.numel()} values against ComfyUI's {ref.numel()}")
+        result[name] = {
+            "cosine_similarity": float(torch.dot(x, ref) / (x.norm() * ref.norm())),
+            "relative_rms_error": float((x - ref).norm() / ref.norm()),
+        }
+        print(f"{name}: cosine similarity {result[name]['cosine_similarity']:.6f}, relative error {result[name]['relative_rms_error']:.4f}", flush=True)
+
+    out.write_text(json.dumps({
+        "workflow": spec.get("name"),
+        "device_memory_left_gib": args.left_gib,
+        "compared_with": "ComfyUI's own text encoder and VAEs, with the diffusion model routed through dinkster-runtime in every run",
+        "pieces": result,
+        "runtime_pool": pools,
+    }, indent=1) + "\n")
+    print("->", out)
+
+
+if __name__ == "__main__":
+    main()

@@ -119,6 +119,39 @@ class DinksterSaveLatentTensors:
 
 
 
+class DinksterSaveWorkflowTensors:
+    """Saves a workflow's conditioning, decoded frames and decoded audio for
+    `benches/comfy_server/pieces_fidelity.py`, in the file format of
+    `DinksterSaveLatentTensors`: `tensor_0` the conditioning, `tensor_1` the frames,
+    `tensor_2` the waveform."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "conditioning": ("CONDITIONING",),
+                "images": ("IMAGE",),
+                "audio": ("AUDIO",),
+                "filename": ("STRING", {"default": "fidelity.safetensors"}),
+            }
+        }
+
+    RETURN_TYPES = ()
+    FUNCTION = "save"
+    OUTPUT_NODE = True
+    CATEGORY = "benchmark"
+
+    def save(self, conditioning, images, audio, filename):
+        from safetensors.torch import save_file
+
+        tensors = [conditioning[0][0], images, audio["waveform"]]
+        save_file(
+            {f"tensor_{i}": t.detach().float().cpu().contiguous() for i, t in enumerate(tensors)},
+            os.path.join(folder_paths.get_output_directory(), filename),
+        )
+        return {}
+
+
 def _register_pool_stats_route():
     from aiohttp import web
     from server import PromptServer
@@ -146,10 +179,12 @@ NODE_CLASS_MAPPINGS = {
     "DinksterRuntimeRouteTextEncoder": DinksterRuntimeRouteTextEncoder,
     "DinksterRuntimeRouteVae": DinksterRuntimeRouteVae,
     "DinksterSaveLatentTensors": DinksterSaveLatentTensors,
+    "DinksterSaveWorkflowTensors": DinksterSaveWorkflowTensors,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "DinksterRuntimeRoute": "Route Model Through dinkster-runtime",
     "DinksterRuntimeRouteTextEncoder": "Route Text Encoder Through dinkster-runtime",
     "DinksterRuntimeRouteVae": "Route VAE Decode Through dinkster-runtime",
     "DinksterSaveLatentTensors": "Save Latent Tensors For Fidelity",
+    "DinksterSaveWorkflowTensors": "Save Conditioning, Frames And Audio For Fidelity",
 }
