@@ -1,0 +1,84 @@
+{
+  "checkpoint": "/home/kosin/Dinkster/Models/diffusion_models/minimax_h3_fl2va_bf16.safetensors",
+  "lora": "/home/kosin/Dinkster/Models/loras/ComfyUI2/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+  "strength": 1.0,
+  "layers": {
+    "blocks.0.attn.qkv_proj": {
+      "weight_dtype": "torch.bfloat16",
+      "weight_rms": 0.08398620784282684,
+      "update_rms": 5.8080058806808665e-05,
+      "update_largest": 0.000572183053009212,
+      "share_of_entries_that_moved": 0.20346173644065857,
+      "norm_moved_over_norm_update": 0.8955058455467224,
+      "cosine_moved_and_update": 0.7221164107322693,
+      "outputs_norm_ratio": 0.8884851336479187,
+      "outputs_cosine": 0.7233316898345947
+    },
+    "blocks.7.attn.qkv_proj": {
+      "weight_dtype": "torch.bfloat16",
+      "weight_rms": 0.1116163358092308,
+      "update_rms": 8.734202310733963e-06,
+      "update_largest": 0.00013559737999457866,
+      "share_of_entries_that_moved": 0.0200926773250103,
+      "norm_moved_over_norm_update": 0.3392544984817505,
+      "cosine_moved_and_update": 0.2547885775566101,
+      "outputs_norm_ratio": 0.3109731674194336,
+      "outputs_cosine": 0.26000553369522095
+    },
+    "blocks.7.attn.out_proj": {
+      "weight_dtype": "torch.bfloat16",
+      "weight_rms": 0.11568457633256912,
+      "update_rms": 7.563312465208583e-06,
+      "update_largest": 9.070241503650323e-05,
+      "share_of_entries_that_moved": 0.01713922806084156,
+      "norm_moved_over_norm_update": 0.2719840407371521,
+      "cosine_moved_and_update": 0.20409178733825684,
+      "outputs_norm_ratio": 0.2698269784450531,
+      "outputs_cosine": 0.20303800702095032
+    },
+    "blocks.7.mlp.fc1": {
+      "weight_dtype": "torch.bfloat16",
+      "weight_rms": 0.15501584112644196,
+      "update_rms": 1.0856650078494567e-05,
+      "update_largest": 0.00016421620966866612,
+      "share_of_entries_that_moved": 0.01591898500919342,
+      "norm_moved_over_norm_update": 0.29008275270462036,
+      "cosine_moved_and_update": 0.2176731526851654,
+      "outputs_norm_ratio": 0.2700600028038025,
+      "outputs_cosine": 0.2235713005065918
+    },
+    "blocks.7.mlp.fc2": {
+      "weight_dtype": "torch.bfloat16",
+      "weight_rms": 0.15696345269680023,
+      "update_rms": 6.288229997153394e-06,
+      "update_largest": 5.3942629165248945e-05,
+      "share_of_entries_that_moved": 0.010545704513788223,
+      "norm_moved_over_norm_update": 0.18989023566246033,
+      "cosine_moved_and_update": 0.14223365485668182,
+      "outputs_norm_ratio": 0.19048848748207092,
+      "outputs_cosine": 0.14202621579170227
+    },
+    "blocks.25.mlp.fc1": {
+      "weight_dtype": "torch.bfloat16",
+      "weight_rms": 0.165491983294487,
+      "update_rms": 2.0087469238205813e-05,
+      "update_largest": 0.0002787470002658665,
+      "share_of_entries_that_moved": 0.025861473754048347,
+      "norm_moved_over_norm_update": 0.38192275166511536,
+      "cosine_moved_and_update": 0.28697261214256287,
+      "outputs_norm_ratio": 0.3493352234363556,
+      "outputs_cosine": 0.3068084716796875
+    },
+    "blocks.49.attn.qkv_proj": {
+      "weight_dtype": "torch.bfloat16",
+      "weight_rms": 0.1385846585035324,
+      "update_rms": 0.00018878660921473056,
+      "update_largest": 0.003903644159436226,
+      "share_of_entries_that_moved": 0.2650913894176483,
+      "norm_moved_over_norm_update": 0.9954604506492615,
+      "cosine_moved_and_update": 0.88414067029953,
+      "outputs_norm_ratio": 0.9597734212875366,
+      "outputs_cosine": 0.8726211786270142
+    }
+  }
+}

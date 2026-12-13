@@ -365,6 +365,13 @@ pub struct CompiledBypassSite {
 
 const SCALES_RING_SLOTS: usize = 256;
 
+/// Rows of a site's input one pair of adapter products is run on. A model runs a site on
+/// all of a sequence's rows or on a tile of them, as its workspace allows, and the library
+/// that multiplies does not round the same way at every row count; run on runs of this many
+/// rows, a site gives the same values however the model tiles it, as long as its tiles are
+/// multiples of this.
+const HOOK_ROW_CHUNK: usize = 1024;
+
 /// GPU-resident fused Bypass Adapter Hook Runtime.
 pub struct AdapterHookRuntime {
     backend: Arc<CudaBackend>,
@@ -720,6 +727,26 @@ impl AdapterHookRuntime {
         mask_has_lane_dim: bool,
     ) -> Result<()> {
         if (site.adapter_mask & self.active_bitmask) == 0 {
+            return Ok(());
+        }
+        if b_lanes == 1 && spatial_mask_f32.is_null() && s_tokens > HOOK_ROW_CHUNK {
+            let (in_row, out_row) = (site.in_features * 2, site.out_features * 2);
+            let mut row = 0usize;
+            while row < s_tokens {
+                let rows = (s_tokens - row).min(HOOK_ROW_CHUNK);
+                self.exec_compiled_site_bf16(
+                    site,
+                    (x_bf16 as *const u8).add(row * in_row) as *const c_void,
+                    (y_bf16 as *mut u8).add(row * out_row) as *mut c_void,
+                    mid_scratch_bf16,
+                    1,
+                    lane_offset,
+                    rows,
+                    std::ptr::null(),
+                    mask_has_lane_dim,
+                )?;
+                row += rows;
+            }
             return Ok(());
         }
         let m = b_lanes * s_tokens;

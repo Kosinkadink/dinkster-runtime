@@ -672,17 +672,24 @@ pub fn note_linear_row_tile_scratch(backend: &CudaBackend, spec: &LinearSpec, m:
     }
 }
 
+/// The most of an output one row tile of a weight matrix is multiplied into before it is
+/// copied to its columns. A tile is as many weight rows as the ring holds, but no more than
+/// fill this: at a level where a matrix does not fit the ring, a tile of the output as wide
+/// as the ring allows would take several times the ring.
+const ROW_TILE_OUTPUT_BYTES: usize = 64 << 20;
+
 /// An upper bound of the kernel workspace `exec_linear_row_tiles` takes for `m` rows of
-/// `n` outputs: the kernel's own scratch, the whole output, a tile of it, and per-row parts.
+/// `n` outputs: the kernel's own scratch, a tile of the output, and per-row parts.
 fn row_tile_scratch_bytes(m: usize, n: usize) -> usize {
-    (64 << 20) + 2 * (m * n * 2 + 4096) + 2 * (n * 4 + 4096)
+    (64 << 20) + ROW_TILE_OUTPUT_BYTES.max(m * 16 * 2).min(m * n * 2) + 4096 + 2 * (n * 4 + 4096)
 }
 
 /// Runs a linear layer whose weight matrix is larger than the device memory it is streamed
 /// through, `at_once` bytes of the matrix at a time: each run of output rows is announced,
-/// multiplied into a tile of the output, and the tile copied into its columns. The output
-/// and the small per-row parts of the operation are staged in the backend's kernel
-/// workspace, and the epilogue runs once on the whole output.
+/// multiplied into a tile of the output, and the tile copied into its columns. The tile and
+/// the small per-row parts of the operation are staged in the backend's kernel workspace.
+/// The output is assembled where the layer's ordinary path puts it: in `out` when there is
+/// no epilogue, else in the caller's activation scratch, and the epilogue runs once on it.
 #[allow(clippy::too_many_arguments)]
 unsafe fn exec_linear_row_tiles(
     backend: &CudaBackend,
@@ -739,7 +746,9 @@ unsafe fn exec_linear_row_tiles(
             ),
             _ => bail!("this layer cannot be run in row tiles at activation type {act_dtype:?}"),
         };
-    let tile_n = ((at_once / row_bytes) & !15).min(n);
+    let tile_n = ((at_once / row_bytes) & !15)
+        .min((ROW_TILE_OUTPUT_BYTES / (m * elem).max(1)).max(16) & !15)
+        .min(n);
     if tile_n == 0 {
         bail!(
             "16 rows of a {n} x {k} weight matrix do not fit the {} MiB of device memory left for streaming weights",
@@ -748,8 +757,8 @@ unsafe fn exec_linear_row_tiles(
     }
     let is_int8 = matches!(&spec.encoding, LinearEncoding::Int8ConvRot { .. });
     let out_code = act_dtype.gemm_code();
-    // The kernel workspace: the fused kernel's own scratch, the whole output, one tile of
-    // it, and the per-row parts.
+    // The kernel workspace: the fused kernel's own scratch, one tile of the output, and the
+    // per-row parts.
     let kernel_bytes = if is_int8 {
         align(
             dinkster_kernels::cutlass_workspace_bytes(|| {
@@ -788,14 +797,12 @@ unsafe fn exec_linear_row_tiles(
     } else {
         0
     };
-    let off_whole = kernel_bytes;
-    let off_tile = off_whole + align(m * n * elem);
+    let off_tile = kernel_bytes;
     let mut off_parts = [off_tile + align(m * tile_n * elem); 2];
     off_parts[1] = off_parts[0] + align(n * parts[0].map_or(0, |p| p.1));
     let total = off_parts[1] + align(n * parts[1].map_or(0, |p| p.1));
     let (ws, _) = backend.kernel_workspace(total)?;
     let ws = ws as *mut u8;
-    let whole = ws.add(off_whole) as *mut c_void;
     let tile = ws.add(off_tile) as *mut c_void;
     let mut staged = [std::ptr::null::<u8>(); 2];
     for (j, part) in parts.iter().enumerate() {
@@ -841,7 +848,7 @@ unsafe fn exec_linear_row_tiles(
             stream,
         );
         dk_set_cutlass_workspace(ws as *mut c_void, kernel_bytes);
-        std::ptr::null()
+        (std::ptr::null(), 0)
     } else {
         eval_dense_input_act_into(
             x,
@@ -854,7 +861,12 @@ unsafe fn exec_linear_row_tiles(
             scratch.act_buf,
             stream,
         )?
-        .0
+    };
+    let (x_eff, act_used) = x_eff;
+    let whole = if epilogue == EpilogueMode::None {
+        out
+    } else {
+        (scratch.act_buf as *mut u8).add(act_used) as *mut c_void
     };
 
     let mut r0 = 0usize;

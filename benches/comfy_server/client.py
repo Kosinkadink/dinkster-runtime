@@ -371,12 +371,22 @@ def summarize(runs: list[dict]) -> dict:
     }
 
 
+def tolerance_ms(comfy: dict, runtime: dict) -> float:
+    """How far apart two steady-step medians may be and still be called equal. With several
+    runs a side it is the larger min-to-max spread of the per-run medians. With one run a side
+    there is no spread, and it is 1% of the larger median (repository owner's ruling of
+    2026-12-12 for one run per level, comfy-vibe-station#2374)."""
+    per_run = [s["steady_step_ms_median_per_run"] for s in (comfy, runtime)]
+    if all(len(r) == 1 for r in per_run):
+        return 0.01 * max(comfy["steady_step_ms_median"], runtime["steady_step_ms_median"])
+    return max(max(r) - min(r) for r in per_run)
+
+
 def verdict(comfy: dict, runtime: dict) -> str:
-    """Faster or slower only when the medians differ by more than the larger min-to-max spread
-    of the per-run medians; otherwise equal."""
-    spread = max(max(s["steady_step_ms_median_per_run"]) - min(s["steady_step_ms_median_per_run"]) for s in (comfy, runtime))
+    """Faster or slower only when the medians differ by more than `tolerance_ms`; otherwise
+    equal."""
     diff = runtime["steady_step_ms_median"] - comfy["steady_step_ms_median"]
-    if abs(diff) <= spread:
+    if abs(diff) <= tolerance_ms(comfy, runtime):
         return "equal"
     return "runtime faster" if diff < 0 else "runtime slower"
 
@@ -465,7 +475,7 @@ def main() -> None:
         "runs": runs,
     }
     if set(sides) == {"comfy", "runtime"}:
-        receipt["verdict"] = verdict(summary["comfy"], summary["runtime"]) if args.runs >= 2 else "one run per side, no verdict"
+        receipt["verdict"] = verdict(summary["comfy"], summary["runtime"])
     out.write_text(json.dumps(receipt, indent=1) + "\n")
     for side, s in summary.items():
         print(f"{side}: steady step median {s['steady_step_ms_median']:.0f} ms (min {s['steady_step_ms_min']:.0f}, max {s['steady_step_ms_max']:.0f}) "

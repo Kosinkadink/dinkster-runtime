@@ -117,6 +117,8 @@ async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: s
     pool = None
     out_dir = Path(tempfile.mkdtemp(prefix="comfy_fidelity_out_"))
     cmd = [args.python, "main.py", "--port", str(args.port), "--extra-model-paths-config", str(paths_yaml), "--output-directory", str(out_dir)]
+    if side == "reference":
+        cmd += shlex.split(args.reference_server_args)
     server = subprocess.Popen(cmd, cwd=str(Path(args.comfy_dir).resolve()), env=env, stdout=open(log_path, "w"), stderr=subprocess.STDOUT, start_new_session=True)
     base = f"http://127.0.0.1:{args.port}"
     try:
@@ -174,6 +176,9 @@ def main() -> None:
     ap.add_argument("--models-dir", required=True)
     ap.add_argument("--workflow", required=True)
     ap.add_argument("--reference", required=True, help="full-precision checkpoint, as the model loader names it")
+    ap.add_argument("--reference-server-args", default="",
+                    help="extra arguments for the reference's ComfyUI server, such as --fp32-unet so a LoRA is added to "
+                         "32-bit weights and not rounded into the checkpoint's 16-bit ones")
     ap.add_argument("--ffi-lib", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--python", default=sys.executable)
@@ -183,6 +188,8 @@ def main() -> None:
     ap.add_argument("--lora-strength", type=float, default=1.0)
     ap.add_argument("--runtime-left-gib", type=float, action="append", default=[],
                     help="also run the runtime side with this much device memory left; may be given more than once")
+    ap.add_argument("--runtime-only", action="store_true",
+                    help="skip the reference and stock ComfyUI; only compare the runtime's levels with its whole-card output")
     ap.add_argument("--context-windows", metavar="LENGTH,OVERLAP",
                     help="every side samples in context windows over the latent's frames (ContextWindowsManual)")
     ap.add_argument("--runtime-python", default=str(HERE.parent.parent / "python"),
@@ -223,7 +230,8 @@ def main() -> None:
     latents = {}
     pools = {}
     # (name in the receipt, side, device memory left)
-    runs = [("reference", "reference", None), ("comfy", "comfy", None), ("runtime", "runtime", None)]
+    runs = [] if args.runtime_only else [("reference", "reference", None), ("comfy", "comfy", None)]
+    runs.append(("runtime", "runtime", None))
     runs += [(f"runtime_{left:g}gib_left", "runtime", left) for left in args.runtime_left_gib]
     for name, side, left in runs:
         side_spec = json.loads(json.dumps(spec))
@@ -234,7 +242,7 @@ def main() -> None:
         print(f"{name}: latent tensors of {[t.numel() for t in latents[name]]} values", flush=True)
 
     result = {}
-    for side in [name for name, _, _ in runs[1:]]:
+    for side in [name for name, _, _ in runs if name != "reference" and not args.runtime_only]:
         result[side] = [
             {
                 "cosine_similarity": float(torch.dot(x, ref) / (x.norm() * ref.norm())),
@@ -244,17 +252,34 @@ def main() -> None:
         ]
         for i, r in enumerate(result[side]):
             print(f"{side}, latent tensor {i}: cosine similarity {r['cosine_similarity']:.5f}, relative error {r['relative_rms_error']:.4f}")
+    # How much device memory is left decides where weights are, never what is computed: each
+    # level's output is compared with the whole card's value for value.
+    against_whole_card = {}
+    for side in [name for name, _, left in runs if left is not None]:
+        against_whole_card[side] = [
+            {
+                "equal": bool(torch.equal(x, whole)),
+                "max_abs_difference": float((x - whole).abs().max()),
+                "relative_rms_error": float((x - whole).norm() / whole.norm()),
+            }
+            for x, whole in zip(latents[side], latents["runtime"])
+        ]
+        for i, r in enumerate(against_whole_card[side]):
+            print(f"{side}, latent tensor {i}: {'equal to' if r['equal'] else 'DIFFERS from'} the whole card's, "
+                  f"largest difference {r['max_abs_difference']:.3g}, relative error {r['relative_rms_error']:.3g}")
     receipt = {
         "workflow": spec["name"],
         "date_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "command": shlex.join(sys.argv),
         "reference_checkpoint": args.reference,
+        "reference_server_args": args.reference_server_args,
         "checkpoint": spec["prompt"][spec["model_loader"]]["inputs"][file_input],
         "lora": {"file": lora[0], "strength": lora[1]} if lora else None,
         "context_windows": {"length": windows[0], "overlap": windows[1], "dim": 2} if windows else None,
         "runtime_pool": {name: pool for name, pool in pools.items() if pool is not None},
         "seed": args.seed,
         "fidelity": result,
+        "against_whole_card": against_whole_card,
     }
     out.write_text(json.dumps(receipt, indent=2) + "\n")
 

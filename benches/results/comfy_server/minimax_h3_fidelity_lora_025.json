@@ -1,12 +1,31 @@
 {
   "workflow": "MiniMax-H3 text to video with audio, the stock template (blueprints/Image to Video (MiniMax H3).json) with no keyframes, 2 s at 1344x768, 20 steps",
-  "date_utc": "2026-12-12T17:30:08Z",
-  "command": "benches/comfy_server/fidelity.py --comfy-dir ../ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow benches/comfy_server/workflows/minimax_h3.json --reference minimax_h3_fl2va_bf16.safetensors --ffi-lib ../scratch/arena/lib_x29.so --port 8299 --set sigmas.steps=1 --set 'unet.unet_name=\"minimax_h3_fl2va_int8_convrot.safetensors\"' --lora ../scratch/loras/h3_random_rank16.safetensors --lora-strength 0.25 --out benches/results/comfy_server/minimax_h3_fidelity_lora_025.json",
+  "date_utc": "2026-12-13T04:06:37Z",
+  "command": "benches/comfy_server/fidelity.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow benches/comfy_server/workflows/minimax_h3.json --reference minimax_h3_fl2va_bf16.safetensors --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --port 8499 --set sigmas.steps=1 --set 'unet.unet_name=\"minimax_h3_fl2va_int8_convrot.safetensors\"' --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_head.so --lora /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/scratch/loras/h3_random_rank16.safetensors --lora-strength 0.25 --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/smoke/fid_lora_025.json",
   "reference_checkpoint": "minimax_h3_fl2va_bf16.safetensors",
   "checkpoint": "minimax_h3_fl2va_int8_convrot.safetensors",
   "lora": {
     "file": "h3_random_rank16.safetensors",
     "strength": 0.25
+  },
+  "context_windows": null,
+  "runtime_pool": {
+    "runtime": {
+      "weights_bytes": 19660800000,
+      "weight_ring_bytes": 0,
+      "workspace_bytes": 6549405696,
+      "library_bytes": 134217728,
+      "exportable_bytes": 0,
+      "unclassified_bytes": 0,
+      "spare_bytes": 0,
+      "peak_bytes": 33378271232,
+      "driver_calls": 4948,
+      "refused": 0,
+      "reclaimed_bytes": 0,
+      "kernel_fallback_bytes": 0,
+      "free_bytes": 60079603712,
+      "context_allocated_bytes": 26413629440
+    }
   },
   "seed": 1064,
   "fidelity": {

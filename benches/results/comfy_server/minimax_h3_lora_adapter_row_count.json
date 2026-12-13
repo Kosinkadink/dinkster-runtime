@@ -1,0 +1,110 @@
+{
+ "what": "MiniMax-H3 int8, one step, whole card, LoRA at strength 1.0: adapter products run on 1024 rows at a time against the whole sequence; cosine similarity to the full-precision model with the same LoRA [video, audio]",
+ "library": "932d6e7 plus a measurement switch for the row count, not committed",
+ "runs": {
+  "rand_1064_0": {
+   "lora": "h3_random_rank16.safetensors",
+   "seed": 1064,
+   "rows": "whole sequence",
+   "runtime": [
+    0.9995437226621283,
+    0.978367252375375
+   ],
+   "stock_comfyui": [
+    0.9973434415414314,
+    0.9257684822185586
+   ]
+  },
+  "rand_1064_1024": {
+   "lora": "h3_random_rank16.safetensors",
+   "seed": 1064,
+   "rows": 1024,
+   "runtime": [
+    0.9994473692384475,
+    0.9725989843355939
+   ],
+   "stock_comfyui": [
+    0.9973434415414314,
+    0.9257684822185586
+   ]
+  },
+  "rand_424242_0": {
+   "lora": "h3_random_rank16.safetensors",
+   "seed": 424242,
+   "rows": "whole sequence",
+   "runtime": [
+    0.99947258960239,
+    0.991471469236
+   ],
+   "stock_comfyui": [
+    0.9940509465811252,
+    0.9883896634127702
+   ]
+  },
+  "rand_424242_1024": {
+   "lora": "h3_random_rank16.safetensors",
+   "seed": 424242,
+   "rows": 1024,
+   "runtime": [
+    0.9993512583794257,
+    0.9834858308384363
+   ],
+   "stock_comfyui": [
+    0.9940509465811252,
+    0.9883896634127702
+   ]
+  },
+  "rand_7_0": {
+   "lora": "h3_random_rank16.safetensors",
+   "seed": 7,
+   "rows": "whole sequence",
+   "runtime": [
+    0.999691590639145,
+    0.9938476003182095
+   ],
+   "stock_comfyui": [
+    0.9968052872445814,
+    0.9753204639499863
+   ]
+  },
+  "rand_7_1024": {
+   "lora": "h3_random_rank16.safetensors",
+   "seed": 7,
+   "rows": 1024,
+   "runtime": [
+    0.9996037609421572,
+    0.9957069557606357
+   ],
+   "stock_comfyui": [
+    0.9968052872445814,
+    0.9753204639499863
+   ]
+  },
+  "real_1064_0": {
+   "lora": "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+   "seed": 1064,
+   "rows": "whole sequence",
+   "runtime": [
+    0.7845160796813471,
+    0.8619292014994869
+   ],
+   "stock_comfyui": [
+    0.9931040941948441,
+    0.9945379014857285
+   ]
+  },
+  "real_1064_1024": {
+   "lora": "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+   "seed": 1064,
+   "rows": 1024,
+   "runtime": [
+    0.7847845203796784,
+    0.8789928301112526
+   ],
+   "stock_comfyui": [
+    0.9931040941948441,
+    0.9945379014857285
+   ]
+  }
+ }
+}

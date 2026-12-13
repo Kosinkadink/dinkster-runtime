@@ -17,8 +17,9 @@
 //! Nothing in a pass waits on the host: a copy that would overwrite a tail still in use is
 //! queued behind that block's completion event.
 //!
-//! When the device cannot hold a ring for the largest block, the arena streams by operation
-//! (`OpPaging`). Every block is then read through a ring smaller than the block: page `j` of
+//! When the device cannot hold a ring for the largest block, or holds one and no part of
+//! any block beside it, the arena streams by operation (`OpPaging`). Every block is then
+//! read through a ring that may be smaller than the block: page `j` of
 //! a block reads ring page `(first + j) % ring pages`, so each byte still has one address.
 //! The code that runs an operation announces its weights (`weights_in_use`) and the arena
 //! copies in the pages the ring does not hold, behind the completion of whatever read those
@@ -187,6 +188,11 @@ pub(crate) struct WeightArena {
     /// Under `DK_ARENA_TRACE=1`: when the pass began. Tracing waits for the device at both
     /// ends of a pass, which slows it slightly.
     trace: Option<std::time::Instant>,
+    /// Bytes copied while streaming by operation: queued before the operation that reads
+    /// them was announced, and queued when it was. Then what the trace has reported of each.
+    copied_ahead: std::cell::Cell<usize>,
+    copied_late: std::cell::Cell<usize>,
+    traced_copies: (usize, usize),
 }
 
 /// What passes of one shape have measured.
@@ -369,6 +375,9 @@ impl WeightArena {
             epoch: 0,
             transient: None,
             slack: env_usize("DK_ARENA_SLACK_MIB", DEFAULT_SLACK_MIB) << 20,
+            copied_ahead: std::cell::Cell::new(0),
+            copied_late: std::cell::Cell::new(0),
+            traced_copies: (0, 0),
             trace: (std::env::var("DK_ARENA_TRACE").as_deref() == Ok("1"))
                 .then(std::time::Instant::now),
         })
@@ -453,12 +462,25 @@ impl WeightArena {
     }
 
     /// What stays resident in `avail_bytes`. Blocks are streamed whole tails at a time
-    /// when a ring for that fits, and by operation when it does not.
+    /// while some of the model stays resident, and by operation when none of it does or no
+    /// ring for a whole tail fits.
     fn plan(&self, avail_bytes: usize) -> Result<Plan> {
         match self.plan_blocks(avail_bytes) {
+            // With no block resident every byte streams either way. By operation a copy
+            // waits for the operation that last read its pages and not for a whole block,
+            // so a ring too short for two tails does not hold the copies up.
+            Ok(plan) if self.streams_everything(&plan) => {
+                Ok(self.plan_by_op(avail_bytes).unwrap_or(plan))
+            }
             Ok(plan) => Ok(plan),
             Err(e) => self.plan_by_op(avail_bytes).ok_or(e),
         }
+    }
+
+    /// Whether `plan` keeps no block's bytes resident and streams each through the ring.
+    fn streams_everything(&self, plan: &Plan) -> bool {
+        plan.ring_pages > 0
+            && (0..self.dev.len()).all(|i| self.prefix_for(i, plan.tail_pages[i]) == 0)
     }
 
     /// Records which bytes of block `i` belong to one operation each: `(start, end)` in
@@ -613,6 +635,11 @@ impl WeightArena {
 
     /// Whether blocks are streamed by operation.
     #[inline]
+    #[cfg(test)]
+    pub(crate) fn bytes_copied_late(&self) -> usize {
+        self.copied_late.get()
+    }
+
     pub(crate) fn pages_by_op(&self) -> bool {
         self.by_op.is_some()
     }
@@ -1477,7 +1504,9 @@ impl WeightArena {
                 if f != NONE && (depends == NONE || f > depends) {
                     depends = f;
                 }
-                op.claim[rp_of(p)] = claim;
+                // An operation read again later in the pass has claimed the page already.
+                let held_for = &mut op.claim[rp_of(p)];
+                *held_for = (*held_for).max(claim);
                 p += 1;
                 continue;
             }
@@ -1504,6 +1533,8 @@ impl WeightArena {
                 ring.copy_from_host(rp_of(p) * op.small + (at - from), src, dma_stream, pinned)?;
                 at += src.len();
             }
+            let counter = if ahead { &self.copied_ahead } else { &self.copied_late };
+            counter.set(counter.get() + (to - from));
             for j in p..q {
                 let rp = rp_of(j);
                 op.content[rp] = Some((i as u32, j as u32));
@@ -1773,6 +1804,16 @@ impl WeightArena {
                     if rate > 0.0 { streamed as f64 / 1073741824.0 / rate * 1e3 } else { 0.0 },
                     rate
                 );
+                if let Some(op) = self.by_op.as_ref() {
+                    let (ahead, late) = (self.copied_ahead.get(), self.copied_late.get());
+                    eprintln!(
+                        "weight arena pass by operation: {} MiB copied before the operation that reads them was announced, {} MiB when it was; the pass {} the last one's order",
+                        (ahead - self.traced_copies.0) >> 20,
+                        (late - self.traced_copies.1) >> 20,
+                        if op.tape_ok { "followed" } else { "did not follow" }
+                    );
+                    self.traced_copies = (ahead, late);
+                }
             }
         }
         Ok(())

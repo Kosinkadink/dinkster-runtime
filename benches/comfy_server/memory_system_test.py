@@ -21,14 +21,18 @@ device memory left for weights. Then runs the single-step fidelity comparison
   at a time, and a model that fits are each checked for a right answer and not only for an
   answer.
 - At the four named levels the runtime's steady step is equal to or faster than ComfyUI's,
-  and not slower than the earlier figure for that level (`EARLIER_STEP_MS`). Two medians are
-  equal when they differ by no more than the larger min-to-max spread of the per-run medians,
-  as in `client.py`. Stock ComfyUI is measured once at each level and the runtime three
-  times, so the spread is the runtime's. At the further level the step time is reported,
+  and not slower than the earlier figure for that level (`EARLIER_STEP_MS`). Each side is
+  measured once at each level, and two medians are equal when they differ by no more than 1%
+  of the larger (`client.tolerance_ms`). At the further level the step time is reported,
   beside one run of stock ComfyUI there, which is not a condition and may not finish.
-- With a LoRA attached (`--lora`, strength 1.0), on the whole card and with 8 GiB left, the
-  pool held nothing unclassified, refused nothing, and single-step fidelity is no lower than
-  `--lora-floor` records for that level.
+- Reported, not a condition: the lowest level at which stock ComfyUI finishes, found to
+  0.1 GiB, and both sides' steady step there with the same verdict rule.
+- With a LoRA attached (`--lora`, strength 1.0), on the whole card, with 8 GiB left, and at
+  the further level, the pool held nothing unclassified, refused nothing, and single-step
+  fidelity is no lower than `--lora-floor` records.
+- With and without the LoRA, the runtime's single-step output with 8 GiB left and at the
+  further level is equal, value for value, to its output with the whole card: how much
+  device memory is left decides where weights are and never what is computed.
 - `crates/dinkster-models/src/minimax_h3.rs` and the adapter hooks it attaches contain no
   `VmmAllocation::alloc`, the model makes no use of free or budgeted device memory, and the streamer, arena, and workspace code its path goes
   through reads no budget, allocated, or free counter of the backend itself.
@@ -59,6 +63,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
+sys.path.insert(0, str(HERE))
+from client import tolerance_ms, verdict  # noqa: E402
 MODEL_SOURCE = REPO / "crates" / "dinkster-models" / "src" / "minimax_h3.rs"
 GIB = 1 << 30
 
@@ -158,9 +164,8 @@ def main() -> None:
                     help="fidelity receipt of that LoRA at strength 1.0 whose runtime cosine similarities are the floor")
     ap.add_argument("--out-dir", required=True, help="directory for the receipts")
     ap.add_argument("--python", default=sys.executable)
-    ap.add_argument("--runs", type=int, default=3, help="fresh servers per side at each named level")
-    ap.add_argument("--comfy-runs", type=int, default=1,
-                    help="fresh servers for stock ComfyUI at each named level (repository owner, 2026-12-12: once per level)")
+    ap.add_argument("--runs", type=int, default=1,
+                    help="fresh servers per side at each named level (repository owner, 2026-12-12: once per level on both sides)")
     ap.add_argument("--port", type=int, default=8199)
     args = ap.parse_args()
 
@@ -184,7 +189,7 @@ def main() -> None:
         return out_dir / f"minimax_h3_{name}.json"
 
     def run_level(name: str, left_gib: float | None, runs: int, sides: str) -> dict:
-        cmd = common + ["--runs", str(runs), "--comfy-runs", str(args.comfy_runs), "--sides", sides, "--out", str(level_receipt(name))]
+        cmd = common + ["--runs", str(runs), "--sides", sides, "--out", str(level_receipt(name))]
         if left_gib is not None:
             cmd += ["--left-gib", str(left_gib)]
         run(cmd)
@@ -198,6 +203,12 @@ def main() -> None:
                 if not now["cosine_similarity"] >= was["cosine_similarity"]:
                     failures.append(f"{what}, {side}, tensor {n}: cosine similarity {now['cosine_similarity']:.10f} is below the floor {was['cosine_similarity']:.10f}")
             check_samples(f"{what}, {side}", fidelity["runtime_pool"][side], [])
+
+    def check_same_at_every_level(what: str, fidelity: dict) -> None:
+        for side, tensors in fidelity["against_whole_card"].items():
+            for n, t in enumerate(tensors):
+                if not t["equal"]:
+                    failures.append(f"{what}, {side}, tensor {n}: differs from the whole card's output, by up to {t['max_abs_difference']:.3g}")
 
     def check_samples(where: str, end: dict, mid: list[dict]) -> None:
         """`end` is the pool after the work, `mid` its state while a sampler ran."""
@@ -234,18 +245,18 @@ def main() -> None:
         receipts[name] = receipt
         check_pool(name, receipt)
         comfy, runtime = receipt["summary"]["comfy"], receipt["summary"]["runtime"]
-        spread = max(max(s["steady_step_ms_median_per_run"]) - min(s["steady_step_ms_median_per_run"]) for s in (comfy, runtime))
+        spread = tolerance_ms(comfy, runtime)
         step = runtime["steady_step_ms_median"]
         if step - comfy["steady_step_ms_median"] > spread:
-            failures.append(f"{name}: runtime step {step:.0f} ms is slower than ComfyUI's {comfy['steady_step_ms_median']:.0f} ms (spread {spread:.0f} ms)")
+            failures.append(f"{name}: runtime step {step:.0f} ms is slower than ComfyUI's {comfy['steady_step_ms_median']:.0f} ms (tolerance {spread:.0f} ms)")
         if step - EARLIER_STEP_MS[name] > spread:
-            failures.append(f"{name}: runtime step {step:.0f} ms is slower than the earlier {EARLIER_STEP_MS[name]:.0f} ms (spread {spread:.0f} ms)")
+            failures.append(f"{name}: runtime step {step:.0f} ms is slower than the earlier {EARLIER_STEP_MS[name]:.0f} ms (tolerance {spread:.0f} ms)")
         levels[name] = {
             "device_memory_left_gib": left,
             "comfy_step_ms": comfy["steady_step_ms_median"],
             "runtime_step_ms": step,
             "earlier_runtime_step_ms": EARLIER_STEP_MS[name],
-            "spread_ms": spread,
+            "tolerance_ms": spread,
             "verdict": receipt.get("verdict"),
             "runtime_pool_refused": [r["runtime_pool"]["refused"] for r in receipt["runs"]["runtime"]],
         }
@@ -296,6 +307,45 @@ def main() -> None:
         "server_said": by_operation[-1:] ,
     }
 
+    # The lowest level at which stock ComfyUI finishes, to 0.1 GiB, found by halving between
+    # 8 GiB, where it finished above, and the further level or 2 GiB below it; then the
+    # runtime at that level. Recorded with its verdict; not a condition of the test.
+    def comfy_finishes(gib: float) -> dict | None:
+        try:
+            return run_level(f"stock_comfyui_probe_{gib:g}gib", gib, 1, "comfy")
+        except subprocess.CalledProcessError:
+            return None
+
+    probes: dict[str, bool] = {}
+    finishes_at, finished = 8.0, receipts["8gib"]
+    fails_at = further_gib if further_comfy_step_ms is None else max(further_gib - 2.0, 0.5)
+    seen_to_fail = further_comfy_step_ms is None
+    if further_comfy_step_ms is not None:
+        finishes_at, finished = further_gib, further_comfy
+    while round(finishes_at - fails_at, 1) > 0.1:
+        mid = round((finishes_at + fails_at) / 2, 1)
+        receipt = comfy_finishes(mid)
+        probes[f"{mid:g}"] = receipt is not None
+        if receipt is None:
+            fails_at, seen_to_fail = mid, True
+        else:
+            finishes_at, finished = mid, receipt
+    lowest_runtime = run_level("lowest_level_stock_comfyui_finishes", finishes_at, 1, "runtime")
+    check_pool("lowest_level_stock_comfyui_finishes", lowest_runtime)
+    lowest_comfy_summary = finished["summary"]["comfy"]
+    lowest_runtime_summary = lowest_runtime["summary"]["runtime"]
+    lowest = {
+        "device_memory_left_gib": finishes_at,
+        "stock_comfyui_did_not_finish_at_gib": fails_at if seen_to_fail else None,
+        "stock_comfyui_probes_finished": probes,
+        "comfy_step_ms": lowest_comfy_summary["steady_step_ms_median"],
+        "runtime_step_ms": lowest_runtime_summary["steady_step_ms_median"],
+        "tolerance_ms": tolerance_ms(lowest_comfy_summary, lowest_runtime_summary),
+        "verdict": verdict(lowest_comfy_summary, lowest_runtime_summary),
+    }
+    print(f"lowest level stock ComfyUI finishes at: {finishes_at} GiB left, ComfyUI {lowest['comfy_step_ms']:.0f} ms, "
+          f"runtime {lowest['runtime_step_ms']:.0f} ms, {lowest['verdict']}", flush=True)
+
     floor = json.loads(Path(args.fidelity_floor).read_text())
     fidelity_out = out_dir / "minimax_h3_fidelity.json"
     run([
@@ -307,23 +357,25 @@ def main() -> None:
     fidelity = json.loads(fidelity_out.read_text())
     fidelity_sides = ["runtime", "runtime_8gib_left", f"runtime_{further_gib:g}gib_left"]
     check_fidelity("fidelity", fidelity, fidelity_sides, floor)
+    check_same_at_every_level("fidelity", fidelity)
     further_log = (fidelity_out.parent / (fidelity_out.stem + "_logs") / f"{fidelity_sides[2]}.server.log").read_text(errors="replace")
     if "weights are read one operation at a time" not in further_log:
         failures.append(f"fidelity at {further_gib} GiB left did not read weights one operation at a time")
 
-    # With a LoRA attached, on the whole card and at 8 GiB left: its weights are the model's,
-    # so the pool must hold nothing unclassified, and the output must be what it was.
+    # With a LoRA attached, at the same levels: its weights are the model's, so the pool must
+    # hold nothing unclassified, and the output must be what it was.
     lora_floor = json.loads(Path(args.lora_floor).read_text())
     lora_out = out_dir / "minimax_h3_fidelity_lora_1.json"
     run([
         args.python, str(HERE / "fidelity.py"), "--comfy-dir", args.comfy_dir, "--models-dir", args.models_dir,
         "--workflow", str(workflow), "--reference", args.reference, "--ffi-lib", args.ffi_lib, "--port", str(args.port + 100),
         "--set", "sigmas.steps=1", "--set", f"unet.unet_name={json.dumps(args.fidelity_checkpoint)}", "--out", str(lora_out),
-        "--lora", args.lora, "--lora-strength", "1.0", "--runtime-left-gib", "8",
+        "--lora", args.lora, "--lora-strength", "1.0", "--runtime-left-gib", "8", "--runtime-left-gib", str(further_gib),
     ])
     lora_fidelity = json.loads(lora_out.read_text())
-    lora_sides = ["runtime", "runtime_8gib_left"]
+    lora_sides = fidelity_sides
     check_fidelity("fidelity with a LoRA", lora_fidelity, lora_sides, lora_floor)
+    check_same_at_every_level("fidelity with a LoRA", lora_fidelity)
 
     result = {
         "test": "the device memory system on the MiniMax-H3 diffusion model",
@@ -334,15 +386,18 @@ def main() -> None:
         "ffi_lib_sha256": receipts["8gib"]["ffi_lib_sha256"],
         "source_counts": counts,
         "levels": levels,
+        "lowest_level_stock_comfyui_finishes": lowest,
         "fidelity": {
             **{side: fidelity["fidelity"][side] for side in fidelity_sides},
+            "against_whole_card": fidelity["against_whole_card"],
             "floor": floor["fidelity"]["runtime"],
             "floor_receipt": str(Path(args.fidelity_floor).name),
         },
         "fidelity_with_a_lora": {
             **{side: lora_fidelity["fidelity"][side] for side in lora_sides},
+            "against_whole_card": lora_fidelity["against_whole_card"],
             "pool": {side: lora_fidelity["runtime_pool"][side] for side in lora_sides},
-            "floor": {side: lora_floor["fidelity"][side] for side in lora_sides},
+            "floor": lora_floor["fidelity"]["runtime"],
             "floor_receipt": str(Path(args.lora_floor).name),
         },
         "failures": failures,

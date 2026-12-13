@@ -1081,6 +1081,16 @@ impl BlockStreamer {
         Ok(())
     }
 
+    /// Bytes copied so far for operations that had been announced already, when blocks
+    /// stream by operation: copies that the pass waited for.
+    #[cfg(test)]
+    fn bytes_copied_late(&self) -> usize {
+        match &self.resident_storage {
+            ResidentStorage::Paged(a) => a.0.lock().unwrap().bytes_copied_late(),
+            _ => 0,
+        }
+    }
+
     /// Whether the blocks are in a weight arena.
     pub fn in_weight_arena(&self) -> bool {
         matches!(self.resident_storage, ResidentStorage::Paged(_))
@@ -2742,6 +2752,17 @@ mod tests {
         pass(&mut s, &in_order);
         pass(&mut s, &[2, 0, 3, 1]);
         pass(&mut s, &[2, 0, 3, 1]);
+        pass(&mut s, &in_order);
+
+        // Two operations read in turn several times, as a layer pair run a tile of rows at a
+        // time reads its weights, stay in the ring until their last read: once the order is
+        // known nothing is copied after the operation that reads it was announced.
+        let in_turn = [0usize, 1, 2, 3, 2, 3, 2, 3];
+        pass(&mut s, &in_turn);
+        pass(&mut s, &in_turn);
+        let late = s.bytes_copied_late();
+        pass(&mut s, &in_turn);
+        assert_eq!(s.bytes_copied_late(), late);
         pass(&mut s, &in_order);
 
         // Another allocation gets what leaves a ring for the 40 MiB operation. A further one

@@ -1,7 +1,7 @@
 {
   "workflow": "MiniMax-H3 text to video with audio, the stock template (blueprints/Image to Video (MiniMax H3).json) with no keyframes, 2 s at 1344x768, 20 steps",
-  "date_utc": "2026-12-13T03:35:13Z",
-  "command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/fidelity.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/workflows/minimax_h3.json --reference minimax_h3_fl2va_bf16.safetensors --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_head.so --port 8499 --set sigmas.steps=1 --set 'unet.unet_name=\"minimax_h3_fl2va_int8_convrot.safetensors\"' --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_fidelity.json --runtime-left-gib 8 --runtime-left-gib 3.63",
+  "date_utc": "2026-12-13T06:59:53Z",
+  "command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/fidelity.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/workflows/minimax_h3.json --reference minimax_h3_fl2va_bf16.safetensors --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_head.so --port 8499 --set sigmas.steps=1 --set 'unet.unet_name=\"minimax_h3_fl2va_int8_convrot.safetensors\"' --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_fidelity.json --runtime-left-gib 8 --runtime-left-gib 2.93",
   "reference_checkpoint": "minimax_h3_fl2va_bf16.safetensors",
   "checkpoint": "minimax_h3_fl2va_int8_convrot.safetensors",
   "lora": null,
@@ -10,50 +10,50 @@
     "runtime": {
       "weights_bytes": 19509805056,
       "weight_ring_bytes": 0,
-      "workspace_bytes": 6547308544,
+      "workspace_bytes": 5735710720,
       "library_bytes": 134217728,
       "exportable_bytes": 0,
       "unclassified_bytes": 0,
       "spare_bytes": 0,
       "peak_bytes": 33225179136,
-      "driver_calls": 4930,
+      "driver_calls": 4855,
       "refused": 0,
       "reclaimed_bytes": 0,
       "kernel_fallback_bytes": 0,
-      "free_bytes": 60234792960,
-      "context_allocated_bytes": 26260537344
+      "free_bytes": 61046390784,
+      "context_allocated_bytes": 25448939520
     },
     "runtime_8gib_left": {
-      "weights_bytes": 4208984064,
-      "weight_ring_bytes": 671088640,
-      "workspace_bytes": 2329935872,
+      "weights_bytes": 5014290432,
+      "weight_ring_bytes": 603979776,
+      "workspace_bytes": 1572864000,
       "library_bytes": 134217728,
       "exportable_bytes": 0,
       "unclassified_bytes": 0,
       "spare_bytes": 0,
       "peak_bytes": 7524581376,
-      "driver_calls": 37882,
+      "driver_calls": 37791,
       "refused": 0,
       "reclaimed_bytes": 7470055424,
       "kernel_fallback_bytes": 0,
-      "free_bytes": 173080576,
-      "context_allocated_bytes": 7413432320
+      "free_bytes": 191954944,
+      "context_allocated_bytes": 7394557952
     },
-    "runtime_3.63gib_left": {
+    "runtime_2.93gib_left": {
       "weights_bytes": 111149056,
       "weight_ring_bytes": 157286400,
-      "workspace_bytes": 2329935872,
+      "workspace_bytes": 1572864000,
       "library_bytes": 134217728,
       "exportable_bytes": 0,
       "unclassified_bytes": 0,
       "spare_bytes": 0,
-      "peak_bytes": 2860515328,
-      "driver_calls": 83253,
+      "peak_bytes": 2088763392,
+      "driver_calls": 83269,
       "refused": 0,
-      "reclaimed_bytes": 2805989376,
+      "reclaimed_bytes": 2034237440,
       "kernel_fallback_bytes": 0,
-      "free_bytes": 93388800,
-      "context_allocated_bytes": 2801795072
+      "free_bytes": 97583104,
+      "context_allocated_bytes": 2044723200
     }
   },
   "seed": 1064,
@@ -88,7 +88,7 @@
         "relative_rms_error": 0.1988138020990418
       }
     ],
-    "runtime_3.63gib_left": [
+    "runtime_2.93gib_left": [
       {
         "cosine_similarity": 0.9996885997166012,
         "relative_rms_error": 0.025463811878058764
@@ -96,6 +96,32 @@
       {
         "cosine_similarity": 0.9915235528349696,
         "relative_rms_error": 0.1988138020990418
+      }
+    ]
+  },
+  "against_whole_card": {
+    "runtime_8gib_left": [
+      {
+        "equal": true,
+        "max_abs_difference": 0.0,
+        "relative_rms_error": 0.0
+      },
+      {
+        "equal": true,
+        "max_abs_difference": 0.0,
+        "relative_rms_error": 0.0
+      }
+    ],
+    "runtime_2.93gib_left": [
+      {
+        "equal": true,
+        "max_abs_difference": 0.0,
+        "relative_rms_error": 0.0
+      },
+      {
+        "equal": true,
+        "max_abs_difference": 0.0,
+        "relative_rms_error": 0.0
       }
     ]
   }
