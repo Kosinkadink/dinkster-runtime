@@ -1276,7 +1276,11 @@ impl WeightArena {
     /// scratch memory for their output.
     fn min_bytes_whole_ops(&self) -> usize {
         let small = self.backend.vmm_granularity().max(1);
-        let (kept, _) = self.by_op_floor();
+        let (kept, least_ring) = self.by_op_floor();
+        if least_ring == 0 {
+            // No block names its operations, so none is read by operation.
+            return self.min_bytes();
+        }
         let ring = (0..self.dev.len())
             .flat_map(|i| self.ops[i].iter())
             .map(|&(start, end, _)| end.div_ceil(small) - start / small)
@@ -1287,7 +1291,8 @@ impl WeightArena {
 
     /// `shrink` for memory the arena gives up of its own accord, to leave the driver room:
     /// it stops where layers would have to be read in row tiles, because the scratch that
-    /// takes is more than the memory given up.
+    /// takes is more than the memory given up. Memory over the budget is not given up this
+    /// way: `shrink` goes as far as the model can run.
     pub(crate) fn shrink_of_own_accord(&mut self, bytes: usize) -> Result<usize> {
         let spare = self.held_bytes().saturating_sub(self.min_bytes_whole_ops());
         self.shrink(bytes.min(spare))

@@ -753,6 +753,7 @@ mod tests {
     /// pattern written across it reads back the same, and dropping it returns every byte.
     #[test]
     fn an_allocation_of_several_spans_reads_back_whole_and_returns_its_memory() {
+        let _device = crate::device_test_guard();
         let Some(be) = cuda_backend(2 << 30) else {
             return;
         };
@@ -799,6 +800,7 @@ mod tests {
     /// given their memory back.
     #[test]
     fn two_backends_on_one_device_are_counted_by_one_pool() {
+        let _device = crate::device_test_guard();
         let Some(a) = cuda_backend(1 << 30) else {
             return;
         };
@@ -827,6 +829,7 @@ mod tests {
     /// leaves nothing held.
     #[test]
     fn a_workspace_that_does_not_fit_takes_pages_the_weights_give_back() {
+        let _device = crate::device_test_guard();
         let Some(be) = cuda_backend(1 << 30) else {
             return;
         };

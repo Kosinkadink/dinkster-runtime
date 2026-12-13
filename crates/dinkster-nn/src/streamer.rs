@@ -1769,8 +1769,8 @@ impl BlockStreamer {
                 return Ok(0);
             }
             let prev_res = self.num_resident;
-            let deficit = deficit.max(a.driver_deficit());
-            if deficit == 0 {
+            let driver_deficit = a.driver_deficit();
+            if deficit == 0 && driver_deficit == 0 {
                 if a.wanted_lookahead_pending() {
                     self.backend.sync_all()?;
                     a.retune()?;
@@ -1785,7 +1785,10 @@ impl BlockStreamer {
                 return Ok(prev_res.abs_diff(self.num_resident));
             }
             self.backend.sync_all()?;
-            a.shrink_of_own_accord(deficit)?;
+            // What is over the budget goes whatever it costs; room for the driver is given
+            // only as far as every operation still fits whole.
+            let freed = a.shrink(deficit)?;
+            a.shrink_of_own_accord(driver_deficit.saturating_sub(freed))?;
             self.num_resident = a.resident_prefix();
             self.graph_buckets.clear();
             self.graph_tick = 0;
@@ -2475,6 +2478,7 @@ mod tests {
 
     /// Runs one pass and checks that every block, read at the address its run is given, holds
     /// the bytes it was packed with.
+    #[track_caller]
     fn assert_pass_reads_every_block(streamer: &mut BlockStreamer, lens: &[usize]) {
         let mut seen = 0usize;
         streamer

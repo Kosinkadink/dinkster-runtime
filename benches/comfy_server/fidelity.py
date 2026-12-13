@@ -70,6 +70,8 @@ def fidelity_prompt(spec: dict, side: str, lora: tuple[str, float] | None, windo
                 "model": [after, 0], "context_length": windows[0], "context_overlap": windows[1],
                 "context_schedule": "standard_static", "context_stride": 1, "closed_loop": False,
                 "fuse_method": "pyramid", "dim": 2, "freenoise": False,
+                "cond_retain_index_list": "", "split_conds_to_windows": False,
+                "latent_retain_index_list": "", "causal_window_fix": True,
             },
         }
         if lora is not None:

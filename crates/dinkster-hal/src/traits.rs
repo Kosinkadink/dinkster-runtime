@@ -345,6 +345,7 @@ mod tests {
 
     #[test]
     fn test_multi_backend_coexistence_in_single_process() {
+        let _device = crate::device_test_guard();
         let mut opened: Vec<Arc<CudaBackend>> = Vec::new();
         for kind in BackendRegistry::compiled_backends() {
             if kind == BackendKind::Cpu || CudaBackend::device_count_for(kind) == 0 {

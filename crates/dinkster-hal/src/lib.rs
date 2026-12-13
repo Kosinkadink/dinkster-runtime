@@ -2675,6 +2675,15 @@ fn _check_pod() {
     let _ = f16::from_f32(1.0);
 }
 
+/// Held by a test that uses the device. A device has one pool for the whole process, so
+/// tests running beside each other would see each other's memory in its totals and be asked
+/// to give it up.
+#[cfg(test)]
+pub(crate) fn device_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    DEVICE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod vmm_range_tests {
     use super::*;
@@ -2685,6 +2694,7 @@ mod vmm_range_tests {
     /// as one run with it; and all of it returns its memory.
     #[test]
     fn spans_keep_their_address_and_a_ring_run_is_contiguous_across_its_end() {
+        let _device = crate::device_test_guard();
         if CudaBackend::device_count() == 0 {
             return;
         }
@@ -2781,6 +2791,7 @@ mod ipc_tests {
 
     #[test]
     fn test_ipc_cross_process_zero_copy() {
+        let _device = crate::device_test_guard();
         if let Ok(child_hex) = std::env::var("DK_TEST_IPC_CHILD_HEX") {
             let off: usize = std::env::var("DK_TEST_IPC_CHILD_OFF")
                 .unwrap()
@@ -2840,6 +2851,7 @@ mod ipc_tests {
 
     #[test]
     fn test_wddm_telemetry_and_staged_unpinned_dma_roundtrip() {
+        let _device = crate::device_test_guard();
         let ram = query_host_ram_info();
         assert!(ram.total_bytes > (256 << 20), "host total RAM must be detected");
         assert!(ram.avail_bytes > 0, "host avail RAM must be detected");
@@ -2894,6 +2906,7 @@ mod host_reclaimer_tests {
     /// gives up, and the host is not asked when it is the one asking the backend for memory.
     #[test]
     fn a_refused_allocation_takes_memory_the_host_gives_up() {
+        let _device = crate::device_test_guard();
         if CudaBackend::device_count() == 0 {
             return;
         }
