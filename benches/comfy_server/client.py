@@ -88,10 +88,12 @@ def routed(spec: dict) -> dict:
     if rewired == 0:
         raise SystemExit(f"no node takes its model from loader {loader}")
     # A workflow that names the loader of its text encoder or of a VAE has that routed too.
-    # Only decoding is the runtime's, so a VAE's route goes to the decode nodes alone.
+    # The video VAE's decode and its encode of a keyframe are the runtime's, so its route goes
+    # to every node that takes it. Only decoding is the runtime's for the audio VAE, so that
+    # route goes to the decode nodes alone.
     for key, class_type, kind, name_input, extra, consumers in (
         ("text_encoder_loader", "DinksterRuntimeRouteTextEncoder", "clip", "clip_name", {}, None),
-        ("video_vae_loader", "DinksterRuntimeRouteVae", "vae", "vae_name", {"kind": "video"}, ("VAEDecode",)),
+        ("video_vae_loader", "DinksterRuntimeRouteVae", "vae", "vae_name", {"kind": "video"}, None),
         ("audio_vae_loader", "DinksterRuntimeRouteVae", "vae", "vae_name", {"kind": "audio"}, ("VAEDecodeAudio",)),
     ):
         other = spec.get(key)
