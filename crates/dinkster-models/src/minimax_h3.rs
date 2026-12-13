@@ -3073,10 +3073,17 @@ impl MiniMaxH3Model {
             c_i32: self.ws.ptr_offset(self.wsl.off_ci32) as *mut i32,
             act_buf: self.ws.ptr_offset(self.wsl.off_act),
         };
-        // What row tiles would stage for this shape is known before its first pass.
+        // What row tiles would stage for this shape is known before its first pass. The
+        // MLP runs a tile of rows at a time.
+        let mlp_m = self.wsl.mlp_tile_m.min(s_len);
         for b in &self.specs {
-            for sp in [&b.qkv_proj, &b.out_proj, &b.fc1, &b.fc2] {
-                dinkster_nn::note_linear_row_tile_scratch(&self.backend, sp, s_len);
+            for (sp, m) in [
+                (&b.qkv_proj, s_len),
+                (&b.out_proj, s_len),
+                (&b.fc1, mlp_m),
+                (&b.fc2, mlp_m),
+            ] {
+                dinkster_nn::note_linear_row_tile_scratch(&self.backend, sp, m);
             }
         }
         // The kernels' own scratch is mapped first, then the lease keeps the block where it
