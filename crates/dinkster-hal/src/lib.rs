@@ -913,6 +913,12 @@ impl CudaBackend {
         self.pool.free_bytes(self)
     }
 
+    /// `free_device_bytes` with the host's reserve counted as free; see
+    /// `PhysicalVmmPool::free_bytes_with_reserve`.
+    pub fn free_device_bytes_with_reserve(&self) -> usize {
+        self.pool.free_bytes_with_reserve(self)
+    }
+
     /// Registers a holder of device memory with the device's pool, which asks it when a
     /// request does not fit.
     pub fn register_reclaimer(&self, reclaimer: Weak<dyn VramReclaimer>) {
