@@ -358,11 +358,18 @@ impl PhysicalVmmPool {
 
     /// Starts a request by `be` for `bytes` in all. When they are not free, holders are
     /// asked to give way first, and pages `be`'s own holders unmap go straight to the
-    /// request. Dropping the request returns what it did not use to the driver.
+    /// request. Dropping the request returns what it did not use to the driver. A backend
+    /// short on its own budget asks only its own holders: what another backend gives up
+    /// does not raise its budget, and the holders of other models would lose weights for
+    /// nothing.
     pub(crate) fn request<'a>(&'a self, be: &'a CudaBackend, bytes: usize) -> PoolRequest<'a> {
         let free = self.free_bytes(be);
         if bytes > free {
-            self.make_room(be, bytes - free, bytes, None);
+            let budget_left = be
+                .vram_budget_bytes()
+                .saturating_sub(be.allocated_vram_bytes());
+            let only_ctx = (budget_left < be.free_hardware_vram_bytes()).then(|| ctx_key(be));
+            self.make_room(be, bytes - free, bytes, only_ctx);
         }
         PoolRequest { pool: self, be }
     }
