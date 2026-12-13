@@ -122,8 +122,6 @@ pub struct PhysicalVmmPool {
     reclaimed: AtomicU64,
     holders: Mutex<Vec<Holder>>,
     host_reclaimer: Mutex<Option<HostReclaimer>>,
-    /// Device memory kept free for the application the process shares the device with.
-    host_reserve: std::sync::atomic::AtomicUsize,
 }
 
 static POOLS: Mutex<Vec<Weak<PhysicalVmmPool>>> = Mutex::new(Vec::new());
@@ -163,7 +161,6 @@ impl PhysicalVmmPool {
             reclaimed: AtomicU64::new(0),
             holders: Mutex::new(Vec::new()),
             host_reclaimer: Mutex::new(None),
-            host_reserve: std::sync::atomic::AtomicUsize::new(0),
         });
         pools.push(Arc::downgrade(&pool));
         pool
@@ -214,38 +211,11 @@ impl PhysicalVmmPool {
     }
 
     /// Device memory `be` can take without anything giving way: what its budget leaves and
-    /// what the device has free beyond the host's reserve, whichever is less.
+    /// what the device has free, whichever is less.
     pub fn free_bytes(&self, be: &CudaBackend) -> usize {
         be.vram_budget_bytes()
             .saturating_sub(be.allocated_vram_bytes())
-            .min(
-                be.free_hardware_vram_bytes()
-                    .saturating_sub(self.host_reserve()),
-            )
-    }
-
-    /// `free_bytes` with the host's reserve counted as free. For a model that cannot run
-    /// at all in what the reserve leaves: running into the reserve is better than refusing
-    /// to run.
-    pub fn free_bytes_with_reserve(&self, be: &CudaBackend) -> usize {
-        be.vram_budget_bytes()
-            .saturating_sub(be.allocated_vram_bytes())
             .min(be.free_hardware_vram_bytes())
-    }
-
-    /// Sets the device memory kept free for the application the process shares the device
-    /// with. That application takes device memory the pool is never asked for and cannot
-    /// give way to: a library's kernels the first time one runs, a small tensor. With
-    /// nothing kept free such a request fails, and the application has no way to ask.
-    /// Weights are sized to leave this much, and give back what was taken from it at the
-    /// next pass (`driver_deficit`). A model that cannot run in what is left uses the
-    /// reserve too (`free_bytes_with_reserve`).
-    pub fn set_host_reserve(&self, bytes: usize) {
-        self.host_reserve.store(bytes, Ordering::Relaxed);
-    }
-
-    pub fn host_reserve(&self) -> usize {
-        self.host_reserve.load(Ordering::Relaxed)
     }
 
     /// Device memory `be` holds or could take without another process giving way.
@@ -264,16 +234,14 @@ impl PhysicalVmmPool {
         be.vram_pressure_deficit(headroom)
     }
 
-    /// Bytes holders should give back so the driver has twice its floor and the host its
-    /// reserve, once the device has less than half of the floor and the reserve free: what
-    /// took the memory may take more.
+    /// Bytes holders should give back so the driver has twice its floor, once the device
+    /// has less than half of it free: what took the memory may take more.
     pub fn driver_deficit(&self, be: &CudaBackend) -> usize {
         let free = be.free_hardware_vram_bytes();
-        let reserve = self.host_reserve();
-        if free >= (DRIVER_FLOOR + reserve) / 2 {
+        if free >= DRIVER_FLOOR / 2 {
             0
         } else {
-            2 * DRIVER_FLOOR + reserve - free
+            2 * DRIVER_FLOOR - free
         }
     }
 

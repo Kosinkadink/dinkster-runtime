@@ -106,8 +106,6 @@ def _get_ffi() -> ctypes.CDLL:
 
     lib.dk_backend_set_host_reclaimer.argtypes = [ctypes.c_void_p, _HOST_RECLAIM_FN]
     lib.dk_backend_set_host_reclaimer.restype = None
-    lib.dk_backend_set_host_reserve.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-    lib.dk_backend_set_host_reserve.restype = None
 
     lib.dk_read_file_ahead.argtypes = [ctypes.c_char_p]
     lib.dk_read_file_ahead.restype = None
@@ -970,10 +968,6 @@ class DinksterBackend:
 
     def reset_peak_stats(self) -> None:
         self._lib.dk_backend_reset_peak_stats(self._handle)
-
-    def set_host_reserve(self, nbytes: int) -> None:
-        """Keeps `nbytes` of the device free for the application that loaded the runtime."""
-        self._lib.dk_backend_set_host_reserve(self._handle, int(nbytes))
 
     def set_host_reclaimer(self, reclaim: Any) -> None:
         """Sets what the backend calls when an allocation is refused while a model runs:
@@ -3154,24 +3148,6 @@ def _comfy_engine_residency(mm: Any, engine: Any, load_device: Any, offload_devi
     return loaded
 
 
-def _host_reserve_bytes(mm: Any) -> int:
-    """Device memory ComfyUI keeps free for torch, which the runtime keeps free too.
-
-    torch takes device memory nobody is asked for: measured in a fresh process, 126 MiB the
-    first time one of its kernels ran and 100 MiB the first time it multiplied matrices.
-    ComfyUI's own weights leave room for that. With dynamic VRAM the room is comfy-aimdo's
-    headroom, which is never less than 256 MiB; otherwise it is ComfyUI's reserved memory.
-    """
-    try:
-        import comfy_aimdo.control as aimdo
-
-        if aimdo.lib is not None:
-            return max(256 << 20, int(aimdo.get_simple_vram_headroom()))
-    except (ImportError, RuntimeError):
-        pass
-    return int(mm.extra_reserved_memory())
-
-
 def read_file_ahead(checkpoint_path: str | Path) -> None:
     """Starts reading a checkpoint into the system's file cache and returns at once.
 
@@ -3229,7 +3205,6 @@ def patch_dinkster_model(
         return freed
 
     owned_backend.set_host_reclaimer(_free_host_models)
-    owned_backend.set_host_reserve(_host_reserve_bytes(mm))
     use_sol = attn_mode in ("sol_flash", "sol_sdpa", "sol_ck_int8", "sol_comfy_kitchen_int8")
     dense_str = "ck_int8" if "ck_int8" in attn_mode or "comfy_kitchen" in attn_mode else "flash"
     default_attn_meta = {
