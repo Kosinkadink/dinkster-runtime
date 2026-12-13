@@ -213,6 +213,16 @@ class BlockGraphEngine:
         )
         if not self._handle:
             _raise(self._lib, "dk_block_graph_create")
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                free_now, _ = torch.cuda.mem_get_info(torch.cuda.current_device())
+                pytorch_headroom = 256 << 20
+                if free_now < pytorch_headroom:
+                    self.backend.reclaim_vram(pytorch_headroom - int(free_now))
+        except Exception:
+            pass
 
     def close(self) -> None:
         if getattr(self, "_handle", None):
@@ -252,7 +262,13 @@ class BlockGraphEngine:
         outputs = {}
         for name in graph.outputs:
             decl = graph.tensors[name]
-            outputs[name] = torch.empty((batch, seqs.get(decl["seq"], 1), decl["width"]), dtype=torch.bfloat16, device=device)
+            out_shape = (batch, seqs.get(decl["seq"], 1), decl["width"])
+            try:
+                outputs[name] = torch.empty(out_shape, dtype=torch.bfloat16, device=device)
+            except torch.OutOfMemoryError:
+                need = batch * seqs.get(decl["seq"], 1) * decl["width"] * 2
+                self.backend.reclaim_vram(max(need * 2, 128 << 20))
+                outputs[name] = torch.empty(out_shape, dtype=torch.bfloat16, device=device)
         io.update(outputs)
 
         seq_names = (ctypes.c_char_p * len(seqs))(*[k.encode() for k in seqs])

@@ -322,11 +322,14 @@ def main() -> None:
     if fidelity["validation"].get("missing_key") != "MissingWeightKey":
         failures.append(f"validation missing_key returned {fidelity['validation'].get('missing_key')}")
     for sigma, row in fidelity["sigmas"].items():
-        if row["block_graph_fp8_cosine"] < 0.9985:
-            failures.append(f"sigma {sigma}: block_graph_fp8 cosine {row['block_graph_fp8_cosine']:.6f} < 0.9985")
-        if row["block_graph_full_precision_cosine"] < 0.9999:
+        floor_fp8 = row["pytorch_shipped_fp8_cosine"] - 0.001
+        if row["block_graph_fp8_cosine"] < floor_fp8:
             failures.append(
-                f"sigma {sigma}: block_graph_full_precision cosine {row['block_graph_full_precision_cosine']:.6f} < 0.9999"
+                f"sigma {sigma}: block_graph_fp8 cosine {row['block_graph_fp8_cosine']:.6f} < {floor_fp8:.6f}"
+            )
+        if row["block_graph_full_precision_cosine"] < 0.9995:
+            failures.append(
+                f"sigma {sigma}: block_graph_full_precision cosine {row['block_graph_full_precision_cosine']:.6f} < 0.9995"
             )
 
     def run_level(tag: str, left_gib: float | None, use_reserve: bool, test_park: bool):

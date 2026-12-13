@@ -825,6 +825,10 @@ impl BlockGraphEngine {
         )
         .context("Failed to load block graph stem and head weights")?;
         let (stem_packed, head_packed) = stem_head_specs.pop().unwrap();
+        let _stem_held = stem_head
+            .in_weight_arena()
+            .then(|| stem_head.hold_resident())
+            .transpose()?;
 
         let caps: Vec<usize> = (0..desc.num_blocks)
             .map(|i| packed_bytes(&st, &desc.block, i))
