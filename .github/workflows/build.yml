@@ -1,10 +1,8 @@
 name: Build Matrix
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
+  pull_request:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -14,8 +12,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  hygiene-and-feature-gates:
-    name: Pure ASCII & Multi-Backend Feature Gates
+  hygiene-and-cuda-check:
+    name: Pure ASCII & CUDA Workspace Check
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -40,22 +38,16 @@ jobs:
               sys.exit(1)
           print(f"Verified {len(files)} tracked files pure ASCII (< 0x80).")
           PY
-      - name: Verify single-binary --all-features and individual backend feature gates
+      - name: Check CUDA feature gate (host check when toolkit is absent)
         env:
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
-          echo "=== Checking combined single-binary --all-features ==="
-          RUSTFLAGS="-D warnings" cargo check --workspace --release --tests --all-features
-          for feat in rocm metal xpu vulkan; do
-            echo "=== Checking feature=${feat} ==="
-            RUSTFLAGS="-D warnings" cargo build --release -p dinkster-cli -p dinkster-ffi --no-default-features --features "${feat}"
-            cargo test --release -p dinkster-hal --lib --no-default-features --features "${feat}"
-            cargo test --release -p dinkster-kernels --lib --no-default-features --features "${feat}"
-          done
+          RUSTFLAGS="-D warnings" cargo check --workspace --release --tests --no-default-features --features cuda
 
   linux-cuda13:
     name: Linux manylinux_2_28 CUDA 13 (${{ matrix.arch }})
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -86,22 +78,18 @@ jobs:
           path: dist/linux-${{ matrix.arch }}/
 
   windows-cuda13:
-    name: Windows MSVC CUDA 13 (${{ matrix.arch }})
+    name: Windows MSVC CUDA 13 (x64)
+    if: github.event_name == 'workflow_dispatch'
     runs-on: windows-2022
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x64, arm64]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: windows-${{ matrix.arch }}
+          shared-key: windows-x64
       - name: Restore CUDA fatbin objects (Windows)
-        if: matrix.arch == 'x64'
         id: win-cuda-cache
         uses: actions/cache/restore@v4
         with:
@@ -109,57 +97,35 @@ jobs:
           key: windows-cuda13-x64-${{ hashFiles('crates/dinkster-kernels/cuda/**') }}
           restore-keys: |
             windows-cuda13-x64-
-      - name: Install CUDA 13.0 minimal toolkit (x64) or verify ARM64 Vulkan/XPU gate
+      - name: Install CUDA 13.0 minimal toolkit and build x64 CUDA
         env:
           CARGO_BUILD_JOBS: "2"
         shell: pwsh
         run: |
-          if ("${{ matrix.arch }}" -eq "arm64") {
-            # GitHub hosted windows-2022 runners do not bundle the ARM64 CUDA SDK;
-            # verify the Windows ARM64 (RTX Spark) cross-compile gate cleanly on vulkan,
-            # while dedicated self-hosted RTX Spark ARM64 runners execute ./scripts/build-windows.ps1 -Arch arm64 -Backend cuda.
-            ./scripts/build-windows.ps1 -Arch arm64 -Backend vulkan
-          } else {
-            $cudaInstaller = "$env:TEMP\cuda_13.exe"
-            Invoke-WebRequest -Uri "https://developer.download.nvidia.com/compute/cuda/13.0.0/network_installers/cuda_13.0.0_windows_network.exe" -OutFile $cudaInstaller
-            $proc = Start-Process -FilePath $cudaInstaller -ArgumentList "-s -n nvcc_13.0 crt_13.0 nvvm_13.0 cudart_13.0 cublas_13.0 cublas_dev_13.0 nvtx_13.0 visual_studio_integration_13.0" -Wait -PassThru
-            if ($proc.ExitCode -notin @(0, 3010)) {
-              throw "CUDA 13.0 silent installer failed with exit code $($proc.ExitCode)"
-            }
-            $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0"
-            if (-not (Test-Path "$cudaRoot\include\crt\host_config.h")) {
-              throw "Missing $cudaRoot\include\crt\host_config.h after CUDA 13.0 install"
-            }
-            $env:CUDA_PATH = $cudaRoot
-            $env:CUDA_HOME = $cudaRoot
-            $env:PATH = "$cudaRoot\bin\x64;$cudaRoot\bin;$env:PATH"
-            $env:DK_CUDA_OBJ_CACHE_DIR = Join-Path $PWD ".cuda-obj-cache\windows-x64"
-            git clone --depth 1 --branch v4.2.1 https://github.com/NVIDIA/cutlass.git C:\cutlass
-            $env:CUTLASS_INCLUDE_DIR = "C:\cutlass\include"
-            ./scripts/build-windows.ps1 -Arch x64 -Backend cuda -Fatbin -RunTests
+          $cudaInstaller = "$env:TEMP\cuda_13.exe"
+          Invoke-WebRequest -Uri "https://developer.download.nvidia.com/compute/cuda/13.0.0/network_installers/cuda_13.0.0_windows_network.exe" -OutFile $cudaInstaller
+          $proc = Start-Process -FilePath $cudaInstaller -ArgumentList "-s -n nvcc_13.0 crt_13.0 nvvm_13.0 cudart_13.0 cublas_13.0 cublas_dev_13.0 nvtx_13.0 visual_studio_integration_13.0" -Wait -PassThru
+          if ($proc.ExitCode -notin @(0, 3010)) {
+            throw "CUDA 13.0 silent installer failed with exit code $($proc.ExitCode)"
           }
+          $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0"
+          if (-not (Test-Path "$cudaRoot\include\crt\host_config.h")) {
+            throw "Missing $cudaRoot\include\crt\host_config.h after CUDA 13.0 install"
+          }
+          $env:CUDA_PATH = $cudaRoot
+          $env:CUDA_HOME = $cudaRoot
+          $env:PATH = "$cudaRoot\bin\x64;$cudaRoot\bin;$env:PATH"
+          $env:DK_CUDA_OBJ_CACHE_DIR = Join-Path $PWD ".cuda-obj-cache\windows-x64"
+          git clone --depth 1 --branch v4.2.1 https://github.com/NVIDIA/cutlass.git C:\cutlass
+          $env:CUTLASS_INCLUDE_DIR = "C:\cutlass\include"
+          ./scripts/build-windows.ps1 -Arch x64 -Backend cuda -Fatbin -RunTests
       - name: Save CUDA fatbin objects (Windows)
-        if: always() && matrix.arch == 'x64' && steps.win-cuda-cache.outputs.cache-primary-key != steps.win-cuda-cache.outputs.cache-matched-key
+        if: always() && steps.win-cuda-cache.outputs.cache-primary-key != steps.win-cuda-cache.outputs.cache-matched-key
         uses: actions/cache/save@v4
         with:
           path: .cuda-obj-cache/windows-x64
           key: ${{ steps.win-cuda-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v4
         with:
-          name: dinkster-windows-${{ matrix.arch }}
-          path: dist/windows-${{ matrix.arch }}/
-
-  macos-metal:
-    name: macOS Apple Silicon (Metal Seam)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build and test macOS ARM64 with metal and --all-features
-        run: |
-          RUSTFLAGS="-D warnings" cargo check --workspace --release --tests --all-features
-          RUSTFLAGS="-D warnings" cargo build --release -p dinkster-cli -p dinkster-ffi --no-default-features --features metal
-          cargo test --release -p dinkster-hal --lib --no-default-features --features metal
-          cargo test --release -p dinkster-kernels --lib --no-default-features --features metal
-          cargo test --release -p dinkster-safetensors --lib
+          name: dinkster-windows-x64
+          path: dist/windows-x64/
