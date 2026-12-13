@@ -995,4 +995,118 @@ mod tests {
         drop(ws);
         assert_eq!(be.allocated_vram_bytes(), before);
     }
+
+    /// Concurrent pinned and mapped host buffers are tracked so WDDM NonLocal aperture usage is
+    /// never mistaken for VRAM spillover, and pushing up to and past the hardware WDDM ceiling
+    /// reclaims weight pages first and refuses before spilling a byte into Shared GPU Memory.
+    #[test]
+    fn wddm_ceiling_reclaims_weights_and_refuses_spill_with_concurrent_pinned_host() {
+        let _device = crate::device_test_guard();
+        let Some(probe) = cuda_backend(1 << 30) else {
+            return;
+        };
+        let probe_tel = probe.memory_telemetry();
+        let is_discrete_wddm =
+            probe_tel.wddm_mode != WddmDriverMode::None && !probe_tel.is_integrated;
+        drop(probe);
+
+        // On Windows/WSL2 WDDM, open with an unbounded software budget so the ceiling comes
+        // purely from real D3DKMT Local.Budget and physical hardware free VRAM.
+        let target_budget = if is_discrete_wddm {
+            usize::MAX
+        } else {
+            2 << 30
+        };
+        let be = CudaBackend::new(target_budget).unwrap();
+        let before = be.allocated_vram_bytes();
+        let pin0 = be.memory_telemetry().pinned_host_bytes;
+
+        let pin_buf = PinnedHostBuffer::alloc(128 << 20).unwrap();
+        let map_buf = MappedPortableBuffer::alloc(16 << 20).unwrap();
+        let tel_pin = be.memory_telemetry();
+        if pin_buf.is_registered() {
+            assert!(
+                tel_pin.pinned_host_bytes >= pin0 + (128 << 20) + (16 << 20),
+                "pinned_host_bytes ({}) did not track registered + mapped host buffers above baseline ({pin0})",
+                tel_pin.pinned_host_bytes
+            );
+        }
+        assert_eq!(
+            tel_pin.nonlocal_spill_bytes, 0,
+            "concurrent pinned/mapped host buffers caused false WDDM NonLocal spill"
+        );
+
+        let page = be.pool().page_bytes(&be);
+        let weight_pages = 16usize; // 512 MiB of reclaimable weights
+        let mut range = VmmSpanRange::reserve(&be, weight_pages * page).unwrap();
+        for i in 0..weight_pages {
+            range.map(i * page, page).unwrap();
+        }
+        let weights = Arc::new(WeightPages {
+            range: Mutex::new(range),
+            page,
+        });
+        let holder: Arc<dyn VramReclaimer> = weights.clone();
+        be.register_reclaimer(Arc::downgrade(&holder));
+
+        // Fill remaining free VRAM with 128 MiB workspace chunks until less than 128 MiB is free.
+        let chunk = 4 * page;
+        let max_chunks = (be.vram_budget_bytes() / chunk) + 16;
+        let mut fillers = Vec::new();
+        while be.pool().free_bytes(&be) >= chunk && fillers.len() < max_chunks {
+            match VmmAllocation::alloc_for(&be, chunk, PoolUse::Workspace) {
+                Ok(a) => fillers.push(a),
+                Err(_) => break,
+            }
+        }
+        assert_eq!(be.memory_telemetry().nonlocal_spill_bytes, 0);
+
+        // Request 384 MiB of workspace past the remaining free space: WeightPages must give way
+        // with zero refused requests and zero WDDM NonLocal spill.
+        let refused_before = be.pool().stats().refused;
+        let ws_over = VmmAllocation::alloc_for(&be, 12 * page, PoolUse::Workspace).unwrap();
+        assert_eq!(be.pool().stats().refused, refused_before);
+        assert!(weights.range.lock().unwrap().mapped_bytes() < weight_pages * page);
+        assert_eq!(be.memory_telemetry().nonlocal_spill_bytes, 0);
+
+        // Push past all remaining reclaimable weights until the ceiling refuses cleanly.
+        let mut hit_refusal = false;
+        for _ in 0..max_chunks {
+            match VmmAllocation::alloc_for(&be, chunk, PoolUse::Workspace) {
+                Ok(a) => fillers.push(a),
+                Err(_) => {
+                    hit_refusal = true;
+                    break;
+                }
+            }
+        }
+        assert!(hit_refusal, "expected ceiling refusal once physical VRAM / budget was exhausted");
+        assert_eq!(weights.range.lock().unwrap().mapped_bytes(), 0);
+        let tel_ceil = be.memory_telemetry();
+        assert_eq!(
+            tel_ceil.nonlocal_spill_bytes, 0,
+            "WDDM spilled {} bytes into Shared GPU Memory at physical VRAM ceiling",
+            tel_ceil.nonlocal_spill_bytes
+        );
+        if is_discrete_wddm && tel_ceil.local_budget_bytes > 0 {
+            assert!(
+                tel_ceil.local_usage_bytes <= tel_ceil.local_budget_bytes,
+                "WDDM Local usage ({}) exceeded Local budget ({})",
+                tel_ceil.local_usage_bytes,
+                tel_ceil.local_budget_bytes
+            );
+        }
+
+        drop(ws_over);
+        drop(fillers);
+        drop(holder);
+        drop(weights);
+        assert_eq!(be.allocated_vram_bytes(), before);
+
+        drop(pin_buf);
+        drop(map_buf);
+        let tel_end = be.memory_telemetry();
+        assert_eq!(tel_end.pinned_host_bytes, pin0);
+        assert_eq!(tel_end.nonlocal_spill_bytes, 0);
+    }
 }
