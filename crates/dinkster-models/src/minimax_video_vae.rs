@@ -603,7 +603,7 @@ impl MiniMaxVideoVaeDecoder {
         let st = SafetensorsFile::open(vae_ckpt.as_ref())?;
         let arch = VitVaeArch::detect(&st)?;
 
-        // 1. Denormalize `z = z * latents_std + latents_mean` & apply `post_quant_conv` (`1x1` or `1x1x1` [24, 24]) on CPU in parallel!
+        // What `decode` denormalizes the latent with, and the `post_quant_conv` it applies.
         const DEFAULT_H3_LATENTS_MEAN: [f32; 24] = [
             0.85809034,
             -0.96065915,
@@ -649,7 +649,7 @@ impl MiniMaxVideoVaeDecoder {
         let pq_b = st.read_f32_vec("post_quant_conv.bias")?;
 
 
-        // 2. Stem & head + workspace FIRST, then `BlockStreamer`.
+        // The first and last layers, one block of their own.
         let mut head_b = BlobBuilder::with_capacity(16 << 20);
         let x_embed_spec = pack_linear(&st, "decoder.x_embedder", DType::F16, None, &mut head_b)?;
         let norm_out_w_off = head_b.push_aligned(&st.read_f16_bytes("decoder.norm_out.weight")?);
@@ -830,6 +830,7 @@ impl MiniMaxVideoVaeDecoder {
         }
 
 
+        // Denormalize `z = z * latents_std + latents_mean` and apply `post_quant_conv` on the host.
         let tokens_chunk_size = (CLIP_LENGTH + VIDEO_VAE_RATIO_T - 1) / VIDEO_VAE_RATIO_T; // 5
         let token_overlap = (tokens_chunk_size - (TOKEN_DROP % tokens_chunk_size)) % tokens_chunk_size; // 2
         let frame_pre_padding =
