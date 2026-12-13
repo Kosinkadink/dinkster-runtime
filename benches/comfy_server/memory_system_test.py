@@ -30,7 +30,10 @@ device memory left for weights. Then runs the single-step fidelity comparison
   slower anywhere stock ComfyUI runs.
 - With a LoRA attached (`--lora`, strength 1.0), on the whole card, with 8 GiB left, and at
   the further level, the pool held nothing unclassified, refused nothing, and single-step
-  fidelity is no lower than `--lora-floor` records.
+  fidelity is no lower than `--lora-floor` records. The reference for this is stock ComfyUI
+  on the full-precision checkpoint started with `--fp32-unet`, which adds the LoRA to 32-bit
+  weights (repository owner, 2026-12-13): the runtime applies a LoRA in full, beside the
+  weight, where stock ComfyUI on a 16-bit checkpoint keeps only what survives rounding.
 - With and without the LoRA, the runtime's single-step output with 8 GiB left and at the
   further level is equal, value for value, to its output with the whole card: how much
   device memory is left decides where weights are and never what is computed.
@@ -377,6 +380,7 @@ def main() -> None:
         "--workflow", str(workflow), "--reference", args.reference, "--ffi-lib", args.ffi_lib, "--port", str(args.port + 100),
         "--set", "sigmas.steps=1", "--set", f"unet.unet_name={json.dumps(args.fidelity_checkpoint)}", "--out", str(lora_out),
         "--lora", args.lora, "--lora-strength", "1.0", "--runtime-left-gib", "8", "--runtime-left-gib", str(further_gib),
+        "--reference-server-args=--fp32-unet",
     ])
     lora_fidelity = json.loads(lora_out.read_text())
     lora_sides = fidelity_sides
