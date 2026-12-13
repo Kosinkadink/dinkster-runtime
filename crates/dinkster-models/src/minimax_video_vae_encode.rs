@@ -31,9 +31,6 @@ const PIXEL_STD: [f32; 3] = [0.229, 0.224, 0.225];
 /// Side of a tile in pixels and the least overlap of neighbouring tiles.
 const TILE_SIZE: usize = 256;
 const TILE_OVERLAP_MIN: usize = 64;
-/// Tiles encoded in one pass over the network, largest first; `ManagedWorkspace::pick`
-/// takes the first whose activations are a small share of the device.
-const TILE_BATCHES: [usize; 4] = [32, 8, 2, 1];
 
 struct ResBlockSpec {
     /// `None` for a block pruned to its shortcut.
@@ -472,9 +469,10 @@ impl MiniMaxVideoVaeFrameEncoder {
         let f32_out = |n: usize| align(n * lr * lc * out_c * 4);
         let im2col = align(IM2COL_TILE_CAP_BYTES + 4096);
         let total = |n: usize| 5 * act_bytes(n) + f32_in(n) + f32_out(n) + im2col;
-        let batches: Vec<usize> = TILE_BATCHES.iter().map(|&b| b.min(count)).collect();
-        let layouts: Vec<usize> = batches.iter().map(|&b| total(b)).collect();
-        let batch = batches[ManagedWorkspace::pick(&self.backend, &layouts)];
+        // One tile at a time, however much memory is free: the number of tiles in a pass sets
+        // the row count of every matrix product, and with it the algorithm cuBLASLt picks and
+        // the order it sums in, so a batch chosen by free memory would change the latents.
+        let batch = 1usize;
 
         let held = if self.weights.in_weight_arena() {
             self.weights.hold_resident()?
