@@ -25,6 +25,8 @@ device memory left for weights. Then runs the single-step fidelity comparison
   measured once at each level, and two medians are equal when they differ by no more than 1%
   of the larger (`client.tolerance_ms`). At the further level the step time is reported,
   beside one run of stock ComfyUI there, which is not a condition and may not finish.
+- Reported, not a condition: the lowest level at which stock ComfyUI finishes, found to
+  0.1 GiB, and both sides' steady step there with the same verdict rule.
 - With a LoRA attached (`--lora`, strength 1.0), on the whole card, with 8 GiB left, and at
   the further level, the pool held nothing unclassified, refused nothing, and single-step
   fidelity is no lower than `--lora-floor` records.
@@ -62,7 +64,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
-from client import tolerance_ms  # noqa: E402
+from client import tolerance_ms, verdict  # noqa: E402
 MODEL_SOURCE = REPO / "crates" / "dinkster-models" / "src" / "minimax_h3.rs"
 GIB = 1 << 30
 
@@ -305,6 +307,45 @@ def main() -> None:
         "server_said": by_operation[-1:] ,
     }
 
+    # The lowest level at which stock ComfyUI finishes, to 0.1 GiB, found by halving between
+    # 8 GiB, where it finished above, and the further level or 2 GiB below it; then the
+    # runtime at that level. Recorded with its verdict; not a condition of the test.
+    def comfy_finishes(gib: float) -> dict | None:
+        try:
+            return run_level(f"stock_comfyui_probe_{gib:g}gib", gib, 1, "comfy")
+        except subprocess.CalledProcessError:
+            return None
+
+    probes: dict[str, bool] = {}
+    finishes_at, finished = 8.0, receipts["8gib"]
+    fails_at = further_gib if further_comfy_step_ms is None else max(further_gib - 2.0, 0.5)
+    seen_to_fail = further_comfy_step_ms is None
+    if further_comfy_step_ms is not None:
+        finishes_at, finished = further_gib, further_comfy
+    while round(finishes_at - fails_at, 1) > 0.1:
+        mid = round((finishes_at + fails_at) / 2, 1)
+        receipt = comfy_finishes(mid)
+        probes[f"{mid:g}"] = receipt is not None
+        if receipt is None:
+            fails_at, seen_to_fail = mid, True
+        else:
+            finishes_at, finished = mid, receipt
+    lowest_runtime = run_level("lowest_level_stock_comfyui_finishes", finishes_at, 1, "runtime")
+    check_pool("lowest_level_stock_comfyui_finishes", lowest_runtime)
+    lowest_comfy_summary = finished["summary"]["comfy"]
+    lowest_runtime_summary = lowest_runtime["summary"]["runtime"]
+    lowest = {
+        "device_memory_left_gib": finishes_at,
+        "stock_comfyui_did_not_finish_at_gib": fails_at if seen_to_fail else None,
+        "stock_comfyui_probes_finished": probes,
+        "comfy_step_ms": lowest_comfy_summary["steady_step_ms_median"],
+        "runtime_step_ms": lowest_runtime_summary["steady_step_ms_median"],
+        "tolerance_ms": tolerance_ms(lowest_comfy_summary, lowest_runtime_summary),
+        "verdict": verdict(lowest_comfy_summary, lowest_runtime_summary),
+    }
+    print(f"lowest level stock ComfyUI finishes at: {finishes_at} GiB left, ComfyUI {lowest['comfy_step_ms']:.0f} ms, "
+          f"runtime {lowest['runtime_step_ms']:.0f} ms, {lowest['verdict']}", flush=True)
+
     floor = json.loads(Path(args.fidelity_floor).read_text())
     fidelity_out = out_dir / "minimax_h3_fidelity.json"
     run([
@@ -345,6 +386,7 @@ def main() -> None:
         "ffi_lib_sha256": receipts["8gib"]["ffi_lib_sha256"],
         "source_counts": counts,
         "levels": levels,
+        "lowest_level_stock_comfyui_finishes": lowest,
         "fidelity": {
             **{side: fidelity["fidelity"][side] for side in fidelity_sides},
             "against_whole_card": fidelity["against_whole_card"],
