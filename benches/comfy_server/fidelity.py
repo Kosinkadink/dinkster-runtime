@@ -7,7 +7,10 @@ reference), stock ComfyUI on the workflow's checkpoint, and the workflow's check
 through dinkster-runtime. Each runs the workflow up to its sampler with the same seed and
 saves the sampler's latent. Give the workflow one step (`--set`) and the latent is the model's
 prediction from one call. With `--lora`, every side loads the LoRA with ComfyUI's
-`LoraLoaderModelOnly`, so the reference has it added to the full-precision weights.
+`LoraLoaderModelOnly`. Stock ComfyUI adds a LoRA to a weight in 16 bits and keeps the sum in
+the weight's own type, so a reference on the 16-bit checkpoint keeps only what survives that
+rounding; started with `--fp32-unet` (`--reference-server-args`), the reference adds the
+LoRA to 32-bit weights, which is the LoRA reference the repository owner set.
 
 The receipt has, for each side and each tensor of the latent (video and audio are separate
 tensors), the cosine similarity with the reference and the root mean square error relative
@@ -178,7 +181,7 @@ def main() -> None:
     ap.add_argument("--reference", required=True, help="full-precision checkpoint, as the model loader names it")
     ap.add_argument("--reference-server-args", default="",
                     help="extra arguments for the reference's ComfyUI server, such as --fp32-unet so a LoRA is added to "
-                         "32-bit weights and not rounded into the checkpoint's 16-bit ones")
+                         "32-bit weights and not rounded into the checkpoint's 16-bit ones, the reference for a LoRA")
     ap.add_argument("--ffi-lib", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--python", default=sys.executable)
