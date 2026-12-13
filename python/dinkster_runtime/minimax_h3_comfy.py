@@ -141,6 +141,9 @@ def route_minimax_h3_text_encoder(
     if backend is None:
         backend = _device_backend(mm, load_device)
     engine = _RuntimeEncoder(backend, checkpoint_path)
+    # Entered in ComfyUI's list of loaded models as soon as its weights are on the device,
+    # so that a model ComfyUI loads before the first prompt is encoded can ask for them.
+    _comfy_engine_residency(mm, engine, load_device, offload_device)
 
     class RoutedClip(comfy.sd.CLIP):
         def clone(self, disable_dynamic: bool = False) -> Any:
@@ -175,9 +178,22 @@ def route_minimax_h3_text_encoder(
 
 def _device_backend(mm: Any, device: Any) -> DinksterBackend:
     """A backend whose budget is the whole card and which asks ComfyUI for memory when the
-    device refuses it."""
+    device refuses it.
+
+    torch takes device memory that no allocator is asked for the first time it runs a
+    kernel and the first time it multiplies matrices: 126 MiB and 100 MiB, measured in a
+    fresh process. Stock ComfyUI has run its text encoder in torch before it samples, so
+    that memory is taken before its diffusion model is placed. With the text encoder and
+    the VAEs routed, torch may not have run anything yet, so it does both here, before the
+    routed engines place their weights in what is left."""
     import torch
 
+    x = torch.ones((64, 64), device=device)
+    torch.count_nonzero(x)
+    for dtype in (torch.float32, torch.bfloat16):
+        y = x.to(dtype)
+        torch.matmul(y, y)
+    torch.cuda.synchronize(device)
     backend = DinksterBackend(budget_gib=torch.cuda.mem_get_info(device)[1] / (1024**3))
     backend.set_host_reclaimer(_host_model_reclaimer(mm))
     return backend
@@ -196,6 +212,10 @@ def _route_vae_decode(mm: Any, vae: Any, decoder: Any) -> Any:
         outs = [decoder.decode(samples_in[i:i + 1]) for i in range(samples_in.shape[0])]
         return torch.cat(outs, dim=0).to(device=vae.output_device, dtype=vae.vae_output_dtype())
 
+    # The decoder's weights are on the device from the moment it is loaded, so ComfyUI has to
+    # know of it from then on: it asks the models it knows of to give way when it loads one
+    # of its own, and asks nothing of memory it cannot see.
+    _comfy_engine_residency(mm, decoder, vae.device, vae.patcher.offload_device)
     routed = copy.copy(vae)
     routed.decode = decode
     routed._dinkster_runtime_engine = decoder
