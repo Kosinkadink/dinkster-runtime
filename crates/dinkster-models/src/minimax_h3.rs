@@ -2988,7 +2988,7 @@ impl MiniMaxH3Model {
     pub fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
         self.prewarmed_s_lens.clear();
         self.streamer.invalidate_graphs();
-        self.hook_rt = AdapterHookRuntime::compile(&self.backend, hooks, &self.hook_targets)?;
+        self.hook_rt = AdapterHookRuntime::compile_paged(&self.backend, hooks, &self.hook_targets)?;
         if self.parked {
             if let Some(hooks) = self.hook_rt.as_mut() {
                 hooks.park()?;
@@ -4347,7 +4347,13 @@ impl MiniMaxH3Model {
             }
         }
 
-        let graph_sig = if has_ctrl {
+        // Adapter weights take device memory as the model's own weights leave it; a pass
+        // that streams them is not replayed from a graph.
+        let hook_pass = match self.hook_rt.as_mut() {
+            Some(rt) => rt.begin_pass(self.streamer.streams_weights())?,
+            None => None,
+        };
+        let graph_sig = if has_ctrl || hook_pass.is_some() {
             None
         } else {
             Some(
@@ -4402,6 +4408,9 @@ impl MiniMaxH3Model {
                 }
                 Ok(())
             })?;
+        if let Some(pass) = hook_pass {
+            pass.finish()?;
+        }
 
         {
             let geo = &self.cached_geo.as_ref().unwrap().1;
@@ -4786,6 +4795,10 @@ impl MiniMaxH3Model {
         let specs = &self.specs;
         let wsl = &self.wsl;
         let ws = &self.ws;
+        let hook_pass = match self.hook_rt.as_mut() {
+            Some(rt) => rt.begin_pass(self.streamer.streams_weights())?,
+            None => None,
+        };
         let hook_rt_ref = self.hook_rt.as_ref();
         let hook_mask = hook_rt_ref.map(|rt| rt.active_hook_bitmask()).unwrap_or(0);
 
@@ -4806,7 +4819,7 @@ impl MiniMaxH3Model {
                             ^ ((wi as u64) << 40)
                             ^ ((p.geo.seq_len as u64) << 16)
                             ^ ((num_mod_segs as u64) << 2);
-                        Some(sig)
+                        hook_pass.is_none().then_some(sig)
                     })
                     .collect();
 
@@ -4888,6 +4901,9 @@ impl MiniMaxH3Model {
                         be.sync_compute()
                     })?;
             }
+        }
+        if let Some(pass) = hook_pass {
+            pass.finish()?;
         }
 
         // Run FinalLayer on each window and fuse via `ContextWindowScheduler`.

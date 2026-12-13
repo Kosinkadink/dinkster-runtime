@@ -325,6 +325,16 @@ impl PhysicalVmmPool {
         freed
     }
 
+    /// `reclaim` on behalf of `be`: every holder on the device is asked, unless it is `be`'s
+    /// budget that is short, which only `be`'s own holders count against.
+    pub(crate) fn reclaim_for(&self, be: &CudaBackend, bytes: usize, idle: bool) -> usize {
+        let budget_left = be
+            .vram_budget_bytes()
+            .saturating_sub(be.allocated_vram_bytes());
+        let only_ctx = (budget_left < be.free_hardware_vram_bytes()).then(|| ctx_key(be));
+        self.reclaim(bytes, idle, only_ctx)
+    }
+
     /// Starts a request by `be` for `bytes` in all. When they are not free, holders are
     /// asked to give way first, and pages `be`'s own holders unmap go straight to the
     /// request. Dropping the request returns what it did not use to the driver.

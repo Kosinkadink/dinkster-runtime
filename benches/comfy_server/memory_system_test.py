@@ -25,8 +25,9 @@ device memory left for weights. Then runs the single-step fidelity comparison
   measured once at each level, and two medians are equal when they differ by no more than 1%
   of the larger (`client.tolerance_ms`). At the further level the step time is reported,
   beside one run of stock ComfyUI there, which is not a condition and may not finish.
-- Reported, not a condition: the lowest level at which stock ComfyUI finishes, found to
-  0.1 GiB, and both sides' steady step there with the same verdict rule.
+- At the lowest level at which stock ComfyUI finishes, found to 0.1 GiB, the runtime's
+  steady step is equal to or faster than ComfyUI's by the same rule: the runtime is not
+  slower anywhere stock ComfyUI runs.
 - With a LoRA attached (`--lora`, strength 1.0), on the whole card, with 8 GiB left, and at
   the further level, the pool held nothing unclassified, refused nothing, and single-step
   fidelity is no lower than `--lora-floor` records.
@@ -309,7 +310,7 @@ def main() -> None:
 
     # The lowest level at which stock ComfyUI finishes, to 0.1 GiB, found by halving between
     # 8 GiB, where it finished above, and the further level or 2 GiB below it; then the
-    # runtime at that level. Recorded with its verdict; not a condition of the test.
+    # runtime at that level, which must not be slower there.
     def comfy_finishes(gib: float) -> dict | None:
         try:
             return run_level(f"stock_comfyui_probe_{gib:g}gib", gib, 1, "comfy")
@@ -345,6 +346,11 @@ def main() -> None:
     }
     print(f"lowest level stock ComfyUI finishes at: {finishes_at} GiB left, ComfyUI {lowest['comfy_step_ms']:.0f} ms, "
           f"runtime {lowest['runtime_step_ms']:.0f} ms, {lowest['verdict']}", flush=True)
+    if lowest["verdict"] == "runtime slower":
+        failures.append(
+            f"at {finishes_at} GiB left, the lowest level stock ComfyUI finishes at, the runtime's step is "
+            f"{lowest['runtime_step_ms']:.0f} ms and ComfyUI's {lowest['comfy_step_ms']:.0f} ms"
+        )
 
     floor = json.loads(Path(args.fidelity_floor).read_text())
     fidelity_out = out_dir / "minimax_h3_fidelity.json"

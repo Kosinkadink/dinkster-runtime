@@ -276,6 +276,7 @@ impl BlockStreamer {
             block_caps_bytes,
             &aligned_caps,
             avail,
+            false,
             &pack_into_pinned,
         )? {
             return Ok(built);
@@ -489,11 +490,34 @@ impl BlockStreamer {
     /// Builds the streamer on a `WeightArena` when the device can map pages into a reserved
     /// range. Returns `None`, having packed nothing, when it cannot or when a model that does
     /// not fit has no room for a host copy of every block.
+    /// Packs blocks into a weight arena on the host only and takes no device memory, nor
+    /// asks any other holder for it: the caller places them when they are first read. For
+    /// weights that join a model already on the device, such as adapters, which must not
+    /// push the model's own weights off it by being loaded. `None` on a device whose memory
+    /// a weight arena cannot page.
+    pub fn build_parked_with_caps<Spec, PackPinned>(
+        backend: &Arc<CudaBackend>,
+        block_caps_bytes: &[usize],
+        pack_into_pinned: PackPinned,
+    ) -> Result<Option<(Vec<Spec>, Self)>>
+    where
+        Spec: Send,
+        PackPinned: Fn(usize, &mut SliceBlobWriter<'_>) -> Result<Spec> + Sync,
+    {
+        let gran = backend.vmm_granularity();
+        let aligned_caps: Vec<usize> = block_caps_bytes
+            .iter()
+            .map(|&c| c.max(256).div_ceil(gran) * gran)
+            .collect();
+        Self::build_paged(backend, block_caps_bytes, &aligned_caps, 0, true, &pack_into_pinned)
+    }
+
     fn build_paged<Spec, PackPinned>(
         backend: &Arc<CudaBackend>,
         block_caps_bytes: &[usize],
         aligned_caps: &[usize],
         avail: usize,
+        host_only: bool,
         pack_into_pinned: &PackPinned,
     ) -> Result<Option<(Vec<Spec>, Self)>>
     where
@@ -511,15 +535,15 @@ impl BlockStreamer {
         // Weights about to run come before weights that are not running: other holders in
         // this process give way before this model is planned into what is left.
         let mut avail = avail;
-        if arena.total_bytes() > avail {
+        if !host_only && arena.total_bytes() > avail {
             avail += backend.reclaim_vram(arena.total_bytes() - avail, true);
             avail = avail.min(backend.free_device_bytes());
         }
-        let fits = arena.total_bytes() <= avail;
+        let fits = !host_only && arena.total_bytes() <= avail;
         // The device may be too full to run the model now and have room by its first pass,
         // once the host application has unloaded what ran before it. The model is then
         // loaded to the host only, parked, and placed when it is resumed.
-        let parked = !fits && !arena.can_load_in(avail);
+        let parked = host_only || (!fits && !arena.can_load_in(avail));
         // Bytes of each block that are resident, and whether the rest is streamed.
         let placed: Vec<(usize, bool)> = if fits {
             arena
@@ -1089,6 +1113,55 @@ impl BlockStreamer {
             ResidentStorage::Paged(a) => a.0.lock().unwrap().bytes_copied_late(),
             _ => 0,
         }
+    }
+
+    /// Whether every block is on the device now.
+    pub fn is_all_resident(&mut self) -> bool {
+        self.sync_arena_view();
+        !self.is_parked() && self.num_resident == self.num_blocks
+    }
+
+    /// Whether the blocks could all be put on the device without any other holder giving
+    /// memory up.
+    pub fn fits_in_free_memory(&self) -> bool {
+        let ResidentStorage::Paged(a) = &self.resident_storage else {
+            return false;
+        };
+        let a = a.0.lock().unwrap();
+        a.total_bytes() <= a.held_bytes() + self.backend.free_device_bytes()
+    }
+
+    /// Puts the blocks on the device to be streamed by operation through a ring of
+    /// `ring_ops` times their largest operation, giving back what they hold beyond that.
+    /// For weights read during another model's pass, which leave the device memory to that
+    /// model's own weights. Other holders are asked only for what the ring lacks.
+    pub fn place_for_op_ring(&mut self, ring_ops: usize) -> Result<()> {
+        let ResidentStorage::Paged(a) = &self.resident_storage else {
+            bail!("only blocks in a weight arena stream by operation");
+        };
+        {
+            let mut a = a.0.lock().unwrap();
+            let Some(want) = a.bytes_for_op_ring(ring_ops) else {
+                bail!("these blocks were not packed as operations and cannot stream by operation");
+            };
+            let want = want.min(a.total_bytes());
+            self.backend.sync_all()?;
+            if a.is_parked() {
+                let mut unused = self.backend.free_device_bytes();
+                if unused < want {
+                    // The lock is held, so this arena is not among the holders asked.
+                    self.backend.reclaim_vram(want - unused, true);
+                    unused = self.backend.free_device_bytes();
+                }
+                a.resume(want.min(unused))?;
+            } else if a.held_bytes() > want {
+                let over = a.held_bytes() - want;
+                a.shrink(over)?;
+            }
+        }
+        self.graph_buckets.clear();
+        self.sync_arena_view();
+        Ok(())
     }
 
     /// Whether the blocks are in a weight arena.
