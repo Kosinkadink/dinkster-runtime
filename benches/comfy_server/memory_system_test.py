@@ -21,10 +21,9 @@ device memory left for weights. Then runs the single-step fidelity comparison
   at a time, and a model that fits are each checked for a right answer and not only for an
   answer.
 - At the four named levels the runtime's steady step is equal to or faster than ComfyUI's,
-  and not slower than the earlier figure for that level (`EARLIER_STEP_MS`). Two medians are
-  equal when they differ by no more than the larger min-to-max spread of the per-run medians,
-  as in `client.py`. Stock ComfyUI is measured once at each level and the runtime three
-  times, so the spread is the runtime's. At the further level the step time is reported,
+  and not slower than the earlier figure for that level (`EARLIER_STEP_MS`). Each side is
+  measured once at each level, and two medians are equal when they differ by no more than 1%
+  of the larger (`client.tolerance_ms`). At the further level the step time is reported,
   beside one run of stock ComfyUI there, which is not a condition and may not finish.
 - With a LoRA attached (`--lora`, strength 1.0), on the whole card and with 8 GiB left, the
   pool held nothing unclassified, refused nothing, and single-step fidelity is no lower than
@@ -59,6 +58,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
+sys.path.insert(0, str(HERE))
+from client import tolerance_ms  # noqa: E402
 MODEL_SOURCE = REPO / "crates" / "dinkster-models" / "src" / "minimax_h3.rs"
 GIB = 1 << 30
 
@@ -158,9 +159,8 @@ def main() -> None:
                     help="fidelity receipt of that LoRA at strength 1.0 whose runtime cosine similarities are the floor")
     ap.add_argument("--out-dir", required=True, help="directory for the receipts")
     ap.add_argument("--python", default=sys.executable)
-    ap.add_argument("--runs", type=int, default=3, help="fresh servers per side at each named level")
-    ap.add_argument("--comfy-runs", type=int, default=1,
-                    help="fresh servers for stock ComfyUI at each named level (repository owner, 2026-12-12: once per level)")
+    ap.add_argument("--runs", type=int, default=1,
+                    help="fresh servers per side at each named level (repository owner, 2026-12-12: once per level on both sides)")
     ap.add_argument("--port", type=int, default=8199)
     args = ap.parse_args()
 
@@ -184,7 +184,7 @@ def main() -> None:
         return out_dir / f"minimax_h3_{name}.json"
 
     def run_level(name: str, left_gib: float | None, runs: int, sides: str) -> dict:
-        cmd = common + ["--runs", str(runs), "--comfy-runs", str(args.comfy_runs), "--sides", sides, "--out", str(level_receipt(name))]
+        cmd = common + ["--runs", str(runs), "--sides", sides, "--out", str(level_receipt(name))]
         if left_gib is not None:
             cmd += ["--left-gib", str(left_gib)]
         run(cmd)
@@ -234,18 +234,18 @@ def main() -> None:
         receipts[name] = receipt
         check_pool(name, receipt)
         comfy, runtime = receipt["summary"]["comfy"], receipt["summary"]["runtime"]
-        spread = max(max(s["steady_step_ms_median_per_run"]) - min(s["steady_step_ms_median_per_run"]) for s in (comfy, runtime))
+        spread = tolerance_ms(comfy, runtime)
         step = runtime["steady_step_ms_median"]
         if step - comfy["steady_step_ms_median"] > spread:
-            failures.append(f"{name}: runtime step {step:.0f} ms is slower than ComfyUI's {comfy['steady_step_ms_median']:.0f} ms (spread {spread:.0f} ms)")
+            failures.append(f"{name}: runtime step {step:.0f} ms is slower than ComfyUI's {comfy['steady_step_ms_median']:.0f} ms (tolerance {spread:.0f} ms)")
         if step - EARLIER_STEP_MS[name] > spread:
-            failures.append(f"{name}: runtime step {step:.0f} ms is slower than the earlier {EARLIER_STEP_MS[name]:.0f} ms (spread {spread:.0f} ms)")
+            failures.append(f"{name}: runtime step {step:.0f} ms is slower than the earlier {EARLIER_STEP_MS[name]:.0f} ms (tolerance {spread:.0f} ms)")
         levels[name] = {
             "device_memory_left_gib": left,
             "comfy_step_ms": comfy["steady_step_ms_median"],
             "runtime_step_ms": step,
             "earlier_runtime_step_ms": EARLIER_STEP_MS[name],
-            "spread_ms": spread,
+            "tolerance_ms": spread,
             "verdict": receipt.get("verdict"),
             "runtime_pool_refused": [r["runtime_pool"]["refused"] for r in receipt["runs"]["runtime"]],
         }
