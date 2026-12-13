@@ -632,6 +632,35 @@ pub unsafe fn prewarm_linear_exec(
     )
 }
 
+/// Maps the kernel workspace `exec_linear` will hand the kernels of `spec` at `m` rows, so
+/// that a caller who then holds weights in place (`BlockStreamer::hold_addresses`) does not
+/// leave a kernel without scratch memory. Queues no device work.
+pub fn reserve_linear_kernel_scratch(
+    backend: &CudaBackend,
+    spec: &LinearSpec,
+    m: usize,
+    act_dtype: DType,
+) -> Result<()> {
+    if !matches!(&spec.encoding, LinearEncoding::Int8ConvRot { .. }) || m == 0 {
+        return Ok(());
+    }
+    let (n, k) = (spec.out_features, spec.in_features);
+    let out_code = act_dtype.gemm_code();
+    // Never read: a probed launch returns before it touches its arguments.
+    let p = std::ptr::NonNull::<u8>::dangling().as_ptr() as *mut c_void;
+    let stream = backend.compute_stream();
+    let bytes = cutlass_int8_workspace_bytes(m, n, k, out_code, || unsafe {
+        launch_cutlass_int8_dequant(p, p, p, p, p, p, m as i64, n as i64, k as i64, out_code, stream);
+        launch_cutlass_int8_dequant_residual(
+            p, p, p, p, p, p, p, p, m as i64, n as i64, k as i64, out_code, stream,
+        );
+    });
+    if bytes > (32 << 20) {
+        backend.kernel_workspace(bytes)?;
+    }
+    Ok(())
+}
+
 /// An upper bound of the kernel workspace `exec_linear_row_tiles` takes for `m` rows of
 /// `n` outputs: the kernel's own scratch, the whole output, a tile of it, and per-row parts.
 fn row_tile_scratch_bytes(m: usize, n: usize) -> usize {
@@ -726,6 +755,22 @@ unsafe fn exec_linear_row_tiles(
                     out_code,
                     stream,
                 );
+                // The last tile is shorter and the kernel may pick another configuration.
+                if n % tile_n != 0 {
+                    launch_cutlass_int8_dequant(
+                        scratch.q_act_i8 as *const c_void,
+                        w_ptr as *const c_void,
+                        scratch.row_scales as *const c_void,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        out,
+                        m as i64,
+                        (n % tile_n) as i64,
+                        k as i64,
+                        out_code,
+                        stream,
+                    );
+                }
             })
             .max(4096),
         )
@@ -2934,6 +2979,13 @@ pub unsafe fn exec_linear_gemv_m1(
     scratch: &LinearScratch,
 ) -> Result<()> {
     let stream = backend.compute_stream();
+    // Models call this directly as well as through `exec_linear`.
+    if let Some(w_off) = spec.weight_offset() {
+        crate::weights_in_use(
+            (blob_gpu_base as *const u8).add(w_off) as *const c_void,
+            stream,
+        )?;
+    }
     let n = spec.out_features;
     let k = spec.in_features;
     let base_u8 = blob_gpu_base as *const u8;

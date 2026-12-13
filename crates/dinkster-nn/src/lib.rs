@@ -51,6 +51,13 @@ use std::sync::{Arc, Mutex};
 
 /// Copies `src` into `dst` across CPU memory channels in parallel when >= 2 MiB.
 #[inline]
+/// A copy made while a `GpuLoraMerger` holds its lock. Merges are called from thread-pool
+/// workers; a parallel copy here would let the worker pick up another block's merge while
+/// it waits, and lock the same mutex again.
+fn copy_bytes_under_lock(dst: &mut [u8], src: &[u8]) {
+    dst.copy_from_slice(src);
+}
+
 pub fn par_copy_bytes(dst: &mut [u8], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     const CHUNK: usize = 1 << 20;
@@ -863,7 +870,7 @@ impl GpuLoraMerger {
             }
             p
         };
-        par_copy_bytes(&mut st.slots[parity].as_mut_slice()[0..bytes.len()], bytes);
+        copy_bytes_under_lock(&mut st.slots[parity].as_mut_slice()[0..bytes.len()], bytes);
         dst_vmm.copy_from_host_async(
             dst_off,
             &st.slots[parity].as_slice()[0..bytes.len()],
@@ -924,7 +931,7 @@ impl GpuLoraMerger {
 
         {
             let ps = st.slots[parity].as_mut_slice();
-            par_copy_bytes(&mut ps[p_w..p_w + w_i8.len()], w_i8);
+            copy_bytes_under_lock(&mut ps[p_w..p_w + w_i8.len()], w_i8);
             ps[p_sc..p_sc + sc_bytes.len()].copy_from_slice(sc_bytes);
             ps[p_a..p_a + a_len].copy_from_slice(lora.lora_a_bytes);
             ps[p_b..p_b + b_len].copy_from_slice(lora.lora_b_bytes);
@@ -1151,7 +1158,7 @@ impl GpuLoraMerger {
 
         {
             let ps = pinned.as_mut_slice();
-            par_copy_bytes(&mut ps[p_w..p_w + w_i8.len()], w_i8);
+            copy_bytes_under_lock(&mut ps[p_w..p_w + w_i8.len()], w_i8);
             ps[p_sc..p_sc + sc_bytes.len()].copy_from_slice(sc_bytes);
             ps[p_a..p_a + a_len].copy_from_slice(lora.lora_a_bytes);
             ps[p_b..p_b + b_len].copy_from_slice(lora.lora_b_bytes);
@@ -1248,7 +1255,7 @@ impl GpuLoraMerger {
         let mut out_sc = vec![0.0f32; n];
         {
             let ps = pinned.as_slice();
-            par_copy_bytes(dst_q, &ps[0..q_len]);
+            copy_bytes_under_lock(dst_q, &ps[0..q_len]);
             bytemuck::cast_slice_mut::<f32, u8>(&mut out_sc)
                 .copy_from_slice(&ps[p_sc_out..p_sc_out + out_sc_bytes]);
         }
@@ -1291,7 +1298,7 @@ impl GpuLoraMerger {
 
         {
             let ps = pinned.as_mut_slice();
-            par_copy_bytes(&mut ps[p_w..p_w + w_bf16.len()], w_bf16);
+            copy_bytes_under_lock(&mut ps[p_w..p_w + w_bf16.len()], w_bf16);
             ps[p_a..p_a + a_len].copy_from_slice(lora.lora_a_bytes);
             ps[p_b..p_b + b_len].copy_from_slice(lora.lora_b_bytes);
         }
@@ -1360,7 +1367,7 @@ impl GpuLoraMerger {
         )?;
         self.backend.sync_compute()?;
 
-        par_copy_bytes(dst_bf16, &pinned.as_slice()[0..out_bytes]);
+        copy_bytes_under_lock(dst_bf16, &pinned.as_slice()[0..out_bytes]);
         Ok(())
     }
 
@@ -1400,7 +1407,7 @@ impl GpuLoraMerger {
 
         {
             let ps = st.slots[0].as_mut_slice();
-            par_copy_bytes(&mut ps[p_w..p_w + w_bf16.len()], w_bf16);
+            copy_bytes_under_lock(&mut ps[p_w..p_w + w_bf16.len()], w_bf16);
             ps[p_a..p_a + a_len].copy_from_slice(lora.lora_a_bytes);
             ps[p_b..p_b + b_len].copy_from_slice(lora.lora_b_bytes);
         }

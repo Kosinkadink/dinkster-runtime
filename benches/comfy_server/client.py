@@ -366,6 +366,8 @@ def main() -> None:
     ap.add_argument("--python", default=sys.executable, help="interpreter that runs ComfyUI")
     ap.add_argument("--left-gib", type=float, default=None, help="device memory to leave free; the whole card when omitted")
     ap.add_argument("--runs", type=int, default=3, help="fresh servers per side")
+    ap.add_argument("--comfy-runs", type=int, default=None,
+                    help="fresh servers for stock ComfyUI when fewer than --runs: its step time does not depend on the runtime build")
     ap.add_argument("--sides", default="comfy,runtime")
     ap.add_argument("--port", type=int, default=8199)
     ap.add_argument("--seed", type=int, default=1064)
@@ -403,7 +405,8 @@ def main() -> None:
     sides = args.sides.split(",")
     order = []
     for k in range(args.runs):
-        order += sides if k % 2 == 0 else sides[::-1]
+        now = [s for s in sides if s != "comfy" or args.comfy_runs is None or k < args.comfy_runs]
+        order += now if k % 2 == 0 else now[::-1]
     runs: dict[str, list[dict]] = {s: [] for s in sides}
     for n, side in enumerate(order):
         result = asyncio.run(measure_once(args, spec, side, device, paths_yaml, log_dir, f"{n:02d}_{side}"))

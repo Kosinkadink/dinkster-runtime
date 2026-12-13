@@ -510,12 +510,15 @@ impl PhysicalVmmPool {
         handle: u64,
         usage: PoolUse,
     ) {
+        // Only a span of the pool's page size can back the request in progress: a span of
+        // another size kept as a spare would be memory neither free nor usable.
+        let page = self.page_bytes(be);
         let keep = {
             let mut st = self.state.lock().unwrap();
             let held = &mut st.held[usage as usize];
             *held = held.saturating_sub(bytes);
             match st.wanted {
-                Some((ctx, left)) if ctx == ctx_key(be) && left >= bytes => {
+                Some((ctx, left)) if ctx == ctx_key(be) && left >= bytes && bytes == page => {
                     st.wanted = Some((ctx, left - bytes));
                     st.spare.push(Spare { ctx, bytes, handle });
                     true

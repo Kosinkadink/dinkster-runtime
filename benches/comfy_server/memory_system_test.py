@@ -23,7 +23,8 @@ device memory left for weights. Then runs the single-step fidelity comparison
 - At the four named levels the runtime's steady step is equal to or faster than ComfyUI's,
   and not slower than the earlier figure for that level (`EARLIER_STEP_MS`). Two medians are
   equal when they differ by no more than the larger min-to-max spread of the per-run medians,
-  as in `client.py`. At the further level the step time is reported.
+  as in `client.py`. Stock ComfyUI is measured once at each level and the runtime three
+  times, so the spread is the runtime's. At the further level the step time is reported.
 - `crates/dinkster-models/src/minimax_h3.rs` contains no `VmmAllocation::alloc` and no use of
   free or budgeted device memory, and the streamer, arena, and workspace code its path goes
   through reads no budget, allocated, or free counter of the backend itself.
@@ -149,6 +150,8 @@ def main() -> None:
     ap.add_argument("--out-dir", required=True, help="directory for the receipts")
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--runs", type=int, default=3, help="fresh servers per side at each named level")
+    ap.add_argument("--comfy-runs", type=int, default=1,
+                    help="fresh servers for stock ComfyUI at each named level (repository owner, 2026-12-12: once per level)")
     ap.add_argument("--port", type=int, default=8199)
     args = ap.parse_args()
 
@@ -172,7 +175,7 @@ def main() -> None:
         return out_dir / f"minimax_h3_{name}.json"
 
     def run_level(name: str, left_gib: float | None, runs: int, sides: str) -> dict:
-        cmd = common + ["--runs", str(runs), "--sides", sides, "--out", str(level_receipt(name))]
+        cmd = common + ["--runs", str(runs), "--comfy-runs", str(args.comfy_runs), "--sides", sides, "--out", str(level_receipt(name))]
         if left_gib is not None:
             cmd += ["--left-gib", str(left_gib)]
         run(cmd)
@@ -243,7 +246,13 @@ def main() -> None:
     further = run_level("one_block_does_not_fit", further_gib, 1, "runtime")
     check_pool("one_block_does_not_fit", further)
     log = Path(further["runs"]["runtime"][0]["server_log"]).read_text(errors="replace")
-    by_operation = re.findall(r"weight arena: .*weights are read one operation at a time[^\r\n]*", log)
+    # Said by the arena of the transformer blocks, not by a smaller one in the process: its
+    # largest block is the checkpoint's, to within the packing overhead.
+    by_operation = [
+        m.group(0)
+        for m in re.finditer(r"weight arena: .*largest block of (\d+) MiB, so weights are read one operation at a time[^\r\n]*", log)
+        if 0 <= int(m.group(1)) * (1 << 20) - block_bytes <= 16 << 20
+    ]
     if not by_operation:
         failures.append(f"at {further_gib} GiB left the model did not read weights one operation at a time")
     levels["one_block_does_not_fit"] = {

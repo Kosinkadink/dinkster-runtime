@@ -1119,7 +1119,16 @@ impl BlockStreamer {
         let tiles = wanted > 0 && a.0.lock().unwrap().reads_row_tiles();
         if tiles {
             self.backend.kernel_workspace(wanted)?;
+            // The weights may have given everything to that request; they take what is
+            // left now.
+            if self.is_parked() {
+                self.resume_from_pinned_host(0)?;
+                self.sync_arena_view();
+            }
         }
+        let ResidentStorage::Paged(a) = &self.resident_storage else {
+            unreachable!()
+        };
         let pass = ArenaPass(Arc::clone(a));
         a.0.lock().unwrap().begin_pass()?;
         Ok(Some(pass))
@@ -1716,6 +1725,12 @@ impl BlockStreamer {
 
     /// Returns any mapped GPU block/slot pointer (`>= max_block_aligned` bytes) for prewarming kernels.
     pub fn any_block_or_slot_ptr(&self) -> Option<*const c_void> {
+        if let ResidentStorage::Paged(a) = &self.resident_storage {
+            // Asked of the arena itself: it may have given its memory away since this
+            // streamer last looked.
+            let a = a.0.lock().unwrap();
+            return a.is_resident(0).then(|| a.block_ptr(0));
+        }
         if self.num_resident > 0 {
             Some(self.resident_storage.block_ptr(0))
         } else {
@@ -2869,9 +2884,10 @@ mod tests {
             outs
         };
 
-        // The kernels' own scratch is mapped up front, so that everything beside the weights
-        // is held by now and the weights get exactly what the budget adds.
-        be.kernel_workspace(64 * mib).unwrap();
+        // The kernels' own scratch, and what row tiles stage in it, is mapped up front, so
+        // that everything beside the weights is held by now and the weights get exactly
+        // what the budget adds.
+        be.kernel_workspace(128 * mib).unwrap();
         let beside = be.allocated_vram_bytes();
         be.set_budget_bytes(beside + 2 * cap + 256 * mib);
         let whole = run(&mut s);

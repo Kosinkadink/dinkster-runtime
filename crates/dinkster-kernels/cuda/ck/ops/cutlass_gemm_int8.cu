@@ -474,6 +474,8 @@ extern "C" bool launch_cutlass_int8_dequant_residual(
 
 extern "C" void dk_set_cutlass_workspace(void*, size_t) {}
 extern "C" uint64_t dk_cutlass_fallback_workspace_bytes() { return 0; }
+extern "C" void dk_cutlass_workspace_probe_begin() {}
+extern "C" size_t dk_cutlass_workspace_probe_end() { return 0; }
 extern "C" int cutlass_int8_selected_config(int64_t, int64_t, int64_t) { return -1; }
 
 #endif

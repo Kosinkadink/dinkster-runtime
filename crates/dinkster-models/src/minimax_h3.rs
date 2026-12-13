@@ -3068,6 +3068,20 @@ impl MiniMaxH3Model {
             c_i32: self.ws.ptr_offset(self.wsl.off_ci32) as *mut i32,
             act_buf: self.ws.ptr_offset(self.wsl.off_act),
         };
+        // The kernels' own scratch is mapped first, then the lease keeps the block where it
+        // is while kernels are warmed on its address.
+        for sp in self.specs.first().into_iter().flat_map(|b| {
+            [&b.qkv_proj, &b.out_proj, &b.fc1, &b.fc2]
+        }) {
+            dinkster_nn::reserve_linear_kernel_scratch(&self.backend, sp, s_len, DType::BF16)?;
+            dinkster_nn::reserve_linear_kernel_scratch(
+                &self.backend,
+                sp,
+                self.wsl.mlp_tile_m.min(s_len),
+                DType::BF16,
+            )?;
+        }
+        let _held = self.streamer.hold_addresses();
         if let Some(dummy_blob) = self.streamer.any_block_or_slot_ptr() {
             unsafe {
                 dinkster_hal::memset_async(
