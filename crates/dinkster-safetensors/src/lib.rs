@@ -1000,60 +1000,314 @@ pub struct LoraPair<'a> {
     pub scale: f32, // strength * (alpha / rank)
 }
 
-fn decode_any_float_to_f32(bytes: &[u8], dtype: DType) -> Result<Vec<f32>> {
-    match dtype {
-        DType::F32 => Ok(bytemuck::cast_slice::<u8, f32>(bytes).to_vec()),
-        DType::BF16 => {
-            let s: &[u16] = bytemuck::cast_slice(bytes);
-            Ok(s.iter().map(|&u| bf16::from_bits(u).to_f32()).collect())
-        }
-        DType::F16 => {
-            let s: &[u16] = bytemuck::cast_slice(bytes);
-            Ok(s.iter().map(|&u| f16::from_bits(u).to_f32()).collect())
-        }
-        other => bail!("Unsupported LoRA float dtype {other:?}"),
-    }
-}
-
 impl<'a> LoraPair<'a> {
     /// Converts `(lora_A, lora_B)` to `(Vec<bf16> [rank, in_features], Vec<bf16> [out_features, rank])`
     /// with `alpha / rank` folded into `lora_A` (so runtime dynamic hook scale is simply `strength * kf_mult`).
     /// When `nhwc_conv_permute` is true and `lora_a_shape == [rank, c_in, kh, kw]` (`kh*kw > 1`),
     /// permutes `lora_A` to `[rank, kh, kw, c_in]` to match `ConvUNetEngine`'s NHWC `im2col` column order!
     pub fn to_bf16_ab_alpha_folded(&self, nhwc_conv_permute: bool) -> Result<(Vec<bf16>, Vec<bf16>)> {
-        let a_f32 = decode_any_float_to_f32(self.lora_a_bytes, self.lora_a_dtype)?;
-        let b_f32 = decode_any_float_to_f32(self.lora_b_bytes, self.lora_b_dtype)?;
+        let mut a_bf16 = vec![bf16::ZERO; self.rank * self.in_features];
+        let mut b_bf16 = vec![bf16::ZERO; self.out_features * self.rank];
+        self.write_bf16_a_alpha_folded_into(nhwc_conv_permute, &mut a_bf16)?;
+        self.write_bf16_b_strided_into(&mut b_bf16, self.rank, 0)?;
+        Ok((a_bf16, b_bf16))
+    }
+
+    /// Writes `lora_A` (`[rank, in_features]`, `alpha / rank` folded) directly into `dst_a`
+    /// with zero intermediate heap allocations.
+    pub fn write_bf16_a_alpha_folded_into(
+        &self,
+        nhwc_conv_permute: bool,
+        dst_a: &mut [bf16],
+    ) -> Result<()> {
+        let expected = self.rank * self.in_features;
+        if dst_a.len() != expected {
+            bail!(
+                "LoraPair::write_bf16_a_alpha_folded_into buffer length mismatch: got {}, expected {}",
+                dst_a.len(),
+                expected
+            );
+        }
         let alpha_over_r = if self.rank > 0 {
             self.alpha / (self.rank as f32)
         } else {
             1.0
         };
+        let is_spatial_conv = nhwc_conv_permute
+            && self.lora_a_shape.len() == 4
+            && (self.lora_a_shape[2] * self.lora_a_shape[3]) > 1;
 
-        let a_bf16 = if nhwc_conv_permute && self.lora_a_shape.len() == 4 && (self.lora_a_shape[2] * self.lora_a_shape[3]) > 1 {
+        if is_spatial_conv {
             let r = self.lora_a_shape[0];
             let ci = self.lora_a_shape[1];
             let k_area = self.lora_a_shape[2] * self.lora_a_shape[3];
             let row_len = ci * k_area;
-            let mut out = vec![bf16::ZERO; r * row_len];
-            for ri in 0..r {
-                let src_r = &a_f32[ri * row_len..(ri + 1) * row_len];
-                let dst_r = &mut out[ri * row_len..(ri + 1) * row_len];
-                for c in 0..ci {
-                    for k in 0..k_area {
-                        dst_r[k * ci + c] = bf16::from_f32(src_r[c * k_area + k] * alpha_over_r);
+            match self.lora_a_dtype {
+                DType::F32 => {
+                    let src: &[f32] = bytemuck::cast_slice(self.lora_a_bytes);
+                    for ri in 0..r {
+                        let src_r = &src[ri * row_len..(ri + 1) * row_len];
+                        let dst_r = &mut dst_a[ri * row_len..(ri + 1) * row_len];
+                        for c in 0..ci {
+                            for k in 0..k_area {
+                                dst_r[k * ci + c] =
+                                    bf16::from_f32(src_r[c * k_area + k] * alpha_over_r);
+                            }
+                        }
+                    }
+                }
+                DType::BF16 => {
+                    let src: &[u16] = bytemuck::cast_slice(self.lora_a_bytes);
+                    for ri in 0..r {
+                        let src_r = &src[ri * row_len..(ri + 1) * row_len];
+                        let dst_r = &mut dst_a[ri * row_len..(ri + 1) * row_len];
+                        for c in 0..ci {
+                            for k in 0..k_area {
+                                let v = bf16::from_bits(src_r[c * k_area + k]).to_f32();
+                                dst_r[k * ci + c] = bf16::from_f32(v * alpha_over_r);
+                            }
+                        }
+                    }
+                }
+                DType::F16 => {
+                    let src: &[u16] = bytemuck::cast_slice(self.lora_a_bytes);
+                    for ri in 0..r {
+                        let src_r = &src[ri * row_len..(ri + 1) * row_len];
+                        let dst_r = &mut dst_a[ri * row_len..(ri + 1) * row_len];
+                        for c in 0..ci {
+                            for k in 0..k_area {
+                                let v = f16::from_bits(src_r[c * k_area + k]).to_f32();
+                                dst_r[k * ci + c] = bf16::from_f32(v * alpha_over_r);
+                            }
+                        }
+                    }
+                }
+                other => bail!("Unsupported LoRA float dtype {other:?}"),
+            }
+            return Ok(());
+        }
+
+        match self.lora_a_dtype {
+            DType::BF16 if alpha_over_r == 1.0 => {
+                let src: &[u16] = bytemuck::cast_slice(self.lora_a_bytes);
+                let dst: &mut [u16] = bytemuck::cast_slice_mut(dst_a);
+                dst.copy_from_slice(src);
+            }
+            DType::BF16 => {
+                let src: &[u16] = bytemuck::cast_slice(self.lora_a_bytes);
+                for (d, &u) in dst_a.iter_mut().zip(src.iter()) {
+                    *d = bf16::from_f32(bf16::from_bits(u).to_f32() * alpha_over_r);
+                }
+            }
+            DType::F32 => {
+                let src: &[f32] = bytemuck::cast_slice(self.lora_a_bytes);
+                for (d, &v) in dst_a.iter_mut().zip(src.iter()) {
+                    *d = bf16::from_f32(v * alpha_over_r);
+                }
+            }
+            DType::F16 => {
+                let src: &[u16] = bytemuck::cast_slice(self.lora_a_bytes);
+                for (d, &u) in dst_a.iter_mut().zip(src.iter()) {
+                    *d = bf16::from_f32(f16::from_bits(u).to_f32() * alpha_over_r);
+                }
+            }
+            other => bail!("Unsupported LoRA float dtype {other:?}"),
+        }
+        Ok(())
+    }
+
+    /// Writes `lora_B` (`[out_features, rank]`) directly into `dst_b` (a `[out_features, dst_row_stride]`
+    /// submatrix starting at column `dst_col_offset`) with zero intermediate heap allocations.
+    pub fn write_bf16_b_strided_into(
+        &self,
+        dst_b: &mut [bf16],
+        dst_row_stride: usize,
+        dst_col_offset: usize,
+    ) -> Result<()> {
+        let r = self.rank;
+        let out_f = self.out_features;
+        if dst_col_offset + r > dst_row_stride || dst_b.len() < out_f * dst_row_stride {
+            bail!(
+                "LoraPair::write_bf16_b_strided_into stride/buffer mismatch: out={out_f}, r={r}, stride={dst_row_stride}, col_off={dst_col_offset}, len={}",
+                dst_b.len()
+            );
+        }
+        match self.lora_b_dtype {
+            DType::BF16 if dst_row_stride == r && dst_col_offset == 0 => {
+                let src: &[u16] = bytemuck::cast_slice(self.lora_b_bytes);
+                let dst: &mut [u16] = bytemuck::cast_slice_mut(&mut dst_b[..out_f * r]);
+                dst.copy_from_slice(src);
+            }
+            DType::BF16 => {
+                let src: &[u16] = bytemuck::cast_slice(self.lora_b_bytes);
+                for row in 0..out_f {
+                    let dst_row: &mut [u16] = bytemuck::cast_slice_mut(
+                        &mut dst_b[row * dst_row_stride + dst_col_offset
+                            ..row * dst_row_stride + dst_col_offset + r],
+                    );
+                    let src_row = &src[row * r..(row + 1) * r];
+                    dst_row.copy_from_slice(src_row);
+                }
+            }
+            DType::F32 => {
+                let src: &[f32] = bytemuck::cast_slice(self.lora_b_bytes);
+                for row in 0..out_f {
+                    let dst_row = &mut dst_b[row * dst_row_stride + dst_col_offset
+                        ..row * dst_row_stride + dst_col_offset + r];
+                    let src_row = &src[row * r..(row + 1) * r];
+                    for (d, &v) in dst_row.iter_mut().zip(src_row.iter()) {
+                        *d = bf16::from_f32(v);
                     }
                 }
             }
-            out
-        } else {
-            a_f32
-                .into_iter()
-                .map(|v| bf16::from_f32(v * alpha_over_r))
-                .collect()
-        };
+            DType::F16 => {
+                let src: &[u16] = bytemuck::cast_slice(self.lora_b_bytes);
+                for row in 0..out_f {
+                    let dst_row = &mut dst_b[row * dst_row_stride + dst_col_offset
+                        ..row * dst_row_stride + dst_col_offset + r];
+                    let src_row = &src[row * r..(row + 1) * r];
+                    for (d, &u) in dst_row.iter_mut().zip(src_row.iter()) {
+                        *d = bf16::from_f32(f16::from_bits(u).to_f32());
+                    }
+                }
+            }
+            other => bail!("Unsupported LoRA float dtype {other:?}"),
+        }
+        Ok(())
+    }
+}
 
-        let b_bf16: Vec<bf16> = b_f32.into_iter().map(bf16::from_f32).collect();
-        Ok((a_bf16, b_bf16))
+/// Borrowed host-memory descriptor for one low-rank `(lora_A / down, lora_B / up)` pair owned by
+/// the calling process (e.g. ComfyUI's live `ModelPatcher` tensors) for the duration of a
+/// synchronous pack call.
+#[derive(Debug, Clone)]
+pub struct InMemoryLoraPairEntry {
+    pub lora_a_ptr: usize,
+    pub lora_a_len: usize,
+    pub lora_a_dtype: DType,
+    pub lora_a_shape: Vec<usize>,
+    pub lora_b_ptr: usize,
+    pub lora_b_len: usize,
+    pub lora_b_dtype: DType,
+    pub lora_b_shape: Vec<usize>,
+    pub alpha: Option<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InMemoryLoraArchive {
+    pairs: HashMap<String, InMemoryLoraPairEntry>,
+    strength: f32,
+}
+
+impl InMemoryLoraArchive {
+    pub fn new(raw_pairs: Vec<(String, InMemoryLoraPairEntry)>, strength: f32) -> Self {
+        let mut pairs = HashMap::with_capacity(raw_pairs.len() * 2);
+        for (k, entry) in raw_pairs {
+            let trimmed = k.trim();
+            let without_weight = trimmed.strip_suffix(".weight").unwrap_or(trimmed);
+            let bare = without_weight
+                .strip_prefix("model.diffusion_model.")
+                .or_else(|| without_weight.strip_prefix("diffusion_model."))
+                .or_else(|| without_weight.strip_prefix("transformer."))
+                .or_else(|| without_weight.strip_prefix("unet."))
+                .unwrap_or(without_weight)
+                .to_string();
+            pairs.insert(without_weight.to_string(), entry.clone());
+            pairs.entry(bare).or_insert(entry);
+        }
+        Self { pairs, strength }
+    }
+
+    pub fn source_byte_ranges(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::with_capacity(self.pairs.len() * 2);
+        for e in self.pairs.values() {
+            if e.lora_a_ptr != 0 && e.lora_a_len > 0 {
+                out.push((e.lora_a_ptr, e.lora_a_len));
+            }
+            if e.lora_b_ptr != 0 && e.lora_b_len > 0 {
+                out.push((e.lora_b_ptr, e.lora_b_len));
+            }
+        }
+        out
+    }
+
+    /// Resolves `module_prefix` using the same alias set as `LoraArchive::get_pair`.
+    ///
+    /// # Safety
+    /// Every `lora_a_ptr..+lora_a_len` and `lora_b_ptr..+lora_b_len` in `self` must remain live
+    /// and immutable while the returned `LoraPair` is read.
+    pub unsafe fn get_pair(&self, module_prefix: &str) -> Result<Option<LoraPair<'_>>> {
+        for raw_alias in module_prefix.split('|') {
+            let alias = raw_alias.trim();
+            if alias.is_empty() {
+                continue;
+            }
+            let bare = alias
+                .strip_prefix("model.diffusion_model.")
+                .or_else(|| alias.strip_prefix("diffusion_model."))
+                .or_else(|| alias.strip_prefix("transformer."))
+                .or_else(|| alias.strip_prefix("unet."))
+                .unwrap_or(alias);
+            let under = bare.replace('.', "_");
+            let kohya = format!("lora_unet_{under}");
+            let lycoris = format!("lycoris_{under}");
+            for cand in [
+                bare,
+                alias,
+                kohya.as_str(),
+                lycoris.as_str(),
+            ] {
+                let Some(e) = self.pairs.get(cand) else {
+                    continue;
+                };
+                if e.lora_a_shape.len() < 2 || e.lora_b_shape.len() < 2 {
+                    continue;
+                }
+                if e.lora_b_shape.len() == 4 && (e.lora_b_shape[2] * e.lora_b_shape[3]) > 1 {
+                    continue;
+                }
+                let rank = e.lora_a_shape[0];
+                let in_features: usize = e.lora_a_shape[1..].iter().product();
+                let out_features = e.lora_b_shape[0];
+                if rank == 0 || e.lora_b_shape[1] != rank {
+                    continue;
+                }
+                let expected_a = rank * in_features * e.lora_a_dtype.byte_size();
+                let expected_b = out_features * rank * e.lora_b_dtype.byte_size();
+                if e.lora_a_ptr == 0
+                    || e.lora_b_ptr == 0
+                    || e.lora_a_len < expected_a
+                    || e.lora_b_len < expected_b
+                {
+                    bail!(
+                        "InMemoryLoraArchive invalid pointer/length for '{cand}': a_len={} (need {expected_a}), b_len={} (need {expected_b})",
+                        e.lora_a_len,
+                        e.lora_b_len
+                    );
+                }
+                let alpha = e.alpha.unwrap_or(rank as f32);
+                return Ok(Some(LoraPair {
+                    lora_a_bytes: std::slice::from_raw_parts(
+                        e.lora_a_ptr as *const u8,
+                        expected_a,
+                    ),
+                    lora_a_dtype: e.lora_a_dtype,
+                    lora_a_shape: e.lora_a_shape.clone(),
+                    lora_b_bytes: std::slice::from_raw_parts(
+                        e.lora_b_ptr as *const u8,
+                        expected_b,
+                    ),
+                    lora_b_dtype: e.lora_b_dtype,
+                    lora_b_shape: e.lora_b_shape.clone(),
+                    rank,
+                    in_features,
+                    out_features,
+                    alpha,
+                    scale: self.strength * (alpha / rank as f32),
+                }));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -1714,6 +1968,126 @@ pub fn release_open_file_pages() {
         for &(addr, len, _) in open.iter() {
             unsafe {
                 let _ = madvise(addr as *mut std::ffi::c_void, len, MADV_DONTNEED);
+            }
+        }
+    }
+}
+
+/// Drops clean file-backed pages from this process's working set for host address ranges that
+/// have already been packed into a weight arena, such as ComfyUI's memory-mapped LoRA tensors.
+///
+/// Only subranges that `/proc/self/maps` confirms lie inside read-only file-backed mappings
+/// (`inode != 0`, no `'w'` permission, never anonymous or writable private memory) are passed to
+/// `madvise(MADV_DONTNEED)`, so anonymous memory is never touched and any future read of the
+/// mapping transparently faults back from the file.
+pub fn release_file_backed_ranges(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
+        const MADV_DONTNEED: i32 = 4;
+        const PAGE: usize = 4096;
+
+        let Ok(maps_txt) = std::fs::read_to_string("/proc/self/maps") else {
+            return;
+        };
+        let mut file_vmas: Vec<(usize, usize)> = Vec::new();
+        for line in maps_txt.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(addr_range), Some(perms), Some(_off), Some(_dev), Some(inode_str)) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) else {
+                continue;
+            };
+            if perms.contains('w') {
+                continue;
+            }
+            let Ok(inode) = inode_str.parse::<u64>() else {
+                continue;
+            };
+            if inode == 0 {
+                continue;
+            }
+            let Some(pathname) = parts.next() else {
+                continue;
+            };
+            if pathname.starts_with('[')
+                || pathname.starts_with("/dev/")
+                || pathname.starts_with("/memfd:")
+            {
+                continue;
+            }
+            let Some((s_hex, e_hex)) = addr_range.split_once('-') else {
+                continue;
+            };
+            if let (Ok(vm_start), Ok(vm_end)) = (
+                usize::from_str_radix(s_hex, 16),
+                usize::from_str_radix(e_hex, 16),
+            ) {
+                if vm_start < vm_end {
+                    file_vmas.push((vm_start, vm_end));
+                }
+            }
+        }
+        if file_vmas.is_empty() {
+            return;
+        }
+        file_vmas.sort_unstable_by_key(|v| v.0);
+
+        let mut sorted: Vec<(usize, usize)> = ranges
+            .iter()
+            .filter_map(|&(start, len)| {
+                let end = start.checked_add(len)?;
+                (start < end).then_some((start, end))
+            })
+            .collect();
+        if sorted.is_empty() {
+            return;
+        }
+        sorted.sort_unstable_by_key(|r| r.0);
+
+        // Coalesce overlapping or contiguous tensor spans (within one page) before clamping
+        // strictly to verified read-only file-backed VMAs and inward page boundaries.
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+        for (s, e) in sorted {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1.saturating_add(PAGE) {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+
+        let mut v_idx = 0usize;
+        for (rs, re) in merged {
+            while v_idx < file_vmas.len() && file_vmas[v_idx].1 <= rs {
+                v_idx += 1;
+            }
+            let mut k = v_idx;
+            while k < file_vmas.len() && file_vmas[k].0 < re {
+                let lo = rs.max(file_vmas[k].0);
+                let hi = re.min(file_vmas[k].1);
+                let aligned_lo = lo.div_ceil(PAGE) * PAGE;
+                let aligned_hi = (hi / PAGE) * PAGE;
+                if aligned_lo < aligned_hi {
+                    unsafe {
+                        let _ = madvise(
+                            aligned_lo as *mut std::ffi::c_void,
+                            aligned_hi - aligned_lo,
+                            MADV_DONTNEED,
+                        );
+                    }
+                }
+                k += 1;
             }
         }
     }

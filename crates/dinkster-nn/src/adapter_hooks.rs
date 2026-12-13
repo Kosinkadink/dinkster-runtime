@@ -12,12 +12,16 @@
 //!   keyframe ramps while batching different per-lane `HookGroup`s in ONE forward pass!
 
 use crate::orchestrator::ExactFootprint;
-use crate::{BlobBuilder, BlobSink, BlockPass, BlockStreamer, ResidentPtrs};
+use crate::{BlockPass, BlockStreamer, ResidentPtrs};
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{CudaBackend, DType, ManagedWorkspace, PinnedHostBuffer};
 use dinkster_kernels::dk_scale_bypass_lora_lanes_bf16;
-use dinkster_safetensors::LoraArchive;
+pub use dinkster_safetensors::{InMemoryLoraArchive, InMemoryLoraPairEntry};
+use dinkster_safetensors::{
+    release_file_backed_ranges, release_open_file_pages, LoraArchive, LoraPair,
+};
 use half::bf16;
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -270,6 +274,7 @@ impl ConditioningScope {
 #[derive(Debug, Clone)]
 pub struct AdapterHookSpec {
     pub path: PathBuf,
+    pub in_memory: Option<Arc<InMemoryLoraArchive>>,
     pub strength_model: f32,
     pub keyframes: HookKeyframeGroup,
     pub scope: ConditioningScope,
@@ -280,6 +285,18 @@ impl AdapterHookSpec {
     pub fn new_bypass(path: impl Into<PathBuf>, strength_model: f32) -> Self {
         Self {
             path: path.into(),
+            in_memory: None,
+            strength_model,
+            keyframes: HookKeyframeGroup::new(),
+            scope: ConditioningScope::AllConditioning,
+            force_bypass: true,
+        }
+    }
+
+    pub fn new_in_memory(archive: Arc<InMemoryLoraArchive>, strength_model: f32) -> Self {
+        Self {
+            path: PathBuf::new(),
+            in_memory: Some(archive),
             strength_model,
             keyframes: HookKeyframeGroup::new(),
             scope: ConditioningScope::AllConditioning,
@@ -428,7 +445,7 @@ impl AdapterHookRuntime {
 
     fn compile_as(
         backend: &Arc<CudaBackend>,
-        hooks: Vec<AdapterHookSpec>,
+        mut hooks: Vec<AdapterHookSpec>,
         targets: &[LayerTargetDesc],
         paged: bool,
     ) -> Result<Option<Self>> {
@@ -441,40 +458,87 @@ impl AdapterHookRuntime {
                 hooks.len()
             );
         }
-        let archives: Vec<LoraArchive> = hooks
+
+        enum HookLoraSource {
+            File(LoraArchive),
+            InMemory(Arc<InMemoryLoraArchive>),
+        }
+        impl HookLoraSource {
+            fn get_pair(&self, module_prefix: &str) -> Result<Option<LoraPair<'_>>> {
+                match self {
+                    Self::File(arch) => arch.get_pair(module_prefix),
+                    Self::InMemory(mem) => unsafe { mem.get_pair(module_prefix) },
+                }
+            }
+        }
+
+        let mut opened_files = false;
+        let mut in_mem_ranges: Vec<(usize, usize)> = Vec::new();
+        let sources: Vec<HookLoraSource> = hooks
             .iter()
-            .map(|h| LoraArchive::open(&h.path, 1.0))
+            .map(|h| match &h.in_memory {
+                Some(mem) => {
+                    in_mem_ranges.extend(mem.source_byte_ranges());
+                    Ok(HookLoraSource::InMemory(Arc::clone(mem)))
+                }
+                None => {
+                    opened_files = true;
+                    Ok(HookLoraSource::File(LoraArchive::open(&h.path, 1.0)?))
+                }
+            })
             .collect::<Result<Vec<_>>>()?;
 
-        let mut builder = BlobBuilder::with_capacity(16 << 20);
+        struct SitePiece<'a> {
+            adapter_k: usize,
+            sub_off: usize,
+            sub_out: usize,
+            pair: LoraPair<'a>,
+        }
+        struct SitePackPlan<'a> {
+            in_f: usize,
+            total_out: usize,
+            rank_sum: usize,
+            is_nhwc_spatial_conv: bool,
+            slice_start: usize,
+            slice_end: usize,
+            a_rel_off: usize,
+            b_rel_off: usize,
+            ids_rel_off: usize,
+            op_start: usize,
+            op_end: usize,
+            pieces: Vec<SitePiece<'a>>,
+        }
+
         let mut sites = HashMap::with_capacity(targets.len());
         let mut indexed_sites = Vec::with_capacity(targets.len());
         let mut max_rank_sum = 0usize;
-        // Bytes of the blob each site reads, one operation to the weight arena.
-        let mut site_spans: Vec<(usize, usize)> = Vec::new();
+        let mut plans: Vec<SitePackPlan<'_>> = Vec::with_capacity(targets.len());
+        let mut cursor = 0usize;
 
         for tgt in targets {
             let total_out = tgt.total_out_features();
             let in_f = tgt.in_features;
 
-            // Collect `(adapter_k, sub_out_offset, sub_out_len, rank, a_bf16, b_bf16)`
-            let mut pieces: Vec<(usize, usize, usize, usize, Vec<bf16>, Vec<bf16>)> = Vec::new();
+            let mut pieces: Vec<SitePiece<'_>> = Vec::new();
             let mut rank_sum = 0usize;
             let mut adapter_mask = 0u64;
 
-            for (k, arch) in archives.iter().enumerate() {
+            for (k, src) in sources.iter().enumerate() {
                 let mut sub_off = 0usize;
                 for (mod_pfx, sub_out) in &tgt.sub_modules {
-                    if let Some(pair) = arch.get_pair(mod_pfx)? {
+                    if let Some(pair) = src.get_pair(mod_pfx)? {
                         if pair.in_features == in_f
                             && pair.out_features == *sub_out
                             && pair.rank > 0
                         {
-                            let (a_bf16, b_bf16) =
-                                pair.to_bf16_ab_alpha_folded(tgt.is_nhwc_spatial_conv)?;
                             rank_sum += pair.rank;
                             adapter_mask |= 1u64 << k;
-                            pieces.push((k, sub_off, *sub_out, pair.rank, a_bf16, b_bf16));
+                            pieces.push(SitePiece {
+                                adapter_k: k,
+                                sub_off,
+                                sub_out: *sub_out,
+                                pair,
+                            });
                         }
                     }
                     sub_off += *sub_out;
@@ -487,30 +551,16 @@ impl AdapterHookRuntime {
             }
             max_rank_sum = max_rank_sum.max(rank_sum);
 
-            // Stack `A_cat` `[rank_sum, in_f]` row-wise, `B_cat` `[total_out, rank_sum]` block-diagonally,
-            // and `adapter_ids` `[rank_sum]`.
-            let mut a_cat = Vec::with_capacity(rank_sum * in_f);
-            let mut b_cat = vec![bf16::ZERO; total_out * rank_sum];
-            let mut adapter_ids = Vec::with_capacity(rank_sum);
-
-            let mut cur_r = 0usize;
-            for (k, sub_off, sub_out, r_p, a_p, b_p) in pieces {
-                a_cat.extend_from_slice(&a_p);
-                for _ in 0..r_p {
-                    adapter_ids.push(k as i32);
-                }
-                for out_row in 0..sub_out {
-                    let dst_row = &mut b_cat[(sub_off + out_row) * rank_sum..][cur_r..cur_r + r_p];
-                    let src_row = &b_p[out_row * r_p..(out_row + 1) * r_p];
-                    dst_row.copy_from_slice(src_row);
-                }
-                cur_r += r_p;
-            }
-
-            let a_cat_off = builder.push_pod(&a_cat);
-            let b_cat_off = builder.push_pod(&b_cat);
-            let adapter_ids_off = builder.push_pod(&adapter_ids);
-            site_spans.push((a_cat_off, adapter_ids_off + adapter_ids.len() * 4));
+            let slice_start = cursor;
+            let a_cat_off = slice_start;
+            let a_bytes = rank_sum * in_f * 2;
+            let b_cat_off = (a_cat_off + a_bytes).next_multiple_of(256);
+            let b_bytes = total_out * rank_sum * 2;
+            let adapter_ids_off = (b_cat_off + b_bytes).next_multiple_of(256);
+            let ids_bytes = rank_sum * 4;
+            let op_end = adapter_ids_off + ids_bytes;
+            let slice_end = op_end.next_multiple_of(256);
+            cursor = slice_end;
 
             let compiled = CompiledBypassSite {
                 in_features: in_f,
@@ -523,22 +573,112 @@ impl AdapterHookRuntime {
             };
             indexed_sites.push(Some(compiled.clone()));
             sites.insert(tgt.site_id.clone(), compiled);
+            plans.push(SitePackPlan {
+                in_f,
+                total_out,
+                rank_sum,
+                is_nhwc_spatial_conv: tgt.is_nhwc_spatial_conv,
+                slice_start,
+                slice_end,
+                a_rel_off: a_cat_off - slice_start,
+                b_rel_off: b_cat_off - slice_start,
+                ids_rel_off: adapter_ids_off - slice_start,
+                op_start: a_cat_off,
+                op_end,
+                pieces,
+            });
         }
 
         if sites.is_empty() {
+            for h in &mut hooks {
+                h.in_memory = None;
+            }
             return Ok(None);
         }
 
-        let blob_vec = builder.finish_vec();
+        let total_blob_bytes = cursor;
+        let pack_into_slice = |dst_blob: &mut [u8]| -> Result<()> {
+            let mut site_chunks: Vec<(&SitePackPlan<'_>, &mut [u8])> =
+                Vec::with_capacity(plans.len());
+            let mut rest = dst_blob;
+            for plan in &plans {
+                let len = plan.slice_end - plan.slice_start;
+                let (mine, tail) = rest.split_at_mut(len);
+                site_chunks.push((plan, mine));
+                rest = tail;
+            }
+            site_chunks
+                .into_par_iter()
+                .try_for_each(|(plan, chunk)| -> Result<()> {
+                    let a_bytes = plan.rank_sum * plan.in_f * 2;
+                    let b_bytes = plan.total_out * plan.rank_sum * 2;
+                    let ids_bytes = plan.rank_sum * 4;
+
+                    // Zero 256-byte alignment gaps cleanly.
+                    if plan.a_rel_off + a_bytes < plan.b_rel_off {
+                        chunk[plan.a_rel_off + a_bytes..plan.b_rel_off].fill(0);
+                    }
+                    if plan.b_rel_off + b_bytes < plan.ids_rel_off {
+                        chunk[plan.b_rel_off + b_bytes..plan.ids_rel_off].fill(0);
+                    }
+                    if plan.ids_rel_off + ids_bytes < chunk.len() {
+                        chunk[plan.ids_rel_off + ids_bytes..].fill(0);
+                    }
+
+                    // Only zero `B_cat` when it is block-diagonal across multiple sub-modules or adapters.
+                    let full_b_overwrite =
+                        plan.pieces.len() == 1 && plan.pieces[0].sub_out == plan.total_out;
+                    if !full_b_overwrite {
+                        chunk[plan.b_rel_off..plan.b_rel_off + b_bytes].fill(0);
+                    }
+
+                    let mut cur_r = 0usize;
+                    for piece in &plan.pieces {
+                        let r_p = piece.pair.rank;
+                        {
+                            let a_slice: &mut [bf16] = bytemuck::cast_slice_mut(
+                                &mut chunk[plan.a_rel_off + cur_r * plan.in_f * 2
+                                    ..plan.a_rel_off + (cur_r + r_p) * plan.in_f * 2],
+                            );
+                            piece.pair.write_bf16_a_alpha_folded_into(
+                                plan.is_nhwc_spatial_conv,
+                                a_slice,
+                            )?;
+                        }
+                        {
+                            let b_sub_start =
+                                plan.b_rel_off + piece.sub_off * plan.rank_sum * 2;
+                            let b_sub_end = b_sub_start + piece.sub_out * plan.rank_sum * 2;
+                            let b_slice: &mut [bf16] =
+                                bytemuck::cast_slice_mut(&mut chunk[b_sub_start..b_sub_end]);
+                            piece
+                                .pair
+                                .write_bf16_b_strided_into(b_slice, plan.rank_sum, cur_r)?;
+                        }
+                        {
+                            let ids_slice: &mut [i32] = bytemuck::cast_slice_mut(
+                                &mut chunk
+                                    [plan.ids_rel_off + cur_r * 4..plan.ids_rel_off + (cur_r + r_p) * 4],
+                            );
+                            ids_slice.fill(piece.adapter_k as i32);
+                        }
+                        cur_r += r_p;
+                    }
+                    Ok(())
+                })
+        };
+
         let pack = |_: usize, sw: &mut crate::SliceBlobWriter<'_>| -> Result<()> {
-            let at = sw.push_aligned(&blob_vec);
-            for &(start, end) in &site_spans {
-                sw.note_op(at + start, at + end);
+            use crate::BlobSink;
+            let (at, dst_blob) = sw.alloc_aligned_slice(total_blob_bytes);
+            pack_into_slice(dst_blob)?;
+            for plan in &plans {
+                sw.note_op(at + plan.op_start, at + plan.op_end);
             }
             Ok(())
         };
         let parked = if paged {
-            BlockStreamer::build_parked_with_caps(backend, &[blob_vec.len() + 4096], &pack)
+            BlockStreamer::build_parked_with_caps(backend, &[total_blob_bytes + 4096], &pack)
                 .context("Failed to load the adapter hook weights")?
         } else {
             None
@@ -549,16 +689,34 @@ impl AdapterHookRuntime {
             None => {
                 let (_, weights) = BlockStreamer::build_streaming_with_caps(
                     backend,
-                    &[blob_vec.len() + 4096],
+                    &[total_blob_bytes + 4096],
                     0,
                     &pack,
-                    |_| Ok(((), blob_vec.clone())),
+                    |_| {
+                        let mut fallback_vec = vec![0u8; total_blob_bytes];
+                        pack_into_slice(&mut fallback_vec)?;
+                        Ok(((), fallback_vec))
+                    },
                 )
                 .context("Failed to load the adapter hook weights")?;
                 let held = Self::hold(&weights)?;
                 (weights, Some(held))
             }
         };
+
+        // Drop `sources` before advising OS file mappings, and never retain raw host pointers
+        // past `compile_as`.
+        drop(plans);
+        drop(sources);
+        for h in &mut hooks {
+            h.in_memory = None;
+        }
+        if opened_files {
+            release_open_file_pages();
+        }
+        if !in_mem_ranges.is_empty() {
+            release_file_backed_ranges(&in_mem_ranges);
+        }
 
         let scale_elems = MAX_HOOK_LANES * hooks.len();
         let scale_bytes = (scale_elems * std::mem::size_of::<f32>()).max(256);

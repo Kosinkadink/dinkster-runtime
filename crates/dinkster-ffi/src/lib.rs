@@ -13,8 +13,8 @@ use dinkster_models::{
     llm::{LlmLoadOptions, LlmParallelMode, LlmSamplingParams, Qwen3LlmModel, Qwen3MultiGpuEngine},
     ltx2::{preprocess_ltx2_text_embeds, Ltx2AvModel},
     minimax_h3::{
-        refine_minimax_h3_text_embeds, H3Conditioning, H3Keyframe, H3RefBlock, H3RefKind,
-        MiniMaxH3Model,
+        refine_minimax_h3_text_embeds, refine_minimax_h3_text_embeds_with_hooks, H3Conditioning,
+        H3Keyframe, H3RefBlock, H3RefKind, MiniMaxH3Model,
     },
     minimax_video_vae::decode_minimax_image_vae,
     nextdit::NextDiTEngine,
@@ -29,7 +29,10 @@ use dinkster_models::{
     wan_vae::WanVaeEngine,
 };
 use dinkster_nn::{
-    adapter_hooks::{AdapterHookSpec, ConditioningScope, HookKeyframe, HookKeyframeGroup},
+    adapter_hooks::{
+        AdapterHookSpec, ConditioningScope, HookKeyframe, HookKeyframeGroup, InMemoryLoraArchive,
+        InMemoryLoraPairEntry,
+    },
     orchestrator::ParkableStage,
     runtime_ext::{
         AttentionConfig, ContextFuseKind, ContextScheduleKind, ContextWindowConfig,
@@ -333,9 +336,36 @@ struct FfiHookKeyframeDesc {
     guarantee_steps: usize,
 }
 
+fn parse_lora_dtype_name(s: &str) -> Result<DType> {
+    match s {
+        "BF16" | "bfloat16" => Ok(DType::BF16),
+        "F16" | "float16" => Ok(DType::F16),
+        "F32" | "float32" => Ok(DType::F32),
+        other => bail!("Unsupported in-memory LoRA dtype '{other}'"),
+    }
+}
+
+#[derive(Deserialize)]
+struct FfiInMemoryLoraPairDesc {
+    module: String,
+    a_ptr: usize,
+    a_len: usize,
+    a_dtype: String,
+    a_shape: Vec<usize>,
+    b_ptr: usize,
+    b_len: usize,
+    b_dtype: String,
+    b_shape: Vec<usize>,
+    #[serde(default)]
+    alpha: Option<f32>,
+}
+
 #[derive(Deserialize)]
 struct FfiAdapterHookDesc {
+    #[serde(default)]
     path: String,
+    #[serde(default)]
+    pairs: Vec<FfiInMemoryLoraPairDesc>,
     #[serde(default = "default_one_f32")]
     strength_model: f32,
     #[serde(default)]
@@ -365,11 +395,30 @@ fn parse_ffi_adapter_hooks(json_cstr: *const c_char) -> Result<Vec<AdapterHookSp
             None => ConditioningScope::AllConditioning,
             Some(mask) => ConditioningScope::LaneBitmask(mask),
         };
-        out.push(
+        let base_spec = if !d.pairs.is_empty() {
+            let mut entries = Vec::with_capacity(d.pairs.len());
+            for p in d.pairs {
+                entries.push((
+                    p.module,
+                    InMemoryLoraPairEntry {
+                        lora_a_ptr: p.a_ptr,
+                        lora_a_len: p.a_len,
+                        lora_a_dtype: parse_lora_dtype_name(&p.a_dtype)?,
+                        lora_a_shape: p.a_shape,
+                        lora_b_ptr: p.b_ptr,
+                        lora_b_len: p.b_len,
+                        lora_b_dtype: parse_lora_dtype_name(&p.b_dtype)?,
+                        lora_b_shape: p.b_shape,
+                        alpha: p.alpha,
+                    },
+                ));
+            }
+            let arch = std::sync::Arc::new(InMemoryLoraArchive::new(entries, 1.0));
+            AdapterHookSpec::new_in_memory(arch, d.strength_model)
+        } else {
             AdapterHookSpec::new_bypass(PathBuf::from(d.path), d.strength_model)
-                .with_keyframes(kfg)
-                .with_scope(scope),
-        );
+        };
+        out.push(base_spec.with_keyframes(kfg).with_scope(scope));
     }
     Ok(out)
 }
@@ -751,6 +800,45 @@ pub unsafe extern "C" fn dk_h3_refine_text_standalone(
             ckpt,
             lora_opt,
             lora_strength,
+            qwen,
+            text_len,
+        )?;
+        std::ptr::copy_nonoverlapping(refined.as_ptr(), out_bf16_u8_ptr, refined.len());
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_refine_text_with_hooks(
+    backend_h: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+    hooks_json_or_null: *const c_char,
+    qwen_f32_ptr: *const f32,
+    text_len: usize,
+    out_bf16_u8_ptr: *mut u8,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if backend_h.is_null() || qwen_f32_ptr.is_null() || out_bf16_u8_ptr.is_null() {
+            bail!("Null pointer passed to dk_h3_refine_text_with_hooks");
+        }
+        let ckpt = Path::new(cstr_to_str(ckpt_path)?);
+        let hooks = if hooks_json_or_null.is_null() {
+            Vec::new()
+        } else {
+            parse_ffi_adapter_hooks(hooks_json_or_null)?
+        };
+        let qwen = std::slice::from_raw_parts(qwen_f32_ptr, text_len * 5120);
+        let refined = refine_minimax_h3_text_embeds_with_hooks(
+            &(*backend_h).backend,
+            ckpt,
+            hooks,
             qwen,
             text_len,
         )?;

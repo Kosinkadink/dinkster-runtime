@@ -363,13 +363,32 @@ impl PhysicalVmmPool {
     /// does not raise its budget, and the holders of other models would lose weights for
     /// nothing.
     pub(crate) fn request<'a>(&'a self, be: &'a CudaBackend, bytes: usize) -> PoolRequest<'a> {
+        let page = self.page_bytes(be);
+        self.request_with_page(be, bytes, page)
+    }
+
+    /// Starts a request by `be` for `bytes` made of spans of `span_bytes`. Spans unmapped
+    /// while making room are kept as spares only as far as `span_bytes` equals the pool's page
+    /// size, so smaller-granularity requests release freed pages directly to the driver.
+    pub(crate) fn request_with_page<'a>(
+        &'a self,
+        be: &'a CudaBackend,
+        bytes: usize,
+        span_bytes: usize,
+    ) -> PoolRequest<'a> {
         let free = self.free_bytes(be);
         if bytes > free {
             let budget_left = be
                 .vram_budget_bytes()
                 .saturating_sub(be.allocated_vram_bytes());
             let only_ctx = (budget_left < be.free_hardware_vram_bytes()).then(|| ctx_key(be));
-            self.make_room(be, bytes - free, bytes, only_ctx);
+            let page = self.page_bytes(be);
+            let keep = if span_bytes == page {
+                (bytes / page) * page
+            } else {
+                0
+            };
+            self.make_room(be, bytes - free, keep, only_ctx);
         }
         PoolRequest { pool: self, be }
     }
@@ -398,6 +417,23 @@ impl PhysicalVmmPool {
             .iter()
             .position(|s| s.ctx == ctx && s.bytes == bytes)?;
         Some(st.spare.swap_remove(at).handle)
+    }
+
+    fn release_one_other_spare(&self, be: &CudaBackend, wanted_bytes: usize) -> bool {
+        let other = {
+            let mut st = self.state.lock().unwrap();
+            let ctx = ctx_key(be);
+            st.spare
+                .iter()
+                .position(|s| s.ctx == ctx && s.bytes != wanted_bytes)
+                .map(|at| st.spare.swap_remove(at))
+        };
+        if let Some(s) = other {
+            self.release_handle(be, s.bytes, s.handle);
+            true
+        } else {
+            false
+        }
     }
 
     fn release_handle(&self, be: &CudaBackend, bytes: usize, handle: u64) {
@@ -493,10 +529,17 @@ impl PhysicalVmmPool {
                 return Ok(handle);
             }
             self.count_calls(1);
+            // If this request holds a spare of another size (such as a 32 MiB page while
+            // mapping a short first span), return it to the driver before asking holders again.
+            if self.release_one_other_spare(be, bytes) {
+                continue;
+            }
             // A budget refusal is answered only by this backend's own holders.
             let only_ctx = (rc == -100).then(|| ctx_key(be));
+            let page = self.page_bytes(be);
+            let keep = if bytes == page { bytes } else { 0 };
             let freed = if *asked < 4 {
-                self.make_room(be, bytes + 2 * be.vmm_granularity(), bytes, only_ctx)
+                self.make_room(be, bytes + 2 * be.vmm_granularity(), keep, only_ctx)
             } else {
                 0
             };

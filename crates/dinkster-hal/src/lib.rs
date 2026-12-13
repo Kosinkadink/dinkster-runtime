@@ -1621,7 +1621,7 @@ impl VmmRing {
         let pages = bytes.div_ceil(page_bytes).max(1);
         let len = pages * page_bytes;
         let pool = Arc::clone(&backend.pool);
-        let _request = pool.request(backend, len);
+        let _request = pool.request_with_page(backend, len, page_bytes);
         let base = pool.reserve_range(backend, 2 * len)?;
         let mut ring = Self {
             backend: Arc::clone(backend),
@@ -2688,8 +2688,8 @@ fn _check_pod() {
 /// Held by a test that uses the device. A device has one pool for the whole process, so
 /// tests running beside each other would see each other's memory in its totals and be asked
 /// to give it up.
-#[cfg(test)]
-pub(crate) fn device_test_guard() -> std::sync::MutexGuard<'static, ()> {
+#[doc(hidden)]
+pub fn device_test_guard() -> std::sync::MutexGuard<'static, ()> {
     static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     DEVICE.lock().unwrap_or_else(|e| e.into_inner())
 }

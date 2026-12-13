@@ -1147,15 +1147,10 @@ impl BlockStreamer {
             let want = want.min(a.total_bytes());
             self.backend.sync_all()?;
             if a.is_parked() {
-                let mut unused = self.backend.free_device_bytes();
-                if unused < want {
-                    // The lock is held, so this arena is not among the holders asked. What
-                    // they free is this process's to map again even while the device is
-                    // below the driver's reserve, where it does not show as free.
-                    let freed = self.backend.reclaim_vram_to_run(want - unused);
-                    unused = self.backend.free_device_bytes().max(unused + freed);
-                }
-                a.resume(want.min(unused))?;
+                // `want` is fixed by the ring size; `VmmRing::alloc` and `VmmSpanRange::map`
+                // ask the pool's other holders once for only what is short, while `a`'s lock
+                // keeps this arena out of the holders asked.
+                a.resume(want)?;
             } else if a.held_bytes() > want {
                 let over = a.held_bytes() - want;
                 a.shrink(over)?;
@@ -2594,6 +2589,7 @@ mod tests {
     /// resumed into some; it never holds more than the budget, and a park returns everything.
     #[test]
     fn blocks_read_back_as_packed_however_much_of_the_model_is_on_the_device() {
+        let _device = dinkster_hal::device_test_guard();
         if CudaBackend::device_count() == 0 {
             return;
         }
@@ -2714,6 +2710,7 @@ mod tests {
     /// frees up whole blocks are read again.
     #[test]
     fn a_block_larger_than_the_memory_left_is_read_one_operation_at_a_time() {
+        let _device = dinkster_hal::device_test_guard();
         if CudaBackend::device_count() == 0 {
             return;
         }
@@ -2882,6 +2879,7 @@ mod tests {
     fn a_matrix_larger_than_the_memory_left_is_multiplied_in_row_tiles() {
         use crate::{exec_linear, EpilogueMode, InputAct, LinearEncoding, LinearScratch, LinearSpec};
         use half::bf16;
+        let _device = dinkster_hal::device_test_guard();
         if CudaBackend::device_count() == 0 {
             return;
         }
