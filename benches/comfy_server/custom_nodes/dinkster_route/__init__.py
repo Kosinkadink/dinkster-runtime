@@ -73,20 +73,21 @@ class DinksterRuntimeRouteTextEncoder:
         return (routed,)
 
 
-class DinksterRuntimeRouteAudioVae:
+class DinksterRuntimeRouteVae:
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"vae": ("VAE",), "vae_name": ("STRING", {"default": ""})}}
+        return {"required": {"vae": ("VAE",), "vae_name": ("STRING", {"default": ""}), "kind": (["video", "audio"],)}}
 
     RETURN_TYPES = ("VAE",)
     FUNCTION = "route"
     CATEGORY = "benchmark"
 
-    def route(self, vae, vae_name):
+    def route(self, vae, vae_name, kind):
         _runtime()
-        from dinkster_runtime.minimax_h3_comfy import route_minimax_h3_audio_vae
+        from dinkster_runtime import minimax_h3_comfy
 
-        routed = route_minimax_h3_audio_vae(vae, folder_paths.get_full_path_or_raise("vae", vae_name))
+        route = {"video": minimax_h3_comfy.route_minimax_h3_video_vae, "audio": minimax_h3_comfy.route_minimax_h3_audio_vae}[kind]
+        routed = route(vae, folder_paths.get_full_path_or_raise("vae", vae_name))
         _BACKENDS.append(routed._dinkster_runtime_engine.backend)
         return (routed,)
 
@@ -143,12 +144,12 @@ def _runtime():
 NODE_CLASS_MAPPINGS = {
     "DinksterRuntimeRoute": DinksterRuntimeRoute,
     "DinksterRuntimeRouteTextEncoder": DinksterRuntimeRouteTextEncoder,
-    "DinksterRuntimeRouteAudioVae": DinksterRuntimeRouteAudioVae,
+    "DinksterRuntimeRouteVae": DinksterRuntimeRouteVae,
     "DinksterSaveLatentTensors": DinksterSaveLatentTensors,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "DinksterRuntimeRoute": "Route Model Through dinkster-runtime",
     "DinksterRuntimeRouteTextEncoder": "Route Text Encoder Through dinkster-runtime",
-    "DinksterRuntimeRouteAudioVae": "Route Audio VAE Through dinkster-runtime",
+    "DinksterRuntimeRouteVae": "Route VAE Decode Through dinkster-runtime",
     "DinksterSaveLatentTensors": "Save Latent Tensors For Fidelity",
 }

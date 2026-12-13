@@ -1,5 +1,5 @@
-"""MiniMax-H3's text encoder and audio VAE in ComfyUI, run by dinkster-runtime in place of
-ComfyUI's own.
+"""MiniMax-H3's text encoder and VAE decoders in ComfyUI, run by dinkster-runtime in place
+of ComfyUI's own.
 
 `route_minimax_h3_text_encoder` returns an object ComfyUI's nodes use as a `comfy.sd.CLIP`.
 ComfyUI's tokenizer is kept: it is host code and holds no device memory. The encoder's
@@ -9,8 +9,9 @@ ComfyUI's list of loaded models so that ComfyUI can ask it to give memory back.
 A prompt with pictures or video needs the encoder's vision tower, which the runtime does not
 have yet. Such a prompt is encoded by ComfyUI's own encoder, and that is logged each time.
 
-`route_minimax_h3_audio_vae` returns an object ComfyUI's nodes use as a `comfy.sd.VAE` whose
-`decode` is the runtime's. Encoding audio and tiled decoding stay ComfyUI's.
+`route_minimax_h3_audio_vae` and `route_minimax_h3_video_vae` return objects ComfyUI's nodes
+use as a `comfy.sd.VAE` whose `decode` is the runtime's. Encoding and tiled decoding stay
+ComfyUI's.
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ from typing import Any
 from .patcher import (
     DinksterBackend,
     DinksterMiniMaxAudioVaeDecoder,
+    DinksterMiniMaxVideoVaeDecoder,
     DinksterQwen3VlEncoder,
     _comfy_engine_residency,
     _host_model_reclaimer,
@@ -149,6 +151,25 @@ def _device_backend(mm: Any, device: Any) -> DinksterBackend:
     return backend
 
 
+def _route_vae_decode(mm: Any, vae: Any, decoder: Any) -> Any:
+    """A `comfy.sd.VAE` like `vae` whose `decode` runs `decoder`, one latent of the batch at a
+    time, and returns what ComfyUI's own decode returns."""
+    import copy
+
+    import torch
+
+    def decode(samples_in: Any, vae_options: dict[str, Any] = {}) -> Any:
+        # The decoder maps what it needs when it runs; ComfyUI only has to know it is there.
+        _comfy_engine_residency(mm, decoder, vae.device, vae.patcher.offload_device)
+        outs = [decoder.decode(samples_in[i:i + 1]) for i in range(samples_in.shape[0])]
+        return torch.cat(outs, dim=0).to(device=vae.output_device, dtype=vae.vae_output_dtype())
+
+    routed = copy.copy(vae)
+    routed.decode = decode
+    routed._dinkster_runtime_engine = decoder
+    return routed
+
+
 def route_minimax_h3_audio_vae(
     vae: Any,
     checkpoint_path: str | Path,
@@ -156,23 +177,27 @@ def route_minimax_h3_audio_vae(
     backend: DinksterBackend | None = None,
 ) -> Any:
     """Returns a `comfy.sd.VAE` like `vae`, ComfyUI's own MiniMax-H3 audio VAE for
-    `checkpoint_path`, whose `decode` is run by dinkster-runtime."""
-    import copy
-
+    `checkpoint_path`, whose `decode` is run by dinkster-runtime: `[B, 32, 2, T]` to
+    `[B, 800 * T, 2]`."""
     import comfy.model_management as mm
-    import torch
 
     if backend is None:
         backend = _device_backend(mm, vae.device)
-    decoder = DinksterMiniMaxAudioVaeDecoder(backend, checkpoint_path)
+    return _route_vae_decode(mm, vae, DinksterMiniMaxAudioVaeDecoder(backend, checkpoint_path))
 
-    def decode(samples_in: Any, vae_options: dict[str, Any] = {}) -> Any:
-        # [B, 32, 2, T] -> [B, 800 * T, 2], as ComfyUI's decode returns it.
-        _comfy_engine_residency(mm, decoder, vae.device, vae.patcher.offload_device)
-        waves = [decoder.decode(samples_in[i:i + 1]) for i in range(samples_in.shape[0])]
-        return torch.cat(waves, dim=0).to(device=vae.output_device, dtype=vae.vae_output_dtype())
 
-    routed = copy.copy(vae)
-    routed.decode = decode
-    routed._dinkster_runtime_engine = decoder
-    return routed
+def route_minimax_h3_video_vae(
+    vae: Any,
+    checkpoint_path: str | Path,
+    *,
+    backend: DinksterBackend | None = None,
+) -> Any:
+    """Returns a `comfy.sd.VAE` like `vae`, ComfyUI's own MiniMax-H3 video VAE for
+    `checkpoint_path`, whose `decode` is run by dinkster-runtime: `[B, 24, T, H, W]` to
+    `[B, frames, 16 * H, 16 * W, 3]`. Encoding keyframes stays ComfyUI's."""
+    import comfy.model_management as mm
+
+    read_file_ahead(checkpoint_path)
+    if backend is None:
+        backend = _device_backend(mm, vae.device)
+    return _route_vae_decode(mm, vae, DinksterMiniMaxVideoVaeDecoder(backend, checkpoint_path))

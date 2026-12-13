@@ -13,7 +13,7 @@
 //! - Zero-GPU-canvas overlap blending directly into host memory.
 
 use anyhow::{bail, Context, Result};
-use dinkster_hal::{ComputeBackend, CudaBackend, DType, PinnedHostBuffer, VmmAllocation};
+use dinkster_hal::{ComputeBackend, CudaBackend, DType, ManagedWorkspace, PinnedHostBuffer};
 use dinkster_kernels::{
     dk_layer_norm_f16, dk_qk_rms_rope_split_half_f16, flash_attn_f16_checked, EpilogueMode,
     InputAct,
@@ -567,6 +567,911 @@ pub fn decode_minimax_image_vae(
     decode_minimax_video_vae(backend, vae_ckpt, latent, 1, h_lat, w_lat)
 }
 
+/// Address of the first and last layers' weights while they are held on the device.
+struct HeadAddr(*const c_void);
+
+impl HeadAddr {
+    fn as_ptr(&self) -> *const c_void {
+        self.0
+    }
+}
+
+/// The decoder with its weights loaded. The transformer blocks and the first and last layers
+/// are in weight arenas, which give way to other users of the device between decodes, and
+/// the workspace is sized to the latent in hand.
+pub struct MiniMaxVideoVaeDecoder {
+    backend: Arc<CudaBackend>,
+    arch: VitVaeArch,
+    l_mean: Vec<f32>,
+    l_std: Vec<f32>,
+    pq_w: Vec<f32>,
+    pq_b: Vec<f32>,
+    head: BlockStreamer,
+    x_embed_spec: LinearSpec,
+    norm_out_w_off: usize,
+    norm_out_b_off: usize,
+    proj_out_spec: LinearSpec,
+    reg_tokens_f16: Vec<u8>,
+    needs_q_scratch: bool,
+    specs: Vec<VitBlockSpec>,
+    streamer: BlockStreamer,
+    ws: ManagedWorkspace,
+}
+
+impl MiniMaxVideoVaeDecoder {
+    pub fn load(backend: &Arc<CudaBackend>, vae_ckpt: impl AsRef<Path>) -> Result<Self> {
+        let st = SafetensorsFile::open(vae_ckpt.as_ref())?;
+        let arch = VitVaeArch::detect(&st)?;
+
+        // 1. Denormalize `z = z * latents_std + latents_mean` & apply `post_quant_conv` (`1x1` or `1x1x1` [24, 24]) on CPU in parallel!
+        const DEFAULT_H3_LATENTS_MEAN: [f32; 24] = [
+            0.85809034,
+            -0.96065915,
+            1.0661640,
+            -0.50903255,
+            -0.2727582,
+            -1.3675414,
+            -0.2553255,
+            -0.26907554,
+            -0.5376841,
+            -0.04640973,
+            0.66573703,
+            0.19690128,
+            -0.5460608,
+            -0.4035342,
+            -0.23683025,
+            0.25928453,
+            -0.30133945,
+            0.21134199,
+            -1.1206849,
+            0.35819334,
+            -0.042251438,
+            0.260483,
+            0.22864093,
+            0.7056032,
+        ];
+        const DEFAULT_H3_LATENTS_STD: [f32; 24] = [
+            1.2223774, 1.2767264, 1.6831775, 1.7549455, 1.5636216, 2.1941435, 0.9653138, 1.0569886,
+            0.8419489, 0.7729953, 1.8955938, 0.94684184, 0.79968095, 0.449889, 0.71973997, 0.6936293,
+            2.961095, 2.7694199, 3.0496185, 2.1088054, 3.2762263, 3.1627357, 2.2816813, 2.6127844,
+        ];
+        let l_mean = if st.contains("latents_mean") {
+            st.read_f32_vec("latents_mean")?
+        } else {
+            DEFAULT_H3_LATENTS_MEAN.to_vec()
+        };
+        let l_std = if st.contains("latents_std") {
+            st.read_f32_vec("latents_std")?
+        } else {
+            DEFAULT_H3_LATENTS_STD.to_vec()
+        };
+        let pq_w = st.read_f32_vec("post_quant_conv.weight")?;
+        let pq_b = st.read_f32_vec("post_quant_conv.bias")?;
+
+
+        // 2. Stem & head + workspace FIRST, then `BlockStreamer`.
+        let mut head_b = BlobBuilder::with_capacity(16 << 20);
+        let x_embed_spec = pack_linear(&st, "decoder.x_embedder", DType::F16, None, &mut head_b)?;
+        let norm_out_w_off = head_b.push_aligned(&st.read_f16_bytes("decoder.norm_out.weight")?);
+        let norm_out_b_off = head_b.push_aligned(&st.read_f16_bytes("decoder.norm_out.bias")?);
+        let proj_out_spec = pack_linear(&st, "decoder.proj_out", DType::F16, None, &mut head_b)?;
+        let head_vec = head_b.finish_vec();
+        let reg_tokens_f16 = st.read_f16_bytes("decoder.register_tokens")?;
+
+        let (_, head) = BlockStreamer::build_streaming_with_caps(
+            backend,
+            &[head_vec.len() + 4096],
+            0,
+            |_, sw| {
+                sw.push_aligned(&head_vec);
+                Ok(())
+            },
+            |_| Ok(((), head_vec.clone())),
+        )
+        .context("Failed to load the ViT VAE decoder's first and last layers")?;
+
+        let mut needs_q_scratch = false;
+        for i in 0..arch.num_layers {
+            let pfx = format!("decoder.transformer_blocks.{i}");
+            for sub in ["attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2"] {
+                match st.module_quant_spec(&format!("{pfx}.{sub}"))? {
+                    QuantSpec::Unquantized(dt) => {
+                        if dt == DType::F32 && st.has_mixed_non_f32_weights() {
+                            needs_q_scratch = true;
+                        }
+                    }
+                    _ => needs_q_scratch = true,
+                }
+            }
+        }
+
+        fn pack_vit_block(
+            st: &SafetensorsFile,
+            arch: &VitVaeArch,
+            i: usize,
+            b: &mut impl BlobSink,
+        ) -> Result<VitBlockSpec> {
+            let pfx = format!("decoder.transformer_blocks.{i}");
+            let norm1_off = b.push_aligned(&st.read_f16_bytes(&format!("{pfx}.norm1.weight"))?);
+            let norm2_off = b.push_aligned(&st.read_f16_bytes(&format!("{pfx}.norm2.weight"))?);
+            let scale1_f32_off = b.push_pod(&st.read_f32_vec(&format!("{pfx}.scale1"))?);
+            let scale2_f32_off = b.push_pod(&st.read_f32_vec(&format!("{pfx}.scale2"))?);
+
+            let to_qkv = pack_deinterleaved_qkv(st, arch, &format!("{pfx}.attn.to_qkv"), b)?;
+            let to_out = pack_linear(st, &format!("{pfx}.attn.to_out"), DType::F16, None, b)?;
+            let ff_w1 = pack_linear(st, &format!("{pfx}.ff.w1"), DType::F16, None, b)?;
+            let ff_w2 = pack_linear(st, &format!("{pfx}.ff.w2"), DType::F16, None, b)?;
+
+            Ok(VitBlockSpec {
+                norm1_off,
+                norm2_off,
+                scale1_f32_off,
+                scale2_f32_off,
+                to_qkv,
+                to_out,
+                ff_w1,
+                ff_w2,
+            })
+        }
+
+        let mut block_caps = Vec::with_capacity(arch.num_layers);
+        for i in 0..arch.num_layers {
+            let pfx = format!("decoder.transformer_blocks.{i}");
+            let lb = estimate_packed_linear_bytes(&st, &format!("{pfx}.attn.to_qkv"), DType::F16)?
+                + estimate_packed_linear_bytes(&st, &format!("{pfx}.attn.to_out"), DType::F16)?
+                + estimate_packed_linear_bytes(&st, &format!("{pfx}.ff.w1"), DType::F16)?
+                + estimate_packed_linear_bytes(&st, &format!("{pfx}.ff.w2"), DType::F16)?;
+            block_caps.push(lb + (2 << 20));
+        }
+
+        let (specs, mut streamer) = BlockStreamer::build_streaming_with_caps(
+            backend,
+            &block_caps,
+            0,
+            |i, sw| pack_vit_block(&st, &arch, i, sw),
+            |i| {
+                let mut b = BlobBuilder::with_capacity(block_caps[i]);
+                let sp = pack_vit_block(&st, &arch, i, &mut b)?;
+                Ok((sp, b.finish_vec()))
+            },
+        )
+        .context("Failed to stream-build ViT VAE decoder blocks")?;
+
+        Ok(Self {
+            backend: Arc::clone(backend),
+            arch,
+            l_mean,
+            l_std,
+            pq_w,
+            pq_b,
+            head,
+            x_embed_spec,
+            norm_out_w_off,
+            norm_out_b_off,
+            proj_out_spec,
+            reg_tokens_f16,
+            needs_q_scratch,
+            specs,
+            streamer,
+            ws: ManagedWorkspace::new(backend),
+        })
+    }
+
+    /// Shape of what `decode` returns for a latent `[1, 24, t_lat, h_lat, w_lat]`:
+    /// `[1, frames, height, width, 3]`.
+    pub fn output_shape(&self, t_lat: usize, h_lat: usize, w_lat: usize) -> [usize; 5] {
+        let frames = if self.arch.patch_size_t == 1 {
+            1
+        } else {
+            decode_output_frames(t_lat)
+        };
+        [1, frames, h_lat * VAE_RATIO, w_lat * VAE_RATIO, OUT_CHANNELS]
+    }
+
+    /// Device memory the decoder holds now.
+    pub fn mapped_vmm_bytes(&self) -> usize {
+        self.head.mapped_vmm_bytes() + self.streamer.mapped_vmm_bytes() + self.ws.mapped_bytes()
+    }
+
+    pub fn is_parked(&self) -> bool {
+        self.streamer.is_parked()
+    }
+
+    /// Takes the weights and the workspace off the device; returns the bytes freed. The
+    /// next decode puts back what it needs.
+    pub fn park_to_host(&mut self) -> Result<usize> {
+        Ok(self.ws.release()?
+            + self.head.park_to_pinned_host()?
+            + self.streamer.park_to_pinned_host()?)
+    }
+
+    /// Decodes a latent `[1, 24, t_lat, h_lat, w_lat]`.
+    pub fn decode(
+        &mut self,
+        latent: &[f32],
+        t_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+    ) -> Result<VideoVaeDecodeResult> {
+        if t_lat == 0 || h_lat == 0 || w_lat == 0 {
+            bail!("Invalid latent dimensions [{t_lat}, {h_lat}, {w_lat}]");
+        }
+        let expected_elems = Z_CHANNELS * t_lat * h_lat * w_lat;
+        if latent.len() < expected_elems {
+            bail!(
+                "Latent buffer len {} < expected {} for [1, 24, {t_lat}, {h_lat}, {w_lat}]",
+                latent.len(),
+                expected_elems
+            );
+        }
+
+
+        if self.head.is_parked() {
+            self.head.resume_from_pinned_host(0)?;
+        }
+        if self.streamer.is_parked() {
+            self.streamer.resume_from_pinned_host(0)?;
+        }
+        let backend = &self.backend;
+        let arch = &self.arch;
+        let (l_mean, l_std, pq_w, pq_b) = (&self.l_mean, &self.l_std, &self.pq_w, &self.pq_b);
+        let (x_embed_spec, proj_out_spec) = (&self.x_embed_spec, &self.proj_out_spec);
+        let (norm_out_w_off, norm_out_b_off) = (self.norm_out_w_off, self.norm_out_b_off);
+        let reg_tokens_f16 = &self.reg_tokens_f16;
+        let needs_q_scratch = self.needs_q_scratch;
+        let specs = &self.specs;
+        let streamer = &mut self.streamer;
+        let is_image_vae = arch.patch_size_t == 1;
+        if is_image_vae && t_lat != 1 {
+            bail!(
+                "MiniMax Image VAE ({:?}) decodes single-frame latents (t_lat=1), got t_lat={t_lat}",
+                arch.kind
+            );
+        }
+
+
+        let tokens_chunk_size = (CLIP_LENGTH + VIDEO_VAE_RATIO_T - 1) / VIDEO_VAE_RATIO_T; // 5
+        let token_overlap = (tokens_chunk_size - (TOKEN_DROP % tokens_chunk_size)) % tokens_chunk_size; // 2
+        let frame_pre_padding =
+            (VIDEO_VAE_RATIO_T - (CLIP_LENGTH % VIDEO_VAE_RATIO_T)) % VIDEO_VAE_RATIO_T; // 3
+        let frame_overlap = (token_overlap * VIDEO_VAE_RATIO_T).saturating_sub(frame_pre_padding); // 5
+        let chunk_dec = tokens_chunk_size * VIDEO_VAE_RATIO_T; // 20
+        let split_count = usize::from(TOKEN_DROP > 0) + 1; // 2
+
+        let (z_t_padded, num_chunks, video_still_mode) = if is_image_vae {
+            (1usize, 1usize, false)
+        } else if t_lat == 1 {
+            // `vae.py:1006-1007`: 3D Video VAE decodes a still as 5 repeated frames and keeps `frame_pre_padding` (frame 3)
+            (tokens_chunk_size, 1usize, true)
+        } else {
+            let (pad_t, nc) = decode_temporal_chunks(t_lat);
+            (t_lat + pad_t, nc, false)
+        };
+        let hw = h_lat * w_lat;
+
+        let mut z_pq = vec![0.0f32; Z_CHANNELS * z_t_padded * hw];
+        for ti in 0..z_t_padded {
+            let src_t = ti.min(t_lat - 1);
+            z_pq[0..Z_CHANNELS * z_t_padded * hw]
+                .chunks_mut(z_t_padded * hw)
+                .for_each(|_| {});
+            let z_slice: Vec<[f32; Z_CHANNELS]> = (0..hw)
+                .into_par_iter()
+                .map(|p| {
+                    let mut z_in = [0.0f32; Z_CHANNELS];
+                    for ci in 0..Z_CHANNELS {
+                        let raw = f16::from_f32(latent[(ci * t_lat + src_t) * hw + p]).to_f32();
+                        let m = f16::from_f32(l_mean[ci]).to_f32();
+                        let s = f16::from_f32(l_std[ci]).to_f32();
+                        z_in[ci] = f16::from_f32(raw * s + m).to_f32();
+                    }
+                    let mut z_out = [0.0f32; Z_CHANNELS];
+                    for co in 0..Z_CHANNELS {
+                        let mut acc = pq_b[co];
+                        for ci in 0..Z_CHANNELS {
+                            acc += z_in[ci] * pq_w[co * Z_CHANNELS + ci];
+                        }
+                        z_out[co] = f16::from_f32(acc).to_f32();
+                    }
+                    z_out
+                })
+                .collect();
+            for (p, z_out) in z_slice.iter().enumerate() {
+                for co in 0..Z_CHANNELS {
+                    z_pq[(co * z_t_padded + ti) * hw + p] = z_out[co];
+                }
+            }
+        }
+
+
+        let out_h = h_lat * VAE_RATIO;
+        let out_w = w_lat * VAE_RATIO;
+        let out_frames = if is_image_vae {
+            1
+        } else {
+            decode_output_frames(t_lat)
+        };
+
+        let (y_idx, y_len, y_overlap) = split_tiles(out_h);
+        let (x_idx, x_len, x_overlap) = split_tiles(out_w);
+        let total_tiles = y_idx.len() * x_idx.len();
+
+
+        let max_clip_t = if is_image_vae {
+            1
+        } else if video_still_mode {
+            tokens_chunk_size
+        } else {
+            tokens_chunk_size + token_overlap
+        };
+        let tile_h_lat = TILE_SIZE.min(out_h) / VAE_RATIO;
+        let tile_w_lat = TILE_SIZE.min(out_w) / VAE_RATIO;
+        let max_patches = max_clip_t * tile_h_lat * tile_w_lat;
+        let max_s_tok = max_patches + NUM_SUFFIX_TOKENS;
+
+
+        let align = |x: usize| (x + 255) & !255;
+
+        // The workspace for `batch` tiles at once: its offsets, then its size.
+        let layout = |batch: usize| {
+            let max_m = batch * max_s_tok;
+            let qkv_or_w1 = arch.ffn_w1_out.max(arch.qkv_dim);
+            let attn_or_proj = arch.proj_out_dim.max(arch.dim);
+            let off_in_f16 = 0usize;
+            let off_h = align(off_in_f16 + max_m * Z_CHANNELS * 2);
+            let off_qkv = align(off_h + max_m * arch.dim * 2);
+            let off_attn = align(off_qkv + max_m * qkv_or_w1 * 2);
+            let off_cos = align(off_attn + max_m * attn_or_proj * 2);
+            let off_sin = align(off_cos + max_m * arch.rot_pairs * 4);
+            let off_act = align(off_sin + max_m * arch.rot_pairs * 4);
+            let off_qi8 = align(off_act + max_m * (3 * arch.ffn_inner + qkv_or_w1) * 2 + 4096);
+            let off_rsc = align(
+                off_qi8
+                    + if needs_q_scratch {
+                        max_m * arch.ffn_inner + 4096
+                    } else {
+                        256
+                    },
+            );
+            let off_ci32 = align(
+                off_rsc
+                    + if needs_q_scratch {
+                        max_m * 4 + 4096
+                    } else {
+                        256
+                    },
+            );
+            let total_ws = align(
+                off_ci32
+                    + if needs_q_scratch {
+                        (max_m * qkv_or_w1 * 4).max(48 << 20)
+                    } else {
+                        256
+                    },
+            );
+
+            (
+                max_m, off_in_f16, off_h, off_qkv, off_attn, off_cos, off_sin, off_act, off_qi8,
+                off_rsc, off_ci32, total_ws,
+            )
+        };
+        // All tiles at once while that workspace is a small share of the memory in reach;
+        // a row of tiles, or sixteen tiles of an image, otherwise.
+        let roomy_batch = if is_image_vae {
+            total_tiles.min(64).max(1)
+        } else {
+            total_tiles.max(1)
+        };
+        let tight_batch = if is_image_vae {
+            total_tiles.min(16).max(1)
+        } else {
+            x_idx.len().min(4).max(1)
+        };
+        let batches = [roomy_batch, tight_batch];
+        let max_tile_batch =
+            batches[ManagedWorkspace::pick(backend, &batches.map(|b| layout(b).11))];
+        let (
+            max_m, off_in_f16, off_h, off_qkv, off_attn, off_cos, off_sin, off_act, off_qi8,
+            off_rsc, off_ci32, total_ws,
+        ) = layout(max_tile_batch);
+
+        self.ws.fit(total_ws)?;
+        let ws = &self.ws;
+        let head_held = if self.head.in_weight_arena() {
+            self.head.hold_resident()?
+        } else {
+            self.head
+                .all_resident_ptrs()
+                .context("the ViT VAE decoder's first and last layers are not on the device")?
+        };
+        let head_gpu = HeadAddr(head_held[0]);
+        let mut pinned_proj_f16 = PinnedHostBuffer::alloc(max_m * arch.proj_out_dim * 2)?;
+
+
+        let num_resident_blocks = streamer.num_resident();
+
+        let scratch = LinearScratch {
+            q_act_i8: ws.ptr_offset(off_qi8) as *mut i8,
+            row_scales: ws.ptr_offset(off_rsc) as *mut f32,
+            c_i32: ws.ptr_offset(off_ci32) as *mut i32,
+            act_buf: ws.ptr_offset(off_act),
+        };
+
+        let mut final_video = vec![0.0f32; out_frames * out_h * out_w * OUT_CHANNELS];
+        let mut write_pos = 0usize;
+        let mut dec_overlap: Option<Tensor4D> = None;
+
+        for chunk_i in 0..num_chunks {
+            let (ts, te) = if is_image_vae {
+                (0usize, 1usize)
+            } else if video_still_mode {
+                (0usize, z_t_padded)
+            } else {
+                let s = chunk_i * tokens_chunk_size;
+                let e = (s + tokens_chunk_size + token_overlap).min(z_t_padded);
+                (s, e)
+            };
+            let clip_t = te - ts;
+            let patches_per_tile = clip_t * tile_h_lat * tile_w_lat;
+            let s_tok = patches_per_tile + NUM_SUFFIX_TOKENS;
+
+            let (base_cos, base_sin) = build_vit_rope(&arch, clip_t, tile_h_lat, tile_w_lat);
+
+            let mut tile_coords = Vec::with_capacity(total_tiles);
+            for (yi, (&yp, &yl)) in y_idx.iter().zip(y_len.iter()).enumerate() {
+                for (xi, (&xp, &xl)) in x_idx.iter().zip(x_len.iter()).enumerate() {
+                    tile_coords.push((
+                        yi,
+                        xi,
+                        yp / VAE_RATIO,
+                        yl / VAE_RATIO,
+                        xp / VAE_RATIO,
+                        xl / VAE_RATIO,
+                    ));
+                }
+            }
+
+            let mut decoded_tiles: Vec<Option<Tensor4D>> = vec![None; total_tiles];
+
+            for batch_start in (0..total_tiles).step_by(max_tile_batch) {
+                let batch_slice =
+                    &tile_coords[batch_start..(batch_start + max_tile_batch).min(total_tiles)];
+                let b_tiles = batch_slice.len();
+                let m_rows = b_tiles * s_tok;
+
+                prewarm_linear(backend, &x_embed_spec, b_tiles * patches_per_tile)?;
+                prewarm_linear(backend, &specs[0].to_qkv, m_rows)?;
+                prewarm_linear(backend, &specs[0].to_out, m_rows)?;
+                prewarm_linear(backend, &specs[0].ff_w1, m_rows)?;
+                prewarm_linear(backend, &specs[0].ff_w2, m_rows)?;
+                prewarm_linear(backend, &proj_out_spec, m_rows)?;
+
+                let mut rep_cos = Vec::with_capacity(m_rows * arch.rot_pairs);
+                let mut rep_sin = Vec::with_capacity(m_rows * arch.rot_pairs);
+                for _ in 0..b_tiles {
+                    rep_cos.extend_from_slice(&base_cos);
+                    rep_sin.extend_from_slice(&base_sin);
+                }
+
+                let mut in_f16 = Vec::with_capacity(b_tiles * patches_per_tile * Z_CHANNELS);
+                for &(_, _, zh0, zhl, zw0, zwl) in batch_slice {
+                    for ti in 0..clip_t {
+                        for hi in 0..zhl {
+                            for wi in 0..zwl {
+                                let p = (zh0 + hi) * w_lat + (zw0 + wi);
+                                for ci in 0..Z_CHANNELS {
+                                    in_f16.push(f16::from_f32(
+                                        z_pq[(ci * z_t_padded + (ts + ti)) * hw + p],
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let stream = backend.compute_stream();
+                ws.upload_slice(off_cos, &rep_cos, stream)?;
+                ws.upload_slice(off_sin, &rep_sin, stream)?;
+                ws.copy_from_host_async(off_in_f16, bytemuck::cast_slice(&in_f16), stream)?;
+
+                unsafe {
+                    exec_linear(
+                        backend,
+                        &x_embed_spec,
+                        head_gpu.as_ptr(),
+                        ws.ptr_offset(off_in_f16),
+                        b_tiles * patches_per_tile,
+                        DType::F16,
+                        InputAct::None,
+                        std::ptr::null(),
+                        0.0,
+                        EpilogueMode::None,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        ws.ptr_offset(off_qkv),
+                        &scratch,
+                    )?;
+
+                    for bt in 0..b_tiles {
+                        let src_p = ws.ptr_offset(off_qkv + bt * patches_per_tile * arch.dim * 2);
+                        let dst_p = ws.ptr_offset(off_h + bt * s_tok * arch.dim * 2);
+                        dinkster_hal::d2d_copy_async(
+                            dst_p,
+                            src_p,
+                            patches_per_tile * arch.dim * 2,
+                            stream,
+                        )?;
+                        let dst_reg_off = off_h + (bt * s_tok + patches_per_tile) * arch.dim * 2;
+                        ws.copy_from_host_async(dst_reg_off, &reg_tokens_f16, stream)?;
+                        let dst_zero = ws.ptr_offset(dst_reg_off + NUM_REGISTER_TOKENS * arch.dim * 2);
+                        dinkster_hal::memset_async(dst_zero, 0, arch.dim * 2, stream)?;
+                    }
+                }
+
+                let vit_dim = arch.dim;
+                let vit_qkv_dim = arch.qkv_dim;
+                let vit_heads = arch.heads;
+                let rot_dim = arch.rot_dim;
+
+                streamer.run_all(None, |bi, blob_ptr, be| unsafe {
+                    let sp = &specs[bi];
+                    let s_ptr = be.compute_stream();
+                    let base_u8 = blob_ptr as *const u8;
+                    let h_ptr = ws.ptr_offset(off_h);
+                    let qkv_ptr = ws.ptr_offset(off_qkv);
+                    let attn_ptr = ws.ptr_offset(off_attn);
+
+                    exec_linear(
+                        be,
+                        &sp.to_qkv,
+                        blob_ptr,
+                        h_ptr,
+                        m_rows,
+                        DType::F16,
+                        InputAct::RmsNorm,
+                        base_u8.add(sp.norm1_off) as *const c_void,
+                        EPS,
+                        EpilogueMode::None,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        qkv_ptr,
+                        &scratch,
+                    )?;
+
+                    let q_ptr = qkv_ptr;
+                    let k_ptr = (q_ptr as *mut u8).add(vit_dim * 2) as *mut c_void;
+                    let v_ptr = (q_ptr as *const u8).add(2 * vit_dim * 2) as *const c_void;
+
+                    dk_qk_rms_rope_split_half_f16(
+                        q_ptr,
+                        vit_qkv_dim as i64,
+                        k_ptr,
+                        vit_qkv_dim as i64,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        ws.ptr_offset(off_cos) as *const f32,
+                        ws.ptr_offset(off_sin) as *const f32,
+                        m_rows as i64,
+                        vit_heads as i32,
+                        vit_heads as i32,
+                        VIT_HEAD_DIM as i32,
+                        rot_dim as i32,
+                        EPS,
+                        0,
+                        s_ptr,
+                    );
+
+                    flash_attn_f16_checked(
+                        q_ptr,
+                        s_tok * vit_qkv_dim,
+                        vit_qkv_dim,
+                        k_ptr,
+                        s_tok * vit_qkv_dim,
+                        vit_qkv_dim,
+                        v_ptr,
+                        s_tok * vit_qkv_dim,
+                        vit_qkv_dim,
+                        attn_ptr,
+                        b_tiles,
+                        s_tok,
+                        s_tok,
+                        vit_heads,
+                        vit_heads,
+                        VIT_HEAD_DIM,
+                        false,
+                        s_ptr,
+                    )?;
+
+                    exec_linear(
+                        be,
+                        &sp.to_out,
+                        blob_ptr,
+                        attn_ptr,
+                        m_rows,
+                        DType::F16,
+                        InputAct::None,
+                        std::ptr::null(),
+                        0.0,
+                        EpilogueMode::ChannelScale,
+                        h_ptr,
+                        base_u8.add(sp.scale1_f32_off) as *const f32,
+                        std::ptr::null(),
+                        h_ptr,
+                        &scratch,
+                    )?;
+
+                    exec_linear(
+                        be,
+                        &sp.ff_w1,
+                        blob_ptr,
+                        h_ptr,
+                        m_rows,
+                        DType::F16,
+                        InputAct::RmsNorm,
+                        base_u8.add(sp.norm2_off) as *const c_void,
+                        EPS,
+                        EpilogueMode::None,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        qkv_ptr,
+                        &scratch,
+                    )?;
+
+                    exec_linear(
+                        be,
+                        &sp.ff_w2,
+                        blob_ptr,
+                        qkv_ptr,
+                        m_rows,
+                        DType::F16,
+                        InputAct::SwiGlu,
+                        std::ptr::null(),
+                        0.0,
+                        EpilogueMode::ChannelScale,
+                        h_ptr,
+                        base_u8.add(sp.scale2_f32_off) as *const f32,
+                        std::ptr::null(),
+                        h_ptr,
+                        &scratch,
+                    )?;
+
+                    Ok(())
+                })?;
+
+                let proj_f16_bytes = m_rows * arch.proj_out_dim * 2;
+                unsafe {
+                    let s_ptr = backend.compute_stream();
+                    let hb_u8 = head_gpu.as_ptr() as *const u8;
+                    dk_layer_norm_f16(
+                        ws.ptr_offset(off_h),
+                        hb_u8.add(norm_out_w_off) as *const c_void,
+                        hb_u8.add(norm_out_b_off) as *const c_void,
+                        ws.ptr_offset(off_qkv),
+                        m_rows as i64,
+                        arch.dim as i64,
+                        EPS,
+                        s_ptr,
+                    );
+                    exec_linear(
+                        backend,
+                        &proj_out_spec,
+                        head_gpu.as_ptr(),
+                        ws.ptr_offset(off_qkv),
+                        m_rows,
+                        DType::F16,
+                        InputAct::None,
+                        std::ptr::null(),
+                        0.0,
+                        EpilogueMode::None,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        ws.ptr_offset(off_attn),
+                        &scratch,
+                    )?;
+
+                    ws.copy_to_host_async(
+                        off_attn,
+                        &mut pinned_proj_f16.as_mut_slice()[..proj_f16_bytes],
+                        s_ptr,
+                    )?;
+                }
+                backend.sync_compute()?;
+                let raw_proj_f16: &[f16] =
+                    bytemuck::cast_slice(&pinned_proj_f16.as_slice()[..proj_f16_bytes]);
+
+                let pt_ratio = arch.patch_size_t;
+                let proj_out_d = arch.proj_out_dim;
+                let unpatched: Vec<(usize, Tensor4D)> = batch_slice
+                    .par_iter()
+                    .enumerate()
+                    .map(|(bt, &(yi, xi, _, zhl, _, zwl))| {
+                        let src_tile = &raw_proj_f16
+                            [bt * s_tok * proj_out_d..(bt * s_tok + patches_per_tile) * proj_out_d];
+                        let f_out = clip_t * pt_ratio;
+                        let h_out = zhl * VAE_RATIO;
+                        let w_out = zwl * VAE_RATIO;
+                        let mut t4 = Tensor4D::zeros(OUT_CHANNELS, f_out, h_out, w_out);
+                        for ti in 0..clip_t {
+                            for hi in 0..zhl {
+                                for wi in 0..zwl {
+                                    let p_idx = (ti * zhl + hi) * zwl + wi;
+                                    let p_src = &src_tile[p_idx * proj_out_d..(p_idx + 1) * proj_out_d];
+                                    for co in 0..OUT_CHANNELS {
+                                        for pt in 0..pt_ratio {
+                                            for ph in 0..VAE_RATIO {
+                                                let dst_row = t4.idx(
+                                                    co,
+                                                    ti * pt_ratio + pt,
+                                                    hi * VAE_RATIO + ph,
+                                                    wi * VAE_RATIO,
+                                                );
+                                                let src_row =
+                                                    ((co * pt_ratio + pt) * VAE_RATIO + ph) * VAE_RATIO;
+                                                for pw_i in 0..VAE_RATIO {
+                                                    t4.data[dst_row + pw_i] =
+                                                        p_src[src_row + pw_i].to_f32();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        (yi * x_idx.len() + xi, t4)
+                    })
+                    .collect();
+
+                for (flat_idx, t4) in unpatched {
+                    decoded_tiles[flat_idx] = Some(t4);
+                }
+            }
+
+            let clip_f = clip_t * arch.patch_size_t;
+            let mut canvas = Tensor4D::zeros(OUT_CHANNELS, clip_f, out_h, out_w);
+            let mut strip: Option<Tensor4D> = None;
+            let mut out_y = 0usize;
+
+            for i in 0..y_idx.len() {
+                let mut new_strip: Option<Tensor4D> = None;
+                let mut left_tail: Option<Tensor4D> = None;
+                let mut out_x = 0usize;
+                let mut tile_height = 0usize;
+
+                for j in 0..x_idx.len() {
+                    let mut tile = decoded_tiles[i * x_idx.len() + j].take().unwrap();
+                    if i > 0 {
+                        let st_ref = strip
+                            .as_ref()
+                            .unwrap()
+                            .slice_w(x_idx[j], x_idx[j] + x_len[j]);
+                        tile = blend_h(&st_ref, &tile, y_overlap[i - 1]);
+                    }
+                    if j > 0 {
+                        tile = blend_w(left_tail.as_ref().unwrap(), &tile, x_overlap[j - 1]);
+                    }
+                    let keep_w = if j < x_idx.len() - 1 {
+                        left_tail = Some(tile.slice_w(tile.w - x_overlap[j], tile.w));
+                        tile.w - x_overlap[j]
+                    } else {
+                        left_tail = None;
+                        tile.w
+                    };
+                    let keep_h = if i < y_idx.len() - 1 {
+                        let ov_h = y_overlap[i];
+                        let h0 = tile.h - ov_h;
+                        let ns = new_strip
+                            .get_or_insert_with(|| Tensor4D::zeros(OUT_CHANNELS, clip_f, ov_h, out_w));
+                        let ns_plane = ov_h * out_w;
+                        let tile_plane = tile.h * tile.w;
+                        ns.data
+                            .par_chunks_mut(ns_plane)
+                            .enumerate()
+                            .for_each(|(cf, dst_p)| {
+                                let sp_base = cf * tile_plane + h0 * tile.w;
+                                for hi in 0..ov_h {
+                                    let d = hi * out_w + out_x;
+                                    let s = sp_base + hi * tile.w;
+                                    dst_p[d..d + keep_w].copy_from_slice(&tile.data[s..s + keep_w]);
+                                }
+                            });
+                        h0
+                    } else {
+                        tile.h
+                    };
+
+                    let canvas_plane = out_h * out_w;
+                    let tile_plane = tile.h * tile.w;
+                    canvas
+                        .data
+                        .par_chunks_mut(canvas_plane)
+                        .enumerate()
+                        .for_each(|(cf, dst_p)| {
+                            let sp_base = cf * tile_plane;
+                            for hi in 0..keep_h {
+                                let d = (out_y + hi) * out_w + out_x;
+                                let s = sp_base + hi * tile.w;
+                                dst_p[d..d + keep_w].copy_from_slice(&tile.data[s..s + keep_w]);
+                            }
+                        });
+                    tile_height = keep_h;
+                    out_x += keep_w;
+                }
+                strip = new_strip;
+                out_y += tile_height;
+            }
+
+            let mut write_part = |part: &Tensor4D| {
+                let copy_f = part.f.min(out_frames.saturating_sub(write_pos));
+                if copy_f == 0 {
+                    return;
+                }
+                let frame_stride = out_h * out_w * OUT_CHANNELS;
+                final_video[write_pos * frame_stride..(write_pos + copy_f) * frame_stride]
+                    .par_chunks_mut(frame_stride)
+                    .enumerate()
+                    .for_each(|(fi, dst_frame)| {
+                        for hi in 0..out_h {
+                            for wi in 0..out_w {
+                                let pix_off = (hi * out_w + wi) * OUT_CHANNELS;
+                                for ci in 0..OUT_CHANNELS {
+                                    let v = part.data[part.idx(ci, fi, hi, wi)];
+                                    dst_frame[pix_off + ci] =
+                                        (v * IMAGENET_STD[ci] + IMAGENET_MEAN[ci]).clamp(0.0, 1.0);
+                                }
+                            }
+                        }
+                    });
+                write_pos += copy_f;
+            };
+
+            if is_image_vae {
+                write_part(&canvas);
+            } else if video_still_mode {
+                let sub = canvas.slice_f(frame_pre_padding, frame_pre_padding + 1);
+                write_part(&sub);
+            } else {
+                for j in 0..split_count {
+                    let fs = j * chunk_dec;
+                    let fe = (fs + chunk_dec).min(canvas.f);
+                    if fe <= fs + frame_pre_padding {
+                        continue;
+                    }
+                    let mut sub = canvas.slice_f(fs + frame_pre_padding, fe);
+                    if j == 0 {
+                        if let Some(prev_ov) = dec_overlap.take() {
+                            sub = blend_f(&prev_ov, &sub, frame_overlap);
+                        }
+                        write_part(&sub);
+                    } else {
+                        dec_overlap = Some(sub);
+                    }
+                }
+                if chunk_i == num_chunks - 1 {
+                    if let Some(rem_ov) = dec_overlap.take() {
+                        write_part(&rem_ov);
+                    }
+                }
+            }
+        }
+
+        drop(pinned_proj_f16);
+        // Queued work reads the weights until it has run.
+        backend.sync_all()?;
+        drop(head_held);
+
+        Ok(VideoVaeDecodeResult {
+            frames: final_video,
+            shape: [1, out_frames, out_h, out_w, OUT_CHANNELS],
+            num_resident_blocks,
+        })
+    }
+}
+
+/// Loads the decoder, decodes one latent, and gives all of its device memory back.
 pub fn decode_minimax_video_vae(
     backend: &Arc<CudaBackend>,
     vae_ckpt: impl AsRef<Path>,
@@ -575,758 +1480,5 @@ pub fn decode_minimax_video_vae(
     h_lat: usize,
     w_lat: usize,
 ) -> Result<VideoVaeDecodeResult> {
-    if t_lat == 0 || h_lat == 0 || w_lat == 0 {
-        bail!("Invalid latent dimensions [{t_lat}, {h_lat}, {w_lat}]");
-    }
-    let expected_elems = Z_CHANNELS * t_lat * h_lat * w_lat;
-    if latent.len() < expected_elems {
-        bail!(
-            "Latent buffer len {} < expected {} for [1, 24, {t_lat}, {h_lat}, {w_lat}]",
-            latent.len(),
-            expected_elems
-        );
-    }
-
-    let st = SafetensorsFile::open(vae_ckpt.as_ref())?;
-    let arch = VitVaeArch::detect(&st)?;
-    let is_image_vae = arch.patch_size_t == 1;
-    if is_image_vae && t_lat != 1 {
-        bail!(
-            "MiniMax Image VAE ({:?}) decodes single-frame latents (t_lat=1), got t_lat={t_lat}",
-            arch.kind
-        );
-    }
-
-    // 1. Denormalize `z = z * latents_std + latents_mean` & apply `post_quant_conv` (`1x1` or `1x1x1` [24, 24]) on CPU in parallel!
-    const DEFAULT_H3_LATENTS_MEAN: [f32; 24] = [
-        0.85809034,
-        -0.96065915,
-        1.0661640,
-        -0.50903255,
-        -0.2727582,
-        -1.3675414,
-        -0.2553255,
-        -0.26907554,
-        -0.5376841,
-        -0.04640973,
-        0.66573703,
-        0.19690128,
-        -0.5460608,
-        -0.4035342,
-        -0.23683025,
-        0.25928453,
-        -0.30133945,
-        0.21134199,
-        -1.1206849,
-        0.35819334,
-        -0.042251438,
-        0.260483,
-        0.22864093,
-        0.7056032,
-    ];
-    const DEFAULT_H3_LATENTS_STD: [f32; 24] = [
-        1.2223774, 1.2767264, 1.6831775, 1.7549455, 1.5636216, 2.1941435, 0.9653138, 1.0569886,
-        0.8419489, 0.7729953, 1.8955938, 0.94684184, 0.79968095, 0.449889, 0.71973997, 0.6936293,
-        2.961095, 2.7694199, 3.0496185, 2.1088054, 3.2762263, 3.1627357, 2.2816813, 2.6127844,
-    ];
-    let l_mean = if st.contains("latents_mean") {
-        st.read_f32_vec("latents_mean")?
-    } else {
-        DEFAULT_H3_LATENTS_MEAN.to_vec()
-    };
-    let l_std = if st.contains("latents_std") {
-        st.read_f32_vec("latents_std")?
-    } else {
-        DEFAULT_H3_LATENTS_STD.to_vec()
-    };
-    let pq_w = st.read_f32_vec("post_quant_conv.weight")?;
-    let pq_b = st.read_f32_vec("post_quant_conv.bias")?;
-
-    let tokens_chunk_size = (CLIP_LENGTH + VIDEO_VAE_RATIO_T - 1) / VIDEO_VAE_RATIO_T; // 5
-    let token_overlap = (tokens_chunk_size - (TOKEN_DROP % tokens_chunk_size)) % tokens_chunk_size; // 2
-    let frame_pre_padding =
-        (VIDEO_VAE_RATIO_T - (CLIP_LENGTH % VIDEO_VAE_RATIO_T)) % VIDEO_VAE_RATIO_T; // 3
-    let frame_overlap = (token_overlap * VIDEO_VAE_RATIO_T).saturating_sub(frame_pre_padding); // 5
-    let chunk_dec = tokens_chunk_size * VIDEO_VAE_RATIO_T; // 20
-    let split_count = usize::from(TOKEN_DROP > 0) + 1; // 2
-
-    let (z_t_padded, num_chunks, video_still_mode) = if is_image_vae {
-        (1usize, 1usize, false)
-    } else if t_lat == 1 {
-        // `vae.py:1006-1007`: 3D Video VAE decodes a still as 5 repeated frames and keeps `frame_pre_padding` (frame 3)
-        (tokens_chunk_size, 1usize, true)
-    } else {
-        let (pad_t, nc) = decode_temporal_chunks(t_lat);
-        (t_lat + pad_t, nc, false)
-    };
-    let hw = h_lat * w_lat;
-
-    let mut z_pq = vec![0.0f32; Z_CHANNELS * z_t_padded * hw];
-    for ti in 0..z_t_padded {
-        let src_t = ti.min(t_lat - 1);
-        z_pq[0..Z_CHANNELS * z_t_padded * hw]
-            .chunks_mut(z_t_padded * hw)
-            .for_each(|_| {});
-        let z_slice: Vec<[f32; Z_CHANNELS]> = (0..hw)
-            .into_par_iter()
-            .map(|p| {
-                let mut z_in = [0.0f32; Z_CHANNELS];
-                for ci in 0..Z_CHANNELS {
-                    let raw = f16::from_f32(latent[(ci * t_lat + src_t) * hw + p]).to_f32();
-                    let m = f16::from_f32(l_mean[ci]).to_f32();
-                    let s = f16::from_f32(l_std[ci]).to_f32();
-                    z_in[ci] = f16::from_f32(raw * s + m).to_f32();
-                }
-                let mut z_out = [0.0f32; Z_CHANNELS];
-                for co in 0..Z_CHANNELS {
-                    let mut acc = pq_b[co];
-                    for ci in 0..Z_CHANNELS {
-                        acc += z_in[ci] * pq_w[co * Z_CHANNELS + ci];
-                    }
-                    z_out[co] = f16::from_f32(acc).to_f32();
-                }
-                z_out
-            })
-            .collect();
-        for (p, z_out) in z_slice.iter().enumerate() {
-            for co in 0..Z_CHANNELS {
-                z_pq[(co * z_t_padded + ti) * hw + p] = z_out[co];
-            }
-        }
-    }
-
-    // 2. Stem & head + workspace FIRST, then `BlockStreamer`.
-    let mut head_b = BlobBuilder::with_capacity(16 << 20);
-    let x_embed_spec = pack_linear(&st, "decoder.x_embedder", DType::F16, None, &mut head_b)?;
-    let norm_out_w_off = head_b.push_aligned(&st.read_f16_bytes("decoder.norm_out.weight")?);
-    let norm_out_b_off = head_b.push_aligned(&st.read_f16_bytes("decoder.norm_out.bias")?);
-    let proj_out_spec = pack_linear(&st, "decoder.proj_out", DType::F16, None, &mut head_b)?;
-    let head_vec = head_b.finish_vec();
-    let head_gpu = VmmAllocation::alloc(backend, head_vec.len())?;
-    head_gpu.copy_from_host_async(0, &head_vec, backend.compute_stream())?;
-    let reg_tokens_f16 = st.read_f16_bytes("decoder.register_tokens")?;
-
-    let out_h = h_lat * VAE_RATIO;
-    let out_w = w_lat * VAE_RATIO;
-    let out_frames = if is_image_vae {
-        1
-    } else {
-        decode_output_frames(t_lat)
-    };
-
-    let (y_idx, y_len, y_overlap) = split_tiles(out_h);
-    let (x_idx, x_len, x_overlap) = split_tiles(out_w);
-    let total_tiles = y_idx.len() * x_idx.len();
-
-    let budget_gib = backend.vram_budget_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
-    let max_tile_batch = if is_image_vae {
-        if budget_gib >= 11.0 {
-            total_tiles.min(64).max(1)
-        } else {
-            total_tiles.min(16).max(1)
-        }
-    } else if budget_gib >= 11.0 {
-        total_tiles.max(1)
-    } else {
-        x_idx.len().min(4).max(1)
-    };
-
-    let max_clip_t = if is_image_vae {
-        1
-    } else if video_still_mode {
-        tokens_chunk_size
-    } else {
-        tokens_chunk_size + token_overlap
-    };
-    let tile_h_lat = TILE_SIZE.min(out_h) / VAE_RATIO;
-    let tile_w_lat = TILE_SIZE.min(out_w) / VAE_RATIO;
-    let max_patches = max_clip_t * tile_h_lat * tile_w_lat;
-    let max_s_tok = max_patches + NUM_SUFFIX_TOKENS;
-    let max_m = max_tile_batch * max_s_tok;
-
-    let align = |x: usize| (x + 255) & !255;
-    let mut needs_q_scratch = false;
-    for i in 0..arch.num_layers {
-        let pfx = format!("decoder.transformer_blocks.{i}");
-        for sub in ["attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2"] {
-            match st.module_quant_spec(&format!("{pfx}.{sub}"))? {
-                QuantSpec::Unquantized(dt) => {
-                    if dt == DType::F32 && st.has_mixed_non_f32_weights() {
-                        needs_q_scratch = true;
-                    }
-                }
-                _ => needs_q_scratch = true,
-            }
-        }
-    }
-    let qkv_or_w1 = arch.ffn_w1_out.max(arch.qkv_dim);
-    let attn_or_proj = arch.proj_out_dim.max(arch.dim);
-    let off_in_f16 = 0usize;
-    let off_h = align(off_in_f16 + max_m * Z_CHANNELS * 2);
-    let off_qkv = align(off_h + max_m * arch.dim * 2);
-    let off_attn = align(off_qkv + max_m * qkv_or_w1 * 2);
-    let off_cos = align(off_attn + max_m * attn_or_proj * 2);
-    let off_sin = align(off_cos + max_m * arch.rot_pairs * 4);
-    let off_act = align(off_sin + max_m * arch.rot_pairs * 4);
-    let off_qi8 = align(off_act + max_m * (3 * arch.ffn_inner + qkv_or_w1) * 2 + 4096);
-    let off_rsc = align(
-        off_qi8
-            + if needs_q_scratch {
-                max_m * arch.ffn_inner + 4096
-            } else {
-                256
-            },
-    );
-    let off_ci32 = align(
-        off_rsc
-            + if needs_q_scratch {
-                max_m * 4 + 4096
-            } else {
-                256
-            },
-    );
-    let total_ws = align(
-        off_ci32
-            + if needs_q_scratch {
-                (max_m * qkv_or_w1 * 4).max(48 << 20)
-            } else {
-                256
-            },
-    );
-
-    let ws = VmmAllocation::alloc(backend, total_ws)?;
-    let mut pinned_proj_f16 = PinnedHostBuffer::alloc(max_m * arch.proj_out_dim * 2)?;
-
-    fn pack_vit_block(
-        st: &SafetensorsFile,
-        arch: &VitVaeArch,
-        i: usize,
-        b: &mut impl BlobSink,
-    ) -> Result<VitBlockSpec> {
-        let pfx = format!("decoder.transformer_blocks.{i}");
-        let norm1_off = b.push_aligned(&st.read_f16_bytes(&format!("{pfx}.norm1.weight"))?);
-        let norm2_off = b.push_aligned(&st.read_f16_bytes(&format!("{pfx}.norm2.weight"))?);
-        let scale1_f32_off = b.push_pod(&st.read_f32_vec(&format!("{pfx}.scale1"))?);
-        let scale2_f32_off = b.push_pod(&st.read_f32_vec(&format!("{pfx}.scale2"))?);
-
-        let to_qkv = pack_deinterleaved_qkv(st, arch, &format!("{pfx}.attn.to_qkv"), b)?;
-        let to_out = pack_linear(st, &format!("{pfx}.attn.to_out"), DType::F16, None, b)?;
-        let ff_w1 = pack_linear(st, &format!("{pfx}.ff.w1"), DType::F16, None, b)?;
-        let ff_w2 = pack_linear(st, &format!("{pfx}.ff.w2"), DType::F16, None, b)?;
-
-        Ok(VitBlockSpec {
-            norm1_off,
-            norm2_off,
-            scale1_f32_off,
-            scale2_f32_off,
-            to_qkv,
-            to_out,
-            ff_w1,
-            ff_w2,
-        })
-    }
-
-    let mut block_caps = Vec::with_capacity(arch.num_layers);
-    for i in 0..arch.num_layers {
-        let pfx = format!("decoder.transformer_blocks.{i}");
-        let lb = estimate_packed_linear_bytes(&st, &format!("{pfx}.attn.to_qkv"), DType::F16)?
-            + estimate_packed_linear_bytes(&st, &format!("{pfx}.attn.to_out"), DType::F16)?
-            + estimate_packed_linear_bytes(&st, &format!("{pfx}.ff.w1"), DType::F16)?
-            + estimate_packed_linear_bytes(&st, &format!("{pfx}.ff.w2"), DType::F16)?;
-        block_caps.push(lb + (2 << 20));
-    }
-
-    let (specs, mut streamer) = BlockStreamer::build_streaming_with_caps(
-        backend,
-        &block_caps,
-        24 << 20,
-        |i, sw| pack_vit_block(&st, &arch, i, sw),
-        |i| {
-            let mut b = BlobBuilder::with_capacity(block_caps[i]);
-            let sp = pack_vit_block(&st, &arch, i, &mut b)?;
-            Ok((sp, b.finish_vec()))
-        },
-    )
-    .context("Failed to stream-build ViT VAE decoder blocks")?;
-    let num_resident_blocks = streamer.num_resident();
-
-    let scratch = LinearScratch {
-        q_act_i8: ws.ptr_offset(off_qi8) as *mut i8,
-        row_scales: ws.ptr_offset(off_rsc) as *mut f32,
-        c_i32: ws.ptr_offset(off_ci32) as *mut i32,
-        act_buf: ws.ptr_offset(off_act),
-    };
-
-    let mut final_video = vec![0.0f32; out_frames * out_h * out_w * OUT_CHANNELS];
-    let mut write_pos = 0usize;
-    let mut dec_overlap: Option<Tensor4D> = None;
-
-    for chunk_i in 0..num_chunks {
-        let (ts, te) = if is_image_vae {
-            (0usize, 1usize)
-        } else if video_still_mode {
-            (0usize, z_t_padded)
-        } else {
-            let s = chunk_i * tokens_chunk_size;
-            let e = (s + tokens_chunk_size + token_overlap).min(z_t_padded);
-            (s, e)
-        };
-        let clip_t = te - ts;
-        let patches_per_tile = clip_t * tile_h_lat * tile_w_lat;
-        let s_tok = patches_per_tile + NUM_SUFFIX_TOKENS;
-
-        let (base_cos, base_sin) = build_vit_rope(&arch, clip_t, tile_h_lat, tile_w_lat);
-
-        let mut tile_coords = Vec::with_capacity(total_tiles);
-        for (yi, (&yp, &yl)) in y_idx.iter().zip(y_len.iter()).enumerate() {
-            for (xi, (&xp, &xl)) in x_idx.iter().zip(x_len.iter()).enumerate() {
-                tile_coords.push((
-                    yi,
-                    xi,
-                    yp / VAE_RATIO,
-                    yl / VAE_RATIO,
-                    xp / VAE_RATIO,
-                    xl / VAE_RATIO,
-                ));
-            }
-        }
-
-        let mut decoded_tiles: Vec<Option<Tensor4D>> = vec![None; total_tiles];
-
-        for batch_start in (0..total_tiles).step_by(max_tile_batch) {
-            let batch_slice =
-                &tile_coords[batch_start..(batch_start + max_tile_batch).min(total_tiles)];
-            let b_tiles = batch_slice.len();
-            let m_rows = b_tiles * s_tok;
-
-            prewarm_linear(backend, &x_embed_spec, b_tiles * patches_per_tile)?;
-            prewarm_linear(backend, &specs[0].to_qkv, m_rows)?;
-            prewarm_linear(backend, &specs[0].to_out, m_rows)?;
-            prewarm_linear(backend, &specs[0].ff_w1, m_rows)?;
-            prewarm_linear(backend, &specs[0].ff_w2, m_rows)?;
-            prewarm_linear(backend, &proj_out_spec, m_rows)?;
-
-            let mut rep_cos = Vec::with_capacity(m_rows * arch.rot_pairs);
-            let mut rep_sin = Vec::with_capacity(m_rows * arch.rot_pairs);
-            for _ in 0..b_tiles {
-                rep_cos.extend_from_slice(&base_cos);
-                rep_sin.extend_from_slice(&base_sin);
-            }
-
-            let mut in_f16 = Vec::with_capacity(b_tiles * patches_per_tile * Z_CHANNELS);
-            for &(_, _, zh0, zhl, zw0, zwl) in batch_slice {
-                for ti in 0..clip_t {
-                    for hi in 0..zhl {
-                        for wi in 0..zwl {
-                            let p = (zh0 + hi) * w_lat + (zw0 + wi);
-                            for ci in 0..Z_CHANNELS {
-                                in_f16.push(f16::from_f32(
-                                    z_pq[(ci * z_t_padded + (ts + ti)) * hw + p],
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-
-            let stream = backend.compute_stream();
-            ws.upload_slice(off_cos, &rep_cos, stream)?;
-            ws.upload_slice(off_sin, &rep_sin, stream)?;
-            ws.copy_from_host_async(off_in_f16, bytemuck::cast_slice(&in_f16), stream)?;
-
-            unsafe {
-                exec_linear(
-                    backend,
-                    &x_embed_spec,
-                    head_gpu.as_ptr(),
-                    ws.ptr_offset(off_in_f16),
-                    b_tiles * patches_per_tile,
-                    DType::F16,
-                    InputAct::None,
-                    std::ptr::null(),
-                    0.0,
-                    EpilogueMode::None,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    ws.ptr_offset(off_qkv),
-                    &scratch,
-                )?;
-
-                for bt in 0..b_tiles {
-                    let src_p = ws.ptr_offset(off_qkv + bt * patches_per_tile * arch.dim * 2);
-                    let dst_p = ws.ptr_offset(off_h + bt * s_tok * arch.dim * 2);
-                    dinkster_hal::d2d_copy_async(
-                        dst_p,
-                        src_p,
-                        patches_per_tile * arch.dim * 2,
-                        stream,
-                    )?;
-                    let dst_reg_off = off_h + (bt * s_tok + patches_per_tile) * arch.dim * 2;
-                    ws.copy_from_host_async(dst_reg_off, &reg_tokens_f16, stream)?;
-                    let dst_zero = ws.ptr_offset(dst_reg_off + NUM_REGISTER_TOKENS * arch.dim * 2);
-                    dinkster_hal::memset_async(dst_zero, 0, arch.dim * 2, stream)?;
-                }
-            }
-
-            let vit_dim = arch.dim;
-            let vit_qkv_dim = arch.qkv_dim;
-            let vit_heads = arch.heads;
-            let rot_dim = arch.rot_dim;
-
-            streamer.run_all(None, |bi, blob_ptr, be| unsafe {
-                let sp = &specs[bi];
-                let s_ptr = be.compute_stream();
-                let base_u8 = blob_ptr as *const u8;
-                let h_ptr = ws.ptr_offset(off_h);
-                let qkv_ptr = ws.ptr_offset(off_qkv);
-                let attn_ptr = ws.ptr_offset(off_attn);
-
-                exec_linear(
-                    be,
-                    &sp.to_qkv,
-                    blob_ptr,
-                    h_ptr,
-                    m_rows,
-                    DType::F16,
-                    InputAct::RmsNorm,
-                    base_u8.add(sp.norm1_off) as *const c_void,
-                    EPS,
-                    EpilogueMode::None,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    qkv_ptr,
-                    &scratch,
-                )?;
-
-                let q_ptr = qkv_ptr;
-                let k_ptr = (q_ptr as *mut u8).add(vit_dim * 2) as *mut c_void;
-                let v_ptr = (q_ptr as *const u8).add(2 * vit_dim * 2) as *const c_void;
-
-                dk_qk_rms_rope_split_half_f16(
-                    q_ptr,
-                    vit_qkv_dim as i64,
-                    k_ptr,
-                    vit_qkv_dim as i64,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    ws.ptr_offset(off_cos) as *const f32,
-                    ws.ptr_offset(off_sin) as *const f32,
-                    m_rows as i64,
-                    vit_heads as i32,
-                    vit_heads as i32,
-                    VIT_HEAD_DIM as i32,
-                    rot_dim as i32,
-                    EPS,
-                    0,
-                    s_ptr,
-                );
-
-                flash_attn_f16_checked(
-                    q_ptr,
-                    s_tok * vit_qkv_dim,
-                    vit_qkv_dim,
-                    k_ptr,
-                    s_tok * vit_qkv_dim,
-                    vit_qkv_dim,
-                    v_ptr,
-                    s_tok * vit_qkv_dim,
-                    vit_qkv_dim,
-                    attn_ptr,
-                    b_tiles,
-                    s_tok,
-                    s_tok,
-                    vit_heads,
-                    vit_heads,
-                    VIT_HEAD_DIM,
-                    false,
-                    s_ptr,
-                )?;
-
-                exec_linear(
-                    be,
-                    &sp.to_out,
-                    blob_ptr,
-                    attn_ptr,
-                    m_rows,
-                    DType::F16,
-                    InputAct::None,
-                    std::ptr::null(),
-                    0.0,
-                    EpilogueMode::ChannelScale,
-                    h_ptr,
-                    base_u8.add(sp.scale1_f32_off) as *const f32,
-                    std::ptr::null(),
-                    h_ptr,
-                    &scratch,
-                )?;
-
-                exec_linear(
-                    be,
-                    &sp.ff_w1,
-                    blob_ptr,
-                    h_ptr,
-                    m_rows,
-                    DType::F16,
-                    InputAct::RmsNorm,
-                    base_u8.add(sp.norm2_off) as *const c_void,
-                    EPS,
-                    EpilogueMode::None,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    qkv_ptr,
-                    &scratch,
-                )?;
-
-                exec_linear(
-                    be,
-                    &sp.ff_w2,
-                    blob_ptr,
-                    qkv_ptr,
-                    m_rows,
-                    DType::F16,
-                    InputAct::SwiGlu,
-                    std::ptr::null(),
-                    0.0,
-                    EpilogueMode::ChannelScale,
-                    h_ptr,
-                    base_u8.add(sp.scale2_f32_off) as *const f32,
-                    std::ptr::null(),
-                    h_ptr,
-                    &scratch,
-                )?;
-
-                Ok(())
-            })?;
-
-            let proj_f16_bytes = m_rows * arch.proj_out_dim * 2;
-            unsafe {
-                let s_ptr = backend.compute_stream();
-                let hb_u8 = head_gpu.as_ptr() as *const u8;
-                dk_layer_norm_f16(
-                    ws.ptr_offset(off_h),
-                    hb_u8.add(norm_out_w_off) as *const c_void,
-                    hb_u8.add(norm_out_b_off) as *const c_void,
-                    ws.ptr_offset(off_qkv),
-                    m_rows as i64,
-                    arch.dim as i64,
-                    EPS,
-                    s_ptr,
-                );
-                exec_linear(
-                    backend,
-                    &proj_out_spec,
-                    head_gpu.as_ptr(),
-                    ws.ptr_offset(off_qkv),
-                    m_rows,
-                    DType::F16,
-                    InputAct::None,
-                    std::ptr::null(),
-                    0.0,
-                    EpilogueMode::None,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    ws.ptr_offset(off_attn),
-                    &scratch,
-                )?;
-
-                ws.copy_to_host_async(
-                    off_attn,
-                    &mut pinned_proj_f16.as_mut_slice()[..proj_f16_bytes],
-                    s_ptr,
-                )?;
-            }
-            backend.sync_compute()?;
-            let raw_proj_f16: &[f16] =
-                bytemuck::cast_slice(&pinned_proj_f16.as_slice()[..proj_f16_bytes]);
-
-            let pt_ratio = arch.patch_size_t;
-            let proj_out_d = arch.proj_out_dim;
-            let unpatched: Vec<(usize, Tensor4D)> = batch_slice
-                .par_iter()
-                .enumerate()
-                .map(|(bt, &(yi, xi, _, zhl, _, zwl))| {
-                    let src_tile = &raw_proj_f16
-                        [bt * s_tok * proj_out_d..(bt * s_tok + patches_per_tile) * proj_out_d];
-                    let f_out = clip_t * pt_ratio;
-                    let h_out = zhl * VAE_RATIO;
-                    let w_out = zwl * VAE_RATIO;
-                    let mut t4 = Tensor4D::zeros(OUT_CHANNELS, f_out, h_out, w_out);
-                    for ti in 0..clip_t {
-                        for hi in 0..zhl {
-                            for wi in 0..zwl {
-                                let p_idx = (ti * zhl + hi) * zwl + wi;
-                                let p_src = &src_tile[p_idx * proj_out_d..(p_idx + 1) * proj_out_d];
-                                for co in 0..OUT_CHANNELS {
-                                    for pt in 0..pt_ratio {
-                                        for ph in 0..VAE_RATIO {
-                                            let dst_row = t4.idx(
-                                                co,
-                                                ti * pt_ratio + pt,
-                                                hi * VAE_RATIO + ph,
-                                                wi * VAE_RATIO,
-                                            );
-                                            let src_row =
-                                                ((co * pt_ratio + pt) * VAE_RATIO + ph) * VAE_RATIO;
-                                            for pw_i in 0..VAE_RATIO {
-                                                t4.data[dst_row + pw_i] =
-                                                    p_src[src_row + pw_i].to_f32();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    (yi * x_idx.len() + xi, t4)
-                })
-                .collect();
-
-            for (flat_idx, t4) in unpatched {
-                decoded_tiles[flat_idx] = Some(t4);
-            }
-        }
-
-        let clip_f = clip_t * arch.patch_size_t;
-        let mut canvas = Tensor4D::zeros(OUT_CHANNELS, clip_f, out_h, out_w);
-        let mut strip: Option<Tensor4D> = None;
-        let mut out_y = 0usize;
-
-        for i in 0..y_idx.len() {
-            let mut new_strip: Option<Tensor4D> = None;
-            let mut left_tail: Option<Tensor4D> = None;
-            let mut out_x = 0usize;
-            let mut tile_height = 0usize;
-
-            for j in 0..x_idx.len() {
-                let mut tile = decoded_tiles[i * x_idx.len() + j].take().unwrap();
-                if i > 0 {
-                    let st_ref = strip
-                        .as_ref()
-                        .unwrap()
-                        .slice_w(x_idx[j], x_idx[j] + x_len[j]);
-                    tile = blend_h(&st_ref, &tile, y_overlap[i - 1]);
-                }
-                if j > 0 {
-                    tile = blend_w(left_tail.as_ref().unwrap(), &tile, x_overlap[j - 1]);
-                }
-                let keep_w = if j < x_idx.len() - 1 {
-                    left_tail = Some(tile.slice_w(tile.w - x_overlap[j], tile.w));
-                    tile.w - x_overlap[j]
-                } else {
-                    left_tail = None;
-                    tile.w
-                };
-                let keep_h = if i < y_idx.len() - 1 {
-                    let ov_h = y_overlap[i];
-                    let h0 = tile.h - ov_h;
-                    let ns = new_strip
-                        .get_or_insert_with(|| Tensor4D::zeros(OUT_CHANNELS, clip_f, ov_h, out_w));
-                    let ns_plane = ov_h * out_w;
-                    let tile_plane = tile.h * tile.w;
-                    ns.data
-                        .par_chunks_mut(ns_plane)
-                        .enumerate()
-                        .for_each(|(cf, dst_p)| {
-                            let sp_base = cf * tile_plane + h0 * tile.w;
-                            for hi in 0..ov_h {
-                                let d = hi * out_w + out_x;
-                                let s = sp_base + hi * tile.w;
-                                dst_p[d..d + keep_w].copy_from_slice(&tile.data[s..s + keep_w]);
-                            }
-                        });
-                    h0
-                } else {
-                    tile.h
-                };
-
-                let canvas_plane = out_h * out_w;
-                let tile_plane = tile.h * tile.w;
-                canvas
-                    .data
-                    .par_chunks_mut(canvas_plane)
-                    .enumerate()
-                    .for_each(|(cf, dst_p)| {
-                        let sp_base = cf * tile_plane;
-                        for hi in 0..keep_h {
-                            let d = (out_y + hi) * out_w + out_x;
-                            let s = sp_base + hi * tile.w;
-                            dst_p[d..d + keep_w].copy_from_slice(&tile.data[s..s + keep_w]);
-                        }
-                    });
-                tile_height = keep_h;
-                out_x += keep_w;
-            }
-            strip = new_strip;
-            out_y += tile_height;
-        }
-
-        let mut write_part = |part: &Tensor4D| {
-            let copy_f = part.f.min(out_frames.saturating_sub(write_pos));
-            if copy_f == 0 {
-                return;
-            }
-            let frame_stride = out_h * out_w * OUT_CHANNELS;
-            final_video[write_pos * frame_stride..(write_pos + copy_f) * frame_stride]
-                .par_chunks_mut(frame_stride)
-                .enumerate()
-                .for_each(|(fi, dst_frame)| {
-                    for hi in 0..out_h {
-                        for wi in 0..out_w {
-                            let pix_off = (hi * out_w + wi) * OUT_CHANNELS;
-                            for ci in 0..OUT_CHANNELS {
-                                let v = part.data[part.idx(ci, fi, hi, wi)];
-                                dst_frame[pix_off + ci] =
-                                    (v * IMAGENET_STD[ci] + IMAGENET_MEAN[ci]).clamp(0.0, 1.0);
-                            }
-                        }
-                    }
-                });
-            write_pos += copy_f;
-        };
-
-        if is_image_vae {
-            write_part(&canvas);
-        } else if video_still_mode {
-            let sub = canvas.slice_f(frame_pre_padding, frame_pre_padding + 1);
-            write_part(&sub);
-        } else {
-            for j in 0..split_count {
-                let fs = j * chunk_dec;
-                let fe = (fs + chunk_dec).min(canvas.f);
-                if fe <= fs + frame_pre_padding {
-                    continue;
-                }
-                let mut sub = canvas.slice_f(fs + frame_pre_padding, fe);
-                if j == 0 {
-                    if let Some(prev_ov) = dec_overlap.take() {
-                        sub = blend_f(&prev_ov, &sub, frame_overlap);
-                    }
-                    write_part(&sub);
-                } else {
-                    dec_overlap = Some(sub);
-                }
-            }
-            if chunk_i == num_chunks - 1 {
-                if let Some(rem_ov) = dec_overlap.take() {
-                    write_part(&rem_ov);
-                }
-            }
-        }
-    }
-
-    drop(pinned_proj_f16);
-    drop(streamer);
-    drop(ws);
-    drop(head_gpu);
-    backend.sync_all()?;
-
-    Ok(VideoVaeDecodeResult {
-        frames: final_video,
-        shape: [1, out_frames, out_h, out_w, OUT_CHANNELS],
-        num_resident_blocks,
-    })
+    MiniMaxVideoVaeDecoder::load(backend, vae_ckpt)?.decode(latent, t_lat, h_lat, w_lat)
 }

@@ -87,22 +87,20 @@ def routed(spec: dict) -> dict:
                 rewired += 1
     if rewired == 0:
         raise SystemExit(f"no node takes its model from loader {loader}")
-    # A workflow that names the loader of its text encoder or audio VAE has that routed too.
-    for key, class_type, kind, name_input in (
-        ("text_encoder_loader", "DinksterRuntimeRouteTextEncoder", "clip", "clip_name"),
-        ("audio_vae_loader", "DinksterRuntimeRouteAudioVae", "vae", "vae_name"),
+    # A workflow that names the loader of its text encoder or of a VAE has that routed too.
+    # Only decoding is the runtime's, so a VAE's route goes to the decode nodes alone.
+    for key, class_type, kind, name_input, extra, consumers in (
+        ("text_encoder_loader", "DinksterRuntimeRouteTextEncoder", "clip", "clip_name", {}, None),
+        ("video_vae_loader", "DinksterRuntimeRouteVae", "vae", "vae_name", {"kind": "video"}, ("VAEDecode",)),
+        ("audio_vae_loader", "DinksterRuntimeRouteVae", "vae", "vae_name", {"kind": "audio"}, ("VAEDecodeAudio",)),
     ):
         other = spec.get(key)
         if other is None:
             continue
         other_route = f"dinkster_route_{key}"
-        prompt[other_route] = {
-            "class_type": class_type,
-            "inputs": {kind: [other, 0], name_input: prompt[other]["inputs"][name_input]},
-        }
         rewired = 0
-        for node_id, node in prompt.items():
-            if node_id == other_route:
+        for node in prompt.values():
+            if consumers is not None and node["class_type"] not in consumers:
                 continue
             for name, value in node["inputs"].items():
                 if isinstance(value, list) and value[:2] == [other, 0]:
@@ -110,6 +108,10 @@ def routed(spec: dict) -> dict:
                     rewired += 1
         if rewired == 0:
             raise SystemExit(f"no node takes its input from loader {other}")
+        prompt[other_route] = {
+            "class_type": class_type,
+            "inputs": {kind: [other, 0], name_input: prompt[other]["inputs"][name_input], **extra},
+        }
     return prompt
 
 

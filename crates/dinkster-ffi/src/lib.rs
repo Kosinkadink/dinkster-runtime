@@ -17,7 +17,7 @@ use dinkster_models::{
         MiniMaxH3Model,
     },
     minimax_audio_vae::MiniMaxAudioVaeDecoder,
-    minimax_video_vae::decode_minimax_image_vae,
+    minimax_video_vae::{decode_minimax_image_vae, MiniMaxVideoVaeDecoder},
     nextdit::NextDiTEngine,
     qwen3_vl::{Qwen3VlEncoder, Qwen3VlPrefixCache},
     qwen_image::QwenImageEngine,
@@ -3310,6 +3310,136 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_park_to_host(
     let res = (|| -> Result<()> {
         if h.is_null() {
             bail!("Null DkMiniMaxAudioVaeHandle");
+        }
+        let freed = (*h).decoder.park_to_host()?;
+        if !out_freed_bytes.is_null() {
+            *out_freed_bytes = freed;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+// ============================================================================
+// MiniMax-H3 video VAE decoder C-ABI
+// ============================================================================
+
+pub struct DkMiniMaxVideoVaeHandle {
+    pub decoder: MiniMaxVideoVaeDecoder,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_video_vae_create(
+    backend_h: *const DkBackendHandle,
+    ckpt_path: *const c_char,
+) -> *mut DkMiniMaxVideoVaeHandle {
+    let res = (|| -> Result<DkMiniMaxVideoVaeHandle> {
+        if backend_h.is_null() {
+            bail!("Null DkBackendHandle");
+        }
+        let ckpt = cstr_to_str(ckpt_path)?;
+        let decoder = MiniMaxVideoVaeDecoder::load(&(*backend_h).backend, ckpt)?;
+        Ok(DkMiniMaxVideoVaeHandle { decoder })
+    })();
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_video_vae_destroy(h: *mut DkMiniMaxVideoVaeHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+/// Writes the shape of the decode of a latent `[1, 24, t_lat, h_lat, w_lat]` to
+/// `out_shape5`: `[1, frames, height, width, 3]`.
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_video_vae_output_shape(
+    h: *const DkMiniMaxVideoVaeHandle,
+    t_lat: usize,
+    h_lat: usize,
+    w_lat: usize,
+    out_shape5: *mut usize,
+) -> i32 {
+    if h.is_null() || out_shape5.is_null() {
+        return -1;
+    }
+    let shape = (*h).decoder.output_shape(t_lat, h_lat, w_lat);
+    std::ptr::copy_nonoverlapping(shape.as_ptr(), out_shape5, 5);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32(
+    h: *mut DkMiniMaxVideoVaeHandle,
+    latent_f32_ptr: *const f32,
+    latent_len: usize,
+    t_lat: usize,
+    h_lat: usize,
+    w_lat: usize,
+    out_frames_f32_ptr: *mut f32,
+    out_len: usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() || latent_f32_ptr.is_null() || out_frames_f32_ptr.is_null() {
+            bail!("Null pointer in dk_minimax_video_vae_decode_f32");
+        }
+        let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
+        let dec = (*h).decoder.decode(latent, t_lat, h_lat, w_lat)?;
+        if dec.frames.len() != out_len {
+            bail!(
+                "dk_minimax_video_vae_decode_f32 output len {} != expected {out_len}",
+                dec.frames.len()
+            );
+        }
+        std::ptr::copy_nonoverlapping(dec.frames.as_ptr(), out_frames_f32_ptr, out_len);
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_video_vae_mapped_vmm_bytes(h: *const DkMiniMaxVideoVaeHandle) -> usize {
+    if h.is_null() {
+        return 0;
+    }
+    (*h).decoder.mapped_vmm_bytes()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_video_vae_is_parked(h: *const DkMiniMaxVideoVaeHandle) -> i32 {
+    if h.is_null() {
+        return 0;
+    }
+    i32::from((*h).decoder.is_parked())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_video_vae_park_to_host(
+    h: *mut DkMiniMaxVideoVaeHandle,
+    out_freed_bytes: *mut usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() {
+            bail!("Null DkMiniMaxVideoVaeHandle");
         }
         let freed = (*h).decoder.park_to_host()?;
         if !out_freed_bytes.is_null() {
