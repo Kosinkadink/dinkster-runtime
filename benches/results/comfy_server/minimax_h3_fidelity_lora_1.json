@@ -1,9 +1,9 @@
 {
   "workflow": "MiniMax-H3 text to video with audio, the stock template (blueprints/Image to Video (MiniMax H3).json) with no keyframes, 2 s at 1344x768, 20 steps",
-  "date_utc": "2026-12-13T13:40:39Z",
-  "command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/fidelity.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/workflows/minimax_h3.json --reference minimax_h3_fl2va_bf16.safetensors --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_r3.so --port 8499 --set sigmas.steps=1 --set 'unet.unet_name=\"minimax_h3_fl2va_int8_convrot.safetensors\"' --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_fidelity_lora_1.json --lora /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/scratch/loras/h3_random_rank16.safetensors --lora-strength 1.0 --runtime-left-gib 8 --runtime-left-gib 2.81",
+  "date_utc": "2026-12-13T18:11:29Z",
+  "command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/fidelity.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/workflows/minimax_h3.json --reference minimax_h3_fl2va_bf16.safetensors --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_final.so --port 8499 --set sigmas.steps=1 --set 'unet.unet_name=\"minimax_h3_fl2va_int8_convrot.safetensors\"' --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_fidelity_lora_1.json --lora /mnt/data2/agent-lanes/cuda-backend-neutral-20261210/scratch/loras/h3_random_rank16.safetensors --lora-strength 1.0 --runtime-left-gib 8 --runtime-left-gib 2.81 --reference-server-args=--fp32-unet",
   "reference_checkpoint": "minimax_h3_fl2va_bf16.safetensors",
-  "reference_server_args": "",
+  "reference_server_args": "--fp32-unet",
   "checkpoint": "minimax_h3_fl2va_int8_convrot.safetensors",
   "lora": {
     "file": "h3_random_rank16.safetensors",
@@ -64,42 +64,42 @@
   "fidelity": {
     "comfy": [
       {
-        "cosine_similarity": 0.9973434415414314,
-        "relative_rms_error": 0.08897706505418555
+        "cosine_similarity": 0.997751734989464,
+        "relative_rms_error": 0.08315615863869963
       },
       {
-        "cosine_similarity": 0.9257684822185586,
-        "relative_rms_error": 0.3790464568615754
+        "cosine_similarity": 0.938205154870671,
+        "relative_rms_error": 0.3491671652799026
       }
     ],
     "runtime": [
       {
-        "cosine_similarity": 0.9994473692384475,
-        "relative_rms_error": 0.03372236652472189
+        "cosine_similarity": 0.9992913120114442,
+        "relative_rms_error": 0.037907479520217766
       },
       {
-        "cosine_similarity": 0.9725989843355939,
-        "relative_rms_error": 0.23947151691008903
+        "cosine_similarity": 0.9889446955933473,
+        "relative_rms_error": 0.15882111336163454
       }
     ],
     "runtime_8gib_left": [
       {
-        "cosine_similarity": 0.9994473692384475,
-        "relative_rms_error": 0.03372236652472189
+        "cosine_similarity": 0.9992913120114442,
+        "relative_rms_error": 0.037907479520217766
       },
       {
-        "cosine_similarity": 0.9725989843355939,
-        "relative_rms_error": 0.23947151691008903
+        "cosine_similarity": 0.9889446955933473,
+        "relative_rms_error": 0.15882111336163454
       }
     ],
     "runtime_2.81gib_left": [
       {
-        "cosine_similarity": 0.9994473692384475,
-        "relative_rms_error": 0.03372236652472189
+        "cosine_similarity": 0.9992913120114442,
+        "relative_rms_error": 0.037907479520217766
       },
       {
-        "cosine_similarity": 0.9725989843355939,
-        "relative_rms_error": 0.23947151691008903
+        "cosine_similarity": 0.9889446955933473,
+        "relative_rms_error": 0.15882111336163454
       }
     ]
   },

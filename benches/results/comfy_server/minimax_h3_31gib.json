@@ -1,12 +1,12 @@
 {
  "workflow": "MiniMax-H3 text to video with audio, the stock template (blueprints/Image to Video (MiniMax H3).json) with no keyframes, 2 s at 1344x768, 20 steps",
- "date_utc": "2026-12-13T13:12:26Z",
- "command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/client.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/workflows/minimax_h3.json --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_r3.so --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --port 8399 --runs 1 --sides comfy,runtime --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_31gib.json --left-gib 31.0",
+ "date_utc": "2026-12-13T17:43:05Z",
+ "command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/client.py --comfy-dir /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/ComfyUI --models-dir /home/kosin/Dinkster/Models --workflow /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/comfy_server/workflows/minimax_h3.json --ffi-lib /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/libs/lib_final.so --python /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python --port 8399 --runs 1 --sides comfy,runtime --out /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_31gib.json --left-gib 31.0",
  "gpu_uuid": "GPU-66e690fe-c321-d3f3-5192-17a757c711f5",
  "driver_version": "595.99.02",
  "comfyui_commit": "9088485f9e8b7df968a10e4a5d6b80266285e596",
- "dinkster_runtime_commit": "206997ca02e6e70d51ea671a1af7360de90fbca6",
- "ffi_lib_sha256": "dcdcc1f963739b334548311f3e360fd1a3c598891354564758e82504b5ed4a38",
+ "dinkster_runtime_commit": "1607155b25d48ebf667c3b76be1e69177be116e5",
+ "ffi_lib_sha256": "f2dd17712a6b333d610ea7ba3b5dee53eafe07300fd57eb91dd561c46ca0f69a",
  "ffi_lib_links": [
   "libcublasLt.so.13",
   "libcuda.so.1"
@@ -14,6 +14,7 @@
  "checkpoints_sha256": {
   "diffusion_models/ComfyUI2/minimax_h3_fl2va_pruned_int8_convrot.safetensors": "e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a"
  },
+ "lora": null,
  "order": [
   "comfy",
   "runtime"
@@ -31,18 +32,18 @@
    "runs": 1,
    "other_sampler_step_ms_median": {},
    "timed_steps": 38,
-   "steady_step_ms_median": 2624.2556114448234,
-   "steady_step_ms_min": 1873.5707530286163,
-   "steady_step_ms_max": 3352.7332779485732,
+   "steady_step_ms_median": 2623.5117809846997,
+   "steady_step_ms_min": 1874.7534858994186,
+   "steady_step_ms_max": 3347.7516809944063,
    "steady_step_ms_median_per_run": [
-    2624.2556114448234
+    2623.5117809846997
    ],
-   "first_prompt_total_s_median": 69.49199830600992,
-   "second_prompt_total_s_median": 57.73827894311398,
-   "load_plus_first_step_s_median": 13.309827626915649,
-   "peak_device_gib": 30.95703125,
-   "peak_host_rss_gib": 7.3797149658203125,
-   "peak_host_unevictable_gib": 5.358070373535156,
+   "first_prompt_total_s_median": 69.558755740989,
+   "second_prompt_total_s_median": 57.82299523008987,
+   "load_plus_first_step_s_median": 13.34313418599777,
+   "peak_device_gib": 30.89453125,
+   "peak_host_rss_gib": 7.387977600097656,
+   "peak_host_unevictable_gib": 5.357513427734375,
    "device_memory_left_gib": [
     30.9984130859375
    ]
@@ -51,18 +52,18 @@
    "runs": 1,
    "other_sampler_step_ms_median": {},
    "timed_steps": 38,
-   "steady_step_ms_median": 2512.944281916134,
-   "steady_step_ms_min": 2463.624977041036,
-   "steady_step_ms_max": 2531.077824998647,
+   "steady_step_ms_median": 2512.7338995225728,
+   "steady_step_ms_min": 2463.8780490495265,
+   "steady_step_ms_max": 2533.8749720249325,
    "steady_step_ms_median_per_run": [
-    2512.944281916134
+    2512.7338995225728
    ],
-   "first_prompt_total_s_median": 67.07489824597724,
-   "second_prompt_total_s_median": 55.46064442722127,
-   "load_plus_first_step_s_median": 12.96439619990997,
-   "peak_device_gib": 30.9140625,
-   "peak_host_rss_gib": 9.529949188232422,
-   "peak_host_unevictable_gib": 6.076656341552734,
+   "first_prompt_total_s_median": 67.13431885000318,
+   "second_prompt_total_s_median": 55.53585855313577,
+   "load_plus_first_step_s_median": 12.876990151125938,
+   "peak_device_gib": 30.9375,
+   "peak_host_rss_gib": 9.524131774902344,
+   "peak_host_unevictable_gib": 6.076610565185547,
    "device_memory_left_gib": [
     30.9984130859375
    ]
@@ -73,105 +74,105 @@
    {
     "side": "comfy",
     "device_memory_left_bytes": 33284292608,
-    "peak_device_bytes": 33239859200,
-    "peak_host_rss_bytes": 7923908608,
-    "peak_host_unevictable_bytes": 5753184256,
+    "peak_device_bytes": 33172750336,
+    "peak_host_rss_bytes": 7932780544,
+    "peak_host_unevictable_bytes": 5752586240,
     "first_prompt": {
-     "total_s": 69.49199830600992,
-     "submit_to_sampler_s": 6.933891205815598,
-     "sampler_start_to_first_step_s": 6.37593642110005,
+     "total_s": 69.558755740989,
+     "submit_to_sampler_s": 7.00470024603419,
+     "sampler_start_to_first_step_s": 6.338433939963579,
      "step_ms_after_first": [
-      2550.6888900417835,
-      1873.5707530286163,
-      2574.3499288801104,
-      2580.397689016536,
-      2587.503716116771,
-      2591.075849952176,
-      2596.82998387143,
-      2599.526348989457,
-      2603.6127691622823,
-      2606.0550620313734,
-      2609.883864875883,
-      2612.7603200729936,
-      2615.950862877071,
-      2617.7160411607474,
-      2619.666701881215,
-      2620.7666301634163,
-      2622.16391088441,
-      2624.15864598006,
-      2624.4592869188637
+      2548.3496100641787,
+      1874.7534858994186,
+      2574.1655270103365,
+      2579.9971050582826,
+      2587.1568510774523,
+      2590.969981858507,
+      2594.9813791085035,
+      2599.223122932017,
+      2602.075272006914,
+      2605.793542927131,
+      2608.826084062457,
+      2612.2211031615734,
+      2614.155921852216,
+      2617.2894660849124,
+      2619.93662500754,
+      2621.9663659576327,
+      2623.735371977091,
+      2624.3416420184076,
+      2624.548787018284
      ],
-     "sampler_end_to_prompt_end_s": 7.451033423189074,
+     "sampler_end_to_prompt_end_s": 7.491134309908375,
      "node_s": [
       {
        "node": "audio_vae",
        "class_type": "VAELoader",
-       "seconds": 0.07073706202208996
+       "seconds": 0.07480782619677484
       },
       {
        "node": "video_vae",
        "class_type": "VAELoader",
-       "seconds": 0.4405574770644307
+       "seconds": 0.4463246460072696
       },
       {
        "node": "clip",
        "class_type": "CLIPLoader",
-       "seconds": 1.4360205999109894
+       "seconds": 1.4454827629961073
       },
       {
        "node": "cond",
        "class_type": "MiniMaxH3ImageToVideo",
-       "seconds": 4.820164856035262
+       "seconds": 4.84711246099323
       },
       {
        "node": "unet",
        "class_type": "UNETLoader",
-       "seconds": 0.14769760612398386
+       "seconds": 0.17203844292089343
       },
       {
        "node": "sigmas",
        "class_type": "BasicScheduler",
-       "seconds": 0.0012347709853202105
+       "seconds": 0.0013145029079169035
       },
       {
        "node": "sampler_select",
        "class_type": "KSamplerSelect",
-       "seconds": 0.0014814089518040419
+       "seconds": 0.0021324220579117537
       },
       {
        "node": "guider",
        "class_type": "BasicGuider",
-       "seconds": 0.0016276659443974495
+       "seconds": 0.00348271313123405
       },
       {
        "node": "noise",
        "class_type": "RandomNoise",
-       "seconds": 0.0017932909540832043
+       "seconds": 0.0007138638757169247
       },
       {
        "node": "sampler",
        "class_type": "SamplerCustomAdvanced",
-       "seconds": 55.859848235035315
+       "seconds": 55.81435493193567
       },
       {
        "node": "decode_audio",
        "class_type": "VAEDecodeAudio",
-       "seconds": 0.4550088681280613
+       "seconds": 0.45220216596499085
       },
       {
        "node": "decode_video",
        "class_type": "VAEDecode",
-       "seconds": 4.977269605034962
+       "seconds": 5.00900893821381
       },
       {
        "node": "video",
        "class_type": "CreateVideo",
-       "seconds": 0.0017780009657144547
+       "seconds": 0.001890985993668437
       },
       {
        "node": "save",
        "class_type": "SaveVideo",
-       "seconds": 1.2642023910302669
+       "seconds": 1.276598472846672
       }
      ],
      "other_sampler_step_ms_after_first": {},
@@ -179,61 +180,61 @@
      "late_sampler": null
     },
     "second_prompt": {
-     "total_s": 57.73827894311398,
-     "submit_to_sampler_s": 0.006709512090310454,
-     "sampler_start_to_first_step_s": 1.9570139879360795,
+     "total_s": 57.82299523008987,
+     "submit_to_sampler_s": 0.0075869939755648375,
+     "sampler_start_to_first_step_s": 1.966242966009304,
      "step_ms_after_first": [
-      3352.7332779485732,
-      1888.4483941365033,
-      2624.352576909587,
-      2626.641127979383,
-      2626.915300032124,
-      2629.0187400300056,
-      2630.7870759628713,
-      2631.551475962624,
-      2632.454880978912,
-      2635.6840061489493,
-      2635.7901389710605,
-      2636.503522982821,
-      2638.097767950967,
-      2638.2649671286345,
-      2641.3172360043973,
-      2641.7963069397956,
-      2641.2602809723467,
-      2641.0006219521165,
-      2640.6439261045307
+      3347.7516809944063,
+      1886.998349102214,
+      2620.3105240128934,
+      2623.2881899923086,
+      2625.5033419001848,
+      2627.2997190244496,
+      2628.076111897826,
+      2630.6330622173846,
+      2631.8520947825164,
+      2633.0551682040095,
+      2633.518376853317,
+      2634.1576010454446,
+      2636.86447404325,
+      2637.395031983033,
+      2638.901280006394,
+      2640.2272649575025,
+      2640.5196499545127,
+      2641.2925079930574,
+      2639.699790161103
      ],
-     "sampler_end_to_prompt_end_s": 5.741293817991391,
+     "sampler_end_to_prompt_end_s": 5.851821050979197,
      "node_s": [
       {
        "node": "noise",
        "class_type": "RandomNoise",
-       "seconds": 0.0012517129071056843
+       "seconds": 0.0012412539217621088
       },
       {
        "node": "sampler",
        "class_type": "SamplerCustomAdvanced",
-       "seconds": 52.746824709000066
+       "seconds": 52.718880899949
       },
       {
        "node": "decode_audio",
        "class_type": "VAEDecodeAudio",
-       "seconds": 0.1334884560201317
+       "seconds": 0.13362396811135113
       },
       {
        "node": "decode_video",
        "class_type": "VAEDecode",
-       "seconds": 3.6789092770777643
+       "seconds": 3.694314782973379
       },
       {
        "node": "video",
        "class_type": "CreateVideo",
-       "seconds": 0.0012600990012288094
+       "seconds": 0.0015543471090495586
       },
       {
        "node": "save",
        "class_type": "SaveVideo",
-       "seconds": 1.1710868899244815
+       "seconds": 1.2670342379715294
       }
      ],
      "other_sampler_step_ms_after_first": {},
@@ -241,7 +242,7 @@
      "late_sampler": null
     },
     "runtime_pool": null,
-    "server_command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python main.py --port 8399 --extra-model-paths-config /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_31gib_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_g9awsmh7",
+    "server_command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python main.py --port 8399 --extra-model-paths-config /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_31gib_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_yszo_xck",
     "server_log": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_31gib_logs/00_comfy.server.log",
     "pytorch_version": "2.15.0+cu132",
     "comfyui_version": "0.48.0"
@@ -251,110 +252,110 @@
    {
     "side": "runtime",
     "device_memory_left_bytes": 33284292608,
-    "peak_device_bytes": 33193721856,
-    "peak_host_rss_bytes": 10232705024,
-    "peak_host_unevictable_bytes": 6524760064,
+    "peak_device_bytes": 33218887680,
+    "peak_host_rss_bytes": 10226458624,
+    "peak_host_unevictable_bytes": 6524710912,
     "first_prompt": {
-     "total_s": 67.07489824597724,
-     "submit_to_sampler_s": 8.602398880990222,
-     "sampler_start_to_first_step_s": 4.361997318919748,
+     "total_s": 67.13431885000318,
+     "submit_to_sampler_s": 8.519075240008533,
+     "sampler_start_to_first_step_s": 4.357914911117405,
      "step_ms_after_first": [
-      2505.0381750334054,
-      2483.218180015683,
-      2463.624977041036,
-      2469.3144380580634,
-      2474.3503178469837,
-      2478.5975641570985,
-      2483.142954064533,
-      2487.283455906436,
-      2491.6624419856817,
-      2495.263772085309,
-      2498.3931169845164,
-      2498.934464994818,
-      2502.2747898474336,
-      2504.1666701436043,
-      2507.7748720068485,
-      2510.024670045823,
-      2513.1974378600717,
-      2515.039411140606,
-      2512.6911259721965
+      2505.2782378625125,
+      2481.950451154262,
+      2463.8780490495265,
+      2469.2766149528325,
+      2476.314018946141,
+      2478.3572440501302,
+      2484.3631219118834,
+      2489.0743361320347,
+      2491.6263048071414,
+      2494.9103121180087,
+      2495.6963839940727,
+      2499.4938150048256,
+      2506.4515778794885,
+      2502.8221770189703,
+      2510.2565640117973,
+      2511.8785710074008,
+      2514.119310071692,
+      2513.723890995607,
+      2513.5892280377448
      ],
-     "sampler_end_to_prompt_end_s": 6.7165092108771205,
+     "sampler_end_to_prompt_end_s": 6.854268489871174,
      "node_s": [
       {
        "node": "audio_vae",
        "class_type": "VAELoader",
-       "seconds": 0.3736481370870024
+       "seconds": 0.4019229088444263
       },
       {
        "node": "video_vae",
        "class_type": "VAELoader",
-       "seconds": 0.14756843587383628
+       "seconds": 0.15454633603803813
       },
       {
        "node": "clip",
        "class_type": "CLIPLoader",
-       "seconds": 2.7074191300198436
+       "seconds": 2.524874272989109
       },
       {
        "node": "cond",
        "class_type": "MiniMaxH3ImageToVideo",
-       "seconds": 5.186440139077604
+       "seconds": 5.2736890621017665
       },
       {
        "node": "unet",
        "class_type": "UNETLoader",
-       "seconds": 0.11129893991164863
+       "seconds": 0.08701605489477515
       },
       {
        "node": "dinkster_route",
        "class_type": "DinksterRuntimeRoute",
-       "seconds": 0.04847510997205973
+       "seconds": 0.049153560074046254
       },
       {
        "node": "sigmas",
        "class_type": "BasicScheduler",
-       "seconds": 0.0014940130058676004
+       "seconds": 0.0018644649535417557
       },
       {
        "node": "sampler_select",
        "class_type": "KSamplerSelect",
-       "seconds": 0.0016745550092309713
+       "seconds": 0.0011086820159107447
       },
       {
        "node": "guider",
        "class_type": "BasicGuider",
-       "seconds": 0.0010523260571062565
+       "seconds": 0.001272351946681738
       },
       {
        "node": "noise",
        "class_type": "RandomNoise",
-       "seconds": 0.001511415932327509
+       "seconds": 0.0017031589522957802
       },
       {
        "node": "sampler",
        "class_type": "SamplerCustomAdvanced",
-       "seconds": 51.76092857099138
+       "seconds": 51.76633273717016
       },
       {
        "node": "decode_audio",
        "class_type": "VAEDecodeAudio",
-       "seconds": 0.45104988594539464
+       "seconds": 0.4624063768424094
       },
       {
        "node": "decode_video",
        "class_type": "VAEDecode",
-       "seconds": 4.955408497015014
+       "seconds": 5.081048391992226
       },
       {
        "node": "video",
        "class_type": "CreateVideo",
-       "seconds": 0.0017711629625409842
+       "seconds": 0.0015971481334418058
       },
       {
        "node": "save",
        "class_type": "SaveVideo",
-       "seconds": 1.3033412480726838
+       "seconds": 1.3038589558564126
       }
      ],
      "other_sampler_step_ms_after_first": {},
@@ -392,61 +393,61 @@
      }
     },
     "second_prompt": {
-     "total_s": 55.46064442722127,
-     "submit_to_sampler_s": 0.008787496015429497,
-     "sampler_start_to_first_step_s": 2.515869483118877,
+     "total_s": 55.53585855313577,
+     "submit_to_sampler_s": 0.01328627998009324,
+     "sampler_start_to_first_step_s": 2.510465699946508,
      "step_ms_after_first": [
-      2503.9747909177095,
-      2510.4348519816995,
-      2514.3817190546542,
-      2513.2356679532677,
-      2513.3681220468134,
-      2514.8492800071836,
-      2515.8763939980417,
-      2517.671356908977,
-      2519.467421108857,
-      2521.630181930959,
-      2522.514465963468,
-      2525.2269010525197,
-      2527.4245881009847,
-      2528.1995839904994,
-      2526.765276910737,
-      2531.0545151587576,
-      2531.077824998647,
-      2530.413488857448,
-      2529.5536019839346
+      2502.4803010746837,
+      2507.906971964985,
+      2510.9083929564804,
+      2514.24359716475,
+      2515.866875881329,
+      2516.4701209869236,
+      2518.766937078908,
+      2519.288718001917,
+      2522.492772899568,
+      2523.5460312105715,
+      2524.105903925374,
+      2525.8742680307478,
+      2527.859312016517,
+      2528.4159588627517,
+      2532.2683840058744,
+      2530.4475030861795,
+      2533.8749720249325,
+      2533.438344951719,
+      2531.1876800842583
      ],
-     "sampler_end_to_prompt_end_s": 5.038867415161803,
+     "sampler_end_to_prompt_end_s": 5.0926635270006955,
      "node_s": [
       {
        "node": "noise",
        "class_type": "RandomNoise",
-       "seconds": 0.00010659289546310902
+       "seconds": 0.0011923809070140123
       },
       {
        "node": "sampler",
        "class_type": "SamplerCustomAdvanced",
-       "seconds": 50.4204700991977
+       "seconds": 50.43503795005381
       },
       {
        "node": "decode_audio",
        "class_type": "VAEDecodeAudio",
-       "seconds": 0.13384527480229735
+       "seconds": 0.13574616611003876
       },
       {
        "node": "decode_video",
        "class_type": "VAEDecode",
-       "seconds": 3.648405307205394
+       "seconds": 3.6946570097934455
       },
       {
        "node": "video",
        "class_type": "CreateVideo",
-       "seconds": 0.0012086748611181974
+       "seconds": 0.0043974569998681545
       },
       {
        "node": "save",
        "class_type": "SaveVideo",
-       "seconds": 1.2479275751393288
+       "seconds": 1.2527336901985109
       }
      ],
      "other_sampler_step_ms_after_first": {},
@@ -499,7 +500,7 @@
      "free_bytes": 2005991424,
      "context_allocated_bytes": 22385000448
     },
-    "server_command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python main.py --port 8399 --extra-model-paths-config /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_31gib_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_z_pghmzu",
+    "server_command": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/venv/bin/python main.py --port 8399 --extra-model-paths-config /mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_31gib_logs/extra_model_paths.yaml --output-directory /tmp/comfy_server_out_old52_sc",
     "server_log": "/mnt/data2/agent-lanes/memory-system-minimax-h3-2374-20261212/dinkster-runtime/benches/results/comfy_server/minimax_h3_31gib_logs/01_runtime.server.log",
     "pytorch_version": "2.15.0+cu132",
     "comfyui_version": "0.48.0"
