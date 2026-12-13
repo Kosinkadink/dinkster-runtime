@@ -224,12 +224,22 @@ impl PhysicalVmmPool {
             )
     }
 
+    /// `free_bytes` with the host's reserve counted as free. For a model that cannot run
+    /// at all in what the reserve leaves: running into the reserve is better than refusing
+    /// to run.
+    pub fn free_bytes_with_reserve(&self, be: &CudaBackend) -> usize {
+        be.vram_budget_bytes()
+            .saturating_sub(be.allocated_vram_bytes())
+            .min(be.free_hardware_vram_bytes())
+    }
+
     /// Sets the device memory kept free for the application the process shares the device
     /// with. That application takes device memory the pool is never asked for and cannot
     /// give way to: a library's kernels the first time one runs, a small tensor. With
     /// nothing kept free such a request fails, and the application has no way to ask.
     /// Weights are sized to leave this much, and give back what was taken from it at the
-    /// next pass (`driver_deficit`).
+    /// next pass (`driver_deficit`). A model that cannot run in what is left uses the
+    /// reserve too (`free_bytes_with_reserve`).
     pub fn set_host_reserve(&self, bytes: usize) {
         self.host_reserve.store(bytes, Ordering::Relaxed);
     }
