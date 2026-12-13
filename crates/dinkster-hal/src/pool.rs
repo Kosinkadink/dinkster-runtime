@@ -439,9 +439,8 @@ impl PhysicalVmmPool {
         self.count_calls(1);
     }
 
-    /// Takes the physical memory away from the span `map_new` mapped at `ptr`. `last_use`,
-    /// when given, is an event recorded after the last device work that reads the span; the
-    /// pool waits for it. Without it the caller has made sure no such work is queued.
+    /// Takes the physical memory away from the span `map_new` mapped at `ptr`. The caller
+    /// has made sure no queued device work still reads the span: the driver unmaps at once.
     pub(crate) fn unmap(
         &self,
         be: &CudaBackend,
@@ -449,11 +448,7 @@ impl PhysicalVmmPool {
         bytes: usize,
         handle: u64,
         usage: PoolUse,
-        last_use: Option<&GpuEvent>,
     ) {
-        if let Some(event) = last_use {
-            let _ = event.synchronize();
-        }
         let keep = {
             let mut st = self.state.lock().unwrap();
             let held = &mut st.held[usage as usize];
@@ -579,7 +574,7 @@ impl PhysicalVmmPool {
                 for handle in handles {
                     let len = span_len(span.mapped_bytes, page, at);
                     let ptr = unsafe { (span.ptr as *mut u8).add(at) as *mut c_void };
-                    self.unmap(be, ptr, len, handle, span.usage, None);
+                    self.unmap(be, ptr, len, handle, span.usage);
                     at += len;
                 }
                 self.free_range(be, span.ptr, span.mapped_bytes);

@@ -666,11 +666,12 @@ impl CudaBackend {
         });
         let (ws_ptr, ws_bytes) = be.workspace_ptr_and_cap();
         if ws_ptr.is_null() && ws_bytes > 0 {
-            let span = be.pool.alloc(&be, ws_bytes, PoolUse::Library)?;
-            let rc = unsafe { (hal.set_lt_workspace)(raw, span.ptr) };
-            *be.library_workspace.lock().unwrap() = Some(span);
-            if rc != 0 {
-                bail!("backend '{}' refused its library workspace (rc={rc})", kind.as_str());
+            // A backend that reports a workspace size and no address takes one from the pool.
+            let mut span = be.pool.alloc(&be, ws_bytes, PoolUse::Library)?;
+            if unsafe { (hal.set_lt_workspace)(raw, span.ptr) } == 0 {
+                *be.library_workspace.lock().unwrap() = Some(span);
+            } else {
+                be.pool.free(&be, &mut span);
             }
         }
         if be.memory_telemetry().is_integrated {
@@ -1597,7 +1598,7 @@ impl Drop for VmmRing {
         }
         for (i, &handle) in self.handles.iter().enumerate() {
             let at = unsafe { (self.base as *mut u8).add(i * self.page_bytes) as *mut c_void };
-            pool.unmap(&self.backend, at, self.page_bytes, handle, PoolUse::WeightRing, None);
+            pool.unmap(&self.backend, at, self.page_bytes, handle, PoolUse::WeightRing);
         }
         pool.free_range(&self.backend, self.base, 2 * len);
     }
@@ -1688,7 +1689,6 @@ impl VmmSpanRange {
             bytes,
             handle,
             PoolUse::Weights,
-            None,
         );
         bytes
     }
