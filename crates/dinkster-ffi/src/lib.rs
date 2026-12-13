@@ -483,7 +483,8 @@ pub unsafe extern "C" fn dk_backend_destroy(h: *mut DkBackendHandle) {
 /// returns how many there are: bytes held for weights, the weight ring, workspaces, the
 /// library workspace, exportable memory, and unclassified allocations; spare bytes; peak
 /// bytes; driver memory calls; refused requests; bytes reclaimed; bytes kernels allocated
-/// outside the pool; and bytes the backend can take now without anything giving way.
+/// outside the pool; bytes the backend can take now without anything giving way; and bytes
+/// the backend's own context counts as allocated, which include what the context itself takes.
 #[no_mangle]
 pub unsafe extern "C" fn dk_backend_pool_stats(
     h: *const DkBackendHandle,
@@ -504,6 +505,7 @@ pub unsafe extern "C" fn dk_backend_pool_stats(
         stats.reclaimed_bytes,
         stats.kernel_fallback_bytes,
         backend.free_device_bytes() as u64,
+        backend.allocated_vram_bytes() as u64,
     ]);
     if !out.is_null() {
         for (i, v) in values.iter().take(cap).enumerate() {

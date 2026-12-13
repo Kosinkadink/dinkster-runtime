@@ -44,11 +44,6 @@ fn env_usize(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-/// `DK_WEIGHT_ARENA=0` keeps the staging-slot streamer, for comparing the two.
-pub(crate) fn weight_arena_enabled() -> bool {
-    std::env::var("DK_WEIGHT_ARENA").as_deref() != Ok("0")
-}
-
 /// Bytes `start..start + len` of a block as packed, on the host.
 struct HostPiece {
     start: usize,

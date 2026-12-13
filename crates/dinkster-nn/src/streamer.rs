@@ -2,7 +2,8 @@
 
 use super::*;
 pub use crate::weight_arena::AddressLease;
-use crate::weight_arena::{weight_arena_enabled, PagingScope, SharedArena, WeightArena};
+use crate::weight_arena::{PagingScope, SharedArena, WeightArena};
+use anyhow::Context as _;
 
 enum ResidentStorage {
     Arena {
@@ -496,12 +497,13 @@ impl BlockStreamer {
         Spec: Send,
         PackPinned: Fn(usize, &mut SliceBlobWriter<'_>) -> Result<Spec> + Sync,
     {
-        if !weight_arena_enabled() || backend.memory_telemetry().is_integrated {
+        // A device that maps pages has no other way to hold weights: from here on a failure
+        // is an error, never a fall back to the staging-slot streamer.
+        if !backend.pool().maps_pages(backend) || backend.memory_telemetry().is_integrated {
             return Ok(None);
         }
-        let Ok(mut arena) = WeightArena::reserve(backend, aligned_caps, block_caps_bytes) else {
-            return Ok(None);
-        };
+        let mut arena = WeightArena::reserve(backend, aligned_caps, block_caps_bytes)
+            .context("reserving the weight arena's address range")?;
         let num_blocks = block_caps_bytes.len();
         // Weights about to run come before weights that are not running: other holders in
         // this process give way before this model is planned into what is left.
@@ -515,22 +517,11 @@ impl BlockStreamer {
         // once the host application has unloaded what ran before it. The model is then
         // loaded to the host only, parked, and placed when it is resumed.
         let parked = !fits && !arena.can_load_in(avail);
-        if !fits {
-            // The streamed blocks need host copies; without room for them, or for a ring
-            // mapped twice, the staging-slot streamer takes over before anything is packed.
-            let streamed_upper: usize = block_caps_bytes.iter().sum();
-            if available_host_ram_bytes() < streamed_upper + (8 << 30)
-                || (!parked
-                    && dinkster_hal::VmmRing::alloc(backend, 1, backend.vmm_granularity()).is_err())
-            {
-                return Ok(None);
-            }
-        }
         // Bytes of each block that are resident, and whether the rest is streamed.
         let placed: Vec<(usize, bool)> = if fits {
-            if arena.map_all().is_err() {
-                return Ok(None);
-            }
+            arena
+                .map_all()
+                .context("mapping device memory for a model that fits it whole")?;
             aligned_caps.iter().map(|&cap| (cap, false)).collect()
         } else if parked {
             arena.begin_load_parked()

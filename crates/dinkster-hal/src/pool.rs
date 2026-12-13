@@ -178,7 +178,9 @@ impl PhysicalVmmPool {
         POOL_PAGE_BYTES.div_ceil(gran) * gran
     }
 
-    fn maps_pages(&self, be: &CudaBackend) -> bool {
+    /// Whether the device maps memory into a reserved address range page by page, which
+    /// weight arenas need.
+    pub fn maps_pages(&self, be: &CudaBackend) -> bool {
         *self.maps_pages.get_or_init(|| {
             let gran = be.vmm_granularity().max(1);
             let mut base = std::ptr::null_mut();
@@ -776,6 +778,34 @@ mod tests {
             }
             freed
         }
+    }
+
+    /// Two backends on one device share its pool: the pool's count of held bytes moves by
+    /// what either backend's own counter moves, and returns to where it was when both have
+    /// given their memory back.
+    #[test]
+    fn two_backends_on_one_device_are_counted_by_one_pool() {
+        let Some(a) = cuda_backend(1 << 30) else {
+            return;
+        };
+        let b = CudaBackend::new(1 << 30).unwrap();
+        assert!(Arc::ptr_eq(a.pool(), b.pool()));
+        let pool = a.pool();
+        let held = pool.stats().held_bytes();
+        let (a0, b0) = (a.allocated_vram_bytes(), b.allocated_vram_bytes());
+        let page = pool.page_bytes(&a);
+        let wa = VmmAllocation::alloc_for(&a, 3 * page, PoolUse::Workspace).unwrap();
+        let wb = VmmAllocation::alloc_for(&b, 5 * page, PoolUse::Weights).unwrap();
+        assert_eq!(a.allocated_vram_bytes() - a0, wa.mapped_bytes());
+        assert_eq!(b.allocated_vram_bytes() - b0, wb.mapped_bytes());
+        let stats = pool.stats();
+        assert_eq!(stats.held_bytes() - held, wa.mapped_bytes() + wb.mapped_bytes());
+        assert!(stats.held_for(PoolUse::Weights) >= wb.mapped_bytes());
+        drop(wa);
+        assert_eq!(pool.stats().held_bytes() - held, wb.mapped_bytes());
+        drop(wb);
+        assert_eq!(pool.stats().held_bytes(), held);
+        assert_eq!((a.allocated_vram_bytes(), b.allocated_vram_bytes()), (a0, b0));
     }
 
     /// A workspace that does not fit beside the weights on the device is granted out of

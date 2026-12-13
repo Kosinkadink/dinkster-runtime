@@ -956,13 +956,14 @@ class DinksterBackend:
         names = (
             "weights_bytes", "weight_ring_bytes", "workspace_bytes", "library_bytes", "exportable_bytes",
             "unclassified_bytes", "spare_bytes", "peak_bytes", "driver_calls", "refused", "reclaimed_bytes",
-            "kernel_fallback_bytes", "free_bytes",
+            "kernel_fallback_bytes", "free_bytes", "context_allocated_bytes",
         )
         values = (ctypes.c_uint64 * len(names))()
         count = int(self._lib.dk_backend_pool_stats(self._handle, values, len(names)))
-        if count != len(names):
+        # A library built before `context_allocated_bytes` was added reports one value fewer.
+        if count not in (len(names) - 1, len(names)):
             raise RuntimeError(f"dk_backend_pool_stats returned {count} values, expected {len(names)}")
-        return dict(zip(names, (int(v) for v in values)))
+        return dict(zip(names[:count], (int(v) for v in values)))
 
     def reset_peak_stats(self) -> None:
         self._lib.dk_backend_reset_peak_stats(self._handle)

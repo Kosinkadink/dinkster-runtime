@@ -7,9 +7,17 @@ memory left, and at one further level at which one block of the model is larger 
 device memory left for weights. Then runs the single-step fidelity comparison
 (`fidelity.py`). It passes when all of these hold:
 
-- Two prompts in a row finish at every level, the VAE decode included, and the runtime's
+- Two prompts in a row finish at every level, the VAE decodes included, and the runtime's
   device memory pool refused no request and no kernel allocated outside the pool.
-- Single-step fidelity is no lower than `--fidelity-floor` records.
+- In every runtime run the model's weights were in a weight arena: half way through each
+  sampler the pool held weight pages and nothing whose owner did not say what it was for.
+- In every runtime run the pool's own count of held bytes and the backend's count of
+  allocated bytes moved together: their difference, what the device context itself takes,
+  is the same at every sample.
+- Single-step fidelity is no lower than `--fidelity-floor` records, with the whole card, with
+  8 GiB left, and at the further level, so that streamed weights, weights read one operation
+  at a time, and a model that fits are each checked for a right answer and not only for an
+  answer.
 - At the four named levels the runtime's steady step is equal to or faster than ComfyUI's,
   and not slower than the earlier figure for that level (`EARLIER_STEP_MS`). Two medians are
   equal when they differ by no more than the larger min-to-max spread of the per-run medians,
@@ -54,11 +62,14 @@ NAMED_LEVELS = [("whole_card", None), ("31gib", 31.0), ("15gib", 15.0), ("8gib",
 # A model file takes device memory only through its weight arena and workspaces, and never
 # looks at how much is free: both are the memory system's business.
 SOURCE_COUNTS = {
-    "VmmAllocation::alloc": re.compile(r"VmmAllocation::alloc\b"),
+    "VmmAllocation::alloc": re.compile(r"VmmAllocation::(alloc\w*|unmapped)\b|\b(VmmSpanRange|VmmRing|ResidentWeights)::"),
     "free or budgeted device memory": re.compile(
-        r"\b(vram_budget_bytes|allocated_vram_bytes|free_hardware_vram_bytes|free_device_bytes|reachable_bytes|free_bytes)\s*\("
+        r"\b(vram_budget_bytes|allocated_vram_bytes|free_hardware_vram_bytes|free_device_bytes|reachable_bytes|free_bytes"
+        r"|vram_pressure_deficit|reclaim_vram|set_budget_bytes|memory_telemetry|pool)\s*\("
     ),
 }
+DECODE_CLASSES = {"VAEDecode", "VAEDecodeAudio"}
+HELD = ("weights_bytes", "weight_ring_bytes", "workspace_bytes", "library_bytes", "exportable_bytes", "unclassified_bytes", "spare_bytes")
 
 
 def source_counts() -> dict[str, int]:
@@ -130,13 +141,29 @@ def main() -> None:
         run(cmd)
         return json.loads(level_receipt(name).read_text())
 
+    def check_samples(where: str, end: dict, mid: list[dict]) -> None:
+        """`end` is the pool after the work, `mid` its state while a sampler ran."""
+        if end["refused"]:
+            failures.append(f"{where}: the pool refused {end['refused']} requests")
+        if end["kernel_fallback_bytes"]:
+            failures.append(f"{where}: kernels allocated {end['kernel_fallback_bytes']} bytes outside the pool")
+        for sample in mid:
+            if sample["weights_bytes"] + sample["weight_ring_bytes"] == 0:
+                failures.append(f"{where}: no weight arena held device memory while the sampler ran")
+        beside = {s["context_allocated_bytes"] - sum(s[k] for k in HELD) for s in mid + [end]}
+        if len(beside) != 1:
+            failures.append(f"{where}: the pool's held bytes and the backend's allocated bytes differ by {sorted(beside)} at different samples")
+        if any(s["unclassified_bytes"] for s in mid + [end]):
+            failures.append(f"{where}: the pool held memory whose owner did not say what it was for")
+
     def check_pool(name: str, receipt: dict) -> None:
         for n, r in enumerate(receipt["runs"]["runtime"]):
-            pool = r["runtime_pool"]
-            if pool["refused"]:
-                failures.append(f"{name}, runtime run {n}: the pool refused {pool['refused']} requests")
-            if pool["kernel_fallback_bytes"]:
-                failures.append(f"{name}, runtime run {n}: kernels allocated {pool['kernel_fallback_bytes']} bytes outside the pool")
+            where = f"{name}, runtime run {n}"
+            check_samples(where, r["runtime_pool"], [r[p]["mid_sampler"] for p in ("first_prompt", "second_prompt")])
+            for p in ("first_prompt", "second_prompt"):
+                decoded = {node["class_type"] for node in r[p]["node_s"]}
+                if not DECODE_CLASSES <= decoded:
+                    failures.append(f"{where}, {p}: the VAE decodes did not run")
 
     levels: dict[str, dict] = {}
     receipts: dict[str, dict] = {}
@@ -198,11 +225,18 @@ def main() -> None:
         args.python, str(HERE / "fidelity.py"), "--comfy-dir", args.comfy_dir, "--models-dir", args.models_dir,
         "--workflow", str(workflow), "--reference", args.reference, "--ffi-lib", args.ffi_lib, "--port", str(args.port + 100),
         "--set", "sigmas.steps=1", "--set", f"unet.unet_name={json.dumps(args.fidelity_checkpoint)}", "--out", str(fidelity_out),
+        "--runtime-left-gib", "8", "--runtime-left-gib", str(further_gib),
     ])
     fidelity = json.loads(fidelity_out.read_text())
-    for n, (now, was) in enumerate(zip(fidelity["fidelity"]["runtime"], floor["fidelity"]["runtime"])):
-        if now["cosine_similarity"] < was["cosine_similarity"]:
-            failures.append(f"fidelity, tensor {n}: cosine similarity {now['cosine_similarity']:.10f} is below the floor {was['cosine_similarity']:.10f}")
+    fidelity_sides = ["runtime", "runtime_8gib_left", f"runtime_{further_gib:g}gib_left"]
+    for side in fidelity_sides:
+        for n, (now, was) in enumerate(zip(fidelity["fidelity"][side], floor["fidelity"]["runtime"], strict=True)):
+            if not now["cosine_similarity"] >= was["cosine_similarity"]:
+                failures.append(f"fidelity, {side}, tensor {n}: cosine similarity {now['cosine_similarity']:.10f} is below the floor {was['cosine_similarity']:.10f}")
+        check_samples(f"fidelity, {side}", fidelity["runtime_pool"][side], [])
+    further_log = (fidelity_out.parent / (fidelity_out.stem + "_logs") / f"{fidelity_sides[2]}.server.log").read_text(errors="replace")
+    if "weights are read one operation at a time" not in further_log:
+        failures.append(f"fidelity at {further_gib} GiB left did not read weights one operation at a time")
 
     result = {
         "test": "the device memory system on the MiniMax-H3 diffusion model",
@@ -214,7 +248,7 @@ def main() -> None:
         "source_counts": counts,
         "levels": levels,
         "fidelity": {
-            "runtime": fidelity["fidelity"]["runtime"],
+            **{side: fidelity["fidelity"][side] for side in fidelity_sides},
             "floor": floor["fidelity"]["runtime"],
             "floor_receipt": str(Path(args.fidelity_floor).name),
         },

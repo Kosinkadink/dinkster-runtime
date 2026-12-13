@@ -53,10 +53,31 @@ def ancestors(prompt: dict, node_id: str) -> set[str]:
     return seen
 
 
-def fidelity_prompt(spec: dict, side: str, lora: tuple[str, float] | None) -> dict:
-    """The workflow up to its sampler, with the LoRA after the model and the latent saved."""
+def fidelity_prompt(spec: dict, side: str, lora: tuple[str, float] | None, windows: tuple[int, int] | None = None) -> dict:
+    """The workflow up to its sampler, with the LoRA and then the context windows after the
+    model, and the latent saved."""
     prompt = routed(spec) if side == "runtime" else json.loads(json.dumps(spec["prompt"]))
     model = "dinkster_route" if side == "runtime" else spec["model_loader"]
+    if windows is not None:
+        after = "fidelity_lora" if lora is not None else model
+        for node in prompt.values():
+            for name, value in node["inputs"].items():
+                if isinstance(value, list) and value[:2] == [model, 0]:
+                    node["inputs"][name] = ["fidelity_windows", 0]
+        prompt["fidelity_windows"] = {
+            "class_type": "ContextWindowsManual",
+            "inputs": {
+                "model": [after, 0], "context_length": windows[0], "context_overlap": windows[1],
+                "context_schedule": "standard_static", "context_stride": 1, "closed_loop": False,
+                "fuse_method": "pyramid", "dim": 2, "freenoise": False,
+            },
+        }
+        if lora is not None:
+            prompt["fidelity_lora"] = {
+                "class_type": "LoraLoaderModelOnly",
+                "inputs": {"model": [model, 0], "lora_name": lora[0], "strength_model": lora[1]},
+            }
+            lora = None
     if lora is not None:
         for node in prompt.values():
             for name, value in node["inputs"].items():
@@ -75,11 +96,23 @@ def fidelity_prompt(spec: dict, side: str, lora: tuple[str, float] | None) -> di
     return prompt
 
 
-async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: str) -> list[torch.Tensor]:
+async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: str, left_gib: float | None = None) -> tuple[list[torch.Tensor], dict | None]:
+    """Runs the prompt in a fresh server and returns the saved latent's tensors and, for the
+    runtime side, the state of its device memory pool once the prompt has ended. With
+    `left_gib`, another process holds the rest of the card meanwhile."""
     env = dict(os.environ)
     if side == "runtime":
         env["DINKSTER_FFI_LIB"] = str(Path(args.ffi_lib).resolve())
-        env["DINKSTER_RUNTIME_PYTHON"] = str((HERE.parent.parent / "python").resolve())
+        env["DINKSTER_RUNTIME_PYTHON"] = str(Path(args.runtime_python).resolve())
+    ballast = None
+    if left_gib is not None:
+        ballast = subprocess.Popen(
+            [args.python, str(HERE / "ballast.py"), str(int(left_gib * (1 << 30)))],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        if not ballast.stdout.readline().startswith("ready"):
+            raise RuntimeError("the process that holds the rest of the card did not start")
+    pool = None
     out_dir = Path(tempfile.mkdtemp(prefix="comfy_fidelity_out_"))
     cmd = [args.python, "main.py", "--port", str(args.port), "--extra-model-paths-config", str(paths_yaml), "--output-directory", str(out_dir)]
     server = subprocess.Popen(cmd, cwd=str(Path(args.comfy_dir).resolve()), env=env, stdout=open(log_path, "w"), stderr=subprocess.STDOUT, start_new_session=True)
@@ -116,6 +149,9 @@ async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: s
                         break
                 else:
                     raise RuntimeError("the server closed the websocket before the prompt ended")
+            if side == "runtime" and args.pool_stats:
+                async with session.get(f"{base}/dinkster_runtime/pool_stats") as resp:
+                    pool = await resp.json()
     finally:
         if server.poll() is None:
             os.killpg(server.pid, signal.SIGTERM)
@@ -123,8 +159,11 @@ async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: s
                 server.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 os.killpg(server.pid, signal.SIGKILL)
+        if ballast is not None:
+            ballast.stdin.close()
+            ballast.wait()
     saved = load_file(out_dir / "fidelity.safetensors")
-    return [saved[f"tensor_{i}"].double().flatten() for i in range(len(saved))]
+    return [saved[f"tensor_{i}"].double().flatten() for i in range(len(saved))], pool
 
 
 def main() -> None:
@@ -140,6 +179,14 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=1064)
     ap.add_argument("--lora", help="LoRA file; its directory is added to the server's LoRA folders")
     ap.add_argument("--lora-strength", type=float, default=1.0)
+    ap.add_argument("--runtime-left-gib", type=float, action="append", default=[],
+                    help="also run the runtime side with this much device memory left; may be given more than once")
+    ap.add_argument("--context-windows", metavar="LENGTH,OVERLAP",
+                    help="every side samples in context windows over the latent's frames (ContextWindowsManual)")
+    ap.add_argument("--runtime-python", default=str(HERE.parent.parent / "python"),
+                    help="directory holding the dinkster_runtime package that goes with --ffi-lib")
+    ap.add_argument("--no-pool-stats", dest="pool_stats", action="store_false",
+                    help="for a library older than the device memory pool's statistics")
     ap.add_argument("--set", action="append", default=[], metavar="NODE.INPUT=VALUE", help="override a workflow input, JSON value")
     args = ap.parse_args()
 
@@ -170,17 +217,22 @@ def main() -> None:
         f"  custom_nodes: {HERE / 'custom_nodes'}\n" + lora_dirs
     )
 
+    windows = tuple(int(v) for v in args.context_windows.split(",")) if args.context_windows else None
     latents = {}
-    for side in ("reference", "comfy", "runtime"):
+    pools = {}
+    # (name in the receipt, side, device memory left)
+    runs = [("reference", "reference", None), ("comfy", "comfy", None), ("runtime", "runtime", None)]
+    runs += [(f"runtime_{left:g}gib_left", "runtime", left) for left in args.runtime_left_gib]
+    for name, side, left in runs:
         side_spec = json.loads(json.dumps(spec))
         if side == "reference":
             side_spec["prompt"][spec["model_loader"]]["inputs"][file_input] = args.reference
-        prompt = fidelity_prompt(side_spec, side, lora)
-        latents[side] = asyncio.run(run_side(args, prompt, paths_yaml, log_dir / f"{side}.server.log", side))
-        print(f"{side}: latent tensors of {[t.numel() for t in latents[side]]} values", flush=True)
+        prompt = fidelity_prompt(side_spec, side, lora, windows)
+        latents[name], pools[name] = asyncio.run(run_side(args, prompt, paths_yaml, log_dir / f"{name}.server.log", side, left))
+        print(f"{name}: latent tensors of {[t.numel() for t in latents[name]]} values", flush=True)
 
     result = {}
-    for side in ("comfy", "runtime"):
+    for side in [name for name, _, _ in runs[1:]]:
         result[side] = [
             {
                 "cosine_similarity": float(torch.dot(x, ref) / (x.norm() * ref.norm())),
@@ -197,6 +249,8 @@ def main() -> None:
         "reference_checkpoint": args.reference,
         "checkpoint": spec["prompt"][spec["model_loader"]]["inputs"][file_input],
         "lora": {"file": lora[0], "strength": lora[1]} if lora else None,
+        "context_windows": {"length": windows[0], "overlap": windows[1], "dim": 2} if windows else None,
+        "runtime_pool": {name: pool for name, pool in pools.items() if pool is not None},
         "seed": args.seed,
         "fidelity": result,
     }
