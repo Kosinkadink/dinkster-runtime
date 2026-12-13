@@ -223,6 +223,17 @@ impl PhysicalVmmPool {
         be.allocated_vram_bytes() + self.free_bytes(be)
     }
 
+    /// Device memory `be` holds beside `bytes` of it that the caller accounts for.
+    pub fn held_beside(&self, be: &CudaBackend, bytes: usize) -> usize {
+        be.allocated_vram_bytes().saturating_sub(bytes)
+    }
+
+    /// Bytes `be` holds beyond what its budget and the operating system's own budget for
+    /// the process allow with `headroom` to spare; holders give this much back.
+    pub fn pressure_deficit(&self, be: &CudaBackend, headroom: usize) -> usize {
+        be.vram_pressure_deficit(headroom)
+    }
+
     /// Bytes holders should give back so the driver has twice its floor, once the device
     /// has less than half of it free: what took the memory may take more.
     pub fn driver_deficit(&self, be: &CudaBackend) -> usize {

@@ -25,7 +25,8 @@ device memory left for weights. Then runs the single-step fidelity comparison
   equal when they differ by no more than the larger min-to-max spread of the per-run medians,
   as in `client.py`. At the further level the step time is reported.
 - `crates/dinkster-models/src/minimax_h3.rs` contains no `VmmAllocation::alloc` and no use of
-  free or budgeted device memory.
+  free or budgeted device memory, and the streamer, arena, and workspace code its path goes
+  through reads no budget, allocated, or free counter of the backend itself.
 
 The further level is worked out from the run at 8 GiB: the device memory the workflow
 holds beside the weights half way through the sampler, plus half a block and half the
@@ -74,9 +75,43 @@ DECODE_CLASSES = {"VAEDecode", "VAEDecodeAudio"}
 HELD = ("weights_bytes", "weight_ring_bytes", "workspace_bytes", "library_bytes", "exportable_bytes", "unclassified_bytes", "spare_bytes")
 
 
+# The code a model's path goes through reads the pool's figures. These files may not read
+# the backend's budget, allocated, or free counters themselves, outside the functions of the
+# staging-slot streamer, which a model whose blocks are in a weight arena does not reach
+# (the test checks per run that they were) and which devices that cannot map pages keep.
+SYSTEM_SOURCES = [
+    REPO / "crates" / "dinkster-nn" / "src" / "streamer.rs",
+    REPO / "crates" / "dinkster-nn" / "src" / "weight_arena.rs",
+    REPO / "crates" / "dinkster-hal" / "src" / "workspace.rs",
+]
+STAGING_SLOT_FUNCTIONS = {
+    "build", "from_arena_and_tail", "from_var_arena_and_tail", "remap_workspace",
+    "resume_staging_slots", "govern_staging_slots",
+}
+RAW_COUNTERS = re.compile(r"\b(vram_budget_bytes|allocated_vram_bytes|free_hardware_vram_bytes|vram_pressure_deficit)\s*\(")
+
+
+def raw_counter_reads(path: Path) -> list[str]:
+    """Functions of a system file, tests aside, that read the backend's counters themselves."""
+    found = []
+    function = None
+    for line in path.read_text().splitlines():
+        if line.startswith("mod tests"):
+            break
+        m = re.match(r"\s*(?:pub(?:\(crate\))? )?(?:unsafe )?fn (\w+)", line)
+        if m:
+            function = m.group(1)
+        if not line.lstrip().startswith("//") and RAW_COUNTERS.search(line) and function not in STAGING_SLOT_FUNCTIONS:
+            found.append(f"{path.name}:{function}")
+    return found
+
+
 def source_counts() -> dict[str, int]:
     text = MODEL_SOURCE.read_text()
-    return {name: len(pattern.findall(text)) for name, pattern in SOURCE_COUNTS.items()}
+    counts = {name: len(pattern.findall(text)) for name, pattern in SOURCE_COUNTS.items()}
+    reads = [r for path in SYSTEM_SOURCES for r in raw_counter_reads(path)]
+    counts["budget, allocated or free counters read on the arena's path" + (": " + ", ".join(sorted(set(reads))) if reads else "")] = len(reads)
+    return counts
 
 
 def block_sizes(checkpoint: Path) -> tuple[int, int]:
@@ -126,7 +161,7 @@ def main() -> None:
     counts = source_counts()
     for name, n in counts.items():
         if n:
-            failures.append(f"{MODEL_SOURCE.name} contains {n} of: {name}")
+            failures.append(f"source contains {n} of: {name}")
 
     common = [
         args.python, str(HERE / "client.py"), "--comfy-dir", args.comfy_dir, "--models-dir", args.models_dir,

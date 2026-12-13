@@ -1060,8 +1060,8 @@ impl BlockStreamer {
             let mut a = a.0.lock().unwrap();
             let beside = self
                 .backend
-                .allocated_vram_bytes()
-                .saturating_sub(a.held_bytes());
+                .pool()
+                .held_beside(&self.backend, a.held_bytes());
             a.set_shape((beside >> 26) as u64);
         }
     }
@@ -1504,6 +1504,11 @@ impl BlockStreamer {
             self.num_resident = a.resident_prefix();
             return Ok(a.held_bytes());
         }
+        self.resume_staging_slots(headroom_bytes)
+    }
+
+    /// `resume_from_pinned_host` for blocks outside a weight arena.
+    fn resume_staging_slots(&mut self, headroom_bytes: usize) -> Result<usize> {
         let Some((pbuf, all_spans, is_parked)) = &mut self.parked_mirror else {
             return Ok(0);
         };
@@ -1739,7 +1744,10 @@ impl BlockStreamer {
     }
 
     pub fn govern_wddm_spillover(&mut self, headroom_bytes: usize) -> Result<usize> {
-        let deficit = self.backend.vram_pressure_deficit(headroom_bytes);
+        let deficit = self
+            .backend
+            .pool()
+            .pressure_deficit(&self.backend, headroom_bytes);
         if let ResidentStorage::Paged(a) = &self.resident_storage {
             let mut a = a.0.lock().unwrap();
             if a.is_parked() {
@@ -1769,6 +1777,11 @@ impl BlockStreamer {
             self.residency_epoch = self.residency_epoch.wrapping_add(1);
             return Ok(prev_res.abs_diff(self.num_resident));
         }
+        self.govern_staging_slots(headroom_bytes, deficit)
+    }
+
+    /// `govern_wddm_spillover` for blocks outside a weight arena.
+    fn govern_staging_slots(&mut self, headroom_bytes: usize, deficit: usize) -> Result<usize> {
         if deficit > 0 {
             if self.num_resident == 0 {
                 return Ok(0);
