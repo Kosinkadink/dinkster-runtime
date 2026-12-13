@@ -1150,7 +1150,7 @@ impl BlockStreamer {
                 let mut unused = self.backend.free_device_bytes();
                 if unused < want {
                     // The lock is held, so this arena is not among the holders asked.
-                    self.backend.reclaim_vram(want - unused, true);
+                    self.backend.reclaim_vram_to_run(want - unused);
                     unused = self.backend.free_device_bytes();
                 }
                 a.resume(want.min(unused))?;
@@ -1586,7 +1586,7 @@ impl BlockStreamer {
             let wanted = a.total_bytes() + headroom_bytes;
             if wanted > unused {
                 // The lock is held, so this arena is not among the holders asked.
-                self.backend.reclaim_vram(wanted - unused, true);
+                self.backend.reclaim_vram_to_run(wanted - unused);
                 unused = self.backend.free_device_bytes();
             }
             let mut avail = unused.saturating_sub(headroom_bytes);

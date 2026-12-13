@@ -925,6 +925,12 @@ impl CudaBackend {
         self.pool.set_host_reclaimer(reclaimer);
     }
 
+    /// Sets the device memory kept free for the application the process shares the device
+    /// with; see `PhysicalVmmPool::set_host_reserve`.
+    pub fn set_host_reserve(&self, bytes: usize) {
+        self.pool.set_host_reserve(bytes);
+    }
+
     /// Asks for `bytes` to be freed and returns the bytes freed. See `VramReclaimer::reclaim`
     /// for `idle`. While a model runs on the backend (`idle` false) the host application is
     /// asked first: what it keeps loaded is not in use, and giving it up costs the running
@@ -934,6 +940,12 @@ impl CudaBackend {
     /// holders are asked then.
     pub fn reclaim_vram(&self, bytes: usize, idle: bool) -> usize {
         self.pool.reclaim_for(self, bytes, idle)
+    }
+
+    /// `reclaim_vram` for a model that is about to run and holds no addresses yet: the host
+    /// application is asked too, before the registered holders.
+    pub fn reclaim_vram_to_run(&self, bytes: usize) -> usize {
+        self.pool.reclaim_to_run(self, bytes)
     }
 
     /// How far the bytes held by `VmmAllocation`s rose above what they hold now since
