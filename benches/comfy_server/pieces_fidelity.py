@@ -36,6 +36,9 @@ from client import routed  # noqa: E402
 from fidelity import ancestors, run_side  # noqa: E402
 
 # Workflow key that routes a piece, and the saved tensor that is the piece's output.
+# The saved tensor that holds the latents of a workflow's keyframes, when it has any: the
+# video VAE's encode, compared from the run that routes the video VAE.
+KEYFRAME_LATENTS = 3
 PIECES = {"text_encoder": ("text_encoder_loader", 0), "video_vae": ("video_vae_loader", 1), "audio_vae": ("audio_vae_loader", 2)}
 
 
@@ -108,9 +111,14 @@ def main() -> None:
     reference, _ = run("comfy_pieces", [])
     result = {}
     pools = {}
-    for name, (key, index) in PIECES.items():
-        tensors, pools[name] = run(name, [key])
-        x, ref = tensors[index], reference[index]
+    comparisons = [(name, key, index) for name, (key, index) in PIECES.items()]
+    if len(reference) > KEYFRAME_LATENTS:
+        comparisons.append(("video_vae_keyframes", PIECES["video_vae"][0], KEYFRAME_LATENTS))
+    ran: dict[str, list[torch.Tensor]] = {}
+    for name, key, index in comparisons:
+        if key not in ran:
+            ran[key], pools[name] = run(name, [key])
+        x, ref = ran[key][index], reference[index]
         if x.numel() != ref.numel():
             raise SystemExit(f"{name}: {x.numel()} values against ComfyUI's {ref.numel()}")
         result[name] = {

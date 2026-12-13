@@ -741,6 +741,15 @@ def _get_ffi() -> ctypes.CDLL:
             ctypes.c_size_t,
         ]
         lib.dk_minimax_video_vae_decode_f32.restype = ctypes.c_int32
+        lib.dk_minimax_video_vae_encode_frame_f32.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+        ]
+        lib.dk_minimax_video_vae_encode_frame_f32.restype = ctypes.c_int32
         lib.dk_minimax_video_vae_mapped_vmm_bytes.argtypes = [ctypes.c_void_p]
         lib.dk_minimax_video_vae_mapped_vmm_bytes.restype = ctypes.c_size_t
         lib.dk_minimax_video_vae_is_parked.argtypes = [ctypes.c_void_p]
@@ -762,6 +771,21 @@ def _get_ffi() -> ctypes.CDLL:
         ctypes.c_size_t,
     ]
     lib.dk_qwen3vl_encoder_encode.restype = ctypes.c_int32
+    lib.dk_qwen3vl_encoder_encode_images.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_size_t,
+    ]
+    lib.dk_qwen3vl_encoder_encode_images.restype = ctypes.c_int32
     lib.dk_qwen3vl_encoder_cache_prefix.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_int64),
@@ -4653,6 +4677,28 @@ class DinksterMiniMaxVideoVaeDecoder:
     def __del__(self) -> None:
         self.close()
 
+    def encode_frame(self, pixels: Any) -> Any:
+        """Encodes one frame `[3, H, W]` with values in `[-1, 1]` to its normalized latent
+        `[1, 24, 1, H / 16, W / 16]`, float32 on the host."""
+        import torch
+
+        px = pixels.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        if px.ndim != 3 or px.shape[0] != 3 or px.shape[1] % 16 or px.shape[2] % 16:
+            raise ValueError(f"MiniMax-H3 frame has shape {tuple(px.shape)}, expected [3, H, W] with sides a multiple of 16")
+        height, width = int(px.shape[1]), int(px.shape[2])
+        out = torch.empty((1, 24, 1, height // 16, width // 16), dtype=torch.float32)
+        rc = self._lib.dk_minimax_video_vae_encode_frame_f32(
+            self._handle,
+            ctypes.cast(px.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            height,
+            width,
+            ctypes.cast(out.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            out.numel(),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_minimax_video_vae_encode_frame_f32")
+        return out
+
     def decode(self, latent: Any) -> Any:
         """Decodes a latent `[1, 24, T, H, W]` to frames `[1, frames, 16 * H, 16 * W, 3]`,
         float32 on the host."""
@@ -4753,6 +4799,50 @@ class DinksterQwen3VlEncoder:
         )
         if rc != 0:
             _raise_last_err(self._lib, "dk_qwen3vl_encoder_encode")
+        return out
+
+    def encode_images(
+        self,
+        token_ids: list[int],
+        modality_tags: list[int],
+        images: list[tuple[int, int, int, Any]],
+    ) -> Any:
+        """Encodes a prompt with images through the vision tower and the encoder.
+
+        Each image is `(index, grid_h, grid_w, patches)`: it stands at tokens `index..`,
+        one token per 2 by 2 patches, and `patches` is the processor's
+        `[grid_h * grid_w, 1536]` float tensor. The token ids at those positions are not read.
+        """
+        import torch
+
+        n = len(token_ids)
+        ids_t = torch.tensor(token_ids, dtype=torch.int64).contiguous()
+        tags_t = torch.tensor(modality_tags, dtype=torch.int64).contiguous()
+        count = len(images)
+        size_array = ctypes.c_size_t * count
+        index = size_array(*[int(im[0]) for im in images])
+        grid_h = size_array(*[int(im[1]) for im in images])
+        grid_w = size_array(*[int(im[2]) for im in images])
+        patches = torch.cat(
+            [im[3].to(device="cpu", dtype=torch.float32).reshape(-1) for im in images]
+        ).contiguous()
+        out = torch.empty((n, self.hidden_size), dtype=torch.float32)
+        rc = self._lib.dk_qwen3vl_encoder_encode_images(
+            self._handle,
+            ctypes.cast(ids_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
+            ctypes.cast(tags_t.data_ptr(), ctypes.POINTER(ctypes.c_int64)),
+            n,
+            count,
+            index,
+            grid_h,
+            grid_w,
+            ctypes.cast(patches.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            patches.numel(),
+            ctypes.cast(out.data_ptr(), ctypes.POINTER(ctypes.c_float)),
+            out.numel(),
+        )
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_qwen3vl_encoder_encode_images")
         return out
 
     def cache_prefix(

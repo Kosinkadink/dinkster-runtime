@@ -18,8 +18,10 @@ use dinkster_models::{
     },
     minimax_audio_vae::MiniMaxAudioVaeDecoder,
     minimax_video_vae::{decode_minimax_image_vae, MiniMaxVideoVaeDecoder},
+    minimax_video_vae_encode::MiniMaxVideoVaeFrameEncoder,
     nextdit::NextDiTEngine,
-    qwen3_vl::{Qwen3VlEncoder, Qwen3VlPrefixCache},
+    qwen3_vl::{Qwen3VlEncoder, Qwen3VlPrefixCache, VisionSpan},
+    qwen3_vl_vision::Qwen3VlVisionTower,
     qwen_image::QwenImageEngine,
     text_encoders::{ClipTextEngine, T5EncoderEngine},
     unet::{
@@ -3008,6 +3010,10 @@ pub unsafe extern "C" fn dk_minimax_image_vae_decode_f32(
 
 pub struct DkQwen3VlEncoderHandle {
     pub engine: Qwen3VlEncoder,
+    backend: Arc<CudaBackend>,
+    ckpt: String,
+    /// Loaded by the first prompt with images.
+    vision: Option<Qwen3VlVisionTower>,
 }
 
 pub struct DkQwen3VlPrefixHandle {
@@ -3025,7 +3031,12 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_create(
         }
         let ckpt = cstr_to_str(ckpt_path)?;
         let engine = Qwen3VlEncoder::load(&(*backend_h).backend, ckpt)?;
-        Ok(DkQwen3VlEncoderHandle { engine })
+        Ok(DkQwen3VlEncoderHandle {
+            engine,
+            backend: Arc::clone(&(*backend_h).backend),
+            ckpt: ckpt.to_string(),
+            vision: None,
+        })
     })();
     match res {
         Ok(h) => Box::into_raw(Box::new(h)),
@@ -3074,6 +3085,89 @@ pub unsafe extern "C" fn dk_qwen3vl_encoder_encode(
         if enc.hidden_states.len() != out_len {
             bail!(
                 "dk_qwen3vl_encoder_encode output len {} != expected {out_len}",
+                enc.hidden_states.len()
+            );
+        }
+        std::ptr::copy_nonoverlapping(enc.hidden_states.as_ptr(), out_hidden_f32_ptr, out_len);
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+/// Encodes a prompt with `num_images` images or frame pairs. Image `i` stands at tokens
+/// `image_index[i]..` and has `grid_h[i]` by `grid_w[i]` patches; `patches` holds every
+/// image's `[grid_h * grid_w, 1536]` normalized patch values one after another, in the
+/// processor's order. The vision tower runs each image and the encoder reads the result.
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_images(
+    h: *mut DkQwen3VlEncoderHandle,
+    token_ids_ptr: *const i64,
+    modality_tags_ptr: *const i64,
+    seq_len: usize,
+    num_images: usize,
+    image_index_ptr: *const usize,
+    grid_h_ptr: *const usize,
+    grid_w_ptr: *const usize,
+    patches_ptr: *const f32,
+    patches_len: usize,
+    out_hidden_f32_ptr: *mut f32,
+    out_len: usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null()
+            || token_ids_ptr.is_null()
+            || modality_tags_ptr.is_null()
+            || image_index_ptr.is_null()
+            || grid_h_ptr.is_null()
+            || grid_w_ptr.is_null()
+            || patches_ptr.is_null()
+            || out_hidden_f32_ptr.is_null()
+        {
+            bail!("Null pointer in dk_qwen3vl_encoder_encode_images");
+        }
+        let handle = &mut *h;
+        let ids = std::slice::from_raw_parts(token_ids_ptr, seq_len);
+        let tags = std::slice::from_raw_parts(modality_tags_ptr, seq_len);
+        let index = std::slice::from_raw_parts(image_index_ptr, num_images);
+        let grid_h = std::slice::from_raw_parts(grid_h_ptr, num_images);
+        let grid_w = std::slice::from_raw_parts(grid_w_ptr, num_images);
+        let patches = std::slice::from_raw_parts(patches_ptr, patches_len);
+        if handle.vision.is_none() {
+            handle.vision = Qwen3VlVisionTower::load(&handle.backend, &handle.ckpt)?;
+        }
+        let Some(tower) = handle.vision.as_mut() else {
+            bail!("{} has no vision tower, so it cannot encode a prompt with images", handle.ckpt);
+        };
+        let mut spans = Vec::with_capacity(num_images);
+        let mut at = 0usize;
+        for i in 0..num_images {
+            let len = grid_h[i] * grid_w[i] * 1536;
+            if at + len > patches.len() {
+                bail!("dk_qwen3vl_encoder_encode_images was given fewer patch values than its grids need");
+            }
+            let out = tower.encode(&patches[at..at + len], grid_h[i], grid_w[i])?;
+            at += len;
+            spans.push(VisionSpan {
+                index: index[i],
+                rows: grid_h[i] / 2,
+                cols: grid_w[i] / 2,
+                merged: out.merged,
+                deepstack: out.deepstack,
+            });
+        }
+        if at != patches.len() {
+            bail!("dk_qwen3vl_encoder_encode_images was given more patch values than its grids need");
+        }
+        let enc = handle.engine.encode_with_vision(ids, tags, &spans)?;
+        if enc.hidden_states.len() != out_len {
+            bail!(
+                "dk_qwen3vl_encoder_encode_images output len {} != expected {out_len}",
                 enc.hidden_states.len()
             );
         }
@@ -3172,7 +3266,10 @@ pub unsafe extern "C" fn dk_qwen3vl_park_to_host(
         if h.is_null() {
             bail!("Null DkQwen3VlEncoderHandle");
         }
-        let freed = (*h).engine.park_to_host()?;
+        let mut freed = (*h).engine.park_to_host()?;
+        if let Some(tower) = (*h).vision.as_mut() {
+            freed += tower.park_to_host()?;
+        }
         if !out_freed_bytes.is_null() {
             *out_freed_bytes = freed;
         }
@@ -3332,6 +3429,10 @@ pub unsafe extern "C" fn dk_minimax_audio_vae_park_to_host(
 
 pub struct DkMiniMaxVideoVaeHandle {
     pub decoder: MiniMaxVideoVaeDecoder,
+    backend: Arc<CudaBackend>,
+    ckpt: String,
+    /// Loaded by the first frame encoded.
+    encoder: Option<MiniMaxVideoVaeFrameEncoder>,
 }
 
 #[no_mangle]
@@ -3345,7 +3446,12 @@ pub unsafe extern "C" fn dk_minimax_video_vae_create(
         }
         let ckpt = cstr_to_str(ckpt_path)?;
         let decoder = MiniMaxVideoVaeDecoder::load(&(*backend_h).backend, ckpt)?;
-        Ok(DkMiniMaxVideoVaeHandle { decoder })
+        Ok(DkMiniMaxVideoVaeHandle {
+            decoder,
+            backend: Arc::clone(&(*backend_h).backend),
+            ckpt: ckpt.to_string(),
+            encoder: None,
+        })
     })();
     match res {
         Ok(h) => Box::into_raw(Box::new(h)),
@@ -3422,6 +3528,50 @@ pub unsafe extern "C" fn dk_minimax_video_vae_mapped_vmm_bytes(h: *const DkMiniM
         return 0;
     }
     (*h).decoder.mapped_vmm_bytes()
+        + (*h)
+            .encoder
+            .as_ref()
+            .map_or(0, MiniMaxVideoVaeFrameEncoder::mapped_vmm_bytes)
+}
+
+/// Encodes one frame `[3, height, width]` with values in `[-1, 1]` to its normalized latent
+/// `[24, height / 16, width / 16]`, as a keyframe is encoded.
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_video_vae_encode_frame_f32(
+    h: *mut DkMiniMaxVideoVaeHandle,
+    pixels_ptr: *const f32,
+    height: usize,
+    width: usize,
+    out_ptr: *mut f32,
+    out_len: usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() || pixels_ptr.is_null() || out_ptr.is_null() {
+            bail!("Null pointer in dk_minimax_video_vae_encode_frame_f32");
+        }
+        let handle = &mut *h;
+        if handle.encoder.is_none() {
+            handle.encoder = Some(MiniMaxVideoVaeFrameEncoder::load(&handle.backend, &handle.ckpt)?);
+        }
+        let encoder = handle.encoder.as_mut().unwrap();
+        let pixels = std::slice::from_raw_parts(pixels_ptr, 3 * height * width);
+        let latent = encoder.encode_frame(pixels, height, width)?;
+        if latent.len() != out_len {
+            bail!(
+                "dk_minimax_video_vae_encode_frame_f32 output len {} != expected {out_len}",
+                latent.len()
+            );
+        }
+        std::ptr::copy_nonoverlapping(latent.as_ptr(), out_ptr, out_len);
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
 }
 
 #[no_mangle]
@@ -3429,7 +3579,13 @@ pub unsafe extern "C" fn dk_minimax_video_vae_is_parked(h: *const DkMiniMaxVideo
     if h.is_null() {
         return 0;
     }
-    i32::from((*h).decoder.is_parked())
+    i32::from(
+        (*h).decoder.is_parked()
+            && (*h)
+                .encoder
+                .as_ref()
+                .map_or(true, MiniMaxVideoVaeFrameEncoder::is_parked),
+    )
 }
 
 #[no_mangle]
@@ -3441,7 +3597,10 @@ pub unsafe extern "C" fn dk_minimax_video_vae_park_to_host(
         if h.is_null() {
             bail!("Null DkMiniMaxVideoVaeHandle");
         }
-        let freed = (*h).decoder.park_to_host()?;
+        let mut freed = (*h).decoder.park_to_host()?;
+        if let Some(encoder) = (*h).encoder.as_mut() {
+            freed += encoder.park_to_host()?;
+        }
         if !out_freed_bytes.is_null() {
             *out_freed_bytes = freed;
         }

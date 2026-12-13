@@ -11,8 +11,8 @@
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, ManagedWorkspace};
 use dinkster_kernels::{
-    dk_cast_bf16_to_f32, dk_kv_cache_write_prefill_bf16, dk_qk_rms_rope_split_half_bf16,
-    flash_attn_bf16_checked, EpilogueMode, InputAct,
+    dk_add_inplace_bf16, dk_cast_bf16_to_f32, dk_kv_cache_write_prefill_bf16,
+    dk_qk_rms_rope_split_half_bf16, flash_attn_bf16_checked, EpilogueMode, InputAct,
 };
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
 use dinkster_nn::{
@@ -298,6 +298,103 @@ fn build_rope_tables_1d_range(
     (cos_tab, sin_tab)
 }
 
+/// The embeddings of one image or frame pair in a prompt, as the vision tower returns them.
+/// They replace the `rows * cols` token embeddings from `index` on.
+#[derive(Debug, Clone)]
+pub struct VisionSpan {
+    pub index: usize,
+    /// The image's grid after patch merging.
+    pub rows: usize,
+    pub cols: usize,
+    /// `[rows * cols, hidden_size]`.
+    pub merged: Vec<f32>,
+    /// One `[rows * cols, hidden_size]` per DeepStack merger; entry `i` is added to the
+    /// image's positions after layer `i`.
+    pub deepstack: Vec<Vec<f32>>,
+}
+
+impl VisionSpan {
+    fn size(&self) -> usize {
+        self.rows * self.cols
+    }
+}
+
+/// Rotary pairs that turn by time, row and column position in a prompt with images.
+const MROPE_SECTIONS: [usize; 3] = [24, 20, 20];
+
+/// Time, row and column position of every token of a prompt of `seq_len` tokens with the
+/// images `spans`, in prompt order: text counts on in all three, an image keeps one time
+/// position and counts its rows and columns, and the text after it continues past the
+/// larger side of the image.
+fn mrope_positions(seq_len: usize, spans: &[VisionSpan]) -> [Vec<f32>; 3] {
+    let mut pos: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.0f32; seq_len]);
+    let mut offset = 0i64;
+    for (n, e) in spans.iter().enumerate() {
+        let start = e.index;
+        let end = start + e.size();
+        if n == 0 {
+            for axis in &mut pos {
+                for (i, p) in axis[..start].iter_mut().enumerate() {
+                    *p = i as f32;
+                }
+            }
+        }
+        let len_max = e.rows.max(e.cols) as i64;
+        let after = start as i64 + len_max + offset;
+        for axis in &mut pos {
+            for (i, p) in axis[end..].iter_mut().enumerate() {
+                *p = (after + i as i64) as f32;
+            }
+        }
+        let first = start as i64 + offset;
+        for i in 0..e.size() {
+            pos[0][start + i] = first as f32;
+            pos[1][start + i] = (first + (i / e.cols) as i64) as f32;
+            pos[2][start + i] = (first + (i % e.cols) as i64) as f32;
+        }
+        offset += len_max - e.size() as i64;
+    }
+    pos
+}
+
+/// Rotary tables for a prompt with images: every pair turns by the time position, except
+/// that among the first `3 * MROPE_SECTIONS[1]` pairs every third from the second turns by
+/// the row, and among the first `3 * MROPE_SECTIONS[2]` every third from the third by the
+/// column.
+fn build_mrope_tables(
+    seq_len: usize,
+    spans: &[VisionSpan],
+    head_dim: usize,
+    rope_theta: f32,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let pairs = head_dim / 2;
+    if MROPE_SECTIONS.iter().sum::<usize>() != pairs {
+        bail!(
+            "a prompt with images needs a head of {} rotary pairs, this encoder has {pairs}",
+            MROPE_SECTIONS.iter().sum::<usize>()
+        );
+    }
+    let pos = mrope_positions(seq_len, spans);
+    let axis_of = |p: usize| match p % 3 {
+        1 if p < 3 * MROPE_SECTIONS[1] => 1,
+        2 if p < 3 * MROPE_SECTIONS[2] => 2,
+        _ => 0,
+    };
+    let mut cos_tab = vec![0.0f32; seq_len * pairs];
+    let mut sin_tab = vec![0.0f32; seq_len * pairs];
+    for p in 0..pairs {
+        let exp = (2 * p) as f64 / (head_dim as f64);
+        let inv_freq = (1.0f64 / (rope_theta as f64).powf(exp)) as f32;
+        let axis = &pos[axis_of(p)];
+        for s in 0..seq_len {
+            let ang = axis[s] * inv_freq;
+            cos_tab[s * pairs + p] = ang.cos();
+            sin_tab[s * pairs + p] = ang.sin();
+        }
+    }
+    Ok((cos_tab, sin_tab))
+}
+
 fn pack_qwen_block(
     st: &SafetensorsFile,
     arch: &QwenEncoderArch,
@@ -425,7 +522,19 @@ impl Qwen3VlEncoder {
     }
 
     pub fn encode(&mut self, token_ids: &[i64], token_tags: &[i64]) -> Result<TextEncodeOutput> {
-        let (out, _) = self.encode_internal(token_ids, token_tags, None, false)?;
+        let (out, _) = self.encode_internal(token_ids, token_tags, None, false, &[])?;
+        Ok(out)
+    }
+
+    /// `encode` for a prompt with images: `spans` gives, in prompt order, what the vision
+    /// tower returned for each. The token ids at an image's positions are not read.
+    pub fn encode_with_vision(
+        &mut self,
+        token_ids: &[i64],
+        token_tags: &[i64],
+        spans: &[VisionSpan],
+    ) -> Result<TextEncodeOutput> {
+        let (out, _) = self.encode_internal(token_ids, token_tags, None, false, spans)?;
         Ok(out)
     }
 
@@ -434,7 +543,7 @@ impl Qwen3VlEncoder {
         prefix_ids: &[i64],
         prefix_tags: &[i64],
     ) -> Result<Qwen3VlPrefixCache> {
-        let (out, kv_opt) = self.encode_internal(prefix_ids, prefix_tags, None, true)?;
+        let (out, kv_opt) = self.encode_internal(prefix_ids, prefix_tags, None, true, &[])?;
         Ok(Qwen3VlPrefixCache {
             prefix_token_ids: out.token_ids,
             prefix_token_tags: out.token_tags,
@@ -460,7 +569,8 @@ impl Qwen3VlEncoder {
                 seq_len: prefix.prefix_token_ids.len(),
             });
         }
-        let (suf_out, _) = self.encode_internal(suffix_ids, suffix_tags, Some(prefix), false)?;
+        let (suf_out, _) =
+            self.encode_internal(suffix_ids, suffix_tags, Some(prefix), false, &[])?;
         let total_len = prefix.prefix_token_ids.len() + suf_out.seq_len;
         let mut token_ids = Vec::with_capacity(total_len);
         token_ids.extend_from_slice(&prefix.prefix_token_ids);
@@ -485,6 +595,7 @@ impl Qwen3VlEncoder {
         token_tags: &[i64],
         prefix: Option<&Qwen3VlPrefixCache>,
         capture_kv: bool,
+        vision: &[VisionSpan],
     ) -> Result<(TextEncodeOutput, Option<Vec<(Vec<u8>, Vec<u8>)>>)> {
         if self.parked {
             self.resume_on_gpu(0)?;
@@ -503,8 +614,44 @@ impl Qwen3VlEncoder {
         let max_k = self.arch.intermediate_size.max(d).max(q_dim);
         let max_n = (2 * self.arch.intermediate_size).max(qkv_dim).max(d);
 
-        let embed_bf16 = gather_embeddings_bf16(&self.st, &self.arch, token_ids)?;
+        let mut embed_bf16 = gather_embeddings_bf16(&self.st, &self.arch, token_ids)?;
         let align = |x: usize| (x + 255) & !255;
+
+        if !vision.is_empty() && (prefix.is_some() || capture_kv) {
+            bail!("a prompt with images cannot be encoded against a cached prefix");
+        }
+        let deepstack_layers = vision.first().map_or(0, |e| e.deepstack.len());
+        let vision_tokens: usize = vision.iter().map(VisionSpan::size).sum();
+        let mut next_free = 0usize;
+        for e in vision {
+            if e.index < next_free || e.index + e.size() > seq_len {
+                bail!("the images of a prompt overlap or run past its {seq_len} tokens");
+            }
+            next_free = e.index + e.size();
+            if e.merged.len() != e.size() * d
+                || e.deepstack.len() != deepstack_layers
+                || e.deepstack.iter().any(|l| l.len() != e.size() * d)
+            {
+                bail!(
+                    "an image's embeddings do not match its grid of {} by {} and width {d}",
+                    e.rows,
+                    e.cols
+                );
+            }
+            embed_bf16[e.index * d * 2..(e.index + e.size()) * d * 2]
+                .copy_from_slice(&crate::qwen3_vl_vision::to_bf16_bytes(&e.merged));
+        }
+        if deepstack_layers > self.arch.num_layers {
+            bail!("more DeepStack layers than the encoder has layers");
+        }
+        // Layer by layer, the rows every image adds at its positions.
+        let mut deepstack_bf16 = Vec::with_capacity(deepstack_layers * vision_tokens * d * 2);
+        for layer in 0..deepstack_layers {
+            for e in vision {
+                deepstack_bf16
+                    .extend_from_slice(&crate::qwen3_vl_vision::to_bf16_bytes(&e.deepstack[layer]));
+            }
+        }
 
         let off_h = 0usize;
         let off_qkv = align(off_h + seq_len * d * 2);
@@ -524,18 +671,26 @@ impl Qwen3VlEncoder {
             256
         };
         let off_v_full = align(off_k_full + kv_buf_bytes);
-        let total_ws = align(off_v_full + kv_buf_bytes);
+        let off_deepstack = align(off_v_full + kv_buf_bytes);
+        let total_ws = align(off_deepstack + deepstack_bf16.len().max(256));
 
         self.ws.fit(total_ws)?;
         let ws = &self.ws;
         let stream = self.backend.compute_stream();
         ws.copy_from_host_async(off_h, &embed_bf16, stream)?;
-        let (cos_tab, sin_tab) = build_rope_tables_1d_range(
-            prefix_len,
-            seq_len,
-            self.arch.head_dim,
-            self.arch.rope_theta,
-        );
+        if !deepstack_bf16.is_empty() {
+            ws.copy_from_host_async(off_deepstack, &deepstack_bf16, stream)?;
+        }
+        let (cos_tab, sin_tab) = if vision.is_empty() {
+            build_rope_tables_1d_range(
+                prefix_len,
+                seq_len,
+                self.arch.head_dim,
+                self.arch.rope_theta,
+            )
+        } else {
+            build_mrope_tables(seq_len, vision, self.arch.head_dim, self.arch.rope_theta)?
+        };
         ws.upload_slice(off_cos, &cos_tab, stream)?;
         ws.upload_slice(off_sin, &sin_tab, stream)?;
 
@@ -747,6 +902,19 @@ impl Qwen3VlEncoder {
                 h_ptr,
                 &scratch,
             )?;
+
+            if i < deepstack_layers {
+                let mut row = i * vision_tokens;
+                for e in vision {
+                    dk_add_inplace_bf16(
+                        ws.ptr_offset(off_h + e.index * d * 2),
+                        ws.ptr_offset(off_deepstack + row * d * 2),
+                        (e.size() * d) as i64,
+                        s_ptr,
+                    );
+                    row += e.size();
+                }
+            }
 
             Ok(())
         })?;

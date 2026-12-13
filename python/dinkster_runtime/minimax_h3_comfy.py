@@ -6,16 +6,15 @@ ComfyUI's tokenizer is kept: it is host code and holds no device memory. The enc
 weights and workspace come from the device memory pool, and the encoder is entered in
 ComfyUI's list of loaded models so that ComfyUI can ask it to give memory back.
 
-A prompt with pictures or video needs the encoder's vision tower, which the runtime does not
-have yet. Such a prompt is encoded by ComfyUI's own encoder, and that is logged each time.
+A prompt with pictures or video frames runs the encoder's vision tower in the runtime too.
+ComfyUI's host code resizes, normalizes and cuts each image into patches.
 
 `route_minimax_h3_audio_vae` and `route_minimax_h3_video_vae` return objects ComfyUI's nodes
-use as a `comfy.sd.VAE` whose `decode` is the runtime's. Encoding and tiled decoding stay
-ComfyUI's.
+use as a `comfy.sd.VAE` whose `decode` is the runtime's, and for the video VAE the `encode`
+of a single frame. Tiled decoding and the encoding of a clip stay ComfyUI's.
 """
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +32,10 @@ from .patcher import (
 TOKEN_KEY = "qwen3vl_32b"
 # Tag of a text position for the diffusion model's AdaLN; vision positions are 0.
 TEXT_TAG = 1
+VISION_TAG = 0
+# Stands at an image's positions in the token ids; the encoder reads the image's
+# embeddings there instead.
+PAD_TOKEN = 151643
 
 
 class _RuntimeEncoder:
@@ -43,9 +46,11 @@ class _RuntimeEncoder:
         self.encoder = DinksterQwen3VlEncoder(backend, checkpoint_path)
         self.is_parked = False
 
-    def encode(self, token_ids: list[int]) -> Any:
+    def encode(self, token_ids: list[int], tags: list[int], images: list[tuple[int, int, int, Any]]) -> Any:
         self.is_parked = False
-        return self.encoder.encode(token_ids, [TEXT_TAG] * len(token_ids))
+        if images:
+            return self.encoder.encode_images(token_ids, tags, images)
+        return self.encoder.encode(token_ids, tags)
 
     def park_to_host(self) -> int:
         freed = self.encoder.park_to_host()
@@ -73,14 +78,48 @@ class _CondStageModel:
         # The MiniMax-H3 tokenizer returns one section and no weights.
         if len(sections) != 1:
             raise ValueError(f"MiniMax-H3 prompt has {len(sections)} token sections, expected 1")
-        token_ids = [int(entry[0]) for entry in sections[0]]
-        hidden = self._engine.encode(token_ids)
-        tags = torch.full((len(token_ids),), TEXT_TAG, dtype=torch.long)
-        return hidden.unsqueeze(0), None, {"minimax_token_tags": tags}
+        token_ids: list[int] = []
+        images: list[tuple[int, int, int, Any]] = []
+        for entry in sections[0]:
+            token = entry[0]
+            if isinstance(token, dict):
+                patches, grid_h, grid_w = _image_patches(token)
+                images.append((len(token_ids), grid_h, grid_w, patches))
+                token_ids.extend([PAD_TOKEN] * (grid_h * grid_w // 4))
+            else:
+                token_ids.append(int(token))
+        # An image is tagged as video together with the vision start and end tokens
+        # around it, as comfy.text_encoders.minimax.token_tags_from_embeds_info tags it.
+        tags = [TEXT_TAG] * len(token_ids)
+        for index, grid_h, grid_w, _ in images:
+            end = index + grid_h * grid_w // 4 + 1
+            tags[max(0, index - 1):end] = [VISION_TAG] * (min(end, len(tags)) - max(0, index - 1))
+        hidden = self._engine.encode(token_ids, tags, images)
+        return hidden.unsqueeze(0), None, {"minimax_token_tags": torch.tensor(tags, dtype=torch.long)}
 
 
-def _has_vision(tokens: dict[str, Any]) -> bool:
-    return any(isinstance(entry[0], dict) for section in tokens.get(TOKEN_KEY, []) for entry in section)
+def _image_patches(entry: dict[str, Any]) -> tuple[Any, int, int]:
+    """The normalized patches of one image or frame pair of a prompt and its patch grid.
+
+    Resizing, normalizing and cutting into patches is ComfyUI's own host code, so the
+    vision tower is given exactly what ComfyUI's would be.
+    """
+    import comfy.text_encoders.minimax as minimax
+    import comfy.text_encoders.qwen_vl as qwen_vl
+
+    if entry.get("type") != "image":
+        raise ValueError(f"a MiniMax-H3 prompt entry of type {entry.get('type')!r} is not supported through dinkster-runtime")
+    data = entry["data"].to(device="cpu")
+    if entry.get("minimax_video_block", False):
+        patches, grid = minimax.process_video_block(data)
+    else:
+        patches, grid = qwen_vl.process_qwen2vl_images(
+            data, patch_size=16, image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5]
+        )
+    frames, grid_h, grid_w = (int(v) for v in grid[0])
+    if frames != 1:
+        raise ValueError(f"a MiniMax-H3 image of {frames} temporal patches is not supported through dinkster-runtime")
+    return patches, grid_h, grid_w
 
 
 def route_minimax_h3_text_encoder(
@@ -89,10 +128,9 @@ def route_minimax_h3_text_encoder(
     *,
     backend: DinksterBackend | None = None,
 ) -> Any:
-    """Returns a `comfy.sd.CLIP` whose text-only prompts are encoded by dinkster-runtime.
+    """Returns a `comfy.sd.CLIP` whose prompts are encoded by dinkster-runtime.
 
-    `clip` is ComfyUI's own MiniMax-H3 `CLIP` for `checkpoint_path`: its tokenizer is used,
-    and its encoder runs prompts that carry pictures or video.
+    `clip` is ComfyUI's own MiniMax-H3 `CLIP` for `checkpoint_path`; its tokenizer is used.
     """
     import comfy.model_management as mm
     import comfy.sd
@@ -121,12 +159,6 @@ def route_minimax_h3_text_encoder(
             residency = _comfy_engine_residency(mm, engine, load_device, offload_device)
             mm.free_memory(0, load_device, keep_loaded=[residency])
             return self.patcher
-
-        def encode_from_tokens(self, tokens: dict[str, Any], return_pooled: Any = False, return_dict: bool = False) -> Any:
-            if _has_vision(tokens):
-                logging.info("dinkster-runtime: this MiniMax-H3 prompt carries pictures or video; ComfyUI's own text encoder runs it")
-                return clip.encode_from_tokens(tokens, return_pooled=return_pooled, return_dict=return_dict)
-            return super().encode_from_tokens(tokens, return_pooled=return_pooled, return_dict=return_dict)
 
     routed = RoutedClip(no_init=True)
     routed.patcher = clip.patcher
@@ -194,10 +226,31 @@ def route_minimax_h3_video_vae(
 ) -> Any:
     """Returns a `comfy.sd.VAE` like `vae`, ComfyUI's own MiniMax-H3 video VAE for
     `checkpoint_path`, whose `decode` is run by dinkster-runtime: `[B, 24, T, H, W]` to
-    `[B, frames, 16 * H, 16 * W, 3]`. Encoding keyframes stays ComfyUI's."""
+    `[B, frames, 16 * H, 16 * W, 3]`, and whose `encode` of a single frame, as a keyframe is
+    encoded, is too. A clip of several frames is encoded by ComfyUI's own encoder, and that
+    is logged each time."""
+    import logging
+
     import comfy.model_management as mm
 
     read_file_ahead(checkpoint_path)
     if backend is None:
         backend = _device_backend(mm, vae.device)
-    return _route_vae_decode(mm, vae, DinksterMiniMaxVideoVaeDecoder(backend, checkpoint_path))
+    engine = DinksterMiniMaxVideoVaeDecoder(backend, checkpoint_path)
+    routed = _route_vae_decode(mm, vae, engine)
+
+    def encode(pixel_samples: Any) -> Any:
+        # `[frames, H, W, C]` in `[0, 1]`, cropped and scaled as comfy.sd.VAE.encode does.
+        pixels = vae.vae_encode_crop_pixels(pixel_samples)
+        if pixels.ndim != 4 or pixels.shape[0] != 1 or pixels.shape[-1] != 3:
+            logging.warning(
+                "dinkster-runtime: MiniMax-H3 video VAE input of shape %s is not a single frame; ComfyUI's own encoder runs it",
+                tuple(pixel_samples.shape),
+            )
+            return vae.encode(pixel_samples)
+        _comfy_engine_residency(mm, engine, vae.device, vae.patcher.offload_device)
+        frame = vae.process_input(pixels.movedim(-1, 1))[0]
+        return engine.encode_frame(frame).to(device=vae.output_device, dtype=vae.vae_output_dtype())
+
+    routed.encode = encode
+    return routed

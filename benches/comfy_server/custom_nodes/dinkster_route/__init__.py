@@ -123,7 +123,8 @@ class DinksterSaveWorkflowTensors:
     """Saves a workflow's conditioning, decoded frames and decoded audio for
     `benches/comfy_server/pieces_fidelity.py`, in the file format of
     `DinksterSaveLatentTensors`: `tensor_0` the conditioning, `tensor_1` the frames,
-    `tensor_2` the waveform."""
+    `tensor_2` the waveform, and when the conditioning carries keyframes `tensor_3`, their
+    latents one after another."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -145,6 +146,11 @@ class DinksterSaveWorkflowTensors:
         from safetensors.torch import save_file
 
         tensors = [conditioning[0][0], images, audio["waveform"]]
+        keyframes = conditioning[0][1].get("minimax_keyframes") or []
+        if keyframes:
+            import torch
+
+            tensors.append(torch.cat([k["latent"].detach().float().cpu().reshape(-1) for k in keyframes]))
         save_file(
             {f"tensor_{i}": t.detach().float().cpu().contiguous() for i, t in enumerate(tensors)},
             os.path.join(folder_paths.get_output_directory(), filename),

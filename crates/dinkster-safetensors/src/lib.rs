@@ -979,7 +979,9 @@ impl SafetensorsFile {
                     (w_meta.shape[1] * 8) / bits.max(1)
                 }
             }
-            _ => w_meta.shape[1],
+            // A convolution whose kernel is its stride is a linear layer over the flattened
+            // patch, so every dimension after the first counts as input.
+            _ => w_meta.shape[1..].iter().product(),
         };
         Ok((out_features, in_features))
     }
