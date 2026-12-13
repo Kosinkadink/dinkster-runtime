@@ -28,6 +28,10 @@ use std::sync::atomic::AtomicU64;
 /// Size of the pages large allocations are made of.
 pub const POOL_PAGE_BYTES: usize = 32 << 20;
 
+/// Device memory left for the driver, which allocates for captured graphs and library
+/// handles outside the pool; a graph launch fails when it finds none.
+pub const DRIVER_FLOOR: usize = 64 << 20;
+
 /// What a span of device memory is held for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -212,6 +216,17 @@ impl PhysicalVmmPool {
             .min(be.free_hardware_vram_bytes())
     }
 
+    /// Bytes holders should give back so the driver has twice its floor, once the device
+    /// has less than half of it free: what took the memory may take more.
+    pub fn driver_deficit(&self, be: &CudaBackend) -> usize {
+        let free = be.free_hardware_vram_bytes();
+        if free >= DRIVER_FLOOR / 2 {
+            0
+        } else {
+            2 * DRIVER_FLOOR - free
+        }
+    }
+
     pub fn stats(&self) -> PoolStats {
         let (held, spare_bytes, peak_bytes) = {
             let st = self.state.lock().unwrap();
@@ -235,6 +250,19 @@ impl PhysicalVmmPool {
             ctx: ctx_key(be),
             reclaimer,
         });
+    }
+
+    /// Bytes `be`'s holders keep off the device for lack of room.
+    pub fn waiting_bytes(&self, be: &CudaBackend) -> usize {
+        let ctx = ctx_key(be);
+        let holders: Vec<Arc<dyn VramReclaimer>> = {
+            let list = self.holders.lock().unwrap();
+            list.iter()
+                .filter(|h| h.ctx == ctx)
+                .filter_map(|h| h.reclaimer.upgrade())
+                .collect()
+        };
+        holders.iter().map(|h| h.waiting_bytes()).sum()
     }
 
     pub(crate) fn set_host_reclaimer(&self, reclaimer: Option<HostReclaimer>) {
@@ -662,6 +690,18 @@ pub(crate) struct PoolSpan {
     pub(crate) mapped_bytes: usize,
     usage: PoolUse,
     backing: SpanBacking,
+}
+
+impl PoolSpan {
+    /// A span that holds nothing.
+    pub(crate) fn empty(usage: PoolUse) -> Self {
+        Self {
+            ptr: std::ptr::null_mut(),
+            mapped_bytes: 0,
+            usage,
+            backing: SpanBacking::Paged(Vec::new()),
+        }
+    }
 }
 
 #[cfg(test)]

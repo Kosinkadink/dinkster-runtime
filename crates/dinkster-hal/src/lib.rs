@@ -59,6 +59,9 @@ pub mod pool;
 pub use pool::{PhysicalVmmPool, PoolStats, PoolUse, POOL_PAGE_BYTES};
 use pool::PoolSpan;
 
+mod workspace;
+pub use workspace::ManagedWorkspace;
+
 pub mod vtable;
 pub use vtable::{
     active_hal_vtable, active_thread_backend_kind, bind_thread_backend_kind, hal_vtable_for,
@@ -507,6 +510,12 @@ pub trait VramReclaimer: Send + Sync {
     /// says no model is running on the backend, so memory that running code may hold addresses
     /// of can go too.
     fn reclaim(&self, bytes: usize, idle: bool) -> usize;
+
+    /// Bytes this holder keeps off the device for lack of room and would bring back if it
+    /// had it.
+    fn waiting_bytes(&self) -> usize {
+        0
+    }
 }
 
 unsafe impl Send for CudaBackend {}
@@ -1307,6 +1316,22 @@ unsafe impl Sync for VmmAllocation {}
 impl VmmAllocation {
     pub fn alloc(backend: &Arc<CudaBackend>, bytes: usize) -> Result<Self> {
         Self::alloc_for(backend, bytes, PoolUse::Unclassified)
+    }
+
+    /// An allocation that holds nothing, for an owner that maps it later.
+    pub(crate) fn unmapped(backend: &Arc<CudaBackend>, usage: PoolUse) -> Self {
+        Self {
+            backend: Arc::clone(backend),
+            ptr: std::ptr::null_mut(),
+            req_bytes: 0,
+            mapped_bytes: 0,
+            span: PoolSpan::empty(usage),
+        }
+    }
+
+    #[inline]
+    pub fn backend(&self) -> &Arc<CudaBackend> {
+        &self.backend
     }
 
     /// Allocates `bytes` that the pool counts under `usage`.

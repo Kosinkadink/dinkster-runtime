@@ -255,15 +255,7 @@ impl BlockStreamer {
         let aligned_caps: Vec<usize> = block_caps_bytes.iter().map(|&c| align_vmm(c)).collect();
         let total_all_aligned: usize = aligned_caps.iter().sum();
 
-        let used_now = backend.allocated_vram_bytes();
-        let budget = backend.vram_budget_bytes();
-        let budget_avail = budget
-            .saturating_sub(used_now)
-            .saturating_sub(headroom_bytes);
-        let hw_avail = backend
-            .free_hardware_vram_bytes()
-            .saturating_sub(headroom_bytes);
-        let avail = budget_avail.min(hw_avail);
+        let avail = backend.free_device_bytes().saturating_sub(headroom_bytes);
 
         if let Some(built) = Self::build_paged(
             backend,
@@ -1432,11 +1424,7 @@ impl BlockStreamer {
             if !a.is_parked() {
                 return Ok(0);
             }
-            let unused = self
-                .backend
-                .vram_budget_bytes()
-                .saturating_sub(self.backend.allocated_vram_bytes())
-                .min(self.backend.free_hardware_vram_bytes());
+            let unused = self.backend.free_device_bytes();
             let mut avail = unused.saturating_sub(headroom_bytes);
             // The headroom is a cushion for later allocations; running with none is better
             // than refusing to run.
@@ -2402,7 +2390,8 @@ mod tests {
 
     /// A model's blocks read back as packed whether it was loaded into less memory than it
     /// needs, grew into memory that freed up, gave memory back to another allocation, was
-    /// parked and resumed into more, made room while fully resident, squeezed by a budget cut
+    /// parked and resumed into more, made room for a workspace while fully resident and took
+    /// back what the workspace returned, squeezed by a budget cut
     /// between passes, loaded whole and resumed into less, or loaded with no room to run and
     /// resumed into some; it never holds more than the budget, and a park returns everything.
     #[test]
@@ -2472,9 +2461,20 @@ mod tests {
         let held = s.all_resident_ptrs().unwrap();
         assert!(VmmAllocation::alloc(&be, 256 * mib).is_err());
         drop(held);
-        let workspace = VmmAllocation::alloc(&be, 256 * mib).unwrap();
+        let mut workspace = dinkster_hal::ManagedWorkspace::new(&be);
+        assert!(workspace.fit(256 * mib).unwrap());
         assert_pass_reads_every_block(&mut s, &lens);
         assert!(s.num_resident() < caps.len());
+        // A workspace keeps its address for work that needs a little less, gives memory
+        // back for work that needs much less while weights wait for it, and is refused
+        // only when the weights can give no more.
+        let streaming = s.mapped_vmm_bytes();
+        assert!(!workspace.fit(250 * mib).unwrap());
+        assert!(workspace.fit(64 * mib).unwrap());
+        assert_pass_reads_every_block(&mut s, &lens);
+        assert!(s.mapped_vmm_bytes() > streaming);
+        assert!(workspace.fit(4 << 30).is_err());
+        assert_pass_reads_every_block(&mut s, &lens);
         drop(workspace);
 
         be.set_budget_bytes(base + 400 * mib);

@@ -23,9 +23,7 @@ use dinkster_hal::{VmmRing, VmmSpanRange, VramReclaimer};
 const DEFAULT_PAGE_MIB: usize = 32;
 const DEFAULT_LOOKAHEAD_MIB: usize = 128;
 const DEFAULT_SLACK_MIB: usize = 0;
-/// Device memory left for the driver, which allocates for captured graphs and library
-/// handles outside the backend's accounting; a graph launch fails when it finds none.
-const DRIVER_FLOOR: usize = 64 << 20;
+use dinkster_hal::pool::DRIVER_FLOOR;
 
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -162,6 +160,13 @@ impl VramReclaimer for SharedArena {
         match self.0.try_lock() {
             Ok(mut arena) => arena.reclaim(bytes, idle),
             Err(_) => 0,
+        }
+    }
+
+    fn waiting_bytes(&self) -> usize {
+        match self.0.try_lock() {
+            Ok(arena) if !arena.parked => arena.streamed_bytes(),
+            _ => 0,
         }
     }
 }
@@ -775,22 +780,13 @@ impl WeightArena {
         self.epoch
     }
 
-    /// Device memory nothing holds, as the smaller of what the budget and the device allow.
-    fn unused_device_bytes(&self) -> usize {
-        self.backend
-            .vram_budget_bytes()
-            .saturating_sub(self.backend.allocated_vram_bytes())
-            .min(self.backend.free_hardware_vram_bytes())
-    }
 
-    /// Bytes to give back so the driver has twice its floor, once the device has less than
-    /// half of it free: what took the memory may take more.
+    /// Bytes to give back so the driver has room for its own allocations.
     pub(crate) fn driver_deficit(&self) -> usize {
-        let free = self.backend.free_hardware_vram_bytes();
-        if self.parked || free >= DRIVER_FLOOR / 2 {
+        if self.parked {
             0
         } else {
-            2 * DRIVER_FLOOR - free
+            self.backend.pool().driver_deficit(&self.backend)
         }
     }
 
@@ -802,7 +798,7 @@ impl WeightArena {
             return None;
         }
         let keep_free = self.transient? + self.slack + DRIVER_FLOOR;
-        let unused = self.unused_device_bytes();
+        let unused = self.backend.free_device_bytes();
         if unused < keep_free + 2 * self.page {
             return None;
         }
@@ -1047,12 +1043,8 @@ impl WeightArena {
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 let rate = self.link_rate.unwrap_or(0.0) / 1073741824.0;
                 eprintln!(
-                    "weight arena pass: budget leaves {} MiB, device reports {} MiB free; {} MiB resident, ring {} MiB, held {} MiB, transient {} MiB; {} MiB streamed, pass {:.0} ms, link alone would take {:.0} ms at {:.1} GiB/s",
-                    self.backend
-                        .vram_budget_bytes()
-                        .saturating_sub(self.backend.allocated_vram_bytes())
-                        >> 20,
-                    self.backend.free_hardware_vram_bytes() >> 20,
+                    "weight arena pass: pool has {} MiB free; {} MiB resident, ring {} MiB, held {} MiB, transient {} MiB; {} MiB streamed, pass {:.0} ms, link alone would take {:.0} ms at {:.1} GiB/s",
+                    self.backend.free_device_bytes() >> 20,
                     self.prefix.iter().sum::<usize>() >> 20,
                     self.ring.as_ref().map_or(0, |r| r.len_bytes()) >> 20,
                     self.held_bytes() >> 20,
