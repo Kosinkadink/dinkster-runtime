@@ -1149,9 +1149,11 @@ impl BlockStreamer {
             if a.is_parked() {
                 let mut unused = self.backend.free_device_bytes();
                 if unused < want {
-                    // The lock is held, so this arena is not among the holders asked.
-                    self.backend.reclaim_vram_to_run(want - unused);
-                    unused = self.backend.free_device_bytes();
+                    // The lock is held, so this arena is not among the holders asked. What
+                    // they free is this process's to map again even while the device is
+                    // below the driver's reserve, where it does not show as free.
+                    let freed = self.backend.reclaim_vram_to_run(want - unused);
+                    unused = self.backend.free_device_bytes().max(unused + freed);
                 }
                 a.resume(want.min(unused))?;
             } else if a.held_bytes() > want {
@@ -1585,9 +1587,11 @@ impl BlockStreamer {
             let mut unused = self.backend.free_device_bytes();
             let wanted = a.total_bytes() + headroom_bytes;
             if wanted > unused {
-                // The lock is held, so this arena is not among the holders asked.
-                self.backend.reclaim_vram_to_run(wanted - unused);
-                unused = self.backend.free_device_bytes();
+                // The lock is held, so this arena is not among the holders asked. What they
+                // free is this process's to map again even while the device is below the
+                // driver's reserve, where it does not show as free.
+                let freed = self.backend.reclaim_vram_to_run(wanted - unused);
+                unused = self.backend.free_device_bytes().max(unused + freed);
             }
             let mut avail = unused.saturating_sub(headroom_bytes);
             // The headroom is a cushion for later allocations; running with none is better
