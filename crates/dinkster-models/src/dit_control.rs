@@ -3340,7 +3340,7 @@ impl MiniMaxH3FunControlEngine {
             dense: DenseAttentionKind::FlashBf16,
             ..AttentionConfig::default()
         };
-        let wsl = WorkspaceLayout::plan(backend, 1024, 1024, 4, 64, 96, &default_attn);
+        let wsl = WorkspaceLayout::plan(backend, 1024, 1024, 4, 64, 96, &default_attn, true);
         let ws = VmmAllocation::alloc(backend, wsl.total_ws)?;
         backend.sync_compute()?;
 
@@ -3468,7 +3468,7 @@ impl MiniMaxH3FunControlEngine {
         if fits && !streaming {
             return Ok(());
         }
-        let new_wsl = WorkspaceLayout::plan(&self.backend, new_s, new_e, new_t, 64, 96, attn_cfg);
+        let new_wsl = WorkspaceLayout::plan(&self.backend, new_s, new_e, new_t, 64, 96, attn_cfg, true);
         if fits
             && !self
                 .streamer
