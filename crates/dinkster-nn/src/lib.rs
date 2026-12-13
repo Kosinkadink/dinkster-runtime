@@ -3310,7 +3310,10 @@ pub mod linear_exec;
 mod resident_weights;
 pub mod streamer;
 mod weight_arena;
-pub use weight_arena::{weight_bytes_in_use, weights_at_once, weights_in_use};
+pub use weight_arena::{
+    finish_weight_row_tiles_on_arrival, merge_weight_row_tile_on_arrival, weight_bytes_in_use,
+    weights_at_once, weights_in_use,
+};
 
 pub use linear_exec::*;
 pub use resident_weights::{PinnedWeights, ResidentWeights};

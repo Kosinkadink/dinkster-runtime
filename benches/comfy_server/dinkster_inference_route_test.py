@@ -67,6 +67,7 @@ def worker_run(
     import dinkster_inference.sample as di_sample
     import dinkster_inference.samplers as di_samplers
     import dinkster_inference.sd as di_sd
+    import dinkster_inference.utils as di_utils
     from dinkster_runtime.minimax_h3_comfy import (
         route_minimax_h3_audio_vae,
         route_minimax_h3_text_encoder,
@@ -86,8 +87,10 @@ def worker_run(
         clip_type=di_sd.CLIPType.MINIMAX,
     )
     raw_model = di_sd.load_diffusion_model(str(dit_ckpt))
-    raw_v_vae = di_sd.VAE(ckpt_path=str(v_vae_ckpt))
-    raw_a_vae = di_sd.VAE(ckpt_path=str(a_vae_ckpt))
+    v_sd, v_meta = di_utils.load_torch_file(str(v_vae_ckpt), return_metadata=True)
+    a_sd, a_meta = di_utils.load_torch_file(str(a_vae_ckpt), return_metadata=True)
+    raw_v_vae = di_sd.VAE(sd=v_sd, metadata=v_meta)
+    raw_a_vae = di_sd.VAE(sd=a_sd, metadata=a_meta)
 
     patcher_mod_name = type(raw_model).__module__
     resolved_mm, resolved_pe, resolved_sh = _resolve_host_modules(raw_model)

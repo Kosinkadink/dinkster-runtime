@@ -1238,12 +1238,13 @@ __global__ void int8_embedding_gather_kernel(
     }
 }
 
-// Dequantize rotated INT8 weight [N, K] back to unrotated FP32 [N, K]: W = (Q * w_scale) @ H^T (Note H is symmetric: H == H^T)
-__global__ void __launch_bounds__(256) dequant_convrot_i8_to_f32_kernel(
+// Dequantize rotated INT8 weight [N, K] back to unrotated OutT [N, K]: W = (Q * w_scale) @ H^T (Note H is symmetric: H == H^T)
+template <typename OutT>
+__global__ void __launch_bounds__(256) dequant_convrot_i8_kernel(
     const int8_t* __restrict__ q_weight,
     const float* __restrict__ w_scales,
     int w_scale_is_scalar,
-    float* __restrict__ out_f32,
+    OutT* __restrict__ out_w,
     int64_t K,
     int group_size
 ) {
@@ -1288,18 +1289,19 @@ __global__ void __launch_bounds__(256) dequant_convrot_i8_to_f32_kernel(
         }
 
         if (col < K) {
-            out_f32[row * K + col] = v;
+            out_w[row * K + col] = from_f32<OutT>(v);
         }
         __syncthreads();
     }
 }
 
 // Fast warp-shuffle dequantizer for group_size == 256: 1 warp per (row, 256-group), zero SMEM, zero barriers!
-__global__ void __launch_bounds__(32) dequant_convrot256_i8_to_f32_warp_kernel(
+template <typename OutT>
+__global__ void __launch_bounds__(32) dequant_convrot256_i8_warp_kernel(
     const int8_t* __restrict__ q_weight,
     const float* __restrict__ w_scales,
     int w_scale_is_scalar,
-    float* __restrict__ out_f32,
+    OutT* __restrict__ out_w,
     int64_t K
 ) {
     int64_t row = blockIdx.x;
@@ -1349,7 +1351,7 @@ __global__ void __launch_bounds__(32) dequant_convrot256_i8_to_f32_warp_kernel(
         int d3 = j >> 1;
         int j0 = j & 1;
         float out_v = h4_bfly(d3, nv[j0], nv[j0 + 2], nv[j0 + 4], nv[j0 + 6]);
-        out_f32[base + e_of[j]] = __half2float(__float2half_rn(out_v));
+        out_w[base + e_of[j]] = from_f32<OutT>(__half2float(__float2half_rn(out_v)));
     }
 }
 
@@ -1360,9 +1362,9 @@ __device__ __forceinline__ uint32_t ck_pcg_hash(uint32_t x) {
     return (word >> 22u) ^ word;
 }
 
-template <int BLOCK_THREADS, int MAX_GROUPS_PER_WARP>
-__global__ void __launch_bounds__(BLOCK_THREADS) rotate_quant_convrot256_f32_to_i8_warp_kernel(
-    const float* __restrict__ w_f32,
+template <typename InT, int BLOCK_THREADS, int MAX_GROUPS_PER_WARP>
+__global__ void __launch_bounds__(BLOCK_THREADS) rotate_quant_convrot256_to_i8_warp_kernel(
+    const InT* __restrict__ w_in,
     int8_t* __restrict__ q_out,
     float* __restrict__ w_scales,
     int64_t K,
@@ -1389,7 +1391,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) rotate_quant_convrot256_f32_to_
     }
 
     float v[MAX_GROUPS_PER_WARP][8];
-    const float* w_row = w_f32 + row * K;
+    const InT* w_row = w_in + row * K;
     #pragma unroll
     for (int it = 0; it < MAX_GROUPS_PER_WARP; ++it) {
         int g_idx = it * NUM_WARPS + wid;
@@ -1397,7 +1399,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) rotate_quant_convrot256_f32_to_
             int64_t base = (int64_t)g_idx * 256;
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                v[it][j] = __half2float(__float2half_rn(w_row[base + e_of[j]]));
+                v[it][j] = __half2float(__float2half_rn(to_f32(w_row[base + e_of[j]])));
             }
         } else {
             #pragma unroll
@@ -1493,8 +1495,9 @@ __global__ void __launch_bounds__(BLOCK_THREADS) rotate_quant_convrot256_f32_to_
     }
 }
 
-__global__ void __launch_bounds__(256) rotate_quant_f32_to_i8_fallback_kernel(
-    const float* __restrict__ w_f32,
+template <typename InT>
+__global__ void __launch_bounds__(256) rotate_quant_to_i8_fallback_kernel(
+    const InT* __restrict__ w_in,
     int8_t* __restrict__ q_out,
     float* __restrict__ w_scales,
     int64_t K,
@@ -1511,7 +1514,7 @@ __global__ void __launch_bounds__(256) rotate_quant_f32_to_i8_fallback_kernel(
 
     for (int b = 0; b < num_blocks; ++b) {
         int64_t col = (int64_t)b * 256 + tid;
-        float v = (col < K) ? __half2float(__float2half_rn(w_f32[row * K + col])) : 0.0f;
+        float v = (col < K) ? __half2float(__float2half_rn(to_f32(w_in[row * K + col]))) : 0.0f;
         if (group_size == 64) {
             smem_rot[tid] = v;
             __syncthreads();
@@ -1538,7 +1541,7 @@ __global__ void __launch_bounds__(256) rotate_quant_f32_to_i8_fallback_kernel(
 
     for (int b = 0; b < num_blocks; ++b) {
         int64_t col = (int64_t)b * 256 + tid;
-        float v = (col < K) ? __half2float(__float2half_rn(w_f32[row * K + col])) : 0.0f;
+        float v = (col < K) ? __half2float(__float2half_rn(to_f32(w_in[row * K + col]))) : 0.0f;
         if (group_size == 64) {
             smem_rot[tid] = v;
             __syncthreads();
@@ -2441,13 +2444,31 @@ void dk_dequant_convrot_i8_to_f32(
     if (N <= 0) return;
     if (group_size == 256 && (K % 256) == 0) {
         dim3 grid((unsigned int)N, (unsigned int)(K / 256));
-        dequant_convrot256_i8_to_f32_warp_kernel<<<grid, 32, 0, (cudaStream_t)stream>>>(
+        dequant_convrot256_i8_warp_kernel<float><<<grid, 32, 0, (cudaStream_t)stream>>>(
             q_weight, w_scales, w_scale_is_scalar, out_f32, K
         );
         return;
     }
-    dequant_convrot_i8_to_f32_kernel<<<N, 256, 0, (cudaStream_t)stream>>>(
+    dequant_convrot_i8_kernel<float><<<N, 256, 0, (cudaStream_t)stream>>>(
         q_weight, w_scales, w_scale_is_scalar, out_f32, K, group_size
+    );
+}
+
+void dk_cuda_dequant_convrot_i8_to_bf16(
+    const int8_t* q_weight, const float* w_scales, int w_scale_is_scalar,
+    void* out_bf16, int64_t N, int64_t K, int group_size, void* stream
+) {
+    if (N <= 0) return;
+    __nv_bfloat16* out_p = (__nv_bfloat16*)out_bf16;
+    if (group_size == 256 && (K % 256) == 0) {
+        dim3 grid((unsigned int)N, (unsigned int)(K / 256));
+        dequant_convrot256_i8_warp_kernel<__nv_bfloat16><<<grid, 32, 0, (cudaStream_t)stream>>>(
+            q_weight, w_scales, w_scale_is_scalar, out_p, K
+        );
+        return;
+    }
+    dequant_convrot_i8_kernel<__nv_bfloat16><<<N, 256, 0, (cudaStream_t)stream>>>(
+        q_weight, w_scales, w_scale_is_scalar, out_p, K, group_size
     );
 }
 
@@ -2459,21 +2480,48 @@ void dk_rotate_quant_f32_to_i8(
     cudaStream_t s = (cudaStream_t)stream;
     if (group_size == 256 && (K % 256) == 0) {
         if (K <= 6144) {
-            rotate_quant_convrot256_f32_to_i8_warp_kernel<256, 3><<<N, 256, 0, s>>>(w_f32, q_out, w_scales, K, sr_seed);
+            rotate_quant_convrot256_to_i8_warp_kernel<float, 256, 3><<<N, 256, 0, s>>>(w_f32, q_out, w_scales, K, sr_seed);
             return;
         } else if (K <= 8192) {
-            rotate_quant_convrot256_f32_to_i8_warp_kernel<256, 4><<<N, 256, 0, s>>>(w_f32, q_out, w_scales, K, sr_seed);
+            rotate_quant_convrot256_to_i8_warp_kernel<float, 256, 4><<<N, 256, 0, s>>>(w_f32, q_out, w_scales, K, sr_seed);
             return;
         } else if (K <= 14336) {
-            rotate_quant_convrot256_f32_to_i8_warp_kernel<256, 7><<<N, 256, 0, s>>>(w_f32, q_out, w_scales, K, sr_seed);
+            rotate_quant_convrot256_to_i8_warp_kernel<float, 256, 7><<<N, 256, 0, s>>>(w_f32, q_out, w_scales, K, sr_seed);
             return;
         } else if (K <= 28672) {
-            rotate_quant_convrot256_f32_to_i8_warp_kernel<512, 7><<<N, 512, 0, s>>>(w_f32, q_out, w_scales, K, sr_seed);
+            rotate_quant_convrot256_to_i8_warp_kernel<float, 512, 7><<<N, 512, 0, s>>>(w_f32, q_out, w_scales, K, sr_seed);
             return;
         }
     }
-    rotate_quant_f32_to_i8_fallback_kernel<<<N, 256, 0, s>>>(
+    rotate_quant_to_i8_fallback_kernel<float><<<N, 256, 0, s>>>(
         w_f32, q_out, w_scales, K, group_size, sr_seed
+    );
+}
+
+void dk_cuda_rotate_quant_bf16_to_i8(
+    const void* w_bf16, int8_t* q_out, float* w_scales,
+    int64_t N, int64_t K, int group_size, uint64_t sr_seed, void* stream
+) {
+    if (N <= 0) return;
+    cudaStream_t s = (cudaStream_t)stream;
+    const __nv_bfloat16* w_p = (const __nv_bfloat16*)w_bf16;
+    if (group_size == 256 && (K % 256) == 0) {
+        if (K <= 6144) {
+            rotate_quant_convrot256_to_i8_warp_kernel<__nv_bfloat16, 256, 3><<<N, 256, 0, s>>>(w_p, q_out, w_scales, K, sr_seed);
+            return;
+        } else if (K <= 8192) {
+            rotate_quant_convrot256_to_i8_warp_kernel<__nv_bfloat16, 256, 4><<<N, 256, 0, s>>>(w_p, q_out, w_scales, K, sr_seed);
+            return;
+        } else if (K <= 14336) {
+            rotate_quant_convrot256_to_i8_warp_kernel<__nv_bfloat16, 256, 7><<<N, 256, 0, s>>>(w_p, q_out, w_scales, K, sr_seed);
+            return;
+        } else if (K <= 28672) {
+            rotate_quant_convrot256_to_i8_warp_kernel<__nv_bfloat16, 512, 7><<<N, 512, 0, s>>>(w_p, q_out, w_scales, K, sr_seed);
+            return;
+        }
+    }
+    rotate_quant_to_i8_fallback_kernel<__nv_bfloat16><<<N, 256, 0, s>>>(
+        w_p, q_out, w_scales, K, group_size, sr_seed
     );
 }
 

@@ -312,6 +312,46 @@ pub fn weight_bytes_in_use(
     Ok(())
 }
 
+/// When an `OnArrival` static LoRA merge is active on a row-tiled `OpPaging` operation, merges
+/// rows `row_start .. row_start + row_count` of the weight matrix starting at `w_base_addr` in
+/// place on `compute_stream` (updating `staged_i8_scales_row_start` when non-null).
+#[inline]
+pub fn merge_weight_row_tile_on_arrival(
+    w_base_addr: *const c_void,
+    row_start: usize,
+    row_count: usize,
+    staged_i8_scales_row_start: *mut f32,
+    compute_stream: *mut c_void,
+) -> Result<()> {
+    for arena in paging_arenas() {
+        unsafe {
+            (*arena).0.lock().unwrap().merge_on_arrival_row_tile(
+                w_base_addr,
+                row_start,
+                row_count,
+                staged_i8_scales_row_start,
+                compute_stream,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Invalidates in-place-mutated ring pages of the row-tiled operation at `w_base_addr` once its
+/// row loop completes, when an `OnArrival` static LoRA merge is active.
+#[inline]
+pub fn finish_weight_row_tiles_on_arrival(w_base_addr: *const c_void) {
+    for arena in paging_arenas() {
+        unsafe {
+            (*arena)
+                .0
+                .lock()
+                .unwrap()
+                .finish_on_arrival_row_tiled_op(w_base_addr);
+        }
+    }
+}
+
 /// While alive, the arena it was taken from gives no memory back.
 pub struct AddressLease(Arc<std::sync::atomic::AtomicUsize>);
 
@@ -1088,11 +1128,12 @@ impl WeightArena {
         if plan.by_op {
             self.place_by_op(plan.ring_pages)?;
             if let Some(ctrl) = self.static_lora.as_mut() {
-                if let Some((_, _, oa)) = ctrl.on_arrival_plan_mut() {
+                if let Some((_, _, _, oa)) = ctrl.on_arrival_plan_mut() {
                     oa.resident_merged.fill(false);
                     oa.op_merged_gen.fill(0);
                 }
             }
+            self.sync_on_arrival_resident(false)?;
             // Said at each such change, traced or not: whoever runs a model whose step time
             // changed should be able to tell why.
             let op = self.by_op.as_ref().unwrap();
@@ -1319,10 +1360,11 @@ impl WeightArena {
         self.prefetched = false;
         self.parked = true;
         if let Some(ctrl) = self.static_lora.as_mut() {
-            if let Some((_, _, oa)) = ctrl.on_arrival_plan_mut() {
+            if let Some((_, _, _, oa)) = ctrl.on_arrival_plan_mut() {
                 oa.resident_merged.fill(false);
                 oa.op_merged_gen.fill(0);
             }
+            ctrl.leave_idle();
         }
         self.epoch = self.epoch.wrapping_add(1);
     }
@@ -1855,16 +1897,12 @@ impl WeightArena {
         ));
     }
 
-    /// Ensures `StaticLoraArenaController`'s scratch workspace is sized before `begin_pass`
-    /// sets `busy = true`, so `acquire` / `bring_in` never allocate during a pass.
-    pub(crate) fn prepare_on_arrival_scratch(&mut self) -> Result<usize> {
-        let Some(ctrl) = self.static_lora.as_mut() else {
-            return Ok(0);
-        };
-        let Some((_, _, oa)) = ctrl.on_arrival_plan_mut() else {
-            return Ok(0);
-        };
-        Ok(oa.max_scratch_bytes)
+    /// Returns `(scratch_bytes, factors_bytes)` required by an active `OnArrivalPlan` so the
+    /// caller can size both `ManagedWorkspace`s while the arena lock is released.
+    pub(crate) fn prepare_on_arrival_scratch(&mut self) -> Option<(usize, usize)> {
+        let ctrl = self.static_lora.as_mut()?;
+        let (_, _, _, oa) = ctrl.on_arrival_plan_mut()?;
+        Some((oa.max_scratch_bytes, oa.factors_bytes_len))
     }
 
     /// Saves full unmerged block copies onto `self.host` (`0..dev[i].1`) before any in-place
@@ -1881,10 +1919,39 @@ impl WeightArena {
         &mut self,
         old_plan: &crate::static_lora::OnArrivalPlan,
     ) -> Result<()> {
-        if self.parked || self.by_op.is_some() {
+        if self.parked {
             return Ok(());
         }
         let dma = self.backend.dma_stream();
+        if let Some(op) = self.by_op.as_mut() {
+            let small = op.small;
+            let mut kept_ranges: Vec<(usize, usize, usize)> = Vec::new();
+            for (i, blk_sites) in old_plan.sites_by_block.iter().enumerate() {
+                for s in blk_sites {
+                    for pg in (s.span_start / small)..s.span_end.div_ceil(small) {
+                        if op.kept[i][pg] {
+                            let a = s.span_start.max(pg * small);
+                            let b = s.span_end.min((pg + 1) * small);
+                            if a < b {
+                                kept_ranges.push((i, a, b));
+                            }
+                        }
+                    }
+                }
+            }
+            op.content.fill(None);
+            op.tape_ok = false;
+            op.ahead = 0;
+            op.next_gen = op.next_gen.wrapping_add(1);
+            let any = !kept_ranges.is_empty();
+            for (i, a, b) in kept_ranges {
+                self.load_from_host_on_stream(i, a, b, dma)?;
+            }
+            if any {
+                self.backend.sync_dma()?;
+            }
+            return Ok(());
+        }
         let mut any = false;
         for (i, blk_sites) in old_plan.sites_by_block.iter().enumerate() {
             let pfx = self.prefix[i];
@@ -1892,7 +1959,7 @@ impl WeightArena {
                 continue;
             }
             for s in blk_sites {
-                if old_plan.resident_merged[s.site_idx] && s.span_start < pfx {
+                if s.span_start < pfx {
                     self.load_from_host_on_stream(i, s.span_start, s.span_end.min(pfx), dma)?;
                     any = true;
                 }
@@ -1907,7 +1974,7 @@ impl WeightArena {
     /// Syncs resident layers on the device with the active `OnArrivalPlan` after initial
     /// installation (`force_refresh = true`) or after a `WeightArena::apply` residency change.
     pub(crate) fn sync_on_arrival_resident(&mut self, force_refresh: bool) -> Result<()> {
-        if self.parked || self.by_op.is_some() {
+        if self.parked {
             return Ok(());
         }
         let has_oa = self
@@ -1921,11 +1988,85 @@ impl WeightArena {
         let stream = self.backend.compute_stream();
         let n_blocks = self.dev.len();
 
+        if self.by_op.is_some() {
+            if force_refresh {
+                if let Some(op) = self.by_op.as_mut() {
+                    op.content.fill(None);
+                    op.tape_ok = false;
+                    op.ahead = 0;
+                    op.next_gen = op.next_gen.wrapping_add(1);
+                }
+            }
+            let small = self.by_op.as_ref().unwrap().small;
+            let mut wholly_kept: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+            let mut refreshes: Vec<(usize, usize, usize)> = Vec::new();
+            {
+                let op = self.by_op.as_ref().unwrap();
+                let ctrl = self.static_lora.as_mut().unwrap();
+                let (_, _, _, oa) = ctrl.on_arrival_plan_mut().unwrap();
+                if force_refresh {
+                    oa.op_merged_gen.fill(0);
+                }
+                for i in 0..n_blocks {
+                    for (pos, s) in oa.sites_by_block[i].iter().enumerate() {
+                        let all_kept = ((s.span_start / small)..s.span_end.div_ceil(small))
+                            .all(|pg| op.kept[i][pg]);
+                        if all_kept {
+                            if force_refresh || !oa.resident_merged[s.site_idx] {
+                                refreshes.push((i, s.span_start, s.span_end));
+                                wholly_kept[i].push(pos);
+                            }
+                        } else {
+                            oa.resident_merged[s.site_idx] = false;
+                        }
+                    }
+                }
+            }
+            for (i, from, to) in refreshes {
+                self.load_from_host_on_stream(i, from, to, stream)?;
+            }
+            let block_ptrs: Vec<*mut u8> = (0..n_blocks)
+                .map(|i| self.block_ptr(i) as *mut u8)
+                .collect();
+            let mut merged_any = false;
+            {
+                let ctrl = self.static_lora.as_mut().unwrap();
+                let (be, ws, df, oa) = ctrl.on_arrival_plan_mut().unwrap();
+                crate::static_lora::ensure_dev_factors_ready(be, df, oa)?;
+                for (i, positions) in wholly_kept.into_iter().enumerate() {
+                    for pos in positions {
+                        let s = &oa.sites_by_block[i][pos];
+                        unsafe {
+                            crate::static_lora::merge_site_in_place_on_gpu(
+                                be,
+                                ws,
+                                df,
+                                block_ptrs[i],
+                                &s.checkpoint_prefix,
+                                &s.spec,
+                                &s.factors,
+                                stream,
+                            )?;
+                        }
+                        oa.resident_merged[s.site_idx] = true;
+                        merged_any = true;
+                    }
+                }
+            }
+            if merged_any {
+                self.backend.sync_compute()?;
+            }
+            if let Some(ctrl) = self.static_lora.as_mut() {
+                ctrl.leave_idle();
+            }
+            return Ok(());
+        }
+
         // Collect copy-refresh ranges first so we don't borrow `self` while borrowing `static_lora`.
         let mut refreshes: Vec<(usize, usize, usize)> = Vec::new();
         {
             let ctrl = self.static_lora.as_mut().unwrap();
-            let (_, _, oa) = ctrl.on_arrival_plan_mut().unwrap();
+            let (_, _, _, oa) = ctrl.on_arrival_plan_mut().unwrap();
             for i in 0..n_blocks {
                 let pfx = self.prefix[i];
                 for s in &oa.sites_by_block[i] {
@@ -1934,7 +2075,7 @@ impl WeightArena {
                             refreshes.push((i, s.span_start, s.span_end));
                         }
                     } else {
-                        if oa.resident_merged[s.site_idx] && s.span_start < pfx {
+                        if s.span_start < pfx {
                             refreshes.push((i, s.span_start, pfx));
                         }
                         oa.resident_merged[s.site_idx] = false;
@@ -1953,8 +2094,8 @@ impl WeightArena {
         let mut merged_any = false;
         {
             let ctrl = self.static_lora.as_mut().unwrap();
-            let (be, ws, oa) = ctrl.on_arrival_plan_mut().unwrap();
-            let p_bytes = oa.pinned.as_slice();
+            let (be, ws, df, oa) = ctrl.on_arrival_plan_mut().unwrap();
+            crate::static_lora::ensure_dev_factors_ready(be, df, oa)?;
             for i in 0..n_blocks {
                 let pfx = prefixes[i];
                 for s in &oa.sites_by_block[i] {
@@ -1963,7 +2104,7 @@ impl WeightArena {
                             crate::static_lora::merge_site_in_place_on_gpu(
                                 be,
                                 ws,
-                                p_bytes,
+                                df,
                                 block_ptrs[i],
                                 &s.checkpoint_prefix,
                                 &s.spec,
@@ -1994,7 +2135,7 @@ impl WeightArena {
         let pfx = self.prefix[i];
         let mut straddle_refreshes: Vec<(usize, usize)> = Vec::new();
         if let Some(ctrl) = self.static_lora.as_mut() {
-            if let Some((_, _, oa)) = ctrl.on_arrival_plan_mut() {
+            if let Some((_, _, _, oa)) = ctrl.on_arrival_plan_mut() {
                 for s in &oa.sites_by_block[i] {
                     if s.span_end > pfx && s.span_start < pfx {
                         straddle_refreshes.push((s.span_start, pfx));
@@ -2007,15 +2148,15 @@ impl WeightArena {
         }
         let b_ptr = self.block_ptr(i) as *mut u8;
         if let Some(ctrl) = self.static_lora.as_mut() {
-            if let Some((be, ws, oa)) = ctrl.on_arrival_plan_mut() {
-                let p_bytes = oa.pinned.as_slice();
+            if let Some((be, ws, df, oa)) = ctrl.on_arrival_plan_mut() {
+                crate::static_lora::ensure_dev_factors_ready(be, df, oa)?;
                 for s in &oa.sites_by_block[i] {
                     if s.span_end > pfx {
                         unsafe {
                             crate::static_lora::merge_site_in_place_on_gpu(
                                 be,
                                 ws,
-                                p_bytes,
+                                df,
                                 b_ptr,
                                 &s.checkpoint_prefix,
                                 &s.spec,
@@ -2062,7 +2203,7 @@ impl WeightArena {
         }
 
         let need_merge = if let Some(ctrl) = self.static_lora.as_mut() {
-            if let Some((_, _, oa)) = ctrl.on_arrival_plan_mut() {
+            if let Some((_, _, _, oa)) = ctrl.on_arrival_plan_mut() {
                 oa.sites_by_block[i].iter().any(|s| {
                     s.span_start >= op_start
                         && s.span_end <= op_end
@@ -2082,8 +2223,8 @@ impl WeightArena {
         }
         let b_ptr = self.block_ptr(i) as *mut u8;
         if let Some(ctrl) = self.static_lora.as_mut() {
-            if let Some((be, ws, oa)) = ctrl.on_arrival_plan_mut() {
-                let p_bytes = oa.pinned.as_slice();
+            if let Some((be, ws, df, oa)) = ctrl.on_arrival_plan_mut() {
+                crate::static_lora::ensure_dev_factors_ready(be, df, oa)?;
                 for s in &oa.sites_by_block[i] {
                     if s.span_start >= op_start
                         && s.span_end <= op_end
@@ -2093,7 +2234,7 @@ impl WeightArena {
                             crate::static_lora::merge_site_in_place_on_gpu(
                                 be,
                                 ws,
-                                p_bytes,
+                                df,
                                 b_ptr,
                                 &s.checkpoint_prefix,
                                 &s.spec,
@@ -2107,6 +2248,113 @@ impl WeightArena {
             }
         }
         Ok(())
+    }
+
+    fn merge_on_arrival_row_tile(
+        &mut self,
+        w_base_addr: *const c_void,
+        row_start: usize,
+        row_count: usize,
+        staged_i8_scales_row_start: *mut f32,
+        compute_stream: *mut c_void,
+    ) -> Result<()> {
+        if !self.static_lora.as_ref().is_some_and(|c| c.has_on_arrival()) {
+            return Ok(());
+        }
+        let Some((i, rel, _, _)) = self.op_at(w_base_addr) else {
+            return Ok(());
+        };
+        let Some(small) = self.by_op.as_ref().map(|op| op.small) else {
+            return Ok(());
+        };
+        let row_bytes_opt = {
+            let ctrl = self.static_lora.as_ref().unwrap();
+            ctrl.sites_for_block_matching_weight_off(i, rel)
+                .map(|s| match s.spec.encoding {
+                    crate::LinearEncoding::Int8ConvRot { .. } => s.spec.in_features,
+                    crate::LinearEncoding::Dense {
+                        dtype: dinkster_hal::DType::BF16,
+                        ..
+                    } => s.spec.in_features * 2,
+                    _ => 0,
+                })
+        };
+        let Some(row_bytes) = row_bytes_opt.filter(|&rb| rb > 0) else {
+            return Ok(());
+        };
+        let tile_from = rel + row_start * row_bytes;
+        let tile_to = tile_from + row_count * row_bytes;
+        let mut kept_refreshes: Vec<(usize, usize)> = Vec::new();
+        if let Some(op) = self.by_op.as_ref() {
+            for p in (tile_from / small)..tile_to.div_ceil(small) {
+                if op.kept[i][p] {
+                    let a = (p * small).max(tile_from);
+                    let b = ((p + 1) * small).min(tile_to);
+                    if a < b {
+                        kept_refreshes.push((a, b));
+                    }
+                }
+            }
+        }
+        for (from, to) in kept_refreshes {
+            self.load_from_host_on_stream(i, from, to, compute_stream)?;
+        }
+        let b_ptr = self.block_ptr(i) as *mut u8;
+        let custom_sc = (!staged_i8_scales_row_start.is_null()).then_some(staged_i8_scales_row_start);
+        if let Some(ctrl) = self.static_lora.as_mut() {
+            if let Some((be, ws, df, oa)) = ctrl.on_arrival_plan_mut() {
+                crate::static_lora::ensure_dev_factors_ready(be, df, oa)?;
+                for s in &oa.sites_by_block[i] {
+                    if s.spec.weight_offset() == Some(rel) {
+                        unsafe {
+                            crate::static_lora::merge_rows_in_place_on_gpu(
+                                be,
+                                ws,
+                                df,
+                                b_ptr,
+                                &s.checkpoint_prefix,
+                                &s.spec,
+                                row_start,
+                                row_count,
+                                custom_sc,
+                                &s.factors,
+                                compute_stream,
+                            )?;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_on_arrival_row_tiled_op(&mut self, w_base_addr: *const c_void) {
+        if !self.static_lora.as_ref().is_some_and(|c| c.has_on_arrival()) {
+            return;
+        }
+        let Some((i, rel, op_start, op_end)) = self.op_at(w_base_addr) else {
+            return;
+        };
+        let matched = self
+            .static_lora
+            .as_ref()
+            .and_then(|c| c.sites_for_block_matching_weight_off(i, rel))
+            .is_some();
+        if !matched {
+            return;
+        }
+        if let Some(op) = self.by_op.as_mut() {
+            let small = op.small;
+            for p in (op_start / small)..op_end.div_ceil(small) {
+                if !op.kept[i][p] {
+                    let rp = (op.first[i] + p) % op.ring_pages;
+                    if op.content[rp] == Some((i as u32, p as u32)) && op.claim[rp] <= op.consumed {
+                        op.content[rp] = None;
+                    }
+                }
+            }
+        }
     }
 
     /// Writes `updates` (`(block_idx, offset_in_block, bytes)`) into both `self.host` and any

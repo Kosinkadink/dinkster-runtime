@@ -546,6 +546,94 @@ pub unsafe fn dk_rotate_quant_f32_to_i8(w_f32: *const f32, q_out: *mut i8, w_sca
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
+pub unsafe fn dk_dequant_convrot_i8_to_bf16(
+    q_weight: *const i8,
+    w_scales: *const f32,
+    w_scale_is_scalar: i32,
+    out_bf16: *mut c_void,
+    n: i64,
+    k: i64,
+    group_size: i32,
+    stream: *mut c_void,
+) {
+    #[cfg(dk_has_cuda_kernels)]
+    {
+        extern "C" {
+            fn dk_cuda_dequant_convrot_i8_to_bf16(
+                q_weight: *const i8,
+                w_scales: *const f32,
+                w_scale_is_scalar: i32,
+                out_bf16: *mut c_void,
+                n: i64,
+                k: i64,
+                group_size: i32,
+                stream: *mut c_void,
+            );
+        }
+        if dinkster_hal::active_thread_backend_kind() == dinkster_hal::BackendKind::Cuda {
+            dk_cuda_dequant_convrot_i8_to_bf16(
+                q_weight,
+                w_scales,
+                w_scale_is_scalar,
+                out_bf16,
+                n,
+                k,
+                group_size,
+                stream,
+            );
+            return;
+        }
+    }
+    let _ = (q_weight, w_scales, w_scale_is_scalar, out_bf16, n, k, group_size, stream);
+    panic!("dk_dequant_convrot_i8_to_bf16 requires CUDA backend");
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn dk_rotate_quant_bf16_to_i8(
+    w_bf16: *const c_void,
+    q_out: *mut i8,
+    w_scales: *mut f32,
+    n: i64,
+    k: i64,
+    group_size: i32,
+    sr_seed: u64,
+    stream: *mut c_void,
+) {
+    #[cfg(dk_has_cuda_kernels)]
+    {
+        extern "C" {
+            fn dk_cuda_rotate_quant_bf16_to_i8(
+                w_bf16: *const c_void,
+                q_out: *mut i8,
+                w_scales: *mut f32,
+                n: i64,
+                k: i64,
+                group_size: i32,
+                sr_seed: u64,
+                stream: *mut c_void,
+            );
+        }
+        if dinkster_hal::active_thread_backend_kind() == dinkster_hal::BackendKind::Cuda {
+            dk_cuda_rotate_quant_bf16_to_i8(
+                w_bf16,
+                q_out,
+                w_scales,
+                n,
+                k,
+                group_size,
+                sr_seed,
+                stream,
+            );
+            return;
+        }
+    }
+    let _ = (w_bf16, q_out, w_scales, n, k, group_size, sr_seed, stream);
+    panic!("dk_rotate_quant_bf16_to_i8 requires CUDA backend");
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
 pub unsafe fn dk_conv1d_f32(x: *const f32, weight: *const f32, bias: *const f32, out: *mut f32, b: i32, cin: i32, lin: i32, cout: i32, lout: i32, k: i32, stride: i32, pad_left: i32, dilation: i32, groups: i32, pad_mode: i32, stream: *mut c_void) {
     (active_kernel_vtable().dk_conv1d_f32)(x, weight, bias, out, b, cin, lin, cout, lout, k, stride, pad_left, dilation, groups, pad_mode, stream)
 }

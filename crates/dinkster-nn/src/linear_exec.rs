@@ -1011,6 +1011,18 @@ unsafe fn exec_linear_row_tiles(
         let rn = (n - r0).min(tile_n);
         let w_tile = w_ptr.add(r0 * row_bytes) as *const c_void;
         crate::weight_bytes_in_use(w_tile, rn * row_bytes, stream)?;
+        let staged_sc_mut = if is_int8 && parts[0].is_some() {
+            staged[0].add(r0 * 4) as *mut f32
+        } else {
+            std::ptr::null_mut()
+        };
+        crate::merge_weight_row_tile_on_arrival(
+            w_ptr as *const c_void,
+            r0,
+            rn,
+            staged_sc_mut,
+            stream,
+        )?;
         let part_at = |j: usize| -> *const c_void {
             match parts[j] {
                 Some((_, per_row)) => staged[j].add(r0 * per_row) as *const c_void,
@@ -1084,6 +1096,7 @@ unsafe fn exec_linear_row_tiles(
         );
         r0 += rn;
     }
+    crate::finish_weight_row_tiles_on_arrival(w_ptr as *const c_void);
     apply_post_gemm_epilogue(
         whole as *const c_void,
         m,

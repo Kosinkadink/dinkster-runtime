@@ -1225,6 +1225,9 @@ impl BlockStreamer {
             }
             a.hold_whole()?;
         }
+        if let Some(ctrl) = a.static_lora.as_mut() {
+            ctrl.leave_idle();
+        }
         let lease = a.lease_addresses();
         Ok(ResidentPtrs {
             ptrs: (0..self.num_blocks).map(|i| a.block_ptr(i)).collect(),
@@ -1236,25 +1239,56 @@ impl BlockStreamer {
         let ResidentStorage::Paged(a) = &self.resident_storage else {
             return Ok(false);
         };
-        let (need, ws_opt) = {
+        let (ws_need, df_need, mut ws, mut df) = {
             let mut guard = a.0.lock().unwrap();
-            let need = guard.prepare_on_arrival_scratch()?;
-            if need == 0 {
+            let Some((ws_need, df_need)) = guard.prepare_on_arrival_scratch() else {
                 return Ok(false);
-            }
+            };
             let ctrl = guard.static_lora.as_mut().unwrap();
-            let ws = std::mem::replace(&mut ctrl.ws, dinkster_hal::ManagedWorkspace::new(&self.backend));
-            (need, Some(ws))
+            let ws = std::mem::replace(
+                &mut ctrl.ws,
+                dinkster_hal::ManagedWorkspace::new(&self.backend),
+            );
+            let df = std::mem::replace(
+                &mut ctrl.dev_factors,
+                dinkster_hal::ManagedWorkspace::new(&self.backend),
+            );
+            (ws_need, df_need, ws, df)
         };
-        let mut ws = ws_opt.unwrap();
-        let fit_res = ws.fit(need);
-        {
+        let _ = ws.take_active();
+        let ws_res = if ws_need > 0 { ws.fit(ws_need) } else { Ok(false) };
+        let df_was_active = df.take_active();
+        let df_res = if ws_res.is_ok() && df_need > 0 {
+            df.fit(df_need)
+        } else {
+            Ok(false)
+        };
+        let upload_res = {
             let mut guard = a.0.lock().unwrap();
+            let mut up = Ok(());
             if let Some(ctrl) = guard.static_lora.as_mut() {
                 ctrl.ws = ws;
+                ctrl.dev_factors = df;
+                if ws_res.is_ok() && df_res.is_ok() {
+                    let df_moved = *df_res.as_ref().unwrap();
+                    if let Some((be, _, df_ref, oa)) = ctrl.on_arrival_plan_mut() {
+                        if (!df_was_active || df_moved || !oa.dev_factors_uploaded) && df_need > 0 {
+                            let p_slice = &oa.pinned.as_slice()[..oa.factors_bytes_len];
+                            up = df_ref
+                                .copy_from_host_async(0, p_slice, be.compute_stream())
+                                .map(|()| {
+                                    oa.dev_factors_uploaded = true;
+                                });
+                        }
+                    }
+                }
             }
-        }
-        fit_res
+            up
+        };
+        let ws_moved = ws_res?;
+        let df_moved = df_res?;
+        upload_res?;
+        Ok(ws_moved || df_moved)
     }
 
     pub fn register_static_lora_sites(

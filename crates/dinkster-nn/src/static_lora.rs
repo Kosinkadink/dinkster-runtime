@@ -19,10 +19,7 @@ use crate::adapter_hooks::AdapterHookSpec;
 use crate::{par_copy_bytes, read_fp8_weight_scale_vec, LinearEncoding, LinearSpec};
 use anyhow::{bail, Result};
 use dinkster_hal::{CudaBackend, DType, ManagedWorkspace, PinnedHostBuffer};
-use dinkster_kernels::{
-    dk_cast_bf16_to_f32, dk_cast_f32_to_bf16, dk_dequant_convrot_i8_to_f32,
-    dk_rotate_quant_f32_to_i8,
-};
+use dinkster_kernels::{dk_dequant_convrot_i8_to_bf16, dk_rotate_quant_bf16_to_i8};
 use dinkster_safetensors::{
     deterministic_layer_seed, release_file_backed_ranges, release_open_file_pages,
     InMemoryLoraArchive, LoraArchive, LoraPair, QuantSpec, SafetensorsFile,
@@ -34,10 +31,10 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Row chunk height used for in-place GPU LoRA merging. At `ROW_CHUNK = 1024` and `K <= 16384`,
-/// `wf32` + `wbf16` scratch stays under `100 MiB`, fitting inside L2 cache and tight `2.8-3.1 GiB`
-/// device budgets with zero refused allocations.
-const MERGE_ROW_CHUNK: usize = 1024;
+/// Row chunk height used for in-place INT8 GPU LoRA merging. At `MERGE_ROW_CHUNK = 4096` and
+/// `K <= 7168`, `w_bf16` scratch is `42..56 MiB`, staying hot inside L2 cache across dequant,
+/// Tensor-Core GEMM, and rotate-quant while fitting tight `2.8..3.1 GiB` device budgets.
+const MERGE_ROW_CHUNK: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaticLoraStorageMode {
@@ -175,7 +172,6 @@ pub(crate) struct FactorSlice {
     pub scale: f32,
     pub b_off: usize,
     pub at_off: usize,
-    pub at_len: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +186,8 @@ pub(crate) struct ActiveOnArrivalSite {
 
 pub(crate) struct OnArrivalPlan {
     pub pinned: PinnedHostBuffer,
+    pub factors_bytes_len: usize,
+    pub dev_factors_uploaded: bool,
     pub sites_by_block: Vec<Vec<ActiveOnArrivalSite>>,
     /// Indexed by `site_idx`: whether the resident device copy currently holds merged bytes.
     pub resident_merged: Vec<bool>,
@@ -198,46 +196,39 @@ pub(crate) struct OnArrivalPlan {
     pub max_scratch_bytes: usize,
 }
 
-fn scratch_bytes_for_site(spec: &LinearSpec, factors: &[FactorSlice]) -> usize {
+fn scratch_bytes_for_site(spec: &LinearSpec, _factors: &[FactorSlice]) -> usize {
     let align = |v: usize| (v + 255) & !255;
-    let rows = spec.out_features.min(MERGE_ROW_CHUNK).max(1);
-    let k = spec.in_features;
-    let max_r = factors.iter().map(|f| f.rank).max().unwrap_or(1);
-    let wf32 = align(rows * k * 4);
-    let wbf16 = align(rows * k * 2);
-    let at = align(k * max_r * 2);
-    let b_chunk = align(rows * max_r * 2);
-    wf32 + wbf16 + at + b_chunk + 4096
+    match spec.encoding {
+        LinearEncoding::Int8ConvRot { .. } => {
+            let rows = spec.out_features.min(MERGE_ROW_CHUNK).max(1);
+            align(rows * spec.in_features * 2) + 4096
+        }
+        _ => 0,
+    }
 }
 
-/// Runs ComfyUI-compatible LoRA merging in place on `(block_dev_ptr + w_off, + scale_off)`
-/// on `stream`, using row-chunked `ManagedWorkspace` scratch (`< 100 MiB`).
-pub(crate) unsafe fn merge_site_in_place_on_gpu(
+/// Runs ComfyUI-compatible LoRA merging in place on rows `row_start .. row_start + row_count` of
+/// `(block_dev_ptr + w_off, + scale_off)` (or `custom_i8_scales_ptr` when row-tiling an INT8 op
+/// through a small `OpPaging` ring). `dev_factors` holds the pre-uploaded BF16 `(B, A^T)` slices.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn merge_rows_in_place_on_gpu(
     backend: &CudaBackend,
     ws: &mut ManagedWorkspace,
-    pinned_factors: &[u8],
+    dev_factors: &ManagedWorkspace,
     block_dev_ptr: *mut u8,
     checkpoint_prefix: &str,
     spec: &LinearSpec,
+    row_start: usize,
+    row_count: usize,
+    custom_i8_scales_ptr: Option<*mut f32>,
     factors: &[FactorSlice],
-    stream: *mut c_void,
+    _stream: *mut c_void,
 ) -> Result<()> {
-    if factors.is_empty() {
+    if factors.is_empty() || row_count == 0 {
         return Ok(());
     }
-    let need = scratch_bytes_for_site(spec, factors);
-    ws.fit(need)?;
-
-    let align = |v: usize| (v + 255) & !255;
-    let n = spec.out_features;
+    let stream = backend.compute_stream();
     let k = spec.in_features;
-    let chunk_cap = n.min(MERGE_ROW_CHUNK).max(1);
-    let max_r = factors.iter().map(|f| f.rank).max().unwrap_or(1);
-
-    let off_wf32 = 0usize;
-    let off_wbf16 = off_wf32 + align(chunk_cap * k * 4);
-    let off_at = off_wbf16 + align(chunk_cap * k * 2);
-    let off_b = off_at + align(k * max_r * 2);
 
     match spec.encoding {
         LinearEncoding::Int8ConvRot {
@@ -246,44 +237,30 @@ pub(crate) unsafe fn merge_site_in_place_on_gpu(
             scale_off,
             ..
         } => {
+            let chunk_cap = row_count.min(MERGE_ROW_CHUNK).max(1);
+            let need = ((chunk_cap * k * 2 + 255) & !255) + 4096;
+            ws.fit(need)?;
+
             let base_seed = deterministic_layer_seed(checkpoint_prefix);
-            // Fast single-factor path uploads `A^T` once across all row chunks.
-            let single_at_uploaded = if factors.len() == 1 {
-                let f = &factors[0];
-                ws.copy_from_host_async(off_at, &pinned_factors[f.at_off..f.at_off + f.at_len], stream)?;
-                true
-            } else {
-                false
-            };
-
-            let mut r0 = 0usize;
-            while r0 < n {
-                let rows = (n - r0).min(chunk_cap);
-                let elems = rows * k;
+            let end_row = row_start + row_count;
+            let mut r0 = row_start;
+            while r0 < end_row {
+                let rows = (end_row - r0).min(chunk_cap);
                 let w_ptr = block_dev_ptr.add(w_off + r0 * k);
-                let sc_ptr = block_dev_ptr.add(scale_off + r0 * 4) as *mut f32;
+                let sc_ptr = match custom_i8_scales_ptr {
+                    Some(p) => p.add(r0 - row_start),
+                    None => block_dev_ptr.add(scale_off + r0 * 4) as *mut f32,
+                };
+                let w_bf16 = ws.ptr_offset(0);
 
-                dk_dequant_convrot_i8_to_f32(
+                dk_dequant_convrot_i8_to_bf16(
                     w_ptr as *const i8,
                     sc_ptr as *const f32,
                     0,
-                    ws.ptr_offset(off_wf32) as *mut f32,
+                    w_bf16,
                     rows as i64,
                     k as i64,
                     group_size as i32,
-                    stream,
-                );
-                // Match ComfyUI `to_dequant(orig, bf16)` intermediate rounding.
-                dk_cast_f32_to_bf16(
-                    ws.ptr_offset(off_wf32) as *const f32,
-                    ws.ptr_offset(off_wbf16),
-                    elems as i64,
-                    stream,
-                );
-                dk_cast_bf16_to_f32(
-                    ws.ptr_offset(off_wbf16),
-                    ws.ptr_offset(off_wf32) as *mut f32,
-                    elems as i64,
                     stream,
                 );
 
@@ -291,43 +268,20 @@ pub(crate) unsafe fn merge_site_in_place_on_gpu(
                     if f.scale == 0.0 {
                         continue;
                     }
-                    if !single_at_uploaded {
-                        ws.copy_from_host_async(
-                            off_at,
-                            &pinned_factors[f.at_off..f.at_off + f.at_len],
-                            stream,
-                        )?;
-                    }
-                    let b_row_off = f.b_off + r0 * f.rank * 2;
-                    let b_row_len = rows * f.rank * 2;
-                    ws.copy_from_host_async(
-                        off_b,
-                        &pinned_factors[b_row_off..b_row_off + b_row_len],
-                        stream,
-                    )?;
-                    backend.gemm_bf16_f32_raw(
-                        ws.ptr_offset(off_b),
-                        ws.ptr_offset(off_at),
+                    let b_dev = dev_factors.ptr_offset(f.b_off + r0 * f.rank * 2);
+                    let at_dev = dev_factors.ptr_offset(f.at_off);
+                    backend.gemm_float_raw(
+                        b_dev,
+                        at_dev,
                         std::ptr::null(),
-                        ws.ptr_offset(off_wf32) as *mut f32,
+                        w_bf16,
                         rows,
                         k,
                         f.rank,
+                        DType::BF16,
                         f.scale,
                         1.0,
                     )?;
-                    dk_cast_f32_to_bf16(
-                        ws.ptr_offset(off_wf32) as *const f32,
-                        ws.ptr_offset(off_wbf16),
-                        elems as i64,
-                        stream,
-                    );
-                    dk_cast_bf16_to_f32(
-                        ws.ptr_offset(off_wbf16),
-                        ws.ptr_offset(off_wf32) as *mut f32,
-                        elems as i64,
-                        stream,
-                    );
                 }
 
                 let chunk_seed = if base_seed == 0 {
@@ -335,8 +289,8 @@ pub(crate) unsafe fn merge_site_in_place_on_gpu(
                 } else {
                     base_seed.wrapping_add((r0 * k) as u64)
                 };
-                dk_rotate_quant_f32_to_i8(
-                    ws.ptr_offset(off_wf32) as *const f32,
+                dk_rotate_quant_bf16_to_i8(
+                    w_bf16,
                     w_ptr as *mut i8,
                     sc_ptr,
                     rows as i64,
@@ -353,66 +307,77 @@ pub(crate) unsafe fn merge_site_in_place_on_gpu(
             w_off,
             ..
         } => {
-            let single_at_uploaded = if factors.len() == 1 {
-                let f = &factors[0];
-                ws.copy_from_host_async(off_at, &pinned_factors[f.at_off..f.at_off + f.at_len], stream)?;
-                true
-            } else {
-                false
-            };
-
-            let mut r0 = 0usize;
-            while r0 < n {
-                let rows = (n - r0).min(chunk_cap);
-                let elems = rows * k;
-                let w_ptr = block_dev_ptr.add(w_off + r0 * k * 2) as *mut c_void;
-
-                dk_cast_bf16_to_f32(w_ptr, ws.ptr_offset(off_wf32) as *mut f32, elems as i64, stream);
-                for (fi, f) in factors.iter().enumerate() {
-                    if f.scale == 0.0 {
-                        continue;
-                    }
-                    if !single_at_uploaded {
-                        ws.copy_from_host_async(
-                            off_at,
-                            &pinned_factors[f.at_off..f.at_off + f.at_len],
-                            stream,
-                        )?;
-                    }
-                    let b_row_off = f.b_off + r0 * f.rank * 2;
-                    let b_row_len = rows * f.rank * 2;
-                    ws.copy_from_host_async(
-                        off_b,
-                        &pinned_factors[b_row_off..b_row_off + b_row_len],
-                        stream,
-                    )?;
-                    backend.gemm_bf16_f32_raw(
-                        ws.ptr_offset(off_b),
-                        ws.ptr_offset(off_at),
-                        std::ptr::null(),
-                        ws.ptr_offset(off_wf32) as *mut f32,
-                        rows,
-                        k,
-                        f.rank,
-                        f.scale,
-                        1.0,
-                    )?;
-                    dk_cast_f32_to_bf16(ws.ptr_offset(off_wf32) as *const f32, w_ptr, elems as i64, stream);
-                    if fi + 1 < factors.len() {
-                        dk_cast_bf16_to_f32(
-                            w_ptr,
-                            ws.ptr_offset(off_wf32) as *mut f32,
-                            elems as i64,
-                            stream,
-                        );
-                    }
+            let w_ptr = block_dev_ptr.add(w_off + row_start * k * 2) as *mut c_void;
+            for f in factors {
+                if f.scale == 0.0 {
+                    continue;
                 }
-                r0 += rows;
+                let b_dev = dev_factors.ptr_offset(f.b_off + row_start * f.rank * 2);
+                let at_dev = dev_factors.ptr_offset(f.at_off);
+                backend.gemm_float_raw(
+                    b_dev,
+                    at_dev,
+                    std::ptr::null(),
+                    w_ptr,
+                    row_count,
+                    k,
+                    f.rank,
+                    DType::BF16,
+                    f.scale,
+                    1.0,
+                )?;
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+/// Ensures `dev_factors` is active, sized to `oa.factors_bytes_len`, and populated on the GPU.
+/// When pre-sized by `ensure_on_arrival_scratch_unlocked`, this is a zero-driver-call no-op.
+pub(crate) fn ensure_dev_factors_ready(
+    backend: &CudaBackend,
+    dev_factors: &mut ManagedWorkspace,
+    oa: &mut OnArrivalPlan,
+) -> Result<()> {
+    if oa.factors_bytes_len == 0 {
+        return Ok(());
+    }
+    let was_active = dev_factors.take_active();
+    let moved = dev_factors.fit(oa.factors_bytes_len)?;
+    if !was_active || moved || !oa.dev_factors_uploaded {
+        let p_slice = &oa.pinned.as_slice()[..oa.factors_bytes_len];
+        dev_factors.copy_from_host_async(0, p_slice, backend.compute_stream())?;
+        oa.dev_factors_uploaded = true;
+    }
+    Ok(())
+}
+
+/// Whole-site wrapper around `merge_rows_in_place_on_gpu`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn merge_site_in_place_on_gpu(
+    backend: &CudaBackend,
+    ws: &mut ManagedWorkspace,
+    dev_factors: &ManagedWorkspace,
+    block_dev_ptr: *mut u8,
+    checkpoint_prefix: &str,
+    spec: &LinearSpec,
+    factors: &[FactorSlice],
+    stream: *mut c_void,
+) -> Result<()> {
+    merge_rows_in_place_on_gpu(
+        backend,
+        ws,
+        dev_factors,
+        block_dev_ptr,
+        checkpoint_prefix,
+        spec,
+        0,
+        spec.out_features,
+        None,
+        factors,
+        stream,
+    )
 }
 
 /// Controller owned by `WeightArena` to manage `OnArrival` and `MergedHost` static LoRA states.
@@ -423,6 +388,7 @@ pub(crate) struct StaticLoraArenaController {
     on_arrival: Option<OnArrivalPlan>,
     merged_host_dirty: HashSet<usize>,
     pub(crate) ws: ManagedWorkspace,
+    pub(crate) dev_factors: ManagedWorkspace,
 }
 
 impl StaticLoraArenaController {
@@ -438,6 +404,7 @@ impl StaticLoraArenaController {
             on_arrival: None,
             merged_host_dirty: HashSet::new(),
             ws: ManagedWorkspace::new(backend),
+            dev_factors: ManagedWorkspace::new(backend),
         }
     }
 
@@ -459,17 +426,39 @@ impl StaticLoraArenaController {
 
     pub(crate) fn clear_on_arrival(&mut self) -> Option<OnArrivalPlan> {
         self.ws.leave_idle();
+        self.dev_factors.leave_idle();
         self.on_arrival.take()
     }
 
     pub(crate) fn leave_idle(&mut self) {
         self.ws.leave_idle();
+        self.dev_factors.leave_idle();
     }
 
-    pub(crate) fn on_arrival_plan_mut(&mut self) -> Option<(&CudaBackend, &mut ManagedWorkspace, &mut OnArrivalPlan)> {
+    pub(crate) fn on_arrival_plan_mut(
+        &mut self,
+    ) -> Option<(
+        &CudaBackend,
+        &mut ManagedWorkspace,
+        &mut ManagedWorkspace,
+        &mut OnArrivalPlan,
+    )> {
         let be = &*self.backend;
         let ws = &mut self.ws;
-        self.on_arrival.as_mut().map(|p| (be, ws, p))
+        let df = &mut self.dev_factors;
+        self.on_arrival.as_mut().map(|p| (be, ws, df, p))
+    }
+
+    pub(crate) fn sites_for_block_matching_weight_off(
+        &self,
+        block_idx: usize,
+        weight_off: usize,
+    ) -> Option<&ActiveOnArrivalSite> {
+        let oa = self.on_arrival.as_ref()?;
+        oa.sites_by_block
+            .get(block_idx)?
+            .iter()
+            .find(|s| s.spec.weight_offset() == Some(weight_off))
     }
 
     /// Compiles `hooks` into a compact `OnArrivalPlan` (or `None` when `hooks` matches zero sites).
@@ -523,7 +512,6 @@ impl StaticLoraArenaController {
                             scale,
                             b_off,
                             at_off,
-                            at_len,
                         });
                         jobs.push(RawJob {
                             pair,
@@ -583,6 +571,8 @@ impl StaticLoraArenaController {
         Ok((
             Some(OnArrivalPlan {
                 pinned,
+                factors_bytes_len: total_bytes.max(4096),
+                dev_factors_uploaded: false,
                 sites_by_block: active_sites_by_block,
                 resident_merged: vec![false; self.sites.len()],
                 op_merged_gen: vec![0; self.sites.len()],
@@ -609,24 +599,27 @@ impl StaticLoraArenaController {
         self.backend.bind_thread();
         let (plan_opt, matched) = self.compile_on_arrival(hooks)?;
         let mut new_dirty = HashSet::new();
-        let mut site_factors: Vec<Option<(&[u8], Vec<FactorSlice>)>> = vec![None; self.sites.len()];
+        let mut site_factors: Vec<Option<Vec<FactorSlice>>> = vec![None; self.sites.len()];
+        let stream = self.backend.compute_stream();
         if let Some(ref plan) = plan_opt {
-            let p_slice = plan.pinned.as_slice();
+            let p_slice = &plan.pinned.as_slice()[..plan.factors_bytes_len];
+            self.dev_factors.fit(p_slice.len())?;
+            self.dev_factors.copy_from_host_async(0, p_slice, stream)?;
             for blk_sites in &plan.sites_by_block {
                 for s in blk_sites {
                     new_dirty.insert(s.site_idx);
-                    site_factors[s.site_idx] = Some((p_slice, s.factors.clone()));
+                    site_factors[s.site_idx] = Some(s.factors.clone());
                 }
             }
         }
 
         let to_touch: BTreeSet<usize> = prev_dirty.union(&new_dirty).copied().collect();
         if to_touch.is_empty() {
+            self.dev_factors.release()?;
             return Ok((0, new_dirty, Vec::new()));
         }
 
         let st = SafetensorsFile::open(ckpt_path)?;
-        let stream = self.backend.compute_stream();
         let mut dev_stage = ManagedWorkspace::new(&self.backend);
         let mut host_io: Option<PinnedHostBuffer> = None;
         let mut updates: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(to_touch.len() * 2);
@@ -652,7 +645,7 @@ impl StaticLoraArenaController {
                         raw_sc
                     };
 
-                    if let Some((p_bytes, ref factors)) = site_factors[site_idx] {
+                    if let Some(ref factors) = site_factors[site_idx] {
                         let w_len = n * k;
                         let sc_len = n * 4;
                         let align = |v: usize| (v + 255) & !255;
@@ -682,7 +675,7 @@ impl StaticLoraArenaController {
                             merge_site_in_place_on_gpu(
                                 &self.backend,
                                 &mut self.ws,
-                                p_bytes,
+                                &self.dev_factors,
                                 dev_stage.as_ptr() as *mut u8,
                                 prefix,
                                 &local_spec,
@@ -720,7 +713,7 @@ impl StaticLoraArenaController {
                     let mut w_out = vec![0u8; w_len];
                     st.write_bf16_into(&w_key, &mut w_out)?;
 
-                    if let Some((p_bytes, ref factors)) = site_factors[site_idx] {
+                    if let Some(ref factors) = site_factors[site_idx] {
                         if host_io.as_ref().map_or(true, |b| b.as_slice().len() < w_len) {
                             host_io = Some(PinnedHostBuffer::alloc(w_len.max(1 << 20))?);
                         }
@@ -737,7 +730,7 @@ impl StaticLoraArenaController {
                             merge_site_in_place_on_gpu(
                                 &self.backend,
                                 &mut self.ws,
-                                p_bytes,
+                                &self.dev_factors,
                                 dev_stage.as_ptr() as *mut u8,
                                 prefix,
                                 &local_spec,
@@ -759,6 +752,7 @@ impl StaticLoraArenaController {
         drop(plan_opt);
         drop(host_io);
         dev_stage.release()?;
+        self.dev_factors.release()?;
         self.ws.release()?;
         drop(st);
         release_open_file_pages();
