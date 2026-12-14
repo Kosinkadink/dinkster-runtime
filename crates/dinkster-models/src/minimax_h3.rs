@@ -2704,6 +2704,20 @@ pub struct MiniMaxH3Model {
 unsafe impl Send for MiniMaxH3Model {}
 unsafe impl Sync for MiniMaxH3Model {}
 
+/// Per-lane input descriptor for single-pass multi-batch (`B >= 2`, e.g. CFG `cond + uncond`
+/// or multi-seed batching) evaluation through `MiniMaxH3Model::forward_batched_velocity_with_context`.
+pub struct H3BatchLaneInput<'a> {
+    pub refined_text_bf16: &'a [u8],
+    pub token_tags: &'a [i64],
+    pub video_x: &'a [f32],
+    pub audio_carried: &'a [f32],
+    pub vid_t: usize,
+    pub orig_h: usize,
+    pub orig_w: usize,
+    pub aud_t: usize,
+    pub cond: &'a H3Conditioning,
+}
+
 /// Backwards-compatible alias preserving `MiniMaxH3Engine` callers.
 pub type MiniMaxH3Engine = MiniMaxH3Model;
 
@@ -3439,12 +3453,11 @@ impl MiniMaxH3Model {
         )
     }
 
-    /// Batch-prehoists all trajectory `t_vals` (`[0, 1]` sigmas + `0.0` held-frame mask) in a single pass.
-    /// Prehoists the AdaLN rows a sampler will ask for when it steps through `sigmas`: the
-    /// video timestep `1 - sigma`, the audio timestep at the audio shift, and both clamped to
-    /// the default conditioning timesteps, the same set the native sampler prehoists.
-    pub fn prehoist_sigmas(&mut self, sigmas: &[f32]) -> Result<()> {
-        let mut t_vals = Vec::with_capacity(sigmas.len() * 4);
+    /// Expands sampler `sigmas` into the full set of AdaLN timesteps (`1 - sv`, `1 - sa`,
+    /// clamped conditioning floors, and `0.0`) required across all denoising steps.
+    pub fn expand_sigmas_to_adaln_t_vals(sigmas: &[f32]) -> Vec<f32> {
+        let mut t_vals = Vec::with_capacity(sigmas.len() * 4 + 1);
+        t_vals.push(0.0);
         for &s in sigmas {
             let sv = s.max(1e-6);
             let sa = time_shift_sigma(sv, SHIFT_VIDEO, SHIFT_AUDIO);
@@ -3456,6 +3469,31 @@ impl MiniMaxH3Model {
                 ta.max(AUDIO_COND_TIMESTEP),
             ]);
         }
+        t_vals
+    }
+
+    /// Copies prehoisted unpruned AdaLN cache entries from `other` (`< 5 ms` host-RAM clone,
+    /// avoiding a duplicate `24 GiB` `adaln_proj` streaming pass across multi-GPU block shards).
+    pub fn share_adaln_cache_from(&self, other: &Self) {
+        if let (
+            AdalnBackend::Unpruned { cache: dst, .. },
+            AdalnBackend::Unpruned { cache: src, .. },
+        ) = (&self.adaln, &other.adaln)
+        {
+            let src_map = src.lock().unwrap().clone();
+            let mut dst_map = dst.lock().unwrap();
+            for (k, v) in src_map {
+                dst_map.entry(k).or_insert(v);
+            }
+        }
+    }
+
+    /// Batch-prehoists all trajectory `t_vals` (`[0, 1]` sigmas + `0.0` held-frame mask) in a single pass.
+    /// Prehoists the AdaLN rows a sampler will ask for when it steps through `sigmas`: the
+    /// video timestep `1 - sigma`, the audio timestep at the audio shift, and both clamped to
+    /// the default conditioning timesteps, the same set the native sampler prehoists.
+    pub fn prehoist_sigmas(&mut self, sigmas: &[f32]) -> Result<()> {
+        let t_vals = Self::expand_sigmas_to_adaln_t_vals(sigmas);
         self.prehoist_timesteps(&t_vals)
     }
 
@@ -3909,6 +3947,57 @@ impl MiniMaxH3Model {
         attn_cfg: &AttentionConfig,
         usp: Option<&Usp2dAttentionContext<'_>>,
     ) -> Result<()> {
+        Self::exec_one_block_on_state_full(
+            specs,
+            wsl,
+            ws,
+            hook_rt,
+            local_bi,
+            global_bi,
+            blob_ptr,
+            be,
+            h_ptr,
+            seg_ptr,
+            cos_ptr,
+            sin_ptr,
+            step_mods_base,
+            num_mod_segs,
+            s_len,
+            sigma,
+            sol_sigma_start,
+            sol_sigma_end,
+            seq_layout,
+            attn_cfg,
+            usp,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn exec_one_block_on_state_full(
+        specs: &[DitBlockSpec],
+        wsl: &WorkspaceLayout,
+        ws: &dinkster_hal::VmmAllocation,
+        hook_rt: Option<&AdapterHookRuntime>,
+        local_bi: usize,
+        global_bi: usize,
+        blob_ptr: *const c_void,
+        be: &CudaBackend,
+        h_ptr: *mut c_void,
+        seg_ptr: *const i32,
+        cos_ptr: *const f32,
+        sin_ptr: *const f32,
+        step_mods_base: *const f32,
+        num_mod_segs: usize,
+        s_len: usize,
+        sigma: f32,
+        sol_sigma_start: f32,
+        sol_sigma_end: f32,
+        seq_layout: &SequenceLayout,
+        attn_cfg: &AttentionConfig,
+        usp: Option<&Usp2dAttentionContext<'_>>,
+        batched_lane_spans: Option<&[(usize, usize)]>,
+    ) -> Result<()> {
         let sp = &specs[local_bi];
         let s_ptr = be.compute_stream();
         let base_u8 = blob_ptr as *const u8;
@@ -4007,7 +4096,67 @@ impl MiniMaxH3Model {
         );
 
         let _ = (sigma, sol_sigma_start, sol_sigma_end, attn_cfg);
-        if let Some(usp_ctx) = usp {
+        if let Some(spans) = batched_lane_spans {
+            let first_len = spans.first().map(|s| s.1).unwrap_or(0);
+            let equal_lens = !spans.is_empty() && spans.iter().all(|&(_, sl)| sl == first_len);
+            if equal_lens && first_len > 0 {
+                dinkster_kernels::flash_attn_bf16_strided_out_checked(
+                    q_ptr,
+                    first_len * QKV_DIM,
+                    QKV_DIM,
+                    k_ptr,
+                    first_len * QKV_DIM,
+                    QKV_DIM,
+                    v_ptr,
+                    first_len * QKV_DIM,
+                    QKV_DIM,
+                    attn_ptr,
+                    first_len * ATTN_INNER,
+                    ATTN_INNER,
+                    spans.len(),
+                    first_len,
+                    first_len,
+                    NUM_HEADS,
+                    NUM_HEADS,
+                    HEAD_DIM,
+                    false,
+                    s_ptr,
+                )?;
+            } else {
+                for &(row_off, sl) in spans {
+                    if sl == 0 {
+                        continue;
+                    }
+                    let q_lane = (q_ptr as *const u8).add(row_off * QKV_DIM * 2) as *const c_void;
+                    let k_lane = (k_ptr as *const u8).add(row_off * QKV_DIM * 2) as *const c_void;
+                    let v_lane = (v_ptr as *const u8).add(row_off * QKV_DIM * 2) as *const c_void;
+                    let o_lane =
+                        (attn_ptr as *mut u8).add(row_off * ATTN_INNER * 2) as *mut c_void;
+                    dinkster_kernels::flash_attn_bf16_strided_out_checked(
+                        q_lane,
+                        sl * QKV_DIM,
+                        QKV_DIM,
+                        k_lane,
+                        sl * QKV_DIM,
+                        QKV_DIM,
+                        v_lane,
+                        sl * QKV_DIM,
+                        QKV_DIM,
+                        o_lane,
+                        sl * ATTN_INNER,
+                        ATTN_INNER,
+                        1,
+                        sl,
+                        sl,
+                        NUM_HEADS,
+                        NUM_HEADS,
+                        HEAD_DIM,
+                        false,
+                        s_ptr,
+                    )?;
+                }
+            }
+        } else if let Some(usp_ctx) = usp {
             exec_usp2d_attention_bf16(
                 q_ptr,
                 s_len * QKV_DIM,
@@ -5508,6 +5657,390 @@ impl MiniMaxH3Model {
         guard.finish_pass(ctx)?;
         ctx.leave_workspace_idle();
         Ok((vv, va))
+    }
+
+    /// Evaluates `B >= 2` independent lanes (e.g. `CFG` positive + negative conditioning with
+    /// equal or unequal prompt lengths, or multi-seed batching) in **one** single-pass streaming
+    /// evaluation over `total_rows = sum_b(seq_len_b)`:
+    /// - Streams and multiplies all 50 blocks' weights (`qkv_proj`, `out_proj`, `fc1`, `fc2`) ONCE
+    ///   across all `B` lanes instead of `B` times (`~2x` offloading speedup at `B = 2`).
+    /// - Keeps per-lane self-attention strictly isolated (`[row_off_b .. row_off_b + seq_len_b]`),
+    ///   using a single batched `B`-lane FlashAttention kernel when `seq_len`s match and exact
+    ///   zero-padding slice launches when prompt lengths differ.
+    pub fn forward_batched_velocity_with_context(
+        &self,
+        ctx: &mut ExecutionContext,
+        lanes: &[H3BatchLaneInput<'_>],
+        sigma: f32,
+        attn_cfg: &AttentionConfig,
+    ) -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
+        if lanes.is_empty() {
+            return Ok(Vec::new());
+        }
+        if lanes.len() == 1 {
+            let l0 = &lanes[0];
+            let single = self.forward_raw_velocity_with_context(
+                ctx,
+                l0.refined_text_bf16,
+                l0.token_tags,
+                l0.video_x,
+                l0.audio_carried,
+                l0.vid_t,
+                l0.orig_h,
+                l0.orig_w,
+                l0.aud_t,
+                sigma,
+                l0.cond,
+                attn_cfg,
+            )?;
+            return Ok(vec![single]);
+        }
+        if self.block_range != (0, NUM_LAYERS) {
+            bail!(
+                "forward_batched_velocity_with_context requires full layer range (0..{NUM_LAYERS}), got {:?}",
+                self.block_range
+            );
+        }
+
+        ctx.backend().bind_thread();
+        ctx.check_cancelled()?;
+        let align256 = |x: usize| (x + 255) & !255;
+        let sigma_v = sigma.max(1e-6);
+        let sigma_a = time_shift_sigma(sigma_v, SHIFT_VIDEO, SHIFT_AUDIO);
+
+        struct LanePrepared {
+            geo: PackedGeometry,
+            unique_t: Vec<f32>,
+            seg_ids: Vec<i32>,
+            final_seg_ids: Vec<i32>,
+            row_off: usize,
+            v_elems: usize,
+            a_elems: usize,
+        }
+
+        let mut prep = Vec::with_capacity(lanes.len());
+        let mut merged_unique_t = Vec::new();
+        let mut total_rows = 0usize;
+        let mut max_embed = 1024usize;
+        for ln in lanes {
+            let geo = build_general_packed_geometry(
+                ln.token_tags.len(),
+                ln.vid_t,
+                ln.orig_h,
+                ln.orig_w,
+                ln.aud_t,
+                ln.cond,
+                &self.inv_freq,
+            );
+            let (unique_t, seg_ids, final_seg_ids) = build_step_seg_ids_and_unique_t(
+                &geo,
+                ln.token_tags,
+                sigma_v,
+                sigma_a,
+                ln.cond.visual_cond_noise_aug,
+                ln.cond.audio_cond_noise_aug,
+            );
+            merged_unique_t.extend_from_slice(&unique_t);
+            max_embed = max_embed
+                .max(geo.total_video_embed_rows)
+                .max(geo.total_audio_embed_rows);
+            let row_off = total_rows;
+            total_rows += geo.seq_len;
+            prep.push(LanePrepared {
+                geo,
+                unique_t,
+                seg_ids,
+                final_seg_ids,
+                row_off,
+                v_elems: VIDEO_CHANNELS * ln.vid_t * ln.orig_h * ln.orig_w,
+                a_elems: AUDIO_CHANNELS * 2 * ln.aud_t,
+            });
+        }
+        merged_unique_t.sort_by(|a, b| a.total_cmp(b));
+        merged_unique_t.dedup_by(|a, b| a.to_bits() == b.to_bits());
+        let mut merged_t_map = BTreeMap::new();
+        for (idx, &tv) in merged_unique_t.iter().enumerate() {
+            merged_t_map.insert(tv.to_bits(), idx as i32);
+        }
+
+        let mut merged_seg_ids = Vec::with_capacity(total_rows);
+        let mut merged_cos = Vec::with_capacity(total_rows * ROT_PAIRS);
+        let mut merged_sin = Vec::with_capacity(total_rows * ROT_PAIRS);
+        let mut lane_spans = Vec::with_capacity(lanes.len());
+        let mut remapped_final_segs = Vec::with_capacity(lanes.len());
+        let mut batch_hash = 0xcbf2_9ce4_8422_2325u64;
+        for lp in &prep {
+            lane_spans.push((lp.row_off, lp.geo.seq_len));
+            batch_hash = (batch_hash ^ (lp.geo.seq_len as u64)).wrapping_mul(0x1000_0000_01b3);
+            for &sid in &lp.seg_ids {
+                let old_slot = (sid / 3) as usize;
+                let tag = sid % 3;
+                let new_slot = merged_t_map[&lp.unique_t[old_slot].to_bits()];
+                merged_seg_ids.push(new_slot * 3 + tag);
+            }
+            merged_cos.extend_from_slice(&lp.geo.cos_tab);
+            merged_sin.extend_from_slice(&lp.geo.sin_tab);
+            let f_remap: Vec<i32> = lp
+                .final_seg_ids
+                .iter()
+                .map(|&fid| merged_t_map[&lp.unique_t[fid as usize].to_bits()])
+                .collect();
+            remapped_final_segs.push(f_remap);
+        }
+
+        let max_hr = self
+            .hook_rt
+            .as_ref()
+            .map(|r| r.max_rank_sum())
+            .unwrap_or(0)
+            .max(256);
+        let has_non_int8_attn = self.specs.iter().any(|b| {
+            [&b.qkv_proj, &b.out_proj].iter().any(|sp| {
+                !matches!(sp.encoding, dinkster_nn::LinearEncoding::Int8ConvRot { .. })
+            })
+        });
+        let wsl = WorkspaceLayout::plan(
+            ctx.backend(),
+            total_rows.max(1024),
+            max_embed,
+            merged_unique_t.len().max(4),
+            max_hr,
+            self.v_out_spec.out_features,
+            attn_cfg,
+            has_non_int8_attn,
+        );
+
+        let guard = self.streamer.enter_context_pass(ctx, wsl.total_ws)?;
+        let _ = ctx.check_or_set_uploaded_key(guard.ws_ptr(), u64::MAX - 17);
+        let be_lane = Arc::clone(ctx.backend());
+        let stream = be_lane.compute_stream();
+
+        if ctx.mark_prewarmed(((total_rows as u64) << 24) ^ 0x4241_5443) {
+            let mlp_m = wsl.mlp_tile_m.min(total_rows);
+            for b in &self.specs {
+                for (sp, m) in [
+                    (&b.qkv_proj, total_rows),
+                    (&b.out_proj, total_rows),
+                    (&b.fc1, mlp_m),
+                    (&b.fc2, mlp_m),
+                ] {
+                    dinkster_nn::note_linear_row_tile_scratch(&be_lane, sp, m);
+                }
+            }
+            for sp in self
+                .specs
+                .first()
+                .into_iter()
+                .flat_map(|b| [&b.qkv_proj, &b.out_proj, &b.fc1, &b.fc2])
+            {
+                let rem_m = total_rows % wsl.mlp_tile_m;
+                for dt in [DType::BF16, DType::F32] {
+                    dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, total_rows, dt)?;
+                    dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, mlp_m, dt)?;
+                    if rem_m > 0 {
+                        dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, rem_m, dt)?;
+                    }
+                }
+            }
+            let _held = self.streamer.hold_addresses();
+            if let Some(dummy_blob) = self.streamer.any_block_or_slot_ptr() {
+                let scratch = LinearScratch {
+                    q_act_i8: ctx.ws.ptr_offset(wsl.off_qi8) as *mut i8,
+                    row_scales: ctx.ws.ptr_offset(wsl.off_rsc) as *mut f32,
+                    c_i32: ctx.ws.ptr_offset(wsl.off_ci32) as *mut i32,
+                    act_buf: ctx.ws.ptr_offset(wsl.off_act),
+                };
+                unsafe {
+                    dinkster_hal::memset_async(
+                        ctx.ws.as_mut_ptr(),
+                        0,
+                        wsl.off_seg_ids,
+                        stream,
+                    )?;
+                    let (qkv_proj_scratch, out_proj_scratch) =
+                        wsl.seq_scratch(&ctx.ws, total_rows);
+                    prewarm_linear_exec(
+                        &be_lane,
+                        &self.specs[0].qkv_proj,
+                        dummy_blob,
+                        ctx.ws.ptr_offset(wsl.off_norm),
+                        total_rows,
+                        DType::BF16,
+                        InputAct::None,
+                        std::ptr::null(),
+                        ctx.ws.ptr_offset(wsl.off_qkv),
+                        &qkv_proj_scratch,
+                    )?;
+                    prewarm_linear_exec(
+                        &be_lane,
+                        &self.specs[0].out_proj,
+                        dummy_blob,
+                        ctx.ws.ptr_offset(wsl.off_attn),
+                        total_rows,
+                        DType::BF16,
+                        InputAct::None,
+                        std::ptr::null(),
+                        ctx.ws.ptr_offset(wsl.off_qkv),
+                        &out_proj_scratch,
+                    )?;
+                    let mut m_rem = total_rows;
+                    while m_rem > 0 {
+                        let tm = m_rem.min(wsl.mlp_tile_m);
+                        prewarm_linear_exec(
+                            &be_lane,
+                            &self.specs[0].fc1,
+                            dummy_blob,
+                            ctx.ws.ptr_offset(wsl.off_norm),
+                            tm,
+                            DType::BF16,
+                            InputAct::None,
+                            std::ptr::null(),
+                            ctx.ws.ptr_offset(wsl.off_qkv),
+                            &scratch,
+                        )?;
+                        prewarm_linear_exec(
+                            &be_lane,
+                            &self.specs[0].fc2,
+                            dummy_blob,
+                            ctx.ws.ptr_offset(wsl.off_qkv),
+                            tm,
+                            DType::BF16,
+                            InputAct::SwiGlu,
+                            std::ptr::null(),
+                            ctx.ws.ptr_offset(wsl.off_norm),
+                            &scratch,
+                        )?;
+                        m_rem -= tm;
+                    }
+                }
+            }
+        }
+
+        let (block_mods, final_mods) = self.adaln.eval_step_mods(&be_lane, &merged_unique_t)?;
+        ctx.ws.upload_slice(wsl.off_seg_ids, &merged_seg_ids, stream)?;
+        ctx.ws.upload_slice(wsl.off_cos, &merged_cos, stream)?;
+        ctx.ws.upload_slice(wsl.off_sin, &merged_sin, stream)?;
+        ctx.ws.upload_slice(wsl.off_step_mods, &block_mods, stream)?;
+
+        for (b_idx, ln) in lanes.iter().enumerate() {
+            let lp = &prep[b_idx];
+            let off_v_stage = wsl.off_act;
+            let off_a_stage = align256(off_v_stage + lp.v_elems * 4);
+            ctx.ws.upload_slice(off_v_stage, ln.video_x, stream)?;
+            if lp.a_elems > 0 {
+                ctx.ws.upload_slice(off_a_stage, ln.audio_carried, stream)?;
+            }
+            let vx_dev = ctx.ws.ptr_offset(off_v_stage);
+            let ax_dev = if lp.a_elems > 0 {
+                ctx.ws.ptr_offset(off_a_stage)
+            } else {
+                std::ptr::null_mut()
+            };
+            unsafe {
+                self.embed_and_pack_into_device_with_ws(
+                    &be_lane,
+                    &ctx.ws,
+                    &wsl,
+                    &lp.geo,
+                    ln.refined_text_bf16,
+                    vx_dev,
+                    ln.vid_t,
+                    ln.orig_h,
+                    ln.orig_w,
+                    ax_dev,
+                    ln.aud_t,
+                    DType::F32,
+                    ctx.ws.ptr_offset(wsl.off_h + lp.row_off * HIDDEN_SIZE * 2),
+                )?;
+            }
+        }
+
+        let _legacy_attn_guard = attn_cfg.install_fallback_guard_if_unset();
+        let num_mod_segs = 3 * merged_unique_t.len();
+        let has_hooks = self.hook_rt.is_some() || !self.control_hooks.is_empty();
+        let graph_sig = if has_hooks {
+            None
+        } else {
+            Some(batch_hash ^ ((num_mod_segs as u64) << 2) ^ 0x4232_0000_0000_0000)
+        };
+
+        let specs = &self.specs;
+        let hook_rt_ref = self.hook_rt.as_ref();
+        let layout_ref = &prep[0].geo.layout;
+        let spans_ref = lane_spans.as_slice();
+        let ws_ptr_raw = &ctx.ws as *const ManagedWorkspace;
+        self.streamer
+            .run_all_in_context_pass(&guard, ctx, graph_sig, |bi, blob_ptr, be| unsafe {
+                let ws_ref = &*ws_ptr_raw;
+                Self::exec_one_block_on_state_full(
+                    specs,
+                    &wsl,
+                    ws_ref,
+                    hook_rt_ref,
+                    bi,
+                    bi,
+                    blob_ptr,
+                    be,
+                    ws_ref.ptr_offset(wsl.off_h),
+                    ws_ref.ptr_offset(wsl.off_seg_ids) as *const i32,
+                    ws_ref.ptr_offset(wsl.off_cos) as *const f32,
+                    ws_ref.ptr_offset(wsl.off_sin) as *const f32,
+                    ws_ref.ptr_offset(wsl.off_step_mods) as *const f32,
+                    num_mod_segs,
+                    total_rows,
+                    sigma,
+                    0.0,
+                    1.0,
+                    layout_ref,
+                    attn_cfg,
+                    None,
+                    Some(spans_ref),
+                )
+            })?;
+
+        let mut outputs = Vec::with_capacity(lanes.len());
+        for (b_idx, ln) in lanes.iter().enumerate() {
+            let lp = &prep[b_idx];
+            let off_v_stage = wsl.off_act;
+            let off_a_stage = align256(off_v_stage + lp.v_elems * 4);
+            let vx_dev = ctx.ws.ptr_offset(off_v_stage);
+            let ax_dev = if lp.a_elems > 0 {
+                ctx.ws.ptr_offset(off_a_stage)
+            } else {
+                std::ptr::null_mut()
+            };
+            unsafe {
+                self.run_final_layer_to_device_with_ws(
+                    &be_lane,
+                    &ctx.ws,
+                    &wsl,
+                    &lp.geo,
+                    ctx.ws.ptr_offset(wsl.off_h + lp.row_off * HIDDEN_SIZE * 2),
+                    &final_mods,
+                    &remapped_final_segs[b_idx],
+                    merged_unique_t.len(),
+                    ln.vid_t,
+                    ln.orig_h,
+                    ln.orig_w,
+                    ln.aud_t,
+                    sigma,
+                    vx_dev,
+                    ax_dev,
+                    DType::F32,
+                )?;
+            }
+            let vv = ctx.ws.download_vec::<f32>(off_v_stage, lp.v_elems)?;
+            let va = if lp.a_elems > 0 {
+                ctx.ws.download_vec::<f32>(off_a_stage, lp.a_elems)?
+            } else {
+                Vec::new()
+            };
+            outputs.push((vv, va));
+        }
+
+        guard.finish_pass(ctx)?;
+        ctx.leave_workspace_idle();
+        Ok(outputs)
     }
 
     /// Universal Multi-GPU Mode B (`BlockShard` / `PipelineParallel`): evaluates one single-step
