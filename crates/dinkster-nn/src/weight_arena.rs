@@ -507,18 +507,26 @@ impl WeightArena {
     /// How many blocks are on the device whole.
     #[inline]
     pub(crate) fn num_resident(&self) -> usize {
-        self.dev.len() - self.streamed.len()
+        if self.parked || self.by_op.is_some() {
+            0
+        } else {
+            self.dev.len() - self.streamed.len()
+        }
     }
 
     /// How many blocks from the first on are all on the device whole.
     #[inline]
     pub(crate) fn resident_prefix(&self) -> usize {
-        self.streamed.first().copied().unwrap_or(self.dev.len())
+        if self.parked || self.by_op.is_some() {
+            0
+        } else {
+            self.streamed.first().copied().unwrap_or(self.dev.len())
+        }
     }
 
     #[inline]
     pub(crate) fn is_resident(&self, i: usize) -> bool {
-        !self.parked && self.tail_pages[i] == 0
+        !self.parked && self.by_op.is_none() && self.tail_pages[i] == 0
     }
 
     /// The address block `i` is read at; the tail of a streamed block is valid for work
@@ -1383,7 +1391,7 @@ impl WeightArena {
         &self,
         headroom_bytes: usize,
     ) -> Option<(usize, usize)> {
-        if self.parked || self.busy || self.streamed.is_empty() {
+        if self.parked || self.busy || (self.by_op.is_none() && self.streamed.is_empty()) {
             return None;
         }
         let keep_free =
@@ -1405,19 +1413,20 @@ impl WeightArena {
         unused: usize,
         keep_free: usize,
     ) -> Option<usize> {
-        if self.parked || self.busy || self.streamed.is_empty() {
+        if self.parked || self.busy || (self.by_op.is_none() && self.streamed.is_empty()) {
             return None;
         }
         if unused < keep_free + 2 * self.page {
             return None;
         }
-        // Worth a refit, which drops captured graphs, only when more weights end up resident.
+        // Worth a refit, which drops captured graphs, only when more weights end up resident
+        // or the arena leaves operation-at-a-time paging for whole-block streaming.
         let target = (self.held_bytes() + unused - keep_free).min(self.total_bytes());
         let plan = self.plan(target).ok()?;
         let resident: usize = (0..self.dev.len())
             .map(|i| self.prefix_for(i, plan.tail_pages[i]))
             .sum();
-        (resident > self.prefix.iter().sum()).then_some(target)
+        (self.by_op.is_some() || resident > self.prefix.iter().sum()).then_some(target)
     }
 
     /// Takes `target_bytes` of device memory in all. No device work may be queued against the

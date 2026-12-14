@@ -2576,19 +2576,16 @@ void launch_quantize_int8_rowwise_convrot64_kernel(
                 cudaGetDevice(&dev);
                 const int dslot = dev & 15;
                 if (static_cast<int>(smem_bytes) > max_smem_set[dslot]) {
-                    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-                    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
-                        cudaError_t attr_err = cudaFuncSetAttribute(
-                            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                            static_cast<int>(smem_bytes));
-                        if (attr_err != cudaSuccess) {
-                            throw std::runtime_error(
-                                std::string("convrot64 fused kernel shared memory request (") +
-                                std::to_string(smem_bytes) + " bytes) failed: " +
-                                cudaGetErrorString(attr_err));
-                        }
-                        max_smem_set[dslot] = static_cast<int>(smem_bytes);
+                    cudaError_t attr_err = cudaFuncSetAttribute(
+                        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        static_cast<int>(smem_bytes));
+                    if (attr_err != cudaSuccess) {
+                        throw std::runtime_error(
+                            std::string("convrot64 fused kernel shared memory request (") +
+                            std::to_string(smem_bytes) + " bytes) failed: " +
+                            cudaGetErrorString(attr_err));
                     }
+                    max_smem_set[dslot] = static_cast<int>(smem_bytes);
                 }
                 kernel<<<static_cast<unsigned int>(num_rows), kBt, smem_bytes, stream>>>(
                     static_cast<const InputType*>(input),
