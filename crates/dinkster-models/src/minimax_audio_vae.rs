@@ -229,11 +229,15 @@ impl MiniMaxAudioVaeDecoder {
             })
         }
 
+        let audio_cap = std::fs::metadata(vae_ckpt.as_ref())
+            .map(|m| (m.len() as usize / 2) + (32 << 20))
+            .unwrap_or(320 << 20)
+            .max(288 << 20);
         let (specs, weights) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
             vae_ckpt.as_ref(),
             "minimax_audio_vae.decoder",
-            &[160 << 20],
+            &[audio_cap],
             0,
             |st_file, _, sw| pack_audio_decoder(st_file, sw),
         )
