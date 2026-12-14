@@ -233,7 +233,7 @@ impl MiniMaxAudioVaeDecoder {
             backend,
             vae_ckpt.as_ref(),
             "minimax_audio_vae.decoder",
-            &[128 << 20],
+            &[160 << 20],
             0,
             |st_file, _, sw| pack_audio_decoder(st_file, sw),
         )
