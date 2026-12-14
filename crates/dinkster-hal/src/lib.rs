@@ -523,6 +523,18 @@ pub trait VramReclaimer: Send + Sync {
         0
     }
 
+    /// Frees dead idle scratch memory (such as an `IdleWorkspace` between calls) that costs
+    /// zero PCIe reloads to discard. Asked before shrinking any model's resident weights.
+    fn reclaim_idle_scratch(&self) -> usize {
+        0
+    }
+
+    /// Device bytes this holder could give back right now while idle (either idle scratch
+    /// memory or an unleased, non-running weight arena's mapped bytes).
+    fn reclaimable_idle_bytes(&self) -> usize {
+        0
+    }
+
     /// Bytes this holder keeps off the device for lack of room and would bring back if it
     /// had it.
     fn waiting_bytes(&self) -> usize {

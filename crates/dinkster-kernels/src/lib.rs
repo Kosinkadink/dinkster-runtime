@@ -632,6 +632,309 @@ pub unsafe fn dk_rotate_quant_bf16_to_i8(
     panic!("dk_rotate_quant_bf16_to_i8 requires CUDA backend");
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VitVaeFrameTask {
+    pub fi: i32,
+    pub mode: i32,
+    pub dst_idx: i32,
+    pub prev_idx: i32,
+    pub wa: f32,
+    pub wb: f32,
+    pub pad0: f32,
+    pub pad1: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn dk_vit_vae_post_quant_f16(
+    latent: *const f32,
+    pq_params: *const f32,
+    z_pq_f16: *mut c_void,
+    t_lat: i32,
+    z_t_padded: i32,
+    hw: i32,
+    stream: *mut c_void,
+) {
+    #[cfg(dk_has_cuda_kernels)]
+    {
+        extern "C" {
+            fn dk_cuda_vit_vae_post_quant_f16(
+                latent: *const f32,
+                pq_params: *const f32,
+                z_pq_f16: *mut c_void,
+                t_lat: i32,
+                z_t_padded: i32,
+                hw: i32,
+                stream: *mut c_void,
+            );
+        }
+        if dinkster_hal::active_thread_backend_kind() == dinkster_hal::BackendKind::Cuda {
+            dk_cuda_vit_vae_post_quant_f16(latent, pq_params, z_pq_f16, t_lat, z_t_padded, hw, stream);
+            return;
+        }
+    }
+    let _ = (latent, pq_params, z_pq_f16, t_lat, z_t_padded, hw, stream);
+    panic!("dk_vit_vae_post_quant_f16 requires CUDA backend");
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn dk_vit_vae_gather_tiles_f16(
+    z_pq_f16: *const c_void,
+    tile_coords: *const i32,
+    chunk_in_f16: *mut c_void,
+    total_tiles: i32,
+    ts: i32,
+    clip_t: i32,
+    tile_h_lat: i32,
+    tile_w_lat: i32,
+    h_lat: i32,
+    w_lat: i32,
+    stream: *mut c_void,
+) {
+    #[cfg(dk_has_cuda_kernels)]
+    {
+        extern "C" {
+            fn dk_cuda_vit_vae_gather_tiles_f16(
+                z_pq_f16: *const c_void,
+                tile_coords: *const i32,
+                chunk_in_f16: *mut c_void,
+                total_tiles: i32,
+                ts: i32,
+                clip_t: i32,
+                tile_h_lat: i32,
+                tile_w_lat: i32,
+                h_lat: i32,
+                w_lat: i32,
+                stream: *mut c_void,
+            );
+        }
+        if dinkster_hal::active_thread_backend_kind() == dinkster_hal::BackendKind::Cuda {
+            dk_cuda_vit_vae_gather_tiles_f16(
+                z_pq_f16,
+                tile_coords,
+                chunk_in_f16,
+                total_tiles,
+                ts,
+                clip_t,
+                tile_h_lat,
+                tile_w_lat,
+                h_lat,
+                w_lat,
+                stream,
+            );
+            return;
+        }
+    }
+    let _ = (
+        z_pq_f16,
+        tile_coords,
+        chunk_in_f16,
+        total_tiles,
+        ts,
+        clip_t,
+        tile_h_lat,
+        tile_w_lat,
+        h_lat,
+        w_lat,
+        stream,
+    );
+    panic!("dk_vit_vae_gather_tiles_f16 requires CUDA backend");
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn dk_vit_vae_pack_embed_tokens_f16(
+    embed_patches: *const c_void,
+    reg_tokens: *const c_void,
+    dst_h: *mut c_void,
+    b_tiles: i32,
+    patches_per_tile: i32,
+    num_reg: i32,
+    s_tok: i32,
+    dim: i32,
+    stream: *mut c_void,
+) {
+    #[cfg(dk_has_cuda_kernels)]
+    {
+        extern "C" {
+            fn dk_cuda_vit_vae_pack_embed_tokens_f16(
+                embed_patches: *const c_void,
+                reg_tokens: *const c_void,
+                dst_h: *mut c_void,
+                b_tiles: i32,
+                patches_per_tile: i32,
+                num_reg: i32,
+                s_tok: i32,
+                dim: i32,
+                stream: *mut c_void,
+            );
+        }
+        if dinkster_hal::active_thread_backend_kind() == dinkster_hal::BackendKind::Cuda {
+            dk_cuda_vit_vae_pack_embed_tokens_f16(
+                embed_patches,
+                reg_tokens,
+                dst_h,
+                b_tiles,
+                patches_per_tile,
+                num_reg,
+                s_tok,
+                dim,
+                stream,
+            );
+            return;
+        }
+    }
+    let _ = (embed_patches, reg_tokens, dst_h, b_tiles, patches_per_tile, num_reg, s_tok, dim, stream);
+    panic!("dk_vit_vae_pack_embed_tokens_f16 requires CUDA backend");
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn dk_vit_vae_unpatch_blend_tile_f16(
+    proj_tile: *const c_void,
+    pt_ratio: i32,
+    proj_out_d: i32,
+    zhl: i32,
+    zwl: i32,
+    tile_i: i32,
+    tile_j: i32,
+    n_y: i32,
+    n_x: i32,
+    x0: i32,
+    out_y: i32,
+    out_x: i32,
+    out_h: i32,
+    out_w: i32,
+    prev_ov_h: i32,
+    next_ov_h: i32,
+    prev_ov_w: i32,
+    next_ov_w: i32,
+    max_th: i32,
+    max_y_ov: i32,
+    max_x_ov: i32,
+    strip_prev: *const f32,
+    strip_curr: *mut f32,
+    left_prev: *const f32,
+    left_curr: *mut f32,
+    prev_temporal_ov: *const f32,
+    chunk_final_out: *mut f32,
+    next_temporal_ov: *mut f32,
+    tasks: *const VitVaeFrameTask,
+    num_active_frames: i32,
+    stream: *mut c_void,
+) {
+    #[cfg(dk_has_cuda_kernels)]
+    {
+        extern "C" {
+            fn dk_cuda_vit_vae_unpatch_blend_tile_f16(
+                proj_tile: *const c_void,
+                pt_ratio: i32,
+                proj_out_d: i32,
+                zhl: i32,
+                zwl: i32,
+                tile_i: i32,
+                tile_j: i32,
+                n_y: i32,
+                n_x: i32,
+                x0: i32,
+                out_y: i32,
+                out_x: i32,
+                out_h: i32,
+                out_w: i32,
+                prev_ov_h: i32,
+                next_ov_h: i32,
+                prev_ov_w: i32,
+                next_ov_w: i32,
+                max_th: i32,
+                max_y_ov: i32,
+                max_x_ov: i32,
+                strip_prev: *const f32,
+                strip_curr: *mut f32,
+                left_prev: *const f32,
+                left_curr: *mut f32,
+                prev_temporal_ov: *const f32,
+                chunk_final_out: *mut f32,
+                next_temporal_ov: *mut f32,
+                tasks: *const c_void,
+                num_active_frames: i32,
+                stream: *mut c_void,
+            );
+        }
+        if dinkster_hal::active_thread_backend_kind() == dinkster_hal::BackendKind::Cuda {
+            dk_cuda_vit_vae_unpatch_blend_tile_f16(
+                proj_tile,
+                pt_ratio,
+                proj_out_d,
+                zhl,
+                zwl,
+                tile_i,
+                tile_j,
+                n_y,
+                n_x,
+                x0,
+                out_y,
+                out_x,
+                out_h,
+                out_w,
+                prev_ov_h,
+                next_ov_h,
+                prev_ov_w,
+                next_ov_w,
+                max_th,
+                max_y_ov,
+                max_x_ov,
+                strip_prev,
+                strip_curr,
+                left_prev,
+                left_curr,
+                prev_temporal_ov,
+                chunk_final_out,
+                next_temporal_ov,
+                tasks as *const c_void,
+                num_active_frames,
+                stream,
+            );
+            return;
+        }
+    }
+    let _ = (
+        proj_tile,
+        pt_ratio,
+        proj_out_d,
+        zhl,
+        zwl,
+        tile_i,
+        tile_j,
+        n_y,
+        n_x,
+        x0,
+        out_y,
+        out_x,
+        out_h,
+        out_w,
+        prev_ov_h,
+        next_ov_h,
+        prev_ov_w,
+        next_ov_w,
+        max_th,
+        max_y_ov,
+        max_x_ov,
+        strip_prev,
+        strip_curr,
+        left_prev,
+        left_curr,
+        prev_temporal_ov,
+        chunk_final_out,
+        next_temporal_ov,
+        tasks,
+        num_active_frames,
+        stream,
+    );
+    panic!("dk_vit_vae_unpatch_blend_tile_f16 requires CUDA backend");
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub unsafe fn dk_conv1d_f32(x: *const f32, weight: *const f32, bias: *const f32, out: *mut f32, b: i32, cin: i32, lin: i32, cout: i32, lout: i32, k: i32, stride: i32, pad_left: i32, dilation: i32, groups: i32, pad_mode: i32, stream: *mut c_void) {

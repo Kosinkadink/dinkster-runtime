@@ -16,6 +16,18 @@ struct IdleWorkspace {
 }
 
 impl VramReclaimer for IdleWorkspace {
+    fn reclaim_idle_scratch(&self) -> usize {
+        self.give_way()
+    }
+
+    fn reclaimable_idle_bytes(&self) -> usize {
+        self.slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, VmmAllocation::mapped_bytes)
+    }
+
     fn reclaim(&self, _bytes: usize, _idle: bool) -> usize {
         0
     }

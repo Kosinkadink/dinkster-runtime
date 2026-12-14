@@ -365,6 +365,19 @@ impl Drop for AddressLease {
 }
 
 impl VramReclaimer for SharedArena {
+    fn reclaimable_idle_bytes(&self) -> usize {
+        match self.0.try_lock() {
+            Ok(arena)
+                if !arena.parked
+                    && !arena.busy
+                    && arena.leases.load(std::sync::atomic::Ordering::Acquire) == 0 =>
+            {
+                arena.held_bytes()
+            }
+            _ => 0,
+        }
+    }
+
     fn reclaim(&self, bytes: usize, idle: bool) -> usize {
         match self.0.try_lock() {
             Ok(mut arena) => arena.reclaim(bytes, idle),
@@ -1259,17 +1272,40 @@ impl WeightArena {
     /// The memory to take when free memory exceeds what a pass has been seen to need: the
     /// allowance a model leaves at load is a guess, and every spare GiB kept off the device
     /// costs about 45 ms a step on a PCIe 4 link.
-    pub(crate) fn growth_target(&self) -> Option<usize> {
+    pub(crate) fn stage_turn_shortfall_and_floor(
+        &self,
+        headroom_bytes: usize,
+    ) -> Option<(usize, usize)> {
         if self.parked || self.busy || self.streamed.is_empty() {
             return None;
         }
-        let keep_free = self.transient? + self.slack + DRIVER_FLOOR;
-        let unused = self.backend.free_device_bytes();
+        let keep_free =
+            self.transient.unwrap_or(0) + self.slack + headroom_bytes.max(DRIVER_FLOOR);
+        let want_total = self.total_bytes() + keep_free;
+        let have_now = self.held_bytes() + self.backend.free_device_bytes();
+        Some((want_total.saturating_sub(have_now), keep_free))
+    }
+
+    pub(crate) fn growth_target(&self) -> Option<usize> {
+        self.growth_target_with_unused(
+            self.backend.free_device_bytes(),
+            self.transient? + self.slack + DRIVER_FLOOR,
+        )
+    }
+
+    pub(crate) fn growth_target_with_unused(
+        &self,
+        unused: usize,
+        keep_free: usize,
+    ) -> Option<usize> {
+        if self.parked || self.busy || self.streamed.is_empty() {
+            return None;
+        }
         if unused < keep_free + 2 * self.page {
             return None;
         }
         // Worth a refit, which drops captured graphs, only when more weights end up resident.
-        let target = self.held_bytes() + unused - keep_free;
+        let target = (self.held_bytes() + unused - keep_free).min(self.total_bytes());
         let plan = self.plan(target).ok()?;
         let resident: usize = (0..self.dev.len())
             .map(|i| self.prefix_for(i, plan.tail_pages[i]))

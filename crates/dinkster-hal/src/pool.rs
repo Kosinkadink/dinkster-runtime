@@ -123,6 +123,7 @@ pub struct PhysicalVmmPool {
     driver_calls: AtomicU64,
     refused: AtomicU64,
     reclaimed: AtomicU64,
+    active_turn: std::sync::atomic::AtomicUsize,
     holders: Mutex<Vec<Holder>>,
     host_reclaimer: Mutex<Option<HostReclaimer>>,
 }
@@ -162,6 +163,7 @@ impl PhysicalVmmPool {
             driver_calls: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             reclaimed: AtomicU64::new(0),
+            active_turn: std::sync::atomic::AtomicUsize::new(0),
             holders: Mutex::new(Vec::new()),
             host_reclaimer: Mutex::new(None),
         });
@@ -273,6 +275,30 @@ impl PhysicalVmmPool {
         });
     }
 
+    /// Records `arena_key` (`Arc::as_ptr(arena) as usize`) as the active weight arena on
+    /// this device, returning `true` when the active stage changed since the last pass.
+    pub fn claim_stage_turn(&self, arena_key: usize) -> bool {
+        self.active_turn.swap(arena_key, Ordering::AcqRel) != arena_key
+    }
+
+    /// Device bytes held right now by idle workspaces or other idle, unleased weight arenas
+    /// that can give way to `be`. Any arena whose lock is currently held by the caller returns
+    /// `0` via `try_lock`, so the caller's own arena is automatically excluded.
+    pub fn reclaimable_idle_bytes(&self, be: &CudaBackend) -> usize {
+        let budget_left = be
+            .vram_budget_bytes()
+            .saturating_sub(be.allocated_vram_bytes());
+        let only_ctx = (budget_left < be.free_hardware_vram_bytes()).then_some(ctx_key(be));
+        let holders: Vec<Arc<dyn VramReclaimer>> = {
+            let list = self.holders.lock().unwrap();
+            list.iter()
+                .filter(|h| only_ctx.map_or(true, |ctx| h.ctx == ctx))
+                .filter_map(|h| h.reclaimer.upgrade())
+                .collect()
+        };
+        holders.iter().map(|h| h.reclaimable_idle_bytes()).sum()
+    }
+
     /// Bytes `be`'s holders keep off the device for lack of room.
     pub fn waiting_bytes(&self, be: &CudaBackend) -> usize {
         let ctx = ctx_key(be);
@@ -324,6 +350,12 @@ impl PhysicalVmmPool {
                     }
                 }
             }
+        }
+        for holder in &holders {
+            if freed >= bytes {
+                break;
+            }
+            freed += holder.reclaim_idle_scratch();
         }
         for holder in &holders {
             if freed >= bytes {

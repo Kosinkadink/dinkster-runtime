@@ -6858,3 +6858,369 @@ void dk_strided_sdpa_f32(
 }
 
 } // extern "C"
+
+namespace {
+
+struct DkVitVaeFrameTask {
+    int32_t fi;
+    int32_t mode;     // 0 = Final, 1 = BlendPrevToFinal, 2 = RawOverlap
+    int32_t dst_idx;
+    int32_t prev_idx;
+    float wa;
+    float wb;
+    float pad0;
+    float pad1;
+};
+
+__global__ void vit_vae_post_quant_f16_kernel(
+    const float* __restrict__ latent,     // [24, t_lat, hw]
+    const float* __restrict__ pq_params,  // l_mean[24], l_std[24], pq_w[576], pq_b[24]
+    __half* __restrict__ z_pq_f16,        // [z_t_padded * hw, 24]
+    int t_lat,
+    int z_t_padded,
+    int hw
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)z_t_padded * hw;
+    if (idx >= total) return;
+
+    int ti = (int)(idx / hw);
+    int p = (int)(idx - (int64_t)ti * hw);
+    int src_t = ti < (t_lat - 1) ? ti : (t_lat - 1);
+
+    const float* l_mean = pq_params;
+    const float* l_std = pq_params + 24;
+    const float* pq_w = pq_params + 48;
+    const float* pq_b = pq_params + 48 + 576;
+
+    float z_in[24];
+    #pragma unroll
+    for (int ci = 0; ci < 24; ++ci) {
+        float raw = __half2float(__float2half(latent[((int64_t)ci * t_lat + src_t) * hw + p]));
+        float m = __half2float(__float2half(l_mean[ci]));
+        float s = __half2float(__float2half(l_std[ci]));
+        z_in[ci] = __half2float(__float2half(raw * s + m));
+    }
+
+    __half* dst = z_pq_f16 + idx * 24;
+    #pragma unroll
+    for (int co = 0; co < 24; ++co) {
+        float acc = pq_b[co];
+        const float* w_row = pq_w + co * 24;
+        #pragma unroll
+        for (int ci = 0; ci < 24; ++ci) {
+            acc += z_in[ci] * w_row[ci];
+        }
+        dst[co] = __float2half(acc);
+    }
+}
+
+__global__ void vit_vae_gather_tiles_f16_kernel(
+    const __half* __restrict__ z_pq_f16,      // [z_t_padded * hw, 24]
+    const int32_t* __restrict__ tile_coords,  // [total_tiles, 4]: (zh0, zhl, zw0, zwl)
+    __half* __restrict__ chunk_in_f16,        // [total_tiles, patches_per_tile, 24]
+    int total_tiles,
+    int ts,
+    int clip_t,
+    int tile_h_lat,
+    int tile_w_lat,
+    int h_lat,
+    int w_lat
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int patches_per_tile = clip_t * tile_h_lat * tile_w_lat;
+    int64_t total = (int64_t)total_tiles * patches_per_tile;
+    if (idx >= total) return;
+
+    int tile_idx = (int)(idx / patches_per_tile);
+    int rem = (int)(idx - (int64_t)tile_idx * patches_per_tile);
+    int wi = rem % tile_w_lat;
+    int tmp = rem / tile_w_lat;
+    int hi = tmp % tile_h_lat;
+    int ti = tmp / tile_h_lat;
+
+    int zh0 = tile_coords[tile_idx * 4 + 0];
+    int zw0 = tile_coords[tile_idx * 4 + 2];
+    int hw = h_lat * w_lat;
+    int64_t src_px = (int64_t)(ts + ti) * hw + (int64_t)(zh0 + hi) * w_lat + (zw0 + wi);
+
+    const uint4* src_v = reinterpret_cast<const uint4*>(z_pq_f16 + src_px * 24);
+    uint4* dst_v = reinterpret_cast<uint4*>(chunk_in_f16 + idx * 24);
+    dst_v[0] = src_v[0];
+    dst_v[1] = src_v[1];
+    dst_v[2] = src_v[2];
+}
+
+__global__ void vit_vae_pack_embed_tokens_f16_kernel(
+    const __half* __restrict__ embed_patches, // [b_tiles, patches_per_tile, dim]
+    const __half* __restrict__ reg_tokens,    // [num_reg, dim]
+    __half* __restrict__ dst_h,               // [b_tiles, s_tok, dim]
+    int b_tiles,
+    int patches_per_tile,
+    int num_reg,
+    int s_tok,
+    int dim
+) {
+    int vec_dim = dim >> 3; // 8 halfs (16 bytes) per uint4
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)b_tiles * s_tok * vec_dim;
+    if (idx >= total) return;
+
+    int v = (int)(idx % vec_dim);
+    int64_t row = idx / vec_dim;
+    int tok = (int)(row % s_tok);
+    int bt = (int)(row / s_tok);
+
+    uint4 val;
+    if (tok < patches_per_tile) {
+        int64_t s_off = ((int64_t)bt * patches_per_tile + tok) * vec_dim + v;
+        val = reinterpret_cast<const uint4*>(embed_patches)[s_off];
+    } else if (tok < patches_per_tile + num_reg) {
+        int r_tok = tok - patches_per_tile;
+        val = reinterpret_cast<const uint4*>(reg_tokens)[(int64_t)r_tok * vec_dim + v];
+    } else {
+        val = make_uint4(0u, 0u, 0u, 0u);
+    }
+    reinterpret_cast<uint4*>(dst_h)[idx] = val;
+}
+
+__global__ void vit_vae_unpatch_blend_tile_f16_kernel(
+    const __half* __restrict__ proj_tile,
+    int pt_ratio,
+    int proj_out_d,
+    int zhl,
+    int zwl,
+    int tile_i,
+    int tile_j,
+    int n_y,
+    int n_x,
+    int x0,
+    int out_y,
+    int out_x,
+    int out_h,
+    int out_w,
+    int prev_ov_h,
+    int next_ov_h,
+    int prev_ov_w,
+    int next_ov_w,
+    int max_th,
+    int max_y_ov,
+    int max_x_ov,
+    const float* __restrict__ strip_prev,
+    float* __restrict__ strip_curr,
+    const float* __restrict__ left_prev,
+    float* __restrict__ left_curr,
+    const float* __restrict__ prev_temporal_ov,
+    float* __restrict__ chunk_final_out,
+    float* __restrict__ next_temporal_ov,
+    const DkVitVaeFrameTask* __restrict__ tasks,
+    int num_active_frames
+) {
+    const int th = zhl * 16;
+    const int tw = zwl * 16;
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t)num_active_frames * th * tw;
+    if (idx >= total) return;
+
+    const int wi = (int)(idx % tw);
+    const int64_t t0 = idx / tw;
+    const int hi = (int)(t0 % th);
+    const int kf = (int)(t0 / th);
+
+    const DkVitVaeFrameTask task = tasks[kf];
+    const int fi = task.fi;
+    const int ti = fi / pt_ratio;
+    const int pt = fi - ti * pt_ratio;
+
+    const int hi_lat = hi >> 4;
+    const int ph = hi & 15;
+    const int wi_lat = wi >> 4;
+    const int pw_i = wi & 15;
+    const int p_idx = (ti * zhl + hi_lat) * zwl + wi_lat;
+    const __half* p_src = proj_tile + (int64_t)p_idx * proj_out_d;
+
+    float r = __half2float(p_src[((0 * pt_ratio + pt) * 16 + ph) * 16 + pw_i]);
+    float g = __half2float(p_src[((1 * pt_ratio + pt) * 16 + ph) * 16 + pw_i]);
+    float b = __half2float(p_src[((2 * pt_ratio + pt) * 16 + ph) * 16 + pw_i]);
+
+    if (tile_i > 0 && prev_ov_h > 0) {
+        int ext_h = prev_ov_h < th ? prev_ov_h : th;
+        if (hi < ext_h) {
+            int a_h0 = prev_ov_h - ext_h;
+            float wb = (float)hi / (float)ext_h;
+            float wa = 1.0f - wb;
+            int64_t sa = (((int64_t)kf * max_y_ov + (a_h0 + hi)) * out_w + (x0 + wi)) * 3;
+            r = strip_prev[sa + 0] * wa + r * wb;
+            g = strip_prev[sa + 1] * wa + g * wb;
+            b = strip_prev[sa + 2] * wa + b * wb;
+        }
+    }
+
+    if (tile_j > 0 && prev_ov_w > 0) {
+        int ext_w = prev_ov_w < tw ? prev_ov_w : tw;
+        if (wi < ext_w) {
+            int a_w0 = prev_ov_w - ext_w;
+            float wb = (float)wi / (float)ext_w;
+            float wa = 1.0f - wb;
+            int64_t la = (((int64_t)kf * max_th + hi) * max_x_ov + (a_w0 + wi)) * 3;
+            r = left_prev[la + 0] * wa + r * wb;
+            g = left_prev[la + 1] * wa + g * wb;
+            b = left_prev[la + 2] * wa + b * wb;
+        }
+    }
+
+    const int keep_w = (tile_j < n_x - 1) ? (tw - next_ov_w) : tw;
+    const int keep_h = (tile_i < n_y - 1) ? (th - next_ov_h) : th;
+
+    if (tile_j < n_x - 1 && wi >= keep_w) {
+        int64_t lc = (((int64_t)kf * max_th + hi) * max_x_ov + (wi - keep_w)) * 3;
+        left_curr[lc + 0] = r;
+        left_curr[lc + 1] = g;
+        left_curr[lc + 2] = b;
+    }
+
+    if (tile_i < n_y - 1 && hi >= keep_h && wi < keep_w) {
+        int64_t sc = (((int64_t)kf * max_y_ov + (hi - keep_h)) * out_w + (out_x + wi)) * 3;
+        strip_curr[sc + 0] = r;
+        strip_curr[sc + 1] = g;
+        strip_curr[sc + 2] = b;
+    }
+
+    if (hi < keep_h && wi < keep_w) {
+        const int64_t frame_elems = (int64_t)out_h * out_w * 3;
+        const int64_t px = ((int64_t)(out_y + hi) * out_w + (out_x + wi)) * 3;
+        if (task.mode == 2) {
+            int64_t d = (int64_t)task.dst_idx * frame_elems + px;
+            next_temporal_ov[d + 0] = r;
+            next_temporal_ov[d + 1] = g;
+            next_temporal_ov[d + 2] = b;
+        } else {
+            float fr = r;
+            float fg = g;
+            float fb = b;
+            if (task.mode == 1) {
+                int64_t p = (int64_t)task.prev_idx * frame_elems + px;
+                fr = __half2float(__float2half(prev_temporal_ov[p + 0] * task.wa + fr * task.wb));
+                fg = __half2float(__float2half(prev_temporal_ov[p + 1] * task.wa + fg * task.wb));
+                fb = __half2float(__float2half(prev_temporal_ov[p + 2] * task.wa + fb * task.wb));
+            }
+            fr = fminf(fmaxf(fr * 0.229f + 0.485f, 0.0f), 1.0f);
+            fg = fminf(fmaxf(fg * 0.224f + 0.456f, 0.0f), 1.0f);
+            fb = fminf(fmaxf(fb * 0.225f + 0.406f, 0.0f), 1.0f);
+            int64_t d = (int64_t)task.dst_idx * frame_elems + px;
+            chunk_final_out[d + 0] = fr;
+            chunk_final_out[d + 1] = fg;
+            chunk_final_out[d + 2] = fb;
+        }
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+void dk_cuda_vit_vae_post_quant_f16(
+    const float* latent,
+    const float* pq_params,
+    void* z_pq_f16,
+    int t_lat,
+    int z_t_padded,
+    int hw,
+    void* stream
+) {
+    int64_t total = (int64_t)z_t_padded * hw;
+    if (total <= 0) return;
+    vit_vae_post_quant_f16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        latent, pq_params, (__half*)z_pq_f16, t_lat, z_t_padded, hw
+    );
+}
+
+void dk_cuda_vit_vae_gather_tiles_f16(
+    const void* z_pq_f16,
+    const int32_t* tile_coords,
+    void* chunk_in_f16,
+    int total_tiles,
+    int ts,
+    int clip_t,
+    int tile_h_lat,
+    int tile_w_lat,
+    int h_lat,
+    int w_lat,
+    void* stream
+) {
+    int64_t total = (int64_t)total_tiles * clip_t * tile_h_lat * tile_w_lat;
+    if (total <= 0) return;
+    vit_vae_gather_tiles_f16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const __half*)z_pq_f16, tile_coords, (__half*)chunk_in_f16,
+        total_tiles, ts, clip_t, tile_h_lat, tile_w_lat, h_lat, w_lat
+    );
+}
+
+void dk_cuda_vit_vae_pack_embed_tokens_f16(
+    const void* embed_patches,
+    const void* reg_tokens,
+    void* dst_h,
+    int b_tiles,
+    int patches_per_tile,
+    int num_reg,
+    int s_tok,
+    int dim,
+    void* stream
+) {
+    int vec_dim = dim >> 3;
+    int64_t total = (int64_t)b_tiles * s_tok * vec_dim;
+    if (total <= 0) return;
+    vit_vae_pack_embed_tokens_f16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const __half*)embed_patches, (const __half*)reg_tokens, (__half*)dst_h,
+        b_tiles, patches_per_tile, num_reg, s_tok, dim
+    );
+}
+
+void dk_cuda_vit_vae_unpatch_blend_tile_f16(
+    const void* proj_tile,
+    int pt_ratio,
+    int proj_out_d,
+    int zhl,
+    int zwl,
+    int tile_i,
+    int tile_j,
+    int n_y,
+    int n_x,
+    int x0,
+    int out_y,
+    int out_x,
+    int out_h,
+    int out_w,
+    int prev_ov_h,
+    int next_ov_h,
+    int prev_ov_w,
+    int next_ov_w,
+    int max_th,
+    int max_y_ov,
+    int max_x_ov,
+    const float* strip_prev,
+    float* strip_curr,
+    const float* left_prev,
+    float* left_curr,
+    const float* prev_temporal_ov,
+    float* chunk_final_out,
+    float* next_temporal_ov,
+    const void* tasks,
+    int num_active_frames,
+    void* stream
+) {
+    int th = zhl * 16;
+    int tw = zwl * 16;
+    int64_t total = (int64_t)num_active_frames * th * tw;
+    if (total <= 0) return;
+    vit_vae_unpatch_blend_tile_f16_kernel<<<(unsigned int)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const __half*)proj_tile, pt_ratio, proj_out_d, zhl, zwl,
+        tile_i, tile_j, n_y, n_x, x0, out_y, out_x, out_h, out_w,
+        prev_ov_h, next_ov_h, prev_ov_w, next_ov_w, max_th, max_y_ov, max_x_ov,
+        strip_prev, strip_curr, left_prev, left_curr,
+        prev_temporal_ov, chunk_final_out, next_temporal_ov,
+        (const DkVitVaeFrameTask*)tasks, num_active_frames
+    );
+}
+
+} // extern "C"

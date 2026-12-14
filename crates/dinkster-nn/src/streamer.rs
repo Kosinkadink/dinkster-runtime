@@ -1876,6 +1876,10 @@ impl BlockStreamer {
             let _ = self.ensure_on_arrival_scratch_unlocked()?;
         }
         if let ResidentStorage::Paged(a) = &self.resident_storage {
+            let _ = self
+                .backend
+                .pool()
+                .claim_stage_turn(Arc::as_ptr(a) as usize);
             let mut a = a.0.lock().unwrap();
             if !a.is_parked() {
                 return Ok(0);
@@ -2149,8 +2153,12 @@ impl BlockStreamer {
             .backend
             .pool()
             .pressure_deficit(&self.backend, headroom_bytes);
-        if let ResidentStorage::Paged(a) = &self.resident_storage {
-            let mut a = a.0.lock().unwrap();
+        if let ResidentStorage::Paged(a_arc) = &self.resident_storage {
+            let stage_switched = self
+                .backend
+                .pool()
+                .claim_stage_turn(Arc::as_ptr(a_arc) as usize);
+            let mut a = a_arc.0.lock().unwrap();
             if a.is_parked() {
                 return Ok(0);
             }
@@ -2158,6 +2166,29 @@ impl BlockStreamer {
             a.note_between_passes();
             let driver_deficit = a.driver_deficit();
             if deficit == 0 && driver_deficit == 0 {
+                if stage_switched {
+                    if let Some((short, keep_free)) =
+                        a.stage_turn_shortfall_and_floor(headroom_bytes)
+                    {
+                        let mut unused = self.backend.free_device_bytes();
+                        if short > 0
+                            && self.backend.pool().reclaimable_idle_bytes(&self.backend) > 0
+                        {
+                            self.backend.sync_all()?;
+                            let freed = self.backend.reclaim_vram_to_run(short);
+                            unused = self.backend.free_device_bytes().max(unused + freed);
+                        }
+                        if let Some(target) = a.growth_target_with_unused(unused, keep_free) {
+                            self.backend.sync_all()?;
+                            a.grow_to(target)?;
+                            self.num_resident = a.resident_prefix();
+                            if self.num_resident != prev_res {
+                                self.residency_epoch = self.residency_epoch.wrapping_add(1);
+                            }
+                            return Ok(prev_res.abs_diff(self.num_resident));
+                        }
+                    }
+                }
                 if a.wanted_lookahead_pending() {
                     self.backend.sync_all()?;
                     a.retune()?;
@@ -2169,6 +2200,9 @@ impl BlockStreamer {
                 self.backend.sync_all()?;
                 a.grow_to(target)?;
                 self.num_resident = a.resident_prefix();
+                if self.num_resident != prev_res {
+                    self.residency_epoch = self.residency_epoch.wrapping_add(1);
+                }
                 return Ok(prev_res.abs_diff(self.num_resident));
             }
             self.backend.sync_all()?;
