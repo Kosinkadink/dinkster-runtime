@@ -64,7 +64,7 @@ def main() -> None:
         },
     ]
 
-    backend = DinksterBackend(0)
+    backend = DinksterBackend(24.0)
     results: dict[str, dict] = {}
     failures: list[str] = []
 
