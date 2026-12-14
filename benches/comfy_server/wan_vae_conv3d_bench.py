@@ -110,8 +110,8 @@ def main() -> None:
         del eng
         torch.cuda.empty_cache()
 
-        a = rt_out.flatten()
-        b = ref_out.flatten()
+        a = rt_out.flatten().double()
+        b = ref_out.flatten().double()
         cos = float(torch.nn.functional.cosine_similarity(a, b, dim=0).item())
         rel_rms = float(((a - b).norm() / b.norm().clamp_min(1e-12)).item())
         torch_med = statistics.median(torch_times_ms)
