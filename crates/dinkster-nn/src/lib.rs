@@ -9,6 +9,7 @@ pub mod block_graph;
 pub mod control_slots;
 pub mod orchestrator;
 pub mod runtime_ext;
+pub mod shared_host;
 pub mod static_lora;
 pub mod window_plan;
 

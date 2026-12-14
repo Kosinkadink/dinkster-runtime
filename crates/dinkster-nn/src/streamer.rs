@@ -2,6 +2,10 @@
 
 use super::*;
 pub use crate::weight_arena::AddressLease;
+use crate::shared_host::{
+    insert_shared_checkpoint, lookup_shared_checkpoint, CachedCheckpointEntry, DiskBlockRepacker,
+    DiskSourceStamp, SharedCheckpointKey, SharedHostWeights,
+};
 use crate::weight_arena::{PagingScope, SharedArena, WeightArena};
 use anyhow::Context as _;
 
@@ -219,6 +223,7 @@ pub struct BlockStreamer {
     skip_next_entry_govern: bool,
     /// The arena's epoch this streamer's graphs and `num_resident` were taken at.
     arena_epoch: u64,
+    _cached_checkpoint: Option<Arc<CachedCheckpointEntry>>,
 }
 
 impl BlockStreamer {
@@ -448,6 +453,7 @@ impl BlockStreamer {
                         residency_epoch: 0,
                         skip_next_entry_govern: false,
                         arena_epoch: 0,
+                        _cached_checkpoint: None,
                     },
                 ));
             } else {
@@ -491,8 +497,301 @@ impl BlockStreamer {
                 residency_epoch: 0,
                 skip_next_entry_govern: false,
                 arena_epoch: 0,
+                _cached_checkpoint: None,
             },
         ))
+    }
+
+    /// Checkpoint-backed `BlockStreamer` constructor that:
+    /// 1. Deduplicates packed host backing (`1x` `Arc<SharedHostWeights>`) across multiple GPUs
+    ///    and concurrent model handles loading the same checkpoint & role in this process.
+    /// 2. Attaches a deterministic `DiskBlockRepacker` (guarded by `< 5 us` `(size, mtime_ns)`
+    ///    `stat()` verification) so `dinkster_hal::HostRamPool` can evict idle host blocks to
+    ///    `EvictedToDisk` under RAM pressure and reload them in parallel on demand.
+    pub fn build_streaming_from_checkpoint<Spec, PackFn>(
+        backend: &Arc<CudaBackend>,
+        ckpt_path: impl AsRef<std::path::Path>,
+        role_tag: &str,
+        block_caps_bytes: &[usize],
+        headroom_bytes: usize,
+        pack_fn: PackFn,
+    ) -> Result<(Vec<Spec>, Self)>
+    where
+        Spec: Clone + Send + Sync + 'static,
+        PackFn: Fn(&SafetensorsFile, usize, &mut SliceBlobWriter<'_>) -> Result<Spec>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let stamp = DiskSourceStamp::capture(ckpt_path.as_ref())?;
+        let key = SharedCheckpointKey {
+            stamp: stamp.clone(),
+            role_tag: role_tag.to_string(),
+            block_caps: block_caps_bytes.to_vec(),
+        };
+        let pack_arc = Arc::new(pack_fn);
+
+        if backend.pool().maps_pages(backend) && !backend.memory_telemetry().is_integrated {
+            if let Some(cached) = lookup_shared_checkpoint(&key) {
+                if let Some(specs_ref) = cached.specs_any.downcast_ref::<Vec<Spec>>() {
+                    let specs = specs_ref.clone();
+                    let streamer = Self::attach_to_cached_checkpoint(
+                        backend,
+                        block_caps_bytes,
+                        headroom_bytes,
+                        Arc::clone(&cached),
+                        &pack_arc,
+                    )?;
+                    return Ok((specs, streamer));
+                }
+            }
+        }
+
+        let st = SafetensorsFile::open(&stamp.canonical_path)?;
+        let gran = backend.vmm_granularity();
+        let align_vmm = |b: usize| ((b.max(256) + gran - 1) / gran) * gran;
+        let aligned_caps: Vec<usize> = block_caps_bytes.iter().map(|&c| align_vmm(c)).collect();
+        let avail = backend.free_device_bytes().saturating_sub(headroom_bytes);
+
+        let pack_for_st = {
+            let st_ref = &st;
+            let p_ref = &pack_arc;
+            move |idx: usize, sw: &mut SliceBlobWriter<'_>| -> Result<Spec> {
+                p_ref(st_ref, idx, sw)
+            }
+        };
+
+        if let Some((specs, mut streamer, block_ops)) = Self::build_paged_inner(
+            backend,
+            block_caps_bytes,
+            &aligned_caps,
+            avail,
+            false,
+            &pack_for_st,
+        )? {
+            drop(st);
+            dinkster_safetensors::release_open_file_pages();
+            if let Some(shared_host) = streamer.shared_host_weights() {
+                let p_for_repack = Arc::clone(&pack_arc);
+                let repacker = Arc::new(DiskBlockRepacker {
+                    stamp,
+                    repack_fn: Box::new(move |st_file, idx, sw| {
+                        let _ = p_for_repack(st_file, idx, sw)?;
+                        Ok(())
+                    }),
+                });
+                shared_host.set_disk_repacker(repacker);
+                let entry = Arc::new(CachedCheckpointEntry {
+                    host: shared_host,
+                    block_ops,
+                    specs_any: Arc::new(specs.clone()),
+                });
+                insert_shared_checkpoint(key, &entry);
+                streamer._cached_checkpoint = Some(entry);
+            }
+            return Ok((specs, streamer));
+        }
+
+        let p_vec = Arc::clone(&pack_arc);
+        let st_vec = &st;
+        Self::build_streaming_with_caps(
+            backend,
+            block_caps_bytes,
+            headroom_bytes,
+            pack_for_st,
+            move |idx| {
+                let mut b = BlobBuilder::with_capacity(block_caps_bytes[idx]);
+                let mut tmp = vec![0u8; block_caps_bytes[idx].max(4096)];
+                let mut sw = SliceBlobWriter::new(&mut tmp);
+                let sp = p_vec(st_vec, idx, &mut sw)?;
+                let len = sw.len();
+                b.push_aligned(&tmp[..len]);
+                Ok((sp, b.finish_vec()))
+            },
+        )
+    }
+
+    fn attach_to_cached_checkpoint<Spec, PackFn>(
+        backend: &Arc<CudaBackend>,
+        block_caps_bytes: &[usize],
+        headroom_bytes: usize,
+        cached: Arc<CachedCheckpointEntry>,
+        pack_arc: &Arc<PackFn>,
+    ) -> Result<Self>
+    where
+        PackFn: Fn(&SafetensorsFile, usize, &mut SliceBlobWriter<'_>) -> Result<Spec>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let gran = backend.vmm_granularity();
+        let aligned_caps: Vec<usize> = block_caps_bytes
+            .iter()
+            .map(|&c| c.max(256).div_ceil(gran) * gran)
+            .collect();
+        let mut arena = WeightArena::reserve_with_shared_host(
+            backend,
+            &aligned_caps,
+            block_caps_bytes,
+            Arc::clone(&cached.host),
+        )
+        .context("reserving secondary GPU weight arena on shared host backing")?;
+        let num_blocks = block_caps_bytes.len();
+        for (idx, ops) in cached.block_ops.iter().enumerate() {
+            arena.set_block_ops(idx, ops.clone());
+        }
+
+        let mut avail = backend.free_device_bytes().saturating_sub(headroom_bytes);
+        if arena.total_bytes() > avail {
+            avail += backend.reclaim_vram(arena.total_bytes() - avail, true);
+            avail = avail.min(backend.free_device_bytes());
+        }
+        let fits = arena.total_bytes() <= avail;
+        let parked = !fits && !arena.can_load_in(avail);
+        let placed: Vec<(usize, bool)> = if fits {
+            arena.map_all()?;
+            aligned_caps.iter().map(|&cap| (cap, false)).collect()
+        } else if parked {
+            arena.begin_load_parked()
+        } else {
+            arena.begin_load(avail)?
+        };
+
+        // Any tail needed for streaming on `backend` goes into `cached.host` (`1x` shared across
+        // all GPUs). Any prefix that is resident on `backend` AND has no tail (`!has_tail`) does
+        // NOT pollute `cached.host` if `cached.host` did not already hold it: we stream-pack it
+        // straight onto `backend` through a `2 x max_cap` ping-pong buffer (`0` extra host RAM!).
+        let mut tail_reqs: Vec<(usize, usize, usize)> = Vec::new();
+        let mut direct_dev_only: Vec<usize> = Vec::new();
+        let mut copy_from_shared_prefix: Vec<usize> = Vec::new();
+        for i in 0..num_blocks {
+            let (resident, has_tail) = placed[i];
+            let known_len = cached.host.packed_len(i);
+            let cap_i = if known_len > 0 {
+                known_len
+            } else {
+                block_caps_bytes[i]
+            };
+            if has_tail {
+                let need_from = if resident > 0 && cached.host.host_start(i) > 0 {
+                    // Resident part will be packed straight to GPU if host only holds a tail > 0.
+                    if cached.host.host_start(i) <= resident {
+                        tail_reqs.push((i, resident, cap_i));
+                        direct_dev_only.push(i);
+                        continue;
+                    }
+                    0
+                } else if resident > 0 {
+                    0
+                } else {
+                    0
+                };
+                tail_reqs.push((i, need_from, cap_i));
+                if resident > 0 {
+                    copy_from_shared_prefix.push(i);
+                }
+            } else if resident > 0 {
+                if known_len > 0 && cached.host.host_start(i) == 0 {
+                    copy_from_shared_prefix.push(i);
+                } else {
+                    direct_dev_only.push(i);
+                }
+            }
+        }
+
+        if !tail_reqs.is_empty() {
+            cached.host.ensure_ranges_in_ram(&tail_reqs)?;
+            for i in 0..num_blocks {
+                let pl = cached.host.packed_len(i);
+                if pl > 0 {
+                    arena.set_known_packed_len(i, pl);
+                }
+            }
+        }
+
+        let _active = cached.host.enter_active();
+        for &i in &copy_from_shared_prefix {
+            arena.load_resident_prefix_from_shared(i)?;
+        }
+
+        if !direct_dev_only.is_empty() {
+            cached.stamp_verify()?;
+            let st = SafetensorsFile::open(&cached.stamp_path()?)?;
+            let max_cap = direct_dev_only
+                .iter()
+                .map(|&i| block_caps_bytes[i])
+                .max()
+                .unwrap_or(4096)
+                .max(4096);
+            let done = [GpuEvent::new_on(backend)?, GpuEvent::new_on(backend)?];
+            let mut ping_pong = [
+                PinnedHostBuffer::alloc(max_cap)?,
+                PinnedHostBuffer::alloc(max_cap)?,
+            ];
+            let dma_stream = backend.dma_stream();
+            for (n, &idx) in direct_dev_only.iter().enumerate() {
+                let p = n % 2;
+                if n >= 2 {
+                    done[p].synchronize()?;
+                }
+                let cap_i = block_caps_bytes[idx];
+                let written_len = {
+                    let mut sw = SliceBlobWriter::new(&mut ping_pong[p].as_mut_slice()[..cap_i]);
+                    let _ = pack_arc(&st, idx, &mut sw)?;
+                    sw.len()
+                };
+                arena.copy_block_in(idx, &ping_pong[p].as_slice()[..written_len], dma_stream)?;
+                done[p].record(dma_stream)?;
+            }
+            drop(st);
+            dinkster_safetensors::release_open_file_pages();
+        }
+
+        backend.sync_dma()?;
+        if !fits && !parked {
+            arena.finish_load();
+        }
+
+        let num_resident = arena.resident_prefix();
+        let arena_epoch = arena.epoch();
+        let arena = Arc::new(SharedArena(Mutex::new(arena)));
+        let as_reclaimer: Arc<dyn dinkster_hal::VramReclaimer> = arena.clone();
+        backend.register_reclaimer(Arc::downgrade(&as_reclaimer));
+        Ok(Self {
+            backend: Arc::clone(backend),
+            num_blocks,
+            num_resident,
+            resident_storage: ResidentStorage::Paged(arena),
+            stream_slots: Vec::new(),
+            host_slots: None,
+            offloaded_pinned: None,
+            offloaded_blobs: Vec::new(),
+            parked_mirror: None,
+            dma_done: [
+                GpuEvent::new_on(backend)?,
+                GpuEvent::new_on(backend)?,
+                GpuEvent::new_on(backend)?,
+            ],
+            compute_done: [
+                GpuEvent::new_on(backend)?,
+                GpuEvent::new_on(backend)?,
+                GpuEvent::new_on(backend)?,
+            ],
+            graph_buckets: Vec::new(),
+            graph_tick: 0,
+            residency_epoch: 0,
+            skip_next_entry_govern: false,
+            arena_epoch,
+            _cached_checkpoint: Some(cached),
+        })
+    }
+
+    #[inline]
+    pub fn shared_host_weights(&self) -> Option<Arc<SharedHostWeights>> {
+        match &self.resident_storage {
+            ResidentStorage::Paged(a) => Some(Arc::clone(a.0.lock().unwrap().shared_host())),
+            _ => None,
+        }
     }
 
     /// Builds the streamer on a `WeightArena` when the device can map pages into a reserved
@@ -532,6 +831,32 @@ impl BlockStreamer {
         Spec: Send,
         PackPinned: Fn(usize, &mut SliceBlobWriter<'_>) -> Result<Spec> + Sync,
     {
+        if let Some((specs, streamer, _)) = Self::build_paged_inner(
+            backend,
+            block_caps_bytes,
+            aligned_caps,
+            avail,
+            host_only,
+            pack_into_pinned,
+        )? {
+            Ok(Some((specs, streamer)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn build_paged_inner<Spec, PackPinned>(
+        backend: &Arc<CudaBackend>,
+        block_caps_bytes: &[usize],
+        aligned_caps: &[usize],
+        avail: usize,
+        host_only: bool,
+        pack_into_pinned: &PackPinned,
+    ) -> Result<Option<(Vec<Spec>, Self, Vec<Vec<(usize, usize, bool)>>)>>
+    where
+        Spec: Send,
+        PackPinned: Fn(usize, &mut SliceBlobWriter<'_>) -> Result<Spec> + Sync,
+    {
         // A device that maps pages has no other way to hold weights: from here on a failure
         // is an error, never a fall back to the staging-slot streamer.
         if !backend.pool().maps_pages(backend) || backend.memory_telemetry().is_integrated {
@@ -564,6 +889,20 @@ impl BlockStreamer {
             arena.begin_load(avail)?
         };
         let whole_on_host = |i: usize| placed[i] == (0, true);
+        let est_host_need: usize = (0..num_blocks)
+            .map(|i| {
+                let (res, has_tail) = placed[i];
+                if has_tail {
+                    block_caps_bytes[i].saturating_sub(res)
+                } else {
+                    0
+                }
+            })
+            .sum();
+        if est_host_need > 0 {
+            dinkster_hal::HostRamPool::global()
+                .ensure_host_ram_budget(est_host_need, arena.shared_host().id());
+        }
 
         let _read_ahead = dinkster_safetensors::OpenFileReadAhead::start();
         // File pages of weights already packed are dropped as the load goes, so the process
@@ -674,9 +1013,10 @@ impl BlockStreamer {
             slots[idx] = Some(sp);
             host_bufs.push((idx, buf, Some(len)));
         }
+        let shared_host_for_reg = Arc::clone(arena.shared_host());
         host_bufs.par_iter_mut().for_each(|(_, buf, _)| {
             backend.bind_thread();
-            buf.try_register_cuda();
+            shared_host_for_reg.try_register_with_tier1(buf);
         });
         for (idx, buf, whole_len) in host_bufs {
             match whole_len {
@@ -684,8 +1024,9 @@ impl BlockStreamer {
                 None => arena.set_host_tail(idx, buf),
             }
         }
-        for (idx, ops) in block_ops.into_inner().unwrap().into_iter().enumerate() {
-            arena.set_block_ops(idx, ops);
+        let ops_vec = block_ops.into_inner().unwrap();
+        for (idx, ops) in ops_vec.iter().enumerate() {
+            arena.set_block_ops(idx, ops.clone());
         }
         dinkster_safetensors::release_open_file_pages();
         if !fits && !parked {
@@ -724,7 +1065,9 @@ impl BlockStreamer {
                 residency_epoch: 0,
                 skip_next_entry_govern: false,
                 arena_epoch,
+                _cached_checkpoint: None,
             },
+            ops_vec,
         )))
     }
 
@@ -785,6 +1128,7 @@ impl BlockStreamer {
                 residency_epoch: 0,
                 skip_next_entry_govern: false,
                 arena_epoch: 0,
+                _cached_checkpoint: None,
             });
         }
 
@@ -861,6 +1205,7 @@ impl BlockStreamer {
             residency_epoch: 0,
             skip_next_entry_govern: false,
             arena_epoch: 0,
+            _cached_checkpoint: None,
         })
     }
 
@@ -913,6 +1258,7 @@ impl BlockStreamer {
                 residency_epoch: 0,
                 skip_next_entry_govern: false,
                 arena_epoch: 0,
+                _cached_checkpoint: None,
             });
         }
 
@@ -985,6 +1331,7 @@ impl BlockStreamer {
             residency_epoch: 0,
             skip_next_entry_govern: false,
             arena_epoch: 0,
+            _cached_checkpoint: None,
         })
     }
 
@@ -1106,6 +1453,7 @@ impl BlockStreamer {
             residency_epoch: 0,
             skip_next_entry_govern: false,
             arena_epoch: 0,
+            _cached_checkpoint: None,
         })
     }
 

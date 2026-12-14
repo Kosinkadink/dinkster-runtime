@@ -1,0 +1,513 @@
+//! Process-wide Two-Tier Host-RAM Pool (`dinkster-hal::host_ram_pool`).
+//!
+//! Coordinates packed weight host buffers across all GPUs and concurrent workflows:
+//! - **Tier 1 (Pinned Quota Full -> Unregister to Ordinary RAM, 0 Disk I/O)**:
+//!   When `cudaHostRegisterPortable` quota reaches `compute_pinned_host_quota_bytes()`,
+//!   unregisters LRU idle buffers (`2 GiB` hysteresis, matching ComfyUI's
+//!   `REGISTERABLE_PIN_HYSTERESIS`) back to ordinary RAM pages (`0` disk reload; still
+//!   DMA-streamable through the `2 x 32 MiB` double-buffered staging ring).
+//! - **Tier 2 (OS RAM Exhaustion / Explicit Cap -> Evict to Disk)**:
+//!   Evicts LRU idle disk-backed host weight blocks to `EvictedToDisk` when either an
+//!   explicit host-RAM cap is exceeded or live OS available RAM drops below ComfyUI's
+//!   platform floor (`2.0 GiB` `MemAvailable`/cgroup floor on Linux; `1.0 GiB` physical
+//!   available or `>= 5.0%` swap/pagefile growth on Windows), with `256 MiB` hysteresis.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+pub const REGISTERABLE_PIN_HYSTERESIS_BYTES: usize = 2 << 30;
+pub const HOST_RAM_EVICTION_HYSTERESIS_BYTES: usize = 256 << 20;
+pub const LINUX_MIN_AVAIL_HOST_RAM_BYTES: usize = 2 << 30;
+pub const WINDOWS_EMERGENCY_AVAIL_HOST_RAM_BYTES: usize = 1 << 30;
+pub const WINDOWS_SWAP_GROWTH_THRESHOLD_BP: usize = 500; // 5.00% in basis points
+
+/// Implemented by `SharedHostWeights` so `HostRamPool` can reclaim CUDA pinned-page
+/// registrations (Tier 1) or evict disk-repackable blocks to `.safetensors` (Tier 2).
+pub trait HostRamReclaimer: Send + Sync {
+    fn host_holder_id(&self) -> usize;
+    fn last_used_tick(&self) -> u64;
+    /// True while any `WeightArena` pass or DMA transfer is reading from these buffers.
+    fn is_active_in_dma(&self) -> bool;
+    /// True when blocks can be deterministically repacked from disk after eviction.
+    fn can_evict_to_disk(&self) -> bool;
+    fn held_host_bytes(&self) -> usize;
+    fn registered_pinned_bytes(&self) -> usize;
+    /// Tier 1: unregisters up to `target_bytes` of pinned host buffers in place (0 disk I/O).
+    fn unregister_pinned_bytes(&self, target_bytes: usize) -> usize;
+    /// Tier 2: drops up to `target_bytes` of idle disk-repackable host blocks.
+    fn evict_host_to_disk(&self, target_bytes: usize) -> usize;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HostRamPoolStats {
+    pub held_host_bytes: usize,
+    pub peak_held_host_bytes: usize,
+    pub explicit_cap_bytes: usize,
+    pub high_ram: bool,
+    pub os_total_ram_bytes: usize,
+    pub os_avail_ram_bytes: usize,
+    pub tier1_unregistered_bytes: usize,
+    pub tier2_evicted_bytes: usize,
+    pub tier2_reloaded_bytes: usize,
+    pub tier2_eviction_events: usize,
+    pub tier2_reload_events: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OsHostMemorySnapshot {
+    pub total_bytes: usize,
+    pub avail_bytes: usize,
+    /// Pagefile / swap usage in basis points (`0..=10000`, where `500` = `5.00%`).
+    pub swap_used_bp: usize,
+}
+
+pub struct HostRamPool {
+    held_bytes: AtomicUsize,
+    peak_held_bytes: AtomicUsize,
+    explicit_cap_bytes: AtomicUsize,
+    high_ram: AtomicBool,
+    clock: AtomicU64,
+    baseline_swap_bp: AtomicUsize,
+    tier1_unregistered_bytes: AtomicUsize,
+    tier2_evicted_bytes: AtomicUsize,
+    tier2_reloaded_bytes: AtomicUsize,
+    tier2_eviction_events: AtomicUsize,
+    tier2_reload_events: AtomicUsize,
+    holders: Mutex<Vec<Weak<dyn HostRamReclaimer>>>,
+}
+
+impl HostRamPool {
+    pub fn global() -> &'static Self {
+        static POOL: OnceLock<HostRamPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let cap_from_env = std::env::var("DK_HOST_RAM_CAP_MIB")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|&mib| mib > 0)
+                .map_or(0, |mib| mib << 20);
+            let high_ram = std::env::var("DK_HIGH_RAM").as_deref() == Ok("1");
+            let snap = query_os_host_memory_snapshot();
+            HostRamPool {
+                held_bytes: AtomicUsize::new(0),
+                peak_held_bytes: AtomicUsize::new(0),
+                explicit_cap_bytes: AtomicUsize::new(cap_from_env),
+                high_ram: AtomicBool::new(high_ram),
+                clock: AtomicU64::new(1),
+                baseline_swap_bp: AtomicUsize::new(snap.swap_used_bp),
+                tier1_unregistered_bytes: AtomicUsize::new(0),
+                tier2_evicted_bytes: AtomicUsize::new(0),
+                tier2_reloaded_bytes: AtomicUsize::new(0),
+                tier2_eviction_events: AtomicUsize::new(0),
+                tier2_reload_events: AtomicUsize::new(0),
+                holders: Mutex::new(Vec::new()),
+            }
+        })
+    }
+
+    #[inline]
+    pub fn next_tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn register_holder(&self, holder: Weak<dyn HostRamReclaimer>) {
+        let mut h = self.holders.lock().unwrap();
+        h.retain(|w| w.strong_count() > 0);
+        h.push(holder);
+    }
+
+    pub fn set_explicit_cap_bytes(&self, cap: Option<usize>) {
+        self.explicit_cap_bytes
+            .store(cap.unwrap_or(0), Ordering::Release);
+    }
+
+    pub fn explicit_cap_bytes(&self) -> Option<usize> {
+        let v = self.explicit_cap_bytes.load(Ordering::Acquire);
+        (v > 0).then_some(v)
+    }
+
+    pub fn set_high_ram(&self, enabled: bool) {
+        self.high_ram.store(enabled, Ordering::Release);
+    }
+
+    pub fn high_ram(&self) -> bool {
+        self.high_ram.load(Ordering::Acquire)
+    }
+
+    pub fn note_alloc(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let cur = self.held_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        let mut peak = self.peak_held_bytes.load(Ordering::Relaxed);
+        while cur > peak {
+            match self.peak_held_bytes.compare_exchange_weak(
+                peak,
+                cur,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => peak = actual,
+            }
+        }
+    }
+
+    pub fn note_free(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut prev = self.held_bytes.load(Ordering::Relaxed);
+        while prev > 0 {
+            let next = prev.saturating_sub(bytes);
+            match self.held_bytes.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    pub fn note_reload(&self, bytes: usize) {
+        if bytes > 0 {
+            self.tier2_reloaded_bytes
+                .fetch_add(bytes, Ordering::Relaxed);
+            self.tier2_reload_events.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn reset_stats(&self) {
+        let cur = self.held_bytes.load(Ordering::Relaxed);
+        self.peak_held_bytes.store(cur, Ordering::Relaxed);
+        self.tier1_unregistered_bytes.store(0, Ordering::Relaxed);
+        self.tier2_evicted_bytes.store(0, Ordering::Relaxed);
+        self.tier2_reloaded_bytes.store(0, Ordering::Relaxed);
+        self.tier2_eviction_events.store(0, Ordering::Relaxed);
+        self.tier2_reload_events.store(0, Ordering::Relaxed);
+    }
+
+    pub fn stats(&self) -> HostRamPoolStats {
+        let snap = query_os_host_memory_snapshot();
+        HostRamPoolStats {
+            held_host_bytes: self.held_bytes.load(Ordering::Relaxed),
+            peak_held_host_bytes: self.peak_held_bytes.load(Ordering::Relaxed),
+            explicit_cap_bytes: self.explicit_cap_bytes.load(Ordering::Relaxed),
+            high_ram: self.high_ram.load(Ordering::Relaxed),
+            os_total_ram_bytes: snap.total_bytes,
+            os_avail_ram_bytes: snap.avail_bytes,
+            tier1_unregistered_bytes: self.tier1_unregistered_bytes.load(Ordering::Relaxed),
+            tier2_evicted_bytes: self.tier2_evicted_bytes.load(Ordering::Relaxed),
+            tier2_reloaded_bytes: self.tier2_reloaded_bytes.load(Ordering::Relaxed),
+            tier2_eviction_events: self.tier2_eviction_events.load(Ordering::Relaxed),
+            tier2_reload_events: self.tier2_reload_events.load(Ordering::Relaxed),
+        }
+    }
+
+    fn snapshot_holders_lru(&self) -> Vec<Arc<dyn HostRamReclaimer>> {
+        let mut guard = self.holders.lock().unwrap();
+        let mut live = Vec::with_capacity(guard.len());
+        guard.retain(|w| match w.upgrade() {
+            Some(arc) => {
+                live.push(arc);
+                true
+            }
+            None => false,
+        });
+        drop(guard);
+        live.sort_by_key(|h| h.last_used_tick());
+        live
+    }
+
+    /// Tier 1: reclaims CUDA page-locked host registrations from idle LRU holders (`0` disk I/O).
+    pub fn reclaim_pinned_quota(&self, need_bytes: usize, exclude_id: usize) -> usize {
+        if need_bytes == 0 {
+            return 0;
+        }
+        let target = need_bytes.saturating_add(REGISTERABLE_PIN_HYSTERESIS_BYTES);
+        let mut freed = 0usize;
+        for holder in self.snapshot_holders_lru() {
+            if freed >= target {
+                break;
+            }
+            if holder.host_holder_id() == exclude_id || holder.is_active_in_dma() {
+                continue;
+            }
+            if holder.registered_pinned_bytes() == 0 {
+                continue;
+            }
+            freed += holder.unregister_pinned_bytes(target - freed);
+        }
+        if freed > 0 {
+            self.tier1_unregistered_bytes
+                .fetch_add(freed, Ordering::Relaxed);
+        }
+        freed
+    }
+
+    /// Computes how many bytes must be evicted to disk before allocating `need_bytes`.
+    pub fn compute_tier2_shortfall(&self, need_bytes: usize) -> usize {
+        if need_bytes == 0 {
+            return 0;
+        }
+        let held = self.held_bytes.load(Ordering::Relaxed);
+        let cap = self.explicit_cap_bytes.load(Ordering::Acquire);
+        let cap_shortfall = if cap > 0 {
+            held.saturating_add(need_bytes).saturating_sub(cap)
+        } else {
+            0
+        };
+
+        let os_shortfall = if self.high_ram.load(Ordering::Acquire) {
+            0
+        } else {
+            let snap = query_os_host_memory_snapshot();
+            if snap.total_bytes == 0 {
+                0
+            } else if cfg!(target_os = "windows") {
+                let base_swap = self.baseline_swap_bp.load(Ordering::Relaxed);
+                let swap_growth = snap.swap_used_bp.saturating_sub(base_swap);
+                let emergency = WINDOWS_EMERGENCY_AVAIL_HOST_RAM_BYTES.saturating_add(need_bytes);
+                if snap.avail_bytes < emergency {
+                    emergency - snap.avail_bytes
+                } else if swap_growth >= WINDOWS_SWAP_GROWTH_THRESHOLD_BP {
+                    need_bytes
+                } else {
+                    0
+                }
+            } else {
+                let floor = LINUX_MIN_AVAIL_HOST_RAM_BYTES.saturating_add(need_bytes);
+                floor.saturating_sub(snap.avail_bytes)
+            }
+        };
+
+        cap_shortfall.max(os_shortfall)
+    }
+
+    /// Tier 2: ensures host-RAM headroom for `need_bytes` by evicting LRU idle disk-backed
+    /// weight blocks to `EvictedToDisk`. Returns total bytes evicted.
+    pub fn ensure_host_ram_budget(&self, need_bytes: usize, exclude_id: usize) -> usize {
+        let shortfall = self.compute_tier2_shortfall(need_bytes);
+        if shortfall == 0 {
+            return 0;
+        }
+        let target = shortfall.saturating_add(HOST_RAM_EVICTION_HYSTERESIS_BYTES);
+        let holders = self.snapshot_holders_lru();
+        let mut freed = 0usize;
+
+        // First pass: evict from other idle holders before touching `exclude_id`.
+        for pass in 0..2 {
+            for holder in &holders {
+                if freed >= target {
+                    break;
+                }
+                let is_self = holder.host_holder_id() == exclude_id;
+                if (pass == 0 && is_self) || (pass == 1 && !is_self) {
+                    continue;
+                }
+                if holder.is_active_in_dma() || !holder.can_evict_to_disk() {
+                    continue;
+                }
+                if holder.held_host_bytes() == 0 {
+                    continue;
+                }
+                let got = holder.evict_host_to_disk(target - freed);
+                if got > 0 {
+                    freed += got;
+                    self.tier2_eviction_events.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if freed >= shortfall {
+                break;
+            }
+        }
+
+        if freed > 0 {
+            self.tier2_evicted_bytes.fetch_add(freed, Ordering::Relaxed);
+        }
+        freed
+    }
+}
+
+/// Fast (`< 25 us`) cross-platform OS host-RAM + container-cgroup / Windows-pagefile query.
+pub fn query_os_host_memory_snapshot() -> OsHostMemorySnapshot {
+    #[cfg(target_os = "linux")]
+    {
+        query_linux_host_memory()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        query_windows_host_memory()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let info = crate::query_host_ram_info();
+        OsHostMemorySnapshot {
+            total_bytes: info.total_bytes,
+            avail_bytes: info.avail_bytes,
+            swap_used_bp: 0,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_linux_host_memory() -> OsHostMemorySnapshot {
+    let mut mem_total = 0usize;
+    let mut mem_avail = 0usize;
+    let mut swap_total = 0usize;
+    let mut swap_free = 0usize;
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            let Some(key) = it.next() else { continue };
+            let Some(val_str) = it.next() else { continue };
+            let Ok(kb) = val_str.parse::<usize>() else {
+                continue;
+            };
+            let bytes = kb.saturating_mul(1024);
+            match key {
+                "MemTotal:" => mem_total = bytes,
+                "MemAvailable:" => mem_avail = bytes,
+                "SwapTotal:" => swap_total = bytes,
+                "SwapFree:" => swap_free = bytes,
+                _ => {}
+            }
+        }
+    }
+    // Respect cgroup v2/v1 container limits (Docker / RunPod pods) when tighter than host RAM.
+    if let Some((cg_max, cg_working_set)) = query_linux_cgroup_memory() {
+        if mem_total == 0 || cg_max < mem_total {
+            mem_total = cg_max;
+            let cg_avail = cg_max.saturating_sub(cg_working_set);
+            if mem_avail == 0 || cg_avail < mem_avail {
+                mem_avail = cg_avail;
+            }
+        }
+    }
+    let swap_used_bp = if swap_total > 0 {
+        swap_total
+            .saturating_sub(swap_free)
+            .saturating_mul(10_000)
+            / swap_total
+    } else {
+        0
+    };
+    OsHostMemorySnapshot {
+        total_bytes: mem_total,
+        avail_bytes: mem_avail,
+        swap_used_bp,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_linux_cgroup_memory() -> Option<(usize, usize)> {
+    let cg_text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let mut best_limit: Option<(usize, usize)> = None;
+    for line in cg_text.lines() {
+        let mut parts = line.splitn(3, ':');
+        let _ = parts.next()?;
+        let controllers = parts.next()?;
+        let rel = parts.next()?.trim_start_matches('/');
+        let (root, is_v2) = if controllers.is_empty() {
+            ("/sys/fs/cgroup", true)
+        } else if controllers.split(',').any(|c| c == "memory") {
+            ("/sys/fs/cgroup/memory", false)
+        } else {
+            continue;
+        };
+        let dir = if rel.is_empty() {
+            std::path::PathBuf::from(root)
+        } else {
+            std::path::Path::new(root).join(rel)
+        };
+        let max_file = if is_v2 {
+            "memory.max"
+        } else {
+            "memory.limit_in_bytes"
+        };
+        let cur_file = if is_v2 {
+            "memory.current"
+        } else {
+            "memory.usage_in_bytes"
+        };
+        let Some(limit) = std::fs::read_to_string(dir.join(max_file))
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0 && v < (1usize << 60))
+        else {
+            continue;
+        };
+        let usage = std::fs::read_to_string(dir.join(cur_file))
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let inactive_key = if is_v2 {
+            "inactive_file"
+        } else {
+            "total_inactive_file"
+        };
+        let inactive = std::fs::read_to_string(dir.join("memory.stat"))
+            .ok()
+            .and_then(|st| {
+                st.lines().find_map(|l| {
+                    let mut w = l.split_whitespace();
+                    (w.next()? == inactive_key)
+                        .then(|| w.next()?.parse::<usize>().ok())
+                        .flatten()
+                })
+            })
+            .unwrap_or(0);
+        let working = usage.saturating_sub(inactive);
+        if best_limit.map_or(true, |(b, _)| limit < b) {
+            best_limit = Some((limit, working));
+        }
+    }
+    best_limit
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_host_memory() -> OsHostMemorySnapshot {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    extern "system" {
+        fn GlobalMemoryStatusEx(lpBuffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut ms = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut ms) };
+    if ok == 0 {
+        return OsHostMemorySnapshot::default();
+    }
+    let swap_used_bp = if ms.ull_total_page_file > 0 {
+        let used = ms.ull_total_page_file.saturating_sub(ms.ull_avail_page_file);
+        ((used.saturating_mul(10_000)) / ms.ull_total_page_file) as usize
+    } else {
+        0
+    };
+    OsHostMemorySnapshot {
+        total_bytes: ms.ull_total_phys as usize,
+        avail_bytes: ms.ull_avail_phys as usize,
+        swap_used_bp,
+    }
+}

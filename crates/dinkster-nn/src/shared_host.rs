@@ -1,0 +1,994 @@
+//! Shared `1x` Portable Host Backing & Disk-Evictable Weight Cache (`dinkster-nn::shared_host`).
+//!
+//! Eliminates `Nx` host-RAM duplication across multi-GPU ranks and concurrent same-checkpoint
+//! handles while enabling safe Two-Tier host-RAM pressure management via `dinkster_hal::HostRamPool`:
+//! - **1x Portable Host RAM**: All `WeightArena`s loaded from the same checkpoint share a single
+//!   `Arc<SharedHostWeights>` whose `PinnedHostBuffer`s are registered with
+//!   `cudaHostRegisterPortable` (readable via async DMA by every GPU context in the process).
+//! - **Tier 1 (Unregister to Ordinary RAM, 0 Disk I/O)**: Unregisters CUDA pinning on idle LRU
+//!   blocks when OS/WDDM pinned-page quota fills.
+//! - **Tier 2 (`EvictedToDisk` + Fast `stat()` Reload)**: Evicts idle unmutated host blocks back
+//!   to `.safetensors` under host-RAM pressure and deterministically repacks them in parallel on
+//!   demand after verifying `(file_size, mtime_sec, mtime_nsec)` via `stat()`.
+
+use crate::SliceBlobWriter;
+use anyhow::{bail, Context, Result};
+use dinkster_hal::{CudaBackend, HostRamPool, HostRamReclaimer, PinnedHostBuffer};
+use dinkster_safetensors::SafetensorsFile;
+use rayon::prelude::*;
+use std::any::Any;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::UNIX_EPOCH;
+
+static NEXT_SHARED_HOST_ID: AtomicUsize = AtomicUsize::new(1);
+
+/// Fast (`< 5 us`) file identity stamp checked before reloading any `EvictedToDisk` block.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DiskSourceStamp {
+    pub canonical_path: PathBuf,
+    pub size_bytes: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+}
+
+impl DiskSourceStamp {
+    pub fn capture(path: &Path) -> Result<Self> {
+        let canonical_path = std::fs::canonicalize(path)
+            .with_context(|| format!("failed to canonicalize checkpoint '{}'", path.display()))?;
+        let meta = std::fs::metadata(&canonical_path)
+            .with_context(|| format!("failed to stat checkpoint '{}'", canonical_path.display()))?;
+        let (mtime_sec, mtime_nsec) = extract_mtime(&meta);
+        Ok(Self {
+            canonical_path,
+            size_bytes: meta.len(),
+            mtime_sec,
+            mtime_nsec,
+        })
+    }
+
+    pub fn verify(&self) -> Result<()> {
+        let meta = std::fs::metadata(&self.canonical_path).with_context(|| {
+            format!(
+                "checkpoint file '{}' is missing while reloading evicted host weights",
+                self.canonical_path.display()
+            )
+        })?;
+        let cur_size = meta.len();
+        let (cur_sec, cur_nsec) = extract_mtime(&meta);
+        if cur_size != self.size_bytes || cur_sec != self.mtime_sec || cur_nsec != self.mtime_nsec {
+            bail!(
+                "checkpoint file '{}' changed on disk while weights were evicted from host RAM \
+                 (expected size={} mtime={}.{:09}, found size={} mtime={}.{:09}); reload the model",
+                self.canonical_path.display(),
+                self.size_bytes,
+                self.mtime_sec,
+                self.mtime_nsec,
+                cur_size,
+                cur_sec,
+                cur_nsec,
+            );
+        }
+        Ok(())
+    }
+}
+
+fn extract_mtime(meta: &std::fs::Metadata) -> (i64, u32) {
+    match meta.modified() {
+        Ok(st) => match st.duration_since(UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Err(e) => {
+                let d = e.duration();
+                (-(d.as_secs() as i64) - 1, 1_000_000_000 - d.subsec_nanos())
+            }
+        },
+        Err(_) => (0, 0),
+    }
+}
+
+/// RAII host buffer wrapper that keeps `HostRamPool::held_host_bytes` byte-exact across `Arc` clones.
+pub struct AccountedHostBuffer {
+    buf: PinnedHostBuffer,
+    accounted_bytes: usize,
+}
+
+impl AccountedHostBuffer {
+    pub fn new(buf: PinnedHostBuffer) -> Arc<Self> {
+        let accounted_bytes = buf.host_mapped_bytes();
+        HostRamPool::global().note_alloc(accounted_bytes);
+        Arc::new(Self {
+            buf,
+            accounted_bytes,
+        })
+    }
+
+    #[inline]
+    pub fn inner(&self) -> &PinnedHostBuffer {
+        &self.buf
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        self.buf.as_slice()
+    }
+
+    #[inline]
+    pub fn is_registered(&self) -> bool {
+        self.buf.is_registered()
+    }
+
+    #[inline]
+    pub fn accounted_bytes(&self) -> usize {
+        self.accounted_bytes
+    }
+}
+
+impl Drop for AccountedHostBuffer {
+    fn drop(&mut self) {
+        HostRamPool::global().note_free(self.accounted_bytes);
+    }
+}
+
+#[derive(Clone)]
+pub struct SharedHostPiece {
+    pub start: usize,
+    pub len: usize,
+    pub buf: Arc<AccountedHostBuffer>,
+}
+
+/// Owned `'static` view over a byte sub-range of a `SharedHostPiece`.
+#[derive(Clone)]
+pub struct HostSliceHandle {
+    buf: Arc<AccountedHostBuffer>,
+    range: Range<usize>,
+}
+
+impl HostSliceHandle {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf.as_slice()[self.range.clone()]
+    }
+
+    #[inline]
+    pub fn is_registered(&self) -> bool {
+        self.buf.is_registered()
+    }
+}
+
+pub struct DiskBlockRepacker {
+    pub stamp: DiskSourceStamp,
+    pub repack_fn:
+        Box<dyn Fn(&SafetensorsFile, usize, &mut SliceBlobWriter<'_>) -> Result<()> + Send + Sync>,
+}
+
+impl DiskBlockRepacker {
+    pub fn verify_source(&self) -> Result<()> {
+        self.stamp.verify()
+    }
+}
+
+struct SharedBlockSlot {
+    cap_bytes: usize,
+    packed_len: usize,
+    pieces: Vec<SharedHostPiece>,
+    evicted_to_disk: bool,
+    dirty_host_mutation: bool,
+}
+
+impl SharedBlockSlot {
+    #[inline]
+    fn host_start(&self) -> usize {
+        if self.evicted_to_disk {
+            self.packed_len
+        } else {
+            self.pieces.first().map_or(self.packed_len, |p| p.start)
+        }
+    }
+
+    #[inline]
+    fn held_bytes(&self) -> usize {
+        self.pieces.iter().map(|p| p.buf.accounted_bytes()).sum()
+    }
+
+    #[inline]
+    fn registered_bytes(&self) -> usize {
+        self.pieces
+            .iter()
+            .filter(|p| p.buf.is_registered())
+            .map(|p| p.buf.accounted_bytes())
+            .sum()
+    }
+}
+
+/// RAII guard marking a `SharedHostWeights` as actively read by an open `WeightArena` pass or DMA.
+pub struct SharedHostActiveGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for SharedHostActiveGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub struct SharedHostWeights {
+    id: usize,
+    last_tick: AtomicU64,
+    active_users: Arc<AtomicUsize>,
+    attached_backends: Mutex<Vec<Weak<CudaBackend>>>,
+    blocks: Vec<Mutex<SharedBlockSlot>>,
+    repacker: RwLock<Option<Arc<DiskBlockRepacker>>>,
+}
+
+impl SharedHostWeights {
+    pub fn new(block_caps_bytes: &[usize]) -> Arc<Self> {
+        let id = NEXT_SHARED_HOST_ID.fetch_add(1, Ordering::Relaxed);
+        let tick = HostRamPool::global().next_tick();
+        let blocks = block_caps_bytes
+            .iter()
+            .map(|&cap| {
+                Mutex::new(SharedBlockSlot {
+                    cap_bytes: cap,
+                    packed_len: 0,
+                    pieces: Vec::new(),
+                    evicted_to_disk: false,
+                    dirty_host_mutation: false,
+                })
+            })
+            .collect();
+        let arc = Arc::new(Self {
+            id,
+            last_tick: AtomicU64::new(tick),
+            active_users: Arc::new(AtomicUsize::new(0)),
+            attached_backends: Mutex::new(Vec::new()),
+            blocks,
+            repacker: RwLock::new(None),
+        });
+        let as_reclaimer: Arc<dyn HostRamReclaimer> = arc.clone();
+        HostRamPool::global().register_holder(Arc::downgrade(&as_reclaimer));
+        arc
+    }
+
+    #[inline]
+    pub fn id(&self) -> usize {
+        self.id
+    }
+
+    #[inline]
+    pub fn num_blocks(&self) -> usize {
+        self.blocks.len()
+    }
+
+    #[inline]
+    pub fn touch(&self) {
+        self.last_tick
+            .store(HostRamPool::global().next_tick(), Ordering::Relaxed);
+    }
+
+    pub fn enter_active(&self) -> SharedHostActiveGuard {
+        self.touch();
+        self.active_users.fetch_add(1, Ordering::AcqRel);
+        SharedHostActiveGuard {
+            active: Arc::clone(&self.active_users),
+        }
+    }
+
+    pub fn attach_backend(&self, backend: &Arc<CudaBackend>) {
+        let mut list = self.attached_backends.lock().unwrap();
+        list.retain(|w| w.strong_count() > 0);
+        let ptr = Arc::as_ptr(backend);
+        if !list.iter().any(|w| w.as_ptr() == ptr) {
+            list.push(Arc::downgrade(backend));
+        }
+    }
+
+    fn sync_attached_dma_streams(&self) {
+        let backends: Vec<Arc<CudaBackend>> = {
+            let mut list = self.attached_backends.lock().unwrap();
+            let mut live = Vec::with_capacity(list.len());
+            list.retain(|w| match w.upgrade() {
+                Some(be) => {
+                    live.push(be);
+                    true
+                }
+                None => false,
+            });
+            live
+        };
+        for be in backends {
+            let _ = be.sync_dma();
+        }
+    }
+
+    pub fn set_disk_repacker(&self, repacker: Arc<DiskBlockRepacker>) {
+        *self.repacker.write().unwrap() = Some(repacker);
+    }
+
+    pub fn has_disk_repacker(&self) -> bool {
+        self.repacker.read().unwrap().is_some()
+    }
+
+    pub fn set_packed_len(&self, i: usize, len: usize) {
+        let mut slot = self.blocks[i].lock().unwrap();
+        slot.packed_len = len;
+    }
+
+    pub fn packed_len(&self, i: usize) -> usize {
+        self.blocks[i].lock().unwrap().packed_len
+    }
+
+    /// Registers `buf` with CUDA page-locking, running Tier 1 quota reclaim once on `-106` refusal.
+    pub fn try_register_with_tier1(&self, buf: &PinnedHostBuffer) -> bool {
+        if buf.try_register_shared() {
+            return true;
+        }
+        let need = buf.host_mapped_bytes();
+        if HostRamPool::global().reclaim_pinned_quota(need, self.id) > 0 {
+            return buf.try_register_shared();
+        }
+        false
+    }
+
+    pub fn set_host_tail(&self, i: usize, start: usize, len: usize, buf: PinnedHostBuffer) {
+        let mut slot = self.blocks[i].lock().unwrap();
+        if slot.packed_len < start + len {
+            slot.packed_len = start + len;
+        }
+        slot.pieces = vec![SharedHostPiece {
+            start,
+            len,
+            buf: AccountedHostBuffer::new(buf),
+        }];
+        slot.evicted_to_disk = false;
+    }
+
+    pub fn set_host_block(&self, i: usize, len: usize, buf: PinnedHostBuffer) {
+        let mut slot = self.blocks[i].lock().unwrap();
+        slot.packed_len = len;
+        slot.pieces = vec![SharedHostPiece {
+            start: 0,
+            len,
+            buf: AccountedHostBuffer::new(buf),
+        }];
+        slot.evicted_to_disk = false;
+    }
+
+    /// Marks block `i` as clean on disk without allocating a host copy (used when `HostRamPool`
+    /// budget is already full while parking/shrinking a disk-backed block).
+    pub fn mark_evicted_on_park(&self, i: usize) {
+        let mut slot = self.blocks[i].lock().unwrap();
+        slot.pieces.clear();
+        slot.evicted_to_disk = true;
+    }
+
+    #[inline]
+    pub fn can_block_evict_directly_on_park(&self, i: usize) -> bool {
+        self.has_disk_repacker() && !self.blocks[i].lock().unwrap().dirty_host_mutation
+    }
+
+    pub fn host_start(&self, i: usize) -> usize {
+        self.blocks[i].lock().unwrap().host_start()
+    }
+
+    pub fn prepend_saved_piece(&self, i: usize, start: usize, len: usize, buf: PinnedHostBuffer) {
+        let mut slot = self.blocks[i].lock().unwrap();
+        if slot.evicted_to_disk {
+            slot.pieces.clear();
+            slot.evicted_to_disk = false;
+        }
+        slot.pieces.insert(
+            0,
+            SharedHostPiece {
+                start,
+                len,
+                buf: AccountedHostBuffer::new(buf),
+            },
+        );
+    }
+
+    /// Ensures every `(block_idx, from, to)` in `reqs` is resident in host RAM, repacking any
+    /// `EvictedToDisk` (or previously device-only) blocks in parallel from `.safetensors`.
+    pub fn ensure_ranges_in_ram(&self, reqs: &[(usize, usize, usize)]) -> Result<()> {
+        self.touch();
+        let mut missing: Vec<(usize, usize, usize)> = Vec::new();
+        for &(i, from, to) in reqs {
+            if from >= to {
+                continue;
+            }
+            let slot = self.blocks[i].lock().unwrap();
+            if slot.evicted_to_disk || slot.host_start() > from {
+                let need_from = if slot.evicted_to_disk {
+                    from
+                } else {
+                    from.min(slot.host_start())
+                };
+                missing.push((i, need_from, slot.cap_bytes));
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        let repacker = self
+            .repacker
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "weight block {} has no host copy and no checkpoint repacker",
+                    missing[0].0
+                )
+            })?;
+        repacker.verify_source()?;
+
+        let est_need: usize = missing
+            .iter()
+            .map(|&(_, from, cap)| cap.saturating_sub(from).max(4096))
+            .sum();
+        HostRamPool::global().ensure_host_ram_budget(est_need, self.id);
+
+        let st = SafetensorsFile::open(&repacker.stamp.canonical_path)?;
+        let repacked: Vec<Result<(usize, usize, usize, PinnedHostBuffer)>> = missing
+            .par_iter()
+            .map(|&(i, need_from, cap_i)| {
+                let mut tmp = PinnedHostBuffer::alloc_huge_unpinned(cap_i.max(4096))?;
+                tmp.use_ordinary_pages();
+                let mut sw = SliceBlobWriter::new(&mut tmp.as_mut_slice()[..cap_i]);
+                (repacker.repack_fn)(&st, i, &mut sw)?;
+                let written_len = sw.len();
+                if need_from == 0 {
+                    self.try_register_with_tier1(&tmp);
+                    Ok((i, 0, written_len, tmp))
+                } else {
+                    let keep_len = written_len.saturating_sub(need_from);
+                    let mut tail = PinnedHostBuffer::alloc_huge_unpinned(keep_len.max(4096))?;
+                    tail.use_ordinary_pages();
+                    if keep_len > 0 {
+                        crate::par_copy_bytes(
+                            &mut tail.as_mut_slice()[..keep_len],
+                            &tmp.as_slice()[need_from..written_len],
+                        );
+                    }
+                    drop(tmp);
+                    self.try_register_with_tier1(&tail);
+                    Ok((i, need_from, written_len, tail))
+                }
+            })
+            .collect();
+        drop(st);
+        dinkster_safetensors::release_open_file_pages();
+
+        let mut total_reloaded = 0usize;
+        for item in repacked {
+            let (i, need_from, written_len, buf) = item?;
+            let piece_len = written_len.saturating_sub(need_from);
+            let mut slot = self.blocks[i].lock().unwrap();
+            slot.packed_len = written_len;
+            slot.pieces = vec![SharedHostPiece {
+                start: need_from,
+                len: piece_len,
+                buf: AccountedHostBuffer::new(buf),
+            }];
+            slot.evicted_to_disk = false;
+            total_reloaded += piece_len;
+        }
+        HostRamPool::global().note_reload(total_reloaded);
+        Ok(())
+    }
+
+    /// Returns `'static` `HostSliceHandle`s covering bytes `from..to` of block `i`, reloading
+    /// from disk transparently if block `i` was `EvictedToDisk`.
+    pub fn host_slices(&self, i: usize, from: usize, to: usize) -> Result<Vec<HostSliceHandle>> {
+        if from >= to {
+            return Ok(Vec::new());
+        }
+        self.touch();
+        {
+            let slot = self.blocks[i].lock().unwrap();
+            if !slot.evicted_to_disk && slot.host_start() <= from {
+                return Ok(extract_slices(&slot, from, to));
+            }
+        }
+        self.ensure_ranges_in_ram(&[(i, from, to)])?;
+        let slot = self.blocks[i].lock().unwrap();
+        if slot.evicted_to_disk || slot.host_start() > from {
+            bail!("weight block {i} has no host copy of byte {from} to load from");
+        }
+        Ok(extract_slices(&slot, from, to))
+    }
+
+    /// Creates a private deep copy of `self` when `MergedHost` static LoRA is about to mutate
+    /// host bytes while another handle shares this `Arc<SharedHostWeights>`.
+    pub fn fork_independent(&self) -> Result<Arc<Self>> {
+        let caps: Vec<usize> = self
+            .blocks
+            .iter()
+            .map(|m| m.lock().unwrap().cap_bytes)
+            .collect();
+        let forked = Self::new(&caps);
+        if let Some(rep) = self.repacker.read().unwrap().clone() {
+            forked.set_disk_repacker(rep);
+        }
+        for (i, blk_mu) in self.blocks.iter().enumerate() {
+            let src_slot = blk_mu.lock().unwrap();
+            let mut dst_slot = forked.blocks[i].lock().unwrap();
+            dst_slot.packed_len = src_slot.packed_len;
+            dst_slot.evicted_to_disk = src_slot.evicted_to_disk;
+            dst_slot.dirty_host_mutation = src_slot.dirty_host_mutation;
+            dst_slot.pieces = src_slot.pieces.clone();
+        }
+        Ok(forked)
+    }
+
+    /// Applies `MergedHost` byte updates `(block_idx, offset_in_block, bytes)` with per-piece
+    /// Copy-on-Write if an `Arc<AccountedHostBuffer>` is still shared with a parent snapshot.
+    pub fn apply_host_byte_updates(
+        &self,
+        updates: &[(usize, usize, Vec<u8>)],
+        mark_dirty: bool,
+    ) -> Result<()> {
+        for (i, off, data) in updates {
+            let (i, off) = (*i, *off);
+            let mut slot = self.blocks[i].lock().unwrap();
+            let end = (off + data.len()).min(slot.packed_len);
+            if off >= end {
+                continue;
+            }
+            if slot.evicted_to_disk {
+                drop(slot);
+                self.ensure_ranges_in_ram(&[(i, 0, end)])?;
+                slot = self.blocks[i].lock().unwrap();
+            }
+            let slice = &data[..end - off];
+            for p in &mut slot.pieces {
+                if p.start < end && off < p.start + p.len {
+                    let a = off.max(p.start) - p.start;
+                    let b = end.min(p.start + p.len) - p.start;
+                    let sa = off.max(p.start) - off;
+                    if Arc::strong_count(&p.buf) > 1 {
+                        let mut cloned = PinnedHostBuffer::alloc_huge_unpinned(p.len.max(4096))?;
+                        cloned.use_ordinary_pages();
+                        crate::par_copy_bytes(
+                            &mut cloned.as_mut_slice()[..p.len],
+                            &p.buf.as_slice()[..p.len],
+                        );
+                        crate::par_copy_bytes(
+                            &mut cloned.as_mut_slice()[a..b],
+                            &slice[sa..sa + (b - a)],
+                        );
+                        self.try_register_with_tier1(&cloned);
+                        p.buf = AccountedHostBuffer::new(cloned);
+                    } else {
+                        let buf_ptr = p.buf.as_slice().as_ptr() as *mut u8;
+                        let dst =
+                            unsafe { std::slice::from_raw_parts_mut(buf_ptr.add(a), b - a) };
+                        crate::par_copy_bytes(dst, &slice[sa..sa + (b - a)]);
+                    }
+                }
+            }
+            slot.dirty_host_mutation = mark_dirty;
+        }
+        Ok(())
+    }
+
+    pub fn clear_dirty_host_mutations(&self) {
+        for blk in &self.blocks {
+            blk.lock().unwrap().dirty_host_mutation = false;
+        }
+    }
+}
+
+fn extract_slices(slot: &SharedBlockSlot, from: usize, to: usize) -> Vec<HostSliceHandle> {
+    slot.pieces
+        .iter()
+        .filter(|p| p.start < to && from < p.start + p.len)
+        .map(|p| {
+            let a = from.max(p.start) - p.start;
+            let b = to.min(p.start + p.len) - p.start;
+            HostSliceHandle {
+                buf: Arc::clone(&p.buf),
+                range: a..b,
+            }
+        })
+        .collect()
+}
+
+impl HostRamReclaimer for SharedHostWeights {
+    fn host_holder_id(&self) -> usize {
+        self.id
+    }
+
+    fn last_used_tick(&self) -> u64 {
+        self.last_tick.load(Ordering::Relaxed)
+    }
+
+    fn is_active_in_dma(&self) -> bool {
+        self.active_users.load(Ordering::Acquire) > 0
+    }
+
+    fn can_evict_to_disk(&self) -> bool {
+        self.has_disk_repacker()
+    }
+
+    fn held_host_bytes(&self) -> usize {
+        self.blocks
+            .iter()
+            .map(|b| b.lock().unwrap().held_bytes())
+            .sum()
+    }
+
+    fn registered_pinned_bytes(&self) -> usize {
+        self.blocks
+            .iter()
+            .map(|b| b.lock().unwrap().registered_bytes())
+            .sum()
+    }
+
+    fn unregister_pinned_bytes(&self, target_bytes: usize) -> usize {
+        if target_bytes == 0 || self.is_active_in_dma() {
+            return 0;
+        }
+        self.sync_attached_dma_streams();
+        if self.is_active_in_dma() {
+            return 0;
+        }
+        let mut freed = 0usize;
+        for blk in self.blocks.iter().rev() {
+            if freed >= target_bytes {
+                break;
+            }
+            let slot = blk.lock().unwrap();
+            for p in &slot.pieces {
+                if freed >= target_bytes {
+                    break;
+                }
+                if p.buf.is_registered() {
+                    freed += p.buf.inner().unregister_shared();
+                }
+            }
+        }
+        freed
+    }
+
+    fn evict_host_to_disk(&self, target_bytes: usize) -> usize {
+        if target_bytes == 0 || self.is_active_in_dma() || !self.has_disk_repacker() {
+            return 0;
+        }
+        self.sync_attached_dma_streams();
+        if self.is_active_in_dma() {
+            return 0;
+        }
+        let mut freed = 0usize;
+        for blk in self.blocks.iter().rev() {
+            if freed >= target_bytes {
+                break;
+            }
+            let mut slot = blk.lock().unwrap();
+            if slot.dirty_host_mutation || slot.pieces.is_empty() {
+                continue;
+            }
+            // Skip any block currently referenced by an in-flight `HostSliceHandle`.
+            if slot.pieces.iter().any(|p| Arc::strong_count(&p.buf) > 1) {
+                continue;
+            }
+            let blk_bytes = slot.held_bytes();
+            slot.pieces.clear();
+            slot.evicted_to_disk = true;
+            freed += blk_bytes;
+        }
+        freed
+    }
+}
+
+// ============================================================================
+// Process-Wide Deduplicating Registry for Checkpoint-Backed `SharedHostWeights`
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SharedCheckpointKey {
+    pub stamp: DiskSourceStamp,
+    pub role_tag: String,
+    pub block_caps: Vec<usize>,
+}
+
+pub struct CachedCheckpointEntry {
+    pub host: Arc<SharedHostWeights>,
+    pub block_ops: Vec<Vec<(usize, usize, bool)>>,
+    pub specs_any: Arc<dyn Any + Send + Sync>,
+}
+
+impl CachedCheckpointEntry {
+    pub fn stamp_verify(&self) -> Result<()> {
+        let rep = self
+            .host
+            .repacker
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("cached checkpoint entry missing disk repacker"))?;
+        rep.verify_source()
+    }
+
+    pub fn stamp_path(&self) -> Result<PathBuf> {
+        let rep = self
+            .host
+            .repacker
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("cached checkpoint entry missing disk repacker"))?;
+        Ok(rep.stamp.canonical_path.clone())
+    }
+}
+
+static SHARED_CHECKPOINT_REGISTRY: OnceLock<
+    Mutex<HashMap<SharedCheckpointKey, Weak<CachedCheckpointEntry>>>,
+> = OnceLock::new();
+
+fn registry() -> &'static Mutex<HashMap<SharedCheckpointKey, Weak<CachedCheckpointEntry>>> {
+    SHARED_CHECKPOINT_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn lookup_shared_checkpoint(key: &SharedCheckpointKey) -> Option<Arc<CachedCheckpointEntry>> {
+    let mut map = registry().lock().unwrap();
+    map.retain(|_, w| w.strong_count() > 0);
+    map.get(key).and_then(Weak::upgrade)
+}
+
+pub fn insert_shared_checkpoint(
+    key: SharedCheckpointKey,
+    entry: &Arc<CachedCheckpointEntry>,
+) {
+    let mut map = registry().lock().unwrap();
+    map.retain(|_, w| w.strong_count() > 0);
+    map.insert(key, Arc::downgrade(entry));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BlobSink, BlockStreamer};
+    use dinkster_hal::{ComputeBackend, ManagedWorkspace};
+
+    fn write_test_safetensors(path: &Path, entries: &[(&str, &str, &[usize], &[u8])]) {
+        let mut hdr = String::from("{");
+        let mut off = 0usize;
+        for (idx, (name, dt, shape, raw)) in entries.iter().enumerate() {
+            if idx > 0 {
+                hdr.push(',');
+            }
+            let shape_s: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+            let end = off + raw.len();
+            hdr.push_str(&format!(
+                "\"{name}\":{{\"dtype\":\"{dt}\",\"shape\":[{}],\"data_offsets\":[{off},{end}]}}",
+                shape_s.join(",")
+            ));
+            off = end;
+        }
+        hdr.push('}');
+        let mut hdr_bytes = hdr.into_bytes();
+        while hdr_bytes.len() % 8 != 0 {
+            hdr_bytes.push(b' ');
+        }
+        let mut file_bytes = Vec::with_capacity(8 + hdr_bytes.len() + off);
+        file_bytes.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&hdr_bytes);
+        for (_, _, _, raw) in entries {
+            file_bytes.extend_from_slice(raw);
+        }
+        std::fs::write(path, file_bytes).unwrap();
+    }
+
+    fn make_temp_ckpt(tag: &str, num_blocks: usize, block_bytes: usize, salt: u8) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dk_shared_host_test_{}_{}",
+            std::process::id(),
+            tag
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("weights.safetensors");
+        let names: Vec<String> = (0..num_blocks).map(|i| format!("blk.{i}.raw")).collect();
+        let blobs: Vec<Vec<u8>> = (0..num_blocks)
+            .map(|i| {
+                (0..block_bytes)
+                    .map(|j| {
+                        ((i as u8)
+                            .wrapping_mul(37)
+                            .wrapping_add((j % 251) as u8))
+                            ^ salt
+                    })
+                    .collect()
+            })
+            .collect();
+        let shapes: Vec<[usize; 1]> = (0..num_blocks).map(|_| [block_bytes]).collect();
+        let entries: Vec<(&str, &str, &[usize], &[u8])> = (0..num_blocks)
+            .map(|i| {
+                (
+                    names[i].as_str(),
+                    "U8",
+                    shapes[i].as_slice(),
+                    blobs[i].as_slice(),
+                )
+            })
+            .collect();
+        write_test_safetensors(&path, &entries);
+        path
+    }
+
+    fn read_back_all_blocks(
+        backend: &Arc<CudaBackend>,
+        streamer: &mut BlockStreamer,
+        block_len: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut ws = ManagedWorkspace::with_bytes(backend, block_len.max(4096))?;
+        let mut out = Vec::new();
+        let mut host_tmp = vec![0u8; block_len];
+        let mut pass = streamer.begin_pass()?;
+        for bi in 0..streamer.num_blocks() {
+            let ptr = pass.block(bi)?;
+            unsafe {
+                dinkster_hal::d2d_copy_async(
+                    ws.ptr_offset(0),
+                    ptr,
+                    block_len,
+                    backend.compute_stream(),
+                )?;
+            }
+            backend.sync_compute()?;
+            ws.copy_to_host_async(0, &mut host_tmp, backend.compute_stream())?;
+            backend.sync_compute()?;
+            out.push(host_tmp.clone());
+        }
+        pass.finish()?;
+        backend.sync_all()?;
+        ws.release()?;
+        Ok(out)
+    }
+
+    #[test]
+    fn shared_checkpoint_uses_1x_host_ram_and_tier1_tier2_eviction_roundtrip() {
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        HostRamPool::global().reset_stats();
+
+        let num_blocks = 6usize;
+        let block_bytes = 8 << 20; // 8 MiB per block = 48 MiB total
+        let caps = vec![block_bytes + 4096; num_blocks];
+
+        // Tight 96 MiB GPU budget forces streaming when `DK_ARENA_PAGE_MIB` / ring is active, or
+        // park-then-resume exercises host backing regardless of initial fit.
+        let Ok(be0) = CudaBackend::new_on_device(0, 256 << 20) else {
+            return;
+        };
+        let be1 = if CudaBackend::device_count() >= 2 {
+            CudaBackend::new_on_device(1, 256 << 20).unwrap_or_else(|_| Arc::clone(&be0))
+        } else {
+            Arc::clone(&be0)
+        };
+
+        let ckpt_a = make_temp_ckpt("a", num_blocks, block_bytes, 0x5A);
+        let ckpt_b = make_temp_ckpt("b", num_blocks, block_bytes, 0xA5);
+
+        let (_, mut s_a0) = BlockStreamer::build_streaming_from_checkpoint(
+            &be0,
+            &ckpt_a,
+            "test.blocks",
+            &caps,
+            0,
+            |st, i, sw| {
+                let raw = st.bytes(&format!("blk.{i}.raw"))?;
+                sw.push_aligned(raw);
+                Ok(raw.len())
+            },
+        )
+        .unwrap();
+
+        let ref_blocks = read_back_all_blocks(&be0, &mut s_a0, block_bytes).unwrap();
+        s_a0.park_to_pinned_host().unwrap();
+        let held_after_one = HostRamPool::global().stats().held_host_bytes;
+        assert!(
+            held_after_one >= num_blocks * block_bytes,
+            "expected parked blocks in HostRamPool, got {held_after_one}"
+        );
+
+        // Second streamer (on GPU 1 when available, or second handle on GPU 0) shares the SAME 1x host backing!
+        let (_, mut s_a1) = BlockStreamer::build_streaming_from_checkpoint(
+            &be1,
+            &ckpt_a,
+            "test.blocks",
+            &caps,
+            0,
+            |st, i, sw| {
+                let raw = st.bytes(&format!("blk.{i}.raw"))?;
+                sw.push_aligned(raw);
+                Ok(raw.len())
+            },
+        )
+        .unwrap();
+
+        let sh0 = s_a0.shared_host_weights().unwrap();
+        let sh1 = s_a1.shared_host_weights().unwrap();
+        assert!(
+            Arc::ptr_eq(&sh0, &sh1),
+            "expected both streamers to share one Arc<SharedHostWeights>"
+        );
+        let held_after_two = HostRamPool::global().stats().held_host_bytes;
+        assert_eq!(
+            held_after_one, held_after_two,
+            "1x host RAM invariant violated: second handle increased held_host_bytes from {held_after_one} to {held_after_two}"
+        );
+
+        let blocks_1 = read_back_all_blocks(&be1, &mut s_a1, block_bytes).unwrap();
+        assert_eq!(ref_blocks, blocks_1);
+        s_a1.park_to_pinned_host().unwrap();
+
+        // Tier 1 check: unregister pinned pages in place (`0` disk I/O) and read back identically.
+        let unreg = sh0.unregister_pinned_bytes(usize::MAX);
+        if unreg > 0 {
+            assert_eq!(sh0.registered_pinned_bytes(), 0);
+        }
+        assert_eq!(HostRamPool::global().stats().tier2_reload_events, 0);
+        s_a0.resume_from_pinned_host(0).unwrap();
+        let after_tier1 = read_back_all_blocks(&be0, &mut s_a0, block_bytes).unwrap();
+        assert_eq!(ref_blocks, after_tier1);
+        s_a0.park_to_pinned_host().unwrap();
+
+        // Tier 2 check: enforce a 32 MiB host-RAM cap and load + park `ckpt_b` (48 MiB) so idle
+        // `ckpt_a` blocks are evicted to `EvictedToDisk`, then resume `s_a0` and verify reload.
+        HostRamPool::global().set_explicit_cap_bytes(Some(32 << 20));
+        let (_, mut s_b) = BlockStreamer::build_streaming_from_checkpoint(
+            &be0,
+            &ckpt_b,
+            "test.blocks",
+            &caps,
+            0,
+            |st, i, sw| {
+                let raw = st.bytes(&format!("blk.{i}.raw"))?;
+                sw.push_aligned(raw);
+                Ok(raw.len())
+            },
+        )
+        .unwrap();
+        s_b.park_to_pinned_host().unwrap();
+
+        let st_mid = HostRamPool::global().stats();
+        assert!(
+            st_mid.tier2_evicted_bytes > 0 || sh0.held_host_bytes() < held_after_one,
+            "expected Tier 2 disk eviction on idle ckpt_a under 32 MiB cap, stats={st_mid:?}"
+        );
+
+        s_a0.resume_from_pinned_host(0).unwrap();
+        let after_tier2 = read_back_all_blocks(&be0, &mut s_a0, block_bytes).unwrap();
+        assert_eq!(ref_blocks, after_tier2);
+        assert!(
+            HostRamPool::global().stats().tier2_reloaded_bytes > 0,
+            "expected Tier 2 reload bytes > 0"
+        );
+
+        // File mutation guard check: evict `s_a0` to disk, replace `ckpt_a` with different size/mtime,
+        // and verify `resume_from_pinned_host` fails loudly instead of silently reloading new bytes.
+        s_a0.park_to_pinned_host().unwrap();
+        sh0.evict_host_to_disk(usize::MAX);
+        assert_eq!(sh0.held_host_bytes(), 0);
+
+        let mut mutated = std::fs::read(&ckpt_a).unwrap();
+        mutated.extend_from_slice(b"corrupt_tail");
+        std::fs::write(&ckpt_a, mutated).unwrap();
+
+        let err = s_a0
+            .resume_from_pinned_host(0)
+            .expect_err("expected loud failure when checkpoint file changed while evicted");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("changed on disk while weights were evicted"),
+            "unexpected error message: {msg}"
+        );
+
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        let _ = std::fs::remove_dir_all(ckpt_a.parent().unwrap());
+        let _ = std::fs::remove_dir_all(ckpt_b.parent().unwrap());
+    }
+}

@@ -4706,3 +4706,45 @@ pub unsafe extern "C" fn dk_prepare_seed_noise_f32(
         }
     }
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_host_ram_pool_set_cap_bytes(cap_bytes: usize) {
+    let pool = dinkster_hal::HostRamPool::global();
+    pool.set_explicit_cap_bytes((cap_bytes > 0).then_some(cap_bytes));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_host_ram_pool_set_high_ram(enabled: i32) {
+    dinkster_hal::HostRamPool::global().set_high_ram(enabled != 0);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_host_ram_pool_reset_stats() {
+    dinkster_hal::HostRamPool::global().reset_stats();
+}
+
+/// Writes 11 `usize` fields of `HostRamPoolStats`:
+/// `[0]=held_host_bytes, [1]=peak_held_host_bytes, [2]=explicit_cap_bytes, [3]=high_ram(0|1),`
+/// `[4]=os_total_ram_bytes, [5]=os_avail_ram_bytes, [6]=tier1_unregistered_bytes,`
+/// `[7]=tier2_evicted_bytes, [8]=tier2_reloaded_bytes, [9]=tier2_eviction_events,`
+/// `[10]=tier2_reload_events`.
+#[no_mangle]
+pub unsafe extern "C" fn dk_host_ram_pool_stats(out_stats: *mut usize, len: usize) -> i32 {
+    if out_stats.is_null() || len < 11 {
+        return -1;
+    }
+    let st = dinkster_hal::HostRamPool::global().stats();
+    let dst = std::slice::from_raw_parts_mut(out_stats, 11);
+    dst[0] = st.held_host_bytes;
+    dst[1] = st.peak_held_host_bytes;
+    dst[2] = st.explicit_cap_bytes;
+    dst[3] = usize::from(st.high_ram);
+    dst[4] = st.os_total_ram_bytes;
+    dst[5] = st.os_avail_ram_bytes;
+    dst[6] = st.tier1_unregistered_bytes;
+    dst[7] = st.tier2_evicted_bytes;
+    dst[8] = st.tier2_reloaded_bytes;
+    dst[9] = st.tier2_eviction_events;
+    dst[10] = st.tier2_reload_events;
+    0
+}

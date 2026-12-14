@@ -17,7 +17,7 @@ use dinkster_kernels::{
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, prewarm_linear,
-    BlobBuilder, BlobSink, BlockStreamer, LinearScratch, LinearSpec,
+    BlobSink, BlockStreamer, LinearScratch, LinearSpec,
 };
 use dinkster_safetensors::{QuantSpec, SafetensorsFile};
 use half::{bf16, f16};
@@ -136,6 +136,7 @@ impl QwenEncoderArch {
     }
 }
 
+#[derive(Clone)]
 struct QwenBlockSpec {
     in_norm_off: usize,
     post_norm_off: usize,
@@ -485,16 +486,14 @@ impl Qwen3VlEncoder {
         let st = SafetensorsFile::open(&ckpt_buf)?;
         let arch = QwenEncoderArch::detect(&st)?;
         let block_caps = estimate_qwen_block_caps(&st, &arch)?;
-        let (specs, streamer) = BlockStreamer::build_streaming_with_caps(
+        let arch_for_pack = arch.clone();
+        let (specs, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            &ckpt_buf,
+            "qwen3_vl.encoder_blocks",
             &block_caps,
             0,
-            |i, sw| pack_qwen_block(&st, &arch, i, sw),
-            |i| {
-                let mut b = BlobBuilder::with_capacity(block_caps[i]);
-                let sp = pack_qwen_block(&st, &arch, i, &mut b)?;
-                Ok((sp, b.finish_vec()))
-            },
+            move |st_file, i, sw| pack_qwen_block(st_file, &arch_for_pack, i, sw),
         )
         .context("Failed to stream-build Qwen3-VL encoder blocks")?;
         Ok(Self {

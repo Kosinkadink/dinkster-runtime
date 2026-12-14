@@ -18,7 +18,7 @@ use dinkster_kernels::{
     dk_strided_sdpa_f32, dk_vision_act_f32,
 };
 use dinkster_nn::orchestrator::ParkableStage;
-use dinkster_nn::{weights_in_use, BlobBuilder, BlobSink, BlockStreamer};
+use dinkster_nn::{weights_in_use, BlobSink, BlockStreamer};
 use dinkster_safetensors::SafetensorsFile;
 use half::bf16;
 use std::ffi::c_void;
@@ -37,6 +37,7 @@ const GELU_EXACT: i32 = 0;
 const GELU_TANH: i32 = 2;
 
 /// A linear layer: its matrix `[out, in]` in 16-bit floats and its bias in 32-bit.
+#[derive(Clone)]
 struct WideLinear {
     out_features: usize,
     in_features: usize,
@@ -158,6 +159,7 @@ impl Qwen3VlVisionArch {
     }
 }
 
+#[derive(Clone)]
 struct MergerSpec {
     norm_w: usize,
     norm_b: usize,
@@ -165,6 +167,7 @@ struct MergerSpec {
     fc2: WideLinear,
 }
 
+#[derive(Clone)]
 struct VitBlockSpec {
     norm1_w: usize,
     norm1_b: usize,
@@ -177,6 +180,7 @@ struct VitBlockSpec {
     deepstack: Option<MergerSpec>,
 }
 
+#[derive(Clone)]
 enum VisionBlockSpec {
     PatchEmbed(WideLinear),
     Vit(Box<VitBlockSpec>),
@@ -310,16 +314,14 @@ impl Qwen3VlVisionTower {
         };
         let pos_embed = st.read_f32_vec(&format!("{}pos_embed.weight", arch.key_prefix))?;
         let caps = vision_block_caps(&st, &arch)?;
-        let (specs, streamer) = BlockStreamer::build_streaming_with_caps(
+        let arch_for_pack = arch.clone();
+        let (specs, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            ckpt_path.as_ref(),
+            "qwen3_vl.vision_blocks",
             &caps,
             0,
-            |i, sw| pack_vision_block(&st, &arch, i, sw),
-            |i| {
-                let mut b = BlobBuilder::with_capacity(caps[i]);
-                let sp = pack_vision_block(&st, &arch, i, &mut b)?;
-                Ok((sp, b.finish_vec()))
-            },
+            move |st_file, i, sw| pack_vision_block(st_file, &arch_for_pack, i, sw),
         )
         .context("Failed to load the Qwen3-VL vision tower")?;
         Ok(Some(Self {

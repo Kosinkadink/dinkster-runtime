@@ -1742,6 +1742,20 @@ int dk_host_register_pinned(void* ptr, size_t mapped_bytes) {
     return 0;
 }
 
+int dk_cuda_host_unregister_pinned(void* ptr, size_t mapped_bytes) {
+    if (!ptr || mapped_bytes == 0) return -1;
+    if (cudaHostUnregister(ptr) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+    size_t prev = g_pinned_host_bytes.load(std::memory_order_relaxed);
+    while (prev > 0) {
+        size_t next = (prev > mapped_bytes) ? (prev - mapped_bytes) : 0;
+        if (g_pinned_host_bytes.compare_exchange_weak(prev, next, std::memory_order_relaxed)) break;
+    }
+    return 0;
+}
+
 void dk_host_free_huge(void* ptr, size_t mapped_bytes, int is_registered) {
     if (!ptr || mapped_bytes == 0) return;
     if (is_registered) {

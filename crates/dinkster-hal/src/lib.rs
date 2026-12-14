@@ -59,6 +59,12 @@ pub mod pool;
 pub use pool::{PhysicalVmmPool, PoolStats, PoolUse, POOL_PAGE_BYTES};
 use pool::PoolSpan;
 
+pub mod host_ram_pool;
+pub use host_ram_pool::{
+    query_os_host_memory_snapshot, HostRamPool, HostRamPoolStats, HostRamReclaimer,
+    OsHostMemorySnapshot,
+};
+
 mod workspace;
 pub use workspace::ManagedWorkspace;
 
@@ -1963,10 +1969,17 @@ impl Drop for VmmSpanRange {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum PinnedBacking {
     CudaHostAlloc,
-    HugeMmap { mapped_bytes: usize, registered: bool },
+    HugeMmap {
+        mapped_bytes: usize,
+        registered: AtomicBool,
+    },
+}
+
+#[cfg(feature = "cuda")]
+extern "C" {
+    fn dk_cuda_host_unregister_pinned(ptr: *mut c_void, mapped_bytes: usize) -> i32;
 }
 
 /// Page-locked host buffer (`cudaHostAllocPortable` or 2 MiB `MADV_HUGEPAGE` + `cudaHostRegisterPortable`) for full-speed async PCIe DMA.
@@ -2051,7 +2064,7 @@ impl PinnedHostBuffer {
             len: bytes,
             backing: PinnedBacking::HugeMmap {
                 mapped_bytes: mapped,
-                registered: false,
+                registered: AtomicBool::new(false),
             },
         })
     }
@@ -2065,34 +2078,41 @@ impl PinnedHostBuffer {
         #[cfg(target_os = "linux")]
         if let PinnedBacking::HugeMmap {
             mapped_bytes,
-            registered: false,
+            registered,
         } = &self.backing
         {
-            extern "C" {
-                fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
-            }
-            const MADV_NOHUGEPAGE: i32 = 15;
-            unsafe {
-                madvise(self.ptr as *mut c_void, *mapped_bytes, MADV_NOHUGEPAGE);
+            if !registered.load(Ordering::Acquire) {
+                extern "C" {
+                    fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+                }
+                const MADV_NOHUGEPAGE: i32 = 15;
+                unsafe {
+                    madvise(self.ptr as *mut c_void, *mapped_bytes, MADV_NOHUGEPAGE);
+                }
             }
         }
     }
 
     /// Registers an `alloc_huge_unpinned` buffer with the owning HAL driver after parallel population.
     pub fn register_cuda(&mut self) -> Result<()> {
+        self.register_shared()
+    }
+
+    /// Registers an `alloc_huge_unpinned` buffer through a shared reference when externally synchronized.
+    pub fn register_shared(&self) -> Result<()> {
         if let PinnedBacking::HugeMmap {
             mapped_bytes,
             registered,
-        } = &mut self.backing
+        } = &self.backing
         {
-            if !*registered {
+            if !registered.load(Ordering::Acquire) {
                 let rc = unsafe {
                     (self.hal.host_register_pinned)(self.ptr as *mut c_void, *mapped_bytes)
                 };
                 if rc != 0 {
                     bail!("dk_host_register_pinned({mapped_bytes}) refused (rc={rc})");
                 }
-                *registered = true;
+                registered.store(true, Ordering::Release);
             }
         }
         Ok(())
@@ -2103,14 +2123,52 @@ impl PinnedHostBuffer {
     /// `copy_to_vmm` / `copy_from_vmm` stream seamlessly through the `2 x 32 MiB` pinned DMA staging ring).
     #[inline]
     pub fn try_register_cuda(&mut self) -> bool {
-        self.register_cuda().is_ok()
+        self.try_register_shared()
+    }
+
+    #[inline]
+    pub fn try_register_shared(&self) -> bool {
+        self.register_shared().is_ok()
+    }
+
+    /// Unregisters CUDA page-locking in place while preserving the anonymous host RAM backing.
+    /// Caller must ensure no asynchronous GPU DMA transfer is in flight on this buffer.
+    pub fn unregister_shared(&self) -> usize {
+        if let PinnedBacking::HugeMmap {
+            mapped_bytes,
+            registered,
+        } = &self.backing
+        {
+            if registered.swap(false, Ordering::AcqRel) {
+                #[cfg(feature = "cuda")]
+                if self.hal.kind == BackendKind::Cuda {
+                    let rc = unsafe {
+                        dk_cuda_host_unregister_pinned(self.ptr as *mut c_void, *mapped_bytes)
+                    };
+                    if rc != 0 {
+                        registered.store(true, Ordering::Release);
+                        return 0;
+                    }
+                    return *mapped_bytes;
+                }
+            }
+        }
+        0
+    }
+
+    #[inline]
+    pub fn host_mapped_bytes(&self) -> usize {
+        match &self.backing {
+            PinnedBacking::CudaHostAlloc => self.len.max(64),
+            PinnedBacking::HugeMmap { mapped_bytes, .. } => *mapped_bytes,
+        }
     }
 
     #[inline]
     pub fn is_registered(&self) -> bool {
-        match self.backing {
+        match &self.backing {
             PinnedBacking::CudaHostAlloc => true,
-            PinnedBacking::HugeMmap { registered, .. } => registered,
+            PinnedBacking::HugeMmap { registered, .. } => registered.load(Ordering::Acquire),
         }
     }
 
@@ -2210,13 +2268,17 @@ impl Drop for PinnedHostBuffer {
             }
             PinnedBacking::HugeMmap {
                 mapped_bytes,
-                registered,
+                ref registered,
             } => {
                 unsafe {
                     (self.hal.host_free_huge)(
                         self.ptr as *mut c_void,
                         mapped_bytes,
-                        if registered { 1 } else { 0 },
+                        if registered.load(Ordering::Acquire) {
+                            1
+                        } else {
+                            0
+                        },
                     )
                 };
             }

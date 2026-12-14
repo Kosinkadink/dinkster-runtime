@@ -31,7 +31,8 @@
 //! way.
 
 use super::*;
-use dinkster_hal::{VmmRing, VmmSpanRange, VramReclaimer};
+use crate::shared_host::{HostSliceHandle, SharedHostActiveGuard, SharedHostWeights};
+use dinkster_hal::{HostRamPool, VmmRing, VmmSpanRange, VramReclaimer};
 
 const DEFAULT_PAGE_MIB: usize = 32;
 const DEFAULT_LOOKAHEAD_MIB: usize = 128;
@@ -43,13 +44,6 @@ fn env_usize(name: &str, default: usize) -> usize {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(default)
-}
-
-/// Bytes `start..start + len` of a block as packed, on the host.
-struct HostPiece {
-    start: usize,
-    len: usize,
-    buf: PinnedHostBuffer,
 }
 
 /// What stays resident of each block, and the ring for the rest.
@@ -152,10 +146,10 @@ pub(crate) struct WeightArena {
     prefix: Vec<usize>,
     /// Ring pages each block's tail takes.
     tail_pages: Vec<usize>,
-    /// Host copy of the part of each block that has ever been off the device, as pieces in
-    /// order that reach the block's end. A block that has stayed on the device whole since
-    /// it was packed has none, so host memory follows what is streamed.
-    host: Vec<Vec<HostPiece>>,
+    /// Shared `1x` portable host copy across multi-GPU ranks and concurrent handles, with
+    /// Two-Tier `HostRamPool` pin-unregistration and `EvictedToDisk` reload.
+    host: Arc<SharedHostWeights>,
+    active_host_guard: Option<SharedHostActiveGuard>,
     /// The blocks with a tail, in order.
     streamed: Vec<usize>,
     /// Each streamed block's index in `streamed`.
@@ -408,14 +402,30 @@ impl WeightArena {
         aligned_caps: &[usize],
         raw_caps: &[usize],
     ) -> Result<Self> {
+        Self::reserve_with_shared_host(
+            backend,
+            aligned_caps,
+            raw_caps,
+            SharedHostWeights::new(raw_caps),
+        )
+    }
+
+    pub(crate) fn reserve_with_shared_host(
+        backend: &Arc<CudaBackend>,
+        aligned_caps: &[usize],
+        raw_caps: &[usize],
+        host: Arc<SharedHostWeights>,
+    ) -> Result<Self> {
         let gran = backend.vmm_granularity().max(1);
         let page =
             (env_usize("DK_ARENA_PAGE_MIB", DEFAULT_PAGE_MIB).max(1) << 20).div_ceil(gran) * gran;
         let n = aligned_caps.len();
+        host.attach_backend(backend);
         let mut dev = Vec::with_capacity(n);
         let mut total = 0usize;
-        for (&cap, &raw) in aligned_caps.iter().zip(raw_caps) {
-            dev.push((total, raw));
+        for (i, (&cap, &raw)) in aligned_caps.iter().zip(raw_caps).enumerate() {
+            let known_len = host.packed_len(i);
+            dev.push((total, if known_len > 0 { known_len } else { raw }));
             total += cap.div_ceil(page) * page;
         }
         let range = VmmSpanRange::reserve(backend, total)?;
@@ -445,7 +455,8 @@ impl WeightArena {
             stream_idx: vec![0; n],
             caps: aligned_caps.to_vec(),
             dev,
-            host: (0..n).map(|_| Vec::new()).collect(),
+            host,
+            active_host_guard: None,
             ring: None,
             next_copy: 0,
             wait_cursor: 0,
@@ -796,6 +807,25 @@ impl WeightArena {
         Ok(())
     }
 
+    #[inline]
+    pub(crate) fn shared_host(&self) -> &Arc<SharedHostWeights> {
+        &self.host
+    }
+
+    #[inline]
+    pub(crate) fn set_known_packed_len(&mut self, i: usize, len: usize) {
+        self.dev[i].1 = len;
+        self.host.set_packed_len(i, len);
+    }
+
+    pub(crate) fn load_resident_prefix_from_shared(&self, i: usize) -> Result<()> {
+        let end = self.prefix[i].min(self.dev[i].1);
+        if end == 0 {
+            return Ok(());
+        }
+        self.load_from_host_on_stream(i, 0, end, self.backend.dma_stream())
+    }
+
     /// Copies what is resident of block `i` from `src`, the block as packed in page-locked
     /// memory, which must stay alive until `stream` has run the copy.
     pub(crate) fn copy_block_in(
@@ -805,6 +835,7 @@ impl WeightArena {
         stream: *mut c_void,
     ) -> Result<()> {
         self.dev[i].1 = src.len();
+        self.host.set_packed_len(i, src.len());
         let resident = self.prefix[i].min(src.len());
         self.range
             .copy_from_host(self.dev[i].0, &src[..resident], stream, true)
@@ -814,20 +845,17 @@ impl WeightArena {
     /// copy of that part. `copy_block_in` has run for the block.
     pub(crate) fn set_host_tail(&mut self, i: usize, buf: PinnedHostBuffer) {
         let start = self.prefix[i].min(self.dev[i].1);
-        self.host[i] = vec![HostPiece {
-            start,
-            len: self.dev[i].1 - start,
-            buf,
-        }];
+        let len = self.dev[i].1 - start;
+        self.host.set_host_tail(i, start, len, buf);
     }
 
     /// A host buffer of `len` bytes, page-locked for the device when the quota allows.
-    fn host_buffer(len: usize) -> Result<PinnedHostBuffer> {
+    fn host_buffer(shared_host: &SharedHostWeights, len: usize) -> Result<PinnedHostBuffer> {
         let mut buf = PinnedHostBuffer::alloc_huge_unpinned(len.max(4096))?;
         // Another user of the device is waiting for the memory these buffers free.
         buf.use_ordinary_pages();
         buf.touch_on_every_core();
-        buf.try_register_cuda();
+        shared_host.try_register_with_tier1(&buf);
         Ok(buf)
     }
 
@@ -835,37 +863,24 @@ impl WeightArena {
     /// block that is streamed whole.
     pub(crate) fn set_host_block(&mut self, i: usize, buf: PinnedHostBuffer, len: usize) {
         self.dev[i].1 = len;
-        self.host[i] = vec![HostPiece { start: 0, len, buf }];
+        self.host.set_host_block(i, len, buf);
     }
 
     /// Where the host copy of block `i` starts; the block's length when it has none.
     fn host_start(&self, i: usize) -> usize {
-        self.host[i].first().map_or(self.dev[i].1, |p| p.start)
+        self.host.host_start(i).min(self.dev[i].1)
     }
 
     /// The host copy of bytes `from..to` of block `i`, in order, each with whether it is
     /// page-locked for the device.
-    fn host_bytes(&self, i: usize, from: usize, to: usize) -> Result<Vec<(&[u8], bool)>> {
-        if from >= to {
-            return Ok(Vec::new());
-        }
-        if self.host_start(i) > from {
-            bail!("weight block {i} has no host copy of byte {from} to load from");
-        }
-        Ok(self.host[i]
-            .iter()
-            .filter(|p| p.start < to && from < p.start + p.len)
-            .map(|p| {
-                let a = from.max(p.start) - p.start;
-                let b = to.min(p.start + p.len) - p.start;
-                (&p.buf.as_slice()[a..b], p.buf.is_registered())
-            })
-            .collect())
+    fn host_slices(&self, i: usize, from: usize, to: usize) -> Result<Vec<HostSliceHandle>> {
+        self.host.host_slices(i, from, to)
     }
 
     /// Queues copies to new host buffers of what the host lacks of each block from
     /// `keep(i)` bytes on. The copies have run once `dma_stream` is synchronized.
-    fn save_to_host(&mut self, keep: impl Fn(usize) -> usize) -> Result<()> {
+    fn save_to_host(&mut self, keep: impl Fn(usize) -> usize, is_parking_all: bool) -> Result<()> {
+        let _active = self.host.enter_active();
         let unsaved: Vec<(usize, usize, usize)> = (0..self.dev.len())
             .filter_map(|i| {
                 let from = keep(i);
@@ -873,13 +888,43 @@ impl WeightArena {
                 (from < to).then_some((i, from, to))
             })
             .collect();
+        if unsaved.is_empty() {
+            return Ok(());
+        }
+        let total_need: usize = unsaved.iter().map(|&(_, from, to)| to - from).sum();
+        HostRamPool::global().ensure_host_ram_budget(total_need, self.host.id());
+
+        let mut to_dtoh = Vec::with_capacity(unsaved.len());
+        let mut planned_dtoh_bytes = 0usize;
+        for (i, from, to) in unsaved {
+            let need_i = to - from;
+            if is_parking_all
+                && from == 0
+                && self.host.can_block_evict_directly_on_park(i)
+                && HostRamPool::global()
+                    .compute_tier2_shortfall(planned_dtoh_bytes.saturating_add(need_i))
+                    > 0
+            {
+                // Under host-RAM pressure while parking a disk-backed block, drop straight to
+                // `EvictedToDisk` (`0` host RAM allocated, `0` DtoH PCIe traffic).
+                self.host.mark_evicted_on_park(i);
+            } else {
+                planned_dtoh_bytes += need_i;
+                to_dtoh.push((i, from, to));
+            }
+        }
+        if to_dtoh.is_empty() {
+            return Ok(());
+        }
+
         // Host buffers are made side by side: page-locking one takes from tens of
         // milliseconds to over a second.
-        let bufs: Vec<Result<PinnedHostBuffer>> = unsaved
+        let shared_host = Arc::clone(&self.host);
+        let bufs: Vec<Result<PinnedHostBuffer>> = to_dtoh
             .par_iter()
-            .map(|&(_, from, to)| Self::host_buffer(to - from))
+            .map(|&(_, from, to)| Self::host_buffer(&shared_host, to - from))
             .collect();
-        for ((i, from, to), buf) in unsaved.into_iter().zip(bufs) {
+        for ((i, from, to), buf) in to_dtoh.into_iter().zip(bufs) {
             let mut buf = buf?;
             let pinned = buf.is_registered();
             self.range.copy_to_host(
@@ -888,14 +933,7 @@ impl WeightArena {
                 self.backend.dma_stream(),
                 pinned,
             )?;
-            self.host[i].insert(
-                0,
-                HostPiece {
-                    start: from,
-                    len: to - from,
-                    buf,
-                },
-            );
+            self.host.prepend_saved_piece(i, from, to - from, buf);
         }
         Ok(())
     }
@@ -914,9 +952,10 @@ impl WeightArena {
     ) -> Result<()> {
         let to = to.min(self.dev[i].1);
         let mut at = from;
-        for (src, pinned) in self.host_bytes(i, from, to)? {
+        for piece in self.host_slices(i, from, to)? {
+            let src = piece.as_slice();
             self.range
-                .copy_from_host(self.dev[i].0 + at, src, stream, pinned)?;
+                .copy_from_host(self.dev[i].0 + at, src, stream, piece.is_registered())?;
             at += src.len();
         }
         Ok(())
@@ -996,10 +1035,13 @@ impl WeightArena {
         else {
             return Ok(());
         };
-        let pieces = self.host_bytes(first, self.prefix[first], self.dev[first].1)?;
-        let Some(&(src, pinned)) = pieces.first() else {
+        let _active = self.host.enter_active();
+        let pieces = self.host_slices(first, self.prefix[first], self.dev[first].1)?;
+        let Some(first_piece) = pieces.first() else {
             return Ok(());
         };
+        let src = first_piece.as_slice();
+        let pinned = first_piece.is_registered();
         let len = src.len().min(128 << 20).min(ring.len_bytes());
         if len < (16 << 20) {
             return Ok(());
@@ -1172,7 +1214,7 @@ impl WeightArena {
             // Part way through, the tails have no ring behind them. Everything goes to the
             // host so the arena is whole again, parked.
             self.clear_ring();
-            if self.save_to_host(|_| 0).is_ok() && self.backend.sync_dma().is_ok() {
+            if self.save_to_host(|_| 0, true).is_ok() && self.backend.sync_dma().is_ok() {
                 self.release_all();
             }
         }
@@ -1186,7 +1228,8 @@ impl WeightArena {
         let target: Vec<usize> = (0..n)
             .map(|i| self.prefix_for(i, plan.tail_pages[i]))
             .collect();
-        self.save_to_host(|i| target[i])?;
+        let _active = self.host.enter_active();
+        self.save_to_host(|i| target[i], false)?;
         self.backend.sync_dma()?;
         self.clear_ring();
         for i in 0..n {
@@ -1195,6 +1238,15 @@ impl WeightArena {
             }
         }
         if plan.by_op {
+            let reqs: Vec<(usize, usize, usize)> =
+                (0..n).map(|i| (i, 0, self.dev[i].1)).collect();
+            self.host.ensure_ranges_in_ram(&reqs)?;
+            for i in 0..n {
+                let pl = self.host.packed_len(i);
+                if pl > 0 {
+                    self.dev[i].1 = pl;
+                }
+            }
             self.place_by_op(plan.ring_pages)?;
             if let Some(ctrl) = self.static_lora.as_mut() {
                 if let Some((_, _, _, oa)) = ctrl.on_arrival_plan_mut() {
@@ -1229,6 +1281,27 @@ impl WeightArena {
                 self.timing.warmed = false;
             }
             return Ok(());
+        }
+        let mut needed_host: Vec<(usize, usize, usize)> = Vec::new();
+        for i in 0..n {
+            let from = self.prefix[i];
+            let need_end = if plan.tail_pages[i] > 0 {
+                self.dev[i].1
+            } else {
+                target[i].min(self.dev[i].1)
+            };
+            if need_end > from {
+                needed_host.push((i, from, need_end));
+            }
+        }
+        if !needed_host.is_empty() {
+            self.host.ensure_ranges_in_ram(&needed_host)?;
+            for i in 0..n {
+                let pl = self.host.packed_len(i);
+                if pl > 0 {
+                    self.dev[i].1 = pl;
+                }
+            }
         }
         for i in 0..n {
             let from = self.prefix[i];
@@ -1474,7 +1547,7 @@ impl WeightArena {
             return Ok(0);
         }
         let freed = self.held_bytes();
-        self.save_to_host(|_| 0)?;
+        self.save_to_host(|_| 0, true)?;
         self.backend.sync_dma()?;
         self.release_all();
         Ok(freed)
@@ -1574,7 +1647,9 @@ impl WeightArena {
         };
         let mut p = start;
         let mut j = self.wait_cursor;
-        for (src, pinned) in self.host_bytes(i, self.prefix[i], self.dev[i].1)? {
+        for piece in self.host_slices(i, self.prefix[i], self.dev[i].1)? {
+            let src = piece.as_slice();
+            let pinned = piece.is_registered();
             let end = p + src.len();
             let piece_start = p;
             while p < end {
@@ -1738,8 +1813,14 @@ impl WeightArena {
             let from = p * op.small;
             let to = (q * op.small).min(len);
             let mut at = from;
-            for (src, pinned) in self.host_bytes(i, from, to)? {
-                ring.copy_from_host(rp_of(p) * op.small + (at - from), src, dma_stream, pinned)?;
+            for piece in self.host_slices(i, from, to)? {
+                let src = piece.as_slice();
+                ring.copy_from_host(
+                    rp_of(p) * op.small + (at - from),
+                    src,
+                    dma_stream,
+                    piece.is_registered(),
+                )?;
                 at += src.len();
             }
             let counter = if ahead { &self.copied_ahead } else { &self.copied_late };
@@ -1917,13 +1998,25 @@ impl WeightArena {
     /// Starts a pass over the blocks and starts loading the first tail.
     pub(crate) fn begin_pass(&mut self) -> Result<()> {
         self.busy = true;
+        if self.active_host_guard.is_none() {
+            self.active_host_guard = Some(self.host.enter_active());
+        }
         if self.by_op.is_some() {
+            let reqs: Vec<(usize, usize, usize)> =
+                (0..self.dev.len()).map(|i| (i, 0, self.dev[i].1)).collect();
+            self.host.ensure_ranges_in_ram(&reqs)?;
             self.backend.reset_vmm_high_water();
             return self.op_begin_pass();
         }
         let Some(&last) = self.streamed.last() else {
             return Ok(());
         };
+        let reqs: Vec<(usize, usize, usize)> = self
+            .streamed
+            .iter()
+            .map(|&i| (i, self.prefix[i], self.dev[i].1))
+            .collect();
+        self.host.ensure_ranges_in_ram(&reqs)?;
         self.backend.reset_vmm_high_water();
         let dma_stream = self.backend.dma_stream();
         if self.pass_open {
@@ -1955,6 +2048,7 @@ impl WeightArena {
     /// Ends the pass `begin_pass` started, however it went.
     pub(crate) fn end_pass(&mut self) {
         self.busy = false;
+        self.active_host_guard = None;
         if let Some(ctrl) = self.static_lora.as_mut() {
             ctrl.leave_idle();
         }
@@ -2007,7 +2101,7 @@ impl WeightArena {
     /// `OnArrival` merge touches resident device pages, so `self.host` remains the authoritative
     /// unmerged host copy and LoRA changes never read from disk.
     pub(crate) fn ensure_full_host_backing(&mut self) -> Result<()> {
-        self.save_to_host(|_| 0)?;
+        self.save_to_host(|_| 0, false)?;
         self.backend.sync_dma()
     }
 
@@ -2466,6 +2560,18 @@ impl WeightArena {
             return Ok(());
         }
         self.backend.sync_all()?;
+        let has_dirty = self
+            .static_lora
+            .as_ref()
+            .is_some_and(|c| c.has_merged_host_dirty());
+        if Arc::strong_count(&self.host) > 1 {
+            self.host = self.host.fork_independent()?;
+            self.host.attach_backend(&self.backend);
+        }
+        self.host.apply_host_byte_updates(updates, has_dirty)?;
+        if !has_dirty {
+            self.host.clear_dirty_host_mutations();
+        }
         let dma = self.backend.dma_stream();
         let mut any_dev = false;
         for (i, off, data) in updates {
@@ -2475,14 +2581,6 @@ impl WeightArena {
                 continue;
             }
             let slice = &data[..end - off];
-            for p in &mut self.host[i] {
-                if p.start < end && off < p.start + p.len {
-                    let a = off.max(p.start) - p.start;
-                    let b = end.min(p.start + p.len) - p.start;
-                    let sa = off.max(p.start) - off;
-                    crate::par_copy_bytes(&mut p.buf.as_mut_slice()[a..b], &slice[sa..sa + (b - a)]);
-                }
-            }
             if !self.parked {
                 if let Some(op) = self.by_op.as_mut() {
                     let small = op.small;

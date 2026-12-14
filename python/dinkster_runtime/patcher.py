@@ -105,6 +105,16 @@ def _get_ffi() -> ctypes.CDLL:
     lib.dk_backend_pool_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
     lib.dk_backend_pool_stats.restype = ctypes.c_size_t
 
+    if hasattr(lib, "dk_host_ram_pool_stats"):
+        lib.dk_host_ram_pool_set_cap_bytes.argtypes = [ctypes.c_size_t]
+        lib.dk_host_ram_pool_set_cap_bytes.restype = None
+        lib.dk_host_ram_pool_set_high_ram.argtypes = [ctypes.c_int32]
+        lib.dk_host_ram_pool_set_high_ram.restype = None
+        lib.dk_host_ram_pool_reset_stats.argtypes = []
+        lib.dk_host_ram_pool_reset_stats.restype = None
+        lib.dk_host_ram_pool_stats.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t]
+        lib.dk_host_ram_pool_stats.restype = ctypes.c_int32
+
     lib.dk_h3_engine_create.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -1003,13 +1013,17 @@ def _torch_dtype_code(dt: Any) -> int:
 class DinksterBackend:
     """Hardware-policed CUDA VMM backend owned from Python."""
 
-    def __init__(self, budget_gib: float = 24.0) -> None:
+    def __init__(self, budget_gib: float = 24.0, device_ordinal: int = 0) -> None:
         self._lib = _get_ffi()
         self.budget_gib = float(budget_gib)
+        self.device_ordinal = int(device_ordinal)
         budget_bytes = int(self.budget_gib * (1024**3))
-        self._handle = self._lib.dk_backend_create(budget_bytes)
+        if self.device_ordinal == 0:
+            self._handle = self._lib.dk_backend_create(budget_bytes)
+        else:
+            self._handle = self._lib.dk_backend_create_on_device(self.device_ordinal, budget_bytes)
         if not self._handle:
-            _raise_last_err(self._lib, "dk_backend_create")
+            _raise_last_err(self._lib, "dk_backend_create_on_device")
 
     def close(self) -> None:
         if getattr(self, "_handle", None):
@@ -1047,6 +1061,36 @@ class DinksterBackend:
 
     def reset_peak_stats(self) -> None:
         self._lib.dk_backend_reset_peak_stats(self._handle)
+
+    def host_ram_pool_stats(self) -> dict[str, int]:
+        """Process-wide Two-Tier HostRamPool telemetry across all shared weight arenas."""
+        if not hasattr(self._lib, "dk_host_ram_pool_stats"):
+            return {}
+        names = (
+            "held_host_bytes",
+            "peak_held_host_bytes",
+            "explicit_cap_bytes",
+            "high_ram",
+            "os_total_ram_bytes",
+            "os_avail_ram_bytes",
+            "tier1_unregistered_bytes",
+            "tier2_evicted_bytes",
+            "tier2_reloaded_bytes",
+            "tier2_eviction_events",
+            "tier2_reload_events",
+        )
+        values = (ctypes.c_size_t * len(names))()
+        if int(self._lib.dk_host_ram_pool_stats(values, len(names))) != 0:
+            raise RuntimeError("dk_host_ram_pool_stats failed")
+        return dict(zip(names, (int(v) for v in values)))
+
+    def set_host_ram_cap_bytes(self, cap_bytes: int | None) -> None:
+        if hasattr(self._lib, "dk_host_ram_pool_set_cap_bytes"):
+            self._lib.dk_host_ram_pool_set_cap_bytes(int(cap_bytes or 0))
+
+    def reset_host_ram_pool_stats(self) -> None:
+        if hasattr(self._lib, "dk_host_ram_pool_reset_stats"):
+            self._lib.dk_host_ram_pool_reset_stats()
 
     def set_host_reclaimer(self, reclaim: Any) -> None:
         """Sets what the backend calls when an allocation is refused while a model runs:
@@ -3480,7 +3524,7 @@ def shared_device_backend(mm: Any, device: Any | None = None) -> DinksterBackend
     del x, y
 
     budget_gib = torch.cuda.mem_get_info(dev)[1] / (1024**3)
-    be = DinksterBackend(budget_gib=budget_gib)
+    be = DinksterBackend(budget_gib=budget_gib, device_ordinal=idx)
     be.set_host_reclaimer(_host_model_reclaimer(mm))
     _SHARED_DEVICE_BACKENDS[idx] = be
     return be

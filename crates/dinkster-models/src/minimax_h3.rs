@@ -1519,6 +1519,7 @@ pub fn crop_conditioning_for_window(
 // Persistent `MiniMaxH3Engine` & Dynamic / Hoisted AdaLN Evaluator
 // ============================================================================
 
+#[derive(Clone)]
 pub(crate) struct DitBlockSpec {
     pub(crate) norm1_off: usize,
     pub(crate) norm2_off: usize,
@@ -2885,26 +2886,34 @@ impl MiniMaxH3Model {
             None => None,
         };
         let lora_opt = lora_archive.zip(merger.as_ref());
-        let (specs, mut streamer) = BlockStreamer::build_streaming_with_caps(
-            backend,
-            &block_caps,
-            0,
-            |i, sw| {
-                if lora_opt.is_some() {
+        let (specs, mut streamer) = if lora_opt.is_none() {
+            BlockStreamer::build_streaming_from_checkpoint(
+                backend,
+                &ckpt_path,
+                "minimax_h3.dit_blocks",
+                &block_caps,
+                0,
+                |st_file, i, sw| pack_dit_sink(st_file, i, None, sw),
+            )
+            .context("Failed to stream-build MiniMax H3 DiT blocks")?
+        } else {
+            BlockStreamer::build_streaming_with_caps(
+                backend,
+                &block_caps,
+                0,
+                |i, sw| {
                     backend.bind_thread();
-                }
-                pack_dit_sink(st, i, lora_opt, sw)
-            },
-            |i| {
-                if lora_opt.is_some() {
+                    pack_dit_sink(st, i, lora_opt, sw)
+                },
+                |i| {
                     backend.bind_thread();
-                }
-                let mut b = BlobBuilder::with_capacity(block_caps[i]);
-                let sp = pack_dit_sink(st, i, lora_opt, &mut b)?;
-                Ok((sp, b.finish_vec()))
-            },
-        )
-        .context("Failed to stream-build MiniMax H3 DiT blocks")?;
+                    let mut b = BlobBuilder::with_capacity(block_caps[i]);
+                    let sp = pack_dit_sink(st, i, lora_opt, &mut b)?;
+                    Ok((sp, b.finish_vec()))
+                },
+            )
+            .context("Failed to stream-build MiniMax H3 DiT blocks")?
+        };
         if let Some(mg) = &merger {
             mg.sync()?;
         }

@@ -175,6 +175,11 @@ def _register_pool_stats_route():
         if not _BACKENDS:
             return web.json_response(None)
         stats = dict(_BACKENDS[-1].pool_stats())
+        if hasattr(_BACKENDS[-1], "host_ram_pool_stats"):
+            try:
+                stats["host_ram_pool"] = _BACKENDS[-1].host_ram_pool_stats()
+            except Exception:
+                stats["host_ram_pool"] = {}
         try:
             import comfy.model_management as mm
             from dinkster_runtime.patcher import _EngineResidency

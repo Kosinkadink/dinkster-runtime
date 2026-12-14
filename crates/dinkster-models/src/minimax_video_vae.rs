@@ -117,6 +117,7 @@ impl VitVaeArch {
     }
 }
 
+#[derive(Clone)]
 struct VitBlockSpec {
     norm1_off: usize,
     norm2_off: usize,
@@ -617,16 +618,14 @@ impl MiniMaxVideoVaeDecoder {
             block_caps.push(lb + (2 << 20));
         }
 
-        let (specs, streamer) = BlockStreamer::build_streaming_with_caps(
+        let arch_for_pack = arch.clone();
+        let (specs, streamer) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
+            vae_ckpt.as_ref(),
+            "minimax_video_vae.decoder_blocks",
             &block_caps,
             0,
-            |i, sw| pack_vit_block(&st, &arch, i, sw),
-            |i| {
-                let mut b = BlobBuilder::with_capacity(block_caps[i]);
-                let sp = pack_vit_block(&st, &arch, i, &mut b)?;
-                Ok((sp, b.finish_vec()))
-            },
+            move |st_file, i, sw| pack_vit_block(st_file, &arch_for_pack, i, sw),
         )
         .context("Failed to stream-build ViT VAE decoder blocks")?;
 
