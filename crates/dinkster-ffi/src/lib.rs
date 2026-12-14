@@ -3649,14 +3649,9 @@ pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32(
             bail!("Null pointer in dk_minimax_video_vae_decode_f32");
         }
         let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
-        let dec = (*h).decoder.decode(latent, t_lat, h_lat, w_lat)?;
-        if dec.frames.len() != out_len {
-            bail!(
-                "dk_minimax_video_vae_decode_f32 output len {} != expected {out_len}",
-                dec.frames.len()
-            );
-        }
-        std::ptr::copy_nonoverlapping(dec.frames.as_ptr(), out_frames_f32_ptr, out_len);
+        let out_slice = std::slice::from_raw_parts_mut(out_frames_f32_ptr, out_len);
+        (*h).decoder
+            .decode_into(latent, t_lat, h_lat, w_lat, out_slice)?;
         Ok(())
     })();
     match res {

@@ -215,7 +215,8 @@ def _route_vae_decode(mm: Any, vae: Any, decoder: Any) -> Any:
         # The decoder maps what it needs when it runs; ComfyUI only has to know it is there.
         _comfy_engine_residency(mm, decoder, vae.device, vae.patcher.offload_device)
         outs = [decoder.decode(samples_in[i:i + 1]) for i in range(samples_in.shape[0])]
-        return torch.cat(outs, dim=0).to(device=vae.output_device, dtype=vae.vae_output_dtype())
+        res = outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
+        return res.to(device=vae.output_device, dtype=vae.vae_output_dtype())
 
     # The decoder's weights are on the device from the moment it is loaded, so ComfyUI has to
     # know of it from then on: it asks the models it knows of to give way when it loads one

@@ -485,6 +485,8 @@ pub struct MiniMaxVideoVaeDecoder {
     streamer: BlockStreamer,
     ws: ManagedWorkspace,
     last_ws_ptr: usize,
+    pinned_upload: Option<PinnedHostBuffer>,
+    pinned_out: Option<PinnedHostBuffer>,
 }
 
 /// The latent's per-channel mean and deviation, for a checkpoint that does not store them.
@@ -646,6 +648,8 @@ impl MiniMaxVideoVaeDecoder {
             streamer,
             ws: ManagedWorkspace::new(backend),
             last_ws_ptr: 0,
+            pinned_upload: None,
+            pinned_out: None,
         })
     }
 
@@ -687,6 +691,28 @@ impl MiniMaxVideoVaeDecoder {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<VideoVaeDecodeResult> {
+        let shape = self.output_shape(t_lat, h_lat, w_lat);
+        let total_elems = shape[1] * shape[2] * shape[3] * shape[4];
+        let mut final_video = vec![0.0f32; total_elems];
+        let num_resident_blocks =
+            self.decode_into(latent, t_lat, h_lat, w_lat, &mut final_video)?;
+        Ok(VideoVaeDecodeResult {
+            frames: final_video,
+            shape,
+            num_resident_blocks,
+        })
+    }
+
+    /// Decodes a latent `[1, 24, t_lat, h_lat, w_lat]` directly into `out_frames_f32`
+    /// (`[1, frames, height, width, 3]`), reusing pinned host staging across prompts.
+    pub fn decode_into(
+        &mut self,
+        latent: &[f32],
+        t_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+        out_frames_f32: &mut [f32],
+    ) -> Result<usize> {
         if t_lat == 0 || h_lat == 0 || w_lat == 0 {
             bail!("Invalid latent dimensions [{t_lat}, {h_lat}, {w_lat}]");
         }
@@ -758,6 +784,14 @@ impl MiniMaxVideoVaeDecoder {
             decode_output_frames(t_lat)
         };
         let frame_stride = out_h * out_w * OUT_CHANNELS;
+        let total_out_elems = out_frames * frame_stride;
+        if out_frames_f32.len() != total_out_elems {
+            bail!(
+                "Output buffer len {} != expected {}",
+                out_frames_f32.len(),
+                total_out_elems
+            );
+        }
 
         let (y_idx, y_len, y_overlap) = split_tiles(out_h);
         let (x_idx, x_len, x_overlap) = split_tiles(out_w);
@@ -823,7 +857,7 @@ impl MiniMaxVideoVaeDecoder {
         } else if needs_q_scratch {
             2
         } else {
-            4
+            7
         })
         .min(total_tiles)
         .max(1);
@@ -1120,7 +1154,24 @@ impl MiniMaxVideoVaeDecoder {
         let head_gpu = HeadAddr(head_held[0]);
         let ws = &self.ws;
 
-        let mut pinned_upload = PinnedHostBuffer::alloc(upload_blob_bytes.max(4096))?;
+        let need_upload = upload_blob_bytes.max(4096);
+        if self
+            .pinned_upload
+            .as_ref()
+            .map_or(true, |b| b.as_slice().len() < need_upload)
+        {
+            self.pinned_upload = Some(PinnedHostBuffer::alloc(need_upload)?);
+        }
+        let need_out = (total_out_elems * 4).max(4096);
+        if self
+            .pinned_out
+            .as_ref()
+            .map_or(true, |b| b.as_slice().len() < need_out)
+        {
+            self.pinned_out = Some(PinnedHostBuffer::alloc(need_out)?);
+        }
+        let pinned_upload = self.pinned_upload.as_mut().unwrap();
+        let pinned_out = self.pinned_out.as_mut().unwrap();
         {
             let up = pinned_upload.as_mut_slice();
             let put = |up: &mut [u8], abs_off: usize, src: &[u8]| {
@@ -1149,8 +1200,6 @@ impl MiniMaxVideoVaeDecoder {
                 put(up, off_rope_gpu, &all_rope_bytes);
             }
         }
-        let mut pinned_out =
-            PinnedHostBuffer::alloc((out_frames * frame_stride * 4).max(4096))?;
 
         let scratch = LinearScratch {
             q_act_i8: ws.ptr_offset(off_qi8) as *mut i8,
@@ -1522,25 +1571,18 @@ impl MiniMaxVideoVaeDecoder {
         // Wait once for the entire multi-chunk GPU submission before unparking or leaving idle.
         backend.sync_all()?;
         let num_resident_blocks = streamer.num_resident();
-        drop(pinned_upload);
 
-        let total_out_bytes = out_frames * frame_stride * 4;
-        let mut final_video = vec![0.0f32; out_frames * frame_stride];
+        let total_out_bytes = total_out_elems * 4;
         if total_out_bytes > 0 {
             par_copy_bytes(
-                bytemuck::cast_slice_mut(&mut final_video),
+                bytemuck::cast_slice_mut(out_frames_f32),
                 &pinned_out.as_slice()[..total_out_bytes],
             );
         }
-        drop(pinned_out);
         drop(head_held);
         self.ws.leave_idle();
 
-        Ok(VideoVaeDecodeResult {
-            frames: final_video,
-            shape: [1, out_frames, out_h, out_w, OUT_CHANNELS],
-            num_resident_blocks,
-        })
+        Ok(num_resident_blocks)
     }
 }
 
