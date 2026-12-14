@@ -2787,6 +2787,7 @@ impl BlockStreamer {
         };
         if let Some((arena_id, arena_epoch, block_ptrs, lease)) = fast_candidate {
             if let Ok(ws_ptr) = ctx.fit_workspace(ws_bytes) {
+                ctx.note_arena_workspace_use(arena_id);
                 return Ok(ContextPassGuard(ContextPassKind::ParallelResident {
                     arena_id,
                     arena_epoch,
@@ -2887,6 +2888,7 @@ impl BlockStreamer {
             ctx.backend().kernel_workspace(wanted_tile)?;
         }
 
+        ctx.note_arena_workspace_use(arena_id);
         Ok(ContextPassGuard(ContextPassKind::SerializedPaged {
             _gpu_lock: gpu_lock,
             arena: Arc::clone(a_arc),

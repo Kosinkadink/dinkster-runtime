@@ -31,6 +31,7 @@ pub struct ExecutionContext {
     pinned_in: Option<PinnedHostBuffer>,
     pinned_out: Option<PinnedHostBuffer>,
     prewarmed_keys: Vec<u64>,
+    last_ws_arena_id: Option<usize>,
     uploaded_key: Option<(usize, u64)>,
     backend: Arc<CudaBackend>,
 }
@@ -54,6 +55,7 @@ impl ExecutionContext {
             pinned_in: None,
             pinned_out: None,
             prewarmed_keys: Vec::new(),
+            last_ws_arena_id: None,
             uploaded_key: None,
             backend: Arc::clone(backend),
         }
@@ -122,8 +124,20 @@ impl ExecutionContext {
         self.ws.leave_idle();
     }
 
+    /// Records which `WeightArena` is about to write scratch data into `self.ws`; when a
+    /// different model stage reuses `self.ws` without changing its base pointer, cached table
+    /// upload tags (`uploaded_key`, e.g. DiT RoPE tables) are invalidated automatically.
+    #[inline]
+    pub(crate) fn note_arena_workspace_use(&mut self, arena_id: usize) {
+        if self.last_ws_arena_id != Some(arena_id) {
+            self.last_ws_arena_id = Some(arena_id);
+            self.uploaded_key = None;
+        }
+    }
+
     /// Releases `self.ws` device pages immediately and clears captured graphs.
     pub fn release_workspace(&mut self) -> Result<usize> {
+        self.last_ws_arena_id = None;
         self.uploaded_key = None;
         self.graph_caches.clear();
         self.ws.release()
