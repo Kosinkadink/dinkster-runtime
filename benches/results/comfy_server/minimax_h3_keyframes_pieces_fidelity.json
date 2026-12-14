@@ -9,16 +9,16 @@
    "relative_rms_error": 0.057052964647755486
   },
   "video_vae": {
-   "cosine_similarity": 0.9991149295279942,
-   "relative_rms_error": 0.04206910947888118
+   "cosine_similarity": 0.9992378370512423,
+   "relative_rms_error": 0.039230340520704905
   },
   "audio_vae": {
    "cosine_similarity": 0.9999750640532706,
    "relative_rms_error": 0.007062234135248094
   },
   "video_vae_keyframes": {
-   "cosine_similarity": 0.9999778322622517,
-   "relative_rms_error": 0.006737453762676254
+   "cosine_similarity": 0.9999775069215693,
+   "relative_rms_error": 0.006752219419499868
   },
   "all_pieces": {
    "conditioning": {
@@ -26,16 +26,16 @@
     "relative_rms_error": 0.057052964647755486
    },
    "frames": {
-    "cosine_similarity": 0.9988804309949035,
-    "relative_rms_error": 0.0477380764531615
+    "cosine_similarity": 0.9985380632238957,
+    "relative_rms_error": 0.05460850702449079
    },
    "waveform": {
-    "cosine_similarity": 0.9314985650700207,
-    "relative_rms_error": 0.3681229679750797
+    "cosine_similarity": 0.927903709561887,
+    "relative_rms_error": 0.3743938486370158
    },
    "keyframe_latents": {
-    "cosine_similarity": 0.9999778322622517,
-    "relative_rms_error": 0.006737453762676254
+    "cosine_similarity": 0.9999775069215693,
+    "relative_rms_error": 0.006752219419499868
    }
   },
   "all_pieces_8gib_left": {
@@ -44,16 +44,16 @@
     "relative_rms_error": 0.057052964647755486
    },
    "frames": {
-    "cosine_similarity": 0.9988804309949035,
-    "relative_rms_error": 0.0477380764531615
+    "cosine_similarity": 0.9985380632238957,
+    "relative_rms_error": 0.05460850702449079
    },
    "waveform": {
-    "cosine_similarity": 0.9314985650700207,
-    "relative_rms_error": 0.3681229679750797
+    "cosine_similarity": 0.927903709561887,
+    "relative_rms_error": 0.3743938486370158
    },
    "keyframe_latents": {
-    "cosine_similarity": 0.9999778322622517,
-    "relative_rms_error": 0.006737453762676254
+    "cosine_similarity": 0.9999775069215693,
+    "relative_rms_error": 0.006752219419499868
    }
   },
   "all_pieces_3.1gib_left": {
@@ -62,16 +62,16 @@
     "relative_rms_error": 0.057052964647755486
    },
    "frames": {
-    "cosine_similarity": 0.9988804309949035,
-    "relative_rms_error": 0.0477380764531615
+    "cosine_similarity": 0.9985380632238957,
+    "relative_rms_error": 0.05460850702449079
    },
    "waveform": {
-    "cosine_similarity": 0.9314985650700207,
-    "relative_rms_error": 0.3681229679750797
+    "cosine_similarity": 0.927903709561887,
+    "relative_rms_error": 0.3743938486370158
    },
    "keyframe_latents": {
-    "cosine_similarity": 0.9999778322622517,
-    "relative_rms_error": 0.006737453762676254
+    "cosine_similarity": 0.9999775069215693,
+    "relative_rms_error": 0.006752219419499868
    }
   }
  },
@@ -90,33 +90,35 @@
    "refused": 0,
    "reclaimed_bytes": 0,
    "kernel_fallback_bytes": 0,
-   "free_bytes": 53995765760,
+   "free_bytes": 53993275392,
    "context_allocated_bytes": 41313894400,
    "comfy_non_runtime_loaded_models": [
     "MiniMaxH3VideoVAE",
     "MiniMaxH3AudioVAE"
    ],
+   "comfy_model_vbar_loaded_bytes": 5670699008,
    "comfy_aimdo_vram_bytes": 5739773824
   },
   "video_vae": {
    "weights_bytes": 24628953088,
    "weight_ring_bytes": 0,
-   "workspace_bytes": 6325010432,
+   "workspace_bytes": 6333399040,
    "library_bytes": 134217728,
    "exportable_bytes": 0,
    "unclassified_bytes": 0,
    "spare_bytes": 0,
-   "peak_bytes": 31088181248,
+   "peak_bytes": 31096569856,
    "driver_calls": 3282,
    "refused": 0,
    "reclaimed_bytes": 0,
    "kernel_fallback_bytes": 0,
-   "free_bytes": 53681192960,
-   "context_allocated_bytes": 31157387264,
+   "free_bytes": 53672411136,
+   "context_allocated_bytes": 31165775872,
    "comfy_non_runtime_loaded_models": [
     "MiniMaxH3AudioVAE",
     "MiniMaxH3TEModel_"
    ],
+   "comfy_model_vbar_loaded_bytes": 16139681792,
    "comfy_aimdo_vram_bytes": 16212790016
   },
   "audio_vae": {
@@ -132,66 +134,70 @@
    "refused": 0,
    "reclaimed_bytes": 0,
    "kernel_fallback_bytes": 0,
-   "free_bytes": 54264201216,
+   "free_bytes": 54261710848,
    "context_allocated_bytes": 25744637952,
    "comfy_non_runtime_loaded_models": [
     "MiniMaxH3VideoVAE",
     "MiniMaxH3TEModel_"
    ],
+   "comfy_model_vbar_loaded_bytes": 20937965568,
    "comfy_aimdo_vram_bytes": 21010769536
   },
   "all_pieces": {
    "weights_bytes": 40007368704,
    "weight_ring_bytes": 0,
-   "workspace_bytes": 7107248128,
+   "workspace_bytes": 7115636736,
    "library_bytes": 134217728,
    "exportable_bytes": 0,
    "unclassified_bytes": 0,
    "spare_bytes": 0,
-   "peak_bytes": 47248834560,
+   "peak_bytes": 47257223168,
    "driver_calls": 4848,
    "refused": 0,
    "reclaimed_bytes": 0,
    "kernel_fallback_bytes": 0,
-   "free_bytes": 53704261632,
-   "context_allocated_bytes": 47318040576,
+   "free_bytes": 53695479808,
+   "context_allocated_bytes": 47326429184,
    "comfy_non_runtime_loaded_models": [],
+   "comfy_model_vbar_loaded_bytes": 0,
    "comfy_aimdo_vram_bytes": 67278080
   },
   "all_pieces_8gib_left": {
    "weights_bytes": 4968153088,
    "weight_ring_bytes": 100663296,
-   "workspace_bytes": 2214592512,
+   "workspace_bytes": 2222981120,
    "library_bytes": 134217728,
    "exportable_bytes": 0,
    "unclassified_bytes": 0,
    "spare_bytes": 0,
    "peak_bytes": 7566524416,
-   "driver_calls": 67780,
+   "driver_calls": 66297,
    "refused": 0,
-   "reclaimed_bytes": 14839447552,
+   "reclaimed_bytes": 14805893120,
    "kernel_fallback_bytes": 0,
-   "free_bytes": 91291648,
-   "context_allocated_bytes": 7486832640,
+   "free_bytes": 82509824,
+   "context_allocated_bytes": 7495221248,
    "comfy_non_runtime_loaded_models": [],
+   "comfy_model_vbar_loaded_bytes": 0,
    "comfy_aimdo_vram_bytes": 67278080
   },
   "all_pieces_3.1gib_left": {
-   "weights_bytes": 1373634560,
-   "weight_ring_bytes": 201326592,
-   "workspace_bytes": 450887680,
+   "weights_bytes": 1306525696,
+   "weight_ring_bytes": 268435456,
+   "workspace_bytes": 459276288,
    "library_bytes": 134217728,
    "exportable_bytes": 0,
    "unclassified_bytes": 0,
    "spare_bytes": 0,
    "peak_bytes": 2332033024,
-   "driver_calls": 192890,
+   "driver_calls": 163075,
    "refused": 0,
-   "reclaimed_bytes": 9164554240,
+   "reclaimed_bytes": 9158262784,
    "kernel_fallback_bytes": 0,
-   "free_bytes": 89194496,
-   "context_allocated_bytes": 2229272576,
+   "free_bytes": 78315520,
+   "context_allocated_bytes": 2237661184,
    "comfy_non_runtime_loaded_models": [],
+   "comfy_model_vbar_loaded_bytes": 0,
    "comfy_aimdo_vram_bytes": 67278080
   }
  },
