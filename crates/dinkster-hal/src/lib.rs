@@ -56,7 +56,7 @@ pub mod traits;
 pub use traits::*;
 
 pub mod pool;
-pub use pool::{PhysicalVmmPool, PoolStats, PoolUse, POOL_PAGE_BYTES};
+pub use pool::{PhysicalVmmPool, PoolStats, PoolUse, StreamingPassGuard, POOL_PAGE_BYTES};
 use pool::PoolSpan;
 
 pub mod host_ram_pool;
@@ -491,6 +491,7 @@ pub type GpuContext = CudaBackend;
 
 pub struct CudaBackend {
     raw: NonNull<RawCudaCtx>,
+    ledger_key: usize,
     kind: BackendKind,
     hal: &'static HalDriverVtable,
     capturing_graph: AtomicBool,
@@ -694,6 +695,7 @@ impl CudaBackend {
         vtable::note_opened_backend_kind(kind);
         let be = Arc::new(Self {
             raw: unsafe { NonNull::new_unchecked(raw) },
+            ledger_key: raw as usize,
             kind,
             hal,
             capturing_graph: AtomicBool::new(false),
@@ -719,6 +721,59 @@ impl CudaBackend {
             HAS_INTEGRATED_GPU_ACTIVE.store(true, Ordering::Relaxed);
         }
         Ok(be)
+    }
+
+    #[inline]
+    pub(crate) fn ledger_key(&self) -> usize {
+        self.ledger_key
+    }
+
+    /// Creates an independent execution lane on the same GPU (`self.pool` and shared device
+    /// budget ledger, with its own `compute_stream`, `dma_stream`, `cublasLt` handle/workspace,
+    /// graph-capture state, and independent `cancel_tripped` flag).
+    pub fn create_lane(&self) -> Result<Arc<Self>> {
+        #[cfg(feature = "cuda")]
+        if self.kind == BackendKind::Cuda {
+            extern "C" {
+                fn dk_cuda_clone_lane(
+                    parent: *mut RawCudaCtx,
+                    out_ctx: *mut *mut RawCudaCtx,
+                ) -> i32;
+            }
+            let mut raw: *mut RawCudaCtx = std::ptr::null_mut();
+            let rc = unsafe { dk_cuda_clone_lane(self.raw.as_ptr(), &mut raw) };
+            if rc != 0 || raw.is_null() {
+                bail!(
+                    "dk_cuda_clone_lane failed with code {rc} on device {}",
+                    self.device_ordinal()
+                );
+            }
+            let be = Arc::new(Self {
+                raw: unsafe { NonNull::new_unchecked(raw) },
+                ledger_key: self.ledger_key,
+                kind: self.kind,
+                hal: self.hal,
+                capturing_graph: AtomicBool::new(false),
+                cancel_tripped: AtomicBool::new(false),
+                vmm_live: AtomicUsize::new(0),
+                vmm_high: AtomicUsize::new(0),
+                pool: Arc::clone(&self.pool),
+                library_workspace: Mutex::new(None),
+                kernel_workspace: Mutex::new(KernelWorkspace::default()),
+                row_tile_scratch: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let (ws_ptr, ws_bytes) = be.workspace_ptr_and_cap();
+            if ws_ptr.is_null() && ws_bytes > 0 {
+                let mut span = be.pool.alloc(&be, ws_bytes, PoolUse::Library)?;
+                if unsafe { (self.hal.set_lt_workspace)(raw, span.ptr) } == 0 {
+                    *be.library_workspace.lock().unwrap() = Some(span);
+                } else {
+                    be.pool.free(&be, &mut span);
+                }
+            }
+            return Ok(be);
+        }
+        Self::open_kind(self.kind, self.device_ordinal(), self.vram_budget_bytes())
     }
 
     #[inline]

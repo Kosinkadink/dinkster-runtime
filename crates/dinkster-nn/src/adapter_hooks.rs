@@ -967,6 +967,7 @@ impl AdapterHookRuntime {
     #[allow(clippy::too_many_arguments)]
     unsafe fn exec_compiled_site_bf16(
         &self,
+        backend: &CudaBackend,
         site: &CompiledBypassSite,
         x_bf16: *const c_void,
         y_bf16: *mut c_void,
@@ -989,9 +990,10 @@ impl AdapterHookRuntime {
         // One announcement covers the site's matrices for all the work queued below.
         crate::weights_in_use(
             base_u8.add(site.a_cat_off) as *const c_void,
-            self.backend.compute_stream(),
+            backend.compute_stream(),
         )?;
         self.exec_site_rows_bf16(
+            backend,
             site,
             base_u8,
             x_bf16,
@@ -1009,6 +1011,7 @@ impl AdapterHookRuntime {
     #[allow(clippy::too_many_arguments)]
     unsafe fn exec_site_rows_bf16(
         &self,
+        backend: &CudaBackend,
         site: &CompiledBypassSite,
         base_u8: *const u8,
         x_bf16: *const c_void,
@@ -1027,6 +1030,7 @@ impl AdapterHookRuntime {
             while row < s_tokens {
                 let rows = (s_tokens - row).min(HOOK_ROW_CHUNK);
                 self.exec_site_rows_bf16(
+                    backend,
                     site,
                     base_u8,
                     (x_bf16 as *const u8).add(row * in_row) as *const c_void,
@@ -1048,7 +1052,7 @@ impl AdapterHookRuntime {
         let b_ptr = base_u8.add(site.b_cat_off) as *const c_void;
         let ids_ptr = base_u8.add(site.adapter_ids_off) as *const i32;
 
-        self.backend.gemm_float_raw(
+        backend.gemm_float_raw(
             x_bf16,
             a_ptr,
             std::ptr::null(),
@@ -1073,10 +1077,10 @@ impl AdapterHookRuntime {
             site.rank_sum as i32,
             self.hooks.len() as i32,
             i32::from(mask_has_lane_dim),
-            self.backend.compute_stream(),
+            backend.compute_stream(),
         );
 
-        self.backend.gemm_float_raw(
+        backend.gemm_float_raw(
             mid_scratch_bf16,
             b_ptr,
             std::ptr::null(),
@@ -1112,6 +1116,7 @@ impl AdapterHookRuntime {
             return Ok(());
         };
         self.exec_compiled_site_bf16(
+            &self.backend,
             site,
             x_bf16,
             y_bf16,
@@ -1150,6 +1155,42 @@ impl AdapterHookRuntime {
             return Ok(crate::EpilogueMode::None);
         };
         self.exec_compiled_site_bf16(
+            &self.backend,
+            site,
+            x_bf16,
+            y_bf16,
+            mid_scratch_bf16,
+            b_lanes,
+            0,
+            s_tokens,
+            spatial_mask_f32,
+            mask_has_lane_dim,
+            false,
+        )?;
+        Ok(crate::EpilogueMode::AddBeforeRound)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn write_site_idx_bf16_on(
+        &self,
+        backend: &CudaBackend,
+        site_idx: usize,
+        x_bf16: *const c_void,
+        y_bf16: *mut c_void,
+        mid_scratch_bf16: *mut c_void,
+        b_lanes: usize,
+        s_tokens: usize,
+        spatial_mask_f32: *const f32,
+        mask_has_lane_dim: bool,
+    ) -> Result<crate::EpilogueMode> {
+        if b_lanes == 0 || s_tokens == 0 || !self.has_active_site_idx(site_idx) {
+            return Ok(crate::EpilogueMode::None);
+        }
+        let Some(Some(site)) = self.indexed_sites.get(site_idx) else {
+            return Ok(crate::EpilogueMode::None);
+        };
+        self.exec_compiled_site_bf16(
+            backend,
             site,
             x_bf16,
             y_bf16,
@@ -1213,6 +1254,7 @@ impl AdapterHookRuntime {
             return Ok(());
         };
         self.exec_compiled_site_bf16(
+            &self.backend,
             site,
             x_bf16,
             y_bf16,

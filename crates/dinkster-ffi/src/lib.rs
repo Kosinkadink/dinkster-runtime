@@ -4748,3 +4748,352 @@ pub unsafe extern "C" fn dk_host_ram_pool_stats(out_stats: *mut usize, len: usiz
     dst[10] = st.tier2_reload_events;
     0
 }
+
+// ============================================================================
+// Per-Workflow ExecutionContext C-ABI (Concurrent Multi-Workflow Execution)
+// ============================================================================
+
+pub struct DkExecutionContextHandle {
+    pub backend: Arc<CudaBackend>,
+    pub ctx: std::sync::Mutex<dinkster_nn::ExecutionContext>,
+}
+
+/// Creates a new independent `ExecutionContext` lane on the same GPU as `backend_h`, sharing its
+/// `PhysicalVmmPool` and unified device budget ledger while owning dedicated CUDA streams,
+/// `cublasLt` handle/workspace, `ManagedWorkspace`, `CudaGraph` cache, and cancellation flag.
+#[no_mangle]
+pub unsafe extern "C" fn dk_execution_context_create(
+    backend_h: *const DkBackendHandle,
+) -> *mut DkExecutionContextHandle {
+    let res = (|| -> Result<DkExecutionContextHandle> {
+        if backend_h.is_null() {
+            bail!("Null DkBackendHandle in dk_execution_context_create");
+        }
+        let ctx = dinkster_nn::ExecutionContext::new_lane(&(*backend_h).backend)?;
+        let backend = Arc::clone(ctx.backend());
+        Ok(DkExecutionContextHandle {
+            backend,
+            ctx: std::sync::Mutex::new(ctx),
+        })
+    })();
+    match res {
+        Ok(h) => Box::into_raw(Box::new(h)),
+        Err(e) => {
+            set_err(&e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_execution_context_destroy(h: *mut DkExecutionContextHandle) {
+    if !h.is_null() {
+        drop(Box::from_raw(h));
+    }
+}
+
+/// Lock-free per-workflow cancellation: trips cancellation on `h` only without blocking on `h.ctx`
+/// or disturbing sibling workflows sharing the same GPU and model weights.
+#[no_mangle]
+pub unsafe extern "C" fn dk_execution_context_cancel(h: *const DkExecutionContextHandle) {
+    if !h.is_null() {
+        (*h).backend.trip_cancel();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_execution_context_clear_cancel(h: *const DkExecutionContextHandle) {
+    if !h.is_null() {
+        (*h).backend.clear_cancel();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_qwen3vl_encoder_encode_with_ctx(
+    h: *const DkQwen3VlEncoderHandle,
+    ctx_h: *const DkExecutionContextHandle,
+    token_ids_ptr: *const i64,
+    modality_tags_ptr: *const i64,
+    seq_len: usize,
+    out_hidden_f32_ptr: *mut f32,
+    out_len: usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null()
+            || ctx_h.is_null()
+            || token_ids_ptr.is_null()
+            || modality_tags_ptr.is_null()
+            || out_hidden_f32_ptr.is_null()
+        {
+            bail!("Null pointer in dk_qwen3vl_encoder_encode_with_ctx");
+        }
+        let ids = std::slice::from_raw_parts(token_ids_ptr, seq_len);
+        let tags = std::slice::from_raw_parts(modality_tags_ptr, seq_len);
+        let mut ctx = (*ctx_h).ctx.lock().unwrap();
+        let enc = (*h).engine.encode_with_context(&mut ctx, ids, tags)?;
+        if enc.hidden_states.len() != out_len {
+            bail!(
+                "dk_qwen3vl_encoder_encode_with_ctx output len {} != expected {out_len}",
+                enc.hidden_states.len()
+            );
+        }
+        std::ptr::copy_nonoverlapping(enc.hidden_states.as_ptr(), out_hidden_f32_ptr, out_len);
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_h3_refine_text_with_ctx(
+    h: *const DkH3EngineHandle,
+    ctx_h: *const DkExecutionContextHandle,
+    qwen_f32_ptr: *const f32,
+    text_len: usize,
+    out_bf16_u8_ptr: *mut u8,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null() || ctx_h.is_null() || qwen_f32_ptr.is_null() || out_bf16_u8_ptr.is_null() {
+            bail!("Null pointer passed to dk_h3_refine_text_with_ctx");
+        }
+        let qwen = std::slice::from_raw_parts(qwen_f32_ptr, text_len * 5120);
+        let ctx = (*ctx_h).ctx.lock().unwrap();
+        let refined = (*h)
+            .engine
+            .refine_text_embeds_with_context(&ctx, qwen, text_len)?;
+        std::ptr::copy_nonoverlapping(refined.as_ptr(), out_bf16_u8_ptr, refined.len());
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn dk_h3_forward_velocity_with_ctx(
+    h: *const DkH3EngineHandle,
+    ctx_h: *const DkExecutionContextHandle,
+    refined_bf16_ptr: *const u8,
+    refined_bytes_len: usize,
+    token_tags_ptr: *const i64,
+    text_len: usize,
+    video_x_ptr: *const f32,
+    audio_carried_ptr: *const f32,
+    vid_t: usize,
+    orig_h: usize,
+    orig_w: usize,
+    aud_t: usize,
+    sigma: f32,
+    cond_json: *const c_char,
+    buf_ptrs: *const *const f32,
+    buf_lens: *const usize,
+    num_bufs: usize,
+    attn_json: *const c_char,
+    out_vel_v_ptr: *mut f32,
+    out_vel_a_ptr: *mut f32,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null()
+            || ctx_h.is_null()
+            || refined_bf16_ptr.is_null()
+            || token_tags_ptr.is_null()
+            || video_x_ptr.is_null()
+            || out_vel_v_ptr.is_null()
+        {
+            bail!("Null pointer passed to dk_h3_forward_velocity_with_ctx");
+        }
+        let refined = std::slice::from_raw_parts(refined_bf16_ptr, refined_bytes_len);
+        let tags = std::slice::from_raw_parts(token_tags_ptr, text_len);
+        let v_len = 24 * vid_t * orig_h * orig_w;
+        let a_len = 64 * aud_t;
+        let video_x = std::slice::from_raw_parts(video_x_ptr, v_len);
+        let audio_carried = if aud_t > 0 && !audio_carried_ptr.is_null() {
+            std::slice::from_raw_parts(audio_carried_ptr, a_len)
+        } else {
+            &[]
+        };
+
+        let cond = if cond_json.is_null() {
+            H3Conditioning::default()
+        } else {
+            let cs = cstr_to_str(cond_json)?;
+            if cs.is_empty() {
+                H3Conditioning::default()
+            } else {
+                let cm: FfiCondMeta = serde_json::from_str(cs).context("Invalid cond_json")?;
+                let mut keyframes = Vec::with_capacity(cm.keyframes.len());
+                for kd in cm.keyframes {
+                    keyframes.push(H3Keyframe {
+                        resolved_frame_index: kd.resolved_frame_index,
+                        video_latent: read_buf_opt(kd.video_buf, buf_ptrs, buf_lens, num_bufs)?,
+                        vt: kd.vt,
+                        lat_h: kd.lat_h,
+                        lat_w: kd.lat_w,
+                        audio_latent: read_buf_opt(kd.audio_buf, buf_ptrs, buf_lens, num_bufs)?,
+                        rt: kd.rt,
+                    });
+                }
+                let mut refs = Vec::with_capacity(cm.refs.len());
+                for rd in cm.refs {
+                    refs.push(H3RefBlock {
+                        kind: H3RefKind::from_name(&rd.kind)?,
+                        video_latent: read_buf_opt(rd.video_buf, buf_ptrs, buf_lens, num_bufs)?,
+                        latent_t: rd.latent_t,
+                        latent_h: rd.latent_h,
+                        latent_w: rd.latent_w,
+                        audio_latent: read_buf_opt(rd.audio_buf, buf_ptrs, buf_lens, num_bufs)?,
+                        ref_audio_t: rd.ref_audio_t,
+                        keep_token_indices: None,
+                        sparse_prune_ratio: None,
+                    });
+                }
+                H3Conditioning {
+                    keyframes,
+                    refs,
+                    visual_cond_noise_aug: cm.visual_cond_noise_aug,
+                    audio_cond_noise_aug: cm.audio_cond_noise_aug,
+                    seed: cm.seed,
+                    denoise_mask: read_buf_opt(cm.denoise_mask_buf, buf_ptrs, buf_lens, num_bufs)?,
+                    denoise_mask_h: cm.denoise_mask_h,
+                    denoise_mask_w: cm.denoise_mask_w,
+                    audio_denoise_mask: read_buf_opt(
+                        cm.audio_denoise_mask_buf,
+                        buf_ptrs,
+                        buf_lens,
+                        num_bufs,
+                    )?,
+                    spatial_tile_view: None,
+                }
+            }
+        };
+
+        let attn_cfg = if attn_json.is_null() {
+            AttentionConfig::default()
+        } else {
+            let js = cstr_to_str(attn_json)?;
+            if js.is_empty() {
+                AttentionConfig::default()
+            } else {
+                serde_json::from_str::<FfiAttnMeta>(js)?.to_config()?
+            }
+        };
+
+        let mut ctx = (*ctx_h).ctx.lock().unwrap();
+        let (vel_v, vel_a) = (*h).engine.forward_raw_velocity_with_context(
+            &mut ctx,
+            refined,
+            tags,
+            video_x,
+            audio_carried,
+            vid_t,
+            orig_h,
+            orig_w,
+            aud_t,
+            sigma,
+            &cond,
+            &attn_cfg,
+        )?;
+        std::ptr::copy_nonoverlapping(vel_v.as_ptr(), out_vel_v_ptr, vel_v.len());
+        if aud_t > 0 && !out_vel_a_ptr.is_null() {
+            std::ptr::copy_nonoverlapping(vel_a.as_ptr(), out_vel_a_ptr, vel_a.len());
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_audio_vae_decode_f32_with_ctx(
+    h: *const DkMiniMaxAudioVaeHandle,
+    ctx_h: *const DkExecutionContextHandle,
+    latent_f32_ptr: *const f32,
+    latent_len: usize,
+    t_aud: usize,
+    out_waveform_f32_ptr: *mut f32,
+    out_len: usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null()
+            || ctx_h.is_null()
+            || latent_f32_ptr.is_null()
+            || out_waveform_f32_ptr.is_null()
+        {
+            bail!("Null pointer in dk_minimax_audio_vae_decode_f32_with_ctx");
+        }
+        if latent_len != 32 * 2 * t_aud {
+            bail!(
+                "dk_minimax_audio_vae_decode_f32_with_ctx latent len {latent_len} != 64 * {t_aud}"
+            );
+        }
+        let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
+        let mut ctx = (*ctx_h).ctx.lock().unwrap();
+        let dec = (*h).decoder.decode_with_context(&mut ctx, latent, t_aud)?;
+        if dec.waveform.len() != out_len {
+            bail!(
+                "dk_minimax_audio_vae_decode_f32_with_ctx output len {} != expected {out_len}",
+                dec.waveform.len()
+            );
+        }
+        std::ptr::copy_nonoverlapping(dec.waveform.as_ptr(), out_waveform_f32_ptr, out_len);
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32_with_ctx(
+    h: *const DkMiniMaxVideoVaeHandle,
+    ctx_h: *const DkExecutionContextHandle,
+    latent_f32_ptr: *const f32,
+    latent_len: usize,
+    t_lat: usize,
+    h_lat: usize,
+    w_lat: usize,
+    out_frames_f32_ptr: *mut f32,
+    out_len: usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        if h.is_null()
+            || ctx_h.is_null()
+            || latent_f32_ptr.is_null()
+            || out_frames_f32_ptr.is_null()
+        {
+            bail!("Null pointer in dk_minimax_video_vae_decode_f32_with_ctx");
+        }
+        let latent = std::slice::from_raw_parts(latent_f32_ptr, latent_len);
+        let out_slice = std::slice::from_raw_parts_mut(out_frames_f32_ptr, out_len);
+        let mut ctx = (*ctx_h).ctx.lock().unwrap();
+        (*h).decoder
+            .decode_into_with_context(&mut ctx, latent, t_lat, h_lat, w_lat, out_slice)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            set_err(&e);
+            -1
+        }
+    }
+}

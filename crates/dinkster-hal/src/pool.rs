@@ -124,6 +124,8 @@ pub struct PhysicalVmmPool {
     refused: AtomicU64,
     reclaimed: AtomicU64,
     active_turn: std::sync::atomic::AtomicUsize,
+    active_streaming_passes: std::sync::atomic::AtomicUsize,
+    streaming_pass_mu: Mutex<()>,
     holders: Mutex<Vec<Holder>>,
     host_reclaimer: Mutex<Option<HostReclaimer>>,
 }
@@ -140,7 +142,7 @@ pub fn set_kernel_fallback_probe(probe: fn() -> u64) {
 
 #[inline]
 fn ctx_key(be: &CudaBackend) -> usize {
-    be.raw.as_ptr() as usize
+    be.ledger_key()
 }
 
 impl PhysicalVmmPool {
@@ -164,6 +166,8 @@ impl PhysicalVmmPool {
             refused: AtomicU64::new(0),
             reclaimed: AtomicU64::new(0),
             active_turn: std::sync::atomic::AtomicUsize::new(0),
+            active_streaming_passes: std::sync::atomic::AtomicUsize::new(0),
+            streaming_pass_mu: Mutex::new(()),
             holders: Mutex::new(Vec::new()),
             host_reclaimer: Mutex::new(None),
         });
@@ -279,6 +283,24 @@ impl PhysicalVmmPool {
     /// this device, returning `true` when the active stage changed since the last pass.
     pub fn claim_stage_turn(&self, arena_key: usize) -> bool {
         self.active_turn.swap(arena_key, Ordering::AcqRel) != arena_key
+    }
+
+    /// Number of threads currently running or waiting to run a serialized streaming/tight-VRAM
+    /// pass on this GPU. Zero when all active workflows are resident.
+    #[inline]
+    pub fn active_streaming_passes(&self) -> usize {
+        self.active_streaming_passes.load(Ordering::Acquire)
+    }
+
+    /// Serializes streaming or tight-VRAM passes across concurrent `ExecutionContext` lanes on
+    /// this GPU so workflows interleave step-by-step without ring races or pool refusals.
+    pub fn lock_streaming_pass(&self) -> StreamingPassGuard<'_> {
+        self.active_streaming_passes.fetch_add(1, Ordering::AcqRel);
+        let guard = self.streaming_pass_mu.lock().unwrap();
+        StreamingPassGuard {
+            pool: self,
+            _guard: guard,
+        }
     }
 
     /// Device bytes held right now by idle workspaces or other idle, unleased weight arenas
@@ -529,11 +551,15 @@ impl PhysicalVmmPool {
             self.release_spares(be);
         }
     }
-    /// Returns every spare handle `be` created to the driver.
+    /// Returns every spare handle `be`'s ledger created to the driver when no request is active
+    /// on another lane sharing that ledger.
     pub(crate) fn release_spares(&self, be: &CudaBackend) {
         let ctx = ctx_key(be);
         let spares: Vec<Spare> = {
             let mut st = self.state.lock().unwrap();
+            if st.request_depth.iter().any(|e| e.0 == ctx && e.1 > 0) {
+                return;
+            }
             if st.wanted.is_some_and(|(c, _)| c == ctx) {
                 st.wanted = None;
             }
@@ -882,6 +908,19 @@ enum SpanBacking {
     Paged(Vec<u64>),
 }
 
+pub struct StreamingPassGuard<'a> {
+    pool: &'a PhysicalVmmPool,
+    _guard: std::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for StreamingPassGuard<'_> {
+    fn drop(&mut self) {
+        self.pool
+            .active_streaming_passes
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Device memory at one address, taken from a pool with `PhysicalVmmPool::alloc` and given
 /// back with `PhysicalVmmPool::free`.
 pub(crate) struct PoolSpan {
@@ -989,6 +1028,42 @@ mod tests {
         drop(wb);
         assert_eq!(pool.stats().held_bytes(), held);
         assert_eq!((a.allocated_vram_bytes(), b.allocated_vram_bytes()), (a0, b0));
+    }
+
+    /// Cloned execution lanes share one device budget ledger and pool without duplicating
+    /// context overhead, while owning distinct CUDA streams and independent cancellation flags.
+    #[test]
+    fn create_lane_shares_pool_and_device_budget_ledger() {
+        let _device = crate::device_test_guard();
+        let Some(base) = cuda_backend(1 << 30) else {
+            return;
+        };
+        let before = base.allocated_vram_bytes();
+        let lane_a = base.create_lane().unwrap();
+        let lane_b = base.create_lane().unwrap();
+        assert!(Arc::ptr_eq(base.pool(), lane_a.pool()));
+        assert!(Arc::ptr_eq(base.pool(), lane_b.pool()));
+        assert_ne!(lane_a.compute_stream(), lane_b.compute_stream());
+        assert_ne!(lane_a.dma_stream(), lane_b.dma_stream());
+        // Only the two lanes' 64 MiB cuBLASLt library workspaces should be added, not 2x ~544 MiB context overhead.
+        let added = base.allocated_vram_bytes() - before;
+        assert!(
+            added <= (160 << 20),
+            "create_lane added {added} bytes (> 160 MiB), expected only library workspaces"
+        );
+        assert_eq!(base.allocated_vram_bytes(), lane_a.allocated_vram_bytes());
+        assert_eq!(base.allocated_vram_bytes(), lane_b.allocated_vram_bytes());
+
+        lane_a.trip_cancel();
+        assert!(lane_a.check_cancelled().is_err());
+        assert!(lane_b.check_cancelled().is_ok());
+        assert!(base.check_cancelled().is_ok());
+        lane_a.clear_cancel();
+        assert!(lane_a.check_cancelled().is_ok());
+
+        drop(lane_a);
+        drop(lane_b);
+        assert_eq!(base.allocated_vram_bytes(), before);
     }
 
     /// A workspace that does not fit beside the weights on the device is granted out of

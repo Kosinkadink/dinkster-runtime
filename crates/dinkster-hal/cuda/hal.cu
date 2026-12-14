@@ -15,6 +15,7 @@
 #include <unistd.h>
 #endif
 #include <atomic>
+#include <memory>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -665,12 +666,20 @@ static const LtApi& get_lt_api() {
 
 } // namespace
 
+struct DkDeviceLedger {
+    std::mutex mu;
+    size_t budget_bytes = 0;
+    size_t context_overhead_bytes = 0;
+    size_t allocated_bytes = 0;
+    size_t peak_allocated_bytes = 0;
+    std::vector<CUdevice> peer_devs;
+};
+
 struct DkCudaContext {
     int device_ordinal;
     int sm_arch;
     CUdevice cu_dev;
     CUcontext cu_ctx;
-    std::vector<CUdevice> peer_devs;
     cudaStream_t compute_stream;
     cudaStream_t dma_stream;
     cublasLtHandle_t lt_handle;
@@ -685,10 +694,7 @@ struct DkCudaContext {
 
     size_t vmm_granularity;
 
-    size_t budget_bytes;
-    size_t context_overhead_bytes;
-    size_t allocated_bytes;
-    size_t peak_allocated_bytes;
+    std::shared_ptr<DkDeviceLedger> ledger;
 
     void* nvml_lib;
     void* nvml_dev;
@@ -710,7 +716,7 @@ struct DkCudaContext {
     cudaEvent_t stage_ring_ev[2];
     size_t stage_ring_chunk_bytes;
 
-    std::mutex mu;
+    std::mutex plans_mu;
     std::unordered_map<PlanKey, CachedGemmPlan, PlanKeyHash> plans;
 };
 
@@ -733,6 +739,7 @@ int dk_vmm_range_free(DkCudaContext* ctx, void* ptr, size_t bytes);
 int dk_vmm_page_map(DkCudaContext* ctx, void* ptr, size_t bytes, uint64_t* inout_handle);
 int dk_vmm_page_unmap(DkCudaContext* ctx, void* ptr, size_t bytes, uint64_t handle, int release);
 size_t dk_cuda_allocated_bytes(DkCudaContext* ctx);
+size_t dk_cuda_budget_bytes(DkCudaContext* ctx);
 int dk_memcpy_h2d_async(void* dst, const void* src, size_t bytes, void* stream);
 int dk_memcpy_d2h_async(void* dst, const void* src, size_t bytes, void* stream);
 
@@ -949,12 +956,13 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
     // Reserve extra cushion for CUDA driver page-tables/module lazy loading under tight VRAM budgets
     // so external NVML delta never creeps above `budget_bytes`.
     size_t driver_cushion = (budget_bytes <= (24ULL << 30)) ? (224ULL << 20) : (64ULL << 20);
-    ctx->context_overhead_bytes = measured_ctx + driver_cushion;
-    ctx->budget_bytes = budget_bytes;
-    ctx->allocated_bytes = ctx->context_overhead_bytes;
-    ctx->peak_allocated_bytes = ctx->allocated_bytes;
+    ctx->ledger = std::make_shared<DkDeviceLedger>();
+    ctx->ledger->context_overhead_bytes = measured_ctx + driver_cushion;
+    ctx->ledger->budget_bytes = budget_bytes;
+    ctx->ledger->allocated_bytes = ctx->ledger->context_overhead_bytes;
+    ctx->ledger->peak_allocated_bytes = ctx->ledger->allocated_bytes;
 
-    if (ctx->allocated_bytes > ctx->budget_bytes) {
+    if (ctx->ledger->allocated_bytes > ctx->ledger->budget_bytes) {
         delete ctx;
         return -10;
     }
@@ -962,6 +970,72 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
     // The cuBLASLt workspace of `lt_workspace_bytes` is allocated by the caller from the
     // device's memory pool and handed over with `dk_cuda_set_lt_workspace`.
 
+    *out_ctx = ctx;
+    return 0;
+}
+
+int dk_cuda_clone_lane(DkCudaContext* parent, DkCudaContext** out_ctx) {
+    if (!parent || !out_ctx) return -1;
+    bind_ctx(parent);
+    CUcontext cu_ctx = nullptr;
+    if (cuDevicePrimaryCtxRetain(&cu_ctx, parent->cu_dev) != CUDA_SUCCESS || !cu_ctx) return -5;
+    cuCtxSetCurrent(cu_ctx);
+    g_tls_bound_ctx = cu_ctx;
+
+    auto* ctx = new DkCudaContext();
+    ctx->device_ordinal = parent->device_ordinal;
+    ctx->sm_arch = parent->sm_arch;
+    ctx->cu_dev = parent->cu_dev;
+    ctx->cu_ctx = cu_ctx;
+    ctx->compute_stream = nullptr;
+    ctx->dma_stream = nullptr;
+    ctx->lt_handle = nullptr;
+    ctx->lt_workspace = nullptr;
+    ctx->lt_workspace_bytes = parent->lt_workspace_bytes;
+    ctx->lt_workspace_mapped = 0;
+    ctx->lt_workspace_handle = 0;
+    ctx->tune_start = nullptr;
+    ctx->tune_stop = nullptr;
+    ctx->autotune_enabled = false;
+    ctx->vmm_granularity = parent->vmm_granularity;
+    ctx->ledger = parent->ledger;
+    ctx->nvml_lib = nullptr;
+    ctx->nvml_dev = parent->nvml_dev;
+    ctx->nvml_get_mem = parent->nvml_get_mem;
+    ctx->nvml_baseline_used = parent->nvml_baseline_used;
+    ctx->wddm_mode = parent->wddm_mode;
+    ctx->wddm_adapter = (parent->is_tcc == 0)
+        ? open_wddm_adapter_for_cuda_dev(parent->cu_dev, &ctx->wddm_mode)
+        : 0;
+    ctx->nonlocal_baseline_bytes = parent->nonlocal_baseline_bytes;
+    ctx->wddm_headroom_bytes = parent->wddm_headroom_bytes;
+    ctx->is_integrated = parent->is_integrated;
+    ctx->is_tcc = parent->is_tcc;
+    ctx->vmm_supported = parent->vmm_supported;
+    ctx->stage_ring_buf[0] = nullptr;
+    ctx->stage_ring_buf[1] = nullptr;
+    ctx->stage_ring_ev[0] = nullptr;
+    ctx->stage_ring_ev[1] = nullptr;
+    ctx->stage_ring_chunk_bytes = parent->stage_ring_chunk_bytes;
+
+    if (cudaStreamCreateWithFlags(&ctx->compute_stream, cudaStreamNonBlocking) != cudaSuccess) {
+        cuDevicePrimaryCtxRelease(ctx->cu_dev);
+        delete ctx;
+        return -6;
+    }
+    if (cudaStreamCreateWithFlags(&ctx->dma_stream, cudaStreamNonBlocking) != cudaSuccess) {
+        cudaStreamDestroy(ctx->compute_stream);
+        cuDevicePrimaryCtxRelease(ctx->cu_dev);
+        delete ctx;
+        return -7;
+    }
+    if (!get_lt_api().create || get_lt_api().create(&ctx->lt_handle) != CUBLAS_STATUS_SUCCESS) {
+        cudaStreamDestroy(ctx->dma_stream);
+        cudaStreamDestroy(ctx->compute_stream);
+        cuDevicePrimaryCtxRelease(ctx->cu_dev);
+        delete ctx;
+        return -8;
+    }
     *out_ctx = ctx;
     return 0;
 }
@@ -1015,9 +1089,9 @@ void dk_cuda_destroy(DkCudaContext* ctx) {
 }
 
 size_t dk_cuda_nvml_delta_bytes(DkCudaContext* ctx) {
-    if (!ctx || !ctx->nvml_dev || !ctx->nvml_get_mem) return ctx ? ctx->allocated_bytes : 0;
+    if (!ctx || !ctx->nvml_dev || !ctx->nvml_get_mem) return ctx ? dk_cuda_allocated_bytes(ctx) : 0;
     NvmlMemInfo info{};
-    if (ctx->nvml_get_mem(ctx->nvml_dev, &info) != 0) return ctx->allocated_bytes;
+    if (ctx->nvml_get_mem(ctx->nvml_dev, &info) != 0) return dk_cuda_allocated_bytes(ctx);
     return (info.used > ctx->nvml_baseline_used) ? (size_t)(info.used - ctx->nvml_baseline_used) : 0;
 }
 
@@ -1077,7 +1151,7 @@ size_t dk_cuda_free_hw_bytes(DkCudaContext* ctx) {
         size_t ram_avail = query_integrated_ram_safe_avail_bytes();
         if (ram_avail < best_avail) best_avail = ram_avail;
     }
-    return (best_avail == SIZE_MAX) ? ctx->budget_bytes : best_avail;
+    return (best_avail == SIZE_MAX) ? dk_cuda_budget_bytes(ctx) : best_avail;
 }
 
 void dk_cuda_wddm_pressure(
@@ -1110,7 +1184,7 @@ void dk_cuda_wddm_pressure(
         if (out_nonlocal_usage) *out_nonlocal_usage = 0;
         return;
     }
-    if (out_local_budget) *out_local_budget = ctx->budget_bytes;
+    if (out_local_budget) *out_local_budget = dk_cuda_budget_bytes(ctx);
     if (out_local_usage) *out_local_usage = dk_cuda_nvml_delta_bytes(ctx);
     if (out_nonlocal_usage) *out_nonlocal_usage = 0;
 }
@@ -1186,22 +1260,23 @@ void dk_cuda_set_budget_bytes(DkCudaContext* ctx, size_t new_budget_bytes) {
             }
         }
     }
-    std::lock_guard<std::mutex> lk(ctx->mu);
-    ctx->budget_bytes = new_budget_bytes;
+    std::lock_guard<std::mutex> lk(ctx->ledger->mu);
+    ctx->ledger->budget_bytes = new_budget_bytes;
 }
 
 size_t dk_cuda_allocated_bytes(DkCudaContext* ctx) {
-    std::lock_guard<std::mutex> lk(ctx->mu);
-    return ctx->allocated_bytes;
+    std::lock_guard<std::mutex> lk(ctx->ledger->mu);
+    return ctx->ledger->allocated_bytes;
 }
 
 size_t dk_cuda_peak_bytes(DkCudaContext* ctx) {
-    std::lock_guard<std::mutex> lk(ctx->mu);
-    return ctx->peak_allocated_bytes;
+    std::lock_guard<std::mutex> lk(ctx->ledger->mu);
+    return ctx->ledger->peak_allocated_bytes;
 }
 
 size_t dk_cuda_budget_bytes(DkCudaContext* ctx) {
-    return ctx->budget_bytes;
+    std::lock_guard<std::mutex> lk(ctx->ledger->mu);
+    return ctx->ledger->budget_bytes;
 }
 
 size_t dk_cuda_vmm_granularity(DkCudaContext* ctx) {
@@ -1209,8 +1284,8 @@ size_t dk_cuda_vmm_granularity(DkCudaContext* ctx) {
 }
 
 void dk_cuda_reset_peak(DkCudaContext* ctx) {
-    std::lock_guard<std::mutex> lk(ctx->mu);
-    ctx->peak_allocated_bytes = ctx->allocated_bytes;
+    std::lock_guard<std::mutex> lk(ctx->ledger->mu);
+    ctx->ledger->peak_allocated_bytes = ctx->ledger->allocated_bytes;
 }
 
 void* dk_cuda_compute_stream(DkCudaContext* ctx) { return reinterpret_cast<void*>(ctx->compute_stream); }
@@ -1286,13 +1361,13 @@ static int vmm_admit(
     }
 
     {
-        std::lock_guard<std::mutex> lk(ctx->mu);
-        if (ctx->allocated_bytes + aligned > ctx->budget_bytes) {
+        std::lock_guard<std::mutex> lk(ctx->ledger->mu);
+        if (ctx->ledger->allocated_bytes + aligned > ctx->ledger->budget_bytes) {
             return -100; // Hard VRAM budget exceeded!
         }
-        ctx->allocated_bytes += aligned;
-        if (ctx->allocated_bytes > ctx->peak_allocated_bytes) {
-            ctx->peak_allocated_bytes = ctx->allocated_bytes;
+        ctx->ledger->allocated_bytes += aligned;
+        if (ctx->ledger->allocated_bytes > ctx->ledger->peak_allocated_bytes) {
+            ctx->ledger->peak_allocated_bytes = ctx->ledger->allocated_bytes;
         }
     }
     *out_pre_nonlocal = pre_nonlocal;
@@ -1304,14 +1379,14 @@ static int vmm_admit(
 static bool vmm_set_access(DkCudaContext* ctx, CUdeviceptr dptr, size_t aligned) {
     std::vector<CUmemAccessDesc> access_list;
     {
-        std::lock_guard<std::mutex> lk(ctx->mu);
-        access_list.reserve(1 + ctx->peer_devs.size());
+        std::lock_guard<std::mutex> lk(ctx->ledger->mu);
+        access_list.reserve(1 + ctx->ledger->peer_devs.size());
         CUmemAccessDesc self_acc{};
         self_acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         self_acc.location.id = (int)ctx->cu_dev;
         self_acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
         access_list.push_back(self_acc);
-        for (CUdevice pdev : ctx->peer_devs) {
+        for (CUdevice pdev : ctx->ledger->peer_devs) {
             CUmemAccessDesc p_acc{};
             p_acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
             p_acc.location.id = (int)pdev;
@@ -1343,8 +1418,9 @@ static bool vmm_spilled(DkCudaContext* ctx, size_t pre_nonlocal, size_t pre_pinn
 }
 
 static void vmm_unadmit(DkCudaContext* ctx, size_t aligned) {
-    std::lock_guard<std::mutex> lk(ctx->mu);
-    ctx->allocated_bytes = ctx->allocated_bytes >= aligned ? ctx->allocated_bytes - aligned : 0;
+    std::lock_guard<std::mutex> lk(ctx->ledger->mu);
+    ctx->ledger->allocated_bytes =
+        ctx->ledger->allocated_bytes >= aligned ? ctx->ledger->allocated_bytes - aligned : 0;
 }
 
 int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* out_mapped, uint64_t* out_handle) {
@@ -1360,8 +1436,7 @@ int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* o
 
     CUdeviceptr dptr = 0;
     if (cuMemAddressReserve(&dptr, aligned, gran, 0, 0) != CUDA_SUCCESS) {
-        std::lock_guard<std::mutex> lk(ctx->mu);
-        ctx->allocated_bytes -= aligned;
+        vmm_unadmit(ctx, aligned);
         return -101;
     }
 
@@ -1373,16 +1448,14 @@ int dk_vmm_alloc(DkCudaContext* ctx, size_t req_bytes, void** out_ptr, size_t* o
     CUmemGenericAllocationHandle handle = 0;
     if (cuMemCreate(&handle, aligned, &prop, 0) != CUDA_SUCCESS) {
         cuMemAddressFree(dptr, aligned);
-        std::lock_guard<std::mutex> lk(ctx->mu);
-        ctx->allocated_bytes -= aligned;
+        vmm_unadmit(ctx, aligned);
         return -102;
     }
 
     if (cuMemMap(dptr, aligned, 0, handle, 0) != CUDA_SUCCESS) {
         cuMemRelease(handle);
         cuMemAddressFree(dptr, aligned);
-        std::lock_guard<std::mutex> lk(ctx->mu);
-        ctx->allocated_bytes -= aligned;
+        vmm_unadmit(ctx, aligned);
         return -103;
     }
 
@@ -1416,10 +1489,7 @@ int dk_vmm_free(DkCudaContext* ctx, void* ptr, size_t mapped_bytes, uint64_t han
     cuMemRelease((CUmemGenericAllocationHandle)handle);
     cuMemAddressFree(dptr, mapped_bytes);
 
-    std::lock_guard<std::mutex> lk(ctx->mu);
-    if (ctx->allocated_bytes >= mapped_bytes) {
-        ctx->allocated_bytes -= mapped_bytes;
-    }
+    vmm_unadmit(ctx, mapped_bytes);
     return 0;
 }
 
@@ -1530,8 +1600,8 @@ int dk_cuda_enable_p2p_clique(DkCudaContext** ctxs, int num_ctxs, int* out_all_p
                 all_ok = false;
             }
         }
-        std::lock_guard<std::mutex> lk(ctxs[i]->mu);
-        ctxs[i]->peer_devs = peers;
+        std::lock_guard<std::mutex> lk(ctxs[i]->ledger->mu);
+        ctxs[i]->ledger->peer_devs = peers;
     }
     if (out_all_p2p) *out_all_p2p = all_ok ? 1 : 0;
     return 0;
@@ -1542,15 +1612,15 @@ int dk_vmm_grant_peers(DkCudaContext* ctx, void* ptr, size_t mapped_bytes) {
     bind_ctx(ctx);
     std::vector<CUmemAccessDesc> access_list;
     {
-        std::lock_guard<std::mutex> lk(ctx->mu);
-        if (ctx->peer_devs.empty()) return 0;
-        access_list.reserve(1 + ctx->peer_devs.size());
+        std::lock_guard<std::mutex> lk(ctx->ledger->mu);
+        if (ctx->ledger->peer_devs.empty()) return 0;
+        access_list.reserve(1 + ctx->ledger->peer_devs.size());
         CUmemAccessDesc self_acc{};
         self_acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         self_acc.location.id = (int)ctx->cu_dev;
         self_acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
         access_list.push_back(self_acc);
-        for (CUdevice pdev : ctx->peer_devs) {
+        for (CUdevice pdev : ctx->ledger->peer_devs) {
             CUmemAccessDesc p_acc{};
             p_acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
             p_acc.location.id = (int)pdev;
@@ -1620,28 +1690,26 @@ int dk_ipc_alloc_exportable(
     bind_ctx(ctx);
     size_t aligned = ((req_bytes > 0 ? req_bytes : 256) + 4095) & ~size_t(4095);
     {
-        std::lock_guard<std::mutex> lk(ctx->mu);
-        if (ctx->allocated_bytes + aligned > ctx->budget_bytes) {
+        std::lock_guard<std::mutex> lk(ctx->ledger->mu);
+        if (ctx->ledger->allocated_bytes + aligned > ctx->ledger->budget_bytes) {
             return -100;
         }
-        ctx->allocated_bytes += aligned;
-        if (ctx->allocated_bytes > ctx->peak_allocated_bytes) {
-            ctx->peak_allocated_bytes = ctx->allocated_bytes;
+        ctx->ledger->allocated_bytes += aligned;
+        if (ctx->ledger->allocated_bytes > ctx->ledger->peak_allocated_bytes) {
+            ctx->ledger->peak_allocated_bytes = ctx->ledger->allocated_bytes;
         }
     }
     void* dptr = nullptr;
     if (cudaMalloc(&dptr, aligned) != cudaSuccess || !dptr) {
         (void)cudaGetLastError();
-        std::lock_guard<std::mutex> lk(ctx->mu);
-        ctx->allocated_bytes -= aligned;
+        vmm_unadmit(ctx, aligned);
         return -101;
     }
     cudaIpcMemHandle_t h{};
     if (cudaIpcGetMemHandle(&h, dptr) != cudaSuccess) {
         (void)cudaGetLastError();
         cudaFree(dptr);
-        std::lock_guard<std::mutex> lk(ctx->mu);
-        ctx->allocated_bytes -= aligned;
+        vmm_unadmit(ctx, aligned);
         return -102;
     }
     memcpy(out_handle_64, &h, 64);
@@ -1654,10 +1722,7 @@ int dk_ipc_free_exportable(DkCudaContext* ctx, void* ptr, size_t aligned_bytes) 
     if (!ctx || !ptr || aligned_bytes == 0) return 0;
     bind_ctx(ctx);
     cudaFree(ptr);
-    std::lock_guard<std::mutex> lk(ctx->mu);
-    if (ctx->allocated_bytes >= aligned_bytes) {
-        ctx->allocated_bytes -= aligned_bytes;
-    }
+    vmm_unadmit(ctx, aligned_bytes);
     return 0;
 }
 
@@ -1989,7 +2054,7 @@ static CachedGemmPlan* get_or_create_plan(
 ) {
     PlanKey key{M, N, K, dtype_code, has_bias};
     bind_ctx(ctx);
-    std::lock_guard<std::mutex> lk(ctx->mu);
+    std::lock_guard<std::mutex> lk(ctx->plans_mu);
     auto it = ctx->plans.find(key);
     if (it != ctx->plans.end()) {
         return it->second.valid ? &it->second : nullptr;

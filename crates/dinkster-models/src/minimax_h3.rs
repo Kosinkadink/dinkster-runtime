@@ -36,7 +36,8 @@ use dinkster_nn::{
         Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, JointWindow,
         SequentialWarmupConfig, WindowPlanLayer,
     },
-    BlobBuilder, BlobSink, BlockStreamer, GpuLoraMerger, LinearScratch, LinearSpec, ResidentPtrs,
+    BlobBuilder, BlobSink, BlockStreamer, ExecutionContext, GpuLoraMerger, LinearScratch,
+    LinearSpec, ResidentPtrs,
 };
 use dinkster_safetensors::{LoraArchive, SafetensorsFile};
 use dinkster_samplers::{
@@ -48,7 +49,7 @@ use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const HIDDEN_SIZE: usize = 5376;
@@ -1598,7 +1599,7 @@ enum AdalnBackend {
     /// Unpruned 32 GB checkpoints (`adaln_proj` is 13 GB): streams & hoists `t_vals` on demand, caching by `t_bits`.
     Unpruned {
         ckpt_path: PathBuf,
-        cache: BTreeMap<u32, (Vec<f32>, Vec<f32>)>, // t_val.to_bits() -> (50 * 18 * 5376, 2 * 5376)
+        cache: Mutex<BTreeMap<u32, (Vec<f32>, Vec<f32>)>>, // t_val.to_bits() -> (50 * 18 * 5376, 2 * 5376)
     },
 }
 
@@ -1629,22 +1630,25 @@ impl AdalnBackend {
         } else {
             Ok(Self::Unpruned {
                 ckpt_path: st.path().to_path_buf(),
-                cache: BTreeMap::new(),
+                cache: Mutex::new(BTreeMap::new()),
             })
         }
     }
 
     /// Pre-hoists all `t_vals` in one batched pass (crucial for unpruned 32 GB checkpoints so the 13 GB
     /// `adaln_proj` matrices stream ONCE before `BlockStreamer` allocates resident VRAM).
-    fn prehoist(&mut self, backend: &Arc<CudaBackend>, t_vals: &[f32]) -> Result<()> {
+    fn prehoist(&self, backend: &Arc<CudaBackend>, t_vals: &[f32]) -> Result<()> {
         let Self::Unpruned { ckpt_path, cache } = self else {
             return Ok(());
         };
-        let mut missing: Vec<f32> = t_vals
-            .iter()
-            .copied()
-            .filter(|&t| adaln_cached_key(cache, t).is_none())
-            .collect();
+        let mut missing: Vec<f32> = {
+            let guard = cache.lock().unwrap();
+            t_vals
+                .iter()
+                .copied()
+                .filter(|&t| adaln_cached_key(&guard, t).is_none())
+                .collect()
+        };
         missing.sort_by(|a, b| adaln_t_key(*a).cmp(&adaln_t_key(*b)));
         missing.dedup_by(|a, b| adaln_t_key(*a) == adaln_t_key(*b));
         if missing.is_empty() {
@@ -1784,12 +1788,15 @@ impl AdalnBackend {
         drop(weights);
         drop(ws);
 
-        for (r, &tv) in missing.iter().enumerate() {
-            let fvec = fraw[r * fout_dim..(r + 1) * fout_dim].to_vec();
-            cache.insert(
-                adaln_t_key(tv),
-                (std::mem::take(&mut per_row_blocks[r]), fvec),
-            );
+        {
+            let mut guard = cache.lock().unwrap();
+            for (r, &tv) in missing.iter().enumerate() {
+                let fvec = fraw[r * fout_dim..(r + 1) * fout_dim].to_vec();
+                guard.insert(
+                    adaln_t_key(tv),
+                    (std::mem::take(&mut per_row_blocks[r]), fvec),
+                );
+            }
         }
         Ok(())
     }
@@ -1797,7 +1804,7 @@ impl AdalnBackend {
     /// Evaluates `block_mods` (`[NUM_LAYERS, 6, 3 * M, HIDDEN_SIZE]`) and `final_mods` (`[2 (shift, scale), M, HIDDEN_SIZE]`)
     /// for arbitrary `unique_t` (`len = M`).
     fn eval_step_mods(
-        &mut self,
+        &self,
         backend: &Arc<CudaBackend>,
         unique_t: &[f32],
     ) -> Result<(Vec<f32>, Vec<f32>)> {
@@ -1882,11 +1889,12 @@ impl AdalnBackend {
                 let Self::Unpruned { cache, .. } = self else {
                     unreachable!()
                 };
+                let guard = cache.lock().unwrap();
                 let out_dim = 18 * HIDDEN_SIZE;
                 for (t_slot, &tv) in unique_t.iter().enumerate() {
-                    let key = adaln_cached_key(cache, tv)
+                    let key = adaln_cached_key(&guard, tv)
                         .expect("prehoist cached every timestep of the step");
-                    let (b_raw, f_raw) = &cache[&key];
+                    let (b_raw, f_raw) = &guard[&key];
                     for bi in 0..NUM_LAYERS {
                         let dst_blk =
                             &mut block_mods[bi * block_mod_stride..(bi + 1) * block_mod_stride];
@@ -1964,6 +1972,7 @@ fn run_hoisted_token_refiner(
             sw.push_aligned(&st.read_bf16_bytes("token_refiner.final_norm.weight")?);
         Ok((cond_proj, ref_blocks, final_norm_off))
     }
+    let _refiner_lock = ExecutionContext::guard_ephemeral_stage(backend, ref_cap);
     // The refiner's weights are one block of a weight arena of their own.
     let (mut packed, mut weights) = BlockStreamer::build_streaming_with_caps(
         backend,
@@ -2690,6 +2699,7 @@ pub struct MiniMaxH3Model {
 }
 
 unsafe impl Send for MiniMaxH3Model {}
+unsafe impl Sync for MiniMaxH3Model {}
 
 /// Backwards-compatible alias preserving `MiniMaxH3Engine` callers.
 pub type MiniMaxH3Engine = MiniMaxH3Model;
@@ -2753,7 +2763,7 @@ impl MiniMaxH3Model {
         t_load0: Instant,
     ) -> Result<Self> {
         backend.bind_thread();
-        let mut adaln = AdalnBackend::from_safetensors(st)?;
+        let adaln = AdalnBackend::from_safetensors(st)?;
         if let Some(t_vals) = prehoist_t_vals {
             adaln.prehoist(backend, t_vals)?;
         }
@@ -3217,6 +3227,24 @@ impl MiniMaxH3Model {
         )
     }
 
+    /// Runs `condition_proj + token_refiner` on a per-workflow `ExecutionContext` lane.
+    pub fn refine_text_embeds_with_context(
+        &self,
+        ctx: &ExecutionContext,
+        qwen_hidden: &[f32],
+        text_len: usize,
+    ) -> Result<Vec<u8>> {
+        ctx.check_cancelled()?;
+        refine_minimax_h3_text_embeds(
+            ctx.backend(),
+            &self.ckpt_path,
+            self.lora_path.as_deref(),
+            self.lora_strength,
+            qwen_hidden,
+            text_len,
+        )
+    }
+
     /// Batch-prehoists all trajectory `t_vals` (`[0, 1]` sigmas + `0.0` held-frame mask) in a single pass.
     /// Prehoists the AdaLN rows a sampler will ask for when it steps through `sigmas`: the
     /// video timestep `1 - sigma`, the audio timestep at the audio shift, and both clamped to
@@ -3244,7 +3272,10 @@ impl MiniMaxH3Model {
         self.backend.bind_thread();
         let need_repack = match &self.adaln {
             AdalnBackend::Unpruned { cache, .. } => {
-                t_vals.iter().any(|&t| adaln_cached_key(cache, t).is_none())
+                let guard = cache.lock().unwrap();
+                t_vals
+                    .iter()
+                    .any(|&t| adaln_cached_key(&guard, t).is_none())
             }
             _ => false,
         };
@@ -3679,7 +3710,8 @@ impl MiniMaxH3Model {
         // An active adapter writes its product into the output first and the layer adds its
         // own output to it before rounding.
         let qkv_epilogue = match hook_rt {
-            Some(rt) => rt.write_site_idx_bf16(
+            Some(rt) => rt.write_site_idx_bf16_on(
+                be,
                 site_base,
                 norm_ptr,
                 qkv_ptr,
@@ -3760,7 +3792,8 @@ impl MiniMaxH3Model {
             .map(|rt| rt.has_active_site_idx(site_base + 1))
             .unwrap_or(false);
         if let (true, Some(rt)) = (out_proj_hooked, hook_rt) {
-            let epilogue = rt.write_site_idx_bf16(
+            let epilogue = rt.write_site_idx_bf16_on(
+                be,
                 site_base + 1,
                 attn_ptr,
                 qkv_ptr,
@@ -3841,7 +3874,8 @@ impl MiniMaxH3Model {
             let seg_tile = seg_ptr.add(row0);
 
             let fc1_epilogue = match hook_rt {
-                Some(rt) => rt.write_site_idx_bf16(
+                Some(rt) => rt.write_site_idx_bf16_on(
+                    be,
                     site_base + 2,
                     norm_tile,
                     qkv_ptr,
@@ -3879,7 +3913,8 @@ impl MiniMaxH3Model {
                     FFN_HIDDEN as i64,
                     s_ptr,
                 );
-                let epilogue = rt.write_site_idx_bf16(
+                let epilogue = rt.write_site_idx_bf16_on(
+                    be,
                     site_base + 3,
                     scratch.act_buf,
                     mlp_out_ptr,
@@ -4087,6 +4122,137 @@ impl MiniMaxH3Model {
         Ok((vv, va))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn embed_and_pack_into_device_with_ws(
+        &self,
+        be: &CudaBackend,
+        ws: &ManagedWorkspace,
+        wsl: &WorkspaceLayout,
+        geo: &PackedGeometry,
+        refined_text_bf16: &[u8],
+        vx_dev: *const c_void,
+        vid_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+        ax_dev: *const c_void,
+        aud_t: usize,
+        in_dtype: DType,
+        dst_h_ptr: *mut c_void,
+    ) -> Result<()> {
+        let head = self.head_weights()?;
+        let stream = be.compute_stream();
+        let scratch = LinearScratch {
+            q_act_i8: ws.ptr_offset(wsl.off_qi8) as *mut i8,
+            row_scales: ws.ptr_offset(wsl.off_rsc) as *mut f32,
+            c_i32: ws.ptr_offset(wsl.off_ci32) as *mut i32,
+            act_buf: ws.ptr_offset(wsl.off_act),
+        };
+        let off_patch_in = wsl.off_io_f32 + wsl.max_embed_rows * HIDDEN_SIZE * 4;
+
+        ws.copy_from_host_async(wsl.off_io_f32, refined_text_bf16, stream)?;
+        dinkster_hal::d2d_copy_async(
+            dst_h_ptr,
+            ws.ptr_offset(wsl.off_io_f32),
+            refined_text_bf16.len(),
+            stream,
+        )?;
+
+        if geo.total_audio_embed_rows > 0 {
+            let ap = self.a_patch_spec.as_ref().context(
+                "Audio tokens provided to MiniMax-H3-Image checkpoint without audio_patch_proj",
+            )?;
+            if !geo.cond_audio_rows.is_empty() {
+                ws.upload_slice(off_patch_in, &geo.cond_audio_rows, stream)?;
+            }
+            if aud_t > 0 && !ax_dev.is_null() {
+                dk_h3_pack_audio_to_f32(
+                    ax_dev,
+                    (ws.ptr_offset(off_patch_in) as *mut f32).add(geo.cond_audio_rows.len()),
+                    aud_t as i32,
+                    in_dtype.gemm_code(),
+                    stream,
+                );
+            }
+            exec_linear(
+                be,
+                ap,
+                head[0],
+                ws.ptr_offset(off_patch_in),
+                geo.total_audio_embed_rows,
+                DType::F32,
+                InputAct::None,
+                std::ptr::null(),
+                0.0,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                ws.ptr_offset(wsl.off_io_f32),
+                &scratch,
+            )?;
+            let mut aoff = 0usize;
+            for &(a, b, k) in &geo.segments {
+                if matches!(
+                    k,
+                    H3SegKind::CondAudio | H3SegKind::RefAudio | H3SegKind::Audio
+                ) {
+                    let n = b - a;
+                    dk_cast_f32_to_bf16(
+                        (ws.ptr_offset(wsl.off_io_f32) as *const f32).add(aoff * HIDDEN_SIZE),
+                        (dst_h_ptr as *mut u8).add(a * HIDDEN_SIZE * 2) as *mut c_void,
+                        (n * HIDDEN_SIZE) as i64,
+                        stream,
+                    );
+                    aoff += n;
+                }
+            }
+        }
+
+        if !geo.cond_video_rows.is_empty() {
+            ws.upload_slice(off_patch_in, &geo.cond_video_rows, stream)?;
+        }
+        dk_h3_patchify_video_to_f32(
+            vx_dev,
+            (ws.ptr_offset(off_patch_in) as *mut f32).add(geo.cond_video_rows.len()),
+            vid_t as i32,
+            orig_h as i32,
+            orig_w as i32,
+            in_dtype.gemm_code(),
+            stream,
+        );
+        exec_linear(
+            be,
+            &self.v_patch_spec,
+            head[0],
+            ws.ptr_offset(off_patch_in),
+            geo.total_video_embed_rows,
+            DType::F32,
+            InputAct::None,
+            std::ptr::null(),
+            0.0,
+            EpilogueMode::None,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            ws.ptr_offset(wsl.off_io_f32),
+            &scratch,
+        )?;
+        let mut voff = 0usize;
+        for &(a, b, k) in &geo.segments {
+            if matches!(k, H3SegKind::Cond | H3SegKind::RefImg | H3SegKind::Video) {
+                let n = b - a;
+                dk_cast_f32_to_bf16(
+                    (ws.ptr_offset(wsl.off_io_f32) as *const f32).add(voff * HIDDEN_SIZE),
+                    (dst_h_ptr as *mut u8).add(a * HIDDEN_SIZE * 2) as *mut c_void,
+                    (n * HIDDEN_SIZE) as i64,
+                    stream,
+                );
+                voff += n;
+            }
+        }
+        Ok(())
+    }
+
     /// GPU-native embed & pack from device pointers `vx_dev` (`[24, vid_t, orig_h, orig_w]`) and `ax_dev` (`[32, 2, aud_t]`)
     #[allow(clippy::too_many_arguments)]
     unsafe fn embed_and_pack_into_device(
@@ -4102,97 +4268,80 @@ impl MiniMaxH3Model {
         in_dtype: DType,
         dst_h_ptr: *mut c_void,
     ) -> Result<()> {
-        let head = self.head_weights()?;
-        let stream = self.backend.compute_stream();
-        let scratch = LinearScratch {
-            q_act_i8: self.ws.ptr_offset(self.wsl.off_qi8) as *mut i8,
-            row_scales: self.ws.ptr_offset(self.wsl.off_rsc) as *mut f32,
-            c_i32: self.ws.ptr_offset(self.wsl.off_ci32) as *mut i32,
-            act_buf: self.ws.ptr_offset(self.wsl.off_act),
-        };
-        let off_patch_in = self.wsl.off_io_f32 + self.wsl.max_embed_rows * HIDDEN_SIZE * 4;
-
-        self.ws
-            .copy_from_host_async(self.wsl.off_io_f32, refined_text_bf16, stream)?;
-        dinkster_hal::d2d_copy_async(
-            dst_h_ptr,
-            self.ws.ptr_offset(self.wsl.off_io_f32),
-            refined_text_bf16.len(),
-            stream,
-        )?;
-
-        if geo.total_audio_embed_rows > 0 {
-            let ap = self.a_patch_spec.as_ref().context(
-                "Audio tokens provided to MiniMax-H3-Image checkpoint without audio_patch_proj",
-            )?;
-            if !geo.cond_audio_rows.is_empty() {
-                self.ws
-                    .upload_slice(off_patch_in, &geo.cond_audio_rows, stream)?;
-            }
-            if aud_t > 0 && !ax_dev.is_null() {
-                dk_h3_pack_audio_to_f32(
-                    ax_dev,
-                    (self.ws.ptr_offset(off_patch_in) as *mut f32).add(geo.cond_audio_rows.len()),
-                    aud_t as i32,
-                    in_dtype.gemm_code(),
-                    stream,
-                );
-            }
-            exec_linear(
-                &self.backend,
-                ap,
-                head[0],
-                self.ws.ptr_offset(off_patch_in),
-                geo.total_audio_embed_rows,
-                DType::F32,
-                InputAct::None,
-                std::ptr::null(),
-                0.0,
-                EpilogueMode::None,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-                self.ws.ptr_offset(self.wsl.off_io_f32),
-                &scratch,
-            )?;
-            let mut aoff = 0usize;
-            for &(a, b, k) in &geo.segments {
-                if matches!(
-                    k,
-                    H3SegKind::CondAudio | H3SegKind::RefAudio | H3SegKind::Audio
-                ) {
-                    let n = b - a;
-                    dk_cast_f32_to_bf16(
-                        (self.ws.ptr_offset(self.wsl.off_io_f32) as *const f32)
-                            .add(aoff * HIDDEN_SIZE),
-                        (dst_h_ptr as *mut u8).add(a * HIDDEN_SIZE * 2) as *mut c_void,
-                        (n * HIDDEN_SIZE) as i64,
-                        stream,
-                    );
-                    aoff += n;
-                }
-            }
-        }
-
-        if !geo.cond_video_rows.is_empty() {
-            self.ws
-                .upload_slice(off_patch_in, &geo.cond_video_rows, stream)?;
-        }
-        dk_h3_patchify_video_to_f32(
+        self.embed_and_pack_into_device_with_ws(
+            &self.backend,
+            &self.ws,
+            &self.wsl,
+            geo,
+            refined_text_bf16,
             vx_dev,
-            (self.ws.ptr_offset(off_patch_in) as *mut f32).add(geo.cond_video_rows.len()),
-            vid_t as i32,
-            orig_h as i32,
-            orig_w as i32,
-            in_dtype.gemm_code(),
+            vid_t,
+            orig_h,
+            orig_w,
+            ax_dev,
+            aud_t,
+            in_dtype,
+            dst_h_ptr,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_final_layer_to_device_with_ws(
+        &self,
+        be: &CudaBackend,
+        ws: &ManagedWorkspace,
+        wsl: &WorkspaceLayout,
+        geo: &PackedGeometry,
+        src_h_ptr: *const c_void,
+        final_mods: &[f32],
+        final_seg_ids: &[i32],
+        num_t_slots: usize,
+        vid_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+        aud_t: usize,
+        sigma: f32,
+        out_vx_dev: *mut c_void,
+        out_ax_dev: *mut c_void,
+        out_dtype: DType,
+    ) -> Result<()> {
+        let head = self.head_weights()?;
+        let stream = be.compute_stream();
+        let scratch = LinearScratch {
+            q_act_i8: ws.ptr_offset(wsl.off_qi8) as *mut i8,
+            row_scales: ws.ptr_offset(wsl.off_rsc) as *mut f32,
+            c_i32: ws.ptr_offset(wsl.off_ci32) as *mut i32,
+            act_buf: ws.ptr_offset(wsl.off_act),
+        };
+        ws.upload_slice(wsl.off_final_mods, final_mods, stream)?;
+        ws.upload_slice(wsl.off_final_seg, final_seg_ids, stream)?;
+
+        let head_base_u8 = head[0] as *const u8;
+        let f_shift = ws.ptr_offset(wsl.off_final_mods) as *const f32;
+        let f_scale = f_shift.add(num_t_slots * HIDDEN_SIZE);
+        let v_seg_ptr = ws.ptr_offset(wsl.off_final_seg) as *const i32;
+        let a_seg_ptr = v_seg_ptr.add(geo.target_video_rows);
+        let out_proj_buf = wsl.off_io_f32 + wsl.max_embed_rows * HIDDEN_SIZE * 4;
+
+        dk_rms_adaln_segmented_bf16(
+            (src_h_ptr as *const u8).add(geo.target_video_start * HIDDEN_SIZE * 2) as *const c_void,
+            head_base_u8.add(self.final_norm_off) as *const c_void,
+            f_shift,
+            f_scale,
+            v_seg_ptr,
+            ws.ptr_offset(wsl.off_io_f32),
+            geo.target_video_rows as i64,
+            HIDDEN_SIZE as i64,
+            NORM_EPS,
+            1,
             stream,
         );
         exec_linear(
-            &self.backend,
-            &self.v_patch_spec,
+            be,
+            &self.v_out_spec,
             head[0],
-            self.ws.ptr_offset(off_patch_in),
-            geo.total_video_embed_rows,
+            ws.ptr_offset(wsl.off_io_f32),
+            geo.target_video_rows,
             DType::F32,
             InputAct::None,
             std::ptr::null(),
@@ -4201,20 +4350,74 @@ impl MiniMaxH3Model {
             std::ptr::null_mut(),
             std::ptr::null(),
             std::ptr::null(),
-            self.ws.ptr_offset(self.wsl.off_io_f32),
+            ws.ptr_offset(out_proj_buf),
             &scratch,
         )?;
-        let mut voff = 0usize;
-        for &(a, b, k) in &geo.segments {
-            if matches!(k, H3SegKind::Cond | H3SegKind::RefImg | H3SegKind::Video) {
-                let n = b - a;
-                dk_cast_f32_to_bf16(
-                    (self.ws.ptr_offset(self.wsl.off_io_f32) as *const f32).add(voff * HIDDEN_SIZE),
-                    (dst_h_ptr as *mut u8).add(a * HIDDEN_SIZE * 2) as *mut c_void,
-                    (n * HIDDEN_SIZE) as i64,
+        let unpatch_src_f32 = if self.pdd_steps > 1 {
+            let w8 = self.pdd_weights8_for_sigma(sigma);
+            dk_pdd_head_combine_f32(
+                ws.ptr_offset(out_proj_buf) as *const f32,
+                ws.ptr_offset(wsl.off_io_f32) as *mut f32,
+                geo.target_video_rows as i64,
+                self.pdd_steps as i32,
+                VIDEO_PATCH_DIM as i32,
+                w8.as_ptr(),
+                stream,
+            );
+            ws.ptr_offset(wsl.off_io_f32) as *const f32
+        } else {
+            ws.ptr_offset(out_proj_buf) as *const f32
+        };
+        dk_h3_unpatchify_neg_video_from_f32(
+            unpatch_src_f32,
+            out_vx_dev,
+            vid_t as i32,
+            orig_h as i32,
+            orig_w as i32,
+            out_dtype.gemm_code(),
+            stream,
+        );
+
+        if geo.target_audio_rows > 0 && aud_t > 0 && !out_ax_dev.is_null() {
+            if let Some(ref ao) = self.a_out_spec {
+                dk_rms_adaln_segmented_bf16(
+                    (src_h_ptr as *const u8).add(geo.target_audio_start * HIDDEN_SIZE * 2)
+                        as *const c_void,
+                    head_base_u8.add(self.final_norm_off) as *const c_void,
+                    f_shift,
+                    f_scale,
+                    a_seg_ptr,
+                    ws.ptr_offset(wsl.off_io_f32),
+                    geo.target_audio_rows as i64,
+                    HIDDEN_SIZE as i64,
+                    NORM_EPS,
+                    1,
                     stream,
                 );
-                voff += n;
+                exec_linear(
+                    be,
+                    ao,
+                    head[0],
+                    ws.ptr_offset(wsl.off_io_f32),
+                    geo.target_audio_rows,
+                    DType::F32,
+                    InputAct::None,
+                    std::ptr::null(),
+                    0.0,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    ws.ptr_offset(out_proj_buf),
+                    &scratch,
+                )?;
+                dk_h3_unpack_neg_audio_from_f32(
+                    ws.ptr_offset(out_proj_buf) as *const f32,
+                    out_ax_dev,
+                    aud_t as i32,
+                    out_dtype.gemm_code(),
+                    stream,
+                );
             }
         }
         Ok(())
@@ -4712,6 +4915,450 @@ impl MiniMaxH3Model {
         };
         let _ = (unpatchify_video_cropped, unpack_audio);
         Ok((vv, va))
+    }
+
+    /// Evaluates one single-step `_forward` velocity prediction `(vel_v, vel_a_raw)` on an
+    /// explicit per-workflow `ExecutionContext` against shared immutable `&self` weights!
+    /// - Runs simultaneously on independent CUDA streams + per-lane `CudaGraph`s when weights are
+    ///   resident (`1.0x` device `weights_bytes`).
+    /// - Automatically interleaves step-by-step via `lock_streaming_pass()` + `leave_workspace_idle()`
+    ///   when streaming or under tight VRAM (`8.0 GiB`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_raw_velocity_with_context(
+        &self,
+        ctx: &mut ExecutionContext,
+        refined_text_bf16: &[u8],
+        token_tags: &[i64],
+        video_x: &[f32],
+        audio_carried: &[f32],
+        vid_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+        aud_t: usize,
+        sigma: f32,
+        cond: &H3Conditioning,
+        attn_cfg: &AttentionConfig,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        ctx.backend().bind_thread();
+        ctx.check_cancelled()?;
+        let v_elems = VIDEO_CHANNELS * vid_t * orig_h * orig_w;
+        let a_elems = AUDIO_CHANNELS * 2 * aud_t;
+        let align256 = |x: usize| (x + 255) & !255;
+
+        let text_len = token_tags.len();
+        let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond);
+        let geo = build_general_packed_geometry(
+            text_len,
+            vid_t,
+            orig_h,
+            orig_w,
+            aud_t,
+            cond,
+            &self.inv_freq,
+        );
+        let sigma_v = sigma.max(1e-6);
+        let sigma_a = time_shift_sigma(sigma_v, SHIFT_VIDEO, SHIFT_AUDIO);
+        let (unique_t, seg_ids, final_seg_ids) = build_step_seg_ids_and_unique_t(
+            &geo,
+            token_tags,
+            sigma_v,
+            sigma_a,
+            cond.visual_cond_noise_aug,
+            cond.audio_cond_noise_aug,
+        );
+        let seq_len = geo.seq_len;
+        let max_embed = geo
+            .total_video_embed_rows
+            .max(geo.total_audio_embed_rows)
+            .max(1024);
+        let max_hr = self
+            .hook_rt
+            .as_ref()
+            .map(|r| r.max_rank_sum())
+            .unwrap_or(0)
+            .max(256);
+        let has_non_int8_attn = self.specs.iter().any(|b| {
+            [&b.qkv_proj, &b.out_proj].iter().any(|sp| {
+                !matches!(sp.encoding, dinkster_nn::LinearEncoding::Int8ConvRot { .. })
+            })
+        });
+        let wsl = WorkspaceLayout::plan(
+            ctx.backend(),
+            seq_len.max(1024),
+            max_embed,
+            unique_t.len().max(4),
+            max_hr,
+            self.v_out_spec.out_features,
+            attn_cfg,
+            has_non_int8_attn,
+        );
+
+        let guard = self.streamer.enter_context_pass(ctx, wsl.total_ws)?;
+        let cur_ws_ptr = guard.ws_ptr();
+        let be_lane = Arc::clone(ctx.backend());
+        let stream = be_lane.compute_stream();
+
+        if ctx.mark_prewarmed(seq_len as u64) {
+            let mlp_m = wsl.mlp_tile_m.min(seq_len);
+            for b in &self.specs {
+                for (sp, m) in [
+                    (&b.qkv_proj, seq_len),
+                    (&b.out_proj, seq_len),
+                    (&b.fc1, mlp_m),
+                    (&b.fc2, mlp_m),
+                ] {
+                    dinkster_nn::note_linear_row_tile_scratch(&be_lane, sp, m);
+                }
+            }
+            for sp in self
+                .specs
+                .first()
+                .into_iter()
+                .flat_map(|b| [&b.qkv_proj, &b.out_proj, &b.fc1, &b.fc2])
+            {
+                let rem_m = seq_len % wsl.mlp_tile_m;
+                for dt in [DType::BF16, DType::F32] {
+                    dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, seq_len, dt)?;
+                    dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, mlp_m, dt)?;
+                    if rem_m > 0 {
+                        dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, rem_m, dt)?;
+                    }
+                }
+            }
+            let _held = self.streamer.hold_addresses();
+            if let Some(dummy_blob) = self.streamer.any_block_or_slot_ptr() {
+                let scratch = LinearScratch {
+                    q_act_i8: ctx.ws.ptr_offset(wsl.off_qi8) as *mut i8,
+                    row_scales: ctx.ws.ptr_offset(wsl.off_rsc) as *mut f32,
+                    c_i32: ctx.ws.ptr_offset(wsl.off_ci32) as *mut i32,
+                    act_buf: ctx.ws.ptr_offset(wsl.off_act),
+                };
+                unsafe {
+                    dinkster_hal::memset_async(
+                        ctx.ws.as_mut_ptr(),
+                        0,
+                        wsl.off_seg_ids,
+                        stream,
+                    )?;
+                    let (qkv_proj_scratch, out_proj_scratch) = wsl.seq_scratch(&ctx.ws, seq_len);
+                    prewarm_linear_exec(
+                        &be_lane,
+                        &self.specs[0].qkv_proj,
+                        dummy_blob,
+                        ctx.ws.ptr_offset(wsl.off_norm),
+                        seq_len,
+                        DType::BF16,
+                        InputAct::None,
+                        std::ptr::null(),
+                        ctx.ws.ptr_offset(wsl.off_qkv),
+                        &qkv_proj_scratch,
+                    )?;
+                    prewarm_linear_exec(
+                        &be_lane,
+                        &self.specs[0].out_proj,
+                        dummy_blob,
+                        ctx.ws.ptr_offset(wsl.off_attn),
+                        seq_len,
+                        DType::BF16,
+                        InputAct::None,
+                        std::ptr::null(),
+                        ctx.ws.ptr_offset(wsl.off_qkv),
+                        &out_proj_scratch,
+                    )?;
+                    let mut m_rem = seq_len;
+                    while m_rem > 0 {
+                        let tm = m_rem.min(wsl.mlp_tile_m);
+                        prewarm_linear_exec(
+                            &be_lane,
+                            &self.specs[0].fc1,
+                            dummy_blob,
+                            ctx.ws.ptr_offset(wsl.off_norm),
+                            tm,
+                            DType::BF16,
+                            InputAct::None,
+                            std::ptr::null(),
+                            ctx.ws.ptr_offset(wsl.off_qkv),
+                            &scratch,
+                        )?;
+                        prewarm_linear_exec(
+                            &be_lane,
+                            &self.specs[0].fc2,
+                            dummy_blob,
+                            ctx.ws.ptr_offset(wsl.off_qkv),
+                            tm,
+                            DType::BF16,
+                            InputAct::SwiGlu,
+                            std::ptr::null(),
+                            ctx.ws.ptr_offset(wsl.off_norm),
+                            &scratch,
+                        )?;
+                        prewarm_linear_exec(
+                            &be_lane,
+                            &self.specs[0].fc2,
+                            dummy_blob,
+                            ctx.ws.ptr_offset(wsl.off_qkv),
+                            tm,
+                            DType::BF16,
+                            InputAct::None,
+                            std::ptr::null(),
+                            ctx.ws.ptr_offset(wsl.off_norm),
+                            &scratch,
+                        )?;
+                        m_rem -= tm;
+                    }
+                    let q_ptr = ctx.ws.ptr_offset(wsl.off_qkv);
+                    let k_ptr = (q_ptr as *mut u8).add(ATTN_INNER * 2) as *mut c_void;
+                    let v_ptr = (q_ptr as *const u8).add(2 * ATTN_INNER * 2) as *const c_void;
+                    let pw_s = seq_len.min(128);
+                    let _ = flash_attn_bf16_checked(
+                        q_ptr,
+                        pw_s * QKV_DIM,
+                        QKV_DIM,
+                        k_ptr,
+                        pw_s * QKV_DIM,
+                        QKV_DIM,
+                        v_ptr,
+                        pw_s * QKV_DIM,
+                        QKV_DIM,
+                        ctx.ws.ptr_offset(wsl.off_attn),
+                        1,
+                        pw_s,
+                        pw_s,
+                        NUM_HEADS,
+                        NUM_HEADS,
+                        HEAD_DIM,
+                        false,
+                        stream,
+                    );
+                }
+            }
+        }
+
+        let off_v_stage = wsl.off_act;
+        let off_a_stage = align256(off_v_stage + v_elems * 4);
+        ctx.ws.upload_slice(off_v_stage, video_x, stream)?;
+        if a_elems > 0 {
+            ctx.ws.upload_slice(off_a_stage, audio_carried, stream)?;
+        }
+        let vx_dev = ctx.ws.ptr_offset(off_v_stage);
+        let ax_dev = if a_elems > 0 {
+            ctx.ws.ptr_offset(off_a_stage)
+        } else {
+            std::ptr::null_mut()
+        };
+
+        let (block_mods, final_mods) = self.adaln.eval_step_mods(&be_lane, &unique_t)?;
+        ctx.ws.upload_slice(wsl.off_seg_ids, &seg_ids, stream)?;
+        if !ctx.check_or_set_uploaded_key(cur_ws_ptr, gkey) {
+            ctx.ws.upload_slice(wsl.off_cos, &geo.cos_tab, stream)?;
+            ctx.ws.upload_slice(wsl.off_sin, &geo.sin_tab, stream)?;
+        }
+        ctx.ws.upload_slice(wsl.off_step_mods, &block_mods, stream)?;
+
+        unsafe {
+            self.embed_and_pack_into_device_with_ws(
+                &be_lane,
+                &ctx.ws,
+                &wsl,
+                &geo,
+                refined_text_bf16,
+                vx_dev,
+                vid_t,
+                orig_h,
+                orig_w,
+                ax_dev,
+                aud_t,
+                DType::F32,
+                ctx.ws.ptr_offset(wsl.off_h),
+            )?;
+        }
+
+        let _legacy_attn_guard = attn_cfg.install_fallback_guard_if_unset();
+        let num_mod_segs = 3 * unique_t.len();
+        let has_hooks = self.hook_rt.is_some() || !self.control_hooks.is_empty();
+        let graph_sig = if has_hooks {
+            None
+        } else {
+            Some(((seq_len as u64) << 16) | ((num_mod_segs as u64) << 2))
+        };
+
+        let specs = &self.specs;
+        let hook_rt_ref = self.hook_rt.as_ref();
+        let layout_ref = &geo.layout;
+        let ws_ptr_raw = &ctx.ws as *const ManagedWorkspace;
+        self.streamer
+            .run_all_in_context_pass(&guard, ctx, graph_sig, |bi, blob_ptr, be| unsafe {
+                let ws_ref = &*ws_ptr_raw;
+                Self::exec_one_block_on_state(
+                    specs,
+                    &wsl,
+                    ws_ref,
+                    hook_rt_ref,
+                    bi,
+                    blob_ptr,
+                    be,
+                    ws_ref.ptr_offset(wsl.off_h),
+                    ws_ref.ptr_offset(wsl.off_seg_ids) as *const i32,
+                    ws_ref.ptr_offset(wsl.off_cos) as *const f32,
+                    ws_ref.ptr_offset(wsl.off_sin) as *const f32,
+                    ws_ref.ptr_offset(wsl.off_step_mods) as *const f32,
+                    num_mod_segs,
+                    seq_len,
+                    sigma,
+                    0.0,
+                    1.0,
+                    layout_ref,
+                    attn_cfg,
+                )
+            })?;
+
+        unsafe {
+            self.run_final_layer_to_device_with_ws(
+                &be_lane,
+                &ctx.ws,
+                &wsl,
+                &geo,
+                ctx.ws.ptr_offset(wsl.off_h),
+                &final_mods,
+                &final_seg_ids,
+                unique_t.len(),
+                vid_t,
+                orig_h,
+                orig_w,
+                aud_t,
+                sigma,
+                vx_dev,
+                ax_dev,
+                DType::F32,
+            )?;
+        }
+
+        let vv = ctx.ws.download_vec::<f32>(off_v_stage, v_elems)?;
+        let va = if a_elems > 0 {
+            ctx.ws.download_vec::<f32>(off_a_stage, a_elems)?
+        } else {
+            Vec::new()
+        };
+        guard.finish_pass(ctx)?;
+        ctx.leave_workspace_idle();
+        Ok((vv, va))
+    }
+
+    /// Runs full `res_multistep` denoising over `sigmas` on an explicit per-workflow
+    /// `ExecutionContext` against shared `&self` weights!
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_with_context(
+        &self,
+        ctx: &mut ExecutionContext,
+        refined_text_bf16: &[u8],
+        token_tags: &[i64],
+        noise_video: &[f32],
+        noise_audio: &[f32],
+        vid_t: usize,
+        lat_h: usize,
+        lat_w: usize,
+        aud_t: usize,
+        sigmas: &[f32],
+        options: &H3SampleOptions,
+    ) -> Result<DitSampleResult> {
+        struct H3CtxVelocityEval<'a> {
+            model: &'a MiniMaxH3Model,
+            ctx: &'a mut ExecutionContext,
+        }
+        impl<'a> DiffusionVelocityModel for H3CtxVelocityEval<'a> {
+            type Cond<'c> = MiniMaxH3Cond<'c>;
+            fn num_resident_blocks(&self) -> usize {
+                self.model.num_resident_blocks()
+            }
+            fn load_seconds(&self) -> f64 {
+                self.model.load_seconds()
+            }
+            fn forward_step_velocity(
+                &mut self,
+                x_primary: &[f32],
+                x_secondary: &[f32],
+                sigma: f32,
+                _step_idx: usize,
+                cond: &Self::Cond<'_>,
+            ) -> Result<(Vec<f32>, Vec<f32>)> {
+                self.model.forward_raw_velocity_with_context(
+                    self.ctx,
+                    cond.refined_text_bf16,
+                    cond.token_tags,
+                    x_primary,
+                    x_secondary,
+                    cond.vid_t,
+                    cond.lat_h,
+                    cond.lat_w,
+                    cond.aud_t,
+                    sigma,
+                    cond.conditioning,
+                    cond.attn,
+                )
+            }
+        }
+
+        let cond = MiniMaxH3Cond {
+            refined_text_bf16,
+            token_tags,
+            vid_t,
+            lat_h,
+            lat_w,
+            aud_t,
+            conditioning: &options.conditioning,
+            context_windows: None,
+            spatial_window_layers: &options.spatial_window_layers,
+            attn: &options.attn,
+        };
+        let geo = LatentGeometry {
+            primary_channels: VIDEO_CHANNELS,
+            vid_f: vid_t,
+            vid_h: lat_h,
+            vid_w: lat_w,
+            secondary_channels: AUDIO_CHANNELS,
+            secondary_spatial_per_t: 2,
+            aud_t,
+        };
+        let legacy_attn_opts = options.attn.to_attention_options();
+        let guider = CFGGuider {
+            cfg_scale: 1.0,
+            sampler: SamplerKind::ResMultistep,
+            attention_policy: legacy_attn_opts
+                .map(|o| o.policy)
+                .unwrap_or(dinkster_kernels::AttentionPrecisionPolicy::AutoExact),
+            attention_options: legacy_attn_opts,
+            secondary_mapping: if aud_t == 0 || self.is_image_model() {
+                SecondaryStreamMapping::Identity
+            } else {
+                SecondaryStreamMapping::ShiftedCarry {
+                    primary_shift: SHIFT_VIDEO,
+                    secondary_shift: SHIFT_AUDIO,
+                    latent_scale: AUDIO_SCALE,
+                }
+            },
+            step_cache: options.step_cache.clone(),
+            cache_shift_hint: SHIFT_VIDEO as f64,
+            denoise_mask: options.conditioning.denoise_mask.as_deref(),
+            secondary_denoise_mask: options.conditioning.audio_denoise_mask.as_deref(),
+            ..Default::default()
+        };
+        let mut eval = H3CtxVelocityEval { model: self, ctx };
+        let gres = guider.sample(&mut eval, &cond, None, noise_video, noise_audio, sigmas, &geo)?;
+        ctx.backend().sync_all()?;
+        ctx.leave_workspace_idle();
+
+        Ok(DitSampleResult {
+            sigmas: gres.sigmas,
+            step0_denoised_video: gres.step0_denoised_video,
+            step0_denoised_audio: gres.step0_denoised_audio,
+            final_video_latent: gres.final_video_latent,
+            final_audio_latent: gres.final_audio_latent,
+            load_s: gres.load_s,
+            sample_wall_s: gres.sample_wall_s,
+            step_times_s: gres.step_times_s,
+            num_resident_blocks: gres.num_resident_blocks,
+            cache_stats: gres.cache_stats,
+        })
     }
 
     /// Evaluates ALL `K` active Multimodal Context Windows for `step_idx` in a **SINGLE `0..50` `BlockStreamer::run_windows` pass**.

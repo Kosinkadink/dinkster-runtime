@@ -109,7 +109,10 @@ struct OpPaging {
     ahead: usize,
 }
 
+static NEXT_ARENA_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
 pub(crate) struct WeightArena {
+    arena_id: usize,
     backend: Arc<CudaBackend>,
     range: VmmSpanRange,
     /// Size of a ring page; a block's resident part changes by this much.
@@ -436,6 +439,7 @@ impl WeightArena {
             compute_done.push(GpuEvent::new_on(backend)?);
         }
         Ok(Self {
+            arena_id: NEXT_ARENA_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             backend: Arc::clone(backend),
             range,
             page,
@@ -477,6 +481,11 @@ impl WeightArena {
             trace: (std::env::var("DK_ARENA_TRACE").as_deref() == Ok("1"))
                 .then(std::time::Instant::now),
         })
+    }
+
+    #[inline]
+    pub(crate) fn arena_id(&self) -> usize {
+        self.arena_id
     }
 
     #[inline]
@@ -1712,14 +1721,15 @@ impl WeightArena {
     }
 
     /// Starts a pass in which blocks are streamed by operation.
-    fn op_begin_pass(&mut self) -> Result<()> {
+    fn op_begin_pass(&mut self, pass_backend: &CudaBackend) -> Result<()> {
         let aborted = self.pass_open;
         if aborted {
             // The last pass stopped part way; its queued work is not covered by an event.
+            pass_backend.sync_all()?;
             self.backend.sync_all()?;
         }
         let dma_stream = self.backend.dma_stream();
-        let compute_stream = self.backend.compute_stream();
+        let compute_stream = pass_backend.compute_stream();
         let op = self.by_op.as_mut().unwrap();
         if aborted {
             op.pass_abs += (op.cur.len() + op.tape.len() + 1) as u64;
@@ -2022,6 +2032,11 @@ impl WeightArena {
 
     /// Starts a pass over the blocks and starts loading the first tail.
     pub(crate) fn begin_pass(&mut self) -> Result<()> {
+        let be = Arc::clone(&self.backend);
+        self.begin_pass_on(&be)
+    }
+
+    pub(crate) fn begin_pass_on(&mut self, pass_backend: &CudaBackend) -> Result<()> {
         self.busy = true;
         if self.active_host_guard.is_none() {
             self.active_host_guard = Some(self.host.enter_active());
@@ -2031,7 +2046,7 @@ impl WeightArena {
                 (0..self.dev.len()).map(|i| (i, 0, self.dev[i].1)).collect();
             self.host.ensure_ranges_in_ram(&reqs)?;
             self.backend.reset_vmm_high_water();
-            return self.op_begin_pass();
+            return self.op_begin_pass(pass_backend);
         }
         let Some(&last) = self.streamed.last() else {
             return Ok(());
@@ -2046,6 +2061,7 @@ impl WeightArena {
         let dma_stream = self.backend.dma_stream();
         if self.pass_open {
             // The last pass stopped part way; its queued work is not covered by an event.
+            pass_backend.sync_all()?;
             self.backend.sync_all()?;
             self.prefetched = false;
         } else {

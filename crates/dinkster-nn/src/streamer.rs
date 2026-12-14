@@ -151,17 +151,17 @@ impl BlockPass {
 const MAX_GRAPH_BUCKETS: usize = 8;
 const PREFIX_GRAPH_CHUNK_BLOCKS: usize = 8;
 
-struct GraphBucket {
-    sig: u64,
-    last_used: u64,
-    unwarmed_cudnn: bool,
-    resident_prefix_chunks: Option<(usize, Vec<CudaGraph>)>,
-    resident_prefix_failed: bool,
-    graphs: Vec<Option<CudaGraph>>,
+pub(crate) struct GraphBucket {
+    pub(crate) sig: u64,
+    pub(crate) last_used: u64,
+    pub(crate) unwarmed_cudnn: bool,
+    pub(crate) resident_prefix_chunks: Option<(usize, Vec<CudaGraph>)>,
+    pub(crate) resident_prefix_failed: bool,
+    pub(crate) graphs: Vec<Option<CudaGraph>>,
 }
 
 impl GraphBucket {
-    fn new(sig: u64, tick: u64, num_blocks: usize) -> Self {
+    pub(crate) fn new(sig: u64, tick: u64, num_blocks: usize) -> Self {
         let mut graphs = Vec::with_capacity(num_blocks);
         for _ in 0..num_blocks {
             graphs.push(None);
@@ -184,7 +184,82 @@ fn available_host_ram_bytes() -> usize {
     dinkster_hal::query_host_ram_info().avail_bytes
 }
 
-/// Hybrid VMM-Resident + Multi-Slot Async DMA Block Streamer with Zero-Copy Pinned Offload Arena,
+pub(crate) enum ContextPassKind<'a> {
+    ParallelResident {
+        arena_id: usize,
+        arena_epoch: u64,
+        ws_ptr: usize,
+        block_ptrs: Vec<*const c_void>,
+        _lease: AddressLease,
+    },
+    SerializedPaged {
+        _gpu_lock: dinkster_hal::StreamingPassGuard<'a>,
+        arena: Arc<SharedArena>,
+        arena_id: usize,
+        arena_epoch: u64,
+        ws_ptr: usize,
+    },
+}
+
+/// Guard holding either a lock-free `AddressLease` for parallel dual-stream resident execution or
+/// the device's `lock_streaming_pass()` mutex for step-interleaved streaming / tight-VRAM passes.
+pub struct ContextPassGuard<'a>(pub(crate) ContextPassKind<'a>);
+
+impl<'a> ContextPassGuard<'a> {
+    #[inline]
+    pub fn ws_ptr(&self) -> usize {
+        match &self.0 {
+            ContextPassKind::ParallelResident { ws_ptr, .. } => *ws_ptr,
+            ContextPassKind::SerializedPaged { ws_ptr, .. } => *ws_ptr,
+        }
+    }
+
+    #[inline]
+    pub fn is_parallel_resident(&self) -> bool {
+        matches!(self.0, ContextPassKind::ParallelResident { .. })
+    }
+
+    /// Completes one pass: in serialized streaming/tight-VRAM mode, synchronizes the lane's
+    /// compute stream and marks `ctx.ws` idle BEFORE releasing `_gpu_lock` so a concurrent
+    /// workflow waiting on the same GPU can reclaim `ctx.ws`'s pages cleanly if needed.
+    pub fn finish_pass(self, ctx: &mut crate::ExecutionContext) -> Result<()> {
+        match self.0 {
+            ContextPassKind::ParallelResident { .. } => Ok(()),
+            ContextPassKind::SerializedPaged { .. } => {
+                ctx.backend().sync_compute()?;
+                ctx.leave_workspace_idle();
+                Ok(())
+            }
+        }
+    }
+}
+
+pub(crate) fn ensure_graph_bucket_in(
+    graph_buckets: &mut Vec<GraphBucket>,
+    graph_tick: &mut u64,
+    sig: u64,
+    num_blocks: usize,
+) -> usize {
+    *graph_tick = graph_tick.wrapping_add(1);
+    let tick = *graph_tick;
+    if let Some(pos) = graph_buckets.iter().position(|b| b.sig == sig) {
+        graph_buckets[pos].last_used = tick;
+        return pos;
+    }
+    if graph_buckets.len() >= MAX_GRAPH_BUCKETS {
+        let lru_pos = graph_buckets
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, b)| b.last_used)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        graph_buckets[lru_pos] = GraphBucket::new(sig, tick, num_blocks);
+        return lru_pos;
+    }
+    let pos = graph_buckets.len();
+    graph_buckets.push(GraphBucket::new(sig, tick, num_blocks));
+    pos
+}
 /// Multi-Bucket `CUgraph` Replay, and Window-Fused Multimodal Context Window Streaming (`run_windows`).
 /// The device address of every block of a fully resident model. See
 /// `BlockStreamer::all_resident_ptrs`.
@@ -195,6 +270,7 @@ pub struct ResidentPtrs {
 
 // The addresses are device addresses: nothing on the host reads through them.
 unsafe impl Send for ResidentPtrs {}
+unsafe impl Sync for ResidentPtrs {}
 
 impl std::ops::Deref for ResidentPtrs {
     type Target = Vec<*const c_void>;
@@ -2650,27 +2726,379 @@ impl BlockStreamer {
     }
 
     fn ensure_graph_bucket(&mut self, sig: u64) -> usize {
-        self.graph_tick = self.graph_tick.wrapping_add(1);
-        let tick = self.graph_tick;
-        if let Some(pos) = self.graph_buckets.iter().position(|b| b.sig == sig) {
-            self.graph_buckets[pos].last_used = tick;
-            return pos;
+        ensure_graph_bucket_in(
+            &mut self.graph_buckets,
+            &mut self.graph_tick,
+            sig,
+            self.num_blocks,
+        )
+    }
+
+    /// Sizes `ctx.ws` to `ws_bytes` and prepares a pass over `&self` on `ctx`:
+    /// - When all blocks are resident in `WeightArena` and `ws_bytes` fits without evicting
+    ///   weights, acquires a lock-free `AddressLease` so multiple workflows on the same GPU
+    ///   execute simultaneously on independent CUDA streams with `1.0x` resident `weights_bytes`.
+    /// - When weights are parked, streaming, or under tight VRAM (`8 GiB`), acquires the GPU
+    ///   pool's `lock_streaming_pass()` so concurrent workflows interleave step-by-step with `0`
+    ///   ring collisions and `0` pool refusals.
+    pub fn enter_context_pass<'a>(
+        &'a self,
+        ctx: &mut crate::ExecutionContext,
+        ws_bytes: usize,
+    ) -> Result<ContextPassGuard<'a>> {
+        ctx.backend().bind_thread();
+        ctx.check_cancelled()?;
+        let ResidentStorage::Paged(a_arc) = &self.resident_storage else {
+            bail!("enter_context_pass requires a WeightArena-backed BlockStreamer");
+        };
+
+        // 1. Try lock-free ParallelResident fast path when all blocks are resident, no sibling
+        //    streaming pass is queued on this GPU, and `ws_bytes` fits comfortably alongside them.
+        let fast_candidate = if ctx.backend().pool().active_streaming_passes() == 0 {
+            let a = a_arc.0.lock().unwrap();
+            let cur_ws = ctx.ws.mapped_bytes();
+            let extra_ws = ws_bytes.saturating_sub(cur_ws);
+            let deficit = ctx
+                .backend()
+                .pool()
+                .pressure_deficit(ctx.backend(), 64 << 20);
+            let has_oa = a
+                .static_lora
+                .as_ref()
+                .is_some_and(|c| c.has_on_arrival());
+            if !a.is_parked()
+                && a.resident_prefix() == self.num_blocks
+                && !a.pages_by_op()
+                && !has_oa
+                && deficit == 0
+                && a.driver_deficit() == 0
+                && (extra_ws == 0
+                    || ctx.backend().free_device_bytes() >= extra_ws.saturating_add(64 << 20))
+            {
+                let lease = a.lease_addresses();
+                let ptrs: Vec<*const c_void> =
+                    (0..self.num_blocks).map(|i| a.block_ptr(i)).collect();
+                Some((a.arena_id(), a.epoch(), ptrs, lease))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((arena_id, arena_epoch, block_ptrs, lease)) = fast_candidate {
+            if let Ok(ws_ptr) = ctx.fit_workspace(ws_bytes) {
+                return Ok(ContextPassGuard(ContextPassKind::ParallelResident {
+                    arena_id,
+                    arena_epoch,
+                    ws_ptr,
+                    block_ptrs,
+                    _lease: lease,
+                }));
+            }
+            drop(lease);
         }
-        if self.graph_buckets.len() >= MAX_GRAPH_BUCKETS {
-            let lru_pos = self
-                .graph_buckets
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, b)| b.last_used)
-                .map(|(idx, _)| idx)
-                .unwrap_or(0);
-            self.graph_buckets[lru_pos] = GraphBucket::new(sig, tick, self.num_blocks);
-            return lru_pos;
+
+        // 2. Serialized streaming / parked / tight-VRAM pass path.
+        let gpu_lock = self.backend.pool().lock_streaming_pass();
+        let ws_ptr = ctx.fit_workspace(ws_bytes)?;
+        let _ = self.ensure_on_arrival_scratch_unlocked()?;
+
+        let stage_switched = self
+            .backend
+            .pool()
+            .claim_stage_turn(Arc::as_ptr(a_arc) as usize);
+        let headroom_bytes = 64usize << 20;
+        let deficit = ctx
+            .backend()
+            .pool()
+            .pressure_deficit(ctx.backend(), headroom_bytes);
+
+        let (arena_id, arena_epoch, needs_row_tiles) = {
+            let mut a = a_arc.0.lock().unwrap();
+            if a.is_parked() {
+                self.backend.sync_all()?;
+                ctx.backend().sync_all()?;
+                let mut unused = ctx.backend().free_device_bytes();
+                let wanted = a.total_bytes() + headroom_bytes;
+                if wanted > unused {
+                    let freed = ctx.backend().reclaim_vram_to_run(wanted - unused);
+                    unused = ctx.backend().free_device_bytes().max(unused + freed);
+                }
+                let mut avail = unused.saturating_sub(headroom_bytes);
+                if !a.can_run_in(avail) {
+                    avail = unused.saturating_sub(32 << 20);
+                }
+                a.resume(avail)?;
+            } else {
+                let beside = ctx.backend().pool().held_beside(ctx.backend(), a.held_bytes());
+                a.set_shape((beside >> 26) as u64);
+                a.note_between_passes();
+                let driver_deficit = a.driver_deficit();
+                if deficit == 0 && driver_deficit == 0 {
+                    let mut grew_on_turn = false;
+                    if stage_switched {
+                        if let Some((short, keep_free)) =
+                            a.stage_turn_shortfall_and_floor(headroom_bytes)
+                        {
+                            let mut unused = ctx.backend().free_device_bytes();
+                            if short > 0
+                                && ctx.backend().pool().reclaimable_idle_bytes(ctx.backend()) > 0
+                            {
+                                self.backend.sync_all()?;
+                                ctx.backend().sync_all()?;
+                                let freed = ctx.backend().reclaim_vram_to_run(short);
+                                unused = ctx.backend().free_device_bytes().max(unused + freed);
+                            }
+                            if let Some(target) = a.growth_target_with_unused(unused, keep_free) {
+                                self.backend.sync_all()?;
+                                ctx.backend().sync_all()?;
+                                a.grow_to(target)?;
+                                grew_on_turn = true;
+                            }
+                        }
+                    }
+                    if !grew_on_turn {
+                        if a.wanted_lookahead_pending() {
+                            self.backend.sync_all()?;
+                            ctx.backend().sync_all()?;
+                            a.retune()?;
+                        }
+                        if let Some(target) = a.growth_target() {
+                            self.backend.sync_all()?;
+                            ctx.backend().sync_all()?;
+                            a.grow_to(target)?;
+                        }
+                    }
+                } else {
+                    self.backend.sync_all()?;
+                    ctx.backend().sync_all()?;
+                    let freed = a.shrink(deficit)?;
+                    a.shrink_of_own_accord(driver_deficit.saturating_sub(freed))?;
+                }
+            }
+            (a.arena_id(), a.epoch(), a.reads_row_tiles())
+        };
+
+        let wanted_tile = self
+            .backend
+            .row_tile_scratch()
+            .max(ctx.backend().row_tile_scratch());
+        if wanted_tile > 0 && needs_row_tiles {
+            ctx.backend().kernel_workspace(wanted_tile)?;
         }
-        let pos = self.graph_buckets.len();
-        self.graph_buckets
-            .push(GraphBucket::new(sig, tick, self.num_blocks));
-        pos
+
+        Ok(ContextPassGuard(ContextPassKind::SerializedPaged {
+            _gpu_lock: gpu_lock,
+            arena: Arc::clone(a_arc),
+            arena_id,
+            arena_epoch,
+            ws_ptr,
+        }))
+    }
+
+    /// Runs all `0..num_blocks` on `ctx` inside an already-entered `ContextPassGuard`.
+    pub fn run_all_in_context_pass<F>(
+        &self,
+        guard: &ContextPassGuard<'_>,
+        ctx: &mut crate::ExecutionContext,
+        graph_sig: Option<u64>,
+        mut run_block: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, *const c_void, &CudaBackend) -> Result<()>,
+    {
+        let be = Arc::clone(ctx.backend());
+        be.bind_thread();
+        be.check_cancelled()?;
+        let (ws_ptr, ws_cap) = be.workspace_ptr_and_cap();
+        unsafe {
+            dk_set_attention_workspace(ws_ptr, ws_cap);
+        }
+        prewarm_attention_kernels();
+
+        let (arena_id, mut arena_epoch, ctx_ws_ptr, mut num_resident, arena_opt, res_ptrs_opt) =
+            match &guard.0 {
+                ContextPassKind::ParallelResident {
+                    arena_id,
+                    arena_epoch,
+                    ws_ptr,
+                    block_ptrs,
+                    ..
+                } => (
+                    *arena_id,
+                    *arena_epoch,
+                    *ws_ptr,
+                    self.num_blocks,
+                    None,
+                    Some(block_ptrs.as_slice()),
+                ),
+                ContextPassKind::SerializedPaged {
+                    arena,
+                    arena_id,
+                    arena_epoch,
+                    ws_ptr,
+                    ..
+                } => (*arena_id, *arena_epoch, *ws_ptr, 0, Some(arena), None),
+            };
+
+        let (_arena_pass, _paged_lease) = if let Some(a) = arena_opt {
+            let pass = ArenaPass(Arc::clone(a));
+            let mut ag = a.0.lock().unwrap();
+            ag.begin_pass_on(&be)?;
+            arena_epoch = ag.epoch();
+            num_resident = ag.resident_prefix();
+            let lease = ag.lease_addresses();
+            (Some(pass), Some(lease))
+        } else {
+            (None, None)
+        };
+
+        let attn_tag = current_effective_attention_graph_tag();
+        let guid_tag = crate::runtime_ext::current_guidance_graph_tag();
+        let mixed_sig = graph_sig.filter(|_| block_graphs_enabled()).map(|sig| {
+            sig ^ attn_tag.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17)
+                ^ guid_tag.wrapping_mul(0xbf58476d1ce4e5b9).rotate_left(31)
+        });
+        let may_cudnn = current_step_may_use_cudnn();
+        let (graph_buckets, graph_tick) = ctx.graph_cache_mut(arena_id, arena_epoch, ctx_ws_ptr);
+        let bucket_idx = mixed_sig.and_then(|sig| {
+            let b_idx = ensure_graph_bucket_in(graph_buckets, graph_tick, sig, self.num_blocks);
+            if may_cudnn && graph_buckets[b_idx].unwarmed_cudnn {
+                graph_buckets[b_idx].unwarmed_cudnn = false;
+                None
+            } else {
+                Some(b_idx)
+            }
+        });
+
+        let block_ptr_at = |i: usize| -> *const c_void {
+            if let Some(ptrs) = res_ptrs_opt {
+                ptrs[i]
+            } else {
+                self.resident_storage.block_ptr(i)
+            }
+        };
+
+        if num_resident > 0 {
+            let mut ran_whole_prefix = false;
+            if let Some(b_idx) = bucket_idx {
+                if let Some((cap_n, ref chunks)) = graph_buckets[b_idx].resident_prefix_chunks {
+                    if cap_n == num_resident {
+                        for cg in chunks {
+                            be.launch_graph(cg)?;
+                        }
+                        ran_whole_prefix = true;
+                    } else {
+                        graph_buckets[b_idx].resident_prefix_chunks = None;
+                    }
+                }
+                if !ran_whole_prefix && !graph_buckets[b_idx].resident_prefix_failed {
+                    let n_chunks = num_resident.div_ceil(PREFIX_GRAPH_CHUNK_BLOCKS);
+                    let mut captured_chunks = Vec::with_capacity(n_chunks);
+                    let mut chunk_failed_at: Option<usize> = None;
+                    for ci in 0..n_chunks {
+                        let c0 = ci * PREFIX_GRAPH_CHUNK_BLOCKS;
+                        let c1 = (c0 + PREFIX_GRAPH_CHUNK_BLOCKS).min(num_resident);
+                        be.begin_graph_capture()?;
+                        let mut run_res = Ok(());
+                        for i in c0..c1 {
+                            if crate::runtime_ext::is_block_skipped(i) {
+                                continue;
+                            }
+                            let _blk_guard = crate::AttentionBlockGuard::new(i);
+                            let ptr = block_ptr_at(i);
+                            if let Err(e) = run_block(i, ptr, &be) {
+                                run_res = Err(e);
+                                break;
+                            }
+                        }
+                        let cap_res = be.end_graph_capture();
+                        run_res?;
+                        match cap_res {
+                            Ok(g) => {
+                                captured_chunks.push(g);
+                                let g_ref = captured_chunks.last().unwrap();
+                                be.launch_graph(g_ref)?;
+                            }
+                            Err(_) => {
+                                chunk_failed_at = Some(c0);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(rem_start) = chunk_failed_at {
+                        graph_buckets[b_idx].resident_prefix_failed = true;
+                        for i in rem_start..num_resident {
+                            let ptr = block_ptr_at(i);
+                            Self::exec_block_maybe_graphed(
+                                &be,
+                                graph_buckets,
+                                bucket_idx,
+                                i,
+                                ptr,
+                                &mut run_block,
+                            )?;
+                        }
+                        ran_whole_prefix = true;
+                    } else {
+                        graph_buckets[b_idx].resident_prefix_chunks =
+                            Some((num_resident, captured_chunks));
+                        ran_whole_prefix = true;
+                    }
+                }
+            }
+            if !ran_whole_prefix {
+                for i in 0..num_resident {
+                    let ptr = block_ptr_at(i);
+                    Self::exec_block_maybe_graphed(
+                        &be,
+                        graph_buckets,
+                        bucket_idx,
+                        i,
+                        ptr,
+                        &mut run_block,
+                    )?;
+                }
+            }
+        }
+
+        if let Some(a) = arena_opt {
+            let compute_stream = be.compute_stream();
+            let by_op = a.0.lock().unwrap().pages_by_op();
+            let _paging = by_op.then(|| PagingScope::enter(a));
+            let eff_bucket = if by_op { None } else { bucket_idx };
+            for i in num_resident..self.num_blocks {
+                let ptr = a.0.lock().unwrap().acquire(i, compute_stream)?;
+                Self::exec_block_maybe_graphed(
+                    &be,
+                    graph_buckets,
+                    eff_bucket,
+                    i,
+                    ptr,
+                    &mut run_block,
+                )?;
+                a.0.lock().unwrap().done(i, compute_stream)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Convenience helper when `ctx.ws` is already sized via `enter_context_pass` or needs no
+    /// additional workspace bytes.
+    pub fn run_all_with_context<F>(
+        &self,
+        ctx: &mut crate::ExecutionContext,
+        graph_sig: Option<u64>,
+        run_block: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, *const c_void, &CudaBackend) -> Result<()>,
+    {
+        let cur_ws = ctx.ws.mapped_bytes();
+        let guard = self.enter_context_pass(ctx, cur_ws)?;
+        self.run_all_in_context_pass(&guard, ctx, graph_sig, run_block)?;
+        guard.finish_pass(ctx)
     }
 
     #[inline]
