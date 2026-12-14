@@ -1002,6 +1002,7 @@ impl CudaBackend {
     }
 
     pub fn sync_compute(&self) -> Result<()> {
+        self.bind_thread();
         let rc = unsafe { (self.hal.stream_sync)(self.compute_stream()) };
         if rc != 0 {
             bail!("compute stream sync failed: {rc}");
@@ -1010,6 +1011,7 @@ impl CudaBackend {
     }
 
     pub fn sync_dma(&self) -> Result<()> {
+        self.bind_thread();
         let rc = unsafe { (self.hal.stream_sync)(self.dma_stream()) };
         if rc != 0 {
             bail!("dma stream sync failed: {rc}");
@@ -1021,6 +1023,7 @@ impl CudaBackend {
         if src.is_empty() {
             return Ok(());
         }
+        self.bind_thread();
         let rc = (self.hal.memcpy_h2d_async)(
             dst,
             src.as_ptr() as *const c_void,
@@ -1037,6 +1040,7 @@ impl CudaBackend {
         if dst.is_empty() {
             return Ok(());
         }
+        self.bind_thread();
         let rc = (self.hal.memcpy_d2h_async)(
             dst.as_mut_ptr() as *mut c_void,
             src,
@@ -1248,6 +1252,7 @@ impl CudaBackend {
         }
         Ok(CudaGraph {
             hal: self.hal,
+            ctx: Some(self.raw),
             exec,
         })
     }
@@ -1321,6 +1326,7 @@ impl Default for KernelWorkspace {
 
 impl Drop for CudaBackend {
     fn drop(&mut self) {
+        self.bind_thread();
         let _ = self.sync_all();
         if let Some(mut span) = self.library_workspace.lock().unwrap().take() {
             self.pool.free(self, &mut span);
@@ -1340,6 +1346,7 @@ impl Drop for CudaBackend {
 
 pub struct CudaGraph {
     hal: &'static HalDriverVtable,
+    ctx: Option<NonNull<RawCudaCtx>>,
     exec: *mut c_void,
 }
 
@@ -1348,12 +1355,16 @@ unsafe impl Sync for CudaGraph {}
 
 impl Drop for CudaGraph {
     fn drop(&mut self) {
+        if let Some(ctx) = self.ctx {
+            unsafe { (self.hal.bind_thread)(ctx.as_ptr()) };
+        }
         unsafe { (self.hal.graph_destroy)(self.exec) };
     }
 }
 
 pub struct GpuEvent {
     hal: &'static HalDriverVtable,
+    ctx: Option<NonNull<RawCudaCtx>>,
     ev: *mut c_void,
 }
 
@@ -1368,7 +1379,7 @@ impl GpuEvent {
         if rc != 0 || ev.is_null() {
             bail!("dk_event_create failed");
         }
-        Ok(Self { hal, ev })
+        Ok(Self { hal, ctx: None, ev })
     }
 
     pub fn new_on(backend: &CudaBackend) -> Result<Self> {
@@ -1378,10 +1389,22 @@ impl GpuEvent {
         if rc != 0 || ev.is_null() {
             bail!("dk_event_create_on_ctx failed on device {}", backend.device_ordinal());
         }
-        Ok(Self { hal, ev })
+        Ok(Self {
+            hal,
+            ctx: Some(backend.raw),
+            ev,
+        })
+    }
+
+    #[inline]
+    fn bind_ctx(&self) {
+        if let Some(ctx) = self.ctx {
+            unsafe { (self.hal.bind_thread)(ctx.as_ptr()) };
+        }
     }
 
     pub fn record(&self, stream: *mut c_void) -> Result<()> {
+        self.bind_ctx();
         let rc = unsafe { (self.hal.event_record)(self.ev, stream) };
         if rc != 0 {
             bail!("dk_event_record failed");
@@ -1390,6 +1413,7 @@ impl GpuEvent {
     }
 
     pub fn wait_on(&self, stream: *mut c_void) -> Result<()> {
+        self.bind_ctx();
         let rc = unsafe { (self.hal.stream_wait_event)(stream, self.ev) };
         if rc != 0 {
             bail!("dk_stream_wait_event failed");
@@ -1398,6 +1422,7 @@ impl GpuEvent {
     }
 
     pub fn synchronize(&self) -> Result<()> {
+        self.bind_ctx();
         let rc = unsafe { (self.hal.event_sync)(self.ev) };
         if rc != 0 {
             bail!("dk_event_sync failed");
@@ -1408,6 +1433,7 @@ impl GpuEvent {
 
 impl Drop for GpuEvent {
     fn drop(&mut self) {
+        self.bind_ctx();
         unsafe { (self.hal.event_destroy)(self.ev) };
     }
 }
@@ -1492,6 +1518,7 @@ impl VmmAllocation {
     }
 
     pub fn zero_async(&self, stream: *mut c_void) -> Result<()> {
+        self.backend.bind_thread();
         let rc = unsafe { (self.backend.hal.memset_async)(self.ptr, 0, self.req_bytes, stream) };
         if rc != 0 {
             bail!("dk_memset_async failed");
@@ -1504,6 +1531,7 @@ impl VmmAllocation {
             return Ok(());
         }
         assert!(dst_offset + src.len() <= self.mapped_bytes);
+        self.backend.bind_thread();
         let rc = unsafe {
             (self.backend.hal.memcpy_h2d_async)(
                 self.ptr_offset(dst_offset),
@@ -1523,6 +1551,7 @@ impl VmmAllocation {
             return Ok(());
         }
         assert!(src_offset + dst.len() <= self.mapped_bytes);
+        self.backend.bind_thread();
         let rc = unsafe {
             (self.backend.hal.memcpy_d2h_async)(
                 dst.as_mut_ptr() as *mut c_void,
@@ -1542,6 +1571,7 @@ impl VmmAllocation {
             return Ok(());
         }
         assert!(src_offset + dst.len() <= self.mapped_bytes);
+        self.backend.bind_thread();
         let stream = self.backend.compute_stream();
         let rc = unsafe {
             (self.backend.hal.memcpy_d2h_async)(
@@ -1700,6 +1730,7 @@ impl VmmRing {
             return Ok(());
         }
         assert!(src.len() <= self.len_bytes());
+        self.backend.bind_thread();
         let rc = unsafe {
             if pinned {
                 (self.backend.hal.memcpy_h2d_async)(
@@ -1898,6 +1929,7 @@ impl VmmSpanRange {
             return Ok(());
         }
         self.assert_mapped(dst_offset, src.len());
+        self.backend.bind_thread();
         let rc = unsafe {
             if pinned {
                 (self.backend.hal.memcpy_h2d_async)(
@@ -1936,6 +1968,7 @@ impl VmmSpanRange {
             return Ok(());
         }
         self.assert_mapped(src_offset, dst.len());
+        self.backend.bind_thread();
         let rc = unsafe {
             if pinned {
                 (self.backend.hal.memcpy_d2h_async)(

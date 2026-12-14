@@ -22,34 +22,32 @@
 
 
 inline int get_current_device() {
-    static int cached_device = -1;
-    if (cached_device < 0) {
-        int device = 0;
-        cudaGetDevice(&device);
-        cached_device = device;
-    }
-    return cached_device;
+    int device = 0;
+    cudaGetDevice(&device);
+    return device;
 }
 
 inline std::tuple<int, int> get_compute_capability(int device) {
-    static int cached_major = -1;
-    static int cached_minor = -1;
-    if (cached_major < 0) {
+    static int cached_major[32] = {};
+    static int cached_minor[32] = {};
+    const int idx = (device >= 0 && device < 32) ? device : 0;
+    if (cached_major[idx] <= 0) {
         int capability_major = 8, capability_minor = 0;
-        cudaDeviceGetAttribute(&capability_major, cudaDevAttrComputeCapabilityMajor, device);
-        cudaDeviceGetAttribute(&capability_minor, cudaDevAttrComputeCapabilityMinor, device);
-        cached_major = capability_major;
-        cached_minor = capability_minor;
+        cudaDeviceGetAttribute(&capability_major, cudaDevAttrComputeCapabilityMajor, idx);
+        cudaDeviceGetAttribute(&capability_minor, cudaDevAttrComputeCapabilityMinor, idx);
+        cached_major[idx] = capability_major;
+        cached_minor[idx] = capability_minor;
     }
-    return {cached_major, cached_minor};
+    return {cached_major[idx], cached_minor[idx]};
 }
 
 inline int get_num_sm(int device) {
-    static int cached_sms = -1;
-    if (cached_sms < 0) {
+    static int cached_sms[32] = {};
+    const int idx = (device >= 0 && device < 32) ? device : 0;
+    if (cached_sms[idx] <= 0) {
         int multiprocessor_count = 128;
-        cudaDeviceGetAttribute(&multiprocessor_count, cudaDevAttrMultiProcessorCount, device);
-        cached_sms = multiprocessor_count;
+        cudaDeviceGetAttribute(&multiprocessor_count, cudaDevAttrMultiProcessorCount, idx);
+        cached_sms[idx] = multiprocessor_count;
     }
-    return cached_sms;
+    return cached_sms[idx];
 }

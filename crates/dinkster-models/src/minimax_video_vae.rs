@@ -22,7 +22,7 @@ use dinkster_kernels::{
 };
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_linear, par_copy_bytes, prewarm_linear,
-    BlobBuilder, BlobSink, BlockStreamer, LinearEncoding, LinearScratch, LinearSpec,
+    BlobSink, BlockStreamer, LinearEncoding, LinearScratch, LinearSpec,
 };
 use dinkster_safetensors::{QuantSpec, SafetensorsFile};
 use half::f16;
@@ -525,6 +525,7 @@ pub(crate) const DEFAULT_H3_LATENTS_STD: [f32; 24] = [
 
 impl MiniMaxVideoVaeDecoder {
     pub fn load(backend: &Arc<CudaBackend>, vae_ckpt: impl AsRef<Path>) -> Result<Self> {
+        backend.bind_thread();
         let st = SafetensorsFile::open(vae_ckpt.as_ref())?;
         let arch = VitVaeArch::detect(&st)?;
 
@@ -544,25 +545,31 @@ impl MiniMaxVideoVaeDecoder {
 
 
         // The first and last layers, one block of their own.
-        let mut head_b = BlobBuilder::with_capacity(16 << 20);
-        let x_embed_spec = pack_linear(&st, "decoder.x_embedder", DType::F16, None, &mut head_b)?;
-        let norm_out_w_off = head_b.push_aligned(&st.read_f16_bytes("decoder.norm_out.weight")?);
-        let norm_out_b_off = head_b.push_aligned(&st.read_f16_bytes("decoder.norm_out.bias")?);
-        let proj_out_spec = pack_linear(&st, "decoder.proj_out", DType::F16, None, &mut head_b)?;
-        let head_vec = head_b.finish_vec();
+        fn pack_vit_head(
+            st: &SafetensorsFile,
+            b: &mut impl BlobSink,
+        ) -> Result<(LinearSpec, usize, usize, LinearSpec)> {
+            let x_embed = pack_linear(st, "decoder.x_embedder", DType::F16, None, b)?;
+            let norm_w = b.push_aligned(&st.read_f16_bytes("decoder.norm_out.weight")?);
+            let norm_b = b.push_aligned(&st.read_f16_bytes("decoder.norm_out.bias")?);
+            let proj_out = pack_linear(st, "decoder.proj_out", DType::F16, None, b)?;
+            Ok((x_embed, norm_w, norm_b, proj_out))
+        }
         let reg_tokens_f16 = st.read_f16_bytes("decoder.register_tokens")?;
-
-        let (_, head) = BlockStreamer::build_streaming_with_caps(
+        let head_cap = estimate_packed_linear_bytes(&st, "decoder.x_embedder", DType::F16)?
+            + estimate_packed_linear_bytes(&st, "decoder.proj_out", DType::F16)?
+            + (2 << 20);
+        let (head_specs, head) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
-            &[head_vec.len() + 4096],
+            vae_ckpt.as_ref(),
+            "minimax_video_vae.decoder_head",
+            &[head_cap],
             0,
-            |_, sw| {
-                sw.push_aligned(&head_vec);
-                Ok(())
-            },
-            |_| Ok(((), head_vec.clone())),
+            |st_file, _, sw| pack_vit_head(st_file, sw),
         )
         .context("Failed to load the ViT VAE decoder's first and last layers")?;
+        let (x_embed_spec, norm_out_w_off, norm_out_b_off, proj_out_spec) =
+            head_specs.into_iter().next().unwrap();
 
         let mut needs_q_scratch = false;
         for i in 0..arch.num_layers {
@@ -712,6 +719,7 @@ impl MiniMaxVideoVaeDecoder {
         w_lat: usize,
         out_frames_f32: &mut [f32],
     ) -> Result<usize> {
+        self.backend.bind_thread();
         if t_lat == 0 || h_lat == 0 || w_lat == 0 {
             bail!("Invalid latent dimensions [{t_lat}, {h_lat}, {w_lat}]");
         }

@@ -11,7 +11,7 @@ use dinkster_kernels::{
     dk_add_inplace_f32, dk_clamp_scale_f32, dk_conv1d_f32, dk_conv_transpose1d_f32, dk_snake_f32,
     dk_upsample1d_kaiser2x12_f32,
 };
-use dinkster_nn::{BlobBuilder, BlobSink, BlockStreamer};
+use dinkster_nn::{BlobSink, BlockStreamer};
 use dinkster_safetensors::SafetensorsFile;
 use std::path::Path;
 use std::sync::Arc;
@@ -25,6 +25,7 @@ const UPSAMPLE_KERNELS: [usize; 7] = [9, 9, 4, 4, 4, 4, 4];
 const RES_KERNELS: [usize; 3] = [3, 7, 11];
 const RES_DILATIONS: [usize; 3] = [1, 3, 5];
 
+#[derive(Clone, Copy)]
 struct SnakeActSpec {
     alpha_off: usize,
     beta_off: usize,
@@ -32,6 +33,7 @@ struct SnakeActSpec {
     down_filter_off: usize, // expanded [ch, 1, 12]
 }
 
+#[derive(Clone)]
 struct AmpBlockSpec {
     k: usize,
     convs1: [(usize, usize); 3], // (w_off, b_off)
@@ -44,7 +46,7 @@ fn pack_snake_act(
     st: &SafetensorsFile,
     pfx: &str,
     ch: usize,
-    b: &mut BlobBuilder,
+    b: &mut impl BlobSink,
 ) -> Result<SnakeActSpec> {
     let alpha_off = b.push_pod(&st.read_f32_vec(&format!("{pfx}.act.alpha"))?);
     let beta_off = b.push_pod(&st.read_f32_vec(&format!("{pfx}.act.beta"))?);
@@ -149,71 +151,104 @@ impl MiniMaxAudioVaeDecoder {
 
 
         // Pack decoder-only weights (~115 MB)
-        let mut b = BlobBuilder::with_capacity(128 << 20);
-        let dec_in_w = b.push_pod(&st.read_f32_vec("dec_in_proj.weight")?);
-        let dec_in_b = b.push_pod(&st.read_f32_vec("dec_in_proj.bias")?);
-        let conv_pre_w = b.push_pod(&st.read_f32_vec("decoder.conv_pre.weight")?);
-        let conv_pre_b = b.push_pod(&st.read_f32_vec("decoder.conv_pre.bias")?);
+        #[derive(Clone)]
+        struct AudioDecoderHeadSpec {
+            dec_in_w: usize,
+            dec_in_b: usize,
+            conv_pre_w: usize,
+            conv_pre_b: usize,
+            ups: Vec<(usize, usize)>,
+            resblocks: Vec<AmpBlockSpec>,
+            act_post: SnakeActSpec,
+            conv_post_w: usize,
+        }
+        fn pack_audio_decoder(
+            st: &SafetensorsFile,
+            b: &mut impl BlobSink,
+        ) -> Result<AudioDecoderHeadSpec> {
+            let dec_in_w = b.push_pod(&st.read_f32_vec("dec_in_proj.weight")?);
+            let dec_in_b = b.push_pod(&st.read_f32_vec("dec_in_proj.bias")?);
+            let conv_pre_w = b.push_pod(&st.read_f32_vec("decoder.conv_pre.weight")?);
+            let conv_pre_b = b.push_pod(&st.read_f32_vec("decoder.conv_pre.bias")?);
 
-        let mut ups = Vec::with_capacity(7);
-        let mut resblocks = Vec::with_capacity(21);
-        for i in 0..7 {
-            let uw = b.push_pod(&st.read_f32_vec(&format!("decoder.ups.{i}.0.weight"))?);
-            let ub = b.push_pod(&st.read_f32_vec(&format!("decoder.ups.{i}.0.bias"))?);
-            ups.push((uw, ub));
+            let mut ups = Vec::with_capacity(7);
+            let mut resblocks = Vec::with_capacity(21);
+            for i in 0..7 {
+                let uw = b.push_pod(&st.read_f32_vec(&format!("decoder.ups.{i}.0.weight"))?);
+                let ub = b.push_pod(&st.read_f32_vec(&format!("decoder.ups.{i}.0.bias"))?);
+                ups.push((uw, ub));
 
-            let ch = INITIAL_CH >> (i + 1);
-            for (j, &rk) in RES_KERNELS.iter().enumerate() {
-                let r_idx = i * 3 + j;
-                let rpfx = format!("decoder.resblocks.{r_idx}");
-                let mut convs1 = [(0usize, 0usize); 3];
-                let mut convs2 = [(0usize, 0usize); 3];
-                for d_i in 0..3 {
-                    convs1[d_i] = (
-                        b.push_pod(&st.read_f32_vec(&format!("{rpfx}.convs1.{d_i}.weight"))?),
-                        b.push_pod(&st.read_f32_vec(&format!("{rpfx}.convs1.{d_i}.bias"))?),
-                    );
-                    convs2[d_i] = (
-                        b.push_pod(&st.read_f32_vec(&format!("{rpfx}.convs2.{d_i}.weight"))?),
-                        b.push_pod(&st.read_f32_vec(&format!("{rpfx}.convs2.{d_i}.bias"))?),
-                    );
+                let ch = INITIAL_CH >> (i + 1);
+                for (j, &rk) in RES_KERNELS.iter().enumerate() {
+                    let r_idx = i * 3 + j;
+                    let rpfx = format!("decoder.resblocks.{r_idx}");
+                    let mut convs1 = [(0usize, 0usize); 3];
+                    let mut convs2 = [(0usize, 0usize); 3];
+                    for d_i in 0..3 {
+                        convs1[d_i] = (
+                            b.push_pod(&st.read_f32_vec(&format!("{rpfx}.convs1.{d_i}.weight"))?),
+                            b.push_pod(&st.read_f32_vec(&format!("{rpfx}.convs1.{d_i}.bias"))?),
+                        );
+                        convs2[d_i] = (
+                            b.push_pod(&st.read_f32_vec(&format!("{rpfx}.convs2.{d_i}.weight"))?),
+                            b.push_pod(&st.read_f32_vec(&format!("{rpfx}.convs2.{d_i}.bias"))?),
+                        );
+                    }
+                    let acts1 = [
+                        pack_snake_act(st, &format!("{rpfx}.activations.0"), ch, b)?,
+                        pack_snake_act(st, &format!("{rpfx}.activations.2"), ch, b)?,
+                        pack_snake_act(st, &format!("{rpfx}.activations.4"), ch, b)?,
+                    ];
+                    let acts2 = [
+                        pack_snake_act(st, &format!("{rpfx}.activations.1"), ch, b)?,
+                        pack_snake_act(st, &format!("{rpfx}.activations.3"), ch, b)?,
+                        pack_snake_act(st, &format!("{rpfx}.activations.5"), ch, b)?,
+                    ];
+                    resblocks.push(AmpBlockSpec {
+                        k: rk,
+                        convs1,
+                        convs2,
+                        acts1,
+                        acts2,
+                    });
                 }
-                let acts1 = [
-                    pack_snake_act(&st, &format!("{rpfx}.activations.0"), ch, &mut b)?,
-                    pack_snake_act(&st, &format!("{rpfx}.activations.2"), ch, &mut b)?,
-                    pack_snake_act(&st, &format!("{rpfx}.activations.4"), ch, &mut b)?,
-                ];
-                let acts2 = [
-                    pack_snake_act(&st, &format!("{rpfx}.activations.1"), ch, &mut b)?,
-                    pack_snake_act(&st, &format!("{rpfx}.activations.3"), ch, &mut b)?,
-                    pack_snake_act(&st, &format!("{rpfx}.activations.5"), ch, &mut b)?,
-                ];
-                resblocks.push(AmpBlockSpec {
-                    k: rk,
-                    convs1,
-                    convs2,
-                    acts1,
-                    acts2,
-                });
             }
+
+            let final_ch = INITIAL_CH >> 7; // 8
+            let act_post = pack_snake_act(st, "decoder.activation_post", final_ch, b)?;
+            let conv_post_w = b.push_pod(&st.read_f32_vec("decoder.conv_post.weight")?);
+            Ok(AudioDecoderHeadSpec {
+                dec_in_w,
+                dec_in_b,
+                conv_pre_w,
+                conv_pre_b,
+                ups,
+                resblocks,
+                act_post,
+                conv_post_w,
+            })
         }
 
-        let final_ch = INITIAL_CH >> 7; // 8
-        let act_post = pack_snake_act(&st, "decoder.activation_post", final_ch, &mut b)?;
-        let conv_post_w = b.push_pod(&st.read_f32_vec("decoder.conv_post.weight")?);
-        let blob_vec = b.finish_vec();
-
-        let (_, weights) = BlockStreamer::build_streaming_with_caps(
+        let (specs, weights) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
-            &[blob_vec.len() + 4096],
+            vae_ckpt.as_ref(),
+            "minimax_audio_vae.decoder",
+            &[128 << 20],
             0,
-            |_, sw| {
-                sw.push_aligned(&blob_vec);
-                Ok(())
-            },
-            |_| Ok(((), blob_vec.clone())),
+            |st_file, _, sw| pack_audio_decoder(st_file, sw),
         )
         .context("Failed to load the MiniMax H3 audio VAE decoder")?;
+        let sp = specs.into_iter().next().unwrap();
+        let (dec_in_w, dec_in_b, conv_pre_w, conv_pre_b, ups, resblocks, act_post, conv_post_w) = (
+            sp.dec_in_w,
+            sp.dec_in_b,
+            sp.conv_pre_w,
+            sp.conv_pre_b,
+            sp.ups,
+            sp.resblocks,
+            sp.act_post,
+            sp.conv_post_w,
+        );
         Ok(Self {
             backend: Arc::clone(backend),
             weights,

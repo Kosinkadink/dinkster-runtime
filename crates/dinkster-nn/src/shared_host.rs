@@ -219,6 +219,7 @@ pub struct SharedHostWeights {
     last_tick: AtomicU64,
     active_users: Arc<AtomicUsize>,
     attached_backends: Mutex<Vec<Weak<CudaBackend>>>,
+    save_mu: Mutex<()>,
     blocks: Vec<Mutex<SharedBlockSlot>>,
     repacker: RwLock<Option<Arc<DiskBlockRepacker>>>,
 }
@@ -244,6 +245,7 @@ impl SharedHostWeights {
             last_tick: AtomicU64::new(tick),
             active_users: Arc::new(AtomicUsize::new(0)),
             attached_backends: Mutex::new(Vec::new()),
+            save_mu: Mutex::new(()),
             blocks,
             repacker: RwLock::new(None),
         });
@@ -274,6 +276,14 @@ impl SharedHostWeights {
         SharedHostActiveGuard {
             active: Arc::clone(&self.active_users),
         }
+    }
+
+    /// Serializes device-to-host weight saves across concurrent GPU arenas sharing `self` so
+    /// the second GPU sees pieces already saved by the first GPU (`0` duplicate host RAM or
+    /// duplicate PCIe DtoH copies) and no piece is ever published or dropped before its DMA
+    /// stream finishes writing it.
+    pub fn lock_save(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.save_mu.lock().unwrap()
     }
 
     pub fn attach_backend(&self, backend: &Arc<CudaBackend>) {
@@ -337,6 +347,9 @@ impl SharedHostWeights {
         if slot.packed_len < start + len {
             slot.packed_len = start + len;
         }
+        if !slot.evicted_to_disk && !slot.pieces.is_empty() && slot.host_start() <= start {
+            return;
+        }
         slot.pieces = vec![SharedHostPiece {
             start,
             len,
@@ -348,6 +361,9 @@ impl SharedHostWeights {
     pub fn set_host_block(&self, i: usize, len: usize, buf: PinnedHostBuffer) {
         let mut slot = self.blocks[i].lock().unwrap();
         slot.packed_len = len;
+        if !slot.evicted_to_disk && !slot.pieces.is_empty() && slot.host_start() == 0 {
+            return;
+        }
         slot.pieces = vec![SharedHostPiece {
             start: 0,
             len,
@@ -379,11 +395,24 @@ impl SharedHostWeights {
             slot.pieces.clear();
             slot.evicted_to_disk = false;
         }
+        let cur_start = slot.host_start();
+        if !slot.pieces.is_empty() && start >= cur_start {
+            // Another concurrent GPU arena already populated `start..cur_start`; drop duplicate.
+            return;
+        }
+        let eff_len = if !slot.pieces.is_empty() {
+            len.min(cur_start - start)
+        } else {
+            len
+        };
+        if eff_len == 0 {
+            return;
+        }
         slot.pieces.insert(
             0,
             SharedHostPiece {
                 start,
-                len,
+                len: eff_len,
                 buf: AccountedHostBuffer::new(buf),
             },
         );
@@ -468,6 +497,9 @@ impl SharedHostWeights {
             let piece_len = written_len.saturating_sub(need_from);
             let mut slot = self.blocks[i].lock().unwrap();
             slot.packed_len = written_len;
+            if !slot.evicted_to_disk && !slot.pieces.is_empty() && slot.host_start() <= need_from {
+                continue;
+            }
             slot.pieces = vec![SharedHostPiece {
                 start: need_from,
                 len: piece_len,
@@ -583,18 +615,25 @@ impl SharedHostWeights {
 }
 
 fn extract_slices(slot: &SharedBlockSlot, from: usize, to: usize) -> Vec<HostSliceHandle> {
-    slot.pieces
-        .iter()
-        .filter(|p| p.start < to && from < p.start + p.len)
-        .map(|p| {
-            let a = from.max(p.start) - p.start;
-            let b = to.min(p.start + p.len) - p.start;
-            HostSliceHandle {
-                buf: Arc::clone(&p.buf),
-                range: a..b,
-            }
-        })
-        .collect()
+    let mut cursor = from;
+    let mut out = Vec::new();
+    for p in &slot.pieces {
+        if cursor >= to {
+            break;
+        }
+        let p_end = p.start + p.len;
+        if p_end <= cursor || p.start > cursor {
+            continue;
+        }
+        let a = cursor - p.start;
+        let b = to.min(p_end) - p.start;
+        out.push(HostSliceHandle {
+            buf: Arc::clone(&p.buf),
+            range: a..b,
+        });
+        cursor += b - a;
+    }
+    out
 }
 
 impl HostRamReclaimer for SharedHostWeights {

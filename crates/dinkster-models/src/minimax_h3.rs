@@ -2710,6 +2710,7 @@ impl MiniMaxH3Model {
         extra_vmm_headroom_bytes: usize,
     ) -> Result<Self> {
         let t_load0 = Instant::now();
+        backend.bind_thread();
         let ckpt_path = dit_ckpt.as_ref().to_path_buf();
         let st = SafetensorsFile::open(&ckpt_path)?;
         let lora_archive = if let Some(lp) = lora_ckpt {
@@ -2757,54 +2758,47 @@ impl MiniMaxH3Model {
             adaln.prehoist(backend, t_vals)?;
         }
 
-        let mut head_builder = BlobBuilder::with_capacity(16 << 20);
-        let v_patch_spec =
-            pack_linear(st, "video_patch_proj", DType::F32, None, &mut head_builder)?;
-        let a_patch_spec = if st.contains("audio_patch_proj.weight") {
-            Some(pack_linear(
-                st,
-                "audio_patch_proj",
-                DType::F32,
-                None,
-                &mut head_builder,
-            )?)
-        } else {
-            None
-        };
-        let final_norm_off =
-            head_builder.push_aligned(&st.read_bf16_bytes("final_layer.norm.weight")?);
-        let v_out_spec = pack_linear(
-            st,
-            "final_layer.video_out",
-            DType::F32,
-            None,
-            &mut head_builder,
-        )?;
-        let a_out_spec = if st.contains("final_layer.audio_out.weight") {
-            Some(pack_linear(
-                st,
-                "final_layer.audio_out",
-                DType::F32,
-                None,
-                &mut head_builder,
-            )?)
-        } else {
-            None
-        };
-        let pdd_steps = (v_out_spec.out_features / VIDEO_PATCH_DIM).max(1);
-        let pdd_sigmas = parse_h3_pdd_sigmas(st);
-        let head_blob = head_builder.finish_vec();
-        let (_, head) = BlockStreamer::build_streaming_with_caps(
+        fn pack_dit_head(
+            st: &SafetensorsFile,
+            b: &mut impl BlobSink,
+        ) -> Result<(LinearSpec, Option<LinearSpec>, usize, LinearSpec, Option<LinearSpec>)> {
+            let v_patch = pack_linear(st, "video_patch_proj", DType::F32, None, b)?;
+            let a_patch = if st.contains("audio_patch_proj.weight") {
+                Some(pack_linear(st, "audio_patch_proj", DType::F32, None, b)?)
+            } else {
+                None
+            };
+            let final_norm = b.push_aligned(&st.read_bf16_bytes("final_layer.norm.weight")?);
+            let v_out = pack_linear(st, "final_layer.video_out", DType::F32, None, b)?;
+            let a_out = if st.contains("final_layer.audio_out.weight") {
+                Some(pack_linear(st, "final_layer.audio_out", DType::F32, None, b)?)
+            } else {
+                None
+            };
+            Ok((v_patch, a_patch, final_norm, v_out, a_out))
+        }
+        let mut head_cap = estimate_packed_linear_bytes(st, "video_patch_proj", DType::F32)?
+            + estimate_packed_linear_bytes(st, "final_layer.video_out", DType::F32)?
+            + (2 << 20);
+        if st.contains("audio_patch_proj.weight") {
+            head_cap += estimate_packed_linear_bytes(st, "audio_patch_proj", DType::F32)?;
+        }
+        if st.contains("final_layer.audio_out.weight") {
+            head_cap += estimate_packed_linear_bytes(st, "final_layer.audio_out", DType::F32)?;
+        }
+        let (head_specs, head) = BlockStreamer::build_streaming_from_checkpoint(
             backend,
-            &[head_blob.len() + 4096],
+            &ckpt_path,
+            "minimax_h3.dit_head",
+            &[head_cap],
             0,
-            |_, sw| {
-                sw.push_aligned(&head_blob);
-                Ok(())
-            },
-            |_| Ok(((), head_blob.clone())),
+            |st_file, _, sw| pack_dit_head(st_file, sw),
         )
         .context("Failed to load the MiniMax H3 first and last layers")?;
+        let (v_patch_spec, a_patch_spec, final_norm_off, v_out_spec, a_out_spec) =
+            head_specs.into_iter().next().unwrap();
+        let pdd_steps = (v_out_spec.out_features / VIDEO_PATCH_DIM).max(1);
+        let pdd_sigmas = parse_h3_pdd_sigmas(st);
 
         let inv_freq = st.read_f32_vec("rope.inv_freq")?;
         let wsl = WorkspaceLayout::plan(

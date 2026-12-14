@@ -25,6 +25,7 @@
 #include <cuda_fp4.h>
 #endif
 
+#include <atomic>
 #include <cstdint>
 #include <type_traits>
 #include <mutex>
@@ -85,24 +86,38 @@ __device__ __constant__ float zero_device;
   } while (0)
 
 inline float* GetScalarOne() {
-  static std::once_flag init_flag;
-  std::call_once(init_flag, []() {
-    float one = 1.0f;
-    CUDA_CHECK(cudaMemcpyToSymbol(one_device, &one, sizeof(float)));
-  });
-  // return address by cudaGetSymbolAddress
+  static std::atomic<uint32_t> init_mask{0};
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  const uint32_t bit = 1u << (dev & 31);
+  if ((init_mask.load(std::memory_order_acquire) & bit) == 0) {
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    if ((init_mask.load(std::memory_order_relaxed) & bit) == 0) {
+      float one = 1.0f;
+      CUDA_CHECK(cudaMemcpyToSymbol(one_device, &one, sizeof(float)));
+      init_mask.fetch_or(bit, std::memory_order_release);
+    }
+  }
   float* dev_ptr;
   CUDA_CHECK(cudaGetSymbolAddress((void**)&dev_ptr, one_device));
   return dev_ptr;
 }
 
 inline float* GetScalarZero() {
-  static std::once_flag init_flag;
-  std::call_once(init_flag, []() {
-    float zero = 0.0f;
-    CUDA_CHECK(cudaMemcpyToSymbol(zero_device, &zero, sizeof(float)));
-  });
-  // return address by cudaGetSymbolAddress
+  static std::atomic<uint32_t> init_mask{0};
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  const uint32_t bit = 1u << (dev & 31);
+  if ((init_mask.load(std::memory_order_acquire) & bit) == 0) {
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    if ((init_mask.load(std::memory_order_relaxed) & bit) == 0) {
+      float zero = 0.0f;
+      CUDA_CHECK(cudaMemcpyToSymbol(zero_device, &zero, sizeof(float)));
+      init_mask.fetch_or(bit, std::memory_order_release);
+    }
+  }
   float* dev_ptr;
   CUDA_CHECK(cudaGetSymbolAddress((void**)&dev_ptr, zero_device));
   return dev_ptr;

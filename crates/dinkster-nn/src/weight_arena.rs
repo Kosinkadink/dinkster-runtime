@@ -878,9 +878,11 @@ impl WeightArena {
     }
 
     /// Queues copies to new host buffers of what the host lacks of each block from
-    /// `keep(i)` bytes on. The copies have run once `dma_stream` is synchronized.
+    /// `keep(i)` bytes on, synchronizes `dma_stream`, and publishes the completed pieces into
+    /// `SharedHostWeights`.
     fn save_to_host(&mut self, keep: impl Fn(usize) -> usize, is_parking_all: bool) -> Result<()> {
         let _active = self.host.enter_active();
+        let _save_guard = self.host.lock_save();
         let unsaved: Vec<(usize, usize, usize)> = (0..self.dev.len())
             .filter_map(|i| {
                 let from = keep(i);
@@ -924,16 +926,39 @@ impl WeightArena {
             .par_iter()
             .map(|&(_, from, to)| Self::host_buffer(&shared_host, to - from))
             .collect();
-        for ((i, from, to), buf) in to_dtoh.into_iter().zip(bufs) {
-            let mut buf = buf?;
+        let mut pending: Vec<(usize, usize, usize, PinnedHostBuffer)> =
+            Vec::with_capacity(to_dtoh.len());
+        let mut copy_err: Option<anyhow::Error> = None;
+        for ((i, from, to), buf_res) in to_dtoh.into_iter().zip(bufs) {
+            let mut buf = match buf_res {
+                Ok(b) => b,
+                Err(e) => {
+                    copy_err = Some(e);
+                    break;
+                }
+            };
             let pinned = buf.is_registered();
-            self.range.copy_to_host(
+            let res = self.range.copy_to_host(
                 self.dev[i].0 + from,
                 &mut buf.as_mut_slice()[..to - from],
                 self.backend.dma_stream(),
                 pinned,
-            )?;
-            self.host.prepend_saved_piece(i, from, to - from, buf);
+            );
+            pending.push((i, from, to - from, buf));
+            if let Err(e) = res {
+                copy_err = Some(e);
+                break;
+            }
+        }
+        // Always drain `dma_stream` BEFORE publishing or dropping any `PinnedHostBuffer` that had
+        // an asynchronous DtoH transfer queued against it!
+        let sync_res = self.backend.sync_dma();
+        if let Some(e) = copy_err {
+            return Err(e);
+        }
+        sync_res?;
+        for (i, from, len, buf) in pending {
+            self.host.prepend_saved_piece(i, from, len, buf);
         }
         Ok(())
     }

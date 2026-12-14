@@ -482,6 +482,7 @@ pub struct Qwen3VlEncoder {
 
 impl Qwen3VlEncoder {
     pub fn load(backend: &Arc<CudaBackend>, ckpt_path: impl AsRef<Path>) -> Result<Self> {
+        backend.bind_thread();
         let ckpt_buf = ckpt_path.as_ref().to_path_buf();
         let st = SafetensorsFile::open(&ckpt_buf)?;
         let arch = QwenEncoderArch::detect(&st)?;

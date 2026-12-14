@@ -45,7 +45,7 @@ def run_2gpu_worker(ffi_lib: str, models_dir: str) -> dict:
 
     os.environ["DINKSTER_FFI_LIB"] = ffi_lib
     sys.path.insert(0, str(REPO / "python"))
-    from dinkster_runtime.patcher import DinksterBackend
+    from dinkster_runtime.patcher import DinksterBackend, _raise_last_err
 
     assert "torch" not in sys.modules, "Importing DinksterBackend must not import torch"
 
@@ -95,16 +95,16 @@ def run_2gpu_worker(ffi_lib: str, models_dir: str) -> dict:
         4096,
         256,
         4,
-        b"flash",
+        None,
         None,
         0,
         0,
     )
     if not dit0:
-        raise RuntimeError("dk_h3_engine_create failed on GPU 0")
+        _raise_last_err(lib, "dk_h3_engine_create GPU 0")
     vae0 = lib.dk_minimax_video_vae_create(be0._handle, vae_ckpt.encode("utf-8"))
     if not vae0:
-        raise RuntimeError("dk_minimax_video_vae_create failed on GPU 0")
+        _raise_last_err(lib, "dk_minimax_video_vae_create GPU 0")
     load_gpu0_s = time.perf_counter() - t0
     stats_after_gpu0 = be0.host_ram_pool_stats()
     rss_after_gpu0 = read_vmrss_bytes()
@@ -118,16 +118,16 @@ def run_2gpu_worker(ffi_lib: str, models_dir: str) -> dict:
         4096,
         256,
         4,
-        b"flash",
+        None,
         None,
         0,
         0,
     )
     if not dit1:
-        raise RuntimeError("dk_h3_engine_create failed on GPU 1")
+        _raise_last_err(lib, "dk_h3_engine_create GPU 1")
     vae1 = lib.dk_minimax_video_vae_create(be1._handle, vae_ckpt.encode("utf-8"))
     if not vae1:
-        raise RuntimeError("dk_minimax_video_vae_create failed on GPU 1")
+        _raise_last_err(lib, "dk_minimax_video_vae_create GPU 1")
     load_gpu1_s = time.perf_counter() - t1
     stats_after_gpu1 = be0.host_ram_pool_stats()
     rss_after_gpu1 = read_vmrss_bytes()
