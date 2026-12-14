@@ -14,7 +14,7 @@
 
 use crate::streamer::GraphBucket;
 use anyhow::Result;
-use dinkster_hal::{CudaBackend, ManagedWorkspace, PinnedHostBuffer};
+use dinkster_hal::{ComputeBackend, CudaBackend, ManagedWorkspace, PinnedHostBuffer};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -26,13 +26,22 @@ pub(crate) struct ArenaGraphCache {
 }
 
 pub struct ExecutionContext {
-    backend: Arc<CudaBackend>,
+    graph_caches: HashMap<usize, ArenaGraphCache>,
     pub ws: ManagedWorkspace,
     pinned_in: Option<PinnedHostBuffer>,
     pinned_out: Option<PinnedHostBuffer>,
     prewarmed_keys: Vec<u64>,
     uploaded_key: Option<(usize, u64)>,
-    graph_caches: HashMap<usize, ArenaGraphCache>,
+    backend: Arc<CudaBackend>,
+}
+
+impl Drop for ExecutionContext {
+    fn drop(&mut self) {
+        self.backend.bind_thread();
+        let _ = self.backend.sync_all();
+        self.graph_caches.clear();
+        let _ = self.ws.release();
+    }
 }
 
 impl ExecutionContext {
@@ -40,13 +49,13 @@ impl ExecutionContext {
     /// contexts when no separate stream lane is requested).
     pub fn from_backend(backend: &Arc<CudaBackend>) -> Self {
         Self {
-            backend: Arc::clone(backend),
+            graph_caches: HashMap::new(),
             ws: ManagedWorkspace::new(backend),
             pinned_in: None,
             pinned_out: None,
             prewarmed_keys: Vec::new(),
             uploaded_key: None,
-            graph_caches: HashMap::new(),
+            backend: Arc::clone(backend),
         }
     }
 

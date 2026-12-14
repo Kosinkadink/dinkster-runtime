@@ -754,6 +754,17 @@ void dk_cuda_bind_thread(DkCudaContext* ctx) {
     bind_ctx(ctx);
 }
 
+void dk_cuda_bind_ordinal(int device_ordinal) {
+    if (device_ordinal >= 0) {
+        int cur = -1;
+        if (cudaGetDevice(&cur) != cudaSuccess || cur != device_ordinal) {
+            if (cudaSetDevice(device_ordinal) == cudaSuccess) {
+                g_tls_bound_ctx = nullptr;
+            }
+        }
+    }
+}
+
 int dk_cuda_device_ordinal(DkCudaContext* ctx) {
     return ctx ? ctx->device_ordinal : 0;
 }

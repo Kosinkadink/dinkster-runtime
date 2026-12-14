@@ -1307,7 +1307,7 @@ impl CudaBackend {
         }
         Ok(CudaGraph {
             hal: self.hal,
-            ctx: Some(self.raw),
+            cuda_ordinal: (self.kind == BackendKind::Cuda).then(|| self.device_ordinal() as i32),
             exec,
         })
     }
@@ -1399,9 +1399,22 @@ impl Drop for CudaBackend {
     }
 }
 
+#[inline]
+fn bind_cuda_ordinal_if_some(ord: Option<i32>) {
+    #[cfg(feature = "cuda")]
+    if let Some(d) = ord {
+        extern "C" {
+            fn dk_cuda_bind_ordinal(device_ordinal: i32);
+        }
+        unsafe { dk_cuda_bind_ordinal(d) };
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = ord;
+}
+
 pub struct CudaGraph {
     hal: &'static HalDriverVtable,
-    ctx: Option<NonNull<RawCudaCtx>>,
+    cuda_ordinal: Option<i32>,
     exec: *mut c_void,
 }
 
@@ -1410,16 +1423,14 @@ unsafe impl Sync for CudaGraph {}
 
 impl Drop for CudaGraph {
     fn drop(&mut self) {
-        if let Some(ctx) = self.ctx {
-            unsafe { (self.hal.bind_thread)(ctx.as_ptr()) };
-        }
+        bind_cuda_ordinal_if_some(self.cuda_ordinal);
         unsafe { (self.hal.graph_destroy)(self.exec) };
     }
 }
 
 pub struct GpuEvent {
     hal: &'static HalDriverVtable,
-    ctx: Option<NonNull<RawCudaCtx>>,
+    cuda_ordinal: Option<i32>,
     ev: *mut c_void,
 }
 
@@ -1434,7 +1445,11 @@ impl GpuEvent {
         if rc != 0 || ev.is_null() {
             bail!("dk_event_create failed");
         }
-        Ok(Self { hal, ctx: None, ev })
+        Ok(Self {
+            hal,
+            cuda_ordinal: None,
+            ev,
+        })
     }
 
     pub fn new_on(backend: &CudaBackend) -> Result<Self> {
@@ -1446,16 +1461,15 @@ impl GpuEvent {
         }
         Ok(Self {
             hal,
-            ctx: Some(backend.raw),
+            cuda_ordinal: (backend.kind == BackendKind::Cuda)
+                .then(|| backend.device_ordinal() as i32),
             ev,
         })
     }
 
     #[inline]
     fn bind_ctx(&self) {
-        if let Some(ctx) = self.ctx {
-            unsafe { (self.hal.bind_thread)(ctx.as_ptr()) };
-        }
+        bind_cuda_ordinal_if_some(self.cuda_ordinal);
     }
 
     pub fn record(&self, stream: *mut c_void) -> Result<()> {
