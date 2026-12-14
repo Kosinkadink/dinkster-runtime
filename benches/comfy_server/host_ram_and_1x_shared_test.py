@@ -293,7 +293,7 @@ def main() -> None:
             "--left-gib",
             "8.0",
             "--set",
-            "sigmas.steps=6",
+            "sigmas.steps=12",
             "--out",
             str(wf_out),
         ],
