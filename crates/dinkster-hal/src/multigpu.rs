@@ -8,7 +8,7 @@
 //! 3. High-bandwidth P2P / pinned-staging transfers for DiT `Guidance` (split-CFG), `Window`
 //!    scatter-gather (with `58b51618`-style rank failure propagation), and `Ulysses` `AllToAll`.
 
-use crate::{d2d_copy_async, d2d_peer_copy_async, CudaBackend, MappedPortableBuffer, PinnedHostBuffer, VmmAllocation};
+use crate::{d2d_copy_async, d2d_peer_copy_async, CudaBackend, MappedPortableBuffer, PinnedHostBuffer, PoolUse, VmmAllocation};
 use anyhow::{bail, Result};
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -72,7 +72,7 @@ impl MultiGpuCommClique {
         let mut rank_seq_vmms = Vec::with_capacity(world_size);
         for be in &backends {
             be.bind_thread();
-            let seq_vmm = VmmAllocation::alloc(be, 4096)?;
+            let seq_vmm = VmmAllocation::alloc_for(be, 4096, PoolUse::Exportable)?;
             seq_vmm.zero_async(be.compute_stream())?;
             be.sync_compute()?;
             rank_seq_vmms.push(seq_vmm);
@@ -83,7 +83,7 @@ impl MultiGpuCommClique {
             let mut ptrs = Vec::with_capacity(world_size);
             for be in &backends {
                 be.bind_thread();
-                let v = VmmAllocation::alloc(be, small_bytes)?;
+                let v = VmmAllocation::alloc_for(be, small_bytes, PoolUse::Exportable)?;
                 v.zero_async(be.compute_stream())?;
                 v.grant_peer_access()?;
                 be.sync_compute()?;
@@ -108,7 +108,7 @@ impl MultiGpuCommClique {
             let mut ptrs = Vec::with_capacity(world_size);
             for be in &backends {
                 be.bind_thread();
-                let v = VmmAllocation::alloc(be, large_bytes)?;
+                let v = VmmAllocation::alloc_for(be, large_bytes, PoolUse::Exportable)?;
                 v.zero_async(be.compute_stream())?;
                 v.grant_peer_access()?;
                 be.sync_compute()?;
@@ -342,5 +342,151 @@ impl MultiGpuCommClique {
             bail!("copy_between_ranks H2D failed");
         }
         dst_be.sync_compute()
+    }
+
+    #[inline]
+    fn mapped_host_ptr_for_dev(&self, ptr: *const c_void, bytes: usize) -> Option<*mut c_void> {
+        let bufs = self.large_mapped.as_ref()?;
+        let addr = ptr as usize;
+        for m in bufs {
+            let base = m.dev_ptr() as usize;
+            let end = base.saturating_add(m.len_bytes());
+            if addr >= base && addr.saturating_add(bytes) <= end {
+                let off = addr - base;
+                return Some(unsafe { m.host_ptr().add(off) as *mut c_void });
+            }
+        }
+        None
+    }
+
+    /// Asynchronously transfers `bytes` from `(src_ptr, src_be)` on `transfer_stream` to
+    /// `(dst_ptr, dst_be)` using intra-device `d2d_copy_async` when ordinals match, direct
+    /// `d2d_peer_copy_async` when P2P is active, zero-alloc async UVA DMA when either endpoint
+    /// lies in `MappedPortableBuffer` (`large_mapped`), or a pinned host bounce buffer otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn copy_between_backends_on_stream(
+        &self,
+        dst_ptr: *mut c_void,
+        dst_be: &CudaBackend,
+        src_ptr: *const c_void,
+        src_be: &CudaBackend,
+        bytes: usize,
+        transfer_stream: *mut c_void,
+        bounce: Option<&mut PinnedHostBuffer>,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let dst_mapped = self.mapped_host_ptr_for_dev(dst_ptr as *const c_void, bytes);
+        let src_mapped = self.mapped_host_ptr_for_dev(src_ptr, bytes);
+        match (dst_mapped, src_mapped) {
+            (Some(_), Some(_)) => {
+                // Both endpoints are `cudaHostAllocPortable | cudaHostAllocMapped` UVA pointers:
+                // launch `dk_uva_stream_memcpy_async` directly on `transfer_stream` WITHOUT making
+                // a failing `cudaMemcpyDeviceToDevice` runtime call (`0` host allocs, `0` CPU syncs!).
+                src_be.bind_thread();
+                #[cfg(dk_has_cuda_hal)]
+                if src_be.kind == crate::BackendKind::Cuda {
+                    extern "C" {
+                        fn dk_uva_stream_memcpy_async(
+                            dst: *mut c_void,
+                            src: *const c_void,
+                            bytes: usize,
+                            stream: *mut c_void,
+                        );
+                    }
+                    dk_uva_stream_memcpy_async(dst_ptr, src_ptr, bytes, transfer_stream);
+                    return Ok(());
+                }
+                return d2d_copy_async(dst_ptr, src_ptr, bytes, transfer_stream);
+            }
+            (Some(dst_hp), None) => {
+                // `src` is on `src_be` and `dst` is portable mapped host memory: async D2H on `transfer_stream`!
+                src_be.bind_thread();
+                let rc = (src_be.hal.memcpy_d2h_async)(dst_hp, src_ptr, bytes, transfer_stream);
+                if rc != 0 {
+                    bail!("copy_between_backends_on_stream mapped D2H failed");
+                }
+                return Ok(());
+            }
+            (None, Some(src_hp)) => {
+                // `src` is portable mapped host memory and `dst` is on `dst_be`:
+                // - When `transfer_stream` belongs to `dst_be` (`dst_be == src_be`), queue async
+                //   `cudaMemcpyHostToDevice` directly on `transfer_stream`.
+                // - When `transfer_stream` belongs to `src_be` (`dst_be != src_be`), `dst_ptr` is
+                //   ONLY mapped in `dst_be`'s VMM context (`!all_p2p`), so we MUST NOT pass `src_be`'s
+                //   `transfer_stream` to `dst_be`'s context! Instead, synchronize `transfer_stream` via
+                //   a lightweight event and copy asynchronously on `dst_be.dma_stream()`.
+                if dst_be.device_ordinal() == src_be.device_ordinal() {
+                    dst_be.bind_thread();
+                    let rc = (dst_be.hal.memcpy_h2d_async)(
+                        dst_ptr,
+                        src_hp as *const c_void,
+                        bytes,
+                        transfer_stream,
+                    );
+                    if rc != 0 {
+                        bail!("copy_between_backends_on_stream mapped H2D failed");
+                    }
+                    return Ok(());
+                }
+                let ev = crate::GpuEvent::new_on(src_be)?;
+                src_be.bind_thread();
+                ev.record(transfer_stream)?;
+                ev.synchronize()?;
+                dst_be.bind_thread();
+                let rc = (dst_be.hal.memcpy_h2d_async)(
+                    dst_ptr,
+                    src_hp as *const c_void,
+                    bytes,
+                    dst_be.dma_stream(),
+                );
+                if rc != 0 {
+                    bail!("copy_between_backends_on_stream cross-device mapped H2D failed");
+                }
+                return dst_be.sync_dma();
+            }
+            (None, None) => {}
+        }
+        if dst_be.device_ordinal() == src_be.device_ordinal() {
+            src_be.bind_thread();
+            return d2d_copy_async(dst_ptr, src_ptr, bytes, transfer_stream);
+        }
+        if self.all_p2p {
+            src_be.bind_thread();
+            return d2d_peer_copy_async(dst_ptr, dst_be, src_ptr, src_be, bytes, transfer_stream);
+        }
+        let mut owned_bounce;
+        let pbuf: &mut PinnedHostBuffer = match bounce {
+            Some(b) if b.as_slice().len() >= bytes => b,
+            _ => {
+                owned_bounce = PinnedHostBuffer::alloc(bytes)?;
+                &mut owned_bounce
+            }
+        };
+        let ev = crate::GpuEvent::new_on(src_be)?;
+        src_be.bind_thread();
+        let rc1 = (src_be.hal.memcpy_d2h_async)(
+            pbuf.as_mut_ptr() as *mut c_void,
+            src_ptr,
+            bytes,
+            transfer_stream,
+        );
+        if rc1 != 0 {
+            bail!("copy_between_backends_on_stream D2H failed");
+        }
+        ev.record(transfer_stream)?;
+        ev.synchronize()?;
+        dst_be.bind_thread();
+        let rc2 = (dst_be.hal.memcpy_h2d_async)(
+            dst_ptr,
+            pbuf.as_slice().as_ptr() as *const c_void,
+            bytes,
+            dst_be.dma_stream(),
+        );
+        if rc2 != 0 {
+            bail!("copy_between_backends_on_stream H2D failed");
+        }
+        dst_be.sync_dma()
     }
 }

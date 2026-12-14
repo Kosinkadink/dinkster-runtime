@@ -326,9 +326,7 @@ bool dk_has_cute_fa2() {
 #endif
 }
 
-// High-occupancy CUTLASS CuTe FlashAttention-2 forward (`hdim=64` or `128`, `BF16` or `FP16`, `2` CTAs/SM on Ada & Blackwell!).
-// Zero LSE HBM write (`softmax_lse_ptr = nullptr`), saving `[B, H, Sq] * 4` bytes vs PyTorch cuDNN SDPA!
-bool dk_fa2_fwd(
+bool dk_fa2_fwd_lse(
     const void* q,
     int64_t q_stride_b,
     int64_t q_stride_s,
@@ -345,6 +343,7 @@ bool dk_fa2_fwd(
     int64_t o_stride_b,
     int64_t o_stride_s,
     int64_t o_stride_h,
+    float* out_lse,
     int b,
     int sq,
     int skv,
@@ -366,8 +365,8 @@ bool dk_fa2_fwd(
     }
 
     // Fast 1-warp-per-head Tensor Core WMMA path for short-sequence batched attention
-    // (e.g. AnimateDiff 16/24/32-frame temporal attention where 128x128 FA2 tiles waste 98%+ compute!).
-    if (is_bf16 != 0 && is_causal == 0 && sq <= 32 && skv <= 32 && head_dim <= 160 && (int64_t(b) * int64_t(hq)) >= 64) {
+    // (only when LSE output is not requested).
+    if (out_lse == nullptr && is_bf16 != 0 && is_causal == 0 && sq <= 32 && skv <= 32 && head_dim <= 160 && (int64_t(b) * int64_t(hq)) >= 64) {
         const float scale = 1.0f / std::sqrt(float(head_dim));
         const int ratio = hq / hkv;
         cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
@@ -477,6 +476,9 @@ bool dk_fa2_fwd(
         params.k_ptr = const_cast<uint8_t*>(k_bytes + int64_t(b0) * k_stride_b * 2);
         params.v_ptr = const_cast<uint8_t*>(v_bytes + int64_t(b0) * v_stride_b * 2);
         params.o_ptr = o_bytes + int64_t(b0) * o_stride_b * 2;
+        params.softmax_lse_ptr = (out_lse != nullptr)
+            ? reinterpret_cast<void*>(out_lse + int64_t(b0) * int64_t(hq) * int64_t(sq))
+            : nullptr;
         if (d_rounded == 64) {
             if (params.is_bf16) {
                 if (params.is_causal) {
@@ -558,9 +560,46 @@ bool dk_fa2_fwd(
     (void)v; (void)v_stride_b; (void)v_stride_s; (void)v_stride_h;
     (void)out; (void)o_stride_b; (void)o_stride_s; (void)o_stride_h;
     (void)b; (void)sq; (void)skv; (void)hq; (void)hkv; (void)head_dim;
-    (void)is_bf16; (void)is_causal; (void)stream;
+    (void)out_lse; (void)is_bf16; (void)is_causal; (void)stream;
     return false;
 #endif
+}
+
+bool dk_fa2_fwd(
+    const void* q,
+    int64_t q_stride_b,
+    int64_t q_stride_s,
+    int64_t q_stride_h,
+    const void* k,
+    int64_t k_stride_b,
+    int64_t k_stride_s,
+    int64_t k_stride_h,
+    const void* v,
+    int64_t v_stride_b,
+    int64_t v_stride_s,
+    int64_t v_stride_h,
+    void* out,
+    int64_t o_stride_b,
+    int64_t o_stride_s,
+    int64_t o_stride_h,
+    int b,
+    int sq,
+    int skv,
+    int hq,
+    int hkv,
+    int head_dim,
+    int is_bf16,
+    int is_causal,
+    void* stream
+) {
+    return dk_fa2_fwd_lse(
+        q, q_stride_b, q_stride_s, q_stride_h,
+        k, k_stride_b, k_stride_s, k_stride_h,
+        v, v_stride_b, v_stride_s, v_stride_h,
+        out, o_stride_b, o_stride_s, o_stride_h,
+        nullptr,
+        b, sq, skv, hq, hkv, head_dim, is_bf16, is_causal, stream
+    );
 }
 
 // Returns required byte size for `splitkv_scratch` (`lse_accum` + `o_accum`, up to 128 splits).

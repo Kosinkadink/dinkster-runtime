@@ -12,21 +12,23 @@
 //!   (`run_windows`: streams each offloaded block over PCIe ONCE per step across all `K` windows instead of `K`x).
 
 use anyhow::{bail, Context, Result};
+use dinkster_hal::multigpu::MultiGpuCommClique;
 use dinkster_hal::{
     ComputeBackend, CudaBackend, DType, GpuEvent, ManagedWorkspace, PinnedHostBuffer,
 };
 use dinkster_kernels::{
     dk_cast_f32_to_bf16, dk_gated_residual_segmented_bf16, dk_h3_pack_audio_to_f32,
     dk_h3_patchify_video_to_f32, dk_h3_unpack_neg_audio_from_f32,
-    dk_h3_unpatchify_neg_video_from_f32, dk_pdd_head_combine_f32, dk_qk_rms_rope_split_half_bf16,
-    dk_rms_adaln_segmented_bf16, dk_rms_norm_bf16, dk_silu_f32, dk_swiglu_bf16,
-    flash_attn_bf16_checked, has_cutlass_int8, EpilogueMode, InputAct,
+    dk_h3_unpatchify_neg_video_from_f32, dk_mgpu_system_barrier, dk_pdd_head_combine_f32,
+    dk_qk_rms_rope_split_half_bf16, dk_rms_adaln_segmented_bf16, dk_rms_norm_bf16, dk_silu_f32,
+    dk_swiglu_bf16, flash_attn_bf16_checked, has_cutlass_int8, EpilogueMode, InputAct,
 };
 use dinkster_nn::{
     adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc},
-    estimate_packed_linear_bytes, exec_linear,
+    estimate_packed_linear_bytes, exec_linear, exec_usp2d_attention_bf16,
     orchestrator::{ExactFootprint, ParkableStage},
-    pack_linear, prewarm_linear, prewarm_linear_exec,
+    p2p_copy_stream_to_peer, p2p_handoff_bf16_activation, pack_linear, prewarm_linear,
+    prewarm_linear_exec,
     runtime_ext::{
         AttentionConfig, ContextWindowConfig, ContextWindowScheduler, PreparedMultimodalWindow,
         SegmentKind, SequenceLayout, SequenceSegment, StepCacheConfig, StepCacheStats,
@@ -37,7 +39,7 @@ use dinkster_nn::{
         SequentialWarmupConfig, WindowPlanLayer,
     },
     BlobBuilder, BlobSink, BlockStreamer, ExecutionContext, GpuLoraMerger, LinearScratch,
-    LinearSpec, ResidentPtrs,
+    LinearSpec, ResidentPtrs, Usp2dAttentionContext, Usp2dConfig, Usp2dScratchLayout,
 };
 use dinkster_safetensors::{LoraArchive, SafetensorsFile};
 use dinkster_samplers::{
@@ -2681,6 +2683,7 @@ pub struct MiniMaxH3Model {
     pdd_steps: usize,
     pdd_sigmas: Option<Vec<f32>>,
     active_sample_sigmas: Option<Vec<f32>>,
+    block_range: (usize, usize),
     specs: Vec<DitBlockSpec>,
     streamer: BlockStreamer,
     hook_targets: Vec<LayerTargetDesc>,
@@ -2997,6 +3000,7 @@ impl MiniMaxH3Model {
             pdd_steps,
             pdd_sigmas,
             active_sample_sigmas: None,
+            block_range: (0, NUM_LAYERS),
             specs,
             streamer,
             hook_targets,
@@ -3017,6 +3021,196 @@ impl MiniMaxH3Model {
 
     pub fn num_resident_blocks(&self) -> usize {
         self.streamer.num_resident()
+    }
+
+    #[inline]
+    pub fn block_range(&self) -> (usize, usize) {
+        self.block_range
+    }
+
+    /// Loads a contiguous DiT block shard `start_block..end_block` onto `backend` for universal
+    /// Multi-GPU Mode B (`BlockShard` / `PipelineParallel` weight splitting, including unequal
+    /// ratios across heterogeneous GPUs), sharing `<= 1.0x` total host RAM across ranks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_block_range(
+        backend: &Arc<CudaBackend>,
+        dit_ckpt: impl AsRef<Path>,
+        start_block: usize,
+        end_block: usize,
+        init_cap_s_len: usize,
+        init_max_embed_rows: usize,
+        init_max_t_slots: usize,
+        attn_cfg: &AttentionConfig,
+        prehoist_t_vals: Option<&[f32]>,
+    ) -> Result<Self> {
+        let t_load0 = Instant::now();
+        backend.bind_thread();
+        if start_block >= end_block || end_block > NUM_LAYERS {
+            bail!(
+                "MiniMaxH3Model::load_block_range: invalid range {start_block}..{end_block} (NUM_LAYERS={NUM_LAYERS})"
+            );
+        }
+        let ckpt_path = dit_ckpt.as_ref().to_path_buf();
+        let st = SafetensorsFile::open(&ckpt_path)?;
+        let adaln = AdalnBackend::from_safetensors(&st)?;
+        if let Some(t_vals) = prehoist_t_vals {
+            adaln.prehoist(backend, t_vals)?;
+        }
+
+        fn pack_dit_head_range(
+            st: &SafetensorsFile,
+            b: &mut impl BlobSink,
+        ) -> Result<(
+            LinearSpec,
+            Option<LinearSpec>,
+            usize,
+            LinearSpec,
+            Option<LinearSpec>,
+        )> {
+            let v_patch = pack_linear(st, "video_patch_proj", DType::F32, None, b)?;
+            let a_patch = if st.contains("audio_patch_proj.weight") {
+                Some(pack_linear(st, "audio_patch_proj", DType::F32, None, b)?)
+            } else {
+                None
+            };
+            let final_norm = b.push_aligned(&st.read_bf16_bytes("final_layer.norm.weight")?);
+            let v_out = pack_linear(st, "final_layer.video_out", DType::F32, None, b)?;
+            let a_out = if st.contains("final_layer.audio_out.weight") {
+                Some(pack_linear(st, "final_layer.audio_out", DType::F32, None, b)?)
+            } else {
+                None
+            };
+            Ok((v_patch, a_patch, final_norm, v_out, a_out))
+        }
+        let mut head_cap = estimate_packed_linear_bytes(&st, "video_patch_proj", DType::F32)?
+            + estimate_packed_linear_bytes(&st, "final_layer.video_out", DType::F32)?
+            + (2 << 20);
+        if st.contains("audio_patch_proj.weight") {
+            head_cap += estimate_packed_linear_bytes(&st, "audio_patch_proj", DType::F32)?;
+        }
+        if st.contains("final_layer.audio_out.weight") {
+            head_cap += estimate_packed_linear_bytes(&st, "final_layer.audio_out", DType::F32)?;
+        }
+        let (head_specs, head) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            &ckpt_path,
+            "minimax_h3.dit_head",
+            &[head_cap],
+            0,
+            |st_file, _, sw| pack_dit_head_range(st_file, sw),
+        )
+        .context("Failed to load MiniMax H3 head/final layers for block shard")?;
+        let (v_patch_spec, a_patch_spec, final_norm_off, v_out_spec, a_out_spec) =
+            head_specs.into_iter().next().unwrap();
+        let pdd_steps = (v_out_spec.out_features / VIDEO_PATCH_DIM).max(1);
+        let pdd_sigmas = parse_h3_pdd_sigmas(&st);
+        let inv_freq = st.read_f32_vec("rope.inv_freq")?;
+        let wsl = WorkspaceLayout::plan(
+            backend,
+            init_cap_s_len.max(1024),
+            init_max_embed_rows.max(1024),
+            init_max_t_slots.max(4),
+            256,
+            v_out_spec.out_features,
+            attn_cfg,
+            true,
+        );
+        let ws = ManagedWorkspace::new(backend);
+
+        let mut block_caps = Vec::with_capacity(NUM_LAYERS);
+        for bi in 0..NUM_LAYERS {
+            let pfx = format!("blocks.{bi}");
+            let est =
+                estimate_packed_linear_bytes(&st, &format!("{pfx}.attn.qkv_proj"), DType::BF16)?
+                    + estimate_packed_linear_bytes(
+                        &st,
+                        &format!("{pfx}.attn.out_proj"),
+                        DType::BF16,
+                    )?
+                    + estimate_packed_linear_bytes(&st, &format!("{pfx}.mlp.fc1"), DType::BF16)?
+                    + estimate_packed_linear_bytes(&st, &format!("{pfx}.mlp.fc2"), DType::BF16)?;
+            block_caps.push(((est + (4 << 20)) + ((2 << 20) - 1)) & !((2 << 20) - 1));
+        }
+
+        fn pack_dit_range_sink(
+            st: &SafetensorsFile,
+            i: usize,
+            b: &mut impl BlobSink,
+        ) -> Result<DitBlockSpec> {
+            let pfx = format!("blocks.{i}");
+            let norm1_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm1.weight"))?);
+            let norm2_off = b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.norm2.weight"))?);
+            let q_norm_off =
+                b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.q_norm.weight"))?);
+            let k_norm_off =
+                b.push_aligned(&st.read_bf16_bytes(&format!("{pfx}.attn.k_norm.weight"))?);
+            let qkv_proj = pack_linear(st, &format!("{pfx}.attn.qkv_proj"), DType::BF16, None, b)?;
+            let out_proj = pack_linear(st, &format!("{pfx}.attn.out_proj"), DType::BF16, None, b)?;
+            let fc1 = pack_linear(st, &format!("{pfx}.mlp.fc1"), DType::BF16, None, b)?;
+            let fc2 = pack_linear(st, &format!("{pfx}.mlp.fc2"), DType::BF16, None, b)?;
+            Ok(DitBlockSpec {
+                norm1_off,
+                norm2_off,
+                q_norm_off,
+                k_norm_off,
+                qkv_proj,
+                out_proj,
+                fc1,
+                fc2,
+            })
+        }
+
+        let (specs, streamer) = BlockStreamer::build_streaming_from_checkpoint_range(
+            backend,
+            &ckpt_path,
+            "minimax_h3.dit_blocks",
+            &block_caps,
+            start_block,
+            end_block,
+            0,
+            |st_file, i, sw| pack_dit_range_sink(st_file, i, sw),
+        )
+        .context("Failed to stream-build block-sharded MiniMax H3 DiT blocks")?;
+
+        let ext_in_ev = GpuEvent::new_on(backend)?;
+        let ext_out_ev = GpuEvent::new_on(backend)?;
+        backend.sync_all()?;
+        let load_s = t_load0.elapsed().as_secs_f64();
+
+        Ok(Self {
+            backend: Arc::clone(backend),
+            ckpt_path,
+            lora_path: None,
+            lora_strength: 1.0,
+            inv_freq,
+            adaln,
+            head,
+            parked: false,
+            v_patch_spec,
+            a_patch_spec,
+            final_norm_off,
+            v_out_spec,
+            a_out_spec,
+            pdd_steps,
+            pdd_sigmas,
+            active_sample_sigmas: None,
+            block_range: (start_block, end_block),
+            specs,
+            streamer,
+            hook_targets: Vec::new(),
+            hook_rt: None,
+            active_sample_max_sigma: None,
+            ws,
+            wsl,
+            win_storage: None,
+            prewarmed_s_lens: Vec::new(),
+            cached_geo: None,
+            cached_rope_uploaded_key: None,
+            ext_in_ev,
+            ext_out_ev,
+            load_s,
+            control_hooks: Vec::new(),
+        })
     }
 
     /// The address of the first and last layers' weights, kept on the device until the
@@ -3666,7 +3860,56 @@ impl MiniMaxH3Model {
         seq_layout: &SequenceLayout,
         attn_cfg: &AttentionConfig,
     ) -> Result<()> {
-        let sp = &specs[bi];
+        Self::exec_one_block_on_state_ext(
+            specs,
+            wsl,
+            ws,
+            hook_rt,
+            bi,
+            bi,
+            blob_ptr,
+            be,
+            h_ptr,
+            seg_ptr,
+            cos_ptr,
+            sin_ptr,
+            step_mods_base,
+            num_mod_segs,
+            s_len,
+            sigma,
+            sol_sigma_start,
+            sol_sigma_end,
+            seq_layout,
+            attn_cfg,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn exec_one_block_on_state_ext(
+        specs: &[DitBlockSpec],
+        wsl: &WorkspaceLayout,
+        ws: &dinkster_hal::VmmAllocation,
+        hook_rt: Option<&AdapterHookRuntime>,
+        local_bi: usize,
+        global_bi: usize,
+        blob_ptr: *const c_void,
+        be: &CudaBackend,
+        h_ptr: *mut c_void,
+        seg_ptr: *const i32,
+        cos_ptr: *const f32,
+        sin_ptr: *const f32,
+        step_mods_base: *const f32,
+        num_mod_segs: usize,
+        s_len: usize,
+        sigma: f32,
+        sol_sigma_start: f32,
+        sol_sigma_end: f32,
+        seq_layout: &SequenceLayout,
+        attn_cfg: &AttentionConfig,
+        usp: Option<&Usp2dAttentionContext<'_>>,
+    ) -> Result<()> {
+        let sp = &specs[local_bi];
         let s_ptr = be.compute_stream();
         let base_u8 = blob_ptr as *const u8;
         let norm_ptr = ws.ptr_offset(wsl.off_norm);
@@ -3674,7 +3917,7 @@ impl MiniMaxH3Model {
         let attn_ptr = ws.ptr_offset(wsl.off_attn);
         let hook_mid_ptr = ws.ptr_offset(wsl.off_hook_mid);
         let mlp_out_ptr = ws.ptr_offset(wsl.off_mlp_out);
-        let site_base = bi * 4;
+        let site_base = global_bi * 4;
         let scratch = LinearScratch {
             q_act_i8: ws.ptr_offset(wsl.off_qi8) as *mut i8,
             row_scales: ws.ptr_offset(wsl.off_rsc) as *mut f32,
@@ -3684,7 +3927,7 @@ impl MiniMaxH3Model {
         let (qkv_proj_scratch, out_proj_scratch) = wsl.seq_scratch(ws, s_len);
 
         let block_mod_stride = 6 * num_mod_segs * HIDDEN_SIZE;
-        let blk_mods = step_mods_base.add(bi * block_mod_stride);
+        let blk_mods = step_mods_base.add(global_bi * block_mod_stride);
         let p_stride = num_mod_segs * HIDDEN_SIZE;
         let shift_msa = blk_mods;
         let scale_msa = blk_mods.add(p_stride);
@@ -3764,29 +4007,52 @@ impl MiniMaxH3Model {
         );
 
         let _ = (sigma, sol_sigma_start, sol_sigma_end, attn_cfg);
-        let (kv_sinks, _) =
-            seq_layout.sol_sinks(dinkster_nn::runtime_ext::SinkConditioning::ExactKvAndRows);
-        let _sink_hint = dinkster_kernels::AttentionSinkHintGuard::new((kv_sinks.1 * 64) as u32);
-        dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware(
-            q_ptr,
-            s_len * QKV_DIM,
-            QKV_DIM,
-            k_ptr,
-            s_len * QKV_DIM,
-            QKV_DIM,
-            v_ptr,
-            s_len * QKV_DIM,
-            QKV_DIM,
-            attn_ptr,
-            1,
-            s_len,
-            s_len,
-            NUM_HEADS,
-            NUM_HEADS,
-            HEAD_DIM,
-            false,
-            s_ptr,
-        )?;
+        if let Some(usp_ctx) = usp {
+            exec_usp2d_attention_bf16(
+                q_ptr,
+                s_len * QKV_DIM,
+                QKV_DIM,
+                k_ptr,
+                s_len * QKV_DIM,
+                QKV_DIM,
+                v_ptr,
+                s_len * QKV_DIM,
+                QKV_DIM,
+                attn_ptr,
+                1,
+                s_len,
+                NUM_HEADS,
+                NUM_HEADS,
+                HEAD_DIM,
+                false,
+                Some(usp_ctx),
+            )?;
+        } else {
+            let (kv_sinks, _) =
+                seq_layout.sol_sinks(dinkster_nn::runtime_ext::SinkConditioning::ExactKvAndRows);
+            let _sink_hint =
+                dinkster_kernels::AttentionSinkHintGuard::new((kv_sinks.1 * 64) as u32);
+            dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware(
+                q_ptr,
+                s_len * QKV_DIM,
+                QKV_DIM,
+                k_ptr,
+                s_len * QKV_DIM,
+                QKV_DIM,
+                v_ptr,
+                s_len * QKV_DIM,
+                QKV_DIM,
+                attn_ptr,
+                1,
+                s_len,
+                s_len,
+                NUM_HEADS,
+                NUM_HEADS,
+                HEAD_DIM,
+                false,
+                s_ptr,
+            )?;
+        }
 
         let out_proj_hooked = hook_rt
             .map(|rt| rt.has_active_site_idx(site_base + 1))
@@ -5242,6 +5508,935 @@ impl MiniMaxH3Model {
         guard.finish_pass(ctx)?;
         ctx.leave_workspace_idle();
         Ok((vv, va))
+    }
+
+    /// Universal Multi-GPU Mode B (`BlockShard` / `PipelineParallel`): evaluates one single-step
+    /// velocity prediction `(vel_v, vel_a_raw)` across contiguous block shards `0..K`, `K..N` on
+    /// `stages`, transferring `[seq_len, HIDDEN_SIZE]` BF16 hidden states directly between GPUs
+    /// via `p2p_handoff_bf16_activation` (`0` bytes streamed per steady step when shards fit in
+    /// each GPU's budget, e.g. `19 GiB` DiT 100% resident across `2x 12 GiB` capped cards).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_block_sharded_velocity(
+        stages: &mut [(&MiniMaxH3Model, &mut ExecutionContext)],
+        clique: &MultiGpuCommClique,
+        p2p_fp8: bool,
+        refined_text_bf16: &[u8],
+        token_tags: &[i64],
+        video_x: &[f32],
+        audio_carried: &[f32],
+        vid_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+        aud_t: usize,
+        sigma: f32,
+        cond: &H3Conditioning,
+        attn_cfg: &AttentionConfig,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        if stages.is_empty() {
+            bail!("forward_block_sharded_velocity requires at least 1 stage");
+        }
+        if stages.len() == 1 && stages[0].0.block_range == (0, NUM_LAYERS) {
+            let (m0, ctx0) = &mut stages[0];
+            return m0.forward_raw_velocity_with_context(
+                ctx0,
+                refined_text_bf16,
+                token_tags,
+                video_x,
+                audio_carried,
+                vid_t,
+                orig_h,
+                orig_w,
+                aud_t,
+                sigma,
+                cond,
+                attn_cfg,
+            );
+        }
+        let mut expected = 0usize;
+        for (m, _) in stages.iter() {
+            if m.block_range.0 != expected {
+                bail!(
+                    "forward_block_sharded_velocity: non-contiguous block_range {:?}, expected start {expected}",
+                    m.block_range
+                );
+            }
+            expected = m.block_range.1;
+        }
+        if expected != NUM_LAYERS {
+            bail!(
+                "forward_block_sharded_velocity: stages end at {expected}, expected {NUM_LAYERS}"
+            );
+        }
+
+        let first_m = stages[0].0;
+        let v_elems = VIDEO_CHANNELS * vid_t * orig_h * orig_w;
+        let a_elems = AUDIO_CHANNELS * 2 * aud_t;
+        let align256 = |x: usize| (x + 255) & !255;
+
+        let text_len = token_tags.len();
+        let gkey = h3_cond_fingerprint(text_len, vid_t, orig_h, orig_w, aud_t, cond);
+        let geo = build_general_packed_geometry(
+            text_len,
+            vid_t,
+            orig_h,
+            orig_w,
+            aud_t,
+            cond,
+            &first_m.inv_freq,
+        );
+        let sigma_v = sigma.max(1e-6);
+        let sigma_a = time_shift_sigma(sigma_v, SHIFT_VIDEO, SHIFT_AUDIO);
+        let (unique_t, seg_ids, final_seg_ids) = build_step_seg_ids_and_unique_t(
+            &geo,
+            token_tags,
+            sigma_v,
+            sigma_a,
+            cond.visual_cond_noise_aug,
+            cond.audio_cond_noise_aug,
+        );
+        let seq_len = geo.seq_len;
+        let max_embed = geo
+            .total_video_embed_rows
+            .max(geo.total_audio_embed_rows)
+            .max(1024);
+        let num_stages = stages.len();
+        let mut prev_wsl_off_h = 0usize;
+        let mut out_pair = (Vec::new(), Vec::new());
+
+        for s_idx in 0..num_stages {
+            let wsl = {
+                let (m_cur, ctx_cur) = &mut stages[s_idx];
+                ctx_cur.backend().bind_thread();
+                ctx_cur.check_cancelled()?;
+                let has_non_int8_attn = m_cur.specs.iter().any(|b| {
+                    [&b.qkv_proj, &b.out_proj].iter().any(|sp| {
+                        !matches!(sp.encoding, dinkster_nn::LinearEncoding::Int8ConvRot { .. })
+                    })
+                });
+                let w = WorkspaceLayout::plan(
+                    ctx_cur.backend(),
+                    seq_len.max(1024),
+                    max_embed,
+                    unique_t.len().max(4),
+                    256,
+                    m_cur.v_out_spec.out_features,
+                    attn_cfg,
+                    has_non_int8_attn,
+                );
+                ctx_cur.fit_workspace(w.total_ws)?;
+                w
+            };
+
+            if s_idx > 0 {
+                let (left, right) = stages.split_at_mut(s_idx);
+                let (_, prev_ctx) = &mut left[s_idx - 1];
+                let (_, curr_ctx) = &mut right[0];
+                let src_h = prev_ctx.ws.ptr_offset(prev_wsl_off_h) as *const c_void;
+                let dst_h = curr_ctx.ws.ptr_offset(wsl.off_h);
+                unsafe {
+                    p2p_handoff_bf16_activation(
+                        clique,
+                        s_idx - 1,
+                        prev_ctx,
+                        src_h,
+                        s_idx,
+                        curr_ctx,
+                        dst_h,
+                        seq_len,
+                        HIDDEN_SIZE,
+                        p2p_fp8,
+                    )?;
+                }
+                prev_ctx.leave_workspace_idle();
+            }
+
+            let (m_cur, ctx_cur) = &mut stages[s_idx];
+            let guard = m_cur.streamer.enter_context_pass(ctx_cur, wsl.total_ws)?;
+            let cur_ws_ptr = guard.ws_ptr();
+            let be_lane = Arc::clone(ctx_cur.backend());
+            let stream = be_lane.compute_stream();
+
+            if ctx_cur.mark_prewarmed(seq_len as u64) {
+                let mlp_m = wsl.mlp_tile_m.min(seq_len);
+                for b in &m_cur.specs {
+                    for (sp, m) in [
+                        (&b.qkv_proj, seq_len),
+                        (&b.out_proj, seq_len),
+                        (&b.fc1, mlp_m),
+                        (&b.fc2, mlp_m),
+                    ] {
+                        dinkster_nn::note_linear_row_tile_scratch(&be_lane, sp, m);
+                    }
+                }
+                for sp in m_cur
+                    .specs
+                    .first()
+                    .into_iter()
+                    .flat_map(|b| [&b.qkv_proj, &b.out_proj, &b.fc1, &b.fc2])
+                {
+                    let rem_m = seq_len % wsl.mlp_tile_m;
+                    for dt in [DType::BF16, DType::F32] {
+                        dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, seq_len, dt)?;
+                        dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, mlp_m, dt)?;
+                        if rem_m > 0 {
+                            dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, rem_m, dt)?;
+                        }
+                    }
+                }
+                let _held = m_cur.streamer.hold_addresses();
+                if let Some(dummy_blob) = m_cur.streamer.any_block_or_slot_ptr() {
+                    let scratch = LinearScratch {
+                        q_act_i8: ctx_cur.ws.ptr_offset(wsl.off_qi8) as *mut i8,
+                        row_scales: ctx_cur.ws.ptr_offset(wsl.off_rsc) as *mut f32,
+                        c_i32: ctx_cur.ws.ptr_offset(wsl.off_ci32) as *mut i32,
+                        act_buf: ctx_cur.ws.ptr_offset(wsl.off_act),
+                    };
+                    unsafe {
+                        let (qkv_proj_scratch, out_proj_scratch) =
+                            wsl.seq_scratch(&ctx_cur.ws, seq_len);
+                        prewarm_linear_exec(
+                            &be_lane,
+                            &m_cur.specs[0].qkv_proj,
+                            dummy_blob,
+                            ctx_cur.ws.ptr_offset(wsl.off_norm),
+                            seq_len,
+                            DType::BF16,
+                            InputAct::None,
+                            std::ptr::null(),
+                            ctx_cur.ws.ptr_offset(wsl.off_qkv),
+                            &qkv_proj_scratch,
+                        )?;
+                        prewarm_linear_exec(
+                            &be_lane,
+                            &m_cur.specs[0].out_proj,
+                            dummy_blob,
+                            ctx_cur.ws.ptr_offset(wsl.off_attn),
+                            seq_len,
+                            DType::BF16,
+                            InputAct::None,
+                            std::ptr::null(),
+                            ctx_cur.ws.ptr_offset(wsl.off_qkv),
+                            &out_proj_scratch,
+                        )?;
+                        let mut m_rem = seq_len;
+                        while m_rem > 0 {
+                            let tm = m_rem.min(wsl.mlp_tile_m);
+                            prewarm_linear_exec(
+                                &be_lane,
+                                &m_cur.specs[0].fc1,
+                                dummy_blob,
+                                ctx_cur.ws.ptr_offset(wsl.off_norm),
+                                tm,
+                                DType::BF16,
+                                InputAct::None,
+                                std::ptr::null(),
+                                ctx_cur.ws.ptr_offset(wsl.off_qkv),
+                                &scratch,
+                            )?;
+                            prewarm_linear_exec(
+                                &be_lane,
+                                &m_cur.specs[0].fc2,
+                                dummy_blob,
+                                ctx_cur.ws.ptr_offset(wsl.off_qkv),
+                                tm,
+                                DType::BF16,
+                                InputAct::SwiGlu,
+                                std::ptr::null(),
+                                ctx_cur.ws.ptr_offset(wsl.off_norm),
+                                &scratch,
+                            )?;
+                            m_rem -= tm;
+                        }
+                    }
+                }
+            }
+
+            let off_v_stage = wsl.off_act;
+            let off_a_stage = align256(off_v_stage + v_elems * 4);
+            let (block_mods, final_mods) = m_cur.adaln.eval_step_mods(&be_lane, &unique_t)?;
+            ctx_cur.ws.upload_slice(wsl.off_seg_ids, &seg_ids, stream)?;
+            if !ctx_cur.check_or_set_uploaded_key(cur_ws_ptr, gkey) {
+                ctx_cur.ws.upload_slice(wsl.off_cos, &geo.cos_tab, stream)?;
+                ctx_cur.ws.upload_slice(wsl.off_sin, &geo.sin_tab, stream)?;
+            }
+            ctx_cur
+                .ws
+                .upload_slice(wsl.off_step_mods, &block_mods, stream)?;
+
+            if s_idx == 0 {
+                ctx_cur.ws.upload_slice(off_v_stage, video_x, stream)?;
+                if a_elems > 0 {
+                    ctx_cur
+                        .ws
+                        .upload_slice(off_a_stage, audio_carried, stream)?;
+                }
+                let vx_dev = ctx_cur.ws.ptr_offset(off_v_stage);
+                let ax_dev = if a_elems > 0 {
+                    ctx_cur.ws.ptr_offset(off_a_stage)
+                } else {
+                    std::ptr::null_mut()
+                };
+                unsafe {
+                    m_cur.embed_and_pack_into_device_with_ws(
+                        &be_lane,
+                        &ctx_cur.ws,
+                        &wsl,
+                        &geo,
+                        refined_text_bf16,
+                        vx_dev,
+                        vid_t,
+                        orig_h,
+                        orig_w,
+                        ax_dev,
+                        aud_t,
+                        DType::F32,
+                        ctx_cur.ws.ptr_offset(wsl.off_h),
+                    )?;
+                }
+            }
+
+            let _legacy_attn_guard = attn_cfg.install_fallback_guard_if_unset();
+            let num_mod_segs = 3 * unique_t.len();
+            let start_blk = m_cur.block_range.0;
+            let graph_sig = Some(
+                ((seq_len as u64) << 16)
+                    | ((num_mod_segs as u64) << 2)
+                    | ((start_blk as u64) << 40),
+            );
+            let specs_ref = &m_cur.specs;
+            let layout_ref = &geo.layout;
+            let ws_ptr_raw = &ctx_cur.ws as *const ManagedWorkspace;
+            m_cur
+                .streamer
+                .run_all_in_context_pass(&guard, ctx_cur, graph_sig, |bi, blob_ptr, be| unsafe {
+                    let ws_ref = &*ws_ptr_raw;
+                    Self::exec_one_block_on_state_ext(
+                        specs_ref,
+                        &wsl,
+                        ws_ref,
+                        None,
+                        bi,
+                        start_blk + bi,
+                        blob_ptr,
+                        be,
+                        ws_ref.ptr_offset(wsl.off_h),
+                        ws_ref.ptr_offset(wsl.off_seg_ids) as *const i32,
+                        ws_ref.ptr_offset(wsl.off_cos) as *const f32,
+                        ws_ref.ptr_offset(wsl.off_sin) as *const f32,
+                        ws_ref.ptr_offset(wsl.off_step_mods) as *const f32,
+                        num_mod_segs,
+                        seq_len,
+                        sigma,
+                        0.0,
+                        1.0,
+                        layout_ref,
+                        attn_cfg,
+                        None,
+                    )
+                })?;
+
+            if s_idx + 1 == num_stages {
+                let vx_dev = ctx_cur.ws.ptr_offset(off_v_stage);
+                let ax_dev = if a_elems > 0 {
+                    ctx_cur.ws.ptr_offset(off_a_stage)
+                } else {
+                    std::ptr::null_mut()
+                };
+                unsafe {
+                    m_cur.run_final_layer_to_device_with_ws(
+                        &be_lane,
+                        &ctx_cur.ws,
+                        &wsl,
+                        &geo,
+                        ctx_cur.ws.ptr_offset(wsl.off_h),
+                        &final_mods,
+                        &final_seg_ids,
+                        unique_t.len(),
+                        vid_t,
+                        orig_h,
+                        orig_w,
+                        aud_t,
+                        sigma,
+                        vx_dev,
+                        ax_dev,
+                        DType::F32,
+                    )?;
+                }
+                let vv = ctx_cur.ws.download_vec::<f32>(off_v_stage, v_elems)?;
+                let va = if a_elems > 0 {
+                    ctx_cur.ws.download_vec::<f32>(off_a_stage, a_elems)?
+                } else {
+                    Vec::new()
+                };
+                guard.finish_pass(ctx_cur)?;
+                ctx_cur.leave_workspace_idle();
+                out_pair = (vv, va);
+            } else {
+                be_lane.sync_compute()?;
+                drop(guard);
+                prev_wsl_off_h = wsl.off_h;
+            }
+        }
+        Ok(out_pair)
+    }
+
+    /// Universal Multi-GPU Mode C (`1x`-Host-RAM `2D USP`: `Ulysses` `AllToAll` x Overlapped
+    /// `LSE Ring Attention` + optional `FP8 E4M3` P2P compression): partitions sequence tokens
+    /// across `ranks_and_ctxs` (`world_size = ulysses_degree * ring_degree`) so every rank runs
+    /// all 50 DiT blocks on `1 / P` tokens simultaneously while sharing `1x` `Arc<SharedHostWeights>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_usp2d_velocity(
+        ranks_and_ctxs: &mut [(&MiniMaxH3Model, &mut ExecutionContext)],
+        clique: &MultiGpuCommClique,
+        usp_cfg: Usp2dConfig,
+        refined_text_bf16: &[u8],
+        token_tags: &[i64],
+        video_x: &[f32],
+        audio_carried: &[f32],
+        vid_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+        aud_t: usize,
+        sigma: f32,
+        cond: &H3Conditioning,
+        attn_cfg: &AttentionConfig,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let p = usp_cfg.world_size();
+        if ranks_and_ctxs.len() != p || clique.world_size() != p {
+            bail!(
+                "forward_usp2d_velocity: ranks={}, clique={}, usp_cfg.world_size()={p} must all match",
+                ranks_and_ctxs.len(),
+                clique.world_size()
+            );
+        }
+        if p <= 1 {
+            let (m0, ctx0) = &mut ranks_and_ctxs[0];
+            return m0.forward_raw_velocity_with_context(
+                ctx0,
+                refined_text_bf16,
+                token_tags,
+                video_x,
+                audio_carried,
+                vid_t,
+                orig_h,
+                orig_w,
+                aud_t,
+                sigma,
+                cond,
+                attn_cfg,
+            );
+        }
+
+        let first_m = ranks_and_ctxs[0].0;
+        let v_elems = VIDEO_CHANNELS * vid_t * orig_h * orig_w;
+        let a_elems = AUDIO_CHANNELS * 2 * aud_t;
+        let align256 = |x: usize| (x + 255) & !255;
+
+        let text_len = token_tags.len();
+        let geo = build_general_packed_geometry(
+            text_len,
+            vid_t,
+            orig_h,
+            orig_w,
+            aud_t,
+            cond,
+            &first_m.inv_freq,
+        );
+        let sigma_v = sigma.max(1e-6);
+        let sigma_a = time_shift_sigma(sigma_v, SHIFT_VIDEO, SHIFT_AUDIO);
+        let (unique_t, seg_ids, final_seg_ids) = build_step_seg_ids_and_unique_t(
+            &geo,
+            token_tags,
+            sigma_v,
+            sigma_a,
+            cond.visual_cond_noise_aug,
+            cond.audio_cond_noise_aug,
+        );
+        let seq_len = geo.seq_len;
+        let (s_padded, s_local, _) = usp_cfg.partition_seq(seq_len);
+        if s_local * HIDDEN_SIZE * 2 > clique.large_cap_bytes() {
+            bail!(
+                "forward_usp2d_velocity: s_local={} hidden bytes exceeds clique.large_cap_bytes()={}",
+                s_local,
+                clique.large_cap_bytes()
+            );
+        }
+
+        let mut seg_ids_padded = vec![0i32; s_padded];
+        seg_ids_padded[..seq_len].copy_from_slice(&seg_ids);
+        let rope_pairs = ROT_DIM / 2;
+        let mut cos_padded = vec![1.0f32; s_padded * rope_pairs];
+        let mut sin_padded = vec![0.0f32; s_padded * rope_pairs];
+        cos_padded[..seq_len * rope_pairs].copy_from_slice(&geo.cos_tab);
+        sin_padded[..seq_len * rope_pairs].copy_from_slice(&geo.sin_tab);
+
+        let max_embed = geo
+            .total_video_embed_rows
+            .max(geo.total_audio_embed_rows)
+            .max(1024);
+
+        let cpu_ready_bar = std::sync::Barrier::new(p);
+        let cpu_done_bar = std::sync::Barrier::new(p);
+        let rank_results: Vec<Result<Option<(Vec<f32>, Vec<f32>)>>> = std::thread::scope(|s| {
+            let geo_ref = &geo;
+            let unique_t_ref = &unique_t;
+            let seg_pad_ref = &seg_ids_padded;
+            let cos_pad_ref = &cos_padded;
+            let sin_pad_ref = &sin_padded;
+            let final_seg_ref = &final_seg_ids;
+            let ready_bar_ref = &cpu_ready_bar;
+            let done_bar_ref = &cpu_done_bar;
+            let mut handles = Vec::with_capacity(p);
+
+            for (rank, (m_ref, ctx_ref)) in ranks_and_ctxs.iter_mut().enumerate() {
+                let m_cur = *m_ref;
+                let ctx_cur: &mut ExecutionContext = *ctx_ref;
+                handles.push(s.spawn(move || -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+                    ctx_cur.backend().bind_thread();
+                    ctx_cur.check_cancelled()?;
+                    let has_non_int8_attn = m_cur.specs.iter().any(|b| {
+                        [&b.qkv_proj, &b.out_proj].iter().any(|sp| {
+                            !matches!(sp.encoding, dinkster_nn::LinearEncoding::Int8ConvRot { .. })
+                        })
+                    });
+                    let cap_s = if rank == 0 {
+                        seq_len.max(s_local).max(1024)
+                    } else {
+                        s_local.max(1024)
+                    };
+                    let wsl = WorkspaceLayout::plan(
+                        ctx_cur.backend(),
+                        cap_s,
+                        max_embed,
+                        unique_t_ref.len().max(4),
+                        256,
+                        m_cur.v_out_spec.out_features,
+                        attn_cfg,
+                        has_non_int8_attn,
+                    );
+                    let usp_scratch = Usp2dScratchLayout::plan(
+                        wsl.total_ws,
+                        usp_cfg,
+                        1,
+                        seq_len,
+                        NUM_HEADS,
+                        HEAD_DIM,
+                    );
+                    let off_h_full = align256(wsl.total_ws + usp_scratch.total_bytes);
+                    let total_ws = if rank == 0 {
+                        align256(off_h_full + s_padded * HIDDEN_SIZE * 2)
+                    } else {
+                        off_h_full
+                    };
+
+                    let guard = m_cur.streamer.enter_context_pass(ctx_cur, total_ws)?;
+                    let be_lane = Arc::clone(ctx_cur.backend());
+                    let stream = be_lane.compute_stream();
+
+                    if ctx_cur.mark_prewarmed(((s_local as u64) << 32) | 0x5553_5032) {
+                        let mlp_m = wsl.mlp_tile_m.min(s_local);
+                        for b in &m_cur.specs {
+                            for (sp, m) in [
+                                (&b.qkv_proj, s_local),
+                                (&b.out_proj, s_local),
+                                (&b.fc1, mlp_m),
+                                (&b.fc2, mlp_m),
+                            ] {
+                                dinkster_nn::note_linear_row_tile_scratch(&be_lane, sp, m);
+                            }
+                        }
+                        for sp in m_cur
+                            .specs
+                            .first()
+                            .into_iter()
+                            .flat_map(|b| [&b.qkv_proj, &b.out_proj, &b.fc1, &b.fc2])
+                        {
+                            let rem_m = s_local % wsl.mlp_tile_m;
+                            for dt in [DType::BF16, DType::F32] {
+                                dinkster_nn::reserve_linear_kernel_scratch(
+                                    &be_lane, sp, s_local, dt,
+                                )?;
+                                dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, mlp_m, dt)?;
+                                if rem_m > 0 {
+                                    dinkster_nn::reserve_linear_kernel_scratch(
+                                        &be_lane, sp, rem_m, dt,
+                                    )?;
+                                }
+                            }
+                        }
+                        let _held = m_cur.streamer.hold_addresses();
+                        if let Some(dummy_blob) = m_cur.streamer.any_block_or_slot_ptr() {
+                            let scratch = LinearScratch {
+                                q_act_i8: ctx_cur.ws.ptr_offset(wsl.off_qi8) as *mut i8,
+                                row_scales: ctx_cur.ws.ptr_offset(wsl.off_rsc) as *mut f32,
+                                c_i32: ctx_cur.ws.ptr_offset(wsl.off_ci32) as *mut i32,
+                                act_buf: ctx_cur.ws.ptr_offset(wsl.off_act),
+                            };
+                            unsafe {
+                                let (qkv_proj_scratch, out_proj_scratch) =
+                                    wsl.seq_scratch(&ctx_cur.ws, s_local);
+                                prewarm_linear_exec(
+                                    &be_lane,
+                                    &m_cur.specs[0].qkv_proj,
+                                    dummy_blob,
+                                    ctx_cur.ws.ptr_offset(wsl.off_norm),
+                                    s_local,
+                                    DType::BF16,
+                                    InputAct::None,
+                                    std::ptr::null(),
+                                    ctx_cur.ws.ptr_offset(wsl.off_qkv),
+                                    &qkv_proj_scratch,
+                                )?;
+                                prewarm_linear_exec(
+                                    &be_lane,
+                                    &m_cur.specs[0].out_proj,
+                                    dummy_blob,
+                                    ctx_cur.ws.ptr_offset(wsl.off_attn),
+                                    s_local,
+                                    DType::BF16,
+                                    InputAct::None,
+                                    std::ptr::null(),
+                                    ctx_cur.ws.ptr_offset(wsl.off_qkv),
+                                    &out_proj_scratch,
+                                )?;
+                                let mut m_rem = s_local;
+                                while m_rem > 0 {
+                                    let tm = m_rem.min(wsl.mlp_tile_m);
+                                    prewarm_linear_exec(
+                                        &be_lane,
+                                        &m_cur.specs[0].fc1,
+                                        dummy_blob,
+                                        ctx_cur.ws.ptr_offset(wsl.off_norm),
+                                        tm,
+                                        DType::BF16,
+                                        InputAct::None,
+                                        std::ptr::null(),
+                                        ctx_cur.ws.ptr_offset(wsl.off_qkv),
+                                        &scratch,
+                                    )?;
+                                    prewarm_linear_exec(
+                                        &be_lane,
+                                        &m_cur.specs[0].fc2,
+                                        dummy_blob,
+                                        ctx_cur.ws.ptr_offset(wsl.off_qkv),
+                                        tm,
+                                        DType::BF16,
+                                        InputAct::SwiGlu,
+                                        std::ptr::null(),
+                                        ctx_cur.ws.ptr_offset(wsl.off_norm),
+                                        &scratch,
+                                    )?;
+                                    m_rem -= tm;
+                                }
+                            }
+                        }
+                    }
+
+                    let (block_mods, final_mods) =
+                        m_cur.adaln.eval_step_mods(&be_lane, unique_t_ref)?;
+                    let tok_start = rank * s_local;
+                    let tok_end = tok_start + s_local;
+                    ctx_cur.ws.upload_slice(
+                        wsl.off_seg_ids,
+                        &seg_pad_ref[tok_start..tok_end],
+                        stream,
+                    )?;
+                    // Always upload rank-local RoPE slice (`s_local` tokens) and invalidate single-GPU RoPE tag.
+                    let _ = ctx_cur.check_or_set_uploaded_key(guard.ws_ptr(), u64::MAX - (rank as u64));
+                    ctx_cur.ws.upload_slice(
+                        wsl.off_cos,
+                        &cos_pad_ref[tok_start * rope_pairs..tok_end * rope_pairs],
+                        stream,
+                    )?;
+                    ctx_cur.ws.upload_slice(
+                        wsl.off_sin,
+                        &sin_pad_ref[tok_start * rope_pairs..tok_end * rope_pairs],
+                        stream,
+                    )?;
+                    ctx_cur
+                        .ws
+                        .upload_slice(wsl.off_step_mods, &block_mods, stream)?;
+
+                    let off_v_stage = wsl.off_act;
+                    let off_a_stage = align256(off_v_stage + v_elems * 4);
+                    let slice_bytes = s_local * HIDDEN_SIZE * 2;
+                    let (bar_seq, bar_ready) = clique.barrier_ptrs(rank);
+
+                    // 1. Rank 0 embeds full `[seq_len, HIDDEN_SIZE]`, pads tail to `s_padded`, and
+                    //    scatters each rank's `[s_local, HIDDEN_SIZE]` slice via P2P.
+                    if rank == 0 {
+                        ctx_cur.ws.upload_slice(off_v_stage, video_x, stream)?;
+                        if a_elems > 0 {
+                            ctx_cur
+                                .ws
+                                .upload_slice(off_a_stage, audio_carried, stream)?;
+                        }
+                        let vx_dev = ctx_cur.ws.ptr_offset(off_v_stage);
+                        let ax_dev = if a_elems > 0 {
+                            ctx_cur.ws.ptr_offset(off_a_stage)
+                        } else {
+                            std::ptr::null_mut()
+                        };
+                        unsafe {
+                            if s_padded > seq_len {
+                                dinkster_hal::memset_async(
+                                    ctx_cur
+                                        .ws
+                                        .ptr_offset(off_h_full + seq_len * HIDDEN_SIZE * 2),
+                                    0,
+                                    (s_padded - seq_len) * HIDDEN_SIZE * 2,
+                                    stream,
+                                )?;
+                            }
+                            m_cur.embed_and_pack_into_device_with_ws(
+                                &be_lane,
+                                &ctx_cur.ws,
+                                &wsl,
+                                geo_ref,
+                                refined_text_bf16,
+                                vx_dev,
+                                vid_t,
+                                orig_h,
+                                orig_w,
+                                ax_dev,
+                                aud_t,
+                                DType::F32,
+                                ctx_cur.ws.ptr_offset(off_h_full),
+                            )?;
+                            dinkster_hal::d2d_copy_async(
+                                ctx_cur.ws.ptr_offset(wsl.off_h),
+                                ctx_cur.ws.ptr_offset(off_h_full) as *const c_void,
+                                slice_bytes,
+                                stream,
+                            )?;
+                            for peer_r in 1..p {
+                                p2p_copy_stream_to_peer(
+                                    clique,
+                                    clique.large_rank_ptr(peer_r),
+                                    clique.backend(peer_r),
+                                    ctx_cur
+                                        .ws
+                                        .ptr_offset(off_h_full + peer_r * slice_bytes)
+                                        as *const c_void,
+                                    &be_lane,
+                                    slice_bytes,
+                                    stream,
+                                    None,
+                                )?;
+                            }
+                        }
+                    }
+
+                    // Allocate `Usp2dAttentionContext` events BEFORE entering any cross-rank GPU
+                    // spin-barrier so no rank calls `cudaEventCreate` / driver APIs while a sibling
+                    // stream on the same physical GPU is spinning in `dk_mgpu_system_barrier`.
+                    let ws_base = ctx_cur.ws.ptr_offset(0) as *mut u8;
+                    let usp_ctx = Usp2dAttentionContext::new(
+                        clique,
+                        &be_lane,
+                        usp_cfg,
+                        rank,
+                        seq_len,
+                        ws_base,
+                        &usp_scratch,
+                    )?;
+                    ready_bar_ref.wait();
+
+                    unsafe {
+                        dk_mgpu_system_barrier(
+                            bar_seq,
+                            bar_ready,
+                            rank as i32,
+                            p as i32,
+                            stream,
+                        );
+                        if rank > 0 {
+                            dinkster_hal::d2d_copy_async(
+                                ctx_cur.ws.ptr_offset(wsl.off_h),
+                                clique.large_rank_ptr(rank) as *const c_void,
+                                slice_bytes,
+                                stream,
+                            )?;
+                        }
+                        dk_mgpu_system_barrier(
+                            bar_seq,
+                            bar_ready,
+                            rank as i32,
+                            p as i32,
+                            stream,
+                        );
+                    }
+
+                    // 2. Run all 50 DiT blocks on `s_local` tokens with `exec_usp2d_attention_bf16`.
+                    let _legacy_attn_guard = attn_cfg.install_fallback_guard_if_unset();
+                    let num_mod_segs = 3 * unique_t_ref.len();
+                    let specs_ref = &m_cur.specs;
+                    let layout_ref = &geo_ref.layout;
+                    let ws_ptr_raw = &ctx_cur.ws as *const ManagedWorkspace;
+                    m_cur.streamer.run_all_in_context_pass(
+                        &guard,
+                        ctx_cur,
+                        None,
+                        |bi, blob_ptr, be| unsafe {
+                            let ws_ref = &*ws_ptr_raw;
+                            Self::exec_one_block_on_state_ext(
+                                specs_ref,
+                                &wsl,
+                                ws_ref,
+                                None,
+                                bi,
+                                bi,
+                                blob_ptr,
+                                be,
+                                ws_ref.ptr_offset(wsl.off_h),
+                                ws_ref.ptr_offset(wsl.off_seg_ids) as *const i32,
+                                ws_ref.ptr_offset(wsl.off_cos) as *const f32,
+                                ws_ref.ptr_offset(wsl.off_sin) as *const f32,
+                                ws_ref.ptr_offset(wsl.off_step_mods) as *const f32,
+                                num_mod_segs,
+                                s_local,
+                                sigma,
+                                0.0,
+                                1.0,
+                                layout_ref,
+                                attn_cfg,
+                                Some(&usp_ctx),
+                            )
+                        },
+                    )?;
+
+                    // 3. Gather `[s_local, HIDDEN_SIZE]` slices back to Rank 0's `off_h_full`.
+                    let valid_rows = seq_len.saturating_sub(rank * s_local).min(s_local);
+                    let valid_bytes = valid_rows * HIDDEN_SIZE * 2;
+                    unsafe {
+                        if rank == 0 {
+                            if valid_bytes > 0 {
+                                dinkster_hal::d2d_copy_async(
+                                    ctx_cur.ws.ptr_offset(off_h_full),
+                                    ctx_cur.ws.ptr_offset(wsl.off_h) as *const c_void,
+                                    valid_bytes,
+                                    stream,
+                                )?;
+                            }
+                        } else if valid_bytes > 0 {
+                            dinkster_hal::d2d_copy_async(
+                                clique.large_rank_ptr(rank),
+                                ctx_cur.ws.ptr_offset(wsl.off_h) as *const c_void,
+                                valid_bytes,
+                                stream,
+                            )?;
+                        }
+                        dk_mgpu_system_barrier(
+                            bar_seq,
+                            bar_ready,
+                            rank as i32,
+                            p as i32,
+                            stream,
+                        );
+                        if rank == 0 {
+                            for peer_r in 1..p {
+                                let peer_valid =
+                                    seq_len.saturating_sub(peer_r * s_local).min(s_local);
+                                if peer_valid > 0 {
+                                    // Pull from `clique.large_rank_ptr(peer_r)` into Rank 0's local
+                                    // `off_h_full`: on direct-P2P hosts `cuMemcpyPeerAsync` runs on
+                                    // Rank 0's `stream`; on non-P2P hosts `large_rank_ptr(peer_r)`
+                                    // is a coherent portable mapped buffer so passing `&be_lane` as
+                                    // `src_be` queues async `cudaMemcpyHostToDevice` on `stream`
+                                    // with `0` `cudaEventCreate` calls while peers wait in barrier!
+                                    let eff_src_be = if clique.has_direct_p2p() {
+                                        clique.backend(peer_r)
+                                    } else {
+                                        &be_lane
+                                    };
+                                    p2p_copy_stream_to_peer(
+                                        clique,
+                                        ctx_cur
+                                            .ws
+                                            .ptr_offset(off_h_full + peer_r * slice_bytes),
+                                        &be_lane,
+                                        clique.large_rank_ptr(peer_r) as *const c_void,
+                                        eff_src_be,
+                                        peer_valid * HIDDEN_SIZE * 2,
+                                        stream,
+                                        None,
+                                    )?;
+                                }
+                            }
+                        }
+                        dk_mgpu_system_barrier(
+                            bar_seq,
+                            bar_ready,
+                            rank as i32,
+                            p as i32,
+                            stream,
+                        );
+                    }
+                    be_lane.sync_compute()?;
+                    done_bar_ref.wait();
+
+                    if rank == 0 {
+                        let vx_dev = ctx_cur.ws.ptr_offset(off_v_stage);
+                        let ax_dev = if a_elems > 0 {
+                            ctx_cur.ws.ptr_offset(off_a_stage)
+                        } else {
+                            std::ptr::null_mut()
+                        };
+                        unsafe {
+                            m_cur.run_final_layer_to_device_with_ws(
+                                &be_lane,
+                                &ctx_cur.ws,
+                                &wsl,
+                                geo_ref,
+                                ctx_cur.ws.ptr_offset(off_h_full),
+                                &final_mods,
+                                final_seg_ref,
+                                unique_t_ref.len(),
+                                vid_t,
+                                orig_h,
+                                orig_w,
+                                aud_t,
+                                sigma,
+                                vx_dev,
+                                ax_dev,
+                                DType::F32,
+                            )?;
+                        }
+                        let vv = ctx_cur.ws.download_vec::<f32>(off_v_stage, v_elems)?;
+                        let va = if a_elems > 0 {
+                            ctx_cur.ws.download_vec::<f32>(off_a_stage, a_elems)?
+                        } else {
+                            Vec::new()
+                        };
+                        guard.finish_pass(ctx_cur)?;
+                        ctx_cur.leave_workspace_idle();
+                        Ok(Some((vv, va)))
+                    } else {
+                        be_lane.sync_compute()?;
+                        guard.finish_pass(ctx_cur)?;
+                        ctx_cur.leave_workspace_idle();
+                        Ok(None)
+                    }
+                }));
+            }
+
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(r) => r,
+                    Err(_) => bail!("MiniMax-H3 2D USP rank worker panicked"),
+                })
+                .collect()
+        });
+
+        let mut rank0_out = None;
+        for (r, res) in rank_results.into_iter().enumerate() {
+            let val = res?;
+            if r == 0 {
+                rank0_out = val;
+            }
+        }
+        rank0_out.context("forward_usp2d_velocity: missing rank 0 output")
     }
 
     /// Runs full `res_multistep` denoising over `sigmas` on an explicit per-workflow

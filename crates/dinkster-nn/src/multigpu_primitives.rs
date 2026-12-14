@@ -1,0 +1,1646 @@
+//! Universal Multi-GPU Primitives (`dinkster-nn::multigpu_primitives`).
+//!
+//! Provides model-agnostic multi-GPU building blocks on top of `WeightArena`, `SharedHostWeights`,
+//! `ExecutionContext`, and `MultiGpuCommClique` so every model family writes ONE single-GPU
+//! forward implementation with zero bespoke `*MultiGpuEngine` forks:
+//!
+//! 1. **Tensor Parallelism (`TP = 2, 4, 8`) on `WeightArena`**:
+//!    - `TpShardConfig`, `LinearShardMode::{Replicated, ColShard, RowShardAllReduce}`,
+//!      `estimate_sharded_linear_bytes`, `pack_linear_sharded`, `pack_combined_linears_sharded`,
+//!      `allreduce_tp_sum_bf16`, and `exec_linear_row_tp`.
+//! 2. **Pipeline / Block-Range Activation Handoff (`PipelineParallel` / `BlockShard`)**:
+//!    - `p2p_handoff_bytes_async` and `p2p_handoff_bf16_optional_fp8` transferring hidden states
+//!      directly between shard ranks (`0..K -> K..N`) in either lossless raw bytes or `~1.94x`
+//!      compressed `FP8 E4M3` (+ per-vector scale).
+//! 3. **2D Unified Sequence Parallelism (`2D USP`: `Ulysses` `AllToAll` x Overlapped `LSE Ring`)**:
+//!    - `Usp2dConfig`, `Usp2dScratchLayout`, `Usp2dAttentionContext`, and
+//!      `exec_usp2d_attention_bf16` supporting arbitrary `(ulysses_degree, ring_degree)` meshes
+//!      (`(2, 1)`, `(1, 2)`, `(2, 2)`, etc.) in both lossless `BF16` and `FP8 E4M3` P2P,
+//!      overlapping async `dma_stream` Ring KV P2P transfers behind CuTe FlashAttention-2 LSE
+//!      compute with exact `skv_valid` tail-padding exclusion for arbitrary sequence lengths.
+//! 4. **Universal Parallel Chunk / Tile / Window Workgroup Scatter-Gather**:
+//!    - `run_parallel_work_items` scheduling independent chunks/tiles/windows dynamically across
+//!      `P` `(ModelRef, &mut ExecutionContext)` GPU workers sharing `1x` `Arc<SharedHostWeights>`.
+
+use crate::{
+    estimate_packed_linear_bytes, exec_linear, note_linear_row_tile_scratch,
+    pack_combined_linears_col_sharded, pack_linear, pack_linear_row_sharded, BlobSink, DType,
+    EpilogueMode, ExecutionContext, InputAct, LinearEncoding, LinearScratch, LinearSpec,
+};
+use anyhow::{bail, Result};
+use dinkster_hal::multigpu::MultiGpuCommClique;
+use dinkster_hal::{d2d_copy_async, CudaBackend, GpuEvent, PinnedHostBuffer};
+use dinkster_kernels::{
+    dk_copy_2d_strided_bf16, dk_lse_ring_update_bf16_checked, dk_mgpu_allreduce_1cta_bf16,
+    dk_mgpu_allreduce_1cta_f32_to_bf16_checked, dk_mgpu_reduce_peers_bf16,
+    dk_mgpu_reduce_peers_f32_to_bf16_checked, dk_mgpu_system_barrier,
+    dk_p2p_pack_bf16_to_fp8_checked, dk_p2p_unpack_fp8_to_bf16_checked,
+    dk_ulysses_scatter_heads_to_seq_p2p_bf16, dk_ulysses_scatter_heads_to_seq_p2p_fp8_checked,
+    dk_ulysses_scatter_seq_to_heads_p2p_bf16, dk_ulysses_scatter_seq_to_heads_p2p_fp8_checked,
+    flash_attn_bf16_lse_strided_out_checked, flash_attn_bf16_strided_out_checked,
+    p2p_fp8_packed_bytes,
+};
+use dinkster_safetensors::SafetensorsFile;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+#[inline]
+fn align256(x: usize) -> usize {
+    (x + 255) & !255
+}
+
+// ============================================================================
+// 1. Tensor Parallelism (`TP`) Column / Row Weight Sharding & P2P AllReduce
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TpShardConfig {
+    pub rank: usize,
+    pub world_size: usize,
+}
+
+impl TpShardConfig {
+    pub fn new(rank: usize, world_size: usize) -> Result<Self> {
+        if world_size == 0 || world_size > 8 || rank >= world_size {
+            bail!(
+                "Invalid TpShardConfig: rank={rank}, world_size={world_size} (expected 0 <= rank < world_size <= 8)"
+            );
+        }
+        Ok(Self { rank, world_size })
+    }
+
+    #[inline]
+    pub fn is_sharded(&self) -> bool {
+        self.world_size > 1
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinearShardMode {
+    Replicated,
+    ColShard,
+    RowShardAllReduce,
+}
+
+/// Estimates packed byte capacity for a sharded linear layer on one `TP` rank.
+pub fn estimate_sharded_linear_bytes(
+    st: &SafetensorsFile,
+    prefix: &str,
+    compute_dtype: DType,
+    mode: LinearShardMode,
+    world_size: usize,
+) -> Result<usize> {
+    let full = estimate_packed_linear_bytes(st, prefix, compute_dtype)?;
+    if world_size <= 1 || mode == LinearShardMode::Replicated {
+        return Ok(full);
+    }
+    // Add 64 KiB slack for replicated per-output-channel scales/biases on `RowShardAllReduce`
+    // and 256-byte sub-blob alignment.
+    Ok((full / world_size) + (64 << 10))
+}
+
+/// Packs a single linear layer according to `mode` and `tp` directly into a `WeightArena` blob.
+pub fn pack_linear_sharded(
+    st: &SafetensorsFile,
+    prefix: &str,
+    compute_dtype: DType,
+    mode: LinearShardMode,
+    tp: TpShardConfig,
+    builder: &mut impl BlobSink,
+) -> Result<LinearSpec> {
+    if !tp.is_sharded() || mode == LinearShardMode::Replicated {
+        return pack_linear(st, prefix, compute_dtype, None, builder);
+    }
+    match mode {
+        LinearShardMode::Replicated => pack_linear(st, prefix, compute_dtype, None, builder),
+        LinearShardMode::ColShard => pack_combined_linears_col_sharded(
+            st,
+            &[prefix],
+            tp.rank,
+            tp.world_size,
+            compute_dtype,
+            builder,
+        ),
+        LinearShardMode::RowShardAllReduce => pack_linear_row_sharded(
+            st,
+            prefix,
+            tp.rank,
+            tp.world_size,
+            compute_dtype,
+            builder,
+        ),
+    }
+}
+
+/// Packs fused sibling column-sharded linears (`[q_proj, k_proj, v_proj]` or `[gate_proj, up_proj]`)
+/// slicing each sibling into `tp.rank`'s contiguous `1 / tp.world_size` output slice.
+pub fn pack_combined_linears_sharded(
+    st: &SafetensorsFile,
+    prefixes: &[&str],
+    compute_dtype: DType,
+    tp: TpShardConfig,
+    builder: &mut impl BlobSink,
+) -> Result<LinearSpec> {
+    pack_combined_linears_col_sharded(
+        st,
+        prefixes,
+        tp.rank,
+        tp.world_size,
+        compute_dtype,
+        builder,
+    )
+}
+
+/// Universal `CUgraph`-capturable P2P `AllReduce` sum (`+ optional residual_bf16`) across all
+/// `clique.world_size()` ranks for arbitrary `count` BF16 elements:
+/// - Uses 1-CTA low-latency ring `dk_mgpu_allreduce_1cta_bf16` when `count <= small_ring_stride_elems`.
+/// - Uses tiled multi-CTA P2P `dk_mgpu_reduce_peers_bf16` over `clique.large_ptrs_dev()` for larger
+///   prefill / prompt-encoding activations.
+/// - Note: when `local_src == clique.large_rank_ptr(rank)` and `count * 2 <= clique.large_cap_bytes()`,
+///   skips the local D2D staging copy (`0` extra memory traffic!).
+pub unsafe fn allreduce_tp_sum_bf16(
+    be: &CudaBackend,
+    clique: &MultiGpuCommClique,
+    rank: usize,
+    local_src: *const c_void,
+    residual_bf16: *const c_void,
+    out_bf16: *mut c_void,
+    count: usize,
+) -> Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let world_size = clique.world_size();
+    let stream = be.compute_stream();
+    if world_size <= 1 {
+        if out_bf16 as *const c_void != local_src {
+            d2d_copy_async(out_bf16, local_src, count * 2, stream)?;
+        }
+        if !residual_bf16.is_null() {
+            dinkster_kernels::dk_add_inplace_bf16(out_bf16, residual_bf16, count as i64, stream);
+        }
+        return Ok(());
+    }
+
+    if count <= clique.small_ring_stride_elems() {
+        let (seq_ptr, ready_ptr, ack_ptr) = clique.allreduce_1cta_ptrs(rank);
+        dk_mgpu_allreduce_1cta_bf16(
+            local_src,
+            residual_bf16,
+            out_bf16,
+            clique.ring_ptrs_dev().as_ptr(),
+            seq_ptr,
+            ready_ptr,
+            ack_ptr,
+            rank as i32,
+            world_size as i32,
+            clique.small_ring_stride_elems() as i32,
+            count as i32,
+            stream,
+        );
+        return Ok(());
+    }
+
+    let (bar_seq, bar_ready) = clique.barrier_ptrs(rank);
+    if !clique.has_direct_p2p() {
+        // Non-P2P host: `clique.large_ptrs_dev()[0..world_size]` are coherent `MappedPortableBuffer`s
+        // in system DDR (`100+ GB/s` local host RAM, zero PCIe BAR1 reads). Each rank writes its
+        // full `large_cap_bytes()` slot directly and reduces `clique.large_ptrs_dev()` after one
+        // system-atomic barrier (`0` duplicate peer staging copies).
+        let max_tile_elems = (clique.large_cap_bytes() / 2).max(1024);
+        let my_slot = clique.large_rank_ptr(rank);
+        let mut done = 0usize;
+        while done < count {
+            let tile = (count - done).min(max_tile_elems);
+            let tile_bytes = tile * 2;
+            let src_tile = (local_src as *const u8).add(done * 2) as *const c_void;
+            let res_tile = if residual_bf16.is_null() {
+                std::ptr::null()
+            } else {
+                (residual_bf16 as *const u8).add(done * 2) as *const c_void
+            };
+            let out_tile = (out_bf16 as *mut u8).add(done * 2) as *mut c_void;
+            if !(done == 0 && tile == count && src_tile == my_slot as *const c_void) {
+                d2d_copy_async(my_slot, src_tile, tile_bytes, stream)?;
+            }
+            dk_mgpu_system_barrier(bar_seq, bar_ready, rank as i32, world_size as i32, stream);
+            dk_mgpu_reduce_peers_bf16(
+                clique.large_ptrs_dev().as_ptr(),
+                res_tile,
+                out_tile,
+                world_size as i32,
+                tile as i64,
+                stream,
+            );
+            dk_mgpu_system_barrier(bar_seq, bar_ready, rank as i32, world_size as i32, stream);
+            done += tile;
+        }
+        return Ok(());
+    }
+
+    let slot_bytes = (clique.large_cap_bytes() / world_size) & !255;
+    let max_tile_elems = (slot_bytes / 2).max(1024);
+    let my_own_slot =
+        (clique.large_rank_ptr(rank) as *mut u8).add(rank * slot_bytes) as *mut c_void;
+    let mut local_recv_ptrs: [*mut c_void; 8] = [std::ptr::null_mut(); 8];
+    for p in 0..world_size {
+        local_recv_ptrs[p] =
+            (clique.large_rank_ptr(rank) as *mut u8).add(p * slot_bytes) as *mut c_void;
+    }
+
+    let mut done = 0usize;
+    while done < count {
+        let tile = (count - done).min(max_tile_elems);
+        let tile_bytes = tile * 2;
+        let src_tile = (local_src as *const u8).add(done * 2) as *const c_void;
+        let res_tile = if residual_bf16.is_null() {
+            std::ptr::null()
+        } else {
+            (residual_bf16 as *const u8).add(done * 2) as *const c_void
+        };
+        let out_tile = (out_bf16 as *mut u8).add(done * 2) as *mut c_void;
+
+        if !(done == 0 && tile == count && src_tile == my_own_slot as *const c_void) {
+            d2d_copy_async(my_own_slot, src_tile, tile_bytes, stream)?;
+        }
+        // Push local partial activation via posted hardware P2P DMA (`cuMemcpyPeerAsync`) into
+        // every peer's local HBM receive slot so `dk_mgpu_reduce_peers_bf16` reads 100% from
+        // local HBM (`1.8 TB/s` `uint4` loads) instead of non-posted PCIe BAR1 reads!
+        for peer_q in 0..world_size {
+            if peer_q == rank {
+                continue;
+            }
+            let peer_dst = (clique.large_rank_ptr(peer_q) as *mut u8).add(rank * slot_bytes)
+                as *mut c_void;
+            p2p_copy_stream_to_peer(
+                clique,
+                peer_dst,
+                clique.backend(peer_q),
+                my_own_slot as *const c_void,
+                be,
+                tile_bytes,
+                stream,
+                None,
+            )?;
+        }
+        dk_mgpu_system_barrier(bar_seq, bar_ready, rank as i32, world_size as i32, stream);
+        dk_mgpu_reduce_peers_bf16(
+            local_recv_ptrs.as_ptr(),
+            res_tile,
+            out_tile,
+            world_size as i32,
+            tile as i64,
+            stream,
+        );
+        dk_mgpu_system_barrier(bar_seq, bar_ready, rank as i32, world_size as i32, stream);
+        done += tile;
+    }
+    Ok(())
+}
+
+/// Exact single-rounding FP32 `AllReduce` sum across `clique.world_size()` ranks: sums `FP32`
+/// partial GEMM products + optional `residual_bf16` in `FP32` and rounds to `BF16` once.
+pub unsafe fn allreduce_tp_sum_f32_to_bf16(
+    be: &CudaBackend,
+    clique: &MultiGpuCommClique,
+    rank: usize,
+    local_src_f32: *const f32,
+    residual_bf16: *const c_void,
+    out_bf16: *mut c_void,
+    count: usize,
+) -> Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let world_size = clique.world_size();
+    let stream = be.compute_stream();
+    if world_size <= 1 {
+        dinkster_kernels::dk_cast_f32_to_bf16(local_src_f32, out_bf16, count as i64, stream);
+        if !residual_bf16.is_null() {
+            dinkster_kernels::dk_add_inplace_bf16(out_bf16, residual_bf16, count as i64, stream);
+        }
+        return Ok(());
+    }
+
+    let slot_stride_f32 = clique.small_ring_stride_elems() / 2;
+    if slot_stride_f32 > 0 && count <= slot_stride_f32 {
+        let (seq_ptr, ready_ptr, ack_ptr) = clique.allreduce_1cta_ptrs(rank);
+        dk_mgpu_allreduce_1cta_f32_to_bf16_checked(
+            local_src_f32,
+            residual_bf16,
+            out_bf16,
+            clique.ring_ptrs_dev().as_ptr(),
+            seq_ptr,
+            ready_ptr,
+            ack_ptr,
+            rank as i32,
+            world_size as i32,
+            slot_stride_f32 as i32,
+            count as i32,
+            stream,
+        );
+        return Ok(());
+    }
+
+    let (bar_seq, bar_ready) = clique.barrier_ptrs(rank);
+    if !clique.has_direct_p2p() {
+        let max_tile_elems = (clique.large_cap_bytes() / 4).max(1024);
+        let my_slot = clique.large_rank_ptr(rank);
+        let mut done = 0usize;
+        while done < count {
+            let tile = (count - done).min(max_tile_elems);
+            let tile_bytes = tile * 4;
+            let src_tile = local_src_f32.add(done) as *const c_void;
+            let res_tile = if residual_bf16.is_null() {
+                std::ptr::null()
+            } else {
+                (residual_bf16 as *const u8).add(done * 2) as *const c_void
+            };
+            let out_tile = (out_bf16 as *mut u8).add(done * 2) as *mut c_void;
+            if !(done == 0 && tile == count && src_tile == my_slot as *const c_void) {
+                d2d_copy_async(my_slot, src_tile, tile_bytes, stream)?;
+            }
+            dk_mgpu_system_barrier(bar_seq, bar_ready, rank as i32, world_size as i32, stream);
+            dk_mgpu_reduce_peers_f32_to_bf16_checked(
+                clique.large_ptrs_dev().as_ptr(),
+                res_tile,
+                out_tile,
+                world_size as i32,
+                tile as i64,
+                stream,
+            );
+            dk_mgpu_system_barrier(bar_seq, bar_ready, rank as i32, world_size as i32, stream);
+            done += tile;
+        }
+        return Ok(());
+    }
+
+    let slot_bytes = (clique.large_cap_bytes() / world_size) & !255;
+    let max_tile_elems = (slot_bytes / 4).max(1024);
+    let my_own_slot =
+        (clique.large_rank_ptr(rank) as *mut u8).add(rank * slot_bytes) as *mut c_void;
+    let mut local_recv_ptrs: [*mut c_void; 8] = [std::ptr::null_mut(); 8];
+    for p in 0..world_size {
+        local_recv_ptrs[p] =
+            (clique.large_rank_ptr(rank) as *mut u8).add(p * slot_bytes) as *mut c_void;
+    }
+
+    let mut done = 0usize;
+    while done < count {
+        let tile = (count - done).min(max_tile_elems);
+        let tile_bytes = tile * 4;
+        let src_tile = local_src_f32.add(done) as *const c_void;
+        let res_tile = if residual_bf16.is_null() {
+            std::ptr::null()
+        } else {
+            (residual_bf16 as *const u8).add(done * 2) as *const c_void
+        };
+        let out_tile = (out_bf16 as *mut u8).add(done * 2) as *mut c_void;
+        if !(done == 0 && tile == count && src_tile == my_own_slot as *const c_void) {
+            d2d_copy_async(my_own_slot, src_tile, tile_bytes, stream)?;
+        }
+        for peer_q in 0..world_size {
+            if peer_q == rank {
+                continue;
+            }
+            let peer_dst = (clique.large_rank_ptr(peer_q) as *mut u8).add(rank * slot_bytes)
+                as *mut c_void;
+            p2p_copy_stream_to_peer(
+                clique,
+                peer_dst,
+                clique.backend(peer_q),
+                my_own_slot as *const c_void,
+                be,
+                tile_bytes,
+                stream,
+                None,
+            )?;
+        }
+        dk_mgpu_system_barrier(bar_seq, bar_ready, rank as i32, world_size as i32, stream);
+        dk_mgpu_reduce_peers_f32_to_bf16_checked(
+            local_recv_ptrs.as_ptr(),
+            res_tile,
+            out_tile,
+            world_size as i32,
+            tile as i64,
+            stream,
+        );
+        dk_mgpu_system_barrier(bar_seq, bar_ready, rank as i32, world_size as i32, stream);
+        done += tile;
+    }
+    Ok(())
+}
+
+/// Executes a `RowShardAllReduce` linear layer (`o_proj` or `down_proj`) on `be`, writing the
+/// local partial GEMM directly into `clique.large_rank_ptr(rank)` (non-P2P mapped DDR) or
+/// `slot_ptr(rank, rank)` (direct P2P HBM) when it fits (zero intermediate D2D copy!) and summing
+/// across all `TP` ranks into `dst`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn exec_linear_row_tp(
+    be: &CudaBackend,
+    clique: &MultiGpuCommClique,
+    rank: usize,
+    spec: &LinearSpec,
+    blob_base: *const c_void,
+    x: *const c_void,
+    m: usize,
+    input_act: InputAct,
+    norm_w: *const c_void,
+    eps: f32,
+    residual_bf16: *const c_void,
+    dst: *mut c_void,
+    partial_fallback_buf: *mut c_void,
+    scratch: &LinearScratch,
+) -> Result<()> {
+    let count = m * spec.out_features;
+    let world_size = clique.world_size();
+    if world_size <= 1 {
+        let epilogue = if residual_bf16.is_null() {
+            EpilogueMode::None
+        } else {
+            EpilogueMode::AddResidual
+        };
+        return exec_linear(
+            be,
+            spec,
+            blob_base,
+            x,
+            m,
+            DType::BF16,
+            input_act,
+            norm_w,
+            eps,
+            epilogue,
+            residual_bf16 as *mut c_void,
+            std::ptr::null(),
+            std::ptr::null(),
+            dst,
+            scratch,
+        );
+    }
+
+    // For Dense BF16 layers (`o_proj`, `down_proj`), always reduce FP32 partials across peers
+    // (`allreduce_tp_sum_f32_to_bf16`) before rounding to BF16 ONCE:
+    // - When weights fit without row-tile streaming (`weights_at_once(w_ptr).is_none()`), run
+    //   `be.gemm_bf16_f32_raw` directly into `FP32` (`0` intermediate BF16 partial rounding loss!).
+    // - When a rank is under extreme VRAM pressure (`weights_at_once(w_ptr).is_some()`), run
+    //   `exec_linear` row-tiled into `partial_fallback_buf` and upcast to `FP32` so heterogeneous
+    //   VRAM GPUs never mismatch collective element types!
+    if let LinearEncoding::Dense {
+        dtype: DType::BF16,
+        w_off,
+        bias_off,
+    } = &spec.encoding
+    {
+        let base_u8 = blob_base as *const u8;
+        let w_ptr = base_u8.add(*w_off) as *const c_void;
+        let stream = be.compute_stream();
+        let n = spec.out_features;
+        let k = spec.in_features;
+        let slot_stride_f32 = clique.small_ring_stride_elems() / 2;
+        let f32_ring_or_slot = if !clique.has_direct_p2p() {
+            if count > slot_stride_f32 && count * 4 <= clique.large_cap_bytes() {
+                Some(clique.large_rank_ptr(rank) as *mut f32)
+            } else {
+                None
+            }
+        } else {
+            let slot_bytes = (clique.large_cap_bytes() / world_size) & !255;
+            if count > slot_stride_f32 && count * 4 <= slot_bytes {
+                Some((clique.large_rank_ptr(rank) as *mut u8).add(rank * slot_bytes) as *mut f32)
+            } else {
+                None
+            }
+        };
+
+        if crate::weights_at_once(w_ptr).is_none() {
+            crate::weights_in_use(w_ptr, stream)?;
+            note_linear_row_tile_scratch(be, spec, m);
+            let x_eff = match input_act {
+                InputAct::None => x,
+                InputAct::SwiGlu => {
+                    dinkster_kernels::dk_swiglu_bf16(x, scratch.act_buf, m as i64, k as i64, stream);
+                    scratch.act_buf as *const c_void
+                }
+                InputAct::GeluTanh => {
+                    dinkster_kernels::dk_gelu_tanh_bf16(
+                        x,
+                        scratch.act_buf,
+                        (m * k) as i64,
+                        stream,
+                    );
+                    scratch.act_buf as *const c_void
+                }
+                InputAct::RmsNorm => {
+                    dinkster_kernels::dk_rms_norm_bf16(
+                        x,
+                        norm_w,
+                        scratch.act_buf,
+                        m as i64,
+                        k as i64,
+                        eps,
+                        0,
+                        stream,
+                    );
+                    scratch.act_buf as *const c_void
+                }
+            };
+            let (bias_f32, f32_fallback) = if let Some(b_off) = bias_off {
+                let bf = scratch.c_i32 as *mut f32;
+                dinkster_kernels::dk_cast_bf16_to_f32(
+                    base_u8.add(*b_off) as *const c_void,
+                    bf,
+                    n as i64,
+                    stream,
+                );
+                let fb_off = align256(n * 4);
+                (
+                    bf as *const f32,
+                    (scratch.c_i32 as *mut u8).add(fb_off) as *mut f32,
+                )
+            } else {
+                (std::ptr::null(), scratch.c_i32 as *mut f32)
+            };
+            let partial_f32_dst = f32_ring_or_slot.unwrap_or(f32_fallback);
+            be.gemm_bf16_f32_raw(x_eff, w_ptr, bias_f32, partial_f32_dst, m, n, k, 1.0, 0.0)?;
+            return allreduce_tp_sum_f32_to_bf16(
+                be,
+                clique,
+                rank,
+                partial_f32_dst,
+                residual_bf16,
+                dst,
+                count,
+            );
+        } else {
+            exec_linear(
+                be,
+                spec,
+                blob_base,
+                x,
+                m,
+                DType::BF16,
+                input_act,
+                norm_w,
+                eps,
+                EpilogueMode::None,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                partial_fallback_buf,
+                scratch,
+            )?;
+            let partial_f32_dst = f32_ring_or_slot.unwrap_or(scratch.c_i32 as *mut f32);
+            dinkster_kernels::dk_cast_bf16_to_f32(
+                partial_fallback_buf as *const c_void,
+                partial_f32_dst,
+                count as i64,
+                stream,
+            );
+            return allreduce_tp_sum_f32_to_bf16(
+                be,
+                clique,
+                rank,
+                partial_f32_dst,
+                residual_bf16,
+                dst,
+                count,
+            );
+        }
+    }
+
+    let partial_dst = if !clique.has_direct_p2p() {
+        if count > clique.small_ring_stride_elems() && count * 2 <= clique.large_cap_bytes() {
+            clique.large_rank_ptr(rank)
+        } else {
+            partial_fallback_buf
+        }
+    } else {
+        let slot_bytes = (clique.large_cap_bytes() / world_size) & !255;
+        if count > clique.small_ring_stride_elems() && count * 2 <= slot_bytes {
+            (clique.large_rank_ptr(rank) as *mut u8).add(rank * slot_bytes) as *mut c_void
+        } else {
+            partial_fallback_buf
+        }
+    };
+    exec_linear(
+        be,
+        spec,
+        blob_base,
+        x,
+        m,
+        DType::BF16,
+        input_act,
+        norm_w,
+        eps,
+        EpilogueMode::None,
+        std::ptr::null_mut(),
+        std::ptr::null(),
+        std::ptr::null(),
+        partial_dst,
+        scratch,
+    )?;
+    allreduce_tp_sum_bf16(be, clique, rank, partial_dst, residual_bf16, dst, count)
+}
+
+// ============================================================================
+// 2. Pipeline / Block-Range P2P Activation Handoff (`0..K -> K..N`)
+// ============================================================================
+
+/// Asynchronously copies `bytes` from `(src_ptr, src_be)` on `src_stream` to `(dst_ptr, dst_be)`
+/// using direct peer DMA (`cuMemcpyPeerAsync`) when P2P is active across distinct physical GPUs,
+/// intra-device `d2d_copy_async` when two lanes share one GPU, or pinned host bounce otherwise.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn p2p_copy_stream_to_peer(
+    clique: &MultiGpuCommClique,
+    dst_ptr: *mut c_void,
+    dst_be: &CudaBackend,
+    src_ptr: *const c_void,
+    src_be: &CudaBackend,
+    bytes: usize,
+    transfer_stream: *mut c_void,
+    bounce: Option<&mut PinnedHostBuffer>,
+) -> Result<()> {
+    clique.copy_between_backends_on_stream(
+        dst_ptr,
+        dst_be,
+        src_ptr,
+        src_be,
+        bytes,
+        transfer_stream,
+        bounce,
+    )
+}
+
+/// Synchronous pipeline stage handoff of a `[s_len, hidden_dim]` BF16 activation tensor from
+/// `src_ctx` (stage `r`) to `dst_ctx` (stage `r + 1`), optionally compressing P2P bytes `~1.94x`
+/// via `FP8 E4M3` (+ per-head scale, `head_dim = 128`).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn p2p_handoff_bf16_activation(
+    clique: &MultiGpuCommClique,
+    src_rank: usize,
+    src_ctx: &mut ExecutionContext,
+    src_bf16_ptr: *const c_void,
+    dst_rank: usize,
+    dst_ctx: &mut ExecutionContext,
+    dst_bf16_ptr: *mut c_void,
+    s_len: usize,
+    hidden_dim: usize,
+    p2p_fp8: bool,
+) -> Result<()> {
+    let bytes = s_len * hidden_dim * 2;
+    if bytes == 0 {
+        return Ok(());
+    }
+    let src_be = Arc::clone(src_ctx.backend());
+    let dst_be = Arc::clone(dst_ctx.backend());
+    if p2p_fp8 && hidden_dim % 16 == 0 {
+        let group_dim = 16usize;
+        let h_chunks = hidden_dim / group_dim;
+        let packed_bytes = p2p_fp8_packed_bytes(s_len * h_chunks, group_dim);
+        if packed_bytes <= clique.large_cap_bytes() {
+            src_be.bind_thread();
+            let src_pack = clique.large_rank_ptr(src_rank);
+            let dst_pack = clique.large_rank_ptr(dst_rank);
+            dk_p2p_pack_bf16_to_fp8_checked(
+                src_bf16_ptr,
+                s_len * hidden_dim,
+                hidden_dim,
+                src_pack,
+                1,
+                s_len,
+                h_chunks,
+                group_dim,
+                src_be.compute_stream(),
+            );
+            src_be.sync_compute()?;
+            let bounce = src_ctx.ensure_pinned_out(packed_bytes)?;
+            p2p_copy_stream_to_peer(
+                clique,
+                dst_pack,
+                &dst_be,
+                src_pack,
+                &src_be,
+                packed_bytes,
+                src_be.compute_stream(),
+                Some(bounce),
+            )?;
+            src_be.sync_compute()?;
+            dst_be.bind_thread();
+            dk_p2p_unpack_fp8_to_bf16_checked(
+                dst_pack,
+                dst_bf16_ptr,
+                s_len * hidden_dim,
+                hidden_dim,
+                1,
+                s_len,
+                h_chunks,
+                group_dim,
+                dst_be.compute_stream(),
+            );
+            return Ok(());
+        }
+    }
+
+    src_be.bind_thread();
+    src_be.sync_compute()?;
+    let bounce = src_ctx.ensure_pinned_out(bytes)?;
+    p2p_copy_stream_to_peer(
+        clique,
+        dst_bf16_ptr,
+        &dst_be,
+        src_bf16_ptr,
+        &src_be,
+        bytes,
+        src_be.compute_stream(),
+        Some(bounce),
+    )?;
+    src_be.sync_compute()?;
+    Ok(())
+}
+
+use std::sync::Arc;
+
+// ============================================================================
+// 3. 2D Unified Sequence Parallelism (`Ulysses` x Overlapped `LSE Ring`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usp2dConfig {
+    pub ulysses_degree: usize,
+    pub ring_degree: usize,
+    pub p2p_fp8: bool,
+}
+
+impl Usp2dConfig {
+    pub fn new(ulysses_degree: usize, ring_degree: usize, p2p_fp8: bool) -> Result<Self> {
+        let p = ulysses_degree.saturating_mul(ring_degree);
+        if ulysses_degree == 0 || ring_degree == 0 || p > 8 {
+            bail!(
+                "Invalid Usp2dConfig: ulysses_degree={ulysses_degree}, ring_degree={ring_degree} (expected 1 <= U * R <= 8)"
+            );
+        }
+        Ok(Self {
+            ulysses_degree,
+            ring_degree,
+            p2p_fp8,
+        })
+    }
+
+    #[inline]
+    pub fn world_size(&self) -> usize {
+        self.ulysses_degree * self.ring_degree
+    }
+
+    /// Computes `(s_padded, s_local, s_ring)` for an arbitrary global sequence length `s_global`.
+    #[inline]
+    pub fn partition_seq(&self, s_global: usize) -> (usize, usize, usize) {
+        let p = self.world_size().max(1);
+        let s_padded = s_global.max(1).div_ceil(p) * p;
+        let s_local = s_padded / p;
+        let s_ring = self.ulysses_degree * s_local;
+        (s_padded, s_local, s_ring)
+    }
+
+    /// Minimum `MultiGpuCommClique::large_cap_bytes` needed per rank for `(b, s_global, hq, hkv, head_dim)`.
+    pub fn required_large_cap_bytes(
+        &self,
+        b: usize,
+        s_global: usize,
+        hq: usize,
+        hkv: usize,
+        head_dim: usize,
+    ) -> usize {
+        let (_, s_local, s_ring) = self.partition_seq(s_global);
+        let u = self.ulysses_degree.max(1);
+        let hq_local = hq.div_ceil(u);
+        let hkv_local = hkv.div_ceil(u);
+        let slot_bf16 = b * s_ring * hq_local.max(hkv_local) * head_dim * 2;
+        let slot_u_out = b * s_local * hq * head_dim * 2;
+        let slot_need = align256(slot_bf16.max(slot_u_out) + 4096);
+        (8 * slot_need).max(16 << 20)
+    }
+}
+
+/// Byte offsets within a rank's `ManagedWorkspace` for `2D USP` local LSE accumulation and step output.
+#[derive(Debug, Clone, Copy)]
+pub struct Usp2dScratchLayout {
+    pub off_step_o_bf16: usize,
+    pub off_step_lse_f32: usize,
+    pub off_acc_o_f32: usize,
+    pub off_acc_lse_f32: usize,
+    pub off_u_attn_bf16: usize,
+    pub total_bytes: usize,
+}
+
+impl Usp2dScratchLayout {
+    pub fn plan(
+        base_offset: usize,
+        cfg: Usp2dConfig,
+        b: usize,
+        s_global: usize,
+        hq: usize,
+        head_dim: usize,
+    ) -> Self {
+        let (_, _, s_ring) = cfg.partition_seq(s_global);
+        let hq_local = hq.div_ceil(cfg.ulysses_degree.max(1));
+        let vecs = b * s_ring * hq_local;
+        let elems = vecs * head_dim;
+
+        let off_step_o_bf16 = align256(base_offset);
+        let off_step_lse_f32 = align256(off_step_o_bf16 + elems * 2);
+        let off_acc_o_f32 = align256(off_step_lse_f32 + vecs * 4);
+        let off_acc_lse_f32 = align256(off_acc_o_f32 + elems * 4);
+        let off_u_attn_bf16 = align256(off_acc_lse_f32 + vecs * 4);
+        let total_bytes = align256(off_u_attn_bf16 + elems * 2) - align256(base_offset);
+        Self {
+            off_step_o_bf16,
+            off_step_lse_f32,
+            off_acc_o_f32,
+            off_acc_lse_f32,
+            off_u_attn_bf16,
+            total_bytes,
+        }
+    }
+}
+
+/// Per-rank execution state for `2D USP` (`Ulysses` `AllToAll` x Overlapped `LSE Ring Attention`).
+///
+/// Partitions each rank's `MultiGpuCommClique::large_ptrs_dev()[rank]` into 8 equal 256B-aligned
+/// slots (`0..8`) so intra-Ulysses `AllToAll`, double-buffered Ring KV `slot 0 / slot 1`, and
+/// optional `FP8 E4M3` pack/unpack buffers never alias or race.
+pub struct Usp2dAttentionContext<'a> {
+    pub clique: &'a MultiGpuCommClique,
+    pub lane_backend: &'a Arc<CudaBackend>,
+    pub cfg: Usp2dConfig,
+    pub rank: usize,
+    pub s_global: usize,
+    pub slot_cap_bytes: usize,
+    pub step_o_bf16: *mut c_void,
+    pub step_lse_f32: *mut f32,
+    pub acc_o_f32: *mut f32,
+    pub acc_lse_f32: *mut f32,
+    pub u_attn_bf16: *mut c_void,
+    pub dma_ready_ev: GpuEvent,
+    pub dma_done_ev: GpuEvent,
+}
+
+impl<'a> Usp2dAttentionContext<'a> {
+    pub fn new(
+        clique: &'a MultiGpuCommClique,
+        lane_backend: &'a Arc<CudaBackend>,
+        cfg: Usp2dConfig,
+        rank: usize,
+        s_global: usize,
+        ws_base: *mut u8,
+        layout: &Usp2dScratchLayout,
+    ) -> Result<Self> {
+        if clique.world_size() != cfg.world_size() {
+            bail!(
+                "Usp2dAttentionContext: clique world_size={} != cfg.world_size()={}",
+                clique.world_size(),
+                cfg.world_size()
+            );
+        }
+        let slot_cap_bytes = (clique.large_cap_bytes() / 8) & !255;
+        let dma_ready_ev = GpuEvent::new_on(lane_backend)?;
+        let dma_done_ev = GpuEvent::new_on(lane_backend)?;
+        unsafe {
+            Ok(Self {
+                clique,
+                lane_backend,
+                cfg,
+                rank,
+                s_global,
+                slot_cap_bytes,
+                step_o_bf16: ws_base.add(layout.off_step_o_bf16) as *mut c_void,
+                step_lse_f32: ws_base.add(layout.off_step_lse_f32) as *mut f32,
+                acc_o_f32: ws_base.add(layout.off_acc_o_f32) as *mut f32,
+                acc_lse_f32: ws_base.add(layout.off_acc_lse_f32) as *mut f32,
+                u_attn_bf16: ws_base.add(layout.off_u_attn_bf16) as *mut c_void,
+                dma_ready_ev,
+                dma_done_ev,
+            })
+        }
+    }
+
+    #[inline]
+    fn peer_region(&self, peer_rank: usize, region_idx: usize) -> *mut c_void {
+        debug_assert!(region_idx < 8);
+        unsafe {
+            (self.clique.large_rank_ptr(peer_rank) as *mut u8)
+                .add(region_idx * self.slot_cap_bytes) as *mut c_void
+        }
+    }
+}
+
+/// Universal 2D `(ulysses_degree, ring_degree)` sequence-parallel FlashAttention-2 executor:
+/// - `U = 1, R = 1`: zero-overhead pass-through to `flash_attn_bf16_strided_out_checked`.
+/// - `U > 1`: intra-ring-group P2P `AllToAll` (`seq -> heads` and `heads -> seq`) in either
+///   lossless `BF16` or `~1.94x` compressed `FP8 E4M3` (+ per-head scale).
+/// - `R > 1`: online natural-log `LSE` Ring Attention overlapping async `dma_stream` P2P KV
+///   transfers (`slot -> (ring_idx + 1) % R`'s `next_slot`) behind Tensor Core FlashAttention-2
+///   compute, excluding tail padding via exact `skv_valid` per ring group so arbitrary odd/unaligned
+///   sequence lengths match single-GPU unpadded attention to `cos >= 0.9999` (`BF16`) / `>= 0.9990` (`FP8`).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn exec_usp2d_attention_bf16_strided_out(
+    q: *const c_void,
+    q_stride_b: usize,
+    q_stride_s: usize,
+    k: *const c_void,
+    k_stride_b: usize,
+    k_stride_s: usize,
+    v: *const c_void,
+    v_stride_b: usize,
+    v_stride_s: usize,
+    out: *mut c_void,
+    o_stride_b: usize,
+    o_stride_s: usize,
+    b: usize,
+    s_local: usize,
+    hq: usize,
+    hkv: usize,
+    head_dim: usize,
+    is_causal: bool,
+    usp: Option<&Usp2dAttentionContext<'_>>,
+) -> Result<()> {
+    let Some(uc) = usp.filter(|c| c.cfg.world_size() > 1) else {
+        let stream = usp
+            .map(|c| c.lane_backend.compute_stream())
+            .unwrap_or(std::ptr::null_mut());
+        return flash_attn_bf16_strided_out_checked(
+            q, q_stride_b, q_stride_s, k, k_stride_b, k_stride_s, v, v_stride_b, v_stride_s, out,
+            o_stride_b, o_stride_s, b, s_local, s_local, hq, hkv, head_dim, is_causal, stream,
+        );
+    };
+
+    if is_causal && uc.cfg.ring_degree > 1 {
+        bail!("exec_usp2d_attention_bf16: causal masking with ring_degree > 1 is not yet wired");
+    }
+
+    let u_deg = uc.cfg.ulysses_degree;
+    let r_deg = uc.cfg.ring_degree;
+    let world_size = uc.cfg.world_size();
+    let (_, expected_s_local, s_ring) = uc.cfg.partition_seq(uc.s_global);
+    if s_local != expected_s_local {
+        bail!(
+            "exec_usp2d_attention_bf16: s_local={s_local} != expected {expected_s_local} for s_global={}, U={u_deg}, R={r_deg}",
+            uc.s_global
+        );
+    }
+    if hq % u_deg != 0 || hkv % u_deg != 0 {
+        bail!(
+            "exec_usp2d_attention_bf16: hq={hq} and hkv={hkv} must be divisible by ulysses_degree={u_deg}"
+        );
+    }
+
+    let hq_local = hq / u_deg;
+    let hkv_local = hkv / u_deg;
+    let dq_local = hq_local * head_dim;
+    let dkv_local = hkv_local * head_dim;
+    let d_full = hq * head_dim;
+    let need_slot = (b * s_ring * dq_local.max(dkv_local) * 2).max(b * s_local * d_full * 2);
+    if need_slot > uc.slot_cap_bytes {
+        bail!(
+            "Usp2d P2P slot too small: need {:.2} MiB, slot_cap={:.2} MiB",
+            need_slot as f64 / 1048576.0,
+            uc.slot_cap_bytes as f64 / 1048576.0
+        );
+    }
+
+    let ring_idx = uc.rank / u_deg;
+    let u_idx = uc.rank % u_deg;
+    let stream = uc.lane_backend.compute_stream();
+    let dma_stream = uc.lane_backend.dma_stream();
+    let (bar_seq, bar_ready) = uc.clique.barrier_ptrs(uc.rank);
+
+    // Region map inside each rank's `large_ptrs_dev`:
+    //   0: u_q_bf16       ([B, s_ring, hq_local, D] BF16)
+    //   1: kv_k_slot[0]   ([B, s_ring, hkv_local, D] BF16)
+    //   2: kv_v_slot[0]   ([B, s_ring, hkv_local, D] BF16)
+    //   3: kv_k_slot[1]   ([B, s_ring, hkv_local, D] BF16)
+    //   4: kv_v_slot[1]   ([B, s_ring, hkv_local, D] BF16)
+    //   5: u_out_buf      ([B, s_local, hq, D] BF16 or FP8 packed)
+    //   6: fp8_aux_a      (FP8 scatter/ring staging A)
+    //   7: fp8_aux_b      (FP8 scatter/ring staging B)
+
+    let (q_ring_ptr, q_ring_stride_b, q_ring_stride_s) = if u_deg > 1 {
+        let mut u_peers_0: [*mut c_void; 8] = [std::ptr::null_mut(); 8];
+        let mut u_peers_1: [*mut c_void; 8] = [std::ptr::null_mut(); 8];
+        let mut u_peers_2: [*mut c_void; 8] = [std::ptr::null_mut(); 8];
+        if !uc.cfg.p2p_fp8 {
+            for u in 0..u_deg {
+                let g = ring_idx * u_deg + u;
+                u_peers_0[u] = uc.peer_region(g, 0);
+                u_peers_1[u] = uc.peer_region(g, 1);
+                u_peers_2[u] = uc.peer_region(g, 2);
+            }
+            dk_ulysses_scatter_seq_to_heads_p2p_bf16(
+                q,
+                q_stride_b as i64,
+                q_stride_s as i64,
+                u_peers_0.as_ptr(),
+                u_idx as i32,
+                u_deg as i32,
+                b as i32,
+                s_local as i32,
+                hq_local as i32,
+                head_dim as i32,
+                stream,
+            );
+            dk_ulysses_scatter_seq_to_heads_p2p_bf16(
+                k,
+                k_stride_b as i64,
+                k_stride_s as i64,
+                u_peers_1.as_ptr(),
+                u_idx as i32,
+                u_deg as i32,
+                b as i32,
+                s_local as i32,
+                hkv_local as i32,
+                head_dim as i32,
+                stream,
+            );
+            dk_ulysses_scatter_seq_to_heads_p2p_bf16(
+                v,
+                v_stride_b as i64,
+                v_stride_s as i64,
+                u_peers_2.as_ptr(),
+                u_idx as i32,
+                u_deg as i32,
+                b as i32,
+                s_local as i32,
+                hkv_local as i32,
+                head_dim as i32,
+                stream,
+            );
+            dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+        } else {
+            for u in 0..u_deg {
+                let g = ring_idx * u_deg + u;
+                u_peers_0[u] = uc.peer_region(g, 5);
+                u_peers_1[u] = uc.peer_region(g, 6);
+                u_peers_2[u] = uc.peer_region(g, 7);
+            }
+            dk_ulysses_scatter_seq_to_heads_p2p_fp8_checked(
+                q,
+                q_stride_b,
+                q_stride_s,
+                u_peers_0.as_ptr(),
+                u_idx,
+                u_deg,
+                b,
+                s_local,
+                hq_local,
+                head_dim,
+                stream,
+            );
+            dk_ulysses_scatter_seq_to_heads_p2p_fp8_checked(
+                k,
+                k_stride_b,
+                k_stride_s,
+                u_peers_1.as_ptr(),
+                u_idx,
+                u_deg,
+                b,
+                s_local,
+                hkv_local,
+                head_dim,
+                stream,
+            );
+            dk_ulysses_scatter_seq_to_heads_p2p_fp8_checked(
+                v,
+                v_stride_b,
+                v_stride_s,
+                u_peers_2.as_ptr(),
+                u_idx,
+                u_deg,
+                b,
+                s_local,
+                hkv_local,
+                head_dim,
+                stream,
+            );
+            dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+            dk_p2p_unpack_fp8_to_bf16_checked(
+                uc.peer_region(uc.rank, 5),
+                uc.peer_region(uc.rank, 0),
+                s_ring * dq_local,
+                dq_local,
+                b,
+                s_ring,
+                hq_local,
+                head_dim,
+                stream,
+            );
+            dk_p2p_unpack_fp8_to_bf16_checked(
+                uc.peer_region(uc.rank, 6),
+                uc.peer_region(uc.rank, 1),
+                s_ring * dkv_local,
+                dkv_local,
+                b,
+                s_ring,
+                hkv_local,
+                head_dim,
+                stream,
+            );
+            dk_p2p_unpack_fp8_to_bf16_checked(
+                uc.peer_region(uc.rank, 7),
+                uc.peer_region(uc.rank, 2),
+                s_ring * dkv_local,
+                dkv_local,
+                b,
+                s_ring,
+                hkv_local,
+                head_dim,
+                stream,
+            );
+            // Barrier so regions 5..7 are free before any Ring FP8 send writes into them!
+            if r_deg > 1 {
+                dk_mgpu_system_barrier(
+                    bar_seq,
+                    bar_ready,
+                    uc.rank as i32,
+                    world_size as i32,
+                    stream,
+                );
+            }
+        }
+        (
+            uc.peer_region(uc.rank, 0) as *const c_void,
+            s_ring * dq_local,
+            dq_local,
+        )
+    } else {
+        // `U == 1` (pure Ring `R > 1`): `Q` stays zero-copy in-place; copy strided `K, V` into
+        // contiguous `kv_k_slot[0]` / `kv_v_slot[0]` and barrier so peer recv slots are ready.
+        dk_copy_2d_strided_bf16(
+            k,
+            k_stride_b as i64,
+            k_stride_s as i64,
+            uc.peer_region(uc.rank, 1),
+            (s_ring * dkv_local) as i64,
+            dkv_local as i64,
+            b as i32,
+            s_ring as i32,
+            dkv_local as i32,
+            stream,
+        );
+        dk_copy_2d_strided_bf16(
+            v,
+            v_stride_b as i64,
+            v_stride_s as i64,
+            uc.peer_region(uc.rank, 2),
+            (s_ring * dkv_local) as i64,
+            dkv_local as i32 as i64,
+            b as i32,
+            s_ring as i32,
+            dkv_local as i32,
+            stream,
+        );
+        dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+        (q, q_stride_b, q_stride_s)
+    };
+
+    // Destination buffer after Ring finishes (either final `out` when `U == 1`, or `u_attn_bf16`
+    // `[B, s_ring, hq_local, D]` before reverse Ulysses `heads -> seq` when `U > 1`).
+    let (ring_final_dst, ring_final_stride_b, ring_final_stride_s) = if u_deg > 1 {
+        (uc.u_attn_bf16, s_ring * dq_local, dq_local)
+    } else {
+        (out, o_stride_b, o_stride_s)
+    };
+
+    if r_deg == 1 {
+        let skv_valid = uc.s_global.min(s_ring).max(1);
+        flash_attn_bf16_strided_out_checked(
+            q_ring_ptr,
+            q_ring_stride_b,
+            q_ring_stride_s,
+            uc.peer_region(uc.rank, 1) as *const c_void,
+            s_ring * dkv_local,
+            dkv_local,
+            uc.peer_region(uc.rank, 2) as *const c_void,
+            s_ring * dkv_local,
+            dkv_local,
+            ring_final_dst,
+            ring_final_stride_b,
+            ring_final_stride_s,
+            b,
+            s_ring,
+            skv_valid,
+            hq_local,
+            hkv_local,
+            head_dim,
+            is_causal,
+            stream,
+        )?;
+    } else {
+        // Count which ring steps carry valid (non-padded) KV tokens for this rank so the final
+        // valid step writes the normalized BF16 output directly in `dk_lse_ring_update_bf16`.
+        let mut last_valid_step = 0usize;
+        for step in 0..r_deg {
+            let src_r = (ring_idx + r_deg - step) % r_deg;
+            let skv_valid = uc.s_global.saturating_sub(src_r * s_ring).min(s_ring);
+            if skv_valid > 0 {
+                last_valid_step = step;
+            }
+        }
+
+        let next_ring_peer = ((ring_idx + 1) % r_deg) * u_deg + u_idx;
+        let dst_peer_be = uc.clique.backend(next_ring_peer);
+        let kv_bf16_bytes = b * s_ring * dkv_local * 2;
+        let kv_fp8_bytes = p2p_fp8_packed_bytes(b * s_ring * hkv_local, head_dim);
+        let mut valid_step_idx = 0usize;
+
+        for step in 0..r_deg {
+            let slot = step & 1;
+            let next_slot = (step + 1) & 1;
+            let cur_k_reg = if slot == 0 { 1 } else { 3 };
+            let cur_v_reg = if slot == 0 { 2 } else { 4 };
+            let nxt_k_reg = if next_slot == 0 { 1 } else { 3 };
+            let nxt_v_reg = if next_slot == 0 { 2 } else { 4 };
+
+            // 1. Launch overlapped outgoing Ring KV P2P DMA on `dma_stream` while `compute_stream`
+            //    runs CuTe FlashAttention-2 + online LSE accumulation on `slot`!
+            if step + 1 < r_deg {
+                if !uc.cfg.p2p_fp8 {
+                    uc.dma_ready_ev.record(stream)?;
+                    uc.dma_ready_ev.wait_on(dma_stream)?;
+                    p2p_copy_stream_to_peer(
+                        uc.clique,
+                        uc.peer_region(next_ring_peer, nxt_k_reg),
+                        dst_peer_be,
+                        uc.peer_region(uc.rank, cur_k_reg),
+                        uc.lane_backend,
+                        kv_bf16_bytes,
+                        dma_stream,
+                        None,
+                    )?;
+                    p2p_copy_stream_to_peer(
+                        uc.clique,
+                        uc.peer_region(next_ring_peer, nxt_v_reg),
+                        dst_peer_be,
+                        uc.peer_region(uc.rank, cur_v_reg),
+                        uc.lane_backend,
+                        kv_bf16_bytes,
+                        dma_stream,
+                        None,
+                    )?;
+                    uc.dma_done_ev.record(dma_stream)?;
+                } else {
+                    // Pack outgoing K, V into local `fp8_aux_a` (region 6) / `fp8_aux_b` (region 7)
+                    // and DMA into `next_ring_peer`'s `nxt_k_reg` / `nxt_v_reg`, then unpack after barrier!
+                    let half_aux = (uc.slot_cap_bytes / 2) & !255;
+                    if kv_fp8_bytes > half_aux {
+                        bail!(
+                            "Usp2d FP8 Ring staging too small: need {} B, half_aux={} B",
+                            kv_fp8_bytes,
+                            half_aux
+                        );
+                    }
+                    let send_k_fp8 = uc.peer_region(uc.rank, 6);
+                    let send_v_fp8 =
+                        (uc.peer_region(uc.rank, 6) as *mut u8).add(half_aux) as *mut c_void;
+                    let recv_k_fp8 = uc.peer_region(next_ring_peer, 7);
+                    let recv_v_fp8 =
+                        (uc.peer_region(next_ring_peer, 7) as *mut u8).add(half_aux) as *mut c_void;
+
+                    dk_p2p_pack_bf16_to_fp8_checked(
+                        uc.peer_region(uc.rank, cur_k_reg),
+                        s_ring * dkv_local,
+                        dkv_local,
+                        send_k_fp8,
+                        b,
+                        s_ring,
+                        hkv_local,
+                        head_dim,
+                        stream,
+                    );
+                    dk_p2p_pack_bf16_to_fp8_checked(
+                        uc.peer_region(uc.rank, cur_v_reg),
+                        s_ring * dkv_local,
+                        dkv_local,
+                        send_v_fp8,
+                        b,
+                        s_ring,
+                        hkv_local,
+                        head_dim,
+                        stream,
+                    );
+                    uc.dma_ready_ev.record(stream)?;
+                    uc.dma_ready_ev.wait_on(dma_stream)?;
+                    p2p_copy_stream_to_peer(
+                        uc.clique,
+                        recv_k_fp8,
+                        dst_peer_be,
+                        send_k_fp8,
+                        uc.lane_backend,
+                        kv_fp8_bytes,
+                        dma_stream,
+                        None,
+                    )?;
+                    p2p_copy_stream_to_peer(
+                        uc.clique,
+                        recv_v_fp8,
+                        dst_peer_be,
+                        send_v_fp8,
+                        uc.lane_backend,
+                        kv_fp8_bytes,
+                        dma_stream,
+                        None,
+                    )?;
+                    uc.dma_done_ev.record(dma_stream)?;
+                }
+            }
+
+            // 2. Simultaneously evaluate CuTe FlashAttention-2 + LSE online update on `compute_stream`!
+            let src_r = (ring_idx + r_deg - step) % r_deg;
+            let skv_valid = uc.s_global.saturating_sub(src_r * s_ring).min(s_ring);
+            if skv_valid > 0 {
+                flash_attn_bf16_lse_strided_out_checked(
+                    q_ring_ptr,
+                    q_ring_stride_b,
+                    q_ring_stride_s,
+                    uc.peer_region(uc.rank, cur_k_reg) as *const c_void,
+                    s_ring * dkv_local,
+                    dkv_local,
+                    uc.peer_region(uc.rank, cur_v_reg) as *const c_void,
+                    s_ring * dkv_local,
+                    dkv_local,
+                    uc.step_o_bf16,
+                    s_ring * dq_local,
+                    dq_local,
+                    uc.step_lse_f32,
+                    b,
+                    s_ring,
+                    skv_valid,
+                    hq_local,
+                    hkv_local,
+                    head_dim,
+                    false,
+                    stream,
+                )?;
+                let finalize_ptr = if step == last_valid_step {
+                    ring_final_dst
+                } else {
+                    std::ptr::null_mut()
+                };
+                dk_lse_ring_update_bf16_checked(
+                    uc.acc_o_f32,
+                    uc.acc_lse_f32,
+                    uc.step_o_bf16,
+                    s_ring * dq_local,
+                    dq_local,
+                    uc.step_lse_f32,
+                    finalize_ptr,
+                    ring_final_stride_b,
+                    ring_final_stride_s,
+                    b,
+                    s_ring,
+                    hq_local,
+                    head_dim,
+                    valid_step_idx,
+                    stream,
+                );
+                valid_step_idx += 1;
+            }
+
+            // 3. Join `dma_stream` and synchronize ring peers before advancing to `step + 1`.
+            if step + 1 < r_deg {
+                uc.dma_done_ev.wait_on(stream)?;
+                dk_mgpu_system_barrier(
+                    bar_seq,
+                    bar_ready,
+                    uc.rank as i32,
+                    world_size as i32,
+                    stream,
+                );
+                if uc.cfg.p2p_fp8 {
+                    let half_aux = (uc.slot_cap_bytes / 2) & !255;
+                    let my_recv_k = uc.peer_region(uc.rank, 7);
+                    let my_recv_v =
+                        (uc.peer_region(uc.rank, 7) as *mut u8).add(half_aux) as *mut c_void;
+                    dk_p2p_unpack_fp8_to_bf16_checked(
+                        my_recv_k,
+                        uc.peer_region(uc.rank, nxt_k_reg),
+                        s_ring * dkv_local,
+                        dkv_local,
+                        b,
+                        s_ring,
+                        hkv_local,
+                        head_dim,
+                        stream,
+                    );
+                    dk_p2p_unpack_fp8_to_bf16_checked(
+                        my_recv_v,
+                        uc.peer_region(uc.rank, nxt_v_reg),
+                        s_ring * dkv_local,
+                        dkv_local,
+                        b,
+                        s_ring,
+                        hkv_local,
+                        head_dim,
+                        stream,
+                    );
+                    // Ensure region 7 is completely consumed before `step + 1` writes into it!
+                    if step + 2 < r_deg {
+                        dk_mgpu_system_barrier(
+                            bar_seq,
+                            bar_ready,
+                            uc.rank as i32,
+                            world_size as i32,
+                            stream,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Reverse Ulysses `heads -> seq` scatter when `u_deg > 1`.
+    if u_deg > 1 {
+        let mut u_out_peers = [std::ptr::null_mut(); 8];
+        for u in 0..u_deg {
+            let g = ring_idx * u_deg + u;
+            u_out_peers[u] = uc.peer_region(g, 5);
+        }
+        if !uc.cfg.p2p_fp8 {
+            dk_ulysses_scatter_heads_to_seq_p2p_bf16(
+                uc.u_attn_bf16 as *const c_void,
+                u_out_peers.as_ptr(),
+                (s_local * d_full) as i64,
+                d_full as i64,
+                u_idx as i32,
+                u_deg as i32,
+                b as i32,
+                s_local as i32,
+                hq_local as i32,
+                head_dim as i32,
+                stream,
+            );
+            dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+            let my_out = uc.peer_region(uc.rank, 5);
+            if out != my_out {
+                dk_copy_2d_strided_bf16(
+                    my_out as *const c_void,
+                    (s_local * d_full) as i64,
+                    d_full as i64,
+                    out,
+                    o_stride_b as i64,
+                    o_stride_s as i64,
+                    b as i32,
+                    s_local as i32,
+                    d_full as i32,
+                    stream,
+                );
+            }
+        } else {
+            dk_ulysses_scatter_heads_to_seq_p2p_fp8_checked(
+                uc.u_attn_bf16 as *const c_void,
+                u_out_peers.as_ptr(),
+                u_idx,
+                u_deg,
+                b,
+                s_local,
+                hq_local,
+                head_dim,
+                stream,
+            );
+            dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+            dk_p2p_unpack_fp8_to_bf16_checked(
+                uc.peer_region(uc.rank, 5),
+                out,
+                o_stride_b,
+                o_stride_s,
+                b,
+                s_local,
+                hq,
+                head_dim,
+                stream,
+            );
+            // Barrier so region 5 is consumed before the next layer's forward FP8 Q scatter!
+            dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn exec_usp2d_attention_bf16(
+    q: *const c_void,
+    q_stride_b: usize,
+    q_stride_s: usize,
+    k: *const c_void,
+    k_stride_b: usize,
+    k_stride_s: usize,
+    v: *const c_void,
+    v_stride_b: usize,
+    v_stride_s: usize,
+    out: *mut c_void,
+    b: usize,
+    s_local: usize,
+    hq: usize,
+    hkv: usize,
+    head_dim: usize,
+    is_causal: bool,
+    usp: Option<&Usp2dAttentionContext<'_>>,
+) -> Result<()> {
+    let o_stride_s = hq * head_dim;
+    let o_stride_b = s_local * o_stride_s;
+    exec_usp2d_attention_bf16_strided_out(
+        q, q_stride_b, q_stride_s, k, k_stride_b, k_stride_s, v, v_stride_b, v_stride_s, out,
+        o_stride_b, o_stride_s, b, s_local, hq, hkv, head_dim, is_causal, usp,
+    )
+}
+
+// ============================================================================
+// 4. Universal Multi-GPU Chunk / Tile / Window Workgroup Scatter-Gather
+// ============================================================================
+
+/// Dynamically schedules `num_items` independent work items (temporal video VAE chunks, spatial
+/// tiles, or DiT context windows) across `workers.len()` GPU `(ModelRef, &mut ExecutionContext)`
+/// lanes sharing `1x` `Arc<SharedHostWeights>`, returning outputs in deterministic item order
+/// `0..num_items` with rank failure propagation.
+pub fn run_parallel_work_items<'m, 'c, M, Out, F>(
+    workers: &mut [(&'m M, &'c mut ExecutionContext)],
+    num_items: usize,
+    eval_item: F,
+) -> Result<Vec<Out>>
+where
+    M: Sync,
+    Out: Send,
+    F: Fn(usize, usize, &M, &mut ExecutionContext) -> Result<Out> + Sync,
+{
+    if workers.is_empty() {
+        bail!("run_parallel_work_items requires at least 1 GPU worker");
+    }
+    if num_items == 0 {
+        return Ok(Vec::new());
+    }
+    if workers.len() == 1 || num_items == 1 {
+        let (m0, ctx0) = &mut workers[0];
+        let mut out = Vec::with_capacity(num_items);
+        for item_idx in 0..num_items {
+            out.push(eval_item(0, item_idx, m0, ctx0)?);
+        }
+        return Ok(out);
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let results: Vec<std::sync::Mutex<Option<Out>>> =
+        (0..num_items).map(|_| std::sync::Mutex::new(None)).collect();
+
+    let worker_errs: Vec<Result<()>> = std::thread::scope(|s| {
+        let next_ref = &next_idx;
+        let fail_ref = &failed;
+        let res_ref = &results;
+        let eval_ref = &eval_item;
+        let mut handles = Vec::with_capacity(workers.len());
+        for (rank, (model_ref, ctx_ref)) in workers.iter_mut().enumerate() {
+            let m = *model_ref;
+            let c: &mut ExecutionContext = *ctx_ref;
+            handles.push(s.spawn(move || -> Result<()> {
+                c.backend().bind_thread();
+                loop {
+                    if fail_ref.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let item = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if item >= num_items {
+                        return Ok(());
+                    }
+                    match eval_ref(rank, item, m, c) {
+                        Ok(val) => {
+                            *res_ref[item].lock().unwrap() = Some(val);
+                        }
+                        Err(e) => {
+                            fail_ref.store(true, Ordering::Release);
+                            return Err(e);
+                        }
+                    }
+                }
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(r) => r,
+                Err(_) => bail!("Multi-GPU parallel workgroup worker panicked"),
+            })
+            .collect()
+    });
+
+    for r in worker_errs {
+        r?;
+    }
+
+    let mut ordered = Vec::with_capacity(num_items);
+    for (idx, slot) in results.into_iter().enumerate() {
+        let Some(v) = slot.into_inner().unwrap() else {
+            bail!("run_parallel_work_items: missing result for item {idx}");
+        };
+        ordered.push(v);
+    }
+    Ok(ordered)
+}

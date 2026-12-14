@@ -9,6 +9,7 @@
 //!   prefix-cached prompt conditioning) and `ParkableStage` integration with `VramOrchestrator`.
 
 use anyhow::{bail, Context, Result};
+use dinkster_hal::multigpu::MultiGpuCommClique;
 use dinkster_hal::{ComputeBackend, CudaBackend, DType, ManagedWorkspace};
 use dinkster_kernels::{
     dk_add_inplace_bf16, dk_cast_bf16_to_f32, dk_kv_cache_write_prefill_bf16,
@@ -16,11 +17,14 @@ use dinkster_kernels::{
 };
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
 use dinkster_nn::{
-    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, prewarm_linear,
-    BlobSink, BlockStreamer, ExecutionContext, LinearScratch, LinearSpec,
+    estimate_sharded_linear_bytes, exec_linear, exec_linear_row_tp, p2p_handoff_bf16_activation,
+    pack_combined_linears, pack_combined_linears_sharded, pack_linear_sharded, prewarm_linear,
+    BlobSink, BlockStreamer, ExecutionContext, LinearScratch, LinearShardMode, LinearSpec,
+    TpShardConfig,
 };
 use dinkster_safetensors::{QuantSpec, SafetensorsFile};
 use half::{bf16, f16};
+use rayon::prelude::*;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -224,42 +228,54 @@ fn gather_embeddings_bf16(
         }
         QuantSpec::Int8Tensorwise { convrot_groupsize } => {
             let raw_q = st.bytes(&w_key)?;
-            let scales = st.read_f32_vec(&format!("{prefix}.weight_scale"))?;
-            let scalar = scales.len() == 1;
+            let sc_bytes = st.bytes(&format!("{prefix}.weight_scale"))?;
+            let scalar = sc_bytes.len() == 4;
+            let read_scale = |idx: usize| -> f32 {
+                let off = if scalar { 0 } else { idx * 4 };
+                f32::from_le_bytes([
+                    sc_bytes[off],
+                    sc_bytes[off + 1],
+                    sc_bytes[off + 2],
+                    sc_bytes[off + 3],
+                ])
+            };
             let dst_bf16 = bytemuck::cast_slice_mut::<u8, bf16>(&mut out);
-            let mut grp = [0.0f32; 256];
-            let mut nxt = [0.0f32; 256];
-            for (i, &tok) in token_ids.iter().enumerate() {
-                let idx = (tok as usize).min(arch.vocab_size - 1);
-                let sc = if scalar { scales[0] } else { scales[idx] };
-                let row_q = &raw_q[idx * d..(idx + 1) * d];
-                if convrot_groupsize == 256 && d % 256 == 0 {
-                    for g in 0..(d / 256) {
-                        for t in 0..256 {
-                            grp[t] = (row_q[g * 256 + t] as i8 as f32) * sc;
-                        }
-                        for stride in [1usize, 4, 16, 64] {
+            dst_bf16
+                .par_chunks_mut(d)
+                .zip(token_ids.par_iter())
+                .for_each(|(dst_row, &tok)| {
+                    let idx = (tok as usize).min(arch.vocab_size - 1);
+                    let sc = read_scale(idx);
+                    let row_q = &raw_q[idx * d..(idx + 1) * d];
+                    if convrot_groupsize == 256 && d % 256 == 0 {
+                        let mut grp = [0.0f32; 256];
+                        let mut nxt = [0.0f32; 256];
+                        for g in 0..(d / 256) {
                             for t in 0..256 {
-                                let q = (t / stride) & 3;
-                                let base = t - q * stride;
-                                nxt[t] = (grp[base]
-                                    + grp[base + stride]
-                                    + grp[base + 2 * stride]
-                                    + grp[base + 3 * stride])
-                                    - 2.0 * grp[base + (3 - q) * stride];
+                                grp[t] = (row_q[g * 256 + t] as i8 as f32) * sc;
                             }
-                            grp = nxt;
+                            for stride in [1usize, 4, 16, 64] {
+                                for t in 0..256 {
+                                    let q = (t / stride) & 3;
+                                    let base = t - q * stride;
+                                    nxt[t] = (grp[base]
+                                        + grp[base + stride]
+                                        + grp[base + 2 * stride]
+                                        + grp[base + 3 * stride])
+                                        - 2.0 * grp[base + (3 - q) * stride];
+                                }
+                                grp = nxt;
+                            }
+                            for t in 0..256 {
+                                dst_row[g * 256 + t] = bf16::from_f32(grp[t] * 0.0625);
+                            }
                         }
-                        for t in 0..256 {
-                            dst_bf16[i * d + g * 256 + t] = bf16::from_f32(grp[t] * 0.0625);
+                    } else {
+                        for j in 0..d {
+                            dst_row[j] = bf16::from_f32((row_q[j] as i8 as f32) * sc);
                         }
                     }
-                } else {
-                    for j in 0..d {
-                        dst_bf16[i * d + j] = bf16::from_f32((row_q[j] as i8 as f32) * sc);
-                    }
-                }
-            }
+                });
         }
         _ => {
             let all_bf16 = st.read_bf16_bytes(&w_key)?;
@@ -396,10 +412,11 @@ fn build_mrope_tables(
     Ok((cos_tab, sin_tab))
 }
 
-fn pack_qwen_block(
+fn pack_qwen_block_sharded(
     st: &SafetensorsFile,
     arch: &QwenEncoderArch,
     i: usize,
+    tp: TpShardConfig,
     b: &mut impl BlobSink,
 ) -> Result<QwenBlockSpec> {
     let pfx = format!("{}layers.{i}", arch.key_prefix);
@@ -421,13 +438,35 @@ fn pack_qwen_block(
     let q_k = format!("{pfx}.self_attn.q_proj");
     let k_k = format!("{pfx}.self_attn.k_proj");
     let v_k = format!("{pfx}.self_attn.v_proj");
-    let qkv = pack_combined_linears(st, &[&q_k, &k_k, &v_k], DType::BF16, b)?;
-    let o_proj = pack_linear(st, &format!("{pfx}.self_attn.o_proj"), DType::BF16, None, b)?;
+    let qkv = if tp.is_sharded() {
+        pack_combined_linears_sharded(st, &[&q_k, &k_k, &v_k], DType::BF16, tp, b)?
+    } else {
+        pack_combined_linears(st, &[&q_k, &k_k, &v_k], DType::BF16, b)?
+    };
+    let o_proj = pack_linear_sharded(
+        st,
+        &format!("{pfx}.self_attn.o_proj"),
+        DType::BF16,
+        LinearShardMode::RowShardAllReduce,
+        tp,
+        b,
+    )?;
 
     let g_k = format!("{pfx}.mlp.gate_proj");
     let u_k = format!("{pfx}.mlp.up_proj");
-    let gate_up = pack_combined_linears(st, &[&g_k, &u_k], DType::BF16, b)?;
-    let down_proj = pack_linear(st, &format!("{pfx}.mlp.down_proj"), DType::BF16, None, b)?;
+    let gate_up = if tp.is_sharded() {
+        pack_combined_linears_sharded(st, &[&g_k, &u_k], DType::BF16, tp, b)?
+    } else {
+        pack_combined_linears(st, &[&g_k, &u_k], DType::BF16, b)?
+    };
+    let down_proj = pack_linear_sharded(
+        st,
+        &format!("{pfx}.mlp.down_proj"),
+        DType::BF16,
+        LinearShardMode::RowShardAllReduce,
+        tp,
+        b,
+    )?;
 
     Ok(QwenBlockSpec {
         in_norm_off,
@@ -441,20 +480,73 @@ fn pack_qwen_block(
     })
 }
 
-fn estimate_qwen_block_caps(st: &SafetensorsFile, arch: &QwenEncoderArch) -> Result<Vec<usize>> {
+fn pack_qwen_block(
+    st: &SafetensorsFile,
+    arch: &QwenEncoderArch,
+    i: usize,
+    b: &mut impl BlobSink,
+) -> Result<QwenBlockSpec> {
+    pack_qwen_block_sharded(st, arch, i, TpShardConfig { rank: 0, world_size: 1 }, b)
+}
+
+fn estimate_qwen_block_caps_sharded(
+    st: &SafetensorsFile,
+    arch: &QwenEncoderArch,
+    world_size: usize,
+) -> Result<Vec<usize>> {
     let mut caps = Vec::with_capacity(arch.num_layers);
     for i in 0..arch.num_layers {
         let pfx = format!("{}layers.{i}", arch.key_prefix);
-        let lb = estimate_packed_linear_bytes(st, &format!("{pfx}.self_attn.q_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{pfx}.self_attn.k_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{pfx}.self_attn.v_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{pfx}.self_attn.o_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.gate_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.up_proj"), DType::BF16)?
-            + estimate_packed_linear_bytes(st, &format!("{pfx}.mlp.down_proj"), DType::BF16)?;
+        let lb = estimate_sharded_linear_bytes(
+            st,
+            &format!("{pfx}.self_attn.q_proj"),
+            DType::BF16,
+            LinearShardMode::ColShard,
+            world_size,
+        )? + estimate_sharded_linear_bytes(
+            st,
+            &format!("{pfx}.self_attn.k_proj"),
+            DType::BF16,
+            LinearShardMode::ColShard,
+            world_size,
+        )? + estimate_sharded_linear_bytes(
+            st,
+            &format!("{pfx}.self_attn.v_proj"),
+            DType::BF16,
+            LinearShardMode::ColShard,
+            world_size,
+        )? + estimate_sharded_linear_bytes(
+            st,
+            &format!("{pfx}.self_attn.o_proj"),
+            DType::BF16,
+            LinearShardMode::RowShardAllReduce,
+            world_size,
+        )? + estimate_sharded_linear_bytes(
+            st,
+            &format!("{pfx}.mlp.gate_proj"),
+            DType::BF16,
+            LinearShardMode::ColShard,
+            world_size,
+        )? + estimate_sharded_linear_bytes(
+            st,
+            &format!("{pfx}.mlp.up_proj"),
+            DType::BF16,
+            LinearShardMode::ColShard,
+            world_size,
+        )? + estimate_sharded_linear_bytes(
+            st,
+            &format!("{pfx}.mlp.down_proj"),
+            DType::BF16,
+            LinearShardMode::RowShardAllReduce,
+            world_size,
+        )?;
         caps.push(lb + (2 << 20));
     }
     Ok(caps)
+}
+
+fn estimate_qwen_block_caps(st: &SafetensorsFile, arch: &QwenEncoderArch) -> Result<Vec<usize>> {
+    estimate_qwen_block_caps_sharded(st, arch, 1)
 }
 
 #[derive(Debug, Clone)]
@@ -474,6 +566,8 @@ pub struct Qwen3VlEncoder {
     ckpt_path: PathBuf,
     st: SafetensorsFile,
     arch: QwenEncoderArch,
+    tp: TpShardConfig,
+    layer_range: (usize, usize),
     specs: Vec<QwenBlockSpec>,
     streamer: BlockStreamer,
     ws: ManagedWorkspace,
@@ -486,6 +580,7 @@ impl Qwen3VlEncoder {
         let ckpt_buf = ckpt_path.as_ref().to_path_buf();
         let st = SafetensorsFile::open(&ckpt_buf)?;
         let arch = QwenEncoderArch::detect(&st)?;
+        let num_layers = arch.num_layers;
         let block_caps = estimate_qwen_block_caps(&st, &arch)?;
         let arch_for_pack = arch.clone();
         let (specs, streamer) = BlockStreamer::build_streaming_from_checkpoint(
@@ -502,11 +597,121 @@ impl Qwen3VlEncoder {
             ckpt_path: ckpt_buf,
             st,
             arch,
+            tp: TpShardConfig {
+                rank: 0,
+                world_size: 1,
+            },
+            layer_range: (0, num_layers),
             specs,
             streamer,
             ws: ManagedWorkspace::new(backend),
             parked: false,
         })
+    }
+
+    /// Loads one Tensor-Parallel (`TP = 2, 4, 8`) column/row weight shard of `Qwen3VlEncoder`
+    /// onto `backend` (`1 / tp.world_size` `weights_bytes` per GPU, `<= 1.0x` total host RAM).
+    pub fn load_tp(
+        backend: &Arc<CudaBackend>,
+        ckpt_path: impl AsRef<Path>,
+        tp: TpShardConfig,
+    ) -> Result<Self> {
+        if !tp.is_sharded() {
+            return Self::load(backend, ckpt_path);
+        }
+        backend.bind_thread();
+        let ckpt_buf = ckpt_path.as_ref().to_path_buf();
+        let st = SafetensorsFile::open(&ckpt_buf)?;
+        let arch = QwenEncoderArch::detect(&st)?;
+        if arch.num_q_heads % tp.world_size != 0
+            || arch.num_kv_heads % tp.world_size != 0
+            || arch.intermediate_size % tp.world_size != 0
+        {
+            bail!(
+                "Qwen3VlEncoder::load_tp: arch (q_heads={}, kv_heads={}, inter={}) not divisible by world_size={}",
+                arch.num_q_heads,
+                arch.num_kv_heads,
+                arch.intermediate_size,
+                tp.world_size
+            );
+        }
+        let num_layers = arch.num_layers;
+        let block_caps = estimate_qwen_block_caps_sharded(&st, &arch, tp.world_size)?;
+        let arch_for_pack = arch.clone();
+        let role_tag = format!("qwen3_vl.encoder_blocks.tp{}.r{}", tp.world_size, tp.rank);
+        let (specs, streamer) = BlockStreamer::build_streaming_from_checkpoint(
+            backend,
+            &ckpt_buf,
+            &role_tag,
+            &block_caps,
+            0,
+            move |st_file, i, sw| pack_qwen_block_sharded(st_file, &arch_for_pack, i, tp, sw),
+        )
+        .context("Failed to stream-build TP-sharded Qwen3-VL encoder blocks")?;
+        Ok(Self {
+            backend: Arc::clone(backend),
+            ckpt_path: ckpt_buf,
+            st,
+            arch,
+            tp,
+            layer_range: (0, num_layers),
+            specs,
+            streamer,
+            ws: ManagedWorkspace::new(backend),
+            parked: false,
+        })
+    }
+
+    /// Loads a contiguous layer range `start_layer..end_layer` of `Qwen3VlEncoder` onto `backend`
+    /// for Pipeline-Parallel (`PP = 2, 4, ...`, including unequal layer ratios) weight splitting.
+    pub fn load_block_range(
+        backend: &Arc<CudaBackend>,
+        ckpt_path: impl AsRef<Path>,
+        start_layer: usize,
+        end_layer: usize,
+    ) -> Result<Self> {
+        backend.bind_thread();
+        let ckpt_buf = ckpt_path.as_ref().to_path_buf();
+        let st = SafetensorsFile::open(&ckpt_buf)?;
+        let arch = QwenEncoderArch::detect(&st)?;
+        let block_caps = estimate_qwen_block_caps(&st, &arch)?;
+        let arch_for_pack = arch.clone();
+        let (specs, streamer) = BlockStreamer::build_streaming_from_checkpoint_range(
+            backend,
+            &ckpt_buf,
+            "qwen3_vl.encoder_blocks",
+            &block_caps,
+            start_layer,
+            end_layer,
+            0,
+            move |st_file, i, sw| pack_qwen_block(st_file, &arch_for_pack, i, sw),
+        )
+        .context("Failed to stream-build layer-range Qwen3-VL encoder blocks")?;
+        Ok(Self {
+            backend: Arc::clone(backend),
+            ckpt_path: ckpt_buf,
+            st,
+            arch,
+            tp: TpShardConfig {
+                rank: 0,
+                world_size: 1,
+            },
+            layer_range: (start_layer, end_layer),
+            specs,
+            streamer,
+            ws: ManagedWorkspace::new(backend),
+            parked: false,
+        })
+    }
+
+    #[inline]
+    pub fn tp_config(&self) -> TpShardConfig {
+        self.tp
+    }
+
+    #[inline]
+    pub fn layer_range(&self) -> (usize, usize) {
+        self.layer_range
     }
 
     pub fn arch(&self) -> &QwenEncoderArch {
@@ -624,14 +829,16 @@ impl Qwen3VlEncoder {
         ctx.ws.upload_slice(off_cos, &cos_tab, stream)?;
         ctx.ws.upload_slice(off_sin, &sin_tab, stream)?;
 
-        for m in [chunk_cap, seq_len % TOKEN_CHUNK] {
-            if m == 0 {
-                continue;
+        if ctx.mark_prewarmed(((seq_len as u64) << 16) | 0x5157) {
+            for m in [chunk_cap, seq_len % TOKEN_CHUNK] {
+                if m == 0 {
+                    continue;
+                }
+                prewarm_linear(&be_lane, &self.specs[0].qkv, m)?;
+                prewarm_linear(&be_lane, &self.specs[0].o_proj, m)?;
+                prewarm_linear(&be_lane, &self.specs[0].gate_up, m)?;
+                prewarm_linear(&be_lane, &self.specs[0].down_proj, m)?;
             }
-            prewarm_linear(&be_lane, &self.specs[0].qkv, m)?;
-            prewarm_linear(&be_lane, &self.specs[0].o_proj, m)?;
-            prewarm_linear(&be_lane, &self.specs[0].gate_up, m)?;
-            prewarm_linear(&be_lane, &self.specs[0].down_proj, m)?;
         }
 
         let ws_base = ctx.ws.ptr_offset(0) as *mut u8;
@@ -817,6 +1024,696 @@ impl Qwen3VlEncoder {
         }
         guard.finish_pass(ctx)?;
         ctx.leave_workspace_idle();
+
+        Ok(TextEncodeOutput {
+            token_ids: token_ids.to_vec(),
+            token_tags: token_tags.to_vec(),
+            hidden_states,
+            seq_len,
+        })
+    }
+
+    /// Evaluates one Tensor-Parallel (`TP`) rank of `Qwen3VlEncoder` on `ctx`, synchronizing
+    /// `o_proj` and `down_proj` row-sharded partial products across `clique` via P2P `AllReduce`.
+    pub fn encode_tp_with_context(
+        &self,
+        ctx: &mut ExecutionContext,
+        clique: &MultiGpuCommClique,
+        ready_bar: Option<&std::sync::Barrier>,
+        done_bar: Option<&std::sync::Barrier>,
+        token_ids: &[i64],
+        token_tags: &[i64],
+    ) -> Result<TextEncodeOutput> {
+        self.encode_tp_with_context_precomputed(
+            ctx, clique, ready_bar, done_bar, None, token_ids, token_tags,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_tp_with_context_precomputed(
+        &self,
+        ctx: &mut ExecutionContext,
+        clique: &MultiGpuCommClique,
+        ready_bar: Option<&std::sync::Barrier>,
+        done_bar: Option<&std::sync::Barrier>,
+        precomputed: Option<(&[u8], &[f32], &[f32])>,
+        token_ids: &[i64],
+        token_tags: &[i64],
+    ) -> Result<TextEncodeOutput> {
+        if !self.tp.is_sharded() || clique.world_size() <= 1 {
+            return self.encode_with_context(ctx, token_ids, token_tags);
+        }
+        if clique.world_size() != self.tp.world_size {
+            bail!(
+                "encode_tp_with_context: clique world_size={} != encoder tp.world_size={}",
+                clique.world_size(),
+                self.tp.world_size
+            );
+        }
+        ctx.backend().bind_thread();
+        ctx.check_cancelled()?;
+        if token_ids.is_empty() {
+            bail!("Qwen3VlEncoder::encode_tp_with_context requires at least 1 token");
+        }
+        let seq_len = token_ids.len();
+        let p = self.tp.world_size;
+        let rank = self.tp.rank;
+        let d = self.arch.hidden_size;
+        let local_q_heads = self.arch.num_q_heads / p;
+        let local_kv_heads = self.arch.num_kv_heads / p;
+        let q_dim = local_q_heads * self.arch.head_dim;
+        let kv_dim = local_kv_heads * self.arch.head_dim;
+        let qkv_dim = q_dim + 2 * kv_dim;
+        let local_inter = self.arch.intermediate_size / p;
+        let max_k = local_inter.max(d).max(q_dim);
+        let max_n = (2 * local_inter).max(qkv_dim).max(d);
+
+        let owned_embed;
+        let owned_rope;
+        let (embed_slice, cos_slice, sin_slice): (&[u8], &[f32], &[f32]) =
+            if let Some((eb, cs, sn)) = precomputed {
+                (eb, cs, sn)
+            } else {
+                owned_embed = gather_embeddings_bf16(&self.st, &self.arch, token_ids)?;
+                owned_rope = build_rope_tables_1d_range(
+                    0,
+                    seq_len,
+                    self.arch.head_dim,
+                    self.arch.rope_theta,
+                );
+                (&owned_embed, &owned_rope.0, &owned_rope.1)
+            };
+        let align = |x: usize| (x + 255) & !255;
+
+        const TP_TOKEN_CHUNK: usize = 2048;
+        let chunk_cap = seq_len.min(TP_TOKEN_CHUNK);
+        let off_h = 0usize;
+        let off_qkv = align(off_h + seq_len * d * 2);
+        let off_attn_out = align(off_qkv + seq_len * qkv_dim * 2);
+        let off_mlp_mid = align(off_attn_out + seq_len * q_dim * 2);
+        let off_partial = align(off_mlp_mid + chunk_cap * max_n * 2);
+        let off_cos = align(off_partial + chunk_cap * d * 4);
+        let off_sin = align(off_cos + seq_len * (self.arch.head_dim / 2) * 4);
+        let off_qi8 = align(off_sin + seq_len * (self.arch.head_dim / 2) * 4);
+        let off_row_sc = align(off_qi8 + chunk_cap * max_k + 4096);
+        let off_ci32 = align(off_row_sc + chunk_cap * 4 + 4096);
+        let off_act_buf = align(off_ci32 + (48 << 20).max(chunk_cap * max_n * 4));
+        let off_out_f32 =
+            align(off_act_buf + (chunk_cap * (3 * max_k + max_n) * 2).max(16 << 20));
+        let total_ws = align(off_out_f32 + chunk_cap * d * 4);
+
+        let guard = self.streamer.enter_context_pass(ctx, total_ws)?;
+        let be_lane = Arc::clone(ctx.backend());
+        let stream = be_lane.compute_stream();
+        ctx.ws.copy_from_host_async(off_h, embed_slice, stream)?;
+        ctx.ws.upload_slice(off_cos, cos_slice, stream)?;
+        ctx.ws.upload_slice(off_sin, sin_slice, stream)?;
+
+        // Only block on `ready_bar` during the one-time prewarm pass so steady-state TP calls
+        // have zero OS-thread condvar wake latency before queueing GPU kernels.
+        if ctx.mark_prewarmed(((seq_len as u64) << 16) | (p as u64)) {
+            for b in &self.specs {
+                for m in [chunk_cap, seq_len % TP_TOKEN_CHUNK] {
+                    if m == 0 {
+                        continue;
+                    }
+                    dinkster_nn::note_linear_row_tile_scratch(&be_lane, &b.qkv, m);
+                    dinkster_nn::note_linear_row_tile_scratch(&be_lane, &b.o_proj, m);
+                    dinkster_nn::note_linear_row_tile_scratch(&be_lane, &b.gate_up, m);
+                    dinkster_nn::note_linear_row_tile_scratch(&be_lane, &b.down_proj, m);
+                }
+            }
+            for m in [chunk_cap, seq_len % TP_TOKEN_CHUNK] {
+                if m == 0 {
+                    continue;
+                }
+                for sp in [
+                    &self.specs[0].qkv,
+                    &self.specs[0].o_proj,
+                    &self.specs[0].gate_up,
+                    &self.specs[0].down_proj,
+                ] {
+                    dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, m, DType::BF16)?;
+                    prewarm_linear(&be_lane, sp, m)?;
+                }
+            }
+            if let Some(bar) = ready_bar {
+                bar.wait();
+            }
+        }
+
+        let ws_base = ctx.ws.ptr_offset(0) as *mut u8;
+        let ws_at = |off: usize| -> *mut c_void { unsafe { ws_base.add(off) as *mut c_void } };
+        let scratch = LinearScratch {
+            q_act_i8: ws_at(off_qi8) as *mut i8,
+            row_scales: ws_at(off_row_sc) as *mut f32,
+            c_i32: ws_at(off_ci32) as *mut i32,
+            act_buf: ws_at(off_act_buf),
+        };
+        let specs_ref = &self.specs;
+        let head_dim = self.arch.head_dim;
+
+        // Disable per-block graph capture around cross-GPU barriers when streaming or sharing;
+        // or keep eager P2P execution across layers.
+        self.streamer
+            .run_all_in_context_pass(&guard, ctx, None, |i, blob_ptr, be| unsafe {
+                let sp = &specs_ref[i];
+                let s_ptr = be.compute_stream();
+                let base_u8 = blob_ptr as *const u8;
+                let h_ptr = ws_at(off_h);
+                let qkv_ptr = ws_at(off_qkv);
+                let attn_out_ptr = ws_at(off_attn_out);
+                let mlp_mid_ptr = ws_at(off_mlp_mid);
+                let partial_ptr = ws_at(off_partial);
+
+                for t0 in (0..seq_len).step_by(TP_TOKEN_CHUNK) {
+                    let m = (seq_len - t0).min(TP_TOKEN_CHUNK);
+                    exec_linear(
+                        be,
+                        &sp.qkv,
+                        blob_ptr,
+                        (h_ptr as *const u8).add(t0 * d * 2) as *const c_void,
+                        m,
+                        DType::BF16,
+                        InputAct::RmsNorm,
+                        base_u8.add(sp.in_norm_off) as *const c_void,
+                        RMS_EPS,
+                        EpilogueMode::None,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        (qkv_ptr as *mut u8).add(t0 * qkv_dim * 2) as *mut c_void,
+                        &scratch,
+                    )?;
+                }
+
+                let q_ptr = qkv_ptr;
+                let k_ptr = (qkv_ptr as *mut u8).add(q_dim * 2) as *mut c_void;
+                let v_ptr = (qkv_ptr as *const u8).add((q_dim + kv_dim) * 2) as *const c_void;
+                let qn_ptr = sp
+                    .q_norm_off
+                    .map(|o| base_u8.add(o) as *const c_void)
+                    .unwrap_or(std::ptr::null());
+                let kn_ptr = sp
+                    .k_norm_off
+                    .map(|o| base_u8.add(o) as *const c_void)
+                    .unwrap_or(std::ptr::null());
+                dk_qk_rms_rope_split_half_bf16(
+                    q_ptr,
+                    qkv_dim as i64,
+                    k_ptr,
+                    qkv_dim as i64,
+                    qn_ptr,
+                    kn_ptr,
+                    ws_at(off_cos) as *const f32,
+                    ws_at(off_sin) as *const f32,
+                    seq_len as i64,
+                    local_q_heads as i32,
+                    local_kv_heads as i32,
+                    head_dim as i32,
+                    head_dim as i32,
+                    RMS_EPS,
+                    0,
+                    s_ptr,
+                );
+                flash_attn_bf16_checked(
+                    q_ptr,
+                    seq_len * qkv_dim,
+                    qkv_dim,
+                    k_ptr,
+                    seq_len * qkv_dim,
+                    qkv_dim,
+                    v_ptr,
+                    seq_len * qkv_dim,
+                    qkv_dim,
+                    attn_out_ptr,
+                    1,
+                    seq_len,
+                    seq_len,
+                    local_q_heads,
+                    local_kv_heads,
+                    head_dim,
+                    true,
+                    s_ptr,
+                )?;
+
+                for t0 in (0..seq_len).step_by(TP_TOKEN_CHUNK) {
+                    let m = (seq_len - t0).min(TP_TOKEN_CHUNK);
+                    let h_chunk = (h_ptr as *mut u8).add(t0 * d * 2) as *mut c_void;
+                    exec_linear_row_tp(
+                        be,
+                        clique,
+                        rank,
+                        &sp.o_proj,
+                        blob_ptr,
+                        (attn_out_ptr as *const u8).add(t0 * q_dim * 2) as *const c_void,
+                        m,
+                        InputAct::None,
+                        std::ptr::null(),
+                        0.0,
+                        h_chunk,
+                        h_chunk,
+                        partial_ptr,
+                        &scratch,
+                    )?;
+                }
+
+                for t0 in (0..seq_len).step_by(TP_TOKEN_CHUNK) {
+                    let m = (seq_len - t0).min(TP_TOKEN_CHUNK);
+                    let h_chunk = (h_ptr as *mut u8).add(t0 * d * 2) as *mut c_void;
+                    exec_linear(
+                        be,
+                        &sp.gate_up,
+                        blob_ptr,
+                        h_chunk,
+                        m,
+                        DType::BF16,
+                        InputAct::RmsNorm,
+                        base_u8.add(sp.post_norm_off) as *const c_void,
+                        RMS_EPS,
+                        EpilogueMode::None,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        mlp_mid_ptr,
+                        &scratch,
+                    )?;
+                    exec_linear_row_tp(
+                        be,
+                        clique,
+                        rank,
+                        &sp.down_proj,
+                        blob_ptr,
+                        mlp_mid_ptr,
+                        m,
+                        InputAct::SwiGlu,
+                        std::ptr::null(),
+                        0.0,
+                        h_chunk,
+                        h_chunk,
+                        partial_ptr,
+                        &scratch,
+                    )?;
+                }
+                Ok(())
+            })?;
+
+        let mut hidden_states = Vec::new();
+        if rank == 0 {
+            hidden_states.reserve(seq_len * d);
+            for t0 in (0..seq_len).step_by(TP_TOKEN_CHUNK) {
+                let m = (seq_len - t0).min(TP_TOKEN_CHUNK);
+                unsafe {
+                    dk_cast_bf16_to_f32(
+                        ws_at(off_h + t0 * d * 2),
+                        ws_at(off_out_f32) as *mut f32,
+                        (m * d) as i64,
+                        be_lane.compute_stream(),
+                    );
+                }
+                hidden_states.extend_from_slice(&ctx.ws.download_vec::<f32>(off_out_f32, m * d)?);
+            }
+        } else {
+            be_lane.sync_compute()?;
+        }
+        if let Some(bar) = done_bar {
+            bar.wait();
+        }
+        guard.finish_pass(ctx)?;
+        ctx.leave_workspace_idle();
+
+        Ok(TextEncodeOutput {
+            token_ids: token_ids.to_vec(),
+            token_tags: token_tags.to_vec(),
+            hidden_states,
+            seq_len,
+        })
+    }
+
+    /// Parallel multi-GPU `TP` prompt encoding across all `ranks_and_ctxs` simultaneously.
+    pub fn encode_tp_workgroup(
+        ranks_and_ctxs: &mut [(&Qwen3VlEncoder, &mut ExecutionContext)],
+        clique: &MultiGpuCommClique,
+        token_ids: &[i64],
+        token_tags: &[i64],
+    ) -> Result<TextEncodeOutput> {
+        if ranks_and_ctxs.is_empty() {
+            bail!("encode_tp_workgroup requires at least 1 TP rank");
+        }
+        if ranks_and_ctxs.len() == 1 {
+            let (enc, ctx) = &mut ranks_and_ctxs[0];
+            return enc.encode_with_context(ctx, token_ids, token_tags);
+        }
+        let n_ranks = ranks_and_ctxs.len();
+        let enc0 = ranks_and_ctxs[0].0;
+        let shared_embed = gather_embeddings_bf16(&enc0.st, &enc0.arch, token_ids)?;
+        let (shared_cos, shared_sin) = build_rope_tables_1d_range(
+            0,
+            token_ids.len(),
+            enc0.arch.head_dim,
+            enc0.arch.rope_theta,
+        );
+        let ready_bar = std::sync::Barrier::new(n_ranks);
+        let done_bar = std::sync::Barrier::new(n_ranks);
+        let results: Vec<Result<TextEncodeOutput>> = std::thread::scope(|s| {
+            let ready_ref = &ready_bar;
+            let done_ref = &done_bar;
+            let embed_ref = shared_embed.as_slice();
+            let cos_ref = shared_cos.as_slice();
+            let sin_ref = shared_sin.as_slice();
+            let mut handles = Vec::with_capacity(n_ranks);
+            for (enc_ref, ctx_ref) in ranks_and_ctxs.iter_mut() {
+                let enc = *enc_ref;
+                let ctx: &mut ExecutionContext = *ctx_ref;
+                handles.push(s.spawn(move || {
+                    enc.encode_tp_with_context_precomputed(
+                        ctx,
+                        clique,
+                        Some(ready_ref),
+                        Some(done_ref),
+                        Some((embed_ref, cos_ref, sin_ref)),
+                        token_ids,
+                        token_tags,
+                    )
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(r) => r,
+                    Err(_) => bail!("Qwen3-VL TP rank worker panicked"),
+                })
+                .collect()
+        });
+        let mut rank0_out = None;
+        for (r, res) in results.into_iter().enumerate() {
+            let out = res?;
+            if r == 0 {
+                rank0_out = Some(out);
+            }
+        }
+        rank0_out.context("encode_tp_workgroup: missing rank 0 output")
+    }
+
+    /// Evaluates Pipeline-Parallel (`PP = 2..8`, contiguous layer shards `0..K`, `K..N`) prompt
+    /// encoding across `stages_and_ctxs`, transferring `[seq_len, hidden_size]` BF16 hidden states
+    /// directly between GPUs via `MultiGpuCommClique` (`p2p_handoff_bf16_activation`).
+    pub fn encode_pp_stages(
+        stages_and_ctxs: &mut [(&Qwen3VlEncoder, &mut ExecutionContext)],
+        clique: &MultiGpuCommClique,
+        p2p_fp8: bool,
+        token_ids: &[i64],
+        token_tags: &[i64],
+    ) -> Result<TextEncodeOutput> {
+        if stages_and_ctxs.is_empty() {
+            bail!("encode_pp_stages requires at least 1 stage");
+        }
+        if stages_and_ctxs.len() == 1 {
+            let (enc, ctx) = &mut stages_and_ctxs[0];
+            return enc.encode_with_context(ctx, token_ids, token_tags);
+        }
+        if token_ids.is_empty() {
+            bail!("encode_pp_stages requires at least 1 token");
+        }
+        let total_layers = stages_and_ctxs[0].0.arch.num_layers;
+        let mut expected_start = 0usize;
+        for (stage, _) in stages_and_ctxs.iter() {
+            if stage.layer_range.0 != expected_start {
+                bail!(
+                    "encode_pp_stages: non-contiguous layer ranges: expected start {}, got {:?}",
+                    expected_start,
+                    stage.layer_range
+                );
+            }
+            expected_start = stage.layer_range.1;
+        }
+        if expected_start != total_layers {
+            bail!(
+                "encode_pp_stages: layer ranges end at {expected_start}, expected {total_layers}"
+            );
+        }
+
+        let seq_len = token_ids.len();
+        let arch = &stages_and_ctxs[0].0.arch;
+        let d = arch.hidden_size;
+        let q_dim = arch.num_q_heads * arch.head_dim;
+        let kv_dim = arch.num_kv_heads * arch.head_dim;
+        let qkv_dim = q_dim + 2 * kv_dim;
+        let max_k = arch.intermediate_size.max(d).max(q_dim);
+        let max_n = (2 * arch.intermediate_size).max(qkv_dim).max(d);
+        let align = |x: usize| (x + 255) & !255;
+
+        const TOKEN_CHUNK: usize = 256;
+        let chunk_cap = seq_len.min(TOKEN_CHUNK);
+        let off_h = 0usize;
+        let off_qkv = align(off_h + seq_len * d * 2);
+        let off_attn_out = align(off_qkv + seq_len * qkv_dim * 2);
+        let off_mlp_mid = align(off_attn_out + seq_len * q_dim * 2);
+        let off_cos = align(off_mlp_mid + chunk_cap * max_n * 2);
+        let off_sin = align(off_cos + seq_len * (arch.head_dim / 2) * 4);
+        let off_qi8 = align(off_sin + seq_len * (arch.head_dim / 2) * 4);
+        let off_row_sc = align(off_qi8 + chunk_cap * max_k + 4096);
+        let off_ci32 = align(off_row_sc + chunk_cap * 4 + 4096);
+        let off_act_buf = align(off_ci32 + (48 << 20).max(chunk_cap * max_n * 4));
+        let off_out_f32 =
+            align(off_act_buf + (chunk_cap * (3 * max_k + max_n) * 2).max(16 << 20));
+        let total_ws = align(off_out_f32 + chunk_cap * d * 4);
+
+        let (cos_tab, sin_tab) =
+            build_rope_tables_1d_range(0, seq_len, arch.head_dim, arch.rope_theta);
+        let num_stages = stages_and_ctxs.len();
+        let mut hidden_states = Vec::new();
+
+        // Keep only the current stage and (during handoff) next stage's pass open so VRAM turns over cleanly!
+        let mut prev_stage_idx: Option<usize> = None;
+        for s_idx in 0..num_stages {
+            {
+                let (enc, ctx) = &mut stages_and_ctxs[s_idx];
+                ctx.backend().bind_thread();
+                ctx.check_cancelled()?;
+                ctx.fit_workspace(total_ws)?;
+                let stream = ctx.backend().compute_stream();
+                if s_idx == 0 {
+                    let embed_bf16 = gather_embeddings_bf16(&enc.st, &enc.arch, token_ids)?;
+                    ctx.ws.copy_from_host_async(off_h, &embed_bf16, stream)?;
+                }
+                ctx.ws.upload_slice(off_cos, &cos_tab, stream)?;
+                ctx.ws.upload_slice(off_sin, &sin_tab, stream)?;
+            }
+            if let Some(prev_idx) = prev_stage_idx.take() {
+                let (left, right) = stages_and_ctxs.split_at_mut(s_idx);
+                let (_, prev_ctx) = &mut left[prev_idx];
+                let (_, curr_ctx) = &mut right[0];
+                let src_h = prev_ctx.ws.ptr_offset(off_h) as *const c_void;
+                let dst_h = curr_ctx.ws.ptr_offset(off_h);
+                unsafe {
+                    p2p_handoff_bf16_activation(
+                        clique,
+                        prev_idx,
+                        prev_ctx,
+                        src_h,
+                        s_idx,
+                        curr_ctx,
+                        dst_h,
+                        seq_len,
+                        d,
+                        p2p_fp8,
+                    )?;
+                }
+                prev_ctx.leave_workspace_idle();
+            }
+
+            let (enc, ctx) = &mut stages_and_ctxs[s_idx];
+            let guard = enc.streamer.enter_context_pass(ctx, total_ws)?;
+            let be_lane = Arc::clone(ctx.backend());
+            for m in [chunk_cap, seq_len % TOKEN_CHUNK] {
+                if m == 0 {
+                    continue;
+                }
+                prewarm_linear(&be_lane, &enc.specs[0].qkv, m)?;
+                prewarm_linear(&be_lane, &enc.specs[0].o_proj, m)?;
+                prewarm_linear(&be_lane, &enc.specs[0].gate_up, m)?;
+                prewarm_linear(&be_lane, &enc.specs[0].down_proj, m)?;
+            }
+            let ws_base = ctx.ws.ptr_offset(0) as *mut u8;
+            let ws_at =
+                |off: usize| -> *mut c_void { unsafe { ws_base.add(off) as *mut c_void } };
+            let scratch = LinearScratch {
+                q_act_i8: ws_at(off_qi8) as *mut i8,
+                row_scales: ws_at(off_row_sc) as *mut f32,
+                c_i32: ws_at(off_ci32) as *mut i32,
+                act_buf: ws_at(off_act_buf),
+            };
+            let specs_ref = &enc.specs;
+            let arch_ref = &enc.arch;
+            enc.streamer
+                .run_all_in_context_pass(&guard, ctx, None, |i, blob_ptr, be| unsafe {
+                    let sp = &specs_ref[i];
+                    let s_ptr = be.compute_stream();
+                    let base_u8 = blob_ptr as *const u8;
+                    let h_ptr = ws_at(off_h);
+                    let qkv_ptr = ws_at(off_qkv);
+                    let attn_out_ptr = ws_at(off_attn_out);
+                    let mlp_mid_ptr = ws_at(off_mlp_mid);
+
+                    for t0 in (0..seq_len).step_by(TOKEN_CHUNK) {
+                        let m = (seq_len - t0).min(TOKEN_CHUNK);
+                        exec_linear(
+                            be,
+                            &sp.qkv,
+                            blob_ptr,
+                            (h_ptr as *const u8).add(t0 * d * 2) as *const c_void,
+                            m,
+                            DType::BF16,
+                            InputAct::RmsNorm,
+                            base_u8.add(sp.in_norm_off) as *const c_void,
+                            RMS_EPS,
+                            EpilogueMode::None,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            (qkv_ptr as *mut u8).add(t0 * qkv_dim * 2) as *mut c_void,
+                            &scratch,
+                        )?;
+                    }
+
+                    let q_ptr = qkv_ptr;
+                    let k_ptr = (qkv_ptr as *mut u8).add(q_dim * 2) as *mut c_void;
+                    let v_ptr = (qkv_ptr as *const u8).add((q_dim + kv_dim) * 2) as *const c_void;
+                    let qn_ptr = sp
+                        .q_norm_off
+                        .map(|o| base_u8.add(o) as *const c_void)
+                        .unwrap_or(std::ptr::null());
+                    let kn_ptr = sp
+                        .k_norm_off
+                        .map(|o| base_u8.add(o) as *const c_void)
+                        .unwrap_or(std::ptr::null());
+                    dk_qk_rms_rope_split_half_bf16(
+                        q_ptr,
+                        qkv_dim as i64,
+                        k_ptr,
+                        qkv_dim as i64,
+                        qn_ptr,
+                        kn_ptr,
+                        ws_at(off_cos) as *const f32,
+                        ws_at(off_sin) as *const f32,
+                        seq_len as i64,
+                        arch_ref.num_q_heads as i32,
+                        arch_ref.num_kv_heads as i32,
+                        arch_ref.head_dim as i32,
+                        arch_ref.head_dim as i32,
+                        RMS_EPS,
+                        0,
+                        s_ptr,
+                    );
+                    flash_attn_bf16_checked(
+                        q_ptr,
+                        seq_len * qkv_dim,
+                        qkv_dim,
+                        k_ptr,
+                        seq_len * qkv_dim,
+                        qkv_dim,
+                        v_ptr,
+                        seq_len * qkv_dim,
+                        qkv_dim,
+                        attn_out_ptr,
+                        1,
+                        seq_len,
+                        seq_len,
+                        arch_ref.num_q_heads,
+                        arch_ref.num_kv_heads,
+                        arch_ref.head_dim,
+                        true,
+                        s_ptr,
+                    )?;
+
+                    for t0 in (0..seq_len).step_by(TOKEN_CHUNK) {
+                        let m = (seq_len - t0).min(TOKEN_CHUNK);
+                        let h_chunk = (h_ptr as *mut u8).add(t0 * d * 2) as *mut c_void;
+                        exec_linear(
+                            be,
+                            &sp.o_proj,
+                            blob_ptr,
+                            (attn_out_ptr as *const u8).add(t0 * q_dim * 2) as *const c_void,
+                            m,
+                            DType::BF16,
+                            InputAct::None,
+                            std::ptr::null(),
+                            0.0,
+                            EpilogueMode::AddResidual,
+                            h_chunk,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            h_chunk,
+                            &scratch,
+                        )?;
+                    }
+
+                    for t0 in (0..seq_len).step_by(TOKEN_CHUNK) {
+                        let m = (seq_len - t0).min(TOKEN_CHUNK);
+                        let h_chunk = (h_ptr as *mut u8).add(t0 * d * 2) as *mut c_void;
+                        exec_linear(
+                            be,
+                            &sp.gate_up,
+                            blob_ptr,
+                            h_chunk,
+                            m,
+                            DType::BF16,
+                            InputAct::RmsNorm,
+                            base_u8.add(sp.post_norm_off) as *const c_void,
+                            RMS_EPS,
+                            EpilogueMode::None,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            mlp_mid_ptr,
+                            &scratch,
+                        )?;
+                        exec_linear(
+                            be,
+                            &sp.down_proj,
+                            blob_ptr,
+                            mlp_mid_ptr,
+                            m,
+                            DType::BF16,
+                            InputAct::SwiGlu,
+                            std::ptr::null(),
+                            0.0,
+                            EpilogueMode::AddResidual,
+                            h_chunk,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            h_chunk,
+                            &scratch,
+                        )?;
+                    }
+                    Ok(())
+                })?;
+
+            if s_idx + 1 == num_stages {
+                hidden_states.reserve(seq_len * d);
+                for t0 in (0..seq_len).step_by(TOKEN_CHUNK) {
+                    let m = (seq_len - t0).min(TOKEN_CHUNK);
+                    unsafe {
+                        dk_cast_bf16_to_f32(
+                            ws_at(off_h + t0 * d * 2),
+                            ws_at(off_out_f32) as *mut f32,
+                            (m * d) as i64,
+                            be_lane.compute_stream(),
+                        );
+                    }
+                    hidden_states
+                        .extend_from_slice(&ctx.ws.download_vec::<f32>(off_out_f32, m * d)?);
+                }
+                guard.finish_pass(ctx)?;
+                ctx.leave_workspace_idle();
+            } else {
+                // Synchronize compute stream while `ctx.ws` stays mapped for P2P handoff to `s_idx + 1`.
+                be_lane.sync_compute()?;
+                drop(guard);
+                prev_stage_idx = Some(s_idx);
+            }
+        }
 
         Ok(TextEncodeOutput {
             token_ids: token_ids.to_vec(),

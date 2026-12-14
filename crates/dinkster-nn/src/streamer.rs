@@ -687,6 +687,58 @@ impl BlockStreamer {
         )
     }
 
+    /// Loads a contiguous slice of blocks `start_block..end_block` onto `backend` for universal
+    /// Multi-GPU `BlockShard` / `PipelineParallel` weight splitting (supporting both equal splits
+    /// and unequal ratios for heterogeneous VRAM cards).
+    ///
+    /// Each shard registers under `"{role_tag}[{start_block}..{end_block}]"` in `SharedHostWeights`,
+    /// so disjoint shards across `P` GPUs hold at most `1.0x` total host RAM combined (and `0`
+    /// host RAM bytes whenever each shard fits in its GPU's `PhysicalVmmPool` budget).
+    pub fn build_streaming_from_checkpoint_range<Spec, PackFn>(
+        backend: &Arc<CudaBackend>,
+        ckpt_path: impl AsRef<std::path::Path>,
+        role_tag: &str,
+        full_block_caps_bytes: &[usize],
+        start_block: usize,
+        end_block: usize,
+        headroom_bytes: usize,
+        pack_fn: PackFn,
+    ) -> Result<(Vec<Spec>, Self)>
+    where
+        Spec: Clone + Send + Sync + 'static,
+        PackFn: Fn(&SafetensorsFile, usize, &mut SliceBlobWriter<'_>) -> Result<Spec>
+            + Send
+            + Sync
+            + 'static,
+    {
+        if start_block >= end_block || end_block > full_block_caps_bytes.len() {
+            bail!(
+                "build_streaming_from_checkpoint_range: invalid range {start_block}..{end_block} (total blocks {})",
+                full_block_caps_bytes.len()
+            );
+        }
+        if start_block == 0 && end_block == full_block_caps_bytes.len() {
+            return Self::build_streaming_from_checkpoint(
+                backend,
+                ckpt_path,
+                role_tag,
+                full_block_caps_bytes,
+                headroom_bytes,
+                pack_fn,
+            );
+        }
+        let range_role = format!("{role_tag}[{start_block}..{end_block}]");
+        let slice_caps = &full_block_caps_bytes[start_block..end_block];
+        Self::build_streaming_from_checkpoint(
+            backend,
+            ckpt_path,
+            &range_role,
+            slice_caps,
+            headroom_bytes,
+            move |st_file, local_idx, sw| pack_fn(st_file, start_block + local_idx, sw),
+        )
+    }
+
     fn attach_to_cached_checkpoint<Spec, PackFn>(
         backend: &Arc<CudaBackend>,
         block_caps_bytes: &[usize],

@@ -5988,14 +5988,55 @@ __global__ void mgpu_system_barrier_kernel(
     }
 }
 
-// Multi-CTA elementwise FP32 AllReduce sum across `world_size` peer/mapped buffers (+ optional `residual_bf16`).
+// Multi-CTA 128-bit vectorized (`uint4`, 8 BF16 elements/thread) FP32 AllReduce sum across
+// `world_size` buffers (+ optional `residual_bf16`), with scalar fallback/tail for arbitrary `count`.
 __global__ void mgpu_reduce_peers_bf16_kernel(
     MgpuPeerPtrs8 peer_srcs,
     const __nv_bfloat16* __restrict__ residual_bf16,
     __nv_bfloat16* __restrict__ out_bf16,
     int world_size,
-    int64_t count
+    int64_t count,
+    int aligned_vec8
 ) {
+    if (aligned_vec8) {
+        const int64_t vec_count = count >> 3;
+        const int64_t v_idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+        if (v_idx < vec_count) {
+            float acc[8];
+            if (residual_bf16 != nullptr) {
+                uint4 rv = reinterpret_cast<const uint4*>(residual_bf16)[v_idx];
+                const __nv_bfloat16* rb = reinterpret_cast<const __nv_bfloat16*>(&rv);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) acc[k] = __bfloat162float(rb[k]);
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) acc[k] = 0.0f;
+            }
+            for (int p = 0; p < world_size; ++p) {
+                uint4 sv = reinterpret_cast<const uint4*>(peer_srcs.p[p])[v_idx];
+                const __nv_bfloat16* sb = reinterpret_cast<const __nv_bfloat16*>(&sv);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) acc[k] += __bfloat162float(sb[k]);
+            }
+            uint4 ov;
+            __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(&ov);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) ob[k] = __float2bfloat16_rn(acc[k]);
+            reinterpret_cast<uint4*>(out_bf16)[v_idx] = ov;
+            return;
+        }
+        const int64_t tail_idx = (vec_count << 3) + (v_idx - vec_count);
+        if (tail_idx < count) {
+            float acc = residual_bf16 ? __bfloat162float(residual_bf16[tail_idx]) : 0.0f;
+            for (int p = 0; p < world_size; ++p) {
+                const __nv_bfloat16* src = reinterpret_cast<const __nv_bfloat16*>(peer_srcs.p[p]);
+                acc += __bfloat162float(src[tail_idx]);
+            }
+            out_bf16[tail_idx] = __float2bfloat16_rn(acc);
+        }
+        return;
+    }
+
     int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= count) return;
     float acc = residual_bf16 ? __bfloat162float(residual_bf16[idx]) : 0.0f;
@@ -6003,7 +6044,135 @@ __global__ void mgpu_reduce_peers_bf16_kernel(
         const __nv_bfloat16* src = reinterpret_cast<const __nv_bfloat16*>(peer_srcs.p[p]);
         acc += __bfloat162float(src[idx]);
     }
-    out_bf16[idx] = __float2bfloat16(acc);
+    out_bf16[idx] = __float2bfloat16_rn(acc);
+}
+
+// 1-CTA low-latency AllReduce summing FP32 partial outputs across `world_size` ranks (+ optional
+// `residual_bf16`) and rounding to BF16 ONCE (`0` intermediate BF16 partial rounding loss!).
+__global__ void mgpu_allreduce_1cta_f32_to_bf16_kernel(
+    const float* __restrict__ local_src_f32,
+    const __nv_bfloat16* __restrict__ residual_bf16,
+    __nv_bfloat16* __restrict__ out_bf16,
+    MgpuPeerPtrs8 ring_bases,
+    uint64_t* __restrict__ local_seq_dev,
+    volatile uint64_t* __restrict__ ready_flags,
+    volatile uint64_t* __restrict__ ack_flags,
+    int rank,
+    int world_size,
+    int slot_stride_f32_elems,
+    int count
+) {
+    __shared__ uint64_t s_seq;
+    __shared__ int s_slot;
+    if (threadIdx.x == 0) {
+        uint64_t seq = (*local_seq_dev) + 1ULL;
+        *local_seq_dev = seq;
+        s_seq = seq;
+        s_slot = (int)(seq & (uint64_t)(MGPU_RING_SLOTS - 1));
+        if (seq > (uint64_t)MGPU_RING_SLOTS) {
+            uint64_t need_ack = seq - (uint64_t)MGPU_RING_SLOTS;
+            for (int p = 0; p < world_size; ++p) {
+                while (ack_flags[p * MGPU_FLAG_STRIDE] < need_ack) {
+                    __nanosleep(32);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const int slot_off = s_slot * slot_stride_f32_elems;
+    float* my_ring = reinterpret_cast<float*>(ring_bases.p[rank]) + slot_off;
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        my_ring[i] = local_src_f32[i];
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        ready_flags[rank * MGPU_FLAG_STRIDE] = s_seq;
+        for (int p = 0; p < world_size; ++p) {
+            while (ready_flags[p * MGPU_FLAG_STRIDE] < s_seq) {
+                __nanosleep(32);
+            }
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        float acc = residual_bf16 ? __bfloat162float(residual_bf16[i]) : 0.0f;
+        for (int p = 0; p < world_size; ++p) {
+            const float* pr = reinterpret_cast<const float*>(ring_bases.p[p]) + slot_off;
+            acc += pr[i];
+        }
+        out_bf16[i] = __float2bfloat16_rn(acc);
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        ack_flags[rank * MGPU_FLAG_STRIDE] = s_seq;
+    }
+}
+
+// Multi-CTA 128-bit vectorized (`float4`, 4 FP32 elements/thread) AllReduce sum across
+// `world_size` FP32 partial buffers (+ optional `residual_bf16`), rounding to BF16 ONCE.
+__global__ void mgpu_reduce_peers_f32_to_bf16_kernel(
+    MgpuPeerPtrs8 peer_srcs_f32,
+    const __nv_bfloat16* __restrict__ residual_bf16,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int world_size,
+    int64_t count,
+    int aligned_vec4
+) {
+    if (aligned_vec4) {
+        const int64_t vec_count = count >> 2;
+        const int64_t v_idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+        if (v_idx < vec_count) {
+            float acc[4];
+            if (residual_bf16 != nullptr) {
+                uint2 rv = reinterpret_cast<const uint2*>(residual_bf16)[v_idx];
+                const __nv_bfloat16* rb = reinterpret_cast<const __nv_bfloat16*>(&rv);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) acc[k] = __bfloat162float(rb[k]);
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) acc[k] = 0.0f;
+            }
+            for (int p = 0; p < world_size; ++p) {
+                float4 sv = reinterpret_cast<const float4*>(peer_srcs_f32.p[p])[v_idx];
+                acc[0] += sv.x;
+                acc[1] += sv.y;
+                acc[2] += sv.z;
+                acc[3] += sv.w;
+            }
+            uint2 ov;
+            __nv_bfloat16* ob = reinterpret_cast<__nv_bfloat16*>(&ov);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) ob[k] = __float2bfloat16_rn(acc[k]);
+            reinterpret_cast<uint2*>(out_bf16)[v_idx] = ov;
+            return;
+        }
+        const int64_t tail_idx = (vec_count << 2) + (v_idx - vec_count);
+        if (tail_idx < count) {
+            float acc = residual_bf16 ? __bfloat162float(residual_bf16[tail_idx]) : 0.0f;
+            for (int p = 0; p < world_size; ++p) {
+                const float* src = reinterpret_cast<const float*>(peer_srcs_f32.p[p]);
+                acc += src[tail_idx];
+            }
+            out_bf16[tail_idx] = __float2bfloat16_rn(acc);
+        }
+        return;
+    }
+
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    float acc = residual_bf16 ? __bfloat162float(residual_bf16[idx]) : 0.0f;
+    for (int p = 0; p < world_size; ++p) {
+        const float* src = reinterpret_cast<const float*>(peer_srcs_f32.p[p]);
+        acc += src[idx];
+    }
+    out_bf16[idx] = __float2bfloat16_rn(acc);
 }
 
 // `CUgraph`-capturable TP token broadcast: Rank 0 publishes `*cur_tok_dev` into `tok_ring[slot]`;
@@ -6179,10 +6348,74 @@ void dk_mgpu_reduce_peers_bf16(
 ) {
     if (count <= 0 || world_size <= 0 || world_size > 8) return;
     MgpuPeerPtrs8 ptrs{};
-    for (int i = 0; i < world_size; ++i) ptrs.p[i] = peer_srcs_host[i];
-    unsigned int blocks = (unsigned int)((count + 255) / 256);
+    uintptr_t mask = reinterpret_cast<uintptr_t>(out_bf16)
+        | reinterpret_cast<uintptr_t>(residual_bf16);
+    for (int i = 0; i < world_size; ++i) {
+        ptrs.p[i] = peer_srcs_host[i];
+        mask |= reinterpret_cast<uintptr_t>(peer_srcs_host[i]);
+    }
+    const int aligned_vec8 = ((mask & 15u) == 0u) ? 1 : 0;
+    const int64_t work_items = aligned_vec8 ? ((count >> 3) + (count & 7)) : count;
+    unsigned int blocks = (unsigned int)((work_items + 255) / 256);
     mgpu_reduce_peers_bf16_kernel<<<blocks, 256, 0, (cudaStream_t)stream>>>(
-        ptrs, (const __nv_bfloat16*)residual_bf16, (__nv_bfloat16*)out_bf16, world_size, count
+        ptrs, (const __nv_bfloat16*)residual_bf16, (__nv_bfloat16*)out_bf16, world_size, count, aligned_vec8
+    );
+}
+
+void dk_mgpu_allreduce_1cta_f32_to_bf16(
+    const float* local_src_f32,
+    const void* residual_bf16,
+    void* out_bf16,
+    void* const* ring_bases_host,
+    uint64_t* local_seq_dev,
+    uint64_t* ready_flags_dev,
+    uint64_t* ack_flags_dev,
+    int rank,
+    int world_size,
+    int slot_stride_f32_elems,
+    int count,
+    void* stream
+) {
+    if (count <= 0 || world_size <= 0 || world_size > 8) return;
+    MgpuPeerPtrs8 ptrs{};
+    for (int i = 0; i < world_size; ++i) ptrs.p[i] = ring_bases_host[i];
+    mgpu_allreduce_1cta_f32_to_bf16_kernel<<<1, 512, 0, (cudaStream_t)stream>>>(
+        local_src_f32,
+        (const __nv_bfloat16*)residual_bf16,
+        (__nv_bfloat16*)out_bf16,
+        ptrs,
+        local_seq_dev,
+        ready_flags_dev,
+        ack_flags_dev,
+        rank,
+        world_size,
+        slot_stride_f32_elems,
+        count
+    );
+}
+
+void dk_mgpu_reduce_peers_f32_to_bf16(
+    void* const* peer_srcs_f32_host,
+    const void* residual_bf16,
+    void* out_bf16,
+    int world_size,
+    int64_t count,
+    void* stream
+) {
+    if (count <= 0 || world_size <= 0 || world_size > 8) return;
+    MgpuPeerPtrs8 ptrs{};
+    uintptr_t f32_mask = 0u;
+    for (int i = 0; i < world_size; ++i) {
+        ptrs.p[i] = peer_srcs_f32_host[i];
+        f32_mask |= reinterpret_cast<uintptr_t>(peer_srcs_f32_host[i]);
+    }
+    uintptr_t bf16_mask = reinterpret_cast<uintptr_t>(out_bf16)
+        | reinterpret_cast<uintptr_t>(residual_bf16);
+    const int aligned_vec4 = (((f32_mask & 15u) == 0u) && ((bf16_mask & 7u) == 0u)) ? 1 : 0;
+    const int64_t work_items = aligned_vec4 ? ((count >> 2) + (count & 3)) : count;
+    unsigned int blocks = (unsigned int)((work_items + 255) / 256);
+    mgpu_reduce_peers_f32_to_bf16_kernel<<<blocks, 256, 0, (cudaStream_t)stream>>>(
+        ptrs, (const __nv_bfloat16*)residual_bf16, (__nv_bfloat16*)out_bf16, world_size, count, aligned_vec4
     );
 }
 
@@ -7220,6 +7453,453 @@ void dk_cuda_vit_vae_unpatch_blend_tile_f16(
         strip_prev, strip_curr, left_prev, left_curr,
         prev_temporal_ov, chunk_final_out, next_temporal_ov,
         (const DkVitVaeFrameTask*)tasks, num_active_frames
+    );
+}
+
+} // extern "C"
+
+namespace {
+
+// Exact online FP32 LSE Ring Attention combiner: 1 warp (32 threads) owns 1 `(b_i, s_i, h_i)`
+// token-head vector so `acc_lse_f32[lse_idx]` (`[B, Hq, Sq]`) has zero cross-warp read/write races.
+__global__ void lse_ring_update_bf16_kernel(
+    float* __restrict__ acc_o_f32,
+    float* __restrict__ acc_lse_f32,
+    const __nv_bfloat16* __restrict__ step_o_bf16,
+    int64_t step_o_stride_b,
+    int64_t step_o_stride_s,
+    const float* __restrict__ step_lse_f32,
+    __nv_bfloat16* __restrict__ finalize_out_bf16,
+    int64_t out_stride_b,
+    int64_t out_stride_s,
+    int b_count,
+    int sq,
+    int hq,
+    int head_dim,
+    int ring_step
+) {
+    const int64_t total_vecs = (int64_t)b_count * sq * hq;
+    const int64_t warp_id = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp_id >= total_vecs) return;
+
+    const int h_i = (int)(warp_id % hq);
+    const int64_t t1 = warp_id / hq;
+    const int s_i = (int)(t1 % sq);
+    const int b_i = (int)(t1 / sq);
+
+    const int64_t lse_idx = ((int64_t)b_i * hq + h_i) * sq + s_i;
+    const int64_t acc_base = ((int64_t)b_i * sq + s_i) * ((int64_t)hq * head_dim) + (int64_t)h_i * head_dim;
+    const int64_t step_base = (int64_t)b_i * step_o_stride_b + (int64_t)s_i * step_o_stride_s + (int64_t)h_i * head_dim;
+    const int64_t out_base = (int64_t)b_i * out_stride_b + (int64_t)s_i * out_stride_s + (int64_t)h_i * head_dim;
+
+    const float new_lse = step_lse_f32[lse_idx];
+    if (ring_step == 0) {
+        if (lane == 0) {
+            acc_lse_f32[lse_idx] = new_lse;
+        }
+        for (int d = lane; d < head_dim; d += 32) {
+            float v = __bfloat162float(step_o_bf16[step_base + d]);
+            acc_o_f32[acc_base + d] = v;
+            if (finalize_out_bf16 != nullptr) {
+                finalize_out_bf16[out_base + d] = __float2bfloat16_rn(v);
+            }
+        }
+        return;
+    }
+
+    const float old_lse = acc_lse_f32[lse_idx];
+    if (!isfinite(new_lse)) {
+        if (finalize_out_bf16 != nullptr) {
+            for (int d = lane; d < head_dim; d += 32) {
+                finalize_out_bf16[out_base + d] = __float2bfloat16_rn(acc_o_f32[acc_base + d]);
+            }
+        }
+        return;
+    }
+    if (!isfinite(old_lse)) {
+        if (lane == 0) {
+            acc_lse_f32[lse_idx] = new_lse;
+        }
+        for (int d = lane; d < head_dim; d += 32) {
+            float v = __bfloat162float(step_o_bf16[step_base + d]);
+            acc_o_f32[acc_base + d] = v;
+            if (finalize_out_bf16 != nullptr) {
+                finalize_out_bf16[out_base + d] = __float2bfloat16_rn(v);
+            }
+        }
+        return;
+    }
+
+    const float m = fmaxf(old_lse, new_lse);
+    const float w_old = __expf(old_lse - m);
+    const float w_new = __expf(new_lse - m);
+    const float sum_w = fmaxf(w_old + w_new, 1e-30f);
+    const float inv_w = 1.0f / sum_w;
+    const float merged_lse = m + __logf(sum_w);
+    if (lane == 0) {
+        acc_lse_f32[lse_idx] = merged_lse;
+    }
+    for (int d = lane; d < head_dim; d += 32) {
+        float vo = acc_o_f32[acc_base + d];
+        float vn = __bfloat162float(step_o_bf16[step_base + d]);
+        float merged = (w_old * vo + w_new * vn) * inv_w;
+        acc_o_f32[acc_base + d] = merged;
+        if (finalize_out_bf16 != nullptr) {
+            finalize_out_bf16[out_base + d] = __float2bfloat16_rn(merged);
+        }
+    }
+}
+
+__device__ __forceinline__ float warp_max_abs_f32(float v) {
+    v = fabsf(v);
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, mask));
+    }
+    return v;
+}
+
+// Packs strided `[B, S, H, D]` BF16 vectors into `[float scales[total_vecs] | fp8 data[total_vecs * D]]`.
+__global__ void p2p_pack_bf16_to_fp8_kernel(
+    const __nv_bfloat16* __restrict__ src_bf16,
+    int64_t src_b_stride,
+    int64_t src_s_stride,
+    float* __restrict__ dst_scales,
+    __nv_fp8_e4m3* __restrict__ dst_fp8,
+    int b_count,
+    int s_len,
+    int h_count,
+    int head_dim
+) {
+    const int64_t total_vecs = (int64_t)b_count * s_len * h_count;
+    const int64_t warp_id = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp_id >= total_vecs) return;
+
+    const int h_i = (int)(warp_id % h_count);
+    const int64_t t1 = warp_id / h_count;
+    const int s_i = (int)(t1 % s_len);
+    const int b_i = (int)(t1 / s_len);
+    const int64_t src_base = (int64_t)b_i * src_b_stride + (int64_t)s_i * src_s_stride + (int64_t)h_i * head_dim;
+
+    float local_max = 0.0f;
+    for (int d = lane; d < head_dim; d += 32) {
+        local_max = fmaxf(local_max, fabsf(__bfloat162float(src_bf16[src_base + d])));
+    }
+    const float amax = warp_max_abs_f32(local_max);
+    const float scale = (amax > 1e-12f) ? (amax / 448.0f) : 1.0f;
+    const float inv_scale = 1.0f / scale;
+    if (lane == 0) {
+        dst_scales[warp_id] = scale;
+    }
+    const int64_t dst_base = warp_id * head_dim;
+    for (int d = lane; d < head_dim; d += 32) {
+        float q = __bfloat162float(src_bf16[src_base + d]) * inv_scale;
+        q = fminf(448.0f, fmaxf(-448.0f, q));
+        dst_fp8[dst_base + d] = __nv_fp8_e4m3(q);
+    }
+}
+
+// Unpacks `[float scales[total_vecs] | fp8 data[total_vecs * D]]` into strided `[B, S, H, D]` BF16.
+__global__ void p2p_unpack_fp8_to_bf16_kernel(
+    const float* __restrict__ src_scales,
+    const __nv_fp8_e4m3* __restrict__ src_fp8,
+    __nv_bfloat16* __restrict__ dst_bf16,
+    int64_t dst_b_stride,
+    int64_t dst_s_stride,
+    int b_count,
+    int s_len,
+    int h_count,
+    int head_dim
+) {
+    const int64_t total_vecs = (int64_t)b_count * s_len * h_count;
+    const int64_t warp_id = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp_id >= total_vecs) return;
+
+    const int h_i = (int)(warp_id % h_count);
+    const int64_t t1 = warp_id / h_count;
+    const int s_i = (int)(t1 % s_len);
+    const int b_i = (int)(t1 / s_len);
+    const float scale = src_scales[warp_id];
+    const int64_t src_base = warp_id * head_dim;
+    const int64_t dst_base = (int64_t)b_i * dst_b_stride + (int64_t)s_i * dst_s_stride + (int64_t)h_i * head_dim;
+    for (int d = lane; d < head_dim; d += 32) {
+        float v = float(src_fp8[src_base + d]) * scale;
+        dst_bf16[dst_base + d] = __float2bfloat16_rn(v);
+    }
+}
+
+// FP8 E4M3 P2P Ulysses forward scatter (`[B, S_local, U * H_local, D]` BF16 -> peer `p`'s packed FP8
+// `[B, U * S_local, H_local, D]`, cutting cross-GPU PCIe bytes by ~1.94x).
+__global__ void ulysses_scatter_seq_to_heads_p2p_fp8_kernel(
+    const __nv_bfloat16* __restrict__ src_bf16,
+    int64_t src_b_stride,
+    int64_t src_s_stride,
+    MgpuPeerPtrs8 peer_recv_bufs,
+    int rank,
+    int world_size,
+    int b_count,
+    int s_local,
+    int h_local,
+    int head_dim
+) {
+    const int h_total = world_size * h_local;
+    const int s_total = world_size * s_local;
+    const int64_t total_src_vecs = (int64_t)b_count * s_local * h_total;
+    const int64_t peer_total_vecs = (int64_t)b_count * s_total * h_local;
+    const int64_t warp_id = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp_id >= total_src_vecs) return;
+
+    const int h = (int)(warp_id % h_total);
+    const int64_t t1 = warp_id / h_total;
+    const int sl = (int)(t1 % s_local);
+    const int b = (int)(t1 / s_local);
+
+    const int dst_peer = h / h_local;
+    const int hl = h % h_local;
+    const int s_global = rank * s_local + sl;
+
+    const int64_t src_base = (int64_t)b * src_b_stride + (int64_t)sl * src_s_stride + (int64_t)h * head_dim;
+    const int64_t dst_vec = ((int64_t)b * s_total + s_global) * h_local + hl;
+
+    float local_max = 0.0f;
+    for (int d = lane; d < head_dim; d += 32) {
+        local_max = fmaxf(local_max, fabsf(__bfloat162float(src_bf16[src_base + d])));
+    }
+    const float amax = warp_max_abs_f32(local_max);
+    const float scale = (amax > 1e-12f) ? (amax / 448.0f) : 1.0f;
+    const float inv_scale = 1.0f / scale;
+
+    uint8_t* peer_base = reinterpret_cast<uint8_t*>(peer_recv_bufs.p[dst_peer]);
+    float* peer_scales = reinterpret_cast<float*>(peer_base);
+    __nv_fp8_e4m3* peer_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(peer_base + peer_total_vecs * sizeof(float));
+    if (lane == 0) {
+        peer_scales[dst_vec] = scale;
+    }
+    const int64_t dst_fp8_base = dst_vec * head_dim;
+    for (int d = lane; d < head_dim; d += 32) {
+        float q = __bfloat162float(src_bf16[src_base + d]) * inv_scale;
+        q = fminf(448.0f, fmaxf(-448.0f, q));
+        peer_fp8[dst_fp8_base + d] = __nv_fp8_e4m3(q);
+    }
+}
+
+// FP8 E4M3 P2P Ulysses reverse scatter (`[B, U * S_local, H_local, D]` BF16 -> peer `p`'s packed FP8
+// `[B, S_local, U * H_local, D]`).
+__global__ void ulysses_scatter_heads_to_seq_p2p_fp8_kernel(
+    const __nv_bfloat16* __restrict__ local_attn_bf16,
+    MgpuPeerPtrs8 peer_out_bufs,
+    int rank,
+    int world_size,
+    int b_count,
+    int s_local,
+    int h_local,
+    int head_dim
+) {
+    const int s_total = world_size * s_local;
+    const int h_total = world_size * h_local;
+    const int64_t total_src_vecs = (int64_t)b_count * s_total * h_local;
+    const int64_t peer_total_vecs = (int64_t)b_count * s_local * h_total;
+    const int64_t warp_id = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp_id >= total_src_vecs) return;
+
+    const int hl = (int)(warp_id % h_local);
+    const int64_t t1 = warp_id / h_local;
+    const int sg = (int)(t1 % s_total);
+    const int b = (int)(t1 / s_total);
+
+    const int dst_peer = sg / s_local;
+    const int sl = sg % s_local;
+    const int h_global = rank * h_local + hl;
+
+    const int64_t src_base = warp_id * head_dim;
+    const int64_t dst_vec = ((int64_t)b * s_local + sl) * h_total + h_global;
+
+    float local_max = 0.0f;
+    for (int d = lane; d < head_dim; d += 32) {
+        local_max = fmaxf(local_max, fabsf(__bfloat162float(local_attn_bf16[src_base + d])));
+    }
+    const float amax = warp_max_abs_f32(local_max);
+    const float scale = (amax > 1e-12f) ? (amax / 448.0f) : 1.0f;
+    const float inv_scale = 1.0f / scale;
+
+    uint8_t* peer_base = reinterpret_cast<uint8_t*>(peer_out_bufs.p[dst_peer]);
+    float* peer_scales = reinterpret_cast<float*>(peer_base);
+    __nv_fp8_e4m3* peer_fp8 = reinterpret_cast<__nv_fp8_e4m3*>(peer_base + peer_total_vecs * sizeof(float));
+    if (lane == 0) {
+        peer_scales[dst_vec] = scale;
+    }
+    const int64_t dst_fp8_base = dst_vec * head_dim;
+    for (int d = lane; d < head_dim; d += 32) {
+        float q = __bfloat162float(local_attn_bf16[src_base + d]) * inv_scale;
+        q = fminf(448.0f, fmaxf(-448.0f, q));
+        peer_fp8[dst_fp8_base + d] = __nv_fp8_e4m3(q);
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+void dk_lse_ring_update_bf16(
+    float* acc_o_f32,
+    float* acc_lse_f32,
+    const void* step_o_bf16,
+    int64_t step_o_stride_b,
+    int64_t step_o_stride_s,
+    const float* step_lse_f32,
+    void* finalize_out_bf16,
+    int64_t out_stride_b,
+    int64_t out_stride_s,
+    int b_count,
+    int sq,
+    int hq,
+    int head_dim,
+    int ring_step,
+    void* stream
+) {
+    int64_t total_vecs = (int64_t)b_count * sq * hq;
+    if (total_vecs <= 0 || head_dim <= 0) return;
+    unsigned int blocks = (unsigned int)((total_vecs + 3) / 4);
+    lse_ring_update_bf16_kernel<<<blocks, 128, 0, (cudaStream_t)stream>>>(
+        acc_o_f32,
+        acc_lse_f32,
+        (const __nv_bfloat16*)step_o_bf16,
+        step_o_stride_b,
+        step_o_stride_s,
+        step_lse_f32,
+        (__nv_bfloat16*)finalize_out_bf16,
+        out_stride_b,
+        out_stride_s,
+        b_count,
+        sq,
+        hq,
+        head_dim,
+        ring_step
+    );
+}
+
+void dk_p2p_pack_bf16_to_fp8(
+    const void* src_bf16,
+    int64_t src_b_stride,
+    int64_t src_s_stride,
+    void* dst_packed_fp8,
+    int b_count,
+    int s_len,
+    int h_count,
+    int head_dim,
+    void* stream
+) {
+    int64_t total_vecs = (int64_t)b_count * s_len * h_count;
+    if (total_vecs <= 0 || head_dim <= 0) return;
+    uint8_t* base = reinterpret_cast<uint8_t*>(dst_packed_fp8);
+    float* scales = reinterpret_cast<float*>(base);
+    __nv_fp8_e4m3* fp8_ptr = reinterpret_cast<__nv_fp8_e4m3*>(base + total_vecs * sizeof(float));
+    unsigned int blocks = (unsigned int)((total_vecs + 3) / 4);
+    p2p_pack_bf16_to_fp8_kernel<<<blocks, 128, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)src_bf16,
+        src_b_stride,
+        src_s_stride,
+        scales,
+        fp8_ptr,
+        b_count,
+        s_len,
+        h_count,
+        head_dim
+    );
+}
+
+void dk_p2p_unpack_fp8_to_bf16(
+    const void* src_packed_fp8,
+    void* dst_bf16,
+    int64_t dst_b_stride,
+    int64_t dst_s_stride,
+    int b_count,
+    int s_len,
+    int h_count,
+    int head_dim,
+    void* stream
+) {
+    int64_t total_vecs = (int64_t)b_count * s_len * h_count;
+    if (total_vecs <= 0 || head_dim <= 0) return;
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(src_packed_fp8);
+    const float* scales = reinterpret_cast<const float*>(base);
+    const __nv_fp8_e4m3* fp8_ptr = reinterpret_cast<const __nv_fp8_e4m3*>(base + total_vecs * sizeof(float));
+    unsigned int blocks = (unsigned int)((total_vecs + 3) / 4);
+    p2p_unpack_fp8_to_bf16_kernel<<<blocks, 128, 0, (cudaStream_t)stream>>>(
+        scales,
+        fp8_ptr,
+        (__nv_bfloat16*)dst_bf16,
+        dst_b_stride,
+        dst_s_stride,
+        b_count,
+        s_len,
+        h_count,
+        head_dim
+    );
+}
+
+void dk_ulysses_scatter_seq_to_heads_p2p_fp8(
+    const void* src_bf16,
+    int64_t src_b_stride,
+    int64_t src_s_stride,
+    void* const* peer_recv_bufs_host,
+    int rank,
+    int world_size,
+    int b_count,
+    int s_local,
+    int h_local,
+    int head_dim,
+    void* stream
+) {
+    int64_t total_vecs = (int64_t)b_count * s_local * (world_size * h_local);
+    if (total_vecs <= 0 || world_size <= 0 || world_size > 8 || head_dim <= 0) return;
+    MgpuPeerPtrs8 ptrs{};
+    for (int i = 0; i < world_size; ++i) ptrs.p[i] = peer_recv_bufs_host[i];
+    unsigned int blocks = (unsigned int)((total_vecs + 3) / 4);
+    ulysses_scatter_seq_to_heads_p2p_fp8_kernel<<<blocks, 128, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)src_bf16,
+        src_b_stride,
+        src_s_stride,
+        ptrs,
+        rank,
+        world_size,
+        b_count,
+        s_local,
+        h_local,
+        head_dim
+    );
+}
+
+void dk_ulysses_scatter_heads_to_seq_p2p_fp8(
+    const void* local_attn_bf16,
+    void* const* peer_out_bufs_host,
+    int rank,
+    int world_size,
+    int b_count,
+    int s_local,
+    int h_local,
+    int head_dim,
+    void* stream
+) {
+    int64_t total_vecs = (int64_t)b_count * (world_size * s_local) * h_local;
+    if (total_vecs <= 0 || world_size <= 0 || world_size > 8 || head_dim <= 0) return;
+    MgpuPeerPtrs8 ptrs{};
+    for (int i = 0; i < world_size; ++i) ptrs.p[i] = peer_out_bufs_host[i];
+    unsigned int blocks = (unsigned int)((total_vecs + 3) / 4);
+    ulysses_scatter_heads_to_seq_p2p_fp8_kernel<<<blocks, 128, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)local_attn_bf16,
+        ptrs,
+        rank,
+        world_size,
+        b_count,
+        s_local,
+        h_local,
+        head_dim
     );
 }
 

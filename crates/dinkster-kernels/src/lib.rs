@@ -3187,6 +3187,457 @@ pub unsafe fn flash_attn_bf16_strided_out_checked(
     )
 }
 
+/// Packed byte length `[float scales[total_vecs] | fp8 data[total_vecs * head_dim]]` for FP8 E4M3 P2P collectives.
+#[inline]
+pub const fn p2p_fp8_packed_bytes(total_vecs: usize, head_dim: usize) -> usize {
+    total_vecs * (4 + head_dim)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn flash_attn_bf16_lse_strided_out_checked(
+    q: *const c_void,
+    q_stride_b: usize,
+    q_stride_s: usize,
+    k: *const c_void,
+    k_stride_b: usize,
+    k_stride_s: usize,
+    v: *const c_void,
+    v_stride_b: usize,
+    v_stride_s: usize,
+    out: *mut c_void,
+    o_stride_b: usize,
+    o_stride_s: usize,
+    out_lse_f32: *mut f32,
+    b: usize,
+    sq: usize,
+    skv: usize,
+    hq: usize,
+    hkv: usize,
+    head_dim: usize,
+    is_causal: bool,
+    stream: *mut c_void,
+) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        extern "C" {
+            fn dk_fa2_fwd_lse(
+                q: *const c_void,
+                q_stride_b: i64,
+                q_stride_s: i64,
+                q_stride_h: i64,
+                k: *const c_void,
+                k_stride_b: i64,
+                k_stride_s: i64,
+                k_stride_h: i64,
+                v: *const c_void,
+                v_stride_b: i64,
+                v_stride_s: i64,
+                v_stride_h: i64,
+                out: *mut c_void,
+                o_stride_b: i64,
+                o_stride_s: i64,
+                o_stride_h: i64,
+                out_lse: *mut f32,
+                b: i32,
+                sq: i32,
+                skv: i32,
+                hq: i32,
+                hkv: i32,
+                head_dim: i32,
+                is_bf16: i32,
+                is_causal: i32,
+                stream: *mut c_void,
+            ) -> bool;
+        }
+        let ok = dk_fa2_fwd_lse(
+            q,
+            q_stride_b as i64,
+            q_stride_s as i64,
+            head_dim as i64,
+            k,
+            k_stride_b as i64,
+            k_stride_s as i64,
+            head_dim as i64,
+            v,
+            v_stride_b as i64,
+            v_stride_s as i64,
+            head_dim as i64,
+            out,
+            o_stride_b as i64,
+            o_stride_s as i64,
+            head_dim as i64,
+            out_lse_f32,
+            b as i32,
+            sq as i32,
+            skv as i32,
+            hq as i32,
+            hkv as i32,
+            head_dim as i32,
+            1,
+            i32::from(is_causal),
+            stream,
+        );
+        if !ok {
+            anyhow::bail!(
+                "dk_fa2_fwd_lse failed (b={b}, sq={sq}, skv={skv}, hq={hq}, hkv={hkv}, head_dim={head_dim})"
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (
+            q, q_stride_b, q_stride_s, k, k_stride_b, k_stride_s, v, v_stride_b, v_stride_s, out,
+            o_stride_b, o_stride_s, out_lse_f32, b, sq, skv, hq, hkv, head_dim, is_causal, stream,
+        );
+        anyhow::bail!("flash_attn_bf16_lse_strided_out_checked requires CUDA")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn dk_lse_ring_update_bf16_checked(
+    acc_o_f32: *mut f32,
+    acc_lse_f32: *mut f32,
+    step_o_bf16: *const c_void,
+    step_o_stride_b: usize,
+    step_o_stride_s: usize,
+    step_lse_f32: *const f32,
+    finalize_out_bf16: *mut c_void,
+    out_stride_b: usize,
+    out_stride_s: usize,
+    b_count: usize,
+    sq: usize,
+    hq: usize,
+    head_dim: usize,
+    ring_step: usize,
+    stream: *mut c_void,
+) {
+    #[cfg(feature = "cuda")]
+    {
+        extern "C" {
+            fn dk_lse_ring_update_bf16(
+                acc_o_f32: *mut f32,
+                acc_lse_f32: *mut f32,
+                step_o_bf16: *const c_void,
+                step_o_stride_b: i64,
+                step_o_stride_s: i64,
+                step_lse_f32: *const f32,
+                finalize_out_bf16: *mut c_void,
+                out_stride_b: i64,
+                out_stride_s: i64,
+                b_count: i32,
+                sq: i32,
+                hq: i32,
+                head_dim: i32,
+                ring_step: i32,
+                stream: *mut c_void,
+            );
+        }
+        dk_lse_ring_update_bf16(
+            acc_o_f32,
+            acc_lse_f32,
+            step_o_bf16,
+            step_o_stride_b as i64,
+            step_o_stride_s as i64,
+            step_lse_f32,
+            finalize_out_bf16,
+            out_stride_b as i64,
+            out_stride_s as i64,
+            b_count as i32,
+            sq as i32,
+            hq as i32,
+            head_dim as i32,
+            ring_step as i32,
+            stream,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = (
+        acc_o_f32, acc_lse_f32, step_o_bf16, step_o_stride_b, step_o_stride_s, step_lse_f32,
+        finalize_out_bf16, out_stride_b, out_stride_s, b_count, sq, hq, head_dim, ring_step,
+        stream,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn dk_p2p_pack_bf16_to_fp8_checked(
+    src_bf16: *const c_void,
+    src_b_stride: usize,
+    src_s_stride: usize,
+    dst_packed_fp8: *mut c_void,
+    b_count: usize,
+    s_len: usize,
+    h_count: usize,
+    head_dim: usize,
+    stream: *mut c_void,
+) {
+    #[cfg(feature = "cuda")]
+    {
+        extern "C" {
+            fn dk_p2p_pack_bf16_to_fp8(
+                src_bf16: *const c_void,
+                src_b_stride: i64,
+                src_s_stride: i64,
+                dst_packed_fp8: *mut c_void,
+                b_count: i32,
+                s_len: i32,
+                h_count: i32,
+                head_dim: i32,
+                stream: *mut c_void,
+            );
+        }
+        dk_p2p_pack_bf16_to_fp8(
+            src_bf16,
+            src_b_stride as i64,
+            src_s_stride as i64,
+            dst_packed_fp8,
+            b_count as i32,
+            s_len as i32,
+            h_count as i32,
+            head_dim as i32,
+            stream,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = (
+        src_bf16, src_b_stride, src_s_stride, dst_packed_fp8, b_count, s_len, h_count, head_dim,
+        stream,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn dk_p2p_unpack_fp8_to_bf16_checked(
+    src_packed_fp8: *const c_void,
+    dst_bf16: *mut c_void,
+    dst_b_stride: usize,
+    dst_s_stride: usize,
+    b_count: usize,
+    s_len: usize,
+    h_count: usize,
+    head_dim: usize,
+    stream: *mut c_void,
+) {
+    #[cfg(feature = "cuda")]
+    {
+        extern "C" {
+            fn dk_p2p_unpack_fp8_to_bf16(
+                src_packed_fp8: *const c_void,
+                dst_bf16: *mut c_void,
+                dst_b_stride: i64,
+                dst_s_stride: i64,
+                b_count: i32,
+                s_len: i32,
+                h_count: i32,
+                head_dim: i32,
+                stream: *mut c_void,
+            );
+        }
+        dk_p2p_unpack_fp8_to_bf16(
+            src_packed_fp8,
+            dst_bf16,
+            dst_b_stride as i64,
+            dst_s_stride as i64,
+            b_count as i32,
+            s_len as i32,
+            h_count as i32,
+            head_dim as i32,
+            stream,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = (
+        src_packed_fp8, dst_bf16, dst_b_stride, dst_s_stride, b_count, s_len, h_count, head_dim,
+        stream,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn dk_ulysses_scatter_seq_to_heads_p2p_fp8_checked(
+    src_bf16: *const c_void,
+    src_b_stride: usize,
+    src_s_stride: usize,
+    peer_recv_bufs_host: *const *mut c_void,
+    rank: usize,
+    world_size: usize,
+    b_count: usize,
+    s_local: usize,
+    h_local: usize,
+    head_dim: usize,
+    stream: *mut c_void,
+) {
+    #[cfg(feature = "cuda")]
+    {
+        extern "C" {
+            fn dk_ulysses_scatter_seq_to_heads_p2p_fp8(
+                src_bf16: *const c_void,
+                src_b_stride: i64,
+                src_s_stride: i64,
+                peer_recv_bufs_host: *const *mut c_void,
+                rank: i32,
+                world_size: i32,
+                b_count: i32,
+                s_local: i32,
+                h_local: i32,
+                head_dim: i32,
+                stream: *mut c_void,
+            );
+        }
+        dk_ulysses_scatter_seq_to_heads_p2p_fp8(
+            src_bf16,
+            src_b_stride as i64,
+            src_s_stride as i64,
+            peer_recv_bufs_host,
+            rank as i32,
+            world_size as i32,
+            b_count as i32,
+            s_local as i32,
+            h_local as i32,
+            head_dim as i32,
+            stream,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = (
+        src_bf16, src_b_stride, src_s_stride, peer_recv_bufs_host, rank, world_size, b_count,
+        s_local, h_local, head_dim, stream,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn dk_ulysses_scatter_heads_to_seq_p2p_fp8_checked(
+    local_attn_bf16: *const c_void,
+    peer_out_bufs_host: *const *mut c_void,
+    rank: usize,
+    world_size: usize,
+    b_count: usize,
+    s_local: usize,
+    h_local: usize,
+    head_dim: usize,
+    stream: *mut c_void,
+) {
+    #[cfg(feature = "cuda")]
+    {
+        extern "C" {
+            fn dk_ulysses_scatter_heads_to_seq_p2p_fp8(
+                local_attn_bf16: *const c_void,
+                peer_out_bufs_host: *const *mut c_void,
+                rank: i32,
+                world_size: i32,
+                b_count: i32,
+                s_local: i32,
+                h_local: i32,
+                head_dim: i32,
+                stream: *mut c_void,
+            );
+        }
+        dk_ulysses_scatter_heads_to_seq_p2p_fp8(
+            local_attn_bf16,
+            peer_out_bufs_host,
+            rank as i32,
+            world_size as i32,
+            b_count as i32,
+            s_local as i32,
+            h_local as i32,
+            head_dim as i32,
+            stream,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = (
+        local_attn_bf16, peer_out_bufs_host, rank, world_size, b_count, s_local, h_local,
+        head_dim, stream,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn dk_mgpu_allreduce_1cta_f32_to_bf16_checked(
+    local_src_f32: *const f32,
+    residual_bf16: *const c_void,
+    out_bf16: *mut c_void,
+    ring_bases_host: *const *mut c_void,
+    local_seq_dev: *mut u64,
+    ready_flags_dev: *mut u64,
+    ack_flags_dev: *mut u64,
+    rank: i32,
+    world_size: i32,
+    slot_stride_f32_elems: i32,
+    count: i32,
+    stream: *mut c_void,
+) {
+    #[cfg(feature = "cuda")]
+    {
+        extern "C" {
+            fn dk_mgpu_allreduce_1cta_f32_to_bf16(
+                local_src_f32: *const f32,
+                residual_bf16: *const c_void,
+                out_bf16: *mut c_void,
+                ring_bases_host: *const *mut c_void,
+                local_seq_dev: *mut u64,
+                ready_flags_dev: *mut u64,
+                ack_flags_dev: *mut u64,
+                rank: i32,
+                world_size: i32,
+                slot_stride_f32_elems: i32,
+                count: i32,
+                stream: *mut c_void,
+            );
+        }
+        dk_mgpu_allreduce_1cta_f32_to_bf16(
+            local_src_f32,
+            residual_bf16,
+            out_bf16,
+            ring_bases_host,
+            local_seq_dev,
+            ready_flags_dev,
+            ack_flags_dev,
+            rank,
+            world_size,
+            slot_stride_f32_elems,
+            count,
+            stream,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = (
+        local_src_f32, residual_bf16, out_bf16, ring_bases_host, local_seq_dev, ready_flags_dev,
+        ack_flags_dev, rank, world_size, slot_stride_f32_elems, count, stream,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn dk_mgpu_reduce_peers_f32_to_bf16_checked(
+    peer_srcs_f32_host: *const *mut c_void,
+    residual_bf16: *const c_void,
+    out_bf16: *mut c_void,
+    world_size: i32,
+    count: i64,
+    stream: *mut c_void,
+) {
+    #[cfg(feature = "cuda")]
+    {
+        extern "C" {
+            fn dk_mgpu_reduce_peers_f32_to_bf16(
+                peer_srcs_f32_host: *const *mut c_void,
+                residual_bf16: *const c_void,
+                out_bf16: *mut c_void,
+                world_size: i32,
+                count: i64,
+                stream: *mut c_void,
+            );
+        }
+        dk_mgpu_reduce_peers_f32_to_bf16(
+            peer_srcs_f32_host,
+            residual_bf16,
+            out_bf16,
+            world_size,
+            count,
+            stream,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = (peer_srcs_f32_host, residual_bf16, out_bf16, world_size, count, stream);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn flash_attn_bf16_checked(
     q: *const c_void,

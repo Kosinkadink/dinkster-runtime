@@ -1603,7 +1603,16 @@ int dk_cuda_enable_p2p_clique(DkCudaContext** ctxs, int num_ctxs, int* out_all_p
             if (cuDeviceCanAccessPeer(&can_access, ctxs[i]->cu_dev, ctxs[j]->cu_dev) == CUDA_SUCCESS && can_access) {
                 CUresult pe = cuCtxEnablePeerAccess(ctxs[j]->cu_ctx, 0);
                 if (pe == CUDA_SUCCESS || pe == CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED) {
-                    peers.push_back(ctxs[j]->cu_dev);
+                    bool seen = false;
+                    for (CUdevice existing : peers) {
+                        if (existing == ctxs[j]->cu_dev) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) {
+                        peers.push_back(ctxs[j]->cu_dev);
+                    }
                 } else {
                     all_ok = false;
                 }
@@ -1967,9 +1976,50 @@ int dk_memcpy_d2h_async(void* dst, const void* src, size_t bytes, void* stream) 
     return 0;
 }
 
+__global__ static void dk_uva_stream_memcpy_kernel(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t bytes) {
+    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    uintptr_t misalign = (reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u;
+    if (misalign == 0 && bytes >= 16) {
+        size_t vec_n = bytes >> 4;
+        uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst);
+        const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(src);
+        for (size_t i = tid; i < vec_n; i += stride) {
+            d4[i] = s4[i];
+        }
+        size_t tail_base = vec_n << 4;
+        for (size_t i = tail_base + tid; i < bytes; i += stride) {
+            dst[i] = src[i];
+        }
+    } else {
+        for (size_t i = tid; i < bytes; i += stride) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+void dk_uva_stream_memcpy_async(void* dst, const void* src, size_t bytes, void* stream) {
+    if (bytes == 0 || dst == src) return;
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    int blocks = static_cast<int>((bytes + 4095) / 4096);
+    if (blocks < 1) blocks = 1;
+    if (blocks > 1024) blocks = 1024;
+    dk_uva_stream_memcpy_kernel<<<blocks, 256, 0, st>>>(
+        reinterpret_cast<uint8_t*>(dst),
+        reinterpret_cast<const uint8_t*>(src),
+        bytes
+    );
+}
+
 int dk_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream) {
     if (bytes == 0 || dst == src) return 0;
-    cudaError_t err = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, reinterpret_cast<cudaStream_t>(stream));
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    cudaError_t err = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, st);
+    if (err == cudaErrorInvalidValue) {
+        (void)cudaGetLastError();
+        dk_uva_stream_memcpy_async(dst, src, bytes, stream);
+        err = cudaGetLastError();
+    }
     if (err != cudaSuccess) {
         fprintf(stderr, "[dinkster-hal] dk_memcpy_d2d_async(%zu B) failed: %s (%s)\n", bytes, cudaGetErrorName(err), cudaGetErrorString(err));
         return -1;

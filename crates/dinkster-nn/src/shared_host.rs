@@ -787,6 +787,10 @@ pub fn insert_shared_checkpoint(
     map.insert(key, Arc::downgrade(entry));
 }
 
+pub fn clear_shared_checkpoint_registry() {
+    registry().lock().unwrap().clear();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

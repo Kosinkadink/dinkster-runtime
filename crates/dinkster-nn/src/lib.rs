@@ -2888,6 +2888,21 @@ pub fn pack_combined_linears_col_sharded(
     if world_size <= 1 {
         return pack_combined_linears(st, prefixes, compute_dtype, builder);
     }
+    let start = builder.next_offset();
+    let spec =
+        pack_combined_linears_col_sharded_pieces(st, prefixes, rank, world_size, compute_dtype, builder)?;
+    note_linear_op(builder, start, &spec);
+    Ok(spec)
+}
+
+fn pack_combined_linears_col_sharded_pieces(
+    st: &SafetensorsFile,
+    prefixes: &[&str],
+    rank: usize,
+    world_size: usize,
+    compute_dtype: DType,
+    builder: &mut impl BlobSink,
+) -> Result<LinearSpec> {
     assert!(!prefixes.is_empty() && rank < world_size);
     let first_spec = st.module_quant_spec(prefixes[0])?;
     let (_, in_features) = st.linear_logical_shape(prefixes[0])?;
@@ -3000,6 +3015,92 @@ pub fn pack_combined_linears_col_sharded(
                     bias_f32_off,
                     bias_out_off,
                     full_precision_mm,
+                    svd: None,
+                },
+            })
+        }
+        QuantSpec::Float8E4M3 { full_precision_mm }
+            if prefixes
+                .iter()
+                .all(|p| matches!(st.module_quant_spec(p), Ok(QuantSpec::Float8E4M3 { .. }))) =>
+        {
+            let mut total_local_out = 0usize;
+            let mut full_prec = full_precision_mm;
+            for &p in prefixes {
+                let (out_n, _) = st.linear_logical_shape(p)?;
+                if out_n % world_size != 0 {
+                    bail!("TP column shard: `{p}` out_features={out_n} not divisible by world_size={world_size}");
+                }
+                total_local_out += out_n / world_size;
+                if let QuantSpec::Float8E4M3 { full_precision_mm: fp } = st.module_quant_spec(p)? {
+                    full_prec |= fp;
+                }
+            }
+            let (w_off, dst_w) = builder.alloc_aligned_slice(total_local_out * in_features);
+            let mut all_sc = Vec::with_capacity(total_local_out);
+            let mut all_bias = Vec::new();
+            let mut cur_w = 0usize;
+            for &p in prefixes {
+                let (out_n, _) = st.linear_logical_shape(p)?;
+                let local_n = out_n / world_size;
+                let row_start = rank * local_n;
+                let byte_start = row_start * in_features;
+                let byte_len = local_n * in_features;
+                let w_slice = &st.bytes(&format!("{p}.weight"))?[byte_start..byte_start + byte_len];
+                par_copy_bytes(&mut dst_w[cur_w..cur_w + byte_len], w_slice);
+                cur_w += byte_len;
+                let sc = read_fp8_weight_scale_vec(st, p)?;
+                if sc.len() == 1 {
+                    all_sc.extend(std::iter::repeat(sc[0]).take(local_n));
+                } else {
+                    all_sc.extend_from_slice(&sc[row_start..row_start + local_n]);
+                }
+                if any_bias {
+                    let bk = format!("{p}.bias");
+                    if st.contains(&bk) {
+                        let bv = st.read_f32_vec(&bk)?;
+                        all_bias.extend_from_slice(&bv[row_start..row_start + local_n]);
+                    } else {
+                        all_bias.extend(std::iter::repeat(0.0f32).take(local_n));
+                    }
+                }
+            }
+            let first_val = all_sc[0];
+            let all_equal = all_sc.iter().all(|&v| (v - first_val).abs() <= 1e-12);
+            let (w_scale_f32_off, w_scale_is_scalar) = if all_equal {
+                (builder.push_pod(&[first_val]), true)
+            } else {
+                (builder.push_pod(&all_sc), false)
+            };
+            let input_scale_f32_off =
+                read_fp8_input_scale_scalar(st, prefixes[0])?.map(|isc| builder.push_pod(&[isc]));
+            let (bias_f32_off, bias_out_off) = if any_bias {
+                let bf32 = builder.push_pod(&all_bias);
+                let bout = match compute_dtype {
+                    DType::F16 => {
+                        let bb: Vec<half::f16> = all_bias.iter().map(|&x| half::f16::from_f32(x)).collect();
+                        Some(builder.push_pod(&bb))
+                    }
+                    _ => {
+                        let bb: Vec<bf16> = all_bias.iter().map(|&x| bf16::from_f32(x)).collect();
+                        Some(builder.push_pod(&bb))
+                    }
+                };
+                (Some(bf32), bout)
+            } else {
+                (None, None)
+            };
+            Ok(LinearSpec {
+                out_features: total_local_out,
+                in_features,
+                encoding: LinearEncoding::Fp8E4M3 {
+                    w_off,
+                    w_scale_f32_off,
+                    w_scale_is_scalar,
+                    input_scale_f32_off,
+                    bias_f32_off,
+                    bias_out_off,
+                    full_precision_mm: full_prec,
                     svd: None,
                 },
             })
@@ -3140,6 +3241,21 @@ pub fn pack_linear_row_sharded(
     if world_size <= 1 {
         return pack_linear(st, prefix, compute_dtype, None, builder);
     }
+    let start = builder.next_offset();
+    let spec =
+        pack_linear_row_sharded_pieces(st, prefix, rank, world_size, compute_dtype, builder)?;
+    note_linear_op(builder, start, &spec);
+    Ok(spec)
+}
+
+fn pack_linear_row_sharded_pieces(
+    st: &SafetensorsFile,
+    prefix: &str,
+    rank: usize,
+    world_size: usize,
+    compute_dtype: DType,
+    builder: &mut impl BlobSink,
+) -> Result<LinearSpec> {
     assert!(rank < world_size);
     let (out_features, in_features) = st.linear_logical_shape(prefix)?;
     if in_features % world_size != 0 {
@@ -3216,6 +3332,49 @@ pub fn pack_linear_row_sharded(
                     sfb_ue4m3_off,
                     w_scale2_f32_off,
                     pre_quant_scale_off,
+                    bias_f32_off,
+                    bias_out_off,
+                    full_precision_mm,
+                    svd: None,
+                },
+            })
+        }
+        QuantSpec::Float8E4M3 { full_precision_mm } => {
+            if local_k % 16 != 0 {
+                bail!("TP row shard: `{prefix}` FP8 local_k={local_k} must be divisible by 16");
+            }
+            let raw_fp8 = st.bytes(&format!("{prefix}.weight"))?;
+            let (w_off, dst_fp8) = builder.alloc_aligned_slice(out_features * local_k);
+            dst_fp8
+                .par_chunks_mut(local_k)
+                .enumerate()
+                .for_each(|(row, dst_row)| {
+                    let src_off = row * in_features + k_start;
+                    dst_row.copy_from_slice(&raw_fp8[src_off..src_off + local_k]);
+                });
+            let w_sc_vec = read_fp8_weight_scale_vec(st, prefix)?;
+            let w_scale_is_scalar = w_sc_vec.len() == 1;
+            let w_scale_f32_off = builder.push_pod(&w_sc_vec);
+            let input_scale_f32_off =
+                read_fp8_input_scale_scalar(st, prefix)?.map(|isc| builder.push_pod(&[isc]));
+            let (bias_f32_off, bias_out_off) = if has_bias {
+                let bf32 = builder.push_pod(&st.read_f32_vec(&bias_key)?);
+                let bout = match compute_dtype {
+                    DType::F16 => Some(builder.push_aligned(&st.read_f16_bytes(&bias_key)?)),
+                    _ => Some(builder.push_aligned(&st.read_bf16_bytes(&bias_key)?)),
+                };
+                (Some(bf32), bout)
+            } else {
+                (None, None)
+            };
+            Ok(LinearSpec {
+                out_features,
+                in_features: local_k,
+                encoding: LinearEncoding::Fp8E4M3 {
+                    w_off,
+                    w_scale_f32_off,
+                    w_scale_is_scalar,
+                    input_scale_f32_off,
                     bias_f32_off,
                     bias_out_off,
                     full_precision_mm,
@@ -3310,6 +3469,7 @@ pub fn pool_stats(backend: &CudaBackend) -> dinkster_hal::PoolStats {
 }
 
 pub mod linear_exec;
+pub mod multigpu_primitives;
 mod resident_weights;
 pub mod streamer;
 mod weight_arena;
@@ -3319,7 +3479,9 @@ pub use weight_arena::{
 };
 
 pub use linear_exec::*;
+pub use multigpu_primitives::*;
 pub use resident_weights::{PinnedWeights, ResidentWeights};
+pub use shared_host::clear_shared_checkpoint_registry;
 pub use streamer::*;
 
 #[cfg(test)]
