@@ -2155,6 +2155,7 @@ impl BlockStreamer {
                 return Ok(0);
             }
             let prev_res = self.num_resident;
+            a.note_between_passes();
             let driver_deficit = a.driver_deficit();
             if deficit == 0 && driver_deficit == 0 {
                 if a.wanted_lookahead_pending() {

@@ -203,6 +203,9 @@ pub(crate) struct WeightArena {
 #[derive(Clone, Copy, Default)]
 struct ShapeTiming {
     shape: u64,
+    /// Set once the shape's initial cold pass (or a prefix-graph-recapturing residency
+    /// change) has run, so the next pass measures steady-state timing directly.
+    warmed: bool,
     /// The shortest time from one pass's start to the next since the lookahead was last
     /// changed, with how many such times were seen.
     pass_period: Option<(f64, u32)>,
@@ -210,8 +213,8 @@ struct ShapeTiming {
     /// lookahead.
     whole_s: Option<f64>,
     short_s: Option<f64>,
-    /// Bytes streamed a pass when those were measured.
-    streamed: usize,
+    /// Arena device bytes held when those were measured.
+    held: usize,
 }
 
 /// Shapes whose timing is kept besides the one in hand.
@@ -522,8 +525,8 @@ impl WeightArena {
     }
 
     /// Ring pages beyond the longest tail of `limit` pages.
-    fn lookahead_pages(&self, limit: usize) -> usize {
-        if self.whole_lookahead {
+    fn lookahead_pages_for(&self, limit: usize, whole_lookahead: bool) -> usize {
+        if whole_lookahead {
             limit
         } else {
             self.lookahead.div_ceil(self.page)
@@ -534,7 +537,11 @@ impl WeightArena {
     /// while some of the model stays resident, and by operation when none of it does or no
     /// ring for a whole tail fits.
     fn plan(&self, avail_bytes: usize) -> Result<Plan> {
-        match self.plan_blocks(avail_bytes) {
+        self.plan_with_lookahead(avail_bytes, self.whole_lookahead)
+    }
+
+    fn plan_with_lookahead(&self, avail_bytes: usize, whole_lookahead: bool) -> Result<Plan> {
+        match self.plan_blocks_with_lookahead(avail_bytes, whole_lookahead) {
             // With no block resident every byte streams either way. By operation a copy
             // waits for the operation that last read its pages and not for a whole block,
             // so a ring too short for two tails does not hold the copies up.
@@ -649,6 +656,14 @@ impl WeightArena {
     /// that fits, then the pages left over handed to blocks at the limit, spread through
     /// the model.
     fn plan_blocks(&self, avail_bytes: usize) -> Result<Plan> {
+        self.plan_blocks_with_lookahead(avail_bytes, self.whole_lookahead)
+    }
+
+    fn plan_blocks_with_lookahead(
+        &self,
+        avail_bytes: usize,
+        whole_lookahead: bool,
+    ) -> Result<Plan> {
         let n = self.dev.len();
         if self.total_bytes() <= avail_bytes {
             return Ok(Plan {
@@ -666,10 +681,10 @@ impl WeightArena {
         };
         // The lookahead gives way before the model is refused.
         let fit = (1..=top)
-            .map(|limit| (limit, self.lookahead_pages(limit)))
+            .map(|limit| (limit, self.lookahead_pages_for(limit, whole_lookahead)))
             .find(|&(limit, ahead)| need(limit, ahead) <= avail_bytes)
             .or_else(|| {
-                (0..self.lookahead_pages(top))
+                (0..self.lookahead_pages_for(top, whole_lookahead))
                     .rev()
                     .map(|ahead| (top, ahead))
                     .find(|&(limit, ahead)| need(limit, ahead) <= avail_bytes)
@@ -992,6 +1007,26 @@ impl WeightArena {
     /// Which wins is not told by how the pass compares with the link: on LTX-2.5 at 8 GiB
     /// the whole tail is 16% faster where compute takes twice what the link does, 10% slower
     /// on the first stage without guidance and 15% faster on the same stage with it.
+    fn alt_lookahead_changes_plan(&self) -> bool {
+        let Ok(alt) = self.plan_with_lookahead(self.held_bytes(), !self.whole_lookahead) else {
+            return false;
+        };
+        let cur_ring_pages = self
+            .ring
+            .as_ref()
+            .map_or(0, |r| r.len_bytes() / self.page.max(1));
+        alt.by_op != self.by_op.is_some()
+            || alt.ring_pages != cur_ring_pages
+            || alt.tail_pages != self.tail_pages
+    }
+
+    fn streamed_bytes(&self) -> usize {
+        self.streamed
+            .iter()
+            .map(|&i| self.dev[i].1.saturating_sub(self.prefix[i]))
+            .sum()
+    }
+
     fn wanted_whole_lookahead(&self) -> Option<bool> {
         if !self.tune_lookahead || self.streamed.is_empty() || self.by_op.is_some() {
             return None;
@@ -1001,14 +1036,29 @@ impl WeightArena {
             (Some(_), None) => false,
             (Some(whole), Some(short)) => whole <= short,
         };
-        (want != self.whole_lookahead).then_some(want)
+        if want == self.whole_lookahead || !self.alt_lookahead_changes_plan() {
+            return None;
+        }
+        Some(want)
     }
 
-    fn streamed_bytes(&self) -> usize {
-        self.streamed
-            .iter()
-            .map(|&i| self.dev[i].1.saturating_sub(self.prefix[i]))
-            .sum()
+    /// Closes the last pass's timing period when called between passes (right before checking
+    /// `wanted_lookahead_pending`), waiting on the last streamed block's completion event only
+    /// on the one or two passes per shape that still need a lookahead sample.
+    pub(crate) fn note_between_passes(&mut self) {
+        if self.pass_open || self.pass_began.is_none() {
+            return;
+        }
+        if self.tune_lookahead
+            && !self.streamed.is_empty()
+            && self.by_op.is_none()
+            && (self.timing.whole_s.is_none() || self.timing.short_s.is_none())
+        {
+            if let Some(&last) = self.streamed.last() {
+                let _ = self.compute_done[last].synchronize();
+            }
+        }
+        self.close_pass_period(std::time::Instant::now());
     }
 
     /// Says which shape the passes from here on have. Each shape keeps its own timing.
@@ -1039,23 +1089,27 @@ impl WeightArena {
         let Some(began) = self.pass_began.take() else {
             return;
         };
+        if !self.timing.warmed {
+            self.timing.warmed = true;
+            return;
+        }
         let period = (now - began).as_secs_f64();
         let (least, seen) = match self.timing.pass_period {
             Some((least, seen)) => (least.min(period), seen + 1),
             None => (period, 1),
         };
         self.timing.pass_period = Some((least, seen));
-        // The first time after a change takes in the change.
-        if seen < 2 || !self.tune_lookahead {
+        if !self.tune_lookahead {
             return;
         }
-        // A quarter more or fewer bytes to stream is another trade: both are timed again.
-        let streamed = self.streamed_bytes();
-        if self.timing.streamed.abs_diff(streamed) * 4 > self.timing.streamed {
+        // A quarter more or less device memory held by the arena is another trade: both
+        // lookaheads are timed again.
+        let held = self.held_bytes();
+        if self.timing.held > 0 && self.timing.held.abs_diff(held) * 4 > self.timing.held {
             self.timing.whole_s = None;
             self.timing.short_s = None;
-            self.timing.streamed = streamed;
         }
+        self.timing.held = held;
         let slot = if self.whole_lookahead {
             &mut self.timing.whole_s
         } else {
@@ -1113,6 +1167,8 @@ impl WeightArena {
     }
 
     fn apply(&mut self, plan: Plan, avail_bytes: usize) -> Result<()> {
+        let old_res_prefix = self.resident_prefix();
+        let old_by_op = self.by_op.is_some();
         let n = self.dev.len();
         let target: Vec<usize> = (0..n)
             .map(|i| self.prefix_for(i, plan.tail_pages[i]))
@@ -1156,6 +1212,9 @@ impl WeightArena {
                 (op.ring_pages * op.small) >> 20
             );
             self.settle();
+            if self.by_op.is_some() != old_by_op || self.resident_prefix() != old_res_prefix {
+                self.timing.warmed = false;
+            }
             return Ok(());
         }
         for i in 0..n {
@@ -1177,6 +1236,9 @@ impl WeightArena {
         self.place_tails(plan)?;
         self.sync_on_arrival_resident(false)?;
         self.settle();
+        if self.by_op.is_some() != old_by_op || self.resident_prefix() != old_res_prefix {
+            self.timing.warmed = false;
+        }
         self.measure_link()
     }
 

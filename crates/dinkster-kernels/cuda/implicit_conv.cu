@@ -65,8 +65,8 @@ __device__ __forceinline__ void cp_async_wait_ic() {
 // 1. Tensor Core Implicit-GEMM 2D (`NHWC`) & Causal 3D (`NTHWC`) Convolution
 // ============================================================================
 
-template <int BM, int BK, bool IS_2D>
-__global__ void __launch_bounds__(128, 2) implicit_gemm_conv_tc_bf16_kernel(
+template <int BM, int BN, int BK, int THREADS, bool IS_2D>
+__global__ void __launch_bounds__(THREADS) implicit_gemm_conv_tc_bf16_kernel(
     const __nv_bfloat16* __restrict__ x_bf16,      // [B, T_x, H_in, W_in, C_in]
     int t_x,
     const __nv_bfloat16* __restrict__ cache_bf16,  // [B, T_cache, H_in, W_in, C_in] or null
@@ -95,16 +95,17 @@ __global__ void __launch_bounds__(128, 2) implicit_gemm_conv_tc_bf16_kernel(
     int pad_w_left
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    constexpr int BN = 64;
     constexpr int SMEM_STRIDE = BK + 8;
-    constexpr int VEC_PER_ROW = BK / 8;             // 4 for BK=32, 2 for BK=16
-    constexpr int ROWS_PER_WAVE = 128 / VEC_PER_ROW; // 32 for BK=32, 64 for BK=16
-    constexpr int A_LOADS = BM / ROWS_PER_WAVE;      // 1, 2, or 4
-    constexpr int B_LOADS = BN / ROWS_PER_WAVE;      // 1 or 2
-    constexpr int WARP_M_SPAN = BM / 2;              // 32 for BM=64, 64 for BM=128
-    constexpr int M_TILES = WARP_M_SPAN / 16;        // 2 for BM=64, 4 for BM=128
-    constexpr int N_TILES = 4;                       // 32 / 8 = 4
-    constexpr int K_SUBS = BK / 16;                  // 2 for BK=32, 1 for BK=16
+    constexpr int VEC_PER_ROW = BK / 8;                   // 4 for BK=32, 2 for BK=16
+    constexpr int ROWS_PER_WAVE = THREADS / VEC_PER_ROW;  // 64 for T=256/BK=32, 32 for T=128/BK=32
+    constexpr int A_LOADS = BM / ROWS_PER_WAVE;           // 1, 2, or 4
+    constexpr int B_LOADS = BN / ROWS_PER_WAVE;           // 1 or 2
+    constexpr int N_WARPS = BN / 32;                      // 2 for BN=64, 4 for BN=128
+    constexpr int M_WARPS = (THREADS / 32) / N_WARPS;     // 2
+    constexpr int WARP_M_SPAN = BM / M_WARPS;             // 32 for BM=64, 64 for BM=128
+    constexpr int M_TILES = WARP_M_SPAN / 16;             // 2 for BM=64, 4 for BM=128
+    constexpr int N_TILES = 4;                            // 32 / 8 = 4
+    constexpr int K_SUBS = BK / 16;                       // 2 for BK=32, 1 for BK=16
 
     __shared__ __align__(16) __nv_bfloat16 smem_A[2][BM][SMEM_STRIDE];
     __shared__ __align__(16) __nv_bfloat16 smem_B[2][BN][SMEM_STRIDE];
@@ -112,8 +113,8 @@ __global__ void __launch_bounds__(128, 2) implicit_gemm_conv_tc_bf16_kernel(
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
-    const int warp_m = (warp_id >> 1) * WARP_M_SPAN;
-    const int warp_n = (warp_id & 1) * 32;
+    const int warp_m = (warp_id / N_WARPS) * WARP_M_SPAN;
+    const int warp_n = (warp_id % N_WARPS) * 32;
 
     const int64_t m_cta = static_cast<int64_t>(blockIdx.y) * BM;
     const int64_t n_cta = static_cast<int64_t>(blockIdx.x) * BN;
@@ -799,34 +800,46 @@ bool dk_implicit_gemm_conv3d_causal_bf16(
     const int64_t m_total = static_cast<int64_t>(b_count) * t_out * h_out * w_out;
     const int k_vol = kt * kh * kw;
     const int64_t im2col_bytes = m_total * static_cast<int64_t>(k_vol) * c_in * 2;
-    const unsigned int grid_x = static_cast<unsigned int>((c_out + 63) / 64);
+    const bool is_2d = (t_x == 1 && t_out == 1 && t_cache == 0 && t_pad_zeros == 0 && kt == 1 && st == 1);
+    const bool use_bn128 = ((c_in % 32) == 0 && c_out >= 128 && m_total >= 4096);
+    const int bn_eff = use_bn128 ? 128 : 64;
+    const unsigned int grid_x = static_cast<unsigned int>((c_out + bn_eff - 1) / bn_eff);
     const bool use_bm128 = (m_total >= 2048);
     const int bm_eff = ((c_in % 32) == 0 && use_bm128) ? 128 : 64;
     const int64_t total_ctas = static_cast<int64_t>(grid_x) * ((m_total + bm_eff - 1) / bm_eff);
 
     // Bandwidth- vs compute-aware dispatch:
-    // - 3D `3x3x3` (`k_vol >= 27`) expands activations 27x in `im2col`; whenever the implicit-GEMM grid
-    //   saturates the GPU (`total_ctas >= 2 * num_sms`) or `im2col` spills past 24 MiB of L2, zero-`im2col`
-    //   implicit-GEMM wins by 1.8x-1.9x.
+    // - 3D `3x3x3` (`k_vol >= 27`) and multi-frame `NTHWC` `1x3x3` Resample convolutions expand
+    //   activations 9x-27x in `im2col`; whenever the implicit-GEMM grid saturates the GPU
+    //   (`total_ctas >= 2 * num_sms`) or `im2col` spills past 24 MiB of L2, zero-`im2col`
+    //   implicit-GEMM wins cleanly with zero workspace traffic.
     // - Large-batch 2D `3x3` (`k_vol >= 9`, e.g. AnimateDiff N=32 video frames where `im2col` spills 188-755 MiB
     //   past L2 and forces multi-tile HBM chunking) also takes zero-`im2col` implicit-GEMM when `im2col_bytes > 64 MiB`
     //   and `total_ctas >= 4 * num_sms`, while single-image 2D convs (`im2col <= 64 MiB` L2-resident) use `cuBLASLt`.
-    const bool take_3d = (k_vol >= 27)
+    const bool take_3d = (k_vol >= 27 || (!is_2d && k_vol >= 9))
         && (total_ctas >= static_cast<int64_t>(2 * num_sms) || im2col_bytes > (24LL << 20));
-    const bool take_2d = (k_vol >= 9 && k_vol < 27)
+    const bool take_2d = (is_2d && k_vol >= 9 && k_vol < 27)
         && (im2col_bytes > (64LL << 20) && total_ctas >= static_cast<int64_t>(4 * num_sms));
     if (!take_3d && !take_2d) {
         return false;
     }
 
     cudaStream_t cu_s = reinterpret_cast<cudaStream_t>(stream);
-    const bool is_2d = (t_x == 1 && t_out == 1 && t_cache == 0 && t_pad_zeros == 0 && kt == 1 && st == 1);
 
     if ((c_in % 32) == 0) {
         if (is_2d) {
-            if (use_bm128) {
+            if (use_bn128) {
                 dim3 grid(grid_x, static_cast<unsigned int>((m_total + 127) / 128));
-                implicit_gemm_conv_tc_bf16_kernel<128, 32, true><<<grid, 128, 0, cu_s>>>(
+                implicit_gemm_conv_tc_bf16_kernel<128, 128, 32, 256, true><<<grid, 256, 0, cu_s>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(x_bf16), 1, nullptr, 0, 0,
+                    reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
+                    reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
+                    reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
+                    h_in, w_in, c_in, c_out, 1, h_out, w_out, 1, kh, kw, 1, sh, sw, pad_h_top, pad_w_left
+                );
+            } else if (use_bm128) {
+                dim3 grid(grid_x, static_cast<unsigned int>((m_total + 127) / 128));
+                implicit_gemm_conv_tc_bf16_kernel<128, 64, 32, 128, true><<<grid, 128, 0, cu_s>>>(
                     reinterpret_cast<const __nv_bfloat16*>(x_bf16), 1, nullptr, 0, 0,
                     reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
                     reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
@@ -835,7 +848,7 @@ bool dk_implicit_gemm_conv3d_causal_bf16(
                 );
             } else {
                 dim3 grid(grid_x, static_cast<unsigned int>((m_total + 63) / 64));
-                implicit_gemm_conv_tc_bf16_kernel<64, 32, true><<<grid, 128, 0, cu_s>>>(
+                implicit_gemm_conv_tc_bf16_kernel<64, 64, 32, 128, true><<<grid, 128, 0, cu_s>>>(
                     reinterpret_cast<const __nv_bfloat16*>(x_bf16), 1, nullptr, 0, 0,
                     reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
                     reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
@@ -844,9 +857,19 @@ bool dk_implicit_gemm_conv3d_causal_bf16(
                 );
             }
         } else {
-            if (use_bm128) {
+            if (use_bn128) {
                 dim3 grid(grid_x, static_cast<unsigned int>((m_total + 127) / 128));
-                implicit_gemm_conv_tc_bf16_kernel<128, 32, false><<<grid, 128, 0, cu_s>>>(
+                implicit_gemm_conv_tc_bf16_kernel<128, 128, 32, 256, false><<<grid, 256, 0, cu_s>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(x_bf16), t_x,
+                    reinterpret_cast<const __nv_bfloat16*>(cache_bf16), t_cache, t_pad_zeros,
+                    reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
+                    reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
+                    reinterpret_cast<__nv_bfloat16*>(out_bf16), m_total,
+                    h_in, w_in, c_in, c_out, t_out, h_out, w_out, kt, kh, kw, st, sh, sw, pad_h_top, pad_w_left
+                );
+            } else if (use_bm128) {
+                dim3 grid(grid_x, static_cast<unsigned int>((m_total + 127) / 128));
+                implicit_gemm_conv_tc_bf16_kernel<128, 64, 32, 128, false><<<grid, 128, 0, cu_s>>>(
                     reinterpret_cast<const __nv_bfloat16*>(x_bf16), t_x,
                     reinterpret_cast<const __nv_bfloat16*>(cache_bf16), t_cache, t_pad_zeros,
                     reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
@@ -856,7 +879,7 @@ bool dk_implicit_gemm_conv3d_causal_bf16(
                 );
             } else {
                 dim3 grid(grid_x, static_cast<unsigned int>((m_total + 63) / 64));
-                implicit_gemm_conv_tc_bf16_kernel<64, 32, false><<<grid, 128, 0, cu_s>>>(
+                implicit_gemm_conv_tc_bf16_kernel<64, 64, 32, 128, false><<<grid, 128, 0, cu_s>>>(
                     reinterpret_cast<const __nv_bfloat16*>(x_bf16), t_x,
                     reinterpret_cast<const __nv_bfloat16*>(cache_bf16), t_cache, t_pad_zeros,
                     reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
@@ -872,7 +895,7 @@ bool dk_implicit_gemm_conv3d_causal_bf16(
     // BK = 16 path (`c_in % 16 == 0`, e.g. Wan 2.1 z_dim=16 or Wan 2.2 z_dim=48)
     if (is_2d) {
         dim3 grid(grid_x, static_cast<unsigned int>((m_total + 63) / 64));
-        implicit_gemm_conv_tc_bf16_kernel<64, 16, true><<<grid, 128, 0, cu_s>>>(
+        implicit_gemm_conv_tc_bf16_kernel<64, 64, 16, 128, true><<<grid, 128, 0, cu_s>>>(
             reinterpret_cast<const __nv_bfloat16*>(x_bf16), 1, nullptr, 0, 0,
             reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
             reinterpret_cast<const __nv_bfloat16*>(resid_bf16), resid_scale,
@@ -881,7 +904,7 @@ bool dk_implicit_gemm_conv3d_causal_bf16(
         );
     } else {
         dim3 grid(grid_x, static_cast<unsigned int>((m_total + 63) / 64));
-        implicit_gemm_conv_tc_bf16_kernel<64, 16, false><<<grid, 128, 0, cu_s>>>(
+        implicit_gemm_conv_tc_bf16_kernel<64, 64, 16, 128, false><<<grid, 128, 0, cu_s>>>(
             reinterpret_cast<const __nv_bfloat16*>(x_bf16), t_x,
             reinterpret_cast<const __nv_bfloat16*>(cache_bf16), t_cache, t_pad_zeros,
             reinterpret_cast<const __nv_bfloat16*>(w_bf16), bias_f32,
