@@ -9,8 +9,8 @@
    "relative_rms_error": 0.011503680735236561
   },
   "video_vae": {
-   "cosine_similarity": 0.9999999453657258,
-   "relative_rms_error": 0.00033465193543146324
+   "cosine_similarity": 0.9999999451951198,
+   "relative_rms_error": 0.0003351927113992069
   },
   "audio_vae": {
    "cosine_similarity": 0.9999990768851362,
@@ -22,8 +22,8 @@
     "relative_rms_error": 0.011503680735236561
    },
    "frames": {
-    "cosine_similarity": 0.9996390936305696,
-    "relative_rms_error": 0.030571090617772897
+    "cosine_similarity": 0.9996390977989743,
+    "relative_rms_error": 0.030570968124922927
    },
    "waveform": {
     "cosine_similarity": 0.9873549040302915,
@@ -36,8 +36,8 @@
     "relative_rms_error": 0.011503680735236561
    },
    "frames": {
-    "cosine_similarity": 0.9996390936305696,
-    "relative_rms_error": 0.030571090617772897
+    "cosine_similarity": 0.9996390977989743,
+    "relative_rms_error": 0.030570968124922927
    },
    "waveform": {
     "cosine_similarity": 0.9873549040302915,
@@ -50,8 +50,8 @@
     "relative_rms_error": 0.011503680735236561
    },
    "frames": {
-    "cosine_similarity": 0.9996390936305696,
-    "relative_rms_error": 0.030571090617772897
+    "cosine_similarity": 0.9996390977989743,
+    "relative_rms_error": 0.030570968124922927
    },
    "waveform": {
     "cosine_similarity": 0.9873549040302915,
@@ -86,18 +86,18 @@
   "video_vae": {
    "weights_bytes": 24507318272,
    "weight_ring_bytes": 0,
-   "workspace_bytes": 6194987008,
+   "workspace_bytes": 7033847808,
    "library_bytes": 134217728,
    "exportable_bytes": 0,
    "unclassified_bytes": 0,
    "spare_bytes": 0,
-   "peak_bytes": 30836523008,
-   "driver_calls": 3170,
+   "peak_bytes": 31675383808,
+   "driver_calls": 3245,
    "refused": 0,
    "reclaimed_bytes": 0,
    "kernel_fallback_bytes": 0,
-   "free_bytes": 55142514688,
-   "context_allocated_bytes": 30905729024,
+   "free_bytes": 54301556736,
+   "context_allocated_bytes": 31744589824,
    "comfy_non_runtime_loaded_models": [
     "MiniMaxH3AudioVAE",
     "MiniMaxH3TEModel_"
@@ -130,56 +130,56 @@
   "all_pieces": {
    "weights_bytes": 38610665472,
    "weight_ring_bytes": 0,
-   "workspace_bytes": 6398410752,
+   "workspace_bytes": 7237271552,
    "library_bytes": 134217728,
    "exportable_bytes": 0,
    "unclassified_bytes": 0,
    "spare_bytes": 0,
-   "peak_bytes": 45143293952,
-   "driver_calls": 4565,
+   "peak_bytes": 45982154752,
+   "driver_calls": 4640,
    "refused": 0,
    "reclaimed_bytes": 0,
    "kernel_fallback_bytes": 0,
-   "free_bytes": 55809409024,
-   "context_allocated_bytes": 45212499968,
+   "free_bytes": 54970548224,
+   "context_allocated_bytes": 46051360768,
    "comfy_non_runtime_loaded_models": [],
    "comfy_model_vbar_loaded_bytes": 0,
    "comfy_aimdo_vram_bytes": 67278080
   },
   "all_pieces_8gib_left": {
    "weights_bytes": 5169479680,
-   "weight_ring_bytes": 159383552,
-   "workspace_bytes": 1925185536,
+   "weight_ring_bytes": 784334848,
+   "workspace_bytes": 1298137088,
    "library_bytes": 134217728,
    "exportable_bytes": 0,
    "unclassified_bytes": 0,
    "spare_bytes": 0,
    "peak_bytes": 7568621568,
-   "driver_calls": 66209,
+   "driver_calls": 33284,
    "refused": 0,
-   "reclaimed_bytes": 12559843328,
+   "reclaimed_bytes": 13400801280,
    "kernel_fallback_bytes": 0,
    "free_bytes": 122355712,
-   "context_allocated_bytes": 7457472512,
+   "context_allocated_bytes": 7455375360,
    "comfy_non_runtime_loaded_models": [],
    "comfy_model_vbar_loaded_bytes": 0,
    "comfy_aimdo_vram_bytes": 67278080
   },
   "all_pieces_3.1gib_left": {
-   "weights_bytes": 1373634560,
-   "weight_ring_bytes": 201326592,
-   "workspace_bytes": 459276288,
+   "weights_bytes": 534773760,
+   "weight_ring_bytes": 268435456,
+   "workspace_bytes": 1298137088,
    "library_bytes": 134217728,
    "exportable_bytes": 0,
    "unclassified_bytes": 0,
    "spare_bytes": 0,
    "peak_bytes": 2332033024,
-   "driver_calls": 246218,
+   "driver_calls": 157069,
    "refused": 0,
-   "reclaimed_bytes": 6908018688,
+   "reclaimed_bytes": 6423576576,
    "kernel_fallback_bytes": 0,
-   "free_bytes": 80412672,
-   "context_allocated_bytes": 2237661184,
+   "free_bytes": 13303808,
+   "context_allocated_bytes": 2304770048,
    "comfy_non_runtime_loaded_models": [],
    "comfy_model_vbar_loaded_bytes": 0,
    "comfy_aimdo_vram_bytes": 67278080
