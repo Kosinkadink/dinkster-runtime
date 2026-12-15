@@ -211,6 +211,26 @@ def _register_pool_stats_route():
             stats["comfy_aimdo_vram_bytes"] = 0
         return web.json_response(stats)
 
+    @PromptServer.instance.routes.post("/dinkster_runtime/give_host_memory_back")
+    async def give_host_memory_back(request):
+        # Takes every model off the device, then asks the runtime for all the host memory its
+        # weights hold. What is held afterwards are weights that cannot be read again.
+        import comfy.model_management as mm
+
+        if not _BACKENDS:
+            return web.json_response(None)
+        mm.unload_all_models()
+        backend = _BACKENDS[-1]
+        held = backend.host_ram_pool_stats()["held_host_bytes"]
+        given_back = backend.release_host_ram(held)
+        return web.json_response(
+            {
+                "held_host_bytes_parked": held,
+                "given_back_bytes": given_back,
+                "held_host_bytes_after": backend.host_ram_pool_stats()["held_host_bytes"],
+            }
+        )
+
 
 _register_pool_stats_route()
 

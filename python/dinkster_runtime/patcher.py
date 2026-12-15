@@ -3049,7 +3049,8 @@ def apply_dinkster_spatial_tiling(
 
 
 class _LoraHookSource:
-    """Descriptor for either a disk-backed LoRA path or borrowed in-memory ComfyUI tensor pairs."""
+    """Descriptor for a LoRA file path, for pairs given as byte ranges of files, or for pairs
+    borrowed from ComfyUI tensors that have no file behind them."""
 
     __slots__ = ("sig_key", "spec", "keepalive")
 
@@ -3085,6 +3086,82 @@ def _tensor_for_in_memory_lora(t: Any, keepalive: list[Any]) -> tuple[int, int, 
     return int(c.data_ptr()), int(c.numel() * c.element_size()), dt_name, [int(d) for d in c.shape]
 
 
+_LORA_PAIR_DTYPE_NAMES = {"torch.bfloat16": "BF16", "torch.float16": "F16", "torch.float32": "F32"}
+
+
+def _path_of_open_file(file_ref: Any) -> str | None:
+    """The path of the file behind the `file_ref` of a `TensorFileSlice`: an open file object,
+    or the handle of a file comfy-aimdo mapped. `None` for a file that has no path."""
+    if not isinstance(file_ref, int):
+        name = getattr(file_ref, "name", None)
+        return name if isinstance(name, str) and os.path.isfile(name) else None
+    try:
+        if os.name == "nt":
+            buf = ctypes.create_unicode_buffer(32768)
+            n = ctypes.windll.kernel32.GetFinalPathNameByHandleW(
+                ctypes.c_void_p(file_ref), buf, len(buf), 0
+            )
+            path = buf.value if 0 < n < len(buf) else None
+        else:
+            path = os.readlink(f"/proc/self/fd/{file_ref}")
+    except (OSError, AttributeError):
+        return None
+    return path if path and os.path.isfile(path) else None
+
+
+def _tensor_file_source(t: Any) -> tuple[str, int, int, str, list[int]] | None:
+    """`(path, offset, length, dtype, shape)` when `t` is exactly one tensor of a file.
+
+    ComfyUI and dinkster-inference record on each tensor they load which bytes of which file
+    it is (`_comfy_tensor_file_slice`). The runtime reads such a tensor from the file itself,
+    which lets it read the tensor again later."""
+    dt_name = _LORA_PAIR_DTYPE_NAMES.get(str(t.dtype))
+    if dt_name is None or t.device.type != "cpu" or not t.is_contiguous() or t.storage_offset() != 0:
+        return None
+    info = getattr(t.untyped_storage(), "_comfy_tensor_file_slice", None)
+    size = int(t.numel() * t.element_size())
+    if info is None or int(info.size) != size or size == 0:
+        return None
+    path = _path_of_open_file(info.file_ref)
+    if path is None:
+        return None
+    return path, int(info.offset), size, dt_name, [int(d) for d in t.shape]
+
+
+def _build_file_lora_source(
+    sig_prefix: Any,
+    raw_pairs: list[tuple[str, Any, Any, Any]],
+) -> _LoraHookSource | None:
+    """Builds a `_LoraHookSource` whose pairs are byte ranges of files, or `None` when a
+    tensor of `raw_pairs` (`(module_key, up_t, down_t, alpha_v)`) is not one tensor of a file."""
+    pair_descs: list[dict[str, Any]] = []
+    ident: list[Any] = []
+    for base_k, up_t, down_t, alpha_v in raw_pairs:
+        a_src = _tensor_file_source(down_t)
+        b_src = _tensor_file_source(up_t)
+        if a_src is None or b_src is None or a_src[0] != b_src[0]:
+            return None
+        alpha_f = _scalar_alpha(alpha_v)
+        entry: dict[str, Any] = {
+            "module": base_k,
+            "file": a_src[0],
+            "a_offset": a_src[1],
+            "a_len": a_src[2],
+            "a_dtype": a_src[3],
+            "a_shape": a_src[4],
+            "b_offset": b_src[1],
+            "b_len": b_src[2],
+            "b_dtype": b_src[3],
+            "b_shape": b_src[4],
+        }
+        if alpha_f is not None:
+            entry["alpha"] = alpha_f
+        pair_descs.append(entry)
+        ident.append((base_k, a_src[0], a_src[1], b_src[1], alpha_f))
+    sig_key = ("file_pairs", sig_prefix, len(pair_descs), hash(tuple(ident)))
+    return _LoraHookSource(sig_key, {"pairs": pair_descs})
+
+
 def _scalar_alpha(alpha_v: Any) -> float | None:
     if alpha_v is None:
         return None
@@ -3097,9 +3174,14 @@ def _build_in_memory_lora_source(
     sig_prefix: Any,
     raw_pairs: list[tuple[str, Any, Any, Any]],
 ) -> _LoraHookSource | None:
-    """Builds a zero-copy `_LoraHookSource` from `(module_key, up_t, down_t, alpha_v)` tuples."""
+    """Builds a `_LoraHookSource` from `(module_key, up_t, down_t, alpha_v)` tuples: as byte
+    ranges of the files the tensors were loaded from when every tensor has one, otherwise as
+    pointers into the tensors, which the runtime reads during the call that passes them."""
     if not raw_pairs:
         return None
+    from_files = _build_file_lora_source(sig_prefix, raw_pairs)
+    if from_files is not None:
+        return from_files
     keepalive: list[Any] = []
     pair_descs: list[dict[str, Any]] = []
     ident: list[Any] = []

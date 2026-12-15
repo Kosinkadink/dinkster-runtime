@@ -18,14 +18,14 @@
 //!    are kept, and before the model next runs the block is read from the checkpoint and
 //!    merged again.
 
-use crate::adapter_hooks::AdapterHookSpec;
+use crate::adapter_hooks::{open_lora_sources, AdapterHookSpec};
 use crate::{par_copy_bytes, read_fp8_weight_scale_vec, LinearEncoding, LinearSpec};
 use anyhow::{bail, Result};
 use dinkster_hal::{CudaBackend, DType, ManagedWorkspace, PinnedHostBuffer};
 use dinkster_kernels::{dk_dequant_convrot_i8_to_bf16, dk_rotate_quant_bf16_to_i8};
 use dinkster_safetensors::{
-    deterministic_layer_seed, release_file_backed_ranges, release_open_file_pages,
-    InMemoryLoraArchive, LoraArchive, LoraPair, QuantSpec, SafetensorsFile,
+    deterministic_layer_seed, release_file_backed_ranges, release_open_file_pages, LoraPair,
+    QuantSpec, SafetensorsFile,
 };
 use half::{bf16, f16};
 use rayon::prelude::*;
@@ -87,39 +87,6 @@ impl StaticLoraLayerSite {
             _ => None,
         }
     }
-}
-
-enum OpenedLoraSource {
-    File(LoraArchive),
-    InMemory(Arc<InMemoryLoraArchive>),
-}
-
-impl OpenedLoraSource {
-    fn get_pair(&self, module_prefix: &str) -> Result<Option<LoraPair<'_>>> {
-        match self {
-            Self::File(arch) => arch.get_pair(module_prefix),
-            Self::InMemory(mem) => unsafe { mem.get_pair(module_prefix) },
-        }
-    }
-}
-
-fn open_sources(hooks: &[AdapterHookSpec]) -> Result<(Vec<OpenedLoraSource>, Vec<(usize, usize)>, bool)> {
-    let mut in_mem_ranges = Vec::new();
-    let mut opened_files = false;
-    let mut out = Vec::with_capacity(hooks.len());
-    for h in hooks {
-        match &h.in_memory {
-            Some(mem) => {
-                in_mem_ranges.extend(mem.source_byte_ranges());
-                out.push(OpenedLoraSource::InMemory(Arc::clone(mem)));
-            }
-            None => {
-                opened_files = true;
-                out.push(OpenedLoraSource::File(LoraArchive::open(&h.path, 1.0)?));
-            }
-        }
-    }
-    Ok((out, in_mem_ranges, opened_files))
 }
 
 /// Converts `pair.lora_a` (`[rank, k]`) into row-major `a_t_bf16` (`[k, rank]`, `down^T` in BF16
@@ -383,8 +350,7 @@ pub(crate) unsafe fn merge_site_in_place_on_gpu(
     )
 }
 
-/// The checkpoint and the LoRA files a `MergedHost` merge was made from. LoRAs handed over in
-/// memory are not kept: their tensors belong to the caller.
+/// The checkpoint and the LoRA files a `MergedHost` merge was made from.
 #[derive(Clone)]
 pub(crate) struct MergedHostSource {
     pub(crate) ckpt: std::path::PathBuf,
@@ -393,15 +359,19 @@ pub(crate) struct MergedHostSource {
 }
 
 impl MergedHostSource {
-    /// `None` when a hook's LoRA is not a file that can be read again, so the merge cannot
-    /// be made again.
+    /// `None` when a hook's LoRA cannot be read again (`AdapterHookSpec::can_be_read_again`)
+    /// or one of its files cannot be found, so the merge cannot be made again.
     pub(crate) fn capture(ckpt: &Path, hooks: &[AdapterHookSpec]) -> Option<Self> {
-        if hooks.iter().any(|h| h.in_memory.is_some()) {
+        if !hooks.iter().all(AdapterHookSpec::can_be_read_again) {
             return None;
         }
         let lora_files = hooks
             .iter()
-            .map(|h| crate::shared_host::DiskSourceStamp::capture(&h.path))
+            .flat_map(|h| match &h.file_pairs {
+                Some(pairs) => pairs.files().to_vec(),
+                None => vec![h.path.clone()],
+            })
+            .map(|path| crate::shared_host::DiskSourceStamp::capture(&path))
             .collect::<Result<Vec<_>>>()
             .ok()?;
         Some(Self {
@@ -532,7 +502,7 @@ impl StaticLoraArenaController {
         if hooks.is_empty() || self.sites.is_empty() {
             return Ok((None, 0));
         }
-        let (sources, in_mem_ranges, opened_files) = open_sources(hooks)?;
+        let (sources, in_mem_ranges, opened_files) = open_lora_sources(hooks)?;
         let align = |v: usize| (v + 255) & !255;
 
         struct RawJob<'a> {
@@ -831,5 +801,66 @@ impl StaticLoraArenaController {
         release_open_file_pages();
 
         Ok((matched, new_dirty, updates))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter_hooks::{
+        FileLoraPairEntry, FileLoraPairs, FileTensorSlice, InMemoryLoraArchive,
+    };
+
+    /// What a `MergedHost` merge was made from is kept for a LoRA given by path and for one
+    /// given as byte ranges of files, and a change to any of those files is caught. A LoRA
+    /// lent out of the caller's memory leaves nothing to make the merge from again.
+    #[test]
+    fn a_merge_can_be_made_again_only_from_loras_that_come_from_files() {
+        let dir = std::env::temp_dir().join(format!("dk_merged_host_source_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ckpt = dir.join("model.safetensors");
+        let (by_path, sliced) = (dir.join("by_path.safetensors"), dir.join("sliced.safetensors"));
+        for file in [&ckpt, &by_path, &sliced] {
+            std::fs::write(file, [0u8; 64]).unwrap();
+        }
+        let slice = |offset: u64| FileTensorSlice {
+            file: 0,
+            offset,
+            len: 8,
+            dtype: DType::F32,
+            shape: vec![1, 2],
+        };
+        let pairs = FileLoraPairs::new(
+            vec![sliced.clone()],
+            vec![(
+                "blocks.0.mlp.fc1".to_string(),
+                FileLoraPairEntry {
+                    lora_a: slice(0),
+                    lora_b: slice(8),
+                    alpha: None,
+                },
+            )],
+        )
+        .unwrap();
+        let from_files = [
+            AdapterHookSpec::new_bypass(by_path.clone(), 1.0),
+            AdapterHookSpec::new_file_pairs(Arc::new(pairs), 0.5),
+        ];
+
+        let source = MergedHostSource::capture(&ckpt, &from_files).expect("both LoRAs come from files");
+        source.verify().unwrap();
+        std::fs::write(&sliced, [0u8; 65]).unwrap();
+        assert!(source.verify().is_err(), "the file behind the byte ranges changed");
+
+        let mut with_lent = from_files.to_vec();
+        with_lent.push(AdapterHookSpec::new_in_memory(
+            Arc::new(InMemoryLoraArchive::new(Vec::new(), 1.0)),
+            1.0,
+        ));
+        assert!(!with_lent[2].can_be_read_again());
+        assert!(MergedHostSource::capture(&ckpt, &with_lent).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

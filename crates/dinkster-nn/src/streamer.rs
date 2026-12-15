@@ -2241,6 +2241,23 @@ impl BlockStreamer {
             bail!("static LoRA arena merge requires WeightArena storage");
         };
         let arc_a = Arc::clone(a);
+        // A LoRA lent out of the caller's memory cannot be read again, so host copies merged
+        // with it could never be given back. It is merged as weights arrive on the device,
+        // which leaves the host copies as the checkpoint gives them.
+        let mode = match mode {
+            Some(crate::static_lora::StaticLoraStorageMode::MergedHost)
+                if !hooks
+                    .iter()
+                    .all(crate::adapter_hooks::AdapterHookSpec::can_be_read_again) =>
+            {
+                eprintln!(
+                    "static LoRA merge: a LoRA was passed from memory with no file to read it \
+                     from again, so it is merged on arrival and not into the host copies"
+                );
+                Some(crate::static_lora::StaticLoraStorageMode::OnArrival)
+            }
+            other => other,
+        };
         let clear_merged_host_if_dirty = |arc_a: &Arc<SharedArena>| -> Result<()> {
             let (mut ctrl, prev_dirty) = {
                 let mut guard = arc_a.0.lock().unwrap();
