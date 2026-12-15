@@ -48,7 +48,18 @@ pub fn bind_thread_backend_kind(kind: BackendKind) {
 /// inherited by fresh worker threads that have not called `bind_thread` yet.
 #[inline]
 pub(crate) fn note_opened_backend_kind(kind: BackendKind) {
-    LAST_OPENED_BACKEND.store(kind as u8, Ordering::Release);
+    if kind == BackendKind::Cpu {
+        // Beside a hardware backend the CPU backend runs on threads bound to it by name;
+        // threads nobody bound keep going to the hardware.
+        let _ = LAST_OPENED_BACKEND.compare_exchange(
+            UNSET_BACKEND_KIND,
+            kind as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    } else {
+        LAST_OPENED_BACKEND.store(kind as u8, Ordering::Release);
+    }
     bind_thread_backend_kind(kind);
 }
 
@@ -418,6 +429,48 @@ pub static CPU_STUB_HAL_VTABLE: HalDriverVtable = HalDriverVtable {
     external_phys_used_bytes: stub_external_phys_used_bytes,
     set_external_inproc_bytes: stub_set_external_inproc_bytes,
     invalidate_pressure_poll: stub_invalidate_pressure_poll,
+};
+
+/// The CPU backend: host memory as device memory, and work that runs when it is called. See
+/// `crate::cpu`. Entries a CPU has no counterpart for (peers, IPC, page mapping, command
+/// graphs, low-bit matrix products) refuse through `cpu_stubs`.
+pub static CPU_HAL_VTABLE: HalDriverVtable = HalDriverVtable {
+    kind: BackendKind::Cpu,
+    device_count: crate::cpu::device_count,
+    bind_thread: crate::cpu::bind_thread,
+    device_ordinal: crate::cpu::device_ordinal,
+    init_device: crate::cpu::init_device,
+    destroy: crate::cpu::destroy,
+    event_create_on_ctx: crate::cpu::event_create_on_ctx,
+    memory_telemetry: crate::cpu::memory_telemetry,
+    set_budget_bytes: crate::cpu::set_budget_bytes,
+    allocated_bytes: crate::cpu::allocated_bytes,
+    free_hw_bytes: crate::cpu::free_hw_bytes,
+    peak_bytes: crate::cpu::peak_bytes,
+    budget_bytes: crate::cpu::budget_bytes,
+    vmm_granularity: crate::cpu::vmm_granularity,
+    reset_peak: crate::cpu::reset_peak,
+    compute_stream: crate::cpu::compute_stream,
+    dma_stream: crate::cpu::dma_stream,
+    vmm_alloc: crate::cpu::vmm_alloc,
+    vmm_free: crate::cpu::vmm_free,
+    memcpy_h2d_staged: crate::cpu::memcpy_staged,
+    memcpy_d2h_staged: crate::cpu::memcpy_staged,
+    memcpy_h2d_async: crate::cpu::memcpy,
+    memcpy_d2h_async: crate::cpu::memcpy,
+    memcpy_d2d_async: crate::cpu::memcpy,
+    memcpy_2d_d2d_async: crate::cpu::memcpy_2d,
+    memset_async: crate::cpu::memset,
+    stream_sync: crate::cpu::stream_sync,
+    event_create: crate::cpu::event_create,
+    event_destroy: crate::cpu::event_destroy,
+    event_record: crate::cpu::event_record,
+    stream_wait_event: crate::cpu::stream_wait_event,
+    event_sync: crate::cpu::event_sync,
+    gemm_prewarm: crate::cpu::gemm_prewarm,
+    gemm_float: crate::cpu::gemm_float,
+    capabilities: crate::cpu::capabilities,
+    ..CPU_STUB_HAL_VTABLE
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -2154,7 +2207,7 @@ static HAL_VTABLES: [AtomicPtr<HalDriverVtable>; 6] = [
         }
     },
     // 5: Cpu
-    AtomicPtr::new((&CPU_STUB_HAL_VTABLE as *const HalDriverVtable).cast_mut()),
+    AtomicPtr::new((&CPU_HAL_VTABLE as *const HalDriverVtable).cast_mut()),
 ];
 
 pub const DK_DRIVER_ABI_VERSION: u32 = 0x2026_1215;

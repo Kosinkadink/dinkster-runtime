@@ -21,6 +21,7 @@ license = "Apache-2.0"
 anyhow = "1.0"
 bytemuck = { version = "1.18", features = ["derive"] }
 clap = { version = "4.5", features = ["derive"] }
+gemm = "0.19"
 half = { version = "2.4", features = ["bytemuck"] }
 memmap2 = "0.9"
 rayon = "1.10"

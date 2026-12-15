@@ -68,6 +68,8 @@ pub use host_ram_pool::{
 mod workspace;
 pub use workspace::ManagedWorkspace;
 
+pub mod cpu;
+
 pub mod vtable;
 pub use vtable::{
     active_hal_vtable, active_thread_backend_kind, bind_thread_backend_kind, hal_vtable_for,
@@ -657,7 +659,9 @@ pub fn query_host_ram_info() -> HostRamInfo {
 }
 
 impl CudaBackend {
-    /// Returns the visible device count for `kind` (`0` when `kind` is not compiled in or no driver is present).
+    /// Returns the visible hardware device count for `kind` (`0` when `kind` is not compiled
+    /// in or no driver is present). The CPU backend counts as none: it is always there and
+    /// is opened by name with `open_kind(BackendKind::Cpu, 0, ..)`.
     #[inline]
     pub fn device_count_for(kind: BackendKind) -> usize {
         if kind == BackendKind::Cpu {
@@ -688,7 +692,7 @@ impl CudaBackend {
         device_ordinal: usize,
         vram_budget_bytes: usize,
     ) -> Result<Arc<Self>> {
-        if kind == BackendKind::Cpu || !has_compiled_hal_driver(kind) {
+        if !has_compiled_hal_driver(kind) {
             bail!(
                 "No hardware HAL driver compiled or available for backend '{}' (device={device_ordinal})",
                 kind.as_str()
