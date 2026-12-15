@@ -4748,6 +4748,22 @@ pub unsafe extern "C" fn dk_host_ram_pool_set_cap_bytes(cap_bytes: usize) {
     pool.set_explicit_cap_bytes((cap_bytes > 0).then_some(cap_bytes));
 }
 
+/// Sets how much host memory the pool leaves available to the rest of the system; `0` returns
+/// to the platform's own floor. An application that drops its caches when available memory
+/// falls under a threshold passes that threshold.
+#[no_mangle]
+pub extern "C" fn dk_host_ram_pool_set_headroom_bytes(headroom_bytes: usize) {
+    dinkster_hal::HostRamPool::global()
+        .set_headroom_bytes((headroom_bytes > 0).then_some(headroom_bytes));
+}
+
+/// Gives `bytes` of host memory back to the system from weights that are not in use and can
+/// be read from their checkpoint again. Returns the bytes freed.
+#[no_mangle]
+pub extern "C" fn dk_host_ram_pool_release(bytes: usize) -> usize {
+    dinkster_hal::HostRamPool::global().release(bytes)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dk_host_ram_pool_set_high_ram(enabled: i32) {
     dinkster_hal::HostRamPool::global().set_high_ram(enabled != 0);
@@ -4775,11 +4791,11 @@ pub extern "C" fn dk_flush_async_host_decommits() {
     dinkster_hal::flush_async_host_decommits();
 }
 
-/// Writes 11 `usize` fields of `HostRamPoolStats`:
+/// Writes the `usize` fields of `HostRamPoolStats`, 11 of them or 12 when `len` allows:
 /// `[0]=held_host_bytes, [1]=peak_held_host_bytes, [2]=explicit_cap_bytes, [3]=high_ram(0|1),`
 /// `[4]=os_total_ram_bytes, [5]=os_avail_ram_bytes, [6]=tier1_unregistered_bytes,`
 /// `[7]=tier2_evicted_bytes, [8]=tier2_reloaded_bytes, [9]=tier2_eviction_events,`
-/// `[10]=tier2_reload_events`.
+/// `[10]=tier2_reload_events, [11]=headroom_bytes`.
 #[no_mangle]
 pub unsafe extern "C" fn dk_host_ram_pool_stats(out_stats: *mut usize, len: usize) -> i32 {
     if out_stats.is_null() || len < 11 {
@@ -4798,6 +4814,9 @@ pub unsafe extern "C" fn dk_host_ram_pool_stats(out_stats: *mut usize, len: usiz
     dst[8] = st.tier2_reloaded_bytes;
     dst[9] = st.tier2_eviction_events;
     dst[10] = st.tier2_reload_events;
+    if len >= 12 {
+        *out_stats.add(11) = st.headroom_bytes;
+    }
     0
 }
 

@@ -122,6 +122,11 @@ def _get_ffi() -> ctypes.CDLL:
         lib.dk_host_ram_pool_reset_stats.restype = None
         lib.dk_host_ram_pool_stats.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t]
         lib.dk_host_ram_pool_stats.restype = ctypes.c_int32
+    if hasattr(lib, "dk_host_ram_pool_release"):
+        lib.dk_host_ram_pool_set_headroom_bytes.argtypes = [ctypes.c_size_t]
+        lib.dk_host_ram_pool_set_headroom_bytes.restype = None
+        lib.dk_host_ram_pool_release.argtypes = [ctypes.c_size_t]
+        lib.dk_host_ram_pool_release.restype = ctypes.c_size_t
 
     if hasattr(lib, "dk_report_inproc_external_vram_bytes"):
         lib.dk_report_inproc_external_vram_bytes.argtypes = [ctypes.c_int32, ctypes.c_size_t]
@@ -1142,6 +1147,8 @@ class DinksterBackend:
             "tier2_eviction_events",
             "tier2_reload_events",
         )
+        if hasattr(self._lib, "dk_host_ram_pool_release"):
+            names += ("headroom_bytes",)
         values = (ctypes.c_size_t * len(names))()
         if int(self._lib.dk_host_ram_pool_stats(values, len(names))) != 0:
             raise RuntimeError("dk_host_ram_pool_stats failed")
@@ -1150,6 +1157,19 @@ class DinksterBackend:
     def set_host_ram_cap_bytes(self, cap_bytes: int | None) -> None:
         if hasattr(self._lib, "dk_host_ram_pool_set_cap_bytes"):
             self._lib.dk_host_ram_pool_set_cap_bytes(int(cap_bytes or 0))
+
+    def set_host_ram_headroom_bytes(self, headroom_bytes: int | None) -> None:
+        """Sets how much host memory the runtime leaves available to the rest of the system;
+        `None` returns to the platform's own floor."""
+        if hasattr(self._lib, "dk_host_ram_pool_set_headroom_bytes"):
+            self._lib.dk_host_ram_pool_set_headroom_bytes(int(headroom_bytes or 0))
+
+    def release_host_ram(self, nbytes: int) -> int:
+        """Gives `nbytes` of host memory back to the system from weights that are not in use
+        and can be read from their checkpoint again. Returns the bytes freed."""
+        if not hasattr(self._lib, "dk_host_ram_pool_release"):
+            return 0
+        return int(self._lib.dk_host_ram_pool_release(max(int(nbytes), 0)))
 
     def reset_host_ram_pool_stats(self) -> None:
         if hasattr(self._lib, "dk_host_ram_pool_reset_stats"):
@@ -3572,6 +3592,39 @@ def _host_model_reclaimer(mm: Any) -> Any:
     return _free_host_models
 
 
+def _share_host_ram_with_application(mm: Any) -> None:
+    """Has the runtime treat the host memory its weights hold as ComfyUI treats its pinned copies.
+
+    ComfyUI keeps page-locked copies of weights while `max(RAM_CACHE_HEADROOM / 2, 2 GiB)` of
+    host memory stays available (`ensure_pin_budget`), and when available memory falls under
+    `RAM_CACHE_HEADROOM` its executor frees those copies (`free_pins`) before it drops cached
+    node outputs. The runtime's host copies of weights take the same two rules: it keeps the
+    same amount available, and `free_pins` also takes memory from the runtime's idle weights
+    when ComfyUI's own pins did not free enough. Without the second rule a workflow whose
+    weights the runtime holds loses its cached conditioning under memory pressure and encodes
+    the prompt again.
+    """
+    lib = _get_ffi()
+    if not hasattr(lib, "dk_host_ram_pool_release"):
+        return
+    memory_management = sys.modules.get(mm.__name__.rpartition(".")[0] + ".memory_management")
+    cache_headroom = int(getattr(memory_management, "RAM_CACHE_HEADROOM", 0) or 0)
+    lib.dk_host_ram_pool_set_headroom_bytes(max(cache_headroom // 2, 0))
+
+    free_pins = getattr(mm, "free_pins", None)
+    if free_pins is None or getattr(free_pins, "frees_dinkster_runtime_weights", False):
+        return
+
+    def free_pins_and_runtime_weights(size: Any, *args: Any, **kwargs: Any) -> Any:
+        freed = free_pins(size, *args, **kwargs)
+        if freed < size:
+            freed += int(lib.dk_host_ram_pool_release(int(size - freed)))
+        return freed
+
+    free_pins_and_runtime_weights.frees_dinkster_runtime_weights = True
+    mm.free_pins = free_pins_and_runtime_weights
+
+
 _SHARED_DEVICE_BACKENDS: dict[int, DinksterBackend] = {}
 
 
@@ -3581,6 +3634,7 @@ def shared_device_backend(mm: Any, device: Any | None = None) -> DinksterBackend
     before the first engine places weights on that device."""
     import torch
 
+    _share_host_ram_with_application(mm)
     if device is None:
         device = mm.get_torch_device()
     dev = torch.device(device)
@@ -3646,6 +3700,7 @@ def patch_dinkster_model(
             f"Unsupported lora_merge_mode={default_lora_merge_mode!r}; expected 'bypass', 'on_arrival', or 'merged_host'"
         )
     mm, pe, sh = _resolve_host_modules(model_patcher)
+    _share_host_ram_with_application(mm)
     read_file_ahead(checkpoint_path)
 
     if backend is not None:
