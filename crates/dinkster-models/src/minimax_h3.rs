@@ -2081,13 +2081,37 @@ fn run_hoisted_token_refiner(
         act_buf: ws.ptr_offset(off_act),
     };
 
-    for dt in [DType::BF16, DType::F32] {
-        dinkster_nn::reserve_linear_kernel_scratch(backend, &cond_proj, text_len, dt)?;
-        if let Some((_, _, _, _, qkv, out_p, fc1, fc2)) = ref_blocks.first() {
-            for sp in [qkv, out_p, fc1, fc2] {
-                dinkster_nn::reserve_linear_kernel_scratch(backend, sp, text_len, dt)?;
-            }
+    dinkster_nn::note_linear_row_tile_scratch(backend, &cond_proj, text_len);
+    for (_, _, _, _, qkv, out_p, fc1, fc2) in &ref_blocks {
+        for sp in [qkv, out_p, fc1, fc2] {
+            dinkster_nn::note_linear_row_tile_scratch(backend, sp, text_len);
         }
+    }
+    let mut probed_int8: Vec<(usize, usize)> = Vec::new();
+    for sp in std::iter::once(&cond_proj).chain(
+        ref_blocks
+            .iter()
+            .flat_map(|(_, _, _, _, qkv, out_p, fc1, fc2)| [qkv, out_p, fc1, fc2]),
+    ) {
+        if matches!(sp.encoding, dinkster_nn::LinearEncoding::Int8ConvRot { .. }) {
+            let key = (sp.in_features, sp.out_features);
+            if probed_int8.contains(&key) {
+                continue;
+            }
+            probed_int8.push(key);
+        }
+        let ref_epi = if hook_rt.is_some() {
+            EpilogueMode::AddBeforeRound
+        } else {
+            EpilogueMode::None
+        };
+        dinkster_nn::reserve_linear_kernel_scratch_for_epilogue(
+            backend,
+            sp,
+            text_len,
+            DType::BF16,
+            ref_epi,
+        )?;
     }
 
     weights.run_all(None, |_, blob_ptr, _| {
@@ -3545,11 +3569,11 @@ impl MiniMaxH3Model {
         // While weights stream the workspace follows the shape in hand; otherwise it only
         // grows.
         let streaming = self.streamer.streams_weights();
-        if fits && !streaming {
+        if fits && (!streaming || s_len + 1024 > self.wsl.cap_s_len) {
             return Ok(());
         }
         let (new_s, new_e, new_t) = if streaming {
-            (s_len.max(1024), embed_rows.max(1024), t_slots.max(1))
+            (s_len.max(1024), embed_rows.max(1024), t_slots.max(4))
         } else {
             (
                 s_len.max(self.wsl.cap_s_len).max(1024),
@@ -3585,6 +3609,82 @@ impl MiniMaxH3Model {
         Ok(())
     }
 
+    fn reserve_all_linear_scratch(
+        &self,
+        be: &CudaBackend,
+        s_len: usize,
+        mlp_tile_m: usize,
+        max_embed_rows: usize,
+    ) -> Result<()> {
+        let tile_m = mlp_tile_m.min(s_len);
+        let rem_m = s_len % mlp_tile_m.max(1);
+        let blk_epi = if self.hook_rt.is_some() {
+            EpilogueMode::AddBeforeRound
+        } else {
+            EpilogueMode::None
+        };
+        let mut probed_int8: Vec<(usize, usize)> = Vec::new();
+        for b in &self.specs {
+            for (sp, m) in [
+                (&b.qkv_proj, s_len),
+                (&b.out_proj, s_len),
+                (&b.fc1, tile_m),
+                (&b.fc2, tile_m),
+            ] {
+                dinkster_nn::note_linear_row_tile_scratch(be, sp, m);
+                if matches!(sp.encoding, dinkster_nn::LinearEncoding::Int8ConvRot { .. }) {
+                    let key = (sp.in_features, sp.out_features);
+                    if probed_int8.contains(&key) {
+                        continue;
+                    }
+                    probed_int8.push(key);
+                }
+                dinkster_nn::reserve_linear_kernel_scratch_for_epilogue(
+                    be,
+                    sp,
+                    s_len,
+                    DType::BF16,
+                    blk_epi,
+                )?;
+                dinkster_nn::reserve_linear_kernel_scratch_for_epilogue(
+                    be,
+                    sp,
+                    tile_m,
+                    DType::BF16,
+                    blk_epi,
+                )?;
+                if rem_m > 0 {
+                    dinkster_nn::reserve_linear_kernel_scratch_for_epilogue(
+                        be,
+                        sp,
+                        rem_m,
+                        DType::BF16,
+                        blk_epi,
+                    )?;
+                }
+            }
+        }
+        let head_rows = s_len.max(max_embed_rows).max(1);
+        for sp_opt in [
+            Some(&self.v_patch_spec),
+            self.a_patch_spec.as_ref(),
+            Some(&self.v_out_spec),
+            self.a_out_spec.as_ref(),
+        ] {
+            if let Some(sp) = sp_opt {
+                dinkster_nn::note_linear_row_tile_scratch(be, sp, head_rows);
+                dinkster_nn::reserve_linear_kernel_scratch_for_epilogue(
+                    be,
+                    sp,
+                    head_rows,
+                    DType::F32,
+                    EpilogueMode::None,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_prewarmed(&mut self, geo: &PackedGeometry, attn_cfg: &AttentionConfig) -> Result<()> {
         let s_len = geo.seq_len;
         if self.prewarmed_s_lens.contains(&s_len) {
@@ -3596,34 +3696,14 @@ impl MiniMaxH3Model {
             c_i32: self.ws.ptr_offset(self.wsl.off_ci32) as *mut i32,
             act_buf: self.ws.ptr_offset(self.wsl.off_act),
         };
-        // What row tiles would stage for this shape is known before its first pass. The
-        // MLP runs a tile of rows at a time.
-        let mlp_m = self.wsl.mlp_tile_m.min(s_len);
-        for b in &self.specs {
-            for (sp, m) in [
-                (&b.qkv_proj, s_len),
-                (&b.out_proj, s_len),
-                (&b.fc1, mlp_m),
-                (&b.fc2, mlp_m),
-            ] {
-                dinkster_nn::note_linear_row_tile_scratch(&self.backend, sp, m);
-            }
-        }
-        // The kernels' own scratch is mapped first, then the lease keeps the block where it
-        // is while kernels are warmed on its address.
-        for sp in self.specs.first().into_iter().flat_map(|b| {
-            [&b.qkv_proj, &b.out_proj, &b.fc1, &b.fc2]
-        }) {
-            let tile_m = self.wsl.mlp_tile_m.min(s_len);
-            let rem_m = s_len % self.wsl.mlp_tile_m;
-            for dt in [DType::BF16, DType::F32] {
-                dinkster_nn::reserve_linear_kernel_scratch(&self.backend, sp, s_len, dt)?;
-                dinkster_nn::reserve_linear_kernel_scratch(&self.backend, sp, tile_m, dt)?;
-                if rem_m > 0 {
-                    dinkster_nn::reserve_linear_kernel_scratch(&self.backend, sp, rem_m, dt)?;
-                }
-            }
-        }
+        // Reserve row-tile and kernel scratch across all 48 DiT blocks (mixed-precision
+        // checkpoints may keep specific non-zero blocks in BF16 Dense while block 0 is int8)
+        // and head projections before locking or governing the WeightArena.
+        let max_embed = geo
+            .total_video_embed_rows
+            .max(geo.total_audio_embed_rows)
+            .max(geo.target_video_rows);
+        self.reserve_all_linear_scratch(&self.backend, s_len, self.wsl.mlp_tile_m, max_embed)?;
         let _ = self.streamer.govern_wddm_spillover(64 << 20)?;
         let _held = self.streamer.hold_addresses();
         if let Some(dummy_blob) = self.streamer.any_block_or_slot_ptr() {
@@ -5049,6 +5129,7 @@ impl MiniMaxH3Model {
             self.ext_in_ev.wait_on(stream)?;
         }
 
+        let _head_held = self.head_weights()?;
         let (block_mods, final_mods) = self.adaln.eval_step_mods(&self.backend, &unique_t)?;
         self.ws
             .upload_slice(self.wsl.off_seg_ids, &seg_ids, stream)?;
@@ -5408,38 +5489,16 @@ impl MiniMaxH3Model {
             has_non_int8_attn,
         );
 
+        let be_pre = Arc::clone(ctx.backend());
+        self.reserve_all_linear_scratch(&be_pre, seq_len, wsl.mlp_tile_m, max_embed)?;
+        let _head_held = self.head_weights()?;
+
         let guard = self.streamer.enter_context_pass(ctx, wsl.total_ws)?;
         let cur_ws_ptr = guard.ws_ptr();
         let be_lane = Arc::clone(ctx.backend());
         let stream = be_lane.compute_stream();
 
         if ctx.mark_prewarmed(seq_len as u64) {
-            let mlp_m = wsl.mlp_tile_m.min(seq_len);
-            for b in &self.specs {
-                for (sp, m) in [
-                    (&b.qkv_proj, seq_len),
-                    (&b.out_proj, seq_len),
-                    (&b.fc1, mlp_m),
-                    (&b.fc2, mlp_m),
-                ] {
-                    dinkster_nn::note_linear_row_tile_scratch(&be_lane, sp, m);
-                }
-            }
-            for sp in self
-                .specs
-                .first()
-                .into_iter()
-                .flat_map(|b| [&b.qkv_proj, &b.out_proj, &b.fc1, &b.fc2])
-            {
-                let rem_m = seq_len % wsl.mlp_tile_m;
-                for dt in [DType::BF16, DType::F32] {
-                    dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, seq_len, dt)?;
-                    dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, mlp_m, dt)?;
-                    if rem_m > 0 {
-                        dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, rem_m, dt)?;
-                    }
-                }
-            }
             let _held = self.streamer.hold_addresses();
             if let Some(dummy_blob) = self.streamer.any_block_or_slot_ptr() {
                 let scratch = LinearScratch {
@@ -5810,38 +5869,16 @@ impl MiniMaxH3Model {
             has_non_int8_attn,
         );
 
+        let be_pre = Arc::clone(ctx.backend());
+        self.reserve_all_linear_scratch(&be_pre, total_rows, wsl.mlp_tile_m, max_embed)?;
+        let _head_held = self.head_weights()?;
+
         let guard = self.streamer.enter_context_pass(ctx, wsl.total_ws)?;
         let _ = ctx.check_or_set_uploaded_key(guard.ws_ptr(), u64::MAX - 17);
         let be_lane = Arc::clone(ctx.backend());
         let stream = be_lane.compute_stream();
 
         if ctx.mark_prewarmed(((total_rows as u64) << 24) ^ 0x4241_5443) {
-            let mlp_m = wsl.mlp_tile_m.min(total_rows);
-            for b in &self.specs {
-                for (sp, m) in [
-                    (&b.qkv_proj, total_rows),
-                    (&b.out_proj, total_rows),
-                    (&b.fc1, mlp_m),
-                    (&b.fc2, mlp_m),
-                ] {
-                    dinkster_nn::note_linear_row_tile_scratch(&be_lane, sp, m);
-                }
-            }
-            for sp in self
-                .specs
-                .first()
-                .into_iter()
-                .flat_map(|b| [&b.qkv_proj, &b.out_proj, &b.fc1, &b.fc2])
-            {
-                let rem_m = total_rows % wsl.mlp_tile_m;
-                for dt in [DType::BF16, DType::F32] {
-                    dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, total_rows, dt)?;
-                    dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, mlp_m, dt)?;
-                    if rem_m > 0 {
-                        dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, rem_m, dt)?;
-                    }
-                }
-            }
             let _held = self.streamer.hold_addresses();
             if let Some(dummy_blob) = self.streamer.any_block_or_slot_ptr() {
                 let scratch = LinearScratch {
@@ -6184,38 +6221,17 @@ impl MiniMaxH3Model {
             }
 
             let (m_cur, ctx_cur) = &mut stages[s_idx];
+            {
+                let be_pre = Arc::clone(ctx_cur.backend());
+                m_cur.reserve_all_linear_scratch(&be_pre, seq_len, wsl.mlp_tile_m, max_embed)?;
+            }
+            let _head_held = m_cur.head_weights()?;
             let guard = m_cur.streamer.enter_context_pass(ctx_cur, wsl.total_ws)?;
             let cur_ws_ptr = guard.ws_ptr();
             let be_lane = Arc::clone(ctx_cur.backend());
             let stream = be_lane.compute_stream();
 
             if ctx_cur.mark_prewarmed(seq_len as u64) {
-                let mlp_m = wsl.mlp_tile_m.min(seq_len);
-                for b in &m_cur.specs {
-                    for (sp, m) in [
-                        (&b.qkv_proj, seq_len),
-                        (&b.out_proj, seq_len),
-                        (&b.fc1, mlp_m),
-                        (&b.fc2, mlp_m),
-                    ] {
-                        dinkster_nn::note_linear_row_tile_scratch(&be_lane, sp, m);
-                    }
-                }
-                for sp in m_cur
-                    .specs
-                    .first()
-                    .into_iter()
-                    .flat_map(|b| [&b.qkv_proj, &b.out_proj, &b.fc1, &b.fc2])
-                {
-                    let rem_m = seq_len % wsl.mlp_tile_m;
-                    for dt in [DType::BF16, DType::F32] {
-                        dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, seq_len, dt)?;
-                        dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, mlp_m, dt)?;
-                        if rem_m > 0 {
-                            dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, rem_m, dt)?;
-                        }
-                    }
-                }
                 let _held = m_cur.streamer.hold_addresses();
                 if let Some(dummy_blob) = m_cur.streamer.any_block_or_slot_ptr() {
                     let scratch = LinearScratch {
@@ -6562,41 +6578,21 @@ impl MiniMaxH3Model {
                         off_h_full
                     };
 
+                    {
+                        let be_pre = Arc::clone(ctx_cur.backend());
+                        m_cur.reserve_all_linear_scratch(
+                            &be_pre,
+                            s_local,
+                            wsl.mlp_tile_m,
+                            max_embed,
+                        )?;
+                    }
+                    let _head_held = m_cur.head_weights()?;
                     let guard = m_cur.streamer.enter_context_pass(ctx_cur, total_ws)?;
                     let be_lane = Arc::clone(ctx_cur.backend());
                     let stream = be_lane.compute_stream();
 
                     if ctx_cur.mark_prewarmed(((s_local as u64) << 32) | 0x5553_5032) {
-                        let mlp_m = wsl.mlp_tile_m.min(s_local);
-                        for b in &m_cur.specs {
-                            for (sp, m) in [
-                                (&b.qkv_proj, s_local),
-                                (&b.out_proj, s_local),
-                                (&b.fc1, mlp_m),
-                                (&b.fc2, mlp_m),
-                            ] {
-                                dinkster_nn::note_linear_row_tile_scratch(&be_lane, sp, m);
-                            }
-                        }
-                        for sp in m_cur
-                            .specs
-                            .first()
-                            .into_iter()
-                            .flat_map(|b| [&b.qkv_proj, &b.out_proj, &b.fc1, &b.fc2])
-                        {
-                            let rem_m = s_local % wsl.mlp_tile_m;
-                            for dt in [DType::BF16, DType::F32] {
-                                dinkster_nn::reserve_linear_kernel_scratch(
-                                    &be_lane, sp, s_local, dt,
-                                )?;
-                                dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, mlp_m, dt)?;
-                                if rem_m > 0 {
-                                    dinkster_nn::reserve_linear_kernel_scratch(
-                                        &be_lane, sp, rem_m, dt,
-                                    )?;
-                                }
-                            }
-                        }
                         let _held = m_cur.streamer.hold_addresses();
                         if let Some(dummy_blob) = m_cur.streamer.any_block_or_slot_ptr() {
                             let scratch = LinearScratch {
@@ -7255,6 +7251,7 @@ impl MiniMaxH3Model {
         }
 
         let hw = orig_h * orig_w;
+        let _head_held = self.head_weights()?;
         let stream = self.backend.compute_stream();
 
         // Embed all `K` windows BEFORE the single `0..50` block loop!

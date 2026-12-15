@@ -813,6 +813,39 @@ impl Qwen3VlEncoder {
         let off_deepstack = align(off_out_f32 + chunk_cap * d * 4);
         let total_ws = align(off_deepstack + deepstack_bf16.len().max(256));
 
+        {
+            let be_pre = Arc::clone(ctx.backend());
+            let mut probed_int8: Vec<(usize, usize)> = Vec::new();
+            for b in &self.specs {
+                for m in [chunk_cap, seq_len % TOKEN_CHUNK] {
+                    if m == 0 {
+                        continue;
+                    }
+                    for sp in [&b.qkv, &b.o_proj, &b.gate_up, &b.down_proj] {
+                        dinkster_nn::note_linear_row_tile_scratch(&be_pre, sp, m);
+                        let is_int8 = matches!(
+                            sp.encoding,
+                            dinkster_nn::LinearEncoding::Int8ConvRot { .. }
+                        );
+                        if is_int8 {
+                            let key = (sp.in_features, sp.out_features);
+                            if probed_int8.contains(&key) {
+                                continue;
+                            }
+                            probed_int8.push(key);
+                        }
+                        dinkster_nn::reserve_linear_kernel_scratch_for_epilogue(
+                            &be_pre,
+                            sp,
+                            m,
+                            DType::BF16,
+                            EpilogueMode::None,
+                        )?;
+                    }
+                }
+            }
+        }
+
         let guard = self.streamer.enter_context_pass(ctx, total_ws)?;
         let be_lane = Arc::clone(ctx.backend());
         let stream = be_lane.compute_stream();
@@ -1122,6 +1155,39 @@ impl Qwen3VlEncoder {
             align(off_act_buf + (chunk_cap * (3 * max_k + max_n) * 2).max(16 << 20));
         let total_ws = align(off_out_f32 + chunk_cap * d * 4);
 
+        {
+            let be_pre = Arc::clone(ctx.backend());
+            let mut probed_int8: Vec<(usize, usize)> = Vec::new();
+            for b in &self.specs {
+                for m in [chunk_cap, seq_len % TP_TOKEN_CHUNK] {
+                    if m == 0 {
+                        continue;
+                    }
+                    for sp in [&b.qkv, &b.o_proj, &b.gate_up, &b.down_proj] {
+                        dinkster_nn::note_linear_row_tile_scratch(&be_pre, sp, m);
+                        let is_int8 = matches!(
+                            sp.encoding,
+                            dinkster_nn::LinearEncoding::Int8ConvRot { .. }
+                        );
+                        if is_int8 {
+                            let key = (sp.in_features, sp.out_features);
+                            if probed_int8.contains(&key) {
+                                continue;
+                            }
+                            probed_int8.push(key);
+                        }
+                        dinkster_nn::reserve_linear_kernel_scratch_for_epilogue(
+                            &be_pre,
+                            sp,
+                            m,
+                            DType::BF16,
+                            EpilogueMode::None,
+                        )?;
+                    }
+                }
+            }
+        }
+
         let guard = self.streamer.enter_context_pass(ctx, total_ws)?;
         let be_lane = Arc::clone(ctx.backend());
         let stream = be_lane.compute_stream();
@@ -1132,17 +1198,6 @@ impl Qwen3VlEncoder {
         // Only block on `ready_bar` during the one-time prewarm pass so steady-state TP calls
         // have zero OS-thread condvar wake latency before queueing GPU kernels.
         if ctx.mark_prewarmed(((seq_len as u64) << 16) | (p as u64)) {
-            for b in &self.specs {
-                for m in [chunk_cap, seq_len % TP_TOKEN_CHUNK] {
-                    if m == 0 {
-                        continue;
-                    }
-                    dinkster_nn::note_linear_row_tile_scratch(&be_lane, &b.qkv, m);
-                    dinkster_nn::note_linear_row_tile_scratch(&be_lane, &b.o_proj, m);
-                    dinkster_nn::note_linear_row_tile_scratch(&be_lane, &b.gate_up, m);
-                    dinkster_nn::note_linear_row_tile_scratch(&be_lane, &b.down_proj, m);
-                }
-            }
             for m in [chunk_cap, seq_len % TP_TOKEN_CHUNK] {
                 if m == 0 {
                     continue;
@@ -1153,7 +1208,6 @@ impl Qwen3VlEncoder {
                     &self.specs[0].gate_up,
                     &self.specs[0].down_proj,
                 ] {
-                    dinkster_nn::reserve_linear_kernel_scratch(&be_lane, sp, m, DType::BF16)?;
                     prewarm_linear(&be_lane, sp, m)?;
                 }
             }
@@ -1524,6 +1578,38 @@ impl Qwen3VlEncoder {
             }
 
             let (enc, ctx) = &mut stages_and_ctxs[s_idx];
+            {
+                let be_pre = Arc::clone(ctx.backend());
+                let mut probed_int8: Vec<(usize, usize)> = Vec::new();
+                for b in &enc.specs {
+                    for m in [chunk_cap, seq_len % TOKEN_CHUNK] {
+                        if m == 0 {
+                            continue;
+                        }
+                        for sp in [&b.qkv, &b.o_proj, &b.gate_up, &b.down_proj] {
+                            dinkster_nn::note_linear_row_tile_scratch(&be_pre, sp, m);
+                            let is_int8 = matches!(
+                                sp.encoding,
+                                dinkster_nn::LinearEncoding::Int8ConvRot { .. }
+                            );
+                            if is_int8 {
+                                let key = (sp.in_features, sp.out_features);
+                                if probed_int8.contains(&key) {
+                                    continue;
+                                }
+                                probed_int8.push(key);
+                            }
+                            dinkster_nn::reserve_linear_kernel_scratch_for_epilogue(
+                                &be_pre,
+                                sp,
+                                m,
+                                DType::BF16,
+                                EpilogueMode::None,
+                            )?;
+                        }
+                    }
+                }
+            }
             let guard = enc.streamer.enter_context_pass(ctx, total_ws)?;
             let be_lane = Arc::clone(ctx.backend());
             for m in [chunk_cap, seq_len % TOKEN_CHUNK] {
@@ -1875,6 +1961,33 @@ impl Qwen3VlEncoder {
         let total_ws = align(off_deepstack + deepstack_bf16.len().max(256));
 
         self.ws.fit(total_ws)?;
+        {
+            let mut probed_int8: Vec<(usize, usize)> = Vec::new();
+            for b in &self.specs {
+                for m in [chunk_cap, seq_len % TOKEN_CHUNK] {
+                    if m == 0 {
+                        continue;
+                    }
+                    for sp in [&b.qkv, &b.o_proj, &b.gate_up, &b.down_proj] {
+                        dinkster_nn::note_linear_row_tile_scratch(&self.backend, sp, m);
+                        if matches!(sp.encoding, dinkster_nn::LinearEncoding::Int8ConvRot { .. }) {
+                            let key = (sp.in_features, sp.out_features);
+                            if probed_int8.contains(&key) {
+                                continue;
+                            }
+                            probed_int8.push(key);
+                        }
+                        dinkster_nn::reserve_linear_kernel_scratch_for_epilogue(
+                            &self.backend,
+                            sp,
+                            m,
+                            DType::BF16,
+                            EpilogueMode::None,
+                        )?;
+                    }
+                }
+            }
+        }
         let res = (|| -> Result<(TextEncodeOutput, Option<Vec<(Vec<u8>, Vec<u8>)>>)> {
             let ws = &self.ws;
             let stream = self.backend.compute_stream();

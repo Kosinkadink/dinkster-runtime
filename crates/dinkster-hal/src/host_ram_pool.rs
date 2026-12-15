@@ -34,7 +34,13 @@ pub trait HostRamReclaimer: Send + Sync {
     fn registered_pinned_bytes(&self) -> usize;
     /// Tier 1: unregisters up to `target_bytes` of pinned host buffers in place (0 disk I/O).
     fn unregister_pinned_bytes(&self, target_bytes: usize) -> usize;
-    /// Tier 2: drops up to `target_bytes` of idle disk-repackable host blocks.
+    /// Tier 2a (0 disk I/O): drops up to `target_bytes` of host buffers whose byte ranges are
+    /// currently resident in GPU VRAM (`0..gpu_resident_bytes`), leaving `evicted_to_disk = false`
+    /// so future shrinks/parks simply DtoH-copy from GPU VRAM over PCIe DMA.
+    fn trim_gpu_redundant_host_bytes(&self, _target_bytes: usize) -> usize {
+        0
+    }
+    /// Tier 2b: drops up to `target_bytes` of idle disk-repackable host blocks.
     fn evict_host_to_disk(&self, target_bytes: usize) -> usize;
 }
 
@@ -266,20 +272,35 @@ impl HostRamPool {
             let snap = query_os_host_memory_snapshot();
             if snap.total_bytes == 0 {
                 0
-            } else if cfg!(target_os = "windows") {
-                let base_swap = self.baseline_swap_bp.load(Ordering::Relaxed);
-                let swap_growth = snap.swap_used_bp.saturating_sub(base_swap);
-                let emergency = WINDOWS_EMERGENCY_AVAIL_HOST_RAM_BYTES.saturating_add(need_bytes);
-                if snap.avail_bytes < emergency {
-                    emergency - snap.avail_bytes
-                } else if swap_growth >= WINDOWS_SWAP_GROWTH_THRESHOLD_BP {
-                    need_bytes
+            } else {
+                // Never hold more packed host weights in RAM than physical RAM minus a 2 GiB OS
+                // reserve (e.g. 30 GiB ceiling on a 32 GiB PC), preventing 50+ GiB multi-stage
+                // workflows from pushing Windows into pagefile.sys thrash or commit exhaustion.
+                let phys_ceiling = snap.total_bytes.saturating_sub(2 << 30);
+                let phys_shortfall = if phys_ceiling > 0 {
+                    held.saturating_add(need_bytes).saturating_sub(phys_ceiling)
                 } else {
                     0
-                }
-            } else {
-                let floor = LINUX_MIN_AVAIL_HOST_RAM_BYTES.saturating_add(need_bytes);
-                floor.saturating_sub(snap.avail_bytes)
+                };
+                let avail_shortfall = if cfg!(target_os = "windows") {
+                    let base_swap = self.baseline_swap_bp.load(Ordering::Relaxed);
+                    let swap_growth = snap.swap_used_bp.saturating_sub(base_swap);
+                    let emergency =
+                        WINDOWS_EMERGENCY_AVAIL_HOST_RAM_BYTES.saturating_add(need_bytes);
+                    if snap.avail_bytes < emergency {
+                        emergency - snap.avail_bytes
+                    } else if swap_growth >= WINDOWS_SWAP_GROWTH_THRESHOLD_BP
+                        && snap.avail_bytes < (4usize << 30).saturating_add(need_bytes)
+                    {
+                        need_bytes
+                    } else {
+                        0
+                    }
+                } else {
+                    let floor = LINUX_MIN_AVAIL_HOST_RAM_BYTES.saturating_add(need_bytes);
+                    floor.saturating_sub(snap.avail_bytes)
+                };
+                phys_shortfall.max(avail_shortfall)
             }
         };
 
@@ -295,12 +316,34 @@ impl HostRamPool {
         }
         let target = shortfall.saturating_add(HOST_RAM_EVICTION_HYSTERESIS_BYTES);
         let holders = self.snapshot_holders_lru();
-        let mut freed = 0usize;
+        let mut trimmed_ram = 0usize;
 
-        // First pass: evict from other idle holders before touching `exclude_id`.
+        // Pass 0 (0 disk I/O): drop host pieces that merely duplicate bytes currently resident in
+        // GPU VRAM before ever evicting non-resident weights to disk.
         for pass in 0..2 {
             for holder in &holders {
-                if freed >= target {
+                if trimmed_ram >= target {
+                    break;
+                }
+                let is_self = holder.host_holder_id() == exclude_id;
+                if (pass == 0 && is_self) || (pass == 1 && !is_self) {
+                    continue;
+                }
+                if holder.is_active_in_dma() || holder.held_host_bytes() == 0 {
+                    continue;
+                }
+                trimmed_ram += holder.trim_gpu_redundant_host_bytes(target - trimmed_ram);
+            }
+            if trimmed_ram >= shortfall {
+                return trimmed_ram;
+            }
+        }
+
+        let mut disk_evicted = 0usize;
+        // Pass 1: evict from other idle disk-repackable holders before touching `exclude_id`.
+        for pass in 0..2 {
+            for holder in &holders {
+                if trimmed_ram + disk_evicted >= target {
                     break;
                 }
                 let is_self = holder.host_holder_id() == exclude_id;
@@ -313,21 +356,22 @@ impl HostRamPool {
                 if holder.held_host_bytes() == 0 {
                     continue;
                 }
-                let got = holder.evict_host_to_disk(target - freed);
+                let got = holder.evict_host_to_disk(target - (trimmed_ram + disk_evicted));
                 if got > 0 {
-                    freed += got;
+                    disk_evicted += got;
                     self.tier2_eviction_events.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            if freed >= shortfall {
+            if trimmed_ram + disk_evicted >= shortfall {
                 break;
             }
         }
 
-        if freed > 0 {
-            self.tier2_evicted_bytes.fetch_add(freed, Ordering::Relaxed);
+        if disk_evicted > 0 {
+            self.tier2_evicted_bytes
+                .fetch_add(disk_evicted, Ordering::Relaxed);
         }
-        freed
+        trimmed_ram + disk_evicted
     }
 }
 
@@ -499,11 +543,21 @@ fn query_windows_host_memory() -> OsHostMemorySnapshot {
     if ok == 0 {
         return OsHostMemorySnapshot::default();
     }
-    let swap_used_bp = if ms.ull_total_page_file > 0 {
-        let used = ms.ull_total_page_file.saturating_sub(ms.ull_avail_page_file);
-        ((used.saturating_mul(10_000)) / ms.ull_total_page_file) as usize
-    } else {
+    // In Win32 MEMORYSTATUSEX, `ull_total_page_file` is total system CommitLimit (physical RAM +
+    // pagefile.sys), so `commit_used = ull_total_page_file - ull_avail_page_file` includes all
+    // normal VirtualAlloc RAM commits. Only commits exceeding `ull_total_phys` represent actual
+    // pagefile overflow beyond physical RAM.
+    let commit_used = ms
+        .ull_total_page_file
+        .saturating_sub(ms.ull_avail_page_file);
+    let pagefile_cap = ms.ull_total_page_file.saturating_sub(ms.ull_total_phys);
+    let pagefile_spill = commit_used.saturating_sub(ms.ull_total_phys);
+    let swap_used_bp = if pagefile_spill == 0 {
         0
+    } else if pagefile_cap > 0 {
+        ((pagefile_spill.saturating_mul(10_000)).min(pagefile_cap * 10_000) / pagefile_cap) as usize
+    } else {
+        10_000
     };
     OsHostMemorySnapshot {
         total_bytes: ms.ull_total_phys as usize,

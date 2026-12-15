@@ -1033,9 +1033,27 @@ impl CudaBackend {
         let budget = self.vram_budget_bytes();
         let mut deficit = used.saturating_sub(budget);
 
+        #[cfg(feature = "cuda")]
+        if self.kind == BackendKind::Cuda {
+            extern "C" {
+                fn dk_cuda_wddm_deficit_bytes(
+                    ctx: *mut RawCudaCtx,
+                    min_free_headroom: usize,
+                ) -> usize;
+            }
+            let wddm_def =
+                unsafe { dk_cuda_wddm_deficit_bytes(self.raw.as_ptr(), min_free_headroom) };
+            deficit = deficit.max(wddm_def);
+            let tel = self.memory_telemetry();
+            if tel.is_integrated && tel.free_hardware_vram_bytes < min_free_headroom {
+                deficit = deficit.max(min_free_headroom - tel.free_hardware_vram_bytes);
+            }
+            return deficit;
+        }
+
         let tel = self.memory_telemetry();
         if tel.wddm_mode.is_wddm() {
-            if tel.nonlocal_spill_bytes > (2 << 20) {
+            if tel.nonlocal_spill_bytes > 0 {
                 deficit = deficit.max(tel.nonlocal_spill_bytes.saturating_add(min_free_headroom));
             }
             if tel.local_budget_bytes > 0 {
@@ -1044,8 +1062,6 @@ impl CudaBackend {
                     deficit = deficit.max(need - tel.local_budget_bytes);
                 }
             }
-            // Note: `tel.free_hardware_vram_bytes` already subtracts `wddm_headroom_bytes` (384 MiB default).
-            // When it hits 0, external desktop/RDP/CUDA apps have encroached into the physical safety floor.
             if tel.free_hardware_vram_bytes == 0 {
                 deficit = deficit.max(min_free_headroom.max(64 << 20));
             }

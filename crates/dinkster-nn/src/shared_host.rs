@@ -173,6 +173,7 @@ impl DiskBlockRepacker {
 struct SharedBlockSlot {
     cap_bytes: usize,
     packed_len: usize,
+    gpu_resident_bytes: usize,
     pieces: Vec<SharedHostPiece>,
     evicted_to_disk: bool,
     dirty_host_mutation: bool,
@@ -186,6 +187,33 @@ impl SharedBlockSlot {
         } else {
             self.pieces.first().map_or(self.packed_len, |p| p.start)
         }
+    }
+
+    /// True when `!self.evicted_to_disk` and `self.pieces` contiguously cover `from..to`
+    /// without any gap or missing tail.
+    #[inline]
+    fn covers(&self, from: usize, to: usize) -> bool {
+        if from >= to {
+            return true;
+        }
+        if self.evicted_to_disk {
+            return false;
+        }
+        let mut cursor = from;
+        for p in &self.pieces {
+            if cursor >= to {
+                return true;
+            }
+            let p_end = p.start + p.len;
+            if p_end <= cursor {
+                continue;
+            }
+            if p.start > cursor {
+                return false;
+            }
+            cursor = p_end;
+        }
+        cursor >= to
     }
 
     #[inline]
@@ -218,6 +246,7 @@ pub struct SharedHostWeights {
     id: usize,
     last_tick: AtomicU64,
     active_users: Arc<AtomicUsize>,
+    attached_arenas: AtomicUsize,
     attached_backends: Mutex<Vec<Weak<CudaBackend>>>,
     save_mu: Mutex<()>,
     blocks: Vec<Mutex<SharedBlockSlot>>,
@@ -234,6 +263,7 @@ impl SharedHostWeights {
                 Mutex::new(SharedBlockSlot {
                     cap_bytes: cap,
                     packed_len: 0,
+                    gpu_resident_bytes: 0,
                     pieces: Vec::new(),
                     evicted_to_disk: false,
                     dirty_host_mutation: false,
@@ -244,6 +274,7 @@ impl SharedHostWeights {
             id,
             last_tick: AtomicU64::new(tick),
             active_users: Arc::new(AtomicUsize::new(0)),
+            attached_arenas: AtomicUsize::new(0),
             attached_backends: Mutex::new(Vec::new()),
             save_mu: Mutex::new(()),
             blocks,
@@ -284,6 +315,58 @@ impl SharedHostWeights {
     /// stream finishes writing it.
     pub fn lock_save(&self) -> std::sync::MutexGuard<'_, ()> {
         self.save_mu.lock().unwrap()
+    }
+
+    pub fn note_arena_attach(&self) {
+        let now = self.attached_arenas.fetch_add(1, Ordering::AcqRel) + 1;
+        if now > 1 {
+            self.clear_gpu_resident_prefixes();
+        }
+    }
+
+    pub fn note_arena_detach(&self) {
+        self.clear_gpu_resident_prefixes();
+        let mut cur = self.attached_arenas.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.attached_arenas.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    pub fn set_gpu_resident_prefixes(&self, prefixes: &[usize]) {
+        if self.attached_arenas.load(Ordering::Acquire) != 1 {
+            self.clear_gpu_resident_prefixes();
+            return;
+        }
+        for (i, blk_mu) in self.blocks.iter().enumerate() {
+            let mut slot = blk_mu.lock().unwrap();
+            let pfx = prefixes.get(i).copied().unwrap_or(0);
+            slot.gpu_resident_bytes = if slot.packed_len > 0 {
+                pfx.min(slot.packed_len)
+            } else {
+                pfx
+            };
+        }
+    }
+
+    pub fn clamp_gpu_resident_prefixes(&self, keep: impl Fn(usize) -> usize) {
+        for (i, blk_mu) in self.blocks.iter().enumerate() {
+            let mut slot = blk_mu.lock().unwrap();
+            slot.gpu_resident_bytes = slot.gpu_resident_bytes.min(keep(i));
+        }
+    }
+
+    pub fn clear_gpu_resident_prefixes(&self) {
+        for blk_mu in &self.blocks {
+            blk_mu.lock().unwrap().gpu_resident_bytes = 0;
+        }
     }
 
     pub fn attach_backend(&self, backend: &Arc<CudaBackend>) {
@@ -385,19 +468,34 @@ impl SharedHostWeights {
         self.has_disk_repacker() && !self.blocks[i].lock().unwrap().dirty_host_mutation
     }
 
+    #[inline]
+    pub fn is_evicted_to_disk(&self, i: usize) -> bool {
+        self.blocks[i].lock().unwrap().evicted_to_disk
+    }
+
     pub fn host_start(&self, i: usize) -> usize {
         self.blocks[i].lock().unwrap().host_start()
     }
 
     pub fn prepend_saved_piece(&self, i: usize, start: usize, len: usize, buf: PinnedHostBuffer) {
+        let has_repacker = self.has_disk_repacker();
         let mut slot = self.blocks[i].lock().unwrap();
         if slot.evicted_to_disk {
+            if slot.packed_len > 0 && start + len < slot.packed_len && has_repacker && !slot.dirty_host_mutation {
+                // Tail `start + len .. packed_len` is already evicted to disk; keep the block
+                // marked `EvictedToDisk` rather than publishing an incomplete middle slice.
+                return;
+            }
             slot.pieces.clear();
             slot.evicted_to_disk = false;
         }
         let cur_start = slot.host_start();
         if !slot.pieces.is_empty() && start >= cur_start {
             // Another concurrent GPU arena already populated `start..cur_start`; drop duplicate.
+            return;
+        }
+        if slot.pieces.is_empty() && slot.packed_len > 0 && start + len < slot.packed_len && has_repacker && !slot.dirty_host_mutation {
+            slot.evicted_to_disk = true;
             return;
         }
         let eff_len = if !slot.pieces.is_empty() {
@@ -419,22 +517,57 @@ impl SharedHostWeights {
     }
 
     /// Ensures every `(block_idx, from, to)` in `reqs` is resident in host RAM, repacking any
-    /// `EvictedToDisk` (or previously device-only) blocks in parallel from `.safetensors`.
+    /// `EvictedToDisk` (or previously device-only) blocks in parallel from `.safetensors` and
+    /// re-pinning any already-resident blocks that were Tier-1 unregistered while idle so the
+    /// active streaming stage runs at full direct PCIe DMA bandwidth.
     pub fn ensure_ranges_in_ram(&self, reqs: &[(usize, usize, usize)]) -> Result<()> {
         self.touch();
         let mut missing: Vec<(usize, usize, usize)> = Vec::new();
+        let mut to_repin: Vec<Arc<AccountedHostBuffer>> = Vec::new();
         for &(i, from, to) in reqs {
             if from >= to {
                 continue;
             }
             let slot = self.blocks[i].lock().unwrap();
-            if slot.evicted_to_disk || slot.host_start() > from {
-                let need_from = if slot.evicted_to_disk {
+            let req_to = if slot.packed_len > 0 {
+                to.min(slot.packed_len)
+            } else {
+                to
+            };
+            if from < req_to && !slot.covers(from, req_to) {
+                let need_from = if slot.evicted_to_disk || slot.pieces.is_empty() {
                     from
                 } else {
                     from.min(slot.host_start())
                 };
                 missing.push((i, need_from, slot.cap_bytes));
+            } else if from < req_to {
+                for piece in &slot.pieces {
+                    let p_end = piece.start + piece.len;
+                    if piece.start < req_to && p_end > from && !piece.buf.is_registered() {
+                        if !to_repin
+                            .iter()
+                            .any(|existing| Arc::ptr_eq(existing, &piece.buf))
+                        {
+                            to_repin.push(Arc::clone(&piece.buf));
+                        }
+                    }
+                }
+            }
+        }
+        if !to_repin.is_empty() {
+            let can_pin_more = if to_repin[0].inner().try_register_shared() {
+                true
+            } else {
+                let total_need: usize = to_repin.iter().map(|b| b.accounted_bytes()).sum();
+                HostRamPool::global().reclaim_pinned_quota(total_need, self.id) > 0
+            };
+            if can_pin_more {
+                to_repin.par_iter().for_each(|abuf| {
+                    if !abuf.is_registered() {
+                        self.try_register_with_tier1(abuf.inner());
+                    }
+                });
             }
         }
         if missing.is_empty() {
@@ -497,7 +630,7 @@ impl SharedHostWeights {
             let piece_len = written_len.saturating_sub(need_from);
             let mut slot = self.blocks[i].lock().unwrap();
             slot.packed_len = written_len;
-            if !slot.evicted_to_disk && !slot.pieces.is_empty() && slot.host_start() <= need_from {
+            if slot.covers(need_from, written_len) {
                 continue;
             }
             slot.pieces = vec![SharedHostPiece {
@@ -521,16 +654,33 @@ impl SharedHostWeights {
         self.touch();
         {
             let slot = self.blocks[i].lock().unwrap();
-            if !slot.evicted_to_disk && slot.host_start() <= from {
-                return Ok(extract_slices(&slot, from, to));
+            let req_to = if slot.packed_len > 0 {
+                to.min(slot.packed_len)
+            } else {
+                to
+            };
+            if from >= req_to {
+                return Ok(Vec::new());
+            }
+            if slot.covers(from, req_to) {
+                return Ok(extract_slices(&slot, from, req_to));
             }
         }
         self.ensure_ranges_in_ram(&[(i, from, to)])?;
         let slot = self.blocks[i].lock().unwrap();
-        if slot.evicted_to_disk || slot.host_start() > from {
-            bail!("weight block {i} has no host copy of byte {from} to load from");
+        let req_to = if slot.packed_len > 0 {
+            to.min(slot.packed_len)
+        } else {
+            to
+        };
+        if from < req_to && !slot.covers(from, req_to) {
+            bail!(
+                "weight block {i} host copy fails to cover bytes {from}..{req_to} (host_start={}, evicted={})",
+                slot.host_start(),
+                slot.evicted_to_disk
+            );
         }
-        Ok(extract_slices(&slot, from, to))
+        Ok(extract_slices(&slot, from, req_to))
     }
 
     /// Creates a private deep copy of `self` when `MergedHost` static LoRA is about to mutate
@@ -687,6 +837,84 @@ impl HostRamReclaimer for SharedHostWeights {
                 }
                 if p.buf.is_registered() {
                     freed += p.buf.inner().unregister_shared();
+                }
+            }
+        }
+        freed
+    }
+
+    fn trim_gpu_redundant_host_bytes(&self, target_bytes: usize) -> usize {
+        if target_bytes == 0
+            || self.is_active_in_dma()
+            || self.attached_arenas.load(Ordering::Acquire) != 1
+        {
+            return 0;
+        }
+        let Ok(_save_guard) = self.save_mu.try_lock() else {
+            return 0;
+        };
+        self.sync_attached_dma_streams();
+        if self.is_active_in_dma() || self.attached_arenas.load(Ordering::Acquire) != 1 {
+            return 0;
+        }
+        let mut freed = 0usize;
+        for blk in &self.blocks {
+            if freed >= target_bytes {
+                break;
+            }
+            let mut slot = blk.lock().unwrap();
+            if slot.dirty_host_mutation || slot.pieces.is_empty() {
+                continue;
+            }
+            if slot.pieces.iter().any(|p| Arc::strong_count(&p.buf) > 1) {
+                continue;
+            }
+            let res = if slot.packed_len > 0 {
+                slot.gpu_resident_bytes.min(slot.packed_len)
+            } else {
+                0
+            };
+            if res == 0 {
+                continue;
+            }
+            while let Some(first) = slot.pieces.first() {
+                if first.start + first.len <= res {
+                    let dropped = slot.pieces.remove(0);
+                    freed += dropped.buf.accounted_bytes();
+                } else {
+                    break;
+                }
+            }
+            if freed < target_bytes {
+                if let Some(first) = slot.pieces.first() {
+                    if first.start < res
+                        && res < first.start + first.len
+                        && (res - first.start) >= (16 << 20)
+                    {
+                        let cut = res - first.start;
+                        let tail_len = first.len - cut;
+                        if let Ok(mut tail_buf) =
+                            PinnedHostBuffer::alloc_huge_unpinned(tail_len.max(4096))
+                        {
+                            tail_buf.use_ordinary_pages();
+                            crate::par_copy_bytes(
+                                &mut tail_buf.as_mut_slice()[..tail_len],
+                                &first.buf.as_slice()[cut..first.len],
+                            );
+                            if first.buf.is_registered() {
+                                self.try_register_with_tier1(&tail_buf);
+                            }
+                            let old_acc = first.buf.accounted_bytes();
+                            let new_piece = SharedHostPiece {
+                                start: res,
+                                len: tail_len,
+                                buf: AccountedHostBuffer::new(tail_buf),
+                            };
+                            let new_acc = new_piece.buf.accounted_bytes();
+                            slot.pieces[0] = new_piece;
+                            freed += old_acc.saturating_sub(new_acc);
+                        }
+                    }
                 }
             }
         }

@@ -23,6 +23,111 @@
 #ifdef COMFY_HAVE_CUTLASS
 
 #include "cutlass/cutlass.h"
+#include "cutlass/barrier.h"
+
+namespace cutlass {
+// Fix upstream CUTLASS `GenericBarrier::wait_eq_reset` missing `.acquire.gpu` memory ordering:
+// plain CUDA `atomicCAS` compiles to relaxed `atom.global.cas.b32`, allowing finishing Stream-K
+// CTAs on multi-L2-partition GPUs (e.g. AD102 RTX 4090 dual 36 MiB L2) to read stale partial
+// accumulators written by peer CTAs before `arrive_inc` (`red_release`).
+template <>
+struct GenericBarrier<detail::SyncthreadsSync> {
+public:
+    using T = int;
+    static const T INIT = 0;
+
+protected:
+    CUTLASS_DEVICE static int ld_acquire(int* ptr) {
+        int state = 0;
+#if (__CUDA_ARCH__ >= 700)
+        asm volatile("ld.global.acquire.gpu.b32 %0, [%1];\n" : "=r"(state) : "l"(ptr));
+#else
+        asm volatile("ld.cg.global.b32 %0, [%1];\n" : "=r"(state) : "l"(ptr));
+#endif
+        return state;
+    }
+
+    CUTLASS_DEVICE static int cas_acquire(int* ptr, int expected, int desired) {
+        int old = 0;
+#if (__CUDA_ARCH__ >= 700)
+        asm volatile(
+            "atom.acquire.gpu.global.cas.b32 %0, [%1], %2, %3;\n"
+            : "=r"(old)
+            : "l"(ptr), "r"(expected), "r"(desired));
+        if (old == expected) {
+            asm volatile("fence.acq_rel.gpu;\n");
+        }
+#else
+        old = atomicCAS(ptr, expected, desired);
+        if (old == expected) {
+            __threadfence();
+        }
+#endif
+        return old;
+    }
+
+    CUTLASS_DEVICE static void red_release(int* ptr, int val) {
+#if (__CUDA_ARCH__ >= 700)
+        asm volatile("fence.acq_rel.gpu;\n");
+        asm volatile("red.relaxed.gpu.global.add.s32 [%0], %1;\n" : : "l"(ptr), "r"(val));
+#else
+        __threadfence();
+        atomicAdd(ptr, val);
+#endif
+    }
+
+public:
+    CUTLASS_DEVICE static void wait_lt(void* lock_ptr, int thread_idx, int flag_idx, int count) {
+        T* flag_ptr = reinterpret_cast<T*>(lock_ptr) + flag_idx;
+        if (thread_idx == 0) {
+            #pragma unroll 1
+            while (ld_acquire(flag_ptr) < count) {}
+        }
+        detail::SyncthreadsSync::sync();
+    }
+
+    CUTLASS_DEVICE static void wait_eq(void* lock_ptr, int thread_idx, int flag_idx, T val = 1) {
+        T* flag_ptr = reinterpret_cast<T*>(lock_ptr) + flag_idx;
+        if (thread_idx == 0) {
+            #pragma unroll 1
+            while (ld_acquire(flag_ptr) != val) {}
+        }
+        detail::SyncthreadsSync::sync();
+    }
+
+    CUTLASS_DEVICE static void wait_eq_reset(void* lock_ptr, int thread_idx, int flag_idx, T val = 1) {
+        T* flag_ptr = reinterpret_cast<T*>(lock_ptr) + flag_idx;
+        if (thread_idx == 0) {
+            #pragma unroll 1
+            while (cas_acquire(flag_ptr, val, 0) != val) {}
+        }
+        detail::SyncthreadsSync::sync();
+    }
+
+    CUTLASS_DEVICE static void arrive_inc(void* lock_ptr, int thread_idx, int flag_idx, int val = 1) {
+        T* flag_ptr = reinterpret_cast<T*>(lock_ptr) + flag_idx;
+        detail::SyncthreadsSync::sync();
+        if (thread_idx == 0) {
+            red_release(flag_ptr, val);
+        }
+    }
+
+    CUTLASS_DEVICE static void arrive_range_inc(
+        void* lock_ptr,
+        int thread_idx,
+        int first_flag_idx,
+        int count = 1,
+        int val = 1) {
+        int flag_idx = first_flag_idx + thread_idx;
+        T* flag_ptr = reinterpret_cast<T*>(lock_ptr) + flag_idx;
+        detail::SyncthreadsSync::sync();
+        if (thread_idx < count) {
+            red_release(flag_ptr, val);
+        }
+    }
+};
+}  // namespace cutlass
+
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
 #include "cutlass/gemm/kernel/default_gemm_universal_with_visitor.h"
 #include "cutlass/epilogue/threadblock/fusion/visitors.hpp"

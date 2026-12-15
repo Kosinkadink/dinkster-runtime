@@ -175,6 +175,11 @@ def _register_pool_stats_route():
         if not _BACKENDS:
             return web.json_response(None)
         stats = dict(_BACKENDS[-1].pool_stats())
+        if hasattr(_BACKENDS[-1], "memory_telemetry"):
+            try:
+                stats["wddm_memory_telemetry"] = _BACKENDS[-1].memory_telemetry()
+            except Exception:
+                stats["wddm_memory_telemetry"] = {}
         if hasattr(_BACKENDS[-1], "host_ram_pool_stats"):
             try:
                 stats["host_ram_pool"] = _BACKENDS[-1].host_ram_pool_stats()

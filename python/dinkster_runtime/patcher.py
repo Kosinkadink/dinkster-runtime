@@ -105,6 +105,14 @@ def _get_ffi() -> ctypes.CDLL:
     lib.dk_backend_pool_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
     lib.dk_backend_pool_stats.restype = ctypes.c_size_t
 
+    if hasattr(lib, "dk_backend_memory_telemetry"):
+        lib.dk_backend_memory_telemetry.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_size_t,
+        ]
+        lib.dk_backend_memory_telemetry.restype = ctypes.c_size_t
+
     if hasattr(lib, "dk_host_ram_pool_stats"):
         lib.dk_host_ram_pool_set_cap_bytes.argtypes = [ctypes.c_size_t]
         lib.dk_host_ram_pool_set_cap_bytes.restype = None
@@ -1061,6 +1069,31 @@ class DinksterBackend:
 
     def reset_peak_stats(self) -> None:
         self._lib.dk_backend_reset_peak_stats(self._handle)
+
+    def memory_telemetry(self) -> dict[str, Any]:
+        """WDDM / D3DKMT Local vs NonLocal (Shared GPU Memory) and pinned host telemetry."""
+        if not hasattr(self._lib, "dk_backend_memory_telemetry"):
+            return {}
+        names = (
+            "wddm_mode_code",
+            "is_integrated",
+            "is_tcc",
+            "local_budget_bytes",
+            "local_usage_bytes",
+            "nonlocal_budget_bytes",
+            "nonlocal_spill_bytes",
+            "free_hardware_vram_bytes",
+            "pinned_host_bytes",
+            "pinned_quota_bytes",
+        )
+        values = (ctypes.c_uint64 * len(names))()
+        count = int(self._lib.dk_backend_memory_telemetry(self._handle, values, len(names)))
+        if count != len(names):
+            return {}
+        out: dict[str, Any] = dict(zip(names, (int(v) for v in values)))
+        mode_map = {0: "none", 1: "windows_d3dkmt", 2: "wsl2_dxg_d3dkmt"}
+        out["wddm_mode"] = mode_map.get(int(out["wddm_mode_code"]), "none")
+        return out
 
     def host_ram_pool_stats(self) -> dict[str, int]:
         """Process-wide Two-Tier HostRamPool telemetry across all shared weight arenas."""
@@ -4124,10 +4157,10 @@ def patch_dinkster_model(
         residency = _comfy_engine_residency(mm, engine, model.load_device, model.offload_device)
         engine_wants = max(os.path.getsize(checkpoint_path) - residency.model.loaded_size(), 0) + (2 << 30)
         mm.free_memory(engine_wants, model.load_device, keep_loaded=[residency])
-        if residency.model.loaded_size() == 0:
-            # Memory torch cached for the previous prompt's decode is of no use to it now, and
-            # the engine about to map itself can need all of it.
-            mm.soft_empty_cache()
+        # Memory torch cached for the previous node or prompt's decode is of no use while the
+        # engine runs, and keeping it cached under WDDM steals physical device memory from the
+        # engine's resident weights.
+        mm.soft_empty_cache()
         logging.info(
             "dinkster-runtime before sampling: device free %.0f MiB, backend holds %.0f MiB, engine parked=%s, ComfyUI models loaded=%s",
             mm.get_free_memory(model.load_device) / 2**20,

@@ -486,11 +486,11 @@ def main() -> None:
     models = Path(args.models_dir).resolve()
     paths_yaml.write_text(
         "bench:\n"
-        f"  base_path: {models}\n"
+        f"  base_path: {models.as_posix()}\n"
         "  diffusion_models: diffusion_models\n  text_encoders: text_encoders\n  vae: vae\n  loras: loras\n  checkpoints: checkpoints\n  latent_upscale_models: latent_upscale_models\n  controlnet: controlnet\n"
         "route:\n"
-        f"  custom_nodes: {HERE / 'custom_nodes'}\n"
-        + (f"lora:\n  loras: {Path(args.lora).resolve().parent}\n" if args.lora else "")
+        f"  custom_nodes: {(HERE / 'custom_nodes').resolve().as_posix()}\n"
+        + (f"lora:\n  loras: {Path(args.lora).resolve().parent.as_posix()}\n" if args.lora else "")
     )
     checkpoints = {}
     for folder, name in spec.get("checkpoints", {}).items():

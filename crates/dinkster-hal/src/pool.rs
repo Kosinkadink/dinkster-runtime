@@ -136,6 +136,38 @@ static POOLS: Mutex<Vec<Weak<PhysicalVmmPool>>> = Mutex::new(Vec::new());
 /// the crate that links the kernels.
 static KERNEL_FALLBACK_PROBE: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
 
+thread_local! {
+    static ELASTIC_REFIT_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static ELASTIC_FAIL_USED_BYTES: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` inside an elastic WDDM `WeightArena::refit` attempt that can roll back and re-plan
+/// into the live contracted OS `D3DKMT` `Local.Budget` if `VidMm` rebalances process budgets
+/// mid-mapping, without counting the transient rebalance probe as a pool refusal.
+pub fn with_elastic_wddm_refit<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ELASTIC_REFIT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    ELASTIC_REFIT_DEPTH.with(|d| {
+        if d.get() == 0 {
+            ELASTIC_FAIL_USED_BYTES.with(|u| u.set(None));
+        }
+        d.set(d.get() + 1);
+    });
+    let _g = Guard;
+    f()
+}
+
+/// Returns the backend's total allocated VRAM bytes at the exact instant an elastic WDDM refit
+/// hit a `-105` `VidMm` ceiling refusal (captured before partial `VmmRing` drop unwinds).
+pub fn take_elastic_fail_used_bytes() -> Option<usize> {
+    ELASTIC_FAIL_USED_BYTES.with(|u| u.take())
+}
+
 pub fn set_kernel_fallback_probe(probe: fn() -> u64) {
     let _ = KERNEL_FALLBACK_PROBE.set(probe);
 }
@@ -227,6 +259,27 @@ impl PhysicalVmmPool {
             .min(be.free_hardware_vram_bytes())
     }
 
+    /// Device memory `be` can map right after reclaiming `freed` bytes from other holders when
+    /// `pre_unused` bytes were free beforehand. On Linux/TCC, reclaimed bytes within budget
+    /// remain mappable even while below the driver reserve; on WDDM, any reclaimed bytes used
+    /// to retire `NonLocal` spillover debt are excluded by reading live `free_bytes`.
+    pub fn free_bytes_after_reclaim(
+        &self,
+        be: &CudaBackend,
+        pre_unused: usize,
+        freed: usize,
+    ) -> usize {
+        let now_free = self.free_bytes(be);
+        if be.memory_telemetry().wddm_mode.is_wddm() {
+            now_free
+        } else {
+            let budget_left = be
+                .vram_budget_bytes()
+                .saturating_sub(be.allocated_vram_bytes());
+            now_free.max(pre_unused.saturating_add(freed).min(budget_left))
+        }
+    }
+
     /// Device memory `be` holds or could take without another process giving way.
     pub fn reachable_bytes(&self, be: &CudaBackend) -> usize {
         be.allocated_vram_bytes() + self.free_bytes(be)
@@ -241,6 +294,64 @@ impl PhysicalVmmPool {
     /// the process allow with `headroom` to spare; holders give this much back.
     pub fn pressure_deficit(&self, be: &CudaBackend, headroom: usize) -> usize {
         be.vram_pressure_deficit(headroom)
+    }
+
+    /// True when `be` runs under Windows or WSL2 WDDM virtualized video memory management.
+    pub fn is_wddm(&self, be: &CudaBackend) -> bool {
+        let tel = be.memory_telemetry();
+        tel.wddm_mode.is_wddm() && !tel.is_integrated
+    }
+
+    /// Upper bound on resumable bytes when `free_bytes` sits inside WDDM's `[192 MiB, 384 MiB]`
+    /// cushion band (`free_hardware_vram_bytes` subtracts 384 MiB while `vmm_admit` strictly
+    /// enforces the 192 MiB physical `Local` guard with zero `NonLocal` spillover).
+    pub fn wddm_tight_resume_avail(&self, be: &CudaBackend, unused: usize) -> usize {
+        if !self.is_wddm(be) {
+            return unused;
+        }
+        let budget_left = be
+            .vram_budget_bytes()
+            .saturating_sub(be.allocated_vram_bytes());
+        unused.saturating_add(160 << 20).min(budget_left)
+    }
+
+    /// Computes the remaining `Local` VRAM budget available for a `WeightArena` right when a
+    /// page map hits a WDDM `VidMm` `-105` spillover refusal, read **before** unmapping the
+    /// arena's partial mapping (`current_arena_held`) so `D3DKMT` `local_budget_bytes` still
+    /// reflects the contracted per-process ceiling under external contention.
+    pub fn wddm_contracted_arena_avail(
+        &self,
+        be: &CudaBackend,
+        current_arena_held: usize,
+        headroom: usize,
+    ) -> usize {
+        let tel = be.memory_telemetry();
+        let beside_local = tel.local_usage_bytes.saturating_sub(current_arena_held);
+        let beside_pool = self.held_beside(be, current_arena_held);
+        let beside = beside_local.max(beside_pool);
+        let safety = headroom.saturating_add(256 << 20);
+        let from_budget = if tel.local_budget_bytes > 0 {
+            tel.local_budget_bytes.saturating_sub(beside.saturating_add(safety))
+        } else {
+            usize::MAX
+        };
+        let from_held = if current_arena_held > 0 {
+            current_arena_held.saturating_sub(256 << 20)
+        } else {
+            usize::MAX
+        };
+        from_budget.min(from_held)
+    }
+
+    /// True when a discrete Windows/WSL2 WDDM adapter has involuntary `NonLocal` spillover
+    /// (`nonlocal_spill_bytes > 0`) or physical free VRAM clamped below the `Local` safety
+    /// trigger (`vram_pressure_deficit(0) > 0`), where unsigned free VRAM clamps at 0 under
+    /// external overcommit until idle/active holders unmap handles.
+    pub fn is_wddm_vram_clamped(&self, be: &CudaBackend) -> bool {
+        let tel = be.memory_telemetry();
+        tel.wddm_mode.is_wddm()
+            && !tel.is_integrated
+            && (tel.nonlocal_spill_bytes > 0 || be.vram_pressure_deficit(0) > 0)
     }
 
     /// Bytes holders should give back so the driver has twice its floor, once the device
@@ -395,14 +506,55 @@ impl PhysicalVmmPool {
         freed
     }
 
+    /// Releases idle workspaces and parks idle weight arenas whenever Windows WDDM `VidMm`
+    /// has lazily evicted idle device handles into `NonLocal` Shared GPU Memory or clamped
+    /// physical free VRAM at zero under external overcommit, returning `nonlocal_spill_bytes`
+    /// to `0` and unclamping free VRAM before new `Local` pages are mapped or kernels run.
+    pub fn drain_wddm_spilled_idle_holders(&self, be: &CudaBackend) -> usize {
+        if !self.is_wddm_vram_clamped(be) {
+            return 0;
+        }
+        let holders: Vec<Arc<dyn VramReclaimer>> = {
+            let list = self.holders.lock().unwrap();
+            list.iter()
+                .rev()
+                .filter_map(|h| h.reclaimer.upgrade())
+                .collect()
+        };
+        let mut freed = 0usize;
+        for holder in &holders {
+            if !self.is_wddm_vram_clamped(be) {
+                break;
+            }
+            freed += holder.reclaim_idle_scratch();
+        }
+        for holder in &holders {
+            if !self.is_wddm_vram_clamped(be) {
+                break;
+            }
+            freed += holder.give_way();
+        }
+        if freed > 0 {
+            self.reclaimed.fetch_add(freed as u64, Ordering::Relaxed);
+        }
+        freed
+    }
+
     /// `reclaim` on behalf of `be`: every holder on the device is asked, unless it is `be`'s
     /// budget that is short, which only `be`'s own holders count against.
     pub(crate) fn reclaim_for(&self, be: &CudaBackend, bytes: usize, idle: bool) -> usize {
+        let mut drained = 0usize;
+        if self.is_wddm_vram_clamped(be) {
+            drained = self.drain_wddm_spilled_idle_holders(be);
+            if drained >= bytes {
+                return drained;
+            }
+        }
         let budget_left = be
             .vram_budget_bytes()
             .saturating_sub(be.allocated_vram_bytes());
         let only_be = (budget_left < be.free_hardware_vram_bytes()).then_some(be);
-        self.reclaim(bytes, idle, only_be)
+        drained + self.reclaim(bytes - drained, idle, only_be)
     }
 
     /// Asks for `bytes` for a model of `be` that is about to run and holds no addresses yet.
@@ -446,6 +598,17 @@ impl PhysicalVmmPool {
         bytes: usize,
         span_bytes: usize,
     ) -> PoolRequest<'a> {
+        let wddm_def = if be.memory_telemetry().wddm_mode.is_wddm() {
+            if self.is_wddm_vram_clamped(be) {
+                self.drain_wddm_spilled_idle_holders(be);
+            }
+            self.pressure_deficit(be, 0)
+        } else {
+            0
+        };
+        if wddm_def > 0 {
+            self.release_spares(be);
+        }
         let ctx = ctx_key(be);
         let matching_spares = {
             let mut st = self.state.lock().unwrap();
@@ -461,19 +624,22 @@ impl PhysicalVmmPool {
                 .sum::<usize>()
         };
         let free = self.free_bytes(be) + matching_spares;
-        if bytes > free {
+        let needed = bytes.saturating_add(wddm_def);
+        if needed > free {
             let budget_left = be
                 .vram_budget_bytes()
                 .saturating_sub(be.allocated_vram_bytes())
                 + matching_spares;
-            let only_be = (budget_left < be.free_hardware_vram_bytes() + matching_spares).then_some(be);
+            let only_be = (wddm_def == 0
+                && budget_left < be.free_hardware_vram_bytes() + matching_spares)
+                .then_some(be);
             let page = self.page_bytes(be);
-            let keep = if span_bytes == page {
-                ((bytes - matching_spares) / page) * page
+            let keep = if wddm_def == 0 && span_bytes == page {
+                (bytes.saturating_sub(matching_spares) / page) * page
             } else {
                 0
             };
-            self.make_room(be, bytes - free, keep, only_be);
+            self.make_room(be, needed - free, keep, only_be);
         }
         PoolRequest { pool: self, be }
     }
@@ -646,18 +812,44 @@ impl PhysicalVmmPool {
             if self.release_one_other_spare(be, bytes) {
                 continue;
             }
+            if rc == -105 && be.memory_telemetry().wddm_mode.is_wddm() && *asked < 64 {
+                let drained = self.drain_wddm_spilled_idle_holders(be);
+                if drained > 0 {
+                    *asked += 1;
+                    continue;
+                }
+            }
             // A budget refusal is answered only by this backend's own holders.
             let only_be = (rc == -100).then_some(be);
             let page = self.page_bytes(be);
-            let keep = if bytes == page { bytes } else { 0 };
-            let freed = if *asked < 4 {
-                self.make_room(be, bytes + 2 * be.vmm_granularity(), keep, only_be)
+            let wddm_def = if rc == -105 {
+                self.pressure_deficit(be, 0)
+            } else {
+                0
+            };
+            let keep = if rc == -105 {
+                0
+            } else if bytes == page {
+                bytes
+            } else {
+                0
+            };
+            let short = wddm_def.saturating_add(bytes + 2 * be.vmm_granularity());
+            let freed = if *asked < 64 {
+                self.make_room(be, short, keep, only_be)
             } else {
                 0
             };
             *asked += 1;
             if freed == 0 {
-                self.refused.fetch_add(1, Ordering::Relaxed);
+                let in_elastic =
+                    rc == -105 && self.is_wddm(be) && ELASTIC_REFIT_DEPTH.with(|d| d.get() > 0);
+                if in_elastic {
+                    let used_now = be.allocated_vram_bytes();
+                    ELASTIC_FAIL_USED_BYTES.with(|u| u.set(Some(used_now)));
+                } else {
+                    self.refused.fetch_add(1, Ordering::Relaxed);
+                }
                 bail!(
                     "{:.0} MiB of device memory was refused (rc={rc}, used={:.2} MiB / budget={:.2} MiB, device reports {:.2} MiB free)",
                     bytes as f64 / (1024.0 * 1024.0),

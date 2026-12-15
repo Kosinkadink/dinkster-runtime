@@ -574,6 +574,41 @@ pub unsafe extern "C" fn dk_backend_pool_stats(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn dk_backend_memory_telemetry(
+    h: *const DkBackendHandle,
+    out: *mut u64,
+    cap: usize,
+) -> usize {
+    if h.is_null() {
+        return 0;
+    }
+    let tel = (*h).backend.memory_telemetry();
+    let mode_code: u64 = match tel.wddm_mode {
+        dinkster_hal::WddmDriverMode::None => 0,
+        dinkster_hal::WddmDriverMode::WindowsD3dkmt => 1,
+        dinkster_hal::WddmDriverMode::Wsl2DxgD3dkmt => 2,
+    };
+    let values = [
+        mode_code,
+        u64::from(tel.is_integrated),
+        u64::from(tel.is_tcc),
+        tel.local_budget_bytes as u64,
+        tel.local_usage_bytes as u64,
+        tel.nonlocal_budget_bytes as u64,
+        tel.nonlocal_spill_bytes as u64,
+        tel.free_hardware_vram_bytes as u64,
+        tel.pinned_host_bytes as u64,
+        tel.pinned_quota_bytes as u64,
+    ];
+    if !out.is_null() {
+        for (i, v) in values.iter().take(cap).enumerate() {
+            *out.add(i) = *v;
+        }
+    }
+    values.len()
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn dk_backend_peak_vram_bytes(h: *const DkBackendHandle) -> usize {
     if h.is_null() {
         return 0;

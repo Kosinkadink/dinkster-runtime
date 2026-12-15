@@ -505,10 +505,10 @@ static size_t compute_pinned_host_quota_bytes() {
         // the OS working set and WDDM's NonLocal aperture (~50% of physical host RAM).
         // Cap bulk pinned mirrors at 35% of total RAM (and 45% of WDDM NonLocal budget)
         // so large 24-60 GB offloaded models never exhaust WDDM aperture limits.
-        size_t quota = (total_b / 100) * 35;
+        size_t quota = (total_b / 100) * 38;
         size_t nl_hint = g_wddm_nonlocal_budget_hint.load(std::memory_order_relaxed);
         if (nl_hint > 0) {
-            size_t nl_cap = (nl_hint / 100) * 45;
+            size_t nl_cap = (nl_hint / 100) * 75;
             if (nl_cap > 0 && nl_cap < quota) quota = nl_cap;
         }
         return quota > (128ULL << 20) ? quota : (128ULL << 20);
@@ -672,6 +672,8 @@ struct DkDeviceLedger {
     size_t context_overhead_bytes = 0;
     size_t allocated_bytes = 0;
     size_t peak_allocated_bytes = 0;
+    size_t nonlocal_init_baseline_bytes = 0;
+    std::atomic<size_t> nonlocal_baseline_bytes{0};
     std::vector<CUdevice> peer_devs;
 };
 
@@ -709,11 +711,15 @@ struct DkCudaContext {
     int is_tcc;
     int vmm_supported;
 
-    // Lazy double-buffered 2 x 32 MiB pinned DMA staging ring used whenever offloaded/parked
-    // host mirrors exceed Windows/WSL2 WDDM NonLocal aperture limits.
+    // Lazy 12 x 32 MiB (384 MiB) circular pinned DMA staging ring used whenever offloaded/parked
+    // host mirrors exceed Windows/WSL2 WDDM NonLocal aperture limits, enabling non-blocking async
+    // H2D staging across op-level (`by_op`) and block-level prefetch.
+    static constexpr int STAGE_RING_SLOTS = 12;
     std::mutex stage_ring_mu;
-    void* stage_ring_buf[2];
-    cudaEvent_t stage_ring_ev[2];
+    void* stage_ring_buf[STAGE_RING_SLOTS];
+    cudaEvent_t stage_ring_ev[STAGE_RING_SLOTS];
+    bool stage_ring_slot_used[STAGE_RING_SLOTS];
+    int stage_ring_cursor;
     size_t stage_ring_chunk_bytes;
 
     std::mutex plans_mu;
@@ -871,10 +877,12 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
     ctx->is_integrated = 0;
     ctx->is_tcc = 0;
     ctx->vmm_supported = 1;
-    ctx->stage_ring_buf[0] = nullptr;
-    ctx->stage_ring_buf[1] = nullptr;
-    ctx->stage_ring_ev[0] = nullptr;
-    ctx->stage_ring_ev[1] = nullptr;
+    for (int s = 0; s < DkCudaContext::STAGE_RING_SLOTS; ++s) {
+        ctx->stage_ring_buf[s] = nullptr;
+        ctx->stage_ring_ev[s] = nullptr;
+        ctx->stage_ring_slot_used[s] = false;
+    }
+    ctx->stage_ring_cursor = 0;
     ctx->stage_ring_chunk_bytes = 32ULL << 20;
 
     {
@@ -972,6 +980,8 @@ int dk_cuda_init_device(int device_ordinal, size_t budget_bytes, DkCudaContext**
     ctx->ledger->budget_bytes = budget_bytes;
     ctx->ledger->allocated_bytes = ctx->ledger->context_overhead_bytes;
     ctx->ledger->peak_allocated_bytes = ctx->ledger->allocated_bytes;
+    ctx->ledger->nonlocal_init_baseline_bytes = ctx->nonlocal_baseline_bytes;
+    ctx->ledger->nonlocal_baseline_bytes.store(ctx->nonlocal_baseline_bytes, std::memory_order_relaxed);
 
     if (ctx->ledger->allocated_bytes > ctx->ledger->budget_bytes) {
         delete ctx;
@@ -1023,10 +1033,12 @@ int dk_cuda_clone_lane(DkCudaContext* parent, DkCudaContext** out_ctx) {
     ctx->is_integrated = parent->is_integrated;
     ctx->is_tcc = parent->is_tcc;
     ctx->vmm_supported = parent->vmm_supported;
-    ctx->stage_ring_buf[0] = nullptr;
-    ctx->stage_ring_buf[1] = nullptr;
-    ctx->stage_ring_ev[0] = nullptr;
-    ctx->stage_ring_ev[1] = nullptr;
+    for (int s = 0; s < DkCudaContext::STAGE_RING_SLOTS; ++s) {
+        ctx->stage_ring_buf[s] = nullptr;
+        ctx->stage_ring_ev[s] = nullptr;
+        ctx->stage_ring_slot_used[s] = false;
+    }
+    ctx->stage_ring_cursor = 0;
     ctx->stage_ring_chunk_bytes = parent->stage_ring_chunk_bytes;
 
     if (cudaStreamCreateWithFlags(&ctx->compute_stream, cudaStreamNonBlocking) != cudaSuccess) {
@@ -1069,7 +1081,7 @@ void dk_cuda_destroy(DkCudaContext* ctx) {
     }
     if (ctx->tune_start) cudaEventDestroy(ctx->tune_start);
     if (ctx->tune_stop) cudaEventDestroy(ctx->tune_stop);
-    for (int s = 0; s < 2; ++s) {
+    for (int s = 0; s < DkCudaContext::STAGE_RING_SLOTS; ++s) {
         if (ctx->stage_ring_ev[s]) cudaEventDestroy(ctx->stage_ring_ev[s]);
         if (ctx->stage_ring_buf[s]) {
             cudaFreeHost(ctx->stage_ring_buf[s]);
@@ -1106,14 +1118,73 @@ size_t dk_cuda_nvml_delta_bytes(DkCudaContext* ctx) {
     return (info.used > ctx->nvml_baseline_used) ? (size_t)(info.used - ctx->nvml_baseline_used) : 0;
 }
 
+static size_t query_raw_phys_free_bytes(DkCudaContext* ctx) {
+    size_t raw_free = SIZE_MAX;
+    size_t cuda_free = 0, cuda_total = 0;
+    if (cudaMemGetInfo(&cuda_free, &cuda_total) == cudaSuccess) {
+        if (cuda_free < raw_free) raw_free = cuda_free;
+    }
+    if (ctx && ctx->nvml_dev && ctx->nvml_get_mem) {
+        NvmlMemInfo nvml_info{};
+        if (ctx->nvml_get_mem(ctx->nvml_dev, &nvml_info) == 0 && nvml_info.total > 0) {
+            if ((size_t)nvml_info.free < raw_free) raw_free = (size_t)nvml_info.free;
+        }
+    }
+    return raw_free;
+}
+
+static size_t observe_ctx_wddm_spill_bytes(
+    DkCudaContext* ctx,
+    const DkD3dkmtQueryVideoMemoryInfo& loc,
+    const DkD3dkmtQueryVideoMemoryInfo& nonloc,
+    size_t raw_phys_free
+) {
+    size_t init_base = ctx->ledger
+        ? ctx->ledger->nonlocal_init_baseline_bytes
+        : ctx->nonlocal_baseline_bytes;
+    size_t base = ctx->ledger
+        ? ctx->ledger->nonlocal_baseline_bytes.load(std::memory_order_relaxed)
+        : ctx->nonlocal_baseline_bytes;
+    size_t pinned = g_pinned_host_bytes.load(std::memory_order_relaxed);
+    size_t pinned_aligned = (pinned + ((2ULL << 20) - 1)) & ~((2ULL << 20) - 1);
+    size_t raw_nl = (size_t)nonloc.CurrentUsage;
+    size_t unpinned_nl = (raw_nl > pinned_aligned) ? (raw_nl - pinned_aligned) : 0;
+
+    // When physical Local VRAM has >= 768 MiB free, this process is >= 512 MiB below its
+    // D3DKMT Local.Budget, and Local.CurrentUsage covers all mapped Dinkster VMM pages
+    // (vmm_mapped), Windows VidMm has zero involuntary Local -> NonLocal eviction of our
+    // VMM handles; any non-Dinkster NonLocal usage belongs to external host-pinned buffers
+    // sharing the process (e.g. PyTorch pin_memory or comfy_aimdo staged host weights).
+    // Track that host aperture baseline while Local VRAM is roomy and freeze it whenever
+    // Local VRAM tightens or VidMm holds evicted VMM pages in NonLocal.
+    size_t vmm_mapped = 0;
+    if (ctx->ledger) {
+        std::lock_guard<std::mutex> lk(ctx->ledger->mu);
+        if (ctx->ledger->allocated_bytes > ctx->ledger->context_overhead_bytes) {
+            vmm_mapped = ctx->ledger->allocated_bytes - ctx->ledger->context_overhead_bytes;
+        }
+    }
+    bool loc_covers_vmm = (size_t)loc.CurrentUsage + (64ULL << 20) >= vmm_mapped;
+    bool loc_roomy = (loc.Budget == 0)
+        || ((size_t)loc.CurrentUsage + (512ULL << 20) < (size_t)loc.Budget);
+    bool phys_roomy = (raw_phys_free != SIZE_MAX) && (raw_phys_free >= (768ULL << 20));
+    if (ctx->ledger && loc_covers_vmm && loc_roomy && phys_roomy) {
+        base = (unpinned_nl > init_base) ? unpinned_nl : init_base;
+        ctx->ledger->nonlocal_baseline_bytes.store(base, std::memory_order_relaxed);
+    }
+    return compute_wddm_vram_spill_bytes(base, nonloc.CurrentUsage);
+}
+
 size_t dk_cuda_free_hw_bytes(DkCudaContext* ctx) {
     if (!ctx) return 0;
     bind_ctx(ctx);
     size_t best_avail = SIZE_MAX;
+    size_t raw_phys_free = SIZE_MAX;
     size_t free_b = 0;
     size_t total_b = 0;
     size_t safety = (ctx->wddm_mode != 0) ? ctx->wddm_headroom_bytes : (128ULL << 20);
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        raw_phys_free = free_b;
         best_avail = (free_b > safety) ? (free_b - safety) : 0;
     }
     if (ctx->wddm_mode != 0 && ctx->nvml_dev && ctx->nvml_get_mem) {
@@ -1125,6 +1196,7 @@ size_t dk_cuda_free_hw_bytes(DkCudaContext* ctx) {
         NvmlMemInfo nvml_info{};
         if (ctx->nvml_get_mem(ctx->nvml_dev, &nvml_info) == 0 && nvml_info.total > 0) {
             size_t nvml_free = (size_t)nvml_info.free;
+            if (nvml_free < raw_phys_free) raw_phys_free = nvml_free;
             size_t nvml_avail = (nvml_free > safety) ? (nvml_free - safety) : 0;
             if (nvml_avail < best_avail) best_avail = nvml_avail;
         }
@@ -1132,15 +1204,12 @@ size_t dk_cuda_free_hw_bytes(DkCudaContext* ctx) {
     if (ctx->wddm_mode != 0 && ctx->is_integrated == 0 && ctx->wddm_adapter != 0) {
         DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
         if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) {
-            if (compute_wddm_vram_spill_bytes(ctx->nonlocal_baseline_bytes, nonloc.CurrentUsage) > 0) {
-                best_avail = 0;
-            } else {
-                size_t used_plus_guard = (size_t)loc.CurrentUsage + ctx->wddm_headroom_bytes;
-                size_t wddm_avail = ((size_t)loc.Budget > used_plus_guard)
-                    ? ((size_t)loc.Budget - used_plus_guard)
-                    : 0;
-                if (wddm_avail < best_avail) best_avail = wddm_avail;
-            }
+            size_t spill = observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, raw_phys_free);
+            size_t used_plus_guard = (size_t)loc.CurrentUsage + spill + ctx->wddm_headroom_bytes;
+            size_t wddm_avail = ((size_t)loc.Budget > used_plus_guard)
+                ? ((size_t)loc.Budget - used_plus_guard)
+                : 0;
+            if (wddm_avail < best_avail) best_avail = wddm_avail;
         }
     } else if (ctx->wddm_mode != 0 && ctx->is_integrated != 0 && ctx->wddm_adapter != 0) {
         // Unified-memory WDDM GPU (e.g. NVIDIA RTX Spark GB10 on Windows): Local + NonLocal
@@ -1180,7 +1249,7 @@ void dk_cuda_wddm_pressure(
     if (ctx->wddm_mode != 0 && ctx->is_integrated == 0 && ctx->wddm_adapter != 0) {
         DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
         if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) {
-            size_t spill = compute_wddm_vram_spill_bytes(ctx->nonlocal_baseline_bytes, nonloc.CurrentUsage);
+            size_t spill = observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, query_raw_phys_free_bytes(ctx));
             if (out_local_budget) *out_local_budget = (size_t)loc.Budget;
             if (out_local_usage) *out_local_usage = (size_t)loc.CurrentUsage;
             if (out_nonlocal_usage) *out_nonlocal_usage = spill;
@@ -1198,6 +1267,40 @@ void dk_cuda_wddm_pressure(
     if (out_local_budget) *out_local_budget = dk_cuda_budget_bytes(ctx);
     if (out_local_usage) *out_local_usage = dk_cuda_nvml_delta_bytes(ctx);
     if (out_nonlocal_usage) *out_nonlocal_usage = 0;
+}
+
+extern "C" size_t dk_cuda_wddm_deficit_bytes(DkCudaContext* ctx, size_t min_free_headroom) {
+    if (!ctx || ctx->wddm_mode == 0 || ctx->is_integrated != 0) return 0;
+    bind_ctx(ctx);
+    size_t safety = ctx->wddm_headroom_bytes;
+    size_t trigger = safety / 2;
+    if (trigger < (96ULL << 20)) trigger = 96ULL << 20;
+
+    size_t spill = 0;
+    size_t raw_free = query_raw_phys_free_bytes(ctx);
+    size_t raw_phys_free = raw_free;
+
+    if (ctx->wddm_adapter != 0) {
+        DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
+        if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) {
+            spill = observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, raw_phys_free);
+            if (loc.Budget > 0) {
+                size_t seg_free = ((size_t)loc.Budget > (size_t)loc.CurrentUsage)
+                    ? ((size_t)loc.Budget - (size_t)loc.CurrentUsage)
+                    : 0;
+                if (seg_free < raw_free) raw_free = seg_free;
+            }
+        }
+    }
+
+    if (spill == 0 && (raw_free == SIZE_MAX || raw_free >= trigger)) {
+        return 0;
+    }
+    size_t restore_target = safety + min_free_headroom;
+    size_t free_shortfall = (raw_free != SIZE_MAX && raw_free < restore_target)
+        ? (restore_target - raw_free)
+        : min_free_headroom;
+    return spill + free_shortfall;
 }
 
 void dk_cuda_memory_telemetry(
@@ -1230,7 +1333,7 @@ void dk_cuda_memory_telemetry(
     if (ctx->wddm_mode != 0 && ctx->is_integrated == 0 && ctx->wddm_adapter != 0) {
         DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
         if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) {
-            size_t spill = compute_wddm_vram_spill_bytes(ctx->nonlocal_baseline_bytes, nonloc.CurrentUsage);
+            size_t spill = observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, SIZE_MAX);
             if (out_local_budget) *out_local_budget = (size_t)loc.Budget;
             if (out_local_usage) *out_local_usage = (size_t)loc.CurrentUsage;
             if (out_nonlocal_budget) *out_nonlocal_budget = (size_t)nonloc.Budget;
@@ -1334,26 +1437,15 @@ static int vmm_admit(
     if (ctx->wddm_mode != 0 && ctx->wddm_adapter != 0) {
         // Pre-flight zero-spill admission across BOTH Native Windows and WSL2 /dev/dxg:
         // verify per-process WDDM Local.Budget AND system-wide physical free VRAM (DWM, RDP, apps).
+        size_t free_b = query_raw_phys_free_bytes(ctx);
         DkD3dkmtQueryVideoMemoryInfo loc{}, nonloc{};
         if (query_d3dkmt_segments(ctx->wddm_adapter, &loc, &nonloc)) {
             pre_nonlocal = (size_t)nonloc.CurrentUsage;
             size_t guard = ctx->wddm_headroom_bytes / 2;
             if (guard < (64ULL << 20)) guard = 64ULL << 20;
-            if (compute_wddm_vram_spill_bytes(ctx->nonlocal_baseline_bytes, nonloc.CurrentUsage) > 0 ||
-                (loc.Budget > 0 && (size_t)loc.CurrentUsage + aligned + guard > (size_t)loc.Budget)) {
+            size_t spill = observe_ctx_wddm_spill_bytes(ctx, loc, nonloc, free_b);
+            if (loc.Budget > 0 && (size_t)loc.CurrentUsage + spill + aligned + guard > (size_t)loc.Budget) {
                 return -105; // Prevent WDDM Shared GPU Memory spillover!
-            }
-        }
-        size_t free_b = SIZE_MAX, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-            free_b = SIZE_MAX;
-        }
-        if (ctx->nvml_dev && ctx->nvml_get_mem) {
-            NvmlMemInfo nvml_info{};
-            if (ctx->nvml_get_mem(ctx->nvml_dev, &nvml_info) == 0 && nvml_info.total > 0) {
-                if ((size_t)nvml_info.free < free_b) {
-                    free_b = (size_t)nvml_info.free;
-                }
             }
         }
         if (free_b != SIZE_MAX) {
@@ -1860,9 +1952,9 @@ void dk_host_free_huge(void* ptr, size_t mapped_bytes, int is_registered) {
 }
 
 static bool ensure_stage_ring(DkCudaContext* ctx) {
-    if (ctx->stage_ring_buf[0] && ctx->stage_ring_buf[1]) return true;
+    if (ctx->stage_ring_buf[DkCudaContext::STAGE_RING_SLOTS - 1]) return true;
     bind_ctx(ctx);
-    for (int s = 0; s < 2; ++s) {
+    for (int s = 0; s < DkCudaContext::STAGE_RING_SLOTS; ++s) {
         if (!ctx->stage_ring_buf[s]) {
             if (cudaHostAlloc(&ctx->stage_ring_buf[s], ctx->stage_ring_chunk_bytes, cudaHostAllocPortable) != cudaSuccess) {
                 (void)cudaGetLastError();
@@ -1890,12 +1982,12 @@ int dk_memcpy_h2d_staged(DkCudaContext* ctx, void* dst_dev, const void* src_unpi
     cudaStream_t st = stream ? reinterpret_cast<cudaStream_t>(stream) : ctx->dma_stream;
     const size_t chunk_cap = ctx->stage_ring_chunk_bytes;
     size_t off = 0;
-    int slot = 0;
-    bool slot_used[2] = {false, false};
     while (off < bytes) {
         size_t n = (bytes - off < chunk_cap) ? (bytes - off) : chunk_cap;
-        if (slot_used[slot]) {
+        int slot = ctx->stage_ring_cursor;
+        if (ctx->stage_ring_slot_used[slot]) {
             if (cudaEventSynchronize(ctx->stage_ring_ev[slot]) != cudaSuccess) return -2;
+            ctx->stage_ring_slot_used[slot] = false;
         }
         memcpy(ctx->stage_ring_buf[slot], static_cast<const uint8_t*>(src_unpinned) + off, n);
         if (cudaMemcpyAsync(
@@ -1907,11 +1999,11 @@ int dk_memcpy_h2d_staged(DkCudaContext* ctx, void* dst_dev, const void* src_unpi
             return -3;
         }
         if (cudaEventRecord(ctx->stage_ring_ev[slot], st) != cudaSuccess) return -4;
-        slot_used[slot] = true;
+        ctx->stage_ring_slot_used[slot] = true;
+        ctx->stage_ring_cursor = (slot + 1) % DkCudaContext::STAGE_RING_SLOTS;
         off += n;
-        slot ^= 1;
     }
-    return (cudaStreamSynchronize(st) == cudaSuccess) ? 0 : -5;
+    return 0;
 }
 
 int dk_memcpy_d2h_staged(DkCudaContext* ctx, void* dst_unpinned, const void* src_dev, size_t bytes, void* stream) {
@@ -1920,6 +2012,12 @@ int dk_memcpy_d2h_staged(DkCudaContext* ctx, void* dst_unpinned, const void* src
     std::lock_guard<std::mutex> lk(ctx->stage_ring_mu);
     if (!ensure_stage_ring(ctx)) {
         return dk_memcpy_d2h_async(dst_unpinned, src_dev, bytes, stream);
+    }
+    for (int s = 0; s < 2; ++s) {
+        if (ctx->stage_ring_slot_used[s]) {
+            if (cudaEventSynchronize(ctx->stage_ring_ev[s]) != cudaSuccess) return -1;
+            ctx->stage_ring_slot_used[s] = false;
+        }
     }
     cudaStream_t st = stream ? reinterpret_cast<cudaStream_t>(stream) : ctx->dma_stream;
     const size_t chunk_cap = ctx->stage_ring_chunk_bytes;

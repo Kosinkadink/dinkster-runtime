@@ -2023,10 +2023,10 @@ impl MiniMaxVideoVaeDecoder {
         let off_chunk_out = align(off_ov_1 + ov_bytes);
         let total_ws = align(off_chunk_out + chunk_out_bytes);
 
-        let guard = self.streamer.enter_context_pass(ctx, total_ws)?;
-        let cur_ws_ptr = guard.ws_ptr();
         let head_held = self.head.hold_resident()?;
         let head_gpu = HeadAddr(head_held[0]);
+        let guard = self.streamer.enter_context_pass(ctx, total_ws)?;
+        let cur_ws_ptr = guard.ws_ptr();
 
         {
             let pinned_upload = ctx.ensure_pinned_in(upload_blob_bytes)?;

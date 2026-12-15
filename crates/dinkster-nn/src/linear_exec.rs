@@ -761,22 +761,97 @@ pub fn reserve_linear_kernel_scratch(
     m: usize,
     act_dtype: DType,
 ) -> Result<()> {
-    if !matches!(&spec.encoding, LinearEncoding::Int8ConvRot { .. }) || m == 0 {
+    reserve_linear_kernel_scratch_for_epilogue(
+        backend,
+        spec,
+        m,
+        act_dtype,
+        EpilogueMode::AddBeforeRound,
+    )
+}
+
+/// Variant of `reserve_linear_kernel_scratch` when the caller's epilogue is known: FP32
+/// bias-before-round accumulation scratch (`gemm_float_beta`) is reserved only when `epilogue`
+/// is `EpilogueMode::AddBeforeRound`.
+pub fn reserve_linear_kernel_scratch_for_epilogue(
+    backend: &CudaBackend,
+    spec: &LinearSpec,
+    m: usize,
+    act_dtype: DType,
+    epilogue: EpilogueMode,
+) -> Result<()> {
+    if m == 0 {
         return Ok(());
     }
+    let needs_f32_beta = epilogue == EpilogueMode::AddBeforeRound;
     let (n, k) = (spec.out_features, spec.in_features);
-    let out_code = act_dtype.gemm_code();
-    // Never read: a probed launch returns before it touches its arguments.
-    let p = std::ptr::NonNull::<u8>::dangling().as_ptr() as *mut c_void;
-    let stream = backend.compute_stream();
-    let bytes = cutlass_int8_workspace_bytes(backend, m, n, k, out_code, || unsafe {
-        launch_cutlass_int8_dequant(p, p, p, p, p, p, m as i64, n as i64, k as i64, out_code, stream);
-        launch_cutlass_int8_dequant_residual(
-            p, p, p, p, p, p, p, p, m as i64, n as i64, k as i64, out_code, stream,
-        );
-    });
-    if bytes > (32 << 20) {
-        backend.kernel_workspace(bytes)?;
+    match &spec.encoding {
+        LinearEncoding::Int8ConvRot { .. } => {
+            let out_code = act_dtype.gemm_code();
+            // Never read: a probed launch returns before it touches its arguments.
+            let p = std::ptr::NonNull::<u8>::dangling().as_ptr() as *mut c_void;
+            let stream = backend.compute_stream();
+            let bytes = cutlass_int8_workspace_bytes(backend, m, n, k, out_code, || unsafe {
+                launch_cutlass_int8_dequant(
+                    p, p, p, p, p, p, m as i64, n as i64, k as i64, out_code, stream,
+                );
+                launch_cutlass_int8_dequant_residual(
+                    p, p, p, p, p, p, p, p, m as i64, n as i64, k as i64, out_code, stream,
+                );
+            });
+            if bytes > (32 << 20) {
+                backend.kernel_workspace(bytes)?;
+            }
+        }
+        LinearEncoding::MixedSiblings { parts } => {
+            for part in parts {
+                reserve_linear_kernel_scratch_for_epilogue(
+                    backend, &part.spec, m, act_dtype, epilogue,
+                )?;
+            }
+        }
+        LinearEncoding::Dense { bias_off, .. } => {
+            if needs_f32_beta && bias_off.is_some() && act_dtype == DType::BF16 && n > 0 {
+                let bias_bytes = (n * 4 + 255) & !255;
+                let need = bias_bytes + f32_product_rows(m, n) * n * 4;
+                backend.kernel_workspace(need)?;
+            }
+        }
+        LinearEncoding::Fp8E4M3 {
+            bias_f32_off,
+            bias_out_off,
+            ..
+        }
+        | LinearEncoding::MxFp8 {
+            bias_f32_off,
+            bias_out_off,
+            ..
+        }
+        | LinearEncoding::NvFp4 {
+            bias_f32_off,
+            bias_out_off,
+            ..
+        }
+        | LinearEncoding::W4A8ConvRot {
+            bias_f32_off,
+            bias_out_off,
+            ..
+        }
+        | LinearEncoding::Gguf {
+            bias_f32_off,
+            bias_out_off,
+            ..
+        } => {
+            if needs_f32_beta
+                && (bias_f32_off.is_some() || bias_out_off.is_some())
+                && act_dtype == DType::BF16
+                && n > 0
+            {
+                let bias_bytes = (n * 4 + 255) & !255;
+                let need = bias_bytes + f32_product_rows(m, n) * n * 4;
+                backend.kernel_workspace(need)?;
+            }
+        }
     }
     Ok(())
 }
