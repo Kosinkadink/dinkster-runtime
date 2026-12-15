@@ -746,6 +746,19 @@ impl Qwen3LlmModel {
         self.load_s
     }
 
+    /// The logits the most recent token of the last `generate` call was sampled from, widened
+    /// to FP32. After a call with `max_new_tokens == 1` these are the logits of the token that
+    /// follows the prompt.
+    pub fn last_logits_f32(&self) -> Result<Vec<f32>> {
+        let bits = self
+            .ws
+            .download_vec::<u16>(self.wsl.off_logits, self.cfg.vocab_size)?;
+        Ok(bits
+            .into_iter()
+            .map(|b| f32::from_bits(u32::from(b) << 16))
+            .collect())
+    }
+
     fn lm_head_base_ptr(&self) -> *const c_void {
         self.lm_head_gpu
             .as_ref()
