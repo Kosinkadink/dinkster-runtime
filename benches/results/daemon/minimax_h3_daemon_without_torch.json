@@ -1,0 +1,146 @@
+{
+ "test": "MiniMax-H3 text encoder and DiT through dinkster-cli serve from a process without torch",
+ "date_utc": "2026-12-15T15:25:52Z",
+ "command": "benches/minimax_h3_daemon_without_torch.py --cli target/fast/release/dinkster-cli --out benches/results/daemon/minimax_h3_daemon_without_torch.json",
+ "dinkster_runtime_commit": "fdcf40df7ac236e0a091d1620aa101c2507daaff",
+ "levels": {
+  "whole_card": {
+   "budget_gib": 90.0,
+   "encode_s": 2.703507012920454,
+   "after_encode": {
+    "budget_bytes": 96636764160,
+    "allocated_vmm_bytes": 14635302912,
+    "model_allocated_vmm_bytes": 13914603520,
+    "peak_vmm_bytes": 14635302912,
+    "stages": [
+     {
+      "kind": "qwen3_vl",
+      "is_parked": false
+     }
+    ]
+   },
+   "forward_0_s": 3.473902959842235,
+   "forward_1_s": 0.089450275991112,
+   "after_forward": {
+    "budget_bytes": 96636764160,
+    "allocated_vmm_bytes": 34516303872,
+    "model_allocated_vmm_bytes": 33795604480,
+    "peak_vmm_bytes": 35806052352,
+    "stages": [
+     {
+      "kind": "qwen3_vl",
+      "is_parked": false
+     },
+     {
+      "kind": "minimax_h3",
+      "is_parked": false
+     }
+    ]
+   },
+   "encode_again_s": 0.07676392700523138,
+   "after_encode_again": {
+    "budget_bytes": 96636764160,
+    "allocated_vmm_bytes": 34516303872,
+    "model_allocated_vmm_bytes": 33795604480,
+    "peak_vmm_bytes": 35806052352,
+    "stages": [
+     {
+      "kind": "qwen3_vl",
+      "is_parked": false
+     },
+     {
+      "kind": "minimax_h3",
+      "is_parked": false
+     }
+    ]
+   },
+   "finite_and_nonzero": {
+    "hidden": true,
+    "video_0": true,
+    "audio_0": true,
+    "video_1": true,
+    "audio_1": true,
+    "hidden_again": true
+   },
+   "repeated_call_max_abs_difference": {
+    "video": 0.0,
+    "audio": 0.0,
+    "hidden": 0.0
+   }
+  },
+  "8_gib": {
+   "budget_gib": 8.0,
+   "encode_s": 3.1156134731136262,
+   "after_encode": {
+    "budget_bytes": 8589934592,
+    "allocated_vmm_bytes": 8561950720,
+    "model_allocated_vmm_bytes": 7673479168,
+    "peak_vmm_bytes": 8589213696,
+    "stages": [
+     {
+      "kind": "qwen3_vl",
+      "is_parked": false
+     }
+    ]
+   },
+   "forward_0_s": 6.85549802496098,
+   "forward_1_s": 0.459216286893934,
+   "after_forward": {
+    "budget_bytes": 8589934592,
+    "allocated_vmm_bytes": 8589213696,
+    "model_allocated_vmm_bytes": 7700742144,
+    "peak_vmm_bytes": 8589213696,
+    "stages": [
+     {
+      "kind": "qwen3_vl",
+      "is_parked": true
+     },
+     {
+      "kind": "minimax_h3",
+      "is_parked": false
+     }
+    ]
+   },
+   "encode_again_s": 1.3397090011276305,
+   "after_encode_again": {
+    "budget_bytes": 8589934592,
+    "allocated_vmm_bytes": 8494841856,
+    "model_allocated_vmm_bytes": 7606370304,
+    "peak_vmm_bytes": 8589213696,
+    "stages": [
+     {
+      "kind": "qwen3_vl",
+      "is_parked": false
+     },
+     {
+      "kind": "minimax_h3",
+      "is_parked": true
+     }
+    ]
+   },
+   "finite_and_nonzero": {
+    "hidden": true,
+    "video_0": true,
+    "audio_0": true,
+    "video_1": true,
+    "audio_1": true,
+    "hidden_again": true
+   },
+   "repeated_call_max_abs_difference": {
+    "video": 0.0,
+    "audio": 0.0,
+    "hidden": 0.0
+   }
+  }
+ },
+ "small_budget_against_whole_card_max_abs_difference": {
+  "hidden": 0.0,
+  "video_0": 0.0,
+  "audio_0": 0.0,
+  "video_1": 0.0,
+  "audio_1": 0.0,
+  "hidden_again": 0.0
+ },
+ "failures": [],
+ "passed": true
+}
