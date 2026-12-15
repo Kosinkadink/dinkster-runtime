@@ -16,9 +16,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
-/// Alignment of every allocation, a cache line and an AVX-512 vector. Linux allocates whole
-/// pages, which are aligned further.
-#[cfg(not(target_os = "linux"))]
+/// Least alignment of every allocation, a cache line and an AVX-512 vector. Linux allocates
+/// whole pages, which are aligned further.
 const ALIGN: usize = 64;
 /// Allocations are counted in whole pages of this size.
 const GRANULARITY: usize = 4096;
@@ -314,6 +313,7 @@ pub(crate) unsafe fn vmm_alloc(
         c.allocated.fetch_sub(bytes, Ordering::Relaxed);
         return -1;
     }
+    debug_assert_eq!(ptr as usize % ALIGN, 0);
     c.peak.fetch_max(taken, Ordering::Relaxed);
     *out_ptr = ptr as *mut c_void;
     *out_mapped = bytes;
