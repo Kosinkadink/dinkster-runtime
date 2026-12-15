@@ -2286,6 +2286,10 @@ struct MappingUse {
     /// The file opened for reads that bypass the file cache; `None` once that has failed.
     #[cfg(target_os = "linux")]
     direct: std::sync::OnceLock<Option<File>>,
+    /// The file opened for reads from the file cache that map none of its pages into this
+    /// process; `None` once that has failed.
+    #[cfg(target_os = "linux")]
+    cached: std::sync::OnceLock<Option<File>>,
 }
 
 const CHUNK_UNREAD: u8 = 0;
@@ -2307,6 +2311,8 @@ impl MappingUse {
             chunks_read_ahead: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(target_os = "linux")]
             direct: std::sync::OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            cached: std::sync::OnceLock::new(),
         }
     }
 
@@ -2366,7 +2372,8 @@ impl MappingUse {
 /// A copy out of a mapping reads the disk one page fault at a time and fills the file cache
 /// with pages the loader has no further use for. Under a memory limit the kernel has to give
 /// up other pages for each of them, and the load reads at about half of what the disk gives.
-/// Bytes already in the file cache are copied from there. Linux only.
+/// Bytes already in the file cache are read from there, also without mapping their pages
+/// into this process. Linux only.
 pub fn read_mapped_bytes_direct(dst: &mut [u8], src: &[u8]) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -2401,6 +2408,8 @@ mod direct_read {
 
     /// Bytes read by one request. Also the size of a staging buffer.
     const CHUNK: usize = 4 << 20;
+    /// A tensor shorter than this is left to its caller's copy out of the mapping.
+    const SMALL: usize = 64 << 10;
     /// Requests in flight at once, over every load in the process. An NVMe disk gave its
     /// full rate to between 4 and 16 readers and less to 32.
     const MAX_IN_FLIGHT: usize = 16;
@@ -2498,6 +2507,18 @@ mod direct_read {
             .as_ref()
     }
 
+    /// Reads file bytes `off..off + dst.len()` from the file cache into `dst`. A copy out of
+    /// the mapping would leave the same bytes in `dst` and their pages in this process
+    /// besides, until the loader next drops them: a load would hold the file beside its
+    /// packed copy for that long.
+    fn read_cached(mapping: &MappingUse, off: usize, dst: &mut [u8]) -> bool {
+        mapping
+            .cached
+            .get_or_init(|| File::open(&mapping.path).ok())
+            .as_ref()
+            .is_some_and(|file| file.read_exact_at(dst, off as u64).is_ok())
+    }
+
     /// Whether every page of `bytes`, part of a mapping, is in the file cache.
     pub(super) fn in_file_cache(bytes: &[u8]) -> bool {
         let start = bytes.as_ptr() as usize / PAGE * PAGE;
@@ -2542,7 +2563,7 @@ mod direct_read {
     }
 
     pub(super) fn read(dst: &mut [u8], src: &[u8]) -> bool {
-        if dst.len() != src.len() || src.len() < CHUNK {
+        if dst.len() != src.len() || src.len() < SMALL {
             return false;
         }
         let addr = src.as_ptr() as usize;
@@ -2555,20 +2576,31 @@ mod direct_read {
         let Some(mapping) = mapping else {
             return false;
         };
+        let file_off = addr - mapping.addr;
+        if src.len() < CHUNK {
+            // Too short for a request past the file cache: read from the cache when it is
+            // there, and otherwise left to the caller's copy, which the system reads ahead.
+            return in_file_cache(src) && read_cached(&mapping, file_off, dst);
+        }
         let Some(file) = direct_file(&mapping) else {
             return false;
         };
         mapping
             .reader_fetched_bytes
             .fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        let file_off = addr - mapping.addr;
-        // Bytes a direct read could not deliver are copied from the mapping, so a file
-        // system that refuses such reads part way through still gives the right bytes.
+        // Bytes neither read delivers are copied from the mapping, so a file system that
+        // refuses such reads part way through still gives the right bytes.
         dst.par_chunks_mut(CHUNK)
             .zip(src.par_chunks(CHUNK))
             .enumerate()
             .for_each(|(i, (d, s))| {
-                if in_file_cache(s) || !read_chunk(file, file_off + i * CHUNK, d) {
+                let off = file_off + i * CHUNK;
+                let read = if in_file_cache(s) {
+                    read_cached(&mapping, off, d)
+                } else {
+                    read_chunk(file, off, d)
+                };
+                if !read {
                     d.copy_from_slice(s);
                 }
             });

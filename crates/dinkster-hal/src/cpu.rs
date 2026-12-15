@@ -10,12 +10,15 @@
 //! missing entries at, which must keep refusing because it is called with device pointers.
 
 use crate::{BackendCapabilities, BackendKind, RawCudaCtx};
+#[cfg(not(target_os = "linux"))]
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
-/// Alignment of every allocation, a cache line and an AVX-512 vector.
+/// Alignment of every allocation, a cache line and an AVX-512 vector. Linux allocates whole
+/// pages, which are aligned further.
+#[cfg(not(target_os = "linux"))]
 const ALIGN: usize = 64;
 /// Allocations are counted in whole pages of this size.
 const GRANULARITY: usize = 4096;
@@ -228,6 +231,59 @@ pub(crate) unsafe fn dma_stream(raw: *mut RawCudaCtx) -> *mut c_void {
     ctx(raw).stream_tags.as_ptr().add(1) as *mut c_void
 }
 
+/// Anonymous pages on Linux, which the system hands over zeroed when each is first written:
+/// memory that is allocated or cleared and then left unwritten holds nothing.
+#[cfg(target_os = "linux")]
+mod pages {
+    use std::ffi::c_void;
+
+    extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
+            -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+        fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+    }
+    const PROT_READ_WRITE: i32 = 1 | 2;
+    const MAP_PRIVATE_ANONYMOUS: i32 = 0x02 | 0x20;
+    const MADV_DONTNEED: i32 = 4;
+    const MADV_HUGEPAGE: i32 = 14;
+    const PAGE: usize = 4096;
+    /// A range shorter than this is cleared by writing it.
+    const CLEAR_BY_WRITING_BELOW: usize = 1 << 20;
+
+    /// `bytes` of zeroed memory, on huge pages when `huge`; null when the system refuses.
+    pub(super) unsafe fn map(bytes: usize, huge: bool) -> *mut c_void {
+        let p = mmap(std::ptr::null_mut(), bytes, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, -1, 0);
+        if p as isize == -1 {
+            return std::ptr::null_mut();
+        }
+        if huge {
+            madvise(p, bytes, MADV_HUGEPAGE);
+        }
+        p
+    }
+
+    pub(super) unsafe fn unmap(ptr: *mut c_void, bytes: usize) {
+        munmap(ptr, bytes);
+    }
+
+    /// Clears `bytes` at `ptr`, which lie in anonymous memory. The whole pages of a long
+    /// range are given back to the system, which is what makes them read as zero.
+    pub(super) unsafe fn clear(ptr: *mut u8, bytes: usize) {
+        let (start, end) = (ptr as usize, ptr as usize + bytes);
+        let (from, to) = (start.div_ceil(PAGE) * PAGE, end / PAGE * PAGE);
+        if bytes < CLEAR_BY_WRITING_BELOW
+            || from >= to
+            || madvise(from as *mut c_void, to - from, MADV_DONTNEED) != 0
+        {
+            std::ptr::write_bytes(ptr, 0, bytes);
+            return;
+        }
+        std::ptr::write_bytes(ptr, 0, from - start);
+        std::ptr::write_bytes(to as *mut u8, 0, end - to);
+    }
+}
+
 /// Zeroed memory of `req_bytes` rounded up to whole pages, refused past the budget.
 pub(crate) unsafe fn vmm_alloc(
     raw: *mut RawCudaCtx,
@@ -247,11 +303,13 @@ pub(crate) unsafe fn vmm_alloc(
         c.allocated.fetch_sub(bytes, Ordering::Relaxed);
         return -1;
     }
-    let Ok(layout) = Layout::from_size_align(bytes, ALIGN) else {
-        c.allocated.fetch_sub(bytes, Ordering::Relaxed);
-        return -1;
+    #[cfg(target_os = "linux")]
+    let ptr = pages::map(bytes, false) as *mut u8;
+    #[cfg(not(target_os = "linux"))]
+    let ptr = match Layout::from_size_align(bytes, ALIGN) {
+        Ok(layout) => alloc_zeroed(layout),
+        Err(_) => std::ptr::null_mut(),
     };
-    let ptr = alloc_zeroed(layout);
     if ptr.is_null() {
         c.allocated.fetch_sub(bytes, Ordering::Relaxed);
         return -1;
@@ -274,10 +332,15 @@ pub(crate) unsafe fn vmm_free(
     if ptr.is_null() || mapped_bytes == 0 {
         return 0;
     }
-    let Ok(layout) = Layout::from_size_align(mapped_bytes, ALIGN) else {
-        return -1;
-    };
-    dealloc(ptr as *mut u8, layout);
+    #[cfg(target_os = "linux")]
+    pages::unmap(ptr, mapped_bytes);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let Ok(layout) = Layout::from_size_align(mapped_bytes, ALIGN) else {
+            return -1;
+        };
+        dealloc(ptr as *mut u8, layout);
+    }
     ctx(raw).allocated.fetch_sub(mapped_bytes, Ordering::Relaxed);
     0
 }
@@ -325,9 +388,17 @@ pub(crate) unsafe fn memcpy_2d(
 }
 
 pub(crate) unsafe fn memset(dst: *mut c_void, val: i32, bytes: usize, _stream: *mut c_void) -> i32 {
-    if bytes != 0 {
-        std::ptr::write_bytes(dst as *mut u8, val as u8, bytes);
+    if bytes == 0 {
+        return 0;
     }
+    // Every address this backend is handed is in anonymous memory: its own allocations and
+    // host buffers.
+    #[cfg(target_os = "linux")]
+    if val as u8 == 0 {
+        pages::clear(dst as *mut u8, bytes);
+        return 0;
+    }
+    std::ptr::write_bytes(dst as *mut u8, val as u8, bytes);
     0
 }
 
@@ -386,6 +457,50 @@ pub(crate) unsafe fn capabilities(_ctx: *mut RawCudaCtx) -> BackendCapabilities 
         supports_int8_matrix: false,
         supports_fp8_matrix: false,
         supports_fp4_matrix: false,
+    }
+}
+
+/// A host buffer of at least `bytes`, in pages the system hands over as they are first
+/// written: a buffer sized for the most a block can pack to costs what the block packs to.
+/// Linux asks for huge pages, which is what a pass over a model's weights wants of its TLB.
+/// Elsewhere the portable heap buffer stands in, which is zeroed and so resident whole.
+pub(crate) unsafe fn host_alloc_huge_unpinned(
+    bytes: usize,
+    out_ptr: *mut *mut c_void,
+    out_mapped: *mut usize,
+) -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        const HUGE_PAGE: usize = 2 << 20;
+        let mapped = bytes.max(1).div_ceil(HUGE_PAGE) * HUGE_PAGE;
+        let p = pages::map(mapped, true);
+        if p.is_null() {
+            return -1;
+        }
+        *out_ptr = p;
+        if !out_mapped.is_null() {
+            *out_mapped = mapped;
+        }
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::cpu_stubs::dk_host_alloc_huge_unpinned(bytes, out_ptr, out_mapped)
+    }
+}
+
+/// Frees a buffer of `host_alloc_huge_unpinned`, whose `out_mapped` was `mapped_bytes`.
+pub(crate) unsafe fn host_free_huge(ptr: *mut c_void, mapped_bytes: usize, is_registered: i32) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = is_registered;
+        if !ptr.is_null() {
+            pages::unmap(ptr, mapped_bytes);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::cpu_stubs::dk_host_free_huge(ptr, mapped_bytes, is_registered)
     }
 }
 

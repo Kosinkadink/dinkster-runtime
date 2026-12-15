@@ -4,7 +4,7 @@ use super::*;
 pub use crate::weight_arena::AddressLease;
 use crate::shared_host::{
     insert_shared_checkpoint, lookup_shared_checkpoint, CachedCheckpointEntry, DiskBlockRepacker,
-    DiskSourceStamp, SharedCheckpointKey, SharedHostWeights,
+    DiskSourceStamp, HostSliceHandle, SharedCheckpointKey, SharedHostWeights,
 };
 use crate::weight_arena::{PagingScope, SharedArena, WeightArena};
 use anyhow::Context as _;
@@ -25,6 +25,86 @@ enum ResidentStorage {
     Blocks(Vec<VmmAllocation>),
     /// Every block at a fixed address in one paged range; see `weight_arena`.
     Paged(Arc<SharedArena>),
+    /// Every block read where it was packed, on a backend that computes in host memory.
+    Host(HostBlocks),
+}
+
+/// A model's blocks on a backend that computes in host memory. The packed host copy that
+/// other backends keep beside their device memory is the only copy here, and the kernels
+/// read it in place.
+///
+/// A block's buffer is held only while a pass or a `ResidentPtrs` reads it. Between passes
+/// `HostRamPool` may give any block back to the host, and the next pass packs it again from
+/// the checkpoint.
+struct HostBlocks {
+    host: Arc<SharedHostWeights>,
+    held: Arc<Mutex<HeldHostBlocks>>,
+}
+
+#[derive(Default)]
+struct HeldHostBlocks {
+    readers: usize,
+    /// Each block's buffer while `readers > 0`; `None` for a block that packed to nothing.
+    views: Vec<Option<HostSliceHandle>>,
+}
+
+/// Keeps the buffers of a `HostBlocks` in host memory, at their addresses, until dropped.
+struct HostBlocksHold(Arc<Mutex<HeldHostBlocks>>);
+
+impl Drop for HostBlocksHold {
+    fn drop(&mut self) {
+        let mut held = self.0.lock().unwrap();
+        held.readers -= 1;
+        if held.readers == 0 {
+            held.views.clear();
+        }
+    }
+}
+
+impl HostBlocks {
+    fn new(host: Arc<SharedHostWeights>) -> Self {
+        Self {
+            host,
+            held: Arc::default(),
+        }
+    }
+
+    /// Brings every block into host memory, packing again from the checkpoint those given
+    /// back since the last pass, and keeps them there while the returned value lives.
+    fn hold(&self) -> Result<HostBlocksHold> {
+        let mut held = self.held.lock().unwrap();
+        if held.readers == 0 {
+            let n = self.host.num_blocks();
+            let whole: Vec<(usize, usize, usize)> =
+                (0..n).map(|i| (i, 0, self.host.packed_len(i))).collect();
+            // Blocks given back are packed side by side here; one given back between this
+            // call and its view below is packed again by `host_slices`.
+            self.host.ensure_ranges_in_ram(&whole)?;
+            held.views = whole
+                .iter()
+                .map(|&(i, _, len)| {
+                    let mut views = self.host.host_slices(i, 0, len)?;
+                    if views.len() > 1 {
+                        bail!(
+                            "weight block {i} is in {} host buffers and cannot be read in place",
+                            views.len()
+                        );
+                    }
+                    Ok(views.pop())
+                })
+                .collect::<Result<_>>()?;
+        }
+        held.readers += 1;
+        Ok(HostBlocksHold(Arc::clone(&self.held)))
+    }
+
+    fn block_ptr(&self, i: usize) -> *const c_void {
+        match self.held.lock().unwrap().views.get(i) {
+            Some(Some(view)) => view.as_ptr() as *const c_void,
+            Some(None) => std::ptr::NonNull::<u8>::dangling().as_ptr() as *const c_void,
+            None => panic!("weight block {i} is read in place in host memory outside a pass"),
+        }
+    }
 }
 
 /// Splits blocks of sizes `aligned_caps` into consecutive chunks of whole blocks, each at most
@@ -95,6 +175,7 @@ impl ResidentStorage {
             }
             ResidentStorage::Blocks(v) => v[i].as_ptr(),
             ResidentStorage::Paged(a) => a.0.lock().unwrap().block_ptr(i),
+            ResidentStorage::Host(h) => h.block_ptr(i),
         }
     }
 }
@@ -284,9 +365,10 @@ pub(crate) fn ensure_graph_bucket_in(
 pub struct ResidentPtrs {
     ptrs: Vec<*const c_void>,
     _lease: Option<AddressLease>,
+    _host: Option<HostBlocksHold>,
 }
 
-// The addresses are device addresses: nothing on the host reads through them.
+// The addresses are the backend's: this value reads through none of them.
 unsafe impl Send for ResidentPtrs {}
 unsafe impl Sync for ResidentPtrs {}
 
@@ -373,6 +455,9 @@ impl BlockStreamer {
 
         let avail = backend.free_device_bytes().saturating_sub(headroom_bytes);
 
+        if let Some(built) = Self::build_host_in_place(backend, block_caps_bytes, &pack_into_pinned)? {
+            return Ok(built);
+        }
         if let Some(built) = Self::build_paged(
             backend,
             block_caps_bytes,
@@ -659,6 +744,24 @@ impl BlockStreamer {
                 p_ref(st_ref, idx, sw)
             }
         };
+
+        if let Some((specs, streamer)) =
+            Self::build_host_in_place(backend, block_caps_bytes, &pack_for_st)?
+        {
+            drop(st);
+            dinkster_safetensors::release_open_file_pages();
+            if let Some(shared_host) = streamer.shared_host_weights() {
+                let p_for_repack = Arc::clone(&pack_arc);
+                shared_host.set_disk_repacker(Arc::new(DiskBlockRepacker {
+                    stamp,
+                    repack_fn: Box::new(move |st_file, idx, sw| {
+                        let _ = p_for_repack(st_file, idx, sw)?;
+                        Ok(())
+                    }),
+                }));
+            }
+            return Ok((specs, streamer));
+        }
 
         if let Some((specs, mut streamer, block_ops, linear_scratch_shapes)) =
             Self::build_paged_inner(
@@ -983,8 +1086,106 @@ impl BlockStreamer {
     pub fn shared_host_weights(&self) -> Option<Arc<SharedHostWeights>> {
         match &self.resident_storage {
             ResidentStorage::Paged(a) => Some(Arc::clone(a.0.lock().unwrap().shared_host())),
+            ResidentStorage::Host(h) => Some(Arc::clone(&h.host)),
             _ => None,
         }
+    }
+
+    /// Keeps blocks that are read in place in host memory there for a pass.
+    fn hold_host_blocks(&self) -> Result<Option<HostBlocksHold>> {
+        match &self.resident_storage {
+            ResidentStorage::Host(h) => h.hold().map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Packs every block into a host buffer of its own, which the backend's kernels then
+    /// read in place. `None`, having packed nothing, unless the backend computes in host
+    /// memory.
+    fn build_host_in_place<Spec, PackPinned>(
+        backend: &Arc<CudaBackend>,
+        block_caps_bytes: &[usize],
+        pack_into_pinned: &PackPinned,
+    ) -> Result<Option<(Vec<Spec>, Self)>>
+    where
+        Spec: Send,
+        PackPinned: Fn(usize, &mut SliceBlobWriter<'_>) -> Result<Spec> + Sync,
+    {
+        if !backend.computes_in_host_memory() {
+            return Ok(None);
+        }
+        let num_blocks = block_caps_bytes.len();
+        let total: usize = block_caps_bytes.iter().sum();
+        let host = SharedHostWeights::new(block_caps_bytes);
+        let pool = dinkster_hal::HostRamPool::global();
+        let _load = pool.begin_load(total);
+        pool.ensure_host_ram_budget(total, host.id());
+        let _read_ahead = dinkster_safetensors::OpenFileReadAhead::start();
+        // The buffers are made on this thread, which is bound to `backend`; the thread pool
+        // that fills them is not.
+        let mut bufs = block_caps_bytes
+            .iter()
+            .map(|&cap| PinnedHostBuffer::alloc_huge_unpinned(cap.max(4096)))
+            .collect::<Result<Vec<_>>>()?;
+        // File pages of weights already packed are dropped as the load goes, so the process
+        // does not hold the checkpoint file beside its packed copy.
+        let release_every = (total / 16).max(64 << 20);
+        let packed_since_release = std::sync::atomic::AtomicUsize::new(0);
+        let packed: Vec<(Spec, usize)> = bufs
+            .par_iter_mut()
+            .enumerate()
+            .map(|(idx, buf)| {
+                use std::sync::atomic::Ordering::Relaxed;
+                let mut sw = SliceBlobWriter::new(&mut buf.as_mut_slice()[..block_caps_bytes[idx]]);
+                let sp = pack_into_pinned(idx, &mut sw)?;
+                let len = sw.len();
+                buf.give_back_unused(len);
+                if packed_since_release.fetch_add(len, Relaxed) + len >= release_every {
+                    packed_since_release.store(0, Relaxed);
+                    dinkster_safetensors::release_open_file_pages();
+                }
+                Ok((sp, len))
+            })
+            .collect::<Result<_>>()?;
+        dinkster_safetensors::release_open_file_pages();
+        let mut specs = Vec::with_capacity(num_blocks);
+        for (idx, ((sp, len), buf)) in packed.into_iter().zip(bufs).enumerate() {
+            host.set_host_block(idx, len, buf);
+            specs.push(sp);
+        }
+        let dma_done = [
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+        ];
+        let compute_done = [
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+            GpuEvent::new_on(backend)?,
+        ];
+        Ok(Some((
+            specs,
+            Self {
+                backend: Arc::clone(backend),
+                num_blocks,
+                num_resident: num_blocks,
+                resident_storage: ResidentStorage::Host(HostBlocks::new(host)),
+                stream_slots: Vec::new(),
+                host_slots: None,
+                offloaded_pinned: None,
+                offloaded_blobs: Vec::new(),
+                parked_mirror: None,
+                dma_done,
+                compute_done,
+                graph_buckets: Vec::new(),
+                graph_tick: 0,
+                residency_epoch: 0,
+                skip_next_entry_govern: false,
+                arena_epoch: 0,
+                _cached_checkpoint: None,
+                stem: None,
+            },
+        )))
     }
 
     /// Builds the streamer on a `WeightArena` when the device can map pages into a reserved
@@ -2150,6 +2351,7 @@ impl BlockStreamer {
         Ok(ResidentPtrs {
             ptrs: (0..self.num_blocks).map(|i| a.block_ptr(i)).collect(),
             _lease: Some(lease),
+            _host: None,
         })
     }
 
@@ -2527,6 +2729,8 @@ impl BlockStreamer {
             }
             ResidentStorage::Blocks(v) => v.iter().map(|b| b.mapped_bytes()).sum(),
             ResidentStorage::Paged(a) => a.0.lock().unwrap().held_bytes(),
+            // Nothing is mapped on a device: the blocks are host buffers `HostRamPool` counts.
+            ResidentStorage::Host(_) => 0,
         };
         let slot_bytes: usize = self.stream_slots.iter().map(|s| s.mapped_bytes()).sum();
         let stem_bytes = self.stem.as_ref().map_or(0, |s| s.mapped_vmm_bytes());
@@ -2573,6 +2777,9 @@ impl BlockStreamer {
         if let ResidentStorage::Paged(a) = &self.resident_storage {
             return a.0.lock().unwrap().block_lens();
         }
+        if let ResidentStorage::Host(h) = &self.resident_storage {
+            return (0..self.num_blocks).map(|i| h.host.packed_len(i)).collect();
+        }
         if let Some((_, all_spans, _)) = &self.parked_mirror {
             return all_spans.iter().map(|&(_, l)| l).collect();
         }
@@ -2580,7 +2787,7 @@ impl BlockStreamer {
         for i in 0..self.num_resident {
             let l = match &self.resident_storage {
                 ResidentStorage::Blocks(v) => v[i].len_bytes(),
-                ResidentStorage::Paged(_) => unreachable!(),
+                ResidentStorage::Paged(_) | ResidentStorage::Host(_) => unreachable!(),
                 ResidentStorage::Arena {
                     arena_count,
                     stride,
@@ -2624,6 +2831,10 @@ impl BlockStreamer {
             None => 0,
         };
         if self.is_parked() {
+            return Ok(stem_freed);
+        }
+        // Blocks read in place hold no device memory, and host memory only during a pass.
+        if matches!(self.resident_storage, ResidentStorage::Host(_)) {
             return Ok(stem_freed);
         }
         if let ResidentStorage::Paged(a) = &self.resident_storage {
@@ -2734,7 +2945,7 @@ impl BlockStreamer {
             ResidentStorage::Blocks(Vec::new()),
         );
         match &mut old_storage {
-            ResidentStorage::Paged(_) => unreachable!(),
+            ResidentStorage::Paged(_) | ResidentStorage::Host(_) => unreachable!(),
             ResidentStorage::Blocks(v) => {
                 for (i, blk) in v.iter_mut().take(num_res).enumerate() {
                     let (dst_off, len) = all_spans[i];
@@ -2902,6 +3113,9 @@ impl BlockStreamer {
     /// Resumes a `park_to_pinned_host` streamer back onto GPU VMM at full PCIe DMA bandwidth (`0` disk I/O),
     /// dynamically adapting `num_resident` and 2/3-slot lookahead to current available VRAM!
     pub fn resume_from_pinned_host(&mut self, headroom_bytes: usize) -> Result<usize> {
+        if matches!(self.resident_storage, ResidentStorage::Host(_)) {
+            return Ok(0);
+        }
         if matches!(self.resident_storage, ResidentStorage::Paged(_)) {
             let _ = self.ensure_on_arrival_scratch_unlocked()?;
         }
@@ -3098,12 +3312,16 @@ impl BlockStreamer {
     pub fn all_resident_ptrs(&self) -> Option<ResidentPtrs> {
         // The lease is taken first, so the arena cannot shrink between the check and it.
         let lease = self.hold_addresses();
+        // Blocks read in place that cannot be brought into host memory are not resident;
+        // the pass that follows reports why.
+        let host = self.hold_host_blocks().ok()?;
         if self.num_resident() == self.num_blocks {
             Some(ResidentPtrs {
                 ptrs: (0..self.num_blocks)
                     .map(|i| self.resident_storage.block_ptr(i))
                     .collect(),
                 _lease: lease,
+                _host: host,
             })
         } else {
             None
@@ -3124,6 +3342,8 @@ impl BlockStreamer {
     pub fn resident_block_ptr(&self, block_idx: usize) -> Option<*const c_void> {
         let resident = match &self.resident_storage {
             ResidentStorage::Paged(a) => a.0.lock().unwrap().is_resident(block_idx),
+            // A block read in place has an address only inside a pass.
+            ResidentStorage::Host(_) => false,
             _ => block_idx < self.num_resident,
         };
         if resident {
@@ -3140,6 +3360,9 @@ impl BlockStreamer {
             // streamer last looked.
             let a = a.0.lock().unwrap();
             return a.is_resident(0).then(|| a.block_ptr(0));
+        }
+        if matches!(self.resident_storage, ResidentStorage::Host(_)) {
+            return None;
         }
         if self.num_resident > 0 {
             Some(self.resident_storage.block_ptr(0))
@@ -3170,6 +3393,9 @@ impl BlockStreamer {
 
     pub fn govern_wddm_spillover(&mut self, headroom_bytes: usize) -> Result<usize> {
         let _stem_held = self.hold_stem()?;
+        if matches!(self.resident_storage, ResidentStorage::Host(_)) {
+            return Ok(0);
+        }
         if let ResidentStorage::Paged(a_arc) = &self.resident_storage {
             let pool = self.backend.pool();
             {
@@ -3914,6 +4140,7 @@ impl BlockStreamer {
     {
         let _stem_held = self.hold_stem()?;
         self.place_if_parked()?;
+        let _host_blocks = self.hold_host_blocks()?;
         self.backend.check_cancelled()?;
         self.note_pass_shape();
         if !self.backend.is_capturing_graph() {
@@ -4184,6 +4411,7 @@ impl BlockStreamer {
     {
         let _stem_held = self.hold_stem()?;
         self.place_if_parked()?;
+        let _host_blocks = self.hold_host_blocks()?;
         self.backend.check_cancelled()?;
         if window_sigs.is_empty() {
             return Ok(());

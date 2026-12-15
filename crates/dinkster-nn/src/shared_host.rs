@@ -156,6 +156,11 @@ impl HostSliceHandle {
     pub fn is_registered(&self) -> bool {
         self.buf.is_registered()
     }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.as_slice().as_ptr()
+    }
 }
 
 pub struct DiskBlockRepacker {

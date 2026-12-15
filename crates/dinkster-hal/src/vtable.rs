@@ -470,6 +470,8 @@ pub static CPU_HAL_VTABLE: HalDriverVtable = HalDriverVtable {
     gemm_prewarm: crate::cpu::gemm_prewarm,
     gemm_float: crate::cpu::gemm_float,
     capabilities: crate::cpu::capabilities,
+    host_alloc_huge_unpinned: crate::cpu::host_alloc_huge_unpinned,
+    host_free_huge: crate::cpu::host_free_huge,
     ..CPU_STUB_HAL_VTABLE
 };
 

@@ -805,6 +805,13 @@ impl CudaBackend {
         self.cancel_tripped.store(false, Ordering::Release);
     }
 
+    /// Whether this backend computes on the host, so that weights in host memory are where
+    /// its kernels read them and a device copy would be a second one.
+    #[inline]
+    pub fn computes_in_host_memory(&self) -> bool {
+        self.kind == BackendKind::Cpu
+    }
+
     /// Whether work on this backend can be captured into a graph and replayed. Where it
     /// cannot, each call runs as it is made and callers skip their graphs.
     #[inline]
@@ -2235,6 +2242,35 @@ impl PinnedHostBuffer {
                 registered: AtomicBool::new(false),
             },
         })
+    }
+
+    /// Gives the pages past the first `used` bytes back to the system, for a buffer sized
+    /// for the most its content could come to. The bytes given back read as zero. A huge
+    /// page counts whole once any of it is written, so without this a buffer holds up to
+    /// one huge page more than its content. Linux only, and only for memory this buffer
+    /// mapped itself and has not page-locked.
+    pub fn give_back_unused(&mut self, used: usize) {
+        #[cfg(target_os = "linux")]
+        if let PinnedBacking::HugeMmap {
+            mapped_bytes,
+            registered,
+        } = &self.backing
+        {
+            const PAGE: usize = 4096;
+            let from = (self.ptr as usize + used).div_ceil(PAGE) * PAGE;
+            let to = (self.ptr as usize + *mapped_bytes) / PAGE * PAGE;
+            if !registered.load(Ordering::Acquire) && from < to {
+                extern "C" {
+                    fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+                }
+                const MADV_DONTNEED: i32 = 4;
+                unsafe {
+                    madvise(from as *mut c_void, to - from, MADV_DONTNEED);
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = used;
     }
 
     /// Has an `alloc_huge_unpinned` buffer that is not yet touched backed by ordinary pages.

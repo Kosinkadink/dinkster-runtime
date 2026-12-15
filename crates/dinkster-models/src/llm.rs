@@ -35,7 +35,7 @@ use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, exec_linear_gemv_m1, pack_combined_linears,
     pack_combined_linears_col_sharded, pack_linear, pack_linear_row_sharded, prewarm_linear,
     prewarm_linear_exec, BlobBuilder, BlobSink, BlockStreamer, LinearEncoding, LinearScratch,
-    LinearSpec, SliceBlobWriter,
+    LinearSpec, ResidentPtrs, SliceBlobWriter,
 };
 use dinkster_safetensors::{QuantSpec, SafetensorsFile};
 use std::ffi::c_void;
@@ -500,6 +500,47 @@ fn build_rope_tables_1d(
     (cos_tab, sin_tab)
 }
 
+/// Packs one of the weights a pass reads beside the layers: `0`, the token embedding followed
+/// by the final norm's weight, or `1`, the output head of a model that does not tie it to the
+/// embedding. Returns the matrix and, for `0`, the norm weight's offset.
+fn pack_llm_head_block(
+    st: &SafetensorsFile,
+    cfg: &LlmArchConfig,
+    which: usize,
+    b: &mut impl BlobSink,
+) -> Result<(LinearSpec, usize)> {
+    if which == 0 {
+        let embed = pack_linear(
+            st,
+            &format!("{}embed_tokens", cfg.key_prefix),
+            DType::BF16,
+            None,
+            b,
+        )?;
+        let final_norm_off =
+            b.push_aligned(&st.read_bf16_bytes(&format!("{}norm.weight", cfg.key_prefix))?);
+        Ok((embed, final_norm_off))
+    } else {
+        Ok((pack_linear(st, &llm_head_prefix(st, cfg), DType::BF16, None, b)?, 0))
+    }
+}
+
+fn llm_head_prefix(st: &SafetensorsFile, cfg: &LlmArchConfig) -> String {
+    if st.contains("lm_head.weight") {
+        "lm_head".to_string()
+    } else {
+        format!("{}lm_head", cfg.key_prefix)
+    }
+}
+
+/// The token embedding with the final norm's weight, and the output head, kept at their
+/// addresses for one call.
+struct HeadHold {
+    _hold: ResidentPtrs,
+    embed: *const u8,
+    lm_head: *const c_void,
+}
+
 fn pack_llm_block(
     st: &SafetensorsFile,
     cfg: &LlmArchConfig,
@@ -556,11 +597,10 @@ fn pack_llm_block(
 pub struct Qwen3LlmModel {
     backend: Arc<CudaBackend>,
     cfg: LlmArchConfig,
-    embed_gpu: VmmAllocation,
     embed_spec: EmbedTableSpec,
-    lm_head_gpu: Option<VmmAllocation>, // `None` when `tie_word_embeddings` (reuses `embed_gpu`!)
     lm_head_spec: LinearSpec,
     specs: Vec<LlmBlockSpec>,
+    /// The layers, with the embedding and output head attached as its stem (`hold_head`).
     streamer: BlockStreamer,
     kv_cache_gpu: VmmAllocation, // [num_layers, 2, max_seq_len, num_kv_heads, head_dim] BF16
     layer_kv_stride_elems: usize,
@@ -586,42 +626,41 @@ impl Qwen3LlmModel {
         let max_prefill = opts.max_prefill_len.max(64).min(max_seq_len);
         let max_gen_steps = max_seq_len;
 
-        // 1. Pack `embed_tokens` + `final_norm` directly into pinned buffer -> `embed_gpu` VMM!
-        let embed_pfx = format!("{}embed_tokens", cfg.key_prefix);
-        let final_norm_bytes = st.read_bf16_bytes(&format!("{}norm.weight", cfg.key_prefix))?;
-        let (embed_gpu, embed_spec, tied_lm_spec) = {
-            let cap = estimate_packed_linear_bytes(&st, &embed_pfx, DType::BF16)? + (2 << 20);
-            let mut pinned = PinnedHostBuffer::alloc(cap)?;
-            let mut sw = SliceBlobWriter::new(pinned.as_mut_slice());
-            let lin_sp = pack_linear(&st, &embed_pfx, DType::BF16, None, &mut sw)?;
-            let final_norm_off = sw.push_aligned(&final_norm_bytes);
-            let used = sw.len();
-            let vmm = VmmAllocation::alloc(backend, used)?;
-            vmm.copy_from_host_async(0, &pinned.as_slice()[..used], backend.compute_stream())?;
-            backend.sync_compute()?;
-
-            let esp = EmbedTableSpec::from_linear(&lin_sp, final_norm_off)?;
-            (vmm, esp, lin_sp)
-        };
-
-        // 2. Pack untied `lm_head` (if present) into `lm_head_gpu` VMM (zero duplicate allocation when tied)
-        let (lm_head_gpu, lm_head_spec) = if cfg.tie_word_embeddings {
-            (None, tied_lm_spec)
-        } else {
-            let lh_pfx = if st.contains("lm_head.weight") {
-                "lm_head".to_string()
-            } else {
-                format!("{}lm_head", cfg.key_prefix)
-            };
-            let cap = estimate_packed_linear_bytes(&st, &lh_pfx, DType::BF16)? + (2 << 20);
-            let mut pinned = PinnedHostBuffer::alloc(cap)?;
-            let mut sw = SliceBlobWriter::new(pinned.as_mut_slice());
-            let sp = pack_linear(&st, &lh_pfx, DType::BF16, None, &mut sw)?;
-            let used = sw.len();
-            let vmm = VmmAllocation::alloc(backend, used)?;
-            vmm.copy_from_host_async(0, &pinned.as_slice()[..used], backend.compute_stream())?;
-            backend.sync_compute()?;
-            (Some(vmm), sp)
+        // 1. The token embedding with the final norm, and the output head when it is a matrix
+        //    of its own, are blocks of a streamer of their own: weights the memory system
+        //    places like the layers', and on a backend that computes in host memory the one
+        //    copy of them.
+        let mut head_caps = vec![
+            estimate_packed_linear_bytes(
+                &st,
+                &format!("{}embed_tokens", cfg.key_prefix),
+                DType::BF16,
+            )? + (2 << 20),
+        ];
+        if !cfg.tie_word_embeddings {
+            head_caps.push(
+                estimate_packed_linear_bytes(&st, &llm_head_prefix(&st, &cfg), DType::BF16)?
+                    + (2 << 20),
+            );
+        }
+        let (head_specs, head) = BlockStreamer::build_streaming_with_caps(
+            backend,
+            &head_caps,
+            16 << 20,
+            |which, sw| pack_llm_head_block(&st, &cfg, which, sw),
+            |which| {
+                let mut b = BlobBuilder::with_capacity(head_caps[which]);
+                let sp = pack_llm_head_block(&st, &cfg, which, &mut b)?;
+                Ok((sp, b.finish_vec()))
+            },
+        )
+        .context("Failed to load the LLM token embedding and output head")?;
+        let mut head_specs = head_specs.into_iter();
+        let (embed_lin, final_norm_off) = head_specs.next().context("no embedding block")?;
+        let embed_spec = EmbedTableSpec::from_linear(&embed_lin, final_norm_off)?;
+        let lm_head_spec = match head_specs.next() {
+            Some((lm_head, _)) => lm_head,
+            None => embed_lin,
         };
 
         // 3. Allocate static VMM KV-Cache (`[num_layers, 2, max_seq_len, num_kv_heads, head_dim]` BF16) + Workspace!
@@ -673,7 +712,7 @@ impl Qwen3LlmModel {
             block_caps.push(lb + (2 << 20));
         }
 
-        let (specs, streamer) = BlockStreamer::build_streaming_with_caps(
+        let (specs, mut streamer) = BlockStreamer::build_streaming_with_caps(
             backend,
             &block_caps,
             16 << 20,
@@ -685,6 +724,7 @@ impl Qwen3LlmModel {
             },
         )
         .context("Failed to stream-build LLM transformer blocks")?;
+        streamer.attach_stem(head);
 
         let ev_prefill_start = GpuEvent::new()?;
         let ev_prefill_end = GpuEvent::new()?;
@@ -693,9 +733,7 @@ impl Qwen3LlmModel {
         let mut model = Self {
             backend: Arc::clone(backend),
             cfg,
-            embed_gpu,
             embed_spec,
-            lm_head_gpu,
             lm_head_spec,
             specs,
             streamer,
@@ -711,9 +749,10 @@ impl Qwen3LlmModel {
         };
         // Tokens are gathered without a result to check, so a backend that cannot gather this
         // table's encoding is found out here, on the zeroed current-token slot.
+        let head = model.hold_head()?;
         let gathers = unsafe {
             model.embed_spec.launch_gather(
-                model.embed_gpu.as_ptr() as *const u8,
+                head.embed,
                 model.ws.ptr_offset(model.wsl.off_cur_tok) as *const i32,
                 model.ws.ptr_offset(model.wsl.off_h),
                 1,
@@ -728,8 +767,9 @@ impl Qwen3LlmModel {
                 backend.kind().as_str()
             );
         }
-        model.prewarm_decode_kernels()?;
+        model.prewarm_decode_kernels(&head)?;
         model.backend.sync_all()?;
+        drop(head);
         model.load_s = t0.elapsed().as_secs_f64();
         Ok(model)
     }
@@ -759,11 +799,23 @@ impl Qwen3LlmModel {
             .collect())
     }
 
-    fn lm_head_base_ptr(&self) -> *const c_void {
-        self.lm_head_gpu
-            .as_ref()
-            .map(|v| v.as_ptr())
-            .unwrap_or_else(|| self.embed_gpu.as_ptr())
+    /// Brings the token embedding and the output head to where the backend reads them and
+    /// keeps them there while the returned value lives.
+    fn hold_head(&self) -> Result<HeadHold> {
+        let hold = self
+            .streamer
+            .hold_stem()?
+            .context("the language model has no embedding block")?;
+        let lm_head = if self.cfg.tie_word_embeddings {
+            hold[0]
+        } else {
+            hold[1]
+        };
+        Ok(HeadHold {
+            embed: hold[0] as *const u8,
+            lm_head,
+            _hold: hold,
+        })
     }
 
     #[inline]
@@ -787,7 +839,7 @@ impl Qwen3LlmModel {
     }
 
     /// Prewarms all `M = 1` GEMV, Split-KV FlashDecode, and CuTe FA2 kernel attributes outside `CUgraph` capture!
-    fn prewarm_decode_kernels(&self) -> Result<()> {
+    fn prewarm_decode_kernels(&self, head: &HeadHold) -> Result<()> {
         let scratch = self.scratch();
         if let Some(dummy_blob) = self.streamer.any_block_or_slot_ptr() {
             let sp = &self.specs[0];
@@ -875,12 +927,11 @@ impl Qwen3LlmModel {
             }
         }
         unsafe {
-            let fn_ptr = (self.embed_gpu.as_ptr() as *const u8).add(self.embed_spec.final_norm_off)
-                as *const c_void;
+            let fn_ptr = head.embed.add(self.embed_spec.final_norm_off) as *const c_void;
             exec_linear_gemv_m1(
                 &self.backend,
                 &self.lm_head_spec,
-                self.lm_head_base_ptr(),
+                head.lm_head,
                 self.ws.ptr_offset(self.wsl.off_h),
                 InputAct::RmsNorm,
                 fn_ptr,
@@ -1044,9 +1095,14 @@ impl Qwen3LlmModel {
         )
     }
 
-    unsafe fn emit_embed_cur_token(&self, token_ids_dev: *const i32, num_tokens: usize) {
+    unsafe fn emit_embed_cur_token(
+        &self,
+        head: &HeadHold,
+        token_ids_dev: *const i32,
+        num_tokens: usize,
+    ) {
         self.embed_spec.launch_gather(
-            self.embed_gpu.as_ptr() as *const u8,
+            head.embed,
             token_ids_dev,
             self.ws.ptr_offset(self.wsl.off_h),
             num_tokens,
@@ -1058,16 +1114,16 @@ impl Qwen3LlmModel {
 
     unsafe fn emit_lm_head_and_sample(
         &self,
+        head: &HeadHold,
         last_h_ptr: *const c_void,
         sampling: &LlmSamplingParams,
         scratch: &LinearScratch,
     ) -> Result<()> {
-        let fn_ptr = (self.embed_gpu.as_ptr() as *const u8).add(self.embed_spec.final_norm_off)
-            as *const c_void;
+        let fn_ptr = head.embed.add(self.embed_spec.final_norm_off) as *const c_void;
         exec_linear_gemv_m1(
             &self.backend,
             &self.lm_head_spec,
-            self.lm_head_base_ptr(),
+            head.lm_head,
             last_h_ptr,
             InputAct::RmsNorm,
             fn_ptr,
@@ -1123,6 +1179,7 @@ impl Qwen3LlmModel {
         }
 
         let stream = self.backend.compute_stream();
+        let head = self.hold_head()?;
         let scratch = self.scratch();
         let q_dim = self.cfg.num_q_heads * self.cfg.head_dim;
         let kv_dim = self.cfg.num_kv_heads * self.cfg.head_dim;
@@ -1208,6 +1265,7 @@ impl Qwen3LlmModel {
                 self.backend.begin_graph_capture()?;
                 unsafe {
                     self.emit_embed_cur_token(
+                        &head,
                         self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32,
                         1,
                     );
@@ -1227,6 +1285,7 @@ impl Qwen3LlmModel {
                         )?;
                     }
                     self.emit_lm_head_and_sample(
+                        &head,
                         self.ws.ptr_offset(self.wsl.off_h),
                         sampling,
                         &scratch,
@@ -1258,7 +1317,8 @@ impl Qwen3LlmModel {
 
         unsafe {
             self.emit_embed_cur_token(
-                self.ws.ptr_offset(self.wsl.off_prompt_ids) as *const i32,
+                        &head,
+                        self.ws.ptr_offset(self.wsl.off_prompt_ids) as *const i32,
                 p_len,
             );
         }
@@ -1429,7 +1489,9 @@ impl Qwen3LlmModel {
             let last_h = (self.ws.ptr_offset(self.wsl.off_h) as *const u8)
                 .add((p_len - 1) * self.cfg.hidden_size * 2)
                 as *const c_void;
-            self.emit_lm_head_and_sample(last_h, sampling, &scratch)?;
+            self.emit_lm_head_and_sample(
+                        &head,
+                        last_h, sampling, &scratch)?;
         }
         self.ev_prefill_end.record(stream)?;
         self.ev_prefill_end.synchronize()?;
@@ -1451,7 +1513,8 @@ impl Qwen3LlmModel {
                 for _ in 0..decode_steps {
                     unsafe {
                         self.emit_embed_cur_token(
-                            self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32,
+                        &head,
+                        self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32,
                             1,
                         );
                     }
@@ -1478,7 +1541,8 @@ impl Qwen3LlmModel {
                         })?;
                     unsafe {
                         self.emit_lm_head_and_sample(
-                            self.ws.ptr_offset(self.wsl.off_h),
+                        &head,
+                        self.ws.ptr_offset(self.wsl.off_h),
                             sampling,
                             &scratch,
                         )?;
@@ -1553,11 +1617,13 @@ impl Qwen3LlmModel {
             );
         }
         let stream = self.backend.compute_stream();
+        let head = self.hold_head()?;
         self.ws
             .upload_slice(self.wsl.off_prompt_ids, prefix_ids, stream)?;
         unsafe {
             self.emit_embed_cur_token(
-                self.ws.ptr_offset(self.wsl.off_prompt_ids) as *const i32,
+                        &head,
+                        self.ws.ptr_offset(self.wsl.off_prompt_ids) as *const i32,
                 p_len,
             );
         }
@@ -1773,6 +1839,7 @@ impl Qwen3LlmModel {
         }
 
         let stream = self.backend.compute_stream();
+        let head = self.hold_head()?;
         let scratch = self.scratch();
         let q_dim = self.cfg.num_q_heads * self.cfg.head_dim;
         let kv_dim = self.cfg.num_kv_heads * self.cfg.head_dim;
@@ -1802,6 +1869,7 @@ impl Qwen3LlmModel {
                 self.backend.begin_graph_capture()?;
                 unsafe {
                     self.emit_embed_cur_token(
+                        &head,
                         self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32,
                         1,
                     );
@@ -1821,6 +1889,7 @@ impl Qwen3LlmModel {
                         )?;
                     }
                     self.emit_lm_head_and_sample(
+                        &head,
                         self.ws.ptr_offset(self.wsl.off_h),
                         sampling,
                         &scratch,
@@ -1858,7 +1927,8 @@ impl Qwen3LlmModel {
             .upload_slice(self.wsl.off_rng_state, &init_rng, stream)?;
         unsafe {
             self.emit_embed_cur_token(
-                self.ws.ptr_offset(self.wsl.off_prompt_ids) as *const i32,
+                        &head,
+                        self.ws.ptr_offset(self.wsl.off_prompt_ids) as *const i32,
                 s_len,
             );
         }
@@ -2021,7 +2091,9 @@ impl Qwen3LlmModel {
             let last_h = (self.ws.ptr_offset(self.wsl.off_h) as *const u8)
                 .add((s_len - 1) * self.cfg.hidden_size * 2)
                 as *const c_void;
-            self.emit_lm_head_and_sample(last_h, sampling, &scratch)?;
+            self.emit_lm_head_and_sample(
+                        &head,
+                        last_h, sampling, &scratch)?;
         }
         self.ev_prefill_end.record(stream)?;
         self.ev_prefill_end.synchronize()?;
@@ -2039,7 +2111,8 @@ impl Qwen3LlmModel {
                 for _ in 0..decode_steps {
                     unsafe {
                         self.emit_embed_cur_token(
-                            self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32,
+                        &head,
+                        self.ws.ptr_offset(self.wsl.off_cur_tok) as *const i32,
                             1,
                         );
                     }
@@ -2065,7 +2138,8 @@ impl Qwen3LlmModel {
                         })?;
                     unsafe {
                         self.emit_lm_head_and_sample(
-                            self.ws.ptr_offset(self.wsl.off_h),
+                        &head,
+                        self.ws.ptr_offset(self.wsl.off_h),
                             sampling,
                             &scratch,
                         )?;

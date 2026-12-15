@@ -13,7 +13,7 @@
 //! the CPU's are read beside; the kernel entry check is then skipped.
 //!
 //! It prints one JSON receipt, writes it to `--out-json` when given, and exits non-zero on a
-//! failed check.
+//! failed check. `--out-logits` writes the logits it compared, little-endian FP32.
 
 use anyhow::{bail, Context, Result};
 use dinkster_hal::{BackendKind, CudaBackend};
@@ -40,6 +40,7 @@ struct Args {
     max_peak_rss_ratio: f64,
     min_decode_tok_per_s: f64,
     out_json: Option<PathBuf>,
+    out_logits: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -55,6 +56,7 @@ fn parse_args() -> Result<Args> {
         max_peak_rss_ratio: 1.25,
         min_decode_tok_per_s: 0.0,
         out_json: None,
+        out_logits: None,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0usize;
@@ -80,6 +82,7 @@ fn parse_args() -> Result<Args> {
             "--max-peak-rss-ratio" => a.max_peak_rss_ratio = value.parse()?,
             "--min-decode-tok-per-s" => a.min_decode_tok_per_s = value.parse()?,
             "--out-json" => a.out_json = Some(PathBuf::from(value)),
+            "--out-logits" => a.out_logits = Some(PathBuf::from(value)),
             other => bail!("Unknown argument: {other}"),
         }
         i += 1;
@@ -198,6 +201,10 @@ fn main() -> Result<()> {
             logits.len(),
             ref_logits.len()
         );
+    }
+    if let Some(path) = &args.out_logits {
+        let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(path, bytes)?;
     }
     let logit_cosine = cosine(&logits, &ref_logits);
     let first_token_matches = argmax(&logits) == argmax(&ref_logits)
