@@ -1363,6 +1363,113 @@ impl InMemoryLoraArchive {
     }
 }
 
+/// A tensor given as a byte range of a file.
+#[derive(Debug, Clone)]
+pub struct FileTensorSlice {
+    /// Index into the files of the `FileLoraPairs` that holds this slice.
+    pub file: usize,
+    pub offset: u64,
+    pub len: usize,
+    pub dtype: DType,
+    pub shape: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileLoraPairEntry {
+    pub lora_a: FileTensorSlice,
+    pub lora_b: FileTensorSlice,
+    pub alpha: Option<f32>,
+}
+
+/// LoRA pairs a caller matched to modules itself, given as byte ranges of the files they were
+/// loaded from. The runtime reads the bytes from the files, so the pairs can be read again at
+/// any later time and no memory of the caller is borrowed.
+#[derive(Debug, Clone)]
+pub struct FileLoraPairs {
+    files: Vec<PathBuf>,
+    pairs: Vec<(String, FileLoraPairEntry)>,
+}
+
+impl FileLoraPairs {
+    pub fn new(files: Vec<PathBuf>, pairs: Vec<(String, FileLoraPairEntry)>) -> Result<Self> {
+        for (module, e) in &pairs {
+            for slice in [&e.lora_a, &e.lora_b] {
+                if slice.file >= files.len() {
+                    bail!("LoRA pair '{module}' names file {} of {}", slice.file, files.len());
+                }
+            }
+        }
+        Ok(Self { files, pairs })
+    }
+
+    pub fn files(&self) -> &[PathBuf] {
+        &self.files
+    }
+
+    /// Maps the files and checks every byte range against its file's length.
+    pub fn open(&self) -> Result<OpenedFileLoraPairs> {
+        let maps = self
+            .files
+            .iter()
+            .map(|path| {
+                let file = File::open(path)
+                    .with_context(|| format!("Failed to open LoRA file {}", path.display()))?;
+                Ok(unsafe { MmapOptions::new().map(&file)? })
+            })
+            .collect::<Result<Vec<Mmap>>>()?;
+        let located = |module: &str, slice: &FileTensorSlice| -> Result<usize> {
+            let map = &maps[slice.file];
+            let end = (slice.offset as usize).checked_add(slice.len);
+            if end.is_none_or(|end| end > map.len()) {
+                bail!(
+                    "LoRA pair '{module}' reads {} bytes at {} of {}, which holds {} bytes",
+                    slice.len,
+                    slice.offset,
+                    self.files[slice.file].display(),
+                    map.len()
+                );
+            }
+            Ok(map.as_ptr() as usize + slice.offset as usize)
+        };
+        let mut entries = Vec::with_capacity(self.pairs.len());
+        for (module, e) in &self.pairs {
+            entries.push((
+                module.clone(),
+                InMemoryLoraPairEntry {
+                    lora_a_ptr: located(module, &e.lora_a)?,
+                    lora_a_len: e.lora_a.len,
+                    lora_a_dtype: e.lora_a.dtype,
+                    lora_a_shape: e.lora_a.shape.clone(),
+                    lora_b_ptr: located(module, &e.lora_b)?,
+                    lora_b_len: e.lora_b.len,
+                    lora_b_dtype: e.lora_b.dtype,
+                    lora_b_shape: e.lora_b.shape.clone(),
+                    alpha: e.alpha,
+                },
+            ));
+        }
+        Ok(OpenedFileLoraPairs {
+            archive: InMemoryLoraArchive::new(entries, 1.0),
+            _maps: maps,
+        })
+    }
+}
+
+/// `FileLoraPairs` with its files mapped. The pairs point into the mappings, which are held
+/// for as long as this is.
+pub struct OpenedFileLoraPairs {
+    archive: InMemoryLoraArchive,
+    _maps: Vec<Mmap>,
+}
+
+impl OpenedFileLoraPairs {
+    /// Resolves `module_prefix` using the same alias set as `LoraArchive::get_pair`.
+    pub fn get_pair(&self, module_prefix: &str) -> Result<Option<LoraPair<'_>>> {
+        // The pointers in `archive` lie inside `_maps`, which `self` keeps mapped.
+        unsafe { self.archive.get_pair(module_prefix) }
+    }
+}
+
 pub struct LoraArchive {
     st: SafetensorsFile,
     strength: f32,
@@ -2055,6 +2162,69 @@ mod tests {
             assert_eq!(b_wide[row * 4 + 2], bf16::from_f32(b_vals[row * 2 + 1]));
             assert_eq!(b_wide[row * 4 + 3], bf16::ZERO);
         }
+    }
+
+    /// Pairs given as byte ranges of two files are read from those files, at offsets that
+    /// are not multiples of the element size, and a range past the end of its file is
+    /// refused when the pairs are opened.
+    #[test]
+    fn lora_pairs_given_as_byte_ranges_are_read_from_their_files() {
+        let dir = std::env::temp_dir().join(format!("dk_file_lora_pairs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let a_vals = [1.0f32, -2.0, 0.5, 4.0, -0.25, 3.0];
+        let b_vals = [2.0f32, -1.0, 0.25, 0.75, -3.0, 1.5];
+        // File one holds a 3-byte header, then A as F32. File two holds 5 bytes, then B as BF16.
+        let mut one = vec![0xAAu8; 3];
+        one.extend(a_vals.iter().flat_map(|v| v.to_le_bytes()));
+        let mut two = vec![0xBBu8; 5];
+        two.extend(b_vals.iter().flat_map(|v| bf16::from_f32(*v).to_bits().to_le_bytes()));
+        let (path_one, path_two) = (dir.join("one.bin"), dir.join("two.bin"));
+        std::fs::write(&path_one, &one).unwrap();
+        std::fs::write(&path_two, &two).unwrap();
+
+        let entry = |b_len: usize| FileLoraPairEntry {
+            lora_a: FileTensorSlice {
+                file: 0,
+                offset: 3,
+                len: 24,
+                dtype: DType::F32,
+                shape: vec![2, 3],
+            },
+            lora_b: FileTensorSlice {
+                file: 1,
+                offset: 5,
+                len: b_len,
+                dtype: DType::BF16,
+                shape: vec![3, 2],
+            },
+            alpha: Some(4.0), // alpha / rank = 2.0
+        };
+        let module = "diffusion_model.blocks.0.attn.qkv_proj.weight".to_string();
+        let files = vec![path_one.clone(), path_two.clone()];
+
+        let pairs = FileLoraPairs::new(files.clone(), vec![(module.clone(), entry(12))]).unwrap();
+        assert_eq!(pairs.files(), &files[..]);
+        let opened = pairs.open().unwrap();
+        let pair = opened.get_pair("blocks.0.attn.qkv_proj").unwrap().unwrap();
+        let (a_out, b_out) = pair.to_bf16_ab_alpha_folded(false).unwrap();
+        for (got, &src) in a_out.iter().zip(a_vals.iter()) {
+            assert_eq!(*got, bf16::from_f32(src * 2.0));
+        }
+        for (got, &src) in b_out.iter().zip(b_vals.iter()) {
+            assert_eq!(*got, bf16::from_f32(src));
+        }
+        assert!(opened.get_pair("blocks.1.attn.qkv_proj").unwrap().is_none());
+        drop(opened);
+
+        // One byte more than file two holds.
+        let past_end = FileLoraPairs::new(files.clone(), vec![(module.clone(), entry(13))]).unwrap();
+        assert!(past_end.open().is_err());
+        // A pair that names a file the list does not have.
+        assert!(FileLoraPairs::new(vec![path_one], vec![(module, entry(12))]).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A tensor copied out of a weight file's mapping holds the file's bytes whether they

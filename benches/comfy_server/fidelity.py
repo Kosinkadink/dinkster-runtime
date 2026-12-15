@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import shlex
@@ -101,10 +102,39 @@ def fidelity_prompt(spec: dict, side: str, lora: tuple[str, float] | None, windo
     return prompt
 
 
-async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: str, left_gib: float | None = None, extra_server_args: str = "") -> tuple[list[torch.Tensor], dict | None]:
-    """Runs the prompt in a fresh server and returns the saved latent's tensors and, for the
-    runtime side, the state of its device memory pool once the prompt has ended. With
-    `left_gib`, another process holds the rest of the card meanwhile."""
+async def run_prompt(session: aiohttp.ClientSession, base: str, prompt: dict) -> None:
+    """Queues the prompt on the server at `base` and waits until it has ended."""
+    client_id = uuid.uuid4().hex
+    async with session.ws_connect(f"{base}/ws?clientId={client_id}") as ws:
+        async with session.post(f"{base}/prompt", json={"prompt": prompt, "client_id": client_id}) as resp:
+            body = await resp.json()
+            if "prompt_id" not in body:
+                raise RuntimeError(f"the server refused the workflow: {json.dumps(body)[:3000]}")
+        async for msg in ws:
+            if msg.type != aiohttp.WSMsgType.TEXT:
+                continue
+            event = json.loads(msg.data)
+            data = event.get("data", {})
+            if data.get("prompt_id") != body["prompt_id"]:
+                continue
+            if event["type"] == "execution_error":
+                raise RuntimeError(f"the workflow failed in the server: {json.dumps(data)[:3000]}")
+            if event["type"] == "executing" and data.get("node") is None:
+                break
+        else:
+            raise RuntimeError("the server closed the websocket before the prompt ended")
+
+
+def saved_tensors(out_dir: Path) -> list[torch.Tensor]:
+    saved = load_file(out_dir / "fidelity.safetensors")
+    return [saved[f"tensor_{i}"].double().flatten() for i in range(len(saved))]
+
+
+@contextlib.asynccontextmanager
+async def serving(args, paths_yaml: Path, log_path: Path, side: str, left_gib: float | None = None, extra_server_args: str = ""):
+    """Runs a fresh server for the side and yields `(session, base, out_dir)` once it
+    answers; `out_dir` is where its workflows save. With `left_gib`, another process holds
+    the rest of the card meanwhile."""
     env = dict(os.environ)
     if side == "runtime":
         env["DINKSTER_FFI_LIB"] = str(Path(args.ffi_lib).resolve())
@@ -117,7 +147,6 @@ async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: s
         )
         if not ballast.stdout.readline().startswith("ready"):
             raise RuntimeError("the process that holds the rest of the card did not start")
-    pool = None
     out_dir = Path(tempfile.mkdtemp(prefix="comfy_fidelity_out_"))
     cmd = [args.python, "main.py", "--port", str(args.port), "--extra-model-paths-config", str(paths_yaml), "--output-directory", str(out_dir)]
     if side == "reference":
@@ -139,28 +168,7 @@ async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: s
                     if time.perf_counter() - started > 300:
                         raise RuntimeError(f"the ComfyUI server did not answer in 300 s; see {log_path}")
                     await asyncio.sleep(0.25)
-            client_id = uuid.uuid4().hex
-            async with session.ws_connect(f"{base}/ws?clientId={client_id}") as ws:
-                async with session.post(f"{base}/prompt", json={"prompt": prompt, "client_id": client_id}) as resp:
-                    body = await resp.json()
-                    if "prompt_id" not in body:
-                        raise RuntimeError(f"the server refused the workflow: {json.dumps(body)[:3000]}")
-                async for msg in ws:
-                    if msg.type != aiohttp.WSMsgType.TEXT:
-                        continue
-                    event = json.loads(msg.data)
-                    data = event.get("data", {})
-                    if data.get("prompt_id") != body["prompt_id"]:
-                        continue
-                    if event["type"] == "execution_error":
-                        raise RuntimeError(f"the workflow failed in the server: {json.dumps(data)[:3000]}")
-                    if event["type"] == "executing" and data.get("node") is None:
-                        break
-                else:
-                    raise RuntimeError("the server closed the websocket before the prompt ended")
-            if side == "runtime" and args.pool_stats:
-                async with session.get(f"{base}/dinkster_runtime/pool_stats") as resp:
-                    pool = await resp.json()
+            yield session, base, out_dir
     finally:
         if server.poll() is None:
             if os.name == "nt":
@@ -175,8 +183,19 @@ async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: s
         if ballast is not None:
             ballast.stdin.close()
             ballast.wait()
-    saved = load_file(out_dir / "fidelity.safetensors")
-    return [saved[f"tensor_{i}"].double().flatten() for i in range(len(saved))], pool
+
+
+async def run_side(args, prompt: dict, paths_yaml: Path, log_path: Path, side: str, left_gib: float | None = None, extra_server_args: str = "") -> tuple[list[torch.Tensor], dict | None]:
+    """Runs the prompt in a fresh server and returns the saved latent's tensors and, for the
+    runtime side, the state of its device memory pool once the prompt has ended. With
+    `left_gib`, another process holds the rest of the card meanwhile."""
+    pool = None
+    async with serving(args, paths_yaml, log_path, side, left_gib, extra_server_args) as (session, base, out_dir):
+        await run_prompt(session, base, prompt)
+        if side == "runtime" and args.pool_stats:
+            async with session.get(f"{base}/dinkster_runtime/pool_stats") as resp:
+                pool = await resp.json()
+    return saved_tensors(out_dir), pool
 
 
 def main() -> None:

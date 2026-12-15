@@ -1737,7 +1737,11 @@ impl WeightArena {
         {
             return 0;
         }
-        let freed = self.park().unwrap_or(0);
+        let mut freed = self.park().unwrap_or(0);
+        // The asker gets the LoRA factors and the merge scratch along with the weights.
+        if let Some(ctrl) = self.static_lora.as_mut() {
+            freed += ctrl.release_scratch();
+        }
         HostRamPool::global().settle_idle();
         freed
     }
@@ -1848,6 +1852,10 @@ impl WeightArena {
                 oa.resident_merged.fill(false);
                 oa.op_merged_gen.fill(0);
             }
+            // With no weights on the device nothing is merged there, so the LoRA factors
+            // and the merge scratch may go to whoever asks. While weights are placed they
+            // stay mapped: every pass that streams merges with them, at a time when the
+            // weights cannot give memory back to map them again.
             ctrl.leave_idle();
         }
         self.epoch = self.epoch.wrapping_add(1);
@@ -2129,19 +2137,23 @@ impl WeightArena {
                 p += 1;
                 continue;
             }
-            // A run of pages the ring lacks, as long as the ring is.
-            let mut q = p;
+            // A run of pages the ring lacks, as long as the ring is, whose last readers are
+            // done when the first page's is. A page read later in the pass starts a run of
+            // its own: the pages before it are copied while that reader still computes,
+            // where one run would hold the whole copy back until it is done.
+            let unmet = |op: &OpPaging, j: usize| {
+                let r = op.reader[rp_of(j)];
+                (r != NONE && (op.dma_waited == NONE || r > op.dma_waited)).then_some(r)
+            };
+            let wait = unmet(op, p);
+            let mut q = p + 1;
             while q < p1 && q - p < op.ring_pages && !op.kept[i][q] && !holds(op, q) {
+                if unmet(op, q).is_some_and(|r| wait.map_or(true, |w| r > w)) {
+                    break;
+                }
                 q += 1;
             }
-            let mut wait = NONE;
-            for j in p..q {
-                let r = op.reader[rp_of(j)];
-                if r != NONE && (wait == NONE || r > wait) {
-                    wait = r;
-                }
-            }
-            if wait != NONE && (op.dma_waited == NONE || wait > op.dma_waited) {
+            if let Some(wait) = wait {
                 op.compute_ev[wait as usize].wait_on(dma_stream)?;
                 op.dma_waited = wait;
             }
@@ -2395,9 +2407,6 @@ impl WeightArena {
     pub(crate) fn end_pass(&mut self) {
         self.busy = false;
         self.active_host_guard = None;
-        if let Some(ctrl) = self.static_lora.as_mut() {
-            ctrl.leave_idle();
-        }
     }
 
     /// Makes block `i` readable by work queued on `compute_stream` from now until `done(i)`,
@@ -2596,9 +2605,6 @@ impl WeightArena {
             if merged_any {
                 self.backend.sync_compute()?;
             }
-            if let Some(ctrl) = self.static_lora.as_mut() {
-                ctrl.leave_idle();
-            }
             return Ok(());
         }
 
@@ -2660,9 +2666,6 @@ impl WeightArena {
         }
         if merged_any {
             self.backend.sync_compute()?;
-        }
-        if let Some(ctrl) = self.static_lora.as_mut() {
-            ctrl.leave_idle();
         }
         Ok(())
     }
@@ -2942,6 +2945,11 @@ impl WeightArena {
         if Arc::strong_count(&self.host) > 1 {
             let forked = self.host.fork_independent()?;
             self.host.note_arena_detach();
+            // The weights left behind stay listed for the next model that opens the same
+            // checkpoint. With no arena reading them they give up their copies now: the
+            // fork then owns its buffers alone and is written in place, where otherwise
+            // every merged block would be copied and the model held on the host twice.
+            self.host.drop_copies_when_unread();
             forked.attach_backend(&self.backend);
             forked.note_arena_attach();
             self.host = forked;

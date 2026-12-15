@@ -355,6 +355,29 @@ impl SharedHostWeights {
         }
     }
 
+    /// Drops every host copy when no arena reads these weights any more, leaving each block
+    /// to be read from the checkpoint by the next arena that attaches. Returns whether the
+    /// copies were dropped. A buffer that another `SharedHostWeights` holds too lives on
+    /// there. Blocks with a merge written into them are kept.
+    pub fn drop_copies_when_unread(&self) -> bool {
+        if self.attached_arenas.load(Ordering::Acquire) != 0
+            || !self.has_disk_repacker()
+            || self.active_users.load(Ordering::Acquire) > 0
+        {
+            return false;
+        }
+        let _save_guard = self.lock_save();
+        for blk in &self.blocks {
+            let mut slot = blk.lock().unwrap();
+            if slot.packed_len == 0 || slot.dirty_host_mutation {
+                continue;
+            }
+            slot.pieces.clear();
+            slot.evicted_to_disk = true;
+        }
+        true
+    }
+
     /// Whether more than one arena reads these host copies, each for a device of its own.
     pub fn is_shared_between_arenas(&self) -> bool {
         self.attached_arenas.load(Ordering::Acquire) > 1

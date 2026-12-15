@@ -35,8 +35,8 @@ use dinkster_models::{
 };
 use dinkster_nn::{
     adapter_hooks::{
-        AdapterHookSpec, ConditioningScope, HookKeyframe, HookKeyframeGroup, InMemoryLoraArchive,
-        InMemoryLoraPairEntry,
+        AdapterHookSpec, ConditioningScope, FileLoraPairEntry, FileLoraPairs, FileTensorSlice,
+        HookKeyframe, HookKeyframeGroup, InMemoryLoraArchive, InMemoryLoraPairEntry,
     },
     orchestrator::ParkableStage,
     runtime_ext::{
@@ -346,17 +346,28 @@ fn parse_lora_dtype_name(s: &str) -> Result<DType> {
         "BF16" | "bfloat16" => Ok(DType::BF16),
         "F16" | "float16" => Ok(DType::F16),
         "F32" | "float32" => Ok(DType::F32),
-        other => bail!("Unsupported in-memory LoRA dtype '{other}'"),
+        other => bail!("Unsupported LoRA pair dtype '{other}'"),
     }
 }
 
+/// One low-rank pair the caller matched to `module`. With `file`, `a_offset` and `b_offset`
+/// the factors are those byte ranges of the file and the pointers are not read. Without them
+/// the factors are read through `a_ptr` and `b_ptr` during the call that passes them.
 #[derive(Deserialize)]
-struct FfiInMemoryLoraPairDesc {
+struct FfiLoraPairDesc {
     module: String,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    a_offset: Option<u64>,
+    #[serde(default)]
+    b_offset: Option<u64>,
+    #[serde(default)]
     a_ptr: usize,
     a_len: usize,
     a_dtype: String,
     a_shape: Vec<usize>,
+    #[serde(default)]
     b_ptr: usize,
     b_len: usize,
     b_dtype: String,
@@ -365,12 +376,52 @@ struct FfiInMemoryLoraPairDesc {
     alpha: Option<f32>,
 }
 
+/// The pairs as byte ranges of files, when every one of them names its file.
+fn file_lora_pairs(pairs: &[FfiLoraPairDesc]) -> Result<Option<FileLoraPairs>> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut entries = Vec::with_capacity(pairs.len());
+    for p in pairs {
+        let (Some(file), Some(a_offset), Some(b_offset)) = (&p.file, p.a_offset, p.b_offset) else {
+            return Ok(None);
+        };
+        let path = PathBuf::from(file);
+        let file = match files.iter().position(|f| *f == path) {
+            Some(at) => at,
+            None => {
+                files.push(path);
+                files.len() - 1
+            }
+        };
+        entries.push((
+            p.module.clone(),
+            FileLoraPairEntry {
+                lora_a: FileTensorSlice {
+                    file,
+                    offset: a_offset,
+                    len: p.a_len,
+                    dtype: parse_lora_dtype_name(&p.a_dtype)?,
+                    shape: p.a_shape.clone(),
+                },
+                lora_b: FileTensorSlice {
+                    file,
+                    offset: b_offset,
+                    len: p.b_len,
+                    dtype: parse_lora_dtype_name(&p.b_dtype)?,
+                    shape: p.b_shape.clone(),
+                },
+                alpha: p.alpha,
+            },
+        ));
+    }
+    FileLoraPairs::new(files, entries).map(Some)
+}
+
 #[derive(Deserialize)]
 struct FfiAdapterHookDesc {
     #[serde(default)]
     path: String,
     #[serde(default)]
-    pairs: Vec<FfiInMemoryLoraPairDesc>,
+    pairs: Vec<FfiLoraPairDesc>,
     #[serde(default = "default_one_f32")]
     strength_model: f32,
     #[serde(default)]
@@ -402,9 +453,14 @@ fn parse_ffi_adapter_hooks(json_cstr: *const c_char) -> Result<Vec<AdapterHookSp
             None => ConditioningScope::AllConditioning,
             Some(mask) => ConditioningScope::LaneBitmask(mask),
         };
-        let base_spec = if !d.pairs.is_empty() {
+        let base_spec = if let Some(pairs) = file_lora_pairs(&d.pairs)?.filter(|_| !d.pairs.is_empty()) {
+            AdapterHookSpec::new_file_pairs(std::sync::Arc::new(pairs), d.strength_model)
+        } else if !d.pairs.is_empty() {
             let mut entries = Vec::with_capacity(d.pairs.len());
             for p in d.pairs {
+                if p.a_ptr == 0 || p.b_ptr == 0 {
+                    bail!("LoRA pair '{}' names neither a file nor memory to read", p.module);
+                }
                 entries.push((
                     p.module,
                     InMemoryLoraPairEntry {
