@@ -4702,6 +4702,63 @@ mod tests {
         }
     }
 
+    /// A model with many more resident blocks than staging buffers loads to the end when
+    /// packing a block makes copies large enough to run as rayon jobs, and every block reads
+    /// back as packed. A packer that waits for such a copy must not start a second block
+    /// while it holds a staging buffer, or the load stops once every buffer is held that way.
+    #[test]
+    fn many_resident_blocks_packed_with_parallel_copies_load_to_the_end() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        const BLOCKS: usize = 96;
+        const PIECES: usize = 4;
+        const PIECE: usize = 4 << 20;
+        let (loaded_tx, loaded_rx) = std::sync::mpsc::channel::<Option<usize>>();
+        // The load runs on its own thread so that one that never returns fails the test
+        // instead of stopping the test run.
+        std::thread::spawn(move || {
+            let be = CudaBackend::new(8 << 30).unwrap();
+            if be.kind() != dinkster_hal::BackendKind::Cuda {
+                let _ = loaded_tx.send(None);
+                return;
+            }
+            let src = block_pattern(0, PIECE + BLOCKS);
+            let caps = vec![PIECES * PIECE + 4096; BLOCKS];
+            let (_, mut s) = BlockStreamer::build_streaming_with_caps(
+                &be,
+                &caps,
+                0,
+                |i, w: &mut SliceBlobWriter<'_>| {
+                    for _ in 0..PIECES {
+                        w.push_aligned(&src[i..i + PIECE]);
+                    }
+                    Ok(())
+                },
+                |i| Ok(((), src[i..i + PIECE].repeat(PIECES))),
+            )
+            .unwrap();
+            let resident = s.num_resident();
+            s.run_all(None, |i, ptr, be| {
+                let mut back = vec![0u8; PIECES * PIECE];
+                unsafe { be.d2h_copy_sync(&mut back, ptr)? };
+                assert!(
+                    back.chunks(PIECE).all(|piece| piece == &src[i..i + PIECE]),
+                    "block {i} read back wrong"
+                );
+                Ok(())
+            })
+            .unwrap();
+            let _ = loaded_tx.send(Some(resident));
+        });
+        match loaded_rx.recv_timeout(std::time::Duration::from_secs(120)) {
+            Ok(Some(resident)) => assert_eq!(resident, BLOCKS),
+            Ok(None) => {}
+            Err(e) => panic!("the load did not finish: {e}"),
+        }
+    }
+
     #[test]
     fn resident_arena_splits_into_whole_block_chunks_under_the_backend_limit() {
         let caps = [3usize, 2, 4, 1, 5, 8, 1];
