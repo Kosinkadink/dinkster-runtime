@@ -10,6 +10,8 @@ use std::ffi::c_void;
 pub mod dispatch;
 pub use dispatch::*;
 
+pub mod cpu;
+
 pub mod trace;
 
 pub mod vtable;

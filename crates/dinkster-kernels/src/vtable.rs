@@ -4576,6 +4576,23 @@ mod vulkan_vtable {
     };
 }
 
+/// The CPU backend's kernels: the entries in `crate::cpu::IMPLEMENTED`, and the stub for
+/// every other entry.
+pub static CPU_KERNEL_VTABLE: KernelVtable = KernelVtable {
+    kind: BackendKind::Cpu,
+    dk_swiglu_bf16: crate::cpu::dk_swiglu_bf16,
+    dk_rms_norm_bf16: crate::cpu::dk_rms_norm_bf16,
+    dk_qk_rms_rope_split_half_bf16: crate::cpu::dk_qk_rms_rope_split_half_bf16,
+    dk_fa2_fwd: crate::cpu::dk_fa2_fwd,
+    dk_bf16_gemv_fused: crate::cpu::dk_bf16_gemv_fused,
+    dk_llm_embed_gather_bf16: crate::cpu::dk_llm_embed_gather_bf16,
+    dk_qk_rms_rope_decode_bf16: crate::cpu::dk_qk_rms_rope_decode_bf16,
+    dk_kv_cache_write_prefill_bf16: crate::cpu::dk_kv_cache_write_prefill_bf16,
+    dk_gqa_decode_fallback_bf16: crate::cpu::dk_gqa_decode_fallback_bf16,
+    dk_llm_sample_token_bf16: crate::cpu::dk_llm_sample_token_bf16,
+    ..CPU_STUB_KERNEL_VTABLE
+};
+
 static KERNEL_VTABLES: [AtomicPtr<KernelVtable>; 6] = [
     // 0: Cuda
     {
@@ -4633,7 +4650,7 @@ static KERNEL_VTABLES: [AtomicPtr<KernelVtable>; 6] = [
         }
     },
     // 5: Cpu
-    AtomicPtr::new((&CPU_STUB_KERNEL_VTABLE as *const KernelVtable).cast_mut()),
+    AtomicPtr::new((&CPU_KERNEL_VTABLE as *const KernelVtable).cast_mut()),
 ];
 
 pub unsafe fn install_external_kernel_vtable(kind: BackendKind, vtable: &'static KernelVtable) {
