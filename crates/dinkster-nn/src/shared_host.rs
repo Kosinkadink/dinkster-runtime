@@ -1169,6 +1169,38 @@ mod tests {
         .unwrap();
 
         let ref_blocks = read_back_all_blocks(&be0, &mut s_a0, block_bytes).unwrap();
+        // With host memory to spare the load leaves a host copy of every block, so the park
+        // makes none.
+        let held_after_load = HostRamPool::global().stats().held_host_bytes;
+        assert!(
+            held_after_load >= num_blocks * block_bytes,
+            "expected host copies from the load in HostRamPool, got {held_after_load}"
+        );
+        // Copies of what the device holds are given back first when host memory is asked
+        // for, and the next park makes them again.
+        HostRamPool::global().release(usize::MAX >> 1);
+        assert_eq!(
+            HostRamPool::global().stats().held_host_bytes,
+            0,
+            "host copies a load made of blocks the device holds were not given back"
+        );
+        assert_eq!(ref_blocks, read_back_all_blocks(&be0, &mut s_a0, block_bytes).unwrap());
+        s_a0.park_to_pinned_host().unwrap();
+        assert!(HostRamPool::global().stats().held_host_bytes >= num_blocks * block_bytes);
+        s_a0.resume_from_pinned_host(0).unwrap();
+        let held_after_resume = HostRamPool::global().stats().held_host_bytes;
+        s_a0.park_to_pinned_host().unwrap();
+        let held_after_one = HostRamPool::global().stats().held_host_bytes;
+        assert_eq!(held_after_resume, held_after_one, "the park made host copies that were there");
+        s_a0.resume_from_pinned_host(0).unwrap();
+        HostRamPool::global().release(usize::MAX >> 1);
+        assert_eq!(
+            HostRamPool::global().stats().held_host_bytes,
+            0,
+            "host copies of blocks the device holds were not given back"
+        );
+        assert_eq!(HostRamPool::global().stats().tier2_evicted_bytes, 0);
+        assert_eq!(ref_blocks, read_back_all_blocks(&be0, &mut s_a0, block_bytes).unwrap());
         s_a0.park_to_pinned_host().unwrap();
         let held_after_one = HostRamPool::global().stats().held_host_bytes;
         assert!(
@@ -1222,6 +1254,9 @@ mod tests {
         // load announced before the park, the park keeps only the blocks that fit beside
         // that load, and the rest read back from the checkpoint.
         let ckpt_c = make_temp_ckpt("c", num_blocks, block_bytes, 0x3C);
+        // No host memory to spare while it loads, so the load leaves no host copies.
+        let held_before_load = HostRamPool::global().stats().held_host_bytes;
+        HostRamPool::global().set_explicit_cap_bytes(Some(held_before_load));
         let (_, mut s_c) = BlockStreamer::build_streaming_from_checkpoint(
             &be0,
             &ckpt_c,
@@ -1235,8 +1270,10 @@ mod tests {
             },
         )
         .unwrap();
+        HostRamPool::global().set_explicit_cap_bytes(None);
         let ref_c = read_back_all_blocks(&be0, &mut s_c, block_bytes).unwrap();
         let sh_c = s_c.shared_host_weights().unwrap();
+        assert_eq!(sh_c.held_host_bytes(), 0, "a load without host memory to spare kept host copies");
         let held_before_park = HostRamPool::global().stats().held_host_bytes;
         let all_of_c = num_blocks * (block_bytes + 4096);
         HostRamPool::global().set_explicit_cap_bytes(Some(held_before_park + all_of_c));

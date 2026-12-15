@@ -934,7 +934,7 @@ impl WeightArena {
     }
 
     /// A host buffer of `len` bytes, page-locked for the device when the quota allows.
-    fn host_buffer(shared_host: &SharedHostWeights, len: usize) -> Result<PinnedHostBuffer> {
+    pub(crate) fn host_buffer(shared_host: &SharedHostWeights, len: usize) -> Result<PinnedHostBuffer> {
         let mut buf = PinnedHostBuffer::alloc_huge_unpinned(len.max(4096))?;
         // Another user of the device is waiting for the memory these buffers free.
         buf.use_ordinary_pages();
