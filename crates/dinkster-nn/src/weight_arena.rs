@@ -32,7 +32,7 @@
 
 use super::*;
 use crate::shared_host::{HostSliceHandle, SharedHostActiveGuard, SharedHostWeights};
-use dinkster_hal::{HostRamPool, VmmRing, VmmSpanRange, VramReclaimer};
+use dinkster_hal::{HostRamPool, HostRamReclaimer, VmmRing, VmmSpanRange, VramReclaimer};
 
 const DEFAULT_PAGE_MIB: usize = 32;
 const DEFAULT_LOOKAHEAD_MIB: usize = 128;
@@ -176,6 +176,11 @@ pub(crate) struct WeightArena {
     parked: bool,
     /// A pass is running; memory is not given back until it ends.
     busy: bool,
+    /// Memory is being given back for another user of the device, with no pass of this
+    /// model known to follow. What leaves the device is then copied to the host only while
+    /// the host has room for it, and nothing is read back from the checkpoint ahead of the
+    /// next pass, which reads what it finds missing.
+    yielding: bool,
     /// Leases on block addresses held outside a pass; memory is not given back while one
     /// is alive.
     leases: Arc<std::sync::atomic::AtomicUsize>,
@@ -480,6 +485,7 @@ impl WeightArena {
             compute_done,
             parked: true,
             busy: false,
+            yielding: false,
             leases: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             epoch: 0,
             transient: None,
@@ -964,7 +970,15 @@ impl WeightArena {
     /// Queues copies to new host buffers of what the host lacks of each block from
     /// `keep(i)` bytes on, synchronizes `dma_stream`, and publishes the completed pieces into
     /// `SharedHostWeights`.
-    fn save_to_host(&mut self, keep: impl Fn(usize) -> usize, is_parking_all: bool) -> Result<()> {
+    ///
+    /// Without host memory to spare, a block the checkpoint gives back is not copied when it
+    /// leaves the device whole in a park (`is_parking_all`) or, with `drops_parts`, in part.
+    fn save_to_host(
+        &mut self,
+        keep: impl Fn(usize) -> usize,
+        is_parking_all: bool,
+        drops_parts: bool,
+    ) -> Result<()> {
         let _active = self.host.enter_active();
         let _save_guard = self.host.lock_save();
         if is_parking_all {
@@ -988,6 +1002,9 @@ impl WeightArena {
         // A copy that would not fit beside a model that is loading or about to load is not
         // made: the load would push it out again.
         let expected_load = HostRamPool::global().expected_load_bytes();
+        // A block that leaves in part takes what the host held of it along, which another
+        // arena on the same host copies may be reading.
+        let drops_parts = drops_parts && !self.host.is_shared_between_arenas();
         let mut to_dtoh = Vec::with_capacity(unsaved.len());
         let mut planned_dtoh_bytes = 0usize;
         for (i, from, to) in unsaved {
@@ -1000,8 +1017,7 @@ impl WeightArena {
                 // partial middle slice `from..to` would still require repacking from disk.
                 continue;
             }
-            if is_parking_all
-                && from == 0
+            if ((is_parking_all && from == 0) || drops_parts)
                 && self.host.can_block_evict_directly_on_park(i)
                 && HostRamPool::global().compute_tier2_shortfall(
                     planned_dtoh_bytes
@@ -1009,8 +1025,9 @@ impl WeightArena {
                         .saturating_add(expected_load),
                 ) > 0
             {
-                // Under host-RAM pressure while parking a disk-backed block, drop straight to
-                // `EvictedToDisk` (`0` host RAM allocated, `0` DtoH PCIe traffic).
+                // Under host-RAM pressure a disk-backed block that leaves the device for
+                // another user, whole or in part, drops straight to `EvictedToDisk` (`0` host
+                // RAM allocated, `0` DtoH PCIe traffic) with what the host held of it.
                 self.host.mark_evicted_on_park(i);
             } else {
                 planned_dtoh_bytes += need_i;
@@ -1190,7 +1207,7 @@ impl WeightArena {
     /// Times a copy into the ring once, for `wanted_lookahead`. Nothing may be queued that
     /// reads the ring.
     fn measure_link(&mut self) -> Result<()> {
-        if self.by_op.is_some() {
+        if self.by_op.is_some() || self.yielding {
             return Ok(());
         }
         let (Some(ring), Some(&first), None) = (&self.ring, self.streamed.first(), self.link_rate)
@@ -1392,6 +1409,14 @@ impl WeightArena {
             };
             if moved.is_ok() {
                 let _ = dinkster_hal::pool::take_elastic_fail_used_bytes();
+                if !self.yielding {
+                    // The model is about to run: with the host past its budget, the copies of
+                    // what the device now holds go, and what the model streams stays.
+                    let over = HostRamPool::global().over_budget_bytes();
+                    if over > 0 {
+                        self.host.trim_gpu_redundant_host_bytes(over);
+                    }
+                }
                 return Ok(());
             }
             let fail_used = if is_wddm {
@@ -1444,7 +1469,7 @@ impl WeightArena {
                 // Part way through, the tails have no ring behind them. Everything goes to the
                 // host so the arena is whole again, parked.
                 self.clear_ring();
-                if self.save_to_host(|_| 0, true).is_ok() && self.backend.sync_dma().is_ok() {
+                if self.save_to_host(|_| 0, true, false).is_ok() && self.backend.sync_dma().is_ok() {
                     self.release_all();
                 }
             } else {
@@ -1480,7 +1505,9 @@ impl WeightArena {
             .map(|i| self.prefix_for(i, plan.tail_pages[i]))
             .collect();
         let _active = self.host.enter_active();
-        self.save_to_host(|i| target[i], false)?;
+        // Streaming by operation places what it keeps resident from the host copies, so the
+        // blocks are copied there and the host is brought back within its budget afterwards.
+        self.save_to_host(|i| target[i], false, self.yielding && !plan.by_op)?;
         self.backend.sync_dma()?;
         self.clear_ring();
         for i in 0..n {
@@ -1489,9 +1516,11 @@ impl WeightArena {
             }
         }
         if plan.by_op {
-            let reqs: Vec<(usize, usize, usize)> =
-                (0..n).map(|i| (i, 0, self.dev[i].1)).collect();
-            self.host.ensure_ranges_in_ram(&reqs)?;
+            if !self.yielding {
+                let reqs: Vec<(usize, usize, usize)> =
+                    (0..n).map(|i| (i, 0, self.dev[i].1)).collect();
+                self.host.ensure_ranges_in_ram(&reqs)?;
+            }
             for i in 0..n {
                 let pl = self.host.packed_len(i);
                 if pl > 0 {
@@ -1536,7 +1565,7 @@ impl WeightArena {
         let mut needed_host: Vec<(usize, usize, usize)> = Vec::new();
         for i in 0..n {
             let from = self.prefix[i];
-            let need_end = if plan.tail_pages[i] > 0 {
+            let need_end = if plan.tail_pages[i] > 0 && !self.yielding {
                 self.dev[i].1
             } else {
                 target[i].min(self.dev[i].1)
@@ -1685,10 +1714,14 @@ impl WeightArena {
         {
             return 0;
         }
+        self.yielding = true;
         let freed = self.shrink(bytes).unwrap_or(0);
+        self.yielding = false;
         if !idle && freed > 0 {
             self.latch_stage_ceiling();
         }
+        // Host copies this model held past the host's budget while it ran go now.
+        HostRamPool::global().settle_idle();
         freed
     }
 
@@ -1703,7 +1736,9 @@ impl WeightArena {
         {
             return 0;
         }
-        self.park().unwrap_or(0)
+        let freed = self.park().unwrap_or(0);
+        HostRamPool::global().settle_idle();
+        freed
     }
 
     /// Makes every block resident. No device work may be queued against the arena.
@@ -1824,7 +1859,7 @@ impl WeightArena {
             return Ok(0);
         }
         let freed = self.held_bytes();
-        self.save_to_host(|_| 0, true)?;
+        self.save_to_host(|_| 0, true, false)?;
         self.backend.sync_dma()?;
         self.release_all();
         Ok(freed)
@@ -2411,7 +2446,7 @@ impl WeightArena {
     /// unmerged host copy and LoRA changes never read from disk.
     pub(crate) fn ensure_full_host_backing(&mut self) -> Result<()> {
         self.host.clear_gpu_resident_prefixes();
-        self.save_to_host(|_| 0, false)?;
+        self.save_to_host(|_| 0, false, false)?;
         self.backend.sync_dma()
     }
 

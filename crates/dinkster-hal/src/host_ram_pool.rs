@@ -347,6 +347,11 @@ impl HostRamPool {
         if need_bytes == 0 {
             return 0;
         }
+        self.shortfall_beside(need_bytes)
+    }
+
+    /// How far what is held on the host, with `need_bytes` more, is past the budget.
+    fn shortfall_beside(&self, need_bytes: usize) -> usize {
         let held = self.held_bytes.load(Ordering::Relaxed);
         let cap = self.explicit_cap_bytes.load(Ordering::Acquire);
         let cap_shortfall = if cap > 0 {
@@ -419,6 +424,23 @@ impl HostRamPool {
             return 0;
         }
         self.evict_idle_host_bytes(shortfall, exclude_id)
+    }
+
+    /// Brings what idle holders keep on the host back within the budget, beside the models
+    /// that are loading or announced. A model that runs holds on the host whatever the device
+    /// does not, over the budget if it must; this is for when it stops. Returns the bytes
+    /// freed.
+    pub fn settle_idle(&self) -> usize {
+        match self.over_budget_bytes() {
+            0 => 0,
+            over => self.evict_idle_host_bytes(over, usize::MAX),
+        }
+    }
+
+    /// How far what is held on the host is past the budget, counting the models that are
+    /// loading or announced.
+    pub fn over_budget_bytes(&self) -> usize {
+        self.shortfall_beside(self.expected_load_bytes())
     }
 
     /// Gives `bytes` of host memory back to the system on a host application's request, from

@@ -340,6 +340,11 @@ impl SharedHostWeights {
         }
     }
 
+    /// Whether more than one arena reads these host copies, each for a device of its own.
+    pub fn is_shared_between_arenas(&self) -> bool {
+        self.attached_arenas.load(Ordering::Acquire) > 1
+    }
+
     pub fn set_gpu_resident_prefixes(&self, prefixes: &[usize]) {
         if self.attached_arenas.load(Ordering::Acquire) != 1 {
             self.clear_gpu_resident_prefixes();
@@ -1119,6 +1124,64 @@ mod tests {
         backend.sync_all()?;
         ws.release()?;
         Ok(out)
+    }
+
+    #[test]
+    fn device_memory_given_back_with_no_host_memory_to_spare_is_not_copied_to_the_host() {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return;
+        }
+        let be = CudaBackend::new_on_device(0, 8 << 30).unwrap();
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return;
+        }
+        be.set_budget_bytes(be.allocated_vram_bytes() + (256 << 20));
+        let num_blocks = 6usize;
+        let block_bytes = 8 << 20;
+        let caps = vec![block_bytes + 4096; num_blocks];
+        let ckpt = make_temp_ckpt("given_back", num_blocks, block_bytes, 0x77);
+
+        // A host limit already reached: the load leaves every block on the device alone.
+        let held_before = HostRamPool::global().stats().held_host_bytes;
+        HostRamPool::global().set_explicit_cap_bytes(Some(held_before.max(1)));
+        let (_, mut s) = BlockStreamer::build_streaming_from_checkpoint(
+            &be,
+            &ckpt,
+            "test.blocks",
+            &caps,
+            0,
+            |st, i, sw| {
+                let raw = st.bytes(&format!("blk.{i}.raw"))?;
+                sw.push_aligned(raw);
+                Ok(raw.len())
+            },
+        )
+        .unwrap();
+        let sh = s.shared_host_weights().unwrap();
+        let reference = read_back_all_blocks(&be, &mut s, block_bytes).unwrap();
+        assert_eq!(sh.held_host_bytes(), 0, "a load without host memory to spare kept host copies");
+
+        // The idle model gives a third of its device memory to another user. Blocks leave
+        // the device whole and in part, and none is copied to the host, not even to be pushed
+        // out again.
+        let evicted_before = HostRamPool::global().stats().tier2_evicted_bytes;
+        assert!(
+            be.reclaim_vram(2 * (block_bytes + 4096), true) > 0,
+            "the idle model gave no device memory back"
+        );
+        assert_eq!(sh.held_host_bytes(), 0, "weights that left the device were copied to the host");
+        assert_eq!(
+            HostRamPool::global().stats().tier2_evicted_bytes,
+            evicted_before,
+            "weights that left the device were copied to the host and pushed out again"
+        );
+
+        // The next pass reads from the checkpoint what it finds missing.
+        HostRamPool::global().set_explicit_cap_bytes(None);
+        assert_eq!(reference, read_back_all_blocks(&be, &mut s, block_bytes).unwrap());
+        drop(s);
+        let _ = std::fs::remove_dir_all(ckpt.parent().unwrap());
     }
 
     #[test]
