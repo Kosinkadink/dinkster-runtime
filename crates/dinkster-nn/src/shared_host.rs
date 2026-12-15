@@ -177,6 +177,9 @@ struct SharedBlockSlot {
     pieces: Vec<SharedHostPiece>,
     evicted_to_disk: bool,
     dirty_host_mutation: bool,
+    /// The block holds bytes a merge wrote and has been given back: what the checkpoint
+    /// repacks lacks the merge until the arena's owner has merged again.
+    merge_lost: bool,
 }
 
 impl SharedBlockSlot {
@@ -251,6 +254,10 @@ pub struct SharedHostWeights {
     save_mu: Mutex<()>,
     blocks: Vec<Mutex<SharedBlockSlot>>,
     repacker: RwLock<Option<Arc<DiskBlockRepacker>>>,
+    merges_can_be_made_again: std::sync::atomic::AtomicBool,
+    /// Set when a block is given back with a merge in it, so a pass that lost none does not
+    /// look at every block.
+    any_merge_lost: std::sync::atomic::AtomicBool,
 }
 
 impl SharedHostWeights {
@@ -267,6 +274,7 @@ impl SharedHostWeights {
                     pieces: Vec::new(),
                     evicted_to_disk: false,
                     dirty_host_mutation: false,
+                    merge_lost: false,
                 })
             })
             .collect();
@@ -279,6 +287,8 @@ impl SharedHostWeights {
             save_mu: Mutex::new(()),
             blocks,
             repacker: RwLock::new(None),
+            merges_can_be_made_again: std::sync::atomic::AtomicBool::new(false),
+            any_merge_lost: std::sync::atomic::AtomicBool::new(false),
         });
         let as_reclaimer: Arc<dyn HostRamReclaimer> = arc.clone();
         HostRamPool::global().register_holder(Arc::downgrade(&as_reclaimer));
@@ -466,11 +476,49 @@ impl SharedHostWeights {
         let mut slot = self.blocks[i].lock().unwrap();
         slot.pieces.clear();
         slot.evicted_to_disk = true;
+        slot.merge_lost = slot.dirty_host_mutation;
+        if slot.merge_lost {
+            self.any_merge_lost.store(true, Ordering::Release);
+        }
     }
 
+    /// Whether block `i` can be given back without a host copy: its bytes come from the
+    /// checkpoint again, and a merge written into them can be made again.
     #[inline]
     pub fn can_block_evict_directly_on_park(&self, i: usize) -> bool {
-        self.has_disk_repacker() && !self.blocks[i].lock().unwrap().dirty_host_mutation
+        self.has_disk_repacker()
+            && (!self.blocks[i].lock().unwrap().dirty_host_mutation
+                || self.merges_can_be_made_again.load(Ordering::Acquire))
+    }
+
+    /// Says whether the owner of the arena can merge again into a block that was given back
+    /// while it held merged bytes. Without that such a block is never given back.
+    pub fn set_merges_can_be_made_again(&self, yes: bool) {
+        self.merges_can_be_made_again.store(yes, Ordering::Release);
+    }
+
+    /// The blocks that held merged bytes when they were given back and have not had the
+    /// merge made again.
+    pub fn merge_lost_blocks(&self) -> Vec<usize> {
+        if !self.any_merge_lost.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        // Cleared before the blocks are looked at, so one given back meanwhile is not missed.
+        self.any_merge_lost.store(false, Ordering::Release);
+        let lost: Vec<usize> = (0..self.blocks.len())
+            .filter(|&i| self.blocks[i].lock().unwrap().merge_lost)
+            .collect();
+        if !lost.is_empty() {
+            self.any_merge_lost.store(true, Ordering::Release);
+        }
+        lost
+    }
+
+    /// Records that the merge was made again into `blocks`.
+    pub fn clear_merge_lost(&self, blocks: &[usize]) {
+        for &i in blocks {
+            self.blocks[i].lock().unwrap().merge_lost = false;
+        }
     }
 
     #[inline]
@@ -483,24 +531,33 @@ impl SharedHostWeights {
     }
 
     pub fn prepend_saved_piece(&self, i: usize, start: usize, len: usize, buf: PinnedHostBuffer) {
-        let has_repacker = self.has_disk_repacker();
+        let merges_come_back = self.merges_can_be_made_again.load(Ordering::Acquire);
         let mut slot = self.blocks[i].lock().unwrap();
+        let comes_back =
+            self.has_disk_repacker() && (!slot.dirty_host_mutation || merges_come_back);
         if slot.evicted_to_disk {
-            if slot.packed_len > 0 && start + len < slot.packed_len && has_repacker && !slot.dirty_host_mutation {
+            if slot.packed_len > 0 && start + len < slot.packed_len && comes_back {
                 // Tail `start + len .. packed_len` is already evicted to disk; keep the block
                 // marked `EvictedToDisk` rather than publishing an incomplete middle slice.
                 return;
             }
+            // The device held the rest of the block as it was before it was given back, a
+            // merge included.
             slot.pieces.clear();
             slot.evicted_to_disk = false;
+            slot.merge_lost = false;
         }
         let cur_start = slot.host_start();
         if !slot.pieces.is_empty() && start >= cur_start {
             // Another concurrent GPU arena already populated `start..cur_start`; drop duplicate.
             return;
         }
-        if slot.pieces.is_empty() && slot.packed_len > 0 && start + len < slot.packed_len && has_repacker && !slot.dirty_host_mutation {
+        if slot.pieces.is_empty() && slot.packed_len > 0 && start + len < slot.packed_len && comes_back {
             slot.evicted_to_disk = true;
+            slot.merge_lost = slot.dirty_host_mutation;
+            if slot.merge_lost {
+                self.any_merge_lost.store(true, Ordering::Release);
+            }
             return;
         }
         let eff_len = if !slot.pieces.is_empty() {
@@ -526,6 +583,16 @@ impl SharedHostWeights {
     /// re-pinning any already-resident blocks that were Tier-1 unregistered while idle so the
     /// active streaming stage runs at full direct PCIe DMA bandwidth.
     pub fn ensure_ranges_in_ram(&self, reqs: &[(usize, usize, usize)]) -> Result<()> {
+        self.ensure_ranges_in_ram_for(reqs, false)
+    }
+
+    /// `ensure_ranges_in_ram`, which refuses a block that was given back with a merge in it
+    /// unless `merging_again`: what the checkpoint repacks lacks the merge.
+    fn ensure_ranges_in_ram_for(
+        &self,
+        reqs: &[(usize, usize, usize)],
+        merging_again: bool,
+    ) -> Result<()> {
         self.touch();
         let mut missing: Vec<(usize, usize, usize)> = Vec::new();
         let mut to_repin: Vec<Arc<AccountedHostBuffer>> = Vec::new();
@@ -540,6 +607,11 @@ impl SharedHostWeights {
                 to
             };
             if from < req_to && !slot.covers(from, req_to) {
+                if slot.merge_lost && !merging_again {
+                    bail!(
+                        "weight block {i} was given back with a merge in it and is read before the merge was made again"
+                    );
+                }
                 let need_from = if slot.evicted_to_disk || slot.pieces.is_empty() {
                     from
                 } else {
@@ -706,8 +778,13 @@ impl SharedHostWeights {
             dst_slot.packed_len = src_slot.packed_len;
             dst_slot.evicted_to_disk = src_slot.evicted_to_disk;
             dst_slot.dirty_host_mutation = src_slot.dirty_host_mutation;
+            dst_slot.merge_lost = src_slot.merge_lost;
             dst_slot.pieces = src_slot.pieces.clone();
         }
+        forked.set_merges_can_be_made_again(self.merges_can_be_made_again.load(Ordering::Acquire));
+        forked
+            .any_merge_lost
+            .store(self.any_merge_lost.load(Ordering::Acquire), Ordering::Release);
         Ok(forked)
     }
 
@@ -725,9 +802,15 @@ impl SharedHostWeights {
             if off >= end {
                 continue;
             }
+            if slot.evicted_to_disk && !mark_dirty {
+                // What the checkpoint repacks is the block without a merge already.
+                slot.dirty_host_mutation = false;
+                slot.merge_lost = false;
+                continue;
+            }
             if slot.evicted_to_disk {
                 drop(slot);
-                self.ensure_ranges_in_ram(&[(i, 0, end)])?;
+                self.ensure_ranges_in_ram_for(&[(i, 0, end)], true)?;
                 slot = self.blocks[i].lock().unwrap();
             }
             let slice = &data[..end - off];
@@ -764,7 +847,9 @@ impl SharedHostWeights {
 
     pub fn clear_dirty_host_mutations(&self) {
         for blk in &self.blocks {
-            blk.lock().unwrap().dirty_host_mutation = false;
+            let mut slot = blk.lock().unwrap();
+            slot.dirty_host_mutation = false;
+            slot.merge_lost = false;
         }
     }
 }
@@ -934,13 +1019,14 @@ impl HostRamReclaimer for SharedHostWeights {
         if self.is_active_in_dma() {
             return 0;
         }
+        let merges_come_back = self.merges_can_be_made_again.load(Ordering::Acquire);
         let mut freed = 0usize;
         for blk in self.blocks.iter().rev() {
             if freed >= target_bytes {
                 break;
             }
             let mut slot = blk.lock().unwrap();
-            if slot.dirty_host_mutation || slot.pieces.is_empty() {
+            if slot.pieces.is_empty() || (slot.dirty_host_mutation && !merges_come_back) {
                 continue;
             }
             // Skip any block currently referenced by an in-flight `HostSliceHandle`.
@@ -950,6 +1036,10 @@ impl HostRamReclaimer for SharedHostWeights {
             let blk_bytes = slot.held_bytes();
             slot.pieces.clear();
             slot.evicted_to_disk = true;
+            slot.merge_lost = slot.dirty_host_mutation;
+            if slot.merge_lost {
+                self.any_merge_lost.store(true, Ordering::Release);
+            }
             freed += blk_bytes;
         }
         freed

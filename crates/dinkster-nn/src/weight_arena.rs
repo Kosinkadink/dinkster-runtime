@@ -1393,6 +1393,7 @@ impl WeightArena {
     /// loaded, and the ring is sized and mapped at the tails. No device work may be queued
     /// against the arena.
     fn refit(&mut self, avail_bytes: usize) -> Result<()> {
+        self.remake_lost_merges()?;
         let is_wddm = self.backend.pool().is_wddm(&self.backend);
         let max_attempts = if is_wddm { 6usize } else { 1usize };
         let mut cur_avail = avail_bytes;
@@ -2340,6 +2341,7 @@ impl WeightArena {
         if self.parked {
             bail!("cannot begin pass on a parked weight arena");
         }
+        self.remake_lost_merges()?;
         self.busy = true;
         if self.active_host_guard.is_none() {
             self.active_host_guard = Some(self.host.enter_active());
@@ -2893,6 +2895,34 @@ impl WeightArena {
                 }
             }
         }
+    }
+
+    /// Makes the `MergedHost` merge again in the blocks that were given back with it in them,
+    /// which the checkpoint gives back without it. Runs before the host copies are read: before
+    /// the arena is placed and before a pass.
+    fn remake_lost_merges(&mut self) -> Result<()> {
+        let lost = self.host.merge_lost_blocks();
+        if lost.is_empty() {
+            return Ok(());
+        }
+        let Some(mut ctrl) = self.static_lora.take() else {
+            bail!("merged weight blocks were given back and nothing is left to merge them again from");
+        };
+        let res = match ctrl.merged_host_source().cloned() {
+            Some(source) => source.verify().and_then(|()| {
+                let dirty = ctrl.merged_host_dirty().clone();
+                let only: std::collections::HashSet<usize> = lost.iter().copied().collect();
+                ctrl.compute_merged_host_updates(&source.ckpt, &source.hooks, &dirty, Some(&only))
+            }),
+            None => Err(anyhow::anyhow!(
+                "merged weight blocks were given back and what they were merged from was not kept"
+            )),
+        };
+        self.static_lora = Some(ctrl);
+        let (_, _, updates) = res?;
+        self.apply_block_byte_updates(&updates)?;
+        self.host.clear_merge_lost(&lost);
+        Ok(())
     }
 
     /// Writes `updates` (`(block_idx, offset_in_block, bytes)`) into both `self.host` and any

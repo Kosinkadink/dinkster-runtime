@@ -2260,7 +2260,7 @@ impl BlockStreamer {
             let ckpt = ckpt_path.ok_or_else(|| {
                 anyhow::anyhow!("checkpoint path required to restore MergedHost weights")
             })?;
-            let res = ctrl.compute_merged_host_updates(ckpt, &[], &prev_dirty);
+            let res = ctrl.compute_merged_host_updates(ckpt, &[], &prev_dirty, None);
             let (_, new_dirty, updates) = match res {
                 Ok(v) => v,
                 Err(e) => {
@@ -2270,8 +2270,10 @@ impl BlockStreamer {
                 }
             };
             ctrl.set_merged_host_dirty(new_dirty);
+            ctrl.set_merged_host_source(None);
             let mut guard = arc_a.0.lock().unwrap();
             guard.static_lora = Some(ctrl);
+            guard.shared_host().set_merges_can_be_made_again(false);
             guard.apply_block_byte_updates(&updates)
         };
 
@@ -2366,7 +2368,7 @@ impl BlockStreamer {
                 let ckpt = ckpt_path.ok_or_else(|| {
                     anyhow::anyhow!("checkpoint path required for MergedHost LoRA merge")
                 })?;
-                let res = ctrl.compute_merged_host_updates(ckpt, hooks, &prev_dirty);
+                let res = ctrl.compute_merged_host_updates(ckpt, hooks, &prev_dirty, None);
                 let (matched, new_dirty, updates) = match res {
                     Ok(v) => v,
                     Err(e) => {
@@ -2375,11 +2377,23 @@ impl BlockStreamer {
                         return Err(e);
                     }
                 };
+                let source = if new_dirty.is_empty() {
+                    None
+                } else {
+                    crate::static_lora::MergedHostSource::capture(ckpt, hooks)
+                };
+                let comes_back = source.is_some();
                 ctrl.set_merged_host_dirty(new_dirty);
+                ctrl.set_merged_host_source(source);
                 {
                     let mut guard = arc_a.0.lock().unwrap();
                     guard.static_lora = Some(ctrl);
                     guard.apply_block_byte_updates(&updates)?;
+                    // Every site a merge had touched was written again, in blocks that had
+                    // been given back too.
+                    let all: Vec<usize> = (0..guard.shared_host().num_blocks()).collect();
+                    guard.shared_host().clear_merge_lost(&all);
+                    guard.shared_host().set_merges_can_be_made_again(comes_back);
                 }
                 matched
             }

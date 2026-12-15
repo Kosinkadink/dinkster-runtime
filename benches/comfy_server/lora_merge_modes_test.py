@@ -11,7 +11,9 @@ Verifies every owner ruling on LoRAs (`docs/memory_system_handoff.md`):
      (proven by unlinking a checkpoint symlink after load and exercising attach -> swap -> clear).
    - `merged_host`: merges into `WeightArena`'s host copy and frees LoRA factors immediately,
      re-reading only affected weights from the checkpoint on LoRA change/clear, and producing
-     bit-identical outputs (`max_abs_difference == 0.0`) to `on_arrival`.
+     bit-identical outputs (`max_abs_difference == 0.0`) to `on_arrival`. Its merged blocks
+     are given back when host memory is asked for and merged again before the model next
+     runs, with bit-identical outputs.
 3. Per-LoRA selection in the real ComfyUI server:
    - Workflow chaining `LoraLoaderModelOnly` (8-step turbo LoRA, follows `lora_merge_mode`) and
      `LoraLoaderBypassModelOnly` (rank-16 LoRA, always bypasses) across `bypass` (default),
@@ -30,6 +32,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -189,6 +192,36 @@ def worker_storage_modes(ckpt: str, lora_path: str, ffi_lib: str, out_json: str)
         "merged_host", [{"path": lora_path, "strength_model": 0.5, "force_bypass": False}]
     )
     mh_half_out = eval_once()
+
+    # Merged blocks are given back like any others when host memory is asked for, and are
+    # read from the checkpoint and merged again before the model next runs.
+    engine.park_to_host()
+    held_parked = backend.host_ram_pool_stats()["held_host_bytes"]
+    given_back = backend.release_host_ram(held_parked)
+    held_given_back = backend.host_ram_pool_stats()["held_host_bytes"]
+    mh_half_again_out = eval_once()
+
+    # A LoRA file that changed since it was merged is not merged again into blocks given
+    # back, which would no longer match the blocks that kept the merge. Setting the merge
+    # anew then writes every merged block.
+    lora_copy = tmp_dir / "lora_copy.safetensors"
+    shutil.copyfile(lora_path, lora_copy)
+    engine.set_static_lora_merge(
+        "merged_host", [{"path": str(lora_copy), "strength_model": 0.5, "force_bypass": False}]
+    )
+    engine.park_to_host()
+    backend.release_host_ram(backend.host_ram_pool_stats()["held_host_bytes"])
+    os.utime(lora_copy, ns=(1_000_000_000, 1_000_000_000))
+    changed_lora_refused = False
+    try:
+        eval_once()
+    except RuntimeError:
+        changed_lora_refused = True
+    engine.set_static_lora_merge(
+        "merged_host", [{"path": lora_path, "strength_model": 0.5, "force_bypass": False}]
+    )
+    mh_half_set_anew_out = eval_once()
+
     engine.clear_static_lora_merge()
     mh_cleared_out = eval_once()
 
@@ -211,6 +244,18 @@ def worker_storage_modes(ckpt: str, lora_path: str, ffi_lib: str, out_json: str)
                 "on_arrival_clear_vs_base_max_abs_diff": float((oa_cleared_out - base_out).abs().max().item()),
                 "merged_host_1.0_vs_on_arrival_1.0_max_abs_diff": float((mh_1_out - oa_1_out).abs().max().item()),
                 "merged_host_0.5_vs_on_arrival_0.5_max_abs_diff": float((mh_half_out - oa_half_out).abs().max().item()),
+                "merged_host_given_back": {
+                    "held_host_bytes_parked": held_parked,
+                    "given_back_bytes": given_back,
+                    "held_host_bytes_after": held_given_back,
+                },
+                "merged_host_0.5_after_given_back_vs_before_max_abs_diff": float(
+                    (mh_half_again_out - mh_half_out).abs().max().item()
+                ),
+                "merged_host_changed_lora_file_refused": changed_lora_refused,
+                "merged_host_0.5_set_anew_vs_before_max_abs_diff": float(
+                    (mh_half_set_anew_out - mh_half_out).abs().max().item()
+                ),
                 "merged_host_clear_vs_base_max_abs_diff": float((mh_cleared_out - base_out).abs().max().item()),
                 "end_pool": pool,
             },
@@ -446,10 +491,17 @@ def main() -> None:
         failures.append("merged_host did not re-read checkpoint on change")
     if storage["lora_effect_max_diff_from_unmerged"] < 1e-3:
         failures.append("merged LoRA did not change model output")
+    given_back = storage["merged_host_given_back"]
+    if not given_back["held_host_bytes_parked"] or given_back["held_host_bytes_after"]:
+        failures.append(f"merged_host weights were not all given back when asked for: {given_back}")
+    if not storage["merged_host_changed_lora_file_refused"]:
+        failures.append("merged_host merged a changed LoRA file again into blocks given back")
     for k in (
         "on_arrival_clear_vs_base_max_abs_diff",
         "merged_host_1.0_vs_on_arrival_1.0_max_abs_diff",
         "merged_host_0.5_vs_on_arrival_0.5_max_abs_diff",
+        "merged_host_0.5_after_given_back_vs_before_max_abs_diff",
+        "merged_host_0.5_set_anew_vs_before_max_abs_diff",
         "merged_host_clear_vs_base_max_abs_diff",
     ):
         if storage[k] != 0.0:

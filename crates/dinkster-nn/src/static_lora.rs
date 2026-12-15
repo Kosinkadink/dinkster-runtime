@@ -11,9 +11,12 @@
 //!    merged in place on the GPU each time they arrive from the unmerged host copy. Changing or
 //!    removing LoRAs reads zero bytes from disk.
 //! 2. `StaticLoraStorageMode::MergedHost`: merges into `WeightArena`'s host copy (and any
-//!    resident device slices) and frees the LoRA factors immediately after merging so streaming
-//!    pays zero per-step merge cost and holds zero LoRA memory. Changing or removing LoRAs
-//!    re-reads only the affected linear weights from the checkpoint `SafetensorsFile`.
+//!    resident device slices) and frees the converted LoRA factors immediately after merging so
+//!    streaming pays zero per-step merge cost. Changing or removing LoRAs re-reads only the
+//!    affected linear weights from the checkpoint `SafetensorsFile`. A merged block can be
+//!    given back when host memory runs short like any other: the checkpoint path and the hooks
+//!    are kept, and before the model next runs the block is read from the checkpoint and
+//!    merged again.
 
 use crate::adapter_hooks::AdapterHookSpec;
 use crate::{par_copy_bytes, read_fp8_weight_scale_vec, LinearEncoding, LinearSpec};
@@ -380,6 +383,45 @@ pub(crate) unsafe fn merge_site_in_place_on_gpu(
     )
 }
 
+/// The checkpoint and the LoRA files a `MergedHost` merge was made from. LoRAs handed over in
+/// memory are not kept: their tensors belong to the caller.
+#[derive(Clone)]
+pub(crate) struct MergedHostSource {
+    pub(crate) ckpt: std::path::PathBuf,
+    pub(crate) hooks: Vec<AdapterHookSpec>,
+    lora_files: Vec<crate::shared_host::DiskSourceStamp>,
+}
+
+impl MergedHostSource {
+    /// `None` when a hook's LoRA is not a file that can be read again, so the merge cannot
+    /// be made again.
+    pub(crate) fn capture(ckpt: &Path, hooks: &[AdapterHookSpec]) -> Option<Self> {
+        if hooks.iter().any(|h| h.in_memory.is_some()) {
+            return None;
+        }
+        let lora_files = hooks
+            .iter()
+            .map(|h| crate::shared_host::DiskSourceStamp::capture(&h.path))
+            .collect::<Result<Vec<_>>>()
+            .ok()?;
+        Some(Self {
+            ckpt: ckpt.to_path_buf(),
+            hooks: hooks.to_vec(),
+            lora_files,
+        })
+    }
+
+    /// Fails when a LoRA file changed since the merge: blocks that kept the merge would no
+    /// longer match blocks merged again.
+    pub(crate) fn verify(&self) -> Result<()> {
+        use anyhow::Context;
+        self.lora_files
+            .iter()
+            .try_for_each(|f| f.verify())
+            .context("a LoRA file changed since it was merged into weights that were given back")
+    }
+}
+
 /// Controller owned by `WeightArena` to manage `OnArrival` and `MergedHost` static LoRA states.
 pub(crate) struct StaticLoraArenaController {
     backend: Arc<CudaBackend>,
@@ -387,6 +429,9 @@ pub(crate) struct StaticLoraArenaController {
     sites: Vec<StaticLoraLayerSite>,
     on_arrival: Option<OnArrivalPlan>,
     merged_host_dirty: HashSet<usize>,
+    /// What the `MergedHost` merge in the arena was made from, to make it again in a block
+    /// that was given back.
+    merged_host_source: Option<MergedHostSource>,
     pub(crate) ws: ManagedWorkspace,
     pub(crate) dev_factors: ManagedWorkspace,
 }
@@ -403,6 +448,7 @@ impl StaticLoraArenaController {
             sites,
             on_arrival: None,
             merged_host_dirty: HashSet::new(),
+            merged_host_source: None,
             ws: ManagedWorkspace::new(backend),
             dev_factors: ManagedWorkspace::new(backend),
         }
@@ -422,6 +468,18 @@ impl StaticLoraArenaController {
 
     pub(crate) fn set_merged_host_dirty(&mut self, dirty: HashSet<usize>) {
         self.merged_host_dirty = dirty;
+    }
+
+    pub(crate) fn merged_host_dirty(&self) -> &HashSet<usize> {
+        &self.merged_host_dirty
+    }
+
+    pub(crate) fn set_merged_host_source(&mut self, source: Option<MergedHostSource>) {
+        self.merged_host_source = source;
+    }
+
+    pub(crate) fn merged_host_source(&self) -> Option<&MergedHostSource> {
+        self.merged_host_source.as_ref()
     }
 
     pub(crate) fn clear_on_arrival(&mut self) -> Option<OnArrivalPlan> {
@@ -589,12 +647,15 @@ impl StaticLoraArenaController {
     /// Computes merged (or restored unmerged) host byte replacements for `MergedHost` mode,
     /// freeing all LoRA factors and file pages before returning.
     ///
+    /// With `only_blocks`, replacements are computed for the sites in those blocks alone.
+    ///
     /// Returns `(matched_sites, new_dirty_site_indices, Vec<(block_idx, offset_in_block, Vec<u8>)>)`.
     pub(crate) fn compute_merged_host_updates(
         &mut self,
         ckpt_path: &Path,
         hooks: &[AdapterHookSpec],
         prev_dirty: &HashSet<usize>,
+        only_blocks: Option<&HashSet<usize>>,
     ) -> Result<(usize, HashSet<usize>, Vec<(usize, usize, Vec<u8>)>)> {
         self.backend.bind_thread();
         let (plan_opt, matched) = self.compile_on_arrival(hooks)?;
@@ -613,7 +674,11 @@ impl StaticLoraArenaController {
             }
         }
 
-        let to_touch: BTreeSet<usize> = prev_dirty.union(&new_dirty).copied().collect();
+        let to_touch: BTreeSet<usize> = prev_dirty
+            .union(&new_dirty)
+            .copied()
+            .filter(|&s| only_blocks.map_or(true, |b| b.contains(&self.sites[s].block_idx)))
+            .collect();
         if to_touch.is_empty() {
             self.dev_factors.release()?;
             return Ok((0, new_dirty, Vec::new()));
